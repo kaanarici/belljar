@@ -18,6 +18,7 @@ import {
   type BatchRunOptions,
   type BrowserControl,
   type CapturedApiExchange,
+  type CdpCompatibilityMode,
   type ControlRole,
   type DownloadReceipt,
   type EgressMeteringStats,
@@ -35,6 +36,8 @@ import {
   type HibernatedSessionHandle,
   type HibernateSessionOptions,
   type HookAuditEntry,
+  type JavaScriptDialogEvent,
+  type JavaScriptDialogPolicy,
   type LeaseProvider,
   type LiveViewMode,
   type NavigateOptions,
@@ -73,6 +76,7 @@ import {
   type WatchEvent,
   type WatchOptions,
 } from "@belljar/runtime";
+import { SessionClosedError, type SessionClosedReason } from "./errors.ts";
 import { HookBus, refusalHookReason, refusedActReceipt, refusedBatchReceipt, withTarget } from "./hooks.ts";
 import {
   RemoteBrowserControl,
@@ -92,6 +96,11 @@ export interface SaveSessionProfileOptions {
 export interface OpenCdpEndpointOptions {
   role?: ControlRole;
   ttlMs?: number;
+  /**
+   * `playwright` lets an unmodified Playwright/Puppeteer client drive the owner endpoint (it enables raw
+   * `Runtime.enable`, which pages can fingerprint); `quiet` (default) keeps the quiet-CDP guards. Owner only.
+   */
+  compatibility?: CdpCompatibilityMode;
   allowRawRuntimeEnable?: boolean;
   allowedDownloadDir?: string;
   onAudit?: (event: CdpBridgeAuditEvent) => void;
@@ -101,15 +110,22 @@ export interface CdpBridgeEndpoint {
   readonly leaseId: string;
   readonly generation: number;
   readonly role: ControlRole;
+  readonly compatibility: CdpCompatibilityMode;
   readonly port: number;
   readonly httpUrl: string;
   readonly wsUrl: string;
+  /** Same as `wsUrl`; pass with `headers` to `chromium.connectOverCDP(wsEndpoint, { headers })`. */
+  readonly wsEndpoint: string;
+  /** `Authorization: Bearer <token>` for the CDP client; works for local and remote endpoints. */
+  readonly headers: Readonly<Record<string, string>>;
   readonly tokenId: string;
   readonly token: string;
-  readonly tokenHash: string;
+  /** Local endpoints only: remote grants never expose their hash. */
+  readonly tokenHash?: string;
   readonly expiresAtMs: number;
   readonly isClosed: boolean;
-  readonly activeConnections: number;
+  /** Local endpoints only: the remote daemon does not report live connection counts. */
+  readonly activeConnections?: number;
   revoke(reason?: string): void;
   close(): Promise<void>;
 }
@@ -346,6 +362,25 @@ export interface SessionHookRegistration {
   readonly options?: SessionHookOptions;
 }
 
+/** `attach()` result plus what a Playwright/Puppeteer client needs to connect. */
+export interface AttachedCdpController extends AttachedController {
+  readonly compatibility: CdpCompatibilityMode;
+  /** Pass with `headers` to `chromium.connectOverCDP(wsEndpoint, { headers })`. */
+  readonly wsEndpoint: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
+const bearerHeaders = (token: string): Readonly<Record<string, string>> =>
+  Object.freeze({ Authorization: `Bearer ${token}` });
+
+function resolveCompatibility(role: ControlRole, compatibility: CdpCompatibilityMode | undefined) {
+  const mode = compatibility ?? "quiet";
+  if (mode === "playwright" && role !== "owner") {
+    throw new TypeError('compatibility: "playwright" needs an owner endpoint (attach mode "exclusive")');
+  }
+  return mode;
+}
+
 export class BrowserSession {
   readonly lease: ReadyLease;
   readonly readiness: ReadinessReceipt;
@@ -360,6 +395,8 @@ export class BrowserSession {
   private liveViewServer: LiveViewServer | null = null;
   private _profileVersion?: number;
   private retirement?: RetirementReceipt;
+  /** Set as soon as closing starts (or an `onGate` hook ends the session), so later calls fail fast. */
+  #closedReason: SessionClosedReason | null = null;
   readonly #hooks = new HookBus();
   /** Live `use()` registrations in order, so a successor session (park/wake) can re-install them. */
   readonly #hookRegistrations: SessionHookRegistration[] = [];
@@ -417,7 +454,7 @@ export class BrowserSession {
     if (!Number.isInteger(n) || n < 1 || n > MAX_FORK_COUNT) {
       throw new RangeError(`fork count must be an integer in 1..${MAX_FORK_COUNT}`);
     }
-    if (this.retirement) throw new Error(`session ${this.lease.leaseId} is closed`);
+    this.#assertOpen();
     await this.#ready();
     const clones = await this.#lineage.fork(this, n, options);
     const inherited = this.hookRegistrations;
@@ -436,7 +473,7 @@ export class BrowserSession {
    * closes this session and reaps its browser. Resume with `browser.resume(handle)`.
    */
   async hibernate(options: HibernateSessionOptions = {}): Promise<HibernatedSessionHandle> {
-    if (this.retirement) throw new Error(`session ${this.lease.leaseId} is closed`);
+    this.#assertOpen();
     await this.#ready();
     return this.#lineage.hibernate(this, options);
   }
@@ -494,7 +531,7 @@ export class BrowserSession {
    * `onRequest` runs only after egress/SSRF checks pass and is local-session only.
    */
   use(hooks: SessionHooks, options?: SessionHookOptions): () => void {
-    if (this.retirement) throw new Error(`session ${this.lease.leaseId} is closed`);
+    this.#assertOpen();
     if (hooks.onRequest && !(this.#control instanceof QuietBrowserControl)) {
       throw new UnsupportedRemoteOperationError("use({ onRequest })");
     }
@@ -534,8 +571,11 @@ export class BrowserSession {
    * Hands raw CDP to an outside controller. `exclusive` (default) holds the baton: `goto`/`act`/`run`
    * refuse with `controller_busy` until `release()` (or the endpoint's TTL) returns it.
    */
-  async attach(options: AttachControllerOptions = {}): Promise<AttachedController> {
+  async attach(options: AttachControllerOptions = {}): Promise<AttachedCdpController> {
+    this.#assertOpen();
     const mode = options.mode ?? "exclusive";
+    const role: ControlRole = mode === "exclusive" ? "owner" : "observer";
+    resolveCompatibility(role, options.compatibility);
     const holder = {};
     if (mode === "exclusive") {
       if (this.#baton) throw new ActionRefusalError("controller_busy", "an exclusive controller is attached");
@@ -544,8 +584,9 @@ export class BrowserSession {
     let endpoint: CdpBridgeEndpoint;
     try {
       endpoint = await this.openCdpEndpoint({
-        role: mode === "exclusive" ? "owner" : "observer",
+        role,
         ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
+        ...(options.compatibility ? { compatibility: options.compatibility } : {}),
       });
     } catch (error) {
       if (this.#baton === holder) this.#baton = null;
@@ -566,8 +607,11 @@ export class BrowserSession {
     return {
       mode,
       role: endpoint.role,
+      compatibility: endpoint.compatibility,
       httpUrl: endpoint.httpUrl,
       wsUrl: endpoint.wsUrl,
+      wsEndpoint: endpoint.wsEndpoint,
+      headers: endpoint.headers,
       token: endpoint.token,
       expiresAtMs: endpoint.expiresAtMs,
       get released(): boolean {
@@ -605,7 +649,17 @@ export class BrowserSession {
     if (error) throw error;
   }
 
+  #assertOpen(): void {
+    if (this.#closedReason) {
+      throw new SessionClosedError(
+        this.#closedReason,
+        `session ${this.lease.leaseId} is closed (${this.#closedReason})`,
+      );
+    }
+  }
+
   async #ready(): Promise<void> {
+    this.#assertOpen();
     await this.#awaitHookSync();
     if (this.#baton) throw new ActionRefusalError("controller_busy", "an exclusive controller is attached");
   }
@@ -633,7 +687,10 @@ export class BrowserSession {
         },
         audit,
       );
-      if (decision === "end") await this.close("client_ended");
+      if (decision === "end") {
+        this.#closedReason = "gate_ended";
+        await this.close("client_ended");
+      }
     } finally {
       this.#inGate = false;
     }
@@ -686,12 +743,30 @@ export class BrowserSession {
     return receipt;
   }
 
-  snapshot(options?: SnapshotOptions): Promise<PageSnapshot> {
+  async snapshot(options?: SnapshotOptions): Promise<PageSnapshot> {
+    this.#assertOpen();
     return this.runtime.snapshot(options);
   }
 
+  /** Native JS dialogs (alert/confirm/prompt/beforeunload) auto-answered so far, oldest first. Local only. */
+  dialogs(): JavaScriptDialogEvent[] {
+    return this.runtime.dialogs();
+  }
+
+  /** How later dialogs are answered: `dismiss` (default), `accept`, or a handler. Local only. */
+  setDialogPolicy(policy: JavaScriptDialogPolicy): void {
+    this.#assertOpen();
+    this.runtime.setDialogPolicy(policy);
+  }
+
+  /** The `Cookie` header the browser would send to `url` (httpOnly included). Local only. */
+  cookieHeader(url: string): Promise<string | undefined> {
+    return this.runtime.cookieHeader(url);
+  }
+
   /** Page tabs in this lease; exactly one is `active` (the target every other call acts on). */
-  tabs(): Promise<TabInfo[]> {
+  async tabs(): Promise<TabInfo[]> {
+    this.#assertOpen();
     return this.runtime.tabs();
   }
 
@@ -737,6 +812,7 @@ export class BrowserSession {
   }
 
   async act(step: ActionStep, options?: ActOptions): Promise<ActReceipt> {
+    this.#assertOpen();
     await this.#awaitHookSync();
     const receipt = this.#baton
       ? refusedActReceipt(this.lease, step, "controller_busy", "an exclusive controller is attached")
@@ -748,6 +824,7 @@ export class BrowserSession {
 
   /** Hooks: `beforeAction` vets every step up front (any deny refuses the batch); `onGate` runs after. */
   async run(steps: readonly ActionStep[], options?: BatchRunOptions): Promise<BatchActionReceipt> {
+    this.#assertOpen();
     await this.#awaitHookSync();
     if (this.#baton) {
       const busy = refusedBatchReceipt(this.lease, "controller_busy", "an exclusive controller is attached");
@@ -881,7 +958,8 @@ export class BrowserSession {
     return this.runtime.downloads();
   }
 
-  screenshot(): Promise<Uint8Array> {
+  async screenshot(): Promise<Uint8Array> {
+    this.#assertOpen();
     return this.runtime.screenshot();
   }
 
@@ -928,14 +1006,22 @@ export class BrowserSession {
   }
 
   async openCdpEndpoint(options: OpenCdpEndpointOptions = {}): Promise<CdpBridgeEndpoint> {
+    this.#assertOpen();
+    const role: ControlRole = options.role ?? "owner";
+    const compatibility = resolveCompatibility(role, options.compatibility);
     if (this.#control instanceof RemoteBrowserControl && this.provider instanceof RemoteLeaseProvider) {
       const remoteCtrl = this.#control;
-      const role: ControlRole = options.role ?? "owner";
-      const issued = await remoteCtrl.issueControlGrant({
-        op: "issue",
-        scope: role === "observer" ? "cdp_observer" : "cdp_owner",
-        ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
-      });
+      const ttl = options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {};
+      const issued = await remoteCtrl.issueControlGrant(
+        role === "observer"
+          ? { op: "issue", scope: "cdp_observer", ...ttl }
+          : {
+              op: "issue",
+              scope: "cdp_owner",
+              ...ttl,
+              ...(options.compatibility ? { compatibility } : {}),
+            },
+      );
       if (issued.endpoint.scope !== "cdp_owner" && issued.endpoint.scope !== "cdp_observer") {
         throw new Error("Unexpected endpoint scope returned for CDP grant");
       }
@@ -955,18 +1041,17 @@ export class BrowserSession {
         leaseId: this.lease.leaseId,
         generation: this.lease.generation,
         role,
+        compatibility,
         port: Number(base.port || (base.protocol === "https:" ? 443 : 80)),
         httpUrl,
         wsUrl,
+        wsEndpoint: wsUrl,
+        headers: bearerHeaders(issued.grant.token),
         tokenId: issued.grant.grantId,
         token: issued.grant.token,
-        tokenHash: "",
         expiresAtMs: issued.grant.expiresAtMs,
         get isClosed(): boolean {
           return endpointClosed;
-        },
-        get activeConnections(): number {
-          return 0;
         },
         revoke(): void {
           void closeEndpoint();
@@ -975,7 +1060,6 @@ export class BrowserSession {
       };
     }
 
-    const role: ControlRole = options.role ?? "owner";
     let targetControl: BrowserControl;
     let token: ScopedControlToken;
     let ownsControl = false;
@@ -1013,7 +1097,7 @@ export class BrowserSession {
         generation: this.lease.generation,
         role,
         tokenHash: token.tokenHash,
-        allowRawRuntimeEnable: Boolean(options.allowRawRuntimeEnable),
+        allowRawRuntimeEnable: Boolean(options.allowRawRuntimeEnable) || compatibility === "playwright",
         ...(allowedDownloadDir ? { allowedDownloadDir } : {}),
         deadlineMs: effectiveDeadline,
         ...(options.onAudit ? { onAudit: options.onAudit } : {}),
@@ -1038,9 +1122,12 @@ export class BrowserSession {
       leaseId: bridge.leaseId,
       generation: bridge.generation,
       role: bridge.role,
+      compatibility,
       port: bridge.port,
       httpUrl: bridge.httpUrl,
       wsUrl: bridge.wsUrl,
+      wsEndpoint: bridge.wsUrl,
+      headers: bearerHeaders(token.token),
       tokenId: token.tokenId,
       token: token.token,
       tokenHash: token.tokenHash,
@@ -1070,6 +1157,7 @@ export class BrowserSession {
   }
 
   async openLiveView(options: OpenLiveViewOptions = {}): Promise<LiveViewEndpoint> {
+    this.#assertOpen();
     const mode: LiveViewMode = options.mode ?? "watch";
     if (this.#control instanceof RemoteBrowserControl) {
       const remoteCtrl = this.#control;
@@ -1276,6 +1364,7 @@ export class BrowserSession {
     if (this.retirement) {
       return { ...this.retirement, idempotentReplay: true };
     }
+    this.#closedReason ??= reason;
     this.#hooks.close();
     await Promise.allSettled([...this.#controllers].map((release) => release()));
     const endpoints = [...this.endpointClosers];

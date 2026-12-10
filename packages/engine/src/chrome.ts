@@ -16,7 +16,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import type { ChromeDisplayMode, ChromeGraphicsMode, RenderProfile } from "@belljar/contracts";
+import {
+  BelljarError,
+  type ChromeDisplayMode,
+  type ChromeGraphicsMode,
+  type RenderProfile,
+} from "@belljar/contracts";
 
 const CHROME_CANDIDATES = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -200,6 +205,66 @@ const SAFE_DISABLED_CHROME_FEATURES = [
   "DialMediaRouteProvider",
 ] as const;
 
+/**
+ * Switches Belljar owns: routing through the egress broker, the CDP pipe, the profile directory, WebRTC's
+ * proxied-UDP policy, and the sandbox. An extra arg that repeats one would silently win (Chrome keeps the
+ * last value) and bypass the broker. Extensions are refused too: an extension's proxy setting outranks the
+ * command line, and helper-process launchers would run outside the sandbox.
+ */
+const RESERVED_CHROME_SWITCHES: ReadonlySet<string> = new Set([
+  "proxy-server",
+  "proxy-bypass-list",
+  "no-proxy-server",
+  "proxy-pac-url",
+  "proxy-auto-detect",
+  "host-resolver-rules",
+  "host-rules",
+  "disable-web-security",
+  "remote-debugging-port",
+  "remote-debugging-pipe",
+  "remote-debugging-address",
+  "remote-allow-origins",
+  "user-data-dir",
+  "ignore-certificate-errors",
+  "ignore-certificate-errors-spki-list",
+  "webrtc-ip-handling-policy",
+  "force-webrtc-ip-handling-policy",
+  "load-extension",
+  "disable-extensions-except",
+  "no-sandbox",
+  "disable-setuid-sandbox",
+  "disable-site-isolation-trials",
+  "renderer-cmd-prefix",
+  "utility-cmd-prefix",
+  "browser-subprocess-path",
+  "gpu-launcher",
+  "remote-debugging-io-pipes",
+]);
+
+export class ChromeArgRejectedError extends BelljarError {
+  readonly code = "CHROME_ARG_REJECTED" as const;
+  readonly arg: string;
+
+  constructor(arg: string, detail: string) {
+    super(`Chrome extra arg rejected (${detail}): ${arg}`);
+    this.name = "ChromeArgRejectedError";
+    this.arg = arg;
+  }
+}
+
+/** Throws `ChromeArgRejectedError` for any extra arg that would override a reserved switch. */
+export function assertSafeChromeExtraArgs(extraArgs: readonly string[]): void {
+  for (const arg of extraArgs) {
+    if (typeof arg !== "string") throw new ChromeArgRejectedError(String(arg), "not a string");
+    // Chromium reads `--name` and `-name` case-insensitively; anything else is a URL or file it would open.
+    const match = /^--?([^=]*)/.exec(arg);
+    if (!match) throw new ChromeArgRejectedError(arg, "only switches are allowed");
+    const name = (match[1] ?? "").toLowerCase();
+    if (name === "") throw new ChromeArgRejectedError(arg, "switch terminator is not allowed");
+    if (RESERVED_CHROME_SWITCHES.has(name)) throw new ChromeArgRejectedError(arg, "reserved switch");
+  }
+}
+
 export function buildChromeArgs(options: LaunchChromeOptions, userDataDir: string): string[] {
   const width = options.renderProfile.viewport?.width ?? 1280;
   const height = options.renderProfile.viewport?.height ?? 720;
@@ -260,6 +325,7 @@ export function buildChromeArgs(options: LaunchChromeOptions, userDataDir: strin
   const disabledFeatures = new Set<string>(SAFE_DISABLED_CHROME_FEATURES);
   const passthroughExtraArgs: string[] = [];
   if (options.extraArgs?.length) {
+    assertSafeChromeExtraArgs(options.extraArgs);
     for (const extraArg of options.extraArgs) {
       if (extraArg.startsWith("--disable-features=")) {
         const rawList = extraArg.slice("--disable-features=".length);

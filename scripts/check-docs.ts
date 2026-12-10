@@ -29,7 +29,7 @@ const pkgs: PkgMeta[] = readdirSync(packagesDir)
 
 const errors: string[] = [];
 
-const dagFiles = ["docs/ARCHITECTURE.md", "CONTRIBUTING.md"];
+const dagFiles = ["docs/ARCHITECTURE.md"];
 for (const rel of dagFiles) {
   const content = readFileSync(join(root, rel), "utf8");
   if (content.includes("9-Package") || content.includes("9-package")) {
@@ -102,8 +102,8 @@ for (const rel of staleTermDocs) {
   }
 }
 
-function listTrackedMarkdownFiles(): string[] {
-  const out = execFileSync("git", ["ls-files", "-z", "--", "*.md"], { cwd: root });
+function listTrackedFiles(...patterns: string[]): string[] {
+  const out = execFileSync("git", ["ls-files", "-z", "--", ...patterns], { cwd: root });
   return out
     .toString("utf8")
     .split("\0")
@@ -214,7 +214,16 @@ function extractMarkdownLinks(content: string): MarkdownLink[] {
   return links;
 }
 
-const trackedMdFiles = listTrackedMarkdownFiles();
+const EM_DASH = "\u2014";
+for (const rel of listTrackedFiles("*.md", "*.html")) {
+  const lines = readFileSync(join(root, rel), "utf8").split(/\r?\n/);
+  lines.forEach((line, idx) => {
+    if (line.includes(EM_DASH))
+      errors.push(`${rel}:${idx + 1}: contains an em dash (U+2014); rewrite the sentence`);
+  });
+}
+
+const trackedMdFiles = listTrackedFiles("*.md");
 const anchorCache = new Map<string, Set<string>>();
 
 function getAnchorsForFile(absPath: string): Set<string> {

@@ -1,25 +1,24 @@
-# Third-Party Software & Licensing Boundaries
+# Third-party software and licenses
 
-Belljar itself is licensed under the **Apache License, Version 2.0** (`LICENSE`).
-At runtime and during optional Linux Firecracker rootfs builds, it interacts with external software governed by separate licenses and terms.
+Belljar is licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). At runtime, and when you build the optional Linux Firecracker rootfs, it works with outside software under separate licenses and terms.
 
-## Google Chrome (Bring-Your-Own Binary — Not Redistributed)
+## Google Chrome (bring your own, not redistributed)
 
-- **Belljar does not bundle, commit, host, or redistribute Google Chrome.**
+- Belljar does not bundle, commit, host or redistribute Google Chrome.
 - Google Chrome is proprietary software distributed by Google under the [Google Chrome Terms of Service](https://www.google.com/chrome/terms/).
-- Locally, Belljar launches a Google Chrome binary installed by the user (auto-detected or configured via `BELLJAR_CHROME_PATH`).
-- For optional Linux Firecracker microVM rootfs builds, `packages/sandbox/rootfs/build-rootfs.sh` accepts a user-supplied `--chrome-deb` (or fetches the package on the user's own host during image build). **Images and Firecracker snapshots you build with Google Chrome contain Google Chrome under Google's terms — do not commit, publish, or redistribute them.**
-- **Chromium** is BSD-licensed and technically redistributable, and may work for basic browsing, but is **not supported** for Belljar's strict 55-signal Google Chrome oracle parity guarantee (for example, Chromium lacks the `"Google Chrome"` Client Hints brand).
+- Locally, Belljar launches the Google Chrome you installed (auto-detected, or set `BELLJAR_CHROME_PATH`).
+- For the optional Firecracker rootfs, `packages/sandbox/rootfs/build-rootfs.sh` takes a `--chrome-deb` you supply, or downloads the package on your own host during the build. Images and Firecracker snapshots you build this way contain Google Chrome under Google's terms. Don't commit, publish or redistribute them.
+- Chromium (BSD-3-Clause and bundled third-party licenses) may work for basic browsing but is not supported: the 55-signal self-check expects Google Chrome (for example, Chromium lacks the `"Google Chrome"` Client Hints brand).
 
-## Ubuntu Base Userspace (Not Vendored)
+## Ubuntu base userspace (not vendored)
 
-- `packages/sandbox/rootfs/build-rootfs.sh` constructs the Ubuntu 24.04 (`noble`) rootfs locally from the user's configured Ubuntu mirror (`debootstrap` or `docker`). No Ubuntu base packages or binaries are vendored in this repository.
+`packages/sandbox/rootfs/build-rootfs.sh` builds the Ubuntu 24.04 (`noble`) rootfs locally from your configured Ubuntu mirror (`debootstrap` or `docker`). No Ubuntu packages or binaries are vendored in this repository.
 
-## Desktop Font Corpus (Pulled from Ubuntu Mirrors at Build Time)
+## Fonts (pulled from Ubuntu mirrors at build time)
 
-`packages/sandbox/rootfs/build-rootfs.sh` installs only free/open-licensed font packages from Ubuntu mirrors (never vendored in git):
+`packages/sandbox/rootfs/build-rootfs.sh` installs only free or open-licensed font packages from Ubuntu mirrors. None are vendored in git.
 
-| Ubuntu Package                              | License                                      |
+| Ubuntu package                              | License                                      |
 | ------------------------------------------- | -------------------------------------------- |
 | `fonts-liberation`                          | SIL Open Font License (OFL-1.1)              |
 | `fonts-dejavu-core`, `fonts-dejavu-extra`   | Bitstream Vera / DejaVu License (permissive) |
@@ -27,9 +26,9 @@ At runtime and during optional Linux Firecracker rootfs builds, it interacts wit
 | `fonts-ubuntu`                              | Ubuntu Font Licence (UFL-1.0)                |
 | `fonts-freefont-ttf`                        | GNU GPLv3+ with Font Exception               |
 
-> **Policy:** Never add `ttf-mscorefonts-installer` (Microsoft Core Fonts) to the rootfs builder or image recipes. Its EULA prohibits redistribution of packaged images.
+Never add `ttf-mscorefonts-installer` (Microsoft Core Fonts) to the rootfs builder or image recipes. Its EULA forbids redistributing packaged images.
 
-## Firecracker & Linux Kernel (Optional Sandbox)
+## Firecracker and the Linux kernel (optional sandbox)
 
-- [Firecracker](https://github.com/firecracker-microvm/firecracker) is Apache-2.0 and brought by the host operator.
-- The guest Linux kernel (`vmlinux`) is GPL-2.0 and brought by the host operator.
+- [Firecracker](https://github.com/firecracker-microvm/firecracker) is Apache-2.0 and supplied by the host operator.
+- The guest Linux kernel (`vmlinux`) is GPL-2.0 and supplied by the host operator.

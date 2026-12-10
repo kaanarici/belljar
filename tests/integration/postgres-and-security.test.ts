@@ -204,7 +204,7 @@ describe("Fleet + Daemon security, service auth, and operability integration", (
     const clientKeyB = "belljar_sk_client_beta_edge_only_222222";
 
     const mock = createFastMockBackend("svc-node-1", "boot-svc-1");
-    // Daemon holds ZERO client API keys — only routerServiceTokens + capacity key.
+    // Daemon holds no client API keys, only routerServiceTokens + capacity key.
     const daemon = startDaemon({
       nodeId: "svc-node-1",
       bootId: "boot-svc-1",

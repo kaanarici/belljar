@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { EncryptedProfileMetadata, EncryptedProfileRecord, ProfileBundleData } from "@belljar/contracts";
+import { BelljarError } from "@belljar/contracts";
 
 export type ProfileAuthErrorReason =
   | "invalid_key"
@@ -23,7 +24,7 @@ export type ProfileAuthErrorReason =
   | "profile_revoked"
   | "invalid_ciphertext";
 
-export class ProfileAuthError extends Error {
+export class ProfileAuthError extends BelljarError {
   readonly code = "PROFILE_AUTH_FAILED";
   readonly reason: ProfileAuthErrorReason;
   readonly profileId: string;
@@ -40,7 +41,7 @@ export class ProfileAuthError extends Error {
   }
 }
 
-export class ProfileVersionConflictError extends Error {
+export class ProfileVersionConflictError extends BelljarError {
   readonly code = "PROFILE_VERSION_CONFLICT";
   readonly principalId: string;
   readonly profileId: string;

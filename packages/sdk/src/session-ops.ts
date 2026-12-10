@@ -18,6 +18,8 @@ import {
   type HandoffEvent,
   type HandoffReason,
   type HandoffState,
+  type JavaScriptDialogEvent,
+  type JavaScriptDialogPolicy,
   type NavigateOptions,
   type NavigateResult,
   type NetworkReceipt,
@@ -66,6 +68,9 @@ export interface SessionOpsFacade {
   readonly isNetworkDomainEnabled: boolean;
   goto(url: string, options?: NavigateOptions): Promise<NavigateResult>;
   snapshot(options?: SnapshotOptions): Promise<PageSnapshot>;
+  dialogs(): JavaScriptDialogEvent[];
+  setDialogPolicy(policy: JavaScriptDialogPolicy): void;
+  cookieHeader(url: string): Promise<string | undefined>;
   watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void>;
   startTraceRecording(options?: SessionTraceOptions): SessionTraceHandle;
   tabs(): Promise<TabInfo[]>;
@@ -122,6 +127,9 @@ export function createLocalSessionOps(runtime: RuntimeSession): SessionOpsFacade
     },
     goto: (url, options) => runtime.goto(url, options),
     snapshot: (options) => runtime.snapshot(options),
+    dialogs: () => runtime.dialogs(),
+    setDialogPolicy: (policy) => runtime.setDialogPolicy(policy),
+    cookieHeader: (url) => runtime.cookieHeader(url),
     watch: (options) => runtime.watch(options),
     startTraceRecording: (options) => runtime.startTraceRecording(options),
     tabs: () => runtime.tabs(),
@@ -260,6 +268,15 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     async snapshot(options = {}) {
       const reply = await control.callOp("snapshot", options, randomUUID());
       return attachSnapshotHelpers(reply.value);
+    },
+    dialogs() {
+      throw new UnsupportedRemoteOperationError("dialogs");
+    },
+    setDialogPolicy() {
+      throw new UnsupportedRemoteOperationError("setDialogPolicy");
+    },
+    async cookieHeader() {
+      throw new UnsupportedRemoteOperationError("cookieHeader");
     },
     // The daemon's snapshot op advances the agent's snapshot id and diff baseline, which would turn pinned
     // acts stale, so remote watch refuses until the wire has a read-only snapshot op.

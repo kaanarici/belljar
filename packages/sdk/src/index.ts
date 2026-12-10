@@ -22,6 +22,7 @@ export type {
   BootMode,
   BrowserControl,
   CapturedApiExchange,
+  CdpCompatibilityMode,
   ControlCapability,
   ControlRole,
   DownloadReceipt,
@@ -63,6 +64,11 @@ export type {
   HostAdmissionSnapshot,
   InterceptedRequest,
   IsolationClass,
+  JavaScriptDialogDecision,
+  JavaScriptDialogEvent,
+  JavaScriptDialogInfo,
+  JavaScriptDialogPolicy,
+  JavaScriptDialogType,
   LeaseProvider,
   LeaseState,
   LiveViewMode,
@@ -99,6 +105,7 @@ export type {
   SecretHandle,
   SecretResolver,
   SecretScopeOptions,
+  SecretType,
   SecretVaultErrorCode,
   SessionCookieState,
   SessionHookOptions,
@@ -120,9 +127,11 @@ export type {
 } from "@belljar/contracts";
 export {
   ActionUnknownAfterDispatchError,
+  BelljarError,
   ControlAuthError,
   EgressRefusedError,
   narrowEgressPolicy,
+  REFUSAL_HOOK_REASONS,
   SecretVaultError,
   StaleGenerationError,
   TabError,
@@ -234,6 +243,12 @@ export {
   type OpenSessionOptions,
   type OpenSessionProfileOptions,
 } from "./browser.ts";
+export {
+  type LeaseRefusal,
+  LeaseRefusedError,
+  SessionClosedError,
+  type SessionClosedReason,
+} from "./errors.ts";
 export { HibernationHandleError, type HibernationHandleErrorCode } from "./hibernate.ts";
 export {
   createParkedSession,
@@ -251,6 +266,7 @@ export {
   validateRemoteEndpointUrl,
 } from "./remote-provider.ts";
 export {
+  type AttachedCdpController,
   BrowserSession,
   type CdpBridgeEndpoint,
   type HandoffEndpoint,

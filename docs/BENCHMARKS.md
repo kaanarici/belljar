@@ -14,6 +14,8 @@ This page backs every number in the [README](../README.md). Belljar keeps three 
 - Where an in-repo command produces the number, it's listed. Where the harness was a one-off script against the public SDK or HTTP API, the page says so and describes the steps.
 - Failed and timed-out attempts stay in every denominator.
 - No CAPTCHA, Turnstile or anti-bot challenge was solved, clicked or waited out in any run.
+- Sample sizes are small (often n = 2 to 6). Percentiles are nearest-rank, so at these sizes a "p95" is the slowest sample. Read every number as indicative, not as an SLO.
+- Token counts are estimates: characters divided by 4 (`estimateTokens` in `packages/runtime/src/snapshot.ts`), not a real tokenizer.
 
 ## Environments
 
@@ -32,10 +34,10 @@ Live public-web runs on the macOS host used a commercial **US residential** HTTP
 | `bun run bench`                                                                       | Loopback synthetic suite: warm acquire → ready, first navigation, `snapshot()`/`click()`/`fill()`/`type()` latency, lifecycle, batched `run()` under injected RTT, plus the post-runtime oracle and torture suite                                                                                                                                                                                  |
 | `bun run bench:live -- --cohort direct\|isp\|residential --sites N [--flows]`         | Live public-web matrix (30 sites in-repo: docs, pricing pages, directories, news, commerce), full vs asset-stripped loads. `residential` and `isp` read the upstream proxy from `BELLJAR_LIVE_PROXY_URL`                                                                                                                                                                                           |
 | `bun run oracle -- --strict`                                                          | 55-signal diff of a Belljar-driven session against the **same Chrome binary launched without automation** (TLS ClientHello, HTTP/2 settings, headers, `navigator`, UA-CH, WebGL, screen geometry, main-world invariance after `snapshot()` + `run()`). It's a self-check, not an external detector. On GPU-less Linux without Lavapipe, 5 WebGL signals report `unavailable`, leaving 50 compared. |
-| `bun run eval`                                                                        | 16 torture scenarios (Shadow DOM, cross-frame hit-testing, `Runtime.enable` absence, egress custody, generation fencing, downloads, live view, handoff), 0 leaked PIDs                                                                                                                                                                                                                             |
+| `bun run eval`                                                                        | 16 torture scenarios (Shadow DOM, cross-frame hit-testing, `Runtime.enable` absence, egress policy, generation fencing, downloads, live view, handoff), 0 leaked PIDs                                                                                                                                                                                                                              |
 | `cc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o prewarm-cache` | Builds the page-cache prewarm helper. It prints JSON timings per file.                                                                                                                                                                                                                                                                                                                             |
 
-### Denominator-honesty contract
+### Denominator rules
 
 Enforced by [packages/evals/test/bench-honesty.test.ts](../packages/evals/test/bench-honesty.test.ts):
 
@@ -44,6 +46,8 @@ Enforced by [packages/evals/test/bench-honesty.test.ts](../packages/evals/test/b
 - Every report stamps `fixtureScope`, Chrome version, the 64-hex `engineDigest`, OS/arch and `leakedPids`. Any leaked PID fails the run.
 
 ## Detectors and protocol fidelity
+
+These rows are protocol-fidelity diagnostics. They show that a Belljar session presents the same Chrome a person would run, with no extra automation traces. They are not an anti-bot guarantee: whether a site admits a browser depends far more on its exit IP, history and behaviour than on anything measured here. Belljar does not solve or bypass challenges.
 
 | Check                                                                                                                            | Result                                                                                                                                                      | Setup                                                                                                                                             | Date       |
 | -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
@@ -62,6 +66,8 @@ Notes:
 **Reproduce.** Open a session with `allow: ["*"]` (or a daemon started with `--backend firecracker --fc-xvfb --fc-lavapipe` for the KVM rows), `goto()` each page, wait for network idle, and read the result table from `snapshot()`. The WebRTC probe is a page script that creates an `RTCPeerConnection` with a STUN server and counts `icecandidate` events until gathering completes. For the HTTP/3 row, configure `FirecrackerLeaseProvider` with `egressTransport: "netns_tap"` and `netnsTap: { upstreamExit: { mode: "direct_nat" }, allowIpOnlyDomainPolicy: true }` (or pass `--fc-egress-transport netns_tap --fc-netns-allow-ip-only-domain-policy` to the daemon), then load the trace page three times in one session.
 
 ## Protected public sites
+
+These panels are diagnostics for `detectHandoff()` and for how a stock-looking Chrome fares on a residential exit. They are single visits from one exit on one day, so a pass or fail on any one site says little. They are not a claim that Belljar gets past bot protection.
 
 **Method (both panels).** macOS host, local Chrome 158, host broker with the US residential exit described above. `allowPublicInternet: true`, `followOffsiteRedirects: true`, images, fonts and media stripped, 15 s `domcontentloaded` timeout, one cold pass per site. A site counts as **usable** when it returned HTTP 200 with real page content (visible text and snapshot nodes) and no challenge. Each `detectHandoff()` verdict was compared with the observed outcome: status code, page text and vendor headers such as `cf-mitigated`, `x-datadome` or `x-kpsdk-ct`.
 
@@ -92,7 +98,7 @@ This uses the site list from the BrowserArena stealth panel with Belljar's own h
 
 - **8/15 (53.3%)** usable overall, **8/14 (57.1%)** of reachable sites.
 - `detectHandoff()` was right on **14/14** reachable pages: 6 true positives, 8 true negatives, 0 false positives, 0 false negatives.
-- **Two passes, merged.** The first pass covered all 15 sites. Thirty minutes later, a second pass on a newer build re-ran only the 7 sites that had proxy `CONNECT` errors (bestbuy, target, walmart, kayak) or were misclassified (realtor, loopnet, marriott). The other 8 results carry over from the first pass.
+- **Caveat: two passes, merged.** The first pass covered all 15 sites. Thirty minutes later, a second pass on a newer build re-ran only the 7 sites that had proxy `CONNECT` errors (bestbuy, target, walmart, kayak) or were misclassified (realtor, loopnet, marriott). The other 8 results carry over from the first pass. Because the classifier was fixed between passes and then re-scored on the sites it had missed, the 14/14 `detectHandoff()` figure is optimistic; pass 1 alone had at least 3 misclassifications (at most 11/14).
 - walmart.com loaded through an ISP exit after the residential proxy returned `CONNECT 522`. That was the only failover.
 - ups.com and fedex.com returned full content but had 0 interactive nodes at `domcontentloaded`. Requiring interactive nodes at that moment gives **6/15 (40%)**.
 
@@ -113,8 +119,9 @@ Firecracker daemon with a warm pool of 3 microVMs, Chrome pre-launched inside ea
 | `DELETE` with async reap                   | 2.66 ms   | **3.19 ms**   | 36.85 ms  |
 | **Total**                                  | 149.69 ms | **160.01 ms** | 295.53 ms |
 
+- With N = 6, the p95 column is the slowest of six samples.
 - **What 3.2 ms means.** It's the time until the daemon returns the provisional `200 { reaping: true }`, after revoking the lease's grants and egress. VM teardown continues in the background. A synchronous `DELETE?sync=1` took **98 ms** p50 (N=3) in the same session.
-- **26.6 ms vs 40 ms.** [SANDBOX.md](SANDBOX.md#measured-multi-vm-packing--ksm-pr_set_memory_merge-tradeoff) reports `ready` p50 = **40.0 ms** at N=1. That earlier run opened a fresh tab with `Target.createTarget` during `ready`. The 26.6 ms run reuses a blank tab attached while the VM was warming (6/6 reused). Both are warm-pool hits on the same hardware.
+- **26.6 ms vs 40 ms.** [SANDBOX.md](SANDBOX.md#multi-vm-packing-and-ksm-pr_set_memory_merge) reports `ready` p50 = **40.0 ms** at N=1. That earlier run opened a fresh tab with `Target.createTarget` during `ready`. The 26.6 ms run reuses a blank tab attached while the VM was warming (6/6 reused). Both are warm-pool hits on the same hardware.
 - **Under load it's slower.** In the same session, a run without waiting for refill gave `create → ready` p50 = 69.4 ms (p95 163 ms) and a total of 290.5 ms p50 using `waitUntil: "load"`.
 - A cold microVM (no warm pool) takes about **2.3 s** to `ready` with a warm host page cache, and **3.3 s** with a cold one (see SANDBOX.md).
 
@@ -125,7 +132,7 @@ Firecracker daemon with a warm pool of 3 microVMs, Chrome pre-launched inside ea
 | Config                                 | Per-VM idle PSS (median) | Total PSS       | `ready` p50 / p95    |
 | -------------------------------------- | ------------------------ | --------------- | -------------------- |
 | KSM off                                | 625.3 MiB                | 5,003.9 MiB     | 88.2 / 145.7 ms      |
-| Host KSM on, plain Firecracker         | 627.8 MiB (0 B merged)   | 5,022.9 MiB     | —                    |
+| Host KSM on, plain Firecracker         | 627.8 MiB (0 B merged)   | 5,022.9 MiB     | not measured         |
 | **KSM on + `enableMemoryMerge: true`** | **208.0 MiB**            | **1,676.5 MiB** | **446.1 / 543.5 ms** |
 
 - **3.01×** density = 625 → 208 MiB per VM.
@@ -141,34 +148,41 @@ Firecracker daemon with a warm pool of 3 microVMs, Chrome pre-launched inside ea
 | `vmlinux`              | 44.3 MB | 77.8 ms    | 2.59 ms    | **30.1×** |
 | `rootfs.ext4` (sparse) | 2.68 GB | 1,785.1 ms | 90.9 ms    | **19.6×** |
 
-These ratios measure the host page cache itself. Any full read warms it. The helper's job is to do that read at host boot, before the first lease. The user-visible effect is in [SANDBOX.md](SANDBOX.md#cold-host-page-cache-impact-768-mib-guest-drop_caches3): a cold page cache adds about **1.1 s** to a cold microVM start.
+These ratios measure the host page cache itself. Any full read warms it. The helper's job is to do that read at host boot, before the first lease. The user-visible effect is in [SANDBOX.md](SANDBOX.md#cold-host-page-cache-768-mib-guest-drop_caches3): a cold page cache adds about **1.1 s** to a cold microVM start.
 
 **Reproduce:** `sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'; ./prewarm-cache vmlinux rootfs.ext4; ./prewarm-cache vmlinux rootfs.ext4`.
 
 ### Fork, checkout and hibernation
 
-Linux KVM host (15 GiB RAM, 8 vCPU), Firecracker v1.18, guest Chrome 159, `vsock_connect`, measured on `belljar-guest-v1` (2026-12-10) with stock `HostAdmissionController` defaults and zero env overrides. Rerun with `bun scripts/bench-kvm-density.ts --manifest <signed-manifest.json> --pub <manifest-public-key.pem> --max-clones 40`, which writes `report.md` and `report.json` and records a reason instead of a number for any phase it cannot run.
+Linux KVM host (15 GiB RAM, 8 vCPU), Firecracker v1.18, guest Chrome 159, `vsock_connect`, measured on the `belljar-guest-v1` image (2026-12-10) with stock `HostAdmissionController` defaults and no env overrides. Guests use `memSizeMib: 768` (the bench script's `--mem-mib` default). The daemon's `--fc-mem-mib` defaults to `2048`, so a daemon on defaults uses more RAM per VM than these rows. Rerun with `bun scripts/bench-kvm-density.ts --manifest <signed-manifest.json> --pub <manifest-public-key.pem> --max-clones 40`, which writes `report.md` and `report.json` and records a reason instead of a number for any phase it cannot run.
 
-| Metric                                      | Result                                                                                                                                                                     |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Live copy-on-write fork density             | **41** live Chrome microVMs (40 clones + source) at **43.1 MiB/clone** PSS (`2,491.8 MiB` total PSS), **8.6 GiB** (`8,760 MiB`) host RAM still free, `0` leaks on teardown |
-| Fork latency (`forkLease(id, 2)`)           | **522–540 ms** settled (repeat forks, n = 2); **1.6–2.6 s** first fork after boot (**2,565 ms** under overlapping pool refill); RAM, JS heap, cookies and DOM carried over |
-| Warm tenant-safe checkout (`base_snapshot`) | **47.0 ms** p50 / **55.8 ms** p95 (5/5 pool hits, **110×** faster than **5.18 s** cold boot + Chrome launch); fresh kernel CRNG reseed and fresh Chrome                    |
-| Hibernate / wake                            | **427 ms** to hibernate (`704.2 MiB` sparse / `768 MiB` logical with zero-page hole punching), **0 MiB** RAM while asleep, **202 ms** live wake with no page reload        |
-| Clock sync after 15 s pause                 | **`-1 ms`** (`base_snapshot`), **`+2 ms` / `0 ms`** (`live_fork`), **`-1 ms`** (`hibernation_resume`) against host `CLOCK_REALTIME`                                        |
+| Metric                                      | Result                                                                                                                                                                                              |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Live copy-on-write fork density             | **41** idle Chrome microVMs (40 clones + source on a 3-element page) at **43.1 MiB/clone** PSS (`2,491.8 MiB` total PSS), **8.6 GiB** (`8,760 MiB`) host RAM still free, `0` leaks on teardown      |
+| Fork latency (`forkLease(id, 2)`)           | **522–540 ms** settled (repeat forks, n = 2); **1.6–2.6 s** first fork after boot (**2,565 ms** under overlapping pool refill); RAM, JS heap, cookies and DOM carried over                          |
+| Warm tenant-safe checkout (`base_snapshot`) | **47.0 ms** median / **55.8 ms** max (n = 5, 5/5 pool hits, each on a full pool); fresh kernel CRNG reseed and fresh Chrome. Pool refill takes **~5.5 s** per VM in the background                  |
+| Hibernate / wake                            | **427 ms** to hibernate (`704.2 MiB` sparse / `768 MiB` logical snapshot on disk, zero pages punched out), **0 MiB** RAM while asleep, **202 ms** wake with no page reload (n = 1, warm page cache) |
+| Clock sync after 15 s pause                 | **`-1 ms`** (`base_snapshot`), **`+2 ms` / `0 ms`** (`live_fork`), **`-1 ms`** (`hibernation_resume`) against host `CLOCK_REALTIME`                                                                 |
 
-- Forks share the source's memory, cookies and storage, so they are same-principal only. Checkout from the `base_snapshot` pool is the tenant-safe path.
+- **What the clones do.** Each clone is forked from a source sitting on a 3-element fixture page, runs one tiny in-page echo, and is measured idle. Clones never navigate or load app JS, so this is a best case for copy-on-write sharing. PSS splits each shared page across every process mapping it, so per-clone PSS falls as N grows.
+- **What PSS leaves out.** Fork snapshots live in `/dev/shm` (tmpfs). Snapshot pages no clone has touched use host RAM but show up in no process's PSS, so the 43.1 MiB/clone figure excludes the shared snapshot. The host's free-RAM figure does include it.
+- **41 is where the ladder stopped**, not a measured limit: the run used `--max-clones 40`.
+- **Tenant-safe density is much lower.** An independent idle microVM costs about 625 MiB PSS without KSM (see the KSM table above). Forks share the source's memory, cookies and storage, so they are same-principal only. Checkout from the `base_snapshot` pool is the tenant-safe path.
+- **Checkout vs refill.** Every checkout sample waited for the pool to refill first, so 47 ms is the pool-hit case. With a pool of 2, a third request in a burst waits for a refill (~5.5 s). A cold microVM start without a pool is about 2.3 s with a warm host page cache (see above).
+- **Wake vs cold disk.** Wake ran right after hibernate, so the snapshot was still in the host page cache. A wake from cold disk was not measured.
 - Teardown verified `0` leaked Firecracker/Chrome PIDs, `0` leftover snapshot files, and `0` leftover `/dev/shm/belljar-fork-*` entries.
 
 ### Action cost
 
-`act({ op: "click" })` on a local fixture page issues **7** CDP commands at **98.3 ms** median (macOS host, Chrome 158), down from 13 commands / 158 ms before the action-path rework. With `returnSnapshot: "diff"` it is 7 commands at 95.2 ms. The command budget is enforced by [packages/runtime/test/action-latency-budget.test.ts](../packages/runtime/test/action-latency-budget.test.ts), which prints the median and the exact CDP method list on each run.
+`act({ op: "click" })` on a local fixture page (one paragraph, one button, one input) issues **7** CDP commands at **98.3 ms** median over 5 runs (macOS host, Chrome 158), down from 13 commands / 158 ms before the action path was reworked. With `returnSnapshot: "diff"` it is 7 commands at 95.2 ms. [packages/runtime/test/action-latency-budget.test.ts](../packages/runtime/test/action-latency-budget.test.ts) enforces the command count and prints the median and the CDP method list on each run. It does not enforce the latency, and real pages with waits, scrolling and re-renders will be slower.
 
 ### Snapshot diff token compression
 
-- **99.09% (1,209 → 11 tokens).** Full `snapshot()` vs `snapshot({ diff: true })` after one click on a local fixture page. The result was identical on all 30 leases of the fleet run below. Diff snapshots use a Myers line diff.
-- **93.9% (330 → 20 tokens).** `act` with `returnSnapshot: "diff"` returns the action result and the diff in **one** HTTP round trip (6/6 leases, warm-lifecycle session above).
-- Real pages are bigger. Public pages measured 650–8,600 tokens for a full snapshot (median about 4,250), so absolute savings vary by page and change size.
+Token counts here are characters / 4, not a tokenizer.
+
+- **99.09% (1,209 → 11 tokens).** Full `snapshot()` vs `snapshot({ diff: true })` after one click on a local fixture page. The same deterministic result came back on all 30 leases of the fleet run below; that is one case repeated, not 30 samples. Diff snapshots use a Myers line diff.
+- **93.9% (330 → 20 tokens).** `act` with `returnSnapshot: "diff"` returns the action result and the diff in **one** HTTP round trip on a local fixture (6/6 leases, warm-lifecycle session above).
+- Real pages are bigger and noisier. Public pages measured 650–8,600 tokens for a full snapshot (median about 4,250). On pages with timers, carousels or live counters a diff can be large, so savings vary by page and change size.
 
 ## Fleet and interop
 
@@ -187,16 +201,8 @@ Two Firecracker daemons on one host behind one `FleetRouter`, all on loopback:
 
 Live database, shipped `Bun.sql` adapter, two router replicas, a real local-Chrome daemon:
 
-- **Release-candidate build (2026-12-10):**
-  - **10 concurrent creates** with the same `Idempotency-Key`, 5 per router → all 10 got `201`, one lease ID, daemon `acquireCount = 1`, and `COUNT(*) = 1` in the table.
-  - A v3 table missing required columns raised `PostgresSchemaMismatchError` before any index was created.
-- **Earlier build, same setup (2026-12-10):**
-  - The same duplicate race converged to 1 lease.
-  - A stale-claim takeover fenced out the original router's writes.
-  - Delete-and-recreate with the same key couldn't overwrite across lifetimes (new `incarnation_id`).
-  - Legacy tables with live rows made `ensureSchema()` fail closed.
-  - A per-tenant quota of 2 under 8 concurrent creates admitted exactly 2.
-  - `--database-url` on argv was refused, while `--database-url-file` came up healthy.
+- **10 concurrent creates** with the same `Idempotency-Key`, 5 per router → all 10 got `201`, one lease ID, daemon `acquireCount = 1`, and `COUNT(*) = 1` in the table (2026-12-10).
+- An intent table missing required columns raised `PostgresSchemaMismatchError` before any index was created.
 - **In-repo tests** for this logic run against a mock (`packages/fleet/test/mock-postgres.ts`). They don't replace a live database check.
 
 **Reproduce:** run PostgreSQL 16, start two routers with `--intent-store postgres --database-url-file …`, and fire 10 parallel `POST /v1/leases` with one `Idempotency-Key` split across both.

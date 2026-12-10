@@ -1,6 +1,7 @@
+import { BelljarError } from "./errors.ts";
 import type { LeaseState, RetirementReason, RetirementReceipt, TerminalOutcome } from "./types.ts";
 
-export class StaleGenerationError extends Error {
+export class StaleGenerationError extends BelljarError {
   readonly code = "STALE_GENERATION";
   readonly leaseId: string;
   readonly expectedGeneration: number;
@@ -17,7 +18,7 @@ export class StaleGenerationError extends Error {
   }
 }
 
-export class InvalidLeaseTransitionError extends Error {
+export class InvalidLeaseTransitionError extends BelljarError {
   readonly code = "INVALID_LEASE_TRANSITION";
   readonly leaseId: string;
   readonly from: LeaseState;
@@ -32,7 +33,7 @@ export class InvalidLeaseTransitionError extends Error {
   }
 }
 
-export class LeaseExpiredError extends Error {
+export class LeaseExpiredError extends BelljarError {
   readonly code = "LEASE_EXPIRED";
   readonly leaseId: string;
   readonly deadlineMs: number;

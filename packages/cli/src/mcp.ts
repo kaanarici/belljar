@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { isLoopbackIp, parseTargetUrl } from "@belljar/engine";
 import {
@@ -21,6 +22,7 @@ import {
 import {
   type CliCommandSpec,
   formatCommandUsage,
+  getStringList,
   getTrimmedString,
   parseCommandArgs,
   parsePositiveIntOption,
@@ -32,6 +34,8 @@ const MAX_HTTP_BODY_BYTES = 1024 * 1024;
 const DEFAULT_MAX_SESSIONS = 8;
 const DEFAULT_HTTP_PORT = 8795;
 const MAX_TTL_MS = 60 * 60_000;
+/** Matches the SDK and `belljar browse` lease default. */
+export const DEFAULT_MCP_TTL_MS = 5 * 60_000;
 const DYNAMIC_TOOL_CAP = 12;
 const DYNAMIC_BODY_MAX_CHARS = 64 * 1024;
 const SAFE_FORM_IDENT = /^[A-Za-z0-9_.:-]{1,80}$/;
@@ -93,14 +97,39 @@ interface ToolDef {
   run(args: ToolArgs): Promise<ToolResult>;
 }
 
-class ToolError extends Error {}
+class ToolError extends Error {
+  constructor(
+    message: string,
+    readonly code = "invalid_arguments",
+  ) {
+    super(message);
+  }
+}
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-const textResult = (payload: unknown): ToolResult => ({
-  content: [{ type: "text", text: JSON.stringify(payload) }],
+/** Stable machine code for an error: ToolError codes, then egress refusal reasons, then `code` fields. */
+function errorCode(e: unknown): string {
+  if (e instanceof ToolError) return e.code;
+  if (isRecord(e) || e instanceof Error) {
+    const { reason, code } = e as { reason?: unknown; code?: unknown };
+    if (typeof reason === "string" && reason !== "") return reason;
+    if (typeof code === "string" && code !== "") return code.toLowerCase();
+  }
+  return "tool_failed";
+}
+const jsonBlock = (payload: unknown): ToolContent => ({ type: "text", text: JSON.stringify(payload) });
+const textResult = (payload: unknown): ToolResult => ({ content: [jsonBlock(payload)] });
+const errorResult = (code: string, message: string): ToolResult => ({
+  content: [jsonBlock({ error: { code, message } })],
+  isError: true,
 });
+/** Compact metadata JSON first, then the accessibility tree as its own raw text block (never JSON-escaped). */
+const treeResult = (meta: Record<string, unknown>, tree: string | undefined): ToolResult =>
+  tree === undefined
+    ? textResult(meta)
+    : { content: [jsonBlock({ ...meta, treeChars: tree.length }), { type: "text", text: tree }] };
 
 class ToolArgs {
   constructor(private readonly raw: Record<string, unknown>) {}
@@ -179,18 +208,41 @@ function validateArgs(schema: JsonSchema, raw: unknown): ToolArgs {
   return new ToolArgs(args);
 }
 
-const STEP_FIELDS: Readonly<Record<ActionStep["op"], readonly string[]>> = {
-  goto: ["url", "waitUntil", "timeoutMs"],
-  click: ["target", "snapshotId", "timeoutMs"],
-  fill: ["target", "value", "snapshotId", "timeoutMs"],
-  type: ["target", "text", "delayMs", "snapshotId", "timeoutMs"],
-  press: ["key", "target", "snapshotId", "timeoutMs"],
-  select: ["target", "value", "snapshotId", "timeoutMs"],
-  scroll: ["target", "y", "deltaY", "snapshotId", "timeoutMs"],
-  waitFor: ["selector", "text", "networkIdle", "idleMs", "timeoutMs"],
-  extract: ["selector", "all"],
-  eval: ["fn"],
+/** Per-op fields and the one-line guidance models see in the step schema. */
+const STEP_OPS: Readonly<Record<ActionStep["op"], { fields: readonly string[]; doc: string }>> = {
+  goto: { fields: ["url", "waitUntil", "timeoutMs"], doc: "url (required), waitUntil?" },
+  click: { fields: ["target", "snapshotId", "timeoutMs"], doc: "target" },
+  hover: { fields: ["target", "snapshotId", "timeoutMs"], doc: "target" },
+  fill: {
+    fields: ["target", "value", "secret", "snapshotId", "timeoutMs"],
+    doc: "target + value, or target + secret (vault secret name)",
+  },
+  type: {
+    fields: ["target", "text", "secret", "delayMs", "snapshotId", "timeoutMs"],
+    doc: "target + text (or secret), delayMs?",
+  },
+  press: { fields: ["key", "target", "snapshotId", "timeoutMs"], doc: 'key (e.g. "Enter"), target?' },
+  select: { fields: ["target", "value", "snapshotId", "timeoutMs"], doc: "target + value (option value)" },
+  scroll: {
+    fields: ["target", "y", "deltaY", "snapshotId", "timeoutMs"],
+    doc: "deltaY (relative px) or y (absolute), target?",
+  },
+  back: { fields: ["timeoutMs"], doc: "no fields (history back)" },
+  forward: { fields: ["timeoutMs"], doc: "no fields (history forward)" },
+  upload: {
+    fields: ["target", "files", "snapshotId", "timeoutMs"],
+    doc: "target (file input) + files (absolute paths inside an allowed upload root)",
+  },
+  waitFor: {
+    fields: ["selector", "text", "networkIdle", "idleMs", "timeoutMs"],
+    doc: "one of selector, text, networkIdle; idleMs?",
+  },
+  extract: { fields: ["selector", "all"], doc: "selector?, all? (text of matching nodes)" },
+  eval: { fields: ["fn"], doc: "fn (JS function source; needs --allow-eval)" },
 };
+const STEP_FIELDS = Object.fromEntries(Object.entries(STEP_OPS).map(([op, v]) => [op, v.fields])) as Readonly<
+  Record<ActionStep["op"], readonly string[]>
+>;
 const isStepOp = (v: unknown): v is ActionStep["op"] => typeof v === "string" && v in STEP_FIELDS;
 
 function parseStep(raw: unknown, index: number, allowEval: boolean): ActionStep {
@@ -234,6 +286,15 @@ function parseStep(raw: unknown, index: number, allowEval: boolean): ActionStep 
   };
   const opt = <T>(k: string, v: T | undefined): Record<string, T> => (v === undefined ? {} : { [k]: v });
   const common = { ...opt("snapshotId", n("snapshotId")), ...opt("timeoutMs", n("timeoutMs")) };
+  /** fill/type take literal text or a vault secret name, never both. */
+  const literalOrSecret = (k: "value" | "text"): { literal: string } | { secret: string } => {
+    const literal = s(k);
+    const secret = s("secret");
+    if ((literal === undefined) === (secret === undefined)) {
+      throw new ToolError(`${where}: op "${op}" needs exactly one of "${k}" or "secret"`);
+    }
+    return secret !== undefined ? { secret } : { literal: literal as string };
+  };
 
   switch (op) {
     case "goto": {
@@ -254,12 +315,39 @@ function parseStep(raw: unknown, index: number, allowEval: boolean): ActionStep 
       };
     }
     case "click":
+    case "hover":
       return { op, target: req("target"), ...common };
-    case "fill":
+    case "back":
+    case "forward":
+      return { op, ...opt("timeoutMs", n("timeoutMs")) };
+    case "upload": {
+      const files = raw.files;
+      if (
+        !Array.isArray(files) ||
+        files.length === 0 ||
+        !files.every((f): f is string => typeof f === "string" && f.length > 0)
+      ) {
+        throw new ToolError(`${where}.files must be a non-empty array of absolute paths`);
+      }
+      return { op, target: req("target"), files, ...common };
+    }
     case "select":
       return { op, target: req("target"), value: req("value"), ...common };
-    case "type":
-      return { op, target: req("target"), text: req("text"), ...opt("delayMs", n("delayMs")), ...common };
+    case "fill": {
+      const v = literalOrSecret("value");
+      const target = req("target");
+      return "secret" in v
+        ? { op, target, secret: v.secret, ...common }
+        : { op, target, value: v.literal, ...common };
+    }
+    case "type": {
+      const v = literalOrSecret("text");
+      const target = req("target");
+      const delay = opt("delayMs", n("delayMs"));
+      return "secret" in v
+        ? { op, target, secret: v.secret, ...delay, ...common }
+        : { op, target, text: v.literal, ...delay, ...common };
+    }
     case "press":
       return { op, key: req("key"), ...opt("target", s("target")), ...common };
     case "scroll":
@@ -324,24 +412,54 @@ const objectSchema = (properties: Record<string, JsonSchema>, required: string[]
   additionalProperties: false,
 });
 
-const STEP_ITEM_SCHEMA: JsonSchema = {
-  type: "object",
-  description: "One action. Targets are @eN refs from browser_snapshot (or CSS selectors).",
-  properties: {
-    op: { type: "string", enum: Object.keys(STEP_FIELDS) },
-    target: { type: "string" },
-    value: { type: "string" },
-    text: { type: "string" },
-    key: { type: "string" },
-    url: { type: "string" },
-    selector: { type: "string" },
-    snapshotId: { type: "integer", minimum: 0 },
-    timeoutMs: { type: "integer", minimum: 0 },
-    networkIdle: { type: "boolean" },
-    deltaY: { type: "number" },
-  },
-  required: ["op"],
-};
+function stepItemSchema(allowEval: boolean): JsonSchema {
+  const ops = (Object.keys(STEP_OPS) as ActionStep["op"][]).filter((op) => allowEval || op !== "eval");
+  const guide = ops.map((op) => `${op}: ${STEP_OPS[op].doc}`).join("; ");
+  const forOps = (...names: string[]): string => `Used by ${names.join(", ")}.`;
+  const str = (description: string): JsonSchema => ({ type: "string", description });
+  return {
+    type: "object",
+    description: `One action; set op plus only that op's fields. ${guide}. Targets are @eN refs from browser_snapshot (or CSS selectors). snapshotId and timeoutMs are optional on every targeted op.`,
+    properties: {
+      op: { type: "string", enum: ops },
+      target: str(
+        `@eN ref or CSS selector. ${forOps("click", "hover", "fill", "type", "select", "upload", "press", "scroll")}`,
+      ),
+      value: str(`Literal value. ${forOps("fill", "select")}`),
+      secret: str(
+        `Vault secret name, resolved only on its allowed origin; never echoed. ${forOps("fill", "type")}`,
+      ),
+      text: str(`Text to type, or text to wait for. ${forOps("type", "waitFor")}`),
+      key: str(`Key name such as Enter, Tab, ArrowDown. ${forOps("press")}`),
+      url: str(`Absolute URL. ${forOps("goto")}`),
+      waitUntil: {
+        type: "string",
+        enum: ["commit", "domcontentloaded", "load"],
+        description: forOps("goto"),
+      },
+      selector: str(`CSS selector. ${forOps("waitFor", "extract")}`),
+      files: {
+        type: "array",
+        items: { type: "string" },
+        description: `Absolute file paths inside an allowed upload root. ${forOps("upload")}`,
+      },
+      deltaY: {
+        type: "number",
+        description: `Relative scroll in px (negative scrolls up). ${forOps("scroll")}`,
+      },
+      y: { type: "number", description: `Absolute scroll position in px. ${forOps("scroll")}` },
+      delayMs: { type: "integer", minimum: 0, description: `Per-key delay. ${forOps("type")}` },
+      networkIdle: { type: "boolean", description: forOps("waitFor") },
+      idleMs: { type: "integer", minimum: 0, description: forOps("waitFor") },
+      all: { type: "boolean", description: `Return every match. ${forOps("extract")}` },
+      ...(allowEval ? { fn: str(`JS function source. ${forOps("eval")}`) } : {}),
+      snapshotId: { type: "integer", minimum: 0, description: "Snapshot the @eN refs came from" },
+      timeoutMs: { type: "integer", minimum: 0 },
+    },
+    required: ["op"],
+    additionalProperties: false,
+  };
+}
 
 interface SessionEntry {
   readonly session: BrowserSession;
@@ -361,8 +479,10 @@ const slug = (raw: string): string =>
     .replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "") || "tool";
 
-function claimName(prefix: string, raw: string, taken: Set<string>): string {
-  const base = `${prefix}_${slug(raw)}`.slice(0, 60);
+/** Dynamic tools are namespaced `<sessionId>__<name>` so sessions on the same site never shadow each other. */
+const DYNAMIC_SEPARATOR = "__";
+function claimName(sessionId: string, raw: string, taken: Set<string>): string {
+  const base = `${sessionId}${DYNAMIC_SEPARATOR}${slug(raw)}`.slice(0, 60);
   let name = base;
   for (let i = 2; taken.has(name); i++) name = `${base.slice(0, 63 - String(i).length)}_${i}`;
   taken.add(name);
@@ -519,6 +639,11 @@ export interface McpHandlerOptions {
   allowEval?: boolean;
   /** Lists and runs session-born page form tools (readOnlyHint: false). Off by default. */
   allowDynamicMutations?: boolean;
+  /**
+   * Operator egress ceiling (`belljar mcp --allow`). When set, browser_open may omit `allow` and inherit it,
+   * and any `allow` it does pass must stay inside it.
+   */
+  allowCeiling?: readonly string[];
   /** Receives server-initiated notifications (`notifications/tools/list_changed`). */
   onNotification?: (notification: McpNotification) => void;
 }
@@ -537,6 +662,18 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
   const allowLoopbackEgress = options.allowLoopbackEgress === true;
   const allowEval = options.allowEval === true;
   const allowDynamicMutations = options.allowDynamicMutations === true;
+  const normalizeAllow = (entry: string): string =>
+    entry === "*" ? "*" : (parseTargetUrl(entry)?.origin ?? entry);
+  const ceiling = options.allowCeiling?.length ? options.allowCeiling.map(normalizeAllow) : null;
+  const withinCeiling = (entry: string): boolean => {
+    if (!ceiling) return true;
+    const norm = normalizeAllow(entry);
+    if (ceiling.includes(norm)) return true;
+    const host = norm === "*" ? null : parseTargetUrl(norm)?.hostname;
+    return host !== null && host !== undefined && !isLoopbackHostname(host) && ceiling.includes("*");
+  };
+  const expiresInMs = (entry: SessionEntry): number =>
+    Math.max(0, entry.session.lease.deadlineMs - Date.now());
   const notify = options.onNotification ?? (() => {});
   let toolsRevision = 0;
   const toolsChanged = (): void => {
@@ -556,11 +693,11 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
   };
   const liveEntry = async (id: string): Promise<SessionEntry> => {
     const entry = sessions.get(id);
-    if (!entry) throw new ToolError(`Unknown sessionId "${id}" (see browser_sessions)`);
+    if (!entry) throw new ToolError(`Unknown sessionId "${id}" (see browser_sessions)`, "unknown_session");
     if (entry.session.lease.deadlineMs <= Date.now()) {
       dropSession(id, entry);
       await entry.session.close("completed").catch(() => {});
-      throw new ToolError(`Session "${id}" expired; open a new one`);
+      throw new ToolError(`Session "${id}" expired; open a new one`, "session_expired");
     }
     return entry;
   };
@@ -580,7 +717,6 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       if (sessions.get(id) !== entry) return;
       if (spec) entry.api = { exchanges, endpoints: spec.endpoints };
     }
-    const prefix = `dyn_${id.slice(0, 8)}`;
     const taken = new Set<string>();
     const seen = new Set<string>();
     const next: ToolDef[] = [];
@@ -589,14 +725,14 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       if (ep.method !== "GET" || seen.has(ep.urlTemplate)) continue;
       seen.add(ep.urlTemplate);
       const path = ep.urlTemplate.slice(ep.origin.length);
-      const tool = apiTool(claimName(prefix, `get ${path}`, taken), id, entry, ep);
+      const tool = apiTool(claimName(id, `get ${path}`, taken), id, entry, ep);
       if (tool) next.push(tool);
     }
     // Form tools mutate page state, so they are only advertised when they could actually run.
     for (const tool of allowDynamicMutations ? entry.webTools.filter(isFormTool) : []) {
       if (next.length >= DYNAMIC_TOOL_CAP) break;
       next.push(
-        formTool(claimName(prefix, tool.name, taken), id, entry, tool, (w) => refreshDynamic(id, entry, w)),
+        formTool(claimName(id, tool.name, taken), id, entry, tool, (w) => refreshDynamic(id, entry, w)),
       );
     }
     const signature = (list: readonly ToolDef[]): string =>
@@ -612,19 +748,29 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
     if (!target || (target.protocol !== "http:" && target.protocol !== "https:")) {
       throw new ToolError(`url must be an absolute http(s) URL: ${url}`);
     }
-    const allow = (args.list("allow") ?? []).filter(
+    const requested = (args.list("allow") ?? []).filter(
       (v): v is string => typeof v === "string" && v.trim() !== "",
     );
-    if (allow.length === 0) {
+    if (requested.length === 0 && !ceiling) {
       throw new ToolError(
         'allow must list at least one origin (or "*" for the public internet); egress is deny-by-default',
+        "allow_required",
       );
     }
+    const outside = requested.filter((e) => !withinCeiling(e));
+    if (ceiling && outside.length > 0) {
+      throw new ToolError(
+        `allow entries ${outside.join(", ")} exceed the operator --allow ceiling (${ceiling.join(", ")})`,
+        "allow_outside_ceiling",
+      );
+    }
+    const allow = requested.length > 0 ? requested : [...(ceiling ?? [])];
     for (const entry of allow) {
       const parsed = entry === "*" ? null : parseTargetUrl(entry);
       if (parsed && isLoopbackHostname(parsed.hostname) && !allowLoopbackEgress) {
         throw new ToolError(
           `Loopback origin ${parsed.origin} refused; start the server with --allow-loopback-egress`,
+          "loopback_refused",
         );
       }
     }
@@ -635,7 +781,10 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       await entry.session.close("completed").catch(() => {});
     }
     if (sessions.size + pendingOpens.size >= maxSessions) {
-      throw new ToolError(`Session cap reached (${maxSessions}); close one with browser_close`);
+      throw new ToolError(
+        `Session cap reached (${maxSessions}); close one with browser_close`,
+        "session_cap_reached",
+      );
     }
     browser ??= makeBrowser();
     const egressPolicy: EgressPolicy = {
@@ -643,7 +792,7 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       ...(args.num("maxBytes") !== undefined ? { maxBytes: args.num("maxBytes") } : {}),
     };
     const policy = sessionPolicy(allow, egressPolicy);
-    const opening = browser.open({ allow, egressPolicy, ttlMs: args.num("ttlMs") ?? 10 * 60_000 });
+    const opening = browser.open({ allow, egressPolicy, ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS });
     pendingOpens.add(opening);
     let session: BrowserSession;
     try {
@@ -653,12 +802,14 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
     }
     if (closing) {
       await session.close("pool_shutdown");
-      throw new ToolError("MCP server is shutting down");
+      throw new ToolError("MCP server is shutting down", "shutting_down");
     }
     try {
       const nav = await session.goto(url, { waitUntil: "load", timeoutMs: 30_000 });
       const snap = await session.snapshot({ diff: false });
-      const sessionId = randomUUID();
+      let sessionId: string;
+      do sessionId = `s${randomBytes(6).toString("hex")}`;
+      while (sessions.has(sessionId));
       const entry: SessionEntry = {
         session,
         createdAtMs: Date.now(),
@@ -674,16 +825,19 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         dropSession(sessionId, entry);
         throw error;
       }
-      return textResult({
-        sessionId,
-        url: snap.url,
-        title: snap.title,
-        ...(nav.status !== undefined ? { status: nav.status } : {}),
-        snapshotId: snap.snapshotId,
-        refCount: Object.keys(snap.nodes).length,
-        tree: snap.tree,
-        ...dynamicSummary(entry),
-      });
+      return treeResult(
+        {
+          sessionId,
+          url: snap.url,
+          title: snap.title,
+          ...(nav.status !== undefined ? { status: nav.status } : {}),
+          snapshotId: snap.snapshotId,
+          refCount: Object.keys(snap.nodes).length,
+          expiresInMs: expiresInMs(entry),
+          ...dynamicSummary(entry),
+        },
+        snap.tree,
+      );
     } catch (error) {
       await session.close("completed").catch(() => {});
       throw error;
@@ -693,8 +847,11 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
   const tools: ToolDef[] = [
     {
       name: "browser_open",
-      description:
-        'Open a fresh, isolated Chrome session, navigate to url, and return its accessibility snapshot. Egress is deny-by-default: allow must list origins (or "*" for public internet; private, loopback, and metadata IPs stay blocked).',
+      description: `Open a fresh, isolated Chrome session, navigate to url, and return metadata JSON followed by the raw accessibility tree as a second text block. Egress is deny-by-default: ${
+        ceiling
+          ? `allow defaults to the operator ceiling (${ceiling.join(", ")}) and may only narrow it`
+          : 'allow must list origins (or "*" for public internet)'
+      }; private, loopback, and metadata IPs stay blocked.`,
       inputSchema: objectSchema(
         {
           url: { type: "string", description: "Absolute http(s) URL" },
@@ -710,10 +867,10 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
             type: "integer",
             minimum: 1_000,
             maximum: MAX_TTL_MS,
-            description: "Session lifetime (default 600000)",
+            description: `Session lifetime (default ${DEFAULT_MCP_TTL_MS})`,
           },
         },
-        ["url", "allow"],
+        ceiling ? ["url"] : ["url", "allow"],
       ),
       annotations: { title: "Open browser session", destructiveHint: false, openWorldHint: true },
       run: openSession,
@@ -721,7 +878,7 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
     {
       name: "browser_snapshot",
       description:
-        "Return the page's accessibility tree with stable @eN refs. With search, return only matching lines plus their ancestors (refs are not renumbered).",
+        "Return metadata JSON, then the page's accessibility tree (stable @eN refs) as a raw text block. With search, the second block holds only matching lines plus their ancestors (refs are not renumbered).",
       inputSchema: objectSchema(
         {
           sessionId: sessionIdSchema,
@@ -745,7 +902,8 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
             ...(maxNodes !== undefined ? { snapshotOptions: { maxNodes } } : {}),
           });
           await refreshDynamic(args.need("sessionId"), entry);
-          return textResult(found);
+          const { matchText, ...meta } = found;
+          return treeResult({ ...meta, expiresInMs: expiresInMs(entry) }, matchText);
         }
         const snap = await session.snapshot({
           diff: args.bool("diffOnly") === true,
@@ -753,26 +911,29 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         });
         entry.url = snap.url;
         await refreshDynamic(args.need("sessionId"), entry, snap.webMcpTools);
-        return textResult({
-          ...dynamicSummary(entry),
-          snapshotId: snap.snapshotId,
-          url: snap.url,
-          title: snap.title,
-          diffMode: snap.diffMode,
-          refCount: Object.keys(snap.nodes).length,
-          tree: snap.tree,
-        });
+        return treeResult(
+          {
+            ...dynamicSummary(entry),
+            snapshotId: snap.snapshotId,
+            url: snap.url,
+            title: snap.title,
+            diffMode: snap.diffMode,
+            refCount: Object.keys(snap.nodes).length,
+            expiresInMs: expiresInMs(entry),
+          },
+          snap.tree,
+        );
       },
     },
     {
       name: "browser_act",
       description:
-        "Optionally navigate (gotoUrl), then run action steps (click, fill, type, press, select, scroll, waitFor, extract, goto). Returns per-step receipts and a snapshot diff.",
+        "Optionally navigate (gotoUrl), then run action steps (click, hover, fill, type, press, select, scroll, back, forward, upload, waitFor, extract, goto). Returns per-step receipts as JSON, then the snapshot diff as a raw text block.",
       inputSchema: objectSchema(
         {
           sessionId: sessionIdSchema,
           gotoUrl: { type: "string", description: "Navigate here before running steps" },
-          steps: { type: "array", items: STEP_ITEM_SCHEMA },
+          steps: { type: "array", items: stepItemSchema(allowEval) },
         },
         ["sessionId"],
       ),
@@ -801,30 +962,32 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
           const snap = await session.snapshot({ diff: true });
           entry.url = snap.url;
           await refreshDynamic(sessionId, entry, snap.webMcpTools);
-          return textResult({
-            ...dynamicSummary(entry),
-            ok: navigation?.receipt.outcome === "ok",
-            navigation: navSummary,
-            snapshot: { snapshotId: snap.snapshotId, diffMode: snap.diffMode, tree: snap.tree },
-          });
+          return treeResult(
+            {
+              ...dynamicSummary(entry),
+              ok: navigation?.receipt.outcome === "ok",
+              navigation: navSummary,
+              snapshot: { snapshotId: snap.snapshotId, diffMode: snap.diffMode },
+              expiresInMs: expiresInMs(entry),
+            },
+            snap.tree,
+          );
         }
         const receipt = await session.run(steps, { returnSnapshot: "diff", throwOnRefusal: false });
         entry.url = receipt.url;
         await refreshDynamic(sessionId, entry, receipt.snapshot?.webMcpTools);
-        return textResult({
-          ...compactRun(receipt),
-          ...dynamicSummary(entry),
-          ...(navSummary ? { navigation: navSummary } : {}),
-          ...(receipt.snapshot
-            ? {
-                snapshot: {
-                  snapshotId: receipt.snapshot.snapshotId,
-                  diffMode: receipt.snapshot.diffMode,
-                  tree: receipt.snapshot.tree,
-                },
-              }
-            : {}),
-        });
+        return treeResult(
+          {
+            ...compactRun(receipt),
+            ...dynamicSummary(entry),
+            ...(navSummary ? { navigation: navSummary } : {}),
+            ...(receipt.snapshot
+              ? { snapshot: { snapshotId: receipt.snapshot.snapshotId, diffMode: receipt.snapshot.diffMode } }
+              : {}),
+            expiresInMs: expiresInMs(entry),
+          },
+          receipt.snapshot?.tree,
+        );
       },
     },
     {
@@ -837,6 +1000,37 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         return {
           content: [{ type: "image", data: Buffer.from(png).toString("base64"), mimeType: "image/png" }],
         };
+      },
+    },
+    {
+      name: "browser_tabs",
+      description:
+        "Manage tabs: list (default), new (optional url), switch (targetId), or close (targetId). Returns the tab list afterwards.",
+      inputSchema: objectSchema(
+        {
+          sessionId: sessionIdSchema,
+          action: { type: "string", enum: ["list", "new", "switch", "close"] },
+          url: { type: "string", description: "For new: URL to open (must be allowed by the session)" },
+          targetId: { type: "string", description: "For switch/close: tab targetId from list" },
+        },
+        ["sessionId"],
+      ),
+      annotations: { title: "Manage tabs", destructiveHint: false, openWorldHint: true },
+      run: async (args) => {
+        const entry = await getEntry(args);
+        const { session } = entry;
+        const action = args.str("action") ?? "list";
+        const targetId = (): string => {
+          const id = args.str("targetId");
+          if (!id) throw new ToolError(`action "${action}" requires targetId`);
+          return id;
+        };
+        if (action === "new") await session.newTab(args.str("url"));
+        else if (action === "switch") await session.switchTab(targetId());
+        else if (action === "close") await session.closeTab(targetId());
+        const tabs = await session.tabs();
+        entry.url = tabs.find((t) => t.active)?.url ?? entry.url;
+        return textResult({ action, tabs, expiresInMs: expiresInMs(entry) });
       },
     },
     {
@@ -924,7 +1118,12 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       annotations: { title: "List sessions", readOnlyHint: true, openWorldHint: false },
       run: async () =>
         textResult(
-          [...sessions].map(([sessionId, { url, createdAtMs }]) => ({ sessionId, url, createdAtMs })),
+          [...sessions].map(([sessionId, entry]) => ({
+            sessionId,
+            url: entry.url,
+            createdAtMs: entry.createdAtMs,
+            expiresInMs: expiresInMs(entry),
+          })),
         ),
     },
     {
@@ -944,11 +1143,11 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
   ];
   const toolsByName = new Map(tools.map((t) => [t.name, t]));
   const dynamicOwner = (name: string): { id: string; tool: ToolDef } | undefined => {
-    for (const [id, entry] of sessions) {
-      const tool = entry.dynamic.find((t) => t.name === name);
-      if (tool) return { id, tool };
-    }
-    return undefined;
+    const sep = name.indexOf(DYNAMIC_SEPARATOR);
+    if (sep <= 0) return undefined;
+    const id = name.slice(0, sep);
+    const tool = sessions.get(id)?.dynamic.find((t) => t.name === name);
+    return tool ? { id, tool } : undefined;
   };
 
   const callTool = async (params: Record<string, unknown>): Promise<ToolResult | JsonRpcErrorShape> => {
@@ -956,12 +1155,12 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
     const owner = typeof name === "string" && !toolsByName.has(name) ? dynamicOwner(name) : undefined;
     const tool = typeof name === "string" ? (toolsByName.get(name) ?? owner?.tool) : undefined;
     if (!tool) return { code: -32602, message: `Unknown tool: ${String(name)}` };
-    if (closing) return { content: [{ type: "text", text: "MCP server is shutting down" }], isError: true };
+    if (closing) return errorResult("shutting_down", "MCP server is shutting down");
     try {
       if (owner) await liveEntry(owner.id);
       return await tool.run(validateArgs(tool.inputSchema, params.arguments));
     } catch (error) {
-      return { content: [{ type: "text", text: errorMessage(error) }], isError: true };
+      return errorResult(errorCode(error), errorMessage(error));
     }
   };
 
@@ -987,8 +1186,7 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
           // Only claim list_changed when there is a channel to send it on (stdio, not --http).
           capabilities: { tools: options.onNotification ? { listChanged: true } : {} },
           serverInfo: { name: "belljar", version: "0.1.0" },
-          instructions:
-            "Start with browser_open (allow-list required). Use browser_snapshot with search to find @eN refs, then browser_act. Close sessions with browser_close.",
+          instructions: `Start with browser_open (${ceiling ? "allow defaults to the operator ceiling" : "allow-list required"}). Use browser_snapshot with search to find @eN refs, then browser_act. Snapshots arrive as a metadata JSON block followed by the raw tree. Sessions expire after ${DEFAULT_MCP_TTL_MS / 60_000} minutes by default; close them with browser_close.`,
         });
       }
       case "ping":
@@ -1243,6 +1441,12 @@ export const MCP_COMMAND: CliCommandSpec = {
       valueName: "<n>",
       help: `Concurrent session cap (default: ${DEFAULT_MAX_SESSIONS})`,
     },
+    allow: {
+      type: "string",
+      multiple: true,
+      valueName: "<origin>",
+      help: "Operator egress ceiling (repeatable; '*' = public internet). browser_open may then omit allow",
+    },
     "allow-loopback-egress": {
       type: "boolean",
       help: "Let browser_open allow-lists include loopback origins",
@@ -1252,8 +1456,24 @@ export const MCP_COMMAND: CliCommandSpec = {
       type: "boolean",
       help: "Expose session-born page form tools (readOnlyHint: false) that submit forms",
     },
+    "print-config": {
+      type: "boolean",
+      help: "Print a Claude Desktop / Cursor mcpServers JSON snippet for these flags and exit",
+    },
   },
 };
+
+/** `mcpServers` snippet that relaunches this exact server (absolute bun + cli.ts) with the given flags. */
+export function mcpClientConfig(forwardArgs: readonly string[]): Record<string, unknown> {
+  return {
+    mcpServers: {
+      belljar: {
+        command: process.execPath,
+        args: [resolve(import.meta.dir, "cli.ts"), "mcp", ...forwardArgs],
+      },
+    },
+  };
+}
 
 const ARGV_SECRET_FLAGS = new Map([
   ["--auth-token", "--auth-token-file or BELLJAR_MCP_AUTH_TOKEN_FILE"],
@@ -1284,6 +1504,26 @@ export async function runMcpCommand(
   }
   const v = parsed.values;
   const useHttp = v.http === true;
+  const ceiling = getStringList(v.allow).map((e) => e.trim());
+  for (const entry of ceiling) {
+    const target = entry === "*" ? null : parseTargetUrl(entry);
+    if (entry !== "*" && (!target || (target.protocol !== "http:" && target.protocol !== "https:"))) {
+      log(`Invalid --allow: "${entry}" (expected an http(s) origin or "*")`);
+      return 1;
+    }
+    if (target && isLoopbackHostname(target.hostname) && v["allow-loopback-egress"] !== true) {
+      log(`--allow ${target.origin} is loopback; add --allow-loopback-egress`);
+      return 1;
+    }
+  }
+  if (v["print-config"] === true) {
+    if (useHttp) {
+      log("--print-config describes the stdio server; drop --http");
+      return 1;
+    }
+    console.log(JSON.stringify(mcpClientConfig(argv.filter((a) => a !== "--print-config")), null, 2));
+    return 0;
+  }
   const host = getTrimmedString(v.host) ?? "127.0.0.1";
   const portCheck = parsePositiveIntOption("--port", typeof v.port === "string" ? v.port : undefined, 0);
   const sessionsCheck = parsePositiveIntOption(
@@ -1355,6 +1595,7 @@ export async function runMcpCommand(
     allowLoopbackEgress: v["allow-loopback-egress"] === true,
     allowEval: v["allow-eval"] === true,
     allowDynamicMutations: v["allow-dynamic-mutations"] === true,
+    ...(ceiling.length > 0 ? { allowCeiling: ceiling } : {}),
     ...(useHttp ? {} : { onNotification: (n) => process.stdout.write(`${JSON.stringify(n)}\n`) }),
     ...(remote ? { createBrowser: () => createBrowser(remote) } : {}),
   });

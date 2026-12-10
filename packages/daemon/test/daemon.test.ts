@@ -1505,6 +1505,24 @@ describe("Daemon HTTP/WS Lease & Ops Plane", () => {
     }
   });
 
+  test("daemon main fails fast without an API key when stderr is not a TTY", () => {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && !k.startsWith("BELLJAR_")) env[k] = v;
+    }
+    const proc = Bun.spawnSync([process.execPath, join(import.meta.dir, "../src/main.ts"), "--port", "0"], {
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(proc.exitCode).toBe(1);
+    expect(proc.stderr.toString()).toContain(
+      "Set BELLJAR_DAEMON_API_KEY, pass --api-key-file <path>, or pass --ephemeral-dev-key.",
+    );
+    const parsed = parseDaemonCliArgs(["--ephemeral-dev-key"], {});
+    expect(parsed.ok && parsed.config.ephemeralDevKey).toBe(true);
+  });
+
   test("mapRuntimeErrorToHttp classifies CdpConnectionClosedError via instanceof and never maps unrelated 'closed' errors to 410", () => {
     const cdpClosed = mapRuntimeErrorToHttp(new CdpConnectionClosedError("transport_closed"));
     expect(cdpClosed.status).toBe(410);

@@ -643,7 +643,7 @@ export async function connectVsockControl(
 /**
  * Independent host-side UDS listener for Firecracker guest-to-host vsock CID 2 port 5002
  * (`<vsockUdsPath>_5002`). Bridges every guest Chrome proxy connection directly into the
- * always-on host-side HostEgressBroker — completely decoupled from port 5001 control.
+ * always-on host-side HostEgressBroker, completely decoupled from port 5001 control.
  */
 export class VsockEgressListener {
   readonly udsPath: string;

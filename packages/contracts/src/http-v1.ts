@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { BelljarError } from "./errors.ts";
 import type {
   ActionRequestExpectation,
   ActionStep,
@@ -154,7 +156,7 @@ export type LiveViewMode = "watch" | "interactive";
 export type TabErrorReason = "tab_not_found" | "last_tab";
 
 /** Unknown/foreign `targetId`, or an attempt to close the lease's last remaining tab. */
-export class TabError extends Error {
+export class TabError extends BelljarError {
   readonly code = "TAB_ERROR" as const;
   readonly reason: TabErrorReason;
 

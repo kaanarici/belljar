@@ -120,7 +120,7 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
       expect(pwInput).toBeDefined();
       if (!pwInput) throw new Error("Password textbox not found");
 
-      // Fill via secret handle — plaintext must NEVER appear in receipt.
+      // Fill via secret handle: plaintext must NEVER appear in receipt.
       const fillReceipt = await session.act({ op: "fill", target: pwInput, secret: "prod_pw" });
       expect(fillReceipt.effect).toBe("confirmed");
       expect(JSON.stringify(fillReceipt)).not.toContain(secretValue);

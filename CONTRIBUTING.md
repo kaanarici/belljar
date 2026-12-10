@@ -1,59 +1,36 @@
 # Contributing to Belljar
 
-Contributions are welcome under the **Apache License, Version 2.0** (`LICENSE`). By submitting a pull request, you agree that your contributions are licensed under Apache-2.0.
+Contributions are welcome under the Apache License, Version 2.0 ([LICENSE](LICENSE)). Per section 5 of that license, anything you submit in a pull request is licensed under Apache-2.0.
 
 ## Prerequisites
 
-- **Bun >= 1.4.4** (`bun --version`)
-- **Node.js v24+** for verifying the built ESM SDK bundle (`packages/sdk/dist`)
-- **Google Chrome Stable** installed locally (auto-detected, or set `BELLJAR_CHROME_PATH`)
-- On Linux for Firecracker C/script checks: `gcc` and `bash`
-- Do **not** use `npm`; this workspace uses Bun exclusively.
+- Bun 1.4.4 or newer (`bun --version`). Belljar's server code uses Bun-native APIs (`Bun.serve`, `bun:sqlite`, `Bun.sql`, `Bun.udpSocket`), so Node can't run it. Use `bun install`, not `npm`.
+- Google Chrome Stable (auto-detected, or set `BELLJAR_CHROME_PATH`). Many tests launch it.
+- Node.js 24+ only if you want to check the bundled SDK in `packages/sdk/dist`.
+- On Linux, `gcc` and `bash` if you touch the Firecracker C helpers or shell scripts.
 
-## Architecture & 11-Package DAG Rule
+## Package layout
 
-Belljar is organized as a strict 11-package acyclic dependency graph:
+Belljar is 11 workspace packages in a strict acyclic graph. The graph and its rules are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#11-package-dependency-dag). In short:
 
-```text
-L0  contracts  (zero workspace deps, zero runtime deps)
-L1  engine     -> contracts
-L1  fleet      -> contracts
-L2  bridge     -> contracts, engine
-L2  oracle     -> contracts, engine
-L2  runtime    -> contracts, engine
-L2  sandbox    -> contracts, engine
-L3  daemon     -> bridge, contracts, engine, runtime, sandbox
-L3  sdk        -> bridge, contracts, engine, runtime
-L4  evals      -> contracts, engine, oracle, sandbox, sdk
-L5  cli        -> contracts, daemon, engine, evals, fleet, oracle, sdk
-```
+- No import cycles, and no imports between the L2 siblings (`bridge`, `oracle`, `runtime`, `sandbox`).
+- No cross-package `/src/` deep imports. Import other packages through `@belljar/*`.
+- Keep `packages/*/src/index.ts` as explicit named exports. Don't use `export *`.
+- Never commit Google Chrome binaries, rootfs images built with `--chrome-deb`, or proprietary fonts ([THIRD_PARTY.md](THIRD_PARTY.md)).
 
-Rules enforced on every change:
+## Checks
 
-- **Zero circular imports** and **zero cross-sibling imports within L2** (`bridge` / `oracle` / `runtime` / `sandbox`).
-- **Zero cross-package `/src/` deep imports** (`bun run check:boundaries`).
-- Keep `packages/*/src/index.ts` curated with explicit named exports — do not use `export *`.
-- Never commit Google Chrome binaries, `--chrome-deb` rootfs images, or proprietary font packages (`THIRD_PARTY.md`).
-
-## Verification Tiers
-
-Run `bun run check:ci` to execute all local CI gates at once, or run them individually before opening a pull request. To run the full Ubuntu 24.04 x86_64 CI suite in an ephemeral Boat.dev sandbox (including `check:ci`, Node.js ESM verification, shell syntax checks, strict Linux C helper builds, and zero-orphan PID checks), run `bun run ci:boat`:
+Before opening a pull request, run:
 
 ```bash
 bun install
-bun run type-check          # 0 TypeScript errors
-bun run lint                # 0 Biome lint/format issues
-bun run check:boundaries    # DAG, deps, barrels, quiet CDP, suppression bans & hygiene
-bun run check:docs          # Docs match 11-package DAG & all markdown links/anchors resolve
-bun run build               # Clean ESM + .d.ts build for packages/sdk
-bun run test                # All unit & integration suites
-bun run doctor              # Real Chrome cold launch + deny-all egress check
-bun run oracle -- --strict  # 55-signal zero-delta oracle (0 diffs; 50 on GPU-less Linux without Lavapipe)
-bun run eval                # Tier-1 torture suite (0 leaked Chrome PIDs)
-bun run ci:boat             # Full Ubuntu 24.04 x86_64 CI in an ephemeral Boat.dev sandbox
+bun run check:static   # type-check, lint, package boundaries, docs (no Chrome needed)
+bun run check          # check:static plus all tests (several tests launch your local Chrome)
 ```
 
-For Linux sandbox and deploy script edits, `bun run ci:boat` runs these automatically on Ubuntu 24.04 x86_64 (or run them directly on Linux):
+`bun run check:ci` is the full local suite. It adds the SDK build, `doctor` (Chrome cold launch and deny-all egress), the 55-signal self-check (`oracle --strict`; 50 signals on GPU-less Linux) and the 16-scenario torture eval. All of them need Chrome.
+
+If you change Linux sandbox or deploy scripts, also run on Linux:
 
 ```bash
 bash -n packages/sandbox/rootfs/build-rootfs.sh
@@ -63,10 +40,12 @@ gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prctl-merge.c -o /tmp/prctl-
 gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o /tmp/belljar-prewarm-cache
 ```
 
-## Non-Negotiable Invariants
+`bun run ci:boat` is for maintainers. It runs all of the above on Ubuntu 24.04 in a paid Boat.dev sandbox and needs a Boat account. You don't need it to contribute.
 
-1. **Deny-by-default egress**: never weaken SSRF private/loopback/link-local/metadata IP checks, even under `allow: ["*"]` / `allowPublicInternet: true`.
-2. **Quiet CDP**: never call `Runtime.enable` on a page main world; run DOM reads/actions inside `Page.createIsolatedWorld`.
-3. **Zero leaked processes**: every test, eval, and benchmark must leave zero orphan Chrome or VMM PIDs.
-4. **Honest measurements**: never drop failed or timed-out runs from benchmark denominators or tail percentiles.
-5. **No secrets on argv or disk**: router/daemon secrets come from `0600` files or env vars, and intent stores persist non-secret metadata only (never `owner.token`).
+## Rules every change keeps
+
+1. **Deny-by-default egress.** Never weaken the private, loopback, link-local or metadata address checks, even under `allow: ["*"]` or `allowPublicInternet: true`.
+2. **No main-world CDP.** Never call `Runtime.enable` on a page's main world. Run DOM reads and actions in `Page.createIsolatedWorld`.
+3. **No leaked processes.** Every test, eval and benchmark must leave no Chrome or VMM processes behind.
+4. **Keep failures in benchmarks.** Never drop failed or timed-out runs from denominators or percentiles.
+5. **No secrets on argv or disk.** Router and daemon secrets come from `0600` files or environment variables. Intent stores keep non-secret metadata only, never `owner.token`.

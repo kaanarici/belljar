@@ -1,0 +1,151 @@
+---
+name: belljar
+description: Drive a real headless Chrome safely with Belljar (egress allow-lists, @eN snapshot refs and diffs, origin-scoped secrets and TOTP, native dialogs, uploads, traces that replay without an LLM). Use when a task needs a browser: reading or acting on a web page, logging in, filling forms, scraping, or recording a repeatable flow, from the CLI, MCP, or the TypeScript SDK.
+---
+
+# Belljar
+
+Belljar gives you a real headless Chrome with network access the caller controls. Egress is denied unless allowed, secrets are filled by name and never shown to you, and every action returns a receipt.
+
+## Install
+
+Needs Bun 1.4.4+ and Google Chrome (auto-detected, or set `BELLJAR_CHROME_PATH`).
+
+```bash
+git clone https://github.com/kaanarici/belljar.git && cd belljar
+bun install
+bun run doctor            # finds Chrome and checks that egress is denied by default
+alias belljar="bun $PWD/packages/cli/src/cli.ts"
+```
+
+Install this skill for your agent: `npx skills add kaanarici/belljar --skill belljar -g`, or `mkdir -p .agents/skills/belljar && belljar skill > .agents/skills/belljar/SKILL.md`.
+
+## Pick a surface
+
+- **Shell (`belljar browse`)**: one persistent session across commands. Best for quick, interactive work.
+- **MCP (`belljar mcp`)**: the same sessions as `browser_*` tools for Claude Code, Codex, Cursor or OpenCode.
+- **SDK (`@belljar/sdk`)**: full control from a Bun script: hooks, forks, secrets, traces.
+
+## Core loop: observe, act, read the diff
+
+1. Open with an explicit allow-list. Nothing else is reachable.
+2. Snapshot. Every interactive node gets a ref: `@e7` in the page, `@f1e3` inside cross-origin iframe 1.
+3. Act on a ref, ask for `returnSnapshot: "diff"`, and read only what changed.
+4. Re-snapshot after navigation or when an action is refused with `stale_snapshot` or `target_not_found`.
+
+```bash
+belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
+belljar browse snapshot                 # full tree with @eN refs
+belljar browse click @e12               # prints the effect
+belljar browse snapshot --diff          # only lines that changed
+belljar browse fill @e4 --stdin < value.txt   # value never echoed
+belljar browse hover @e9
+belljar browse back
+belljar browse scroll 600
+belljar browse act '{"op":"upload","target":"@e5","files":["/abs/path/report.pdf"]}'
+belljar browse close
+```
+
+Rules that keep you out of trouble:
+
+- **`allow` is required.** `--allow https://site` (repeatable). `*` opens the public web but private, loopback and cloud-metadata addresses stay blocked. Without it, every `goto` is refused (`EgressRefusedError`).
+- **Use refs, not CSS selectors,** and use the newest snapshot's refs. Refs from an old snapshot are refused rather than clicking the wrong thing.
+- **Read receipts.** `effect` tells you what happened (`confirmed`, `partial`, `unverifiable`, `suspected_noop`, `refused`). A refusal names its reason; fix the cause instead of retrying blindly.
+- **Keep snapshots small.** Prefer diffs. In code, `applySnapshotTokenBudget(snap, 3000)` trims static text but keeps every interactive ref.
+
+## SDK
+
+```ts
+import { createBrowser } from "@belljar/sdk";
+
+await using browser = createBrowser();
+await using session = await browser.open({ allow: ["https://example.com"] });
+await session.goto("https://example.com");
+
+const snap = await session.snapshot();
+const more = snap.find({ role: "link", name: "More" });
+const receipt = await session.act({ op: "click", target: more?.ref ?? "" }, { returnSnapshot: "diff" });
+console.log(receipt.effect, receipt.snapshot?.tree);
+```
+
+Steps for `act()`: `goto`, `click`, `hover`, `fill`, `type`, `select`, `press`, `scroll`, `back`, `forward`, `upload`, `waitFor`, `extract`, `eval`. `session.run([...steps])` runs a batch with one receipt.
+
+Errors are typed: `EgressRefusedError`, `ActionRefusalError` (with `reason`), `LeaseRefusedError` (`outcome`, `reason`, `retryAfterMs`), `SessionClosedError` (`reason`, for example `gate_ended`).
+
+## Secrets and TOTP
+
+Never type a password or one-time code yourself. Register it once; fill it by name.
+
+```ts
+browser.registerSecret("app_pw", process.env.APP_PW ?? "", { allowedOrigins: ["https://app.example.com"] });
+browser.registerSecret("app_totp", process.env.APP_TOTP_SEED ?? "", {
+  allowedOrigins: ["https://app.example.com"],
+  type: "totp", // base32 seed; each fill resolves the current 6-digit code
+});
+await session.act({ op: "fill", target: "@e7", secret: "app_pw" });
+await session.act({ op: "fill", target: "@e9", secret: "app_totp" });
+```
+
+The value is resolved only on its allowed origins, redacted from receipts, snapshots and traces, and requests carrying it (or common encodings of it) to any other origin are blocked. Secrets work with the built-in local provider; remote sessions refuse them.
+
+## Native dialogs, uploads, cookies
+
+- `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging. Default is dismiss (and accept `beforeunload`). Change it with `session.setDialogPolicy("accept")` or a handler `(d) => ({ accept: true, promptText: "Ada" })`; read what happened with `session.dialogs()`.
+- Uploads read only from allowed roots: `browser.open({ allow, uploadRoots: ["/abs/dir"] })`. Paths outside them, or with `..`, are refused.
+- `session.cookieHeader(url)` returns the `Cookie` header the browser would send (for credentialed replay).
+
+## Login walls and humans
+
+Register an `onGate` hook to react when a page needs a human (login, challenge, security block):
+
+```ts
+session.use({
+  onGate: async (ctx) => {
+    const live = await ctx.openLiveView({ mode: "interactive" });
+    console.log("Please sign in at", live.url);
+    return ctx.continue(); // or ctx.end(): later calls throw SessionClosedError("gate_ended")
+  },
+});
+```
+
+From the shell, `belljar browse handoff --reason auth_required` pauses the agent so a human can take over.
+
+## Record once, replay without an LLM
+
+```ts
+const rec = session.startTraceRecording({ traceId: "checkout" });
+// ...goto, snapshot, act as usual...
+const signed = await rec.stop(privateKeyPem); // signed .belljartrace
+const workflow = compileTrace(parseAndVerifyTrace(signed.ndjson, publicKeyPem));
+await workflow.run({ session, egressPolicy: { allowedOrigins: ["https://example.com"] } });
+```
+
+Replay matches by role and name and fails closed when the page drifts. Inspect any trace or receipts export with `belljar view run.belljartrace` (self-contained HTML timeline).
+
+## MCP
+
+```json
+{ "mcpServers": { "belljar": { "command": "bun", "args": ["/abs/path/to/belljar/packages/cli/src/cli.ts", "mcp"] } } }
+```
+
+Tools: `browser_open` (pass `allow`), `browser_snapshot`, `browser_act`, `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_sessions`, `browser_close`.
+
+## Playwright escape hatch
+
+When you must run existing Playwright code against a Belljar session:
+
+```ts
+const { wsEndpoint, headers, release } = await session.attach({ compatibility: "playwright" });
+const pw = await chromium.connectOverCDP(wsEndpoint, { headers });
+// ...Playwright work...; goto/act/run on the session refuse with controller_busy until release()
+await release();
+```
+
+`compatibility: "playwright"` enables raw `Runtime.enable`, which pages can detect. Use it only when you need it; the default `quiet` mode keeps Belljar matching plain Chrome on the 55-signal self-check.
+
+## Do not
+
+- Do not use `allow: ["*"]` when you know the sites; list them.
+- Do not paste secrets into `fill` values, prompts, or logs; register them.
+- Do not try to solve or bypass CAPTCHAs. Hand off to a human.
+- Do not keep acting after a refusal without reading its reason.

@@ -274,7 +274,7 @@ export interface NetnsTapSessionLike {
  * Validates that an `EgressPolicy` is honestly enforceable by the `netns_tap` transport.
  *
  * `netns_tap` enforces kernel-level private/metadata SSRF blocking, outbound port 80/443
- * locking, and DNS-level domain gating — NOT HTTP Host / TLS SNI / shared-CDN
+ * locking, and DNS-level domain gating, NOT HTTP Host / TLS SNI / shared-CDN
  * isolation or HTTP body/redirect/SPKI inspection (use default `vsock_connect` for those).
  */
 export function validateNetnsEgressPolicy(

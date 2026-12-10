@@ -108,7 +108,9 @@ export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Pr
   }
   if (typeof Bun === "undefined") {
     throw new Error(
-      "openCdpEndpoint() requires Bun runtime; use connectOverCDP against belljar daemon from Node.js",
+      "openCdpEndpoint() needs the Bun runtime: the local CDP bridge serves its loopback HTTP/WebSocket endpoint " +
+        "with Bun.serve, which Node.js does not have. From Node.js, run `belljar daemon` (or the fleet router) " +
+        "and connect Playwright/Puppeteer with connectOverCDP to the lease's remote /cdp endpoint instead.",
     );
   }
 

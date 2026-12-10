@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { createHmac } from "node:crypto";
 import {
   type ExfilAttemptEvent,
   type ExfilEncoding,
@@ -15,6 +16,44 @@ export const SECRET_SCAN_BODY_LIMIT = 256 * 1024;
 /** Shortest secret prefix redacted when a renderer truncated the value with `…`. */
 const TRUNCATED_PREFIX_MIN = 6;
 const EMPTY = Buffer.alloc(0);
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+/** RFC 6238 defaults that every mainstream authenticator uses. */
+export const TOTP_PERIOD_MS = 30_000;
+const TOTP_DIGITS = 6;
+/** A seed under 80 bits is too weak to be a real TOTP key (RFC 4226 asks for 128, recommends 160). */
+const TOTP_MIN_KEY_BYTES = 10;
+/** Issued codes stay on the tripwire for their own window plus one (clock skew), then only redaction keeps them. */
+const TOTP_TRIPWIRE_WINDOWS = 2;
+const TOTP_REDACTION_KEEP = 16;
+
+/** Decodes an RFC 4648 base32 string (case-insensitive; spaces, dashes, and `=` padding ignored). */
+export function decodeBase32(input: string): Buffer {
+  const clean = input.replace(/[\s=-]/g, "").toUpperCase();
+  const out: number[] = [];
+  let bits = 0;
+  let acc = 0;
+  for (const ch of clean) {
+    const v = BASE32_ALPHABET.indexOf(ch);
+    if (v === -1) throw new SecretVaultError("invalid_secret", "TOTP seed is not valid base32");
+    acc = (acc << 5) | v;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((acc >>> bits) & 0xff);
+    }
+  }
+  return Buffer.from(out);
+}
+
+/** RFC 6238 TOTP (HMAC-SHA1, 30s period, 6 digits) for `key` at `timeMs`. */
+export function generateTotp(key: Uint8Array, timeMs: number = Date.now()): string {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(timeMs / TOTP_PERIOD_MS)));
+  const mac = createHmac("sha1", key).update(counter).digest();
+  const offset = (mac[mac.length - 1] ?? 0) & 0x0f;
+  const binary = mac.readUInt32BE(offset) & 0x7fffffff;
+  return String(binary % 10 ** TOTP_DIGITS).padStart(TOTP_DIGITS, "0");
+}
 
 export interface OutboundRequest {
   readonly url: string;
@@ -42,6 +81,10 @@ interface StoredSecret {
   readonly needles: readonly Needle[];
   /** The value as a snapshot renders it (whitespace collapsed), for truncated-prefix redaction. */
   readonly rendered: string;
+  /** TOTP key bytes; `value` is then the base32 seed, which is guarded like a literal secret. */
+  readonly totpKey?: Buffer;
+  /** TOTP codes handed out, newest last, with the time each leaves the tripwire. */
+  readonly issued: Array<{ readonly needle: Needle; readonly tripwireUntilMs: number }>;
 }
 
 function canonicalOrigin(raw: string): string | null {
@@ -134,6 +177,14 @@ export class SecretVault implements SecretResolver {
     if (!SECRET_NAME.test(name)) {
       throw new SecretVaultError("invalid_secret", "name must be 1-64 chars of [A-Za-z0-9_.-]");
     }
+    const type = options.type ?? "literal";
+    if (type !== "literal" && type !== "totp") {
+      throw new SecretVaultError("invalid_secret", `${name} has an unknown type`);
+    }
+    const totpKey = type === "totp" ? decodeBase32(value) : undefined;
+    if (totpKey && totpKey.length < TOTP_MIN_KEY_BYTES) {
+      throw new SecretVaultError("invalid_secret", `${name} TOTP seed is shorter than 80 bits`);
+    }
     const minLength = Math.max(1, options.minLength ?? DEFAULT_MIN_LENGTH);
     if (value.length < minLength) {
       throw new SecretVaultError("invalid_secret", `${name} is shorter than ${minLength} chars`);
@@ -157,9 +208,25 @@ export class SecretVault implements SecretResolver {
       name,
       allowedOrigins: Object.freeze(allowedOrigins),
       ...(principalId ? { principalId } : {}),
+      ...(totpKey ? { type: "totp" as const } : {}),
     });
     const rendered = value.replace(/\s+/g, " ").trim();
-    this.#secrets.set(name, { handle, value, needles: buildNeedles(value), rendered });
+    const needles = buildNeedles(value);
+    if (totpKey) {
+      // Authenticator apps show seeds grouped and lowercased; guard the canonical form too.
+      const canonical = value.replace(/[\s=-]/g, "").toUpperCase();
+      for (const extra of buildNeedles(canonical)) {
+        if (!needles.some((n) => n.text === extra.text)) needles.push(extra);
+      }
+    }
+    this.#secrets.set(name, {
+      handle,
+      value,
+      needles,
+      rendered,
+      ...(totpKey ? { totpKey } : {}),
+      issued: [],
+    });
     this.#rebuildRedaction();
     return handle;
   }
@@ -174,7 +241,19 @@ export class SecretVault implements SecretResolver {
     if (origin === null || !secret.handle.allowedOrigins.includes(origin)) {
       throw new SecretVaultError("origin_not_allowed", `${name} is not allowed on ${origin ?? "this page"}`);
     }
-    return secret.value;
+    if (!secret.totpKey) return secret.value;
+    const now = Date.now();
+    const code = generateTotp(secret.totpKey, now);
+    const tripwireUntilMs = (Math.floor(now / TOTP_PERIOD_MS) + TOTP_TRIPWIRE_WINDOWS) * TOTP_PERIOD_MS;
+    const existing = secret.issued.findIndex((i) => i.needle.text === code);
+    if (existing !== -1) secret.issued.splice(existing, 1);
+    secret.issued.push({
+      needle: { text: code, bytes: Buffer.from(code), encoding: "raw" },
+      tripwireUntilMs,
+    });
+    if (secret.issued.length > TOTP_REDACTION_KEEP) secret.issued.shift();
+    this.#rebuildRedaction();
+    return code;
   }
 
   /** First secret found (URL, headers, then the whole body) in a request bound outside its scope, or `null`. */
@@ -189,7 +268,7 @@ export class SecretVault implements SecretResolver {
     }
     for (const [location, text] of sources) {
       for (const secret of exposed) {
-        const needle = secret.needles.find((n) => text.includes(n.text));
+        const needle = this.#tripwireNeedles(secret).find((n) => text.includes(n.text));
         if (needle) return this.#event(secret, needle, request.url, targetOrigin, location);
       }
     }
@@ -199,13 +278,31 @@ export class SecretVault implements SecretResolver {
   }
 
   /**
+   * The refusal for a request to `url` whose body could not be read: `null` when no secret is exposed to
+   * that origin (nothing to protect), otherwise an `unscannable` event naming the first exposed secret.
+   */
+  unscannableBody(url: string): ExfilAttemptEvent | null {
+    const targetOrigin = httpOrigin(url) ?? "";
+    const [first] = this.#exposedTo(targetOrigin);
+    if (!first) return null;
+    return {
+      secretName: first.handle.name,
+      targetOrigin,
+      url: this.redact(url),
+      location: "body",
+      encoding: "unscannable",
+      timestampMs: Date.now(),
+    };
+  }
+
+  /**
    * Streaming scanner for a body bound to `url`, or `null` when no secret is exposed there. Holds back
    * `longestNeedle - 1` bytes between chunks so neither a whole secret nor a prefix of one is forwarded.
    */
   bodyScanner(url: string): BodyScanner | null {
     const exposed = this.#exposedTo(httpOrigin(url) ?? "");
     if (exposed.length === 0) return null;
-    const keep = Math.max(...exposed.flatMap((s) => s.needles.map((n) => n.bytes.length))) - 1;
+    const keep = Math.max(...exposed.flatMap((s) => this.#tripwireNeedles(s).map((n) => n.bytes.length))) - 1;
     let tail: Buffer = EMPTY;
     return {
       push: (chunk) => {
@@ -267,13 +364,21 @@ export class SecretVault implements SecretResolver {
     this.#redactionOrder = [];
   }
 
+  /** Static needles plus any TOTP code still inside its tripwire window. */
+  #tripwireNeedles(secret: StoredSecret): readonly Needle[] {
+    if (secret.issued.length === 0) return secret.needles;
+    const now = Date.now();
+    const live = secret.issued.filter((i) => i.tripwireUntilMs > now).map((i) => i.needle);
+    return live.length === 0 ? secret.needles : [...secret.needles, ...live];
+  }
+
   #exposedTo(targetOrigin: string): StoredSecret[] {
     return [...this.#secrets.values()].filter((s) => !s.handle.allowedOrigins.includes(targetOrigin));
   }
 
   #scanBytes(exposed: readonly StoredSecret[], bytes: Buffer, url: string): ExfilAttemptEvent | null {
     for (const secret of exposed) {
-      const needle = secret.needles.find((n) => bytes.includes(n.bytes));
+      const needle = this.#tripwireNeedles(secret).find((n) => bytes.includes(n.bytes));
       if (needle) return this.#event(secret, needle, url, httpOrigin(url) ?? "", "body");
     }
     return null;
@@ -324,7 +429,7 @@ export class SecretVault implements SecretResolver {
   #rebuildRedaction(): void {
     this.#redactionOrder = [...this.#secrets.values()]
       .flatMap((s) =>
-        [...s.needles.map((n) => n.text), s.rendered].map((text) => ({
+        [...s.needles.map((n) => n.text), ...s.issued.map((i) => i.needle.text), s.rendered].map((text) => ({
           text,
           replacement: `[REDACTED:${s.handle.name}]`,
         })),

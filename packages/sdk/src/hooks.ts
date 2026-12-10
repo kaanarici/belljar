@@ -19,6 +19,7 @@ import {
   type HookName,
   type HookResult,
   type InterceptedRequest,
+  REFUSAL_HOOK_REASONS,
   type RefusalHookContext,
   type RefusalHookDecision,
   type RefusalHookReason,
@@ -27,16 +28,10 @@ import {
   type SessionHooks,
 } from "@belljar/contracts";
 
-const REFUSAL_HOOK_REASONS: ReadonlySet<string> = new Set<RefusalHookReason>([
-  "target_not_found",
-  "ambiguous_ref",
-  "stale_snapshot",
-  "target_occluded",
-  "expect_unmet",
-]);
+const REFUSAL_REASONS: ReadonlySet<string> = new Set(REFUSAL_HOOK_REASONS);
 
 const isRefusalHookReason = (reason: string | undefined): reason is RefusalHookReason =>
-  reason !== undefined && REFUSAL_HOOK_REASONS.has(reason);
+  reason !== undefined && REFUSAL_REASONS.has(reason);
 
 /** Refusals plus `expect_unmet` (a dispatched action whose expected request never showed up). */
 export function refusalHookReason(receipt: ActReceipt): RefusalHookReason | null {

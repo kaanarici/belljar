@@ -258,7 +258,7 @@ export function serveFleetRouter(
         return jsonResponse(ok ? 200 : 503, body, requestId);
       }
 
-      // 2. POST /v1/leases — Authenticate at ingress before reading body or touching intentStore.
+      // 2. POST /v1/leases: authenticate at ingress before reading body or touching intentStore.
       if (req.method === "POST" && path === HTTP_V1_ROUTES.leases) {
         const bearer = extractBearer(req);
         const actor = authenticateApiKey(bearer);

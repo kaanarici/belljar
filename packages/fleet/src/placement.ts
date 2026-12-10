@@ -172,7 +172,7 @@ export class NodePlacementPool {
   }
 
   /**
-   * Only transport/probe failures trip the placement breaker — NEVER honest 429 capacity_refused.
+   * Only transport/probe failures trip the placement breaker, NEVER honest 429 capacity_refused.
    */
   recordTransportFailure(nodeId: string, nowMs = Date.now()): void {
     const node = this.nodes.get(nodeId);

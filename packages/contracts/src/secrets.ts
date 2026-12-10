@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { BelljarError } from "./errors.ts";
 
 /**
  * Secret handles and the egress exfiltration tripwire.
@@ -19,16 +20,35 @@ export interface SecretScopeOptions {
   readonly minLength?: number;
   /** When set, only sessions opened for this principal can fill the secret; others see `unknown_secret`. */
   readonly principalId?: string;
+  /**
+   * `literal` (default) stores the value as-is. `totp` stores an RFC 6238 base32 seed (SHA-1, 30s, 6 digits):
+   * resolving it yields the current code, which joins the tripwire and redaction set; the seed never leaves.
+   */
+  readonly type?: SecretType;
 }
+
+export type SecretType = "literal" | "totp";
+
+/** Options accepted when registering a secret. */
+export type RegisterSecretOptions = SecretScopeOptions;
 
 /** Public view of a registered secret. Never carries the plaintext value. */
 export interface SecretHandle {
   readonly name: string;
   readonly allowedOrigins: readonly string[];
   readonly principalId?: string;
+  /** Present only for non-literal secrets. */
+  readonly type?: "totp";
 }
 
-export type ExfilEncoding = "raw" | "url_encoded" | "double_url_encoded" | "base64" | "base64url";
+export type ExfilEncoding =
+  | "raw"
+  | "url_encoded"
+  | "double_url_encoded"
+  | "base64"
+  | "base64url"
+  /** The body could not be read (file-backed upload or a failed body fetch), so it was refused unscanned. */
+  | "unscannable";
 
 export interface ExfilAttemptEvent {
   readonly secretName: string;
@@ -47,7 +67,7 @@ export type SecretVaultErrorCode =
   /** The session's egress path has no tripwire wired to this vault, so a secret would leak unscanned. */
   | "tripwire_unavailable";
 
-export class SecretVaultError extends Error {
+export class SecretVaultError extends BelljarError {
   readonly code: SecretVaultErrorCode;
 
   constructor(code: SecretVaultErrorCode, detail: string) {

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
 import {
+  BelljarError,
   type BrowserControl,
   decodeLiveViewInput,
   generateScopedTokenSecret,
@@ -52,9 +54,10 @@ export interface LiveViewerHandle {
   remove(): void;
 }
 
-export class LiveViewerLimitError extends Error {
+export class LiveViewerLimitError extends BelljarError {
+  readonly code = "LIVE_VIEWER_LIMIT" as const;
   constructor() {
-    super(`live view is limited to ${MAX_LIVE_VIEWERS} concurrent viewers`);
+    super(`live view is limited to ${MAX_LIVE_VIEWERS} concurrent viewers`, { retryable: true });
     this.name = "LiveViewerLimitError";
   }
 }

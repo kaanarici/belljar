@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { BelljarError } from "./errors.ts";
 import { generateScopedTokenSecret, hashScopedToken, safeTokenHashEqual } from "./scoped-token.ts";
 import { StaleGenerationError } from "./state-machine.ts";
 import type { ControlCapability, ControlRole, ReadyLease, ScopedControlToken } from "./types.ts";
@@ -14,7 +15,7 @@ export type ControlAuthErrorReason =
   | "observer_mutation_forbidden"
   | "owner_already_attached";
 
-export class ControlAuthError extends Error {
+export class ControlAuthError extends BelljarError {
   readonly code = "CONTROL_AUTH_FAILED";
   readonly reason: ControlAuthErrorReason;
   readonly leaseId: string;
@@ -31,7 +32,7 @@ export class ControlAuthError extends Error {
   }
 }
 
-export class ActionUnknownAfterDispatchError extends Error {
+export class ActionUnknownAfterDispatchError extends BelljarError {
   readonly code = "ACTION_UNKNOWN_AFTER_DISPATCH";
   readonly outcome = "action_unknown_after_dispatch" as const;
   readonly verb: string;

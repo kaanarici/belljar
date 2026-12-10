@@ -1,3 +1,5 @@
+import type { JavaScriptDialogEvent, JavaScriptDialogPolicy } from "./dialogs.ts";
+import { BelljarError } from "./errors.ts";
 export type LeaseState = "pending" | "allocated" | "rebinding" | "ready" | "leased" | "revoked" | "reaped";
 
 export type TerminalOutcome =
@@ -209,7 +211,7 @@ export function formatEgressRefusedMessage(url: string, reason: string): string 
   return `${url} was refused by egress policy (${reason})`;
 }
 
-export class EgressRefusedError extends Error {
+export class EgressRefusedError extends BelljarError {
   readonly code = "EGRESS_REFUSED";
   readonly outcome = "egress_refused" as const;
   readonly url: string;
@@ -397,6 +399,37 @@ export interface BrowserControl {
   getLastMainDocumentHeaders?(): Record<string, string> | undefined;
   flightTrace(): FlightTrace;
   close(): Promise<void>;
+  /** Native JS dialogs answered so far on any lease tab, oldest first (bounded). */
+  dialogEvents?(): JavaScriptDialogEvent[];
+  setDialogPolicy?(policy: JavaScriptDialogPolicy): void;
+  /** Cross-origin (out-of-process) iframes attached under the lease's tabs. */
+  listFrameTargets?(): Promise<FrameTargetInfo[]>;
+  /** Isolated-world eval inside a cross-origin iframe; never touches its main world. */
+  evaluateIsolatedInFrame?<T = unknown>(frameIndex: number, expression: string): Promise<T>;
+  /**
+   * Scrolls the iframe (and its cross-origin ancestors) into view and returns its content-box origin in
+   * top-level viewport coordinates, where input for that frame must be dispatched.
+   */
+  frameViewportOrigin?(frameIndex: number): Promise<{ x: number; y: number }>;
+  /**
+   * Sets the files of the `<input type=file>` the isolated `elementExpression` evaluates to (in the main
+   * frame, or in `frameIndex`). Paths must already be confined by the caller.
+   */
+  setFileInputFiles?(
+    elementExpression: string,
+    files: readonly string[],
+    frameIndex?: number,
+  ): Promise<boolean>;
+}
+
+/** An out-of-process iframe target; `frameIndex` is stable for the control's lifetime and names `@f<index>e<n>` refs. */
+export interface FrameTargetInfo {
+  frameIndex: number;
+  url: string;
+  /** Set when the frame is nested inside another cross-origin frame. */
+  parentFrameIndex?: number;
+  /** The `<iframe>` border box in its parent frame's viewport coordinates, when it could be measured. */
+  ownerRect?: { x: number; y: number; width: number; height: number };
 }
 
 export interface LeaseProvider {
@@ -423,7 +456,7 @@ export interface LeaseProvider {
   end(leaseId: string, generation: number, reason: RetirementReason): Promise<RetirementReceipt>;
 }
 
-export class UnconfirmedProcessExitError extends Error {
+export class UnconfirmedProcessExitError extends BelljarError {
   readonly code = "UNCONFIRMED_PROCESS_EXIT";
   readonly pid: number;
   readonly component: string;
@@ -436,7 +469,7 @@ export class UnconfirmedProcessExitError extends Error {
   }
 }
 
-export class IncompleteCloseError extends Error {
+export class IncompleteCloseError extends BelljarError {
   readonly code = "INCOMPLETE_CLOSE";
   readonly component: string;
   readonly causes: readonly unknown[];

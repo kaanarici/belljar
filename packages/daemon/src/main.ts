@@ -26,6 +26,7 @@ export interface ParsedDaemonCliConfig {
   journalDbPath?: string;
   locatorFile?: string;
   apiKeyFile?: string;
+  ephemeralDevKey?: boolean;
   capacityKeyFile?: string;
   routerServiceTokenFile?: string;
   adminTokenFile?: string;
@@ -66,6 +67,8 @@ export function daemonUsage(): string {
     "  --journal-db <path>                Durable lease journal SQLite path (env: BELLJAR_DAEMON_JOURNAL_DB)",
     "  --locator-file <path>              Write private daemon locator JSON file",
     "  --api-key-file <path>              Direct API key file (env: BELLJAR_DAEMON_API_KEY_FILE / BELLJAR_DAEMON_API_KEY)",
+    "  --ephemeral-dev-key                Generate a per-boot dev API key and print it to stderr",
+    "                                     (implied on a TTY; env: BELLJAR_DAEMON_EPHEMERAL_DEV_KEY=1)",
     "  --capacity-key-file <path>         Capacity reader key file (env: BELLJAR_DAEMON_CAPACITY_KEY_FILE)",
     "  --router-service-token-file <path> Router service token file (env: BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN_FILE)",
     "  --admin-token-file <path>          Admin drain token file (env: BELLJAR_DAEMON_ADMIN_TOKEN_FILE)",
@@ -126,6 +129,7 @@ export function parseDaemonCliArgs(
         "journal-db": { type: "string" },
         "locator-file": { type: "string" },
         "api-key-file": { type: "string" },
+        "ephemeral-dev-key": { type: "boolean" },
         "capacity-key-file": { type: "string" },
         "router-service-token-file": { type: "string" },
         "admin-token-file": { type: "string" },
@@ -179,6 +183,7 @@ export function parseDaemonCliArgs(
   const journalDbPath = str("journal-db") ?? env.BELLJAR_DAEMON_JOURNAL_DB?.trim();
   const locatorFile = str("locator-file");
   const apiKeyFile = str("api-key-file") ?? env.BELLJAR_DAEMON_API_KEY_FILE?.trim();
+  const ephemeralDevKey = flag("ephemeral-dev-key", "BELLJAR_DAEMON_EPHEMERAL_DEV_KEY", false);
   const capacityKeyFile = str("capacity-key-file") ?? env.BELLJAR_DAEMON_CAPACITY_KEY_FILE?.trim();
   const routerServiceTokenFile =
     str("router-service-token-file") ?? env.BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN_FILE?.trim();
@@ -272,6 +277,7 @@ export function parseDaemonCliArgs(
       ...(journalDbPath ? { journalDbPath } : {}),
       ...(locatorFile ? { locatorFile } : {}),
       ...(apiKeyFile ? { apiKeyFile } : {}),
+      ...(ephemeralDevKey ? { ephemeralDevKey: true } : {}),
       ...(capacityKeyFile ? { capacityKeyFile } : {}),
       ...(routerServiceTokenFile ? { routerServiceTokenFile } : {}),
       ...(adminTokenFile ? { adminTokenFile } : {}),
@@ -427,7 +433,20 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     return 1;
   }
 
-  const apiKey = configuredApiKey ?? `belljar_sk_${randomBytes(24).toString("base64url")}`;
+  let apiKey = configuredApiKey;
+  if (!apiKey) {
+    // Router-fronted nodes may run without a direct key: the random one is never shown, so direct access stays off.
+    apiKey = `belljar_sk_${randomBytes(24).toString("base64url")}`;
+    if (!routerServiceToken) {
+      if (!cfg.ephemeralDevKey && !process.stderr.isTTY) {
+        console.error(
+          "belljar-daemon: no API key configured. Set BELLJAR_DAEMON_API_KEY, pass --api-key-file <path>, or pass --ephemeral-dev-key.",
+        );
+        return 1;
+      }
+      console.error(`belljar-daemon: ephemeral dev API key (dev only, changes every boot): ${apiKey}`);
+    }
+  }
   const capacityKey = configuredCapacityKey ?? `belljar_cap_${randomBytes(24).toString("base64url")}`;
 
   let doneResolve!: () => void;
@@ -500,11 +519,6 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
       )}\n`,
     );
   } else {
-    if (!configuredApiKey && !routerServiceToken) {
-      console.error(
-        "belljar-daemon: no API key configured (generated ephemeral key). Set BELLJAR_DAEMON_API_KEY or pass --api-key-file <path> to connect.",
-      );
-    }
     console.log(
       JSON.stringify({
         event: "daemon_listening",

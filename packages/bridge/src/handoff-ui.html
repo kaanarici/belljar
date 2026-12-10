@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>Belljar — Human Handoff</title>
+  <title>Belljar: Human Handoff</title>
   <style>
     :root {
       color-scheme: dark;
@@ -378,7 +378,7 @@
             body: JSON.stringify(body),
           });
           if (res.ok) {
-            setEnded("resumed", "Handoff resumed — token revoked. You can close this tab.", false);
+            setEnded("resumed", "Handoff resumed. Token revoked. You can close this tab.", false);
           } else {
             setEnded("expired", `Could not resume handoff (status ${res.status}).`, true);
           }
@@ -398,7 +398,7 @@
             body: "{}",
           });
           if (res.ok) {
-            setEnded("cancelled", "Handoff cancelled — token revoked. You can close this tab.", true);
+            setEnded("cancelled", "Handoff cancelled. Token revoked. You can close this tab.", true);
           } else {
             setEnded("expired", `Could not cancel handoff (status ${res.status}).`, true);
           }
@@ -412,7 +412,7 @@
         const leftSec = Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000));
         ttlChip.textContent = `${leftSec}s left`;
         if (leftSec <= 0) {
-          setEnded("expired", "Handoff TTL expired — token revoked.", true);
+          setEnded("expired", "Handoff TTL expired. Token revoked.", true);
           return true;
         }
         return false;
@@ -444,7 +444,7 @@
             }
             if (reasonChip && data.reason) {
               reasonChip.textContent = data.reason;
-              document.title = `Belljar — Human Handoff (${data.reason})`;
+              document.title = `Belljar: Human Handoff (${data.reason})`;
             }
             if (data.handoffId) {
               img.alt = `Live browser view for handoff ${data.handoffId}`;

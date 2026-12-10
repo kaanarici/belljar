@@ -500,7 +500,7 @@ for (const file of packageFiles) {
   const isPkgSrc = section === "src";
   const isPkgTest = section === "test";
 
-  // Check C — No *.test.ts / *.spec.ts inside packages/*/src/
+  // Check C: No *.test.ts / *.spec.ts inside packages/*/src/
   if (isPkgSrc && TEST_FILE_RE.test(relPath)) {
     misplacedTestViolations.push({
       file: relPath,
@@ -532,7 +532,7 @@ for (const file of packageFiles) {
       });
     }
 
-    // Check A — Declared-dependency specifier enforcement in packages/<pkg>/{src,test}
+    // Check A: Declared-dependency specifier enforcement in packages/<pkg>/{src,test}
     const wsMatch = WORKSPACE_SPEC_RE.exec(spec);
     if (wsMatch) {
       const depPkg = wsMatch[1] ?? "";
@@ -568,7 +568,7 @@ for (const file of packageFiles) {
     srcFileGraph.set(file, [...new Set(fileEdges)].sort());
   }
 
-  // Check D — Type/lint suppression bans in packages/*/src/**
+  // Check D: Type/lint suppression bans in packages/*/src/**
   if (isPkgSrc) {
     COMMENT_BAN_RE.lastIndex = 0;
     for (;;) {
@@ -614,7 +614,7 @@ for (const file of packageFiles) {
       }
     }
 
-    // Check E — Curated barrels (no `export *` in packages/*/src/index.ts)
+    // Check E: Curated barrels (no `export *` in packages/*/src/index.ts)
     if (parts.length === 4 && parts[3] === "index.ts") {
       EXPORT_STAR_RE.lastIndex = 0;
       for (;;) {
@@ -630,7 +630,7 @@ for (const file of packageFiles) {
       }
     }
 
-    // Check F — Quiet CDP (`Runtime.enable` outside explicit allowlist)
+    // Check F: Quiet CDP (`Runtime.enable` outside explicit allowlist)
     if (!RUNTIME_ENABLE_ALLOWLIST.has(relPath)) {
       RUNTIME_ENABLE_RE.lastIndex = 0;
       for (;;) {
@@ -649,7 +649,7 @@ for (const file of packageFiles) {
   }
 }
 
-// Check A (root tests/) — Ban packages/*/src/ deep imports from tests/
+// Check A (root tests/): Ban packages/*/src/ deep imports from tests/
 for (const file of rootTestFiles) {
   const relPath = relative(REPO_ROOT, file);
   const rawText = readFileSync(file, "utf8");
@@ -671,7 +671,7 @@ for (const file of rootTestFiles) {
   }
 }
 
-// Check B — File-level import-cycle (knot) ratchet (0 cycles) across packages/*/src/**
+// Check B: File-level import-cycle (knot) ratchet (0 cycles) across packages/*/src/**
 const fileCycleViolations: string[] = [];
 const fileVisitState = new Map<string, 0 | 1 | 2>();
 const dfsFileCycle = (file: string, stack: string[]): void => {
@@ -694,7 +694,7 @@ for (const file of [...srcFileGraph.keys()].sort()) {
   }
 }
 
-// Check G — Tracked hygiene / no internal codenames
+// Check G: tracked files contain no hardcoded local home-directory paths
 function walkAllRepoFiles(dir: string, out: string[]): void {
   for (const entry of readdirSync(dir)) {
     if (entry === ".git" || entry === "node_modules" || entry === "dist") continue;
@@ -739,7 +739,7 @@ for (const relPath of trackedFiles) {
         file: relPath,
         line: lineNumberAt(text, match.index),
         detail: `Forbidden ${label} ("${match[0]}") in tracked file`,
-        repair: "Remove internal codenames, wave IDs, and private infrastructure labels from tracked files.",
+        repair: "Replace the home-directory path with a repo-relative path or an environment variable.",
       });
     }
   }
@@ -749,7 +749,7 @@ function reportSection(title: string, items: readonly Violation[]): void {
   if (items.length === 0) return;
   console.error(`\n[${title}] (${items.length} violation${items.length === 1 ? "" : "s"}):`);
   for (const item of items) {
-    console.error(`  ${item.file}:${item.line} — ${item.detail}`);
+    console.error(`  ${item.file}:${item.line}: ${item.detail}`);
     console.error(`    Repair: ${item.repair}`);
   }
 }
@@ -796,7 +796,7 @@ if (totalViolations > 0) {
   reportSection("Type/Lint Suppression Bans In src/", suppressionViolations);
   reportSection("Curated Package Barrels (No export *)", barrelViolations);
   reportSection("Quiet CDP (Runtime.enable Allowlist)", quietCdpViolations);
-  reportSection("Tracked Hygiene (No Internal Codenames)", hygieneViolations);
+  reportSection("Tracked Hygiene (No Local User Paths)", hygieneViolations);
   process.exit(1);
 }
 

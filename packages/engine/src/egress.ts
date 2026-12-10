@@ -23,7 +23,14 @@ export {
   type UpstreamProxyPoolOptions,
 } from "./egress/proxy-pool.ts";
 export { BoundedRing } from "./egress/ring.ts";
-export { type OutboundRequest, SECRET_SCAN_BODY_LIMIT, SecretVault } from "./egress/secret-tripwire.ts";
+export {
+  decodeBase32,
+  generateTotp,
+  type OutboundRequest,
+  SECRET_SCAN_BODY_LIMIT,
+  SecretVault,
+  TOTP_PERIOD_MS,
+} from "./egress/secret-tripwire.ts";
 export {
   type EgressDecision,
   evaluateTargetPolicy,

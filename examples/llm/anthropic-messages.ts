@@ -2,10 +2,10 @@
 // BYO-LLM recovery with the Anthropic Messages API (POST /v1/messages): plain fetch, zero SDK deps.
 // ANTHROPIC_API_KEY=... bun examples/llm/anthropic-messages.ts [url] [stale-target]
 import { once } from "node:events";
-import { createBrowser } from "@belljar/sdk";
+import { applySnapshotTokenBudget, createBrowser } from "@belljar/sdk";
 
 const [url = "https://news.ycombinator.com", target = "#more-stories"] = process.argv.slice(2);
-const model = process.env.ANTHROPIC_MODEL ?? "claude-opus-5-5";
+const model = process.env.ANTHROPIC_MODEL ?? "claude-sonnet-5-5";
 if (!process.env.ANTHROPIC_API_KEY) throw new Error("Set ANTHROPIC_API_KEY");
 
 async function ask(prompt: string, signal: AbortSignal): Promise<string> {
@@ -14,9 +14,17 @@ async function ask(prompt: string, signal: AbortSignal): Promise<string> {
     headers: {
       "x-api-key": process.env.ANTHROPIC_API_KEY ?? "",
       "anthropic-version": "2023-06-01",
+      "anthropic-beta": "server-side-fallback-2026-07-01",
       "content-type": "application/json",
     },
-    body: JSON.stringify({ model, max_tokens: 64, messages: [{ role: "user", content: prompt }] }),
+    // Thinking off: a 64-token ref pick needs no reasoning budget. A safety refusal falls back server-side.
+    body: JSON.stringify({
+      model,
+      max_tokens: 64,
+      thinking: { type: "between_tools" },
+      fallbacks: "default",
+      messages: [{ role: "user", content: prompt }],
+    }),
     signal,
   });
   if (!res.ok) throw new Error(`Anthropic ${res.status}: ${await res.text()}`);
@@ -29,7 +37,8 @@ await using session = await browser.open({ allow: [new URL(url).origin] });
 session.use(
   {
     onRefusal: async (ctx) => {
-      const snap = await ctx.snapshot();
+      // Cap the tree so one refusal never ships an unbounded page to the model.
+      const { snapshot: snap } = applySnapshotTokenBudget(await ctx.snapshot(), 4_000);
       const prompt = `Page:\n${snap.tree}\n\n${JSON.stringify(ctx.step)} failed (${ctx.reason}). Reply with only the @eN ref to use.`;
       const ref = (await ask(prompt, ctx.signal)).match(/@e\d+/)?.[0];
       return ref && snap.nodes[ref] ? ctx.retryAt(ref) : ctx.giveUp();

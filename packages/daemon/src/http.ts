@@ -56,6 +56,28 @@ export interface DaemonHttpServer {
   close(): Promise<void>;
 }
 
+/** One JSON line on stderr per unexpected 500; the client only ever sees `internal_error` + requestId. */
+function logUnexpectedError(req: Request, requestId: string, error: unknown): void {
+  let path = "";
+  try {
+    path = new URL(req.url).pathname;
+  } catch {
+    // keep empty path
+  }
+  const err = error instanceof Error ? error : undefined;
+  process.stderr.write(
+    `${JSON.stringify({
+      ts: new Date().toISOString(),
+      level: "error",
+      requestId,
+      method: req.method,
+      path,
+      error: err ? `${err.name}: ${err.message}` : String(error),
+      ...(err?.stack ? { stack: err.stack } : {}),
+    })}\n`,
+  );
+}
+
 function makeErrorResponse(
   status: number,
   code: WireErrorCode,
@@ -827,6 +849,7 @@ export function createDaemonHttpServer(options: DaemonHttpServerOptions): Daemon
             ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
           });
         }
+        logUnexpectedError(req, requestId, error);
         return makeErrorResponse(500, "internal_error", requestId, { reason: "unexpected_error" });
       } finally {
         inFlightRequests = Math.max(0, inFlightRequests - 1);

@@ -22,6 +22,7 @@ import { ISOLATED_PRISTINE_DOM_HELPERS } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import { detectHandoff } from "../handoff.ts";
 import type { ActionNetworkMark, NetworkCapture } from "../network-capture.ts";
+import { parseFrameRef } from "../snapshot.ts";
 import {
   buildActIdempotencyRefusalReceipt,
   buildBatchIdempotencyRefusalReceipt,
@@ -30,14 +31,19 @@ import {
   runIdempotent,
 } from "./idempotency.ts";
 import {
+  confineUploadPaths,
   executeClick,
   executeEval,
   executeExtract,
   executeFill,
+  executeHistory,
+  executeHover,
+  executePointClick,
   executePress,
   executeScroll,
   executeSelect,
   executeType,
+  executeUpload,
   executeWaitFor,
   refScopeFor,
   runReadOnlyProbe,
@@ -58,45 +64,84 @@ import {
   ActionRefusalError,
   assertHumanDidNotInterfere,
   type ExecutorContext,
+  frameScopedControl,
   getStepSnapshotId,
   getStepTarget,
+  isFrameScoped,
+  isPointTarget,
+  isQueryTarget,
   normalizeTarget,
   type PreActionState,
+  resolveQueryTarget,
 } from "./target.ts";
 
-const SUPPORTED_OPS = new Set<string>([
+type Op = ActionStep["op"];
+/** Ops that act on the page (all refused to observers and read-only controls, all yield to a human). */
+const PAGE_MUTATING_OPS: readonly Op[] = [
   "goto",
   "click",
+  "hover",
+  "back",
+  "forward",
+  "upload",
   "fill",
   "type",
   "press",
   "select",
   "scroll",
-  "waitFor",
-  "extract",
-  "eval",
-]);
-const MUTATING_OPS = new Set<ActionStep["op"]>(["click", "fill", "type", "press", "select", "scroll"]);
-const HUMAN_YIELD_OPS = new Set<ActionStep["op"]>([
+];
+const SUPPORTED_OPS = new Set<string>([...PAGE_MUTATING_OPS, "waitFor", "extract", "eval"]);
+/** Ops whose effect is judged from the settled DOM and network rather than reported directly. */
+const MUTATING_OPS = new Set<Op>(["click", "hover", "upload", "fill", "type", "press", "select", "scroll"]);
+const HUMAN_YIELD_OPS = new Set<Op>(PAGE_MUTATING_OPS);
+const OBSERVER_FORBIDDEN_OPS = new Set<Op>([...PAGE_MUTATING_OPS, "eval"]);
+const NON_IDEMPOTENT_OPS = new Set<Op>([
   "goto",
   "click",
+  "back",
+  "forward",
+  "upload",
   "fill",
   "type",
   "press",
   "select",
-  "scroll",
 ]);
-const OBSERVER_FORBIDDEN_OPS = new Set<ActionStep["op"]>([
-  "goto",
-  "click",
-  "fill",
-  "type",
-  "press",
-  "select",
-  "scroll",
-  "eval",
-]);
-const NON_IDEMPOTENT_OPS = new Set<ActionStep["op"]>(["goto", "click", "fill", "type", "press", "select"]);
+
+/** Where a step's target resolves: a selector or ref, possibly inside a cross-origin frame, or a point. */
+interface StepTargeting {
+  /** Control whose isolated evals reach the target's document. */
+  readonly control: BrowserControl;
+  readonly target?: string;
+  readonly point?: { x: number; y: number };
+  readonly snapshotId?: number;
+}
+
+async function resolveStepTargeting(
+  control: BrowserControl,
+  step: ActionStep,
+  ctx: ExecutorContext,
+  pinnedSnapshotId: number | undefined,
+): Promise<StepTargeting> {
+  const raw = "target" in step ? step.target : undefined;
+  if (raw === undefined)
+    return { control, ...(pinnedSnapshotId !== undefined ? { snapshotId: pinnedSnapshotId } : {}) };
+  if (isPointTarget(raw)) return { control, point: { x: raw.x, y: raw.y } };
+  let target = normalizeTarget(raw);
+  let snapshotId = pinnedSnapshotId;
+  if (target === undefined && isQueryTarget(raw)) {
+    const resolved = resolveQueryTarget(raw, ctx.getLatestSnapshot?.());
+    target = resolved.ref;
+    snapshotId ??= resolved.snapshotId;
+  }
+  if (target === undefined) return { control };
+  const frameRef = parseFrameRef(target);
+  if (!frameRef) return { control, target, ...(snapshotId !== undefined ? { snapshotId } : {}) };
+  return {
+    control: await frameScopedControl(control, frameRef.frameIndex),
+    target: frameRef.ref,
+    ...(snapshotId !== undefined ? { snapshotId } : {}),
+  };
+}
 
 export function isTransportBreakError(error: unknown, bridge: CdpSessionBridge | null): boolean {
   if (bridge?.isClosed) return true;
@@ -124,7 +169,10 @@ async function resolveSecretText(
 ): Promise<string> {
   const vault = ctx.secretVault;
   if (!vault) throw new ActionRefusalError("secret_origin_refused", `no secret vault for ${secret}`);
-  const { url } = await runReadOnlyProbe<{ url: string }>(control, bridge, { kind: "page_location" });
+  // Inside a cross-origin frame the secret goes to the frame's origin, never the top page's.
+  const url = isFrameScoped(control)
+    ? await control.evaluateIsolated<string>("location.href")
+    : (await runReadOnlyProbe<{ url: string }>(control, bridge, { kind: "page_location" })).url;
   try {
     return vault.resolveForOrigin(secret, url, ctx.principalId);
   } catch (error) {
@@ -170,6 +218,19 @@ function secretInputBridge(
     return bridge.send(method, params);
   };
   return guarded;
+}
+
+/**
+ * Top-level keyboard input lands in whichever document Chrome has focused when it arrives, so a hostile top
+ * page can pull focus away from a cross-origin frame between focus and dispatch. Secrets for a frame are
+ * therefore written only by the frame's isolated-world setter and never travel through top-level input.
+ */
+function secretInputBridgeFor(
+  control: BrowserControl,
+  bridge: CdpSessionBridge | null,
+  secret: string | undefined,
+): CdpSessionBridge | null {
+  return secret !== undefined && isFrameScoped(control) ? null : bridge;
 }
 
 /** Maps every string in plain data (strings, arrays, plain objects), leaving the shape intact. */
@@ -349,7 +410,12 @@ export async function executeBatchCore(
     const stepDlStart = capture.getDownloads().length;
     const stepNetMark = capture.markActionStart();
     let dispatched = false;
-    const navTracker = step.op === "click" || step.op === "press" ? createCrossDocNavTracker(bridge) : null;
+    const navTracker =
+      step.op === "click" || step.op === "press" || step.op === "hover" || step.op === "upload"
+        ? createCrossDocNavTracker(bridge)
+        : null;
+    // The control that reaches this step's target document; the top-level one for page-wide work.
+    let ctl: BrowserControl = control;
 
     try {
       if (HUMAN_YIELD_OPS.has(step.op)) {
@@ -375,6 +441,9 @@ export async function executeBatchCore(
       let directEffect: ActionEffect | undefined;
       let directEvidence: ActionEvidence | undefined;
       let secretName: string | undefined;
+      const targeting = await resolveStepTargeting(control, step, ctx, pinnedSnapshotId);
+      ctl = targeting.control;
+      const stepSnapshotId = targeting.snapshotId;
 
       switch (step.op) {
         case "goto": {
@@ -400,17 +469,30 @@ export async function executeBatchCore(
           break;
         }
         case "click": {
-          const resolvedTarget = normalizeTarget(step.target);
+          if (targeting.point) {
+            dispatched = true;
+            const res = await executePointClick(
+              ctl,
+              bridge,
+              targeting.point,
+              ctx,
+              startHumanSeq,
+              options.expectedHumanInteractionSeq,
+            );
+            preState = res.pre;
+            break;
+          }
+          const resolvedTarget = targeting.target;
           if (!resolvedTarget) {
             throw new ActionRefusalError("target_not_found", "click step missing valid target");
           }
           dispatched = true;
           const res = await executeClick(
-            control,
+            ctl,
             bridge,
             resolvedTarget,
             step.timeoutMs ?? 3_000,
-            pinnedSnapshotId,
+            stepSnapshotId,
             ctx,
             startHumanSeq,
             options.expectedHumanInteractionSeq,
@@ -419,25 +501,71 @@ export async function executeBatchCore(
           rerenderSurvived = res.rerenderSurvived;
           break;
         }
+        case "hover": {
+          const hoverTarget = targeting.point ?? targeting.target;
+          if (!hoverTarget)
+            throw new ActionRefusalError("target_not_found", "hover step missing valid target");
+          const res = await executeHover(
+            ctl,
+            bridge,
+            hoverTarget,
+            step.timeoutMs ?? 3_000,
+            stepSnapshotId,
+            ctx,
+            startHumanSeq,
+            options.expectedHumanInteractionSeq,
+          );
+          preState = res.pre;
+          rerenderSurvived = res.rerenderSurvived;
+          break;
+        }
+        case "back":
+        case "forward": {
+          dispatched = true;
+          const res = await executeHistory(control, bridge, step.op, step.timeoutMs ?? 10_000);
+          ctx.onNavigation?.();
+          value = { url: res.url };
+          directEffect = "confirmed";
+          directEvidence = { urlChanged: res.url !== res.fromUrl };
+          break;
+        }
+        case "upload": {
+          const resolvedTarget = targeting.target;
+          if (!resolvedTarget)
+            throw new ActionRefusalError("target_not_found", "upload step missing valid target");
+          const files = confineUploadPaths(step.files, ctx.uploadRoots);
+          dispatched = true;
+          const res = await executeUpload(
+            ctl,
+            resolvedTarget,
+            files,
+            step.timeoutMs ?? 3_000,
+            stepSnapshotId,
+            ctx,
+            startHumanSeq,
+            options.expectedHumanInteractionSeq,
+            control,
+          );
+          preState = res.pre;
+          break;
+        }
         case "fill": {
-          const resolvedTarget = normalizeTarget(step.target);
+          const resolvedTarget = targeting.target;
           if (!resolvedTarget) {
             throw new ActionRefusalError("target_not_found", "fill step missing valid target");
           }
           secretName = step.secret;
           const fillValue =
-            step.secret === undefined
-              ? step.value
-              : await resolveSecretText(control, bridge, ctx, step.secret);
+            step.secret === undefined ? step.value : await resolveSecretText(ctl, bridge, ctx, step.secret);
           dispatched = true;
           expectedValue = fillValue;
           const res = await executeFill(
-            control,
-            bridge,
+            ctl,
+            secretInputBridgeFor(ctl, bridge, step.secret),
             resolvedTarget,
             fillValue,
             step.timeoutMs ?? 3_000,
-            pinnedSnapshotId,
+            stepSnapshotId,
             ctx,
             startHumanSeq,
             options.expectedHumanInteractionSeq,
@@ -447,27 +575,25 @@ export async function executeBatchCore(
           break;
         }
         case "type": {
-          const resolvedTarget = normalizeTarget(step.target);
+          const resolvedTarget = targeting.target;
           if (!resolvedTarget) {
             throw new ActionRefusalError("target_not_found", "type step missing valid target");
           }
           secretName = step.secret;
           const text =
-            step.secret === undefined
-              ? step.text
-              : await resolveSecretText(control, bridge, ctx, step.secret);
+            step.secret === undefined ? step.text : await resolveSecretText(ctl, bridge, ctx, step.secret);
           dispatched = true;
           typedText = text;
           const res = await executeType(
-            control,
-            step.secret !== undefined && bridge
-              ? secretInputBridge(control, bridge, ctx, step.secret, resolvedTarget, pinnedSnapshotId)
-              : bridge,
+            ctl,
+            step.secret !== undefined && bridge && !isFrameScoped(ctl)
+              ? secretInputBridge(ctl, bridge, ctx, step.secret, resolvedTarget, stepSnapshotId)
+              : secretInputBridgeFor(ctl, bridge, step.secret),
             resolvedTarget,
             text,
             step.delayMs ?? 0,
             step.timeoutMs ?? 3_000,
-            pinnedSnapshotId,
+            stepSnapshotId,
             ctx,
             startHumanSeq,
             options.expectedHumanInteractionSeq,
@@ -479,12 +605,12 @@ export async function executeBatchCore(
         case "press": {
           dispatched = true;
           const res = await executePress(
-            control,
+            ctl,
             bridge,
             step.key,
-            normalizeTarget(step.target),
+            targeting.target,
             step.timeoutMs ?? 3_000,
-            pinnedSnapshotId,
+            stepSnapshotId,
             ctx,
             startHumanSeq,
             options.expectedHumanInteractionSeq,
@@ -494,17 +620,17 @@ export async function executeBatchCore(
           break;
         }
         case "select": {
-          const resolvedTarget = normalizeTarget(step.target);
+          const resolvedTarget = targeting.target;
           if (!resolvedTarget) {
             throw new ActionRefusalError("target_not_found", "select step missing valid target");
           }
           dispatched = true;
           const res = await executeSelect(
-            control,
+            ctl,
             resolvedTarget,
             step.value,
             step.timeoutMs ?? 3_000,
-            pinnedSnapshotId,
+            stepSnapshotId,
             ctx,
             startHumanSeq,
             options.expectedHumanInteractionSeq,
@@ -516,7 +642,11 @@ export async function executeBatchCore(
           break;
         }
         case "scroll": {
-          const res = await executeScroll(control, step, pinnedSnapshotId);
+          const res = await executeScroll(
+            ctl,
+            targeting.target !== undefined ? { ...step, target: targeting.target } : step,
+            stepSnapshotId,
+          );
           value = {
             scrollTop: res.scrollTop,
             scrollHeight: res.scrollHeight,
@@ -604,9 +734,11 @@ export async function executeBatchCore(
         const expectDeadline = Date.now() + settleMaxMs;
         const expectation = "expect" in step ? step.expect : undefined;
         // `expect` keeps polling after settle, so only an expect-free last step can walk the snapshot early.
-        const fused = i === steps.length - 1 && !expectation ? ctx.fusedSnapshot : undefined;
+        // The fused walk is a top-document snapshot, so a step inside a frame settles without it.
+        const fused =
+          i === steps.length - 1 && !expectation && ctl === control ? ctx.fusedSnapshot : undefined;
         if (fused) fused.attempted = true;
-        const post = await settleAndReadPostState(control, capture, {
+        const post = await settleAndReadPostState(ctl, capture, {
           settleEnabled,
           windowMs: settleQuietMs,
           maxMs: settleMaxMs,
@@ -644,7 +776,7 @@ export async function executeBatchCore(
         effect = evaluated.effect;
         evidence = evaluated.evidence;
         if (expectation) {
-          const verdict = await awaitExpectation(control, expectation, observeAll, expectDeadline);
+          const verdict = await awaitExpectation(ctl, expectation, observeAll, expectDeadline);
           if (verdict.kind === "matched") {
             effect = "confirmed";
             evidence = {
@@ -723,7 +855,7 @@ export async function executeBatchCore(
       if (error instanceof ControlAuthError) {
         throw error;
       }
-      await disconnectActionObserver(control);
+      await disconnectActionObserver(ctl);
       const msg = error instanceof Error ? error.message : String(error);
 
       if (error instanceof ActionRefusalError) {
@@ -907,6 +1039,7 @@ function withExpect(step: ActionStep, expect: ActOptions["expect"]): ActionStep 
   if (!expect) return step;
   switch (step.op) {
     case "click":
+    case "upload":
     case "fill":
     case "type":
     case "press":

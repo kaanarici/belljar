@@ -787,7 +787,7 @@ export function formatOracleMarkdown(report: OracleReport): string {
     lines.push(
       "",
       `## Diff: ${comparison.candidateProfile} vs ${comparison.referenceProfile}`,
-      `Matched ${summary.matches}/${summary.totalChecked} signals — ${summary.diffs} diffs (high: ${summary.bySeverity.high}, medium: ${summary.bySeverity.medium}, low: ${summary.bySeverity.low}${unavailableNote}${validityNote})`,
+      `Matched ${summary.matches}/${summary.totalChecked} signals, ${summary.diffs} diffs (high: ${summary.bySeverity.high}, medium: ${summary.bySeverity.medium}, low: ${summary.bySeverity.low}${unavailableNote}${validityNote})`,
     );
     if (comparison.validityFailures.length > 0) {
       lines.push("", "| Observation | Code | Reference | Candidate | Detail |", "|---|---|---|---|---|");

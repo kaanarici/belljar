@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 import type {
+  AttachControllerOptions,
   HibernatedSessionHandle,
+  JavaScriptDialogPolicy,
   RetirementReason,
+  ScriptOptions,
+  ScriptResult,
   SessionHookOptions,
   SessionHooks,
 } from "@belljar/contracts";
+import type { SessionTraceHandle, SessionTraceOptions, WatchEvent, WatchOptions } from "@belljar/runtime";
 import type { BelljarBrowser } from "./browser.ts";
+import { SessionClosedError } from "./errors.ts";
 import { HibernationHandleError } from "./hibernate.ts";
-import type { BrowserSession, SessionHookRegistration } from "./session.ts";
+import type {
+  AttachedCdpController,
+  BrowserSession,
+  LiveViewEndpoint,
+  OpenLiveViewOptions,
+  SessionHookRegistration,
+} from "./session.ts";
 
 export type ParkedSessionState = "awake" | "parking" | "parked" | "waking" | "closed";
 
@@ -78,7 +90,9 @@ function notify<A>(callback: ((arg: A) => void) | undefined, arg: A): void {
  * and resumes transparently on the next call. Concurrent callers share one resume. The parked session
  * owns `initial`: close it through `close()`, not directly. Network receipts and in-page JS state do not
  * survive a park; cookies, storage, URL, tabs, and hooks do. Hooks live on the session at park time
- * (including `initial`'s) and `use()` registrations are re-armed on every wake before any op runs.
+ * (including `initial`'s) and `use()` registrations are re-armed on every wake before any op runs, as is
+ * the last `setDialogPolicy()`. Open controllers, live views, watches, and trace recordings keep the
+ * session awake until they are released, closed, finished, or stopped.
  */
 export class ParkedSession implements AsyncDisposable {
   readonly #browser: BelljarBrowser;
@@ -100,6 +114,8 @@ export class ParkedSession implements AsyncDisposable {
   #carried: SessionHookRegistration[] = [];
   /** `use()` registrations (keyed by their private `hooks` copy) to their disposer on the live session. */
   readonly #own = new Map<SessionHooks, (() => void) | null>();
+  #dialogPolicy: JavaScriptDialogPolicy | null = null;
+  #closeReason: RetirementReason = "completed";
 
   constructor(browser: BelljarBrowser, initial: BrowserSession, options: ParkedSessionOptions) {
     const idle = options.idleHibernateMs;
@@ -234,6 +250,120 @@ export class ParkedSession implements AsyncDisposable {
     return this.withSession((s) => s.inspectNetworkRequest(...args));
   }
 
+  /** Dialogs auto-answered since the last wake (dialog history does not survive a park). */
+  dialogs(): Promise<ReturnType<BrowserSession["dialogs"]>> {
+    return this.withSession((s) => s.dialogs());
+  }
+
+  /** Applies now if awake and again on every wake; the parked session never wakes just for this. */
+  setDialogPolicy(policy: JavaScriptDialogPolicy): void {
+    if (this.#state === "closed") throw this.#closedError();
+    if (this.#state === "awake") this.#session?.setDialogPolicy(policy);
+    this.#dialogPolicy = policy;
+  }
+
+  cookieHeader(
+    ...args: Parameters<BrowserSession["cookieHeader"]>
+  ): ReturnType<BrowserSession["cookieHeader"]> {
+    return this.withSession((s) => s.cookieHeader(...args));
+  }
+
+  fork(...args: Parameters<BrowserSession["fork"]>): ReturnType<BrowserSession["fork"]> {
+    return this.withSession((s) => s.fork(...args));
+  }
+
+  script<T = unknown>(code: string, options?: ScriptOptions): Promise<ScriptResult<T>> {
+    return this.withSession((s) => s.script<T>(code, options));
+  }
+
+  exportApiSpec(): ReturnType<BrowserSession["exportApiSpec"]> {
+    return this.withSession((s) => s.exportApiSpec());
+  }
+
+  /** Keeps the session awake until the generator finishes or is returned. */
+  async *watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void> {
+    const { value: session, unpin } = await this.#pin((s) => s);
+    try {
+      yield* session.watch(options);
+    } finally {
+      unpin();
+    }
+  }
+
+  /** Keeps the session awake until the controller is released or its TTL ends. */
+  async attach(options?: AttachControllerOptions): Promise<AttachedCdpController> {
+    const { value: controller, unpin } = await this.#pin((s) => s.attach(options));
+    this.#unpinAt(controller.expiresAtMs, unpin);
+    const release = async (): Promise<void> => {
+      try {
+        await controller.release();
+      } finally {
+        unpin();
+      }
+    };
+    return {
+      mode: controller.mode,
+      role: controller.role,
+      compatibility: controller.compatibility,
+      httpUrl: controller.httpUrl,
+      wsUrl: controller.wsUrl,
+      wsEndpoint: controller.wsEndpoint,
+      headers: controller.headers,
+      token: controller.token,
+      expiresAtMs: controller.expiresAtMs,
+      get released(): boolean {
+        return controller.released;
+      },
+      release,
+      close: release,
+      [Symbol.asyncDispose]: release,
+    };
+  }
+
+  /** Keeps the session awake until the live view is closed or its token expires. */
+  async openLiveView(options?: OpenLiveViewOptions): Promise<LiveViewEndpoint> {
+    const { value: view, unpin } = await this.#pin((s) => s.openLiveView(options));
+    this.#unpinAt(view.expiresAtMs, unpin);
+    return {
+      leaseId: view.leaseId,
+      generation: view.generation,
+      mode: view.mode,
+      url: view.url,
+      streamUrl: view.streamUrl,
+      frameUrl: view.frameUrl,
+      inputUrl: view.inputUrl,
+      tokenId: view.tokenId,
+      token: view.token,
+      expiresAtMs: view.expiresAtMs,
+      get isClosed(): boolean {
+        return view.isClosed;
+      },
+      revokeToken: (tokenIdOrHash?: string) => view.revokeToken(tokenIdOrHash),
+      async close(): Promise<void> {
+        try {
+          await view.close();
+        } finally {
+          unpin();
+        }
+      },
+    };
+  }
+
+  /** Keeps the session awake until `stop()`: a park would drop the recorder. */
+  async startTraceRecording(options?: SessionTraceOptions): Promise<SessionTraceHandle> {
+    const { value: handle, unpin } = await this.#pin((s) => s.startTraceRecording(options));
+    return {
+      recorder: handle.recorder,
+      async stop(privateKeyPem?: string) {
+        try {
+          return await handle.stop(privateKeyPem);
+        } finally {
+          unpin();
+        }
+      },
+    };
+  }
+
   /** Waits for any park or wake to settle, closes the live session, and drops the handle. Idempotent. */
   close(reason: RetirementReason = "completed"): Promise<void> {
     this.#closing ??= this.#close(reason);
@@ -246,6 +376,7 @@ export class ParkedSession implements AsyncDisposable {
 
   async #close(reason: RetirementReason): Promise<void> {
     this.#state = "closed";
+    this.#closeReason = reason;
     this.#clearTimer();
     await Promise.allSettled([this.#parking, this.#waking]);
     const session = this.#session;
@@ -305,6 +436,7 @@ export class ParkedSession implements AsyncDisposable {
     try {
       // Policy before any caller op: a session whose hooks cannot be armed is never handed out.
       await this.#armCarriedHooks(session);
+      if (this.#dialogPolicy) session.setDialogPolicy(this.#dialogPolicy);
     } catch (error) {
       await session.close("client_ended").catch(() => undefined);
       if (this.#state === "waking") this.#state = "parked";
@@ -414,14 +546,38 @@ export class ParkedSession implements AsyncDisposable {
     this.#timer = timer;
   }
 
+  /** Wakes the session and holds it awake (as an in-flight op) until `unpin()`. */
+  async #pin<T>(open: (session: BrowserSession) => T | Promise<T>): Promise<{ value: T; unpin: () => void }> {
+    if (this.#state === "closed") throw this.#closedError();
+    this.#clearTimer();
+    this.#inFlight++;
+    let pinned = true;
+    const unpin = (): void => {
+      if (!pinned) return;
+      pinned = false;
+      this.#inFlight--;
+      this.#armIdle();
+    };
+    try {
+      return { value: await open(await this.#acquire()), unpin };
+    } catch (error) {
+      unpin();
+      throw error;
+    }
+  }
+
+  #unpinAt(expiresAtMs: number, unpin: () => void): void {
+    setTimeout(unpin, Math.min(MAX_TIMER_MS, Math.max(0, expiresAtMs - Date.now()))).unref?.();
+  }
+
   #clearTimer(): void {
     if (this.#timer === null) return;
     clearTimeout(this.#timer);
     this.#timer = null;
   }
 
-  #closedError(): Error {
-    return new Error("parked session is closed");
+  #closedError(): SessionClosedError {
+    return new SessionClosedError(this.#closeReason, "parked session is closed");
   }
 }
 

@@ -31,18 +31,29 @@ function toolJson(reply: RpcReply | null): ToolJson {
   return JSON.parse(text);
 }
 
+/** The raw accessibility tree block that follows the metadata JSON. */
+function toolTree(reply: RpcReply | null): string {
+  expect(reply?.result?.isError).toBeUndefined();
+  return reply?.result?.content?.[1]?.text ?? "";
+}
+
 function toolText(reply: RpcReply | null): string {
   expect(reply?.result?.isError).toBeUndefined();
   return reply?.result?.content?.[0]?.text ?? "";
 }
 
+/** Tool errors are `{ error: { code, message } }` JSON; returns "code: message". */
 function toolErrorText(reply: RpcReply | null): string {
   expect(reply?.result?.isError).toBe(true);
-  return reply?.result?.content?.[0]?.text ?? "";
+  const { error } = JSON.parse(reply?.result?.content?.[0]?.text ?? "{}") as {
+    error: { code: string; message: string };
+  };
+  expect(typeof error.code).toBe("string");
+  return `${error.code}: ${error.message}`;
 }
 
 describe("MCP handler protocol", () => {
-  test("initialize, ping, tools/list expose 9 annotated tools; notifications get no reply", async () => {
+  test("initialize, ping, tools/list expose 10 annotated tools; notifications get no reply", async () => {
     const handler = createMcpHandler();
     try {
       const init = (await handler.handle({
@@ -79,6 +90,7 @@ describe("MCP handler protocol", () => {
         "browser_snapshot",
         "browser_act",
         "browser_screenshot",
+        "browser_tabs",
         "browser_network_requests",
         "browser_network_request",
         "browser_detect_handoff",
@@ -273,10 +285,14 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       );
       expect(metadata).toContain("ssrf_private_ip_blocked");
 
-      const opened = toolJson(await client.call("browser_open", { url: `${origin}/`, allow: [origin] }));
+      const openReply = await client.call("browser_open", { url: `${origin}/`, allow: [origin] });
+      const opened = toolJson(openReply);
+      const openedTree = toolTree(openReply);
       expect(opened.title).toBe("MCP Fixture");
       expect(opened.refCount).toBeGreaterThan(0);
-      expect(String(opened.tree)).toContain("Load data");
+      expect(opened).not.toHaveProperty("tree");
+      expect(opened.treeChars).toBe(openedTree.length);
+      expect(openedTree).toContain("Load data");
       const sessionId = String(opened.sessionId);
 
       const sessionsList = toolJson(await client.call("browser_sessions", {})) as unknown as Array<{
@@ -286,16 +302,19 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       expect(sessionsList).toHaveLength(1);
       expect(sessionsList[0]?.sessionId).toBe(sessionId);
 
-      const found = toolJson(
-        await client.call("browser_snapshot", { sessionId, search: "load data", contextLines: 0 }),
-      );
+      const foundReply = await client.call("browser_snapshot", {
+        sessionId,
+        search: "load data",
+        contextLines: 0,
+      });
+      const found = toolJson(foundReply);
       expect(found.matchedLines).toBe(1);
-      const matchText = String(found.matchText);
+      const matchText = toolTree(foundReply);
       expect(matchText.split("\n")[0]).toStartWith("page ");
       expect(matchText).toContain("navigation");
       const ref = matchText.match(/button (@e\d+) "Load data"/)?.[1];
       expect(ref).toBeDefined();
-      expect(String(opened.tree)).toContain(`button ${ref} "Load data"`);
+      expect(openedTree).toContain(`button ${ref} "Load data"`);
 
       const acted = toolJson(
         await client.call("browser_act", {
@@ -314,7 +333,7 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       ]);
       expect(acted.snapshot).toMatchObject({ diffMode: "diff" });
       // The observed JSON GET became a session-born tool, announced on stdout.
-      expect(acted.dynamicTools).toEqual([`dyn_${sessionId.slice(0, 8)}_get_api_data`]);
+      expect(acted.dynamicTools).toEqual([`${sessionId}__get_api_data`]);
       expect(client.stdoutLines.map((l) => JSON.parse(l))).toContainEqual({
         jsonrpc: "2.0",
         method: "notifications/tools/list_changed",
@@ -361,16 +380,19 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       const closed = toolJson(await client.call("browser_close", { sessionId }));
       expect(closed.closed).toBe(true);
       const afterClose = await client.request("tools/list");
-      expect(JSON.stringify(afterClose.result)).not.toContain("dyn_");
+      expect(JSON.stringify(afterClose.result)).not.toContain(`${sessionId}__`);
       expect(closed).not.toHaveProperty("reapedPid");
       expect(toolText(await client.call("browser_sessions", {}))).toBe("[]");
 
       // An expired session must not hold the --max-sessions 1 slot.
-      toolJson(await client.call("browser_open", { url: `${origin}/`, allow: [origin], ttlMs: 1_000 }));
+      // 3s TTL: long enough to survive a cold Chrome launch under parallel test load.
+      const shortLived = toolJson(
+        await client.call("browser_open", { url: `${origin}/`, allow: [origin], ttlMs: 3_000 }),
+      );
       expect(
         toolErrorText(await client.call("browser_open", { url: `${origin}/`, allow: [origin] })),
-      ).toContain("Session cap reached");
-      await new Promise((r) => setTimeout(r, 1_100));
+      ).toContain("session_cap_reached: Session cap reached");
+      await new Promise((r) => setTimeout(r, Number(shortLived.expiresInMs) + 100));
 
       // Leave a session open so EOF shutdown has to reap it.
       toolJson(await client.call("browser_open", { url: `${origin}/`, allow: [origin] }));
@@ -464,7 +486,7 @@ describe("MCP session-born dynamic tools (real Chrome)", () => {
             name: string;
             annotations: Record<string, unknown>;
           }>
-        ).filter((t) => t.name.startsWith("dyn_"));
+        ).filter((t) => t.name.includes("__"));
       try {
         const init = await rpc("initialize", { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {} });
         expect(init.result?.capabilities).toEqual({ tools: { listChanged: true } });
@@ -482,7 +504,7 @@ describe("MCP session-born dynamic tools (real Chrome)", () => {
         expect(notes[0]).toEqual({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
         expect(handler.toolsRevision).toBe(notes.length);
 
-        const prefix = `dyn_${sessionId.slice(0, 8)}`;
+        const prefix = `${sessionId}_`;
         const dyn = await listed();
         expect(dyn.map((t) => t.name).sort()).toEqual(
           allowDynamicMutations
@@ -591,7 +613,7 @@ describe("MCP dynamic tool metadata from hostile pages (real Chrome)", () => {
       toolJson(
         await call("browser_act", { sessionId, steps: [{ op: "waitFor", text: "done", timeoutMs: 5_000 }] }),
       );
-      const prefix = `dyn_${sessionId.slice(0, 8)}`;
+      const prefix = `${sessionId}_`;
       type Prop = { description?: string; enum?: string[] };
       const dyn = (
         ((await rpc("tools/list")).result?.tools ?? []) as Array<{
@@ -600,7 +622,7 @@ describe("MCP dynamic tool metadata from hostile pages (real Chrome)", () => {
           inputSchema: { properties: Record<string, Prop> };
           annotations: { title: string };
         }>
-      ).filter((t) => t.name.startsWith("dyn_"));
+      ).filter((t) => t.name.includes("__"));
 
       const names = dyn.map((t) => t.name);
       expect(names).toContain(`${prefix}_hostile`);

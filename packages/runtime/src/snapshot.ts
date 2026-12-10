@@ -5,8 +5,142 @@ import {
   type SnapshotNode,
   type SnapshotOptions,
 } from "@belljar/contracts";
-import { buildSnapshotExpression, type RawSnapshotResult } from "@belljar/engine/internal";
+import {
+  buildSnapshotExpression,
+  type CrossOriginFramePlaceholder,
+  type RawSnapshotResult,
+  type RefScope,
+} from "@belljar/engine/internal";
 import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
+
+/** An actionable ref: `@eN` in the top document, `@fKeN` inside cross-origin frame `K`. */
+export const SNAPSHOT_REF_PATTERN = "@(?:f\\d+)?e\\d+";
+const SNAPSHOT_REF_RE = new RegExp(SNAPSHOT_REF_PATTERN);
+const SNAPSHOT_REF_RE_G = new RegExp(SNAPSHOT_REF_PATTERN, "g");
+/** `@fKeN` -> frame `K` and its in-frame ref `@eN`. */
+export function parseFrameRef(ref: string): { frameIndex: number; ref: string } | null {
+  const m = /^@f(\d+)(e\d+)$/.exec(ref);
+  return m ? { frameIndex: Number(m[1]), ref: `@${m[2]}` } : null;
+}
+
+const MAX_FRAME_NESTING = 3;
+/** A frame must sit within this many CSS px of its `<iframe>` box to be matched by geometry. */
+const FRAME_MATCH_TOLERANCE_PX = 4;
+
+/**
+ * Replaces each `[cross-origin]` placeholder with that frame's own isolated-world walk, its refs renamed
+ * `@fKeN` and its rects moved into the parent's coordinates. A frame that cannot be matched or read keeps
+ * its placeholder, so this never fails a snapshot.
+ */
+async function mergeCrossOriginFrames(
+  control: BrowserControl,
+  raw: RawSnapshotResult,
+  options: SnapshotOptions,
+  scope: RefScope,
+): Promise<RawSnapshotResult> {
+  if (!raw.crossOriginFrames?.length || !control.listFrameTargets || !control.evaluateIsolatedInFrame)
+    return raw;
+  const frames = await control.listFrameTargets().catch(() => []);
+  if (frames.length === 0) return raw;
+  const evalFrame = control.evaluateIsolatedInFrame.bind(control);
+  const expand = async (
+    doc: RawSnapshotResult,
+    parent: number | undefined,
+    level: number,
+  ): Promise<RawSnapshotResult> => {
+    const placeholders = doc.crossOriginFrames ?? [];
+    if (placeholders.length === 0 || level > MAX_FRAME_NESTING) return doc;
+    const candidates = frames.filter((f) => f.parentFrameIndex === parent);
+    const used = new Set<number>();
+    const matched = new Map<CrossOriginFramePlaceholder, number>();
+    for (const p of placeholders) {
+      let best: { index: number; diff: number } | undefined;
+      for (const c of candidates) {
+        if (used.has(c.frameIndex) || !c.ownerRect) continue;
+        const r = c.ownerRect;
+        const diff = Math.max(
+          Math.abs(r.x - p.rect.x),
+          Math.abs(r.y - p.rect.y),
+          Math.abs(r.width - p.rect.width),
+          Math.abs(r.height - p.rect.height),
+        );
+        if (diff <= FRAME_MATCH_TOLERANCE_PX && (!best || diff < best.diff))
+          best = { index: c.frameIndex, diff };
+      }
+      if (best) {
+        used.add(best.index);
+        matched.set(p, best.index);
+      }
+    }
+    // One unmatched placeholder and one unmatched frame are the same frame, whatever its transform.
+    const leftP = placeholders.filter((p) => !matched.has(p));
+    const leftF = candidates.filter((c) => !used.has(c.frameIndex));
+    if (leftP.length === 1 && leftF.length === 1 && leftP[0] && leftF[0])
+      matched.set(leftP[0], leftF[0].frameIndex);
+    if (matched.size === 0) return doc;
+
+    const budget = Math.max(50, (options.maxNodes ?? 500) - doc.nodeCount);
+    const expression = buildSnapshotExpression({ ...options, maxNodes: budget }, scope);
+    const inner = new Map<CrossOriginFramePlaceholder, RawSnapshotResult>();
+    await Promise.all(
+      [...matched].map(async ([p, frameIndex]) => {
+        const frameRaw = await evalFrame<RawSnapshotResult>(frameIndex, expression).catch(() => null);
+        if (frameRaw?.lines)
+          inner.set(p, await expand(rewriteFrameRefs(frameRaw, frameIndex), frameIndex, level + 1));
+      }),
+    );
+    if (inner.size === 0) return doc;
+
+    const byLine = new Map([...inner].map(([p, r]) => [p.line, { p, r }]));
+    const lines: string[] = [];
+    const nodes = { ...doc.nodes };
+    let nodeCount = doc.nodeCount;
+    let interactiveCount = doc.interactiveCount;
+    const webMcpTools = [...(doc.webMcpTools ?? [])];
+    for (const [i, line] of doc.lines.entries()) {
+      const hit = byLine.get(i);
+      if (!hit) {
+        lines.push(line);
+        continue;
+      }
+      const pad = "  ".repeat(Math.max(0, hit.p.depth - 1));
+      const [head, ...body] = hit.r.lines;
+      lines.push(`${pad}${(head ?? "").replace(/^page /, "frame ")}`);
+      for (const l of body) lines.push(pad + l);
+      for (const [ref, node] of Object.entries(hit.r.nodes)) {
+        nodes[ref] = {
+          ...node,
+          framePath: [...hit.p.framePath, ...(node.framePath ?? [])],
+          ...(node.rect
+            ? {
+                rect: {
+                  ...node.rect,
+                  x: Math.round(node.rect.x + hit.p.content.x),
+                  y: Math.round(node.rect.y + hit.p.content.y),
+                },
+              }
+            : {}),
+        };
+      }
+      nodeCount += hit.r.nodeCount;
+      interactiveCount += hit.r.interactiveCount;
+    }
+    const { crossOriginFrames: _placeholders, ...rest } = doc;
+    return { ...rest, lines, nodes, nodeCount, interactiveCount, webMcpTools };
+  };
+  return expand(raw, undefined, 1);
+}
+
+/** Renames a frame walk's `@eN` refs to `@fKeN`, only where a ref sits (after the role), never inside text. */
+function rewriteFrameRefs(raw: RawSnapshotResult, frameIndex: number): RawSnapshotResult {
+  const lines = raw.lines.map((line) => line.replace(/^(\s*\S+ )@e(\d+)/, `$1@f${frameIndex}e$2`));
+  const nodes: Record<string, SnapshotNode> = {};
+  for (const [ref, node] of Object.entries(raw.nodes)) {
+    const renamed = `@f${frameIndex}${ref.slice(1)}`;
+    nodes[renamed] = { ...node, ref: renamed };
+  }
+  return { ...raw, lines, nodes };
+}
 
 export function estimateTokens(text: string): number {
   if (!text) return 0;
@@ -14,7 +148,7 @@ export function estimateTokens(text: string): number {
 }
 
 function lineIdentityKey(line: string): string | null {
-  const refMatch = line.match(/@e\d+/);
+  const refMatch = line.match(SNAPSHOT_REF_RE);
   if (refMatch) return `ref:${refMatch[0]}`;
   const indentMatch = line.match(/^(\s*)(\S+)/);
   const indent = indentMatch?.[1];
@@ -250,7 +384,7 @@ export function projectSnapshotQuery(
 
   const matched = new Set<number>();
   for (const [i, line] of lines.entries()) {
-    const refMatch = line.match(/@e\d+/);
+    const refMatch = line.match(SNAPSHOT_REF_RE);
     const node = refMatch ? nodes[refMatch[0]] : undefined;
     const haystack = [
       line,
@@ -295,7 +429,7 @@ export function projectSnapshotQuery(
   for (const [i, line] of lines.entries()) {
     if (!keep.has(i)) continue;
     filteredLines.push(line);
-    const refMatch = line.match(/@e\d+/);
+    const refMatch = line.match(SNAPSHOT_REF_RE);
     if (refMatch) keptRefs.add(refMatch[0]);
   }
 
@@ -439,7 +573,7 @@ const INTERACTIVE_ROLES = new Set([
 ]);
 const STRUCTURAL_HEAD_RE =
   /^(?:h[1-6]|main|navigation|banner|contentinfo|form|search|region|complementary|article|dialog|alertdialog|table|list|iframe|shadow)(?:\[|$)/;
-const LINE_HEAD_RE = /^\s*(?:[-+~] )?(\S+)(?: (@e\d+))?/;
+const LINE_HEAD_RE = /^\s*(?:[-+~] )?(\S+)(?: (@(?:f\d+)?e\d+))?/;
 /** Upper bound for one `  ... (N nodes omitted)` marker line, newline included. */
 const OMITTED_MARKER_CHARS = 32;
 
@@ -557,7 +691,7 @@ function budgetSnapshotTree(
     omitted = 0;
     out.push(line);
     kept++;
-    for (const ref of line.match(/@e\d+/g) ?? []) {
+    for (const ref of line.match(SNAPSHOT_REF_RE_G) ?? []) {
       const node = sourceNodes[ref];
       if (node) nodes[ref] = node;
     }
@@ -586,16 +720,13 @@ export async function captureSnapshot(
   const isReadOnly =
     scope.readOnlyRefs === true || control.role === "observer" || control.capability === "read";
 
-  const raw = prefetched
+  const refScope: RefScope = isReadOnly ? { refs: "read_only" } : { refs: "owner", snapshotId };
+  const topRaw = prefetched
     ? prefetched.raw
     : isReadOnly && activeBridge
       ? await activeBridge.runReadOnlyProbe<RawSnapshotResult>({ kind: "snapshot", options })
-      : await control.evaluateIsolated<RawSnapshotResult>(
-          buildSnapshotExpression(
-            options,
-            isReadOnly ? { refs: "read_only" } : { refs: "owner", snapshotId },
-          ),
-        );
+      : await control.evaluateIsolated<RawSnapshotResult>(buildSnapshotExpression(options, refScope));
+  const raw = await mergeCrossOriginFrames(control, topRaw, options, refScope);
 
   const snapshotMs = Math.max(1, Math.round(prefetched ? prefetched.ms : performance.now() - startedPerf));
   const targetId = activeBridge?.sessionId ?? control.leaseId;

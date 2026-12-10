@@ -8,14 +8,17 @@ export {
   QuietCdpClient,
 } from "./cdp.ts";
 export {
+  assertSafeChromeExtraArgs,
   buildChromeScreenInfoArg,
   buildCleanChromeUserAgent,
+  ChromeArgRejectedError,
   type ChromeBinaryInfo,
   inspectChromeBinary,
   isProcessAlive,
 } from "./chrome.ts";
 export { QuietBrowserControl } from "./control.ts";
 export {
+  generateTotp,
   HostEgressBroker,
   isLoopbackIp,
   isPrivateOrReservedIp,

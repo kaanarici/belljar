@@ -5,7 +5,7 @@
 #
 # NOTICE (Bring-Your-Own Google Chrome):
 #   Images built with this script contain Google Chrome, which is governed by
-#   Google's Chrome Terms of Service — not Apache-2.0. Do not commit, publish,
+#   Google's Chrome Terms of Service, not Apache-2.0. Do not commit, publish,
 #   or redistribute rootfs images or Firecracker snapshots containing Google Chrome.
 #   See THIRD_PARTY.md for full license boundaries.
 #

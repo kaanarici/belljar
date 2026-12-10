@@ -30,6 +30,7 @@ import {
   SecretVault,
 } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
+import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
 import {
   assertHibernationKey,
   HibernationHandleError,
@@ -38,7 +39,11 @@ import {
   resolveHibernationTtl,
   sealHibernationHandle,
 } from "./hibernate.ts";
-import { RemoteBrowserControl, RemoteLeaseProvider } from "./remote-provider.ts";
+import {
+  RemoteBrowserControl,
+  RemoteLeaseProvider,
+  UnsupportedRemoteOperationError,
+} from "./remote-provider.ts";
 import { BrowserSession, type SessionLineage } from "./session.ts";
 import { createLocalSessionOps, createRemoteSessionOps, type SessionOpsFacade } from "./session-ops.ts";
 
@@ -60,9 +65,12 @@ export interface OpenSessionOptions {
   /**
    * Shorthand allow-list of origins (e.g. `["https://example.com"]`) or `["*"]` to allow
    * public HTTP/HTTPS internet origins while still blocking private, loopback, link-local,
-   * and cloud metadata (`169.254.169.254`) IPs. Omit both `allow` and `egressPolicy` for deny-all.
+   * and cloud metadata (`169.254.169.254`) IPs. Omit both `allow` and `egressPolicy` for deny-all
+   * (warned once per browser; pass `allow: []` to opt in to deny-all silently).
    */
   allow?: readonly string[];
+  /** Skips the one-time deny-all warning when neither `allow` nor `egressPolicy` is passed. */
+  quietDenyAllWarning?: boolean;
   egressPolicy?: EgressPolicy;
   upstreamProxy?: UpstreamProxyConfig;
   /** Session lease lifetime in milliseconds. Defaults to 300,000 ms (5 minutes). */
@@ -71,6 +79,11 @@ export interface OpenSessionOptions {
   reusePrincipalSlot?: boolean;
   requestId?: string;
   enableDownloads?: boolean;
+  /**
+   * Directories `upload` steps may read files from (symlinks resolved). The download directory, once
+   * enabled, is always allowed; with neither, every upload is refused. Local sessions only; forks inherit it.
+   */
+  uploadRoots?: readonly string[];
   profile?: OpenSessionProfileOptions;
 }
 
@@ -125,10 +138,14 @@ interface CapturedState {
 
 interface SessionOrigin {
   capability: ControlCapability;
+  uploadRoots?: readonly string[];
   forkMetadata?: SessionLineage["forkMetadata"];
 }
 
 const isNavigable = (url: string): boolean => /^https?:\/\//i.test(url);
+
+const browserClosed = (): SessionClosedError =>
+  new SessionClosedError("pool_shutdown", "BelljarBrowser instance is closed");
 
 export class BelljarBrowser {
   readonly provider: LeaseProvider & Partial<MemoryForkProvider>;
@@ -138,6 +155,7 @@ export class BelljarBrowser {
   private readonly openSessions = new Set<BrowserSession>();
   private closed = false;
   #closePromise: Promise<void> | null = null;
+  #denyAllWarned = false;
   readonly #hibernationKey: Uint8Array;
   readonly #secretVault: SecretVault;
   /** False when nothing on the egress path scans with `#secretVault`, so secrets must be refused. */
@@ -260,12 +278,23 @@ export class BelljarBrowser {
 
   async open(options: OpenSessionOptions = {}): Promise<BrowserSession> {
     if (this.closed) {
-      throw new Error("BelljarBrowser instance is closed");
+      throw browserClosed();
     }
 
     if (options.profile && (!options.principalId || options.principalId.trim().length === 0)) {
       throw new Error(
         "open({ profile }) requires an explicit principalId so encrypted profiles can be reloaded across sessions",
+      );
+    }
+
+    if (options.uploadRoots && this.provider instanceof RemoteLeaseProvider) {
+      throw new UnsupportedRemoteOperationError("open({ uploadRoots })");
+    }
+    if (!this.#denyAllWarned && !options.allow && !options.egressPolicy && !options.quietDenyAllWarning) {
+      this.#denyAllWarned = true;
+      console.warn(
+        '[belljar] open() has no allow-list; goto() will be refused. Pass allow: ["https://site"] or ["*"] ' +
+          "(or allow: [] to keep deny-all and silence this warning).",
       );
     }
 
@@ -298,7 +327,10 @@ export class BelljarBrowser {
     return this.#launch(
       spec,
       options.requestId ?? randomUUID(),
-      { capability: options.capability ?? "full" },
+      {
+        capability: options.capability ?? "full",
+        ...(options.uploadRoots ? { uploadRoots: [...options.uploadRoots] } : {}),
+      },
       {
         ...(options.enableDownloads ? { enableDownloads: true } : {}),
         ...(loadedProfile ? { loadedProfile } : {}),
@@ -311,7 +343,7 @@ export class BelljarBrowser {
    * before any browser is launched (`HibernationHandleError` otherwise).
    */
   async resume(handle: HibernatedSessionHandle, options: ResumeSessionOptions = {}): Promise<BrowserSession> {
-    if (this.closed) throw new Error("BelljarBrowser instance is closed");
+    if (this.closed) throw browserClosed();
     const payload = openHibernationHandle(handle, {
       secretKey: options.secretKey ?? this.#hibernationKey,
       ...(options.principalId !== undefined ? { principalId: options.principalId } : {}),
@@ -362,10 +394,10 @@ export class BelljarBrowser {
     origin: SessionOrigin,
     extras: { enableDownloads?: boolean; loadedProfile?: LoadedProfile } = {},
   ): Promise<BrowserSession> {
-    if (this.closed) throw new Error("BelljarBrowser instance is closed");
+    if (this.closed) throw browserClosed();
     const acquired = await this.provider.acquire(spec, requestId, spec.deadlineMs);
     if (!acquired.ok) {
-      throw new Error(`Browser lease refused (${acquired.outcome}): ${acquired.reason}`);
+      throw new LeaseRefusedError(acquired);
     }
     let ready: ReadyResult;
     try {
@@ -392,7 +424,11 @@ export class BelljarBrowser {
         control instanceof RemoteBrowserControl
           ? createRemoteSessionOps(control)
           : createLocalSessionOps(
-              new RuntimeSession(control, { secretVault: this.#secretVault, principalId: spec.principalId }),
+              new RuntimeSession(control, {
+                secretVault: this.#secretVault,
+                principalId: spec.principalId,
+                ...(origin.uploadRoots ? { uploadRoots: origin.uploadRoots } : {}),
+              }),
             );
       if (extras.enableDownloads) {
         await runtime.enableDownloads();
@@ -415,7 +451,7 @@ export class BelljarBrowser {
         lineage: {
           ...(origin.forkMetadata ? { forkMetadata: origin.forkMetadata } : {}),
           egressPolicy: spec.egressPolicy,
-          fork: (parent, count, options) => this.#fork(parent, spec, origin.capability, count, options),
+          fork: (parent, count, options) => this.#fork(parent, spec, origin, count, options),
           hibernate: (parent, options) => this.#hibernate(parent, spec, options),
         },
         onClosed: () => {
@@ -438,7 +474,7 @@ export class BelljarBrowser {
   async #fork(
     parent: BrowserSession,
     parentSpec: SessionSpec,
-    capability: ControlCapability,
+    { capability, uploadRoots }: SessionOrigin,
     count: number,
     options: ForkSessionOptions,
   ): Promise<BrowserSession[]> {
@@ -452,6 +488,7 @@ export class BelljarBrowser {
     const forkedAtMs = Date.now();
     const originFor = (forkMode: ForkMode): SessionOrigin => ({
       capability,
+      ...(uploadRoots ? { uploadRoots } : {}),
       forkMetadata: { forkMode, parentLeaseId: parent.lease.leaseId, forkedAtMs },
     });
 

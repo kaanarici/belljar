@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // BYO-LLM recovery with the OpenAI Responses API (POST /v1/responses): plain fetch, zero SDK deps.
-// OPENAI_API_KEY=... OPENAI_MODEL=... bun examples/llm/openai-responses.ts [url] [stale-target]
+// OPENAI_API_KEY=... [OPENAI_MODEL=gpt-4.1-mini] bun examples/llm/openai-responses.ts [url] [stale-target]
 import { once } from "node:events";
-import { createBrowser } from "@belljar/sdk";
+import { applySnapshotTokenBudget, createBrowser } from "@belljar/sdk";
 
 const [url = "https://news.ycombinator.com", target = "#more-stories"] = process.argv.slice(2);
-const model = process.env.OPENAI_MODEL;
-if (!process.env.OPENAI_API_KEY || !model) throw new Error("Set OPENAI_API_KEY and OPENAI_MODEL");
+const model = process.env.OPENAI_MODEL ?? "gpt-4.1-mini";
+if (!process.env.OPENAI_API_KEY) throw new Error("Set OPENAI_API_KEY");
 
 type ResponsesOutput = { output?: Array<{ type: string; content?: Array<{ type: string; text?: string }> }> };
 
@@ -30,7 +30,8 @@ await using session = await browser.open({ allow: [new URL(url).origin] });
 session.use(
   {
     onRefusal: async (ctx) => {
-      const snap = await ctx.snapshot();
+      // Cap the tree so one refusal never ships an unbounded page to the model.
+      const { snapshot: snap } = applySnapshotTokenBudget(await ctx.snapshot(), 4_000);
       const prompt = `Page:\n${snap.tree}\n\n${JSON.stringify(ctx.step)} failed (${ctx.reason}). Reply with only the @eN ref to use.`;
       const ref = (await ask(prompt, ctx.signal)).match(/@e\d+/)?.[0];
       return ref && snap.nodes[ref] ? ctx.retryAt(ref) : ctx.giveUp();

@@ -4,6 +4,7 @@ export { computeFileSha256Streaming } from "./chrome.ts";
 export { getGuardedControlBridge } from "./control.ts";
 export {
   buildSnapshotExpression,
+  type CrossOriginFramePlaceholder,
   ISOLATED_PRISTINE_DOM_HELPERS,
   type RawSnapshotResult,
   type RefProbeResult,

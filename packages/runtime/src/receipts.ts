@@ -12,9 +12,10 @@ import type {
   SignedRecordEntry,
   TerminalOutcome,
 } from "@belljar/contracts";
+import { BelljarError } from "@belljar/contracts";
 import { sanitizeJsonValue } from "./network-capture.ts";
 
-export class ReceiptCleanCertificationError extends Error {
+export class ReceiptCleanCertificationError extends BelljarError {
   readonly code = "RECEIPT_NOT_CLEAN";
   readonly outcome: TerminalOutcome;
   readonly backingFailures: readonly ReceiptBackingFailure[];

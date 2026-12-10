@@ -531,7 +531,7 @@ const HANDOFF_LOGIN_HTML = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Sign in — Belljar Vault</title>
+  <title>Sign in | Belljar Vault</title>
   <style>
     body { margin: 0; padding: 32px; font-family: sans-serif; background: #0f172a; color: #f8fafc; }
     form { display: flex; flex-direction: column; gap: 14px; max-width: 360px; }

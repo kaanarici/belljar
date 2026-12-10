@@ -38,6 +38,12 @@
           }
         }
       }
+    },
+    {
+      "includes": ["skills/**/SKILL.md"],
+      "formatter": {
+        "enabled": false
+      }
     }
   ],
   "javascript": {

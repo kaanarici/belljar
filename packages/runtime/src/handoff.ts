@@ -197,7 +197,7 @@ export class HandoffController {
   }
 
   /**
-   * Returns sanitized handoff lifecycle events (counts only — NEVER secret cookie/storage values).
+   * Returns sanitized handoff lifecycle events (counts only, NEVER secret cookie/storage values).
    */
   events(): HandoffEvent[] {
     return [...this._events];

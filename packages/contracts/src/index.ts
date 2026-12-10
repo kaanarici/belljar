@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+
 export {
   HostAdmissionController,
   type HostAdmissionOptions,
@@ -11,6 +12,14 @@ export {
   ControlTokenStore,
   readInternalReadyToken,
 } from "./control-auth.ts";
+export type {
+  JavaScriptDialogDecision,
+  JavaScriptDialogEvent,
+  JavaScriptDialogInfo,
+  JavaScriptDialogPolicy,
+  JavaScriptDialogType,
+} from "./dialogs.ts";
+export { BelljarError, type BelljarErrorOptions } from "./errors.ts";
 export {
   type AfterActionHookContext,
   type AfterActionHookDecision,
@@ -34,6 +43,7 @@ export {
   type HookName,
   type HookResult,
   type InterceptedRequest,
+  REFUSAL_HOOK_REASONS,
   type RefusalHookContext,
   type RefusalHookDecision,
   type RefusalHookReason,
@@ -97,6 +107,8 @@ export {
   type ActionEffect,
   type ActionEvidence,
   type ActionExpectation,
+  type ActionPointTarget,
+  type ActionQueryTarget,
   type ActionRefusalReason,
   type ActionRequestExpectation,
   type ActionStep,
@@ -163,9 +175,11 @@ export { generateScopedTokenSecret, hashScopedToken, safeTokenHashEqual } from "
 export {
   type ExfilAttemptEvent,
   type ExfilEncoding,
+  type RegisterSecretOptions,
   type SecretHandle,
   type SecretResolver,
   type SecretScopeOptions,
+  type SecretType,
   SecretVaultError,
   type SecretVaultErrorCode,
 } from "./secrets.ts";
@@ -186,6 +200,7 @@ export {
   EgressRefusedError,
   type EgressTier,
   type FlightTrace,
+  type FrameTargetInfo,
   formatEgressRefusedMessage,
   IncompleteCloseError,
   type IsolationClass,

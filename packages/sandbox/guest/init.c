@@ -676,26 +676,40 @@ static void pump_egress_connection(int client_fd) {
         return;
     }
 
+    /*
+     * Half-close aware: POLLHUP/POLLERR are treated as "read now", so bytes queued behind a FIN (close-delimited
+     * HTTP bodies, TLS close_notify) are drained before EOF. A clean EOF on one side becomes shutdown(SHUT_WR)
+     * on the other; the pump ends once both directions reach EOF or any read/write fails. A read direction
+     * that has ended is parked with fd = -1, which poll() ignores.
+     */
+    const int fds[2] = { client_fd, vsock_fd };
     struct pollfd pfds[2] = {
         { .fd = client_fd, .events = POLLIN },
         { .fd = vsock_fd, .events = POLLIN },
     };
     char buf[16384];
-    for (;;) {
+    int open_dirs = 2;
+    bool failed = false;
+    while (open_dirs > 0 && !failed) {
         int rc = poll(pfds, 2, -1);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (pfds[0].revents & POLLIN) {
-            ssize_t n = read(client_fd, buf, sizeof(buf));
-            if (n <= 0 || !write_all(vsock_fd, buf, (size_t)n)) break;
+        for (int i = 0; i < 2 && !failed; i++) {
+            if (pfds[i].fd < 0 || !(pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            int dst_fd = fds[1 - i];
+            ssize_t n = read(fds[i], buf, sizeof(buf));
+            if (n > 0) {
+                if (!write_all(dst_fd, buf, (size_t)n)) failed = true;
+            } else if (n == 0) {
+                shutdown(dst_fd, SHUT_WR);
+                pfds[i].fd = -1;
+                open_dirs--;
+            } else if (errno != EINTR && errno != EAGAIN) {
+                failed = true;
+            }
         }
-        if (pfds[1].revents & POLLIN) {
-            ssize_t n = read(vsock_fd, buf, sizeof(buf));
-            if (n <= 0 || !write_all(client_fd, buf, (size_t)n)) break;
-        }
-        if ((pfds[0].revents | pfds[1].revents) & (POLLERR | POLLHUP)) break;
     }
     close(vsock_fd);
     close(client_fd);

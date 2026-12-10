@@ -7,6 +7,7 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -247,7 +248,7 @@ export function clearPendingCreateCursor(runtimeDir: string, sessionName: string
         return;
       }
     } catch {
-      // corrupt cursor file — safe to remove
+      // corrupt cursor file, safe to remove
     }
   }
   try {
@@ -291,6 +292,85 @@ export function clearSessionCursor(runtimeDir: string, sessionName: string): voi
   }
 }
 
+/** Every saved session under the runtime dir, live or not; never reads bearer contents. */
+export function listSessionCursors(runtimeDir: string): Array<{
+  name: string;
+  cursor: Partial<BrowseSessionCursor>;
+  hasBearer: boolean;
+}> {
+  const dir = join(runtimeDir, "sessions");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((f) => f.endsWith(".json"))
+    .sort()
+    .flatMap((f) => {
+      const name = f.slice(0, -5);
+      try {
+        const cursor = JSON.parse(readFileSync(join(dir, f), "utf8")) as Partial<BrowseSessionCursor>;
+        return [{ name, cursor, hasBearer: existsSync(join(dir, `${name}.bearer`)) }];
+      } catch {
+        return [];
+      }
+    });
+}
+
+export interface LocalDaemonStatus {
+  running: boolean;
+  /** Locator exists but its process is gone or not answering health checks. */
+  stale: boolean;
+  locator: LocalDaemonLocator | null;
+}
+
+export async function localDaemonStatus(runtimeDir: string): Promise<LocalDaemonStatus> {
+  const locatorPath = join(runtimeDir, "daemon.json");
+  if (!existsSync(locatorPath)) return { running: false, stale: false, locator: null };
+  let locator: LocalDaemonLocator;
+  try {
+    locator = JSON.parse(readFileSync(locatorPath, "utf8")) as LocalDaemonLocator;
+  } catch {
+    return { running: false, stale: true, locator: null };
+  }
+  const running = Boolean(locator.url) && isProcessAlive(locator.pid) && (await isDaemonHealthy(locator.url));
+  return { running, stale: !running, locator };
+}
+
+/**
+ * Stops the auto-spawned local daemon under the same lock that starts it. Only signals a PID that still
+ * answers the daemon health check, so a recycled PID is never killed; stale locators are just removed.
+ */
+export async function stopLocalDaemon(
+  runtimeDir: string,
+  graceMs = 5_000,
+): Promise<{ stopped: boolean; pid?: number; forced?: boolean; stale: boolean }> {
+  ensurePrivateDir(runtimeDir);
+  return withFileLock(join(runtimeDir, "daemon.lock"), 10_000, async () => {
+    const status = await localDaemonStatus(runtimeDir);
+    const clear = (): void => {
+      rmSync(join(runtimeDir, "daemon.json"), { force: true });
+      for (const { name, cursor } of listSessionCursors(runtimeDir)) {
+        if (cursor.isLocalDaemon) clearSessionCursor(runtimeDir, name);
+      }
+    };
+    if (!status.running || !status.locator) {
+      if (status.stale) clear();
+      return { stopped: false, stale: status.stale };
+    }
+    const { pid } = status.locator;
+    process.kill(pid, "SIGTERM");
+    const deadline = Date.now() + graceMs;
+    while (Date.now() < deadline && isProcessAlive(pid)) await new Promise((r) => setTimeout(r, 50));
+    const forced = isProcessAlive(pid);
+    if (forced) {
+      process.kill(pid, "SIGKILL");
+      // SIGKILL is delivered asynchronously: wait until the PID is gone so callers never observe it alive.
+      const killDeadline = Date.now() + 2_000;
+      while (Date.now() < killDeadline && isProcessAlive(pid)) await new Promise((r) => setTimeout(r, 25));
+    }
+    clear();
+    return { stopped: true, pid, forced, stale: false };
+  });
+}
+
 async function isDaemonHealthy(url: string): Promise<boolean> {
   try {
     const res = await fetch(`${url}${HTTP_V1_ROUTES.health}`, { redirect: "error" });
@@ -302,6 +382,8 @@ async function isDaemonHealthy(url: string): Promise<boolean> {
 
 export async function resolveOrStartBrowseEndpoint(options: {
   explicitEndpoint?: string;
+  /** Remote API key (from --api-key-file); falls back to BELLJAR_API_KEY. */
+  apiKey?: string;
   runtimeDir?: string;
   idleShutdownMs?: number;
 }): Promise<ResolvedBrowseEndpoint> {
@@ -310,10 +392,10 @@ export async function resolveOrStartBrowseEndpoint(options: {
 
   if (remoteEndpoint) {
     const parsed = validateRemoteEndpointUrl(remoteEndpoint, true);
-    const apiKey = process.env.BELLJAR_API_KEY?.trim();
+    const apiKey = options.apiKey?.trim() || process.env.BELLJAR_API_KEY?.trim();
     if (!apiKey) {
       throw new Error(
-        "Remote --endpoint requires BELLJAR_API_KEY in environment (never pass API keys in argv)",
+        "Remote --endpoint requires --api-key-file, BELLJAR_API_KEY_FILE, or BELLJAR_API_KEY (never pass API keys in argv)",
       );
     }
     return {

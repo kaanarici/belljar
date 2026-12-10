@@ -13,6 +13,8 @@ import {
   type FlightTrace,
   type HandoffDetection,
   type HandoffInputEvent,
+  type JavaScriptDialogEvent,
+  type JavaScriptDialogPolicy,
   type NavigateOptions,
   type NavigateResult,
   type NetworkReceipt,
@@ -62,12 +64,22 @@ export interface RuntimeSessionOptions {
   secretVault?: SecretResolver;
   /** Principal this session acts for; principal-scoped secrets resolve only for it. */
   principalId?: string;
+  /**
+   * Directories `upload` steps may read files from (symlinks resolved). The session's download directory,
+   * once enabled, is always allowed; with neither, every upload is refused.
+   */
+  uploadRoots?: readonly string[];
 }
 
 export interface SessionTraceOptions {
   traceId?: string;
   /** Extra redactor, applied after the session's secret vault (which always runs). */
   redact?: (text: string) => string;
+  /**
+   * Also record JSON GETs the page sent with cookies or auth (their bodies land in the trace). They replay
+   * only through `runCompiledWorkflow({ includeSessionCookies, cookieOrigins })` inside a live session.
+   */
+  recordCredentialedGets?: boolean;
 }
 
 export interface SessionTraceHandle {
@@ -76,10 +88,15 @@ export interface SessionTraceHandle {
   stop(privateKeyPem?: string): Promise<SignedTrace>;
 }
 
-/** Anonymous JSON GETs are the only exchanges `compileTrace` can graduate to direct HTTP replay. */
-function isReplayableExchange(exchange: CapturedApiExchange): boolean {
+/**
+ * JSON GETs are the only exchanges `compileTrace` can graduate to direct HTTP replay; credentialed ones only
+ * when the recording opted in (they replay only with the live session's cookies).
+ */
+function isReplayableExchange(exchange: CapturedApiExchange, credentialed: boolean): boolean {
   return (
-    exchange.method.toUpperCase() === "GET" && !exchange.authRequired && /json/i.test(exchange.contentType)
+    exchange.method.toUpperCase() === "GET" &&
+    (credentialed || !exchange.authRequired) &&
+    /json/i.test(exchange.contentType)
   );
 }
 
@@ -106,18 +123,22 @@ export class RuntimeSession {
   private readonly live: LiveScreencast;
   private readonly secretVault?: SecretResolver;
   private readonly principalId?: string;
+  private readonly uploadRoots: readonly string[];
+  /** The last snapshot handed out; `{ role, name }` targets resolve against it. */
+  private latestSnapshot?: PageSnapshot;
   private _humanInteractionSeq = 0;
   private _resumedAtHumanSeq = 0;
   private _humanHandoffActive = false;
   private lastUrl = "";
   private lastStatus?: number;
   private closed = false;
-  private tracing?: { recorder: TraceRecorder; exchangeCursor: number };
+  private tracing?: { recorder: TraceRecorder; exchangeCursor: number; credentialed: boolean };
 
   constructor(control: BrowserControl, options: RuntimeSessionOptions = {}) {
     this.control = control;
     this.secretVault = options.secretVault;
     this.principalId = options.principalId;
+    this.uploadRoots = [...(options.uploadRoots ?? [])];
     this.bridge = extractCdpBridge(control);
     const allowNetworkToggle = control.role !== "observer" && control.capability !== "read";
     this.capture = new NetworkCapture(this.bridge, { allowNetworkToggle });
@@ -179,6 +200,14 @@ export class RuntimeSession {
         this.snapshotTracker.resetBaselines();
       },
       idempotencyLedger: this.idempotencyLedger,
+      getLatestSnapshot: () =>
+        this.latestSnapshot?.snapshotId === this.snapshotTracker.latestSnapshotId
+          ? this.latestSnapshot
+          : undefined,
+      uploadRoots: [
+        ...this.uploadRoots,
+        ...(this.capture.downloadDirectory ? [this.capture.downloadDirectory] : []),
+      ],
       ...(this.secretVault ? { secretVault: this.secretVault } : {}),
       ...(this.principalId !== undefined ? { principalId: this.principalId } : {}),
     };
@@ -217,7 +246,11 @@ export class RuntimeSession {
         return extra ? extra(vaulted) : vaulted;
       },
     });
-    const tracing = { recorder, exchangeCursor: this.capture.getExchangeCount() };
+    const tracing = {
+      recorder,
+      exchangeCursor: this.capture.getExchangeCount(),
+      credentialed: options.recordCredentialedGets === true,
+    };
     this.tracing = tracing;
     return {
       recorder,
@@ -237,7 +270,10 @@ export class RuntimeSession {
     if (!tracing) return;
     const fresh = this.capture.getApiExchanges(tracing.exchangeCursor);
     tracing.exchangeCursor += fresh.length;
-    for (const exchange of fresh) if (isReplayableExchange(exchange)) tracing.recorder.recordHttp(exchange);
+    for (const exchange of fresh) {
+      if (!isReplayableExchange(exchange, tracing.credentialed)) continue;
+      tracing.recorder.recordHttp({ ...exchange, ...(exchange.authRequired ? { credentialed: true } : {}) });
+    }
   }
 
   private assertNotTracing(op: string): void {
@@ -343,8 +379,31 @@ export class RuntimeSession {
     return this.recordedSnapshot(snap);
   }
 
+  /** The `Cookie` header the browser would send to `url` (httpOnly included), for credentialed replay. */
+  async cookieHeader(url: string): Promise<string | undefined> {
+    if (!this.bridge) return undefined;
+    const { cookies } = await this.bridge.send<{ cookies?: Array<{ name: string; value: string }> }>(
+      "Network.getCookies",
+      { urls: [url] },
+    );
+    const header = (cookies ?? []).map((c) => `${c.name}=${c.value}`).join("; ");
+    return header || undefined;
+  }
+
+  /** Native JS dialogs the control auto-answered (alert/confirm/prompt/beforeunload), oldest first. */
+  dialogs(): JavaScriptDialogEvent[] {
+    return redactSecrets(this.control.dialogEvents?.() ?? [], this.secretVault);
+  }
+
+  /** How later dialogs are answered; the default dismisses them (and accepts `beforeunload`). */
+  setDialogPolicy(policy: JavaScriptDialogPolicy): void {
+    if (!this.control.setDialogPolicy) throw new Error("Dialog policy needs a CDP-backed browser control");
+    this.control.setDialogPolicy(policy);
+  }
+
   private recordedSnapshot(snap: PageSnapshot): PageSnapshot {
     const redacted = this.redactSnapshot(snap);
+    this.latestSnapshot = redacted;
     this.tracing?.recorder.recordSnapshot(redacted);
     return redacted;
   }
@@ -372,7 +431,7 @@ export class RuntimeSession {
             }),
           );
           // Read-only refs are a separate table; `@wN` keeps them from being mistaken for actionable `@eN`.
-          return { ...snap, tree: snap.tree.replace(/@e(\d+)/g, "@w$1") };
+          return { ...snap, tree: snap.tree.replace(/@(f\d+)?e(\d+)/g, "@$1w$2") };
         },
         isClosed: () => this.closed,
       },

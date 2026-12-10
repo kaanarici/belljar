@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // SPDX-License-Identifier: Apache-2.0
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { release as osRelease } from "node:os";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { runDaemonMain } from "@belljar/daemon";
 import { inspectChromeBinary, isProcessAlive, runWarmPoolBenchmark } from "@belljar/engine";
 import {
@@ -27,31 +27,48 @@ import {
   parseCommandArgs,
   parsePositiveIntOption,
 } from "./args.ts";
-import { runBrowseCommand } from "./browse.ts";
+import { runBrowseCommand, runLocalDaemonCommand } from "./browse.ts";
 import { runMcpCommand } from "./mcp.ts";
+import { writeTimelineHtml } from "./view.ts";
+
+/** The agent skill shipped at the repo root; `mkdir -p .agents/skills/belljar && belljar skill > .agents/skills/belljar/SKILL.md` installs it. */
+export const SKILL_PATH = resolve(import.meta.dir, "../../../skills/belljar/SKILL.md");
 
 function usage(): string {
   return [
     "belljar <command> [options]",
     "",
     "Commands:",
-    "  doctor     [--json]                              Verify Chrome binary, cold launch, and deny-all egress",
-    "  open <url> --allow <origin> [--allow ...] [--json] [--timeout-ms <ms>]",
-    "                                                   Open a URL in a single-use browser and print its snapshot",
-    "  browse     <open|snapshot|click|fill|handoff|export-api|close> [options]",
-    "                                                   Stateful browsing session over private daemon or remote endpoint",
-    "  daemon     [--port <n>] [--backend local|firecracker] [options]",
-    "                                                   Run single-host Belljar lease & sidecar ops daemon",
-    "  router     [--port <n>] --nodes <nodeId=url,...> [options]",
-    "                                                   Run stateless-handle multi-node FleetRouter",
-    "  mcp        [--http] [--endpoint <url>] [options]  Serve browser tools over MCP (stdio or loopback HTTP)",
+    "  doctor                  Check Chrome, cold launch, deny-all egress, and process reaping",
+    "  open <url> --allow <o>  Open a URL in a single-use browser and print its snapshot",
+    "  browse <subcommand>     Stateful session: open, goto, snapshot, click, fill, type, press, act, tabs, ls, close",
+    "  mcp [--allow <o>]       Serve browser tools over MCP (stdio, or loopback HTTP with --http)",
+    "  view <trace>            Render a .belljartrace or receipts JSON as a static HTML timeline",
+    "  skill                   Print the Belljar agent skill (SKILL.md)",
+    "  daemon status|stop      Inspect or stop the local daemon that browse auto-starts",
     "",
-    "Maintainer commands:",
-    "  oracle     [--strict] [--json] [--no-bench] [--golden-mode headless-new|headed] [--out <path>]",
-    "  eval       [--json] [--out <path>]",
-    "  bench      [--iterations <n>] [--baseline <path>] [--out <path>] [--json]",
-    "  bench-live [--cohort direct|isp|residential] [--sites <n>] [--flows] [--no-strip-compare] [--timeout-ms <ms>] [--out <path>] [--json]",
+    "Self-hosting:",
+    "  daemon [options]        Run the single-host lease daemon",
+    "  router [options]        Run the multi-node FleetRouter",
+    "",
+    "Maintainer benchmarks:",
+    "  oracle                  Golden Reference Oracle fidelity suite",
+    "  eval                    Tier-1 determinism and torture suite",
+    "  bench                   Latency and reliability benchmark",
+    "  bench-live              Live public-web diagnostic panel",
+    "",
+    'Run "belljar <command> --help" for options.',
   ].join("\n");
+}
+
+export function readSkill(path = SKILL_PATH): { ok: true; text: string } | { ok: false; error: string } {
+  if (!existsSync(path)) {
+    return {
+      ok: false,
+      error: `Belljar skill not found at ${path}. Run this from a Belljar checkout that includes skills/belljar/SKILL.md.`,
+    };
+  }
+  return { ok: true, text: readFileSync(path, "utf8") };
 }
 
 function extractUpstreamProxyError(tree: string): string | null {
@@ -65,12 +82,22 @@ function writeJsonOut(outPath: string | undefined, payload: unknown): void {
   writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`);
 }
 
+/** The oracle fidelity suite is verified against Google Chrome; Chromium builds drift in subtle ways. */
+export function chromeFlavorWarning(executablePath: string): string | null {
+  return /chromium/i.test(executablePath) && !/google[ -]?chrome/i.test(executablePath)
+    ? `${executablePath} looks like Chromium, not Google Chrome. Belljar's oracle fidelity results are verified against Google Chrome Stable; install it or set BELLJAR_CHROME_PATH.`
+    : null;
+}
+
 async function runDoctor(jsonOnly: boolean): Promise<number> {
   const checks: Array<{ name: string; ok: boolean; detail: string; hint?: string }> = [];
+  const warnings: string[] = [];
   let chromeInfo: ReturnType<typeof inspectChromeBinary> | null = null;
 
   try {
     chromeInfo = inspectChromeBinary();
+    const flavor = chromeFlavorWarning(chromeInfo.executablePath);
+    if (flavor) warnings.push(flavor);
     const isFullSha256 = /^sha256:[0-9a-f]{64}$/.test(chromeInfo.digest);
     checks.push({
       name: "chrome_binary",
@@ -168,6 +195,7 @@ async function runDoctor(jsonOnly: boolean): Promise<number> {
     coldLaunchMs,
     leakedPids,
     checks,
+    warnings,
   };
 
   if (jsonOnly) {
@@ -185,6 +213,7 @@ async function runDoctor(jsonOnly: boolean): Promise<number> {
         console.log(`         fix: ${check.hint}`);
       }
     }
+    for (const warning of warnings) console.log(`  [WARN] ${warning}`);
   }
 
   return allPassed ? 0 : 1;
@@ -313,6 +342,47 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
       json: { type: "boolean", help: "Emit JSON output" },
     },
     run: (parsed, usageText) => runOpenCommand(parsed, usageText),
+  },
+  view: {
+    name: "view",
+    usageLine: "view <trace.belljartrace|receipts.json> [--out <path>]",
+    summary:
+      "Render a .belljartrace NDJSON file or a flight-trace / receipts JSON export as a self-contained HTML timeline.",
+    allowPositionals: true,
+    options: {
+      out: { type: "string", valueName: "<path>", help: "Write HTML here (default: a temp .html file)" },
+    },
+    run: async (parsed, usageText) => {
+      const [input, ...extra] = parsed.positionals;
+      if (!input || extra.length > 0) {
+        console.error(`Expected exactly one input file.\n\n${usageText}`);
+        return 1;
+      }
+      try {
+        console.log(writeTimelineHtml(input, getTrimmedString(parsed.values.out)));
+        return 0;
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        return 1;
+      }
+    },
+  },
+  skill: {
+    name: "skill",
+    usageLine: "skill",
+    summary:
+      "Print the Belljar agent skill. Install it with: mkdir -p .agents/skills/belljar && belljar skill > .agents/skills/belljar/SKILL.md",
+    allowPositionals: false,
+    options: {},
+    run: async () => {
+      const skill = readSkill();
+      if (!skill.ok) {
+        console.error(skill.error);
+        return 1;
+      }
+      process.stdout.write(skill.text);
+      return 0;
+    },
   },
   oracle: {
     name: "oracle",
@@ -545,7 +615,9 @@ export async function runCli(argv: readonly string[], deps: RunCliDependencies =
   }
 
   if (command === "browse") return runBrowseCommand(rest);
-  if (command === "daemon") return runDaemonMain(rest);
+  if (command === "daemon") {
+    return rest[0] === "status" || rest[0] === "stop" ? runLocalDaemonCommand(rest) : runDaemonMain(rest);
+  }
   if (command === "router") return runRouterMain(rest);
   if (command === "mcp") return runMcpCommand(rest);
 

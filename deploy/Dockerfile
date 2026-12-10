@@ -5,11 +5,11 @@
 FROM oven/bun:1.4.4-slim AS builder
 WORKDIR /app
 
-COPY package.json bun.lock tsconfig.json tsconfig.build.json ./
+COPY package.json bun.lock tsconfig.json ./
 COPY packages ./packages
-COPY scripts ./scripts
 
-RUN bun install --frozen-lockfile && bun run build
+# The runtime executes TypeScript sources directly, so no `bun run build` here.
+RUN bun install --frozen-lockfile
 
 FROM debian:bookworm-slim AS runtime
 
@@ -19,10 +19,12 @@ ARG TARGETARCH
 # Install Google Chrome Stable (amd64) or Debian Chromium (arm64 fallback) at operator image-build time.
 # Belljar never bundles or redistributes Google Chrome in git. Operators who build this image
 # on amd64 install Google Chrome directly from Google's official APT repository under Google's Chrome
-# Terms of Service (https://www.google.com/chrome/terms/) — do not publish or redistribute built
+# Terms of Service (https://www.google.com/chrome/terms/). Do not publish or redistribute built
 # images containing Google Chrome. On arm64, Google does not publish a Linux .deb so this image
-# falls back to Debian's BSD-licensed chromium package (basic browsing works; strict 55-signal
-# Google Chrome oracle parity requires Google Chrome Stable on amd64). See THIRD_PARTY.md.
+# falls back to Debian's BSD-licensed chromium package. The fallback is chosen only when the build
+# arch is arm64 (e.g. `docker build` on Apple Silicon or Graviton without `--platform linux/amd64`).
+# Basic browsing works on it, but strict 55-signal Google Chrome oracle parity needs Google Chrome
+# Stable, so build with `--platform linux/amd64` for production fingerprint fidelity. See THIRD_PARTY.md.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -63,8 +65,8 @@ USER belljar
 
 # Authentication & runtime configuration:
 #   - Set BELLJAR_DAEMON_API_KEY (or mount a 0600 key file and set BELLJAR_DAEMON_API_KEY_FILE) so clients
-#     can authenticate with `Authorization: Bearer <key>`. If omitted, the daemon generates a random
-#     per-boot key that is never logged.
+#     can authenticate with `Authorization: Bearer <key>`. Without a key the daemon exits at startup
+#     (containers have no TTY); pass `--ephemeral-dev-key` for a throwaway key printed to stderr.
 #   - Example (pass --shm-size=1g so Chrome has adequate /dev/shm):
 #       docker run --rm --shm-size=1g -p 8790:8790 \
 #         -e BELLJAR_DAEMON_API_KEY="belljar_sk_replace_me" belljar

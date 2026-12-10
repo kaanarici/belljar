@@ -1,6 +1,7 @@
 import type { Readable, Writable } from "node:stream";
+import { BelljarError } from "@belljar/contracts";
 
-export class QuietCdpViolationError extends Error {
+export class QuietCdpViolationError extends BelljarError {
   readonly code = "QUIET_CDP_VIOLATION";
   constructor(method: string) {
     super(
@@ -18,7 +19,7 @@ export type CdpConnectionClosedReason =
   /** The stream was swapped under a live client (memory snapshot); the call's reply was lost. Retryable. */
   | "stream_swapped";
 
-export class CdpConnectionClosedError extends Error {
+export class CdpConnectionClosedError extends BelljarError {
   readonly code = "CDP_CONNECTION_CLOSED" as const;
   readonly reason: CdpConnectionClosedReason;
 
@@ -27,13 +28,17 @@ export class CdpConnectionClosedError extends Error {
     message?: string,
     options?: ErrorOptions,
   ) {
-    super(message ?? `CDP connection closed (${reason})`, options);
+    super(message ?? `CDP connection closed (${reason})`, {
+      ...options,
+      retryable: reason === "stream_swapped",
+    });
     this.name = "CdpConnectionClosedError";
     this.reason = reason;
   }
 }
 
-export class CdpProtocolError extends Error {
+export class CdpProtocolError extends BelljarError {
+  readonly code = "CDP_PROTOCOL_ERROR" as const;
   readonly method: string;
   readonly cdpCode: number;
   constructor(method: string, cdpCode: number, message: string) {

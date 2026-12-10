@@ -1645,7 +1645,7 @@ describe("packages/runtime pure primitives", () => {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(`<!doctype html>
           <html>
-            <head><title>Tech Engineering Dispatch — Deep Dive</title></head>
+            <head><title>Tech Engineering Dispatch: Deep Dive</title></head>
             <body>
               <main>
                 <h1>Modern Browser Architecture</h1>

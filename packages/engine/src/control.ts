@@ -11,7 +11,13 @@ import {
   EgressRefusedError,
   type ExfilAttemptEvent,
   type FlightTrace,
+  type FrameTargetInfo,
   formatEgressRefusedMessage,
+  type JavaScriptDialogDecision,
+  type JavaScriptDialogEvent,
+  type JavaScriptDialogInfo,
+  type JavaScriptDialogPolicy,
+  type JavaScriptDialogType,
   type NavigateOptions,
   type NavigateResult,
   type NetworkReceipt,
@@ -82,6 +88,69 @@ const READ_ONLY_CHILD_AUTO_ATTACH = {
   flatten: true,
   filter: READ_ONLY_CHILD_TARGET_TYPES.map((type) => ({ type, exclude: false })),
 };
+
+/**
+ * Cross-origin iframes (and workers, so the identity auto-attach filter stays in force) attach as flat
+ * child sessions: Belljar reads them through isolated worlds, never `Runtime.enable`. Without a vault they
+ * run immediately; with one they stay paused until the secret tripwire is armed on them (see
+ * `installFrameTracking`), so neither a new frame's first request nor a shared worker slips past it.
+ */
+const FRAME_CHILD_TARGET_TYPES: ReadonlySet<string> = new Set(READ_ONLY_CHILD_TARGET_TYPES);
+const FRAME_AUTO_ATTACH = {
+  autoAttach: true,
+  waitForDebuggerOnStart: false,
+  flatten: true,
+  filter: READ_ONLY_CHILD_TARGET_TYPES.map((type) => ({ type, exclude: false })),
+};
+const VAULT_FRAME_AUTO_ATTACH = { ...FRAME_AUTO_ATTACH, waitForDebuggerOnStart: true };
+/**
+ * Shared and service workers are not children of a page target, so only a browser-level auto-attach holds
+ * them before their first request. Filtered to those two types: pages and frames keep their own sessions.
+ */
+const BROWSER_WORKER_TARGET_TYPES: ReadonlySet<string> = new Set(["shared_worker", "service_worker"]);
+const BROWSER_WORKER_AUTO_ATTACH = {
+  autoAttach: true,
+  waitForDebuggerOnStart: true,
+  flatten: true,
+  filter: [...BROWSER_WORKER_TARGET_TYPES].map((type) => ({ type, exclude: false })),
+};
+const MAX_DIALOG_EVENTS = 100;
+const DIALOG_HANDLER_TIMEOUT_MS = 5_000;
+const DIALOG_TYPES: ReadonlySet<string> = new Set<JavaScriptDialogType>([
+  "alert",
+  "confirm",
+  "prompt",
+  "beforeunload",
+]);
+
+interface FrameRecord {
+  readonly frameIndex: number;
+  /** An OOPIF target's id is its frame id. */
+  readonly frameId: string;
+  readonly sessionId: string;
+  readonly parentSessionId: string;
+  readonly url: string;
+}
+
+type Quad = readonly number[];
+
+function quadRect(quad: Quad | undefined): { x: number; y: number; width: number; height: number } | null {
+  if (!quad || quad.length < 8) return null;
+  const xs = [quad[0], quad[2], quad[4], quad[6]].map(Number);
+  const ys = [quad[1], quad[3], quad[5], quad[7]].map(Number);
+  if (![...xs, ...ys].every(Number.isFinite)) return null;
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y };
+}
+
+function defaultDialogDecision(
+  type: JavaScriptDialogType,
+  policy: "dismiss" | "accept",
+): JavaScriptDialogDecision {
+  // Dismissing `beforeunload` would cancel the navigation an agent asked for.
+  return { accept: policy === "accept" || type === "beforeunload" };
+}
 
 /** Headers a request hook may never set: routing, proxy credentials, and framing. */
 const HOOK_FORBIDDEN_HEADER =
@@ -242,6 +311,8 @@ export interface QuietBrowserControlOptions {
   /** Fails any request that carries a vault secret to an origin outside that secret's scope. */
   secretVault?: SecretVault;
   onExfilAttempt?: (event: ExfilAttemptEvent) => void;
+  /** How native JS dialogs are answered (default `dismiss`); see `JavaScriptDialogPolicy`. */
+  dialogPolicy?: JavaScriptDialogPolicy;
 }
 
 export class QuietBrowserControl implements BrowserControl {
@@ -280,7 +351,14 @@ export class QuietBrowserControl implements BrowserControl {
   readonly #secretVault?: SecretVault;
   /** Socket rule set (JSON) last sent per CDP session, and its send, so unchanged rules are not resent. */
   readonly #socketRules = new Map<string, { readonly key: string; readonly armed: Promise<void> }>();
+  /** Sessions whose Network domain is on. Chrome holds a repeat `Network.enable` while a request is paused. */
+  readonly #networkEnabled = new Set<string>();
   readonly #onExfilAttempt?: (event: ExfilAttemptEvent) => void;
+  #dialogPolicy: JavaScriptDialogPolicy;
+  readonly #dialogEvents: JavaScriptDialogEvent[] = [];
+  /** Cross-origin iframe sessions by CDP session id. */
+  readonly #frames = new Map<string, FrameRecord>();
+  #nextFrameIndex = 1;
 
   private readonly startedAtMs = Date.now();
   private readonly actions: ActionReceipt[] = [];
@@ -320,6 +398,7 @@ export class QuietBrowserControl implements BrowserControl {
     this.assertActive = options.assertActive;
     this.#secretVault = options.secretVault;
     this.#onExfilAttempt = options.onExfilAttempt;
+    this.#dialogPolicy = options.dialogPolicy ?? "dismiss";
     guardedBridgeRegistry.set(this, this.createGuardedBridge());
   }
 
@@ -331,13 +410,13 @@ export class QuietBrowserControl implements BrowserControl {
 
   private async initialize(): Promise<void> {
     this.installNetworkListeners();
-    // Enable ONLY Page and Network — NEVER Runtime.enable!
+    this.installFrameTracking();
+    if (this.role === "owner" && this.capability !== "read") this.installDialogHandler();
+    // Enable ONLY Page and Network; NEVER Runtime.enable!
+    if (this.preEnabled) this.#networkEnabled.add(this.sessionId);
     const enableCalls: Promise<unknown>[] = this.preEnabled
       ? []
-      : [
-          this.#cdp.send("Page.enable", undefined, this.sessionId),
-          this.#cdp.send("Network.enable", { maxPostDataSize: 0 }, this.sessionId),
-        ];
+      : [this.#cdp.send("Page.enable", undefined, this.sessionId), this.ensureNetworkEnabled(this.sessionId)];
 
     for (const type of this.egressPolicy.stripResourceTypes ?? []) {
       this.baseFetchPatterns.push({
@@ -357,11 +436,21 @@ export class QuietBrowserControl implements BrowserControl {
       this.installFetchInterceptor();
       enableCalls.push(this.#cdp.send("Fetch.enable", { patterns: this.fetchPatterns }, this.sessionId));
     }
+    if (this.role === "owner" && this.#interceptsEveryRequest) {
+      this.installBrowserWorkerGuard();
+      enableCalls.push(
+        this.#cdp.send("Target.setAutoAttach", BROWSER_WORKER_AUTO_ATTACH).then(
+          () => {},
+          () => {},
+        ),
+      );
+    }
     if (this.#readOnly) {
       this.installReadOnlyChildGuard();
       enableCalls.push(this.armReadOnlyPage(this.sessionId));
-    } else if (this.#secretVault) {
-      enableCalls.push(this.armSocketGuard(this.sessionId));
+    } else {
+      if (this.#secretVault) enableCalls.push(this.armSocketGuard(this.sessionId));
+      if (this.role === "owner") enableCalls.push(this.armFrameAutoAttach(this.sessionId));
     }
 
     if (!this.mainFrameId) {
@@ -414,6 +503,13 @@ export class QuietBrowserControl implements BrowserControl {
     return this.#readOnly || (this.#secretVault?.size ?? 0) > 0;
   }
 
+  private ensureNetworkEnabled(sid: string): Promise<void> {
+    if (this.#networkEnabled.has(sid)) return Promise.resolve();
+    return this.#cdp.send("Network.enable", { maxPostDataSize: 0 }, sid).then(() => {
+      this.#networkEnabled.add(sid);
+    });
+  }
+
   /**
    * Socket rules for `sid`: none open when read-only; while secrets are registered, only origins every
    * secret allows. Sent only when they change, so a session with no secrets never gets a rule. Rules only
@@ -430,8 +526,7 @@ export class QuietBrowserControl implements BrowserControl {
     const key = JSON.stringify(rules);
     const current = this.#socketRules.get(sid);
     if ((current?.key ?? "[]") === key) return current?.armed;
-    const armed = this.#cdp
-      .send("Network.enable", { maxPostDataSize: 0 }, sid)
+    const armed = this.ensureNetworkEnabled(sid)
       .then(() =>
         this.#cdp.send("Network.emulateNetworkConditionsByRule", { matchedNetworkConditions: rules }, sid),
       )
@@ -483,8 +578,283 @@ export class QuietBrowserControl implements BrowserControl {
       if (typeof params.sessionId !== "string") return;
       this.#childSessions.delete(params.sessionId);
       this.#socketRules.delete(params.sessionId);
+      this.#networkEnabled.delete(params.sessionId);
     });
     this.unsubscribers.push(offAttach, offDetach);
+  }
+
+  /**
+   * Arms the browser-level shared and service workers of this lease's context (Fetch and socket rules), then
+   * releases them. A worker from another context stays paused for its own control (fail closed).
+   */
+  private installBrowserWorkerGuard(): void {
+    const off = this.#cdp.on("Target.attachedToTarget", (params, parentSid) => {
+      if (parentSid !== undefined) return;
+      const info = params.targetInfo as { type?: unknown; browserContextId?: unknown } | undefined;
+      const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
+      if (!childSid || typeof info?.type !== "string" || !BROWSER_WORKER_TARGET_TYPES.has(info.type)) return;
+      void this.ensureTabContext()
+        .then(async (contextId) => {
+          if (info.browserContextId !== contextId) return;
+          this.#childSessions.add(childSid);
+          await Promise.all([
+            this.armSocketGuard(childSid),
+            this.#cdp.send("Fetch.enable", { patterns: this.fetchPatterns }, childSid),
+          ]);
+          await this.#cdp.send("Runtime.runIfWaitingForDebugger", undefined, childSid);
+        })
+        .catch(() => {});
+    });
+    this.unsubscribers.push(off);
+  }
+
+  /** Best effort: a browser without flat iframe auto-attach just keeps cross-origin frames opaque. */
+  private armFrameAutoAttach(sid: string): Promise<void> {
+    return this.#cdp
+      .send("Target.setAutoAttach", this.#secretVault ? VAULT_FRAME_AUTO_ATTACH : FRAME_AUTO_ATTACH, sid)
+      .then(() => {})
+      .catch(() => {});
+  }
+
+  /** Records out-of-process iframes under lease tabs (any policy) so snapshots and acts can reach them. */
+  private installFrameTracking(): void {
+    const offAttach = this.#cdp.on("Target.attachedToTarget", (params, parentSid) => {
+      if (parentSid === undefined) return;
+      if (!this.ownedSessions.has(parentSid) && !this.#frames.has(parentSid)) return;
+      const info = params.targetInfo as { type?: unknown; targetId?: unknown; url?: unknown } | undefined;
+      const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
+      const type = info?.type;
+      if (!childSid || typeof type !== "string" || !FRAME_CHILD_TARGET_TYPES.has(type)) return;
+      if (type === "iframe" && typeof info?.targetId === "string") {
+        this.#frames.set(childSid, {
+          frameIndex: this.#nextFrameIndex++,
+          frameId: info.targetId,
+          sessionId: childSid,
+          parentSessionId: parentSid,
+          url: typeof info.url === "string" ? info.url : "",
+        });
+      }
+      if (this.#readOnly) return; // the read-only child guard arms (and releases) these sessions itself
+      if (!this.#secretVault) {
+        if (type === "iframe") void this.armFrameAutoAttach(childSid);
+        return;
+      }
+      // The child is paused (VAULT_FRAME_AUTO_ATTACH): the tripwire must see its own requests from the first
+      // one, not only its parent's. Dedicated workers' requests pause on the parent's Fetch, but their
+      // sockets need their own rules. A failed arm leaves the child paused (fail closed).
+      this.#childSessions.add(childSid);
+      const arm: Array<Promise<unknown>> = [this.armSocketGuard(childSid)];
+      if (type !== "worker") {
+        arm.push(this.#cdp.send("Fetch.enable", { patterns: this.fetchPatterns }, childSid));
+      }
+      if (type === "iframe") arm.push(this.armFrameAutoAttach(childSid));
+      void Promise.all(arm).then(
+        () => this.#cdp.send("Runtime.runIfWaitingForDebugger", undefined, childSid).catch(() => {}),
+        () => {},
+      );
+    });
+    const offDetach = this.#cdp.on("Target.detachedFromTarget", (params) => {
+      if (typeof params.sessionId !== "string") return;
+      this.#frames.delete(params.sessionId);
+      if (!this.#readOnly) {
+        this.#childSessions.delete(params.sessionId);
+        this.#socketRules.delete(params.sessionId);
+        this.#networkEnabled.delete(params.sessionId);
+      }
+    });
+    this.unsubscribers.push(offAttach, offDetach);
+  }
+
+  /** Answers every native JS dialog on a lease tab or frame so `alert`/`confirm`/`prompt` never hang an agent. */
+  private installDialogHandler(): void {
+    const off = this.#cdp.on("Page.javascriptDialogOpening", (params, sid) => {
+      if (sid === undefined || (!this.ownedSessions.has(sid) && !this.#frames.has(sid))) return;
+      void this.answerDialog(sid, params);
+    });
+    this.unsubscribers.push(off);
+  }
+
+  private async answerDialog(sid: string, params: Record<string, unknown>): Promise<void> {
+    const rawType = String(params.type ?? "alert");
+    const type: JavaScriptDialogType = DIALOG_TYPES.has(rawType)
+      ? (rawType as JavaScriptDialogType)
+      : "alert";
+    const info: JavaScriptDialogInfo = {
+      type,
+      message: typeof params.message === "string" ? params.message : "",
+      url: redactUrl(typeof params.url === "string" ? params.url : ""),
+      ...(typeof params.defaultPrompt === "string" ? { defaultPrompt: params.defaultPrompt } : {}),
+    };
+    const policy = this.#dialogPolicy;
+    let decision = defaultDialogDecision(type, policy === "accept" ? "accept" : "dismiss");
+    if (typeof policy === "function") {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const custom = await Promise.race([
+          Promise.resolve().then(() => policy({ ...info })),
+          new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => resolve(undefined), DIALOG_HANDLER_TIMEOUT_MS);
+          }),
+        ]);
+        if (custom && typeof custom.accept === "boolean") decision = custom;
+      } catch {
+        // a failing handler falls back to the default answer
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+    if (this.closed) return;
+    const promptText =
+      decision.accept && type === "prompt" ? (decision.promptText ?? info.defaultPrompt ?? "") : undefined;
+    try {
+      await this.#cdp.send(
+        "Page.handleJavaScriptDialog",
+        { accept: decision.accept, ...(promptText !== undefined ? { promptText } : {}) },
+        sid,
+      );
+    } catch {
+      return; // already answered (another client, or the page navigated away)
+    }
+    this.#dialogEvents.push({
+      ...info,
+      handledAction: decision.accept ? "accepted" : "dismissed",
+      timestampMs: Date.now(),
+    });
+    if (this.#dialogEvents.length > MAX_DIALOG_EVENTS) this.#dialogEvents.shift();
+  }
+
+  dialogEvents(): JavaScriptDialogEvent[] {
+    return this.#dialogEvents.map((e) => ({ ...e }));
+  }
+
+  setDialogPolicy(policy: JavaScriptDialogPolicy): void {
+    this.ensureOpen();
+    this.assertMutationAllowed("setDialogPolicy");
+    if (policy !== "dismiss" && policy !== "accept" && typeof policy !== "function") {
+      throw new TypeError('dialog policy must be "dismiss", "accept", or a function');
+    }
+    this.#dialogPolicy = policy;
+  }
+
+  private frameByIndex(frameIndex: number): FrameRecord {
+    for (const frame of this.#frames.values()) if (frame.frameIndex === frameIndex) return frame;
+    throw new Error(`unknown cross-origin frame index ${frameIndex}`);
+  }
+
+  /** Border and content boxes of `frame`'s `<iframe>` in its parent's viewport (optionally scrolled into view). */
+  private async frameOwnerBoxes(
+    frame: FrameRecord,
+    scroll: boolean,
+  ): Promise<{ border: ReturnType<typeof quadRect>; content: ReturnType<typeof quadRect> }> {
+    const owner = await this.#cdp.send<{ backendNodeId?: number }>(
+      "DOM.getFrameOwner",
+      { frameId: frame.frameId },
+      frame.parentSessionId,
+    );
+    if (typeof owner.backendNodeId !== "number") throw new Error("frame owner not found");
+    if (scroll) {
+      await this.#cdp
+        .send("DOM.scrollIntoViewIfNeeded", { backendNodeId: owner.backendNodeId }, frame.parentSessionId)
+        .catch(() => {});
+    }
+    const box = await this.#cdp.send<{ model?: { border?: Quad; content?: Quad } }>(
+      "DOM.getBoxModel",
+      { backendNodeId: owner.backendNodeId },
+      frame.parentSessionId,
+    );
+    return { border: quadRect(box.model?.border), content: quadRect(box.model?.content) };
+  }
+
+  /** The tab session a frame ultimately belongs to. */
+  private frameTabSession(frame: FrameRecord): string {
+    let sid = frame.parentSessionId;
+    for (let depth = 0; depth < 16; depth++) {
+      const parent = this.#frames.get(sid);
+      if (!parent) return sid;
+      sid = parent.parentSessionId;
+    }
+    return sid;
+  }
+
+  /** Cross-origin frames under the active tab. */
+  async listFrameTargets(): Promise<FrameTargetInfo[]> {
+    this.ensureOpen();
+    const indexBySession = new Map([...this.#frames.values()].map((f) => [f.sessionId, f.frameIndex]));
+    const active = [...this.#frames.values()].filter((f) => this.frameTabSession(f) === this.sessionId);
+    return Promise.all(
+      active.map(async (frame) => {
+        const boxes = await this.frameOwnerBoxes(frame, false).catch(() => null);
+        const parentFrameIndex = indexBySession.get(frame.parentSessionId);
+        return {
+          frameIndex: frame.frameIndex,
+          url: redactUrl(frame.url),
+          ...(parentFrameIndex !== undefined ? { parentFrameIndex } : {}),
+          ...(boxes?.border ? { ownerRect: boxes.border } : {}),
+        };
+      }),
+    );
+  }
+
+  async evaluateIsolatedInFrame<T = unknown>(frameIndex: number, expression: string): Promise<T> {
+    this.ensureOpen();
+    this.assertMutationAllowed("evaluateIsolated");
+    const frame = this.frameByIndex(frameIndex);
+    return this.#cdp.evaluateIsolated<T>(frame.sessionId, expression, frame.frameId);
+  }
+
+  async frameViewportOrigin(frameIndex: number): Promise<{ x: number; y: number }> {
+    this.ensureOpen();
+    const chain: FrameRecord[] = [];
+    for (let frame: FrameRecord | undefined = this.frameByIndex(frameIndex); frame; ) {
+      chain.unshift(frame);
+      frame = this.#frames.get(frame.parentSessionId);
+      if (chain.length > 8) throw new Error("cross-origin frame chain too deep");
+    }
+    let x = 0;
+    let y = 0;
+    for (const frame of chain) {
+      const { content } = await this.frameOwnerBoxes(frame, true);
+      if (!content) throw new Error(`cross-origin frame ${frame.frameIndex} has no layout box`);
+      x += content.x;
+      y += content.y;
+    }
+    return { x, y };
+  }
+
+  async setFileInputFiles(
+    elementExpression: string,
+    files: readonly string[],
+    frameIndex?: number,
+  ): Promise<boolean> {
+    this.ensureOpen();
+    this.assertMutationAllowed("DOM.setFileInputFiles");
+    const frame = frameIndex === undefined ? undefined : this.frameByIndex(frameIndex);
+    const sessionId = frame?.sessionId ?? this.sessionId;
+    const frameId = frame?.frameId ?? this.mainFrameId ?? (await this.#cdp.getMainFrameId(sessionId));
+    const evaluate = async () =>
+      this.#cdp.send<{ result?: { objectId?: string; subtype?: string } }>(
+        "Runtime.evaluate",
+        {
+          expression: elementExpression,
+          contextId: await this.#cdp.getOrCreateIsolatedWorld(sessionId, frameId),
+          returnByValue: false,
+        },
+        sessionId,
+      );
+    const evaluated = await evaluate().catch((error: unknown) => {
+      // A navigation discards the cached isolated world; recreate it once.
+      if (!(error instanceof CdpProtocolError && error.message.includes("Cannot find context"))) throw error;
+      this.#cdp.clearIsolatedWorlds(sessionId);
+      return evaluate();
+    });
+    const objectId = evaluated.result?.subtype === "node" ? evaluated.result.objectId : undefined;
+    if (!objectId) return false;
+    try {
+      await this.#cdp.send("DOM.setFileInputFiles", { files: [...files], objectId }, sessionId);
+      return true;
+    } finally {
+      void this.#cdp.send("Runtime.releaseObject", { objectId }, sessionId).catch(() => {});
+    }
   }
 
   private async handleRequestStage(
@@ -522,7 +892,10 @@ export class QuietBrowserControl implements BrowserControl {
     const exfil = await this.inspectPausedRequest(sid, req, networkId);
     if (this.closed) return;
     if (exfil) {
-      refuse("exfiltration_blocked", "AccessDenied");
+      refuse(
+        exfil.encoding === "unscannable" ? "exfiltration_unscannable_body" : "exfiltration_blocked",
+        "AccessDenied",
+      );
       try {
         this.#onExfilAttempt?.(exfil);
       } catch {
@@ -605,7 +978,10 @@ export class QuietBrowserControl implements BrowserControl {
     }
   }
 
-  /** Scans a paused request (URL, headers, and the whole body) for out-of-scope vault secrets. */
+  /**
+   * Scans a paused request (URL, headers, and the whole body) for out-of-scope vault secrets. A body that
+   * cannot be read in full (a file- or blob-backed entry, or a failed `getRequestPostData`) fails closed.
+   */
   private async inspectPausedRequest(
     sid: string,
     req: PausedRequest | undefined,
@@ -613,20 +989,28 @@ export class QuietBrowserControl implements BrowserControl {
   ): Promise<ExfilAttemptEvent | null> {
     const vault = this.#secretVault;
     if (!vault || vault.size === 0 || !req?.url) return null;
-    let body: string | Uint8Array | undefined = req.postDataEntries?.length
-      ? Buffer.concat(req.postDataEntries.map((e) => Buffer.from(e.bytes ?? "", "base64")))
-      : req.postData;
-    if (body === undefined && req.hasPostData && networkId) {
-      const fetched = await this.#cdp
-        .send<{ postData?: string; base64Encoded?: boolean }>(
-          "Network.getRequestPostData",
-          { requestId: networkId },
-          sid,
-        )
-        .catch(() => null);
-      if (typeof fetched?.postData === "string") {
-        body = fetched.base64Encoded ? Buffer.from(fetched.postData, "base64") : fetched.postData;
-      }
+    const headersOnly = (): ExfilAttemptEvent | null =>
+      vault.inspectOutbound({ url: req.url ?? "", ...(req.headers ? { headers: req.headers } : {}) }) ??
+      vault.unscannableBody(req.url ?? "");
+    const entries = req.postDataEntries ?? [];
+    // An entry without inline bytes is file- or blob-backed: its contents never reach this scan.
+    if (entries.some((e) => typeof e.bytes !== "string")) return headersOnly();
+    let body: string | Uint8Array | undefined =
+      entries.length > 0
+        ? Buffer.concat(entries.map((e) => Buffer.from(e.bytes ?? "", "base64")))
+        : req.postData;
+    if (body === undefined && req.hasPostData) {
+      const fetched = networkId
+        ? await this.#cdp
+            .send<{ postData?: string; base64Encoded?: boolean }>(
+              "Network.getRequestPostData",
+              { requestId: networkId },
+              sid,
+            )
+            .catch(() => null)
+        : null;
+      if (typeof fetched?.postData !== "string") return headersOnly();
+      body = fetched.base64Encoded ? Buffer.from(fetched.postData, "base64") : fetched.postData;
     }
     return vault.inspectOutbound({
       url: req.url,
@@ -1022,15 +1406,24 @@ export class QuietBrowserControl implements BrowserControl {
 
     const targetSessionId = options.sessionId ?? this.sessionId;
     // Disabling Network drops the socket rules (and they never apply while it is off): keep it enabled.
-    if (method === "Network.disable" && this.#socketGuardActive) {
-      return this.#cdp.send<T>("Network.enable", { maxPostDataSize: 0 }, { sessionId: targetSessionId });
+    if (method === "Network.disable") {
+      // With a vault, secrets can arrive at any moment and their socket rules need the domain on.
+      if (this.#socketGuardActive || this.#secretVault) {
+        return this.ensureNetworkEnabled(targetSessionId).then(() => ({}) as T);
+      }
+      this.#networkEnabled.delete(targetSessionId);
     }
     const allowRawRuntimeEnable =
       this.role === "owner" && this.capability !== "read" && options.allowRawRuntimeEnable === true;
 
-    return this.#cdp.send<T>(method, params, {
+    const sent = this.#cdp.send<T>(method, params, {
       sessionId: targetSessionId,
       ...(allowRawRuntimeEnable ? { allowRawRuntimeEnable: true } : {}),
+    });
+    if (method !== "Network.enable") return sent;
+    return sent.then((result) => {
+      this.#networkEnabled.add(targetSessionId);
+      return result;
     });
   }
 
@@ -1598,7 +1991,7 @@ export class QuietBrowserControl implements BrowserControl {
       : undefined;
     const [, , , , workerOff] = await Promise.all([
       this.#cdp.send("Page.enable", undefined, sessionId),
-      this.#cdp.send("Network.enable", { maxPostDataSize: 0 }, sessionId),
+      this.ensureNetworkEnabled(sessionId),
       this.fetchPatterns.length > 0
         ? this.#cdp.send("Fetch.enable", { patterns: this.fetchPatterns }, sessionId)
         : undefined,
@@ -1607,8 +2000,12 @@ export class QuietBrowserControl implements BrowserControl {
     ]);
     if (workerOff) this.unsubscribers.push(workerOff);
     // After the identity auto-attach above: the read-only settings must be the ones left in force.
-    if (this.#readOnly) await this.armReadOnlyPage(sessionId);
-    else if (this.#secretVault) await this.armSocketGuard(sessionId);
+    if (this.#readOnly) {
+      await this.armReadOnlyPage(sessionId);
+      return;
+    }
+    if (this.#secretVault) await this.armSocketGuard(sessionId);
+    if (this.role === "owner") await this.armFrameAutoAttach(sessionId);
   }
 
   private toTabInfo(t: CdpTargetInfo): TabInfo {

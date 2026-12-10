@@ -648,6 +648,18 @@ export function buildEvidenceAndEffect(params: {
     };
   }
 
+  if (op === "hover") {
+    // A hover over plain content legitimately changes nothing, so silence is not a failure signal.
+    return urlChanged || domMutated || networkActivity
+      ? { effect: "confirmed", evidence }
+      : { effect: "unverifiable", evidence };
+  }
+
+  if (op === "upload") {
+    if (valueChanged || domMutated || networkActivity) return { effect: "confirmed", evidence };
+    return { effect: "suspected_noop", evidence: { ...evidence, reason: "file_input_unchanged" } };
+  }
+
   if (op === "scroll") {
     if (scrollChanged || domMutated || networkActivity) {
       return { effect: "confirmed", evidence };

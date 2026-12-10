@@ -117,7 +117,7 @@ export const signedReceiptsScenario: TortureScenario = {
       },
     );
 
-    // Part B: Red control — 200 HTML shell whose backing JSON API returns 401!
+    // Part B: red control, a 200 HTML shell whose backing JSON API returns 401!
     await ctx.withSession(
       {
         principalId: "eval-receipt-red",

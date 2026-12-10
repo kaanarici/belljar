@@ -8,6 +8,7 @@ import type {
   SecretResolver,
   SnapshotNode,
 } from "@belljar/contracts";
+import { BelljarError } from "@belljar/contracts";
 import { redactUrl } from "@belljar/engine";
 import { mapStrings } from "./executor/batch.ts";
 import { canonicalJsonStringify } from "./receipts.ts";
@@ -73,6 +74,8 @@ export type TraceEntry =
       readonly responseHeaders?: Readonly<Record<string, string>>;
       readonly responseBody?: JsonValue;
       readonly responseBodyTruncated?: boolean;
+      /** The page sent credentials (cookies or auth) with this request. */
+      readonly credentialed?: boolean;
     });
 
 export type TraceSnapshotEntry = Extract<TraceEntry, { kind: "snapshot" }>;
@@ -111,7 +114,7 @@ export type TraceVerificationCode =
   | "signature_invalid"
   | "missing_signature";
 
-export class TraceVerificationError extends Error {
+export class TraceVerificationError extends BelljarError {
   readonly code: TraceVerificationCode;
   constructor(code: TraceVerificationCode, detail: string) {
     super(`${code}: ${detail}`);
@@ -120,7 +123,7 @@ export class TraceVerificationError extends Error {
   }
 }
 
-export class HermeticReplayMissError extends Error {
+export class HermeticReplayMissError extends BelljarError {
   readonly code = "hermetic_replay_miss";
   constructor(detail: string) {
     super(`Hermetic replay miss: ${detail}`);
@@ -232,6 +235,7 @@ export interface TraceHttpInput {
   readonly requestHeaders?: Readonly<Record<string, string>>;
   readonly responseHeaders?: Readonly<Record<string, string>>;
   readonly responseBody?: unknown;
+  readonly credentialed?: boolean;
 }
 
 export interface TraceRecorderOptions {
@@ -302,7 +306,11 @@ export class TraceRecorder {
       requestMatched: receipt.evidence.requestMatched,
       targetDescriptor:
         options.targetDescriptor ??
-        (typeof target === "string" ? this.targets.get(target) : target && describeNode(target)),
+        (typeof target === "string"
+          ? this.targets.get(target)
+          : target && typeof target.ref === "string"
+            ? describeNode(target as SnapshotNode)
+            : undefined),
     });
     if (step.op === "goto") this.targets.clear();
   }
@@ -317,6 +325,7 @@ export class TraceRecorder {
       requestHeaders: stripSecretHeaders(exchange.requestHeaders),
       responseHeaders: stripSecretHeaders(exchange.responseHeaders),
       ...boundBody(exchange.responseBody),
+      ...(exchange.credentialed ? { credentialed: true } : {}),
     });
   }
 
@@ -392,6 +401,7 @@ const SHAPES: Readonly<Record<string, { req: FieldSpec; opt?: FieldSpec }>> = {
       responseHeaders: "headers",
       responseBody: "json",
       responseBodyTruncated: "boolean",
+      credentialed: "boolean",
     },
   },
   signature: {

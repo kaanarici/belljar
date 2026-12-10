@@ -1,14 +1,18 @@
 import type {
+  ActionPointTarget,
+  ActionQueryTarget,
   ActionRefusalReason,
   ActionStep,
   ActionTarget,
   BrowserControl,
+  PageSnapshot,
   SecretResolver,
 } from "@belljar/contracts";
+import { BelljarError } from "@belljar/contracts";
 import { ISOLATED_PRISTINE_DOM_HELPERS, type RawSnapshotResult } from "@belljar/engine/internal";
 import type { IdempotencyLedger } from "./idempotency.ts";
 
-export class ActionRefusalError extends Error {
+export class ActionRefusalError extends BelljarError {
   readonly code = "ACTION_REFUSED";
   readonly reason: ActionRefusalReason;
 
@@ -31,6 +35,56 @@ export interface ExecutorContext {
   principalId?: string;
   /** Asks the last step's settle eval to also walk the returned snapshot, saving a separate eval. */
   fusedSnapshot?: FusedSnapshotSlot;
+  /** The snapshot `{ role, name }` query targets resolve against (the session's latest). */
+  getLatestSnapshot?: () => PageSnapshot | undefined;
+  /** Directories `upload` may read files from; with none, every upload is refused. */
+  uploadRoots?: readonly string[];
+}
+
+/** A control whose isolated evals run inside one cross-origin frame; input still goes to the top page. */
+export interface FrameScopedControl extends BrowserControl {
+  readonly frameIndex: number;
+  /** The frame's content-box origin in top-level viewport coordinates. */
+  readonly frameOffset: { readonly x: number; readonly y: number };
+  /** Whether the top page hit-tests `(x, y)` onto a frame boundary rather than an overlay. */
+  frameHitTest(x: number, y: number): Promise<boolean>;
+}
+
+export function isFrameScoped(control: BrowserControl): control is FrameScopedControl {
+  return typeof (control as Partial<FrameScopedControl>).frameIndex === "number";
+}
+
+export function isPointTarget(target: ActionTarget | undefined): target is ActionPointTarget {
+  return (
+    typeof target === "object" &&
+    target !== null &&
+    typeof (target as ActionPointTarget).x === "number" &&
+    typeof (target as ActionPointTarget).y === "number" &&
+    typeof (target as { ref?: unknown }).ref !== "string"
+  );
+}
+
+export function isQueryTarget(target: ActionTarget | undefined): target is ActionQueryTarget {
+  return (
+    typeof target === "object" &&
+    target !== null &&
+    !isPointTarget(target) &&
+    typeof (target as { ref?: unknown }).ref !== "string" &&
+    ("role" in target || "name" in target)
+  );
+}
+
+/** Human-readable form of a non-ref target for receipts. */
+export function describeTarget(target: ActionTarget): string | undefined {
+  if (isPointTarget(target)) return `point(${target.x},${target.y})`;
+  if (isQueryTarget(target)) {
+    const parts = [
+      target.role ? `role=${target.role}` : "",
+      target.name !== undefined ? `name${target.exact ? "==" : "~="}${JSON.stringify(target.name)}` : "",
+    ].filter(Boolean);
+    return `query(${parts.join(" ")})`;
+  }
+  return normalizeTarget(target);
 }
 
 export interface FusedSnapshotSlot {
@@ -133,7 +187,7 @@ export function normalizeTarget(target: ActionTarget | undefined): string | unde
 
 export function getStepTarget(step: ActionStep): string | undefined {
   if (step && typeof step === "object") {
-    if ("target" in step) return normalizeTarget(step.target);
+    if ("target" in step) return step.target === undefined ? undefined : describeTarget(step.target);
     if ("url" in step) return step.url;
     if ("selector" in step) return step.selector;
   }
@@ -435,8 +489,20 @@ export async function prepareActionableTarget(
   let last: PreparedTarget = { ok: false, reason: "target_not_found", detail: `Target not found: ${target}` };
   let occludedAttempts = 0;
 
+  const frame = isFrameScoped(control) ? control : null;
   while (Date.now() <= deadline) {
     last = await control.evaluateIsolated<PreparedTarget>(expr);
+    if (last.ok && frame) {
+      // In-frame coordinates move into the top page, where input is dispatched; the frame itself must be hit.
+      last = { ...last, cx: last.cx + frame.frameOffset.x, cy: last.cy + frame.frameOffset.y };
+      if (options.requireHitTest && !(await frame.frameHitTest(last.cx, last.cy))) {
+        last = {
+          ok: false,
+          reason: "target_occluded",
+          detail: `Frame of ${target} is occluded in the top page`,
+        };
+      }
+    }
     if (last.ok) return last;
     if (last.immediateRefusal) return last;
     if (last.reason === "target_occluded") {
@@ -451,4 +517,106 @@ export async function prepareActionableTarget(
   }
 
   return last;
+}
+
+/** Resolves a `{ role, name }` target to exactly one node of the latest snapshot, or refuses (fail closed). */
+export function resolveQueryTarget(
+  query: ActionQueryTarget,
+  snapshot: PageSnapshot | undefined,
+): { ref: string; snapshotId: number } {
+  if (query.role === undefined && query.name === undefined) {
+    throw new ActionRefusalError("target_not_found", "query target needs a role or a name");
+  }
+  if (!snapshot) {
+    throw new ActionRefusalError("target_not_found", "query target needs a snapshot; take one first");
+  }
+  const role = query.role?.trim().toLowerCase();
+  const name = query.name?.trim().toLowerCase();
+  const matches = Object.values(snapshot.nodes).filter((node) => {
+    if (role !== undefined && node.role.toLowerCase() !== role) return false;
+    if (name === undefined) return true;
+    const label = (node.name ?? "").trim().toLowerCase();
+    return query.exact ? label === name : label.includes(name);
+  });
+  // A substring query that also has exactly one exact match means that one.
+  const exact =
+    !query.exact && name !== undefined && matches.length > 1
+      ? matches.filter((n) => (n.name ?? "").trim().toLowerCase() === name)
+      : [];
+  const chosen = exact.length === 1 ? exact : matches;
+  const [only] = chosen;
+  if (!only) {
+    throw new ActionRefusalError(
+      "target_not_found",
+      `no node in snapshot ${snapshot.snapshotId} matches ${describeTarget(query)}`,
+    );
+  }
+  if (chosen.length > 1) {
+    throw new ActionRefusalError(
+      "ambiguous_ref",
+      `${chosen.length} nodes in snapshot ${snapshot.snapshotId} match ${describeTarget(query)}: ${chosen
+        .slice(0, 5)
+        .map((n) => n.ref)
+        .join(", ")}`,
+    );
+  }
+  return { ref: only.ref, snapshotId: snapshot.snapshotId };
+}
+
+/** Top-page hit test: the point must land on an `<iframe>` (through same-origin frames), not an overlay. */
+const FRAME_HIT_EXPRESSION = (x: number, y: number) => `(() => {
+  ${ISOLATED_PRISTINE_DOM_HELPERS}
+  let doc = document;
+  let px = ${JSON.stringify(x)};
+  let py = ${JSON.stringify(y)};
+  for (let depth = 0; depth < 8 && doc; depth++) {
+    const hit = __belljarP.docElementFromPoint ? __belljarP.docElementFromPoint.call(doc, px, py) : doc.elementFromPoint(px, py);
+    if (!hit || __pTag(hit) !== "IFRAME") return false;
+    const inner = __pIframeDoc(hit);
+    if (!inner) return true;
+    const r = __pRect(hit);
+    px -= r.left;
+    py -= r.top;
+    doc = inner;
+  }
+  return false;
+})()`;
+
+/**
+ * A view of `control` whose isolated evals run inside cross-origin frame `frameIndex`. Scrolls the frame
+ * into view first and records where its viewport sits in the top page.
+ */
+export async function frameScopedControl(
+  control: BrowserControl,
+  frameIndex: number,
+): Promise<FrameScopedControl> {
+  const evalInFrame = control.evaluateIsolatedInFrame?.bind(control);
+  if (!evalInFrame || !control.frameViewportOrigin) {
+    throw new ActionRefusalError(
+      "target_not_found",
+      `cross-origin frame refs are not supported by this control`,
+    );
+  }
+  let frameOffset: { x: number; y: number };
+  try {
+    frameOffset = await control.frameViewportOrigin(frameIndex);
+  } catch (error) {
+    throw new ActionRefusalError(
+      "node_detached",
+      `cross-origin frame ${frameIndex} is gone: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const overrides: Record<PropertyKey, unknown> = {
+    frameIndex,
+    frameOffset,
+    evaluateIsolated: (expression: string) => evalInFrame(frameIndex, expression),
+    frameHitTest: (x: number, y: number) => control.evaluateIsolated<boolean>(FRAME_HIT_EXPRESSION(x, y)),
+  };
+  return new Proxy(control, {
+    get(target, prop) {
+      if (prop in overrides) return overrides[prop];
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as FrameScopedControl;
 }

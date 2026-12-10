@@ -847,6 +847,20 @@ export interface RawSnapshotResult {
   nodeCount: number;
   interactiveCount: number;
   webMcpTools?: WebMcpToolDescriptor[];
+  /** Cross-origin `<iframe>` placeholders (`[cross-origin]` lines) a caller may fill from the frame's own target. */
+  crossOriginFrames?: CrossOriginFramePlaceholder[];
+}
+
+export interface CrossOriginFramePlaceholder {
+  /** Index of the `[cross-origin]` line in `lines`. */
+  line: number;
+  /** Tree depth of the frame's content (one below the `iframe[...]` line). */
+  depth: number;
+  /** `<iframe>` border box in this document's viewport coordinates. */
+  rect: { x: number; y: number; width: number; height: number };
+  /** Origin of the frame's content box (where its viewport starts) in the same coordinates. */
+  content: { x: number; y: number };
+  framePath: string[];
 }
 
 export function buildSnapshotExpression(options: SnapshotOptions, scope: RefScope): string {
@@ -873,6 +887,7 @@ export function buildSnapshotExpression(options: SnapshotOptions, scope: RefScop
   const nodes = {};
   const lines = [];
   const webMcpTools = [];
+  const crossOriginFrames = [];
   const seenToolNames = new Set();
   let nextRefId = typeof globalThis[SLOT.nextRefKey] === "number" && Number.isFinite(globalThis[SLOT.nextRefKey])
     ? globalThis[SLOT.nextRefKey]
@@ -1058,6 +1073,22 @@ export function buildSnapshotExpression(options: SnapshotOptions, scope: RefScop
           );
         } else {
           lines.push(indent + "  [cross-origin]");
+          const rect = computeRect(el, offsetX, offsetY);
+          const fr = __pRect(el);
+          let cs = null;
+          try { cs = __belljarP.getComputedStyle ? __belljarP.getComputedStyle.call(globalThis, el) : null; } catch {}
+          const padLeft = cs ? Number.parseFloat(cs.paddingLeft) || 0 : 0;
+          const padTop = cs ? Number.parseFloat(cs.paddingTop) || 0 : 0;
+          crossOriginFrames.push({
+            line: lines.length - 1,
+            depth: depth + 1,
+            rect,
+            content: {
+              x: fr.left + offsetX + (el.clientLeft || 0) + padLeft,
+              y: fr.top + offsetY + (el.clientTop || 0) + padTop,
+            },
+            framePath: framePath.concat(frameLabel),
+          });
         }
         continue;
       }
@@ -1268,6 +1299,7 @@ export function buildSnapshotExpression(options: SnapshotOptions, scope: RefScop
     nodeCount: visited,
     interactiveCount,
     webMcpTools,
+    ...(crossOriginFrames.length > 0 ? { crossOriginFrames } : {}),
   };
 })()`;
 }

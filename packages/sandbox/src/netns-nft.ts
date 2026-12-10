@@ -75,7 +75,7 @@ function underlayPeerPortMatches(peer: NetnsUnderlayPeer, peerPort: number): str
  * 4. Unconditionally drops every private, loopback, CGNAT, link-local, cloud metadata,
  *    multicast, reserved, NAT64, 6to4, and Teredo CIDR before any accept rule.
  * 5. Allows outbound guest forwarding ONLY to `@allowed_v4` / `@allowed_v6` strictly on
- *    `tcp dport { 80, 443 }` and `udp dport 443` (HTTP/1.1, HTTP/2, HTTP/3 QUIC — never arbitrary ports).
+ *    `tcp dport { 80, 443 }` and `udp dport 443` (HTTP/1.1, HTTP/2, HTTP/3 QUIC, never arbitrary ports).
  */
 export function buildNetnsNftablesRuleset(config: NetnsNftablesRulesetConfig): string {
   if (!Number.isInteger(config.slot) || config.slot < 0 || config.slot >= MAX_NETNS_SLOTS) {

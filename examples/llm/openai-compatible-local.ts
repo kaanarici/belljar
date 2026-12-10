@@ -3,7 +3,7 @@
 // Local servers all speak /chat/completions; for api.openai.com use openai-responses.ts instead.
 // LLM_BASE_URL=http://localhost:11434/v1 LLM_MODEL=llama3.2 bun examples/llm/openai-compatible-local.ts [url] [stale-target]
 import { once } from "node:events";
-import { createBrowser } from "@belljar/sdk";
+import { applySnapshotTokenBudget, createBrowser } from "@belljar/sdk";
 
 const [url = "https://news.ycombinator.com", target = "#more-stories"] = process.argv.slice(2);
 const baseUrl = (process.env.LLM_BASE_URL ?? "http://localhost:11434/v1").replace(/\/$/, "");
@@ -29,7 +29,8 @@ await using session = await browser.open({ allow: [new URL(url).origin] });
 session.use(
   {
     onRefusal: async (ctx) => {
-      const snap = await ctx.snapshot();
+      // Cap the tree so one refusal never ships an unbounded page to the model.
+      const { snapshot: snap } = applySnapshotTokenBudget(await ctx.snapshot(), 4_000);
       const prompt = `Page:\n${snap.tree}\n\n${JSON.stringify(ctx.step)} failed (${ctx.reason}). Reply with only the @eN ref to use.`;
       const ref = (await ask(prompt, ctx.signal)).match(/@e\d+/)?.[0];
       return ref && snap.nodes[ref] ? ctx.retryAt(ref) : ctx.giveUp();

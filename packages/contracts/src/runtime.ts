@@ -117,9 +117,30 @@ export type ActionRefusalReason =
   | "server_rejected"
   | "hook_denied"
   | "controller_busy"
-  | "secret_origin_refused";
+  | "secret_origin_refused"
+  /** An `upload` file is outside every allowed upload root, traverses with `..`, or is not a regular file. */
+  | "upload_path_refused";
 
-export type ActionTarget = string | SnapshotNode;
+/** Viewport CSS pixel coordinates of the top-level page; dispatched as-is, with no element resolution. */
+export interface ActionPointTarget {
+  x: number;
+  y: number;
+  ref?: never;
+}
+
+/**
+ * A semantic target resolved against the session's latest snapshot: exactly one interactive node must
+ * match (`target_not_found` when none, `ambiguous_ref` when several). `name` matches case-insensitively,
+ * as a substring unless `exact` is set.
+ */
+export interface ActionQueryTarget {
+  role?: string;
+  name?: string;
+  exact?: boolean;
+  ref?: never;
+}
+
+export type ActionTarget = string | SnapshotNode | ActionPointTarget | ActionQueryTarget;
 
 export interface ActionRequestExpectation {
   method?: string;
@@ -174,6 +195,22 @@ export type ActionStep =
   | {
       op: "click";
       target: ActionTarget;
+      snapshotId?: number;
+      timeoutMs?: number;
+      expect?: ActionExpectation;
+    }
+  | {
+      op: "hover";
+      target: ActionTarget;
+      snapshotId?: number;
+      timeoutMs?: number;
+    }
+  | { op: "back" | "forward"; timeoutMs?: number }
+  | {
+      op: "upload";
+      target: ActionTarget;
+      /** Absolute paths inside an allowed upload root; `..` segments are refused. */
+      files: string[];
       snapshotId?: number;
       timeoutMs?: number;
       expect?: ActionExpectation;

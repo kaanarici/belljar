@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import {
+  type ActionStep,
+  type ActReceipt,
   type ControlAttachReply,
   type CreateLease,
   type CreateReply,
@@ -36,11 +39,14 @@ import {
   EXIT_OK,
   EXIT_STALE_OR_EXPIRED,
   EXIT_UNAUTHORIZED_OR_REFUSED,
+  listSessionCursors,
+  localDaemonStatus,
   readPendingCreateCursor,
   readSessionCursor,
   resolveOrStartBrowseEndpoint,
   resolveRuntimeDir,
   sessionCursorPaths,
+  stopLocalDaemon,
   withFileLock,
   writePendingCreateCursor,
   writeSessionCursor,
@@ -49,6 +55,7 @@ import {
 const BROWSE_COMMON_OPTIONS: CliOptionSpecMap = {
   session: { type: "string" },
   endpoint: { type: "string" },
+  "api-key-file": { type: "string" },
   json: { type: "boolean" },
 };
 
@@ -170,15 +177,31 @@ function browseUsage(): string {
     "belljar browse <subcommand> [options]",
     "",
     "Subcommands:",
-    "  open <url> [--allow <origin>...] [--session NAME] [--endpoint URL] [--ttl-ms MS] [--json]",
-    "  snapshot [--diff] [--query TEXT] [--session NAME] [--endpoint URL] [--json]",
-    "  click <target> [--session NAME] [--endpoint URL] [--json]",
-    "  fill <target> [<value> | --stdin] [--session NAME] [--endpoint URL] [--json]",
-    "  handoff [--reason manual|auth_required|interactive_challenge|security_block] [--session NAME] [--json]",
-    "  export-api --out <path> [--session NAME] [--endpoint URL] [--json]",
-    "  close [--session NAME] [--endpoint URL] [--json]",
+    "  open <url> [--allow <origin>...] [--ttl-ms MS] [--replace]   Lease a browser and navigate",
+    "  goto <url>                         Navigate the open session",
+    "  snapshot [--diff] [--query TEXT]   Print the accessibility tree (@eN refs)",
+    "  click <target>                     Click an @eN ref or CSS selector",
+    "  hover <target>                     Hover a target",
+    "  fill <target> [<value> | --stdin]  Fill an input (value is never echoed)",
+    "  type <target> [<text> | --stdin]   Type into a target key by key",
+    "  select <target> <value>            Choose a <select> option",
+    "  press <key> [<target>]             Press a key such as Enter or Tab",
+    "  scroll <deltaY>                    Scroll by px (use -- before negatives: scroll -- -400)",
+    "  back | forward                     History navigation",
+    '  act \'<json-step>\'                  Run one raw ActionStep, e.g. \'{"op":"click","target":"@e3"}\'',
+    "  screenshot [--out <path>]          Save a PNG (default: a temp file) and print its path",
+    "  tabs [list | new [url] | switch <targetId> | close <targetId>]",
+    "  handoff [--reason manual|auth_required|interactive_challenge|security_block]",
+    "  export-api --out <path>            Write observed JSON endpoints as an API spec",
+    "  close                              Retire the lease",
+    "  ls                                 List saved sessions in the runtime dir",
+    "",
+    "Common options: --session NAME (default: default), --endpoint URL, --api-key-file <path>, --json",
   ].join("\n");
 }
+
+const NONE = { allowPositionals: false, options: {} } as const;
+const POSITIONAL = { allowPositionals: true, options: {} } as const;
 
 const BROWSE_SUBCOMMAND_SPECS = {
   open: {
@@ -186,6 +209,7 @@ const BROWSE_SUBCOMMAND_SPECS = {
     options: {
       allow: { type: "string" as const, multiple: true },
       "ttl-ms": { type: "string" as const },
+      replace: { type: "boolean" as const },
     },
   },
   snapshot: {
@@ -195,16 +219,19 @@ const BROWSE_SUBCOMMAND_SPECS = {
       query: { type: "string" as const },
     },
   },
-  click: {
-    allowPositionals: true,
-    options: {},
-  },
-  fill: {
-    allowPositionals: true,
-    options: {
-      stdin: { type: "boolean" as const },
-    },
-  },
+  goto: POSITIONAL,
+  click: POSITIONAL,
+  hover: POSITIONAL,
+  fill: { allowPositionals: true, options: { stdin: { type: "boolean" as const } } },
+  type: { allowPositionals: true, options: { stdin: { type: "boolean" as const } } },
+  select: POSITIONAL,
+  press: POSITIONAL,
+  scroll: POSITIONAL,
+  back: NONE,
+  forward: NONE,
+  act: POSITIONAL,
+  screenshot: { allowPositionals: false, options: { out: { type: "string" as const } } },
+  tabs: POSITIONAL,
   handoff: {
     allowPositionals: false,
     options: {
@@ -217,10 +244,8 @@ const BROWSE_SUBCOMMAND_SPECS = {
       out: { type: "string" as const },
     },
   },
-  close: {
-    allowPositionals: false,
-    options: {},
-  },
+  close: NONE,
+  ls: NONE,
 } as const;
 
 type BrowseSubcommand = keyof typeof BROWSE_SUBCOMMAND_SPECS;
@@ -243,7 +268,11 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
   }
 
   const spec = BROWSE_SUBCOMMAND_SPECS[sub as BrowseSubcommand];
-  const parsed = parseCommandArgs(rest, { ...BROWSE_COMMON_OPTIONS, ...spec.options }, spec.allowPositionals);
+  const parsed = parseCommandArgs(
+    sub === "scroll" ? numbersAsPositionals(rest) : rest,
+    { ...BROWSE_COMMON_OPTIONS, ...spec.options },
+    spec.allowPositionals,
+  );
   if (parsed.kind === "help") {
     console.log(browseUsage());
     return EXIT_OK;
@@ -257,6 +286,26 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
   const explicitEndpoint = getTrimmedString(parsed.values.endpoint);
   const runtimeDir = resolveRuntimeDir();
   const { lockPath } = sessionCursorPaths(runtimeDir, sessionName);
+
+  if (sub === "ls") return listSessions(runtimeDir, jsonOnly);
+
+  let apiKey: string | undefined;
+  const apiKeyFile =
+    getTrimmedString(parsed.values["api-key-file"]) ?? getTrimmedString(process.env.BELLJAR_API_KEY_FILE);
+  if (apiKeyFile !== undefined) {
+    try {
+      apiKey = readFileSync(apiKeyFile, "utf8").trim();
+    } catch (err) {
+      return emitError(
+        jsonOnly,
+        "bad_request",
+        `Cannot read --api-key-file: ${err instanceof Error ? err.message : String(err)}`,
+        EXIT_ERROR,
+      );
+    }
+    if (!apiKey) return emitError(jsonOnly, "bad_request", `API key file ${apiKeyFile} is empty`, EXIT_ERROR);
+  }
+  const keyOpt = apiKey ? { apiKey } : {};
 
   if (sub === "open") {
     const targetUrl = parsed.positionals[0];
@@ -277,18 +326,23 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
     return withFileLock(lockPath, 15_000, async () => {
       const existing = readSessionCursor(runtimeDir, sessionName);
       if (existing && existing.cursor.deadlineMs > Date.now()) {
-        return emitError(
-          jsonOnly,
-          "session_already_open",
-          `Session "${sessionName}" already has a live lease (${existing.cursor.leaseId}). Run "belljar browse close --session ${sessionName}" first.`,
-          EXIT_ERROR,
-        );
+        if (parsed.values.replace !== true) {
+          return emitError(
+            jsonOnly,
+            "session_already_open",
+            `Session "${sessionName}" already has a live lease (${existing.cursor.leaseId}). Run "belljar browse close --session ${sessionName}" first, or pass --replace.`,
+            EXIT_ERROR,
+          );
+        }
+        const retired = await retireCursor(runtimeDir, sessionName, existing.cursor, undefined, keyOpt);
+        if (!retired.ok) return emitError(jsonOnly, retired.code, retired.message, retired.exitCode);
       }
 
       let ep: Awaited<ReturnType<typeof resolveOrStartBrowseEndpoint>>;
       try {
         ep = await resolveOrStartBrowseEndpoint({
           ...(explicitEndpoint ? { explicitEndpoint } : {}),
+          ...keyOpt,
           runtimeDir,
         });
       } catch (err) {
@@ -572,51 +626,22 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
       : cursor.endpoint;
 
     if (sub === "close") {
-      const ep = await resolveOrStartBrowseEndpoint({
-        ...(cursor.isLocalDaemon ? {} : { explicitEndpoint: effectiveEndpoint }),
-        runtimeDir,
-      }).catch(() => null);
-      if (!ep) {
-        clearSessionCursor(runtimeDir, sessionName);
-        return emitError(
-          jsonOnly,
-          "endpoint_unavailable",
-          "Unable to reach endpoint to close lease",
-          EXIT_ERROR,
-        );
-      }
-      const delRes = await wireRequest<RetirementReceipt>(
-        `${effectiveEndpoint}${HTTP_V1_ROUTES.lease(cursor.handle)}?reason=completed`,
-        {
-          method: "DELETE",
-          bearer: ep.apiKey,
-          headers: { "if-match": formatGenerationEtag(cursor.generation) },
-        },
-      );
-      if (delRes.ok) {
-        clearSessionCursor(runtimeDir, sessionName);
-        emitOutput(
-          jsonOnly,
-          { ok: true, session: sessionName, retirement: delRes.data },
-          `Closed session "${sessionName}" (lease=${cursor.leaseId})`,
-        );
-        return EXIT_OK;
-      }
-      if (delRes.status === 404 || delRes.status === 410) {
-        clearSessionCursor(runtimeDir, sessionName);
+      const retired = await retireCursor(runtimeDir, sessionName, cursor, effectiveEndpoint, keyOpt);
+      if (!retired.ok) return emitError(jsonOnly, retired.code, retired.message, retired.exitCode);
+      if (retired.alreadyEnded) {
         emitOutput(
           jsonOnly,
           { ok: true, session: sessionName, alreadyEnded: true },
           `Session "${sessionName}" was already retired or expired; cleared local cursor.`,
         );
-        return EXIT_OK;
+      } else {
+        emitOutput(
+          jsonOnly,
+          { ok: true, session: sessionName, retirement: retired.receipt },
+          `Closed session "${sessionName}" (lease=${cursor.leaseId})`,
+        );
       }
-      return emitError(
-        jsonOnly,
-        delRes.error?.error.code ?? "close_failed",
-        delRes.message,
-        mapWireErrorToExitCode(delRes.status, delRes.error),
-      );
+      return EXIT_OK;
     }
 
     const runOp = async <K extends OpName>(
@@ -689,23 +714,15 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
       return EXIT_OK;
     }
 
-    if (sub === "click") {
-      const target = parsed.positionals[0];
-      if (!target || parsed.positionals.length > 1) {
-        return emitError(jsonOnly, "bad_request", "Usage: belljar browse click <target>", EXIT_ERROR);
-      }
-      const res = await runOp(
-        "act",
-        {
-          step: { op: "click", target },
-          options: {
-            ...(cursor.latestSnapshotId > 0 ? { snapshotId: cursor.latestSnapshotId } : {}),
-            expectedHumanInteractionSeq: cursor.humanInteractionSeq,
-            throwOnRefusal: false,
-          },
-        },
-        true,
-      );
+    const actOptions = () => ({
+      ...(cursor.latestSnapshotId > 0 ? { snapshotId: cursor.latestSnapshotId } : {}),
+      expectedHumanInteractionSeq: cursor.humanInteractionSeq,
+      throwOnRefusal: false,
+    });
+    /** Runs one ActionStep; fill/type values (and their readback) never reach stdout or stderr. */
+    const runStep = async (step: ActionStep, describe: (r: ActReceipt) => string): Promise<number> => {
+      const sensitive = step.op === "fill" || step.op === "type";
+      const res = await runOp("act", { step, options: actOptions() }, true);
       if (!res.ok) return res.exitCode;
       const receipt = res.reply.value;
       if (receipt.effect === "refused" && receipt.evidence.reason === "stale_snapshot") {
@@ -720,72 +737,155 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
         return emitError(
           jsonOnly,
           receipt.evidence.reason ?? "action_failed",
-          receipt.error ?? `Click failed (${receipt.effect})`,
+          (!sensitive && receipt.error) || `${step.op} failed (${receipt.effect})`,
           EXIT_ERROR,
+        );
+      }
+      const shown =
+        sensitive && receipt.evidence.valueReadback !== undefined
+          ? { ...receipt, evidence: { ...receipt.evidence, valueReadback: "[REDACTED]" } }
+          : receipt;
+      emitOutput(jsonOnly, { ok: true, session: sessionName, receipt: shown }, describe(receipt));
+      return EXIT_OK;
+    };
+    const pos = parsed.positionals;
+    const usage = (line: string): number =>
+      emitError(jsonOnly, "bad_request", `Usage: belljar browse ${line}`, EXIT_ERROR);
+    const effect = (r: ActReceipt): string => `effect=${r.effect}, url=${r.url}`;
+
+    if (sub === "click" || sub === "hover") {
+      const [target] = pos;
+      if (!target || pos.length > 1) return usage(`${sub} <target>`);
+      return runStep(
+        { op: sub, target },
+        (r) => `${sub === "click" ? "Clicked" : "Hovered"} ${target} (${effect(r)})`,
+      );
+    }
+
+    if (sub === "fill" || sub === "type") {
+      const useStdin = parsed.values.stdin === true;
+      const target = pos[0];
+      const value = useStdin ? readAllStdin() : pos[1];
+      if (!target || value === undefined || pos.length > (useStdin ? 1 : 2)) {
+        return usage(`${sub} <target> [<${sub === "fill" ? "value" : "text"}> | --stdin]`);
+      }
+      const step: ActionStep =
+        sub === "fill" ? { op: "fill", target, value } : { op: "type", target, text: value };
+      return runStep(
+        step,
+        (r) => `${sub === "fill" ? "Filled" : "Typed into"} ${target} (effect=${r.effect})`,
+      );
+    }
+
+    if (sub === "select") {
+      const [target, value] = pos;
+      if (!target || value === undefined || pos.length > 2) return usage("select <target> <value>");
+      return runStep(
+        { op: "select", target, value },
+        (r) => `Selected "${value}" in ${target} (${effect(r)})`,
+      );
+    }
+
+    if (sub === "press") {
+      const [key, target] = pos;
+      if (!key || pos.length > 2) return usage("press <key> [<target>]");
+      return runStep(
+        { op: "press", key, ...(target ? { target } : {}) },
+        (r) => `Pressed ${key} (${effect(r)})`,
+      );
+    }
+
+    if (sub === "scroll") {
+      const deltaY = Number(pos[0]);
+      if (pos.length !== 1 || !Number.isFinite(deltaY)) return usage("scroll <deltaY>");
+      return runStep({ op: "scroll", deltaY }, (r) => `Scrolled ${deltaY}px (${effect(r)})`);
+    }
+
+    if (sub === "back" || sub === "forward") {
+      return runStep({ op: sub }, (r) => `Went ${sub} (url=${r.url})`);
+    }
+
+    if (sub === "act") {
+      if (pos.length !== 1) return usage("act '<json-step>'");
+      let step: unknown;
+      try {
+        step = JSON.parse(pos[0] as string);
+      } catch {
+        return emitError(jsonOnly, "bad_request", "act expects one JSON ActionStep object", EXIT_ERROR);
+      }
+      if (
+        typeof step !== "object" ||
+        step === null ||
+        Array.isArray(step) ||
+        typeof (step as { op?: unknown }).op !== "string"
+      ) {
+        return emitError(
+          jsonOnly,
+          "bad_request",
+          'act step must be an object with a string "op"',
+          EXIT_ERROR,
+        );
+      }
+      const op = (step as { op: string }).op;
+      return runStep(step as ActionStep, (r) => `Ran ${op} (${effect(r)})`);
+    }
+
+    if (sub === "goto") {
+      const [url] = pos;
+      if (!url || pos.length > 1) return usage("goto <url>");
+      const res = await runOp("goto", { url, options: { waitUntil: "load" } }, true);
+      if (!res.ok) return res.exitCode;
+      const nav = res.reply.value;
+      if (nav.receipt.outcome !== "ok" || nav.finalUrl.startsWith("chrome-error://")) {
+        const refused = nav.receipt.outcome === "egress_refused";
+        return emitError(
+          jsonOnly,
+          refused ? "egress_refused" : "navigation_failed",
+          nav.receipt.detail ?? `Navigation to ${url} failed (${nav.receipt.outcome})`,
+          refused ? EXIT_UNAUTHORIZED_OR_REFUSED : EXIT_ERROR,
         );
       }
       emitOutput(
         jsonOnly,
-        { ok: true, session: sessionName, receipt },
-        `Clicked ${target} (effect=${receipt.effect}, url=${receipt.url})`,
+        { ok: true, session: sessionName, url: nav.finalUrl, status: nav.status, navMs: nav.navMs },
+        `Navigated to ${nav.finalUrl} (status=${nav.status ?? "n/a"})`,
       );
       return EXIT_OK;
     }
 
-    if (sub === "fill") {
-      const useStdin = parsed.values.stdin === true;
-      const target = parsed.positionals[0];
-      const value = useStdin ? readAllStdin() : parsed.positionals[1];
-      if (!target || value === undefined || parsed.positionals.length > (useStdin ? 1 : 2)) {
-        return emitError(
-          jsonOnly,
-          "bad_request",
-          "Usage: belljar browse fill <target> [<value> | --stdin]",
-          EXIT_ERROR,
-        );
-      }
-      const res = await runOp(
-        "act",
-        {
-          step: { op: "fill", target, value },
-          options: {
-            ...(cursor.latestSnapshotId > 0 ? { snapshotId: cursor.latestSnapshotId } : {}),
-            expectedHumanInteractionSeq: cursor.humanInteractionSeq,
-            throwOnRefusal: false,
-          },
-        },
-        true,
-      );
+    if (sub === "screenshot") {
+      const res = await runOp("controlScreenshot", {}, false);
       if (!res.ok) return res.exitCode;
-      const receipt = res.reply.value;
-      if (receipt.effect === "refused" && receipt.evidence.reason === "stale_snapshot") {
-        return emitError(
-          jsonOnly,
-          "stale_snapshot",
-          `Target ref is stale. Run "belljar browse snapshot" and retry.`,
-          EXIT_STALE_OR_EXPIRED,
-        );
+      const outPath =
+        getTrimmedString(parsed.values.out) ??
+        join(mkdtempSync(join(tmpdir(), "belljar-screenshot-")), `${sessionName}.png`);
+      mkdirSync(dirname(outPath), { recursive: true });
+      const png = Buffer.from(res.reply.value.base64, "base64");
+      writeFileSync(outPath, png, { mode: 0o600 });
+      emitOutput(jsonOnly, { ok: true, session: sessionName, outPath, bytes: png.length }, outPath);
+      return EXIT_OK;
+    }
+
+    if (sub === "tabs") {
+      const [action = "list", arg] = pos;
+      if (pos.length > 2) return usage("tabs [list | new [url] | switch <targetId> | close <targetId>]");
+      if (action === "new") {
+        const res = await runOp("tabOpen", arg ? { url: arg } : {}, true);
+        if (!res.ok) return res.exitCode;
+      } else if (action === "switch" || action === "close") {
+        if (!arg) return usage(`tabs ${action} <targetId>`);
+        const res = await runOp(action === "switch" ? "tabSwitch" : "tabClose", { targetId: arg }, true);
+        if (!res.ok) return res.exitCode;
+      } else if (action !== "list") {
+        return usage("tabs [list | new [url] | switch <targetId> | close <targetId>]");
       }
-      // Never echo filled secret/value!
-      const safeReceipt = {
-        ...receipt,
-        evidence: {
-          ...receipt.evidence,
-          valueReadback: receipt.evidence.valueReadback !== undefined ? "[REDACTED]" : undefined,
-        },
-      };
-      if (!receipt.ok) {
-        return emitError(
-          jsonOnly,
-          receipt.evidence.reason ?? "action_failed",
-          `Fill failed (${receipt.effect})`,
-          EXIT_ERROR,
-        );
-      }
+      const list = await runOp("tabList", {}, false);
+      if (!list.ok) return list.exitCode;
+      const tabs = list.reply.value;
       emitOutput(
         jsonOnly,
-        { ok: true, session: sessionName, receipt: safeReceipt },
-        `Filled ${target} (effect=${receipt.effect})`,
+        { ok: true, session: sessionName, tabs },
+        tabs.map((t) => `${t.active ? "*" : " "} ${t.targetId}  ${t.url}  ${t.title}`).join("\n"),
       );
       return EXIT_OK;
     }
@@ -851,4 +951,133 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
       EXIT_ERROR,
     );
   });
+}
+
+/** parseArgs treats "-400" as a flag; move bare negative numbers after "--" so they stay positional. */
+function numbersAsPositionals(argv: readonly string[]): string[] {
+  if (argv.includes("--")) return [...argv];
+  const numeric = argv.filter((a) => /^-\d+(\.\d+)?$/.test(a));
+  return numeric.length === 0 ? [...argv] : [...argv.filter((a) => !numeric.includes(a)), "--", ...numeric];
+}
+
+type RetireResult =
+  | { ok: true; receipt?: RetirementReceipt; alreadyEnded?: boolean }
+  | { ok: false; code: string; message: string; exitCode: number };
+
+/** Retires a session's lease and clears its cursor; shared by `close` and `open --replace`. */
+async function retireCursor(
+  runtimeDir: string,
+  sessionName: string,
+  cursor: BrowseSessionCursor,
+  endpointOverride: string | undefined,
+  keyOpt: { apiKey?: string },
+): Promise<RetireResult> {
+  const endpoint = endpointOverride ?? cursor.endpoint;
+  const ep = await resolveOrStartBrowseEndpoint({
+    ...(cursor.isLocalDaemon ? {} : { explicitEndpoint: endpoint }),
+    ...keyOpt,
+    runtimeDir,
+  }).catch(() => null);
+  if (!ep) {
+    clearSessionCursor(runtimeDir, sessionName);
+    return {
+      ok: false,
+      code: "endpoint_unavailable",
+      message: "Unable to reach endpoint to close lease",
+      exitCode: EXIT_ERROR,
+    };
+  }
+  const delRes = await wireRequest<RetirementReceipt>(
+    `${endpoint}${HTTP_V1_ROUTES.lease(cursor.handle)}?reason=completed`,
+    { method: "DELETE", bearer: ep.apiKey, headers: { "if-match": formatGenerationEtag(cursor.generation) } },
+  );
+  if (delRes.ok || delRes.status === 404 || delRes.status === 410) {
+    clearSessionCursor(runtimeDir, sessionName);
+    return delRes.ok ? { ok: true, receipt: delRes.data } : { ok: true, alreadyEnded: true };
+  }
+  return {
+    ok: false,
+    code: delRes.error?.error.code ?? "close_failed",
+    message: delRes.message,
+    exitCode: mapWireErrorToExitCode(delRes.status, delRes.error),
+  };
+}
+
+function listSessions(runtimeDir: string, jsonOnly: boolean): number {
+  const now = Date.now();
+  const sessions = listSessionCursors(runtimeDir).map(({ name, cursor, hasBearer }) => {
+    const live = hasBearer && typeof cursor.deadlineMs === "number" && cursor.deadlineMs > now;
+    return {
+      session: name,
+      state: live ? "live" : cursor.pendingCreate ? "pending" : "expired",
+      ...(cursor.leaseId ? { leaseId: cursor.leaseId } : {}),
+      ...(cursor.endpoint ? { endpoint: cursor.endpoint } : {}),
+      ...(cursor.isLocalDaemon !== undefined ? { localDaemon: cursor.isLocalDaemon } : {}),
+      ...(live ? { expiresInMs: (cursor.deadlineMs as number) - now } : {}),
+    };
+  });
+  emitOutput(
+    jsonOnly,
+    { ok: true, runtimeDir, sessions },
+    sessions.length === 0
+      ? `No saved sessions in ${runtimeDir}`
+      : sessions
+          .map(
+            (s) =>
+              `${s.session}\t${s.state}${s.expiresInMs !== undefined ? ` (${Math.round(s.expiresInMs / 1000)}s left)` : ""}${s.leaseId ? `\tlease=${s.leaseId}` : ""}${s.endpoint ? `\t${s.endpoint}` : ""}`,
+          )
+          .join("\n"),
+  );
+  return EXIT_OK;
+}
+
+/** `belljar daemon status|stop` for the private daemon that `belljar browse` auto-spawns. */
+export async function runLocalDaemonCommand(argv: readonly string[]): Promise<number> {
+  const [sub, ...rest] = argv;
+  const usageText =
+    "Usage: belljar daemon <status|stop> [--json]\n\nInspect or stop the private local daemon auto-started by `belljar browse`.";
+  const parsed = parseCommandArgs(rest, { json: { type: "boolean" } }, false, usageText);
+  if (parsed.kind === "help") {
+    console.log(usageText);
+    return EXIT_OK;
+  }
+  const jsonOnly = parsed.kind === "ok" && parsed.values.json === true;
+  if (parsed.kind === "error") return emitError(jsonOnly, "bad_request", parsed.message, EXIT_ERROR);
+  const runtimeDir = resolveRuntimeDir();
+  if (sub === "status") {
+    const status = await localDaemonStatus(runtimeDir);
+    const live = listSessionCursors(runtimeDir).filter(
+      (s) => s.hasBearer && s.cursor.isLocalDaemon && (s.cursor.deadlineMs ?? 0) > Date.now(),
+    ).length;
+    const loc = status.locator;
+    emitOutput(
+      jsonOnly,
+      {
+        ok: true,
+        running: status.running,
+        stale: status.stale,
+        runtimeDir,
+        ...(loc ? { pid: loc.pid, url: loc.url, startedAtMs: loc.startedAtMs } : {}),
+        liveSessions: live,
+      },
+      status.running && loc
+        ? `Local daemon running (pid=${loc.pid}, url=${loc.url}, up ${Math.round((Date.now() - loc.startedAtMs) / 1000)}s, ${live} live session(s))`
+        : status.stale
+          ? `Local daemon not running (stale locator in ${runtimeDir})`
+          : "Local daemon not running",
+    );
+    return status.running ? EXIT_OK : EXIT_ERROR;
+  }
+  if (sub !== "stop") return emitError(jsonOnly, "bad_request", usageText, EXIT_ERROR);
+  const result = await stopLocalDaemon(runtimeDir);
+  emitOutput(
+    jsonOnly,
+    { ok: true, ...result },
+    result.stopped
+      ? `Stopped local daemon (pid=${result.pid}${result.forced ? ", forced" : ""})`
+      : result.stale
+        ? "Local daemon was not running; removed stale locator"
+        : "Local daemon was not running",
+  );
+  return EXIT_OK;
 }

@@ -1,14 +1,34 @@
 {
   "name": "belljar",
   "version": "0.1.0",
+  "description": "Real Chrome for AI agents, with origin-scoped secrets, deny-by-default egress, signed receipts and deterministic replays.",
   "private": true,
   "license": "Apache-2.0",
+  "homepage": "https://github.com/kaanarici/belljar#readme",
   "repository": {
     "type": "git",
     "url": "https://github.com/kaanarici/belljar.git"
   },
+  "bugs": {
+    "url": "https://github.com/kaanarici/belljar/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "browser",
+    "chrome",
+    "cdp",
+    "mcp",
+    "sandbox",
+    "firecracker",
+    "egress",
+    "bun"
+  ],
   "type": "module",
   "packageManager": "bun@1.4.4",
+  "engines": {
+    "bun": ">=1.4.4",
+    "node": ">=24"
+  },
   "workspaces": [
     "packages/*"
   ],
@@ -19,6 +39,8 @@
     "lint:fix": "biome check --write .",
     "check:boundaries": "bun scripts/check-boundaries.ts",
     "check:docs": "bun scripts/check-docs.ts",
+    "check:static": "bun run type-check && bun run lint && bun run check:boundaries && bun run check:docs",
+    "check": "bun run check:static && bun run test",
     "check:ci": "bun run type-check && bun run lint && bun run check:boundaries && bun run check:docs && bun run build && bun run test && bun run doctor && bun run oracle -- --strict && bun run eval",
     "ci:boat": "bun scripts/ci-boat.ts",
     "test": "bun test packages/ tests/",

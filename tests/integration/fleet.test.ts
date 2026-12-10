@@ -374,7 +374,7 @@ describe("FleetRouter multi-daemon integration: placement, spillover, stateless 
     let spilledHandle = "";
     let spilledGen = 0;
     try {
-      // Send create through router — even if node-1 is sampled first (and refuses with 429),
+      // Send create through router; even if node-1 is sampled first (and refuses with 429),
       // router must automatically spill over to node-2 and succeed!
       const createRes = await fetch(`${router.origin}/v1/leases?waitMs=1000`, {
         method: "POST",

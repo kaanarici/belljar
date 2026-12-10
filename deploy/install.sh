@@ -207,3 +207,30 @@ echo "  Daemon readyz:     http://127.0.0.1:8790/readyz"
 echo "  Router readyz:     http://127.0.0.1:8780/readyz"
 echo "  Metrics:           http://127.0.0.1:8790/metrics and http://127.0.0.1:8780/metrics"
 echo "  Note: secrets were written with mode 0600 under ${CONFIG_DIR}; put Caddy or a cloud LB in front for TLS."
+echo
+echo "Client API keys (not printed here; read them as root):"
+if [[ "${ROLE}" == "all" || "${ROLE}" == "router" ]]; then
+  echo "  Router (port 8780): ${CONFIG_DIR}/fleet-api-keys.txt (format tenant:keyId:key; the key is the third field)"
+fi
+if [[ "${ROLE}" == "all" || "${ROLE}" == "daemon" ]]; then
+  echo "  Daemon (port 8790): ${CONFIG_DIR}/daemon-api.key"
+fi
+echo
+echo "Health check:"
+echo "  curl -fsS http://127.0.0.1:8790/readyz"
+if [[ "${ROLE}" == "all" || "${ROLE}" == "router" ]]; then
+  echo "  curl -fsS http://127.0.0.1:8780/readyz"
+fi
+if [[ "${ROLE}" == "all" || "${ROLE}" == "daemon" ]]; then
+  echo "Authenticated capacity check (reads the capacity key from disk, never echoes it):"
+  echo "  sudo sh -c 'curl -fsS -H \"Authorization: Bearer \$(cat ${CONFIG_DIR}/capacity.key)\" http://127.0.0.1:8790/v1/capacity'"
+fi
+echo
+if [[ "${ROLE}" == "all" || "${ROLE}" == "daemon" ]]; then
+  if command -v google-chrome-stable >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1; then
+    echo "Google Chrome: found."
+  else
+    echo "Google Chrome: NOT found. This script does not install it. Install Google Chrome Stable separately"
+    echo "  (https://www.google.com/chrome/) before creating leases; the daemon cannot launch browsers without it."
+  fi
+fi
