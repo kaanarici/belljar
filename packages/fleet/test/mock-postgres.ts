@@ -2,7 +2,7 @@
 import {
   type PostgresQueryClient,
   type PostgresQueryResult,
-  REQUIRED_POSTGRES_INTENTS_V3_COLUMNS,
+  REQUIRED_POSTGRES_INTENT_COLUMNS,
 } from "../src/postgres-intents.ts";
 
 interface PgIntentRow {
@@ -28,13 +28,7 @@ interface PgIntentRow {
   claim_token: string | null;
   claim_generation: number;
   claim_expires_at: number | null;
-  schema_version: number;
   [key: string]: unknown;
-}
-
-interface LegacyTableState {
-  columns: string[];
-  rows: Array<Record<string, unknown>>;
 }
 
 export interface InMemoryPostgresClient extends PostgresQueryClient {
@@ -42,13 +36,8 @@ export interface InMemoryPostgresClient extends PostgresQueryClient {
   readonly queries: string[];
   setHealthy(healthy: boolean): void;
   setQueryDelayMs(ms: number): void;
-  seedLegacyTable(
-    tableName: "fleet_create_intents" | "fleet_create_intents_v2",
-    rows: Array<Record<string, unknown>>,
-    columns?: string[],
-  ): void;
-  seedExistingV3Table(columns?: readonly string[]): void;
-  isV3TableCreated(): boolean;
+  seedExistingTable(columns?: readonly string[]): void;
+  isTableCreated(): boolean;
   isClosed(): boolean;
 }
 
@@ -110,16 +99,15 @@ function checkIncarnationAndClaimPredicate(
  * Deterministic in-memory PostgreSQL query client for `PostgresCreateIntentStore` tests.
  * Enforces exact PK `(tenant_id, credential_hash, idempotency_key)` uniqueness,
  * dedicated-connection transactions (`BEGIN` / `pg_advisory_xact_lock` / `COMMIT` / `ROLLBACK`),
- * mandatory `incarnation_id` + `claim_owner`/`claim_token` fencing, legacy table inspection,
+ * mandatory `incarnation_id` + `claim_owner`/`claim_token` fencing,
  * and durable fenced stale-intent claims.
  */
 export function createInMemoryPostgresClient(): InMemoryPostgresClient {
   const rows = new Map<string, PgIntentRow>();
-  const legacyTables = new Map<string, LegacyTableState>();
   const queries: string[] = [];
   const advisoryLocks = new Map<string, AdvisoryLockEntry>();
-  let v3TableCreated = false;
-  let v3Columns: string[] = [];
+  let tableCreated = false;
+  let tableColumns: string[] = [];
   let healthy = true;
   let closed = false;
   let queryDelayMs = 0;
@@ -159,8 +147,8 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
     txState: {
       active: boolean;
       snapshot: Map<string, PgIntentRow> | null;
-      v3CreatedSnapshot: boolean;
-      v3ColumnsSnapshot: string[];
+      tableCreatedSnapshot: boolean;
+      tableColumnsSnapshot: string[];
     },
     sql: string,
     params: readonly unknown[] = [],
@@ -181,8 +169,8 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
     if (normalized === "BEGIN") {
       txState.active = true;
       txState.snapshot = new Map([...rows.entries()].map(([k, v]) => [k, clone(v)]));
-      txState.v3CreatedSnapshot = v3TableCreated;
-      txState.v3ColumnsSnapshot = [...v3Columns];
+      txState.tableCreatedSnapshot = tableCreated;
+      txState.tableColumnsSnapshot = [...tableColumns];
       return { rows: [], rowCount: 0 };
     }
 
@@ -199,8 +187,8 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
         for (const [k, v] of txState.snapshot.entries()) {
           rows.set(k, v);
         }
-        v3TableCreated = txState.v3CreatedSnapshot;
-        v3Columns = [...txState.v3ColumnsSnapshot];
+        tableCreated = txState.tableCreatedSnapshot;
+        tableColumns = [...txState.tableColumnsSnapshot];
       }
       txState.active = false;
       txState.snapshot = null;
@@ -213,16 +201,10 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
       await acquireAdvisoryLock(lockKey, connId);
       if (txState.active) {
         txState.snapshot = new Map([...rows.entries()].map(([k, v]) => [k, clone(v)]));
-        txState.v3CreatedSnapshot = v3TableCreated;
-        txState.v3ColumnsSnapshot = [...v3Columns];
+        txState.tableCreatedSnapshot = tableCreated;
+        txState.tableColumnsSnapshot = [...tableColumns];
       }
       return { rows: [{ pg_advisory_xact_lock: "" } as unknown as Row], rowCount: 1 };
-    }
-
-    if (normalized === "SELECT to_regclass($1) AS table_name") {
-      const tableName = String(params[0]);
-      const exists = tableName === "fleet_create_intents_v3" ? v3TableCreated : legacyTables.has(tableName);
-      return { rows: [{ table_name: exists ? tableName : null } as unknown as Row], rowCount: 1 };
     }
 
     if (
@@ -230,63 +212,17 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
       "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1"
     ) {
       const tableName = String(params[0]);
-      const cols =
-        tableName === "fleet_create_intents_v3"
-          ? v3TableCreated
-            ? v3Columns
-            : []
-          : (legacyTables.get(tableName)?.columns ?? []);
+      const cols = tableName === "fleet_create_intents" && tableCreated ? tableColumns : [];
       return {
         rows: cols.map((c) => ({ column_name: c }) as unknown as Row),
         rowCount: cols.length,
       };
     }
 
-    if (
-      normalized ===
-      "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name IN ('retain_until_ms', 'expires_at_ms')"
-    ) {
-      const tableName = String(params[0]);
-      const legacy = legacyTables.get(tableName);
-      const matchedCols = (legacy?.columns ?? []).filter(
-        (c) => c === "retain_until_ms" || c === "expires_at_ms",
-      );
-      return {
-        rows: matchedCols.map((c) => ({ column_name: c }) as unknown as Row),
-        rowCount: matchedCols.length,
-      };
-    }
-
-    const legacyCountMatch = normalized.match(
-      /^SELECT COUNT\(\*\)::bigint AS cnt FROM (fleet_create_intents|fleet_create_intents_v2)(?: WHERE (.*))?$/,
-    );
-    if (legacyCountMatch) {
-      const legacyTable = legacyCountMatch[1]!;
-      const whereClause = legacyCountMatch[2] ?? "";
-      const legacy = legacyTables.get(legacyTable);
-      if (!legacy) {
-        return { rows: [{ cnt: 0 } as unknown as Row], rowCount: 1 };
-      }
-      let cnt = 0;
-      const nowMs = Number(params[0] ?? 0);
-      for (const r of legacy.rows) {
-        if (whereClause === "retain_until_ms = 0 OR retain_until_ms > $1") {
-          const val = Number(r.retain_until_ms ?? 0);
-          if (val === 0 || val > nowMs) cnt += 1;
-        } else if (whereClause === "expires_at_ms IS NULL OR expires_at_ms > $1") {
-          const val = r.expires_at_ms;
-          if (val === null || val === undefined || Number(val) > nowMs) cnt += 1;
-        } else {
-          cnt += 1;
-        }
-      }
-      return { rows: [{ cnt } as unknown as Row], rowCount: 1 };
-    }
-
-    if (normalized.startsWith("CREATE TABLE IF NOT EXISTS fleet_create_intents_v3")) {
-      if (!v3TableCreated) {
-        v3TableCreated = true;
-        v3Columns = [...REQUIRED_POSTGRES_INTENTS_V3_COLUMNS];
+    if (normalized.startsWith("CREATE TABLE IF NOT EXISTS fleet_create_intents")) {
+      if (!tableCreated) {
+        tableCreated = true;
+        tableColumns = [...REQUIRED_POSTGRES_INTENT_COLUMNS];
       }
       return { rows: [], rowCount: 0 };
     }
@@ -299,11 +235,11 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
       return { rows: [{ ok: 1 } as unknown as Row], rowCount: 1 };
     }
 
-    if (normalized === "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents_v3") {
+    if (normalized === "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents") {
       return { rows: [{ cnt: rows.size } as unknown as Row], rowCount: 1 };
     }
 
-    if (normalized === "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents_v3 WHERE tenant_id = $1") {
+    if (normalized === "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents WHERE tenant_id = $1") {
       const tenantId = String(params[0]);
       let cnt = 0;
       for (const row of rows.values()) {
@@ -314,7 +250,7 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
 
     if (
       normalized ===
-      "SELECT * FROM fleet_create_intents_v3 WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3"
+      "SELECT * FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3"
     ) {
       const found = rows.get(pk(String(params[0]), String(params[1]), String(params[2])));
       return { rows: found ? [clone(found) as unknown as Row] : [], rowCount: found ? 1 : 0 };
@@ -323,7 +259,7 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
     // Durable fenced stale-intent claim with non-repeating claim_token and monotonic claim_generation
     if (
       normalized.startsWith(
-        "UPDATE fleet_create_intents_v3 SET claim_owner = $1, claim_token = $2, claim_generation = claim_generation + 1, claim_expires_at = $3 WHERE (tenant_id, credential_hash, idempotency_key) IN (",
+        "UPDATE fleet_create_intents SET claim_owner = $1, claim_token = $2, claim_generation = claim_generation + 1, claim_expires_at = $3 WHERE (tenant_id, credential_hash, idempotency_key) IN (",
       ) &&
       normalized.includes("FOR UPDATE SKIP LOCKED") &&
       normalized.endsWith("RETURNING *")
@@ -359,7 +295,7 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
     }
 
     if (
-      normalized.startsWith("INSERT INTO fleet_create_intents_v3") &&
+      normalized.startsWith("INSERT INTO fleet_create_intents") &&
       normalized.includes("ON CONFLICT (tenant_id, credential_hash, idempotency_key) DO NOTHING")
     ) {
       const tenantId = String(params[0]);
@@ -393,14 +329,13 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
         claim_token: null,
         claim_generation: 0,
         claim_expires_at: null,
-        schema_version: 3,
       };
       rows.set(key, row);
       return { rows: [clone(row) as unknown as Row], rowCount: 1 };
     }
 
     if (
-      normalized === "DELETE FROM fleet_create_intents_v3 WHERE retain_until_ms > 0 AND retain_until_ms <= $1"
+      normalized === "DELETE FROM fleet_create_intents WHERE retain_until_ms > 0 AND retain_until_ms <= $1"
     ) {
       const nowMs = Number(params[0]);
       let deleted = 0;
@@ -415,7 +350,7 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
 
     if (
       normalized ===
-      "DELETE FROM fleet_create_intents_v3 WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3 AND retain_until_ms <= $4"
+      "DELETE FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3 AND retain_until_ms <= $4"
     ) {
       const key = pk(String(params[0]), String(params[1]), String(params[2]));
       const nowMs = Number(params[3]);
@@ -429,7 +364,7 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
 
     // bindAttempt
     if (
-      normalized.startsWith("UPDATE fleet_create_intents_v3 SET attempt_seq = attempt_seq + 1") &&
+      normalized.startsWith("UPDATE fleet_create_intents SET attempt_seq = attempt_seq + 1") &&
       normalized.includes("AND attempt_id IS NULL AND attempt_seq = $10")
     ) {
       const key = pk(String(params[6]), String(params[7]), String(params[8]));
@@ -462,7 +397,7 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
 
     // advanceAttemptOnRefusal
     if (
-      normalized.startsWith("UPDATE fleet_create_intents_v3 SET attempt_seq = attempt_seq + 1") &&
+      normalized.startsWith("UPDATE fleet_create_intents SET attempt_seq = attempt_seq + 1") &&
       normalized.includes("AND attempt_id = $10 AND attempt_seq = $11")
     ) {
       const key = pk(String(params[6]), String(params[7]), String(params[8]));
@@ -494,7 +429,7 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
     }
 
     // markAccepted
-    if (normalized.startsWith("UPDATE fleet_create_intents_v3 SET state = 'accepted'")) {
+    if (normalized.startsWith("UPDATE fleet_create_intents SET state = 'accepted'")) {
       const key = pk(String(params[4]), String(params[5]), String(params[6]));
       const found = rows.get(key);
       if (found?.state !== "pending" || found.attempt_id !== String(params[7])) {
@@ -518,7 +453,7 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
     }
 
     // markTerminalRefusal
-    if (normalized.startsWith("UPDATE fleet_create_intents_v3 SET state = 'refused'")) {
+    if (normalized.startsWith("UPDATE fleet_create_intents SET state = 'refused'")) {
       const key = pk(String(params[4]), String(params[5]), String(params[6]));
       const found = rows.get(key);
       if (found?.state !== "pending") {
@@ -557,7 +492,7 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
     }
 
     // markTerminalLost
-    if (normalized.startsWith("UPDATE fleet_create_intents_v3 SET state = 'lost'")) {
+    if (normalized.startsWith("UPDATE fleet_create_intents SET state = 'lost'")) {
       const key = pk(String(params[2]), String(params[3]), String(params[4]));
       const found = rows.get(key);
       if (found?.state !== "pending" || found.attempt_id !== String(params[5])) {
@@ -584,8 +519,8 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
   const defaultTxState = {
     active: false,
     snapshot: null as Map<string, PgIntentRow> | null,
-    v3CreatedSnapshot: false,
-    v3ColumnsSnapshot: [] as string[],
+    tableCreatedSnapshot: false,
+    tableColumnsSnapshot: [] as string[],
   };
 
   return {
@@ -597,23 +532,12 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
     setQueryDelayMs(ms: number) {
       queryDelayMs = Math.max(0, ms);
     },
-    seedLegacyTable(tableName, legacyRows, columns) {
-      const inferredCols =
-        columns ??
-        (legacyRows.length > 0
-          ? [...new Set(legacyRows.flatMap((r) => Object.keys(r)))]
-          : ["retain_until_ms"]);
-      legacyTables.set(tableName, {
-        columns: inferredCols,
-        rows: legacyRows.map((r) => JSON.parse(JSON.stringify(r)) as Record<string, unknown>),
-      });
+    seedExistingTable(columns) {
+      tableCreated = true;
+      tableColumns = columns ? [...columns] : [...REQUIRED_POSTGRES_INTENT_COLUMNS];
     },
-    seedExistingV3Table(columns) {
-      v3TableCreated = true;
-      v3Columns = columns ? [...columns] : [...REQUIRED_POSTGRES_INTENTS_V3_COLUMNS];
-    },
-    isV3TableCreated() {
-      return v3TableCreated;
+    isTableCreated() {
+      return tableCreated;
     },
     isClosed() {
       return closed;
@@ -626,8 +550,8 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
       const txState = {
         active: false,
         snapshot: null as Map<string, PgIntentRow> | null,
-        v3CreatedSnapshot: false,
-        v3ColumnsSnapshot: [] as string[],
+        tableCreatedSnapshot: false,
+        tableColumnsSnapshot: [] as string[],
       };
       return {
         query<Row extends Record<string, unknown> = Record<string, unknown>>(

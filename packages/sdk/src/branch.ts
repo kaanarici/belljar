@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { type ForkMode, type ForkSessionOptions, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
+import { type ForkSessionOptions, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
 import { type BrowserSession, MAX_FORK_COUNT } from "./session.ts";
 
 /** `blockedReason` on receipts for writes a speculative branch's read-only egress refused. */
@@ -9,7 +9,6 @@ export interface BranchContext {
   readonly index: number;
   /** Aborted on timeout, on the caller's `signal`, or when the branch loses a race. */
   readonly signal: AbortSignal;
-  readonly forkMode: ForkMode;
 }
 
 export type BranchFn<T> = (session: BrowserSession, ctx: BranchContext) => Promise<T>;
@@ -30,7 +29,6 @@ export interface BranchOptions {
 interface OutcomeBase {
   readonly index: number;
   readonly durationMs: number;
-  readonly forkMode: ForkMode;
   /** Requests the read-only guard blocked in this branch. */
   readonly blockedMutations: number;
 }
@@ -50,7 +48,6 @@ export interface RaceResult<T> {
   readonly winnerIndex: number;
   readonly value: T;
   readonly branchCount: number;
-  readonly forkMode: ForkMode;
   /** Winning branch's run time. */
   readonly durationMs: number;
   /** Requests the read-only guard blocked in the winning branch. */
@@ -64,7 +61,6 @@ export interface KeptRaceResult<T> extends RaceResult<T> {
 interface Lane<T> {
   readonly index: number;
   readonly session: BrowserSession;
-  readonly forkMode: ForkMode;
   readonly controller: AbortController;
   readonly fn: BranchFn<T>;
 }
@@ -113,9 +109,7 @@ async function forkLanes<T>(
     for (const [index, fn] of branches.entries()) {
       const session = clones[index];
       if (!session) throw new Error(`fork returned ${clones.length} of ${count} sessions`);
-      const forkMode = session.forkMetadata?.forkMode;
-      if (!forkMode) throw new Error(`fork clone ${index} has no fork metadata`);
-      lanes.push({ index, session, forkMode, controller: new AbortController(), fn });
+      lanes.push({ index, session, controller: new AbortController(), fn });
     }
     // An abort that landed while forking would otherwise never reach the lanes.
     options.signal?.throwIfAborted();
@@ -147,12 +141,11 @@ async function forkLanes<T>(
 
 /** Runs one lane to an outcome; never rejects, and settles as soon as the lane's signal aborts. */
 async function runLane<T>(lane: Lane<T>): Promise<BranchOutcome<T>> {
-  const { index, forkMode, session, controller } = lane;
+  const { index, session, controller } = lane;
   const { signal } = controller;
   const startedAt = performance.now();
   const base = () => ({
     index,
-    forkMode,
     durationMs: performance.now() - startedAt,
     blockedMutations: blockedMutations(session),
   });
@@ -161,7 +154,7 @@ async function runLane<T>(lane: Lane<T>): Promise<BranchOutcome<T>> {
     const aborted = new Promise<never>((_, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
-    const value = await Promise.race([lane.fn(session, { index, signal, forkMode }), aborted]);
+    const value = await Promise.race([lane.fn(session, { index, signal }), aborted]);
     return { status: "fulfilled", value, ...base() };
   } catch (reason) {
     return { status: "rejected", reason, ...base() };
@@ -264,7 +257,6 @@ export async function raceSession<T>(
     winnerIndex: winner.lane.index,
     value: winner.value,
     branchCount: lanes.length,
-    forkMode: winner.lane.forkMode,
     durationMs: winner.durationMs,
     blockedMutations: winner.blockedMutations,
   };

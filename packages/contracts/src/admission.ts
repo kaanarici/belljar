@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-/** `clone`: a live CoW fork of an active lease, sharing most of its source's guest memory pages. */
-export type AdmissionSlotKind = "active" | "clone" | "warm" | "in_flight_refill";
+export type AdmissionSlotKind = "active" | "warm" | "in_flight_refill";
 
 export type AdmissionRejectionReason =
   | "host_memory_ceiling"
@@ -29,13 +28,6 @@ export interface HostAdmissionOptions {
   perLeaseActiveCores?: number;
   /** Physical core equivalent charged to each warm / in-flight refill slot (default: 0.01). */
   perLeaseWarmCores?: number;
-  /**
-   * Memory budget charged to each live CoW clone in MiB (default: 192). Clones share their source's pages
-   * copy-on-write: 40 Chrome 159 clones measured 47.5 MiB PSS each on real `/dev/kvm`, so 192 is a 4x margin.
-   */
-  perLeaseCloneMemoryMiB?: number;
-  /** Physical core equivalent charged to each live CoW clone (default: 0.10). */
-  perLeaseCloneCores?: number;
   /** Optional explicit hard cap on active slots (e.g. provider maxConcurrent). */
   maxActiveSlots?: number;
 }
@@ -68,15 +60,10 @@ export interface HostAdmissionSnapshot {
     perLeaseWarmMemoryMiB: number;
     perLeaseActiveCores: number;
     perLeaseWarmCores: number;
-    perLeaseCloneMemoryMiB: number;
-    perLeaseCloneCores: number;
     maxActiveSlots?: number;
   };
   slots: {
-    /** Live leases, clones included. */
     active: number;
-    /** Live CoW clones (a subset of `active`) charged at clone weight. */
-    clones: number;
     warm: number;
     inFlight: number;
     total: number;
@@ -119,13 +106,10 @@ export class HostAdmissionController {
   readonly perLeaseWarmMemoryMiB: number;
   readonly perLeaseActiveCores: number;
   readonly perLeaseWarmCores: number;
-  readonly perLeaseCloneMemoryMiB: number;
-  readonly perLeaseCloneCores: number;
   readonly maxActiveSlots?: number;
 
   private readonly slots = new Map<string, AdmissionSlotKind>();
   private activeCount = 0;
-  private cloneCount = 0;
   private warmCount = 0;
   private inFlightCount = 0;
   private readonly rejections: HostAdmissionRejectionCounters = {
@@ -148,8 +132,6 @@ export class HostAdmissionController {
     this.perLeaseWarmMemoryMiB = nonNegativeNumber(options.perLeaseWarmMemoryMiB, 461);
     this.perLeaseActiveCores = positiveNumber(options.perLeaseActiveCores, 0.45);
     this.perLeaseWarmCores = nonNegativeNumber(options.perLeaseWarmCores, 0.01);
-    this.perLeaseCloneMemoryMiB = positiveNumber(options.perLeaseCloneMemoryMiB, 192);
-    this.perLeaseCloneCores = positiveNumber(options.perLeaseCloneCores, 0.1);
     if (options.maxActiveSlots !== undefined && Number.isFinite(options.maxActiveSlots)) {
       this.maxActiveSlots = Math.max(1, Math.floor(options.maxActiveSlots));
     }
@@ -158,7 +140,6 @@ export class HostAdmissionController {
   private get usedMemoryMiB(): number {
     return (
       this.activeCount * this.perLeaseActiveMemoryMiB +
-      this.cloneCount * this.perLeaseCloneMemoryMiB +
       (this.warmCount + this.inFlightCount) * this.perLeaseWarmMemoryMiB
     );
   }
@@ -166,7 +147,6 @@ export class HostAdmissionController {
   private get usedCores(): number {
     return (
       this.activeCount * this.perLeaseActiveCores +
-      this.cloneCount * this.perLeaseCloneCores +
       (this.warmCount + this.inFlightCount) * this.perLeaseWarmCores
     );
   }
@@ -178,14 +158,12 @@ export class HostAdmissionController {
 
   private incrementKind(kind: AdmissionSlotKind): void {
     if (kind === "active") this.activeCount += 1;
-    else if (kind === "clone") this.cloneCount += 1;
     else if (kind === "warm") this.warmCount += 1;
     else this.inFlightCount += 1;
   }
 
   private decrementKind(kind: AdmissionSlotKind): void {
     if (kind === "active") this.activeCount = Math.max(0, this.activeCount - 1);
-    else if (kind === "clone") this.cloneCount = Math.max(0, this.cloneCount - 1);
     else if (kind === "warm") this.warmCount = Math.max(0, this.warmCount - 1);
     else this.inFlightCount = Math.max(0, this.inFlightCount - 1);
   }
@@ -194,40 +172,23 @@ export class HostAdmissionController {
    * Admit a cold/fresh active lease slot against combined active + warm + in-flight host usage.
    */
   tryAdmitActive(slotId?: string): AdmissionDecision {
-    return this.admitLive("active", this.perLeaseActiveMemoryMiB, this.perLeaseActiveCores, slotId);
-  }
-
-  /**
-   * Admit a live CoW clone (`forkLease`) at clone weight. Clones count toward `maxActiveSlots` like active
-   * leases and are released with `releaseSlot`.
-   */
-  tryAdmitClone(slotId?: string): AdmissionDecision {
-    return this.admitLive("clone", this.perLeaseCloneMemoryMiB, this.perLeaseCloneCores, slotId);
-  }
-
-  private admitLive(
-    kind: "active" | "clone",
-    memoryMiB: number,
-    cores: number,
-    slotId: string | undefined,
-  ): AdmissionDecision {
-    if (this.maxActiveSlots !== undefined && this.activeCount + this.cloneCount >= this.maxActiveSlots) {
+    if (this.maxActiveSlots !== undefined && this.activeCount >= this.maxActiveSlots) {
       return this.reject("max_active_slots_reached");
     }
-    if (this.usedMemoryMiB + memoryMiB > this.usableMemoryMiB + FLOAT_EPSILON) {
+    if (this.usedMemoryMiB + this.perLeaseActiveMemoryMiB > this.usableMemoryMiB + FLOAT_EPSILON) {
       return this.reject("host_memory_ceiling");
     }
-    if (this.usedCores + cores > this.usableCores + FLOAT_EPSILON) {
+    if (this.usedCores + this.perLeaseActiveCores > this.usableCores + FLOAT_EPSILON) {
       return this.reject("host_cpu_ceiling");
     }
 
-    const id = slotId ?? `${kind}-${randomUUID()}`;
+    const id = slotId ?? `active-${randomUUID()}`;
     if (this.slots.has(id)) {
       throw new Error(`Admission slot already tracked: ${id}`);
     }
-    this.slots.set(id, kind);
-    this.incrementKind(kind);
-    return { admitted: true, slotId: id, kind };
+    this.slots.set(id, "active");
+    this.incrementKind("active");
+    return { admitted: true, slotId: id, kind: "active" };
   }
 
   /**
@@ -275,7 +236,7 @@ export class HostAdmissionController {
     if (existing !== "warm" && existing !== "in_flight_refill") {
       return this.reject("warm_slot_not_found");
     }
-    if (this.maxActiveSlots !== undefined && this.activeCount + this.cloneCount >= this.maxActiveSlots) {
+    if (this.maxActiveSlots !== undefined && this.activeCount >= this.maxActiveSlots) {
       return this.reject("max_active_slots_reached");
     }
 
@@ -362,16 +323,13 @@ export class HostAdmissionController {
         perLeaseWarmMemoryMiB: this.perLeaseWarmMemoryMiB,
         perLeaseActiveCores: this.perLeaseActiveCores,
         perLeaseWarmCores: this.perLeaseWarmCores,
-        perLeaseCloneMemoryMiB: this.perLeaseCloneMemoryMiB,
-        perLeaseCloneCores: this.perLeaseCloneCores,
         ...(this.maxActiveSlots !== undefined ? { maxActiveSlots: this.maxActiveSlots } : {}),
       },
       slots: {
-        active: this.activeCount + this.cloneCount,
-        clones: this.cloneCount,
+        active: this.activeCount,
         warm: this.warmCount,
         inFlight: this.inFlightCount,
-        total: this.activeCount + this.cloneCount + this.warmCount + this.inFlightCount,
+        total: this.activeCount + this.warmCount + this.inFlightCount,
       },
       usage: {
         memoryMiB,

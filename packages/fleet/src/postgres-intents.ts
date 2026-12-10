@@ -52,27 +52,7 @@ export interface PostgresQueryClient {
   end?(): Promise<void> | void;
 }
 
-export interface PostgresCreateIntentStoreOptions extends CreateIntentStoreOptions {
-  /**
-   * Explicit operator opt-in allowing `ensureSchema()` to start on `fleet_create_intents_v3`
-   * even when legacy `fleet_create_intents` or `fleet_create_intents_v2` tables still contain
-   * unexpired rows. Default `false` (fail closed with `PostgresLegacySchemaError` on every boot).
-   */
-  allowFreshTableWithLegacyData?: boolean;
-}
-
-export class PostgresLegacySchemaError extends Error {
-  readonly code = "POSTGRES_LEGACY_SCHEMA_MIGRATION_REQUIRED";
-  readonly legacyTable: string;
-  readonly activeRowCount: number;
-
-  constructor(message: string, details: { legacyTable: string; activeRowCount: number }) {
-    super(message);
-    this.name = "PostgresLegacySchemaError";
-    this.legacyTable = details.legacyTable;
-    this.activeRowCount = details.activeRowCount;
-  }
-}
+export type PostgresCreateIntentStoreOptions = CreateIntentStoreOptions;
 
 export class PostgresSchemaMismatchError extends Error {
   readonly code = "POSTGRES_SCHEMA_MISMATCH";
@@ -87,14 +67,12 @@ export class PostgresSchemaMismatchError extends Error {
   }
 }
 
-/** Stable transaction-scoped advisory lock key (`"belljar"` = 0x7065656c) serializing quota check + insert and schema cutover guard. */
+/** Stable transaction-scoped advisory lock key (`"belljar"` = 0x7065656c) serializing quota check + insert and schema setup. */
 export const POSTGRES_QUOTA_ADVISORY_LOCK_KEY = 1_885_693_292;
 
-export const POSTGRES_CREATE_INTENTS_TABLE = "fleet_create_intents_v3";
+export const POSTGRES_CREATE_INTENTS_TABLE = "fleet_create_intents";
 
-export const LEGACY_POSTGRES_INTENT_TABLES = ["fleet_create_intents", "fleet_create_intents_v2"] as const;
-
-export const REQUIRED_POSTGRES_INTENTS_V3_COLUMNS = [
+export const REQUIRED_POSTGRES_INTENT_COLUMNS = [
   "tenant_id",
   "credential_hash",
   "idempotency_key",
@@ -117,11 +95,10 @@ export const REQUIRED_POSTGRES_INTENTS_V3_COLUMNS = [
   "claim_token",
   "claim_generation",
   "claim_expires_at",
-  "schema_version",
 ] as const;
 
 export const POSTGRES_CREATE_INTENTS_TABLE_SQL = `
-CREATE TABLE IF NOT EXISTS fleet_create_intents_v3 (
+CREATE TABLE IF NOT EXISTS fleet_create_intents (
   tenant_id TEXT NOT NULL,
   credential_hash TEXT NOT NULL,
   idempotency_key TEXT NOT NULL,
@@ -144,16 +121,15 @@ CREATE TABLE IF NOT EXISTS fleet_create_intents_v3 (
   claim_token TEXT,
   claim_generation INTEGER NOT NULL DEFAULT 0,
   claim_expires_at BIGINT,
-  schema_version INTEGER NOT NULL DEFAULT 3,
   PRIMARY KEY (tenant_id, credential_hash, idempotency_key)
 );
 `.trim();
 
 export const POSTGRES_CREATE_INTENTS_INDEXES_SQL = `
-CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_v3_updated ON fleet_create_intents_v3 (updated_at_ms);
-CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_v3_tenant ON fleet_create_intents_v3 (tenant_id, updated_at_ms);
-CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_v3_retain ON fleet_create_intents_v3 (retain_until_ms);
-CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_v3_pending_stale ON fleet_create_intents_v3 (state, updated_at_ms, claim_expires_at) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_updated ON fleet_create_intents (updated_at_ms);
+CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_tenant ON fleet_create_intents (tenant_id, updated_at_ms);
+CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_retain ON fleet_create_intents (retain_until_ms);
+CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_pending_stale ON fleet_create_intents (state, updated_at_ms, claim_expires_at) WHERE state = 'pending';
 `.trim();
 
 /**
@@ -208,7 +184,6 @@ function validateAndAppendClaimPredicate(
 export class PostgresCreateIntentStore implements CreateIntentStore {
   private readonly client: PostgresQueryClient;
   private readonly limits: IntentStoreLimits;
-  private readonly allowFreshTableWithLegacyData: boolean;
   private closed = false;
 
   constructor(client: PostgresQueryClient, options: PostgresCreateIntentStoreOptions = {}) {
@@ -219,65 +194,11 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     }
     this.client = client;
     this.limits = normalizeIntentStoreOptions(options);
-    this.allowFreshTableWithLegacyData = Boolean(options.allowFreshTableWithLegacyData);
   }
 
-  private async tableExists(tx: Pick<PostgresQueryClient, "query">, tableName: string): Promise<boolean> {
-    const res = await tx.query<{ table_name: string | null }>("SELECT to_regclass($1) AS table_name", [
-      tableName,
-    ]);
-    const value = res.rows[0]?.table_name;
-    return typeof value === "string" && value.length > 0;
-  }
-
-  private async countLegacyActiveRows(
-    tx: Pick<PostgresQueryClient, "query">,
-    legacyTable: (typeof LEGACY_POSTGRES_INTENT_TABLES)[number],
-    nowMs: number,
-  ): Promise<number> {
-    const colsRes = await tx.query<{ column_name: string }>(
-      "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name IN ('retain_until_ms', 'expires_at_ms')",
-      [legacyTable],
-    );
-    const colNames = new Set(colsRes.rows.map((r) => String(r.column_name)));
-    if (colNames.has("retain_until_ms")) {
-      const res = await tx.query<{ cnt: string | number }>(
-        `SELECT COUNT(*)::bigint AS cnt FROM ${legacyTable} WHERE retain_until_ms = 0 OR retain_until_ms > $1`,
-        [nowMs],
-      );
-      return Number(res.rows[0]?.cnt ?? 0);
-    }
-    if (colNames.has("expires_at_ms")) {
-      const res = await tx.query<{ cnt: string | number }>(
-        `SELECT COUNT(*)::bigint AS cnt FROM ${legacyTable} WHERE expires_at_ms IS NULL OR expires_at_ms > $1`,
-        [nowMs],
-      );
-      return Number(res.rows[0]?.cnt ?? 0);
-    }
-    const res = await tx.query<{ cnt: string | number }>(
-      `SELECT COUNT(*)::bigint AS cnt FROM ${legacyTable}`,
-    );
-    return Number(res.rows[0]?.cnt ?? 0);
-  }
-
-  async ensureSchema(nowMs = Date.now()): Promise<void> {
+  async ensureSchema(): Promise<void> {
     await this.withTransaction(async (tx) => {
       await tx.query("SELECT pg_advisory_xact_lock($1)", [POSTGRES_QUOTA_ADVISORY_LOCK_KEY]);
-
-      if (!this.allowFreshTableWithLegacyData) {
-        for (const legacyTable of LEGACY_POSTGRES_INTENT_TABLES) {
-          if (!(await this.tableExists(tx, legacyTable))) continue;
-          const activeRowCount = await this.countLegacyActiveRows(tx, legacyTable, nowMs);
-          if (activeRowCount > 0) {
-            throw new PostgresLegacySchemaError(
-              `Refusing to start on ${POSTGRES_CREATE_INTENTS_TABLE}: legacy table "${legacyTable}" still contains ${activeRowCount} unexpired/active intent row(s). ` +
-                "Starting against v3 while active legacy intent rows exist risks split-ledger duplicate leases during upgrade. " +
-                "Follow the cutover/migration procedure in docs/DEPLOYMENT.md (drain old routers and wait out or migrate active rows, or set allowFreshTableWithLegacyData: true / --allow-fresh-table-with-legacy-data / BELLJAR_FLEET_ALLOW_FRESH_TABLE_WITH_LEGACY_DATA=1 only after verifying zero in-flight creates).",
-              { legacyTable, activeRowCount },
-            );
-          }
-        }
-      }
 
       await tx.query(POSTGRES_CREATE_INTENTS_TABLE_SQL);
 
@@ -286,11 +207,11 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
         [POSTGRES_CREATE_INTENTS_TABLE],
       );
       const existingCols = new Set(colsRes.rows.map((r) => String(r.column_name).toLowerCase()));
-      const missingColumns = REQUIRED_POSTGRES_INTENTS_V3_COLUMNS.filter((col) => !existingCols.has(col));
+      const missingColumns = REQUIRED_POSTGRES_INTENT_COLUMNS.filter((col) => !existingCols.has(col));
       if (missingColumns.length > 0) {
         throw new PostgresSchemaMismatchError(
           `Existing "${POSTGRES_CREATE_INTENTS_TABLE}" table has an incompatible column layout; missing required column(s): ${missingColumns.join(", ")}. ` +
-            "Drain active routers and migrate or recreate the v3 table before starting (see docs/DEPLOYMENT.md).",
+            "Drain active routers and migrate or recreate the table before starting (see docs/DEPLOYMENT.md).",
           {
             tableName: POSTGRES_CREATE_INTENTS_TABLE,
             missingColumns,
@@ -314,14 +235,14 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
 
   async count(): Promise<number> {
     const res = await this.client.query<{ cnt: string | number }>(
-      "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents_v3",
+      "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents",
     );
     return Number(res.rows[0]?.cnt ?? 0);
   }
 
   async compact(nowMs = Date.now()): Promise<number> {
     const res = await this.client.query(
-      "DELETE FROM fleet_create_intents_v3 WHERE retain_until_ms > 0 AND retain_until_ms <= $1",
+      "DELETE FROM fleet_create_intents WHERE retain_until_ms > 0 AND retain_until_ms <= $1",
       [nowMs],
     );
     return Number(res.rowCount ?? res.rows.length ?? 0);
@@ -349,13 +270,13 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
   private async isOverQuota(tx: Pick<PostgresQueryClient, "query">, tenantId: string): Promise<boolean> {
     if (this.limits.maxEntries > 0) {
       const totalRes = await tx.query<{ cnt: string | number }>(
-        "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents_v3",
+        "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents",
       );
       if (Number(totalRes.rows[0]?.cnt ?? 0) >= this.limits.maxEntries) return true;
     }
     if (this.limits.maxEntriesPerTenant > 0) {
       const tenantRes = await tx.query<{ cnt: string | number }>(
-        "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents_v3 WHERE tenant_id = $1",
+        "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents WHERE tenant_id = $1",
         [tenantId],
       );
       if (Number(tenantRes.rows[0]?.cnt ?? 0) >= this.limits.maxEntriesPerTenant) return true;
@@ -378,14 +299,14 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
 
       for (let attempt = 0; attempt < 2; attempt++) {
         const existingRes = await tx.query(
-          "SELECT * FROM fleet_create_intents_v3 WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3",
+          "SELECT * FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3",
           [params.principalId, params.credentialId, params.idempotencyKey],
         );
         if (existingRes.rows[0]) {
           const mapped = this.mapRow(existingRes.rows[0]);
           if (effectiveRetainUntilMs(mapped, this.limits) <= now) {
             await tx.query(
-              "DELETE FROM fleet_create_intents_v3 WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3 AND retain_until_ms <= $4",
+              "DELETE FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3 AND retain_until_ms <= $4",
               [params.principalId, params.credentialId, params.idempotencyKey, now],
             );
           } else {
@@ -398,7 +319,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
 
         if (await this.isOverQuota(tx, params.principalId)) {
           await tx.query(
-            "DELETE FROM fleet_create_intents_v3 WHERE retain_until_ms > 0 AND retain_until_ms <= $1",
+            "DELETE FROM fleet_create_intents WHERE retain_until_ms > 0 AND retain_until_ms <= $1",
             [now],
           );
           if (await this.isOverQuota(tx, params.principalId)) {
@@ -408,10 +329,10 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
 
         const incarnationId = randomUUID();
         const inserted = await tx.query(
-          `INSERT INTO fleet_create_intents_v3 (
+          `INSERT INTO fleet_create_intents (
              tenant_id, credential_hash, idempotency_key, incarnation_id, body_hash, state, attempt_seq,
-             tried_nodes_json, created_at_ms, updated_at_ms, retain_until_ms, schema_version
-           ) VALUES ($1, $2, $3, $4, $5, 'pending', 0, '[]'::jsonb, $6, $7, $8, 3)
+             tried_nodes_json, created_at_ms, updated_at_ms, retain_until_ms
+           ) VALUES ($1, $2, $3, $4, $5, 'pending', 0, '[]'::jsonb, $6, $7, $8)
            ON CONFLICT (tenant_id, credential_hash, idempotency_key) DO NOTHING
            RETURNING *`,
           [
@@ -431,7 +352,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
         }
 
         const winnerRes = await tx.query(
-          "SELECT * FROM fleet_create_intents_v3 WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3",
+          "SELECT * FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3",
           [params.principalId, params.credentialId, params.idempotencyKey],
         );
         if (winnerRes.rows[0]) {
@@ -489,7 +410,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     if (!fence.ok) return null;
 
     const res = await this.client.query(
-      `UPDATE fleet_create_intents_v3
+      `UPDATE fleet_create_intents
        SET attempt_seq = attempt_seq + 1,
            attempt_node_id = $1,
            attempt_boot_id = $2,
@@ -552,7 +473,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     if (!fence.ok) return null;
 
     const res = await this.client.query(
-      `UPDATE fleet_create_intents_v3
+      `UPDATE fleet_create_intents
        SET attempt_seq = attempt_seq + 1,
            attempt_node_id = $1,
            attempt_boot_id = $2,
@@ -603,7 +524,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     if (!fence.ok) return false;
 
     const res = await this.client.query(
-      `UPDATE fleet_create_intents_v3
+      `UPDATE fleet_create_intents
        SET state = 'accepted',
            accepted_status = $1,
            accepted_meta_json = $2::jsonb,
@@ -645,7 +566,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
         if (!fence.ok) return false;
 
         const res = await this.client.query(
-          `UPDATE fleet_create_intents_v3
+          `UPDATE fleet_create_intents
            SET state = 'refused',
                refusal_reason = $1,
                retry_after_ms = $2,
@@ -677,7 +598,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
       if (!fence.ok) return false;
 
       const res = await this.client.query(
-        `UPDATE fleet_create_intents_v3
+        `UPDATE fleet_create_intents
          SET state = 'refused',
              refusal_reason = $1,
              retry_after_ms = $2,
@@ -712,7 +633,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     if (!fence.ok) return false;
 
     const res = await this.client.query(
-      `UPDATE fleet_create_intents_v3
+      `UPDATE fleet_create_intents
        SET state = 'refused',
            refusal_reason = $1,
            retry_after_ms = $2,
@@ -756,7 +677,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     if (!fence.ok) return false;
 
     const res = await this.client.query(
-      `UPDATE fleet_create_intents_v3
+      `UPDATE fleet_create_intents
        SET state = 'lost',
            updated_at_ms = $1,
            retain_until_ms = $2${fence.setClaimClause}
@@ -793,14 +714,14 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     const claimExpiresAt = nowMs + ttlMs;
     const limit = Math.max(1, Math.min(500, Math.floor(params.limit ?? 50)));
     const res = await this.client.query(
-      `UPDATE fleet_create_intents_v3
+      `UPDATE fleet_create_intents
        SET claim_owner = $1,
            claim_token = $2,
            claim_generation = claim_generation + 1,
            claim_expires_at = $3
        WHERE (tenant_id, credential_hash, idempotency_key) IN (
          SELECT tenant_id, credential_hash, idempotency_key
-         FROM fleet_create_intents_v3
+         FROM fleet_create_intents
          WHERE state = 'pending'
            AND updated_at_ms <= $4
            AND (claim_expires_at IS NULL OR claim_expires_at <= $5)
@@ -826,7 +747,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     idempotencyKey: string,
   ): Promise<CreateIntentRecord | null> {
     const res = await this.client.query(
-      `SELECT * FROM fleet_create_intents_v3 WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3`,
+      `SELECT * FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3`,
       [principalId, credentialId, idempotencyKey],
     );
     return res.rows[0] ? this.mapRow(res.rows[0]) : null;

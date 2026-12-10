@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   type BrowserControl,
   type ControlCapability,
   type EgressPolicy,
-  type ForkMode,
   type ForkSessionOptions,
-  type HibernatedSessionHandle,
-  type HibernateSessionOptions,
   type HostAdmissionSnapshot,
   type LeaseProvider,
-  type MemoryForkProvider,
   narrowEgressPolicy,
+  type PortableSessionState,
   type ReadyResult,
   type RenderProfile,
-  type ResumeSessionOptions,
   type SecretHandle,
   type SecretScopeOptions,
   SecretVaultError,
@@ -31,14 +27,6 @@ import {
 } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
 import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
-import {
-  assertHibernationKey,
-  HibernationHandleError,
-  type HibernationPayload,
-  openHibernationHandle,
-  resolveHibernationTtl,
-  sealHibernationHandle,
-} from "./hibernate.ts";
 import {
   RemoteBrowserControl,
   RemoteLeaseProvider,
@@ -88,10 +76,8 @@ export interface OpenSessionOptions {
 }
 
 export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
-  /** Custom lease provider; may also implement `MemoryForkProvider` for VM-level fork/hibernate. */
-  provider?: LeaseProvider & Partial<MemoryForkProvider>;
-  /** 32-byte key sealing hibernation handles; share it to resume `kind: "state"` handles across processes (`kind: "memory"` handles resume only in the process that made them). Defaults to a random per-browser key. */
-  hibernationKey?: Uint8Array;
+  /** Custom lease provider. */
+  provider?: LeaseProvider;
   /** Remote daemon or FleetRouter origin (HTTPS, or literal loopback HTTP). Mutually exclusive with `provider` and local engine knobs. */
   endpoint?: string;
   /** API key for remote daemon or FleetRouter authentication. */
@@ -132,7 +118,7 @@ function mergeEgressPolicy(allow?: readonly string[], base?: EgressPolicy): Egre
 }
 
 interface CapturedState {
-  state: HibernationPayload["state"];
+  state: PortableSessionState;
   tabUrls: string[];
 }
 
@@ -148,7 +134,7 @@ const browserClosed = (): SessionClosedError =>
   new SessionClosedError("pool_shutdown", "BelljarBrowser instance is closed");
 
 export class BelljarBrowser {
-  readonly provider: LeaseProvider & Partial<MemoryForkProvider>;
+  readonly provider: LeaseProvider;
   private readonly localProvider: LocalLeaseProvider | null;
   private readonly ownsProvider: boolean;
   private readonly defaultRenderProfile: RenderProfile;
@@ -156,15 +142,11 @@ export class BelljarBrowser {
   private closed = false;
   #closePromise: Promise<void> | null = null;
   #denyAllWarned = false;
-  readonly #hibernationKey: Uint8Array;
   readonly #secretVault: SecretVault;
   /** False when nothing on the egress path scans with `#secretVault`, so secrets must be refused. */
   readonly #secretTripwireWired: boolean;
 
   constructor(options: CreateBrowserOptions = {}) {
-    this.#hibernationKey = options.hibernationKey
-      ? Uint8Array.from(assertHibernationKey(options.hibernationKey))
-      : new Uint8Array(randomBytes(32));
     this.#secretVault = options.secretVault ?? new SecretVault();
     this.#secretTripwireWired =
       options.endpoint === undefined || options.endpoint.trim().length === 0
@@ -338,36 +320,6 @@ export class BelljarBrowser {
     );
   }
 
-  /**
-   * Restores a hibernated session. The handle is authenticated, principal-checked, and expiry-checked
-   * before any browser is launched (`HibernationHandleError` otherwise).
-   */
-  async resume(handle: HibernatedSessionHandle, options: ResumeSessionOptions = {}): Promise<BrowserSession> {
-    if (this.closed) throw browserClosed();
-    const payload = openHibernationHandle(handle, {
-      secretKey: options.secretKey ?? this.#hibernationKey,
-      ...(options.principalId !== undefined ? { principalId: options.principalId } : {}),
-    });
-    const spec = this.#spec({
-      principalId: handle.principalId,
-      egressPolicy: narrowEgressPolicy(payload.egressPolicy, options.egressPolicy),
-      ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
-    });
-    const origin: SessionOrigin = { capability: "full" };
-    if (payload.memorySnapshotRef) {
-      if (!this.provider.resumeMemoryLease) {
-        throw new HibernationHandleError(
-          "invalid_handle",
-          "memory hibernation handle requires a provider with resumeMemoryLease",
-        );
-      }
-      const ready = await this.provider.resumeMemoryLease(payload.memorySnapshotRef, spec, randomUUID());
-      return this.#adopt(ready, spec, origin);
-    }
-    const session = await this.#launch(spec, randomUUID(), origin);
-    return this.#hydrate(session, payload);
-  }
-
   #spec(fields: {
     principalId?: string;
     egressPolicy: EgressPolicy;
@@ -452,7 +404,6 @@ export class BelljarBrowser {
           ...(origin.forkMetadata ? { forkMetadata: origin.forkMetadata } : {}),
           egressPolicy: spec.egressPolicy,
           fork: (parent, count, options) => this.#fork(parent, spec, origin, count, options),
-          hibernate: (parent, options) => this.#hibernate(parent, spec, options),
         },
         onClosed: () => {
           this.openSessions.delete(session);
@@ -485,74 +436,17 @@ export class BelljarBrowser {
       ...(parentSpec.upstreamProxy ? { upstreamProxy: parentSpec.upstreamProxy } : {}),
       ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
     });
-    const forkedAtMs = Date.now();
-    const originFor = (forkMode: ForkMode): SessionOrigin => ({
+    const origin: SessionOrigin = {
       capability,
       ...(uploadRoots ? { uploadRoots } : {}),
-      forkMetadata: { forkMode, parentLeaseId: parent.lease.leaseId, forkedAtMs },
-    });
-
-    if (this.provider.forkMemoryLease) {
-      const readies = await this.provider.forkMemoryLease(parent.lease, count, spec);
-      return this.#allOrNothing(readies.map((ready) => this.#adopt(ready, spec, originFor("memory"))));
-    }
-
+      forkMetadata: { parentLeaseId: parent.lease.leaseId, forkedAtMs: Date.now() },
+    };
     const captured = await this.#capture(parent);
     return this.#allOrNothing(
       Array.from({ length: count }, async () =>
-        this.#hydrate(await this.#launch(spec, randomUUID(), originFor("state")), captured),
+        this.#hydrate(await this.#launch(spec, randomUUID(), origin), captured),
       ),
     );
-  }
-
-  async #hibernate(
-    session: BrowserSession,
-    spec: SessionSpec,
-    options: HibernateSessionOptions,
-  ): Promise<HibernatedSessionHandle> {
-    const secretKey = assertHibernationKey(options.secretKey ?? this.#hibernationKey);
-    const ttlMs = resolveHibernationTtl(options.ttlMs);
-    let captured: CapturedState;
-    let memorySnapshotRef: string | undefined;
-    if (this.provider.hibernateMemoryLease) {
-      const currentUrl = await session
-        .tabs()
-        .then((tabs) => tabs.find((t) => t.active)?.url ?? "about:blank")
-        .catch(() => "about:blank");
-      let origin = "";
-      try {
-        origin = new URL(currentUrl).origin;
-      } catch {
-        origin = "";
-      }
-      captured = {
-        state: {
-          exportedAtMs: Date.now(),
-          url: currentUrl,
-          origin,
-          cookies: [],
-          localStorage: {},
-          sessionStorage: {},
-        },
-        tabUrls: [],
-      };
-      memorySnapshotRef = await this.provider.hibernateMemoryLease(session.lease, ttlMs);
-    } else {
-      captured = await this.#capture(session);
-    }
-    const handle = sealHibernationHandle({
-      kind: memorySnapshotRef ? "memory" : "state",
-      principalId: spec.principalId,
-      payload: {
-        ...captured,
-        egressPolicy: spec.egressPolicy,
-        ...(memorySnapshotRef ? { memorySnapshotRef } : {}),
-      },
-      secretKey,
-      ttlMs,
-    });
-    await session.close("completed");
-    return handle;
   }
 
   async #capture(session: BrowserSession): Promise<CapturedState> {

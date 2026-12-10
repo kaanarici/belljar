@@ -35,7 +35,7 @@ export class SqliteSingleWriterLockError extends Error {
   }
 }
 
-export const DEFAULT_INTENTS_DB_FILENAME = "intents-v2.sqlite";
+export const DEFAULT_INTENTS_DB_FILENAME = "intents.sqlite";
 
 function isFileBackedPath(dbPath: string): boolean {
   return Boolean(dbPath && dbPath !== ":memory:" && !dbPath.startsWith("file::memory:"));
@@ -119,7 +119,7 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
           principal_id TEXT NOT NULL,
           credential_id TEXT NOT NULL,
           idempotency_key TEXT NOT NULL,
-          incarnation_id TEXT NOT NULL DEFAULT '',
+          incarnation_id TEXT NOT NULL,
           body_hash TEXT NOT NULL,
           state TEXT NOT NULL,
           attempt_seq INTEGER NOT NULL,
@@ -144,49 +144,10 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
         CREATE INDEX IF NOT EXISTS idx_fleet_intents_principal ON fleet_create_intents (principal_id, updated_at_ms);
         CREATE INDEX IF NOT EXISTS idx_fleet_intents_retain ON fleet_create_intents (retain_until_ms);
       `;
-      const ensureColumns = () => {
-        const cols = this.db.query("PRAGMA table_info(fleet_create_intents)").all() as Array<{
-          name?: string;
-        }>;
-        const names = new Set(cols.map((c) => String(c.name ?? "")));
-        if (!names.has("incarnation_id")) {
-          this.db.exec(
-            "ALTER TABLE fleet_create_intents ADD COLUMN incarnation_id TEXT NOT NULL DEFAULT '';",
-          );
-        }
-        if (!names.has("claim_owner")) {
-          this.db.exec("ALTER TABLE fleet_create_intents ADD COLUMN claim_owner TEXT;");
-        }
-        if (!names.has("claim_token")) {
-          this.db.exec("ALTER TABLE fleet_create_intents ADD COLUMN claim_token TEXT;");
-        }
-        if (!names.has("claim_generation")) {
-          this.db.exec(
-            "ALTER TABLE fleet_create_intents ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0;",
-          );
-        }
-        if (!names.has("claim_expires_at")) {
-          this.db.exec("ALTER TABLE fleet_create_intents ADD COLUMN claim_expires_at INTEGER;");
-        }
-        const legacyRows = this.db
-          .query(
-            "SELECT principal_id, credential_id, idempotency_key FROM fleet_create_intents WHERE incarnation_id = ''",
-          )
-          .all() as Array<{ principal_id: string; credential_id: string; idempotency_key: string }>;
-        if (legacyRows.length > 0) {
-          const stmt = this.db.query(
-            "UPDATE fleet_create_intents SET incarnation_id = ? WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?",
-          );
-          for (const r of legacyRows) {
-            stmt.run(randomUUID(), r.principal_id, r.credential_id, r.idempotency_key);
-          }
-        }
-      };
       if (fileBacked) {
         this.db.exec("BEGIN EXCLUSIVE;");
         try {
           this.db.exec(schemaSql);
-          ensureColumns();
           this.db.exec("COMMIT;");
         } catch (innerErr) {
           try {
@@ -198,7 +159,6 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
         }
       } else {
         this.db.exec(schemaSql);
-        ensureColumns();
       }
       this.db.exec("PRAGMA busy_timeout = 5000;");
       tightenSqliteFileModes(dbPath);

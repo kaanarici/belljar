@@ -217,7 +217,6 @@ describe("branchSession / raceSession (real Chrome)", () => {
       winnerIndex: 1,
       value: `fast:${SECRET_SID}`,
       branchCount: 3,
-      forkMode: "state",
       blockedMutations: 0,
     });
     expect(result.durationMs).toBeGreaterThan(0);
@@ -237,7 +236,6 @@ describe("branchSession / raceSession (real Chrome)", () => {
     expect(guarded.value).toContain(`get:{"sid":"${SECRET_SID}"}`);
     expect(guarded.value).toContain("post:failed");
     expect(guarded.blockedMutations).toBeGreaterThanOrEqual(1);
-    expect(guarded.forkMode).toBe("state");
     expect(serverPostCount).toBe(0);
 
     const [allowed] = await branchSession(parent, [mutate], { allowMutations: true });

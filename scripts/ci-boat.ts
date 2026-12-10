@@ -47,8 +47,8 @@ Steps executed remotely:
   3. bun run check:ci (type-check, lint, check:boundaries, check:docs, build, test, doctor, oracle --strict, eval)
   4. Node.js ESM import verification of packages/sdk/dist/index.js
   5. bash -n deploy/install.sh and packages/sandbox/rootfs/build-rootfs.sh
-  6. Strict GCC (-O2 -Wall -Wextra -Werror) builds of guest/init.c (dynamic + static if libc.a present),
-     host/prctl-merge.c, and host/prewarm-cache.c
+  6. Strict GCC (-O2 -Wall -Wextra -Werror) builds of guest/init.c (dynamic + static if libc.a present)
+     and host/prewarm-cache.c
   7. Verify 0 leftover Chrome/belljar PIDs
 
 Options:
@@ -572,9 +572,8 @@ if [ -n "\${LIBC_A}" ] && [ "\${LIBC_A}" != "libc.a" ] && [ -f "\${LIBC_A}" ]; t
 else
   echo "Static guest init build: SKIP (libc.a not installed)"
 fi
-gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prctl-merge.c -o /tmp/prctl-merge
 gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o /tmp/belljar-prewarm-cache
-rm -f /tmp/belljar-init /tmp/belljar-init-static /tmp/prctl-merge /tmp/belljar-prewarm-cache
+rm -f /tmp/belljar-init /tmp/belljar-init-static /tmp/belljar-prewarm-cache
 echo "Linux sandbox C builds: PASS"
 
 echo ""

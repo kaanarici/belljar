@@ -467,7 +467,7 @@ describe("FleetRouter multi-daemon integration: placement, spillover, stateless 
     const nodes = [{ nodeId: "node-1", origin: node1.origin, capacityKey: capKey }];
     const secretA = "route-signing-secret-alpha-0123456789abcdef";
     const secretB = "route-signing-secret-beta--fedcba9876543210";
-    const sharedDb = join(workDir, "rotated-intents-v2.sqlite");
+    const sharedDb = join(workDir, "rotated-intents.sqlite");
 
     const router1 = createFleetRouterServer({
       nodes,
@@ -545,7 +545,7 @@ describe("FleetRouter multi-daemon integration: placement, spillover, stateless 
 
   test("zero plaintext owner.token on disk in SQLite DB/WAL/SHM and strict 0o600/0o700 permissions", async () => {
     const privateDir = join(workDir, "private-intents");
-    const dbPath = join(privateDir, "intents-v2.sqlite");
+    const dbPath = join(privateDir, "intents.sqlite");
     const nodes = [{ nodeId: "node-1", origin: node1.origin, capacityKey: capKey }];
     const router = createFleetRouterServer({
       nodes,
@@ -610,7 +610,7 @@ describe("FleetRouter multi-daemon integration: placement, spillover, stateless 
   }, 30_000);
 
   test("ingress auth rejects invalid bearer with 0 intent rows and chunked >1MiB 413 abort", async () => {
-    const dbPath = join(workDir, "ingress-intents-v2.sqlite");
+    const dbPath = join(workDir, "ingress-intents.sqlite");
     const nodes = [{ nodeId: "node-1", origin: node1.origin, capacityKey: capKey }];
     const router = createFleetRouterServer({
       nodes,

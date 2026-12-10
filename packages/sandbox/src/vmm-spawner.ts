@@ -1,8 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
 import { isProcessAlive } from "@belljar/engine";
-import { firstExecutable } from "./prewarm.ts";
 import {
   type SpawnVmmRequest,
   UnreapedVmmBootError,
@@ -32,68 +30,21 @@ function waitForPathExists(filePath: string, isAlive: () => boolean, timeoutMs: 
   });
 }
 
-export function resolvePrctlMergeBinary(
-  firecrackerBinaryPath: string,
-  explicitPath?: string,
-  env: Record<string, string | undefined> = process.env,
-): string | null {
-  return firstExecutable([
-    explicitPath,
-    env.BELLJAR_PRCTL_MERGE_BIN,
-    firecrackerBinaryPath.includes("/") ? join(dirname(firecrackerBinaryPath), "prctl-merge") : undefined,
-    resolve(import.meta.dir, "../host/prctl-merge"),
-  ]);
-}
-
 export function buildFirecrackerSpawnCommand(
   binaryPath: string,
-  req: Pick<SpawnVmmRequest, "apiSocketPath" | "id" | "enableMemoryMerge" | "netnsName">,
-  options: {
-    platform?: NodeJS.Platform;
-    prctlMergeBinaryPath?: string;
-    env?: Record<string, string | undefined>;
-  } = {},
-): { command: string; args: string[]; ksmWrapper: "none" | "prctl-merge" } {
+  req: Pick<SpawnVmmRequest, "apiSocketPath" | "id" | "netnsName">,
+  platform: NodeJS.Platform = process.platform,
+): { command: string; args: string[] } {
   const fcArgs = ["--api-sock", req.apiSocketPath, "--id", req.id];
-  const platform = options.platform ?? process.platform;
-  let innerCommand = binaryPath;
-  let innerArgs = fcArgs;
-  let ksmWrapper: "none" | "prctl-merge" = "none";
-
-  if (req.enableMemoryMerge && platform === "linux") {
-    const prctlMergeBin = resolvePrctlMergeBinary(binaryPath, options.prctlMergeBinaryPath, options.env);
-    if (!prctlMergeBin) {
-      throw new Error(
-        "enableMemoryMerge requires the prctl-merge helper: compile packages/sandbox/host/prctl-merge.c " +
-          "(cc -O2 -o packages/sandbox/host/prctl-merge packages/sandbox/host/prctl-merge.c), " +
-          "or point prctlMergeBinaryPath / BELLJAR_PRCTL_MERGE_BIN at an executable build",
-      );
-    }
-    innerCommand = prctlMergeBin;
-    innerArgs = [binaryPath, ...fcArgs];
-    ksmWrapper = "prctl-merge";
-  }
-
   if (req.netnsName && platform === "linux") {
-    return {
-      command: "ip",
-      args: ["netns", "exec", req.netnsName, innerCommand, ...innerArgs],
-      ksmWrapper,
-    };
+    return { command: "ip", args: ["netns", "exec", req.netnsName, binaryPath, ...fcArgs] };
   }
-
-  return { command: innerCommand, args: innerArgs, ksmWrapper };
+  return { command: binaryPath, args: fcArgs };
 }
 
-export function createRealFirecrackerSpawner(
-  binaryPath: string,
-  apiSocketTimeoutMs = 5_000,
-  prctlMergeBinaryPath?: string,
-): VmmSpawner {
+export function createRealFirecrackerSpawner(binaryPath: string, apiSocketTimeoutMs = 5_000): VmmSpawner {
   return async (req: SpawnVmmRequest): Promise<VmmProcessHandle> => {
-    const spec = buildFirecrackerSpawnCommand(binaryPath, req, {
-      ...(prctlMergeBinaryPath ? { prctlMergeBinaryPath } : {}),
-    });
+    const spec = buildFirecrackerSpawnCommand(binaryPath, req);
     const child = spawn(spec.command, spec.args, {
       cwd: req.workDir,
       stdio: ["ignore", "ignore", "ignore"],

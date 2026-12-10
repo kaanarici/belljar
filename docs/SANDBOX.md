@@ -1,6 +1,6 @@
 # Firecracker `/dev/kvm` sandbox
 
-> **Experimental.** The maintainers' Ubuntu 24.04 x86_64 check run (`bun run ci:boat`, a paid Boat.dev sandbox) compiles `guest/init.c` and the host C helpers, syntax-checks `rootfs/build-rootfs.sh`, and runs `FirecrackerLeaseProvider` tests against an in-process mock VMM (`packages/sandbox/src/mock-vmm.ts`). No automated run uses real `/dev/kvm`. Measured numbers and how to rerun them are in [BENCHMARKS.md](BENCHMARKS.md#linux-kvm-speed-and-density).
+> **Experimental.** The maintainers' Ubuntu 24.04 x86_64 check run (`bun run ci:boat`, a paid Boat.dev sandbox) compiles `guest/init.c` and the host C helpers, syntax-checks `rootfs/build-rootfs.sh`, and runs `FirecrackerLeaseProvider` tests against an in-process mock VMM (`packages/sandbox/src/mock-vmm.ts`). No automated run uses real `/dev/kvm`. Measured numbers and how to rerun them are in [BENCHMARKS.md](BENCHMARKS.md#linux-kvm-speed-and-memory).
 
 `@belljar/sandbox` runs single-use Firecracker microVMs on Linux x86_64 hosts with `/dev/kvm`. By default (`vsock_connect`) the VM has no NIC: guest browser traffic exits over vsock port `5002` into `HostEgressBroker` on the host, and control runs on vsock port `5001`. The opt-in `netns_tap` transport is described below.
 
@@ -19,24 +19,18 @@ Measured on Linux `6.8.0-117-generic` (x86_64, 8 vCPU, 15 GiB RAM) with:
 |      **`768 MiB`** |    2 | Pass (floor) |               `627.4 MiB` |           **`627.4 MiB`** | `MIN_FIRECRACKER_MEM_SIZE_MIB = 768` enforced by `FirecrackerLeaseProvider` |
 |         `1024 MiB` |    2 | Pass         |               `630.5 MiB` |               `630.5 MiB` | Idle working set stays ~625–630 MiB                                         |
 
-## Multi-VM packing and KSM (`PR_SET_MEMORY_MERGE`)
+## Multi-VM packing
 
 Measured on the same 8-vCPU host (`bootStrategy: "warm_vm_pool"`, `warmChrome: true`, `memSizeMib: 768`, `vcpuCount: 2`, simultaneous `Promise.all` across all `N` microVMs, verified HTTP 200 over split vsock port `5002`, `0` orphan Firecracker PIDs):
 
-| Concurrency (`N`) | Memory Merge / KSM                     |  Pass |           Per-VM PSS (med) |         Total PSS |      `ready` p50 / p95 | `nav` (HTTP 200) p50 / p95 |       Orphan PIDs |
-| ----------------: | -------------------------------------- | ----: | -------------------------: | ----------------: | ---------------------: | -------------------------: | ----------------: |
-|           `N = 1` | Off                                    | `1/1` |                `626.4 MiB` |       `626.4 MiB` |       `40.0 / 40.0 ms` |           `69.8 / 69.8 ms` |               `0` |
-|           `N = 2` | Off                                    | `2/2` |                `625.5 MiB` |     `1,251.7 MiB` |       `42.5 / 55.9 ms` |           `66.8 / 71.4 ms` |               `0` |
-|           `N = 4` | Off                                    | `4/4` |                `625.3 MiB` |     `2,502.1 MiB` |       `62.3 / 73.0 ms` |          `90.1 / 154.7 ms` |               `0` |
-|           `N = 8` | Off                                    | `8/8` |                `625.3 MiB` |     `5,003.9 MiB` |  **`88.2 / 145.7 ms`** |         `215.5 / 246.0 ms` |               `0` |
-|           `N = 8` | Plain Firecracker + KSM on             | `8/8` |                `627.8 MiB` |     `5,022.9 MiB` |           not measured |               not measured | `0` (`0 B` saved) |
-|           `N = 8` | **`enableMemoryMerge: true` + KSM on** | `8/8` | **`208.0 MiB`** (`-66.9%`) | **`1,676.5 MiB`** | **`446.1 / 543.5 ms`** |         `269.5 / 355.6 ms` |               `0` |
+| Concurrency (`N`) |  Pass | Per-VM PSS (med) |     Total PSS |     `ready` p50 / p95 | `nav` (HTTP 200) p50 / p95 | Orphan PIDs |
+| ----------------: | ----: | ---------------: | ------------: | --------------------: | -------------------------: | ----------: |
+|           `N = 1` | `1/1` |      `626.4 MiB` |   `626.4 MiB` |      `40.0 / 40.0 ms` |           `69.8 / 69.8 ms` |         `0` |
+|           `N = 2` | `2/2` |      `625.5 MiB` | `1,251.7 MiB` |      `42.5 / 55.9 ms` |           `66.8 / 71.4 ms` |         `0` |
+|           `N = 4` | `4/4` |      `625.3 MiB` | `2,502.1 MiB` |      `62.3 / 73.0 ms` |          `90.1 / 154.7 ms` |         `0` |
+|           `N = 8` | `8/8` |      `625.3 MiB` | `5,003.9 MiB` | **`88.2 / 145.7 ms`** |         `215.5 / 246.0 ms` |         `0` |
 
-**Why `enableMemoryMerge` defaults to `false`:**
-
-- Plain Firecracker does not call `madvise(MADV_MERGEABLE)`, so enabling host KSM alone saves `0 B`.
-- Opting in via `enableMemoryMerge: true` uses Linux 6.4+ `prctl(PR_SET_MEMORY_MERGE, 1)` before `exec`, cutting standby per-VM PSS from `625 MiB -> 208 MiB` (`3.01x` density). It requires the compiled `packages/sandbox/host/prctl-merge` helper (`cc -O2 -o packages/sandbox/host/prctl-merge packages/sandbox/host/prctl-merge.c`, or `BELLJAR_PRCTL_MERGE_BIN` / `prctlMergeBinaryPath`); there is no Python fallback, and spawns fail closed with compile instructions if the helper is missing.
-- Copy-on-write page faults on simultaneous wake-up increase `N=8` `ready` p50 from `88 ms -> 446 ms`. Cross-VM KSM also carries known Flush+Reload side-channel considerations across active multi-tenant VMs; reserve it for unbound standby warm pools or single-tenant fleets.
+Every VM is an independent single-use guest; Belljar shares no guest memory pages across tenants.
 
 **`ready` here vs the 26.6 ms in BENCHMARKS.md.** In this run, `ready` included opening a fresh tab (`Target.createTarget`), giving 40.0 ms p50 at `N = 1`. A later build attaches a blank tab while the VM warms and reuses it at `ready`. That measured 26.6 ms p50 (N=6) on the same hardware. See [BENCHMARKS.md](BENCHMARKS.md#warm-lease-lifecycle-160-ms-p50).
 

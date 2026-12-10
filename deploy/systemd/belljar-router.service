@@ -16,7 +16,7 @@ WorkingDirectory=/opt/belljar
 # BELLJAR_FLEET_API_KEYS_FILE, BELLJAR_FLEET_CAPACITY_KEY_FILE, BELLJAR_FLEET_NODE_SERVICE_TOKEN_FILE,
 # BELLJAR_FLEET_ADMIN_TOKEN_FILE). Set BELLJAR_FLEET_MAX_INTENTS_PER_TENANT (default 10000) in router.env
 # to tune per-tenant create-intent quotas.
-# Note: SQLite intents-v2.sqlite takes an exclusive single-writer lock, so it serves one router only.
+# Note: SQLite intents.sqlite takes an exclusive single-writer lock, so it serves one router only.
 #
 # For multi-router HA (Tier 2, PostgreSQL via built-in Bun.sql), set in /etc/belljar/router.env
 # (and remove --intents-db from ExecStart or override with --intent-store postgres):
@@ -24,12 +24,11 @@ WorkingDirectory=/opt/belljar
 #   BELLJAR_FLEET_DATABASE_URL_FILE=/etc/belljar/database.url   # 0600 file containing postgres://...
 #   BELLJAR_FLEET_ROUTER_ID=router-a                                 # unique replica ID (defaults to host:pid:rand)
 #   BELLJAR_FLEET_RECONCILE_INTERVAL_MS=15000                        # stale-pending reconciler interval (0 to disable)
-#   # BELLJAR_FLEET_ALLOW_FRESH_TABLE_WITH_LEGACY_DATA=0             # keep 0: refuse to start while older intent tables hold active rows
 EnvironmentFile=-/etc/belljar/router.env
 ExecStart=/usr/local/bin/bun packages/fleet/src/main.ts \
   --host 127.0.0.1 \
   --port 8780 \
-  --intents-db /var/lib/belljar/intents-v2.sqlite \
+  --intents-db /var/lib/belljar/intents.sqlite \
   --route-secret-file /etc/belljar/route-signing.key \
   --api-keys-file /etc/belljar/fleet-api-keys.txt \
   --capacity-key-file /etc/belljar/capacity.key \

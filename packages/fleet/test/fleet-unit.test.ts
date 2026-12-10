@@ -23,10 +23,9 @@ import { type AcceptedIntentMeta, IDEMPOTENCY_TTL_MS } from "../src/intent-rules
 import { SqliteCreateIntentStore, SqliteSingleWriterLockError } from "../src/intents.ts";
 import {
   PostgresCreateIntentStore,
-  PostgresLegacySchemaError,
   type PostgresQueryClient,
   PostgresSchemaMismatchError,
-  REQUIRED_POSTGRES_INTENTS_V3_COLUMNS,
+  REQUIRED_POSTGRES_INTENT_COLUMNS,
 } from "../src/postgres-intents.ts";
 import {
   createRouteKeyring,
@@ -470,7 +469,7 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
   });
 
   test("SqliteCreateIntentStore enforces per-tenant/global quota and TTL compaction", async () => {
-    const dbPath = join(workDir, "quota-intents-v2.sqlite");
+    const dbPath = join(workDir, "quota-intents.sqlite");
     const store = new SqliteCreateIntentStore(dbPath, {
       maxEntries: 3,
       maxEntriesPerTenant: 2,
@@ -724,7 +723,7 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
   }, 20_000);
 
   test("accepted and pending intents are never evicted at 15m or under quota pressure inside 24h dedup horizon", async () => {
-    const dbPath = join(workDir, "horizon-intents-v2.sqlite");
+    const dbPath = join(workDir, "horizon-intents.sqlite");
     const store = new SqliteCreateIntentStore(dbPath, {
       maxEntries: 2,
       maxEntriesPerTenant: 2,
@@ -850,7 +849,7 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
     chmodSync(sharedDir, 0o755);
     expect(statSync(sharedDir).mode & 0o777).toBe(0o755);
 
-    const dbPath = join(sharedDir, "intents-v2.sqlite");
+    const dbPath = join(sharedDir, "intents.sqlite");
     const store = new SqliteCreateIntentStore(dbPath);
     try {
       expect(statSync(sharedDir).mode & 0o777).toBe(0o755);
@@ -869,7 +868,7 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
   test("enforces contractual 24h IDEMPOTENCY_TTL_MS floor by default and allows short TTL only with allowShortTestTtl:true", async () => {
     const t0 = 1_700_000_000_000;
     const clampedMem = new SqliteCreateIntentStore(":memory:", { intentTtlMs: 30 * 60_000 });
-    const clampedSql = new SqliteCreateIntentStore(join(workDir, "floor-intents-v2.sqlite"), {
+    const clampedSql = new SqliteCreateIntentStore(join(workDir, "floor-intents.sqlite"), {
       intentTtlMs: 30 * 60_000,
     });
     const shortMem = new SqliteCreateIntentStore(":memory:", {
@@ -1182,7 +1181,7 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
 
   test("SqliteCreateIntentStore holds an OS-kernel exclusive lock across processes, creates zero .lock files, and recovers immediately after SIGKILL", async () => {
     const dir = mkdtempSync(join(tmpdir(), "belljar-sqlite-lock-"));
-    const dbPath = join(dir, "intents-v2.sqlite");
+    const dbPath = join(dir, "intents.sqlite");
     const legacyLockPath = `${dbPath}.lock`;
     const intentsModuleUrl = new URL("../src/intents.ts", import.meta.url).href;
 
@@ -1486,7 +1485,7 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
         pgClient.queries.some(
           (q) =>
             q.includes(
-              "UPDATE fleet_create_intents_v3 SET claim_owner = $1, claim_token = $2, claim_generation = claim_generation + 1, claim_expires_at = $3",
+              "UPDATE fleet_create_intents SET claim_owner = $1, claim_token = $2, claim_generation = claim_generation + 1, claim_expires_at = $3",
             ) &&
             q.includes("FOR UPDATE SKIP LOCKED") &&
             q.includes("RETURNING *"),
@@ -1613,7 +1612,7 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
     expect(calls[0]!.values).toBeUndefined();
 
     const delRes = await adapter.query(
-      "DELETE FROM fleet_create_intents_v3 WHERE retain_until_ms <= $1",
+      "DELETE FROM fleet_create_intents WHERE retain_until_ms <= $1",
       [1234],
     );
     expect(delRes).toEqual({ rows: [], rowCount: 3 });
@@ -2102,58 +2101,12 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
     }
   });
 
-  test("ensureSchema() fails closed when legacy fleet_create_intents / fleet_create_intents_v2 has unexpired rows, unless explicitly overridden or expired", async () => {
-    const now = 1_780_000_000_000;
-
-    const legacyV1Client = createInMemoryPostgresClient();
-    legacyV1Client.seedLegacyTable("fleet_create_intents", [
-      { idempotency_key: "active-1", retain_until_ms: now + 60_000 },
-    ]);
-    const legacyV1Store = new PostgresCreateIntentStore(legacyV1Client);
-    let v1Err: unknown;
-    try {
-      await legacyV1Store.ensureSchema(now);
-    } catch (err) {
-      v1Err = err;
-    }
-    expect(v1Err).toBeInstanceOf(PostgresLegacySchemaError);
-    expect((v1Err as PostgresLegacySchemaError).legacyTable).toBe("fleet_create_intents");
-    expect((v1Err as PostgresLegacySchemaError).activeRowCount).toBe(1);
-    expect((v1Err as Error).message).toContain("docs/DEPLOYMENT.md");
-    expect(legacyV1Client.isV3TableCreated()).toBe(false);
-
-    const legacyV2Client = createInMemoryPostgresClient();
-    legacyV2Client.seedLegacyTable("fleet_create_intents_v2", [
-      { idempotency_key: "active-2", expires_at_ms: now + 60_000 },
-    ]);
-    const legacyV2Store = new PostgresCreateIntentStore(legacyV2Client);
-    await expect(legacyV2Store.ensureSchema(now)).rejects.toThrow(PostgresLegacySchemaError);
-    expect(legacyV2Client.isV3TableCreated()).toBe(false);
-
-    const overrideStore = new PostgresCreateIntentStore(legacyV2Client, {
-      allowFreshTableWithLegacyData: true,
-    });
-    await overrideStore.ensureSchema(now);
-    expect(legacyV2Client.isV3TableCreated()).toBe(true);
-
-    const restartedStore = new PostgresCreateIntentStore(legacyV2Client);
-    await expect(restartedStore.ensureSchema(now)).rejects.toThrow(PostgresLegacySchemaError);
-
-    const expiredOnlyClient = createInMemoryPostgresClient();
-    expiredOnlyClient.seedLegacyTable("fleet_create_intents", [
-      { idempotency_key: "expired-1", retain_until_ms: now - 1_000 },
-    ]);
-    const expiredOnlyStore = new PostgresCreateIntentStore(expiredOnlyClient);
-    await expiredOnlyStore.ensureSchema(now);
-    expect(expiredOnlyClient.isV3TableCreated()).toBe(true);
-  });
-
-  test("ensureSchema() fails closed with PostgresSchemaMismatchError when existing fleet_create_intents_v3 is missing required columns", async () => {
-    const legacyV3Cols = REQUIRED_POSTGRES_INTENTS_V3_COLUMNS.filter(
+  test("ensureSchema() fails closed with PostgresSchemaMismatchError when existing fleet_create_intents is missing required columns", async () => {
+    const staleCols = REQUIRED_POSTGRES_INTENT_COLUMNS.filter(
       (col) => col !== "incarnation_id" && col !== "claim_token",
     );
     const pgClient = createInMemoryPostgresClient();
-    pgClient.seedExistingV3Table(legacyV3Cols);
+    pgClient.seedExistingTable(staleCols);
 
     const store = new PostgresCreateIntentStore(pgClient);
     let caught: unknown;
@@ -2165,7 +2118,7 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
     expect(caught).toBeInstanceOf(PostgresSchemaMismatchError);
     const mismatch = caught as PostgresSchemaMismatchError;
     expect(mismatch.code).toBe("POSTGRES_SCHEMA_MISMATCH");
-    expect(mismatch.tableName).toBe("fleet_create_intents_v3");
+    expect(mismatch.tableName).toBe("fleet_create_intents");
     expect(mismatch.missingColumns).toEqual(["incarnation_id", "claim_token"]);
     expect(mismatch.message).toContain("incarnation_id");
     expect(mismatch.message).toContain("claim_token");
@@ -2214,41 +2167,6 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  test("ensureSchema() runs legacy ledger guard unconditionally inside an advisory-locked transaction even when v3 already exists", async () => {
-    const now = 1_785_000_000_000;
-    const pgClient = createInMemoryPostgresClient();
-    pgClient.seedExistingV3Table();
-    pgClient.seedLegacyTable("fleet_create_intents", [
-      { idempotency_key: "late-legacy-write", retain_until_ms: now + 60_000 },
-    ]);
-
-    const store = new PostgresCreateIntentStore(pgClient);
-    let err: unknown;
-    try {
-      await store.ensureSchema(now);
-    } catch (e) {
-      err = e;
-    }
-    expect(err).toBeInstanceOf(PostgresLegacySchemaError);
-    expect((err as PostgresLegacySchemaError).legacyTable).toBe("fleet_create_intents");
-    expect((err as PostgresLegacySchemaError).activeRowCount).toBe(1);
-
-    const beginIdx = pgClient.queries.indexOf("BEGIN");
-    const lockIdx = pgClient.queries.indexOf("SELECT pg_advisory_xact_lock($1)");
-    const regclassIdx = pgClient.queries.indexOf("SELECT to_regclass($1) AS table_name");
-    const rollbackIdx = pgClient.queries.lastIndexOf("ROLLBACK");
-    expect(beginIdx).toBeGreaterThanOrEqual(0);
-    expect(lockIdx).toBe(beginIdx + 1);
-    expect(regclassIdx).toBeGreaterThan(lockIdx);
-    expect(rollbackIdx).toBeGreaterThan(regclassIdx);
-
-    pgClient.queries.length = 0;
-    await store.ensureSchema(now + 120_000);
-    expect(pgClient.queries[0]).toBe("BEGIN");
-    expect(pgClient.queries[1]).toBe("SELECT pg_advisory_xact_lock($1)");
-    expect(pgClient.queries[pgClient.queries.length - 1]).toBe("COMMIT");
   });
 
   test("FleetRouter validates exact (incarnationId, attemptSeq, leaseId) on markAccepted failure, immediately reaps orphaned daemon leases, and never dispatches when bindAttempt fails", async () => {
@@ -2454,7 +2372,7 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
     }
   });
 
-  test("Router CLI rejects --database-url on argv, supports --intent-store postgres + --database-url-file, fails closed on unreachable/legacy DB, and stops reconciler + Postgres pool on close", async () => {
+  test("Router CLI rejects --database-url on argv, supports --intent-store postgres + --database-url-file, fails closed on unreachable/stale-schema DB, and stops reconciler + Postgres pool on close", async () => {
     const dir = mkdtempSync(join(tmpdir(), "belljar-pg-cli-"));
     const dbUrlFile = join(dir, "database.url");
     const routeSecretFile = join(dir, "route.key");
@@ -2561,11 +2479,9 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
       ).toBe(1);
       expect(serverStartedOnUnreachable).toBe(false);
 
-      const legacyClient = createInMemoryPostgresClient();
-      legacyClient.seedLegacyTable("fleet_create_intents", [
-        { idempotency_key: "legacy-active", retain_until_ms: Date.now() + 60_000 },
-      ]);
-      let serverStartedOnLegacy = false;
+      const staleClient = createInMemoryPostgresClient();
+      staleClient.seedExistingTable(REQUIRED_POSTGRES_INTENT_COLUMNS.filter((col) => col !== "claim_token"));
+      let serverStartedOnStale = false;
       expect(
         await runRouterMain(
           [
@@ -2588,15 +2504,15 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
           ],
           {},
           {
-            createPostgresClient: () => legacyClient,
+            createPostgresClient: () => staleClient,
             onServerReady: () => {
-              serverStartedOnLegacy = true;
+              serverStartedOnStale = true;
             },
           },
         ),
       ).toBe(1);
-      expect(serverStartedOnLegacy).toBe(false);
-      expect(legacyClient.isClosed()).toBe(true);
+      expect(serverStartedOnStale).toBe(false);
+      expect(staleClient.isClosed()).toBe(true);
 
       const pgClient = createInMemoryPostgresClient();
       let observedUrl = "";
@@ -2633,7 +2549,7 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
           },
           onServerReady: async (srv, shutdown) => {
             observedRouterId = srv.router.routerId;
-            expect(pgClient.isV3TableCreated()).toBe(true);
+            expect(pgClient.isTableCreated()).toBe(true);
             expect((await fetch(`${srv.origin}${HTTP_V1_ROUTES.readyz}`)).status).toBe(200);
             const res = await fetch(`${srv.origin}${HTTP_V1_ROUTES.leases}?waitMs=1000`, {
               method: "POST",
@@ -2729,7 +2645,7 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
       expect(
         pgClient.queries.some(
           (q) =>
-            q.startsWith("UPDATE fleet_create_intents_v3 SET state = 'lost'") &&
+            q.startsWith("UPDATE fleet_create_intents SET state = 'lost'") &&
             q.includes("AND incarnation_id =") &&
             q.includes("AND claim_owner =") &&
             q.includes("AND claim_token ="),
@@ -2738,11 +2654,11 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
 
       await router.close();
       const queriesAfterClose = pgClient.queries.filter((q) =>
-        q.startsWith("UPDATE fleet_create_intents_v3 SET claim_owner = $1"),
+        q.startsWith("UPDATE fleet_create_intents SET claim_owner = $1"),
       ).length;
       await new Promise((r) => setTimeout(r, 120));
       const queriesLater = pgClient.queries.filter((q) =>
-        q.startsWith("UPDATE fleet_create_intents_v3 SET claim_owner = $1"),
+        q.startsWith("UPDATE fleet_create_intents SET claim_owner = $1"),
       ).length;
       expect(queriesLater).toBe(queriesAfterClose);
     } finally {

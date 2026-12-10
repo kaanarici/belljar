@@ -24,12 +24,7 @@ import {
   StaleGenerationError,
   UnconfirmedProcessExitError,
 } from "@belljar/contracts";
-import {
-  CdpConnectionClosedError,
-  type CdpTransport,
-  QuietCdpClient,
-  QuietCdpViolationError,
-} from "../src/cdp.ts";
+import { type CdpTransport, QuietCdpClient, QuietCdpViolationError } from "../src/cdp.ts";
 import {
   buildChromeArgs,
   buildCleanChromeUserAgent,
@@ -55,37 +50,6 @@ describe("Quiet CDP & Identity invariants", () => {
     await expect(client.send("Runtime.enable", undefined, "session-1")).rejects.toThrow(
       QuietCdpViolationError,
     );
-    client.close();
-  });
-
-  test("QuietCdpClient: initialMessageId floor and rejectPending keep a swapped stream's lost replies apart", async () => {
-    const sent: Array<{ id: number }> = [];
-    let deliver: (payload: string) => void = () => {};
-    const transport: CdpTransport = {
-      send: (payload) => void sent.push(JSON.parse(payload) as { id: number }),
-      onMessage: (handler) => {
-        deliver = handler;
-      },
-      onClose() {},
-      close() {},
-    };
-    const client = new QuietCdpClient(transport, { initialMessageId: 5_000 });
-    const lost = client.send("Page.navigate", { url: "https://a.test/" });
-    expect(sent[0]?.id).toBe(5_000);
-    expect(client.nextMessageId).toBe(5_001);
-    // A late reply to a source id below the floor resolves nothing.
-    deliver(JSON.stringify({ id: 1, result: { frameId: "source" } }));
-    client.rejectPending(new CdpConnectionClosedError("stream_swapped"));
-    const error = await lost.then(
-      () => undefined,
-      (e: unknown) => e,
-    );
-    expect(error).toBeInstanceOf(CdpConnectionClosedError);
-    expect((error as CdpConnectionClosedError).reason).toBe("stream_swapped");
-    expect(client.isClosed).toBe(false);
-    const next = client.send("Page.reload");
-    deliver(JSON.stringify({ id: 5_001, result: { ok: true } }));
-    expect(await next).toEqual({ ok: true });
     client.close();
   });
 

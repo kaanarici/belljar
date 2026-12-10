@@ -62,7 +62,7 @@ describe("HostAdmissionController", () => {
     expect(promoted.slotId).toBe("active-3");
 
     const snap = ctrl.getAdmissionSnapshot();
-    expect(snap.slots).toEqual({ active: 3, clones: 0, warm: 0, inFlight: 2, total: 5 });
+    expect(snap.slots).toEqual({ active: 3, warm: 0, inFlight: 2, total: 5 });
     expect(snap.usage.memoryMiB).toBe(8_000);
     expect(snap.usage.availableMemoryMiB).toBe(0);
     expect(snap.rejections.host_memory_ceiling).toBe(1);
@@ -121,7 +121,7 @@ describe("HostAdmissionController", () => {
     expect(badPromote.reason).toBe("host_cpu_ceiling");
 
     const snap = ctrl.getAdmissionSnapshot();
-    expect(snap.slots).toEqual({ active: 12, clones: 0, warm: 8, inFlight: 0, total: 20 });
+    expect(snap.slots).toEqual({ active: 12, warm: 8, inFlight: 0, total: 20 });
     expect(snap.rejections.refill_cap_reached).toBe(1);
     expect(snap.rejections.host_cpu_ceiling).toBe(2);
     expect(snap.rejections.host_memory_ceiling).toBe(0);
@@ -151,7 +151,7 @@ describe("HostAdmissionController", () => {
     expect(ctrl.releaseSlot("slot-w")).toBe(false);
     expect(ctrl.getAdmissionSnapshot().slots).toEqual({
       active: 2,
-      clones: 0,
+
       warm: 0,
       inFlight: 0,
       total: 2,
@@ -163,7 +163,7 @@ describe("HostAdmissionController", () => {
     expect(ctrl.releaseSlot("slot-b")).toBe(false);
     expect(ctrl.getAdmissionSnapshot().slots).toEqual({
       active: 1,
-      clones: 0,
+
       warm: 0,
       inFlight: 0,
       total: 1,
@@ -173,67 +173,9 @@ describe("HostAdmissionController", () => {
     expect(ctrl.releaseSlot("slot-a")).toBe(true);
     expect(ctrl.releaseSlot("slot-a")).toBe(false);
     const finalSnap = ctrl.getAdmissionSnapshot();
-    expect(finalSnap.slots).toEqual({ active: 0, clones: 0, warm: 0, inFlight: 0, total: 0 });
+    expect(finalSnap.slots).toEqual({ active: 0, warm: 0, inFlight: 0, total: 0 });
     expect(finalSnap.usage.memoryMiB).toBe(0);
     expect(finalSnap.usage.cores).toBe(0);
-  });
-
-  test("a 15 GiB / 8-core host admits 40 CoW clones at clone weight and still enforces both ceilings", () => {
-    // The real /dev/kvm proof host: 15,990 MiB, 8 cores -> 12,792 MiB and 5.6 cores usable. At full active weight
-    // (768 MiB / 0.45 cores) it refused at 12 leases; 40 clones measured 47.5 MiB PSS each.
-    const host = {
-      hostMemoryMiB: 15_990,
-      hostPhysicalCores: 8,
-      perLeaseActiveMemoryMiB: 768,
-      maxActiveSlots: 41,
-    };
-    const ctrl = new HostAdmissionController(host);
-    expect(ctrl.getAdmissionSnapshot().config).toMatchObject({
-      perLeaseCloneMemoryMiB: 192,
-      perLeaseCloneCores: 0.1,
-    });
-    expect(ctrl.tryAdmitActive("source").admitted).toBe(true);
-    for (let i = 0; i < 40; i++) {
-      expect(ctrl.tryAdmitClone(`clone-${i}`)).toEqual({
-        admitted: true,
-        slotId: `clone-${i}`,
-        kind: "clone",
-      });
-    }
-    let snap = ctrl.getAdmissionSnapshot();
-    expect(snap.slots).toEqual({ active: 41, clones: 40, warm: 0, inFlight: 0, total: 41 });
-    expect(snap.usage.memoryMiB).toBe(768 + 40 * 192);
-    expect(snap.usage.cores).toBe(0.45 + 40 * 0.1);
-    // maxActiveSlots counts clones too.
-    expect(ctrl.tryAdmitClone("clone-41").reason).toBe("max_active_slots_reached");
-
-    // CPU: 0.45 + 51 * 0.1 = 5.55 <= 5.6; the 52nd clone would need 5.65.
-    const cpuBound = new HostAdmissionController({ ...host, maxActiveSlots: undefined });
-    cpuBound.tryAdmitActive("source");
-    for (let i = 0; i < 51; i++) expect(cpuBound.tryAdmitClone().admitted).toBe(true);
-    expect(cpuBound.tryAdmitClone().reason).toBe("host_cpu_ceiling");
-    expect(cpuBound.tryAdmitActive().reason).toBe("host_cpu_ceiling");
-
-    // Memory: 768 + 62 * 192 = 12,672 <= 12,792; the 63rd clone would need 12,864.
-    const memBound = new HostAdmissionController({
-      ...host,
-      maxActiveSlots: undefined,
-      hostPhysicalCores: 64,
-    });
-    memBound.tryAdmitActive("source");
-    for (let i = 0; i < 62; i++) expect(memBound.tryAdmitClone().admitted).toBe(true);
-    expect(memBound.tryAdmitClone().reason).toBe("host_memory_ceiling");
-    expect(memBound.getAdmissionSnapshot().rejections.host_memory_ceiling).toBe(1);
-
-    // Released clones free exactly their clone weight; a second release is a no-op.
-    expect(ctrl.releaseSlot("clone-0")).toBe(true);
-    expect(ctrl.releaseSlot("clone-0")).toBe(false);
-    snap = ctrl.getAdmissionSnapshot();
-    expect(snap.slots).toEqual({ active: 40, clones: 39, warm: 0, inFlight: 0, total: 40 });
-    expect(snap.usage.memoryMiB).toBe(768 + 39 * 192);
-    for (let i = 1; i < 40; i++) ctrl.releaseSlot(`clone-${i}`);
-    ctrl.releaseSlot("source");
-    expect(ctrl.getAdmissionSnapshot().usage).toMatchObject({ memoryMiB: 0, cores: 0 });
   });
 
   test("FirecrackerLeaseProvider wires HostAdmissionController across warmup, promotion, failed launch, and reap", async () => {
@@ -301,7 +243,7 @@ describe("HostAdmissionController", () => {
       expect(provider.warmCount).toBe(2);
       expect(provider.getAdmissionSnapshot().slots).toEqual({
         active: 0,
-        clones: 0,
+
         warm: 2,
         inFlight: 0,
         total: 2,
@@ -324,7 +266,7 @@ describe("HostAdmissionController", () => {
       if (!acq1.ok) return;
       expect(provider.getAdmissionSnapshot().slots).toEqual({
         active: 1,
-        clones: 0,
+
         warm: 1,
         inFlight: 0,
         total: 2,
@@ -346,7 +288,7 @@ describe("HostAdmissionController", () => {
       if (!acq2.ok) return;
       expect(provider.getAdmissionSnapshot().slots).toEqual({
         active: 2,
-        clones: 0,
+
         warm: 0,
         inFlight: 0,
         total: 2,
@@ -377,7 +319,7 @@ describe("HostAdmissionController", () => {
       await provider.end(acq2.leaseId, acq2.generation, "client_ended");
       expect(provider.getAdmissionSnapshot().slots).toEqual({
         active: 0,
-        clones: 0,
+
         warm: 0,
         inFlight: 0,
         total: 0,
@@ -401,7 +343,7 @@ describe("HostAdmissionController", () => {
       await expect(provider.ready(acqFail)).rejects.toThrow("simulated_vmm_launch_crash");
       expect(provider.getAdmissionSnapshot().slots).toEqual({
         active: 0,
-        clones: 0,
+
         warm: 0,
         inFlight: 0,
         total: 0,

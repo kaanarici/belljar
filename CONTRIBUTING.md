@@ -36,7 +36,6 @@ If you change Linux sandbox or deploy scripts, also run on Linux:
 bash -n packages/sandbox/rootfs/build-rootfs.sh
 bash -n deploy/install.sh
 gcc -O2 -Wall -Wextra -Werror packages/sandbox/guest/init.c -o /tmp/belljar-init
-gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prctl-merge.c -o /tmp/prctl-merge
 gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o /tmp/belljar-prewarm-cache
 ```
 

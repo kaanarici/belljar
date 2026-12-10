@@ -7,7 +7,6 @@ import {
   type BelljarBrowser,
   BelljarError,
   createBrowser,
-  createParkedSession,
   LeaseRefusedError,
   SessionClosedError,
 } from "../src/index.ts";
@@ -152,30 +151,5 @@ describe("SDK session surface (real Chrome)", () => {
     const button = (await session.snapshot()).find({ role: "button", name: "Confirm" });
     await session.act({ op: "click", target: button?.ref ?? "" });
     expect(session.dialogs().map((d) => `${d.type}:${d.handledAction}`)).toEqual(["confirm:accepted"]);
-  });
-
-  test("ParkedSession forwards new primitives, re-applies dialog policy on wake, and pins while attached", async () => {
-    const parked = createParkedSession(browser, await browser.open({ allow: [origin] }), {
-      idleHibernateMs: 150,
-    });
-    try {
-      await parked.goto(`${origin}/dialogs`);
-      parked.setDialogPolicy("accept");
-      await parked.parkNow();
-      const button = (await parked.snapshot()).find({ role: "button", name: "Confirm" });
-      await parked.act({ op: "click", target: button?.ref ?? "" });
-      expect((await parked.dialogs()).map((d) => d.handledAction)).toEqual(["accepted"]);
-      expect((await parked.exportApiSpec()).endpoints).toBeArray();
-      expect((await parked.script("return 2 + 3")).ok).toBe(true);
-
-      const controller = await parked.attach();
-      await new Promise((r) => setTimeout(r, 400));
-      expect(parked.state).toBe("awake");
-      await controller.release();
-      expect(parked.stats().inFlightOps).toBe(0);
-    } finally {
-      await parked.close();
-    }
-    await expect(parked.tabs()).rejects.toBeInstanceOf(SessionClosedError);
   });
 });

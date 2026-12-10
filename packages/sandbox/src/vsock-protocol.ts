@@ -3,12 +3,10 @@ import { once } from "node:events";
 import { existsSync, unlinkSync } from "node:fs";
 import net from "node:net";
 import type { RenderProfile } from "@belljar/contracts";
-import { CdpConnectionClosedError, type CdpTransport } from "@belljar/engine";
+import type { CdpTransport } from "@belljar/engine";
 
 export const VSOCK_CONTROL_PORT = 5001;
 export const VSOCK_EGRESS_PORT = 5002;
-/** Guest maintenance port: one `{"type":"DROP_CACHES"}` line per connection, answered with `CACHES_DROPPED`. */
-export const VSOCK_MAINTENANCE_PORT = 5003;
 export const GUEST_INIT_PROTOCOL = "belljar-guest-v1";
 const MAX_CONTROL_FRAME_BYTES = 2 * 1024 * 1024;
 
@@ -44,23 +42,19 @@ export class GuestRebindError extends Error {
 export interface GuestReadyMessage {
   type: "GUEST_READY";
   protocol: string;
-  /** `RESTORED`: a snapshot clone whose live Chrome survived the vsock reset and awaits a fresh BIND. */
-  state: GuestReadyState;
+  state: "UNBOUND";
   vmgenidForkCount: number;
   crngReseeded: boolean;
   nicCount: number;
   chromePageCacheWarm?: boolean;
   chromePrewarmed?: boolean;
   preattachedReady?: boolean;
-  restored?: boolean;
   chromeReady?: boolean;
   chromeVersion?: string;
   chromeDigest?: string;
   /** The guest understands `PREWARM` (launch a sealed Chrome on about:blank before any BIND). */
   prewarmCapable?: boolean;
 }
-
-export type GuestReadyState = "UNBOUND" | "RESTORED";
 
 export interface GuestBindRequest {
   type: "BIND";
@@ -73,7 +67,6 @@ export interface GuestBindRequest {
   hostTimeMs: number;
   entropyHex: string;
   requireVmgenidReseed: boolean;
-  launchChrome: boolean;
   renderProfile: RenderProfile;
   userAgent?: string;
 }
@@ -96,7 +89,6 @@ export interface GuestBoundReceipt {
   chromePid?: number;
   preattachedTargetId?: string;
   preattachedSessionId?: string;
-  restored?: boolean;
   /** The guest wall clock agrees with `hostTimeMs` (stepped with `clock_settime` when it lagged). */
   clockSynced?: boolean;
   /** `hostTimeMs` minus the guest wall clock before any correction. */
@@ -256,91 +248,6 @@ class LineBufferedSocket {
   }
 }
 
-/**
- * CDP transport whose vsock stream can be replaced without closing the `QuietCdpClient` on top. Firecracker
- * resets every vsock stream when it snapshots a VM, so a live source re-dials (guest answers RESTORED),
- * re-binds, and swaps the new stream in while the old one's close is suppressed.
- */
-export class SwappableCdpTransport implements CdpTransport {
-  private inner: CdpTransport;
-  private innerClosed = false;
-  private messageHandler: ((payload: string) => void) | null = null;
-  private readonly closeHandlers = new Set<() => void>();
-  private suspended = false;
-  private closed = false;
-
-  constructor(inner: CdpTransport) {
-    this.inner = inner;
-    this.watch(inner);
-  }
-
-  private watch(inner: CdpTransport): void {
-    inner.onClose(() => {
-      if (this.inner !== inner) return;
-      this.innerClosed = true;
-      if (!this.suspended) this.fireClose();
-    });
-  }
-
-  private fireClose(): void {
-    if (this.closed) return;
-    this.closed = true;
-    for (const handler of this.closeHandlers) handler();
-    this.closeHandlers.clear();
-  }
-
-  send(payload: string): void {
-    // A reply to anything written now would be lost in the snapshot's stream reset; fail it fast instead.
-    if (this.suspended) throw new CdpConnectionClosedError("stream_swapped", "CDP stream is being swapped");
-    this.inner.send(payload);
-  }
-
-  onMessage(handler: (payload: string) => void): void {
-    this.messageHandler = handler;
-    const inner = this.inner;
-    inner.onMessage((payload) => {
-      if (this.inner === inner) this.messageHandler?.(payload);
-    });
-  }
-
-  onClose(handler: () => void): void {
-    if (this.closed) {
-      handler();
-      return;
-    }
-    this.closeHandlers.add(handler);
-  }
-
-  close(): void {
-    this.inner.close();
-    this.fireClose();
-  }
-
-  /** Keeps the client open while the current stream is reset (call before pausing the VM). */
-  suspend(): void {
-    this.suspended = true;
-  }
-
-  /** Ends a suspension: swaps in `next`, or with no replacement closes the client if the stream died. */
-  resume(next?: CdpTransport): void {
-    this.suspended = false;
-    if (!next) {
-      if (this.innerClosed) this.fireClose();
-      return;
-    }
-    const previous = this.inner;
-    this.inner = next;
-    this.innerClosed = false;
-    previous.close();
-    if (this.closed) {
-      next.close();
-      return;
-    }
-    this.watch(next);
-    if (this.messageHandler) this.onMessage(this.messageHandler);
-  }
-}
-
 export interface VsockControlSession {
   readonly ready: GuestReadyMessage;
   readonly vsockAck: string;
@@ -352,7 +259,6 @@ export interface VsockControlSession {
     expectedChromeDigest: string;
     policyDigest: string;
     requireVmgenidReseed: boolean;
-    launchChrome: boolean;
     renderProfile: RenderProfile;
     userAgent?: string;
     expectedNicCount?: number;
@@ -370,7 +276,6 @@ async function dialVsockPort5001Once(
   vsockUdsPath: string,
   timeoutMs: number,
   expectedNicCount: number,
-  expectState: GuestReadyState,
 ): Promise<{ buffered: LineBufferedSocket; vsockAck: string; ready: GuestReadyMessage }> {
   const socket = net.createConnection({ path: vsockUdsPath });
   const buffered = new LineBufferedSocket(socket);
@@ -402,11 +307,8 @@ async function dialVsockPort5001Once(
     if (parsed.type === "ERROR") {
       throw new GuestRebindError(parsed.code, parsed.message);
     }
-    if (parsed.type !== "GUEST_READY" || parsed.state !== expectState) {
-      throw new GuestRebindError("invalid_ready_frame", `expected ${expectState} guest, got: ${readyLine}`);
-    }
-    if (expectState === "RESTORED" && parsed.chromeReady !== true) {
-      throw new GuestRebindError("chrome_not_ready", "restored guest reported no live Chrome");
+    if (parsed.type !== "GUEST_READY" || parsed.state !== "UNBOUND") {
+      throw new GuestRebindError("invalid_ready_frame", `expected UNBOUND guest, got: ${readyLine}`);
     }
     if (parsed.protocol !== GUEST_INIT_PROTOCOL) {
       throw new GuestRebindError(
@@ -429,34 +331,6 @@ async function dialVsockPort5001Once(
   }
 }
 
-/**
- * Best-effort: asks the guest to drop its clean page cache (before a hibernation snapshot). Returns false
- * when the guest refused, failed, or predates the maintenance port; callers go on either way.
- */
-export async function dropGuestPageCache(vsockUdsPath: string, timeoutMs: number): Promise<boolean> {
-  const socket = net.createConnection({ path: vsockUdsPath });
-  const buffered = new LineBufferedSocket(socket);
-  try {
-    await once(socket, "connect");
-    buffered.writeLine(`CONNECT ${VSOCK_MAINTENANCE_PORT}`);
-    if (!(await buffered.readLine(timeoutMs)).startsWith("OK ")) return false;
-    buffered.writeLine(JSON.stringify({ type: "DROP_CACHES" }));
-    const reply: unknown = JSON.parse(await buffered.readLine(timeoutMs));
-    return (
-      typeof reply === "object" &&
-      reply !== null &&
-      "type" in reply &&
-      reply.type === "CACHES_DROPPED" &&
-      "ok" in reply &&
-      reply.ok === true
-    );
-  } catch {
-    return false;
-  } finally {
-    buffered.destroy();
-  }
-}
-
 export async function connectVsockControl(
   vsockUdsPath: string,
   options: {
@@ -464,7 +338,6 @@ export async function connectVsockControl(
     isVmmAlive?: () => boolean;
     retryIntervalMs?: number;
     expectedNicCount?: number;
-    expectState?: GuestReadyState;
   },
 ): Promise<VsockControlSession> {
   const started = performance.now();
@@ -482,7 +355,6 @@ export async function connectVsockControl(
         vsockUdsPath,
         remainingMs,
         expectedNicCount,
-        options.expectState ?? "UNBOUND",
       );
       const handshakeMs = Math.max(1, Math.round(performance.now() - started));
 
@@ -536,7 +408,6 @@ export async function connectVsockControl(
             hostTimeMs: Date.now(),
             entropyHex,
             requireVmgenidReseed: params.requireVmgenidReseed,
-            launchChrome: params.launchChrome,
             renderProfile: params.renderProfile,
             ...(params.userAgent ? { userAgent: params.userAgent } : {}),
           };

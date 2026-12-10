@@ -43,11 +43,7 @@ import {
 } from "../src/manifest.ts";
 import { createMockFirecrackerSpawner, type MockFirecrackerInstance } from "../src/mock-vmm.ts";
 import type { NetnsSystemAdapter } from "../src/netns-egress.ts";
-import {
-  buildFirecrackerSpawnCommand,
-  createRealFirecrackerSpawner,
-  MIN_FIRECRACKER_MEM_SIZE_MIB,
-} from "../src/provider.ts";
+import { createRealFirecrackerSpawner, MIN_FIRECRACKER_MEM_SIZE_MIB } from "../src/provider.ts";
 import type { VcpuAffinityRequest } from "../src/vcpu-affinity.ts";
 
 describe("packages/sandbox FirecrackerLeaseProvider", () => {
@@ -818,7 +814,7 @@ int main(void) {
     }
   });
 
-  test("enforces 768 MiB Firecracker RAM floor (512 MiB rejected) and propagates opt-in enableMemoryMerge", async () => {
+  test("enforces 768 MiB Firecracker RAM floor (512 MiB rejected)", async () => {
     const manifest = signCohortManifest(buildManifestPayload(), keyPair.privateKeyPem);
     expect(MIN_FIRECRACKER_MEM_SIZE_MIB).toBe(768);
     expect(
@@ -831,42 +827,6 @@ int main(void) {
           spawnVmm: createMockFirecrackerSpawner({ chromeDigest }),
         }),
     ).toThrow(RangeError);
-
-    const observedMergeFlags: boolean[] = [];
-    const baseSpawner = createMockFirecrackerSpawner({ chromeDigest });
-    const provider = new FirecrackerLeaseProvider({
-      manifest,
-      manifestPublicKeyPem: keyPair.publicKeyPem,
-      bootStrategy: "cold_vm",
-      memSizeMib: 768,
-      enableMemoryMerge: true,
-      spawnVmm: async (req) => {
-        observedMergeFlags.push(Boolean(req.enableMemoryMerge));
-        return baseSpawner(req);
-      },
-    });
-    try {
-      const deadline = Date.now() + 10_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "fc-ksm-test",
-          engineDigest: chromeDigest,
-          renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [targetOrigin] },
-          deadlineMs: deadline,
-        },
-        "req-ksm-1",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease } = await provider.ready(pending);
-      expect(observedMergeFlags).toEqual([true]);
-      expect(provider.getSandboxTrace(lease.leaseId)?.memoryMergeEnabled).toBe(true);
-      await provider.end(lease.leaseId, lease.generation, "completed");
-    } finally {
-      await provider.close();
-    }
   });
 
   test("guest/init.c includes WebRTC UDP block, strict prefs checks, 15s ready timeout, EWMH _NET_WORKAREA, Lavapipe, and Xvfb; build-rootfs installs x11-utils", async () => {
@@ -1109,7 +1069,7 @@ int main(void) {
     }
   });
 
-  test("init.c passes -noreset to Xvfb and KSM memory merge requires the prctl-merge helper", () => {
+  test("init.c passes -noreset to Xvfb and reaps zombies without blocking", () => {
     const initSrc = readFileSync(resolve(import.meta.dir, "../guest/init.c"), "utf8");
     const xvfbSectionStart = initSrc.indexOf("start_guest_xvfb");
     const xvfbSectionEnd = initSrc.indexOf("bring_up_loopback");
@@ -1126,52 +1086,5 @@ int main(void) {
     expect(pumpFn).toContain("poll(pfds, 2, -1)");
     expect(pumpFn).not.toContain("30000");
     expect(initSrc).toContain("waitpid(-1, NULL, WNOHANG)");
-
-    const prctlSrc = readFileSync(resolve(import.meta.dir, "../host/prctl-merge.c"), "utf8");
-    expect(prctlSrc).toContain("SPDX-License-Identifier: Apache-2.0");
-    expect(prctlSrc).toContain("#ifndef PR_SET_MEMORY_MERGE");
-    expect(prctlSrc).toContain("#define PR_SET_MEMORY_MERGE 67");
-    expect(prctlSrc).toContain("prctl(PR_SET_MEMORY_MERGE, 1, 0, 0, 0)");
-    expect(prctlSrc).toContain("execvp(argv[1], &argv[1])");
-
-    const tmpBinDir = mkdtempSync(join(tmpdir(), "belljar-prctl-merge-test-"));
-    try {
-      const fakePrctlBin = join(tmpBinDir, "prctl-merge");
-      writeFileSync(fakePrctlBin, '#!/bin/sh\nexec "$@"\n');
-      chmodSync(fakePrctlBin, 0o755);
-
-      const withBin = buildFirecrackerSpawnCommand(
-        "/usr/local/bin/firecracker",
-        { apiSocketPath: "/tmp/fc.sock", id: "vm-1", enableMemoryMerge: true },
-        { platform: "linux", prctlMergeBinaryPath: fakePrctlBin, env: {} },
-      );
-      expect(withBin.ksmWrapper).toBe("prctl-merge");
-      expect(withBin.command).toBe(fakePrctlBin);
-      expect(withBin.args).toEqual([
-        "/usr/local/bin/firecracker",
-        "--api-sock",
-        "/tmp/fc.sock",
-        "--id",
-        "vm-1",
-      ]);
-
-      expect(() =>
-        buildFirecrackerSpawnCommand(
-          "/usr/local/bin/firecracker",
-          { apiSocketPath: "/tmp/fc.sock", id: "vm-1", enableMemoryMerge: true },
-          { platform: "linux", prctlMergeBinaryPath: join(tmpBinDir, "missing-bin"), env: {} },
-        ),
-      ).toThrow(/requires the prctl-merge helper/);
-
-      const disabled = buildFirecrackerSpawnCommand(
-        "/usr/local/bin/firecracker",
-        { apiSocketPath: "/tmp/fc.sock", id: "vm-1", enableMemoryMerge: false },
-        { platform: "linux", prctlMergeBinaryPath: fakePrctlBin, env: {} },
-      );
-      expect(disabled.ksmWrapper).toBe("none");
-      expect(disabled.command).toBe("/usr/local/bin/firecracker");
-    } finally {
-      rmSync(tmpBinDir, { recursive: true, force: true });
-    }
   });
 });

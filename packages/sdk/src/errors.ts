@@ -7,7 +7,7 @@ export interface LeaseRefusal {
   readonly retryAfterMs?: number;
 }
 
-/** The provider refused a lease (`browser.open()`/`resume()`/`fork()`); `retryAfterMs` hints when to retry. */
+/** The provider refused a lease (`browser.open()`/`fork()`); `retryAfterMs` hints when to retry. */
 export class LeaseRefusedError extends BelljarError {
   readonly code = "lease_refused";
   readonly outcome: LeaseRefusal["outcome"];
@@ -26,7 +26,7 @@ export class LeaseRefusedError extends BelljarError {
 /** Why a session stopped: its retirement reason, or `gate_ended` when an `onGate` hook returned `end()`. */
 export type SessionClosedReason = RetirementReason | "gate_ended";
 
-/** Thrown by every call on a session (or parked session) that is closed or closing. */
+/** Thrown by every call on a session that is closed or closing. */
 export class SessionClosedError extends BelljarError {
   readonly code = "session_closed";
   readonly reason: SessionClosedReason;

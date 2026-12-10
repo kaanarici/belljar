@@ -20,7 +20,7 @@ Belljar gives your agent a real headless Google Chrome and keeps four promises a
 - **Every action leaves a receipt.** Clicks, fills and network calls produce structured receipts you can sign with your own Ed25519 key.
 - **Recorded runs replay without an LLM.** A signed trace compiles to deterministic steps that fail closed when the page drifts.
 
-It runs on your laptop, behind a router on your own servers, or, on Linux with `/dev/kvm`, inside Firecracker microVMs that can be forked and hibernated (experimental).
+It runs on your laptop, behind a router on your own servers, or, on Linux with `/dev/kvm`, inside single-use Firecracker microVMs (experimental).
 
 > **Status:** v0.1, pre-release. Not on npm yet; run it from a clone. APIs may change.
 >
@@ -44,10 +44,7 @@ All numbers come from pre-release builds on the hardware named in [docs/BENCHMAR
 | What                                       | Result                                                                                                                                                                                                                                                                                           |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Real-Chrome self-check (`oracle --strict`) | 55/55 signals match on macOS Chrome 158; GPU-less Linux compares 50 of 55 (no WebGL). It compares Belljar against the same headless Chrome binary launched without automation, so it checks that Belljar adds no CDP drift. It does not show that a site's anti-bot system will let you through. |
-| Live microVM fork density                  | 41 idle Chrome microVMs (40 clones + source on a 3-element page) at 43.1 MiB/clone PSS, excluding the shared `/dev/shm` fork snapshot; 768 MiB guest floor. 15 GiB / 8 vCPU `/dev/kvm` host. Clones share one tenant's state, so this is same-principal fan-out, not multi-tenant packing.       |
-| Fork latency                               | 522-540 ms settled fork (n = 2); 1.6-2.6 s for the first fork after boot. RAM, JS heap and DOM carry over without a reload.                                                                                                                                                                      |
 | Warm checkout                              | 47 ms median (n = 5, 768 MiB guest) from a full `base_snapshot` pool. Refilling the pool takes ~5.5 s in the background; a cold microVM boot with Chrome takes ~2.3 s with a warm page cache.                                                                                                    |
-| Hibernation                                | 0 MiB RAM while asleep (704 MiB sparse snapshot on disk), 427 ms to hibernate, 202 ms to wake from a warm page cache, no page reload.                                                                                                                                                            |
 | Action cost                                | 7 CDP commands per click (~95-98 ms median on a local fixture, down from 13 / 158 ms). Diff snapshots cut 93.9% of tokens on a local fixture, where tokens are counted as characters / 4.                                                                                                        |
 | Runtime npm dependencies                   | 0, enforced by `bun run check:boundaries`.                                                                                                                                                                                                                                                       |
 
@@ -127,12 +124,12 @@ await session.act({ op: "fill", target: "@e7", secret: "db_pw" }); // @e7: the p
 
 The value is redacted from receipts, snapshots and traces. Requests that carry it to another origin are blocked and reported, including URL-encoded and base64 copies. Other transformations (encryption, splitting, compression) are not detected, so keep the allow-list tight.
 
-### Forks, speculative branches, parked sessions
+### Forks and speculative branches
 
-What `fork()` copies depends on the backend. On Firecracker it clones the whole microVM: RAM, JS heap and DOM, copy-on-write. On local Chrome it opens fresh browsers and replays cookies, storage and open tabs; page memory is not carried over. Firecracker forks and hibernation are experimental and need Linux with `/dev/kvm`.
+`fork()` opens fresh isolated browsers (local Chrome or new microVMs) and replays the parent's cookies, storage and open tabs into each one. Page memory is not carried over, so every clone loads its pages again.
 
 ```ts
-import { createBrowser, createParkedSession, raceSession } from "@belljar/sdk";
+import { createBrowser, raceSession } from "@belljar/sdk";
 
 await using browser = createBrowser();
 await using session = await browser.open({ allow: ["https://example.com"] });
@@ -144,9 +141,6 @@ const { winnerIndex, value } = await raceSession(session, [
   (s) => s.goto("https://example.com/plan-a").then(() => s.snapshot()),
   (s) => s.goto("https://example.com/plan-b").then(() => s.snapshot()),
 ]); // branches are read-only by default; the parent is untouched
-
-// Hibernates after 60 s idle and wakes on the next call.
-const parked = createParkedSession(browser, session, { idleHibernateMs: 60_000 });
 ```
 
 ### Record once, replay without an LLM
@@ -229,7 +223,7 @@ Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](exam
 ## Scope and limits
 
 - **The secret tripwire is defense in depth.** It catches known secret values, and common encodings of them, leaving for the wrong origin. It does not replace the egress allow-list or least-privilege credentials.
-- **Live forks are same-principal only.** A Firecracker fork copies memory, cookies and storage, so clones stay with the tenant that owns the source. Read-only branches block writes, but side-effecting GETs still go out.
+- **Forks are same-principal only.** A fork copies cookies and storage, so clones stay with the tenant that owns the source. Read-only branches block writes, but side-effecting GETs still go out.
 - **Firecracker needs Linux x86_64 with `/dev/kvm`.** macOS and plain Linux run the local Chrome backend, which is not a multi-tenant boundary. The microVM paths are experimental and have no automated CI on real KVM.
 - **Not an anti-bot tool.** Belljar does not solve or bypass CAPTCHAs or challenges. The self-check shows Belljar looks like the same Chrome without automation; whether a site lets that Chrome in depends on the site and your network exit.
 - **Bring your own agent and your own Chrome.** Belljar ships no LLM loop and does not bundle or redistribute Chrome ([THIRD_PARTY.md](THIRD_PARTY.md)).
@@ -238,7 +232,7 @@ Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](exam
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): glossary, topology, package graph, session lifecycle, data lifetime, threat model
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): local, single router and HA (Postgres) setups; daemon, router, MCP and `BELLJAR_*` reference; systemd and Docker
-- [docs/SANDBOX.md](docs/SANDBOX.md): Firecracker setup, `vsock_connect` vs `netns_tap`, KSM, rootfs builder
+- [docs/SANDBOX.md](docs/SANDBOX.md): Firecracker setup, `vsock_connect` vs `netns_tap`, warm pool, rootfs builder
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): every number above, with method, sample size and how to rerun it
 - [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [THIRD_PARTY.md](THIRD_PARTY.md)
 

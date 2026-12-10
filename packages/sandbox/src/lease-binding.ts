@@ -10,15 +10,13 @@ import {
   applyCoherentIdentity,
   buildCleanChromeUserAgent,
   buildCoherentIdentity,
-  CdpConnectionClosedError,
   installWorkerIdentityAutoAttach,
   QuietCdpClient,
 } from "@belljar/engine";
 import type { LeaseCustody, LeaseRecordBase } from "@belljar/engine/internal";
 import { canonicalizeJson, type SignedCohortManifest, sha256Hex } from "./manifest.ts";
-import type { MicroVmHost, MicroVmSlot, OrphanedVmCleanup, SnapshotRestore } from "./microvm.ts";
-import type { RestoredPage, SandboxReadinessTrace, SlotOrigin } from "./provider-types.ts";
-import { connectVsockControl, SwappableCdpTransport } from "./vsock-protocol.ts";
+import type { MicroVmHost, MicroVmSlot, OrphanedVmCleanup } from "./microvm.ts";
+import type { FirecrackerBootStrategy, SandboxReadinessTrace } from "./provider-types.ts";
 
 export interface ActiveSandboxLease extends LeaseRecordBase {
   activeAdmissionId?: string;
@@ -35,11 +33,6 @@ export interface BindContext {
   readonly queueMs: number;
   readonly allocateMs: number;
   readonly readyStartPerf: number;
-}
-
-export interface CdpPageInfo {
-  readonly targetId: string;
-  readonly type: string;
 }
 
 export interface LeaseBinderDeps {
@@ -68,33 +61,8 @@ function guestLaunchTimings(receipt: { chromeLaunchMs?: number; preattachMs?: nu
   };
 }
 
-function publicBootMode(origin: SlotOrigin): BootMode {
-  if (origin === "warm_vm_pool") return "warm_pool";
-  if (origin === "live_fork" || origin === "hibernation_resume") return "same_principal_reuse";
-  return "cold_spawn";
-}
-
-/**
- * Finds a restored lease's page. Requests the snapshot left paused under the source's `Fetch` sessions are
- * released first (no client will ever answer their `requestPaused`); the lease control re-enables `Fetch`.
- * Reuses the source's active tab session, or attaches to its target (else any page) if that session is gone.
- */
-async function reclaimRestoredPage(cdp: QuietCdpClient, page: RestoredPage): Promise<string> {
-  await Promise.all(page.sessionIds.map((sid) => cdp.send("Fetch.disable", undefined, sid).catch(() => {})));
-  const alive = await cdp.send("Target.getTargetInfo", undefined, page.sessionId).then(
-    () => true,
-    () => false,
-  );
-  if (alive) return page.sessionId;
-  const { targetInfos = [] } = await cdp.send<{ targetInfos?: CdpPageInfo[] }>("Target.getTargets");
-  const pages = targetInfos.filter((t) => t.type === "page");
-  const target = pages.find((t) => t.targetId === page.targetId) ?? pages[0];
-  if (!target) throw new Error("restored Chrome has no page target");
-  const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", {
-    targetId: target.targetId,
-    flatten: true,
-  });
-  return sessionId;
+function publicBootMode(strategy: FirecrackerBootStrategy): BootMode {
+  return strategy === "warm_vm_pool" ? "warm_pool" : "cold_spawn";
 }
 
 /** Boots a lease's microVM and runs the generation-fenced guest bind that makes it ready. */
@@ -102,17 +70,15 @@ export class LeaseBinder {
   constructor(private readonly deps: LeaseBinderDeps) {}
 
   /**
-   * Boots (or restores) a VM for an `allocated` lease, keeping custody of it on the record throughout so a
+   * Boots a VM for an `allocated` lease, keeping custody of it on the record throughout so a
    * concurrent `end()` reaps it. Throws if the lease ended meanwhile.
    */
   async bootFor(
     leaseId: string,
     record: ActiveSandboxLease,
-    strategy: SlotOrigin,
-    restore?: SnapshotRestore,
+    strategy: FirecrackerBootStrategy,
   ): Promise<MicroVmSlot> {
     const bootPromise = this.deps.vms.boot(strategy, record.spec.deadlineMs, {
-      ...(restore ? { restore } : {}),
       onUnreaped: (cleanup) => {
         record.unreapedCleanup = cleanup;
       },
@@ -126,9 +92,7 @@ export class LeaseBinder {
     }
     if (!record.slot) record.slot = booted;
     if (record.endingPromise || record.machine.state !== "allocated" || this.deps.isClosing()) {
-      throw new Error(
-        `Lease ${leaseId} ended concurrently during ${restore ? "snapshot restore" : "microVM boot"}`,
-      );
+      throw new Error(`Lease ${leaseId} ended concurrently during microVM boot`);
     }
     booted.admissionSlotId = leaseId;
     return booted;
@@ -171,9 +135,8 @@ export class LeaseBinder {
       expectedChromeDigest: manifest.payload.chromeDigest,
       policyDigest,
       // Every base_snapshot tenant restores one template memory image: refuse it unless the guest CRNG
-      // provably reseeded. Fork / resume clones keep one principal's own live RNG state by design.
+      // provably reseeded.
       requireVmgenidReseed: slot.bootStrategy === "base_snapshot",
-      launchChrome: slot.restoredPage === undefined,
       renderProfile: record.spec.renderProfile,
       expectedNicCount: slot.egress.transport === "netns_tap" ? 1 : 0,
       ...(userAgent ? { userAgent } : {}),
@@ -185,11 +148,7 @@ export class LeaseBinder {
     const pinned = await vms.applyAffinity(slot.id, slot.vmm.pid, "pinned_steady");
     if (pinned) slot.vcpuAffinityPhase = pinned;
 
-    slot.cdpTransport = new SwappableCdpTransport(bindRes.transport);
-    const cdp = new QuietCdpClient(
-      slot.cdpTransport,
-      slot.restoredPage ? { initialMessageId: slot.restoredPage.cdpMessageIdFloor } : {},
-    );
+    const cdp = new QuietCdpClient(bindRes.transport);
     slot.cdp = cdp;
 
     const contextStart = performance.now();
@@ -212,19 +171,14 @@ export class LeaseBinder {
     let workerAutoAttachOff: (() => void) | undefined;
     let preattachedTargetReused = false;
 
-    const reusableSessionId = slot.restoredPage
-      ? await reclaimRestoredPage(cdp, slot.restoredPage)
-      : bound.chromePrewarmed && bound.preattachedSessionId
-        ? bound.preattachedSessionId
-        : undefined;
+    const reusableSessionId =
+      bound.chromePrewarmed && bound.preattachedSessionId ? bound.preattachedSessionId : undefined;
     if (reusableSessionId) {
       try {
         workerAutoAttachOff = await applyIdentity(reusableSessionId);
         activeSessionId = reusableSessionId;
         preattachedTargetReused = true;
-      } catch (error) {
-        // A restored page must survive intact; never silently swap it for a blank target.
-        if (slot.restoredPage) throw error;
+      } catch {
         // Strict fail-closed fallback: pre-attached target was not healthy; create a clean blank target.
         workerAutoAttachOff = undefined;
       }
@@ -281,7 +235,6 @@ export class LeaseBinder {
       preattachedTargetReused,
       vsockControlPath: slot.vmm.vsockUdsPath,
       vmmPid: slot.vmm.pid,
-      memoryMergeEnabled: vms.enableMemoryMerge,
       egressTransport: slot.egress.transport,
       ...(slot.egress.transport === "netns_tap"
         ? {
@@ -294,8 +247,7 @@ export class LeaseBinder {
       ...(slot.vcpuAffinityPhase ? { vcpuAffinityPhase: slot.vcpuAffinityPhase } : {}),
       ...(bound.clockSynced !== undefined ? { clockSynced: bound.clockSynced } : {}),
       ...(bound.clockSkewMs !== undefined ? { clockSkewMs: bound.clockSkewMs } : {}),
-      // A restored page keeps its source's Chrome: its launch timing would be stale.
-      ...(slot.restoredPage ? {} : guestLaunchTimings(slot.prewarmed ?? bound)),
+      ...guestLaunchTimings(slot.prewarmed ?? bound),
       phasesMs: {
         manifestVerifyMs: verifyMs,
         vmmSpawnMs: slot.vmmSpawnMs,
@@ -305,48 +257,5 @@ export class LeaseBinder {
       },
     };
     return result;
-  }
-
-  /**
-   * Re-establishes a running source's control stream after a snapshot (Firecracker resets vsock streams on
-   * snapshot): drops the old stream, re-dials (guest answers RESTORED), re-binds the same lease generation,
-   * and swaps the stream under the existing CDP client. The guest discards Chrome output from the gap, so
-   * calls still in flight are rejected (retryable `stream_swapped`) and the owner control releases requests
-   * paused in the gap. On failure the client is closed (fail closed).
-   */
-  async reattachSource(leaseId: string, record: ActiveSandboxLease, slot: MicroVmSlot): Promise<void> {
-    const transport = slot.cdpTransport;
-    if (!transport) return;
-    try {
-      slot.controlSession.close();
-      const vmm = slot.vmm;
-      const session = await connectVsockControl(vmm.vsockUdsPath, {
-        deadlineMs: Date.now() + 10_000,
-        isVmmAlive: () => vmm.isAlive(),
-        expectState: "RESTORED",
-      });
-      slot.controlSession = session;
-      const { manifestDigest } = this.deps.verifyCohort(record.spec.renderProfile);
-      const res = await session.bind({
-        leaseId,
-        generation: record.machine.generation,
-        imageDigest: manifestDigest,
-        expectedChromeDigest: this.deps.manifest.payload.chromeDigest,
-        policyDigest: sha256Hex(canonicalizeJson(record.spec.egressPolicy)),
-        requireVmgenidReseed: false,
-        launchChrome: false,
-        renderProfile: record.spec.renderProfile,
-        timeoutMs: 10_000,
-      });
-      slot.cdp?.rejectPending(
-        new CdpConnectionClosedError("stream_swapped", "CDP reply lost while the VM was snapshotted"),
-      );
-      transport.resume(res.transport);
-    } catch (error) {
-      transport.resume();
-      transport.close();
-      throw error;
-    }
-    await record.ownerControl?.resetInterception().catch(() => {});
   }
 }

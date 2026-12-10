@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +15,6 @@ import {
   type IssueControlTokenOptions,
   type LeaseProvider,
   type LeaseStatus,
-  type MemoryForkProvider,
   type PendingLease,
   type ReadyLease,
   type ReadyResult,
@@ -28,7 +27,6 @@ import {
 import { capacityFromAdmission, LeaseCustody, refuseAcquire } from "@belljar/engine/internal";
 import { type ActiveSandboxLease, LeaseBinder } from "./lease-binding.ts";
 import { ManifestVerificationError, type SignedCohortManifest, verifyCohortManifest } from "./manifest.ts";
-import { MemoryForker } from "./memory-fork.ts";
 import { MicroVmHost, type MicroVmSlot } from "./microvm.ts";
 import { validateNetnsEgressPolicy } from "./netns-egress.ts";
 import type { PrewarmAssetsOptions, PrewarmAssetsResult } from "./prewarm.ts";
@@ -37,15 +35,9 @@ import {
   detectHostCapacity,
   type FirecrackerBootStrategy,
   type FirecrackerLeaseProviderOptions,
-  type ForkLeaseOptions,
-  type HibernatedVmSnapshot,
-  type HibernateLeaseOptions,
-  MIB,
   MIN_FIRECRACKER_MEM_SIZE_MIB,
-  type ResumeHibernatedLeaseOptions,
   type SandboxReadinessTrace,
 } from "./provider-types.ts";
-import { SnapshotStore } from "./snapshot-store.ts";
 import { GUEST_INIT_PROTOCOL } from "./vsock-protocol.ts";
 import { WarmPool } from "./warm-pool.ts";
 
@@ -54,31 +46,15 @@ export {
   detectHostCapacity,
   type FirecrackerBootStrategy,
   type FirecrackerLeaseProviderOptions,
-  type ForkLeaseOptions,
-  type ForkRefusalReason,
-  ForkSecurityError,
-  type HibernatedVmSnapshot,
-  type HibernateLeaseOptions,
-  HibernationError,
-  type HibernationRefusalReason,
-  MAX_FORK_COUNT,
   MIN_FIRECRACKER_MEM_SIZE_MIB,
-  type ResumeHibernatedLeaseOptions,
   type SandboxReadinessTrace,
-  type SlotOrigin,
   type SpawnVmmRequest,
   UnreapedVmmBootError,
   type VmmProcessHandle,
   type VmmSpawner,
 } from "./provider-types.ts";
-export { sharedMemoryForkParent } from "./snapshot-store.ts";
-export {
-  buildFirecrackerSpawnCommand,
-  createRealFirecrackerSpawner,
-  resolvePrctlMergeBinary,
-} from "./vmm-spawner.ts";
+export { buildFirecrackerSpawnCommand, createRealFirecrackerSpawner } from "./vmm-spawner.ts";
 
-const DEFAULT_HIBERNATION_TTL_MS = 60 * 60_000;
 /** Measured idle PSS of a warm Chrome 159 microVM (768 MiB guest); a base-snapshot pool VM measures ~510 MiB. */
 const MEASURED_WARM_VM_PSS_MIB = 625;
 
@@ -91,7 +67,7 @@ const FIRECRACKER_HOST_ADMISSION_DEFAULTS = {
   perLeaseWarmCores: 0.01,
 } satisfies HostAdmissionOptions;
 
-export class FirecrackerLeaseProvider implements LeaseProvider, MemoryForkProvider {
+export class FirecrackerLeaseProvider implements LeaseProvider {
   private readonly manifest: SignedCohortManifest;
   private readonly manifestPublicKeyPem: string;
   private readonly verifyManifestFilesOnDisk: boolean;
@@ -102,10 +78,8 @@ export class FirecrackerLeaseProvider implements LeaseProvider, MemoryForkProvid
   private readonly runtimeDir: string;
   private readonly ownsRuntimeDir: boolean;
   private readonly admission: HostAdmissionController;
-  private readonly snapshots: SnapshotStore;
   private readonly vms: MicroVmHost;
   private readonly binder: LeaseBinder;
-  private readonly forker: MemoryForker;
 
   private readonly custody: LeaseCustody<ActiveSandboxLease>;
   private readonly pool: WarmPool;
@@ -167,18 +141,12 @@ export class FirecrackerLeaseProvider implements LeaseProvider, MemoryForkProvid
       });
     }
 
-    this.snapshots = new SnapshotStore(
-      options.snapshotDir ?? join(this.runtimeDir, "snapshots"),
-      options.forkSnapshotDir,
-      (this.memSizeMib + 64) * MIB,
-      options.hibernationKey ?? randomBytes(32),
-    );
     const isClosing = () => this.closing || this.closed;
     this.vms = new MicroVmHost(options, {
       runtimeDir: this.runtimeDir,
       memSizeMib: this.memSizeMib,
       admission: this.admission,
-      snapshots: this.snapshots,
+      snapshotDir: options.snapshotDir ?? join(this.runtimeDir, "snapshots"),
       verifyCohort: () => this.verifyCohort(),
       isClosing,
     });
@@ -194,22 +162,12 @@ export class FirecrackerLeaseProvider implements LeaseProvider, MemoryForkProvid
       verifyCohort: () => this.verifyCohort(),
       isClosing,
     });
-    const binderDeps = {
+    this.binder = new LeaseBinder({
       custody: this.custody,
       vms: this.vms,
       manifest: this.manifest,
       verifyCohort: (renderProfile?: RenderProfile) => this.verifyCohort(renderProfile),
       isClosing,
-    };
-    this.binder = new LeaseBinder(binderDeps);
-    this.forker = new MemoryForker({
-      ...binderDeps,
-      binder: this.binder,
-      admission: this.admission,
-      snapshots: this.snapshots,
-      maxConcurrent: this.maxConcurrent,
-      memSizeMib: this.memSizeMib,
-      hibernationTtlMs: options.hibernationTtlMs ?? DEFAULT_HIBERNATION_TTL_MS,
     });
   }
 
@@ -221,9 +179,9 @@ export class FirecrackerLeaseProvider implements LeaseProvider, MemoryForkProvid
     return [...this.vms.trackedVmmPids];
   }
 
-  /** Snapshot directories still on disk (base, in-flight fork, hibernated, or held by a restored VM). */
+  /** Snapshot directories still on disk (the base snapshot while it lives). */
   get liveSnapshotDirs(): string[] {
-    return this.snapshots.liveDirs;
+    return this.vms.liveSnapshotDirs;
   }
 
   getAdmissionSnapshot(): HostAdmissionSnapshot {
@@ -428,76 +386,11 @@ export class FirecrackerLeaseProvider implements LeaseProvider, MemoryForkProvid
   }
 
   /**
-   * Phase 0: eagerly builds the shared pre-Chrome base snapshot (`bootStrategy: "base_snapshot"`).
+   * Eagerly builds the shared pre-Chrome base snapshot (`bootStrategy: "base_snapshot"`).
    * Every lease restores a private CoW clone of it and launches a brand-new Chrome inside.
    */
   prepareBaseSnapshot(): Promise<void> {
     return this.vms.ensureBaseSnapshot().then(() => {});
-  }
-
-  /**
-   * Phase 1: clones a live lease (Chrome, page, cookies) into `count` same-principal leases.
-   * Fails closed before pausing the source on: cross-tenant principal, `netns_tap`, bad count, a source
-   * not ready/leased, wider egress policy, or insufficient capacity. All-or-nothing: if any clone fails,
-   * every clone is ended.
-   */
-  async forkLease(leaseId: string, count: number, options: ForkLeaseOptions): Promise<ReadyLease[]> {
-    const results = await this.forker.fork(leaseId, count, options);
-    return results.map((r) => r.lease);
-  }
-
-  /** `MemoryForkProvider` hook for `@belljar/sdk` `session.fork()`. */
-  async forkMemoryLease(lease: ReadyLease, count: number, spec: SessionSpec): Promise<ReadyResult[]> {
-    return this.forker.fork(lease.leaseId, count, {
-      principalId: spec.principalId,
-      egressPolicy: spec.egressPolicy,
-      deadlineMs: spec.deadlineMs,
-    });
-  }
-
-  /**
-   * Phase 2: snapshots a live lease into a private hibernation dir with an HMAC-authenticated manifest,
-   * then retires the lease (VMM killed and reaped, admission released: 0 RAM while hibernated).
-   */
-  hibernateLease(leaseId: string, options: HibernateLeaseOptions): Promise<HibernatedVmSnapshot> {
-    return this.forker.hibernate(leaseId, options);
-  }
-
-  /** A hibernated snapshot once its background compaction settled, with the allocated size after it. */
-  getHibernatedSnapshot(snapshotId: string): Promise<HibernatedVmSnapshot | undefined> {
-    return this.snapshots.compactedSnapshot(snapshotId);
-  }
-
-  /** `MemoryForkProvider` hook for `@belljar/sdk` `session.hibernate()`. */
-  async hibernateMemoryLease(lease: ReadyLease, ttlMs: number): Promise<string> {
-    const snap = await this.forker.hibernate(lease.leaseId, { principalId: lease.principalId, ttlMs });
-    return snap.snapshotId;
-  }
-
-  /** `MemoryForkProvider` hook for `@belljar/sdk` `browser.resume()`. */
-  resumeMemoryLease(snapshotRef: string, spec: SessionSpec, requestId: string): Promise<ReadyResult> {
-    return this.forker.resume(snapshotRef, {
-      principalId: spec.principalId,
-      egressPolicy: spec.egressPolicy,
-      deadlineMs: spec.deadlineMs,
-      requestId,
-    });
-  }
-
-  /**
-   * Restores a hibernated snapshot into a fresh lease. Fails closed on unknown / expired snapshots, a wrong
-   * principal, a wider egress policy, or a manifest / file mismatch. Single-use: the snapshot is consumed
-   * once the lease is ready.
-   */
-  async resumeHibernatedLease(
-    snapshotId: string,
-    options: ResumeHibernatedLeaseOptions,
-  ): Promise<ReadyLease> {
-    return (await this.forker.resume(snapshotId, options)).lease;
-  }
-
-  deleteHibernatedSnapshot(snapshotId: string): boolean {
-    return this.snapshots.deleteHibernated(snapshotId);
   }
 
   issueControlToken(
@@ -590,13 +483,12 @@ export class FirecrackerLeaseProvider implements LeaseProvider, MemoryForkProvid
   }
 
   /**
-   * Reconciles crash leftovers: `vm-*` working directories not owned by an active lease or warm VM slot,
-   * `base-*` / `fork-*` / `hib-*` snapshot dirs this provider does not hold, and `/dev/shm` fork dirs of dead
-   * processes. Call it at startup; it assumes this provider alone owns `runtimeDir`, `snapshotDir` and
-   * `forkSnapshotDir`.
+   * Reconciles crash leftovers: `vm-*` working directories not owned by an active lease or warm VM slot, and
+   * `base-*` snapshot dirs this provider does not hold. Call it at startup; it assumes this provider alone
+   * owns `runtimeDir` and `snapshotDir`.
    */
   reconcileOrphans(): string[] {
-    return [...this.vms.reconcileWorkDirs(), ...this.snapshots.reconcile()];
+    return [...this.vms.reconcileWorkDirs(), ...this.vms.reconcileSnapshotDirs()];
   }
 
   close(): Promise<void> {
@@ -642,14 +534,10 @@ export class FirecrackerLeaseProvider implements LeaseProvider, MemoryForkProvid
       );
     }
     await Promise.all(tasks);
-    await this.snapshots.releaseAll();
+    this.vms.releaseBaseSnapshot();
 
-    try {
-      if (errors.length > 0) {
-        throw new IncompleteCloseError("FirecrackerLeaseProvider", errors);
-      }
-    } finally {
-      this.snapshots.removeIdleForkRoot();
+    if (errors.length > 0) {
+      throw new IncompleteCloseError("FirecrackerLeaseProvider", errors);
     }
 
     if (this.ownsRuntimeDir && !this.vms.hasActiveWorkDirs && existsSync(this.runtimeDir)) {

@@ -104,7 +104,7 @@ This uses the site list from the BrowserArena stealth panel with Belljar's own h
 
 **Reproduce.** Open each URL once with the settings above and record HTTP status, visible text length, snapshot node count and `session.detectHandoff()`. For a reproducible public-web number you can rerun today, use `bun run bench:live` (30-site matrix, same classification).
 
-## Linux KVM speed and density
+## Linux KVM speed and memory
 
 All rows: Linux KVM host, Firecracker microVMs with 2 vCPU, `vsock_connect` (0 NICs), targets served on host loopback.
 
@@ -121,23 +121,13 @@ Firecracker daemon with a warm pool of 3 microVMs, Chrome pre-launched inside ea
 
 - With N = 6, the p95 column is the slowest of six samples.
 - **What 3.2 ms means.** It's the time until the daemon returns the provisional `200 { reaping: true }`, after revoking the lease's grants and egress. VM teardown continues in the background. A synchronous `DELETE?sync=1` took **98 ms** p50 (N=3) in the same session.
-- **26.6 ms vs 40 ms.** [SANDBOX.md](SANDBOX.md#multi-vm-packing-and-ksm-pr_set_memory_merge) reports `ready` p50 = **40.0 ms** at N=1. That earlier run opened a fresh tab with `Target.createTarget` during `ready`. The 26.6 ms run reuses a blank tab attached while the VM was warming (6/6 reused). Both are warm-pool hits on the same hardware.
+- **26.6 ms vs 40 ms.** [SANDBOX.md](SANDBOX.md#multi-vm-packing) reports `ready` p50 = **40.0 ms** at N=1. That earlier run opened a fresh tab with `Target.createTarget` during `ready`. The 26.6 ms run reuses a blank tab attached while the VM was warming (6/6 reused). Both are warm-pool hits on the same hardware.
 - **Under load it's slower.** In the same session, a run without waiting for refill gave `create → ready` p50 = 69.4 ms (p95 163 ms) and a total of 290.5 ms p50 using `waitUntil: "load"`.
 - A cold microVM (no warm pool) takes about **2.3 s** to `ready` with a warm host page cache, and **3.3 s** with a cold one (see SANDBOX.md).
 
-### KSM memory density: 3.01×
+### Idle warm-pool memory: 625 MiB per VM
 
-`N=8` microVMs, 768 MiB each, idle Chrome 159 in the warm pool, all 8 started together:
-
-| Config                                 | Per-VM idle PSS (median) | Total PSS       | `ready` p50 / p95    |
-| -------------------------------------- | ------------------------ | --------------- | -------------------- |
-| KSM off                                | 625.3 MiB                | 5,003.9 MiB     | 88.2 / 145.7 ms      |
-| Host KSM on, plain Firecracker         | 627.8 MiB (0 B merged)   | 5,022.9 MiB     | not measured         |
-| **KSM on + `enableMemoryMerge: true`** | **208.0 MiB**            | **1,676.5 MiB** | **446.1 / 543.5 ms** |
-
-- **3.01×** density = 625 → 208 MiB per VM.
-- It costs wake-up latency: copy-on-write faults raise `ready` p50 from 88 to 446 ms when all 8 wake at once.
-- Cross-VM page merging carries known Flush+Reload side-channel risk. `enableMemoryMerge` defaults to `false`. Reserve it for idle standby pools or single-tenant hosts.
+`N=8` microVMs, 768 MiB each, idle Chrome 159 in the warm pool, all 8 started together: **625.3 MiB** median idle PSS per VM (**5,003.9 MiB** total), `ready` p50 / p95 **88.2 / 145.7 ms**. Every VM is an independent single-use guest; no pages are shared across tenants.
 
 ### Host page-cache prewarm: 30.1× and 19.6×
 
@@ -152,25 +142,17 @@ These ratios measure the host page cache itself. Any full read warms it. The hel
 
 **Reproduce:** `sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'; ./prewarm-cache vmlinux rootfs.ext4; ./prewarm-cache vmlinux rootfs.ext4`.
 
-### Fork, checkout and hibernation
+### Tenant-safe checkout from the `base_snapshot` pool
 
-Linux KVM host (15 GiB RAM, 8 vCPU), Firecracker v1.18, guest Chrome 159, `vsock_connect`, measured on the `belljar-guest-v1` image (2026-12-10) with stock `HostAdmissionController` defaults and no env overrides. Guests use `memSizeMib: 768` (the bench script's `--mem-mib` default). The daemon's `--fc-mem-mib` defaults to `2048`, so a daemon on defaults uses more RAM per VM than these rows. Rerun with `bun scripts/bench-kvm-density.ts --manifest <signed-manifest.json> --pub <manifest-public-key.pem> --max-clones 40`, which writes `report.md` and `report.json` and records a reason instead of a number for any phase it cannot run.
+Linux KVM host (15 GiB RAM, 8 vCPU), Firecracker v1.18, guest Chrome 159, `vsock_connect`, measured on the `belljar-guest-v1` image (2026-12-10) with stock `HostAdmissionController` defaults and no env overrides. Guests use `memSizeMib: 768`. The daemon's `--fc-mem-mib` defaults to `2048`, so a daemon on defaults uses more RAM per VM than these rows. The script that produced these rows has since been removed from the repo along with the experimental live-fork code it also measured, so there is no one-command rerun today.
 
-| Metric                                      | Result                                                                                                                                                                                              |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Live copy-on-write fork density             | **41** idle Chrome microVMs (40 clones + source on a 3-element page) at **43.1 MiB/clone** PSS (`2,491.8 MiB` total PSS), **8.6 GiB** (`8,760 MiB`) host RAM still free, `0` leaks on teardown      |
-| Fork latency (`forkLease(id, 2)`)           | **522–540 ms** settled (repeat forks, n = 2); **1.6–2.6 s** first fork after boot (**2,565 ms** under overlapping pool refill); RAM, JS heap, cookies and DOM carried over                          |
-| Warm tenant-safe checkout (`base_snapshot`) | **47.0 ms** median / **55.8 ms** max (n = 5, 5/5 pool hits, each on a full pool); fresh kernel CRNG reseed and fresh Chrome. Pool refill takes **~5.5 s** per VM in the background                  |
-| Hibernate / wake                            | **427 ms** to hibernate (`704.2 MiB` sparse / `768 MiB` logical snapshot on disk, zero pages punched out), **0 MiB** RAM while asleep, **202 ms** wake with no page reload (n = 1, warm page cache) |
-| Clock sync after 15 s pause                 | **`-1 ms`** (`base_snapshot`), **`+2 ms` / `0 ms`** (`live_fork`), **`-1 ms`** (`hibernation_resume`) against host `CLOCK_REALTIME`                                                                 |
+| Metric                                      | Result                                                                                                                                                                             |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Warm tenant-safe checkout (`base_snapshot`) | **47.0 ms** median / **55.8 ms** max (n = 5, 5/5 pool hits, each on a full pool); fresh kernel CRNG reseed and fresh Chrome. Pool refill takes **~5.5 s** per VM in the background |
+| Clock sync after 15 s pause                 | **`-1 ms`** (`base_snapshot`) against host `CLOCK_REALTIME`                                                                                                                        |
 
-- **What the clones do.** Each clone is forked from a source sitting on a 3-element fixture page, runs one tiny in-page echo, and is measured idle. Clones never navigate or load app JS, so this is a best case for copy-on-write sharing. PSS splits each shared page across every process mapping it, so per-clone PSS falls as N grows.
-- **What PSS leaves out.** Fork snapshots live in `/dev/shm` (tmpfs). Snapshot pages no clone has touched use host RAM but show up in no process's PSS, so the 43.1 MiB/clone figure excludes the shared snapshot. The host's free-RAM figure does include it.
-- **41 is where the ladder stopped**, not a measured limit: the run used `--max-clones 40`.
-- **Tenant-safe density is much lower.** An independent idle microVM costs about 625 MiB PSS without KSM (see the KSM table above). Forks share the source's memory, cookies and storage, so they are same-principal only. Checkout from the `base_snapshot` pool is the tenant-safe path.
 - **Checkout vs refill.** Every checkout sample waited for the pool to refill first, so 47 ms is the pool-hit case. With a pool of 2, a third request in a burst waits for a refill (~5.5 s). A cold microVM start without a pool is about 2.3 s with a warm host page cache (see above).
-- **Wake vs cold disk.** Wake ran right after hibernate, so the snapshot was still in the host page cache. A wake from cold disk was not measured.
-- Teardown verified `0` leaked Firecracker/Chrome PIDs, `0` leftover snapshot files, and `0` leftover `/dev/shm/belljar-fork-*` entries.
+- Teardown verified `0` leaked Firecracker/Chrome PIDs and `0` leftover snapshot files.
 
 ### Action cost
 

@@ -1,13 +1,5 @@
 import type { HookAuditEntry } from "./hook-audit.ts";
-import type {
-  ActionReceipt,
-  EgressPolicy,
-  NetworkReceipt,
-  ReadyLease,
-  ReadyResult,
-  SessionSpec,
-  TerminalOutcome,
-} from "./types.ts";
+import type { ActionReceipt, EgressPolicy, NetworkReceipt, TerminalOutcome } from "./types.ts";
 
 export interface SnapshotRect {
   x: number;
@@ -762,9 +754,6 @@ export function attachSnapshotHelpers<T extends Omit<PageSnapshot, "find" | "fin
   return base as T & Pick<PageSnapshot, "find" | "findAll">;
 }
 
-/** Fork backend: `memory` clones a whole microVM; `state` replays cookies, storage, and tabs into fresh sessions. */
-export type ForkMode = "memory" | "state";
-
 export interface ForkSessionOptions {
   /** Must be no wider than the parent's policy; defaults to the parent's policy. */
   egressPolicy?: EgressPolicy;
@@ -773,58 +762,6 @@ export interface ForkSessionOptions {
 }
 
 export interface ForkSessionMetadata {
-  forkMode: ForkMode;
   parentLeaseId: string;
   forkedAtMs: number;
-}
-
-export const HIBERNATION_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
-export const HIBERNATION_MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-
-export interface HibernateSessionOptions {
-  /** Handle lifetime; defaults to 24 hours, at most 7 days. */
-  ttlMs?: number;
-  /** 32-byte sealing key; defaults to the browser's `hibernationKey`. */
-  secretKey?: Uint8Array;
-}
-
-/**
- * Hibernated session, sealed into the AES-256-GCM `token`; every other field is bound to it as
- * authenticated data.
- *
- * - `kind: "state"`: cookies, storage, tab URLs, and egress policy live only inside the token. Any
- *   process holding the same `hibernationKey` can resume it, and it can be resumed repeatedly until it
- *   expires (each resume is a new copy of the session).
- * - `kind: "memory"`: the token references a Firecracker VM snapshot (full guest memory, unencrypted
- *   `mem.bin`) kept on the originating host by the provider that created it. Only that provider, in
- *   that process, can resume it, once; elsewhere resume fails with `snapshot_not_found`.
- */
-export interface HibernatedSessionHandle {
-  readonly version: 1;
-  readonly kind: "state" | "memory";
-  readonly principalId: string;
-  /** Origin and path of the active page (query and fragment stay encrypted). */
-  readonly url: string;
-  readonly createdAtMs: number;
-  readonly expiresAtMs: number;
-  readonly token: string;
-}
-
-export interface ResumeSessionOptions {
-  /** When set, must equal the handle's principal. */
-  principalId?: string;
-  /** Must be no wider than the hibernated session's policy. */
-  egressPolicy?: EgressPolicy;
-  ttlMs?: number;
-  secretKey?: Uint8Array;
-}
-
-/** Optional lease-provider extension for microVM memory snapshots (e.g. Firecracker). */
-export interface MemoryForkProvider {
-  /** Clones a live lease into `count` new ready leases owned by `spec.principalId`. */
-  forkMemoryLease(lease: ReadyLease, count: number, spec: SessionSpec): Promise<ReadyResult[]>;
-  /** Snapshots a live lease and returns an opaque snapshot reference; the caller also closes its session handle. */
-  hibernateMemoryLease?(lease: ReadyLease, ttlMs: number): Promise<string>;
-  /** Restores a snapshot from `hibernateMemoryLease` as a new ready lease. */
-  resumeMemoryLease?(snapshotRef: string, spec: SessionSpec, requestId: string): Promise<ReadyResult>;
 }

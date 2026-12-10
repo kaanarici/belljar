@@ -1303,26 +1303,6 @@ export class QuietBrowserControl implements BrowserControl {
     return this.closed;
   }
 
-  /** The active tab's session and every tab session this control attached (carried across memory snapshots). */
-  get tabSessionIds(): { readonly active: string; readonly all: readonly string[] } {
-    return { active: this.sessionId, all: [...this.ownedSessions] };
-  }
-
-  /**
-   * Re-arms interception after the CDP stream was swapped under this control. `Fetch.disable` releases the
-   * requests paused while the stream was down (their `requestPaused` events were lost), then the patterns are
-   * re-enabled. The egress broker still enforces policy on the released requests.
-   */
-  async resetInterception(): Promise<void> {
-    if (this.closed || this.fetchPatterns.length === 0) return;
-    await Promise.all(
-      [...this.ownedSessions].map(async (sid) => {
-        await this.#cdp.send("Fetch.disable", undefined, sid);
-        await this.#cdp.send("Fetch.enable", { patterns: this.fetchPatterns }, sid);
-      }),
-    );
-  }
-
   onClose(listener: () => void): () => void {
     if (this.closed) {
       try {

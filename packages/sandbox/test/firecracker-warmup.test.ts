@@ -241,7 +241,6 @@ describe("Firecracker warm lifecycle, page-cache prewarm, auto-refill & pre-atta
     expect(provider.liveTrackedPids).toEqual([]);
     expect(provider.getAdmissionSnapshot().slots).toEqual({
       active: 0,
-      clones: 0,
       warm: 0,
       inFlight: 0,
       total: 0,

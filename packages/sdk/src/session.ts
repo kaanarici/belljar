@@ -33,8 +33,6 @@ import {
   type HandoffEndpointStatus,
   type HandoffReason,
   type HandoffResolution,
-  type HibernatedSessionHandle,
-  type HibernateSessionOptions,
   type HookAuditEntry,
   type JavaScriptDialogEvent,
   type JavaScriptDialogPolicy,
@@ -259,13 +257,12 @@ interface IndexedNetworkRequest {
   exchange?: CapturedApiExchange;
 }
 
-/** Browser-side fork/hibernate implementation bound to the session's creating `BelljarBrowser`. */
+/** Browser-side fork implementation bound to the session's creating `BelljarBrowser`. */
 export interface SessionLineage {
   readonly forkMetadata?: ForkSessionMetadata;
   /** The policy this session's lease was created with; forks may only narrow it. */
   readonly egressPolicy: EgressPolicy;
   fork(parent: BrowserSession, count: number, options: ForkSessionOptions): Promise<BrowserSession[]>;
-  hibernate(parent: BrowserSession, options: HibernateSessionOptions): Promise<HibernatedSessionHandle>;
 }
 
 export const MAX_FORK_COUNT = 16;
@@ -444,8 +441,8 @@ export class BrowserSession {
   }
 
   /**
-   * Clones this session `count` times (1..16) under the same principal. Memory-fork providers clone
-   * the whole VM; otherwise cookies, storage, and open tabs are replayed into fresh sessions.
+   * Clones this session `count` times (1..16) under the same principal: cookies, storage, and open tabs
+   * are replayed into fresh isolated sessions.
    * `options.egressPolicy` may only narrow this session's policy. Every clone inherits this session's
    * hooks, armed before it is returned.
    */
@@ -466,16 +463,6 @@ export class BrowserSession {
       throw error;
     }
     return clones;
-  }
-
-  /**
-   * Seals cookies, storage, tabs, and egress policy into an encrypted principal-bound handle, then
-   * closes this session and reaps its browser. Resume with `browser.resume(handle)`.
-   */
-  async hibernate(options: HibernateSessionOptions = {}): Promise<HibernatedSessionHandle> {
-    this.#assertOpen();
-    await this.#ready();
-    return this.#lineage.hibernate(this, options);
   }
 
   get profileVersion(): number | undefined {

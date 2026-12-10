@@ -36,7 +36,6 @@ export type {
   ExportedApiEndpoint,
   ExportedApiSpec,
   FlightTrace,
-  ForkMode,
   ForkSessionMetadata,
   ForkSessionOptions,
   FulfillRequestInit,
@@ -53,8 +52,6 @@ export type {
   HandoffResolution,
   HandoffState,
   HandoffStatusSnapshot,
-  HibernatedSessionHandle,
-  HibernateSessionOptions,
   HookAuditEntry,
   HookDecision,
   HookFault,
@@ -72,7 +69,6 @@ export type {
   LeaseProvider,
   LeaseState,
   LiveViewMode,
-  MemoryForkProvider,
   NavigateOptions,
   NavigateResult,
   NetworkReceipt,
@@ -92,7 +88,6 @@ export type {
   RequestHookContext,
   RequestHookDecision,
   ResourceType,
-  ResumeSessionOptions,
   RetirementReason,
   RetirementReceipt,
   ReturnSnapshotMode,
@@ -249,15 +244,6 @@ export {
   SessionClosedError,
   type SessionClosedReason,
 } from "./errors.ts";
-export { HibernationHandleError, type HibernationHandleErrorCode } from "./hibernate.ts";
-export {
-  createParkedSession,
-  ParkedSession,
-  type ParkedSessionOptions,
-  type ParkedSessionState,
-  type ParkedSessionStats,
-  type ParkedSessionWakeEvent,
-} from "./parked.ts";
 export {
   RemoteHttpError,
   RemoteLeaseProvider,

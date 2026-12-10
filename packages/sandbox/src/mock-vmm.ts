@@ -14,7 +14,6 @@ import {
   type GuestReadyMessage,
   VSOCK_CONTROL_PORT,
   VSOCK_EGRESS_PORT,
-  VSOCK_MAINTENANCE_PORT,
 } from "./vsock-protocol.ts";
 
 export interface MockFirecrackerBehavior {
@@ -36,8 +35,6 @@ export interface MockFirecrackerBehavior {
   legacyGuest?: boolean;
   /** Chrome fails to launch on `PREWARM`. */
   failPrewarm?: boolean;
-  /** CDP methods the mock never answers (a call still in flight when the VM is snapshotted). */
-  holdCdpMethods?: readonly string[];
   /** Number of initial killAndReap() calls that report `{ exited: false }` before confirming exit. */
   refuseExitCount?: number;
   /** Optional delay (ms) on PUT /actions (InstanceStart) to test concurrent ready()/end() interleavings. */
@@ -45,11 +42,6 @@ export interface MockFirecrackerBehavior {
   /** Callback fired every time killAndReap() is invoked on a mock VMM. */
   onKillAndReap?: (instance: MockFirecrackerInstance, callNumber: number) => void;
   onApiCall?: (method: string, path: string, body: unknown) => void;
-  /** Runs before BOUND is sent; resolve `"drop"` to reset the stream instead of answering. */
-  onBind?: (
-    instance: MockFirecrackerInstance,
-    req: GuestBindRequest,
-  ) => Promise<"drop" | undefined> | undefined;
   onVmmCreated?: (instance: MockFirecrackerInstance) => void;
 }
 
@@ -65,10 +57,6 @@ export interface MockFirecrackerInstance {
   state: "Not started" | "Running" | "Paused";
   lastBind?: GuestBindRequest;
   readonly prewarms: GuestPrewarmRequest[];
-  /** `DROP_CACHES` requests answered on the maintenance port (legacy guests refuse the port). */
-  readonly cacheDrops: number;
-  /** `snapshot_path` this VMM was restored from, if any. */
-  readonly restoredFrom?: string;
   /** Absolute host path of the vsock UDS the guest is reachable on. */
   readonly activeVsockPath: string;
   closeControlSockets(): void;
@@ -80,13 +68,10 @@ interface MockSnapshotState {
   readonly mockSnapshot: 1;
   /** `uds_path` exactly as configured via `PUT /vsock` (real Firecracker stores it literally). */
   readonly udsPath: string;
-  readonly chromeLive: boolean;
-  readonly warmChrome: boolean;
   readonly nicCount: number;
-  readonly tabs?: MockTabs;
 }
 
-/** Chrome page targets and flat CDP sessions; a snapshot carries them like real guest memory would. */
+/** Chrome page targets and flat CDP sessions. */
 interface MockTabs {
   /** targetId -> url */
   targets: Record<string, string>;
@@ -106,10 +91,7 @@ function parseMockSnapshotState(raw: string): MockSnapshotState | undefined {
   return {
     mockSnapshot: 1,
     udsPath: rec.udsPath,
-    chromeLive: rec.chromeLive === true,
-    warmChrome: rec.warmChrome === true,
     nicCount: typeof rec.nicCount === "number" ? rec.nicCount : 0,
-    ...(typeof rec.tabs === "object" && rec.tabs !== null ? { tabs: rec.tabs as MockTabs } : {}),
   };
 }
 
@@ -135,8 +117,6 @@ export function createMockFirecrackerSpawner(behavior: MockFirecrackerBehavior):
     let vsockServer: net.Server | null = null;
     let activeVsockPath = req.vsockUdsPath;
     let configuredUdsPath = req.vsockUdsPath;
-    let restoredFrom: string | undefined;
-    let chromeLive = false;
     let alive = true;
     let remainingRefusedExits = behavior.refuseExitCount ?? 0;
     let killCallCount = 0;
@@ -146,9 +126,8 @@ export function createMockFirecrackerSpawner(behavior: MockFirecrackerBehavior):
     let configuredNicCount = 0;
     let lastBind: GuestBindRequest | undefined;
     const prewarms: GuestPrewarmRequest[] = [];
-    let cacheDrops = 0;
     let currentUrl = "about:blank";
-    let tabs: MockTabs = { targets: {}, sessions: {}, gone: [], targetCount: 0, sessionCount: 0 };
+    const tabs: MockTabs = { targets: {}, sessions: {}, gone: [], targetCount: 0, sessionCount: 0 };
 
     const instance: MockFirecrackerInstance = {
       id: req.id,
@@ -169,12 +148,6 @@ export function createMockFirecrackerSpawner(behavior: MockFirecrackerBehavior):
         return lastBind;
       },
       prewarms,
-      get cacheDrops() {
-        return cacheDrops;
-      },
-      get restoredFrom() {
-        return restoredFrom;
-      },
       get activeVsockPath() {
         return activeVsockPath;
       },
@@ -227,7 +200,7 @@ export function createMockFirecrackerSpawner(behavior: MockFirecrackerBehavior):
         socket.on("error", () => {});
 
         let buf: Buffer = Buffer.alloc(0);
-        let stage: "await_connect" | "await_bind" | "maintenance" | "cdp" = "await_connect";
+        let stage: "await_connect" | "await_bind" | "cdp" = "await_connect";
 
         const sendLine = (line: string) => {
           if (!socket.destroyed) socket.write(`${line}\n`);
@@ -239,47 +212,23 @@ export function createMockFirecrackerSpawner(behavior: MockFirecrackerBehavior):
               sendLine(`OK ${10_000 + (pid % 1000)}`);
               const forkCount = snapshotRestored ? (behavior.vmgenidForkCountOnSnapshot ?? 1) : 0;
               const crngReseeded = snapshotRestored ? (behavior.crngReseededOnSnapshot ?? true) : true;
-              const readyMsg: GuestReadyMessage = chromeLive
-                ? {
-                    type: "GUEST_READY",
-                    protocol: GUEST_INIT_PROTOCOL,
-                    state: "RESTORED",
-                    restored: true,
-                    chromeReady: behavior.chromeReady ?? true,
-                    chromeVersion: engineVersion,
-                    chromeDigest: behavior.chromeDigest,
-                    vmgenidForkCount: forkCount,
-                    crngReseeded,
-                    nicCount: behavior.nicCount ?? configuredNicCount,
-                  }
-                : {
-                    type: "GUEST_READY",
-                    protocol: GUEST_INIT_PROTOCOL,
-                    state: "UNBOUND",
-                    vmgenidForkCount: forkCount,
-                    crngReseeded,
-                    nicCount: behavior.nicCount ?? configuredNicCount,
-                    chromePageCacheWarm: behavior.chromePageCacheWarm ?? snapshotRestored,
-                    chromePrewarmed: warmChromeBootArg,
-                    preattachedReady: warmChromeBootArg && behavior.preattachBlankTarget !== false,
-                    ...(behavior.legacyGuest ? {} : { prewarmCapable: true }),
-                  };
+              const readyMsg: GuestReadyMessage = {
+                type: "GUEST_READY",
+                protocol: GUEST_INIT_PROTOCOL,
+                state: "UNBOUND",
+                vmgenidForkCount: forkCount,
+                crngReseeded,
+                nicCount: behavior.nicCount ?? configuredNicCount,
+                chromePageCacheWarm: behavior.chromePageCacheWarm ?? snapshotRestored,
+                chromePrewarmed: warmChromeBootArg,
+                preattachedReady: warmChromeBootArg && behavior.preattachBlankTarget !== false,
+                ...(behavior.legacyGuest ? {} : { prewarmCapable: true }),
+              };
               sendLine(JSON.stringify(readyMsg));
               stage = "await_bind";
-            } else if (line === `CONNECT ${VSOCK_MAINTENANCE_PORT}` && !behavior.legacyGuest) {
-              sendLine(`OK ${20_000 + (pid % 1000)}`);
-              stage = "maintenance";
             } else {
               socket.destroy();
             }
-            return;
-          }
-
-          if (stage === "maintenance") {
-            const ok = line === JSON.stringify({ type: "DROP_CACHES" });
-            if (ok) cacheDrops += 1;
-            sendLine(JSON.stringify({ type: "CACHES_DROPPED", ok }));
-            socket.end();
             return;
           }
 
@@ -293,7 +242,7 @@ export function createMockFirecrackerSpawner(behavior: MockFirecrackerBehavior):
                 : { clockSynced: hostTimeMs > 0, clockSkewMs: Date.now() - hostTimeMs };
             if (frame.type === "PREWARM") {
               prewarms.push(frame);
-              const chromeReady = crngReseeded && !behavior.failPrewarm && !chromeLive;
+              const chromeReady = crngReseeded && !behavior.failPrewarm;
               warmChromeBootArg = chromeReady;
               const reply: GuestPrewarmedReceipt = {
                 type: "PREWARMED",
@@ -328,26 +277,19 @@ export function createMockFirecrackerSpawner(behavior: MockFirecrackerBehavior):
               chromePrewarmed: warmChromeBootArg,
               chromePid: pid + 100,
               ...clock(bindReq.hostTimeMs),
-              ...(chromeLive ? { restored: true } : {}),
-              ...(!chromeLive && warmChromeBootArg && behavior.preattachBlankTarget !== false
+              ...(warmChromeBootArg && behavior.preattachBlankTarget !== false
                 ? {
                     preattachedTargetId: "preattached-target-1",
                     preattachedSessionId: "preattached-session-1",
                   }
                 : {}),
             };
-            const reply = () => {
-              sendLine(JSON.stringify(bound));
-              if (bound.preattachedTargetId && bound.preattachedSessionId) {
-                tabs.targets[bound.preattachedTargetId] = "about:blank";
-                tabs.sessions[bound.preattachedSessionId] = bound.preattachedTargetId;
-              }
-              chromeLive = bound.chromeReady;
-            };
+            sendLine(JSON.stringify(bound));
+            if (bound.preattachedTargetId && bound.preattachedSessionId) {
+              tabs.targets[bound.preattachedTargetId] = "about:blank";
+              tabs.sessions[bound.preattachedSessionId] = bound.preattachedTargetId;
+            }
             stage = "cdp";
-            const hook = behavior.onBind?.(instance, bindReq);
-            if (!hook) return reply();
-            hook.then((action) => (action === "drop" ? socket.destroy() : reply()));
             return;
           }
 
@@ -365,8 +307,6 @@ export function createMockFirecrackerSpawner(behavior: MockFirecrackerBehavior):
             method: msg.method,
             ...(msg.sessionId ? { sessionId: msg.sessionId } : {}),
           });
-          if (behavior.holdCdpMethods?.includes(msg.method)) return;
-
           if (
             (behavior.failPreattachedSession && msg.sessionId === "preattached-session-1") ||
             (msg.sessionId !== undefined && tabs.gone.includes(msg.sessionId))
@@ -579,17 +519,10 @@ export function createMockFirecrackerSpawner(behavior: MockFirecrackerBehavior):
         const state: MockSnapshotState = {
           mockSnapshot: 1,
           udsPath: configuredUdsPath,
-          chromeLive,
-          warmChrome: warmChromeBootArg,
           nicCount: configuredNicCount,
-          tabs,
         };
         writeFileSync(statePath, JSON.stringify(state));
-        // Like real guest memory: some dirty pages, mostly zero pages that hibernation compaction can drop.
-        const mem = Buffer.alloc(256 * 4096);
-        mem.fill(0x5a, 0, 4096);
-        mem.fill(0xa5, 128 * 4096, 129 * 4096);
-        writeFileSync(memPath, mem);
+        writeFileSync(memPath, Buffer.alloc(4096, 0x5a));
         // Firecracker sends VIRTIO_VSOCK_EVENT_TRANSPORT_RESET on snapshot create: every live stream dies.
         instance.closeControlSockets();
         httpRes.writeHead(204);
@@ -652,11 +585,8 @@ export function createMockFirecrackerSpawner(behavior: MockFirecrackerBehavior):
         }
         configuredUdsPath = state.udsPath;
         activeVsockPath = resolve(req.workDir, state.udsPath);
-        chromeLive = state.chromeLive;
-        warmChromeBootArg = state.warmChrome;
+        warmChromeBootArg = false;
         configuredNicCount = state.nicCount;
-        tabs = structuredClone(state.tabs ?? tabs);
-        restoredFrom = statePath;
         snapshotRestored = true;
         vmState = body?.resume_vm ? "Running" : "Paused";
         if (body?.resume_vm) {

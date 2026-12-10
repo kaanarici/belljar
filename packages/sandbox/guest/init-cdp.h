@@ -2,8 +2,7 @@
 #define BELLJAR_INIT_CDP_H
 
 /*
- * NUL-delimited CDP framing for Chrome's --remote-debugging-pipe (fd 3/4). POSIX-only, so a host harness can
- * exercise it over plain pipes (see packages/sandbox/test/fork-and-hibernate.test.ts).
+ * NUL-delimited CDP framing for Chrome's --remote-debugging-pipe (fd 3/4). POSIX-only.
  */
 
 #include <errno.h>
@@ -147,22 +146,12 @@ static bool send_cdp_and_wait_response(
     }
 }
 
-/* Forwards host NDJSON to Chrome as NUL-delimited CDP; `*mid_frame` tracks whether Chrome's input ends mid-frame. */
-static bool forward_host_bytes(int to_fd, char *buf, size_t n, bool *mid_frame) {
-    if (n == 0) return true;
+/* Forwards host NDJSON to Chrome as NUL-delimited CDP. */
+static bool forward_host_bytes(int to_fd, char *buf, size_t n) {
     for (size_t i = 0; i < n; i++) {
         if (buf[i] == '\n') buf[i] = '\0';
     }
-    if (!write_all(to_fd, buf, n)) return false;
-    *mid_frame = buf[n - 1] != '\0';
-    return true;
-}
-
-/* Terminates a host command cut off mid-line, so Chrome rejects the fragment and the next frame starts aligned. */
-static bool terminate_partial_host_frame(int to_fd, bool *mid_frame) {
-    if (!*mid_frame) return true;
-    *mid_frame = false;
-    return write_all(to_fd, "", 1);
+    return write_all(to_fd, buf, n);
 }
 
 #endif /* BELLJAR_INIT_CDP_H */

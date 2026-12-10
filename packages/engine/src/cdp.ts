@@ -11,13 +11,7 @@ export class QuietCdpViolationError extends BelljarError {
   }
 }
 
-export type CdpConnectionClosedReason =
-  | "pipe_closed"
-  | "transport_closed"
-  | "client_closed"
-  | "wait_closed"
-  /** The stream was swapped under a live client (memory snapshot); the call's reply was lost. Retryable. */
-  | "stream_swapped";
+export type CdpConnectionClosedReason = "pipe_closed" | "transport_closed" | "client_closed" | "wait_closed";
 
 export class CdpConnectionClosedError extends BelljarError {
   readonly code = "CDP_CONNECTION_CLOSED" as const;
@@ -28,10 +22,7 @@ export class CdpConnectionClosedError extends BelljarError {
     message?: string,
     options?: ErrorOptions,
   ) {
-    super(message ?? `CDP connection closed (${reason})`, {
-      ...options,
-      retryable: reason === "stream_swapped",
-    });
+    super(message ?? `CDP connection closed (${reason})`, options);
     this.name = "CdpConnectionClosedError";
     this.reason = reason;
   }
@@ -154,17 +145,9 @@ interface PendingEventWaiter {
   cleanup: () => void;
 }
 
-export interface QuietCdpClientOptions {
-  /**
-   * First message id (default 1). A client attached to a memory clone of another client's Chrome starts above
-   * every id the source issued, so late replies to the source's in-flight calls can never resolve its calls.
-   */
-  initialMessageId?: number;
-}
-
 export class QuietCdpClient {
   private readonly transport: CdpTransport;
-  private nextId: number;
+  private nextId = 1;
   private closed = false;
   private readonly pending = new Map<number, PendingCall>();
   private readonly eventWaiters = new Set<PendingEventWaiter>();
@@ -172,30 +155,14 @@ export class QuietCdpClient {
   private readonly anyListeners = new Set<AnyEventHandler>();
   private readonly isolatedWorlds = new Map<string, number>();
 
-  constructor(transport: CdpTransport, options: QuietCdpClientOptions = {}) {
+  constructor(transport: CdpTransport) {
     this.transport = transport;
-    this.nextId = options.initialMessageId ?? 1;
     this.transport.onMessage((raw) => this.handleMessage(raw));
     this.transport.onClose(() => this.handleClose());
   }
 
   get isClosed(): boolean {
     return this.closed;
-  }
-
-  /** The id the next call will use; every id below it has been issued. */
-  get nextMessageId(): number {
-    return this.nextId;
-  }
-
-  /** Rejects every in-flight call (their replies are gone) while keeping the client open. */
-  rejectPending(error: Error): void {
-    const calls = [...this.pending.values()];
-    this.pending.clear();
-    for (const call of calls) {
-      call.cleanup();
-      call.reject(error);
-    }
   }
 
   private handleMessage(raw: string): void {

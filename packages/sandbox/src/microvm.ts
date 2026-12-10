@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   type ChromeDisplayMode,
@@ -11,7 +11,7 @@ import {
 } from "@belljar/contracts";
 import { HostEgressBroker, type QuietCdpClient } from "@belljar/engine";
 import { singleFlightTeardown } from "@belljar/engine/internal";
-import { FirecrackerUdsClient } from "./firecracker-client.ts";
+import { FirecrackerUdsClient, supportsSnapshotFileSyncFlag } from "./firecracker-client.ts";
 import { ManifestVerificationError, type SignedCohortManifest } from "./manifest.ts";
 import {
   type FirecrackerEgressTransport,
@@ -22,14 +22,12 @@ import {
   NetnsTeardownError,
 } from "./netns-egress.ts";
 import {
+  type FirecrackerBootStrategy,
   type FirecrackerLeaseProviderOptions,
-  type RestoredPage,
-  type SlotOrigin,
   UnreapedVmmBootError,
   type VmmProcessHandle,
   type VmmSpawner,
 } from "./provider-types.ts";
-import { listDir, type SnapshotFiles, type SnapshotStore } from "./snapshot-store.ts";
 import {
   createLinuxTasksetAffinityHook,
   type VcpuAffinityConfig,
@@ -41,8 +39,6 @@ import {
   connectVsockControl,
   type GuestBoundReceipt,
   type GuestPrewarmedReceipt,
-  type GuestReadyState,
-  type SwappableCdpTransport,
   type VsockControlSession,
   VsockEgressListener,
 } from "./vsock-protocol.ts";
@@ -53,6 +49,19 @@ import {
  */
 const VSOCK_UDS_NAME = "vsock.sock";
 const DEFAULT_BOOT_ARGS = "console=ttyS0 reboot=k panic=1 root=/dev/vda ro init=/init pci=off loglevel=5";
+
+export function listDir(dir: string): string[] {
+  return existsSync(dir) ? readdirSync(dir) : [];
+}
+
+/** The shared base snapshot (`vmstate.bin` + `mem.bin`); unlinked when its last holder lets go. */
+export interface SnapshotFiles {
+  readonly dir: string;
+  readonly statePath: string;
+  readonly memPath: string;
+  /** Holders: the host plus every live VM restored from these files. */
+  refs: number;
+}
 
 /** Guest egress path: exactly one of the vsock bridge or the per-VM netns TAP exists per slot. */
 export type SlotEgress =
@@ -76,24 +85,19 @@ export interface MicroVmSlot {
   readonly broker: HostEgressBroker;
   readonly egress: SlotEgress;
   controlSession: VsockControlSession;
-  readonly bootStrategy: SlotOrigin;
+  readonly bootStrategy: FirecrackerBootStrategy;
   readonly firecrackerVersion: string;
   readonly snapshotRef?: SnapshotFiles;
   readonly vmmSpawnMs: number;
   readonly vmmConfigOrLoadMs: number;
   readonly vsockReadyMs: number;
-  /** Live page carried over from a fork / hibernation snapshot. */
-  readonly restoredPage?: RestoredPage;
   admissionSlotId?: string;
   vcpuAffinityPhase?: VcpuAffinityPhase;
   cdp?: QuietCdpClient;
-  cdpTransport?: SwappableCdpTransport;
   sessionId?: string;
   bound?: GuestBoundReceipt;
   pendingSealPromise?: Promise<void>;
   destroyPromise?: Promise<number | undefined>;
-  /** Set from fork / hibernation snapshot start until the source's control stream is re-attached. */
-  snapshotting?: boolean;
   /** A base-snapshot pool VM whose sealed Chrome was launched by `PREWARM`. */
   prewarmed?: GuestPrewarmedReceipt;
 }
@@ -104,17 +108,10 @@ export interface OrphanedVmCleanup extends VmTeardownParts {
   destroyPromise?: Promise<number | undefined>;
 }
 
-export interface SnapshotRestore {
-  readonly files: SnapshotFiles;
-  readonly expectState: GuestReadyState;
-  readonly page?: RestoredPage;
-}
-
 export interface BootOptions {
   readonly admissionSlotId?: string;
   /** Receives custody of a VM whose exit could not be confirmed (default: the host keeps it for `close()`). */
   readonly onUnreaped?: (cleanup: OrphanedVmCleanup) => void;
-  readonly restore?: SnapshotRestore;
   readonly extraBootArgs?: string;
 }
 
@@ -123,7 +120,7 @@ export interface MicroVmHostContext {
   readonly runtimeDir: string;
   readonly memSizeMib: number;
   readonly admission: HostAdmissionController;
-  readonly snapshots: SnapshotStore;
+  readonly snapshotDir: string;
   /** Throws unless the signed cohort manifest verifies. */
   readonly verifyCohort: () => void;
   readonly isClosing: () => boolean;
@@ -137,8 +134,6 @@ export class MicroVmHost {
   readonly egressTransport: FirecrackerEgressTransport;
   readonly netnsTap?: NetnsTapConfig;
   readonly displayMode?: ChromeDisplayMode;
-  readonly enableMemoryMerge: boolean;
-  readonly zeroFreedGuestPages: boolean;
   readonly trackedVmmPids = new Set<number>();
   readonly unreapedCleanups = new Set<OrphanedVmCleanup>();
   private readonly activeWorkDirs = new Set<string>();
@@ -154,6 +149,7 @@ export class MicroVmHost {
   private readonly vcpuAffinity?: VcpuAffinityConfig;
   private readonly vcpuAffinityHook?: VcpuAffinityHook;
   private baseSnapshotPromise: Promise<SnapshotFiles> | null = null;
+  private baseSnapshot: SnapshotFiles | null = null;
 
   constructor(
     options: FirecrackerLeaseProviderOptions,
@@ -164,20 +160,13 @@ export class MicroVmHost {
     this.netnsTap = options.netnsTap;
     this.displayMode = options.displayMode;
     this.graphicsMode = options.graphicsMode;
-    this.enableMemoryMerge = Boolean(options.enableMemoryMerge);
-    this.zeroFreedGuestPages = Boolean(options.zeroFreedGuestPages);
     this.vcpuCount = options.vcpuCount ?? 2;
     this.guestCid = options.guestCid ?? 3;
     this.bootArgs = options.bootArgs ?? DEFAULT_BOOT_ARGS;
     this.warmChrome = Boolean(options.warmChrome);
     this.upstreamProxy = options.upstreamProxy;
     this.spawnVmm =
-      options.spawnVmm ??
-      createRealFirecrackerSpawner(
-        options.firecrackerBinaryPath ?? "firecracker",
-        5_000,
-        options.prctlMergeBinaryPath,
-      );
+      options.spawnVmm ?? createRealFirecrackerSpawner(options.firecrackerBinaryPath ?? "firecracker");
     this.vcpuAffinity = options.vcpuAffinity;
     if (options.vcpuAffinity && options.vcpuAffinity.enabled !== false) {
       this.vcpuAffinityHook = options.vcpuAffinity.hook ?? createLinuxTasksetAffinityHook();
@@ -190,6 +179,11 @@ export class MicroVmHost {
 
   get pendingBaseSnapshot(): Promise<SnapshotFiles> | null {
     return this.baseSnapshotPromise;
+  }
+
+  /** Snapshot directories still on disk (the base snapshot while it lives). */
+  get liveSnapshotDirs(): string[] {
+    return this.baseSnapshot ? [this.baseSnapshot.dir] : [];
   }
 
   /** Moves a VMM into a vCPU affinity phase; returns the phase when affinity is enabled. */
@@ -205,7 +199,7 @@ export class MicroVmHost {
   }
 
   private bootArgsFor(
-    strategy: SlotOrigin,
+    strategy: FirecrackerBootStrategy,
     netnsSession: NetnsTapSessionLike | undefined,
     extraBootArgs: string | undefined,
   ): string {
@@ -219,7 +213,6 @@ export class MicroVmHost {
     if (netnsSession) {
       args = `${args} belljar.netns_tap=1 belljar.guest_ip=${netnsSession.subnet.guestIp} belljar.gw_ip=${netnsSession.subnet.gatewayIp} belljar.mtu=${netnsSession.mtu}`;
     }
-    if (this.zeroFreedGuestPages && !args.includes("init_on_free=")) args = `${args} init_on_free=1`;
     if (extraBootArgs?.includes("belljar.snapshot_capable=1")) {
       args = args
         .replace(/\b(?:BELLJAR_WARM_CHROME|belljar\.warm_chrome)=\S+/g, "")
@@ -247,13 +240,13 @@ export class MicroVmHost {
     };
   }
 
-  /** Boots (or restores) a sealed, unbound microVM. On failure every resource is reaped or handed to custody. */
-  async boot(strategy: SlotOrigin, deadlineMs: number, options: BootOptions = {}): Promise<MicroVmSlot> {
-    const restore =
-      options.restore ??
-      (strategy === "base_snapshot"
-        ? { files: await this.ensureBaseSnapshot(), expectState: "UNBOUND" as const }
-        : undefined);
+  /** Boots (or restores from the base snapshot) a sealed, unbound microVM. On failure every resource is reaped or handed to custody. */
+  async boot(
+    strategy: FirecrackerBootStrategy,
+    deadlineMs: number,
+    options: BootOptions = {},
+  ): Promise<MicroVmSlot> {
+    const snapshotRef = strategy === "base_snapshot" ? await this.ensureBaseSnapshot() : undefined;
     const id = `vm-${randomUUID().slice(0, 12)}`;
     const workDir = join(this.ctx.runtimeDir, id);
     mkdirSync(workDir, { recursive: true });
@@ -261,7 +254,6 @@ export class MicroVmHost {
 
     const apiSocketPath = join(workDir, "api.sock");
     const vsockUdsPath = join(workDir, VSOCK_UDS_NAME);
-    const snapshotRef = restore?.files;
     if (snapshotRef) snapshotRef.refs += 1;
 
     const broker = await HostEgressBroker.start(
@@ -291,7 +283,6 @@ export class MicroVmHost {
           vsockUdsPath,
           workDir,
           bootStrategy: strategy,
-          enableMemoryMerge: this.enableMemoryMerge,
           ...(netnsSession?.runVmmInNetns ? { netnsName: netnsSession.netnsName } : {}),
         });
       } catch (spawnError) {
@@ -319,10 +310,10 @@ export class MicroVmHost {
       }
 
       const tCfg = performance.now();
-      if (restore) {
+      if (snapshotRef) {
         await fcClient.loadSnapshot({
-          snapshot_path: restore.files.statePath,
-          mem_backend: { backend_type: "File", backend_path: restore.files.memPath },
+          snapshot_path: snapshotRef.statePath,
+          mem_backend: { backend_type: "File", backend_path: snapshotRef.memPath },
           resume_vm: true,
         });
       } else {
@@ -361,7 +352,6 @@ export class MicroVmHost {
         deadlineMs,
         isVmmAlive: () => liveVmm.isAlive(),
         expectedNicCount: netnsSession ? 1 : 0,
-        expectState: restore?.expectState ?? "UNBOUND",
       });
 
       return {
@@ -377,7 +367,6 @@ export class MicroVmHost {
         vmmConfigOrLoadMs,
         vsockReadyMs: controlSession.handshakeMs,
         ...(snapshotRef ? { snapshotRef } : {}),
-        ...(restore?.page ? { restoredPage: restore.page } : {}),
         ...(vcpuAffinityPhase ? { vcpuAffinityPhase } : {}),
       };
     } catch (error) {
@@ -434,7 +423,7 @@ export class MicroVmHost {
       }
       await broker.close();
       this.cleanupWorkDir(workDir);
-      if (snapshotRef) this.ctx.snapshots.release(snapshotRef);
+      if (snapshotRef) this.releaseSnapshot(snapshotRef);
       if (netnsSealError !== undefined && netnsSession && !netnsSession.destroyed) {
         throw netnsSealError;
       }
@@ -484,7 +473,7 @@ export class MicroVmHost {
     }
     await vm.broker.close();
     this.cleanupWorkDir(vm.workDir);
-    if (vm.snapshotRef) this.ctx.snapshots.release(vm.snapshotRef);
+    if (vm.snapshotRef) this.releaseSnapshot(vm.snapshotRef);
     return pid;
   }
 
@@ -577,7 +566,7 @@ export class MicroVmHost {
 
   private async createBaseSnapshot(): Promise<SnapshotFiles> {
     this.ctx.verifyCohort();
-    const { admission, snapshots } = this.ctx;
+    const { admission } = this.ctx;
     const admissionId = `base-template-${randomUUID()}`;
     // A Chrome-less template costs a refill slot, not an active lease slot.
     const adm = admission.tryAdmitWarmRefill(admissionId);
@@ -605,7 +594,7 @@ export class MicroVmHost {
       let files: SnapshotFiles | undefined;
       let snapshotError: unknown;
       try {
-        files = await snapshots.capture(template, join(snapshots.ensureRoot(), `base-${template.id}`), true);
+        files = await this.captureBaseSnapshot(template);
       } catch (error) {
         snapshotError = error;
       }
@@ -614,18 +603,78 @@ export class MicroVmHost {
       } catch (destroyError) {
         custodyRetained = true;
         this.retainSlot(template, admissionId);
-        if (files) snapshots.release(files);
+        if (files) this.releaseSnapshot(files);
         throw destroyError;
       }
       if (!files) throw snapshotError;
       if (this.ctx.isClosing()) {
-        snapshots.release(files);
+        this.releaseSnapshot(files);
         throw new Error("FirecrackerLeaseProvider closed while building the base snapshot");
       }
-      snapshots.base = files;
+      this.baseSnapshot = files;
       return files;
     } finally {
       if (!custodyRetained) admission.releaseSlot(admissionId);
     }
+  }
+
+  /** Pauses the template and writes a Full snapshot into a private 0700 dir (files 0600); the VM stays paused. */
+  private async captureBaseSnapshot(vm: MicroVmSlot): Promise<SnapshotFiles> {
+    const root = this.ctx.snapshotDir;
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    chmodSync(root, 0o700);
+    const dir = join(root, `base-${vm.id}`);
+    const files: SnapshotFiles = {
+      dir,
+      statePath: join(dir, "vmstate.bin"),
+      memPath: join(dir, "mem.bin"),
+      refs: 1,
+    };
+    try {
+      mkdirSync(dir, { mode: 0o700 });
+      await vm.fcClient.pauseVm();
+      // The base snapshot never outlives this provider: skip the fsync.
+      await vm.fcClient.createSnapshot({
+        snapshot_type: "Full",
+        snapshot_path: files.statePath,
+        mem_file_path: files.memPath,
+        ...(supportsSnapshotFileSyncFlag(vm.firecrackerVersion) ? { sync_snapshot_files: false } : {}),
+      });
+      chmodSync(files.statePath, 0o600);
+      chmodSync(files.memPath, 0o600);
+      return files;
+    } catch (error) {
+      this.releaseSnapshot(files);
+      throw error;
+    }
+  }
+
+  private releaseSnapshot(files: SnapshotFiles): void {
+    files.refs -= 1;
+    if (files.refs > 0) return;
+    if (this.baseSnapshot === files) this.baseSnapshot = null;
+    rmSync(files.dir, { recursive: true, force: true });
+  }
+
+  /** Drops the host's reference to the base snapshot; restored VMs keep it until they are destroyed. */
+  releaseBaseSnapshot(): void {
+    if (this.baseSnapshot) this.releaseSnapshot(this.baseSnapshot);
+  }
+
+  /** Deletes `base-*` snapshot dirs this host does not hold; returns what it removed. */
+  reconcileSnapshotDirs(): string[] {
+    const reaped: string[] = [];
+    const held = this.baseSnapshot?.dir;
+    for (const entry of listDir(this.ctx.snapshotDir)) {
+      const fullPath = join(this.ctx.snapshotDir, entry);
+      if (!entry.startsWith("base-") || fullPath === held) continue;
+      try {
+        rmSync(fullPath, { recursive: true, force: true });
+        reaped.push(fullPath);
+      } catch {
+        // ignore
+      }
+    }
+    return reaped;
   }
 }

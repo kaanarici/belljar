@@ -57,7 +57,6 @@ export function routerUsage(): string {
     "  --admin-token-file <path>            Admin drain token file (env: BELLJAR_FLEET_ADMIN_TOKEN_FILE)",
     "  --allow-ephemeral-intents            Allow in-memory SQLite intents for single-replica dev/test",
     "  --allow-ephemeral-secret             Allow random route secret for single-replica dev/test",
-    "  --allow-fresh-table-with-legacy-data Override fail-closed legacy Postgres table guard",
     "  --insecure-node-transport            Allow plaintext http:// to non-loopback nodes",
     "  -h, --help                           Show this help text and exit",
   ].join("\n");
@@ -184,7 +183,6 @@ export async function runRouterMain(
         "admin-token-file": { type: "string" },
         "allow-ephemeral-intents": { type: "boolean" },
         "allow-ephemeral-secret": { type: "boolean" },
-        "allow-fresh-table-with-legacy-data": { type: "boolean" },
         "insecure-node-transport": { type: "boolean" },
       },
     });
@@ -390,15 +388,11 @@ export async function runRouterMain(
   const keyring = createRouteKeyring(routeSecret);
   let intentStore: CreateIntentStore;
   if (intentStoreKind === "postgres") {
-    const allowFreshTableWithLegacyData =
-      values["allow-fresh-table-with-legacy-data"] === true ||
-      isTruthyEnv(env.BELLJAR_FLEET_ALLOW_FRESH_TABLE_WITH_LEGACY_DATA);
     try {
       const pgClient = deps.createPostgresClient
         ? deps.createPostgresClient(databaseUrl)
         : createBunPostgresQueryClient(databaseUrl);
       const pgStore = new PostgresCreateIntentStore(pgClient, {
-        allowFreshTableWithLegacyData,
         ...(maxIntents !== undefined ? { maxEntries: maxIntents } : {}),
         ...(maxIntentsPerTenant !== undefined ? { maxEntriesPerTenant: maxIntentsPerTenant } : {}),
       });

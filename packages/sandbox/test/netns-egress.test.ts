@@ -1659,8 +1659,8 @@ describe("DNS Policy Proxy & Per-VM netns_tap Egress", () => {
     // buildFirecrackerSpawnCommand wraps with ip netns exec on Linux when netnsName is supplied
     const wrappedCmd = buildFirecrackerSpawnCommand(
       "/usr/local/bin/firecracker",
-      { apiSocketPath: "/tmp/api.sock", id: "vm-netns", netnsName: "belljar-vm-3", enableMemoryMerge: false },
-      { platform: "linux" },
+      { apiSocketPath: "/tmp/api.sock", id: "vm-netns", netnsName: "belljar-vm-3" },
+      "linux",
     );
     expect(wrappedCmd.command).toBe("ip");
     expect(wrappedCmd.args).toEqual([

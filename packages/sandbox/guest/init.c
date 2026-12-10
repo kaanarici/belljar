@@ -21,15 +21,10 @@
  *      with distinct chromeDigest read from BELLJAR_CHROME_DIGEST or /etc/belljar-chrome-digest.
  *   6. Bridges bounded NDJSON CDP frames on port 5001 <-> NUL-delimited pipe fd 3/4 using full-loop
  *      write_all() so short writes never drop bytes.
- * - Snapshot/restore safe: when the host side of port 5001 drops (Firecracker resets vsock streams on
- *   snapshot restore) while Chrome is still alive, Chrome, its fd 3/4 pipe, and the egress proxy stay up.
- *   The next host connection gets GUEST_READY state RESTORED, a fresh BIND, and the same live Chrome.
+ * - Single use: when the host side of port 5001 drops, Chrome and the egress proxy are torn down.
  * - PREWARM(hostTimeMs, entropyHex) in the UNBOUND state (a pool VM restored from the shared base snapshot):
  *   reseeds the CRNG (refusing to go on without proof), sets the clock, launches Chrome on about:blank with
  *   egress still sealed, and answers PREWARMED; the following BIND on the same stream takes that Chrome.
- * - Port 5003 (host-only maintenance) answers one {"type":"DROP_CACHES"} line per connection: it writes 3 to
- *   /proc/sys/vm/drop_caches so clean page cache is freed before a hibernation snapshot (with init_on_free=1
- *   those pages are zero and the host punches them out of mem.bin). Older hosts never connect to it.
  * - belljar.snapshot_capable=1 reads the Chrome install, the shared libraries the loader resolves for it, and
  *   the fontconfig cache into the page cache before listening (no Chrome process ever runs in the template),
  *   so a base snapshot captures warm pages that every restored clone shares copy-on-write.
@@ -75,15 +70,11 @@
 #define BELLJAR_PROTOCOL "belljar-guest-v1"
 #define VSOCK_CONTROL_PORT 5001
 #define VSOCK_EGRESS_PORT 5002
-#define VSOCK_MAINTENANCE_PORT 5003
-#define MAINTENANCE_READ_TIMEOUT_MS 500
 #define LOCAL_PROXY_PORT 18080
 #define MAX_LINE_BYTES 65536
 #define CHROME_READY_TIMEOUT_MS 15000
 #define DEFAULT_BROWSER_UID 1000u
 #define DEFAULT_BROWSER_GID 1000u
-#define RESTORE_PROBE_ID 2147483000
-#define STALE_DRAIN_TIMEOUT_MS 500
 #define CLOCK_SYNC_TOLERANCE_MS 1000LL
 #if defined(__aarch64__)
 #define BELLJAR_LD_SO "/lib/ld-linux-aarch64.so.1"
@@ -930,13 +921,6 @@ static void clear_chrome_instance(ChromeInstance *inst) {
     inst->from_fd = -1;
 }
 
-static bool chrome_alive(ChromeInstance *inst) {
-    if (inst->pid <= 0) return false;
-    if (waitpid(inst->pid, NULL, WNOHANG) == 0) return true;
-    inst->pid = -1;
-    return false;
-}
-
 static void destroy_chrome_instance(ChromeInstance *inst) {
     if (!inst) return;
     if (inst->to_fd >= 0) {
@@ -1289,39 +1273,6 @@ static bool is_frame_type(const char *line, const char *type) {
     return extract_json_string(line, "type", found, sizeof(found)) && strcmp(found, type) == 0;
 }
 
-static int open_maintenance_listener(void) {
-    int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_vm addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.svm_family = AF_VSOCK;
-    addr.svm_cid = VMADDR_CID_ANY;
-    addr.svm_port = VSOCK_MAINTENANCE_PORT;
-    if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 4) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-/* One maintenance request per connection, bounded by MAINTENANCE_READ_TIMEOUT_MS so a stalled host never wedges PID 1. */
-static void serve_maintenance(int maintenance) {
-    int conn = accept4(maintenance, NULL, NULL, SOCK_CLOEXEC);
-    if (conn < 0) return;
-    struct timeval timeout = { .tv_sec = 0, .tv_usec = MAINTENANCE_READ_TIMEOUT_MS * 1000 };
-    char line[256];
-    if (setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
-        read_line_raw(conn, line, sizeof(line)) && is_frame_type(line, "DROP_CACHES")) {
-        int fd = open("/proc/sys/vm/drop_caches", O_WRONLY | O_CLOEXEC);
-        bool ok = fd >= 0 && write_cstr(fd, "3\n");
-        if (fd >= 0) close(fd);
-        (void)write_cstr(
-            conn, ok ? "{\"type\":\"CACHES_DROPPED\",\"ok\":true}\n" : "{\"type\":\"CACHES_DROPPED\",\"ok\":false}\n"
-        );
-    }
-    close(conn);
-}
-
 /*
  * PREWARM: an UNBOUND pool VM restored from the shared base snapshot reseeds its CRNG, sets its clock, and
  * launches Chrome on about:blank with egress sealed (no loopback proxy until BIND). Chrome is never launched
@@ -1452,8 +1403,6 @@ int main(void) {
     if (bind(listener, (const struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(listener, 8) != 0) {
         return 3;
     }
-    /* Best-effort: without it the host just skips the pre-hibernation cache drop. */
-    int maintenance = open_maintenance_listener();
 
     char chrome_digest[192] = {0};
     load_chrome_digest(chrome_digest, sizeof(chrome_digest));
@@ -1483,70 +1432,33 @@ int main(void) {
         }
     }
 
-    /* Bound Chrome + egress proxy kept alive across a host disconnect (vsock reset on snapshot restore). */
-    ChromeInstance live_chrome;
-    clear_chrome_instance(&live_chrome);
-    pid_t live_proxy_pid = -1;
-    bool live_session = false;
     /* VMGenID fork-log lines already seen by a BIND; only a newer line proves this restore reseeded. */
     int forks_consumed = count_kernel_vmfork_reseeds();
 
     for (;;) {
-        reap_zombies(live_session ? &live_chrome : &prewarmed_chrome, &live_proxy_pid);
-        if (live_session && !chrome_alive(&live_chrome)) {
-            destroy_chrome_instance(&live_chrome);
-            if (live_proxy_pid > 0) {
-                kill(live_proxy_pid, SIGKILL);
-                waitpid(live_proxy_pid, NULL, 0);
-            }
-            live_proxy_pid = -1;
-            live_session = false;
-        }
-        struct pollfd lpfds[2] = {
-            { .fd = listener, .events = POLLIN },
-            { .fd = maintenance, .events = POLLIN },
-        };
-        int lrc = poll(lpfds, 2, 1000);
-        if (lrc <= 0) {
-            continue;
-        }
-        if (lpfds[1].revents & POLLIN) serve_maintenance(maintenance);
-        if (!(lpfds[0].revents & POLLIN)) continue;
+        pid_t no_proxy = -1;
+        reap_zombies(&prewarmed_chrome, &no_proxy);
+        struct pollfd lpfd = { .fd = listener, .events = POLLIN };
+        if (poll(&lpfd, 1, 1000) <= 0 || !(lpfd.revents & POLLIN)) continue;
         int ctrl = accept(listener, NULL, NULL);
         if (ctrl < 0) continue;
 
-        bool restored = live_session && chrome_alive(&live_chrome);
         int forks = count_kernel_vmfork_reseeds();
         int nics = count_non_loopback_nics();
         bool warm = is_page_cache_warm();
         char out_frame[2048];
-        if (restored) {
-            (void)drain_to_frame_boundary(live_chrome.from_fd, true, STALE_DRAIN_TIMEOUT_MS);
-            snprintf(
-                out_frame,
-                sizeof(out_frame),
-                "{\"type\":\"GUEST_READY\",\"protocol\":\"%s\",\"state\":\"RESTORED\",\"ready\":true,\"restored\":true,\"chromeReady\":true,\"chromeVersion\":\"%s\",\"chromeDigest\":\"%s\",\"vmgenidForkCount\":%d,\"crngReseeded\":%s,\"nicCount\":%d}\n",
-                BELLJAR_PROTOCOL,
-                live_chrome.engine_version,
-                chrome_digest,
-                forks,
-                forks > forks_consumed ? "true" : "false",
-                nics
-            );
-        } else {
-            snprintf(
-                out_frame,
-                sizeof(out_frame),
-                "{\"type\":\"GUEST_READY\",\"protocol\":\"%s\",\"state\":\"UNBOUND\",\"vmgenidForkCount\":%d,\"crngReseeded\":%s,\"nicCount\":%d,\"chromePageCacheWarm\":%s,\"chromePrewarmed\":%s,\"preattachedReady\":%s,\"prewarmCapable\":true}\n",
-                BELLJAR_PROTOCOL,
-                forks,
-                forks > forks_consumed ? "true" : "false",
-                nics,
-                warm ? "true" : "false",
-                prewarmed_chrome.ready ? "true" : "false",
-                prewarmed_chrome.preattached_ready ? "true" : "false"
-            );
-        }
+        snprintf(
+            out_frame,
+            sizeof(out_frame),
+            "{\"type\":\"GUEST_READY\",\"protocol\":\"%s\",\"state\":\"UNBOUND\",\"vmgenidForkCount\":%d,\"crngReseeded\":%s,\"nicCount\":%d,\"chromePageCacheWarm\":%s,\"chromePrewarmed\":%s,\"preattachedReady\":%s,\"prewarmCapable\":true}\n",
+            BELLJAR_PROTOCOL,
+            forks,
+            forks > forks_consumed ? "true" : "false",
+            nics,
+            warm ? "true" : "false",
+            prewarmed_chrome.ready ? "true" : "false",
+            prewarmed_chrome.preattached_ready ? "true" : "false"
+        );
         if (!write_cstr(ctrl, out_frame)) {
             close(ctrl);
             continue;
@@ -1562,7 +1474,7 @@ int main(void) {
             if (!handle_prewarm(
                     ctrl,
                     line,
-                    restored || netns_tap_mode,
+                    netns_tap_mode,
                     &prewarmed_chrome,
                     &forks_consumed,
                     chrome_path,
@@ -1620,30 +1532,11 @@ int main(void) {
             continue;
         }
 
-        pid_t proxy_pid = (restored || netns_tap_mode) ? -1 : start_loopback_egress_proxy();
+        pid_t proxy_pid = netns_tap_mode ? -1 : start_loopback_egress_proxy();
 
         ChromeInstance active_chrome;
         bool used_prewarmed = false;
-        if (restored) {
-            active_chrome = live_chrome;
-            clear_chrome_instance(&live_chrome);
-            live_session = false;
-            proxy_pid = live_proxy_pid;
-            live_proxy_pid = -1;
-            if (!probe_chrome_cdp_ready(
-                    active_chrome.to_fd,
-                    active_chrome.from_fd,
-                    active_chrome.pid,
-                    RESTORE_PROBE_ID,
-                    active_chrome.engine_version,
-                    sizeof(active_chrome.engine_version),
-                    CHROME_READY_TIMEOUT_MS
-                )) {
-                /* Never kill the user's live page over a probe: report not-ready and keep it for a retry. */
-                active_chrome.err_msg = "restored_chrome_cdp_probe_failed";
-                active_chrome.ready = false;
-            }
-        } else if (prewarmed_chrome.ready && prewarmed_chrome.pid > 0) {
+        if (prewarmed_chrome.ready && prewarmed_chrome.pid > 0) {
             active_chrome = prewarmed_chrome;
             clear_chrome_instance(&prewarmed_chrome);
             used_prewarmed = true;
@@ -1692,12 +1585,11 @@ int main(void) {
         }
 
         if (!active_chrome.ready) {
-            bool keep_live = restored && chrome_alive(&active_chrome);
-            if (!keep_live) destroy_chrome_instance(&active_chrome);
+            destroy_chrome_instance(&active_chrome);
             snprintf(
                 out_frame,
                 sizeof(out_frame),
-                "{\"type\":\"BOUND\",\"protocol\":\"%s\",\"leaseId\":\"%s\",\"generation\":%ld,\"nonce\":\"%s\",\"imageDigest\":\"%s\",\"engineDigest\":\"%s\",\"engineVersion\":\"%s\",\"runtimeInstanceId\":\"guest-%d\",\"vmgenidForkCount\":%d,\"crngReseeded\":%s,\"nicCount\":%d,\"clockSynced\":%s,\"clockSkewMs\":%lld,\"chromeReady\":false,\"chromePrewarmed\":%s,\"restored\":%s,\"error\":\"%s\"}\n",
+                "{\"type\":\"BOUND\",\"protocol\":\"%s\",\"leaseId\":\"%s\",\"generation\":%ld,\"nonce\":\"%s\",\"imageDigest\":\"%s\",\"engineDigest\":\"%s\",\"engineVersion\":\"%s\",\"runtimeInstanceId\":\"guest-%d\",\"vmgenidForkCount\":%d,\"crngReseeded\":%s,\"nicCount\":%d,\"clockSynced\":%s,\"clockSkewMs\":%lld,\"chromeReady\":false,\"chromePrewarmed\":%s,\"error\":\"%s\"}\n",
                 BELLJAR_PROTOCOL,
                 lease_id,
                 generation,
@@ -1712,15 +1604,10 @@ int main(void) {
                 clock_synced ? "true" : "false",
                 clock_skew_ms,
                 used_prewarmed ? "true" : "false",
-                restored ? "true" : "false",
                 active_chrome.err_msg ? active_chrome.err_msg : "chrome_not_ready"
             );
             (void)write_cstr(ctrl, out_frame);
-            if (keep_live) {
-                live_chrome = active_chrome;
-                live_proxy_pid = proxy_pid;
-                live_session = true;
-            } else if (proxy_pid > 0) {
+            if (proxy_pid > 0) {
                 kill(proxy_pid, SIGKILL);
                 waitpid(proxy_pid, NULL, 0);
             }
@@ -1758,7 +1645,7 @@ int main(void) {
             snprintf(
                 out_frame,
                 sizeof(out_frame),
-                "{\"type\":\"BOUND\",\"protocol\":\"%s\",\"leaseId\":\"%s\",\"generation\":%ld,\"nonce\":\"%s\",\"imageDigest\":\"%s\",\"engineDigest\":\"%s\",\"engineVersion\":\"%s\",\"runtimeInstanceId\":\"guest-%d\",\"vmgenidForkCount\":%d,\"crngReseeded\":%s,\"nicCount\":%d,\"clockSynced\":%s,\"clockSkewMs\":%lld,\"chromeLaunchMs\":%lld,\"chromeReady\":true,\"chromePrewarmed\":%s,\"chromePid\":%d,\"restored\":%s}\n",
+                "{\"type\":\"BOUND\",\"protocol\":\"%s\",\"leaseId\":\"%s\",\"generation\":%ld,\"nonce\":\"%s\",\"imageDigest\":\"%s\",\"engineDigest\":\"%s\",\"engineVersion\":\"%s\",\"runtimeInstanceId\":\"guest-%d\",\"vmgenidForkCount\":%d,\"crngReseeded\":%s,\"nicCount\":%d,\"clockSynced\":%s,\"clockSkewMs\":%lld,\"chromeLaunchMs\":%lld,\"chromeReady\":true,\"chromePrewarmed\":%s,\"chromePid\":%d}\n",
                 BELLJAR_PROTOCOL,
                 lease_id,
                 generation,
@@ -1774,23 +1661,18 @@ int main(void) {
                 clock_skew_ms,
                 (long long)active_chrome.launch_ms,
                 used_prewarmed ? "true" : "false",
-                (int)active_chrome.pid,
-                restored ? "true" : "false"
+                (int)active_chrome.pid
             );
         }
 
-        bool host_gone = true;
-        bool host_mid_frame = false;
         if (write_cstr(ctrl, out_frame)) {
-            host_gone = false;
-            struct pollfd pfds[3] = {
+            struct pollfd pfds[2] = {
                 { .fd = ctrl, .events = POLLIN },
                 { .fd = active_chrome.from_fd, .events = POLLIN },
-                { .fd = maintenance, .events = POLLIN },
             };
             char cbuf[8192];
             for (;;) {
-                int rc = poll(pfds, 3, 1000);
+                int rc = poll(pfds, 2, 1000);
                 if (rc < 0) {
                     if (errno == EINTR) continue;
                     break;
@@ -1800,14 +1682,10 @@ int main(void) {
                     if (active_chrome.pid <= 0) break;
                     continue;
                 }
-                if (pfds[2].revents & POLLIN) serve_maintenance(maintenance);
                 if (pfds[0].revents & POLLIN) {
                     ssize_t n = read(ctrl, cbuf, sizeof(cbuf));
-                    if (n <= 0) {
-                        host_gone = true;
-                        break;
-                    }
-                    if (!forward_host_bytes(active_chrome.to_fd, cbuf, (size_t)n, &host_mid_frame)) break;
+                    if (n <= 0) break;
+                    if (!forward_host_bytes(active_chrome.to_fd, cbuf, (size_t)n)) break;
                 }
                 if (pfds[1].revents & POLLIN) {
                     ssize_t n = read(active_chrome.from_fd, cbuf, sizeof(cbuf));
@@ -1815,29 +1693,13 @@ int main(void) {
                     for (ssize_t i = 0; i < n; i++) {
                         if (cbuf[i] == '\0') cbuf[i] = '\n';
                     }
-                    if (!write_all(ctrl, cbuf, (size_t)n)) {
-                        host_gone = true;
-                        break;
-                    }
+                    if (!write_all(ctrl, cbuf, (size_t)n)) break;
                 }
-                if (pfds[0].revents & (POLLERR | POLLHUP)) {
-                    host_gone = true;
-                    break;
-                }
+                if (pfds[0].revents & (POLLERR | POLLHUP)) break;
                 if (pfds[1].revents & (POLLERR | POLLHUP)) break;
             }
         }
         close(ctrl);
-
-        /* Host vanished but Chrome lives: a vsock reset (snapshot restore). Keep everything for reconnect. */
-        if (host_gone && chrome_alive(&active_chrome) &&
-            terminate_partial_host_frame(active_chrome.to_fd, &host_mid_frame)) {
-            live_chrome = active_chrome;
-            live_proxy_pid = proxy_pid;
-            live_session = true;
-            continue;
-        }
-
         destroy_chrome_instance(&active_chrome);
 
         if (proxy_pid > 0) {
