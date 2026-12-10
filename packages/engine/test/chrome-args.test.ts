@@ -1,6 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { BelljarError } from "@belljar/contracts";
-import { assertSafeChromeExtraArgs, buildChromeArgs, ChromeArgRejectedError } from "../src/chrome.ts";
+import {
+  assertSafeChromeExtraArgs,
+  buildChromeArgs,
+  ChromeArgRejectedError,
+  seedChromeWebRtcPreferences,
+} from "../src/chrome.ts";
+import { LocalLeaseProvider } from "../src/pool.ts";
 
 const base = { renderProfile: { mode: "headless-new" as const }, proxyPort: 4321 };
 
@@ -82,5 +91,34 @@ describe("Chrome extraArgs guard", () => {
     expect(() =>
       assertSafeChromeExtraArgs(["--window-position=0,0", "--force-color-profile=srgb"]),
     ).not.toThrow();
+  });
+
+  test("adds --disable-infobars unless SPKI pins are set, seeds intl.accept_languages, and validates LocalLeaseProvider extraChromeArgs", () => {
+    const normalArgs = buildChromeArgs(base, "/tmp/profile");
+    expect(normalArgs).toContain("--disable-infobars");
+
+    const pinnedArgs = buildChromeArgs({ ...base, spkiPins: ["abc123="] }, "/tmp/profile");
+    expect(pinnedArgs).not.toContain("--disable-infobars");
+
+    const dir = mkdtempSync(join(tmpdir(), "belljar-prefs-"));
+    try {
+      seedChromeWebRtcPreferences(dir, "de-DE,de;q=0.9,en-US;q=0.8");
+      const prefs = JSON.parse(readFileSync(join(dir, "Default", "Preferences"), "utf8")) as {
+        webrtc: { ip_handling_policy: string };
+        intl?: { accept_languages: string };
+      };
+      expect(prefs.webrtc.ip_handling_policy).toBe("disable_non_proxied_udp");
+      expect(prefs.intl?.accept_languages).toBe("de-DE,de,en-US");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    expect(
+      () =>
+        new LocalLeaseProvider({
+          warmPoolSize: 0,
+          extraChromeArgs: ["--proxy-server=http://evil:8080"],
+        }),
+    ).toThrow(ChromeArgRejectedError);
   });
 });

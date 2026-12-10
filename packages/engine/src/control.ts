@@ -24,6 +24,7 @@ import {
   READ_ONLY_EGRESS_BLOCKED,
   READ_ONLY_EGRESS_METHODS,
   type ReadinessReceipt,
+  type RenderProfile,
   type RequestHookDecision,
   type RequestHookHandler,
   type ResourceType,
@@ -42,7 +43,13 @@ import {
   resolveAndValidateTarget,
   type SecretVault,
 } from "./egress.ts";
-import { applyCoherentIdentity, buildCoherentIdentity, installWorkerIdentityAutoAttach } from "./identity.ts";
+import {
+  applyChildTargetIdentity,
+  applyCoherentIdentity,
+  buildCoherentIdentity,
+  type CoherentIdentity,
+  installWorkerIdentityAutoAttach,
+} from "./identity.ts";
 import { buildReadOnlyProbeExpression, type ReadOnlyDomProbe } from "./read-only-probes.ts";
 
 interface CdpTargetInfo {
@@ -90,19 +97,20 @@ const READ_ONLY_CHILD_AUTO_ATTACH = {
 };
 
 /**
- * Cross-origin iframes (and workers, so the identity auto-attach filter stays in force) attach as flat
- * child sessions: Belljar reads them through isolated worlds, never `Runtime.enable`. Without a vault they
- * run immediately; with one they stay paused until the secret tripwire is armed on them (see
- * `installFrameTracking`), so neither a new frame's first request nor a shared worker slips past it.
+ * Cross-origin iframes and workers attach paused (`waitForDebuggerOnStart: true`) as flat child sessions:
+ * Belljar pipelines native CDP identity overrides (and, when a vault is present, arms the secret tripwire)
+ * before calling `Runtime.runIfWaitingForDebugger`, so neither a worker's first statement nor a frame's
+ * first request ever observes unconfigured identity or slips past secret checks. Belljar still never calls
+ * `Runtime.enable` in any page or frame main world.
  */
 const FRAME_CHILD_TARGET_TYPES: ReadonlySet<string> = new Set(READ_ONLY_CHILD_TARGET_TYPES);
 const FRAME_AUTO_ATTACH = {
   autoAttach: true,
-  waitForDebuggerOnStart: false,
+  waitForDebuggerOnStart: true,
   flatten: true,
   filter: READ_ONLY_CHILD_TARGET_TYPES.map((type) => ({ type, exclude: false })),
 };
-const VAULT_FRAME_AUTO_ATTACH = { ...FRAME_AUTO_ATTACH, waitForDebuggerOnStart: true };
+const VAULT_FRAME_AUTO_ATTACH = FRAME_AUTO_ATTACH;
 /**
  * Shared and service workers are not children of a page target, so only a browser-level auto-attach holds
  * them before their first request. Filtered to those two types: pages and frames keep their own sessions.
@@ -113,6 +121,12 @@ const BROWSER_WORKER_AUTO_ATTACH = {
   waitForDebuggerOnStart: true,
   flatten: true,
   filter: [...BROWSER_WORKER_TARGET_TYPES].map((type) => ({ type, exclude: false })),
+};
+const WORKER_NESTED_AUTO_ATTACH = {
+  autoAttach: true,
+  waitForDebuggerOnStart: true,
+  flatten: true,
+  filter: [{ type: "worker", exclude: false }],
 };
 const MAX_DIALOG_EVENTS = 100;
 const DIALOG_HANDLER_TIMEOUT_MS = 5_000;
@@ -307,6 +321,8 @@ export interface QuietBrowserControlOptions {
   egressPolicy: EgressPolicy;
   readiness: ReadinessReceipt;
   userAgent?: string;
+  renderProfile?: RenderProfile;
+  identity?: CoherentIdentity;
   assertActive: () => void;
   /** Fails any request that carries a vault secret to an origin outside that secret's scope. */
   secretVault?: SecretVault;
@@ -332,6 +348,8 @@ export class QuietBrowserControl implements BrowserControl {
   private readonly ownedSessions = new Set<string>();
   /** OOPIF and worker sessions auto-attached under a read-only policy; their requests run the same Fetch gate. */
   readonly #childSessions = new Set<string>();
+  /** Dedicated and shared worker sessions tracked so nested workers also receive paused identity overrides. */
+  readonly #workerSessions = new Set<string>();
   readonly #readOnly: boolean;
   private readonly activeTabListeners = new Set<(previousSessionId: string) => void>();
   private activeTargetId?: string;
@@ -347,6 +365,8 @@ export class QuietBrowserControl implements BrowserControl {
   private readonly egressPolicy: EgressPolicy;
   private readonly readiness: ReadinessReceipt;
   private readonly userAgent: string;
+  private readonly renderProfile?: RenderProfile;
+  private readonly identity?: CoherentIdentity;
   private readonly assertActive: () => void;
   readonly #secretVault?: SecretVault;
   /** Socket rule set (JSON) last sent per CDP session, and its send, so unchanged rules are not resent. */
@@ -394,7 +414,9 @@ export class QuietBrowserControl implements BrowserControl {
     this.stripTypes = new Set(options.egressPolicy.stripResourceTypes ?? []);
     this.#readOnly = options.egressPolicy.readOnly === true;
     this.readiness = options.readiness;
-    this.userAgent = options.userAgent ?? "";
+    this.userAgent = options.identity?.userAgent ?? options.userAgent ?? "";
+    this.renderProfile = options.renderProfile;
+    this.identity = options.identity;
     this.assertActive = options.assertActive;
     this.#secretVault = options.secretVault;
     this.#onExfilAttempt = options.onExfilAttempt;
@@ -436,7 +458,7 @@ export class QuietBrowserControl implements BrowserControl {
       this.installFetchInterceptor();
       enableCalls.push(this.#cdp.send("Fetch.enable", { patterns: this.fetchPatterns }, this.sessionId));
     }
-    if (this.role === "owner" && this.#interceptsEveryRequest) {
+    if (this.role === "owner" && (this.#interceptsEveryRequest || (this.identity && this.renderProfile))) {
       this.installBrowserWorkerGuard();
       enableCalls.push(
         this.#cdp.send("Target.setAutoAttach", BROWSER_WORKER_AUTO_ATTACH).then(
@@ -555,11 +577,21 @@ export class QuietBrowserControl implements BrowserControl {
     const childTypes: ReadonlySet<string> = new Set(READ_ONLY_CHILD_TARGET_TYPES);
     const offAttach = this.#cdp.on("Target.attachedToTarget", (params, parentSid) => {
       if (parentSid === undefined) return;
-      if (!this.ownedSessions.has(parentSid) && !this.#childSessions.has(parentSid)) return;
+      if (
+        !this.ownedSessions.has(parentSid) &&
+        !this.#childSessions.has(parentSid) &&
+        !this.#workerSessions.has(parentSid)
+      ) {
+        return;
+      }
       const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
       const type = (params.targetInfo as { type?: unknown } | undefined)?.type;
       if (!childSid || typeof type !== "string" || !childTypes.has(type)) return;
       this.#childSessions.add(childSid);
+      if (type === "worker") this.#workerSessions.add(childSid);
+      if (this.identity && this.renderProfile) {
+        applyChildTargetIdentity(this.#cdp, childSid, type, this.identity, this.renderProfile);
+      }
       const guard: Array<Promise<unknown>> = [];
       // Dedicated workers' requests pause on the page's Fetch, but their sockets need their own rules.
       guard.push(this.armSocketGuard(childSid));
@@ -568,6 +600,10 @@ export class QuietBrowserControl implements BrowserControl {
       }
       if (type === "iframe") {
         guard.push(this.#cdp.send("Target.setAutoAttach", READ_ONLY_CHILD_AUTO_ATTACH, childSid));
+      } else if (type === "worker") {
+        guard.push(
+          this.#cdp.send("Target.setAutoAttach", WORKER_NESTED_AUTO_ATTACH, childSid).catch(() => {}),
+        );
       }
       void Promise.all(guard).then(
         () => this.#cdp.send("Runtime.runIfWaitingForDebugger", undefined, childSid).catch(() => {}),
@@ -577,6 +613,7 @@ export class QuietBrowserControl implements BrowserControl {
     const offDetach = this.#cdp.on("Target.detachedFromTarget", (params) => {
       if (typeof params.sessionId !== "string") return;
       this.#childSessions.delete(params.sessionId);
+      this.#workerSessions.delete(params.sessionId);
       this.#socketRules.delete(params.sessionId);
       this.#networkEnabled.delete(params.sessionId);
     });
@@ -597,13 +634,33 @@ export class QuietBrowserControl implements BrowserControl {
         .then(async (contextId) => {
           if (info.browserContextId !== contextId) return;
           this.#childSessions.add(childSid);
-          await Promise.all([
-            this.armSocketGuard(childSid),
-            this.#cdp.send("Fetch.enable", { patterns: this.fetchPatterns }, childSid),
-          ]);
+          if (info.type === "shared_worker") this.#workerSessions.add(childSid);
+          if (this.identity && this.renderProfile) {
+            applyChildTargetIdentity(
+              this.#cdp,
+              childSid,
+              info.type as string,
+              this.identity,
+              this.renderProfile,
+            );
+          }
+          if (this.#interceptsEveryRequest) {
+            await Promise.all([
+              this.armSocketGuard(childSid),
+              this.#cdp.send("Fetch.enable", { patterns: this.fetchPatterns }, childSid),
+            ]);
+          }
+          if (info.type === "shared_worker") {
+            await this.#cdp.send("Target.setAutoAttach", WORKER_NESTED_AUTO_ATTACH, childSid).catch(() => {});
+          }
           await this.#cdp.send("Runtime.runIfWaitingForDebugger", undefined, childSid);
         })
-        .catch(() => {});
+        .catch(() => {
+          // Identity-only sessions must not strand a worker paused; with a vault or hooks, stay paused (fail closed).
+          if (!this.#interceptsEveryRequest) {
+            void this.#cdp.send("Runtime.runIfWaitingForDebugger", undefined, childSid).catch(() => {});
+          }
+        });
     });
     this.unsubscribers.push(off);
   }
@@ -620,11 +677,18 @@ export class QuietBrowserControl implements BrowserControl {
   private installFrameTracking(): void {
     const offAttach = this.#cdp.on("Target.attachedToTarget", (params, parentSid) => {
       if (parentSid === undefined) return;
-      if (!this.ownedSessions.has(parentSid) && !this.#frames.has(parentSid)) return;
+      if (
+        !this.ownedSessions.has(parentSid) &&
+        !this.#frames.has(parentSid) &&
+        !this.#workerSessions.has(parentSid)
+      ) {
+        return;
+      }
       const info = params.targetInfo as { type?: unknown; targetId?: unknown; url?: unknown } | undefined;
       const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
       const type = info?.type;
       if (!childSid || typeof type !== "string" || !FRAME_CHILD_TARGET_TYPES.has(type)) return;
+      if (type === "worker") this.#workerSessions.add(childSid);
       if (type === "iframe" && typeof info?.targetId === "string") {
         this.#frames.set(childSid, {
           frameIndex: this.#nextFrameIndex++,
@@ -634,9 +698,29 @@ export class QuietBrowserControl implements BrowserControl {
           url: typeof info.url === "string" ? info.url : "",
         });
       }
+      if (this.identity && this.renderProfile) {
+        applyChildTargetIdentity(this.#cdp, childSid, type, this.identity, this.renderProfile);
+      }
       if (this.#readOnly) return; // the read-only child guard arms (and releases) these sessions itself
       if (!this.#secretVault) {
-        if (type === "iframe") void this.armFrameAutoAttach(childSid);
+        if (type === "iframe") {
+          void this.armFrameAutoAttach(childSid).finally(() => {
+            if (params.waitingForDebugger) {
+              void this.#cdp.send("Runtime.runIfWaitingForDebugger", undefined, childSid).catch(() => {});
+            }
+          });
+        } else if (type === "worker") {
+          void this.#cdp
+            .send("Target.setAutoAttach", WORKER_NESTED_AUTO_ATTACH, childSid)
+            .catch(() => {})
+            .finally(() => {
+              if (params.waitingForDebugger) {
+                void this.#cdp.send("Runtime.runIfWaitingForDebugger", undefined, childSid).catch(() => {});
+              }
+            });
+        } else if (params.waitingForDebugger) {
+          void this.#cdp.send("Runtime.runIfWaitingForDebugger", undefined, childSid).catch(() => {});
+        }
         return;
       }
       // The child is paused (VAULT_FRAME_AUTO_ATTACH): the tripwire must see its own requests from the first
@@ -648,6 +732,9 @@ export class QuietBrowserControl implements BrowserControl {
         arm.push(this.#cdp.send("Fetch.enable", { patterns: this.fetchPatterns }, childSid));
       }
       if (type === "iframe") arm.push(this.armFrameAutoAttach(childSid));
+      else if (type === "worker") {
+        arm.push(this.#cdp.send("Target.setAutoAttach", WORKER_NESTED_AUTO_ATTACH, childSid).catch(() => {}));
+      }
       void Promise.all(arm).then(
         () => this.#cdp.send("Runtime.runIfWaitingForDebugger", undefined, childSid).catch(() => {}),
         () => {},
@@ -656,6 +743,7 @@ export class QuietBrowserControl implements BrowserControl {
     const offDetach = this.#cdp.on("Target.detachedFromTarget", (params) => {
       if (typeof params.sessionId !== "string") return;
       this.#frames.delete(params.sessionId);
+      this.#workerSessions.delete(params.sessionId);
       if (!this.#readOnly) {
         this.#childSessions.delete(params.sessionId);
         this.#socketRules.delete(params.sessionId);
@@ -1952,31 +2040,37 @@ export class QuietBrowserControl implements BrowserControl {
     return info;
   }
 
-  /** Same custody as the lease's first tab: Page/Network/Fetch (never Runtime.enable) plus identity. */
+  /** Same custody as the lease's first tab: Page/Network/Fetch (never Runtime.enable) plus full identity. */
   private async prepareTabSession(sessionId: string): Promise<void> {
-    // Seed from an already-prepared tab: the lease profile itself is only known to the provider.
-    this.identitySeed ??= await this.#cdp
-      .evaluateIsolated<TabIdentitySeed>(
-        this.sessionId,
-        "({ userAgent: navigator.userAgent, locale: navigator.language, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone })",
-      )
-      .catch(() => undefined);
-    const seed = this.identitySeed;
-    const profile = {
-      mode: "headless-new" as const,
-      ...(seed ? { locale: seed.locale, timeZone: seed.timeZone } : {}),
-    };
-    const identity = seed
-      ? buildCoherentIdentity(this.readiness.engineVersion, seed.userAgent, profile)
-      : undefined;
+    let profile: RenderProfile | undefined = this.renderProfile;
+    let identity: CoherentIdentity | undefined = this.identity;
+    if (!profile || !identity) {
+      // Fallback when control was constructed without a provider profile: seed from the active tab.
+      this.identitySeed ??= await this.#cdp
+        .evaluateIsolated<TabIdentitySeed>(
+          this.sessionId,
+          "({ userAgent: navigator.userAgent, locale: navigator.language, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone })",
+        )
+        .catch(() => undefined);
+      const seed = this.identitySeed;
+      profile = {
+        mode: "headless-new" as const,
+        ...(seed ? { locale: seed.locale, timeZone: seed.timeZone } : {}),
+      };
+      identity = seed
+        ? buildCoherentIdentity(this.readiness.engineVersion, seed.userAgent, profile)
+        : undefined;
+    }
     const [, , , , workerOff] = await Promise.all([
       this.#cdp.send("Page.enable", undefined, sessionId),
       this.ensureNetworkEnabled(sessionId),
       this.fetchPatterns.length > 0
         ? this.#cdp.send("Fetch.enable", { patterns: this.fetchPatterns }, sessionId)
         : undefined,
-      identity ? applyCoherentIdentity(this.#cdp, sessionId, identity, profile) : undefined,
-      identity ? installWorkerIdentityAutoAttach(this.#cdp, sessionId, identity, profile) : undefined,
+      identity && profile ? applyCoherentIdentity(this.#cdp, sessionId, identity, profile) : undefined,
+      identity && profile
+        ? installWorkerIdentityAutoAttach(this.#cdp, sessionId, identity, profile)
+        : undefined,
     ]);
     if (workerOff) this.unsubscribers.push(workerOff);
     // After the identity auto-attach above: the read-only settings must be the ones left in force.

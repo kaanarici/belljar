@@ -20,6 +20,7 @@ import {
   formatGenerationEtag,
   type GrantWire,
   HTTP_V1_ROUTES,
+  type HumanizeOptions,
   hashScopedToken,
   LeaseExpiredError,
   type LeaseProvider,
@@ -33,6 +34,7 @@ import {
   type PendingLease,
   type ReadyLease,
   type ReadyResult,
+  type ResolvedPersona,
   type ResourceType,
   type RetirementReason,
   type RetirementReceipt,
@@ -100,6 +102,8 @@ interface TrackedRemoteLease {
   pending: PendingLease;
   generation: number;
   cachedStatus?: LeaseStatus;
+  resolvedPersona?: ResolvedPersona;
+  resolvedHumanize?: boolean | HumanizeOptions;
   ownerGrant?: GrantWire;
   sessionGrant?: GrantWire;
   initialMeta?: SessionMetaDelta;
@@ -345,6 +349,22 @@ export class RemoteLeaseProvider implements LeaseProvider {
     return this.tracked.get(leaseId)?.handle;
   }
 
+  getResolvedStealth(leaseId: string):
+    | {
+        persona?: ResolvedPersona;
+        humanize?: boolean | HumanizeOptions;
+      }
+    | undefined {
+    const entry = this.tracked.get(leaseId);
+    if (!entry || (entry.resolvedPersona === undefined && entry.resolvedHumanize === undefined)) {
+      return undefined;
+    }
+    return {
+      ...(entry.resolvedPersona ? { persona: entry.resolvedPersona } : {}),
+      ...(entry.resolvedHumanize !== undefined ? { humanize: entry.resolvedHumanize } : {}),
+    };
+  }
+
   private async requestJson<T>(
     path: string,
     init: {
@@ -412,10 +432,15 @@ export class RemoteLeaseProvider implements LeaseProvider {
     if (spec.egressPolicy.maxBytes !== undefined) egress.maxBytes = spec.egressPolicy.maxBytes;
     if (spec.egressPolicy.readOnly) egress.readOnly = true;
 
+    const hasStealthPersona = spec.persona !== undefined || spec.stealth !== undefined;
+    const includeRenderProfile = spec.explicitRenderProfile !== false || !hasStealthPersona;
     const payload: CreateLease = {
       ttlMs,
       ...(spec.engineDigest && spec.engineDigest !== "external" ? { engineDigest: spec.engineDigest } : {}),
-      renderProfile: spec.renderProfile,
+      ...(includeRenderProfile ? { renderProfile: spec.renderProfile } : {}),
+      ...(spec.persona !== undefined ? { persona: spec.persona } : {}),
+      ...(spec.stealth !== undefined ? { stealth: spec.stealth } : {}),
+      ...(spec.humanize !== undefined ? { humanize: spec.humanize } : {}),
       ...(Object.keys(egress).length > 0 ? { egress } : {}),
     };
 
@@ -512,6 +537,8 @@ export class RemoteLeaseProvider implements LeaseProvider {
 
     entry.generation = readyLease.generation;
     entry.ownerGrant = owner;
+    if (statusObj.ready.persona) entry.resolvedPersona = statusObj.ready.persona;
+    if (statusObj.ready.humanize !== undefined) entry.resolvedHumanize = statusObj.ready.humanize;
 
     return {
       lease: readyLease,

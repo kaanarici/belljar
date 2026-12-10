@@ -7,11 +7,13 @@ import {
   type ControlIssueReply,
   type HostAdmissionSnapshot,
   type HostBackend,
+  type HumanizeOptions,
   type LeaseStatus,
   type NodeLifecycleState,
   type PendingLease,
   type ReadinessReceipt,
   type ReadyLease,
+  type ResolvedPersona,
   type RetirementReason,
   type RetirementReceipt,
   sanitizeRetirementReceipt,
@@ -57,6 +59,8 @@ export interface ManagedLease {
   readonly creatorKeyVersion: number;
   readonly capabilityCeiling: ControlCapability;
   readonly acquired: PendingLease;
+  readonly persona?: ResolvedPersona;
+  readonly humanize?: boolean | HumanizeOptions;
   readyLease?: ReadyLease;
   readiness?: ReadinessReceipt;
   control?: BrowserControl;
@@ -301,6 +305,8 @@ export class LeaseContext {
       status.ready = {
         lease: { ...readyWire, state: state === "leased" ? "leased" : "ready" },
         receipt: managed.readiness,
+        ...(managed.persona ? { persona: managed.persona } : {}),
+        ...(managed.humanize !== undefined ? { humanize: managed.humanize } : {}),
       };
       if (
         options.includeOwner &&

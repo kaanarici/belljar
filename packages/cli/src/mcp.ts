@@ -5,6 +5,15 @@ import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
+import {
+  decodeHumanizeInput,
+  decodePersonaInput,
+  decodeStealthInput,
+  type HumanizeOptions,
+  normalizeSessionStealth,
+  PERSONA_PRESET_NAMES,
+  type SessionStealthOptions,
+} from "@belljar/contracts";
 import { isLoopbackIp, parseTargetUrl } from "@belljar/engine";
 import {
   type ActionStep,
@@ -27,6 +36,7 @@ import {
   parseCommandArgs,
   parsePositiveIntOption,
 } from "./args.ts";
+import { parseSessionStealthFlags, STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([MCP_PROTOCOL_VERSION, "2024-11-05"]);
@@ -62,8 +72,10 @@ type JsonRpcResponse =
 export type McpReply = JsonRpcResponse | JsonRpcResponse[] | null;
 export type McpNotification = typeof TOOLS_LIST_CHANGED;
 
+type JsonSchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean";
+
 interface JsonSchema {
-  type: "object" | "array" | "string" | "number" | "integer" | "boolean";
+  type: JsonSchemaType | readonly JsonSchemaType[];
   description?: string;
   properties?: Record<string, JsonSchema>;
   required?: string[];
@@ -154,10 +166,13 @@ class ToolArgs {
     const v = this.raw[key];
     return Array.isArray(v) ? v : undefined;
   }
+  get(key: string): unknown {
+    return this.raw[key];
+  }
 }
 
-function checkValue(path: string, schema: JsonSchema, v: unknown): string | null {
-  switch (schema.type) {
+function checkSingleType(path: string, type: JsonSchemaType, schema: JsonSchema, v: unknown): string | null {
+  switch (type) {
     case "string":
       if (typeof v !== "string") return `${path} must be a string`;
       if (schema.enum && !schema.enum.includes(v)) return `${path} must be one of ${schema.enum.join(", ")}`;
@@ -167,7 +182,7 @@ function checkValue(path: string, schema: JsonSchema, v: unknown): string | null
     case "integer":
     case "number": {
       if (typeof v !== "number" || !Number.isFinite(v)) return `${path} must be a number`;
-      if (schema.type === "integer" && !Number.isSafeInteger(v)) return `${path} must be an integer`;
+      if (type === "integer" && !Number.isSafeInteger(v)) return `${path} must be an integer`;
       if (schema.minimum !== undefined && v < schema.minimum) return `${path} must be >= ${schema.minimum}`;
       if (schema.maximum !== undefined && v > schema.maximum) return `${path} must be <= ${schema.maximum}`;
       return null;
@@ -188,6 +203,16 @@ function checkValue(path: string, schema: JsonSchema, v: unknown): string | null
     case "object":
       return isRecord(v) ? null : `${path} must be an object`;
   }
+}
+
+function checkValue(path: string, schema: JsonSchema, v: unknown): string | null {
+  if (Array.isArray(schema.type)) {
+    for (const candidate of schema.type) {
+      if (checkSingleType(path, candidate, schema, v) === null) return null;
+    }
+    return `${path} must be one of types: ${schema.type.join(" | ")}`;
+  }
+  return checkSingleType(path, schema.type as JsonSchemaType, schema, v);
 }
 
 function validateArgs(schema: JsonSchema, raw: unknown): ToolArgs {
@@ -644,6 +669,8 @@ export interface McpHandlerOptions {
    * and any `allow` it does pass must stay inside it.
    */
   allowCeiling?: readonly string[];
+  /** Default stealth/persona/humanize options applied to browser_open unless overridden by tool arguments. */
+  defaultStealth?: SessionStealthOptions;
   /** Receives server-initiated notifications (`notifications/tools/list_changed`). */
   onNotification?: (notification: McpNotification) => void;
 }
@@ -791,8 +818,50 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       ...(args.bool("stripResources") ? { stripResourceTypes: ["image", "media", "font"] } : {}),
       ...(args.num("maxBytes") !== undefined ? { maxBytes: args.num("maxBytes") } : {}),
     };
+    const rawStealth = args.get("stealth");
+    const rawPersona = args.get("persona");
+    const rawHumanize = args.get("humanize");
+    const argStealth: SessionStealthOptions = {};
+    if (rawStealth !== undefined) {
+      const decoded = decodeStealthInput(rawStealth);
+      if (!decoded.ok) throw new ToolError(`Invalid stealth: ${decoded.reason}`);
+      argStealth.stealth = decoded.value;
+    }
+    if (rawPersona !== undefined) {
+      const decoded = decodePersonaInput(rawPersona);
+      if (!decoded.ok) throw new ToolError(`Invalid persona: ${decoded.reason}`);
+      argStealth.persona = decoded.value;
+    }
+    if (rawHumanize !== undefined) {
+      const decoded = decodeHumanizeInput(rawHumanize);
+      if (!decoded.ok) throw new ToolError(`Invalid humanize: ${decoded.reason}`);
+      argStealth.humanize = decoded.value;
+    }
+    const baseStealth = options.defaultStealth ? normalizeSessionStealth(options.defaultStealth) : {};
+    const reqStealth = normalizeSessionStealth(argStealth);
+    const mergedPersona =
+      reqStealth.persona !== undefined
+        ? reqStealth.persona
+        : argStealth.stealth === false
+          ? undefined
+          : baseStealth.persona;
+    const mergedHumanize =
+      reqStealth.humanize !== undefined
+        ? reqStealth.humanize
+        : argStealth.stealth === false
+          ? undefined
+          : baseStealth.humanize;
+    const stealthOpenOpts: SessionStealthOptions = {
+      ...(mergedPersona !== undefined ? { persona: mergedPersona } : {}),
+      ...(mergedHumanize !== undefined ? { humanize: mergedHumanize } : {}),
+    };
     const policy = sessionPolicy(allow, egressPolicy);
-    const opening = browser.open({ allow, egressPolicy, ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS });
+    const opening = browser.open({
+      allow,
+      egressPolicy,
+      ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS,
+      ...stealthOpenOpts,
+    });
     pendingOpens.add(opening);
     let session: BrowserSession;
     try {
@@ -834,6 +903,15 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
           snapshotId: snap.snapshotId,
           refCount: Object.keys(snap.nodes).length,
           expiresInMs: expiresInMs(entry),
+          ...(session.persona
+            ? {
+                persona: {
+                  id: session.persona.id,
+                  preset: session.persona.preset,
+                  geo: session.persona.geo,
+                },
+              }
+            : {}),
           ...dynamicSummary(entry),
         },
         snap.tree,
@@ -868,6 +946,20 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
             minimum: 1_000,
             maximum: MAX_TTL_MS,
             description: `Session lifetime (default ${DEFAULT_MCP_TTL_MS})`,
+          },
+          stealth: {
+            type: ["boolean", "object"],
+            description:
+              "Enable host-coherent persona ('auto') plus humanized input physics (true, false, or { persona, humanize })",
+          },
+          persona: {
+            type: ["string", "object"],
+            description: `Persona preset (${PERSONA_PRESET_NAMES.join("|")}) or PersonaOptions object ({ preset?, geo?, seed?, locale?, timeZone?, colorScheme?, viewport?, screen?, windowPosition?, hardwareConcurrency? })`,
+          },
+          humanize: {
+            type: ["boolean", "object"],
+            description:
+              "Default human input physics for this session (boolean or { speed?, seed?, pointer?, keyboard?, scroll? })",
           },
         },
         ceiling ? ["url"] : ["url", "allow"],
@@ -934,6 +1026,11 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
           sessionId: sessionIdSchema,
           gotoUrl: { type: "string", description: "Navigate here before running steps" },
           steps: { type: "array", items: stepItemSchema(allowEval) },
+          humanize: {
+            type: ["boolean", "object"],
+            description:
+              "Override session human input physics for this call (boolean or { speed?, seed?, pointer?, keyboard?, scroll? })",
+          },
         },
         ["sessionId"],
       ),
@@ -973,7 +1070,18 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
             snap.tree,
           );
         }
-        const receipt = await session.run(steps, { returnSnapshot: "diff", throwOnRefusal: false });
+        const rawHumanize = args.get("humanize");
+        let humanize: boolean | HumanizeOptions | undefined;
+        if (rawHumanize !== undefined) {
+          const decoded = decodeHumanizeInput(rawHumanize);
+          if (!decoded.ok) throw new ToolError(`Invalid humanize: ${decoded.reason}`);
+          humanize = decoded.value;
+        }
+        const receipt = await session.run(steps, {
+          returnSnapshot: "diff",
+          throwOnRefusal: false,
+          ...(humanize !== undefined ? { humanize } : {}),
+        });
         entry.url = receipt.url;
         await refreshDynamic(sessionId, entry, receipt.snapshot?.webMcpTools);
         return treeResult(
@@ -1456,6 +1564,7 @@ export const MCP_COMMAND: CliCommandSpec = {
       type: "boolean",
       help: "Expose session-born page form tools (readOnlyHint: false) that submit forms",
     },
+    ...STEALTH_SESSION_CLI_OPTIONS,
     "print-config": {
       type: "boolean",
       help: "Print a Claude Desktop / Cursor mcpServers JSON snippet for these flags and exit",
@@ -1589,6 +1698,15 @@ export async function runMcpCommand(
     return 1;
   }
 
+  const stealthCheck = parseSessionStealthFlags(v);
+  if (!stealthCheck.ok) {
+    log(stealthCheck.error);
+    return 1;
+  }
+  const hasDefaultStealth =
+    stealthCheck.value.stealth !== undefined ||
+    stealthCheck.value.persona !== undefined ||
+    stealthCheck.value.humanize !== undefined;
   const remote = endpoint !== undefined && apiKey !== null ? { endpoint, apiKey } : null;
   const handler = createMcpHandler({
     maxSessions: sessionsCheck.value ?? DEFAULT_MAX_SESSIONS,
@@ -1596,6 +1714,7 @@ export async function runMcpCommand(
     allowEval: v["allow-eval"] === true,
     allowDynamicMutations: v["allow-dynamic-mutations"] === true,
     ...(ceiling.length > 0 ? { allowCeiling: ceiling } : {}),
+    ...(hasDefaultStealth ? { defaultStealth: stealthCheck.value } : {}),
     ...(useHttp ? {} : { onNotification: (n) => process.stdout.write(`${JSON.stringify(n)}\n`) }),
     ...(remote ? { createBrowser: () => createBrowser(remote) } : {}),
   });

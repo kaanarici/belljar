@@ -177,6 +177,15 @@ export function computeRenderProfileDigest(profile: RenderProfile): string {
       locale: profile.locale ?? "en-US",
       acceptLanguage: profile.acceptLanguage ?? null,
       timeZone: profile.timeZone ?? null,
+      ...(profile.screen ? { screen: profile.screen } : {}),
+      ...(profile.windowPosition ? { windowPosition: profile.windowPosition } : {}),
+      ...(profile.hardwareConcurrency !== undefined
+        ? { hardwareConcurrency: profile.hardwareConcurrency }
+        : {}),
+      ...(profile.mobile !== undefined ? { mobile: profile.mobile } : {}),
+      ...(profile.maxTouchPoints !== undefined ? { maxTouchPoints: profile.maxTouchPoints } : {}),
+      ...(profile.platform ? { platform: profile.platform } : {}),
+      ...(profile.colorScheme ? { colorScheme: profile.colorScheme } : {}),
     }),
   );
 }

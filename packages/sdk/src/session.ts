@@ -34,6 +34,7 @@ import {
   type HandoffReason,
   type HandoffResolution,
   type HookAuditEntry,
+  type HumanizeOptions,
   type JavaScriptDialogEvent,
   type JavaScriptDialogPolicy,
   type LeaseProvider,
@@ -45,6 +46,7 @@ import {
   type ReadinessReceipt,
   type ReadyLease,
   type RecordingManifest,
+  type ResolvedPersona,
   type RetirementReason,
   type RetirementReceipt,
   type ScopedControlToken,
@@ -381,6 +383,10 @@ function resolveCompatibility(role: ControlRole, compatibility: CdpCompatibility
 export class BrowserSession {
   readonly lease: ReadyLease;
   readonly readiness: ReadinessReceipt;
+  /** Resolved coherent persona when opened with `persona` or `stealth`. */
+  readonly persona?: ResolvedPersona;
+  /** Default human input physics setting configured on this session. */
+  readonly humanize?: boolean | HumanizeOptions;
   readonly #controlToken: ScopedControlToken;
   readonly #control: BrowserControl;
   private readonly runtime: SessionOpsFacade;
@@ -415,12 +421,16 @@ export class BrowserSession {
     control: BrowserControl;
     runtime: SessionOpsFacade;
     provider: LeaseProvider;
+    persona?: ResolvedPersona;
+    humanize?: boolean | HumanizeOptions;
     profileVersion?: number;
     lineage: SessionLineage;
     onClosed: () => void;
   }) {
     this.lease = options.lease;
     this.readiness = options.readiness;
+    this.persona = options.persona;
+    this.humanize = options.humanize;
     this.#controlToken = options.controlToken;
     this.#control = options.control;
     this.runtime = options.runtime;

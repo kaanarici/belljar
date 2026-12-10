@@ -37,6 +37,22 @@ export interface ChromeBinaryInfo {
   version: string;
   major: number;
   digest: string;
+  /** Product prefix parsed from `--version` (e.g. "Google Chrome", "Chromium", "Ardia"). */
+  productName?: string;
+}
+
+function resolveMacAppExecutable(candidate: string): string {
+  if (process.platform !== "darwin" || !candidate.endsWith(".app")) return candidate;
+  try {
+    if (!statSync(candidate).isDirectory()) return candidate;
+  } catch {
+    return candidate;
+  }
+  const macosDir = join(candidate, "Contents", "MacOS");
+  const baseName = candidate.slice(candidate.lastIndexOf("/") + 1, -4);
+  const exact = join(macosDir, baseName);
+  if (existsSync(exact)) return exact;
+  return candidate;
 }
 
 function detectChromeExecutable(explicitPath?: string): string {
@@ -47,7 +63,8 @@ function detectChromeExecutable(explicitPath?: string): string {
     ...CHROME_CANDIDATES,
   ].filter((p): p is string => Boolean(p));
 
-  for (const candidate of candidates) {
+  for (const rawCandidate of candidates) {
+    const candidate = resolveMacAppExecutable(rawCandidate);
     if (existsSync(candidate)) {
       return candidate;
     }
@@ -127,9 +144,17 @@ export function inspectChromeBinary(explicitPath?: string): ChromeBinaryInfo {
     const match = raw.match(/(\d+\.\d+\.\d+\.\d+)/);
     const version = match?.[1] ?? "0.0.0.0";
     const major = Number.parseInt(version.split(".")[0] ?? "0", 10) || 0;
+    const productName =
+      match?.index !== undefined ? raw.slice(0, match.index).trim() || undefined : undefined;
     const digest = `sha256:${hashed.digestHex}`;
 
-    const info: ChromeBinaryInfo = { executablePath, version, major, digest };
+    const info: ChromeBinaryInfo = {
+      executablePath,
+      version,
+      major,
+      digest,
+      ...(productName ? { productName } : {}),
+    };
     binaryInfoCache.set(executablePath, { key: hashed.beforeKey, info });
     return info;
   }
@@ -163,13 +188,85 @@ export function buildCleanChromeUserAgent(
   return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
+export function buildPersonaUserAgent(
+  majorVersion: number,
+  profile?: RenderProfile,
+  hostPlatform: NodeJS.Platform = process.platform,
+): string {
+  const major = Number.isInteger(majorVersion) && majorVersion > 0 ? majorVersion : 140;
+  const platformSpec = profile?.platform;
+  if (platformSpec?.userAgentTemplate) {
+    return platformSpec.userAgentTemplate.replace(/\{major\}/g, String(major));
+  }
+  if (platformSpec) {
+    switch (platformSpec.os) {
+      case "macos":
+        return buildCleanChromeUserAgent(major, "darwin");
+      case "windows":
+        return buildCleanChromeUserAgent(major, "win32");
+      case "linux":
+        return buildCleanChromeUserAgent(major, "linux");
+      case "android":
+        return `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Mobile Safari/537.36`;
+    }
+  }
+  if (profile?.mobile) {
+    return `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Mobile Safari/537.36`;
+  }
+  return buildCleanChromeUserAgent(major, hostPlatform);
+}
+
+export interface ChromeScreenInfoOptions {
+  workAreaLeft?: number;
+  workAreaRight?: number;
+  workAreaBottom?: number;
+  devicePixelRatio?: number;
+  colorDepth?: number;
+}
+
 export function buildChromeScreenInfoArg(
   screenWidth: number,
   screenHeight: number,
   workAreaTop = 25,
+  options: ChromeScreenInfoOptions = {},
 ): string {
+  const dpr =
+    options.devicePixelRatio !== undefined &&
+    Number.isFinite(options.devicePixelRatio) &&
+    options.devicePixelRatio > 0
+      ? options.devicePixelRatio
+      : 1;
+  const safeLeft = Math.max(0, Math.min(options.workAreaLeft ?? 0, Math.max(0, screenWidth - 100)));
+  const safeRight = Math.max(
+    0,
+    Math.min(options.workAreaRight ?? 0, Math.max(0, screenWidth - safeLeft - 100)),
+  );
   const safeTop = Math.max(0, Math.min(workAreaTop, Math.max(0, screenHeight - 100)));
-  return `--screen-info={${screenWidth}x${screenHeight} workAreaLeft=0 workAreaTop=${safeTop} workAreaRight=0 workAreaBottom=0}`;
+  const safeBottom = Math.max(
+    0,
+    Math.min(options.workAreaBottom ?? 0, Math.max(0, screenHeight - safeTop - 100)),
+  );
+  // Chromium --screen-info expects physical pixel dimensions and scales screen.width/height by devicePixelRatio.
+  const physW = Math.round(screenWidth * dpr);
+  const physH = Math.round(screenHeight * dpr);
+  const physLeft = Math.round(safeLeft * dpr);
+  const physTop = Math.round(safeTop * dpr);
+  const physRight = Math.round(safeRight * dpr);
+  const physBottom = Math.round(safeBottom * dpr);
+  const parts = [
+    `${physW}x${physH}`,
+    `workAreaLeft=${physLeft}`,
+    `workAreaTop=${physTop}`,
+    `workAreaRight=${physRight}`,
+    `workAreaBottom=${physBottom}`,
+  ];
+  if (dpr !== 1) {
+    parts.push(`devicePixelRatio=${dpr}`);
+  }
+  if (options.colorDepth !== undefined && Number.isInteger(options.colorDepth) && options.colorDepth !== 24) {
+    parts.push(`colorDepth=${options.colorDepth}`);
+  }
+  return `--screen-info={${parts.join(" ")}}`;
 }
 
 export interface LaunchedChrome {
@@ -185,7 +282,7 @@ export interface LaunchedChrome {
 
 const SCRUBBED_ENV_PATTERN = /(SECRET|TOKEN|API_KEY|PASSWORD|CREDENTIAL|COOKIE|AUTH)/i;
 
-function buildSanitizedEnv(timeZone?: string): NodeJS.ProcessEnv {
+function buildSanitizedEnv(timeZone?: string, locale?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
@@ -194,6 +291,9 @@ function buildSanitizedEnv(timeZone?: string): NodeJS.ProcessEnv {
   }
   if (timeZone) {
     env.TZ = timeZone;
+  }
+  if (locale && process.platform === "linux") {
+    env.LANG = `${locale.replace(/-/g, "_")}.UTF-8`;
   }
   return env;
 }
@@ -268,8 +368,11 @@ export function assertSafeChromeExtraArgs(extraArgs: readonly string[]): void {
 export function buildChromeArgs(options: LaunchChromeOptions, userDataDir: string): string[] {
   const width = options.renderProfile.viewport?.width ?? 1280;
   const height = options.renderProfile.viewport?.height ?? 720;
-  const screenWidth = Math.max(1440, width);
-  const screenHeight = Math.max(900, height);
+  const screenSpec = options.renderProfile.screen;
+  const screenWidth = screenSpec?.width ?? (options.renderProfile.mobile ? width : Math.max(1440, width));
+  const screenHeight = screenSpec?.height ?? (options.renderProfile.mobile ? height : Math.max(900, height));
+  const workAreaTop = screenSpec?.workAreaTop ?? (options.renderProfile.mobile ? 0 : 25);
+  const dpr = options.renderProfile.viewport?.deviceScaleFactor ?? 1;
   const locale = options.renderProfile.locale ?? "en-US";
   const effectiveMode =
     options.displayMode === "xvfb"
@@ -280,12 +383,21 @@ export function buildChromeArgs(options: LaunchChromeOptions, userDataDir: strin
 
   const args: string[] = [];
   if (effectiveMode === "headless-new") {
-    args.push("--headless=new", buildChromeScreenInfoArg(screenWidth, screenHeight));
+    args.push(
+      "--headless=new",
+      buildChromeScreenInfoArg(screenWidth, screenHeight, workAreaTop, {
+        ...(screenSpec?.workAreaLeft !== undefined ? { workAreaLeft: screenSpec.workAreaLeft } : {}),
+        ...(screenSpec?.workAreaRight !== undefined ? { workAreaRight: screenSpec.workAreaRight } : {}),
+        ...(screenSpec?.workAreaBottom !== undefined ? { workAreaBottom: screenSpec.workAreaBottom } : {}),
+        ...(dpr !== 1 ? { devicePixelRatio: dpr } : {}),
+        ...(screenSpec?.colorDepth !== undefined ? { colorDepth: screenSpec.colorDepth } : {}),
+      }),
+    );
   }
   const cleanUserAgent = options.userAgent
     ? options.userAgent.replace(/HeadlessChrome\//g, "Chrome/")
     : options.chromeMajorVersion !== undefined
-      ? buildCleanChromeUserAgent(options.chromeMajorVersion)
+      ? buildPersonaUserAgent(options.chromeMajorVersion, options.renderProfile)
       : undefined;
   if (cleanUserAgent) {
     args.push(`--user-agent=${cleanUserAgent}`);
@@ -309,6 +421,11 @@ export function buildChromeArgs(options: LaunchChromeOptions, userDataDir: strin
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     `--lang=${locale}`,
     `--window-size=${width},${height}`,
+    ...(options.renderProfile.windowPosition
+      ? [
+          `--window-position=${Math.max(0, Math.round(options.renderProfile.windowPosition.x))},${Math.max(0, Math.round(options.renderProfile.windowPosition.y))}`,
+        ]
+      : []),
     `--proxy-server=http://127.0.0.1:${options.proxyPort}`,
     "--proxy-bypass-list=<-loopback>",
   );
@@ -320,6 +437,10 @@ export function buildChromeArgs(options: LaunchChromeOptions, userDataDir: strin
   const spkiPins = options.spkiPins?.filter(Boolean);
   if (spkiPins && spkiPins.length > 0) {
     args.push(`--ignore-certificate-errors-spki-list=${spkiPins.join(",")}`);
+  } else {
+    // Suppresses Chrome's 56px unsupported-flag infobar so outerHeight - innerHeight matches stock Chrome (87px).
+    // Kept off when SPKI pins are active so SPKI-pinned oracle captures match the golden reference identically.
+    args.push("--disable-infobars");
   }
 
   const disabledFeatures = new Set<string>(SAFE_DISABLED_CHROME_FEATURES);
@@ -357,14 +478,26 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-export function seedChromeWebRtcPreferences(userDataDir: string): void {
+function toChromeAcceptLanguagesPref(acceptLanguage: string): string {
+  return acceptLanguage
+    .split(",")
+    .map((part) => part.split(";")[0]?.trim() ?? "")
+    .filter((tag) => /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(tag))
+    .join(",");
+}
+
+export function seedChromeWebRtcPreferences(userDataDir: string, acceptLanguage?: string): void {
   const defaultDir = join(userDataDir, "Default");
   mkdirSync(defaultDir, { recursive: true, mode: 0o700 });
-  writeFileSync(
-    join(defaultDir, "Preferences"),
-    JSON.stringify({ webrtc: { ip_handling_policy: "disable_non_proxied_udp" } }),
-    { encoding: "utf8", mode: 0o600 },
-  );
+  const prefLangs = acceptLanguage ? toChromeAcceptLanguagesPref(acceptLanguage) : "";
+  const prefs: Record<string, unknown> = {
+    webrtc: { ip_handling_policy: "disable_non_proxied_udp" },
+    ...(prefLangs ? { intl: { accept_languages: prefLangs } } : {}),
+  };
+  writeFileSync(join(defaultDir, "Preferences"), JSON.stringify(prefs), {
+    encoding: "utf8",
+    mode: 0o600,
+  });
 }
 
 export function createRetryableProcessReaper(
@@ -396,16 +529,24 @@ export function createRetryableProcessReaper(
 export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrome {
   const executablePath = detectChromeExecutable(options.executablePath);
   const userDataDir = mkdtempSync(join(tmpdir(), "belljar-chrome-"));
-  seedChromeWebRtcPreferences(userDataDir);
+  const startupAcceptLanguage =
+    options.renderProfile.acceptLanguage ??
+    (options.renderProfile.locale && options.renderProfile.locale.toLowerCase() !== "en-us"
+      ? options.renderProfile.locale
+      : undefined);
+  seedChromeWebRtcPreferences(userDataDir, startupAcceptLanguage);
   const resolvedUserAgent =
     options.userAgent ??
-    buildCleanChromeUserAgent(options.chromeMajorVersion ?? inspectChromeBinary(executablePath).major);
+    buildPersonaUserAgent(
+      options.chromeMajorVersion ?? inspectChromeBinary(executablePath).major,
+      options.renderProfile,
+    );
   const resolvedOptions: LaunchChromeOptions = {
     ...options,
     userAgent: resolvedUserAgent,
   };
   const chromeArgs = buildChromeArgs(resolvedOptions, userDataDir);
-  const env = buildSanitizedEnv(options.renderProfile.timeZone);
+  const env = buildSanitizedEnv(options.renderProfile.timeZone, options.renderProfile.locale);
   const effectiveMode =
     options.displayMode === "xvfb"
       ? "xvfb"

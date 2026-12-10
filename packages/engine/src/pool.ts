@@ -31,7 +31,8 @@ import {
 } from "@belljar/contracts";
 import { type CdpSendOptions, createPipeTransport, QuietCdpClient } from "./cdp.ts";
 import {
-  buildCleanChromeUserAgent,
+  assertSafeChromeExtraArgs,
+  buildPersonaUserAgent,
   type ChromeBinaryInfo,
   inspectChromeBinary,
   type LaunchedChrome,
@@ -41,7 +42,9 @@ import { HostEgressBroker, type SecretVault } from "./egress.ts";
 import {
   applyCoherentIdentity,
   buildCoherentIdentity,
+  type CoherentIdentity,
   detectHostTimeZone,
+  extractFullBrowserVersion,
   installWorkerIdentityAutoAttach,
 } from "./identity.ts";
 import {
@@ -88,6 +91,7 @@ interface ActiveLeaseRecord extends LeaseRecordBase {
   browserContextId?: string;
   preEnabled?: boolean;
   initialMainFrameId?: string;
+  identity?: CoherentIdentity;
   slotAbortController?: AbortController;
   pendingCreateSlot?: Promise<void>;
 }
@@ -100,6 +104,8 @@ export interface LocalLeaseProviderOptions {
   defaultSpkiPins?: string[];
   graphicsMode?: ChromeGraphicsMode;
   displayMode?: ChromeDisplayMode;
+  /** Optional non-reserved Chrome switches (validated by `assertSafeChromeExtraArgs`), e.g. for patched binaries. */
+  extraChromeArgs?: readonly string[];
   controlTokenTtlMs?: number;
   slotStartupTimeoutMs?: number;
   admission?: HostAdmissionController | HostAdmissionOptions;
@@ -120,6 +126,7 @@ function makeRenderKey(
   spkiPins?: readonly string[],
   graphicsMode?: ChromeGraphicsMode,
   displayMode?: ChromeDisplayMode,
+  extraChromeArgs?: readonly string[],
 ): string {
   return JSON.stringify({
     mode: displayMode === "xvfb" ? "xvfb" : displayMode === "headless" ? "headless-new" : profile.mode,
@@ -128,6 +135,16 @@ function makeRenderKey(
     timeZone: profile.timeZone ?? detectHostTimeZone(),
     spkiPins: [...(spkiPins ?? [])].sort(),
     viewport: profile.viewport ?? { width: 1280, height: 720 },
+    ...(profile.screen ? { screen: profile.screen } : {}),
+    ...(profile.windowPosition ? { windowPosition: profile.windowPosition } : {}),
+    ...(profile.mobile ? { mobile: true } : {}),
+    ...(profile.platform
+      ? {
+          platformOs: profile.platform.os,
+          ...(profile.platform.userAgentTemplate ? { uaTpl: profile.platform.userAgentTemplate } : {}),
+        }
+      : {}),
+    ...(extraChromeArgs && extraChromeArgs.length > 0 ? { extraChromeArgs: [...extraChromeArgs] } : {}),
   });
 }
 
@@ -139,6 +156,7 @@ export class LocalLeaseProvider implements LeaseProvider {
   private readonly defaultSpkiPins: readonly string[];
   private readonly graphicsMode?: ChromeGraphicsMode;
   private readonly displayMode?: ChromeDisplayMode;
+  private readonly extraChromeArgs: readonly string[];
   private readonly slotStartupTimeoutMs: number;
   private readonly admission: HostAdmissionController;
   private readonly upstreamProxy?: UpstreamProxyConfig;
@@ -173,6 +191,10 @@ export class LocalLeaseProvider implements LeaseProvider {
     this.defaultSpkiPins = [...(options.defaultSpkiPins ?? [])];
     this.graphicsMode = options.graphicsMode;
     this.displayMode = options.displayMode;
+    this.extraChromeArgs = options.extraChromeArgs ? [...options.extraChromeArgs] : [];
+    if (this.extraChromeArgs.length > 0) {
+      assertSafeChromeExtraArgs(this.extraChromeArgs);
+    }
     this.custody = new LeaseCustody<ActiveLeaseRecord>(
       {
         fence: (record, leaseId, reason) => this.fenceSlot(record, leaseId, reason),
@@ -281,7 +303,7 @@ export class LocalLeaseProvider implements LeaseProvider {
     spkiPins: readonly string[] = this.defaultSpkiPins,
   ): Promise<void> {
     if (this.closed || this.closing || this.refillDisabled || count <= 0) return;
-    const key = makeRenderKey(profile, spkiPins, this.graphicsMode, this.displayMode);
+    const key = makeRenderKey(profile, spkiPins, this.graphicsMode, this.displayMode, this.extraChromeArgs);
     const existing = this.warmSlots.filter((s) => s.renderKey === key).length;
     const needed = Math.max(0, count - existing);
     const tasks: Promise<void>[] = [];
@@ -302,7 +324,7 @@ export class LocalLeaseProvider implements LeaseProvider {
     spkiPins: readonly string[] = this.defaultSpkiPins,
   ): void {
     if (this.closed || this.closing || this.refillDisabled || this.warmPoolSize <= 0) return;
-    const key = makeRenderKey(profile, spkiPins, this.graphicsMode, this.displayMode);
+    const key = makeRenderKey(profile, spkiPins, this.graphicsMode, this.displayMode, this.extraChromeArgs);
     const existing = this.warmSlots.filter((s) => s.renderKey === key).length;
     if (existing + this.inFlightWarmups.size >= this.warmPoolSize) return;
     const task = this.spawnWarmSlot(profile, spkiPins).catch(() => {
@@ -420,10 +442,11 @@ export class LocalLeaseProvider implements LeaseProvider {
       executablePath: this.binaryInfo.executablePath,
       renderProfile: profile,
       proxyPort: broker.port,
-      userAgent: buildCleanChromeUserAgent(this.binaryInfo.major),
+      userAgent: buildPersonaUserAgent(this.binaryInfo.major, profile),
       ...(this.graphicsMode ? { graphicsMode: this.graphicsMode } : {}),
       ...(this.displayMode ? { displayMode: this.displayMode } : {}),
       ...(spkiPins ? { spkiPins } : {}),
+      ...(this.extraChromeArgs.length > 0 ? { extraArgs: [...this.extraChromeArgs] } : {}),
     });
     this.trackedPids.add(chrome.pid);
     void chrome.exited.then(() => {
@@ -477,7 +500,7 @@ export class LocalLeaseProvider implements LeaseProvider {
         ),
       ]);
 
-      const browserVersion = version.product.replace(/^Chrome\//, "") || this.binaryInfo.version;
+      const browserVersion = extractFullBrowserVersion(version.product) || this.binaryInfo.version;
 
       const slotId = randomUUID();
       return {
@@ -487,7 +510,13 @@ export class LocalLeaseProvider implements LeaseProvider {
         broker,
         browserVersion,
         rawUserAgent: version.userAgent,
-        renderKey: makeRenderKey(profile, spkiPins, this.graphicsMode, this.displayMode),
+        renderKey: makeRenderKey(
+          profile,
+          spkiPins,
+          this.graphicsMode,
+          this.displayMode,
+          this.extraChromeArgs,
+        ),
         admissionSlotId: options.admissionSlotId ?? slotId,
         initialSessionId: attached.sessionId,
         initialTargetId: pageTarget.targetId,
@@ -576,6 +605,7 @@ export class LocalLeaseProvider implements LeaseProvider {
       effectiveSpkiPins,
       this.graphicsMode,
       this.displayMode,
+      this.extraChromeArgs,
     );
     let preclaimedSlot: BrowserSlot | undefined;
     let preclaimedBootMode: BootMode | undefined;
@@ -638,6 +668,7 @@ export class LocalLeaseProvider implements LeaseProvider {
       effectiveSpkiPins,
       this.graphicsMode,
       this.displayMode,
+      this.extraChromeArgs,
     );
     let slot: BrowserSlot | undefined;
     let bootMode: BootMode = "cold_spawn";
@@ -785,6 +816,7 @@ export class LocalLeaseProvider implements LeaseProvider {
       record.browserContextId = browserContextId;
       record.preEnabled = preEnabled;
       record.initialMainFrameId = initialMainFrameId;
+      record.identity = identity;
 
       const now = Date.now();
       const totalReadyMs = Math.round(performance.now() - readyStartPerf);
@@ -850,7 +882,9 @@ export class LocalLeaseProvider implements LeaseProvider {
         preEnabled: record.preEnabled,
         initialMainFrameId: record.initialMainFrameId,
         broker: record.slot.broker,
-        userAgent: record.slot.rawUserAgent,
+        userAgent: record.identity?.userAgent ?? record.slot.rawUserAgent,
+        renderProfile: record.spec.renderProfile,
+        ...(record.identity ? { identity: record.identity } : {}),
         ...(this.secretVault ? { secretVault: this.secretVault } : {}),
         ...(this.onExfilAttempt ? { onExfilAttempt: this.onExfilAttempt } : {}),
       };

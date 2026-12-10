@@ -6,15 +6,22 @@ import {
   type EgressPolicy,
   type ForkSessionOptions,
   type HostAdmissionSnapshot,
+  type HumanizeOptions,
   type LeaseProvider,
   narrowEgressPolicy,
+  normalizeSessionStealth,
+  type PersonaOptions,
+  type PersonaPresetName,
   type PortableSessionState,
   type ReadyResult,
   type RenderProfile,
+  type ResolvedPersona,
   type SecretHandle,
   type SecretScopeOptions,
   SecretVaultError,
   type SessionSpec,
+  type SessionStealthOptions,
+  type StealthOptions,
   type UpstreamProxyConfig,
 } from "@belljar/contracts";
 import {
@@ -23,6 +30,7 @@ import {
   LocalLeaseProvider,
   type LocalLeaseProviderOptions,
   parseTargetUrl,
+  resolvePersona,
   SecretVault,
 } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
@@ -45,7 +53,7 @@ export interface OpenSessionProfileOptions {
   required?: boolean;
 }
 
-export interface OpenSessionOptions {
+export interface OpenSessionOptions extends SessionStealthOptions {
   /** Tenant or caller identifier. Required whenever `profile` is provided. */
   principalId?: string;
   capability?: ControlCapability;
@@ -125,6 +133,8 @@ interface CapturedState {
 interface SessionOrigin {
   capability: ControlCapability;
   uploadRoots?: readonly string[];
+  humanize?: boolean | HumanizeOptions;
+  persona?: ResolvedPersona;
   forkMetadata?: SessionLineage["forkMetadata"];
 }
 
@@ -173,6 +183,7 @@ export class BelljarBrowser {
         "defaultSpkiPins",
         "graphicsMode",
         "displayMode",
+        "extraChromeArgs",
         "controlTokenTtlMs",
         "slotStartupTimeoutMs",
         "admission",
@@ -280,10 +291,34 @@ export class BelljarBrowser {
       );
     }
 
+    const { persona: personaInput, humanize: effectiveHumanize } = normalizeSessionStealth(options);
+    const isRemote = this.provider instanceof RemoteLeaseProvider;
+
+    let resolvedPersona: ResolvedPersona | undefined;
+    let effectiveRenderProfile: RenderProfile | undefined = options.renderProfile;
+    if (!isRemote && personaInput !== undefined) {
+      const mode = options.renderProfile?.mode ?? this.defaultRenderProfile.mode;
+      const resolved = resolvePersona(personaInput, {
+        mode,
+        ...(options.upstreamProxy ? { upstreamProxy: options.upstreamProxy } : {}),
+      });
+      effectiveRenderProfile = options.renderProfile
+        ? { ...resolved.renderProfile, ...options.renderProfile }
+        : resolved.renderProfile;
+      resolvedPersona =
+        effectiveRenderProfile === resolved.renderProfile
+          ? resolved
+          : { ...resolved, renderProfile: effectiveRenderProfile };
+    }
+
     const spec = this.#spec({
       ...(options.principalId?.trim() ? { principalId: options.principalId.trim() } : {}),
       egressPolicy: mergeEgressPolicy(options.allow, options.egressPolicy),
-      ...(options.renderProfile ? { renderProfile: options.renderProfile } : {}),
+      ...(effectiveRenderProfile ? { renderProfile: effectiveRenderProfile } : {}),
+      explicitRenderProfile: options.renderProfile !== undefined,
+      ...(personaInput !== undefined ? { persona: personaInput } : {}),
+      ...(options.stealth !== undefined ? { stealth: options.stealth } : {}),
+      ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
       ...(options.upstreamProxy ? { upstreamProxy: options.upstreamProxy } : {}),
       ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
       ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
@@ -312,6 +347,8 @@ export class BelljarBrowser {
       {
         capability: options.capability ?? "full",
         ...(options.uploadRoots ? { uploadRoots: [...options.uploadRoots] } : {}),
+        ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
+        ...(resolvedPersona ? { persona: resolvedPersona } : {}),
       },
       {
         ...(options.enableDownloads ? { enableDownloads: true } : {}),
@@ -324,6 +361,10 @@ export class BelljarBrowser {
     principalId?: string;
     egressPolicy: EgressPolicy;
     renderProfile?: RenderProfile;
+    explicitRenderProfile?: boolean;
+    persona?: PersonaPresetName | PersonaOptions;
+    stealth?: boolean | StealthOptions;
+    humanize?: boolean | HumanizeOptions;
     upstreamProxy?: UpstreamProxyConfig;
     ttlMs?: number;
     deadlineMs?: number;
@@ -333,6 +374,12 @@ export class BelljarBrowser {
       principalId: fields.principalId ?? `principal-${randomUUID().slice(0, 8)}`,
       engineDigest: this.localProvider?.engineInfo.digest ?? "external",
       renderProfile: fields.renderProfile ?? this.defaultRenderProfile,
+      ...(fields.explicitRenderProfile !== undefined
+        ? { explicitRenderProfile: fields.explicitRenderProfile }
+        : {}),
+      ...(fields.persona !== undefined ? { persona: fields.persona } : {}),
+      ...(fields.stealth !== undefined ? { stealth: fields.stealth } : {}),
+      ...(fields.humanize !== undefined ? { humanize: fields.humanize } : {}),
       egressPolicy: fields.egressPolicy,
       ...(fields.upstreamProxy ? { upstreamProxy: fields.upstreamProxy } : {}),
       deadlineMs: fields.deadlineMs ?? Date.now() + (fields.ttlMs ?? DEFAULT_SESSION_TTL_MS),
@@ -380,6 +427,7 @@ export class BelljarBrowser {
                 secretVault: this.#secretVault,
                 principalId: spec.principalId,
                 ...(origin.uploadRoots ? { uploadRoots: origin.uploadRoots } : {}),
+                ...(origin.humanize !== undefined ? { humanize: origin.humanize } : {}),
               }),
             );
       if (extras.enableDownloads) {
@@ -392,6 +440,18 @@ export class BelljarBrowser {
         );
       }
 
+      const remoteStealth =
+        this.provider instanceof RemoteLeaseProvider
+          ? this.provider.getResolvedStealth(lease.leaseId)
+          : undefined;
+      const effectivePersona = remoteStealth?.persona ?? origin.persona;
+      const effectiveHumanize = remoteStealth?.humanize ?? origin.humanize;
+      const nextOrigin: SessionOrigin = {
+        ...origin,
+        ...(effectivePersona ? { persona: effectivePersona } : {}),
+        ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
+      };
+
       const session = new BrowserSession({
         lease,
         readiness: receipt,
@@ -399,11 +459,13 @@ export class BelljarBrowser {
         control,
         runtime,
         provider: this.provider,
+        ...(effectivePersona ? { persona: effectivePersona } : {}),
+        ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
         ...(extras.loadedProfile ? { profileVersion: extras.loadedProfile.metadata.version } : {}),
         lineage: {
           ...(origin.forkMetadata ? { forkMetadata: origin.forkMetadata } : {}),
           egressPolicy: spec.egressPolicy,
-          fork: (parent, count, options) => this.#fork(parent, spec, origin, count, options),
+          fork: (parent, count, options) => this.#fork(parent, spec, nextOrigin, count, options),
         },
         onClosed: () => {
           this.openSessions.delete(session);
@@ -425,7 +487,7 @@ export class BelljarBrowser {
   async #fork(
     parent: BrowserSession,
     parentSpec: SessionSpec,
-    { capability, uploadRoots }: SessionOrigin,
+    { capability, uploadRoots, humanize, persona }: SessionOrigin,
     count: number,
     options: ForkSessionOptions,
   ): Promise<BrowserSession[]> {
@@ -433,12 +495,20 @@ export class BelljarBrowser {
       principalId: parentSpec.principalId,
       egressPolicy: narrowEgressPolicy(parentSpec.egressPolicy, options.egressPolicy),
       renderProfile: parentSpec.renderProfile,
+      ...(parentSpec.explicitRenderProfile !== undefined
+        ? { explicitRenderProfile: parentSpec.explicitRenderProfile }
+        : {}),
+      ...(parentSpec.persona !== undefined ? { persona: parentSpec.persona } : {}),
+      ...(parentSpec.stealth !== undefined ? { stealth: parentSpec.stealth } : {}),
+      ...(parentSpec.humanize !== undefined ? { humanize: parentSpec.humanize } : {}),
       ...(parentSpec.upstreamProxy ? { upstreamProxy: parentSpec.upstreamProxy } : {}),
       ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
     });
     const origin: SessionOrigin = {
       capability,
       ...(uploadRoots ? { uploadRoots } : {}),
+      ...(humanize !== undefined ? { humanize } : {}),
+      ...(persona ? { persona } : {}),
       forkMetadata: { parentLeaseId: parent.lease.leaseId, forkedAtMs: Date.now() },
     };
     const captured = await this.#capture(parent);

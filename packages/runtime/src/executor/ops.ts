@@ -11,6 +11,16 @@ import {
 } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import type { NetworkCapture } from "../network-capture.ts";
+import {
+  createPointerState,
+  humanizedClick,
+  humanizedDispatchKey,
+  humanizedHover,
+  humanizedWheelScroll,
+  type PointerState,
+  type ResolvedHumanizeConfig,
+  sleepHumanFlight,
+} from "./humanize.ts";
 import { disconnectActionObserver, startGlobalPreObserver } from "./settle.ts";
 import {
   ActionRefusalError,
@@ -21,6 +31,13 @@ import {
   type PreActionState,
   prepareActionableTarget,
 } from "./target.ts";
+
+function pointerFor(ctx: ExecutorContext): PointerState {
+  if (!ctx.pointerState) {
+    ctx.pointerState = createPointerState();
+  }
+  return ctx.pointerState;
+}
 
 async function dispatchKey(bridge: CdpSessionBridge, rawKey: string): Promise<void> {
   const desc = resolveKeyDescriptor(rawKey);
@@ -86,6 +103,7 @@ export async function executeClick(
   ctx: ExecutorContext,
   startHumanSeq: number,
   expectedHumanSeq: number | undefined,
+  humanize: ResolvedHumanizeConfig | null = null,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
   const info = await prepareActionableTarget(control, target, {
     timeoutMs,
@@ -97,17 +115,34 @@ export async function executeClick(
     throw new ActionRefusalError(info.reason, info.detail);
   }
 
+  const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
   try {
-    assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+    checkInterference();
   } catch (err) {
     await disconnectActionObserver(control);
     throw err;
   }
 
   if (bridge && info.width > 0 && info.height > 0) {
+    if (humanize?.pointer) {
+      await humanizedClick(
+        bridge,
+        pointerFor(ctx),
+        { cx: info.cx, cy: info.cy, width: info.width, height: info.height },
+        humanize,
+        checkInterference,
+      );
+      return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
+    }
     const x = Math.max(1, Math.round(info.cx));
     const y = Math.max(1, Math.round(info.cy));
-    await bridge.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons: 0 });
+    await bridge.send("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x,
+      y,
+      buttons: 0,
+      pointerType: "mouse",
+    });
     await bridge.send("Input.dispatchMouseEvent", {
       type: "mousePressed",
       x,
@@ -115,6 +150,8 @@ export async function executeClick(
       button: "left",
       buttons: 1,
       clickCount: 1,
+      force: 0.5,
+      pointerType: "mouse",
     });
     await bridge.send("Input.dispatchMouseEvent", {
       type: "mouseReleased",
@@ -123,6 +160,8 @@ export async function executeClick(
       button: "left",
       buttons: 0,
       clickCount: 1,
+      force: 0,
+      pointerType: "mouse",
     });
     return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
   }
@@ -150,6 +189,7 @@ export async function executeFill(
   ctx: ExecutorContext,
   startHumanSeq: number,
   expectedHumanSeq: number | undefined,
+  humanize: ResolvedHumanizeConfig | null = null,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
   const info = await prepareActionableTarget(control, target, {
     timeoutMs,
@@ -161,33 +201,67 @@ export async function executeFill(
     throw new ActionRefusalError(info.reason, info.detail);
   }
 
+  const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
   try {
-    assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+    checkInterference();
   } catch (err) {
     await disconnectActionObserver(control);
     throw err;
   }
 
   if (bridge) {
-    const prepared = await control.evaluateIsolated<{ ok: boolean; isTextControl: boolean }>(`(() => {
+    if (humanize?.pointer && info.width > 0 && info.height > 0) {
+      await humanizedClick(
+        bridge,
+        pointerFor(ctx),
+        { cx: info.cx, cy: info.cy, width: info.width, height: info.height },
+        humanize,
+        checkInterference,
+      );
+    }
+    const prepared = await control.evaluateIsolated<{
+      ok: boolean;
+      isTextControl: boolean;
+      hasValue: boolean;
+    }>(`(() => {
       ${ISOLATED_PRISTINE_DOM_HELPERS}
       const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
-      if (!res.ok) return { ok: false, isTextControl: false };
+      if (!res.ok) return { ok: false, isTextControl: false, hasValue: false };
       const el = res.entry.el;
       el.focus();
       const tag = __pTag(el);
       const isTextControl = tag === "INPUT" || tag === "TEXTAREA";
+      const hasValue = (__pVal(el) || "").length > 0;
       if (isTextControl && typeof el.select === "function") {
         try { el.select(); } catch {}
       }
-      return { ok: true, isTextControl };
+      return { ok: true, isTextControl, hasValue };
     })()`);
     if (!prepared.ok) {
       throw new ActionRefusalError("node_detached", `fill target disappeared: ${target}`);
     }
 
     if (prepared.isTextControl) {
-      if (value.length === 0) {
+      if (humanize?.keyboard) {
+        if (value.length === 0 || prepared.hasValue) {
+          checkInterference();
+          const clearTiming = await humanizedDispatchKey(bridge, "Backspace", humanize);
+          if (value.length > 0) await sleepHumanFlight(clearTiming.flightMs);
+        }
+        const chars = [...value];
+        for (let idx = 0; idx < chars.length; idx++) {
+          const ch = chars[idx];
+          if (ch === undefined) continue;
+          checkInterference();
+          const timing = await humanizedDispatchKey(
+            bridge,
+            ch,
+            humanize,
+            idx > 0 ? chars[idx - 1] : undefined,
+          );
+          if (idx + 1 < chars.length) await sleepHumanFlight(timing.flightMs);
+        }
+      } else if (value.length === 0) {
         await dispatchKey(bridge, "Backspace");
       } else {
         await bridge.send("Input.insertText", { text: value });
@@ -272,6 +346,7 @@ export async function executeType(
   ctx: ExecutorContext,
   startHumanSeq: number,
   expectedHumanSeq: number | undefined,
+  humanize: ResolvedHumanizeConfig | null = null,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
   const info = await prepareActionableTarget(control, target, {
     timeoutMs,
@@ -283,11 +358,22 @@ export async function executeType(
     throw new ActionRefusalError(info.reason, info.detail);
   }
 
+  const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
   try {
-    assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+    checkInterference();
   } catch (err) {
     await disconnectActionObserver(control);
     throw err;
+  }
+
+  if (bridge && humanize?.pointer && info.width > 0 && info.height > 0) {
+    await humanizedClick(
+      bridge,
+      pointerFor(ctx),
+      { cx: info.cx, cy: info.cy, width: info.width, height: info.height },
+      humanize,
+      checkInterference,
+    );
   }
 
   await control.evaluateIsolated(`(() => {
@@ -303,6 +389,20 @@ export async function executeType(
   })()`);
 
   if (bridge) {
+    if (humanize?.keyboard) {
+      const chars = [...text];
+      for (let idx = 0; idx < chars.length; idx++) {
+        const ch = chars[idx];
+        if (ch === undefined) continue;
+        checkInterference();
+        const timing = await humanizedDispatchKey(bridge, ch, humanize, idx > 0 ? chars[idx - 1] : undefined);
+        if (idx + 1 < chars.length) {
+          const waitMs = delayMs > 0 ? Math.max(delayMs, timing.flightMs) : timing.flightMs;
+          await sleepHumanFlight(waitMs);
+        }
+      }
+      return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
+    }
     if (delayMs > 0 || text.length <= 32) {
       for (const ch of text) {
         assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
@@ -337,6 +437,7 @@ export async function executePress(
   ctx: ExecutorContext,
   startHumanSeq: number,
   expectedHumanSeq: number | undefined,
+  humanize: ResolvedHumanizeConfig | null = null,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
   let pre: PreActionState;
   let rerenderSurvived = false;
@@ -374,7 +475,11 @@ export async function executePress(
   }
 
   if (bridge) {
-    await dispatchKey(bridge, key);
+    if (humanize?.keyboard) {
+      await humanizedDispatchKey(bridge, key, humanize);
+    } else {
+      await dispatchKey(bridge, key);
+    }
     return { pre, rerenderSurvived };
   }
   await control.evaluateIsolated(`(() => {
@@ -447,6 +552,11 @@ export async function executeScroll(
   control: BrowserControl,
   step: Extract<ActionStep, { op: "scroll" }>,
   expectedSnapshotId: number | undefined,
+  bridge: CdpSessionBridge | null = null,
+  ctx: ExecutorContext = {},
+  startHumanSeq = 0,
+  expectedHumanSeq?: number,
+  humanize: ResolvedHumanizeConfig | null = null,
 ): Promise<{
   scrollTop: number;
   scrollHeight: number;
@@ -457,6 +567,108 @@ export async function executeScroll(
 }> {
   const pre = await startGlobalPreObserver(control);
   const targetSelector = normalizeTarget(step.target);
+
+  if (bridge && humanize?.scroll && (step.deltaY !== undefined || step.y !== undefined)) {
+    const probe = await control.evaluateIsolated<{
+      ok: boolean;
+      reason?: ActionRefusalReason;
+      detail?: string;
+      rerenderSurvived?: boolean;
+      scrollTop: number;
+      scrollHeight: number;
+      clientHeight: number;
+      cx?: number;
+      cy?: number;
+      width?: number;
+      height?: number;
+    }>(`(() => {
+      ${ISOLATED_PRISTINE_DOM_HELPERS}
+      const target = ${JSON.stringify(targetSelector ?? null)};
+      const expectedSnapshotId = ${JSON.stringify(expectedSnapshotId ?? null)};
+      if (target) {
+        const resolved = __belljarResolvePinned(target, expectedSnapshotId);
+        if (!resolved.ok) {
+          return { ok: false, reason: resolved.reason, detail: resolved.detail, scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
+        }
+        const el = resolved.entry.el;
+        const rect = __belljarViewportRect(resolved.entry);
+        return {
+          ok: true,
+          rerenderSurvived: Boolean(resolved.rerenderSurvived),
+          scrollTop: Math.round(el.scrollTop),
+          scrollHeight: Math.round(el.scrollHeight),
+          clientHeight: Math.round(el.clientHeight),
+          cx: rect.cx,
+          cy: rect.cy,
+          width: rect.width,
+          height: rect.height,
+        };
+      }
+      const doc = document.scrollingElement || document.documentElement;
+      return {
+        ok: true,
+        rerenderSurvived: false,
+        scrollTop: Math.round(doc.scrollTop),
+        scrollHeight: Math.round(doc.scrollHeight),
+        clientHeight: Math.round(doc.clientHeight),
+      };
+    })()`);
+    if (!probe.ok) {
+      throw new ActionRefusalError(
+        probe.reason ?? "target_not_found",
+        probe.detail ?? `scroll target not found: ${step.target}`,
+      );
+    }
+    const desiredDeltaY =
+      step.deltaY !== undefined ? step.deltaY : step.y !== undefined ? step.y - probe.scrollTop : 0;
+    if (desiredDeltaY !== 0) {
+      const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+      const box =
+        probe.cx !== undefined && probe.cy !== undefined && (probe.width ?? 0) > 0 && (probe.height ?? 0) > 0
+          ? { cx: probe.cx, cy: probe.cy, width: probe.width, height: probe.height }
+          : undefined;
+      await humanizedWheelScroll(bridge, pointerFor(ctx), desiredDeltaY, humanize, box, checkInterference);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const after = await control.evaluateIsolated<{
+        ok: boolean;
+        scrollTop: number;
+        scrollHeight: number;
+        clientHeight: number;
+      }>(`(() => {
+        ${ISOLATED_PRISTINE_DOM_HELPERS}
+        const target = ${JSON.stringify(targetSelector ?? null)};
+        const expectedSnapshotId = ${JSON.stringify(expectedSnapshotId ?? null)};
+        if (target) {
+          const resolved = __belljarResolvePinned(target, expectedSnapshotId);
+          if (!resolved.ok) return { ok: false, scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
+          const el = resolved.entry.el;
+          return {
+            ok: true,
+            scrollTop: Math.round(el.scrollTop),
+            scrollHeight: Math.round(el.scrollHeight),
+            clientHeight: Math.round(el.clientHeight),
+          };
+        }
+        const doc = document.scrollingElement || document.documentElement;
+        return {
+          ok: true,
+          scrollTop: Math.round(doc.scrollTop),
+          scrollHeight: Math.round(doc.scrollHeight),
+          clientHeight: Math.round(doc.clientHeight),
+        };
+      })()`);
+      if (after.ok && after.scrollTop !== probe.scrollTop) {
+        return {
+          scrollTop: after.scrollTop,
+          scrollHeight: after.scrollHeight,
+          clientHeight: after.clientHeight,
+          scrollChanged: true,
+          rerenderSurvived: Boolean(probe.rerenderSurvived),
+          pre,
+        };
+      }
+    }
+  }
   const res = await control.evaluateIsolated<{
     ok: boolean;
     reason?: ActionRefusalReason;
@@ -669,17 +881,23 @@ export async function executePointClick(
   ctx: ExecutorContext,
   startHumanSeq: number,
   expectedHumanSeq: number | undefined,
+  humanize: ResolvedHumanizeConfig | null = null,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
   assertPoint(point);
   if (!bridge) throw new ActionRefusalError("unsupported_op", "point targets need a CDP-backed control");
   const pre = await startGlobalPreObserver(control);
+  const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
   try {
-    assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+    checkInterference();
   } catch (err) {
     await disconnectActionObserver(control);
     throw err;
   }
-  await dispatchClickAt(bridge, point.x, point.y);
+  if (humanize?.pointer) {
+    await humanizedClick(bridge, pointerFor(ctx), { cx: point.x, cy: point.y }, humanize, checkInterference);
+  } else {
+    await dispatchClickAt(bridge, point.x, point.y);
+  }
   return { pre, rerenderSurvived: false };
 }
 
@@ -693,10 +911,13 @@ export async function executeHover(
   ctx: ExecutorContext,
   startHumanSeq: number,
   expectedHumanSeq: number | undefined,
+  humanize: ResolvedHumanizeConfig | null = null,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
   let pre: PreActionState;
   let x: number;
   let y: number;
+  let width: number | undefined;
+  let height: number | undefined;
   let rerenderSurvived = false;
   if (typeof target === "string") {
     const info = await prepareActionableTarget(control, target, {
@@ -709,18 +930,36 @@ export async function executeHover(
     ({ pre, rerenderSurvived } = info);
     x = info.cx;
     y = info.cy;
+    width = info.width;
+    height = info.height;
   } else {
     assertPoint(target);
     pre = await startGlobalPreObserver(control);
     ({ x, y } = target);
   }
+  const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
   try {
-    assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+    checkInterference();
   } catch (err) {
     await disconnectActionObserver(control);
     throw err;
   }
   if (bridge) {
+    if (humanize?.pointer) {
+      await humanizedHover(
+        bridge,
+        pointerFor(ctx),
+        {
+          cx: x,
+          cy: y,
+          ...(width !== undefined ? { width } : {}),
+          ...(height !== undefined ? { height } : {}),
+        },
+        humanize,
+        checkInterference,
+      );
+      return { pre, rerenderSurvived };
+    }
     await bridge.send("Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: Math.max(0, Math.round(x)),

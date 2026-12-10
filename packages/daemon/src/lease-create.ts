@@ -5,9 +5,12 @@ import {
   type CreateReply,
   canonicalWireJson,
   type HostBackend,
+  normalizeSessionStealth,
   type RenderProfile,
+  type ResolvedPersona,
   type SessionSpec,
 } from "@belljar/contracts";
+import { resolvePersona } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./auth.ts";
 import type { JournalCreateRecord } from "./journal.ts";
@@ -249,7 +252,26 @@ export class LeaseCreator {
         throw new DaemonHttpError(400, "bad_request", "engine_digest_mismatch");
       }
 
-      const renderProfile = body.renderProfile ?? this.defaultRenderProfile;
+      const { persona: personaInput, humanize } = normalizeSessionStealth(body);
+      let resolvedPersona: ResolvedPersona | undefined;
+      let renderProfile: RenderProfile = body.renderProfile ?? this.defaultRenderProfile;
+      if (personaInput !== undefined) {
+        const isLinuxMicrovm = cap.isolation === "microvm_single_use";
+        const defaultMode = cap.renderModes.includes(this.defaultRenderProfile.mode)
+          ? this.defaultRenderProfile.mode
+          : (cap.renderModes[0] ?? "headless-new");
+        const mode = body.renderProfile?.mode ?? defaultMode;
+        const resolved = resolvePersona(personaInput, {
+          mode,
+          hostPlatform: isLinuxMicrovm ? "linux" : process.platform,
+          hostArch: isLinuxMicrovm ? "x64" : process.arch,
+        });
+        renderProfile = body.renderProfile
+          ? { ...resolved.renderProfile, ...body.renderProfile }
+          : resolved.renderProfile;
+        resolvedPersona =
+          renderProfile === resolved.renderProfile ? resolved : { ...resolved, renderProfile };
+      }
       if (!cap.renderModes.includes(renderProfile.mode)) {
         throw new DaemonHttpError(400, "bad_request", "render_mode_unsupported");
       }
@@ -343,6 +365,8 @@ export class LeaseCreator {
           creatorKeyVersion: actor.keyVersion,
           capabilityCeiling: actor.capabilityCeiling,
           acquired: acquireResult,
+          ...(resolvedPersona ? { persona: resolvedPersona } : {}),
+          ...(humanize !== undefined ? { humanize } : {}),
           issuedByIdempotency: new Map(),
           cdpGateways: new Map(),
           cdpGatewayInFlight: new Map(),
@@ -391,7 +415,9 @@ export class LeaseCreator {
           return;
         }
 
-        const runtime = new RuntimeSession(control);
+        const runtime = new RuntimeSession(control, {
+          ...(managed.humanize !== undefined ? { humanize: managed.humanize } : {}),
+        });
         const profile = managed.pendingProfile;
         if (profile) {
           managed.pendingProfile = undefined;

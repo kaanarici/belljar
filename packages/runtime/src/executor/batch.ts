@@ -23,6 +23,7 @@ import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import { detectHandoff } from "../handoff.ts";
 import type { ActionNetworkMark, NetworkCapture } from "../network-capture.ts";
 import { parseFrameRef } from "../snapshot.ts";
+import { resolveHumanizeConfig } from "./humanize.ts";
 import {
   buildActIdempotencyRefusalReceipt,
   buildBatchIdempotencyRefusalReceipt,
@@ -209,7 +210,9 @@ function secretInputBridge(
   })()`;
   const guarded: CdpSessionBridge = Object.create(bridge);
   guarded.send = async (method, params) => {
-    if (method.startsWith("Input.") && params?.type !== "keyUp") {
+    const isKeyboardSend =
+      (method === "Input.dispatchKeyEvent" && params?.type !== "keyUp") || method === "Input.insertText";
+    if (isKeyboardSend) {
       await resolveSecretText(control, bridge, ctx, secret);
       if ((await control.evaluateIsolated<boolean>(focused)) !== true) {
         throw new ActionRefusalError("secret_origin_refused", `focus left the target while typing ${secret}`);
@@ -339,6 +342,7 @@ export async function executeBatchCore(
   const settleQuietMs = options.settleQuietMs ?? 50;
   const settleMaxMs = options.settleMaxMs ?? 2_000;
   const stopOnError = options.stopOnError ?? true;
+  const humanize = resolveHumanizeConfig(ctx.humanize, options.humanize);
 
   await capture.ensureNetworkEnabled();
 
@@ -478,6 +482,7 @@ export async function executeBatchCore(
               ctx,
               startHumanSeq,
               options.expectedHumanInteractionSeq,
+              humanize,
             );
             preState = res.pre;
             break;
@@ -496,6 +501,7 @@ export async function executeBatchCore(
             ctx,
             startHumanSeq,
             options.expectedHumanInteractionSeq,
+            humanize,
           );
           preState = res.pre;
           rerenderSurvived = res.rerenderSurvived;
@@ -514,6 +520,7 @@ export async function executeBatchCore(
             ctx,
             startHumanSeq,
             options.expectedHumanInteractionSeq,
+            humanize,
           );
           preState = res.pre;
           rerenderSurvived = res.rerenderSurvived;
@@ -559,9 +566,13 @@ export async function executeBatchCore(
             step.secret === undefined ? step.value : await resolveSecretText(ctl, bridge, ctx, step.secret);
           dispatched = true;
           expectedValue = fillValue;
+          const fillBridge =
+            step.secret !== undefined && humanize?.keyboard && bridge && !isFrameScoped(ctl)
+              ? secretInputBridge(ctl, bridge, ctx, step.secret, resolvedTarget, stepSnapshotId)
+              : secretInputBridgeFor(ctl, bridge, step.secret);
           const res = await executeFill(
             ctl,
-            secretInputBridgeFor(ctl, bridge, step.secret),
+            fillBridge,
             resolvedTarget,
             fillValue,
             step.timeoutMs ?? 3_000,
@@ -569,6 +580,7 @@ export async function executeBatchCore(
             ctx,
             startHumanSeq,
             options.expectedHumanInteractionSeq,
+            humanize,
           );
           preState = res.pre;
           rerenderSurvived = res.rerenderSurvived;
@@ -597,6 +609,7 @@ export async function executeBatchCore(
             ctx,
             startHumanSeq,
             options.expectedHumanInteractionSeq,
+            humanize,
           );
           preState = res.pre;
           rerenderSurvived = res.rerenderSurvived;
@@ -614,6 +627,7 @@ export async function executeBatchCore(
             ctx,
             startHumanSeq,
             options.expectedHumanInteractionSeq,
+            humanize,
           );
           preState = res.pre;
           rerenderSurvived = res.rerenderSurvived;
@@ -646,6 +660,11 @@ export async function executeBatchCore(
             ctl,
             targeting.target !== undefined ? { ...step, target: targeting.target } : step,
             stepSnapshotId,
+            bridge,
+            ctx,
+            startHumanSeq,
+            options.expectedHumanInteractionSeq,
+            humanize,
           );
           value = {
             scrollTop: res.scrollTop,

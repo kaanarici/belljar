@@ -29,6 +29,7 @@ import {
 } from "./args.ts";
 import { runBrowseCommand, runLocalDaemonCommand } from "./browse.ts";
 import { runMcpCommand } from "./mcp.ts";
+import { parseSessionStealthFlags, STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
 import { writeTimelineHtml } from "./view.ts";
 
 /** The agent skill shipped at the repo root; `mkdir -p .agents/skills/belljar && belljar skill > .agents/skills/belljar/SKILL.md` installs it. */
@@ -102,7 +103,7 @@ async function runDoctor(jsonOnly: boolean): Promise<number> {
     checks.push({
       name: "chrome_binary",
       ok: isFullSha256 && chromeInfo.major > 0,
-      detail: `${chromeInfo.executablePath} (Chrome ${chromeInfo.version}, ${chromeInfo.digest})`,
+      detail: `${chromeInfo.executablePath} (${chromeInfo.productName ?? "Chrome"} ${chromeInfo.version}, ${chromeInfo.digest})`,
       ...(!isFullSha256 ? { hint: "Binary digest did not match sha256:<64 hex>" } : {}),
     });
   } catch (error) {
@@ -187,6 +188,7 @@ async function runDoctor(jsonOnly: boolean): Promise<number> {
     chrome: chromeInfo
       ? {
           executablePath: chromeInfo.executablePath,
+          ...(chromeInfo.productName ? { productName: chromeInfo.productName } : {}),
           version: chromeInfo.version,
           major: chromeInfo.major,
           digest: chromeInfo.digest,
@@ -230,6 +232,10 @@ async function runOpenCommand(parsed: ParsedCliArgs, usageText: string): Promise
     return emitError(jsonOnly, "bad_request", timeoutCheck.error, 1);
   }
   const timeoutMs = timeoutCheck.value ?? 15_000;
+  const stealthCheck = parseSessionStealthFlags(parsed.values);
+  if (!stealthCheck.ok) {
+    return emitError(jsonOnly, "bad_request", stealthCheck.error, 1);
+  }
 
   if (parsed.positionals.length > 1) {
     return emitError(
@@ -248,6 +254,7 @@ async function runOpenCommand(parsed: ParsedCliArgs, usageText: string): Promise
   try {
     const session = await browser.open({
       ...(allow.length > 0 ? { allow } : {}),
+      ...stealthCheck.value,
       ttlMs: Math.max(30_000, timeoutMs * 2),
     });
     try {
@@ -274,6 +281,7 @@ async function runOpenCommand(parsed: ParsedCliArgs, usageText: string): Promise
               url: nav.url,
               status: nav.status,
               navMs: nav.navMs,
+              ...(session.persona ? { persona: session.persona } : {}),
               ...(failureReason ? { error: failureReason } : {}),
               snapshot: snap,
             },
@@ -339,6 +347,7 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
         valueName: "<ms>",
         help: "Navigation timeout in milliseconds (default: 15000)",
       },
+      ...STEALTH_SESSION_CLI_OPTIONS,
       json: { type: "boolean", help: "Emit JSON output" },
     },
     run: (parsed, usageText) => runOpenCommand(parsed, usageText),

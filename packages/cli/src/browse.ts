@@ -51,6 +51,12 @@ import {
   writePendingCreateCursor,
   writeSessionCursor,
 } from "./browse-state.ts";
+import {
+  HUMANIZE_ACTION_CLI_OPTIONS,
+  parseHumanizeActionFlags,
+  parseSessionStealthFlags,
+  STEALTH_SESSION_CLI_OPTIONS,
+} from "./stealth-flags.ts";
 
 const BROWSE_COMMON_OPTIONS: CliOptionSpecMap = {
   session: { type: "string" },
@@ -177,7 +183,7 @@ function browseUsage(): string {
     "belljar browse <subcommand> [options]",
     "",
     "Subcommands:",
-    "  open <url> [--allow <origin>...] [--ttl-ms MS] [--replace]   Lease a browser and navigate",
+    "  open <url> [--allow <o>...] [--ttl-ms MS] [--replace] [--stealth] [--persona P] [--geo G] [--humanize|--no-humanize]",
     "  goto <url>                         Navigate the open session",
     "  snapshot [--diff] [--query TEXT]   Print the accessibility tree (@eN refs)",
     "  click <target>                     Click an @eN ref or CSS selector",
@@ -196,12 +202,15 @@ function browseUsage(): string {
     "  close                              Retire the lease",
     "  ls                                 List saved sessions in the runtime dir",
     "",
+    "Stealth flags on open: --stealth, --persona <preset>, --geo <code>, --seed <v>, --locale <tag>, --timezone <tz>, --color-scheme <light|dark>, --humanize, --no-humanize, --humanize-speed <n>, --humanize-seed <n>",
+    "Input override flags on click/hover/fill/type/press/scroll/act: --humanize, --no-humanize, --humanize-speed <n>, --humanize-seed <n>",
     "Common options: --session NAME (default: default), --endpoint URL, --api-key-file <path>, --json",
   ].join("\n");
 }
 
 const NONE = { allowPositionals: false, options: {} } as const;
 const POSITIONAL = { allowPositionals: true, options: {} } as const;
+const POSITIONAL_HUMANIZE = { allowPositionals: true, options: HUMANIZE_ACTION_CLI_OPTIONS } as const;
 
 const BROWSE_SUBCOMMAND_SPECS = {
   open: {
@@ -210,6 +219,7 @@ const BROWSE_SUBCOMMAND_SPECS = {
       allow: { type: "string" as const, multiple: true },
       "ttl-ms": { type: "string" as const },
       replace: { type: "boolean" as const },
+      ...STEALTH_SESSION_CLI_OPTIONS,
     },
   },
   snapshot: {
@@ -220,16 +230,22 @@ const BROWSE_SUBCOMMAND_SPECS = {
     },
   },
   goto: POSITIONAL,
-  click: POSITIONAL,
-  hover: POSITIONAL,
-  fill: { allowPositionals: true, options: { stdin: { type: "boolean" as const } } },
-  type: { allowPositionals: true, options: { stdin: { type: "boolean" as const } } },
+  click: POSITIONAL_HUMANIZE,
+  hover: POSITIONAL_HUMANIZE,
+  fill: {
+    allowPositionals: true,
+    options: { stdin: { type: "boolean" as const }, ...HUMANIZE_ACTION_CLI_OPTIONS },
+  },
+  type: {
+    allowPositionals: true,
+    options: { stdin: { type: "boolean" as const }, ...HUMANIZE_ACTION_CLI_OPTIONS },
+  },
   select: POSITIONAL,
-  press: POSITIONAL,
-  scroll: POSITIONAL,
+  press: POSITIONAL_HUMANIZE,
+  scroll: POSITIONAL_HUMANIZE,
   back: NONE,
   forward: NONE,
-  act: POSITIONAL,
+  act: POSITIONAL_HUMANIZE,
   screenshot: { allowPositionals: false, options: { out: { type: "string" as const } } },
   tabs: POSITIONAL,
   handoff: {
@@ -322,6 +338,10 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
       return emitError(jsonOnly, "bad_request", ttlCheck.error, EXIT_ERROR);
     }
     const ttlMs = ttlCheck.value ?? 5 * 60_000;
+    const stealthCheck = parseSessionStealthFlags(parsed.values);
+    if (!stealthCheck.ok) {
+      return emitError(jsonOnly, "bad_request", stealthCheck.error, EXIT_ERROR);
+    }
 
     return withFileLock(lockPath, 15_000, async () => {
       const existing = readSessionCursor(runtimeDir, sessionName);
@@ -357,6 +377,7 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
       const createPayload: CreateLease = {
         ttlMs,
         egress: buildBrowseEgress(targetUrl, allowArgs),
+        ...stealthCheck.value,
       };
       const createPayloadHash = createHash("sha256").update(canonicalWireJson(createPayload)).digest("hex");
       const nowMs = Date.now();
@@ -603,6 +624,8 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
           url: gotoRes.data.value.finalUrl,
           status: gotoRes.data.value.status,
           navMs: gotoRes.data.value.navMs,
+          ...(statusObj.ready.persona ? { persona: statusObj.ready.persona } : {}),
+          ...(statusObj.ready.humanize !== undefined ? { humanize: statusObj.ready.humanize } : {}),
         },
         `Opened ${gotoRes.data.value.finalUrl} (session=${sessionName}, lease=${cursor.leaseId}, status=${gotoRes.data.value.status ?? "n/a"})`,
       );
@@ -714,10 +737,16 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
       return EXIT_OK;
     }
 
+    const humanizeCheck = parseHumanizeActionFlags(parsed.values);
+    if (!humanizeCheck.ok) {
+      return emitError(jsonOnly, "bad_request", humanizeCheck.error, EXIT_ERROR);
+    }
+    const humanizeOverride = humanizeCheck.value;
     const actOptions = () => ({
       ...(cursor.latestSnapshotId > 0 ? { snapshotId: cursor.latestSnapshotId } : {}),
       expectedHumanInteractionSeq: cursor.humanInteractionSeq,
       throwOnRefusal: false,
+      ...(humanizeOverride !== undefined ? { humanize: humanizeOverride } : {}),
     });
     /** Runs one ActionStep; fill/type values (and their readback) never reach stdout or stderr. */
     const runStep = async (step: ActionStep, describe: (r: ActReceipt) => string): Promise<number> => {

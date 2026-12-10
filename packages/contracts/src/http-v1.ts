@@ -21,25 +21,37 @@ import type {
   ReturnSnapshotMode,
   SnapshotOptions,
 } from "./runtime.ts";
-import type {
-  ControlCapability,
-  EgressPolicy,
-  FlightTrace,
-  IsolationClass,
-  LeaseProvider,
-  LeaseState,
-  NavigateOptions,
-  NavigateResult,
-  NetworkReceipt,
-  PendingLease,
-  ReadinessReceipt,
-  ReadyLease,
-  RenderMode,
-  RenderProfile,
-  ResourceType,
-  RetirementReason,
-  RetirementReceipt,
-  StrippableResourceType,
+import {
+  type ControlCapability,
+  type EgressPolicy,
+  type FlightTrace,
+  type HumanizeOptions,
+  type IsolationClass,
+  type LeaseProvider,
+  type LeaseState,
+  type NavigateOptions,
+  type NavigateResult,
+  type NetworkReceipt,
+  PERSONA_PRESET_NAMES,
+  type PendingLease,
+  type PersonaOptions,
+  type PersonaPlatformId,
+  type PersonaPlatformSpec,
+  type PersonaPresetName,
+  type ReadinessReceipt,
+  type ReadyLease,
+  type RenderMode,
+  type RenderProfile,
+  type ResolvedPersona,
+  type ResourceType,
+  type RetirementReason,
+  type RetirementReceipt,
+  type ScreenSpec,
+  type SessionStealthOptions,
+  type StealthOptions,
+  type StrippableResourceType,
+  type ViewportSpec,
+  type WindowPositionSpec,
 } from "./types.ts";
 
 export const WIRE_LIMITS = {
@@ -139,7 +151,7 @@ export type CreateLeaseEgress = Pick<
   allowLoopbackOrigins?: string[];
 };
 
-export interface CreateLease {
+export interface CreateLease extends SessionStealthOptions {
   ttlMs: number;
   engineDigest?: string;
   renderProfile?: RenderProfile;
@@ -189,7 +201,12 @@ export interface LeaseStatus {
   generation: number;
   state: LeaseState;
   deadlineMs: number;
-  ready?: { lease: ReadyWire; receipt: ReadinessReceipt };
+  ready?: {
+    lease: ReadyWire;
+    receipt: ReadinessReceipt;
+    persona?: ResolvedPersona;
+    humanize?: boolean | HumanizeOptions;
+  };
   owner?: GrantWire;
   retirement?: RetirementReceipt;
   failureCode?: string;
@@ -402,9 +419,69 @@ const VALID_OP_NAMES = new Set<string>([
   "tabClose",
 ]);
 
-const CREATE_LEASE_KEYS = new Set(["ttlMs", "engineDigest", "renderProfile", "egress"]);
-const RENDER_PROFILE_KEYS = new Set(["mode", "viewport", "locale", "acceptLanguage", "timeZone"]);
+const CREATE_LEASE_KEYS = new Set([
+  "ttlMs",
+  "engineDigest",
+  "renderProfile",
+  "egress",
+  "persona",
+  "stealth",
+  "humanize",
+]);
+const RENDER_PROFILE_KEYS = new Set([
+  "mode",
+  "viewport",
+  "screen",
+  "windowPosition",
+  "locale",
+  "acceptLanguage",
+  "timeZone",
+  "hardwareConcurrency",
+  "mobile",
+  "maxTouchPoints",
+  "platform",
+  "colorScheme",
+]);
 const VIEWPORT_KEYS = new Set(["width", "height", "deviceScaleFactor"]);
+const SCREEN_KEYS = new Set([
+  "width",
+  "height",
+  "workAreaLeft",
+  "workAreaTop",
+  "workAreaRight",
+  "workAreaBottom",
+  "colorDepth",
+]);
+const WINDOW_POSITION_KEYS = new Set(["x", "y"]);
+const PERSONA_PLATFORM_KEYS = new Set([
+  "os",
+  "navigatorPlatform",
+  "uaPlatform",
+  "platformVersion",
+  "architecture",
+  "bitness",
+  "model",
+  "mobile",
+  "userAgentTemplate",
+]);
+const PERSONA_OPTIONS_KEYS = new Set([
+  "preset",
+  "geo",
+  "seed",
+  "viewport",
+  "screen",
+  "windowPosition",
+  "locale",
+  "acceptLanguage",
+  "timeZone",
+  "hardwareConcurrency",
+  "colorScheme",
+]);
+const STEALTH_OPTIONS_KEYS = new Set(["persona", "humanize"]);
+const VALID_PERSONA_PRESETS = new Set<string>(PERSONA_PRESET_NAMES);
+const VALID_PERSONA_OS = new Set<string>(["macos", "windows", "linux", "android"]);
+const VALID_COLOR_SCHEMES = new Set<string>(["light", "dark"]);
+const HUMANIZE_KEYS = new Set(["speed", "seed", "pointer", "keyboard", "scroll"]);
 const EGRESS_KEYS = new Set([
   "allowedOrigins",
   "allowPublicInternet",
@@ -421,6 +498,223 @@ function isStringArray(v: unknown, maxLen = 256): v is string[] {
     v.length <= maxLen &&
     v.every((item) => typeof item === "string" && item.length > 0 && item.length <= 2048)
   );
+}
+
+function decodeViewport(raw: unknown): DecodeResult<ViewportSpec> {
+  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_viewport" };
+  const vpUnknown = checkAllowedKeys(raw, VIEWPORT_KEYS);
+  if (vpUnknown) return { ok: false, reason: `viewport.${vpUnknown}` };
+  const { width, height, deviceScaleFactor } = raw;
+  if (
+    typeof width !== "number" ||
+    !Number.isInteger(width) ||
+    width < 100 ||
+    width > 7680 ||
+    typeof height !== "number" ||
+    !Number.isInteger(height) ||
+    height < 100 ||
+    height > 4320
+  ) {
+    return { ok: false, reason: "invalid_viewport_dimensions" };
+  }
+  if (
+    deviceScaleFactor !== undefined &&
+    (typeof deviceScaleFactor !== "number" ||
+      !Number.isFinite(deviceScaleFactor) ||
+      deviceScaleFactor <= 0 ||
+      deviceScaleFactor > 4)
+  ) {
+    return { ok: false, reason: "invalid_deviceScaleFactor" };
+  }
+  return {
+    ok: true,
+    value: {
+      width,
+      height,
+      ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
+    },
+  };
+}
+
+function decodeScreen(raw: unknown): DecodeResult<ScreenSpec> {
+  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_screen" };
+  const scrUnknown = checkAllowedKeys(raw, SCREEN_KEYS);
+  if (scrUnknown) return { ok: false, reason: `screen.${scrUnknown}` };
+  const { width, height, workAreaLeft, workAreaTop, workAreaRight, workAreaBottom, colorDepth } = raw;
+  if (
+    typeof width !== "number" ||
+    !Number.isInteger(width) ||
+    width < 100 ||
+    width > 7680 ||
+    typeof height !== "number" ||
+    !Number.isInteger(height) ||
+    height < 100 ||
+    height > 4320
+  ) {
+    return { ok: false, reason: "invalid_screen_dimensions" };
+  }
+  const screenSpec: ScreenSpec = { width, height };
+  for (const [key, inset] of [
+    ["workAreaLeft", workAreaLeft],
+    ["workAreaTop", workAreaTop],
+    ["workAreaRight", workAreaRight],
+    ["workAreaBottom", workAreaBottom],
+  ] as const) {
+    if (inset !== undefined) {
+      if (typeof inset !== "number" || !Number.isInteger(inset) || inset < 0 || inset > 1000) {
+        return { ok: false, reason: `invalid_${key}` };
+      }
+      screenSpec[key] = inset;
+    }
+  }
+  if (colorDepth !== undefined) {
+    if (
+      typeof colorDepth !== "number" ||
+      !Number.isInteger(colorDepth) ||
+      colorDepth < 8 ||
+      colorDepth > 48
+    ) {
+      return { ok: false, reason: "invalid_colorDepth" };
+    }
+    screenSpec.colorDepth = colorDepth;
+  }
+  return { ok: true, value: screenSpec };
+}
+
+function decodeWindowPosition(raw: unknown): DecodeResult<WindowPositionSpec> {
+  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_windowPosition" };
+  const wpUnknown = checkAllowedKeys(raw, WINDOW_POSITION_KEYS);
+  if (wpUnknown) return { ok: false, reason: `windowPosition.${wpUnknown}` };
+  const { x, y } = raw;
+  if (
+    typeof x !== "number" ||
+    !Number.isInteger(x) ||
+    x < 0 ||
+    x > 7680 ||
+    typeof y !== "number" ||
+    !Number.isInteger(y) ||
+    y < 0 ||
+    y > 4320
+  ) {
+    return { ok: false, reason: "invalid_windowPosition" };
+  }
+  return { ok: true, value: { x, y } };
+}
+
+export function decodeHumanizeInput(raw: unknown): DecodeResult<boolean | HumanizeOptions> {
+  if (typeof raw === "boolean") return { ok: true, value: raw };
+  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_humanize" };
+  const unknown = checkAllowedKeys(raw, HUMANIZE_KEYS);
+  if (unknown) return { ok: false, reason: `humanize.${unknown}` };
+  const out: HumanizeOptions = {};
+  if (raw.speed !== undefined) {
+    if (typeof raw.speed !== "number" || !Number.isFinite(raw.speed) || raw.speed < 0.25 || raw.speed > 4) {
+      return { ok: false, reason: "invalid_humanize_speed" };
+    }
+    out.speed = raw.speed;
+  }
+  if (raw.seed !== undefined) {
+    if (typeof raw.seed !== "number" || !Number.isFinite(raw.seed)) {
+      return { ok: false, reason: "invalid_humanize_seed" };
+    }
+    out.seed = raw.seed;
+  }
+  for (const flag of ["pointer", "keyboard", "scroll"] as const) {
+    if (raw[flag] !== undefined) {
+      if (typeof raw[flag] !== "boolean") return { ok: false, reason: `invalid_humanize_${flag}` };
+      out[flag] = raw[flag];
+    }
+  }
+  return { ok: true, value: out };
+}
+
+export function decodePersonaInput(raw: unknown): DecodeResult<PersonaPresetName | PersonaOptions> {
+  if (typeof raw === "string") {
+    if (!VALID_PERSONA_PRESETS.has(raw)) return { ok: false, reason: "invalid_persona_preset" };
+    return { ok: true, value: raw as PersonaPresetName };
+  }
+  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_persona" };
+  const unknown = checkAllowedKeys(raw, PERSONA_OPTIONS_KEYS);
+  if (unknown) return { ok: false, reason: `persona.${unknown}` };
+  const out: PersonaOptions = {};
+  if (raw.preset !== undefined) {
+    if (typeof raw.preset !== "string" || !VALID_PERSONA_PRESETS.has(raw.preset)) {
+      return { ok: false, reason: "invalid_persona_preset" };
+    }
+    out.preset = raw.preset as PersonaPresetName;
+  }
+  if (raw.geo !== undefined) {
+    if (typeof raw.geo !== "string" || raw.geo.trim().length === 0 || raw.geo.length > 32) {
+      return { ok: false, reason: "invalid_persona_geo" };
+    }
+    out.geo = raw.geo.trim();
+  }
+  if (raw.seed !== undefined) {
+    if (
+      (typeof raw.seed !== "string" || raw.seed.length === 0 || raw.seed.length > 128) &&
+      (typeof raw.seed !== "number" || !Number.isFinite(raw.seed))
+    ) {
+      return { ok: false, reason: "invalid_persona_seed" };
+    }
+    out.seed = raw.seed;
+  }
+  if (raw.viewport !== undefined) {
+    const vp = decodeViewport(raw.viewport);
+    if (!vp.ok) return vp;
+    out.viewport = vp.value;
+  }
+  if (raw.screen !== undefined) {
+    const scr = decodeScreen(raw.screen);
+    if (!scr.ok) return scr;
+    out.screen = scr.value;
+  }
+  if (raw.windowPosition !== undefined) {
+    const wp = decodeWindowPosition(raw.windowPosition);
+    if (!wp.ok) return wp;
+    out.windowPosition = wp.value;
+  }
+  for (const field of ["locale", "acceptLanguage", "timeZone"] as const) {
+    const val = raw[field];
+    if (val !== undefined) {
+      if (typeof val !== "string" || val.length === 0 || val.length > 128) {
+        return { ok: false, reason: `invalid_${field}` };
+      }
+      out[field] = val;
+    }
+  }
+  if (raw.hardwareConcurrency !== undefined) {
+    const hc = raw.hardwareConcurrency;
+    if (typeof hc !== "number" || !Number.isInteger(hc) || hc < 1 || hc > 128) {
+      return { ok: false, reason: "invalid_hardwareConcurrency" };
+    }
+    out.hardwareConcurrency = hc;
+  }
+  if (raw.colorScheme !== undefined) {
+    if (typeof raw.colorScheme !== "string" || !VALID_COLOR_SCHEMES.has(raw.colorScheme)) {
+      return { ok: false, reason: "invalid_colorScheme" };
+    }
+    out.colorScheme = raw.colorScheme as "light" | "dark";
+  }
+  return { ok: true, value: out };
+}
+
+export function decodeStealthInput(raw: unknown): DecodeResult<boolean | StealthOptions> {
+  if (typeof raw === "boolean") return { ok: true, value: raw };
+  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_stealth" };
+  const unknown = checkAllowedKeys(raw, STEALTH_OPTIONS_KEYS);
+  if (unknown) return { ok: false, reason: `stealth.${unknown}` };
+  const out: StealthOptions = {};
+  if (raw.persona !== undefined) {
+    const p = decodePersonaInput(raw.persona);
+    if (!p.ok) return p;
+    out.persona = p.value;
+  }
+  if (raw.humanize !== undefined) {
+    const h = decodeHumanizeInput(raw.humanize);
+    if (!h.ok) return h;
+    out.humanize = h.value;
+  }
+  return { ok: true, value: out };
 }
 
 export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
@@ -463,38 +757,9 @@ export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
     }
     const rp: RenderProfile = { mode: raw.renderProfile.mode as RenderMode };
     if (raw.renderProfile.viewport !== undefined) {
-      if (!isPlainObject(raw.renderProfile.viewport)) {
-        return { ok: false, reason: "invalid_viewport" };
-      }
-      const vpUnknown = checkAllowedKeys(raw.renderProfile.viewport, VIEWPORT_KEYS);
-      if (vpUnknown) return { ok: false, reason: `viewport.${vpUnknown}` };
-      const { width, height, deviceScaleFactor } = raw.renderProfile.viewport;
-      if (
-        typeof width !== "number" ||
-        !Number.isInteger(width) ||
-        width < 100 ||
-        width > 7680 ||
-        typeof height !== "number" ||
-        !Number.isInteger(height) ||
-        height < 100 ||
-        height > 4320
-      ) {
-        return { ok: false, reason: "invalid_viewport_dimensions" };
-      }
-      if (
-        deviceScaleFactor !== undefined &&
-        (typeof deviceScaleFactor !== "number" ||
-          !Number.isFinite(deviceScaleFactor) ||
-          deviceScaleFactor <= 0 ||
-          deviceScaleFactor > 4)
-      ) {
-        return { ok: false, reason: "invalid_deviceScaleFactor" };
-      }
-      rp.viewport = {
-        width,
-        height,
-        ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
-      };
+      const vp = decodeViewport(raw.renderProfile.viewport);
+      if (!vp.ok) return vp;
+      rp.viewport = vp.value;
     }
     for (const field of ["locale", "acceptLanguage", "timeZone"] as const) {
       const val = raw.renderProfile[field];
@@ -505,7 +770,109 @@ export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
         rp[field] = val;
       }
     }
+    if (raw.renderProfile.screen !== undefined) {
+      const scr = decodeScreen(raw.renderProfile.screen);
+      if (!scr.ok) return scr;
+      rp.screen = scr.value;
+    }
+    if (raw.renderProfile.windowPosition !== undefined) {
+      const wp = decodeWindowPosition(raw.renderProfile.windowPosition);
+      if (!wp.ok) return wp;
+      rp.windowPosition = wp.value;
+    }
+    if (raw.renderProfile.hardwareConcurrency !== undefined) {
+      const hc = raw.renderProfile.hardwareConcurrency;
+      if (typeof hc !== "number" || !Number.isInteger(hc) || hc < 1 || hc > 128) {
+        return { ok: false, reason: "invalid_hardwareConcurrency" };
+      }
+      rp.hardwareConcurrency = hc;
+    }
+    if (raw.renderProfile.mobile !== undefined) {
+      if (typeof raw.renderProfile.mobile !== "boolean") {
+        return { ok: false, reason: "invalid_mobile" };
+      }
+      rp.mobile = raw.renderProfile.mobile;
+    }
+    if (raw.renderProfile.maxTouchPoints !== undefined) {
+      const mtp = raw.renderProfile.maxTouchPoints;
+      if (typeof mtp !== "number" || !Number.isInteger(mtp) || mtp < 0 || mtp > 20) {
+        return { ok: false, reason: "invalid_maxTouchPoints" };
+      }
+      rp.maxTouchPoints = mtp;
+    }
+    if (raw.renderProfile.colorScheme !== undefined) {
+      if (
+        typeof raw.renderProfile.colorScheme !== "string" ||
+        !VALID_COLOR_SCHEMES.has(raw.renderProfile.colorScheme)
+      ) {
+        return { ok: false, reason: "invalid_colorScheme" };
+      }
+      rp.colorScheme = raw.renderProfile.colorScheme as "light" | "dark";
+    }
+    if (raw.renderProfile.platform !== undefined) {
+      if (!isPlainObject(raw.renderProfile.platform)) {
+        return { ok: false, reason: "invalid_platform" };
+      }
+      const plUnknown = checkAllowedKeys(raw.renderProfile.platform, PERSONA_PLATFORM_KEYS);
+      if (plUnknown) return { ok: false, reason: `platform.${plUnknown}` };
+      const pl = raw.renderProfile.platform;
+      if (
+        typeof pl.os !== "string" ||
+        !VALID_PERSONA_OS.has(pl.os) ||
+        typeof pl.navigatorPlatform !== "string" ||
+        pl.navigatorPlatform.length > 64 ||
+        typeof pl.uaPlatform !== "string" ||
+        pl.uaPlatform.length > 64 ||
+        typeof pl.platformVersion !== "string" ||
+        pl.platformVersion.length > 64 ||
+        typeof pl.architecture !== "string" ||
+        pl.architecture.length > 32 ||
+        typeof pl.bitness !== "string" ||
+        pl.bitness.length > 16 ||
+        typeof pl.model !== "string" ||
+        pl.model.length > 64 ||
+        typeof pl.mobile !== "boolean"
+      ) {
+        return { ok: false, reason: "invalid_platform" };
+      }
+      if (
+        pl.userAgentTemplate !== undefined &&
+        (typeof pl.userAgentTemplate !== "string" ||
+          pl.userAgentTemplate.length === 0 ||
+          pl.userAgentTemplate.length > 512)
+      ) {
+        return { ok: false, reason: "invalid_userAgentTemplate" };
+      }
+      const platformSpec: PersonaPlatformSpec = {
+        os: pl.os as PersonaPlatformId,
+        navigatorPlatform: pl.navigatorPlatform,
+        uaPlatform: pl.uaPlatform,
+        platformVersion: pl.platformVersion,
+        architecture: pl.architecture,
+        bitness: pl.bitness,
+        model: pl.model,
+        mobile: pl.mobile,
+        ...(pl.userAgentTemplate !== undefined ? { userAgentTemplate: pl.userAgentTemplate } : {}),
+      };
+      rp.platform = platformSpec;
+    }
     out.renderProfile = rp;
+  }
+
+  if (raw.persona !== undefined) {
+    const p = decodePersonaInput(raw.persona);
+    if (!p.ok) return p;
+    out.persona = p.value;
+  }
+  if (raw.stealth !== undefined) {
+    const s = decodeStealthInput(raw.stealth);
+    if (!s.ok) return s;
+    out.stealth = s.value;
+  }
+  if (raw.humanize !== undefined) {
+    const h = decodeHumanizeInput(raw.humanize);
+    if (!h.ok) return h;
+    out.humanize = h.value;
   }
 
   if (raw.egress !== undefined) {
@@ -716,6 +1083,12 @@ function checkStepsAndOptionsExpectations(steps: readonly unknown[], options: un
   return isPlainObject(options) ? checkWireExpectation(options.expect) : null;
 }
 
+function checkWireHumanize(raw: unknown): string | null {
+  if (raw === undefined) return null;
+  const decoded = decodeHumanizeInput(raw);
+  return decoded.ok ? null : decoded.reason;
+}
+
 const OP_REQUEST_KEYS = new Set(["op", "args"]);
 
 export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
@@ -752,6 +1125,10 @@ export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
           return { ok: false, reason: "invalid_returnSnapshot" };
         }
       }
+      if (isPlainObject(args.options)) {
+        const badHumanize = checkWireHumanize(args.options.humanize);
+        if (badHumanize) return { ok: false, reason: badHumanize };
+      }
       break;
     case "run":
       if (!Array.isArray(args.steps) || args.steps.length === 0) {
@@ -767,6 +1144,10 @@ export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
         ) {
           return { ok: false, reason: "invalid_returnSnapshot" };
         }
+      }
+      if (isPlainObject(args.options)) {
+        const badHumanize = checkWireHumanize(args.options.humanize);
+        if (badHumanize) return { ok: false, reason: badHumanize };
       }
       break;
     case "exportApiSpec":

@@ -400,7 +400,8 @@ export class FleetRouter {
     });
     if (outcome.kind === "accepted") {
       this.createsReplayed += 1;
-      const signedReply = this.signHandleForReply(attempt.nodeId, attempt.bootId, outcome.reply);
+      const bootId = intent.acceptedMeta?.bootId ?? attempt.bootId;
+      const signedReply = this.signHandleForReply(attempt.nodeId, bootId, outcome.reply);
       return { ok: true, status: outcome.status, reply: signedReply };
     }
     if (outcome.kind === "lost") {
@@ -545,12 +546,10 @@ export class FleetRouter {
           attemptId: activeAttempt.attemptId,
         });
 
-      // A node that already proved a new bootId lost this attempt; never dispatch a duplicate.
-      const knownCap = this.pool.getNodeCapacity(activeAttempt.nodeId);
-      if (knownCap && knownCap.bootId !== activeAttempt.bootId) {
-        if (!(await markLost())) continue;
-        return lost;
-      }
+      // A cached bootId newer than the attempt's is not proof of loss: the new boot may have served
+      // this attempt id. Its durable create journal decides (existing lease, lost, or refused).
+      const liveBootId = this.pool.getNodeCapacity(activeAttempt.nodeId)?.bootId ?? activeAttempt.bootId;
+      const servingAttempt = { ...activeAttempt, bootId: liveBootId };
 
       const outcome = await this.nodes.sendCreate({
         origin,
@@ -564,17 +563,13 @@ export class FleetRouter {
       if (outcome.kind === "accepted") {
         const createdLeaseId = outcome.reply.acquired.leaseId;
         const createdGeneration = outcome.reply.status?.generation ?? outcome.reply.acquired.generation;
-        const signedReply = this.signHandleForReply(
-          activeAttempt.nodeId,
-          activeAttempt.bootId,
-          outcome.reply,
-        );
+        const signedReply = this.signHandleForReply(activeAttempt.nodeId, liveBootId, outcome.reply);
         const accepted = await this.intentStore.markAccepted({
           ...key,
           incarnationId: intent.incarnationId,
           attemptId: activeAttempt.attemptId,
           status: outcome.status,
-          meta: this.buildAcceptedMeta(activeAttempt, outcome.reply),
+          meta: this.buildAcceptedMeta(servingAttempt, outcome.reply),
         });
         if (accepted) {
           this.createsAccepted += 1;

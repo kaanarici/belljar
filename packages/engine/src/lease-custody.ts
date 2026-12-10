@@ -51,6 +51,8 @@ export type SlotControlBinding = Pick<
   | "preEnabled"
   | "initialMainFrameId"
   | "userAgent"
+  | "renderProfile"
+  | "identity"
   | "secretVault"
   | "onExfilAttempt"
 >;
@@ -126,6 +128,9 @@ export function singleFlightTeardown<T>(
   return tracked;
 }
 
+const DEADLINE_RETRY_BASE_MS = 250;
+const DEADLINE_RETRY_MAX_MS = 30_000;
+
 /**
  * Lease custody core shared by `LocalLeaseProvider` and `FirecrackerLeaseProvider`: lease table,
  * scoped control tokens, single-owner attach, deadline enforcement, and coalesced retirement.
@@ -134,6 +139,9 @@ export class LeaseCustody<R extends LeaseRecordBase> {
   readonly leases = new Map<string, R>();
   readonly tokens = new ControlTokenStore();
   activeCount = 0;
+  private closing = false;
+  /** Deadline teardowns that are retrying: `attempt` settles with the in-flight or next attempt. */
+  private readonly deadlineRetries = new Map<R, { wake: () => void; attempt: Promise<RetirementReceipt> }>();
 
   constructor(
     private readonly retirement: LeaseRetirement<R>,
@@ -198,7 +206,8 @@ export class LeaseCustody<R extends LeaseRecordBase> {
     const snap = record.machine.snapshot();
     record.deadlineTimer = setTimeout(
       () => {
-        void this.end(leaseId, record.machine.generation, "deadline_expired").catch(() => {});
+        record.deadlineTimer = undefined;
+        void this.expire(leaseId, record);
       },
       Math.max(1, snap.deadlineMs - snap.createdAtMs),
     );
@@ -440,7 +449,10 @@ export class LeaseCustody<R extends LeaseRecordBase> {
     return control;
   }
 
-  /** Fences a lease without retiring it; returns the record when the generation still matches. */
+  /**
+   * Fences a lease without retiring it; returns the record when the generation still matches.
+   * The deadline timer stays armed so a lease whose caller never follows up with `end()` still expires.
+   */
   revoke(leaseId: string, generation: number): R | undefined {
     const record = this.leases.get(leaseId);
     if (!record || record.machine.generation !== generation) return undefined;
@@ -458,22 +470,33 @@ export class LeaseCustody<R extends LeaseRecordBase> {
       return { ...record.reapedReceipt, idempotentReplay: true };
     }
     if (record.endingPromise) {
-      return { ...(await record.endingPromise), idempotentReplay: true };
+      // A caller joining a retrying deadline teardown gets the next attempt now, not the backoff.
+      const retry = this.deadlineRetries.get(record);
+      retry?.wake();
+      return { ...(await (retry?.attempt ?? record.endingPromise)), idempotentReplay: true };
     }
-    const ending: Promise<RetirementReceipt> = this.performEnd(leaseId, record, generation, reason).catch(
-      (error: unknown) => {
-        if (record.endingPromise === ending) {
-          record.endingPromise = undefined;
-        }
-        throw error;
-      },
-    );
+    const run =
+      reason === "deadline_expired"
+        ? this.performEndUntilReaped(leaseId, record, generation, reason)
+        : this.performEnd(leaseId, record, generation, reason);
+    const ending: Promise<RetirementReceipt> = run.catch((error: unknown) => {
+      if (record.endingPromise === ending) {
+        record.endingPromise = undefined;
+      }
+      throw error;
+    });
     record.endingPromise = ending;
     return ending;
   }
 
   /** Ends every unreaped lease for provider shutdown, collecting failures instead of short-circuiting. */
   endAll(reason: RetirementReason, errors: unknown[]): Promise<void>[] {
+    this.closing = true;
+    for (const retry of this.deadlineRetries.values()) retry.wake();
+    for (const record of this.leases.values()) {
+      clearTimeout(record.deadlineTimer);
+      record.deadlineTimer = undefined;
+    }
     const tasks: Promise<void>[] = [];
     for (const [leaseId, record] of this.leases) {
       if (record.machine.state !== "reaped") {
@@ -490,11 +513,65 @@ export class LeaseCustody<R extends LeaseRecordBase> {
     return tasks;
   }
 
-  private fenceAuthority(leaseId: string, record: R, generation: number): void {
-    if (record.deadlineTimer) {
-      clearTimeout(record.deadlineTimer);
-      record.deadlineTimer = undefined;
+  /** Retires an expired lease; if it joined a client `end()` that failed, it takes over the teardown. */
+  private async expire(leaseId: string, record: R): Promise<void> {
+    while (!this.closing && record.machine.state !== "reaped" && this.leases.get(leaseId) === record) {
+      try {
+        await this.end(leaseId, record.machine.generation, "deadline_expired");
+        return;
+      } catch {
+        // A joined client end() failed; loop to start a retrying deadline teardown.
+      }
     }
+  }
+
+  /**
+   * Deadline teardown has no caller to retry it, so a failed release backs off and retries until the
+   * lease is reaped; it gives up only on provider shutdown, which reports the error through `endAll`.
+   */
+  private async performEndUntilReaped(
+    leaseId: string,
+    record: R,
+    generation: number,
+    reason: RetirementReason,
+  ): Promise<RetirementReceipt> {
+    const settle = () => {
+      const next = Promise.withResolvers<RetirementReceipt>();
+      next.promise.catch(() => {});
+      return next;
+    };
+    let next = settle();
+    const retry = { wake: () => {}, attempt: next.promise };
+    this.deadlineRetries.set(record, retry);
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const run = this.performEnd(leaseId, record, generation, reason);
+        run.then(next.resolve, next.reject);
+        try {
+          return await run;
+        } catch (error) {
+          if (this.closing || this.leases.get(leaseId) !== record) throw error;
+        }
+        next = settle();
+        retry.attempt = next.promise;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(
+            resolve,
+            Math.min(DEADLINE_RETRY_MAX_MS, DEADLINE_RETRY_BASE_MS * 2 ** attempt),
+          );
+          retry.wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+        retry.wake = () => {};
+      }
+    } finally {
+      this.deadlineRetries.delete(record);
+    }
+  }
+
+  private fenceAuthority(leaseId: string, record: R, generation: number): void {
     record.workerAutoAttachOff?.();
     record.workerAutoAttachOff = undefined;
     this.tokens.revokeLease(leaseId);
@@ -531,6 +608,8 @@ export class LeaseCustody<R extends LeaseRecordBase> {
           ? "egress_refused"
           : (trace?.terminalOutcome ?? "ok");
     const receipt = record.machine.reap(generation, reason, outcome, reapedPid);
+    clearTimeout(record.deadlineTimer);
+    record.deadlineTimer = undefined;
     const fullReceipt: RetirementReceipt = {
       ...receipt,
       ...(trace ? { trace: { ...trace, endedAtMs: receipt.reapedAtMs, terminalOutcome: outcome } } : {}),

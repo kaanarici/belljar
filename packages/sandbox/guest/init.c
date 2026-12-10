@@ -133,7 +133,8 @@ static void copy_cstr(char *dst, size_t dst_len, const char *src) {
         dst[0] = '\0';
         return;
     }
-    size_t n = strnlen(src, dst_len - 1);
+    size_t n = 0;
+    while (n + 1 < dst_len && src[n] != '\0') n++;
     if (n > 0) {
         memcpy(dst, src, n);
     }
@@ -781,6 +782,58 @@ static bool probe_chrome_cdp_ready(
 }
 
 typedef struct {
+    char user_agent[384];
+    char screen_info[192];
+    char window_size[32];
+    char window_position[32];
+    char locale[64];
+    char accept_languages[192];
+    char time_zone[64];
+} GuestLaunchConfig;
+
+static bool is_safe_chars(const char *s, const char *extra_chars) {
+    if (!s || s[0] == '\0') return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (isalnum(*p)) continue;
+        if (extra_chars && strchr(extra_chars, (int)*p) != NULL) continue;
+        return false;
+    }
+    return true;
+}
+
+static bool launch_config_is_default(const GuestLaunchConfig *cfg) {
+    if (!cfg) return true;
+    return cfg->screen_info[0] == '\0' &&
+        cfg->window_size[0] == '\0' &&
+        cfg->window_position[0] == '\0' &&
+        cfg->locale[0] == '\0' &&
+        cfg->accept_languages[0] == '\0' &&
+        cfg->time_zone[0] == '\0';
+}
+
+static bool launch_config_compatible_with_prewarmed(
+    const GuestLaunchConfig *prewarmed,
+    const GuestLaunchConfig *requested
+) {
+    if (!prewarmed || !requested) return false;
+    if (strcmp(prewarmed->screen_info, requested->screen_info) != 0) return false;
+    if (strcmp(prewarmed->window_size, requested->window_size) != 0) return false;
+    if (strcmp(prewarmed->window_position, requested->window_position) != 0) return false;
+    if (strcmp(prewarmed->locale, requested->locale) != 0) return false;
+    if (strcmp(prewarmed->accept_languages, requested->accept_languages) != 0) return false;
+    if (strcmp(prewarmed->time_zone, requested->time_zone) != 0) return false;
+    if (requested->user_agent[0] != '\0' &&
+        prewarmed->user_agent[0] != '\0' &&
+        strcmp(prewarmed->user_agent, requested->user_agent) != 0) {
+        return false;
+    }
+    if (requested->user_agent[0] != '\0' && !launch_config_is_default(requested)) {
+        return false;
+    }
+    return true;
+}
+
+typedef struct {
     pid_t pid;
     pid_t xvfb_pid;
     int to_fd;
@@ -794,6 +847,7 @@ typedef struct {
     char engine_version[128];
     char preattached_target_id[128];
     char preattached_session_id[128];
+    GuestLaunchConfig launch_config;
 } ChromeInstance;
 
 static bool preattach_blank_target_steps(ChromeInstance *inst) {
@@ -1027,12 +1081,25 @@ static void configure_xvfb_workarea(void) {
 static bool setup_webrtc_preferences(
     unsigned int browser_uid,
     unsigned int browser_gid,
+    const char *accept_languages,
     const char **err_out
 ) {
     const char *profile_dir = "/tmp/belljar-profile";
     const char *default_dir = "/tmp/belljar-profile/Default";
     const char *prefs_path = "/tmp/belljar-profile/Default/Preferences";
+    char prefs_buf[512];
     const char *webrtc_prefs = "{\"webrtc\":{\"ip_handling_policy\":\"disable_non_proxied_udp\"}}";
+    if (accept_languages && accept_languages[0] != '\0' && is_safe_chars(accept_languages, ",-")) {
+        int n = snprintf(
+            prefs_buf,
+            sizeof(prefs_buf),
+            "{\"webrtc\":{\"ip_handling_policy\":\"disable_non_proxied_udp\"},\"intl\":{\"accept_languages\":\"%.191s\"}}",
+            accept_languages
+        );
+        if (n > 0 && (size_t)n < sizeof(prefs_buf)) {
+            webrtc_prefs = prefs_buf;
+        }
+    }
 
     if (mkdir(profile_dir, 0700) != 0 && errno != EEXIST) {
         fprintf(stderr, "belljar-init: mkdir(%s) failed: errno=%d\n", profile_dir, errno);
@@ -1096,7 +1163,7 @@ static void launch_chrome_instance(
     const char *chrome_path,
     unsigned int browser_uid,
     unsigned int browser_gid,
-    const char *user_agent_override,
+    const GuestLaunchConfig *launch_cfg,
     bool netns_tap_mode,
     int close_listener_fd,
     int close_ctrl_fd
@@ -1108,6 +1175,9 @@ static void launch_chrome_instance(
     inst->from_fd = -1;
     inst->ready = false;
     inst->err_msg = "pipe_setup_failed";
+    if (launch_cfg) {
+        inst->launch_config = *launch_cfg;
+    }
     int64_t launch_start = monotonic_ms();
     load_chrome_version(inst->engine_version, sizeof(inst->engine_version));
 
@@ -1121,12 +1191,55 @@ static void launch_chrome_instance(
         }
     }
 
+    const char *user_agent_override =
+        (launch_cfg && launch_cfg->user_agent[0] != '\0') ? launch_cfg->user_agent : NULL;
     char clean_ua[384] = {0};
     char ua_arg[512] = {0};
     build_clean_user_agent(user_agent_override, inst->engine_version, clean_ua, sizeof(clean_ua));
+    copy_cstr(inst->launch_config.user_agent, sizeof(inst->launch_config.user_agent), clean_ua);
     snprintf(ua_arg, sizeof(ua_arg), "--user-agent=%.383s", clean_ua);
 
-    if (!setup_webrtc_preferences(browser_uid, browser_gid, &inst->err_msg)) {
+    char screen_info_arg[256] = {0};
+    const char *screen_info_flag =
+        "--screen-info={1440x900 workAreaLeft=0 workAreaTop=25 workAreaRight=0 workAreaBottom=0}";
+    if (launch_cfg && is_safe_chars(launch_cfg->screen_info, "{}= ._-")) {
+        snprintf(screen_info_arg, sizeof(screen_info_arg), "--screen-info=%.191s", launch_cfg->screen_info);
+        screen_info_flag = screen_info_arg;
+    }
+
+    char window_size_arg[64] = {0};
+    const char *window_size_flag = "--window-size=1440,900";
+    if (launch_cfg && is_safe_chars(launch_cfg->window_size, ",")) {
+        snprintf(window_size_arg, sizeof(window_size_arg), "--window-size=%.31s", launch_cfg->window_size);
+        window_size_flag = window_size_arg;
+    }
+
+    char window_pos_arg[64] = {0};
+    const char *window_pos_flag = NULL;
+    if (launch_cfg && is_safe_chars(launch_cfg->window_position, ",")) {
+        snprintf(window_pos_arg, sizeof(window_pos_arg), "--window-position=%.31s", launch_cfg->window_position);
+        window_pos_flag = window_pos_arg;
+    }
+
+    char lang_arg[96] = {0};
+    const char *lang_flag = NULL;
+    char lang_env[96] = {0};
+    if (launch_cfg && is_safe_chars(launch_cfg->locale, "-_")) {
+        snprintf(lang_arg, sizeof(lang_arg), "--lang=%.63s", launch_cfg->locale);
+        lang_flag = lang_arg;
+        size_t i = 0;
+        for (; launch_cfg->locale[i] != '\0' && i + 7 < sizeof(lang_env); i++) {
+            lang_env[i] = launch_cfg->locale[i] == '-' ? '_' : launch_cfg->locale[i];
+        }
+        snprintf(lang_env + i, sizeof(lang_env) - i, ".UTF-8");
+    }
+
+    const char *tz_env =
+        (launch_cfg && is_safe_chars(launch_cfg->time_zone, "/_+-")) ? launch_cfg->time_zone : NULL;
+    const char *accept_langs =
+        (launch_cfg && launch_cfg->accept_languages[0] != '\0') ? launch_cfg->accept_languages : NULL;
+
+    if (!setup_webrtc_preferences(browser_uid, browser_gid, accept_langs, &inst->err_msg)) {
         destroy_chrome_instance(inst);
         return;
     }
@@ -1180,19 +1293,32 @@ static void launch_chrome_instance(
         if (use_xvfb) {
             setenv("DISPLAY", ":99", 1);
         }
+        if (tz_env) {
+            setenv("TZ", tz_env, 1);
+        }
+        if (lang_env[0] != '\0') {
+            setenv("LANG", lang_env, 1);
+        }
 
-        char *argv[36];
+        char *argv[44];
         size_t argc = 0;
         argv[argc++] = (char *)chrome_path;
         if (!use_xvfb) {
             argv[argc++] = (char *)"--headless=new";
-            argv[argc++] = (char *)"--screen-info={1440x900 workAreaLeft=0 workAreaTop=25 workAreaRight=0 workAreaBottom=0}";
+            argv[argc++] = (char *)screen_info_flag;
         }
         argv[argc++] = (char *)"--remote-debugging-pipe";
         argv[argc++] = (char *)"--user-data-dir=/tmp/belljar-profile";
         argv[argc++] = ua_arg;
         argv[argc++] = (char *)"--disable-blink-features=AutomationControlled";
-        argv[argc++] = (char *)"--window-size=1440,900";
+        argv[argc++] = (char *)"--disable-infobars";
+        argv[argc++] = (char *)window_size_flag;
+        if (window_pos_flag) {
+            argv[argc++] = (char *)window_pos_flag;
+        }
+        if (lang_flag) {
+            argv[argc++] = (char *)lang_flag;
+        }
         argv[argc++] = (char *)"--webrtc-ip-handling-policy=disable_non_proxied_udp";
         if (netns_tap_mode) {
             argv[argc++] = (char *)"--disable-features=DnsOverHttps";
@@ -1309,8 +1435,13 @@ static bool handle_prewarm(
     } else if (!reseeded) {
         error = "crng_reseed_unconfirmed";
     } else {
+        GuestLaunchConfig prewarm_cfg;
+        memset(&prewarm_cfg, 0, sizeof(prewarm_cfg));
+        if (user_agent[0]) {
+            copy_cstr(prewarm_cfg.user_agent, sizeof(prewarm_cfg.user_agent), user_agent);
+        }
         launch_chrome_instance(
-            chrome, chrome_path, browser_uid, browser_gid, user_agent[0] ? user_agent : NULL, false, listener, ctrl
+            chrome, chrome_path, browser_uid, browser_gid, &prewarm_cfg, false, listener, ctrl
         );
         if (chrome->ready) {
             (void)preattach_clean_blank_target(chrome);
@@ -1494,7 +1625,8 @@ int main(void) {
         char nonce[128] = {0};
         char image_digest[192] = {0};
         char entropy_hex[128] = {0};
-        char user_agent_override[256] = {0};
+        GuestLaunchConfig bind_cfg;
+        memset(&bind_cfg, 0, sizeof(bind_cfg));
         long generation = 0;
         long host_time_ms = 0;
         bool require_vmgenid = false;
@@ -1503,7 +1635,13 @@ int main(void) {
         extract_json_string(line, "nonce", nonce, sizeof(nonce));
         extract_json_string(line, "imageDigest", image_digest, sizeof(image_digest));
         extract_json_string(line, "entropyHex", entropy_hex, sizeof(entropy_hex));
-        extract_json_string(line, "userAgent", user_agent_override, sizeof(user_agent_override));
+        extract_json_string(line, "userAgent", bind_cfg.user_agent, sizeof(bind_cfg.user_agent));
+        extract_json_string(line, "chromeScreenInfo", bind_cfg.screen_info, sizeof(bind_cfg.screen_info));
+        extract_json_string(line, "chromeWindowSize", bind_cfg.window_size, sizeof(bind_cfg.window_size));
+        extract_json_string(line, "chromeWindowPosition", bind_cfg.window_position, sizeof(bind_cfg.window_position));
+        extract_json_string(line, "chromeLocale", bind_cfg.locale, sizeof(bind_cfg.locale));
+        extract_json_string(line, "chromeAcceptLanguages", bind_cfg.accept_languages, sizeof(bind_cfg.accept_languages));
+        extract_json_string(line, "chromeTimeZone", bind_cfg.time_zone, sizeof(bind_cfg.time_zone));
         extract_json_int(line, "generation", &generation);
         extract_json_int(line, "hostTimeMs", &host_time_ms);
         extract_json_bool(line, "requireVmgenidReseed", &require_vmgenid);
@@ -1536,7 +1674,8 @@ int main(void) {
 
         ChromeInstance active_chrome;
         bool used_prewarmed = false;
-        if (prewarmed_chrome.ready && prewarmed_chrome.pid > 0) {
+        if (prewarmed_chrome.ready && prewarmed_chrome.pid > 0 &&
+            launch_config_compatible_with_prewarmed(&prewarmed_chrome.launch_config, &bind_cfg)) {
             active_chrome = prewarmed_chrome;
             clear_chrome_instance(&prewarmed_chrome);
             used_prewarmed = true;
@@ -1572,12 +1711,15 @@ int main(void) {
                 destroy_chrome_instance(&active_chrome);
             }
         } else {
+            if (prewarmed_chrome.ready || prewarmed_chrome.pid > 0) {
+                destroy_chrome_instance(&prewarmed_chrome);
+            }
             launch_chrome_instance(
                 &active_chrome,
                 chrome_path,
                 browser_uid,
                 browser_gid,
-                user_agent_override[0] != '\0' ? user_agent_override : NULL,
+                &bind_cfg,
                 netns_tap_mode,
                 listener,
                 ctrl

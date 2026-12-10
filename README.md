@@ -231,6 +231,7 @@ Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](exam
 ## Documentation
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): glossary, topology, package graph, session lifecycle, data lifetime, threat model
+- [docs/STEALTH.md](docs/STEALTH.md): coherent geo-matched personas, human input physics, quiet-CDP invariants, engine-level gap map, `BELLJAR_CHROME_PATH`
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): local, single router and HA (Postgres) setups; daemon, router, MCP and `BELLJAR_*` reference; systemd and Docker
 - [docs/SANDBOX.md](docs/SANDBOX.md): Firecracker setup, `vsock_connect` vs `netns_tap`, warm pool, rootfs builder
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): every number above, with method, sample size and how to rerun it

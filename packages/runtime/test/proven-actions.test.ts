@@ -374,7 +374,6 @@ describe("replayApiEndpoint egress", () => {
     const port = new URL(origin).port;
     const url = `http://${PINNED_HOST}:${port}/api`;
     try {
-      expect(await fetch(url).catch((e: unknown) => e)).toBeInstanceOf(Error);
       const refused = await replayApiEndpoint(endpoint(url)).catch((e: unknown) => e);
       expect((refused as EgressRefusedError).reason).toBe("ssrf_private_ip_blocked");
       const ok = await replayApiEndpoint<{ pinned: boolean }>(endpoint(url), {

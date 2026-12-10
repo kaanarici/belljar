@@ -18,7 +18,6 @@ import {
   type PendingLease,
   type ReadyLease,
   type ReadyResult,
-  type RenderProfile,
   type RetirementReason,
   type RetirementReceipt,
   type ScopedControlToken,
@@ -31,7 +30,6 @@ import { MicroVmHost, type MicroVmSlot } from "./microvm.ts";
 import { validateNetnsEgressPolicy } from "./netns-egress.ts";
 import type { PrewarmAssetsOptions, PrewarmAssetsResult } from "./prewarm.ts";
 import {
-  computeRenderProfileDigest,
   detectHostCapacity,
   type FirecrackerBootStrategy,
   type FirecrackerLeaseProviderOptions,
@@ -166,7 +164,6 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
       custody: this.custody,
       vms: this.vms,
       manifest: this.manifest,
-      verifyCohort: (renderProfile?: RenderProfile) => this.verifyCohort(renderProfile),
       isClosing,
     });
   }
@@ -253,13 +250,12 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
     return egress?.transport === "vsock_connect" ? egress.listener.stats : null;
   }
 
-  verifyCohort(renderProfile?: RenderProfile): { manifestDigest: string; verifyMs: number } {
+  verifyCohort(): { manifestDigest: string; verifyMs: number } {
     const t0 = performance.now();
     const res = verifyCohortManifest(this.manifest, this.manifestPublicKeyPem, {
       verifyFilesOnDisk: this.verifyManifestFilesOnDisk,
       expectedGuestInitProtocol: GUEST_INIT_PROTOCOL,
       ...(this.expectedCpuTemplate ? { expectedCpuTemplate: this.expectedCpuTemplate } : {}),
-      ...(renderProfile ? { expectedRenderProfileDigest: computeRenderProfileDigest(renderProfile) } : {}),
     });
     if (!res.valid) {
       throw new ManifestVerificationError(res.errors);
@@ -308,7 +304,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
     const allocStart = performance.now();
     let slot: MicroVmSlot | undefined;
     try {
-      const { manifestDigest, verifyMs } = this.verifyCohort(record.spec.renderProfile);
+      const { manifestDigest, verifyMs } = this.verifyCohort();
       if (
         record.spec.engineDigest &&
         record.spec.engineDigest !== "external" &&
@@ -414,7 +410,13 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
       if (!record.slot?.cdp || !record.slot.sessionId) {
         throw new Error(`Lease ${lease.leaseId} has no bound microVM control session`);
       }
-      return { cdp: record.slot.cdp, sessionId: record.slot.sessionId, broker: record.slot.broker };
+      return {
+        cdp: record.slot.cdp,
+        sessionId: record.slot.sessionId,
+        broker: record.slot.broker,
+        renderProfile: record.spec.renderProfile,
+        ...(record.identity ? { identity: record.identity } : {}),
+      };
     });
   }
 

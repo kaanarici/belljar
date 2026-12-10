@@ -13,6 +13,7 @@ import {
   type FlightTrace,
   type HandoffDetection,
   type HandoffInputEvent,
+  type HumanizeOptions,
   type JavaScriptDialogEvent,
   type JavaScriptDialogPolicy,
   type NavigateOptions,
@@ -44,7 +45,13 @@ import { exportApiSpec } from "./api-exporter.ts";
 import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
 import { redactSecrets } from "./executor/batch.ts";
 import type { FusedSnapshotSlot } from "./executor/target.ts";
-import { type ExecutorContext, executeAction, executeBatch, IdempotencyLedger } from "./executor.ts";
+import {
+  createPointerState,
+  type ExecutorContext,
+  executeAction,
+  executeBatch,
+  IdempotencyLedger,
+} from "./executor.ts";
 import { HandoffController } from "./handoff.ts";
 import { dispatchHumanInput, LiveScreencast, type LiveViewerHandle } from "./live-view.ts";
 
@@ -69,6 +76,8 @@ export interface RuntimeSessionOptions {
    * once enabled, is always allowed; with neither, every upload is refused.
    */
   uploadRoots?: readonly string[];
+  /** Enables realistic human pointer, scroll, and keyboard physics across act() and run(). */
+  humanize?: boolean | HumanizeOptions;
 }
 
 export interface SessionTraceOptions {
@@ -124,6 +133,8 @@ export class RuntimeSession {
   private readonly secretVault?: SecretResolver;
   private readonly principalId?: string;
   private readonly uploadRoots: readonly string[];
+  private readonly humanize?: boolean | HumanizeOptions;
+  private readonly pointerState = createPointerState();
   /** The last snapshot handed out; `{ role, name }` targets resolve against it. */
   private latestSnapshot?: PageSnapshot;
   private _humanInteractionSeq = 0;
@@ -139,6 +150,7 @@ export class RuntimeSession {
     this.secretVault = options.secretVault;
     this.principalId = options.principalId;
     this.uploadRoots = [...(options.uploadRoots ?? [])];
+    this.humanize = options.humanize;
     this.bridge = extractCdpBridge(control);
     const allowNetworkToggle = control.role !== "observer" && control.capability !== "read";
     this.capture = new NetworkCapture(this.bridge, { allowNetworkToggle });
@@ -210,6 +222,8 @@ export class RuntimeSession {
       ],
       ...(this.secretVault ? { secretVault: this.secretVault } : {}),
       ...(this.principalId !== undefined ? { principalId: this.principalId } : {}),
+      ...(this.humanize !== undefined ? { humanize: this.humanize } : {}),
+      pointerState: this.pointerState,
     };
   }
 

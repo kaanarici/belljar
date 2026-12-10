@@ -4,12 +4,15 @@ import {
   type PendingLease,
   type ReadinessReceipt,
   type ReadyResult,
+  type RenderProfile,
   StaleGenerationError,
 } from "@belljar/contracts";
 import {
   applyCoherentIdentity,
-  buildCleanChromeUserAgent,
+  buildChromeScreenInfoArg,
   buildCoherentIdentity,
+  buildPersonaUserAgent,
+  type CoherentIdentity,
   installWorkerIdentityAutoAttach,
   QuietCdpClient,
 } from "@belljar/engine";
@@ -25,6 +28,7 @@ export interface ActiveSandboxLease extends LeaseRecordBase {
   bootPromise?: Promise<MicroVmSlot>;
   unreapedCleanup?: OrphanedVmCleanup;
   sandboxTrace?: SandboxReadinessTrace;
+  identity?: CoherentIdentity;
 }
 
 export interface BindContext {
@@ -39,16 +43,79 @@ export interface LeaseBinderDeps {
   readonly custody: LeaseCustody<ActiveSandboxLease>;
   readonly vms: MicroVmHost;
   readonly manifest: SignedCohortManifest;
-  readonly verifyCohort: (renderProfile: ActiveSandboxLease["spec"]["renderProfile"]) => {
-    manifestDigest: string;
-    verifyMs: number;
-  };
   readonly isClosing: () => boolean;
 }
 
-export function guestUserAgent(manifest: SignedCohortManifest): string | undefined {
+export function guestUserAgent(manifest: SignedCohortManifest, profile?: RenderProfile): string | undefined {
   const major = Number.parseInt(manifest.payload.chromeVersion?.split(".")[0] ?? "0", 10);
-  return major > 0 ? buildCleanChromeUserAgent(major, "linux") : undefined;
+  return major > 0 ? buildPersonaUserAgent(major, profile, "linux") : undefined;
+}
+
+function toGuestAcceptLanguages(profile: RenderProfile): string | undefined {
+  const raw =
+    profile.acceptLanguage ??
+    (profile.locale && profile.locale.toLowerCase() !== "en-us" ? profile.locale : undefined);
+  if (!raw) return undefined;
+  const cleaned = raw
+    .split(",")
+    .map((part) => part.split(";")[0]?.trim() ?? "")
+    .filter((tag) => /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(tag))
+    .join(",");
+  return cleaned || undefined;
+}
+
+export function buildGuestLaunchBindFields(
+  manifest: SignedCohortManifest,
+  profile: RenderProfile,
+): {
+  userAgent?: string;
+  chromeScreenInfo?: string;
+  chromeWindowSize?: string;
+  chromeWindowPosition?: string;
+  chromeLocale?: string;
+  chromeAcceptLanguages?: string;
+  chromeTimeZone?: string;
+} {
+  const userAgent = guestUserAgent(manifest, profile);
+  const width = profile.viewport?.width ?? 1280;
+  const height = profile.viewport?.height ?? 720;
+  const dpr = profile.viewport?.deviceScaleFactor ?? 1;
+  const screenSpec = profile.screen;
+  const hasCustomScreen =
+    screenSpec !== undefined || Boolean(profile.mobile) || dpr !== 1 || width > 1440 || height > 900;
+  let chromeScreenInfo: string | undefined;
+  if (hasCustomScreen) {
+    const screenWidth = screenSpec?.width ?? (profile.mobile ? width : Math.max(1440, width));
+    const screenHeight = screenSpec?.height ?? (profile.mobile ? height : Math.max(900, height));
+    const workAreaTop = screenSpec?.workAreaTop ?? (profile.mobile ? 0 : 27);
+    const arg = buildChromeScreenInfoArg(screenWidth, screenHeight, workAreaTop, {
+      ...(screenSpec?.workAreaLeft !== undefined ? { workAreaLeft: screenSpec.workAreaLeft } : {}),
+      ...(screenSpec?.workAreaRight !== undefined ? { workAreaRight: screenSpec.workAreaRight } : {}),
+      ...(screenSpec?.workAreaBottom !== undefined ? { workAreaBottom: screenSpec.workAreaBottom } : {}),
+      ...(dpr !== 1 ? { devicePixelRatio: dpr } : {}),
+      ...(screenSpec?.colorDepth !== undefined ? { colorDepth: screenSpec.colorDepth } : {}),
+    });
+    chromeScreenInfo = arg.slice("--screen-info=".length);
+  }
+  const hasCustomViewport =
+    profile.viewport !== undefined && (profile.viewport.width !== 1280 || profile.viewport.height !== 720);
+  const chromeWindowSize = hasCustomViewport ? `${Math.round(width)},${Math.round(height)}` : undefined;
+  const chromeWindowPosition = profile.windowPosition
+    ? `${Math.max(0, Math.round(profile.windowPosition.x))},${Math.max(0, Math.round(profile.windowPosition.y))}`
+    : undefined;
+  const chromeLocale =
+    profile.locale && profile.locale.toLowerCase() !== "en-us" ? profile.locale : undefined;
+  const chromeAcceptLanguages = toGuestAcceptLanguages(profile);
+  const chromeTimeZone = profile.timeZone;
+  return {
+    ...(userAgent ? { userAgent } : {}),
+    ...(chromeScreenInfo ? { chromeScreenInfo } : {}),
+    ...(chromeWindowSize ? { chromeWindowSize } : {}),
+    ...(chromeWindowPosition ? { chromeWindowPosition } : {}),
+    ...(chromeLocale ? { chromeLocale } : {}),
+    ...(chromeAcceptLanguages ? { chromeAcceptLanguages } : {}),
+    ...(chromeTimeZone ? { chromeTimeZone } : {}),
+  };
 }
 
 function guestLaunchTimings(receipt: { chromeLaunchMs?: number; preattachMs?: number }): {
@@ -127,7 +194,7 @@ export class LeaseBinder {
       slot.egress.listener.allowEgress();
     }
 
-    const userAgent = guestUserAgent(manifest);
+    const launchFields = buildGuestLaunchBindFields(manifest, record.spec.renderProfile);
     const bindRes = await slot.controlSession.bind({
       leaseId: lease.leaseId,
       generation,
@@ -139,7 +206,7 @@ export class LeaseBinder {
       requireVmgenidReseed: slot.bootStrategy === "base_snapshot",
       renderProfile: record.spec.renderProfile,
       expectedNicCount: slot.egress.transport === "netns_tap" ? 1 : 0,
-      ...(userAgent ? { userAgent } : {}),
+      ...launchFields,
       timeoutMs: Math.max(250, record.spec.deadlineMs - Date.now()),
     });
     const { bound, rebindMs } = bindRes;
@@ -155,7 +222,7 @@ export class LeaseBinder {
     const boundMajor = Number.parseInt(bound.engineVersion.split(".")[0] ?? "0", 10) || 140;
     const guestIdentity = buildCoherentIdentity(
       bound.engineVersion,
-      buildCleanChromeUserAgent(boundMajor, "linux"),
+      buildPersonaUserAgent(boundMajor, record.spec.renderProfile, "linux"),
       record.spec.renderProfile,
       { platform: "Linux", platformVersion: "", architecture: "x86" },
     );
@@ -195,6 +262,7 @@ export class LeaseBinder {
     }
 
     slot.sessionId = activeSessionId;
+    record.identity = guestIdentity;
     record.workerAutoAttachOff = workerAutoAttachOff;
     const contextMs = Math.round(performance.now() - contextStart);
 

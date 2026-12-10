@@ -926,6 +926,12 @@ describe("benchmark denominator honesty", () => {
       expect(post.summary.batchRunExecuted).toBe(true);
       expect(post.summary.strictPassed).toBe(true);
       expect(post.summary.totalChecked).toBeGreaterThan(0);
+      expect(
+        post.comparison.diffs.map(
+          (d) =>
+            `${d.severity}:${d.signal} ref=${JSON.stringify(d.reference)} got=${JSON.stringify(d.candidate)}`,
+        ),
+      ).toEqual([]);
       expect(post.summary.diffs).toBe(0);
       expect(post.leakedPids).toEqual([]);
     } finally {

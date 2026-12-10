@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 export { replayApiEndpoint, toWebMcpTools } from "./api-exporter.ts";
-export { ActionRefusalError } from "./executor.ts";
+export {
+  ActionRefusalError,
+  createPointerState,
+  type KeystrokeTiming,
+  type MousePathPoint,
+  type MouseTargetBox,
+  type PointerState,
+  planKeystrokeTiming,
+  planMousePath,
+  planScrollTicks,
+  type ResolvedHumanizeConfig,
+  resolveHumanizeConfig,
+  type ScrollTick,
+  sampleTargetPoint,
+} from "./executor.ts";
 export { HandoffController } from "./handoff.ts";
 export {
   createLiveViewNonce,

@@ -69,6 +69,12 @@ export interface GuestBindRequest {
   requireVmgenidReseed: boolean;
   renderProfile: RenderProfile;
   userAgent?: string;
+  chromeScreenInfo?: string;
+  chromeWindowSize?: string;
+  chromeWindowPosition?: string;
+  chromeLocale?: string;
+  chromeAcceptLanguages?: string;
+  chromeTimeZone?: string;
 }
 
 export interface GuestBoundReceipt {
@@ -261,6 +267,12 @@ export interface VsockControlSession {
     requireVmgenidReseed: boolean;
     renderProfile: RenderProfile;
     userAgent?: string;
+    chromeScreenInfo?: string;
+    chromeWindowSize?: string;
+    chromeWindowPosition?: string;
+    chromeLocale?: string;
+    chromeAcceptLanguages?: string;
+    chromeTimeZone?: string;
     expectedNicCount?: number;
     timeoutMs: number;
   }): Promise<{ bound: GuestBoundReceipt; transport: CdpTransport; rebindMs: number }>;
@@ -410,6 +422,12 @@ export async function connectVsockControl(
             requireVmgenidReseed: params.requireVmgenidReseed,
             renderProfile: params.renderProfile,
             ...(params.userAgent ? { userAgent: params.userAgent } : {}),
+            ...(params.chromeScreenInfo ? { chromeScreenInfo: params.chromeScreenInfo } : {}),
+            ...(params.chromeWindowSize ? { chromeWindowSize: params.chromeWindowSize } : {}),
+            ...(params.chromeWindowPosition ? { chromeWindowPosition: params.chromeWindowPosition } : {}),
+            ...(params.chromeLocale ? { chromeLocale: params.chromeLocale } : {}),
+            ...(params.chromeAcceptLanguages ? { chromeAcceptLanguages: params.chromeAcceptLanguages } : {}),
+            ...(params.chromeTimeZone ? { chromeTimeZone: params.chromeTimeZone } : {}),
           };
 
           buffered.writeLine(JSON.stringify(req));

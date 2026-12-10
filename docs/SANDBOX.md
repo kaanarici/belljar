@@ -107,4 +107,6 @@ sudo packages/sandbox/rootfs/build-rootfs.sh \
   --generate-keys
 ```
 
+The manifest's `renderProfileDigest` records the image's default render profile. Personas are chosen per lease, so the provider does not check that digest against each lease.
+
 Guest `init.c` launches Chrome with `--proxy-server=http://127.0.0.1:18080` and `--proxy-bypass-list=<-loopback>` so loopback test targets route cleanly through guest proxy -> `AF_VSOCK CID 2:5002` -> host `HostEgressBroker`.

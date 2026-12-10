@@ -5,11 +5,13 @@ import type {
   ActionStep,
   ActionTarget,
   BrowserControl,
+  HumanizeOptions,
   PageSnapshot,
   SecretResolver,
 } from "@belljar/contracts";
 import { BelljarError } from "@belljar/contracts";
 import { ISOLATED_PRISTINE_DOM_HELPERS, type RawSnapshotResult } from "@belljar/engine/internal";
+import type { PointerState } from "./humanize.ts";
 import type { IdempotencyLedger } from "./idempotency.ts";
 
 export class ActionRefusalError extends BelljarError {
@@ -39,6 +41,10 @@ export interface ExecutorContext {
   getLatestSnapshot?: () => PageSnapshot | undefined;
   /** Directories `upload` may read files from; with none, every upload is refused. */
   uploadRoots?: readonly string[];
+  /** Session-level humanized input physics default (overridable per act/run call). */
+  humanize?: boolean | HumanizeOptions;
+  /** Persistent per-session pointer coordinates for smooth cross-action cursor paths. */
+  pointerState?: PointerState;
 }
 
 /** A control whose isolated evals run inside one cross-origin frame; input still goes to the top page. */

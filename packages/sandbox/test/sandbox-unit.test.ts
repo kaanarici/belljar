@@ -22,7 +22,7 @@ import {
   type SessionSpec,
   StaleGenerationError,
 } from "@belljar/contracts";
-import { isProcessAlive, LocalLeaseProvider } from "@belljar/engine";
+import { isProcessAlive, LocalLeaseProvider, resolvePersona } from "@belljar/engine";
 import {
   computeRenderProfileDigest,
   FirecrackerLeaseProvider,
@@ -796,6 +796,31 @@ int main(void) {
     assert(extract_json_int(spaced_bind, "generation", &gen) && gen == 7);
     assert(extract_json_bool(spaced_bind, "requireVmgenidReseed", &req_reseed) && req_reseed == true);
 
+    /* Top-level chrome* launch keys must extract cleanly even when nested renderProfile precedes them. */
+    const char *persona_bind =
+        "{\\"type\\":\\"BIND\\",\\"renderProfile\\":{\\"mode\\":\\"headless-new\\",\\"windowPosition\\":{\\"x\\":64,\\"y\\":48},\\"locale\\":\\"de-DE\\",\\"timeZone\\":\\"Europe/Berlin\\"},\\"userAgent\\":\\"Mozilla/5.0 Chrome/159.0.0.0\\",\\"chromeScreenInfo\\":\\"{1920x1080 workAreaLeft=0 workAreaTop=27 workAreaRight=0 workAreaBottom=0}\\",\\"chromeWindowSize\\":\\"1440,900\\",\\"chromeWindowPosition\\":\\"64,48\\",\\"chromeLocale\\":\\"de-DE\\",\\"chromeAcceptLanguages\\":\\"de-DE,de,en-US,en\\",\\"chromeTimeZone\\":\\"Europe/Berlin\\"}";
+    char ua[128] = {0};
+    char scr[128] = {0};
+    char wsize[32] = {0};
+    char wpos[32] = {0};
+    char loc[32] = {0};
+    char alang[64] = {0};
+    char tz[64] = {0};
+    assert(extract_json_string(persona_bind, "userAgent", ua, sizeof(ua)));
+    assert(strcmp(ua, "Mozilla/5.0 Chrome/159.0.0.0") == 0);
+    assert(extract_json_string(persona_bind, "chromeScreenInfo", scr, sizeof(scr)));
+    assert(strcmp(scr, "{1920x1080 workAreaLeft=0 workAreaTop=27 workAreaRight=0 workAreaBottom=0}") == 0);
+    assert(extract_json_string(persona_bind, "chromeWindowSize", wsize, sizeof(wsize)));
+    assert(strcmp(wsize, "1440,900") == 0);
+    assert(extract_json_string(persona_bind, "chromeWindowPosition", wpos, sizeof(wpos)));
+    assert(strcmp(wpos, "64,48") == 0);
+    assert(extract_json_string(persona_bind, "chromeLocale", loc, sizeof(loc)));
+    assert(strcmp(loc, "de-DE") == 0);
+    assert(extract_json_string(persona_bind, "chromeAcceptLanguages", alang, sizeof(alang)));
+    assert(strcmp(alang, "de-DE,de,en-US,en") == 0);
+    assert(extract_json_string(persona_bind, "chromeTimeZone", tz, sizeof(tz)));
+    assert(strcmp(tz, "Europe/Berlin") == 0);
+
     printf("C_PROTOCOL_TESTS_OK\\n");
     return 0;
 }
@@ -834,8 +859,16 @@ int main(void) {
     const rootfsSrc = readFileSync(resolve(import.meta.dir, "../rootfs/build-rootfs.sh"), "utf8");
     for (const requiredFlag of [
       "--disable-blink-features=AutomationControlled",
+      "--disable-infobars",
       "--user-agent=",
       "--window-size=1440,900",
+      "chromeScreenInfo",
+      "chromeWindowSize",
+      "chromeWindowPosition",
+      "chromeLocale",
+      "chromeAcceptLanguages",
+      "chromeTimeZone",
+      "accept_languages",
       "--webrtc-ip-handling-policy=disable_non_proxied_udp",
       "/tmp/belljar-profile/Default/Preferences",
       "ip_handling_policy",
@@ -1086,5 +1119,64 @@ int main(void) {
     expect(pumpFn).toContain("poll(pfds, 2, -1)");
     expect(pumpFn).not.toContain("30000");
     expect(initSrc).toContain("waitpid(-1, NULL, WNOHANG)");
+  });
+
+  test("Firecracker guest BIND forwards per-lease persona geometry, locale, timezone, and UA without failing cohort verification", async () => {
+    const manifest = signCohortManifest(
+      { ...buildManifestPayload(), chromeVersion: "159.0.8154.58" },
+      keyPair.privateKeyPem,
+    );
+    const createdVmms: MockFirecrackerInstance[] = [];
+    const provider = new FirecrackerLeaseProvider({
+      manifest,
+      manifestPublicKeyPem: keyPair.publicKeyPem,
+      verifyManifestFilesOnDisk: true,
+      bootStrategy: "cold_vm",
+      spawnVmm: createMockFirecrackerSpawner({
+        chromeDigest,
+        onVmmCreated: (inst) => createdVmms.push(inst),
+      }),
+    });
+
+    try {
+      const persona = resolvePersona(
+        { preset: "linux-desktop", geo: "DE", seed: 12 },
+        { hostPlatform: "linux", hostArch: "x64" },
+      );
+      const deadline = Date.now() + 10_000;
+      const pending = await provider.acquire(
+        {
+          principalId: "tenant-fc-persona",
+          engineDigest: chromeDigest,
+          renderProfile: persona.renderProfile,
+          egressPolicy: { allowLoopbackOrigins: [targetOrigin] },
+          deadlineMs: deadline,
+        },
+        "req-fc-persona",
+        deadline,
+      );
+      expect(pending.ok).toBe(true);
+      if (!pending.ok) return;
+
+      const { lease } = await provider.ready(pending);
+      const lastBind = createdVmms[0]?.lastBind;
+      expect(lastBind).toBeDefined();
+      expect(lastBind?.userAgent).toContain("X11; Linux x86_64");
+      expect(lastBind?.userAgent).toContain("Chrome/159.0.0.0");
+      expect(lastBind?.chromeLocale).toBe("de-DE");
+      expect(lastBind?.chromeAcceptLanguages).toBe("de-DE,de,en-US,en");
+      expect(lastBind?.chromeTimeZone).toBe("Europe/Berlin");
+      expect(lastBind?.chromeWindowPosition).toMatch(/^\d+,\d+$/);
+      expect(lastBind?.chromeScreenInfo).toContain("workAreaTop=");
+      expect(createdVmms[0]?.cdpMethods).toContain("Emulation.setUserAgentOverride");
+      expect(createdVmms[0]?.cdpMethods).toContain("Emulation.setTimezoneOverride");
+      expect(createdVmms[0]?.cdpMethods).toContain("Emulation.setLocaleOverride");
+      expect(createdVmms[0]?.cdpMethods).toContain("Emulation.setHardwareConcurrencyOverride");
+
+      await provider.end(lease.leaseId, lease.generation, "completed");
+      expect(provider.liveTrackedPids).toEqual([]);
+    } finally {
+      await provider.close();
+    }
   });
 });

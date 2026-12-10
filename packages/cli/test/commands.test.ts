@@ -320,8 +320,40 @@ describe("belljar browse verbs (real Chrome)", () => {
       const bad = await run(["browse", "act", "{not json", "--session", "v", "--json"]);
       expect(bad.status).toBe(1);
 
-      const replaced = await ok(["browse", "open", `${origin}/`, "--replace"]);
+      const replaced = await ok([
+        "browse",
+        "open",
+        `${origin}/`,
+        "--replace",
+        "--stealth",
+        "--persona",
+        "desktop",
+        "--geo",
+        "DE",
+        "--humanize-speed",
+        "2.5",
+      ]);
       expect(replaced.leaseId).not.toBe(first.leaseId);
+      expect(replaced.persona).toMatchObject({ geo: "DE", renderProfile: { locale: "de-DE" } });
+      expect(replaced.humanize).toEqual({ speed: 2.5 });
+      const fastClick = await ok(["browse", "click", "#b", "--no-humanize"]);
+      expect(fastClick.receipt).toMatchObject({ ok: true, op: "click" });
+
+      const oneShot = await run([
+        "open",
+        `${origin}/`,
+        "--allow",
+        origin,
+        "--stealth",
+        "--geo",
+        "GB",
+        "--json",
+      ]);
+      expect(oneShot.status, oneShot.stderr || oneShot.stdout).toBe(0);
+      expect(JSON.parse(oneShot.stdout)).toMatchObject({
+        ok: true,
+        persona: { geo: "GB", renderProfile: { locale: "en-GB" } },
+      });
 
       const status = await run(["daemon", "status", "--json"]);
       expect(status.status).toBe(0);

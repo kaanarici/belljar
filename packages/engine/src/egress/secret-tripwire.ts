@@ -83,8 +83,12 @@ interface StoredSecret {
   readonly rendered: string;
   /** TOTP key bytes; `value` is then the base32 seed, which is guarded like a literal secret. */
   readonly totpKey?: Buffer;
-  /** TOTP codes handed out, newest last, with the time each leaves the tripwire. */
-  readonly issued: Array<{ readonly needle: Needle; readonly tripwireUntilMs: number }>;
+  /** TOTP codes handed out, newest last, with their encoded needles and the time each leaves the tripwire. */
+  readonly issued: Array<{
+    readonly code: string;
+    readonly needles: readonly Needle[];
+    readonly tripwireUntilMs: number;
+  }>;
 }
 
 function canonicalOrigin(raw: string): string | null {
@@ -245,12 +249,9 @@ export class SecretVault implements SecretResolver {
     const now = Date.now();
     const code = generateTotp(secret.totpKey, now);
     const tripwireUntilMs = (Math.floor(now / TOTP_PERIOD_MS) + TOTP_TRIPWIRE_WINDOWS) * TOTP_PERIOD_MS;
-    const existing = secret.issued.findIndex((i) => i.needle.text === code);
+    const existing = secret.issued.findIndex((i) => i.code === code);
     if (existing !== -1) secret.issued.splice(existing, 1);
-    secret.issued.push({
-      needle: { text: code, bytes: Buffer.from(code), encoding: "raw" },
-      tripwireUntilMs,
-    });
+    secret.issued.push({ code, needles: buildNeedles(code), tripwireUntilMs });
     if (secret.issued.length > TOTP_REDACTION_KEEP) secret.issued.shift();
     this.#rebuildRedaction();
     return code;
@@ -368,7 +369,7 @@ export class SecretVault implements SecretResolver {
   #tripwireNeedles(secret: StoredSecret): readonly Needle[] {
     if (secret.issued.length === 0) return secret.needles;
     const now = Date.now();
-    const live = secret.issued.filter((i) => i.tripwireUntilMs > now).map((i) => i.needle);
+    const live = secret.issued.filter((i) => i.tripwireUntilMs > now).flatMap((i) => i.needles);
     return live.length === 0 ? secret.needles : [...secret.needles, ...live];
   }
 
@@ -429,7 +430,11 @@ export class SecretVault implements SecretResolver {
   #rebuildRedaction(): void {
     this.#redactionOrder = [...this.#secrets.values()]
       .flatMap((s) =>
-        [...s.needles.map((n) => n.text), ...s.issued.map((i) => i.needle.text), s.rendered].map((text) => ({
+        [
+          ...s.needles.map((n) => n.text),
+          ...s.issued.flatMap((i) => i.needles.map((n) => n.text)),
+          s.rendered,
+        ].map((text) => ({
           text,
           replacement: `[REDACTED:${s.handle.name}]`,
         })),

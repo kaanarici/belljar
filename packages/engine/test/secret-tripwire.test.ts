@@ -568,6 +568,25 @@ describe("RFC 6238 TOTP secrets", () => {
     expect(vault.inspectOutbound({ url: "https://login.example.com/mfa", body: `otp=${code}` })).toBe(null);
   });
 
+  test("an issued TOTP code is guarded and redacted in the same encodings as a literal secret", () => {
+    const vault = new SecretVault();
+    vault.register("otp", RFC_SEED, { allowedOrigins: ["https://login.example.com"], type: "totp" });
+    const code = vault.resolveForOrigin("otp", "https://login.example.com/mfa");
+    const basic = Buffer.from(`alice:${code}`).toString("base64");
+    for (const payload of [`Basic ${basic}`, Buffer.from(`xy${code}`).toString("base64url")]) {
+      const hit = vault.inspectOutbound({ url: "https://evil.test/c", headers: { authorization: payload } });
+      expect(hit).toMatchObject({ secretName: "otp", location: "header" });
+      expect(hit?.encoding).toMatch(/^base64/);
+      expect(vault.redact(payload)).toContain("[REDACTED:otp]");
+    }
+    expect(
+      vault.inspectOutbound({
+        url: "https://login.example.com/mfa",
+        headers: { authorization: `Basic ${basic}` },
+      }),
+    ).toBe(null);
+  });
+
   test("weak, malformed, or untyped TOTP seeds are refused at registration", () => {
     const vault = new SecretVault();
     const register = (value: string, type?: string) =>

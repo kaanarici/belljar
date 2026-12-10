@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import type { RenderProfile } from "@belljar/contracts";
 import type { QuietCdpClient } from "./cdp.ts";
+import { buildPersonaUserAgent } from "./chrome.ts";
 
 export interface BrandVersion {
   brand: string;
@@ -11,6 +12,8 @@ export interface CoherentIdentity {
   browserVersion: string;
   majorVersion: number;
   userAgent: string;
+  /** Optional native navigator.platform override (only set when profile specifies platform). */
+  navigatorPlatform?: string;
   acceptLanguage: string;
   locale: string;
   timeZone: string;
@@ -25,6 +28,7 @@ export interface CoherentIdentity {
     mobile: boolean;
     bitness: string;
     wow64: boolean;
+    formFactors: string[];
   };
 }
 
@@ -101,8 +105,21 @@ export function detectHostTimeZone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 }
 
+export function detectHostLocale(): string {
+  return Intl.DateTimeFormat().resolvedOptions().locale || "en-US";
+}
+
+function normalizeLocaleTag(locale: string): string {
+  return locale.trim().replace(/_/g, "-").toLowerCase();
+}
+
+export function extractFullBrowserVersion(rawVersion: string): string {
+  const match = rawVersion.match(/(\d+\.\d+\.\d+\.\d+)/);
+  return match?.[1] ?? rawVersion.replace(/^[A-Za-z0-9._-]+\//, "");
+}
+
 function stripHeadlessFromUserAgent(rawUserAgent: string): string {
-  return rawUserAgent.replace(/HeadlessChrome\//g, "Chrome/");
+  return rawUserAgent.replace(/HeadlessChrome\//g, "Chrome/").replace(/HeadlessChromium\//g, "Chrome/");
 }
 
 export interface IdentityPlatformOverride {
@@ -112,23 +129,47 @@ export interface IdentityPlatformOverride {
 }
 
 export function buildCoherentIdentity(
-  browserVersion: string,
+  rawBrowserVersion: string,
   rawUserAgent: string,
   profile: RenderProfile,
   platformOverride?: IdentityPlatformOverride,
 ): CoherentIdentity {
+  const browserVersion = extractFullBrowserVersion(rawBrowserVersion);
   const majorVersion = Number.parseInt(browserVersion.split(".")[0] ?? "0", 10) || 140;
-  const platform = platformOverride?.platform ?? detectHostPlatformName();
-  const platformVersion = platformOverride?.platformVersion ?? detectHostPlatformVersion();
-  const architecture = platformOverride?.architecture ?? detectHostArch();
+  const profilePlatform = profile.platform;
+  const hostPlatformName = detectHostPlatformName();
+  const hostMatchesProfile =
+    profilePlatform !== undefined &&
+    ((profilePlatform.os === "macos" && process.platform === "darwin") ||
+      (profilePlatform.os === "windows" && process.platform === "win32") ||
+      (profilePlatform.os === "linux" && process.platform === "linux"));
+
+  const platform = profilePlatform?.uaPlatform ?? platformOverride?.platform ?? hostPlatformName;
+  const platformVersion = profilePlatform
+    ? hostMatchesProfile
+      ? detectHostPlatformVersion()
+      : profilePlatform.platformVersion
+    : (platformOverride?.platformVersion ?? detectHostPlatformVersion());
+  const architecture = profilePlatform
+    ? profilePlatform.architecture
+    : (platformOverride?.architecture ?? detectHostArch());
+  const bitness = profilePlatform ? profilePlatform.bitness : "64";
+  const model = profilePlatform ? profilePlatform.model : "";
+  const mobile = Boolean(profile.mobile ?? profilePlatform?.mobile ?? false);
+
   const locale = profile.locale ?? "en-US";
   const acceptLanguage = profile.acceptLanguage ?? buildDefaultAcceptLanguage(locale);
   const timeZone = profile.timeZone ?? detectHostTimeZone();
+  const userAgent =
+    profilePlatform || profile.mobile
+      ? buildPersonaUserAgent(majorVersion, profile)
+      : stripHeadlessFromUserAgent(rawUserAgent);
 
   return {
     browserVersion,
     majorVersion,
-    userAgent: stripHeadlessFromUserAgent(rawUserAgent),
+    userAgent,
+    ...(profilePlatform ? { navigatorPlatform: profilePlatform.navigatorPlatform } : {}),
     acceptLanguage,
     locale,
     timeZone,
@@ -139,10 +180,11 @@ export function buildCoherentIdentity(
       platform,
       platformVersion,
       architecture,
-      model: "",
-      mobile: false,
-      bitness: "64",
+      model,
+      mobile,
+      bitness,
       wow64: false,
+      formFactors: mobile ? ["Mobile"] : ["Desktop"],
     },
   };
 }
@@ -167,18 +209,34 @@ function buildUserAgentOverrideParams(
   identity: CoherentIdentity,
   profile: RenderProfile,
 ): Record<string, unknown> {
+  const hostLocale = detectHostLocale();
   const defaultAcceptLang = buildDefaultAcceptLanguage(profile.locale ?? "en-US");
+  const localeDiffersFromHost =
+    Boolean(profile.locale) && normalizeLocaleTag(profile.locale ?? "") !== normalizeLocaleTag(hostLocale);
   const needsAcceptLangOverride =
-    Boolean(profile.acceptLanguage) && profile.acceptLanguage !== defaultAcceptLang;
+    localeDiffersFromHost ||
+    (Boolean(profile.acceptLanguage) && profile.acceptLanguage !== defaultAcceptLang);
 
   const uaParams: Record<string, unknown> = {
     userAgent: identity.userAgent,
     userAgentMetadata: identity.userAgentMetadata,
   };
+  if (identity.navigatorPlatform) {
+    uaParams.platform = identity.navigatorPlatform;
+  }
   if (needsAcceptLangOverride) {
     uaParams.acceptLanguage = toCdpAcceptLanguageList(identity.acceptLanguage);
   }
   return uaParams;
+}
+
+function needsLocaleOverride(identity: CoherentIdentity, profile: RenderProfile): boolean {
+  if (!profile.locale && !profile.platform) return false;
+  return normalizeLocaleTag(identity.locale) !== normalizeLocaleTag(detectHostLocale());
+}
+
+function clampHardwareConcurrency(value: number): number {
+  return Math.max(1, Math.min(128, Math.round(value)));
 }
 
 export async function applyCoherentIdentity(
@@ -199,17 +257,82 @@ export async function applyCoherentIdentity(
     tasks.push(cdp.send("Emulation.setTimezoneOverride", { timezoneId: identity.timeZone }, sessionId));
   }
 
-  if (profile.viewport?.deviceScaleFactor !== undefined) {
+  if (needsLocaleOverride(identity, profile)) {
+    tasks.push(
+      cdp.send("Emulation.setLocaleOverride", { locale: identity.locale }, sessionId).catch(() => {}),
+    );
+  }
+
+  if (profile.hardwareConcurrency !== undefined) {
+    tasks.push(
+      cdp.send(
+        "Emulation.setHardwareConcurrencyOverride",
+        { hardwareConcurrency: clampHardwareConcurrency(profile.hardwareConcurrency) },
+        sessionId,
+      ),
+    );
+  }
+
+  if (profile.colorScheme) {
+    tasks.push(
+      cdp.send(
+        "Emulation.setEmulatedMedia",
+        { features: [{ name: "prefers-color-scheme", value: profile.colorScheme }] },
+        sessionId,
+      ),
+    );
+  }
+
+  const isMobile = Boolean(profile.mobile ?? profile.platform?.mobile);
+  const touchPoints = profile.maxTouchPoints ?? (isMobile ? 5 : 0);
+  if (isMobile || touchPoints > 0) {
+    tasks.push(
+      cdp.send(
+        "Emulation.setTouchEmulationEnabled",
+        { enabled: true, maxTouchPoints: Math.max(1, touchPoints) },
+        sessionId,
+      ),
+    );
+  }
+
+  // On headless-new desktop, --screen-info sets screen, workArea, and DPR natively without collapsing
+  // outerHeight === innerHeight or clearing screen.availTop/availHeight. Only call setDeviceMetricsOverride
+  // for mobile emulation or non-headless desktop modes with non-1 DPR.
+  const dpr = profile.viewport?.deviceScaleFactor;
+  if (isMobile && profile.viewport) {
+    const screenWidth = profile.screen?.width ?? profile.viewport.width;
+    const screenHeight = profile.screen?.height ?? profile.viewport.height;
     tasks.push(
       cdp.send(
         "Emulation.setDeviceMetricsOverride",
         {
           width: profile.viewport.width,
           height: profile.viewport.height,
-          deviceScaleFactor: profile.viewport.deviceScaleFactor,
+          deviceScaleFactor: dpr ?? 2,
+          mobile: true,
+          screenWidth,
+          screenHeight,
+          screenOrientation: {
+            type: screenHeight >= screenWidth ? "portraitPrimary" : "landscapePrimary",
+            angle: 0,
+          },
+        },
+        sessionId,
+      ),
+    );
+  } else if (!isMobile && profile.mode !== "headless-new" && dpr !== undefined && dpr !== 1) {
+    const width = profile.viewport?.width ?? 1280;
+    const height = profile.viewport?.height ?? 720;
+    tasks.push(
+      cdp.send(
+        "Emulation.setDeviceMetricsOverride",
+        {
+          width,
+          height,
+          deviceScaleFactor: dpr,
           mobile: false,
-          screenWidth: Math.max(1440, profile.viewport.width),
-          screenHeight: Math.max(900, profile.viewport.height),
+          screenWidth: profile.screen?.width ?? Math.max(1440, width),
+          screenHeight: profile.screen?.height ?? Math.max(900, height),
         },
         sessionId,
       ),
@@ -219,7 +342,85 @@ export async function applyCoherentIdentity(
   await Promise.all(tasks);
 }
 
-const WORKER_TARGET_TYPES = new Set(["service_worker", "shared_worker", "worker"]);
+const CHILD_IDENTITY_TARGET_TYPES = new Set(["iframe", "service_worker", "shared_worker", "worker"]);
+const appliedChildIdentitySessions = new WeakMap<QuietCdpClient, Set<string>>();
+
+function claimChildIdentitySession(cdp: QuietCdpClient, childSessionId: string): boolean {
+  let seen = appliedChildIdentitySessions.get(cdp);
+  if (!seen) {
+    seen = new Set<string>();
+    appliedChildIdentitySessions.set(cdp, seen);
+    cdp.on("Target.detachedFromTarget", (params) => {
+      if (typeof params.sessionId === "string") {
+        seen?.delete(params.sessionId);
+      }
+    });
+  }
+  if (seen.has(childSessionId)) return false;
+  if (seen.size >= 512) seen.clear();
+  seen.add(childSessionId);
+  return true;
+}
+
+/**
+ * Pipelines native CDP identity overrides onto a newly attached worker or cross-origin iframe session.
+ * Intentionally fire-and-forget on the ordered CDP pipe so callers can follow immediately with
+ * `Runtime.runIfWaitingForDebugger` (service workers deadlock if awaiting Emulation replies while paused).
+ * Idempotent per `(cdp, childSessionId)` so page and control listeners never double-send overrides.
+ */
+export function applyChildTargetIdentity(
+  cdp: QuietCdpClient,
+  childSessionId: string,
+  targetType: string,
+  identity: CoherentIdentity,
+  profile: RenderProfile,
+): void {
+  if (!CHILD_IDENTITY_TARGET_TYPES.has(targetType)) return;
+  if (!claimChildIdentitySession(cdp, childSessionId)) return;
+  const hostTz = detectHostTimeZone();
+  const uaParams = buildUserAgentOverrideParams(identity, profile);
+
+  void cdp.send("Emulation.setUserAgentOverride", uaParams, childSessionId).catch(() => {});
+  if (identity.timeZone !== hostTz) {
+    void cdp
+      .send("Emulation.setTimezoneOverride", { timezoneId: identity.timeZone }, childSessionId)
+      .catch(() => {});
+  }
+  if (needsLocaleOverride(identity, profile)) {
+    void cdp.send("Emulation.setLocaleOverride", { locale: identity.locale }, childSessionId).catch(() => {});
+  }
+  if (profile.hardwareConcurrency !== undefined) {
+    void cdp
+      .send(
+        "Emulation.setHardwareConcurrencyOverride",
+        { hardwareConcurrency: clampHardwareConcurrency(profile.hardwareConcurrency) },
+        childSessionId,
+      )
+      .catch(() => {});
+  }
+  if (targetType === "iframe") {
+    if (profile.colorScheme) {
+      void cdp
+        .send(
+          "Emulation.setEmulatedMedia",
+          { features: [{ name: "prefers-color-scheme", value: profile.colorScheme }] },
+          childSessionId,
+        )
+        .catch(() => {});
+    }
+    const isMobile = Boolean(profile.mobile ?? profile.platform?.mobile);
+    const touchPoints = profile.maxTouchPoints ?? (isMobile ? 5 : 0);
+    if (isMobile || touchPoints > 0) {
+      void cdp
+        .send(
+          "Emulation.setTouchEmulationEnabled",
+          { enabled: true, maxTouchPoints: Math.max(1, touchPoints) },
+          childSessionId,
+        )
+        .catch(() => {});
+    }
+  }
+}
 
 export async function installWorkerIdentityAutoAttach(
   cdp: QuietCdpClient,
@@ -227,22 +428,13 @@ export async function installWorkerIdentityAutoAttach(
   identity: CoherentIdentity,
   profile: RenderProfile,
 ): Promise<() => void> {
-  const hostTz = detectHostTimeZone();
-  const uaParams = buildUserAgentOverrideParams(identity, profile);
-  const needsTz = identity.timeZone !== hostTz;
-
   const off = cdp.on("Target.attachedToTarget", (params) => {
     const targetInfo = params.targetInfo as { type?: string } | undefined;
     const childSessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-    if (!childSessionId || !targetInfo?.type || !WORKER_TARGET_TYPES.has(targetInfo.type)) {
+    if (!childSessionId || !targetInfo?.type || !CHILD_IDENTITY_TARGET_TYPES.has(targetInfo.type)) {
       return;
     }
-    void cdp.send("Emulation.setUserAgentOverride", uaParams, childSessionId).catch(() => {});
-    if (needsTz) {
-      void cdp
-        .send("Emulation.setTimezoneOverride", { timezoneId: identity.timeZone }, childSessionId)
-        .catch(() => {});
-    }
+    applyChildTargetIdentity(cdp, childSessionId, targetInfo.type, identity, profile);
   });
 
   try {
@@ -253,6 +445,7 @@ export async function installWorkerIdentityAutoAttach(
         waitForDebuggerOnStart: false,
         flatten: true,
         filter: [
+          { type: "iframe", exclude: false },
           { type: "service_worker", exclude: false },
           { type: "shared_worker", exclude: false },
           { type: "worker", exclude: false },

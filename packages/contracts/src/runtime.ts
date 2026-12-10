@@ -1,5 +1,13 @@
 import type { HookAuditEntry } from "./hook-audit.ts";
-import type { ActionReceipt, EgressPolicy, NetworkReceipt, TerminalOutcome } from "./types.ts";
+import type {
+  ActionReceipt,
+  EgressPolicy,
+  HumanizeOptions,
+  NetworkReceipt,
+  TerminalOutcome,
+} from "./types.ts";
+
+export type { HumanizeOptions };
 
 export interface SnapshotRect {
   x: number;
@@ -321,6 +329,8 @@ export interface ActOptions {
    */
   returnSnapshot?: ReturnSnapshotMode;
   returnSnapshotOptions?: Omit<SnapshotOptions, "diff">;
+  /** Overrides session-level humanized input physics for this action (`true`, `false`, or tuning options). */
+  humanize?: boolean | HumanizeOptions;
   signal?: AbortSignal;
 }
 
@@ -366,6 +376,8 @@ export interface BatchRunOptions {
    */
   returnSnapshot?: ReturnSnapshotMode;
   returnSnapshotOptions?: Omit<SnapshotOptions, "diff">;
+  /** Overrides session-level humanized input physics for every step in this batch. */
+  humanize?: boolean | HumanizeOptions;
   signal?: AbortSignal;
 }
 

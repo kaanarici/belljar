@@ -18,8 +18,8 @@ interface Reply {
 }
 
 interface FakeLog {
-  opens: Array<{ allow?: string[]; ttlMs?: number }>;
-  runs: Array<{ session: number; steps: unknown[] }>;
+  opens: Array<Record<string, unknown>>;
+  runs: Array<{ session: number; steps: unknown[]; options?: Record<string, unknown> }>;
   tabCalls: string[];
 }
 
@@ -28,10 +28,11 @@ function fakeBrowser(log: FakeLog, opts: { forms?: boolean; api?: boolean } = {}
   let opened = 0;
   return () =>
     ({
-      async open(o: { allow?: string[]; ttlMs?: number }) {
+      async open(o: Record<string, unknown>) {
         log.opens.push(o);
         const index = ++opened;
-        const deadlineMs = Date.now() + (o.ttlMs ?? 0);
+        const ttlMs = typeof o.ttlMs === "number" ? o.ttlMs : 0;
+        const deadlineMs = Date.now() + ttlMs;
         const tabs = [{ targetId: "t1", url: "https://a.test/", title: "Fake", active: true }];
         const webMcpTools = opts.forms
           ? [
@@ -43,8 +44,13 @@ function fakeBrowser(log: FakeLog, opts: { forms?: boolean; api?: boolean } = {}
               },
             ]
           : [];
+        const personaSummary =
+          o.persona !== undefined || o.stealth
+            ? { id: "fake-desktop:de", preset: "desktop", geo: "DE" }
+            : undefined;
         return {
           lease: { deadlineMs },
+          ...(personaSummary ? { persona: personaSummary } : {}),
           goto: async (url: string) => ({ url, status: 200, receipt: { outcome: "ok" } }),
           snapshot: async () => ({
             snapshotId: 1,
@@ -60,8 +66,8 @@ function fakeBrowser(log: FakeLog, opts: { forms?: boolean; api?: boolean } = {}
             totalLines: 3,
             matchedLines: 1,
           }),
-          run: async (steps: Array<{ op: string }>) => {
-            log.runs.push({ session: index, steps });
+          run: async (steps: Array<{ op: string }>, options?: Record<string, unknown>) => {
+            log.runs.push({ session: index, steps, ...(options ? { options } : {}) });
             return {
               ok: true,
               outcome: "ok",
@@ -387,5 +393,61 @@ describe("belljar mcp --print-config and --allow validation", () => {
     expect(loop.status).toBe(1);
     expect(loop.stderr).toContain("--allow-loopback-egress");
     expect(cli("--print-config", "--allow", "http://127.0.0.1:9", "--allow-loopback-egress").status).toBe(0);
+  });
+
+  test("wires stealth, persona, and humanize through MCP server defaults, browser_open, browser_act, and --print-config", async () => {
+    const h = harness({ defaultStealth: { stealth: true } });
+    try {
+      const opened = h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] }));
+      expect(h.log.opens[0]).toMatchObject({ persona: "auto", humanize: true });
+      expect(opened.persona).toEqual({ id: "fake-desktop:de", preset: "desktop", geo: "DE" });
+
+      const sessionId = String(opened.sessionId);
+      h.meta(
+        await h.call("browser_act", {
+          sessionId,
+          steps: [{ op: "click", target: "@e1" }],
+          humanize: { speed: 1.8, seed: 42 },
+        }),
+      );
+      expect(h.log.runs[0]?.options).toMatchObject({ humanize: { speed: 1.8, seed: 42 } });
+
+      // Explicit per-call stealth/persona overrides server defaults.
+      h.meta(
+        await h.call("browser_open", {
+          url: "https://a.test/",
+          allow: ["*"],
+          persona: { preset: "desktop", geo: "DE", seed: "s1" },
+          humanize: false,
+        }),
+      );
+      expect(h.log.opens[1]).toMatchObject({
+        persona: { preset: "desktop", geo: "DE", seed: "s1" },
+        humanize: false,
+      });
+
+      // Invalid persona preset or humanize speed fails with structured invalid_arguments.
+      expect(
+        h.err(await h.call("browser_open", { url: "https://a.test/", allow: ["*"], persona: "bogus" })).code,
+      ).toBe("invalid_arguments");
+      expect(
+        h.err(
+          await h.call("browser_act", {
+            sessionId,
+            steps: [{ op: "click", target: "@e1" }],
+            humanize: { speed: 99 },
+          }),
+        ).code,
+      ).toBe("invalid_arguments");
+    } finally {
+      await h.handler.close();
+    }
+
+    const res = cli("--print-config", "--allow", "*", "--stealth", "--geo", "DE", "--humanize-speed", "1.5");
+    expect(res.status).toBe(0);
+    const config = JSON.parse(res.stdout) as { mcpServers: { belljar: { args: string[] } } };
+    expect(config.mcpServers.belljar.args).toEqual(
+      expect.arrayContaining(["--stealth", "--geo", "DE", "--humanize-speed", "1.5"]),
+    );
   });
 });
