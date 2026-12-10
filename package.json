@@ -1,0 +1,38 @@
+{
+  "name": "belljar",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaanarici/belljar.git"
+  },
+  "type": "module",
+  "packageManager": "bun@1.4.4",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "bun scripts/build-sdk.ts",
+    "type-check": "tsc --noEmit",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "check:boundaries": "bun scripts/check-boundaries.ts",
+    "check:docs": "bun scripts/check-docs.ts",
+    "check:ci": "bun run type-check && bun run lint && bun run check:boundaries && bun run check:docs && bun run build && bun run test && bun run doctor && bun run oracle -- --strict && bun run eval",
+    "ci:boat": "bun scripts/ci-boat.ts",
+    "test": "bun test packages/ tests/",
+    "doctor": "bun packages/cli/src/cli.ts doctor",
+    "oracle": "bun packages/cli/src/cli.ts oracle",
+    "eval": "bun packages/cli/src/cli.ts eval",
+    "bench": "bun packages/cli/src/cli.ts bench",
+    "bench:live": "bun packages/cli/src/cli.ts bench-live",
+    "mcp": "bun packages/cli/src/cli.ts mcp"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.4",
+    "@types/bun": "1.4.4",
+    "@types/node": "^26.6.6",
+    "typescript": "^6.0.3"
+  }
+}

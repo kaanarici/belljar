@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: Apache-2.0
+import { randomUUID } from "node:crypto";
+import { accessSync, constants as fsConstants } from "node:fs";
+import { availableParallelism, totalmem } from "node:os";
+import { HostAdmissionController, type HostAdmissionOptions, type RenderProfile } from "@belljar/contracts";
+import { LocalLeaseProvider, type LocalLeaseProviderOptions } from "@belljar/engine";
+import type { EncryptedProfileStore } from "@belljar/runtime";
+import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
+import { type DaemonApiKeyConfig, DaemonAuthStore, type RouterServiceTokenConfig } from "./auth.ts";
+import { createDaemonHttpServer, type DaemonHttpServer } from "./http.ts";
+import { DaemonJournal } from "./journal.ts";
+import { type DaemonHostBackend, DaemonLeaseManager } from "./leases.ts";
+
+export type DaemonBackendKind = "local" | "firecracker";
+
+export interface CreateDaemonOptions {
+  nodeId?: string;
+  bootId?: string;
+  hostname?: string;
+  port?: number;
+  publicOrigin?: string;
+  backend?: DaemonBackendKind;
+  localProviderOptions?: LocalLeaseProviderOptions;
+  firecrackerProviderOptions?: FirecrackerLeaseProviderOptions;
+  customBackend?: DaemonHostBackend;
+  apiKeys: readonly DaemonApiKeyConfig[];
+  routerServiceTokens?: readonly (string | RouterServiceTokenConfig)[];
+  capacityReaderKeys?: readonly string[];
+  adminTokens?: readonly string[];
+  journalDbPath?: string;
+  defaultRenderProfile?: RenderProfile;
+  drainGraceMs?: number;
+  idleShutdownMs?: number;
+  onIdleShutdown?: () => void;
+  asyncReap?: boolean;
+  maxConcurrentReaps?: number;
+  maxReapQueueDepth?: number;
+  /** Overrides host admission sizing; unset fields fall back to env, then the real host (`os.totalmem()`, `os.availableParallelism()`). */
+  admission?: HostAdmissionOptions;
+  /** Enables `profileId` on create and `POST /v1/leases/:id/profile/save`, bound to each lease's principal. */
+  profileStore?: EncryptedProfileStore;
+  handleSignals?: boolean;
+  onSignalExit?: () => void;
+}
+
+const MIB = 1024 * 1024;
+
+function positiveEnvNumber(raw: string | undefined): number | undefined {
+  const value = Number(raw?.trim());
+  return raw?.trim() && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * Host sizing for admission: explicit options win, then `BELLJAR_DAEMON_HOST_MEMORY_MIB` /
+ * `BELLJAR_DAEMON_HOST_CORES`, then the real host. Never a fictional 64 GiB default.
+ */
+export function resolveHostAdmission(
+  explicit: HostAdmissionOptions = {},
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): HostAdmissionOptions & { hostMemoryMiB: number; hostPhysicalCores: number } {
+  return {
+    ...explicit,
+    hostMemoryMiB:
+      explicit.hostMemoryMiB ??
+      positiveEnvNumber(env.BELLJAR_DAEMON_HOST_MEMORY_MIB) ??
+      Math.floor(totalmem() / MIB),
+    hostPhysicalCores:
+      explicit.hostPhysicalCores ??
+      positiveEnvNumber(env.BELLJAR_DAEMON_HOST_CORES) ??
+      Math.max(1, availableParallelism()),
+  };
+}
+
+export function createLocalHostBackend(
+  nodeId: string,
+  bootId: string,
+  options: LocalLeaseProviderOptions = {},
+): DaemonHostBackend {
+  const provider = new LocalLeaseProvider({
+    ...options,
+    handleSignals: false,
+  });
+  return {
+    provider,
+    status(leaseId: string) {
+      return provider.getLeaseStatus(leaseId);
+    },
+    capacity() {
+      return provider.getCapacity(nodeId, bootId);
+    },
+    admissionSnapshot() {
+      return provider.getAdmissionSnapshot();
+    },
+    stopRefill() {
+      provider.stopRefill();
+    },
+    evictRetired(olderThanMs?: number, maxRetained?: number) {
+      return provider.evictRetiredLeases(olderThanMs, maxRetained);
+    },
+    close() {
+      return provider.close();
+    },
+  };
+}
+
+export function createFirecrackerHostBackend(
+  nodeId: string,
+  bootId: string,
+  options: FirecrackerLeaseProviderOptions,
+): DaemonHostBackend {
+  if (!options.spawnVmm) {
+    if (process.platform !== "linux" || process.arch !== "x64") {
+      throw new Error(
+        `Firecracker backend requires Linux x86_64 with /dev/kvm (current: ${process.platform} ${process.arch}); refusing fallback to local process backend`,
+      );
+    }
+    try {
+      accessSync("/dev/kvm", fsConstants.R_OK | fsConstants.W_OK);
+    } catch {
+      throw new Error(
+        "Firecracker backend requires accessible /dev/kvm (read/write); refusing fallback to local process backend",
+      );
+    }
+  }
+  const effectiveBootStrategy = options.bootStrategy ?? "cold_vm";
+  const effectiveWarmPoolSize = Math.max(
+    0,
+    options.warmVmPoolSize ?? (effectiveBootStrategy === "warm_vm_pool" ? 2 : 0),
+  );
+  const provider = new FirecrackerLeaseProvider({
+    ...options,
+    autoRefill: options.autoRefill ?? (effectiveBootStrategy !== "cold_vm" && effectiveWarmPoolSize > 0),
+  });
+  provider.verifyCohort();
+
+  if (effectiveWarmPoolSize > 0) {
+    void provider.warmup(effectiveWarmPoolSize).catch(() => {});
+  } else if (options.prewarmPageCache) {
+    void provider.ensurePageCachePrewarmed().catch(() => {});
+  }
+
+  return {
+    provider,
+    status(leaseId: string) {
+      return provider.getLeaseStatus(leaseId);
+    },
+    capacity() {
+      return provider.getCapacity(nodeId, bootId);
+    },
+    admissionSnapshot() {
+      return provider.getAdmissionSnapshot();
+    },
+    stopRefill() {
+      provider.stopRefill();
+    },
+    evictRetired(olderThanMs?: number, maxRetained?: number) {
+      return provider.evictRetiredLeases(olderThanMs, maxRetained);
+    },
+    close() {
+      return provider.close();
+    },
+  };
+}
+
+export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
+  const nodeId = options.nodeId ?? `node-${randomUUID().slice(0, 8)}`;
+  const bootId = options.bootId ?? `boot-${randomUUID().slice(0, 12)}`;
+  const backendKind = options.backend ?? "local";
+
+  let backend: DaemonHostBackend;
+  if (options.customBackend) {
+    backend = options.customBackend;
+  } else if (backendKind === "firecracker") {
+    const fc = options.firecrackerProviderOptions;
+    if (!fc) {
+      throw new Error("firecracker backend requires firecrackerProviderOptions");
+    }
+    backend = createFirecrackerHostBackend(nodeId, bootId, {
+      ...fc,
+      admission:
+        fc.admission instanceof HostAdmissionController
+          ? fc.admission
+          : resolveHostAdmission({ ...options.admission, ...fc.admission }),
+    });
+  } else {
+    const local = options.localProviderOptions ?? {};
+    const warmPoolSize = local.warmPoolSize ?? 0;
+    backend = createLocalHostBackend(nodeId, bootId, {
+      ...local,
+      admission:
+        local.admission instanceof HostAdmissionController
+          ? local.admission
+          : resolveHostAdmission({
+              ...(warmPoolSize > 2 ? { maxConcurrentRefills: warmPoolSize } : {}),
+              ...options.admission,
+              ...local.admission,
+            }),
+    });
+  }
+
+  const auth = new DaemonAuthStore({
+    apiKeys: options.apiKeys,
+    ...(options.routerServiceTokens ? { routerServiceTokens: options.routerServiceTokens } : {}),
+    ...(options.capacityReaderKeys ? { capacityReaderKeys: options.capacityReaderKeys } : {}),
+    ...(options.adminTokens ? { adminTokens: options.adminTokens } : {}),
+  });
+  const journal = new DaemonJournal({
+    bootId,
+    ...(options.journalDbPath ? { dbPath: options.journalDbPath } : {}),
+  });
+  const manager = new DaemonLeaseManager({
+    nodeId,
+    bootId,
+    backend,
+    auth,
+    journal,
+    ...(options.defaultRenderProfile ? { defaultRenderProfile: options.defaultRenderProfile } : {}),
+    ...(options.drainGraceMs !== undefined ? { drainGraceMs: options.drainGraceMs } : {}),
+    ...(options.asyncReap !== undefined ? { asyncReap: options.asyncReap } : {}),
+    ...(options.maxConcurrentReaps !== undefined ? { maxConcurrentReaps: options.maxConcurrentReaps } : {}),
+    ...(options.maxReapQueueDepth !== undefined ? { maxReapQueueDepth: options.maxReapQueueDepth } : {}),
+    ...(options.profileStore ? { profileStore: options.profileStore } : {}),
+  });
+
+  const server = createDaemonHttpServer({
+    ...(options.hostname ? { hostname: options.hostname } : {}),
+    ...(options.port !== undefined ? { port: options.port } : {}),
+    ...(options.publicOrigin ? { publicOrigin: options.publicOrigin } : {}),
+    manager,
+    auth,
+    ...(options.idleShutdownMs !== undefined ? { idleShutdownMs: options.idleShutdownMs } : {}),
+    ...(options.onIdleShutdown ? { onIdleShutdown: options.onIdleShutdown } : {}),
+  });
+
+  if (options.handleSignals) {
+    const onSig = () => {
+      void server.drain(options.drainGraceMs ?? 30_000).then(
+        (result) => {
+          if (options.onSignalExit) {
+            options.onSignalExit();
+          } else {
+            process.exit(result.ok ? 0 : 1);
+          }
+        },
+        () => {
+          if (options.onSignalExit) {
+            options.onSignalExit();
+          } else {
+            process.exit(1);
+          }
+        },
+      );
+    };
+    process.once("SIGTERM", onSig);
+    process.once("SIGINT", onSig);
+  }
+
+  return server;
+}

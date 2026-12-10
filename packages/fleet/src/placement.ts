@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: Apache-2.0
+import { type CapacityV1, type CreateLease, HTTP_V1_ROUTES } from "@belljar/contracts";
+
+export interface FleetNodeConfig {
+  readonly nodeId: string;
+  readonly origin: string;
+  readonly capacityKey: string;
+}
+
+interface TrackedNodeState {
+  readonly nodeId: string;
+  readonly origin: URL;
+  readonly capacityKey: string;
+  capacity?: CapacityV1;
+  observedAtMs: number;
+  consecutiveFailures: number;
+  breakerOpenUntilMs: number;
+  breakerBackoffMs: number;
+  halfOpenProbeInFlight: boolean;
+  pollTimer?: ReturnType<typeof setTimeout>;
+}
+
+export interface NodePlacementPoolOptions {
+  nodes: readonly FleetNodeConfig[];
+  pollIntervalMs?: number;
+  staleAfterMs?: number;
+  probeTimeoutMs?: number;
+  breakerFailureThreshold?: number;
+  breakerInitialCooldownMs?: number;
+  breakerMaxCooldownMs?: number;
+  sampleK?: number;
+  fetch?: typeof globalThis.fetch;
+}
+
+export interface PlacementCandidate {
+  readonly nodeId: string;
+  readonly bootId: string;
+  readonly origin: URL;
+  readonly warm: boolean;
+  readonly score: number;
+}
+
+function shuffleInPlace<T>(arr: T[]): T[] {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const ai = arr[i];
+    const aj = arr[j];
+    if (ai !== undefined && aj !== undefined) {
+      arr[i] = aj;
+      arr[j] = ai;
+    }
+  }
+  return arr;
+}
+
+export class NodePlacementPool {
+  private readonly nodes = new Map<string, TrackedNodeState>();
+  private readonly pollIntervalMs: number;
+  private readonly staleAfterMs: number;
+  private readonly probeTimeoutMs: number;
+  private readonly breakerFailureThreshold: number;
+  private readonly breakerInitialCooldownMs: number;
+  private readonly breakerMaxCooldownMs: number;
+  private readonly sampleK: number;
+  private readonly fetchFn: typeof globalThis.fetch;
+  private stopped = false;
+
+  constructor(options: NodePlacementPoolOptions) {
+    this.pollIntervalMs = options.pollIntervalMs ?? 2_000;
+    this.staleAfterMs = options.staleAfterMs ?? 6_000;
+    this.probeTimeoutMs = options.probeTimeoutMs ?? 1_500;
+    this.breakerFailureThreshold = options.breakerFailureThreshold ?? 3;
+    this.breakerInitialCooldownMs = options.breakerInitialCooldownMs ?? 10_000;
+    this.breakerMaxCooldownMs = options.breakerMaxCooldownMs ?? 60_000;
+    this.sampleK = Math.max(1, options.sampleK ?? 3);
+    this.fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+
+    for (const cfg of options.nodes) {
+      const parsed = new URL(cfg.origin);
+      this.nodes.set(cfg.nodeId, {
+        nodeId: cfg.nodeId,
+        origin: parsed,
+        capacityKey: cfg.capacityKey,
+        observedAtMs: 0,
+        consecutiveFailures: 0,
+        breakerOpenUntilMs: 0,
+        breakerBackoffMs: this.breakerInitialCooldownMs,
+        halfOpenProbeInFlight: false,
+      });
+    }
+  }
+
+  lookupNodeOrigin(nodeId: string): URL | null {
+    return this.nodes.get(nodeId)?.origin ?? null;
+  }
+
+  getNodeCapacity(nodeId: string): CapacityV1 | undefined {
+    return this.nodes.get(nodeId)?.capacity;
+  }
+
+  hasAcceptingNode(nowMs = Date.now()): boolean {
+    for (const node of this.nodes.values()) {
+      if (
+        node.capacity &&
+        node.capacity.state === "accepting" &&
+        nowMs - node.observedAtMs <= this.staleAfterMs
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  startPolling(): void {
+    this.stopped = false;
+    for (const node of this.nodes.values()) {
+      const initialJitter = Math.floor(Math.random() * Math.min(250, this.pollIntervalMs));
+      const scheduleNext = (delayMs: number) => {
+        if (this.stopped) return;
+        node.pollTimer = setTimeout(() => {
+          void this.pollNode(node.nodeId).finally(() => {
+            scheduleNext(this.pollIntervalMs);
+          });
+        }, delayMs);
+        node.pollTimer.unref?.();
+      };
+      scheduleNext(initialJitter);
+    }
+  }
+
+  async pollAllNow(): Promise<void> {
+    await Promise.all([...this.nodes.keys()].map((id) => this.pollNode(id)));
+  }
+
+  async pollNode(nodeId: string): Promise<CapacityV1 | null> {
+    const node = this.nodes.get(nodeId);
+    if (!node) return null;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), this.probeTimeoutMs);
+    timer.unref?.();
+    try {
+      const res = await this.fetchFn(`${node.origin.origin}${HTTP_V1_ROUTES.capacity}`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${node.capacityKey}` },
+        redirect: "error",
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        this.recordTransportFailure(nodeId);
+        return null;
+      }
+      const cap = (await res.json()) as CapacityV1;
+      node.capacity = cap;
+      node.observedAtMs = Date.now();
+      this.recordTransportSuccess(nodeId);
+      return cap;
+    } catch {
+      this.recordTransportFailure(nodeId);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  recordTransportSuccess(nodeId: string): void {
+    const node = this.nodes.get(nodeId);
+    if (!node) return;
+    node.consecutiveFailures = 0;
+    node.breakerOpenUntilMs = 0;
+    node.breakerBackoffMs = this.breakerInitialCooldownMs;
+    node.halfOpenProbeInFlight = false;
+  }
+
+  /**
+   * Only transport/probe failures trip the placement breaker — NEVER honest 429 capacity_refused.
+   */
+  recordTransportFailure(nodeId: string, nowMs = Date.now()): void {
+    const node = this.nodes.get(nodeId);
+    if (!node) return;
+    node.consecutiveFailures += 1;
+    node.halfOpenProbeInFlight = false;
+    if (node.consecutiveFailures >= this.breakerFailureThreshold) {
+      node.breakerOpenUntilMs = nowMs + node.breakerBackoffMs;
+      node.breakerBackoffMs = Math.min(this.breakerMaxCooldownMs, node.breakerBackoffMs * 2);
+    }
+  }
+
+  isPlacementBreakerOpen(nodeId: string, nowMs = Date.now()): boolean {
+    const node = this.nodes.get(nodeId);
+    if (!node) return true;
+    if (node.breakerOpenUntilMs === 0) return false;
+    if (nowMs < node.breakerOpenUntilMs) return true;
+    if (node.halfOpenProbeInFlight) return true;
+    return false;
+  }
+
+  /**
+   * Best-of-K placement: samples up to K distinct eligible nodes, preferring warm slots with
+   * incremental promotion headroom over cold slots, ranked by min normalized residual headroom.
+   */
+  selectCandidate(
+    spec: CreateLease,
+    excludeNodeIds: ReadonlySet<string> = new Set(),
+    nowMs = Date.now(),
+  ): PlacementCandidate | null {
+    const eligible: Array<{ node: TrackedNodeState; cap: CapacityV1 }> = [];
+    const requestedMode = spec.renderProfile?.mode ?? "headless-new";
+
+    for (const node of this.nodes.values()) {
+      if (excludeNodeIds.has(node.nodeId)) continue;
+      if (!node.capacity) continue;
+      if (nowMs - node.observedAtMs > this.staleAfterMs) continue;
+      if (node.capacity.state !== "accepting") continue;
+      if (spec.engineDigest && node.capacity.engineDigest !== spec.engineDigest) continue;
+      if (!node.capacity.renderModes.includes(requestedMode)) continue;
+      if (this.isPlacementBreakerOpen(node.nodeId, nowMs)) continue;
+      eligible.push({ node, cap: node.capacity });
+    }
+
+    if (eligible.length === 0) return null;
+
+    shuffleInPlace(eligible);
+    const sampled = eligible.slice(0, this.sampleK);
+
+    const warmCandidates: PlacementCandidate[] = [];
+    const coldCandidates: PlacementCandidate[] = [];
+
+    for (const { node, cap } of sampled) {
+      const remainingSlots = cap.maxActiveSlots - cap.activeSlots;
+      if (remainingSlots < 1) continue;
+
+      const warmFits =
+        cap.warmSlots > 0 &&
+        cap.freeMemoryMiB >= cap.warmPromotionCost.memoryMiB &&
+        cap.freeCores >= cap.warmPromotionCost.cores;
+
+      if (warmFits) {
+        const resSlot = (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots);
+        const resMem =
+          (cap.freeMemoryMiB - cap.warmPromotionCost.memoryMiB) /
+          Math.max(1, cap.freeMemoryMiB + cap.activeSlots * cap.coldCost.memoryMiB);
+        const resCpu =
+          (cap.freeCores - cap.warmPromotionCost.cores) /
+          Math.max(0.1, cap.freeCores + cap.activeSlots * cap.coldCost.cores);
+        warmCandidates.push({
+          nodeId: node.nodeId,
+          bootId: cap.bootId,
+          origin: node.origin,
+          warm: true,
+          score: Math.min(resSlot, resMem, resCpu),
+        });
+        continue;
+      }
+
+      const coldFits = cap.freeMemoryMiB >= cap.coldCost.memoryMiB && cap.freeCores >= cap.coldCost.cores;
+      if (coldFits) {
+        const resSlot = (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots);
+        const resMem =
+          (cap.freeMemoryMiB - cap.coldCost.memoryMiB) /
+          Math.max(1, cap.freeMemoryMiB + cap.activeSlots * cap.coldCost.memoryMiB);
+        const resCpu =
+          (cap.freeCores - cap.coldCost.cores) /
+          Math.max(0.1, cap.freeCores + cap.activeSlots * cap.coldCost.cores);
+        coldCandidates.push({
+          nodeId: node.nodeId,
+          bootId: cap.bootId,
+          origin: node.origin,
+          warm: false,
+          score: Math.min(resSlot, resMem, resCpu),
+        });
+      }
+    }
+
+    const tier = warmCandidates.length > 0 ? warmCandidates : coldCandidates;
+    if (tier.length === 0) return null;
+
+    // Sort descending by score; shuffle first to randomize ties.
+    shuffleInPlace(tier);
+    tier.sort((a, b) => b.score - a.score);
+    const winner = tier[0];
+    if (!winner) return null;
+    const winnerNode = this.nodes.get(winner.nodeId);
+    if (winnerNode && winnerNode.breakerOpenUntilMs > 0 && nowMs >= winnerNode.breakerOpenUntilMs) {
+      winnerNode.halfOpenProbeInFlight = true;
+    }
+    return winner;
+  }
+
+  stop(): void {
+    this.stopped = true;
+    for (const node of this.nodes.values()) {
+      if (node.pollTimer) {
+        clearTimeout(node.pollTimer);
+        node.pollTimer = undefined;
+      }
+    }
+  }
+}

@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * Secret handles and the egress exfiltration tripwire.
+ *
+ * A registered secret is only ever resolved to plaintext for a page on one of its allowed origins (and,
+ * when scoped, for its principal), and every outbound HTTP request to any other origin is scanned in full
+ * for the secret in raw, URL-encoded, double-URL-encoded, base64, and base64url form. While any secret is
+ * registered, WebSockets are refused to every origin that is not allowed for every registered secret,
+ * because their frames cannot be scanned. This is a defense-in-depth tripwire for plaintext and
+ * common-encoding leakage; it is not full JavaScript taint tracking and cannot see a secret that page
+ * script has hashed, encrypted, split, or otherwise transformed.
+ */
+
+export interface SecretScopeOptions {
+  /** Origins (`https://example.com`) the secret may be filled on and sent to. Wildcards are refused. */
+  readonly allowedOrigins: readonly string[];
+  /** Minimum plaintext length; shorter secrets are refused to keep the tripwire free of false positives. Default 6. */
+  readonly minLength?: number;
+  /** When set, only sessions opened for this principal can fill the secret; others see `unknown_secret`. */
+  readonly principalId?: string;
+}
+
+/** Public view of a registered secret. Never carries the plaintext value. */
+export interface SecretHandle {
+  readonly name: string;
+  readonly allowedOrigins: readonly string[];
+  readonly principalId?: string;
+}
+
+export type ExfilEncoding = "raw" | "url_encoded" | "double_url_encoded" | "base64" | "base64url";
+
+export interface ExfilAttemptEvent {
+  readonly secretName: string;
+  readonly targetOrigin: string;
+  /** Request URL with every registered secret variant replaced by `[REDACTED:<name>]`. */
+  readonly url: string;
+  readonly location: "url" | "header" | "body";
+  readonly encoding: ExfilEncoding;
+  readonly timestampMs: number;
+}
+
+export type SecretVaultErrorCode =
+  | "unknown_secret"
+  | "origin_not_allowed"
+  | "invalid_secret"
+  /** The session's egress path has no tripwire wired to this vault, so a secret would leak unscanned. */
+  | "tripwire_unavailable";
+
+export class SecretVaultError extends Error {
+  readonly code: SecretVaultErrorCode;
+
+  constructor(code: SecretVaultErrorCode, detail: string) {
+    super(`${code}: ${detail}`);
+    this.name = "SecretVaultError";
+    this.code = code;
+  }
+}
+
+/** What the action executor needs from a vault; keeps `runtime` independent of `engine`. */
+export interface SecretResolver {
+  /** Number of registered secrets; `0` lets callers skip redaction entirely. */
+  readonly size: number;
+  /**
+   * Returns the plaintext for a page on `currentOrigin` in a session owned by `principalId`, or throws
+   * `SecretVaultError` (fail closed). A principal-scoped secret looks unknown to every other principal.
+   */
+  resolveForOrigin(name: string, currentOrigin: string, principalId?: string): string;
+  /** Replaces every raw, encoded, and truncated (`…`) secret variant in `text` with `[REDACTED:<name>]`. */
+  redact(text: string): string;
+}

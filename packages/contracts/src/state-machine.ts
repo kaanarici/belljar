@@ -1,0 +1,186 @@
+import type { LeaseState, RetirementReason, RetirementReceipt, TerminalOutcome } from "./types.ts";
+
+export class StaleGenerationError extends Error {
+  readonly code = "STALE_GENERATION";
+  readonly leaseId: string;
+  readonly expectedGeneration: number;
+  readonly actualGeneration: number;
+
+  constructor(leaseId: string, expectedGeneration: number, actualGeneration: number) {
+    super(
+      `Stale generation for lease ${leaseId}: expected ${expectedGeneration}, current is ${actualGeneration}`,
+    );
+    this.name = "StaleGenerationError";
+    this.leaseId = leaseId;
+    this.expectedGeneration = expectedGeneration;
+    this.actualGeneration = actualGeneration;
+  }
+}
+
+export class InvalidLeaseTransitionError extends Error {
+  readonly code = "INVALID_LEASE_TRANSITION";
+  readonly leaseId: string;
+  readonly from: LeaseState;
+  readonly to: LeaseState;
+
+  constructor(leaseId: string, from: LeaseState, to: LeaseState) {
+    super(`Invalid lease transition for ${leaseId}: ${from} -> ${to}`);
+    this.name = "InvalidLeaseTransitionError";
+    this.leaseId = leaseId;
+    this.from = from;
+    this.to = to;
+  }
+}
+
+export class LeaseExpiredError extends Error {
+  readonly code = "LEASE_EXPIRED";
+  readonly leaseId: string;
+  readonly deadlineMs: number;
+
+  constructor(leaseId: string, deadlineMs: number) {
+    super(`Lease ${leaseId} expired at ${deadlineMs}`);
+    this.name = "LeaseExpiredError";
+    this.leaseId = leaseId;
+    this.deadlineMs = deadlineMs;
+  }
+}
+
+const ALLOWED_TRANSITIONS: Record<LeaseState, readonly LeaseState[]> = {
+  pending: ["allocated", "revoked"],
+  allocated: ["rebinding", "revoked"],
+  rebinding: ["ready", "revoked"],
+  ready: ["leased", "revoked"],
+  leased: ["revoked"],
+  revoked: ["reaped"],
+  reaped: [],
+};
+
+export interface LeaseSnapshot {
+  leaseId: string;
+  principalId: string;
+  generation: number;
+  state: LeaseState;
+  deadlineMs: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  retirementReceipt?: RetirementReceipt;
+}
+
+export class LeaseStateMachine {
+  readonly leaseId: string;
+  readonly principalId: string;
+  readonly deadlineMs: number;
+  readonly createdAtMs: number;
+
+  private _generation: number;
+  private _state: LeaseState = "pending";
+  private _updatedAtMs: number;
+  private _revokedAtMs?: number;
+  private _retirement?: RetirementReceipt;
+
+  constructor(options: {
+    leaseId: string;
+    principalId: string;
+    deadlineMs: number;
+    initialGeneration?: number;
+    nowMs?: number;
+  }) {
+    const now = options.nowMs ?? Date.now();
+    this.leaseId = options.leaseId;
+    this.principalId = options.principalId;
+    this.deadlineMs = options.deadlineMs;
+    this.createdAtMs = now;
+    this._updatedAtMs = now;
+    this._generation = options.initialGeneration ?? 1;
+  }
+
+  get generation(): number {
+    return this._generation;
+  }
+
+  get state(): LeaseState {
+    return this._state;
+  }
+
+  snapshot(): LeaseSnapshot {
+    return {
+      leaseId: this.leaseId,
+      principalId: this.principalId,
+      generation: this._generation,
+      state: this._state,
+      deadlineMs: this.deadlineMs,
+      createdAtMs: this.createdAtMs,
+      updatedAtMs: this._updatedAtMs,
+      ...(this._retirement ? { retirementReceipt: this._retirement } : {}),
+    };
+  }
+
+  assertGeneration(generation: number): void {
+    if (generation !== this._generation) {
+      throw new StaleGenerationError(this.leaseId, generation, this._generation);
+    }
+  }
+
+  assertNotExpired(nowMs = Date.now()): void {
+    if (nowMs > this.deadlineMs) {
+      throw new LeaseExpiredError(this.leaseId, this.deadlineMs);
+    }
+  }
+
+  transition(next: LeaseState, expectedGeneration: number, nowMs = Date.now()): number {
+    this.assertGeneration(expectedGeneration);
+    if (next !== "revoked" && next !== "reaped") {
+      this.assertNotExpired(nowMs);
+    }
+    const allowed = ALLOWED_TRANSITIONS[this._state];
+    if (!allowed.includes(next)) {
+      throw new InvalidLeaseTransitionError(this.leaseId, this._state, next);
+    }
+    if (next === "rebinding") {
+      this._generation += 1;
+    }
+    this._state = next;
+    this._updatedAtMs = nowMs;
+    if (next === "revoked") {
+      this._revokedAtMs = nowMs;
+    }
+    return this._generation;
+  }
+
+  revoke(expectedGeneration: number, nowMs = Date.now()): void {
+    this.assertGeneration(expectedGeneration);
+    if (this._state === "revoked" || this._state === "reaped") {
+      return;
+    }
+    this.transition("revoked", expectedGeneration, nowMs);
+  }
+
+  reap(
+    expectedGeneration: number,
+    reason: RetirementReason,
+    outcome: TerminalOutcome,
+    reapedPid?: number,
+    nowMs = Date.now(),
+  ): RetirementReceipt {
+    this.assertGeneration(expectedGeneration);
+    if (this._state === "reaped" && this._retirement) {
+      return { ...this._retirement, idempotentReplay: true };
+    }
+    if (this._state !== "revoked") {
+      this.transition("revoked", expectedGeneration, nowMs);
+    }
+    this.transition("reaped", expectedGeneration, nowMs);
+    const receipt: RetirementReceipt = {
+      leaseId: this.leaseId,
+      generation: this._generation,
+      reason,
+      outcome,
+      revokedAtMs: this._revokedAtMs ?? nowMs,
+      reapedAtMs: nowMs,
+      ...(reapedPid !== undefined ? { reapedPid } : {}),
+      idempotentReplay: false,
+    };
+    this._retirement = receipt;
+    return receipt;
+  }
+}

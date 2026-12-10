@@ -1,0 +1,574 @@
+#!/usr/bin/env bun
+// SPDX-License-Identifier: Apache-2.0
+import { mkdirSync, writeFileSync } from "node:fs";
+import { release as osRelease } from "node:os";
+import { dirname } from "node:path";
+import { runDaemonMain } from "@belljar/daemon";
+import { inspectChromeBinary, isProcessAlive, runWarmPoolBenchmark } from "@belljar/engine";
+import {
+  formatBenchMarkdown,
+  formatLiveWebMarkdown,
+  formatTortureMarkdown,
+  runBenchmark,
+  runLiveWebDiagnostic,
+  runPostRuntimeOracleCheck,
+  runTier1TortureSuite,
+} from "@belljar/evals";
+import { runRouterMain } from "@belljar/fleet";
+import { formatOracleMarkdown, type GoldenMode, hasStrictFailures, runOracleSuite } from "@belljar/oracle";
+import { createBrowser, EgressRefusedError } from "@belljar/sdk";
+import {
+  type CliCommandSpec,
+  emitError,
+  formatCommandUsage,
+  getStringList,
+  getTrimmedString,
+  type ParsedCliArgs,
+  parseCommandArgs,
+  parsePositiveIntOption,
+} from "./args.ts";
+import { runBrowseCommand } from "./browse.ts";
+import { runMcpCommand } from "./mcp.ts";
+
+function usage(): string {
+  return [
+    "belljar <command> [options]",
+    "",
+    "Commands:",
+    "  doctor     [--json]                              Verify Chrome binary, cold launch, and deny-all egress",
+    "  open <url> --allow <origin> [--allow ...] [--json] [--timeout-ms <ms>]",
+    "                                                   Open a URL in a single-use browser and print its snapshot",
+    "  browse     <open|snapshot|click|fill|handoff|export-api|close> [options]",
+    "                                                   Stateful browsing session over private daemon or remote endpoint",
+    "  daemon     [--port <n>] [--backend local|firecracker] [options]",
+    "                                                   Run single-host Belljar lease & sidecar ops daemon",
+    "  router     [--port <n>] --nodes <nodeId=url,...> [options]",
+    "                                                   Run stateless-handle multi-node FleetRouter",
+    "  mcp        [--http] [--endpoint <url>] [options]  Serve browser tools over MCP (stdio or loopback HTTP)",
+    "",
+    "Maintainer commands:",
+    "  oracle     [--strict] [--json] [--no-bench] [--golden-mode headless-new|headed] [--out <path>]",
+    "  eval       [--json] [--out <path>]",
+    "  bench      [--iterations <n>] [--baseline <path>] [--out <path>] [--json]",
+    "  bench-live [--cohort direct|isp|residential] [--sites <n>] [--flows] [--no-strip-compare] [--timeout-ms <ms>] [--out <path>] [--json]",
+  ].join("\n");
+}
+
+function extractUpstreamProxyError(tree: string): string | null {
+  const match = tree.match(/upstream_error:\s*[^\n]+/i);
+  return match ? match[0].trim() : null;
+}
+
+function writeJsonOut(outPath: string | undefined, payload: unknown): void {
+  if (!outPath) return;
+  mkdirSync(dirname(outPath), { recursive: true });
+  writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`);
+}
+
+async function runDoctor(jsonOnly: boolean): Promise<number> {
+  const checks: Array<{ name: string; ok: boolean; detail: string; hint?: string }> = [];
+  let chromeInfo: ReturnType<typeof inspectChromeBinary> | null = null;
+
+  try {
+    chromeInfo = inspectChromeBinary();
+    const isFullSha256 = /^sha256:[0-9a-f]{64}$/.test(chromeInfo.digest);
+    checks.push({
+      name: "chrome_binary",
+      ok: isFullSha256 && chromeInfo.major > 0,
+      detail: `${chromeInfo.executablePath} (Chrome ${chromeInfo.version}, ${chromeInfo.digest})`,
+      ...(!isFullSha256 ? { hint: "Binary digest did not match sha256:<64 hex>" } : {}),
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    checks.push({
+      name: "chrome_binary",
+      ok: false,
+      detail: msg,
+      hint: "Install Google Chrome Stable or set BELLJAR_CHROME_PATH=/path/to/google-chrome",
+    });
+  }
+
+  let coldLaunchMs = 0;
+  let leakedPids: number[] = [];
+
+  if (chromeInfo) {
+    const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
+    const t0 = performance.now();
+    try {
+      const session = await browser.open({ ttlMs: 15_000 });
+      coldLaunchMs = Math.max(1, Math.round(performance.now() - t0));
+      checks.push({
+        name: "cold_launch",
+        ok: true,
+        detail: `Ready in ${coldLaunchMs}ms (boot=${session.readiness.bootMode}, digest=${session.readiness.engineDigest})`,
+      });
+
+      let egressBlockedCorrectly = false;
+      let egressDetail = "";
+      try {
+        await session.goto("https://example.com", { timeoutMs: 5_000 });
+        egressDetail = "Deny-all egress unexpectedly allowed navigation to https://example.com";
+      } catch (err) {
+        if (err instanceof EgressRefusedError && err.reason === "origin_not_allowed") {
+          egressBlockedCorrectly = true;
+          egressDetail = `Refused unallowed origin as expected (${err.reason})`;
+        } else {
+          egressDetail = `Unexpected error: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+      checks.push({
+        name: "deny_all_egress",
+        ok: egressBlockedCorrectly,
+        detail: egressDetail,
+        ...(!egressBlockedCorrectly
+          ? { hint: "Verify HostEgressBroker refuses navigation when no allow list is passed" }
+          : {}),
+      });
+
+      const retired = await session.close("completed");
+      await browser.close();
+      await new Promise((r) => setTimeout(r, 80));
+      const candidatePids = [...(retired.reapedPid ? [retired.reapedPid] : []), ...browser.liveTrackedPids];
+      leakedPids = [...new Set(candidatePids)].filter((pid) => isProcessAlive(pid));
+      checks.push({
+        name: "process_reap",
+        ok: leakedPids.length === 0,
+        detail:
+          leakedPids.length === 0
+            ? "0 leaked Chrome processes"
+            : `Leaked Chrome PIDs: ${leakedPids.join(", ")}`,
+        ...(leakedPids.length > 0 ? { hint: "Check OS signal / process group cleanup permissions" } : {}),
+      });
+    } catch (error) {
+      await browser.close().catch(() => {});
+      const msg = error instanceof Error ? error.message : String(error);
+      checks.push({
+        name: "cold_launch",
+        ok: false,
+        detail: msg,
+        hint: "Ensure Google Chrome can launch with --headless=new and stdio pipe fd 3/4 on this host",
+      });
+    }
+  }
+
+  const allPassed = checks.every((c) => c.ok);
+  const payload = {
+    ok: allPassed,
+    platform: process.platform,
+    osRelease: osRelease(),
+    arch: process.arch,
+    chrome: chromeInfo
+      ? {
+          executablePath: chromeInfo.executablePath,
+          version: chromeInfo.version,
+          major: chromeInfo.major,
+          digest: chromeInfo.digest,
+        }
+      : null,
+    coldLaunchMs,
+    leakedPids,
+    checks,
+  };
+
+  if (jsonOnly) {
+    console.log(JSON.stringify(payload, null, 2));
+  } else {
+    console.log(`Belljar Doctor (${payload.platform} ${payload.osRelease} ${payload.arch})`);
+    if (chromeInfo) {
+      console.log(`Chrome: ${chromeInfo.version} (${chromeInfo.executablePath})`);
+      console.log(`Digest: ${chromeInfo.digest}`);
+    }
+    for (const check of checks) {
+      const icon = check.ok ? "PASS" : "FAIL";
+      console.log(`  [${icon}] ${check.name}: ${check.detail}`);
+      if (!check.ok && check.hint) {
+        console.log(`         fix: ${check.hint}`);
+      }
+    }
+  }
+
+  return allPassed ? 0 : 1;
+}
+
+async function runOpenCommand(parsed: ParsedCliArgs, usageText: string): Promise<number> {
+  const jsonOnly = parsed.values.json === true;
+  const allow = getStringList(parsed.values.allow);
+  const timeoutCheck = parsePositiveIntOption(
+    "--timeout-ms",
+    typeof parsed.values["timeout-ms"] === "string" ? parsed.values["timeout-ms"] : undefined,
+  );
+  if (!timeoutCheck.ok) {
+    return emitError(jsonOnly, "bad_request", timeoutCheck.error, 1);
+  }
+  const timeoutMs = timeoutCheck.value ?? 15_000;
+
+  if (parsed.positionals.length > 1) {
+    return emitError(
+      jsonOnly,
+      "bad_request",
+      `Unexpected extra argument(s): ${parsed.positionals.slice(1).join(" ")}\n\n${usageText}`,
+      1,
+    );
+  }
+  const targetUrl = parsed.positionals[0];
+  if (!targetUrl) {
+    return emitError(jsonOnly, "bad_request", `Missing <url>.\n\n${usageText}`, 1);
+  }
+
+  const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
+  try {
+    const session = await browser.open({
+      ...(allow.length > 0 ? { allow } : {}),
+      ttlMs: Math.max(30_000, timeoutMs * 2),
+    });
+    try {
+      const nav = await session.goto(targetUrl, { waitUntil: "load", timeoutMs });
+      const snap = await session.snapshot({ diff: false });
+      const upstreamErr =
+        nav.status === 502 || nav.status === 504 ? extractUpstreamProxyError(snap.tree) : null;
+      const isChromeErrorPage =
+        nav.url.startsWith("chrome-error://") || snap.url.startsWith("chrome-error://");
+      const navOk = nav.receipt.outcome === "ok" && upstreamErr === null && !isChromeErrorPage;
+      const failureReason = !navOk
+        ? (upstreamErr ??
+          nav.receipt.detail ??
+          (isChromeErrorPage
+            ? `Navigation failed: browser error page (${nav.url})`
+            : `Navigation failed (${nav.receipt.outcome}, status=${nav.status ?? "n/a"})`))
+        : undefined;
+
+      if (jsonOnly) {
+        console.log(
+          JSON.stringify(
+            {
+              ok: navOk,
+              url: nav.url,
+              status: nav.status,
+              navMs: nav.navMs,
+              ...(failureReason ? { error: failureReason } : {}),
+              snapshot: snap,
+            },
+            null,
+            2,
+          ),
+        );
+      } else if (navOk) {
+        console.log(snap.tree);
+      } else {
+        console.error(failureReason);
+      }
+      return navOk ? 0 : 1;
+    } finally {
+      await session.close("completed");
+    }
+  } catch (error) {
+    if (error instanceof EgressRefusedError && error.reason === "origin_not_allowed" && allow.length === 0) {
+      const origin = URL.parse(error.url)?.origin ?? error.url;
+      const hint = `${origin} is not allowed (origin_not_allowed); pass --allow ${origin} or --allow "*" for public internet`;
+      return emitError(jsonOnly, "open_failed", hint, 1);
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    return emitError(jsonOnly, "open_failed", msg, 1);
+  } finally {
+    await browser.close();
+  }
+}
+
+export interface RunCliDependencies {
+  runLiveWebDiagnostic?: typeof runLiveWebDiagnostic;
+}
+
+interface RunnableCliCommand extends CliCommandSpec {
+  readonly run: (parsed: ParsedCliArgs, usageText: string, deps: RunCliDependencies) => Promise<number>;
+}
+
+const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
+  doctor: {
+    name: "doctor",
+    usageLine: "doctor [options]",
+    summary: "Verify Chrome binary, cold launch, deny-all egress, and zero leaked processes.",
+    allowPositionals: false,
+    options: {
+      json: { type: "boolean", help: "Emit JSON diagnostics" },
+    },
+    run: (parsed) => runDoctor(parsed.values.json === true),
+  },
+  open: {
+    name: "open",
+    usageLine: "open <url> --allow <origin> [options]",
+    summary: "Open a URL in a single-use browser and print its accessibility snapshot.",
+    allowPositionals: true,
+    options: {
+      allow: {
+        type: "string",
+        multiple: true,
+        valueName: "<origin>",
+        help: "Allowed egress origin (repeatable; use '*' for public internet)",
+      },
+      "timeout-ms": {
+        type: "string",
+        valueName: "<ms>",
+        help: "Navigation timeout in milliseconds (default: 15000)",
+      },
+      json: { type: "boolean", help: "Emit JSON output" },
+    },
+    run: (parsed, usageText) => runOpenCommand(parsed, usageText),
+  },
+  oracle: {
+    name: "oracle",
+    usageLine: "oracle [options]",
+    summary: "Run the Golden Reference Oracle fidelity suite against stock Chrome.",
+    allowPositionals: false,
+    options: {
+      strict: { type: "boolean", help: "Exit non-zero on fidelity diffs or leaked PIDs" },
+      json: { type: "boolean", help: "Emit JSON report" },
+      "no-bench": { type: "boolean", help: "Skip the warm-pool latency microbenchmark" },
+      "golden-mode": {
+        type: "string",
+        valueName: "<headless-new|headed>",
+        help: "Reference Chrome mode (default: headless-new)",
+      },
+      out: { type: "string", valueName: "<path>", help: "Write JSON report to file" },
+    },
+    run: async (parsed) => {
+      const strict = parsed.values.strict === true;
+      const jsonOnly = parsed.values.json === true;
+      const includeBench = parsed.values["no-bench"] !== true;
+      const outPath = getTrimmedString(parsed.values.out);
+      const modeRaw =
+        typeof parsed.values["golden-mode"] === "string" ? parsed.values["golden-mode"].trim() : undefined;
+      if (modeRaw !== undefined && modeRaw !== "headless-new" && modeRaw !== "headed") {
+        console.error(`Invalid --golden-mode: "${modeRaw}" (expected headless-new|headed)`);
+        return 1;
+      }
+      const goldenMode: GoldenMode = modeRaw === "headed" ? "headed" : "headless-new";
+
+      let report = await runOracleSuite({ goldenMode });
+      // Retry golden reference only when Chrome's own speculative preconnect caused TLS 1.3 PSK resumption (0x0029) on the reference capture.
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (!report.captures[0]?.documentRequest?.tlsClientHello?.extensions.includes("0029")) break;
+        report = await runOracleSuite({ goldenMode });
+      }
+      if (includeBench) {
+        report.warmPoolBench = (await runWarmPoolBenchmark(5)) as unknown as Record<string, unknown>;
+      }
+      const postRuntime = await runPostRuntimeOracleCheck(report.captures[0]);
+      report.comparisons.push(postRuntime.comparison);
+      const fullPayload = { ...report, postRuntimeOracle: postRuntime.summary };
+      writeJsonOut(outPath, fullPayload);
+
+      if (jsonOnly) {
+        console.log(JSON.stringify(fullPayload, null, 2));
+      } else {
+        console.log(formatOracleMarkdown(report));
+        console.log(
+          `Post-runtime Oracle (after snapshot() + run()): ${postRuntime.summary.matches}/${postRuntime.summary.totalChecked} matched, ${postRuntime.summary.diffs} diffs (high=${postRuntime.summary.bySeverity.high}, med=${postRuntime.summary.bySeverity.medium}, low=${postRuntime.summary.bySeverity.low})`,
+        );
+        if (outPath) console.log(`Saved oracle report: ${outPath}`);
+      }
+
+      if (
+        strict &&
+        (hasStrictFailures(report) ||
+          !postRuntime.summary.strictPassed ||
+          !postRuntime.summary.batchRunExecuted ||
+          !postRuntime.summary.snapshotExecuted ||
+          postRuntime.leakedPids.length > 0)
+      ) {
+        console.error("STRICT ORACLE FAILURE: fidelity diffs or leaked PIDs detected.");
+        return 1;
+      }
+      return 0;
+    },
+  },
+  eval: {
+    name: "eval",
+    usageLine: "eval [options]",
+    summary: "Run the Tier-1 determinism and browser torture evaluation suite.",
+    allowPositionals: false,
+    options: {
+      json: { type: "boolean", help: "Emit JSON report" },
+      out: { type: "string", valueName: "<path>", help: "Write JSON report to file" },
+    },
+    run: async (parsed) => {
+      const jsonOnly = parsed.values.json === true;
+      const outPath = getTrimmedString(parsed.values.out);
+      const report = await runTier1TortureSuite();
+      writeJsonOut(outPath, report);
+
+      if (jsonOnly) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatTortureMarkdown(report));
+        if (outPath) console.log(`Saved eval report: ${outPath}`);
+      }
+      return report.allPassed ? 0 : 1;
+    },
+  },
+  bench: {
+    name: "bench",
+    usageLine: "bench [options]",
+    summary: "Run the full Belljar latency and reliability benchmark suite.",
+    allowPositionals: false,
+    options: {
+      iterations: { type: "string", valueName: "<n>", help: "Benchmark iterations (default: 5)" },
+      baseline: { type: "string", valueName: "<path>", help: "Compare against baseline benchmark JSON" },
+      out: { type: "string", valueName: "<path>", help: "Write JSON report to file" },
+      json: { type: "boolean", help: "Emit JSON report" },
+    },
+    run: async (parsed) => {
+      const jsonOnly = parsed.values.json === true;
+      const outPath = getTrimmedString(parsed.values.out);
+      const baselinePath = getTrimmedString(parsed.values.baseline);
+      const iterCheck = parsePositiveIntOption(
+        "--iterations",
+        typeof parsed.values.iterations === "string" ? parsed.values.iterations : undefined,
+      );
+      if (!iterCheck.ok) {
+        console.error(iterCheck.error);
+        return 1;
+      }
+      const iterations = iterCheck.value ?? 5;
+
+      const report = await runBenchmark({
+        iterations,
+        ...(baselinePath ? { baselinePath } : {}),
+        ...(outPath ? { outPath } : {}),
+      });
+
+      if (jsonOnly) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatBenchMarkdown(report));
+        if (outPath) console.log(`Saved benchmark report: ${outPath}`);
+      }
+
+      if (
+        !report.tier1Eval.allPassed ||
+        !report.oraclePostRuntime.strictPassed ||
+        !report.oraclePostRuntime.batchRunExecuted ||
+        !report.oraclePostRuntime.snapshotExecuted ||
+        report.leakedPids.length > 0
+      ) {
+        return 1;
+      }
+      return 0;
+    },
+  },
+  "bench-live": {
+    name: "bench-live",
+    usageLine: "bench-live [options]",
+    summary: "Run the live public-web diagnostic panel.",
+    allowPositionals: false,
+    options: {
+      cohort: {
+        type: "string",
+        valueName: "<direct|isp|residential>",
+        help: "Egress cohort (default: direct)",
+      },
+      sites: { type: "string", valueName: "<n>", help: "Limit number of sites tested" },
+      flows: { type: "boolean", help: "Include multi-step flow diagnostics" },
+      "no-strip-compare": { type: "boolean", help: "Skip paired asset-strip comparison" },
+      "timeout-ms": { type: "string", valueName: "<ms>", help: "Per-site navigation timeout in ms" },
+      out: { type: "string", valueName: "<path>", help: "Write JSON report to file" },
+      json: { type: "boolean", help: "Emit JSON report" },
+    },
+    run: async (parsed, _usageText, deps) => {
+      const jsonOnly = parsed.values.json === true;
+      const outPath = getTrimmedString(parsed.values.out);
+      const cohortRaw = typeof parsed.values.cohort === "string" ? parsed.values.cohort.trim() : undefined;
+      if (
+        cohortRaw !== undefined &&
+        cohortRaw !== "direct" &&
+        cohortRaw !== "isp" &&
+        cohortRaw !== "residential"
+      ) {
+        console.error(`Invalid --cohort: "${cohortRaw}" (expected direct|isp|residential)`);
+        return 1;
+      }
+      const cohort = cohortRaw === "isp" || cohortRaw === "residential" ? cohortRaw : "direct";
+      const sitesCheck = parsePositiveIntOption(
+        "--sites",
+        typeof parsed.values.sites === "string" ? parsed.values.sites : undefined,
+      );
+      if (!sitesCheck.ok) {
+        console.error(sitesCheck.error);
+        return 1;
+      }
+      const timeoutCheck = parsePositiveIntOption(
+        "--timeout-ms",
+        typeof parsed.values["timeout-ms"] === "string" ? parsed.values["timeout-ms"] : undefined,
+      );
+      if (!timeoutCheck.ok) {
+        console.error(timeoutCheck.error);
+        return 1;
+      }
+      const compareAssetStrip = parsed.values["no-strip-compare"] !== true;
+      const includeFlows = parsed.values.flows === true;
+
+      const liveRunner = deps.runLiveWebDiagnostic ?? runLiveWebDiagnostic;
+      const report = await liveRunner({
+        cohort,
+        compareAssetStrip,
+        includeFlows,
+        ...(sitesCheck.value !== undefined ? { maxSites: sitesCheck.value } : {}),
+        ...(timeoutCheck.value !== undefined ? { timeoutMs: timeoutCheck.value } : {}),
+        ...(outPath ? { outPath } : {}),
+      });
+
+      if (jsonOnly) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatLiveWebMarkdown(report));
+        if (outPath) console.log(`Saved live-web report: ${outPath}`);
+      }
+
+      return report.leakedPids.length > 0 ? 1 : 0;
+    },
+  },
+};
+
+export async function runCli(argv: readonly string[], deps: RunCliDependencies = {}): Promise<number> {
+  const [command, ...rest] = argv;
+  if (!command || command === "-h" || command === "--help") {
+    console.log(usage());
+    return 0;
+  }
+
+  if (command === "help") {
+    const [target] = rest;
+    if (!target) {
+      console.log(usage());
+      return 0;
+    }
+    return runCli([target, "--help"], deps);
+  }
+
+  if (command === "browse") return runBrowseCommand(rest);
+  if (command === "daemon") return runDaemonMain(rest);
+  if (command === "router") return runRouterMain(rest);
+  if (command === "mcp") return runMcpCommand(rest);
+
+  const spec = LOCAL_COMMANDS[command];
+  if (!spec) {
+    console.error(`Unknown command: ${command}\n\n${usage()}`);
+    return 1;
+  }
+
+  const usageText = formatCommandUsage(spec);
+  const parsed = parseCommandArgs(rest, spec.options, spec.allowPositionals, usageText);
+  if (parsed.kind === "help") {
+    console.log(usageText);
+    return 0;
+  }
+  if (parsed.kind === "error") {
+    console.error(parsed.message);
+    return 1;
+  }
+  return spec.run(parsed, usageText, deps);
+}
+
+if (import.meta.main) {
+  const code = await runCli(process.argv.slice(2));
+  process.exit(code);
+}

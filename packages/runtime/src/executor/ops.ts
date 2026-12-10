@@ -1,0 +1,628 @@
+import type { ActionRefusalReason, ActionStep, BrowserControl } from "@belljar/contracts";
+import { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "@belljar/engine";
+import {
+  buildReadOnlyProbeExpression,
+  ISOLATED_PRISTINE_DOM_HELPERS,
+  type ReadOnlyDomProbe,
+  type RefProbeResult,
+  type RefScope,
+} from "@belljar/engine/internal";
+import type { CdpSessionBridge } from "../cdp-bridge.ts";
+import type { NetworkCapture } from "../network-capture.ts";
+import { disconnectActionObserver, startGlobalPreObserver } from "./settle.ts";
+import {
+  ActionRefusalError,
+  assertHumanDidNotInterfere,
+  type ExecutorContext,
+  normalizeTarget,
+  type PreActionState,
+  prepareActionableTarget,
+} from "./target.ts";
+
+async function dispatchKey(bridge: CdpSessionBridge, rawKey: string): Promise<void> {
+  const desc = resolveKeyDescriptor(rawKey);
+  if (desc.insertTextOnly && desc.text) {
+    await bridge.send("Input.insertText", { text: desc.text });
+    return;
+  }
+  const modifiers = desc.shift ? CDP_MODIFIER_SHIFT : 0;
+  const wrapShift = desc.shift && desc.key !== "Shift";
+  if (wrapShift) {
+    await bridge.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      key: "Shift",
+      code: "ShiftLeft",
+      windowsVirtualKeyCode: 16,
+      modifiers: CDP_MODIFIER_SHIFT,
+    });
+  }
+  let innerErr: unknown;
+  try {
+    await bridge.send("Input.dispatchKeyEvent", {
+      type: desc.text ? "keyDown" : "rawKeyDown",
+      key: desc.key,
+      code: desc.code,
+      windowsVirtualKeyCode: desc.keyCode,
+      modifiers,
+      ...(desc.text ? { text: desc.text, unmodifiedText: desc.unmodifiedText ?? desc.text } : {}),
+    });
+    await bridge.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key: desc.key,
+      code: desc.code,
+      windowsVirtualKeyCode: desc.keyCode,
+      modifiers,
+    });
+  } catch (err) {
+    innerErr = err;
+    throw err;
+  } finally {
+    if (wrapShift) {
+      const release = bridge.send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: "Shift",
+        code: "ShiftLeft",
+        windowsVirtualKeyCode: 16,
+        modifiers: 0,
+      });
+      if (innerErr !== undefined) {
+        await release.catch(() => {});
+      } else {
+        await release;
+      }
+    }
+  }
+}
+
+export async function executeClick(
+  control: BrowserControl,
+  bridge: CdpSessionBridge | null,
+  target: string,
+  timeoutMs: number,
+  expectedSnapshotId: number | undefined,
+  ctx: ExecutorContext,
+  startHumanSeq: number,
+  expectedHumanSeq: number | undefined,
+): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
+  const info = await prepareActionableTarget(control, target, {
+    timeoutMs,
+    requireEnabled: true,
+    requireHitTest: true,
+    ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
+  });
+  if (!info.ok) {
+    throw new ActionRefusalError(info.reason, info.detail);
+  }
+
+  try {
+    assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+  } catch (err) {
+    await disconnectActionObserver(control);
+    throw err;
+  }
+
+  if (bridge && info.width > 0 && info.height > 0) {
+    const x = Math.max(1, Math.round(info.cx));
+    const y = Math.max(1, Math.round(info.cy));
+    await bridge.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons: 0 });
+    await bridge.send("Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x,
+      y,
+      button: "left",
+      buttons: 1,
+      clickCount: 1,
+    });
+    await bridge.send("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x,
+      y,
+      button: "left",
+      buttons: 0,
+      clickCount: 1,
+    });
+    return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
+  }
+
+  const ok = await control.evaluateIsolated<boolean>(`(() => {
+    ${ISOLATED_PRISTINE_DOM_HELPERS}
+    const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
+    if (!res.ok) return false;
+    res.entry.el.click();
+    return true;
+  })()`);
+  if (!ok) {
+    throw new ActionRefusalError("node_detached", `click target disappeared: ${target}`);
+  }
+  return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
+}
+
+export async function executeFill(
+  control: BrowserControl,
+  bridge: CdpSessionBridge | null,
+  target: string,
+  value: string,
+  timeoutMs: number,
+  expectedSnapshotId: number | undefined,
+  ctx: ExecutorContext,
+  startHumanSeq: number,
+  expectedHumanSeq: number | undefined,
+): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
+  const info = await prepareActionableTarget(control, target, {
+    timeoutMs,
+    requireEnabled: true,
+    requireHitTest: true,
+    ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
+  });
+  if (!info.ok) {
+    throw new ActionRefusalError(info.reason, info.detail);
+  }
+
+  try {
+    assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+  } catch (err) {
+    await disconnectActionObserver(control);
+    throw err;
+  }
+
+  if (bridge) {
+    const prepared = await control.evaluateIsolated<{ ok: boolean; isTextControl: boolean }>(`(() => {
+      ${ISOLATED_PRISTINE_DOM_HELPERS}
+      const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
+      if (!res.ok) return { ok: false, isTextControl: false };
+      const el = res.entry.el;
+      el.focus();
+      const tag = __pTag(el);
+      const isTextControl = tag === "INPUT" || tag === "TEXTAREA";
+      if (isTextControl && typeof el.select === "function") {
+        try { el.select(); } catch {}
+      }
+      return { ok: true, isTextControl };
+    })()`);
+    if (!prepared.ok) {
+      throw new ActionRefusalError("node_detached", `fill target disappeared: ${target}`);
+    }
+
+    if (prepared.isTextControl) {
+      if (value.length === 0) {
+        await dispatchKey(bridge, "Backspace");
+      } else {
+        await bridge.send("Input.insertText", { text: value });
+      }
+      const synced = await control.evaluateIsolated<{ ok: boolean; rerenderSurvived: boolean }>(`(() => {
+        ${ISOLATED_PRISTINE_DOM_HELPERS}
+        const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
+        if (!res.ok) return { ok: false, rerenderSurvived: false };
+        const el = res.entry.el;
+        if (globalThis.__belljarActionObs) globalThis.__belljarActionObs.targetEl = el;
+        if (__pVal(el) === ${JSON.stringify(value)}) {
+          el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+          return { ok: true, rerenderSurvived: Boolean(res.rerenderSurvived) };
+        }
+        return { ok: false, rerenderSurvived: Boolean(res.rerenderSurvived) };
+      })()`);
+      if (synced.ok) {
+        return {
+          pre: info.pre,
+          rerenderSurvived: Boolean(info.rerenderSurvived || synced.rerenderSurvived),
+        };
+      }
+    }
+  }
+
+  const fallbackRes = await control.evaluateIsolated<{
+    ok: boolean;
+    rerenderSurvived: boolean;
+    readbackValue?: string;
+    reason?: ActionRefusalReason;
+    detail?: string;
+  }>(`(() => {
+    ${ISOLATED_PRISTINE_DOM_HELPERS}
+    const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
+    if (!res.ok) return { ok: false, rerenderSurvived: false, reason: res.reason, detail: res.detail };
+    const el = res.entry.el;
+    el.focus();
+    const proto = __pTag(el) === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    if (setter) {
+      setter.call(el, ${JSON.stringify(value)});
+    } else {
+      el.value = ${JSON.stringify(value)};
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    let finalEl = el;
+    let survived = Boolean(res.rerenderSurvived);
+    if (!__pConnected(finalEl)) {
+      const postRes = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
+      if (postRes.ok) {
+        finalEl = postRes.entry.el;
+        survived = survived || Boolean(postRes.rerenderSurvived);
+      } else {
+        return { ok: false, rerenderSurvived: survived, reason: postRes.reason, detail: postRes.detail };
+      }
+    }
+    if (globalThis.__belljarActionObs) globalThis.__belljarActionObs.targetEl = finalEl;
+    const readbackValue = __pVal(finalEl);
+    return { ok: true, rerenderSurvived: survived, readbackValue };
+  })()`);
+  if (!fallbackRes.ok) {
+    throw new ActionRefusalError(
+      fallbackRes.reason ?? "node_detached",
+      fallbackRes.detail ?? `fill failed for target: ${target}`,
+    );
+  }
+  return {
+    pre: info.pre,
+    rerenderSurvived: Boolean(info.rerenderSurvived || fallbackRes.rerenderSurvived),
+  };
+}
+
+export async function executeType(
+  control: BrowserControl,
+  bridge: CdpSessionBridge | null,
+  target: string,
+  text: string,
+  delayMs: number,
+  timeoutMs: number,
+  expectedSnapshotId: number | undefined,
+  ctx: ExecutorContext,
+  startHumanSeq: number,
+  expectedHumanSeq: number | undefined,
+): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
+  const info = await prepareActionableTarget(control, target, {
+    timeoutMs,
+    requireEnabled: true,
+    requireHitTest: true,
+    ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
+  });
+  if (!info.ok) {
+    throw new ActionRefusalError(info.reason, info.detail);
+  }
+
+  try {
+    assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+  } catch (err) {
+    await disconnectActionObserver(control);
+    throw err;
+  }
+
+  await control.evaluateIsolated(`(() => {
+    ${ISOLATED_PRISTINE_DOM_HELPERS}
+    const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
+    if (!res.ok) return false;
+    const el = res.entry.el;
+    el.focus();
+    if (typeof el.setSelectionRange === "function" && typeof __pVal(el) === "string") {
+      try { const n = __pVal(el).length; el.setSelectionRange(n, n); } catch {}
+    }
+    return true;
+  })()`);
+
+  if (bridge) {
+    if (delayMs > 0 || text.length <= 32) {
+      for (const ch of text) {
+        assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+        await dispatchKey(bridge, ch);
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    } else {
+      await bridge.send("Input.insertText", { text });
+    }
+    return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
+  }
+
+  await control.evaluateIsolated(`(() => {
+    ${ISOLATED_PRISTINE_DOM_HELPERS}
+    const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
+    if (!res.ok) return false;
+    const el = res.entry.el;
+    el.value = (__pVal(el) || "") + ${JSON.stringify(text)};
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    return true;
+  })()`);
+  return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
+}
+
+export async function executePress(
+  control: BrowserControl,
+  bridge: CdpSessionBridge | null,
+  key: string,
+  target: string | undefined,
+  timeoutMs: number,
+  expectedSnapshotId: number | undefined,
+  ctx: ExecutorContext,
+  startHumanSeq: number,
+  expectedHumanSeq: number | undefined,
+): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
+  let pre: PreActionState;
+  let rerenderSurvived = false;
+  if (target) {
+    const info = await prepareActionableTarget(control, target, {
+      timeoutMs,
+      requireEnabled: true,
+      requireHitTest: false,
+      ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
+    });
+    if (!info.ok) {
+      throw new ActionRefusalError(info.reason, info.detail);
+    }
+    pre = info.pre;
+    rerenderSurvived = info.rerenderSurvived;
+    try {
+      assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+    } catch (err) {
+      await disconnectActionObserver(control);
+      throw err;
+    }
+    await control.evaluateIsolated(`(() => {
+      ${ISOLATED_PRISTINE_DOM_HELPERS}
+      const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
+      if (res.ok) res.entry.el.focus();
+    })()`);
+  } else {
+    pre = await startGlobalPreObserver(control);
+    try {
+      assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+    } catch (err) {
+      await disconnectActionObserver(control);
+      throw err;
+    }
+  }
+
+  if (bridge) {
+    await dispatchKey(bridge, key);
+    return { pre, rerenderSurvived };
+  }
+  await control.evaluateIsolated(`(() => {
+    const el = document.activeElement || document.body;
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(key)}, bubbles: true, composed: true }));
+    el.dispatchEvent(new KeyboardEvent("keyup", { key: ${JSON.stringify(key)}, bubbles: true, composed: true }));
+  })()`);
+  return { pre, rerenderSurvived };
+}
+
+export async function executeSelect(
+  control: BrowserControl,
+  target: string,
+  value: string,
+  timeoutMs: number,
+  expectedSnapshotId: number | undefined,
+  ctx: ExecutorContext,
+  startHumanSeq: number,
+  expectedHumanSeq: number | undefined,
+): Promise<{ selected: string; pre: PreActionState; rerenderSurvived: boolean }> {
+  const info = await prepareActionableTarget(control, target, {
+    timeoutMs,
+    requireEnabled: true,
+    requireHitTest: true,
+    ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
+  });
+  if (!info.ok) {
+    throw new ActionRefusalError(info.reason, info.detail);
+  }
+
+  try {
+    assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+  } catch (err) {
+    await disconnectActionObserver(control);
+    throw err;
+  }
+
+  const res = await control.evaluateIsolated<{ ok: boolean; selected?: string; error?: string }>(`(() => {
+    ${ISOLATED_PRISTINE_DOM_HELPERS}
+    const resolved = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
+    if (!resolved.ok) return { ok: false, error: "target disappeared" };
+    const el = resolved.entry.el;
+    if (__pTag(el) !== "SELECT") return { ok: false, error: "target is not a <select>" };
+    const wanted = ${JSON.stringify(value)};
+    const options = __belljarP.selectOptions ? __belljarP.selectOptions.call(el) : el.options;
+    let matched = null;
+    for (let i = 0; i < options.length; i++) {
+      const opt = options[i];
+      if (opt.value === wanted || (__pText(opt) || "").trim() === wanted) {
+        matched = opt;
+        break;
+      }
+    }
+    if (!matched) return { ok: false, error: "option not found: " + wanted };
+    el.value = matched.value;
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    return { ok: true, selected: matched.value };
+  })()`);
+
+  if (!res.ok) throw new Error(res.error ?? `select failed for ${target}`);
+  return {
+    selected: res.selected ?? value,
+    pre: info.pre,
+    rerenderSurvived: info.rerenderSurvived,
+  };
+}
+
+export async function executeScroll(
+  control: BrowserControl,
+  step: Extract<ActionStep, { op: "scroll" }>,
+  expectedSnapshotId: number | undefined,
+): Promise<{
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  scrollChanged: boolean;
+  rerenderSurvived: boolean;
+  pre: PreActionState;
+}> {
+  const pre = await startGlobalPreObserver(control);
+  const targetSelector = normalizeTarget(step.target);
+  const res = await control.evaluateIsolated<{
+    ok: boolean;
+    reason?: ActionRefusalReason;
+    detail?: string;
+    rerenderSurvived?: boolean;
+    scrollTop: number;
+    scrollHeight: number;
+    clientHeight: number;
+    scrollChanged: boolean;
+  }>(`(() => {
+    ${ISOLATED_PRISTINE_DOM_HELPERS}
+    const target = ${JSON.stringify(targetSelector ?? null)};
+    const expectedSnapshotId = ${JSON.stringify(expectedSnapshotId ?? null)};
+    const y = ${JSON.stringify(step.y ?? null)};
+    const deltaY = ${JSON.stringify(step.deltaY ?? null)};
+    if (target) {
+      const resolved = __belljarResolvePinned(target, expectedSnapshotId);
+      if (!resolved.ok) {
+        return {
+          ok: false,
+          reason: resolved.reason,
+          detail: resolved.detail,
+          scrollTop: 0,
+          scrollHeight: 0,
+          clientHeight: 0,
+          scrollChanged: false,
+        };
+      }
+      const el = resolved.entry.el;
+      const before = Math.round(el.scrollTop);
+      if (y !== null) {
+        el.scrollTop = y;
+        el.dispatchEvent(new Event("scroll", { bubbles: false }));
+      } else if (deltaY !== null) {
+        el.scrollTop += deltaY;
+        el.dispatchEvent(new Event("scroll", { bubbles: false }));
+      } else {
+        el.scrollIntoView({ behavior: "instant", block: "center" });
+      }
+      const after = Math.round(el.scrollTop);
+      return {
+        ok: true,
+        rerenderSurvived: Boolean(resolved.rerenderSurvived),
+        scrollTop: after,
+        scrollHeight: Math.round(el.scrollHeight),
+        clientHeight: Math.round(el.clientHeight),
+        scrollChanged: after !== before || y === 0,
+      };
+    }
+    const doc = document.scrollingElement || document.documentElement;
+    const before = Math.round(doc.scrollTop);
+    if (y !== null) window.scrollTo(0, y);
+    else if (deltaY !== null) window.scrollBy(0, deltaY);
+    const after = Math.round(doc.scrollTop);
+    return {
+      ok: true,
+      rerenderSurvived: false,
+      scrollTop: after,
+      scrollHeight: Math.round(doc.scrollHeight),
+      clientHeight: Math.round(doc.clientHeight),
+      scrollChanged: after !== before,
+    };
+  })()`);
+
+  if (!res.ok) {
+    throw new ActionRefusalError(
+      res.reason ?? "target_not_found",
+      res.detail ?? `scroll target not found: ${step.target}`,
+    );
+  }
+  return {
+    scrollTop: res.scrollTop,
+    scrollHeight: res.scrollHeight,
+    clientHeight: res.clientHeight,
+    scrollChanged: res.scrollChanged,
+    rerenderSurvived: Boolean(res.rerenderSurvived),
+    pre,
+  };
+}
+
+export function runReadOnlyProbe<T>(
+  control: BrowserControl,
+  bridge: CdpSessionBridge | null,
+  probe: ReadOnlyDomProbe,
+): Promise<T> {
+  return bridge
+    ? bridge.runReadOnlyProbe<T>(probe)
+    : control.evaluateIsolated<T>(buildReadOnlyProbeExpression(probe));
+}
+
+/** Ref table a probe resolves against: the same table this control's snapshots wrote. */
+export function refScopeFor(control: BrowserControl, snapshotId: number | undefined): RefScope {
+  if (control.role === "observer" || control.capability === "read") return { refs: "read_only" };
+  return snapshotId === undefined ? { refs: "owner" } : { refs: "owner", snapshotId };
+}
+
+async function runRefProbe<T>(
+  control: BrowserControl,
+  bridge: CdpSessionBridge | null,
+  probe: Extract<ReadOnlyDomProbe, { kind: "selector_exists" | "extract" }>,
+): Promise<T> {
+  const res = await runReadOnlyProbe<RefProbeResult<T>>(control, bridge, probe);
+  if (!res.ok) throw new ActionRefusalError(res.reason, res.detail);
+  return res.value;
+}
+
+export async function executeWaitFor(
+  control: BrowserControl,
+  bridge: CdpSessionBridge | null,
+  capture: NetworkCapture,
+  step: Extract<ActionStep, { op: "waitFor" }>,
+  scope: RefScope,
+): Promise<boolean> {
+  const timeoutMs = step.timeoutMs ?? 8_000;
+  const deadline = Date.now() + timeoutMs;
+
+  if (step.selector) {
+    const probe: ReadOnlyDomProbe = { kind: "selector_exists", selector: step.selector, scope };
+    while (Date.now() <= deadline) {
+      if (await runRefProbe<boolean>(control, bridge, probe)) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    if (!(await runRefProbe<boolean>(control, bridge, probe))) {
+      throw new Error(`waitFor selector timed out after ${timeoutMs}ms: ${step.selector}`);
+    }
+  }
+
+  if (step.text) {
+    const probe: ReadOnlyDomProbe = { kind: "text_includes", text: step.text };
+    while (Date.now() <= deadline) {
+      if (await runReadOnlyProbe<boolean>(control, bridge, probe)) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    if (!(await runReadOnlyProbe<boolean>(control, bridge, probe))) {
+      throw new Error(`waitFor text timed out after ${timeoutMs}ms: ${step.text}`);
+    }
+  }
+
+  if (step.networkIdle) {
+    const remaining = Math.max(50, deadline - Date.now());
+    const settled = await capture.waitForNetworkIdle(step.idleMs ?? 60, remaining);
+    if (!settled) {
+      throw new Error(`waitFor networkIdle timed out after ${timeoutMs}ms`);
+    }
+  }
+
+  return true;
+}
+
+export function executeExtract(
+  control: BrowserControl,
+  bridge: CdpSessionBridge | null,
+  step: Extract<ActionStep, { op: "extract" }>,
+  scope: RefScope,
+): Promise<unknown> {
+  return runRefProbe(control, bridge, {
+    kind: "extract",
+    scope,
+    ...(step.schema ? { schema: step.schema } : {}),
+    ...(step.selector ? { selector: step.selector } : {}),
+    ...(step.all !== undefined ? { all: step.all } : {}),
+  });
+}
+
+export async function executeEval(control: BrowserControl, fn: string): Promise<unknown> {
+  const trimmed = fn.trim();
+  const isFunction = trimmed.startsWith("(") || trimmed.startsWith("async") || trimmed.startsWith("function");
+  const expr = isFunction
+    ? `(() => { const __fn = (${trimmed}); return typeof __fn === "function" ? __fn() : __fn; })()`
+    : trimmed;
+  return control.evaluateIsolated(expr);
+}

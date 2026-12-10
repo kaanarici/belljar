@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+# Multi-stage Bun 1.4.4 + Debian Bookworm container image for Belljar daemon and router.
+# Runs scripts directly on the Bun runtime rather than static `--compile` binaries.
+
+FROM oven/bun:1.4.4-slim AS builder
+WORKDIR /app
+
+COPY package.json bun.lock tsconfig.json tsconfig.build.json ./
+COPY packages ./packages
+COPY scripts ./scripts
+
+RUN bun install --frozen-lockfile && bun run build
+
+FROM debian:bookworm-slim AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG TARGETARCH
+
+# Install Google Chrome Stable (amd64) or Debian Chromium (arm64 fallback) at operator image-build time.
+# Belljar never bundles or redistributes Google Chrome in git. Operators who build this image
+# on amd64 install Google Chrome directly from Google's official APT repository under Google's Chrome
+# Terms of Service (https://www.google.com/chrome/terms/) — do not publish or redistribute built
+# images containing Google Chrome. On arm64, Google does not publish a Linux .deb so this image
+# falls back to Debian's BSD-licensed chromium package (basic browsing works; strict 55-signal
+# Google Chrome oracle parity requires Google Chrome Stable on amd64). See THIRD_PARTY.md.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    fonts-liberation \
+    gnupg \
+    xdg-utils \
+    && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && if [ "${ARCH}" = "amd64" ]; then \
+      install -d -m 0755 /usr/share/keyrings \
+      && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
+        | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
+      && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+        > /etc/apt/sources.list.d/google-chrome.list \
+      && apt-get update \
+      && apt-get install -y --no-install-recommends google-chrome-stable; \
+    elif [ "${ARCH}" = "arm64" ]; then \
+      apt-get install -y --no-install-recommends chromium; \
+    else \
+      echo "Unsupported architecture for bundled browser install: ${ARCH}" >&2; \
+      exit 1; \
+    fi \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy the Bun runtime from the pinned oven/bun:1.4.4-slim stage
+COPY --from=builder /usr/local/bin/bun /usr/local/bin/bun
+
+RUN useradd --system --create-home --home-dir /var/lib/belljar --shell /usr/sbin/nologin belljar \
+    && mkdir -p /etc/belljar /var/lib/belljar \
+    && chown -R belljar:belljar /etc/belljar /var/lib/belljar \
+    && chmod 0700 /etc/belljar /var/lib/belljar
+
+WORKDIR /app
+COPY --from=builder --chown=belljar:belljar /app/package.json /app/bun.lock /app/tsconfig.json ./
+COPY --from=builder --chown=belljar:belljar /app/node_modules ./node_modules
+COPY --from=builder --chown=belljar:belljar /app/packages ./packages
+
+USER belljar
+
+# Authentication & runtime configuration:
+#   - Set BELLJAR_DAEMON_API_KEY (or mount a 0600 key file and set BELLJAR_DAEMON_API_KEY_FILE) so clients
+#     can authenticate with `Authorization: Bearer <key>`. If omitted, the daemon generates a random
+#     per-boot key that is never logged.
+#   - Example (pass --shm-size=1g so Chrome has adequate /dev/shm):
+#       docker run --rm --shm-size=1g -p 8790:8790 \
+#         -e BELLJAR_DAEMON_API_KEY="belljar_sk_replace_me" belljar
+#   - Override BELLJAR_DAEMON_PORT to change both the daemon bind port (read by packages/daemon/src/main.ts)
+#     and the container HEALTHCHECK target.
+#   - To run the fleet router instead, override CMD with `packages/fleet/src/main.ts` and configure
+#     BELLJAR_FLEET_* env vars (and set BELLJAR_DAEMON_PORT=8780 if you want HEALTHCHECK to probe the router).
+#   - Loopback egress stays disabled by default; never pass --allow-loopback-egress
+#     (or BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS=1) on multi-tenant hosts.
+ENV BELLJAR_DAEMON_HOST=0.0.0.0 \
+    BELLJAR_DAEMON_PORT=8790
+
+EXPOSE 8790 8780
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${BELLJAR_DAEMON_PORT}/readyz" || exit 1
+
+# packages/daemon/src/main.ts reads BELLJAR_DAEMON_HOST and BELLJAR_DAEMON_PORT directly from ENV.
+ENTRYPOINT ["/usr/local/bin/bun"]
+CMD ["packages/daemon/src/main.ts"]

@@ -1,0 +1,593 @@
+// SPDX-License-Identifier: Apache-2.0
+import { randomBytes, randomUUID } from "node:crypto";
+import {
+  type BrowserControl,
+  type ControlCapability,
+  type EgressPolicy,
+  type ForkMode,
+  type ForkSessionOptions,
+  type HibernatedSessionHandle,
+  type HibernateSessionOptions,
+  type HostAdmissionSnapshot,
+  type LeaseProvider,
+  type MemoryForkProvider,
+  narrowEgressPolicy,
+  type ReadyResult,
+  type RenderProfile,
+  type ResumeSessionOptions,
+  type SecretHandle,
+  type SecretScopeOptions,
+  SecretVaultError,
+  type SessionSpec,
+  type UpstreamProxyConfig,
+} from "@belljar/contracts";
+import {
+  type ChromeBinaryInfo,
+  isLoopbackIp,
+  LocalLeaseProvider,
+  type LocalLeaseProviderOptions,
+  parseTargetUrl,
+  SecretVault,
+} from "@belljar/engine";
+import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
+import {
+  assertHibernationKey,
+  HibernationHandleError,
+  type HibernationPayload,
+  openHibernationHandle,
+  resolveHibernationTtl,
+  sealHibernationHandle,
+} from "./hibernate.ts";
+import { RemoteBrowserControl, RemoteLeaseProvider } from "./remote-provider.ts";
+import { BrowserSession, type SessionLineage } from "./session.ts";
+import { createLocalSessionOps, createRemoteSessionOps, type SessionOpsFacade } from "./session-ops.ts";
+
+/** Default session lease TTL: 5 minutes (300,000 ms). */
+export const DEFAULT_SESSION_TTL_MS = 5 * 60_000;
+
+export interface OpenSessionProfileOptions {
+  store: EncryptedProfileStore;
+  profileId: string;
+  allowedOrigins?: readonly string[];
+  required?: boolean;
+}
+
+export interface OpenSessionOptions {
+  /** Tenant or caller identifier. Required whenever `profile` is provided. */
+  principalId?: string;
+  capability?: ControlCapability;
+  renderProfile?: RenderProfile;
+  /**
+   * Shorthand allow-list of origins (e.g. `["https://example.com"]`) or `["*"]` to allow
+   * public HTTP/HTTPS internet origins while still blocking private, loopback, link-local,
+   * and cloud metadata (`169.254.169.254`) IPs. Omit both `allow` and `egressPolicy` for deny-all.
+   */
+  allow?: readonly string[];
+  egressPolicy?: EgressPolicy;
+  upstreamProxy?: UpstreamProxyConfig;
+  /** Session lease lifetime in milliseconds. Defaults to 300,000 ms (5 minutes). */
+  ttlMs?: number;
+  deadlineMs?: number;
+  reusePrincipalSlot?: boolean;
+  requestId?: string;
+  enableDownloads?: boolean;
+  profile?: OpenSessionProfileOptions;
+}
+
+export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
+  /** Custom lease provider; may also implement `MemoryForkProvider` for VM-level fork/hibernate. */
+  provider?: LeaseProvider & Partial<MemoryForkProvider>;
+  /** 32-byte key sealing hibernation handles; share it to resume `kind: "state"` handles across processes (`kind: "memory"` handles resume only in the process that made them). Defaults to a random per-browser key. */
+  hibernationKey?: Uint8Array;
+  /** Remote daemon or FleetRouter origin (HTTPS, or literal loopback HTTP). Mutually exclusive with `provider` and local engine knobs. */
+  endpoint?: string;
+  /** API key for remote daemon or FleetRouter authentication. */
+  apiKey?: string;
+  /** Optional fetch implementation override for remote transport (standard Web Fetch API). */
+  fetch?: typeof globalThis.fetch;
+}
+
+function mergeEgressPolicy(allow?: readonly string[], base?: EgressPolicy): EgressPolicy {
+  if (!allow || allow.length === 0) {
+    return base ? { ...base } : {};
+  }
+  const allowedOrigins = new Set<string>(base?.allowedOrigins ?? []);
+  const allowLoopbackOrigins = new Set<string>(base?.allowLoopbackOrigins ?? []);
+  let allowPublicInternet = Boolean(base?.allowPublicInternet);
+
+  for (const rawEntry of allow) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    if (entry === "*") {
+      allowPublicInternet = true;
+      continue;
+    }
+    const parsed = parseTargetUrl(entry);
+    if (parsed && (parsed.hostname === "localhost" || isLoopbackIp(parsed.hostname))) {
+      allowLoopbackOrigins.add(parsed.origin);
+    } else {
+      allowedOrigins.add(parsed ? parsed.origin : entry);
+    }
+  }
+
+  return {
+    ...(base ?? {}),
+    ...(allowPublicInternet ? { allowPublicInternet: true } : {}),
+    ...(allowedOrigins.size > 0 ? { allowedOrigins: [...allowedOrigins] } : {}),
+    ...(allowLoopbackOrigins.size > 0 ? { allowLoopbackOrigins: [...allowLoopbackOrigins] } : {}),
+  };
+}
+
+interface CapturedState {
+  state: HibernationPayload["state"];
+  tabUrls: string[];
+}
+
+interface SessionOrigin {
+  capability: ControlCapability;
+  forkMetadata?: SessionLineage["forkMetadata"];
+}
+
+const isNavigable = (url: string): boolean => /^https?:\/\//i.test(url);
+
+export class BelljarBrowser {
+  readonly provider: LeaseProvider & Partial<MemoryForkProvider>;
+  private readonly localProvider: LocalLeaseProvider | null;
+  private readonly ownsProvider: boolean;
+  private readonly defaultRenderProfile: RenderProfile;
+  private readonly openSessions = new Set<BrowserSession>();
+  private closed = false;
+  #closePromise: Promise<void> | null = null;
+  readonly #hibernationKey: Uint8Array;
+  readonly #secretVault: SecretVault;
+  /** False when nothing on the egress path scans with `#secretVault`, so secrets must be refused. */
+  readonly #secretTripwireWired: boolean;
+
+  constructor(options: CreateBrowserOptions = {}) {
+    this.#hibernationKey = options.hibernationKey
+      ? Uint8Array.from(assertHibernationKey(options.hibernationKey))
+      : new Uint8Array(randomBytes(32));
+    this.#secretVault = options.secretVault ?? new SecretVault();
+    this.#secretTripwireWired =
+      options.endpoint === undefined || options.endpoint.trim().length === 0
+        ? !options.provider || options.secretVault !== undefined
+        : false;
+    this.defaultRenderProfile = options.defaultRenderProfile ?? {
+      mode: "headless-new",
+      viewport: { width: 1280, height: 720 },
+      locale: "en-US",
+    };
+
+    const remoteEndpoint =
+      typeof options.endpoint === "string" && options.endpoint.trim().length > 0
+        ? options.endpoint
+        : undefined;
+    if (remoteEndpoint !== undefined) {
+      if (options.provider) {
+        throw new Error("createBrowser({ endpoint }) cannot be combined with a custom provider");
+      }
+      const forbiddenLocalKnobs: Array<keyof LocalLeaseProviderOptions> = [
+        "executablePath",
+        "warmPoolSize",
+        "maxConcurrent",
+        "defaultSpkiPins",
+        "graphicsMode",
+        "displayMode",
+        "controlTokenTtlMs",
+        "slotStartupTimeoutMs",
+        "admission",
+        "upstreamProxy",
+        "handleSignals",
+        "secretVault",
+        "onExfilAttempt",
+      ];
+      for (const knob of forbiddenLocalKnobs) {
+        if (options[knob] !== undefined) {
+          throw new Error(
+            `createBrowser({ endpoint }) cannot be combined with local engine option "${knob}"`,
+          );
+        }
+      }
+      if (!options.apiKey || options.apiKey.trim().length === 0) {
+        throw new Error("createBrowser({ endpoint }) requires apiKey");
+      }
+      this.provider = new RemoteLeaseProvider({
+        endpoint: remoteEndpoint,
+        apiKey: options.apiKey,
+        ...(options.fetch ? { fetch: options.fetch } : {}),
+      });
+      this.localProvider = null;
+      this.ownsProvider = true;
+    } else if (options.provider) {
+      this.provider = options.provider;
+      this.localProvider = options.provider instanceof LocalLeaseProvider ? options.provider : null;
+      this.ownsProvider = false;
+    } else {
+      const local = new LocalLeaseProvider({
+        ...options,
+        defaultRenderProfile: this.defaultRenderProfile,
+        secretVault: this.#secretVault,
+      });
+      this.provider = local;
+      this.localProvider = local;
+      this.ownsProvider = true;
+    }
+  }
+
+  get engineInfo(): ChromeBinaryInfo | null {
+    return this.localProvider?.engineInfo ?? null;
+  }
+
+  get warmCount(): number {
+    return this.localProvider?.warmCount ?? 0;
+  }
+
+  get liveTrackedPids(): number[] {
+    return this.localProvider?.liveTrackedPids ?? [];
+  }
+
+  getAdmissionSnapshot(): HostAdmissionSnapshot | null {
+    return this.localProvider?.getAdmissionSnapshot() ?? null;
+  }
+
+  /**
+   * Registers an origin-scoped secret handle for `act({ op: "fill", secret })` and outbound exfil checks.
+   * Refused (`SecretVaultError`) when the tripwire cannot run: remote sessions, and custom providers unless
+   * `createBrowser({ secretVault })` was passed the same vault the provider scans with.
+   */
+  registerSecret(name: string, value: string, options: SecretScopeOptions): SecretHandle {
+    if (!this.#secretTripwireWired) {
+      throw new SecretVaultError(
+        "tripwire_unavailable",
+        "secret handles need the exfiltration tripwire: use the built-in local provider, or pass the provider's vault as createBrowser({ secretVault })",
+      );
+    }
+    return this.#secretVault.register(name, value, options);
+  }
+
+  deleteSecret(name: string): boolean {
+    return this.#secretVault.delete(name);
+  }
+
+  listSecrets(): SecretHandle[] {
+    return this.#secretVault.list();
+  }
+
+  async warmup(count?: number, profile: RenderProfile = this.defaultRenderProfile): Promise<void> {
+    if (!this.localProvider) return;
+    await this.localProvider.warmup(profile, count);
+  }
+
+  async open(options: OpenSessionOptions = {}): Promise<BrowserSession> {
+    if (this.closed) {
+      throw new Error("BelljarBrowser instance is closed");
+    }
+
+    if (options.profile && (!options.principalId || options.principalId.trim().length === 0)) {
+      throw new Error(
+        "open({ profile }) requires an explicit principalId so encrypted profiles can be reloaded across sessions",
+      );
+    }
+
+    const spec = this.#spec({
+      ...(options.principalId?.trim() ? { principalId: options.principalId.trim() } : {}),
+      egressPolicy: mergeEgressPolicy(options.allow, options.egressPolicy),
+      ...(options.renderProfile ? { renderProfile: options.renderProfile } : {}),
+      ...(options.upstreamProxy ? { upstreamProxy: options.upstreamProxy } : {}),
+      ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
+      ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+      ...(options.reusePrincipalSlot !== undefined ? { reusePrincipalSlot: options.reusePrincipalSlot } : {}),
+    });
+
+    // Decrypt and authenticate tenant profile BEFORE allocating a browser slot so cross-tenant
+    // / tampered-AAD / expired / revoked profiles fail closed with zero Chrome launch overhead.
+    let loadedProfile: LoadedProfile | null = null;
+    if (options.profile) {
+      loadedProfile = options.profile.store.load({
+        principalId: spec.principalId,
+        profileId: options.profile.profileId,
+        ...(options.profile.allowedOrigins ? { allowedOrigins: options.profile.allowedOrigins } : {}),
+      });
+      if (options.profile.required && !loadedProfile) {
+        throw new Error(
+          `Required encrypted profile "${options.profile.profileId}" not found for principal "${spec.principalId}"`,
+        );
+      }
+    }
+
+    return this.#launch(
+      spec,
+      options.requestId ?? randomUUID(),
+      { capability: options.capability ?? "full" },
+      {
+        ...(options.enableDownloads ? { enableDownloads: true } : {}),
+        ...(loadedProfile ? { loadedProfile } : {}),
+      },
+    );
+  }
+
+  /**
+   * Restores a hibernated session. The handle is authenticated, principal-checked, and expiry-checked
+   * before any browser is launched (`HibernationHandleError` otherwise).
+   */
+  async resume(handle: HibernatedSessionHandle, options: ResumeSessionOptions = {}): Promise<BrowserSession> {
+    if (this.closed) throw new Error("BelljarBrowser instance is closed");
+    const payload = openHibernationHandle(handle, {
+      secretKey: options.secretKey ?? this.#hibernationKey,
+      ...(options.principalId !== undefined ? { principalId: options.principalId } : {}),
+    });
+    const spec = this.#spec({
+      principalId: handle.principalId,
+      egressPolicy: narrowEgressPolicy(payload.egressPolicy, options.egressPolicy),
+      ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
+    });
+    const origin: SessionOrigin = { capability: "full" };
+    if (payload.memorySnapshotRef) {
+      if (!this.provider.resumeMemoryLease) {
+        throw new HibernationHandleError(
+          "invalid_handle",
+          "memory hibernation handle requires a provider with resumeMemoryLease",
+        );
+      }
+      const ready = await this.provider.resumeMemoryLease(payload.memorySnapshotRef, spec, randomUUID());
+      return this.#adopt(ready, spec, origin);
+    }
+    const session = await this.#launch(spec, randomUUID(), origin);
+    return this.#hydrate(session, payload);
+  }
+
+  #spec(fields: {
+    principalId?: string;
+    egressPolicy: EgressPolicy;
+    renderProfile?: RenderProfile;
+    upstreamProxy?: UpstreamProxyConfig;
+    ttlMs?: number;
+    deadlineMs?: number;
+    reusePrincipalSlot?: boolean;
+  }): SessionSpec {
+    return {
+      principalId: fields.principalId ?? `principal-${randomUUID().slice(0, 8)}`,
+      engineDigest: this.localProvider?.engineInfo.digest ?? "external",
+      renderProfile: fields.renderProfile ?? this.defaultRenderProfile,
+      egressPolicy: fields.egressPolicy,
+      ...(fields.upstreamProxy ? { upstreamProxy: fields.upstreamProxy } : {}),
+      deadlineMs: fields.deadlineMs ?? Date.now() + (fields.ttlMs ?? DEFAULT_SESSION_TTL_MS),
+      ...(fields.reusePrincipalSlot !== undefined ? { reusePrincipalSlot: fields.reusePrincipalSlot } : {}),
+    };
+  }
+
+  async #launch(
+    spec: SessionSpec,
+    requestId: string,
+    origin: SessionOrigin,
+    extras: { enableDownloads?: boolean; loadedProfile?: LoadedProfile } = {},
+  ): Promise<BrowserSession> {
+    if (this.closed) throw new Error("BelljarBrowser instance is closed");
+    const acquired = await this.provider.acquire(spec, requestId, spec.deadlineMs);
+    if (!acquired.ok) {
+      throw new Error(`Browser lease refused (${acquired.outcome}): ${acquired.reason}`);
+    }
+    let ready: ReadyResult;
+    try {
+      ready = await this.provider.ready(acquired);
+    } catch (error) {
+      await this.provider.end(acquired.leaseId, acquired.generation, "engine_crash").catch(() => {});
+      throw error;
+    }
+    return this.#adopt(ready, spec, origin, extras);
+  }
+
+  /** Wraps a ready lease in a `BrowserSession`; ends the lease if attaching fails. */
+  async #adopt(
+    { lease, receipt, controlToken }: ReadyResult,
+    spec: SessionSpec,
+    origin: SessionOrigin,
+    extras: { enableDownloads?: boolean; loadedProfile?: LoadedProfile } = {},
+  ): Promise<BrowserSession> {
+    let control: BrowserControl | undefined;
+    let runtime: SessionOpsFacade | undefined;
+    try {
+      control = await this.provider.openControl(lease, origin.capability, { token: controlToken.token });
+      runtime =
+        control instanceof RemoteBrowserControl
+          ? createRemoteSessionOps(control)
+          : createLocalSessionOps(
+              new RuntimeSession(control, { secretVault: this.#secretVault, principalId: spec.principalId }),
+            );
+      if (extras.enableDownloads) {
+        await runtime.enableDownloads();
+      }
+      if (extras.loadedProfile) {
+        await runtime.restoreProfileData(
+          extras.loadedProfile.data,
+          extras.loadedProfile.metadata.allowedOrigins,
+        );
+      }
+
+      const session = new BrowserSession({
+        lease,
+        readiness: receipt,
+        controlToken,
+        control,
+        runtime,
+        provider: this.provider,
+        ...(extras.loadedProfile ? { profileVersion: extras.loadedProfile.metadata.version } : {}),
+        lineage: {
+          ...(origin.forkMetadata ? { forkMetadata: origin.forkMetadata } : {}),
+          egressPolicy: spec.egressPolicy,
+          fork: (parent, count, options) => this.#fork(parent, spec, origin.capability, count, options),
+          hibernate: (parent, options) => this.#hibernate(parent, spec, options),
+        },
+        onClosed: () => {
+          this.openSessions.delete(session);
+        },
+      });
+      this.openSessions.add(session);
+      return session;
+    } catch (error) {
+      if (runtime) {
+        await runtime.close().catch(() => {});
+      } else if (control) {
+        await control.close().catch(() => {});
+      }
+      await this.provider.end(lease.leaseId, lease.generation, "engine_crash").catch(() => {});
+      throw error;
+    }
+  }
+
+  async #fork(
+    parent: BrowserSession,
+    parentSpec: SessionSpec,
+    capability: ControlCapability,
+    count: number,
+    options: ForkSessionOptions,
+  ): Promise<BrowserSession[]> {
+    const spec = this.#spec({
+      principalId: parentSpec.principalId,
+      egressPolicy: narrowEgressPolicy(parentSpec.egressPolicy, options.egressPolicy),
+      renderProfile: parentSpec.renderProfile,
+      ...(parentSpec.upstreamProxy ? { upstreamProxy: parentSpec.upstreamProxy } : {}),
+      ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
+    });
+    const forkedAtMs = Date.now();
+    const originFor = (forkMode: ForkMode): SessionOrigin => ({
+      capability,
+      forkMetadata: { forkMode, parentLeaseId: parent.lease.leaseId, forkedAtMs },
+    });
+
+    if (this.provider.forkMemoryLease) {
+      const readies = await this.provider.forkMemoryLease(parent.lease, count, spec);
+      return this.#allOrNothing(readies.map((ready) => this.#adopt(ready, spec, originFor("memory"))));
+    }
+
+    const captured = await this.#capture(parent);
+    return this.#allOrNothing(
+      Array.from({ length: count }, async () =>
+        this.#hydrate(await this.#launch(spec, randomUUID(), originFor("state")), captured),
+      ),
+    );
+  }
+
+  async #hibernate(
+    session: BrowserSession,
+    spec: SessionSpec,
+    options: HibernateSessionOptions,
+  ): Promise<HibernatedSessionHandle> {
+    const secretKey = assertHibernationKey(options.secretKey ?? this.#hibernationKey);
+    const ttlMs = resolveHibernationTtl(options.ttlMs);
+    let captured: CapturedState;
+    let memorySnapshotRef: string | undefined;
+    if (this.provider.hibernateMemoryLease) {
+      const currentUrl = await session
+        .tabs()
+        .then((tabs) => tabs.find((t) => t.active)?.url ?? "about:blank")
+        .catch(() => "about:blank");
+      let origin = "";
+      try {
+        origin = new URL(currentUrl).origin;
+      } catch {
+        origin = "";
+      }
+      captured = {
+        state: {
+          exportedAtMs: Date.now(),
+          url: currentUrl,
+          origin,
+          cookies: [],
+          localStorage: {},
+          sessionStorage: {},
+        },
+        tabUrls: [],
+      };
+      memorySnapshotRef = await this.provider.hibernateMemoryLease(session.lease, ttlMs);
+    } else {
+      captured = await this.#capture(session);
+    }
+    const handle = sealHibernationHandle({
+      kind: memorySnapshotRef ? "memory" : "state",
+      principalId: spec.principalId,
+      payload: {
+        ...captured,
+        egressPolicy: spec.egressPolicy,
+        ...(memorySnapshotRef ? { memorySnapshotRef } : {}),
+      },
+      secretKey,
+      ttlMs,
+    });
+    await session.close("completed");
+    return handle;
+  }
+
+  async #capture(session: BrowserSession): Promise<CapturedState> {
+    const [state, tabs] = await Promise.all([session.handoff().exportState(), session.tabs()]);
+    return { state, tabUrls: tabs.filter((t) => !t.active && isNavigable(t.url)).map((t) => t.url) };
+  }
+
+  /** Replays captured cookies, storage, and tabs into a fresh session; closes it on failure. */
+  async #hydrate(session: BrowserSession, { state, tabUrls }: CapturedState): Promise<BrowserSession> {
+    try {
+      const handoff = session.handoff();
+      const hasStorage =
+        Object.keys(state.localStorage).length + Object.keys(state.sessionStorage).length > 0;
+      if (state.cookies.length > 0) {
+        await handoff.importState({ ...state, localStorage: {}, sessionStorage: {} });
+      }
+      if (isNavigable(state.url)) {
+        const documentUrl = state.url.split("#", 1)[0] ?? state.url;
+        await session.goto(documentUrl);
+        if (hasStorage) {
+          await handoff.importState({ ...state, cookies: [] });
+          // Reload so page scripts observe the restored storage on first run.
+          await session.goto(documentUrl);
+        }
+        // A fragment-only hop is same-document and never fires `load`.
+        if (documentUrl !== state.url) await session.goto(state.url, { waitUntil: "commit" });
+      }
+      if (tabUrls.length > 0) {
+        const home = (await session.tabs()).find((t) => t.active);
+        for (const url of tabUrls) await session.newTab(url);
+        if (home) await session.switchTab(home.targetId);
+      }
+      return session;
+    } catch (error) {
+      await session.close("engine_crash").catch(() => {});
+      throw error;
+    }
+  }
+
+  /** Resolves every session or closes the ones that opened and rethrows the first failure. */
+  async #allOrNothing(pending: Promise<BrowserSession>[]): Promise<BrowserSession[]> {
+    const settled = await Promise.allSettled(pending);
+    const opened = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+    const failure = settled.find((r) => r.status === "rejected");
+    if (failure) {
+      await Promise.allSettled(opened.map((s) => s.close("client_ended")));
+      throw failure.reason;
+    }
+    return opened;
+  }
+
+  close(): Promise<void> {
+    if (this.#closePromise) return this.#closePromise;
+    this.closed = true;
+    this.#closePromise = this.performClose();
+    return this.#closePromise;
+  }
+
+  private async performClose(): Promise<void> {
+    const sessions = [...this.openSessions];
+    this.openSessions.clear();
+    await Promise.allSettled(sessions.map((s) => s.close("pool_shutdown")));
+    if (this.ownsProvider && this.localProvider) {
+      await this.localProvider.close();
+    }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+}
+
+export function createBrowser(options?: CreateBrowserOptions): BelljarBrowser {
+  return new BelljarBrowser(options);
+}

@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=Belljar Host Daemon
+Documentation=https://github.com/kaanarici/belljar
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=belljar
+Group=belljar
+WorkingDirectory=/opt/belljar
+# ExecStart uses /usr/local/bin/bun by default; deploy/install.sh substitutes the detected bun binary path.
+# Secret file paths in daemon.env match the CLI flags below (BELLJAR_DAEMON_API_KEY_FILE,
+# BELLJAR_DAEMON_CAPACITY_KEY_FILE, BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN_FILE, BELLJAR_DAEMON_ADMIN_TOKEN_FILE).
+# Loopback egress stays disabled by default; never enable --allow-loopback-egress
+# (BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS=1) on multi-tenant hosts.
+EnvironmentFile=-/etc/belljar/daemon.env
+ExecStart=/usr/local/bin/bun packages/daemon/src/main.ts \
+  --host 127.0.0.1 \
+  --port 8790 \
+  --backend local \
+  --journal-db /var/lib/belljar/daemon-journal.sqlite \
+  --api-key-file /etc/belljar/daemon-api.key \
+  --capacity-key-file /etc/belljar/capacity.key \
+  --router-service-token-file /etc/belljar/node-service.key \
+  --admin-token-file /etc/belljar/admin.key
+KillSignal=SIGTERM
+TimeoutStopSec=35
+Restart=on-failure
+RestartSec=2s
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/belljar /tmp
+UMask=0077
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

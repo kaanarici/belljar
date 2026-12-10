@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: Apache-2.0
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { HTTP_V1_ROUTES } from "@belljar/contracts";
+import { isProcessAlive } from "@belljar/engine";
+import { validateRemoteEndpointUrl } from "@belljar/sdk";
+
+export const EXIT_OK = 0;
+export const EXIT_ERROR = 1;
+export const EXIT_STALE_OR_EXPIRED = 2;
+export const EXIT_UNAUTHORIZED_OR_REFUSED = 3;
+export const EXIT_AMBIGUOUS = 4;
+
+export interface LocalDaemonLocator {
+  url: string;
+  pid: number;
+  nodeId: string;
+  bootId: string;
+  startedAtMs: number;
+}
+
+export interface PendingCreateCursor {
+  idempotencyKey: string;
+  createdAt: number;
+  endpoint: string;
+  targetUrl: string;
+  ttlMs?: number;
+  payloadHash?: string;
+  handle?: string;
+  leaseId?: string;
+  generation?: number;
+}
+
+export interface BrowseSessionCursor {
+  sessionName: string;
+  endpoint: string;
+  isLocalDaemon: boolean;
+  handle: string;
+  leaseId: string;
+  generation: number;
+  deadlineMs: number;
+  latestSnapshotId: number;
+  humanInteractionSeq: number;
+  pendingOp?: {
+    key: string;
+    hash: string;
+  };
+  pendingCreate?: PendingCreateCursor;
+  updatedAtMs: number;
+}
+
+export interface ResolvedBrowseEndpoint {
+  endpoint: string;
+  apiKey: string;
+  isLocalDaemon: boolean;
+  daemonPid?: number;
+}
+
+export function resolveRuntimeDir(): string {
+  const override = process.env.BELLJAR_RUNTIME_DIR?.trim();
+  if (override) return override;
+  const xdg = process.env.XDG_RUNTIME_DIR?.trim();
+  if (xdg) return join(xdg, "belljar");
+  return join(homedir(), ".belljar", "run");
+}
+
+function ensurePrivateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // ignore on platforms without posix chmod
+  }
+}
+
+function writeAtomicPrivateFile(filePath: string, content: string): void {
+  ensurePrivateDir(dirname(filePath));
+  const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, filePath);
+}
+
+function sanitizeSessionName(name: string): string {
+  const clean = name.trim().replace(/[^a-zA-Z0-9._-]/g, "_");
+  if (!clean || clean === "." || clean === "..") {
+    throw new Error(`Invalid session name: "${name}"`);
+  }
+  return clean.slice(0, 64);
+}
+
+export async function withFileLock<T>(lockPath: string, timeoutMs: number, fn: () => Promise<T>): Promise<T> {
+  ensurePrivateDir(dirname(lockPath));
+  const deadline = Date.now() + timeoutMs;
+  let fd: number | null = null;
+
+  while (Date.now() < deadline) {
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+      writeFileSync(fd, `${process.pid}\n`, "utf8");
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw error;
+      // Check if existing lock owner PID is dead (stale lock recovery)
+      try {
+        const raw = readFileSync(lockPath, "utf8").trim();
+        const ownerPid = Number.parseInt(raw, 10);
+        if (Number.isInteger(ownerPid) && ownerPid > 0 && !isProcessAlive(ownerPid)) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        // retry
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+  }
+
+  if (fd === null) {
+    throw new Error(`Timed out waiting for lock ${lockPath}`);
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      rmSync(lockPath, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function sessionCursorPaths(
+  runtimeDir: string,
+  sessionName: string,
+): {
+  cursorPath: string;
+  bearerPath: string;
+  lockPath: string;
+} {
+  const safe = sanitizeSessionName(sessionName);
+  const sessionsDir = join(runtimeDir, "sessions");
+  return {
+    cursorPath: join(sessionsDir, `${safe}.json`),
+    bearerPath: join(sessionsDir, `${safe}.bearer`),
+    lockPath: join(sessionsDir, `${safe}.lock`),
+  };
+}
+
+export function readSessionCursor(
+  runtimeDir: string,
+  sessionName: string,
+): { cursor: BrowseSessionCursor; bearer: string } | null {
+  const { cursorPath, bearerPath } = sessionCursorPaths(runtimeDir, sessionName);
+  if (!existsSync(cursorPath) || !existsSync(bearerPath)) {
+    return null;
+  }
+  try {
+    const cursor = JSON.parse(readFileSync(cursorPath, "utf8")) as BrowseSessionCursor;
+    const bearer = readFileSync(bearerPath, "utf8").trim();
+    if (!cursor.handle || !bearer) return null;
+    return { cursor, bearer };
+  } catch {
+    return null;
+  }
+}
+
+export function readPendingCreateCursor(runtimeDir: string, sessionName: string): PendingCreateCursor | null {
+  const { cursorPath } = sessionCursorPaths(runtimeDir, sessionName);
+  if (!existsSync(cursorPath)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(cursorPath, "utf8")) as {
+      pendingCreate?: PendingCreateCursor;
+    };
+    const pending = parsed?.pendingCreate;
+    if (
+      !pending ||
+      typeof pending.idempotencyKey !== "string" ||
+      pending.idempotencyKey.length === 0 ||
+      typeof pending.createdAt !== "number" ||
+      !Number.isFinite(pending.createdAt) ||
+      typeof pending.endpoint !== "string" ||
+      typeof pending.targetUrl !== "string"
+    ) {
+      return null;
+    }
+    return pending;
+  } catch {
+    return null;
+  }
+}
+
+export function writePendingCreateCursor(
+  runtimeDir: string,
+  sessionName: string,
+  pendingCreate: PendingCreateCursor,
+): void {
+  const { cursorPath, bearerPath } = sessionCursorPaths(runtimeDir, sessionName);
+  // Clear any stale bearer left over from an expired session before persisting a new pending create.
+  if (existsSync(bearerPath)) {
+    const live = readSessionCursor(runtimeDir, sessionName);
+    if (!live || live.cursor.deadlineMs <= Date.now()) {
+      try {
+        rmSync(bearerPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+  writeAtomicPrivateFile(cursorPath, `${JSON.stringify({ pendingCreate }, null, 2)}\n`);
+}
+
+export function clearPendingCreateCursor(runtimeDir: string, sessionName: string): void {
+  const { cursorPath, bearerPath } = sessionCursorPaths(runtimeDir, sessionName);
+  if (existsSync(cursorPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(cursorPath, "utf8")) as Partial<BrowseSessionCursor>;
+      const hasLiveSession =
+        typeof parsed.handle === "string" &&
+        parsed.handle.length > 0 &&
+        typeof parsed.deadlineMs === "number" &&
+        parsed.deadlineMs > Date.now() &&
+        existsSync(bearerPath);
+      if (hasLiveSession) {
+        return;
+      }
+    } catch {
+      // corrupt cursor file — safe to remove
+    }
+  }
+  try {
+    rmSync(cursorPath, { force: true });
+  } catch {
+    // ignore
+  }
+  if (existsSync(bearerPath)) {
+    try {
+      rmSync(bearerPath, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function writeSessionCursor(
+  runtimeDir: string,
+  sessionName: string,
+  cursor: BrowseSessionCursor,
+  bearer?: string,
+): void {
+  const { cursorPath, bearerPath } = sessionCursorPaths(runtimeDir, sessionName);
+  if (bearer !== undefined) {
+    writeAtomicPrivateFile(bearerPath, `${bearer}\n`);
+  }
+  writeAtomicPrivateFile(cursorPath, `${JSON.stringify(cursor, null, 2)}\n`);
+}
+
+export function clearSessionCursor(runtimeDir: string, sessionName: string): void {
+  const { cursorPath, bearerPath } = sessionCursorPaths(runtimeDir, sessionName);
+  try {
+    rmSync(cursorPath, { force: true });
+  } catch {
+    // ignore
+  }
+  try {
+    rmSync(bearerPath, { force: true });
+  } catch {
+    // ignore
+  }
+}
+
+async function isDaemonHealthy(url: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${url}${HTTP_V1_ROUTES.health}`, { redirect: "error" });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveOrStartBrowseEndpoint(options: {
+  explicitEndpoint?: string;
+  runtimeDir?: string;
+  idleShutdownMs?: number;
+}): Promise<ResolvedBrowseEndpoint> {
+  const remoteEndpoint =
+    options.explicitEndpoint?.trim() || process.env.BELLJAR_ENDPOINT?.trim() || undefined;
+
+  if (remoteEndpoint) {
+    const parsed = validateRemoteEndpointUrl(remoteEndpoint, true);
+    const apiKey = process.env.BELLJAR_API_KEY?.trim();
+    if (!apiKey) {
+      throw new Error(
+        "Remote --endpoint requires BELLJAR_API_KEY in environment (never pass API keys in argv)",
+      );
+    }
+    return {
+      endpoint: parsed.origin,
+      apiKey,
+      isLocalDaemon: false,
+    };
+  }
+
+  const runtimeDir = options.runtimeDir ?? resolveRuntimeDir();
+  ensurePrivateDir(runtimeDir);
+  const locatorPath = join(runtimeDir, "daemon.json");
+  const keyPath = join(runtimeDir, "daemon.key");
+  const journalPath = join(runtimeDir, "daemon-journal.sqlite");
+  const lockPath = join(runtimeDir, "daemon.lock");
+
+  const envIdle = process.env.BELLJAR_DAEMON_IDLE_MS
+    ? Number.parseInt(process.env.BELLJAR_DAEMON_IDLE_MS, 10)
+    : undefined;
+  const idleShutdownMs =
+    options.idleShutdownMs ?? (envIdle && Number.isFinite(envIdle) && envIdle > 0 ? envIdle : 60_000);
+
+  return withFileLock(lockPath, 10_000, async () => {
+    // Check if an existing private local daemon is alive and healthy
+    if (existsSync(locatorPath) && existsSync(keyPath)) {
+      try {
+        const locator = JSON.parse(readFileSync(locatorPath, "utf8")) as LocalDaemonLocator;
+        const apiKey = readFileSync(keyPath, "utf8").trim();
+        if (locator.url && apiKey && isProcessAlive(locator.pid) && (await isDaemonHealthy(locator.url))) {
+          return {
+            endpoint: locator.url,
+            apiKey,
+            isLocalDaemon: true,
+            daemonPid: locator.pid,
+          };
+        }
+      } catch {
+        // fall through and start fresh
+      }
+    }
+
+    // Generate private bootstrap credential (stored 0600 on disk, never passed on argv!)
+    const apiKey = `belljar_local_${randomBytes(24).toString("base64url")}`;
+    writeAtomicPrivateFile(keyPath, `${apiKey}\n`);
+    try {
+      rmSync(locatorPath, { force: true });
+    } catch {
+      // ignore
+    }
+
+    const cliEntry = resolve(import.meta.dir, "./cli.ts");
+    const child = spawn(
+      process.execPath,
+      [
+        cliEntry,
+        "daemon",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--backend",
+        "local",
+        "--allow-loopback-egress",
+        "--warm-pool",
+        "0",
+        "--idle-shutdown-ms",
+        String(idleShutdownMs),
+        "--api-key-file",
+        keyPath,
+        "--locator-file",
+        locatorPath,
+        "--journal-db",
+        journalPath,
+      ],
+      {
+        detached: true,
+        stdio: "ignore",
+      },
+    );
+    child.unref();
+
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (existsSync(locatorPath)) {
+        try {
+          const locator = JSON.parse(readFileSync(locatorPath, "utf8")) as LocalDaemonLocator;
+          if (locator.url && (await isDaemonHealthy(locator.url))) {
+            return {
+              endpoint: locator.url,
+              apiKey,
+              isLocalDaemon: true,
+              daemonPid: locator.pid,
+            };
+          }
+        } catch {
+          // retry
+        }
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+
+    try {
+      if (child.pid) process.kill(child.pid, "SIGKILL");
+    } catch {
+      // ignore
+    }
+    throw new Error("Timed out starting private local belljar daemon");
+  });
+}

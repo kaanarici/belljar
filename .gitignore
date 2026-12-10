@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+.DS_Store
+*.log
+*.o
+*.out
+.env
+.env.*
+/tmp/
+/init
+/uffd-pager

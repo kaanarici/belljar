@@ -1,0 +1,19 @@
+{
+  "name": "@belljar/runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@belljar/contracts": "workspace:*",
+    "@belljar/engine": "workspace:*"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaanarici/belljar.git",
+    "directory": "packages/runtime"
+  }
+}

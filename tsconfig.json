@@ -1,0 +1,39 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ESNext", "DOM"],
+    "types": ["bun", "node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "paths": {
+      "@belljar/contracts": ["./packages/contracts/src/index.ts"],
+      "@belljar/oracle": ["./packages/oracle/src/index.ts"],
+      "@belljar/engine": ["./packages/engine/src/index.ts"],
+      "@belljar/engine/internal": ["./packages/engine/src/internal.ts"],
+      "@belljar/bridge": ["./packages/bridge/src/index.ts"],
+      "@belljar/sandbox": ["./packages/sandbox/src/index.ts"],
+      "@belljar/runtime": ["./packages/runtime/src/index.ts"],
+      "@belljar/daemon": ["./packages/daemon/src/index.ts"],
+      "@belljar/fleet": ["./packages/fleet/src/index.ts"],
+      "@belljar/sdk": ["./packages/sdk/src/index.ts"],
+      "@belljar/evals": ["./packages/evals/src/index.ts"],
+      "@belljar/cli": ["./packages/cli/src/index.ts"]
+    }
+  },
+  "include": [
+    "packages/*/src/**/*.ts",
+    "packages/*/test/**/*.ts",
+    "tests/**/*.ts",
+    "scripts/*.ts",
+    "examples/**/*.ts",
+    "packages/sandbox/rootfs/emit-manifest.ts"
+  ]
+}

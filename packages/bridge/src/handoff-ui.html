@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Belljar — Human Handoff</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0f17;
+      --panel: #131926;
+      --border: #243047;
+      --text: #e6edf7;
+      --muted: #93a4bd;
+      --accent: #3b82f6;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { font-weight: 600; font-size: 14px; letter-spacing: 0.01em; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: rgba(245, 158, 11, 0.16);
+      color: var(--amber);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+    }
+    .badge[data-status="resumed"] {
+      background: rgba(16, 185, 129, 0.16);
+      color: var(--green);
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+    .badge[data-status="cancelled"], .badge[data-status="expired"] {
+      background: rgba(239, 68, 68, 0.16);
+      color: var(--red);
+      border-color: rgba(239, 68, 68, 0.35);
+    }
+    .chip {
+      font-size: 12px;
+      color: var(--muted);
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border);
+    }
+    .url-bar {
+      flex: 1 1 240px;
+      min-width: 160px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      background: #0d121d;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+    }
+    .save-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .save-toggle[hidden] { display: none; }
+    button {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      color: var(--text);
+      background: #1b2436;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary {
+      background: var(--green);
+      border-color: var(--green);
+      color: #052e1f;
+    }
+    button.danger {
+      background: rgba(239, 68, 68, 0.15);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+    }
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      gap: 12px;
+    }
+    .stage-wrap {
+      position: relative;
+      max-width: 100%;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      background: #000;
+      outline: none;
+    }
+    .stage-wrap:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35);
+    }
+    #viewport {
+      display: block;
+      max-width: 100%;
+      max-height: calc(100vh - 190px);
+      width: auto;
+      height: auto;
+      user-select: none;
+      cursor: crosshair;
+    }
+    .click-dot {
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      margin: -7px 0 0 -7px;
+      border-radius: 50%;
+      border: 2px solid var(--accent);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 260ms ease-out;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      max-width: 960px;
+    }
+    #quick-text {
+      flex: 1 1 220px;
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    #banner {
+      display: none;
+      width: 100%;
+      max-width: 960px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      color: #d1fae5;
+    }
+    #banner.error {
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(239, 68, 68, 0.35);
+      color: #fee2e2;
+    }
+    .meta { font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="brand">Belljar Handoff</span>
+    <span id="status-badge" class="badge" data-status="paused">paused</span>
+    <span class="chip" id="reason-chip"></span>
+    <div id="url-display" class="url-bar" title="Redacted page URL"></div>
+    <span id="ttl-chip" class="chip">--s left</span>
+    <div class="actions">
+      <label id="save-profile-wrap" class="save-toggle" hidden><input id="save-profile" type="checkbox" checked /> Save session profile</label>
+      <button id="resume-btn" type="button" class="primary">Resume</button>
+      <button id="cancel-btn" type="button" class="danger">Cancel</button>
+    </div>
+  </header>
+  <main>
+    <div id="banner" role="status"></div>
+    <div id="stage" class="stage-wrap" role="application" tabindex="-1" aria-label="Interactive remote browser viewport">
+      <img id="viewport" alt="Live remote browser view" />
+      <div id="click-dot" class="click-dot"></div>
+    </div>
+    <div class="toolbar">
+      <input id="quick-text" type="text" placeholder="Type or paste text to send to focused browser field..." autocomplete="off" />
+      <button id="send-text-btn" type="button">Send Text</button>
+      <button id="send-enter-btn" type="button">Enter</button>
+      <button id="send-tab-btn" type="button">Tab</button>
+      <span id="stream-meta" class="meta">Connecting live stream...</span>
+    </div>
+  </main>
+  <script>
+    (() => {
+      const BASE = window.location.pathname.replace(/\/view\/?$/, "").replace(/\/$/, "");
+      const hashParams = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+      const searchParams = new URLSearchParams(window.location.search);
+      const token = (hashParams.get("token") || searchParams.get("token") || "").trim();
+      if ((hashParams.has("token") || searchParams.has("token")) && window.history?.replaceState) {
+        window.history.replaceState(null, "", window.location.pathname);
+      }
+
+      const stage = document.getElementById("stage");
+      const img = document.getElementById("viewport");
+      const clickDot = document.getElementById("click-dot");
+      const statusBadge = document.getElementById("status-badge");
+      const reasonChip = document.getElementById("reason-chip");
+      const urlDisplay = document.getElementById("url-display");
+      const ttlChip = document.getElementById("ttl-chip");
+      const banner = document.getElementById("banner");
+      const streamMeta = document.getElementById("stream-meta");
+      const quickText = document.getElementById("quick-text");
+      const resumeBtn = document.getElementById("resume-btn");
+      const cancelBtn = document.getElementById("cancel-btn");
+      const sendTextBtn = document.getElementById("send-text-btn");
+      const sendEnterBtn = document.getElementById("send-enter-btn");
+      const sendTabBtn = document.getElementById("send-tab-btn");
+      const saveProfileWrap = document.getElementById("save-profile-wrap");
+      const saveProfileBox = document.getElementById("save-profile");
+
+      let expiresAtMs = null;
+      let viewportWidth = 1280;
+      let viewportHeight = 720;
+      let profileSaveAvailable = false;
+      let active = true;
+      let streamAbort = null;
+      let lastWheelMs = 0;
+
+      function authHeaders(extra) {
+        const headers = Object.assign({}, extra || {});
+        if (token) headers.Authorization = `Bearer ${token}`;
+        return headers;
+      }
+
+      function setEnded(status, message, isError) {
+        active = false;
+        statusBadge.textContent = status;
+        statusBadge.dataset.status = status;
+        resumeBtn.disabled = true;
+        cancelBtn.disabled = true;
+        sendTextBtn.disabled = true;
+        sendEnterBtn.disabled = true;
+        sendTabBtn.disabled = true;
+        quickText.disabled = true;
+        banner.style.display = "block";
+        banner.className = isError ? "error" : "";
+        banner.textContent = message;
+        if (streamAbort) {
+          streamAbort.abort();
+          streamAbort = null;
+        }
+      }
+
+      function mapCoords(clientX, clientY) {
+        const rect = img.getBoundingClientRect();
+        if (!rect.width || !rect.height) return { x: 0, y: 0 };
+        const rx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        const ry = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+        return {
+          x: Math.round(rx * viewportWidth),
+          y: Math.round(ry * viewportHeight),
+        };
+      }
+
+      async function sendInput(payload) {
+        if (!active) return;
+        try {
+          const res = await fetch(`${BASE}/input`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify(payload),
+          });
+          if (res.status === 401) {
+            setEnded("expired", "Handoff token expired or revoked.", true);
+          }
+        } catch {}
+      }
+
+      img.addEventListener("click", (ev) => {
+        if (!active) return;
+        stage.focus();
+        const coords = mapCoords(ev.clientX, ev.clientY);
+        const rect = stage.getBoundingClientRect();
+        clickDot.style.left = `${ev.clientX - rect.left}px`;
+        clickDot.style.top = `${ev.clientY - rect.top}px`;
+        clickDot.style.opacity = "1";
+        setTimeout(() => { clickDot.style.opacity = "0"; }, 180);
+        void sendInput({ type: "click", x: coords.x, y: coords.y });
+      });
+
+      img.addEventListener("wheel", (ev) => {
+        if (!active) return;
+        ev.preventDefault();
+        const now = Date.now();
+        if (now - lastWheelMs < 60) return;
+        lastWheelMs = now;
+        const coords = mapCoords(ev.clientX, ev.clientY);
+        void sendInput({
+          type: "scroll",
+          x: coords.x,
+          y: coords.y,
+          deltaX: Math.round(ev.deltaX),
+          deltaY: Math.round(ev.deltaY),
+        });
+      }, { passive: false });
+
+      const SPECIAL_KEYS = new Set([
+        "Enter", "Tab", "Escape", "Backspace", "Delete",
+        "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+        "Home", "End", "PageUp", "PageDown",
+      ]);
+
+      stage.addEventListener("keydown", (ev) => {
+        if (!active) return;
+        if (ev.metaKey || ev.ctrlKey) return;
+        if (SPECIAL_KEYS.has(ev.key)) {
+          ev.preventDefault();
+          void sendInput({ type: "key", key: ev.key });
+        } else if (ev.key.length === 1) {
+          ev.preventDefault();
+          void sendInput({ type: "type", text: ev.key });
+        }
+      });
+
+      sendTextBtn.addEventListener("click", () => {
+        const text = quickText.value;
+        if (!text) return;
+        quickText.value = "";
+        void sendInput({ type: "type", text });
+      });
+      sendEnterBtn.addEventListener("click", () => { void sendInput({ type: "key", key: "Enter" }); });
+      sendTabBtn.addEventListener("click", () => { void sendInput({ type: "key", key: "Tab" }); });
+
+      resumeBtn.addEventListener("click", async () => {
+        if (!active) return;
+        resumeBtn.disabled = true;
+        cancelBtn.disabled = true;
+        const body = profileSaveAvailable && saveProfileBox ? { saveProfile: Boolean(saveProfileBox.checked) } : {};
+        try {
+          const res = await fetch(`${BASE}/resume`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify(body),
+          });
+          if (res.ok) {
+            setEnded("resumed", "Handoff resumed — token revoked. You can close this tab.", false);
+          } else {
+            setEnded("expired", `Could not resume handoff (status ${res.status}).`, true);
+          }
+        } catch {
+          setEnded("expired", "Connection lost while resuming handoff.", true);
+        }
+      });
+
+      cancelBtn.addEventListener("click", async () => {
+        if (!active) return;
+        resumeBtn.disabled = true;
+        cancelBtn.disabled = true;
+        try {
+          const res = await fetch(`${BASE}/cancel`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: "{}",
+          });
+          if (res.ok) {
+            setEnded("cancelled", "Handoff cancelled — token revoked. You can close this tab.", true);
+          } else {
+            setEnded("expired", `Could not cancel handoff (status ${res.status}).`, true);
+          }
+        } catch {
+          setEnded("expired", "Connection lost while cancelling handoff.", true);
+        }
+      });
+
+      function updateTtlCountdown() {
+        if (expiresAtMs === null) return false;
+        const leftSec = Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000));
+        ttlChip.textContent = `${leftSec}s left`;
+        if (leftSec <= 0) {
+          setEnded("expired", "Handoff TTL expired — token revoked.", true);
+          return true;
+        }
+        return false;
+      }
+
+      async function pollStatus() {
+        if (!active) return;
+        if (updateTtlCountdown()) return;
+        try {
+          const res = await fetch(`${BASE}/status`, { headers: authHeaders() });
+          if (res.status === 401) {
+            setEnded("expired", "Handoff token revoked or expired.", true);
+            return;
+          }
+          if (res.ok) {
+            const data = await res.json();
+            if (typeof data.expiresAtMs === "number" && Number.isFinite(data.expiresAtMs) && data.expiresAtMs > 0) {
+              expiresAtMs = data.expiresAtMs;
+            }
+            if (data.viewport && typeof data.viewport.width === "number" && data.viewport.width > 0) {
+              viewportWidth = data.viewport.width;
+            }
+            if (data.viewport && typeof data.viewport.height === "number" && data.viewport.height > 0) {
+              viewportHeight = data.viewport.height;
+            }
+            profileSaveAvailable = Boolean(data.profileSaveAvailable);
+            if (saveProfileWrap) {
+              saveProfileWrap.hidden = !profileSaveAvailable;
+            }
+            if (reasonChip && data.reason) {
+              reasonChip.textContent = data.reason;
+              document.title = `Belljar — Human Handoff (${data.reason})`;
+            }
+            if (data.handoffId) {
+              img.alt = `Live browser view for handoff ${data.handoffId}`;
+            }
+            urlDisplay.textContent = data.redactedUrl || "";
+            if (data.status !== "paused") {
+              setEnded(data.status, `Handoff ${data.status}.`, data.status !== "resumed");
+              return;
+            }
+            updateTtlCountdown();
+          }
+        } catch {}
+      }
+
+      async function connectStream() {
+        if (!active) return;
+        streamAbort = new AbortController();
+        try {
+          const res = await fetch(`${BASE}/stream`, {
+            headers: authHeaders({ Accept: "text/event-stream" }),
+            signal: streamAbort.signal,
+          });
+          if (res.status === 401) {
+            setEnded("expired", "Handoff token revoked or expired.", true);
+            return;
+          }
+          if (!res.ok || !res.body) return;
+          streamMeta.textContent = "Live stream connected";
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = "";
+          while (active) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const blocks = buf.split("\n\n");
+            buf = blocks.pop() || "";
+            for (const block of blocks) {
+              const line = block.split("\n").find((l) => l.startsWith("data: "));
+              if (!line) continue;
+              try {
+                const frame = JSON.parse(line.slice(6));
+                if (frame.width) viewportWidth = frame.width;
+                if (frame.height) viewportHeight = frame.height;
+                if (frame.data) {
+                  img.src = `data:image/jpeg;base64,${frame.data}`;
+                  streamMeta.textContent = `Frame #${frame.index} (${viewportWidth}x${viewportHeight})`;
+                }
+              } catch {}
+            }
+          }
+        } catch {}
+      }
+
+      const timer = setInterval(() => {
+        if (!active) { clearInterval(timer); return; }
+        void pollStatus();
+      }, 1500);
+      void pollStatus();
+      void connectStream();
+    })();
+  </script>
+</body>
+</html>

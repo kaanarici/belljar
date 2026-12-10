@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=Belljar Fleet Router
+Documentation=https://github.com/kaanarici/belljar
+After=network-online.target belljar-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=belljar
+Group=belljar
+WorkingDirectory=/opt/belljar
+# ExecStart uses /usr/local/bin/bun by default; deploy/install.sh substitutes the detected bun binary path.
+# Set BELLJAR_FLEET_NODES (e.g. node-1=https://10.10.0.2:8790 or loopback http://127.0.0.1:8790) in router.env.
+# Secret file paths in router.env match the CLI flags below (BELLJAR_FLEET_ROUTE_SECRET_FILE,
+# BELLJAR_FLEET_API_KEYS_FILE, BELLJAR_FLEET_CAPACITY_KEY_FILE, BELLJAR_FLEET_NODE_SERVICE_TOKEN_FILE,
+# BELLJAR_FLEET_ADMIN_TOKEN_FILE). Set BELLJAR_FLEET_MAX_INTENTS_PER_TENANT (default 10000) in router.env
+# to tune per-tenant create-intent quotas.
+# Note: SQLite intents-v2.sqlite takes an exclusive single-writer lock for single-router v0 fleets.
+#
+# For multi-router HA (Tier 2, PostgreSQL via built-in Bun.sql), set in /etc/belljar/router.env
+# (and remove --intents-db from ExecStart or override with --intent-store postgres):
+#   BELLJAR_FLEET_INTENT_STORE=postgres
+#   BELLJAR_FLEET_DATABASE_URL_FILE=/etc/belljar/database.url   # 0600 file containing postgres://...
+#   BELLJAR_FLEET_ROUTER_ID=router-a                                 # unique replica ID (defaults to host:pid:rand)
+#   BELLJAR_FLEET_RECONCILE_INTERVAL_MS=15000                        # stale-pending reconciler interval (0 to disable)
+#   # BELLJAR_FLEET_ALLOW_FRESH_TABLE_WITH_LEGACY_DATA=0             # fail-closed guard for legacy table cutover
+EnvironmentFile=-/etc/belljar/router.env
+ExecStart=/usr/local/bin/bun packages/fleet/src/main.ts \
+  --host 127.0.0.1 \
+  --port 8780 \
+  --intents-db /var/lib/belljar/intents-v2.sqlite \
+  --route-secret-file /etc/belljar/route-signing.key \
+  --api-keys-file /etc/belljar/fleet-api-keys.txt \
+  --capacity-key-file /etc/belljar/capacity.key \
+  --node-service-token-file /etc/belljar/node-service.key \
+  --admin-token-file /etc/belljar/admin.key
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=2s
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/belljar /tmp
+UMask=0077
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

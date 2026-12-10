@@ -1,0 +1,27 @@
+{
+  "name": "@belljar/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "belljar": "./src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@belljar/contracts": "workspace:*",
+    "@belljar/daemon": "workspace:*",
+    "@belljar/engine": "workspace:*",
+    "@belljar/evals": "workspace:*",
+    "@belljar/fleet": "workspace:*",
+    "@belljar/oracle": "workspace:*",
+    "@belljar/sdk": "workspace:*"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaanarici/belljar.git",
+    "directory": "packages/cli"
+  }
+}

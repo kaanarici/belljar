@@ -1,0 +1,21 @@
+{
+  "name": "@belljar/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@belljar/bridge": "workspace:*",
+    "@belljar/contracts": "workspace:*",
+    "@belljar/engine": "workspace:*",
+    "@belljar/runtime": "workspace:*"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaanarici/belljar.git",
+    "directory": "packages/sdk"
+  }
+}

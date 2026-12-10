@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: Apache-2.0
+import type { CdpGateway } from "@belljar/bridge";
+import {
+  type BrowserControl,
+  type CapacityV1,
+  type ControlCapability,
+  type ControlIssueReply,
+  type HostAdmissionSnapshot,
+  type HostBackend,
+  type LeaseStatus,
+  type NodeLifecycleState,
+  type PendingLease,
+  type ReadinessReceipt,
+  type ReadyLease,
+  type RetirementReason,
+  type RetirementReceipt,
+  sanitizeRetirementReceipt,
+} from "@belljar/contracts";
+import {
+  type LoadedProfile,
+  ProfileAuthError,
+  ProfileVersionConflictError,
+  type RuntimeSession,
+} from "@belljar/runtime";
+import type { DaemonAuthStore } from "./auth.ts";
+import type { DaemonJournal } from "./journal.ts";
+import { DaemonHttpError, type LeaseOpLane } from "./ops.ts";
+
+/** One in-flight teardown. `started` is the provisional receipt for async reaps (=== `confirmed` for sync). */
+export interface Teardown {
+  readonly started: Promise<RetirementReceipt>;
+  readonly confirmed: Promise<RetirementReceipt>;
+}
+
+export type LeaseState =
+  | { kind: "active"; teardown?: Teardown }
+  | { kind: "reaping"; teardown: Teardown; provisional?: RetirementReceipt }
+  | { kind: "reaped"; receipt: RetirementReceipt }
+  | { kind: "reap_failed"; error: string; teardown?: Teardown };
+
+export type ManagedLeaseReapState = LeaseState["kind"];
+
+export function teardownOf(state: LeaseState): Teardown | undefined {
+  return state.kind === "reaped" ? undefined : state.teardown;
+}
+
+export interface DrainResult {
+  ok: boolean;
+  timedOut: boolean;
+  unreapedCount: number;
+}
+
+export interface ManagedLease {
+  readonly leaseId: string;
+  readonly principalId: string;
+  readonly credentialId: string;
+  readonly creatorKeyVersion: number;
+  readonly capabilityCeiling: ControlCapability;
+  readonly acquired: PendingLease;
+  readyLease?: ReadyLease;
+  readiness?: ReadinessReceipt;
+  control?: BrowserControl;
+  runtime?: RuntimeSession;
+  /** Isolated 0700 per-lease directory: CDP/runtime downloads at the top level, uploads in `uploads/`. */
+  downloadDir?: string;
+  /** Decrypted profile restored into the runtime before the lease reports ready. */
+  pendingProfile?: LoadedProfile;
+  ownerBootstrapGrantId?: string;
+  attachedSessionGrantId?: string;
+  attachedCapability?: ControlCapability;
+  readonly issuedByIdempotency: Map<string, { argsHash: string; reply: ControlIssueReply }>;
+  readonly cdpGateways: Map<string, CdpGateway>;
+  readonly cdpGatewayInFlight: Map<string, Promise<CdpGateway>>;
+  /** Per live-view grant frame cap (fps); absent means uncapped. */
+  readonly liveViewFps: Map<string, number>;
+  readonly opLane: LeaseOpLane;
+  readonly waiters: Set<() => void>;
+  readyPromise?: Promise<void>;
+  readySettled: boolean;
+  failureCode?: string;
+  state: LeaseState;
+}
+
+export interface DaemonMetricsSnapshot {
+  readonly nodeState: NodeLifecycleState;
+  readonly activeLeases: number;
+  readonly reapingLeases: number;
+  readonly reapFailedLeases: number;
+  readonly outstandingWork: number;
+  readonly createsAccepted: number;
+  readonly createsReplayed: number;
+  readonly createsRefused: number;
+  readonly createsErrored: number;
+  readonly admissionRefusalsByReason: Readonly<Record<string, number>>;
+  readonly egressBytesTotal: number;
+}
+
+/** A host backend that may expose its admission controller so capacity can report real host sizing. */
+export interface DaemonHostBackend extends HostBackend {
+  admissionSnapshot?(): HostAdmissionSnapshot;
+}
+
+/** Host sizing behind admission: physical RAM/cores and the ceilings left after the reserve. */
+export interface DaemonHostCapacity {
+  memoryMiB: number;
+  physicalCores: number;
+  usableMemoryMiB: number;
+  usableCores: number;
+}
+
+export type DaemonCapacity = CapacityV1 & { host?: DaemonHostCapacity };
+
+export interface LeaseProfileRequest {
+  profileId: string;
+  allowedOrigins?: string[];
+}
+
+export function isConfirmedRetirementReceipt(receipt: RetirementReceipt | undefined): boolean {
+  if (!receipt || typeof receipt !== "object") return false;
+  const rawOk = (receipt as { ok?: unknown }).ok;
+  return rawOk !== false && receipt.reaping !== true;
+}
+
+export function provisionalReceipt(
+  leaseId: string,
+  generation: number,
+  reason: RetirementReason,
+): RetirementReceipt {
+  const nowMs = Date.now();
+  return {
+    ok: true,
+    reaping: true,
+    leaseId,
+    generation,
+    reason,
+    outcome:
+      reason === "deadline_expired"
+        ? "lease_expired"
+        : reason === "egress_violation"
+          ? "egress_refused"
+          : "ok",
+    revokedAtMs: nowMs,
+    reapedAtMs: nowMs,
+    idempotentReplay: false,
+  };
+}
+
+/** Maps a failed grant verification onto the daemon's wire error codes. */
+export function grantHttpError(status: 401 | 403 | 410, reason: string): DaemonHttpError {
+  const code = status === 410 ? "lease_expired" : status === 403 ? "forbidden" : "unauthorized";
+  return new DaemonHttpError(status, code, reason);
+}
+
+export function profileHttpError(error: unknown): DaemonHttpError {
+  if (error instanceof ProfileVersionConflictError) {
+    return new DaemonHttpError(409, "stale_generation", "profile_version_conflict");
+  }
+  if (error instanceof ProfileAuthError) {
+    return new DaemonHttpError(403, "forbidden", `profile_${error.reason}`);
+  }
+  return error instanceof DaemonHttpError
+    ? error
+    : new DaemonHttpError(500, "internal_error", "profile_failed");
+}
+
+export function isLeaseEndedOrEnding(managed: ManagedLease): boolean {
+  return managed.state.kind !== "active" || managed.state.teardown !== undefined;
+}
+
+export function wakeWaiters(managed: ManagedLease): void {
+  for (const fn of [...managed.waiters]) {
+    managed.waiters.delete(fn);
+    fn();
+  }
+}
+
+export async function waitForReadinessOrChange(
+  managed: ManagedLease,
+  waitMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (waitMs <= 0 || managed.readySettled || managed.state.kind !== "active" || signal?.aborted) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      managed.waiters.delete(finish);
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    managed.waiters.add(finish);
+    const timer = setTimeout(finish, waitMs);
+    timer.unref?.();
+    if (signal) {
+      signal.addEventListener("abort", finish, { once: true });
+    }
+  });
+}
+
+export function sumLeaseEgressBytes(control: BrowserControl | undefined): number {
+  if (!control) return 0;
+  let total = 0;
+  for (const val of Object.values(control.bytesByResourceType())) {
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+      total += val;
+    }
+  }
+  return total;
+}
+
+/** Closes every live and in-flight CDP gateway on the lease with one WS close code. */
+export function closeCdpGateways(managed: ManagedLease, code: number, reason: string): void {
+  for (const gw of managed.cdpGateways.values()) {
+    gw.close(code, reason);
+  }
+  managed.cdpGateways.clear();
+  for (const inFlightGw of managed.cdpGatewayInFlight.values()) {
+    void inFlightGw.then((created) => created.close(code, reason)).catch(() => {});
+  }
+}
+
+/** Shared lease table plus the host collaborators every lease module reads through. */
+export class LeaseContext {
+  readonly leases = new Map<string, ManagedLease>();
+  nodeState: NodeLifecycleState = "healthy";
+  draining = false;
+  journalClosed = false;
+  drainPromise: Promise<DrainResult> | null = null;
+  retiredEgressBytes = 0;
+
+  constructor(
+    readonly backend: DaemonHostBackend,
+    readonly auth: DaemonAuthStore,
+    readonly journal: DaemonJournal,
+  ) {}
+
+  /** Why new creates are refused right now, or null while the node is healthy and not draining. */
+  admissionClosedReason(): "host_not_ready" | "host_draining" | null {
+    if (!this.draining && this.nodeState === "healthy") return null;
+    return this.nodeState === "not_ready" ? "host_not_ready" : "host_draining";
+  }
+
+  /** Live generation: backend status first, then the ready lease, then the acquired lease. */
+  generationOf(managed: ManagedLease): number {
+    return (
+      this.backend.status(managed.leaseId)?.generation ??
+      managed.readyLease?.generation ??
+      managed.acquired.generation
+    );
+  }
+
+  /** Marks the lease reaped with a sanitized confirmed receipt and journals the retirement. */
+  retire(managed: ManagedLease, receipt: RetirementReceipt): RetirementReceipt {
+    const confirmed: RetirementReceipt = { ...sanitizeRetirementReceipt(receipt), ok: true, reaping: false };
+    managed.state = { kind: "reaped", receipt: confirmed };
+    if (!this.journalClosed) {
+      this.journal.markRetired(managed.leaseId, confirmed);
+    }
+    return confirmed;
+  }
+
+  buildLeaseStatus(
+    managed: ManagedLease,
+    options: { includeOwner?: boolean; callerKeyId?: string } = {},
+  ): LeaseStatus {
+    const backendStatus = this.backend.status(managed.leaseId);
+    const generation =
+      backendStatus?.generation ?? managed.readyLease?.generation ?? managed.acquired.generation;
+    const state =
+      managed.state.kind === "reaped"
+        ? "reaped"
+        : managed.state.kind === "reaping" || managed.state.kind === "reap_failed"
+          ? "revoked"
+          : managed.readySettled && !managed.failureCode && managed.runtime
+            ? (backendStatus?.state ?? "ready")
+            : managed.failureCode
+              ? (backendStatus?.state ?? "reaped")
+              : backendStatus?.state === "ready" || backendStatus?.state === "leased"
+                ? "rebinding"
+                : (backendStatus?.state ?? managed.acquired.state);
+
+    const status: LeaseStatus = {
+      leaseId: managed.leaseId,
+      generation,
+      state,
+      deadlineMs: managed.acquired.deadlineMs,
+    };
+
+    if (
+      managed.readySettled &&
+      managed.readyLease &&
+      managed.readiness &&
+      managed.runtime &&
+      managed.state.kind === "active"
+    ) {
+      const { controlTokenHash: _drop, ...readyWire } = managed.readyLease;
+      status.ready = {
+        lease: { ...readyWire, state: state === "leased" ? "leased" : "ready" },
+        receipt: managed.readiness,
+      };
+      if (
+        options.includeOwner &&
+        options.callerKeyId === managed.credentialId &&
+        managed.ownerBootstrapGrantId
+      ) {
+        const ownerGrant = this.auth.replayGrant(managed.ownerBootstrapGrantId);
+        if (ownerGrant) {
+          status.owner = ownerGrant;
+        }
+      }
+    }
+
+    if (managed.state.kind === "reaped") {
+      status.retirement = sanitizeRetirementReceipt(managed.state.receipt);
+    }
+    if (managed.failureCode) {
+      status.failureCode = managed.failureCode;
+    } else if (managed.state.kind === "reap_failed") {
+      status.failureCode = "reap_failed";
+    }
+
+    return status;
+  }
+}
