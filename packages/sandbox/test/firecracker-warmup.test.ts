@@ -177,6 +177,7 @@ describe("Firecracker warm lifecycle, page-cache prewarm, auto-refill & pre-atta
       warmChrome: true,
       autoRefill: true,
       warmRefillQuietMs: 0,
+      admission: { hostMemoryMiB: 16_384, hostPhysicalCores: 8 },
       spawnVmm: async (req) => {
         spawnCount += 1;
         await new Promise((r) => setTimeout(r, 25));

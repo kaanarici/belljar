@@ -21,6 +21,7 @@ interface TrackedNodeState {
   inFlightWarmCreates: number;
   acceptedSincePoll: number;
   acceptedWarmSincePoll: number;
+  endedSincePoll: number;
   recentCapacityRefusalUntilMs: number;
   pollTimer?: ReturnType<typeof setTimeout>;
 }
@@ -95,6 +96,7 @@ export class NodePlacementPool {
         inFlightWarmCreates: 0,
         acceptedSincePoll: 0,
         acceptedWarmSincePoll: 0,
+        endedSincePoll: 0,
         recentCapacityRefusalUntilMs: 0,
       });
     }
@@ -164,6 +166,7 @@ export class NodePlacementPool {
       node.observedAtMs = Date.now();
       node.acceptedSincePoll = 0;
       node.acceptedWarmSincePoll = 0;
+      node.endedSincePoll = 0;
       this.recordTransportSuccess(nodeId);
       return cap;
     } catch {
@@ -210,6 +213,20 @@ export class NodePlacementPool {
     if (!node) return;
     node.acceptedSincePoll += 1;
     if (warm) node.acceptedWarmSincePoll += 1;
+  }
+
+  /**
+   * Records a confirmed lease deletion on a node so fast create -> delete -> create loops
+   * within one poll interval do not falsely exhaust local capacity estimates.
+   */
+  recordEndedLease(nodeId: string): void {
+    const node = this.nodes.get(nodeId);
+    if (!node) return;
+    node.endedSincePoll += 1;
+    node.recentCapacityRefusalUntilMs = 0;
+    if (!this.stopped) {
+      void this.pollNode(nodeId);
+    }
   }
 
   /**
@@ -276,19 +293,26 @@ export class NodePlacementPool {
     const coldCandidates: PlacementCandidate[] = [];
 
     for (const { node, cap } of sampled) {
-      const pendingTotal = node.inFlightCreates + node.acceptedSincePoll;
+      const netAccepted = Math.max(0, node.acceptedSincePoll - node.endedSincePoll);
+      const netEnded = Math.max(0, node.endedSincePoll - node.acceptedSincePoll);
+      const pendingTotal = node.inFlightCreates + netAccepted;
       const pendingWarm = Math.min(node.inFlightWarmCreates + node.acceptedWarmSincePoll, cap.warmSlots);
       const pendingCold = Math.max(0, pendingTotal - pendingWarm);
-      const remainingSlots = cap.maxActiveSlots - cap.activeSlots - pendingTotal;
+      const effectiveActiveSlots = Math.max(0, cap.activeSlots - netEnded);
+      const remainingSlots = cap.maxActiveSlots - effectiveActiveSlots - pendingTotal;
       if (remainingSlots < 1) continue;
 
       const effectiveWarmSlots = Math.max(0, cap.warmSlots - pendingWarm);
       const effectiveFreeMem =
-        cap.freeMemoryMiB -
+        cap.freeMemoryMiB +
+        netEnded * cap.coldCost.memoryMiB -
         pendingWarm * cap.warmPromotionCost.memoryMiB -
         pendingCold * cap.coldCost.memoryMiB;
       const effectiveFreeCores =
-        cap.freeCores - pendingWarm * cap.warmPromotionCost.cores - pendingCold * cap.coldCost.cores;
+        cap.freeCores +
+        netEnded * cap.coldCost.cores -
+        pendingWarm * cap.warmPromotionCost.cores -
+        pendingCold * cap.coldCost.cores;
       const refusalPenalty = nowMs < node.recentCapacityRefusalUntilMs ? 0.25 : 0;
 
       const warmFits =

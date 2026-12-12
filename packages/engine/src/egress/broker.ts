@@ -28,6 +28,7 @@ import {
 import { BoundedRing } from "./ring.ts";
 import { SECRET_SCAN_BODY_LIMIT, type SecretVault } from "./secret-tripwire.ts";
 import {
+  evaluateTargetPolicy,
   type ParsedTarget,
   parseConnectAuthority,
   parseTargetUrl,
@@ -626,9 +627,13 @@ export class HostEgressBroker {
     }
 
     if (binding.policy.readOnly && isReadOnlyViolation(ctx.method, req.headers.upgrade)) {
-      this.#recordRefusal(binding, ctx, READ_ONLY_EGRESS_BLOCKED);
-      res.writeHead(403, { "content-type": "text/plain", "x-belljar-egress": READ_ONLY_EGRESS_BLOCKED });
-      res.end(`egress_refused: ${READ_ONLY_EGRESS_BLOCKED}`);
+      const originDecision = evaluateTargetPolicy(target, binding.policy, false);
+      const reason = originDecision.allowed
+        ? READ_ONLY_EGRESS_BLOCKED
+        : (originDecision.reason ?? "origin_not_allowed");
+      this.#recordRefusal(binding, ctx, reason);
+      res.writeHead(403, { "content-type": "text/plain", "x-belljar-egress": reason });
+      res.end(`egress_refused: ${reason}`);
       return;
     }
 

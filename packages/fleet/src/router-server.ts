@@ -347,7 +347,7 @@ export function serveFleetRouter(
         return makeRouterError(400, "bad_request", requestId, { reason: "websocket_upgrade_required" });
       }
 
-      return forwardLeaseRequest({
+      const response = await forwardLeaseRequest({
         req,
         url,
         requestId,
@@ -369,6 +369,10 @@ export function serveFleetRouter(
           }
         },
       });
+      if (req.method === "DELETE" && subPath === "" && response.ok) {
+        router.pool.recordEndedLease(routed.nodeId);
+      }
+      return response;
     },
     websocket: ws.handlers,
   });
