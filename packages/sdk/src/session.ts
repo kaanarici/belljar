@@ -179,30 +179,8 @@ export interface OpenHandoffEndpointOptions {
   onAudit?: (event: HandoffAuditEvent) => void;
 }
 
-export interface HandoffEndpoint {
-  readonly handoffId: string;
-  readonly leaseId: string;
-  readonly generation: number;
-  readonly reason: HandoffReason;
-  readonly port: number;
-  readonly url: string;
+export interface HandoffEndpoint extends HandoffServer {
   readonly viewerUrl?: string;
-  readonly statusUrl: string;
-  readonly streamUrl: string;
-  readonly frameUrl: string;
-  readonly snapshotUrl: string;
-  readonly inputUrl: string;
-  readonly resumeUrl: string;
-  readonly cancelUrl: string;
-  readonly token: string;
-  readonly tokenHash: string;
-  readonly expiresAtMs: number;
-  readonly status: HandoffEndpointStatus;
-  readonly isClosed: boolean;
-  readonly activeViewers: number;
-  readonly humanInteractionSeq: number;
-  waitForResolution(): Promise<HandoffResolution>;
-  close(): Promise<void>;
 }
 
 export interface SearchSnapshotOptions {

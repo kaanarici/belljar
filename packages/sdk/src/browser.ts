@@ -30,8 +30,8 @@ import {
   LocalLeaseProvider,
   type LocalLeaseProviderOptions,
   parseTargetUrl,
-  probeUpstreamProxyGeo,
   resolveMergedPersona,
+  resolveUpstreamProxyWithGeo,
   SecretVault,
 } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
@@ -302,18 +302,7 @@ export class BelljarBrowser {
     let effectiveRenderProfile: RenderProfile | undefined = options.renderProfile;
     if (!isRemote && personaInput !== undefined) {
       const mode = options.renderProfile?.mode ?? this.defaultRenderProfile.mode;
-      let personaProxy = effectiveUpstreamProxy;
-      if (personaProxy?.probeGeo) {
-        const probed = await probeUpstreamProxyGeo(personaProxy);
-        if (probed.geo || probed.timeZone || probed.locale) {
-          personaProxy = {
-            ...personaProxy,
-            ...(probed.geo && !personaProxy.geo ? { geo: probed.geo } : {}),
-            ...(probed.timeZone && !personaProxy.timeZone ? { timeZone: probed.timeZone } : {}),
-            ...(probed.locale && !personaProxy.locale ? { locale: probed.locale } : {}),
-          };
-        }
-      }
+      const personaProxy = await resolveUpstreamProxyWithGeo(effectiveUpstreamProxy);
       const merged = resolveMergedPersona(personaInput, options.renderProfile, {
         mode,
         ...(personaProxy ? { upstreamProxy: personaProxy } : {}),

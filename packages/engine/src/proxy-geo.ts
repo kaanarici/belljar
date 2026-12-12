@@ -340,3 +340,19 @@ export async function probeUpstreamProxyGeo(
   probeInFlight.set(key, task);
   return task;
 }
+
+/** Runs opt-in `probeUpstreamProxyGeo` when `proxy.probeGeo` is enabled and merges any missing geo fields. */
+export async function resolveUpstreamProxyWithGeo(
+  proxy: UpstreamProxyConfig | undefined,
+  options: ProbeUpstreamProxyGeoOptions = {},
+): Promise<UpstreamProxyConfig | undefined> {
+  if (!proxy?.probeGeo) return proxy;
+  const probed = await probeUpstreamProxyGeo(proxy, options);
+  if (!probed.geo && !probed.timeZone && !probed.locale) return proxy;
+  return {
+    ...proxy,
+    ...(probed.geo && !proxy.geo ? { geo: probed.geo } : {}),
+    ...(probed.timeZone && !proxy.timeZone ? { timeZone: probed.timeZone } : {}),
+    ...(probed.locale && !proxy.locale ? { locale: probed.locale } : {}),
+  };
+}

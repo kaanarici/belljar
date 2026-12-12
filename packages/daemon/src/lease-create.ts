@@ -11,7 +11,7 @@ import {
   type SessionSpec,
   type UpstreamProxyConfig,
 } from "@belljar/contracts";
-import { probeUpstreamProxyGeo, resolveMergedPersona } from "@belljar/engine";
+import { resolveMergedPersona, resolveUpstreamProxyWithGeo } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./auth.ts";
 import type { JournalCreateRecord } from "./journal.ts";
@@ -263,19 +263,8 @@ export class LeaseCreator {
           ? this.defaultRenderProfile.mode
           : (cap.renderModes[0] ?? "headless-new");
         const mode = body.renderProfile?.mode ?? defaultMode;
-        let personaProxy = this.defaultUpstreamProxy;
-        if (personaProxy?.probeGeo) {
-          const probed = await probeUpstreamProxyGeo(personaProxy);
-          this.hostClosedCheck();
-          if (probed.geo || probed.timeZone || probed.locale) {
-            personaProxy = {
-              ...personaProxy,
-              ...(probed.geo && !personaProxy.geo ? { geo: probed.geo } : {}),
-              ...(probed.timeZone && !personaProxy.timeZone ? { timeZone: probed.timeZone } : {}),
-              ...(probed.locale && !personaProxy.locale ? { locale: probed.locale } : {}),
-            };
-          }
-        }
+        const personaProxy = await resolveUpstreamProxyWithGeo(this.defaultUpstreamProxy);
+        this.hostClosedCheck();
         const merged = resolveMergedPersona(personaInput, body.renderProfile, {
           mode,
           hostPlatform: isLinuxMicrovm ? "linux" : process.platform,

@@ -94,6 +94,98 @@ async function dispatchKey(bridge: CdpSessionBridge, rawKey: string): Promise<vo
   }
 }
 
+async function guardInterference(
+  control: BrowserControl,
+  ctx: ExecutorContext,
+  startHumanSeq: number,
+  expectedHumanSeq: number | undefined,
+): Promise<() => void> {
+  const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+  try {
+    checkInterference();
+  } catch (err) {
+    await disconnectActionObserver(control);
+    throw err;
+  }
+  return checkInterference;
+}
+
+async function prepareGuardedTarget(
+  control: BrowserControl,
+  target: string,
+  options: {
+    timeoutMs: number;
+    requireEnabled: boolean;
+    requireHitTest: boolean;
+    expectedSnapshotId: number | undefined;
+  },
+  ctx: ExecutorContext,
+  startHumanSeq: number,
+  expectedHumanSeq: number | undefined,
+) {
+  const info = await prepareActionableTarget(control, target, {
+    timeoutMs: options.timeoutMs,
+    requireEnabled: options.requireEnabled,
+    requireHitTest: options.requireHitTest,
+    ...(options.expectedSnapshotId !== undefined ? { expectedSnapshotId: options.expectedSnapshotId } : {}),
+  });
+  if (!info.ok) throw new ActionRefusalError(info.reason, info.detail);
+  const checkInterference = await guardInterference(control, ctx, startHumanSeq, expectedHumanSeq);
+  return { info, checkInterference };
+}
+
+async function typeHumanizedChars(
+  bridge: CdpSessionBridge,
+  text: string,
+  humanize: ResolvedHumanizeConfig,
+  checkInterference: () => void,
+  minDelayMs = 0,
+): Promise<void> {
+  const chars = [...text];
+  for (let idx = 0; idx < chars.length; idx++) {
+    const ch = chars[idx];
+    if (ch === undefined) continue;
+    checkInterference();
+    const timing = await humanizedDispatchKey(bridge, ch, humanize, idx > 0 ? chars[idx - 1] : undefined);
+    if (idx + 1 < chars.length) {
+      await sleepHumanFlight(minDelayMs > 0 ? Math.max(minDelayMs, timing.flightMs) : timing.flightMs);
+    }
+  }
+}
+
+async function dispatchClickAt(
+  bridge: CdpSessionBridge,
+  rawX: number,
+  rawY: number,
+  opts: { minCoord?: number; withForce?: boolean; pointerType?: "mouse" } = {},
+): Promise<void> {
+  const min = opts.minCoord ?? 0;
+  const x = Math.max(min, Math.round(rawX));
+  const y = Math.max(min, Math.round(rawY));
+  const pointer = opts.pointerType ? { pointerType: opts.pointerType } : {};
+  await bridge.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons: 0, ...pointer });
+  await bridge.send("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    x,
+    y,
+    button: "left",
+    buttons: 1,
+    clickCount: 1,
+    ...(opts.withForce ? { force: 0.5 } : {}),
+    ...pointer,
+  });
+  await bridge.send("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    x,
+    y,
+    button: "left",
+    buttons: 0,
+    clickCount: 1,
+    ...(opts.withForce ? { force: 0 } : {}),
+    ...pointer,
+  });
+}
+
 export async function executeClick(
   control: BrowserControl,
   bridge: CdpSessionBridge | null,
@@ -105,23 +197,14 @@ export async function executeClick(
   expectedHumanSeq: number | undefined,
   humanize: ResolvedHumanizeConfig | null = null,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
-  const info = await prepareActionableTarget(control, target, {
-    timeoutMs,
-    requireEnabled: true,
-    requireHitTest: true,
-    ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
-  });
-  if (!info.ok) {
-    throw new ActionRefusalError(info.reason, info.detail);
-  }
-
-  const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
-  try {
-    checkInterference();
-  } catch (err) {
-    await disconnectActionObserver(control);
-    throw err;
-  }
+  const { info, checkInterference } = await prepareGuardedTarget(
+    control,
+    target,
+    { timeoutMs, requireEnabled: true, requireHitTest: true, expectedSnapshotId },
+    ctx,
+    startHumanSeq,
+    expectedHumanSeq,
+  );
 
   if (bridge && info.width > 0 && info.height > 0) {
     if (humanize?.pointer) {
@@ -132,37 +215,9 @@ export async function executeClick(
         humanize,
         checkInterference,
       );
-      return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
+    } else {
+      await dispatchClickAt(bridge, info.cx, info.cy, { minCoord: 1, withForce: true, pointerType: "mouse" });
     }
-    const x = Math.max(1, Math.round(info.cx));
-    const y = Math.max(1, Math.round(info.cy));
-    await bridge.send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x,
-      y,
-      buttons: 0,
-      pointerType: "mouse",
-    });
-    await bridge.send("Input.dispatchMouseEvent", {
-      type: "mousePressed",
-      x,
-      y,
-      button: "left",
-      buttons: 1,
-      clickCount: 1,
-      force: 0.5,
-      pointerType: "mouse",
-    });
-    await bridge.send("Input.dispatchMouseEvent", {
-      type: "mouseReleased",
-      x,
-      y,
-      button: "left",
-      buttons: 0,
-      clickCount: 1,
-      force: 0,
-      pointerType: "mouse",
-    });
     return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
   }
 
@@ -173,9 +228,7 @@ export async function executeClick(
     res.entry.el.click();
     return true;
   })()`);
-  if (!ok) {
-    throw new ActionRefusalError("node_detached", `click target disappeared: ${target}`);
-  }
+  if (!ok) throw new ActionRefusalError("node_detached", `click target disappeared: ${target}`);
   return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
 }
 
@@ -191,23 +244,14 @@ export async function executeFill(
   expectedHumanSeq: number | undefined,
   humanize: ResolvedHumanizeConfig | null = null,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
-  const info = await prepareActionableTarget(control, target, {
-    timeoutMs,
-    requireEnabled: true,
-    requireHitTest: true,
-    ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
-  });
-  if (!info.ok) {
-    throw new ActionRefusalError(info.reason, info.detail);
-  }
-
-  const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
-  try {
-    checkInterference();
-  } catch (err) {
-    await disconnectActionObserver(control);
-    throw err;
-  }
+  const { info, checkInterference } = await prepareGuardedTarget(
+    control,
+    target,
+    { timeoutMs, requireEnabled: true, requireHitTest: true, expectedSnapshotId },
+    ctx,
+    startHumanSeq,
+    expectedHumanSeq,
+  );
 
   if (bridge) {
     if (humanize?.pointer && info.width > 0 && info.height > 0) {
@@ -248,19 +292,7 @@ export async function executeFill(
           const clearTiming = await humanizedDispatchKey(bridge, "Backspace", humanize);
           if (value.length > 0) await sleepHumanFlight(clearTiming.flightMs);
         }
-        const chars = [...value];
-        for (let idx = 0; idx < chars.length; idx++) {
-          const ch = chars[idx];
-          if (ch === undefined) continue;
-          checkInterference();
-          const timing = await humanizedDispatchKey(
-            bridge,
-            ch,
-            humanize,
-            idx > 0 ? chars[idx - 1] : undefined,
-          );
-          if (idx + 1 < chars.length) await sleepHumanFlight(timing.flightMs);
-        }
+        await typeHumanizedChars(bridge, value, humanize, checkInterference);
       } else if (value.length === 0) {
         await dispatchKey(bridge, "Backspace");
       } else {
@@ -348,23 +380,14 @@ export async function executeType(
   expectedHumanSeq: number | undefined,
   humanize: ResolvedHumanizeConfig | null = null,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
-  const info = await prepareActionableTarget(control, target, {
-    timeoutMs,
-    requireEnabled: true,
-    requireHitTest: true,
-    ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
-  });
-  if (!info.ok) {
-    throw new ActionRefusalError(info.reason, info.detail);
-  }
-
-  const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
-  try {
-    checkInterference();
-  } catch (err) {
-    await disconnectActionObserver(control);
-    throw err;
-  }
+  const { info, checkInterference } = await prepareGuardedTarget(
+    control,
+    target,
+    { timeoutMs, requireEnabled: true, requireHitTest: true, expectedSnapshotId },
+    ctx,
+    startHumanSeq,
+    expectedHumanSeq,
+  );
 
   if (bridge && humanize?.pointer && info.width > 0 && info.height > 0) {
     await humanizedClick(
@@ -390,22 +413,10 @@ export async function executeType(
 
   if (bridge) {
     if (humanize?.keyboard) {
-      const chars = [...text];
-      for (let idx = 0; idx < chars.length; idx++) {
-        const ch = chars[idx];
-        if (ch === undefined) continue;
-        checkInterference();
-        const timing = await humanizedDispatchKey(bridge, ch, humanize, idx > 0 ? chars[idx - 1] : undefined);
-        if (idx + 1 < chars.length) {
-          const waitMs = delayMs > 0 ? Math.max(delayMs, timing.flightMs) : timing.flightMs;
-          await sleepHumanFlight(waitMs);
-        }
-      }
-      return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
-    }
-    if (delayMs > 0 || text.length <= 32) {
+      await typeHumanizedChars(bridge, text, humanize, checkInterference, delayMs);
+    } else if (delayMs > 0 || text.length <= 32) {
       for (const ch of text) {
-        assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
+        checkInterference();
         await dispatchKey(bridge, ch);
         if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
@@ -442,23 +453,15 @@ export async function executePress(
   let pre: PreActionState;
   let rerenderSurvived = false;
   if (target) {
-    const info = await prepareActionableTarget(control, target, {
-      timeoutMs,
-      requireEnabled: true,
-      requireHitTest: false,
-      ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
-    });
-    if (!info.ok) {
-      throw new ActionRefusalError(info.reason, info.detail);
-    }
-    pre = info.pre;
-    rerenderSurvived = info.rerenderSurvived;
-    try {
-      assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
-    } catch (err) {
-      await disconnectActionObserver(control);
-      throw err;
-    }
+    const { info } = await prepareGuardedTarget(
+      control,
+      target,
+      { timeoutMs, requireEnabled: true, requireHitTest: false, expectedSnapshotId },
+      ctx,
+      startHumanSeq,
+      expectedHumanSeq,
+    );
+    ({ pre, rerenderSurvived } = info);
     await control.evaluateIsolated(`(() => {
       ${ISOLATED_PRISTINE_DOM_HELPERS}
       const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
@@ -466,12 +469,7 @@ export async function executePress(
     })()`);
   } else {
     pre = await startGlobalPreObserver(control);
-    try {
-      assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
-    } catch (err) {
-      await disconnectActionObserver(control);
-      throw err;
-    }
+    await guardInterference(control, ctx, startHumanSeq, expectedHumanSeq);
   }
 
   if (bridge) {
@@ -500,22 +498,14 @@ export async function executeSelect(
   startHumanSeq: number,
   expectedHumanSeq: number | undefined,
 ): Promise<{ selected: string; pre: PreActionState; rerenderSurvived: boolean }> {
-  const info = await prepareActionableTarget(control, target, {
-    timeoutMs,
-    requireEnabled: true,
-    requireHitTest: true,
-    ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
-  });
-  if (!info.ok) {
-    throw new ActionRefusalError(info.reason, info.detail);
-  }
-
-  try {
-    assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
-  } catch (err) {
-    await disconnectActionObserver(control);
-    throw err;
-  }
+  const { info } = await prepareGuardedTarget(
+    control,
+    target,
+    { timeoutMs, requireEnabled: true, requireHitTest: true, expectedSnapshotId },
+    ctx,
+    startHumanSeq,
+    expectedHumanSeq,
+  );
 
   const res = await control.evaluateIsolated<{ ok: boolean; selected?: string; error?: string }>(`(() => {
     ${ISOLATED_PRISTINE_DOM_HELPERS}
@@ -569,50 +559,49 @@ export async function executeScroll(
   const targetSelector = normalizeTarget(step.target);
 
   if (bridge && humanize?.scroll && (step.deltaY !== undefined || step.y !== undefined)) {
-    const probe = await control.evaluateIsolated<{
-      ok: boolean;
-      reason?: ActionRefusalReason;
-      detail?: string;
-      rerenderSurvived?: boolean;
-      scrollTop: number;
-      scrollHeight: number;
-      clientHeight: number;
-      cx?: number;
-      cy?: number;
-      width?: number;
-      height?: number;
-    }>(`(() => {
-      ${ISOLATED_PRISTINE_DOM_HELPERS}
-      const target = ${JSON.stringify(targetSelector ?? null)};
-      const expectedSnapshotId = ${JSON.stringify(expectedSnapshotId ?? null)};
-      if (target) {
-        const resolved = __belljarResolvePinned(target, expectedSnapshotId);
-        if (!resolved.ok) {
-          return { ok: false, reason: resolved.reason, detail: resolved.detail, scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
+    const readScroll = (includeRect: boolean) =>
+      control.evaluateIsolated<{
+        ok: boolean;
+        reason?: ActionRefusalReason;
+        detail?: string;
+        rerenderSurvived?: boolean;
+        scrollTop: number;
+        scrollHeight: number;
+        clientHeight: number;
+        cx?: number;
+        cy?: number;
+        width?: number;
+        height?: number;
+      }>(`(() => {
+        ${ISOLATED_PRISTINE_DOM_HELPERS}
+        const target = ${JSON.stringify(targetSelector ?? null)};
+        const expectedSnapshotId = ${JSON.stringify(expectedSnapshotId ?? null)};
+        if (target) {
+          const resolved = __belljarResolvePinned(target, expectedSnapshotId);
+          if (!resolved.ok) {
+            return { ok: false, reason: resolved.reason, detail: resolved.detail, scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
+          }
+          const el = resolved.entry.el;
+          const rect = ${includeRect ? "__belljarViewportRect(resolved.entry)" : "null"};
+          return {
+            ok: true,
+            rerenderSurvived: Boolean(resolved.rerenderSurvived),
+            scrollTop: Math.round(el.scrollTop),
+            scrollHeight: Math.round(el.scrollHeight),
+            clientHeight: Math.round(el.clientHeight),
+            ...(rect ? { cx: rect.cx, cy: rect.cy, width: rect.width, height: rect.height } : {}),
+          };
         }
-        const el = resolved.entry.el;
-        const rect = __belljarViewportRect(resolved.entry);
+        const doc = document.scrollingElement || document.documentElement;
         return {
           ok: true,
-          rerenderSurvived: Boolean(resolved.rerenderSurvived),
-          scrollTop: Math.round(el.scrollTop),
-          scrollHeight: Math.round(el.scrollHeight),
-          clientHeight: Math.round(el.clientHeight),
-          cx: rect.cx,
-          cy: rect.cy,
-          width: rect.width,
-          height: rect.height,
+          rerenderSurvived: false,
+          scrollTop: Math.round(doc.scrollTop),
+          scrollHeight: Math.round(doc.scrollHeight),
+          clientHeight: Math.round(doc.clientHeight),
         };
-      }
-      const doc = document.scrollingElement || document.documentElement;
-      return {
-        ok: true,
-        rerenderSurvived: false,
-        scrollTop: Math.round(doc.scrollTop),
-        scrollHeight: Math.round(doc.scrollHeight),
-        clientHeight: Math.round(doc.clientHeight),
-      };
-    })()`);
+      })()`);
+    const probe = await readScroll(true);
     if (!probe.ok) {
       throw new ActionRefusalError(
         probe.reason ?? "target_not_found",
@@ -628,42 +617,13 @@ export async function executeScroll(
           ? { cx: probe.cx, cy: probe.cy, width: probe.width, height: probe.height }
           : undefined;
       await humanizedWheelScroll(bridge, pointerFor(ctx), desiredDeltaY, humanize, box, checkInterference);
-      const readScrollPos = () =>
-        control.evaluateIsolated<{
-          ok: boolean;
-          scrollTop: number;
-          scrollHeight: number;
-          clientHeight: number;
-        }>(`(() => {
-          ${ISOLATED_PRISTINE_DOM_HELPERS}
-          const target = ${JSON.stringify(targetSelector ?? null)};
-          const expectedSnapshotId = ${JSON.stringify(expectedSnapshotId ?? null)};
-          if (target) {
-            const resolved = __belljarResolvePinned(target, expectedSnapshotId);
-            if (!resolved.ok) return { ok: false, scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
-            const el = resolved.entry.el;
-            return {
-              ok: true,
-              scrollTop: Math.round(el.scrollTop),
-              scrollHeight: Math.round(el.scrollHeight),
-              clientHeight: Math.round(el.clientHeight),
-            };
-          }
-          const doc = document.scrollingElement || document.documentElement;
-          return {
-            ok: true,
-            scrollTop: Math.round(doc.scrollTop),
-            scrollHeight: Math.round(doc.scrollHeight),
-            clientHeight: Math.round(doc.clientHeight),
-          };
-        })()`);
       let lastRead:
         | { ok: boolean; scrollTop: number; scrollHeight: number; clientHeight: number }
         | undefined;
       let prevScrollTop = probe.scrollTop;
       for (let attempt = 0; attempt < 4; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 35));
-        const next = await readScrollPos();
+        const next = await readScroll(false);
         if (!next.ok) break;
         lastRead = next;
         if (next.scrollTop !== probe.scrollTop && next.scrollTop === prevScrollTop) break;
@@ -787,6 +747,18 @@ async function runRefProbe<T>(
   return res.value;
 }
 
+async function pollUntil(
+  check: () => Promise<boolean>,
+  deadline: number,
+  timeoutMessage: string,
+): Promise<void> {
+  while (Date.now() <= deadline) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  if (!(await check())) throw new Error(timeoutMessage);
+}
+
 export async function executeWaitFor(
   control: BrowserControl,
   bridge: CdpSessionBridge | null,
@@ -799,34 +771,24 @@ export async function executeWaitFor(
 
   if (step.selector) {
     const probe: ReadOnlyDomProbe = { kind: "selector_exists", selector: step.selector, scope };
-    while (Date.now() <= deadline) {
-      if (await runRefProbe<boolean>(control, bridge, probe)) break;
-      await new Promise((resolve) => setTimeout(resolve, 15));
-    }
-    if (!(await runRefProbe<boolean>(control, bridge, probe))) {
-      throw new Error(`waitFor selector timed out after ${timeoutMs}ms: ${step.selector}`);
-    }
+    await pollUntil(
+      () => runRefProbe<boolean>(control, bridge, probe),
+      deadline,
+      `waitFor selector timed out after ${timeoutMs}ms: ${step.selector}`,
+    );
   }
-
   if (step.text) {
     const probe: ReadOnlyDomProbe = { kind: "text_includes", text: step.text };
-    while (Date.now() <= deadline) {
-      if (await runReadOnlyProbe<boolean>(control, bridge, probe)) break;
-      await new Promise((resolve) => setTimeout(resolve, 15));
-    }
-    if (!(await runReadOnlyProbe<boolean>(control, bridge, probe))) {
-      throw new Error(`waitFor text timed out after ${timeoutMs}ms: ${step.text}`);
-    }
+    await pollUntil(
+      () => runReadOnlyProbe<boolean>(control, bridge, probe),
+      deadline,
+      `waitFor text timed out after ${timeoutMs}ms: ${step.text}`,
+    );
   }
-
   if (step.networkIdle) {
-    const remaining = Math.max(50, deadline - Date.now());
-    const settled = await capture.waitForNetworkIdle(step.idleMs ?? 60, remaining);
-    if (!settled) {
-      throw new Error(`waitFor networkIdle timed out after ${timeoutMs}ms`);
-    }
+    const settled = await capture.waitForNetworkIdle(step.idleMs ?? 60, Math.max(50, deadline - Date.now()));
+    if (!settled) throw new Error(`waitFor networkIdle timed out after ${timeoutMs}ms`);
   }
-
   return true;
 }
 
@@ -854,28 +816,6 @@ export async function executeEval(control: BrowserControl, fn: string): Promise<
   return control.evaluateIsolated(expr);
 }
 
-async function dispatchClickAt(bridge: CdpSessionBridge, rawX: number, rawY: number): Promise<void> {
-  const x = Math.max(0, Math.round(rawX));
-  const y = Math.max(0, Math.round(rawY));
-  await bridge.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons: 0 });
-  await bridge.send("Input.dispatchMouseEvent", {
-    type: "mousePressed",
-    x,
-    y,
-    button: "left",
-    buttons: 1,
-    clickCount: 1,
-  });
-  await bridge.send("Input.dispatchMouseEvent", {
-    type: "mouseReleased",
-    x,
-    y,
-    button: "left",
-    buttons: 0,
-    clickCount: 1,
-  });
-}
-
 function assertPoint(point: { x: number; y: number }): void {
   if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.y < 0) {
     throw new ActionRefusalError(
@@ -898,13 +838,7 @@ export async function executePointClick(
   assertPoint(point);
   if (!bridge) throw new ActionRefusalError("unsupported_op", "point targets need a CDP-backed control");
   const pre = await startGlobalPreObserver(control);
-  const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
-  try {
-    checkInterference();
-  } catch (err) {
-    await disconnectActionObserver(control);
-    throw err;
-  }
+  const checkInterference = await guardInterference(control, ctx, startHumanSeq, expectedHumanSeq);
   if (humanize?.pointer) {
     await humanizedClick(bridge, pointerFor(ctx), { cx: point.x, cy: point.y }, humanize, checkInterference);
   } else {
@@ -931,30 +865,23 @@ export async function executeHover(
   let width: number | undefined;
   let height: number | undefined;
   let rerenderSurvived = false;
+  let checkInterference: () => void;
   if (typeof target === "string") {
-    const info = await prepareActionableTarget(control, target, {
-      timeoutMs,
-      requireEnabled: false,
-      requireHitTest: true,
-      ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
-    });
-    if (!info.ok) throw new ActionRefusalError(info.reason, info.detail);
-    ({ pre, rerenderSurvived } = info);
-    x = info.cx;
-    y = info.cy;
-    width = info.width;
-    height = info.height;
+    const guarded = await prepareGuardedTarget(
+      control,
+      target,
+      { timeoutMs, requireEnabled: false, requireHitTest: true, expectedSnapshotId },
+      ctx,
+      startHumanSeq,
+      expectedHumanSeq,
+    );
+    ({ pre, rerenderSurvived, cx: x, cy: y, width, height } = guarded.info);
+    checkInterference = guarded.checkInterference;
   } else {
     assertPoint(target);
     pre = await startGlobalPreObserver(control);
+    checkInterference = await guardInterference(control, ctx, startHumanSeq, expectedHumanSeq);
     ({ x, y } = target);
-  }
-  const checkInterference = () => assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
-  try {
-    checkInterference();
-  } catch (err) {
-    await disconnectActionObserver(control);
-    throw err;
   }
   if (bridge) {
     if (humanize?.pointer) {
@@ -1107,12 +1034,7 @@ export async function executeUpload(
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const pre = await startGlobalPreObserver(control);
-  try {
-    assertHumanDidNotInterfere(ctx, startHumanSeq, expectedHumanSeq);
-  } catch (err) {
-    await disconnectActionObserver(control);
-    throw err;
-  }
+  await guardInterference(control, ctx, startHumanSeq, expectedHumanSeq);
   if (!mainControl.setFileInputFiles) {
     throw new ActionRefusalError("unsupported_op", "upload needs a CDP-backed control");
   }

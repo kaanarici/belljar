@@ -493,31 +493,26 @@ const EGRESS_KEYS = new Set([
   "readOnly",
 ]);
 
+const fail = (reason: string): DecodeResult<never> => ({ ok: false, reason });
+const isIntIn = (v: unknown, min: number, max: number): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
+const isNumIn = (v: unknown, min: number, max: number): v is number =>
+  typeof v === "number" && Number.isFinite(v) && v >= min && v <= max;
+const isNonEmptyStr = (v: unknown, max: number): v is string =>
+  typeof v === "string" && v.length > 0 && v.length <= max;
+const isPrintableAscii = (value: unknown, maxLen: number): value is string =>
+  typeof value === "string" && value.length <= maxLen && /^[\x20-\x7e]*$/.test(value);
+
 function isStringArray(v: unknown, maxLen = 256): v is string[] {
-  return (
-    Array.isArray(v) &&
-    v.length <= maxLen &&
-    v.every((item) => typeof item === "string" && item.length > 0 && item.length <= 2048)
-  );
+  return Array.isArray(v) && v.length <= maxLen && v.every((item) => isNonEmptyStr(item, 2048));
 }
 
 function decodeViewport(raw: unknown): DecodeResult<ViewportSpec> {
-  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_viewport" };
+  if (!isPlainObject(raw)) return fail("invalid_viewport");
   const vpUnknown = checkAllowedKeys(raw, VIEWPORT_KEYS);
-  if (vpUnknown) return { ok: false, reason: `viewport.${vpUnknown}` };
+  if (vpUnknown) return fail(`viewport.${vpUnknown}`);
   const { width, height, deviceScaleFactor } = raw;
-  if (
-    typeof width !== "number" ||
-    !Number.isInteger(width) ||
-    width < 100 ||
-    width > 7680 ||
-    typeof height !== "number" ||
-    !Number.isInteger(height) ||
-    height < 100 ||
-    height > 4320
-  ) {
-    return { ok: false, reason: "invalid_viewport_dimensions" };
-  }
+  if (!isIntIn(width, 100, 7680) || !isIntIn(height, 100, 4320)) return fail("invalid_viewport_dimensions");
   if (
     deviceScaleFactor !== undefined &&
     (typeof deviceScaleFactor !== "number" ||
@@ -525,144 +520,79 @@ function decodeViewport(raw: unknown): DecodeResult<ViewportSpec> {
       deviceScaleFactor <= 0 ||
       deviceScaleFactor > 4)
   ) {
-    return { ok: false, reason: "invalid_deviceScaleFactor" };
+    return fail("invalid_deviceScaleFactor");
   }
   return {
     ok: true,
-    value: {
-      width,
-      height,
-      ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
-    },
+    value: { width, height, ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}) },
   };
 }
 
 function decodeScreen(raw: unknown): DecodeResult<ScreenSpec> {
-  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_screen" };
+  if (!isPlainObject(raw)) return fail("invalid_screen");
   const scrUnknown = checkAllowedKeys(raw, SCREEN_KEYS);
-  if (scrUnknown) return { ok: false, reason: `screen.${scrUnknown}` };
-  const { width, height, workAreaLeft, workAreaTop, workAreaRight, workAreaBottom, colorDepth } = raw;
-  if (
-    typeof width !== "number" ||
-    !Number.isInteger(width) ||
-    width < 100 ||
-    width > 7680 ||
-    typeof height !== "number" ||
-    !Number.isInteger(height) ||
-    height < 100 ||
-    height > 4320
-  ) {
-    return { ok: false, reason: "invalid_screen_dimensions" };
-  }
+  if (scrUnknown) return fail(`screen.${scrUnknown}`);
+  const { width, height, colorDepth } = raw;
+  if (!isIntIn(width, 100, 7680) || !isIntIn(height, 100, 4320)) return fail("invalid_screen_dimensions");
   const screenSpec: ScreenSpec = { width, height };
-  for (const [key, inset] of [
-    ["workAreaLeft", workAreaLeft],
-    ["workAreaTop", workAreaTop],
-    ["workAreaRight", workAreaRight],
-    ["workAreaBottom", workAreaBottom],
-  ] as const) {
+  for (const key of ["workAreaLeft", "workAreaTop", "workAreaRight", "workAreaBottom"] as const) {
+    const inset = raw[key];
     if (inset !== undefined) {
-      if (typeof inset !== "number" || !Number.isInteger(inset) || inset < 0 || inset > 1000) {
-        return { ok: false, reason: `invalid_${key}` };
-      }
+      if (!isIntIn(inset, 0, 1000)) return fail(`invalid_${key}`);
       screenSpec[key] = inset;
     }
   }
   if (colorDepth !== undefined) {
-    if (
-      typeof colorDepth !== "number" ||
-      !Number.isInteger(colorDepth) ||
-      colorDepth < 8 ||
-      colorDepth > 48
-    ) {
-      return { ok: false, reason: "invalid_colorDepth" };
-    }
+    if (!isIntIn(colorDepth, 8, 48)) return fail("invalid_colorDepth");
     screenSpec.colorDepth = colorDepth;
   }
   return { ok: true, value: screenSpec };
 }
 
 function decodeWindowPosition(raw: unknown): DecodeResult<WindowPositionSpec> {
-  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_windowPosition" };
+  if (!isPlainObject(raw)) return fail("invalid_windowPosition");
   const wpUnknown = checkAllowedKeys(raw, WINDOW_POSITION_KEYS);
-  if (wpUnknown) return { ok: false, reason: `windowPosition.${wpUnknown}` };
-  const { x, y } = raw;
-  if (
-    typeof x !== "number" ||
-    !Number.isInteger(x) ||
-    x < 0 ||
-    x > 7680 ||
-    typeof y !== "number" ||
-    !Number.isInteger(y) ||
-    y < 0 ||
-    y > 4320
-  ) {
-    return { ok: false, reason: "invalid_windowPosition" };
-  }
-  return { ok: true, value: { x, y } };
+  if (wpUnknown) return fail(`windowPosition.${wpUnknown}`);
+  if (!isIntIn(raw.x, 0, 7680) || !isIntIn(raw.y, 0, 4320)) return fail("invalid_windowPosition");
+  return { ok: true, value: { x: raw.x, y: raw.y } };
 }
 
-export function decodeHumanizeInput(raw: unknown): DecodeResult<boolean | HumanizeOptions> {
-  if (typeof raw === "boolean") return { ok: true, value: raw };
-  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_humanize" };
-  const unknown = checkAllowedKeys(raw, HUMANIZE_KEYS);
-  if (unknown) return { ok: false, reason: `humanize.${unknown}` };
-  const out: HumanizeOptions = {};
-  if (raw.speed !== undefined) {
-    if (typeof raw.speed !== "number" || !Number.isFinite(raw.speed) || raw.speed < 0.25 || raw.speed > 4) {
-      return { ok: false, reason: "invalid_humanize_speed" };
-    }
-    out.speed = raw.speed;
-  }
-  if (raw.seed !== undefined) {
-    if (typeof raw.seed !== "number" || !Number.isFinite(raw.seed)) {
-      return { ok: false, reason: "invalid_humanize_seed" };
-    }
-    out.seed = raw.seed;
-  }
-  for (const flag of ["pointer", "keyboard", "scroll"] as const) {
-    if (raw[flag] !== undefined) {
-      if (typeof raw[flag] !== "boolean") return { ok: false, reason: `invalid_humanize_${flag}` };
-      out[flag] = raw[flag];
+type SharedDisplayFields = Pick<
+  PersonaOptions,
+  | "viewport"
+  | "screen"
+  | "windowPosition"
+  | "locale"
+  | "acceptLanguage"
+  | "timeZone"
+  | "hardwareConcurrency"
+  | "colorScheme"
+>;
+
+function applyLocaleFields(raw: Record<string, unknown>, out: SharedDisplayFields): DecodeResult<null> {
+  for (const field of ["locale", "acceptLanguage", "timeZone"] as const) {
+    const val = raw[field];
+    if (val !== undefined) {
+      if (!isNonEmptyStr(val, 128)) return fail(`invalid_${field}`);
+      out[field] = val;
     }
   }
-  return { ok: true, value: out };
+  return { ok: true, value: null };
 }
 
-export function decodePersonaInput(raw: unknown): DecodeResult<PersonaPresetName | PersonaOptions> {
-  if (typeof raw === "string") {
-    if (!VALID_PERSONA_PRESETS.has(raw)) return { ok: false, reason: "invalid_persona_preset" };
-    return { ok: true, value: raw as PersonaPresetName };
-  }
-  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_persona" };
-  const unknown = checkAllowedKeys(raw, PERSONA_OPTIONS_KEYS);
-  if (unknown) return { ok: false, reason: `persona.${unknown}` };
-  const out: PersonaOptions = {};
-  if (raw.preset !== undefined) {
-    if (typeof raw.preset !== "string" || !VALID_PERSONA_PRESETS.has(raw.preset)) {
-      return { ok: false, reason: "invalid_persona_preset" };
-    }
-    out.preset = raw.preset as PersonaPresetName;
-  }
-  if (raw.geo !== undefined) {
-    if (typeof raw.geo !== "string" || raw.geo.trim().length === 0 || raw.geo.length > 32) {
-      return { ok: false, reason: "invalid_persona_geo" };
-    }
-    out.geo = raw.geo.trim();
-  }
-  if (raw.seed !== undefined) {
-    if (
-      (typeof raw.seed !== "string" || raw.seed.length === 0 || raw.seed.length > 128) &&
-      (typeof raw.seed !== "number" || !Number.isFinite(raw.seed))
-    ) {
-      return { ok: false, reason: "invalid_persona_seed" };
-    }
-    out.seed = raw.seed;
-  }
+function applySharedDisplayFields(
+  raw: Record<string, unknown>,
+  out: SharedDisplayFields,
+  options: { localeFirst?: boolean; includeColorScheme?: boolean } = {},
+): DecodeResult<null> {
   if (raw.viewport !== undefined) {
     const vp = decodeViewport(raw.viewport);
     if (!vp.ok) return vp;
     out.viewport = vp.value;
+  }
+  if (options.localeFirst) {
+    const loc = applyLocaleFields(raw, out);
+    if (!loc.ok) return loc;
   }
   if (raw.screen !== undefined) {
     const scr = decodeScreen(raw.screen);
@@ -674,36 +604,84 @@ export function decodePersonaInput(raw: unknown): DecodeResult<PersonaPresetName
     if (!wp.ok) return wp;
     out.windowPosition = wp.value;
   }
-  for (const field of ["locale", "acceptLanguage", "timeZone"] as const) {
-    const val = raw[field];
-    if (val !== undefined) {
-      if (typeof val !== "string" || val.length === 0 || val.length > 128) {
-        return { ok: false, reason: `invalid_${field}` };
-      }
-      out[field] = val;
-    }
+  if (!options.localeFirst) {
+    const loc = applyLocaleFields(raw, out);
+    if (!loc.ok) return loc;
   }
   if (raw.hardwareConcurrency !== undefined) {
-    const hc = raw.hardwareConcurrency;
-    if (typeof hc !== "number" || !Number.isInteger(hc) || hc < 1 || hc > 128) {
-      return { ok: false, reason: "invalid_hardwareConcurrency" };
-    }
-    out.hardwareConcurrency = hc;
+    if (!isIntIn(raw.hardwareConcurrency, 1, 128)) return fail("invalid_hardwareConcurrency");
+    out.hardwareConcurrency = raw.hardwareConcurrency;
   }
-  if (raw.colorScheme !== undefined) {
+  if (options.includeColorScheme !== false && raw.colorScheme !== undefined) {
     if (typeof raw.colorScheme !== "string" || !VALID_COLOR_SCHEMES.has(raw.colorScheme)) {
-      return { ok: false, reason: "invalid_colorScheme" };
+      return fail("invalid_colorScheme");
     }
     out.colorScheme = raw.colorScheme as "light" | "dark";
   }
+  return { ok: true, value: null };
+}
+
+export function decodeHumanizeInput(raw: unknown): DecodeResult<boolean | HumanizeOptions> {
+  if (typeof raw === "boolean") return { ok: true, value: raw };
+  if (!isPlainObject(raw)) return fail("invalid_humanize");
+  const unknown = checkAllowedKeys(raw, HUMANIZE_KEYS);
+  if (unknown) return fail(`humanize.${unknown}`);
+  const out: HumanizeOptions = {};
+  if (raw.speed !== undefined) {
+    if (!isNumIn(raw.speed, 0.25, 4)) return fail("invalid_humanize_speed");
+    out.speed = raw.speed;
+  }
+  if (raw.seed !== undefined) {
+    if (typeof raw.seed !== "number" || !Number.isFinite(raw.seed)) return fail("invalid_humanize_seed");
+    out.seed = raw.seed;
+  }
+  for (const flag of ["pointer", "keyboard", "scroll"] as const) {
+    if (raw[flag] !== undefined) {
+      if (typeof raw[flag] !== "boolean") return fail(`invalid_humanize_${flag}`);
+      out[flag] = raw[flag];
+    }
+  }
+  return { ok: true, value: out };
+}
+
+export function decodePersonaInput(raw: unknown): DecodeResult<PersonaPresetName | PersonaOptions> {
+  if (typeof raw === "string") {
+    return VALID_PERSONA_PRESETS.has(raw)
+      ? { ok: true, value: raw as PersonaPresetName }
+      : fail("invalid_persona_preset");
+  }
+  if (!isPlainObject(raw)) return fail("invalid_persona");
+  const unknown = checkAllowedKeys(raw, PERSONA_OPTIONS_KEYS);
+  if (unknown) return fail(`persona.${unknown}`);
+  const out: PersonaOptions = {};
+  if (raw.preset !== undefined) {
+    if (typeof raw.preset !== "string" || !VALID_PERSONA_PRESETS.has(raw.preset)) {
+      return fail("invalid_persona_preset");
+    }
+    out.preset = raw.preset as PersonaPresetName;
+  }
+  if (raw.geo !== undefined) {
+    if (typeof raw.geo !== "string" || raw.geo.trim().length === 0 || raw.geo.length > 32) {
+      return fail("invalid_persona_geo");
+    }
+    out.geo = raw.geo.trim();
+  }
+  if (raw.seed !== undefined) {
+    if (!isNonEmptyStr(raw.seed, 128) && (typeof raw.seed !== "number" || !Number.isFinite(raw.seed))) {
+      return fail("invalid_persona_seed");
+    }
+    out.seed = raw.seed;
+  }
+  const shared = applySharedDisplayFields(raw, out);
+  if (!shared.ok) return shared;
   return { ok: true, value: out };
 }
 
 export function decodeStealthInput(raw: unknown): DecodeResult<boolean | StealthOptions> {
   if (typeof raw === "boolean") return { ok: true, value: raw };
-  if (!isPlainObject(raw)) return { ok: false, reason: "invalid_stealth" };
+  if (!isPlainObject(raw)) return fail("invalid_stealth");
   const unknown = checkAllowedKeys(raw, STEALTH_OPTIONS_KEYS);
-  if (unknown) return { ok: false, reason: `stealth.${unknown}` };
+  if (unknown) return fail(`stealth.${unknown}`);
   const out: StealthOptions = {};
   if (raw.persona !== undefined) {
     const p = decodePersonaInput(raw.persona);
@@ -718,142 +696,132 @@ export function decodeStealthInput(raw: unknown): DecodeResult<boolean | Stealth
   return { ok: true, value: out };
 }
 
-export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
-  if (!isPlainObject(raw)) {
-    return { ok: false, reason: "body_must_be_object" };
-  }
-  const unknownKey = checkAllowedKeys(raw, CREATE_LEASE_KEYS);
-  if (unknownKey) return { ok: false, reason: unknownKey };
-
+function decodePlatformSpec(raw: unknown): DecodeResult<PersonaPlatformSpec> {
+  if (!isPlainObject(raw)) return fail("invalid_platform");
+  const plUnknown = checkAllowedKeys(raw, PERSONA_PLATFORM_KEYS);
+  if (plUnknown) return fail(`platform.${plUnknown}`);
   if (
-    typeof raw.ttlMs !== "number" ||
-    !Number.isFinite(raw.ttlMs) ||
-    raw.ttlMs < WIRE_LIMITS.MIN_TTL_MS ||
-    raw.ttlMs > WIRE_LIMITS.MAX_TTL_MS
+    typeof raw.os !== "string" ||
+    !VALID_PERSONA_OS.has(raw.os) ||
+    !isPrintableAscii(raw.navigatorPlatform, 64) ||
+    !isPrintableAscii(raw.uaPlatform, 64) ||
+    !isPrintableAscii(raw.platformVersion, 64) ||
+    !isPrintableAscii(raw.architecture, 32) ||
+    !isPrintableAscii(raw.bitness, 16) ||
+    !isPrintableAscii(raw.model, 64) ||
+    typeof raw.mobile !== "boolean"
   ) {
-    return { ok: false, reason: "invalid_ttlMs" };
+    return fail("invalid_platform");
   }
+  if (
+    raw.userAgentTemplate !== undefined &&
+    (!isPrintableAscii(raw.userAgentTemplate, 320) || raw.userAgentTemplate.length === 0)
+  ) {
+    return fail("invalid_userAgentTemplate");
+  }
+  return {
+    ok: true,
+    value: {
+      os: raw.os as PersonaPlatformId,
+      navigatorPlatform: raw.navigatorPlatform,
+      uaPlatform: raw.uaPlatform,
+      platformVersion: raw.platformVersion,
+      architecture: raw.architecture,
+      bitness: raw.bitness,
+      model: raw.model,
+      mobile: raw.mobile,
+      ...(raw.userAgentTemplate !== undefined ? { userAgentTemplate: raw.userAgentTemplate } : {}),
+    },
+  };
+}
+
+function decodeCreateLeaseEgress(raw: unknown): DecodeResult<CreateLeaseEgress> {
+  if (!isPlainObject(raw)) return fail("invalid_egress");
+  const egUnknown = checkAllowedKeys(raw, EGRESS_KEYS);
+  if (egUnknown) return fail(`egress.${egUnknown}`);
+  const egress: CreateLeaseEgress = {};
+  for (const key of ["allowedOrigins", "allowLoopbackOrigins"] as const) {
+    if (raw[key] !== undefined) {
+      if (!isStringArray(raw[key])) return fail(`invalid_${key}`);
+      egress[key] = [...raw[key]];
+    }
+  }
+  for (const key of ["allowPublicInternet", "followOffsiteRedirects"] as const) {
+    if (raw[key] !== undefined) {
+      if (typeof raw[key] !== "boolean") return fail(`invalid_${key}`);
+      egress[key] = raw[key];
+    }
+  }
+  if (raw.stripResourceTypes !== undefined) {
+    if (
+      !Array.isArray(raw.stripResourceTypes) ||
+      !raw.stripResourceTypes.every((t) => typeof t === "string" && VALID_STRIP_TYPES.has(t))
+    ) {
+      return fail("invalid_stripResourceTypes");
+    }
+    egress.stripResourceTypes = [...(raw.stripResourceTypes as StrippableResourceType[])];
+  }
+  if (raw.maxBytes !== undefined) {
+    if (typeof raw.maxBytes !== "number" || !Number.isFinite(raw.maxBytes) || raw.maxBytes <= 0) {
+      return fail("invalid_maxBytes");
+    }
+    egress.maxBytes = Math.floor(raw.maxBytes);
+  }
+  if (raw.readOnly !== undefined) {
+    if (typeof raw.readOnly !== "boolean") return fail("invalid_readOnly");
+    egress.readOnly = raw.readOnly;
+  }
+  return { ok: true, value: egress };
+}
+
+export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
+  if (!isPlainObject(raw)) return fail("body_must_be_object");
+  const unknownKey = checkAllowedKeys(raw, CREATE_LEASE_KEYS);
+  if (unknownKey) return fail(unknownKey);
+  if (!isNumIn(raw.ttlMs, WIRE_LIMITS.MIN_TTL_MS, WIRE_LIMITS.MAX_TTL_MS)) return fail("invalid_ttlMs");
 
   const out: CreateLease = { ttlMs: Math.floor(raw.ttlMs) };
-
   if (raw.engineDigest !== undefined) {
-    if (
-      typeof raw.engineDigest !== "string" ||
-      raw.engineDigest.length === 0 ||
-      raw.engineDigest.length > 256
-    ) {
-      return { ok: false, reason: "invalid_engineDigest" };
-    }
+    if (!isNonEmptyStr(raw.engineDigest, 256)) return fail("invalid_engineDigest");
     out.engineDigest = raw.engineDigest;
   }
-
   if (raw.renderProfile !== undefined) {
-    if (!isPlainObject(raw.renderProfile)) {
-      return { ok: false, reason: "invalid_renderProfile" };
-    }
+    if (!isPlainObject(raw.renderProfile)) return fail("invalid_renderProfile");
     const rpUnknown = checkAllowedKeys(raw.renderProfile, RENDER_PROFILE_KEYS);
-    if (rpUnknown) return { ok: false, reason: `renderProfile.${rpUnknown}` };
+    if (rpUnknown) return fail(`renderProfile.${rpUnknown}`);
     if (typeof raw.renderProfile.mode !== "string" || !VALID_RENDER_MODES.has(raw.renderProfile.mode)) {
-      return { ok: false, reason: "invalid_renderProfile_mode" };
+      return fail("invalid_renderProfile_mode");
     }
     const rp: RenderProfile = { mode: raw.renderProfile.mode as RenderMode };
-    if (raw.renderProfile.viewport !== undefined) {
-      const vp = decodeViewport(raw.renderProfile.viewport);
-      if (!vp.ok) return vp;
-      rp.viewport = vp.value;
-    }
-    for (const field of ["locale", "acceptLanguage", "timeZone"] as const) {
-      const val = raw.renderProfile[field];
-      if (val !== undefined) {
-        if (typeof val !== "string" || val.length === 0 || val.length > 128) {
-          return { ok: false, reason: `invalid_${field}` };
-        }
-        rp[field] = val;
-      }
-    }
-    if (raw.renderProfile.screen !== undefined) {
-      const scr = decodeScreen(raw.renderProfile.screen);
-      if (!scr.ok) return scr;
-      rp.screen = scr.value;
-    }
-    if (raw.renderProfile.windowPosition !== undefined) {
-      const wp = decodeWindowPosition(raw.renderProfile.windowPosition);
-      if (!wp.ok) return wp;
-      rp.windowPosition = wp.value;
-    }
-    if (raw.renderProfile.hardwareConcurrency !== undefined) {
-      const hc = raw.renderProfile.hardwareConcurrency;
-      if (typeof hc !== "number" || !Number.isInteger(hc) || hc < 1 || hc > 128) {
-        return { ok: false, reason: "invalid_hardwareConcurrency" };
-      }
-      rp.hardwareConcurrency = hc;
-    }
+    const shared = applySharedDisplayFields(raw.renderProfile, rp, {
+      localeFirst: true,
+      includeColorScheme: false,
+    });
+    if (!shared.ok) return shared;
     if (raw.renderProfile.mobile !== undefined) {
-      if (typeof raw.renderProfile.mobile !== "boolean") {
-        return { ok: false, reason: "invalid_mobile" };
-      }
+      if (typeof raw.renderProfile.mobile !== "boolean") return fail("invalid_mobile");
       rp.mobile = raw.renderProfile.mobile;
     }
     if (raw.renderProfile.maxTouchPoints !== undefined) {
-      const mtp = raw.renderProfile.maxTouchPoints;
-      if (typeof mtp !== "number" || !Number.isInteger(mtp) || mtp < 0 || mtp > 20) {
-        return { ok: false, reason: "invalid_maxTouchPoints" };
-      }
-      rp.maxTouchPoints = mtp;
+      if (!isIntIn(raw.renderProfile.maxTouchPoints, 0, 20)) return fail("invalid_maxTouchPoints");
+      rp.maxTouchPoints = raw.renderProfile.maxTouchPoints;
     }
     if (raw.renderProfile.colorScheme !== undefined) {
       if (
         typeof raw.renderProfile.colorScheme !== "string" ||
         !VALID_COLOR_SCHEMES.has(raw.renderProfile.colorScheme)
       ) {
-        return { ok: false, reason: "invalid_colorScheme" };
+        return fail("invalid_colorScheme");
       }
       rp.colorScheme = raw.renderProfile.colorScheme as "light" | "dark";
     }
     if (raw.renderProfile.platform !== undefined) {
-      if (!isPlainObject(raw.renderProfile.platform)) {
-        return { ok: false, reason: "invalid_platform" };
-      }
-      const plUnknown = checkAllowedKeys(raw.renderProfile.platform, PERSONA_PLATFORM_KEYS);
-      if (plUnknown) return { ok: false, reason: `platform.${plUnknown}` };
-      const pl = raw.renderProfile.platform;
-      const isPrintableAscii = (value: unknown, maxLen: number): value is string =>
-        typeof value === "string" && value.length <= maxLen && /^[\x20-\x7e]*$/.test(value);
-      if (
-        typeof pl.os !== "string" ||
-        !VALID_PERSONA_OS.has(pl.os) ||
-        !isPrintableAscii(pl.navigatorPlatform, 64) ||
-        !isPrintableAscii(pl.uaPlatform, 64) ||
-        !isPrintableAscii(pl.platformVersion, 64) ||
-        !isPrintableAscii(pl.architecture, 32) ||
-        !isPrintableAscii(pl.bitness, 16) ||
-        !isPrintableAscii(pl.model, 64) ||
-        typeof pl.mobile !== "boolean"
-      ) {
-        return { ok: false, reason: "invalid_platform" };
-      }
-      if (
-        pl.userAgentTemplate !== undefined &&
-        (!isPrintableAscii(pl.userAgentTemplate, 320) || pl.userAgentTemplate.length === 0)
-      ) {
-        return { ok: false, reason: "invalid_userAgentTemplate" };
-      }
-      const platformSpec: PersonaPlatformSpec = {
-        os: pl.os as PersonaPlatformId,
-        navigatorPlatform: pl.navigatorPlatform,
-        uaPlatform: pl.uaPlatform,
-        platformVersion: pl.platformVersion,
-        architecture: pl.architecture,
-        bitness: pl.bitness,
-        model: pl.model,
-        mobile: pl.mobile,
-        ...(pl.userAgentTemplate !== undefined ? { userAgentTemplate: pl.userAgentTemplate } : {}),
-      };
-      rp.platform = platformSpec;
+      const pl = decodePlatformSpec(raw.renderProfile.platform);
+      if (!pl.ok) return pl;
+      rp.platform = pl.value;
     }
     out.renderProfile = rp;
   }
-
   if (raw.persona !== undefined) {
     const p = decodePersonaInput(raw.persona);
     if (!p.ok) return p;
@@ -869,67 +837,11 @@ export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
     if (!h.ok) return h;
     out.humanize = h.value;
   }
-
   if (raw.egress !== undefined) {
-    if (!isPlainObject(raw.egress)) {
-      return { ok: false, reason: "invalid_egress" };
-    }
-    const egUnknown = checkAllowedKeys(raw.egress, EGRESS_KEYS);
-    if (egUnknown) return { ok: false, reason: `egress.${egUnknown}` };
-
-    const egress: CreateLeaseEgress = {};
-    if (raw.egress.allowedOrigins !== undefined) {
-      if (!isStringArray(raw.egress.allowedOrigins)) {
-        return { ok: false, reason: "invalid_allowedOrigins" };
-      }
-      egress.allowedOrigins = [...raw.egress.allowedOrigins];
-    }
-    if (raw.egress.allowLoopbackOrigins !== undefined) {
-      if (!isStringArray(raw.egress.allowLoopbackOrigins)) {
-        return { ok: false, reason: "invalid_allowLoopbackOrigins" };
-      }
-      egress.allowLoopbackOrigins = [...raw.egress.allowLoopbackOrigins];
-    }
-    if (raw.egress.allowPublicInternet !== undefined) {
-      if (typeof raw.egress.allowPublicInternet !== "boolean") {
-        return { ok: false, reason: "invalid_allowPublicInternet" };
-      }
-      egress.allowPublicInternet = raw.egress.allowPublicInternet;
-    }
-    if (raw.egress.followOffsiteRedirects !== undefined) {
-      if (typeof raw.egress.followOffsiteRedirects !== "boolean") {
-        return { ok: false, reason: "invalid_followOffsiteRedirects" };
-      }
-      egress.followOffsiteRedirects = raw.egress.followOffsiteRedirects;
-    }
-    if (raw.egress.stripResourceTypes !== undefined) {
-      if (
-        !Array.isArray(raw.egress.stripResourceTypes) ||
-        !raw.egress.stripResourceTypes.every((t) => typeof t === "string" && VALID_STRIP_TYPES.has(t))
-      ) {
-        return { ok: false, reason: "invalid_stripResourceTypes" };
-      }
-      egress.stripResourceTypes = [...(raw.egress.stripResourceTypes as StrippableResourceType[])];
-    }
-    if (raw.egress.maxBytes !== undefined) {
-      if (
-        typeof raw.egress.maxBytes !== "number" ||
-        !Number.isFinite(raw.egress.maxBytes) ||
-        raw.egress.maxBytes <= 0
-      ) {
-        return { ok: false, reason: "invalid_maxBytes" };
-      }
-      egress.maxBytes = Math.floor(raw.egress.maxBytes);
-    }
-    if (raw.egress.readOnly !== undefined) {
-      if (typeof raw.egress.readOnly !== "boolean") {
-        return { ok: false, reason: "invalid_readOnly" };
-      }
-      egress.readOnly = raw.egress.readOnly;
-    }
-    out.egress = egress;
+    const eg = decodeCreateLeaseEgress(raw.egress);
+    if (!eg.ok) return eg;
+    out.egress = eg.value;
   }
-
   return { ok: true, value: out };
 }
 
@@ -939,48 +851,43 @@ const REVOKE_KEYS = new Set(["op", "grantId"]);
 const VALID_CDP_COMPATIBILITY = new Set<CdpCompatibilityMode>(["quiet", "playwright"]);
 
 export function decodeControlRequest(raw: unknown): DecodeResult<ControlRequest> {
-  if (!isPlainObject(raw)) {
-    return { ok: false, reason: "body_must_be_object" };
-  }
+  if (!isPlainObject(raw)) return fail("body_must_be_object");
   const op = raw.op;
   if (op === "attach") {
     const unknown = checkAllowedKeys(raw, ATTACH_KEYS);
-    if (unknown) return { ok: false, reason: unknown };
+    if (unknown) return fail(unknown);
     if (typeof raw.capability !== "string" || !VALID_CAPABILITIES.has(raw.capability)) {
-      return { ok: false, reason: "invalid_capability" };
+      return fail("invalid_capability");
     }
     return { ok: true, value: { op: "attach", capability: raw.capability as ControlCapability } };
   }
   if (op === "issue") {
     const unknown = checkAllowedKeys(raw, ISSUE_KEYS);
-    if (unknown) return { ok: false, reason: unknown };
+    if (unknown) return fail(unknown);
     const scope = raw.scope;
-    if (
-      raw.ttlMs !== undefined &&
-      (typeof raw.ttlMs !== "number" || !Number.isFinite(raw.ttlMs) || raw.ttlMs < 1_000)
-    ) {
-      return { ok: false, reason: "invalid_ttlMs" };
+    if (raw.ttlMs !== undefined && !isNumIn(raw.ttlMs, 1_000, Number.POSITIVE_INFINITY)) {
+      return fail("invalid_ttlMs");
     }
-    if (scope !== "cdp_owner" && raw.compatibility !== undefined) {
-      return { ok: false, reason: "compatibility_requires_cdp_owner" };
-    }
+    if (scope !== "cdp_owner" && raw.compatibility !== undefined)
+      return fail("compatibility_requires_cdp_owner");
     if (scope !== "live_view" && (raw.mode !== undefined || raw.fps !== undefined)) {
-      return { ok: false, reason: "mode_requires_live_view" };
+      return fail("mode_requires_live_view");
     }
+    const ttl = raw.ttlMs !== undefined ? { ttlMs: Math.floor(raw.ttlMs) } : {};
     if (scope === "cdp_owner") {
       if (
         raw.compatibility !== undefined &&
         (typeof raw.compatibility !== "string" ||
           !VALID_CDP_COMPATIBILITY.has(raw.compatibility as CdpCompatibilityMode))
       ) {
-        return { ok: false, reason: "invalid_compatibility" };
+        return fail("invalid_compatibility");
       }
       return {
         ok: true,
         value: {
           op: "issue",
           scope,
-          ...(raw.ttlMs !== undefined ? { ttlMs: Math.floor(raw.ttlMs) } : {}),
+          ...ttl,
           ...(raw.compatibility !== undefined
             ? { compatibility: raw.compatibility as CdpCompatibilityMode }
             : {}),
@@ -988,47 +895,30 @@ export function decodeControlRequest(raw: unknown): DecodeResult<ControlRequest>
       };
     }
     if (scope === "live_view") {
-      if (raw.mode !== undefined && raw.mode !== "watch" && raw.mode !== "interactive") {
-        return { ok: false, reason: "invalid_mode" };
-      }
-      if (
-        raw.fps !== undefined &&
-        (typeof raw.fps !== "number" || !Number.isFinite(raw.fps) || raw.fps < 1 || raw.fps > 60)
-      ) {
-        return { ok: false, reason: "invalid_fps" };
-      }
+      if (raw.mode !== undefined && raw.mode !== "watch" && raw.mode !== "interactive")
+        return fail("invalid_mode");
+      if (raw.fps !== undefined && !isNumIn(raw.fps, 1, 60)) return fail("invalid_fps");
       return {
         ok: true,
         value: {
           op: "issue",
           scope,
           ...(raw.mode !== undefined ? { mode: raw.mode } : {}),
-          ...(raw.ttlMs !== undefined ? { ttlMs: Math.floor(raw.ttlMs) } : {}),
+          ...ttl,
           ...(raw.fps !== undefined ? { fps: Math.floor(raw.fps) } : {}),
         },
       };
     }
-    if (scope === "cdp_observer") {
-      return {
-        ok: true,
-        value: {
-          op: "issue",
-          scope,
-          ...(raw.ttlMs !== undefined ? { ttlMs: Math.floor(raw.ttlMs) } : {}),
-        },
-      };
-    }
-    return { ok: false, reason: "invalid_scope" };
+    if (scope === "cdp_observer") return { ok: true, value: { op: "issue", scope, ...ttl } };
+    return fail("invalid_scope");
   }
   if (op === "revoke") {
     const unknown = checkAllowedKeys(raw, REVOKE_KEYS);
-    if (unknown) return { ok: false, reason: unknown };
-    if (typeof raw.grantId !== "string" || raw.grantId.length === 0 || raw.grantId.length > 256) {
-      return { ok: false, reason: "invalid_grantId" };
-    }
+    if (unknown) return fail(unknown);
+    if (!isNonEmptyStr(raw.grantId, 256)) return fail("invalid_grantId");
     return { ok: true, value: { op: "revoke", grantId: raw.grantId } };
   }
-  return { ok: false, reason: "invalid_control_op" };
+  return fail("invalid_control_op");
 }
 
 const VALID_RETURN_SNAPSHOT_MODES = new Set<ReturnSnapshotMode>(["none", "diff", "full"]);
@@ -1070,165 +960,119 @@ function checkWireExpectation(raw: unknown): string | null {
     : "invalid_expect_path_pattern";
 }
 
-function checkStepsAndOptionsExpectations(steps: readonly unknown[], options: unknown): string | null {
-  for (const step of steps) {
-    const bad = isPlainObject(step) ? checkWireExpectation(step.expect) : null;
-    if (bad) return bad;
+function checkActOrRunOptions(options: unknown): string | null {
+  if (!isPlainObject(options)) return null;
+  if (
+    options.returnSnapshot !== undefined &&
+    (typeof options.returnSnapshot !== "string" ||
+      !VALID_RETURN_SNAPSHOT_MODES.has(options.returnSnapshot as ReturnSnapshotMode))
+  ) {
+    return "invalid_returnSnapshot";
   }
-  return isPlainObject(options) ? checkWireExpectation(options.expect) : null;
-}
-
-function checkWireHumanize(raw: unknown): string | null {
-  if (raw === undefined) return null;
-  const decoded = decodeHumanizeInput(raw);
-  return decoded.ok ? null : decoded.reason;
+  if (options.humanize !== undefined) {
+    const decoded = decodeHumanizeInput(options.humanize);
+    if (!decoded.ok) return decoded.reason;
+  }
+  return null;
 }
 
 const OP_REQUEST_KEYS = new Set(["op", "args"]);
+const OP_ALLOWED_ARGS: Partial<Record<OpName, ReadonlySet<string>>> = {
+  prepareReceipt: new Set(["includeRecording", "settleTimeoutMs"]),
+  handoffPause: new Set(["reason"]),
+  handoffResume: new Set(["updatedState"]),
+  handoffImport: new Set(["state"]),
+  controlEvaluateIsolated: new Set(["expression"]),
+  controlWaitForSelector: new Set(["selector", "timeoutMs"]),
+  tabOpen: new Set(["url"]),
+  tabSwitch: new Set(["targetId"]),
+  tabClose: new Set(["targetId"]),
+  controlQueryText: new Set(["selector"]),
+};
 
 export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
-  if (!isPlainObject(raw)) {
-    return { ok: false, reason: "body_must_be_object" };
-  }
+  if (!isPlainObject(raw)) return fail("body_must_be_object");
   const unknown = checkAllowedKeys(raw, OP_REQUEST_KEYS);
-  if (unknown) return { ok: false, reason: unknown };
-  if (typeof raw.op !== "string" || !VALID_OP_NAMES.has(raw.op)) {
-    return { ok: false, reason: "unknown_op" };
-  }
+  if (unknown) return fail(unknown);
+  if (typeof raw.op !== "string" || !VALID_OP_NAMES.has(raw.op)) return fail("unknown_op");
   const args = raw.args;
-  if (!isPlainObject(args)) {
-    return { ok: false, reason: "args_must_be_object" };
+  if (!isPlainObject(args)) return fail("args_must_be_object");
+
+  const op = raw.op as OpName;
+  const allowedArgs = OP_ALLOWED_ARGS[op];
+  if (allowedArgs) {
+    const unknownArg = checkAllowedKeys(args, allowedArgs);
+    if (unknownArg) return fail(unknownArg);
   }
 
-  switch (raw.op as OpName) {
+  switch (op) {
     case "goto":
-      if (typeof args.url !== "string" || args.url.length === 0 || args.url.length > 8192) {
-        return { ok: false, reason: "invalid_goto_url" };
-      }
+      if (!isNonEmptyStr(args.url, 8192)) return fail("invalid_goto_url");
       break;
     case "snapshot":
+    case "prepareReceipt":
+    case "handoffResume":
       break;
-    case "act":
-      if (!isPlainObject(args.step) || typeof args.step.op !== "string") {
-        return { ok: false, reason: "invalid_act_step" };
-      }
-      if (isPlainObject(args.options) && args.options.returnSnapshot !== undefined) {
-        if (
-          typeof args.options.returnSnapshot !== "string" ||
-          !VALID_RETURN_SNAPSHOT_MODES.has(args.options.returnSnapshot as ReturnSnapshotMode)
-        ) {
-          return { ok: false, reason: "invalid_returnSnapshot" };
-        }
-      }
-      if (isPlainObject(args.options)) {
-        const badHumanize = checkWireHumanize(args.options.humanize);
-        if (badHumanize) return { ok: false, reason: badHumanize };
-      }
+    case "act": {
+      if (!isPlainObject(args.step) || typeof args.step.op !== "string") return fail("invalid_act_step");
+      const bad = checkActOrRunOptions(args.options);
+      if (bad) return fail(bad);
       break;
-    case "run":
-      if (!Array.isArray(args.steps) || args.steps.length === 0) {
-        return { ok: false, reason: "invalid_run_steps" };
-      }
-      if (args.steps.length > WIRE_LIMITS.MAX_BATCH_STEPS) {
-        return { ok: false, reason: "batch_steps_limit_exceeded" };
-      }
-      if (isPlainObject(args.options) && args.options.returnSnapshot !== undefined) {
-        if (
-          typeof args.options.returnSnapshot !== "string" ||
-          !VALID_RETURN_SNAPSHOT_MODES.has(args.options.returnSnapshot as ReturnSnapshotMode)
-        ) {
-          return { ok: false, reason: "invalid_returnSnapshot" };
-        }
-      }
-      if (isPlainObject(args.options)) {
-        const badHumanize = checkWireHumanize(args.options.humanize);
-        if (badHumanize) return { ok: false, reason: badHumanize };
-      }
+    }
+    case "run": {
+      if (!Array.isArray(args.steps) || args.steps.length === 0) return fail("invalid_run_steps");
+      if (args.steps.length > WIRE_LIMITS.MAX_BATCH_STEPS) return fail("batch_steps_limit_exceeded");
+      const bad = checkActOrRunOptions(args.options);
+      if (bad) return fail(bad);
       break;
+    }
     case "exportApiSpec":
     case "handoffDetect":
     case "handoffExport":
     case "controlScreenshot":
     case "controlTrace":
     case "tabList":
-      if (Object.keys(args).length > 0) {
-        return { ok: false, reason: `unknown_field:${Object.keys(args)[0]}` };
-      }
+      if (Object.keys(args).length > 0) return fail(`unknown_field:${Object.keys(args)[0]}`);
       break;
-    case "prepareReceipt": {
-      const unknownArg = checkAllowedKeys(args, new Set(["includeRecording", "settleTimeoutMs"]));
-      if (unknownArg) return { ok: false, reason: unknownArg };
-      break;
-    }
-    case "handoffPause": {
-      const unknownArg = checkAllowedKeys(args, new Set(["reason"]));
-      if (unknownArg) return { ok: false, reason: unknownArg };
+    case "handoffPause":
       if (
         args.reason !== undefined &&
         (typeof args.reason !== "string" || !VALID_HANDOFF_REASONS.has(args.reason))
       ) {
-        return { ok: false, reason: "invalid_handoff_reason" };
+        return fail("invalid_handoff_reason");
       }
       break;
-    }
-    case "handoffResume": {
-      const unknownArg = checkAllowedKeys(args, new Set(["updatedState"]));
-      if (unknownArg) return { ok: false, reason: unknownArg };
+    case "handoffImport":
+      if (!isPlainObject(args.state)) return fail("invalid_handoff_state");
       break;
-    }
-    case "handoffImport": {
-      const unknownArg = checkAllowedKeys(args, new Set(["state"]));
-      if (unknownArg) return { ok: false, reason: unknownArg };
-      if (!isPlainObject(args.state)) return { ok: false, reason: "invalid_handoff_state" };
+    case "controlEvaluateIsolated":
+      if (typeof args.expression !== "string" || args.expression.length === 0)
+        return fail("invalid_expression");
       break;
-    }
-    case "controlEvaluateIsolated": {
-      const unknownArg = checkAllowedKeys(args, new Set(["expression"]));
-      if (unknownArg) return { ok: false, reason: unknownArg };
-      if (typeof args.expression !== "string" || args.expression.length === 0) {
-        return { ok: false, reason: "invalid_expression" };
-      }
+    case "controlWaitForSelector":
+    case "controlQueryText":
+      if (typeof args.selector !== "string" || args.selector.length === 0) return fail("invalid_selector");
       break;
-    }
-    case "controlWaitForSelector": {
-      const unknownArg = checkAllowedKeys(args, new Set(["selector", "timeoutMs"]));
-      if (unknownArg) return { ok: false, reason: unknownArg };
-      if (typeof args.selector !== "string" || args.selector.length === 0) {
-        return { ok: false, reason: "invalid_selector" };
-      }
-      break;
-    }
-    case "tabOpen": {
-      const unknownArg = checkAllowedKeys(args, new Set(["url"]));
-      if (unknownArg) return { ok: false, reason: unknownArg };
+    case "tabOpen":
       if (args.url !== undefined && (typeof args.url !== "string" || args.url.length > 8192)) {
-        return { ok: false, reason: "invalid_tab_url" };
+        return fail("invalid_tab_url");
       }
       break;
-    }
     case "tabSwitch":
-    case "tabClose": {
-      const unknownArg = checkAllowedKeys(args, new Set(["targetId"]));
-      if (unknownArg) return { ok: false, reason: unknownArg };
-      if (typeof args.targetId !== "string" || args.targetId.length === 0 || args.targetId.length > 256) {
-        return { ok: false, reason: "invalid_targetId" };
-      }
+    case "tabClose":
+      if (!isNonEmptyStr(args.targetId, 256)) return fail("invalid_targetId");
       break;
-    }
-    case "controlQueryText": {
-      const unknownArg = checkAllowedKeys(args, new Set(["selector"]));
-      if (unknownArg) return { ok: false, reason: unknownArg };
-      if (typeof args.selector !== "string" || args.selector.length === 0) {
-        return { ok: false, reason: "invalid_selector" };
-      }
-      break;
-    }
   }
-  const steps =
-    raw.op === "act" ? [args.step] : raw.op === "run" && Array.isArray(args.steps) ? args.steps : [];
-  const badExpect = steps.length > 0 ? checkStepsAndOptionsExpectations(steps, args.options) : null;
-  if (badExpect) return { ok: false, reason: badExpect };
 
+  const steps = op === "act" ? [args.step] : op === "run" && Array.isArray(args.steps) ? args.steps : [];
+  for (const step of steps) {
+    const bad = isPlainObject(step) ? checkWireExpectation(step.expect) : null;
+    if (bad) return fail(bad);
+  }
+  if (steps.length > 0 && isPlainObject(args.options)) {
+    const bad = checkWireExpectation(args.options.expect);
+    if (bad) return fail(bad);
+  }
   return { ok: true, value: raw as unknown as OpRequest };
 }
 

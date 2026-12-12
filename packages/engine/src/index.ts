@@ -59,4 +59,5 @@ export {
   clearProxyGeoProbeCache,
   type ProbeUpstreamProxyGeoOptions,
   probeUpstreamProxyGeo,
+  resolveUpstreamProxyWithGeo,
 } from "./proxy-geo.ts";

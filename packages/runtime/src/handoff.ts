@@ -288,6 +288,70 @@ export function buildRestoreIndexedDbScript(
   })()`;
 }
 
+type RawCdpCookie = {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires?: number;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: "Strict" | "Lax" | "None";
+};
+
+export function mapCdpCookiesToPortable(raw: readonly RawCdpCookie[] | undefined): SessionCookieState[] {
+  return (raw ?? []).map((c) => ({
+    name: c.name,
+    value: c.value,
+    domain: c.domain,
+    path: c.path,
+    ...(c.expires !== undefined ? { expires: c.expires } : {}),
+    ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
+    ...(c.secure !== undefined ? { secure: c.secure } : {}),
+    ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
+  }));
+}
+
+export async function setPortableCookies(
+  bridge: CdpSessionBridge,
+  cookies: readonly SessionCookieState[],
+): Promise<void> {
+  if (cookies.length === 0) return;
+  await bridge.send("Network.setCookies", {
+    cookies: cookies.map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path || "/",
+      ...(c.expires !== undefined && c.expires > 0 ? { expires: c.expires } : {}),
+      ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
+      ...(c.secure !== undefined ? { secure: c.secure } : {}),
+      ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
+    })),
+  });
+}
+
+export function buildRestoreWebStorageScript(
+  origin: string,
+  localStorage: Record<string, string>,
+  sessionStorage: Record<string, string>,
+  indexedDb?: readonly PortableIndexedDbDatabase[],
+): string {
+  const idbSnippet =
+    indexedDb && indexedDb.length > 0 ? `void (${buildRestoreIndexedDbScript(indexedDb, origin)});` : "";
+  return `(() => {
+    if (location.origin !== ${JSON.stringify(origin)}) return false;
+    try {
+      for (const [k, v] of Object.entries(${JSON.stringify(localStorage)})) window.localStorage.setItem(k, String(v));
+    } catch {}
+    try {
+      for (const [k, v] of Object.entries(${JSON.stringify(sessionStorage)})) window.sessionStorage.setItem(k, String(v));
+    } catch {}
+    ${idbSnippet}
+    return true;
+  })()`;
+}
+
 export class HandoffController {
   private readonly control: BrowserControl;
   private readonly bridge: CdpSessionBridge | null;
@@ -332,31 +396,13 @@ export class HandoffController {
     if (this.bridge) {
       const bridge = this.bridge;
       const res = await withTimeoutFallback(
-        bridge.send<{
-          cookies?: Array<{
-            name: string;
-            value: string;
-            domain: string;
-            path: string;
-            expires?: number;
-            httpOnly?: boolean;
-            secure?: boolean;
-            sameSite?: "Strict" | "Lax" | "None";
-          }>;
-        }>("Network.getCookies", { urls: pageInfo.url.startsWith("http") ? [pageInfo.url] : [] }),
+        bridge.send<{ cookies?: RawCdpCookie[] }>("Network.getCookies", {
+          urls: pageInfo.url.startsWith("http") ? [pageInfo.url] : [],
+        }),
         STATE_COOKIES_TIMEOUT_MS,
         { cookies: [] },
       );
-      cookies = (res.cookies ?? []).map((c) => ({
-        name: c.name,
-        value: c.value,
-        domain: c.domain,
-        path: c.path,
-        ...(c.expires !== undefined ? { expires: c.expires } : {}),
-        ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
-        ...(c.secure !== undefined ? { secure: c.secure } : {}),
-        ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
-      }));
+      cookies = mapCdpCookiesToPortable(res.cookies);
     } else if (pageInfo.documentCookie) {
       const host = new URL(pageInfo.url).hostname;
       cookies = pageInfo.documentCookie
@@ -418,19 +464,8 @@ export class HandoffController {
       );
     }
 
-    if (this.bridge && state.cookies.length > 0) {
-      await this.bridge.send("Network.setCookies", {
-        cookies: state.cookies.map((c) => ({
-          name: c.name,
-          value: c.value,
-          domain: c.domain,
-          path: c.path || "/",
-          ...(c.expires !== undefined && c.expires > 0 ? { expires: c.expires } : {}),
-          ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
-          ...(c.secure !== undefined ? { secure: c.secure } : {}),
-          ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
-        })),
-      });
+    if (this.bridge) {
+      await setPortableCookies(this.bridge, state.cookies);
     }
 
     const expectedOrigin = state.origin;
@@ -439,22 +474,9 @@ export class HandoffController {
       return;
     }
 
-    const lsJson = JSON.stringify(state.localStorage);
-    const ssJson = JSON.stringify(state.sessionStorage);
-    const originJson = JSON.stringify(expectedOrigin);
-    await this.control.evaluateIsolated(`(() => {
-      if (location.origin !== ${originJson}) return false;
-      try {
-        const ls = ${lsJson};
-        for (const [k, v] of Object.entries(ls)) window.localStorage.setItem(k, String(v));
-      } catch {}
-      try {
-        const ss = ${ssJson};
-        for (const [k, v] of Object.entries(ss)) window.sessionStorage.setItem(k, String(v));
-      } catch {}
-      return true;
-    })()`);
-
+    await this.control.evaluateIsolated(
+      buildRestoreWebStorageScript(expectedOrigin, state.localStorage, state.sessionStorage),
+    );
     if (state.indexedDb && state.indexedDb.length > 0) {
       await this.control.evaluateIsolated(buildRestoreIndexedDbScript(state.indexedDb, expectedOrigin));
     }

@@ -52,7 +52,12 @@ import {
   executeBatch,
   IdempotencyLedger,
 } from "./executor.ts";
-import { buildRestoreIndexedDbScript, HandoffController } from "./handoff.ts";
+import {
+  buildRestoreWebStorageScript,
+  HandoffController,
+  mapCdpCookiesToPortable,
+  setPortableCookies,
+} from "./handoff.ts";
 import { dispatchHumanInput, LiveScreencast, type LiveViewerHandle } from "./live-view.ts";
 
 type GuardedControlBridge = NonNullable<ReturnType<typeof getGuardedControlBridge>>;
@@ -606,27 +611,9 @@ export class RuntimeSession {
     let cookies: SessionCookieState[] = state.cookies;
     if (this.bridge && resolvedOrigins.length > 0) {
       const res = await this.bridge.send<{
-        cookies?: Array<{
-          name: string;
-          value: string;
-          domain: string;
-          path: string;
-          expires?: number;
-          httpOnly?: boolean;
-          secure?: boolean;
-          sameSite?: "Strict" | "Lax" | "None";
-        }>;
+        cookies?: Parameters<typeof mapCdpCookiesToPortable>[0];
       }>("Network.getCookies", { urls: resolvedOrigins });
-      cookies = (res.cookies ?? []).map((c) => ({
-        name: c.name,
-        value: c.value,
-        domain: c.domain,
-        path: c.path,
-        ...(c.expires !== undefined ? { expires: c.expires } : {}),
-        ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
-        ...(c.secure !== undefined ? { secure: c.secure } : {}),
-        ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
-      }));
+      cookies = mapCdpCookiesToPortable(res.cookies);
     }
 
     const origins: ProfileOriginStorage[] = [];
@@ -678,19 +665,8 @@ export class RuntimeSession {
         })
       : data.cookies;
 
-    if (this.bridge && cookiesToRestore.length > 0) {
-      await this.bridge.send("Network.setCookies", {
-        cookies: cookiesToRestore.map((c) => ({
-          name: c.name,
-          value: c.value,
-          domain: c.domain,
-          path: c.path || "/",
-          ...(c.expires !== undefined && c.expires > 0 ? { expires: c.expires } : {}),
-          ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
-          ...(c.secure !== undefined ? { secure: c.secure } : {}),
-          ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
-        })),
-      });
+    if (this.bridge) {
+      await setPortableCookies(this.bridge, cookiesToRestore);
     }
 
     const originsToRestore = allowedSet
@@ -698,29 +674,15 @@ export class RuntimeSession {
       : data.origins;
 
     for (const entry of originsToRestore) {
-      const lsKeys = Object.keys(entry.localStorage);
-      const ssKeys = Object.keys(entry.sessionStorage ?? {});
       const idbDbs = entry.indexedDb ?? [];
-      if (lsKeys.length === 0 && ssKeys.length === 0 && idbDbs.length === 0) continue;
-
-      const idbSnippet =
-        idbDbs.length > 0 ? `void (${buildRestoreIndexedDbScript(idbDbs, entry.origin)});` : "";
-      const script = `(() => {
-        if (location.origin !== ${JSON.stringify(entry.origin)}) return;
-        try {
-          const ls = ${JSON.stringify(entry.localStorage)};
-          for (const [k, v] of Object.entries(ls)) {
-            window.localStorage.setItem(k, String(v));
-          }
-        } catch {}
-        try {
-          const ss = ${JSON.stringify(entry.sessionStorage ?? {})};
-          for (const [k, v] of Object.entries(ss)) {
-            window.sessionStorage.setItem(k, String(v));
-          }
-        } catch {}
-        ${idbSnippet}
-      })();`;
+      if (
+        Object.keys(entry.localStorage).length === 0 &&
+        Object.keys(entry.sessionStorage ?? {}).length === 0 &&
+        idbDbs.length === 0
+      ) {
+        continue;
+      }
+      const script = `${buildRestoreWebStorageScript(entry.origin, entry.localStorage, entry.sessionStorage ?? {}, idbDbs)};`;
 
       if (this.bridge) {
         const added = await this.bridge.send<{ identifier?: string }>(

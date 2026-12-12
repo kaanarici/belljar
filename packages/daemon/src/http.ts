@@ -323,6 +323,25 @@ function badRequest(reason: string): DaemonHttpError {
   return new DaemonHttpError(400, "bad_request", reason);
 }
 
+function requireBearer(req: Request, reason = "missing_bearer"): string {
+  const token = extractBearerToken(req);
+  if (!token) throw new DaemonHttpError(401, "unauthorized", reason);
+  return token;
+}
+
+function requireIfMatchGeneration(req: Request): number {
+  const ifMatch = req.headers.get("if-match");
+  if (!ifMatch) throw new DaemonHttpError(428, "precondition_required", "missing_if_match_generation");
+  const generation = parseIfMatchGeneration(ifMatch);
+  if (generation === null) throw badRequest("invalid_if_match_format");
+  return generation;
+}
+
+function throwGrantFailure(result: { status: 401 | 403 | 410; reason: string }): never {
+  const code = result.status === 410 ? "lease_expired" : result.status === 403 ? "forbidden" : "unauthorized";
+  throw new DaemonHttpError(result.status, code, result.reason);
+}
+
 function decodeProfileRequest(profileId: unknown, allowedOrigins: unknown): LeaseProfileRequest {
   if (typeof profileId !== "string" || !PROFILE_ID_RE.test(profileId)) throw badRequest("invalid_profileId");
   if (allowedOrigins === undefined) return { profileId };
@@ -514,14 +533,7 @@ export function createDaemonHttpServer(options: DaemonHttpServerOptions): Daemon
         if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
           const state = manager.getHealthState();
           const body: HealthReply = { state };
-          return new Response(JSON.stringify(body), {
-            status: state === "accepting" ? 200 : 503,
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-              "cache-control": "no-store",
-              "x-request-id": requestId,
-            },
-          });
+          return makeJsonResponse(state === "accepting" ? 200 : 503, body, requestId);
         }
 
         // 2. Internal capacity probe (separate capacity-reader credential)
@@ -588,10 +600,7 @@ export function createDaemonHttpServer(options: DaemonHttpServerOptions): Daemon
 
         // 4. GET /v1/leases/:id
         if (req.method === "GET" && subPath === "") {
-          const token = extractBearerToken(req);
-          if (!token) {
-            return makeErrorResponse(401, "unauthorized", requestId, { reason: "missing_credentials" });
-          }
+          const token = requireBearer(req, "missing_credentials");
           const apiKey = auth.authenticateRequestActor(req);
           let grantResult: ReturnType<DaemonAuthStore["verifyGrant"]> | undefined;
           if (!apiKey) {
@@ -599,18 +608,7 @@ export function createDaemonHttpServer(options: DaemonHttpServerOptions): Daemon
               leaseId,
               scopes: ["owner_bootstrap", "session", "cdp_owner", "cdp_observer"],
             });
-            if (!grantResult.ok) {
-              return makeErrorResponse(
-                grantResult.status,
-                grantResult.status === 410
-                  ? "lease_expired"
-                  : grantResult.status === 403
-                    ? "forbidden"
-                    : "unauthorized",
-                requestId,
-                { reason: grantResult.reason },
-              );
-            }
+            if (!grantResult.ok) throwGrantFailure(grantResult);
           }
           const waitMs = parseBoundedWaitMs(url.searchParams.get("waitMs"), 0, WIRE_LIMITS.MAX_GET_WAIT_MS);
           const includeOwner = url.searchParams.get("include") === "owner";
@@ -628,23 +626,10 @@ export function createDaemonHttpServer(options: DaemonHttpServerOptions): Daemon
         // 5. DELETE /v1/leases/:id
         if (req.method === "DELETE" && subPath === "") {
           const actor = auth.authenticateRequestActor(req);
-          if (!actor) {
-            return makeErrorResponse(401, "unauthorized", requestId, { reason: "invalid_api_key" });
-          }
-          const ifMatch = req.headers.get("if-match");
-          if (!ifMatch) {
-            return makeErrorResponse(428, "precondition_required", requestId, {
-              reason: "missing_if_match_generation",
-            });
-          }
-          const generation = parseIfMatchGeneration(ifMatch);
-          if (generation === null) {
-            return makeErrorResponse(400, "bad_request", requestId, { reason: "invalid_if_match_format" });
-          }
+          if (!actor) return makeErrorResponse(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+          const generation = requireIfMatchGeneration(req);
           const reasonRes = decodeRetirementReason(url.searchParams.get("reason"));
-          if (!reasonRes.ok) {
-            return makeErrorResponse(400, "bad_request", requestId, { reason: reasonRes.reason });
-          }
+          if (!reasonRes.ok) throw badRequest(reasonRes.reason);
           const syncRaw = url.searchParams.get("sync");
           const sync = syncRaw === "1" || syncRaw === "true";
           const receipt = await manager.deleteLease({
@@ -659,38 +644,14 @@ export function createDaemonHttpServer(options: DaemonHttpServerOptions): Daemon
 
         // 6. POST /v1/leases/:id/control
         if (req.method === "POST" && subPath === "/control") {
-          const token = extractBearerToken(req);
-          const verified = auth.verifyGrant(token, {
+          const verified = auth.verifyGrant(extractBearerToken(req), {
             leaseId,
             scopes: ["owner_bootstrap", "session"],
           });
-          if (!verified.ok) {
-            return makeErrorResponse(
-              verified.status,
-              verified.status === 410
-                ? "lease_expired"
-                : verified.status === 403
-                  ? "forbidden"
-                  : "unauthorized",
-              requestId,
-              { reason: verified.reason },
-            );
-          }
-          const ifMatch = req.headers.get("if-match");
-          if (!ifMatch) {
-            return makeErrorResponse(428, "precondition_required", requestId, {
-              reason: "missing_if_match_generation",
-            });
-          }
-          const generation = parseIfMatchGeneration(ifMatch);
-          if (generation === null) {
-            return makeErrorResponse(400, "bad_request", requestId, { reason: "invalid_if_match_format" });
-          }
-          const rawBody = await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES);
-          const decoded = decodeControlRequest(rawBody);
-          if (!decoded.ok) {
-            return makeErrorResponse(400, "bad_request", requestId, { reason: decoded.reason });
-          }
+          if (!verified.ok) throwGrantFailure(verified);
+          const generation = requireIfMatchGeneration(req);
+          const decoded = decodeControlRequest(await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
+          if (!decoded.ok) throw badRequest(decoded.reason);
           const idempotencyKey = req.headers.get("idempotency-key")?.trim() || undefined;
           const result = await manager.handleControl({
             leaseId,
@@ -711,25 +672,10 @@ export function createDaemonHttpServer(options: DaemonHttpServerOptions): Daemon
 
         // 7. POST /v1/leases/:id/ops
         if (req.method === "POST" && subPath === "/ops") {
-          const token = extractBearerToken(req);
-          if (!token) {
-            return makeErrorResponse(401, "unauthorized", requestId, { reason: "missing_bearer" });
-          }
-          const ifMatch = req.headers.get("if-match");
-          if (!ifMatch) {
-            return makeErrorResponse(428, "precondition_required", requestId, {
-              reason: "missing_if_match_generation",
-            });
-          }
-          const generation = parseIfMatchGeneration(ifMatch);
-          if (generation === null) {
-            return makeErrorResponse(400, "bad_request", requestId, { reason: "invalid_if_match_format" });
-          }
-          const rawBody = await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES);
-          const decoded = decodeOpRequest(rawBody);
-          if (!decoded.ok) {
-            return makeErrorResponse(400, "bad_request", requestId, { reason: decoded.reason });
-          }
+          const token = requireBearer(req);
+          const generation = requireIfMatchGeneration(req);
+          const decoded = decodeOpRequest(await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
+          if (!decoded.ok) throw badRequest(decoded.reason);
           const idempotencyKey = req.headers.get("idempotency-key")?.trim() || undefined;
           const reply = await manager.dispatchOp({
             leaseId,
@@ -815,11 +761,7 @@ export function createDaemonHttpServer(options: DaemonHttpServerOptions): Daemon
             normalizedSubPath === "/cdp/json/list" ||
             normalizedSubPath === "/cdp/json")
         ) {
-          const token = extractBearerToken(req);
-          if (!token) {
-            return makeErrorResponse(401, "unauthorized", requestId, { reason: "missing_bearer" });
-          }
-          const { gateway } = await manager.getOrCreateCdpGateway(leaseId, token);
+          const { gateway } = await manager.getOrCreateCdpGateway(leaseId, requireBearer(req));
           const publicWsUrl = `${toPublicWsOrigin(req)}${HTTP_V1_ROUTES.leaseCdpWs(leaseId)}`;
           const payload =
             normalizedSubPath === "/cdp/json/version"
@@ -829,14 +771,8 @@ export function createDaemonHttpServer(options: DaemonHttpServerOptions): Daemon
         }
 
         if (req.method === "GET" && subPath === "/cdp/ws") {
-          const token = extractBearerToken(req);
-          if (!token) {
-            return makeErrorResponse(401, "unauthorized", requestId, { reason: "missing_bearer" });
-          }
-          const { gateway } = await manager.getOrCreateCdpGateway(leaseId, token);
-          const upgraded = srv.upgrade(req, {
-            data: { gateway },
-          });
+          const { gateway } = await manager.getOrCreateCdpGateway(leaseId, requireBearer(req));
+          const upgraded = srv.upgrade(req, { data: { gateway } });
           if (upgraded) return undefined;
           return makeErrorResponse(400, "bad_request", requestId, { reason: "websocket_upgrade_required" });
         }

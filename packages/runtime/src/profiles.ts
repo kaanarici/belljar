@@ -108,6 +108,55 @@ function cloneRecord(record: EncryptedProfileRecord): EncryptedProfileRecord {
   return { ...record, allowedOrigins: [...record.allowedOrigins] };
 }
 
+function assertPutPreconditions(
+  existing: EncryptedProfileRecord | null,
+  record: EncryptedProfileRecord,
+  expectedVersion: number | undefined,
+): void {
+  if (existing && existing.principalId !== record.principalId) {
+    throw new ProfileAuthError(
+      "tenant_mismatch",
+      record.profileId,
+      "profile is owned by a different principal",
+    );
+  }
+  const currentVersion = existing ? existing.version : 0;
+  if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
+    throw new ProfileVersionConflictError(
+      record.principalId,
+      record.profileId,
+      expectedVersion,
+      currentVersion,
+    );
+  }
+}
+
+function unlinkQuiet(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch {
+    // ignore missing or already-removed file
+  }
+}
+
+function createExclusiveLockFile(lockPath: string, token: string): { dev: number; ino: number } {
+  const fd = openSync(lockPath, "wx", 0o600);
+  let acquired = false;
+  try {
+    writeFileSync(fd, JSON.stringify({ token, pid: process.pid, createdAtMs: Date.now() }), "utf8");
+    const st = fstatSync(fd);
+    acquired = true;
+    return { dev: st.dev, ino: st.ino };
+  } finally {
+    closeSync(fd);
+    if (!acquired) unlinkQuiet(lockPath);
+  }
+}
+
+function sameLockIdentity(a: LockSnapshot, b: LockSnapshot): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.token === b.token;
+}
+
 export class MemoryProfileStorage implements ProfileStorage {
   private readonly records = new Map<string, EncryptedProfileRecord>();
 
@@ -117,23 +166,7 @@ export class MemoryProfileStorage implements ProfileStorage {
   }
 
   put(key: string, record: EncryptedProfileRecord, expectedVersion?: number): void {
-    const existing = this.records.get(key);
-    if (existing && existing.principalId !== record.principalId) {
-      throw new ProfileAuthError(
-        "tenant_mismatch",
-        record.profileId,
-        "profile is owned by a different principal",
-      );
-    }
-    const currentVersion = existing ? existing.version : 0;
-    if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
-      throw new ProfileVersionConflictError(
-        record.principalId,
-        record.profileId,
-        expectedVersion,
-        currentVersion,
-      );
-    }
+    assertPutPreconditions(this.records.get(key) ?? null, record, expectedVersion);
     this.records.set(key, cloneRecord(record));
   }
 
@@ -248,63 +281,23 @@ export class FileProfileStorage implements ProfileStorage {
 
   private releaseOwnedLock(lockPath: string, token: string, dev: number, ino: number): void {
     const current = this.inspectLock(lockPath);
-    if (!current) return;
-    if (current.token !== token || current.dev !== dev || current.ino !== ino) {
-      return;
-    }
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // ignore if already unlinked
-    }
+    if (!current || current.token !== token || current.dev !== dev || current.ino !== ino) return;
+    unlinkQuiet(lockPath);
   }
 
   private tryRecoverStaleLock(lockPath: string, expected: LockSnapshot): boolean {
     const recoverPath = `${lockPath}.recover`;
     const recoverToken = randomBytes(16).toString("hex");
-    let recoverDev = 0;
-    let recoverIno = 0;
-
+    let recoverIdentity: { dev: number; ino: number };
     try {
-      const fd = openSync(recoverPath, "wx", 0o600);
-      let acquired = false;
-      try {
-        writeFileSync(
-          fd,
-          JSON.stringify({ token: recoverToken, pid: process.pid, createdAtMs: Date.now() }),
-          "utf8",
-        );
-        const st = fstatSync(fd);
-        recoverDev = st.dev;
-        recoverIno = st.ino;
-        acquired = true;
-      } finally {
-        closeSync(fd);
-        if (!acquired) {
-          try {
-            unlinkSync(recoverPath);
-          } catch {
-            // best-effort cleanup
-          }
-        }
-      }
+      recoverIdentity = createExclusiveLockFile(recoverPath, recoverToken);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
         const recoverSnap = this.inspectLock(recoverPath);
         if (recoverSnap && this.isLockStale(recoverSnap)) {
           const recheck = this.inspectLock(recoverPath);
-          if (
-            recheck &&
-            recheck.dev === recoverSnap.dev &&
-            recheck.ino === recoverSnap.ino &&
-            recheck.token === recoverSnap.token &&
-            this.isLockStale(recheck)
-          ) {
-            try {
-              unlinkSync(recoverPath);
-            } catch {
-              // another contender already cleaned it up
-            }
+          if (recheck && sameLockIdentity(recheck, recoverSnap) && this.isLockStale(recheck)) {
+            unlinkQuiet(recoverPath);
           }
         }
       }
@@ -314,28 +307,17 @@ export class FileProfileStorage implements ProfileStorage {
     try {
       const current = this.inspectLock(lockPath);
       if (!current) return true;
-      if (
-        current.dev !== expected.dev ||
-        current.ino !== expected.ino ||
-        current.token !== expected.token ||
-        !this.isLockStale(current)
-      ) {
-        return false;
-      }
+      if (!sameLockIdentity(current, expected) || !this.isLockStale(current)) return false;
       const staleTrashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
       try {
         renameSync(lockPath, staleTrashPath);
-        try {
-          unlinkSync(staleTrashPath);
-        } catch {
-          // best-effort trash cleanup
-        }
+        unlinkQuiet(staleTrashPath);
         return true;
       } catch {
         return false;
       }
     } finally {
-      this.releaseOwnedLock(recoverPath, recoverToken, recoverDev, recoverIno);
+      this.releaseOwnedLock(recoverPath, recoverToken, recoverIdentity.dev, recoverIdentity.ino);
     }
   }
 
@@ -345,47 +327,18 @@ export class FileProfileStorage implements ProfileStorage {
     const lockToken = randomBytes(16).toString("hex");
     const deadline = Date.now() + this.lockTimeoutMs;
     let backoffMs = 4;
-    let lockDev = 0;
-    let lockIno = 0;
+    let lockIdentity: { dev: number; ino: number };
 
     while (true) {
       try {
-        const fd = openSync(lockPath, "wx", 0o600);
-        let acquired = false;
-        try {
-          writeFileSync(
-            fd,
-            JSON.stringify({ token: lockToken, pid: process.pid, createdAtMs: Date.now() }),
-            "utf8",
-          );
-          const st = fstatSync(fd);
-          lockDev = st.dev;
-          lockIno = st.ino;
-          acquired = true;
-        } finally {
-          closeSync(fd);
-          if (!acquired) {
-            try {
-              unlinkSync(lockPath);
-            } catch {
-              // best-effort cleanup of half-written lock
-            }
-          }
-        }
+        lockIdentity = createExclusiveLockFile(lockPath, lockToken);
         break;
       } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code !== "EEXIST") {
-          throw err;
-        }
+        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
         const snap = this.inspectLock(lockPath);
-        if (snap && this.isLockStale(snap) && this.tryRecoverStaleLock(lockPath, snap)) {
-          continue;
-        }
+        if (snap && this.isLockStale(snap) && this.tryRecoverStaleLock(lockPath, snap)) continue;
         const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          throw new Error(`Timed out acquiring FileProfileStorage lock for key "${key}"`);
-        }
+        if (remaining <= 0) throw new Error(`Timed out acquiring FileProfileStorage lock for key "${key}"`);
         sleepSyncMs(Math.min(backoffMs, remaining));
         backoffMs = Math.min(40, backoffMs * 2);
       }
@@ -394,7 +347,7 @@ export class FileProfileStorage implements ProfileStorage {
     try {
       return fn();
     } finally {
-      this.releaseOwnedLock(lockPath, lockToken, lockDev, lockIno);
+      this.releaseOwnedLock(lockPath, lockToken, lockIdentity.dev, lockIdentity.ino);
     }
   }
 
@@ -403,9 +356,7 @@ export class FileProfileStorage implements ProfileStorage {
     if (!existsSync(filePath)) return null;
     try {
       const parsed = JSON.parse(readFileSync(filePath, "utf8")) as EncryptedProfileRecord;
-      if (!parsed || typeof parsed !== "object" || typeof parsed.profileId !== "string") {
-        return null;
-      }
+      if (!parsed || typeof parsed !== "object" || typeof parsed.profileId !== "string") return null;
       return cloneRecord(parsed);
     } catch {
       return null;
@@ -414,29 +365,12 @@ export class FileProfileStorage implements ProfileStorage {
 
   put(key: string, record: EncryptedProfileRecord, expectedVersion?: number): void {
     this.withKeyLock(key, () => {
-      const existing = this.get(key);
-      if (existing && existing.principalId !== record.principalId) {
-        throw new ProfileAuthError(
-          "tenant_mismatch",
-          record.profileId,
-          "profile is owned by a different principal",
-        );
-      }
-      const currentVersion = existing ? existing.version : 0;
-      if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
-        throw new ProfileVersionConflictError(
-          record.principalId,
-          record.profileId,
-          expectedVersion,
-          currentVersion,
-        );
-      }
+      assertPutPreconditions(this.get(key), record, expectedVersion);
       const targetPath = this.filePathForKey(key);
       const tempPath = join(this.directory, `.tmp-${process.pid}-${randomBytes(8).toString("hex")}.json`);
-      const payload = `${JSON.stringify(record, null, 2)}\n`;
       let renamed = false;
       try {
-        writeFileSync(tempPath, payload, { encoding: "utf8", mode: 0o600 });
+        writeFileSync(tempPath, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
         try {
           chmodSync(tempPath, 0o600);
         } catch {
@@ -445,13 +379,7 @@ export class FileProfileStorage implements ProfileStorage {
         renameSync(tempPath, targetPath);
         renamed = true;
       } finally {
-        if (!renamed) {
-          try {
-            unlinkSync(tempPath);
-          } catch {
-            // temp file may not have been created
-          }
-        }
+        if (!renamed) unlinkQuiet(tempPath);
       }
     });
   }
