@@ -6,10 +6,15 @@ import {
   type HandoffKind,
   type HandoffReason,
   type HandoffState,
+  type PortableIndexedDbDatabase,
   type PortableSessionState,
   type SessionCookieState,
 } from "@belljar/contracts";
-import { buildDetectHandoffExpression, READ_PORTABLE_STORAGE_EXPR } from "@belljar/engine/internal";
+import {
+  buildDetectHandoffExpression,
+  READ_PORTABLE_INDEXEDDB_EXPR,
+  READ_PORTABLE_STORAGE_EXPR,
+} from "@belljar/engine/internal";
 import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
 import { ActionRefusalError } from "./executor/target.ts";
 
@@ -182,6 +187,84 @@ export async function detectHandoff(
   return { needed: false, url: signals.url };
 }
 
+const STATE_COOKIES_TIMEOUT_MS = 5_000;
+const STATE_INDEXEDDB_TIMEOUT_MS = 3_000;
+
+async function withTimeoutFallback<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.catch(() => fallback),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export function buildRestoreIndexedDbScript(databases: readonly PortableIndexedDbDatabase[]): string {
+  const payload = JSON.stringify(databases);
+  return `(async () => {
+    if (typeof indexedDB === "undefined") return false;
+    const dbs = ${payload};
+    for (const dbSpec of dbs) {
+      if (!dbSpec || typeof dbSpec.name !== "string" || !dbSpec.name) continue;
+      const version = typeof dbSpec.version === "number" && dbSpec.version >= 1 ? Math.floor(dbSpec.version) : 1;
+      const stores = Array.isArray(dbSpec.stores) ? dbSpec.stores : [];
+      const db = await new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(dbSpec.name, version);
+          req.onupgradeneeded = () => {
+            const d = req.result;
+            for (const s of stores) {
+              if (!s || typeof s.name !== "string" || d.objectStoreNames.contains(s.name)) continue;
+              const opts = {};
+              if (s.keyPath !== undefined && s.keyPath !== null) opts.keyPath = s.keyPath;
+              if (s.autoIncrement) opts.autoIncrement = true;
+              d.createObjectStore(s.name, opts);
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+          req.onblocked = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      if (!db) continue;
+      try {
+        for (const s of stores) {
+          if (!s || !db.objectStoreNames.contains(s.name) || !Array.isArray(s.entries) || s.entries.length === 0) continue;
+          await new Promise((resolve) => {
+            try {
+              const tx = db.transaction(s.name, "readwrite");
+              const store = tx.objectStore(s.name);
+              const inlineKey = store.keyPath !== null && store.keyPath !== undefined;
+              for (const entry of s.entries) {
+                try {
+                  if (inlineKey || entry.key === undefined) store.put(entry.value);
+                  else store.put(entry.value, entry.key);
+                } catch {}
+              }
+              tx.oncomplete = () => resolve(true);
+              tx.onerror = () => resolve(false);
+              tx.onabort = () => resolve(false);
+            } catch {
+              resolve(false);
+            }
+          });
+        }
+      } finally {
+        try { db.close(); } catch {}
+      }
+    }
+    return true;
+  })()`;
+}
+
 export class HandoffController {
   private readonly control: BrowserControl;
   private readonly bridge: CdpSessionBridge | null;
@@ -224,18 +307,23 @@ export class HandoffController {
 
     let cookies: SessionCookieState[] = [];
     if (this.bridge) {
-      const res = await this.bridge.send<{
-        cookies?: Array<{
-          name: string;
-          value: string;
-          domain: string;
-          path: string;
-          expires?: number;
-          httpOnly?: boolean;
-          secure?: boolean;
-          sameSite?: "Strict" | "Lax" | "None";
-        }>;
-      }>("Network.getCookies", { urls: pageInfo.url.startsWith("http") ? [pageInfo.url] : [] });
+      const bridge = this.bridge;
+      const res = await withTimeoutFallback(
+        bridge.send<{
+          cookies?: Array<{
+            name: string;
+            value: string;
+            domain: string;
+            path: string;
+            expires?: number;
+            httpOnly?: boolean;
+            secure?: boolean;
+            sameSite?: "Strict" | "Lax" | "None";
+          }>;
+        }>("Network.getCookies", { urls: pageInfo.url.startsWith("http") ? [pageInfo.url] : [] }),
+        STATE_COOKIES_TIMEOUT_MS,
+        { cookies: [] },
+      );
       cookies = (res.cookies ?? []).map((c) => ({
         name: c.name,
         value: c.value,
@@ -260,6 +348,20 @@ export class HandoffController {
         });
     }
 
+    let indexedDb: PortableIndexedDbDatabase[] | undefined;
+    if (pageInfo.origin.startsWith("http")) {
+      const rawIdb = await withTimeoutFallback(
+        this.bridge
+          ? this.bridge.runReadOnlyProbe<PortableIndexedDbDatabase[]>({ kind: "portable_indexeddb" })
+          : this.control.evaluateIsolated<PortableIndexedDbDatabase[]>(READ_PORTABLE_INDEXEDDB_EXPR),
+        STATE_INDEXEDDB_TIMEOUT_MS,
+        [],
+      );
+      if (Array.isArray(rawIdb) && rawIdb.length > 0) {
+        indexedDb = rawIdb;
+      }
+    }
+
     return {
       origin: pageInfo.origin,
       url: pageInfo.url,
@@ -267,6 +369,7 @@ export class HandoffController {
       cookies,
       localStorage: pageInfo.localStorage,
       sessionStorage: pageInfo.sessionStorage,
+      ...(indexedDb ? { indexedDb } : {}),
     };
   }
 
@@ -315,6 +418,10 @@ export class HandoffController {
       } catch {}
       return true;
     })()`);
+
+    if (state.indexedDb && state.indexedDb.length > 0) {
+      await this.control.evaluateIsolated(buildRestoreIndexedDbScript(state.indexedDb));
+    }
   }
 
   private inputs = 0;

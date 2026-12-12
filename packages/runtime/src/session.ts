@@ -52,7 +52,7 @@ import {
   executeBatch,
   IdempotencyLedger,
 } from "./executor.ts";
-import { HandoffController } from "./handoff.ts";
+import { buildRestoreIndexedDbScript, HandoffController } from "./handoff.ts";
 import { dispatchHumanInput, LiveScreencast, type LiveViewerHandle } from "./live-view.ts";
 
 type GuardedControlBridge = NonNullable<ReturnType<typeof getGuardedControlBridge>>;
@@ -641,6 +641,7 @@ export class RuntimeSession {
         ...(Object.keys(state.sessionStorage).length > 0
           ? { sessionStorage: { ...state.sessionStorage } }
           : {}),
+        ...(state.indexedDb && state.indexedDb.length > 0 ? { indexedDb: state.indexedDb } : {}),
       });
     }
 
@@ -698,8 +699,10 @@ export class RuntimeSession {
     for (const entry of originsToRestore) {
       const lsKeys = Object.keys(entry.localStorage);
       const ssKeys = Object.keys(entry.sessionStorage ?? {});
-      if (lsKeys.length === 0 && ssKeys.length === 0) continue;
+      const idbDbs = entry.indexedDb ?? [];
+      if (lsKeys.length === 0 && ssKeys.length === 0 && idbDbs.length === 0) continue;
 
+      const idbSnippet = idbDbs.length > 0 ? `void (${buildRestoreIndexedDbScript(idbDbs)});` : "";
       const script = `(() => {
         if (location.origin !== ${JSON.stringify(entry.origin)}) return;
         try {
@@ -714,6 +717,7 @@ export class RuntimeSession {
             window.sessionStorage.setItem(k, String(v));
           }
         } catch {}
+        ${idbSnippet}
       })();`;
 
       if (this.bridge) {

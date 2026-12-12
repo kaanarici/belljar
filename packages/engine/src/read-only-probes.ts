@@ -10,6 +10,7 @@ export type ReadOnlyDomProbe =
   | { kind: "page_location" }
   | { kind: "handoff_signals"; httpStatus?: number }
   | { kind: "portable_storage" }
+  | { kind: "portable_indexeddb" }
   | { kind: "selector_exists"; selector: string; scope: RefScope }
   | { kind: "text_includes"; text: string }
   | {
@@ -262,6 +263,87 @@ export const READ_PORTABLE_STORAGE_EXPR = `(() => {
   };
 })()`;
 
+export const READ_PORTABLE_INDEXEDDB_EXPR = `(async () => {
+  if (typeof indexedDB === "undefined" || typeof indexedDB.databases !== "function") return [];
+  const MAX_DBS = 10;
+  const MAX_STORES = 20;
+  const MAX_ENTRIES = 500;
+  const MAX_BYTES = 1024 * 1024;
+  let usedBytes = 0;
+  const safeClone = (val) => {
+    try {
+      const s = JSON.stringify(val);
+      if (s === undefined) return { ok: false, bytes: 0, value: undefined };
+      return { ok: true, bytes: s.length, value: JSON.parse(s) };
+    } catch {
+      return { ok: false, bytes: 0, value: undefined };
+    }
+  };
+  let infos = [];
+  try {
+    infos = await indexedDB.databases();
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const info of infos.slice(0, MAX_DBS)) {
+    if (!info || typeof info.name !== "string" || !info.name) continue;
+    if (usedBytes >= MAX_BYTES) break;
+    const db = await new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(info.name);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+        req.onblocked = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (!db) continue;
+    try {
+      const storeNames = Array.from(db.objectStoreNames).slice(0, MAX_STORES);
+      const stores = [];
+      for (const storeName of storeNames) {
+        if (usedBytes >= MAX_BYTES) break;
+        const storeData = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(storeName, "readonly");
+            const store = tx.objectStore(storeName);
+            const entries = [];
+            const keyPath = store.keyPath ?? null;
+            const autoIncrement = Boolean(store.autoIncrement);
+            const cursorReq = store.openCursor();
+            cursorReq.onsuccess = () => {
+              const cursor = cursorReq.result;
+              if (!cursor || entries.length >= MAX_ENTRIES || usedBytes >= MAX_BYTES) {
+                resolve({ name: storeName, keyPath, autoIncrement, entries });
+                return;
+              }
+              const valRes = safeClone(cursor.value);
+              const keyRes = safeClone(cursor.primaryKey);
+              if (valRes.ok && usedBytes + valRes.bytes + keyRes.bytes <= MAX_BYTES) {
+                usedBytes += valRes.bytes + keyRes.bytes;
+                entries.push(keyRes.ok ? { key: keyRes.value, value: valRes.value } : { value: valRes.value });
+              }
+              cursor.continue();
+            };
+            cursorReq.onerror = () => resolve({ name: storeName, keyPath, autoIncrement, entries });
+          } catch {
+            resolve(null);
+          }
+        });
+        if (storeData) stores.push(storeData);
+      }
+      out.push({ name: db.name, version: db.version, stores });
+    } finally {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+  return out;
+})()`;
+
 const extractValueJs = (probe: Extract<ReadOnlyDomProbe, { kind: "extract" }>): string => {
   if (probe.schema) {
     return `Object.fromEntries(Object.entries(${JSON.stringify(probe.schema)}).map(([key, spec]) => [
@@ -307,6 +389,8 @@ export function buildReadOnlyProbeExpression(probe: ReadOnlyDomProbe): string {
       return buildDetectHandoffExpression(probe.httpStatus);
     case "portable_storage":
       return READ_PORTABLE_STORAGE_EXPR;
+    case "portable_indexeddb":
+      return READ_PORTABLE_INDEXEDDB_EXPR;
     case "selector_exists":
       return refProbeExpression(probe.scope, `Boolean(pick(${JSON.stringify(probe.selector)}))`);
     case "text_includes":

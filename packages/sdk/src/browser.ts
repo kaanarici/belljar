@@ -545,9 +545,12 @@ export class BelljarBrowser {
     try {
       const handoff = session.handoff();
       const hasStorage =
-        Object.keys(state.localStorage).length + Object.keys(state.sessionStorage).length > 0;
+        Object.keys(state.localStorage).length +
+          Object.keys(state.sessionStorage).length +
+          (state.indexedDb?.length ?? 0) >
+        0;
       if (state.cookies.length > 0) {
-        await handoff.importState({ ...state, localStorage: {}, sessionStorage: {} });
+        await handoff.importState({ ...state, localStorage: {}, sessionStorage: {}, indexedDb: [] });
       }
       if (isNavigable(state.url)) {
         const documentUrl = state.url.split("#", 1)[0] ?? state.url;

@@ -25,6 +25,7 @@ export {
 export {
   buildDetectHandoffExpression,
   buildReadOnlyProbeExpression,
+  READ_PORTABLE_INDEXEDDB_EXPR,
   READ_PORTABLE_STORAGE_EXPR,
   type ReadOnlyDomProbe,
 } from "./read-only-probes.ts";

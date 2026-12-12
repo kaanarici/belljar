@@ -488,6 +488,24 @@ export interface SessionCookieState {
   sameSite?: "Strict" | "Lax" | "None";
 }
 
+export interface PortableIndexedDbEntry {
+  key?: unknown;
+  value: unknown;
+}
+
+export interface PortableIndexedDbStore {
+  name: string;
+  keyPath?: string | string[] | null;
+  autoIncrement?: boolean;
+  entries: PortableIndexedDbEntry[];
+}
+
+export interface PortableIndexedDbDatabase {
+  name: string;
+  version: number;
+  stores: PortableIndexedDbStore[];
+}
+
 export interface PortableSessionState {
   origin: string;
   url: string;
@@ -495,6 +513,7 @@ export interface PortableSessionState {
   cookies: SessionCookieState[];
   localStorage: Record<string, string>;
   sessionStorage: Record<string, string>;
+  indexedDb?: PortableIndexedDbDatabase[];
 }
 
 export interface HandoffEvent {
@@ -681,6 +700,7 @@ export interface ProfileOriginStorage {
   origin: string;
   localStorage: Record<string, string>;
   sessionStorage?: Record<string, string>;
+  indexedDb?: PortableIndexedDbDatabase[];
 }
 
 export interface ProfileBundleData {
