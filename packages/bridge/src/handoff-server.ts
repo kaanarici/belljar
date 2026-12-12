@@ -28,6 +28,9 @@ import {
 } from "@belljar/engine/internal";
 
 const HANDOFF_UI_TEMPLATE = readFileSync(new URL("./handoff-ui.html", import.meta.url), "utf8");
+const HANDOFF_UI_CSP =
+  "default-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'";
+const NO_STORE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 
 const DEFAULT_HANDOFF_TTL_MS = 5 * 60_000;
 const MAX_JSON_BODY_BYTES = 64 * 1024;
@@ -35,6 +38,7 @@ const MAX_COORD = 16_384;
 const MAX_SCROLL_DELTA = 16_384;
 const MAX_TEXT_LENGTH = 4_096;
 const MAX_KEY_LENGTH = 64;
+const MAX_SNAPSHOT_LIMIT = 2_000;
 
 export interface HandoffPageSnapshot extends PageSnapshot {
   handoffId: string;
@@ -116,20 +120,23 @@ export interface HandoffServer {
   close(): Promise<void>;
 }
 
+type Failure = { ok: false; status: number; reason: string };
+type Outcome = { ok: true } | Failure;
+type ProfileOutcome = Pick<HandoffResolution, "profileSaved" | "profileMetadata">;
+
+const OK = { ok: true } as const;
+
 function isCrossOriginBrowserMutation(req: http.IncomingMessage, serverOrigin: string): boolean {
-  const originHeader =
-    typeof req.headers.origin === "string" ? req.headers.origin.trim().toLowerCase() : undefined;
-  if (originHeader !== undefined && originHeader !== serverOrigin) {
-    return true;
-  }
-  const secFetchSite =
-    typeof req.headers["sec-fetch-site"] === "string"
-      ? req.headers["sec-fetch-site"].trim().toLowerCase()
-      : undefined;
-  if (secFetchSite !== undefined && secFetchSite !== "same-origin" && secFetchSite !== "none") {
-    return true;
-  }
-  return false;
+  const header = (name: string): string | undefined => {
+    const value = req.headers[name];
+    return typeof value === "string" ? value.trim().toLowerCase() : undefined;
+  };
+  const origin = header("origin");
+  const secFetchSite = header("sec-fetch-site");
+  return (
+    (origin !== undefined && origin !== serverOrigin) ||
+    (secFetchSite !== undefined && secFetchSite !== "same-origin" && secFetchSite !== "none")
+  );
 }
 
 function writeJson(
@@ -142,34 +149,29 @@ function writeJson(
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store",
-    "referrer-policy": "no-referrer",
+    ...NO_STORE_HEADERS,
     ...extraHeaders,
   });
   res.end(payload);
 }
 
-type JsonObjectParseResult =
-  | { ok: true; value: Record<string, unknown> }
-  | { ok: false; status: number; reason: string };
+function errorReason(error: unknown): string {
+  return redactUrl(error instanceof Error ? error.message : String(error));
+}
 
 async function readJsonObjectBody(
   req: http.IncomingMessage,
   allowEmpty: boolean,
-): Promise<JsonObjectParseResult> {
-  const rawResult = await new Promise<
-    { ok: true; text: string } | { ok: false; status: number; reason: string }
-  >((resolve) => {
+): Promise<{ ok: true; value: Record<string, unknown> } | Failure> {
+  const rawResult = await new Promise<{ ok: true; text: string } | Failure>((resolve) => {
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
-
-    const finish = (result: { ok: true; text: string } | { ok: false; status: number; reason: string }) => {
+    const finish = (result: { ok: true; text: string } | Failure) => {
       if (settled) return;
       settled = true;
       resolve(result);
     };
-
     req.on("data", (chunk: Buffer | string) => {
       if (settled) return;
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
@@ -180,36 +182,24 @@ async function readJsonObjectBody(
       }
       chunks.push(buf);
     });
-
-    req.on("end", () => {
-      finish({ ok: true, text: Buffer.concat(chunks).toString("utf8") });
-    });
-
-    req.on("error", () => {
-      finish({ ok: false, status: 400, reason: "request_body_error" });
-    });
-
-    req.on("aborted", () => {
-      finish({ ok: false, status: 400, reason: "request_aborted" });
-    });
+    req.on("end", () => finish({ ok: true, text: Buffer.concat(chunks).toString("utf8") }));
+    req.on("error", () => finish({ ok: false, status: 400, reason: "request_body_error" }));
+    req.on("aborted", () => finish({ ok: false, status: 400, reason: "request_aborted" }));
   });
 
   if (!rawResult.ok) return rawResult;
   if (rawResult.text.trim().length === 0) {
     return allowEmpty ? { ok: true, value: {} } : { ok: false, status: 400, reason: "empty_json_body" };
   }
-
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawResult.text);
   } catch {
     return { ok: false, status: 400, reason: "invalid_json" };
   }
-
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { ok: false, status: 400, reason: "expected_json_object" };
   }
-
   return { ok: true, value: parsed as Record<string, unknown> };
 }
 
@@ -218,12 +208,7 @@ function isValidCoord(value: unknown): value is number {
 }
 
 function isValidScrollDelta(value: unknown): value is number {
-  return (
-    typeof value === "number" &&
-    Number.isFinite(value) &&
-    value >= -MAX_SCROLL_DELTA &&
-    value <= MAX_SCROLL_DELTA
-  );
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_SCROLL_DELTA;
 }
 
 function validateInputEvent(
@@ -232,9 +217,7 @@ function validateInputEvent(
   defaultY: number,
 ): { ok: true; event: HandoffInputEvent } | { ok: false; reason: string } {
   const type = body.type;
-  if (typeof type !== "string") {
-    return { ok: false, reason: "missing_input_type" };
-  }
+  if (typeof type !== "string") return { ok: false, reason: "missing_input_type" };
 
   if (type === "click") {
     if (!isValidCoord(body.x) || !isValidCoord(body.y)) {
@@ -248,76 +231,47 @@ function validateInputEvent(
     if (typeof clickCount !== "number" || !Number.isInteger(clickCount) || clickCount < 1 || clickCount > 3) {
       return { ok: false, reason: "invalid_click_count" };
     }
-    return {
-      ok: true,
-      event: {
-        type: "click",
-        x: Math.round(body.x),
-        y: Math.round(body.y),
-        button,
-        clickCount,
-      },
-    };
+    const event = { type, x: Math.round(body.x), y: Math.round(body.y), button, clickCount } as const;
+    return { ok: true, event };
   }
 
   if (type === "move") {
     if (!isValidCoord(body.x) || !isValidCoord(body.y)) {
       return { ok: false, reason: "invalid_move_coordinates" };
     }
-    return {
-      ok: true,
-      event: {
-        type: "move",
-        x: Math.round(body.x),
-        y: Math.round(body.y),
-      },
-    };
+    return { ok: true, event: { type, x: Math.round(body.x), y: Math.round(body.y) } };
   }
 
   if (type === "scroll") {
-    if (!isValidScrollDelta(body.deltaY)) {
-      return { ok: false, reason: "invalid_scroll_deltaY" };
-    }
+    if (!isValidScrollDelta(body.deltaY)) return { ok: false, reason: "invalid_scroll_deltaY" };
     const deltaX = body.deltaX === undefined ? 0 : body.deltaX;
-    if (!isValidScrollDelta(deltaX)) {
-      return { ok: false, reason: "invalid_scroll_deltaX" };
-    }
+    if (!isValidScrollDelta(deltaX)) return { ok: false, reason: "invalid_scroll_deltaX" };
     const x = body.x === undefined ? defaultX : body.x;
     const y = body.y === undefined ? defaultY : body.y;
-    if (!isValidCoord(x) || !isValidCoord(y)) {
-      return { ok: false, reason: "invalid_scroll_coordinates" };
-    }
-    return {
-      ok: true,
-      event: {
-        type: "scroll",
-        x: Math.round(x),
-        y: Math.round(y),
-        deltaX,
-        deltaY: body.deltaY,
-      },
-    };
+    if (!isValidCoord(x) || !isValidCoord(y)) return { ok: false, reason: "invalid_scroll_coordinates" };
+    const event = { type, x: Math.round(x), y: Math.round(y), deltaX, deltaY: body.deltaY } as const;
+    return { ok: true, event };
   }
 
   if (type === "type") {
     if (typeof body.text !== "string" || body.text.length === 0 || body.text.length > MAX_TEXT_LENGTH) {
       return { ok: false, reason: "invalid_type_text" };
     }
-    return { ok: true, event: { type: "type", text: body.text } };
+    return { ok: true, event: { type, text: body.text } };
   }
 
   if (type === "key") {
     if (typeof body.key !== "string" || body.key.length === 0 || body.key.length > MAX_KEY_LENGTH) {
       return { ok: false, reason: "invalid_key" };
     }
-    return { ok: true, event: { type: "key", key: body.key } };
+    return { ok: true, event: { type, key: body.key } };
   }
 
   if (type === "navigate") {
     if (body.action !== "back" && body.action !== "forward" && body.action !== "reload") {
       return { ok: false, reason: "invalid_navigate_action" };
     }
-    return { ok: true, event: { type: "navigate", action: body.action } };
+    return { ok: true, event: { type, action: body.action } };
   }
 
   return { ok: false, reason: "unsupported_input_type" };
@@ -327,12 +281,8 @@ function redactSnapshotHref(rawHref: string): string {
   if (rawHref.startsWith("http://") || rawHref.startsWith("https://") || rawHref.startsWith("/")) {
     return redactUrl(rawHref);
   }
-  if (rawHref.startsWith("?")) {
-    return redactUrl(`/${rawHref}`).slice(1);
-  }
-  if (rawHref.startsWith("#")) {
-    return "#REDACTED";
-  }
+  if (rawHref.startsWith("?")) return redactUrl(`/${rawHref}`).slice(1);
+  if (rawHref.startsWith("#")) return "#REDACTED";
   return rawHref;
 }
 
@@ -340,75 +290,49 @@ function parseSnapshotQuery(
   searchParams: URLSearchParams,
 ): { ok: true; options: SnapshotOptions } | { ok: false; reason: string } {
   const options: SnapshotOptions = {};
-  const maxNodesRaw = searchParams.get("maxNodes");
-  if (maxNodesRaw !== null) {
-    if (!/^\d+$/.test(maxNodesRaw)) return { ok: false, reason: "invalid_maxNodes" };
-    const maxNodes = Number.parseInt(maxNodesRaw, 10);
-    if (maxNodes < 1 || maxNodes > 2_000) return { ok: false, reason: "invalid_maxNodes" };
-    options.maxNodes = maxNodes;
+  for (const key of ["maxNodes", "maxTextLength"] as const) {
+    const raw = searchParams.get(key);
+    if (raw === null) continue;
+    const value = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : 0;
+    if (value < 1 || value > MAX_SNAPSHOT_LIMIT) return { ok: false, reason: `invalid_${key}` };
+    options[key] = value;
   }
-  const maxTextRaw = searchParams.get("maxTextLength");
-  if (maxTextRaw !== null) {
-    if (!/^\d+$/.test(maxTextRaw)) return { ok: false, reason: "invalid_maxTextLength" };
-    const maxTextLength = Number.parseInt(maxTextRaw, 10);
-    if (maxTextLength < 1 || maxTextLength > 2_000) {
-      return { ok: false, reason: "invalid_maxTextLength" };
-    }
-    options.maxTextLength = maxTextLength;
-  }
-  const includeTextRaw = searchParams.get("includeText");
-  if (includeTextRaw !== null) {
-    if (includeTextRaw === "true" || includeTextRaw === "1") {
-      options.includeText = true;
-    } else if (includeTextRaw === "false" || includeTextRaw === "0") {
-      options.includeText = false;
-    } else {
+  const includeText = searchParams.get("includeText");
+  if (includeText !== null) {
+    if (!["true", "1", "false", "0"].includes(includeText))
       return { ok: false, reason: "invalid_includeText" };
-    }
+    options.includeText = includeText === "true" || includeText === "1";
   }
   return { ok: true, options };
 }
 
 function sanitizeHandoffSnapshot(
   raw: RawSnapshotResult,
-  meta: {
-    handoffId: string;
-    leaseId: string;
-    snapshotId: number;
-    snapshotMs: number;
-    capturedAtMs: number;
-  },
+  meta: { handoffId: string; leaseId: string; snapshotId: number; snapshotMs: number; capturedAtMs: number },
 ): HandoffPageSnapshot {
   const redactedUrl = redactUrl(raw.url);
   const hrefReplacements = new Map<string, string>();
-  const sanitizedNodes: Record<string, SnapshotNode> = {};
+  const nodes: Record<string, SnapshotNode> = {};
   for (const [ref, node] of Object.entries(raw.nodes)) {
-    if (node.href) {
-      const safeHref = redactSnapshotHref(node.href);
-      if (safeHref !== node.href) {
-        hrefReplacements.set(node.href, safeHref);
-      }
-      sanitizedNodes[ref] = { ...node, href: safeHref };
-    } else {
-      sanitizedNodes[ref] = node;
+    if (!node.href) {
+      nodes[ref] = node;
+      continue;
     }
+    const safeHref = redactSnapshotHref(node.href);
+    if (safeHref !== node.href) hrefReplacements.set(node.href, safeHref);
+    nodes[ref] = { ...node, href: safeHref };
   }
 
-  const sanitizedLines = raw.lines.map((line, index) => {
-    if (index === 0) {
-      return `page "${raw.title}" (${redactedUrl})`;
-    }
-    let next = line;
-    for (const [origHref, safeHref] of hrefReplacements) {
-      if (next.includes(`href=${origHref}`)) {
+  const tree = raw.lines
+    .map((line, index) => {
+      if (index === 0) return `page "${raw.title}" (${redactedUrl})`;
+      let next = line;
+      for (const [origHref, safeHref] of hrefReplacements) {
         next = next.replaceAll(`href=${origHref}`, `href=${safeHref}`);
       }
-    }
-    return next;
-  });
-
-  const tree = sanitizedLines.join("\n");
-  const estimatedTokens = tree ? Math.ceil(tree.length / 4) : 0;
+      return next;
+    })
+    .join("\n");
 
   return attachSnapshotHelpers({
     handoffId: meta.handoffId,
@@ -418,11 +342,11 @@ function sanitizeHandoffSnapshot(
     redactedUrl,
     title: raw.title,
     tree,
-    nodes: sanitizedNodes,
+    nodes,
     nodeCount: raw.nodeCount,
     interactiveCount: raw.interactiveCount,
     diffMode: "full",
-    estimatedTokens,
+    estimatedTokens: tree ? Math.ceil(tree.length / 4) : 0,
     savedTokens: 0,
     webMcpTools: [],
     snapshotMs: meta.snapshotMs,
@@ -453,20 +377,20 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
   handle.assertControlMutation("handoff");
 
   const now = Date.now();
-  const requestedTtl = options.ttlMs ?? DEFAULT_HANDOFF_TTL_MS;
-  const expiresAtMs = Math.min(handle.deadlineMs, now + requestedTtl);
+  const expiresAtMs = Math.min(handle.deadlineMs, now + (options.ttlMs ?? DEFAULT_HANDOFF_TTL_MS));
   if (expiresAtMs <= now) {
     throw new Error(`Lease ${options.leaseId} deadline has already elapsed`);
   }
 
   const handoffId = `ho_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+  const leaseId = options.leaseId;
   const reason: HandoffReason = options.reason ?? "manual";
   const { token, tokenHash } = generateScopedTokenSecret("handoff");
-  const quality = Math.min(100, Math.max(10, options.quality ?? 70));
   const maxWidth = options.maxWidth ?? 1280;
   const maxHeight = options.maxHeight ?? 720;
-  const everyNthFrame = Math.max(1, options.everyNthFrame ?? 1);
   const profileSaveAvailable = Boolean(options.profileSaveAvailable);
+  // sessionId follows the active tab, so read it fresh for every call.
+  const session = () => ({ scope: "session" as const, sessionId: handle.sessionId });
 
   let status: HandoffEndpointStatus = "paused";
   let tokenRevoked = false;
@@ -490,18 +414,25 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
     };
   });
 
+  const buildResolution = (
+    next: HandoffResolution["status"],
+    redactedUrl: string,
+    profile: ProfileOutcome = { profileSaved: false },
+  ): HandoffResolution => ({
+    handoffId,
+    leaseId,
+    status: next,
+    reason,
+    redactedUrl,
+    resolvedAtMs: Date.now(),
+    ...profile,
+  });
+
   const emitAudit = (
     event: Omit<HandoffAuditEvent, "handoffId" | "leaseId" | "generation" | "atMs">,
   ): void => {
-    if (!options.onAudit) return;
     try {
-      options.onAudit({
-        ...event,
-        handoffId,
-        leaseId: options.leaseId,
-        generation: options.generation,
-        atMs: Date.now(),
-      });
+      options.onAudit?.({ ...event, handoffId, leaseId, generation: options.generation, atMs: Date.now() });
     } catch {
       // ignore audit listener errors
     }
@@ -509,9 +440,7 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
 
   const readRedactedPageUrl = async (): Promise<string> => {
     try {
-      const meta = await handle.runReadOnlyProbe<{ url: string; title: string }>({
-        kind: "page_location",
-      });
+      const meta = await handle.runReadOnlyProbe<{ url: string; title: string }>({ kind: "page_location" });
       if (meta?.url) {
         lastRedactedUrl = redactUrl(meta.url);
         return lastRedactedUrl;
@@ -523,12 +452,9 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
       const tree = await handle.dispatchGuardedCdp<{ frameTree?: { frame?: { url?: string } } }>(
         "Page.getFrameTree",
         undefined,
-        { scope: "session", sessionId: handle.sessionId },
+        session(),
       );
-      if (tree.frameTree?.frame?.url) {
-        lastRedactedUrl = redactUrl(tree.frameTree.frame.url);
-        return lastRedactedUrl;
-      }
+      if (tree.frameTree?.frame?.url) lastRedactedUrl = redactUrl(tree.frameTree.frame.url);
     } catch {
       // keep cached redacted URL
     }
@@ -540,11 +466,10 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
       const metrics = await handle.dispatchGuardedCdp<{
         cssLayoutViewport?: { clientWidth?: number; clientHeight?: number };
         layoutViewport?: { clientWidth?: number; clientHeight?: number };
-      }>("Page.getLayoutMetrics", undefined, { scope: "session", sessionId: handle.sessionId });
+      }>("Page.getLayoutMetrics", undefined, session());
       const vp = metrics.cssLayoutViewport ?? metrics.layoutViewport;
-      if (typeof vp?.clientWidth === "number" && vp.clientWidth > 0) {
+      if (typeof vp?.clientWidth === "number" && vp.clientWidth > 0)
         viewportWidth = Math.round(vp.clientWidth);
-      }
       if (typeof vp?.clientHeight === "number" && vp.clientHeight > 0) {
         viewportHeight = Math.round(vp.clientHeight);
       }
@@ -569,22 +494,19 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
     if (tokenRevoked) return { ok: false, reason: "token_revoked" };
     if (Date.now() > expiresAtMs) return { ok: false, reason: "token_expired" };
     if (!isLeaseActive()) return { ok: false, reason: "lease_inactive" };
-    if (!rawToken || rawToken.trim().length === 0) {
-      return { ok: false, reason: "missing_handoff_token" };
-    }
-    const candidateHash = hashScopedToken(rawToken);
-    if (!safeTokenHashEqual(tokenHash, candidateHash)) {
+    if (!rawToken || rawToken.trim().length === 0) return { ok: false, reason: "missing_handoff_token" };
+    if (!safeTokenHashEqual(tokenHash, hashScopedToken(rawToken))) {
       return { ok: false, reason: "invalid_handoff_token" };
     }
-    return { ok: true };
+    return OK;
   };
 
   const hub = new ScreencastHub({
     handle,
-    quality,
+    quality: Math.min(100, Math.max(10, options.quality ?? 70)),
     maxWidth,
     maxHeight,
-    everyNthFrame,
+    everyNthFrame: Math.max(1, options.everyNthFrame ?? 1),
     initialWidth: viewportWidth,
     initialHeight: viewportHeight,
     canBroadcast: () =>
@@ -599,145 +521,83 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
   });
   await hub.start();
 
-  const dispatchInput = async (
-    rawToken: string,
-    event: HandoffInputEvent,
-  ): Promise<{ ok: true } | { ok: false; status: number; reason: string }> => {
-    const assertStillAllowed = (): { ok: true } | { ok: false; status: number; reason: string } => {
+  const dispatchInput = async (rawToken: string, event: HandoffInputEvent): Promise<Outcome> => {
+    const assertStillAllowed = (): Outcome => {
       const auth = verifyAuth(rawToken);
       if (!auth.ok) return { ok: false, status: 401, reason: auth.reason };
-      if (status !== "paused") {
-        return { ok: false, status: 409, reason: "handoff_not_paused" };
-      }
-      return { ok: true };
+      return status === "paused" ? OK : { ok: false, status: 409, reason: "handoff_not_paused" };
     };
-
-    const sessionOpts = { scope: "session" as const, sessionId: handle.sessionId };
-
-    if (event.type === "click") {
-      const button = event.button ?? "left";
-      const clickCount = event.clickCount ?? 1;
-      const buttons = button === "left" ? 1 : button === "right" ? 2 : 4;
-
-      let check = assertStillAllowed();
-      if (!check.ok) return check;
-      await handle.dispatchGuardedCdp(
-        "Input.dispatchMouseEvent",
-        { type: "mouseMoved", x: event.x, y: event.y, buttons: 0 },
-        sessionOpts,
-      );
-
-      check = assertStillAllowed();
-      if (!check.ok) return check;
-      await handle.dispatchGuardedCdp(
-        "Input.dispatchMouseEvent",
-        { type: "mousePressed", x: event.x, y: event.y, button, buttons, clickCount },
-        sessionOpts,
-      );
-
-      check = assertStillAllowed();
-      if (!check.ok) return check;
-      await handle.dispatchGuardedCdp(
-        "Input.dispatchMouseEvent",
-        { type: "mouseReleased", x: event.x, y: event.y, button, buttons: 0, clickCount },
-        sessionOpts,
-      );
-      return { ok: true };
-    }
-
-    if (event.type === "move") {
-      const check = assertStillAllowed();
-      if (!check.ok) return check;
-      await handle.dispatchGuardedCdp(
-        "Input.dispatchMouseEvent",
-        { type: "mouseMoved", x: event.x, y: event.y, buttons: 0 },
-        sessionOpts,
-      );
-      return { ok: true };
-    }
-
-    if (event.type === "scroll") {
-      const check = assertStillAllowed();
-      if (!check.ok) return check;
-      await handle.dispatchGuardedCdp(
-        "Input.dispatchMouseEvent",
-        {
-          type: "mouseWheel",
-          x: event.x ?? Math.round(viewportWidth / 2),
-          y: event.y ?? Math.round(viewportHeight / 2),
-          deltaX: event.deltaX ?? 0,
-          deltaY: event.deltaY,
-        },
-        sessionOpts,
-      );
-      return { ok: true };
-    }
-
-    if (event.type === "type") {
-      const check = assertStillAllowed();
-      if (!check.ok) return check;
-      await handle.dispatchGuardedCdp("Input.insertText", { text: event.text }, sessionOpts);
-      return { ok: true };
-    }
-
-    if (event.type === "navigate") {
-      const check = assertStillAllowed();
-      if (!check.ok) return check;
-      if (event.action === "reload") {
-        await handle.dispatchGuardedCdp("Page.reload", {}, sessionOpts);
-        return { ok: true };
+    const sessionOpts = session();
+    // Re-check auth and pause state before every CDP call so a revoke mid-gesture stops it.
+    const send = async (...calls: Array<[method: string, params: Record<string, unknown>]>) => {
+      for (const [method, params] of calls) {
+        const check = assertStillAllowed();
+        if (!check.ok) return check;
+        await handle.dispatchGuardedCdp(method, params, sessionOpts);
       }
-      const history = await handle.dispatchGuardedCdp<{
-        currentIndex?: number;
-        entries?: Array<{ id?: number }>;
-      }>("Page.getNavigationHistory", {}, sessionOpts);
-      const idx = typeof history.currentIndex === "number" ? history.currentIndex : -1;
-      const entries = Array.isArray(history.entries) ? history.entries : [];
-      const nextIdx = event.action === "back" ? idx - 1 : idx + 1;
-      const target = nextIdx >= 0 && nextIdx < entries.length ? entries[nextIdx] : undefined;
-      if (target && typeof target.id === "number") {
-        const recheck = assertStillAllowed();
-        if (!recheck.ok) return recheck;
-        await handle.dispatchGuardedCdp("Page.navigateToHistoryEntry", { entryId: target.id }, sessionOpts);
+      return OK;
+    };
+    const mouse = "Input.dispatchMouseEvent";
+
+    switch (event.type) {
+      case "click": {
+        const { x, y } = event;
+        const button = event.button ?? "left";
+        const clickCount = event.clickCount ?? 1;
+        const buttons = button === "left" ? 1 : button === "right" ? 2 : 4;
+        return send(
+          [mouse, { type: "mouseMoved", x, y, buttons: 0 }],
+          [mouse, { type: "mousePressed", x, y, button, buttons, clickCount }],
+          [mouse, { type: "mouseReleased", x, y, button, buttons: 0, clickCount }],
+        );
       }
-      return { ok: true };
+      case "move":
+        return send([mouse, { type: "mouseMoved", x: event.x, y: event.y, buttons: 0 }]);
+      case "scroll":
+        return send([
+          mouse,
+          {
+            type: "mouseWheel",
+            x: event.x ?? Math.round(viewportWidth / 2),
+            y: event.y ?? Math.round(viewportHeight / 2),
+            deltaX: event.deltaX ?? 0,
+            deltaY: event.deltaY,
+          },
+        ]);
+      case "type":
+        return send(["Input.insertText", { text: event.text }]);
+      case "navigate": {
+        if (event.action === "reload") return send(["Page.reload", {}]);
+        const check = assertStillAllowed();
+        if (!check.ok) return check;
+        const history = await handle.dispatchGuardedCdp<{
+          currentIndex?: number;
+          entries?: Array<{ id?: number }>;
+        }>("Page.getNavigationHistory", {}, sessionOpts);
+        const idx = typeof history.currentIndex === "number" ? history.currentIndex : -1;
+        const entries = Array.isArray(history.entries) ? history.entries : [];
+        const target = entries[event.action === "back" ? idx - 1 : idx + 1];
+        if (typeof target?.id !== "number") return OK;
+        return send(["Page.navigateToHistoryEntry", { entryId: target.id }]);
+      }
     }
 
     const desc = resolveKeyDescriptor(event.key);
-    let check = assertStillAllowed();
-    if (!check.ok) return check;
-    if (desc.insertTextOnly && desc.text) {
-      await handle.dispatchGuardedCdp("Input.insertText", { text: desc.text }, sessionOpts);
-      return { ok: true };
-    }
+    if (desc.insertTextOnly && desc.text) return send(["Input.insertText", { text: desc.text }]);
+    const key = { key: desc.key, code: desc.code, windowsVirtualKeyCode: desc.keyCode };
     const modifiers = desc.shift ? CDP_MODIFIER_SHIFT : 0;
-    await handle.dispatchGuardedCdp(
-      "Input.dispatchKeyEvent",
-      {
-        type: desc.text ? "keyDown" : "rawKeyDown",
-        key: desc.key,
-        code: desc.code,
-        windowsVirtualKeyCode: desc.keyCode,
-        modifiers,
-        ...(desc.text ? { text: desc.text, unmodifiedText: desc.unmodifiedText ?? desc.text } : {}),
-      },
-      sessionOpts,
+    return send(
+      [
+        "Input.dispatchKeyEvent",
+        {
+          type: desc.text ? "keyDown" : "rawKeyDown",
+          ...key,
+          modifiers,
+          ...(desc.text ? { text: desc.text, unmodifiedText: desc.unmodifiedText ?? desc.text } : {}),
+        },
+      ],
+      ["Input.dispatchKeyEvent", { type: "keyUp", ...key, modifiers }],
     );
-
-    check = assertStillAllowed();
-    if (!check.ok) return check;
-    await handle.dispatchGuardedCdp(
-      "Input.dispatchKeyEvent",
-      {
-        type: "keyUp",
-        key: desc.key,
-        code: desc.code,
-        windowsVirtualKeyCode: desc.keyCode,
-        modifiers,
-      },
-      sessionOpts,
-    );
-    return { ok: true };
   };
 
   const basePath = `/handoff/${handoffId}`;
@@ -749,88 +609,71 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
   const inputPath = `${basePath}/input`;
   const resumePath = `${basePath}/resume`;
   const cancelPath = `${basePath}/cancel`;
+  const getPaths = new Set([basePath, viewPath, statusPath, streamPath, framePath, snapshotPath]);
+  const mutationPaths = new Set([inputPath, resumePath, cancelPath]);
 
   const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     const safePath = redactUrl(`${parsedUrl.pathname}${parsedUrl.search}`);
     const pathname = parsedUrl.pathname;
     const method = (req.method ?? "GET").toUpperCase();
+    const isMutationPath = mutationPaths.has(pathname);
+    const allowedMethod = isMutationPath ? "POST" : getPaths.has(pathname) ? "GET" : undefined;
+    const fail = (code: number, error: string, reason: string) => writeJson(res, code, { error, reason });
+    const rejectMethod = (allow: string) => writeJson(res, 405, { error: "method_not_allowed" }, { allow });
+    const serveUi = (path: string) => {
+      emitAudit({ type: "ui_served", path });
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        ...NO_STORE_HEADERS,
+        "x-frame-options": "DENY",
+        "content-security-policy": HANDOFF_UI_CSP,
+      });
+      res.end(HANDOFF_UI_TEMPLATE);
+    };
 
-    if (
-      (pathname === inputPath || pathname === resumePath || pathname === cancelPath) &&
-      method === "POST" &&
-      isCrossOriginBrowserMutation(req, serverOrigin)
-    ) {
+    if (isMutationPath && method === "POST" && isCrossOriginBrowserMutation(req, serverOrigin)) {
       emitAudit({ type: "http_rejected", path: safePath, reason: "cross_origin_mutation_blocked" });
-      writeJson(res, 403, { error: "forbidden", reason: "cross_origin_mutation_blocked" });
-      return;
+      return fail(403, "forbidden", "cross_origin_mutation_blocked");
     }
 
     if (pathname === viewPath) {
-      if (method !== "GET") {
-        writeJson(res, 405, { error: "method_not_allowed" }, { allow: "GET" });
-        return;
-      }
+      if (method !== "GET") return rejectMethod("GET");
       if (closed || tokenRevoked || Date.now() > expiresAtMs || !isLeaseActive()) {
         emitAudit({ type: "http_rejected", path: viewPath, reason: "handoff_inactive" });
-        writeJson(res, 401, { error: "unauthorized", reason: "handoff_inactive" });
-        return;
+        return fail(401, "unauthorized", "handoff_inactive");
       }
-      emitAudit({ type: "ui_served", path: viewPath });
-      res.writeHead(200, {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-        "referrer-policy": "no-referrer",
-        "x-frame-options": "DENY",
-        "content-security-policy":
-          "default-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'",
-      });
-      res.end(HANDOFF_UI_TEMPLATE);
-      return;
+      return serveUi(viewPath);
     }
 
-    const isMutationPath = pathname === inputPath || pathname === resumePath || pathname === cancelPath;
     const rawToken = extractRequestToken(req, parsedUrl, !isMutationPath);
-
     const auth = verifyAuth(rawToken);
     if (!auth.ok) {
       emitAudit({ type: "http_rejected", path: safePath, reason: auth.reason });
-      writeJson(res, 401, { error: "unauthorized", reason: auth.reason });
-      return;
+      return fail(401, "unauthorized", auth.reason);
     }
+    if (allowedMethod !== undefined && method !== allowedMethod) return rejectMethod(allowedMethod);
 
-    if (pathname === basePath) {
-      if (method !== "GET") {
-        writeJson(res, 405, { error: "method_not_allowed" }, { allow: "GET" });
-        return;
-      }
-      emitAudit({ type: "ui_served", path: basePath });
-      res.writeHead(200, {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-        "referrer-policy": "no-referrer",
-        "x-frame-options": "DENY",
-        "content-security-policy":
-          "default-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'",
-      });
-      res.end(HANDOFF_UI_TEMPLATE);
-      return;
-    }
+    // Re-verify after every await: the token can be revoked or expire while we wait.
+    const reauth = (): boolean => {
+      const check = verifyAuth(rawToken);
+      if (!check.ok) fail(401, "unauthorized", check.reason);
+      return check.ok;
+    };
+    const notPaused = (): boolean => {
+      const blocked = status !== "paused" || resolving;
+      if (blocked) fail(409, "conflict", "handoff_not_paused");
+      return blocked;
+    };
+
+    if (pathname === basePath) return serveUi(basePath);
 
     if (pathname === statusPath) {
-      if (method !== "GET") {
-        writeJson(res, 405, { error: "method_not_allowed" }, { allow: "GET" });
-        return;
-      }
       const redactedUrl = await readRedactedPageUrl();
-      const postAuth = verifyAuth(rawToken);
-      if (!postAuth.ok) {
-        writeJson(res, 401, { error: "unauthorized", reason: postAuth.reason });
-        return;
-      }
+      if (!reauth()) return;
       const snapshot: HandoffStatusSnapshot = {
         handoffId,
-        leaseId: options.leaseId,
+        leaseId,
         status,
         reason,
         redactedUrl,
@@ -839,23 +682,13 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
         viewport: { width: viewportWidth, height: viewportHeight },
         profileSaveAvailable,
       };
-      writeJson(res, 200, snapshot);
-      return;
+      return writeJson(res, 200, snapshot);
     }
 
     if (pathname === framePath) {
-      if (method !== "GET") {
-        writeJson(res, 405, { error: "method_not_allowed" }, { allow: "GET" });
-        return;
-      }
-      const wantFresh = parsedUrl.searchParams.get("fresh") === "1";
-      if (!hub.latestFrame || wantFresh) {
+      if (!hub.latestFrame || parsedUrl.searchParams.get("fresh") === "1") {
         await hub.captureOnDemand();
-        const postAuth = verifyAuth(rawToken);
-        if (!postAuth.ok) {
-          writeJson(res, 401, { error: "unauthorized", reason: postAuth.reason });
-          return;
-        }
+        if (!reauth()) return;
       }
       const frame = hub.latestFrame;
       if (!frame) {
@@ -866,8 +699,7 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
       const bytes = Buffer.from(frame.data, "base64");
       res.writeHead(200, {
         "content-type": "image/jpeg",
-        "cache-control": "no-store",
-        "referrer-policy": "no-referrer",
+        ...NO_STORE_HEADERS,
         "content-length": String(bytes.byteLength),
       });
       res.end(bytes);
@@ -875,15 +707,8 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
     }
 
     if (pathname === snapshotPath) {
-      if (method !== "GET") {
-        writeJson(res, 405, { error: "method_not_allowed" }, { allow: "GET" });
-        return;
-      }
       const parsedQuery = parseSnapshotQuery(parsedUrl.searchParams);
-      if (!parsedQuery.ok) {
-        writeJson(res, 400, { error: "invalid_request", reason: parsedQuery.reason });
-        return;
-      }
+      if (!parsedQuery.ok) return fail(400, "invalid_request", parsedQuery.reason);
       const startedPerf = performance.now();
       const capturedAtMs = Date.now();
       try {
@@ -891,16 +716,12 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
           kind: "snapshot",
           options: parsedQuery.options,
         });
-        const postAuth = verifyAuth(rawToken);
-        if (!postAuth.ok) {
-          writeJson(res, 401, { error: "unauthorized", reason: postAuth.reason });
-          return;
-        }
+        if (!reauth()) return;
         const snapshotMs = Math.max(1, Math.round(performance.now() - startedPerf));
         snapshotSeq += 1;
         const snapshot = sanitizeHandoffSnapshot(raw, {
           handoffId,
-          leaseId: options.leaseId,
+          leaseId,
           snapshotId: snapshotSeq,
           snapshotMs,
           capturedAtMs,
@@ -909,39 +730,24 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
         emitAudit({ type: "snapshot_captured", path: snapshotPath });
         writeJson(res, 200, snapshot);
       } catch (error) {
-        const postErrAuth = verifyAuth(rawToken);
-        if (!postErrAuth.ok) {
-          writeJson(res, 401, { error: "unauthorized", reason: postErrAuth.reason });
-          return;
-        }
-        const msg = error instanceof Error ? error.message : String(error);
-        writeJson(res, 500, { error: "snapshot_failed", reason: redactUrl(msg) });
+        if (reauth()) fail(500, "snapshot_failed", errorReason(error));
       }
       return;
     }
 
     if (pathname === streamPath) {
-      if (method !== "GET") {
-        writeJson(res, 405, { error: "method_not_allowed" }, { allow: "GET" });
-        return;
-      }
       res.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-store",
-        "referrer-policy": "no-referrer",
+        ...NO_STORE_HEADERS,
         connection: "keep-alive",
       });
       res.write(": connected\n\n");
-
-      const ttlRemaining = Math.max(1, expiresAtMs - Date.now());
-      const viewer = hub.addViewer(req, res, ttlRemaining);
+      const viewer = hub.addViewer(req, res, Math.max(1, expiresAtMs - Date.now()));
       emitAudit({ type: "stream_connected", path: streamPath });
-
       if (!hub.latestFrame) {
         void hub.captureOnDemand().then((frame) => {
           if (!frame || !viewer.isActive()) return;
-          const postAuth = verifyAuth(rawToken);
-          if (!postAuth.ok || status !== "paused") {
+          if (!verifyAuth(rawToken).ok || status !== "paused") {
             viewer.remove();
             return;
           }
@@ -952,41 +758,17 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
     }
 
     if (pathname === inputPath) {
-      if (method !== "POST") {
-        writeJson(res, 405, { error: "method_not_allowed" }, { allow: "POST" });
-        return;
-      }
-      if (status !== "paused" || resolving) {
-        writeJson(res, 409, { error: "conflict", reason: "handoff_not_paused" });
-        return;
-      }
+      if (notPaused()) return;
       const parsedBody = await readJsonObjectBody(req, false);
-      const postBodyAuth = verifyAuth(rawToken);
-      if (!postBodyAuth.ok) {
-        writeJson(res, 401, { error: "unauthorized", reason: postBodyAuth.reason });
-        return;
-      }
-      if (status !== "paused" || resolving) {
-        writeJson(res, 409, { error: "conflict", reason: "handoff_not_paused" });
-        return;
-      }
-      if (!parsedBody.ok) {
-        writeJson(res, parsedBody.status, { error: "invalid_request", reason: parsedBody.reason });
-        return;
-      }
+      if (!reauth() || notPaused()) return;
+      if (!parsedBody.ok) return fail(parsedBody.status, "invalid_request", parsedBody.reason);
       const validated = validateInputEvent(
         parsedBody.value,
         Math.round(viewportWidth / 2),
         Math.round(viewportHeight / 2),
       );
-      if (!validated.ok) {
-        writeJson(res, 400, { error: "invalid_request", reason: validated.reason });
-        return;
-      }
-      if (!rawToken) {
-        writeJson(res, 401, { error: "unauthorized", reason: "missing_token" });
-        return;
-      }
+      if (!validated.ok) return fail(400, "invalid_request", validated.reason);
+      if (!rawToken) return fail(401, "unauthorized", "missing_token");
       let resolveTracked!: () => void;
       const trackedInput = new Promise<void>((resolve) => {
         resolveTracked = resolve;
@@ -995,40 +777,21 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
       try {
         const dispatched = await dispatchInput(rawToken, validated.event);
         if (!dispatched.ok) {
-          writeJson(res, dispatched.status, {
-            error: dispatched.status === 401 ? "unauthorized" : "conflict",
-            reason: dispatched.reason,
-          });
-          return;
+          const error = dispatched.status === 401 ? "unauthorized" : "conflict";
+          return fail(dispatched.status, error, dispatched.reason);
         }
-        const postDispatchAuth = verifyAuth(rawToken);
-        if (!postDispatchAuth.ok) {
-          writeJson(res, 401, { error: "unauthorized", reason: postDispatchAuth.reason });
-          return;
-        }
+        if (!reauth()) return;
         humanInteractionSeq += 1;
         const currentSeq = humanInteractionSeq;
-        if (options.onHumanInput) {
-          try {
-            options.onHumanInput(currentSeq, validated.event);
-          } catch {
-            // ignore human input hook errors
-          }
+        try {
+          options.onHumanInput?.(currentSeq, validated.event);
+        } catch {
+          // ignore human input hook errors
         }
         emitAudit({ type: "input_dispatched", path: inputPath, inputType: validated.event.type });
-        writeJson(res, 200, {
-          ok: true,
-          type: validated.event.type,
-          humanInteractionSeq: currentSeq,
-        });
+        writeJson(res, 200, { ok: true, type: validated.event.type, humanInteractionSeq: currentSeq });
       } catch (error) {
-        const postErrAuth = verifyAuth(rawToken);
-        if (!postErrAuth.ok) {
-          writeJson(res, 401, { error: "unauthorized", reason: postErrAuth.reason });
-          return;
-        }
-        const msg = error instanceof Error ? error.message : String(error);
-        writeJson(res, 500, { error: "input_failed", reason: redactUrl(msg) });
+        if (reauth()) fail(500, "input_failed", errorReason(error));
       } finally {
         pendingInputs.delete(trackedInput);
         resolveTracked();
@@ -1036,164 +799,72 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
       return;
     }
 
-    if (pathname === resumePath) {
-      if (method !== "POST") {
-        writeJson(res, 405, { error: "method_not_allowed" }, { allow: "POST" });
-        return;
-      }
+    if (pathname === resumePath || pathname === cancelPath) {
+      const resuming = pathname === resumePath;
       const parsedBody = await readJsonObjectBody(req, true);
-      const postBodyAuth = verifyAuth(rawToken);
-      if (!postBodyAuth.ok) {
-        writeJson(res, 401, { error: "unauthorized", reason: postBodyAuth.reason });
-        return;
+      if (!reauth()) return;
+      if (!parsedBody.ok) return fail(parsedBody.status, "invalid_request", parsedBody.reason);
+      const requestedSave = parsedBody.value.saveProfile;
+      if (resuming && requestedSave !== undefined && typeof requestedSave !== "boolean") {
+        return fail(400, "invalid_request", "saveProfile_must_be_boolean");
       }
-      if (!parsedBody.ok) {
-        writeJson(res, parsedBody.status, { error: "invalid_request", reason: parsedBody.reason });
-        return;
-      }
-      if (parsedBody.value.saveProfile !== undefined && typeof parsedBody.value.saveProfile !== "boolean") {
-        writeJson(res, 400, { error: "invalid_request", reason: "saveProfile_must_be_boolean" });
-        return;
-      }
-      if (status !== "paused" || resolving) {
-        writeJson(res, 409, { error: "conflict", reason: "handoff_not_paused" });
-        return;
-      }
+      if (notPaused()) return;
 
+      // Block new input, then let in-flight input finish before resolving.
       resolving = true;
-      if (pendingInputs.size > 0) {
-        await Promise.allSettled([...pendingInputs]);
-      }
-      const postDrainAuth = verifyAuth(rawToken);
-      if (!postDrainAuth.ok) {
+      if (pendingInputs.size > 0) await Promise.allSettled([...pendingInputs]);
+      const reauthOrRelease = (): boolean => {
+        if (reauth()) return true;
         resolving = false;
-        writeJson(res, 401, { error: "unauthorized", reason: postDrainAuth.reason });
-        return;
-      }
-      const saveProfile =
-        parsedBody.value.saveProfile !== undefined ? parsedBody.value.saveProfile : profileSaveAvailable;
+        return false;
+      };
 
-      let resumeResult: HandoffResumeResult | undefined;
-      try {
-        if (options.onResume) {
-          resumeResult = await options.onResume({ saveProfile, humanInteractionSeq });
-        }
-      } catch (error) {
-        resolving = false;
-        const postErrAuth = verifyAuth(rawToken);
-        if (!postErrAuth.ok) {
-          writeJson(res, 401, { error: "unauthorized", reason: postErrAuth.reason });
+      let profile: ProfileOutcome = { profileSaved: false };
+      if (resuming) {
+        if (!reauthOrRelease()) return;
+        const saveProfile = typeof requestedSave === "boolean" ? requestedSave : profileSaveAvailable;
+        let result: HandoffResumeResult | undefined;
+        try {
+          if (options.onResume) result = await options.onResume({ saveProfile, humanInteractionSeq });
+        } catch (error) {
+          resolving = false;
+          if (reauth()) fail(500, "resume_failed", errorReason(error));
           return;
         }
-        const msg = error instanceof Error ? error.message : String(error);
-        writeJson(res, 500, { error: "resume_failed", reason: redactUrl(msg) });
-        return;
+        profile = {
+          profileSaved: Boolean(result?.profileSaved ?? result?.profileMetadata),
+          ...(result?.profileMetadata ? { profileMetadata: result.profileMetadata } : {}),
+        };
       }
 
       const redactedUrl = await readRedactedPageUrl();
-      const postResumeAuth = verifyAuth(rawToken);
-      if (!postResumeAuth.ok) {
-        resolving = false;
-        writeJson(res, 401, { error: "unauthorized", reason: postResumeAuth.reason });
-        return;
-      }
+      if (!reauthOrRelease()) return;
 
-      status = "resumed";
+      const next = resuming ? "resumed" : "cancelled";
+      status = next;
       tokenRevoked = true;
       resolving = false;
       await hub.stop();
-
-      const resolution: HandoffResolution = {
-        handoffId,
-        leaseId: options.leaseId,
-        status: "resumed",
-        reason,
-        redactedUrl,
-        resolvedAtMs: Date.now(),
-        profileSaved: Boolean(resumeResult?.profileSaved ?? resumeResult?.profileMetadata),
-        ...(resumeResult?.profileMetadata ? { profileMetadata: resumeResult.profileMetadata } : {}),
-      };
-      emitAudit({ type: "resumed", path: resumePath });
-      resolveOutcome(resolution);
-      writeJson(res, 200, {
-        ok: true,
-        handoffId,
-        leaseId: options.leaseId,
-        status: "resumed",
-        reason,
-        redactedUrl,
-        expiresAtMs,
-        profileSaved: resolution.profileSaved,
-        ...(resolution.profileMetadata ? { profileMetadata: resolution.profileMetadata } : {}),
-      });
-      return;
-    }
-
-    if (pathname === cancelPath) {
-      if (method !== "POST") {
-        writeJson(res, 405, { error: "method_not_allowed" }, { allow: "POST" });
-        return;
-      }
-      const parsedBody = await readJsonObjectBody(req, true);
-      const postBodyAuth = verifyAuth(rawToken);
-      if (!postBodyAuth.ok) {
-        writeJson(res, 401, { error: "unauthorized", reason: postBodyAuth.reason });
-        return;
-      }
-      if (!parsedBody.ok) {
-        writeJson(res, parsedBody.status, { error: "invalid_request", reason: parsedBody.reason });
-        return;
-      }
-      if (status !== "paused" || resolving) {
-        writeJson(res, 409, { error: "conflict", reason: "handoff_not_paused" });
-        return;
-      }
-
-      resolving = true;
-      if (pendingInputs.size > 0) {
-        await Promise.allSettled([...pendingInputs]);
-      }
-      const redactedUrl = await readRedactedPageUrl();
-      const postReadAuth = verifyAuth(rawToken);
-      if (!postReadAuth.ok) {
-        resolving = false;
-        writeJson(res, 401, { error: "unauthorized", reason: postReadAuth.reason });
-        return;
-      }
-
-      status = "cancelled";
-      tokenRevoked = true;
-      resolving = false;
-      await hub.stop();
-      if (options.onCancel) {
+      if (!resuming && options.onCancel) {
         try {
           await options.onCancel({ humanInteractionSeq });
         } catch {
           // ignore callback errors on cancel
         }
       }
-
-      const resolution: HandoffResolution = {
-        handoffId,
-        leaseId: options.leaseId,
-        status: "cancelled",
-        reason,
-        redactedUrl,
-        resolvedAtMs: Date.now(),
-        profileSaved: false,
-      };
-      emitAudit({ type: "cancelled", path: cancelPath });
+      const resolution = buildResolution(next, redactedUrl, profile);
+      emitAudit({ type: next, path: pathname });
       resolveOutcome(resolution);
-      writeJson(res, 200, {
+      return writeJson(res, 200, {
         ok: true,
         handoffId,
-        leaseId: options.leaseId,
-        status: "cancelled",
+        leaseId,
+        status: next,
         reason,
         redactedUrl,
         expiresAtMs,
+        ...(resuming ? profile : {}),
       });
-      return;
     }
 
     writeJson(res, 404, { error: "not_found" });
@@ -1209,14 +880,6 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
   const port = (server.address() as net.AddressInfo).port;
   const origin = `http://127.0.0.1:${port}`;
   serverOrigin = origin.toLowerCase();
-  const url = `${origin}${basePath}`;
-  const statusUrl = `${origin}${statusPath}`;
-  const streamUrl = `${origin}${streamPath}`;
-  const frameUrl = `${origin}${framePath}`;
-  const snapshotUrl = `${origin}${snapshotPath}`;
-  const inputUrl = `${origin}${inputPath}`;
-  const resumeUrl = `${origin}${resumePath}`;
-  const cancelUrl = `${origin}${cancelPath}`;
 
   let ttlTimer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribeControlClose: () => void = () => {};
@@ -1225,39 +888,25 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
     if (closed) return;
     closed = true;
     tokenRevoked = true;
-    if (ttlTimer !== undefined) {
-      clearTimeout(ttlTimer);
-      ttlTimer = undefined;
-    }
+    clearTimeout(ttlTimer);
+    ttlTimer = undefined;
     unsubscribeControlClose();
     if (status === "paused") {
       status = "expired";
       if (markExpired) {
         emitAudit({ type: "expired", path: basePath });
-        if (options.onExpire) {
-          try {
-            await options.onExpire();
-          } catch {
-            // ignore
-          }
+        try {
+          if (options.onExpire) await options.onExpire();
+        } catch {
+          // ignore
         }
       }
-      resolveOutcome({
-        handoffId,
-        leaseId: options.leaseId,
-        status: "expired",
-        reason,
-        redactedUrl: lastRedactedUrl,
-        resolvedAtMs: Date.now(),
-        profileSaved: false,
-      });
+      resolveOutcome(buildResolution("expired", lastRedactedUrl));
     }
     await hub.stop();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
-      if (typeof server.closeAllConnections === "function") {
-        server.closeAllConnections();
-      }
+      server.closeAllConnections?.();
     });
   };
 
@@ -1267,25 +916,27 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
     void expireAndClose();
   });
 
-  const remainingMs = Math.max(1, expiresAtMs - Date.now());
-  ttlTimer = setTimeout(() => {
-    void expireAndClose();
-  }, remainingMs);
+  ttlTimer = setTimeout(
+    () => {
+      void expireAndClose();
+    },
+    Math.max(1, expiresAtMs - Date.now()),
+  );
 
   return {
     handoffId,
-    leaseId: options.leaseId,
+    leaseId,
     generation: options.generation,
     reason,
     port,
-    url,
-    statusUrl,
-    streamUrl,
-    frameUrl,
-    snapshotUrl,
-    inputUrl,
-    resumeUrl,
-    cancelUrl,
+    url: `${origin}${basePath}`,
+    statusUrl: `${origin}${statusPath}`,
+    streamUrl: `${origin}${streamPath}`,
+    frameUrl: `${origin}${framePath}`,
+    snapshotUrl: `${origin}${snapshotPath}`,
+    inputUrl: `${origin}${inputPath}`,
+    resumeUrl: `${origin}${resumePath}`,
+    cancelUrl: `${origin}${cancelPath}`,
     token,
     tokenHash,
     expiresAtMs,
