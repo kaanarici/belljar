@@ -17,6 +17,8 @@ export interface ScreencastHubOptions {
   maxWidth?: number;
   maxHeight?: number;
   everyNthFrame?: number;
+  /** Debounced crisp screenshot delay after screencast frames settle (ms; default 150, 0 disables). */
+  settleDelayMs?: number;
   initialWidth?: number;
   initialHeight?: number;
   canBroadcast?: () => boolean;
@@ -66,6 +68,7 @@ export class ScreencastHub {
   readonly maxWidth: number;
   readonly maxHeight: number;
   readonly everyNthFrame: number;
+  readonly settleDelayMs: number;
   private readonly canBroadcast?: () => boolean;
   private readonly onViewportResize?: (width: number, height: number) => void;
   private readonly onInactive?: () => void;
@@ -77,6 +80,7 @@ export class ScreencastHub {
   private viewportHeight: number;
   private unsubscribeFrame: () => void = () => {};
   private unsubscribeTabChange: () => void = () => {};
+  private settleTimer: ReturnType<typeof setTimeout> | undefined;
   private started = false;
   private stopped = false;
 
@@ -86,6 +90,7 @@ export class ScreencastHub {
     this.maxWidth = options.maxWidth ?? 1280;
     this.maxHeight = options.maxHeight ?? 720;
     this.everyNthFrame = Math.max(1, options.everyNthFrame ?? 1);
+    this.settleDelayMs = Math.max(0, options.settleDelayMs ?? 150);
     this.viewportWidth = options.initialWidth ?? this.maxWidth;
     this.viewportHeight = options.initialHeight ?? this.maxHeight;
     this.canBroadcast = options.canBroadcast;
@@ -151,6 +156,7 @@ export class ScreencastHub {
           mimeType: "image/jpeg",
           data,
         });
+        this.scheduleSettleCapture();
       },
       {
         method: "Page.screencastFrame",
@@ -326,6 +332,7 @@ export class ScreencastHub {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.clearSettleTimer();
     this.unsubscribeFrame();
     this.unsubscribeFrame = () => {};
     this.unsubscribeTabChange();
@@ -342,9 +349,33 @@ export class ScreencastHub {
     }
   }
 
+  private clearSettleTimer(): void {
+    if (this.settleTimer !== undefined) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = undefined;
+    }
+  }
+
+  private scheduleSettleCapture(): void {
+    if (this.stopped || this.settleDelayMs <= 0 || this.viewers.size === 0) return;
+    this.clearSettleTimer();
+    this.settleTimer = setTimeout(() => {
+      this.settleTimer = undefined;
+      if (this.stopped || this.viewers.size === 0) return;
+      if (this.canBroadcast && !this.canBroadcast()) return;
+      void this.captureOnDemand().then((frame) => {
+        if (frame && !this.stopped && this.viewers.size > 0) {
+          this.broadcastFrame(frame);
+        }
+      });
+    }, this.settleDelayMs);
+    this.settleTimer.unref?.();
+  }
+
   private removeViewer(viewer: ActiveViewer): void {
     if (!this.viewers.delete(viewer)) return;
     clearTimeout(viewer.expiryTimer);
+    if (this.viewers.size === 0) this.clearSettleTimer();
     try {
       viewer.sink.end();
     } catch {

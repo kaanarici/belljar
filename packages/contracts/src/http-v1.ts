@@ -1292,6 +1292,11 @@ export function decodeLiveViewInput(raw: unknown): DecodeResult<HandoffInputEven
         return { ok: false, reason: "invalid_key" };
       }
       return { ok: true, value: { type: "key", key: raw.key } };
+    case "navigate":
+      if (raw.action !== "back" && raw.action !== "forward" && raw.action !== "reload") {
+        return { ok: false, reason: "invalid_navigate_action" };
+      }
+      return { ok: true, value: { type: "navigate", action: raw.action } };
     default:
       return { ok: false, reason: "invalid_input_type" };
   }

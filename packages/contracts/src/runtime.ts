@@ -532,6 +532,10 @@ export type HandoffInputEvent =
   | {
       type: "key";
       key: string;
+    }
+  | {
+      type: "navigate";
+      action: "back" | "forward" | "reload";
     };
 
 export interface HandoffStatusSnapshot {

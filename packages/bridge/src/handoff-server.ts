@@ -313,6 +313,13 @@ function validateInputEvent(
     return { ok: true, event: { type: "key", key: body.key } };
   }
 
+  if (type === "navigate") {
+    if (body.action !== "back" && body.action !== "forward" && body.action !== "reload") {
+      return { ok: false, reason: "invalid_navigate_action" };
+    }
+    return { ok: true, event: { type: "navigate", action: body.action } };
+  }
+
   return { ok: false, reason: "unsupported_input_type" };
 }
 
@@ -670,6 +677,29 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
       const check = assertStillAllowed();
       if (!check.ok) return check;
       await handle.dispatchGuardedCdp("Input.insertText", { text: event.text }, sessionOpts);
+      return { ok: true };
+    }
+
+    if (event.type === "navigate") {
+      const check = assertStillAllowed();
+      if (!check.ok) return check;
+      if (event.action === "reload") {
+        await handle.dispatchGuardedCdp("Page.reload", {}, sessionOpts);
+        return { ok: true };
+      }
+      const history = await handle.dispatchGuardedCdp<{
+        currentIndex?: number;
+        entries?: Array<{ id?: number }>;
+      }>("Page.getNavigationHistory", {}, sessionOpts);
+      const idx = typeof history.currentIndex === "number" ? history.currentIndex : -1;
+      const entries = Array.isArray(history.entries) ? history.entries : [];
+      const nextIdx = event.action === "back" ? idx - 1 : idx + 1;
+      const target = nextIdx >= 0 && nextIdx < entries.length ? entries[nextIdx] : undefined;
+      if (target && typeof target.id === "number") {
+        const recheck = assertStillAllowed();
+        if (!recheck.ok) return recheck;
+        await handle.dispatchGuardedCdp("Page.navigateToHistoryEntry", { entryId: target.id }, sessionOpts);
+      }
       return { ok: true };
     }
 
