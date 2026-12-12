@@ -249,6 +249,13 @@ export interface UpstreamProxyConfig {
   timeZone?: string;
   /** Optional BCP-47 locale override matching the proxy exit (e.g. "de-DE"). */
   locale?: string;
+  /**
+   * Opt-in bounded exit geo probe through this upstream proxy when no explicit `geo`/`timeZone` or
+   * username/label tag is present. Cached in memory with in-flight deduplication; fails open to `{}`.
+   */
+  probeGeo?: boolean;
+  /** Timeout in milliseconds for `probeGeo` (default 3,000 ms, capped at 10,000 ms). */
+  probeTimeoutMs?: number;
   allowUpstreamHostnameResolution?: boolean;
   /** Optional ordered fallback upstream proxies used automatically when the primary proxy refuses CONNECT (403/522/502). */
   fallbackProxies?: readonly UpstreamProxyConfig[];

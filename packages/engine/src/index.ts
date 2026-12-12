@@ -56,3 +56,8 @@ export {
   resolvePersona,
 } from "./persona.ts";
 export { LocalLeaseProvider, type LocalLeaseProviderOptions } from "./pool.ts";
+export {
+  clearProxyGeoProbeCache,
+  type ProbeUpstreamProxyGeoOptions,
+  probeUpstreamProxyGeo,
+} from "./proxy-geo.ts";

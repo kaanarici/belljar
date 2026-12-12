@@ -30,6 +30,7 @@ import {
   LocalLeaseProvider,
   type LocalLeaseProviderOptions,
   parseTargetUrl,
+  probeUpstreamProxyGeo,
   resolvePersona,
   SecretVault,
 } from "@belljar/engine";
@@ -148,6 +149,7 @@ export class BelljarBrowser {
   private readonly localProvider: LocalLeaseProvider | null;
   private readonly ownsProvider: boolean;
   private readonly defaultRenderProfile: RenderProfile;
+  private readonly defaultUpstreamProxy?: UpstreamProxyConfig;
   private readonly openSessions = new Set<BrowserSession>();
   private closed = false;
   #closePromise: Promise<void> | null = null;
@@ -167,6 +169,7 @@ export class BelljarBrowser {
       viewport: { width: 1280, height: 720 },
       locale: "en-US",
     };
+    this.defaultUpstreamProxy = options.upstreamProxy;
 
     const remoteEndpoint =
       typeof options.endpoint === "string" && options.endpoint.trim().length > 0
@@ -293,14 +296,27 @@ export class BelljarBrowser {
 
     const { persona: personaInput, humanize: effectiveHumanize } = normalizeSessionStealth(options);
     const isRemote = this.provider instanceof RemoteLeaseProvider;
+    const effectiveUpstreamProxy = options.upstreamProxy ?? this.defaultUpstreamProxy;
 
     let resolvedPersona: ResolvedPersona | undefined;
     let effectiveRenderProfile: RenderProfile | undefined = options.renderProfile;
     if (!isRemote && personaInput !== undefined) {
       const mode = options.renderProfile?.mode ?? this.defaultRenderProfile.mode;
+      let personaProxy = effectiveUpstreamProxy;
+      if (personaProxy?.probeGeo) {
+        const probed = await probeUpstreamProxyGeo(personaProxy);
+        if (probed.geo || probed.timeZone || probed.locale) {
+          personaProxy = {
+            ...personaProxy,
+            ...(probed.geo && !personaProxy.geo ? { geo: probed.geo } : {}),
+            ...(probed.timeZone && !personaProxy.timeZone ? { timeZone: probed.timeZone } : {}),
+            ...(probed.locale && !personaProxy.locale ? { locale: probed.locale } : {}),
+          };
+        }
+      }
       const resolved = resolvePersona(personaInput, {
         mode,
-        ...(options.upstreamProxy ? { upstreamProxy: options.upstreamProxy } : {}),
+        ...(personaProxy ? { upstreamProxy: personaProxy } : {}),
       });
       effectiveRenderProfile = options.renderProfile
         ? { ...resolved.renderProfile, ...options.renderProfile }
