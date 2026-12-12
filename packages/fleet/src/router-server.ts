@@ -43,7 +43,10 @@ export interface RouterCore {
   isHealthy(): Promise<boolean>;
   getMetricsSnapshot(): FleetRouterMetricsSnapshot;
   readonly intentStore: { count(): Promise<number> };
-  readonly pool: { getNodeCapacity(nodeId: string): { readonly bootId: string } | undefined };
+  readonly pool: {
+    getNodeCapacity(nodeId: string): { readonly bootId: string } | undefined;
+    recordEndedLease?(nodeId: string): void;
+  };
   owner(handle: string): { nodeId: string; bootId: string; leaseId: string; origin: URL } | null;
   place(
     actor: AuthenticatedPrincipal,
@@ -370,7 +373,7 @@ export function serveFleetRouter(
         },
       });
       if (req.method === "DELETE" && subPath === "" && response.ok) {
-        router.pool.recordEndedLease(routed.nodeId);
+        router.pool.recordEndedLease?.(routed.nodeId);
       }
       return response;
     },

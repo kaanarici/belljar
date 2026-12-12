@@ -90,74 +90,64 @@ export type ReserveIntentResult =
   | { kind: "conflict" }
   | { kind: "quota_exceeded" };
 
-export interface MarkTerminalRefusalParams {
+export interface IntentKey {
   principalId: string;
   credentialId: string;
   idempotencyKey: string;
+}
+
+export interface ReserveIntentParams extends IntentKey {
+  bodyHash: string;
+  nowMs?: number;
+}
+
+/** Common shape of every fenced write on an existing intent row. */
+export interface FencedIntentWrite extends IntentKey {
   /** Mandatory row incarnation UUID preventing cross-lifetime ABA overwrites. */
   incarnationId: string;
+  nowMs?: number;
+  /** Required for reconciler writes on claimed intents; omit for ordinary unclaimed router writes. */
+  expectedClaim?: ClaimFence;
+}
+
+export interface BindAttemptParams extends FencedIntentWrite {
+  expectedAttemptSeq: number;
+  attempt: PlacementAttempt;
+}
+
+export interface AdvanceAttemptParams extends FencedIntentWrite {
+  refusedAttemptId: string;
+  refusedNodeId: string;
+  nextAttempt: PlacementAttempt;
+}
+
+export interface MarkAcceptedParams extends FencedIntentWrite {
+  attemptId: string;
+  status: 201 | 202;
+  meta: AcceptedIntentMeta;
+}
+
+export interface MarkTerminalRefusalParams extends FencedIntentWrite {
   /** Required when refusing a bound attempt; omit when refusing an unbound intent. */
   attemptId?: string;
   /** Required when refusing an unbound intent (`attemptId` omitted) to enforce atomic CAS. */
   expectedAttemptSeq?: number;
   reason: string;
   retryAfterMs?: number;
-  nowMs?: number;
-  /** Required for reconciler writes on claimed intents; omit for ordinary unclaimed router writes. */
-  expectedClaim?: ClaimFence;
+}
+
+export interface MarkTerminalLostParams extends FencedIntentWrite {
+  attemptId: string;
 }
 
 export interface CreateIntentStore {
   isHealthy(): Promise<boolean>;
-  reserveOrGet(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    bodyHash: string;
-    nowMs?: number;
-  }): Promise<ReserveIntentResult>;
-  bindAttempt(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    expectedAttemptSeq: number;
-    attempt: PlacementAttempt;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<CreateIntentRecord | null>;
-  advanceAttemptOnRefusal(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    refusedAttemptId: string;
-    refusedNodeId: string;
-    nextAttempt: PlacementAttempt;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<CreateIntentRecord | null>;
-  markAccepted(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    attemptId: string;
-    status: 201 | 202;
-    meta: AcceptedIntentMeta;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<boolean>;
+  reserveOrGet(params: ReserveIntentParams): Promise<ReserveIntentResult>;
+  bindAttempt(params: BindAttemptParams): Promise<CreateIntentRecord | null>;
+  advanceAttemptOnRefusal(params: AdvanceAttemptParams): Promise<CreateIntentRecord | null>;
+  markAccepted(params: MarkAcceptedParams): Promise<boolean>;
   markTerminalRefusal(params: MarkTerminalRefusalParams): Promise<boolean>;
-  markTerminalLost(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    attemptId: string;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<boolean>;
+  markTerminalLost(params: MarkTerminalLostParams): Promise<boolean>;
   claimStalePendingIntents?(params: {
     staleBeforeMs: number;
     claimOwner: string;
@@ -211,16 +201,11 @@ export function computeRetainUntilMs(params: {
   intentTtlMs: number;
   refusedIntentTtlMs: number;
 }): number {
-  if (params.state === "refused") {
-    return params.updatedAtMs + params.refusedIntentTtlMs;
-  }
-  if (params.state === "accepted") {
-    return Math.max(params.createdAtMs + params.intentTtlMs, acceptedLeaseDeadlineMs(params.acceptedMeta));
-  }
-  if (params.state === "lost") {
-    return params.createdAtMs + params.intentTtlMs;
-  }
-  return Math.max(params.createdAtMs + params.intentTtlMs, params.updatedAtMs + WIRE_LIMITS.MAX_TTL_MS);
+  const ttlEnd = params.createdAtMs + params.intentTtlMs;
+  if (params.state === "refused") return params.updatedAtMs + params.refusedIntentTtlMs;
+  if (params.state === "accepted") return Math.max(ttlEnd, acceptedLeaseDeadlineMs(params.acceptedMeta));
+  if (params.state === "lost") return ttlEnd;
+  return Math.max(ttlEnd, params.updatedAtMs + WIRE_LIMITS.MAX_TTL_MS);
 }
 
 export interface IntentStoreLimits {
@@ -333,4 +318,179 @@ export function intentRecordFromRow(
       ? { claimOwner: row.claim_owner }
       : {}),
   };
+}
+
+/** Resolves a reserve against a live existing row: same body is a replay, any other body conflicts. */
+export function existingIntentResult(record: CreateIntentRecord, bodyHash: string): ReserveIntentResult {
+  return record.bodyHash === bodyHash ? { kind: "existing", record } : { kind: "conflict" };
+}
+
+const isAdvance = (p: BindAttemptParams | AdvanceAttemptParams): p is AdvanceAttemptParams =>
+  "refusedAttemptId" in p;
+
+/**
+ * Tried nodes after binding the first attempt or replacing a refused one, or `null` when the
+ * row is no longer the expected `pending` incarnation/attempt.
+ */
+export function nextTriedNodes(
+  rec: CreateIntentRecord | null,
+  p: BindAttemptParams | AdvanceAttemptParams,
+): string[] | null {
+  if (rec?.state !== "pending" || rec.incarnationId !== p.incarnationId) return null;
+  if (isAdvance(p)) {
+    if (rec.attempt?.attemptId !== p.refusedAttemptId) return null;
+    return [...new Set([...rec.triedNodes, p.refusedNodeId, p.nextAttempt.nodeId])];
+  }
+  if (rec.attempt !== undefined || rec.attemptSeq !== p.expectedAttemptSeq) return null;
+  return rec.triedNodes.includes(p.attempt.nodeId) ? rec.triedNodes : [...rec.triedNodes, p.attempt.nodeId];
+}
+
+/** Validated claim fence: `[incarnation]` for unclaimed writes, else `[incarnation, owner, token, generation?]`. */
+export interface ParsedClaimFence {
+  readonly values: ReadonlyArray<string | number>;
+  readonly claimed: boolean;
+}
+
+const CLAIM_FENCE_COLUMNS = ["incarnation_id", "claim_owner", "claim_token", "claim_generation"] as const;
+
+/**
+ * Validates row-incarnation and ownership/claim fencing; `null` means the write must be rejected.
+ *
+ * - Ordinary router writes (`expectedClaim` omitted): strictly unclaimed-only
+ *   (`incarnation_id = ? AND claim_owner IS NULL AND claim_token IS NULL`), never
+ *   clearing or bypassing an active reconciler claim.
+ * - Reconciler writes (`expectedClaim` supplied): require exact match on
+ *   `(incarnation_id, claim_owner, claim_token)` (plus `claim_generation` when supplied)
+ *   and atomically clear the claim upon transition.
+ */
+export function parseClaimFence(incarnationId: string, expectedClaim?: ClaimFence): ParsedClaimFence | null {
+  const inc = incarnationId.trim();
+  if (inc.length === 0) return null;
+  if (!expectedClaim) return { values: [inc], claimed: false };
+  const owner = expectedClaim.claimOwner.trim();
+  const token = expectedClaim.claimToken.trim();
+  if (owner.length === 0 || token.length === 0 || expectedClaim.incarnationId.trim() !== inc) return null;
+  const generation = expectedClaim.claimGeneration;
+  return {
+    values: generation === undefined ? [inc, owner, token] : [inc, owner, token, generation],
+    claimed: true,
+  };
+}
+
+export type SqlValue = string | number | null;
+export type SqlBind = (value: SqlValue) => string;
+
+/** Column layout and placeholder style of one intent-store backend. */
+export interface IntentSqlDialect {
+  readonly principalColumn: string;
+  readonly credentialColumn: string;
+  readonly placeholder: (position: number) => string;
+  /** Cast suffix applied to bound JSON values. */
+  readonly json: string;
+}
+
+/**
+ * Builds a fenced `pending`-row transition. `$` binds a value and returns its placeholder, so
+ * parameters are numbered in textual order: SET, row key, `where`, then the claim fence.
+ */
+export function pendingTransitionSql(
+  dialect: IntentSqlDialect,
+  key: IntentKey,
+  fence: ParsedClaimFence,
+  set: ($: SqlBind) => string,
+  where: ($: SqlBind) => string,
+): { sql: string; values: SqlValue[] } {
+  const values: SqlValue[] = [];
+  const $: SqlBind = (value) => dialect.placeholder(values.push(value));
+  const setSql = set($);
+  const keySql = `${dialect.principalColumn} = ${$(key.principalId)} AND ${dialect.credentialColumn} = ${$(key.credentialId)} AND idempotency_key = ${$(key.idempotencyKey)}`;
+  const whereSql = where($);
+  const fenceSql = fence.values.map((v, i) => ` AND ${CLAIM_FENCE_COLUMNS[i]} = ${$(v)}`).join("");
+  const sql =
+    `UPDATE fleet_create_intents SET ${setSql}` +
+    (fence.claimed ? ", claim_owner = NULL, claim_token = NULL, claim_expires_at = NULL" : "") +
+    ` WHERE ${keySql} AND state = 'pending' AND ${whereSql}${fenceSql}` +
+    (fence.claimed ? "" : " AND claim_owner IS NULL AND claim_token IS NULL");
+  return { sql, values };
+}
+
+/** Bind (`attempt_id IS NULL`) or advance (`attempt_id = refused`) an attempt on the observed row. */
+export function attemptTransitionSql(
+  dialect: IntentSqlDialect,
+  p: BindAttemptParams | AdvanceAttemptParams,
+  fence: ParsedClaimFence,
+  rec: CreateIntentRecord,
+  tried: readonly string[],
+  nowMs: number,
+  retainUntilMs: number,
+): { sql: string; values: SqlValue[] } {
+  const attempt = isAdvance(p) ? p.nextAttempt : p.attempt;
+  return pendingTransitionSql(
+    dialect,
+    p,
+    fence,
+    ($) =>
+      `attempt_seq = attempt_seq + 1, attempt_node_id = ${$(attempt.nodeId)}, attempt_boot_id = ${$(attempt.bootId)}, attempt_id = ${$(attempt.attemptId)}, tried_nodes_json = ${$(JSON.stringify(tried))}${dialect.json}, updated_at_ms = ${$(nowMs)}, retain_until_ms = ${$(retainUntilMs)}`,
+    ($) =>
+      isAdvance(p)
+        ? `attempt_id = ${$(p.refusedAttemptId)} AND attempt_seq = ${$(rec.attemptSeq)}`
+        : `attempt_id IS NULL AND attempt_seq = ${$(p.expectedAttemptSeq)}`,
+  );
+}
+
+export function acceptedTransitionSql(
+  dialect: IntentSqlDialect,
+  p: MarkAcceptedParams,
+  fence: ParsedClaimFence,
+  meta: AcceptedIntentMeta,
+  nowMs: number,
+  retainUntilMs: number,
+): { sql: string; values: SqlValue[] } {
+  return pendingTransitionSql(
+    dialect,
+    p,
+    fence,
+    ($) =>
+      `state = 'accepted', accepted_status = ${$(p.status)}, accepted_meta_json = ${$(JSON.stringify(meta))}${dialect.json}, updated_at_ms = ${$(nowMs)}, retain_until_ms = ${$(retainUntilMs)}`,
+    ($) => `attempt_id = ${$(p.attemptId)}`,
+  );
+}
+
+/** Callers must reject refusals carrying neither `attemptId` nor `expectedAttemptSeq` before building. */
+export function refusedTransitionSql(
+  dialect: IntentSqlDialect,
+  p: MarkTerminalRefusalParams,
+  fence: ParsedClaimFence,
+  nowMs: number,
+  retainUntilMs: number,
+): { sql: string; values: SqlValue[] } {
+  return pendingTransitionSql(
+    dialect,
+    p,
+    fence,
+    ($) =>
+      `state = 'refused', refusal_reason = ${$(p.reason)}, retry_after_ms = ${$(p.retryAfterMs ?? null)}, updated_at_ms = ${$(nowMs)}, retain_until_ms = ${$(retainUntilMs)}`,
+    ($) => {
+      const attempt = p.attemptId === undefined ? "attempt_id IS NULL" : `attempt_id = ${$(p.attemptId)}`;
+      return p.expectedAttemptSeq === undefined
+        ? attempt
+        : `${attempt} AND attempt_seq = ${$(p.expectedAttemptSeq)}`;
+    },
+  );
+}
+
+export function lostTransitionSql(
+  dialect: IntentSqlDialect,
+  p: MarkTerminalLostParams,
+  fence: ParsedClaimFence,
+  nowMs: number,
+  retainUntilMs: number,
+): { sql: string; values: SqlValue[] } {
+  return pendingTransitionSql(
+    dialect,
+    p,
+    fence,
+    ($) => `state = 'lost', updated_at_ms = ${$(nowMs)}, retain_until_ms = ${$(retainUntilMs)}`,
+    ($) => `attempt_id = ${$(p.attemptId)}`,
+  );
 }

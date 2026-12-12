@@ -4,21 +4,46 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import {
-  type AcceptedIntentMeta,
-  type ClaimFence,
+  type AdvanceAttemptParams,
+  acceptedTransitionSql,
+  attemptTransitionSql,
+  type BindAttemptParams,
   type CreateIntentRecord,
   type CreateIntentStore,
   type CreateIntentStoreOptions,
   effectiveRetainUntilMs,
+  existingIntentResult,
+  type IntentKey,
+  type IntentSqlDialect,
   type IntentStoreLimits,
   intentRecordFromRow,
+  lostTransitionSql,
+  type MarkAcceptedParams,
+  type MarkTerminalLostParams,
   type MarkTerminalRefusalParams,
+  nextTriedNodes,
   normalizeIntentStoreOptions,
-  type PlacementAttempt,
+  parseClaimFence,
+  type ReserveIntentParams,
   type ReserveIntentResult,
+  refusedTransitionSql,
   retainUntilFor,
+  type SqlValue,
   sanitizeAcceptedMeta,
 } from "./intent-rules.ts";
+
+const SQLITE: IntentSqlDialect = {
+  principalColumn: "principal_id",
+  credentialColumn: "credential_id",
+  placeholder: () => "?",
+  json: "",
+};
+const KEY_WHERE =
+  "FROM fleet_create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?";
+const EXPIRED_DELETE_SQL =
+  "DELETE FROM fleet_create_intents WHERE retain_until_ms > 0 AND retain_until_ms <= ?";
+const mapRow = (row: Record<string, unknown>): CreateIntentRecord =>
+  intentRecordFromRow(row, row.principal_id, row.credential_id);
 
 export class SqliteSingleWriterLockError extends Error {
   readonly code = "SQLITE_SINGLE_WRITER_LOCKED";
@@ -29,9 +54,7 @@ export class SqliteSingleWriterLockError extends Error {
     super(message);
     this.name = "SqliteSingleWriterLockError";
     this.lockPath = details.lockPath;
-    if (details.ownerPid !== undefined) {
-      this.ownerPid = details.ownerPid;
-    }
+    if (details.ownerPid !== undefined) this.ownerPid = details.ownerPid;
   }
 }
 
@@ -51,39 +74,29 @@ function isSqliteBusyError(error: unknown): boolean {
   return /database is locked|SQLITE_BUSY/i.test(message);
 }
 
+function tryChmod(path: string, mode: number): void {
+  try {
+    chmodSync(path, mode);
+  } catch {
+    // ignore on platforms without posix chmod
+  }
+}
+
 function preparePrivateSqlitePath(dbPath: string): void {
   if (!isFileBackedPath(dbPath)) return;
   const dir = dirname(dbPath);
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // ignore on platforms without posix chmod
-    }
+    tryChmod(dir, 0o700);
   }
-  if (!existsSync(dbPath)) {
-    const fd = openSync(dbPath, "a", 0o600);
-    closeSync(fd);
-  }
-  try {
-    chmodSync(dbPath, 0o600);
-  } catch {
-    // ignore
-  }
+  if (!existsSync(dbPath)) closeSync(openSync(dbPath, "a", 0o600));
+  tryChmod(dbPath, 0o600);
 }
 
 function tightenSqliteFileModes(dbPath: string): void {
   if (!isFileBackedPath(dbPath)) return;
   for (const suffix of ["", "-wal", "-shm"]) {
-    const target = `${dbPath}${suffix}`;
-    if (existsSync(target)) {
-      try {
-        chmodSync(target, 0o600);
-      } catch {
-        // ignore
-      }
-    }
+    if (existsSync(`${dbPath}${suffix}`)) tryChmod(`${dbPath}${suffix}`, 0o600);
   }
 }
 
@@ -102,9 +115,7 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
 
     const fileBacked = isFileBackedPath(dbPath);
     const resolvedDbPath = fileBacked ? resolve(dbPath) : dbPath;
-    if (fileBacked) {
-      preparePrivateSqlitePath(resolvedDbPath);
-    }
+    if (fileBacked) preparePrivateSqlitePath(resolvedDbPath);
     this.db = new Database(dbPath, { create: true });
     try {
       if (fileBacked) {
@@ -189,115 +200,46 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
   }
 
   async count(): Promise<number> {
-    const row = this.db.query("SELECT COUNT(*) AS cnt FROM fleet_create_intents").get() as {
-      cnt: number;
-    } | null;
-    return Number(row?.cnt ?? 0);
+    return Number(this.one("SELECT COUNT(*) AS cnt FROM fleet_create_intents")?.cnt ?? 0);
   }
 
   async compact(nowMs = Date.now()): Promise<number> {
-    const res = this.db
-      .query("DELETE FROM fleet_create_intents WHERE retain_until_ms > 0 AND retain_until_ms <= ?")
-      .run(nowMs);
-    return Number(res.changes ?? 0);
+    return Number(this.db.query(EXPIRED_DELETE_SQL).run(nowMs).changes ?? 0);
   }
 
-  private buildClaimFence(
-    incarnationId: string,
-    expectedClaim?: ClaimFence,
-  ): { ok: true; setClause: string; whereClause: string; params: Array<string | number> } | { ok: false } {
-    const trimmedInc = incarnationId.trim();
-    if (trimmedInc.length === 0) return { ok: false };
-    if (!expectedClaim) {
-      return {
-        ok: true,
-        setClause: "",
-        whereClause: " AND incarnation_id = ? AND claim_owner IS NULL AND claim_token IS NULL",
-        params: [trimmedInc],
-      };
-    }
-    const owner = expectedClaim.claimOwner.trim();
-    const token = expectedClaim.claimToken.trim();
-    const claimInc = expectedClaim.incarnationId.trim();
-    if (owner.length === 0 || token.length === 0 || claimInc !== trimmedInc) {
-      return { ok: false };
-    }
-    const params: Array<string | number> = [trimmedInc, owner, token];
-    let whereClause = " AND incarnation_id = ? AND claim_owner = ? AND claim_token = ?";
-    if (expectedClaim.claimGeneration !== undefined) {
-      whereClause += " AND claim_generation = ?";
-      params.push(expectedClaim.claimGeneration);
-    }
-    return {
-      ok: true,
-      setClause: ", claim_owner = NULL, claim_token = NULL, claim_expires_at = NULL",
-      whereClause,
-      params,
-    };
+  private one(sql: string, ...values: SqlValue[]): Record<string, unknown> | null {
+    return this.db.query(sql).get(...values) as Record<string, unknown> | null;
   }
 
-  private mapRow(row: Record<string, unknown>): CreateIntentRecord {
-    return intentRecordFromRow(row, row.principal_id, row.credential_id);
+  private changed(stmt: { sql: string; values: SqlValue[] }): boolean {
+    return Number(this.db.query(stmt.sql).run(...stmt.values).changes ?? 0) === 1;
   }
 
-  async reserveOrGet(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    bodyHash: string;
-    nowMs?: number;
-  }): Promise<ReserveIntentResult> {
+  private overQuota(principalId: string): boolean {
+    const { maxEntries, maxEntriesPerTenant } = this.limits;
+    const count = (where: string, ...values: SqlValue[]) =>
+      Number(this.one(`SELECT COUNT(*) AS cnt FROM fleet_create_intents${where}`, ...values)?.cnt ?? 0);
+    return (
+      (maxEntries > 0 && count("") >= maxEntries) ||
+      (maxEntriesPerTenant > 0 && count(" WHERE principal_id = ?", principalId) >= maxEntriesPerTenant)
+    );
+  }
+
+  async reserveOrGet(params: ReserveIntentParams): Promise<ReserveIntentResult> {
     const now = params.nowMs ?? Date.now();
+    const key = [params.principalId, params.credentialId, params.idempotencyKey];
     const tx = this.db.transaction((): ReserveIntentResult => {
-      const existing = this.db
-        .query(
-          `SELECT * FROM fleet_create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-        )
-        .get(params.principalId, params.credentialId, params.idempotencyKey) as Record<
-        string,
-        unknown
-      > | null;
+      const existing = this.one(`SELECT * ${KEY_WHERE}`, ...key);
       if (existing) {
-        const mapped = this.mapRow(existing);
-        if (effectiveRetainUntilMs(mapped, this.limits) <= now) {
-          this.db
-            .query(
-              `DELETE FROM fleet_create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-            )
-            .run(params.principalId, params.credentialId, params.idempotencyKey);
-        } else {
-          if (mapped.bodyHash !== params.bodyHash) {
-            return { kind: "conflict" };
-          }
-          return { kind: "existing", record: mapped };
-        }
+        const mapped = mapRow(existing);
+        if (effectiveRetainUntilMs(mapped, this.limits) > now)
+          return existingIntentResult(mapped, params.bodyHash);
+        this.db.query(`DELETE ${KEY_WHERE}`).run(...key);
       }
-
-      const checkOverQuota = (): boolean => {
-        if (this.limits.maxEntries > 0) {
-          const totalRow = this.db.query(`SELECT COUNT(*) AS cnt FROM fleet_create_intents`).get() as {
-            cnt: number;
-          } | null;
-          if (Number(totalRow?.cnt ?? 0) >= this.limits.maxEntries) return true;
-        }
-        if (this.limits.maxEntriesPerTenant > 0) {
-          const tenantRow = this.db
-            .query(`SELECT COUNT(*) AS cnt FROM fleet_create_intents WHERE principal_id = ?`)
-            .get(params.principalId) as { cnt: number } | null;
-          if (Number(tenantRow?.cnt ?? 0) >= this.limits.maxEntriesPerTenant) return true;
-        }
-        return false;
-      };
-
-      if (checkOverQuota()) {
-        this.db
-          .query(`DELETE FROM fleet_create_intents WHERE retain_until_ms > 0 AND retain_until_ms <= ?`)
-          .run(now);
-        if (checkOverQuota()) {
-          return { kind: "quota_exceeded" };
-        }
+      if (this.overQuota(params.principalId)) {
+        this.db.query(EXPIRED_DELETE_SQL).run(now);
+        if (this.overQuota(params.principalId)) return { kind: "quota_exceeded" };
       }
-
       const incarnationId = randomUUID();
       const retainUntilMs = retainUntilFor(this.limits, "pending", now, now);
       this.db
@@ -306,24 +248,16 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
             principal_id, credential_id, idempotency_key, incarnation_id, body_hash, state, attempt_seq, tried_nodes_json, created_at_ms, updated_at_ms, retain_until_ms
           ) VALUES (?, ?, ?, ?, ?, 'pending', 0, '[]', ?, ?, ?)`,
         )
-        .run(
-          params.principalId,
-          params.credentialId,
-          params.idempotencyKey,
-          incarnationId,
-          params.bodyHash,
-          now,
-          now,
-          retainUntilMs,
-        );
+        .run(...key, incarnationId, params.bodyHash, now, now, retainUntilMs);
+      const { principalId, credentialId, idempotencyKey, bodyHash } = params;
       return {
         kind: "reserved",
         record: {
-          principalId: params.principalId,
-          credentialId: params.credentialId,
-          idempotencyKey: params.idempotencyKey,
+          principalId,
+          credentialId,
+          idempotencyKey,
           incarnationId,
-          bodyHash: params.bodyHash,
+          bodyHash,
           state: "pending",
           attemptSeq: 0,
           triedNodes: [],
@@ -338,317 +272,85 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
     return result;
   }
 
-  async bindAttempt(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    expectedAttemptSeq: number;
-    attempt: PlacementAttempt;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<CreateIntentRecord | null> {
-    const fence = this.buildClaimFence(params.incarnationId, params.expectedClaim);
-    if (!fence.ok) return null;
+  /** Reads the row and applies a fenced bind/advance transition inside one IMMEDIATE transaction. */
+  private moveAttempt(params: BindAttemptParams | AdvanceAttemptParams): CreateIntentRecord | null {
+    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+    if (!fence) return null;
     const now = params.nowMs ?? Date.now();
-    const tx = this.db.transaction(() => {
-      const row = this.db
-        .query(
-          `SELECT * FROM fleet_create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-        )
-        .get(params.principalId, params.credentialId, params.idempotencyKey) as Record<
-        string,
-        unknown
-      > | null;
-      if (!row) return null;
-      const rec = this.mapRow(row);
-      if (
-        rec.state !== "pending" ||
-        rec.attempt !== undefined ||
-        rec.attemptSeq !== params.expectedAttemptSeq ||
-        rec.incarnationId !== params.incarnationId
-      ) {
-        return null;
-      }
-      const tried = rec.triedNodes.includes(params.attempt.nodeId)
-        ? rec.triedNodes
-        : [...rec.triedNodes, params.attempt.nodeId];
-      const nextSeq = rec.attemptSeq + 1;
-      const retainUntilMs = retainUntilFor(this.limits, "pending", rec.createdAtMs, now);
-      const res = this.db
-        .query(
-          `UPDATE fleet_create_intents
-           SET attempt_seq = ?, attempt_node_id = ?, attempt_boot_id = ?, attempt_id = ?, tried_nodes_json = ?, updated_at_ms = ?, retain_until_ms = ?${fence.setClause}
-           WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?
-             AND state = 'pending' AND attempt_id IS NULL AND attempt_seq = ?${fence.whereClause}`,
-        )
-        .run(
-          nextSeq,
-          params.attempt.nodeId,
-          params.attempt.bootId,
-          params.attempt.attemptId,
-          JSON.stringify(tried),
-          now,
-          retainUntilMs,
-          params.principalId,
-          params.credentialId,
-          params.idempotencyKey,
-          params.expectedAttemptSeq,
-          ...fence.params,
-        );
-      if (Number(res.changes ?? 0) !== 1) return null;
-      const { claimOwner: _cleared, ...withoutClaim } = rec;
-      return {
-        ...withoutClaim,
-        attemptSeq: nextSeq,
-        attempt: { ...params.attempt },
-        triedNodes: tried,
-        updatedAtMs: now,
-        retainUntilMs,
-      };
-    });
-    return tx.immediate();
+    return this.db
+      .transaction(() => {
+        const rec = this.getSync(params.principalId, params.credentialId, params.idempotencyKey);
+        const tried = nextTriedNodes(rec, params);
+        if (!rec || !tried) return null;
+        const retainUntilMs = retainUntilFor(this.limits, "pending", rec.createdAtMs, now);
+        const { sql, values } = attemptTransitionSql(SQLITE, params, fence, rec, tried, now, retainUntilMs);
+        const row = this.one(`${sql} RETURNING *`, ...values);
+        return row ? mapRow(row) : null;
+      })
+      .immediate();
   }
 
-  async advanceAttemptOnRefusal(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    refusedAttemptId: string;
-    refusedNodeId: string;
-    nextAttempt: PlacementAttempt;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<CreateIntentRecord | null> {
-    const fence = this.buildClaimFence(params.incarnationId, params.expectedClaim);
-    if (!fence.ok) return null;
-    const now = params.nowMs ?? Date.now();
-    const tx = this.db.transaction(() => {
-      const row = this.db
-        .query(
-          `SELECT * FROM fleet_create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-        )
-        .get(params.principalId, params.credentialId, params.idempotencyKey) as Record<
-        string,
-        unknown
-      > | null;
-      if (!row) return null;
-      const rec = this.mapRow(row);
-      if (
-        rec.state !== "pending" ||
-        rec.attempt?.attemptId !== params.refusedAttemptId ||
-        rec.incarnationId !== params.incarnationId
-      ) {
-        return null;
-      }
-      const triedSet = new Set(rec.triedNodes);
-      triedSet.add(params.refusedNodeId);
-      triedSet.add(params.nextAttempt.nodeId);
-      const tried = [...triedSet];
-      const nextSeq = rec.attemptSeq + 1;
-      const retainUntilMs = retainUntilFor(this.limits, "pending", rec.createdAtMs, now);
-      const res = this.db
-        .query(
-          `UPDATE fleet_create_intents
-           SET attempt_seq = ?, attempt_node_id = ?, attempt_boot_id = ?, attempt_id = ?, tried_nodes_json = ?, updated_at_ms = ?, retain_until_ms = ?${fence.setClause}
-           WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?
-             AND state = 'pending' AND attempt_id = ?${fence.whereClause}`,
-        )
-        .run(
-          nextSeq,
-          params.nextAttempt.nodeId,
-          params.nextAttempt.bootId,
-          params.nextAttempt.attemptId,
-          JSON.stringify(tried),
-          now,
-          retainUntilMs,
-          params.principalId,
-          params.credentialId,
-          params.idempotencyKey,
-          params.refusedAttemptId,
-          ...fence.params,
-        );
-      if (Number(res.changes ?? 0) !== 1) return null;
-      const { claimOwner: _cleared, ...withoutClaim } = rec;
-      return {
-        ...withoutClaim,
-        attemptSeq: nextSeq,
-        attempt: { ...params.nextAttempt },
-        triedNodes: tried,
-        updatedAtMs: now,
-        retainUntilMs,
-      };
-    });
-    return tx.immediate();
+  async bindAttempt(params: BindAttemptParams): Promise<CreateIntentRecord | null> {
+    return this.moveAttempt(params);
   }
 
-  async markAccepted(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    attemptId: string;
-    status: 201 | 202;
-    meta: AcceptedIntentMeta;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<boolean> {
-    const fence = this.buildClaimFence(params.incarnationId, params.expectedClaim);
-    if (!fence.ok) return false;
+  async advanceAttemptOnRefusal(params: AdvanceAttemptParams): Promise<CreateIntentRecord | null> {
+    return this.moveAttempt(params);
+  }
+
+  async markAccepted(params: MarkAcceptedParams): Promise<boolean> {
+    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+    if (!fence) return false;
     const now = params.nowMs ?? Date.now();
-    const sanitized = sanitizeAcceptedMeta(params.meta);
-    const tx = this.db.transaction(() => {
-      const existing = this.db
-        .query(
-          `SELECT created_at_ms FROM fleet_create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-        )
-        .get(params.principalId, params.credentialId, params.idempotencyKey) as {
-        created_at_ms?: number;
-      } | null;
-      const createdAtMs = Number(existing?.created_at_ms ?? now);
-      const retainUntilMs = retainUntilFor(this.limits, "accepted", createdAtMs, now, sanitized);
-      const res = this.db
-        .query(
-          `UPDATE fleet_create_intents
-           SET state = 'accepted', accepted_status = ?, accepted_meta_json = ?, updated_at_ms = ?, retain_until_ms = ?${fence.setClause}
-           WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?
-             AND state = 'pending' AND attempt_id = ?${fence.whereClause}`,
-        )
-        .run(
-          params.status,
-          JSON.stringify(sanitized),
-          now,
-          retainUntilMs,
-          params.principalId,
-          params.credentialId,
-          params.idempotencyKey,
-          params.attemptId,
-          ...fence.params,
-        );
-      return Number(res.changes ?? 0) === 1;
-    });
-    const updated = tx.immediate();
+    const meta = sanitizeAcceptedMeta(params.meta);
+    const updated = this.db
+      .transaction(() => {
+        const createdAtMs = this.createdAtMs(params, now);
+        const retainUntilMs = retainUntilFor(this.limits, "accepted", createdAtMs, now, meta);
+        return this.changed(acceptedTransitionSql(SQLITE, params, fence, meta, now, retainUntilMs));
+      })
+      .immediate();
     tightenSqliteFileModes(this.dbPath);
     return updated;
   }
 
   async markTerminalRefusal(params: MarkTerminalRefusalParams): Promise<boolean> {
-    const fence = this.buildClaimFence(params.incarnationId, params.expectedClaim);
-    if (!fence.ok) return false;
+    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+    if (!fence || (params.attemptId === undefined && params.expectedAttemptSeq === undefined)) return false;
     const now = params.nowMs ?? Date.now();
     const retainUntilMs = retainUntilFor(this.limits, "refused", now, now);
-    const tx = this.db.transaction(() => {
-      if (params.attemptId !== undefined) {
-        const res =
-          params.expectedAttemptSeq !== undefined
-            ? this.db
-                .query(
-                  `UPDATE fleet_create_intents
-                   SET state = 'refused', refusal_reason = ?, retry_after_ms = ?, updated_at_ms = ?, retain_until_ms = ?${fence.setClause}
-                   WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?
-                     AND state = 'pending' AND attempt_id = ? AND attempt_seq = ?${fence.whereClause}`,
-                )
-                .run(
-                  params.reason,
-                  params.retryAfterMs ?? null,
-                  now,
-                  retainUntilMs,
-                  params.principalId,
-                  params.credentialId,
-                  params.idempotencyKey,
-                  params.attemptId,
-                  params.expectedAttemptSeq,
-                  ...fence.params,
-                )
-            : this.db
-                .query(
-                  `UPDATE fleet_create_intents
-                   SET state = 'refused', refusal_reason = ?, retry_after_ms = ?, updated_at_ms = ?, retain_until_ms = ?${fence.setClause}
-                   WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?
-                     AND state = 'pending' AND attempt_id = ?${fence.whereClause}`,
-                )
-                .run(
-                  params.reason,
-                  params.retryAfterMs ?? null,
-                  now,
-                  retainUntilMs,
-                  params.principalId,
-                  params.credentialId,
-                  params.idempotencyKey,
-                  params.attemptId,
-                  ...fence.params,
-                );
-        return Number(res.changes ?? 0) === 1;
-      }
-
-      if (params.expectedAttemptSeq === undefined) {
-        return false;
-      }
-      const res = this.db
-        .query(
-          `UPDATE fleet_create_intents
-           SET state = 'refused', refusal_reason = ?, retry_after_ms = ?, updated_at_ms = ?, retain_until_ms = ?${fence.setClause}
-           WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?
-             AND state = 'pending' AND attempt_id IS NULL AND attempt_seq = ?${fence.whereClause}`,
-        )
-        .run(
-          params.reason,
-          params.retryAfterMs ?? null,
-          now,
-          retainUntilMs,
-          params.principalId,
-          params.credentialId,
-          params.idempotencyKey,
-          params.expectedAttemptSeq,
-          ...fence.params,
-        );
-      return Number(res.changes ?? 0) === 1;
-    });
-    return tx.immediate();
+    return this.changed(refusedTransitionSql(SQLITE, params, fence, now, retainUntilMs));
   }
 
-  async markTerminalLost(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    attemptId: string;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<boolean> {
-    const fence = this.buildClaimFence(params.incarnationId, params.expectedClaim);
-    if (!fence.ok) return false;
+  async markTerminalLost(params: MarkTerminalLostParams): Promise<boolean> {
+    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+    if (!fence) return false;
     const now = params.nowMs ?? Date.now();
-    const tx = this.db.transaction(() => {
-      const existing = this.db
-        .query(
-          `SELECT created_at_ms FROM fleet_create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-        )
-        .get(params.principalId, params.credentialId, params.idempotencyKey) as {
-        created_at_ms?: number;
-      } | null;
-      const createdAtMs = Number(existing?.created_at_ms ?? now);
-      const retainUntilMs = retainUntilFor(this.limits, "lost", createdAtMs, now);
-      const res = this.db
-        .query(
-          `UPDATE fleet_create_intents
-           SET state = 'lost', updated_at_ms = ?, retain_until_ms = ?${fence.setClause}
-           WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?
-             AND state = 'pending' AND attempt_id = ?${fence.whereClause}`,
-        )
-        .run(
-          now,
-          retainUntilMs,
-          params.principalId,
-          params.credentialId,
-          params.idempotencyKey,
-          params.attemptId,
-          ...fence.params,
-        );
-      return Number(res.changes ?? 0) === 1;
-    });
-    return tx.immediate();
+    return this.db
+      .transaction(() => {
+        const retainUntilMs = retainUntilFor(this.limits, "lost", this.createdAtMs(params, now), now);
+        return this.changed(lostTransitionSql(SQLITE, params, fence, now, retainUntilMs));
+      })
+      .immediate();
+  }
+
+  private createdAtMs(key: IntentKey, fallback: number): number {
+    const row = this.one(
+      `SELECT created_at_ms ${KEY_WHERE}`,
+      key.principalId,
+      key.credentialId,
+      key.idempotencyKey,
+    );
+    return Number(row?.created_at_ms ?? fallback);
+  }
+
+  private getSync(
+    principalId: string,
+    credentialId: string,
+    idempotencyKey: string,
+  ): CreateIntentRecord | null {
+    const row = this.one(`SELECT * ${KEY_WHERE}`, principalId, credentialId, idempotencyKey);
+    return row ? mapRow(row) : null;
   }
 
   async get(
@@ -656,12 +358,7 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
     credentialId: string,
     idempotencyKey: string,
   ): Promise<CreateIntentRecord | null> {
-    const row = this.db
-      .query(
-        `SELECT * FROM fleet_create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-      )
-      .get(principalId, credentialId, idempotencyKey) as Record<string, unknown> | null;
-    return row ? this.mapRow(row) : null;
+    return this.getSync(principalId, credentialId, idempotencyKey);
   }
 
   async close(): Promise<void> {
