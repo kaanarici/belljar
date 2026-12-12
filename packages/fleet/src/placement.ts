@@ -17,6 +17,9 @@ interface TrackedNodeState {
   breakerOpenUntilMs: number;
   breakerBackoffMs: number;
   halfOpenProbeInFlight: boolean;
+  inFlightCreates: number;
+  inFlightWarmCreates: number;
+  recentCapacityRefusalUntilMs: number;
   pollTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -86,6 +89,9 @@ export class NodePlacementPool {
         breakerOpenUntilMs: 0,
         breakerBackoffMs: this.breakerInitialCooldownMs,
         halfOpenProbeInFlight: false,
+        inFlightCreates: 0,
+        inFlightWarmCreates: 0,
+        recentCapacityRefusalUntilMs: 0,
       });
     }
   }
@@ -172,6 +178,33 @@ export class NodePlacementPool {
   }
 
   /**
+   * Tracks a locally in-flight create so concurrent bursts inside one poll interval do not stampede
+   * the same node. Returns an idempotent release function.
+   */
+  beginCreate(nodeId: string, warm = false): () => void {
+    const node = this.nodes.get(nodeId);
+    if (!node) return () => {};
+    node.inFlightCreates += 1;
+    if (warm) node.inFlightWarmCreates += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      node.inFlightCreates = Math.max(0, node.inFlightCreates - 1);
+      if (warm) node.inFlightWarmCreates = Math.max(0, node.inFlightWarmCreates - 1);
+    };
+  }
+
+  /**
+   * Softly penalizes a node after an honest 429 capacity_refused without opening the transport breaker.
+   */
+  recordCapacityRefusal(nodeId: string, nowMs = Date.now(), cooldownMs = 5_000): void {
+    const node = this.nodes.get(nodeId);
+    if (!node) return;
+    node.recentCapacityRefusalUntilMs = Math.max(node.recentCapacityRefusalUntilMs, nowMs + cooldownMs);
+  }
+
+  /**
    * Only transport/probe failures trip the placement breaker, NEVER honest 429 capacity_refused.
    */
   recordTransportFailure(nodeId: string, nowMs = Date.now()): void {
@@ -226,47 +259,58 @@ export class NodePlacementPool {
     const coldCandidates: PlacementCandidate[] = [];
 
     for (const { node, cap } of sampled) {
-      const remainingSlots = cap.maxActiveSlots - cap.activeSlots;
+      const inFlightWarm = Math.min(node.inFlightWarmCreates, cap.warmSlots);
+      const inFlightCold = Math.max(0, node.inFlightCreates - inFlightWarm);
+      const remainingSlots = cap.maxActiveSlots - cap.activeSlots - node.inFlightCreates;
       if (remainingSlots < 1) continue;
 
+      const effectiveWarmSlots = Math.max(0, cap.warmSlots - inFlightWarm);
+      const effectiveFreeMem =
+        cap.freeMemoryMiB -
+        inFlightWarm * cap.warmPromotionCost.memoryMiB -
+        inFlightCold * cap.coldCost.memoryMiB;
+      const effectiveFreeCores =
+        cap.freeCores - inFlightWarm * cap.warmPromotionCost.cores - inFlightCold * cap.coldCost.cores;
+      const refusalPenalty = nowMs < node.recentCapacityRefusalUntilMs ? 0.25 : 0;
+
       const warmFits =
-        cap.warmSlots > 0 &&
-        cap.freeMemoryMiB >= cap.warmPromotionCost.memoryMiB &&
-        cap.freeCores >= cap.warmPromotionCost.cores;
+        effectiveWarmSlots > 0 &&
+        effectiveFreeMem >= cap.warmPromotionCost.memoryMiB &&
+        effectiveFreeCores >= cap.warmPromotionCost.cores;
 
       if (warmFits) {
         const resSlot = (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots);
         const resMem =
-          (cap.freeMemoryMiB - cap.warmPromotionCost.memoryMiB) /
+          (effectiveFreeMem - cap.warmPromotionCost.memoryMiB) /
           Math.max(1, cap.freeMemoryMiB + cap.activeSlots * cap.coldCost.memoryMiB);
         const resCpu =
-          (cap.freeCores - cap.warmPromotionCost.cores) /
+          (effectiveFreeCores - cap.warmPromotionCost.cores) /
           Math.max(0.1, cap.freeCores + cap.activeSlots * cap.coldCost.cores);
         warmCandidates.push({
           nodeId: node.nodeId,
           bootId: cap.bootId,
           origin: node.origin,
           warm: true,
-          score: Math.min(resSlot, resMem, resCpu),
+          score: Math.min(resSlot, resMem, resCpu) - refusalPenalty,
         });
         continue;
       }
 
-      const coldFits = cap.freeMemoryMiB >= cap.coldCost.memoryMiB && cap.freeCores >= cap.coldCost.cores;
+      const coldFits = effectiveFreeMem >= cap.coldCost.memoryMiB && effectiveFreeCores >= cap.coldCost.cores;
       if (coldFits) {
         const resSlot = (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots);
         const resMem =
-          (cap.freeMemoryMiB - cap.coldCost.memoryMiB) /
+          (effectiveFreeMem - cap.coldCost.memoryMiB) /
           Math.max(1, cap.freeMemoryMiB + cap.activeSlots * cap.coldCost.memoryMiB);
         const resCpu =
-          (cap.freeCores - cap.coldCost.cores) /
+          (effectiveFreeCores - cap.coldCost.cores) /
           Math.max(0.1, cap.freeCores + cap.activeSlots * cap.coldCost.cores);
         coldCandidates.push({
           nodeId: node.nodeId,
           bootId: cap.bootId,
           origin: node.origin,
           warm: false,
-          score: Math.min(resSlot, resMem, resCpu),
+          score: Math.min(resSlot, resMem, resCpu) - refusalPenalty,
         });
       }
     }

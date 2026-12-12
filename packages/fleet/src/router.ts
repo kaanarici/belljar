@@ -548,16 +548,26 @@ export class FleetRouter {
 
       // A cached bootId newer than the attempt's is not proof of loss: the new boot may have served
       // this attempt id. With a durable journalDbPath, the daemon journal decides (existing, lost, or refused).
-      const liveBootId = this.pool.getNodeCapacity(activeAttempt.nodeId)?.bootId ?? activeAttempt.bootId;
+      const liveCap = this.pool.getNodeCapacity(activeAttempt.nodeId);
+      const liveBootId = liveCap?.bootId ?? activeAttempt.bootId;
+      const releaseInFlight = this.pool.beginCreate(
+        activeAttempt.nodeId,
+        Boolean(liveCap && liveCap.warmSlots > 0),
+      );
 
-      const outcome = await this.nodes.sendCreate({
-        origin,
-        attempt: activeAttempt,
-        actor,
-        bearerToken: options.bearerToken,
-        spec,
-        waitMs,
-      });
+      let outcome: Awaited<ReturnType<typeof this.nodes.sendCreate>>;
+      try {
+        outcome = await this.nodes.sendCreate({
+          origin,
+          attempt: activeAttempt,
+          actor,
+          bearerToken: options.bearerToken,
+          spec,
+          waitMs,
+        });
+      } finally {
+        releaseInFlight();
+      }
 
       if (outcome.kind === "accepted") {
         const servingBootId = outcome.reply.bootId ?? liveBootId;
@@ -604,6 +614,7 @@ export class FleetRouter {
       }
 
       if (outcome.kind === "refused") {
+        this.pool.recordCapacityRefusal(activeAttempt.nodeId);
         const retryAfterMs = Math.min(minRetryAfterMs ?? outcome.retryAfterMs, outcome.retryAfterMs);
         minRetryAfterMs = retryAfterMs;
         const excluded = new Set([...intent.triedNodes, activeAttempt.nodeId]);
