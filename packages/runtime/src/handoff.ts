@@ -11,6 +11,7 @@ import {
 } from "@belljar/contracts";
 import { buildDetectHandoffExpression, READ_PORTABLE_STORAGE_EXPR } from "@belljar/engine/internal";
 import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
+import { ActionRefusalError } from "./executor/target.ts";
 
 interface PageHandoffSignals {
   url: string;
@@ -196,9 +197,6 @@ export class HandoffController {
     return this._state;
   }
 
-  /**
-   * Returns sanitized handoff lifecycle events (counts only, NEVER secret cookie/storage values).
-   */
   events(): HandoffEvent[] {
     return [...this._events];
   }
@@ -319,55 +317,42 @@ export class HandoffController {
     })()`);
   }
 
-  /**
-   * Pauses automation for live human intervention (e.g., challenge or login) and returns
-   * portable cookies/storage strictly to the caller (never written into traces/receipts).
-   */
-  async pause(reason: HandoffReason = "manual"): Promise<{
-    state: HandoffState;
-    sessionState: PortableSessionState;
-  }> {
-    if (this._state === "paused_for_human") {
-      const sessionState = await this.exportState();
-      return { state: this._state, sessionState };
-    }
-    const sessionState = await this.exportState();
-    this._state = "paused_for_human";
-    this._events.push({
-      state: "paused_for_human",
-      reason,
-      atMs: Date.now(),
-      url: sessionState.url,
-      cookieCount: sessionState.cookies.length,
-      localStorageKeys: Object.keys(sessionState.localStorage).length,
-      sessionStorageKeys: Object.keys(sessionState.sessionStorage).length,
-    });
-    return { state: this._state, sessionState };
+  private inputs = 0;
+  private resuming = false;
+
+  beginInput() {
+    if (this._state !== "active")
+      throw new ActionRefusalError("controller_busy", "Session is paused for handoff");
+    this.inputs++;
+    return {
+      [Symbol.dispose]: () => {
+        this.inputs--;
+      },
+    };
   }
 
-  /**
-   * Resumes automation after human handoff, optionally importing updated cookies/storage.
-   */
-  async resume(updatedState?: PortableSessionState): Promise<{ state: HandoffState }> {
+  async pause(reason: HandoffReason = "manual"): Promise<{ state: HandoffState }> {
+    if (this.inputs || this.resuming)
+      throw new ActionRefusalError("controller_busy", "Session input in progress");
     if (this._state !== "paused_for_human") {
-      throw new Error(`Cannot resume handoff from state "${this._state}"`);
+      this._state = "paused_for_human";
+      this._events.push({ state: this._state, reason, atMs: Date.now() });
     }
-    if (updatedState) {
-      await this.importState(updatedState);
+    return { state: this._state };
+  }
+
+  async resume(updatedState?: PortableSessionState): Promise<{ state: HandoffState }> {
+    if (this._state !== "paused_for_human" || this.resuming) {
+      throw new ActionRefusalError("controller_busy", "No paused session available to resume");
     }
-    const currentUrl = this.bridge
-      ? (await this.bridge.runReadOnlyProbe<{ url: string; title: string }>({ kind: "page_location" })).url
-      : await this.control.evaluateIsolated<string>("location.href");
-    this._state = "resumed";
-    this._events.push({
-      state: "resumed",
-      atMs: Date.now(),
-      url: currentUrl,
-      cookieCount: updatedState?.cookies.length ?? 0,
-      localStorageKeys: updatedState ? Object.keys(updatedState.localStorage).length : 0,
-      sessionStorageKeys: updatedState ? Object.keys(updatedState.sessionStorage).length : 0,
-    });
-    this._state = "active";
-    return { state: "resumed" };
+    this.resuming = true;
+    try {
+      if (updatedState) await this.importState(updatedState);
+      this._events.push({ state: "resumed", atMs: Date.now() });
+      this._state = "active";
+      return { state: "resumed" };
+    } finally {
+      this.resuming = false;
+    }
   }
 }

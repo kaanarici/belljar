@@ -123,4 +123,4 @@ Source of truth: [packages/daemon/src/leases.ts](../packages/daemon/src/leases.t
 ### Non-goals
 
 - Defeating Chrome renderer 0-days inside `LocalLeaseProvider`. Local leases are separate Chrome processes on one host and are **not a multi-tenant isolation boundary**. Use `FirecrackerLeaseProvider` on Linux `/dev/kvm` when tenants must not share a kernel.
-- Solving or bypassing CAPTCHAs, Turnstile, DataDome, or WAF blocks. Belljar detects challenges/blocks via `detectHandoff()`; human interactive handoff via `openHandoffEndpoint()` is **local-only** today (remote sessions throw `UnsupportedRemoteOperationError` and can export/import cookies & storage via `handoff().pause()` / `handoff().resume()`).
+- Solving or bypassing challenges or WAF blocks. `detectHandoff()` reports the block. `withHumanControl()` coordinates review on local and remote sessions. The separate `openHandoffEndpoint()` server remains local-only.

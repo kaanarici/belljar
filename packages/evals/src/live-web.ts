@@ -1829,6 +1829,12 @@ export function formatLiveWebMarkdown(report: LiveWebDiagnosticReport): string {
   const sav = report.assetStripSavings;
   const lines: string[] = [
     `# Belljar Live-Web Diagnostic (${report.generatedAt})`,
+    "Page access only: usable_content checks page shape, not whether the requested information is present.",
+    report.flows?.total
+      ? `Task completion: ${report.flows.passed}/${report.flows.total} scripted flows passed`
+      : "Task completion: not measured",
+    "Result correctness: not independently measured",
+    "",
     `Cohort: ${report.cohort} (${report.egressLabel}) | Engine: Chrome ${report.engineVersion} | OS: ${report.hostPlatform} ${report.hostOsRelease} (${report.hostArch}) | Leaked PIDs: ${report.leakedPids.length}`,
     `TLS/Transport Probe: ok=${report.tlsReality.ok} | ja4=${report.tlsReality.ja4 ?? "n/a"} | http=${report.tlsReality.httpProtocol ?? "n/a"} | tls=${report.tlsReality.tlsVersion ?? report.tlsReality.cloudflareTrace?.tls ?? "n/a"} | colo=${report.tlsReality.cloudflareTrace?.colo ?? "n/a"}`,
     "",

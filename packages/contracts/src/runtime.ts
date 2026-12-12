@@ -501,10 +501,6 @@ export interface HandoffEvent {
   state: HandoffState;
   reason?: HandoffReason;
   atMs: number;
-  url: string;
-  cookieCount: number;
-  localStorageKeys: number;
-  sessionStorageKeys: number;
 }
 
 export type HandoffEndpointStatus = "paused" | "resumed" | "cancelled" | "expired";

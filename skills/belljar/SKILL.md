@@ -14,11 +14,10 @@ Needs Bun 1.4.4+ and Google Chrome (auto-detected, or set `BELLJAR_CHROME_PATH`)
 ```bash
 git clone https://github.com/kaanarici/belljar.git && cd belljar
 bun install
-bun run doctor            # finds Chrome and checks that egress is denied by default
-alias belljar="bun $PWD/packages/cli/src/cli.ts"
+bun run belljar browse --help
 ```
 
-Install this skill for your agent: `npx skills add kaanarici/belljar --skill belljar -g`, or `mkdir -p .agents/skills/belljar && belljar skill > .agents/skills/belljar/SKILL.md`.
+From the clone, use `bun run belljar` wherever this guide says `belljar`. `bun run doctor` launches Chrome; help does not.
 
 ## Pick a surface
 
@@ -59,12 +58,13 @@ Rules that keep you out of trouble:
 import { createBrowser } from "@belljar/sdk";
 
 await using browser = createBrowser();
-await using session = await browser.open({ allow: ["https://example.com"] });
-await session.goto("https://example.com");
+await using session = await browser.open({ allow: ["https://news.ycombinator.com"] });
+await session.goto("https://news.ycombinator.com");
 
 const snap = await session.snapshot();
 const more = snap.find({ role: "link", name: "More" });
-const receipt = await session.act({ op: "click", target: more?.ref ?? "" }, { returnSnapshot: "diff" });
+if (!more) throw new Error("More link not found");
+const receipt = await session.act({ op: "click", target: more }, { returnSnapshot: "diff" });
 console.log(receipt.effect, receipt.snapshot?.tree);
 ```
 
@@ -96,19 +96,16 @@ The value is resolved only on its allowed origins, redacted from receipts, snaps
 
 ## Login walls and humans
 
-Register an `onGate` hook to react when a page needs a human (login, challenge, security block):
+For a human review, have your app show the temporary URL privately and wait for a decision. Do not log the URL. `askReviewer` is your app's callback, not a Belljar API.
 
 ```ts
-session.use({
-  onGate: async (ctx) => {
-    const live = await ctx.openLiveView({ mode: "interactive" });
-    console.log("Please sign in at", live.url);
-    return ctx.continue(); // or ctx.end(): later calls throw SessionClosedError("gate_ended")
-  },
-});
+const decision = await session.withHumanControl(async ({ url, expiresAtMs }) =>
+  (await askReviewer(url, expiresAtMs)) ? "resume" : "cancel",
+);
+if (decision === "resume") await session.snapshot();
 ```
 
-From the shell, `belljar browse handoff --reason auth_required` pauses the agent so a human can take over.
+Cancellation, expiry or review failure leaves automation paused. Stop the agent loop. `belljar browse handoff` only pauses; it does not open a viewer. Use `belljar browse resume` after explicit approval. A watch view does not pause automation.
 
 ## Record once, replay without an LLM
 

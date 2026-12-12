@@ -436,6 +436,8 @@ describe("benchmark denominator honesty", () => {
       leakedPids: [],
     };
     const zeroMd = formatLiveWebMarkdown(zeroReport);
+    expect(zeroMd).toContain("Task completion: not measured");
+    expect(zeroMd).toContain("Page access only");
     expect(zeroMd).toContain("0.0% (unstripped) | 0.0% (stripped)");
     expect(zeroMd).toContain("Median billed bytes/task:");
     expect(zeroMd).not.toContain("Modeled tier savings");

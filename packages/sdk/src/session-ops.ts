@@ -102,8 +102,6 @@ export interface SessionOpsFacade {
   }>;
   restoreProfileData(data: ProfileBundleData, allowedOrigins?: readonly string[]): Promise<void>;
   recordHumanInteraction(seq?: number): number;
-  syncHumanInteractionSeq(seq: number): number;
-  setHumanHandoffActive(active: boolean): void;
   close(): Promise<void>;
 }
 
@@ -158,65 +156,37 @@ export function createLocalSessionOps(runtime: RuntimeSession): SessionOpsFacade
     captureProfileData: (allowedOrigins) => runtime.captureProfileData(allowedOrigins),
     restoreProfileData: (data, allowedOrigins) => runtime.restoreProfileData(data, allowedOrigins),
     recordHumanInteraction: (seq) => runtime.recordHumanInteraction(seq),
-    syncHumanInteractionSeq: (seq) => runtime.syncHumanInteractionSeq(seq),
-    setHumanHandoffActive: (active) => runtime.setHumanHandoffActive(active),
     close: () => runtime.close(),
   };
 }
 
 class RemoteHandoffController implements SessionHandoff {
-  private readonly control: RemoteBrowserControl;
-  private cachedState: HandoffState;
-  private cachedEvents: HandoffEvent[] = [];
-
-  constructor(control: RemoteBrowserControl) {
-    this.control = control;
-    this.cachedState = control.meta.handoffState;
-    if (control.meta.recentHandoffEvents) {
-      this.cachedEvents = [...control.meta.recentHandoffEvents];
-    }
-  }
-
-  private syncMeta(): void {
-    this.cachedState = this.control.meta.handoffState;
-    if (this.control.meta.recentHandoffEvents) {
-      this.cachedEvents = [...this.control.meta.recentHandoffEvents];
-    }
-  }
+  constructor(private readonly control: RemoteBrowserControl) {}
 
   get state(): HandoffState {
-    this.syncMeta();
-    return this.cachedState;
+    return this.control.meta.handoffState;
   }
 
   events(): HandoffEvent[] {
-    this.syncMeta();
-    return [...this.cachedEvents];
+    return [...(this.control.meta.recentHandoffEvents ?? [])];
   }
 
   async detect(): Promise<HandoffDetection> {
     const reply = await this.control.callOp("handoffDetect", {});
-    this.syncMeta();
     return reply.value;
   }
 
   async exportState(): Promise<PortableSessionState> {
     const reply = await this.control.callOp("handoffExport", {});
-    this.syncMeta();
     return reply.value;
   }
 
   async importState(state: PortableSessionState): Promise<void> {
     await this.control.callOp("handoffImport", { state }, randomUUID());
-    this.syncMeta();
   }
 
-  async pause(reason: HandoffReason = "manual"): Promise<{
-    state: HandoffState;
-    sessionState: PortableSessionState;
-  }> {
+  async pause(reason: HandoffReason = "manual"): Promise<{ state: HandoffState }> {
     const reply = await this.control.callOp("handoffPause", { reason }, randomUUID());
-    this.syncMeta();
     return reply.value;
   }
 
@@ -226,7 +196,6 @@ class RemoteHandoffController implements SessionHandoff {
       updatedState ? { updatedState } : {},
       randomUUID(),
     );
-    this.syncMeta();
     return reply.value;
   }
 }
@@ -411,8 +380,6 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       throw new UnsupportedRemoteOperationError("restoreProfileData");
     },
     recordHumanInteraction: () => control.meta.humanInteractionSeq,
-    syncHumanInteractionSeq: () => control.meta.humanInteractionSeq,
-    setHumanHandoffActive: () => {},
     close: () => control.close(),
   };
   return ops;

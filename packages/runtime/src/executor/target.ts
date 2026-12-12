@@ -28,7 +28,6 @@ export class ActionRefusalError extends BelljarError {
 export interface ExecutorContext {
   getLatestSnapshotId?: () => number;
   getHumanInteractionSeq?: () => number;
-  isHumanYieldRequired?: () => boolean;
   onNavigation?: () => void;
   idempotencyLedger?: IdempotencyLedger;
   /** Resolves `secret` fill/type steps for the page origin and scrubs secrets from receipts. */
@@ -223,12 +222,6 @@ export function assertHumanDidNotInterfere(
     throw new ActionRefusalError(
       "human_activity_yield",
       `Human interacted during action (${startHumanSeq} -> ${currentSeq}); yielding control`,
-    );
-  }
-  if (ctx.isHumanYieldRequired?.()) {
-    throw new ActionRefusalError(
-      "human_activity_yield",
-      "Active human handoff has recent input; yielding agent action",
     );
   }
 }

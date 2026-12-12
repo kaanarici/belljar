@@ -281,7 +281,6 @@ export type PreparedReceiptEvidence = Omit<
 
 export interface HandoffPauseResult {
   state: HandoffState;
-  sessionState: PortableSessionState;
 }
 
 export type SnapshotWire = Omit<PageSnapshot, "find" | "findAll">;

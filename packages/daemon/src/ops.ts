@@ -303,6 +303,7 @@ export class LeaseOpLane {
             break;
           }
           case "controlEvaluateIsolated": {
+            using _input = runtime.handoff().beginInput();
             value = await runtime.control.evaluateIsolated(request.args.expression);
             break;
           }

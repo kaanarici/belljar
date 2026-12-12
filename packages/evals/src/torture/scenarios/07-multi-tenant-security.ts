@@ -163,10 +163,8 @@ export const multiTenantSecurityScenario: TortureScenario = {
 
       const paused = await sessionB.handoff().pause("auth_required");
       assert(paused.state === "paused_for_human", "Handoff must enter paused_for_human state");
-      assert(
-        paused.sessionState.localStorage.tenant_vault === "beta_vault_888",
-        "Exported state missing localStorage",
-      );
+      const exported = await sessionB.handoff().exportState();
+      assert(exported.localStorage.tenant_vault === "beta_vault_888", "Exported state missing localStorage");
       assert(
         !JSON.stringify(sessionB.handoff().events()).includes("beta_secret_cookie") &&
           !JSON.stringify(sessionB.handoff().events()).includes("beta_vault_888"),
@@ -175,9 +173,9 @@ export const multiTenantSecurityScenario: TortureScenario = {
 
       // Simulate human login completion by supplying verified auth cookie on resume
       const updatedState = {
-        ...paused.sessionState,
+        ...exported,
         cookies: [
-          ...paused.sessionState.cookies,
+          ...exported.cookies,
           { name: "session_auth", value: "human_verified", domain: "127.0.0.1", path: "/" },
         ],
       };

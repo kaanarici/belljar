@@ -42,7 +42,7 @@ function usage(): string {
     "Commands:",
     "  doctor                  Check Chrome, cold launch, deny-all egress, and process reaping",
     "  open <url> --allow <o>  Open a URL in a single-use browser and print its snapshot",
-    "  browse <subcommand>     Stateful session: open, goto, snapshot, click, fill, type, press, act, tabs, ls, close",
+    "  browse <subcommand>     Stateful session: open, goto, snapshot, click, fill, act, tabs, handoff, resume, close",
     "  mcp [--allow <o>]       Serve browser tools over MCP (stdio, or loopback HTTP with --http)",
     "  view <trace>            Render a .belljartrace or receipts JSON as a static HTML timeline",
     "  skill                   Print the Belljar agent skill (SKILL.md)",

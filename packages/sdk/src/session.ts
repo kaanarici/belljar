@@ -70,6 +70,8 @@ import {
   type IssueReceiptOptions,
   type LiveViewServer,
   LiveViewTokenStore,
+  refusedActReceipt,
+  refusedBatchReceipt,
   type SessionTraceHandle,
   type SessionTraceOptions,
   scanSnapshot,
@@ -77,7 +79,7 @@ import {
   type WatchOptions,
 } from "@belljar/runtime";
 import { SessionClosedError, type SessionClosedReason } from "./errors.ts";
-import { HookBus, refusalHookReason, refusedActReceipt, refusedBatchReceipt, withTarget } from "./hooks.ts";
+import { HookBus, refusalHookReason, withTarget } from "./hooks.ts";
 import {
   RemoteBrowserControl,
   RemoteLeaseProvider,
@@ -409,7 +411,6 @@ export class BrowserSession {
   #requestHookInstalled: boolean | null = false;
   #hookSyncError: unknown = null;
   #inGate = false;
-  /** Holder of the exclusive controller baton (`attach({ mode: "exclusive" })`). */
   #baton: object | null = null;
   readonly #controllers = new Set<() => Promise<void>>();
   readonly #lineage: SessionLineage;
@@ -575,7 +576,7 @@ export class BrowserSession {
     resolveCompatibility(role, options.compatibility);
     const holder = {};
     if (mode === "exclusive") {
-      if (this.#baton) throw new ActionRefusalError("controller_busy", "an exclusive controller is attached");
+      this.#assertAvailable();
       this.#baton = holder;
     }
     let endpoint: CdpBridgeEndpoint;
@@ -592,13 +593,16 @@ export class BrowserSession {
     let released = false;
     const release = async (): Promise<void> => {
       if (released) return;
+      await endpoint.close();
       released = true;
       clearTimeout(expiry);
       this.#controllers.delete(release);
       if (this.#baton === holder) this.#baton = null;
-      await endpoint.close();
     };
-    const expiry = setTimeout(() => void release(), Math.max(0, endpoint.expiresAtMs - Date.now()));
+    const expiry = setTimeout(
+      () => void release().catch(() => {}),
+      Math.max(0, endpoint.expiresAtMs - Date.now()),
+    );
     expiry.unref();
     this.#controllers.add(release);
     return {
@@ -658,7 +662,13 @@ export class BrowserSession {
   async #ready(): Promise<void> {
     this.#assertOpen();
     await this.#awaitHookSync();
-    if (this.#baton) throw new ActionRefusalError("controller_busy", "an exclusive controller is attached");
+    this.#assertAvailable();
+  }
+
+  #assertAvailable(): void {
+    if (this.#baton || this.runtime.handoff().state === "paused_for_human") {
+      throw new ActionRefusalError("controller_busy", "Session control is held by another caller");
+    }
   }
 
   /** Runs `onGate` hooks when a gate is detected; detection only runs if an `onGate` hook exists. */
@@ -940,7 +950,28 @@ export class BrowserSession {
   }
 
   handoff(): SessionHandoff {
-    return this.runtime.handoff();
+    const control = this.runtime.handoff();
+    const assertManual = () => {
+      this.#assertOpen();
+      if (this.#baton) throw new ActionRefusalError("controller_busy", "Release the active controller first");
+    };
+    return {
+      get state() {
+        return control.state;
+      },
+      events: () => control.events(),
+      detect: (status) => control.detect(status),
+      exportState: () => control.exportState(),
+      importState: (state) => control.importState(state),
+      pause: async (reason) => {
+        assertManual();
+        return control.pause(reason);
+      },
+      resume: async (state) => {
+        assertManual();
+        return control.resume(state);
+      },
+    };
   }
 
   enableDownloads(): Promise<string | null> {
@@ -1002,6 +1033,24 @@ export class BrowserSession {
     return meta;
   }
 
+  #trackGrant(control: RemoteBrowserControl, grantId: string) {
+    let pending: Promise<void> | undefined;
+    const close = () => {
+      pending ??= control
+        .revokeControlGrant(grantId)
+        .then(() => {
+          this.endpointClosers.delete(close);
+        })
+        .catch((error) => {
+          pending = undefined;
+          throw error;
+        });
+      return pending;
+    };
+    this.endpointClosers.add(close);
+    return { close, isClosed: () => !this.endpointClosers.has(close) };
+  }
+
   async openCdpEndpoint(options: OpenCdpEndpointOptions = {}): Promise<CdpBridgeEndpoint> {
     this.#assertOpen();
     const role: ControlRole = options.role ?? "owner";
@@ -1026,14 +1075,7 @@ export class BrowserSession {
       const wsProto = base.protocol === "https:" ? "wss:" : "ws:";
       const httpUrl = `${base.origin}${issued.endpoint.discoveryPath}`;
       const wsUrl = `${wsProto}//${base.host}${issued.endpoint.wsPath}`;
-      let endpointClosed = false;
-      const closeEndpoint = async (): Promise<void> => {
-        if (endpointClosed) return;
-        endpointClosed = true;
-        this.endpointClosers.delete(closeEndpoint);
-        await remoteCtrl.revokeControlGrant(issued.grant.grantId).catch(() => {});
-      };
-      this.endpointClosers.add(closeEndpoint);
+      const tracked = this.#trackGrant(remoteCtrl, issued.grant.grantId);
       return {
         leaseId: this.lease.leaseId,
         generation: this.lease.generation,
@@ -1048,12 +1090,12 @@ export class BrowserSession {
         token: issued.grant.token,
         expiresAtMs: issued.grant.expiresAtMs,
         get isClosed(): boolean {
-          return endpointClosed;
+          return tracked.isClosed();
         },
         revoke(): void {
-          void closeEndpoint();
+          void tracked.close().catch(() => {});
         },
-        close: closeEndpoint,
+        close: tracked.close,
       };
     }
 
@@ -1153,8 +1195,50 @@ export class BrowserSession {
     return this.liveViewTokenStore.revokeToken(this.lease.leaseId, tokenIdOrHash);
   }
 
+  async withHumanControl(
+    review: (view: Pick<LiveViewEndpoint, "url" | "expiresAtMs">) => Promise<"resume" | "cancel">,
+    options: Omit<OpenLiveViewOptions, "mode"> = {},
+  ): Promise<"resume" | "cancel"> {
+    this.#assertOpen();
+    this.#assertAvailable();
+    const holder = {};
+    this.#baton = holder;
+    const handoff = this.runtime.handoff();
+    try {
+      await handoff.pause();
+      const view = await this.#openLiveView({ ...options, mode: "interactive" });
+      const cancelled = Promise.withResolvers<"cancel">();
+      const cancel = async () => cancelled.resolve("cancel");
+      this.#controllers.add(cancel);
+      const timer = setTimeout(cancel, Math.max(0, view.expiresAtMs - Date.now()));
+      try {
+        if (this.#closedReason || Date.now() >= view.expiresAtMs) return "cancel";
+        const result = await Promise.race([
+          review({ url: view.url, expiresAtMs: view.expiresAtMs }),
+          cancelled.promise,
+        ]);
+        if (result !== "resume" || view.isClosed) return "cancel";
+      } finally {
+        clearTimeout(timer);
+        this.#controllers.delete(cancel);
+        await view.close();
+      }
+      if (this.#closedReason || Date.now() >= view.expiresAtMs) return "cancel";
+      await handoff.resume();
+      return "resume";
+    } finally {
+      if (this.#baton === holder) this.#baton = null;
+    }
+  }
+
   async openLiveView(options: OpenLiveViewOptions = {}): Promise<LiveViewEndpoint> {
     this.#assertOpen();
+    if (options.mode === "interactive" && this.#baton)
+      throw new ActionRefusalError("controller_busy", "An exclusive controller is attached");
+    return this.#openLiveView(options);
+  }
+
+  async #openLiveView(options: OpenLiveViewOptions): Promise<LiveViewEndpoint> {
     const mode: LiveViewMode = options.mode ?? "watch";
     if (this.#control instanceof RemoteBrowserControl) {
       const remoteCtrl = this.#control;
@@ -1170,14 +1254,7 @@ export class BrowserSession {
         throw new Error("Unexpected endpoint scope returned for live-view grant");
       }
       const origin = new URL(endpoint.url).origin;
-      let closed = false;
-      const close = async (): Promise<void> => {
-        if (closed) return;
-        closed = true;
-        this.endpointClosers.delete(close);
-        await remoteCtrl.revokeControlGrant(grant.grantId).catch(() => {});
-      };
-      this.endpointClosers.add(close);
+      const tracked = this.#trackGrant(remoteCtrl, grant.grantId);
       return {
         leaseId: this.lease.leaseId,
         generation: this.lease.generation,
@@ -1190,14 +1267,14 @@ export class BrowserSession {
         token: grant.token,
         expiresAtMs: grant.expiresAtMs,
         get isClosed(): boolean {
-          return closed;
+          return tracked.isClosed();
         },
         revokeToken(tokenIdOrHash = grant.grantId): boolean {
           if (tokenIdOrHash !== grant.grantId) return false;
-          void close();
+          void tracked.close().catch(() => {});
           return true;
         },
-        close,
+        close: tracked.close,
       };
     }
 
@@ -1251,12 +1328,19 @@ export class BrowserSession {
       throw new Error("openHandoffEndpoint requires both profileStore and profileId when saving a profile");
     }
 
+    this.#assertOpen();
+    this.#assertAvailable();
     const reason: HandoffReason = options.reason ?? "manual";
-    await this.runtime.handoff().pause(reason);
-    this.runtime.setHumanHandoffActive(true);
+    const handoff = this.runtime.handoff();
+    const holder = {};
+    this.#baton = holder;
+    const release = () => {
+      if (this.#baton === holder) this.#baton = null;
+    };
 
     let server: HandoffServer;
     try {
+      await handoff.pause(reason);
       server = await createHandoffServer({
         control: this.#control,
         leaseId: this.lease.leaseId,
@@ -1272,19 +1356,7 @@ export class BrowserSession {
         onHumanInput: (seq) => {
           this.runtime.recordHumanInteraction(seq);
         },
-        onCancel: ({ humanInteractionSeq }) => {
-          if (humanInteractionSeq > 0) {
-            this.runtime.syncHumanInteractionSeq(humanInteractionSeq);
-          }
-          this.runtime.setHumanHandoffActive(false);
-        },
-        onExpire: () => {
-          this.runtime.setHumanHandoffActive(false);
-        },
-        onResume: async ({ saveProfile, humanInteractionSeq }) => {
-          if (humanInteractionSeq > 0) {
-            this.runtime.syncHumanInteractionSeq(humanInteractionSeq);
-          }
+        onResume: async ({ saveProfile }) => {
           let profileMetadata: EncryptedProfileMetadata | undefined;
           if (options.profileStore && options.profileId && saveProfile) {
             profileMetadata = await this.saveProfile(options.profileStore, {
@@ -1296,10 +1368,6 @@ export class BrowserSession {
               ...(options.profileTtlMs !== undefined ? { ttlMs: options.profileTtlMs } : {}),
             });
           }
-          if (this.runtime.handoff().state === "paused_for_human") {
-            await this.runtime.handoff().resume();
-          }
-          this.runtime.setHumanHandoffActive(false);
           return {
             profileSaved: Boolean(profileMetadata),
             ...(profileMetadata ? { profileMetadata } : {}),
@@ -1307,14 +1375,21 @@ export class BrowserSession {
         },
       });
     } catch (error) {
-      this.runtime.setHumanHandoffActive(false);
+      release();
       throw error;
     }
 
+    const resolution = server
+      .waitForResolution()
+      .then(async (result) => {
+        if (result.status === "resumed" && !this.#closedReason) await handoff.resume();
+        return result;
+      })
+      .finally(release);
     const closeEndpoint = async (): Promise<void> => {
       this.handoffEndpoints.delete(closeEndpoint);
-      this.runtime.setHumanHandoffActive(false);
       await server.close();
+      await resolution;
     };
     this.handoffEndpoints.add(closeEndpoint);
 
@@ -1351,7 +1426,7 @@ export class BrowserSession {
         return server.humanInteractionSeq;
       },
       waitForResolution(): Promise<HandoffResolution> {
-        return server.waitForResolution();
+        return resolution;
       },
       close: closeEndpoint,
     };

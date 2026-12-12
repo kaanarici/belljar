@@ -62,6 +62,7 @@ import { NetworkCapture } from "./network-capture.ts";
 import { normalizeAllowedOrigins } from "./profiles.ts";
 import { prepareReceiptEvidence, signPreparedReceiptEvidence } from "./receipts.ts";
 import { HeadlessScreencastRecorder } from "./recorder.ts";
+import { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 import { executeSandboxedScript } from "./script.ts";
 import { assertSnapshotBudget, captureSnapshot, SnapshotTracker } from "./snapshot.ts";
 import { type SignedTrace, TraceRecorder } from "./trace.ts";
@@ -138,8 +139,6 @@ export class RuntimeSession {
   /** The last snapshot handed out; `{ role, name }` targets resolve against it. */
   private latestSnapshot?: PageSnapshot;
   private _humanInteractionSeq = 0;
-  private _resumedAtHumanSeq = 0;
-  private _humanHandoffActive = false;
   private lastUrl = "";
   private lastStatus?: number;
   private closed = false;
@@ -187,27 +186,11 @@ export class RuntimeSession {
     return this._humanInteractionSeq;
   }
 
-  syncHumanInteractionSeq(seq: number): number {
-    if (Number.isFinite(seq) && seq > this._humanInteractionSeq) {
-      this._humanInteractionSeq = Math.floor(seq);
-    }
-    return this._humanInteractionSeq;
-  }
-
-  setHumanHandoffActive(active: boolean): void {
-    this._humanHandoffActive = active;
-    if (!active) {
-      this._resumedAtHumanSeq = this._humanInteractionSeq;
-    }
-  }
-
   private createExecutorContext(fusedSnapshot?: FusedSnapshotSlot): ExecutorContext {
     return {
       ...(fusedSnapshot ? { fusedSnapshot } : {}),
       getLatestSnapshotId: () => this.snapshotTracker.latestSnapshotId,
       getHumanInteractionSeq: () => this._humanInteractionSeq,
-      isHumanYieldRequired: () =>
-        this._humanHandoffActive && this._humanInteractionSeq > this._resumedAtHumanSeq,
       onNavigation: () => {
         this.snapshotTracker.resetBaselines();
       },
@@ -295,6 +278,7 @@ export class RuntimeSession {
   }
 
   async goto(url: string, options?: NavigateOptions): Promise<NavigateResult> {
+    using _input = this.handoffCtrl.beginInput();
     this.traceExchanges();
     if (options?.signal?.aborted) {
       throw Object.assign(new Error("navigation_aborted"), { code: "aborted" });
@@ -319,16 +303,19 @@ export class RuntimeSession {
   }
 
   async openTab(url?: string): Promise<TabInfo> {
+    using _input = this.handoffCtrl.beginInput();
     this.assertNotTracing("openTab");
     return this.onActiveTab(await this.tabBridge().openTab(url));
   }
 
   async switchTab(targetId: string): Promise<TabInfo> {
+    using _input = this.handoffCtrl.beginInput();
     this.assertNotTracing("switchTab");
     return this.onActiveTab(await this.tabBridge().switchTab(targetId));
   }
 
   async closeTab(targetId: string): Promise<void> {
+    using _input = this.handoffCtrl.beginInput();
     this.assertNotTracing("closeTab");
     await this.tabBridge().closeTab(targetId);
     this.snapshotTracker.resetBaselines();
@@ -454,6 +441,10 @@ export class RuntimeSession {
   }
 
   async act(step: ActionStep, options?: ActOptions): Promise<ActReceipt> {
+    if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
+      return refusedActReceipt(this.control, step, "controller_busy", "Session is paused for handoff");
+    }
+    using _input = this.handoffCtrl.beginInput();
     if (options?.signal?.aborted) {
       throw Object.assign(new Error("action_aborted"), { code: "aborted" });
     }
@@ -477,6 +468,10 @@ export class RuntimeSession {
   }
 
   async run(steps: readonly ActionStep[], options?: BatchRunOptions): Promise<BatchActionReceipt> {
+    if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
+      return refusedBatchReceipt(this.control, "controller_busy", "Session is paused for handoff");
+    }
+    using _input = this.handoffCtrl.beginInput();
     this.assertNotTracing("run");
     if (options?.signal?.aborted) {
       throw Object.assign(new Error("batch_aborted"), { code: "aborted" });

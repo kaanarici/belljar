@@ -198,6 +198,7 @@ function browseUsage(): string {
     "  screenshot [--out <path>]          Save a PNG (default: a temp file) and print its path",
     "  tabs [list | new [url] | switch <targetId> | close <targetId>]",
     "  handoff [--reason manual|auth_required|interactive_challenge|security_block]",
+    "  resume",
     "  export-api --out <path>            Write observed JSON endpoints as an API spec",
     "  close                              Retire the lease",
     "  ls                                 List saved sessions in the runtime dir",
@@ -248,6 +249,7 @@ const BROWSE_SUBCOMMAND_SPECS = {
   act: POSITIONAL_HUMANIZE,
   screenshot: { allowPositionals: false, options: { out: { type: "string" as const } } },
   tabs: POSITIONAL,
+  resume: NONE,
   handoff: {
     allowPositionals: false,
     options: {
@@ -919,6 +921,17 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
       return EXIT_OK;
     }
 
+    if (sub === "resume") {
+      const res = await runOp("handoffResume", {}, true);
+      if (!res.ok) return res.exitCode;
+      emitOutput(
+        jsonOnly,
+        { ok: true, session: sessionName, state: res.reply.meta.handoffState },
+        "Automation resumed",
+      );
+      return EXIT_OK;
+    }
+
     if (sub === "handoff") {
       const reasonRaw = getTrimmedString(parsed.values.reason) ?? "manual";
       if (
@@ -943,10 +956,8 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
           ok: true,
           session: sessionName,
           state: res.reply.value.state,
-          url: res.reply.value.sessionState.url,
-          cookieCount: res.reply.value.sessionState.cookies.length,
         },
-        `Handoff paused (state=${res.reply.value.state}, url=${res.reply.value.sessionState.url})`,
+        `Automation paused. Run belljar browse resume --session ${sessionName} to continue.`,
       );
       return EXIT_OK;
     }

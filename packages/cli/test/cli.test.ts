@@ -385,6 +385,17 @@ describe("Stateful CLI browse lifecycle", () => {
       }
 
       if (req.method === "POST" && url.pathname.endsWith("/ops")) {
+        if (body.op === "handoffPause" || body.op === "handoffResume") {
+          const paused = body.op === "handoffPause";
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              value: { state: paused ? "paused_for_human" : "resumed" },
+              meta: { handoffState: paused ? "paused_for_human" : "active" },
+            }),
+          );
+          return;
+        }
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -511,6 +522,15 @@ describe("Stateful CLI browse lifecycle", () => {
       };
       expect(liveState.handle).toBe("lease_mock_1");
       expect(liveState.pendingCreate).toBeUndefined();
+
+      for (const [command, state] of [
+        ["handoff", "paused_for_human"],
+        ["resume", "active"],
+      ] as const) {
+        const result = await runCmd(["browse", command, "--session", "p17", "--json"]);
+        expect(result.status, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout)).toEqual({ ok: true, session: "p17", state });
+      }
 
       // 3. Definite 429 refusal MUST clear pendingCreate so a subsequent open uses a fresh key
       failNextWith429 = true;

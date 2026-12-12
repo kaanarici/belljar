@@ -46,6 +46,7 @@ export {
   signPreparedReceiptEvidence,
   verifyReceipt,
 } from "./receipts.ts";
+export { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 export { executeSandboxedScript } from "./script.ts";
 export {
   type IssueReceiptOptions,
