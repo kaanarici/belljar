@@ -10,7 +10,7 @@ import {
   type ResolvedPersona,
   type SessionSpec,
 } from "@belljar/contracts";
-import { resolvePersona } from "@belljar/engine";
+import { resolveMergedPersona } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./auth.ts";
 import type { JournalCreateRecord } from "./journal.ts";
@@ -261,16 +261,13 @@ export class LeaseCreator {
           ? this.defaultRenderProfile.mode
           : (cap.renderModes[0] ?? "headless-new");
         const mode = body.renderProfile?.mode ?? defaultMode;
-        const resolved = resolvePersona(personaInput, {
+        const merged = resolveMergedPersona(personaInput, body.renderProfile, {
           mode,
           hostPlatform: isLinuxMicrovm ? "linux" : process.platform,
           hostArch: isLinuxMicrovm ? "x64" : process.arch,
         });
-        renderProfile = body.renderProfile
-          ? { ...resolved.renderProfile, ...body.renderProfile }
-          : resolved.renderProfile;
-        resolvedPersona =
-          renderProfile === resolved.renderProfile ? resolved : { ...resolved, renderProfile };
+        renderProfile = merged.renderProfile;
+        resolvedPersona = merged.persona;
       }
       if (!cap.renderModes.includes(renderProfile.mode)) {
         throw new DaemonHttpError(400, "bad_request", "render_mode_unsupported");

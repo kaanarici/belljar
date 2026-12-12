@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 export { percentile } from "./bench.ts";
-export { computeFileSha256Streaming } from "./chrome.ts";
+export {
+  computeFileSha256Streaming,
+  resolveStartupAcceptLanguages,
+  toChromeAcceptLanguagesPref,
+} from "./chrome.ts";
 export { getGuardedControlBridge } from "./control.ts";
 export {
   buildSnapshotExpression,

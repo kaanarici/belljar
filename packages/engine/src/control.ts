@@ -110,7 +110,6 @@ const FRAME_AUTO_ATTACH = {
   flatten: true,
   filter: READ_ONLY_CHILD_TARGET_TYPES.map((type) => ({ type, exclude: false })),
 };
-const VAULT_FRAME_AUTO_ATTACH = FRAME_AUTO_ATTACH;
 /**
  * Shared and service workers are not children of a page target, so only a browser-level auto-attach holds
  * them before their first request. Filtered to those two types: pages and frames keep their own sessions.
@@ -668,7 +667,7 @@ export class QuietBrowserControl implements BrowserControl {
   /** Best effort: a browser without flat iframe auto-attach just keeps cross-origin frames opaque. */
   private armFrameAutoAttach(sid: string): Promise<void> {
     return this.#cdp
-      .send("Target.setAutoAttach", this.#secretVault ? VAULT_FRAME_AUTO_ATTACH : FRAME_AUTO_ATTACH, sid)
+      .send("Target.setAutoAttach", FRAME_AUTO_ATTACH, sid)
       .then(() => {})
       .catch(() => {});
   }
@@ -723,7 +722,7 @@ export class QuietBrowserControl implements BrowserControl {
         }
         return;
       }
-      // The child is paused (VAULT_FRAME_AUTO_ATTACH): the tripwire must see its own requests from the first
+      // The child is paused (FRAME_AUTO_ATTACH): the tripwire must see its own requests from the first
       // one, not only its parent's. Dedicated workers' requests pause on the parent's Fetch, but their
       // sockets need their own rules. A failed arm leaves the child paused (fail closed).
       this.#childSessions.add(childSid);

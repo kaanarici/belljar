@@ -683,107 +683,19 @@ function buildAcceptLanguageForLocale(locale: string): string {
   return `${locale},${base};q=0.9,en-US;q=0.8,en;q=0.7`;
 }
 
-export interface EngineStealthGapEntry {
-  readonly surface: string;
-  readonly layer: "belljar_native" | "requires_cpp_chromium_patch";
-  readonly status: "solved" | "host_matched" | "engine_gap";
-  readonly detail: string;
-}
-
 /**
- * Honest boundary map separating what Belljar solves natively via Chrome flags + quiet CDP
- * from signals that genuinely require C++ Chromium source patches (usable via BELLJAR_CHROME_PATH).
+ * Resolves a persona and overlays any caller-supplied `RenderProfile` overrides on top,
+ * keeping `resolvedPersona.renderProfile` and `renderProfile` in sync.
  */
-export const ENGINE_STEALTH_GAP_MAP: readonly EngineStealthGapEntry[] = [
-  {
-    surface: "Main-world CDP / Runtime.enable side channels",
-    layer: "belljar_native",
-    status: "solved",
-    detail:
-      "Quiet CDP forbids main-world Runtime.enable; DOM reads and actions run in Page.createIsolatedWorld.",
-  },
-  {
-    surface: "navigator.webdriver & automation switches",
-    layer: "belljar_native",
-    status: "solved",
-    detail:
-      "Pipe transport (--remote-debugging-pipe) + --disable-blink-features=AutomationControlled; zero JS overrides.",
-  },
-  {
-    surface: "UA / UA-CH / GREASE / formFactors / Sec-Fetch / Accept-Language coherence",
-    layer: "belljar_native",
-    status: "solved",
-    detail:
-      "Exact Chromium GREASE brand order, formFactors (Desktop/Mobile), CLI --user-agent, startup Preferences intl.accept_languages, and native Emulation.setUserAgentOverride & setLocaleOverride.",
-  },
-  {
-    surface: "Screen workArea, outer/inner geometry (no infobar delta), DPR, screenX/screenY",
-    layer: "belljar_native",
-    status: "solved",
-    detail:
-      "Physical-scaled --screen-info with workArea insets and devicePixelRatio, --window-position, and --disable-infobars (eliminates the 56px automation infobar delta so outerHeight - innerHeight matches stock Chrome).",
-  },
-  {
-    surface: "Worker, nested Worker, SharedWorker, ServiceWorker, and OOPIF identity parity",
-    layer: "belljar_native",
-    status: "solved",
-    detail:
-      "Pipelined Emulation overrides on paused page/browser/nested child targets before Runtime.runIfWaitingForDebugger, plus full profile propagation to openTab().",
-  },
-  {
-    surface: "navigator.hardwareConcurrency & mobile touch media queries",
-    layer: "belljar_native",
-    status: "solved",
-    detail:
-      "Native CDP Emulation.setHardwareConcurrencyOverride and Emulation.setTouchEmulationEnabled with zero prototype pollution.",
-  },
-  {
-    surface: "WebRTC IP leaks & DNS leaks",
-    layer: "belljar_native",
-    status: "solved",
-    detail:
-      "--webrtc-ip-handling-policy=disable_non_proxied_udp + seeded Preferences + host-brokered DNS/egress proxy.",
-  },
-  {
-    surface: "Behavioral mouse, scroll, keystroke physics, and PointerEvent.pressure",
-    layer: "belljar_native",
-    status: "solved",
-    detail:
-      "W3C PointerEvent pressure (0.5 on mousePressed, 0 on mouseReleased) on all clicks plus opt-in humanize physics: cubic Bezier + Fitts velocity + micro-jitter mouse paths, wheel momentum ticks, variable key hold/flight cadence (isTrusted: true).",
-  },
-  {
-    surface: "WebGL vendor/renderer strings & GPU hardware identity",
-    layer: "requires_cpp_chromium_patch",
-    status: "host_matched",
-    detail:
-      "Matches naturally on host-OS personas with hardware GPU. Spoofing a different GPU or hiding SwiftShader/Lavapipe on GPU-less Linux requires C++ ANGLE/Blink patches.",
-  },
-  {
-    surface: "navigator.deviceMemory",
-    layer: "requires_cpp_chromium_patch",
-    status: "engine_gap",
-    detail:
-      "Stock Chromium has no CDP override for deviceMemory; patching blink::NavigatorDeviceMemory in C++ avoids main-world prototype tells.",
-  },
-  {
-    surface: "Cross-OS WorkerNavigator.platform",
-    layer: "requires_cpp_chromium_patch",
-    status: "host_matched",
-    detail:
-      "Stock Blink ignores Emulation.setUserAgentOverride.platform inside WorkerGlobalScope/ServiceWorkerGlobalScope; matches cleanly on host-OS personas or requires a Blink C++ patch.",
-  },
-  {
-    surface: "Cross-OS font corpus, Canvas 2D, and AudioContext rendering hashes",
-    layer: "requires_cpp_chromium_patch",
-    status: "host_matched",
-    detail:
-      "Authentic for the host OS; spoofing Windows/macOS fonts or deterministic per-seed Canvas/Audio noise without JS lies requires C++ Skia/Blink/WebAudio patches.",
-  },
-  {
-    surface: "TLS/JA4/HTTP2 stack customization beyond installed Google Chrome",
-    layer: "requires_cpp_chromium_patch",
-    status: "host_matched",
-    detail:
-      "Matches installed Google Chrome Stable natively (55/55 oracle). Customizing BoringSSL JA4/H2 profiles or mimicking non-Chromium browsers requires C++ network-stack patches.",
-  },
-];
+export function resolveMergedPersona(
+  input: PersonaPresetName | PersonaOptions,
+  explicitRenderProfile: RenderProfile | undefined,
+  context: ResolvePersonaContext = {},
+): { persona: ResolvedPersona; renderProfile: RenderProfile } {
+  const resolved = resolvePersona(input, context);
+  const renderProfile = explicitRenderProfile
+    ? { ...resolved.renderProfile, ...explicitRenderProfile }
+    : resolved.renderProfile;
+  const persona = renderProfile === resolved.renderProfile ? resolved : { ...resolved, renderProfile };
+  return { persona, renderProfile };
+}

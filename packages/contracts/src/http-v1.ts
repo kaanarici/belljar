@@ -817,30 +817,24 @@ export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
       const plUnknown = checkAllowedKeys(raw.renderProfile.platform, PERSONA_PLATFORM_KEYS);
       if (plUnknown) return { ok: false, reason: `platform.${plUnknown}` };
       const pl = raw.renderProfile.platform;
+      const isPrintableAscii = (value: unknown, maxLen: number): value is string =>
+        typeof value === "string" && value.length <= maxLen && /^[\x20-\x7e]*$/.test(value);
       if (
         typeof pl.os !== "string" ||
         !VALID_PERSONA_OS.has(pl.os) ||
-        typeof pl.navigatorPlatform !== "string" ||
-        pl.navigatorPlatform.length > 64 ||
-        typeof pl.uaPlatform !== "string" ||
-        pl.uaPlatform.length > 64 ||
-        typeof pl.platformVersion !== "string" ||
-        pl.platformVersion.length > 64 ||
-        typeof pl.architecture !== "string" ||
-        pl.architecture.length > 32 ||
-        typeof pl.bitness !== "string" ||
-        pl.bitness.length > 16 ||
-        typeof pl.model !== "string" ||
-        pl.model.length > 64 ||
+        !isPrintableAscii(pl.navigatorPlatform, 64) ||
+        !isPrintableAscii(pl.uaPlatform, 64) ||
+        !isPrintableAscii(pl.platformVersion, 64) ||
+        !isPrintableAscii(pl.architecture, 32) ||
+        !isPrintableAscii(pl.bitness, 16) ||
+        !isPrintableAscii(pl.model, 64) ||
         typeof pl.mobile !== "boolean"
       ) {
         return { ok: false, reason: "invalid_platform" };
       }
       if (
         pl.userAgentTemplate !== undefined &&
-        (typeof pl.userAgentTemplate !== "string" ||
-          pl.userAgentTemplate.length === 0 ||
-          pl.userAgentTemplate.length > 512)
+        (!isPrintableAscii(pl.userAgentTemplate, 320) || pl.userAgentTemplate.length === 0)
       ) {
         return { ok: false, reason: "invalid_userAgentTemplate" };
       }

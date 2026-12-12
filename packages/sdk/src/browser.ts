@@ -31,7 +31,7 @@ import {
   type LocalLeaseProviderOptions,
   parseTargetUrl,
   probeUpstreamProxyGeo,
-  resolvePersona,
+  resolveMergedPersona,
   SecretVault,
 } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
@@ -314,17 +314,12 @@ export class BelljarBrowser {
           };
         }
       }
-      const resolved = resolvePersona(personaInput, {
+      const merged = resolveMergedPersona(personaInput, options.renderProfile, {
         mode,
         ...(personaProxy ? { upstreamProxy: personaProxy } : {}),
       });
-      effectiveRenderProfile = options.renderProfile
-        ? { ...resolved.renderProfile, ...options.renderProfile }
-        : resolved.renderProfile;
-      resolvedPersona =
-        effectiveRenderProfile === resolved.renderProfile
-          ? resolved
-          : { ...resolved, renderProfile: effectiveRenderProfile };
+      effectiveRenderProfile = merged.renderProfile;
+      resolvedPersona = merged.persona;
     }
 
     const spec = this.#spec({

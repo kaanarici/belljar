@@ -146,15 +146,15 @@ export {
 } from "@belljar/contracts";
 export {
   type ChromeBinaryInfo,
-  ENGINE_STEALTH_GAP_MAP,
-  type EngineStealthGapEntry,
   GEO_PROFILES,
   type GeoProfileSpec,
   inferGeoFromUpstreamProxy,
   type LocalLeaseProviderOptions,
   normalizeGeoCode,
   type ProxyGeoHint,
+  probeUpstreamProxyGeo,
   type ResolvePersonaContext,
+  resolveMergedPersona,
   resolvePersona,
   SecretVault,
 } from "@belljar/engine";

@@ -45,14 +45,13 @@ export {
 } from "./identity.ts";
 export { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "./keyboard.ts";
 export {
-  ENGINE_STEALTH_GAP_MAP,
-  type EngineStealthGapEntry,
   GEO_PROFILES,
   type GeoProfileSpec,
   inferGeoFromUpstreamProxy,
   normalizeGeoCode,
   type ProxyGeoHint,
   type ResolvePersonaContext,
+  resolveMergedPersona,
   resolvePersona,
 } from "./persona.ts";
 export { LocalLeaseProvider, type LocalLeaseProviderOptions } from "./pool.ts";

@@ -132,6 +132,7 @@ function makeRenderKey(
     mode: displayMode === "xvfb" ? "xvfb" : displayMode === "headless" ? "headless-new" : profile.mode,
     graphicsMode: graphicsMode ?? "default",
     locale: profile.locale ?? "en-US",
+    ...(profile.acceptLanguage ? { acceptLanguage: profile.acceptLanguage } : {}),
     timeZone: profile.timeZone ?? detectHostTimeZone(),
     spkiPins: [...(spkiPins ?? [])].sort(),
     viewport: profile.viewport ?? { width: 1280, height: 720 },

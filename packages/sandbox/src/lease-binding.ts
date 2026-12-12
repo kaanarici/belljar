@@ -16,7 +16,11 @@ import {
   installWorkerIdentityAutoAttach,
   QuietCdpClient,
 } from "@belljar/engine";
-import type { LeaseCustody, LeaseRecordBase } from "@belljar/engine/internal";
+import {
+  type LeaseCustody,
+  type LeaseRecordBase,
+  resolveStartupAcceptLanguages,
+} from "@belljar/engine/internal";
 import { canonicalizeJson, type SignedCohortManifest, sha256Hex } from "./manifest.ts";
 import type { MicroVmHost, MicroVmSlot, OrphanedVmCleanup } from "./microvm.ts";
 import type { FirecrackerBootStrategy, SandboxReadinessTrace } from "./provider-types.ts";
@@ -49,19 +53,6 @@ export interface LeaseBinderDeps {
 export function guestUserAgent(manifest: SignedCohortManifest, profile?: RenderProfile): string | undefined {
   const major = Number.parseInt(manifest.payload.chromeVersion?.split(".")[0] ?? "0", 10);
   return major > 0 ? buildPersonaUserAgent(major, profile, "linux") : undefined;
-}
-
-function toGuestAcceptLanguages(profile: RenderProfile): string | undefined {
-  const raw =
-    profile.acceptLanguage ??
-    (profile.locale && profile.locale.toLowerCase() !== "en-us" ? profile.locale : undefined);
-  if (!raw) return undefined;
-  const cleaned = raw
-    .split(",")
-    .map((part) => part.split(";")[0]?.trim() ?? "")
-    .filter((tag) => /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(tag))
-    .join(",");
-  return cleaned || undefined;
 }
 
 export function buildGuestLaunchBindFields(
@@ -105,7 +96,7 @@ export function buildGuestLaunchBindFields(
     : undefined;
   const chromeLocale =
     profile.locale && profile.locale.toLowerCase() !== "en-us" ? profile.locale : undefined;
-  const chromeAcceptLanguages = toGuestAcceptLanguages(profile);
+  const chromeAcceptLanguages = resolveStartupAcceptLanguages(profile);
   const chromeTimeZone = profile.timeZone;
   return {
     ...(userAgent ? { userAgent } : {}),

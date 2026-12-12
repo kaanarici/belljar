@@ -333,7 +333,15 @@ const RESERVED_CHROME_SWITCHES: ReadonlySet<string> = new Set([
   "disable-extensions-except",
   "no-sandbox",
   "disable-setuid-sandbox",
+  "disable-seccomp-filter-sandbox",
+  "disable-namespace-sandbox",
+  "disable-gpu-sandbox",
+  "single-process",
+  "no-zygote",
   "disable-site-isolation-trials",
+  "ssl-key-log-file",
+  "log-net-log",
+  "disk-cache-dir",
   "renderer-cmd-prefix",
   "utility-cmd-prefix",
   "browser-subprocess-path",
@@ -475,12 +483,21 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-function toChromeAcceptLanguagesPref(acceptLanguage: string): string {
+export function toChromeAcceptLanguagesPref(acceptLanguage: string): string {
   return acceptLanguage
     .split(",")
     .map((part) => part.split(";")[0]?.trim() ?? "")
     .filter((tag) => /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(tag))
     .join(",");
+}
+
+export function resolveStartupAcceptLanguages(profile: RenderProfile): string | undefined {
+  const raw =
+    profile.acceptLanguage ??
+    (profile.locale && profile.locale.toLowerCase() !== "en-us" ? profile.locale : undefined);
+  if (!raw) return undefined;
+  const cleaned = toChromeAcceptLanguagesPref(raw);
+  return cleaned || undefined;
 }
 
 export function seedChromeWebRtcPreferences(userDataDir: string, acceptLanguage?: string): void {
@@ -526,12 +543,7 @@ export function createRetryableProcessReaper(
 export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrome {
   const executablePath = detectChromeExecutable(options.executablePath);
   const userDataDir = mkdtempSync(join(tmpdir(), "belljar-chrome-"));
-  const startupAcceptLanguage =
-    options.renderProfile.acceptLanguage ??
-    (options.renderProfile.locale && options.renderProfile.locale.toLowerCase() !== "en-us"
-      ? options.renderProfile.locale
-      : undefined);
-  seedChromeWebRtcPreferences(userDataDir, startupAcceptLanguage);
+  seedChromeWebRtcPreferences(userDataDir, resolveStartupAcceptLanguages(options.renderProfile));
   const resolvedUserAgent =
     options.userAgent ??
     buildPersonaUserAgent(
