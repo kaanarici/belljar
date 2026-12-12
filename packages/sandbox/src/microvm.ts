@@ -34,6 +34,7 @@ import {
   type VcpuAffinityHook,
   type VcpuAffinityPhase,
 } from "./vcpu-affinity.ts";
+import { createVmCgroupPlacer } from "./vm-cgroup.ts";
 import { createRealFirecrackerSpawner } from "./vmm-spawner.ts";
 import {
   connectVsockControl,
@@ -113,6 +114,8 @@ export interface BootOptions {
   /** Receives custody of a VM whose exit could not be confirmed (default: the host keeps it for `close()`). */
   readonly onUnreaped?: (cleanup: OrphanedVmCleanup) => void;
   readonly extraBootArgs?: string;
+  /** Warm-pool refill: the VMM runs at `cpu.weight=1` until a lease binds it. */
+  readonly warmPool?: boolean;
 }
 
 /** Provider state a host needs but does not own. */
@@ -166,7 +169,14 @@ export class MicroVmHost {
     this.warmChrome = Boolean(options.warmChrome);
     this.upstreamProxy = options.upstreamProxy;
     this.spawnVmm =
-      options.spawnVmm ?? createRealFirecrackerSpawner(options.firecrackerBinaryPath ?? "firecracker");
+      options.spawnVmm ??
+      createRealFirecrackerSpawner(
+        options.firecrackerBinaryPath ?? "firecracker",
+        undefined,
+        options.vmCgroup && options.vmCgroup.enabled !== false
+          ? createVmCgroupPlacer(options.vmCgroup)
+          : undefined,
+      );
     this.vcpuAffinity = options.vcpuAffinity;
     if (options.vcpuAffinity && options.vcpuAffinity.enabled !== false) {
       this.vcpuAffinityHook = options.vcpuAffinity.hook ?? createLinuxTasksetAffinityHook();
@@ -175,6 +185,19 @@ export class MicroVmHost {
 
   get hasActiveWorkDirs(): boolean {
     return this.activeWorkDirs.size > 0;
+  }
+
+  ownsWorkDir(workDir: string): boolean {
+    return this.activeWorkDirs.has(workDir);
+  }
+
+  ownsNetnsSlot(slot: number): boolean {
+    return this.netnsSlotAllocator.isInUse(slot);
+  }
+
+  /** Bound lease: restore normal CPU weight and apply the deferred `cpu.max` cap. */
+  activateCpu(slot: MicroVmSlot): void {
+    slot.vmm.cgroup?.activate(this.vcpuCount);
   }
 
   get pendingBaseSnapshot(): Promise<SnapshotFiles> | null {
@@ -293,6 +316,7 @@ export class MicroVmHost {
         throw spawnError;
       }
       this.trackedVmmPids.add(vmm.pid);
+      if (options.warmPool) vmm.cgroup?.warmup();
       const vmmSpawnMs = Math.max(1, Math.round(performance.now() - tSpawn));
       const vcpuAffinityPhase = await this.applyAffinity(id, vmm.pid, "unpinned_burst");
 

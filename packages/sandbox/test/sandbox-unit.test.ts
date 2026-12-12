@@ -356,8 +356,9 @@ describe("packages/sandbox FirecrackerLeaseProvider", () => {
       expect(warmProvider.warmCount).toBe(2);
 
       // Reconciler removes orphaned vm-* dir while preserving live warm VMs!
-      const reapedOrphans = warmProvider.reconcileOrphans();
-      expect(reapedOrphans).toEqual([orphanDir]);
+      const reapedOrphans = await warmProvider.reconcileOrphans();
+      expect(reapedOrphans.dirs).toEqual([orphanDir]);
+      expect(reapedOrphans.killedPids).toEqual([]);
       expect(existsSync(orphanDir)).toBe(false);
       expect(warmProvider.warmCount).toBe(2);
 

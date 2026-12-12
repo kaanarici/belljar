@@ -15,6 +15,8 @@ export interface WarmPoolDeps {
   readonly autoRefill: boolean;
   readonly prewarmPageCache: boolean;
   readonly prewarmOptions?: PrewarmAssetsOptions;
+  /** Quiet delay before a background refill boots VMs, so refills do not compete with checkouts (default 2000 ms). */
+  readonly refillQuietMs?: number;
   readonly verifyCohort: () => void;
   readonly isClosing: () => boolean;
 }
@@ -29,6 +31,7 @@ export class WarmPool {
   private refillPending = false;
   private pageCachePrewarmPromise: Promise<PrewarmAssetsResult> | null = null;
   private disabled = false;
+  private wakeQuiet: (() => void) | undefined;
 
   constructor(private readonly deps: WarmPoolDeps) {
     this.size = deps.size;
@@ -59,6 +62,23 @@ export class WarmPool {
   stop(): void {
     this.disabled = true;
     this.refillPending = false;
+    this.wakeQuiet?.();
+  }
+
+  /** Waits out the refill quiet delay; `stop()` cuts it short. */
+  private quiet(): Promise<void> {
+    const ms = this.deps.refillQuietMs ?? 2_000;
+    if (ms <= 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        if (this.wakeQuiet === wake) this.wakeQuiet = undefined;
+        resolve();
+      };
+      const timer = setTimeout(wake, ms);
+      timer.unref?.();
+      this.wakeQuiet = wake;
+    });
   }
 
   /** Warmups and refills still running. */
@@ -130,6 +150,7 @@ export class WarmPool {
       try {
         do {
           this.refillPending = false;
+          await this.quiet();
           if (this.stopped) break;
           await this.warmup(this.size);
         } while (this.refillPending && !this.stopped && this.slots.length < this.size);
@@ -165,6 +186,7 @@ export class WarmPool {
         try {
           const slot = await this.deps.vms.boot(this.deps.bootStrategy, Date.now() + 15_000, {
             admissionSlotId,
+            warmPool: true,
             onUnreaped: (cleanup) => {
               retainedOrphan = cleanup;
               this.deps.vms.unreapedCleanups.add(cleanup);

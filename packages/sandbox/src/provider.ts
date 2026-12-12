@@ -24,6 +24,8 @@ import {
   type SessionSpec,
 } from "@belljar/contracts";
 import { capacityFromAdmission, LeaseCustody, refuseAcquire } from "@belljar/engine/internal";
+import { acquireHostLock, type HostLock } from "./host-lock.ts";
+import { type HostReclaimAdapter, type HostReclaimReport, reclaimHost } from "./host-reclaim.ts";
 import { type ActiveSandboxLease, LeaseBinder } from "./lease-binding.ts";
 import { ManifestVerificationError, type SignedCohortManifest, verifyCohortManifest } from "./manifest.ts";
 import { MicroVmHost, type MicroVmSlot } from "./microvm.ts";
@@ -39,6 +41,8 @@ import {
 import { GUEST_INIT_PROTOCOL } from "./vsock-protocol.ts";
 import { WarmPool } from "./warm-pool.ts";
 
+export { HOST_LOCK_FILE, HostLockHeldError } from "./host-lock.ts";
+export type { HostReclaimAdapter, HostReclaimReport } from "./host-reclaim.ts";
 export {
   computeRenderProfileDigest,
   detectHostCapacity,
@@ -51,7 +55,13 @@ export {
   type VmmProcessHandle,
   type VmmSpawner,
 } from "./provider-types.ts";
+export type { VmCgroupConfig } from "./vm-cgroup.ts";
 export { buildFirecrackerSpawnCommand, createRealFirecrackerSpawner } from "./vmm-spawner.ts";
+
+export interface OrphanReconcileReport extends HostReclaimReport {
+  /** `vm-*` work dirs and `base-*` snapshot dirs removed. */
+  readonly dirs: string[];
+}
 
 /** Measured idle PSS of a warm Chrome 159 microVM (768 MiB guest); a base-snapshot pool VM measures ~510 MiB. */
 const MEASURED_WARM_VM_PSS_MIB = 625;
@@ -75,6 +85,8 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
   private readonly maxConcurrent: number;
   private readonly runtimeDir: string;
   private readonly ownsRuntimeDir: boolean;
+  private readonly hostLock?: HostLock;
+  private readonly hostReclaimAdapter?: HostReclaimAdapter;
   private readonly admission: HostAdmissionController;
   private readonly vms: MicroVmHost;
   private readonly binder: LeaseBinder;
@@ -124,6 +136,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
       this.runtimeDir = mkdtempSync(join(tmpdir(), "belljar-fc-"));
       this.ownsRuntimeDir = true;
     }
+    this.hostReclaimAdapter = options.hostReclaimAdapter;
 
     if (options.admission instanceof HostAdmissionController) {
       this.admission = options.admission;
@@ -155,6 +168,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
       bootStrategy: this.bootStrategy,
       size: Math.max(0, options.warmVmPoolSize ?? (this.bootStrategy === "warm_vm_pool" ? 2 : 0)),
       autoRefill: Boolean(options.autoRefill),
+      ...(options.warmRefillQuietMs !== undefined ? { refillQuietMs: options.warmRefillQuietMs } : {}),
       prewarmPageCache: Boolean(options.prewarmPageCache),
       ...(options.prewarmOptions ? { prewarmOptions: options.prewarmOptions } : {}),
       verifyCohort: () => this.verifyCohort(),
@@ -166,6 +180,9 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
       manifest: this.manifest,
       isClosing,
     });
+    if (options.hostLock ?? options.egressTransport === "netns_tap") {
+      this.hostLock = acquireHostLock(this.runtimeDir);
+    }
   }
 
   get warmCount(): number {
@@ -485,12 +502,22 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
   }
 
   /**
-   * Reconciles crash leftovers: `vm-*` working directories not owned by an active lease or warm VM slot, and
-   * `base-*` snapshot dirs this provider does not hold. Call it at startup; it assumes this provider alone
-   * owns `runtimeDir` and `snapshotDir`.
+   * Crash reclaim, in order: leaked Firecracker VMMs under `runtimeDir`, then (only while holding the host
+   * lock, on Linux or with an injected adapter) `belljar_host_*` nft tables, `pvh*` veths and `belljar-vm-*`
+   * netns, then `vm-*` work dirs and `base-*` snapshot dirs. Live VMs and slots of this provider are kept.
+   * Call it at startup; it assumes this provider alone owns `runtimeDir` and `snapshotDir`.
    */
-  reconcileOrphans(): string[] {
-    return [...this.vms.reconcileWorkDirs(), ...this.vms.reconcileSnapshotDirs()];
+  async reconcileOrphans(): Promise<OrphanReconcileReport> {
+    const report = await reclaimHost({
+      runtimeDir: this.runtimeDir,
+      ownsWorkDir: (dir) => this.vms.ownsWorkDir(dir),
+      ownsSlot: (slot) => this.vms.ownsNetnsSlot(slot),
+      network:
+        this.hostLock?.held() === true &&
+        (this.hostReclaimAdapter !== undefined || process.platform === "linux"),
+      ...(this.hostReclaimAdapter ? { adapter: this.hostReclaimAdapter } : {}),
+    });
+    return { ...report, dirs: [...this.vms.reconcileWorkDirs(), ...this.vms.reconcileSnapshotDirs()] };
   }
 
   close(): Promise<void> {
@@ -541,6 +568,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
     if (errors.length > 0) {
       throw new IncompleteCloseError("FirecrackerLeaseProvider", errors);
     }
+    this.hostLock?.release();
 
     if (this.ownsRuntimeDir && !this.vms.hasActiveWorkDirs && existsSync(this.runtimeDir)) {
       try {

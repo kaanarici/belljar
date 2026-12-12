@@ -205,6 +205,7 @@ export class LeaseBinder {
 
     const pinned = await vms.applyAffinity(slot.id, slot.vmm.pid, "pinned_steady");
     if (pinned) slot.vcpuAffinityPhase = pinned;
+    vms.activateCpu(slot);
 
     const cdp = new QuietCdpClient(bindRes.transport);
     slot.cdp = cdp;

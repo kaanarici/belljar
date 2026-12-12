@@ -7,10 +7,12 @@ import type {
   RenderProfile,
   UpstreamProxyConfig,
 } from "@belljar/contracts";
+import type { HostReclaimAdapter } from "./host-reclaim.ts";
 import { canonicalizeJson, type SignedCohortManifest, sha256Hex } from "./manifest.ts";
 import type { FirecrackerEgressTransport, NetnsTapConfig } from "./netns-egress.ts";
 import type { PrewarmAssetsOptions } from "./prewarm.ts";
 import type { VcpuAffinityConfig, VcpuAffinityPhase } from "./vcpu-affinity.ts";
+import type { VmCgroup, VmCgroupConfig } from "./vm-cgroup.ts";
 
 export type FirecrackerBootStrategy = "cold_vm" | "warm_vm_pool" | "base_snapshot";
 
@@ -47,6 +49,8 @@ export interface VmmProcessHandle {
   readonly workDir: string;
   isAlive(): boolean;
   killAndReap(): Promise<{ exited: boolean } | undefined>;
+  /** Per-VM cgroup v2 confinement, when placement succeeded. */
+  readonly cgroup?: VmCgroup;
 }
 
 export interface SpawnVmmRequest {
@@ -167,6 +171,17 @@ export interface FirecrackerLeaseProviderOptions {
   upstreamProxy?: UpstreamProxyConfig;
   /** Directory for the shared base snapshot (default `<runtimeDir>/snapshots`, mode 0700). */
   snapshotDir?: string;
+  /** Opt-in per-VM cgroup v2 confinement for the built-in spawner (no-op when unprivileged or off Linux). */
+  vmCgroup?: VmCgroupConfig;
+  /**
+   * Single-daemon lock in `runtimeDir` (default: on for `netns_tap`, whose 10.200.0.0/16 slots are
+   * host-global). Point `runtimeDir` at a host-wide path such as `/run/belljar` for it to mean anything.
+   */
+  hostLock?: boolean;
+  /** Quiet delay before a background warm-pool refill boots VMs (default 2000 ms). */
+  warmRefillQuietMs?: number;
+  /** Injected system adapter for `reconcileOrphans()` (default: `/proc`, `ip`, `nft`). */
+  hostReclaimAdapter?: HostReclaimAdapter;
 }
 
 export function computeRenderProfileDigest(profile: RenderProfile): string {

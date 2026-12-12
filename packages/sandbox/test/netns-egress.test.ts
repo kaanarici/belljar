@@ -695,6 +695,8 @@ describe("DNS Policy Proxy & Per-VM netns_tap Egress", () => {
     expect(directCmdStrings).toContain("ip netns del belljar-vm-0");
 
     // 2. wireguard mode: creates veth underlay, /32 peer route, host belljar_host_0 UDP-only rule, binds DNS to 10.201.0.1:53, pipes WG secret via stdin only!
+    // Fresh allocators per mode: NetnsSlotAllocator is round-robin, so a released slot is not reused at once.
+    const wgAllocator = new NetnsSlotAllocator();
     const wgCommands: NetnsCommandInvocation[] = [];
     const wgNftBatches: string[] = [];
     const wgConfigPath = join(workDir, "wg-secret.conf");
@@ -706,7 +708,7 @@ describe("DNS Policy Proxy & Per-VM netns_tap Egress", () => {
     let dnsBoundPort = -1;
 
     const wgSession = await NetnsTapSession.create({
-      allocator,
+      allocator: wgAllocator,
       config: {
         tempConfigDir: nftTmpDir,
         upstreamExit: { mode: "wireguard", configFilePath: wgConfigPath },
@@ -738,7 +740,7 @@ describe("DNS Policy Proxy & Per-VM netns_tap Egress", () => {
         },
       },
     });
-    expect(allocator.activeCount).toBe(1);
+    expect(wgAllocator.activeCount).toBe(1);
     expect(dnsBoundHost).toBe("10.201.0.1");
     expect(dnsBoundPort).toBe(53);
     const wgCmdStrings = wgCommands.map((c) => `${c.command} ${c.args.join(" ")}`);
@@ -757,12 +759,13 @@ describe("DNS Policy Proxy & Per-VM netns_tap Egress", () => {
     await wgSession.destroy();
     await wgSession.destroy(); // idempotent
     expect(dnsClosed).toBe(true);
-    expect(allocator.activeCount).toBe(0);
+    expect(wgAllocator.activeCount).toBe(0);
     expect(wgCommands.map((c) => `${c.command} ${c.args.join(" ")}`)).toContain(
       "nft delete table inet belljar_host_0",
     );
 
     // 3. socks5_tunnel partial failure after tunnel spawn -> kills tunnel, wipes 0600 temp config, deletes host nft table, veth, netns!
+    const socksAllocator = new NetnsSlotAllocator();
     let spawnedConfigPath = "";
     let tunnelKilled = false;
     const socksCmds: string[] = [];
@@ -796,7 +799,7 @@ describe("DNS Policy Proxy & Per-VM netns_tap Egress", () => {
 
     await expect(
       NetnsTapSession.create({
-        allocator,
+        allocator: socksAllocator,
         config: {
           tempConfigDir: cfgDir,
           upstreamExit: {
@@ -819,7 +822,7 @@ describe("DNS Policy Proxy & Per-VM netns_tap Egress", () => {
       "ip netns exec belljar-vm-0 ip route replace 198.51.100.10/32 via 10.201.0.1 dev pvn0",
     );
     expect(socksCmds).toContain("nft delete table inet belljar_host_0");
-    expect(allocator.activeCount).toBe(0);
+    expect(socksAllocator.activeCount).toBe(0);
   });
 
   test("netns_tap fails closed with NetnsPolicyIncompatibleError on incompatible origin/host/HTTP policies unless explicitly opted in", async () => {

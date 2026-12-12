@@ -7,6 +7,34 @@ import {
   type VmmProcessHandle,
   type VmmSpawner,
 } from "./provider-types.ts";
+import type { VmCgroup, VmCgroupPlacer } from "./vm-cgroup.ts";
+
+export interface ReapableProcess {
+  signal(signal: NodeJS.Signals): void;
+  /** Resolves once the process exited or `ms` elapsed. */
+  exitWithin(ms: number): Promise<void>;
+  exited(): boolean;
+}
+
+/** SIGTERM, then SIGKILL, then `cgroup.kill` as the last resort; removes the cgroup once exit is confirmed. */
+export async function killAndReapVmm(proc: ReapableProcess, cgroup?: VmCgroup): Promise<{ exited: boolean }> {
+  for (const [signal, graceMs] of [
+    ["SIGTERM", 1_000],
+    ["SIGKILL", 500],
+  ] as const) {
+    if (proc.exited()) break;
+    try {
+      proc.signal(signal);
+    } catch {
+      // already gone
+    }
+    await proc.exitWithin(graceMs);
+  }
+  if (!proc.exited() && cgroup?.kill()) await proc.exitWithin(500);
+  const exited = proc.exited();
+  if (exited) cgroup?.remove();
+  return { exited };
+}
 
 function waitForPathExists(filePath: string, isAlive: () => boolean, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -42,7 +70,11 @@ export function buildFirecrackerSpawnCommand(
   return { command: binaryPath, args: fcArgs };
 }
 
-export function createRealFirecrackerSpawner(binaryPath: string, apiSocketTimeoutMs = 5_000): VmmSpawner {
+export function createRealFirecrackerSpawner(
+  binaryPath: string,
+  apiSocketTimeoutMs = 5_000,
+  placeInCgroup?: VmCgroupPlacer,
+): VmmSpawner {
   return async (req: SpawnVmmRequest): Promise<VmmProcessHandle> => {
     const spec = buildFirecrackerSpawnCommand(binaryPath, req);
     const child = spawn(spec.command, spec.args, {
@@ -76,21 +108,16 @@ export function createRealFirecrackerSpawner(binaryPath: string, apiSocketTimeou
       clearTimeout(timer);
     };
 
-    const killAndReap = async (): Promise<{ exited: boolean }> => {
-      for (const [signal, graceMs] of [
-        ["SIGTERM", 1_000],
-        ["SIGKILL", 500],
-      ] as const) {
-        if (exited) break;
-        try {
-          child.kill(signal);
-        } catch {
-          // already gone
-        }
-        await exitWithin(graceMs);
-      }
-      return { exited: exited || (pid > 0 && !isProcessAlive(pid)) };
-    };
+    const cgroup = exited ? undefined : placeInCgroup?.(req.id, pid);
+    const killAndReap = () =>
+      killAndReapVmm(
+        {
+          signal: (signal) => child.kill(signal),
+          exitWithin,
+          exited: () => exited || (pid > 0 && !isProcessAlive(pid)),
+        },
+        cgroup,
+      );
 
     const handle: VmmProcessHandle = {
       id: req.id,
@@ -100,6 +127,7 @@ export function createRealFirecrackerSpawner(binaryPath: string, apiSocketTimeou
       workDir: req.workDir,
       isAlive: () => !exited && (pid <= 0 || isProcessAlive(pid)),
       killAndReap,
+      ...(cgroup ? { cgroup } : {}),
     };
 
     try {

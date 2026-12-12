@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RenderProfile } from "@belljar/contracts";
+import { HOST_LOCK_FILE, HostLockHeldError } from "../src/host-lock.ts";
 import {
   computeRenderProfileDigest,
   FirecrackerLeaseProvider,
@@ -175,6 +176,7 @@ describe("Firecracker warm lifecycle, page-cache prewarm, auto-refill & pre-atta
       warmVmPoolSize: 2,
       warmChrome: true,
       autoRefill: true,
+      warmRefillQuietMs: 0,
       spawnVmm: async (req) => {
         spawnCount += 1;
         await new Promise((r) => setTimeout(r, 25));
@@ -353,5 +355,80 @@ describe("Firecracker warm lifecycle, page-cache prewarm, auto-refill & pre-atta
     } finally {
       await provider.close();
     }
+  });
+
+  test("provider runs pool VMs at cpu.weight=1, caps them on bind, holds the host lock and reclaims through it", async () => {
+    const runtimeDir = mkdtempSync(join(tmpdir(), "belljar-hostlock-"));
+    const cgroupLog: string[] = [];
+    const baseSpawner = createMockFirecrackerSpawner({ chromeDigest });
+    const reclaimLog: string[] = [];
+    const provider = new FirecrackerLeaseProvider({
+      manifest,
+      manifestPublicKeyPem: publicKeyPem,
+      bootStrategy: "warm_vm_pool",
+      warmVmPoolSize: 1,
+      runtimeDir,
+      hostLock: true,
+      hostReclaimAdapter: {
+        async exec({ command, args }) {
+          reclaimLog.push(`${command} ${args.join(" ")}`);
+          return { stdout: command === "ip" && args[0] === "netns" ? "belljar-vm-3\n" : "", stderr: "" };
+        },
+        listProcesses: () => [],
+        kill: () => {},
+        isAlive: () => false,
+        sleep: async () => {},
+      },
+      spawnVmm: async (req) => ({
+        ...(await baseSpawner(req)),
+        cgroup: {
+          path: `/cg/${req.id}`,
+          warmup: () => cgroupLog.push("warmup"),
+          activate: (cores) => cgroupLog.push(`activate:${cores}`),
+          kill: () => true,
+          remove: () => {},
+        },
+      }),
+    });
+    try {
+      expect(
+        () =>
+          new FirecrackerLeaseProvider({
+            manifest,
+            manifestPublicKeyPem: publicKeyPem,
+            runtimeDir,
+            hostLock: true,
+            spawnVmm: baseSpawner,
+          }),
+      ).toThrow(HostLockHeldError);
+
+      const report = await provider.reconcileOrphans();
+      expect(report.netns).toEqual(["belljar-vm-3"]);
+      expect(reclaimLog.at(-1)).toBe("ip netns del belljar-vm-3");
+
+      await provider.warmup(1);
+      expect(cgroupLog).toEqual(["warmup"]);
+      const deadline = Date.now() + 10_000;
+      const acq = await provider.acquire(
+        {
+          principalId: "tenant-cg",
+          engineDigest: chromeDigest,
+          renderProfile,
+          egressPolicy: {},
+          deadlineMs: deadline,
+        },
+        "req-cg",
+        deadline,
+      );
+      expect(acq.ok).toBe(true);
+      if (!acq.ok) return;
+      const { lease } = await provider.ready(acq);
+      expect(cgroupLog).toEqual(["warmup", "activate:2"]);
+      await provider.end(lease.leaseId, lease.generation, "completed");
+    } finally {
+      await provider.close();
+    }
+    expect(existsSync(join(runtimeDir, HOST_LOCK_FILE))).toBe(false);
+    rmSync(runtimeDir, { recursive: true, force: true });
   });
 });
