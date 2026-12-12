@@ -628,40 +628,52 @@ export async function executeScroll(
           ? { cx: probe.cx, cy: probe.cy, width: probe.width, height: probe.height }
           : undefined;
       await humanizedWheelScroll(bridge, pointerFor(ctx), desiredDeltaY, humanize, box, checkInterference);
-      await new Promise((resolve) => setTimeout(resolve, 40));
-      const after = await control.evaluateIsolated<{
-        ok: boolean;
-        scrollTop: number;
-        scrollHeight: number;
-        clientHeight: number;
-      }>(`(() => {
-        ${ISOLATED_PRISTINE_DOM_HELPERS}
-        const target = ${JSON.stringify(targetSelector ?? null)};
-        const expectedSnapshotId = ${JSON.stringify(expectedSnapshotId ?? null)};
-        if (target) {
-          const resolved = __belljarResolvePinned(target, expectedSnapshotId);
-          if (!resolved.ok) return { ok: false, scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
-          const el = resolved.entry.el;
+      const readScrollPos = () =>
+        control.evaluateIsolated<{
+          ok: boolean;
+          scrollTop: number;
+          scrollHeight: number;
+          clientHeight: number;
+        }>(`(() => {
+          ${ISOLATED_PRISTINE_DOM_HELPERS}
+          const target = ${JSON.stringify(targetSelector ?? null)};
+          const expectedSnapshotId = ${JSON.stringify(expectedSnapshotId ?? null)};
+          if (target) {
+            const resolved = __belljarResolvePinned(target, expectedSnapshotId);
+            if (!resolved.ok) return { ok: false, scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
+            const el = resolved.entry.el;
+            return {
+              ok: true,
+              scrollTop: Math.round(el.scrollTop),
+              scrollHeight: Math.round(el.scrollHeight),
+              clientHeight: Math.round(el.clientHeight),
+            };
+          }
+          const doc = document.scrollingElement || document.documentElement;
           return {
             ok: true,
-            scrollTop: Math.round(el.scrollTop),
-            scrollHeight: Math.round(el.scrollHeight),
-            clientHeight: Math.round(el.clientHeight),
+            scrollTop: Math.round(doc.scrollTop),
+            scrollHeight: Math.round(doc.scrollHeight),
+            clientHeight: Math.round(doc.clientHeight),
           };
-        }
-        const doc = document.scrollingElement || document.documentElement;
+        })()`);
+      let lastRead:
+        | { ok: boolean; scrollTop: number; scrollHeight: number; clientHeight: number }
+        | undefined;
+      let prevScrollTop = probe.scrollTop;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 35));
+        const next = await readScrollPos();
+        if (!next.ok) break;
+        lastRead = next;
+        if (next.scrollTop !== probe.scrollTop && next.scrollTop === prevScrollTop) break;
+        prevScrollTop = next.scrollTop;
+      }
+      if (lastRead?.ok && lastRead.scrollTop !== probe.scrollTop) {
         return {
-          ok: true,
-          scrollTop: Math.round(doc.scrollTop),
-          scrollHeight: Math.round(doc.scrollHeight),
-          clientHeight: Math.round(doc.clientHeight),
-        };
-      })()`);
-      if (after.ok && after.scrollTop !== probe.scrollTop) {
-        return {
-          scrollTop: after.scrollTop,
-          scrollHeight: after.scrollHeight,
-          clientHeight: after.clientHeight,
+          scrollTop: lastRead.scrollTop,
+          scrollHeight: lastRead.scrollHeight,
+          clientHeight: lastRead.clientHeight,
           scrollChanged: true,
           rerenderSurvived: Boolean(probe.rerenderSurvived),
           pre,

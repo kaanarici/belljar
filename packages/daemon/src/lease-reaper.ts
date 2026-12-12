@@ -154,7 +154,12 @@ export class LeaseReaper {
       try {
         runtime = await this.revokeAndConfirmFence(managed, generation);
       } catch (error) {
-        managed.state = prior;
+        // Grants, CDP gateways, and opLane are already closed before revokeLease; keep state
+        // as `reap_failed` (reported as revoked) so retries stay allowed without lying "active".
+        managed.state = {
+          kind: "reap_failed",
+          error: error instanceof Error ? error.message : String(error),
+        };
         throw error;
       }
       // The lease is now sealed and revoked: never fall back to "active" past this point.
