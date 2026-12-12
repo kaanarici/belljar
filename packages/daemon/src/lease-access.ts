@@ -43,6 +43,30 @@ import {
 } from "./lease-model.ts";
 import { DaemonHttpError } from "./ops.ts";
 
+function assertCdpAvailable(scope: GrantScope, runtime: RuntimeSession) {
+  if (scope === "cdp_owner" && runtime.handoff().state !== "active") {
+    throw new DaemonHttpError(409, "bad_request", "action_refused:controller_busy");
+  }
+}
+
+export function guardOwnerGateway(gateway: CdpGateway, runtime: RuntimeSession) {
+  const handoff = runtime.handoff();
+  const { handleMessage, attachSocket } = gateway;
+  gateway.attachSocket = (socket, role) =>
+    handoff.state === "active"
+      ? attachSocket(socket, role)
+      : { ok: false, code: WS_CLOSE_CODES.SCOPE_OR_REVOKED, reason: "controller_busy" };
+  gateway.handleMessage = async (socket, text) => {
+    if (handoff.state !== "active") {
+      gateway.detachSocket(socket);
+      socket.close(WS_CLOSE_CODES.SCOPE_OR_REVOKED, "controller_busy");
+      return;
+    }
+    using _input = handoff.beginInput();
+    await handleMessage(socket, text);
+  };
+}
+
 export type ControlReply =
   | { status: 200; reply: ControlAttachReply }
   | { status: 201; reply: ControlIssueReply }
@@ -216,6 +240,7 @@ export class LeaseAccess {
       ) {
         throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
       }
+      assertCdpAvailable(request.scope, managed.runtime);
       const liveMode: LiveViewMode | undefined =
         request.scope === "live_view" ? (request.mode ?? "watch") : undefined;
       if (
@@ -409,7 +434,8 @@ export class LeaseAccess {
     if (isLeaseEndedOrEnding(managed)) {
       throw new DaemonHttpError(410, "lease_expired", "lease_ended");
     }
-    if (!managed.control || !managed.readyLease) {
+    const runtime = managed.runtime;
+    if (!managed.control || !managed.readyLease || !runtime) {
       throw new DaemonHttpError(409, "lease_not_ready", "lease_still_starting");
     }
     const currentGen = this.ctx.generationOf(managed);
@@ -417,6 +443,7 @@ export class LeaseAccess {
       throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
     }
 
+    assertCdpAvailable(grant.scope, runtime);
     const existing = managed.cdpGateways.get(grant.grantId);
     if (existing && !existing.isClosed) {
       return { gateway: existing, grant };
@@ -462,6 +489,7 @@ export class LeaseAccess {
             created.close(closeCodeFor(postCheck.status), postCheck.reason);
             throw grantHttpError(postCheck.status, postCheck.reason);
           }
+          if (role === "owner") guardOwnerGateway(created, runtime);
           managed.cdpGateways.set(grant.grantId, created);
           return created;
         })
@@ -482,6 +510,7 @@ export class LeaseAccess {
     if (!postAwaitCheck.ok) {
       throw grantHttpError(postAwaitCheck.status, postAwaitCheck.reason);
     }
+    assertCdpAvailable(grant.scope, runtime);
     return { gateway: gw, grant };
   }
 

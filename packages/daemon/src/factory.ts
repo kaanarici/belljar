@@ -208,6 +208,10 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     bootId,
     ...(options.journalDbPath ? { dbPath: options.journalDbPath } : {}),
   });
+  const defaultUpstreamProxy =
+    backendKind === "firecracker"
+      ? options.firecrackerProviderOptions?.upstreamProxy
+      : options.localProviderOptions?.upstreamProxy;
   const manager = new DaemonLeaseManager({
     nodeId,
     bootId,
@@ -215,6 +219,7 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     auth,
     journal,
     ...(options.defaultRenderProfile ? { defaultRenderProfile: options.defaultRenderProfile } : {}),
+    ...(defaultUpstreamProxy ? { defaultUpstreamProxy } : {}),
     ...(options.drainGraceMs !== undefined ? { drainGraceMs: options.drainGraceMs } : {}),
     ...(options.asyncReap !== undefined ? { asyncReap: options.asyncReap } : {}),
     ...(options.maxConcurrentReaps !== undefined ? { maxConcurrentReaps: options.maxConcurrentReaps } : {}),

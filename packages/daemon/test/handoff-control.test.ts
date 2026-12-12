@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
+import type { CdpGateway } from "@belljar/bridge";
 import type { BrowserControl, OpRequest } from "@belljar/contracts";
 import { RuntimeSession } from "@belljar/runtime";
+import { DaemonAuthStore, type StoredGrantRecord } from "../src/auth.ts";
+import { DaemonJournal } from "../src/journal.ts";
+import { guardOwnerGateway, LeaseAccess } from "../src/lease-access.ts";
+import { LeaseCreator } from "../src/lease-create.ts";
+import { type DaemonHostBackend, LeaseContext } from "../src/lease-model.ts";
 import { LeaseOpLane } from "../src/ops.ts";
 
 function fixture() {
@@ -28,6 +34,78 @@ function fixture() {
     });
   return { runtime, dispatch, navigations: () => navigations };
 }
+
+test("owner frames hold the input gate and paused sockets cannot send or attach", async () => {
+  const { runtime } = fixture();
+  const calls: string[] = [];
+  const socket = { send() {}, close: () => calls.push("close") };
+  const gateway = {
+    attachSocket: () => ({ ok: true }),
+    detachSocket: () => calls.push("detach"),
+    async handleMessage() {
+      calls.push("send");
+    },
+  } as unknown as CdpGateway;
+  guardOwnerGateway(gateway, runtime);
+  expect(gateway.attachSocket(socket).ok).toBe(true);
+  const pending = gateway.handleMessage(socket, "first");
+  await expect(runtime.handoff().pause()).rejects.toMatchObject({ reason: "controller_busy" });
+  await pending;
+  await runtime.handoff().pause();
+  expect(gateway.attachSocket(socket).ok).toBe(false);
+  await gateway.handleMessage(socket, "second");
+  expect(calls).toEqual(["send", "detach", "close"]);
+});
+
+test("pause blocks owner grant issuance and cached owner endpoints, not observers", async () => {
+  const { runtime } = fixture();
+  const managed = {
+    principalId: "principal",
+    state: { kind: "active" },
+    acquired: { deadlineMs: Infinity },
+    readySettled: true,
+    readyLease: {},
+    control: {},
+    runtime,
+    capabilityCeiling: "full",
+    attachedSessionGrantId: "session",
+    cdpGateways: new Map([
+      ["cdp_owner", { role: "owner" }],
+      ["cdp_observer", { role: "observer" }],
+    ]),
+  };
+  const grant = (scope: string) =>
+    ({
+      scope,
+      grantId: scope,
+      principalId: "principal",
+      generation: 1,
+      capability: "full",
+    }) as StoredGrantRecord;
+  const access = new LeaseAccess(
+    {
+      leases: new Map([["test", managed]]),
+      generationOf: () => 1,
+      auth: { verifyGrant: (scope: string) => ({ ok: true, grant: grant(scope) }) },
+    } as unknown as LeaseContext,
+    undefined,
+  );
+  await runtime.handoff().pause();
+  const busy = { status: 409, reason: "action_refused:controller_busy" };
+  await expect(access.getOrCreateCdpGateway("test", "cdp_owner")).rejects.toMatchObject(busy);
+  await expect(
+    access.handleControl({
+      leaseId: "test",
+      generation: 1,
+      grant: grant("session"),
+      publicOrigin: "http://localhost",
+      request: { op: "issue", scope: "cdp_owner" },
+    }),
+  ).rejects.toMatchObject(busy);
+  expect((await access.getOrCreateCdpGateway("test", "cdp_observer")).gateway.role).toBe("observer");
+  await runtime.handoff().resume();
+  expect((await access.getOrCreateCdpGateway("test", "cdp_owner")).gateway.role).toBe("owner");
+});
 
 test("pause requires no document, blocks input before the first human event, and resumes once", async () => {
   const { runtime, navigations } = fixture();
@@ -90,4 +168,70 @@ test("handoff cannot split a navigation, and a failed restore stays paused", asy
   expect(handoff.state).toBe("paused_for_human");
   await handoff.resume();
   expect(handoff.state).toBe("active");
+});
+
+test("daemon LeaseCreator aligns remote stealth persona geo with configured defaultUpstreamProxy", async () => {
+  let acquiredRenderProfile: { timeZone?: string; locale?: string } | undefined;
+  const backend = {
+    provider: {
+      async acquire(spec: { renderProfile?: { timeZone?: string; locale?: string }; deadlineMs?: number }) {
+        acquiredRenderProfile = spec.renderProfile;
+        return {
+          ok: true,
+          leaseId: "lease-geo",
+          requestId: "req-geo",
+          principalId: "p1",
+          generation: 1,
+          state: "pending",
+          acquiredAtMs: Date.now(),
+          deadlineMs: spec.deadlineMs ?? Date.now() + 60_000,
+        };
+      },
+      async ready() {
+        return { ok: false, outcome: "engine_crash", reason: "stop_early" };
+      },
+      async end() {
+        return { ok: true, leaseId: "lease-geo", generation: 1, reason: "client_ended", outcome: "ok" };
+      },
+    },
+    capacity: () => ({
+      nodeId: "n1",
+      bootId: "b1",
+      sampledAtMs: Date.now(),
+      state: "accepting",
+      engineDigest: "sha256:test",
+      isolation: "process_single_use",
+      renderModes: ["headless-new"],
+      warmSlots: 0,
+      activeSlots: 0,
+      maxActiveSlots: 4,
+      freeMemoryMiB: 8000,
+      freeCores: 4,
+      coldCost: { memoryMiB: 1000, cores: 0.5 },
+      warmPromotionCost: { memoryMiB: 500, cores: 0.25 },
+    }),
+    status: () => undefined,
+  } as unknown as DaemonHostBackend;
+
+  const auth = new DaemonAuthStore({
+    apiKeys: [{ keyId: "k1", key: "secret", principalId: "p1", capabilityCeiling: "full" }],
+  });
+  const actor = auth.authenticateApiKey("secret");
+  if (!actor) throw new Error("expected valid api key");
+  const journal = new DaemonJournal({ bootId: "b1" });
+  const ctx = new LeaseContext(backend, auth, journal, "b1");
+  const creator = new LeaseCreator(ctx, undefined, undefined, {
+    url: "http://127.0.0.1:9999",
+    tier: "residential",
+    label: "residential-de-1",
+  });
+  await creator.createLease({
+    actor,
+    idempotencyKey: "geo-idem-1",
+    body: { ttlMs: 60_000, stealth: true },
+    waitMs: 10,
+  });
+  expect(acquiredRenderProfile?.timeZone).toBe("Europe/Berlin");
+  expect(acquiredRenderProfile?.locale).toBe("de-DE");
+  journal.close();
 });

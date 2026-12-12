@@ -14,6 +14,7 @@ import type {
   RenderProfile,
   RetirementReason,
   RetirementReceipt,
+  UpstreamProxyConfig,
 } from "@belljar/contracts";
 import type { EncryptedProfileStore, RuntimeSession } from "@belljar/runtime";
 import type { AuthenticatedApiKey, DaemonAuthStore, StoredGrantRecord } from "./auth.ts";
@@ -78,6 +79,8 @@ export interface DaemonLeaseManagerOptions {
   maxReapQueueDepth?: number;
   /** Encrypted principal-bound profile store backing `profileId` on create and `/profile/save`. */
   profileStore?: EncryptedProfileStore;
+  /** Optional default upstream proxy used to align remote persona geo/timezone/locale. */
+  defaultUpstreamProxy?: UpstreamProxyConfig;
 }
 
 /**
@@ -100,7 +103,12 @@ export class DaemonLeaseManager {
     this.nodeId = options.nodeId;
     this.bootId = options.bootId;
     this.ctx = new LeaseContext(options.backend, options.auth, options.journal, options.bootId);
-    this.creator = new LeaseCreator(this.ctx, options.profileStore, options.defaultRenderProfile);
+    this.creator = new LeaseCreator(
+      this.ctx,
+      options.profileStore,
+      options.defaultRenderProfile,
+      options.defaultUpstreamProxy,
+    );
     this.access = new LeaseAccess(this.ctx, options.profileStore);
     this.reaper = new LeaseReaper(this.ctx, {
       maxConcurrentReaps: Math.max(1, Math.floor(options.maxConcurrentReaps ?? 4)),

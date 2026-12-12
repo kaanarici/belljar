@@ -9,8 +9,9 @@ import {
   type RenderProfile,
   type ResolvedPersona,
   type SessionSpec,
+  type UpstreamProxyConfig,
 } from "@belljar/contracts";
-import { resolveMergedPersona } from "@belljar/engine";
+import { probeUpstreamProxyGeo, resolveMergedPersona } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./auth.ts";
 import type { JournalCreateRecord } from "./journal.ts";
@@ -103,6 +104,7 @@ export class LeaseCreator {
     private readonly ctx: LeaseContext,
     private readonly profileStore: EncryptedProfileStore | undefined,
     defaultRenderProfile: RenderProfile | undefined,
+    private readonly defaultUpstreamProxy?: UpstreamProxyConfig,
   ) {
     this.defaultRenderProfile = defaultRenderProfile ?? DEFAULT_RENDER_PROFILE;
   }
@@ -261,10 +263,23 @@ export class LeaseCreator {
           ? this.defaultRenderProfile.mode
           : (cap.renderModes[0] ?? "headless-new");
         const mode = body.renderProfile?.mode ?? defaultMode;
+        let personaProxy = this.defaultUpstreamProxy;
+        if (personaProxy?.probeGeo) {
+          const probed = await probeUpstreamProxyGeo(personaProxy);
+          if (probed.geo || probed.timeZone || probed.locale) {
+            personaProxy = {
+              ...personaProxy,
+              ...(probed.geo && !personaProxy.geo ? { geo: probed.geo } : {}),
+              ...(probed.timeZone && !personaProxy.timeZone ? { timeZone: probed.timeZone } : {}),
+              ...(probed.locale && !personaProxy.locale ? { locale: probed.locale } : {}),
+            };
+          }
+        }
         const merged = resolveMergedPersona(personaInput, body.renderProfile, {
           mode,
           hostPlatform: isLinuxMicrovm ? "linux" : process.platform,
           hostArch: isLinuxMicrovm ? "x64" : process.arch,
+          ...(personaProxy ? { upstreamProxy: personaProxy } : {}),
         });
         renderProfile = merged.renderProfile;
         resolvedPersona = merged.persona;
