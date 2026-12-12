@@ -174,10 +174,12 @@ export interface FirecrackerLeaseProviderOptions {
   /** Opt-in per-VM cgroup v2 confinement for the built-in spawner (no-op when unprivileged or off Linux). */
   vmCgroup?: VmCgroupConfig;
   /**
-   * Single-daemon lock in `runtimeDir` (default: on for `netns_tap`, whose 10.200.0.0/16 slots are
-   * host-global). Point `runtimeDir` at a host-wide path such as `/run/belljar` for it to mean anything.
+   * Single-daemon kernel `flock(2)` lock (default: on for `netns_tap`, whose 10.200.0.0/16 slots are
+   * host-global). Held in `hostLockDir` (defaults to a stable host-wide path independent of `runtimeDir`).
    */
   hostLock?: boolean;
+  /** Directory holding `belljar-host.lock` (default: `/run/belljar` on Linux when writable, else `<tmpdir>/belljar-host`). */
+  hostLockDir?: string;
   /** Quiet delay before a background warm-pool refill boots VMs (default 2000 ms). */
   warmRefillQuietMs?: number;
   /** Injected system adapter for `reconcileOrphans()` (default: `/proc`, `ip`, `nft`). */

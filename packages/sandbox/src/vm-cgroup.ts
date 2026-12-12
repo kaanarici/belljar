@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-import { mkdirSync, rmdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+/** Default delegated cgroup v2 parent for per-VM groups. */
+export const DEFAULT_VM_CGROUP_ROOT = "/sys/fs/cgroup/belljar";
 
 /** `cpu.max` period: 20 ms instead of the 100 ms default so a capped VM is throttled in short slices. */
 export const VM_CGROUP_CPU_PERIOD_US = 20_000;
@@ -9,6 +12,8 @@ export interface VmCgroupFs {
   mkdir(path: string): void;
   write(path: string, data: string): void;
   rmdir(path: string): void;
+  readdir?(path: string): string[];
+  readFile?(path: string): string;
 }
 
 export interface VmCgroupConfig {
@@ -35,10 +40,12 @@ export interface VmCgroup {
 
 export type VmCgroupPlacer = (vmId: string, pid: number) => VmCgroup | undefined;
 
-const nodeFs: VmCgroupFs = {
+const nodeFs: Required<VmCgroupFs> = {
   mkdir: (path) => mkdirSync(path, { recursive: true }),
   write: (path, data) => writeFileSync(path, data),
   rmdir: (path) => rmdirSync(path),
+  readdir: (path) => readdirSync(path),
+  readFile: (path) => readFileSync(path, "utf8"),
 };
 
 function attempt(fn: () => void): boolean {
@@ -56,7 +63,7 @@ function attempt(fn: () => void): boolean {
  */
 export function createVmCgroupPlacer(config: VmCgroupConfig = {}): VmCgroupPlacer {
   const fs = config.fs ?? nodeFs;
-  const root = config.root ?? "/sys/fs/cgroup/belljar";
+  const root = config.root ?? DEFAULT_VM_CGROUP_ROOT;
   let usable: boolean | undefined = (config.platform ?? process.platform) === "linux" ? undefined : false;
   return (vmId, pid) => {
     if (usable === undefined) {
@@ -85,4 +92,50 @@ export function createVmCgroupPlacer(config: VmCgroupConfig = {}): VmCgroupPlace
       remove: () => void attempt(() => fs.rmdir(path)),
     };
   };
+}
+
+export interface ReclaimVmCgroupsOptions {
+  /** Live VM IDs owned by this provider (kept even if not yet populated). */
+  readonly ownsVmId: (vmId: string) => boolean;
+  /** VM IDs whose VMM process survived termination (kept for retry). */
+  readonly preserveVmIds?: ReadonlySet<string>;
+}
+
+/**
+ * Removes empty, unowned `vm-*` cgroups under the configured root after crash recovery.
+ * Any cgroup with live tasks in `cgroup.procs` (or failing `rmdir` with `EBUSY`) is left untouched.
+ */
+export function reclaimVmCgroups(config: VmCgroupConfig, options: ReclaimVmCgroupsOptions): string[] {
+  if (config.enabled === false) return [];
+  if ((config.platform ?? process.platform) !== "linux") return [];
+  const fs = config.fs ?? nodeFs;
+  const readdir = fs.readdir ?? (config.fs ? undefined : nodeFs.readdir);
+  const readFile = fs.readFile ?? (config.fs ? undefined : nodeFs.readFile);
+  if (!readdir) return [];
+
+  const root = config.root ?? DEFAULT_VM_CGROUP_ROOT;
+  let entries: string[];
+  try {
+    entries = readdir(root);
+  } catch {
+    return [];
+  }
+
+  const removed: string[] = [];
+  for (const entry of entries) {
+    if (!entry.startsWith("vm-")) continue;
+    if (options.ownsVmId(entry) || options.preserveVmIds?.has(entry)) continue;
+    const path = join(root, entry);
+    if (readFile) {
+      try {
+        if (readFile(join(path, "cgroup.procs")).trim().length > 0) continue;
+      } catch {
+        // Proceed to rmdir only if procs file is absent or unreadable; kernel still refuses non-empty cgroups.
+      }
+    }
+    if (attempt(() => fs.rmdir(path))) {
+      removed.push(path);
+    }
+  }
+  return removed;
 }

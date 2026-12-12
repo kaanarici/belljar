@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { readdirSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { isProcessAlive } from "@belljar/engine";
 import { isLinuxResourceAbsentError } from "./netns-nft.ts";
 import type { NetnsCommandInvocation, NetnsTeardownStepFailure } from "./netns-types.ts";
 import { createDefaultSystemAdapter } from "./netns-upstream.ts";
+import { reclaimVmCgroups, type VmCgroupConfig } from "./vm-cgroup.ts";
 
 export interface HostReclaimAdapter {
   exec(invocation: NetnsCommandInvocation): Promise<{ stdout: string; stderr: string }>;
@@ -22,14 +23,21 @@ export interface HostReclaimOptions {
   readonly ownsSlot: (slot: number) => boolean;
   /** Reclaim host-global netns / veth / nft state; only safe while holding the single-daemon host lock. */
   readonly network: boolean;
+  /** Optional per-VM cgroup v2 config to reclaim abandoned empty `vm-*` cgroups after VMM kill. */
+  readonly vmCgroup?: VmCgroupConfig;
+  /** Live VM IDs (`vm-*`) owned by this provider; defaults to checking `ownsWorkDir(resolve(runtimeDir, id))`. */
+  readonly ownsVmId?: (vmId: string) => boolean;
   readonly adapter?: HostReclaimAdapter;
 }
 
 export interface HostReclaimReport {
   readonly killedPids: number[];
+  /** Work directories of leaked VMMs that survived SIGKILL; callers must preserve these for retry. */
+  readonly survivingWorkDirs: string[];
   readonly nftTables: string[];
   readonly veths: string[];
   readonly netns: string[];
+  readonly cgroups: string[];
   readonly failures: NetnsTeardownStepFailure[];
 }
 
@@ -78,9 +86,20 @@ const slotOf = (name: string, prefix: string) => Number(name.slice(prefix.length
  */
 export async function reclaimHost(options: HostReclaimOptions): Promise<HostReclaimReport> {
   const sys = options.adapter ?? createDefaultHostReclaimAdapter();
-  const report: HostReclaimReport = { killedPids: [], nftTables: [], veths: [], netns: [], failures: [] };
+  const report: HostReclaimReport = {
+    killedPids: [],
+    survivingWorkDirs: [],
+    nftTables: [],
+    veths: [],
+    netns: [],
+    cgroups: [],
+    failures: [],
+  };
 
-  const killAll = async (pids: number[], step: string): Promise<number[]> => {
+  const killAll = async (
+    pids: number[],
+    step: string,
+  ): Promise<{ killed: number[]; survivors: number[] }> => {
     for (const pid of pids) {
       try {
         sys.kill(pid, "SIGKILL");
@@ -92,17 +111,42 @@ export async function reclaimHost(options: HostReclaimOptions): Promise<HostRecl
     const survivors = pids.filter((pid) => sys.isAlive(pid));
     for (const pid of survivors)
       report.failures.push({ step, error: new Error(`pid ${pid} survived SIGKILL`) });
-    return pids.filter((pid) => !survivors.includes(pid));
+    return { killed: pids.filter((pid) => !survivors.includes(pid)), survivors };
   };
 
-  const leaked = sys
-    .listProcesses()
-    .filter(({ pid, argv }) => {
-      const workDir = belljarVmmWorkDir(argv, options.runtimeDir);
-      return pid !== process.pid && workDir !== undefined && !options.ownsWorkDir(workDir);
-    })
-    .map(({ pid }) => pid);
-  report.killedPids.push(...(await killAll(leaked, "vmm_kill")));
+  const leaked: Array<{ pid: number; workDir: string }> = [];
+  for (const { pid, argv } of sys.listProcesses()) {
+    const workDir = belljarVmmWorkDir(argv, options.runtimeDir);
+    if (pid !== process.pid && workDir !== undefined && !options.ownsWorkDir(workDir)) {
+      leaked.push({ pid, workDir });
+    }
+  }
+  const vmmResult = await killAll(
+    leaked.map((entry) => entry.pid),
+    "vmm_kill",
+  );
+  report.killedPids.push(...vmmResult.killed);
+  const survivorPids = new Set(vmmResult.survivors);
+  const survivingWorkDirs = new Set<string>();
+  const survivingVmIds = new Set<string>();
+  for (const entry of leaked) {
+    if (survivorPids.has(entry.pid)) {
+      survivingWorkDirs.add(entry.workDir);
+      survivingVmIds.add(basename(entry.workDir));
+    }
+  }
+  report.survivingWorkDirs.push(...survivingWorkDirs);
+
+  if (options.vmCgroup && options.vmCgroup.enabled !== false) {
+    const ownsVmId =
+      options.ownsVmId ?? ((vmId: string) => options.ownsWorkDir(resolve(options.runtimeDir, vmId)));
+    report.cgroups.push(
+      ...reclaimVmCgroups(options.vmCgroup, {
+        ownsVmId,
+        preserveVmIds: survivingVmIds,
+      }),
+    );
+  }
   if (!options.network) return report;
 
   const list = async (step: string, args: string[], command = "ip"): Promise<string> => {

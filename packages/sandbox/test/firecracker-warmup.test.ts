@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RenderProfile } from "@belljar/contracts";
-import { HOST_LOCK_FILE, HostLockHeldError } from "../src/host-lock.ts";
+import { HostLockHeldError } from "../src/host-lock.ts";
 import {
   computeRenderProfileDigest,
   FirecrackerLeaseProvider,
@@ -357,8 +357,12 @@ describe("Firecracker warm lifecycle, page-cache prewarm, auto-refill & pre-atta
     }
   });
 
-  test("provider runs pool VMs at cpu.weight=1, caps them on bind, holds the host lock and reclaims through it", async () => {
+  test("provider runs pool VMs at cpu.weight=1, caps them on bind, holds a stable host lock independent of runtimeDir, and preserves survivor dirs", async () => {
     const runtimeDir = mkdtempSync(join(tmpdir(), "belljar-hostlock-"));
+    const deadDir = join(runtimeDir, "vm-dead");
+    const survivorDir = join(runtimeDir, "vm-stuck");
+    mkdirSync(deadDir, { recursive: true });
+    mkdirSync(survivorDir, { recursive: true });
     const cgroupLog: string[] = [];
     const baseSpawner = createMockFirecrackerSpawner({ chromeDigest });
     const reclaimLog: string[] = [];
@@ -374,9 +378,11 @@ describe("Firecracker warm lifecycle, page-cache prewarm, auto-refill & pre-atta
           reclaimLog.push(`${command} ${args.join(" ")}`);
           return { stdout: command === "ip" && args[0] === "netns" ? "belljar-vm-3\n" : "", stderr: "" };
         },
-        listProcesses: () => [],
+        listProcesses: () => [
+          { pid: 999991, argv: ["firecracker", "--api-sock", join(survivorDir, "api.sock")] },
+        ],
         kill: () => {},
-        isAlive: () => false,
+        isAlive: (pid) => pid === 999991,
         sleep: async () => {},
       },
       spawnVmm: async (req) => ({
@@ -391,12 +397,12 @@ describe("Firecracker warm lifecycle, page-cache prewarm, auto-refill & pre-atta
       }),
     });
     try {
+      // A second provider with default (unique) runtimeDir STILL collides on the shared host lock.
       expect(
         () =>
           new FirecrackerLeaseProvider({
             manifest,
             manifestPublicKeyPem: publicKeyPem,
-            runtimeDir,
             hostLock: true,
             spawnVmm: baseSpawner,
           }),
@@ -404,6 +410,10 @@ describe("Firecracker warm lifecycle, page-cache prewarm, auto-refill & pre-atta
 
       const report = await provider.reconcileOrphans();
       expect(report.netns).toEqual(["belljar-vm-3"]);
+      expect(report.survivingWorkDirs).toEqual([survivorDir]);
+      expect(report.dirs).toEqual([deadDir]);
+      expect(existsSync(deadDir)).toBe(false);
+      expect(existsSync(survivorDir)).toBe(true);
       expect(reclaimLog.at(-1)).toBe("ip netns del belljar-vm-3");
 
       await provider.warmup(1);
@@ -428,7 +438,13 @@ describe("Firecracker warm lifecycle, page-cache prewarm, auto-refill & pre-atta
     } finally {
       await provider.close();
     }
-    expect(existsSync(join(runtimeDir, HOST_LOCK_FILE))).toBe(false);
+    const next = new FirecrackerLeaseProvider({
+      manifest,
+      manifestPublicKeyPem: publicKeyPem,
+      hostLock: true,
+      spawnVmm: baseSpawner,
+    });
+    await next.close();
     rmSync(runtimeDir, { recursive: true, force: true });
   });
 });

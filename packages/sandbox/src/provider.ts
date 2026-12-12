@@ -24,7 +24,7 @@ import {
   type SessionSpec,
 } from "@belljar/contracts";
 import { capacityFromAdmission, LeaseCustody, refuseAcquire } from "@belljar/engine/internal";
-import { acquireHostLock, type HostLock } from "./host-lock.ts";
+import { acquireHostLock, defaultHostLockDir, type HostLock } from "./host-lock.ts";
 import { type HostReclaimAdapter, type HostReclaimReport, reclaimHost } from "./host-reclaim.ts";
 import { type ActiveSandboxLease, LeaseBinder } from "./lease-binding.ts";
 import { ManifestVerificationError, type SignedCohortManifest, verifyCohortManifest } from "./manifest.ts";
@@ -38,10 +38,11 @@ import {
   MIN_FIRECRACKER_MEM_SIZE_MIB,
   type SandboxReadinessTrace,
 } from "./provider-types.ts";
+import type { VmCgroupConfig } from "./vm-cgroup.ts";
 import { GUEST_INIT_PROTOCOL } from "./vsock-protocol.ts";
 import { WarmPool } from "./warm-pool.ts";
 
-export { HOST_LOCK_FILE, HostLockHeldError } from "./host-lock.ts";
+export { defaultHostLockDir, HOST_LOCK_FILE, HostLockHeldError } from "./host-lock.ts";
 export type { HostReclaimAdapter, HostReclaimReport } from "./host-reclaim.ts";
 export {
   computeRenderProfileDigest,
@@ -87,6 +88,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
   private readonly ownsRuntimeDir: boolean;
   private readonly hostLock?: HostLock;
   private readonly hostReclaimAdapter?: HostReclaimAdapter;
+  private readonly vmCgroup?: VmCgroupConfig;
   private readonly admission: HostAdmissionController;
   private readonly vms: MicroVmHost;
   private readonly binder: LeaseBinder;
@@ -137,6 +139,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
       this.ownsRuntimeDir = true;
     }
     this.hostReclaimAdapter = options.hostReclaimAdapter;
+    this.vmCgroup = options.vmCgroup;
 
     if (options.admission instanceof HostAdmissionController) {
       this.admission = options.admission;
@@ -181,7 +184,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
       isClosing,
     });
     if (options.hostLock ?? options.egressTransport === "netns_tap") {
-      this.hostLock = acquireHostLock(this.runtimeDir);
+      this.hostLock = acquireHostLock(options.hostLockDir ?? defaultHostLockDir());
     }
   }
 
@@ -511,13 +514,19 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
     const report = await reclaimHost({
       runtimeDir: this.runtimeDir,
       ownsWorkDir: (dir) => this.vms.ownsWorkDir(dir),
+      ownsVmId: (vmId) => this.vms.ownsVmId(vmId),
       ownsSlot: (slot) => this.vms.ownsNetnsSlot(slot),
       network:
         this.hostLock?.held() === true &&
         (this.hostReclaimAdapter !== undefined || process.platform === "linux"),
+      ...(this.vmCgroup && this.vmCgroup.enabled !== false ? { vmCgroup: this.vmCgroup } : {}),
       ...(this.hostReclaimAdapter ? { adapter: this.hostReclaimAdapter } : {}),
     });
-    return { ...report, dirs: [...this.vms.reconcileWorkDirs(), ...this.vms.reconcileSnapshotDirs()] };
+    const preserveDirs = report.survivingWorkDirs.length > 0 ? new Set(report.survivingWorkDirs) : undefined;
+    return {
+      ...report,
+      dirs: [...this.vms.reconcileWorkDirs(preserveDirs), ...this.vms.reconcileSnapshotDirs()],
+    };
   }
 
   close(): Promise<void> {

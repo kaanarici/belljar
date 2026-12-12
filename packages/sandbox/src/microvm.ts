@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   type ChromeDisplayMode,
   type ChromeGraphicsMode,
@@ -557,12 +557,27 @@ export class MicroVmHost {
     }
   }
 
-  /** Deletes `vm-*` working dirs no live VM owns; returns what it removed. */
-  reconcileWorkDirs(): string[] {
+  /** True if a live VM of this host owns `vmId` (`vm-*`). */
+  ownsVmId(vmId: string): boolean {
+    return (
+      this.activeWorkDirs.has(join(this.ctx.runtimeDir, vmId)) ||
+      this.activeWorkDirs.has(resolve(this.ctx.runtimeDir, vmId))
+    );
+  }
+
+  /** Deletes `vm-*` working dirs no live VM owns (preserving any dirs with surviving VMMs). */
+  reconcileWorkDirs(preserveDirs?: ReadonlySet<string>): string[] {
+    const preserved = preserveDirs ? new Set(Array.from(preserveDirs, (dir) => resolve(dir))) : undefined;
     const reaped: string[] = [];
     for (const entry of listDir(this.ctx.runtimeDir)) {
       const fullPath = join(this.ctx.runtimeDir, entry);
-      if (!entry.startsWith("vm-") || this.activeWorkDirs.has(fullPath)) continue;
+      if (
+        !entry.startsWith("vm-") ||
+        this.activeWorkDirs.has(fullPath) ||
+        preserved?.has(resolve(fullPath))
+      ) {
+        continue;
+      }
       try {
         rmSync(fullPath, { recursive: true, force: true });
         reaped.push(fullPath);

@@ -235,3 +235,89 @@ test("daemon LeaseCreator aligns remote stealth persona geo with configured defa
   expect(acquiredRenderProfile?.locale).toBe("de-DE");
   journal.close();
 });
+
+test("daemon LeaseCreator rechecks hostClosedCheck after proxy geo probe so shutdown never touches closed journal", async () => {
+  const { createServer } = await import("node:http");
+  const { once } = await import("node:events");
+  const { DaemonAuthStore } = await import("../src/auth.ts");
+  const { DaemonJournal } = await import("../src/journal.ts");
+  const { LeaseCreator } = await import("../src/lease-create.ts");
+  const { LeaseContext } = await import("../src/lease-model.ts");
+
+  let releaseProbe: (() => void) | undefined;
+  let probeStarted: (() => void) | undefined;
+  const probeStartedPromise = new Promise<void>((resolve) => {
+    probeStarted = resolve;
+  });
+  const proxyServer = createServer((_req, res) => {
+    res.writeHead(405);
+    res.end();
+  });
+  proxyServer.on("connect", (_req, socket) => {
+    probeStarted?.();
+    releaseProbe = () => {
+      socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+    };
+  });
+  proxyServer.listen(0, "127.0.0.1");
+  await once(proxyServer, "listening");
+  const addr = proxyServer.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  const backend = {
+    acquire: async () => {
+      throw new Error("should not reach acquire after shutdown");
+    },
+    capacity: () => ({
+      nodeId: "n1",
+      bootId: "b1",
+      state: "accepting",
+      engineDigest: "d1",
+      isolation: "microvm_single_use",
+      renderModes: ["headless-new"],
+      activeLeases: 0,
+      maxActiveLeases: 4,
+      warmAvailable: 0,
+      availableMemoryMiB: 4000,
+      availableCores: 4,
+      coldCost: { memoryMiB: 1000, cores: 0.5 },
+      warmPromotionCost: { memoryMiB: 500, cores: 0.25 },
+    }),
+    status: () => undefined,
+  } as unknown as DaemonHostBackend;
+
+  const auth = new DaemonAuthStore({
+    apiKeys: [{ keyId: "k1", key: "secret", principalId: "p1", capabilityCeiling: "full" }],
+  });
+  const actor = auth.authenticateApiKey("secret");
+  if (!actor) throw new Error("expected valid api key");
+  const journal = new DaemonJournal({ bootId: "b1" });
+  const ctx = new LeaseContext(backend, auth, journal, "b1");
+  const creator = new LeaseCreator(ctx, undefined, undefined, {
+    url: `http://127.0.0.1:${port}`,
+    tier: "residential",
+    probeGeo: true,
+    probeTimeoutMs: 5_000,
+  });
+
+  try {
+    const pending = creator.createLease({
+      actor,
+      idempotencyKey: "geo-shutdown-1",
+      body: { ttlMs: 60_000, stealth: true },
+      waitMs: 10,
+    });
+    await probeStartedPromise;
+    // Simulate daemon shutdown closing the journal while the geo probe is in flight.
+    ctx.journalClosed = true;
+    journal.close();
+    releaseProbe?.();
+    await expect(pending).rejects.toMatchObject({
+      status: 503,
+      code: "service_unavailable",
+      reason: "host_closed",
+    });
+  } finally {
+    proxyServer.close();
+  }
+});

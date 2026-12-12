@@ -266,6 +266,7 @@ export class LeaseCreator {
         let personaProxy = this.defaultUpstreamProxy;
         if (personaProxy?.probeGeo) {
           const probed = await probeUpstreamProxyGeo(personaProxy);
+          this.hostClosedCheck();
           if (probed.geo || probed.timeZone || probed.locale) {
             personaProxy = {
               ...personaProxy,

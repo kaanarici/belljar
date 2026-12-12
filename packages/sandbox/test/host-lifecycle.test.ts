@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { HostAdmissionController } from "@belljar/contracts";
 import { FirecrackerUdsClient } from "../src/firecracker-client.ts";
 import { acquireHostLock, HOST_LOCK_FILE, HostLockHeldError } from "../src/host-lock.ts";
@@ -12,7 +13,7 @@ import { type HostReclaimAdapter, reclaimHost } from "../src/host-reclaim.ts";
 import type { SignedCohortManifest } from "../src/manifest.ts";
 import type { MicroVmHost, MicroVmSlot } from "../src/microvm.ts";
 import { MAX_NETNS_SLOTS, NetnsSlotAllocator } from "../src/netns-egress.ts";
-import { createVmCgroupPlacer, type VmCgroup, type VmCgroupFs } from "../src/vm-cgroup.ts";
+import { createVmCgroupPlacer, reclaimVmCgroups, type VmCgroup, type VmCgroupFs } from "../src/vm-cgroup.ts";
 import { killAndReapVmm } from "../src/vmm-spawner.ts";
 import { WarmPool } from "../src/warm-pool.ts";
 
@@ -27,36 +28,76 @@ afterAll(() => {
 });
 
 describe("single-daemon host lock", () => {
-  test("refuses a live holder, takes over a dead one, and never unlinks a lock it no longer owns", () => {
+  test("holds a kernel flock, blocks in-process duplicates, and never unlinks on release", () => {
     const dir = tempDir("belljar-lock-");
     const path = join(dir, HOST_LOCK_FILE);
 
+    // A stale PID file with no active kernel flock is acquired cleanly without unlinking.
     writeFileSync(path, "4242\n");
-    expect(() => acquireHostLock(dir, { isAlive: (pid) => pid === 4242 })).toThrow(HostLockHeldError);
-
-    const lock = acquireHostLock(dir, { isAlive: () => false });
+    const lock = acquireHostLock(dir);
     expect(readFileSync(path, "utf8")).toBe(`${process.pid}\n`);
     expect(lock.held()).toBe(true);
     // A second provider in this same process collides on the same slots too.
-    expect(() => acquireHostLock(dir, { isAlive: () => false })).toThrow(HostLockHeldError);
+    expect(() => acquireHostLock(dir)).toThrow(HostLockHeldError);
 
-    // Another daemon replaced the file: release must leave its lock alone.
+    // Another operator replaced the file: held() turns false and release() leaves the new file alone.
     unlinkSync(path);
     writeFileSync(path, "777\n");
     expect(lock.held()).toBe(false);
     lock.release();
     expect(readFileSync(path, "utf8")).toBe("777\n");
 
-    unlinkSync(path);
     const again = acquireHostLock(dir);
+    expect(again.held()).toBe(true);
     again.release();
-    expect(() => readFileSync(path)).toThrow();
+    expect(again.held()).toBe(false);
+    // Lock file stays in place (never unlinked) so concurrent flock() openers share one inode.
+    expect(readFileSync(path, "utf8")).toBe(`${process.pid}\n`);
   });
 
-  test("an empty or garbage lock file is stale", () => {
-    const dir = tempDir("belljar-lock-garbage-");
-    writeFileSync(join(dir, HOST_LOCK_FILE), "");
-    acquireHostLock(dir, { isAlive: () => true }).release();
+  test("enforces cross-process kernel flock exclusion and releases atomically on SIGKILL", async () => {
+    const dir = tempDir("belljar-lock-proc-");
+    const hostLockModule = resolve(import.meta.dir, "../src/host-lock.ts");
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `import { acquireHostLock } from ${JSON.stringify(hostLockModule)};
+         acquireHostLock(${JSON.stringify(dir)});
+         process.stdout.write("LOCKED\\n");
+         setInterval(() => {}, 60_000);`,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    try {
+      await new Promise<void>((resolveReady, rejectReady) => {
+        let out = "";
+        child.stdout?.on("data", (chunk: Buffer) => {
+          out += chunk.toString("utf8");
+          if (out.includes("LOCKED")) resolveReady();
+        });
+        child.once("exit", (code) => rejectReady(new Error(`child exited early: ${code}`)));
+      });
+
+      let caught: unknown;
+      try {
+        acquireHostLock(dir);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(HostLockHeldError);
+      expect((caught as HostLockHeldError).holderPid).toBe(child.pid ?? 0);
+
+      // SIGKILL the holder: kernel releases the flock immediately without stale-file races.
+      child.kill("SIGKILL");
+      await new Promise<void>((resolveExit) => child.once("exit", () => resolveExit()));
+
+      const taken = acquireHostLock(dir);
+      expect(taken.held()).toBe(true);
+      taken.release();
+    } finally {
+      child.kill("SIGKILL");
+    }
   });
 });
 
@@ -131,9 +172,11 @@ describe("ordered crash reclaim", () => {
     });
     expect(report).toEqual({
       killedPids: [101, 200],
+      survivingWorkDirs: [],
       nftTables: ["belljar_host_1"],
       veths: ["pvh1"],
       netns: ["belljar-vm-1"],
+      cgroups: [],
       failures: [],
     });
     expect(log).toEqual([
@@ -171,8 +214,37 @@ describe("ordered crash reclaim", () => {
       adapter: stuck.adapter,
     });
     expect(report.killedPids).toEqual([101, 102]);
+    expect(report.survivingWorkDirs).toEqual([`${runtimeDir}/vm-gone`]);
     expect(report.netns).toEqual(["belljar-vm-1"]);
     expect(report.failures.map((f) => f.step)).toEqual(["vmm_kill", "netns_delete"]);
+  });
+
+  test("reclaims abandoned empty vm-* cgroups while preserving owned, non-empty, and surviving-VMM cgroups", async () => {
+    const removed: string[] = [];
+    const cgroupFs: VmCgroupFs = {
+      mkdir: () => {},
+      write: () => {},
+      readdir: () => ["vm-dead", "vm-live", "vm-gone", "vm-busy", "other"],
+      readFile: (path) => (path.endsWith("/vm-busy/cgroup.procs") ? "9999\n" : ""),
+      rmdir: (path) => {
+        removed.push(path);
+      },
+    };
+    const stuck = fakeHost({ stuckPid: 200 });
+    const report = await reclaimHost({
+      runtimeDir,
+      ownsWorkDir: (dir) => dir === `${runtimeDir}/vm-live`,
+      ownsSlot: () => false,
+      network: false,
+      vmCgroup: { root: "/cg/belljar", fs: cgroupFs, platform: "linux" },
+      adapter: stuck.adapter,
+    });
+    expect(report.survivingWorkDirs).toEqual([`${runtimeDir}/vm-gone`]);
+    expect(report.cgroups).toEqual(["/cg/belljar/vm-dead"]);
+    expect(removed).toEqual(["/cg/belljar/vm-dead"]);
+    expect(
+      reclaimVmCgroups({ root: "/cg/belljar", fs: cgroupFs, platform: "darwin" }, { ownsVmId: () => false }),
+    ).toEqual([]);
   });
 });
 
