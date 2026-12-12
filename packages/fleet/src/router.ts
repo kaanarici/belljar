@@ -550,10 +550,8 @@ export class FleetRouter {
       // this attempt id. With a durable journalDbPath, the daemon journal decides (existing, lost, or refused).
       const liveCap = this.pool.getNodeCapacity(activeAttempt.nodeId);
       const liveBootId = liveCap?.bootId ?? activeAttempt.bootId;
-      const releaseInFlight = this.pool.beginCreate(
-        activeAttempt.nodeId,
-        Boolean(liveCap && liveCap.warmSlots > 0),
-      );
+      const attemptingWarm = Boolean(liveCap && liveCap.warmSlots > 0);
+      const releaseInFlight = this.pool.beginCreate(activeAttempt.nodeId, attemptingWarm);
 
       let outcome: Awaited<ReturnType<typeof this.nodes.sendCreate>>;
       try {
@@ -570,6 +568,7 @@ export class FleetRouter {
       }
 
       if (outcome.kind === "accepted") {
+        this.pool.recordAcceptedCreate(activeAttempt.nodeId, attemptingWarm);
         const servingBootId = outcome.reply.bootId ?? liveBootId;
         const servingAttempt = { ...activeAttempt, bootId: servingBootId };
         const createdLeaseId = outcome.reply.acquired.leaseId;

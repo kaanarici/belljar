@@ -63,8 +63,42 @@ describe("bounded IndexedDB session state export, import, and encrypted profile 
     evalScripts.length = 0;
     await handoff.importState(exported);
     expect(evalScripts.length).toBe(2);
+    expect(evalScripts[0]).toContain('location.origin !== "https://app.example.com"');
+    expect(evalScripts[1]).toContain('location.origin !== "https://app.example.com"');
     expect(evalScripts[1]).toContain("firebaseLocalStorageDb");
     expect(evalScripts[1]).toContain("createObjectStore");
+
+    // While paused for human handoff, direct importState is blocked; explicit resume(state) still works.
+    await handoff.pause("manual");
+    await expect(handoff.importState(exported)).rejects.toMatchObject({ reason: "controller_busy" });
+    await expect(handoff.resume(exported)).resolves.toEqual({ state: "resumed" });
+  });
+
+  test("preserves IndexedDB indexes and guards against lossy non-plain values", () => {
+    const withIndexes: PortableIndexedDbDatabase[] = [
+      {
+        name: "dexie-app",
+        version: 3,
+        stores: [
+          {
+            name: "users",
+            keyPath: "id",
+            autoIncrement: false,
+            indexes: [{ name: "by_email", keyPath: "email", unique: true, multiEntry: false }],
+            entries: [{ key: 1, value: { id: 1, email: "a@example.com" } }],
+          },
+        ],
+      },
+    ];
+    const restoreScript = buildRestoreIndexedDbScript(withIndexes, "https://app.example.com");
+    expect(restoreScript).toContain('location.origin !== "https://app.example.com"');
+    expect(restoreScript).toContain("createIndex");
+    expect(restoreScript).toContain("by_email");
+
+    const exportProbe = buildReadOnlyProbeExpression({ kind: "portable_indexeddb" });
+    expect(exportProbe).toContain("isPlainJson");
+    expect(exportProbe).toContain("isPlainKey");
+    expect(exportProbe).toContain("indexNames");
   });
 
   test("preserves IndexedDB through EncryptedProfileStore save/load and skips non-http origins", async () => {

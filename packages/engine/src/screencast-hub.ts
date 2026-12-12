@@ -231,7 +231,7 @@ export class ScreencastHub {
     return this.latest;
   }
 
-  broadcastFrame(frame: ScreencastFrame): void {
+  broadcastFrame(frame: ScreencastFrame, options: { force?: boolean } = {}): void {
     if (this.stopped) return;
     if (this.canBroadcast && !this.canBroadcast()) {
       this.closeAllViewers();
@@ -241,7 +241,7 @@ export class ScreencastHub {
     const payload = `event: frame\ndata: ${JSON.stringify(frame)}\n\n`;
     const now = Date.now();
     for (const viewer of [...this.viewers]) {
-      if (now - viewer.lastFrameAtMs < viewer.minFrameIntervalMs) continue;
+      if (!options.force && now - viewer.lastFrameAtMs < viewer.minFrameIntervalMs) continue;
       try {
         viewer.sink.write(payload);
         viewer.lastFrameAtMs = now;
@@ -365,7 +365,7 @@ export class ScreencastHub {
       if (this.canBroadcast && !this.canBroadcast()) return;
       void this.captureOnDemand().then((frame) => {
         if (frame && !this.stopped && this.viewers.size > 0) {
-          this.broadcastFrame(frame);
+          this.broadcastFrame(frame, { force: true });
         }
       });
     }, this.settleDelayMs);

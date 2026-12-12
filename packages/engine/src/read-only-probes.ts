@@ -270,7 +270,30 @@ export const READ_PORTABLE_INDEXEDDB_EXPR = `(async () => {
   const MAX_ENTRIES = 500;
   const MAX_BYTES = 1024 * 1024;
   let usedBytes = 0;
+  const isPlainKey = (val, depth = 0) => {
+    if (depth > 4) return false;
+    if (typeof val === "string") return true;
+    if (typeof val === "number") return Number.isFinite(val);
+    if (Array.isArray(val)) return val.every((item) => isPlainKey(item, depth + 1));
+    return false;
+  };
+  const isPlainJson = (val, depth = 0) => {
+    if (depth > 16) return false;
+    if (val === null) return true;
+    const t = typeof val;
+    if (t === "string" || t === "boolean") return true;
+    if (t === "number") return Number.isFinite(val);
+    if (t !== "object") return false;
+    if (Array.isArray(val)) return val.every((item) => isPlainJson(item, depth + 1));
+    const proto = Object.getPrototypeOf(val);
+    if (proto !== Object.prototype && proto !== null) return false;
+    for (const k of Object.keys(val)) {
+      if (!isPlainJson(val[k], depth + 1)) return false;
+    }
+    return true;
+  };
   const safeClone = (val) => {
+    if (!isPlainJson(val)) return { ok: false, bytes: 0, value: undefined };
     try {
       const s = JSON.stringify(val);
       if (s === undefined) return { ok: false, bytes: 0, value: undefined };
@@ -312,22 +335,36 @@ export const READ_PORTABLE_INDEXEDDB_EXPR = `(async () => {
             const entries = [];
             const keyPath = store.keyPath ?? null;
             const autoIncrement = Boolean(store.autoIncrement);
+            const indexes = Array.from(store.indexNames || []).map((idxName) => {
+              const idx = store.index(idxName);
+              return {
+                name: idx.name,
+                keyPath: idx.keyPath,
+                unique: Boolean(idx.unique),
+                multiEntry: Boolean(idx.multiEntry),
+              };
+            });
             const cursorReq = store.openCursor();
             cursorReq.onsuccess = () => {
               const cursor = cursorReq.result;
               if (!cursor || entries.length >= MAX_ENTRIES || usedBytes >= MAX_BYTES) {
-                resolve({ name: storeName, keyPath, autoIncrement, entries });
+                resolve({ name: storeName, keyPath, autoIncrement, ...(indexes.length > 0 ? { indexes } : {}), entries });
+                return;
+              }
+              if (!isPlainKey(cursor.primaryKey)) {
+                cursor.continue();
                 return;
               }
               const valRes = safeClone(cursor.value);
               const keyRes = safeClone(cursor.primaryKey);
-              if (valRes.ok && usedBytes + valRes.bytes + keyRes.bytes <= MAX_BYTES) {
+              if (valRes.ok && keyRes.ok && usedBytes + valRes.bytes + keyRes.bytes <= MAX_BYTES) {
                 usedBytes += valRes.bytes + keyRes.bytes;
-                entries.push(keyRes.ok ? { key: keyRes.value, value: valRes.value } : { value: valRes.value });
+                entries.push({ key: keyRes.value, value: valRes.value });
               }
               cursor.continue();
             };
-            cursorReq.onerror = () => resolve({ name: storeName, keyPath, autoIncrement, entries });
+            cursorReq.onerror = () =>
+              resolve({ name: storeName, keyPath, autoIncrement, ...(indexes.length > 0 ? { indexes } : {}), entries });
           } catch {
             resolve(null);
           }

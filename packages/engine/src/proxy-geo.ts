@@ -299,7 +299,7 @@ export async function probeUpstreamProxyGeo(
   } catch {
     return {};
   }
-  if (proxyUrl.protocol !== "http:" && proxyUrl.protocol !== "https:") return {};
+  if (proxyUrl.protocol !== "http:") return {};
   if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") return {};
 
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
@@ -315,10 +315,11 @@ export async function probeUpstreamProxyGeo(
   const existing = probeInFlight.get(key);
   if (existing) return existing;
 
-  const timeoutMs = Math.min(
-    MAX_TIMEOUT_MS,
-    Math.max(100, options.timeoutMs ?? proxy.probeTimeoutMs ?? DEFAULT_TIMEOUT_MS),
-  );
+  const rawTimeout = options.timeoutMs ?? proxy.probeTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs =
+    typeof rawTimeout === "number" && Number.isFinite(rawTimeout)
+      ? Math.min(MAX_TIMEOUT_MS, Math.max(100, rawTimeout))
+      : DEFAULT_TIMEOUT_MS;
   const rejectUnauthorized = options.rejectUnauthorized ?? true;
 
   const task = fetchViaHttpProxy(proxyUrl, targetUrl, timeoutMs, rejectUnauthorized)

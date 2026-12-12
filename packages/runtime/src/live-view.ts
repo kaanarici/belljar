@@ -209,7 +209,7 @@ document.getElementById("rl").addEventListener("click", () => send({ type: "navi
 img.addEventListener("click", (ev) => { img.focus(); send({ type: "click", ...at(ev) }); });
 img.addEventListener("wheel", (ev) => { if (mode !== "interactive") return; ev.preventDefault(); send({ type: "scroll", ...at(ev), deltaX: ev.deltaX, deltaY: ev.deltaY }); }, { passive: false });
 addEventListener("paste", (ev) => { if (mode !== "interactive") return; const t = ev.clipboardData?.getData("text/plain"); if (t && t.length <= 4096) { ev.preventDefault(); send({ type: "type", text: t }); } });
-addEventListener("message", (ev) => { if (mode !== "interactive" || !ev.data || ev.data.type !== "belljar:paste") return; const t = ev.data.text; if (typeof t === "string" && t.length > 0 && t.length <= 4096) send({ type: "type", text: t }); });
+addEventListener("message", (ev) => { if (mode !== "interactive" || ev.source !== parent || ev.source === window || ev.origin !== location.origin || !ev.data || ev.data.type !== "belljar:paste") return; const t = ev.data.text; if (typeof t === "string" && t.length > 0 && t.length <= 4096) send({ type: "type", text: t }); });
 addEventListener("keydown", (ev) => { if (mode !== "interactive" || ev.metaKey || ev.ctrlKey) return; ev.preventDefault(); send(ev.key.length === 1 ? { type: "type", text: ev.key } : { type: "key", key: ev.key }); });
 (async () => {
   const res = await fetch(base + "/stream", { headers: auth, cache: "no-store" });

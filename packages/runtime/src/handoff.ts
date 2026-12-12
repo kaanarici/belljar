@@ -205,9 +205,16 @@ async function withTimeoutFallback<T>(promise: Promise<T>, timeoutMs: number, fa
   }
 }
 
-export function buildRestoreIndexedDbScript(databases: readonly PortableIndexedDbDatabase[]): string {
+export function buildRestoreIndexedDbScript(
+  databases: readonly PortableIndexedDbDatabase[],
+  expectedOrigin?: string,
+): string {
   const payload = JSON.stringify(databases);
+  const originGuard = expectedOrigin
+    ? `if (location.origin !== ${JSON.stringify(expectedOrigin)}) return false;`
+    : "";
   return `(async () => {
+    ${originGuard}
     if (typeof indexedDB === "undefined") return false;
     const dbs = ${payload};
     for (const dbSpec of dbs) {
@@ -220,11 +227,27 @@ export function buildRestoreIndexedDbScript(databases: readonly PortableIndexedD
           req.onupgradeneeded = () => {
             const d = req.result;
             for (const s of stores) {
-              if (!s || typeof s.name !== "string" || d.objectStoreNames.contains(s.name)) continue;
-              const opts = {};
-              if (s.keyPath !== undefined && s.keyPath !== null) opts.keyPath = s.keyPath;
-              if (s.autoIncrement) opts.autoIncrement = true;
-              d.createObjectStore(s.name, opts);
+              if (!s || typeof s.name !== "string") continue;
+              let os;
+              if (!d.objectStoreNames.contains(s.name)) {
+                const opts = {};
+                if (s.keyPath !== undefined && s.keyPath !== null) opts.keyPath = s.keyPath;
+                if (s.autoIncrement) opts.autoIncrement = true;
+                os = d.createObjectStore(s.name, opts);
+              } else {
+                os = req.transaction ? req.transaction.objectStore(s.name) : null;
+              }
+              if (os && Array.isArray(s.indexes)) {
+                for (const idx of s.indexes) {
+                  if (!idx || typeof idx.name !== "string" || os.indexNames.contains(idx.name)) continue;
+                  try {
+                    os.createIndex(idx.name, idx.keyPath, {
+                      unique: Boolean(idx.unique),
+                      multiEntry: Boolean(idx.multiEntry),
+                    });
+                  } catch {}
+                }
+              }
             }
           };
           req.onsuccess = () => resolve(req.result);
@@ -374,6 +397,11 @@ export class HandoffController {
   }
 
   async importState(state: PortableSessionState): Promise<void> {
+    using _in = this.beginInput();
+    await this.applyState(state);
+  }
+
+  private async applyState(state: PortableSessionState): Promise<void> {
     if (this.bridge) {
       this.bridge.assertMutation("importState");
     } else if (this.control.role === "observer") {
@@ -405,9 +433,17 @@ export class HandoffController {
       });
     }
 
+    const expectedOrigin = state.origin;
+    if (!expectedOrigin || expectedOrigin === "null") {
+      await this.control.evaluateIsolated("false");
+      return;
+    }
+
     const lsJson = JSON.stringify(state.localStorage);
     const ssJson = JSON.stringify(state.sessionStorage);
+    const originJson = JSON.stringify(expectedOrigin);
     await this.control.evaluateIsolated(`(() => {
+      if (location.origin !== ${originJson}) return false;
       try {
         const ls = ${lsJson};
         for (const [k, v] of Object.entries(ls)) window.localStorage.setItem(k, String(v));
@@ -420,7 +456,7 @@ export class HandoffController {
     })()`);
 
     if (state.indexedDb && state.indexedDb.length > 0) {
-      await this.control.evaluateIsolated(buildRestoreIndexedDbScript(state.indexedDb));
+      await this.control.evaluateIsolated(buildRestoreIndexedDbScript(state.indexedDb, expectedOrigin));
     }
   }
 
@@ -454,7 +490,7 @@ export class HandoffController {
     }
     this.resuming = true;
     try {
-      if (updatedState) await this.importState(updatedState);
+      if (updatedState) await this.applyState(updatedState);
       this._events.push({ state: "resumed", atMs: Date.now() });
       this._state = "active";
       return { state: "resumed" };

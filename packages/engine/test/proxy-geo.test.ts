@@ -87,4 +87,30 @@ describe("probeUpstreamProxyGeo", () => {
       await new Promise<void>((resolve) => hangingProxy.close(() => resolve()));
     }
   });
+
+  test("refuses https:// proxy URLs without opening a plaintext connection or leaking Proxy-Authorization", async () => {
+    let sawConnection = false;
+    const listener = http.createServer((_req, res) => {
+      sawConnection = true;
+      res.end();
+    });
+    await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+    const { port } = listener.address() as AddressInfo;
+
+    try {
+      const hint = await probeUpstreamProxyGeo(
+        {
+          url: `https://user:supersecret@127.0.0.1:${port}`,
+          tier: "residential",
+          probeGeo: true,
+          probeTimeoutMs: Number.NaN,
+        },
+        { probeUrl: "http://geo.invalid/json" },
+      );
+      expect(hint).toEqual({});
+      expect(sawConnection).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
+  });
 });

@@ -656,6 +656,7 @@ export class RuntimeSession {
   }
 
   async restoreProfileData(data: ProfileBundleData, allowedOrigins?: readonly string[]): Promise<void> {
+    using _in = this.handoff().beginInput();
     if (this.bridge) {
       this.bridge.assertMutation("restoreProfile");
     }
@@ -702,7 +703,8 @@ export class RuntimeSession {
       const idbDbs = entry.indexedDb ?? [];
       if (lsKeys.length === 0 && ssKeys.length === 0 && idbDbs.length === 0) continue;
 
-      const idbSnippet = idbDbs.length > 0 ? `void (${buildRestoreIndexedDbScript(idbDbs)});` : "";
+      const idbSnippet =
+        idbDbs.length > 0 ? `void (${buildRestoreIndexedDbScript(idbDbs, entry.origin)});` : "";
       const script = `(() => {
         if (location.origin !== ${JSON.stringify(entry.origin)}) return;
         try {

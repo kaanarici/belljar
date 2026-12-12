@@ -493,10 +493,18 @@ export interface PortableIndexedDbEntry {
   value: unknown;
 }
 
+export interface PortableIndexedDbIndex {
+  name: string;
+  keyPath: string | string[];
+  unique?: boolean;
+  multiEntry?: boolean;
+}
+
 export interface PortableIndexedDbStore {
   name: string;
   keyPath?: string | string[] | null;
   autoIncrement?: boolean;
+  indexes?: PortableIndexedDbIndex[];
   entries: PortableIndexedDbEntry[];
 }
 

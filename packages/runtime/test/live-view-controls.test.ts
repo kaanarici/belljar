@@ -32,6 +32,7 @@ describe("live view controls, clipboard paste, and crisp settle", () => {
     expect(html).toContain('action: "forward"');
     expect(html).toContain('action: "reload"');
     expect(html).toContain("belljar:paste");
+    expect(html).toContain("ev.source !== parent || ev.source === window || ev.origin !== location.origin");
     expect(html).toContain('addEventListener("paste"');
   });
 
@@ -119,6 +120,7 @@ describe("live view controls, clipboard paste, and crisp settle", () => {
         end: () => {},
       },
       5_000,
+      { minFrameIntervalMs: 500 },
     );
 
     frameListener?.("Page.screencastFrame", { sessionId: 1, data: "blurry-1" });
@@ -127,6 +129,7 @@ describe("live view controls, clipboard paste, and crisp settle", () => {
 
     await new Promise((r) => setTimeout(r, 70));
     expect(screenshotCalls).toBe(1);
+    // Crisp settle frame bypasses per-viewer minFrameIntervalMs throttling so low-FPS viewers never stay stale.
     expect(chunks.some((c) => c.includes("crisp-1"))).toBe(true);
 
     viewer.remove();

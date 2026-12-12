@@ -146,6 +146,7 @@ export {
   type PageSnapshot,
   type PortableIndexedDbDatabase,
   type PortableIndexedDbEntry,
+  type PortableIndexedDbIndex,
   type PortableIndexedDbStore,
   type PortableSessionState,
   type ProfileBundleData,

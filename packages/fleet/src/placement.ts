@@ -19,6 +19,8 @@ interface TrackedNodeState {
   halfOpenProbeInFlight: boolean;
   inFlightCreates: number;
   inFlightWarmCreates: number;
+  acceptedSincePoll: number;
+  acceptedWarmSincePoll: number;
   recentCapacityRefusalUntilMs: number;
   pollTimer?: ReturnType<typeof setTimeout>;
 }
@@ -91,6 +93,8 @@ export class NodePlacementPool {
         halfOpenProbeInFlight: false,
         inFlightCreates: 0,
         inFlightWarmCreates: 0,
+        acceptedSincePoll: 0,
+        acceptedWarmSincePoll: 0,
         recentCapacityRefusalUntilMs: 0,
       });
     }
@@ -158,6 +162,8 @@ export class NodePlacementPool {
       const cap = (await res.json()) as CapacityV1;
       node.capacity = cap;
       node.observedAtMs = Date.now();
+      node.acceptedSincePoll = 0;
+      node.acceptedWarmSincePoll = 0;
       this.recordTransportSuccess(nodeId);
       return cap;
     } catch {
@@ -193,6 +199,17 @@ export class NodePlacementPool {
       node.inFlightCreates = Math.max(0, node.inFlightCreates - 1);
       if (warm) node.inFlightWarmCreates = Math.max(0, node.inFlightWarmCreates - 1);
     };
+  }
+
+  /**
+   * Records a locally accepted create until the next `/capacity` poll refreshes the node's counts,
+   * preventing fast sequential creates within one poll interval from piling onto the same node.
+   */
+  recordAcceptedCreate(nodeId: string, warm = false): void {
+    const node = this.nodes.get(nodeId);
+    if (!node) return;
+    node.acceptedSincePoll += 1;
+    if (warm) node.acceptedWarmSincePoll += 1;
   }
 
   /**
@@ -259,18 +276,19 @@ export class NodePlacementPool {
     const coldCandidates: PlacementCandidate[] = [];
 
     for (const { node, cap } of sampled) {
-      const inFlightWarm = Math.min(node.inFlightWarmCreates, cap.warmSlots);
-      const inFlightCold = Math.max(0, node.inFlightCreates - inFlightWarm);
-      const remainingSlots = cap.maxActiveSlots - cap.activeSlots - node.inFlightCreates;
+      const pendingTotal = node.inFlightCreates + node.acceptedSincePoll;
+      const pendingWarm = Math.min(node.inFlightWarmCreates + node.acceptedWarmSincePoll, cap.warmSlots);
+      const pendingCold = Math.max(0, pendingTotal - pendingWarm);
+      const remainingSlots = cap.maxActiveSlots - cap.activeSlots - pendingTotal;
       if (remainingSlots < 1) continue;
 
-      const effectiveWarmSlots = Math.max(0, cap.warmSlots - inFlightWarm);
+      const effectiveWarmSlots = Math.max(0, cap.warmSlots - pendingWarm);
       const effectiveFreeMem =
         cap.freeMemoryMiB -
-        inFlightWarm * cap.warmPromotionCost.memoryMiB -
-        inFlightCold * cap.coldCost.memoryMiB;
+        pendingWarm * cap.warmPromotionCost.memoryMiB -
+        pendingCold * cap.coldCost.memoryMiB;
       const effectiveFreeCores =
-        cap.freeCores - inFlightWarm * cap.warmPromotionCost.cores - inFlightCold * cap.coldCost.cores;
+        cap.freeCores - pendingWarm * cap.warmPromotionCost.cores - pendingCold * cap.coldCost.cores;
       const refusalPenalty = nowMs < node.recentCapacityRefusalUntilMs ? 0.25 : 0;
 
       const warmFits =

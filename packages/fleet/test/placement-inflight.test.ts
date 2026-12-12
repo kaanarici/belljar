@@ -65,6 +65,19 @@ describe("NodePlacementPool in-flight accounting and capacity refusal penalty", 
     releaseFirst();
     releaseSecond();
     expect(pool.selectCandidate(SPEC)).not.toBeNull();
+
+    // Sequential accepted creates also stay subtracted until the next capacity poll refreshes counts.
+    const seq1 = pool.selectCandidate(SPEC);
+    expect(seq1).not.toBeNull();
+    if (!seq1) return;
+    pool.recordAcceptedCreate(seq1.nodeId, seq1.warm);
+    const seq2 = pool.selectCandidate(SPEC);
+    expect(seq2?.nodeId).not.toBe(seq1.nodeId);
+    if (seq2) pool.recordAcceptedCreate(seq2.nodeId, seq2.warm);
+    expect(pool.selectCandidate(SPEC)).toBeNull();
+
+    await pool.pollAllNow();
+    expect(pool.selectCandidate(SPEC)).not.toBeNull();
     pool.stop();
   });
 
