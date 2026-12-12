@@ -99,7 +99,7 @@ export class DaemonLeaseManager {
   constructor(options: DaemonLeaseManagerOptions) {
     this.nodeId = options.nodeId;
     this.bootId = options.bootId;
-    this.ctx = new LeaseContext(options.backend, options.auth, options.journal);
+    this.ctx = new LeaseContext(options.backend, options.auth, options.journal, options.bootId);
     this.creator = new LeaseCreator(this.ctx, options.profileStore, options.defaultRenderProfile);
     this.access = new LeaseAccess(this.ctx, options.profileStore);
     this.reaper = new LeaseReaper(this.ctx, {

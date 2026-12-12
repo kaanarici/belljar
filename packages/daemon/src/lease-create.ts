@@ -138,7 +138,7 @@ export class LeaseCreator {
     const status = this.ctx.buildLeaseStatus(managed, { includeOwner: true, callerKeyId: actor.keyId });
     const result: CreateResult = {
       status: status.ready ? 201 : 202,
-      reply: { handle: managed.leaseId, acquired: managed.acquired, status },
+      reply: { handle: managed.leaseId, bootId: this.ctx.bootId, acquired: managed.acquired, status },
     };
     return result;
   }

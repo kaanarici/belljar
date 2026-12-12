@@ -214,6 +214,8 @@ export interface LeaseStatus {
 
 export interface CreateReply {
   handle: string;
+  /** Boot epoch of the daemon serving this lease (lets routers sign handles without stale poll cache). */
+  bootId?: string;
   acquired: PendingLease;
   status: LeaseStatus;
 }

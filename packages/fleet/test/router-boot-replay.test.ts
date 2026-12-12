@@ -55,7 +55,7 @@ function daemon() {
       deadlineMs,
     };
     const status = { leaseId: entry.leaseId, generation: 1, state: "pending", deadlineMs };
-    return json(201, { handle: "", acquired, status });
+    return json(201, { handle: "", bootId: `boot-${state.boot}`, acquired, status });
   };
   return { state, fetch: fetch as typeof globalThis.fetch };
 }
@@ -113,6 +113,26 @@ describe("FleetRouter create after an owner reboot", () => {
       expect(retry).toMatchObject({ ok: false, status: 410, code: "lease_lost" });
       expect((await store.get(ACTOR.principalId, ACTOR.credentialId, "k1"))?.state).toBe("lost");
       expect(node.state.creates).toBe(1);
+    } finally {
+      await router.close();
+    }
+  });
+
+  test("a double node reboot between capacity poll and create reply signs with the serving daemon boot id", async () => {
+    const { node, router } = await setup();
+    try {
+      // Router's cached capacity still has boot-1; node reboots twice (boot-2 -> boot-3) before poll.
+      node.state.boot = 2;
+      node.state.boot = 3;
+      const created = await router.place(ACTOR, "k-double-reboot", SPEC, { bearerToken: "tok" });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+      expect(created.reply.bootId).toBe("boot-3");
+      expect(router.owner(created.reply.handle)?.bootId).toBe("boot-3");
+
+      // Subsequent idempotent replay before capacity poll also keeps boot-3.
+      const replayed = await router.place(ACTOR, "k-double-reboot", SPEC, { bearerToken: "tok" });
+      expect(replayed.ok && router.owner(replayed.reply.handle)?.bootId).toBe("boot-3");
     } finally {
       await router.close();
     }

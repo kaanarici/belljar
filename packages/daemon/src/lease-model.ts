@@ -240,6 +240,7 @@ export class LeaseContext {
     readonly backend: DaemonHostBackend,
     readonly auth: DaemonAuthStore,
     readonly journal: DaemonJournal,
+    readonly bootId: string,
   ) {}
 
   /** Why new creates are refused right now, or null while the node is healthy and not draining. */

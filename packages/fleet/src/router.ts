@@ -400,7 +400,7 @@ export class FleetRouter {
     });
     if (outcome.kind === "accepted") {
       this.createsReplayed += 1;
-      const bootId = intent.acceptedMeta?.bootId ?? attempt.bootId;
+      const bootId = outcome.reply.bootId ?? intent.acceptedMeta?.bootId ?? attempt.bootId;
       const signedReply = this.signHandleForReply(attempt.nodeId, bootId, outcome.reply);
       return { ok: true, status: outcome.status, reply: signedReply };
     }
@@ -547,9 +547,8 @@ export class FleetRouter {
         });
 
       // A cached bootId newer than the attempt's is not proof of loss: the new boot may have served
-      // this attempt id. Its durable create journal decides (existing lease, lost, or refused).
+      // this attempt id. With a durable journalDbPath, the daemon journal decides (existing, lost, or refused).
       const liveBootId = this.pool.getNodeCapacity(activeAttempt.nodeId)?.bootId ?? activeAttempt.bootId;
-      const servingAttempt = { ...activeAttempt, bootId: liveBootId };
 
       const outcome = await this.nodes.sendCreate({
         origin,
@@ -561,9 +560,11 @@ export class FleetRouter {
       });
 
       if (outcome.kind === "accepted") {
+        const servingBootId = outcome.reply.bootId ?? liveBootId;
+        const servingAttempt = { ...activeAttempt, bootId: servingBootId };
         const createdLeaseId = outcome.reply.acquired.leaseId;
         const createdGeneration = outcome.reply.status?.generation ?? outcome.reply.acquired.generation;
-        const signedReply = this.signHandleForReply(activeAttempt.nodeId, liveBootId, outcome.reply);
+        const signedReply = this.signHandleForReply(activeAttempt.nodeId, servingBootId, outcome.reply);
         const accepted = await this.intentStore.markAccepted({
           ...key,
           incarnationId: intent.incarnationId,
