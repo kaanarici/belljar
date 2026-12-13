@@ -1,0 +1,108 @@
+# Module Map
+
+Compact owner index for all 11 workspace packages in Belljar. Every backticked path under `packages/`, `scripts/`, or `tests/` is verified on disk by `scripts/check-docs.ts`. For threat model and DAG rules, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Layer Overview
+
+- **L0**: `@belljar/contracts`
+- **L1**: `@belljar/engine`, `@belljar/fleet`
+- **L2**: `@belljar/bridge`, `@belljar/oracle`, `@belljar/runtime`, `@belljar/sandbox`
+- **L3**: `@belljar/daemon`, `@belljar/sdk`
+- **L4**: `@belljar/evals`
+- **L5**: `@belljar/cli`
+
+## Workspace Packages
+
+### `@belljar/contracts` (L0)
+
+- **Purpose**: Shared types, error hierarchy, lease state machine, scoped-token hashing, and HTTP security primitives (zero deps).
+- **Entrypoint**: `packages/contracts/src/index.ts`
+- **Single-owner modules**: `packages/contracts/src/state-machine.ts` (lease states & generation fencing), `packages/contracts/src/http-security.ts` (loopback check, private secret files, bounded JSON, bearer & HMAC principal helpers), `packages/contracts/src/scoped-token.ts` (SHA-256 token hashing), `packages/contracts/src/admission.ts` (host slot admission), `packages/contracts/src/http-v1.ts` (wire routes, limits, WS close codes), `packages/contracts/src/control-auth.ts`, `packages/contracts/src/errors.ts`, `packages/contracts/src/secrets.ts`, `packages/contracts/src/hooks.ts`.
+- **Zero-Chrome tests**: `packages/contracts/test/state-machine.test.ts`, `packages/contracts/test/http-security-unit.test.ts`, `packages/contracts/test/egress-policy-parity.test.ts`, `packages/contracts/test/errors.test.ts`.
+- **Chrome tests**: None.
+
+### `@belljar/engine` (L1 -> contracts)
+
+- **Purpose**: Local Chrome launcher, Quiet CDP client, warm pool, deny-by-default egress broker, secret tripwire, and shared screencast/input engines.
+- **Entrypoints**: `packages/engine/src/index.ts` (public), `packages/engine/src/internal.ts` (`@belljar/engine/internal`).
+- **Single-owner modules**: `packages/engine/src/pool.ts` (`LocalLeaseProvider` warm pool), `packages/engine/src/lease-custody.ts` (shared lease retirement & custody), `packages/engine/src/cdp.ts` & `packages/engine/src/control.ts` (`QuietCdpClient` & `QuietBrowserControl`), `packages/engine/src/chrome.ts` (binary discovery & extra-arg guard), `packages/engine/src/egress/broker.ts`, `packages/engine/src/egress/target-policy.ts`, `packages/engine/src/egress/secret-tripwire.ts` (DNS-pinned SSRF guard & secret scanner), `packages/engine/src/screencast-hub.ts` (`ScreencastHub` frame fan-out), `packages/engine/src/human-input.ts` & `packages/engine/src/keyboard.ts` (mouse/keyboard/nav dispatch), `packages/engine/src/persona.ts`, `packages/engine/src/dom-snapshot.ts`.
+- **Zero-Chrome tests**: `packages/engine/test/chrome-args.test.ts`, `packages/engine/test/egress.test.ts`, `packages/engine/test/lease-custody.test.ts`, `packages/engine/test/proxy-geo.test.ts`, `packages/engine/test/screencast-shared-unit.test.ts`.
+- **Chrome tests**: `packages/engine/test/pool.test.ts`, `packages/engine/test/secret-tripwire.test.ts`, `packages/engine/test/stealth-persona.test.ts`.
+
+### `@belljar/fleet` (L1 -> contracts)
+
+- **Purpose**: Multi-host `FleetRouter` reverse proxy, edge API-key auth, HMAC-signed route handles, best-of-K placement, and idempotent intent stores.
+- **Entrypoints**: `packages/fleet/src/index.ts`, bin `packages/fleet/src/main.ts`.
+- **Single-owner modules**: `packages/fleet/src/placement.ts` (`NodePlacementPool` health, capacity, and in-flight tracking), `packages/fleet/src/intents.ts` (SQLite single-writer intent store), `packages/fleet/src/postgres-intents.ts` (HA Postgres intent store), `packages/fleet/src/route-token.ts` (HMAC route handles & keyring), `packages/fleet/src/ingress-auth.ts` (edge auth & principal headers), `packages/fleet/src/router.ts`, `packages/fleet/src/router-server.ts`, `packages/fleet/src/proxy.ts`, `packages/fleet/src/reconciler.ts`.
+- **Zero-Chrome tests**: `packages/fleet/test/fleet-unit.test.ts`, `packages/fleet/test/placement-inflight.test.ts`, `packages/fleet/test/router-boot-replay.test.ts`, `packages/fleet/test/ws-keepalive.test.ts`.
+- **Chrome tests**: Cross-package in `tests/integration/fleet.test.ts` and `tests/integration/postgres-and-security.test.ts`.
+
+### `@belljar/bridge` (L2 -> contracts, engine)
+
+- **Purpose**: Policy-enforced raw CDP WebSocket gateway/server and loopback visible-handoff server.
+- **Entrypoint**: `packages/bridge/src/index.ts`
+- **Single-owner modules**: `packages/bridge/src/policy.ts` (`evaluateCdpPolicy` method/domain/download gating), `packages/bridge/src/cdp-gateway.ts` (per-socket CDP filter & revocation close), `packages/bridge/src/server.ts` (`CdpBridgeServer` loopback WS server), `packages/bridge/src/handoff-server.ts` & `packages/bridge/src/handoff-ui.html` (local-only human handoff UI).
+- **Zero-Chrome tests**: None (exercised via Chrome-backed bridge tests).
+- **Chrome tests**: `packages/bridge/test/bridge.test.ts`, `packages/bridge/test/handoff.test.ts`.
+
+### `@belljar/oracle` (L2 -> contracts, engine)
+
+- **Purpose**: 55-signal self-check oracle comparing Belljar Chrome against plain Chrome on the same binary.
+- **Entrypoint**: `packages/oracle/src/index.ts`
+- **Single-owner modules**: `packages/oracle/src/diff.ts` (55-signal diff & strict-failure evaluator), `packages/oracle/src/server.ts` & `packages/oracle/src/tls.ts` (local HTTPS probe server & certs), `packages/oracle/src/golden.ts` & `packages/oracle/src/suite.ts` (plain-Chrome golden vs candidate capture).
+- **Zero-Chrome tests**: `packages/oracle/test/diff.test.ts`, `packages/oracle/test/oracle-self-check.test.ts`, `packages/oracle/test/tls.test.ts`.
+- **Chrome tests**: Live suite via `bun run oracle -- --strict` (`packages/oracle/src/suite.ts`).
+
+### `@belljar/runtime` (L2 -> contracts, engine)
+
+- **Purpose**: Per-session execution engine for DOM snapshots, actions, sandboxed scripts, signed receipts, traces, live view, recording, and encrypted profiles.
+- **Entrypoint**: `packages/runtime/src/index.ts`
+- **Single-owner modules**: `packages/runtime/src/session.ts` (`RuntimeSession` lifecycle, op lane, tabs, secrets), `packages/runtime/src/executor.ts` & `packages/runtime/src/executor/ops.ts` (action execution, settle, humanize, idempotency), `packages/runtime/src/snapshot.ts` (tree scan, search, diff), `packages/runtime/src/live-view.ts` (tokens, SSE/frame/input handlers, viewer HTML), `packages/runtime/src/recorder.ts` (`HeadlessScreencastRecorder`), `packages/runtime/src/profiles.ts` (`EncryptedProfileStore` AES-256-GCM), `packages/runtime/src/handoff.ts` (cookies/storage/IndexedDB export & restore), `packages/runtime/src/network-capture.ts`, `packages/runtime/src/receipts.ts`, `packages/runtime/src/trace.ts`, `packages/runtime/src/trace-compiler.ts`, `packages/runtime/src/api-exporter.ts`, `packages/runtime/src/script.ts`.
+- **Zero-Chrome tests**: `packages/runtime/test/runtime-unit.test.ts`, `packages/runtime/test/screencast-coexistence-unit.test.ts`, `packages/runtime/test/session-concurrency-unit.test.ts`, `packages/runtime/test/trace-compiler-unit.test.ts`, `packages/runtime/test/indexeddb-state.test.ts`, `packages/runtime/test/live-view-controls.test.ts`, `packages/runtime/test/script-isolation.test.ts`, `packages/runtime/test/snapshot-search.test.ts`, `packages/runtime/test/trace-params.test.ts`.
+- **Chrome tests**: `packages/runtime/test/runtime.test.ts`, `packages/runtime/test/agent-primitives.test.ts`, `packages/runtime/test/proven-actions.test.ts`, `packages/runtime/test/secret-fill.test.ts`, `packages/runtime/test/humanize-physics.test.ts`, `packages/runtime/test/keyboard-fidelity.test.ts`, `packages/runtime/test/action-latency-budget.test.ts`, `packages/runtime/test/trace-and-watch.test.ts`, `packages/runtime/test/trace-compiler.test.ts`.
+
+### `@belljar/sandbox` (L2 -> contracts, engine)
+
+- **Purpose**: Firecracker microVM lease provider, warm snapshot pool, vsock guest protocol, kernel `netns_tap` egress, and orphan host reclaim.
+- **Entrypoints**: `packages/sandbox/src/index.ts` (public), `packages/sandbox/src/mock-vmm.ts` (`@belljar/sandbox/testing`).
+- **Single-owner modules**: `packages/sandbox/src/provider.ts` (`FirecrackerLeaseProvider`), `packages/sandbox/src/warm-pool.ts` & `packages/sandbox/src/prewarm.ts` (snapshot pool & page-cache prewarm), `packages/sandbox/src/microvm.ts`, `packages/sandbox/src/firecracker-client.ts`, `packages/sandbox/src/vsock-protocol.ts` (VMM API & guest init framing), `packages/sandbox/src/netns-egress.ts`, `packages/sandbox/src/netns-nft.ts`, `packages/sandbox/src/dns-policy-proxy.ts` (kernel egress), `packages/sandbox/src/host-lock.ts`, `packages/sandbox/src/host-reclaim.ts`, `packages/sandbox/src/vm-cgroup.ts`, `packages/sandbox/src/manifest.ts`.
+- **Zero-Chrome tests**: `packages/sandbox/test/admission.test.ts`, `packages/sandbox/test/firecracker-warmup.test.ts`, `packages/sandbox/test/host-lifecycle.test.ts`, `packages/sandbox/test/netns-egress.test.ts`, `packages/sandbox/test/prewarm.test.ts`, `packages/sandbox/test/teardown-custody.test.ts`.
+- **Chrome tests**: `packages/sandbox/test/sandbox-unit.test.ts` (runs mock-VMM cases plus a `LocalLeaseProvider` owner-race parity check).
+
+### `@belljar/daemon` (L3 -> bridge, contracts, engine, runtime, sandbox)
+
+- **Purpose**: Single-host HTTP/WS daemon managing leases, grants, file transfers, live view, metrics, and 4-state drain/shutdown lifecycle.
+- **Entrypoints**: `packages/daemon/src/index.ts`, bin `packages/daemon/src/main.ts`.
+- **Single-owner modules**: `packages/daemon/src/leases.ts` (`DaemonLeaseManager` node lifecycle & lease table), `packages/daemon/src/auth.ts` (`DaemonAuthStore` API keys, service tokens, scoped grants & pruning), `packages/daemon/src/journal.ts` (SQLite crash-recovery journal), `packages/daemon/src/http.ts` (HTTP/WS routes & admin drain), `packages/daemon/src/lease-create.ts`, `packages/daemon/src/lease-access.ts`, `packages/daemon/src/lease-files.ts`, `packages/daemon/src/lease-reaper.ts`, `packages/daemon/src/ops.ts`.
+- **Zero-Chrome tests**: `packages/daemon/test/grant-prune-unit.test.ts`, `packages/daemon/test/handoff-control.test.ts`, `packages/daemon/test/daemon-async-reap.test.ts`.
+- **Chrome tests**: `packages/daemon/test/daemon.test.ts`, `packages/daemon/test/remote-files-and-profiles.test.ts`.
+
+### `@belljar/sdk` (L3 -> bridge, contracts, engine, runtime)
+
+- **Purpose**: Public Bun/Node TypeScript SDK (`createBrowser`, `BrowserSession`), remote HTTP/WS provider, speculative branching, and refusal hooks.
+- **Entrypoint**: `packages/sdk/src/index.ts` (bundled by `scripts/build-sdk.ts`).
+- **Single-owner modules**: `packages/sdk/src/browser.ts` (`BelljarBrowser` local/remote factory), `packages/sdk/src/session.ts` & `packages/sdk/src/session-ops.ts` (`BrowserSession` facade, fork, live view, handoff), `packages/sdk/src/remote-provider.ts` (`RemoteLeaseProvider` & `RemoteBrowserControl`), `packages/sdk/src/branch.ts` (branch/race helpers), `packages/sdk/src/hooks.ts` (refusal & baton hooks).
+- **Zero-Chrome tests**: `packages/sdk/test/human-control.test.ts`, `packages/sdk/test/remote-evidence-unit.test.ts`.
+- **Chrome tests**: `packages/sdk/test/sdk.test.ts`, `packages/sdk/test/dx-surface.test.ts`, `packages/sdk/test/remote.test.ts`, `packages/sdk/test/branch-and-race.test.ts`, `packages/sdk/test/hooks-and-baton.test.ts`, `packages/sdk/test/secrets-watch-trace.test.ts`, `packages/sdk/test/stealth-sdk.test.ts`.
+
+### `@belljar/evals` (L4 -> contracts, engine, oracle, sandbox, sdk)
+
+- **Purpose**: 16-scenario Tier-1 torture suite, latency benchmarks, and live-web diagnostic matrix.
+- **Entrypoint**: `packages/evals/src/index.ts`
+- **Single-owner modules**: `packages/evals/src/torture.ts` & `packages/evals/src/torture/scenarios/index.ts` (Tier-1 scenario registry), `packages/evals/src/bench.ts` (cold/warm benchmark & post-runtime oracle check), `packages/evals/src/live-web.ts` (live-web diagnostic matrix), `packages/evals/src/fixtures.ts` (local deterministic fixture server).
+- **Zero-Chrome tests**: `packages/evals/test/bench-honesty.test.ts`.
+- **Chrome tests**: Suites via `bun run eval`, `bun run bench`, and `bun run bench:live`.
+
+### `@belljar/cli` (L5 -> contracts, daemon, engine, evals, fleet, oracle, sdk)
+
+- **Purpose**: User-facing `belljar` CLI (`browse`, `mcp`, `doctor`, `oracle`, `eval`, `bench`, `view`, `skill`, `daemon`, `router`).
+- **Entrypoints**: `packages/cli/src/index.ts`, bin `packages/cli/src/cli.ts`.
+- **Single-owner modules**: `packages/cli/src/allow.ts` (origin allow-list parsing & loopback classification), `packages/cli/src/browse.ts` & `packages/cli/src/browse-state.ts` (stateful `browse` client & private daemon locator), `packages/cli/src/mcp.ts` (stdio JSON-RPC MCP server & session registry), `packages/cli/src/mcp-tools.ts` (MCP tool definitions & dispatch), `packages/cli/src/mcp-yield.ts` (`browser_yield` handoff flow & cleanup), `packages/cli/src/args.ts`, `packages/cli/src/stealth-flags.ts`, `packages/cli/src/view.ts`.
+- **Zero-Chrome tests**: `packages/cli/test/allow-unit.test.ts`, `packages/cli/test/mcp-unit.test.ts`.
+- **Chrome tests**: `packages/cli/test/cli.test.ts`, `packages/cli/test/commands.test.ts`, `packages/cli/test/mcp.test.ts`.
+
+## Cross-Package Integration & Guardrails
+
+- **Zero-Chrome integration**: `tests/integration/sandbox.test.ts` (mock VMM).
+- **Chrome integration**: `tests/integration/fleet.test.ts`, `tests/integration/idempotency.test.ts`, `tests/integration/live-preview-and-tabs.test.ts`, `tests/integration/playwright-cdp-compat.test.ts`, `tests/integration/postgres-and-security.test.ts`, `tests/integration/script-and-diff.test.ts`.
+- **Repo verification scripts**: `scripts/check-boundaries.ts` (layer DAG, cycles, quiet CDP, suppression bans), `scripts/check-docs.ts` (DAG parity, em-dash ban, links, and module map verification), `scripts/build-sdk.ts` (SDK bundle), `scripts/ci-boat.ts` (remote CI offload).

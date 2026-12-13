@@ -214,8 +214,71 @@ function extractMarkdownLinks(content: string): MarkdownLink[] {
   return links;
 }
 
+const moduleMapRel = "docs/MODULE_MAP.md";
+const moduleMapPath = join(root, moduleMapRel);
+let checkedModuleMapPaths = 0;
+
+if (!existsSync(moduleMapPath)) {
+  errors.push(
+    `${moduleMapRel}: missing module map; create it covering all ${pkgs.length} workspace packages`,
+  );
+} else {
+  const moduleMapContent = readFileSync(moduleMapPath, "utf8");
+  for (const pkg of pkgs) {
+    const pkgSpec = `@belljar/${pkg.dir}`;
+    if (!moduleMapContent.includes(pkgSpec)) {
+      errors.push(`${moduleMapRel}: missing coverage for workspace package "${pkgSpec}"`);
+    }
+  }
+
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  const mapLines = moduleMapContent.split(/\r?\n/);
+  const backtickPathRe = /`((?:packages|scripts|tests)\/[^`]+)`/g;
+  for (let idx = 0; idx < mapLines.length; idx++) {
+    const rawLine = mapLines[idx] ?? "";
+    const trimmed = rawLine.trimStart();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1] ?? "";
+      const ch = marker[0] ?? "";
+      if (fenceChar === null) {
+        fenceChar = ch;
+        fenceLen = marker.length;
+      } else if (
+        fenceChar === ch &&
+        marker.length >= fenceLen &&
+        trimmed.slice(marker.length).trim() === ""
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (fenceChar !== null) continue;
+
+    for (const match of rawLine.matchAll(backtickPathRe)) {
+      const relPath = (match[1] ?? "").trim();
+      if (!relPath) continue;
+      checkedModuleMapPaths += 1;
+      if (!existsSync(join(root, relPath))) {
+        errors.push(
+          `${moduleMapRel}:${idx + 1}: stale path "${relPath}" does not exist on disk; update ${moduleMapRel} to match the current tree`,
+        );
+      }
+    }
+  }
+
+  if (checkedModuleMapPaths === 0) {
+    errors.push(`${moduleMapRel}: no repo-relative paths verified under packages/, scripts/, or tests/`);
+  }
+}
+
 const EM_DASH = "\u2014";
-for (const rel of listTrackedFiles("*.md", "*.html")) {
+const emDashFiles = Array.from(
+  new Set([...listTrackedFiles("*.md", "*.html"), ...(existsSync(moduleMapPath) ? [moduleMapRel] : [])]),
+).sort();
+for (const rel of emDashFiles) {
   const lines = readFileSync(join(root, rel), "utf8").split(/\r?\n/);
   lines.forEach((line, idx) => {
     if (line.includes(EM_DASH))
@@ -223,7 +286,9 @@ for (const rel of listTrackedFiles("*.md", "*.html")) {
   });
 }
 
-const trackedMdFiles = listTrackedFiles("*.md");
+const trackedMdFiles = Array.from(
+  new Set([...listTrackedFiles("*.md"), ...(existsSync(moduleMapPath) ? [moduleMapRel] : [])]),
+).sort();
 const anchorCache = new Map<string, Set<string>>();
 
 function getAnchorsForFile(absPath: string): Set<string> {
@@ -291,6 +356,7 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `check-docs: PASS (${pkgs.length} packages verified across ${dagFiles.length} DAG docs, ` +
+  `check-docs: PASS (${pkgs.length} packages verified across ${dagFiles.length} DAG docs & ${moduleMapRel}, ` +
+    `${checkedModuleMapPaths} module-map paths verified, ` +
     `${checkedLinks} relative links & anchors verified across ${trackedMdFiles.length} markdown files)`,
 );

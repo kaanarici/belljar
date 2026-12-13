@@ -2,6 +2,18 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import {
+  checkCliStartupImports,
+  checkEmptyCatchRatchet,
+  checkFileSizeRatchet,
+  checkFunctionRatchet,
+  countLines,
+  type EmptyCatchRatchet,
+  type FileSizeRatchet,
+  type FunctionRatchet,
+  findPrimitiveOwnerViolations,
+  type Violation,
+} from "./ast-checks.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const PACKAGES_DIR = join(REPO_ROOT, "packages");
@@ -24,15 +36,11 @@ const RUNTIME_ENABLE_ALLOWLIST = new Set([
   "packages/bridge/src/cdp-gateway.ts",
   "packages/evals/src/torture/scenarios/11-cdp-bridge.ts",
 ]);
-const START_SCREENCAST_ALLOWLIST = new Set([
-  "packages/engine/src/screencast-hub.ts",
-  "packages/engine/src/control.ts",
-]);
-const CLI_LAZY_PACKAGES = new Set(["daemon", "fleet", "evals", "oracle"]);
-const FILE_SIZE_RATCHET_PATH = join(REPO_ROOT, "scripts", "file-size-ratchet.json");
-const FILE_SIZE_RATCHET: { maxNewFileLines: number; overrides: Record<string, number> } = JSON.parse(
-  readFileSync(FILE_SIZE_RATCHET_PATH, "utf8"),
-);
+const CLI_ENTRY = "packages/cli/src/cli.ts";
+const readJson = <T>(rel: string): T => JSON.parse(readFileSync(join(REPO_ROOT, rel), "utf8")) as T;
+const FILE_SIZE_RATCHET = readJson<FileSizeRatchet>("scripts/file-size-ratchet.json");
+const FUNCTION_RATCHET = readJson<FunctionRatchet>("scripts/function-ratchet.json");
+const EMPTY_CATCH_RATCHET = readJson<EmptyCatchRatchet>("scripts/empty-catch-ratchet.json");
 
 const TEST_FILE_RE = /\.(test|spec)\.(ts|tsx|mts|cts|js|mjs|cjs)$/;
 const SPECIFIER_RE =
@@ -45,20 +53,11 @@ const ANY_BAN_RE = /\bas\s+any\b|:\s*any\b/g;
 const PROCESS_EXIT_RE = /\bprocess\.exit\s*\(/g;
 const EXPORT_STAR_RE = /\bexport\s+\*/g;
 const RUNTIME_ENABLE_RE = /["'`]Runtime\.enable["'`]/g;
-const START_SCREENCAST_RE = /["'`]Page\.startScreencast["'`]/g;
-const STATIC_IMPORT_VALUE_RE = /^import\s+(?!type\b)[\s\S]*?\bfrom\s+["']@belljar\/([^/"']+)["']/gm;
 const BARREL_TEST_SYMBOL_RE = /\b(createMock[A-Za-z0-9_]*|Mock[A-Za-z0-9_]*|runWarmPoolBenchmark)\b/g;
 const FORBIDDEN_HYGIENE_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
   { label: "hardcoded local macOS user path", re: /\/Users\/[A-Za-z0-9._-]+\//g },
   { label: "hardcoded local Linux user path", re: /\/home\/[A-Za-z0-9._-]+\//g },
 ];
-
-interface Violation {
-  file: string;
-  line: number;
-  detail: string;
-  repair: string;
-}
 
 interface SourceMasks {
   codeWithoutComments: string;
@@ -476,9 +475,9 @@ const suppressionViolations: Violation[] = [];
 const barrelViolations: Violation[] = [];
 const quietCdpViolations: Violation[] = [];
 const hygieneViolations: Violation[] = [];
-const fileSizeViolations: Violation[] = [];
-const screencastOwnerViolations: Violation[] = [];
-const cliStartupViolations: Violation[] = [];
+const primitiveOwnerViolations: Violation[] = [];
+const srcTexts = new Map<string, string>();
+const srcLineCounts = new Map<string, number>();
 const srcFileGraph = new Map<string, string[]>();
 
 function resolveRelativeTarget(fromFile: string, specifier: string): string | null {
@@ -674,58 +673,25 @@ for (const file of packageFiles) {
       }
     }
 
-    // Check H: File-size ratchet (new src/*.ts <= 500L; existing grandfathered files may not grow)
+    // Checks H/K/L inputs: production src/*.ts text for the AST and exact ratchets
     if (file.endsWith(".ts") && !TEST_FILE_RE.test(relPath)) {
-      const lineCount =
-        rawText.length === 0 ? 0 : rawText.split("\n").length - (rawText.endsWith("\n") ? 1 : 0);
-      const maxAllowed = FILE_SIZE_RATCHET.overrides[relPath] ?? FILE_SIZE_RATCHET.maxNewFileLines;
-      if (lineCount > maxAllowed) {
-        fileSizeViolations.push({
-          file: relPath,
-          line: maxAllowed + 1,
-          detail: `File has ${lineCount} lines (ratchet ceiling: ${maxAllowed})`,
-          repair:
-            "Split cohesive responsibilities into smaller modules (<= 500 lines) instead of growing oversized files.",
-        });
-      }
+      srcTexts.set(relPath, rawText);
+      srcLineCounts.set(relPath, countLines(rawText));
     }
 
-    // Check I: Single-owner Page.startScreencast
-    if (!START_SCREENCAST_ALLOWLIST.has(relPath)) {
-      START_SCREENCAST_RE.lastIndex = 0;
-      for (;;) {
-        const match = START_SCREENCAST_RE.exec(masks.codeWithoutComments);
-        if (!match) break;
-        const line = lineNumberAt(rawText, match.index);
-        screencastOwnerViolations.push({
-          file: relPath,
-          line,
-          detail: 'Forbidden "Page.startScreencast" call outside ScreencastHub owner',
-          repair:
-            "Subscribe to the session's shared ScreencastHub instead of starting an independent screencast.",
-        });
-      }
-    }
-
-    // Check J: CLI startup import isolation (no static value imports of daemon/fleet/evals/oracle)
-    if (relPath === "packages/cli/src/cli.ts") {
-      STATIC_IMPORT_VALUE_RE.lastIndex = 0;
-      for (;;) {
-        const match = STATIC_IMPORT_VALUE_RE.exec(masks.codeWithoutComments);
-        if (!match) break;
-        const depPkg = match[1] ?? "";
-        if (CLI_LAZY_PACKAGES.has(depPkg)) {
-          cliStartupViolations.push({
-            file: relPath,
-            line: lineNumberAt(rawText, match.index),
-            detail: `Forbidden static startup import of "@belljar/${depPkg}" in CLI entrypoint`,
-            repair: `Load "@belljar/${depPkg}" lazily via dynamic await import("@belljar/${depPkg}") inside its subcommand handler.`,
-          });
-        }
-      }
-    }
+    // Check I: Single-owner CDP primitives (screencast, human input) via AST call arguments
+    primitiveOwnerViolations.push(...findPrimitiveOwnerViolations(relPath, rawText));
   }
 }
+
+// Check H: exact file-size ratchet; Check K: exact function-body ratchet; Check L: silent-catch ratchet
+const fileSizeViolations = checkFileSizeRatchet(srcLineCounts, FILE_SIZE_RATCHET);
+const functionSizeViolations = checkFunctionRatchet(srcTexts, FUNCTION_RATCHET);
+const silentCatchViolations = checkEmptyCatchRatchet(srcTexts, EMPTY_CATCH_RATCHET);
+
+// Check J: transitive CLI startup import isolation (static value imports reachable from cli.ts)
+const cliSrcTexts = new Map([...srcTexts].filter(([rel]) => rel.startsWith("packages/cli/src/")));
+const cliStartupViolations = checkCliStartupImports(CLI_ENTRY, cliSrcTexts);
 
 // Check A (root tests/): Ban packages/*/src/ deep imports from tests/
 for (const file of rootTestFiles) {
@@ -846,7 +812,9 @@ const totalViolations =
   quietCdpViolations.length +
   hygieneViolations.length +
   fileSizeViolations.length +
-  screencastOwnerViolations.length +
+  functionSizeViolations.length +
+  silentCatchViolations.length +
+  primitiveOwnerViolations.length +
   cliStartupViolations.length;
 
 if (totalViolations > 0) {
@@ -878,9 +846,11 @@ if (totalViolations > 0) {
   reportSection("Curated Package Barrels (No export *)", barrelViolations);
   reportSection("Quiet CDP (Runtime.enable Allowlist)", quietCdpViolations);
   reportSection("Tracked Hygiene (No Local User Paths)", hygieneViolations);
-  reportSection("File-Size Ratchet (500-Line Ceiling)", fileSizeViolations);
-  reportSection("Single-Owner Screencast (Page.startScreencast)", screencastOwnerViolations);
-  reportSection("CLI Startup Import Isolation", cliStartupViolations);
+  reportSection("Exact File-Size Ratchet (scripts/file-size-ratchet.json)", fileSizeViolations);
+  reportSection("Exact Function-Size Ratchet (scripts/function-ratchet.json)", functionSizeViolations);
+  reportSection("Silent Catch Ratchet (scripts/empty-catch-ratchet.json)", silentCatchViolations);
+  reportSection("Single-Owner CDP Primitives (Screencast / Human Input)", primitiveOwnerViolations);
+  reportSection("Transitive CLI Startup Import Isolation", cliStartupViolations);
   process.exit(1);
 }
 
@@ -892,6 +862,7 @@ console.log(
     `${fileCycleViolations.length} file cycles, ${misplacedTestViolations.length} misplaced tests, ` +
     `${suppressionViolations.length} type/lint suppression violations, ${barrelViolations.length} barrel violations, ` +
     `${quietCdpViolations.length} quiet-CDP violations, ${hygieneViolations.length} tracked-hygiene violations, ` +
-    `${fileSizeViolations.length} file-size violations, ${screencastOwnerViolations.length} screencast-owner violations, ` +
+    `${fileSizeViolations.length} file-size violations, ${functionSizeViolations.length} function-size violations, ` +
+    `${silentCatchViolations.length} silent-catch violations, ${primitiveOwnerViolations.length} primitive-owner violations, ` +
     `${cliStartupViolations.length} cli-startup violations)`,
 );

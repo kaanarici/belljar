@@ -1,13 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
 import type { CdpGateway } from "@belljar/bridge";
-import { type BrowserControl, type ControlIssueReply, WS_CLOSE_CODES } from "@belljar/contracts";
+import {
+  type BrowserControl,
+  type CapturedApiExchange,
+  type ControlIssueReply,
+  createEmptyResourceByteMap,
+  type FlightTrace,
+  type NetworkReceipt,
+  WIRE_LIMITS,
+  WS_CLOSE_CODES,
+} from "@belljar/contracts";
 import { RuntimeSession } from "@belljar/runtime";
 import { DaemonAuthStore } from "../src/auth.ts";
 import { DaemonJournal } from "../src/journal.ts";
 import { LeaseAccess } from "../src/lease-access.ts";
 import { type DaemonHostBackend, LeaseContext, type ManagedLease } from "../src/lease-model.ts";
-import { LeaseOpLane } from "../src/ops.ts";
+import { buildBoundedStateView, LeaseOpLane } from "../src/ops.ts";
 
 function createTestLeaseHarness() {
   const removedLiveViewerGrants: string[] = [];
@@ -299,5 +308,192 @@ describe("daemon per-grant map pruning", () => {
     } finally {
       h.cleanup();
     }
+  });
+});
+
+function createLargeEvidenceRuntime() {
+  const bytesByResourceType = createEmptyResourceByteMap();
+  bytesByResourceType.fetch = 3 * 1024 * 1024;
+
+  const makeReceipt = (requestId: string, startedAtMs: number, padBytes: number): NetworkReceipt => ({
+    requestId,
+    leaseId: "lease-bounded",
+    generation: 1,
+    method: "GET",
+    url: `https://shop.test/items/${requestId}`,
+    origin: "https://shop.test",
+    host: "shop.test",
+    resourceType: "fetch",
+    status: 200,
+    allowed: true,
+    bytesSent: 128,
+    bytesReceived: padBytes,
+    startedAtMs,
+    durationMs: 12,
+    requestHeaders: {},
+    responseHeaders: padBytes > 0 ? { "x-pad": "r".repeat(padBytes) } : {},
+  });
+
+  const makeExchange = (requestId: string, capturedAtMs: number, padBytes: number): CapturedApiExchange => ({
+    requestId,
+    method: "GET",
+    url: `https://shop.test/api/${requestId}`,
+    origin: "https://shop.test",
+    pathname: `/api/${requestId}`,
+    queryParams: {},
+    status: 200,
+    contentType: "application/json",
+    requestHeaders: {},
+    responseHeaders: {},
+    responseBody: padBytes > 0 ? { pad: "a".repeat(padBytes) } : { ok: true, id: requestId },
+    responseBytes: Math.max(32, padBytes),
+    durationMs: 15,
+    authRequired: false,
+    capturedAtMs,
+  });
+
+  const receipts: NetworkReceipt[] = [];
+  const exchanges: CapturedApiExchange[] = [];
+  for (let i = 0; i < 120; i++) {
+    receipts.push(makeReceipt(`req-old-${i}`, 1_000 + i * 10, 8 * 1024));
+    exchanges.push(makeExchange(`api-old-${i}`, 1_000 + i * 10, 8 * 1024));
+  }
+  // Oversized 1 MiB items even with higher timestamps must be skipped so smaller newest items still fit.
+  receipts.push(makeReceipt("req-oversized", 200_000, 1024 * 1024));
+  exchanges.push(makeExchange("api-oversized", 200_000, 1024 * 1024));
+  // Compact newest items that must be retained.
+  receipts.push(makeReceipt("req-newest", 100_000, 0));
+  exchanges.push(makeExchange("api-newest", 100_001, 0));
+
+  const trace: FlightTrace = {
+    leaseId: "lease-bounded",
+    generation: 1,
+    principalId: "principal-1",
+    startedAtMs: 1_000,
+    actions: [],
+    network: receipts,
+    bytesByResourceType,
+    terminalOutcome: "ok",
+  };
+
+  let gotoCalls = 0;
+  const runtime = {
+    latestSnapshotId: 7,
+    humanInteractionSeq: 0,
+    isNetworkDomainEnabled: true,
+    control: {
+      getLastMainDocumentStatus: () => 200,
+      networkReceipts: () => receipts,
+      bytesByResourceType: () => bytesByResourceType,
+      flightTrace: () => trace,
+    },
+    apiExchanges: () => exchanges,
+    handoff: () => ({
+      state: "active" as const,
+      events: () => [],
+    }),
+    goto: async (url: string) => {
+      gotoCalls += 1;
+      return {
+        url,
+        status: 200,
+        receipt: {
+          actionId: `act-goto-${gotoCalls}`,
+          leaseId: "lease-bounded",
+          generation: 1,
+          op: "goto" as const,
+          url,
+          startedAtMs: 100_005,
+          endedAtMs: 100_020,
+          durationMs: 15,
+          outcome: "ok" as const,
+          effect: "confirmed" as const,
+        },
+      };
+    },
+  } as unknown as RuntimeSession;
+
+  const rawBytes = Buffer.byteLength(
+    JSON.stringify({ networkReceipts: receipts, apiExchanges: exchanges }),
+    "utf8",
+  );
+  return { runtime, receipts, exchanges, rawBytes, getGotoCalls: () => gotoCalls };
+}
+
+describe("daemon bounded ControlStateView and LeaseOpLane inline evidence", () => {
+  test("buildBoundedStateView caps JSON size, marks truncated, skips oversized items, and retains newest evidence", () => {
+    const { runtime, receipts, exchanges, rawBytes } = createLargeEvidenceRuntime();
+    // Raw accumulated receipts + exchanges exceed 3 MiB.
+    expect(rawBytes).toBeGreaterThan(3 * 1024 * 1024);
+
+    const budget = 32 * 1024;
+    const view = buildBoundedStateView(runtime, budget);
+    const encodedBytes = Buffer.byteLength(JSON.stringify(view), "utf8");
+
+    expect(encodedBytes).toBeLessThanOrEqual(budget);
+    expect(view.truncated).toBe(true);
+    expect(view.lastMainDocumentStatus).toBe(200);
+
+    // Oversized 1 MiB entries are skipped rather than blowing the budget or halting retention.
+    expect(view.networkReceipts.some((r) => r.requestId === "req-oversized")).toBe(false);
+    expect(view.flightTrace.network.some((r) => r.requestId === "req-oversized")).toBe(false);
+    expect(view.apiExchanges?.some((e) => e.requestId === "api-oversized")).toBe(false);
+
+    // Newest fitting receipt and newest fitting API exchange are retained.
+    expect(view.networkReceipts.some((r) => r.requestId === "req-newest")).toBe(true);
+    expect(view.flightTrace.network.some((r) => r.requestId === "req-newest")).toBe(true);
+    expect(view.apiExchanges?.some((e) => e.requestId === "api-newest")).toBe(true);
+
+    // Older evidence was trimmed to fit the 32 KiB cap.
+    expect(view.networkReceipts.length).toBeLessThan(receipts.length);
+    expect(view.apiExchanges?.length ?? 0).toBeLessThan(exchanges.length);
+  });
+
+  test("LeaseOpLane goto succeeds cleanly with large accumulated evidence and attaches bounded stateView in 1 op", async () => {
+    // 1. Tight maxOutputBytes (64 KiB) with > 3 MiB accumulated evidence never throws 413 payload_too_large.
+    const tightCap = 64 * 1024;
+    const tightFixture = createLargeEvidenceRuntime();
+    const tightLane = new LeaseOpLane({ maxOutputBytes: tightCap });
+    const tightReply = await tightLane.dispatch({
+      runtime: tightFixture.runtime,
+      generation: 1,
+      grantId: "grant-1",
+      capability: "full",
+      request: { op: "goto", args: { url: "https://shop.test/checkout" } },
+      assertAuthorized: () => {},
+    });
+
+    expect(tightFixture.getGotoCalls()).toBe(1);
+    expect(tightReply.stateView).toBeDefined();
+    expect(tightReply.stateView?.truncated).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(tightReply), "utf8")).toBeLessThanOrEqual(tightCap);
+    expect(tightReply.stateView?.networkReceipts.some((r) => r.requestId === "req-newest")).toBe(true);
+    expect(tightReply.stateView?.networkReceipts.some((r) => r.requestId === "req-oversized")).toBe(false);
+    expect(tightReply.stateView?.apiExchanges?.some((e) => e.requestId === "api-newest")).toBe(true);
+    expect(tightReply.stateView?.apiExchanges?.some((e) => e.requestId === "api-oversized")).toBe(false);
+
+    // 2. Default LeaseOpLane also bounds inline stateView to <= 2 MiB in a single op.
+    const defaultFixture = createLargeEvidenceRuntime();
+    const defaultLane = new LeaseOpLane();
+    const defaultReply = await defaultLane.dispatch({
+      runtime: defaultFixture.runtime,
+      generation: 1,
+      grantId: "grant-1",
+      capability: "full",
+      request: { op: "goto", args: { url: "https://shop.test/orders" } },
+      assertAuthorized: () => {},
+    });
+
+    expect(defaultFixture.getGotoCalls()).toBe(1);
+    expect(defaultReply.stateView).toBeDefined();
+    expect(defaultReply.stateView?.truncated).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(defaultReply.stateView), "utf8")).toBeLessThanOrEqual(
+      2 * 1024 * 1024,
+    );
+    expect(Buffer.byteLength(JSON.stringify(defaultReply), "utf8")).toBeLessThanOrEqual(
+      WIRE_LIMITS.MAX_JSON_OUTPUT_BYTES,
+    );
+    expect(defaultReply.stateView?.networkReceipts.some((r) => r.requestId === "req-newest")).toBe(true);
+    expect(defaultReply.stateView?.apiExchanges?.some((e) => e.requestId === "api-newest")).toBe(true);
   });
 });
