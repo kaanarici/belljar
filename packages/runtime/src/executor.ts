@@ -1,9 +1,4 @@
-export {
-  executeAction,
-  executeBatch,
-  executeBatchCore,
-  isTransportBreakError,
-} from "./executor/batch.ts";
+export { executeAction, executeBatch, executeBatchCore } from "./executor/batch.ts";
 export {
   createPointerState,
   type KeystrokeTiming,
@@ -23,6 +18,7 @@ export {
   IdempotencyLedger,
   type IdempotencyLedgerEntry,
 } from "./executor/idempotency.ts";
+export { isTransportBreakError } from "./executor/step.ts";
 export {
   ActionRefusalError,
   type ExecutorContext,

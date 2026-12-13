@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: Apache-2.0
+import {
+  type ActionEvidence,
+  type ActOptions,
+  type BrowserControl,
+  type CapturedApiExchange,
+  expectationPathRegExp,
+  type NetworkReceipt,
+} from "@belljar/contracts";
+
+type Expectation = NonNullable<ActOptions["expect"]>;
+type RequestExpectation = NonNullable<Expectation["request"]>;
+type ObservedStatus = NonNullable<ActionEvidence["requestMatched"]>;
+
+export interface ObservedRequest {
+  method: string;
+  url: string;
+  origin: string;
+  resourceType: string;
+  status?: number;
+}
+
+export type ExpectationVerdict =
+  | { kind: "matched"; requestMatched?: ObservedStatus }
+  | { kind: "server_rejected"; serverRejected: ObservedStatus }
+  | { kind: "unmet"; closest?: ObservedRequest };
+
+const THIRD_PARTY_TELEMETRY_PATH_RE =
+  /(?:^|[/._-])(?:analytics|telemetry|beacon|collect|pixel|track(?:ing)?|metrics|log|events?|gtag)(?:[/._?-]|$)/i;
+
+function pathOf(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return url;
+  }
+}
+
+function isApiRequest(r: ObservedRequest): boolean {
+  return r.resourceType === "xhr" || r.resourceType === "fetch";
+}
+
+function toObservedStatus(r: ObservedRequest & { status: number }): ObservedStatus {
+  return { method: r.method, url: r.url, status: r.status };
+}
+
+/** Merge CDP/broker receipts with captured API exchanges started after the action mark. */
+export function collectObservedRequests(
+  receipts: readonly NetworkReceipt[],
+  exchanges: readonly CapturedApiExchange[],
+): ObservedRequest[] {
+  const byId = new Map<string, ObservedRequest>();
+  for (const r of receipts) {
+    byId.set(r.requestId, {
+      method: r.method.toUpperCase(),
+      url: r.url,
+      origin: r.origin.toLowerCase(),
+      resourceType: r.resourceType,
+      ...(r.status !== undefined ? { status: r.status } : {}),
+    });
+  }
+  for (const ex of exchanges) {
+    const known = byId.get(ex.requestId);
+    const status = ex.status > 0 ? ex.status : known?.status;
+    byId.set(ex.requestId, {
+      method: ex.method.toUpperCase(),
+      url: ex.url,
+      origin: ex.origin.toLowerCase(),
+      resourceType: known?.resourceType ?? "fetch",
+      ...(status !== undefined ? { status } : {}),
+    });
+  }
+  return [...byId.values()];
+}
+
+/** Pings, beacons, and third-party pixels/analytics never prove that an action took effect. */
+export function isTelemetryRequest(r: ObservedRequest, pageOrigin: string | undefined): boolean {
+  if (r.resourceType === "ping" || r.resourceType === "beacon") return true;
+  if (!pageOrigin || !r.origin || r.origin === pageOrigin.toLowerCase()) return false;
+  return (
+    r.resourceType === "image" ||
+    r.resourceType === "other" ||
+    THIRD_PARTY_TELEMETRY_PATH_RE.test(pathOf(r.url))
+  );
+}
+
+/** First same-origin backing API call in the action window that the server rejected. */
+export function findServerRejection(
+  observed: readonly ObservedRequest[],
+  pageOrigin: string | undefined,
+): ObservedStatus | undefined {
+  if (!pageOrigin) return undefined;
+  const origin = pageOrigin.toLowerCase();
+  for (const r of observed) {
+    if (isApiRequest(r) && r.origin === origin && r.status !== undefined && r.status >= 400) {
+      return toObservedStatus({ ...r, status: r.status });
+    }
+  }
+  return undefined;
+}
+
+function statusMatches(expected: RequestExpectation["status"], status: number): boolean {
+  if (expected === undefined) return status < 400;
+  if (typeof expected === "number") return status === expected;
+  return Math.floor(status / 100) === Number(expected[0]);
+}
+
+function originOf(raw: string): string {
+  try {
+    return new URL(raw).origin.toLowerCase();
+  } catch {
+    return raw.toLowerCase();
+  }
+}
+
+/** Matcher for `path` (substring) or a `RegExp` / wire `pathPattern`; an invalid pattern never matches. */
+function pathMatcher(req: RequestExpectation): (path: string) => boolean {
+  if (typeof req.path === "string") {
+    const needle = req.path;
+    return (path) => path.includes(needle);
+  }
+  if (req.path === undefined && req.pathPattern === undefined) return () => true;
+  const re = expectationPathRegExp(req);
+  return (path) => re !== null && path.search(re) !== -1;
+}
+
+function shapeScore(
+  req: RequestExpectation,
+  pathOk: (path: string) => boolean,
+  r: ObservedRequest,
+): { score: number; full: boolean } {
+  const methodOk = req.method === undefined || req.method.toUpperCase() === r.method;
+  const originOk = req.origin === undefined || originOf(req.origin) === r.origin;
+  const pathMatched = pathOk(pathOf(r.url));
+  return {
+    score: (pathMatched ? 4 : 0) + (methodOk ? 2 : 0) + (originOk ? 1 : 0) + (isApiRequest(r) ? 1 : 0),
+    full: methodOk && originOk && pathMatched,
+  };
+}
+
+export function describeExpectation(expect: Expectation): string {
+  const parts: string[] = [];
+  if (expect.request) {
+    const { method, origin, path, pathPattern, pathFlags, status } = expect.request;
+    const shownPath =
+      path?.toString() ?? (pathPattern !== undefined ? `/${pathPattern}/${pathFlags ?? ""}` : "*");
+    parts.push(`${method?.toUpperCase() ?? "*"} ${origin ?? ""}${shownPath} ${status ?? "<400"}`);
+  }
+  if (expect.urlContains !== undefined) parts.push(`url contains ${JSON.stringify(expect.urlContains)}`);
+  if (expect.textContains !== undefined) parts.push(`text contains ${JSON.stringify(expect.textContains)}`);
+  return parts.join(" & ");
+}
+
+export function evaluateExpectation(
+  expect: Expectation,
+  observed: readonly ObservedRequest[],
+  page: { url: string; hasText: boolean },
+): ExpectationVerdict {
+  let requestMatched: ObservedStatus | undefined;
+  if (expect.request) {
+    const req = expect.request;
+    const pathOk = pathMatcher(req);
+    let closest: ObservedRequest | undefined;
+    let closestScore = -1;
+    let rejected: ObservedStatus | undefined;
+    for (const r of observed) {
+      const { score, full } = shapeScore(req, pathOk, r);
+      if (score >= closestScore) {
+        closest = r;
+        closestScore = score;
+      }
+      if (!full || r.status === undefined) continue;
+      if (statusMatches(req.status, r.status)) {
+        requestMatched = toObservedStatus({ ...r, status: r.status });
+        break;
+      }
+      if (r.status >= 400) rejected ??= toObservedStatus({ ...r, status: r.status });
+    }
+    if (!requestMatched) {
+      if (rejected) return { kind: "server_rejected", serverRejected: rejected };
+      return { kind: "unmet", ...(closest ? { closest } : {}) };
+    }
+  }
+  if (expect.urlContains !== undefined && !page.url.includes(expect.urlContains)) return { kind: "unmet" };
+  if (expect.textContains !== undefined && !page.hasText) return { kind: "unmet" };
+  return { kind: "matched", ...(requestMatched ? { requestMatched } : {}) };
+}
+
+async function readExpectationPage(
+  control: BrowserControl,
+  textContains: string | undefined,
+): Promise<{ url: string; hasText: boolean }> {
+  const needle = textContains === undefined ? "null" : JSON.stringify(textContains);
+  return control
+    .evaluateIsolated<{ url: string; hasText: boolean }>(`(() => {
+      const needle = ${needle};
+      const text = document.body ? document.body.innerText || "" : "";
+      return { url: location.href, hasText: needle === null || text.includes(needle) };
+    })()`)
+    .catch(() => ({ url: "", hasText: false }));
+}
+
+/** Poll until the expectation is matched or rejected, or `deadlineMs` passes. */
+export async function awaitExpectation(
+  control: BrowserControl,
+  expect: Expectation,
+  observe: () => ObservedRequest[],
+  deadlineMs: number,
+): Promise<ExpectationVerdict> {
+  const needsPage = expect.urlContains !== undefined || expect.textContains !== undefined;
+  for (;;) {
+    const page = needsPage
+      ? await readExpectationPage(control, expect.textContains)
+      : { url: "", hasText: true };
+    const verdict = evaluateExpectation(expect, observe(), page);
+    if (verdict.kind !== "unmet" || Date.now() >= deadlineMs) return verdict;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, mock, test } from "bun:test";
-import type { BrowserControl, NavigateResult } from "@belljar/contracts";
+import {
+  ActionUnknownAfterDispatchError,
+  type BrowserControl,
+  type NavigateResult,
+} from "@belljar/contracts";
 import * as engineInternal from "@belljar/engine/internal";
 
 type GuardedHandle = NonNullable<ReturnType<typeof engineInternal.getGuardedControlBridge>>;
@@ -33,6 +37,85 @@ function fakeControl(navigate: (url: string) => Promise<void> = async () => {}):
   };
   return control as BrowserControl;
 }
+
+describe("batch continuation", () => {
+  const steps = [
+    { op: "goto", url: "https://a.test/" },
+    { op: "goto", url: "https://b.test/" },
+  ] as const;
+  test("a recoverable failure allows the next action only when requested, retaining the failure", async () => {
+    for (const stopOnError of [true, false]) {
+      const visits: string[] = [];
+      const session = new RuntimeSession(
+        fakeControl(async (url) => {
+          visits.push(url);
+          if (url === steps[0].url) throw new Error("navigation failed");
+        }),
+      );
+      try {
+        const receipt = await session.run(steps, { stopOnError });
+        expect(receipt.ok).toBe(false);
+        expect(receipt.outcome).toBe("action_failed");
+        expect(receipt.detail).toBe("navigation failed");
+        expect(receipt.steps.map((step) => step.ok)).toEqual(stopOnError ? [false] : [false, true]);
+        expect(visits).toEqual(stopOnError ? [steps[0].url] : steps.map((step) => step.url));
+      } finally {
+        await session.close();
+      }
+    }
+  });
+
+  test("a returned unknown navigation outcome stops just like a thrown transport failure", async () => {
+    const visits: string[] = [];
+    const control = fakeControl();
+    control.navigate = async (url) => {
+      visits.push(url);
+      return {
+        finalUrl: url,
+        url,
+        navMs: 1,
+        receipt: { outcome: "action_unknown_after_dispatch", detail: "navigation_aborted" },
+      } as NavigateResult;
+    };
+    const session = new RuntimeSession(control);
+    try {
+      const result = await session.run(steps, { stopOnError: false });
+      expect(visits).toEqual([steps[0].url]);
+      expect(result.outcome).toBe("action_unknown_after_dispatch");
+      expect(result.steps[0]?.effect).toBe("unverifiable");
+      expect(result.detail).toContain("navigation_aborted");
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("an uncertain write always stops the batch and replay cannot dispatch it again", async () => {
+    const visits: string[] = [];
+    const session = new RuntimeSession(
+      fakeControl(async (url) => {
+        visits.push(url);
+        throw new ActionUnknownAfterDispatchError("goto", "first", "connection closed");
+      }),
+    );
+    try {
+      const options = { stopOnError: false, idempotencyKey: "once" };
+      const receipt = await session.run(steps, options);
+      expect(receipt.outcome).toBe("action_unknown_after_dispatch");
+      expect(receipt.steps).toHaveLength(1);
+      expect(receipt.steps[0]).toMatchObject({
+        index: 0,
+        ok: false,
+        effect: "unverifiable",
+        evidence: { reason: "transport_closed_after_dispatch" },
+      });
+      const replay = await session.run(steps, options);
+      expect(replay.ok).toBe(false);
+      expect(visits).toEqual([steps[0].url]);
+    } finally {
+      await session.close();
+    }
+  });
+});
 
 describe("RuntimeSession serial op queue", () => {
   test("concurrent goto calls run strictly one at a time in FIFO order", async () => {

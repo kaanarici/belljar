@@ -106,78 +106,53 @@ function evaluateHonestReceiptOutcome(params: {
   backingFailures: ReceiptBackingFailure[];
 } {
   const seen = new Set<string>();
-  const backingCalls: Array<{
-    method: string;
-    url: string;
-    status?: number;
-    allowed: boolean;
-    blockedReason?: string;
-  }> = [];
-
-  for (const r of params.networkReceipts) {
-    if (r.resourceType !== "xhr" && r.resourceType !== "fetch") continue;
-    const key = `${r.method}|${r.url}|${r.status ?? ""}|${r.allowed}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    backingCalls.push({
-      method: r.method,
-      url: r.url,
-      ...(r.status !== undefined ? { status: r.status } : {}),
-      allowed: r.allowed,
-      ...(r.blockedReason ? { blockedReason: r.blockedReason } : {}),
-    });
-  }
-
-  for (const ex of params.apiExchanges ?? []) {
-    const cleanUrl = sanitizeUrlForReceipt(ex.url);
-    const key = `${ex.method}|${cleanUrl}|${ex.status}|true`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    backingCalls.push({
-      method: ex.method,
-      url: cleanUrl,
-      status: ex.status,
-      allowed: true,
-    });
-  }
-
   const authFailures: ReceiptBackingFailure[] = [];
   const rateLimitFailures: ReceiptBackingFailure[] = [];
   const otherFailures: ReceiptBackingFailure[] = [];
   let okDataCalls = 0;
 
-  for (const call of backingCalls) {
-    if (call.status === 401 || call.status === 403) {
+  function observe(
+    method: string,
+    url: string,
+    status: number | undefined,
+    allowed: boolean,
+    blockedReason?: string,
+  ) {
+    const key = `${method}|${url}|${status ?? ""}|${allowed}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const call = { method, url, ...(status !== undefined ? { status } : {}) };
+    if (status === 401 || status === 403) {
       authFailures.push({
-        method: call.method,
-        url: call.url,
-        status: call.status,
-        reason: call.status === 401 ? "backing_api_401_unauthorized" : "backing_api_403_forbidden",
+        ...call,
+        reason: status === 401 ? "backing_api_401_unauthorized" : "backing_api_403_forbidden",
       });
-    } else if (call.status === 429) {
-      rateLimitFailures.push({
-        method: call.method,
-        url: call.url,
-        status: call.status,
-        reason: "backing_api_429_rate_limited",
-      });
-    } else if (!call.allowed || (call.status !== undefined && call.status >= 400)) {
+    } else if (status === 429) {
+      rateLimitFailures.push({ ...call, reason: "backing_api_429_rate_limited" });
+    } else if (!allowed) {
       otherFailures.push({
-        method: call.method,
-        url: call.url,
-        ...(call.status !== undefined ? { status: call.status } : {}),
-        reason: !call.allowed
-          ? call.blockedReason === "response_incomplete"
+        ...call,
+        reason:
+          blockedReason === "response_incomplete"
             ? "backing_api_incomplete_response"
-            : `backing_api_blocked:${call.blockedReason ?? "failed"}`
-          : (call.status ?? 0) >= 500
-            ? `backing_api_${call.status}_server_error`
-            : `backing_api_${call.status}_client_error`,
+            : `backing_api_blocked:${blockedReason || "failed"}`,
       });
-    } else if (call.status !== undefined && call.status >= 200 && call.status < 300) {
-      okDataCalls += 1;
+    } else if (status !== undefined && status >= 400) {
+      otherFailures.push({
+        ...call,
+        reason: `backing_api_${status}_${status >= 500 ? "server" : "client"}_error`,
+      });
+    } else if (status !== undefined && status >= 200 && status < 300) {
+      okDataCalls++;
     }
   }
+
+  for (const r of params.networkReceipts) {
+    if (r.resourceType === "xhr" || r.resourceType === "fetch")
+      observe(r.method, r.url, r.status, r.allowed, r.blockedReason);
+  }
+  for (const ex of params.apiExchanges ?? [])
+    observe(ex.method, sanitizeUrlForReceipt(ex.url), ex.status, true);
 
   for (const pending of params.pendingApiRequests ?? []) {
     otherFailures.push({
@@ -189,67 +164,17 @@ function evaluateHonestReceiptOutcome(params: {
 
   const backingFailures = [...authFailures, ...rateLimitFailures, ...otherFailures];
 
-  if (authFailures.length > 0) {
-    return {
-      outcome: okDataCalls > 0 ? "source_partial" : "not_authorized",
-      certifiedClean: false,
-      backingFailures,
-    };
-  }
-
-  if (rateLimitFailures.length > 0) {
-    return {
-      outcome: okDataCalls > 0 ? "source_partial" : "source_blocked",
-      certifiedClean: false,
-      backingFailures,
-    };
-  }
-
-  if (otherFailures.length > 0) {
-    return {
-      outcome: "source_partial",
-      certifiedClean: false,
-      backingFailures,
-    };
-  }
-
-  if (params.traceOutcome && params.traceOutcome !== "ok") {
-    return {
-      outcome: params.traceOutcome,
-      certifiedClean: false,
-      backingFailures: [],
-    };
-  }
-
-  if (params.documentStatus === 401 || params.documentStatus === 403) {
-    return {
-      outcome: "not_authorized",
-      certifiedClean: false,
-      backingFailures: [],
-    };
-  }
-
-  if (params.documentStatus === 429) {
-    return {
-      outcome: "source_blocked",
-      certifiedClean: false,
-      backingFailures: [],
-    };
-  }
-
-  if (params.documentStatus !== undefined && params.documentStatus >= 400) {
-    return {
-      outcome: "source_partial",
-      certifiedClean: false,
-      backingFailures: [],
-    };
-  }
-
-  return {
-    outcome: "ok",
-    certifiedClean: true,
-    backingFailures: [],
-  };
+  const { documentStatus, traceOutcome } = params;
+  // Backing calls outrank trace and document status. Preserve the same order in the signed evidence.
+  let outcome: TerminalOutcome = "ok";
+  if (authFailures.length) outcome = okDataCalls ? "source_partial" : "not_authorized";
+  else if (rateLimitFailures.length) outcome = okDataCalls ? "source_partial" : "source_blocked";
+  else if (otherFailures.length) outcome = "source_partial";
+  else if (traceOutcome && traceOutcome !== "ok") outcome = traceOutcome;
+  else if (documentStatus === 401 || documentStatus === 403) outcome = "not_authorized";
+  else if (documentStatus === 429) outcome = "source_blocked";
+  else if (documentStatus !== undefined && documentStatus >= 400) outcome = "source_partial";
+  return { outcome, certifiedClean: outcome === "ok", backingFailures };
 }
 
 export interface PrepareReceiptEvidenceInput {
