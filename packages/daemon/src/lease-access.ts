@@ -32,6 +32,7 @@ import {
   resolveLeaseDownload,
   writeLeaseUpload,
 } from "./lease-files.ts";
+import { assertCdpAvailable, guardOwnerGateway } from "./lease-gateway.ts";
 import {
   evictLeaseGrant,
   grantHttpError,
@@ -45,28 +46,27 @@ import {
 } from "./lease-model.ts";
 import { DaemonHttpError } from "./ops.ts";
 
-function assertCdpAvailable(scope: GrantScope, runtime: RuntimeSession) {
-  if (scope === "cdp_owner" && runtime.handoff().state !== "active") {
-    throw new DaemonHttpError(409, "bad_request", "action_refused:controller_busy");
-  }
-}
+export { guardOwnerGateway };
 
-export function guardOwnerGateway(gateway: CdpGateway, runtime: RuntimeSession) {
-  const handoff = runtime.handoff();
-  const { handleMessage, attachSocket } = gateway;
-  gateway.attachSocket = (socket, role) =>
-    handoff.state === "active"
-      ? attachSocket(socket, role)
-      : { ok: false, code: WS_CLOSE_CODES.SCOPE_OR_REVOKED, reason: "controller_busy" };
-  gateway.handleMessage = async (socket, text) => {
-    if (handoff.state !== "active") {
-      gateway.detachSocket(socket);
-      socket.close(WS_CLOSE_CODES.SCOPE_OR_REVOKED, "controller_busy");
-      return;
-    }
-    using _input = handoff.beginInput();
-    await handleMessage(socket, text);
-  };
+function checkIssueScope(
+  request: Extract<ControlRequest, { op: "issue" }>,
+  grant: StoredGrantRecord,
+  managed: ManagedLease,
+  runtime: RuntimeSession,
+) {
+  if (
+    request.scope === "cdp_owner" &&
+    (grant.capability !== "full" || managed.capabilityCeiling !== "full")
+  ) {
+    throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
+  }
+  assertCdpAvailable(request.scope, runtime);
+  const liveMode: LiveViewMode | undefined =
+    request.scope === "live_view" ? (request.mode ?? "watch") : undefined;
+  if (liveMode === "interactive" && (grant.capability === "read" || managed.capabilityCeiling === "read")) {
+    throw new DaemonHttpError(403, "forbidden", "interactive_requires_interact");
+  }
+  return liveMode;
 }
 
 export type ControlReply =
@@ -236,21 +236,7 @@ export class LeaseAccess {
     }
 
     if (request.op === "issue") {
-      if (
-        request.scope === "cdp_owner" &&
-        (grant.capability !== "full" || managed.capabilityCeiling !== "full")
-      ) {
-        throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
-      }
-      assertCdpAvailable(request.scope, managed.runtime);
-      const liveMode: LiveViewMode | undefined =
-        request.scope === "live_view" ? (request.mode ?? "watch") : undefined;
-      if (
-        liveMode === "interactive" &&
-        (grant.capability === "read" || managed.capabilityCeiling === "read")
-      ) {
-        throw new DaemonHttpError(403, "forbidden", "interactive_requires_interact");
-      }
+      const liveMode = checkIssueScope(request, grant, managed, managed.runtime);
       const argsHash = createHash("sha256").update(canonicalWireJson(request)).digest("hex");
       if (idempotencyKey) {
         const cached = managed.issuedByIdempotency.get(idempotencyKey);

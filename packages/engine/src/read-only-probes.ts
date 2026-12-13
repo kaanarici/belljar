@@ -22,15 +22,7 @@ export type ReadOnlyDomProbe =
     }
   | { kind: "snapshot"; options?: SnapshotOptions };
 
-export function buildDetectHandoffExpression(httpStatus?: number): string {
-  const statusLiteral = typeof httpStatus === "number" ? JSON.stringify(httpStatus) : "null";
-  return `(() => {
-  const httpStatus = ${statusLiteral};
-  const title = (document.title || "").trim();
-  const bodyText = ((document.body && document.body.innerText) || "").slice(0, 4000).toLowerCase();
-  const trimmedBodyText = bodyText.trim();
-
-  let challengeSignal = null;
+const CHALLENGE_MARKERS = `  let challengeSignal = null;
   const isDataDomeScriptSrc = (src) =>
     /captcha-delivery\\.com|\\bdatadome\\b|(?:^|\\/)dd\\.js(?:$|\\?)/i.test(src || "");
   const dataDomeFrameEl = document.querySelector(
@@ -95,9 +87,9 @@ export function buildDetectHandoffExpression(httpStatus?: number): string {
       cur = cur.parentElement;
     }
     return false;
-  };
+  };`;
 
-  const explicitChallengeEl = document.querySelector('[data-belljar-challenge], #challenge-running, #challenge-form');
+const CHALLENGE_SCRIPTS = `  const explicitChallengeEl = document.querySelector('[data-belljar-challenge], #challenge-running, #challenge-form');
   const turnstileEl = document.querySelector('.cf-turnstile');
   const hcaptchaEl = document.querySelector('.h-captcha, iframe[src*="hcaptcha.com"]');
   const recaptchaEl = document.querySelector('.g-recaptcha, iframe[src*="recaptcha"]');
@@ -152,7 +144,18 @@ export function buildDetectHandoffExpression(httpStatus?: number): string {
         hasAkamaiSilentSensorShell = true;
       }
     }
-  }
+  }`;
+export function buildDetectHandoffExpression(httpStatus?: number): string {
+  const statusLiteral = typeof httpStatus === "number" ? JSON.stringify(httpStatus) : "null";
+  return `(() => {
+  const httpStatus = ${statusLiteral};
+  const title = (document.title || "").trim();
+  const bodyText = ((document.body && document.body.innerText) || "").slice(0, 4000).toLowerCase();
+  const trimmedBodyText = bodyText.trim();
+
+${CHALLENGE_MARKERS}
+
+${CHALLENGE_SCRIPTS}
 
   if (
     (dataDomeFrameEl && (isChallengeGateWidget(dataDomeFrameEl) || trimmedBodyText.length < 1500)) ||

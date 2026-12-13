@@ -13,11 +13,11 @@ import {
   type ExfilAttemptEvent,
   type NetworkReceipt,
   READ_ONLY_EGRESS_BLOCKED,
-  READ_ONLY_EGRESS_METHODS,
   type ResourceType,
   type StrippableResourceType,
   type UpstreamProxyConfig,
 } from "@belljar/contracts";
+import { inferHttpResourceType, isStrippedType } from "./broker-streams.ts";
 import { formatAuthorityHost } from "./ip.ts";
 import {
   FAILOVER_CONNECT_STATUSES,
@@ -37,43 +37,6 @@ import {
   resolveAndValidateTarget,
 } from "./target-policy.ts";
 
-const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|avif|svg|ico|bmp)(?:$|\?)/i;
-const FONT_EXT = /\.(?:woff2?|ttf|otf|eot)(?:$|\?)/i;
-const MEDIA_EXT = /\.(?:mp4|webm|ogg|mp3|wav|m4a|m4v|m3u8|ts)(?:$|\?)/i;
-const SCRIPT_EXT = /\.(?:m?js|cjs)(?:$|\?)/i;
-const STYLE_EXT = /\.css(?:$|\?)/i;
-
-function inferHttpResourceType(urlPath: string, headers: http.IncomingHttpHeaders): ResourceType {
-  const secDest = String(headers["sec-fetch-dest"] ?? "").toLowerCase();
-  if (secDest === "document" || secDest === "iframe") return "document";
-  if (secDest === "image") return "image";
-  if (secDest === "font") return "font";
-  if (secDest === "audio" || secDest === "video") return "media";
-  if (secDest === "script") return "script";
-  if (secDest === "style") return "stylesheet";
-
-  if (IMAGE_EXT.test(urlPath)) return "image";
-  if (FONT_EXT.test(urlPath)) return "font";
-  if (MEDIA_EXT.test(urlPath)) return "media";
-  if (SCRIPT_EXT.test(urlPath)) return "script";
-  if (STYLE_EXT.test(urlPath)) return "stylesheet";
-
-  const accept = String(headers.accept ?? "").toLowerCase();
-  if (accept.startsWith("image/")) return "image";
-  if (accept.startsWith("video/") || accept.startsWith("audio/")) return "media";
-  if (accept.includes("text/html")) return "document";
-  if (accept.includes("application/json")) return "fetch";
-  return "other";
-}
-
-function isStrippedType(resourceType: ResourceType, strip?: StrippableResourceType[]): boolean {
-  if (!strip || strip.length === 0) return false;
-  return (
-    (resourceType === "image" || resourceType === "media" || resourceType === "font") &&
-    strip.includes(resourceType)
-  );
-}
-
 const BYTES_PER_DECIMAL_GB = 1_000_000_000;
 
 const DEFAULT_STRIPPED_BYTES_ESTIMATE: Record<StrippableResourceType, number> = {
@@ -81,6 +44,36 @@ const DEFAULT_STRIPPED_BYTES_ESTIMATE: Record<StrippableResourceType, number> = 
   font: 45_000,
   media: 350_000,
 };
+
+import type { BodyScanner } from "./secret-tripwire.ts";
+
+type ValidatedAddress = Extract<Awaited<ReturnType<typeof resolveAndValidateTarget>>, { allowed: true }>;
+interface HttpExchange {
+  req: http.IncomingMessage;
+  res: http.ServerResponse;
+  binding: ActiveBinding;
+  rawUrl: string;
+  ctx: ReceiptContext;
+  bytesSent: number;
+  bytesReceived: number;
+  activeUpstreamRes: http.IncomingMessage | null;
+  upstreamClosed: boolean;
+}
+interface Tunnel {
+  binding: ActiveBinding;
+  clientSocket: net.Socket;
+  head: Buffer;
+  authority: string;
+  ctx: ReceiptContext;
+  validation: ValidatedAddress;
+  proxyCandidates: readonly (ParsedUpstreamProxy | null)[];
+  triggeredFailoverReasons: string[];
+  activeUpstream: net.Socket | null;
+  bytesSent: number;
+  bytesReceived: number;
+  recorded: boolean;
+  tunnelEstablished: boolean;
+}
 
 interface ActiveBinding {
   readonly leaseId: string;
@@ -135,107 +128,15 @@ function failProxyResponse(res: http.ServerResponse, reason: string, statusCode 
   }
 }
 
-interface BodyPrefix {
-  readonly chunks: Buffer[];
-  readonly ended: boolean;
-  readonly aborted: boolean;
-}
-
-/** Buffers up to `limit` bytes of a request body, leaving the stream paused when more remains. */
-function readBodyPrefix(req: http.IncomingMessage, limit: number): Promise<BodyPrefix> {
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = [];
-    if (req.readableEnded) {
-      resolve({ chunks, ended: true, aborted: false });
-      return;
-    }
-    let size = 0;
-    const finish = (ended: boolean, aborted: boolean): void => {
-      req.off("data", onData);
-      req.off("end", onEnd);
-      req.off("close", onClose);
-      resolve({ chunks, ended, aborted });
-    };
-    const onData = (chunk: Buffer): void => {
-      chunks.push(chunk);
-      size += chunk.length;
-      if (size >= limit) {
-        req.pause();
-        finish(false, false);
-      }
-    };
-    const onEnd = (): void => finish(true, false);
-    const onClose = (): void => finish(false, true);
-    req.on("data", onData);
-    req.once("end", onEnd);
-    req.once("close", onClose);
-  });
-}
-
-/** WebSocket (or plaintext tunnel) refused because a registered secret is out of scope for its origin. */
-const SECRET_WEBSOCKET_BLOCKED = "secret_websocket_blocked";
-const TUNNEL_SNIFF_LIMIT = 16 * 1024;
-
-/**
- * Waits for the first client bytes in a fresh tunnel: a TLS record (`0x16`) is released to `onTls`; anything
- * else is plaintext, buffered up to the end of its request head and handed to `onPlaintext`.
- */
-function gatePlaintextTunnel(
-  client: net.Socket,
-  head: Buffer,
-  onTls: (first: Buffer) => void,
-  onPlaintext: (first: Buffer) => void,
-): void {
-  let buffered = head;
-  const decide = (): boolean => {
-    if (buffered.length === 0) return false;
-    if (buffered[0] === 0x16) onTls(buffered);
-    else if (buffered.includes("\r\n\r\n") || buffered.length >= TUNNEL_SNIFF_LIMIT) onPlaintext(buffered);
-    else return false;
-    return true;
-  };
-  if (decide()) return;
-  const onData = (chunk: Buffer): void => {
-    buffered = Buffer.concat([buffered, chunk]);
-    if (!decide()) return;
-    client.off("data", onData);
-  };
-  client.on("data", onData);
-}
-
-/** Scans a plaintext request tunnelled to `authority` (e.g. a `ws://` handshake) for out-of-scope secrets. */
-function inspectTunnelledRequest(
-  vault: SecretVault,
-  authority: string,
-  bytes: Buffer,
-): ExfilAttemptEvent | null {
-  const [requestLine = "", ...headerLines] =
-    bytes.toString("latin1").split("\r\n\r\n")[0]?.split("\r\n") ?? [];
-  const path = requestLine.split(" ")[1] ?? "/";
-  const headers: Record<string, string> = {};
-  for (const line of headerLines) {
-    const colon = line.indexOf(":");
-    if (colon > 0) headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
-  }
-  const url = `http://${authority}${path.startsWith("/") ? path : "/"}`;
-  return vault.inspectOutbound({ url, headers, body: bytes });
-}
-
-/** True when a plaintext request head (absolute-form proxy request or tunnelled `ws://`) would write under `readOnly`. */
-function isReadOnlyViolation(method: string, upgrade: string | undefined): boolean {
-  return !READ_ONLY_EGRESS_METHODS.has(method.toUpperCase()) || /websocket/i.test(upgrade ?? "");
-}
-
-function tunnelledRequestHead(bytes: Buffer): { method: string; upgrade?: string } {
-  const [requestLine = "", ...headerLines] =
-    bytes.toString("latin1").split("\r\n\r\n")[0]?.split("\r\n") ?? [];
-  const upgrade = headerLines
-    .find((line) => /^upgrade\s*:/i.test(line))
-    ?.replace(/^upgrade\s*:/i, "")
-    .trim();
-  return { method: requestLine.split(" ")[0] ?? "", ...(upgrade ? { upgrade } : {}) };
-}
-
+import {
+  type BodyPrefix,
+  gatePlaintextTunnel,
+  inspectTunnelledRequest,
+  isReadOnlyViolation,
+  readBodyPrefix,
+  SECRET_WEBSOCKET_BLOCKED,
+  tunnelledRequestHead,
+} from "./broker-streams.ts";
 export const MAX_RECEIPTS_PER_LEASE = 1000;
 
 export interface HostEgressBrokerOptions {
@@ -565,6 +466,214 @@ export class HostEgressBroker {
     }
   }
 
+  private forwardBody(
+    exchange: HttpExchange,
+    upstreamReq: http.ClientRequest,
+    scanner: BodyScanner | null,
+    prefixChunks: Buffer[],
+    bodyPrefix: BodyPrefix | null,
+    refuseExfil: (event: ExfilAttemptEvent) => void,
+  ) {
+    const {
+      req,
+      res,
+      binding,
+      ctx: { resourceType },
+    } = exchange;
+    const countEgress = (chunk: Buffer): boolean => {
+      exchange.bytesSent += chunk.length;
+      if (this.recordBytes(binding, resourceType, chunk.length, "egress")) return true;
+      upstreamReq.destroy();
+      res.destroy();
+      return false;
+    };
+    if (!scanner) {
+      req.on("data", countEgress);
+      req.pipe(upstreamReq);
+      return;
+    }
+    for (const chunk of prefixChunks) {
+      if (chunk.length > 0 && !countEgress(chunk)) return;
+      upstreamReq.write(chunk);
+    }
+    if (bodyPrefix?.ended) {
+      upstreamReq.end();
+      return;
+    }
+    req.on("data", (chunk: Buffer) => {
+      const scanned = scanner.push(chunk);
+      if (scanned.exfil) {
+        req.pause();
+        upstreamReq.destroy();
+        refuseExfil(scanned.exfil);
+        if (!res.writableEnded) res.destroy();
+        return;
+      }
+      if (scanned.forward.length === 0 || !countEgress(scanned.forward)) return;
+      if (!upstreamReq.write(scanned.forward)) {
+        req.pause();
+        upstreamReq.once("drain", () => req.resume());
+      }
+    });
+    req.once("end", () => {
+      const rest = scanner.end();
+      if (rest.length > 0 && !countEgress(rest)) return;
+      upstreamReq.end(rest);
+    });
+    req.resume();
+  }
+
+  private async forwardResponse(
+    exchange: HttpExchange,
+    upstreamReq: http.ClientRequest,
+    upstreamRes: http.IncomingMessage,
+  ) {
+    const { res, binding, rawUrl, ctx } = exchange;
+    const { target, resourceType } = ctx;
+    exchange.activeUpstreamRes = upstreamRes;
+    this.activeUpstreamResponses.add(upstreamRes);
+    upstreamRes.once("close", () => this.activeUpstreamResponses.delete(upstreamRes));
+    upstreamRes.once("end", () => this.activeUpstreamResponses.delete(upstreamRes));
+    upstreamRes.on("error", () => {
+      upstreamRes.destroy();
+      upstreamReq.destroy();
+      failProxyResponse(res, "upstream_response_error");
+    });
+
+    try {
+      if (upstreamRes.socket) {
+        this.trackSocket(upstreamRes.socket);
+      }
+      if (!this.isBindingActive(binding) || res.destroyed) {
+        upstreamRes.destroy();
+        upstreamReq.destroy();
+        return;
+      }
+      const status = upstreamRes.statusCode ?? 502;
+      const redactedResHeaders = redactHeaders(upstreamRes.headers);
+
+      // Enforce off-site redirect custody on 3xx responses.
+      if (status >= 300 && status < 400 && typeof upstreamRes.headers.location === "string") {
+        let redirectUrl: URL | null = null;
+        try {
+          redirectUrl = new URL(upstreamRes.headers.location, rawUrl);
+        } catch {
+          redirectUrl = null;
+        }
+        const redirectTarget = redirectUrl ? parseTargetUrl(redirectUrl.toString()) : null;
+        let blockReason: string | null = null;
+        if (!redirectTarget) {
+          blockReason = "offsite_redirect_invalid";
+        } else if (!binding.policy.followOffsiteRedirects && redirectTarget.origin !== target.origin) {
+          blockReason = "offsite_redirect_blocked";
+        } else {
+          const redirectCheck = await resolveAndValidateTarget(redirectTarget, binding.policy, false);
+          if (!this.isBindingActive(binding) || res.destroyed) {
+            upstreamRes.destroy();
+            upstreamReq.destroy();
+            return;
+          }
+          if (!redirectCheck.allowed) {
+            blockReason = `redirect_${redirectCheck.reason}`;
+          }
+        }
+
+        if (blockReason) {
+          this.recordBlockedRequest(binding);
+          this.pushReceipt(binding, {
+            ...receiptBase(binding, ctx),
+            status: 403,
+            allowed: false,
+            blockedReason: blockReason,
+            bytesSent: exchange.bytesSent,
+            bytesReceived: 0,
+            responseHeaders: redactedResHeaders,
+          });
+          if (!res.destroyed && !res.headersSent) {
+            res.writeHead(403, { "content-type": "text/plain", "x-belljar-egress": blockReason });
+            res.end(`egress_refused: ${blockReason}`);
+          }
+          upstreamRes.destroy();
+          upstreamReq.destroy();
+          return;
+        }
+      }
+
+      if (!this.isBindingActive(binding) || res.destroyed) {
+        upstreamRes.destroy();
+        upstreamReq.destroy();
+        return;
+      }
+
+      res.writeHead(status, upstreamRes.headers);
+      upstreamRes.on("data", (chunk: Buffer) => {
+        exchange.bytesReceived += chunk.length;
+        if (!this.recordBytes(binding, resourceType, chunk.length, "ingress")) {
+          upstreamRes.destroy();
+          upstreamReq.destroy();
+          res.destroy();
+        }
+      });
+      upstreamRes.on("end", () => {
+        this.pushReceipt(binding, {
+          ...receiptBase(binding, ctx),
+          status,
+          allowed: true,
+          bytesSent: exchange.bytesSent,
+          bytesReceived: exchange.bytesReceived,
+          responseHeaders: redactedResHeaders,
+          bodyMeta: {
+            ...(typeof upstreamRes.headers["content-type"] === "string"
+              ? { contentType: upstreamRes.headers["content-type"] }
+              : {}),
+            contentLength: exchange.bytesReceived,
+          },
+        });
+      });
+      upstreamRes.pipe(res);
+    } catch {
+      upstreamRes.destroy();
+      upstreamReq.destroy();
+      failProxyResponse(res, "malformed_upstream_response");
+    }
+  }
+
+  private refuseHttpRequest(
+    binding: ActiveBinding,
+    ctx: ReceiptContext,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): boolean {
+    const { target, resourceType } = ctx;
+    if (binding.policy.readOnly && isReadOnlyViolation(ctx.method, req.headers.upgrade)) {
+      const originDecision = evaluateTargetPolicy(target, binding.policy, false);
+      const reason = originDecision.allowed
+        ? READ_ONLY_EGRESS_BLOCKED
+        : (originDecision.reason ?? "origin_not_allowed");
+      this.#recordRefusal(binding, ctx, reason);
+      res.writeHead(403, { "content-type": "text/plain", "x-belljar-egress": reason });
+      res.end(`egress_refused: ${reason}`);
+      return true;
+    }
+
+    if (isStrippedType(resourceType, binding.policy.stripResourceTypes)) {
+      this.recordBlockedRequest(binding, resourceType as StrippableResourceType);
+      this.pushReceipt(binding, {
+        ...receiptBase(binding, ctx),
+        status: 403,
+        allowed: false,
+        blockedReason: "asset_stripped",
+        bytesSent: 0,
+        bytesReceived: 0,
+        responseHeaders: {},
+      });
+      res.writeHead(403, { "content-type": "text/plain", "x-belljar-egress": "asset_stripped" });
+      res.end("egress_refused: asset_stripped");
+      return true;
+    }
+
+    return false;
+  }
   private async handleHttpProxyRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const startedAtMs = Date.now();
     const requestId = randomUUID();
@@ -626,33 +735,7 @@ export class HostEgressBroker {
       return;
     }
 
-    if (binding.policy.readOnly && isReadOnlyViolation(ctx.method, req.headers.upgrade)) {
-      const originDecision = evaluateTargetPolicy(target, binding.policy, false);
-      const reason = originDecision.allowed
-        ? READ_ONLY_EGRESS_BLOCKED
-        : (originDecision.reason ?? "origin_not_allowed");
-      this.#recordRefusal(binding, ctx, reason);
-      res.writeHead(403, { "content-type": "text/plain", "x-belljar-egress": reason });
-      res.end(`egress_refused: ${reason}`);
-      return;
-    }
-
-    if (isStrippedType(resourceType, binding.policy.stripResourceTypes)) {
-      this.recordBlockedRequest(binding, resourceType as StrippableResourceType);
-      this.pushReceipt(binding, {
-        ...receiptBase(binding, ctx),
-        status: 403,
-        allowed: false,
-        blockedReason: "asset_stripped",
-        bytesSent: 0,
-        bytesReceived: 0,
-        responseHeaders: {},
-      });
-      res.writeHead(403, { "content-type": "text/plain", "x-belljar-egress": "asset_stripped" });
-      res.end("egress_refused: asset_stripped");
-      return;
-    }
-
+    if (this.refuseHttpRequest(binding, ctx, req, res)) return;
     // ALWAYS enforce host-side SSRF / private-IP / metadata / allowlist checks BEFORE any upstream proxy forward.
     const validation = await resolveAndValidateTarget(target, binding.policy, false);
     if (!this.isBindingActive(binding) || req.destroyed || res.destroyed) {
@@ -702,6 +785,38 @@ export class HostEgressBroker {
       if (bodyPrefix.ended) prefixChunks.push(scanner.end());
     }
 
+    this.forwardHttp(
+      {
+        req,
+        res,
+        binding,
+        rawUrl,
+        ctx,
+        bytesSent: 0,
+        bytesReceived: 0,
+        activeUpstreamRes: null,
+        upstreamClosed: false,
+      },
+      parsedUrl,
+      validation,
+      scanner,
+      prefixChunks,
+      bodyPrefix,
+      refuseExfil,
+    );
+  }
+  private forwardHttp(
+    exchange: HttpExchange,
+    parsedUrl: URL,
+    validation: ValidatedAddress,
+    scanner: BodyScanner | null,
+    prefixChunks: Buffer[],
+    bodyPrefix: BodyPrefix | null,
+    refuseExfil: (event: ExfilAttemptEvent) => void,
+  ) {
+    const { req, res, binding, rawUrl, ctx } = exchange;
+    const { target } = ctx;
+
     const forwardHeaders: http.OutgoingHttpHeaders = {};
     for (const [k, v] of Object.entries(req.headers)) {
       const lower = k.toLowerCase();
@@ -715,120 +830,8 @@ export class HostEgressBroker {
       forwardHeaders["proxy-authorization"] = proxy.proxyAuthHeader;
     }
 
-    let bytesSent = 0;
-    let bytesReceived = 0;
-    let activeUpstreamRes: http.IncomingMessage | null = null;
-    let upstreamClosed = false;
-
     const onUpstreamResponse = (upstreamRes: http.IncomingMessage) => {
-      void (async () => {
-        activeUpstreamRes = upstreamRes;
-        this.activeUpstreamResponses.add(upstreamRes);
-        upstreamRes.once("close", () => this.activeUpstreamResponses.delete(upstreamRes));
-        upstreamRes.once("end", () => this.activeUpstreamResponses.delete(upstreamRes));
-        upstreamRes.on("error", () => {
-          upstreamRes.destroy();
-          upstreamReq.destroy();
-          failProxyResponse(res, "upstream_response_error");
-        });
-
-        try {
-          if (upstreamRes.socket) {
-            this.trackSocket(upstreamRes.socket);
-          }
-          if (!this.isBindingActive(binding) || res.destroyed) {
-            upstreamRes.destroy();
-            upstreamReq.destroy();
-            return;
-          }
-          const status = upstreamRes.statusCode ?? 502;
-          const redactedResHeaders = redactHeaders(upstreamRes.headers);
-
-          // Enforce off-site redirect custody on 3xx responses.
-          if (status >= 300 && status < 400 && typeof upstreamRes.headers.location === "string") {
-            let redirectUrl: URL | null = null;
-            try {
-              redirectUrl = new URL(upstreamRes.headers.location, rawUrl);
-            } catch {
-              redirectUrl = null;
-            }
-            const redirectTarget = redirectUrl ? parseTargetUrl(redirectUrl.toString()) : null;
-            let blockReason: string | null = null;
-            if (!redirectTarget) {
-              blockReason = "offsite_redirect_invalid";
-            } else if (!binding.policy.followOffsiteRedirects && redirectTarget.origin !== target.origin) {
-              blockReason = "offsite_redirect_blocked";
-            } else {
-              const redirectCheck = await resolveAndValidateTarget(redirectTarget, binding.policy, false);
-              if (!this.isBindingActive(binding) || res.destroyed) {
-                upstreamRes.destroy();
-                upstreamReq.destroy();
-                return;
-              }
-              if (!redirectCheck.allowed) {
-                blockReason = `redirect_${redirectCheck.reason}`;
-              }
-            }
-
-            if (blockReason) {
-              this.recordBlockedRequest(binding);
-              this.pushReceipt(binding, {
-                ...receiptBase(binding, ctx),
-                status: 403,
-                allowed: false,
-                blockedReason: blockReason,
-                bytesSent,
-                bytesReceived: 0,
-                responseHeaders: redactedResHeaders,
-              });
-              if (!res.destroyed && !res.headersSent) {
-                res.writeHead(403, { "content-type": "text/plain", "x-belljar-egress": blockReason });
-                res.end(`egress_refused: ${blockReason}`);
-              }
-              upstreamRes.destroy();
-              upstreamReq.destroy();
-              return;
-            }
-          }
-
-          if (!this.isBindingActive(binding) || res.destroyed) {
-            upstreamRes.destroy();
-            upstreamReq.destroy();
-            return;
-          }
-
-          res.writeHead(status, upstreamRes.headers);
-          upstreamRes.on("data", (chunk: Buffer) => {
-            bytesReceived += chunk.length;
-            if (!this.recordBytes(binding, resourceType, chunk.length, "ingress")) {
-              upstreamRes.destroy();
-              upstreamReq.destroy();
-              res.destroy();
-            }
-          });
-          upstreamRes.on("end", () => {
-            this.pushReceipt(binding, {
-              ...receiptBase(binding, ctx),
-              status,
-              allowed: true,
-              bytesSent,
-              bytesReceived,
-              responseHeaders: redactedResHeaders,
-              bodyMeta: {
-                ...(typeof upstreamRes.headers["content-type"] === "string"
-                  ? { contentType: upstreamRes.headers["content-type"] }
-                  : {}),
-                contentLength: bytesReceived,
-              },
-            });
-          });
-          upstreamRes.pipe(res);
-        } catch {
-          upstreamRes.destroy();
-          upstreamReq.destroy();
-          failProxyResponse(res, "malformed_upstream_response");
-        }
-      })();
+      void this.forwardResponse(exchange, upstreamReq, upstreamRes);
     };
 
     const upstreamHttpPath =
@@ -886,8 +889,8 @@ export class HostEgressBroker {
 
     this.activeUpstreamReqs.add(upstreamReq);
     const untrackUpstream = () => {
-      if (upstreamClosed) return;
-      upstreamClosed = true;
+      if (exchange.upstreamClosed) return;
+      exchange.upstreamClosed = true;
       this.activeUpstreamReqs.delete(upstreamReq);
     };
     upstreamReq.once("close", untrackUpstream);
@@ -900,7 +903,7 @@ export class HostEgressBroker {
 
     const abortUpstreamOnClientClose = () => {
       if (!res.writableFinished) {
-        activeUpstreamRes?.destroy();
+        exchange.activeUpstreamRes?.destroy();
         upstreamReq.destroy();
       }
     };
@@ -918,8 +921,8 @@ export class HostEgressBroker {
           status: statusCode,
           allowed: false,
           blockedReason: sanitizedReason,
-          bytesSent,
-          bytesReceived,
+          bytesSent: exchange.bytesSent,
+          bytesReceived: exchange.bytesReceived,
           responseHeaders: {},
         });
       }
@@ -928,47 +931,7 @@ export class HostEgressBroker {
       }
     });
 
-    const countEgress = (chunk: Buffer): boolean => {
-      bytesSent += chunk.length;
-      if (this.recordBytes(binding, resourceType, chunk.length, "egress")) return true;
-      upstreamReq.destroy();
-      res.destroy();
-      return false;
-    };
-    if (!scanner) {
-      req.on("data", countEgress);
-      req.pipe(upstreamReq);
-      return;
-    }
-    for (const chunk of prefixChunks) {
-      if (chunk.length > 0 && !countEgress(chunk)) return;
-      upstreamReq.write(chunk);
-    }
-    if (bodyPrefix?.ended) {
-      upstreamReq.end();
-      return;
-    }
-    req.on("data", (chunk: Buffer) => {
-      const scanned = scanner.push(chunk);
-      if (scanned.exfil) {
-        req.pause();
-        upstreamReq.destroy();
-        refuseExfil(scanned.exfil);
-        if (!res.writableEnded) res.destroy();
-        return;
-      }
-      if (scanned.forward.length === 0 || !countEgress(scanned.forward)) return;
-      if (!upstreamReq.write(scanned.forward)) {
-        req.pause();
-        upstreamReq.once("drain", () => req.resume());
-      }
-    });
-    req.once("end", () => {
-      const rest = scanner.end();
-      if (rest.length > 0 && !countEgress(rest)) return;
-      upstreamReq.end(rest);
-    });
-    req.resume();
+    this.forwardBody(exchange, upstreamReq, scanner, prefixChunks, bodyPrefix, refuseExfil);
   }
 
   private async handleConnectRequest(
@@ -1042,298 +1005,321 @@ export class HostEgressBroker {
     }
 
     const proxy = this.#upstreamProxy;
-    let bytesSent = 0;
-    let bytesReceived = 0;
-    let recorded = false;
-    let tunnelEstablished = false;
-
-    const finalize = (status: number, allowed = true, blockedReason?: string) => {
-      if (recorded) return;
-      recorded = true;
-      if (!this.isBindingActive(binding)) return;
-      this.pushReceipt(binding, {
-        ...receiptBase(binding, ctx),
-        status,
-        allowed,
-        ...(blockedReason ? { blockedReason } : {}),
-        bytesSent,
-        bytesReceived,
-        responseHeaders: {},
-      });
-    };
-
-    const startBidirectionalRelay = (upstream: net.Socket, initialUpstreamBytes?: Buffer) => {
-      if (!this.isBindingActive(binding) || clientSocket.destroyed) {
-        upstream.destroy();
-        if (!clientSocket.destroyed) clientSocket.destroy();
-        return;
-      }
-      if (head.length > 0) {
-        bytesSent += head.length;
-        if (!this.recordBytes(binding, "tunnel", head.length, "egress")) {
-          finalize(413, false, "max_bytes_exceeded");
-          clientSocket.destroy();
-          upstream.destroy();
-          return;
-        }
-      }
-      if (initialUpstreamBytes && initialUpstreamBytes.length > 0) {
-        bytesReceived += initialUpstreamBytes.length;
-        if (!this.recordBytes(binding, "tunnel", initialUpstreamBytes.length, "ingress")) {
-          finalize(413, false, "max_bytes_exceeded");
-          clientSocket.destroy();
-          upstream.destroy();
-          return;
-        }
-      }
-
-      tunnelEstablished = true;
-      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (initialUpstreamBytes && initialUpstreamBytes.length > 0) {
-        clientSocket.write(initialUpstreamBytes);
-      }
-      const relay = (first: Buffer): void => {
-        const sniffed = first.length - head.length;
-        if (sniffed > 0) {
-          bytesSent += sniffed;
-          if (!this.recordBytes(binding, "tunnel", sniffed, "egress")) {
-            clientSocket.destroy();
-            upstream.destroy();
-            return;
-          }
-        }
-        if (first.length > 0) upstream.write(first);
-
-        clientSocket.on("data", (chunk: Buffer) => {
-          bytesSent += chunk.length;
-          if (!this.recordBytes(binding, "tunnel", chunk.length, "egress")) {
-            clientSocket.destroy();
-            upstream.destroy();
-          }
-        });
-        upstream.on("data", (chunk: Buffer) => {
-          bytesReceived += chunk.length;
-          if (!this.recordBytes(binding, "tunnel", chunk.length, "ingress")) {
-            clientSocket.destroy();
-            upstream.destroy();
-          }
-        });
-
-        clientSocket.pipe(upstream);
-        upstream.pipe(clientSocket);
-      };
-
-      // Chrome tunnels `ws://` as plaintext HTTP inside CONNECT, and WebSocket frames cannot be scanned, so
-      // a plaintext tunnel to an origin where any secret is out of scope is refused. TLS tunnels pass; the
-      // control's CSP refuses `wss:` to those origins in the page.
-      // A `readOnly` policy also sniffs plaintext tunnels: `ws://` upgrades and non-GET/HEAD/OPTIONS are refused.
-      const vault = this.#activeVault();
-      const vaultAllows = !vault || vault.allowsWebSocket(`ws://${authority}`);
-      const readOnly = binding.policy.readOnly === true;
-      if (vaultAllows && !readOnly) {
-        relay(head);
-        return;
-      }
-      gatePlaintextTunnel(clientSocket, head, relay, (first) => {
-        const { method, upgrade } = tunnelledRequestHead(first);
-        if (readOnly && isReadOnlyViolation(method, upgrade)) {
-          this.#recordRefusal(binding, { ...ctx, method: method || "CONNECT" }, READ_ONLY_EGRESS_BLOCKED);
-        } else if (vaultAllows) {
-          relay(first);
-          return;
-        } else {
-          const event = vault ? inspectTunnelledRequest(vault, authority, first) : null;
-          if (event) this.#recordExfil(binding, ctx, event);
-          else this.#refuseSecretWebSocket(binding, ctx);
-        }
-        recorded = true;
-        clientSocket.destroy();
-        upstream.destroy();
-      });
-    };
-
     const proxyCandidates: readonly (ParsedUpstreamProxy | null)[] = proxy
       ? [proxy, ...this.#fallbackProxies]
       : [null];
-    let activeUpstream: net.Socket | null = null;
-    const triggeredFailoverReasons: string[] = [];
+    const tunnel: Tunnel = {
+      clientSocket,
+      binding,
+      head,
+      authority,
+      ctx,
+      validation,
+      proxyCandidates,
+      triggeredFailoverReasons: [],
+      activeUpstream: null,
+      bytesSent: 0,
+      bytesReceived: 0,
+      recorded: false,
+      tunnelEstablished: false,
+    };
+    clientSocket.once("close", () => {
+      if (tunnel.tunnelEstablished) this.finalizeTunnel(tunnel, 200);
+      if (tunnel.activeUpstream && !tunnel.activeUpstream.destroyed) tunnel.activeUpstream.destroy();
+    });
+    this.dialTunnel(tunnel, 0);
+  }
+  private finalizeTunnel(tunnel: Tunnel, status: number, allowed = true, blockedReason?: string) {
+    const { binding, ctx, bytesSent, bytesReceived } = tunnel;
+    if (tunnel.recorded) return;
+    tunnel.recorded = true;
+    if (!this.isBindingActive(binding)) return;
+    this.pushReceipt(binding, {
+      ...receiptBase(binding, ctx),
+      status,
+      allowed,
+      ...(blockedReason ? { blockedReason } : {}),
+      bytesSent,
+      bytesReceived,
+      responseHeaders: {},
+    });
+  }
+  private relayTunnel(tunnel: Tunnel, upstream: net.Socket, initialUpstreamBytes?: Buffer) {
+    const { binding, clientSocket, head, authority, ctx } = tunnel;
+    if (!this.isBindingActive(binding) || clientSocket.destroyed) {
+      upstream.destroy();
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      return;
+    }
+    if (head.length > 0) {
+      tunnel.bytesSent += head.length;
+      if (!this.recordBytes(binding, "tunnel", head.length, "egress")) {
+        this.finalizeTunnel(tunnel, 413, false, "max_bytes_exceeded");
+        clientSocket.destroy();
+        upstream.destroy();
+        return;
+      }
+    }
+    if (initialUpstreamBytes && initialUpstreamBytes.length > 0) {
+      tunnel.bytesReceived += initialUpstreamBytes.length;
+      if (!this.recordBytes(binding, "tunnel", initialUpstreamBytes.length, "ingress")) {
+        this.finalizeTunnel(tunnel, 413, false, "max_bytes_exceeded");
+        clientSocket.destroy();
+        upstream.destroy();
+        return;
+      }
+    }
 
-    const dialConnectCandidate = (attemptIdx: number): void => {
+    tunnel.tunnelEstablished = true;
+    clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (initialUpstreamBytes && initialUpstreamBytes.length > 0) {
+      clientSocket.write(initialUpstreamBytes);
+    }
+    const relay = (first: Buffer): void => {
+      const sniffed = first.length - head.length;
+      if (sniffed > 0) {
+        tunnel.bytesSent += sniffed;
+        if (!this.recordBytes(binding, "tunnel", sniffed, "egress")) {
+          clientSocket.destroy();
+          upstream.destroy();
+          return;
+        }
+      }
+      if (first.length > 0) upstream.write(first);
+
+      clientSocket.on("data", (chunk: Buffer) => {
+        tunnel.bytesSent += chunk.length;
+        if (!this.recordBytes(binding, "tunnel", chunk.length, "egress")) {
+          clientSocket.destroy();
+          upstream.destroy();
+        }
+      });
+      upstream.on("data", (chunk: Buffer) => {
+        tunnel.bytesReceived += chunk.length;
+        if (!this.recordBytes(binding, "tunnel", chunk.length, "ingress")) {
+          clientSocket.destroy();
+          upstream.destroy();
+        }
+      });
+
+      clientSocket.pipe(upstream);
+      upstream.pipe(clientSocket);
+    };
+
+    // Chrome tunnels `ws://` as plaintext HTTP inside CONNECT, and WebSocket frames cannot be scanned, so
+    // a plaintext tunnel to an origin where any secret is out of scope is refused. TLS tunnels pass; the
+    // control's CSP refuses `wss:` to those origins in the page.
+    // A `readOnly` policy also sniffs plaintext tunnels: `ws://` upgrades and non-GET/HEAD/OPTIONS are refused.
+    const vault = this.#activeVault();
+    const vaultAllows = !vault || vault.allowsWebSocket(`ws://${authority}`);
+    const readOnly = binding.policy.readOnly === true;
+    if (vaultAllows && !readOnly) {
+      relay(head);
+      return;
+    }
+    gatePlaintextTunnel(clientSocket, head, relay, (first) => {
+      const { method, upgrade } = tunnelledRequestHead(first);
+      if (readOnly && isReadOnlyViolation(method, upgrade)) {
+        this.#recordRefusal(binding, { ...ctx, method: method || "CONNECT" }, READ_ONLY_EGRESS_BLOCKED);
+      } else if (vaultAllows) {
+        relay(first);
+        return;
+      } else {
+        const event = vault ? inspectTunnelledRequest(vault, authority, first) : null;
+        if (event) this.#recordExfil(binding, ctx, event);
+        else this.#refuseSecretWebSocket(binding, ctx);
+      }
+      tunnel.recorded = true;
+      clientSocket.destroy();
+      upstream.destroy();
+    });
+  }
+  private dialTunnel(tunnel: Tunnel, attemptIdx: number) {
+    const {
+      binding,
+      clientSocket,
+      validation,
+      ctx: { target },
+    } = tunnel;
+    if (!this.isBindingActive(binding) || clientSocket.destroyed) {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      return;
+    }
+    const candidate = tunnel.proxyCandidates[attemptIdx] ?? null;
+    const attempt = { failingOver: false };
+
+    const upstream: net.Socket = candidate
+      ? candidate.protocol === "https:"
+        ? tls.connect({
+            host: candidate.hostname,
+            port: candidate.port,
+            ...(net.isIP(candidate.hostname) === 0 ? { servername: candidate.hostname } : {}),
+            ...(this.#upstreamProxyCa ? { ca: this.#upstreamProxyCa } : {}),
+          })
+        : net.connect({
+            host: candidate.hostname,
+            port: candidate.port,
+          })
+      : net.connect({
+          host: validation.ip,
+          port: target.port,
+          family: validation.family,
+        });
+
+    tunnel.activeUpstream = upstream;
+    this.trackSocket(upstream);
+    upstream.setTimeout(this.upstreamTimeoutMs, () => {
+      if (attempt.failingOver) return;
+      if (!tunnel.tunnelEstablished) {
+        const reason = candidate ? "upstream_proxy_timeout" : "upstream_timeout";
+        this.finalizeTunnel(tunnel, 504, false, reason);
+        if (!clientSocket.destroyed) {
+          clientSocket.end(
+            `HTTP/1.1 504 Gateway Timeout\r\nX-Belljar-Egress: ${reason}\r\nContent-Length: 0\r\n\r\n`,
+          );
+        }
+      }
+      upstream.destroy();
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    });
+
+    if (!candidate) upstream.once("connect", () => this.relayTunnel(tunnel, upstream));
+    else this.negotiateTunnel(tunnel, attemptIdx, candidate, upstream, attempt);
+    upstream.once("error", (err) => {
+      if (attempt.failingOver) return;
+      const reason = sanitizeUpstreamErrorReason(err, candidate !== null);
+      this.finalizeTunnel(tunnel, 502, false, reason);
+      if (!clientSocket.destroyed) {
+        clientSocket.end(
+          `HTTP/1.1 502 Bad Gateway\r\nX-Belljar-Egress: ${reason}\r\nContent-Length: 0\r\n\r\n`,
+        );
+      }
+    });
+
+    upstream.once("close", () => {
+      if (attempt.failingOver) return;
+      if (tunnel.tunnelEstablished) {
+        this.finalizeTunnel(tunnel, 200);
+      } else {
+        this.finalizeTunnel(
+          tunnel,
+          502,
+          false,
+          candidate ? "upstream_proxy_connect_failed" : "upstream_closed",
+        );
+      }
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    });
+  }
+  private negotiateTunnel(
+    tunnel: Tunnel,
+    attemptIdx: number,
+    candidate: ParsedUpstreamProxy,
+    upstream: net.Socket,
+    attempt: { failingOver: boolean },
+  ) {
+    const {
+      binding,
+      clientSocket,
+      validation,
+      ctx: { target },
+    } = tunnel;
+    const connectEvent = candidate.protocol === "https:" ? "secureConnect" : "connect";
+    upstream.once(connectEvent, () => {
       if (!this.isBindingActive(binding) || clientSocket.destroyed) {
+        upstream.destroy();
         if (!clientSocket.destroyed) clientSocket.destroy();
         return;
       }
-      const candidate = proxyCandidates[attemptIdx] ?? null;
-      let failingOver = false;
+      const connectAuthority = candidate.allowUpstreamHostnameResolution
+        ? `${formatAuthorityHost(target.hostname)}:${target.port}`
+        : `${formatAuthorityHost(validation.ip)}:${target.port}`;
+      const reqLines = [`CONNECT ${connectAuthority} HTTP/1.1`, `Host: ${connectAuthority}`];
+      if (candidate.proxyAuthHeader) {
+        reqLines.push(`Proxy-Authorization: ${candidate.proxyAuthHeader}`);
+      }
+      reqLines.push("Proxy-Connection: Keep-Alive", "", "");
+      upstream.write(reqLines.join("\r\n"));
 
-      const upstream: net.Socket = candidate
-        ? candidate.protocol === "https:"
-          ? tls.connect({
-              host: candidate.hostname,
-              port: candidate.port,
-              ...(net.isIP(candidate.hostname) === 0 ? { servername: candidate.hostname } : {}),
-              ...(this.#upstreamProxyCa ? { ca: this.#upstreamProxyCa } : {}),
-            })
-          : net.connect({
-              host: candidate.hostname,
-              port: candidate.port,
-            })
-        : net.connect({
-            host: validation.ip,
-            port: target.port,
-            family: validation.family,
-          });
-
-      activeUpstream = upstream;
-      this.trackSocket(upstream);
-      upstream.setTimeout(this.upstreamTimeoutMs, () => {
-        if (failingOver) return;
-        if (!tunnelEstablished) {
-          const reason = candidate ? "upstream_proxy_timeout" : "upstream_timeout";
-          finalize(504, false, reason);
-          if (!clientSocket.destroyed) {
-            clientSocket.end(
-              `HTTP/1.1 504 Gateway Timeout\r\nX-Belljar-Egress: ${reason}\r\nContent-Length: 0\r\n\r\n`,
-            );
-          }
+      let handshakeBuf: Buffer = Buffer.alloc(0);
+      const onHandshakeData = (chunk: Buffer) => {
+        if (!this.isBindingActive(binding)) {
+          upstream.off("data", onHandshakeData);
+          upstream.destroy();
+          if (!clientSocket.destroyed) clientSocket.destroy();
+          return;
         }
-        upstream.destroy();
-        if (!clientSocket.destroyed) clientSocket.destroy();
-      });
-
-      if (!candidate) {
-        upstream.once("connect", () => {
-          startBidirectionalRelay(upstream);
-        });
-      } else {
-        const connectEvent = candidate.protocol === "https:" ? "secureConnect" : "connect";
-        upstream.once(connectEvent, () => {
-          if (!this.isBindingActive(binding) || clientSocket.destroyed) {
+        handshakeBuf = Buffer.concat([handshakeBuf, chunk]);
+        const headerEnd = handshakeBuf.indexOf("\r\n\r\n");
+        if (headerEnd === -1) {
+          if (handshakeBuf.length > 16_384) {
+            upstream.off("data", onHandshakeData);
+            this.finalizeTunnel(tunnel, 502, false, "upstream_proxy_connect_failed");
+            if (!clientSocket.destroyed) {
+              clientSocket.end(
+                "HTTP/1.1 502 Bad Gateway\r\nX-Belljar-Egress: upstream_proxy_connect_failed\r\nContent-Length: 0\r\n\r\n",
+              );
+            }
             upstream.destroy();
-            if (!clientSocket.destroyed) clientSocket.destroy();
+          }
+          return;
+        }
+
+        upstream.off("data", onHandshakeData);
+        const headerText = handshakeBuf.subarray(0, headerEnd).toString("latin1");
+        const statusLine = headerText.split("\r\n")[0] ?? "";
+        const match = /^HTTP\/1\.[01]\s+(\d{3})/i.exec(statusLine);
+        const statusStr = match?.[1];
+        const parsedStatus = statusStr !== undefined ? Number.parseInt(statusStr, 10) : null;
+        if (parsedStatus !== 200) {
+          const reason =
+            parsedStatus !== null && parsedStatus >= 100 && parsedStatus <= 599
+              ? `upstream_proxy_connect_${parsedStatus}`
+              : "upstream_proxy_connect_failed";
+          // Automatic failover on upstream proxy CONNECT refusal (403/522/502) BEFORE touching destination origin!
+          if (
+            parsedStatus !== null &&
+            FAILOVER_CONNECT_STATUSES.has(parsedStatus) &&
+            attemptIdx + 1 < tunnel.proxyCandidates.length &&
+            this.isBindingActive(binding) &&
+            !clientSocket.destroyed
+          ) {
+            attempt.failingOver = true;
+            tunnel.triggeredFailoverReasons.push(reason);
+            this.proxyFailovers += 1;
+            if (!this.failoverReasons.includes(reason)) {
+              this.failoverReasons.push(reason);
+            }
+            const nextCandidate = tunnel.proxyCandidates[attemptIdx + 1];
+            if (nextCandidate?.label) {
+              this.failoverTargetLabel = nextCandidate.label;
+            }
+            upstream.destroy();
+            this.dialTunnel(tunnel, attemptIdx + 1);
             return;
           }
-          const connectAuthority = candidate.allowUpstreamHostnameResolution
-            ? `${formatAuthorityHost(target.hostname)}:${target.port}`
-            : `${formatAuthorityHost(validation.ip)}:${target.port}`;
-          const reqLines = [`CONNECT ${connectAuthority} HTTP/1.1`, `Host: ${connectAuthority}`];
-          if (candidate.proxyAuthHeader) {
-            reqLines.push(`Proxy-Authorization: ${candidate.proxyAuthHeader}`);
+          this.finalizeTunnel(tunnel, 502, false, reason);
+          if (!clientSocket.destroyed) {
+            clientSocket.end(
+              `HTTP/1.1 502 Bad Gateway\r\nX-Belljar-Egress: ${reason}\r\nContent-Length: 0\r\n\r\n`,
+            );
           }
-          reqLines.push("Proxy-Connection: Keep-Alive", "", "");
-          upstream.write(reqLines.join("\r\n"));
-
-          let handshakeBuf: Buffer = Buffer.alloc(0);
-          const onHandshakeData = (chunk: Buffer) => {
-            if (!this.isBindingActive(binding)) {
-              upstream.off("data", onHandshakeData);
-              upstream.destroy();
-              if (!clientSocket.destroyed) clientSocket.destroy();
-              return;
-            }
-            handshakeBuf = Buffer.concat([handshakeBuf, chunk]);
-            const headerEnd = handshakeBuf.indexOf("\r\n\r\n");
-            if (headerEnd === -1) {
-              if (handshakeBuf.length > 16_384) {
-                upstream.off("data", onHandshakeData);
-                finalize(502, false, "upstream_proxy_connect_failed");
-                if (!clientSocket.destroyed) {
-                  clientSocket.end(
-                    "HTTP/1.1 502 Bad Gateway\r\nX-Belljar-Egress: upstream_proxy_connect_failed\r\nContent-Length: 0\r\n\r\n",
-                  );
-                }
-                upstream.destroy();
-              }
-              return;
-            }
-
-            upstream.off("data", onHandshakeData);
-            const headerText = handshakeBuf.subarray(0, headerEnd).toString("latin1");
-            const statusLine = headerText.split("\r\n")[0] ?? "";
-            const match = /^HTTP\/1\.[01]\s+(\d{3})/i.exec(statusLine);
-            const statusStr = match?.[1];
-            const parsedStatus = statusStr !== undefined ? Number.parseInt(statusStr, 10) : null;
-            if (parsedStatus !== 200) {
-              const reason =
-                parsedStatus !== null && parsedStatus >= 100 && parsedStatus <= 599
-                  ? `upstream_proxy_connect_${parsedStatus}`
-                  : "upstream_proxy_connect_failed";
-              // Automatic failover on upstream proxy CONNECT refusal (403/522/502) BEFORE touching destination origin!
-              if (
-                parsedStatus !== null &&
-                FAILOVER_CONNECT_STATUSES.has(parsedStatus) &&
-                attemptIdx + 1 < proxyCandidates.length &&
-                this.isBindingActive(binding) &&
-                !clientSocket.destroyed
-              ) {
-                failingOver = true;
-                triggeredFailoverReasons.push(reason);
-                this.proxyFailovers += 1;
-                if (!this.failoverReasons.includes(reason)) {
-                  this.failoverReasons.push(reason);
-                }
-                const nextCandidate = proxyCandidates[attemptIdx + 1];
-                if (nextCandidate?.label) {
-                  this.failoverTargetLabel = nextCandidate.label;
-                }
-                upstream.destroy();
-                dialConnectCandidate(attemptIdx + 1);
-                return;
-              }
-              finalize(502, false, reason);
-              if (!clientSocket.destroyed) {
-                clientSocket.end(
-                  `HTTP/1.1 502 Bad Gateway\r\nX-Belljar-Egress: ${reason}\r\nContent-Length: 0\r\n\r\n`,
-                );
-              }
-              upstream.destroy();
-              return;
-            }
-
-            if (attemptIdx > 0) {
-              this.failoverTargetLabel = candidate.label;
-              for (const r of triggeredFailoverReasons) {
-                if (!this.failoverReasons.includes(r)) {
-                  this.failoverReasons.push(r);
-                }
-              }
-            }
-            const leftover = handshakeBuf.subarray(headerEnd + 4);
-            startBidirectionalRelay(upstream, leftover.length > 0 ? leftover : undefined);
-          };
-          upstream.on("data", onHandshakeData);
-        });
-      }
-
-      upstream.once("error", (err) => {
-        if (failingOver) return;
-        const reason = sanitizeUpstreamErrorReason(err, candidate !== null);
-        finalize(502, false, reason);
-        if (!clientSocket.destroyed) {
-          clientSocket.end(
-            `HTTP/1.1 502 Bad Gateway\r\nX-Belljar-Egress: ${reason}\r\nContent-Length: 0\r\n\r\n`,
-          );
+          upstream.destroy();
+          return;
         }
-      });
 
-      upstream.once("close", () => {
-        if (failingOver) return;
-        if (tunnelEstablished) {
-          finalize(200);
-        } else {
-          finalize(502, false, candidate ? "upstream_proxy_connect_failed" : "upstream_closed");
+        if (attemptIdx > 0) {
+          this.failoverTargetLabel = candidate.label;
+          for (const r of tunnel.triggeredFailoverReasons) {
+            if (!this.failoverReasons.includes(r)) {
+              this.failoverReasons.push(r);
+            }
+          }
         }
-        if (!clientSocket.destroyed) clientSocket.destroy();
-      });
-    };
-
-    clientSocket.once("close", () => {
-      if (tunnelEstablished) {
-        finalize(200);
-      }
-      if (activeUpstream && !activeUpstream.destroyed) activeUpstream.destroy();
+        const leftover = handshakeBuf.subarray(headerEnd + 4);
+        this.relayTunnel(tunnel, upstream, leftover.length > 0 ? leftover : undefined);
+      };
+      upstream.on("data", onHandshakeData);
     });
-
-    dialConnectCandidate(0);
   }
 }

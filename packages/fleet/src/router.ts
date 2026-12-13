@@ -13,7 +13,6 @@ import type {
   AcceptedIntentMeta,
   CreateIntentRecord,
   CreateIntentStore,
-  CreateIntentStoreOptions,
   PlacementAttempt,
 } from "./intent-rules.ts";
 import { SqliteCreateIntentStore } from "./intents.ts";
@@ -24,7 +23,7 @@ import {
   NodeClient,
   type PlaceResult,
 } from "./node-client.ts";
-import { type FleetNodeConfig, NodePlacementPool } from "./placement.ts";
+import { NodePlacementPool } from "./placement.ts";
 import {
   DEFAULT_RECONCILE_BATCH_SIZE,
   DEFAULT_RECONCILE_CLAIM_TTL_MS,
@@ -67,53 +66,9 @@ export {
   type FleetRouterMetricsSnapshot,
 } from "./router-server.ts";
 
-export interface RoutedOwner {
-  readonly nodeId: string;
-  readonly bootId: string;
-  readonly leaseId: string;
-  readonly origin: URL;
-}
+import type { FleetRouterOptions, RoutedOwner } from "./router-config.ts";
 
-export interface FleetRouterOptions {
-  nodes: readonly FleetNodeConfig[];
-  keyring?: RouteTokenKeyring;
-  routeSecret?: string;
-  intentStore?: CreateIntentStore;
-  intentsDbPath?: string;
-  intentStoreOptions?: CreateIntentStoreOptions;
-  /**
-   * Optional service token used by the router to authenticate to daemons with an
-   * HMAC-signed `X-Belljar-Principal` header instead of forwarding raw client API keys.
-   */
-  nodeServiceToken?: string;
-  /**
-   * Explicit opt-in allowing plaintext `http://` to non-loopback node origins.
-   * Disabled by default (only `https://` or loopback `http://` is permitted).
-   */
-  allowInsecureNodeTransport?: boolean;
-  pollIntervalMs?: number;
-  staleAfterMs?: number;
-  probeTimeoutMs?: number;
-  createTimeoutMs?: number;
-  maxSpilloverHosts?: number;
-  handleHorizonMs?: number;
-  /** Unique identifier for this router replica (used as reconciler `claimOwner`). */
-  routerId?: string;
-  /**
-   * Periodic stale-pending reconciliation interval in milliseconds.
-   * Enabled automatically (`DEFAULT_RECONCILE_INTERVAL_MS`) when `intentStore`
-   * supports `claimStalePendingIntents`. Pass `0` to disable.
-   */
-  reconcileIntervalMs?: number;
-  /** Age in milliseconds before an untouched `pending` intent is reclaimed. */
-  reconcileStaleAfterMs?: number;
-  /** Duration in milliseconds of a reconciler's durable fenced claim lease. */
-  reconcileClaimTtlMs?: number;
-  /** Max stale pending intents claimed per reconciliation pass. */
-  reconcileBatchSize?: number;
-  fetch?: typeof globalThis.fetch;
-}
-
+export type { FleetRouterOptions, RoutedOwner } from "./router-config.ts";
 export function generateDefaultRouterId(): string {
   return `${osHostname()}:${process.pid}:${randomBytes(4).toString("hex")}`;
 }
@@ -122,6 +77,21 @@ function newAttemptId(): string {
   return `att_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
 }
 
+interface PlacementRequest {
+  actor: AuthenticatedPrincipal;
+  spec: CreateLease;
+  bearerToken: string;
+  waitMs: number;
+  key: Pick<CreateIntentRecord, "principalId" | "credentialId" | "idempotencyKey">;
+  readIntent: () => Promise<CreateIntentRecord | null>;
+  bindInitial: (
+    intent: CreateIntentRecord,
+    minRetryAfterMs: number | undefined,
+  ) => Promise<CreateIntentRecord | PlaceResult | null>;
+  refuse: (reason: string, retryAfterMs: number) => PlaceResult;
+  errored: (code: WireErrorCode, reason: string) => PlaceResult;
+  lost: PlaceResult;
+}
 export class FleetRouter {
   readonly routerId: string;
   readonly pool: NodePlacementPool;
@@ -473,7 +443,82 @@ export class FleetRouter {
     }
 
     const reservedIncarnationId = reserved.record.incarnationId;
-    let seed: CreateIntentRecord | null = reserved.record;
+
+    const bindInitial = async (
+      intent: CreateIntentRecord,
+      minRetryAfterMs: number | undefined,
+    ): Promise<CreateIntentRecord | PlaceResult | null> => {
+      const candidate = this.pool.selectCandidate(spec, new Set(intent.triedNodes));
+      if (!candidate) {
+        const retryAfterMs = minRetryAfterMs ?? 1_000;
+        const refused = await this.intentStore.markTerminalRefusal({
+          ...key,
+          incarnationId: intent.incarnationId,
+          expectedAttemptSeq: intent.attemptSeq,
+          reason: "no_eligible_nodes",
+          retryAfterMs,
+        });
+        // Not refused: another replica bound or resolved this intent concurrently; follow it.
+        if (!refused) return null;
+        return refuse("no_eligible_nodes", retryAfterMs);
+      }
+
+      const bound = await this.intentStore.bindAttempt({
+        ...key,
+        incarnationId: intent.incarnationId,
+        expectedAttemptSeq: intent.attemptSeq,
+        attempt: { nodeId: candidate.nodeId, bootId: candidate.bootId, attemptId: newAttemptId() },
+      });
+      if (!bound) {
+        const afterBind = await readIntent();
+        if (
+          !afterBind ||
+          afterBind.incarnationId !== reservedIncarnationId ||
+          afterBind.claimOwner ||
+          (afterBind.state === "pending" && !afterBind.attempt)
+        ) {
+          return errored(
+            "placement_unknown",
+            afterBind?.claimOwner ? "intent_reconciliation_in_progress" : "intent_bind_failed",
+          );
+        }
+        // Another router replica won the CAS on the same incarnation; loop and follow their attempt/state.
+        return null;
+      }
+      return bound;
+    };
+    return this.drivePlacement(reserved.record, {
+      actor,
+      spec,
+      bearerToken: options.bearerToken,
+      waitMs,
+      key,
+      readIntent,
+      bindInitial,
+      refuse,
+      errored,
+      lost,
+    });
+  }
+  private async sendPlacement(ctx: PlacementRequest, origin: URL, attempt: PlacementAttempt, warm: boolean) {
+    const release = this.pool.beginCreate(attempt.nodeId, warm);
+    try {
+      return await this.nodes.sendCreate({
+        origin,
+        attempt,
+        actor: ctx.actor,
+        bearerToken: ctx.bearerToken,
+        spec: ctx.spec,
+        waitMs: ctx.waitMs,
+      });
+    } finally {
+      release();
+    }
+  }
+  private async drivePlacement(record: CreateIntentRecord, ctx: PlacementRequest): Promise<PlaceResult> {
+    const { actor, spec, bearerToken, waitMs, key, readIntent, bindInitial, refuse, errored, lost } = ctx;
+    const reservedIncarnationId = record.incarnationId;
+    let seed: CreateIntentRecord | null = record;
     let minRetryAfterMs: number | undefined;
 
     for (let step = 0; step < this.maxSpilloverHosts + 4; step++) {
@@ -485,7 +530,7 @@ export class FleetRouter {
         return errored("placement_unknown", "intent_incarnation_changed");
       }
       if (intent.state === "accepted") {
-        return this.replayAcceptedFromDaemon(actor, intent, spec, waitMs, options.bearerToken);
+        return this.replayAcceptedFromDaemon(actor, intent, spec, waitMs, bearerToken);
       }
       if (intent.state === "refused") {
         return refuse(intent.refusalReason ?? "capacity_refused", intent.retryAfterMs ?? 1_000);
@@ -495,44 +540,10 @@ export class FleetRouter {
 
       // Bind initial attempt if none bound yet
       if (!intent.attempt) {
-        const candidate = this.pool.selectCandidate(spec, new Set(intent.triedNodes));
-        if (!candidate) {
-          const retryAfterMs = minRetryAfterMs ?? 1_000;
-          const refused = await this.intentStore.markTerminalRefusal({
-            ...key,
-            incarnationId: intent.incarnationId,
-            expectedAttemptSeq: intent.attemptSeq,
-            reason: "no_eligible_nodes",
-            retryAfterMs,
-          });
-          // Not refused: another replica bound or resolved this intent concurrently; follow it.
-          if (!refused) continue;
-          return refuse("no_eligible_nodes", retryAfterMs);
-        }
-
-        const bound = await this.intentStore.bindAttempt({
-          ...key,
-          incarnationId: intent.incarnationId,
-          expectedAttemptSeq: intent.attemptSeq,
-          attempt: { nodeId: candidate.nodeId, bootId: candidate.bootId, attemptId: newAttemptId() },
-        });
-        if (!bound) {
-          const afterBind = await readIntent();
-          if (
-            !afterBind ||
-            afterBind.incarnationId !== reservedIncarnationId ||
-            afterBind.claimOwner ||
-            (afterBind.state === "pending" && !afterBind.attempt)
-          ) {
-            return errored(
-              "placement_unknown",
-              afterBind?.claimOwner ? "intent_reconciliation_in_progress" : "intent_bind_failed",
-            );
-          }
-          // Another router replica won the CAS on the same incarnation; loop and follow their attempt/state.
-          continue;
-        }
-        intent = bound;
+        const claim = await bindInitial(intent, minRetryAfterMs);
+        if (!claim) continue;
+        if ("ok" in claim) return claim;
+        intent = claim;
       }
 
       const activeAttempt = intent.attempt;
@@ -551,22 +562,7 @@ export class FleetRouter {
       const liveCap = this.pool.getNodeCapacity(activeAttempt.nodeId);
       const liveBootId = liveCap?.bootId ?? activeAttempt.bootId;
       const attemptingWarm = Boolean(liveCap && liveCap.warmSlots > 0);
-      const releaseInFlight = this.pool.beginCreate(activeAttempt.nodeId, attemptingWarm);
-
-      let outcome: Awaited<ReturnType<typeof this.nodes.sendCreate>>;
-      try {
-        outcome = await this.nodes.sendCreate({
-          origin,
-          attempt: activeAttempt,
-          actor,
-          bearerToken: options.bearerToken,
-          spec,
-          waitMs,
-        });
-      } finally {
-        releaseInFlight();
-      }
-
+      const outcome = await this.sendPlacement(ctx, origin, activeAttempt, attemptingWarm);
       if (outcome.kind === "accepted") {
         this.pool.recordAcceptedCreate(activeAttempt.nodeId, attemptingWarm);
         const servingBootId = outcome.reply.bootId ?? liveBootId;
@@ -602,7 +598,7 @@ export class FleetRouter {
           leaseId: createdLeaseId,
           generation: createdGeneration,
           actor,
-          bearerToken: options.bearerToken,
+          bearerToken,
         });
         return errored("placement_unknown", "intent_claim_conflict");
       }

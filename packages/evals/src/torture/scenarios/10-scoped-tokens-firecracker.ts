@@ -14,7 +14,9 @@ import {
   signCohortManifest,
 } from "@belljar/sandbox";
 import { createMockFirecrackerSpawner } from "@belljar/sandbox/testing";
-import { assert, type TortureScenario } from "../context.ts";
+import type { BelljarBrowser } from "@belljar/sdk";
+import type { EvalFixtureCluster } from "../../fixtures.ts";
+import { assert, type TortureContext, type TortureScenario } from "../context.ts";
 
 export const scopedTokensFirecrackerScenario: TortureScenario = {
   id: 10,
@@ -23,101 +25,7 @@ export const scopedTokensFirecrackerScenario: TortureScenario = {
     const { browser, cluster } = ctx;
 
     // Part A: LocalLeaseProvider scoped control tokens (opaque leaseId, observer, expired, revoked)
-    const deadline = Date.now() + 15_000;
-    const pending = await browser.provider.acquire(
-      {
-        principalId: "eval-token-sec",
-        engineDigest: browser.engineInfo?.digest ?? "external",
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
-        egressPolicy: { allowLoopbackOrigins: [cluster.primaryOrigin] },
-        deadlineMs: deadline,
-      },
-      "eval-token-req-1",
-      deadline,
-    );
-    assert(pending.ok, "Acquire must succeed for scoped token eval");
-    const { lease, controlToken } = await browser.provider.ready(pending);
-    try {
-      assert(
-        !JSON.stringify(lease).includes(controlToken.token),
-        "Raw control token leaked into serialized lease!",
-      );
-      const opaqueLease = JSON.parse(JSON.stringify(lease)) as typeof lease;
-
-      // Reject opaque leaseId alone (no token)
-      let opaqueRejected = false;
-      try {
-        await browser.provider.openControl(opaqueLease, "read");
-      } catch (err) {
-        opaqueRejected = err instanceof ControlAuthError && err.reason === "missing_control_token";
-      }
-      assert(opaqueRejected, "Opaque leaseId without control token MUST be rejected");
-
-      // Owner attach works; second concurrent owner MUST be rejected
-      const ownerCtrl = await browser.provider.openControl(opaqueLease, "full", {
-        token: controlToken.token,
-      });
-      const nav = await ownerCtrl.navigate(`${cluster.primaryOrigin}/bench`, { waitUntil: "load" });
-      assert(nav.receipt.outcome === "ok", "Owner navigation must succeed");
-
-      let secondOwnerRejected = false;
-      try {
-        await browser.provider.openControl(opaqueLease, "full", { token: controlToken.token });
-      } catch (err) {
-        secondOwnerRejected = err instanceof ControlAuthError && err.reason === "owner_already_attached";
-      }
-      assert(secondOwnerRejected, "Concurrent second mutation owner MUST be rejected");
-
-      // Observer token: read allowed, mutation rejected!
-      assert(
-        browser.provider.issueControlToken && browser.provider.revokeControlToken,
-        "Provider must support token lifecycle",
-      );
-      const observerTok = browser.provider.issueControlToken(lease.leaseId, lease.generation, {
-        role: "observer",
-        capability: "read",
-      });
-      const obsCtrl = await browser.provider.openControl(opaqueLease, "read", { token: observerTok.token });
-      assert((await obsCtrl.queryText("h1"))?.includes("Bench"), "Observer read must succeed");
-
-      let observerMutRejected = false;
-      try {
-        await obsCtrl.navigate(`${cluster.primaryOrigin}/spa`);
-      } catch (err) {
-        observerMutRejected = err instanceof ControlAuthError && err.reason === "observer_mutation_forbidden";
-      }
-      assert(observerMutRejected, "Observer navigate mutation MUST be rejected");
-
-      // Expired token rejected
-      const expiredTok = browser.provider.issueControlToken(lease.leaseId, lease.generation, {
-        role: "observer",
-        capability: "read",
-        ttlMs: -5,
-      });
-      let expiredRejected = false;
-      try {
-        await browser.provider.openControl(opaqueLease, "read", { token: expiredTok.token });
-      } catch (err) {
-        expiredRejected = err instanceof ControlAuthError && err.reason === "token_expired";
-      }
-      assert(expiredRejected, "Expired token MUST be rejected");
-
-      // Revoked token rejected
-      assert(
-        browser.provider.revokeControlToken(lease.leaseId, observerTok.tokenId),
-        "Revoke must return true",
-      );
-      let revokedRejected = false;
-      try {
-        await browser.provider.openControl(opaqueLease, "read", { token: observerTok.token });
-      } catch (err) {
-        revokedRejected = err instanceof ControlAuthError && err.reason === "token_revoked";
-      }
-      assert(revokedRejected, "Revoked token MUST be rejected");
-    } finally {
-      const ret = await browser.provider.end(lease.leaseId, lease.generation, "completed");
-      ctx.trackReapedPid(ret.reapedPid);
-    }
+    await verifyScopedTokens(browser, cluster, ctx);
 
     // Part B: Firecracker UDS/vsock rebind + VMGenID fail-closed + digest mismatch
     const fcDir = mkdtempSync(join(tmpdir(), "belljar-eval-fc-"));
@@ -238,3 +146,101 @@ export const scopedTokensFirecrackerScenario: TortureScenario = {
     return "opaque-rejected observer-fenced expiry/revoke-enforced fc-vmgenid+manifest-fail-closed";
   },
 };
+
+async function verifyScopedTokens(browser: BelljarBrowser, cluster: EvalFixtureCluster, ctx: TortureContext) {
+  const deadline = Date.now() + 15000;
+  const pending = await browser.provider.acquire(
+    {
+      principalId: "eval-token-sec",
+      engineDigest: browser.engineInfo?.digest ?? "external",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
+      egressPolicy: { allowLoopbackOrigins: [cluster.primaryOrigin] },
+      deadlineMs: deadline,
+    },
+    "eval-token-req-1",
+    deadline,
+  );
+  assert(pending.ok, "Acquire must succeed for scoped token eval");
+  const { lease, controlToken } = await browser.provider.ready(pending);
+  try {
+    assert(
+      !JSON.stringify(lease).includes(controlToken.token),
+      "Raw control token leaked into serialized lease!",
+    );
+    const opaqueLease = JSON.parse(JSON.stringify(lease)) as typeof lease;
+
+    // Reject opaque leaseId alone (no token)
+    let opaqueRejected = false;
+    try {
+      await browser.provider.openControl(opaqueLease, "read");
+    } catch (err) {
+      opaqueRejected = err instanceof ControlAuthError && err.reason === "missing_control_token";
+    }
+    assert(opaqueRejected, "Opaque leaseId without control token MUST be rejected");
+
+    // Owner attach works; second concurrent owner MUST be rejected
+    const ownerCtrl = await browser.provider.openControl(opaqueLease, "full", {
+      token: controlToken.token,
+    });
+    const nav = await ownerCtrl.navigate(`${cluster.primaryOrigin}/bench`, { waitUntil: "load" });
+    assert(nav.receipt.outcome === "ok", "Owner navigation must succeed");
+
+    let secondOwnerRejected = false;
+    try {
+      await browser.provider.openControl(opaqueLease, "full", { token: controlToken.token });
+    } catch (err) {
+      secondOwnerRejected = err instanceof ControlAuthError && err.reason === "owner_already_attached";
+    }
+    assert(secondOwnerRejected, "Concurrent second mutation owner MUST be rejected");
+
+    // Observer token: read allowed, mutation rejected!
+    assert(
+      browser.provider.issueControlToken && browser.provider.revokeControlToken,
+      "Provider must support token lifecycle",
+    );
+    const observerTok = browser.provider.issueControlToken(lease.leaseId, lease.generation, {
+      role: "observer",
+      capability: "read",
+    });
+    const obsCtrl = await browser.provider.openControl(opaqueLease, "read", { token: observerTok.token });
+    assert((await obsCtrl.queryText("h1"))?.includes("Bench"), "Observer read must succeed");
+
+    let observerMutRejected = false;
+    try {
+      await obsCtrl.navigate(`${cluster.primaryOrigin}/spa`);
+    } catch (err) {
+      observerMutRejected = err instanceof ControlAuthError && err.reason === "observer_mutation_forbidden";
+    }
+    assert(observerMutRejected, "Observer navigate mutation MUST be rejected");
+
+    // Expired token rejected
+    const expiredTok = browser.provider.issueControlToken(lease.leaseId, lease.generation, {
+      role: "observer",
+      capability: "read",
+      ttlMs: -5,
+    });
+    let expiredRejected = false;
+    try {
+      await browser.provider.openControl(opaqueLease, "read", { token: expiredTok.token });
+    } catch (err) {
+      expiredRejected = err instanceof ControlAuthError && err.reason === "token_expired";
+    }
+    assert(expiredRejected, "Expired token MUST be rejected");
+
+    // Revoked token rejected
+    assert(
+      browser.provider.revokeControlToken(lease.leaseId, observerTok.tokenId),
+      "Revoke must return true",
+    );
+    let revokedRejected = false;
+    try {
+      await browser.provider.openControl(opaqueLease, "read", { token: observerTok.token });
+    } catch (err) {
+      revokedRejected = err instanceof ControlAuthError && err.reason === "token_revoked";
+    }
+    assert(revokedRejected, "Revoked token MUST be rejected");
+  } finally {
+    const ret = await browser.provider.end(lease.leaseId, lease.generation, "completed");
+    ctx.trackReapedPid(ret.reapedPid);
+  }
+}

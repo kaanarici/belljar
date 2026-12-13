@@ -43,7 +43,6 @@ import {
   applyCoherentIdentity,
   buildCoherentIdentity,
   type CoherentIdentity,
-  detectHostTimeZone,
   extractFullBrowserVersion,
   installWorkerIdentityAutoAttach,
 } from "./identity.ts";
@@ -54,6 +53,8 @@ import {
   refuseAcquire,
   singleFlightTeardown,
 } from "./lease-custody.ts";
+
+import { initializePage, makeRenderKey } from "./slot-setup.ts";
 
 interface BrowserSlot {
   readonly id: string;
@@ -119,34 +120,6 @@ export interface LocalLeaseProviderOptions {
    * so default process termination is never swallowed.
    */
   handleSignals?: boolean;
-}
-
-function makeRenderKey(
-  profile: RenderProfile,
-  spkiPins?: readonly string[],
-  graphicsMode?: ChromeGraphicsMode,
-  displayMode?: ChromeDisplayMode,
-  extraChromeArgs?: readonly string[],
-): string {
-  return JSON.stringify({
-    mode: displayMode === "xvfb" ? "xvfb" : displayMode === "headless" ? "headless-new" : profile.mode,
-    graphicsMode: graphicsMode ?? "default",
-    locale: profile.locale ?? "en-US",
-    ...(profile.acceptLanguage ? { acceptLanguage: profile.acceptLanguage } : {}),
-    timeZone: profile.timeZone ?? detectHostTimeZone(),
-    spkiPins: [...(spkiPins ?? [])].sort(),
-    viewport: profile.viewport ?? { width: 1280, height: 720 },
-    ...(profile.screen ? { screen: profile.screen } : {}),
-    ...(profile.windowPosition ? { windowPosition: profile.windowPosition } : {}),
-    ...(profile.mobile ? { mobile: true } : {}),
-    ...(profile.platform
-      ? {
-          platformOs: profile.platform.os,
-          ...(profile.platform.userAgentTemplate ? { uaTpl: profile.platform.userAgentTemplate } : {}),
-        }
-      : {}),
-    ...(extraChromeArgs && extraChromeArgs.length > 0 ? { extraChromeArgs: [...extraChromeArgs] } : {}),
-  });
 }
 
 export class LocalLeaseProvider implements LeaseProvider {
@@ -458,49 +431,7 @@ export class LocalLeaseProvider implements LeaseProvider {
     const cdp = new QuietCdpClient(transport);
 
     try {
-      const version = await cdp.send<{ product: string; userAgent: string }>(
-        "Browser.getVersion",
-        undefined,
-        nextSendOptions(),
-      );
-      const targets = await cdp.send<{
-        targetInfos: Array<{ targetId: string; type: string; url: string }>;
-      }>("Target.getTargets", undefined, nextSendOptions());
-
-      let pageTarget = targets.targetInfos.find((t) => t.type === "page");
-      if (!pageTarget) {
-        const created = await cdp.send<{ targetId: string }>(
-          "Target.createTarget",
-          {
-            url: "about:blank",
-          },
-          nextSendOptions(),
-        );
-        pageTarget = { targetId: created.targetId, type: "page", url: "about:blank" };
-      }
-
-      const attached = await cdp.send<{ sessionId: string }>(
-        "Target.attachToTarget",
-        {
-          targetId: pageTarget.targetId,
-          flatten: true,
-        },
-        nextSendOptions(),
-      );
-
-      // Warm the renderer process off the caller's critical path (still NEVER calling Runtime.enable!).
-      const warmOpts = nextSendOptions();
-      const [, , frameTree] = await Promise.all([
-        cdp.send("Page.enable", undefined, attached.sessionId, warmOpts),
-        cdp.send("Network.enable", { maxPostDataSize: 0 }, attached.sessionId, warmOpts),
-        cdp.send<{ frameTree: { frame: { id: string } } }>(
-          "Page.getFrameTree",
-          undefined,
-          attached.sessionId,
-          warmOpts,
-        ),
-      ]);
-
+      const { version, attached, pageTarget, frameTree } = await initializePage(cdp, nextSendOptions);
       const browserVersion = extractFullBrowserVersion(version.product) || this.binaryInfo.version;
 
       const slotId = randomUUID();
@@ -592,6 +523,26 @@ export class LocalLeaseProvider implements LeaseProvider {
     });
   }
 
+  // Admission must succeed before removing a slot from either pool. Callers
+  // select and claim synchronously so that the warm index stays valid.
+  private availableSlot(spec: SessionSpec, renderKey: string) {
+    const matches = (slot: BrowserSlot) => slot.renderKey === renderKey && !slot.cdp.isClosed;
+    const principal = spec.principalId;
+    const reusable = spec.reusePrincipalSlot && this.principalReusableSlots.get(principal);
+    if (reusable && matches(reusable)) {
+      return {
+        slot: reusable,
+        bootMode: "same_principal_reuse" as const,
+        claim: () => this.principalReusableSlots.delete(principal),
+      };
+    }
+    const index = this.warmSlots.findIndex(matches);
+    const slot = this.warmSlots[index];
+    if (slot) {
+      return { slot, bootMode: "warm_pool" as const, claim: () => this.warmSlots.splice(index, 1) };
+    }
+  }
+
   async acquire(spec: SessionSpec, requestId: string, deadlineMs: number): Promise<AcquireResult> {
     const window = this.custody.window(spec, requestId, deadlineMs, {
       closed: this.closed || this.closing,
@@ -608,50 +559,77 @@ export class LocalLeaseProvider implements LeaseProvider {
       this.displayMode,
       this.extraChromeArgs,
     );
-    let preclaimedSlot: BrowserSlot | undefined;
-    let preclaimedBootMode: BootMode | undefined;
-
-    if (spec.reusePrincipalSlot) {
-      const reusable = this.principalReusableSlots.get(spec.principalId);
-      if (reusable && reusable.renderKey === renderKey && !reusable.cdp.isClosed) {
-        const adm = this.admission.promoteWarmToActive(reusable.admissionSlotId, leaseId);
-        if (!adm.admitted) {
-          return refuseAcquire(requestId, adm.reason ?? "host_capacity_refused", 250);
-        }
-        this.principalReusableSlots.delete(spec.principalId);
-        reusable.admissionSlotId = leaseId;
-        preclaimedSlot = reusable;
-        preclaimedBootMode = "same_principal_reuse";
-      }
+    const candidate = this.availableSlot(spec, renderKey);
+    const admission = candidate
+      ? this.admission.promoteWarmToActive(candidate.slot.admissionSlotId, leaseId)
+      : this.admission.tryAdmitActive(leaseId);
+    if (!admission.admitted) {
+      return refuseAcquire(requestId, admission.reason ?? "host_capacity_refused", 250);
     }
-
-    if (!preclaimedSlot) {
-      const warmIdx = this.warmSlots.findIndex(
-        (candidate) => candidate.renderKey === renderKey && !candidate.cdp.isClosed,
-      );
-      const candidate = warmIdx !== -1 ? this.warmSlots[warmIdx] : undefined;
-      if (candidate) {
-        const adm = this.admission.promoteWarmToActive(candidate.admissionSlotId, leaseId);
-        if (!adm.admitted) {
-          return refuseAcquire(requestId, adm.reason ?? "host_capacity_refused", 250);
-        }
-        this.warmSlots.splice(warmIdx, 1);
-        candidate.admissionSlotId = leaseId;
-        preclaimedSlot = candidate;
-        preclaimedBootMode = "warm_pool";
-      } else {
-        const adm = this.admission.tryAdmitActive(leaseId);
-        if (!adm.admitted) {
-          return refuseAcquire(requestId, adm.reason ?? "host_capacity_refused", 250);
-        }
-      }
+    if (candidate) {
+      candidate.claim();
+      candidate.slot.admissionSlotId = leaseId;
     }
 
     return this.custody.track(leaseId, {
       ...this.custody.newRecord(leaseId, spec, requestId, window),
       activeAdmissionId: leaseId,
-      ...(preclaimedSlot ? { preclaimedSlot, preclaimedBootMode } : {}),
+      ...(candidate ? { preclaimedSlot: candidate.slot, preclaimedBootMode: candidate.bootMode } : {}),
     });
+  }
+
+  private async bindSlot(
+    lease: PendingLease,
+    record: ActiveLeaseRecord,
+    slot: BrowserSlot,
+    bootMode: BootMode,
+  ) {
+    const rebindStart = performance.now();
+    const generation = record.machine.transition("rebinding", lease.generation);
+    slot.broker.bind(lease.leaseId, generation, record.spec.egressPolicy, record.spec.upstreamProxy);
+    const rebindMs = Math.round(performance.now() - rebindStart);
+
+    const contextStart = performance.now();
+    let sessionId: string;
+    let browserContextId: string | undefined;
+    let preEnabled = false;
+    let initialMainFrameId: string | undefined;
+
+    if (bootMode === "same_principal_reuse" || record.spec.reusePrincipalSlot || !slot.initialSessionId) {
+      const ctx = await slot.cdp.send<{ browserContextId: string }>("Target.createBrowserContext");
+      browserContextId = ctx.browserContextId;
+      const target = await slot.cdp.send<{ targetId: string }>("Target.createTarget", {
+        url: "about:blank",
+        browserContextId,
+      });
+      const attached = await slot.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
+        targetId: target.targetId,
+        flatten: true,
+      });
+      sessionId = attached.sessionId;
+    } else {
+      // Fresh single-use process: reuse the pristine never-navigated blank target directly for minimal latency!
+      sessionId = slot.initialSessionId;
+      initialMainFrameId = slot.initialMainFrameId ?? undefined;
+      slot.initialSessionId = null;
+      slot.initialMainFrameId = null;
+      preEnabled = true;
+    }
+
+    const identity = buildCoherentIdentity(slot.browserVersion, slot.rawUserAgent, record.spec.renderProfile);
+    const [, workerAutoAttachOff] = await Promise.all([
+      applyCoherentIdentity(slot.cdp, sessionId, identity, record.spec.renderProfile),
+      installWorkerIdentityAutoAttach(slot.cdp, sessionId, identity, record.spec.renderProfile),
+    ]);
+    record.workerAutoAttachOff = workerAutoAttachOff;
+    const contextMs = Math.round(performance.now() - contextStart);
+
+    record.sessionId = sessionId;
+    record.browserContextId = browserContextId;
+    record.preEnabled = preEnabled;
+    record.initialMainFrameId = initialMainFrameId;
+    record.identity = identity;
+    return { generation, rebindMs, contextMs };
   }
 
   async ready(lease: PendingLease): Promise<ReadyResult> {
@@ -695,31 +673,17 @@ export class LocalLeaseProvider implements LeaseProvider {
         }
       }
 
-      if (!slot && record.spec.reusePrincipalSlot) {
-        const reusable = this.principalReusableSlots.get(record.spec.principalId);
-        if (reusable && reusable.renderKey === renderKey && !reusable.cdp.isClosed) {
-          this.principalReusableSlots.delete(record.spec.principalId);
-          this.admission.releaseSlot(reusable.admissionSlotId);
-          reusable.admissionSlotId = lease.leaseId;
-          slot = reusable;
-          record.slot = slot;
-          bootMode = "same_principal_reuse";
-          isolationClass = "context_same_principal";
-        }
-      }
-
       if (!slot) {
-        const warmIdx = this.warmSlots.findIndex(
-          (candidate) => candidate.renderKey === renderKey && !candidate.cdp.isClosed,
-        );
-        const warmSlot = warmIdx !== -1 ? this.warmSlots.splice(warmIdx, 1)[0] : undefined;
-        if (warmSlot) {
-          this.admission.releaseSlot(warmSlot.admissionSlotId);
-          warmSlot.admissionSlotId = lease.leaseId;
-          slot = warmSlot;
+        const candidate = this.availableSlot(record.spec, renderKey);
+        if (candidate) {
+          candidate.claim();
+          slot = candidate.slot;
+          this.admission.releaseSlot(slot.admissionSlotId);
+          slot.admissionSlotId = lease.leaseId;
           record.slot = slot;
-          bootMode = "warm_pool";
-          isolationClass = "process_single_use";
+          bootMode = candidate.bootMode;
+          isolationClass =
+            bootMode === "same_principal_reuse" ? "context_same_principal" : "process_single_use";
         } else {
           const abortController = new AbortController();
           record.slotAbortController = abortController;
@@ -765,59 +729,11 @@ export class LocalLeaseProvider implements LeaseProvider {
       const allocateMs = Math.round(performance.now() - allocStart);
 
       // Generation-fenced rebind gate: advances generation before binding egress authority!
-      const rebindStart = performance.now();
-      const generation = record.machine.transition("rebinding", lease.generation);
-      slot.broker.bind(lease.leaseId, generation, record.spec.egressPolicy, record.spec.upstreamProxy);
-      const rebindMs = Math.round(performance.now() - rebindStart);
-
-      const contextStart = performance.now();
-      let sessionId: string;
-      let browserContextId: string | undefined;
-      let preEnabled = false;
-      let initialMainFrameId: string | undefined;
-
-      if (bootMode === "same_principal_reuse" || record.spec.reusePrincipalSlot || !slot.initialSessionId) {
-        const ctx = await slot.cdp.send<{ browserContextId: string }>("Target.createBrowserContext");
-        browserContextId = ctx.browserContextId;
-        const target = await slot.cdp.send<{ targetId: string }>("Target.createTarget", {
-          url: "about:blank",
-          browserContextId,
-        });
-        const attached = await slot.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
-          targetId: target.targetId,
-          flatten: true,
-        });
-        sessionId = attached.sessionId;
-      } else {
-        // Fresh single-use process: reuse the pristine never-navigated blank target directly for minimal latency!
-        sessionId = slot.initialSessionId;
-        initialMainFrameId = slot.initialMainFrameId ?? undefined;
-        slot.initialSessionId = null;
-        slot.initialMainFrameId = null;
-        preEnabled = true;
-      }
-
-      const identity = buildCoherentIdentity(
-        slot.browserVersion,
-        slot.rawUserAgent,
-        record.spec.renderProfile,
-      );
-      const [, workerAutoAttachOff] = await Promise.all([
-        applyCoherentIdentity(slot.cdp, sessionId, identity, record.spec.renderProfile),
-        installWorkerIdentityAutoAttach(slot.cdp, sessionId, identity, record.spec.renderProfile),
-      ]);
-      record.workerAutoAttachOff = workerAutoAttachOff;
-      const contextMs = Math.round(performance.now() - contextStart);
+      const { generation, rebindMs, contextMs } = await this.bindSlot(lease, record, slot, bootMode);
 
       if (record.endingPromise || record.machine.state !== "rebinding" || this.closed || this.closing) {
         throw new Error(`Lease ${lease.leaseId} ended concurrently during readiness setup`);
       }
-
-      record.sessionId = sessionId;
-      record.browserContextId = browserContextId;
-      record.preEnabled = preEnabled;
-      record.initialMainFrameId = initialMainFrameId;
-      record.identity = identity;
 
       const now = Date.now();
       const totalReadyMs = Math.round(performance.now() - readyStartPerf);

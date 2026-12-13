@@ -95,7 +95,7 @@ function denialStatus(reason: string): 401 | 403 {
  * Loopback HTTP/WS adapter for one lease control: token auth, deadline and audit live here; every
  * CDP command, event and limit goes through the same `createCdpGateway` the daemon uses.
  */
-export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Promise<CdpBridgeServer> {
+function requireBridge(options: CdpBridgeServerOptions) {
   if (!options.tokenHash && !options.verifyToken) {
     throw new Error("createCdpBridgeServer requires tokenHash and/or verifyToken (fail-closed auth)");
   }
@@ -113,27 +113,17 @@ export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Pr
         "and connect Playwright/Puppeteer with connectOverCDP to the lease's remote /cdp endpoint instead.",
     );
   }
+  return handle;
+}
 
-  const deadlineMs = Math.min(options.deadlineMs ?? handle.deadlineMs, handle.deadlineMs);
-  let closed = false;
-  let revoked = false;
-
-  const emitAudit = (event: Omit<CdpBridgeAuditEvent, "leaseId" | "generation" | "role" | "atMs">): void => {
-    try {
-      options.onAudit?.({
-        ...event,
-        leaseId: options.leaseId,
-        generation: options.generation,
-        role: options.role,
-        atMs: Date.now(),
-      });
-    } catch {
-      // audit listeners never break the bridge
-    }
-  };
-
-  const verifyAccess = (rawToken: string | undefined): AccessResult => {
-    if (closed || revoked) return { ok: false, status: 403, reason: "bridge_revoked" };
+function createVerifier(
+  options: CdpBridgeServerOptions,
+  handle: NonNullable<ReturnType<typeof getGuardedControlBridge>>,
+  deadlineMs: number,
+  isRevoked: () => boolean,
+) {
+  return (rawToken: string | undefined): AccessResult => {
+    if (isRevoked()) return { ok: false, status: 403, reason: "bridge_revoked" };
     if (Date.now() > deadlineMs) return { ok: false, status: 403, reason: "lease_expired" };
     try {
       handle.assertControlActive();
@@ -170,6 +160,29 @@ export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Pr
     }
     return { ok: true, rawToken };
   };
+}
+export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Promise<CdpBridgeServer> {
+  const handle = requireBridge(options);
+
+  const deadlineMs = Math.min(options.deadlineMs ?? handle.deadlineMs, handle.deadlineMs);
+  let closed = false;
+  let revoked = false;
+
+  const emitAudit = (event: Omit<CdpBridgeAuditEvent, "leaseId" | "generation" | "role" | "atMs">): void => {
+    try {
+      options.onAudit?.({
+        ...event,
+        leaseId: options.leaseId,
+        generation: options.generation,
+        role: options.role,
+        atMs: Date.now(),
+      });
+    } catch {
+      // audit listeners never break the bridge
+    }
+  };
+
+  const verifyAccess = createVerifier(options, handle, deadlineMs, () => closed || revoked);
 
   const gateway = await createCdpGateway<BridgeSocket>({
     control: options.control,

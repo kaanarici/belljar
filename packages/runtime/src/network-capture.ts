@@ -3,114 +3,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CapturedApiExchange, DownloadReceipt } from "@belljar/contracts";
-import { redactUrl } from "@belljar/engine";
 import type { CdpSessionBridge } from "./cdp-bridge.ts";
 
-const SECRET_HEADER_PATTERN =
-  /^(?:authorization|proxy-authorization|cookie|set-cookie)$|(?:token|secret|api[-_]?key|key|session|password|passwd|credential)/i;
-const URL_BEARING_HEADER_NAMES = new Set(["location", "referer", "referrer"]);
-const SECRET_FIELD_PATTERN =
-  /(?:password|passwd|secret|token|api[-_]?key|authorization|cookie|credential|session|ssn|credit[-_]?card)|^(?:key|auth|sig|signature|code|state)$/i;
-const AUTH_HEADER_NAMES = new Set([
-  "authorization",
-  "proxy-authorization",
-  "cookie",
-  "x-api-key",
-  "x-auth-token",
-  "x-access-token",
-]);
+import { redactRecordHeaders, sanitizeJsonValue, sanitizeUrlAndQuery } from "./network-redaction.ts";
 
-export function redactRecordHeaders(headers: Record<string, string | undefined>): {
-  headers: Record<string, string>;
-  redacted: string[];
-  hasAuthHeader: boolean;
-} {
-  const out: Record<string, string> = {};
-  const redacted: string[] = [];
-  let hasAuthHeader = false;
-  for (const [rawKey, value] of Object.entries(headers)) {
-    if (value === undefined) continue;
-    const key = rawKey.toLowerCase();
-    if (AUTH_HEADER_NAMES.has(key)) {
-      hasAuthHeader = true;
-    }
-    if (SECRET_HEADER_PATTERN.test(key)) {
-      out[key] = "[REDACTED]";
-      redacted.push(`header:${key}`);
-      continue;
-    }
-    if (URL_BEARING_HEADER_NAMES.has(key)) {
-      const safe = redactUrl(value);
-      out[key] = safe;
-      if (safe !== value) {
-        redacted.push(`header:${key}`);
-      }
-      continue;
-    }
-    out[key] = value;
-  }
-  return { headers: out, redacted, hasAuthHeader };
-}
-
-export function sanitizeJsonValue(value: unknown, redactedFields: Set<string>, depth = 0): unknown {
-  if (depth > 12 || value === null || value === undefined) return value;
-  if (Array.isArray(value)) {
-    const out: unknown[] = [];
-    for (let i = 0; i < value.length; i++) {
-      const item = value[i];
-      out.push(
-        item === undefined || typeof item === "function" || typeof item === "symbol"
-          ? null
-          : sanitizeJsonValue(item, redactedFields, depth + 1),
-      );
-    }
-    return out;
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-      if (SECRET_FIELD_PATTERN.test(key)) {
-        redactedFields.add(`body:${key}`);
-        out[key] = "[REDACTED]";
-      } else {
-        out[key] = sanitizeJsonValue(val, redactedFields, depth + 1);
-      }
-    }
-    return out;
-  }
-  return value;
-}
-
-function sanitizeUrlAndQuery(
-  rawUrl: string,
-  redactedFields: Set<string>,
-): { url: string; origin: string; pathname: string; queryParams: Record<string, string> } {
-  try {
-    const parsed = new URL(rawUrl);
-    const queryParams: Record<string, string> = {};
-    const sanitizedSearch = new URLSearchParams();
-    for (const [k, v] of parsed.searchParams.entries()) {
-      if (SECRET_FIELD_PATTERN.test(k)) {
-        redactedFields.add(`query:${k}`);
-        queryParams[k] = "[REDACTED]";
-        sanitizedSearch.set(k, "[REDACTED]");
-      } else {
-        queryParams[k] = v;
-        sanitizedSearch.set(k, v);
-      }
-    }
-    const qs = sanitizedSearch.toString();
-    const cleanUrl = `${parsed.origin}${parsed.pathname}${qs ? `?${qs}` : ""}`;
-    return {
-      url: cleanUrl,
-      origin: parsed.origin,
-      pathname: parsed.pathname,
-      queryParams,
-    };
-  } catch {
-    return { url: rawUrl, origin: "", pathname: "/", queryParams: {} };
-  }
-}
+export { redactRecordHeaders, sanitizeJsonValue } from "./network-redaction.ts";
 
 const NON_SETTLE_RESOURCE_TYPES = new Set(["eventsource", "websocket", "media", "ping", "beacon"]);
 const STREAMING_CONTENT_TYPE_PATTERN = /text\/event-stream|application\/x-ndjson|multipart\/x-mixed-replace/i;
@@ -455,64 +352,7 @@ export class NetworkCapture {
   }
 
   private attachListeners(bridge: CdpSessionBridge): void {
-    const offReq = bridge.on("Network.requestWillBeSent", (params) => {
-      const requestId = typeof params.requestId === "string" ? params.requestId : "";
-      const req = params.request as
-        | {
-            url?: string;
-            method?: string;
-            headers?: Record<string, string>;
-            hasPostData?: boolean;
-            postData?: string;
-          }
-        | undefined;
-      if (!requestId || !req?.url) return;
-      if (req.url.startsWith("data:") || req.url.startsWith("blob:")) return;
-
-      const resourceType = String(params.type ?? "Other").toLowerCase();
-      const { headers, redacted, hasAuthHeader } = redactRecordHeaders(req.headers ?? {});
-      for (const field of redacted) this.redactedFields.add(field);
-
-      let parsedOrigin = "";
-      let parsedPath = "";
-      try {
-        const parsed = new URL(req.url);
-        parsedOrigin = parsed.origin;
-        parsedPath = parsed.pathname;
-      } catch {
-        // ignore invalid URL
-      }
-
-      const acceptHeader = headers.accept ?? "";
-      const isStreaming =
-        resourceType === "eventsource" ||
-        resourceType === "websocket" ||
-        STREAMING_CONTENT_TYPE_PATTERN.test(acceptHeader);
-      const isSettleIgnored =
-        isStreaming ||
-        NON_SETTLE_RESOURCE_TYPES.has(resourceType) ||
-        NON_SETTLE_URL_PATH_PATTERN.test(parsedPath);
-
-      this.reqSeq += 1;
-      this.lastActivityMs = Date.now();
-      this.inFlight.set(requestId, {
-        seq: this.reqSeq,
-        requestId,
-        method: (req.method ?? "GET").toUpperCase(),
-        rawUrl: req.url,
-        origin: parsedOrigin,
-        resourceType,
-        startedAtMs: Date.now(),
-        requestHeaders: headers,
-        hasAuthHeader,
-        hasPostData: Boolean(req.hasPostData),
-        ...(typeof req.postData === "string" ? { postData: req.postData } : {}),
-        responseHeaders: {},
-        isApiCandidate: resourceType === "xhr" || resourceType === "fetch",
-        isStreaming,
-        isSettleIgnored,
-      });
-    });
+    const offReq = this.observeRequests(bridge);
 
     const offRes = bridge.on("Network.responseReceived", (params) => {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
@@ -636,6 +476,67 @@ export class NetworkCapture {
       offDlBeginPage,
       offDlProgPage,
     );
+  }
+
+  private observeRequests(bridge: CdpSessionBridge) {
+    return bridge.on("Network.requestWillBeSent", (params) => {
+      const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      const req = params.request as
+        | {
+            url?: string;
+            method?: string;
+            headers?: Record<string, string>;
+            hasPostData?: boolean;
+            postData?: string;
+          }
+        | undefined;
+      if (!requestId || !req?.url) return;
+      if (req.url.startsWith("data:") || req.url.startsWith("blob:")) return;
+
+      const resourceType = String(params.type ?? "Other").toLowerCase();
+      const { headers, redacted, hasAuthHeader } = redactRecordHeaders(req.headers ?? {});
+      for (const field of redacted) this.redactedFields.add(field);
+
+      let parsedOrigin = "";
+      let parsedPath = "";
+      try {
+        const parsed = new URL(req.url);
+        parsedOrigin = parsed.origin;
+        parsedPath = parsed.pathname;
+      } catch {
+        // ignore invalid URL
+      }
+
+      const acceptHeader = headers.accept ?? "";
+      const isStreaming =
+        resourceType === "eventsource" ||
+        resourceType === "websocket" ||
+        STREAMING_CONTENT_TYPE_PATTERN.test(acceptHeader);
+      const isSettleIgnored =
+        isStreaming ||
+        NON_SETTLE_RESOURCE_TYPES.has(resourceType) ||
+        NON_SETTLE_URL_PATH_PATTERN.test(parsedPath);
+
+      this.reqSeq += 1;
+      this.lastActivityMs = Date.now();
+      this.inFlight.set(requestId, {
+        seq: this.reqSeq,
+        requestId,
+        method: (req.method ?? "GET").toUpperCase(),
+        rawUrl: req.url,
+        origin: parsedOrigin,
+        resourceType,
+        startedAtMs: Date.now(),
+        requestHeaders: headers,
+        hasAuthHeader,
+        hasPostData: Boolean(req.hasPostData),
+        ...(typeof req.postData === "string" ? { postData: req.postData } : {}),
+        responseHeaders: {},
+        isApiCandidate: resourceType === "xhr" || resourceType === "fetch",
+        isStreaming,
+        isSettleIgnored,
+      });
+    });
   }
 
   private async captureExchangeBodies(

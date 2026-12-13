@@ -53,6 +53,37 @@ import {
 import { buildReadOnlyProbeExpression, type ReadOnlyDomProbe } from "./read-only-probes.ts";
 import { SharedScreencast } from "./screencast-hub.ts";
 
+interface NavigationAttempt {
+  actionId: string;
+  url: string;
+  startedAtMs: number;
+  startedPerf: number;
+}
+
+import {
+  BLOCK_ALL_SOCKETS,
+  BROWSER_WORKER_AUTO_ATTACH,
+  BROWSER_WORKER_TARGET_TYPES,
+  FRAME_AUTO_ATTACH,
+  FRAME_CHILD_TARGET_TYPES,
+  READ_ONLY_CHILD_AUTO_ATTACH,
+  READ_ONLY_CHILD_TARGET_TYPES,
+  REQUEST_HOOK_PATTERNS,
+  SOCKET_RULE,
+  WORKER_NESTED_AUTO_ATTACH,
+} from "./target-policy.ts";
+
+function navigationEvent(options: NavigateOptions) {
+  const waitUntil = options.waitUntil ?? "load";
+  const eventName =
+    waitUntil === "domcontentloaded"
+      ? "Page.domContentEventFired"
+      : waitUntil === "load"
+        ? "Page.loadEventFired"
+        : null;
+  return eventName;
+}
+
 interface CdpTargetInfo {
   targetId: string;
   type: string;
@@ -69,65 +100,6 @@ interface TabIdentitySeed {
 }
 
 const MAX_INFLIGHT_REQUESTS = 1000;
-const REQUEST_HOOK_PATTERNS = [
-  { urlPattern: "http://*", requestStage: "Request" },
-  { urlPattern: "https://*", requestStage: "Request" },
-] as const;
-/**
- * Fetch never pauses WebSocket handshakes or frames, and Chrome (158) ignores both
- * `Network.setBlockedURLs` for WebSockets and a CSP added by `Fetch.continueResponse`. Per-URL offline
- * network conditions do refuse a handshake before it leaves the browser, so guarded sessions get ordered
- * rules (first match wins): pass-through for allowed socket origins, then offline for every other socket.
- */
-const SOCKET_RULE = { latency: 0, downloadThroughput: -1, uploadThroughput: -1 } as const;
-const BLOCK_ALL_SOCKETS = [
-  { ...SOCKET_RULE, urlPattern: "ws://*:*/*", offline: true },
-  { ...SOCKET_RULE, urlPattern: "wss://*:*/*", offline: true },
-] as const;
-/**
- * Child targets of a read-only page. Dedicated workers' requests pause on the owning page's Fetch (and
- * worker targets have no Fetch domain); OOPIFs, shared workers, and service workers need their own.
- */
-const READ_ONLY_CHILD_TARGET_TYPES = ["iframe", "worker", "shared_worker", "service_worker"] as const;
-const READ_ONLY_CHILD_AUTO_ATTACH = {
-  autoAttach: true,
-  // Children stay paused until their own Fetch guard is armed; a failed arm leaves them paused (fail closed).
-  waitForDebuggerOnStart: true,
-  flatten: true,
-  filter: READ_ONLY_CHILD_TARGET_TYPES.map((type) => ({ type, exclude: false })),
-};
-
-/**
- * Cross-origin iframes and workers attach paused (`waitForDebuggerOnStart: true`) as flat child sessions:
- * Belljar pipelines native CDP identity overrides (and, when a vault is present, arms the secret tripwire)
- * before calling `Runtime.runIfWaitingForDebugger`, so neither a worker's first statement nor a frame's
- * first request ever observes unconfigured identity or slips past secret checks. Belljar still never calls
- * `Runtime.enable` in any page or frame main world.
- */
-const FRAME_CHILD_TARGET_TYPES: ReadonlySet<string> = new Set(READ_ONLY_CHILD_TARGET_TYPES);
-const FRAME_AUTO_ATTACH = {
-  autoAttach: true,
-  waitForDebuggerOnStart: true,
-  flatten: true,
-  filter: READ_ONLY_CHILD_TARGET_TYPES.map((type) => ({ type, exclude: false })),
-};
-/**
- * Shared and service workers are not children of a page target, so only a browser-level auto-attach holds
- * them before their first request. Filtered to those two types: pages and frames keep their own sessions.
- */
-const BROWSER_WORKER_TARGET_TYPES: ReadonlySet<string> = new Set(["shared_worker", "service_worker"]);
-const BROWSER_WORKER_AUTO_ATTACH = {
-  autoAttach: true,
-  waitForDebuggerOnStart: true,
-  flatten: true,
-  filter: [...BROWSER_WORKER_TARGET_TYPES].map((type) => ({ type, exclude: false })),
-};
-const WORKER_NESTED_AUTO_ATTACH = {
-  autoAttach: true,
-  waitForDebuggerOnStart: true,
-  flatten: true,
-  filter: [{ type: "worker", exclude: false }],
-};
 const MAX_DIALOG_EVENTS = 100;
 const DIALOG_HANDLER_TIMEOUT_MS = 5_000;
 const DIALOG_TYPES: ReadonlySet<string> = new Set<JavaScriptDialogType>([
@@ -1220,15 +1192,8 @@ export class QuietBrowserControl implements BrowserControl {
     this.unsubscribers.push(off);
   }
 
-  private installNetworkListeners(): void {
-    const offFrameNav = this.#cdp.on("Page.frameNavigated", (params, sid) => {
-      if (sid !== this.sessionId) return;
-      const frame = params.frame as { id?: string; parentId?: string } | undefined;
-      if (frame?.id && !frame.parentId) {
-        this.mainFrameId = frame.id;
-      }
-    });
-    const offReq = this.#cdp.on("Network.requestWillBeSent", (params, sid) => {
+  private trackNetworkRequests() {
+    return this.#cdp.on("Network.requestWillBeSent", (params, sid) => {
       if (sid === undefined || !this.ownedSessions.has(sid)) return;
       const requestId = String(params.requestId ?? "");
       const req = params.request as
@@ -1287,6 +1252,16 @@ export class QuietBrowserControl implements BrowserControl {
         responseHeaders: {},
       });
     });
+  }
+  private installNetworkListeners(): void {
+    const offFrameNav = this.#cdp.on("Page.frameNavigated", (params, sid) => {
+      if (sid !== this.sessionId) return;
+      const frame = params.frame as { id?: string; parentId?: string } | undefined;
+      if (frame?.id && !frame.parentId) {
+        this.mainFrameId = frame.id;
+      }
+    });
+    const offReq = this.trackNetworkRequests();
     const offRes = this.#cdp.on("Network.responseReceived", (params, sid) => {
       if (sid === undefined || !this.ownedSessions.has(sid)) return;
       const requestId = String(params.requestId ?? "");
@@ -1610,6 +1585,7 @@ export class QuietBrowserControl implements BrowserControl {
     const actionId = randomUUID();
     const startedAtMs = Date.now();
     const startedPerf = performance.now();
+    const attempt = { actionId, url, startedAtMs, startedPerf };
 
     const parsed = parseTargetUrl(url);
     if (!parsed) {
@@ -1637,13 +1613,7 @@ export class QuietBrowserControl implements BrowserControl {
 
     const remainingMs = Math.max(1, this.deadlineMs - Date.now());
     const timeoutMs = Math.min(options.timeoutMs ?? 15_000, remainingMs);
-    const waitUntil = options.waitUntil ?? "load";
-    const eventName =
-      waitUntil === "domcontentloaded"
-        ? "Page.domContentEventFired"
-        : waitUntil === "load"
-          ? "Page.loadEventFired"
-          : null;
+    const eventName = navigationEvent(options);
 
     this.lastMainDocumentStatus = undefined;
     this.blockedNavRedirectReason = undefined;
@@ -1700,67 +1670,7 @@ export class QuietBrowserControl implements BrowserControl {
     if (nav.errorText) {
       options.signal?.removeEventListener("abort", onExternalAbort);
       eventAbort.abort();
-      const blockedReason = this.blockedNavRedirectReason;
-      if (blockedReason) {
-        return this.recordNavFailure(
-          actionId,
-          url,
-          startedAtMs,
-          startedPerf,
-          "egress_refused",
-          blockedReason,
-        );
-      }
-
-      const recentBrokerFailures = this.broker
-        .getReceipts()
-        .slice(brokerReceiptOffset)
-        .filter((r) => !r.allowed && r.blockedReason);
-      const upstreamProxyFailure = [...recentBrokerFailures]
-        .reverse()
-        .find((r) => r.blockedReason?.startsWith("upstream_proxy_"));
-      const policyRefusal = [...recentBrokerFailures]
-        .reverse()
-        .find((r) => r.status === 403 || r.status === 413);
-
-      if (upstreamProxyFailure?.blockedReason) {
-        return this.recordNavFailure(
-          actionId,
-          url,
-          startedAtMs,
-          startedPerf,
-          "action_failed",
-          `upstream_proxy_failed: ${upstreamProxyFailure.blockedReason} (${nav.errorText})`,
-        );
-      }
-      if (policyRefusal?.blockedReason) {
-        return this.recordNavFailure(
-          actionId,
-          url,
-          startedAtMs,
-          startedPerf,
-          "egress_refused",
-          policyRefusal.blockedReason,
-        );
-      }
-      if (
-        this.broker.hasUpstreamProxy &&
-        (nav.errorText.includes("TUNNEL_CONNECTION_FAILED") ||
-          nav.errorText.includes("ERR_PROXY_CONNECTION_FAILED"))
-      ) {
-        return this.recordNavFailure(
-          actionId,
-          url,
-          startedAtMs,
-          startedPerf,
-          "action_failed",
-          `upstream_proxy_failed (${nav.errorText})`,
-        );
-      }
-      const outcome: TerminalOutcome = nav.errorText.includes("ERR_BLOCKED_BY_CLIENT")
-        ? "egress_refused"
-        : "source_blocked";
-      return this.recordNavFailure(actionId, url, startedAtMs, startedPerf, outcome, nav.errorText);
+      return this.recordNavigationError(attempt, brokerReceiptOffset, nav.errorText);
     }
 
     if (eventPromise) {
@@ -1812,6 +1722,74 @@ export class QuietBrowserControl implements BrowserControl {
       options.signal?.removeEventListener("abort", onExternalAbort);
     }
 
+    return this.finishNavigation(attempt, parsed.origin);
+  }
+
+  private recordNavigationError(
+    attempt: NavigationAttempt,
+    brokerReceiptOffset: number,
+    errorText: string,
+  ): NavigateResult {
+    const { actionId, url, startedAtMs, startedPerf } = attempt;
+    const blockedReason = this.blockedNavRedirectReason;
+    if (blockedReason) {
+      return this.recordNavFailure(actionId, url, startedAtMs, startedPerf, "egress_refused", blockedReason);
+    }
+
+    const recentBrokerFailures = this.broker
+      .getReceipts()
+      .slice(brokerReceiptOffset)
+      .filter((r) => !r.allowed && r.blockedReason);
+    const upstreamProxyFailure = [...recentBrokerFailures]
+      .reverse()
+      .find((r) => r.blockedReason?.startsWith("upstream_proxy_"));
+    const policyRefusal = [...recentBrokerFailures]
+      .reverse()
+      .find((r) => r.status === 403 || r.status === 413);
+
+    if (upstreamProxyFailure?.blockedReason) {
+      return this.recordNavFailure(
+        actionId,
+        url,
+        startedAtMs,
+        startedPerf,
+        "action_failed",
+        `upstream_proxy_failed: ${upstreamProxyFailure.blockedReason} (${errorText})`,
+      );
+    }
+    if (policyRefusal?.blockedReason) {
+      return this.recordNavFailure(
+        actionId,
+        url,
+        startedAtMs,
+        startedPerf,
+        "egress_refused",
+        policyRefusal.blockedReason,
+      );
+    }
+    if (
+      this.broker.hasUpstreamProxy &&
+      (errorText.includes("TUNNEL_CONNECTION_FAILED") || errorText.includes("ERR_PROXY_CONNECTION_FAILED"))
+    ) {
+      return this.recordNavFailure(
+        actionId,
+        url,
+        startedAtMs,
+        startedPerf,
+        "action_failed",
+        `upstream_proxy_failed (${errorText})`,
+      );
+    }
+    const outcome: TerminalOutcome = errorText.includes("ERR_BLOCKED_BY_CLIENT")
+      ? "egress_refused"
+      : "source_blocked";
+    return this.recordNavFailure(actionId, url, startedAtMs, startedPerf, outcome, errorText);
+  }
+  private async finishNavigation(
+    attempt: NavigationAttempt,
+    requestedOrigin: string,
+  ): Promise<NavigateResult> {
+    const { actionId, url, startedAtMs, startedPerf } = attempt;
     if (this.blockedNavRedirectReason) {
       return this.recordNavFailure(
         actionId,
@@ -1825,7 +1803,7 @@ export class QuietBrowserControl implements BrowserControl {
 
     const finalUrl = await this.evalInternalReadOnly<string>("location.href");
     const finalParsed = parseTargetUrl(finalUrl);
-    if (!this.egressPolicy.followOffsiteRedirects && finalParsed && finalParsed.origin !== parsed.origin) {
+    if (!this.egressPolicy.followOffsiteRedirects && finalParsed && finalParsed.origin !== requestedOrigin) {
       return this.recordNavFailure(
         actionId,
         url,
@@ -1864,7 +1842,6 @@ export class QuietBrowserControl implements BrowserControl {
       navMs,
     };
   }
-
   private recordNavFailure(
     actionId: string,
     url: string,

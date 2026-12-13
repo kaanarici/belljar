@@ -218,6 +218,120 @@ export class LeaseOpLane {
     }
   }
 
+  private async invoke(
+    runtime: RuntimeSession,
+    request: OpRequest,
+    idempotencyKey?: string,
+  ): Promise<unknown> {
+    switch (request.op) {
+      case "goto": {
+        return await runtime.goto(request.args.url, request.args.options);
+      }
+      case "snapshot": {
+        const snap = await runtime.snapshot(request.args);
+        const wire: SnapshotWire = {
+          snapshotId: snap.snapshotId,
+          url: snap.url,
+          title: snap.title,
+          tree: snap.tree,
+          nodes: snap.nodes,
+          nodeCount: snap.nodeCount,
+          interactiveCount: snap.interactiveCount,
+          diffMode: snap.diffMode,
+          estimatedTokens: snap.estimatedTokens,
+          savedTokens: snap.savedTokens,
+          webMcpTools: snap.webMcpTools,
+          snapshotMs: snap.snapshotMs,
+          capturedAtMs: snap.capturedAtMs,
+        };
+        return wire;
+      }
+      case "act": {
+        const opts = request.args.options ? { ...request.args.options } : undefined;
+        if (idempotencyKey && opts && !opts.idempotencyKey) {
+          opts.idempotencyKey = idempotencyKey;
+        }
+        return await runtime.act(
+          request.args.step,
+          opts ?? (idempotencyKey ? { idempotencyKey } : undefined),
+        );
+      }
+      case "run": {
+        const opts = request.args.options ? { ...request.args.options } : undefined;
+        if (idempotencyKey && opts && !opts.idempotencyKey) {
+          opts.idempotencyKey = idempotencyKey;
+        }
+        return await runtime.run(
+          request.args.steps,
+          opts ?? (idempotencyKey ? { idempotencyKey } : undefined),
+        );
+      }
+      case "exportApiSpec": {
+        const spec = await runtime.exportApiSpec();
+        return {
+          version: spec.version,
+          generatedAt: spec.generatedAt,
+          sourceUrl: spec.sourceUrl,
+          endpoints: spec.endpoints,
+          redactedFields: spec.redactedFields,
+        };
+      }
+      case "prepareReceipt": {
+        return await runtime.prepareReceiptEvidence(request.args);
+      }
+      case "handoffDetect": {
+        return await runtime.detectHandoff();
+      }
+      case "handoffPause": {
+        return await runtime.handoff().pause(request.args.reason);
+      }
+      case "handoffResume": {
+        return await runtime.handoff().resume(request.args.updatedState);
+      }
+      case "handoffCancel": {
+        return await runtime.handoff().cancel();
+      }
+      case "handoffExport": {
+        return await runtime.handoff().exportState();
+      }
+      case "handoffImport": {
+        await runtime.handoff().importState(request.args.state);
+        return null;
+      }
+      case "controlEvaluateIsolated": {
+        using _input = runtime.handoff().beginInput();
+        return await runtime.control.evaluateIsolated(request.args.expression);
+      }
+      case "controlWaitForSelector": {
+        return await runtime.control.waitForSelector(request.args.selector, request.args.timeoutMs);
+      }
+      case "controlQueryText": {
+        return await runtime.control.queryText(request.args.selector);
+      }
+      case "controlScreenshot": {
+        const bytes = await runtime.control.screenshot();
+        return { base64: Buffer.from(bytes).toString("base64") };
+      }
+      case "controlTrace": {
+        const budget = Math.min(TRACE_STATE_VIEW_BYTES, this.maxOutputBytes - 64 * 1024);
+        return buildBoundedStateView(runtime, budget);
+      }
+      case "tabList": {
+        return await runtime.tabs();
+      }
+      case "tabOpen": {
+        return await runtime.openTab(request.args.url);
+      }
+      case "tabSwitch": {
+        return await runtime.switchTab(request.args.targetId);
+      }
+      case "tabClose": {
+        await runtime.closeTab(request.args.targetId);
+        return null;
+      }
+    }
+  }
+
   async dispatch(params: {
     runtime: RuntimeSession;
     generation: number;
@@ -273,134 +387,7 @@ export class LeaseOpLane {
       assertAuthorized();
       let value: unknown;
       try {
-        switch (request.op) {
-          case "goto": {
-            value = await runtime.goto(request.args.url, request.args.options);
-            break;
-          }
-          case "snapshot": {
-            const snap = await runtime.snapshot(request.args);
-            const wire: SnapshotWire = {
-              snapshotId: snap.snapshotId,
-              url: snap.url,
-              title: snap.title,
-              tree: snap.tree,
-              nodes: snap.nodes,
-              nodeCount: snap.nodeCount,
-              interactiveCount: snap.interactiveCount,
-              diffMode: snap.diffMode,
-              estimatedTokens: snap.estimatedTokens,
-              savedTokens: snap.savedTokens,
-              webMcpTools: snap.webMcpTools,
-              snapshotMs: snap.snapshotMs,
-              capturedAtMs: snap.capturedAtMs,
-            };
-            value = wire;
-            break;
-          }
-          case "act": {
-            const opts = request.args.options ? { ...request.args.options } : undefined;
-            if (idempotencyKey && opts && !opts.idempotencyKey) {
-              opts.idempotencyKey = idempotencyKey;
-            }
-            value = await runtime.act(
-              request.args.step,
-              opts ?? (idempotencyKey ? { idempotencyKey } : undefined),
-            );
-            break;
-          }
-          case "run": {
-            const opts = request.args.options ? { ...request.args.options } : undefined;
-            if (idempotencyKey && opts && !opts.idempotencyKey) {
-              opts.idempotencyKey = idempotencyKey;
-            }
-            value = await runtime.run(
-              request.args.steps,
-              opts ?? (idempotencyKey ? { idempotencyKey } : undefined),
-            );
-            break;
-          }
-          case "exportApiSpec": {
-            const spec = await runtime.exportApiSpec();
-            value = {
-              version: spec.version,
-              generatedAt: spec.generatedAt,
-              sourceUrl: spec.sourceUrl,
-              endpoints: spec.endpoints,
-              redactedFields: spec.redactedFields,
-            };
-            break;
-          }
-          case "prepareReceipt": {
-            value = await runtime.prepareReceiptEvidence(request.args);
-            break;
-          }
-          case "handoffDetect": {
-            value = await runtime.detectHandoff();
-            break;
-          }
-          case "handoffPause": {
-            value = await runtime.handoff().pause(request.args.reason);
-            break;
-          }
-          case "handoffResume": {
-            value = await runtime.handoff().resume(request.args.updatedState);
-            break;
-          }
-          case "handoffCancel": {
-            value = await runtime.handoff().cancel();
-            break;
-          }
-          case "handoffExport": {
-            value = await runtime.handoff().exportState();
-            break;
-          }
-          case "handoffImport": {
-            await runtime.handoff().importState(request.args.state);
-            value = null;
-            break;
-          }
-          case "controlEvaluateIsolated": {
-            using _input = runtime.handoff().beginInput();
-            value = await runtime.control.evaluateIsolated(request.args.expression);
-            break;
-          }
-          case "controlWaitForSelector": {
-            value = await runtime.control.waitForSelector(request.args.selector, request.args.timeoutMs);
-            break;
-          }
-          case "controlQueryText": {
-            value = await runtime.control.queryText(request.args.selector);
-            break;
-          }
-          case "controlScreenshot": {
-            const bytes = await runtime.control.screenshot();
-            value = { base64: Buffer.from(bytes).toString("base64") };
-            break;
-          }
-          case "controlTrace": {
-            const budget = Math.min(TRACE_STATE_VIEW_BYTES, this.maxOutputBytes - 64 * 1024);
-            value = buildBoundedStateView(runtime, budget);
-            break;
-          }
-          case "tabList": {
-            value = await runtime.tabs();
-            break;
-          }
-          case "tabOpen": {
-            value = await runtime.openTab(request.args.url);
-            break;
-          }
-          case "tabSwitch": {
-            value = await runtime.switchTab(request.args.targetId);
-            break;
-          }
-          case "tabClose": {
-            await runtime.closeTab(request.args.targetId);
-            value = null;
-            break;
-          }
-        }
+        value = await this.invoke(runtime, request, idempotencyKey);
       } catch (error) {
         const mapped = mapRuntimeErrorToHttp(error);
         if (mapped.status === 500) {

@@ -338,19 +338,18 @@ interface SessionRegistry {
 }
 
 /** Owns live sessions, the session cap (with in-flight opens reserved), and shutdown. */
-function createSessionRegistry(options: McpHandlerOptions, toolsChanged: () => void): SessionRegistry {
-  const maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
-  const ceiling = options.allowCeiling?.length
-    ? options.allowCeiling.map((e) => normalizeAllowOrigin(e) ?? e.trim())
-    : null;
-  const makeBrowser =
-    options.createBrowser ?? (() => createBrowser({ warmPoolSize: 0, maxConcurrent: maxSessions }));
-  const sessions = new Map<string, SessionEntry>();
-  /** Whole open flows (open, goto, snapshot, register); each holds one session-cap slot until it settles. */
-  const pendingOpens = new Set<Promise<unknown>>();
-  let browser: BelljarBrowser | null = null;
-  let closing: Promise<void> | null = null;
-
+function parseOpenAllow(args: ToolArgs, options: McpHandlerOptions, ceiling: string[] | null) {
+  const allowCheck = parseAllowList((args.list("allow") ?? []).map(String), {
+    allowLoopback: options.allowLoopbackEgress === true,
+    requireNonEmpty: true,
+    ...(ceiling ? { ceiling } : {}),
+    flagName: "allow",
+    loopbackHint: "start the server with --allow-loopback-egress",
+  });
+  if (!allowCheck.ok) throw new ToolError(allowCheck.message, allowCheck.code);
+  return allowCheck.value;
+}
+function sessionLifecycle(sessions: Map<string, SessionEntry>, toolsChanged: () => void) {
   const dropSession = (id: string, entry: SessionEntry): void => {
     if (sessions.delete(id) && entry.dynamic.length > 0) toolsChanged();
   };
@@ -368,6 +367,22 @@ function createSessionRegistry(options: McpHandlerOptions, toolsChanged: () => v
     }
     return entry;
   };
+  return { closeSession, liveEntry, dropSession };
+}
+function createSessionRegistry(options: McpHandlerOptions, toolsChanged: () => void): SessionRegistry {
+  const maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
+  const ceiling = options.allowCeiling?.length
+    ? options.allowCeiling.map((e) => normalizeAllowOrigin(e) ?? e.trim())
+    : null;
+  const makeBrowser =
+    options.createBrowser ?? (() => createBrowser({ warmPoolSize: 0, maxConcurrent: maxSessions }));
+  const sessions = new Map<string, SessionEntry>();
+  /** Whole open flows (open, goto, snapshot, register); each holds one session-cap slot until it settles. */
+  const pendingOpens = new Set<Promise<unknown>>();
+  let browser: BelljarBrowser | null = null;
+  let closing: Promise<void> | null = null;
+
+  const { closeSession, liveEntry, dropSession } = sessionLifecycle(sessions, toolsChanged);
   const refreshDynamic = (id: string, entry: SessionEntry, webTools?: readonly WebMcpToolDescriptor[]) =>
     refreshDynamicTools(
       id,
@@ -380,22 +395,7 @@ function createSessionRegistry(options: McpHandlerOptions, toolsChanged: () => v
       webTools,
     );
 
-  const parseAllow = (args: ToolArgs) => {
-    const allowCheck = parseAllowList(
-      (args.list("allow") ?? []).map((v) => String(v)),
-      {
-        allowLoopback: options.allowLoopbackEgress === true,
-        requireNonEmpty: true,
-        ...(ceiling ? { ceiling } : {}),
-        flagName: "allow",
-        loopbackHint: "start the server with --allow-loopback-egress",
-      },
-    );
-    if (!allowCheck.ok) throw new ToolError(allowCheck.message, allowCheck.code);
-    return allowCheck.value;
-  };
-
-  const openReserved = async (url: string, args: ToolArgs, allow: ReturnType<typeof parseAllow>) => {
+  const openReserved = async (url: string, args: ToolArgs, allow: ReturnType<typeof parseOpenAllow>) => {
     browser ??= makeBrowser();
     const egressPolicy: EgressPolicy = {
       ...(args.bool("stripResources") ? { stripResourceTypes: ["image", "media", "font"] } : {}),
@@ -473,7 +473,7 @@ function createSessionRegistry(options: McpHandlerOptions, toolsChanged: () => v
       const target = URL.parse(url);
       if (!target || (target.protocol !== "http:" && target.protocol !== "https:") || !target.hostname)
         throw new ToolError(`url must be an absolute http(s) URL: ${url}`);
-      const allow = parseAllow(args);
+      const allow = parseOpenAllow(args, options, ceiling);
       const now = Date.now();
       for (const [id, entry] of sessions)
         if (entry.session.lease.deadlineMs <= now) await closeSession(id, entry).catch(() => {});

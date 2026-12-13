@@ -205,6 +205,57 @@ class RemoteHandoffController implements SessionHandoff {
   }
 }
 
+function remoteActions(
+  control: RemoteBrowserControl,
+  setExchanges: (exchanges: CapturedApiExchange[]) => void,
+): Pick<SessionOpsFacade, "act" | "run"> {
+  return {
+    async act(step, options) {
+      let wireOptions: Omit<ActOptions, "signal"> | undefined;
+      if (options) {
+        const { signal: _signal, ...rest } = options;
+        wireOptions = { ...rest, throwOnRefusal: false };
+      }
+      const key = options?.idempotencyKey ?? randomUUID();
+      const reply = await control.callOp(
+        "act",
+        { step, ...(wireOptions ? { options: wireOptions } : {}) },
+        key,
+      );
+      if (reply.value.snapshot) {
+        reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
+      }
+      if (options?.throwOnRefusal && reply.value.effect === "refused") {
+        const reason = (reply.value.evidence.reason ?? "target_not_found") as ActionRefusalReason;
+        throw new ActionRefusalError(reason, reply.value.error ?? `Action refused (${reason})`);
+      }
+      return reply.value;
+    },
+    async run(steps, options) {
+      let wireOptions: Omit<BatchRunOptions, "signal"> | undefined;
+      if (options) {
+        const { signal: _signal, ...rest } = options;
+        wireOptions = { ...rest, throwOnRefusal: false };
+      }
+      const key = options?.idempotencyKey ?? randomUUID();
+      const reply = await control.callOp(
+        "run",
+        { steps, ...(wireOptions ? { options: wireOptions } : {}) },
+        key,
+      );
+      setExchanges(reply.value.apiExchanges ?? []);
+      if (reply.value.snapshot) {
+        reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
+      }
+      if (options?.throwOnRefusal && reply.value.effect === "refused") {
+        const reason = (reply.value.evidence?.reason ?? "target_not_found") as ActionRefusalReason;
+        throw new ActionRefusalError(reason, reply.value.detail ?? `Batch refused (${reason})`);
+      }
+      return reply.value;
+    },
+  };
+}
+
 export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOpsFacade {
   const remoteHandoff = new RemoteHandoffController(control);
   let lastApiExchanges: CapturedApiExchange[] = [];
@@ -277,49 +328,9 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     async closeTab(targetId) {
       await control.callOp("tabClose", { targetId }, randomUUID());
     },
-    async act(step, options) {
-      let wireOptions: Omit<ActOptions, "signal"> | undefined;
-      if (options) {
-        const { signal: _signal, ...rest } = options;
-        wireOptions = { ...rest, throwOnRefusal: false };
-      }
-      const key = options?.idempotencyKey ?? randomUUID();
-      const reply = await control.callOp(
-        "act",
-        { step, ...(wireOptions ? { options: wireOptions } : {}) },
-        key,
-      );
-      if (reply.value.snapshot) {
-        reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
-      }
-      if (options?.throwOnRefusal && reply.value.effect === "refused") {
-        const reason = (reply.value.evidence.reason ?? "target_not_found") as ActionRefusalReason;
-        throw new ActionRefusalError(reason, reply.value.error ?? `Action refused (${reason})`);
-      }
-      return reply.value;
-    },
-    async run(steps, options) {
-      let wireOptions: Omit<BatchRunOptions, "signal"> | undefined;
-      if (options) {
-        const { signal: _signal, ...rest } = options;
-        wireOptions = { ...rest, throwOnRefusal: false };
-      }
-      const key = options?.idempotencyKey ?? randomUUID();
-      const reply = await control.callOp(
-        "run",
-        { steps, ...(wireOptions ? { options: wireOptions } : {}) },
-        key,
-      );
-      lastApiExchanges = reply.value.apiExchanges ?? [];
-      if (reply.value.snapshot) {
-        reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
-      }
-      if (options?.throwOnRefusal && reply.value.effect === "refused") {
-        const reason = (reply.value.evidence?.reason ?? "target_not_found") as ActionRefusalReason;
-        throw new ActionRefusalError(reason, reply.value.detail ?? `Batch refused (${reason})`);
-      }
-      return reply.value;
-    },
+    ...remoteActions(control, (exchanges) => {
+      lastApiExchanges = exchanges;
+    }),
     // Run script strictly in the caller's own trust domain (never inside the shared daemon).
     script: (code, options) => executeSandboxedScript(ops, code, options),
     receipts: () => control.networkReceipts(),

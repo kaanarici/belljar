@@ -156,37 +156,17 @@ export class LeaseBinder {
     return booted;
   }
 
-  /** Generation-fenced rebind: binds egress + guest for the new generation, attaches CDP, issues readiness. */
-  async bindAndIssueReady(
+  private bindGuest(
     lease: PendingLease,
-    record: ActiveSandboxLease,
     slot: MicroVmSlot,
-    { manifestDigest, verifyMs, queueMs, allocateMs, readyStartPerf }: BindContext,
-  ): Promise<ReadyResult> {
-    const { custody, manifest, vms } = this.deps;
-    const generation = record.machine.transition("rebinding", lease.generation);
-    const policyDigest = sha256Hex(canonicalizeJson(record.spec.egressPolicy));
-
-    // Bind egress policy and unseal egress ONLY for this bound generation.
-    slot.broker.bind(lease.leaseId, generation, record.spec.egressPolicy);
-    if (slot.egress.transport === "netns_tap") {
-      const session = slot.egress.session;
-      session.bindPolicy(record.spec.egressPolicy);
-      const fence = async () => {
-        if (record.machine.generation !== generation || record.machine.state !== "rebinding") {
-          await session.seal({ permanent: true });
-          throw new StaleGenerationError(lease.leaseId, generation, record.machine.generation);
-        }
-      };
-      await fence();
-      await session.unseal();
-      await fence();
-    } else {
-      slot.egress.listener.allowEgress();
-    }
-
+    record: ActiveSandboxLease,
+    generation: number,
+    manifestDigest: string,
+    policyDigest: string,
+  ) {
+    const { manifest } = this.deps;
     const launchFields = buildGuestLaunchBindFields(manifest, record.spec.renderProfile);
-    const bindRes = await slot.controlSession.bind({
+    return slot.controlSession.bind({
       leaseId: lease.leaseId,
       generation,
       imageDigest: manifestDigest,
@@ -200,6 +180,27 @@ export class LeaseBinder {
       ...launchFields,
       timeoutMs: Math.max(250, record.spec.deadlineMs - Date.now()),
     });
+  }
+  /** Generation-fenced rebind: binds egress + guest for the new generation, attaches CDP, issues readiness. */
+  async bindAndIssueReady(
+    lease: PendingLease,
+    record: ActiveSandboxLease,
+    slot: MicroVmSlot,
+    { manifestDigest, verifyMs, queueMs, allocateMs, readyStartPerf }: BindContext,
+  ): Promise<ReadyResult> {
+    const { custody, vms } = this.deps;
+    const generation = record.machine.transition("rebinding", lease.generation);
+    const policyDigest = sha256Hex(canonicalizeJson(record.spec.egressPolicy));
+
+    // Bind egress policy and unseal egress ONLY for this bound generation.
+    slot.broker.bind(lease.leaseId, generation, record.spec.egressPolicy);
+    if (slot.egress.transport === "netns_tap") {
+      await this.unsealGuestNetwork(slot.egress, record, generation, lease);
+    } else {
+      slot.egress.listener.allowEgress();
+    }
+
+    const bindRes = await this.bindGuest(lease, slot, record, generation, manifestDigest, policyDigest);
     const { bound, rebindMs } = bindRes;
     slot.bound = bound;
 
@@ -317,5 +318,24 @@ export class LeaseBinder {
       },
     };
     return result;
+  }
+
+  private async unsealGuestNetwork(
+    egress: Extract<MicroVmSlot["egress"], { transport: "netns_tap" }>,
+    record: ActiveSandboxLease,
+    generation: number,
+    lease: PendingLease,
+  ) {
+    const session = egress.session;
+    session.bindPolicy(record.spec.egressPolicy);
+    const fence = async () => {
+      if (record.machine.generation !== generation || record.machine.state !== "rebinding") {
+        await session.seal({ permanent: true });
+        throw new StaleGenerationError(lease.leaseId, generation, record.machine.generation);
+      }
+    };
+    await fence();
+    await session.unseal();
+    await fence();
   }
 }

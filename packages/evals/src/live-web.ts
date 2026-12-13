@@ -40,58 +40,9 @@ export {
 
 import { type BrowserSession, createBrowser } from "@belljar/sdk";
 
-export interface LiveWebSiteSpec {
-  readonly id: string;
-  readonly category: LiveSiteCategory;
-  readonly url: string;
-}
+import { LIVE_WEB_MATRIX, type LiveWebSiteSpec } from "./live-sites.ts";
 
-export const LIVE_WEB_MATRIX: readonly LiveWebSiteSpec[] = [
-  // Original 15 sites first so `--sites 15` stays apples-to-apples (3 per category)
-  // Docs (3)
-  { id: "python-docs", category: "docs", url: "https://docs.python.org/3/" },
-  { id: "mdn-http", category: "docs", url: "https://developer.mozilla.org/en-US/docs/Web/HTTP" },
-  { id: "bun-docs", category: "docs", url: "https://bun.sh/docs" },
-  // Pricing / SaaS (3)
-  { id: "stripe-pricing", category: "pricing", url: "https://stripe.com/pricing" },
-  { id: "vercel-pricing", category: "pricing", url: "https://vercel.com/pricing" },
-  { id: "cloudflare-plans", category: "pricing", url: "https://www.cloudflare.com/plans/" },
-  // Directories / Packages (3)
-  { id: "hacker-news", category: "directory", url: "https://news.ycombinator.com/" },
-  { id: "npm-typescript", category: "directory", url: "https://www.npmjs.com/package/typescript" },
-  { id: "pypi-requests", category: "directory", url: "https://pypi.org/project/requests/" },
-  // News / Media (3)
-  { id: "wikipedia-http2", category: "news", url: "https://en.wikipedia.org/wiki/HTTP/2" },
-  { id: "bbc-news", category: "news", url: "https://www.bbc.com/news" },
-  { id: "techcrunch", category: "news", url: "https://techcrunch.com/" },
-  // Ecommerce / Commerce (3)
-  { id: "books-toscrape", category: "ecommerce", url: "https://books.toscrape.com/" },
-  { id: "etsy-home", category: "ecommerce", url: "https://www.etsy.com/" },
-  { id: "target-home", category: "ecommerce", url: "https://www.target.com/" },
-
-  // Expanded 15 sites for full 30-site matrix (+3 per category = 6 per category)
-  // Docs / Dev (+3)
-  { id: "rust-book", category: "docs", url: "https://doc.rust-lang.org/book/" },
-  { id: "go-docs", category: "docs", url: "https://go.dev/doc/" },
-  { id: "github-firecracker", category: "docs", url: "https://github.com/firecracker-microvm/firecracker" },
-  // SaaS / Pricing / SPAs (+3)
-  { id: "linear-pricing", category: "pricing", url: "https://linear.app/pricing" },
-  { id: "supabase-pricing", category: "pricing", url: "https://supabase.com/pricing" },
-  { id: "datadog-pricing", category: "pricing", url: "https://www.datadoghq.com/pricing/" },
-  // Directories / Packages (+3)
-  { id: "crates-serde", category: "directory", url: "https://crates.io/crates/serde" },
-  { id: "pkg-go-dev", category: "directory", url: "https://pkg.go.dev/net/http" },
-  { id: "lobsters", category: "directory", url: "https://lobste.rs/" },
-  // News / Media (+3)
-  { id: "npr-news", category: "news", url: "https://www.npr.org/sections/news/" },
-  { id: "theguardian-tech", category: "news", url: "https://www.theguardian.com/us/technology" },
-  { id: "arstechnica", category: "news", url: "https://arstechnica.com/" },
-  // Commerce / Travel (+3)
-  { id: "bestbuy-home", category: "ecommerce", url: "https://www.bestbuy.com/" },
-  { id: "ikea-us", category: "ecommerce", url: "https://www.ikea.com/us/en/" },
-  { id: "airbnb-home", category: "ecommerce", url: "https://www.airbnb.com/" },
-];
-
+export { LIVE_WEB_MATRIX, type LiveWebSiteSpec } from "./live-sites.ts";
 export interface ResolvedLiveProxyPool {
   readonly cohort: EgressTier;
   readonly egressLabel: string;
@@ -541,15 +492,16 @@ type ExitAttemptDisposition =
   | { readonly kind: "tunnel_error" }
   | { readonly kind: "domain_block"; readonly reason: string };
 
+interface ExitAttempt<TRecord> {
+  attemptIdx: number;
+  activeExit: SelectedProxyExit | null;
+  exitsTried: readonly string[];
+  attemptRecords: TRecord[];
+}
 async function withExitFailover<TResult, TRecord>(
   pool: UpstreamProxyPool | null,
   target: { readonly url: string; readonly preferredExit?: SelectedProxyExit | null },
-  attemptFn: (ctx: {
-    attemptIdx: number;
-    activeExit: SelectedProxyExit | null;
-    exitsTried: readonly string[];
-    attemptRecords: TRecord[];
-  }) => Promise<{ result: TResult; disposition: ExitAttemptDisposition }>,
+  attemptFn: (ctx: ExitAttempt<TRecord>) => Promise<{ result: TResult; disposition: ExitAttemptDisposition }>,
   onNoExit: (exitsTried: readonly string[], attemptRecords: readonly TRecord[]) => TResult,
 ): Promise<TResult> {
   const triedIndices = new Set<number>();
@@ -616,247 +568,291 @@ async function withExitFailover<TResult, TRecord>(
   return lastResult ?? onNoExit(exitsTried, attemptRecords);
 }
 
-async function executeSiteVisitWithFailover(params: {
+interface VisitOptions {
   browser: ReturnType<typeof createBrowser>;
-  site: LiveWebSiteSpec;
-  assetStrip: boolean;
   renderProfile: RenderProfile;
   timeoutMs: number;
   pool: UpstreamProxyPool | null;
-  preferredExit: SelectedProxyExit | null;
-  tlsReality: TlsRealityProbe;
   seenPids: Set<number>;
   allowLoopbackOrigins?: readonly string[];
-}): Promise<LiveWebVisitResult> {
-  const {
-    browser,
-    site,
+}
+interface SiteOptions extends VisitOptions {
+  site: LiveWebSiteSpec;
+  assetStrip: boolean;
+  preferredExit: SelectedProxyExit | null;
+  tlsReality: TlsRealityProbe;
+}
+interface FlowOptions extends VisitOptions {
+  flow: LiveFlowSpec;
+}
+async function openVisit(
+  { browser, renderProfile, allowLoopbackOrigins }: VisitOptions,
+  activeExit: SelectedProxyExit | null,
+  principalId: string,
+  ttlMs: number,
+  assetStrip = false,
+) {
+  let session: BrowserSession | null = null;
+  let navError: string | undefined;
+  try {
+    session = await browser.open({
+      principalId,
+      renderProfile,
+      ttlMs,
+      ...(activeExit ? { upstreamProxy: activeExit.config } : {}),
+      egressPolicy: {
+        allowPublicInternet: true,
+        ...(allowLoopbackOrigins && allowLoopbackOrigins.length > 0
+          ? { allowLoopbackOrigins: [...allowLoopbackOrigins] }
+          : {}),
+        followOffsiteRedirects: true,
+        ...(assetStrip ? { stripResourceTypes: ["image", "font", "media"] } : {}),
+      },
+    });
+  } catch (err) {
+    navError = sanitizeLiveError(err);
+  }
+  return { session, navError };
+}
+async function navigateVisit(session: BrowserSession, url: string, timeoutMs: number) {
+  let httpStatus: number | undefined;
+  let finalUrl: string | undefined;
+  let navError: string | undefined;
+  try {
+    const nav = await session.goto(url, {
+      waitUntil: "domcontentloaded",
+      timeoutMs,
+      throwOnRefusal: false,
+    });
+    httpStatus = nav.status;
+    finalUrl = redactUrl(nav.finalUrl);
+    if (nav.receipt.outcome !== "ok" && nav.receipt.outcome !== "source_blocked") {
+      navError = nav.receipt.detail ?? nav.receipt.outcome;
+    }
+  } catch (err) {
+    navError = sanitizeLiveError(err);
+  }
+  return { httpStatus, finalUrl, navError };
+}
+async function observeVisit(
+  session: BrowserSession | null,
+  timeoutMs: number,
+  httpStatus: number | undefined,
+  finalUrl: string | undefined,
+) {
+  let probeError: string | undefined;
+  let title = "";
+  let bodyTextSample = "";
+  let visibleTextLength = 0;
+  let snapshotTokens = 0;
+  let snapshotNodes = 0;
+  let handoff: HandoffDetection | undefined;
+
+  if (session) {
+    const observationDeadline = performance.now() + Math.max(1_000, timeoutMs);
+    let probe = await readPageTextProbe(session);
+    if (!probe.ok) {
+      probeError = probe.error ?? "probe_failed";
+    } else {
+      title = probe.title;
+      bodyTextSample = probe.sample;
+      visibleTextLength = probe.len;
+      if (!finalUrl && probe.url) {
+        finalUrl = redactUrl(probe.url);
+      }
+    }
+
+    try {
+      handoff = await session.detectHandoff();
+    } catch {
+      // ignore handoff read failure
+    }
+
+    // Modern SPAs (e.g. Ember/React shells like crates.io) emit an empty shell at
+    // domcontentloaded and hydrate ~300-2000ms later. Wait up to a bounded monotonic
+    // window ONLY when HTTP 2xx and non-challenge, counting real wait time honestly.
+    const isHttp2xx = httpStatus !== undefined && httpStatus >= 200 && httpStatus < 300;
+    if (!probeError && isHttp2xx && visibleTextLength < 120 && !handoff?.needed) {
+      const hydrateDeadline = Math.min(
+        observationDeadline,
+        performance.now() + Math.min(3_500, Math.max(500, timeoutMs - 500)),
+      );
+      while (performance.now() < hydrateDeadline && visibleTextLength < 120) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        probe = await readPageTextProbe(session);
+        if (!probe.ok) {
+          probeError = probe.error ?? "probe_failed";
+          break;
+        }
+        title = probe.title;
+        bodyTextSample = probe.sample;
+        visibleTextLength = probe.len;
+        if (probe.url) finalUrl = redactUrl(probe.url);
+        try {
+          handoff = await session.detectHandoff();
+        } catch {
+          // ignore
+        }
+        if (handoff?.needed) break;
+      }
+    }
+
+    if (!probeError) {
+      try {
+        const snap = await session.snapshot({ maxNodes: 150 });
+        snapshotTokens = snap.estimatedTokens;
+        snapshotNodes = snap.nodeCount;
+      } catch (err) {
+        probeError = `snapshot_failed: ${sanitizeLiveError(err)}`;
+      }
+    }
+  }
+  return {
+    title,
+    bodyTextSample,
+    visibleTextLength,
+    snapshotTokens,
+    snapshotNodes,
+    probeError,
+    handoff,
+    finalUrl,
+  };
+}
+
+async function visitSite(
+  params: SiteOptions,
+  { attemptIdx, activeExit, exitsTried, attemptRecords }: ExitAttempt<LiveWebAttemptRecord>,
+) {
+  const { site, assetStrip, tlsReality, timeoutMs, seenPids } = params;
+  const attemptStarted = performance.now();
+  const { session, navError: openError } = await openVisit(
+    params,
+    activeExit,
+    `live-${site.id}-${assetStrip ? "strip" : "full"}-${attemptIdx}`,
+    timeoutMs + 12000,
     assetStrip,
-    renderProfile,
-    timeoutMs,
-    pool,
-    preferredExit,
-    tlsReality,
-    seenPids,
-    allowLoopbackOrigins,
-  } = params;
+  );
+  try {
+    const nav = session
+      ? await navigateVisit(session, site.url, timeoutMs)
+      : { navError: openError, httpStatus: undefined, finalUrl: undefined };
+    const { httpStatus, navError } = nav;
+    const {
+      title,
+      bodyTextSample,
+      visibleTextLength,
+      snapshotTokens,
+      snapshotNodes,
+      probeError,
+      handoff,
+      finalUrl,
+    } = await observeVisit(navError ? null : session, timeoutMs, httpStatus, nav.finalUrl);
+    const metering = session?.egressMeteringStats();
+    const attemptBilledBytes = metering?.totalBilledBytes ?? 0;
+    const attemptIngressBytes = metering?.ingressBytes ?? 0;
+    const attemptEgressBytes = metering?.egressBytes ?? 0;
+    const attemptStrippedRequests = metering?.strippedRequests ?? 0;
+    const attemptProxyFailovers = metering?.proxyFailovers ?? 0;
+    const attemptFailoverTargetLabel = metering?.failoverTargetLabel;
+    const attemptFailoverReasons = metering?.failoverReasons ? [...metering.failoverReasons] : [];
+    const attemptElapsedMs = Math.max(1, Math.round(performance.now() - attemptStarted));
+
+    const classification = classifyLiveWebVisit({
+      ...(navError ? { navigationError: navError } : {}),
+      ...(probeError ? { probeError } : {}),
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      title,
+      bodyTextSample,
+      visibleTextLength,
+      snapshotNodeCount: snapshotNodes,
+      ...(handoff ? { handoff } : {}),
+    });
+
+    const attemptError = navError ?? probeError;
+    attemptRecords.push({
+      attempt: attemptIdx + 1,
+      ...(activeExit ? { exitIndex: activeExit.index, exitLabel: activeExit.label } : {}),
+      classification,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      elapsedMs: attemptElapsedMs,
+      billedBytes: attemptBilledBytes,
+      ingressBytes: attemptIngressBytes,
+      egressBytes: attemptEgressBytes,
+      strippedRequests: attemptStrippedRequests,
+      ...(attemptError ? { error: attemptError } : {}),
+    });
+
+    const totalBilledBytes = attemptRecords.reduce((sum, a) => sum + a.billedBytes, 0);
+    const totalIngressBytes = attemptRecords.reduce((sum, a) => sum + a.ingressBytes, 0);
+    const totalEgressBytes = attemptRecords.reduce((sum, a) => sum + a.egressBytes, 0);
+    const totalStrippedRequests = attemptRecords.reduce((sum, a) => sum + a.strippedRequests, 0);
+    const totalElapsedMs = attemptRecords.reduce((sum, a) => sum + a.elapsedMs, 0);
+
+    const rateLimited = isRetryableRateLimit(httpStatus, handoff);
+    const tunnelError = isRetryableTunnelError(attemptError);
+    const tlsProbeMatchedExit = tlsReality.ok
+      ? (!activeExit && !tlsReality.exitLabel) ||
+        (activeExit !== null && activeExit.label === tlsReality.exitLabel)
+      : false;
+
+    const result: LiveWebVisitResult = {
+      siteId: site.id,
+      category: site.category,
+      url: site.url,
+      ...(finalUrl ? { finalUrl } : {}),
+      ...(title ? { title: title.slice(0, 120) } : {}),
+      assetStrip,
+      classification,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      visibleTextLength,
+      timeToUsableMs: totalElapsedMs,
+      billedBytes: totalBilledBytes,
+      totalBilledBytes,
+      totalElapsedMs,
+      ingressBytes: totalIngressBytes,
+      egressBytes: totalEgressBytes,
+      strippedRequests: totalStrippedRequests,
+      snapshotTokens,
+      snapshotNodes,
+      ...(activeExit ? { exitIndex: activeExit.index, exitLabel: activeExit.label } : {}),
+      ...(exitsTried.length > 0 ? { exitsTried: [...exitsTried] } : {}),
+      allAttempts: [...attemptRecords],
+      ...((exitsTried.length > 1 || attemptProxyFailovers > 0) && classification === "usable_content"
+        ? { failoverRecovered: true }
+        : {}),
+      ...(attemptProxyFailovers > 0 ? { proxyFailovers: attemptProxyFailovers } : {}),
+      ...(attemptFailoverTargetLabel ? { failoverTargetLabel: attemptFailoverTargetLabel } : {}),
+      ...(attemptFailoverReasons.length > 0 ? { failoverReasons: attemptFailoverReasons } : {}),
+      ...(handoff ? { handoff: summarizeHandoff(handoff) } : {}),
+      ...(tlsReality.ok ? { tlsProbeMatchedExit } : {}),
+      ...(tlsProbeMatchedExit && tlsReality.ja4 ? { ja4: tlsReality.ja4 } : {}),
+      ...(tlsProbeMatchedExit && tlsReality.httpProtocol ? { httpProtocol: tlsReality.httpProtocol } : {}),
+      ...(attemptError ? { error: attemptError } : {}),
+    };
+
+    const disposition: ExitAttemptDisposition = rateLimited
+      ? { kind: "rate_limit" }
+      : tunnelError
+        ? { kind: "tunnel_error" }
+        : classification === "http_403_block" || classification === "challenge_gated"
+          ? { kind: "domain_block", reason: handoff?.signal ?? classification }
+          : { kind: "success", domain: site.url };
+
+    return { result, disposition };
+  } finally {
+    if (session) {
+      const ret = await session.close("completed").catch(() => undefined);
+      if (ret?.reapedPid) seenPids.add(ret.reapedPid);
+    }
+  }
+}
+async function executeSiteVisitWithFailover(params: SiteOptions): Promise<LiveWebVisitResult> {
+  const { site, assetStrip, pool, preferredExit } = params;
 
   return withExitFailover<LiveWebVisitResult, LiveWebAttemptRecord>(
     pool,
     { url: site.url, preferredExit },
-    async ({ attemptIdx, activeExit, exitsTried, attemptRecords }) => {
-      const attemptStarted = performance.now();
-      let session: BrowserSession | null = null;
-
-      try {
-        let navError: string | undefined;
-        let probeError: string | undefined;
-        let httpStatus: number | undefined;
-        let finalUrl: string | undefined;
-        let title = "";
-        let bodyTextSample = "";
-        let visibleTextLength = 0;
-        let snapshotTokens = 0;
-        let snapshotNodes = 0;
-        let handoff: HandoffDetection | undefined;
-
-        try {
-          session = await browser.open({
-            principalId: `live-${site.id}-${assetStrip ? "strip" : "full"}-${attemptIdx}`,
-            renderProfile,
-            ttlMs: timeoutMs + 12_000,
-            ...(activeExit ? { upstreamProxy: activeExit.config } : {}),
-            egressPolicy: {
-              allowPublicInternet: true,
-              ...(allowLoopbackOrigins && allowLoopbackOrigins.length > 0
-                ? { allowLoopbackOrigins: [...allowLoopbackOrigins] }
-                : {}),
-              followOffsiteRedirects: true,
-              ...(assetStrip ? { stripResourceTypes: ["image", "font", "media"] } : {}),
-            },
-          });
-        } catch (err) {
-          navError = sanitizeLiveError(err);
-        }
-
-        if (session && !navError) {
-          try {
-            const nav = await session.goto(site.url, {
-              waitUntil: "domcontentloaded",
-              timeoutMs,
-              throwOnRefusal: false,
-            });
-            httpStatus = nav.status;
-            finalUrl = redactUrl(nav.finalUrl);
-            if (nav.receipt.outcome !== "ok" && nav.receipt.outcome !== "source_blocked") {
-              navError = nav.receipt.detail ?? nav.receipt.outcome;
-            }
-          } catch (err) {
-            navError = sanitizeLiveError(err);
-          }
-        }
-
-        if (session && !navError) {
-          const observationDeadline = performance.now() + Math.max(1_000, timeoutMs);
-          let probe = await readPageTextProbe(session);
-          if (!probe.ok) {
-            probeError = probe.error ?? "probe_failed";
-          } else {
-            title = probe.title;
-            bodyTextSample = probe.sample;
-            visibleTextLength = probe.len;
-            if (!finalUrl && probe.url) {
-              finalUrl = redactUrl(probe.url);
-            }
-          }
-
-          try {
-            handoff = await session.detectHandoff();
-          } catch {
-            // ignore handoff read failure
-          }
-
-          // Modern SPAs (e.g. Ember/React shells like crates.io) emit an empty shell at
-          // domcontentloaded and hydrate ~300-2000ms later. Wait up to a bounded monotonic
-          // window ONLY when HTTP 2xx and non-challenge, counting real wait time honestly.
-          const isHttp2xx = httpStatus !== undefined && httpStatus >= 200 && httpStatus < 300;
-          if (!probeError && isHttp2xx && visibleTextLength < 120 && !handoff?.needed) {
-            const hydrateDeadline = Math.min(
-              observationDeadline,
-              performance.now() + Math.min(3_500, Math.max(500, timeoutMs - 500)),
-            );
-            while (performance.now() < hydrateDeadline && visibleTextLength < 120) {
-              await new Promise((resolve) => setTimeout(resolve, 250));
-              probe = await readPageTextProbe(session);
-              if (!probe.ok) {
-                probeError = probe.error ?? "probe_failed";
-                break;
-              }
-              title = probe.title;
-              bodyTextSample = probe.sample;
-              visibleTextLength = probe.len;
-              if (probe.url) finalUrl = redactUrl(probe.url);
-              try {
-                handoff = await session.detectHandoff();
-              } catch {
-                // ignore
-              }
-              if (handoff?.needed) break;
-            }
-          }
-
-          if (!probeError) {
-            try {
-              const snap = await session.snapshot({ maxNodes: 150 });
-              snapshotTokens = snap.estimatedTokens;
-              snapshotNodes = snap.nodeCount;
-            } catch (err) {
-              probeError = `snapshot_failed: ${sanitizeLiveError(err)}`;
-            }
-          }
-        }
-
-        const metering = session?.egressMeteringStats();
-        const attemptBilledBytes = metering?.totalBilledBytes ?? 0;
-        const attemptIngressBytes = metering?.ingressBytes ?? 0;
-        const attemptEgressBytes = metering?.egressBytes ?? 0;
-        const attemptStrippedRequests = metering?.strippedRequests ?? 0;
-        const attemptProxyFailovers = metering?.proxyFailovers ?? 0;
-        const attemptFailoverTargetLabel = metering?.failoverTargetLabel;
-        const attemptFailoverReasons = metering?.failoverReasons ? [...metering.failoverReasons] : [];
-        const attemptElapsedMs = Math.max(1, Math.round(performance.now() - attemptStarted));
-
-        const classification = classifyLiveWebVisit({
-          ...(navError ? { navigationError: navError } : {}),
-          ...(probeError ? { probeError } : {}),
-          ...(httpStatus !== undefined ? { httpStatus } : {}),
-          title,
-          bodyTextSample,
-          visibleTextLength,
-          snapshotNodeCount: snapshotNodes,
-          ...(handoff ? { handoff } : {}),
-        });
-
-        const attemptError = navError ?? probeError;
-        attemptRecords.push({
-          attempt: attemptIdx + 1,
-          ...(activeExit ? { exitIndex: activeExit.index, exitLabel: activeExit.label } : {}),
-          classification,
-          ...(httpStatus !== undefined ? { httpStatus } : {}),
-          elapsedMs: attemptElapsedMs,
-          billedBytes: attemptBilledBytes,
-          ingressBytes: attemptIngressBytes,
-          egressBytes: attemptEgressBytes,
-          strippedRequests: attemptStrippedRequests,
-          ...(attemptError ? { error: attemptError } : {}),
-        });
-
-        const totalBilledBytes = attemptRecords.reduce((sum, a) => sum + a.billedBytes, 0);
-        const totalIngressBytes = attemptRecords.reduce((sum, a) => sum + a.ingressBytes, 0);
-        const totalEgressBytes = attemptRecords.reduce((sum, a) => sum + a.egressBytes, 0);
-        const totalStrippedRequests = attemptRecords.reduce((sum, a) => sum + a.strippedRequests, 0);
-        const totalElapsedMs = attemptRecords.reduce((sum, a) => sum + a.elapsedMs, 0);
-
-        const rateLimited = isRetryableRateLimit(httpStatus, handoff);
-        const tunnelError = isRetryableTunnelError(attemptError);
-        const tlsProbeMatchedExit = tlsReality.ok
-          ? (!activeExit && !tlsReality.exitLabel) ||
-            (activeExit !== null && activeExit.label === tlsReality.exitLabel)
-          : false;
-
-        const result: LiveWebVisitResult = {
-          siteId: site.id,
-          category: site.category,
-          url: site.url,
-          ...(finalUrl ? { finalUrl } : {}),
-          ...(title ? { title: title.slice(0, 120) } : {}),
-          assetStrip,
-          classification,
-          ...(httpStatus !== undefined ? { httpStatus } : {}),
-          visibleTextLength,
-          timeToUsableMs: totalElapsedMs,
-          billedBytes: totalBilledBytes,
-          totalBilledBytes,
-          totalElapsedMs,
-          ingressBytes: totalIngressBytes,
-          egressBytes: totalEgressBytes,
-          strippedRequests: totalStrippedRequests,
-          snapshotTokens,
-          snapshotNodes,
-          ...(activeExit ? { exitIndex: activeExit.index, exitLabel: activeExit.label } : {}),
-          ...(exitsTried.length > 0 ? { exitsTried: [...exitsTried] } : {}),
-          allAttempts: [...attemptRecords],
-          ...((exitsTried.length > 1 || attemptProxyFailovers > 0) && classification === "usable_content"
-            ? { failoverRecovered: true }
-            : {}),
-          ...(attemptProxyFailovers > 0 ? { proxyFailovers: attemptProxyFailovers } : {}),
-          ...(attemptFailoverTargetLabel ? { failoverTargetLabel: attemptFailoverTargetLabel } : {}),
-          ...(attemptFailoverReasons.length > 0 ? { failoverReasons: attemptFailoverReasons } : {}),
-          ...(handoff ? { handoff: summarizeHandoff(handoff) } : {}),
-          ...(tlsReality.ok ? { tlsProbeMatchedExit } : {}),
-          ...(tlsProbeMatchedExit && tlsReality.ja4 ? { ja4: tlsReality.ja4 } : {}),
-          ...(tlsProbeMatchedExit && tlsReality.httpProtocol
-            ? { httpProtocol: tlsReality.httpProtocol }
-            : {}),
-          ...(attemptError ? { error: attemptError } : {}),
-        };
-
-        const disposition: ExitAttemptDisposition = rateLimited
-          ? { kind: "rate_limit" }
-          : tunnelError
-            ? { kind: "tunnel_error" }
-            : classification === "http_403_block" || classification === "challenge_gated"
-              ? { kind: "domain_block", reason: handoff?.signal ?? classification }
-              : { kind: "success", domain: site.url };
-
-        return { result, disposition };
-      } finally {
-        if (session) {
-          const ret = await session.close("completed").catch(() => undefined);
-          if (ret?.reapedPid) seenPids.add(ret.reapedPid);
-        }
-      }
-    },
+    (attempt) => visitSite(params, attempt),
     (exitsTried, attemptRecords) => {
       const totalBilledBytes = attemptRecords.reduce((sum, a) => sum + a.billedBytes, 0);
       const totalElapsedMs = Math.max(
@@ -1350,66 +1346,26 @@ export const LIVE_INTERACTIVE_FLOWS: readonly LiveFlowSpec[] = [
   },
 ];
 
-async function executeInteractiveFlowWithFailover(params: {
-  browser: ReturnType<typeof createBrowser>;
-  flow: LiveFlowSpec;
-  renderProfile: RenderProfile;
-  timeoutMs: number;
-  pool: UpstreamProxyPool | null;
-  seenPids: Set<number>;
-  allowLoopbackOrigins?: readonly string[];
-}): Promise<LiveFlowResult> {
-  const { browser, flow, renderProfile, timeoutMs, pool, seenPids, allowLoopbackOrigins } = params;
-
+async function executeInteractiveFlowWithFailover(params: FlowOptions): Promise<LiveFlowResult> {
+  const { flow, pool, timeoutMs, seenPids } = params;
   return withExitFailover<LiveFlowResult, LiveFlowAttemptRecord>(
     pool,
     { url: flow.startUrl },
     async ({ attemptIdx, activeExit, exitsTried, attemptRecords }) => {
       const started = performance.now();
       const steps: LiveFlowStepResult[] = [];
-      let session: BrowserSession | null = null;
-
+      const { session, navError: openError } = await openVisit(
+        params,
+        activeExit,
+        `live-flow-${flow.flowId}-${attemptIdx}`,
+        Math.max(45000, timeoutMs * 3),
+      );
       try {
-        let navError: string | undefined;
-        let httpStatus: number | undefined;
-        let finalUrl: string | undefined;
         let handoff: HandoffDetection | undefined;
-
-        try {
-          session = await browser.open({
-            principalId: `live-flow-${flow.flowId}-${attemptIdx}`,
-            renderProfile,
-            ttlMs: Math.max(45_000, timeoutMs * 3),
-            ...(activeExit ? { upstreamProxy: activeExit.config } : {}),
-            egressPolicy: {
-              allowPublicInternet: true,
-              ...(allowLoopbackOrigins && allowLoopbackOrigins.length > 0
-                ? { allowLoopbackOrigins: [...allowLoopbackOrigins] }
-                : {}),
-              followOffsiteRedirects: true,
-            },
-          });
-        } catch (err) {
-          navError = sanitizeLiveError(err);
-        }
-
         const tGoto = performance.now();
-        if (session && !navError) {
-          try {
-            const nav = await session.goto(flow.startUrl, {
-              waitUntil: "domcontentloaded",
-              timeoutMs,
-              throwOnRefusal: false,
-            });
-            httpStatus = nav.status;
-            finalUrl = redactUrl(nav.finalUrl);
-            if (nav.receipt.outcome !== "ok" && nav.receipt.outcome !== "source_blocked") {
-              navError = nav.receipt.detail ?? nav.receipt.outcome;
-            }
-          } catch (err) {
-            navError = sanitizeLiveError(err);
-          }
-        }
+        let { httpStatus, finalUrl, navError } = session
+          ? await navigateVisit(session, flow.startUrl, timeoutMs)
+          : { navError: openError, httpStatus: undefined, finalUrl: undefined };
 
         steps.push({
           step: "goto_start",

@@ -189,6 +189,108 @@ async function parseCreateRequest(
 }
 
 /** Serves the fleet router's public HTTP + CDP WebSocket surface on Bun.serve. */
+function leaseRoute(
+  router: RouterCore,
+  options: RouterServeOptions,
+  authenticateApiKey: (token: string | undefined) => AuthenticatedPrincipal | null,
+  hostname: string,
+  maxBodyBytes: number,
+  fetchFn: typeof globalThis.fetch,
+) {
+  return async (req: Request, srv: Server<RouterWsData>, url: URL, requestId: string) => {
+    const path = url.pathname;
+    // 3. Lease-scoped signed handle routes: /v1/leases/:handle[...]
+    const match = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
+    if (!match?.[1]) {
+      return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
+    }
+    let handle: string;
+    try {
+      handle = decodeURIComponent(match[1]);
+    } catch {
+      return makeRouterError(404, "not_found", requestId, { reason: "invalid_handle" });
+    }
+    const subPath = match[2] ?? "";
+
+    // In-daemon /script execution is disabled to prevent multi-tenant daemon OOM;
+    // scripts run caller-side via SDK session.script().
+    if (subPath === "/script") {
+      return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
+    }
+
+    const routed = router.owner(handle);
+    if (!routed) {
+      return makeRouterError(404, "not_found", requestId, { reason: "invalid_or_expired_handle" });
+    }
+
+    // Verify API key at fleet ingress on API-key routes before touching body or forwarding
+    let authenticatedActor: AuthenticatedPrincipal | null = null;
+    let rawClientBearer: string | undefined;
+    if (subPath === "" && req.method === "DELETE") {
+      rawClientBearer = extractBearer(req);
+      authenticatedActor = authenticateApiKey(rawClientBearer);
+      if (!authenticatedActor) {
+        return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+      }
+    } else if (subPath === "" && req.method === "GET") {
+      rawClientBearer = extractBearer(req);
+      if (!rawClientBearer) {
+        return makeRouterError(401, "unauthorized", requestId, { reason: "missing_credentials" });
+      }
+      if (!rawClientBearer.startsWith("belljar_g1_")) {
+        authenticatedActor = authenticateApiKey(rawClientBearer);
+        if (!authenticatedActor) {
+          return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+        }
+      }
+    }
+
+    // Check for dead boot epoch: if the owning node is known to be on a new bootId,
+    // allow GET/DELETE to check journaled retired records on the node or return 410 lease_lost.
+    const knownCap = router.pool.getNodeCapacity(routed.nodeId);
+    const bootEpochChanged = Boolean(knownCap && knownCap.bootId !== routed.bootId);
+
+    // WebSocket upgrade forwarding for /cdp/ws; verify handle and bearer synchronously before upgrade.
+    if (req.method === "GET" && subPath === "/cdp/ws") {
+      if (bootEpochChanged) {
+        return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
+      }
+      const bearer = extractBearer(req);
+      if (!bearer?.startsWith("belljar_g1_")) {
+        return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_or_missing_grant" });
+      }
+      if (srv.upgrade(req, { data: cdpUpgradeData(routed, bearer) })) return undefined;
+      return makeRouterError(400, "bad_request", requestId, { reason: "websocket_upgrade_required" });
+    }
+
+    const response = await forwardLeaseRequest({
+      req,
+      url,
+      requestId,
+      handle,
+      subPath,
+      owner: routed,
+      daemonAuth: authenticatedActor
+        ? router.buildDaemonAuthHeaders(authenticatedActor, rawClientBearer)
+        : null,
+      bootEpochChanged,
+      maxBodyBytes,
+      fetch: fetchFn,
+      publicOrigin: () => {
+        if (options.publicOrigin) return new URL(options.publicOrigin);
+        try {
+          return new URL(req.url);
+        } catch {
+          return new URL(`http://${hostname}:${srv.port}`);
+        }
+      },
+    });
+    if (req.method === "DELETE" && subPath === "" && response.ok) {
+      router.pool.recordEndedLease?.(routed.nodeId);
+    }
+    return response;
+  };
+}
 export function serveFleetRouter(
   router: RouterCore,
   options: RouterServeOptions,
@@ -207,6 +309,7 @@ export function serveFleetRouter(
     wsConnectTimeoutMs: Math.max(250, options.wsConnectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS),
   });
 
+  const routeLease = leaseRoute(router, options, authenticateApiKey, hostname, maxBodyBytes, fetchFn);
   let closed = false;
   const server: Server<RouterWsData> = Bun.serve<RouterWsData>({
     hostname,
@@ -286,96 +389,7 @@ export function serveFleetRouter(
         });
       }
 
-      // 3. Lease-scoped signed handle routes: /v1/leases/:handle[...]
-      const match = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
-      if (!match?.[1]) {
-        return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
-      }
-      let handle: string;
-      try {
-        handle = decodeURIComponent(match[1]);
-      } catch {
-        return makeRouterError(404, "not_found", requestId, { reason: "invalid_handle" });
-      }
-      const subPath = match[2] ?? "";
-
-      // In-daemon /script execution is disabled to prevent multi-tenant daemon OOM;
-      // scripts run caller-side via SDK session.script().
-      if (subPath === "/script") {
-        return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
-      }
-
-      const routed = router.owner(handle);
-      if (!routed) {
-        return makeRouterError(404, "not_found", requestId, { reason: "invalid_or_expired_handle" });
-      }
-
-      // Verify API key at fleet ingress on API-key routes before touching body or forwarding
-      let authenticatedActor: AuthenticatedPrincipal | null = null;
-      let rawClientBearer: string | undefined;
-      if (subPath === "" && req.method === "DELETE") {
-        rawClientBearer = extractBearer(req);
-        authenticatedActor = authenticateApiKey(rawClientBearer);
-        if (!authenticatedActor) {
-          return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
-        }
-      } else if (subPath === "" && req.method === "GET") {
-        rawClientBearer = extractBearer(req);
-        if (!rawClientBearer) {
-          return makeRouterError(401, "unauthorized", requestId, { reason: "missing_credentials" });
-        }
-        if (!rawClientBearer.startsWith("belljar_g1_")) {
-          authenticatedActor = authenticateApiKey(rawClientBearer);
-          if (!authenticatedActor) {
-            return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
-          }
-        }
-      }
-
-      // Check for dead boot epoch: if the owning node is known to be on a new bootId,
-      // allow GET/DELETE to check journaled retired records on the node or return 410 lease_lost.
-      const knownCap = router.pool.getNodeCapacity(routed.nodeId);
-      const bootEpochChanged = Boolean(knownCap && knownCap.bootId !== routed.bootId);
-
-      // WebSocket upgrade forwarding for /cdp/ws; verify handle and bearer synchronously before upgrade.
-      if (req.method === "GET" && subPath === "/cdp/ws") {
-        if (bootEpochChanged) {
-          return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
-        }
-        const bearer = extractBearer(req);
-        if (!bearer?.startsWith("belljar_g1_")) {
-          return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_or_missing_grant" });
-        }
-        if (srv.upgrade(req, { data: cdpUpgradeData(routed, bearer) })) return undefined;
-        return makeRouterError(400, "bad_request", requestId, { reason: "websocket_upgrade_required" });
-      }
-
-      const response = await forwardLeaseRequest({
-        req,
-        url,
-        requestId,
-        handle,
-        subPath,
-        owner: routed,
-        daemonAuth: authenticatedActor
-          ? router.buildDaemonAuthHeaders(authenticatedActor, rawClientBearer)
-          : null,
-        bootEpochChanged,
-        maxBodyBytes,
-        fetch: fetchFn,
-        publicOrigin: () => {
-          if (options.publicOrigin) return new URL(options.publicOrigin);
-          try {
-            return new URL(req.url);
-          } catch {
-            return new URL(`http://${hostname}:${server.port}`);
-          }
-        },
-      });
-      if (req.method === "DELETE" && subPath === "" && response.ok) {
-        router.pool.recordEndedLease?.(routed.nodeId);
-      }
-      return response;
+      return routeLease(req, srv, url, requestId);
     },
     websocket: ws.handlers,
   });

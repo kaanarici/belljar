@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { debuglog } from "node:util";
+import { HTTP_V1_ROUTES, WS_CLOSE_CODES } from "@belljar/contracts";
+import type { ServerWebSocket, WebSocketHandler } from "bun";
+export interface RouterWsData {
+  readonly upstreamUrl: string;
+  readonly authorization: string;
+  upstream?: WebSocket;
+  connectTimer?: ReturnType<typeof setTimeout>;
+  pingTimer?: ReturnType<typeof setTimeout>;
+  closed: boolean;
+  pendingBytes: number;
+  readonly pendingFrames: Array<{ payload: string | Uint8Array<ArrayBuffer>; byteLength: number }>;
+}
+
+/** Upgrade payload pinning a client CDP socket to the owning node's daemon-side lease socket. */
+export function cdpUpgradeData(owner: { origin: URL; leaseId: string }, grantBearer: string): RouterWsData {
+  const proto = owner.origin.protocol === "https:" ? "wss:" : "ws:";
+  return {
+    upstreamUrl: `${proto}//${owner.origin.host}${HTTP_V1_ROUTES.leaseCdpWs(owner.leaseId)}`,
+    authorization: `Bearer ${grantBearer}`,
+    closed: false,
+    pendingBytes: 0,
+    pendingFrames: [],
+  };
+}
+
+export interface WsProxyLimits {
+  readonly maxPreOpenFrames: number;
+  readonly maxPreOpenBytes: number;
+  readonly maxWsMessageBytes: number;
+  readonly maxWsBufferedBytes: number;
+  readonly wsConnectTimeoutMs: number;
+  /** Idle WebSocket keepalive ping interval in ms (default 30,000; 0 disables). */
+  readonly wsPingIntervalMs?: number;
+}
+
+export interface WsProxyStats {
+  active: number;
+  total: number;
+  readonly closesByCode: Map<string, number>;
+}
+
+function wsMessageByteLength(data: unknown): number {
+  if (typeof data === "string") return Buffer.byteLength(data, "utf8");
+  if (data instanceof Uint8Array) return data.byteLength;
+  if (data instanceof ArrayBuffer) return data.byteLength;
+  return 0;
+}
+
+const isAppCloseCode = (code: number): boolean => code >= 1000 && code <= 4999;
+
+/**
+ * Bidirectional CDP WebSocket relay with a bounded pre-open queue, per-message caps, and backpressure
+ * teardown on both legs. Every close path funnels through one idempotent pair teardown.
+ */
+export function createWsProxy(limits: WsProxyLimits): {
+  readonly handlers: WebSocketHandler<RouterWsData>;
+  readonly stats: WsProxyStats;
+} {
+  const { maxPreOpenFrames, maxPreOpenBytes, maxWsMessageBytes, maxWsBufferedBytes } = limits;
+  const wsPingIntervalMs = limits.wsPingIntervalMs ?? 30_000;
+  const stats: WsProxyStats = { active: 0, total: 0, closesByCode: new Map() };
+
+  const { teardownWsPair, resetPingTimer } = createSocketLifecycle(wsPingIntervalMs, stats);
+
+  const handlers: WebSocketHandler<RouterWsData> = {
+    maxPayloadLength: 2 * maxWsMessageBytes,
+    backpressureLimit: maxWsBufferedBytes,
+    closeOnBackpressureLimit: true,
+    open(clientWs) {
+      stats.active += 1;
+      stats.total += 1;
+      const data = clientWs.data;
+      const upstream = new WebSocket(data.upstreamUrl, {
+        headers: { authorization: data.authorization },
+      } as unknown as string[]);
+      data.upstream = upstream;
+
+      data.connectTimer = setTimeout(() => {
+        if (!data.closed && upstream.readyState !== WebSocket.OPEN) {
+          teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "upstream_connect_timeout");
+        }
+      }, limits.wsConnectTimeoutMs);
+      data.connectTimer.unref?.();
+      resetPingTimer(clientWs);
+
+      upstream.addEventListener("open", () => {
+        if (data.connectTimer) {
+          clearTimeout(data.connectTimer);
+          data.connectTimer = undefined;
+        }
+        if (data.closed) {
+          closeSocket(upstream, 1000, "client_closed");
+          return;
+        }
+        const queued = data.pendingFrames.splice(0, data.pendingFrames.length);
+        data.pendingBytes = 0;
+        for (const frame of queued) {
+          if (upstream.bufferedAmount + frame.byteLength > maxWsBufferedBytes) {
+            teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "upstream_backpressure");
+            return;
+          }
+          try {
+            upstream.send(frame.payload);
+          } catch {
+            teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "upstream_send_failed");
+            return;
+          }
+        }
+      });
+      upstream.addEventListener("message", (ev) => {
+        if (data.closed) return;
+        resetPingTimer(clientWs);
+        const byteLength = wsMessageByteLength(ev.data);
+        if (byteLength > maxWsMessageBytes) {
+          teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "message_too_large");
+          return;
+        }
+        if (clientWs.getBufferedAmount() + byteLength > maxWsBufferedBytes) {
+          teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "client_backpressure");
+          return;
+        }
+        try {
+          let sent: number;
+          if (typeof ev.data === "string") {
+            sent = clientWs.send(ev.data);
+          } else if (ev.data instanceof ArrayBuffer) {
+            sent = clientWs.send(new Uint8Array(ev.data));
+          } else if (ev.data instanceof Uint8Array) {
+            sent = clientWs.send(ev.data);
+          } else {
+            return;
+          }
+          if (sent === 0 || (sent === -1 && clientWs.getBufferedAmount() > maxWsBufferedBytes)) {
+            teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "client_backpressure");
+          }
+        } catch {
+          teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "client_send_failed");
+        }
+      });
+      upstream.addEventListener("close", (ev) => {
+        teardownWsPair(
+          clientWs,
+          isAppCloseCode(ev.code) ? ev.code : WS_CLOSE_CODES.LEASE_ENDED,
+          ev.reason || "upstream_closed",
+        );
+      });
+      upstream.addEventListener("error", () => {
+        teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "upstream_error");
+      });
+    },
+    message(clientWs, message) {
+      const data = clientWs.data;
+      if (data.closed) return;
+      resetPingTimer(clientWs);
+      const byteLength = wsMessageByteLength(message);
+      if (byteLength > maxWsMessageBytes) {
+        teardownWsPair(clientWs, 1009, "message_too_large");
+        return;
+      }
+      const payload: string | Uint8Array<ArrayBuffer> =
+        typeof message === "string"
+          ? message
+          : (new Uint8Array(
+              message instanceof Uint8Array
+                ? message.buffer.slice(message.byteOffset, message.byteOffset + message.byteLength)
+                : message,
+            ) as Uint8Array<ArrayBuffer>);
+
+      const upstream = data.upstream;
+      if (upstream && upstream.readyState === WebSocket.OPEN) {
+        if (upstream.bufferedAmount + byteLength > maxWsBufferedBytes) {
+          teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "upstream_backpressure");
+          return;
+        }
+        try {
+          upstream.send(payload);
+        } catch {
+          teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "upstream_send_failed");
+        }
+        return;
+      }
+
+      if (data.pendingFrames.length >= maxPreOpenFrames || data.pendingBytes + byteLength > maxPreOpenBytes) {
+        teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "preopen_queue_overflow");
+        return;
+      }
+      data.pendingFrames.push({ payload, byteLength });
+      data.pendingBytes += byteLength;
+    },
+    pong(clientWs) {
+      if (!clientWs.data.closed) resetPingTimer(clientWs);
+    },
+    close(clientWs, code, reason) {
+      teardownWsPair(clientWs, isAppCloseCode(code) ? code : 1000, reason || "client_closed");
+    },
+  };
+  return { handlers, stats };
+}
+
+function createSocketLifecycle(wsPingIntervalMs: number, stats: WsProxyStats) {
+  const clearPingTimer = (data: RouterWsData): void => {
+    if (data.pingTimer) {
+      clearTimeout(data.pingTimer);
+      data.pingTimer = undefined;
+    }
+  };
+
+  const resetPingTimer = (clientWs: ServerWebSocket<RouterWsData>): void => {
+    const data = clientWs.data;
+    clearPingTimer(data);
+    if (data.closed || wsPingIntervalMs <= 0) return;
+    data.pingTimer = setTimeout(() => {
+      data.pingTimer = undefined;
+      if (data.closed) return;
+      try {
+        clientWs.ping();
+      } catch {
+        teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "client_ping_failed");
+        return;
+      }
+      resetPingTimer(clientWs);
+    }, wsPingIntervalMs);
+    data.pingTimer.unref?.();
+  };
+
+  const teardownWsPair = (clientWs: ServerWebSocket<RouterWsData>, code: number, reason: string): void => {
+    const data = clientWs.data;
+    if (data.closed) return;
+    data.closed = true;
+    clearPingTimer(data);
+    stats.active = Math.max(0, stats.active - 1);
+    const validCode = isAppCloseCode(code) ? code : WS_CLOSE_CODES.BACKPRESSURE;
+    const codeKey = String(validCode);
+    stats.closesByCode.set(codeKey, (stats.closesByCode.get(codeKey) ?? 0) + 1);
+    if (data.connectTimer) {
+      clearTimeout(data.connectTimer);
+      data.connectTimer = undefined;
+    }
+    data.pendingFrames.length = 0;
+    data.pendingBytes = 0;
+    const upstream = data.upstream;
+    if (
+      upstream &&
+      (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING)
+    ) {
+      closeSocket(upstream, validCode, reason);
+    }
+    closeSocket(clientWs, validCode, reason);
+  };
+  return { teardownWsPair, resetPingTimer };
+}
+
+const debug = debuglog("belljar-fleet");
+function closeSocket(socket: WebSocket | ServerWebSocket<RouterWsData>, code: number, reason: string) {
+  try {
+    socket.close(code, reason);
+  } catch {
+    // Either side can disappear while the peer's close event is being handled.
+    debug("WebSocket close failed during teardown (code %d)", code);
+  }
+}

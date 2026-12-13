@@ -5,11 +5,10 @@ import { join, resolve } from "node:path";
 import {
   type ChromeDisplayMode,
   type ChromeGraphicsMode,
-  type HostAdmissionController,
   UnconfirmedProcessExitError,
   type UpstreamProxyConfig,
 } from "@belljar/contracts";
-import { HostEgressBroker, type QuietCdpClient } from "@belljar/engine";
+import { HostEgressBroker } from "@belljar/engine";
 import { singleFlightTeardown } from "@belljar/engine/internal";
 import { FirecrackerUdsClient, supportsSnapshotFileSyncFlag } from "./firecracker-client.ts";
 import { ManifestVerificationError, type SignedCohortManifest } from "./manifest.ts";
@@ -36,13 +35,7 @@ import {
 } from "./vcpu-affinity.ts";
 import { createVmCgroupPlacer } from "./vm-cgroup.ts";
 import { createRealFirecrackerSpawner } from "./vmm-spawner.ts";
-import {
-  connectVsockControl,
-  type GuestBoundReceipt,
-  type GuestPrewarmedReceipt,
-  type VsockControlSession,
-  VsockEgressListener,
-} from "./vsock-protocol.ts";
+import { connectVsockControl, type VsockControlSession, VsockEgressListener } from "./vsock-protocol.ts";
 
 /**
  * Relative vsock UDS name. Firecracker stores `uds_path` literally in the snapshot and resolves it against
@@ -56,79 +49,24 @@ export function listDir(dir: string): string[] {
 }
 
 /** The shared base snapshot (`vmstate.bin` + `mem.bin`); unlinked when its last holder lets go. */
-export interface SnapshotFiles {
-  readonly dir: string;
-  readonly statePath: string;
-  readonly memPath: string;
-  /** Holders: the host plus every live VM restored from these files. */
-  refs: number;
-}
+import type {
+  BootOptions,
+  MicroVmHostContext,
+  MicroVmSlot,
+  OrphanedVmCleanup,
+  SlotEgress,
+  SnapshotFiles,
+  VmTeardownParts,
+} from "./microvm-types.ts";
 
-/** Guest egress path: exactly one of the vsock bridge or the per-VM netns TAP exists per slot. */
-export type SlotEgress =
-  | { readonly transport: "vsock_connect"; readonly listener: VsockEgressListener }
-  | { readonly transport: "netns_tap"; readonly session: NetnsTapSessionLike };
-
-interface VmTeardownParts {
-  readonly vmm?: VmmProcessHandle;
-  readonly workDir: string;
-  readonly broker: HostEgressBroker;
-  readonly egress?: SlotEgress;
-  readonly controlSession?: VsockControlSession;
-  readonly cdp?: QuietCdpClient;
-  readonly snapshotRef?: SnapshotFiles;
-}
-
-export interface MicroVmSlot {
-  readonly id: string;
-  readonly vmm: VmmProcessHandle;
-  readonly fcClient: FirecrackerUdsClient;
-  readonly broker: HostEgressBroker;
-  readonly egress: SlotEgress;
-  controlSession: VsockControlSession;
-  readonly bootStrategy: FirecrackerBootStrategy;
-  readonly firecrackerVersion: string;
-  readonly snapshotRef?: SnapshotFiles;
-  readonly vmmSpawnMs: number;
-  readonly vmmConfigOrLoadMs: number;
-  readonly vsockReadyMs: number;
-  admissionSlotId?: string;
-  vcpuAffinityPhase?: VcpuAffinityPhase;
-  cdp?: QuietCdpClient;
-  sessionId?: string;
-  bound?: GuestBoundReceipt;
-  pendingSealPromise?: Promise<void>;
-  destroyPromise?: Promise<number | undefined>;
-  /** A base-snapshot pool VM whose sealed Chrome was launched by `PREWARM`. */
-  prewarmed?: GuestPrewarmedReceipt;
-}
-
-export interface OrphanedVmCleanup extends VmTeardownParts {
-  readonly id: string;
-  readonly admissionSlotId?: string;
-  destroyPromise?: Promise<number | undefined>;
-}
-
-export interface BootOptions {
-  readonly admissionSlotId?: string;
-  /** Receives custody of a VM whose exit could not be confirmed (default: the host keeps it for `close()`). */
-  readonly onUnreaped?: (cleanup: OrphanedVmCleanup) => void;
-  readonly extraBootArgs?: string;
-  /** Warm-pool refill: the VMM runs at `cpu.weight=1` until a lease binds it. */
-  readonly warmPool?: boolean;
-}
-
-/** Provider state a host needs but does not own. */
-export interface MicroVmHostContext {
-  readonly runtimeDir: string;
-  readonly memSizeMib: number;
-  readonly admission: HostAdmissionController;
-  readonly snapshotDir: string;
-  /** Throws unless the signed cohort manifest verifies. */
-  readonly verifyCohort: () => void;
-  readonly isClosing: () => boolean;
-}
-
+export type {
+  BootOptions,
+  MicroVmHostContext,
+  MicroVmSlot,
+  OrphanedVmCleanup,
+  SlotEgress,
+  SnapshotFiles,
+} from "./microvm-types.ts";
 /**
  * Boots, snapshots and tears down Firecracker microVMs, and keeps custody of every VMM pid, working dir
  * and unconfirmed-exit orphan until it is reaped.
@@ -321,54 +259,10 @@ export class MicroVmHost {
       const vcpuAffinityPhase = await this.applyAffinity(id, vmm.pid, "unpinned_burst");
 
       const fcClient = new FirecrackerUdsClient(apiSocketPath);
-      const versionInfo = await fcClient.getVersion();
-      const expectedVersion = this.manifest.payload.firecrackerVersion;
-      if (
-        expectedVersion &&
-        versionInfo.firecracker_version !== expectedVersion &&
-        `v${versionInfo.firecracker_version}` !== expectedVersion
-      ) {
-        throw new ManifestVerificationError([
-          `live VMM firecracker_version mismatch (expected ${expectedVersion}, got ${versionInfo.firecracker_version})`,
-        ]);
-      }
+      const versionInfo = await this.verifyVersion(fcClient);
 
       const tCfg = performance.now();
-      if (snapshotRef) {
-        await fcClient.loadSnapshot({
-          snapshot_path: snapshotRef.statePath,
-          mem_backend: { backend_type: "File", backend_path: snapshotRef.memPath },
-          resume_vm: true,
-        });
-      } else {
-        await fcClient.putMachineConfig({
-          vcpu_count: this.vcpuCount,
-          mem_size_mib: this.ctx.memSizeMib,
-          smt: false,
-        });
-        await fcClient.putBootSource({
-          kernel_image_path: this.manifest.payload.kernelPath,
-          boot_args: this.bootArgsFor(strategy, netnsSession, options.extraBootArgs),
-        });
-        await fcClient.putDrive("root", {
-          drive_id: "root",
-          path_on_host: this.manifest.payload.rootfsPath,
-          is_root_device: true,
-          is_read_only: true,
-        });
-        if (netnsSession) {
-          await fcClient.putNetworkInterface("eth0", {
-            iface_id: "eth0",
-            host_dev_name: netnsSession.tapName,
-            guest_mac: netnsSession.guestMac,
-          });
-        }
-        await fcClient.putVsock({
-          guest_cid: this.guestCid,
-          uds_path: VSOCK_UDS_NAME,
-        });
-        await fcClient.startInstance();
-      }
+      await this.configureGuest(snapshotRef, fcClient, strategy, netnsSession, options);
       const vmmConfigOrLoadMs = Math.max(1, Math.round(performance.now() - tCfg));
 
       const liveVmm = vmm;
@@ -452,6 +346,64 @@ export class MicroVmHost {
         throw netnsSealError;
       }
       throw error;
+    }
+  }
+
+  private async verifyVersion(fcClient: FirecrackerUdsClient) {
+    const versionInfo = await fcClient.getVersion();
+    const expectedVersion = this.manifest.payload.firecrackerVersion;
+    if (
+      expectedVersion &&
+      versionInfo.firecracker_version !== expectedVersion &&
+      `v${versionInfo.firecracker_version}` !== expectedVersion
+    ) {
+      throw new ManifestVerificationError([
+        `live VMM firecracker_version mismatch (expected ${expectedVersion}, got ${versionInfo.firecracker_version})`,
+      ]);
+    }
+    return versionInfo;
+  }
+  private async configureGuest(
+    snapshotRef: SnapshotFiles | undefined,
+    fcClient: FirecrackerUdsClient,
+    strategy: FirecrackerBootStrategy,
+    netnsSession: NetnsTapSessionLike | undefined,
+    options: BootOptions,
+  ) {
+    if (snapshotRef) {
+      await fcClient.loadSnapshot({
+        snapshot_path: snapshotRef.statePath,
+        mem_backend: { backend_type: "File", backend_path: snapshotRef.memPath },
+        resume_vm: true,
+      });
+    } else {
+      await fcClient.putMachineConfig({
+        vcpu_count: this.vcpuCount,
+        mem_size_mib: this.ctx.memSizeMib,
+        smt: false,
+      });
+      await fcClient.putBootSource({
+        kernel_image_path: this.manifest.payload.kernelPath,
+        boot_args: this.bootArgsFor(strategy, netnsSession, options.extraBootArgs),
+      });
+      await fcClient.putDrive("root", {
+        drive_id: "root",
+        path_on_host: this.manifest.payload.rootfsPath,
+        is_root_device: true,
+        is_read_only: true,
+      });
+      if (netnsSession) {
+        await fcClient.putNetworkInterface("eth0", {
+          iface_id: "eth0",
+          host_dev_name: netnsSession.tapName,
+          guest_mac: netnsSession.guestMac,
+        });
+      }
+      await fcClient.putVsock({
+        guest_cid: this.guestCid,
+        uds_path: VSOCK_UDS_NAME,
+      });
+      await fcClient.startInstance();
     }
   }
 

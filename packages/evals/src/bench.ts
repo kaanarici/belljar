@@ -6,7 +6,6 @@ import { isProcessAlive, LocalLeaseProvider } from "@belljar/engine";
 import { percentile, runWarmPoolBenchmark } from "@belljar/engine/internal";
 import {
   captureGoldenRealChrome,
-  diffOracleCaptures,
   type InPageSignals,
   type OracleCapture,
   type OracleComparison,
@@ -25,19 +24,9 @@ export interface LatencySummary {
   samples: number[];
 }
 
-export interface PostRuntimeOracleSummary {
-  profile: string;
-  totalChecked: number;
-  matches: number;
-  diffs: number;
-  bySeverity: { high: number; medium: number; low: number; info: number };
-  snapshotExecuted: boolean;
-  batchRunExecuted: boolean;
-  snapshotMs: number;
-  batchMs: number;
-  strictPassed: boolean;
-}
+import type { PostRuntimeOracleSummary } from "./bench-oracle.ts";
 
+export type { PostRuntimeOracleSummary } from "./bench-oracle.ts";
 export interface StockBaselineComparison {
   baselinePath?: string;
   available: boolean;
@@ -293,17 +282,7 @@ export async function runPostRuntimeOracleCheck(referenceCapture?: OracleCapture
 }> {
   const server = await startOracleServer();
   const cluster = await startEvalFixtureCluster();
-  const renderProfile: RenderProfile = {
-    mode: "headless-new",
-    viewport: { width: 1280, height: 720 },
-    locale: "en-US",
-  };
-  const browser = createBrowser({
-    warmPoolSize: 1,
-    maxConcurrent: 2,
-    defaultRenderProfile: renderProfile,
-    defaultSpkiPins: [server.pin],
-  });
+  const { browser, renderProfile } = createOracleBrowser(server.pin);
   const seenPids = new Set<number>();
 
   let golden: OracleCapture;
@@ -431,29 +410,18 @@ export async function runPostRuntimeOracleCheck(referenceCapture?: OracleCapture
 
   await new Promise((resolve) => setTimeout(resolve, 100));
   const leakedPids = [...seenPids, ...browser.liveTrackedPids].filter((pid) => isProcessAlive(pid));
-  const comparison = diffOracleCaptures(golden, candidate);
-
-  const summary: PostRuntimeOracleSummary = {
-    profile: candidate.profile,
-    totalChecked: comparison.summary.totalChecked,
-    matches: comparison.summary.matches,
-    diffs: comparison.summary.diffs,
-    bySeverity: comparison.summary.bySeverity,
+  return summarizeRuntimeCheck(
+    golden,
+    candidate,
     snapshotExecuted,
     batchRunExecuted,
     snapshotMs,
     batchMs,
-    strictPassed:
-      snapshotExecuted &&
-      batchRunExecuted &&
-      comparison.summary.totalChecked > 0 &&
-      comparison.summary.validityFailures === 0 &&
-      comparison.summary.bySeverity.high === 0 &&
-      comparison.summary.bySeverity.medium === 0,
-  };
-
-  return { comparison, summary, leakedPids };
+    leakedPids,
+  );
 }
+
+import { summarizeRuntimeCheck } from "./bench-oracle.ts";
 
 function loadStockBaseline(
   baselinePath: string | undefined,
@@ -1002,4 +970,19 @@ export function formatBenchMarkdown(report: BenchReport): string {
   }
 
   return `${lines.join("\n")}\n`;
+}
+
+function createOracleBrowser(pin: string) {
+  const renderProfile: RenderProfile = {
+    mode: "headless-new",
+    viewport: { width: 1280, height: 720 },
+    locale: "en-US",
+  };
+  const browser = createBrowser({
+    warmPoolSize: 1,
+    maxConcurrent: 2,
+    defaultRenderProfile: renderProfile,
+    defaultSpkiPins: [pin],
+  });
+  return { browser, renderProfile };
 }

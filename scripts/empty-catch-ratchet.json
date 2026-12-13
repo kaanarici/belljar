@@ -37,7 +37,7 @@
     "packages/fleet/src/main.ts": 2,
     "packages/fleet/src/node-client.ts": 5,
     "packages/fleet/src/postgres-intents.ts": 1,
-    "packages/fleet/src/proxy.ts": 7,
+    "packages/fleet/src/proxy.ts": 4,
     "packages/fleet/src/router-server.ts": 3,
     "packages/oracle/src/golden.ts": 2,
     "packages/oracle/src/server.ts": 1,
