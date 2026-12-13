@@ -1,5 +1,6 @@
 import type { PageSnapshot, SnapshotOptions } from "@belljar/contracts";
-import { applySnapshotTokenBudget, assertSnapshotBudget, estimateTokens, lineDiffOps } from "./snapshot.ts";
+import { applySnapshotTokenBudget, assertSnapshotBudget, estimateTokens } from "./snapshot-budget.ts";
+import { lineDiffOps } from "./snapshot-diff.ts";
 
 /** Anything that can take a snapshot: `RuntimeSession`, `BrowserSession`, or a test double. */
 export interface WatchSnapshotSource {

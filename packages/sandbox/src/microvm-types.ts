@@ -4,12 +4,7 @@ import type { FirecrackerUdsClient } from "./firecracker-client.ts";
 import type { NetnsTapSessionLike } from "./netns-egress.ts";
 import type { FirecrackerBootStrategy, VmmProcessHandle } from "./provider-types.ts";
 import type { VcpuAffinityPhase } from "./vcpu-affinity.ts";
-import type {
-  GuestBoundReceipt,
-  GuestPrewarmedReceipt,
-  VsockControlSession,
-  VsockEgressListener,
-} from "./vsock-protocol.ts";
+import type * as VsockProtocol from "./vsock-protocol.ts";
 
 /**
  * Relative vsock UDS name. Firecracker stores `uds_path` literally in the snapshot and resolves it against
@@ -25,7 +20,7 @@ export interface SnapshotFiles {
 
 /** Guest egress path: exactly one of the vsock bridge or the per-VM netns TAP exists per slot. */
 export type SlotEgress =
-  | { readonly transport: "vsock_connect"; readonly listener: VsockEgressListener }
+  | { readonly transport: "vsock_connect"; readonly listener: VsockProtocol.VsockEgressListener }
   | { readonly transport: "netns_tap"; readonly session: NetnsTapSessionLike };
 
 export interface VmTeardownParts {
@@ -33,7 +28,7 @@ export interface VmTeardownParts {
   readonly workDir: string;
   readonly broker: HostEgressBroker;
   readonly egress?: SlotEgress;
-  readonly controlSession?: VsockControlSession;
+  readonly controlSession?: VsockProtocol.VsockControlSession;
   readonly cdp?: QuietCdpClient;
   readonly snapshotRef?: SnapshotFiles;
 }
@@ -44,7 +39,7 @@ export interface MicroVmSlot {
   readonly fcClient: FirecrackerUdsClient;
   readonly broker: HostEgressBroker;
   readonly egress: SlotEgress;
-  controlSession: VsockControlSession;
+  controlSession: VsockProtocol.VsockControlSession;
   readonly bootStrategy: FirecrackerBootStrategy;
   readonly firecrackerVersion: string;
   readonly snapshotRef?: SnapshotFiles;
@@ -55,11 +50,11 @@ export interface MicroVmSlot {
   vcpuAffinityPhase?: VcpuAffinityPhase;
   cdp?: QuietCdpClient;
   sessionId?: string;
-  bound?: GuestBoundReceipt;
+  bound?: VsockProtocol.GuestBoundReceipt;
   pendingSealPromise?: Promise<void>;
   destroyPromise?: Promise<number | undefined>;
   /** A base-snapshot pool VM whose sealed Chrome was launched by `PREWARM`. */
-  prewarmed?: GuestPrewarmedReceipt;
+  prewarmed?: VsockProtocol.GuestPrewarmedReceipt;
 }
 
 export interface OrphanedVmCleanup extends VmTeardownParts {

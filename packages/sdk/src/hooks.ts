@@ -1,44 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
+import type * as Contracts from "@belljar/contracts";
 import {
-  type ActionStep,
-  type ActionTarget,
-  type ActReceipt,
-  type AfterActionHookDecision,
-  type BeforeActionHookDecision,
   GATE_HOOK_DEFAULT_TIMEOUT_MS,
   GATE_HOOK_MAX_TIMEOUT_MS,
-  type GateHookContext,
-  type GateHookDecision,
   HOOK_DEFAULT_TIMEOUT_MS,
   HOOK_MAX_TIMEOUT_MS,
-  type HookAuditEntry,
-  type HookFault,
-  type HookName,
-  type HookResult,
-  type InterceptedRequest,
   REFUSAL_HOOK_REASONS,
-  type RefusalHookContext,
-  type RefusalHookDecision,
-  type RefusalHookReason,
-  type RequestHookDecision,
-  type SessionHookOptions,
-  type SessionHooks,
 } from "@belljar/contracts";
 
 const REFUSAL_REASONS: ReadonlySet<string> = new Set(REFUSAL_HOOK_REASONS);
 
-const isRefusalHookReason = (reason: string | undefined): reason is RefusalHookReason =>
+const isRefusalHookReason = (reason: string | undefined): reason is Contracts.RefusalHookReason =>
   reason !== undefined && REFUSAL_REASONS.has(reason);
 
 /** Refusals plus `expect_unmet` (a dispatched action whose expected request never showed up). */
-export function refusalHookReason(receipt: ActReceipt): RefusalHookReason | null {
+export function refusalHookReason(receipt: Contracts.ActReceipt): Contracts.RefusalHookReason | null {
   const reason = receipt.evidence.reason;
   if (reason === "expect_unmet") return reason;
   return receipt.effect === "refused" && isRefusalHookReason(reason) ? reason : null;
 }
 
 /** Same step aimed at `target`; refs from a fresh snapshot must not be pinned to the old one. */
-export function withTarget(step: ActionStep, target: ActionTarget): ActionStep | null {
+export function withTarget(
+  step: Contracts.ActionStep,
+  target: Contracts.ActionTarget,
+): Contracts.ActionStep | null {
   switch (step.op) {
     case "click":
     case "fill":
@@ -54,14 +40,14 @@ export function withTarget(step: ActionStep, target: ActionTarget): ActionStep |
 
 interface Registration {
   index: number;
-  hooks: SessionHooks;
+  hooks: Contracts.SessionHooks;
   timeoutMs: number;
   gateTimeoutMs: number;
 }
 
 const clampMs = (value: number, max: number): number => Math.max(1, Math.min(max, value));
 
-type Outcome<D> = { decision: D | undefined } | { fault: HookFault; reason: string };
+type Outcome<D> = { decision: D | undefined } | { fault: Contracts.HookFault; reason: string };
 
 const kindOf = (d: { kind: string } | undefined, neutral: string): string => d?.kind ?? neutral;
 
@@ -78,7 +64,7 @@ export class HookBus {
     return this.#closed.signal;
   }
 
-  use(hooks: SessionHooks, options: SessionHookOptions = {}): () => void {
+  use(hooks: Contracts.SessionHooks, options: Contracts.SessionHookOptions = {}): () => void {
     const registration: Registration = {
       index: this.#nextIndex++,
       hooks: { ...hooks },
@@ -92,7 +78,7 @@ export class HookBus {
     };
   }
 
-  has(name: HookName): boolean {
+  has(name: Contracts.HookName): boolean {
     return this.#registrations.some((r) => r.hooks[name] !== undefined);
   }
 
@@ -105,7 +91,10 @@ export class HookBus {
     this.#closed.abort(new Error("session_closed"));
   }
 
-  async #invoke<D>(timeoutMs: number, call: (signal: AbortSignal) => HookResult<D>): Promise<Outcome<D>> {
+  async #invoke<D>(
+    timeoutMs: number,
+    call: (signal: AbortSignal) => Contracts.HookResult<D>,
+  ): Promise<Outcome<D>> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("hook_timeout")), timeoutMs);
     const onClose = (): void => controller.abort(new Error("session_closed"));
@@ -133,11 +122,11 @@ export class HookBus {
   }
 
   /** Runs each registered `name` hook in order until `stop` returns true for a decision. */
-  async #chain<N extends HookName, D extends { kind: string }>(
+  async #chain<N extends Contracts.HookName, D extends { kind: string }>(
     name: N,
     neutral: D["kind"],
-    audit: HookAuditEntry[],
-    call: (hooks: SessionHooks, signal: AbortSignal) => HookResult<D> | undefined,
+    audit: Contracts.HookAuditEntry[],
+    call: (hooks: Contracts.SessionHooks, signal: AbortSignal) => Contracts.HookResult<D> | undefined,
     stop: (outcome: Outcome<D>) => boolean,
   ): Promise<Outcome<D> | null> {
     for (const r of [...this.#registrations]) {
@@ -152,18 +141,18 @@ export class HookBus {
         durationMs: Math.round(performance.now() - started),
         ...("fault" in outcome ? { reason: outcome.reason } : reasonOf(outcome.decision)),
       };
-      audit.push(entry as HookAuditEntry);
+      audit.push(entry as Contracts.HookAuditEntry);
       if (stop(outcome)) return outcome;
     }
     return null;
   }
 
   async beforeAction(
-    step: ActionStep,
-    audit: HookAuditEntry[],
-  ): Promise<{ kind: "allow"; step: ActionStep } | { kind: "deny"; reason: string }> {
+    step: Contracts.ActionStep,
+    audit: Contracts.HookAuditEntry[],
+  ): Promise<{ kind: "allow"; step: Contracts.ActionStep } | { kind: "deny"; reason: string }> {
     let current = step;
-    const stopped = await this.#chain<"beforeAction", BeforeActionHookDecision>(
+    const stopped = await this.#chain<"beforeAction", Contracts.BeforeActionHookDecision>(
       "beforeAction",
       "allow",
       audit,
@@ -187,11 +176,11 @@ export class HookBus {
   }
 
   async afterAction(
-    step: ActionStep,
-    receipt: ActReceipt,
-    audit: HookAuditEntry[],
-  ): Promise<ActionStep | null> {
-    const stopped = await this.#chain<"afterAction", AfterActionHookDecision>(
+    step: Contracts.ActionStep,
+    receipt: Contracts.ActReceipt,
+    audit: Contracts.HookAuditEntry[],
+  ): Promise<Contracts.ActionStep | null> {
+    const stopped = await this.#chain<"afterAction", Contracts.AfterActionHookDecision>(
       "afterAction",
       "ok",
       audit,
@@ -211,10 +200,10 @@ export class HookBus {
   }
 
   async onRefusal(
-    ctx: Omit<RefusalHookContext, "signal" | "retryAt" | "giveUp">,
-    audit: HookAuditEntry[],
-  ): Promise<ActionTarget | null> {
-    const stopped = await this.#chain<"onRefusal", RefusalHookDecision>(
+    ctx: Omit<Contracts.RefusalHookContext, "signal" | "retryAt" | "giveUp">,
+    audit: Contracts.HookAuditEntry[],
+  ): Promise<Contracts.ActionTarget | null> {
+    const stopped = await this.#chain<"onRefusal", Contracts.RefusalHookDecision>(
       "onRefusal",
       "giveUp",
       audit,
@@ -233,10 +222,10 @@ export class HookBus {
   }
 
   async onGate(
-    ctx: Omit<GateHookContext, "signal" | "continue" | "end">,
-    audit: HookAuditEntry[],
-  ): Promise<GateHookDecision["kind"]> {
-    const stopped = await this.#chain<"onGate", GateHookDecision>(
+    ctx: Omit<Contracts.GateHookContext, "signal" | "continue" | "end">,
+    audit: Contracts.HookAuditEntry[],
+  ): Promise<Contracts.GateHookDecision["kind"]> {
+    const stopped = await this.#chain<"onGate", Contracts.GateHookDecision>(
       "onGate",
       "continue",
       audit,
@@ -253,9 +242,9 @@ export class HookBus {
   }
 
   /** Composes `onRequest` hooks: first block/fulfill wins, `setHeaders` merge; faults block. */
-  async onRequest(request: InterceptedRequest): Promise<RequestHookDecision> {
+  async onRequest(request: Contracts.InterceptedRequest): Promise<Contracts.RequestHookDecision> {
     let headers: Record<string, string> | null = null;
-    const stopped = await this.#chain<"onRequest", RequestHookDecision>(
+    const stopped = await this.#chain<"onRequest", Contracts.RequestHookDecision>(
       "onRequest",
       "continue",
       [],

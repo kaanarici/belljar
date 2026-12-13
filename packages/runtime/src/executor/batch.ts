@@ -1,26 +1,10 @@
 import { randomUUID } from "node:crypto";
-import type {
-  ActionStep,
-  ActOptions,
-  ActReceipt,
-  BatchActionReceipt,
-  BatchRunOptions,
-  BrowserControl,
-  HandoffDetection,
-  SecretResolver,
-  StepReceipt,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
-import { detectHandoff } from "../handoff.ts";
+import { detectHandoff } from "../handoff-detection.ts";
 import type { NetworkCapture } from "../network-capture.ts";
 import { resolveHumanizeConfig } from "./humanize.ts";
-import {
-  buildActIdempotencyRefusalReceipt,
-  buildBatchIdempotencyRefusalReceipt,
-  computeActionPayloadHash,
-  resolveIdempotencyLedger,
-  runIdempotent,
-} from "./idempotency.ts";
+import * as Idempotency from "./idempotency.ts";
 import { runReadOnlyProbe } from "./page-ops.ts";
 import { type BatchProgress, executeStep, isInput } from "./step.ts";
 import { ActionRefusalError, type ExecutorContext, getStepSnapshotId, getStepTarget } from "./target.ts";
@@ -38,16 +22,16 @@ export function mapStrings<T>(value: T, fn: (text: string) => string): T {
 }
 
 /** Deep-redacts every string in plain data (receipts, snapshots, exchanges) with the vault's redactor. */
-export function redactSecrets<T>(value: T, vault: SecretResolver | undefined): T {
+export function redactSecrets<T>(value: T, vault: Contracts.SecretResolver | undefined): T {
   return vault && vault.size > 0 ? mapStrings(value, (text) => vault.redact(text)) : value;
 }
 
 function buildActReceiptFromBatch(
-  batch: BatchActionReceipt,
-  step: ActionStep,
-  options: ActOptions,
+  batch: Contracts.BatchActionReceipt,
+  step: Contracts.ActionStep,
+  options: Contracts.ActOptions,
   idempotencyKey?: string,
-): ActReceipt {
+): Contracts.ActReceipt {
   const first = batch.steps[0];
   const target = getStepTarget(step);
   const snapshotId = getStepSnapshotId(step, options.snapshotId);
@@ -75,17 +59,17 @@ function buildActReceiptFromBatch(
 }
 
 export async function executeBatch(
-  control: BrowserControl,
+  control: Contracts.BrowserControl,
   bridge: CdpSessionBridge | null,
   capture: NetworkCapture,
-  steps: readonly ActionStep[],
-  options: BatchRunOptions = {},
+  steps: readonly Contracts.ActionStep[],
+  options: Contracts.BatchRunOptions = {},
   ctx: ExecutorContext = {},
-): Promise<BatchActionReceipt> {
+): Promise<Contracts.BatchActionReceipt> {
   const idempotencyKey = options.idempotencyKey?.trim() || undefined;
   if (idempotencyKey) {
-    const ledger = resolveIdempotencyLedger(control, ctx);
-    const payloadHash = computeActionPayloadHash({
+    const ledger = Idempotency.resolveIdempotencyLedger(control, ctx);
+    const payloadHash = Idempotency.computeActionPayloadHash({
       kind: "batch",
       steps,
       snapshotId: options.snapshotId ?? null,
@@ -93,13 +77,20 @@ export async function executeBatch(
     });
     const firstStep = steps[0];
     const firstTarget = firstStep ? getStepTarget(firstStep) : undefined;
-    return runIdempotent({
+    return Idempotency.runIdempotent({
       ledger,
       key: idempotencyKey,
       kind: "batch",
       payloadHash,
       buildRefusal: (reason, detail) =>
-        buildBatchIdempotencyRefusalReceipt(control, firstStep, firstTarget, idempotencyKey, reason, detail),
+        Idempotency.buildBatchIdempotencyRefusalReceipt(
+          control,
+          firstStep,
+          firstTarget,
+          idempotencyKey,
+          reason,
+          detail,
+        ),
       ...(options.throwOnRefusal
         ? {
             onLedgerFull: (detail: string): never => {
@@ -115,14 +106,14 @@ export async function executeBatch(
 }
 
 export async function executeBatchCore(
-  control: BrowserControl,
+  control: Contracts.BrowserControl,
   bridge: CdpSessionBridge | null,
   capture: NetworkCapture,
-  steps: readonly ActionStep[],
-  options: BatchRunOptions = {},
+  steps: readonly Contracts.ActionStep[],
+  options: Contracts.BatchRunOptions = {},
   ctx: ExecutorContext = {},
   idempotencyKey?: string,
-): Promise<BatchActionReceipt> {
+): Promise<Contracts.BatchActionReceipt> {
   const actionId = randomUUID();
   const startedAtMs = Date.now();
   const batchStartPerf = performance.now();
@@ -135,7 +126,7 @@ export async function executeBatchCore(
   await capture.ensureNetworkEnabled();
   const netStartIdx = control.networkReceipts().length;
   const apiStartIdx = capture.getExchangeCount();
-  const stepReceipts: StepReceipt[] = [];
+  const stepReceipts: Contracts.StepReceipt[] = [];
   let extracted: Record<string, unknown> | undefined;
   const progress: BatchProgress = { outcome: "ok", lastHttpStatus: undefined, settledMeta: undefined };
   let failureDetail: string | undefined;
@@ -182,7 +173,7 @@ export async function executeBatchCore(
     lastHttpStatus = liveMainStatus;
   }
 
-  let handoff: HandoffDetection | undefined;
+  let handoff: Contracts.HandoffDetection | undefined;
   if (options.checkHandoff) {
     handoff = await detectHandoff(control, lastHttpStatus, bridge);
     if (handoff.needed && handoff.outcome && outcome === "ok") {
@@ -197,7 +188,7 @@ export async function executeBatchCore(
 
   const last = stepReceipts.at(-1);
   const batchOk = outcome === "ok" && stepReceipts.every((s) => s.ok);
-  const receipt: BatchActionReceipt = {
+  const receipt: Contracts.BatchActionReceipt = {
     actionId,
     leaseId: control.leaseId,
     generation: control.generation,
@@ -225,33 +216,41 @@ export async function executeBatchCore(
 }
 
 export async function executeAction(
-  control: BrowserControl,
+  control: Contracts.BrowserControl,
   bridge: CdpSessionBridge | null,
   capture: NetworkCapture,
-  step: ActionStep,
-  options: ActOptions = {},
+  step: Contracts.ActionStep,
+  options: Contracts.ActOptions = {},
   ctx: ExecutorContext = {},
-): Promise<ActReceipt> {
+): Promise<Contracts.ActReceipt> {
   if (options.signal?.aborted) {
     throw Object.assign(new Error("action_aborted"), { code: "aborted" });
   }
   const idempotencyKey = options.idempotencyKey?.trim() || undefined;
   if (idempotencyKey) {
-    const ledger = resolveIdempotencyLedger(control, ctx);
-    const payloadHash = computeActionPayloadHash({
+    const ledger = Idempotency.resolveIdempotencyLedger(control, ctx);
+    const payloadHash = Idempotency.computeActionPayloadHash({
       kind: "act",
       step,
       snapshotId: options.snapshotId ?? null,
     });
     const target = getStepTarget(step);
     const snapshotId = getStepSnapshotId(step, options.snapshotId);
-    return runIdempotent({
+    return Idempotency.runIdempotent({
       ledger,
       key: idempotencyKey,
       kind: "act",
       payloadHash,
       buildRefusal: (reason, detail) =>
-        buildActIdempotencyRefusalReceipt(control, step, target, snapshotId, idempotencyKey, reason, detail),
+        Idempotency.buildActIdempotencyRefusalReceipt(
+          control,
+          step,
+          target,
+          snapshotId,
+          idempotencyKey,
+          reason,
+          detail,
+        ),
       ...(options.throwOnRefusal
         ? {
             onLedgerFull: (detail: string): never => {
@@ -260,7 +259,7 @@ export async function executeAction(
           }
         : {}),
       run: async () => {
-        const innerOptions: ActOptions = { ...options };
+        const innerOptions: Contracts.ActOptions = { ...options };
         delete innerOptions.idempotencyKey;
         const batch = await executeBatchCore(
           control,
@@ -286,7 +285,10 @@ export async function executeAction(
   return buildActReceiptFromBatch(batch, step, options);
 }
 
-function withExpect(step: ActionStep, expect: ActOptions["expect"]): ActionStep {
+function withExpect(
+  step: Contracts.ActionStep,
+  expect: Contracts.ActOptions["expect"],
+): Contracts.ActionStep {
   if (!expect) return step;
   switch (step.op) {
     case "click":

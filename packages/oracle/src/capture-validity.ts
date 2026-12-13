@@ -57,106 +57,51 @@ export function evaluateCaptureValidity(
   const excludedObservations = new Set<string>();
   const unavailableObservations = new Set<string>();
 
-  const refTls = isTlsValid(reference);
-  const candTls = isTlsValid(candidate);
-  validity.push({
-    observation: "tls",
-    referenceStatus: refTls ? "valid" : "missing",
-    candidateStatus: candTls ? "valid" : "missing",
-    ...(!refTls || !candTls
-      ? {
-          code: "missing_evidence" as const,
-          detail:
-            !refTls && !candTls
-              ? "TLS ClientHello missing on both reference and candidate"
-              : !refTls
-                ? "TLS ClientHello missing on reference"
-                : "TLS ClientHello missing on candidate",
-        }
-      : {}),
-  });
-  if (!refTls && !candTls) {
-    excludedObservations.add("tls");
+  function check(
+    observation: string,
+    test: (capture: OracleCapture) => boolean,
+    status: "missing" | "invalid",
+    describe: (ref: boolean, cand: boolean) => string,
+  ) {
+    const ref = test(reference),
+      cand = test(candidate);
+    const entry: EvidenceValidityEntry = {
+      observation,
+      referenceStatus: ref ? "valid" : status,
+      candidateStatus: cand ? "valid" : status,
+    };
+    if (!ref || !cand) {
+      entry.code = status === "missing" ? "missing_evidence" : "invalid_capture";
+      entry.detail = describe(ref, cand);
+    }
+    validity.push(entry);
+    if (!ref && !cand) excludedObservations.add(observation);
   }
 
-  const refHttp = isHttpValid(reference);
-  const candHttp = isHttpValid(candidate);
-  validity.push({
-    observation: "http",
-    referenceStatus: refHttp ? "valid" : "missing",
-    candidateStatus: candHttp ? "valid" : "missing",
-    ...(!refHttp || !candHttp
-      ? {
-          code: "missing_evidence" as const,
-          detail: "HTTP documentRequest or fetchRequest missing",
-        }
-      : {}),
-  });
-  if (!refHttp && !candHttp) {
-    excludedObservations.add("http");
-  }
-
-  const refGeom = isGeometryValid(reference);
-  const candGeom = isGeometryValid(candidate);
-  validity.push({
-    observation: "geometry",
-    referenceStatus: refGeom ? "valid" : "invalid",
-    candidateStatus: candGeom ? "valid" : "invalid",
-    ...(!refGeom || !candGeom
-      ? {
-          code: "invalid_capture" as const,
-          detail:
-            !refGeom && !candGeom
-              ? "viewport/screen geometry invalid on both reference and candidate"
-              : !refGeom
-                ? "viewport/screen geometry invalid on reference"
-                : "viewport/screen geometry invalid on candidate",
-        }
-      : {}),
-  });
-  if (!refGeom && !candGeom) {
-    excludedObservations.add("geometry");
-  }
-
+  const side = (ref: boolean, cand: boolean) =>
+    !ref && !cand ? "both reference and candidate" : ref ? "candidate" : "reference";
+  check("tls", isTlsValid, "missing", (ref, cand) => `TLS ClientHello missing on ${side(ref, cand)}`);
+  check("http", isHttpValid, "missing", () => "HTTP documentRequest or fetchRequest missing");
+  check(
+    "geometry",
+    isGeometryValid,
+    "invalid",
+    (ref, cand) => `viewport/screen geometry invalid on ${side(ref, cand)}`,
+  );
   checkServiceWorker(reference, candidate, validity, excludedObservations, unavailableObservations);
-
-  const refFocus = reference.inPage.display.documentHasFocus === true;
-  const candFocus = candidate.inPage.display.documentHasFocus === true;
-  validity.push({
-    observation: "documentFocus",
-    referenceStatus: refFocus ? "valid" : "invalid",
-    candidateStatus: candFocus ? "valid" : "invalid",
-    ...(!refFocus || !candFocus
-      ? {
-          code: "invalid_capture" as const,
-          detail: !candFocus
-            ? "candidate document.hasFocus() returned false"
-            : "reference document.hasFocus() returned false",
-        }
-      : {}),
-  });
-  if (!refFocus && !candFocus) {
-    excludedObservations.add("documentFocus");
-  }
-
-  const refWorkArea = hasWorkAreaInset(reference);
-  const candWorkArea = hasWorkAreaInset(candidate);
-  validity.push({
-    observation: "screenWorkArea",
-    referenceStatus: refWorkArea ? "valid" : "invalid",
-    candidateStatus: candWorkArea ? "valid" : "invalid",
-    ...(!refWorkArea || !candWorkArea
-      ? {
-          code: "invalid_capture" as const,
-          detail: !candWorkArea
-            ? "candidate screen.availHeight is not less than screen.height (noTaskbar)"
-            : "reference screen.availHeight is not less than screen.height (noTaskbar)",
-        }
-      : {}),
-  });
-  if (!refWorkArea && !candWorkArea) {
-    excludedObservations.add("screenWorkArea");
-  }
+  check(
+    "documentFocus",
+    (c) => c.inPage.display.documentHasFocus === true,
+    "invalid",
+    (_, cand) => `${cand ? "reference" : "candidate"} document.hasFocus() returned false`,
+  );
+  check(
+    "screenWorkArea",
+    hasWorkAreaInset,
+    "invalid",
+    (_, cand) =>
+      `${cand ? "reference" : "candidate"} screen.availHeight is not less than screen.height (noTaskbar)`,
+  );
 
   const refWebgl = reference.inPage.graphics.webgl1Present || reference.inPage.graphics.webgl2Present;
   const candWebgl = candidate.inPage.graphics.webgl1Present || candidate.inPage.graphics.webgl2Present;

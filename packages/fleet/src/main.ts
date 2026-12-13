@@ -14,12 +14,7 @@ export interface RouterMainDeps {
 
 export { routerUsage } from "./router-options.ts";
 
-import {
-  parseIntentStorage,
-  parsePlacementOptions,
-  parseRouterCredentials,
-  readRouterFlags,
-} from "./router-options.ts";
+import * as RouterOptions from "./router-options.ts";
 
 export { readSecretFromFileOrEnv } from "./router-options.ts";
 export async function runRouterMain(
@@ -27,14 +22,14 @@ export async function runRouterMain(
   env: Record<string, string | undefined> = process.env,
   deps: RouterMainDeps = {},
 ): Promise<number> {
-  const flags = readRouterFlags(argv);
+  const flags = RouterOptions.readRouterFlags(argv);
   if (typeof flags === "number") return flags;
-  const placement = parsePlacementOptions(flags, env);
+  const placement = RouterOptions.parsePlacementOptions(flags, env);
   if (typeof placement === "number") return placement;
-  const storage = parseIntentStorage(flags, env);
+  const storage = RouterOptions.parseIntentStorage(flags, env);
   if (typeof storage === "number") return storage;
 
-  const credentials = parseRouterCredentials(flags, env);
+  const credentials = RouterOptions.parseRouterCredentials(flags, env);
   if (typeof credentials === "number") return credentials;
 
   const {

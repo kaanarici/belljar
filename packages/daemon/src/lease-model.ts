@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { CdpGateway } from "@belljar/bridge";
-import {
-  type BrowserControl,
-  type CapacityV1,
-  type ControlCapability,
-  type ControlIssueReply,
-  type HostAdmissionSnapshot,
-  type HostBackend,
-  type HumanizeOptions,
-  type LeaseStatus,
-  type NodeLifecycleState,
-  type PendingLease,
-  type ReadinessReceipt,
-  type ReadyLease,
-  type ResolvedPersona,
-  type RetirementReason,
-  type RetirementReceipt,
-  sanitizeRetirementReceipt,
-  WS_CLOSE_CODES,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
+import { sanitizeRetirementReceipt, WS_CLOSE_CODES } from "@belljar/contracts";
 import {
   type LoadedProfile,
   ProfileAuthError,
@@ -31,14 +14,14 @@ import { DaemonHttpError, type LeaseOpLane } from "./ops.ts";
 
 /** One in-flight teardown. `started` is the provisional receipt for async reaps (=== `confirmed` for sync). */
 export interface Teardown {
-  readonly started: Promise<RetirementReceipt>;
-  readonly confirmed: Promise<RetirementReceipt>;
+  readonly started: Promise<Contracts.RetirementReceipt>;
+  readonly confirmed: Promise<Contracts.RetirementReceipt>;
 }
 
 export type LeaseState =
   | { kind: "active"; teardown?: Teardown }
-  | { kind: "reaping"; teardown: Teardown; provisional?: RetirementReceipt }
-  | { kind: "reaped"; receipt: RetirementReceipt }
+  | { kind: "reaping"; teardown: Teardown; provisional?: Contracts.RetirementReceipt }
+  | { kind: "reaped"; receipt: Contracts.RetirementReceipt }
   | { kind: "reap_failed"; error: string; teardown?: Teardown };
 
 export type ManagedLeaseReapState = LeaseState["kind"];
@@ -58,13 +41,13 @@ export interface ManagedLease {
   readonly principalId: string;
   readonly credentialId: string;
   readonly creatorKeyVersion: number;
-  readonly capabilityCeiling: ControlCapability;
-  readonly acquired: PendingLease;
-  readonly persona?: ResolvedPersona;
-  readonly humanize?: boolean | HumanizeOptions;
-  readyLease?: ReadyLease;
-  readiness?: ReadinessReceipt;
-  control?: BrowserControl;
+  readonly capabilityCeiling: Contracts.ControlCapability;
+  readonly acquired: Contracts.PendingLease;
+  readonly persona?: Contracts.ResolvedPersona;
+  readonly humanize?: boolean | Contracts.HumanizeOptions;
+  readyLease?: Contracts.ReadyLease;
+  readiness?: Contracts.ReadinessReceipt;
+  control?: Contracts.BrowserControl;
   runtime?: RuntimeSession;
   /** Isolated 0700 per-lease directory: CDP/runtime downloads at the top level, uploads in `uploads/`. */
   downloadDir?: string;
@@ -72,8 +55,8 @@ export interface ManagedLease {
   pendingProfile?: LoadedProfile;
   ownerBootstrapGrantId?: string;
   attachedSessionGrantId?: string;
-  attachedCapability?: ControlCapability;
-  readonly issuedByIdempotency: Map<string, { argsHash: string; reply: ControlIssueReply }>;
+  attachedCapability?: Contracts.ControlCapability;
+  readonly issuedByIdempotency: Map<string, { argsHash: string; reply: Contracts.ControlIssueReply }>;
   readonly cdpGateways: Map<string, CdpGateway>;
   readonly cdpGatewayInFlight: Map<string, Promise<CdpGateway>>;
   /** Per live-view grant frame cap (fps); absent means uncapped. */
@@ -87,7 +70,7 @@ export interface ManagedLease {
 }
 
 export interface DaemonMetricsSnapshot {
-  readonly nodeState: NodeLifecycleState;
+  readonly nodeState: Contracts.NodeLifecycleState;
   readonly activeLeases: number;
   readonly reapingLeases: number;
   readonly reapFailedLeases: number;
@@ -101,8 +84,8 @@ export interface DaemonMetricsSnapshot {
 }
 
 /** A host backend that may expose its admission controller so capacity can report real host sizing. */
-export interface DaemonHostBackend extends HostBackend {
-  admissionSnapshot?(): HostAdmissionSnapshot;
+export interface DaemonHostBackend extends Contracts.HostBackend {
+  admissionSnapshot?(): Contracts.HostAdmissionSnapshot;
 }
 
 /** Host sizing behind admission: physical RAM/cores and the ceilings left after the reserve. */
@@ -113,14 +96,14 @@ export interface DaemonHostCapacity {
   usableCores: number;
 }
 
-export type DaemonCapacity = CapacityV1 & { host?: DaemonHostCapacity };
+export type DaemonCapacity = Contracts.CapacityV1 & { host?: DaemonHostCapacity };
 
 export interface LeaseProfileRequest {
   profileId: string;
   allowedOrigins?: string[];
 }
 
-export function isConfirmedRetirementReceipt(receipt: RetirementReceipt | undefined): boolean {
+export function isConfirmedRetirementReceipt(receipt: Contracts.RetirementReceipt | undefined): boolean {
   if (!receipt || typeof receipt !== "object") return false;
   const rawOk = (receipt as { ok?: unknown }).ok;
   return rawOk !== false && receipt.reaping !== true;
@@ -129,8 +112,8 @@ export function isConfirmedRetirementReceipt(receipt: RetirementReceipt | undefi
 export function provisionalReceipt(
   leaseId: string,
   generation: number,
-  reason: RetirementReason,
-): RetirementReceipt {
+  reason: Contracts.RetirementReason,
+): Contracts.RetirementReceipt {
   const nowMs = Date.now();
   return {
     ok: true,
@@ -206,7 +189,7 @@ export async function waitForReadinessOrChange(
   });
 }
 
-export function sumLeaseEgressBytes(control: BrowserControl | undefined): number {
+export function sumLeaseEgressBytes(control: Contracts.BrowserControl | undefined): number {
   if (!control) return 0;
   let total = 0;
   for (const val of Object.values(control.bytesByResourceType())) {
@@ -299,7 +282,7 @@ export function pruneExpiredLeaseGrants(
 /** Shared lease table plus the host collaborators every lease module reads through. */
 export class LeaseContext {
   readonly leases = new Map<string, ManagedLease>();
-  nodeState: NodeLifecycleState = "healthy";
+  nodeState: Contracts.NodeLifecycleState = "healthy";
   draining = false;
   journalClosed = false;
   drainPromise: Promise<DrainResult> | null = null;
@@ -335,8 +318,12 @@ export class LeaseContext {
   }
 
   /** Marks the lease reaped with a sanitized confirmed receipt and journals the retirement. */
-  retire(managed: ManagedLease, receipt: RetirementReceipt): RetirementReceipt {
-    const confirmed: RetirementReceipt = { ...sanitizeRetirementReceipt(receipt), ok: true, reaping: false };
+  retire(managed: ManagedLease, receipt: Contracts.RetirementReceipt): Contracts.RetirementReceipt {
+    const confirmed: Contracts.RetirementReceipt = {
+      ...sanitizeRetirementReceipt(receipt),
+      ok: true,
+      reaping: false,
+    };
     managed.state = { kind: "reaped", receipt: confirmed };
     managed.liveViewFps.clear();
     managed.issuedByIdempotency.clear();
@@ -349,7 +336,7 @@ export class LeaseContext {
   buildLeaseStatus(
     managed: ManagedLease,
     options: { includeOwner?: boolean; callerKeyId?: string } = {},
-  ): LeaseStatus {
+  ): Contracts.LeaseStatus {
     const backendStatus = this.backend.status(managed.leaseId);
     const generation =
       backendStatus?.generation ?? managed.readyLease?.generation ?? managed.acquired.generation;
@@ -366,7 +353,7 @@ export class LeaseContext {
                 ? "rebinding"
                 : (backendStatus?.state ?? managed.acquired.state);
 
-    const status: LeaseStatus = {
+    const status: Contracts.LeaseStatus = {
       leaseId: managed.leaseId,
       generation,
       state,

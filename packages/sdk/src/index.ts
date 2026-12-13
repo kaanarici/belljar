@@ -264,42 +264,46 @@ export {
   raceSession,
   SPECULATIVE_MUTATION_BLOCKED,
 } from "./branch.ts";
+export { BelljarBrowser, createBrowser } from "./browser.ts";
 export {
-  BelljarBrowser,
   type CreateBrowserOptions,
-  createBrowser,
   DEFAULT_SESSION_TTL_MS,
   type OpenSessionOptions,
   type OpenSessionProfileOptions,
-} from "./browser.ts";
+} from "./browser-options.ts";
 export {
   type LeaseRefusal,
   LeaseRefusedError,
   SessionClosedError,
   type SessionClosedReason,
 } from "./errors.ts";
+export type {
+  ListNetworkRequestsOptions,
+  NetworkRequestDetail,
+  NetworkRequestPart,
+  NetworkRequestSummary,
+} from "./network-inspection.ts";
+export { RemoteHttpError, UnsupportedRemoteOperationError } from "./remote-control.ts";
 export {
-  RemoteHttpError,
   RemoteLeaseProvider,
   type RemoteLeaseProviderOptions,
-  UnsupportedRemoteOperationError,
   validateRemoteEndpointUrl,
 } from "./remote-provider.ts";
 export {
-  type AttachedCdpController,
   BrowserSession,
-  type CdpBridgeEndpoint,
-  type HandoffEndpoint,
-  type ListNetworkRequestsOptions,
-  type LiveViewEndpoint,
   MAX_FORK_COUNT,
-  type NetworkRequestDetail,
-  type NetworkRequestPart,
-  type NetworkRequestSummary,
-  type OpenCdpEndpointOptions,
-  type OpenHandoffEndpointOptions,
-  type OpenLiveViewOptions,
-  type SaveSessionProfileOptions,
   type SearchSnapshotOptions,
   type SnapshotSearchMatch,
 } from "./session.ts";
+export type {
+  AttachedCdpController,
+  HandoffEndpoint,
+  OpenHandoffEndpointOptions,
+  SaveSessionProfileOptions,
+} from "./session-access.ts";
+export type {
+  CdpBridgeEndpoint,
+  LiveViewEndpoint,
+  OpenCdpEndpointOptions,
+  OpenLiveViewOptions,
+} from "./session-endpoints.ts";

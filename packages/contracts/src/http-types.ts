@@ -1,0 +1,355 @@
+import type { EgressPolicy, ResourceType } from "./egress-policy.ts";
+import { BelljarError } from "./errors.ts";
+import type * as Render from "./render-profile.ts";
+import type * as Runtime from "./runtime.ts";
+import type * as SessionState from "./session-state.ts";
+import type * as Types from "./types.ts";
+
+export const WIRE_LIMITS = {
+  MAX_JSON_INPUT_BYTES: 1024 * 1024,
+  MAX_JSON_OUTPUT_BYTES: 8 * 1024 * 1024,
+  MAX_CDP_FRAME_BYTES: 8 * 1024 * 1024,
+  MAX_CDP_IN_FLIGHT: 64,
+  MAX_CDP_BUFFERED_BYTES: 8 * 1024 * 1024,
+  MAX_BATCH_STEPS: 64,
+  MAX_QUEUED_OPS_PER_LEASE: 8,
+  DEFAULT_CREATE_WAIT_MS: 250,
+  MAX_CREATE_WAIT_MS: 1_000,
+  MAX_GET_WAIT_MS: 2_000,
+  MIN_TTL_MS: 1_000,
+  MAX_TTL_MS: 30 * 60_000,
+  DEFAULT_DEDUP_HORIZON_MS: 24 * 60 * 60_000,
+  SCRIPT_MAX_CODE_BYTES: 256 * 1024,
+  SCRIPT_DEFAULT_TIMEOUT_MS: 15_000,
+  SCRIPT_MAX_TIMEOUT_MS: 30_000,
+  SCRIPT_DEFAULT_MAX_OPS: 50,
+  SCRIPT_MAX_OPS: 100,
+  SCRIPT_MAX_LOGS: 100,
+  SCRIPT_MAX_RESULT_BYTES: 256 * 1024,
+} as const;
+
+export const WS_CLOSE_CODES = {
+  SHUTDOWN: 1012,
+  BACKPRESSURE: 1013,
+  SCOPE_OR_REVOKED: 4403,
+  LEASE_ENDED: 4410,
+} as const;
+
+export const HTTP_V1_ROUTES = {
+  livez: "/livez",
+  readyz: "/readyz",
+  metrics: "/metrics",
+  adminDrain: "/v1/admin/drain",
+  health: "/v1/health",
+  capacity: "/v1/capacity",
+  leases: "/v1/leases",
+  lease: (id: string) => `/v1/leases/${encodeURIComponent(id)}`,
+  leaseControl: (id: string) => `/v1/leases/${encodeURIComponent(id)}/control`,
+  leaseOps: (id: string) => `/v1/leases/${encodeURIComponent(id)}/ops`,
+  leaseCdpBase: (id: string) => `/v1/leases/${encodeURIComponent(id)}/cdp`,
+  leaseCdpVersion: (id: string) => `/v1/leases/${encodeURIComponent(id)}/cdp/json/version`,
+  leaseCdpList: (id: string) => `/v1/leases/${encodeURIComponent(id)}/cdp/json/list`,
+  leaseCdpWs: (id: string) => `/v1/leases/${encodeURIComponent(id)}/cdp/ws`,
+  leaseLive: (id: string) => `/v1/leases/${encodeURIComponent(id)}/live`,
+  leaseLiveStream: (id: string) => `/v1/leases/${encodeURIComponent(id)}/live/stream`,
+  leaseLiveFrame: (id: string) => `/v1/leases/${encodeURIComponent(id)}/live/frame`,
+  leaseLiveInput: (id: string) => `/v1/leases/${encodeURIComponent(id)}/live/input`,
+} as const;
+
+export type WireErrorCode =
+  | "unauthorized"
+  | "forbidden"
+  | "not_found"
+  | "bad_request"
+  | "unsupported_media_type"
+  | "payload_too_large"
+  | "precondition_required"
+  | "stale_generation"
+  | "idempotency_conflict"
+  | "lease_not_ready"
+  | "owner_conflict"
+  | "lease_expired"
+  | "lease_lost"
+  | "capacity_refused"
+  | "operation_busy"
+  | "host_draining"
+  | "owner_unreachable"
+  | "placement_unknown"
+  | "action_unknown_after_dispatch"
+  | "unsupported_remote_operation"
+  | "egress_refused"
+  | "internal_error"
+  | "service_unavailable";
+
+export interface WireErrorBody {
+  error: {
+    code: WireErrorCode;
+    reason?: string;
+    retryAfterMs?: number;
+    requestId: string;
+  };
+}
+
+export type CreateLeaseEgress = Pick<
+  EgressPolicy,
+  | "allowedOrigins"
+  | "allowPublicInternet"
+  | "followOffsiteRedirects"
+  | "stripResourceTypes"
+  | "maxBytes"
+  | "readOnly"
+> & {
+  allowLoopbackOrigins?: string[];
+};
+
+export interface CreateLease extends Render.SessionStealthOptions {
+  ttlMs: number;
+  engineDigest?: string;
+  renderProfile?: Render.RenderProfile;
+  egress?: CreateLeaseEgress;
+}
+
+export type ReadyWire = Omit<Types.ReadyLease, "controlTokenHash">;
+
+export type GrantScope = "owner_bootstrap" | "session" | "cdp_owner" | "cdp_observer" | "live_view";
+
+/** `watch` streams frames only; `interactive` also forwards pointer/keyboard input. */
+export type LiveViewMode = "watch" | "interactive";
+
+export type TabErrorReason = "tab_not_found" | "last_tab";
+
+/** Unknown/foreign `targetId`, or an attempt to close the lease's last remaining tab. */
+export class TabError extends BelljarError {
+  readonly code = "TAB_ERROR" as const;
+  readonly reason: TabErrorReason;
+
+  constructor(reason: TabErrorReason, detail?: string) {
+    super(detail ? `${reason}: ${detail}` : reason);
+    this.name = "TabError";
+    this.reason = reason;
+  }
+}
+
+export interface TabInfo {
+  targetId: string;
+  url: string;
+  title: string;
+  active: boolean;
+  openerId?: string;
+}
+
+export interface GrantWire {
+  grantId: string;
+  token: string;
+  generation: number;
+  scope: GrantScope;
+  capability: Types.ControlCapability;
+  expiresAtMs: number;
+}
+
+export interface LeaseStatus {
+  leaseId: string;
+  generation: number;
+  state: Types.LeaseState;
+  deadlineMs: number;
+  ready?: {
+    lease: ReadyWire;
+    receipt: Types.ReadinessReceipt;
+    persona?: Render.ResolvedPersona;
+    humanize?: boolean | Render.HumanizeOptions;
+  };
+  owner?: GrantWire;
+  retirement?: Types.RetirementReceipt;
+  failureCode?: string;
+}
+
+export interface CreateReply {
+  handle: string;
+  /** Boot epoch of the daemon serving this lease (lets routers sign handles without stale poll cache). */
+  bootId?: string;
+  acquired: Types.PendingLease;
+  status: LeaseStatus;
+}
+
+export type CdpCompatibilityMode = "quiet" | "playwright";
+
+export type ControlRequest =
+  | { op: "attach"; capability: Types.ControlCapability }
+  | {
+      op: "issue";
+      scope: "cdp_owner";
+      ttlMs?: number;
+      compatibility?: CdpCompatibilityMode;
+    }
+  | { op: "issue"; scope: "cdp_observer"; ttlMs?: number }
+  | { op: "issue"; scope: "live_view"; mode?: LiveViewMode; ttlMs?: number; fps?: number }
+  | { op: "revoke"; grantId: string };
+
+export type ControlEndpoint =
+  | {
+      scope: "cdp_owner" | "cdp_observer";
+      cdpBasePath: string;
+      discoveryPath: string;
+      wsPath: string;
+    }
+  | {
+      scope: "live_view";
+      mode: LiveViewMode;
+      /** Absolute viewer URL on the serving origin; append `#token=<grant token>` to embed. */
+      url: string;
+      livePath: string;
+      streamPath: string;
+      framePath: string;
+      inputPath: string;
+    };
+
+export interface ControlAttachReply {
+  grant: GrantWire;
+  meta: SessionMetaDelta;
+}
+
+export interface ControlIssueReply {
+  grant: GrantWire;
+  endpoint: ControlEndpoint;
+}
+
+export interface SessionMetaDelta {
+  seq: number;
+  latestSnapshotId: number;
+  humanInteractionSeq: number;
+  handoffState: SessionState.HandoffState;
+  networkEnabled: boolean;
+  recentHandoffEvents?: readonly SessionState.HandoffEvent[];
+}
+
+export interface ReceiptPrepareOptions {
+  includeRecording?: boolean;
+  settleTimeoutMs?: number;
+}
+
+export type PreparedReceiptEvidence = Omit<
+  SessionState.EvidenceReceiptPayload,
+  "receiptId" | "issuedAt" | "manifestDigest" | "records" | "recordsManifestSha256"
+>;
+
+export interface HandoffPauseResult {
+  state: SessionState.HandoffState;
+}
+
+export type SnapshotWire = Omit<Runtime.PageSnapshot, "find" | "findAll">;
+
+export interface ControlStateView {
+  networkReceipts: Types.NetworkReceipt[];
+  bytesByResourceType: Record<ResourceType, number>;
+  lastMainDocumentStatus?: number;
+  flightTrace: Types.FlightTrace;
+  apiExchanges?: SessionState.CapturedApiExchange[];
+  truncated?: boolean;
+}
+
+export type Rpc<Args, Result> = { args: Args; result: Result };
+
+export interface OpMap {
+  goto: Rpc<{ url: string; options?: Types.NavigateOptions }, Types.NavigateResult>;
+  snapshot: Rpc<Runtime.SnapshotOptions, SnapshotWire>;
+  act: Rpc<{ step: Runtime.ActionStep; options?: Runtime.ActOptions }, Runtime.ActReceipt>;
+  run: Rpc<
+    { steps: readonly Runtime.ActionStep[]; options?: Runtime.BatchRunOptions },
+    Runtime.BatchActionReceipt
+  >;
+  exportApiSpec: Rpc<Record<string, never>, SessionState.ExportedApiSpec>;
+  prepareReceipt: Rpc<ReceiptPrepareOptions, PreparedReceiptEvidence>;
+  handoffDetect: Rpc<Record<string, never>, SessionState.HandoffDetection>;
+  handoffPause: Rpc<{ reason?: SessionState.HandoffReason }, HandoffPauseResult>;
+  handoffResume: Rpc<
+    { updatedState?: SessionState.PortableSessionState },
+    { state: SessionState.HandoffState }
+  >;
+  handoffCancel: Rpc<Record<string, never>, { state: SessionState.HandoffState }>;
+  handoffExport: Rpc<Record<string, never>, SessionState.PortableSessionState>;
+  handoffImport: Rpc<{ state: SessionState.PortableSessionState }, null>;
+  controlEvaluateIsolated: Rpc<{ expression: string }, unknown>;
+  controlWaitForSelector: Rpc<{ selector: string; timeoutMs?: number }, boolean>;
+  controlQueryText: Rpc<{ selector: string }, string | null>;
+  controlScreenshot: Rpc<Record<string, never>, { base64: string }>;
+  controlTrace: Rpc<Record<string, never>, ControlStateView>;
+  tabList: Rpc<Record<string, never>, TabInfo[]>;
+  tabOpen: Rpc<{ url?: string }, TabInfo>;
+  tabSwitch: Rpc<{ targetId: string }, TabInfo>;
+  tabClose: Rpc<{ targetId: string }, null>;
+}
+
+export type OpName = keyof OpMap;
+
+export type OpRequest<K extends OpName = OpName> = {
+  [P in K]: { op: P; args: OpMap[P]["args"] };
+}[K];
+
+export interface OpReply<K extends OpName = OpName> {
+  value: OpMap[K]["result"];
+  meta: SessionMetaDelta;
+  stateView?: ControlStateView;
+}
+
+export type NodeLifecycleState = "healthy" | "not_ready" | "draining" | "shutting_down";
+
+export interface CapacityV1 {
+  nodeId: string;
+  bootId: string;
+  sampledAtMs: number;
+  state: "accepting" | "draining" | "unhealthy";
+  lifecycleState?: NodeLifecycleState;
+  outstandingWork?: number;
+  engineDigest: string;
+  isolation: Types.IsolationClass;
+  renderModes: readonly Render.RenderMode[];
+  warmSlots: number;
+  activeSlots: number;
+  reapingSlots?: number;
+  maxActiveSlots: number;
+  freeMemoryMiB: number;
+  freeCores: number;
+  coldCost: { memoryMiB: number; cores: number };
+  warmPromotionCost: { memoryMiB: number; cores: number };
+  egressCapabilities?: { readonly readOnly: boolean; readonly allowLoopbackOrigins?: boolean };
+}
+
+export interface HostBackend {
+  provider: Types.LeaseProvider;
+  status(leaseId: string): LeaseStatus | undefined;
+  capacity(): CapacityV1;
+  stopRefill(): void;
+  evictRetired?(olderThanMs?: number, maxRetained?: number): number;
+  close(): Promise<void>;
+}
+
+export type HealthState = "starting" | "accepting" | "draining" | "unhealthy";
+
+export interface HealthReply {
+  state: HealthState;
+}
+
+export type DecodeResult<T> = { ok: true; value: T } | { ok: false; reason: string };
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function checkAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): string | null {
+  const unknown = Object.keys(obj).find((key) => !allowed.has(key));
+  return unknown === undefined ? null : `unknown_field:${unknown}`;
+}
+
+export const fail = (reason: string): DecodeResult<never> => ({ ok: false, reason });
+export const isIntIn = (v: unknown, min: number, max: number): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
+export const isNumIn = (v: unknown, min: number, max: number): v is number =>
+  typeof v === "number" && Number.isFinite(v) && v >= min && v <= max;
+export const isNonEmptyStr = (v: unknown, max: number): v is string =>
+  typeof v === "string" && v.length > 0 && v.length <= max;
+export const isPrintableAscii = (value: unknown, maxLen: number): value is string =>
+  typeof value === "string" && value.length <= maxLen && /^[\x20-\x7e]*$/.test(value);
+
+export function isStringArray(v: unknown, maxLen = 256): v is string[] {
+  return Array.isArray(v) && v.length <= maxLen && v.every((item) => isNonEmptyStr(item, 2048));
+}

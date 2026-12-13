@@ -1,43 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
-import type {
-  ActionEffect,
-  ActionEvidence,
-  ActionStep,
-  BatchRunOptions,
-  BrowserControl,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
 import type { ActionNetworkMark, NetworkCapture } from "../network-capture.ts";
 import type { InputResult, InputStep } from "./dispatch.ts";
-import {
-  awaitExpectation,
-  collectObservedRequests,
-  describeExpectation,
-  findServerRejection,
-  isTelemetryRequest,
-} from "./expectations.ts";
+import * as Expectations from "./expectations.ts";
 import { executeEval } from "./page-ops.ts";
-import {
-  type CrossDocNavTracker,
-  type PostActionReadback,
-  settleAndReadPostState,
-  startGlobalPreObserver,
-} from "./settle.ts";
+import * as Settle from "./settle.ts";
 import type { FusedSnapshotSlot, PreActionState } from "./target.ts";
 
 export interface ActionWindow {
-  control: BrowserControl;
+  control: Contracts.BrowserControl;
   capture: NetworkCapture;
-  options: BatchRunOptions;
+  options: Contracts.BatchRunOptions;
   stepApiStart: number;
   stepDlStart: number;
   stepNetMark: ActionNetworkMark;
-  navTracker: CrossDocNavTracker | null;
+  navTracker: Settle.CrossDocNavTracker | null;
 }
 
 export interface StepResult {
   value?: unknown;
-  effect: ActionEffect;
-  evidence: ActionEvidence;
+  effect: Contracts.ActionEffect;
+  evidence: Contracts.ActionEvidence;
   settledMs?: number;
   settledMeta?: { url: string; title: string };
   rerenderSurvived?: boolean;
@@ -48,13 +31,13 @@ export async function evaluateScript(fn: string, window: ActionWindow): Promise<
   const { control, capture, stepNetMark, stepApiStart, stepDlStart, options } = window;
   let pre: PreActionState;
   try {
-    pre = await startGlobalPreObserver(control);
+    pre = await Settle.startGlobalPreObserver(control);
   } catch {
     // A missing observer prevents verification, but the caller's script still runs exactly once.
     return { value: await executeEval(control, fn), effect: "unverifiable", evidence: {} };
   }
   const value = await executeEval(control, fn);
-  const post = await settleAndReadPostState(control, capture, {
+  const post = await Settle.settleAndReadPostState(control, capture, {
     settleEnabled: false,
     windowMs: options.settleQuietMs ?? 50,
     maxMs: 0,
@@ -82,7 +65,7 @@ export async function evaluateScript(fn: string, window: ActionWindow): Promise<
 /** Only an expectation-free final input in the main document can reuse the settled snapshot. */
 export async function evaluateInput(
   step: InputStep,
-  ctl: BrowserControl,
+  ctl: Contracts.BrowserControl,
   result: InputResult,
   window: ActionWindow,
   snapshot: FusedSnapshotSlot | undefined,
@@ -103,7 +86,7 @@ export async function evaluateInput(
   // The fused walk is a top-document snapshot, so a step inside a frame settles without it.
   const fused = !expectation && ctl === control ? snapshot : undefined;
   if (fused) fused.attempted = true;
-  const post = await settleAndReadPostState(ctl, capture, {
+  const post = await Settle.settleAndReadPostState(ctl, capture, {
     settleEnabled,
     windowMs: settleQuietMs,
     maxMs: settleMaxMs,
@@ -117,11 +100,11 @@ export async function evaluateInput(
   // An explicit `expect` matches every request in the action window (a cross-origin `/events`
   // write can be the point); only the no-expect heuristic below ignores telemetry.
   const observeAll = () =>
-    collectObservedRequests(
+    Expectations.collectObservedRequests(
       control.networkReceipts().filter((r) => r.startedAtMs >= stepNetMark.startedAtMs),
       capture.getApiExchanges(stepApiStart),
     );
-  const observed = observeAll().filter((r) => !isTelemetryRequest(r, preOrigin));
+  const observed = observeAll().filter((r) => !Expectations.isTelemetryRequest(r, preOrigin));
   const networkActivity =
     observed.some(
       (r) => r.resourceType === "document" || r.resourceType === "xhr" || r.resourceType === "fetch",
@@ -140,7 +123,7 @@ export async function evaluateInput(
   });
   let { effect, evidence } = evaluated;
   if (expectation) {
-    const verdict = await awaitExpectation(ctl, expectation, observeAll, expectDeadline);
+    const verdict = await Expectations.awaitExpectation(ctl, expectation, observeAll, expectDeadline);
     if (verdict.kind === "matched") {
       effect = "confirmed";
       evidence = {
@@ -149,7 +132,7 @@ export async function evaluateInput(
       };
       delete evidence.reason;
     } else {
-      const expected = describeExpectation(expectation);
+      const expected = Expectations.describeExpectation(expectation);
       const reason = verdict.kind === "server_rejected" ? "server_rejected" : "expect_unmet";
       const closest = verdict.kind === "unmet" ? verdict.closest : verdict.serverRejected;
       effect = "suspected_noop";
@@ -176,7 +159,7 @@ export async function evaluateInput(
           : `${reason}: ${expected} not observed within ${settleMaxMs}ms`;
     }
   } else {
-    const serverRejected = findServerRejection(observed, preOrigin);
+    const serverRejected = Expectations.findServerRejection(observed, preOrigin);
     if (serverRejected) {
       evidence = { ...evidence, serverRejected };
       if (effect === "confirmed") {
@@ -198,15 +181,15 @@ export async function evaluateInput(
 }
 
 function buildEvidenceAndEffect(params: {
-  op: ActionStep["op"];
+  op: Contracts.ActionStep["op"];
   pre: PreActionState;
-  post: PostActionReadback;
+  post: Settle.PostActionReadback;
   expectedValue?: string;
   typedText?: string;
   networkActivity: boolean;
   downloadTriggered: boolean;
   scrollChanged?: boolean;
-}): { effect: ActionEffect; evidence: ActionEvidence } {
+}): { effect: Contracts.ActionEffect; evidence: Contracts.ActionEvidence } {
   const { op, pre, post, expectedValue, typedText, networkActivity, downloadTriggered, scrollChanged } =
     params;
   const urlChanged = Boolean(post.url && pre.url && post.url !== pre.url);
@@ -223,7 +206,7 @@ function buildEvidenceAndEffect(params: {
   const safeValueReadback =
     rawAfterVal !== undefined ? (pre.targetIsPassword ? "[REDACTED]" : rawAfterVal) : undefined;
 
-  const evidence: ActionEvidence = {
+  const evidence: Contracts.ActionEvidence = {
     ...(safeValueReadback !== undefined ? { valueReadback: safeValueReadback } : {}),
     ...(pre.targetIsCheckboxLike ? { checkedFlipped } : {}),
     urlChanged,

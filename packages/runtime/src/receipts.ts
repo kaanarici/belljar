@@ -1,26 +1,17 @@
 import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
-import type {
-  CapturedApiExchange,
-  EvidenceReceiptPayload,
-  NetworkReceipt,
-  PreparedReceiptEvidence,
-  ReceiptBackingFailure,
-  ReceiptNetworkEntry,
-  ReceiptVerificationResult,
-  RecordingManifest,
-  SignedEvidenceReceipt,
-  SignedRecordEntry,
-  TerminalOutcome,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
 import { BelljarError } from "@belljar/contracts";
 import { sanitizeJsonValue } from "./network-capture.ts";
 
 export class ReceiptCleanCertificationError extends BelljarError {
   readonly code = "RECEIPT_NOT_CLEAN";
-  readonly outcome: TerminalOutcome;
-  readonly backingFailures: readonly ReceiptBackingFailure[];
+  readonly outcome: Contracts.TerminalOutcome;
+  readonly backingFailures: readonly Contracts.ReceiptBackingFailure[];
 
-  constructor(outcome: TerminalOutcome, backingFailures: readonly ReceiptBackingFailure[]) {
+  constructor(
+    outcome: Contracts.TerminalOutcome,
+    backingFailures: readonly Contracts.ReceiptBackingFailure[],
+  ) {
     super(
       `Refusing clean "ok" receipt certification: honest outcome is "${outcome}" (${backingFailures.length} backing API failure(s))`,
     );
@@ -96,19 +87,19 @@ function sanitizeUrlForReceipt(rawUrl: string): string {
 
 function evaluateHonestReceiptOutcome(params: {
   documentStatus?: number;
-  networkReceipts: readonly ReceiptNetworkEntry[];
-  apiExchanges?: readonly CapturedApiExchange[];
+  networkReceipts: readonly Contracts.ReceiptNetworkEntry[];
+  apiExchanges?: readonly Contracts.CapturedApiExchange[];
   pendingApiRequests?: ReadonlyArray<{ method: string; url: string }>;
-  traceOutcome?: TerminalOutcome;
+  traceOutcome?: Contracts.TerminalOutcome;
 }): {
-  outcome: TerminalOutcome;
+  outcome: Contracts.TerminalOutcome;
   certifiedClean: boolean;
-  backingFailures: ReceiptBackingFailure[];
+  backingFailures: Contracts.ReceiptBackingFailure[];
 } {
   const seen = new Set<string>();
-  const authFailures: ReceiptBackingFailure[] = [];
-  const rateLimitFailures: ReceiptBackingFailure[] = [];
-  const otherFailures: ReceiptBackingFailure[] = [];
+  const authFailures: Contracts.ReceiptBackingFailure[] = [];
+  const rateLimitFailures: Contracts.ReceiptBackingFailure[] = [];
+  const otherFailures: Contracts.ReceiptBackingFailure[] = [];
   let okDataCalls = 0;
 
   function observe(
@@ -166,7 +157,7 @@ function evaluateHonestReceiptOutcome(params: {
 
   const { documentStatus, traceOutcome } = params;
   // Backing calls outrank trace and document status. Preserve the same order in the signed evidence.
-  let outcome: TerminalOutcome = "ok";
+  let outcome: Contracts.TerminalOutcome = "ok";
   if (authFailures.length) outcome = okDataCalls ? "source_partial" : "not_authorized";
   else if (rateLimitFailures.length) outcome = okDataCalls ? "source_partial" : "source_blocked";
   else if (otherFailures.length) outcome = "source_partial";
@@ -185,12 +176,12 @@ export interface PrepareReceiptEvidenceInput {
   engineDigest: string;
   sourceUrl: string;
   documentStatus?: number;
-  traceOutcome?: TerminalOutcome;
-  networkReceipts: readonly NetworkReceipt[];
-  apiExchanges?: readonly CapturedApiExchange[];
+  traceOutcome?: Contracts.TerminalOutcome;
+  networkReceipts: readonly Contracts.NetworkReceipt[];
+  apiExchanges?: readonly Contracts.CapturedApiExchange[];
   pendingApiRequests?: ReadonlyArray<{ method: string; url: string }>;
   redactedFields?: readonly string[];
-  recording?: RecordingManifest;
+  recording?: Contracts.RecordingManifest;
 }
 
 export interface SignPreparedReceiptOptions {
@@ -210,9 +201,11 @@ export interface SignEvidenceReceiptInput extends PrepareReceiptEvidenceInput {
   requireClean?: boolean;
 }
 
-export function prepareReceiptEvidence(input: PrepareReceiptEvidenceInput): PreparedReceiptEvidence {
+export function prepareReceiptEvidence(
+  input: PrepareReceiptEvidenceInput,
+): Contracts.PreparedReceiptEvidence {
   const redactedSet = new Set<string>(input.redactedFields ?? []);
-  const summarizedNetwork: ReceiptNetworkEntry[] = input.networkReceipts.map((r) => ({
+  const summarizedNetwork: Contracts.ReceiptNetworkEntry[] = input.networkReceipts.map((r) => ({
     method: r.method,
     url: sanitizeUrlForReceipt(r.url),
     resourceType: r.resourceType,
@@ -272,15 +265,15 @@ export function prepareReceiptEvidence(input: PrepareReceiptEvidenceInput): Prep
 }
 
 export function signPreparedReceiptEvidence(
-  prepared: PreparedReceiptEvidence,
+  prepared: Contracts.PreparedReceiptEvidence,
   options: SignPreparedReceiptOptions,
-): SignedEvidenceReceipt {
+): Contracts.SignedEvidenceReceipt {
   if (options.requireClean && (!prepared.certifiedClean || prepared.outcome !== "ok")) {
     throw new ReceiptCleanCertificationError(prepared.outcome, prepared.backingFailures);
   }
 
   const redactedSet = new Set<string>([...prepared.redactedFields, ...(options.redactedFields ?? [])]);
-  const signedRecords: SignedRecordEntry[] = options.records.map((raw, idx) => {
+  const signedRecords: Contracts.SignedRecordEntry[] = options.records.map((raw, idx) => {
     const sanitized = sanitizeJsonValue(raw, redactedSet);
     const idCandidate =
       sanitized && typeof sanitized === "object" && "id" in (sanitized as Record<string, unknown>)
@@ -295,7 +288,7 @@ export function signPreparedReceiptEvidence(
 
   const recordsManifestSha256 = sha256Hex(canonicalJsonStringify(signedRecords));
 
-  const payload: EvidenceReceiptPayload = {
+  const payload: Contracts.EvidenceReceiptPayload = {
     ...prepared,
     receiptId: randomUUID(),
     issuedAt: new Date().toISOString(),
@@ -318,7 +311,7 @@ export function signPreparedReceiptEvidence(
   };
 }
 
-export function signEvidenceReceipt(input: SignEvidenceReceiptInput): SignedEvidenceReceipt {
+export function signEvidenceReceipt(input: SignEvidenceReceiptInput): Contracts.SignedEvidenceReceipt {
   const prepared = prepareReceiptEvidence(input);
   return signPreparedReceiptEvidence(prepared, {
     records: input.records,
@@ -331,9 +324,9 @@ export function signEvidenceReceipt(input: SignEvidenceReceiptInput): SignedEvid
 }
 
 export function verifyReceipt(
-  receipt: SignedEvidenceReceipt,
+  receipt: Contracts.SignedEvidenceReceipt,
   publicKeyPem: string,
-): ReceiptVerificationResult {
+): Contracts.ReceiptVerificationResult {
   const errors: string[] = [];
 
   if (receipt.algorithm !== "Ed25519") {

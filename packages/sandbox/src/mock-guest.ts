@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import type net from "node:net";
-import {
-  GUEST_INIT_PROTOCOL,
-  type GuestBindRequest,
-  type GuestBoundReceipt,
-  type GuestPrewarmedReceipt,
-  type GuestPrewarmRequest,
-  type GuestReadyMessage,
-  VSOCK_CONTROL_PORT,
-} from "./vsock-protocol.ts";
+import type * as VsockProtocol from "./vsock-protocol.ts";
+import { GUEST_INIT_PROTOCOL, VSOCK_CONTROL_PORT } from "./vsock-transport.ts";
 export interface MockFirecrackerBehavior {
   firecrackerVersion?: string;
   chromeDigest: string;
@@ -49,8 +42,8 @@ export interface MockFirecrackerInstance {
   readonly cdpMethods: string[];
   readonly cdpCalls: Array<{ id: number; method: string; sessionId?: string }>;
   state: "Not started" | "Running" | "Paused";
-  lastBind?: GuestBindRequest;
-  readonly prewarms: GuestPrewarmRequest[];
+  lastBind?: VsockProtocol.GuestBindRequest;
+  readonly prewarms: VsockProtocol.GuestPrewarmRequest[];
   /** Absolute host path of the vsock UDS the guest is reachable on. */
   readonly activeVsockPath: string;
   closeControlSockets(): void;
@@ -73,13 +66,13 @@ export interface MockGuest {
   engineVersion: string;
   cdpMethods: string[];
   cdpCalls: MockFirecrackerInstance["cdpCalls"];
-  prewarms: GuestPrewarmRequest[];
+  prewarms: VsockProtocol.GuestPrewarmRequest[];
   controlSockets: Set<net.Socket>;
   tabs: MockTabs;
   vmState: MockFirecrackerInstance["state"];
   activeVsockPath: string;
   configuredUdsPath: string;
-  lastBind?: GuestBindRequest;
+  lastBind?: VsockProtocol.GuestBindRequest;
   snapshotRestored: boolean;
   warmChromeBootArg: boolean;
   configuredNicCount: number;
@@ -270,7 +263,7 @@ export function attachMockControl(socket: net.Socket, guest: MockGuest) {
         sendLine(`OK ${10_000 + (pid % 1000)}`);
         const forkCount = guest.snapshotRestored ? (behavior.vmgenidForkCountOnSnapshot ?? 1) : 0;
         const crngReseeded = guest.snapshotRestored ? (behavior.crngReseededOnSnapshot ?? true) : true;
-        const readyMsg: GuestReadyMessage = {
+        const readyMsg: VsockProtocol.GuestReadyMessage = {
           type: "GUEST_READY",
           protocol: GUEST_INIT_PROTOCOL,
           state: "UNBOUND",
@@ -293,14 +286,14 @@ export function attachMockControl(socket: net.Socket, guest: MockGuest) {
     if (stage === "await_bind") {
       const forkCount = guest.snapshotRestored ? (behavior.vmgenidForkCountOnSnapshot ?? 1) : 0;
       const crngReseeded = guest.snapshotRestored ? (behavior.crngReseededOnSnapshot ?? true) : true;
-      const frame = JSON.parse(line) as GuestBindRequest | GuestPrewarmRequest;
+      const frame = JSON.parse(line) as VsockProtocol.GuestBindRequest | VsockProtocol.GuestPrewarmRequest;
       const clock = (hostTimeMs: number) =>
         behavior.legacyGuest ? {} : { clockSynced: hostTimeMs > 0, clockSkewMs: Date.now() - hostTimeMs };
       if (frame.type === "PREWARM") {
         prewarms.push(frame);
         const chromeReady = crngReseeded && !behavior.failPrewarm;
         guest.warmChromeBootArg = chromeReady;
-        const reply: GuestPrewarmedReceipt = {
+        const reply: VsockProtocol.GuestPrewarmedReceipt = {
           type: "PREWARMED",
           protocol: GUEST_INIT_PROTOCOL,
           vmgenidForkCount: forkCount,
@@ -314,7 +307,7 @@ export function attachMockControl(socket: net.Socket, guest: MockGuest) {
       }
       const bindReq = frame;
       guest.lastBind = bindReq;
-      const bound: GuestBoundReceipt = {
+      const bound: VsockProtocol.GuestBoundReceipt = {
         type: "BOUND",
         protocol: GUEST_INIT_PROTOCOL,
         leaseId: bindReq.leaseId,

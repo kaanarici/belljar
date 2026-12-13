@@ -3,36 +3,9 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import {
-  type AdvanceAttemptParams,
-  acceptedTransitionSql,
-  attemptTransitionSql,
-  type BindAttemptParams,
-  type CreateIntentRecord,
-  type CreateIntentStore,
-  type CreateIntentStoreOptions,
-  effectiveRetainUntilMs,
-  existingIntentResult,
-  type IntentKey,
-  type IntentSqlDialect,
-  type IntentStoreLimits,
-  intentRecordFromRow,
-  lostTransitionSql,
-  type MarkAcceptedParams,
-  type MarkTerminalLostParams,
-  type MarkTerminalRefusalParams,
-  nextTriedNodes,
-  normalizeIntentStoreOptions,
-  parseClaimFence,
-  type ReserveIntentParams,
-  type ReserveIntentResult,
-  refusedTransitionSql,
-  retainUntilFor,
-  type SqlValue,
-  sanitizeAcceptedMeta,
-} from "./intent-rules.ts";
+import * as Intent from "./intent-rules.ts";
 
-const SQLITE: IntentSqlDialect = {
+const SQLITE: Intent.IntentSqlDialect = {
   principalColumn: "principal_id",
   credentialColumn: "credential_id",
   placeholder: () => "?",
@@ -42,8 +15,8 @@ const KEY_WHERE =
   "FROM fleet_create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?";
 const EXPIRED_DELETE_SQL =
   "DELETE FROM fleet_create_intents WHERE retain_until_ms > 0 AND retain_until_ms <= ?";
-const mapRow = (row: Record<string, unknown>): CreateIntentRecord =>
-  intentRecordFromRow(row, row.principal_id, row.credential_id);
+const mapRow = (row: Record<string, unknown>): Intent.CreateIntentRecord =>
+  Intent.intentRecordFromRow(row, row.principal_id, row.credential_id);
 
 export class SqliteSingleWriterLockError extends Error {
   readonly code = "SQLITE_SINGLE_WRITER_LOCKED";
@@ -100,18 +73,18 @@ function tightenSqliteFileModes(dbPath: string): void {
   }
 }
 
-export class SqliteCreateIntentStore implements CreateIntentStore {
+export class SqliteCreateIntentStore implements Intent.CreateIntentStore {
   private readonly db: Database;
   private readonly dbPath: string;
-  private readonly limits: IntentStoreLimits;
+  private readonly limits: Intent.IntentStoreLimits;
   private closed = false;
 
-  constructor(dbPath: string, options: CreateIntentStoreOptions = {}) {
+  constructor(dbPath: string, options: Intent.CreateIntentStoreOptions = {}) {
     if (!dbPath || dbPath.trim().length === 0) {
       throw new Error("SqliteCreateIntentStore requires a non-empty dbPath");
     }
     this.dbPath = dbPath;
-    this.limits = normalizeIntentStoreOptions(options);
+    this.limits = Intent.normalizeIntentStoreOptions(options);
 
     const fileBacked = isFileBackedPath(dbPath);
     const resolvedDbPath = fileBacked ? resolve(dbPath) : dbPath;
@@ -207,17 +180,17 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
     return Number(this.db.query(EXPIRED_DELETE_SQL).run(nowMs).changes ?? 0);
   }
 
-  private one(sql: string, ...values: SqlValue[]): Record<string, unknown> | null {
+  private one(sql: string, ...values: Intent.SqlValue[]): Record<string, unknown> | null {
     return this.db.query(sql).get(...values) as Record<string, unknown> | null;
   }
 
-  private changed(stmt: { sql: string; values: SqlValue[] }): boolean {
+  private changed(stmt: { sql: string; values: Intent.SqlValue[] }): boolean {
     return Number(this.db.query(stmt.sql).run(...stmt.values).changes ?? 0) === 1;
   }
 
   private overQuota(principalId: string): boolean {
     const { maxEntries, maxEntriesPerTenant } = this.limits;
-    const count = (where: string, ...values: SqlValue[]) =>
+    const count = (where: string, ...values: Intent.SqlValue[]) =>
       Number(this.one(`SELECT COUNT(*) AS cnt FROM fleet_create_intents${where}`, ...values)?.cnt ?? 0);
     return (
       (maxEntries > 0 && count("") >= maxEntries) ||
@@ -225,15 +198,15 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
     );
   }
 
-  async reserveOrGet(params: ReserveIntentParams): Promise<ReserveIntentResult> {
+  async reserveOrGet(params: Intent.ReserveIntentParams): Promise<Intent.ReserveIntentResult> {
     const now = params.nowMs ?? Date.now();
     const key = [params.principalId, params.credentialId, params.idempotencyKey];
-    const tx = this.db.transaction((): ReserveIntentResult => {
+    const tx = this.db.transaction((): Intent.ReserveIntentResult => {
       const existing = this.one(`SELECT * ${KEY_WHERE}`, ...key);
       if (existing) {
         const mapped = mapRow(existing);
-        if (effectiveRetainUntilMs(mapped, this.limits) > now)
-          return existingIntentResult(mapped, params.bodyHash);
+        if (Intent.effectiveRetainUntilMs(mapped, this.limits) > now)
+          return Intent.existingIntentResult(mapped, params.bodyHash);
         this.db.query(`DELETE ${KEY_WHERE}`).run(...key);
       }
       if (this.overQuota(params.principalId)) {
@@ -241,7 +214,7 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
         if (this.overQuota(params.principalId)) return { kind: "quota_exceeded" };
       }
       const incarnationId = randomUUID();
-      const retainUntilMs = retainUntilFor(this.limits, "pending", now, now);
+      const retainUntilMs = Intent.retainUntilFor(this.limits, "pending", now, now);
       this.db
         .query(
           `INSERT INTO fleet_create_intents (
@@ -273,68 +246,80 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
   }
 
   /** Reads the row and applies a fenced bind/advance transition inside one IMMEDIATE transaction. */
-  private moveAttempt(params: BindAttemptParams | AdvanceAttemptParams): CreateIntentRecord | null {
-    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+  private moveAttempt(
+    params: Intent.BindAttemptParams | Intent.AdvanceAttemptParams,
+  ): Intent.CreateIntentRecord | null {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
     if (!fence) return null;
     const now = params.nowMs ?? Date.now();
     return this.db
       .transaction(() => {
         const rec = this.getSync(params.principalId, params.credentialId, params.idempotencyKey);
-        const tried = nextTriedNodes(rec, params);
+        const tried = Intent.nextTriedNodes(rec, params);
         if (!rec || !tried) return null;
-        const retainUntilMs = retainUntilFor(this.limits, "pending", rec.createdAtMs, now);
-        const { sql, values } = attemptTransitionSql(SQLITE, params, fence, rec, tried, now, retainUntilMs);
+        const retainUntilMs = Intent.retainUntilFor(this.limits, "pending", rec.createdAtMs, now);
+        const { sql, values } = Intent.attemptTransitionSql(
+          SQLITE,
+          params,
+          fence,
+          rec,
+          tried,
+          now,
+          retainUntilMs,
+        );
         const row = this.one(`${sql} RETURNING *`, ...values);
         return row ? mapRow(row) : null;
       })
       .immediate();
   }
 
-  async bindAttempt(params: BindAttemptParams): Promise<CreateIntentRecord | null> {
+  async bindAttempt(params: Intent.BindAttemptParams): Promise<Intent.CreateIntentRecord | null> {
     return this.moveAttempt(params);
   }
 
-  async advanceAttemptOnRefusal(params: AdvanceAttemptParams): Promise<CreateIntentRecord | null> {
+  async advanceAttemptOnRefusal(
+    params: Intent.AdvanceAttemptParams,
+  ): Promise<Intent.CreateIntentRecord | null> {
     return this.moveAttempt(params);
   }
 
-  async markAccepted(params: MarkAcceptedParams): Promise<boolean> {
-    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+  async markAccepted(params: Intent.MarkAcceptedParams): Promise<boolean> {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
     if (!fence) return false;
     const now = params.nowMs ?? Date.now();
-    const meta = sanitizeAcceptedMeta(params.meta);
+    const meta = Intent.sanitizeAcceptedMeta(params.meta);
     const updated = this.db
       .transaction(() => {
         const createdAtMs = this.createdAtMs(params, now);
-        const retainUntilMs = retainUntilFor(this.limits, "accepted", createdAtMs, now, meta);
-        return this.changed(acceptedTransitionSql(SQLITE, params, fence, meta, now, retainUntilMs));
+        const retainUntilMs = Intent.retainUntilFor(this.limits, "accepted", createdAtMs, now, meta);
+        return this.changed(Intent.acceptedTransitionSql(SQLITE, params, fence, meta, now, retainUntilMs));
       })
       .immediate();
     tightenSqliteFileModes(this.dbPath);
     return updated;
   }
 
-  async markTerminalRefusal(params: MarkTerminalRefusalParams): Promise<boolean> {
-    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+  async markTerminalRefusal(params: Intent.MarkTerminalRefusalParams): Promise<boolean> {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
     if (!fence || (params.attemptId === undefined && params.expectedAttemptSeq === undefined)) return false;
     const now = params.nowMs ?? Date.now();
-    const retainUntilMs = retainUntilFor(this.limits, "refused", now, now);
-    return this.changed(refusedTransitionSql(SQLITE, params, fence, now, retainUntilMs));
+    const retainUntilMs = Intent.retainUntilFor(this.limits, "refused", now, now);
+    return this.changed(Intent.refusedTransitionSql(SQLITE, params, fence, now, retainUntilMs));
   }
 
-  async markTerminalLost(params: MarkTerminalLostParams): Promise<boolean> {
-    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+  async markTerminalLost(params: Intent.MarkTerminalLostParams): Promise<boolean> {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
     if (!fence) return false;
     const now = params.nowMs ?? Date.now();
     return this.db
       .transaction(() => {
-        const retainUntilMs = retainUntilFor(this.limits, "lost", this.createdAtMs(params, now), now);
-        return this.changed(lostTransitionSql(SQLITE, params, fence, now, retainUntilMs));
+        const retainUntilMs = Intent.retainUntilFor(this.limits, "lost", this.createdAtMs(params, now), now);
+        return this.changed(Intent.lostTransitionSql(SQLITE, params, fence, now, retainUntilMs));
       })
       .immediate();
   }
 
-  private createdAtMs(key: IntentKey, fallback: number): number {
+  private createdAtMs(key: Intent.IntentKey, fallback: number): number {
     const row = this.one(
       `SELECT created_at_ms ${KEY_WHERE}`,
       key.principalId,
@@ -348,7 +333,7 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
     principalId: string,
     credentialId: string,
     idempotencyKey: string,
-  ): CreateIntentRecord | null {
+  ): Intent.CreateIntentRecord | null {
     const row = this.one(`SELECT * ${KEY_WHERE}`, principalId, credentialId, idempotencyKey);
     return row ? mapRow(row) : null;
   }
@@ -357,7 +342,7 @@ export class SqliteCreateIntentStore implements CreateIntentStore {
     principalId: string,
     credentialId: string,
     idempotencyKey: string,
-  ): Promise<CreateIntentRecord | null> {
+  ): Promise<Intent.CreateIntentRecord | null> {
     return this.getSync(principalId, credentialId, idempotencyKey);
   }
 

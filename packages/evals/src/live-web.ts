@@ -1,33 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
 import { mkdirSync, writeFileSync } from "node:fs";
 import { release as osRelease } from "node:os";
 import { dirname } from "node:path";
-import type {
-  EgressTier,
-  HandoffDetection,
-  PageSnapshot,
-  RenderProfile,
-  SnapshotNode,
-} from "@belljar/contracts";
-import {
-  isProcessAlive,
-  type ParsedUpstreamProxyEntry,
-  parseUpstreamProxyPool,
-  redactUrl,
-  type SelectedProxyExit,
-  type UpstreamProxyExitHealth,
-  UpstreamProxyPool,
-} from "@belljar/engine";
-import {
-  formatSavings,
-  type LiveHandoffSummary,
-  type LiveSiteCategory,
-  type LiveVisitClassification,
-  type LiveWebAssetStripSavings,
-  type LiveWebAttemptRecord,
-  type LiveWebVisitResult,
-  summarizeLiveWebSavings,
-} from "./live-savings.ts";
+import type { EgressTier, HandoffDetection, RenderProfile } from "@belljar/contracts";
+import { isProcessAlive, redactUrl } from "@belljar/engine";
+import { createBrowser } from "@belljar/sdk";
+import * as Diagnostics from "./live-diagnostics.ts";
+import { LIVE_INTERACTIVE_FLOWS } from "./live-flows.ts";
+import * as LiveSavings from "./live-savings.ts";
+import { LIVE_WEB_MATRIX, type LiveWebSiteSpec } from "./live-sites.ts";
+import * as LiveVisit from "./live-visit.ts";
 
+export {
+  classifyLiveWebVisit,
+  isRetryableRateLimit,
+  isRetryableTunnelError,
+  type LiveFlowSpec,
+  type LiveWebDiagnosticReport,
+  resolveLiveProxyPoolFromEnv,
+  sanitizeLiveError,
+} from "./live-diagnostics.ts";
+export { LIVE_INTERACTIVE_FLOWS } from "./live-flows.ts";
 export {
   type LiveHandoffSummary,
   type LiveSiteCategory,
@@ -36,1325 +29,20 @@ export {
   type LiveWebAttemptRecord,
   type LiveWebVisitResult,
   summarizeLiveWebSavings,
-};
-
-import { type BrowserSession, createBrowser } from "@belljar/sdk";
-
-import { LIVE_WEB_MATRIX, type LiveWebSiteSpec } from "./live-sites.ts";
-
+} from "./live-savings.ts";
 export { LIVE_WEB_MATRIX, type LiveWebSiteSpec } from "./live-sites.ts";
-export interface ResolvedLiveProxyPool {
-  readonly cohort: EgressTier;
-  readonly egressLabel: string;
-  readonly exitCount: number;
-  readonly exitLabels: readonly string[];
-  readonly pool: UpstreamProxyPool | null;
-  readonly fallbackExitLabels?: readonly string[];
-  readonly fallbackPool?: UpstreamProxyPool | null;
-}
 
-/**
- * Resolves ALL upstream proxy exits strictly from process environment without ever exposing
- * proxy URLs, hostnames, IPs, or credentials in return labels or error messages.
- */
-export function resolveLiveProxyPoolFromEnv(
-  cohort: EgressTier = "direct",
-  env: Record<string, string | undefined> = process.env,
-): ResolvedLiveProxyPool {
-  if (cohort === "direct") {
-    return {
-      cohort: "direct",
-      egressLabel: "direct",
-      exitCount: 0,
-      exitLabels: [],
-      pool: null,
-    };
-  }
-
-  if (cohort === "isp") {
-    const explicit = parseUpstreamProxyPool(env.BELLJAR_LIVE_PROXY_URL, "isp", {
-      labelPrefix: "isp-exit",
-      allowUpstreamHostnameResolution: true,
-    });
-    const configured =
-      explicit.length > 0
-        ? explicit
-        : parseUpstreamProxyPool(env.ACCESS_POOL_ISP_EXITS, "isp", {
-            labelPrefix: "isp-exit",
-            allowUpstreamHostnameResolution: true,
-          });
-    if (configured.length === 0) {
-      throw new Error(
-        "Missing ISP proxy environment configuration (set BELLJAR_LIVE_PROXY_URL or ACCESS_POOL_ISP_EXITS)",
-      );
-    }
-    const pool = new UpstreamProxyPool(configured);
-    return {
-      cohort: "isp",
-      egressLabel:
-        configured.length === 1 ? (pool.labels[0] ?? "isp-exit-1") : `isp-pool (${configured.length} exits)`,
-      exitCount: configured.length,
-      exitLabels: pool.labels,
-      pool,
-    };
-  }
-
-  const explicit = parseUpstreamProxyPool(env.BELLJAR_LIVE_PROXY_URL, "residential", {
-    labelPrefix: "residential-exit",
-    allowUpstreamHostnameResolution: true,
-  });
-  const fromUrls =
-    explicit.length > 0
-      ? explicit
-      : parseUpstreamProxyPool(env.ACCESS_POOL_RESIDENTIAL_URLS, "residential", {
-          labelPrefix: "residential-exit",
-          allowUpstreamHostnameResolution: true,
-        });
-  const fromExits =
-    fromUrls.length > 0
-      ? fromUrls
-      : parseUpstreamProxyPool(env.ACCESS_POOL_RESIDENTIAL_EXITS, "residential", {
-          labelPrefix: "residential-exit",
-          allowUpstreamHostnameResolution: true,
-        });
-  const configured =
-    fromExits.length > 0
-      ? fromExits
-      : parseUpstreamProxyPool(env.ACCESS_POOL_RESIDENTIAL_URL, "residential", {
-          labelPrefix: "residential-exit",
-          allowUpstreamHostnameResolution: true,
-        });
-  if (configured.length === 0) {
-    throw new Error(
-      "Missing residential proxy environment configuration (set BELLJAR_LIVE_PROXY_URL, ACCESS_POOL_RESIDENTIAL_URLS, or ACCESS_POOL_RESIDENTIAL_URL)",
-    );
-  }
-  // When residential cohort ALSO has ISP fallback exits configured (`ACCESS_POOL_ISP_EXITS`),
-  // attach them for automatic failover on upstream proxy CONNECT 403/522/502 refusals!
-  const ispFallbacks = parseUpstreamProxyPool(env.ACCESS_POOL_ISP_EXITS, "isp", {
-    labelPrefix: "isp-fallback",
-    allowUpstreamHostnameResolution: true,
-  });
-  const enrichedResidential: ParsedUpstreamProxyEntry[] =
-    ispFallbacks.length > 0
-      ? configured.map((cfg) => ({ ...cfg, fallbackProxies: ispFallbacks }))
-      : configured;
-  const pool = new UpstreamProxyPool(enrichedResidential);
-  const fallbackPool = ispFallbacks.length > 0 ? new UpstreamProxyPool(ispFallbacks) : null;
-  return {
-    cohort: "residential",
-    egressLabel:
-      configured.length === 1
-        ? (pool.labels[0] ?? "residential-exit-1")
-        : `residential-pool (${configured.length} exits)`,
-    exitCount: configured.length,
-    exitLabels: pool.labels,
-    pool,
-    ...(fallbackPool ? { fallbackExitLabels: fallbackPool.labels, fallbackPool } : {}),
-  };
-}
-
-export interface VisitClassificationInput {
-  navigationError?: string;
-  probeError?: string;
-  httpStatus?: number;
-  title?: string;
-  bodyTextSample?: string;
-  visibleTextLength: number;
-  snapshotNodeCount: number;
-  handoff?: HandoffDetection;
-}
-
-const STRONG_CHALLENGE_PATTERN =
-  /\b(?:just a moment|checking your browser|attention required|cf-turnstile|challenges\.cloudflare\.com|px-captcha|access to this page has been denied|enable javascript and cookies to continue)\b/i;
-
-const CONTEXTUAL_CHALLENGE_PATTERN = /\b(?:verify you are human|captcha|datadome)\b/i;
-
-const LOADING_SHELL_PATTERN =
-  /^(?:loading|please wait|initializing|redirecting|fetching|spinner|skeleton|just a sec)(?:[\s.!…-]*)$/i;
-
-const TRANSIENT_TUNNEL_ERROR_PATTERN =
-  /upstream_proxy_|ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_TIMED_OUT|ERR_EMPTY_RESPONSE|ERR_SOCKET_NOT_CONNECTED|socket hang up|ECONNRESET|ETIMEDOUT|time[\s-]?out|timed\s+out/i;
-
-export function isRetryableRateLimit(httpStatus?: number, handoff?: HandoffDetection): boolean {
-  return httpStatus === 429 || handoff?.kind === "rate_limited";
-}
-
-export function isRetryableTunnelError(navError?: string): boolean {
-  return Boolean(navError && TRANSIENT_TUNNEL_ERROR_PATTERN.test(navError));
-}
-
-/**
- * Pure honest visit classifier. Never attempts to solve, click through, or bypass any gate.
- * Requires HTTP 2xx AND real non-shell visible content for `usable_content`.
- */
-export function classifyLiveWebVisit(input: VisitClassificationInput): LiveVisitClassification {
-  if (input.navigationError || input.probeError) {
-    return "error";
-  }
-  if (input.handoff?.needed && input.handoff.reason === "interactive_challenge") {
-    return "challenge_gated";
-  }
-  if (input.httpStatus === 429 || input.handoff?.kind === "rate_limited") {
-    return "http_429_rate_limit";
-  }
-  if (input.httpStatus === 403 || input.httpStatus === 451 || input.handoff?.reason === "security_block") {
-    return "http_403_block";
-  }
-  if (input.httpStatus !== undefined && (input.httpStatus < 200 || input.httpStatus >= 300)) {
-    return "http_error";
-  }
-  if (input.httpStatus === undefined) {
-    return "error";
-  }
-
-  const title = (input.title ?? "").trim();
-  const sample = (input.bodyTextSample ?? "").trim();
-  if (
-    STRONG_CHALLENGE_PATTERN.test(title) ||
-    (input.visibleTextLength < 1_500 && STRONG_CHALLENGE_PATTERN.test(sample)) ||
-    CONTEXTUAL_CHALLENGE_PATTERN.test(title) ||
-    (input.visibleTextLength < 1_200 && CONTEXTUAL_CHALLENGE_PATTERN.test(sample))
-  ) {
-    return "challenge_gated";
-  }
-
-  if (
-    input.visibleTextLength < 80 ||
-    LOADING_SHELL_PATTERN.test(sample) ||
-    (input.visibleTextLength < 120 && input.snapshotNodeCount < 8)
-  ) {
-    return "empty_hydration";
-  }
-  return "usable_content";
-}
-
-export interface TlsRealityProbe {
-  ok: boolean;
-  ja4?: string;
-  ja4r?: string;
-  httpProtocol?: string;
-  tlsVersion?: string;
-  exitLabel?: string;
-  cloudflareTrace?: {
-    httpProtocol?: string;
-    tls?: string;
-    colo?: string;
-    sni?: string;
-    warp?: string;
-  };
-  error?: string;
-}
-
-export interface LiveFlowStepResult {
-  step: string;
-  ok: boolean;
-  durationMs: number;
-  url?: string;
-  effect?: string;
-  error?: string;
-  detail?: string;
-}
-
-export type LiveFlowClassification =
-  | "passed"
-  | "challenge_gated"
-  | "http_429_rate_limit"
-  | "http_403_block"
-  | "failed";
-
-export interface LiveFlowAttemptRecord {
-  attempt: number;
-  exitIndex?: number;
-  exitLabel?: string;
-  classification: LiveFlowClassification;
-  durationMs: number;
-  billedBytes: number;
-  error?: string;
-}
-
-export interface LiveFlowResult {
-  flowId: string;
-  name: string;
-  startUrl: string;
-  finalUrl?: string;
-  ok: boolean;
-  classification: LiveFlowClassification;
-  durationMs: number;
-  billedBytes: number;
-  totalBilledBytes?: number;
-  totalDurationMs?: number;
-  exitIndex?: number;
-  exitLabel?: string;
-  exitsTried?: string[];
-  allAttempts?: LiveFlowAttemptRecord[];
-  failoverRecovered?: boolean;
-  handoff?: LiveHandoffSummary;
-  steps: LiveFlowStepResult[];
-  error?: string;
-}
-
-export interface LiveFlowsSummary {
-  total: number;
-  passed: number;
-  challengeGated: number;
-  rateLimited: number;
-  httpBlocked: number;
-  failed: number;
-  flows: LiveFlowResult[];
-}
-
-export interface LiveWebDiagnosticReport {
-  generatedAt: string;
-  fixtureScope: "public-live-web";
-  cohort: EgressTier;
-  egressLabel: string;
-  exitCount?: number;
-  exitLabels?: string[];
-  exitPoolHealth?: UpstreamProxyExitHealth[];
-  hostPlatform: string;
-  hostOsRelease: string;
-  hostArch: string;
-  engineVersion: string;
-  engineDigest: string;
-  tlsReality: TlsRealityProbe;
-  sitesTested: number;
-  classificationCounts: {
-    unstripped: Record<LiveVisitClassification, number>;
-    stripped: Record<LiveVisitClassification, number>;
-  };
-  assetStripSavings: LiveWebAssetStripSavings;
-  attempts: LiveWebVisitResult[];
-  flows?: LiveFlowsSummary;
-  leakedPids: number[];
-}
-
-function emptyClassificationCounts(): Record<LiveVisitClassification, number> {
-  return {
-    usable_content: 0,
-    challenge_gated: 0,
-    http_429_rate_limit: 0,
-    http_403_block: 0,
-    http_error: 0,
-    empty_hydration: 0,
-    error: 0,
-  };
-}
-
-function summarizeHandoff(handoff?: HandoffDetection): LiveHandoffSummary | undefined {
-  if (!handoff) return undefined;
-  return {
-    needed: handoff.needed,
-    ...(handoff.kind ? { kind: handoff.kind } : {}),
-    ...(handoff.reason ? { reason: handoff.reason } : {}),
-    ...(handoff.signal ? { signal: handoff.signal } : {}),
-  };
-}
-
-export function sanitizeLiveError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : String(err);
-  return msg
-    .replace(/https?:\/\/[^@\s]+@[^\s]+/gi, "[REDACTED_PROXY_URL]")
-    .replace(/Basic\s+[A-Za-z0-9+/=]+/gi, "Basic [REDACTED]")
-    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g, "[REDACTED_IP]")
-    .slice(0, 240);
-}
-
-async function runTlsRealityProbes(
-  browser: ReturnType<typeof createBrowser>,
-  renderProfile: RenderProfile,
-  timeoutMs: number,
-  seenPids: Set<number>,
-  exit?: SelectedProxyExit | null,
-): Promise<TlsRealityProbe> {
-  const result: TlsRealityProbe = { ok: false, ...(exit ? { exitLabel: exit.label } : {}) };
-  let session: BrowserSession | null = null;
-
-  try {
-    session = await browser.open({
-      principalId: "live-tls-probe",
-      renderProfile,
-      ttlMs: Math.max(25_000, timeoutMs * 2),
-      ...(exit ? { upstreamProxy: exit.config } : {}),
-      egressPolicy: {
-        allowedHosts: ["tls.peet.ws", "cloudflare.com", "*.cloudflare.com"],
-        followOffsiteRedirects: true,
-      },
-    });
-    try {
-      const navPeet = await session.goto("https://tls.peet.ws/api/all", {
-        waitUntil: "load",
-        timeoutMs,
-        throwOnRefusal: false,
-      });
-      if (navPeet.receipt.outcome === "ok") {
-        const rawEval = await session.act({
-          op: "eval",
-          fn: "document.body?.innerText ?? document.documentElement?.textContent ?? ''",
-        });
-        const rawText = typeof rawEval.value === "string" ? rawEval.value : "";
-        const parsed = JSON.parse(rawText) as {
-          http_version?: string;
-          tls?: { ja4?: string; ja4_r?: string; tls_version_negotiated?: string };
-        };
-        if (parsed.tls?.ja4) result.ja4 = parsed.tls.ja4;
-        if (parsed.tls?.ja4_r) result.ja4r = parsed.tls.ja4_r;
-        if (parsed.http_version) result.httpProtocol = parsed.http_version;
-        if (parsed.tls?.tls_version_negotiated) result.tlsVersion = parsed.tls.tls_version_negotiated;
-        result.ok = Boolean(result.ja4 || result.httpProtocol);
-      }
-    } catch (err) {
-      result.error = sanitizeLiveError(err);
-    }
-
-    try {
-      const navCf = await session.goto("https://cloudflare.com/cdn-cgi/trace", {
-        waitUntil: "load",
-        timeoutMs,
-        throwOnRefusal: false,
-      });
-      if (navCf.receipt.outcome === "ok") {
-        const traceEval = await session.act({
-          op: "eval",
-          fn: "document.body?.innerText ?? document.documentElement?.textContent ?? ''",
-        });
-        const rawTrace = typeof traceEval.value === "string" ? traceEval.value : "";
-        const kv: Record<string, string> = {};
-        for (const line of rawTrace.split(/\r?\n/)) {
-          const idx = line.indexOf("=");
-          if (idx <= 0) continue;
-          const k = line.slice(0, idx).trim();
-          const v = line.slice(idx + 1).trim();
-          // Explicitly drop IP address so neither local nor proxy exit IPs appear in reports!
-          if (k === "ip") continue;
-          kv[k] = v;
-        }
-        result.cloudflareTrace = {
-          ...(kv.http ? { httpProtocol: kv.http } : {}),
-          ...(kv.tls ? { tls: kv.tls } : {}),
-          ...(kv.colo ? { colo: kv.colo } : {}),
-          ...(kv.sni ? { sni: kv.sni } : {}),
-          ...(kv.warp ? { warp: kv.warp } : {}),
-        };
-        if (!result.httpProtocol && kv.http) {
-          result.httpProtocol = kv.http;
-        }
-        if (kv.http || kv.tls) {
-          result.ok = true;
-        }
-      }
-    } catch (err) {
-      if (!result.ok) {
-        result.error = sanitizeLiveError(err);
-      }
-    }
-  } catch (err) {
-    result.error = sanitizeLiveError(err);
-  } finally {
-    if (session) {
-      const ret = await session.close("completed").catch(() => undefined);
-      if (ret?.reapedPid) seenPids.add(ret.reapedPid);
-    }
-  }
-
-  return result;
-}
-
-async function readPageTextProbe(
-  session: BrowserSession,
-): Promise<{ ok: boolean; title: string; sample: string; len: number; url: string; error?: string }> {
-  try {
-    const probeRes = await session.act({
-      op: "eval",
-      fn: `(() => {
-        const txt = (document.body?.innerText || "").replace(/\\s+/g, " ").trim();
-        return {
-          title: (document.title || "").trim(),
-          sample: txt.slice(0, 600),
-          len: txt.length,
-          url: location.href,
-        };
-      })()`,
-    });
-    const probe = probeRes.value as { title: string; sample: string; len: number; url: string } | undefined;
-    if (probe && typeof probe.len === "number") {
-      return { ok: true, ...probe };
-    }
-    return { ok: false, title: "", sample: "", len: 0, url: "", error: "probe_returned_empty" };
-  } catch (err) {
-    return { ok: false, title: "", sample: "", len: 0, url: "", error: sanitizeLiveError(err) };
-  }
-}
-
-type ExitAttemptDisposition =
-  | { readonly kind: "success"; readonly domain?: string }
-  | { readonly kind: "rate_limit" }
-  | { readonly kind: "tunnel_error" }
-  | { readonly kind: "domain_block"; readonly reason: string };
-
-interface ExitAttempt<TRecord> {
-  attemptIdx: number;
-  activeExit: SelectedProxyExit | null;
-  exitsTried: readonly string[];
-  attemptRecords: TRecord[];
-}
-async function withExitFailover<TResult, TRecord>(
-  pool: UpstreamProxyPool | null,
-  target: { readonly url: string; readonly preferredExit?: SelectedProxyExit | null },
-  attemptFn: (ctx: ExitAttempt<TRecord>) => Promise<{ result: TResult; disposition: ExitAttemptDisposition }>,
-  onNoExit: (exitsTried: readonly string[], attemptRecords: readonly TRecord[]) => TResult,
-): Promise<TResult> {
-  const triedIndices = new Set<number>();
-  const exitsTried: string[] = [];
-  const attemptRecords: TRecord[] = [];
-  const maxAttempts = pool ? Math.max(1, pool.size) : 1;
-  let lastResult: TResult | null = null;
-
-  for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
-    let activeExit: SelectedProxyExit | null = null;
-    if (pool) {
-      const preferred = target.preferredExit;
-      if (attemptIdx === 0 && preferred && !triedIndices.has(preferred.index)) {
-        const health = pool.getHealthSummary()[preferred.index];
-        const preferredHealthy =
-          Boolean(health && !health.inCooldown) && !pool.isDomainBlocked(preferred.index, target.url);
-        activeExit = preferredHealthy
-          ? preferred
-          : pool.select({ domain: target.url, excludeIndices: triedIndices });
-      } else {
-        activeExit = pool.select({ domain: target.url, excludeIndices: triedIndices });
-      }
-      if (!activeExit) break;
-      triedIndices.add(activeExit.index);
-      exitsTried.push(activeExit.label);
-    }
-
-    const { result, disposition } = await attemptFn({
-      attemptIdx,
-      activeExit,
-      exitsTried,
-      attemptRecords,
-    });
-    lastResult = result;
-
-    if (pool && activeExit) {
-      switch (disposition.kind) {
-        case "rate_limit":
-          pool.recordFailure(activeExit.index, "rate_limit");
-          return result;
-        case "tunnel_error":
-          pool.recordFailure(activeExit.index, "tunnel_error");
-          if (attemptIdx + 1 < maxAttempts) continue;
-          break;
-        case "domain_block":
-          pool.recordDomainBlock(activeExit.index, target.url, disposition.reason);
-          if (
-            pool.vendorCount > 1 &&
-            attemptIdx + 1 < maxAttempts &&
-            pool.hasHealthyExit({ domain: target.url, excludeIndices: triedIndices })
-          ) {
-            continue;
-          }
-          break;
-        case "success":
-          pool.recordSuccess(activeExit.index, disposition.domain);
-          break;
-      }
-    }
-
-    return result;
-  }
-
-  return lastResult ?? onNoExit(exitsTried, attemptRecords);
-}
-
-interface VisitOptions {
-  browser: ReturnType<typeof createBrowser>;
-  renderProfile: RenderProfile;
-  timeoutMs: number;
-  pool: UpstreamProxyPool | null;
-  seenPids: Set<number>;
-  allowLoopbackOrigins?: readonly string[];
-}
-interface SiteOptions extends VisitOptions {
-  site: LiveWebSiteSpec;
-  assetStrip: boolean;
-  preferredExit: SelectedProxyExit | null;
-  tlsReality: TlsRealityProbe;
-}
-interface FlowOptions extends VisitOptions {
-  flow: LiveFlowSpec;
-}
-async function openVisit(
-  { browser, renderProfile, allowLoopbackOrigins }: VisitOptions,
-  activeExit: SelectedProxyExit | null,
-  principalId: string,
-  ttlMs: number,
-  assetStrip = false,
-) {
-  let session: BrowserSession | null = null;
-  let navError: string | undefined;
-  try {
-    session = await browser.open({
-      principalId,
-      renderProfile,
-      ttlMs,
-      ...(activeExit ? { upstreamProxy: activeExit.config } : {}),
-      egressPolicy: {
-        allowPublicInternet: true,
-        ...(allowLoopbackOrigins && allowLoopbackOrigins.length > 0
-          ? { allowLoopbackOrigins: [...allowLoopbackOrigins] }
-          : {}),
-        followOffsiteRedirects: true,
-        ...(assetStrip ? { stripResourceTypes: ["image", "font", "media"] } : {}),
-      },
-    });
-  } catch (err) {
-    navError = sanitizeLiveError(err);
-  }
-  return { session, navError };
-}
-async function navigateVisit(session: BrowserSession, url: string, timeoutMs: number) {
-  let httpStatus: number | undefined;
-  let finalUrl: string | undefined;
-  let navError: string | undefined;
-  try {
-    const nav = await session.goto(url, {
-      waitUntil: "domcontentloaded",
-      timeoutMs,
-      throwOnRefusal: false,
-    });
-    httpStatus = nav.status;
-    finalUrl = redactUrl(nav.finalUrl);
-    if (nav.receipt.outcome !== "ok" && nav.receipt.outcome !== "source_blocked") {
-      navError = nav.receipt.detail ?? nav.receipt.outcome;
-    }
-  } catch (err) {
-    navError = sanitizeLiveError(err);
-  }
-  return { httpStatus, finalUrl, navError };
-}
-async function observeVisit(
-  session: BrowserSession | null,
-  timeoutMs: number,
-  httpStatus: number | undefined,
-  finalUrl: string | undefined,
-) {
-  let probeError: string | undefined;
-  let title = "";
-  let bodyTextSample = "";
-  let visibleTextLength = 0;
-  let snapshotTokens = 0;
-  let snapshotNodes = 0;
-  let handoff: HandoffDetection | undefined;
-
-  if (session) {
-    const observationDeadline = performance.now() + Math.max(1_000, timeoutMs);
-    let probe = await readPageTextProbe(session);
-    if (!probe.ok) {
-      probeError = probe.error ?? "probe_failed";
-    } else {
-      title = probe.title;
-      bodyTextSample = probe.sample;
-      visibleTextLength = probe.len;
-      if (!finalUrl && probe.url) {
-        finalUrl = redactUrl(probe.url);
-      }
-    }
-
-    try {
-      handoff = await session.detectHandoff();
-    } catch {
-      // ignore handoff read failure
-    }
-
-    // Modern SPAs (e.g. Ember/React shells like crates.io) emit an empty shell at
-    // domcontentloaded and hydrate ~300-2000ms later. Wait up to a bounded monotonic
-    // window ONLY when HTTP 2xx and non-challenge, counting real wait time honestly.
-    const isHttp2xx = httpStatus !== undefined && httpStatus >= 200 && httpStatus < 300;
-    if (!probeError && isHttp2xx && visibleTextLength < 120 && !handoff?.needed) {
-      const hydrateDeadline = Math.min(
-        observationDeadline,
-        performance.now() + Math.min(3_500, Math.max(500, timeoutMs - 500)),
-      );
-      while (performance.now() < hydrateDeadline && visibleTextLength < 120) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        probe = await readPageTextProbe(session);
-        if (!probe.ok) {
-          probeError = probe.error ?? "probe_failed";
-          break;
-        }
-        title = probe.title;
-        bodyTextSample = probe.sample;
-        visibleTextLength = probe.len;
-        if (probe.url) finalUrl = redactUrl(probe.url);
-        try {
-          handoff = await session.detectHandoff();
-        } catch {
-          // ignore
-        }
-        if (handoff?.needed) break;
-      }
-    }
-
-    if (!probeError) {
-      try {
-        const snap = await session.snapshot({ maxNodes: 150 });
-        snapshotTokens = snap.estimatedTokens;
-        snapshotNodes = snap.nodeCount;
-      } catch (err) {
-        probeError = `snapshot_failed: ${sanitizeLiveError(err)}`;
-      }
-    }
-  }
-  return {
-    title,
-    bodyTextSample,
-    visibleTextLength,
-    snapshotTokens,
-    snapshotNodes,
-    probeError,
-    handoff,
-    finalUrl,
-  };
-}
-
-async function visitSite(
-  params: SiteOptions,
-  { attemptIdx, activeExit, exitsTried, attemptRecords }: ExitAttempt<LiveWebAttemptRecord>,
-) {
-  const { site, assetStrip, tlsReality, timeoutMs, seenPids } = params;
-  const attemptStarted = performance.now();
-  const { session, navError: openError } = await openVisit(
-    params,
-    activeExit,
-    `live-${site.id}-${assetStrip ? "strip" : "full"}-${attemptIdx}`,
-    timeoutMs + 12000,
-    assetStrip,
-  );
-  try {
-    const nav = session
-      ? await navigateVisit(session, site.url, timeoutMs)
-      : { navError: openError, httpStatus: undefined, finalUrl: undefined };
-    const { httpStatus, navError } = nav;
-    const {
-      title,
-      bodyTextSample,
-      visibleTextLength,
-      snapshotTokens,
-      snapshotNodes,
-      probeError,
-      handoff,
-      finalUrl,
-    } = await observeVisit(navError ? null : session, timeoutMs, httpStatus, nav.finalUrl);
-    const metering = session?.egressMeteringStats();
-    const attemptBilledBytes = metering?.totalBilledBytes ?? 0;
-    const attemptIngressBytes = metering?.ingressBytes ?? 0;
-    const attemptEgressBytes = metering?.egressBytes ?? 0;
-    const attemptStrippedRequests = metering?.strippedRequests ?? 0;
-    const attemptProxyFailovers = metering?.proxyFailovers ?? 0;
-    const attemptFailoverTargetLabel = metering?.failoverTargetLabel;
-    const attemptFailoverReasons = metering?.failoverReasons ? [...metering.failoverReasons] : [];
-    const attemptElapsedMs = Math.max(1, Math.round(performance.now() - attemptStarted));
-
-    const classification = classifyLiveWebVisit({
-      ...(navError ? { navigationError: navError } : {}),
-      ...(probeError ? { probeError } : {}),
-      ...(httpStatus !== undefined ? { httpStatus } : {}),
-      title,
-      bodyTextSample,
-      visibleTextLength,
-      snapshotNodeCount: snapshotNodes,
-      ...(handoff ? { handoff } : {}),
-    });
-
-    const attemptError = navError ?? probeError;
-    attemptRecords.push({
-      attempt: attemptIdx + 1,
-      ...(activeExit ? { exitIndex: activeExit.index, exitLabel: activeExit.label } : {}),
-      classification,
-      ...(httpStatus !== undefined ? { httpStatus } : {}),
-      elapsedMs: attemptElapsedMs,
-      billedBytes: attemptBilledBytes,
-      ingressBytes: attemptIngressBytes,
-      egressBytes: attemptEgressBytes,
-      strippedRequests: attemptStrippedRequests,
-      ...(attemptError ? { error: attemptError } : {}),
-    });
-
-    const totalBilledBytes = attemptRecords.reduce((sum, a) => sum + a.billedBytes, 0);
-    const totalIngressBytes = attemptRecords.reduce((sum, a) => sum + a.ingressBytes, 0);
-    const totalEgressBytes = attemptRecords.reduce((sum, a) => sum + a.egressBytes, 0);
-    const totalStrippedRequests = attemptRecords.reduce((sum, a) => sum + a.strippedRequests, 0);
-    const totalElapsedMs = attemptRecords.reduce((sum, a) => sum + a.elapsedMs, 0);
-
-    const rateLimited = isRetryableRateLimit(httpStatus, handoff);
-    const tunnelError = isRetryableTunnelError(attemptError);
-    const tlsProbeMatchedExit = tlsReality.ok
-      ? (!activeExit && !tlsReality.exitLabel) ||
-        (activeExit !== null && activeExit.label === tlsReality.exitLabel)
-      : false;
-
-    const result: LiveWebVisitResult = {
-      siteId: site.id,
-      category: site.category,
-      url: site.url,
-      ...(finalUrl ? { finalUrl } : {}),
-      ...(title ? { title: title.slice(0, 120) } : {}),
-      assetStrip,
-      classification,
-      ...(httpStatus !== undefined ? { httpStatus } : {}),
-      visibleTextLength,
-      timeToUsableMs: totalElapsedMs,
-      billedBytes: totalBilledBytes,
-      totalBilledBytes,
-      totalElapsedMs,
-      ingressBytes: totalIngressBytes,
-      egressBytes: totalEgressBytes,
-      strippedRequests: totalStrippedRequests,
-      snapshotTokens,
-      snapshotNodes,
-      ...(activeExit ? { exitIndex: activeExit.index, exitLabel: activeExit.label } : {}),
-      ...(exitsTried.length > 0 ? { exitsTried: [...exitsTried] } : {}),
-      allAttempts: [...attemptRecords],
-      ...((exitsTried.length > 1 || attemptProxyFailovers > 0) && classification === "usable_content"
-        ? { failoverRecovered: true }
-        : {}),
-      ...(attemptProxyFailovers > 0 ? { proxyFailovers: attemptProxyFailovers } : {}),
-      ...(attemptFailoverTargetLabel ? { failoverTargetLabel: attemptFailoverTargetLabel } : {}),
-      ...(attemptFailoverReasons.length > 0 ? { failoverReasons: attemptFailoverReasons } : {}),
-      ...(handoff ? { handoff: summarizeHandoff(handoff) } : {}),
-      ...(tlsReality.ok ? { tlsProbeMatchedExit } : {}),
-      ...(tlsProbeMatchedExit && tlsReality.ja4 ? { ja4: tlsReality.ja4 } : {}),
-      ...(tlsProbeMatchedExit && tlsReality.httpProtocol ? { httpProtocol: tlsReality.httpProtocol } : {}),
-      ...(attemptError ? { error: attemptError } : {}),
-    };
-
-    const disposition: ExitAttemptDisposition = rateLimited
-      ? { kind: "rate_limit" }
-      : tunnelError
-        ? { kind: "tunnel_error" }
-        : classification === "http_403_block" || classification === "challenge_gated"
-          ? { kind: "domain_block", reason: handoff?.signal ?? classification }
-          : { kind: "success", domain: site.url };
-
-    return { result, disposition };
-  } finally {
-    if (session) {
-      const ret = await session.close("completed").catch(() => undefined);
-      if (ret?.reapedPid) seenPids.add(ret.reapedPid);
-    }
-  }
-}
-async function executeSiteVisitWithFailover(params: SiteOptions): Promise<LiveWebVisitResult> {
-  const { site, assetStrip, pool, preferredExit } = params;
-
-  return withExitFailover<LiveWebVisitResult, LiveWebAttemptRecord>(
-    pool,
-    { url: site.url, preferredExit },
-    (attempt) => visitSite(params, attempt),
-    (exitsTried, attemptRecords) => {
-      const totalBilledBytes = attemptRecords.reduce((sum, a) => sum + a.billedBytes, 0);
-      const totalElapsedMs = Math.max(
-        1,
-        attemptRecords.reduce((sum, a) => sum + a.elapsedMs, 0),
-      );
-      return {
-        siteId: site.id,
-        category: site.category,
-        url: site.url,
-        assetStrip,
-        classification: "error",
-        timeToUsableMs: totalElapsedMs,
-        billedBytes: totalBilledBytes,
-        totalBilledBytes,
-        totalElapsedMs,
-        ingressBytes: 0,
-        egressBytes: 0,
-        strippedRequests: 0,
-        snapshotTokens: 0,
-        snapshotNodes: 0,
-        ...(exitsTried.length > 0 ? { exitsTried: [...exitsTried] } : {}),
-        allAttempts: [...attemptRecords],
-        error: "no_available_proxy_exit",
-      };
-    },
-  );
-}
-
-export interface LiveFlowSpec {
-  readonly flowId: string;
-  readonly name: string;
-  readonly startUrl: string;
-  run: (session: BrowserSession, timeoutMs: number, steps: LiveFlowStepResult[]) => Promise<void>;
-}
-
-function findFirstMatchingNode(
-  snap: PageSnapshot,
-  predicate: (node: SnapshotNode) => boolean,
-): SnapshotNode | undefined {
-  for (const node of Object.values(snap.nodes)) {
-    if (predicate(node)) return node;
-  }
-  return undefined;
-}
-
-export const LIVE_INTERACTIVE_FLOWS: readonly LiveFlowSpec[] = [
-  {
-    flowId: "hacker-news-navigate",
-    name: "Hacker News: front page -> comments/next",
-    startUrl: "https://news.ycombinator.com/",
-    async run(session, timeoutMs, steps) {
-      const tSnap = performance.now();
-      const snap = await session.snapshot({ maxNodes: 300 });
-      const target =
-        findFirstMatchingNode(
-          snap,
-          (n) =>
-            n.role === "link" &&
-            typeof n.href === "string" &&
-            /^item\?id=\d+/.test(n.href) &&
-            /comment|discuss/i.test(n.name ?? ""),
-        ) ??
-        findFirstMatchingNode(
-          snap,
-          (n) => n.role === "link" && (n.name === "More" || (n.href ?? "").includes("?p=2")),
-        );
-      steps.push({
-        step: "snapshot_find_link",
-        ok: Boolean(target),
-        durationMs: Math.max(1, Math.round(performance.now() - tSnap)),
-        url: redactUrl(snap.url),
-        detail: target ? `${target.ref} "${target.name ?? ""}" (${target.href ?? ""})` : "no HN link found",
-      });
-      if (!target) {
-        throw new Error("Could not find Hacker News comments or More link in snapshot");
-      }
-
-      const tClick = performance.now();
-      const clickReceipt = await session.act(
-        {
-          op: "click",
-          target: target.ref,
-          snapshotId: snap.snapshotId,
-          timeoutMs: Math.min(timeoutMs, 10_000),
-        },
-        { settle: true },
-      );
-      steps.push({
-        step: "click_link",
-        ok: clickReceipt.ok,
-        durationMs: Math.max(1, Math.round(performance.now() - tClick)),
-        url: redactUrl(clickReceipt.url),
-        effect: clickReceipt.effect,
-        ...(clickReceipt.error ? { error: clickReceipt.error } : {}),
-      });
-      if (!clickReceipt.ok) {
-        throw new Error(clickReceipt.error ?? `Click failed (${clickReceipt.effect})`);
-      }
-
-      const tVerify = performance.now();
-      const probe = await readPageTextProbe(session);
-      const afterSnap = await session.snapshot({ maxNodes: 150 });
-      const navigated =
-        /item\?id=\d+|\?p=2/.test(probe.url || afterSnap.url) && probe.len >= 120 && afterSnap.nodeCount >= 8;
-      steps.push({
-        step: "verify_destination",
-        ok: navigated,
-        durationMs: Math.max(1, Math.round(performance.now() - tVerify)),
-        url: redactUrl(probe.url || afterSnap.url),
-        detail: `textLen=${probe.len} nodes=${afterSnap.nodeCount}`,
-        ...(!navigated ? { error: `Expected HN item or page 2, got ${redactUrl(probe.url)}` } : {}),
-      });
-      if (!navigated) {
-        throw new Error(`HN navigation verification failed (url=${redactUrl(probe.url)}, len=${probe.len})`);
-      }
-    },
-  },
-  {
-    flowId: "mdn-api-nav",
-    name: "MDN Web Docs: /Web/API -> API reference page",
-    startUrl: "https://developer.mozilla.org/en-US/docs/Web/API",
-    async run(session, timeoutMs, steps) {
-      const tSnap = performance.now();
-      const snap = await session.snapshot({ maxNodes: 350 });
-      const apiLink = findFirstMatchingNode(
-        snap,
-        (n) =>
-          n.role === "link" &&
-          typeof n.href === "string" &&
-          /^\/en-US\/docs\/Web\/API\/[A-Za-z0-9_]+$/.test(n.href) &&
-          (n.rect?.width ?? 0) > 0 &&
-          (n.rect?.height ?? 0) > 0,
-      );
-      steps.push({
-        step: "snapshot_find_api_link",
-        ok: Boolean(apiLink),
-        durationMs: Math.max(1, Math.round(performance.now() - tSnap)),
-        url: redactUrl(snap.url),
-        detail: apiLink
-          ? `${apiLink.ref} "${apiLink.name ?? ""}" (${apiLink.href ?? ""})`
-          : "no API link found",
-      });
-      if (!apiLink) {
-        throw new Error("Could not find a visible MDN Web API link in snapshot");
-      }
-
-      const tClick = performance.now();
-      const clickReceipt = await session.act(
-        {
-          op: "click",
-          target: apiLink.ref,
-          snapshotId: snap.snapshotId,
-          timeoutMs: Math.min(timeoutMs, 10_000),
-        },
-        { settle: true },
-      );
-      steps.push({
-        step: "click_api_link",
-        ok: clickReceipt.ok,
-        durationMs: Math.max(1, Math.round(performance.now() - tClick)),
-        url: redactUrl(clickReceipt.url),
-        effect: clickReceipt.effect,
-        ...(clickReceipt.error ? { error: clickReceipt.error } : {}),
-      });
-      if (!clickReceipt.ok) {
-        throw new Error(clickReceipt.error ?? `MDN click failed (${clickReceipt.effect})`);
-      }
-
-      const tVerify = performance.now();
-      const probe = await readPageTextProbe(session);
-      const navigated =
-        /\/docs\/Web\/API\/.+/.test(probe.url) &&
-        probe.url !== "https://developer.mozilla.org/en-US/docs/Web/API" &&
-        probe.len >= 200;
-      steps.push({
-        step: "verify_api_page",
-        ok: navigated,
-        durationMs: Math.max(1, Math.round(performance.now() - tVerify)),
-        url: redactUrl(probe.url),
-        detail: `title="${probe.title.slice(0, 60)}" textLen=${probe.len}`,
-        ...(!navigated ? { error: `Expected MDN API page, got ${redactUrl(probe.url)}` } : {}),
-      });
-      if (!navigated) {
-        throw new Error(
-          `MDN destination verification failed (url=${redactUrl(probe.url)}, len=${probe.len})`,
-        );
-      }
-    },
-  },
-  {
-    flowId: "pypi-release-history",
-    name: "PyPI: requests -> release history",
-    startUrl: "https://pypi.org/project/requests/",
-    async run(session, timeoutMs, steps) {
-      const tSnap = performance.now();
-      const snap = await session.snapshot({ maxNodes: 250 });
-      const historyLink =
-        findFirstMatchingNode(
-          snap,
-          (n) =>
-            (n.role === "link" || n.role === "tab") &&
-            (/release history/i.test(n.name ?? "") || (n.href ?? "").includes("#history")) &&
-            (n.rect?.width ?? 0) > 0 &&
-            (n.rect?.height ?? 0) > 0,
-        ) ??
-        findFirstMatchingNode(
-          snap,
-          (n) =>
-            (n.role === "link" || n.role === "tab") &&
-            (/download files|release files/i.test(n.name ?? "") || (n.href ?? "").includes("#files")) &&
-            (n.rect?.width ?? 0) > 0,
-        );
-      steps.push({
-        step: "snapshot_find_history_link",
-        ok: Boolean(historyLink),
-        durationMs: Math.max(1, Math.round(performance.now() - tSnap)),
-        url: redactUrl(snap.url),
-        detail: historyLink
-          ? `${historyLink.ref} "${historyLink.name ?? ""}" (${historyLink.href ?? ""})`
-          : "no Release history link found",
-      });
-      if (!historyLink) {
-        throw new Error("Could not find PyPI Release history link in snapshot");
-      }
-
-      const tClick = performance.now();
-      const clickReceipt = await session.act(
-        {
-          op: "click",
-          target: historyLink.ref,
-          snapshotId: snap.snapshotId,
-          timeoutMs: Math.min(timeoutMs, 10_000),
-        },
-        { settle: true },
-      );
-      steps.push({
-        step: "click_release_history",
-        ok: clickReceipt.ok,
-        durationMs: Math.max(1, Math.round(performance.now() - tClick)),
-        url: redactUrl(clickReceipt.url),
-        effect: clickReceipt.effect,
-        ...(clickReceipt.error ? { error: clickReceipt.error } : {}),
-      });
-      if (!clickReceipt.ok) {
-        throw new Error(clickReceipt.error ?? `PyPI click failed (${clickReceipt.effect})`);
-      }
-
-      const tVerify = performance.now();
-      const probe = await readPageTextProbe(session);
-      const hasHistory =
-        (probe.url.includes("#history") ||
-          probe.url.includes("#files") ||
-          /release history/i.test(probe.sample)) &&
-        probe.len >= 200;
-      steps.push({
-        step: "verify_release_history",
-        ok: hasHistory,
-        durationMs: Math.max(1, Math.round(performance.now() - tVerify)),
-        url: redactUrl(probe.url),
-        detail: `textLen=${probe.len}`,
-        ...(!hasHistory ? { error: "Release history section not verified" } : {}),
-      });
-      if (!hasHistory) {
-        throw new Error(`PyPI release history verification failed (url=${redactUrl(probe.url)})`);
-      }
-    },
-  },
-  {
-    flowId: "wikipedia-search",
-    name: "Wikipedia: Main Page -> Vector 2022 search -> article",
-    startUrl: "https://en.wikipedia.org/wiki/Main_Page",
-    async run(session, timeoutMs, steps) {
-      const tSnap = performance.now();
-      const snap = await session.snapshot({ maxNodes: 250 });
-      const searchBox =
-        findFirstMatchingNode(
-          snap,
-          (n) =>
-            n.tag === "input" &&
-            (n.role === "searchbox" || n.role === "combobox" || n.role === "textbox") &&
-            /search/i.test(`${n.name ?? ""} ${n.placeholder ?? ""}`) &&
-            (n.rect?.width ?? 0) > 0 &&
-            (n.rect?.height ?? 0) > 0,
-        ) ??
-        findFirstMatchingNode(
-          snap,
-          (n) => n.tag === "input" && (n.role === "searchbox" || n.role === "combobox"),
-        );
-      steps.push({
-        step: "snapshot_find_search",
-        ok: Boolean(searchBox),
-        durationMs: Math.max(1, Math.round(performance.now() - tSnap)),
-        url: redactUrl(snap.url),
-        detail: searchBox
-          ? `${searchBox.ref} role=${searchBox.role} "${searchBox.name ?? searchBox.placeholder ?? ""}"`
-          : "no Wikipedia search input found",
-      });
-      if (!searchBox) {
-        throw new Error("Could not find Wikipedia search input in snapshot");
-      }
-
-      const tSubmit = performance.now();
-      const batch = await session.run(
-        [
-          { op: "fill", target: searchBox.ref, value: "HTTP/2", timeoutMs: Math.min(timeoutMs, 10_000) },
-          { op: "press", key: "Enter", target: searchBox.ref, timeoutMs: Math.min(timeoutMs, 10_000) },
-        ],
-        { snapshotId: snap.snapshotId, settle: true, settleMaxMs: 4_000 },
-      );
-      steps.push({
-        step: "fill_and_submit_search",
-        ok: batch.ok,
-        durationMs: Math.max(1, Math.round(performance.now() - tSubmit)),
-        url: redactUrl(batch.url),
-        effect: batch.effect,
-        detail: batch.steps.map((s) => `${s.op}:${s.effect ?? (s.ok ? "ok" : "fail")}`).join(", "),
-        ...(!batch.ok ? { error: batch.steps.find((s) => !s.ok)?.error ?? "search batch failed" } : {}),
-      });
-      if (!batch.ok) {
-        throw new Error(batch.steps.find((s) => !s.ok)?.error ?? "Wikipedia fill+Enter batch failed");
-      }
-
-      const tVerify = performance.now();
-      const probe = await readPageTextProbe(session);
-      const articleEval = await session
-        .act({
-          op: "eval",
-          fn: `(() => {
-            const heading = (document.querySelector("#firstHeading")?.textContent || "").trim();
-            const contentRoot = document.querySelector("#mw-content-text .mw-parser-output") || document.querySelector("#mw-content-text");
-            const articleTextLen = ((contentRoot?.innerText || "").replace(/\\s+/g, " ").trim()).length;
-            const isSearchResults = Boolean(document.querySelector(".searchresults, .mw-search-results")) || /Special:Search/i.test(location.href);
-            return { heading, articleTextLen, isSearchResults };
-          })()`,
-        })
-        .catch(() => ({ value: undefined }));
-      const articleInfo = articleEval.value as
-        | { heading?: string; articleTextLen?: number; isSearchResults?: boolean }
-        | undefined;
-      const heading = articleInfo?.heading ?? "";
-      const articleTextLen = articleInfo?.articleTextLen ?? 0;
-      const isSearchResults = Boolean(articleInfo?.isSearchResults);
-      const loadedArticle =
-        Boolean(probe.url) &&
-        !probe.url.endsWith("/wiki/Main_Page") &&
-        !isSearchResults &&
-        /http\/2/i.test(heading) &&
-        articleTextLen >= 300;
-      steps.push({
-        step: "verify_article_loaded",
-        ok: loadedArticle,
-        durationMs: Math.max(1, Math.round(performance.now() - tVerify)),
-        url: redactUrl(probe.url),
-        detail: `heading="${heading.slice(0, 60)}" articleLen=${articleTextLen} isSearch=${isSearchResults}`,
-        ...(!loadedArticle
-          ? {
-              error: `Did not load HTTP/2 article (url=${redactUrl(probe.url)}, heading="${heading}", articleLen=${articleTextLen}, isSearch=${isSearchResults})`,
-            }
-          : {}),
-      });
-      if (!loadedArticle) {
-        throw new Error(
-          `Wikipedia search did not load HTTP/2 article (url=${redactUrl(probe.url)}, heading="${heading}", isSearch=${isSearchResults})`,
-        );
-      }
-    },
-  },
-  {
-    flowId: "github-issues",
-    name: "GitHub: firecracker -> /issues -> open issue",
-    startUrl: "https://github.com/firecracker-microvm/firecracker",
-    async run(session, timeoutMs, steps) {
-      const tSnap1 = performance.now();
-      const repoSnap = await session.snapshot({ maxNodes: 300 });
-      const issuesTab = findFirstMatchingNode(
-        repoSnap,
-        (n) =>
-          n.role === "link" &&
-          typeof n.href === "string" &&
-          /\/firecracker-microvm\/firecracker\/issues\/?$/.test(n.href) &&
-          (n.rect?.width ?? 0) > 0 &&
-          (n.rect?.height ?? 0) > 0,
-      );
-      steps.push({
-        step: "snapshot_find_issues_tab",
-        ok: Boolean(issuesTab),
-        durationMs: Math.max(1, Math.round(performance.now() - tSnap1)),
-        url: redactUrl(repoSnap.url),
-        detail: issuesTab
-          ? `${issuesTab.ref} "${issuesTab.name ?? ""}" (${issuesTab.href ?? ""})`
-          : "no Issues tab found",
-      });
-      if (!issuesTab) {
-        throw new Error("Could not find GitHub Issues link in snapshot");
-      }
-
-      const tClickIssues = performance.now();
-      const issuesClick = await session.act(
-        {
-          op: "click",
-          target: issuesTab.ref,
-          snapshotId: repoSnap.snapshotId,
-          timeoutMs: Math.min(timeoutMs, 10_000),
-        },
-        { settle: true, settleMaxMs: 4_000 },
-      );
-      steps.push({
-        step: "click_issues_tab",
-        ok: issuesClick.ok,
-        durationMs: Math.max(1, Math.round(performance.now() - tClickIssues)),
-        url: redactUrl(issuesClick.url),
-        effect: issuesClick.effect,
-        ...(issuesClick.error ? { error: issuesClick.error } : {}),
-      });
-      if (!issuesClick.ok) {
-        throw new Error(issuesClick.error ?? `GitHub Issues click failed (${issuesClick.effect})`);
-      }
-
-      // Wait briefly for GitHub's SPA issues list to render links if needed
-      await session
-        .act({
-          op: "waitFor",
-          selector: 'a[href*="/firecracker-microvm/firecracker/issues/"]',
-          timeoutMs: Math.min(timeoutMs, 6_000),
-        })
-        .catch(() => undefined);
-
-      const tSnap2 = performance.now();
-      const issuesSnap = await session.snapshot({ maxNodes: 350 });
-      const issueLink = findFirstMatchingNode(
-        issuesSnap,
-        (n) =>
-          n.role === "link" &&
-          typeof n.href === "string" &&
-          /\/firecracker-microvm\/firecracker\/issues\/\d+$/.test(n.href) &&
-          (n.rect?.width ?? 0) > 0 &&
-          (n.rect?.height ?? 0) > 0,
-      );
-      steps.push({
-        step: "snapshot_find_issue_item",
-        ok: Boolean(issueLink),
-        durationMs: Math.max(1, Math.round(performance.now() - tSnap2)),
-        url: redactUrl(issuesSnap.url),
-        detail: issueLink
-          ? `${issueLink.ref} "${(issueLink.name ?? "").slice(0, 60)}" (${issueLink.href ?? ""})`
-          : "no issue item link found",
-      });
-      if (!issueLink) {
-        throw new Error("Could not find an individual GitHub issue link in /issues snapshot");
-      }
-
-      const tClickIssue = performance.now();
-      const issueClick = await session.act(
-        {
-          op: "click",
-          target: issueLink.ref,
-          snapshotId: issuesSnap.snapshotId,
-          timeoutMs: Math.min(timeoutMs, 10_000),
-        },
-        { settle: true, settleMaxMs: 4_000 },
-      );
-      steps.push({
-        step: "click_issue_item",
-        ok: issueClick.ok,
-        durationMs: Math.max(1, Math.round(performance.now() - tClickIssue)),
-        url: redactUrl(issueClick.url),
-        effect: issueClick.effect,
-        ...(issueClick.error ? { error: issueClick.error } : {}),
-      });
-      if (!issueClick.ok) {
-        throw new Error(issueClick.error ?? `GitHub issue click failed (${issueClick.effect})`);
-      }
-
-      const tVerify = performance.now();
-      const probe = await readPageTextProbe(session);
-      const onIssueDetail =
-        /\/firecracker-microvm\/firecracker\/issues\/\d+/.test(probe.url) && probe.len >= 200;
-      steps.push({
-        step: "verify_issue_detail",
-        ok: onIssueDetail,
-        durationMs: Math.max(1, Math.round(performance.now() - tVerify)),
-        url: redactUrl(probe.url),
-        detail: `title="${probe.title.slice(0, 60)}" textLen=${probe.len}`,
-        ...(!onIssueDetail ? { error: `Expected issue detail page, got ${redactUrl(probe.url)}` } : {}),
-      });
-      if (!onIssueDetail) {
-        throw new Error(`GitHub issue detail verification failed (url=${redactUrl(probe.url)})`);
-      }
-    },
-  },
-];
-
-async function executeInteractiveFlowWithFailover(params: FlowOptions): Promise<LiveFlowResult> {
+async function executeInteractiveFlowWithFailover(
+  params: LiveVisit.FlowOptions,
+): Promise<Diagnostics.LiveFlowResult> {
   const { flow, pool, timeoutMs, seenPids } = params;
-  return withExitFailover<LiveFlowResult, LiveFlowAttemptRecord>(
+  return LiveVisit.withExitFailover<Diagnostics.LiveFlowResult, Diagnostics.LiveFlowAttemptRecord>(
     pool,
     { url: flow.startUrl },
     async ({ attemptIdx, activeExit, exitsTried, attemptRecords }) => {
       const started = performance.now();
-      const steps: LiveFlowStepResult[] = [];
-      const { session, navError: openError } = await openVisit(
+      const steps: Diagnostics.LiveFlowStepResult[] = [];
+      const { session, navError: openError } = await LiveVisit.openVisit(
         params,
         activeExit,
         `live-flow-${flow.flowId}-${attemptIdx}`,
@@ -1364,7 +52,7 @@ async function executeInteractiveFlowWithFailover(params: FlowOptions): Promise<
         let handoff: HandoffDetection | undefined;
         const tGoto = performance.now();
         let { httpStatus, finalUrl, navError } = session
-          ? await navigateVisit(session, flow.startUrl, timeoutMs)
+          ? await LiveVisit.navigateVisit(session, flow.startUrl, timeoutMs)
           : { navError: openError, httpStatus: undefined, finalUrl: undefined };
 
         steps.push({
@@ -1380,12 +68,12 @@ async function executeInteractiveFlowWithFailover(params: FlowOptions): Promise<
           handoff = await session.detectHandoff().catch(() => undefined);
         }
 
-        const rateLimited = isRetryableRateLimit(httpStatus, handoff);
-        const tunnelError = isRetryableTunnelError(navError);
+        const rateLimited = Diagnostics.isRetryableRateLimit(httpStatus, handoff);
+        const tunnelError = Diagnostics.isRetryableTunnelError(navError);
         const challengeGated = Boolean(handoff?.needed && handoff.reason === "interactive_challenge");
 
         let flowError: string | undefined = navError;
-        let classification: LiveFlowClassification = "failed";
+        let classification: Diagnostics.LiveFlowClassification = "failed";
 
         if (challengeGated) {
           classification = "challenge_gated";
@@ -1402,7 +90,7 @@ async function executeInteractiveFlowWithFailover(params: FlowOptions): Promise<
             classification = "passed";
             flowError = undefined;
           } catch (err) {
-            flowError = sanitizeLiveError(err);
+            flowError = Diagnostics.sanitizeLiveError(err);
             const postHandoff = await session.detectHandoff().catch(() => undefined);
             if (postHandoff) handoff = postHandoff;
             if (postHandoff?.needed && postHandoff.reason === "interactive_challenge") {
@@ -1416,7 +104,7 @@ async function executeInteractiveFlowWithFailover(params: FlowOptions): Promise<
         }
 
         if (session) {
-          const probe = await readPageTextProbe(session);
+          const probe = await Diagnostics.readPageTextProbe(session);
           if (probe.ok && probe.url) finalUrl = redactUrl(probe.url);
         }
         const metering = session?.egressMeteringStats();
@@ -1435,7 +123,7 @@ async function executeInteractiveFlowWithFailover(params: FlowOptions): Promise<
         const totalBilledBytes = attemptRecords.reduce((sum, a) => sum + a.billedBytes, 0);
         const totalDurationMs = attemptRecords.reduce((sum, a) => sum + a.durationMs, 0);
 
-        const result: LiveFlowResult = {
+        const result: Diagnostics.LiveFlowResult = {
           flowId: flow.flowId,
           name: flow.name,
           startUrl: flow.startUrl,
@@ -1450,15 +138,15 @@ async function executeInteractiveFlowWithFailover(params: FlowOptions): Promise<
           ...(exitsTried.length > 0 ? { exitsTried: [...exitsTried] } : {}),
           allAttempts: [...attemptRecords],
           ...(exitsTried.length > 1 && classification === "passed" ? { failoverRecovered: true } : {}),
-          ...(handoff ? { handoff: summarizeHandoff(handoff) } : {}),
+          ...(handoff ? { handoff: Diagnostics.summarizeHandoff(handoff) } : {}),
           steps,
           ...(flowError ? { error: flowError } : {}),
         };
 
-        const disposition: ExitAttemptDisposition =
+        const disposition: LiveVisit.ExitAttemptDisposition =
           classification === "http_429_rate_limit"
             ? { kind: "rate_limit" }
-            : tunnelError || isRetryableTunnelError(flowError)
+            : tunnelError || Diagnostics.isRetryableTunnelError(flowError)
               ? { kind: "tunnel_error" }
               : { kind: "success" };
 
@@ -1491,7 +179,7 @@ async function executeInteractiveFlowWithFailover(params: FlowOptions): Promise<
 export interface RunLiveWebDiagnosticOptions {
   cohort?: EgressTier;
   sites?: readonly LiveWebSiteSpec[];
-  flows?: readonly LiveFlowSpec[];
+  flows?: readonly Diagnostics.LiveFlowSpec[];
   maxSites?: number;
   compareAssetStrip?: boolean;
   includeFlows?: boolean;
@@ -1505,9 +193,9 @@ export interface RunLiveWebDiagnosticOptions {
 
 export async function runLiveWebDiagnostic(
   options: RunLiveWebDiagnosticOptions = {},
-): Promise<LiveWebDiagnosticReport> {
+): Promise<Diagnostics.LiveWebDiagnosticReport> {
   const cohort: EgressTier = options.cohort ?? "direct";
-  const resolvedPool = resolveLiveProxyPoolFromEnv(cohort, options.env ?? process.env);
+  const resolvedPool = Diagnostics.resolveLiveProxyPoolFromEnv(cohort, options.env ?? process.env);
   const timeoutMs = Math.max(3_000, options.timeoutMs ?? 15_000);
   const compareAssetStrip = options.compareAssetStrip ?? true;
   const includeFlows = Boolean(options.includeFlows);
@@ -1534,13 +222,19 @@ export async function runLiveWebDiagnostic(
   });
 
   const seenPids = new Set<number>();
-  const attempts: LiveWebVisitResult[] = [];
-  let tlsReality: TlsRealityProbe = { ok: false };
-  let flowsSummary: LiveFlowsSummary | undefined;
+  const attempts: LiveSavings.LiveWebVisitResult[] = [];
+  let tlsReality: Diagnostics.TlsRealityProbe = { ok: false };
+  let flowsSummary: Diagnostics.LiveFlowsSummary | undefined;
 
   try {
     if (!options.skipTlsProbe) {
-      tlsReality = await runTlsRealityProbes(browser, renderProfile, timeoutMs, seenPids, defaultExit);
+      tlsReality = await Diagnostics.runTlsRealityProbes(
+        browser,
+        renderProfile,
+        timeoutMs,
+        seenPids,
+        defaultExit,
+      );
     }
 
     const modes = compareAssetStrip ? [false, true] : [false];
@@ -1549,7 +243,7 @@ export async function runLiveWebDiagnostic(
       // while load distributes evenly across all configured static ISP exits.
       let siteExit = resolvedPool.pool ? resolvedPool.pool.select({ domain: site.url }) : null;
       for (const assetStrip of modes) {
-        const result = await executeSiteVisitWithFailover({
+        const result = await LiveVisit.executeSiteVisitWithFailover({
           browser,
           site,
           assetStrip,
@@ -1573,7 +267,7 @@ export async function runLiveWebDiagnostic(
     }
 
     if (includeFlows) {
-      const flowResults: LiveFlowResult[] = [];
+      const flowResults: Diagnostics.LiveFlowResult[] = [];
       for (const flow of selectedFlows) {
         const result = await executeInteractiveFlowWithFailover({
           browser,
@@ -1603,14 +297,14 @@ export async function runLiveWebDiagnostic(
   await new Promise((resolve) => setTimeout(resolve, 100));
   const leakedPids = [...seenPids, ...browser.liveTrackedPids].filter((pid) => isProcessAlive(pid));
 
-  const unstrippedCounts = emptyClassificationCounts();
-  const strippedCounts = emptyClassificationCounts();
+  const unstrippedCounts = Diagnostics.emptyClassificationCounts();
+  const strippedCounts = Diagnostics.emptyClassificationCounts();
   for (const row of attempts) {
     if (row.assetStrip) strippedCounts[row.classification] += 1;
     else unstrippedCounts[row.classification] += 1;
   }
 
-  const report: LiveWebDiagnosticReport = {
+  const report: Diagnostics.LiveWebDiagnosticReport = {
     generatedAt: new Date().toISOString(),
     fixtureScope: "public-live-web",
     cohort: resolvedPool.cohort,
@@ -1629,7 +323,7 @@ export async function runLiveWebDiagnostic(
       unstripped: unstrippedCounts,
       stripped: strippedCounts,
     },
-    assetStripSavings: summarizeLiveWebSavings(attempts),
+    assetStripSavings: LiveSavings.summarizeLiveWebSavings(attempts),
     attempts,
     ...(flowsSummary ? { flows: flowsSummary } : {}),
     leakedPids,
@@ -1643,7 +337,7 @@ export async function runLiveWebDiagnostic(
   return report;
 }
 
-export function formatLiveWebMarkdown(report: LiveWebDiagnosticReport): string {
+export function formatLiveWebMarkdown(report: Diagnostics.LiveWebDiagnosticReport): string {
   const sav = report.assetStripSavings;
   const lines: string[] = [
     `# Belljar Live-Web Diagnostic (${report.generatedAt})`,
@@ -1656,7 +350,7 @@ export function formatLiveWebMarkdown(report: LiveWebDiagnosticReport): string {
     `Cohort: ${report.cohort} (${report.egressLabel}) | Engine: Chrome ${report.engineVersion} | OS: ${report.hostPlatform} ${report.hostOsRelease} (${report.hostArch}) | Leaked PIDs: ${report.leakedPids.length}`,
     `TLS/Transport Probe: ok=${report.tlsReality.ok} | ja4=${report.tlsReality.ja4 ?? "n/a"} | http=${report.tlsReality.httpProtocol ?? "n/a"} | tls=${report.tlsReality.tlsVersion ?? report.tlsReality.cloudflareTrace?.tls ?? "n/a"} | colo=${report.tlsReality.cloudflareTrace?.colo ?? "n/a"}`,
     "",
-    ...formatSavings(sav),
+    ...LiveSavings.formatSavings(sav),
     "",
   ];
 

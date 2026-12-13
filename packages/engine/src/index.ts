@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+
+export type { LocalLeaseProviderOptions } from "./browser-slots.ts";
 export {
   CdpConnectionClosedError,
   CdpProtocolError,
@@ -6,27 +8,24 @@ export {
   createPipeTransport,
   QuietCdpClient,
 } from "./cdp.ts";
+export { assertSafeChromeExtraArgs, ChromeArgRejectedError, isProcessAlive } from "./chrome.ts";
 export {
-  assertSafeChromeExtraArgs,
   buildChromeScreenInfoArg,
   buildCleanChromeUserAgent,
   buildPersonaUserAgent,
-  ChromeArgRejectedError,
   type ChromeBinaryInfo,
   type ChromeScreenInfoOptions,
   inspectChromeBinary,
-  isProcessAlive,
-} from "./chrome.ts";
+} from "./chrome-binary.ts";
 export { QuietBrowserControl } from "./control.ts";
+export { type ParsedUpstreamProxyEntry, parseUpstreamProxyPool } from "./egress/proxy-config.ts";
 export {
   generateTotp,
   HostEgressBroker,
   isLoopbackIp,
   isPrivateOrReservedIp,
   type OutboundRequest,
-  type ParsedUpstreamProxyEntry,
   parseTargetUrl,
-  parseUpstreamProxyPool,
   redactUrl,
   SecretVault,
   type SelectedProxyExit,
@@ -44,8 +43,6 @@ export {
 } from "./identity.ts";
 export { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "./keyboard.ts";
 export {
-  GEO_PROFILES,
-  type GeoProfileSpec,
   inferGeoFromUpstreamProxy,
   normalizeGeoCode,
   type ProxyGeoHint,
@@ -53,7 +50,8 @@ export {
   resolveMergedPersona,
   resolvePersona,
 } from "./persona.ts";
-export { LocalLeaseProvider, type LocalLeaseProviderOptions } from "./pool.ts";
+export { GEO_PROFILES, type GeoProfileSpec } from "./persona-catalog.ts";
+export { LocalLeaseProvider } from "./pool.ts";
 export {
   clearProxyGeoProbeCache,
   type ProbeUpstreamProxyGeoOptions,

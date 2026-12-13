@@ -87,6 +87,14 @@ function ensurePrivateDir(dir: string): void {
   }
 }
 
+function removeIfPresent(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // Cleanup is best effort, including on platforms that lock open files.
+  }
+}
+
 function writeAtomicPrivateFile(filePath: string, content: string): void {
   ensurePrivateDir(dirname(filePath));
   const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
@@ -143,11 +151,7 @@ export async function withFileLock<T>(lockPath: string, timeoutMs: number, fn: (
     } catch {
       // ignore
     }
-    try {
-      rmSync(lockPath, { force: true });
-    } catch {
-      // ignore
-    }
+    removeIfPresent(lockPath);
   }
 }
 
@@ -223,11 +227,7 @@ export function writePendingCreateCursor(
   if (existsSync(bearerPath)) {
     const live = readSessionCursor(runtimeDir, sessionName);
     if (!live || live.cursor.deadlineMs <= Date.now()) {
-      try {
-        rmSync(bearerPath, { force: true });
-      } catch {
-        // ignore
-      }
+      removeIfPresent(bearerPath);
     }
   }
   writeAtomicPrivateFile(cursorPath, `${JSON.stringify({ pendingCreate }, null, 2)}\n`);
@@ -251,17 +251,9 @@ export function clearPendingCreateCursor(runtimeDir: string, sessionName: string
       // corrupt cursor file, safe to remove
     }
   }
-  try {
-    rmSync(cursorPath, { force: true });
-  } catch {
-    // ignore
-  }
+  removeIfPresent(cursorPath);
   if (existsSync(bearerPath)) {
-    try {
-      rmSync(bearerPath, { force: true });
-    } catch {
-      // ignore
-    }
+    removeIfPresent(bearerPath);
   }
 }
 
@@ -280,16 +272,8 @@ export function writeSessionCursor(
 
 export function clearSessionCursor(runtimeDir: string, sessionName: string): void {
   const { cursorPath, bearerPath } = sessionCursorPaths(runtimeDir, sessionName);
-  try {
-    rmSync(cursorPath, { force: true });
-  } catch {
-    // ignore
-  }
-  try {
-    rmSync(bearerPath, { force: true });
-  } catch {
-    // ignore
-  }
+  removeIfPresent(cursorPath);
+  removeIfPresent(bearerPath);
 }
 
 /** Every saved session under the runtime dir, live or not; never reads bearer contents. */
@@ -440,11 +424,7 @@ export async function resolveOrStartBrowseEndpoint(options: {
     // Generate private bootstrap credential (stored 0600 on disk, never passed on argv!)
     const apiKey = `belljar_local_${randomBytes(24).toString("base64url")}`;
     writeAtomicPrivateFile(keyPath, `${apiKey}\n`);
-    try {
-      rmSync(locatorPath, { force: true });
-    } catch {
-      // ignore
-    }
+    removeIfPresent(locatorPath);
 
     const cliEntry = resolve(import.meta.dir, "./cli.ts");
     const child = spawn(

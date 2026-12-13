@@ -1,27 +1,26 @@
-#!/usr/bin/env bun
 // SPDX-License-Identifier: Apache-2.0
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { release as osRelease } from "node:os";
 import { dirname, resolve } from "node:path";
-import { inspectChromeBinary, isProcessAlive } from "@belljar/engine";
 import type { runLiveWebDiagnostic } from "@belljar/evals";
 import type { GoldenMode } from "@belljar/oracle";
-import { createBrowser, EgressRefusedError } from "@belljar/sdk";
-import { parseAllowList } from "./allow.ts";
 import {
   type CliCommandSpec,
-  emitError,
+  flag,
   formatCommandUsage,
-  getStringList,
   getTrimmedString,
+  option,
   type ParsedCliArgs,
   parseCommandArgs,
-  parsePositiveIntOption,
 } from "./args.ts";
-import { runBrowseCommand, runLocalDaemonCommand } from "./browse.ts";
+import { runBrowseCommand } from "./browse.ts";
+import { runLocalDaemonCommand } from "./browse-daemon.ts";
+import { runDoctor } from "./doctor.ts";
 import { runMcpCommand } from "./mcp.ts";
-import { parseSessionStealthFlags, STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
+import { parseIntFlag, runOpenCommand } from "./open-command.ts";
+import { STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
 import { writeTimelineHtml } from "./view.ts";
+
+export { chromeFlavorWarning } from "./doctor.ts";
 
 /** The agent skill shipped at the repo root; `mkdir -p .agents/skills/belljar && belljar skill > .agents/skills/belljar/SKILL.md` installs it. */
 export const SKILL_PATH = resolve(import.meta.dir, "../../../skills/belljar/SKILL.md");
@@ -63,247 +62,10 @@ export function readSkill(path = SKILL_PATH): { ok: true; text: string } | { ok:
   return { ok: true, text: readFileSync(path, "utf8") };
 }
 
-function extractUpstreamProxyError(tree: string): string | null {
-  const match = tree.match(/upstream_error:\s*[^\n]+/i);
-  return match ? match[0].trim() : null;
-}
-
 function writeJsonOut(outPath: string | undefined, payload: unknown): void {
   if (!outPath) return;
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`);
-}
-
-/** The oracle fidelity suite is verified against Google Chrome; Chromium builds drift in subtle ways. */
-export function chromeFlavorWarning(executablePath: string): string | null {
-  return /chromium/i.test(executablePath) && !/google[ -]?chrome/i.test(executablePath)
-    ? `${executablePath} looks like Chromium, not Google Chrome. Belljar's oracle fidelity results are verified against Google Chrome Stable; install it or set BELLJAR_CHROME_PATH.`
-    : null;
-}
-
-async function runDoctor(jsonOnly: boolean): Promise<number> {
-  const checks: Array<{ name: string; ok: boolean; detail: string; hint?: string }> = [];
-  const warnings: string[] = [];
-  let chromeInfo: ReturnType<typeof inspectChromeBinary> | null = null;
-
-  try {
-    chromeInfo = inspectChromeBinary();
-    const flavor = chromeFlavorWarning(chromeInfo.executablePath);
-    if (flavor) warnings.push(flavor);
-    const isFullSha256 = /^sha256:[0-9a-f]{64}$/.test(chromeInfo.digest);
-    checks.push({
-      name: "chrome_binary",
-      ok: isFullSha256 && chromeInfo.major > 0,
-      detail: `${chromeInfo.executablePath} (${chromeInfo.productName ?? "Chrome"} ${chromeInfo.version}, ${chromeInfo.digest})`,
-      ...(!isFullSha256 ? { hint: "Binary digest did not match sha256:<64 hex>" } : {}),
-    });
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    checks.push({
-      name: "chrome_binary",
-      ok: false,
-      detail: msg,
-      hint: "Install Google Chrome Stable or set BELLJAR_CHROME_PATH=/path/to/google-chrome",
-    });
-  }
-
-  let coldLaunchMs = 0;
-  let leakedPids: number[] = [];
-
-  if (chromeInfo) {
-    const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
-    const t0 = performance.now();
-    try {
-      const session = await browser.open({ ttlMs: 15_000 });
-      coldLaunchMs = Math.max(1, Math.round(performance.now() - t0));
-      checks.push({
-        name: "cold_launch",
-        ok: true,
-        detail: `Ready in ${coldLaunchMs}ms (boot=${session.readiness.bootMode}, digest=${session.readiness.engineDigest})`,
-      });
-
-      let egressBlockedCorrectly = false;
-      let egressDetail = "";
-      try {
-        await session.goto("https://example.com", { timeoutMs: 5_000 });
-        egressDetail = "Deny-all egress unexpectedly allowed navigation to https://example.com";
-      } catch (err) {
-        if (err instanceof EgressRefusedError && err.reason === "origin_not_allowed") {
-          egressBlockedCorrectly = true;
-          egressDetail = `Refused unallowed origin as expected (${err.reason})`;
-        } else {
-          egressDetail = `Unexpected error: ${err instanceof Error ? err.message : String(err)}`;
-        }
-      }
-      checks.push({
-        name: "deny_all_egress",
-        ok: egressBlockedCorrectly,
-        detail: egressDetail,
-        ...(!egressBlockedCorrectly
-          ? { hint: "Verify HostEgressBroker refuses navigation when no allow list is passed" }
-          : {}),
-      });
-
-      const retired = await session.close("completed");
-      await browser.close();
-      await new Promise((r) => setTimeout(r, 80));
-      const candidatePids = [...(retired.reapedPid ? [retired.reapedPid] : []), ...browser.liveTrackedPids];
-      leakedPids = [...new Set(candidatePids)].filter((pid) => isProcessAlive(pid));
-      checks.push({
-        name: "process_reap",
-        ok: leakedPids.length === 0,
-        detail:
-          leakedPids.length === 0
-            ? "0 leaked Chrome processes"
-            : `Leaked Chrome PIDs: ${leakedPids.join(", ")}`,
-        ...(leakedPids.length > 0 ? { hint: "Check OS signal / process group cleanup permissions" } : {}),
-      });
-    } catch (error) {
-      await browser.close().catch(() => {});
-      const msg = error instanceof Error ? error.message : String(error);
-      checks.push({
-        name: "cold_launch",
-        ok: false,
-        detail: msg,
-        hint: "Ensure Google Chrome can launch with --headless=new and stdio pipe fd 3/4 on this host",
-      });
-    }
-  }
-
-  const allPassed = checks.every((c) => c.ok);
-  const payload = {
-    ok: allPassed,
-    platform: process.platform,
-    osRelease: osRelease(),
-    arch: process.arch,
-    chrome: chromeInfo
-      ? {
-          executablePath: chromeInfo.executablePath,
-          ...(chromeInfo.productName ? { productName: chromeInfo.productName } : {}),
-          version: chromeInfo.version,
-          major: chromeInfo.major,
-          digest: chromeInfo.digest,
-        }
-      : null,
-    coldLaunchMs,
-    leakedPids,
-    checks,
-    warnings,
-  };
-
-  if (jsonOnly) {
-    console.log(JSON.stringify(payload, null, 2));
-  } else {
-    console.log(`Belljar Doctor (${payload.platform} ${payload.osRelease} ${payload.arch})`);
-    if (chromeInfo) {
-      console.log(`Chrome: ${chromeInfo.version} (${chromeInfo.executablePath})`);
-      console.log(`Digest: ${chromeInfo.digest}`);
-    }
-    for (const check of checks) {
-      const icon = check.ok ? "PASS" : "FAIL";
-      console.log(`  [${icon}] ${check.name}: ${check.detail}`);
-      if (!check.ok && check.hint) {
-        console.log(`         fix: ${check.hint}`);
-      }
-    }
-    for (const warning of warnings) console.log(`  [WARN] ${warning}`);
-  }
-
-  return allPassed ? 0 : 1;
-}
-
-const parseIntFlag = (parsed: ParsedCliArgs, name: string) =>
-  parsePositiveIntOption(
-    `--${name}`,
-    typeof parsed.values[name] === "string" ? parsed.values[name] : undefined,
-  );
-
-async function runOpenCommand(parsed: ParsedCliArgs, usageText: string): Promise<number> {
-  const jsonOnly = parsed.values.json === true;
-  const allowCheck = parseAllowList(getStringList(parsed.values.allow), {
-    allowLoopback: true,
-    flagName: "--allow",
-  });
-  if (!allowCheck.ok) return emitError(jsonOnly, "bad_request", allowCheck.message, 1);
-  const allow = allowCheck.value.entries;
-  const timeoutCheck = parseIntFlag(parsed, "timeout-ms");
-  if (!timeoutCheck.ok) return emitError(jsonOnly, "bad_request", timeoutCheck.error, 1);
-  const timeoutMs = timeoutCheck.value ?? 15_000;
-  const stealthCheck = parseSessionStealthFlags(parsed.values);
-  if (!stealthCheck.ok) return emitError(jsonOnly, "bad_request", stealthCheck.error, 1);
-
-  if (parsed.positionals.length > 1) {
-    return emitError(
-      jsonOnly,
-      "bad_request",
-      `Unexpected extra argument(s): ${parsed.positionals.slice(1).join(" ")}\n\n${usageText}`,
-      1,
-    );
-  }
-  const targetUrl = parsed.positionals[0];
-  if (!targetUrl) {
-    return emitError(jsonOnly, "bad_request", `Missing <url>.\n\n${usageText}`, 1);
-  }
-
-  const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
-  try {
-    const session = await browser.open({
-      ...(allow.length > 0 ? { allow: [...allow] } : {}),
-      ...stealthCheck.value,
-      ttlMs: Math.max(30_000, timeoutMs * 2),
-    });
-    try {
-      const nav = await session.goto(targetUrl, { waitUntil: "load", timeoutMs });
-      const snap = await session.snapshot({ diff: false });
-      const upstreamErr =
-        nav.status === 502 || nav.status === 504 ? extractUpstreamProxyError(snap.tree) : null;
-      const isChromeErrorPage =
-        nav.url.startsWith("chrome-error://") || snap.url.startsWith("chrome-error://");
-      const navOk = nav.receipt.outcome === "ok" && upstreamErr === null && !isChromeErrorPage;
-      const failureReason = !navOk
-        ? (upstreamErr ??
-          nav.receipt.detail ??
-          (isChromeErrorPage
-            ? `Navigation failed: browser error page (${nav.url})`
-            : `Navigation failed (${nav.receipt.outcome}, status=${nav.status ?? "n/a"})`))
-        : undefined;
-
-      if (jsonOnly) {
-        console.log(
-          JSON.stringify(
-            {
-              ok: navOk,
-              url: nav.url,
-              status: nav.status,
-              navMs: nav.navMs,
-              ...(session.persona ? { persona: session.persona } : {}),
-              ...(failureReason ? { error: failureReason } : {}),
-              snapshot: snap,
-            },
-            null,
-            2,
-          ),
-        );
-      } else if (navOk) {
-        console.log(snap.tree);
-      } else {
-        console.error(failureReason);
-      }
-      return navOk ? 0 : 1;
-    } finally {
-      await session.close("completed");
-    }
-  } catch (error) {
-    if (error instanceof EgressRefusedError && error.reason === "origin_not_allowed" && allow.length === 0) {
-      const origin = URL.parse(error.url)?.origin ?? error.url;
-      const hint = `${origin} is not allowed (origin_not_allowed); pass --allow ${origin} or --allow "*" for public internet`;
-      return emitError(jsonOnly, "open_failed", hint, 1);
-    }
-    const msg = error instanceof Error ? error.message : String(error);
-    return emitError(jsonOnly, "open_failed", msg, 1);
-  } finally {
-    await browser.close();
-  }
 }
 
 export interface RunCliDependencies {
@@ -321,7 +83,7 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
     summary: "Verify Chrome binary, cold launch, deny-all egress, and zero leaked processes.",
     allowPositionals: false,
     options: {
-      json: { type: "boolean", help: "Emit JSON diagnostics" },
+      json: flag("Emit JSON diagnostics"),
     },
     run: (parsed) => runDoctor(parsed.values.json === true),
   },
@@ -337,13 +99,9 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
         valueName: "<origin>",
         help: "Allowed egress origin (repeatable; use '*' for public internet)",
       },
-      "timeout-ms": {
-        type: "string",
-        valueName: "<ms>",
-        help: "Navigation timeout in milliseconds (default: 15000)",
-      },
+      "timeout-ms": option("<ms>", "Navigation timeout in milliseconds (default: 15000)"),
       ...STEALTH_SESSION_CLI_OPTIONS,
-      json: { type: "boolean", help: "Emit JSON output" },
+      json: flag("Emit JSON output"),
     },
     run: (parsed, usageText) => runOpenCommand(parsed, usageText),
   },
@@ -354,7 +112,7 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
       "Render a .belljartrace NDJSON file or a flight-trace / receipts JSON export as a self-contained HTML timeline.",
     allowPositionals: true,
     options: {
-      out: { type: "string", valueName: "<path>", help: "Write HTML here (default: a temp .html file)" },
+      out: option("<path>", "Write HTML here (default: a temp .html file)"),
     },
     run: async (parsed, usageText) => {
       const [input, ...extra] = parsed.positionals;
@@ -394,15 +152,11 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
     summary: "Run the Golden Reference Oracle fidelity suite against stock Chrome.",
     allowPositionals: false,
     options: {
-      strict: { type: "boolean", help: "Exit non-zero on fidelity diffs or leaked PIDs" },
-      json: { type: "boolean", help: "Emit JSON report" },
-      "no-bench": { type: "boolean", help: "Skip the warm-pool latency microbenchmark" },
-      "golden-mode": {
-        type: "string",
-        valueName: "<headless-new|headed>",
-        help: "Reference Chrome mode (default: headless-new)",
-      },
-      out: { type: "string", valueName: "<path>", help: "Write JSON report to file" },
+      strict: flag("Exit non-zero on fidelity diffs or leaked PIDs"),
+      json: flag("Emit JSON report"),
+      "no-bench": flag("Skip the warm-pool latency microbenchmark"),
+      "golden-mode": option("<headless-new|headed>", "Reference Chrome mode (default: headless-new)"),
+      out: option("<path>", "Write JSON report to file"),
     },
     run: async (parsed) => {
       const strict = parsed.values.strict === true;
@@ -464,8 +218,8 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
     summary: "Run the Tier-1 determinism and browser torture evaluation suite.",
     allowPositionals: false,
     options: {
-      json: { type: "boolean", help: "Emit JSON report" },
-      out: { type: "string", valueName: "<path>", help: "Write JSON report to file" },
+      json: flag("Emit JSON report"),
+      out: option("<path>", "Write JSON report to file"),
     },
     run: async (parsed) => {
       const jsonOnly = parsed.values.json === true;
@@ -489,10 +243,10 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
     summary: "Run the full Belljar latency and reliability benchmark suite.",
     allowPositionals: false,
     options: {
-      iterations: { type: "string", valueName: "<n>", help: "Benchmark iterations (default: 5)" },
-      baseline: { type: "string", valueName: "<path>", help: "Compare against baseline benchmark JSON" },
-      out: { type: "string", valueName: "<path>", help: "Write JSON report to file" },
-      json: { type: "boolean", help: "Emit JSON report" },
+      iterations: option("<n>", "Benchmark iterations (default: 5)"),
+      baseline: option("<path>", "Compare against baseline benchmark JSON"),
+      out: option("<path>", "Write JSON report to file"),
+      json: flag("Emit JSON report"),
     },
     run: async (parsed) => {
       const jsonOnly = parsed.values.json === true;
@@ -528,17 +282,13 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
     summary: "Run the live public-web diagnostic panel.",
     allowPositionals: false,
     options: {
-      cohort: {
-        type: "string",
-        valueName: "<direct|isp|residential>",
-        help: "Egress cohort (default: direct)",
-      },
-      sites: { type: "string", valueName: "<n>", help: "Limit number of sites tested" },
-      flows: { type: "boolean", help: "Include multi-step flow diagnostics" },
-      "no-strip-compare": { type: "boolean", help: "Skip paired asset-strip comparison" },
-      "timeout-ms": { type: "string", valueName: "<ms>", help: "Per-site navigation timeout in ms" },
-      out: { type: "string", valueName: "<path>", help: "Write JSON report to file" },
-      json: { type: "boolean", help: "Emit JSON report" },
+      cohort: option("<direct|isp|residential>", "Egress cohort (default: direct)"),
+      sites: option("<n>", "Limit number of sites tested"),
+      flows: flag("Include multi-step flow diagnostics"),
+      "no-strip-compare": flag("Skip paired asset-strip comparison"),
+      "timeout-ms": option("<ms>", "Per-site navigation timeout in ms"),
+      out: option("<path>", "Write JSON report to file"),
+      json: flag("Emit JSON report"),
     },
     run: async (parsed, _usageText, deps) => {
       const jsonOnly = parsed.values.json === true;

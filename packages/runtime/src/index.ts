@@ -16,27 +16,28 @@ export {
   sampleTargetPoint,
 } from "./executor.ts";
 export { HandoffController } from "./handoff.ts";
+export { type LiveViewToken, LiveViewTokenStore } from "./live-tokens.ts";
 export {
   createLiveViewNonce,
   createLiveViewServer,
   LiveViewerLimitError,
   type LiveViewServer,
-  type LiveViewToken,
-  LiveViewTokenStore,
   liveViewPageHeaders,
   renderLiveViewPage,
 } from "./live-view.ts";
 export {
-  EncryptedProfileStore,
-  type EncryptedProfileStoreOptions,
   FileProfileStorage,
-  generateProfileMasterKey,
-  type LoadedProfile,
-  type LoadProfileParams,
   MemoryProfileStorage,
   ProfileAuthError,
   type ProfileStorage,
   ProfileVersionConflictError,
+} from "./profile-storage.ts";
+export {
+  EncryptedProfileStore,
+  type EncryptedProfileStoreOptions,
+  generateProfileMasterKey,
+  type LoadedProfile,
+  type LoadProfileParams,
   type SaveProfileParams,
 } from "./profiles.ts";
 export {
@@ -49,32 +50,31 @@ export {
 export { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 export { executeSandboxedScript } from "./script.ts";
 export {
-  type IssueReceiptOptions,
   RuntimeSession,
   type RuntimeSessionOptions,
   type SessionTraceHandle,
   type SessionTraceOptions,
 } from "./session.ts";
+export type { IssueReceiptOptions } from "./session-resources.ts";
 export {
-  applySnapshotTokenBudget,
-  assertSnapshotBudget,
-  type BudgetedSnapshotOptions,
   formatSnapshotTree,
-  lineDiffOps,
-  type SnapshotBudgetReport,
   type SnapshotSearchOptions,
   type SnapshotSearchResult,
   scanSnapshot,
   searchSnapshot,
 } from "./snapshot.ts";
 export {
-  createHermeticReplayer,
-  type HermeticReplayer,
-  HermeticReplayMissError,
+  applySnapshotTokenBudget,
+  assertSnapshotBudget,
+  type BudgetedSnapshotOptions,
+  type SnapshotBudgetReport,
+} from "./snapshot-budget.ts";
+export { lineDiffOps } from "./snapshot-diff.ts";
+export { type TraceHttpInput, TraceRecorder, type TraceRecorderOptions } from "./trace.ts";
+export { compileTrace } from "./trace-compiler.ts";
+export {
   type JsonValue,
   normalizeTraceStep,
-  parseAndVerifyTrace,
-  type ReplayActionResult,
   type SignedTrace,
   scrubTraceUrl,
   TRACE_FILE_EXTENSION,
@@ -85,16 +85,27 @@ export {
   type TraceEntry,
   type TraceHeader,
   type TraceHttpEntry,
-  type TraceHttpInput,
-  TraceRecorder,
-  type TraceRecorderOptions,
   type TraceSignature,
   type TraceSnapshotEntry,
   type TraceTargetDescriptor,
   type TraceVerificationCode,
   TraceVerificationError,
   type VerifiedTrace,
-} from "./trace.ts";
+} from "./trace-format.ts";
+export {
+  createHermeticReplayer,
+  type HermeticReplayer,
+  HermeticReplayMissError,
+  parseAndVerifyTrace,
+  type ReplayActionResult,
+} from "./trace-reader.ts";
+export {
+  unifiedLineDiff,
+  type WatchEvent,
+  type WatchOptions,
+  type WatchSnapshotSource,
+  watchSession,
+} from "./watch.ts";
 export {
   type CompiledStep,
   type CompiledStepResult,
@@ -104,21 +115,13 @@ export {
   type CompiledWorkflowResult,
   type CompiledWorkflowSession,
   type CompileTraceOptions,
-  compileTrace,
   type DriftDecision,
   diffJsonShape,
   type ExpectedActionRequest,
   inferJsonShape,
   type JsonShapeDescriptor,
   type RunCompiledWorkflowOptions,
-  runCompiledWorkflow,
   TraceCompileError,
   type TraceCompileErrorCode,
-} from "./trace-compiler.ts";
-export {
-  unifiedLineDiff,
-  type WatchEvent,
-  type WatchOptions,
-  type WatchSnapshotSource,
-  watchSession,
-} from "./watch.ts";
+} from "./workflow-model.ts";
+export { runCompiledWorkflow } from "./workflow-replay.ts";

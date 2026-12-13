@@ -3,15 +3,7 @@ import { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "@belljar/engine";
 import { ISOLATED_PRISTINE_DOM_HELPERS } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 
-import {
-  createPointerState,
-  humanizedClick,
-  humanizedDispatchKey,
-  humanizedHover,
-  type PointerState,
-  type ResolvedHumanizeConfig,
-  sleepHumanFlight,
-} from "./humanize.ts";
+import * as Humanize from "./humanize.ts";
 import { disconnectActionObserver, startGlobalPreObserver } from "./settle.ts";
 import {
   ActionRefusalError,
@@ -20,9 +12,9 @@ import {
   prepareActionableTarget,
 } from "./target.ts";
 
-export function pointerFor(ctx: ExecutorContext): PointerState {
+export function pointerFor(ctx: ExecutorContext): Humanize.PointerState {
   if (!ctx.pointerState) {
-    ctx.pointerState = createPointerState();
+    ctx.pointerState = Humanize.createPointerState();
   }
   return ctx.pointerState;
 }
@@ -89,7 +81,7 @@ export interface InputContext {
   ctx: ExecutorContext;
   expectedSnapshotId: number | undefined;
   timeoutMs: number;
-  humanize: ResolvedHumanizeConfig | null;
+  humanize: Humanize.ResolvedHumanizeConfig | null;
   checkInterference: () => void;
 }
 
@@ -123,7 +115,7 @@ export async function prepareGuardedTarget(
 async function typeHumanizedChars(
   bridge: CdpSessionBridge,
   text: string,
-  humanize: ResolvedHumanizeConfig,
+  humanize: Humanize.ResolvedHumanizeConfig,
   checkInterference: () => void,
   minDelayMs = 0,
 ): Promise<void> {
@@ -132,9 +124,16 @@ async function typeHumanizedChars(
     const ch = chars[idx];
     if (ch === undefined) continue;
     checkInterference();
-    const timing = await humanizedDispatchKey(bridge, ch, humanize, idx > 0 ? chars[idx - 1] : undefined);
+    const timing = await Humanize.humanizedDispatchKey(
+      bridge,
+      ch,
+      humanize,
+      idx > 0 ? chars[idx - 1] : undefined,
+    );
     if (idx + 1 < chars.length) {
-      await sleepHumanFlight(minDelayMs > 0 ? Math.max(minDelayMs, timing.flightMs) : timing.flightMs);
+      await Humanize.sleepHumanFlight(
+        minDelayMs > 0 ? Math.max(minDelayMs, timing.flightMs) : timing.flightMs,
+      );
     }
   }
 }
@@ -181,7 +180,7 @@ export async function executeClick(
 
   if (bridge && info.width > 0 && info.height > 0) {
     if (humanize?.pointer) {
-      await humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
+      await Humanize.humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
     } else {
       await dispatchClickAt(bridge, info.cx, info.cy, { minCoord: 1, withForce: true, pointerType: "mouse" });
     }
@@ -209,7 +208,7 @@ export async function executeFill(
 
   if (bridge) {
     if (humanize?.pointer && info.width > 0 && info.height > 0) {
-      await humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
+      await Humanize.humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
     }
     const prepared = await control.evaluateIsolated<{
       ok: boolean;
@@ -237,8 +236,8 @@ export async function executeFill(
       if (humanize?.keyboard) {
         if (value.length === 0 || prepared.hasValue) {
           checkInterference();
-          const clearTiming = await humanizedDispatchKey(bridge, "Backspace", humanize);
-          if (value.length > 0) await sleepHumanFlight(clearTiming.flightMs);
+          const clearTiming = await Humanize.humanizedDispatchKey(bridge, "Backspace", humanize);
+          if (value.length > 0) await Humanize.sleepHumanFlight(clearTiming.flightMs);
         }
         await typeHumanizedChars(bridge, value, humanize, checkInterference);
       } else if (value.length === 0) {
@@ -323,7 +322,7 @@ export async function executeType(
   const { info, checkInterference } = await prepareGuardedTarget(input, target);
 
   if (bridge && humanize?.pointer && info.width > 0 && info.height > 0) {
-    await humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
+    await Humanize.humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
   }
 
   await control.evaluateIsolated(`(() => {
@@ -388,7 +387,7 @@ export async function executePress(
 
   if (bridge) {
     if (humanize?.keyboard) {
-      await humanizedDispatchKey(bridge, key, humanize);
+      await Humanize.humanizedDispatchKey(bridge, key, humanize);
     } else {
       await dispatchKey(bridge, key);
     }
@@ -422,7 +421,13 @@ export async function executePointClick(
   const pre = await startGlobalPreObserver(control);
   const checkInterference = await guardInterference(input);
   if (humanize?.pointer) {
-    await humanizedClick(bridge, pointerFor(ctx), { cx: point.x, cy: point.y }, humanize, checkInterference);
+    await Humanize.humanizedClick(
+      bridge,
+      pointerFor(ctx),
+      { cx: point.x, cy: point.y },
+      humanize,
+      checkInterference,
+    );
   } else {
     await dispatchClickAt(bridge, point.x, point.y);
   }
@@ -454,7 +459,7 @@ export async function executeHover(
   }
   if (bridge) {
     if (humanize?.pointer) {
-      await humanizedHover(
+      await Humanize.humanizedHover(
         bridge,
         pointerFor(ctx),
         {

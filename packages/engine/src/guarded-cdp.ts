@@ -1,0 +1,143 @@
+import { ControlAuthError } from "@belljar/contracts";
+import type { ControlState } from "./control-state.ts";
+
+const GUARDED_READ_ONLY_CDP_METHODS = new Set<string>([
+  "Browser.getVersion",
+  "Target.getTargets",
+  "Target.getTargetInfo",
+  "Target.getBrowserContexts",
+  "Page.getFrameTree",
+  "Page.getLayoutMetrics",
+  "Page.getNavigationHistory",
+  "Page.captureScreenshot",
+  "Page.startScreencast",
+  "Page.stopScreencast",
+  "Page.screencastFrameAck",
+  "DOM.getDocument",
+  "DOM.describeNode",
+  "DOM.getOuterHTML",
+  "DOM.getAttributes",
+  "DOM.getBoxModel",
+  "DOM.querySelector",
+  "DOM.querySelectorAll",
+  "Accessibility.getFullAXTree",
+  "Accessibility.getPartialAXTree",
+  "CSS.getComputedStyleForNode",
+  "CSS.getMatchedStylesForNode",
+  "Network.getResponseBody",
+  "Network.getRequestPostData",
+  "Network.getCookies",
+]);
+
+const GUARDED_READ_ONLY_BROWSER_METHODS = new Set<string>([
+  "Browser.getVersion",
+  "Target.getTargets",
+  "Target.getBrowserContexts",
+]);
+
+export interface GuardedCdpSendOptions {
+  scope?: "session" | "browser";
+  sessionId?: string;
+  allowRawRuntimeEnable?: boolean;
+}
+
+export function dispatchGuardedCdp<T extends Record<string, unknown> = Record<string, unknown>>(
+  ctx: ControlState,
+  method: string,
+  params?: Record<string, unknown>,
+  options: GuardedCdpSendOptions = {},
+): Promise<T> {
+  ctx.ensureOpen();
+  const isReadOnlyMethod = GUARDED_READ_ONLY_CDP_METHODS.has(method);
+  if (!isReadOnlyMethod) {
+    ctx.assertMutationAllowed(method);
+  }
+
+  const scope = options.scope ?? "session";
+  if (scope === "browser") {
+    if (
+      (ctx.role === "observer" || ctx.capability === "read") &&
+      !GUARDED_READ_ONLY_BROWSER_METHODS.has(method)
+    ) {
+      ctx.assertMutationAllowed(method);
+    }
+    return ctx.cdp.send<T>(method, params);
+  }
+
+  if (
+    (ctx.role === "observer" || ctx.capability === "read") &&
+    options.sessionId !== undefined &&
+    !ctx.ownedSessions.has(options.sessionId)
+  ) {
+    throw new ControlAuthError(
+      ctx.role === "observer" ? "observer_mutation_forbidden" : "capability_exceeded",
+      ctx.leaseId,
+      "read-only/observer control cannot target another CDP session",
+    );
+  }
+
+  const targetSessionId = options.sessionId ?? ctx.sessionId;
+  // Disabling Network drops the socket rules (and they never apply while it is off): keep it enabled.
+  if (method === "Network.disable") {
+    // With a vault, secrets can arrive at any moment and their socket rules need the domain on.
+    if (ctx.socketGuardActive || ctx.secretVault) {
+      return ctx.ensureNetworkEnabled(targetSessionId).then(() => ({}) as T);
+    }
+    ctx.networkEnabled.delete(targetSessionId);
+  }
+  const allowRawRuntimeEnable =
+    ctx.role === "owner" && ctx.capability !== "read" && options.allowRawRuntimeEnable === true;
+
+  const sent = ctx.cdp.send<T>(method, params, {
+    sessionId: targetSessionId,
+    ...(allowRawRuntimeEnable ? { allowRawRuntimeEnable: true } : {}),
+  });
+  if (method !== "Network.enable") return sent;
+  return sent.then((result) => {
+    ctx.networkEnabled.add(targetSessionId);
+    return result;
+  });
+}
+
+export function subscribeGuardedEvents(
+  ctx: ControlState,
+  handler: (method: string, params: Record<string, unknown>, sessionId?: string) => void,
+  options: {
+    method?: string;
+    sessionOnly?: boolean;
+    onInactive?: () => void;
+  } = {},
+): () => void {
+  ctx.ensureOpen();
+  let active = true;
+  let rawOff: () => void = () => {};
+  const wrapped = (method: string, params: Record<string, unknown>, sid?: string): void => {
+    if (!active) return;
+    if (options.sessionOnly && sid !== ctx.sessionId) return;
+    try {
+      ctx.ensureOpen();
+    } catch {
+      unsubscribe();
+      options.onInactive?.();
+      return;
+    }
+    handler(method, params, sid);
+  };
+  if (options.method) {
+    const eventMethod = options.method;
+    rawOff = ctx.cdp.on(eventMethod, (params, sid) => {
+      wrapped(eventMethod, params, sid);
+    });
+  } else {
+    rawOff = ctx.cdp.onAnyEvent((method, params, sid) => {
+      wrapped(method, params, sid);
+    });
+  }
+  const unsubscribe = (): void => {
+    if (!active) return;
+    active = false;
+    rawOff();
+  };
+  ctx.unsubscribers.push(unsubscribe);
+  return unsubscribe;
+}

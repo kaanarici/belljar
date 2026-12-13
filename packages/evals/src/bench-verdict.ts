@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { BenchReport } from "./bench.ts";
+import type { BenchReport } from "./bench-results.ts";
 import { evaluateTier1SuiteManifest } from "./torture.ts";
 
 function complete(row: { attempt?: number; ok: boolean; timedOut?: boolean; error?: string }, i: number) {

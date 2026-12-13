@@ -1,43 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Worker } from "node:worker_threads";
 import {
-  type ActionStep,
-  type ActOptions,
-  type ActReceipt,
-  type BatchActionReceipt,
-  type BatchRunOptions,
   type ControlCapability,
-  type ExtractFieldSpec,
-  type HandoffDetection,
-  type NavigateOptions,
-  type NavigateResult,
-  type PageSnapshot,
   type ScriptErrorCode,
-  type ScriptOptions,
   type ScriptResult,
-  type SnapshotOptions,
   WIRE_LIMITS,
 } from "@belljar/contracts";
+import {
+  createScriptHost,
+  dispatchHostOp,
+  type ExecuteSandboxedScriptOptions,
+  type ScriptHost,
+  type ScriptRuntimeTarget,
+} from "./script-host.ts";
+import { VM_BOOTSTRAP_SOURCE, WORKER_RUNNER_SOURCE } from "./script-worker.ts";
 
-export interface ScriptRuntimeTarget {
-  goto(url: string, options?: NavigateOptions): Promise<NavigateResult>;
-  snapshot(options?: SnapshotOptions): Promise<PageSnapshot>;
-  act(step: ActionStep, options?: ActOptions): Promise<ActReceipt>;
-  run(steps: readonly ActionStep[], options?: BatchRunOptions): Promise<BatchActionReceipt>;
-  detectHandoff(): Promise<HandoffDetection>;
-}
-
-export interface ExecuteSandboxedScriptOptions extends ScriptOptions {
-  capability?: ControlCapability;
-  signal?: AbortSignal;
-  assertAuthorized?: () => void;
-}
+export type { ScriptRuntimeTarget } from "./script-host.ts";
 
 const MAX_LOG_ENTRY_CHARS = 2_048;
 const MAX_RPC_ARGS_BYTES = 512 * 1024;
 const MAX_RPC_REPLY_BYTES = WIRE_LIMITS.MAX_JSON_OUTPUT_BYTES;
-
-import { VM_BOOTSTRAP_SOURCE, WORKER_RUNNER_SOURCE } from "./script-worker.ts";
 
 function classifyScriptError(message: string, explicitCode?: string): ScriptErrorCode {
   if (
@@ -89,10 +71,6 @@ function classifyScriptError(message: string, explicitCode?: string): ScriptErro
     return "sandbox_violation";
   }
   return "runtime_error";
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 interface WorkerRpcMessage {
@@ -148,264 +126,6 @@ function scriptLimits(options: ExecuteSandboxedScriptOptions) {
   );
   const capability: ControlCapability = options.capability ?? "full";
   return { timeoutMs, maxOps, maxLogs, maxResultBytes, capability };
-}
-function scrollStep(spec: unknown) {
-  let step: Extract<ActionStep, { op: "scroll" }>;
-  if (typeof spec === "number") {
-    step = { op: "scroll", deltaY: spec };
-  } else if (typeof spec === "string") {
-    step = { op: "scroll", target: spec, deltaY: 400 };
-  } else if (isPlainRecord(spec)) {
-    step = {
-      op: "scroll",
-      ...(spec.target !== undefined ? { target: spec.target as string } : {}),
-      ...(typeof spec.y === "number" ? { y: spec.y } : {}),
-      ...(typeof spec.deltaY === "number" ? { deltaY: spec.deltaY } : {}),
-    };
-  } else {
-    step = { op: "scroll", deltaY: 400 };
-  }
-  return step;
-}
-function createScriptHost(
-  runtime: ScriptRuntimeTarget,
-  options: ExecuteSandboxedScriptOptions,
-  {
-    timeoutMs,
-    deadlineMs,
-    maxOps,
-    capability,
-  }: { timeoutMs: number; deadlineMs: number; maxOps: number; capability: ControlCapability },
-  scriptAbortController: AbortController,
-  getAbort: () => { code: ScriptErrorCode; message: string } | null,
-  isStopping: () => boolean,
-) {
-  let opsExecuted = 0;
-  const activeTimers = new Set<ReturnType<typeof setTimeout>>();
-  const activeSleepRejectors = new Set<(err: Error) => void>();
-
-  const cancelPendingSleeps = (message: string) => {
-    for (const t of activeTimers) {
-      clearTimeout(t);
-    }
-    activeTimers.clear();
-    const rejectors = [...activeSleepRejectors];
-    activeSleepRejectors.clear();
-    for (const rej of rejectors) {
-      rej(new Error(message));
-    }
-  };
-  const checkNotAborted = (): void => {
-    if (options.signal?.aborted) {
-      throw Object.assign(new Error("lease_closed: lease ended during script execution"), {
-        code: "lease_closed",
-      });
-    }
-    const abortedReason = getAbort();
-    if (abortedReason) {
-      throw Object.assign(new Error(abortedReason.message), { code: abortedReason.code });
-    }
-    if (isStopping() || scriptAbortController.signal.aborted) {
-      throw Object.assign(new Error("script_aborted: script execution cancelled"), { code: "runtime_error" });
-    }
-    if (Date.now() > deadlineMs) {
-      throw Object.assign(new Error(`script_timeout: Script execution timed out after ${timeoutMs}ms`), {
-        code: "timeout",
-      });
-    }
-    options.assertAuthorized?.();
-  };
-
-  const chargeOps = (cost: number): void => {
-    const safeCost = Math.max(1, Math.floor(cost));
-    if (opsExecuted + safeCost > maxOps) {
-      throw Object.assign(new Error(`script_max_ops_exceeded: limit is ${maxOps} ops per script`), {
-        code: "max_ops_exceeded",
-      });
-    }
-    opsExecuted += safeCost;
-  };
-
-  const assertStepAllowed = (step: ActionStep): void => {
-    if (capability === "read" && step.op !== "extract") {
-      throw Object.assign(new Error("capability_read_only"), { code: "capability_denied" });
-    }
-    if (capability !== "full" && step.op === "eval") {
-      throw Object.assign(new Error("capability_requires_full"), { code: "capability_denied" });
-    }
-  };
-  async function sleep(obj: Record<string, unknown>) {
-    const rawMs = typeof obj.ms === "number" && Number.isFinite(obj.ms) ? obj.ms : 0;
-    const remaining = Math.max(0, deadlineMs - Date.now());
-    const sleepMs = Math.max(0, Math.min(rawMs, remaining));
-    if (sleepMs === 0) return null;
-    await new Promise<void>((resolve, reject) => {
-      const onReject = (err: Error) => {
-        clearTimeout(t);
-        activeTimers.delete(t);
-        activeSleepRejectors.delete(onReject);
-        reject(err);
-      };
-      const t = setTimeout(() => {
-        activeTimers.delete(t);
-        activeSleepRejectors.delete(onReject);
-        resolve();
-      }, sleepMs);
-      t.unref?.();
-      activeTimers.add(t);
-      activeSleepRejectors.add(onReject);
-    });
-    checkNotAborted();
-    return null;
-  }
-  return {
-    runtime,
-    checkNotAborted,
-    chargeOps,
-    assertStepAllowed,
-    capability,
-    scriptAbortController,
-    sleep,
-    cancelPendingSleeps,
-    get opsExecuted() {
-      return opsExecuted;
-    },
-  };
-}
-type ScriptHost = ReturnType<typeof createScriptHost>;
-async function dispatchHostOp(host: ScriptHost, method: string, args: unknown): Promise<unknown> {
-  const { runtime, checkNotAborted, chargeOps, assertStepAllowed, capability, scriptAbortController, sleep } =
-    host;
-  checkNotAborted();
-  const obj = isPlainRecord(args) ? args : {};
-  const opSignal = scriptAbortController.signal;
-
-  switch (method) {
-    case "goto": {
-      if (capability === "read") {
-        throw Object.assign(new Error("capability_read_only"), { code: "capability_denied" });
-      }
-      const url = typeof obj.url === "string" ? obj.url : "";
-      if (!url) throw new Error("page.goto requires a non-empty url string");
-      chargeOps(1);
-      const navOpts = isPlainRecord(obj.options) ? (obj.options as NavigateOptions) : undefined;
-      return runtime.goto(url, { ...(navOpts ?? {}), signal: opSignal });
-    }
-    case "snapshot": {
-      chargeOps(1);
-      const snapOpts = isPlainRecord(args) ? (args as SnapshotOptions) : undefined;
-      return runtime.snapshot({ ...(snapOpts ?? {}), signal: opSignal });
-    }
-    case "act": {
-      const step = obj.step as ActionStep | undefined;
-      if (!step || typeof step !== "object" || typeof step.op !== "string") {
-        throw new Error("page.act requires a valid step object");
-      }
-      assertStepAllowed(step);
-      chargeOps(1);
-      const actOpts = isPlainRecord(obj.options) ? (obj.options as ActOptions) : undefined;
-      return runtime.act(step, { ...(actOpts ?? {}), signal: opSignal });
-    }
-    case "run": {
-      const steps = Array.isArray(obj.steps) ? (obj.steps as ActionStep[]) : [];
-      if (steps.length === 0) throw new Error("page.run requires a non-empty steps array");
-      if (steps.length > WIRE_LIMITS.MAX_BATCH_STEPS) {
-        throw new Error(`page.run exceeds max batch steps (${WIRE_LIMITS.MAX_BATCH_STEPS})`);
-      }
-      for (const step of steps) {
-        assertStepAllowed(step);
-      }
-      chargeOps(steps.length);
-      const runOpts = isPlainRecord(obj.options) ? (obj.options as BatchRunOptions) : undefined;
-      return runtime.run(steps, { ...(runOpts ?? {}), signal: opSignal });
-    }
-    case "click": {
-      if (capability === "read") {
-        throw Object.assign(new Error("capability_read_only"), { code: "capability_denied" });
-      }
-      const target = obj.target as string | undefined;
-      if (!target) throw new Error("page.click requires a target");
-      chargeOps(1);
-      const actOpts = isPlainRecord(obj.options) ? (obj.options as ActOptions) : undefined;
-      return runtime.act({ op: "click", target }, { ...(actOpts ?? {}), signal: opSignal });
-    }
-    case "fill": {
-      if (capability === "read") {
-        throw Object.assign(new Error("capability_read_only"), { code: "capability_denied" });
-      }
-      const target = obj.target as string | undefined;
-      const value = typeof obj.value === "string" ? obj.value : "";
-      if (!target) throw new Error("page.fill requires a target");
-      chargeOps(1);
-      const actOpts = isPlainRecord(obj.options) ? (obj.options as ActOptions) : undefined;
-      return runtime.act({ op: "fill", target, value }, { ...(actOpts ?? {}), signal: opSignal });
-    }
-    case "press": {
-      if (capability === "read") {
-        throw Object.assign(new Error("capability_read_only"), { code: "capability_denied" });
-      }
-      const key = typeof obj.key === "string" ? obj.key : "";
-      if (!key) throw new Error("page.press requires a key");
-      chargeOps(1);
-      const target = obj.target as string | undefined;
-      const actOpts = isPlainRecord(obj.options) ? (obj.options as ActOptions) : undefined;
-      return runtime.act(
-        { op: "press", key, ...(target !== undefined ? { target } : {}) },
-        { ...(actOpts ?? {}), signal: opSignal },
-      );
-    }
-    case "scroll": {
-      if (capability === "read") {
-        throw Object.assign(new Error("capability_read_only"), { code: "capability_denied" });
-      }
-      chargeOps(1);
-      const spec = obj.targetOrSpec;
-      const actOpts = isPlainRecord(obj.options) ? (obj.options as ActOptions) : undefined;
-      const step = scrollStep(spec);
-      return runtime.act(step, { ...(actOpts ?? {}), signal: opSignal });
-    }
-    case "select": {
-      if (capability === "read") {
-        throw Object.assign(new Error("capability_read_only"), { code: "capability_denied" });
-      }
-      const target = obj.target as string | undefined;
-      const value = typeof obj.value === "string" ? obj.value : "";
-      if (!target) throw new Error("page.select requires a target");
-      chargeOps(1);
-      const actOpts = isPlainRecord(obj.options) ? (obj.options as ActOptions) : undefined;
-      return runtime.act({ op: "select", target, value }, { ...(actOpts ?? {}), signal: opSignal });
-    }
-    case "extract": {
-      chargeOps(1);
-      const spec = obj.selectorOrSpec;
-      const actOpts = isPlainRecord(obj.options) ? (obj.options as ActOptions) : undefined;
-      let step: Extract<ActionStep, { op: "extract" }>;
-      if (typeof spec === "string") {
-        step = { op: "extract", selector: spec };
-      } else if (isPlainRecord(spec)) {
-        step = {
-          op: "extract",
-          ...(typeof spec.selector === "string" ? { selector: spec.selector } : {}),
-          ...(isPlainRecord(spec.schema) ? { schema: spec.schema as Record<string, ExtractFieldSpec> } : {}),
-          ...(typeof spec.all === "boolean" ? { all: spec.all } : {}),
-        };
-      } else {
-        step = { op: "extract" };
-      }
-      const receipt = await runtime.act(step, { ...(actOpts ?? {}), signal: opSignal });
-      return receipt.value ?? null;
-    }
-    case "detectHandoff": {
-      chargeOps(1);
-      return runtime.detectHandoff();
-    }
-    case "sleep": {
-      chargeOps(1);
-      return sleep(obj);
-    }
-    default:
-      throw new Error(`Unknown page method: ${method}`);
-  }
 }
 function createRpcQueue(
   host: ScriptHost,

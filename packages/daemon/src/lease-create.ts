@@ -1,33 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, randomUUID } from "node:crypto";
-import {
-  type CreateLease,
-  type CreateReply,
-  canonicalWireJson,
-  type HostBackend,
-  normalizeSessionStealth,
-  type RenderProfile,
-  type ResolvedPersona,
-  type SessionSpec,
-  type UpstreamProxyConfig,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
+import { canonicalWireJson, normalizeSessionStealth } from "@belljar/contracts";
 import { resolveMergedPersona, resolveUpstreamProxyWithGeo } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
+import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-policy.ts";
 import { definiteCapacityRefusal, sanitizeAdmissionReason } from "./admission.ts";
-import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./auth.ts";
 import type { JournalCreateRecord } from "./journal.ts";
-import {
-  isConfirmedRetirementReceipt,
-  isLeaseEndedOrEnding,
-  type LeaseContext,
-  type LeaseProfileRequest,
-  type ManagedLease,
-  profileHttpError,
-  waitForReadinessOrChange,
-  wakeWaiters,
-} from "./lease-model.ts";
+import * as Lease from "./lease-model.ts";
 import { DaemonHttpError, LeaseOpLane } from "./ops.ts";
-export type CreateResult = { status: 201 | 202; reply: CreateReply };
+export type CreateResult = { status: 201 | 202; reply: Contracts.CreateReply };
 
 export interface CreateCounters {
   accepted: number;
@@ -37,7 +19,7 @@ export interface CreateCounters {
   readonly refusalsByReason: Map<string, number>;
 }
 
-const DEFAULT_RENDER_PROFILE: RenderProfile = {
+const DEFAULT_RENDER_PROFILE: Contracts.RenderProfile = {
   mode: "headless-new",
   viewport: { width: 1280, height: 720 },
   locale: "en-US",
@@ -54,13 +36,13 @@ export class LeaseCreator {
   };
   private readonly createInFlight = new Map<string, Promise<void>>();
   private readonly inFlightCreates = new Set<Promise<void>>();
-  private readonly defaultRenderProfile: RenderProfile;
+  private readonly defaultRenderProfile: Contracts.RenderProfile;
 
   constructor(
-    private readonly ctx: LeaseContext,
+    private readonly ctx: Lease.LeaseContext,
     private readonly profileStore: EncryptedProfileStore | undefined,
-    defaultRenderProfile: RenderProfile | undefined,
-    private readonly defaultUpstreamProxy?: UpstreamProxyConfig,
+    defaultRenderProfile: Contracts.RenderProfile | undefined,
+    private readonly defaultUpstreamProxy?: Contracts.UpstreamProxyConfig,
   ) {
     this.defaultRenderProfile = defaultRenderProfile ?? DEFAULT_RENDER_PROFILE;
   }
@@ -85,13 +67,13 @@ export class LeaseCreator {
   }
 
   private async replyFor(
-    managed: ManagedLease,
+    managed: Lease.ManagedLease,
     actor: AuthenticatedApiKey,
     waitMs: number,
     signal?: AbortSignal,
   ) {
     if (!this.ctx.draining) {
-      await waitForReadinessOrChange(managed, waitMs, signal);
+      await Lease.waitForReadinessOrChange(managed, waitMs, signal);
     }
     const status = this.ctx.buildLeaseStatus(managed, { includeOwner: true, callerKeyId: actor.keyId });
     const result: CreateResult = {
@@ -168,7 +150,11 @@ export class LeaseCreator {
     return refuse;
   }
 
-  private async prepareLease(body: CreateLease, actor: AuthenticatedApiKey, profile?: LeaseProfileRequest) {
+  private async prepareLease(
+    body: Contracts.CreateLease,
+    actor: AuthenticatedApiKey,
+    profile?: Lease.LeaseProfileRequest,
+  ) {
     const { ctx } = this;
     if (body.ttlMs > actor.maxTtlMs) {
       throw new DaemonHttpError(400, "bad_request", "ttl_exceeds_policy_ceiling");
@@ -185,8 +171,8 @@ export class LeaseCreator {
     }
 
     const { persona: personaInput, humanize } = normalizeSessionStealth(body);
-    let resolvedPersona: ResolvedPersona | undefined;
-    let renderProfile: RenderProfile = body.renderProfile ?? this.defaultRenderProfile;
+    let resolvedPersona: Contracts.ResolvedPersona | undefined;
+    let renderProfile: Contracts.RenderProfile = body.renderProfile ?? this.defaultRenderProfile;
     if (personaInput !== undefined) {
       const isLinuxMicrovm = cap.isolation === "microvm_single_use";
       const defaultMode = cap.renderModes.includes(this.defaultRenderProfile.mode)
@@ -216,8 +202,8 @@ export class LeaseCreator {
   async createLease(params: {
     actor: AuthenticatedApiKey;
     idempotencyKey: string;
-    body: CreateLease;
-    profile?: LeaseProfileRequest;
+    body: Contracts.CreateLease;
+    profile?: Lease.LeaseProfileRequest;
     waitMs: number;
     signal?: AbortSignal;
   }): Promise<CreateResult> {
@@ -283,20 +269,20 @@ export class LeaseCreator {
 
       const refuse = this.capacityRefusal(journalKey);
 
-      let managed: ManagedLease;
+      let managed: Lease.ManagedLease;
       try {
         const closedReason = ctx.admissionClosedReason();
         if (closedReason) throw refuse(closedReason, 1_000);
 
         const deadlineMs = Date.now() + body.ttlMs;
-        const spec: SessionSpec = {
+        const spec: Contracts.SessionSpec = {
           principalId: actor.principalId,
           engineDigest: cap.engineDigest,
           renderProfile,
           egressPolicy: egressChecked.policy,
           deadlineMs,
         };
-        let acquireResult: Awaited<ReturnType<HostBackend["provider"]["acquire"]>>;
+        let acquireResult: Awaited<ReturnType<Contracts.HostBackend["provider"]["acquire"]>>;
         try {
           acquireResult = await ctx.backend.provider.acquire(spec, randomUUID(), deadlineMs);
         } catch (error) {
@@ -364,12 +350,12 @@ export class LeaseCreator {
     }
   }
 
-  private startReadinessPump(managed: ManagedLease): void {
+  private startReadinessPump(managed: Lease.ManagedLease): void {
     const { backend, auth, journal } = this.ctx;
     const released = async (...closers: Array<{ close(): Promise<void> }>): Promise<void> => {
       for (const closer of closers) await closer.close().catch(() => {});
       managed.readySettled = true;
-      wakeWaiters(managed);
+      Lease.wakeWaiters(managed);
     };
     managed.readyPromise = (async () => {
       try {
@@ -381,7 +367,7 @@ export class LeaseCreator {
           role: "owner",
         });
 
-        if (isLeaseEndedOrEnding(managed)) {
+        if (Lease.isLeaseEndedOrEnding(managed)) {
           await released(control);
           return;
         }
@@ -399,7 +385,7 @@ export class LeaseCreator {
             throw error;
           }
           // A DELETE during restore found no runtime to close: release it here and never grant.
-          if (isLeaseEndedOrEnding(managed)) {
+          if (Lease.isLeaseEndedOrEnding(managed)) {
             await released(runtime, control);
             return;
           }
@@ -432,7 +418,7 @@ export class LeaseCreator {
         managed.runtime = runtime;
         managed.ownerBootstrapGrantId = ownerGrant.grantId;
         managed.readySettled = true;
-        wakeWaiters(managed);
+        Lease.wakeWaiters(managed);
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         managed.failureCode = /expired/i.test(msg) ? "lease_expired" : "readiness_failed";
@@ -440,22 +426,22 @@ export class LeaseCreator {
           journal.recordFailureCode(managed.leaseId, managed.failureCode);
         }
         managed.readySettled = true;
-        if (!isLeaseEndedOrEnding(managed)) {
+        if (!Lease.isLeaseEndedOrEnding(managed)) {
           const receipt = await backend.provider
             .end(managed.leaseId, this.ctx.generationOf(managed), "engine_crash")
             .catch(() => undefined);
-          if (receipt && isConfirmedRetirementReceipt(receipt)) {
+          if (receipt && Lease.isConfirmedRetirementReceipt(receipt)) {
             this.ctx.retire(managed, receipt);
           } else {
             managed.state = { kind: "reap_failed", error: "readiness_cleanup_failed" };
           }
         }
-        wakeWaiters(managed);
+        Lease.wakeWaiters(managed);
       }
     })();
   }
 
-  private loadProfile(principalId: string, request: LeaseProfileRequest): LoadedProfile {
+  private loadProfile(principalId: string, request: Lease.LeaseProfileRequest): LoadedProfile {
     if (!this.profileStore) {
       throw new DaemonHttpError(400, "bad_request", "profile_store_unavailable");
     }
@@ -472,7 +458,7 @@ export class LeaseCreator {
       if (!loaded) throw new DaemonHttpError(404, "not_found", "profile_not_found");
       return loaded;
     } catch (error) {
-      throw profileHttpError(error);
+      throw Lease.profileHttpError(error);
     }
   }
 }

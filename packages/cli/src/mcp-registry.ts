@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: Apache-2.0
+import { randomBytes } from "node:crypto";
+import { debuglog } from "node:util";
+import {
+  decodeHumanizeInput,
+  decodePersonaInput,
+  decodeStealthInput,
+  normalizeSessionStealth,
+  type SessionStealthOptions,
+} from "@belljar/contracts";
+import {
+  type BelljarBrowser,
+  type BrowserSession,
+  createBrowser,
+  type EgressPolicy,
+  type PageSnapshot,
+  type WebMcpToolDescriptor,
+} from "@belljar/sdk";
+import { buildCliEgressPolicy, normalizeAllowOrigin, parseAllowList } from "./allow.ts";
+import * as Tools from "./mcp-tools.ts";
+import { closeActiveHandoff, type YieldHost } from "./mcp-yield.ts";
+
+export const DEFAULT_MAX_SESSIONS = 8;
+export const MAX_TTL_MS = 60 * 60_000;
+/** Matches the SDK and `belljar browse` lease default. */
+export const DEFAULT_MCP_TTL_MS = 5 * 60_000;
+export const TOOLS_LIST_CHANGED = { jsonrpc: "2.0", method: "notifications/tools/list_changed" } as const;
+
+export type JsonRpcId = string | number | null;
+export type JsonRpcResponse =
+  | { jsonrpc: "2.0"; id: JsonRpcId; result: unknown }
+  | { jsonrpc: "2.0"; id: JsonRpcId; error: { code: number; message: string } };
+export type McpReply = JsonRpcResponse | JsonRpcResponse[] | null;
+export type McpNotification = typeof TOOLS_LIST_CHANGED;
+
+export interface McpHandlerOptions {
+  /** Browser factory, invoked lazily on the first browser_open. Defaults to local Chrome with no warm pool. */
+  createBrowser?: () => BelljarBrowser;
+  maxSessions?: number;
+  /** Lets browser_open allow-lists name loopback origins. Off by default. */
+  allowLoopbackEgress?: boolean;
+  /** Lets browser_act run `eval` steps. Off by default. */
+  allowEval?: boolean;
+  /** Lists and runs session-born page form tools (readOnlyHint: false). Off by default. */
+  allowDynamicMutations?: boolean;
+  /**
+   * Operator egress ceiling (`belljar mcp --allow`). When set, browser_open may omit `allow` and inherit it,
+   * and any `allow` it does pass must stay inside it.
+   */
+  allowCeiling?: readonly string[];
+  /** Default stealth/persona/humanize options applied to browser_open unless overridden by tool arguments. */
+  defaultStealth?: SessionStealthOptions;
+  /** Receives server-initiated notifications (`notifications/tools/list_changed`). */
+  onNotification?: (notification: McpNotification) => void;
+}
+
+export interface McpHandler {
+  handle(message: unknown): Promise<McpReply>;
+  readonly activeSessionCount: number;
+  /** Bumped whenever the dynamic tool set changes (also signalled via `onNotification`). */
+  readonly toolsRevision: number;
+  readonly toolNames: readonly string[];
+  close(): Promise<void>;
+}
+
+interface SessionEntry extends Tools.DynamicToolHost, YieldHost {
+  readonly session: BrowserSession;
+  readonly createdAtMs: number;
+}
+
+export function snapshotMeta(entry: SessionEntry, { url, title, snapshotId, nodes }: PageSnapshot) {
+  return {
+    url,
+    title,
+    snapshotId,
+    refCount: Object.keys(nodes).length,
+    expiresInMs: expiresInMs(entry),
+    ...Tools.dynamicSummary(entry),
+  };
+}
+
+export const expiresInMs = (entry: SessionEntry): number =>
+  Math.max(0, entry.session.lease.deadlineMs - Date.now());
+
+export interface SessionRegistry {
+  readonly sessions: Map<string, SessionEntry>;
+  readonly ceiling: string[] | null;
+  liveEntry(id: string): Promise<SessionEntry>;
+  withSession(
+    run: (session: BrowserSession, args: Tools.ToolArgs, entry: SessionEntry) => Promise<Tools.ToolResult>,
+  ): Tools.ToolDef["run"];
+  refreshDynamic(id: string, entry: SessionEntry, webTools?: readonly WebMcpToolDescriptor[]): Promise<void>;
+  openSession(args: Tools.ToolArgs): Promise<Tools.ToolResult>;
+  closeSession(id: string, entry: SessionEntry): Promise<{ outcome: string }>;
+  readonly isClosing: boolean;
+  close(): Promise<void>;
+}
+
+/** Owns live sessions, the session cap (with in-flight opens reserved), and shutdown. */
+function parseOpenAllow(args: Tools.ToolArgs, options: McpHandlerOptions, ceiling: string[] | null) {
+  const allowCheck = parseAllowList((args.list("allow") ?? []).map(String), {
+    allowLoopback: options.allowLoopbackEgress === true,
+    requireNonEmpty: true,
+    ...(ceiling ? { ceiling } : {}),
+    flagName: "allow",
+    loopbackHint: "start the server with --allow-loopback-egress",
+  });
+  if (!allowCheck.ok) throw new Tools.ToolError(allowCheck.message, allowCheck.code);
+  return allowCheck.value;
+}
+function sessionLifecycle(sessions: Map<string, SessionEntry>, toolsChanged: () => void) {
+  const dropSession = (id: string, entry: SessionEntry): void => {
+    if (sessions.delete(id) && entry.dynamic.length > 0) toolsChanged();
+  };
+  const closeSession = async (id: string, entry: SessionEntry) => {
+    dropSession(id, entry);
+    await closeActiveHandoff(entry);
+    return entry.session.close("completed");
+  };
+  const liveEntry = async (id: string): Promise<SessionEntry> => {
+    const entry = sessions.get(id);
+    if (!entry)
+      throw new Tools.ToolError(`Unknown sessionId "${id}" (see browser_sessions)`, "unknown_session");
+    if (entry.session.lease.deadlineMs <= Date.now()) {
+      await closeSession(id, entry).catch(() =>
+        debuglog("belljar")("mcp-registry: Could not retire expired session"),
+      );
+      throw new Tools.ToolError(`Session "${id}" expired; open a new one`, "session_expired");
+    }
+    return entry;
+  };
+  return { closeSession, liveEntry, dropSession };
+}
+export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: () => void): SessionRegistry {
+  const maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
+  const ceiling = options.allowCeiling?.length
+    ? options.allowCeiling.map((e) => normalizeAllowOrigin(e) ?? e.trim())
+    : null;
+  const makeBrowser =
+    options.createBrowser ?? (() => createBrowser({ warmPoolSize: 0, maxConcurrent: maxSessions }));
+  const sessions = new Map<string, SessionEntry>();
+  /** Whole open flows (open, goto, snapshot, register); each holds one session-cap slot until it settles. */
+  const pendingOpens = new Set<Promise<unknown>>();
+  let browser: BelljarBrowser | null = null;
+  let closing: Promise<void> | null = null;
+
+  const { closeSession, liveEntry, dropSession } = sessionLifecycle(sessions, toolsChanged);
+  const refreshDynamic = (id: string, entry: SessionEntry, webTools?: readonly WebMcpToolDescriptor[]) =>
+    Tools.refreshDynamicTools(
+      id,
+      entry,
+      {
+        allowMutations: options.allowDynamicMutations === true,
+        isCurrent: () => sessions.get(id) === entry,
+        changed: toolsChanged,
+      },
+      webTools,
+    );
+
+  const openReserved = async (
+    url: string,
+    args: Tools.ToolArgs,
+    allow: ReturnType<typeof parseOpenAllow>,
+  ) => {
+    browser ??= makeBrowser();
+    const egressPolicy: EgressPolicy = {
+      ...(args.bool("stripResources") ? { stripResourceTypes: ["image", "media", "font"] } : {}),
+      ...(args.num("maxBytes") !== undefined ? { maxBytes: args.num("maxBytes") } : {}),
+    };
+    const stealth = args.decode("stealth", decodeStealthInput);
+    const persona = args.decode("persona", decodePersonaInput);
+    const humanize = args.decode("humanize", decodeHumanizeInput);
+    const defaults = stealth === false ? {} : normalizeSessionStealth(options.defaultStealth ?? {});
+    const requestedOptions = normalizeSessionStealth({
+      ...Tools.opt("stealth", stealth),
+      ...Tools.opt("persona", persona),
+      ...Tools.opt("humanize", humanize),
+    });
+    const session = await browser.open({
+      allow: [...allow.entries],
+      egressPolicy,
+      ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS,
+      ...defaults,
+      ...requestedOptions,
+    });
+    try {
+      if (closing) throw new Tools.ToolError("MCP server is shutting down", "shutting_down");
+      const nav = await session.goto(url, { waitUntil: "load", timeoutMs: 30_000 });
+      const snap = await session.snapshot({ diff: false, interactive: args.bool("interactive") });
+      if (closing) throw new Tools.ToolError("MCP server is shutting down", "shutting_down");
+      let sessionId: string;
+      do sessionId = `s${randomBytes(6).toString("hex")}`;
+      while (sessions.has(sessionId));
+      const entry: SessionEntry = {
+        session,
+        createdAtMs: Date.now(),
+        policy: buildCliEgressPolicy(allow, egressPolicy),
+        url: snap.url,
+        ...Tools.newDynamicState(),
+      };
+      sessions.set(sessionId, entry);
+      try {
+        await refreshDynamic(sessionId, entry, snap.webMcpTools);
+      } catch (error) {
+        dropSession(sessionId, entry);
+        throw error;
+      }
+      const p = session.persona;
+      return Tools.treeResult(
+        {
+          sessionId,
+          ...snapshotMeta(entry, snap),
+          ...Tools.opt("status", nav.status),
+          ...(p ? { persona: { id: p.id, preset: p.preset, geo: p.geo } } : {}),
+        },
+        snap.tree,
+      );
+    } catch (error) {
+      await session
+        .close(closing ? "pool_shutdown" : "completed")
+        .catch(() => debuglog("belljar")("mcp-registry: Could not close unclaimed session"));
+      throw error;
+    }
+  };
+
+  return {
+    sessions,
+    ceiling,
+    liveEntry,
+    withSession: (run) => async (args) => {
+      const entry = await liveEntry(args.need("sessionId"));
+      return run(entry.session, args, entry);
+    },
+    refreshDynamic,
+    closeSession,
+    get isClosing() {
+      return closing !== null;
+    },
+    async openSession(args) {
+      const url = args.need("url");
+      const target = URL.parse(url);
+      if (!target || (target.protocol !== "http:" && target.protocol !== "https:") || !target.hostname)
+        throw new Tools.ToolError(`url must be an absolute http(s) URL: ${url}`);
+      const allow = parseOpenAllow(args, options, ceiling);
+      const now = Date.now();
+      for (const [id, entry] of sessions)
+        if (entry.session.lease.deadlineMs <= now)
+          await closeSession(id, entry).catch(() =>
+            debuglog("belljar")("mcp-registry: Could not sweep expired session"),
+          );
+      // Checked and reserved with no await in between, so concurrent opens cannot both pass the cap.
+      if (sessions.size + pendingOpens.size >= maxSessions)
+        throw new Tools.ToolError(
+          `Session cap reached (${maxSessions}); close one with browser_close`,
+          "session_cap_reached",
+        );
+      const opening = openReserved(url, args, allow);
+      pendingOpens.add(opening);
+      try {
+        return await opening;
+      } finally {
+        pendingOpens.delete(opening);
+      }
+    },
+    close() {
+      closing ??= (async () => {
+        await Promise.allSettled([...pendingOpens]);
+        const entries = [...sessions.values()];
+        sessions.clear();
+        await Promise.allSettled(
+          entries.map((e) => closeActiveHandoff(e).then(() => e.session.close("pool_shutdown"))),
+        );
+        await browser?.close();
+      })();
+      return closing;
+    },
+  };
+}

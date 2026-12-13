@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-import {
-  type ActionEvidence,
-  type ActOptions,
-  type BrowserControl,
-  type CapturedApiExchange,
-  expectationPathRegExp,
-  type NetworkReceipt,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
+import { expectationPathRegExp } from "@belljar/contracts";
 
-type Expectation = NonNullable<ActOptions["expect"]>;
+type Expectation = NonNullable<Contracts.ActOptions["expect"]>;
 type RequestExpectation = NonNullable<Expectation["request"]>;
-type ObservedStatus = NonNullable<ActionEvidence["requestMatched"]>;
+type ObservedStatus = NonNullable<Contracts.ActionEvidence["requestMatched"]>;
 
 export interface ObservedRequest {
   method: string;
@@ -47,8 +41,8 @@ function toObservedStatus(r: ObservedRequest & { status: number }): ObservedStat
 
 /** Merge CDP/broker receipts with captured API exchanges started after the action mark. */
 export function collectObservedRequests(
-  receipts: readonly NetworkReceipt[],
-  exchanges: readonly CapturedApiExchange[],
+  receipts: readonly Contracts.NetworkReceipt[],
+  exchanges: readonly Contracts.CapturedApiExchange[],
 ): ObservedRequest[] {
   const byId = new Map<string, ObservedRequest>();
   for (const r of receipts) {
@@ -188,7 +182,7 @@ export function evaluateExpectation(
 }
 
 async function readExpectationPage(
-  control: BrowserControl,
+  control: Contracts.BrowserControl,
   textContains: string | undefined,
 ): Promise<{ url: string; hasText: boolean }> {
   const needle = textContains === undefined ? "null" : JSON.stringify(textContains);
@@ -203,7 +197,7 @@ async function readExpectationPage(
 
 /** Poll until the expectation is matched or rejected, or `deadlineMs` passes. */
 export async function awaitExpectation(
-  control: BrowserControl,
+  control: Contracts.BrowserControl,
   expect: Expectation,
   observe: () => ObservedRequest[],
   deadlineMs: number,

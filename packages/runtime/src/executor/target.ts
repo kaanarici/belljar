@@ -1,14 +1,4 @@
-import type {
-  ActionPointTarget,
-  ActionQueryTarget,
-  ActionRefusalReason,
-  ActionStep,
-  ActionTarget,
-  BrowserControl,
-  HumanizeOptions,
-  PageSnapshot,
-  SecretResolver,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
 import { attachSnapshotHelpers, BelljarError } from "@belljar/contracts";
 import { ISOLATED_PRISTINE_DOM_HELPERS, type RawSnapshotResult } from "@belljar/engine/internal";
 import { type TargetOptions, targetExpression } from "./action-dom.ts";
@@ -17,9 +7,9 @@ import type { IdempotencyLedger } from "./idempotency.ts";
 
 export class ActionRefusalError extends BelljarError {
   readonly code = "ACTION_REFUSED";
-  readonly reason: ActionRefusalReason;
+  readonly reason: Contracts.ActionRefusalReason;
 
-  constructor(reason: ActionRefusalReason, detail: string) {
+  constructor(reason: Contracts.ActionRefusalReason, detail: string) {
     super(detail);
     this.name = "ActionRefusalError";
     this.reason = reason;
@@ -32,23 +22,23 @@ export interface ExecutorContext {
   onNavigation?: () => void;
   idempotencyLedger?: IdempotencyLedger;
   /** Resolves `secret` fill/type steps for the page origin and scrubs secrets from receipts. */
-  secretVault?: SecretResolver;
+  secretVault?: Contracts.SecretResolver;
   /** Session principal; a principal-scoped secret resolves only for its own principal. */
   principalId?: string;
   /** Asks the last step's settle eval to also walk the returned snapshot, saving a separate eval. */
   fusedSnapshot?: FusedSnapshotSlot;
   /** The snapshot `{ role, name }` query targets resolve against (the session's latest). */
-  getLatestSnapshot?: () => PageSnapshot | undefined;
+  getLatestSnapshot?: () => Contracts.PageSnapshot | undefined;
   /** Directories `upload` may read files from; with none, every upload is refused. */
   uploadRoots?: readonly string[];
   /** Session-level humanized input physics default (overridable per act/run call). */
-  humanize?: boolean | HumanizeOptions;
+  humanize?: boolean | Contracts.HumanizeOptions;
   /** Persistent per-session pointer coordinates for smooth cross-action cursor paths. */
   pointerState?: PointerState;
 }
 
 /** A control whose isolated evals run inside one cross-origin frame; input still goes to the top page. */
-export interface FrameScopedControl extends BrowserControl {
+export interface FrameScopedControl extends Contracts.BrowserControl {
   readonly frameIndex: number;
   /** The frame's content-box origin in top-level viewport coordinates. */
   readonly frameOffset: { readonly x: number; readonly y: number };
@@ -56,21 +46,25 @@ export interface FrameScopedControl extends BrowserControl {
   frameHitTest(x: number, y: number): Promise<boolean>;
 }
 
-export function isFrameScoped(control: BrowserControl): control is FrameScopedControl {
+export function isFrameScoped(control: Contracts.BrowserControl): control is FrameScopedControl {
   return typeof (control as Partial<FrameScopedControl>).frameIndex === "number";
 }
 
-export function isPointTarget(target: ActionTarget | undefined): target is ActionPointTarget {
+export function isPointTarget(
+  target: Contracts.ActionTarget | undefined,
+): target is Contracts.ActionPointTarget {
   return (
     typeof target === "object" &&
     target !== null &&
-    typeof (target as ActionPointTarget).x === "number" &&
-    typeof (target as ActionPointTarget).y === "number" &&
+    typeof (target as Contracts.ActionPointTarget).x === "number" &&
+    typeof (target as Contracts.ActionPointTarget).y === "number" &&
     typeof (target as { ref?: unknown }).ref !== "string"
   );
 }
 
-export function isQueryTarget(target: ActionTarget | undefined): target is ActionQueryTarget {
+export function isQueryTarget(
+  target: Contracts.ActionTarget | undefined,
+): target is Contracts.ActionQueryTarget {
   return (
     typeof target === "object" &&
     target !== null &&
@@ -81,7 +75,7 @@ export function isQueryTarget(target: ActionTarget | undefined): target is Actio
 }
 
 /** Human-readable form of a non-ref target for receipts. */
-export function describeTarget(target: ActionTarget): string | undefined {
+export function describeTarget(target: Contracts.ActionTarget): string | undefined {
   if (isPointTarget(target)) return `point(${target.x},${target.y})`;
   if (isQueryTarget(target)) {
     const parts = [
@@ -129,12 +123,12 @@ export type PreparedTarget =
     }
   | {
       ok: false;
-      reason: ActionRefusalReason;
+      reason: Contracts.ActionRefusalReason;
       detail: string;
       immediateRefusal?: boolean;
     };
 
-export function normalizeTarget(target: ActionTarget | undefined): string | undefined {
+export function normalizeTarget(target: Contracts.ActionTarget | undefined): string | undefined {
   if (target === undefined) return undefined;
   if (typeof target === "string") return target;
   if (target && typeof target === "object" && typeof target.ref === "string") {
@@ -143,7 +137,7 @@ export function normalizeTarget(target: ActionTarget | undefined): string | unde
   return undefined;
 }
 
-export function getStepTarget(step: ActionStep): string | undefined {
+export function getStepTarget(step: Contracts.ActionStep): string | undefined {
   if (step && typeof step === "object") {
     if ("target" in step) return step.target === undefined ? undefined : describeTarget(step.target);
     if ("url" in step) return step.url;
@@ -152,7 +146,7 @@ export function getStepTarget(step: ActionStep): string | undefined {
   return undefined;
 }
 
-export function getStepSnapshotId(step: ActionStep, fallback?: number): number | undefined {
+export function getStepSnapshotId(step: Contracts.ActionStep, fallback?: number): number | undefined {
   if (step && typeof step === "object" && "snapshotId" in step && step.snapshotId !== undefined) {
     return step.snapshotId;
   }
@@ -180,7 +174,7 @@ export function assertHumanDidNotInterfere(
 }
 
 export async function prepareActionableTarget(
-  control: BrowserControl,
+  control: Contracts.BrowserControl,
   target: string,
   options: TargetOptions,
 ): Promise<PreparedTarget> {
@@ -221,8 +215,8 @@ export async function prepareActionableTarget(
 
 /** Resolves a `{ role, name }` target to exactly one node of the latest snapshot, or refuses (fail closed). */
 export function resolveQueryTarget(
-  query: ActionQueryTarget,
-  snapshot: PageSnapshot | undefined,
+  query: Contracts.ActionQueryTarget,
+  snapshot: Contracts.PageSnapshot | undefined,
 ): { ref: string; snapshotId: number } {
   if (query.role === undefined && query.name === undefined) {
     throw new ActionRefusalError("target_not_found", "query target needs a role or a name");
@@ -286,7 +280,7 @@ const FRAME_HIT_EXPRESSION = (x: number, y: number) => `(() => {
  * into view first and records where its viewport sits in the top page.
  */
 export async function frameScopedControl(
-  control: BrowserControl,
+  control: Contracts.BrowserControl,
   frameIndex: number,
 ): Promise<FrameScopedControl> {
   const evalInFrame = control.evaluateIsolatedInFrame?.bind(control);

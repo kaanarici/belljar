@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import {
-  type BootMode,
-  type PendingLease,
-  type ReadinessReceipt,
-  type ReadyResult,
-  type RenderProfile,
-  StaleGenerationError,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
+import { StaleGenerationError } from "@belljar/contracts";
 import {
   applyCoherentIdentity,
   buildChromeScreenInfoArg,
@@ -50,14 +44,17 @@ export interface LeaseBinderDeps {
   readonly isClosing: () => boolean;
 }
 
-export function guestUserAgent(manifest: SignedCohortManifest, profile?: RenderProfile): string | undefined {
+export function guestUserAgent(
+  manifest: SignedCohortManifest,
+  profile?: Contracts.RenderProfile,
+): string | undefined {
   const major = Number.parseInt(manifest.payload.chromeVersion?.split(".")[0] ?? "0", 10);
   return major > 0 ? buildPersonaUserAgent(major, profile, "linux") : undefined;
 }
 
 export function buildGuestLaunchBindFields(
   manifest: SignedCohortManifest,
-  profile: RenderProfile,
+  profile: Contracts.RenderProfile,
 ): {
   userAgent?: string;
   chromeScreenInfo?: string;
@@ -119,7 +116,7 @@ function guestLaunchTimings(receipt: { chromeLaunchMs?: number; preattachMs?: nu
   };
 }
 
-function publicBootMode(strategy: FirecrackerBootStrategy): BootMode {
+function publicBootMode(strategy: FirecrackerBootStrategy): Contracts.BootMode {
   return strategy === "warm_vm_pool" ? "warm_pool" : "cold_spawn";
 }
 
@@ -157,7 +154,7 @@ export class LeaseBinder {
   }
 
   private bindGuest(
-    lease: PendingLease,
+    lease: Contracts.PendingLease,
     slot: MicroVmSlot,
     record: ActiveSandboxLease,
     generation: number,
@@ -183,11 +180,11 @@ export class LeaseBinder {
   }
   /** Generation-fenced rebind: binds egress + guest for the new generation, attaches CDP, issues readiness. */
   async bindAndIssueReady(
-    lease: PendingLease,
+    lease: Contracts.PendingLease,
     record: ActiveSandboxLease,
     slot: MicroVmSlot,
     { manifestDigest, verifyMs, queueMs, allocateMs, readyStartPerf }: BindContext,
-  ): Promise<ReadyResult> {
+  ): Promise<Contracts.ReadyResult> {
     const { custody, vms } = this.deps;
     const generation = record.machine.transition("rebinding", lease.generation);
     const policyDigest = sha256Hex(canonicalizeJson(record.spec.egressPolicy));
@@ -264,7 +261,7 @@ export class LeaseBinder {
     }
 
     const now = Date.now();
-    const receipt: ReadinessReceipt = {
+    const receipt: Contracts.ReadinessReceipt = {
       leaseId: lease.leaseId,
       generation,
       bootMode: slot.prewarmed ? "warm_pool" : publicBootMode(slot.bootStrategy),
@@ -324,7 +321,7 @@ export class LeaseBinder {
     egress: Extract<MicroVmSlot["egress"], { transport: "netns_tap" }>,
     record: ActiveSandboxLease,
     generation: number,
-    lease: PendingLease,
+    lease: Contracts.PendingLease,
   ) {
     const session = egress.session;
     session.bindPolicy(record.spec.egressPolicy);

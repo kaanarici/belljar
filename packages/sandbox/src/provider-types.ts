@@ -1,12 +1,5 @@
 import { availableParallelism, totalmem } from "node:os";
-import type {
-  ChromeDisplayMode,
-  ChromeGraphicsMode,
-  HostAdmissionController,
-  HostAdmissionOptions,
-  RenderProfile,
-  UpstreamProxyConfig,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
 import type { HostReclaimAdapter } from "./host-reclaim.ts";
 import { canonicalizeJson, type SignedCohortManifest, sha256Hex } from "./manifest.ts";
 import type { FirecrackerEgressTransport, NetnsTapConfig } from "./netns-egress.ts";
@@ -160,15 +153,15 @@ export interface FirecrackerLeaseProviderOptions {
   egressTransport?: FirecrackerEgressTransport;
   /** Configuration for opt-in `egressTransport: "netns_tap"`. */
   netnsTap?: NetnsTapConfig;
-  graphicsMode?: ChromeGraphicsMode;
-  displayMode?: ChromeDisplayMode;
+  graphicsMode?: Contracts.ChromeGraphicsMode;
+  displayMode?: Contracts.ChromeDisplayMode;
   maxConcurrent?: number;
   controlTokenTtlMs?: number;
   runtimeDir?: string;
   spawnVmm?: VmmSpawner;
   vcpuAffinity?: VcpuAffinityConfig;
-  admission?: HostAdmissionController | HostAdmissionOptions;
-  upstreamProxy?: UpstreamProxyConfig;
+  admission?: Contracts.HostAdmissionController | Contracts.HostAdmissionOptions;
+  upstreamProxy?: Contracts.UpstreamProxyConfig;
   /** Directory for the shared base snapshot (default `<runtimeDir>/snapshots`, mode 0700). */
   snapshotDir?: string;
   /** Opt-in per-VM cgroup v2 confinement for the built-in spawner (no-op when unprivileged or off Linux). */
@@ -186,7 +179,7 @@ export interface FirecrackerLeaseProviderOptions {
   hostReclaimAdapter?: HostReclaimAdapter;
 }
 
-export function computeRenderProfileDigest(profile: RenderProfile): string {
+export function computeRenderProfileDigest(profile: Contracts.RenderProfile): string {
   return sha256Hex(
     canonicalizeJson({
       mode: profile.mode,

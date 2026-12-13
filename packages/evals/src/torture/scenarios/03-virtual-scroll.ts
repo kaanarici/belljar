@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { VIRTUAL_TOTAL_ITEMS } from "../../fixtures.ts";
+import { VIRTUAL_TOTAL_ITEMS } from "../../fixture-apps.ts";
 import { assert, type TortureScenario } from "../context.ts";
 
 export const virtualScrollScenario: TortureScenario = {

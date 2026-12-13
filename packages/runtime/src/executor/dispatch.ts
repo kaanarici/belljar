@@ -3,33 +3,9 @@ import { type ActionStep, type BrowserControl, SecretVaultError } from "@belljar
 import { ISOLATED_PRISTINE_DOM_HELPERS } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import { parseFrameRef } from "../snapshot.ts";
-import {
-  executeClick,
-  executeFill,
-  executeHover,
-  executePointClick,
-  executePress,
-  executeType,
-  type InputContext,
-} from "./ops.ts";
-import {
-  confineUploadPaths,
-  executeScroll,
-  executeSelect,
-  executeUpload,
-  runReadOnlyProbe,
-} from "./page-ops.ts";
-import {
-  ActionRefusalError,
-  type ExecutorContext,
-  frameScopedControl,
-  isFrameScoped,
-  isPointTarget,
-  isQueryTarget,
-  normalizeTarget,
-  type PreActionState,
-  resolveQueryTarget,
-} from "./target.ts";
+import * as Ops from "./ops.ts";
+import * as PageOps from "./page-ops.ts";
+import * as Target from "./target.ts";
 
 /** Where a step's target resolves: a selector or ref, possibly inside a cross-origin frame, or a point. */
 export interface StepTargeting {
@@ -43,17 +19,17 @@ export interface StepTargeting {
 export async function resolveStepTargeting(
   control: BrowserControl,
   step: ActionStep,
-  ctx: ExecutorContext,
+  ctx: Target.ExecutorContext,
   pinnedSnapshotId: number | undefined,
 ): Promise<StepTargeting> {
   const raw = "target" in step ? step.target : undefined;
   if (raw === undefined)
     return { control, ...(pinnedSnapshotId !== undefined ? { snapshotId: pinnedSnapshotId } : {}) };
-  if (isPointTarget(raw)) return { control, point: { x: raw.x, y: raw.y } };
-  let target = normalizeTarget(raw);
+  if (Target.isPointTarget(raw)) return { control, point: { x: raw.x, y: raw.y } };
+  let target = Target.normalizeTarget(raw);
   let snapshotId = pinnedSnapshotId;
-  if (target === undefined && isQueryTarget(raw)) {
-    const resolved = resolveQueryTarget(raw, ctx.getLatestSnapshot?.());
+  if (target === undefined && Target.isQueryTarget(raw)) {
+    const resolved = Target.resolveQueryTarget(raw, ctx.getLatestSnapshot?.());
     target = resolved.ref;
     snapshotId ??= resolved.snapshotId;
   }
@@ -61,7 +37,7 @@ export async function resolveStepTargeting(
   const frameRef = parseFrameRef(target);
   if (!frameRef) return { control, target, ...(snapshotId !== undefined ? { snapshotId } : {}) };
   return {
-    control: await frameScopedControl(control, frameRef.frameIndex),
+    control: await Target.frameScopedControl(control, frameRef.frameIndex),
     target: frameRef.ref,
     ...(snapshotId !== undefined ? { snapshotId } : {}),
   };
@@ -74,20 +50,20 @@ export async function resolveStepTargeting(
 async function resolveSecretText(
   control: BrowserControl,
   bridge: CdpSessionBridge | null,
-  ctx: ExecutorContext,
+  ctx: Target.ExecutorContext,
   secret: string,
 ): Promise<string> {
   const vault = ctx.secretVault;
-  if (!vault) throw new ActionRefusalError("secret_origin_refused", `no secret vault for ${secret}`);
+  if (!vault) throw new Target.ActionRefusalError("secret_origin_refused", `no secret vault for ${secret}`);
   // Inside a cross-origin frame the secret goes to the frame's origin, never the top page's.
-  const url = isFrameScoped(control)
+  const url = Target.isFrameScoped(control)
     ? await control.evaluateIsolated<string>("location.href")
-    : (await runReadOnlyProbe<{ url: string }>(control, bridge, { kind: "page_location" })).url;
+    : (await PageOps.runReadOnlyProbe<{ url: string }>(control, bridge, { kind: "page_location" })).url;
   try {
     return vault.resolveForOrigin(secret, url, ctx.principalId);
   } catch (error) {
     if (error instanceof SecretVaultError)
-      throw new ActionRefusalError("secret_origin_refused", error.message);
+      throw new Target.ActionRefusalError("secret_origin_refused", error.message);
     throw error;
   }
 }
@@ -100,7 +76,7 @@ async function resolveSecretText(
 function secretInputBridge(
   control: BrowserControl,
   bridge: CdpSessionBridge,
-  ctx: ExecutorContext,
+  ctx: Target.ExecutorContext,
   secret: string,
   target: string,
   snapshotId: number | undefined,
@@ -124,7 +100,10 @@ function secretInputBridge(
     if (isKeyboardSend) {
       await resolveSecretText(control, bridge, ctx, secret);
       if ((await control.evaluateIsolated<boolean>(focused)) !== true) {
-        throw new ActionRefusalError("secret_origin_refused", `focus left the target while typing ${secret}`);
+        throw new Target.ActionRefusalError(
+          "secret_origin_refused",
+          `focus left the target while typing ${secret}`,
+        );
       }
     }
     return bridge.send(method, params);
@@ -142,7 +121,7 @@ function secretInputBridgeFor(
   bridge: CdpSessionBridge | null,
   secret: string | undefined,
 ): CdpSessionBridge | null {
-  return secret !== undefined && isFrameScoped(control) ? null : bridge;
+  return secret !== undefined && Target.isFrameScoped(control) ? null : bridge;
 }
 
 // An exhaustive policy keeps access checks, interference checks and settlement in agreement.
@@ -169,7 +148,7 @@ type InputOp = {
 export type InputStep = Extract<ActionStep, { op: InputOp }>;
 
 export interface InputResult {
-  pre: PreActionState;
+  pre: Target.PreActionState;
   rerenderSurvived: boolean;
   value?: unknown;
   expectedValue?: string;
@@ -181,29 +160,30 @@ export interface InputResult {
 export async function dispatchInput(
   step: InputStep,
   targeting: StepTargeting,
-  input: InputContext,
+  input: Ops.InputContext,
   mainControl: BrowserControl,
   attempt: { dispatched: boolean },
 ): Promise<InputResult> {
   const { control, bridge, ctx, expectedSnapshotId, humanize } = input;
   const { target, point } = targeting;
   const requireTarget = (): string => {
-    if (!target) throw new ActionRefusalError("target_not_found", `${step.op} step missing valid target`);
+    if (!target)
+      throw new Target.ActionRefusalError("target_not_found", `${step.op} step missing valid target`);
     return target;
   };
   switch (step.op) {
     case "click": {
       const at = point ?? requireTarget();
       attempt.dispatched = true;
-      return typeof at === "string" ? executeClick(input, at) : executePointClick(input, at);
+      return typeof at === "string" ? Ops.executeClick(input, at) : Ops.executePointClick(input, at);
     }
     case "hover":
-      return executeHover(input, point ?? requireTarget());
+      return Ops.executeHover(input, point ?? requireTarget());
     case "upload": {
       const at = requireTarget();
-      const files = confineUploadPaths(step.files, ctx.uploadRoots);
+      const files = PageOps.confineUploadPaths(step.files, ctx.uploadRoots);
       attempt.dispatched = true;
-      return executeUpload(input, at, files, mainControl);
+      return PageOps.executeUpload(input, at, files, mainControl);
     }
     case "fill":
     case "type": {
@@ -217,23 +197,23 @@ export async function dispatchInput(
       attempt.dispatched = true;
       const keyboard = step.op === "type" || humanize?.keyboard;
       const guarded =
-        step.secret !== undefined && keyboard && bridge && !isFrameScoped(control)
+        step.secret !== undefined && keyboard && bridge && !Target.isFrameScoped(control)
           ? secretInputBridge(control, bridge, ctx, step.secret, at, expectedSnapshotId)
           : secretInputBridgeFor(control, bridge, step.secret);
       const binding = guarded === bridge ? input : { ...input, bridge: guarded };
-      if (step.op === "fill") return { ...(await executeFill(binding, at, text)), expectedValue: text };
-      return { ...(await executeType(binding, at, text, step.delayMs ?? 0)), typedText: text };
+      if (step.op === "fill") return { ...(await Ops.executeFill(binding, at, text)), expectedValue: text };
+      return { ...(await Ops.executeType(binding, at, text, step.delayMs ?? 0)), typedText: text };
     }
     case "press":
       attempt.dispatched = true;
-      return executePress(input, step.key, target);
+      return Ops.executePress(input, step.key, target);
     case "select": {
       const at = requireTarget();
       attempt.dispatched = true;
-      const result = await executeSelect(input, at, step.value);
+      const result = await PageOps.executeSelect(input, at, step.value);
       return { ...result, value: result.selected, expectedValue: result.selected };
     }
     case "scroll":
-      return executeScroll(input, target !== undefined ? { ...step, target } : step);
+      return PageOps.executeScroll(input, target !== undefined ? { ...step, target } : step);
   }
 }

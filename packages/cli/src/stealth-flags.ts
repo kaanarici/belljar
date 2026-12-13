@@ -8,64 +8,23 @@ import {
   type PersonaPresetName,
   type SessionStealthOptions,
 } from "@belljar/contracts";
-import { type CliOptionSpecMap, getTrimmedString, type ParsedOptionValue } from "./args.ts";
+import { type CliOptionSpecMap, flag, getTrimmedString, option, type ParsedOptionValue } from "./args.ts";
 
 export const HUMANIZE_ACTION_CLI_OPTIONS: CliOptionSpecMap = {
-  humanize: {
-    type: "boolean",
-    help: "Enable humanized mouse, wheel, and keyboard physics",
-  },
-  "no-humanize": {
-    type: "boolean",
-    help: "Disable humanized input physics (fast path)",
-  },
-  "humanize-speed": {
-    type: "string",
-    valueName: "<0.25..4>",
-    help: "Humanized input speed multiplier (implies --humanize)",
-  },
-  "humanize-seed": {
-    type: "string",
-    valueName: "<n>",
-    help: "Deterministic PRNG seed for humanized input (implies --humanize)",
-  },
+  humanize: flag("Enable humanized mouse, wheel, and keyboard physics"),
+  "no-humanize": flag("Disable humanized input physics (fast path)"),
+  "humanize-speed": option("<0.25..4>", "Humanized input speed multiplier (implies --humanize)"),
+  "humanize-seed": option("<n>", "Deterministic PRNG seed for humanized input (implies --humanize)"),
 };
 
 export const STEALTH_SESSION_CLI_OPTIONS: CliOptionSpecMap = {
-  stealth: {
-    type: "boolean",
-    help: "Enable host-coherent persona ('auto') plus humanized input physics",
-  },
-  persona: {
-    type: "string",
-    valueName: "<preset>",
-    help: `Persona preset (${PERSONA_PRESET_NAMES.join("|")})`,
-  },
-  geo: {
-    type: "string",
-    valueName: "<code>",
-    help: "Geo code for timezone/locale/Accept-Language alignment (e.g. US, DE, GB, JP)",
-  },
-  seed: {
-    type: "string",
-    valueName: "<value>",
-    help: "Deterministic seed for persona hardware/geometry variant selection",
-  },
-  locale: {
-    type: "string",
-    valueName: "<tag>",
-    help: "BCP-47 locale override for the persona (e.g. de-DE)",
-  },
-  timezone: {
-    type: "string",
-    valueName: "<tz>",
-    help: "IANA time zone override for the persona (e.g. Europe/Berlin)",
-  },
-  "color-scheme": {
-    type: "string",
-    valueName: "<light|dark>",
-    help: "Emulated CSS prefers-color-scheme",
-  },
+  stealth: flag("Enable host-coherent persona ('auto') plus humanized input physics"),
+  persona: option("<preset>", `Persona preset (${PERSONA_PRESET_NAMES.join("|")})`),
+  geo: option("<code>", "Geo code for timezone/locale/Accept-Language alignment (e.g. US, DE, GB, JP)"),
+  seed: option("<value>", "Deterministic seed for persona hardware/geometry variant selection"),
+  locale: option("<tag>", "BCP-47 locale override for the persona (e.g. de-DE)"),
+  timezone: option("<tz>", "IANA time zone override for the persona (e.g. Europe/Berlin)"),
+  "color-scheme": option("<light|dark>", "Emulated CSS prefers-color-scheme"),
   ...HUMANIZE_ACTION_CLI_OPTIONS,
 };
 

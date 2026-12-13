@@ -1,184 +1,10 @@
-import {
-  type BrowserControl,
-  ControlAuthError,
-  type HandoffDetection,
-  type HandoffEvent,
-  type HandoffKind,
-  type HandoffReason,
-  type HandoffState,
-  type PortableIndexedDbDatabase,
-  type PortableSessionState,
-  type SessionCookieState,
-} from "@belljar/contracts";
-import {
-  buildDetectHandoffExpression,
-  READ_PORTABLE_INDEXEDDB_EXPR,
-  READ_PORTABLE_STORAGE_EXPR,
-} from "@belljar/engine/internal";
-import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
+// SPDX-License-Identifier: Apache-2.0
+import type * as Contracts from "@belljar/contracts";
+import { ControlAuthError } from "@belljar/contracts";
+import { READ_PORTABLE_INDEXEDDB_EXPR, READ_PORTABLE_STORAGE_EXPR } from "@belljar/engine/internal";
+import type { CdpSessionBridge } from "./cdp-bridge.ts";
 import { ActionRefusalError } from "./executor/target.ts";
-
-interface PageHandoffSignals {
-  url: string;
-  title: string;
-  visibleTextLength?: number;
-  challengeSignal: string | null;
-  blockSignal?: string | null;
-  authSignal: string | null;
-}
-
-interface PortableStorageProbe {
-  url: string;
-  origin: string;
-  localStorage: Record<string, string>;
-  sessionStorage: Record<string, string>;
-  documentCookie: string;
-}
-
-const AKAMAI_SENSOR_COOKIES = new Set(["bm_sc", "bm_so", "_abck", "ak_bmsc"]);
-
-const CHALLENGE_KINDS = new Map<string, HandoffKind>([
-  ["datadome_interstitial", "datadome_challenge"],
-  ["kasada_challenge", "challenge"],
-  ["akamai_sensor_shell", "challenge"],
-  ["turnstile_or_challenge_dom", "cloudflare_challenge"],
-  ["hcaptcha_widget", "hcaptcha"],
-  ["recaptcha_widget", "recaptcha"],
-]);
-
-function hasKasadaHeader(headers?: Record<string, string>): boolean {
-  if (!headers) return false;
-  return Object.keys(headers).some((key) => /^x-kpsdk-c[td]$/i.test(key));
-}
-
-function resolveMainDocumentResponseHeaders(
-  control: BrowserControl,
-  bridge: CdpSessionBridge | null,
-): Record<string, string> | undefined {
-  const direct = control.getLastMainDocumentHeaders?.() ?? bridge?.getLastMainDocumentHeaders?.();
-  if (direct && Object.keys(direct).length > 0) {
-    return direct;
-  }
-  const receipts = control.networkReceipts?.();
-  if (!receipts || receipts.length === 0) return undefined;
-  for (let i = receipts.length - 1; i >= 0; i--) {
-    const r = receipts[i];
-    if (r?.resourceType === "document" && r.responseHeaders && Object.keys(r.responseHeaders).length > 0) {
-      return r.responseHeaders;
-    }
-  }
-  return undefined;
-}
-
-export async function detectHandoff(
-  control: BrowserControl,
-  lastHttpStatus?: number,
-  bridge?: CdpSessionBridge | null,
-): Promise<HandoffDetection> {
-  const activeBridge = bridge === undefined ? extractCdpBridge(control) : bridge;
-  const effectiveStatus =
-    control.getLastMainDocumentStatus?.() ?? activeBridge?.getLastMainDocumentStatus?.() ?? lastHttpStatus;
-  const signals = activeBridge
-    ? await activeBridge.runReadOnlyProbe<PageHandoffSignals>({
-        kind: "handoff_signals",
-        ...(effectiveStatus !== undefined ? { httpStatus: effectiveStatus } : {}),
-      })
-    : await control.evaluateIsolated<PageHandoffSignals>(buildDetectHandoffExpression(effectiveStatus));
-
-  if (signals.challengeSignal) {
-    return {
-      needed: true,
-      kind: CHALLENGE_KINDS.get(signals.challengeSignal) ?? "challenge_interstitial",
-      reason: "interactive_challenge",
-      outcome: "interactive_challenge",
-      signal: signals.challengeSignal,
-      url: signals.url,
-    };
-  }
-
-  // Classify Kasada (`x-kpsdk-ct` / `x-kpsdk-cd`) on HTTP 429/403 as `kasada_challenge` (`kind: "challenge"`)
-  // BEFORE falling through to plain `rate_limited` or generic HTTP security block.
-  if (effectiveStatus === 429 || effectiveStatus === 403) {
-    const mainDocHeaders = resolveMainDocumentResponseHeaders(control, activeBridge);
-    if (hasKasadaHeader(mainDocHeaders)) {
-      return {
-        needed: true,
-        kind: "challenge",
-        reason: "interactive_challenge",
-        outcome: "interactive_challenge",
-        signal: "kasada_challenge",
-        url: signals.url,
-      };
-    }
-  }
-
-  // Catch silent HTTP 200 Akamai sensor shells even when bm_sc/bm_so/_abck are HttpOnly cookies
-  // (strictly gated on 0 visible text so normal HTTP 200 pages with _abck + real text have 0 false positives).
-  if (
-    activeBridge &&
-    signals.visibleTextLength === 0 &&
-    (effectiveStatus === undefined || (effectiveStatus >= 200 && effectiveStatus < 300)) &&
-    signals.url.startsWith("http")
-  ) {
-    try {
-      const cookieRes = await activeBridge.send<{ cookies?: Array<{ name?: string }> }>(
-        "Network.getCookies",
-        { urls: [signals.url] },
-      );
-      const hasAkamaiCookie = (cookieRes.cookies ?? []).some(
-        (c) => typeof c.name === "string" && AKAMAI_SENSOR_COOKIES.has(c.name.toLowerCase()),
-      );
-      if (hasAkamaiCookie) {
-        return {
-          needed: true,
-          kind: "challenge",
-          reason: "interactive_challenge",
-          outcome: "interactive_challenge",
-          signal: "akamai_sensor_shell",
-          url: signals.url,
-        };
-      }
-    } catch {
-      // ignore cookie inspection failure on restricted bridges
-    }
-  }
-
-  if (signals.blockSignal) {
-    const isRateLimit = effectiveStatus === 429 || signals.blockSignal === "http_rate_limit_block";
-    return {
-      needed: true,
-      kind: isRateLimit ? "rate_limited" : "http_security_block",
-      reason: "security_block",
-      outcome: "source_blocked",
-      signal: signals.blockSignal,
-      url: signals.url,
-    };
-  }
-
-  if (signals.authSignal || effectiveStatus === 401) {
-    return {
-      needed: true,
-      kind: "auth_required",
-      reason: "auth_required",
-      outcome: "source_blocked",
-      signal: signals.authSignal ?? `http_${effectiveStatus}`,
-      url: signals.url,
-    };
-  }
-
-  if (effectiveStatus === 403 || effectiveStatus === 429) {
-    return {
-      needed: true,
-      kind: effectiveStatus === 429 ? "rate_limited" : "http_security_block",
-      reason: "security_block",
-      outcome: "source_blocked",
-      signal: `http_${effectiveStatus}`,
-      url: signals.url,
-    };
-  }
-
-  return { needed: false, url: signals.url };
-}
+import { detectHandoff, type PortableStorageProbe } from "./handoff-detection.ts";
 
 const STATE_COOKIES_TIMEOUT_MS = 5_000;
 const STATE_INDEXEDDB_TIMEOUT_MS = 3_000;
@@ -199,7 +25,7 @@ async function withTimeoutFallback<T>(promise: Promise<T>, timeoutMs: number, fa
 }
 
 export function buildRestoreIndexedDbScript(
-  databases: readonly PortableIndexedDbDatabase[],
+  databases: readonly Contracts.PortableIndexedDbDatabase[],
   expectedOrigin?: string,
 ): string {
   const payload = JSON.stringify(databases);
@@ -292,7 +118,9 @@ type RawCdpCookie = {
   sameSite?: "Strict" | "Lax" | "None";
 };
 
-export function mapCdpCookiesToPortable(raw: readonly RawCdpCookie[] | undefined): SessionCookieState[] {
+export function mapCdpCookiesToPortable(
+  raw: readonly RawCdpCookie[] | undefined,
+): Contracts.SessionCookieState[] {
   return (raw ?? []).map((c) => ({
     name: c.name,
     value: c.value,
@@ -307,7 +135,7 @@ export function mapCdpCookiesToPortable(raw: readonly RawCdpCookie[] | undefined
 
 export async function setPortableCookies(
   bridge: CdpSessionBridge,
-  cookies: readonly SessionCookieState[],
+  cookies: readonly Contracts.SessionCookieState[],
 ): Promise<void> {
   if (cookies.length === 0) return;
   await bridge.send("Network.setCookies", {
@@ -328,7 +156,7 @@ export function buildRestoreWebStorageScript(
   origin: string,
   localStorage: Record<string, string>,
   sessionStorage: Record<string, string>,
-  indexedDb?: readonly PortableIndexedDbDatabase[],
+  indexedDb?: readonly Contracts.PortableIndexedDbDatabase[],
 ): string {
   const idbSnippet =
     indexedDb && indexedDb.length > 0 ? `void (${buildRestoreIndexedDbScript(indexedDb, origin)});` : "";
@@ -346,34 +174,34 @@ export function buildRestoreWebStorageScript(
 }
 
 export class HandoffController {
-  private readonly control: BrowserControl;
+  private readonly control: Contracts.BrowserControl;
   private readonly bridge: CdpSessionBridge | null;
-  private _state: HandoffState = "active";
-  private readonly _events: HandoffEvent[] = [];
+  private _state: Contracts.HandoffState = "active";
+  private readonly _events: Contracts.HandoffEvent[] = [];
 
-  constructor(control: BrowserControl, bridge: CdpSessionBridge | null) {
+  constructor(control: Contracts.BrowserControl, bridge: CdpSessionBridge | null) {
     this.control = control;
     this.bridge = bridge;
   }
 
-  get state(): HandoffState {
+  get state(): Contracts.HandoffState {
     return this._state;
   }
 
-  events(): HandoffEvent[] {
+  events(): Contracts.HandoffEvent[] {
     return [...this._events];
   }
 
-  async detect(lastHttpStatus?: number): Promise<HandoffDetection> {
+  async detect(lastHttpStatus?: number): Promise<Contracts.HandoffDetection> {
     return detectHandoff(this.control, lastHttpStatus, this.bridge);
   }
 
-  async exportState(): Promise<PortableSessionState> {
+  async exportState(): Promise<Contracts.PortableSessionState> {
     const pageInfo = this.bridge
       ? await this.bridge.runReadOnlyProbe<PortableStorageProbe>({ kind: "portable_storage" })
       : await this.control.evaluateIsolated<PortableStorageProbe>(READ_PORTABLE_STORAGE_EXPR);
 
-    let cookies: SessionCookieState[] = [];
+    let cookies: Contracts.SessionCookieState[] = [];
     if (this.bridge) {
       const res = await withTimeoutFallback(
         this.bridge.send<{ cookies?: RawCdpCookie[] }>("Network.getCookies", {
@@ -397,12 +225,16 @@ export class HandoffController {
         });
     }
 
-    let indexedDb: PortableIndexedDbDatabase[] | undefined;
+    let indexedDb: Contracts.PortableIndexedDbDatabase[] | undefined;
     if (pageInfo.origin.startsWith("http")) {
       const rawIdb = await withTimeoutFallback(
         this.bridge
-          ? this.bridge.runReadOnlyProbe<PortableIndexedDbDatabase[]>({ kind: "portable_indexeddb" })
-          : this.control.evaluateIsolated<PortableIndexedDbDatabase[]>(READ_PORTABLE_INDEXEDDB_EXPR),
+          ? this.bridge.runReadOnlyProbe<Contracts.PortableIndexedDbDatabase[]>({
+              kind: "portable_indexeddb",
+            })
+          : this.control.evaluateIsolated<Contracts.PortableIndexedDbDatabase[]>(
+              READ_PORTABLE_INDEXEDDB_EXPR,
+            ),
         STATE_INDEXEDDB_TIMEOUT_MS,
         [],
       );
@@ -422,12 +254,12 @@ export class HandoffController {
     };
   }
 
-  async importState(state: PortableSessionState): Promise<void> {
+  async importState(state: Contracts.PortableSessionState): Promise<void> {
     using _in = this.beginInput();
     await this.applyState(state);
   }
 
-  private async applyState(state: PortableSessionState): Promise<void> {
+  private async applyState(state: Contracts.PortableSessionState): Promise<void> {
     if (this.bridge) {
       this.bridge.assertMutation("importState");
     } else if (this.control.role === "observer") {
@@ -476,7 +308,7 @@ export class HandoffController {
     };
   }
 
-  async pause(reason: HandoffReason = "manual"): Promise<{ state: HandoffState }> {
+  async pause(reason: Contracts.HandoffReason = "manual"): Promise<{ state: Contracts.HandoffState }> {
     if (this.inputs || this.resuming)
       throw new ActionRefusalError("controller_busy", "Session input in progress");
     if (this._state !== "paused_for_human") {
@@ -486,7 +318,7 @@ export class HandoffController {
     return { state: this._state };
   }
 
-  async resume(updatedState?: PortableSessionState): Promise<{ state: HandoffState }> {
+  async resume(updatedState?: Contracts.PortableSessionState): Promise<{ state: Contracts.HandoffState }> {
     if (this._state !== "paused_for_human" || this.resuming) {
       throw new ActionRefusalError("controller_busy", "No paused session available to resume");
     }
@@ -505,7 +337,7 @@ export class HandoffController {
    * Ends a pause no human resumed (cancelled or expired) without applying state, so later input and pauses
    * are not refused with `controller_busy`. Idempotent; a resume already in flight wins.
    */
-  async cancel(): Promise<{ state: HandoffState }> {
+  async cancel(): Promise<{ state: Contracts.HandoffState }> {
     if (this._state === "paused_for_human" && !this.resuming) {
       this._state = "active";
       this._events.push({ state: "active", atMs: Date.now() });

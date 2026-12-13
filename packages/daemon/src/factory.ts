@@ -6,8 +6,10 @@ import { HostAdmissionController, type HostAdmissionOptions, type RenderProfile 
 import { LocalLeaseProvider, type LocalLeaseProviderOptions } from "@belljar/engine";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
-import { type DaemonApiKeyConfig, DaemonAuthStore, type RouterServiceTokenConfig } from "./auth.ts";
-import { createDaemonHttpServer, type DaemonHttpServer } from "./http.ts";
+import type { DaemonApiKeyConfig } from "./actor-policy.ts";
+import { DaemonAuthStore, type RouterServiceTokenConfig } from "./auth.ts";
+import { createDaemonHttpServer } from "./http.ts";
+import type { DaemonHttpServer } from "./http-request.ts";
 import { DaemonJournal } from "./journal.ts";
 import { type DaemonHostBackend, DaemonLeaseManager } from "./leases.ts";
 

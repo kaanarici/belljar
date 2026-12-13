@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import type { RenderProfile } from "@belljar/contracts";
 import type { QuietCdpClient } from "./cdp.ts";
-import { buildPersonaUserAgent } from "./chrome.ts";
+import { buildPersonaUserAgent } from "./chrome-binary.ts";
 
 export interface BrandVersion {
   brand: string;

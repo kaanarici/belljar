@@ -6,21 +6,15 @@ import {
   type OpReply,
   type WireErrorBody,
 } from "@belljar/contracts";
-import {
-  type BrowseSessionCursor,
-  EXIT_AMBIGUOUS,
-  EXIT_ERROR,
-  EXIT_STALE_OR_EXPIRED,
-  EXIT_UNAUTHORIZED_OR_REFUSED,
-} from "./browse-state.ts";
+import * as Browse from "./browse-state.ts";
 export function wireExit({ status, error }: WireFailure): number {
   const code = error?.error?.code;
-  if (code === "action_unknown_after_dispatch" || code === "placement_unknown") return EXIT_AMBIGUOUS;
+  if (code === "action_unknown_after_dispatch" || code === "placement_unknown") return Browse.EXIT_AMBIGUOUS;
   if (status === 410 || code === "stale_generation" || code === "lease_expired" || code === "lease_lost")
-    return EXIT_STALE_OR_EXPIRED;
+    return Browse.EXIT_STALE_OR_EXPIRED;
   if (status === 401 || status === 403 || status === 429 || code === "capacity_refused")
-    return EXIT_UNAUTHORIZED_OR_REFUSED;
-  return EXIT_ERROR;
+    return Browse.EXIT_UNAUTHORIZED_OR_REFUSED;
+  return Browse.EXIT_ERROR;
 }
 
 export function parseJson(text: string): unknown {
@@ -88,7 +82,7 @@ export async function wireRequest<T>(
 
 export function requestOp<K extends OpName>(
   endpoint: string,
-  { handle, generation }: Pick<BrowseSessionCursor, "handle" | "generation">,
+  { handle, generation }: Pick<Browse.BrowseSessionCursor, "handle" | "generation">,
   bearer: string,
   key: string,
   op: K,

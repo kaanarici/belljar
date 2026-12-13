@@ -1,40 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
-import {
-  type AdvanceAttemptParams,
-  acceptedTransitionSql,
-  attemptTransitionSql,
-  type BindAttemptParams,
-  type ClaimedStaleIntent,
-  type ClaimFence,
-  type CreateIntentRecord,
-  type CreateIntentStore,
-  type CreateIntentStoreOptions,
-  effectiveRetainUntilMs,
-  existingIntentResult,
-  type IntentKey,
-  type IntentSqlDialect,
-  type IntentStoreLimits,
-  intentRecordFromRow,
-  lostTransitionSql,
-  type MarkAcceptedParams,
-  type MarkTerminalLostParams,
-  type MarkTerminalRefusalParams,
-  nextTriedNodes,
-  normalizeIntentStoreOptions,
-  parseClaimFence,
-  type ReserveIntentParams,
-  type ReserveIntentResult,
-  refusedTransitionSql,
-  retainUntilFor,
-  type SqlValue,
-  sanitizeAcceptedMeta,
-} from "./intent-rules.ts";
+import * as Intent from "./intent-rules.ts";
 
-const mapRow = (row: Record<string, unknown>): CreateIntentRecord =>
-  intentRecordFromRow(row, row.tenant_id, row.credential_hash ?? row.credential_id);
+const mapRow = (row: Record<string, unknown>): Intent.CreateIntentRecord =>
+  Intent.intentRecordFromRow(row, row.tenant_id, row.credential_hash ?? row.credential_id);
 
-export type { ClaimedStaleIntent, ClaimFence };
+export type { ClaimedStaleIntent, ClaimFence } from "./intent-rules.ts";
 
 export interface PostgresQueryResult<Row extends Record<string, unknown> = Record<string, unknown>> {
   readonly rows: readonly Row[];
@@ -68,7 +39,7 @@ export interface PostgresQueryClient {
   end?(): Promise<void> | void;
 }
 
-export type PostgresCreateIntentStoreOptions = CreateIntentStoreOptions;
+export type PostgresCreateIntentStoreOptions = Intent.CreateIntentStoreOptions;
 
 export class PostgresSchemaMismatchError extends Error {
   readonly code = "POSTGRES_SCHEMA_MISMATCH";
@@ -148,7 +119,7 @@ CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_retain ON fleet_create_intents (
 CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_pending_stale ON fleet_create_intents (state, updated_at_ms, claim_expires_at) WHERE state = 'pending';
 `.trim();
 
-const POSTGRES: IntentSqlDialect = {
+const POSTGRES: Intent.IntentSqlDialect = {
   principalColumn: "tenant_id",
   credentialColumn: "credential_hash",
   placeholder: (n) => `$${n}`,
@@ -163,9 +134,9 @@ const COUNT_SQL = "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents";
 
 type Queryable = Pick<PostgresQueryClient, "query">;
 
-export class PostgresCreateIntentStore implements CreateIntentStore {
+export class PostgresCreateIntentStore implements Intent.CreateIntentStore {
   private readonly client: PostgresQueryClient;
-  private readonly limits: IntentStoreLimits;
+  private readonly limits: Intent.IntentStoreLimits;
   private closed = false;
 
   constructor(client: PostgresQueryClient, options: PostgresCreateIntentStoreOptions = {}) {
@@ -175,7 +146,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
       );
     }
     this.client = client;
-    this.limits = normalizeIntentStoreOptions(options);
+    this.limits = Intent.normalizeIntentStoreOptions(options);
   }
 
   async ensureSchema(): Promise<void> {
@@ -245,7 +216,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     );
   }
 
-  private async getRow(tx: Queryable, key: IntentKey): Promise<CreateIntentRecord | null> {
+  private async getRow(tx: Queryable, key: Intent.IntentKey): Promise<Intent.CreateIntentRecord | null> {
     const res = await tx.query(`SELECT * ${KEY_WHERE}`, [
       key.principalId,
       key.credentialId,
@@ -254,18 +225,18 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     return res.rows[0] ? mapRow(res.rows[0]) : null;
   }
 
-  async reserveOrGet(params: ReserveIntentParams): Promise<ReserveIntentResult> {
+  async reserveOrGet(params: Intent.ReserveIntentParams): Promise<Intent.ReserveIntentResult> {
     const now = params.nowMs ?? Date.now();
-    const retainUntilMs = retainUntilFor(this.limits, "pending", now, now);
+    const retainUntilMs = Intent.retainUntilFor(this.limits, "pending", now, now);
     const key = [params.principalId, params.credentialId, params.idempotencyKey];
 
-    return this.withTransaction(async (tx): Promise<ReserveIntentResult> => {
+    return this.withTransaction(async (tx): Promise<Intent.ReserveIntentResult> => {
       await tx.query(ADVISORY_LOCK_SQL, [POSTGRES_QUOTA_ADVISORY_LOCK_KEY]);
       for (let attempt = 0; attempt < 2; attempt++) {
         const existing = await this.getRow(tx, params);
         if (existing) {
-          if (effectiveRetainUntilMs(existing, this.limits) > now) {
-            return existingIntentResult(existing, params.bodyHash);
+          if (Intent.effectiveRetainUntilMs(existing, this.limits) > now) {
+            return Intent.existingIntentResult(existing, params.bodyHash);
           }
           await tx.query(
             "DELETE FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3 AND retain_until_ms <= $4",
@@ -290,65 +261,75 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
         if (inserted.rows[0]) return { kind: "reserved", record: mapRow(inserted.rows[0]) };
 
         const winner = await this.getRow(tx, params);
-        if (winner) return existingIntentResult(winner, params.bodyHash);
+        if (winner) return Intent.existingIntentResult(winner, params.bodyHash);
       }
       return { kind: "conflict" };
     });
   }
 
   private async moveAttempt(
-    params: BindAttemptParams | AdvanceAttemptParams,
-  ): Promise<CreateIntentRecord | null> {
-    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+    params: Intent.BindAttemptParams | Intent.AdvanceAttemptParams,
+  ): Promise<Intent.CreateIntentRecord | null> {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
     if (!fence) return null;
     const now = params.nowMs ?? Date.now();
     const rec = await this.get(params.principalId, params.credentialId, params.idempotencyKey);
-    const tried = nextTriedNodes(rec, params);
+    const tried = Intent.nextTriedNodes(rec, params);
     if (!rec || !tried) return null;
-    const retainUntilMs = retainUntilFor(this.limits, "pending", rec.createdAtMs, now);
-    const { sql, values } = attemptTransitionSql(POSTGRES, params, fence, rec, tried, now, retainUntilMs);
+    const retainUntilMs = Intent.retainUntilFor(this.limits, "pending", rec.createdAtMs, now);
+    const { sql, values } = Intent.attemptTransitionSql(
+      POSTGRES,
+      params,
+      fence,
+      rec,
+      tried,
+      now,
+      retainUntilMs,
+    );
     const res = await this.client.query(`${sql} RETURNING *`, values);
     return res.rows[0] ? mapRow(res.rows[0]) : null;
   }
 
-  async bindAttempt(params: BindAttemptParams): Promise<CreateIntentRecord | null> {
+  async bindAttempt(params: Intent.BindAttemptParams): Promise<Intent.CreateIntentRecord | null> {
     return this.moveAttempt(params);
   }
 
-  async advanceAttemptOnRefusal(params: AdvanceAttemptParams): Promise<CreateIntentRecord | null> {
+  async advanceAttemptOnRefusal(
+    params: Intent.AdvanceAttemptParams,
+  ): Promise<Intent.CreateIntentRecord | null> {
     return this.moveAttempt(params);
   }
 
-  private async changed(stmt: { sql: string; values: SqlValue[] }): Promise<boolean> {
+  private async changed(stmt: { sql: string; values: Intent.SqlValue[] }): Promise<boolean> {
     const res = await this.client.query(`${stmt.sql} RETURNING tenant_id`, stmt.values);
     return (res.rowCount ?? res.rows.length) === 1;
   }
 
-  async markAccepted(params: MarkAcceptedParams): Promise<boolean> {
-    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+  async markAccepted(params: Intent.MarkAcceptedParams): Promise<boolean> {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
     if (!fence) return false;
     const now = params.nowMs ?? Date.now();
-    const meta = sanitizeAcceptedMeta(params.meta);
+    const meta = Intent.sanitizeAcceptedMeta(params.meta);
     const createdAtMs = (await this.getRow(this.client, params))?.createdAtMs ?? now;
-    const retainUntilMs = retainUntilFor(this.limits, "accepted", createdAtMs, now, meta);
-    return this.changed(acceptedTransitionSql(POSTGRES, params, fence, meta, now, retainUntilMs));
+    const retainUntilMs = Intent.retainUntilFor(this.limits, "accepted", createdAtMs, now, meta);
+    return this.changed(Intent.acceptedTransitionSql(POSTGRES, params, fence, meta, now, retainUntilMs));
   }
 
-  async markTerminalRefusal(params: MarkTerminalRefusalParams): Promise<boolean> {
-    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+  async markTerminalRefusal(params: Intent.MarkTerminalRefusalParams): Promise<boolean> {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
     if (!fence || (params.attemptId === undefined && params.expectedAttemptSeq === undefined)) return false;
     const now = params.nowMs ?? Date.now();
-    const retainUntilMs = retainUntilFor(this.limits, "refused", now, now);
-    return this.changed(refusedTransitionSql(POSTGRES, params, fence, now, retainUntilMs));
+    const retainUntilMs = Intent.retainUntilFor(this.limits, "refused", now, now);
+    return this.changed(Intent.refusedTransitionSql(POSTGRES, params, fence, now, retainUntilMs));
   }
 
-  async markTerminalLost(params: MarkTerminalLostParams): Promise<boolean> {
-    const fence = parseClaimFence(params.incarnationId, params.expectedClaim);
+  async markTerminalLost(params: Intent.MarkTerminalLostParams): Promise<boolean> {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
     if (!fence) return false;
     const now = params.nowMs ?? Date.now();
     const createdAtMs = (await this.getRow(this.client, params))?.createdAtMs ?? now;
-    const retainUntilMs = retainUntilFor(this.limits, "lost", createdAtMs, now);
-    return this.changed(lostTransitionSql(POSTGRES, params, fence, now, retainUntilMs));
+    const retainUntilMs = Intent.retainUntilFor(this.limits, "lost", createdAtMs, now);
+    return this.changed(Intent.lostTransitionSql(POSTGRES, params, fence, now, retainUntilMs));
   }
 
   /**
@@ -362,7 +343,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     claimTtlMs: number;
     nowMs?: number;
     limit?: number;
-  }): Promise<ClaimedStaleIntent[]> {
+  }): Promise<Intent.ClaimedStaleIntent[]> {
     const claimOwner = params.claimOwner.trim();
     if (claimOwner.length === 0) {
       throw new Error("claimStalePendingIntents requires a non-empty claimOwner");
@@ -403,7 +384,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     principalId: string,
     credentialId: string,
     idempotencyKey: string,
-  ): Promise<CreateIntentRecord | null> {
+  ): Promise<Intent.CreateIntentRecord | null> {
     return this.getRow(this.client, { principalId, credentialId, idempotencyKey });
   }
 

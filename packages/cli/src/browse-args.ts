@@ -1,0 +1,151 @@
+import { readFileSync } from "node:fs";
+import { type CliOptionSpecMap, emitError, emitOutput, getTrimmedString, parseCommandArgs } from "./args.ts";
+import { listSessions } from "./browse-daemon.ts";
+import { EXIT_ERROR, EXIT_OK, resolveRuntimeDir, sessionCursorPaths } from "./browse-state.ts";
+import { HUMANIZE_ACTION_CLI_OPTIONS, STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
+
+export function browseUsage(): string {
+  return [
+    "belljar browse <subcommand> [options]",
+    "",
+    "Subcommands:",
+    "  open <url> [--allow <o>...] [--ttl-ms MS] [--replace] [--stealth] [--persona P] [--geo G] [--humanize|--no-humanize]",
+    "  goto <url>                         Navigate the open session",
+    "  snapshot [--diff] [--query TEXT] [--interactive]   Show the tree or just controls with context",
+    "  click <target>                     Click an @eN ref or CSS selector",
+    "  hover <target>                     Hover a target",
+    "  fill <target> [<value> | --stdin]  Fill an input (value is never echoed)",
+    "  type <target> [<text> | --stdin]   Type into a target key by key",
+    "  select <target> <value>            Choose a <select> option",
+    "  press <key> [<target>]             Press a key such as Enter or Tab",
+    "  scroll <deltaY>                    Scroll by px (use -- before negatives: scroll -- -400)",
+    "  back | forward                     History navigation",
+    '  act \'<json-step>\'                  Run one raw ActionStep, e.g. \'{"op":"click","target":"@e3"}\'',
+    "  screenshot [--out <path>]          Save a PNG (default: a temp file) and print its path",
+    "  tabs [list | new [url] | switch <targetId> | close <targetId>]",
+    "  handoff [--reason manual|auth_required|interactive_challenge|security_block]",
+    "  resume",
+    "  export-api --out <path>            Write observed JSON endpoints as an API spec",
+    "  close                              Retire the lease",
+    "  ls                                 List saved sessions in the runtime dir",
+    "",
+    "Stealth flags on open: --stealth, --persona <preset>, --geo <code>, --seed <v>, --locale <tag>, --timezone <tz>, --color-scheme <light|dark>, --humanize, --no-humanize, --humanize-speed <n>, --humanize-seed <n>",
+    "Input override flags on click/hover/fill/type/press/scroll/act: --humanize, --no-humanize, --humanize-speed <n>, --humanize-seed <n>",
+    "Common options: --session NAME (default: default), --endpoint URL, --api-key-file <path>, --json",
+  ].join("\n");
+}
+
+const stringFlag = { type: "string" } as const;
+const booleanFlag = { type: "boolean" } as const;
+export const command = (allowPositionals: boolean, options: CliOptionSpecMap = {}) => ({
+  allowPositionals,
+  options,
+});
+const positional = command(true);
+export const action = command(true, HUMANIZE_ACTION_CLI_OPTIONS);
+const input = command(true, { stdin: booleanFlag, ...HUMANIZE_ACTION_CLI_OPTIONS });
+const outputFile = command(false, { out: stringFlag });
+const BROWSE_SUBCOMMAND_SPECS = {
+  open: command(true, {
+    allow: { ...stringFlag, multiple: true },
+    "ttl-ms": stringFlag,
+    replace: booleanFlag,
+    ...STEALTH_SESSION_CLI_OPTIONS,
+  }),
+  snapshot: command(false, { diff: booleanFlag, query: stringFlag, interactive: booleanFlag }),
+  goto: positional,
+  click: action,
+  hover: action,
+  fill: input,
+  type: input,
+  select: positional,
+  press: action,
+  scroll: action,
+  back: command(false),
+  forward: command(false),
+  act: action,
+  screenshot: outputFile,
+  tabs: positional,
+  resume: command(false),
+  handoff: command(false, { reason: stringFlag }),
+  "export-api": outputFile,
+  close: command(false),
+  ls: command(false),
+};
+
+type BrowseSubcommand = keyof typeof BROWSE_SUBCOMMAND_SPECS;
+
+export function parseBrowse(argv: readonly string[]) {
+  const [sub, ...rest] = argv;
+  const help = () => {
+    console.log(browseUsage());
+    return EXIT_OK;
+  };
+  if (!sub || sub === "-h" || sub === "--help") return help();
+  const parseError = (message: string) =>
+    emitError(rest.includes("--json"), "bad_request", `${message}\n\n${browseUsage()}`, EXIT_ERROR);
+  if (!(sub in BROWSE_SUBCOMMAND_SPECS)) return parseError(`Unknown browse subcommand: ${sub}`);
+  const spec = BROWSE_SUBCOMMAND_SPECS[sub as BrowseSubcommand];
+  const parsed = parseCommandArgs(
+    sub === "scroll" ? numbersAsPositionals(rest) : rest,
+    {
+      session: stringFlag,
+      endpoint: stringFlag,
+      "api-key-file": stringFlag,
+      json: booleanFlag,
+      ...spec.options,
+    },
+    spec.allowPositionals,
+  );
+  if (parsed.kind === "help") return help();
+  if (parsed.kind === "error") return parseError(parsed.message);
+  const { values, positionals: pos } = parsed;
+  const jsonOnly = values.json === true;
+  const sessionName = getTrimmedString(values.session) ?? "default";
+  const fail = (code: string, message: string, exitCode: number = EXIT_ERROR) =>
+    emitError(jsonOnly, code, message, exitCode);
+  const badRequest = (message: string) => fail("bad_request", message);
+  const success = (payload: object, plainText: string) => {
+    emitOutput(jsonOnly, { ok: true, session: sessionName, ...payload }, plainText);
+    return EXIT_OK;
+  };
+  const explicitEndpoint = getTrimmedString(values.endpoint);
+  const runtimeDir = resolveRuntimeDir();
+  const { lockPath } = sessionCursorPaths(runtimeDir, sessionName);
+
+  if (sub === "ls") return listSessions(runtimeDir, jsonOnly);
+
+  let apiKey: string | undefined;
+  const apiKeyFile =
+    getTrimmedString(values["api-key-file"]) ?? getTrimmedString(process.env.BELLJAR_API_KEY_FILE);
+  if (apiKeyFile !== undefined) {
+    try {
+      apiKey = readFileSync(apiKeyFile, "utf8").trim();
+    } catch (err) {
+      return badRequest(`Cannot read --api-key-file: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!apiKey) return badRequest(`API key file ${apiKeyFile} is empty`);
+  }
+  const keyOpt = apiKey ? { apiKey } : {};
+  return {
+    sub,
+    pos,
+    values,
+    runtimeDir,
+    lockPath,
+    sessionName,
+    explicitEndpoint,
+    keyOpt,
+    fail,
+    badRequest,
+    success,
+  };
+}
+export type BrowseRequest = Exclude<ReturnType<typeof parseBrowse>, number>;
+
+/** parseArgs treats "-400" as a flag; move bare negative numbers after "--" so they stay positional. */
+function numbersAsPositionals(argv: readonly string[]): string[] {
+  if (argv.includes("--")) return [...argv];
+  const numeric = argv.filter((a) => /^-\d+(\.\d+)?$/.test(a));
+  return numeric.length === 0 ? [...argv] : [...argv.filter((a) => !numeric.includes(a)), "--", ...numeric];
+}

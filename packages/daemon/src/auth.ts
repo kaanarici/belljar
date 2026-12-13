@@ -3,105 +3,27 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import {
   type CdpCompatibilityMode,
   type ControlCapability,
-  type CreateLeaseEgress,
   constantTimeEqualUtf8,
-  type EgressPolicy,
   extractBearerToken,
   findConstantTimeMatch,
   type GrantScope,
   type GrantWire,
   hashScopedToken,
-  isLoopbackHost,
   ROUTER_PRINCIPAL_HEADER,
   verifyRouterPrincipalAssertion,
-  WIRE_LIMITS,
 } from "@belljar/contracts";
-import { parseTargetUrl } from "@belljar/engine";
+import * as ActorPolicy from "./actor-policy.ts";
+
+export type { StoredGrantRecord } from "./actor-policy.ts";
 
 export { extractBearerToken };
 
-interface ActorPolicyConfig {
-  capabilityCeiling?: ControlCapability;
-  allowPublicInternet?: boolean;
-  allowedOrigins?: readonly string[];
-  allowLoopbackOrigins?: readonly string[];
-  allowAnyLoopback?: boolean;
-  maxTtlMs?: number;
-}
-
-interface NormalizedActorPolicy {
-  readonly capabilityCeiling: ControlCapability;
-  readonly allowPublicInternet: boolean;
-  readonly allowedOrigins?: ReadonlySet<string>;
-  readonly allowLoopbackOrigins?: ReadonlySet<string>;
-  readonly allowAnyLoopback: boolean;
-  readonly maxTtlMs: number;
-}
-
-function normalizeActorPolicy(cfg: ActorPolicyConfig): NormalizedActorPolicy {
-  return {
-    capabilityCeiling: cfg.capabilityCeiling ?? "full",
-    allowPublicInternet: cfg.allowPublicInternet ?? true,
-    ...(cfg.allowedOrigins ? { allowedOrigins: new Set(cfg.allowedOrigins) } : {}),
-    ...(cfg.allowLoopbackOrigins ? { allowLoopbackOrigins: new Set(cfg.allowLoopbackOrigins) } : {}),
-    allowAnyLoopback: cfg.allowAnyLoopback ?? false,
-    maxTtlMs: Math.min(
-      WIRE_LIMITS.MAX_TTL_MS,
-      Math.max(WIRE_LIMITS.MIN_TTL_MS, cfg.maxTtlMs ?? WIRE_LIMITS.MAX_TTL_MS),
-    ),
-  };
-}
-
-export interface DaemonApiKeyConfig extends ActorPolicyConfig {
-  keyId?: string;
-  key: string;
-  principalId: string;
-  keyVersion?: number;
-}
-
-export interface AuthenticatedApiKey extends NormalizedActorPolicy {
-  readonly keyId: string;
-  readonly keyHash: string;
-  readonly principalId: string;
-  keyVersion: number;
-  revoked: boolean;
-}
-
-export interface StoredGrantRecord {
-  readonly grantId: string;
-  readonly tokenHash: string;
-  readonly leaseId: string;
-  readonly generation: number;
-  readonly principalId: string;
-  readonly scope: GrantScope;
-  readonly capability: ControlCapability;
-  readonly expiresAtMs: number;
-  readonly creatorKeyId: string;
-  readonly creatorKeyVersion: number;
-  readonly compatibility?: CdpCompatibilityMode;
-  revoked: boolean;
-}
-
-const CAPABILITY_RANK: Record<ControlCapability, number> = {
-  read: 1,
-  interact: 2,
-  full: 3,
-};
-
-export function capabilityExceeds(requested: ControlCapability, ceiling: ControlCapability): boolean {
-  return CAPABILITY_RANK[requested] > CAPABILITY_RANK[ceiling];
-}
-
-export function minCapability(a: ControlCapability, b: ControlCapability): ControlCapability {
-  return CAPABILITY_RANK[a] <= CAPABILITY_RANK[b] ? a : b;
-}
-
-export interface RouterServiceTokenConfig extends ActorPolicyConfig {
+export interface RouterServiceTokenConfig extends ActorPolicy.ActorPolicyConfig {
   tokenId?: string;
   token: string;
 }
 
-interface StoredRouterServiceToken extends NormalizedActorPolicy {
+interface StoredRouterServiceToken extends ActorPolicy.NormalizedActorPolicy {
   readonly tokenId: string;
   readonly rawToken: string;
   readonly tokenHash: string;
@@ -118,17 +40,17 @@ export type GrantEvictionListener = (
 
 export class DaemonAuthStore {
   private readonly bootSecret: Buffer;
-  private readonly apiKeys: AuthenticatedApiKey[] = [];
-  private readonly apiKeysById = new Map<string, AuthenticatedApiKey>();
+  private readonly apiKeys: ActorPolicy.AuthenticatedApiKey[] = [];
+  private readonly apiKeysById = new Map<string, ActorPolicy.AuthenticatedApiKey>();
   private readonly routerServiceTokens: StoredRouterServiceToken[] = [];
   private readonly capacityReaderHashes: string[] = [];
   private readonly adminTokenHashes: string[] = [];
-  private readonly grantsById = new Map<string, StoredGrantRecord>();
+  private readonly grantsById = new Map<string, ActorPolicy.StoredGrantRecord>();
   private readonly grantsByLease = new Map<string, Set<string>>();
   private readonly grantEvictionListeners = new Set<GrantEvictionListener>();
 
   constructor(options: {
-    apiKeys: readonly DaemonApiKeyConfig[];
+    apiKeys: readonly ActorPolicy.DaemonApiKeyConfig[];
     routerServiceTokens?: readonly (string | RouterServiceTokenConfig)[];
     capacityReaderKeys?: readonly string[];
     adminTokens?: readonly string[];
@@ -141,11 +63,11 @@ export class DaemonAuthStore {
     }
     for (const [i, cfg] of options.apiKeys.entries()) {
       const keyId = cfg.keyId?.trim() || `key-${i + 1}`;
-      const record: AuthenticatedApiKey = {
+      const record: ActorPolicy.AuthenticatedApiKey = {
         keyId,
         keyHash: hashScopedToken(cfg.key),
         principalId: cfg.principalId,
-        ...normalizeActorPolicy(cfg),
+        ...ActorPolicy.normalizeActorPolicy(cfg),
         keyVersion: cfg.keyVersion ?? 1,
         revoked: false,
       };
@@ -160,7 +82,7 @@ export class DaemonAuthStore {
         tokenId: cfg.tokenId?.trim() || `router-svc-${i + 1}`,
         rawToken: trimmed,
         tokenHash: hashScopedToken(trimmed),
-        ...normalizeActorPolicy(cfg),
+        ...ActorPolicy.normalizeActorPolicy(cfg),
       });
     }
     for (const key of options.capacityReaderKeys ?? []) {
@@ -193,7 +115,7 @@ export class DaemonAuthStore {
     }
   }
 
-  authenticateApiKey(rawToken: string | undefined): AuthenticatedApiKey | null {
+  authenticateApiKey(rawToken: string | undefined): ActorPolicy.AuthenticatedApiKey | null {
     if (!rawToken) return null;
     const matched = findConstantTimeMatch(hashScopedToken(rawToken), this.apiKeys, (r) => r.keyHash);
     if (!matched || matched.revoked) return null;
@@ -204,7 +126,7 @@ export class DaemonAuthStore {
     rawServiceToken: string | undefined,
     principalHeader: string | null | undefined,
     nowMs = Date.now(),
-  ): AuthenticatedApiKey | null {
+  ): ActorPolicy.AuthenticatedApiKey | null {
     if (!rawServiceToken || !principalHeader || this.routerServiceTokens.length === 0) return null;
     const matched = findConstantTimeMatch(
       hashScopedToken(rawServiceToken),
@@ -215,7 +137,7 @@ export class DaemonAuthStore {
     const verified = verifyRouterPrincipalAssertion(matched.rawToken, principalHeader, nowMs);
     if (!verified) return null;
     const effectiveCeiling = verified.capabilityCeiling
-      ? minCapability(verified.capabilityCeiling, matched.capabilityCeiling)
+      ? ActorPolicy.minCapability(verified.capabilityCeiling, matched.capabilityCeiling)
       : matched.capabilityCeiling;
     return {
       keyId: verified.credentialId,
@@ -232,7 +154,7 @@ export class DaemonAuthStore {
     };
   }
 
-  authenticateRequestActor(req: Request, nowMs = Date.now()): AuthenticatedApiKey | null {
+  authenticateRequestActor(req: Request, nowMs = Date.now()): ActorPolicy.AuthenticatedApiKey | null {
     const token = extractBearerToken(req);
     if (!token) return null;
     const principalHeader = req.headers.get(ROUTER_PRINCIPAL_HEADER);
@@ -287,7 +209,7 @@ export class DaemonAuthStore {
     return `belljar_g1_${meta.grantId}_${mac}`;
   }
 
-  private toGrantWire(rec: StoredGrantRecord, token = this.deriveGrantToken(rec)): GrantWire {
+  private toGrantWire(rec: ActorPolicy.StoredGrantRecord, token = this.deriveGrantToken(rec)): GrantWire {
     return {
       grantId: rec.grantId,
       token,
@@ -317,7 +239,7 @@ export class DaemonAuthStore {
     }
 
     const token = this.deriveGrantToken({ ...params, grantId });
-    const record: StoredGrantRecord = {
+    const record: ActorPolicy.StoredGrantRecord = {
       grantId,
       tokenHash: hashScopedToken(token),
       leaseId: params.leaseId,
@@ -367,7 +289,9 @@ export class DaemonAuthStore {
       scopes?: readonly GrantScope[];
       nowMs?: number;
     } = {},
-  ): { ok: true; grant: StoredGrantRecord } | { ok: false; status: 401 | 403 | 410; reason: string } {
+  ):
+    | { ok: true; grant: ActorPolicy.StoredGrantRecord }
+    | { ok: false; status: 401 | 403 | 410; reason: string } {
     if (!rawToken) {
       return { ok: false, status: 401, reason: "missing_bearer" };
     }
@@ -413,7 +337,7 @@ export class DaemonAuthStore {
     return { ok: true, grant: rec };
   }
 
-  getGrant(grantId: string): StoredGrantRecord | undefined {
+  getGrant(grantId: string): ActorPolicy.StoredGrantRecord | undefined {
     return this.grantsById.get(grantId);
   }
 
@@ -456,67 +380,4 @@ export class DaemonAuthStore {
     }
     return removed;
   }
-}
-
-export function buildPolicyEnforcedEgress(
-  requested: CreateLeaseEgress | undefined,
-  actor: AuthenticatedApiKey,
-): { ok: true; policy: EgressPolicy } | { ok: false; reason: string } {
-  if (!requested) {
-    return { ok: true, policy: {} };
-  }
-  const policy: EgressPolicy = {};
-
-  if (requested.allowPublicInternet) {
-    if (!actor.allowPublicInternet) {
-      return { ok: false, reason: "public_internet_forbidden_by_policy" };
-    }
-    policy.allowPublicInternet = true;
-  }
-
-  if (requested.allowedOrigins && requested.allowedOrigins.length > 0) {
-    const allowed: string[] = [];
-    for (const entry of requested.allowedOrigins) {
-      const parsed = parseTargetUrl(entry);
-      if (!parsed) return { ok: false, reason: "invalid_allowed_origin" };
-      if (isLoopbackHost(parsed.hostname)) {
-        return { ok: false, reason: "loopback_must_use_allowLoopbackOrigins" };
-      }
-      if (actor.allowedOrigins && !actor.allowedOrigins.has(parsed.origin)) {
-        return { ok: false, reason: "origin_exceeds_policy_ceiling" };
-      }
-      allowed.push(parsed.origin);
-    }
-    policy.allowedOrigins = allowed;
-  }
-
-  if (requested.allowLoopbackOrigins && requested.allowLoopbackOrigins.length > 0) {
-    const loopbackAllowed: string[] = [];
-    for (const entry of requested.allowLoopbackOrigins) {
-      const parsed = parseTargetUrl(entry);
-      if (!parsed || !isLoopbackHost(parsed.hostname)) {
-        return { ok: false, reason: "invalid_loopback_origin" };
-      }
-      if (!actor.allowAnyLoopback && !actor.allowLoopbackOrigins?.has(parsed.origin)) {
-        return { ok: false, reason: "loopback_forbidden_by_policy" };
-      }
-      loopbackAllowed.push(parsed.origin);
-    }
-    policy.allowLoopbackOrigins = loopbackAllowed;
-  }
-
-  if (requested.followOffsiteRedirects !== undefined) {
-    policy.followOffsiteRedirects = requested.followOffsiteRedirects;
-  }
-  if (requested.stripResourceTypes !== undefined) {
-    policy.stripResourceTypes = [...requested.stripResourceTypes];
-  }
-  if (requested.maxBytes !== undefined) {
-    policy.maxBytes = requested.maxBytes;
-  }
-  if (requested.readOnly !== undefined) {
-    policy.readOnly = requested.readOnly;
-  }
-
-  return { ok: true, policy };
 }

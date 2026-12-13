@@ -1,18 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CapturedApiExchange, DownloadReceipt } from "@belljar/contracts";
+import {
+  CapturedTraffic,
+  STREAMING_CONTENT_TYPE_PATTERN,
+  type TrackedPendingRequest,
+} from "./captured-traffic.ts";
 import type { CdpSessionBridge } from "./cdp-bridge.ts";
-
-import { redactRecordHeaders, sanitizeJsonValue, sanitizeUrlAndQuery } from "./network-redaction.ts";
+import { redactRecordHeaders, sanitizeUrlAndQuery } from "./network-redaction.ts";
 
 export { redactRecordHeaders, sanitizeJsonValue } from "./network-redaction.ts";
-
-const NON_SETTLE_RESOURCE_TYPES = new Set(["eventsource", "websocket", "media", "ping", "beacon"]);
-const STREAMING_CONTENT_TYPE_PATTERN = /text\/event-stream|application\/x-ndjson|multipart\/x-mixed-replace/i;
-const NON_SETTLE_URL_PATH_PATTERN =
-  /(?:^|\/)(?:analytics|telemetry|beacon|collect|metrics|heartbeat|ping|sse|stream|events)(?:\/|$|\?)/i;
 
 export interface ActionNetworkMark {
   readonly seq: number;
@@ -25,26 +25,6 @@ export interface NetworkIdleFilter {
   readonly sinceMs?: number;
   readonly origin?: string;
   readonly ignoreStreaming?: boolean;
-}
-
-interface TrackedPendingRequest {
-  seq: number;
-  requestId: string;
-  method: string;
-  rawUrl: string;
-  origin: string;
-  resourceType: string;
-  startedAtMs: number;
-  requestHeaders: Record<string, string>;
-  hasAuthHeader: boolean;
-  hasPostData: boolean;
-  postData?: string;
-  status?: number;
-  contentType?: string;
-  responseHeaders: Record<string, string>;
-  isApiCandidate: boolean;
-  isStreaming: boolean;
-  isSettleIgnored: boolean;
 }
 
 interface RecentRequestCompletion {
@@ -65,22 +45,9 @@ interface PendingDownload {
   receivedBytes: number;
 }
 
-function tryParseJson(raw: string): { ok: true; value: unknown } | { ok: false } {
-  const trimmed = raw.trim();
-  if (!trimmed) return { ok: false };
-  if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) return { ok: false };
-  try {
-    return { ok: true, value: JSON.parse(trimmed) };
-  } catch {
-    return { ok: false };
-  }
-}
-
 export class NetworkCapture {
+  private readonly traffic = new CapturedTraffic();
   private readonly bridge: CdpSessionBridge | null;
-  private readonly inFlight = new Map<string, TrackedPendingRequest>();
-  private readonly exchanges: CapturedApiExchange[] = [];
-  private readonly redactedFields = new Set<string>();
   private readonly pendingReads = new Set<Promise<void>>();
   private readonly unsubscribers: Array<() => void> = [];
   private readonly pendingDownloads = new Map<string, PendingDownload>();
@@ -93,8 +60,6 @@ export class NetworkCapture {
 
   private downloadDir: string | null = null;
   private downloadsEnabled = false;
-  private lastActivityMs = Date.now();
-  private reqSeq = 0;
   private readonly recentCompletions: RecentRequestCompletion[] = [];
   private closed = false;
   private readonly canToggleNetwork: boolean;
@@ -126,7 +91,7 @@ export class NetworkCapture {
   async disableNetworkIfIdle(): Promise<boolean> {
     if (!this.canToggleNetwork || !this.bridge || this.closed || !this.networkDomainEnabled) return false;
     if (
-      this.inFlight.size > 0 ||
+      this.traffic.inFlight.size > 0 ||
       this.pendingReads.size > 0 ||
       this.pendingDownloads.size > 0 ||
       this.downloadWaiters.length > 0
@@ -143,12 +108,12 @@ export class NetworkCapture {
   }
 
   get inFlightCount(): number {
-    return this.inFlight.size;
+    return this.traffic.inFlight.size;
   }
 
   markActionStart(origin?: string): ActionNetworkMark {
     return {
-      seq: this.reqSeq,
+      seq: this.traffic.reqSeq,
       startedAtMs: Date.now(),
       ...(origin ? { origin } : {}),
     };
@@ -173,8 +138,8 @@ export class NetworkCapture {
   }
 
   hasPendingSettleRequests(filter?: NetworkIdleFilter): boolean {
-    if (!filter) return this.inFlight.size > 0;
-    for (const req of this.inFlight.values()) {
+    if (!filter) return this.traffic.inFlight.size > 0;
+    for (const req of this.traffic.inFlight.values()) {
       if (this.matchesSettleFilter(req, filter)) return true;
     }
     return false;
@@ -206,7 +171,7 @@ export class NetworkCapture {
   }
 
   get lastNetworkActivityMs(): number {
-    return this.lastActivityMs;
+    return this.traffic.lastActivityMs;
   }
 
   get downloadDirectory(): string | null {
@@ -214,15 +179,15 @@ export class NetworkCapture {
   }
 
   getRedactedFields(): string[] {
-    return [...this.redactedFields].sort();
+    return [...this.traffic.redactedFields].sort();
   }
 
   getApiExchanges(sinceIndex = 0): CapturedApiExchange[] {
-    return this.exchanges.slice(sinceIndex);
+    return this.traffic.exchanges.slice(sinceIndex);
   }
 
   getExchangeCount(): number {
-    return this.exchanges.length;
+    return this.traffic.exchanges.length;
   }
 
   getDownloads(): DownloadReceipt[] {
@@ -270,12 +235,12 @@ export class NetworkCapture {
 
   getInFlightApiRequests(sinceSeq?: number): Array<{ method: string; url: string }> {
     const out: Array<{ method: string; url: string }> = [];
-    for (const req of this.inFlight.values()) {
+    for (const req of this.traffic.inFlight.values()) {
       if (sinceSeq !== undefined && (req.seq <= sinceSeq || req.isStreaming || req.isSettleIgnored)) {
         continue;
       }
       if (req.isApiCandidate && req.status === undefined) {
-        const { url } = sanitizeUrlAndQuery(req.rawUrl, this.redactedFields);
+        const { url } = sanitizeUrlAndQuery(req.rawUrl, this.traffic.redactedFields);
         out.push({ method: req.method, url });
       }
     }
@@ -289,9 +254,9 @@ export class NetworkCapture {
     status: number;
   }> {
     const out: Array<{ method: string; url: string; resourceType: string; status: number }> = [];
-    for (const req of this.inFlight.values()) {
+    for (const req of this.traffic.inFlight.values()) {
       if (req.isApiCandidate && req.status !== undefined) {
-        const { url } = sanitizeUrlAndQuery(req.rawUrl, this.redactedFields);
+        const { url } = sanitizeUrlAndQuery(req.rawUrl, this.traffic.redactedFields);
         out.push({
           method: req.method,
           url,
@@ -307,7 +272,7 @@ export class NetworkCapture {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() <= deadline) {
       let hasInFlightApi = false;
-      for (const req of this.inFlight.values()) {
+      for (const req of this.traffic.inFlight.values()) {
         if (req.isApiCandidate) {
           hasInFlightApi = true;
           break;
@@ -335,7 +300,7 @@ export class NetworkCapture {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() <= deadline) {
       if (!filter) {
-        if (this.inFlight.size === 0 && Date.now() - this.lastActivityMs >= idleMs) {
+        if (this.traffic.inFlight.size === 0 && Date.now() - this.traffic.lastActivityMs >= idleMs) {
           await this.flushPendingBodies(Math.min(300, Math.max(50, deadline - Date.now())));
           return true;
         }
@@ -352,18 +317,18 @@ export class NetworkCapture {
   }
 
   private attachListeners(bridge: CdpSessionBridge): void {
-    const offReq = this.observeRequests(bridge);
+    const offReq = this.traffic.observeRequests(bridge);
 
     const offRes = bridge.on("Network.responseReceived", (params) => {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
-      const tracked = this.inFlight.get(requestId);
+      const tracked = this.traffic.inFlight.get(requestId);
       const res = params.response as
         | { status?: number; headers?: Record<string, string>; mimeType?: string }
         | undefined;
       if (!tracked || !res) return;
 
       const { headers, redacted } = redactRecordHeaders(res.headers ?? {});
-      for (const field of redacted) this.redactedFields.add(field);
+      for (const field of redacted) this.traffic.redactedFields.add(field);
 
       const contentType = headers["content-type"] ?? res.mimeType ?? "";
       tracked.status = res.status;
@@ -376,32 +341,32 @@ export class NetworkCapture {
       if (contentType.toLowerCase().includes("json")) {
         tracked.isApiCandidate = true;
       }
-      this.lastActivityMs = Date.now();
+      this.traffic.lastActivityMs = Date.now();
     });
 
     const offDone = bridge.on("Network.loadingFinished", (params) => {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
-      const tracked = this.inFlight.get(requestId);
+      const tracked = this.traffic.inFlight.get(requestId);
       if (!tracked) return;
-      this.inFlight.delete(requestId);
+      this.traffic.inFlight.delete(requestId);
       this.recordCompletion(tracked);
-      this.lastActivityMs = Date.now();
+      this.traffic.lastActivityMs = Date.now();
 
       if (!tracked.isApiCandidate || this.closed) return;
       const encodedLen = typeof params.encodedDataLength === "number" ? params.encodedDataLength : 0;
-      const task = this.captureExchangeBodies(bridge, tracked, encodedLen).catch(() => {});
+      const task = this.traffic.captureExchangeBodies(bridge, tracked, encodedLen).catch(() => {});
       this.pendingReads.add(task);
       void task.finally(() => this.pendingReads.delete(task));
     });
 
     const offFail = bridge.on("Network.loadingFailed", (params) => {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
-      const tracked = this.inFlight.get(requestId);
+      const tracked = this.traffic.inFlight.get(requestId);
       if (tracked) {
-        this.inFlight.delete(requestId);
+        this.traffic.inFlight.delete(requestId);
         this.recordCompletion(tracked);
       }
-      this.lastActivityMs = Date.now();
+      this.traffic.lastActivityMs = Date.now();
     });
 
     const handleDownloadBegin = (params: Record<string, unknown>) => {
@@ -476,142 +441,6 @@ export class NetworkCapture {
       offDlBeginPage,
       offDlProgPage,
     );
-  }
-
-  private observeRequests(bridge: CdpSessionBridge) {
-    return bridge.on("Network.requestWillBeSent", (params) => {
-      const requestId = typeof params.requestId === "string" ? params.requestId : "";
-      const req = params.request as
-        | {
-            url?: string;
-            method?: string;
-            headers?: Record<string, string>;
-            hasPostData?: boolean;
-            postData?: string;
-          }
-        | undefined;
-      if (!requestId || !req?.url) return;
-      if (req.url.startsWith("data:") || req.url.startsWith("blob:")) return;
-
-      const resourceType = String(params.type ?? "Other").toLowerCase();
-      const { headers, redacted, hasAuthHeader } = redactRecordHeaders(req.headers ?? {});
-      for (const field of redacted) this.redactedFields.add(field);
-
-      let parsedOrigin = "";
-      let parsedPath = "";
-      try {
-        const parsed = new URL(req.url);
-        parsedOrigin = parsed.origin;
-        parsedPath = parsed.pathname;
-      } catch {
-        // ignore invalid URL
-      }
-
-      const acceptHeader = headers.accept ?? "";
-      const isStreaming =
-        resourceType === "eventsource" ||
-        resourceType === "websocket" ||
-        STREAMING_CONTENT_TYPE_PATTERN.test(acceptHeader);
-      const isSettleIgnored =
-        isStreaming ||
-        NON_SETTLE_RESOURCE_TYPES.has(resourceType) ||
-        NON_SETTLE_URL_PATH_PATTERN.test(parsedPath);
-
-      this.reqSeq += 1;
-      this.lastActivityMs = Date.now();
-      this.inFlight.set(requestId, {
-        seq: this.reqSeq,
-        requestId,
-        method: (req.method ?? "GET").toUpperCase(),
-        rawUrl: req.url,
-        origin: parsedOrigin,
-        resourceType,
-        startedAtMs: Date.now(),
-        requestHeaders: headers,
-        hasAuthHeader,
-        hasPostData: Boolean(req.hasPostData),
-        ...(typeof req.postData === "string" ? { postData: req.postData } : {}),
-        responseHeaders: {},
-        isApiCandidate: resourceType === "xhr" || resourceType === "fetch",
-        isStreaming,
-        isSettleIgnored,
-      });
-    });
-  }
-
-  private async captureExchangeBodies(
-    bridge: CdpSessionBridge,
-    tracked: TrackedPendingRequest,
-    encodedLen: number,
-  ): Promise<void> {
-    let rawResponseBody = "";
-    try {
-      const resBody = await bridge.send<{ body?: string; base64Encoded?: boolean }>(
-        "Network.getResponseBody",
-        { requestId: tracked.requestId },
-      );
-      if (typeof resBody.body === "string") {
-        rawResponseBody = resBody.base64Encoded
-          ? Buffer.from(resBody.body, "base64").toString("utf8")
-          : resBody.body;
-      }
-    } catch {
-      // Body may be unavailable for empty 204/304 or redirected responses.
-    }
-
-    let rawRequestBody = tracked.postData;
-    if (tracked.hasPostData && !rawRequestBody) {
-      try {
-        const postRes = await bridge.send<{ postData?: string }>("Network.getRequestPostData", {
-          requestId: tracked.requestId,
-        });
-        rawRequestBody = postRes.postData;
-      } catch {
-        // ignore
-      }
-    }
-
-    const parsedResponse = tryParseJson(rawResponseBody);
-    const isJson = (tracked.contentType ?? "").toLowerCase().includes("json") || parsedResponse.ok;
-    if (!isJson && tracked.resourceType !== "xhr" && tracked.resourceType !== "fetch") {
-      return;
-    }
-
-    const sanitizedResponse = parsedResponse.ok
-      ? sanitizeJsonValue(parsedResponse.value, this.redactedFields)
-      : rawResponseBody.length > 0
-        ? rawResponseBody.slice(0, 4_096)
-        : undefined;
-
-    let sanitizedRequest: unknown;
-    if (rawRequestBody) {
-      const parsedReq = tryParseJson(rawRequestBody);
-      sanitizedRequest = parsedReq.ok
-        ? sanitizeJsonValue(parsedReq.value, this.redactedFields)
-        : rawRequestBody.slice(0, 2_048);
-    }
-
-    const { url, origin, pathname, queryParams } = sanitizeUrlAndQuery(tracked.rawUrl, this.redactedFields);
-    const status = tracked.status ?? 0;
-
-    this.exchanges.push({
-      requestId: tracked.requestId,
-      method: tracked.method,
-      url,
-      origin,
-      pathname,
-      queryParams,
-      status,
-      contentType: tracked.contentType ?? "application/octet-stream",
-      requestHeaders: tracked.requestHeaders,
-      responseHeaders: tracked.responseHeaders,
-      ...(sanitizedRequest !== undefined ? { requestBody: sanitizedRequest } : {}),
-      ...(sanitizedResponse !== undefined ? { responseBody: sanitizedResponse } : {}),
-      responseBytes: rawResponseBody ? Buffer.byteLength(rawResponseBody, "utf8") : encodedLen,
-      durationMs: Math.max(0, Date.now() - tracked.startedAtMs),
-      authRequired: tracked.hasAuthHeader || status === 401 || status === 403,
-      capturedAtMs: Date.now(),
-    });
   }
 
   close(): void {

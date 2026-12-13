@@ -1,33 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
+import type * as Contracts from "@belljar/contracts";
 import {
   ActionUnknownAfterDispatchError,
   ControlAuthError,
-  type ControlCapability,
-  type ControlStateView,
   canonicalWireJson,
   EgressRefusedError,
   LeaseExpiredError,
-  type OpName,
-  type OpReply,
-  type OpRequest,
-  type SessionMetaDelta,
-  type SnapshotWire,
   StaleGenerationError,
   TabError,
   WIRE_LIMITS,
-  type WireErrorCode,
 } from "@belljar/contracts";
 import { CdpConnectionClosedError } from "@belljar/engine";
 import { ActionRefusalError, type RuntimeSession } from "@belljar/runtime";
 
 export class DaemonHttpError extends Error {
   readonly status: number;
-  readonly code: WireErrorCode;
+  readonly code: Contracts.WireErrorCode;
   readonly reason?: string;
   readonly retryAfterMs?: number;
 
-  constructor(status: number, code: WireErrorCode, reason?: string, retryAfterMs?: number) {
+  constructor(status: number, code: Contracts.WireErrorCode, reason?: string, retryAfterMs?: number) {
     super(reason ? `${code}: ${reason}` : code);
     this.name = "DaemonHttpError";
     this.status = status;
@@ -37,7 +30,7 @@ export class DaemonHttpError extends Error {
   }
 }
 
-const READ_ALLOWED_OPS = new Set<OpName>([
+const READ_ALLOWED_OPS = new Set<Contracts.OpName>([
   "snapshot",
   "exportApiSpec",
   "prepareReceipt",
@@ -50,9 +43,9 @@ const READ_ALLOWED_OPS = new Set<OpName>([
   "tabList",
 ]);
 
-const FULL_ONLY_OPS = new Set<OpName>(["controlEvaluateIsolated"]);
+const FULL_ONLY_OPS = new Set<Contracts.OpName>(["controlEvaluateIsolated"]);
 
-const STATEFUL_SERIALIZED_OPS = new Set<OpName>([
+const STATEFUL_SERIALIZED_OPS = new Set<Contracts.OpName>([
   "goto",
   "snapshot",
   "act",
@@ -67,16 +60,16 @@ const STATEFUL_SERIALIZED_OPS = new Set<OpName>([
   "tabClose",
 ]);
 
-const STATE_VIEW_OPS = new Set<OpName>(["goto", "act", "run", "tabOpen", "tabSwitch", "tabClose"]);
+const STATE_VIEW_OPS = new Set<Contracts.OpName>(["goto", "act", "run", "tabOpen", "tabSwitch", "tabClose"]);
 const INLINE_STATE_VIEW_BYTES = 2 * 1024 * 1024;
 const TRACE_STATE_VIEW_BYTES = 6 * 1024 * 1024;
 
 const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
 
 /** Builds the control state view, keeping the newest evidence that fits in maxBytes (truncated: true if trimmed). */
-export function buildBoundedStateView(runtime: RuntimeSession, maxBytes: number): ControlStateView {
+export function buildBoundedStateView(runtime: RuntimeSession, maxBytes: number): Contracts.ControlStateView {
   const lastMainDocumentStatus = runtime.control.getLastMainDocumentStatus?.();
-  const view: ControlStateView = {
+  const view: Contracts.ControlStateView = {
     networkReceipts: runtime.control.networkReceipts(),
     bytesByResourceType: runtime.control.bytesByResourceType(),
     ...(lastMainDocumentStatus !== undefined ? { lastMainDocumentStatus } : {}),
@@ -94,7 +87,7 @@ export function buildBoundedStateView(runtime: RuntimeSession, maxBytes: number)
   ];
   const keep = lists.map(() => new Set<number>());
   const trim = <T>(list: readonly T[], li: number): T[] => list.filter((_, i) => keep[li]?.has(i));
-  const build = (): ControlStateView => ({
+  const build = (): Contracts.ControlStateView => ({
     ...view,
     networkReceipts: trim(view.networkReceipts, 1),
     flightTrace: { ...view.flightTrace, actions: trim(actions, 0), network: trim(network, 2) },
@@ -123,8 +116,8 @@ export function buildBoundedStateView(runtime: RuntimeSession, maxBytes: number)
 interface CachedOpEntry {
   argsHash: string;
   byteSize: number;
-  promise?: Promise<OpReply>;
-  completed?: OpReply;
+  promise?: Promise<Contracts.OpReply>;
+  completed?: Contracts.OpReply;
   completedAtMs?: number;
 }
 
@@ -151,7 +144,7 @@ export class LeaseOpLane {
     this.maxOutputBytes = options.maxOutputBytes ?? WIRE_LIMITS.MAX_JSON_OUTPUT_BYTES;
   }
 
-  buildMetaDelta(runtime: RuntimeSession): SessionMetaDelta {
+  buildMetaDelta(runtime: RuntimeSession): Contracts.SessionMetaDelta {
     this.metaSeq += 1;
     const handoff = runtime.handoff();
     const events = handoff.events();
@@ -220,7 +213,7 @@ export class LeaseOpLane {
 
   private async invoke(
     runtime: RuntimeSession,
-    request: OpRequest,
+    request: Contracts.OpRequest,
     idempotencyKey?: string,
   ): Promise<unknown> {
     switch (request.op) {
@@ -229,7 +222,7 @@ export class LeaseOpLane {
       }
       case "snapshot": {
         const snap = await runtime.snapshot(request.args);
-        const wire: SnapshotWire = {
+        const wire: Contracts.SnapshotWire = {
           snapshotId: snap.snapshotId,
           url: snap.url,
           title: snap.title,
@@ -336,11 +329,11 @@ export class LeaseOpLane {
     runtime: RuntimeSession;
     generation: number;
     grantId: string;
-    capability: ControlCapability;
-    request: OpRequest;
+    capability: Contracts.ControlCapability;
+    request: Contracts.OpRequest;
     idempotencyKey?: string;
     assertAuthorized: () => void;
-  }): Promise<OpReply> {
+  }): Promise<Contracts.OpReply> {
     const { runtime, generation, grantId, capability, request, idempotencyKey, assertAuthorized } = params;
 
     assertAuthorized();
@@ -383,7 +376,7 @@ export class LeaseOpLane {
       }
     }
 
-    const execute = async (): Promise<OpReply> => {
+    const execute = async (): Promise<Contracts.OpReply> => {
       assertAuthorized();
       let value: unknown;
       try {
@@ -397,8 +390,8 @@ export class LeaseOpLane {
       }
 
       assertAuthorized();
-      const reply: OpReply = {
-        value: value as OpReply["value"],
+      const reply: Contracts.OpReply = {
+        value: value as Contracts.OpReply["value"],
         meta: this.buildMetaDelta(runtime),
       };
 
@@ -421,7 +414,7 @@ export class LeaseOpLane {
       return reply;
     };
 
-    const runOp = (): Promise<OpReply> =>
+    const runOp = (): Promise<Contracts.OpReply> =>
       STATEFUL_SERIALIZED_OPS.has(request.op) ? this.runSerialized(execute) : execute();
 
     if (!cacheKey) {

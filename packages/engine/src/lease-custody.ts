@@ -1,131 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
+import type * as Contracts from "@belljar/contracts";
 import {
-  type AcquireResult,
   attachInternalReadyToken,
-  type CapacityV1,
-  type ControlAttachOptions,
   ControlAuthError,
-  type ControlCapability,
   ControlTokenStore,
-  type HostAdmissionSnapshot,
-  type IssueControlTokenOptions,
   LeaseStateMachine,
-  type LeaseStatus,
-  type PendingLease,
-  type ReadinessReceipt,
-  type ReadyLease,
-  type ReadyResult,
-  type RetirementReason,
-  type RetirementReceipt,
   readInternalReadyToken,
-  type ScopedControlToken,
-  type SessionSpec,
   StaleGenerationError,
-  sanitizeRetirementReceipt,
-  type TerminalOutcome,
   UnconfirmedProcessExitError,
 } from "@belljar/contracts";
-import { QuietBrowserControl, type QuietBrowserControlOptions } from "./control.ts";
+import { QuietBrowserControl } from "./control.ts";
+import * as LeaseCapacity from "./lease-capacity.ts";
+import { evictRetired, leaseStatus } from "./lease-status.ts";
 
-/** Lease bookkeeping shared by every provider; slot custody fields live on the provider's extension. */
-export interface LeaseRecordBase {
-  readonly spec: SessionSpec;
-  readonly requestId: string;
-  readonly machine: LeaseStateMachine;
-  readiness?: ReadinessReceipt;
-  ownerControl?: QuietBrowserControl;
-  ownerAttaching: boolean;
-  observerControls: Set<QuietBrowserControl>;
-  workerAutoAttachOff?: () => void;
-  deadlineTimer?: ReturnType<typeof setTimeout>;
-  endingPromise?: Promise<RetirementReceipt>;
-  reapedReceipt?: RetirementReceipt;
-}
-
-/** Slot-specific CDP wiring a provider hands to `QuietBrowserControl.attach`. */
-export type SlotControlBinding = Pick<
-  QuietBrowserControlOptions,
-  | "cdp"
-  | "sessionId"
-  | "broker"
-  | "preEnabled"
-  | "initialMainFrameId"
-  | "userAgent"
-  | "renderProfile"
-  | "identity"
-  | "secretVault"
-  | "onExfilAttempt"
->;
-
-export interface LeaseRetirement<R extends LeaseRecordBase> {
-  /** Runs after tokens and the state machine are revoked, before controls close. */
-  fence(record: R, leaseId: string, reason: RetirementReason): void | Promise<void>;
-  /**
-   * Destroys or retains the slot and releases admission, returning the reaped pid.
-   * Must keep slot references on failure so a retried `end()` still owns the teardown.
-   */
-  release(record: R, reason: RetirementReason): Promise<number | undefined>;
-}
-
-export type AcquireWindow =
-  | { readonly ok: false; readonly refusal: AcquireResult }
-  | { readonly ok: true; readonly nowMs: number; readonly deadlineMs: number };
-
-export function refuseAcquire(requestId: string, reason: string, retryAfterMs?: number): AcquireResult {
-  return {
-    ok: false,
-    outcome: "capacity_refused",
-    requestId,
-    reason,
-    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-  };
-}
-
-export function capacityFromAdmission(
-  snap: HostAdmissionSnapshot,
-  fields: Pick<
-    CapacityV1,
-    "nodeId" | "bootId" | "state" | "engineDigest" | "isolation" | "renderModes" | "warmSlots"
-  > & { maxConcurrent: number },
-): CapacityV1 {
-  const { maxConcurrent, ...rest } = fields;
-  return {
-    ...rest,
-    sampledAtMs: Date.now(),
-    activeSlots: snap.slots.active,
-    maxActiveSlots: snap.config.maxActiveSlots ?? maxConcurrent,
-    freeMemoryMiB: snap.usage.availableMemoryMiB,
-    freeCores: snap.usage.availableCores,
-    coldCost: {
-      memoryMiB: snap.config.perLeaseActiveMemoryMiB,
-      cores: snap.config.perLeaseActiveCores,
-    },
-    warmPromotionCost: {
-      memoryMiB: Math.max(0, snap.config.perLeaseActiveMemoryMiB - snap.config.perLeaseWarmMemoryMiB),
-      cores: Math.max(
-        0,
-        Number((snap.config.perLeaseActiveCores - snap.config.perLeaseWarmCores).toFixed(4)),
-      ),
-    },
-    egressCapabilities: { readOnly: true, allowLoopbackOrigins: true },
-  };
-}
-
-/** Coalesces concurrent teardowns of one slot; a failed attempt clears the cache so a retry re-runs it. */
-export function singleFlightTeardown<T>(
-  holder: { destroyPromise?: Promise<T> },
-  run: () => Promise<T>,
-): Promise<T> {
-  if (holder.destroyPromise) return holder.destroyPromise;
-  const tracked: Promise<T> = run().catch((error: unknown) => {
-    if (holder.destroyPromise === tracked) {
-      holder.destroyPromise = undefined;
-    }
-    throw error;
-  });
-  holder.destroyPromise = tracked;
-  return tracked;
-}
+export type { LeaseRecordBase } from "./lease-capacity.ts";
 
 const DEADLINE_RETRY_BASE_MS = 250;
 const DEADLINE_RETRY_MAX_MS = 30_000;
@@ -134,16 +22,19 @@ const DEADLINE_RETRY_MAX_MS = 30_000;
  * Lease custody core shared by `LocalLeaseProvider` and `FirecrackerLeaseProvider`: lease table,
  * scoped control tokens, single-owner attach, deadline enforcement, and coalesced retirement.
  */
-export class LeaseCustody<R extends LeaseRecordBase> {
+export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
   readonly leases = new Map<string, R>();
   readonly tokens = new ControlTokenStore();
   activeCount = 0;
   private closing = false;
   /** Deadline teardowns that are retrying: `attempt` settles with the in-flight or next attempt. */
-  private readonly deadlineRetries = new Map<R, { wake: () => void; attempt: Promise<RetirementReceipt> }>();
+  private readonly deadlineRetries = new Map<
+    R,
+    { wake: () => void; attempt: Promise<Contracts.RetirementReceipt> }
+  >();
 
   constructor(
-    private readonly retirement: LeaseRetirement<R>,
+    private readonly retirement: LeaseCapacity.LeaseRetirement<R>,
     private readonly controlTokenTtlMs?: number,
   ) {}
 
@@ -156,34 +47,38 @@ export class LeaseCustody<R extends LeaseRecordBase> {
   }
 
   window(
-    spec: SessionSpec,
+    spec: Contracts.SessionSpec,
     requestId: string,
     deadlineMs: number,
     gate: { closed: boolean; maxConcurrent: number },
-  ): AcquireWindow {
+  ): LeaseCapacity.AcquireWindow {
     if (gate.closed) {
-      return { ok: false, refusal: refuseAcquire(requestId, "provider_closed") };
+      return { ok: false, refusal: LeaseCapacity.refuseAcquire(requestId, "provider_closed") };
     }
     if (this.activeCount >= gate.maxConcurrent) {
       return {
         ok: false,
-        refusal: refuseAcquire(requestId, `max_concurrent_reached (${gate.maxConcurrent})`, 250),
+        refusal: LeaseCapacity.refuseAcquire(
+          requestId,
+          `max_concurrent_reached (${gate.maxConcurrent})`,
+          250,
+        ),
       };
     }
     const nowMs = Date.now();
     const effectiveDeadline = Math.min(spec.deadlineMs, deadlineMs);
     if (effectiveDeadline <= nowMs) {
-      return { ok: false, refusal: refuseAcquire(requestId, "deadline_already_expired") };
+      return { ok: false, refusal: LeaseCapacity.refuseAcquire(requestId, "deadline_already_expired") };
     }
     return { ok: true, nowMs, deadlineMs: effectiveDeadline };
   }
 
   newRecord(
     leaseId: string,
-    spec: SessionSpec,
+    spec: Contracts.SessionSpec,
     requestId: string,
     window: { nowMs: number; deadlineMs: number },
-  ): LeaseRecordBase {
+  ): LeaseCapacity.LeaseRecordBase {
     return {
       spec: { ...spec, deadlineMs: window.deadlineMs },
       requestId,
@@ -199,7 +94,7 @@ export class LeaseCustody<R extends LeaseRecordBase> {
   }
 
   /** Registers a pending lease and arms host-side deadline enforcement so unreadied leases cannot pin capacity. */
-  track(leaseId: string, record: R): AcquireResult {
+  track(leaseId: string, record: R): Contracts.AcquireResult {
     this.leases.set(leaseId, record);
     this.activeCount += 1;
     const snap = record.machine.snapshot();
@@ -224,12 +119,12 @@ export class LeaseCustody<R extends LeaseRecordBase> {
 
   /** Transitions to `ready` and issues the owner token bound to the rebound generation. */
   issueReady(
-    lease: PendingLease,
+    lease: Contracts.PendingLease,
     record: R,
     generation: number,
     nowMs: number,
-    receipt: ReadinessReceipt,
-  ): ReadyResult {
+    receipt: Contracts.ReadinessReceipt,
+  ): Contracts.ReadyResult {
     record.machine.transition("ready", generation, nowMs);
     record.readiness = receipt;
     const controlToken = this.tokens.issue({
@@ -242,7 +137,7 @@ export class LeaseCustody<R extends LeaseRecordBase> {
       leaseDeadlineMs: record.spec.deadlineMs,
       nowMs,
     });
-    const readyLease: ReadyLease = attachInternalReadyToken(
+    const readyLease: Contracts.ReadyLease = attachInternalReadyToken(
       {
         leaseId: lease.leaseId,
         requestId: lease.requestId,
@@ -274,61 +169,17 @@ export class LeaseCustody<R extends LeaseRecordBase> {
     }
   }
 
-  getLeaseStatus(leaseId: string): LeaseStatus | undefined {
-    const record = this.leases.get(leaseId);
-    if (!record) return undefined;
-    const snap = record.machine.snapshot();
-    const status: LeaseStatus = {
-      leaseId: snap.leaseId,
-      generation: snap.generation,
-      state: snap.state,
-      deadlineMs: snap.deadlineMs,
-    };
-    if ((snap.state === "ready" || snap.state === "leased") && record.readiness) {
-      status.ready = {
-        lease: {
-          leaseId: snap.leaseId,
-          requestId: record.requestId,
-          principalId: record.spec.principalId,
-          generation: snap.generation,
-          state: snap.state,
-          acquiredAtMs: snap.createdAtMs,
-          readyAtMs: record.readiness.reboundAtMs,
-          deadlineMs: snap.deadlineMs,
-        },
-        receipt: record.readiness,
-      };
-    }
-    if (record.reapedReceipt) {
-      status.retirement = sanitizeRetirementReceipt(record.reapedReceipt);
-    }
-    return status;
+  getLeaseStatus(leaseId: string): Contracts.LeaseStatus | undefined {
+    return leaseStatus(this.leases.get(leaseId));
   }
-
   evictRetiredLeases(olderThanMs = 15 * 60_000, maxRetained = 2_048): number {
-    const cutoff = Date.now() - Math.max(0, olderThanMs);
-    const retired: Array<{ leaseId: string; reapedAtMs: number }> = [];
-    for (const [leaseId, record] of this.leases) {
-      if (record.machine.state === "reaped" && record.reapedReceipt) {
-        retired.push({ leaseId, reapedAtMs: record.reapedReceipt.reapedAtMs });
-      }
-    }
-    retired.sort((a, b) => a.reapedAtMs - b.reapedAtMs);
-    let evicted = 0;
-    for (const entry of retired) {
-      if (entry.reapedAtMs < cutoff || retired.length - evicted > maxRetained) {
-        this.leases.delete(entry.leaseId);
-        evicted += 1;
-      }
-    }
-    return evicted;
+    return evictRetired(this.leases, olderThanMs, maxRetained);
   }
-
   issueControlToken(
     leaseId: string,
     generation: number,
-    options: IssueControlTokenOptions,
-  ): ScopedControlToken {
+    options: Contracts.IssueControlTokenOptions,
+  ): Contracts.ScopedControlToken {
     const record = this.require(leaseId);
     record.machine.assertGeneration(generation);
     record.machine.assertNotExpired();
@@ -370,10 +221,10 @@ export class LeaseCustody<R extends LeaseRecordBase> {
    * and re-checks lease state and token liveness after the async attach before publishing the control.
    */
   async attachControl(
-    lease: ReadyLease,
-    capability: ControlCapability,
-    options: ControlAttachOptions,
-    bind: (record: R) => SlotControlBinding,
+    lease: Contracts.ReadyLease,
+    capability: Contracts.ControlCapability,
+    options: Contracts.ControlAttachOptions,
+    bind: (record: R) => LeaseCapacity.SlotControlBinding,
   ): Promise<QuietBrowserControl> {
     const record = this.require(lease.leaseId);
     record.machine.assertGeneration(lease.generation);
@@ -459,7 +310,11 @@ export class LeaseCustody<R extends LeaseRecordBase> {
     return record;
   }
 
-  async end(leaseId: string, generation: number, reason: RetirementReason): Promise<RetirementReceipt> {
+  async end(
+    leaseId: string,
+    generation: number,
+    reason: Contracts.RetirementReason,
+  ): Promise<Contracts.RetirementReceipt> {
     const record = this.leases.get(leaseId);
     if (!record) {
       throw new StaleGenerationError(leaseId, generation, -1);
@@ -478,7 +333,7 @@ export class LeaseCustody<R extends LeaseRecordBase> {
       reason === "deadline_expired"
         ? this.performEndUntilReaped(leaseId, record, generation, reason)
         : this.performEnd(leaseId, record, generation, reason);
-    const ending: Promise<RetirementReceipt> = run.catch((error: unknown) => {
+    const ending: Promise<Contracts.RetirementReceipt> = run.catch((error: unknown) => {
       if (record.endingPromise === ending) {
         record.endingPromise = undefined;
       }
@@ -489,7 +344,7 @@ export class LeaseCustody<R extends LeaseRecordBase> {
   }
 
   /** Ends every unreaped lease for provider shutdown, collecting failures instead of short-circuiting. */
-  endAll(reason: RetirementReason, errors: unknown[]): Promise<void>[] {
+  endAll(reason: Contracts.RetirementReason, errors: unknown[]): Promise<void>[] {
     this.closing = true;
     for (const retry of this.deadlineRetries.values()) retry.wake();
     for (const record of this.leases.values()) {
@@ -532,10 +387,10 @@ export class LeaseCustody<R extends LeaseRecordBase> {
     leaseId: string,
     record: R,
     generation: number,
-    reason: RetirementReason,
-  ): Promise<RetirementReceipt> {
+    reason: Contracts.RetirementReason,
+  ): Promise<Contracts.RetirementReceipt> {
     const settle = () => {
-      const next = Promise.withResolvers<RetirementReceipt>();
+      const next = Promise.withResolvers<Contracts.RetirementReceipt>();
       next.promise.catch(() => {});
       return next;
     };
@@ -582,8 +437,8 @@ export class LeaseCustody<R extends LeaseRecordBase> {
     leaseId: string,
     record: R,
     generation: number,
-    reason: RetirementReason,
-  ): Promise<RetirementReceipt> {
+    reason: Contracts.RetirementReason,
+  ): Promise<Contracts.RetirementReceipt> {
     this.fenceAuthority(leaseId, record, generation);
     await this.retirement.fence(record, leaseId, reason);
 
@@ -600,7 +455,7 @@ export class LeaseCustody<R extends LeaseRecordBase> {
     const reapedPid = await this.retirement.release(record, reason);
     this.activeCount = Math.max(0, this.activeCount - 1);
 
-    const outcome: TerminalOutcome =
+    const outcome: Contracts.TerminalOutcome =
       reason === "deadline_expired"
         ? "lease_expired"
         : reason === "egress_violation"
@@ -609,7 +464,7 @@ export class LeaseCustody<R extends LeaseRecordBase> {
     const receipt = record.machine.reap(generation, reason, outcome, reapedPid);
     clearTimeout(record.deadlineTimer);
     record.deadlineTimer = undefined;
-    const fullReceipt: RetirementReceipt = {
+    const fullReceipt: Contracts.RetirementReceipt = {
       ...receipt,
       ...(trace ? { trace: { ...trace, endedAtMs: receipt.reapedAtMs, terminalOutcome: outcome } } : {}),
     };

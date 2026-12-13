@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { EgressPolicy } from "@belljar/contracts";
-import type { DnsResolver } from "./dns-policy-proxy.ts";
+import type { DnsResolver } from "./dns-resolver.ts";
 
 export type FirecrackerEgressTransport = "vsock_connect" | "netns_tap";
 

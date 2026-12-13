@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 export { percentile, runWarmPoolBenchmark } from "./bench.ts";
-export {
-  computeFileSha256Streaming,
-  resolveStartupAcceptLanguages,
-  toChromeAcceptLanguagesPref,
-} from "./chrome.ts";
+export { resolveStartupAcceptLanguages, toChromeAcceptLanguagesPref } from "./chrome.ts";
+export { computeFileSha256Streaming } from "./chrome-binary.ts";
 export { getGuardedControlBridge } from "./control.ts";
 export {
   buildSnapshotExpression,
@@ -24,13 +21,13 @@ export {
 export {
   type AcquireWindow,
   capacityFromAdmission,
-  LeaseCustody,
   type LeaseRecordBase,
   type LeaseRetirement,
   refuseAcquire,
   type SlotControlBinding,
   singleFlightTeardown,
-} from "./lease-custody.ts";
+} from "./lease-capacity.ts";
+export { LeaseCustody } from "./lease-custody.ts";
 export {
   buildDetectHandoffExpression,
   buildReadOnlyProbeExpression,

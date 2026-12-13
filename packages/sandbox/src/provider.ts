@@ -1,29 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type * as Contracts from "@belljar/contracts";
+import { type HostAdmissionController, IncompleteCloseError } from "@belljar/contracts";
 import {
-  type AcquireResult,
-  type BrowserControl,
-  type CapacityV1,
-  type ControlAttachOptions,
-  type ControlCapability,
-  HostAdmissionController,
-  type HostAdmissionOptions,
-  type HostAdmissionSnapshot,
-  IncompleteCloseError,
-  type IssueControlTokenOptions,
-  type LeaseProvider,
-  type LeaseStatus,
-  type PendingLease,
-  type ReadyLease,
-  type ReadyResult,
-  type RetirementReason,
-  type RetirementReceipt,
-  type ScopedControlToken,
-  type SessionSpec,
-} from "@belljar/contracts";
-import { capacityFromAdmission, LeaseCustody, refuseAcquire } from "@belljar/engine/internal";
+  capacityFromAdmission,
+  LeaseCustody,
+  refuseAcquire,
+  singleFlightTeardown,
+} from "@belljar/engine/internal";
 import { acquireHostLock, defaultHostLockDir, type HostLock } from "./host-lock.ts";
 import { type HostReclaimAdapter, type HostReclaimReport, reclaimHost } from "./host-reclaim.ts";
 import { type ActiveSandboxLease, LeaseBinder } from "./lease-binding.ts";
@@ -31,15 +18,11 @@ import { ManifestVerificationError, type SignedCohortManifest, verifyCohortManif
 import { MicroVmHost, type MicroVmSlot } from "./microvm.ts";
 import { validateNetnsEgressPolicy } from "./netns-egress.ts";
 import type { PrewarmAssetsOptions, PrewarmAssetsResult } from "./prewarm.ts";
-import {
-  detectHostCapacity,
-  type FirecrackerBootStrategy,
-  type FirecrackerLeaseProviderOptions,
-  MIN_FIRECRACKER_MEM_SIZE_MIB,
-  type SandboxReadinessTrace,
-} from "./provider-types.ts";
+import * as Provider from "./provider-types.ts";
+import { vmAdmission } from "./vm-admission.ts";
 import type { VmCgroupConfig } from "./vm-cgroup.ts";
-import { GUEST_INIT_PROTOCOL } from "./vsock-protocol.ts";
+import { retireVm, sealRevokedSlot } from "./vm-retirement.ts";
+import { GUEST_INIT_PROTOCOL } from "./vsock-transport.ts";
 import { WarmPool } from "./warm-pool.ts";
 
 export { defaultHostLockDir, HOST_LOCK_FILE, HostLockHeldError } from "./host-lock.ts";
@@ -64,24 +47,12 @@ export interface OrphanReconcileReport extends HostReclaimReport {
   readonly dirs: string[];
 }
 
-/** Measured idle PSS of a warm Chrome 159 microVM (768 MiB guest); a base-snapshot pool VM measures ~510 MiB. */
-const MEASURED_WARM_VM_PSS_MIB = 625;
-
-/** Host RAM / CPU come from `detectHostCapacity()`; per-lease memory from `memSizeMib` (see constructor). */
-const FIRECRACKER_HOST_ADMISSION_DEFAULTS = {
-  ramReserveFraction: 0.2,
-  cpuReserveFraction: 0.3,
-  maxConcurrentRefills: 2,
-  perLeaseActiveCores: 0.45,
-  perLeaseWarmCores: 0.01,
-} satisfies HostAdmissionOptions;
-
-export class FirecrackerLeaseProvider implements LeaseProvider {
+export class FirecrackerLeaseProvider implements Contracts.LeaseProvider {
   private readonly manifest: SignedCohortManifest;
   private readonly manifestPublicKeyPem: string;
   private readonly verifyManifestFilesOnDisk: boolean;
   private readonly expectedCpuTemplate?: string;
-  private readonly bootStrategy: FirecrackerBootStrategy;
+  private readonly bootStrategy: Provider.FirecrackerBootStrategy;
   private readonly memSizeMib: number;
   private readonly maxConcurrent: number;
   private readonly runtimeDir: string;
@@ -96,19 +67,18 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
   private readonly custody: LeaseCustody<ActiveSandboxLease>;
   private readonly pool: WarmPool;
   private closing = false;
-  private closed = false;
-  #closePromise: Promise<void> | null = null;
+  readonly #shutdown: { destroyPromise?: Promise<void> } = {};
 
-  constructor(options: FirecrackerLeaseProviderOptions) {
+  constructor(options: Provider.FirecrackerLeaseProviderOptions) {
     this.manifest = options.manifest;
     this.manifestPublicKeyPem = options.manifestPublicKeyPem;
     this.verifyManifestFilesOnDisk = options.verifyManifestFilesOnDisk ?? false;
     this.expectedCpuTemplate = options.expectedCpuTemplate;
     this.bootStrategy = options.bootStrategy ?? "cold_vm";
     const requestedMemSizeMib = options.memSizeMib ?? 2048;
-    if (requestedMemSizeMib < MIN_FIRECRACKER_MEM_SIZE_MIB) {
+    if (requestedMemSizeMib < Provider.MIN_FIRECRACKER_MEM_SIZE_MIB) {
       throw new RangeError(
-        `Firecracker memSizeMib must be at least ${MIN_FIRECRACKER_MEM_SIZE_MIB} MiB (received ${requestedMemSizeMib} MiB; 512 MiB OOM-kills Chrome 159)`,
+        `Firecracker memSizeMib must be at least ${Provider.MIN_FIRECRACKER_MEM_SIZE_MIB} MiB (received ${requestedMemSizeMib} MiB; 512 MiB OOM-kills Chrome 159)`,
       );
     }
     this.memSizeMib = requestedMemSizeMib;
@@ -125,7 +95,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
           // Fence a live netns session before awaiting control closures so an in-flight unseal() cannot commit.
           this.vms.sealNetnsPermanently(record.slot ?? record.preclaimedWarmSlot)?.catch(() => {});
         },
-        release: (record) => this.retireVm(record),
+        release: (record) => retireVm(record, this.vms, this.admission, this.pool),
       },
       options.controlTokenTtlMs,
     );
@@ -141,21 +111,8 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
     this.hostReclaimAdapter = options.hostReclaimAdapter;
     this.vmCgroup = options.vmCgroup;
 
-    if (options.admission instanceof HostAdmissionController) {
-      this.admission = options.admission;
-    } else {
-      // An active guest may dirty all of its RAM; an idle warm / pool VM is charged its measured PSS.
-      this.admission = new HostAdmissionController({
-        ...FIRECRACKER_HOST_ADMISSION_DEFAULTS,
-        ...detectHostCapacity(),
-        perLeaseActiveMemoryMiB: this.memSizeMib,
-        perLeaseWarmMemoryMiB: Math.min(this.memSizeMib, MEASURED_WARM_VM_PSS_MIB),
-        maxActiveSlots: this.maxConcurrent,
-        ...options.admission,
-      });
-    }
-
-    const isClosing = () => this.closing || this.closed;
+    this.admission = vmAdmission(options, this.memSizeMib, this.maxConcurrent);
+    const isClosing = () => this.closing;
     this.vms = new MicroVmHost(options, {
       runtimeDir: this.runtimeDir,
       memSizeMib: this.memSizeMib,
@@ -198,10 +155,10 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
 
   /** Snapshot directories still on disk (the base snapshot while it lives). */
   get liveSnapshotDirs(): string[] {
-    return this.vms.liveSnapshotDirs;
+    return this.vms.snapshots.liveSnapshotDirs;
   }
 
-  getAdmissionSnapshot(): HostAdmissionSnapshot {
+  getAdmissionSnapshot(): Contracts.HostAdmissionSnapshot {
     return this.admission.getAdmissionSnapshot();
   }
 
@@ -234,7 +191,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
     return this.pool.warmup(count);
   }
 
-  getLeaseStatus(leaseId: string): LeaseStatus | undefined {
+  getLeaseStatus(leaseId: string): Contracts.LeaseStatus | undefined {
     return this.custody.getLeaseStatus(leaseId);
   }
 
@@ -246,7 +203,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
     nodeId: string,
     bootId: string,
     state: "accepting" | "draining" | "unhealthy" = this.pool.stopped ? "draining" : "accepting",
-  ): CapacityV1 {
+  ): Contracts.CapacityV1 {
     return capacityFromAdmission(this.admission.getAdmissionSnapshot(), {
       nodeId,
       bootId,
@@ -259,7 +216,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
     });
   }
 
-  getSandboxTrace(leaseId: string): SandboxReadinessTrace | undefined {
+  getSandboxTrace(leaseId: string): Provider.SandboxReadinessTrace | undefined {
     return this.custody.leases.get(leaseId)?.sandboxTrace;
   }
 
@@ -286,9 +243,13 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
     };
   }
 
-  async acquire(spec: SessionSpec, requestId: string, deadlineMs: number): Promise<AcquireResult> {
+  async acquire(
+    spec: Contracts.SessionSpec,
+    requestId: string,
+    deadlineMs: number,
+  ): Promise<Contracts.AcquireResult> {
     const window = this.custody.window(spec, requestId, deadlineMs, {
-      closed: this.closed || this.closing,
+      closed: this.closing,
       maxConcurrent: this.maxConcurrent,
     });
     if (!window.ok) return window.refusal;
@@ -315,7 +276,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
     return result;
   }
 
-  async ready(lease: PendingLease): Promise<ReadyResult> {
+  async ready(lease: Contracts.PendingLease): Promise<Contracts.ReadyResult> {
     const record = this.custody.require(lease.leaseId);
 
     const readyStartPerf = performance.now();
@@ -373,7 +334,6 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
       // return the untouched sealed VM back to the warm pool so invalid requests cannot drain warm inventory.
       if (
         record.preclaimedWarmSlot &&
-        !this.closed &&
         !this.closing &&
         record.machine.state === "pending" &&
         record.preclaimedWarmSlot.vmm.isAlive()
@@ -406,14 +366,14 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
    * Every lease restores a private CoW clone of it and launches a brand-new Chrome inside.
    */
   prepareBaseSnapshot(): Promise<void> {
-    return this.vms.ensureBaseSnapshot().then(() => {});
+    return this.vms.snapshots.ensureBaseSnapshot().then(() => {});
   }
 
   issueControlToken(
     leaseId: string,
     generation: number,
-    options: IssueControlTokenOptions,
-  ): ScopedControlToken {
+    options: Contracts.IssueControlTokenOptions,
+  ): Contracts.ScopedControlToken {
     return this.custody.issueControlToken(leaseId, generation, options);
   }
 
@@ -422,10 +382,10 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
   }
 
   openControl(
-    lease: ReadyLease,
-    capability: ControlCapability,
-    options: ControlAttachOptions = {},
-  ): Promise<BrowserControl> {
+    lease: Contracts.ReadyLease,
+    capability: Contracts.ControlCapability,
+    options: Contracts.ControlAttachOptions = {},
+  ): Promise<Contracts.BrowserControl> {
     return this.custody.attachControl(lease, capability, options, (record) => {
       if (!record.slot?.cdp || !record.slot.sessionId) {
         throw new Error(`Lease ${lease.leaseId} has no bound microVM control session`);
@@ -444,64 +404,15 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
   async revokeLease(leaseId: string, generation: number): Promise<void> {
     const record = this.custody.revoke(leaseId, generation);
     const slot = record?.slot ?? record?.preclaimedWarmSlot;
-    if (!slot) return;
-    if (slot.egress.transport === "vsock_connect") {
-      slot.egress.listener.seal();
-    }
-    slot.broker.revoke();
-    slot.cdp?.close();
-    slot.controlSession.close();
-    const sealTask = this.vms.sealNetnsPermanently(slot);
-    if (!sealTask) return;
-    try {
-      await sealTask;
-    } finally {
-      if (slot.pendingSealPromise === sealTask) {
-        slot.pendingSealPromise = undefined;
-      }
-    }
+    return sealRevokedSlot(slot, this.vms);
   }
 
-  end(leaseId: string, generation: number, reason: RetirementReason): Promise<RetirementReceipt> {
+  end(
+    leaseId: string,
+    generation: number,
+    reason: Contracts.RetirementReason,
+  ): Promise<Contracts.RetirementReceipt> {
     return this.custody.end(leaseId, generation, reason);
-  }
-
-  private async retireVm(record: ActiveSandboxLease): Promise<number | undefined> {
-    let reapedPid: number | undefined;
-    let slot = record.slot ?? record.preclaimedWarmSlot;
-    if (!slot && record.bootPromise) {
-      const pendingBoot = record.bootPromise;
-      try {
-        const booted = await pendingBoot;
-        record.slot = booted;
-        slot = booted;
-      } catch {
-        // Boot failed before producing a live VM slot; safe to release admission below.
-      } finally {
-        if (record.bootPromise === pendingBoot) {
-          record.bootPromise = undefined;
-        }
-      }
-    }
-    if (!slot && record.slot) {
-      slot = record.slot;
-    }
-    if (slot) {
-      reapedPid = await this.vms.destroySlot(slot);
-      // Clear slot references ONLY after destroySlot succeeds so failed teardown retries retain custody.
-      if (record.slot === slot) record.slot = undefined;
-      if (record.preclaimedWarmSlot === slot) record.preclaimedWarmSlot = undefined;
-    } else if (record.unreapedCleanup) {
-      reapedPid = await this.vms.destroyOrphan(record.unreapedCleanup);
-      record.unreapedCleanup = undefined;
-    }
-
-    if (record.activeAdmissionId) {
-      this.admission.releaseSlot(record.activeAdmissionId);
-      record.activeAdmissionId = undefined;
-    }
-    this.pool.scheduleRefill();
-    return reapedPid;
   }
 
   /**
@@ -525,36 +436,21 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
     const preserveDirs = report.survivingWorkDirs.length > 0 ? new Set(report.survivingWorkDirs) : undefined;
     return {
       ...report,
-      dirs: [...this.vms.reconcileWorkDirs(preserveDirs), ...this.vms.reconcileSnapshotDirs()],
+      dirs: [...this.vms.reconcileWorkDirs(preserveDirs), ...this.vms.snapshots.reconcileSnapshotDirs()],
     };
   }
 
   close(): Promise<void> {
-    if (this.closed) return Promise.resolve();
-    if (this.#closePromise) return this.#closePromise;
-    this.closing = true;
-    this.pool.stop();
-    const run = this.performClose().then(
-      () => {
-        this.closed = true;
-        if (this.#closePromise === run) {
-          this.#closePromise = null;
-        }
-      },
-      (error) => {
-        if (this.#closePromise === run) {
-          this.#closePromise = null;
-        }
-        throw error;
-      },
-    );
-    this.#closePromise = run;
-    return run;
+    return singleFlightTeardown(this.#shutdown, () => {
+      this.closing = true;
+      this.pool.stop();
+      return this.performClose();
+    });
   }
 
   private async performClose(): Promise<void> {
     const pendingRefills = this.pool.pending();
-    const baseSnapshot = this.vms.pendingBaseSnapshot;
+    const baseSnapshot = this.vms.snapshots.pendingBaseSnapshot;
     if (baseSnapshot) pendingRefills.push(baseSnapshot);
     await Promise.allSettled(pendingRefills);
 
@@ -572,7 +468,7 @@ export class FirecrackerLeaseProvider implements LeaseProvider {
       );
     }
     await Promise.all(tasks);
-    this.vms.releaseBaseSnapshot();
+    this.vms.snapshots.releaseBaseSnapshot();
 
     if (errors.length > 0) {
       throw new IncompleteCloseError("FirecrackerLeaseProvider", errors);

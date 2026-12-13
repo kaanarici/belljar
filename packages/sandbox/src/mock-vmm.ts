@@ -10,7 +10,8 @@ import {
   type MockGuest,
 } from "./mock-guest.ts";
 import type { SpawnVmmRequest, VmmProcessHandle, VmmSpawner } from "./provider-types.ts";
-import { type GuestPrewarmRequest, VSOCK_EGRESS_PORT } from "./vsock-protocol.ts";
+import type { GuestPrewarmRequest } from "./vsock-protocol.ts";
+import { VSOCK_EGRESS_PORT } from "./vsock-transport.ts";
 
 export type { MockFirecrackerBehavior, MockFirecrackerInstance };
 

@@ -6,21 +6,14 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSy
 import net from "node:net";
 import { join } from "node:path";
 import { isProcessAlive } from "@belljar/engine";
-import { DnsPolicyProxy, type DnsResolver } from "./dns-policy-proxy.ts";
+import { DnsPolicyProxy } from "./dns-policy-proxy.ts";
+import type { DnsResolver } from "./dns-resolver.ts";
 import { assertPort, netnsExec } from "./netns-nft.ts";
-import type {
-  NetnsCommandInvocation,
-  NetnsSubnetAllocation,
-  NetnsSystemAdapter,
-  NetnsTeardownStepFailure,
-  NetnsTunnelHandle,
-  NetnsUnderlayPeer,
-  NetnsUpstreamExitConfig,
-} from "./netns-types.ts";
+import type * as Netns from "./netns-types.ts";
 
-type DirectNatExit = Extract<NetnsUpstreamExitConfig, { mode: "direct_nat" }>;
-type WireGuardExit = Extract<NetnsUpstreamExitConfig, { mode: "wireguard" }>;
-type Socks5TunnelExit = Extract<NetnsUpstreamExitConfig, { mode: "socks5_tunnel" }>;
+type DirectNatExit = Extract<Netns.NetnsUpstreamExitConfig, { mode: "direct_nat" }>;
+type WireGuardExit = Extract<Netns.NetnsUpstreamExitConfig, { mode: "wireguard" }>;
+type Socks5TunnelExit = Extract<Netns.NetnsUpstreamExitConfig, { mode: "socks5_tunnel" }>;
 
 /** An upstream exit whose underlay peer was validated and resolved before any kernel state was touched. */
 export type PreparedUpstreamExit =
@@ -28,20 +21,20 @@ export type PreparedUpstreamExit =
   | {
       readonly mode: "wireguard";
       readonly exit: WireGuardExit;
-      readonly underlayPeer: NetnsUnderlayPeer;
+      readonly underlayPeer: Netns.NetnsUnderlayPeer;
       /** Config piped to `wg setconf`, with a hostname `Endpoint` rewritten to the resolved IP. */
       readonly wgConfig: string;
     }
   | {
       readonly mode: "socks5_tunnel";
       readonly exit: Socks5TunnelExit;
-      readonly underlayPeer: NetnsUnderlayPeer;
+      readonly underlayPeer: Netns.NetnsUnderlayPeer;
     };
 
 /** Upstream-exit resources that need explicit teardown (the netns delete does not remove them). */
 export interface UpstreamExitCustody {
   tempConfigPath?: string;
-  tunnelHandle?: NetnsTunnelHandle;
+  tunnelHandle?: Netns.NetnsTunnelHandle;
 }
 
 /** Parses `[Peer] Endpoint = <host>:<port>` from a WireGuard configuration file. */
@@ -128,8 +121,8 @@ async function resolveUnderlayIpv4(host: string, resolver?: DnsResolver): Promis
 }
 
 export async function prepareUpstreamExit(
-  exit: NetnsUpstreamExitConfig,
-  adapter: NetnsSystemAdapter,
+  exit: Netns.NetnsUpstreamExitConfig,
+  adapter: Netns.NetnsSystemAdapter,
   resolver?: DnsResolver,
 ): Promise<PreparedUpstreamExit> {
   if (exit.mode === "direct_nat") return { mode: exit.mode, exit };
@@ -215,8 +208,8 @@ function buildTun2ProxyConfig(tunName: string, mtu: number, exit: Socks5TunnelEx
  * config is piped via stdin, SOCKS5 credentials go to a `0600` temp file recorded in `custody` before writing.
  */
 export async function configureUpstreamExit(
-  adapter: NetnsSystemAdapter,
-  subnet: NetnsSubnetAllocation,
+  adapter: Netns.NetnsSystemAdapter,
+  subnet: Netns.NetnsSubnetAllocation,
   upstream: PreparedUpstreamExit,
   tempDir: string,
   custody: UpstreamExitCustody,
@@ -285,7 +278,7 @@ export async function configureUpstreamExit(
 /** Kills the tunnel (confirming exit) and zero-wipes its config; failed steps stay in `custody` for retry. */
 export async function releaseUpstreamExit(
   custody: UpstreamExitCustody,
-  failures: NetnsTeardownStepFailure[],
+  failures: Netns.NetnsTeardownStepFailure[],
 ): Promise<void> {
   const tunnel = custody.tunnelHandle;
   if (tunnel) {
@@ -339,9 +332,9 @@ function wipeAndUnlinkFile(filePath: string): void {
     throw wipeErr;
   }
 }
-export function createDefaultSystemAdapter(): NetnsSystemAdapter {
+export function createDefaultSystemAdapter(): Netns.NetnsSystemAdapter {
   return {
-    exec(invocation: NetnsCommandInvocation): Promise<{ stdout: string; stderr: string }> {
+    exec(invocation: Netns.NetnsCommandInvocation): Promise<{ stdout: string; stderr: string }> {
       return new Promise((resolvePromise, rejectPromise) => {
         const child = spawn(invocation.command, [...invocation.args], {
           stdio: [invocation.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
@@ -372,7 +365,7 @@ export function createDefaultSystemAdapter(): NetnsSystemAdapter {
         }
       });
     },
-    async spawnTunnel(invocation): Promise<NetnsTunnelHandle> {
+    async spawnTunnel(invocation): Promise<Netns.NetnsTunnelHandle> {
       const child: ChildProcess = spawn(
         "ip",
         ["netns", "exec", invocation.netnsName, invocation.command, ...invocation.args],

@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import {
-  type ActionStep,
-  ActionUnknownAfterDispatchError,
-  type BatchRunOptions,
-  type BrowserControl,
-  ControlAuthError,
-  LeaseExpiredError,
-  type StepReceipt,
-  type TerminalOutcome,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
+import { ActionUnknownAfterDispatchError, ControlAuthError, LeaseExpiredError } from "@belljar/contracts";
 import { CdpConnectionClosedError } from "@belljar/engine";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import type { NetworkCapture } from "../network-capture.ts";
@@ -17,13 +9,7 @@ import { type ActionWindow, evaluateInput, evaluateScript, type StepResult } fro
 import type { ResolvedHumanizeConfig } from "./humanize.ts";
 import { executeExtract, executeHistory, executeWaitFor, refScopeFor, runReadOnlyProbe } from "./page-ops.ts";
 import { createCrossDocNavTracker, disconnectActionObserver } from "./settle.ts";
-import {
-  ActionRefusalError,
-  assertHumanDidNotInterfere,
-  type ExecutorContext,
-  getStepSnapshotId,
-  getStepTarget,
-} from "./target.ts";
+import * as Target from "./target.ts";
 
 export function isTransportBreakError(error: unknown, bridge: CdpSessionBridge | null): boolean {
   if (bridge?.isClosed) return true;
@@ -39,21 +25,21 @@ export function isTransportBreakError(error: unknown, bridge: CdpSessionBridge |
   return false;
 }
 
-export function isInput(step: ActionStep) {
+export function isInput(step: Contracts.ActionStep) {
   return stepKinds[step.op] === "input";
 }
 
 export interface BatchContext {
-  control: BrowserControl;
+  control: Contracts.BrowserControl;
   bridge: CdpSessionBridge | null;
   capture: NetworkCapture;
-  options: BatchRunOptions;
-  ctx: ExecutorContext;
+  options: Contracts.BatchRunOptions;
+  ctx: Target.ExecutorContext;
   humanize: ResolvedHumanizeConfig | null;
 }
 
 export interface BatchProgress {
-  outcome: TerminalOutcome;
+  outcome: Contracts.TerminalOutcome;
   lastHttpStatus: number | undefined;
   settledMeta: StepResult["settledMeta"];
 }
@@ -67,7 +53,7 @@ interface StepAttempt extends BatchContext, ActionWindow {
 }
 
 async function performStep(
-  step: ActionStep,
+  step: Contracts.ActionStep,
   attempt: StepAttempt,
   targeting: StepTargeting,
   progress: BatchProgress,
@@ -160,22 +146,22 @@ async function performStep(
 export async function executeStep(
   env: BatchContext,
   progress: BatchProgress,
-  step: ActionStep,
+  step: Contracts.ActionStep,
   index: number,
   last: boolean,
-): Promise<StepReceipt> {
+): Promise<Contracts.StepReceipt> {
   const { control, bridge, capture, options, ctx } = env;
   const started = performance.now();
-  const target = getStepTarget(step);
-  const pinnedSnapshotId = getStepSnapshotId(step, options.snapshotId);
+  const target = Target.getStepTarget(step);
+  const pinnedSnapshotId = Target.getStepSnapshotId(step, options.snapshotId);
   const rawOp = step && typeof step === "object" ? (step as { op?: unknown }).op : undefined;
   const base = () => ({
     index,
-    op: (typeof rawOp === "string" ? rawOp : "unknown") as ActionStep["op"],
+    op: (typeof rawOp === "string" ? rawOp : "unknown") as Contracts.ActionStep["op"],
     ...(target !== undefined ? { target } : {}),
     durationMs: Math.max(1, Math.round(performance.now() - started)),
   });
-  const refuse = (error: ActionRefusalError): StepReceipt => {
+  const refuse = (error: Target.ActionRefusalError): Contracts.StepReceipt => {
     if (options.throwOnRefusal) throw error;
     return {
       ...base(),
@@ -191,7 +177,7 @@ export async function executeStep(
       rawOp === undefined
         ? "Action step is missing required 'op' field"
         : `Unsupported action op: ${String(rawOp)}`;
-    return refuse(new ActionRefusalError("unsupported_op", msg));
+    return refuse(new Target.ActionRefusalError("unsupported_op", msg));
   }
   const kind = stepKinds[step.op];
   if (control.role === "observer" && kind !== "read") {
@@ -211,7 +197,7 @@ export async function executeStep(
 
   const startHumanSeq = ctx.getHumanInteractionSeq?.() ?? 0;
   const checkInterference = () =>
-    assertHumanDidNotInterfere(ctx, startHumanSeq, options.expectedHumanInteractionSeq);
+    Target.assertHumanDidNotInterfere(ctx, startHumanSeq, options.expectedHumanInteractionSeq);
   const attempt: StepAttempt = {
     ...env,
     pinnedSnapshotId,
@@ -232,7 +218,7 @@ export async function executeStep(
     if (pinnedSnapshotId !== undefined && ctx.getLatestSnapshotId) {
       const latest = ctx.getLatestSnapshotId();
       if (latest !== pinnedSnapshotId) {
-        throw new ActionRefusalError(
+        throw new Target.ActionRefusalError(
           "stale_snapshot",
           `Snapshot ${pinnedSnapshotId} is stale (current is ${latest})`,
         );
@@ -258,7 +244,7 @@ export async function executeStep(
   } catch (error) {
     if (error instanceof ControlAuthError) throw error;
     await disconnectActionObserver(ctl);
-    if (error instanceof ActionRefusalError) return refuse(error);
+    if (error instanceof Target.ActionRefusalError) return refuse(error);
     const msg = error instanceof Error ? error.message : String(error);
     // Navigation may report uncertainty in a receipt even when the channel is still open.
     const transportLost = attempt.dispatched && isTransportBreakError(error, bridge);

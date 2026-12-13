@@ -13,4 +13,4 @@ export {
   FirecrackerLeaseProvider,
   type FirecrackerLeaseProviderOptions,
 } from "./provider.ts";
-export { GUEST_INIT_PROTOCOL, GuestRebindError } from "./vsock-protocol.ts";
+export { GUEST_INIT_PROTOCOL, GuestRebindError } from "./vsock-transport.ts";

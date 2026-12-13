@@ -1,12 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { isProcessAlive } from "@belljar/engine";
-import {
-  type SpawnVmmRequest,
-  UnreapedVmmBootError,
-  type VmmProcessHandle,
-  type VmmSpawner,
-} from "./provider-types.ts";
+import * as Provider from "./provider-types.ts";
 import type { VmCgroup, VmCgroupPlacer } from "./vm-cgroup.ts";
 
 export interface ReapableProcess {
@@ -60,7 +55,7 @@ function waitForPathExists(filePath: string, isAlive: () => boolean, timeoutMs: 
 
 export function buildFirecrackerSpawnCommand(
   binaryPath: string,
-  req: Pick<SpawnVmmRequest, "apiSocketPath" | "id" | "netnsName">,
+  req: Pick<Provider.SpawnVmmRequest, "apiSocketPath" | "id" | "netnsName">,
   platform: NodeJS.Platform = process.platform,
 ): { command: string; args: string[] } {
   const fcArgs = ["--api-sock", req.apiSocketPath, "--id", req.id];
@@ -74,8 +69,8 @@ export function createRealFirecrackerSpawner(
   binaryPath: string,
   apiSocketTimeoutMs = 5_000,
   placeInCgroup?: VmCgroupPlacer,
-): VmmSpawner {
-  return async (req: SpawnVmmRequest): Promise<VmmProcessHandle> => {
+): Provider.VmmSpawner {
+  return async (req: Provider.SpawnVmmRequest): Promise<Provider.VmmProcessHandle> => {
     const spec = buildFirecrackerSpawnCommand(binaryPath, req);
     const child = spawn(spec.command, spec.args, {
       cwd: req.workDir,
@@ -119,7 +114,7 @@ export function createRealFirecrackerSpawner(
         cgroup,
       );
 
-    const handle: VmmProcessHandle = {
+    const handle: Provider.VmmProcessHandle = {
       id: req.id,
       pid,
       apiSocketPath: req.apiSocketPath,
@@ -135,7 +130,7 @@ export function createRealFirecrackerSpawner(
     } catch (error) {
       const reapRes = await killAndReap().catch(() => ({ exited: false }));
       if (!reapRes.exited) {
-        throw new UnreapedVmmBootError(handle, error);
+        throw new Provider.UnreapedVmmBootError(handle, error);
       }
       throw error;
     }

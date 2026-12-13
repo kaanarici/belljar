@@ -2,7 +2,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { isProcessAlive } from "@belljar/engine";
-import { isLinuxResourceAbsentError } from "./netns-nft.ts";
+import { isLinuxResourceAbsentError } from "./host-filter.ts";
 import type { NetnsCommandInvocation, NetnsTeardownStepFailure } from "./netns-types.ts";
 import { createDefaultSystemAdapter } from "./netns-upstream.ts";
 import { reclaimVmCgroups, type VmCgroupConfig } from "./vm-cgroup.ts";

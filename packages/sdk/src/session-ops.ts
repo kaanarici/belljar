@@ -1,45 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
-import {
-  type ActionRefusalReason,
-  type ActionStep,
-  type ActOptions,
-  type ActReceipt,
-  attachSnapshotHelpers,
-  type BatchActionReceipt,
-  type BatchRunOptions,
-  type CapturedApiExchange,
-  type DownloadReceipt,
-  type EgressMeteringStats,
-  EgressRefusedError,
-  type ExportedApiSpec,
-  type FlightTrace,
-  type HandoffDetection,
-  type HandoffEvent,
-  type HandoffReason,
-  type HandoffState,
-  type JavaScriptDialogEvent,
-  type JavaScriptDialogPolicy,
-  type NavigateOptions,
-  type NavigateResult,
-  type NetworkReceipt,
-  type PageSnapshot,
-  type PortableSessionState,
-  type ProfileBundleData,
-  type RecordingManifest,
-  type ScreencastRecordingOptions,
-  type ScriptOptions,
-  type ScriptResult,
-  type SignedEvidenceReceipt,
-  type SnapshotOptions,
-  type TabInfo,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
+import { attachSnapshotHelpers, EgressRefusedError } from "@belljar/contracts";
 import {
   ActionRefusalError,
   executeSandboxedScript,
   type HandoffController,
   type IssueReceiptOptions,
-  type RuntimeSession,
   type SessionTraceHandle,
   type SessionTraceOptions,
   signPreparedReceiptEvidence,
@@ -52,7 +19,7 @@ import {
   type RemoteBrowserControl,
   RemoteHttpError,
   UnsupportedRemoteOperationError,
-} from "./remote-provider.ts";
+} from "./remote-control.ts";
 
 export type SessionHandoff = Pick<
   HandoffController,
@@ -66,131 +33,79 @@ export interface SessionOpsFacade {
   readonly humanInteractionSeq: number;
   readonly latestSnapshotId: number;
   readonly isNetworkDomainEnabled: boolean;
-  goto(url: string, options?: NavigateOptions): Promise<NavigateResult>;
-  snapshot(options?: SnapshotOptions): Promise<PageSnapshot>;
-  dialogs(): JavaScriptDialogEvent[];
-  setDialogPolicy(policy: JavaScriptDialogPolicy): void;
+  goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult>;
+  snapshot(options?: Contracts.SnapshotOptions): Promise<Contracts.PageSnapshot>;
+  dialogs(): Contracts.JavaScriptDialogEvent[];
+  setDialogPolicy(policy: Contracts.JavaScriptDialogPolicy): void;
   cookieHeader(url: string): Promise<string | undefined>;
   watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void>;
   startTraceRecording(options?: SessionTraceOptions): SessionTraceHandle;
-  tabs(): Promise<TabInfo[]>;
-  openTab(url?: string): Promise<TabInfo>;
-  switchTab(targetId: string): Promise<TabInfo>;
+  tabs(): Promise<Contracts.TabInfo[]>;
+  openTab(url?: string): Promise<Contracts.TabInfo>;
+  switchTab(targetId: string): Promise<Contracts.TabInfo>;
   closeTab(targetId: string): Promise<void>;
-  act(step: ActionStep, options?: ActOptions): Promise<ActReceipt>;
-  run(steps: readonly ActionStep[], options?: BatchRunOptions): Promise<BatchActionReceipt>;
-  script<T = unknown>(code: string, options?: ScriptOptions): Promise<ScriptResult<T>>;
-  receipts(): NetworkReceipt[];
-  egressMeteringStats(): EgressMeteringStats | null;
-  apiExchanges(): CapturedApiExchange[];
-  exportApiSpec(): Promise<ExportedApiSpec>;
-  detectHandoff(): Promise<HandoffDetection>;
+  act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt>;
+  run(
+    steps: readonly Contracts.ActionStep[],
+    options?: Contracts.BatchRunOptions,
+  ): Promise<Contracts.BatchActionReceipt>;
+  script<T = unknown>(code: string, options?: Contracts.ScriptOptions): Promise<Contracts.ScriptResult<T>>;
+  receipts(): Contracts.NetworkReceipt[];
+  egressMeteringStats(): Contracts.EgressMeteringStats | null;
+  apiExchanges(): Contracts.CapturedApiExchange[];
+  exportApiSpec(): Promise<Contracts.ExportedApiSpec>;
+  detectHandoff(): Promise<Contracts.HandoffDetection>;
   handoff(): SessionHandoff;
   enableDownloads(): Promise<string | null>;
-  waitForDownload(timeoutMs?: number): Promise<DownloadReceipt>;
-  downloads(): DownloadReceipt[];
+  waitForDownload(timeoutMs?: number): Promise<Contracts.DownloadReceipt>;
+  downloads(): Contracts.DownloadReceipt[];
   screenshot(): Promise<Uint8Array>;
-  startRecording(options?: ScreencastRecordingOptions): Promise<RecordingManifest>;
-  stopRecording(): Promise<RecordingManifest>;
-  exportRecording(destDir: string): RecordingManifest;
-  recordingManifest(): RecordingManifest;
-  issueSignedReceipt(options: IssueReceiptOptions): Promise<SignedEvidenceReceipt>;
-  flightTrace(): FlightTrace;
+  startRecording(options?: Contracts.ScreencastRecordingOptions): Promise<Contracts.RecordingManifest>;
+  stopRecording(): Promise<Contracts.RecordingManifest>;
+  exportRecording(destDir: string): Contracts.RecordingManifest;
+  recordingManifest(): Contracts.RecordingManifest;
+  issueSignedReceipt(options: IssueReceiptOptions): Promise<Contracts.SignedEvidenceReceipt>;
+  flightTrace(): Contracts.FlightTrace;
   captureProfileData(allowedOrigins?: readonly string[]): Promise<{
-    data: ProfileBundleData;
+    data: Contracts.ProfileBundleData;
     allowedOrigins: string[];
   }>;
-  restoreProfileData(data: ProfileBundleData, allowedOrigins?: readonly string[]): Promise<void>;
+  restoreProfileData(data: Contracts.ProfileBundleData, allowedOrigins?: readonly string[]): Promise<void>;
   recordHumanInteraction(seq?: number): number;
   close(): Promise<void>;
-}
-
-export function createLocalSessionOps(runtime: RuntimeSession): SessionOpsFacade {
-  return {
-    isRemote: false,
-    get downloadDirectory() {
-      return runtime.downloadDirectory;
-    },
-    get recordingDirectory() {
-      return runtime.recordingDirectory;
-    },
-    get humanInteractionSeq() {
-      return runtime.humanInteractionSeq;
-    },
-    get latestSnapshotId() {
-      return runtime.latestSnapshotId;
-    },
-    get isNetworkDomainEnabled() {
-      return runtime.isNetworkDomainEnabled;
-    },
-    goto: (url, options) => runtime.goto(url, options),
-    snapshot: (options) => runtime.snapshot(options),
-    dialogs: () => runtime.dialogs(),
-    setDialogPolicy: (policy) => runtime.setDialogPolicy(policy),
-    cookieHeader: (url) => runtime.cookieHeader(url),
-    watch: (options) => runtime.watch(options),
-    startTraceRecording: (options) => runtime.startTraceRecording(options),
-    tabs: () => runtime.tabs(),
-    openTab: (url) => runtime.openTab(url),
-    switchTab: (targetId) => runtime.switchTab(targetId),
-    closeTab: (targetId) => runtime.closeTab(targetId),
-    act: (step, options) => runtime.act(step, options),
-    run: (steps, options) => runtime.run(steps, options),
-    script: (code, options) => runtime.script(code, options),
-    receipts: () => runtime.receipts(),
-    egressMeteringStats: () => runtime.egressMeteringStats(),
-    apiExchanges: () => runtime.apiExchanges(),
-    exportApiSpec: () => runtime.exportApiSpec(),
-    detectHandoff: () => runtime.detectHandoff(),
-    handoff: () => runtime.handoff(),
-    enableDownloads: () => runtime.enableDownloads(),
-    waitForDownload: (timeoutMs) => runtime.waitForDownload(timeoutMs),
-    downloads: () => runtime.downloads(),
-    screenshot: () => runtime.screenshot(),
-    startRecording: (options) => runtime.startRecording(options),
-    stopRecording: () => runtime.stopRecording(),
-    exportRecording: (destDir) => runtime.exportRecording(destDir),
-    recordingManifest: () => runtime.recordingManifest(),
-    issueSignedReceipt: (options) => runtime.issueSignedReceipt(options),
-    flightTrace: () => runtime.flightTrace(),
-    captureProfileData: (allowedOrigins) => runtime.captureProfileData(allowedOrigins),
-    restoreProfileData: (data, allowedOrigins) => runtime.restoreProfileData(data, allowedOrigins),
-    recordHumanInteraction: (seq) => runtime.recordHumanInteraction(seq),
-    close: () => runtime.close(),
-  };
 }
 
 class RemoteHandoffController implements SessionHandoff {
   constructor(private readonly control: RemoteBrowserControl) {}
 
-  get state(): HandoffState {
+  get state(): Contracts.HandoffState {
     return this.control.meta.handoffState;
   }
 
-  events(): HandoffEvent[] {
+  events(): Contracts.HandoffEvent[] {
     return [...(this.control.meta.recentHandoffEvents ?? [])];
   }
 
-  async detect(): Promise<HandoffDetection> {
+  async detect(): Promise<Contracts.HandoffDetection> {
     const reply = await this.control.callOp("handoffDetect", {});
     return reply.value;
   }
 
-  async exportState(): Promise<PortableSessionState> {
+  async exportState(): Promise<Contracts.PortableSessionState> {
     const reply = await this.control.callOp("handoffExport", {});
     return reply.value;
   }
 
-  async importState(state: PortableSessionState): Promise<void> {
+  async importState(state: Contracts.PortableSessionState): Promise<void> {
     await this.control.callOp("handoffImport", { state }, randomUUID());
   }
 
-  async pause(reason: HandoffReason = "manual"): Promise<{ state: HandoffState }> {
+  async pause(reason: Contracts.HandoffReason = "manual"): Promise<{ state: Contracts.HandoffState }> {
     const reply = await this.control.callOp("handoffPause", { reason }, randomUUID());
     return reply.value;
   }
 
-  async resume(updatedState?: PortableSessionState): Promise<{ state: HandoffState }> {
+  async resume(updatedState?: Contracts.PortableSessionState): Promise<{ state: Contracts.HandoffState }> {
     const reply = await this.control.callOp(
       "handoffResume",
       updatedState ? { updatedState } : {},
@@ -199,7 +114,7 @@ class RemoteHandoffController implements SessionHandoff {
     return reply.value;
   }
 
-  async cancel(): Promise<{ state: HandoffState }> {
+  async cancel(): Promise<{ state: Contracts.HandoffState }> {
     const reply = await this.control.callOp("handoffCancel", {}, randomUUID());
     return reply.value;
   }
@@ -207,11 +122,11 @@ class RemoteHandoffController implements SessionHandoff {
 
 function remoteActions(
   control: RemoteBrowserControl,
-  setExchanges: (exchanges: CapturedApiExchange[]) => void,
+  setExchanges: (exchanges: Contracts.CapturedApiExchange[]) => void,
 ): Pick<SessionOpsFacade, "act" | "run"> {
   return {
     async act(step, options) {
-      let wireOptions: Omit<ActOptions, "signal"> | undefined;
+      let wireOptions: Omit<Contracts.ActOptions, "signal"> | undefined;
       if (options) {
         const { signal: _signal, ...rest } = options;
         wireOptions = { ...rest, throwOnRefusal: false };
@@ -226,13 +141,13 @@ function remoteActions(
         reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
       }
       if (options?.throwOnRefusal && reply.value.effect === "refused") {
-        const reason = (reply.value.evidence.reason ?? "target_not_found") as ActionRefusalReason;
+        const reason = (reply.value.evidence.reason ?? "target_not_found") as Contracts.ActionRefusalReason;
         throw new ActionRefusalError(reason, reply.value.error ?? `Action refused (${reason})`);
       }
       return reply.value;
     },
     async run(steps, options) {
-      let wireOptions: Omit<BatchRunOptions, "signal"> | undefined;
+      let wireOptions: Omit<Contracts.BatchRunOptions, "signal"> | undefined;
       if (options) {
         const { signal: _signal, ...rest } = options;
         wireOptions = { ...rest, throwOnRefusal: false };
@@ -248,7 +163,7 @@ function remoteActions(
         reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
       }
       if (options?.throwOnRefusal && reply.value.effect === "refused") {
-        const reason = (reply.value.evidence?.reason ?? "target_not_found") as ActionRefusalReason;
+        const reason = (reply.value.evidence?.reason ?? "target_not_found") as Contracts.ActionRefusalReason;
         throw new ActionRefusalError(reason, reply.value.detail ?? `Batch refused (${reason})`);
       }
       return reply.value;
@@ -258,7 +173,7 @@ function remoteActions(
 
 export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOpsFacade {
   const remoteHandoff = new RemoteHandoffController(control);
-  let lastApiExchanges: CapturedApiExchange[] = [];
+  let lastApiExchanges: Contracts.CapturedApiExchange[] = [];
 
   const ops: SessionOpsFacade = {
     isRemote: true,
@@ -278,7 +193,7 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       return control.meta.networkEnabled;
     },
     async goto(url, options) {
-      let wireOptions: Omit<NavigateOptions, "signal"> | undefined;
+      let wireOptions: Omit<Contracts.NavigateOptions, "signal"> | undefined;
       if (options) {
         const { signal: _signal, ...rest } = options;
         if (Object.keys(rest).length > 0) wireOptions = rest;
@@ -345,7 +260,7 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     },
     async exportApiSpec() {
       const reply = await control.callOp("exportApiSpec", {});
-      const spec: ExportedApiSpec = {
+      const spec: Contracts.ExportedApiSpec = {
         ...reply.value,
         toWebMcpTools: () => toWebMcpTools(reply.value),
       };
