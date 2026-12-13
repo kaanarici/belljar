@@ -51,6 +51,7 @@ import {
   installWorkerIdentityAutoAttach,
 } from "./identity.ts";
 import { buildReadOnlyProbeExpression, type ReadOnlyDomProbe } from "./read-only-probes.ts";
+import { SharedScreencast } from "./screencast-hub.ts";
 
 interface CdpTargetInfo {
   targetId: string;
@@ -295,6 +296,7 @@ export interface GuardedControlBridge {
   runReadOnlyProbe: <T = unknown>(probe: ReadOnlyDomProbe) => Promise<T>;
   getLastMainDocumentStatus: () => number | undefined;
   getLastMainDocumentHeaders: () => Record<string, string> | undefined;
+  readonly screencast: SharedScreencast;
 }
 
 const guardedBridgeRegistry = new WeakMap<BrowserControl, GuardedControlBridge>();
@@ -378,6 +380,7 @@ export class QuietBrowserControl implements BrowserControl {
   /** Cross-origin iframe sessions by CDP session id. */
   readonly #frames = new Map<string, FrameRecord>();
   #nextFrameIndex = 1;
+  #screencast?: SharedScreencast;
 
   private readonly startedAtMs = Date.now();
   private readonly actions: ActionReceipt[] = [];
@@ -1224,7 +1227,6 @@ export class QuietBrowserControl implements BrowserControl {
         this.mainFrameId = frame.id;
       }
     });
-
     const offReq = this.#cdp.on("Network.requestWillBeSent", (params, sid) => {
       if (sid === undefined || !this.ownedSessions.has(sid)) return;
       const requestId = String(params.requestId ?? "");
@@ -1284,7 +1286,6 @@ export class QuietBrowserControl implements BrowserControl {
         responseHeaders: {},
       });
     });
-
     const offRes = this.#cdp.on("Network.responseReceived", (params, sid) => {
       if (sid === undefined || !this.ownedSessions.has(sid)) return;
       const requestId = String(params.requestId ?? "");
@@ -1307,7 +1308,6 @@ export class QuietBrowserControl implements BrowserControl {
         this.lastMainDocumentHeaders = redactHeaders(res.headers ?? {});
       }
     });
-
     const offDone = this.#cdp.on("Network.loadingFinished", (params, sid) => {
       if (sid === undefined || !this.ownedSessions.has(sid)) return;
       const requestId = String(params.requestId ?? "");
@@ -1338,7 +1338,6 @@ export class QuietBrowserControl implements BrowserControl {
           : {}),
       });
     });
-
     const offFail = this.#cdp.on("Network.loadingFailed", (params, sid) => {
       if (sid === undefined || !this.ownedSessions.has(sid)) return;
       const requestId = String(params.requestId ?? "");
@@ -1365,7 +1364,6 @@ export class QuietBrowserControl implements BrowserControl {
         responseHeaders: tracked.responseHeaders,
       });
     });
-
     const offDetached = this.#cdp.on("Target.detachedFromTarget", (params) => {
       const detached = typeof params.sessionId === "string" ? params.sessionId : undefined;
       if (!detached || detached === this.sessionId || !this.ownedSessions.has(detached)) return;
@@ -1505,7 +1503,6 @@ export class QuietBrowserControl implements BrowserControl {
     this.ensureOpen();
     let active = true;
     let rawOff: () => void = () => {};
-
     const wrapped = (method: string, params: Record<string, unknown>, sid?: string): void => {
       if (!active) return;
       if (options.sessionOnly && sid !== this.sessionId) return;
@@ -1518,7 +1515,6 @@ export class QuietBrowserControl implements BrowserControl {
       }
       handler(method, params, sid);
     };
-
     if (options.method) {
       const eventMethod = options.method;
       rawOff = this.#cdp.on(eventMethod, (params, sid) => {
@@ -1529,7 +1525,6 @@ export class QuietBrowserControl implements BrowserControl {
         wrapped(method, params, sid);
       });
     }
-
     const unsubscribe = (): void => {
       if (!active) return;
       active = false;
@@ -1576,6 +1571,10 @@ export class QuietBrowserControl implements BrowserControl {
       runReadOnlyProbe: <T = unknown>(probe: ReadOnlyDomProbe) => this.runReadOnlyProbe<T>(probe),
       getLastMainDocumentStatus: () => this.getLastMainDocumentStatus(),
       getLastMainDocumentHeaders: () => this.getLastMainDocumentHeaders(),
+      get screencast(): SharedScreencast {
+        self.#screencast ??= new SharedScreencast(this);
+        return self.#screencast;
+      },
     };
   }
 
@@ -2155,6 +2154,7 @@ export class QuietBrowserControl implements BrowserControl {
 
   async close(): Promise<void> {
     if (this.closed) return;
+    await this.#screencast?.close().catch(() => {});
     this.closed = true;
     this.requestHook = null;
     for (const off of this.unsubscribers) off();

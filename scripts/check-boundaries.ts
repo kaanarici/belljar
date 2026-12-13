@@ -27,8 +27,6 @@ const RUNTIME_ENABLE_ALLOWLIST = new Set([
 const START_SCREENCAST_ALLOWLIST = new Set([
   "packages/engine/src/screencast-hub.ts",
   "packages/engine/src/control.ts",
-  // Temporary until Phase 2 routes HeadlessScreencastRecorder through ScreencastHub.
-  "packages/runtime/src/recorder.ts",
 ]);
 const CLI_LAZY_PACKAGES = new Set(["daemon", "fleet", "evals", "oracle"]);
 const FILE_SIZE_RATCHET_PATH = join(REPO_ROOT, "scripts", "file-size-ratchet.json");

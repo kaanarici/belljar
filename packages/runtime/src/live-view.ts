@@ -16,12 +16,13 @@ import {
   type ScopedLiveViewToken,
   safeTokenHashEqual,
 } from "@belljar/contracts";
-import { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "@belljar/engine";
 import {
+  dispatchHumanInput as dispatchEngineHumanInput,
   extractRequestToken,
   getGuardedControlBridge,
   type ScreencastFrame,
-  ScreencastHub,
+  ScreencastSubscriberLimitError,
+  type SharedScreencast,
 } from "@belljar/engine/internal";
 
 export type LiveViewLeaseRef = Pick<ReadyLease, "leaseId" | "generation" | "principalId" | "deadlineMs">;
@@ -47,12 +48,9 @@ export type LiveViewToken = ScopedLiveViewToken & { readonly mode: LiveViewMode 
 const LIVE_INPUT_MAX_BYTES = 16 * 1024;
 export const MAX_LIVE_VIEWERS = 16;
 
-type ScreencastSink = Parameters<ScreencastHub["addSink"]>[0];
-type ScreencastSinkOptions = NonNullable<Parameters<ScreencastHub["addSink"]>[2]>;
-export interface LiveViewerHandle {
-  isActive(): boolean;
-  remove(): void;
-}
+type ScreencastSink = Parameters<SharedScreencast["addSink"]>[0];
+type ScreencastSinkOptions = NonNullable<Parameters<SharedScreencast["addSink"]>[2]>;
+export type LiveViewerHandle = Awaited<ReturnType<SharedScreencast["addSink"]>>;
 
 export class LiveViewerLimitError extends BelljarError {
   readonly code = "LIVE_VIEWER_LIMIT" as const;
@@ -63,110 +61,35 @@ export class LiveViewerLimitError extends BelljarError {
 }
 
 /**
- * A CDP screencast that runs only while viewers are attached: the first viewer starts it, the last
- * one to leave stops it, and the next viewer starts a fresh one. Capped at `MAX_LIVE_VIEWERS`.
+ * Adds one SSE viewer to the control's single shared screencast and tracks it in `viewers` (the
+ * caller's own set, so detaching them never touches other subscribers). Refuses with
+ * `LiveViewerLimitError` past `MAX_LIVE_VIEWERS` own viewers or when the shared stream is full.
  */
-export class LiveScreencast {
-  readonly #createHub: () => ScreencastHub;
-  #hub: Promise<ScreencastHub> | undefined;
-  /** The previous stream's `Page.stopScreencast`; a restart waits for it ("Screencast is already active"). */
-  #stopping: Promise<void> = Promise.resolve();
-  #viewers = 0;
-  #closed = false;
-
-  constructor(createHub: () => ScreencastHub) {
-    this.#createHub = createHub;
+export async function joinLiveView(
+  screencast: SharedScreencast,
+  viewers: Set<LiveViewerHandle>,
+  sink: ScreencastSink,
+  ttlMs: number,
+  options: ScreencastSinkOptions = {},
+): Promise<LiveViewerHandle> {
+  if (viewers.size >= MAX_LIVE_VIEWERS) throw new LiveViewerLimitError();
+  let viewer: LiveViewerHandle | undefined;
+  const end = () => {
+    if (viewer) viewers.delete(viewer);
+    sink.end();
+  };
+  try {
+    viewer = await screencast.addSink({ write: (chunk) => sink.write(chunk), end }, ttlMs, options);
+  } catch (error) {
+    throw error instanceof ScreencastSubscriberLimitError ? new LiveViewerLimitError() : error;
   }
+  if (viewer.isActive()) viewers.add(viewer);
+  return viewer;
+}
 
-  get activeViewers(): number {
-    return this.#viewers;
-  }
-
-  /** True while the underlying `Page.startScreencast` stream is (being) started. */
-  get streaming(): boolean {
-    return this.#hub !== undefined;
-  }
-
-  async addSink(
-    sink: ScreencastSink,
-    ttlMs: number,
-    options: ScreencastSinkOptions = {},
-  ): Promise<LiveViewerHandle> {
-    if (this.#closed) throw new Error("live_view_closed");
-    if (this.#viewers >= MAX_LIVE_VIEWERS) throw new LiveViewerLimitError();
-    this.#viewers += 1;
-    let released = false;
-    const release = (): void => {
-      if (released) return;
-      released = true;
-      this.#viewers -= 1;
-      if (this.#viewers === 0) this.#stopHub();
-    };
-    let hub: ScreencastHub;
-    try {
-      hub = await this.#ensureHub();
-      if (this.#closed) throw new Error("live_view_closed");
-    } catch (error) {
-      release();
-      throw error;
-    }
-    const viewer = hub.addSink(
-      {
-        write: (chunk) => sink.write(chunk),
-        end: () => {
-          release();
-          sink.end();
-        },
-      },
-      ttlMs,
-      options,
-    );
-    if (!hub.latestFrame) {
-      void hub.captureOnDemand().then((frame) => {
-        if (frame && viewer.isActive()) hub.broadcastFrame(frame);
-      });
-    }
-    return viewer;
-  }
-
-  /** Latest streamed frame, or a one-off screenshot when nobody is watching. */
-  async frame(): Promise<ScreencastFrame | null> {
-    if (this.#closed) return null;
-    const hub = await this.#hub;
-    return hub?.latestFrame ?? (hub ?? this.#createHub()).captureOnDemand();
-  }
-
-  removeViewersMatching(predicate: Parameters<ScreencastHub["removeViewersMatching"]>[0]): void {
-    void this.#hub?.then((hub) => hub.removeViewersMatching(predicate)).catch(() => {});
-  }
-
-  async close(): Promise<void> {
-    if (this.#closed) return;
-    this.#closed = true;
-    const hub = this.#hub;
-    this.#hub = undefined;
-    await hub?.then((h) => h.stop()).catch(() => {});
-  }
-
-  #ensureHub(): Promise<ScreencastHub> {
-    this.#hub ??= (async () => {
-      await this.#stopping;
-      const hub = this.#createHub();
-      await hub.start();
-      return hub;
-    })();
-    const pending = this.#hub;
-    pending.catch(() => {
-      if (this.#hub === pending) this.#hub = undefined;
-    });
-    return pending;
-  }
-
-  #stopHub(): void {
-    const hub = this.#hub;
-    this.#hub = undefined;
-    if (hub) this.#stopping = hub.then((h) => h.stop()).catch(() => {});
-  }
+export function removeLiveViewers(viewers: Set<LiveViewerHandle>): void {
+  for (const viewer of [...viewers]) viewer.remove();
+  viewers.clear();
 }
 
 /** Response headers for the viewer page: strict CSP, no framing restriction so it can be embedded. */
@@ -241,82 +164,23 @@ export async function dispatchHumanInput(control: BrowserControl, event: Handoff
   const handle = getGuardedControlBridge(control);
   if (!handle) throw new Error("Live input requires an active CDP session bridge");
   handle.assertControlMutation("liveInput");
-  const send = (method: string, params: Record<string, unknown>) => handle.dispatchGuardedCdp(method, params);
-  const mouse = (params: Record<string, unknown>) => send("Input.dispatchMouseEvent", params);
-  switch (event.type) {
-    case "click": {
-      const { x, y } = event;
-      const button = event.button ?? "left";
-      const clickCount = event.clickCount ?? 1;
-      const buttons = button === "left" ? 1 : button === "right" ? 2 : 4;
-      await mouse({ type: "mouseMoved", x, y, buttons: 0 });
-      await mouse({ type: "mousePressed", x, y, button, buttons, clickCount });
-      await mouse({ type: "mouseReleased", x, y, button, buttons: 0, clickCount });
-      return;
-    }
-    case "move":
-      await mouse({ type: "mouseMoved", x: event.x, y: event.y, buttons: 0 });
-      return;
-    case "scroll":
-      await mouse({
-        type: "mouseWheel",
-        x: event.x ?? 0,
-        y: event.y ?? 0,
-        deltaX: event.deltaX ?? 0,
-        deltaY: event.deltaY,
-      });
-      return;
-    case "type":
-      await send("Input.insertText", { text: event.text });
-      return;
-    case "key": {
-      const desc = resolveKeyDescriptor(event.key);
-      if (desc.insertTextOnly && desc.text) {
-        await send("Input.insertText", { text: desc.text });
-        return;
-      }
-      const base = {
-        key: desc.key,
-        code: desc.code,
-        windowsVirtualKeyCode: desc.keyCode,
-        modifiers: desc.shift ? CDP_MODIFIER_SHIFT : 0,
-      };
-      await send("Input.dispatchKeyEvent", {
-        ...base,
-        type: desc.text ? "keyDown" : "rawKeyDown",
-        ...(desc.text ? { text: desc.text, unmodifiedText: desc.unmodifiedText ?? desc.text } : {}),
-      });
-      await send("Input.dispatchKeyEvent", { ...base, type: "keyUp" });
-      return;
-    }
-    case "navigate": {
-      if (event.action === "reload") {
-        await send("Page.reload", {});
-        return;
-      }
-      const history = (await send("Page.getNavigationHistory", {})) as {
-        currentIndex?: number;
-        entries?: Array<{ id?: number }>;
-      };
-      const idx = typeof history.currentIndex === "number" ? history.currentIndex : -1;
-      const entries = Array.isArray(history.entries) ? history.entries : [];
-      const nextIdx = event.action === "back" ? idx - 1 : idx + 1;
-      const target = nextIdx >= 0 && nextIdx < entries.length ? entries[nextIdx] : undefined;
-      if (target && typeof target.id === "number") {
-        await send("Page.navigateToHistoryEntry", { entryId: target.id });
-      }
-      return;
-    }
-  }
+  const { screencast } = handle;
+  await dispatchEngineHumanInput(handle, event, {
+    viewportSize: () => ({ width: screencast.width, height: screencast.height }),
+  });
 }
 
 export interface LiveViewServerOptions {
   control: BrowserControl;
   lease: LiveViewLeaseRef;
   tokenStore?: LiveViewTokenStore;
+  /** @deprecated Ignored: the control's single shared screencast owns stream settings. */
   quality?: number;
+  /** @deprecated Ignored: the control's single shared screencast owns stream settings. */
   maxWidth?: number;
+  /** @deprecated Ignored: the control's single shared screencast owns stream settings. */
   maxHeight?: number;
+  /** @deprecated Ignored: the control's single shared screencast owns stream settings. */
   everyNthFrame?: number;
   /** Per-viewer frame cap. */
   fps?: number;
@@ -458,17 +322,8 @@ export async function createLiveViewServer(options: LiveViewServerOptions): Prom
   const tokenStore = options.tokenStore ?? new LiveViewTokenStore();
   const minFrameIntervalMs = options.fps ? Math.round(1000 / options.fps) : 0;
   let closed = false;
-  const screencast = new LiveScreencast(
-    () =>
-      new ScreencastHub({
-        handle,
-        quality: Math.min(100, Math.max(10, options.quality ?? 60)),
-        maxWidth: options.maxWidth ?? 960,
-        maxHeight: options.maxHeight ?? 540,
-        everyNthFrame: Math.max(1, options.everyNthFrame ?? 1),
-        canBroadcast: () => !closed,
-      }),
-  );
+  const { screencast } = handle;
+  const viewers = new Set<LiveViewerHandle>();
 
   const pagePath = `/live-view/${options.lease.leaseId}`;
   const streamPath = `${pagePath}/stream`;
@@ -582,7 +437,7 @@ export async function createLiveViewServer(options: LiveViewServerOptions): Prom
       return;
     }
 
-    if (screencast.activeViewers >= MAX_LIVE_VIEWERS) {
+    if (viewers.size >= MAX_LIVE_VIEWERS) {
       json(res, 429, { error: "too_many_viewers", limit: MAX_LIVE_VIEWERS });
       return;
     }
@@ -596,7 +451,9 @@ export async function createLiveViewServer(options: LiveViewServerOptions): Prom
     let viewer: LiveViewerHandle | undefined;
     req.on("close", () => viewer?.remove());
     try {
-      viewer = await screencast.addSink(
+      viewer = await joinLiveView(
+        screencast,
+        viewers,
         {
           write: (chunk) => {
             if (res.writableEnded || res.destroyed) throw new Error("viewer_closed");
@@ -639,7 +496,7 @@ export async function createLiveViewServer(options: LiveViewServerOptions): Prom
     }
     unsubscribeControlClose();
     tokenStore.revokeLease(options.lease.leaseId);
-    await screencast.close();
+    removeLiveViewers(viewers);
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections();
@@ -668,7 +525,7 @@ export async function createLiveViewServer(options: LiveViewServerOptions): Prom
       return closed;
     },
     get activeViewers(): number {
-      return screencast.activeViewers;
+      return viewers.size;
     },
     issueToken(ttlMs?: number, mode?: LiveViewMode): LiveViewToken {
       if (closed) {

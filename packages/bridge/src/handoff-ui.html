@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <title>Belljar: Human Handoff</title>
-  <style>
+  <style nonce="__CSP_NONCE__">
     :root {
       color-scheme: dark;
       --bg: #0b0f17;
@@ -225,13 +225,13 @@
       <span id="stream-meta" class="meta">Connecting live stream...</span>
     </div>
   </main>
-  <script>
+  <script nonce="__CSP_NONCE__">
     (() => {
       const BASE = window.location.pathname.replace(/\/view\/?$/, "").replace(/\/$/, "");
       const hashParams = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
-      const searchParams = new URLSearchParams(window.location.search);
-      const token = (hashParams.get("token") || searchParams.get("token") || "").trim();
-      if ((hashParams.has("token") || searchParams.has("token")) && window.history?.replaceState) {
+      const token = (hashParams.get("token") || "").trim();
+      // Drop the fragment (and any legacy ?token= query) from the address bar and history.
+      if ((window.location.hash || window.location.search) && window.history?.replaceState) {
         window.history.replaceState(null, "", window.location.pathname);
       }
 

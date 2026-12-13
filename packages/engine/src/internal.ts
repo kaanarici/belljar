@@ -17,6 +17,11 @@ export {
 export { parseIpv4Octets, parseIpv6Bytes } from "./egress/ip.ts";
 export { hostMatchesPattern, resolveAndValidateTarget } from "./egress/target-policy.ts";
 export {
+  dispatchHumanInput,
+  type HumanInputDispatchOptions,
+  type HumanInputDispatchResult,
+} from "./human-input.ts";
+export {
   type AcquireWindow,
   capacityFromAdmission,
   LeaseCustody,
@@ -33,4 +38,12 @@ export {
   READ_PORTABLE_STORAGE_EXPR,
   type ReadOnlyDomProbe,
 } from "./read-only-probes.ts";
-export { extractRequestToken, type ScreencastFrame, ScreencastHub } from "./screencast-hub.ts";
+export {
+  extractRequestToken,
+  MAX_SCREENCAST_SUBSCRIBERS,
+  type ScreencastFrame,
+  type ScreencastFrameListener,
+  ScreencastHub,
+  ScreencastSubscriberLimitError,
+  SharedScreencast,
+} from "./screencast-hub.ts";

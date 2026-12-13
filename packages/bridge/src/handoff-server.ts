@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import http from "node:http";
@@ -6,6 +6,7 @@ import type net from "node:net";
 import {
   attachSnapshotHelpers,
   type BrowserControl,
+  decodeLiveViewInput,
   type EncryptedProfileMetadata,
   generateScopedTokenSecret,
   type HandoffEndpointStatus,
@@ -19,25 +20,22 @@ import {
   type SnapshotOptions,
   safeTokenHashEqual,
 } from "@belljar/contracts";
-import { CDP_MODIFIER_SHIFT, redactUrl, resolveKeyDescriptor } from "@belljar/engine";
+import { redactUrl } from "@belljar/engine";
 import {
+  dispatchHumanInput,
   extractRequestToken,
   getGuardedControlBridge,
   type RawSnapshotResult,
-  ScreencastHub,
+  type SharedScreencast,
 } from "@belljar/engine/internal";
 
 const HANDOFF_UI_TEMPLATE = readFileSync(new URL("./handoff-ui.html", import.meta.url), "utf8");
-const HANDOFF_UI_CSP =
-  "default-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'";
+const handoffUiCsp = (nonce: string) =>
+  `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`;
 const NO_STORE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 
 const DEFAULT_HANDOFF_TTL_MS = 5 * 60_000;
 const MAX_JSON_BODY_BYTES = 64 * 1024;
-const MAX_COORD = 16_384;
-const MAX_SCROLL_DELTA = 16_384;
-const MAX_TEXT_LENGTH = 4_096;
-const MAX_KEY_LENGTH = 64;
 const MAX_SNAPSHOT_LIMIT = 2_000;
 
 export interface HandoffPageSnapshot extends PageSnapshot {
@@ -82,9 +80,12 @@ export interface HandoffServerOptions {
   reason?: HandoffReason;
   ttlMs?: number;
   profileSaveAvailable?: boolean;
+  /** @deprecated Ignored: the control's single shared screencast owns stream settings. */
   quality?: number;
+  /** Viewport fallback until the shared screencast reports one. */
   maxWidth?: number;
   maxHeight?: number;
+  /** @deprecated Ignored: the control's single shared screencast owns stream settings. */
   everyNthFrame?: number;
   onResume?: (
     ctx: HandoffResumeContext,
@@ -121,8 +122,8 @@ export interface HandoffServer {
 }
 
 type Failure = { ok: false; status: number; reason: string };
-type Outcome = { ok: true } | Failure;
 type ProfileOutcome = Pick<HandoffResolution, "profileSaved" | "profileMetadata">;
+type ViewerHandle = Awaited<ReturnType<SharedScreencast["addSink"]>>;
 
 const OK = { ok: true } as const;
 
@@ -201,80 +202,6 @@ async function readJsonObjectBody(
     return { ok: false, status: 400, reason: "expected_json_object" };
   }
   return { ok: true, value: parsed as Record<string, unknown> };
-}
-
-function isValidCoord(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_COORD;
-}
-
-function isValidScrollDelta(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_SCROLL_DELTA;
-}
-
-function validateInputEvent(
-  body: Record<string, unknown>,
-  defaultX: number,
-  defaultY: number,
-): { ok: true; event: HandoffInputEvent } | { ok: false; reason: string } {
-  const type = body.type;
-  if (typeof type !== "string") return { ok: false, reason: "missing_input_type" };
-
-  if (type === "click") {
-    if (!isValidCoord(body.x) || !isValidCoord(body.y)) {
-      return { ok: false, reason: "invalid_click_coordinates" };
-    }
-    const button = body.button === undefined ? "left" : body.button;
-    if (button !== "left" && button !== "right" && button !== "middle") {
-      return { ok: false, reason: "invalid_mouse_button" };
-    }
-    const clickCount = body.clickCount === undefined ? 1 : body.clickCount;
-    if (typeof clickCount !== "number" || !Number.isInteger(clickCount) || clickCount < 1 || clickCount > 3) {
-      return { ok: false, reason: "invalid_click_count" };
-    }
-    const event = { type, x: Math.round(body.x), y: Math.round(body.y), button, clickCount } as const;
-    return { ok: true, event };
-  }
-
-  if (type === "move") {
-    if (!isValidCoord(body.x) || !isValidCoord(body.y)) {
-      return { ok: false, reason: "invalid_move_coordinates" };
-    }
-    return { ok: true, event: { type, x: Math.round(body.x), y: Math.round(body.y) } };
-  }
-
-  if (type === "scroll") {
-    if (!isValidScrollDelta(body.deltaY)) return { ok: false, reason: "invalid_scroll_deltaY" };
-    const deltaX = body.deltaX === undefined ? 0 : body.deltaX;
-    if (!isValidScrollDelta(deltaX)) return { ok: false, reason: "invalid_scroll_deltaX" };
-    const x = body.x === undefined ? defaultX : body.x;
-    const y = body.y === undefined ? defaultY : body.y;
-    if (!isValidCoord(x) || !isValidCoord(y)) return { ok: false, reason: "invalid_scroll_coordinates" };
-    const event = { type, x: Math.round(x), y: Math.round(y), deltaX, deltaY: body.deltaY } as const;
-    return { ok: true, event };
-  }
-
-  if (type === "type") {
-    if (typeof body.text !== "string" || body.text.length === 0 || body.text.length > MAX_TEXT_LENGTH) {
-      return { ok: false, reason: "invalid_type_text" };
-    }
-    return { ok: true, event: { type, text: body.text } };
-  }
-
-  if (type === "key") {
-    if (typeof body.key !== "string" || body.key.length === 0 || body.key.length > MAX_KEY_LENGTH) {
-      return { ok: false, reason: "invalid_key" };
-    }
-    return { ok: true, event: { type, key: body.key } };
-  }
-
-  if (type === "navigate") {
-    if (body.action !== "back" && body.action !== "forward" && body.action !== "reload") {
-      return { ok: false, reason: "invalid_navigate_action" };
-    }
-    return { ok: true, event: { type, action: body.action } };
-  }
-
-  return { ok: false, reason: "unsupported_input_type" };
 }
 
 function redactSnapshotHref(rawHref: string): string {
@@ -402,6 +329,12 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
   let viewportHeight = maxHeight;
   let lastRedactedUrl = "about:blank";
   const pendingInputs = new Set<Promise<void>>();
+  // Handoff's own viewers on the control's shared screencast; resolving detaches only these.
+  const viewers = new Set<ViewerHandle>();
+  const detachViewers = () => {
+    for (const viewer of [...viewers]) viewer.remove();
+    viewers.clear();
+  };
   let serverOrigin = "";
 
   let resolveOutcome!: (res: HandoffResolution) => void;
@@ -501,104 +434,11 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
     return OK;
   };
 
-  const hub = new ScreencastHub({
-    handle,
-    quality: Math.min(100, Math.max(10, options.quality ?? 70)),
-    maxWidth,
-    maxHeight,
-    everyNthFrame: Math.max(1, options.everyNthFrame ?? 1),
-    initialWidth: viewportWidth,
-    initialHeight: viewportHeight,
-    canBroadcast: () =>
-      !closed && !tokenRevoked && status === "paused" && Date.now() <= expiresAtMs && isLeaseActive(),
-    onViewportResize: (width, height) => {
-      viewportWidth = width;
-      viewportHeight = height;
-    },
-    onInactive: () => {
-      void expireAndClose();
-    },
-  });
-  await hub.start();
-
-  const dispatchInput = async (rawToken: string, event: HandoffInputEvent): Promise<Outcome> => {
-    const assertStillAllowed = (): Outcome => {
-      const auth = verifyAuth(rawToken);
-      if (!auth.ok) return { ok: false, status: 401, reason: auth.reason };
-      return status === "paused" ? OK : { ok: false, status: 409, reason: "handoff_not_paused" };
-    };
-    const sessionOpts = session();
-    // Re-check auth and pause state before every CDP call so a revoke mid-gesture stops it.
-    const send = async (...calls: Array<[method: string, params: Record<string, unknown>]>) => {
-      for (const [method, params] of calls) {
-        const check = assertStillAllowed();
-        if (!check.ok) return check;
-        await handle.dispatchGuardedCdp(method, params, sessionOpts);
-      }
-      return OK;
-    };
-    const mouse = "Input.dispatchMouseEvent";
-
-    switch (event.type) {
-      case "click": {
-        const { x, y } = event;
-        const button = event.button ?? "left";
-        const clickCount = event.clickCount ?? 1;
-        const buttons = button === "left" ? 1 : button === "right" ? 2 : 4;
-        return send(
-          [mouse, { type: "mouseMoved", x, y, buttons: 0 }],
-          [mouse, { type: "mousePressed", x, y, button, buttons, clickCount }],
-          [mouse, { type: "mouseReleased", x, y, button, buttons: 0, clickCount }],
-        );
-      }
-      case "move":
-        return send([mouse, { type: "mouseMoved", x: event.x, y: event.y, buttons: 0 }]);
-      case "scroll":
-        return send([
-          mouse,
-          {
-            type: "mouseWheel",
-            x: event.x ?? Math.round(viewportWidth / 2),
-            y: event.y ?? Math.round(viewportHeight / 2),
-            deltaX: event.deltaX ?? 0,
-            deltaY: event.deltaY,
-          },
-        ]);
-      case "type":
-        return send(["Input.insertText", { text: event.text }]);
-      case "navigate": {
-        if (event.action === "reload") return send(["Page.reload", {}]);
-        const check = assertStillAllowed();
-        if (!check.ok) return check;
-        const history = await handle.dispatchGuardedCdp<{
-          currentIndex?: number;
-          entries?: Array<{ id?: number }>;
-        }>("Page.getNavigationHistory", {}, sessionOpts);
-        const idx = typeof history.currentIndex === "number" ? history.currentIndex : -1;
-        const entries = Array.isArray(history.entries) ? history.entries : [];
-        const target = entries[event.action === "back" ? idx - 1 : idx + 1];
-        if (typeof target?.id !== "number") return OK;
-        return send(["Page.navigateToHistoryEntry", { entryId: target.id }]);
-      }
-    }
-
-    const desc = resolveKeyDescriptor(event.key);
-    if (desc.insertTextOnly && desc.text) return send(["Input.insertText", { text: desc.text }]);
-    const key = { key: desc.key, code: desc.code, windowsVirtualKeyCode: desc.keyCode };
-    const modifiers = desc.shift ? CDP_MODIFIER_SHIFT : 0;
-    return send(
-      [
-        "Input.dispatchKeyEvent",
-        {
-          type: desc.text ? "keyDown" : "rawKeyDown",
-          ...key,
-          modifiers,
-          ...(desc.text ? { text: desc.text, unmodifiedText: desc.unmodifiedText ?? desc.text } : {}),
-        },
-      ],
-      ["Input.dispatchKeyEvent", { type: "keyUp", ...key, modifiers }],
-    );
-  };
+  const screencast = handle.screencast;
+  const viewport = () =>
+    screencast.streaming
+      ? { width: screencast.width, height: screencast.height }
+      : { width: viewportWidth, height: viewportHeight };
 
   const basePath = `/handoff/${handoffId}`;
   const viewPath = `${basePath}/view`;
@@ -623,13 +463,15 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
     const rejectMethod = (allow: string) => writeJson(res, 405, { error: "method_not_allowed" }, { allow });
     const serveUi = (path: string) => {
       emitAudit({ type: "ui_served", path });
+      const nonce = randomBytes(16).toString("base64");
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         ...NO_STORE_HEADERS,
         "x-frame-options": "DENY",
-        "content-security-policy": HANDOFF_UI_CSP,
+        "x-content-type-options": "nosniff",
+        "content-security-policy": handoffUiCsp(nonce),
       });
-      res.end(HANDOFF_UI_TEMPLATE);
+      res.end(HANDOFF_UI_TEMPLATE.replaceAll("__CSP_NONCE__", nonce));
     };
 
     if (isMutationPath && method === "POST" && isCrossOriginBrowserMutation(req, serverOrigin)) {
@@ -679,18 +521,15 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
         redactedUrl,
         expiresAtMs,
         humanInteractionSeq,
-        viewport: { width: viewportWidth, height: viewportHeight },
+        viewport: viewport(),
         profileSaveAvailable,
       };
       return writeJson(res, 200, snapshot);
     }
 
     if (pathname === framePath) {
-      if (!hub.latestFrame || parsedUrl.searchParams.get("fresh") === "1") {
-        await hub.captureOnDemand();
-        if (!reauth()) return;
-      }
-      const frame = hub.latestFrame;
+      const frame = await screencast.frame();
+      if (!reauth()) return;
       if (!frame) {
         res.writeHead(204, { "cache-control": "no-store" });
         res.end();
@@ -742,18 +581,31 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
         connection: "keep-alive",
       });
       res.write(": connected\n\n");
-      const viewer = hub.addViewer(req, res, Math.max(1, expiresAtMs - Date.now()));
-      emitAudit({ type: "stream_connected", path: streamPath });
-      if (!hub.latestFrame) {
-        void hub.captureOnDemand().then((frame) => {
-          if (!frame || !viewer.isActive()) return;
-          if (!verifyAuth(rawToken).ok || status !== "paused") {
-            viewer.remove();
-            return;
-          }
-          hub.broadcastFrame(frame);
-        });
+      let viewer: ViewerHandle | undefined;
+      req.on("close", () => viewer?.remove());
+      const sink = {
+        write: (chunk: string) => {
+          if (res.writableEnded || res.destroyed) throw new Error("viewer_closed");
+          res.write(chunk);
+        },
+        end: () => {
+          if (viewer) viewers.delete(viewer);
+          if (!res.writableEnded) res.end();
+          res.destroy();
+        },
+      };
+      try {
+        viewer = await screencast.addSink(sink, Math.max(1, expiresAtMs - Date.now()), { tokenHash });
+      } catch {
+        res.destroy();
+        return;
       }
+      if (req.destroyed || !verifyAuth(rawToken).ok || status !== "paused" || resolving) {
+        viewer.remove();
+        return;
+      }
+      viewers.add(viewer);
+      emitAudit({ type: "stream_connected", path: streamPath });
       return;
     }
 
@@ -762,34 +614,32 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
       const parsedBody = await readJsonObjectBody(req, false);
       if (!reauth() || notPaused()) return;
       if (!parsedBody.ok) return fail(parsedBody.status, "invalid_request", parsedBody.reason);
-      const validated = validateInputEvent(
-        parsedBody.value,
-        Math.round(viewportWidth / 2),
-        Math.round(viewportHeight / 2),
-      );
-      if (!validated.ok) return fail(400, "invalid_request", validated.reason);
-      if (!rawToken) return fail(401, "unauthorized", "missing_token");
+      const decoded = decodeLiveViewInput(parsedBody.value);
+      if (!decoded.ok) return fail(400, "invalid_request", decoded.reason);
+      const event = decoded.value;
       let resolveTracked!: () => void;
       const trackedInput = new Promise<void>((resolve) => {
         resolveTracked = resolve;
       });
       pendingInputs.add(trackedInput);
       try {
-        const dispatched = await dispatchInput(rawToken, validated.event);
-        if (!dispatched.ok) {
-          const error = dispatched.status === 401 ? "unauthorized" : "conflict";
-          return fail(dispatched.status, error, dispatched.reason);
-        }
+        // Re-checked before every CDP step so a revoke or resolution mid-gesture stops it there.
+        const allowed = () => verifyAuth(rawToken).ok && status === "paused";
+        const { dispatched } = await dispatchHumanInput(handle, event, {
+          beforeEachStep: allowed,
+          viewportSize: viewport,
+        });
         if (!reauth()) return;
+        if (!dispatched) return fail(409, "conflict", "handoff_not_paused");
         humanInteractionSeq += 1;
         const currentSeq = humanInteractionSeq;
         try {
-          options.onHumanInput?.(currentSeq, validated.event);
+          options.onHumanInput?.(currentSeq, event);
         } catch {
           // ignore human input hook errors
         }
-        emitAudit({ type: "input_dispatched", path: inputPath, inputType: validated.event.type });
-        writeJson(res, 200, { ok: true, type: validated.event.type, humanInteractionSeq: currentSeq });
+        emitAudit({ type: "input_dispatched", path: inputPath, inputType: event.type });
+        writeJson(res, 200, { ok: true, type: event.type, humanInteractionSeq: currentSeq });
       } catch (error) {
         if (reauth()) fail(500, "input_failed", errorReason(error));
       } finally {
@@ -844,7 +694,7 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
       status = next;
       tokenRevoked = true;
       resolving = false;
-      await hub.stop();
+      detachViewers();
       if (!resuming && options.onCancel) {
         try {
           await options.onCancel({ humanInteractionSeq });
@@ -903,7 +753,7 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
       }
       resolveOutcome(buildResolution("expired", lastRedactedUrl));
     }
-    await hub.stop();
+    detachViewers();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections?.();
@@ -947,7 +797,8 @@ export async function createHandoffServer(options: HandoffServerOptions): Promis
       return closed;
     },
     get activeViewers(): number {
-      return hub.activeViewers;
+      for (const viewer of viewers) if (!viewer.isActive()) viewers.delete(viewer);
+      return viewers.size;
     },
     get humanInteractionSeq(): number {
       return humanInteractionSeq;

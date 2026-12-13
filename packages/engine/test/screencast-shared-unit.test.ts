@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: Apache-2.0
+import { describe, expect, test } from "bun:test";
+import { dispatchHumanInput } from "../src/human-input.ts";
+import {
+  type ScreencastBridge,
+  type ScreencastFrame,
+  type ScreencastSink,
+  ScreencastSubscriberLimitError,
+  SharedScreencast,
+} from "../src/screencast-hub.ts";
+
+type Handler = (method: string, params: Record<string, unknown>, sessionId?: string) => void;
+
+function fakeBridge() {
+  const calls: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
+  const handlers = new Set<Handler>();
+  const replies: Record<string, () => Promise<Record<string, unknown>>> = {};
+  const bridge: ScreencastBridge = {
+    sessionId: "S1",
+    onActiveTabChange: () => () => {},
+    dispatchGuardedCdp: async <T extends Record<string, unknown>>(
+      method: string,
+      params?: Record<string, unknown>,
+      options?: { sessionId?: string },
+    ) => {
+      calls.push({
+        method,
+        ...(params ? { params } : {}),
+        ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+      });
+      if (replies[method]) return (await replies[method]()) as T;
+      return (method === "Page.captureScreenshot" ? { data: "snap" } : {}) as T;
+    },
+    subscribeGuardedEvents: (handler) => {
+      handlers.add(handler);
+      return () => handlers.delete(handler);
+    },
+  };
+  const count = (method: string) => calls.filter((c) => c.method === method).length;
+  const emit = (data: string) => {
+    for (const h of [...handlers]) h("Page.screencastFrame", { sessionId: 7, data, metadata: {} });
+  };
+  return { bridge, calls, replies, count, emit, handlers };
+}
+
+function recordingSink() {
+  const chunks: string[] = [];
+  let ended = false;
+  const sink: ScreencastSink = {
+    write: (chunk) => {
+      chunks.push(chunk);
+    },
+    end: () => {
+      ended = true;
+    },
+  };
+  return { sink, chunks, ended: () => ended };
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe("SharedScreencast", () => {
+  test("one underlying stream for many subscribers; only the last leaving stops it", async () => {
+    const fake = fakeBridge();
+    const shared = new SharedScreencast(fake.bridge, { settleDelayMs: 0 });
+    const viewer = recordingSink();
+    const frames: ScreencastFrame[] = [];
+
+    const [handle, detach] = await Promise.all([
+      shared.addSink(viewer.sink, 60_000),
+      shared.addFrameListener((frame) => frames.push(frame)),
+    ]);
+    expect(fake.count("Page.startScreencast")).toBe(1);
+    expect(shared.streaming).toBe(true);
+    expect(shared.activeViewers).toBe(1);
+    expect(shared.activeSubscribers).toBe(2);
+
+    const streamed = () => frames.map((f) => f.data).filter((d) => d !== "snap");
+    fake.emit("f1");
+    expect(streamed()).toEqual(["f1"]);
+
+    detach();
+    detach();
+    await flush();
+    expect(shared.activeSubscribers).toBe(1);
+    expect(fake.count("Page.stopScreencast")).toBe(0);
+
+    fake.emit("f2");
+    expect(streamed()).toEqual(["f1"]);
+    expect(viewer.chunks.some((c) => c.includes('"data":"f2"'))).toBe(true);
+    expect(handle.isActive()).toBe(true);
+
+    handle.remove();
+    await flush();
+    expect(viewer.ended()).toBe(true);
+    expect(shared.activeSubscribers).toBe(0);
+    expect(shared.streaming).toBe(false);
+    expect(fake.count("Page.stopScreencast")).toBe(1);
+    expect(fake.handlers.size).toBe(0);
+    await shared.close();
+    expect(fake.count("Page.stopScreencast")).toBe(1);
+  });
+
+  test("a restart waits for the previous stop before starting again", async () => {
+    const fake = fakeBridge();
+    const shared = new SharedScreencast(fake.bridge, { settleDelayMs: 0 });
+    const detachFirst = await shared.addFrameListener(() => {});
+    let finishStop: () => void = () => {};
+    fake.replies["Page.stopScreencast"] = () =>
+      new Promise((resolve) => {
+        finishStop = () => resolve({});
+      });
+
+    detachFirst();
+    const reattached = shared.addFrameListener(() => {});
+    await flush();
+    expect(fake.count("Page.stopScreencast")).toBe(1);
+    expect(fake.count("Page.startScreencast")).toBe(1);
+
+    finishStop();
+    const detachSecond = await reattached;
+    const order = fake.calls.map((c) => c.method).filter((m) => m.endsWith("Screencast"));
+    expect(order).toEqual(["Page.startScreencast", "Page.stopScreencast", "Page.startScreencast"]);
+    expect(shared.activeSubscribers).toBe(1);
+
+    delete fake.replies["Page.stopScreencast"];
+    detachSecond();
+    await shared.close();
+    expect(fake.count("Page.stopScreencast")).toBe(2);
+  });
+
+  test("caps subscribers and refuses after close", async () => {
+    const fake = fakeBridge();
+    const shared = new SharedScreencast(fake.bridge, { settleDelayMs: 0, maxSubscribers: 1 });
+    await shared.addFrameListener(() => {});
+    await expect(shared.addFrameListener(() => {})).rejects.toBeInstanceOf(ScreencastSubscriberLimitError);
+    await shared.close();
+    expect(fake.count("Page.stopScreencast")).toBe(1);
+    await expect(shared.addSink(recordingSink().sink, 1_000)).rejects.toThrow("screencast_closed");
+  });
+});
+
+describe("dispatchHumanInput", () => {
+  test("click stops mid-gesture when beforeEachStep vetoes", async () => {
+    const fake = fakeBridge();
+    let steps = 0;
+    const result = await dispatchHumanInput(
+      fake.bridge,
+      { type: "click", x: 10, y: 20 },
+      { beforeEachStep: () => ++steps <= 1 },
+    );
+    expect(result).toEqual({ dispatched: false });
+    expect(fake.calls.map((c) => c.params?.type)).toEqual(["mouseMoved"]);
+    expect(fake.calls[0]?.sessionId).toBe("S1");
+  });
+
+  test("full click sends move, press, release", async () => {
+    const fake = fakeBridge();
+    const result = await dispatchHumanInput(fake.bridge, { type: "click", x: 1, y: 2, button: "right" });
+    expect(result).toEqual({ dispatched: true });
+    expect(fake.calls.map((c) => [c.params?.type, c.params?.buttons])).toEqual([
+      ["mouseMoved", 0],
+      ["mousePressed", 2],
+      ["mouseReleased", 0],
+    ]);
+  });
+
+  test("scroll without coordinates targets the viewport centre", async () => {
+    const fake = fakeBridge();
+    await dispatchHumanInput(
+      fake.bridge,
+      { type: "scroll", deltaY: 120 },
+      { viewportSize: () => ({ width: 801, height: 600 }) },
+    );
+    await dispatchHumanInput(fake.bridge, { type: "scroll", deltaY: -40 });
+    expect(fake.calls.map((c) => [c.params?.x, c.params?.y, c.params?.deltaY])).toEqual([
+      [401, 300, 120],
+      [640, 360, -40],
+    ]);
+  });
+
+  test("back reads history then navigates, and a veto after the lookup stops it", async () => {
+    const fake = fakeBridge();
+    fake.replies["Page.getNavigationHistory"] = async () => ({
+      currentIndex: 1,
+      entries: [{ id: 11 }, { id: 12 }],
+    });
+    expect(await dispatchHumanInput(fake.bridge, { type: "navigate", action: "back" })).toEqual({
+      dispatched: true,
+    });
+    expect(fake.calls.map((c) => c.method)).toEqual([
+      "Page.getNavigationHistory",
+      "Page.navigateToHistoryEntry",
+    ]);
+    expect(fake.calls[1]?.params).toEqual({ entryId: 11 });
+
+    fake.calls.length = 0;
+    let steps = 0;
+    const vetoed = await dispatchHumanInput(
+      fake.bridge,
+      { type: "navigate", action: "back" },
+      { beforeEachStep: () => ++steps <= 1 },
+    );
+    expect(vetoed).toEqual({ dispatched: false });
+    expect(fake.calls.map((c) => c.method)).toEqual(["Page.getNavigationHistory"]);
+  });
+
+  test("key sends keyDown then keyUp with shift for uppercase", async () => {
+    const fake = fakeBridge();
+    await dispatchHumanInput(fake.bridge, { type: "key", key: "A" });
+    expect(fake.calls.map((c) => [c.params?.type, c.params?.modifiers])).toEqual([
+      ["keyDown", 8],
+      ["keyUp", 8],
+    ]);
+  });
+});

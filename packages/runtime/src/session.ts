@@ -39,7 +39,7 @@ import {
   buildSnapshotExpression,
   getGuardedControlBridge,
   type ScreencastFrame,
-  ScreencastHub,
+  type SharedScreencast,
 } from "@belljar/engine/internal";
 import { exportApiSpec } from "./api-exporter.ts";
 import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
@@ -58,11 +58,7 @@ import {
   mapCdpCookiesToPortable,
   setPortableCookies,
 } from "./handoff.ts";
-import { dispatchHumanInput, LiveScreencast, type LiveViewerHandle } from "./live-view.ts";
-
-type GuardedControlBridge = NonNullable<ReturnType<typeof getGuardedControlBridge>>;
-type ScreencastSink = Parameters<ScreencastHub["addSink"]>[0];
-
+import { dispatchHumanInput, joinLiveView, type LiveViewerHandle, removeLiveViewers } from "./live-view.ts";
 import { NetworkCapture } from "./network-capture.ts";
 import { normalizeAllowedOrigins } from "./profiles.ts";
 import { prepareReceiptEvidence, signPreparedReceiptEvidence } from "./receipts.ts";
@@ -72,6 +68,9 @@ import { executeSandboxedScript } from "./script.ts";
 import { assertSnapshotBudget, captureSnapshot, SnapshotTracker } from "./snapshot.ts";
 import { type SignedTrace, TraceRecorder } from "./trace.ts";
 import { type WatchEvent, type WatchOptions, watchSession } from "./watch.ts";
+
+type GuardedControlBridge = NonNullable<ReturnType<typeof getGuardedControlBridge>>;
+type ScreencastSink = Parameters<SharedScreencast["addSink"]>[0];
 
 export interface RuntimeSessionOptions {
   secretVault?: SecretResolver;
@@ -135,7 +134,8 @@ export class RuntimeSession {
   private readonly recorder: HeadlessScreencastRecorder;
   private readonly unsubscribeControlClose: () => void;
   private readonly profileCleanups: Array<() => void> = [];
-  private readonly live: LiveScreencast;
+  private readonly screencast: SharedScreencast | null;
+  private readonly liveViewers = new Set<LiveViewerHandle>();
   private readonly secretVault?: SecretResolver;
   private readonly principalId?: string;
   private readonly uploadRoots: readonly string[];
@@ -149,6 +149,7 @@ export class RuntimeSession {
   private closed = false;
   private tracing?: { recorder: TraceRecorder; exchangeCursor: number; credentialed: boolean };
   private turnTail: Promise<void> = Promise.resolve();
+  private turnActive = false;
 
   constructor(control: BrowserControl, options: RuntimeSessionOptions = {}) {
     this.control = control;
@@ -160,14 +161,12 @@ export class RuntimeSession {
     const allowNetworkToggle = control.role !== "observer" && control.capability !== "read";
     this.capture = new NetworkCapture(this.bridge, { allowNetworkToggle });
     this.handoffCtrl = new HandoffController(control, this.bridge);
-    this.recorder = new HeadlessScreencastRecorder(this.bridge, control.leaseId, control.generation);
-    this.live = new LiveScreencast(
-      () => new ScreencastHub({ handle: this.tabBridge(), quality: 60, canBroadcast: () => !this.closed }),
-    );
+    this.screencast = getGuardedControlBridge(control)?.screencast ?? null;
+    this.recorder = new HeadlessScreencastRecorder(this.screencast, control.leaseId, control.generation);
     this.unsubscribeControlClose = this.bridge
       ? this.bridge.onControlClose(() => {
           this.closed = true;
-          void this.live.close();
+          removeLiveViewers(this.liveViewers);
           this.recorder.cleanupSync();
           this.capture.close();
         })
@@ -283,58 +282,75 @@ export class RuntimeSession {
     if (this.tracing) throw new Error(`${op}() is not recorded into traces; stop the trace recording first`);
   }
 
-  /** FIFO turn: page-driving ops run one at a time. Nested work inside a turn uses unqueued internals. */
-  private async turn(): Promise<Disposable> {
-    const prev = this.turnTail;
+  /** FIFO turn: starts synchronously when idle so `beginInput()` runs before any microtask yields. */
+  private withTurn<T>(fn: () => Promise<T>): Promise<T> {
     const done = Promise.withResolvers<void>();
+    const prev = this.turnTail;
     this.turnTail = done.promise;
-    await prev;
-    return { [Symbol.dispose]: () => done.resolve() };
+    const release = () => {
+      if (this.turnTail === done.promise) this.turnActive = false;
+      done.resolve();
+    };
+    const run = (): Promise<T> => {
+      try {
+        return fn().finally(release);
+      } catch (error) {
+        release();
+        return Promise.reject(error);
+      }
+    };
+    if (!this.turnActive) {
+      this.turnActive = true;
+      return run();
+    }
+    return prev.then(run);
   }
 
-  async goto(url: string, options?: NavigateOptions): Promise<NavigateResult> {
-    using _turn = await this.turn();
-    using _input = this.handoffCtrl.beginInput();
-    this.traceExchanges();
-    throwIfAborted(options?.signal, "navigation_aborted");
-    await this.capture.ensureNetworkEnabled();
-    throwIfAborted(options?.signal, "navigation_aborted");
-    const res = await this.control.navigate(url, options);
-    this.lastUrl = res.finalUrl;
-    this.lastStatus = res.status;
-    this.snapshotTracker.resetBaselines();
-    if (!options?.signal?.aborted) {
-      await this.capture.flushPendingBodies(200);
-    }
-    this.tracing?.recorder.recordNavigate({ url, finalUrl: res.finalUrl, status: res.status });
-    return res;
+  goto(url: string, options?: NavigateOptions): Promise<NavigateResult> {
+    return this.withTurn(async () => {
+      using _input = this.handoffCtrl.beginInput();
+      this.traceExchanges();
+      throwIfAborted(options?.signal, "navigation_aborted");
+      await this.capture.ensureNetworkEnabled();
+      throwIfAborted(options?.signal, "navigation_aborted");
+      const res = await this.control.navigate(url, options);
+      this.lastUrl = res.finalUrl;
+      this.lastStatus = res.status;
+      this.snapshotTracker.resetBaselines();
+      if (!options?.signal?.aborted) await this.capture.flushPendingBodies(200);
+      this.tracing?.recorder.recordNavigate({ url, finalUrl: res.finalUrl, status: res.status });
+      return res;
+    });
   }
 
   tabs(): Promise<TabInfo[]> {
     return this.tabBridge().listTabs();
   }
 
-  async openTab(url?: string): Promise<TabInfo> {
-    using _turn = await this.turn();
-    using _input = this.handoffCtrl.beginInput();
-    this.assertNotTracing("openTab");
-    return this.onActiveTab(await this.tabBridge().openTab(url));
+  openTab(url?: string): Promise<TabInfo> {
+    return this.withTurn(async () => {
+      using _input = this.handoffCtrl.beginInput();
+      this.assertNotTracing("openTab");
+      return this.onActiveTab(await this.tabBridge().openTab(url));
+    });
   }
 
-  async switchTab(targetId: string): Promise<TabInfo> {
-    using _turn = await this.turn();
-    using _input = this.handoffCtrl.beginInput();
-    this.assertNotTracing("switchTab");
-    return this.onActiveTab(await this.tabBridge().switchTab(targetId));
+  switchTab(targetId: string): Promise<TabInfo> {
+    return this.withTurn(async () => {
+      using _input = this.handoffCtrl.beginInput();
+      this.assertNotTracing("switchTab");
+      return this.onActiveTab(await this.tabBridge().switchTab(targetId));
+    });
   }
 
-  async closeTab(targetId: string): Promise<void> {
-    using _turn = await this.turn();
-    using _input = this.handoffCtrl.beginInput();
-    this.assertNotTracing("closeTab");
-    await this.tabBridge().closeTab(targetId);
-    this.snapshotTracker.resetBaselines();
-    this.lastUrl = "";
+  closeTab(targetId: string): Promise<void> {
+    return this.withTurn(async () => {
+      using _input = this.handoffCtrl.beginInput();
+      this.assertNotTracing("closeTab");
+      await this.tabBridge().closeTab(targetId);
+      this.snapshotTracker.resetBaselines();
+      this.lastUrl = "";
+    });
   }
 
   private tabBridge(): GuardedControlBridge {
@@ -356,38 +372,33 @@ export class RuntimeSession {
     return this.recordHumanInteraction();
   }
 
-  /**
-   * Adds a live-view viewer to the session's shared screencast, which follows the active tab, runs only
-   * while viewers are attached, and refuses past `MAX_LIVE_VIEWERS` (`LiveViewerLimitError`).
-   */
+  /** Joins the control's one shared screencast; refuses past `MAX_LIVE_VIEWERS` (`LiveViewerLimitError`). */
   async addLiveViewer(
     sink: ScreencastSink,
     options: { ttlMs: number; tokenId: string; minFrameIntervalMs?: number },
   ): Promise<LiveViewerHandle> {
     if (this.closed) throw new Error("Runtime session is closed");
-    return this.live.addSink(sink, options.ttlMs, {
-      tokenId: options.tokenId,
-      ...(options.minFrameIntervalMs !== undefined ? { minFrameIntervalMs: options.minFrameIntervalMs } : {}),
-    });
+    const { ttlMs, ...meta } = options;
+    return joinLiveView(this.tabBridge().screencast, this.liveViewers, sink, ttlMs, meta);
   }
 
   /** Live-view viewers attached and whether the CDP screencast is running for them. */
   get liveViewStatus(): { viewers: number; streaming: boolean } {
-    return { viewers: this.live.activeViewers, streaming: this.live.streaming };
+    return { viewers: this.liveViewers.size, streaming: this.screencast?.streaming ?? false };
   }
 
   async liveFrame(): Promise<ScreencastFrame | null> {
     if (this.closed) throw new Error("Runtime session is closed");
-    return this.live.frame();
+    return this.tabBridge().screencast.frame();
   }
 
   removeLiveViewers(tokenId?: string): void {
-    this.live.removeViewersMatching((meta) => tokenId === undefined || meta.tokenId === tokenId);
+    if (tokenId === undefined) removeLiveViewers(this.liveViewers);
+    else this.screencast?.removeViewersMatching((meta) => meta.tokenId === tokenId);
   }
 
-  async snapshot(options?: SnapshotOptions): Promise<PageSnapshot> {
-    using _turn = await this.turn();
-    return this.takeSnapshot(options);
+  snapshot(options?: SnapshotOptions): Promise<PageSnapshot> {
+    return this.withTurn(() => this.takeSnapshot(options));
   }
 
   private async takeSnapshot(options?: SnapshotOptions): Promise<PageSnapshot> {
@@ -453,56 +464,58 @@ export class RuntimeSession {
     return watchSession({ snapshot, isClosed: () => this.closed }, options);
   }
 
-  async act(step: ActionStep, options?: ActOptions): Promise<ActReceipt> {
-    using _turn = await this.turn();
-    if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
-      return refusedActReceipt(this.control, step, "controller_busy", "Session is paused for handoff");
-    }
-    using _input = this.handoffCtrl.beginInput();
-    throwIfAborted(options?.signal, "action_aborted");
-    this.traceExchanges();
-    const fused = this.fusedSnapshotSlot(options);
-    const receipt = await executeAction(
-      this.control,
-      this.bridge,
-      this.capture,
-      step,
-      options,
-      this.createExecutorContext(fused),
-    );
-    if (receipt.url) this.lastUrl = receipt.url;
-    const liveStatus = this.control.getLastMainDocumentStatus?.();
-    if (liveStatus !== undefined) this.lastStatus = liveStatus;
-    this.tracing?.recorder.recordAction(withOptionsExpect(step, options?.expect), receipt);
-    const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
-    if (snap) receipt.snapshot = snap;
-    return receipt;
+  act(step: ActionStep, options?: ActOptions): Promise<ActReceipt> {
+    return this.withTurn(async () => {
+      if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
+        return refusedActReceipt(this.control, step, "controller_busy", "Session is paused for handoff");
+      }
+      using _input = this.handoffCtrl.beginInput();
+      throwIfAborted(options?.signal, "action_aborted");
+      this.traceExchanges();
+      const fused = this.fusedSnapshotSlot(options);
+      const receipt = await executeAction(
+        this.control,
+        this.bridge,
+        this.capture,
+        step,
+        options,
+        this.createExecutorContext(fused),
+      );
+      if (receipt.url) this.lastUrl = receipt.url;
+      const liveStatus = this.control.getLastMainDocumentStatus?.();
+      if (liveStatus !== undefined) this.lastStatus = liveStatus;
+      this.tracing?.recorder.recordAction(withOptionsExpect(step, options?.expect), receipt);
+      const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
+      if (snap) receipt.snapshot = snap;
+      return receipt;
+    });
   }
 
-  async run(steps: readonly ActionStep[], options?: BatchRunOptions): Promise<BatchActionReceipt> {
-    using _turn = await this.turn();
-    if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
-      return refusedBatchReceipt(this.control, "controller_busy", "Session is paused for handoff");
-    }
-    using _input = this.handoffCtrl.beginInput();
-    this.assertNotTracing("run");
-    throwIfAborted(options?.signal, "batch_aborted");
-    const fused = this.fusedSnapshotSlot(options);
-    const receipt = await executeBatch(
-      this.control,
-      this.bridge,
-      this.capture,
-      steps,
-      options,
-      this.createExecutorContext(fused),
-    );
-    if (receipt.url) this.lastUrl = receipt.url;
-    const liveStatus = this.control.getLastMainDocumentStatus?.();
-    if (liveStatus !== undefined) this.lastStatus = liveStatus;
-    else if (receipt.httpStatus !== undefined) this.lastStatus = receipt.httpStatus;
-    const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
-    if (snap) receipt.snapshot = snap;
-    return receipt;
+  run(steps: readonly ActionStep[], options?: BatchRunOptions): Promise<BatchActionReceipt> {
+    return this.withTurn(async () => {
+      if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
+        return refusedBatchReceipt(this.control, "controller_busy", "Session is paused for handoff");
+      }
+      using _input = this.handoffCtrl.beginInput();
+      this.assertNotTracing("run");
+      throwIfAborted(options?.signal, "batch_aborted");
+      const fused = this.fusedSnapshotSlot(options);
+      const receipt = await executeBatch(
+        this.control,
+        this.bridge,
+        this.capture,
+        steps,
+        options,
+        this.createExecutorContext(fused),
+      );
+      if (receipt.url) this.lastUrl = receipt.url;
+      const liveStatus = this.control.getLastMainDocumentStatus?.();
+      if (liveStatus !== undefined) this.lastStatus = liveStatus;
+      else if (receipt.httpStatus !== undefined) this.lastStatus = receipt.httpStatus;
+      const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
+      if (snap) receipt.snapshot = snap;
+      return receipt;
+    });
   }
 
   /** Lets the last step's settle eval walk the owner snapshot `returnSnapshot` asks for. */
@@ -648,12 +661,8 @@ export class RuntimeSession {
 
   async restoreProfileData(data: ProfileBundleData, allowedOrigins?: readonly string[]): Promise<void> {
     using _in = this.handoff().beginInput();
-    if (this.bridge) {
-      this.bridge.assertMutation("restoreProfile");
-    }
-    const allowedSet =
-      allowedOrigins && allowedOrigins.length > 0 ? new Set(normalizeAllowedOrigins(allowedOrigins)) : null;
-
+    this.bridge?.assertMutation("restoreProfile");
+    const allowedSet = allowedOrigins?.length ? new Set(normalizeAllowedOrigins(allowedOrigins)) : null;
     const cookiesToRestore = allowedSet
       ? data.cookies.filter((c) => {
           const cleanDomain = c.domain.replace(/^\./, "").toLowerCase();
@@ -663,11 +672,7 @@ export class RuntimeSession {
           });
         })
       : data.cookies;
-
-    if (this.bridge) {
-      await setPortableCookies(this.bridge, cookiesToRestore);
-    }
-
+    if (this.bridge) await setPortableCookies(this.bridge, cookiesToRestore);
     const originsToRestore = allowedSet
       ? data.origins.filter((entry) => allowedSet.has(entry.origin))
       : data.origins;
@@ -675,40 +680,31 @@ export class RuntimeSession {
     for (const entry of originsToRestore) {
       const idbDbs = entry.indexedDb ?? [];
       if (
-        Object.keys(entry.localStorage).length === 0 &&
-        Object.keys(entry.sessionStorage ?? {}).length === 0 &&
-        idbDbs.length === 0
+        !Object.keys(entry.localStorage).length &&
+        !Object.keys(entry.sessionStorage ?? {}).length &&
+        !idbDbs.length
       ) {
         continue;
       }
+      if (!this.bridge) continue;
       const script = `${buildRestoreWebStorageScript(entry.origin, entry.localStorage, entry.sessionStorage ?? {}, idbDbs)};`;
-
-      if (this.bridge) {
-        const { identifier } = await this.bridge.send<{ identifier?: string }>(
-          "Page.addScriptToEvaluateOnNewDocument",
-          { source: script },
-        );
-        if (identifier) {
-          let removed = false;
-          const cleanupScript = () => {
-            if (removed) return;
-            removed = true;
-            offNav();
-            void this.bridge
-              ?.send("Page.removeScriptToEvaluateOnNewDocument", { identifier })
-              .catch(() => {});
-          };
-          const offNav = this.bridge.on("Page.frameNavigated", (params) => {
-            const frame = params.frame as { url?: string; parentId?: string } | undefined;
-            if (frame?.url && !frame.parentId && URL.parse(frame.url)?.origin === entry.origin)
-              cleanupScript();
-          });
-          this.profileCleanups.push(() => {
-            removed = true;
-            offNav();
-          });
-        }
-      }
+      const { identifier } = await this.bridge.send<{ identifier?: string }>(
+        "Page.addScriptToEvaluateOnNewDocument",
+        { source: script },
+      );
+      if (!identifier) continue;
+      let removed = false;
+      const offNav = this.bridge.on("Page.frameNavigated", (params) => {
+        const frame = params.frame as { url?: string; parentId?: string } | undefined;
+        if (removed || !frame?.url || frame.parentId || URL.parse(frame.url)?.origin !== entry.origin) return;
+        removed = true;
+        offNav();
+        void this.bridge?.send("Page.removeScriptToEvaluateOnNewDocument", { identifier }).catch(() => {});
+      });
+      this.profileCleanups.push(() => {
+        removed = true;
+        offNav();
+      });
     }
   }
 
@@ -815,7 +811,7 @@ export class RuntimeSession {
     for (const cleanup of this.profileCleanups.splice(0, this.profileCleanups.length)) {
       cleanup();
     }
-    await this.live.close();
+    removeLiveViewers(this.liveViewers);
     await this.recorder.close();
     this.capture.close();
     await this.control.close();

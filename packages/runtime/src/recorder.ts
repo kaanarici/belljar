@@ -7,11 +7,10 @@ import type {
   ScreencastFrameMetadata,
   ScreencastRecordingOptions,
 } from "@belljar/contracts";
-import type { CdpSessionBridge } from "./cdp-bridge.ts";
+import type { ScreencastFrame, SharedScreencast } from "@belljar/engine/internal";
 
 const DEFAULT_MAX_FRAMES = 120;
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
-const DEFAULT_QUALITY = 70;
 
 function computeManifestSha256(
   recordingId: string,
@@ -27,8 +26,12 @@ function computeManifestSha256(
   return hash.digest("hex");
 }
 
+/**
+ * Records frames from the control's one shared screencast as a frame listener, so starting or stopping
+ * a recording never starts or stops the CDP stream other viewers are watching.
+ */
 export class HeadlessScreencastRecorder {
-  private readonly bridge: CdpSessionBridge | null;
+  private readonly screencast: SharedScreencast | null;
   private readonly leaseId: string;
   private readonly generation: number;
 
@@ -46,8 +49,8 @@ export class HeadlessScreencastRecorder {
   private unsubscribe: (() => void) | null = null;
   private closed = false;
 
-  constructor(bridge: CdpSessionBridge | null, leaseId: string, generation: number) {
-    this.bridge = bridge;
+  constructor(screencast: SharedScreencast | null, leaseId: string, generation: number) {
+    this.screencast = screencast;
     this.leaseId = leaseId;
     this.generation = generation;
   }
@@ -64,7 +67,7 @@ export class HeadlessScreencastRecorder {
     if (this.closed) {
       throw new Error("Screencast recorder is closed");
     }
-    if (!this.bridge) {
+    if (!this.screencast) {
       throw new Error("Screencast recording requires an active CDP session bridge");
     }
     if (this.active) {
@@ -83,74 +86,53 @@ export class HeadlessScreencastRecorder {
     this.cappedBy = undefined;
     this.frames.length = 0;
 
-    const quality = Math.min(100, Math.max(10, options.quality ?? DEFAULT_QUALITY));
-    const maxWidth = options.maxWidth ?? 1280;
-    const maxHeight = options.maxHeight ?? 720;
-    const everyNthFrame = Math.max(1, options.everyNthFrame ?? 1);
-
-    this.unsubscribe = this.bridge.on("Page.screencastFrame", (params) => {
-      const frameSessionId = typeof params.sessionId === "number" ? params.sessionId : undefined;
-      if (frameSessionId !== undefined) {
-        void this.bridge?.send("Page.screencastFrameAck", { sessionId: frameSessionId }).catch(() => {});
-      }
-
-      if (!this.active || !this.tempDir || this.cappedBy) return;
-
-      const b64 = typeof params.data === "string" ? params.data : "";
-      if (!b64) return;
-      const bytes = Buffer.from(b64, "base64");
-
-      if (this.frames.length >= this.maxFrames) {
-        this.cappedBy = "max_frames";
-        return;
-      }
-      if (this.totalBytes + bytes.byteLength > this.maxBytes) {
-        this.cappedBy = "max_bytes";
-        return;
-      }
-
-      const index = this.frames.length + 1;
-      const capturedAtMs = Date.now();
-      const fileName = `frame-${String(index).padStart(4, "0")}.jpg`;
-      const filePath = join(this.tempDir, fileName);
-      writeFileSync(filePath, bytes);
-
-      const meta = params.metadata as { deviceWidth?: number; deviceHeight?: number } | undefined;
-      const sha256 = createHash("sha256").update(bytes).digest("hex");
-      this.totalBytes += bytes.byteLength;
-      this.frames.push({
-        index,
-        capturedAtMs,
-        offsetMs: Math.max(0, capturedAtMs - this.startedAtMs),
-        byteLength: bytes.byteLength,
-        sha256,
-        deviceWidth: typeof meta?.deviceWidth === "number" ? meta.deviceWidth : maxWidth,
-        deviceHeight: typeof meta?.deviceHeight === "number" ? meta.deviceHeight : maxHeight,
-        filePath,
-      });
-    });
-
     this.active = true;
-    await this.bridge.send("Page.startScreencast", {
-      format: "jpeg",
-      quality,
-      maxWidth,
-      maxHeight,
-      everyNthFrame,
-    });
-
+    let detach: () => void;
+    try {
+      detach = await this.screencast.addFrameListener((frame) => this.saveFrame(frame));
+    } catch (error) {
+      this.active = false;
+      throw error;
+    }
+    // stop() or close() ran while the stream was starting.
+    if (!this.active) detach();
+    else this.unsubscribe = detach;
     return this.manifest();
+  }
+
+  private saveFrame(frame: ScreencastFrame): void {
+    if (!this.active || !this.tempDir || this.cappedBy) return;
+    const bytes = Buffer.from(frame.data, "base64");
+    if (this.frames.length >= this.maxFrames) {
+      this.cappedBy = "max_frames";
+      return;
+    }
+    if (this.totalBytes + bytes.byteLength > this.maxBytes) {
+      this.cappedBy = "max_bytes";
+      return;
+    }
+    const index = this.frames.length + 1;
+    const filePath = join(this.tempDir, `frame-${String(index).padStart(4, "0")}.jpg`);
+    writeFileSync(filePath, bytes);
+    this.totalBytes += bytes.byteLength;
+    this.frames.push({
+      index,
+      capturedAtMs: frame.capturedAtMs,
+      offsetMs: Math.max(0, frame.capturedAtMs - this.startedAtMs),
+      byteLength: bytes.byteLength,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      deviceWidth: frame.width,
+      deviceHeight: frame.height,
+      filePath,
+    });
   }
 
   async stop(): Promise<RecordingManifest> {
     if (this.active) {
       this.active = false;
       this.stoppedAtMs = Date.now();
-      if (this.unsubscribe) {
-        this.unsubscribe();
-        this.unsubscribe = null;
-      }
-      await this.bridge?.send("Page.stopScreencast").catch(() => {});
+      this.unsubscribe?.();
+      this.unsubscribe = null;
     }
     return this.manifest();
   }
@@ -225,10 +207,8 @@ export class HeadlessScreencastRecorder {
     this.closed = true;
     this.active = false;
     this.stoppedAtMs ??= Date.now();
-    if (this.unsubscribe) {
-      this.unsubscribe();
-      this.unsubscribe = null;
-    }
+    this.unsubscribe?.();
+    this.unsubscribe = null;
     this.cleanupTempDir();
   }
 
