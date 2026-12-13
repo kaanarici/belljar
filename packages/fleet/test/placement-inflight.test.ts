@@ -25,6 +25,29 @@ function makeCap(nodeId: string, overrides: Partial<CapacityV1> = {}): CapacityV
   };
 }
 
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeDeferredFetch(): {
+  pendingPolls: Array<ReturnType<typeof createDeferred<Response>>>;
+  fetch: typeof globalThis.fetch;
+} {
+  const pendingPolls: Array<ReturnType<typeof createDeferred<Response>>> = [];
+  const fetch = (async (_input: string | URL | Request) => {
+    const deferred = createDeferred<Response>();
+    pendingPolls.push(deferred);
+    return deferred.promise;
+  }) as typeof globalThis.fetch;
+  return { pendingPolls, fetch };
+}
+
 describe("NodePlacementPool in-flight accounting and capacity refusal penalty", () => {
   test("subtracts locally in-flight creates so bursts inside a poll interval spread across nodes", async () => {
     const caps = new Map<string, CapacityV1>([
@@ -110,6 +133,129 @@ describe("NodePlacementPool in-flight accounting and capacity refusal penalty", 
     }
     // Still selectable when n2 is excluded.
     expect(pool.selectCandidate(SPEC, new Set(["n2"]))?.nodeId).toBe("n1");
+    pool.stop();
+  });
+
+  test("preserves creates accepted while a /capacity poll is in flight and syncs on a subsequent poll", async () => {
+    const { pendingPolls, fetch } = makeDeferredFetch();
+    const pool = new NodePlacementPool({
+      nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+      sampleK: 1,
+      staleAfterMs: 60_000,
+      fetch,
+    });
+
+    // Initial poll: 1-slot node starts with 1 free slot.
+    const initialPoll = pool.pollNode("n1");
+    expect(pendingPolls).toHaveLength(1);
+    pendingPolls[0]?.resolve(Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 1 })));
+    await initialPoll;
+    expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
+
+    // Start a /capacity poll while 1 slot is free, and hold its response open.
+    const delayedPoll = pool.pollNode("n1");
+    expect(pendingPolls).toHaveLength(2);
+
+    // While the poll is in flight, a create is accepted and fills the only slot.
+    pool.recordAcceptedCreate("n1", false);
+    expect(pool.selectCandidate(SPEC)).toBeNull();
+
+    // Delayed poll replies with stale pre-create capacity (1 free slot).
+    pendingPolls[1]?.resolve(Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 1 })));
+    await delayedPoll;
+
+    // Effective capacity must remain 0 (ineligible), not revert to 1.
+    expect(pool.getNodeCapacity("n1")?.activeSlots).toBe(0);
+    expect(pool.selectCandidate(SPEC)).toBeNull();
+
+    // A subsequent poll started AFTER the create reconciles the pending delta with server truth.
+    const syncFullPoll = pool.pollNode("n1");
+    expect(pendingPolls).toHaveLength(3);
+    pendingPolls[2]?.resolve(Response.json(makeCap("n1", { activeSlots: 1, maxActiveSlots: 1 })));
+    await syncFullPoll;
+    expect(pool.getNodeCapacity("n1")?.activeSlots).toBe(1);
+    expect(pool.selectCandidate(SPEC)).toBeNull();
+
+    // Once the lease completes on the node, the next poll restores eligibility (the old delta was pruned).
+    const syncFreePoll = pool.pollNode("n1");
+    expect(pendingPolls).toHaveLength(4);
+    pendingPolls[3]?.resolve(Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 1 })));
+    await syncFreePoll;
+    expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
+    pool.stop();
+  });
+
+  test("ignores out-of-order /capacity poll replies so an older poll cannot overwrite a newer one", async () => {
+    const { pendingPolls, fetch } = makeDeferredFetch();
+    const pool = new NodePlacementPool({
+      nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+      sampleK: 1,
+      staleAfterMs: 60_000,
+      fetch,
+    });
+
+    // poll1 starts before poll2.
+    const poll1 = pool.pollNode("n1");
+    const poll2 = pool.pollNode("n1");
+    expect(pendingPolls).toHaveLength(2);
+
+    // poll2 resolves first showing 0 available slots.
+    pendingPolls[1]?.resolve(Response.json(makeCap("n1", { activeSlots: 1, maxActiveSlots: 1 })));
+    const cap2 = await poll2;
+    expect(cap2?.activeSlots).toBe(1);
+    expect(pool.selectCandidate(SPEC)).toBeNull();
+
+    // poll1 resolves later with stale 1 available slot -> must be ignored.
+    pendingPolls[0]?.resolve(Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 1 })));
+    const cap1 = await poll1;
+    expect(cap1).toBeNull();
+    expect(pool.getNodeCapacity("n1")?.activeSlots).toBe(1);
+    expect(pool.selectCandidate(SPEC)).toBeNull();
+
+    // A newer poll started afterward still applies normally.
+    const poll3 = pool.pollNode("n1");
+    expect(pendingPolls).toHaveLength(3);
+    pendingPolls[2]?.resolve(Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 1 })));
+    const cap3 = await poll3;
+    expect(cap3?.activeSlots).toBe(0);
+    expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
+    pool.stop();
+  });
+
+  test("preserves ended leases recorded while a stale /capacity poll is in flight", async () => {
+    const { pendingPolls, fetch } = makeDeferredFetch();
+    const pool = new NodePlacementPool({
+      nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+      sampleK: 1,
+      staleAfterMs: 60_000,
+      fetch,
+    });
+
+    const initialPoll = pool.pollNode("n1");
+    pendingPolls[0]?.resolve(Response.json(makeCap("n1", { activeSlots: 1, maxActiveSlots: 1 })));
+    await initialPoll;
+    expect(pool.selectCandidate(SPEC)).toBeNull();
+
+    // Start a poll while the node is full, then end the lease while the poll is in flight.
+    const delayedPoll = pool.pollNode("n1");
+    expect(pendingPolls).toHaveLength(2);
+
+    // recordEndedLease records the end delta and triggers an immediate refresh poll (pendingPolls[2]).
+    pool.recordEndedLease("n1");
+    expect(pendingPolls).toHaveLength(3);
+    expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
+
+    // Stale delayedPoll returns activeSlots: 1; end delta (seq > pollStartSeq) keeps node eligible.
+    pendingPolls[1]?.resolve(Response.json(makeCap("n1", { activeSlots: 1, maxActiveSlots: 1 })));
+    await delayedPoll;
+    expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
+
+    // Refresh poll triggered after recordEndedLease reconciles to activeSlots: 0.
+    pendingPolls[2]?.resolve(Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 1 })));
+    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pool.getNodeCapacity("n1")?.activeSlots).toBe(0);
+    expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
     pool.stop();
   });
 });

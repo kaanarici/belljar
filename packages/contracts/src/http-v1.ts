@@ -9,6 +9,7 @@ import type {
   ActReceipt,
   BatchActionReceipt,
   BatchRunOptions,
+  CapturedApiExchange,
   EvidenceReceiptPayload,
   ExportedApiSpec,
   HandoffDetection,
@@ -292,6 +293,7 @@ export interface ControlStateView {
   bytesByResourceType: Record<ResourceType, number>;
   lastMainDocumentStatus?: number;
   flightTrace: FlightTrace;
+  apiExchanges?: CapturedApiExchange[];
 }
 
 export type Rpc<Args, Result> = { args: Args; result: Result };
@@ -306,6 +308,7 @@ export interface OpMap {
   handoffDetect: Rpc<Record<string, never>, HandoffDetection>;
   handoffPause: Rpc<{ reason?: HandoffReason }, HandoffPauseResult>;
   handoffResume: Rpc<{ updatedState?: PortableSessionState }, { state: HandoffState }>;
+  handoffCancel: Rpc<Record<string, never>, { state: HandoffState }>;
   handoffExport: Rpc<Record<string, never>, PortableSessionState>;
   handoffImport: Rpc<{ state: PortableSessionState }, null>;
   controlEvaluateIsolated: Rpc<{ expression: string }, unknown>;
@@ -350,6 +353,7 @@ export interface CapacityV1 {
   freeCores: number;
   coldCost: { memoryMiB: number; cores: number };
   warmPromotionCost: { memoryMiB: number; cores: number };
+  egressCapabilities?: { readonly readOnly: boolean; readonly allowLoopbackOrigins?: boolean };
 }
 
 export interface HostBackend {
@@ -375,9 +379,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function checkAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): string | null {
   for (const key of Object.keys(obj)) {
-    if (!allowed.has(key)) {
-      return `unknown_field:${key}`;
-    }
+    if (!allowed.has(key)) return `unknown_field:${key}`;
   }
   return null;
 }
@@ -407,6 +409,7 @@ const VALID_OP_NAMES = new Set<string>([
   "handoffDetect",
   "handoffPause",
   "handoffResume",
+  "handoffCancel",
   "handoffExport",
   "handoffImport",
   "controlEvaluateIsolated",
@@ -1028,6 +1031,7 @@ export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
     }
     case "exportApiSpec":
     case "handoffDetect":
+    case "handoffCancel":
     case "handoffExport":
     case "controlScreenshot":
     case "controlTrace":
@@ -1144,9 +1148,7 @@ export function decodeLiveViewInput(raw: unknown): DecodeResult<HandoffInputEven
 
 export function decodeRetirementReason(raw: string | null | undefined): DecodeResult<RetirementReason> {
   if (!raw) return { ok: true, value: "client_ended" };
-  if (VALID_RETIREMENT_REASONS.has(raw)) {
-    return { ok: true, value: raw as RetirementReason };
-  }
+  if (VALID_RETIREMENT_REASONS.has(raw)) return { ok: true, value: raw as RetirementReason };
   return { ok: false, reason: "invalid_retirement_reason" };
 }
 
@@ -1165,9 +1167,7 @@ export function parseIfMatchGeneration(header: string | null | undefined): numbe
 }
 
 export function canonicalWireJson(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) {
     const items: string[] = [];
     for (let i = 0; i < value.length; i++) {

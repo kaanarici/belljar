@@ -29,7 +29,10 @@ export function extractCdpBridge(control: BrowserControl): CdpSessionBridge | nu
   }
 
   return {
-    sessionId: handle.sessionId,
+    // Read live: the active tab's session changes on switchTab/openTab.
+    get sessionId(): string {
+      return handle.sessionId;
+    },
     get isClosed(): boolean {
       return handle.isClosed;
     },

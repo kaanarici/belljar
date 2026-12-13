@@ -87,8 +87,8 @@ export interface SnapshotOptions {
   diff?: boolean;
   query?: string;
   resetDiff?: boolean;
-  /** Optional token cap; trims low-priority static nodes while preserving interactive `@eN` refs. */
   budgetTokens?: number;
+  readOnly?: boolean;
   signal?: AbortSignal;
 }
 

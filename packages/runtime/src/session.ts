@@ -148,6 +148,7 @@ export class RuntimeSession {
   private lastStatus?: number;
   private closed = false;
   private tracing?: { recorder: TraceRecorder; exchangeCursor: number; credentialed: boolean };
+  private turnTail: Promise<void> = Promise.resolve();
 
   constructor(control: BrowserControl, options: RuntimeSessionOptions = {}) {
     this.control = control;
@@ -282,16 +283,22 @@ export class RuntimeSession {
     if (this.tracing) throw new Error(`${op}() is not recorded into traces; stop the trace recording first`);
   }
 
+  /** FIFO turn: page-driving ops run one at a time. Nested work inside a turn uses unqueued internals. */
+  private async turn(): Promise<Disposable> {
+    const prev = this.turnTail;
+    const done = Promise.withResolvers<void>();
+    this.turnTail = done.promise;
+    await prev;
+    return { [Symbol.dispose]: () => done.resolve() };
+  }
+
   async goto(url: string, options?: NavigateOptions): Promise<NavigateResult> {
+    using _turn = await this.turn();
     using _input = this.handoffCtrl.beginInput();
     this.traceExchanges();
-    if (options?.signal?.aborted) {
-      throw Object.assign(new Error("navigation_aborted"), { code: "aborted" });
-    }
+    throwIfAborted(options?.signal, "navigation_aborted");
     await this.capture.ensureNetworkEnabled();
-    if (options?.signal?.aborted) {
-      throw Object.assign(new Error("navigation_aborted"), { code: "aborted" });
-    }
+    throwIfAborted(options?.signal, "navigation_aborted");
     const res = await this.control.navigate(url, options);
     this.lastUrl = res.finalUrl;
     this.lastStatus = res.status;
@@ -308,18 +315,21 @@ export class RuntimeSession {
   }
 
   async openTab(url?: string): Promise<TabInfo> {
+    using _turn = await this.turn();
     using _input = this.handoffCtrl.beginInput();
     this.assertNotTracing("openTab");
     return this.onActiveTab(await this.tabBridge().openTab(url));
   }
 
   async switchTab(targetId: string): Promise<TabInfo> {
+    using _turn = await this.turn();
     using _input = this.handoffCtrl.beginInput();
     this.assertNotTracing("switchTab");
     return this.onActiveTab(await this.tabBridge().switchTab(targetId));
   }
 
   async closeTab(targetId: string): Promise<void> {
+    using _turn = await this.turn();
     using _input = this.handoffCtrl.beginInput();
     this.assertNotTracing("closeTab");
     await this.tabBridge().closeTab(targetId);
@@ -376,8 +386,18 @@ export class RuntimeSession {
   }
 
   async snapshot(options?: SnapshotOptions): Promise<PageSnapshot> {
-    if (options?.signal?.aborted) {
-      throw Object.assign(new Error("snapshot_aborted"), { code: "aborted" });
+    using _turn = await this.turn();
+    return this.takeSnapshot(options);
+  }
+
+  private async takeSnapshot(options?: SnapshotOptions): Promise<PageSnapshot> {
+    throwIfAborted(options?.signal, "snapshot_aborted");
+    if (options?.readOnly) {
+      return this.redactSnapshot(
+        await captureSnapshot(this.control, options, this.bridge, new SnapshotTracker(), {
+          readOnlyRefs: true,
+        }),
+      );
     }
     this.traceExchanges();
     const snap = await captureSnapshot(this.control, options, this.bridge, this.snapshotTracker);
@@ -421,38 +441,25 @@ export class RuntimeSession {
     return attachSnapshotHelpers(redactSecrets(data, this.secretVault));
   }
 
-  /**
-   * Streams compact line diffs whenever the page changes. Frames come from the read-only ref table with
-   * their own tracker, so watching never bumps `latestSnapshotId`, never clobbers the agent's diff baseline,
-   * and never restamps the owner refs a pinned `snapshotId` act resolves against.
-   */
+  /** Streams compact line diffs via a separate read-only ref table without mutating owner snapshot state. */
   watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void> {
     const watchTracker = new SnapshotTracker();
-    return watchSession(
-      {
-        snapshot: async (snapOptions) => {
-          const snap = this.redactSnapshot(
-            await captureSnapshot(this.control, snapOptions, this.bridge, watchTracker, {
-              readOnlyRefs: true,
-            }),
-          );
-          // Read-only refs are a separate table; `@wN` keeps them from being mistaken for actionable `@eN`.
-          return { ...snap, tree: snap.tree.replace(/@(f\d+)?e(\d+)/g, "@$1w$2") };
-        },
-        isClosed: () => this.closed,
-      },
-      options,
-    );
+    const snapshot = async (snapOptions?: SnapshotOptions): Promise<PageSnapshot> => {
+      const snap = this.redactSnapshot(
+        await captureSnapshot(this.control, snapOptions, this.bridge, watchTracker, { readOnlyRefs: true }),
+      );
+      return { ...snap, tree: snap.tree.replace(/@(f\d+)?e(\d+)/g, "@$1w$2") };
+    };
+    return watchSession({ snapshot, isClosed: () => this.closed }, options);
   }
 
   async act(step: ActionStep, options?: ActOptions): Promise<ActReceipt> {
+    using _turn = await this.turn();
     if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
       return refusedActReceipt(this.control, step, "controller_busy", "Session is paused for handoff");
     }
     using _input = this.handoffCtrl.beginInput();
-    if (options?.signal?.aborted) {
-      throw Object.assign(new Error("action_aborted"), { code: "aborted" });
-    }
+    throwIfAborted(options?.signal, "action_aborted");
     this.traceExchanges();
     const fused = this.fusedSnapshotSlot(options);
     const receipt = await executeAction(
@@ -466,21 +473,20 @@ export class RuntimeSession {
     if (receipt.url) this.lastUrl = receipt.url;
     const liveStatus = this.control.getLastMainDocumentStatus?.();
     if (liveStatus !== undefined) this.lastStatus = liveStatus;
-    this.tracing?.recorder.recordAction(step, receipt);
+    this.tracing?.recorder.recordAction(withOptionsExpect(step, options?.expect), receipt);
     const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
     if (snap) receipt.snapshot = snap;
     return receipt;
   }
 
   async run(steps: readonly ActionStep[], options?: BatchRunOptions): Promise<BatchActionReceipt> {
+    using _turn = await this.turn();
     if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
       return refusedBatchReceipt(this.control, "controller_busy", "Session is paused for handoff");
     }
     using _input = this.handoffCtrl.beginInput();
     this.assertNotTracing("run");
-    if (options?.signal?.aborted) {
-      throw Object.assign(new Error("batch_aborted"), { code: "aborted" });
-    }
+    throwIfAborted(options?.signal, "batch_aborted");
     const fused = this.fusedSnapshotSlot(options);
     const receipt = await executeBatch(
       this.control,
@@ -548,7 +554,7 @@ export class RuntimeSession {
       }
     }
     // A retake reuses the fused id (the tracker never advanced), so ids stay gap-free.
-    return this.snapshot(snapOptions).catch(() => undefined);
+    return this.takeSnapshot(snapOptions).catch(() => undefined);
   }
 
   async script<T = unknown>(code: string, options?: ScriptOptions): Promise<ScriptResult<T>> {
@@ -572,18 +578,20 @@ export class RuntimeSession {
 
   async exportApiSpec(): Promise<ExportedApiSpec> {
     await this.capture.flushPendingBodies(400);
-    const sourceUrl =
-      this.lastUrl ||
-      (this.bridge
-        ? await this.bridge
-            .runReadOnlyProbe<{ url: string; title: string }>({ kind: "page_location" })
-            .then((meta) => meta.url)
-            .catch(() => "")
-        : await this.control.evaluateIsolated<string>("location.href").catch(() => ""));
+    const sourceUrl = await this.sourceUrl();
     return redactSecrets(
       exportApiSpec(this.capture.getApiExchanges(), sourceUrl, this.capture.getRedactedFields()),
       this.secretVault,
     );
+  }
+
+  private async sourceUrl(): Promise<string> {
+    if (this.lastUrl) return this.lastUrl;
+    if (!this.bridge) return this.control.evaluateIsolated<string>("location.href").catch(() => "");
+    return this.bridge
+      .runReadOnlyProbe<{ url: string; title: string }>({ kind: "page_location" })
+      .then((meta) => meta.url)
+      .catch(() => "");
   }
 
   async detectHandoff(): Promise<HandoffDetection> {
@@ -633,11 +641,7 @@ export class RuntimeSession {
     }
 
     return {
-      data: {
-        cookies,
-        origins,
-        savedAtMs: Date.now(),
-      },
+      data: { cookies, origins, savedAtMs: Date.now() },
       allowedOrigins: resolvedOrigins,
     };
   }
@@ -653,15 +657,10 @@ export class RuntimeSession {
     const cookiesToRestore = allowedSet
       ? data.cookies.filter((c) => {
           const cleanDomain = c.domain.replace(/^\./, "").toLowerCase();
-          for (const origin of allowedSet) {
-            try {
-              const host = new URL(origin).hostname.toLowerCase();
-              if (host === cleanDomain || host.endsWith(`.${cleanDomain}`)) return true;
-            } catch {
-              // ignore
-            }
-          }
-          return false;
+          return [...allowedSet].some((origin) => {
+            const host = URL.parse(origin)?.hostname.toLowerCase();
+            return host !== undefined && (host === cleanDomain || host.endsWith(`.${cleanDomain}`));
+          });
         })
       : data.cookies;
 
@@ -685,13 +684,10 @@ export class RuntimeSession {
       const script = `${buildRestoreWebStorageScript(entry.origin, entry.localStorage, entry.sessionStorage ?? {}, idbDbs)};`;
 
       if (this.bridge) {
-        const added = await this.bridge.send<{ identifier?: string }>(
+        const { identifier } = await this.bridge.send<{ identifier?: string }>(
           "Page.addScriptToEvaluateOnNewDocument",
-          {
-            source: script,
-          },
+          { source: script },
         );
-        const identifier = added.identifier;
         if (identifier) {
           let removed = false;
           const cleanupScript = () => {
@@ -704,14 +700,8 @@ export class RuntimeSession {
           };
           const offNav = this.bridge.on("Page.frameNavigated", (params) => {
             const frame = params.frame as { url?: string; parentId?: string } | undefined;
-            if (!frame?.url || frame.parentId) return;
-            try {
-              if (new URL(frame.url).origin === entry.origin) {
-                cleanupScript();
-              }
-            } catch {
-              // ignore
-            }
+            if (frame?.url && !frame.parentId && URL.parse(frame.url)?.origin === entry.origin)
+              cleanupScript();
           });
           this.profileCleanups.push(() => {
             removed = true;
@@ -756,36 +746,20 @@ export class RuntimeSession {
     await this.capture.flushPendingBodies(400);
     const pendingApiRequests = this.capture.getInFlightApiRequests();
     const trace = this.control.flightTrace();
-    const sourceUrl =
-      this.lastUrl ||
-      (this.bridge
-        ? await this.bridge
-            .runReadOnlyProbe<{ url: string; title: string }>({ kind: "page_location" })
-            .then((meta) => meta.url)
-            .catch(() => "")
-        : await this.control.evaluateIsolated<string>("location.href").catch(() => ""));
+    const sourceUrl = await this.sourceUrl();
     const rec = options.includeRecording ? this.recorder.manifest() : undefined;
-    const baseNetworkReceipts = this.control.networkReceipts();
     const unfinishedResponded = this.capture
       .getUnfinishedRespondedApiCalls()
       .map((r, idx): NetworkReceipt => {
-        let origin = "";
-        let host = "";
-        try {
-          const parsed = new URL(r.url);
-          origin = parsed.origin;
-          host = parsed.hostname;
-        } catch {
-          // ignore
-        }
+        const parsed = URL.parse(r.url);
         return {
           requestId: `responded-unfinished-${idx}`,
           leaseId: this.control.leaseId,
           generation: this.control.generation,
           method: r.method,
           url: r.url,
-          origin,
-          host,
+          origin: parsed?.origin ?? "",
+          host: parsed?.hostname ?? "",
           resourceType: r.resourceType === "xhr" ? "xhr" : "fetch",
           status: r.status,
           allowed: false,
@@ -808,7 +782,7 @@ export class RuntimeSession {
       sourceUrl,
       ...(docStatus !== undefined ? { documentStatus: docStatus } : {}),
       traceOutcome: trace.terminalOutcome,
-      networkReceipts: [...baseNetworkReceipts, ...unfinishedResponded],
+      networkReceipts: [...this.control.networkReceipts(), ...unfinishedResponded],
       apiExchanges: this.capture.getApiExchanges(),
       ...(pendingApiRequests.length > 0 ? { pendingApiRequests } : {}),
       redactedFields: this.capture.getRedactedFields(),
@@ -846,6 +820,27 @@ export class RuntimeSession {
     this.capture.close();
     await this.control.close();
   }
+}
+
+function throwIfAborted(signal: AbortSignal | undefined, message: string): void {
+  if (signal?.aborted) throw Object.assign(new Error(message), { code: "aborted" });
+}
+
+type ExpectStep = Extract<ActionStep, { op: "click" | "upload" | "fill" | "type" | "press" | "select" }>;
+const EXPECT_OPS = new Set<string>([
+  "click",
+  "upload",
+  "fill",
+  "type",
+  "press",
+  "select",
+] satisfies ExpectStep["op"][]);
+
+/** The step `executeAction` actually runs: an options-level `expect` fills in where the op takes one. */
+function withOptionsExpect(step: ActionStep, expect: ActOptions["expect"]): ActionStep {
+  if (!expect || !EXPECT_OPS.has(step.op)) return step;
+  const target = step as ExpectStep;
+  return target.expect ? target : { ...target, expect };
 }
 
 function returnSnapshotOptions(options: ActOptions | BatchRunOptions): SnapshotOptions {

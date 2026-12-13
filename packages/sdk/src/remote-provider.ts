@@ -2,9 +2,11 @@
 import { randomUUID } from "node:crypto";
 import {
   type AcquireResult,
+  type ActionReceipt,
   ActionUnknownAfterDispatchError,
   attachInternalReadyToken,
   type BrowserControl,
+  type CapturedApiExchange,
   type ControlAttachOptions,
   type ControlAttachReply,
   ControlAuthError,
@@ -116,14 +118,10 @@ export function validateRemoteEndpointUrl(rawEndpoint: string, allowInsecureLoop
   } catch {
     throw new Error(`Invalid remote endpoint URL: ${rawEndpoint}`);
   }
-  if (parsed.protocol === "https:") {
-    return parsed;
-  }
+  if (parsed.protocol === "https:") return parsed;
   const host = parsed.hostname.replace(/^\[|\]$/g, "");
   const isLoopback = host === "localhost" || isLoopbackIp(host);
-  if (parsed.protocol === "http:" && allowInsecureLoopback && isLoopback) {
-    return parsed;
-  }
+  if (parsed.protocol === "http:" && allowInsecureLoopback && isLoopback) return parsed;
   throw new Error(
     `Remote endpoint must use HTTPS for non-loopback origins (received ${parsed.protocol}//${parsed.host})`,
   );
@@ -144,12 +142,8 @@ function mapWireErrorToDomain(
       ? Number(retryAfterHeader) * 1000
       : undefined);
 
-  if (code === "stale_generation") {
-    return new StaleGenerationError(leaseId, generation, -1);
-  }
-  if (code === "lease_expired") {
-    return new LeaseExpiredError(leaseId, Date.now());
-  }
+  if (code === "stale_generation") return new StaleGenerationError(leaseId, generation, -1);
+  if (code === "lease_expired") return new LeaseExpiredError(leaseId, Date.now());
   if (code === "action_unknown_after_dispatch") {
     return new ActionUnknownAfterDispatchError(
       "remote_op",
@@ -157,9 +151,7 @@ function mapWireErrorToDomain(
       reason ?? "Action outcome uncertain after dispatch",
     );
   }
-  if (reason === "tab_not_found" || reason === "last_tab") {
-    return new TabError(reason);
-  }
+  if (reason === "tab_not_found" || reason === "last_tab") return new TabError(reason);
   if (code === "forbidden") {
     return new ControlAuthError("capability_exceeded", leaseId, reason ?? "forbidden");
   }
@@ -182,6 +174,8 @@ export class RemoteBrowserControl implements BrowserControl {
   private readonly provider: RemoteLeaseProvider;
   private latestMeta: SessionMetaDelta;
   private cachedStateView: ControlStateView | null = null;
+  private lastActionReceipt: ActionReceipt | null = null;
+  private lastNavigateStatus: number | undefined;
   private closed = false;
 
   constructor(params: {
@@ -217,9 +211,7 @@ export class RemoteBrowserControl implements BrowserControl {
     args: OpMap[K]["args"],
     idempotencyKey?: string,
   ): Promise<OpReply<K>> {
-    if (this.closed) {
-      throw new Error(`RemoteBrowserControl for lease ${this.leaseId} is closed`);
-    }
+    if (this.closed) throw new Error(`RemoteBrowserControl for lease ${this.leaseId} is closed`);
     const reply = await this.provider.dispatchRemoteOp({
       handle: this.handle,
       leaseId: this.leaseId,
@@ -229,9 +221,7 @@ export class RemoteBrowserControl implements BrowserControl {
       args,
       ...(idempotencyKey ? { idempotencyKey } : {}),
     });
-    if (reply.meta.seq >= this.latestMeta.seq) {
-      this.latestMeta = reply.meta;
-    }
+    if (reply.meta.seq >= this.latestMeta.seq) this.latestMeta = reply.meta;
     return reply;
   }
 
@@ -261,6 +251,10 @@ export class RemoteBrowserControl implements BrowserControl {
 
   async navigate(url: string, options?: NavigateOptions): Promise<NavigateResult> {
     const reply = await this.callOp("goto", { url, ...(options ? { options } : {}) }, randomUUID());
+    this.lastActionReceipt = reply.value.receipt;
+    this.lastNavigateStatus = reply.value.status;
+    this.cachedStateView = null;
+    await this.refreshStateView().catch(() => undefined);
     return reply.value;
   }
 
@@ -297,6 +291,10 @@ export class RemoteBrowserControl implements BrowserControl {
     return this.cachedStateView ? [...this.cachedStateView.networkReceipts] : [];
   }
 
+  apiExchanges(): CapturedApiExchange[] {
+    return this.cachedStateView?.apiExchanges ? [...this.cachedStateView.apiExchanges] : [];
+  }
+
   bytesByResourceType(): Record<ResourceType, number> {
     return this.cachedStateView
       ? { ...this.cachedStateView.bytesByResourceType }
@@ -304,22 +302,21 @@ export class RemoteBrowserControl implements BrowserControl {
   }
 
   getLastMainDocumentStatus(): number | undefined {
-    return this.cachedStateView?.lastMainDocumentStatus;
+    return this.cachedStateView?.lastMainDocumentStatus ?? this.lastNavigateStatus;
   }
 
   flightTrace(): FlightTrace {
-    if (this.cachedStateView) {
-      return this.cachedStateView.flightTrace;
-    }
+    if (this.cachedStateView) return this.cachedStateView.flightTrace;
+    const last = this.lastActionReceipt;
     return {
       leaseId: this.leaseId,
       generation: this.generation,
       principalId: "",
-      startedAtMs: 0,
-      actions: [],
+      startedAtMs: last?.startedAtMs ?? 0,
+      actions: last ? [last] : [],
       network: [],
       bytesByResourceType: createEmptyResourceByteMap(),
-      terminalOutcome: "ok",
+      terminalOutcome: last?.outcome ?? "ok",
     };
   }
 
@@ -387,9 +384,7 @@ export class RemoteLeaseProvider implements LeaseProvider {
       ...(init.body !== undefined ? { body: JSON.stringify(init.body, wireJsonReplacer) } : {}),
     });
 
-    if (res.status === 204) {
-      return { status: 204, data: undefined as T, headers: res.headers };
-    }
+    if (res.status === 204) return { status: 204, data: undefined as T, headers: res.headers };
 
     const rawText = await res.text();
     let parsed: unknown = null;
@@ -481,9 +476,7 @@ export class RemoteLeaseProvider implements LeaseProvider {
 
   async ready(lease: PendingLease): Promise<ReadyResult> {
     const entry = this.tracked.get(lease.leaseId);
-    if (!entry) {
-      throw new Error(`Unknown remote lease: ${lease.leaseId}`);
-    }
+    if (!entry) throw new Error(`Unknown remote lease: ${lease.leaseId}`);
 
     let statusObj = entry.cachedStatus;
     while (
@@ -553,9 +546,7 @@ export class RemoteLeaseProvider implements LeaseProvider {
     options: ControlAttachOptions = {},
   ): Promise<RemoteBrowserControl> {
     const entry = this.tracked.get(lease.leaseId);
-    if (!entry) {
-      throw new Error(`Unknown remote lease: ${lease.leaseId}`);
-    }
+    if (!entry) throw new Error(`Unknown remote lease: ${lease.leaseId}`);
     const bearer = options.token ?? entry.ownerGrant?.token;
     if (!bearer) {
       throw new ControlAuthError("missing_control_token", lease.leaseId, "missing owner bootstrap token");
@@ -566,9 +557,7 @@ export class RemoteLeaseProvider implements LeaseProvider {
       {
         method: "POST",
         bearer,
-        headers: {
-          "if-match": formatGenerationEtag(lease.generation),
-        },
+        headers: { "if-match": formatGenerationEtag(lease.generation) },
         body: { op: "attach", capability } satisfies ControlRequest,
       },
       { leaseId: lease.leaseId, generation: lease.generation },
@@ -651,9 +640,7 @@ export class RemoteLeaseProvider implements LeaseProvider {
       {
         method: "POST",
         bearer: params.bearerToken,
-        headers: {
-          "if-match": formatGenerationEtag(params.generation),
-        },
+        headers: { "if-match": formatGenerationEtag(params.generation) },
         body: { op: "revoke", grantId: params.grantId } satisfies ControlRequest,
       },
       { leaseId: params.leaseId, generation: params.generation },
@@ -672,9 +659,7 @@ export class RemoteLeaseProvider implements LeaseProvider {
         {
           method: "DELETE",
           bearer: this.apiKey,
-          headers: {
-            "if-match": formatGenerationEtag(generation),
-          },
+          headers: { "if-match": formatGenerationEtag(generation) },
         },
         { leaseId, generation },
       );

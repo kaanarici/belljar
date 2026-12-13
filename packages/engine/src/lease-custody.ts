@@ -107,12 +107,11 @@ export function capacityFromAdmission(
         Number((snap.config.perLeaseActiveCores - snap.config.perLeaseWarmCores).toFixed(4)),
       ),
     },
+    egressCapabilities: { readOnly: true, allowLoopbackOrigins: true },
   };
 }
 
-/**
- * Coalesces concurrent teardowns of one slot; a failed attempt clears the cache so a retry re-runs it.
- */
+/** Coalesces concurrent teardowns of one slot; a failed attempt clears the cache so a retry re-runs it. */
 export function singleFlightTeardown<T>(
   holder: { destroyPromise?: Promise<T> },
   run: () => Promise<T>,

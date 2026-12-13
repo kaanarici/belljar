@@ -59,6 +59,7 @@ const STATEFUL_SERIALIZED_OPS = new Set<OpName>([
   "run",
   "handoffPause",
   "handoffResume",
+  "handoffCancel",
   "handoffImport",
   "controlEvaluateIsolated",
   "tabOpen",
@@ -293,6 +294,10 @@ export class LeaseOpLane {
             value = await runtime.handoff().resume(request.args.updatedState);
             break;
           }
+          case "handoffCancel": {
+            value = await runtime.handoff().cancel();
+            break;
+          }
           case "handoffExport": {
             value = await runtime.handoff().exportState();
             break;
@@ -328,6 +333,7 @@ export class LeaseOpLane {
               bytesByResourceType: runtime.control.bytesByResourceType(),
               ...(lastMainDocumentStatus !== undefined ? { lastMainDocumentStatus } : {}),
               flightTrace: trace,
+              apiExchanges: runtime.apiExchanges(),
             };
             value = stateView;
             break;

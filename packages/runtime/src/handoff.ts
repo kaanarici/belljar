@@ -27,35 +27,28 @@ interface PageHandoffSignals {
   authSignal: string | null;
 }
 
+interface PortableStorageProbe {
+  url: string;
+  origin: string;
+  localStorage: Record<string, string>;
+  sessionStorage: Record<string, string>;
+  documentCookie: string;
+}
+
 const AKAMAI_SENSOR_COOKIES = new Set(["bm_sc", "bm_so", "_abck", "ak_bmsc"]);
 
-function classifyChallengeKind(signal: string): HandoffKind {
-  switch (signal) {
-    case "datadome_interstitial":
-      return "datadome_challenge";
-    case "kasada_challenge":
-    case "akamai_sensor_shell":
-      return "challenge";
-    case "turnstile_or_challenge_dom":
-      return "cloudflare_challenge";
-    case "hcaptcha_widget":
-      return "hcaptcha";
-    case "recaptcha_widget":
-      return "recaptcha";
-    default:
-      return "challenge_interstitial";
-  }
-}
+const CHALLENGE_KINDS = new Map<string, HandoffKind>([
+  ["datadome_interstitial", "datadome_challenge"],
+  ["kasada_challenge", "challenge"],
+  ["akamai_sensor_shell", "challenge"],
+  ["turnstile_or_challenge_dom", "cloudflare_challenge"],
+  ["hcaptcha_widget", "hcaptcha"],
+  ["recaptcha_widget", "recaptcha"],
+]);
 
 function hasKasadaHeader(headers?: Record<string, string>): boolean {
   if (!headers) return false;
-  for (const key of Object.keys(headers)) {
-    const lower = key.toLowerCase();
-    if (lower === "x-kpsdk-ct" || lower === "x-kpsdk-cd") {
-      return true;
-    }
-  }
-  return false;
+  return Object.keys(headers).some((key) => /^x-kpsdk-c[td]$/i.test(key));
 }
 
 function resolveMainDocumentResponseHeaders(
@@ -95,7 +88,7 @@ export async function detectHandoff(
   if (signals.challengeSignal) {
     return {
       needed: true,
-      kind: classifyChallengeKind(signals.challengeSignal),
+      kind: CHALLENGE_KINDS.get(signals.challengeSignal) ?? "challenge_interstitial",
       reason: "interactive_challenge",
       outcome: "interactive_challenge",
       signal: signals.challengeSignal,
@@ -377,26 +370,13 @@ export class HandoffController {
 
   async exportState(): Promise<PortableSessionState> {
     const pageInfo = this.bridge
-      ? await this.bridge.runReadOnlyProbe<{
-          url: string;
-          origin: string;
-          localStorage: Record<string, string>;
-          sessionStorage: Record<string, string>;
-          documentCookie: string;
-        }>({ kind: "portable_storage" })
-      : await this.control.evaluateIsolated<{
-          url: string;
-          origin: string;
-          localStorage: Record<string, string>;
-          sessionStorage: Record<string, string>;
-          documentCookie: string;
-        }>(READ_PORTABLE_STORAGE_EXPR);
+      ? await this.bridge.runReadOnlyProbe<PortableStorageProbe>({ kind: "portable_storage" })
+      : await this.control.evaluateIsolated<PortableStorageProbe>(READ_PORTABLE_STORAGE_EXPR);
 
     let cookies: SessionCookieState[] = [];
     if (this.bridge) {
-      const bridge = this.bridge;
       const res = await withTimeoutFallback(
-        bridge.send<{ cookies?: RawCdpCookie[] }>("Network.getCookies", {
+        this.bridge.send<{ cookies?: RawCdpCookie[] }>("Network.getCookies", {
           urls: pageInfo.url.startsWith("http") ? [pageInfo.url] : [],
         }),
         STATE_COOKIES_TIMEOUT_MS,
@@ -519,5 +499,17 @@ export class HandoffController {
     } finally {
       this.resuming = false;
     }
+  }
+
+  /**
+   * Ends a pause no human resumed (cancelled or expired) without applying state, so later input and pauses
+   * are not refused with `controller_busy`. Idempotent; a resume already in flight wins.
+   */
+  async cancel(): Promise<{ state: HandoffState }> {
+    if (this._state === "paused_for_human" && !this.resuming) {
+      this._state = "active";
+      this._events.push({ state: "active", atMs: Date.now() });
+    }
+    return { state: this._state };
   }
 }

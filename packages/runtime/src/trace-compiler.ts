@@ -78,6 +78,12 @@ export type CompiledWorkflowDrift = {
   | { readonly kind: "action_refused"; readonly reason: string; readonly detail?: string }
   | { readonly kind: "url_mismatch"; readonly expected: string; readonly actual: string }
   | { readonly kind: "http_status_drift"; readonly expectedStatus: number; readonly actualStatus: number }
+  | { readonly kind: "missing_request_evidence"; readonly expected: ExpectedActionRequest }
+  | {
+      readonly kind: "request_drift";
+      readonly expected: ExpectedActionRequest;
+      readonly actual: ObservedActionRequest;
+    }
   | { readonly kind: "schema_drift"; readonly diffs: readonly string[] }
   | {
       readonly kind: "target_drift";
@@ -268,18 +274,10 @@ const PLACEHOLDER = /\{\{([A-Za-z_][A-Za-z0-9_]{0,63})\}\}/g;
 /** Fields each op needs; `eval` is never compiled because arbitrary page code is not a deterministic step. */
 const STEP_FIELDS = new Map<string, readonly string[]>([
   ["goto", ["url"]],
-  ["click", ["target"]],
-  ["hover", ["target"]],
-  ["back", []],
-  ["forward", []],
-  ["upload", ["target"]],
-  ["fill", ["target"]],
-  ["type", ["target"]],
   ["press", ["key"]],
   ["select", ["target", "value"]],
-  ["scroll", []],
-  ["waitFor", []],
-  ["extract", []],
+  ...["click", "hover", "upload", "fill", "type"].map((op) => [op, ["target"]] as const),
+  ...["back", "forward", "scroll", "waitFor", "extract"].map((op) => [op, []] as const),
 ]);
 
 type ValueKind = "null" | "boolean" | "number" | "string" | "array" | "object" | "other";
@@ -351,10 +349,13 @@ export function diffJsonShape(shape: JsonShapeDescriptor, value: unknown, path =
 
 /** A replayable target: a ref or selector, a point, or a role/name query. */
 function isTargetValue(value: unknown): boolean {
-  if (typeof value === "string") return true;
-  if (!isRecord(value)) return false;
-  if (typeof value.x === "number" && typeof value.y === "number") return true;
-  return typeof value.role === "string" || typeof value.name === "string";
+  return (
+    typeof value === "string" ||
+    (isRecord(value) &&
+      ((typeof value.x === "number" && typeof value.y === "number") ||
+        typeof value.role === "string" ||
+        typeof value.name === "string"))
+  );
 }
 
 function isActionStep(value: unknown): value is ActionStep {
@@ -403,12 +404,11 @@ function compileActionStep(entry: TraceActionEntry): ActionStep {
     };
   }
 
-  if (REDACTION_MARK.test(JSON.stringify([step, entry.targetDescriptor ?? null]))) {
+  if (REDACTION_MARK.test(JSON.stringify([step, entry.targetDescriptor ?? null])))
     throw new TraceCompileError(
       "redacted_value",
       `${where}: a recorded value was redacted; re-record it as a vault \`secret\` step`,
     );
-  }
   if (!isActionStep(step)) throw new TraceCompileError("unsupported_step", `${where}: not a replayable step`);
   return step;
 }
@@ -466,10 +466,9 @@ function compileEntry(entry: TraceEntry, options: CompileTraceOptions): Compiled
     case "action": {
       if (entry.effect === "refused") {
         if (options.refusedActions !== "fail") return undefined;
-        const reason = entry.refusalReason ?? "unknown";
         throw new TraceCompileError(
           "refused_action",
-          `seq ${entry.seq} (${entry.step.op}) was refused: ${reason}`,
+          `seq ${entry.seq} (${entry.step.op}) was refused: ${entry.refusalReason ?? "unknown"}`,
         );
       }
       const step = compileActionStep(entry);
@@ -480,12 +479,11 @@ function compileEntry(entry: TraceEntry, options: CompileTraceOptions): Compiled
         POSITIONAL_REF.test(target) &&
         !descriptor &&
         !options.allowPositionalRefs
-      ) {
+      )
         throw new TraceCompileError(
           "ungrounded_ref",
           `seq ${entry.seq} (${step.op}) targets ${target} with no recorded role/name; record a snapshot first`,
         );
-      }
       const matched = entry.requestMatched;
       return {
         kind: "browser_action",
@@ -502,12 +500,11 @@ function compileEntry(entry: TraceEntry, options: CompileTraceOptions): Compiled
 /** Compiles a verified trace into a zero-LLM workflow of navigations, browser steps, and direct HTTP replays. */
 export function compileTrace(trace: VerifiedTrace, options: CompileTraceOptions = {}): CompiledWorkflow {
   const { traceId } = trace.header;
-  if (!trace.keyPinned && !options.allowUnpinnedKey) {
+  if (!trace.keyPinned && !options.allowUnpinnedKey)
     throw new TraceCompileError(
       "unpinned_trace_key",
       `trace ${JSON.stringify(traceId)} was not verified against a pinned key; pass the signer's public key to parseAndVerifyTrace`,
     );
-  }
   const bindings = validateParamBindings(options.params);
   const optional = new Set(options.optionalSeqs ?? []);
   const steps = trace.entries.flatMap((entry) => {
@@ -516,12 +513,11 @@ export function compileTrace(trace: VerifiedTrace, options: CompileTraceOptions 
     const marked = optional.delete(step.seq) ? markOptional(step) : step;
     return [bindings.length > 0 ? parameterizeStep(marked, bindings) : marked];
   });
-  if (optional.size > 0) {
+  if (optional.size > 0)
     throw new TraceCompileError(
       "unsupported_step",
       `optionalSeqs ${[...optional].join(", ")} name no compiled browser step`,
     );
-  }
   if (steps.length === 0)
     throw new TraceCompileError("empty_workflow", `trace ${JSON.stringify(traceId)} has no executable steps`);
   const workflow: CompiledWorkflow = {
@@ -542,9 +538,8 @@ function validateParamBindings(params: CompileTraceOptions["params"]): ParamBind
   const bindings = Object.entries(params ?? {}).map(([name, literal]) => {
     if (!PARAM_NAME.test(name))
       throw new TraceCompileError("invalid_param", `not a usable param name: ${jsLiteral(name)}`);
-    if (typeof literal !== "string" || literal.length === 0) {
+    if (typeof literal !== "string" || literal.length === 0)
       throw new TraceCompileError("invalid_param", `param ${name} needs a non-empty recorded value`);
-    }
     return { name, literal };
   });
   // Longest literal first, so "new york city" binds before "new york".
@@ -552,12 +547,11 @@ function validateParamBindings(params: CompileTraceOptions["params"]): ParamBind
 }
 
 function markOptional(step: CompiledStep): CompiledStep {
-  if (step.kind !== "browser_action" || !("target" in step.step)) {
+  if (step.kind !== "browser_action" || !("target" in step.step))
     throw new TraceCompileError(
       "unsupported_step",
       `seq ${step.seq} cannot be optional: only targeted browser steps can`,
     );
-  }
   return { ...step, optional: true };
 }
 
@@ -570,54 +564,68 @@ function splitOrigin(url: string): [string, string] {
   return [url.slice(0, cut), url.slice(cut)];
 }
 
-function parameterizeUrl(url: string, bindings: readonly ParamBinding[]): string {
-  const [origin, rest] = splitOrigin(url);
+function parameterizePath(rest: string, bindings: readonly ParamBinding[]): string {
   let out = rest;
-  for (const { name, literal } of bindings) {
+  for (const { name, literal } of bindings)
     for (const form of new Set([
       encodeURIComponent(literal),
       new URLSearchParams({ v: literal }).toString().slice(2),
       encodeURI(literal),
-    ])) {
+    ]))
       if (form) out = out.split(form).join(`{{${name}}}`);
-    }
-  }
-  return origin + out;
-}
-
-function parameterizeText(text: string, bindings: readonly ParamBinding[]): string {
-  let out = text;
-  for (const { name, literal } of bindings) out = out.split(literal).join(`{{${name}}}`);
   return out;
 }
 
-function parameterizeStep(step: CompiledStep, bindings: readonly ParamBinding[]): CompiledStep {
-  const url = (u: string | undefined) => (u === undefined ? undefined : parameterizeUrl(u, bindings));
+function parameterizeUrl(url: string, bindings: readonly ParamBinding[]): string {
+  const [origin, rest] = splitOrigin(url);
+  return origin + parameterizePath(rest, bindings);
+}
+
+function mapStepStrings(
+  step: CompiledStep,
+  mapUrl: (url: string) => string,
+  mapText: (text: string) => string,
+  mapPath: (pathname: string) => string,
+): CompiledStep {
   switch (step.kind) {
-    case "navigate": {
-      const expectedFinalUrl = url(step.expectedFinalUrl);
+    case "navigate":
       return {
         ...step,
-        url: parameterizeUrl(step.url, bindings),
-        ...(expectedFinalUrl !== undefined ? { expectedFinalUrl } : {}),
+        url: mapUrl(step.url),
+        ...(step.expectedFinalUrl !== undefined ? { expectedFinalUrl: mapUrl(step.expectedFinalUrl) } : {}),
       };
-    }
     case "http_replay":
-      return { ...step, url: parameterizeUrl(step.url, bindings) };
+      return { ...step, url: mapUrl(step.url) };
     case "browser_action": {
       const action = step.step;
       const next: ActionStep =
         action.op === "goto"
-          ? { ...action, url: parameterizeUrl(action.url, bindings) }
+          ? { ...action, url: mapUrl(action.url) }
           : action.op === "fill" && action.value !== undefined
-            ? { ...action, value: parameterizeText(action.value, bindings) }
+            ? { ...action, value: mapText(action.value) }
             : action.op === "type" && action.text !== undefined
-              ? { ...action, text: parameterizeText(action.text, bindings) }
+              ? { ...action, text: mapText(action.text) }
               : action;
-      const expectedUrlAfter = url(step.expectedUrlAfter);
-      return { ...step, step: next, ...(expectedUrlAfter !== undefined ? { expectedUrlAfter } : {}) };
+      const expectedRequest = step.expectedRequest
+        ? { ...step.expectedRequest, pathname: mapPath(step.expectedRequest.pathname) }
+        : undefined;
+      return {
+        ...step,
+        step: next,
+        ...(step.expectedUrlAfter !== undefined ? { expectedUrlAfter: mapUrl(step.expectedUrlAfter) } : {}),
+        ...(expectedRequest !== undefined ? { expectedRequest } : {}),
+      };
     }
   }
+}
+
+function parameterizeStep(step: CompiledStep, bindings: readonly ParamBinding[]): CompiledStep {
+  return mapStepStrings(
+    step,
+    (u) => parameterizeUrl(u, bindings),
+    (t) => bindings.reduce((out, { name, literal }) => out.split(literal).join(`{{${name}}}`), t),
+    (p) => parameterizePath(p, bindings),
+  );
 }
 
 /** Placeholders a step list uses. */
@@ -649,45 +657,27 @@ function fillUrl(template: string, params: Readonly<Record<string, string>>): st
 /** The step with every `{{name}}` replaced; URL slots are percent-encoded, typed text is literal. */
 function bindStep(step: CompiledStep, params: Readonly<Record<string, string>>): CompiledStep {
   if (!JSON.stringify(step).includes("{{")) return step;
-  switch (step.kind) {
-    case "navigate":
-      return {
-        ...step,
-        url: fillUrl(step.url, params),
-        ...(step.expectedFinalUrl !== undefined
-          ? { expectedFinalUrl: fillUrl(step.expectedFinalUrl, params) }
-          : {}),
-      };
-    case "http_replay":
-      return { ...step, url: fillUrl(step.url, params) };
-    case "browser_action": {
-      const action = step.step;
-      const next: ActionStep =
-        action.op === "goto"
-          ? { ...action, url: fillUrl(action.url, params) }
-          : action.op === "fill" && action.value !== undefined
-            ? { ...action, value: fillPlaceholders(action.value, params, false) }
-            : action.op === "type" && action.text !== undefined
-              ? { ...action, text: fillPlaceholders(action.text, params, false) }
-              : action;
-      return {
-        ...step,
-        step: next,
-        ...(step.expectedUrlAfter !== undefined
-          ? { expectedUrlAfter: fillUrl(step.expectedUrlAfter, params) }
-          : {}),
-      };
-    }
+  if (step.kind === "browser_action" && step.expectedRequest?.origin.includes("{{"))
+    throw new TypeError(`workflow URL has a placeholder in its origin: ${step.expectedRequest.origin}`);
+  return mapStepStrings(
+    step,
+    (u) => fillUrl(u, params),
+    (t) => fillPlaceholders(t, params, false),
+    (p) => fillPlaceholders(p, params, true),
+  );
+}
+
+function parseUrl(raw: string): URL | null {
+  try {
+    return new URL(raw);
+  } catch {
+    return null;
   }
 }
 
 function normalizeOrigin(raw: string): string | null {
-  try {
-    const url = new URL(raw);
-    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
-  } catch {
-    return null;
-  }
+  const url = parseUrl(raw);
+  return url && (url.protocol === "http:" || url.protocol === "https:") ? url.origin : null;
 }
 
 function replayEndpoint(step: Extract<CompiledStep, { kind: "http_replay" }>): ExportedApiEndpoint {
@@ -734,6 +724,25 @@ function sameUrl(expected: string, actual: string): boolean {
   return scrubTraceUrl(expected, "strip") === scrubTraceUrl(actual, "strip");
 }
 
+function verifyExpectedRequest(
+  expected: ExpectedActionRequest,
+  observed: ObservedActionRequest | undefined,
+): DriftDetail | undefined {
+  if (!observed) return { kind: "missing_request_evidence", expected };
+  const parsed = parseUrl(observed.url);
+  const expectedOrigin = normalizeOrigin(expected.origin) ?? expected.origin;
+  if (
+    !parsed ||
+    observed.method.toUpperCase() !== expected.method.toUpperCase() ||
+    parsed.origin !== expectedOrigin ||
+    parsed.pathname !== expected.pathname
+  )
+    return { kind: "request_drift", expected, actual: observed };
+  return observed.status === expected.status
+    ? undefined
+    : { kind: "http_status_drift", expectedStatus: expected.status, actualStatus: observed.status };
+}
+
 type StepOutcome =
   | { readonly ok: true; readonly result: CompiledStepResult }
   | { readonly ok: false; readonly drift: CompiledWorkflowDrift };
@@ -760,19 +769,15 @@ async function executeStep(
     const origin = new URL(step.url).origin;
     const cookieOrigins = new Set((options.cookieOrigins ?? []).flatMap((o) => normalizeOrigin(o) ?? []));
     const withCookies = options.includeSessionCookies === true && cookieOrigins.has(origin);
-    let cookie: string | undefined;
-    if (withCookies) {
-      if (!session?.cookieHeader)
-        throw new TypeError("includeSessionCookies needs a session with cookieHeader()");
-      cookie = await session.cookieHeader(step.url);
-    }
-    if (step.credentialed && !cookie) {
+    if (withCookies && !session?.cookieHeader)
+      throw new TypeError("includeSessionCookies needs a session with cookieHeader()");
+    const cookie = withCookies ? await session?.cookieHeader?.(step.url) : undefined;
+    if (step.credentialed && !cookie)
       return drift({
         kind: "action_refused",
         reason: "session_cookies_required",
         detail: `${origin} was recorded with credentials; pass includeSessionCookies and list it in cookieOrigins`,
       });
-    }
     let res: Awaited<ReturnType<typeof replayApiEndpoint>>;
     try {
       res = await replayApiEndpoint(replayEndpoint(step), {
@@ -784,13 +789,12 @@ async function executeStep(
       if (!(error instanceof SyntaxError)) throw error;
       return drift({ kind: "schema_drift", diffs: [`$: response is not valid JSON (${error.message})`] });
     }
-    if (res.status !== step.expectedStatus) {
+    if (res.status !== step.expectedStatus)
       return drift({
         kind: "http_status_drift",
         expectedStatus: step.expectedStatus,
         actualStatus: res.status,
       });
-    }
     const diffs = diffJsonShape(step.expectedSchema, res.body);
     if (diffs.length > 0) return drift({ kind: "schema_drift", diffs });
     return { ok: true, result: { kind: "http_replay", seq: step.seq, status: res.status, body: res.body } };
@@ -800,26 +804,28 @@ async function executeStep(
 
   if (step.kind === "navigate") {
     const nav = await session.goto(step.url, { signal });
-    if (step.expectedFinalUrl !== undefined && !sameUrl(step.expectedFinalUrl, nav.finalUrl)) {
+    if (step.expectedFinalUrl !== undefined && !sameUrl(step.expectedFinalUrl, nav.finalUrl))
       return drift({ kind: "url_mismatch", expected: step.expectedFinalUrl, actual: nav.finalUrl });
-    }
     return { ok: true, result: { kind: "navigate", seq: step.seq, finalUrl: nav.finalUrl } };
   }
 
   let action = step.step;
   if (step.targetDescriptor && "target" in action && action.target !== undefined) {
-    if (!session.snapshot) {
+    if (!session.snapshot)
       throw new TypeError(`step ${stepIndex} has a semantic target; the session must support snapshot()`);
-    }
     const snapshot = await session.snapshot();
     const hits = resolveTarget(snapshot, step.targetDescriptor);
     const [hit] = hits;
-    if (!hit || hits.length > 1) {
+    if (!hit || hits.length > 1)
       return drift({ kind: "target_drift", descriptor: step.targetDescriptor, matches: hits.length }, true);
-    }
     action = { ...action, target: hit.ref, snapshotId: snapshot.snapshotId };
-  } else if (session.snapshot && "target" in action && typeof action.target === "string") {
-    if (POSITIONAL_REF.test(action.target)) await session.snapshot();
+  } else if (
+    session.snapshot &&
+    "target" in action &&
+    typeof action.target === "string" &&
+    POSITIONAL_REF.test(action.target)
+  ) {
+    await session.snapshot();
   }
 
   let receipt: Awaited<ReturnType<CompiledWorkflowSession["act"]>>;
@@ -840,17 +846,11 @@ async function executeStep(
       replaySafe(step) || PRE_DISPATCH_REFUSALS.has(reason),
     );
   }
-  if (step.expectedUrlAfter !== undefined && !sameUrl(step.expectedUrlAfter, receipt.url)) {
+  if (step.expectedUrlAfter !== undefined && !sameUrl(step.expectedUrlAfter, receipt.url))
     return drift({ kind: "url_mismatch", expected: step.expectedUrlAfter, actual: receipt.url });
-  }
-  const observed = receipt.evidence.requestMatched;
-  if (step.expectedRequest && observed && observed.status !== step.expectedRequest.status) {
-    return drift({
-      kind: "http_status_drift",
-      expectedStatus: step.expectedRequest.status,
-      actualStatus: observed.status,
-    });
-  }
+  const requestDrift =
+    step.expectedRequest && verifyExpectedRequest(step.expectedRequest, receipt.evidence.requestMatched);
+  if (requestDrift) return drift(requestDrift);
   return {
     ok: true,
     result: {
@@ -871,9 +871,8 @@ export async function runCompiledWorkflow(
   workflow: Pick<CompiledWorkflow, "traceId" | "steps">,
   options: RunCompiledWorkflowOptions,
 ): Promise<CompiledWorkflowResult> {
-  if (!options.session && workflow.steps.some((step) => step.kind !== "http_replay")) {
+  if (!options.session && workflow.steps.some((step) => step.kind !== "http_replay"))
     throw new TypeError("This compiled workflow has browser steps; pass `session`.");
-  }
   const params = options.params ?? {};
   // Every placeholder is checked before the first step runs, so a missing param never leaves a half-run workflow.
   const bound = workflow.steps.map((step) => bindStep(step, params));
@@ -899,9 +898,9 @@ export async function runCompiledWorkflow(
       const decision = options.onDrift ? await options.onDrift(drift) : ABORT;
       if (decision.action === "retry" && drift.retryable && attempt < MAX_DRIFT_RETRIES) continue;
       if (decision.action === "skip") results.push({ kind: "skipped", seq: step.seq, drift });
-      else if (decision.action === "override") {
+      else if (decision.action === "override")
         results.push({ kind: "overridden", seq: step.seq, drift, value: decision.value });
-      } else throw new CompiledWorkflowDriftError(drift);
+      else throw new CompiledWorkflowDriftError(drift);
       break;
     }
   }
@@ -918,8 +917,9 @@ export async function runCompiledWorkflow(
 
 /** The step's target is simply not on the page (not ambiguous, not refused for another reason). */
 function isAbsentDrift(drift: CompiledWorkflowDrift): boolean {
-  if (drift.kind === "target_drift") return drift.matches === 0;
-  return drift.kind === "action_refused" && ABSENT_REFUSALS.has(drift.reason);
+  return drift.kind === "target_drift"
+    ? drift.matches === 0
+    : drift.kind === "action_refused" && ABSENT_REFUSALS.has(drift.reason);
 }
 
 /** JSON is a JS expression; escaping U+2028/U+2029 keeps it one line under any parser or editor. */
@@ -930,12 +930,11 @@ function jsLiteral(value: unknown, indent?: number): string {
 }
 
 function emitTypeScript(workflow: CompiledWorkflow, functionName: string): string {
-  if (!IDENTIFIER.test(functionName) || UNUSABLE_NAMES.has(functionName)) {
+  if (!IDENTIFIER.test(functionName) || UNUSABLE_NAMES.has(functionName))
     throw new TraceCompileError(
       "invalid_function_name",
       `not a usable identifier: ${jsLiteral(functionName)}`,
     );
-  }
   return `// Generated by compileTrace(). Deterministic replay with no LLM calls; secrets are vault names.
 import {
   type CompiledStep,

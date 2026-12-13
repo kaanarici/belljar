@@ -56,7 +56,7 @@ import {
 
 export type SessionHandoff = Pick<
   HandoffController,
-  "state" | "events" | "detect" | "exportState" | "importState" | "pause" | "resume"
+  "state" | "events" | "detect" | "exportState" | "importState" | "pause" | "resume" | "cancel"
 >;
 
 export interface SessionOpsFacade {
@@ -198,6 +198,11 @@ class RemoteHandoffController implements SessionHandoff {
     );
     return reply.value;
   }
+
+  async cancel(): Promise<{ state: HandoffState }> {
+    const reply = await this.control.callOp("handoffCancel", {}, randomUUID());
+    return reply.value;
+  }
 }
 
 export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOpsFacade {
@@ -227,12 +232,7 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
         const { signal: _signal, ...rest } = options;
         if (Object.keys(rest).length > 0) wireOptions = rest;
       }
-      const reply = await control.callOp(
-        "goto",
-        { url, ...(wireOptions ? { options: wireOptions } : {}) },
-        randomUUID(),
-      );
-      return reply.value;
+      return control.navigate(url, wireOptions);
     },
     async snapshot(options = {}) {
       const reply = await control.callOp("snapshot", options, randomUUID());
@@ -263,7 +263,9 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     },
     async openTab(url) {
       try {
-        return (await control.callOp("tabOpen", url !== undefined ? { url } : {}, randomUUID())).value;
+        const tab = (await control.callOp("tabOpen", url !== undefined ? { url } : {}, randomUUID())).value;
+        if (url !== undefined) await control.refreshStateView().catch(() => undefined);
+        return tab;
       } catch (error) {
         if (url !== undefined && error instanceof RemoteHttpError && error.code === "egress_refused") {
           throw new EgressRefusedError(url, error.reason ?? "origin_not_allowed");
@@ -289,6 +291,7 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
         { step, ...(wireOptions ? { options: wireOptions } : {}) },
         key,
       );
+      await control.refreshStateView().catch(() => undefined);
       if (reply.value.snapshot) {
         reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
       }
@@ -311,6 +314,7 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
         key,
       );
       lastApiExchanges = reply.value.apiExchanges ?? [];
+      await control.refreshStateView().catch(() => undefined);
       if (reply.value.snapshot) {
         reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
       }
@@ -324,7 +328,14 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     script: (code, options) => executeSandboxedScript(ops, code, options),
     receipts: () => control.networkReceipts(),
     egressMeteringStats: () => null,
-    apiExchanges: () => [...lastApiExchanges],
+    apiExchanges: () => {
+      const stateExchanges = control.apiExchanges();
+      if (stateExchanges.length === 0) return [...lastApiExchanges];
+      if (lastApiExchanges.length === 0) return stateExchanges;
+      const seen = new Set(stateExchanges.map((ex) => ex.requestId));
+      const extra = lastApiExchanges.filter((ex) => !seen.has(ex.requestId));
+      return extra.length > 0 ? [...stateExchanges, ...extra] : stateExchanges;
+    },
     async exportApiSpec() {
       const reply = await control.callOp("exportApiSpec", {});
       const spec: ExportedApiSpec = {

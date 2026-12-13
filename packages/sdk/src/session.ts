@@ -30,9 +30,7 @@ import {
   type ForkSessionMetadata,
   type ForkSessionOptions,
   type HandoffDetection,
-  type HandoffEndpointStatus,
   type HandoffReason,
-  type HandoffResolution,
   type HookAuditEntry,
   type HumanizeOptions,
   type JavaScriptDialogEvent,
@@ -666,7 +664,7 @@ export class BrowserSession {
           url: detection.url,
           title: title ?? (await this.tabs().catch(() => [])).find((t) => t.active)?.title ?? "",
           screenshot: () => this.screenshot(),
-          snapshot: () => this.snapshot(),
+          snapshot: () => this.snapshot({ readOnly: true }),
           openLiveView: (opts) => this.openLiveView(opts),
           openCdpEndpoint: (opts) => this.openCdpEndpoint(opts),
         },
@@ -776,7 +774,8 @@ export class BrowserSession {
     pattern: string | RegExp,
     options: SearchSnapshotOptions = {},
   ): Promise<SnapshotSearchMatch> {
-    const snapshot = options.snapshot ?? (await this.snapshot({ diff: false, ...options.snapshotOptions }));
+    const snapshot =
+      options.snapshot ?? (await this.snapshot({ diff: false, readOnly: true, ...options.snapshotOptions }));
     const result = scanSnapshot(formatSnapshotTree(snapshot), pattern, {
       ...(options.contextLines !== undefined ? { contextLines: options.contextLines } : {}),
     });
@@ -933,6 +932,10 @@ export class BrowserSession {
       this.#assertOpen();
       if (this.#baton) throw new ActionRefusalError("controller_busy", "Release the active controller first");
     };
+    const manual = async <T>(fn: () => Promise<T>): Promise<T> => {
+      assertManual();
+      return fn();
+    };
     return {
       get state() {
         return control.state;
@@ -941,14 +944,9 @@ export class BrowserSession {
       detect: (status) => control.detect(status),
       exportState: () => control.exportState(),
       importState: (state) => control.importState(state),
-      pause: async (reason) => {
-        assertManual();
-        return control.pause(reason);
-      },
-      resume: async (state) => {
-        assertManual();
-        return control.resume(state);
-      },
+      pause: (reason) => manual(() => control.pause(reason)),
+      resume: (state) => manual(() => control.resume(state)),
+      cancel: () => manual(() => control.cancel()),
     };
   }
 
@@ -1182,9 +1180,14 @@ export class BrowserSession {
     const holder = {};
     this.#baton = holder;
     const handoff = this.runtime.handoff();
+    let paused = false;
+    let resumed = false;
+    let safeToCancel = true;
     try {
       await handoff.pause();
+      paused = true;
       const view = await this.#openLiveView({ ...options, mode: "interactive" });
+      safeToCancel = false;
       const cancelled = Promise.withResolvers<"cancel">();
       const cancel = async () => cancelled.resolve("cancel");
       this.#controllers.add(cancel);
@@ -1200,11 +1203,14 @@ export class BrowserSession {
         clearTimeout(timer);
         this.#controllers.delete(cancel);
         await view.close();
+        safeToCancel = true;
       }
       if (this.#closedReason || Date.now() >= view.expiresAtMs) return "cancel";
       await handoff.resume();
+      resumed = true;
       return "resume";
     } finally {
+      if (paused && !resumed && safeToCancel && !this.#closedReason) await handoff.cancel().catch(() => {});
       if (this.#baton === holder) this.#baton = null;
     }
   }
@@ -1317,42 +1323,38 @@ export class BrowserSession {
     };
 
     let server: HandoffServer;
+    let paused = false;
     try {
       await handoff.pause(reason);
+      paused = true;
       server = await createHandoffServer({
         control: this.#control,
         leaseId: this.lease.leaseId,
         generation: this.lease.generation,
         reason,
-        ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
         profileSaveAvailable: Boolean(options.profileStore && options.profileId),
-        ...(options.quality !== undefined ? { quality: options.quality } : {}),
-        ...(options.maxWidth !== undefined ? { maxWidth: options.maxWidth } : {}),
-        ...(options.maxHeight !== undefined ? { maxHeight: options.maxHeight } : {}),
-        ...(options.everyNthFrame !== undefined ? { everyNthFrame: options.everyNthFrame } : {}),
-        ...(options.onAudit ? { onAudit: options.onAudit } : {}),
+        ttlMs: options.ttlMs,
+        quality: options.quality,
+        maxWidth: options.maxWidth,
+        maxHeight: options.maxHeight,
+        everyNthFrame: options.everyNthFrame,
+        onAudit: options.onAudit,
         onHumanInput: (seq) => {
           this.runtime.recordHumanInteraction(seq);
         },
         onResume: async ({ saveProfile }) => {
-          let profileMetadata: EncryptedProfileMetadata | undefined;
-          if (options.profileStore && options.profileId && saveProfile) {
-            profileMetadata = await this.saveProfile(options.profileStore, {
-              profileId: options.profileId,
-              ...(options.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}),
-              ...(options.expectedProfileVersion !== undefined
-                ? { expectedVersion: options.expectedProfileVersion }
-                : {}),
-              ...(options.profileTtlMs !== undefined ? { ttlMs: options.profileTtlMs } : {}),
-            });
-          }
-          return {
-            profileSaved: Boolean(profileMetadata),
-            ...(profileMetadata ? { profileMetadata } : {}),
-          };
+          if (!options.profileStore || !options.profileId || !saveProfile) return { profileSaved: false };
+          const profileMetadata = await this.saveProfile(options.profileStore, {
+            profileId: options.profileId,
+            allowedOrigins: options.allowedOrigins,
+            expectedVersion: options.expectedProfileVersion,
+            ttlMs: options.profileTtlMs,
+          });
+          return { profileSaved: true, profileMetadata };
         },
       });
     } catch (error) {
+      if (paused && !this.#closedReason) await handoff.cancel().catch(() => {});
       release();
       throw error;
     }
@@ -1360,7 +1362,10 @@ export class BrowserSession {
     const resolution = server
       .waitForResolution()
       .then(async (result) => {
-        if (result.status === "resumed" && !this.#closedReason) await handoff.resume();
+        if (!this.#closedReason) {
+          if (result.status === "resumed") await handoff.resume();
+          else await handoff.cancel();
+        }
         return result;
       })
       .finally(release);
@@ -1391,42 +1396,37 @@ export class BrowserSession {
       token: server.token,
       tokenHash: server.tokenHash,
       expiresAtMs: server.expiresAtMs,
-      get status(): HandoffEndpointStatus {
+      get status() {
         return server.status;
       },
-      get isClosed(): boolean {
+      get isClosed() {
         return server.isClosed;
       },
-      get activeViewers(): number {
+      get activeViewers() {
         return server.activeViewers;
       },
-      get humanInteractionSeq(): number {
+      get humanInteractionSeq() {
         return server.humanInteractionSeq;
       },
-      waitForResolution(): Promise<HandoffResolution> {
-        return resolution;
-      },
+      waitForResolution: () => resolution,
       close: closeEndpoint,
     };
   }
 
   async close(reason: RetirementReason = "completed"): Promise<RetirementReceipt> {
-    if (this.retirement) {
-      return { ...this.retirement, idempotentReplay: true };
-    }
+    if (this.retirement) return { ...this.retirement, idempotentReplay: true };
     this.#closedReason ??= reason;
     this.#hooks.close();
+    const drain = (set: Set<() => Promise<void>>) => {
+      const list = [...set];
+      set.clear();
+      return Promise.allSettled(list.map((fn) => fn()));
+    };
     await Promise.allSettled([...this.#controllers].map((release) => release()));
-    const endpoints = [...this.endpointClosers];
-    this.endpointClosers.clear();
-    await Promise.allSettled(endpoints.map((closeFn) => closeFn()));
-    const handoffs = [...this.handoffEndpoints];
-    this.handoffEndpoints.clear();
-    await Promise.allSettled(handoffs.map((closeFn) => closeFn()));
-    if (this.liveViewServer) {
-      await this.liveViewServer.close().catch(() => {});
-      this.liveViewServer = null;
-    }
+    await drain(this.endpointClosers);
+    await drain(this.handoffEndpoints);
+    await this.liveViewServer?.close().catch(() => {});
+    this.liveViewServer = null;
     this.liveViewTokenStore.revokeLease(this.lease.leaseId);
     await this.runtime.close();
     this.retirement = await this.provider.end(this.lease.leaseId, this.lease.generation, reason);

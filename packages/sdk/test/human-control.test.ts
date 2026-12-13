@@ -24,10 +24,12 @@ function reviewFixture(options: { ttlMs?: number; refuseClose?: boolean } = {}) 
           grant: { grantId: "view", token: "fixture", expiresAtMs: Date.now() + (options.ttlMs ?? 5000) },
         });
       if (op === "revoke") return new Response(null, { status: options.refuseClose ? 503 : 204 });
-      if (op !== "handoffPause" && op !== "handoffResume") throw new Error(`Unexpected ${op}`);
+      if (op !== "handoffPause" && op !== "handoffResume" && op !== "handoffCancel") {
+        throw new Error(`Unexpected ${op}`);
+      }
       const paused = op === "handoffPause";
       return Response.json({
-        value: { state: paused ? "paused_for_human" : "resumed" },
+        value: { state: paused ? "paused_for_human" : op === "handoffCancel" ? "active" : "resumed" },
         meta: { ...meta, seq: calls.length, handoffState: paused ? "paused_for_human" : "active" },
       });
     }) as typeof fetch,
@@ -89,7 +91,7 @@ test("remote review pauses before sharing and closes before resuming", async () 
   expect(handoff.state).toBe("active");
 });
 
-test("cancellation, timeout, review errors and failed revocation do not auto-resume", async () => {
+test("cancellation, timeout, and review errors cleanly cancel handoff; failed revocation stays paused", async () => {
   for (const scenario of ["cancel", "timeout", "error", "revoke"]) {
     const { session, calls } = reviewFixture({
       ttlMs: scenario === "timeout" ? 15 : 5000,
@@ -102,7 +104,12 @@ test("cancellation, timeout, review errors and failed revocation do not auto-res
     });
     if (scenario === "error" || scenario === "revoke") await expect(result).rejects.toThrow();
     else expect(await result).toBe("cancel");
-    expect(calls).toEqual(["handoffPause", "issue", "revoke"]);
-    expect(session.handoff().state).toBe("paused_for_human");
+    if (scenario === "revoke") {
+      expect(calls).toEqual(["handoffPause", "issue", "revoke"]);
+      expect(session.handoff().state).toBe("paused_for_human");
+    } else {
+      expect(calls).toEqual(["handoffPause", "issue", "revoke", "handoffCancel"]);
+      expect(session.handoff().state).toBe("active");
+    }
   }
 });

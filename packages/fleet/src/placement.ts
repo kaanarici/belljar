@@ -7,6 +7,12 @@ export interface FleetNodeConfig {
   readonly capacityKey: string;
 }
 
+interface PendingCapacityEvent {
+  readonly seq: number;
+  readonly kind: "accept" | "end";
+  readonly warm: boolean;
+}
+
 interface TrackedNodeState {
   readonly nodeId: string;
   readonly origin: URL;
@@ -19,9 +25,9 @@ interface TrackedNodeState {
   halfOpenProbeInFlight: boolean;
   inFlightCreates: number;
   inFlightWarmCreates: number;
-  acceptedSincePoll: number;
-  acceptedWarmSincePoll: number;
-  endedSincePoll: number;
+  seq: number;
+  lastAppliedPollSeq: number;
+  pendingEvents: PendingCapacityEvent[];
   recentCapacityRefusalUntilMs: number;
   pollTimer?: ReturnType<typeof setTimeout>;
 }
@@ -94,9 +100,9 @@ export class NodePlacementPool {
         halfOpenProbeInFlight: false,
         inFlightCreates: 0,
         inFlightWarmCreates: 0,
-        acceptedSincePoll: 0,
-        acceptedWarmSincePoll: 0,
-        endedSincePoll: 0,
+        seq: 0,
+        lastAppliedPollSeq: 0,
+        pendingEvents: [],
         recentCapacityRefusalUntilMs: 0,
       });
     }
@@ -147,6 +153,8 @@ export class NodePlacementPool {
   async pollNode(nodeId: string): Promise<CapacityV1 | null> {
     const node = this.nodes.get(nodeId);
     if (!node) return null;
+    node.seq += 1;
+    const pollStartSeq = node.seq;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.probeTimeoutMs);
     timer.unref?.();
@@ -158,19 +166,25 @@ export class NodePlacementPool {
         signal: ac.signal,
       });
       if (!res.ok) {
-        this.recordTransportFailure(nodeId);
+        if (pollStartSeq > node.lastAppliedPollSeq) {
+          this.recordTransportFailure(nodeId);
+        }
         return null;
       }
       const cap = (await res.json()) as CapacityV1;
+      if (pollStartSeq <= node.lastAppliedPollSeq) {
+        return null;
+      }
+      node.lastAppliedPollSeq = pollStartSeq;
       node.capacity = cap;
       node.observedAtMs = Date.now();
-      node.acceptedSincePoll = 0;
-      node.acceptedWarmSincePoll = 0;
-      node.endedSincePoll = 0;
+      node.pendingEvents = node.pendingEvents.filter((event) => event.seq > pollStartSeq);
       this.recordTransportSuccess(nodeId);
       return cap;
     } catch {
-      this.recordTransportFailure(nodeId);
+      if (pollStartSeq > node.lastAppliedPollSeq) {
+        this.recordTransportFailure(nodeId);
+      }
       return null;
     } finally {
       clearTimeout(timer);
@@ -211,8 +225,8 @@ export class NodePlacementPool {
   recordAcceptedCreate(nodeId: string, warm = false): void {
     const node = this.nodes.get(nodeId);
     if (!node) return;
-    node.acceptedSincePoll += 1;
-    if (warm) node.acceptedWarmSincePoll += 1;
+    node.seq += 1;
+    node.pendingEvents.push({ seq: node.seq, kind: "accept", warm });
   }
 
   /**
@@ -222,7 +236,8 @@ export class NodePlacementPool {
   recordEndedLease(nodeId: string): void {
     const node = this.nodes.get(nodeId);
     if (!node) return;
-    node.endedSincePoll += 1;
+    node.seq += 1;
+    node.pendingEvents.push({ seq: node.seq, kind: "end", warm: false });
     node.recentCapacityRefusalUntilMs = 0;
     if (!this.stopped) {
       void this.pollNode(nodeId);
@@ -293,10 +308,21 @@ export class NodePlacementPool {
     const coldCandidates: PlacementCandidate[] = [];
 
     for (const { node, cap } of sampled) {
-      const netAccepted = Math.max(0, node.acceptedSincePoll - node.endedSincePoll);
-      const netEnded = Math.max(0, node.endedSincePoll - node.acceptedSincePoll);
+      let acceptedSincePoll = 0;
+      let acceptedWarmSincePoll = 0;
+      let endedSincePoll = 0;
+      for (const event of node.pendingEvents) {
+        if (event.kind === "accept") {
+          acceptedSincePoll += 1;
+          if (event.warm) acceptedWarmSincePoll += 1;
+        } else {
+          endedSincePoll += 1;
+        }
+      }
+      const netAccepted = Math.max(0, acceptedSincePoll - endedSincePoll);
+      const netEnded = Math.max(0, endedSincePoll - acceptedSincePoll);
       const pendingTotal = node.inFlightCreates + netAccepted;
-      const pendingWarm = Math.min(node.inFlightWarmCreates + node.acceptedWarmSincePoll, cap.warmSlots);
+      const pendingWarm = Math.min(node.inFlightWarmCreates + acceptedWarmSincePoll, cap.warmSlots);
       const pendingCold = Math.max(0, pendingTotal - pendingWarm);
       const effectiveActiveSlots = Math.max(0, cap.activeSlots - netEnded);
       const remainingSlots = cap.maxActiveSlots - effectiveActiveSlots - pendingTotal;
