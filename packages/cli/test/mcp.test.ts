@@ -94,6 +94,8 @@ describe("MCP handler protocol", () => {
         "browser_network_requests",
         "browser_network_request",
         "browser_detect_handoff",
+        "browser_yield",
+        "browser_call",
         "browser_sessions",
         "browser_close",
       ]);

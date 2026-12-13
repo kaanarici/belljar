@@ -7,6 +7,7 @@ import { inspectChromeBinary, isProcessAlive } from "@belljar/engine";
 import type { runLiveWebDiagnostic } from "@belljar/evals";
 import type { GoldenMode } from "@belljar/oracle";
 import { createBrowser, EgressRefusedError } from "@belljar/sdk";
+import { parseAllowList } from "./allow.ts";
 import {
   type CliCommandSpec,
   emitError,
@@ -211,21 +212,25 @@ async function runDoctor(jsonOnly: boolean): Promise<number> {
   return allPassed ? 0 : 1;
 }
 
+const parseIntFlag = (parsed: ParsedCliArgs, name: string) =>
+  parsePositiveIntOption(
+    `--${name}`,
+    typeof parsed.values[name] === "string" ? parsed.values[name] : undefined,
+  );
+
 async function runOpenCommand(parsed: ParsedCliArgs, usageText: string): Promise<number> {
   const jsonOnly = parsed.values.json === true;
-  const allow = getStringList(parsed.values.allow);
-  const timeoutCheck = parsePositiveIntOption(
-    "--timeout-ms",
-    typeof parsed.values["timeout-ms"] === "string" ? parsed.values["timeout-ms"] : undefined,
-  );
-  if (!timeoutCheck.ok) {
-    return emitError(jsonOnly, "bad_request", timeoutCheck.error, 1);
-  }
+  const allowCheck = parseAllowList(getStringList(parsed.values.allow), {
+    allowLoopback: true,
+    flagName: "--allow",
+  });
+  if (!allowCheck.ok) return emitError(jsonOnly, "bad_request", allowCheck.message, 1);
+  const allow = allowCheck.value.entries;
+  const timeoutCheck = parseIntFlag(parsed, "timeout-ms");
+  if (!timeoutCheck.ok) return emitError(jsonOnly, "bad_request", timeoutCheck.error, 1);
   const timeoutMs = timeoutCheck.value ?? 15_000;
   const stealthCheck = parseSessionStealthFlags(parsed.values);
-  if (!stealthCheck.ok) {
-    return emitError(jsonOnly, "bad_request", stealthCheck.error, 1);
-  }
+  if (!stealthCheck.ok) return emitError(jsonOnly, "bad_request", stealthCheck.error, 1);
 
   if (parsed.positionals.length > 1) {
     return emitError(
@@ -243,7 +248,7 @@ async function runOpenCommand(parsed: ParsedCliArgs, usageText: string): Promise
   const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
   try {
     const session = await browser.open({
-      ...(allow.length > 0 ? { allow } : {}),
+      ...(allow.length > 0 ? { allow: [...allow] } : {}),
       ...stealthCheck.value,
       ttlMs: Math.max(30_000, timeoutMs * 2),
     });
@@ -493,10 +498,7 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
       const jsonOnly = parsed.values.json === true;
       const outPath = getTrimmedString(parsed.values.out);
       const baselinePath = getTrimmedString(parsed.values.baseline);
-      const iterCheck = parsePositiveIntOption(
-        "--iterations",
-        typeof parsed.values.iterations === "string" ? parsed.values.iterations : undefined,
-      );
+      const iterCheck = parseIntFlag(parsed, "iterations");
       if (!iterCheck.ok) {
         console.error(iterCheck.error);
         return 1;
@@ -561,18 +563,12 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
         return 1;
       }
       const cohort = cohortRaw === "isp" || cohortRaw === "residential" ? cohortRaw : "direct";
-      const sitesCheck = parsePositiveIntOption(
-        "--sites",
-        typeof parsed.values.sites === "string" ? parsed.values.sites : undefined,
-      );
+      const sitesCheck = parseIntFlag(parsed, "sites");
       if (!sitesCheck.ok) {
         console.error(sitesCheck.error);
         return 1;
       }
-      const timeoutCheck = parsePositiveIntOption(
-        "--timeout-ms",
-        typeof parsed.values["timeout-ms"] === "string" ? parsed.values["timeout-ms"] : undefined,
-      );
+      const timeoutCheck = parseIntFlag(parsed, "timeout-ms");
       if (!timeoutCheck.ok) {
         console.error(timeoutCheck.error);
         return 1;

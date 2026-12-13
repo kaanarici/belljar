@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import http from "node:http";
+import type net from "node:net";
 import { resolve } from "node:path";
-import type { BelljarBrowser } from "@belljar/sdk";
+import { type BelljarBrowser, UnsupportedRemoteOperationError } from "@belljar/sdk";
 import { createMcpHandler, DEFAULT_MCP_TTL_MS } from "../src/mcp.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
@@ -21,10 +24,16 @@ interface FakeLog {
   opens: Array<Record<string, unknown>>;
   runs: Array<{ session: number; steps: unknown[]; options?: Record<string, unknown> }>;
   tabCalls: string[];
+  handoffCalls: string[];
+  endpointClosures: number;
+  liveViewClosures: number;
 }
 
 /** Deterministic stand-in for the SDK browser: no Chrome, no network. */
-function fakeBrowser(log: FakeLog, opts: { forms?: boolean; api?: boolean } = {}): () => BelljarBrowser {
+function fakeBrowser(
+  log: FakeLog,
+  opts: { forms?: boolean; api?: boolean; apiOrigin?: string; remote?: boolean } = {},
+): () => BelljarBrowser {
   let opened = 0;
   return () =>
     ({
@@ -34,6 +43,8 @@ function fakeBrowser(log: FakeLog, opts: { forms?: boolean; api?: boolean } = {}
         const ttlMs = typeof o.ttlMs === "number" ? o.ttlMs : 0;
         const deadlineMs = Date.now() + ttlMs;
         const tabs = [{ targetId: "t1", url: "https://a.test/", title: "Fake", active: true }];
+        let handoffState: "active" | "paused_for_human" = "active";
+        const apiOrigin = opts.apiOrigin ?? "https://a.test";
         const webMcpTools = opts.forms
           ? [
               {
@@ -83,14 +94,83 @@ function fakeBrowser(log: FakeLog, opts: { forms?: boolean; api?: boolean } = {}
               ? [
                   {
                     method: "GET",
-                    origin: "https://a.test",
-                    urlTemplate: "https://a.test/api/items",
+                    origin: apiOrigin,
+                    urlTemplate: `${apiOrigin}/api/items`,
+                    sampleUrl: `${apiOrigin}/api/items`,
+                    requestHeaders: {},
                     pathParams: [],
                     queryParams: {},
                   },
                 ]
               : [],
           }),
+          handoff: () => ({
+            get state() {
+              return handoffState;
+            },
+            pause: async (reason = "manual") => {
+              log.handoffCalls.push(`pause:${reason}`);
+              handoffState = "paused_for_human";
+              return { state: handoffState };
+            },
+            resume: async () => {
+              log.handoffCalls.push("resume");
+              handoffState = "active";
+              return { state: "resumed" };
+            },
+            cancel: async () => {
+              log.handoffCalls.push("cancel");
+              handoffState = "active";
+              return { state: handoffState };
+            },
+          }),
+          openHandoffEndpoint: async (
+            ho: { reason?: string; ttlMs?: number; includeViewerUrl?: boolean } = {},
+          ) => {
+            if (opts.remote) throw new UnsupportedRemoteOperationError("openHandoffEndpoint");
+            const reason = ho.reason ?? "manual";
+            log.handoffCalls.push(`endpoint:${reason}`);
+            handoffState = "paused_for_human";
+            let closed = false;
+            let status: "paused" | "resumed" | "cancelled" | "expired" = "paused";
+            const baseUrl = `http://127.0.0.1:410${index}`;
+            return {
+              handoffId: `h_${index}`,
+              reason,
+              url: baseUrl,
+              ...(ho.includeViewerUrl ? { viewerUrl: `${baseUrl}/view#token=tok_${index}` } : {}),
+              expiresAtMs: Date.now() + (ho.ttlMs ?? 60_000),
+              get status() {
+                return status;
+              },
+              get isClosed() {
+                return closed;
+              },
+              activeViewers: 0,
+              close: async () => {
+                if (closed) return;
+                closed = true;
+                status = "cancelled";
+                log.endpointClosures += 1;
+              },
+            };
+          },
+          openLiveView: async (lv: { mode?: string; ttlMs?: number } = {}) => {
+            log.handoffCalls.push(`live_view:${lv.mode ?? "watch"}`);
+            let closed = false;
+            return {
+              url: `https://remote.test/live/${index}#token=lv_${index}`,
+              expiresAtMs: Date.now() + (lv.ttlMs ?? 60_000),
+              get isClosed() {
+                return closed;
+              },
+              close: async () => {
+                if (closed) return;
+                closed = true;
+                log.liveViewClosures += 1;
+              },
+            };
+          },
           tabs: async () => {
             log.tabCalls.push("list");
             return tabs;
@@ -122,9 +202,16 @@ function fakeBrowser(log: FakeLog, opts: { forms?: boolean; api?: boolean } = {}
 
 function harness(
   options: Parameters<typeof createMcpHandler>[0] = {},
-  fake: { forms?: boolean; api?: boolean } = {},
+  fake: { forms?: boolean; api?: boolean; apiOrigin?: string; remote?: boolean } = {},
 ) {
-  const log: FakeLog = { opens: [], runs: [], tabCalls: [] };
+  const log: FakeLog = {
+    opens: [],
+    runs: [],
+    tabCalls: [],
+    handoffCalls: [],
+    endpointClosures: 0,
+    liveViewClosures: 0,
+  };
   const handler = createMcpHandler({ createBrowser: fakeBrowser(log, fake), ...options });
   let id = 0;
   const rpc = async (method: string, params?: unknown): Promise<Reply> =>
@@ -449,5 +536,203 @@ describe("belljar mcp --print-config and --allow validation", () => {
     expect(config.mcpServers.belljar.args).toEqual(
       expect.arrayContaining(["--stealth", "--geo", "DE", "--humanize-speed", "1.5"]),
     );
+  });
+});
+
+describe("MCP browser_yield and static browser_call (fake browser)", () => {
+  test("browser_yield supports local start/status/resume/cancel and cleans up endpoints on close", async () => {
+    const h = harness();
+    try {
+      expect(h.handler.toolNames).toEqual(expect.arrayContaining(["browser_yield", "browser_call"]));
+      const sessionId = String(
+        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
+      );
+
+      expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
+        sessionId,
+        state: "active",
+        active: false,
+      });
+
+      const started = h.meta(
+        await h.call("browser_yield", { sessionId, reason: "interactive_challenge", ttlMs: 30_000 }),
+      );
+      expect(started).toMatchObject({
+        sessionId,
+        status: "paused",
+        handoffState: "paused_for_human",
+        reason: "interactive_challenge",
+        handoffId: "h_1",
+        url: "http://127.0.0.1:4101",
+        viewerUrl: "http://127.0.0.1:4101/view#token=tok_1",
+      });
+      expect(typeof started.expiresAtMs).toBe("number");
+
+      // Idempotent while paused.
+      const again = h.meta(await h.call("browser_yield", { sessionId }));
+      expect(again.handoffId).toBe("h_1");
+
+      expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
+        sessionId,
+        state: "paused_for_human",
+        active: true,
+        endpointStatus: "paused",
+        reason: "interactive_challenge",
+      });
+
+      expect(h.meta(await h.call("browser_yield", { sessionId, action: "resume" }))).toMatchObject({
+        sessionId,
+        status: "resumed",
+        state: "active",
+      });
+      expect(h.log.endpointClosures).toBe(1);
+      expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
+        state: "active",
+        active: false,
+      });
+
+      // Start again and cancel cleanly.
+      h.meta(await h.call("browser_yield", { sessionId, action: "start", reason: "auth_required" }));
+      expect(h.meta(await h.call("browser_yield", { sessionId, action: "cancel" }))).toMatchObject({
+        sessionId,
+        status: "cancelled",
+        state: "active",
+      });
+      expect(h.log.endpointClosures).toBe(2);
+
+      // Active endpoint is cleaned up on browser_close.
+      h.meta(await h.call("browser_yield", { sessionId, action: "start" }));
+      h.meta(await h.call("browser_close", { sessionId }));
+      expect(h.log.endpointClosures).toBe(3);
+
+      // Active endpoint is cleaned up on handler.close().
+      const s2 = String(
+        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
+      );
+      h.meta(await h.call("browser_yield", { sessionId: s2 }));
+    } finally {
+      await h.handler.close();
+    }
+    expect(h.log.endpointClosures).toBe(4);
+    expect(h.log.handoffCalls).toEqual([
+      "endpoint:interactive_challenge",
+      "resume",
+      "endpoint:auth_required",
+      "cancel",
+      "endpoint:manual",
+      "endpoint:manual",
+    ]);
+  });
+
+  test("browser_yield falls back to pause + interactive openLiveView on remote sessions", async () => {
+    const h = harness({}, { remote: true });
+    try {
+      const sessionId = String(
+        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
+      );
+      const started = h.meta(
+        await h.call("browser_yield", { sessionId, reason: "auth_required", ttlMs: 45_000 }),
+      );
+      expect(started).toMatchObject({
+        sessionId,
+        status: "paused",
+        handoffState: "paused_for_human",
+        reason: "auth_required",
+        url: "https://remote.test/live/1#token=lv_1",
+        viewerUrl: "https://remote.test/live/1#token=lv_1",
+      });
+
+      expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
+        state: "paused_for_human",
+        active: true,
+        endpointStatus: "paused",
+      });
+      expect(h.meta(await h.call("browser_yield", { sessionId, action: "resume" }))).toMatchObject({
+        status: "resumed",
+        state: "active",
+      });
+      expect(h.log.liveViewClosures).toBe(1);
+
+      h.meta(await h.call("browser_yield", { sessionId, reason: "security_block" }));
+      expect(h.meta(await h.call("browser_yield", { sessionId, action: "cancel" }))).toMatchObject({
+        status: "cancelled",
+        state: "active",
+      });
+      expect(h.log.liveViewClosures).toBe(2);
+      expect(h.log.handoffCalls).toEqual([
+        "pause:auth_required",
+        "live_view:interactive",
+        "resume",
+        "pause:security_block",
+        "live_view:interactive",
+        "cancel",
+      ]);
+    } finally {
+      await h.handler.close();
+    }
+  });
+
+  test("static browser_call routes discovered site tools by short or full name and enforces guards", async () => {
+    const fixture = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ items: ["alpha", "beta"] }));
+    });
+    fixture.listen(0, "127.0.0.1");
+    await once(fixture, "listening");
+    const origin = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
+
+    const h = harness(
+      { allowDynamicMutations: true, allowLoopbackEgress: true },
+      { forms: true, api: true, apiOrigin: origin },
+    );
+    const readOnlyH = harness({ allowDynamicMutations: false }, { forms: true });
+    try {
+      const a = String(
+        h.meta(await h.call("browser_open", { url: `${origin}/`, allow: [origin] })).sessionId,
+      );
+      const b = String(
+        h.meta(await h.call("browser_open", { url: `${origin}/`, allow: [origin] })).sessionId,
+      );
+
+      // Short name & full <sessionId>__<tool> name both route to the exact target session.
+      h.meta(await h.call("browser_call", { sessionId: b, tool: "add_item", args: { title: "from-b" } }));
+      h.meta(
+        await h.call("browser_call", {
+          sessionId: a,
+          tool: `${a}__add_item`,
+          args: { title: "from-a" },
+        }),
+      );
+      expect(h.log.runs.map((r) => r.session)).toEqual([2, 1]);
+
+      // Read-only GET API tool replay via static browser_call.
+      const replayed = h.meta(await h.call("browser_call", { sessionId: a, tool: "get_api_items" }));
+      expect(replayed).toMatchObject({ status: 200, ok: true, body: { items: ["alpha", "beta"] } });
+
+      // Inner argument validation and unknown tool handling.
+      expect(
+        h.err(await h.call("browser_call", { sessionId: a, tool: "add_item", args: { extra: 1 } })).code,
+      ).toBe("invalid_arguments");
+      expect(h.err(await h.call("browser_call", { sessionId: a, tool: "nope" })).code).toBe("unknown_tool");
+
+      // Mutating form tools stay blocked when allowDynamicMutations is false.
+      const roSession = String(
+        readOnlyH.meta(await readOnlyH.call("browser_open", { url: "https://a.test/", allow: ["*"] }))
+          .sessionId,
+      );
+      expect(
+        readOnlyH.err(
+          await readOnlyH.call("browser_call", {
+            sessionId: roSession,
+            tool: "add_item",
+            args: { title: "blocked" },
+          }),
+        ).code,
+      ).toBe("dynamic_mutations_disabled");
+    } finally {
+      await h.handler.close();
+      await readOnlyH.handler.close();
+      await new Promise<void>((done) => fixture.close(() => done()));
+    }
   });
 });

@@ -20,7 +20,7 @@ import {
   type RetirementReceipt,
   type WireErrorBody,
 } from "@belljar/contracts";
-import { isLoopbackIp, parseTargetUrl } from "@belljar/engine";
+import { buildCliEgressPolicy, parseAllowList } from "./allow.ts";
 import {
   type CliOptionSpecMap,
   emitError,
@@ -145,35 +145,6 @@ function requestOp<K extends OpName>(
     headers: { "if-match": formatGenerationEtag(generation), "idempotency-key": key },
     body: { op, args },
   });
-}
-
-function buildBrowseEgress(targetUrl: string, allowArgs: readonly string[]): CreateLease["egress"] {
-  const entries = allowArgs.length ? allowArgs : [targetUrl];
-  const allowedOrigins = new Set<string>();
-  const allowLoopbackOrigins = new Set<string>();
-  let allowPublicInternet = false;
-
-  for (const raw of entries) {
-    const entry = raw.trim();
-    if (!entry) continue;
-    if (entry === "*") {
-      allowPublicInternet = true;
-      continue;
-    }
-    const parsed = parseTargetUrl(entry);
-    if (!parsed) continue;
-    if (parsed.hostname === "localhost" || isLoopbackIp(parsed.hostname)) {
-      allowLoopbackOrigins.add(parsed.origin);
-    } else {
-      allowedOrigins.add(parsed.origin);
-    }
-  }
-
-  return {
-    ...(allowPublicInternet ? { allowPublicInternet: true } : {}),
-    ...(allowedOrigins.size > 0 ? { allowedOrigins: [...allowedOrigins] } : {}),
-    ...(allowLoopbackOrigins.size > 0 ? { allowLoopbackOrigins: [...allowLoopbackOrigins] } : {}),
-  };
 }
 
 function readAllStdin(): string {
@@ -308,6 +279,11 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
     const targetUrl = pos[0];
     if (!targetUrl || pos.length > 1) return badRequest("Usage: belljar browse open <url> [options]");
     const allowArgs = getStringList(values.allow);
+    const allowCheck = parseAllowList(allowArgs.length > 0 ? allowArgs : [targetUrl], {
+      allowLoopback: true,
+      flagName: allowArgs.length > 0 ? "--allow" : "<url>",
+    });
+    if (!allowCheck.ok) return badRequest(allowCheck.message);
     const ttlCheck = parsePositiveIntOption(
       "--ttl-ms",
       typeof values["ttl-ms"] === "string" ? values["ttl-ms"] : undefined,
@@ -348,7 +324,7 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
 
       const createPayload: CreateLease = {
         ttlMs,
-        egress: buildBrowseEgress(targetUrl, allowArgs),
+        egress: buildCliEgressPolicy(allowCheck.value),
         ...stealthCheck.value,
       };
       const createPayloadHash = createHash("sha256").update(canonicalWireJson(createPayload)).digest("hex");

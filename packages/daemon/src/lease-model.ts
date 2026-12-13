@@ -17,6 +17,7 @@ import {
   type RetirementReason,
   type RetirementReceipt,
   sanitizeRetirementReceipt,
+  WS_CLOSE_CODES,
 } from "@belljar/contracts";
 import {
   type LoadedProfile,
@@ -24,7 +25,7 @@ import {
   ProfileVersionConflictError,
   type RuntimeSession,
 } from "@belljar/runtime";
-import type { DaemonAuthStore } from "./auth.ts";
+import type { DaemonAuthStore, GrantEvictionReason } from "./auth.ts";
 import type { DaemonJournal } from "./journal.ts";
 import { DaemonHttpError, type LeaseOpLane } from "./ops.ts";
 
@@ -225,6 +226,74 @@ export function closeCdpGateways(managed: ManagedLease, code: number, reason: st
   for (const inFlightGw of managed.cdpGatewayInFlight.values()) {
     void inFlightGw.then((created) => created.close(code, reason)).catch(() => {});
   }
+  managed.cdpGatewayInFlight.clear();
+}
+
+/** Releases all per-grant runtime resources and metadata maps for one evicted grant on a lease. */
+export function evictLeaseGrant(
+  managed: ManagedLease,
+  grantId: string,
+  reason: GrantEvictionReason,
+  compacted = false,
+): void {
+  const closeCode = reason === "expired" ? WS_CLOSE_CODES.LEASE_ENDED : WS_CLOSE_CODES.SCOPE_OR_REVOKED;
+  const closeReason = reason === "expired" ? "grant_expired" : "grant_revoked";
+  managed.runtime?.removeLiveViewers(grantId);
+  managed.liveViewFps.delete(grantId);
+  const gw = managed.cdpGateways.get(grantId);
+  if (gw) {
+    managed.cdpGateways.delete(grantId);
+    gw.close(closeCode, closeReason);
+  }
+  const inFlightGw = managed.cdpGatewayInFlight.get(grantId);
+  if (inFlightGw) {
+    managed.cdpGatewayInFlight.delete(grantId);
+    void inFlightGw
+      .then((created) => {
+        managed.cdpGateways.delete(grantId);
+        created.close(closeCode, closeReason);
+      })
+      .catch(() => {});
+  }
+  if (compacted) {
+    for (const [idemKey, entry] of managed.issuedByIdempotency) {
+      if (entry.reply.grant.grantId === grantId) {
+        managed.issuedByIdempotency.delete(idemKey);
+      }
+    }
+  }
+}
+
+/** Prunes per-grant maps on a live lease for grants that have expired, been revoked, or been compacted. */
+export function pruneExpiredLeaseGrants(
+  managed: ManagedLease,
+  auth: DaemonAuthStore,
+  nowMs = Date.now(),
+): number {
+  const stale = new Map<string, { reason: GrantEvictionReason; compacted: boolean }>();
+  const inspect = (grantId: string): void => {
+    if (stale.has(grantId)) return;
+    const rec = auth.getGrant(grantId);
+    if (!rec) {
+      stale.set(grantId, { reason: "expired", compacted: true });
+    } else if (rec.revoked) {
+      stale.set(grantId, { reason: "revoked", compacted: false });
+    } else if (nowMs > rec.expiresAtMs) {
+      stale.set(grantId, { reason: "expired", compacted: false });
+    }
+  };
+  for (const grantId of managed.liveViewFps.keys()) inspect(grantId);
+  for (const grantId of managed.cdpGateways.keys()) inspect(grantId);
+  for (const grantId of managed.cdpGatewayInFlight.keys()) inspect(grantId);
+  for (const [idemKey, entry] of managed.issuedByIdempotency) {
+    if (!auth.getGrant(entry.reply.grant.grantId)) {
+      managed.issuedByIdempotency.delete(idemKey);
+    }
+  }
+  for (const [grantId, info] of stale) {
+    evictLeaseGrant(managed, grantId, info.reason, info.compacted);
+  }
+  return stale.size;
 }
 
 /** Shared lease table plus the host collaborators every lease module reads through. */
@@ -241,7 +310,14 @@ export class LeaseContext {
     readonly auth: DaemonAuthStore,
     readonly journal: DaemonJournal,
     readonly bootId: string,
-  ) {}
+  ) {
+    auth.onGrantEvicted((grantId, leaseId, reason, compacted) => {
+      const managed = this.leases.get(leaseId);
+      if (managed) {
+        evictLeaseGrant(managed, grantId, reason, compacted);
+      }
+    });
+  }
 
   /** Why new creates are refused right now, or null while the node is healthy and not draining. */
   admissionClosedReason(): "host_not_ready" | "host_draining" | null {
@@ -262,6 +338,8 @@ export class LeaseContext {
   retire(managed: ManagedLease, receipt: RetirementReceipt): RetirementReceipt {
     const confirmed: RetirementReceipt = { ...sanitizeRetirementReceipt(receipt), ok: true, reaping: false };
     managed.state = { kind: "reaped", receipt: confirmed };
+    managed.liveViewFps.clear();
+    managed.issuedByIdempotency.clear();
     if (!this.journalClosed) {
       this.journal.markRetired(managed.leaseId, confirmed);
     }

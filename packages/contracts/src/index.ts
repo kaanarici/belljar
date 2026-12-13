@@ -54,6 +54,17 @@ export {
   type SessionHooks,
 } from "./hooks.ts";
 export {
+  type BearerHeaderSource,
+  constantTimeEqualUtf8,
+  extractBearerToken,
+  findConstantTimeMatch,
+  isLoopbackHost,
+  type ReadBoundedJsonResult,
+  readBoundedJson,
+  readSecretFile,
+  writeAtomicPrivateFile,
+} from "./http-security.ts";
+export {
   type CapacityV1,
   type CdpCompatibilityMode,
   type ControlAttachReply,

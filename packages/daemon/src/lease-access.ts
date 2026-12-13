@@ -33,12 +33,14 @@ import {
   writeLeaseUpload,
 } from "./lease-files.ts";
 import {
+  evictLeaseGrant,
   grantHttpError,
   isLeaseEndedOrEnding,
   type LeaseContext,
   type LeaseProfileRequest,
   type ManagedLease,
   profileHttpError,
+  pruneExpiredLeaseGrants,
   waitForReadinessOrChange,
 } from "./lease-model.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -265,6 +267,7 @@ export class LeaseAccess {
       }
 
       const now = Date.now();
+      pruneExpiredLeaseGrants(managed, auth, now);
       const maxExpiry = Math.min(managed.acquired.deadlineMs, grant.expiresAtMs);
       const expiresAtMs = request.ttlMs ? Math.min(maxExpiry, now + request.ttlMs) : maxExpiry;
       // Live-view mode is carried by the grant's capability: watch = read, interactive = interact.
@@ -316,22 +319,7 @@ export class LeaseAccess {
 
     // revoke
     const revoked = auth.revokeGrant(leaseId, request.grantId);
-    managed.runtime.removeLiveViewers(request.grantId);
-    managed.liveViewFps.delete(request.grantId);
-    const gw = managed.cdpGateways.get(request.grantId);
-    if (gw) {
-      managed.cdpGateways.delete(request.grantId);
-      gw.close(WS_CLOSE_CODES.SCOPE_OR_REVOKED, "grant_revoked");
-    }
-    const inFlightGw = managed.cdpGatewayInFlight.get(request.grantId);
-    if (inFlightGw) {
-      void inFlightGw
-        .then((created) => {
-          managed.cdpGateways.delete(request.grantId);
-          created.close(WS_CLOSE_CODES.SCOPE_OR_REVOKED, "grant_revoked");
-        })
-        .catch(() => {});
-    }
+    evictLeaseGrant(managed, request.grantId, "revoked");
     if (!revoked) {
       throw new DaemonHttpError(404, "not_found", "grant_not_found");
     }
@@ -445,8 +433,11 @@ export class LeaseAccess {
 
     assertCdpAvailable(grant.scope, runtime);
     const existing = managed.cdpGateways.get(grant.grantId);
-    if (existing && !existing.isClosed) {
-      return { gateway: existing, grant };
+    if (existing) {
+      if (!existing.isClosed) {
+        return { gateway: existing, grant };
+      }
+      managed.cdpGateways.delete(grant.grantId);
     }
 
     const recheck = () =>

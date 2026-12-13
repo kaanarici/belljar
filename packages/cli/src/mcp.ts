@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -9,11 +8,12 @@ import {
   decodeHumanizeInput,
   decodePersonaInput,
   decodeStealthInput,
+  type HandoffReason,
   normalizeSessionStealth,
   PERSONA_PRESET_NAMES,
+  readSecretFile,
   type SessionStealthOptions,
 } from "@belljar/contracts";
-import { isLoopbackIp, parseTargetUrl } from "@belljar/engine";
 import {
   type ActionStep,
   type BatchActionReceipt,
@@ -22,11 +22,15 @@ import {
   createBrowser,
   type EgressPolicy,
   type ExportedApiEndpoint,
+  type HandoffEndpoint,
+  type LiveViewEndpoint,
   type NetworkRequestPart,
   replayApiEndpoint,
+  UnsupportedRemoteOperationError,
   validateRemoteEndpointUrl,
   type WebMcpToolDescriptor,
 } from "@belljar/sdk";
+import { buildCliEgressPolicy, isLoopbackHostname, normalizeAllowOrigin, parseAllowList } from "./allow.ts";
 import {
   type CliCommandSpec,
   formatCommandUsage,
@@ -95,11 +99,7 @@ interface ToolAnnotations {
 }
 
 type ToolContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: "image/png" };
-interface ToolResult {
-  content: ToolContent[];
-  isError?: boolean;
-}
-
+type ToolResult = { content: ToolContent[]; isError?: boolean };
 interface ToolDef {
   name: string;
   description: string;
@@ -107,7 +107,6 @@ interface ToolDef {
   annotations: ToolAnnotations;
   run(args: ToolArgs): Promise<ToolResult>;
 }
-
 class ToolError extends Error {
   constructor(
     message: string,
@@ -147,17 +146,16 @@ class ToolArgs {
   constructor(private readonly raw: Record<string, unknown>) {}
   decode<T>(
     key: string,
-    decode: (raw: unknown) => { ok: true; value: T } | { ok: false; reason: string },
+    fn: (raw: unknown) => { ok: true; value: T } | { ok: false; reason: string },
   ): T | undefined {
-    const raw = this.get(key);
+    const raw = this.raw[key];
     if (raw === undefined) return undefined;
-    const result = decode(raw);
+    const result = fn(raw);
     if (!result.ok) throw new ToolError(`Invalid ${key}: ${result.reason}`);
     return result.value;
   }
   str(key: string): string | undefined {
-    const v = this.raw[key];
-    return typeof v === "string" ? v : undefined;
+    return typeof this.raw[key] === "string" ? this.raw[key] : undefined;
   }
   need(key: string): string {
     const v = this.str(key);
@@ -165,16 +163,13 @@ class ToolArgs {
     return v;
   }
   num(key: string): number | undefined {
-    const v = this.raw[key];
-    return typeof v === "number" ? v : undefined;
+    return typeof this.raw[key] === "number" ? this.raw[key] : undefined;
   }
   bool(key: string): boolean | undefined {
-    const v = this.raw[key];
-    return typeof v === "boolean" ? v : undefined;
+    return typeof this.raw[key] === "boolean" ? this.raw[key] : undefined;
   }
   list(key: string): unknown[] | undefined {
-    const v = this.raw[key];
-    return Array.isArray(v) ? v : undefined;
+    return Array.isArray(this.raw[key]) ? this.raw[key] : undefined;
   }
   get(key: string): unknown {
     return this.raw[key];
@@ -182,58 +177,46 @@ class ToolArgs {
 }
 
 function checkSingleType(path: string, type: JsonSchemaType, schema: JsonSchema, v: unknown): string | null {
-  switch (type) {
-    case "string":
-      if (typeof v !== "string") return `${path} must be a string`;
-      if (schema.enum && !schema.enum.includes(v)) return `${path} must be one of ${schema.enum.join(", ")}`;
-      return null;
-    case "boolean":
-      return typeof v === "boolean" ? null : `${path} must be a boolean`;
-    case "integer":
-    case "number": {
-      if (typeof v !== "number" || !Number.isFinite(v)) return `${path} must be a number`;
-      if (type === "integer" && !Number.isSafeInteger(v)) return `${path} must be an integer`;
-      if (schema.minimum !== undefined && v < schema.minimum) return `${path} must be >= ${schema.minimum}`;
-      if (schema.maximum !== undefined && v > schema.maximum) return `${path} must be <= ${schema.maximum}`;
-      return null;
-    }
-    case "array": {
-      if (!Array.isArray(v)) return `${path} must be an array`;
-      if (schema.minItems !== undefined && v.length < schema.minItems)
-        return `${path} must have at least ${schema.minItems} item(s)`;
-      // Object items are validated by the owning tool's dedicated parser.
-      if (schema.items?.type === "object") return null;
-      for (const [i, item] of v.entries()) {
-        const err = schema.items ? checkValue(`${path}[${i}]`, schema.items, item) : null;
-        if (err) return err;
-      }
-      return null;
-    }
-    case "object":
-      return isRecord(v) ? null : `${path} must be an object`;
+  if (type === "string") {
+    if (typeof v !== "string") return `${path} must be a string`;
+    return schema.enum && !schema.enum.includes(v)
+      ? `${path} must be one of ${schema.enum.join(", ")}`
+      : null;
   }
+  if (type === "boolean") return typeof v === "boolean" ? null : `${path} must be a boolean`;
+  if (type === "object") return isRecord(v) ? null : `${path} must be an object`;
+  if (type === "array") {
+    if (!Array.isArray(v)) return `${path} must be an array`;
+    if (schema.minItems !== undefined && v.length < schema.minItems)
+      return `${path} must have at least ${schema.minItems} item(s)`;
+    if (schema.items?.type === "object") return null;
+    for (const [i, item] of v.entries()) {
+      const err = schema.items ? checkValue(`${path}[${i}]`, schema.items, item) : null;
+      if (err) return err;
+    }
+    return null;
+  }
+  if (typeof v !== "number" || !Number.isFinite(v)) return `${path} must be a number`;
+  if (type === "integer" && !Number.isSafeInteger(v)) return `${path} must be an integer`;
+  if (schema.minimum !== undefined && v < schema.minimum) return `${path} must be >= ${schema.minimum}`;
+  if (schema.maximum !== undefined && v > schema.maximum) return `${path} must be <= ${schema.maximum}`;
+  return null;
 }
 
 function checkValue(path: string, schema: JsonSchema, v: unknown): string | null {
-  if (Array.isArray(schema.type)) {
-    for (const candidate of schema.type) {
-      if (checkSingleType(path, candidate, schema, v) === null) return null;
-    }
-    return `${path} must be one of types: ${schema.type.join(" | ")}`;
-  }
-  return checkSingleType(path, schema.type as JsonSchemaType, schema, v);
+  if (!Array.isArray(schema.type)) return checkSingleType(path, schema.type as JsonSchemaType, schema, v);
+  return schema.type.some((t) => checkSingleType(path, t, schema, v) === null)
+    ? null
+    : `${path} must be one of types: ${schema.type.join(" | ")}`;
 }
 
 function validateArgs(schema: JsonSchema, raw: unknown): ToolArgs {
   const args = raw === undefined ? {} : raw;
   if (!isRecord(args)) throw new ToolError("arguments must be an object");
   const props = schema.properties ?? {};
-  for (const key of Object.keys(args)) {
-    if (!(key in props)) throw new ToolError(`Unknown argument "${key}"`);
-  }
-  for (const key of schema.required ?? []) {
+  for (const key of Object.keys(args)) if (!(key in props)) throw new ToolError(`Unknown argument "${key}"`);
+  for (const key of schema.required ?? [])
     if (args[key] === undefined) throw new ToolError(`Missing required argument "${key}"`);
-  }
   for (const [key, propSchema] of Object.entries(props)) {
     if (args[key] === undefined) continue;
     const err = checkValue(key, propSchema, args[key]);
@@ -279,11 +262,9 @@ function parseStep(raw: unknown, index: number, allowEval: boolean): ActionStep 
   if (!isStepOp(op)) throw new ToolError(`${where}.op must be one of ${Object.keys(STEP_OPS).join(", ")}`);
   if (op === "eval" && !allowEval)
     throw new ToolError(`${where}: op "eval" is disabled; start the server with --allow-eval to enable it`);
-  const allowed = STEP_OPS[op].fields;
-  for (const key of Object.keys(raw)) {
-    if (key !== "op" && !allowed.includes(key))
+  for (const key of Object.keys(raw))
+    if (key !== "op" && !STEP_OPS[op].fields.includes(key))
       throw new ToolError(`${where}: unknown field "${key}" for op "${op}"`);
-  }
   const s = (k: string): string | undefined => {
     const v = raw[k];
     if (v === undefined) return undefined;
@@ -296,11 +277,11 @@ function parseStep(raw: unknown, index: number, allowEval: boolean): ActionStep 
     if (v === undefined) throw new ToolError(`${where}.${k} is required for op "${op}"`);
     return v;
   };
-  const n = (k: string, integer = true): number | undefined => {
+  const n = (k: string, int = true): number | undefined => {
     const v = raw[k];
     if (v === undefined) return undefined;
-    if (typeof v !== "number" || !Number.isFinite(v) || (integer && (!Number.isSafeInteger(v) || v < 0)))
-      throw new ToolError(`${where}.${k} must be ${integer ? "a non-negative integer" : "a number"}`);
+    if (typeof v !== "number" || !Number.isFinite(v) || (int && (!Number.isSafeInteger(v) || v < 0)))
+      throw new ToolError(`${where}.${k} must be ${int ? "a non-negative integer" : "a number"}`);
     return v;
   };
   const b = (k: string): boolean | undefined => {
@@ -309,122 +290,103 @@ function parseStep(raw: unknown, index: number, allowEval: boolean): ActionStep 
     if (typeof v !== "boolean") throw new ToolError(`${where}.${k} must be a boolean`);
     return v;
   };
-
-  const snapshot = opt("snapshotId", n("snapshotId"));
   const timeout = opt("timeoutMs", n("timeoutMs"));
-  const common = { ...snapshot, ...timeout };
+  const common = { ...opt("snapshotId", n("snapshotId")), ...timeout };
   /** fill/type take literal text or a vault secret name, never both. */
   const literalOrSecret = (k: "value" | "text"): { literal: string } | { secret: string } => {
-    const literal = s(k);
-    const secret = s("secret");
+    const [literal, secret] = [s(k), s("secret")];
     if ((literal === undefined) === (secret === undefined))
       throw new ToolError(`${where}: op "${op}" needs exactly one of "${k}" or "secret"`);
     return secret !== undefined ? { secret } : { literal: literal as string };
   };
-
-  switch (op) {
-    case "goto": {
-      const rawWait = s("waitUntil");
-      const waitUntil = waitModes.find((mode) => mode === rawWait);
-      if (rawWait !== undefined && !waitUntil)
-        throw new ToolError(`${where}.waitUntil must be commit, domcontentloaded, or load`);
-      return { op, url: req("url"), ...opt("waitUntil", waitUntil), ...timeout };
-    }
-    case "click":
-    case "hover":
-      return { op, target: req("target"), ...common };
-    case "back":
-    case "forward":
-      return { op, ...timeout };
-    case "upload": {
-      const files = raw.files;
-      if (
-        !Array.isArray(files) ||
-        files.length === 0 ||
-        !files.every((f): f is string => typeof f === "string" && f.length > 0)
-      ) {
-        throw new ToolError(`${where}.files must be a non-empty array of absolute paths`);
-      }
-      return { op, target: req("target"), files, ...common };
-    }
-    case "select":
-      return { op, target: req("target"), value: req("value"), ...common };
-    case "fill": {
-      const v = literalOrSecret("value");
-      const target = req("target");
-      return "secret" in v
-        ? { op, target, secret: v.secret, ...common }
-        : { op, target, value: v.literal, ...common };
-    }
-    case "type": {
-      const v = literalOrSecret("text");
-      const target = req("target");
-      const delay = opt("delayMs", n("delayMs"));
-      return "secret" in v
-        ? { op, target, secret: v.secret, ...delay, ...common }
-        : { op, target, text: v.literal, ...delay, ...common };
-    }
-    case "press":
-      return { op, key: req("key"), ...opt("target", s("target")), ...common };
-    case "scroll":
-      return {
-        op,
-        ...opt("target", s("target")),
-        ...opt("y", n("y", false)),
-        ...opt("deltaY", n("deltaY", false)),
-        ...common,
-      };
-    case "waitFor":
-      return {
-        op,
-        ...opt("selector", s("selector")),
-        ...opt("text", s("text")),
-        ...opt("networkIdle", b("networkIdle")),
-        ...opt("idleMs", n("idleMs")),
-        ...timeout,
-      };
-    case "extract":
-      return { op, ...opt("selector", s("selector")), ...opt("all", b("all")) };
-    case "eval":
-      return { op, fn: req("fn") };
+  if (op === "goto") {
+    const rawWait = s("waitUntil");
+    const waitUntil = waitModes.find((m) => m === rawWait);
+    if (rawWait !== undefined && !waitUntil)
+      throw new ToolError(`${where}.waitUntil must be commit, domcontentloaded, or load`);
+    return { op, url: req("url"), ...opt("waitUntil", waitUntil), ...timeout };
   }
-}
-
-function isLoopbackHostname(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  return h === "localhost" || h.endsWith(".localhost") || isLoopbackIp(h);
+  if (op === "click" || op === "hover") return { op, target: req("target"), ...common };
+  if (op === "back" || op === "forward") return { op, ...timeout };
+  if (op === "select") return { op, target: req("target"), value: req("value"), ...common };
+  if (op === "press") return { op, key: req("key"), ...opt("target", s("target")), ...common };
+  if (op === "extract") return { op, ...opt("selector", s("selector")), ...opt("all", b("all")) };
+  if (op === "eval") return { op, fn: req("fn") };
+  if (op === "upload") {
+    const files = raw.files;
+    if (
+      !Array.isArray(files) ||
+      files.length === 0 ||
+      !files.every((f): f is string => typeof f === "string" && f.length > 0)
+    )
+      throw new ToolError(`${where}.files must be a non-empty array of absolute paths`);
+    return { op, target: req("target"), files, ...common };
+  }
+  if (op === "fill") {
+    const v = literalOrSecret("value");
+    return "secret" in v
+      ? { op, target: req("target"), secret: v.secret, ...common }
+      : { op, target: req("target"), value: v.literal, ...common };
+  }
+  if (op === "type") {
+    const v = literalOrSecret("text");
+    const delay = opt("delayMs", n("delayMs"));
+    return "secret" in v
+      ? { op, target: req("target"), secret: v.secret, ...delay, ...common }
+      : { op, target: req("target"), text: v.literal, ...delay, ...common };
+  }
+  if (op === "scroll")
+    return {
+      op,
+      ...opt("target", s("target")),
+      ...opt("y", n("y", false)),
+      ...opt("deltaY", n("deltaY", false)),
+      ...common,
+    };
+  return {
+    op,
+    ...opt("selector", s("selector")),
+    ...opt("text", s("text")),
+    ...opt("networkIdle", b("networkIdle")),
+    ...opt("idleMs", n("idleMs")),
+    ...timeout,
+  };
 }
 
 const dynamicSummary = (entry: SessionEntry): { dynamicTools?: string[] } =>
   entry.dynamic.length > 0 ? { dynamicTools: entry.dynamic.map((t) => t.name) } : {};
 
-function compactRun(receipt: BatchActionReceipt): Record<string, unknown> {
-  return {
-    ok: receipt.ok,
-    outcome: receipt.outcome,
-    url: receipt.url,
-    title: receipt.title,
-    ...(receipt.detail ? { detail: receipt.detail } : {}),
-    steps: receipt.steps.map((step) => ({
-      index: step.index,
-      op: step.op,
-      ok: step.ok,
-      ...(step.target !== undefined ? { target: step.target } : {}),
-      ...(step.effect !== undefined ? { effect: step.effect } : {}),
-      ...(step.outcome !== undefined ? { outcome: step.outcome } : {}),
-      ...(step.error !== undefined ? { error: step.error } : {}),
-      ...(step.value !== undefined ? { value: step.value } : {}),
-    })),
-    ...(receipt.extracted ? { extracted: receipt.extracted } : {}),
-    ...(receipt.handoff?.needed ? { handoff: receipt.handoff } : {}),
-  };
-}
+const compactRun = (r: BatchActionReceipt): Record<string, unknown> => ({
+  ok: r.ok,
+  outcome: r.outcome,
+  url: r.url,
+  title: r.title,
+  ...opt("detail", r.detail || undefined),
+  steps: r.steps.map((st) => ({
+    index: st.index,
+    op: st.op,
+    ok: st.ok,
+    ...opt("target", st.target),
+    ...opt("effect", st.effect),
+    ...opt("outcome", st.outcome),
+    ...opt("error", st.error),
+    ...opt("value", st.value),
+  })),
+  ...opt("extracted", r.extracted),
+  ...(r.handoff?.needed ? { handoff: r.handoff } : {}),
+});
 
 const str = (description: string): JsonSchema => ({ type: "string", description });
-const integer = (minimum: number, maximum?: number): JsonSchema => ({
+const enumStr = (values: readonly string[], description?: string): JsonSchema => ({
+  type: "string",
+  enum: [...values],
+  ...opt("description", description),
+});
+const integer = (minimum: number, maximum?: number, description?: string): JsonSchema => ({
   type: "integer",
   minimum,
   ...opt("maximum", maximum),
+  ...opt("description", description),
 });
 const toggle = (description: string): JsonSchema => ({ type: ["boolean", "object"], description });
 const bool = (description: string): JsonSchema => ({ type: "boolean", description });
@@ -438,6 +400,12 @@ const objectSchema = (properties: Record<string, JsonSchema>, required: string[]
 
 const sessionSchema = (properties: Record<string, JsonSchema> = {}, ...required: string[]) =>
   objectSchema({ sessionId: sessionIdSchema, ...properties }, ["sessionId", ...required]);
+const HANDOFF_REASONS: readonly HandoffReason[] = [
+  "manual",
+  "auth_required",
+  "interactive_challenge",
+  "security_block",
+];
 const networkParts: NetworkRequestPart[] = [
   "summary",
   "request_headers",
@@ -454,7 +422,7 @@ function stepItemSchema(allowEval: boolean): JsonSchema {
     type: "object",
     description: `One action; set op plus only that op's fields. ${guide}. Targets are @eN refs from browser_snapshot (or CSS selectors). snapshotId and timeoutMs are optional on every targeted op.`,
     properties: {
-      op: { type: "string", enum: ops },
+      op: enumStr(ops),
       target: str(
         `@eN ref or CSS selector. ${forOps("click", "hover", "fill", "type", "select", "upload", "press", "scroll")}`,
       ),
@@ -465,11 +433,7 @@ function stepItemSchema(allowEval: boolean): JsonSchema {
       text: str(`Text to type, or text to wait for. ${forOps("type", "waitFor")}`),
       key: str(`Key name such as Enter, Tab, ArrowDown. ${forOps("press")}`),
       url: str(`Absolute URL. ${forOps("goto")}`),
-      waitUntil: {
-        type: "string",
-        enum: [...waitModes],
-        description: forOps("goto"),
-      },
+      waitUntil: enumStr(waitModes, forOps("goto")),
       selector: str(`CSS selector. ${forOps("waitFor", "extract")}`),
       files: {
         type: "array",
@@ -481,18 +445,22 @@ function stepItemSchema(allowEval: boolean): JsonSchema {
         description: `Relative scroll in px (negative scrolls up). ${forOps("scroll")}`,
       },
       y: { type: "number", description: `Absolute scroll position in px. ${forOps("scroll")}` },
-      delayMs: { type: "integer", minimum: 0, description: `Per-key delay. ${forOps("type")}` },
+      delayMs: integer(0, undefined, `Per-key delay. ${forOps("type")}`),
       networkIdle: bool(forOps("waitFor")),
-      idleMs: { type: "integer", minimum: 0, description: forOps("waitFor") },
+      idleMs: integer(0, undefined, forOps("waitFor")),
       all: bool(`Return every match. ${forOps("extract")}`),
       ...(allowEval ? { fn: str(`JS function source. ${forOps("eval")}`) } : {}),
-      snapshotId: { type: "integer", minimum: 0, description: "Snapshot the @eN refs came from" },
+      snapshotId: integer(0, undefined, "Snapshot the @eN refs came from"),
       timeoutMs: integer(0),
     },
     required: ["op"],
     additionalProperties: false,
   };
 }
+
+type ActiveHandoff =
+  | { readonly kind: "endpoint"; readonly endpoint: HandoffEndpoint; readonly reason: HandoffReason }
+  | { readonly kind: "live_view"; readonly view: LiveViewEndpoint; readonly reason: HandoffReason };
 
 interface SessionEntry {
   readonly session: BrowserSession;
@@ -504,6 +472,7 @@ interface SessionEntry {
   dynamic: ToolDef[];
   /** Observed GET endpoints, recomputed only when the session's exchange count moves. */
   api?: { exchanges: number; endpoints: readonly ExportedApiEndpoint[] };
+  handoff?: ActiveHandoff;
 }
 
 const slug = (raw: string): string =>
@@ -520,26 +489,6 @@ function claimName(sessionId: string, raw: string, taken: Set<string>): string {
   for (let i = 2; taken.has(name); i++) name = `${base.slice(0, 63 - String(i).length)}_${i}`;
   taken.add(name);
   return name;
-}
-
-/** Mirrors the SDK's allow-list merge so replays get exactly the session's egress grant. */
-function sessionPolicy(allow: readonly string[], base: EgressPolicy): EgressPolicy {
-  const allowedOrigins: string[] = [];
-  const allowLoopbackOrigins: string[] = [];
-  let allowPublicInternet = false;
-  for (const entry of allow) {
-    const parsed = entry === "*" ? null : parseTargetUrl(entry);
-    if (entry === "*") allowPublicInternet = true;
-    else if (parsed && (parsed.hostname === "localhost" || isLoopbackIp(parsed.hostname))) {
-      allowLoopbackOrigins.push(parsed.origin);
-    } else allowedOrigins.push(parsed ? parsed.origin : entry);
-  }
-  return {
-    ...base,
-    ...(allowedOrigins.length > 0 ? { allowedOrigins } : {}),
-    ...(allowLoopbackOrigins.length > 0 ? { allowLoopbackOrigins } : {}),
-    ...(allowPublicInternet ? { allowPublicInternet } : {}),
-  };
 }
 
 /** Null when the endpoint's path params cannot be exposed safely; unsafe or excess query keys are dropped. */
@@ -559,12 +508,7 @@ function apiTool(
   for (const p of ep.pathParams) properties[p] = str(`Path parameter {${p}}`);
   for (const q of queryKeys) properties[q] = str("Query parameter");
   const pick = (keys: readonly string[], args: ToolArgs): Record<string, string> =>
-    Object.fromEntries(
-      keys.flatMap((k) => {
-        const v = args.str(k);
-        return v === undefined ? [] : [[k, v] as const];
-      }),
-    );
+    Object.fromEntries(keys.flatMap((k) => (args.str(k) === undefined ? [] : [[k, args.str(k) as string]])));
   return {
     name,
     description: `Replay a JSON GET observed in session ${sessionId}, under that session's egress policy. Read-only. Page-provided URL (untrusted): ${JSON.stringify(pageText(ep.urlTemplate))}`,
@@ -605,8 +549,9 @@ const isFormTool = (t: WebMcpToolDescriptor): boolean => {
 /** Enum values must match the page exactly, so unsafe or overlong options are dropped, never rewritten. */
 const enumOptions = (values: readonly unknown[]): string[] =>
   values
-    .filter((v): v is string => typeof v === "string")
-    .filter((v) => v.length <= MAX_ENUM_OPTION_CHARS && !UNSAFE_TEXT.test(v))
+    .filter(
+      (v): v is string => typeof v === "string" && v.length <= MAX_ENUM_OPTION_CHARS && !UNSAFE_TEXT.test(v),
+    )
     .slice(0, MAX_ENUM_OPTIONS);
 
 function formTool(
@@ -696,16 +641,9 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
   const allowLoopbackEgress = options.allowLoopbackEgress === true;
   const allowEval = options.allowEval === true;
   const allowDynamicMutations = options.allowDynamicMutations === true;
-  const normalizeAllow = (entry: string): string =>
-    entry === "*" ? "*" : (parseTargetUrl(entry)?.origin ?? entry);
-  const ceiling = options.allowCeiling?.length ? options.allowCeiling.map(normalizeAllow) : null;
-  const withinCeiling = (entry: string): boolean => {
-    if (!ceiling) return true;
-    const norm = normalizeAllow(entry);
-    if (ceiling.includes(norm)) return true;
-    const host = norm === "*" ? null : parseTargetUrl(norm)?.hostname;
-    return host !== null && host !== undefined && !isLoopbackHostname(host) && ceiling.includes("*");
-  };
+  const ceiling = options.allowCeiling?.length
+    ? options.allowCeiling.map((e) => normalizeAllowOrigin(e) ?? e.trim())
+    : null;
   const expiresInMs = (entry: SessionEntry): number =>
     Math.max(0, entry.session.lease.deadlineMs - Date.now());
   const notify = options.onNotification ?? (() => {});
@@ -721,16 +659,25 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
   let browser: BelljarBrowser | null = null;
   let closing: Promise<void> | null = null;
 
+  const closeActiveHandoff = async (entry: SessionEntry): Promise<void> => {
+    const active = entry.handoff;
+    entry.handoff = undefined;
+    if (active)
+      await (active.kind === "endpoint" ? active.endpoint.close() : active.view.close()).catch(() => {});
+  };
   const dropSession = (id: string, entry: SessionEntry): void => {
-    if (!sessions.delete(id)) return;
-    if (entry.dynamic.length > 0) toolsChanged();
+    if (sessions.delete(id) && entry.dynamic.length > 0) toolsChanged();
+  };
+  const retireExpired = async (id: string, entry: SessionEntry): Promise<void> => {
+    dropSession(id, entry);
+    await closeActiveHandoff(entry);
+    await entry.session.close("completed").catch(() => {});
   };
   const liveEntry = async (id: string): Promise<SessionEntry> => {
     const entry = sessions.get(id);
     if (!entry) throw new ToolError(`Unknown sessionId "${id}" (see browser_sessions)`, "unknown_session");
     if (entry.session.lease.deadlineMs <= Date.now()) {
-      dropSession(id, entry);
-      await entry.session.close("completed").catch(() => {});
+      await retireExpired(id, entry);
       throw new ToolError(`Session "${id}" expired; open a new one`, "session_expired");
     }
     return entry;
@@ -785,47 +732,27 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
 
   const openSession = async (args: ToolArgs): Promise<ToolResult> => {
     const url = args.need("url");
-    const target = parseTargetUrl(url);
-    if (!target || (target.protocol !== "http:" && target.protocol !== "https:"))
+    const target = URL.parse(url);
+    if (!target || (target.protocol !== "http:" && target.protocol !== "https:") || !target.hostname)
       throw new ToolError(`url must be an absolute http(s) URL: ${url}`);
-    const requested = (args.list("allow") ?? []).filter(
-      (v): v is string => typeof v === "string" && v.trim() !== "",
-    );
-    if (requested.length === 0 && !ceiling) {
-      throw new ToolError(
-        'allow must list at least one origin (or "*" for the public internet); egress is deny-by-default',
-        "allow_required",
-      );
-    }
-    const outside = requested.filter((e) => !withinCeiling(e));
-    if (ceiling && outside.length > 0) {
-      throw new ToolError(
-        `allow entries ${outside.join(", ")} exceed the operator --allow ceiling (${ceiling.join(", ")})`,
-        "allow_outside_ceiling",
-      );
-    }
-    const allow = requested.length > 0 ? requested : [...(ceiling ?? [])];
-    for (const entry of allow) {
-      const parsed = entry === "*" ? null : parseTargetUrl(entry);
-      if (parsed && isLoopbackHostname(parsed.hostname) && !allowLoopbackEgress) {
-        throw new ToolError(
-          `Loopback origin ${parsed.origin} refused; start the server with --allow-loopback-egress`,
-          "loopback_refused",
-        );
-      }
-    }
+    const requested = (args.list("allow") ?? []).map((v) => String(v));
+    const allowCheck = parseAllowList(requested, {
+      allowLoopback: allowLoopbackEgress,
+      requireNonEmpty: true,
+      ...(ceiling ? { ceiling } : {}),
+      flagName: "allow",
+      loopbackHint: "start the server with --allow-loopback-egress",
+    });
+    if (!allowCheck.ok) throw new ToolError(allowCheck.message, allowCheck.code);
+    const allow = [...allowCheck.value.entries];
     const now = Date.now();
-    for (const [id, entry] of sessions) {
-      if (entry.session.lease.deadlineMs > now) continue;
-      dropSession(id, entry);
-      await entry.session.close("completed").catch(() => {});
-    }
-    if (sessions.size + pendingOpens.size >= maxSessions) {
+    for (const [id, entry] of sessions)
+      if (entry.session.lease.deadlineMs <= now) await retireExpired(id, entry);
+    if (sessions.size + pendingOpens.size >= maxSessions)
       throw new ToolError(
         `Session cap reached (${maxSessions}); close one with browser_close`,
         "session_cap_reached",
       );
-    }
     browser ??= makeBrowser();
     const egressPolicy: EgressPolicy = {
       ...(args.bool("stripResources") ? { stripResourceTypes: ["image", "media", "font"] } : {}),
@@ -840,7 +767,6 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       ...opt("persona", persona),
       ...opt("humanize", humanize),
     });
-    const policy = sessionPolicy(allow, egressPolicy);
     const opening = browser.open({
       allow,
       egressPolicy,
@@ -868,7 +794,7 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       const entry: SessionEntry = {
         session,
         createdAtMs: Date.now(),
-        policy,
+        policy: buildCliEgressPolicy(allowCheck.value, egressPolicy),
         url: snap.url,
         webTools: [],
         dynamic: [],
@@ -880,24 +806,17 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         dropSession(sessionId, entry);
         throw error;
       }
+      const p = session.persona;
       return treeResult(
         {
           sessionId,
           url: snap.url,
           title: snap.title,
-          ...(nav.status !== undefined ? { status: nav.status } : {}),
+          ...opt("status", nav.status),
           snapshotId: snap.snapshotId,
           refCount: Object.keys(snap.nodes).length,
           expiresInMs: expiresInMs(entry),
-          ...(session.persona
-            ? {
-                persona: {
-                  id: session.persona.id,
-                  preset: session.persona.preset,
-                  geo: session.persona.geo,
-                },
-              }
-            : {}),
+          ...(p ? { persona: { id: p.id, preset: p.preset, geo: p.geo } } : {}),
           ...dynamicSummary(entry),
         },
         snap.tree,
@@ -926,13 +845,8 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
             description: 'Allowed origins, or ["*"]',
           },
           stripResources: bool("Block images, media, and fonts"),
-          maxBytes: { type: "integer", minimum: 1, description: "Egress byte budget for the session" },
-          ttlMs: {
-            type: "integer",
-            minimum: 1_000,
-            maximum: MAX_TTL_MS,
-            description: `Session lifetime (default ${DEFAULT_MCP_TTL_MS})`,
-          },
+          maxBytes: integer(1, undefined, "Egress byte budget for the session"),
+          ttlMs: integer(1_000, MAX_TTL_MS, `Session lifetime (default ${DEFAULT_MCP_TTL_MS})`),
           stealth: toggle(
             "Enable host-coherent persona ('auto') plus humanized input physics (true, false, or { persona, humanize })",
           ),
@@ -964,9 +878,8 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         const search = args.str("search");
         const maxNodes = args.num("maxNodes");
         if (search !== undefined) {
-          const contextLines = args.num("contextLines");
           const found = await session.searchSnapshot(search, {
-            ...(contextLines !== undefined ? { contextLines } : {}),
+            ...opt("contextLines", args.num("contextLines")),
             ...(maxNodes !== undefined ? { snapshotOptions: { maxNodes } } : {}),
           });
           await refreshDynamic(args.need("sessionId"), entry);
@@ -975,7 +888,7 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         }
         const snap = await session.snapshot({
           diff: args.bool("diffOnly") === true,
-          ...(maxNodes !== undefined ? { maxNodes } : {}),
+          ...opt("maxNodes", maxNodes),
         });
         entry.url = snap.url;
         await refreshDynamic(args.need("sessionId"), entry, snap.webMcpTools);
@@ -1016,13 +929,13 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         if (steps.length === 0 && gotoUrl === undefined) throw new ToolError("Provide steps and/or gotoUrl");
         const entry = await getEntry(args);
         const { session } = entry;
-        const navigation = gotoUrl
+        const nav = gotoUrl
           ? await session.goto(gotoUrl, { waitUntil: "load", timeoutMs: 30_000 })
           : undefined;
-        const navSummary = navigation && {
-          url: navigation.url,
-          outcome: navigation.receipt.outcome,
-          ...(navigation.status !== undefined ? { status: navigation.status } : {}),
+        const navSummary = nav && {
+          url: nav.url,
+          outcome: nav.receipt.outcome,
+          ...opt("status", nav.status),
         };
         const sessionId = args.need("sessionId");
         if (steps.length === 0) {
@@ -1032,7 +945,7 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
           return treeResult(
             {
               ...dynamicSummary(entry),
-              ok: navigation?.receipt.outcome === "ok",
+              ok: nav?.receipt.outcome === "ok",
               navigation: navSummary,
               snapshot: { snapshotId: snap.snapshotId, diffMode: snap.diffMode },
               expiresInMs: expiresInMs(entry),
@@ -1044,21 +957,20 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         const receipt = await session.run(steps, {
           returnSnapshot: "diff",
           throwOnRefusal: false,
-          ...(humanize !== undefined ? { humanize } : {}),
+          ...opt("humanize", humanize),
         });
         entry.url = receipt.url;
         await refreshDynamic(sessionId, entry, receipt.snapshot?.webMcpTools);
+        const snap = receipt.snapshot;
         return treeResult(
           {
             ...compactRun(receipt),
             ...dynamicSummary(entry),
-            ...(navSummary ? { navigation: navSummary } : {}),
-            ...(receipt.snapshot
-              ? { snapshot: { snapshotId: receipt.snapshot.snapshotId, diffMode: receipt.snapshot.diffMode } }
-              : {}),
+            ...opt("navigation", navSummary),
+            ...(snap ? { snapshot: { snapshotId: snap.snapshotId, diffMode: snap.diffMode } } : {}),
             expiresInMs: expiresInMs(entry),
           },
-          receipt.snapshot?.tree,
+          snap?.tree,
         );
       },
     },
@@ -1067,33 +979,36 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       description: "Capture a PNG screenshot of the current viewport.",
       inputSchema: sessionSchema(),
       annotations: readOnly("Screenshot"),
-      run: withSession(async (session) => {
-        const png = await session.screenshot();
-        return {
-          content: [{ type: "image", data: Buffer.from(png).toString("base64"), mimeType: "image/png" }],
-        };
-      }),
+      run: withSession(async (session) => ({
+        content: [
+          {
+            type: "image",
+            data: Buffer.from(await session.screenshot()).toString("base64"),
+            mimeType: "image/png",
+          },
+        ],
+      })),
     },
     {
       name: "browser_tabs",
       description:
         "Manage tabs: list (default), new (optional url), switch (targetId), or close (targetId). Returns the tab list afterwards.",
       inputSchema: sessionSchema({
-        action: { type: "string", enum: ["list", "new", "switch", "close"] },
+        action: enumStr(["list", "new", "switch", "close"]),
         url: str("For new: URL to open (must be allowed by the session)"),
         targetId: str("For switch/close: tab targetId from list"),
       }),
       annotations: { title: "Manage tabs", destructiveHint: false, openWorldHint: true },
       run: withSession(async (session, args, entry) => {
         const action = args.str("action") ?? "list";
-        const targetId = (): string => {
+        const needTarget = (): string => {
           const id = args.str("targetId");
           if (!id) throw new ToolError(`action "${action}" requires targetId`);
           return id;
         };
         if (action === "new") await session.newTab(args.str("url"));
-        else if (action === "switch") await session.switchTab(targetId());
-        else if (action === "close") await session.closeTab(targetId());
+        else if (action === "switch") await session.switchTab(needTarget());
+        else if (action === "close") await session.closeTab(needTarget());
         const tabs = await session.tabs();
         entry.url = tabs.find((t) => t.active)?.url ?? entry.url;
         return textResult({ action, tabs, expiresInMs: expiresInMs(entry) });
@@ -1112,8 +1027,8 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         limit: integer(1, 500),
       }),
       annotations: readOnly("List network requests"),
-      run: withSession(async (session, args) => {
-        return textResult(
+      run: withSession(async (session, args) =>
+        textResult(
           session.listNetworkRequests({
             ...opt("urlPattern", args.str("urlPattern")),
             ...opt("resourceType", args.str("resourceType")),
@@ -1122,19 +1037,15 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
             ...opt("onlyFailed", args.bool("onlyFailed")),
             ...opt("limit", args.num("limit")),
           }),
-        );
-      }),
+        ),
+      ),
     },
     {
       name: "browser_network_request",
       description:
         "Read one part of a captured request: summary, request_headers, response_headers, or response_body.",
       inputSchema: sessionSchema(
-        {
-          requestId: { type: "string" },
-          part: { type: "string", enum: [...networkParts] },
-          maxBodyChars: integer(0, 1_000_000),
-        },
+        { requestId: { type: "string" }, part: enumStr(networkParts), maxBodyChars: integer(0, 1_000_000) },
         "requestId",
         "part",
       ),
@@ -1162,6 +1073,105 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       run: withSession(async (session) => textResult(await session.detectHandoff())),
     },
     {
+      name: "browser_yield",
+      description:
+        "Pause automation for human-in-the-loop gate resolution (CAPTCHA, login, 2FA, payment) and return a viewer URL, or inspect status, resume, or cancel an active handoff.",
+      inputSchema: sessionSchema({
+        action: enumStr(["start", "status", "resume", "cancel"], 'Handoff action (default: "start")'),
+        reason: enumStr(HANDOFF_REASONS, 'Pause reason for start (default: "manual")'),
+        ttlMs: integer(1_000, MAX_TTL_MS, "Viewer URL lifetime in ms"),
+      }),
+      annotations: { title: "Human handoff", destructiveHint: false, openWorldHint: false },
+      run: withSession(async (session, args, entry) => {
+        const sessionId = args.need("sessionId");
+        const action = args.str("action") ?? "start";
+        const handoff = session.handoff();
+        if (action === "status") {
+          const active = entry.handoff;
+          if (!active)
+            return textResult({
+              sessionId,
+              state: handoff.state,
+              active: false,
+              expiresInMs: expiresInMs(entry),
+            });
+          const snap = describeActiveHandoff(sessionId, active, expiresInMs(entry));
+          if (snap.closed) entry.handoff = undefined;
+          return textResult({ ...snap.payload, state: handoff.state, active: snap.paused });
+        }
+        if (action === "resume" || action === "cancel") {
+          await closeActiveHandoff(entry);
+          if (handoff.state === "paused_for_human")
+            await (action === "resume" ? handoff.resume() : handoff.cancel());
+          const status = action === "resume" ? "resumed" : "cancelled";
+          return textResult({ sessionId, status, state: handoff.state, expiresInMs: expiresInMs(entry) });
+        }
+        if (entry.handoff) {
+          const snap = describeActiveHandoff(sessionId, entry.handoff, expiresInMs(entry));
+          if (snap.paused)
+            return textResult({ ...snap.payload, status: "paused", handoffState: handoff.state });
+          entry.handoff = undefined;
+        }
+        const reason = HANDOFF_REASONS.find((r) => r === args.str("reason")) ?? "manual";
+        const ttlOpt = opt("ttlMs", args.num("ttlMs"));
+        try {
+          const endpoint = await session.openHandoffEndpoint({ reason, includeViewerUrl: true, ...ttlOpt });
+          entry.handoff = { kind: "endpoint", endpoint, reason };
+        } catch (error) {
+          if (!(error instanceof UnsupportedRemoteOperationError)) throw error;
+          await handoff.pause(reason);
+          try {
+            const view = await session.openLiveView({ mode: "interactive", ...ttlOpt });
+            entry.handoff = { kind: "live_view", view, reason };
+          } catch (viewError) {
+            await handoff.cancel().catch(() => {});
+            throw viewError;
+          }
+        }
+        const snap = describeActiveHandoff(sessionId, entry.handoff, expiresInMs(entry));
+        return textResult({ ...snap.payload, status: "paused", handoffState: handoff.state });
+      }),
+    },
+    {
+      name: "browser_call",
+      description:
+        "Invoke a discovered site API or WebMCP form tool by short name or <sessionId>__<tool> from dynamicTools without requiring dynamic tool list reloads.",
+      inputSchema: sessionSchema(
+        {
+          tool: str("Discovered tool name (short name or <sessionId>__<tool> from dynamicTools)"),
+          args: { type: "object", description: "Arguments for the discovered tool" },
+        },
+        "tool",
+      ),
+      annotations: { title: "Call site tool", destructiveHint: true, openWorldHint: true },
+      run: withSession(async (_session, args, entry) => {
+        const sessionId = args.need("sessionId");
+        const requested = args.need("tool").trim();
+        const prefix = `${sessionId}${DYNAMIC_SEPARATOR}`;
+        const found = entry.dynamic.find(
+          (t) =>
+            t.name === requested ||
+            t.name === `${prefix}${requested}` ||
+            t.name === `${prefix}${slug(requested)}`,
+        );
+        if (!found) {
+          const stripped = requested.startsWith(prefix) ? requested.slice(prefix.length) : requested;
+          const hidden =
+            !allowDynamicMutations &&
+            entry.webTools.some(
+              (w) => isFormTool(w) && (w.name === stripped || slug(w.name) === slug(stripped)),
+            );
+          throw hidden
+            ? new ToolError(
+                `Mutating site tool "${requested}" is disabled; start the server with --allow-dynamic-mutations`,
+                "dynamic_mutations_disabled",
+              )
+            : new ToolError(`Unknown site tool "${requested}" for session "${sessionId}"`, "unknown_tool");
+        }
+        return found.run(validateArgs(found.inputSchema, args.get("args") ?? {}));
+      }),
+    },
+    {
       name: "browser_sessions",
       description: "List active browser sessions.",
       inputSchema: objectSchema({}),
@@ -1186,6 +1196,7 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         const entry = sessions.get(sessionId);
         if (!entry) return textResult({ sessionId, closed: false, reason: "unknown_session" });
         dropSession(sessionId, entry);
+        await closeActiveHandoff(entry);
         const { outcome } = await entry.session.close("completed");
         return textResult({ sessionId, closed: true, outcome });
       },
@@ -1217,46 +1228,34 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
   const handleOne = async (msg: unknown): Promise<JsonRpcResponse | null> => {
     if (!isRecord(msg) || msg.jsonrpc !== "2.0") return rpcError(null, -32600, "Invalid Request");
     const hasId = "id" in msg;
-    const rawId = msg.id;
-    const id: JsonRpcId = typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
-    if (typeof msg.method !== "string") {
-      // Responses from the client (we never send requests) are ignored.
+    const id: JsonRpcId = typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null;
+    if (typeof msg.method !== "string")
       return "result" in msg || "error" in msg ? null : rpcError(id, -32600, "Invalid Request");
-    }
     if (!hasId) return null; // notifications: initialized, cancelled, etc.
     const params = isRecord(msg.params) ? msg.params : {};
-    switch (msg.method) {
-      case "initialize": {
-        const requested = params.protocolVersion;
-        return rpcResult(id, {
-          protocolVersion:
-            typeof requested === "string" && SUPPORTED_PROTOCOL_VERSIONS.has(requested)
-              ? requested
-              : MCP_PROTOCOL_VERSION,
-          // Only claim list_changed when there is a channel to send it on (stdio, not --http).
-          capabilities: { tools: options.onNotification ? { listChanged: true } : {} },
-          serverInfo: { name: "belljar", version: "0.1.0" },
-          instructions: `Start with browser_open (${ceiling ? "allow defaults to the operator ceiling" : "allow-list required"}). Use browser_snapshot with search to find @eN refs, then browser_act. Snapshots arrive as a metadata JSON block followed by the raw tree. Sessions expire after ${DEFAULT_MCP_TTL_MS / 60_000} minutes by default; close them with browser_close.`,
-        });
-      }
-      case "ping":
-        return rpcResult(id, {});
-      case "tools/list": {
-        const now = Date.now();
-        const live = [...sessions.values()].filter((e) => e.session.lease.deadlineMs > now);
-        return rpcResult(id, {
-          tools: [...tools, ...live.flatMap((entry) => entry.dynamic)].map(
-            ({ run: _run, ...definition }) => definition,
-          ),
-        });
-      }
-      case "tools/call": {
-        const out = await callTool(params);
-        return "code" in out ? rpcError(id, out.code, out.message) : rpcResult(id, out);
-      }
-      default:
-        return rpcError(id, -32601, `Method not found: ${msg.method}`);
+    if (msg.method === "ping") return rpcResult(id, {});
+    if (msg.method === "initialize") {
+      const req = params.protocolVersion;
+      return rpcResult(id, {
+        protocolVersion:
+          typeof req === "string" && SUPPORTED_PROTOCOL_VERSIONS.has(req) ? req : MCP_PROTOCOL_VERSION,
+        capabilities: { tools: options.onNotification ? { listChanged: true } : {} },
+        serverInfo: { name: "belljar", version: "0.1.0" },
+        instructions: `Start with browser_open (${ceiling ? "allow defaults to the operator ceiling" : "allow-list required"}). Use browser_snapshot with search to find @eN refs, then browser_act. Snapshots arrive as a metadata JSON block followed by the raw tree. Sessions expire after ${DEFAULT_MCP_TTL_MS / 60_000} minutes by default; close them with browser_close.`,
+      });
     }
+    if (msg.method === "tools/list") {
+      const now = Date.now();
+      const live = [...sessions.values()].filter((e) => e.session.lease.deadlineMs > now);
+      return rpcResult(id, {
+        tools: [...tools, ...live.flatMap((entry) => entry.dynamic)].map(({ run: _run, ...def }) => def),
+      });
+    }
+    if (msg.method === "tools/call") {
+      const out = await callTool(params);
+      return "code" in out ? rpcError(id, out.code, out.message) : rpcResult(id, out);
+    }
+    return rpcError(id, -32601, `Method not found: ${msg.method}`);
   };
 
   return {
@@ -1278,7 +1277,9 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         await Promise.allSettled([...pendingOpens]);
         const entries = [...sessions.values()];
         sessions.clear();
-        await Promise.allSettled(entries.map((e) => e.session.close("pool_shutdown")));
+        await Promise.allSettled(
+          entries.map((e) => closeActiveHandoff(e).then(() => e.session.close("pool_shutdown"))),
+        );
         await browser?.close();
       })();
       return closing;
@@ -1286,34 +1287,50 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
   };
 }
 
-interface JsonRpcErrorShape {
-  code: number;
-  message: string;
+function describeActiveHandoff(sessionId: string, active: ActiveHandoff, expiresInMs: number) {
+  const ep = active.kind === "endpoint" ? active.endpoint : null;
+  const view = active.kind === "live_view" ? active.view : null;
+  const expired = view !== null && Date.now() >= view.expiresAtMs;
+  const closed = ep ? ep.isClosed : Boolean(view?.isClosed || expired);
+  const endpointStatus = ep ? ep.status : view?.isClosed ? "cancelled" : expired ? "expired" : "paused";
+  const url = ep ? ep.url : (view?.url ?? "");
+  return {
+    paused: !closed && endpointStatus === "paused",
+    closed,
+    payload: {
+      sessionId,
+      reason: active.reason,
+      ...(ep ? { handoffId: ep.handoffId, activeViewers: ep.activeViewers } : {}),
+      url,
+      viewerUrl: ep ? (ep.viewerUrl ?? url) : url,
+      expiresAtMs: ep ? ep.expiresAtMs : (view?.expiresAtMs ?? 0),
+      endpointStatus,
+      expiresInMs,
+    },
+  };
 }
+
+type JsonRpcErrorShape = { code: number; message: string };
 const rpcResult = (id: JsonRpcId, result: unknown): JsonRpcResponse => ({ jsonrpc: "2.0", id, result });
 const rpcError = (id: JsonRpcId, code: number, message: string): JsonRpcResponse => ({
   jsonrpc: "2.0",
   id,
   error: { code, message },
 });
-
-function parseJson(text: string): { ok: true; value: unknown } | { ok: false } {
+const parseJson = (text: string): { ok: true; value: unknown } | { ok: false } => {
   try {
     return { ok: true, value: JSON.parse(text) };
   } catch {
     return { ok: false };
   }
-}
-
+};
 const log = (line: string): void => {
   process.stderr.write(`[belljar mcp] ${line}\n`);
 };
 
 async function serveStdio(handler: McpHandler, stop: Promise<void>): Promise<void> {
   // stdout carries JSON-RPC only; route any stray console output to stderr.
-  console.log = console.error;
-  console.info = console.error;
-  console.debug = console.error;
+  console.log = console.info = console.debug = console.error;
   const rl = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
   const inflight = new Set<Promise<void>>();
   rl.on("line", (line) => {
@@ -1334,27 +1351,18 @@ async function serveStdio(handler: McpHandler, stop: Promise<void>): Promise<voi
   await Promise.allSettled([...inflight]);
 }
 
-interface HttpServeOptions {
-  host: string;
-  port: number;
-  token: string | null;
-  allowedHosts: readonly string[];
-}
-
+type HttpServeOptions = { host: string; port: number; token: string | null; allowedHosts: readonly string[] };
 function sameToken(header: string | undefined, token: string): boolean {
   const presented = header?.startsWith("Bearer ") ? header.slice(7).trim() : "";
-  const a = createHash("sha256").update(presented).digest();
-  const b = createHash("sha256").update(token).digest();
-  return timingSafeEqual(a, b) && presented.length > 0;
+  const hash = (v: string) => createHash("sha256").update(v).digest();
+  return timingSafeEqual(hash(presented), hash(token)) && presented.length > 0;
 }
 
-function headerHostname(value: string): string | null {
-  return (
-    URL.parse(`http://${value}`)
-      ?.hostname.replace(/^\[|\]$/g, "")
-      .toLowerCase() ?? null
-  );
-}
+const stripBrackets = (host: string): string => host.replace(/^\[|\]$/g, "").toLowerCase();
+const urlHostname = (raw: string): string | null => {
+  const host = URL.parse(raw)?.hostname;
+  return host ? stripBrackets(host) : null;
+};
 
 async function readBody(req: IncomingMessage): Promise<string | null> {
   const chunks: Buffer[] = [];
@@ -1379,9 +1387,7 @@ function sendJson(
 }
 
 async function serveHttp(handler: McpHandler, opts: HttpServeOptions, stop: Promise<void>): Promise<void> {
-  const allowed = new Set(
-    [opts.host, ...opts.allowedHosts].map((h) => h.toLowerCase().replace(/^\[|\]$/g, "")),
-  );
+  const allowed = new Set([opts.host, ...opts.allowedHosts].map(stripBrackets));
   const hostAllowed = (h: string | null): boolean => h !== null && (isLoopbackHostname(h) || allowed.has(h));
   const httpError = (
     res: ServerResponse,
@@ -1393,9 +1399,9 @@ async function serveHttp(handler: McpHandler, opts: HttpServeOptions, stop: Prom
   const onRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (URL.parse(req.url ?? "/", "http://localhost")?.pathname !== "/mcp")
       return httpError(res, 404, "Not found");
-    if (!hostAllowed(headerHostname(req.headers.host ?? ""))) return httpError(res, 403, "Host not allowed");
-    const origin = req.headers.origin;
-    if (origin !== undefined && !hostAllowed(URL.parse(origin)?.hostname.replace(/^\[|\]$/g, "") ?? null))
+    if (!hostAllowed(urlHostname(`http://${req.headers.host ?? ""}`)))
+      return httpError(res, 403, "Host not allowed");
+    if (req.headers.origin !== undefined && !hostAllowed(urlHostname(req.headers.origin)))
       return httpError(res, 403, "Origin not allowed");
     if (opts.token !== null && !sameToken(req.headers.authorization, opts.token))
       return httpError(res, 401, "Unauthorized", { "www-authenticate": "Bearer" });
@@ -1407,11 +1413,8 @@ async function serveHttp(handler: McpHandler, opts: HttpServeOptions, stop: Prom
     const parsed = parseJson(body);
     if (!parsed.ok) return sendJson(res, 400, rpcError(null, -32700, "Parse error"));
     const reply = await handler.handle(parsed.value);
-    if (reply === null) {
-      res.writeHead(202).end();
-      return;
-    }
-    sendJson(res, 200, reply, { "mcp-tools-revision": String(handler.toolsRevision) });
+    if (reply === null) res.writeHead(202).end();
+    else sendJson(res, 200, reply, { "mcp-tools-revision": String(handler.toolsRevision) });
   };
 
   const server = createServer((req, res) => {
@@ -1429,19 +1432,11 @@ async function serveHttp(handler: McpHandler, opts: HttpServeOptions, stop: Prom
   log(`listening on http://${shownHost}:${port}/mcp${opts.token ? " (bearer auth required)" : ""}`);
   await stop;
   server.closeAllConnections();
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await new Promise<void>((done) => server.close(() => done()));
 }
 
-function readSecret(name: string, file: string | undefined, rawEnv: string | undefined): string | null {
-  if (file !== undefined) {
-    const value = readFileSync(file, "utf8").trim();
-    if (value === "") throw new Error(`${name} file ${file} is empty`);
-    return value;
-  }
-  const raw = rawEnv?.trim();
-  return raw ? raw : null;
-}
-
+const readSecret = (name: string, file: string | undefined, rawEnv: string | undefined): string | null =>
+  file !== undefined ? readSecretFile(file, { label: name }).trim() : rawEnv?.trim() || null;
 const option = (valueName: string, help: string) => ({ type: "string" as const, valueName, help });
 const flag = (help: string) => ({ type: "boolean" as const, help });
 
@@ -1483,10 +1478,11 @@ export const MCP_COMMAND: CliCommandSpec = {
 };
 
 /** `mcpServers` snippet that relaunches this exact server (absolute bun + cli.ts) with the given flags. */
-export function mcpClientConfig(forwardArgs: readonly string[]): Record<string, unknown> {
-  const args = [resolve(import.meta.dir, "cli.ts"), "mcp", ...forwardArgs];
-  return { mcpServers: { belljar: { command: process.execPath, args } } };
-}
+export const mcpClientConfig = (forwardArgs: readonly string[]): Record<string, unknown> => ({
+  mcpServers: {
+    belljar: { command: process.execPath, args: [resolve(import.meta.dir, "cli.ts"), "mcp", ...forwardArgs] },
+  },
+});
 
 const ARGV_SECRET_FLAGS = new Map([
   ["--auth-token", "--auth-token-file or BELLJAR_MCP_AUTH_TOKEN_FILE"],
@@ -1502,9 +1498,9 @@ export async function runMcpCommand(
     return 1;
   };
   for (const arg of argv) {
-    const flag = arg.split("=", 1)[0] ?? "";
-    const alternative = ARGV_SECRET_FLAGS.get(flag);
-    if (alternative) return reject(`${flag} is refused so secrets never appear in argv; use ${alternative}`);
+    const flagName = arg.split("=", 1)[0] ?? "";
+    const alt = ARGV_SECRET_FLAGS.get(flagName);
+    if (alt) return reject(`${flagName} is refused so secrets never appear in argv; use ${alt}`);
   }
   const usageText = formatCommandUsage(MCP_COMMAND);
   const parsed = parseCommandArgs(argv, MCP_COMMAND.options, false, usageText);
@@ -1515,39 +1511,35 @@ export async function runMcpCommand(
   if (parsed.kind === "error") return reject(parsed.message);
   const v = parsed.values;
   const useHttp = v.http === true;
-  const ceiling = getStringList(v.allow).map((e) => e.trim());
-  for (const entry of ceiling) {
-    const target = entry === "*" ? null : parseTargetUrl(entry);
-    if (entry !== "*" && (!target || (target.protocol !== "http:" && target.protocol !== "https:")))
-      return reject(`Invalid --allow: "${entry}" (expected an http(s) origin or "*")`);
-    if (target && isLoopbackHostname(target.hostname) && v["allow-loopback-egress"] !== true)
-      return reject(`--allow ${target.origin} is loopback; add --allow-loopback-egress`);
-  }
+  const ceilingCheck = parseAllowList(getStringList(v.allow), {
+    allowLoopback: v["allow-loopback-egress"] === true,
+    flagName: "--allow",
+    loopbackHint: "add --allow-loopback-egress",
+  });
+  if (!ceilingCheck.ok) return reject(ceilingCheck.message);
+  const ceiling = ceilingCheck.value.entries;
   if (v["print-config"] === true) {
     if (useHttp) return reject("--print-config describes the stdio server; drop --http");
     console.log(JSON.stringify(mcpClientConfig(argv.filter((a) => a !== "--print-config")), null, 2));
     return 0;
   }
   const host = getTrimmedString(v.host) ?? "127.0.0.1";
-  const numberFlag = (name: string, min = 1) => {
-    const raw = v[name];
-    return parsePositiveIntOption(`--${name}`, typeof raw === "string" ? raw : undefined, min);
-  };
+  const numberFlag = (name: string, min = 1) =>
+    parsePositiveIntOption(`--${name}`, typeof v[name] === "string" ? v[name] : undefined, min);
   const portCheck = numberFlag("port", 0);
   if (!portCheck.ok) return reject(portCheck.error);
   const sessionsCheck = numberFlag("max-sessions");
   if (!sessionsCheck.ok) return reject(sessionsCheck.error);
   const port = portCheck.value ?? DEFAULT_HTTP_PORT;
   if (port > 65_535) return reject(`Invalid --port: ${port}`);
-  const httpFlags = ["host", "port", "auth-token-file", "allowed-hosts"];
-  if (!useHttp && httpFlags.some((name) => v[name] !== undefined))
+  if (!useHttp && ["host", "port", "auth-token-file", "allowed-hosts"].some((name) => v[name] !== undefined))
     return reject("--host, --port, --auth-token-file, and --allowed-hosts require --http");
   const setting = (name: string, fallback: string | undefined) =>
     getTrimmedString(v[name]) ?? getTrimmedString(fallback);
   const allowedHosts = (setting("allowed-hosts", env.BELLJAR_MCP_ALLOWED_HOSTS) ?? "")
     .split(",")
     .map((h) => h.trim())
-    .filter((h) => h !== "");
+    .filter(Boolean);
 
   let token: string | null;
   let endpoint: string | undefined;
@@ -1572,7 +1564,6 @@ export async function runMcpCommand(
   }
   if (useHttp && !isLoopbackHostname(host) && token === null)
     return reject(`Refusing to bind non-loopback host ${host} without an auth token (set --auth-token-file)`);
-
   const stealthCheck = parseSessionStealthFlags(v);
   if (!stealthCheck.ok) return reject(stealthCheck.error);
   const hasDefaultStealth = Object.values(stealthCheck.value).some((value) => value !== undefined);

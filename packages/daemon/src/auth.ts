@@ -4,40 +4,65 @@ import {
   type CdpCompatibilityMode,
   type ControlCapability,
   type CreateLeaseEgress,
+  constantTimeEqualUtf8,
   type EgressPolicy,
+  extractBearerToken,
+  findConstantTimeMatch,
   type GrantScope,
   type GrantWire,
   hashScopedToken,
+  isLoopbackHost,
   ROUTER_PRINCIPAL_HEADER,
-  safeTokenHashEqual,
   verifyRouterPrincipalAssertion,
   WIRE_LIMITS,
 } from "@belljar/contracts";
-import { isLoopbackIp, parseTargetUrl } from "@belljar/engine";
+import { parseTargetUrl } from "@belljar/engine";
 
-export interface DaemonApiKeyConfig {
-  keyId?: string;
-  key: string;
-  principalId: string;
+export { extractBearerToken };
+
+interface ActorPolicyConfig {
   capabilityCeiling?: ControlCapability;
   allowPublicInternet?: boolean;
   allowedOrigins?: readonly string[];
   allowLoopbackOrigins?: readonly string[];
   allowAnyLoopback?: boolean;
   maxTtlMs?: number;
-  keyVersion?: number;
 }
 
-export interface AuthenticatedApiKey {
-  readonly keyId: string;
-  readonly keyHash: string;
-  readonly principalId: string;
+interface NormalizedActorPolicy {
   readonly capabilityCeiling: ControlCapability;
   readonly allowPublicInternet: boolean;
   readonly allowedOrigins?: ReadonlySet<string>;
   readonly allowLoopbackOrigins?: ReadonlySet<string>;
   readonly allowAnyLoopback: boolean;
   readonly maxTtlMs: number;
+}
+
+function normalizeActorPolicy(cfg: ActorPolicyConfig): NormalizedActorPolicy {
+  return {
+    capabilityCeiling: cfg.capabilityCeiling ?? "full",
+    allowPublicInternet: cfg.allowPublicInternet ?? true,
+    ...(cfg.allowedOrigins ? { allowedOrigins: new Set(cfg.allowedOrigins) } : {}),
+    ...(cfg.allowLoopbackOrigins ? { allowLoopbackOrigins: new Set(cfg.allowLoopbackOrigins) } : {}),
+    allowAnyLoopback: cfg.allowAnyLoopback ?? false,
+    maxTtlMs: Math.min(
+      WIRE_LIMITS.MAX_TTL_MS,
+      Math.max(WIRE_LIMITS.MIN_TTL_MS, cfg.maxTtlMs ?? WIRE_LIMITS.MAX_TTL_MS),
+    ),
+  };
+}
+
+export interface DaemonApiKeyConfig extends ActorPolicyConfig {
+  keyId?: string;
+  key: string;
+  principalId: string;
+  keyVersion?: number;
+}
+
+export interface AuthenticatedApiKey extends NormalizedActorPolicy {
+  readonly keyId: string;
+  readonly keyHash: string;
+  readonly principalId: string;
   keyVersion: number;
   revoked: boolean;
 }
@@ -71,28 +96,25 @@ export function minCapability(a: ControlCapability, b: ControlCapability): Contr
   return CAPABILITY_RANK[a] <= CAPABILITY_RANK[b] ? a : b;
 }
 
-export interface RouterServiceTokenConfig {
+export interface RouterServiceTokenConfig extends ActorPolicyConfig {
   tokenId?: string;
   token: string;
-  capabilityCeiling?: ControlCapability;
-  allowPublicInternet?: boolean;
-  allowedOrigins?: readonly string[];
-  allowLoopbackOrigins?: readonly string[];
-  allowAnyLoopback?: boolean;
-  maxTtlMs?: number;
 }
 
-interface StoredRouterServiceToken {
+interface StoredRouterServiceToken extends NormalizedActorPolicy {
   readonly tokenId: string;
   readonly rawToken: string;
   readonly tokenHash: string;
-  readonly capabilityCeiling: ControlCapability;
-  readonly allowPublicInternet: boolean;
-  readonly allowedOrigins?: ReadonlySet<string>;
-  readonly allowLoopbackOrigins?: ReadonlySet<string>;
-  readonly allowAnyLoopback: boolean;
-  readonly maxTtlMs: number;
 }
+
+export type GrantEvictionReason = "revoked" | "expired";
+
+export type GrantEvictionListener = (
+  grantId: string,
+  leaseId: string,
+  reason: GrantEvictionReason,
+  compacted: boolean,
+) => void;
 
 export class DaemonAuthStore {
   private readonly bootSecret: Buffer;
@@ -103,6 +125,7 @@ export class DaemonAuthStore {
   private readonly adminTokenHashes: string[] = [];
   private readonly grantsById = new Map<string, StoredGrantRecord>();
   private readonly grantsByLease = new Map<string, Set<string>>();
+  private readonly grantEvictionListeners = new Set<GrantEvictionListener>();
 
   constructor(options: {
     apiKeys: readonly DaemonApiKeyConfig[];
@@ -110,23 +133,19 @@ export class DaemonAuthStore {
     capacityReaderKeys?: readonly string[];
     adminTokens?: readonly string[];
     bootSecret?: Buffer;
+    onGrantEvicted?: GrantEvictionListener;
   }) {
     this.bootSecret = options.bootSecret ?? randomBytes(32);
+    if (options.onGrantEvicted) {
+      this.grantEvictionListeners.add(options.onGrantEvicted);
+    }
     for (const [i, cfg] of options.apiKeys.entries()) {
       const keyId = cfg.keyId?.trim() || `key-${i + 1}`;
       const record: AuthenticatedApiKey = {
         keyId,
         keyHash: hashScopedToken(cfg.key),
         principalId: cfg.principalId,
-        capabilityCeiling: cfg.capabilityCeiling ?? "full",
-        allowPublicInternet: cfg.allowPublicInternet ?? true,
-        ...(cfg.allowedOrigins ? { allowedOrigins: new Set(cfg.allowedOrigins) } : {}),
-        ...(cfg.allowLoopbackOrigins ? { allowLoopbackOrigins: new Set(cfg.allowLoopbackOrigins) } : {}),
-        allowAnyLoopback: cfg.allowAnyLoopback ?? false,
-        maxTtlMs: Math.min(
-          WIRE_LIMITS.MAX_TTL_MS,
-          Math.max(WIRE_LIMITS.MIN_TTL_MS, cfg.maxTtlMs ?? WIRE_LIMITS.MAX_TTL_MS),
-        ),
+        ...normalizeActorPolicy(cfg),
         keyVersion: cfg.keyVersion ?? 1,
         revoked: false,
       };
@@ -141,38 +160,42 @@ export class DaemonAuthStore {
         tokenId: cfg.tokenId?.trim() || `router-svc-${i + 1}`,
         rawToken: trimmed,
         tokenHash: hashScopedToken(trimmed),
-        capabilityCeiling: cfg.capabilityCeiling ?? "full",
-        allowPublicInternet: cfg.allowPublicInternet ?? true,
-        ...(cfg.allowedOrigins ? { allowedOrigins: new Set(cfg.allowedOrigins) } : {}),
-        ...(cfg.allowLoopbackOrigins ? { allowLoopbackOrigins: new Set(cfg.allowLoopbackOrigins) } : {}),
-        allowAnyLoopback: cfg.allowAnyLoopback ?? false,
-        maxTtlMs: Math.min(
-          WIRE_LIMITS.MAX_TTL_MS,
-          Math.max(WIRE_LIMITS.MIN_TTL_MS, cfg.maxTtlMs ?? WIRE_LIMITS.MAX_TTL_MS),
-        ),
+        ...normalizeActorPolicy(cfg),
       });
     }
     for (const key of options.capacityReaderKeys ?? []) {
-      if (key.trim().length > 0) {
-        this.capacityReaderHashes.push(hashScopedToken(key));
-      }
+      if (key.trim().length > 0) this.capacityReaderHashes.push(hashScopedToken(key));
     }
     for (const key of options.adminTokens ?? []) {
-      if (key.trim().length > 0) {
-        this.adminTokenHashes.push(hashScopedToken(key));
-      }
+      if (key.trim().length > 0) this.adminTokenHashes.push(hashScopedToken(key));
+    }
+  }
+
+  onGrantEvicted(listener: GrantEvictionListener): () => void {
+    this.grantEvictionListeners.add(listener);
+    return () => {
+      this.grantEvictionListeners.delete(listener);
+    };
+  }
+
+  get grantCount(): number {
+    return this.grantsById.size;
+  }
+
+  private notifyGrantEvicted(
+    grantId: string,
+    leaseId: string,
+    reason: GrantEvictionReason,
+    compacted: boolean,
+  ): void {
+    for (const listener of this.grantEvictionListeners) {
+      listener(grantId, leaseId, reason, compacted);
     }
   }
 
   authenticateApiKey(rawToken: string | undefined): AuthenticatedApiKey | null {
     if (!rawToken) return null;
-    const candidateHash = hashScopedToken(rawToken);
-    let matched: AuthenticatedApiKey | null = null;
-    for (const record of this.apiKeys) {
-      if (safeTokenHashEqual(record.keyHash, candidateHash)) {
-        matched = record;
-      }
-    }
+    const matched = findConstantTimeMatch(hashScopedToken(rawToken), this.apiKeys, (r) => r.keyHash);
     if (!matched || matched.revoked) return null;
     return matched;
   }
@@ -183,13 +206,11 @@ export class DaemonAuthStore {
     nowMs = Date.now(),
   ): AuthenticatedApiKey | null {
     if (!rawServiceToken || !principalHeader || this.routerServiceTokens.length === 0) return null;
-    const candidateHash = hashScopedToken(rawServiceToken);
-    let matched: StoredRouterServiceToken | null = null;
-    for (const entry of this.routerServiceTokens) {
-      if (safeTokenHashEqual(entry.tokenHash, candidateHash)) {
-        matched = entry;
-      }
-    }
+    const matched = findConstantTimeMatch(
+      hashScopedToken(rawServiceToken),
+      this.routerServiceTokens,
+      (entry) => entry.tokenHash,
+    );
     if (!matched) return null;
     const verified = verifyRouterPrincipalAssertion(matched.rawToken, principalHeader, nowMs);
     if (!verified) return null;
@@ -223,14 +244,9 @@ export class DaemonAuthStore {
 
   authenticateCapacityReader(rawToken: string | undefined): boolean {
     if (!rawToken || this.capacityReaderHashes.length === 0) return false;
-    const candidateHash = hashScopedToken(rawToken);
-    let ok = false;
-    for (const hash of this.capacityReaderHashes) {
-      if (safeTokenHashEqual(hash, candidateHash)) {
-        ok = true;
-      }
-    }
-    return ok;
+    return (
+      findConstantTimeMatch(hashScopedToken(rawToken), this.capacityReaderHashes, (h) => h) !== undefined
+    );
   }
 
   hasAdminTokens(): boolean {
@@ -239,14 +255,7 @@ export class DaemonAuthStore {
 
   authenticateAdmin(rawToken: string | undefined): boolean {
     if (!rawToken || this.adminTokenHashes.length === 0) return false;
-    const candidateHash = hashScopedToken(rawToken);
-    let ok = false;
-    for (const hash of this.adminTokenHashes) {
-      if (safeTokenHashEqual(hash, candidateHash)) {
-        ok = true;
-      }
-    }
-    return ok;
+    return findConstantTimeMatch(hashScopedToken(rawToken), this.adminTokenHashes, (h) => h) !== undefined;
   }
 
   revokeApiKey(keyId: string): boolean {
@@ -278,6 +287,17 @@ export class DaemonAuthStore {
     return `belljar_g1_${meta.grantId}_${mac}`;
   }
 
+  private toGrantWire(rec: StoredGrantRecord, token = this.deriveGrantToken(rec)): GrantWire {
+    return {
+      grantId: rec.grantId,
+      token,
+      generation: rec.generation,
+      scope: rec.scope,
+      capability: rec.capability,
+      expiresAtMs: rec.expiresAtMs,
+    };
+  }
+
   issueGrant(params: {
     grantId?: string;
     leaseId: string;
@@ -293,15 +313,7 @@ export class DaemonAuthStore {
     const grantId = params.grantId ?? `gr_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
     const existing = this.grantsById.get(grantId);
     if (existing) {
-      const token = this.deriveGrantToken(existing);
-      return {
-        grantId: existing.grantId,
-        token,
-        generation: existing.generation,
-        scope: existing.scope,
-        capability: existing.capability,
-        expiresAtMs: existing.expiresAtMs,
-      };
+      return this.toGrantWire(existing);
     }
 
     const token = this.deriveGrantToken({ ...params, grantId });
@@ -326,15 +338,7 @@ export class DaemonAuthStore {
       this.grantsByLease.set(params.leaseId, set);
     }
     set.add(grantId);
-
-    return {
-      grantId,
-      token,
-      generation: record.generation,
-      scope: record.scope,
-      capability: record.capability,
-      expiresAtMs: record.expiresAtMs,
-    };
+    return this.toGrantWire(record, token);
   }
 
   /**
@@ -343,19 +347,16 @@ export class DaemonAuthStore {
    */
   replayGrant(grantId: string, nowMs = Date.now()): GrantWire | null {
     const rec = this.grantsById.get(grantId);
-    if (!rec || rec.revoked || nowMs > rec.expiresAtMs) return null;
+    if (!rec || rec.revoked) return null;
+    if (nowMs > rec.expiresAtMs) {
+      this.notifyGrantEvicted(rec.grantId, rec.leaseId, "expired", false);
+      return null;
+    }
     const creator = this.apiKeysById.get(rec.creatorKeyId);
     if (creator && (creator.revoked || creator.keyVersion !== rec.creatorKeyVersion)) {
       return null;
     }
-    return {
-      grantId: rec.grantId,
-      token: this.deriveGrantToken(rec),
-      generation: rec.generation,
-      scope: rec.scope,
-      capability: rec.capability,
-      expiresAtMs: rec.expiresAtMs,
-    };
+    return this.toGrantWire(rec);
   }
 
   verifyGrant(
@@ -385,7 +386,7 @@ export class DaemonAuthStore {
       return { ok: false, status: 401, reason: "unknown_grant" };
     }
     const candidateHash = hashScopedToken(rawToken);
-    if (!safeTokenHashEqual(rec.tokenHash, candidateHash)) {
+    if (!constantTimeEqualUtf8(rec.tokenHash, candidateHash)) {
       return { ok: false, status: 401, reason: "invalid_grant_token" };
     }
     if (rec.revoked) {
@@ -397,6 +398,7 @@ export class DaemonAuthStore {
     }
     const nowMs = expected.nowMs ?? Date.now();
     if (nowMs > rec.expiresAtMs) {
+      this.notifyGrantEvicted(rec.grantId, rec.leaseId, "expired", false);
       return { ok: false, status: 410, reason: "grant_expired" };
     }
     if (expected.leaseId !== undefined && rec.leaseId !== expected.leaseId) {
@@ -419,6 +421,7 @@ export class DaemonAuthStore {
     const rec = this.grantsById.get(grantId);
     if (!rec || rec.leaseId !== leaseId) return false;
     rec.revoked = true;
+    this.notifyGrantEvicted(grantId, leaseId, "revoked", false);
     return true;
   }
 
@@ -431,6 +434,7 @@ export class DaemonAuthStore {
       if (rec && !rec.revoked) {
         rec.revoked = true;
         count += 1;
+        this.notifyGrantEvicted(id, leaseId, "revoked", false);
       }
     }
     return count;
@@ -446,6 +450,7 @@ export class DaemonAuthStore {
           set.delete(id);
           if (set.size === 0) this.grantsByLease.delete(rec.leaseId);
         }
+        this.notifyGrantEvicted(id, rec.leaseId, rec.revoked ? "revoked" : "expired", true);
         removed += 1;
       }
     }
@@ -474,7 +479,7 @@ export function buildPolicyEnforcedEgress(
     for (const entry of requested.allowedOrigins) {
       const parsed = parseTargetUrl(entry);
       if (!parsed) return { ok: false, reason: "invalid_allowed_origin" };
-      if (parsed.hostname === "localhost" || isLoopbackIp(parsed.hostname)) {
+      if (isLoopbackHost(parsed.hostname)) {
         return { ok: false, reason: "loopback_must_use_allowLoopbackOrigins" };
       }
       if (actor.allowedOrigins && !actor.allowedOrigins.has(parsed.origin)) {
@@ -489,7 +494,7 @@ export function buildPolicyEnforcedEgress(
     const loopbackAllowed: string[] = [];
     for (const entry of requested.allowLoopbackOrigins) {
       const parsed = parseTargetUrl(entry);
-      if (!parsed || (parsed.hostname !== "localhost" && !isLoopbackIp(parsed.hostname))) {
+      if (!parsed || !isLoopbackHost(parsed.hostname)) {
         return { ok: false, reason: "invalid_loopback_origin" };
       }
       if (!actor.allowAnyLoopback && !actor.allowLoopbackOrigins?.has(parsed.origin)) {
@@ -514,12 +519,4 @@ export function buildPolicyEnforcedEgress(
   }
 
   return { ok: true, policy };
-}
-
-export function extractBearerToken(req: Request): string | undefined {
-  const auth = req.headers.get("authorization");
-  if (!auth) return undefined;
-  const match = auth.match(/^Bearer\s+(.+)$/i);
-  const token = match?.[1]?.trim();
-  return token && token.length > 0 ? token : undefined;
 }
