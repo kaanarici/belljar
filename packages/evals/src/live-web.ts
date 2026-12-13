@@ -17,19 +17,28 @@ import {
   type UpstreamProxyExitHealth,
   UpstreamProxyPool,
 } from "@belljar/engine";
-import { percentile } from "@belljar/engine/internal";
+import {
+  formatSavings,
+  type LiveHandoffSummary,
+  type LiveSiteCategory,
+  type LiveVisitClassification,
+  type LiveWebAssetStripSavings,
+  type LiveWebAttemptRecord,
+  type LiveWebVisitResult,
+  summarizeLiveWebSavings,
+} from "./live-savings.ts";
+
+export {
+  type LiveHandoffSummary,
+  type LiveSiteCategory,
+  type LiveVisitClassification,
+  type LiveWebAssetStripSavings,
+  type LiveWebAttemptRecord,
+  type LiveWebVisitResult,
+  summarizeLiveWebSavings,
+};
+
 import { type BrowserSession, createBrowser } from "@belljar/sdk";
-
-export type LiveSiteCategory = "docs" | "pricing" | "directory" | "news" | "ecommerce";
-
-export type LiveVisitClassification =
-  | "usable_content"
-  | "challenge_gated"
-  | "http_429_rate_limit"
-  | "http_403_block"
-  | "http_error"
-  | "empty_hydration"
-  | "error";
 
 export interface LiveWebSiteSpec {
   readonly id: string;
@@ -286,61 +295,6 @@ export interface TlsRealityProbe {
   error?: string;
 }
 
-export interface LiveHandoffSummary {
-  needed: boolean;
-  kind?: string;
-  reason?: string;
-  signal?: string;
-}
-
-export interface LiveWebAttemptRecord {
-  attempt: number;
-  exitIndex?: number;
-  exitLabel?: string;
-  classification: LiveVisitClassification;
-  httpStatus?: number;
-  elapsedMs: number;
-  billedBytes: number;
-  ingressBytes: number;
-  egressBytes: number;
-  strippedRequests: number;
-  error?: string;
-}
-
-export interface LiveWebVisitResult {
-  siteId: string;
-  category: LiveSiteCategory;
-  url: string;
-  finalUrl?: string;
-  title?: string;
-  assetStrip: boolean;
-  classification: LiveVisitClassification;
-  httpStatus?: number;
-  visibleTextLength?: number;
-  timeToUsableMs: number;
-  billedBytes: number;
-  totalBilledBytes?: number;
-  totalElapsedMs?: number;
-  ingressBytes: number;
-  egressBytes: number;
-  strippedRequests: number;
-  snapshotTokens: number;
-  snapshotNodes: number;
-  exitIndex?: number;
-  exitLabel?: string;
-  exitsTried?: string[];
-  allAttempts?: LiveWebAttemptRecord[];
-  failoverRecovered?: boolean;
-  proxyFailovers?: number;
-  failoverTargetLabel?: string;
-  failoverReasons?: string[];
-  handoff?: LiveHandoffSummary;
-  tlsProbeMatchedExit?: boolean;
-  ja4?: string;
-  httpProtocol?: string;
-  error?: string;
-}
-
 export interface LiveFlowStepResult {
   step: string;
   ok: boolean;
@@ -399,23 +353,6 @@ export interface LiveFlowsSummary {
   flows: LiveFlowResult[];
 }
 
-export interface LiveWebAssetStripSavings {
-  pairedSites: number;
-  unpairedSites?: number;
-  usableUnstripped: number;
-  usableStripped: number;
-  observedUsableRate: {
-    unstripped: number;
-    stripped: number;
-  };
-  medianBilledBytesUnstripped: number;
-  medianBilledBytesStripped: number;
-  meanBilledBytesUnstripped: number;
-  meanBilledBytesStripped: number;
-  savedBytesPerTaskMean: number;
-  byteSavingsPct: number;
-}
-
 export interface LiveWebDiagnosticReport {
   generatedAt: string;
   fixtureScope: "public-live-web";
@@ -460,81 +397,6 @@ function summarizeHandoff(handoff?: HandoffDetection): LiveHandoffSummary | unde
     ...(handoff.kind ? { kind: handoff.kind } : {}),
     ...(handoff.reason ? { reason: handoff.reason } : {}),
     ...(handoff.signal ? { signal: handoff.signal } : {}),
-  };
-}
-
-export function summarizeLiveWebSavings(attempts: readonly LiveWebVisitResult[]): LiveWebAssetStripSavings {
-  const unstrippedBySite = new Map<string, LiveWebVisitResult>();
-  const strippedBySite = new Map<string, LiveWebVisitResult>();
-  for (const row of attempts) {
-    if (row.assetStrip) strippedBySite.set(row.siteId, row);
-    else unstrippedBySite.set(row.siteId, row);
-  }
-
-  const allSiteIds = new Set<string>([...unstrippedBySite.keys(), ...strippedBySite.keys()]);
-  const unstrippedBytes: number[] = [];
-  const strippedBytes: number[] = [];
-  let usableUnstripped = 0;
-  let usableStripped = 0;
-  let pairedSites = 0;
-  let unpairedSites = 0;
-
-  for (const u of unstrippedBySite.values()) {
-    if (u.classification === "usable_content") usableUnstripped += 1;
-  }
-  for (const s of strippedBySite.values()) {
-    if (s.classification === "usable_content") usableStripped += 1;
-  }
-
-  for (const siteId of allSiteIds) {
-    const u = unstrippedBySite.get(siteId);
-    const s = strippedBySite.get(siteId);
-    if (!u || !s) {
-      unpairedSites += 1;
-      continue;
-    }
-    const uBytes = u.totalBilledBytes ?? u.billedBytes;
-    const sBytes = s.totalBilledBytes ?? s.billedBytes;
-    const sameRoute = (u.exitLabel ?? "direct") === (s.exitLabel ?? "direct");
-    if (sameRoute && uBytes > 0 && sBytes > 0) {
-      pairedSites += 1;
-      unstrippedBytes.push(uBytes);
-      strippedBytes.push(sBytes);
-    } else {
-      unpairedSites += 1;
-    }
-  }
-
-  const mean = (arr: readonly number[]) =>
-    arr.length === 0 ? 0 : Math.round(arr.reduce((a, b) => a + b, 0) / arr.length);
-
-  const meanUnstripped = mean(unstrippedBytes);
-  const meanStripped = mean(strippedBytes);
-  const savedBytesMean = meanUnstripped - meanStripped;
-  const byteSavingsPct =
-    meanUnstripped > 0 ? Number(((savedBytesMean / meanUnstripped) * 100).toFixed(2)) : 0;
-
-  const totalUnstripped = unstrippedBySite.size;
-  const totalStripped = strippedBySite.size;
-  const usableRateUnstripped =
-    totalUnstripped > 0 ? Number((usableUnstripped / totalUnstripped).toFixed(4)) : 0;
-  const usableRateStripped = totalStripped > 0 ? Number((usableStripped / totalStripped).toFixed(4)) : 0;
-
-  return {
-    pairedSites,
-    unpairedSites,
-    usableUnstripped,
-    usableStripped,
-    observedUsableRate: {
-      unstripped: usableRateUnstripped,
-      stripped: usableRateStripped,
-    },
-    medianBilledBytesUnstripped: percentile(unstrippedBytes, 50),
-    medianBilledBytesStripped: percentile(strippedBytes, 50),
-    meanBilledBytesUnstripped: meanUnstripped,
-    meanBilledBytesStripped: meanStripped,
-    savedBytesPerTaskMean: savedBytesMean,
-    byteSavingsPct,
   };
 }
 
@@ -1838,10 +1700,7 @@ export function formatLiveWebMarkdown(report: LiveWebDiagnosticReport): string {
     `Cohort: ${report.cohort} (${report.egressLabel}) | Engine: Chrome ${report.engineVersion} | OS: ${report.hostPlatform} ${report.hostOsRelease} (${report.hostArch}) | Leaked PIDs: ${report.leakedPids.length}`,
     `TLS/Transport Probe: ok=${report.tlsReality.ok} | ja4=${report.tlsReality.ja4 ?? "n/a"} | http=${report.tlsReality.httpProtocol ?? "n/a"} | tls=${report.tlsReality.tlsVersion ?? report.tlsReality.cloudflareTrace?.tls ?? "n/a"} | colo=${report.tlsReality.cloudflareTrace?.colo ?? "n/a"}`,
     "",
-    `## Asset Stripping Savings (${sav.pairedSites} paired sites)`,
-    `- Observed usable rate: ${(sav.observedUsableRate.unstripped * 100).toFixed(1)}% (unstripped) | ${(sav.observedUsableRate.stripped * 100).toFixed(1)}% (stripped)`,
-    `- Mean billed bytes/task: **${sav.meanBilledBytesUnstripped}** (unstripped) -> **${sav.meanBilledBytesStripped}** (stripped) | **${sav.byteSavingsPct}% saved** (${sav.savedBytesPerTaskMean} B/task)`,
-    `- Median billed bytes/task: **${sav.medianBilledBytesUnstripped}** (unstripped) -> **${sav.medianBilledBytesStripped}** (stripped)`,
+    ...formatSavings(sav),
     "",
   ];
 

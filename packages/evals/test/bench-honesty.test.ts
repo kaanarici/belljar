@@ -14,6 +14,7 @@ import {
   summarizeThroughputSessions,
   type ThroughputSessionOutcome,
 } from "../src/bench.ts";
+import { benchmarkPassed } from "../src/bench-verdict.ts";
 import {
   classifyLiveWebVisit,
   formatLiveWebMarkdown,
@@ -216,12 +217,69 @@ describe("benchmark denominator honesty", () => {
       },
     };
 
+    expect(benchmarkPassed(sampleReport)).toBe(false);
     const md = formatBenchMarkdown(sampleReport);
     expect(md).toContain("local-loopback-synthetic");
     expect(md).toContain("Local Lifecycle Bench");
     expect(md).toContain("Local 10-Action Throughput Bench");
     expect(md).not.toContain("BrowserArena");
     expect(md).not.toContain("ComputeSDK");
+
+    // A green summary must never conceal dropped or failed attempts.
+    const green: BenchReport = {
+      ...sampleReport,
+      attempts: (["warm_pool", "local_lifecycle", "local_throughput"] as const).flatMap((suite, i) =>
+        Array.from({ length: [3, 15, 5][i]! }, (_, index) => ({
+          suite,
+          attempt: index + 1,
+          ok: true,
+          durationMs: 10,
+        })),
+      ),
+      localLifecycleBench: summarizeLifecycleRuns(
+        Array.from({ length: 15 }, () => ({ ok: true, totalMs: 10 })),
+      ),
+      localThroughputBench: summarizeThroughputSessions(
+        Array.from({ length: 5 }, () => ({
+          ok: true,
+          actionsAttempted: 10,
+          actionsCompleted: 10,
+          elapsedMs: 10,
+        })),
+      ),
+      tier1Eval: {
+        ...sampleReport.tier1Eval,
+        scenarios: Array.from({ length: 16 }, (_, i) => ({
+          id: i + 1,
+          name: "test",
+          passed: true,
+          durationMs: 1,
+          detail: "done",
+        })),
+      },
+    };
+    expect(benchmarkPassed(green)).toBe(true);
+    for (const mutate of [
+      (r: BenchReport) => r.localLifecycleBench.attempts.pop(),
+      (r: BenchReport) => {
+        r.localLifecycleBench.attempts[0]!.timedOut = true;
+      },
+      (r: BenchReport) => {
+        r.localThroughputBench.attempts[0]!.actionsCompleted = 9;
+      },
+      (r: BenchReport) => {
+        r.localThroughputBench.attempts[1]!.attempt = 1;
+      },
+      (r: BenchReport) => {
+        r.localThroughputBench.attempts = [];
+      },
+      (r: BenchReport) => r.tier1Eval.scenarios.pop(),
+      (r: BenchReport) => r.leakedPids.push(1),
+    ]) {
+      const altered = structuredClone(green);
+      mutate(altered);
+      expect(benchmarkPassed(altered)).toBe(false);
+    }
   });
 
   test("live-web runner resolves env proxies without leaking secrets, classifies visits honestly, and computes savings", () => {
@@ -453,6 +511,17 @@ describe("benchmark denominator honesty", () => {
     expect(halfSavings.observedUsableRate).toEqual({ unstripped: 0.5, stripped: 0.5 });
     expect(halfSavings.pairedSites).toBe(2);
     expect(halfSavings.byteSavingsPct).toBe(75);
+    const misleading = summarizeLiveWebSavings([
+      ...visits,
+      { ...visits[0]!, siteId: "blocked" },
+      { ...visits[1]!, siteId: "blocked", httpStatus: 403, classification: "http_403_block", billedBytes: 1 },
+    ]);
+    expect(misleading.byteSavingsPct).toBe(75);
+    expect(misleading.usablePairs).toBe(1);
+    expect(misleading.observedUsableRate.stripped).toBe(0.5);
+    expect(zeroUsableSavings.byteSavingsPct).toBeNull();
+    expect(zeroMd).toContain("unmeasured");
+    expect(() => summarizeLiveWebSavings([...visits, visits[1]!])).toThrow("Duplicate");
   });
 
   test("strict live-web classifier rejects 404/503 and loading shells, allows CAPTCHA help docs, preserves stripped-only successes, and reports negative savings honestly", () => {
@@ -632,6 +701,12 @@ describe("benchmark denominator honesty", () => {
     expect(missingOne.allPassed).toBe(false);
     expect(missingOne.total).toBe(16);
     expect(missingOne.missingScenarioIds).toEqual([16]);
+    expect(evaluateTier1SuiteManifest([...full16, full16[0]!], []).passed).toBeLessThan(16);
+    for (const invalid of [{ error: "failed" }, { durationMs: NaN }, { detail: " " }]) {
+      expect(
+        evaluateTier1SuiteManifest([{ ...full16[0]!, ...invalid }, ...full16.slice(1)], []).allPassed,
+      ).toBe(false);
+    }
   });
 
   test("local HTTP integration test drives runLiveWebDiagnostic end-to-end with setup failure handling", async () => {
@@ -901,6 +976,13 @@ describe("benchmark denominator honesty", () => {
       expect(retried.classification).toBe("usable_content");
       expect(retried.failoverRecovered).toBe(true);
       expect(retried.allAttempts).toHaveLength(2);
+      expect(retryReport.assetStripSavings.firstAttempt.unstripped).toEqual({
+        usable: 0,
+        visits: 1,
+        missing: 0,
+        attempts: 2,
+      });
+      expect(retryReport.assetStripSavings.observedUsableRate.unstripped).toBe(1);
       expect(retried.allAttempts?.[0]?.billedBytes).toBe(15_000);
       expect(retried.allAttempts?.[0]?.error).toContain("upstream_proxy_timeout");
       expect(retried.allAttempts?.[1]?.billedBytes).toBe(40_000);

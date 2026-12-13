@@ -42,7 +42,7 @@
     "check:docs": "bun scripts/check-docs.ts",
     "check:static": "bun run type-check && bun run lint && bun run check:boundaries && bun run check:docs",
     "check": "bun run check:static && bun run test",
-    "check:ci": "bun run type-check && bun run lint && bun run check:boundaries && bun run check:docs && bun run build && bun run test && bun run doctor && bun run oracle -- --strict && bun run eval",
+    "check:ci": "bun scripts/check-ci.ts",
     "ci:boat": "bun scripts/ci-boat.ts",
     "test": "bun test packages/ tests/",
     "doctor": "bun packages/cli/src/cli.ts doctor",

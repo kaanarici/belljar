@@ -12,7 +12,10 @@ export const webMcpYieldScenario: TortureScenario = {
       },
       async (session) => {
         await session.goto(`${ctx.cluster.primaryOrigin}/webmcp-and-handoff`, { waitUntil: "load" });
-        await session.run([{ op: "waitFor", text: "loaded:checkout-api:healthy", timeoutMs: 3_000 }]);
+        const loaded = await session.run([
+          { op: "waitFor", text: "loaded:checkout-api:healthy", timeoutMs: 3_000 },
+        ]);
+        assert(loaded.ok, "Checkout API did not load");
 
         // 1. Passive WebMCP discovery on snapshot() with zero main-world globals injected
         const snap = await session.snapshot();
@@ -58,62 +61,52 @@ export const webMcpYieldScenario: TortureScenario = {
           `Unexpected exported API inputSchema: ${JSON.stringify(deployGetTool.inputSchema)}`,
         );
 
-        // 3. Human-activity yield during active handoff (in-flight AND queued agent actions yield instead of fighting human)
-        // Arm gate so #handoff-target-btn stays disabled until human mousemove arrives (2s safety fallback),
-        // ensuring the in-flight click is deterministically waiting on actionability regardless of CPU speed.
+        // A live viewer can interrupt an agent mid-action. Exclusive review instead blocks entry.
         const armRes = await session.act({ op: "click", target: "#handoff-arm-btn" });
         assert(
           armRes.effect === "confirmed",
           `Expected handoff gate arm click to succeed, got ${JSON.stringify(armRes)}`,
         );
 
-        const handoff = await session.openHandoffEndpoint({
-          reason: "manual",
-          ttlMs: 20_000,
-        });
+        const click = { op: "click", target: "#handoff-target-btn" } as const;
+        const live = await session.openLiveView({ mode: "interactive", ttlMs: 20_000 });
+        const move = async (view: { inputUrl: string; token: string }) => {
+          const res = await fetch(view.inputUrl, {
+            method: "POST",
+            headers: { authorization: `Bearer ${view.token}`, "content-type": "application/json" },
+            body: JSON.stringify({ type: "move", x: 120, y: 120 }),
+          });
+          assert(res.ok, `Human input failed: ${res.status}`);
+          return ((await res.json()) as { humanInteractionSeq: number }).humanInteractionSeq;
+        };
+        const start = session.humanInteractionSeq;
+        assert(start === 0, "Unexpected input before live review");
+        try {
+          const inFlight = session.act(click);
+          const queued = session.act(click, { expectedHumanInteractionSeq: start });
+          await Bun.sleep(25);
+          assert((await move(live)) === 1, "Live input was not recorded exactly once");
+          for (const result of await Promise.all([inFlight, queued])) {
+            assert(
+              result.effect === "refused" && result.evidence.reason === "human_activity_yield",
+              `Expected human_activity_yield, got ${JSON.stringify(result)}`,
+            );
+          }
+        } finally {
+          await live.close();
+        }
+
+        const handoff = await session.openHandoffEndpoint({ reason: "manual", ttlMs: 20_000 });
         const authHeaders = { authorization: `Bearer ${handoff.token}` };
-        const initialHandoffSeq = handoff.humanInteractionSeq;
-        const initialSessionSeq = session.humanInteractionSeq;
-        assert(initialHandoffSeq === 0 && initialSessionSeq === 0, "Initial seq must be 0");
-
-        // Launch in-flight agent click while #handoff-target-btn is gated; human mousemove unblocks the button
-        // and advances humanInteractionSeq before the 32ms stability check completes, forcing deterministic yield.
-        const inFlightAct = session.act({ op: "click", target: "#handoff-target-btn" });
-        await new Promise((resolve) => setTimeout(resolve, 25));
-        const humanInputRes = await fetch(handoff.inputUrl, {
-          method: "POST",
-          headers: { ...authHeaders, "content-type": "application/json" },
-          body: JSON.stringify({ type: "move", x: 120, y: 120 }),
-        });
-        assert(humanInputRes.status === 200, `Human input failed: ${humanInputRes.status}`);
-        const inputJson = (await humanInputRes.json()) as { ok: boolean; humanInteractionSeq: number };
+        assert(handoff.humanInteractionSeq === 0, "New handoff must start at zero");
+        assert((await move(handoff)) === 1, "Expected one input during exclusive review");
+        const blocked = await session.act(click);
         assert(
-          inputJson.humanInteractionSeq === 1,
-          `Expected humanInteractionSeq=1, got ${inputJson.humanInteractionSeq}`,
+          blocked.effect === "refused" && blocked.evidence.reason === "controller_busy",
+          "Agent ran during exclusive review",
         );
-        assert(
-          handoff.humanInteractionSeq === 1 && session.humanInteractionSeq === 1,
-          "Session humanInteractionSeq out of sync",
-        );
-
-        const inFlightResult = await inFlightAct;
-        assert(
-          inFlightResult.effect === "refused" && inFlightResult.evidence.reason === "human_activity_yield",
-          `Expected in-flight agent action to yield with human_activity_yield, got ${JSON.stringify(inFlightResult)}`,
-        );
-
-        // Subsequent queued agent action during active handoff MUST also yield cleanly
-        const queuedResult = await session.act({ op: "click", target: "#handoff-target-btn" });
-        assert(
-          queuedResult.effect === "refused" && queuedResult.evidence.reason === "human_activity_yield",
-          `Expected queued agent action to yield with human_activity_yield, got ${JSON.stringify(queuedResult)}`,
-        );
-
-        const clicksDuringHandoff = await session.act({ op: "extract", selector: "#handoff-click-count" });
-        assert(
-          clicksDuringHandoff.value === "0",
-          `Agent clicked button despite human yield! count=${String(clicksDuringHandoff.value)}`,
-        );
+        const before = await session.snapshot({ readOnly: true });
+        assert(before.tree.includes('text "0"'), "Click count changed during review");
 
         // Resume handoff -> human hands back control -> agent action succeeds cleanly!
         const resumeRes = await fetch(handoff.resumeUrl, {
@@ -124,11 +117,13 @@ export const webMcpYieldScenario: TortureScenario = {
         assert(resumeRes.status === 200, `Handoff resume failed: ${resumeRes.status}`);
         await handoff.waitForResolution();
         assert(
-          handoff.humanInteractionSeq === 1 && session.humanInteractionSeq === 1,
-          `Expected session.humanInteractionSeq === 1 after resume without double-counting, got ${session.humanInteractionSeq}`,
+          Number(handoff.humanInteractionSeq) === 1 && session.humanInteractionSeq === start + 2,
+          `Expected session.humanInteractionSeq === 2 after resume without double-counting, got ${session.humanInteractionSeq}`,
         );
 
-        const afterResume = await session.act({ op: "click", target: "#handoff-target-btn" });
+        const count = await session.act({ op: "extract", selector: "#handoff-click-count" });
+        assert(count.value === "0", "Agent click escaped the review boundary");
+        const afterResume = await session.act(click);
         assert(
           afterResume.effect === "confirmed" && afterResume.evidence.domMutated === true,
           `Expected agent action to succeed after handoff resume, got ${JSON.stringify(afterResume)}`,

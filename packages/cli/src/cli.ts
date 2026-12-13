@@ -504,7 +504,7 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
         return 1;
       }
       const iterations = iterCheck.value ?? 5;
-      const { formatBenchMarkdown, runBenchmark } = await import("@belljar/evals");
+      const { benchmarkPassed, formatBenchMarkdown, runBenchmark } = await import("@belljar/evals");
 
       const report = await runBenchmark({
         iterations,
@@ -519,16 +519,7 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
         if (outPath) console.log(`Saved benchmark report: ${outPath}`);
       }
 
-      if (
-        !report.tier1Eval.allPassed ||
-        !report.oraclePostRuntime.strictPassed ||
-        !report.oraclePostRuntime.batchRunExecuted ||
-        !report.oraclePostRuntime.snapshotExecuted ||
-        report.leakedPids.length > 0
-      ) {
-        return 1;
-      }
-      return 0;
+      return benchmarkPassed(report) ? 0 : 1;
     },
   },
   "bench-live": {

@@ -22,7 +22,7 @@ From the clone, use `bun run belljar` wherever this guide says `belljar`. `bun r
 ## Pick a surface
 
 - **Shell (`belljar browse`)**: one persistent session across commands. Best for quick, interactive work.
-- **MCP (`belljar mcp`)**: the same sessions as `browser_*` tools for Claude Code, Codex, Cursor or OpenCode.
+- **MCP (`belljar mcp`)**: server-owned sessions separate from `browse`, exposed as `browser_*` tools for Claude Code, Codex, Cursor or OpenCode.
 - **SDK (`@belljar/sdk`)**: full control from a Bun script: hooks, forks, secrets, traces.
 
 ## Core loop: observe, act, read the diff
@@ -108,7 +108,7 @@ const decision = await session.withHumanControl(async ({ url, expiresAtMs }) =>
 if (decision === "resume") await session.snapshot();
 ```
 
-Cancellation, expiry or review failure leaves automation paused. Stop the agent loop. `belljar browse handoff` only pauses; it does not open a viewer. Use `belljar browse resume` after explicit approval. A watch view does not pause automation.
+Only continue on `"resume"`. Stop the agent loop and close the session on cancellation, expiry or error. Cleanup can return the session to active without approval. Failed viewer revocation keeps it paused. `belljar browse handoff` only pauses; it does not open a viewer. Use `belljar browse resume` after explicit approval. A watch view does not pause automation.
 
 ## Record once, replay without an LLM
 
@@ -128,7 +128,7 @@ Replay matches by role and name and fails closed when the page drifts. Inspect a
 { "mcpServers": { "belljar": { "command": "bun", "args": ["/abs/path/to/belljar/packages/cli/src/cli.ts", "mcp"] } } }
 ```
 
-Tools: `browser_open` (pass `allow`), `browser_snapshot`, `browser_act`, `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_sessions`, `browser_close`.
+Tools: `browser_open` (pass `allow`), `browser_snapshot`, `browser_act`, `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_yield` (human review), `browser_call` (discovered tools), `browser_sessions`, `browser_close`.
 
 ## Playwright escape hatch
 

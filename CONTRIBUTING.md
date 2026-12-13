@@ -48,3 +48,7 @@ gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o /tmp/bell
 3. **No leaked processes.** Every test, eval and benchmark must leave no Chrome or VMM processes behind.
 4. **Keep failures in benchmarks.** Never drop failed or timed-out runs from denominators or percentiles.
 5. **No secrets on argv or disk.** Router and daemon secrets come from `0600` files or environment variables. Intent stores keep non-secret metadata only, never `owner.token`.
+
+## Release decisions
+
+Use the [release review](docs/RELEASE.md) after a major change. The automated suite runs all stages and returns failure if any stage fails. Keep its full output alongside independent product, engineering and architecture evidence.

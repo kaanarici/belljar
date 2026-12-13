@@ -7,7 +7,7 @@
 
 ## After each major change
 
-Before switching tasks after a feature, refactor or significant fix, review the same workflow again.
+Before switching tasks after a feature, refactor or significant fix, apply the [release review](docs/RELEASE.md) to the same workflow. Record HOLD for missing proof or any unresolved failure.
 
 1. Exercise it as a caller on both revisions. Check the actual outcome, a failure case and the behavior existing callers rely on.
 2. Re-read the diff for competing owners, duplicated logic and unnecessary API surface. Fix and rerun any concrete issue in this workflow before moving on.

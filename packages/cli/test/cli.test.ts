@@ -40,6 +40,11 @@ function makeStubLiveReport(includeFlows: boolean): LiveWebDiagnosticReport {
     },
     assetStripSavings: {
       pairedSites: 0,
+      usablePairs: 0,
+      firstAttempt: {
+        unstripped: { usable: 0, visits: 0, missing: 0, attempts: 0 },
+        stripped: { usable: 0, visits: 0, missing: 0, attempts: 0 },
+      },
       unpairedSites: 0,
       usableUnstripped: 0,
       usableStripped: 0,
@@ -49,7 +54,7 @@ function makeStubLiveReport(includeFlows: boolean): LiveWebDiagnosticReport {
       meanBilledBytesUnstripped: 0,
       meanBilledBytesStripped: 0,
       savedBytesPerTaskMean: 0,
-      byteSavingsPct: 0,
+      byteSavingsPct: null,
     },
     attempts: [],
     ...(includeFlows

@@ -28,7 +28,7 @@ It runs on your laptop, behind a router on your own servers, or, on Linux with `
 
 ## Quickstart
 
-You need Bun 1.4.4+ and Google Chrome (auto-detected, or set `BELLJAR_CHROME_PATH`).
+You need Bun 1.4.4+ and Google Chrome. On Linux, install [Google Chrome](https://www.google.com/chrome/) for your distribution. Run `bun run doctor` after installation to check detection. Set `BELLJAR_CHROME_PATH` if you installed the binary outside the usual locations.
 
 ```bash
 git clone https://github.com/kaanarici/belljar.git && cd belljar
@@ -43,6 +43,8 @@ bun run belljar browse open https://news.ycombinator.com --allow https://news.yc
 bun run belljar browse snapshot
 bun run belljar browse close
 ```
+
+For MCP over stdio, run `bun run mcp` from the clone or use the [client configuration](#mcp). The MCP server opens its own sessions. A named `browse` session belongs to the CLI daemon. Use the local SDK for applications that register secret handles.
 
 For an agent, see the [skill](skills/belljar/SKILL.md). For the SDK, save this as `hn.ts` inside the clone and run `bun hn.ts`:
 
@@ -77,7 +79,7 @@ const decision = await session.withHumanControl(async ({ url, expiresAtMs }) =>
 if (decision === "resume") await session.snapshot();
 ```
 
-Belljar pauses agent input before sharing the view and revokes it before resuming. Cancellation, expiry or review failure leaves the session paused. Stop your loop and either close the session or explicitly resume after review. A raw `openLiveView()` does not pause the agent.
+Belljar pauses agent input before sharing the view and revokes it before resuming. Only continue on an explicit `"resume"`. On cancellation, expiry or a review error, stop the loop and close the session. Successful cleanup can return the session to active even without approval. Failed viewer revocation keeps it paused. A raw `openLiveView()` does not pause the agent.
 
 For a manual pause only, use `bun run belljar browse handoff`, then `bun run belljar browse resume`. Neither command creates a viewer.
 
@@ -205,7 +207,7 @@ Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of 
 
 ### MCP
 
-`belljar mcp` serves the same sessions to Claude Code, Cursor, Codex or any MCP client, over stdio or loopback HTTP. APIs the session discovers can be added as tools at runtime. Replace the path with the absolute path to your clone:
+`belljar mcp` serves its own browser sessions to Claude Code, Cursor, Codex or any MCP client, over stdio or loopback HTTP. APIs the session discovers can be added as tools at runtime. Replace the path with the absolute path to your clone:
 
 ```json
 {

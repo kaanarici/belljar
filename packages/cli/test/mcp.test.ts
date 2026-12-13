@@ -53,7 +53,7 @@ function toolErrorText(reply: RpcReply | null): string {
 }
 
 describe("MCP handler protocol", () => {
-  test("initialize, ping, tools/list expose 10 annotated tools; notifications get no reply", async () => {
+  test("initialize, ping, tools/list expose 12 annotated tools; notifications get no reply", async () => {
     const handler = createMcpHandler();
     try {
       const init = (await handler.handle({

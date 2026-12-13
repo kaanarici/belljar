@@ -13,6 +13,7 @@ import {
   startOracleServer,
 } from "@belljar/oracle";
 import { createBrowser } from "@belljar/sdk";
+import { measureRuntimeOps } from "./bench-ops.ts";
 import { startEvalFixtureCluster } from "./fixtures.ts";
 import { runTier1TortureSuite, type TortureEvalReport } from "./torture.ts";
 
@@ -654,7 +655,6 @@ async function runThroughputAndRttBench(sessions = 5): Promise<{
   const cluster = await startEvalFixtureCluster();
   const browser = createBrowser({ warmPoolSize: 2, maxConcurrent: 4 });
   const seenPids = new Set<number>();
-
   const sessionOutcomes: ThroughputSessionOutcome[] = [];
   const rttTiers: RttTierComparison[] = [];
 
@@ -697,7 +697,8 @@ async function runThroughputAndRttBench(sessions = 5): Promise<{
         }
 
         const ext = await session.run([{ op: "extract", selector: "#bench-output" }], { settle: false });
-        if (ext.steps[0]?.ok) completedInSession += 1;
+        const output = ext.steps[0];
+        if (output?.ok && output.value === `applied:1:bench-${s}:run-${s}:api`) completedInSession++;
 
         const nav2 = await session.goto(`${cluster.primaryOrigin}/bench-secondary`, { waitUntil: "load" });
         if (nav2.receipt.outcome === "ok") completedInSession += 1;
@@ -807,12 +808,7 @@ export async function runBenchmark(
 
   const cluster = await startEvalFixtureCluster();
   const browser = createBrowser({ warmPoolSize: 1, maxConcurrent: 2 });
-  const snapshotSamples: number[] = [];
-  const tokenSamples: number[] = [];
-  const clickSamples: number[] = [];
-  const fillSamples: number[] = [];
-  const typeSamples: number[] = [];
-  const batch5Samples: number[] = [];
+  let measurements: Awaited<ReturnType<typeof measureRuntimeOps>>;
   const seenPids = new Set<number>();
 
   try {
@@ -823,40 +819,7 @@ export async function runBenchmark(
     });
 
     try {
-      await session.goto(`${cluster.primaryOrigin}/bench`, { waitUntil: "load" });
-      const initialSnap = await session.snapshot();
-      const searchRef = Object.values(initialSnap.nodes).find((n) => n.name === "Search")?.ref ?? "#search";
-      const noteRef = Object.values(initialSnap.nodes).find((n) => n.name === "Note")?.ref ?? "#note";
-      const catRef = Object.values(initialSnap.nodes).find((n) => n.role === "combobox")?.ref ?? "#category";
-      const applyRef =
-        Object.values(initialSnap.nodes).find((n) => n.name === "Apply Filter")?.ref ?? "#apply-btn";
-
-      for (let i = 0; i < iterations; i++) {
-        const snap = await session.snapshot();
-        snapshotSamples.push(snap.snapshotMs);
-        tokenSamples.push(snap.estimatedTokens);
-
-        const fillRes = await session.run([{ op: "fill", target: searchRef, value: `query-${i}` }]);
-        fillSamples.push(fillRes.steps[0]?.durationMs ?? fillRes.totalMs);
-
-        const typeRes = await session.run([
-          { op: "fill", target: noteRef, value: "" },
-          { op: "type", target: noteRef, text: `note-${i}` },
-        ]);
-        typeSamples.push(typeRes.steps[1]?.durationMs ?? typeRes.totalMs);
-
-        const clickRes = await session.run([{ op: "click", target: applyRef }]);
-        clickSamples.push(clickRes.steps[0]?.durationMs ?? clickRes.totalMs);
-
-        const batch5 = await session.run([
-          { op: "fill", target: searchRef, value: `batch-${i}` },
-          { op: "fill", target: noteRef, value: `fast-${i}` },
-          { op: "select", target: catRef, value: "api" },
-          { op: "click", target: applyRef },
-          { op: "extract", selector: "#bench-output" },
-        ]);
-        batch5Samples.push(batch5.totalMs);
-      }
+      measurements = await measureRuntimeOps(session, cluster.primaryOrigin, iterations);
     } finally {
       const ret = await session.close("completed");
       if (ret.reapedPid) seenPids.add(ret.reapedPid);
@@ -866,8 +829,10 @@ export async function runBenchmark(
     await cluster.close();
   }
 
-  const lifecycleBench = await runLocalLifecycleBench(15);
-  const throughputAndRtt = await runThroughputAndRttBench(5);
+  const { snapshotSamples, tokenSamples, clickSamples, fillSamples, typeSamples, batch5Samples } =
+    measurements;
+  const lifecycleBench = await runLocalLifecycleBench();
+  const throughputAndRtt = await runThroughputAndRttBench();
   const tier1 = await runTier1TortureSuite();
   const oraclePost = await runPostRuntimeOracleCheck();
 
