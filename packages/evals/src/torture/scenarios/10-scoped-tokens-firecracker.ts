@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { ControlAuthError, type RenderProfile } from "@belljar/contracts";
 import {
   computeRenderProfileDigest,
-  createMockFirecrackerSpawner,
   FirecrackerLeaseProvider,
   GUEST_INIT_PROTOCOL,
   GuestRebindError,
@@ -14,6 +13,7 @@ import {
   sha256File,
   signCohortManifest,
 } from "@belljar/sandbox";
+import { createMockFirecrackerSpawner } from "@belljar/sandbox/testing";
 import { assert, type TortureScenario } from "../context.ts";
 
 export const scopedTokensFirecrackerScenario: TortureScenario = {

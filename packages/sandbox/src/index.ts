@@ -6,7 +6,6 @@ export {
   sha256File,
   signCohortManifest,
 } from "./manifest.ts";
-export { createMockFirecrackerSpawner } from "./mock-vmm.ts";
 export type { FirecrackerEgressTransport } from "./netns-egress.ts";
 export {
   computeRenderProfileDigest,

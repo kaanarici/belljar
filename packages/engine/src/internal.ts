@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-export { percentile } from "./bench.ts";
+export { percentile, runWarmPoolBenchmark } from "./bench.ts";
 export {
   computeFileSha256Streaming,
   resolveStartupAcceptLanguages,

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-export { runWarmPoolBenchmark } from "./bench.ts";
 export {
   CdpConnectionClosedError,
   CdpProtocolError,

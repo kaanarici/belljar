@@ -3,19 +3,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { release as osRelease } from "node:os";
 import { dirname, resolve } from "node:path";
-import { runDaemonMain } from "@belljar/daemon";
-import { inspectChromeBinary, isProcessAlive, runWarmPoolBenchmark } from "@belljar/engine";
-import {
-  formatBenchMarkdown,
-  formatLiveWebMarkdown,
-  formatTortureMarkdown,
-  runBenchmark,
-  runLiveWebDiagnostic,
-  runPostRuntimeOracleCheck,
-  runTier1TortureSuite,
-} from "@belljar/evals";
-import { runRouterMain } from "@belljar/fleet";
-import { formatOracleMarkdown, type GoldenMode, hasStrictFailures, runOracleSuite } from "@belljar/oracle";
+import { inspectChromeBinary, isProcessAlive } from "@belljar/engine";
+import type { runLiveWebDiagnostic } from "@belljar/evals";
+import type { GoldenMode } from "@belljar/oracle";
 import { createBrowser, EgressRefusedError } from "@belljar/sdk";
 import {
   type CliCommandSpec,
@@ -421,6 +411,8 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
         return 1;
       }
       const goldenMode: GoldenMode = modeRaw === "headed" ? "headed" : "headless-new";
+      const [{ formatOracleMarkdown, hasStrictFailures, runOracleSuite }, { runPostRuntimeOracleCheck }] =
+        await Promise.all([import("@belljar/oracle"), import("@belljar/evals")]);
 
       let report = await runOracleSuite({ goldenMode });
       // Retry golden reference only when Chrome's own speculative preconnect caused TLS 1.3 PSK resumption (0x0029) on the reference capture.
@@ -429,6 +421,7 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
         report = await runOracleSuite({ goldenMode });
       }
       if (includeBench) {
+        const { runWarmPoolBenchmark } = await import("@belljar/engine/internal");
         report.warmPoolBench = (await runWarmPoolBenchmark(5)) as unknown as Record<string, unknown>;
       }
       const postRuntime = await runPostRuntimeOracleCheck(report.captures[0]);
@@ -472,6 +465,7 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
     run: async (parsed) => {
       const jsonOnly = parsed.values.json === true;
       const outPath = getTrimmedString(parsed.values.out);
+      const { formatTortureMarkdown, runTier1TortureSuite } = await import("@belljar/evals");
       const report = await runTier1TortureSuite();
       writeJsonOut(outPath, report);
 
@@ -508,6 +502,7 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
         return 1;
       }
       const iterations = iterCheck.value ?? 5;
+      const { formatBenchMarkdown, runBenchmark } = await import("@belljar/evals");
 
       const report = await runBenchmark({
         iterations,
@@ -585,7 +580,8 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
       const compareAssetStrip = parsed.values["no-strip-compare"] !== true;
       const includeFlows = parsed.values.flows === true;
 
-      const liveRunner = deps.runLiveWebDiagnostic ?? runLiveWebDiagnostic;
+      const evalsMod = await import("@belljar/evals");
+      const liveRunner = deps.runLiveWebDiagnostic ?? evalsMod.runLiveWebDiagnostic;
       const report = await liveRunner({
         cohort,
         compareAssetStrip,
@@ -598,7 +594,7 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
       if (jsonOnly) {
         console.log(JSON.stringify(report, null, 2));
       } else {
-        console.log(formatLiveWebMarkdown(report));
+        console.log(evalsMod.formatLiveWebMarkdown(report));
         if (outPath) console.log(`Saved live-web report: ${outPath}`);
       }
 
@@ -625,9 +621,14 @@ export async function runCli(argv: readonly string[], deps: RunCliDependencies =
 
   if (command === "browse") return runBrowseCommand(rest);
   if (command === "daemon") {
-    return rest[0] === "status" || rest[0] === "stop" ? runLocalDaemonCommand(rest) : runDaemonMain(rest);
+    if (rest[0] === "status" || rest[0] === "stop") return runLocalDaemonCommand(rest);
+    const { runDaemonMain } = await import("@belljar/daemon");
+    return runDaemonMain(rest);
   }
-  if (command === "router") return runRouterMain(rest);
+  if (command === "router") {
+    const { runRouterMain } = await import("@belljar/fleet");
+    return runRouterMain(rest);
+  }
   if (command === "mcp") return runMcpCommand(rest);
 
   const spec = LOCAL_COMMANDS[command];

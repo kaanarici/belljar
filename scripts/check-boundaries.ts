@@ -24,6 +24,17 @@ const RUNTIME_ENABLE_ALLOWLIST = new Set([
   "packages/bridge/src/cdp-gateway.ts",
   "packages/evals/src/torture/scenarios/11-cdp-bridge.ts",
 ]);
+const START_SCREENCAST_ALLOWLIST = new Set([
+  "packages/engine/src/screencast-hub.ts",
+  "packages/engine/src/control.ts",
+  // Temporary until Phase 2 routes HeadlessScreencastRecorder through ScreencastHub.
+  "packages/runtime/src/recorder.ts",
+]);
+const CLI_LAZY_PACKAGES = new Set(["daemon", "fleet", "evals", "oracle"]);
+const FILE_SIZE_RATCHET_PATH = join(REPO_ROOT, "scripts", "file-size-ratchet.json");
+const FILE_SIZE_RATCHET: { maxNewFileLines: number; overrides: Record<string, number> } = JSON.parse(
+  readFileSync(FILE_SIZE_RATCHET_PATH, "utf8"),
+);
 
 const TEST_FILE_RE = /\.(test|spec)\.(ts|tsx|mts|cts|js|mjs|cjs)$/;
 const SPECIFIER_RE =
@@ -36,6 +47,9 @@ const ANY_BAN_RE = /\bas\s+any\b|:\s*any\b/g;
 const PROCESS_EXIT_RE = /\bprocess\.exit\s*\(/g;
 const EXPORT_STAR_RE = /\bexport\s+\*/g;
 const RUNTIME_ENABLE_RE = /["'`]Runtime\.enable["'`]/g;
+const START_SCREENCAST_RE = /["'`]Page\.startScreencast["'`]/g;
+const STATIC_IMPORT_VALUE_RE = /^import\s+(?!type\b)[\s\S]*?\bfrom\s+["']@belljar\/([^/"']+)["']/gm;
+const BARREL_TEST_SYMBOL_RE = /\b(createMock[A-Za-z0-9_]*|Mock[A-Za-z0-9_]*|runWarmPoolBenchmark)\b/g;
 const FORBIDDEN_HYGIENE_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
   { label: "hardcoded local macOS user path", re: /\/Users\/[A-Za-z0-9._-]+\//g },
   { label: "hardcoded local Linux user path", re: /\/home\/[A-Za-z0-9._-]+\//g },
@@ -464,6 +478,9 @@ const suppressionViolations: Violation[] = [];
 const barrelViolations: Violation[] = [];
 const quietCdpViolations: Violation[] = [];
 const hygieneViolations: Violation[] = [];
+const fileSizeViolations: Violation[] = [];
+const screencastOwnerViolations: Violation[] = [];
+const cliStartupViolations: Violation[] = [];
 const srcFileGraph = new Map<string, string[]>();
 
 function resolveRelativeTarget(fromFile: string, specifier: string): string | null {
@@ -614,7 +631,7 @@ for (const file of packageFiles) {
       }
     }
 
-    // Check E: Curated barrels (no `export *` in packages/*/src/index.ts)
+    // Check E: Curated barrels (no `export *` or mock/benchmark helpers in packages/*/src/index.ts)
     if (parts.length === 4 && parts[3] === "index.ts") {
       EXPORT_STAR_RE.lastIndex = 0;
       for (;;) {
@@ -626,6 +643,18 @@ for (const file of packageFiles) {
           line,
           detail: 'Forbidden wildcard re-export ("export *") in package barrel',
           repair: `Replace wildcard re-exports with explicit named exports in packages/${pkgName}/src/index.ts.`,
+        });
+      }
+      BARREL_TEST_SYMBOL_RE.lastIndex = 0;
+      for (;;) {
+        const match = BARREL_TEST_SYMBOL_RE.exec(masks.codeOnly);
+        if (!match) break;
+        const line = lineNumberAt(rawText, match.index);
+        barrelViolations.push({
+          file: relPath,
+          line,
+          detail: `Forbidden test/benchmark symbol "${match[1]}" exported from public barrel`,
+          repair: "Move test/mock/benchmark exports to an explicit ./testing or ./internal subpath export.",
         });
       }
     }
@@ -644,6 +673,57 @@ for (const file of packageFiles) {
           repair:
             "Use Page.createIsolatedWorld for DOM work; raw Runtime.enable is restricted to the explicit CDP policy/gateway/torture allowlist.",
         });
+      }
+    }
+
+    // Check H: File-size ratchet (new src/*.ts <= 500L; existing grandfathered files may not grow)
+    if (file.endsWith(".ts") && !TEST_FILE_RE.test(relPath)) {
+      const lineCount =
+        rawText.length === 0 ? 0 : rawText.split("\n").length - (rawText.endsWith("\n") ? 1 : 0);
+      const maxAllowed = FILE_SIZE_RATCHET.overrides[relPath] ?? FILE_SIZE_RATCHET.maxNewFileLines;
+      if (lineCount > maxAllowed) {
+        fileSizeViolations.push({
+          file: relPath,
+          line: maxAllowed + 1,
+          detail: `File has ${lineCount} lines (ratchet ceiling: ${maxAllowed})`,
+          repair:
+            "Split cohesive responsibilities into smaller modules (<= 500 lines) instead of growing oversized files.",
+        });
+      }
+    }
+
+    // Check I: Single-owner Page.startScreencast
+    if (!START_SCREENCAST_ALLOWLIST.has(relPath)) {
+      START_SCREENCAST_RE.lastIndex = 0;
+      for (;;) {
+        const match = START_SCREENCAST_RE.exec(masks.codeWithoutComments);
+        if (!match) break;
+        const line = lineNumberAt(rawText, match.index);
+        screencastOwnerViolations.push({
+          file: relPath,
+          line,
+          detail: 'Forbidden "Page.startScreencast" call outside ScreencastHub owner',
+          repair:
+            "Subscribe to the session's shared ScreencastHub instead of starting an independent screencast.",
+        });
+      }
+    }
+
+    // Check J: CLI startup import isolation (no static value imports of daemon/fleet/evals/oracle)
+    if (relPath === "packages/cli/src/cli.ts") {
+      STATIC_IMPORT_VALUE_RE.lastIndex = 0;
+      for (;;) {
+        const match = STATIC_IMPORT_VALUE_RE.exec(masks.codeWithoutComments);
+        if (!match) break;
+        const depPkg = match[1] ?? "";
+        if (CLI_LAZY_PACKAGES.has(depPkg)) {
+          cliStartupViolations.push({
+            file: relPath,
+            line: lineNumberAt(rawText, match.index),
+            detail: `Forbidden static startup import of "@belljar/${depPkg}" in CLI entrypoint`,
+            repair: `Load "@belljar/${depPkg}" lazily via dynamic await import("@belljar/${depPkg}") inside its subcommand handler.`,
+          });
+        }
       }
     }
   }
@@ -766,7 +846,10 @@ const totalViolations =
   suppressionViolations.length +
   barrelViolations.length +
   quietCdpViolations.length +
-  hygieneViolations.length;
+  hygieneViolations.length +
+  fileSizeViolations.length +
+  screencastOwnerViolations.length +
+  cliStartupViolations.length;
 
 if (totalViolations > 0) {
   reportSection("Zero Runtime npm Dependencies", runtimeDepViolations);
@@ -797,6 +880,9 @@ if (totalViolations > 0) {
   reportSection("Curated Package Barrels (No export *)", barrelViolations);
   reportSection("Quiet CDP (Runtime.enable Allowlist)", quietCdpViolations);
   reportSection("Tracked Hygiene (No Local User Paths)", hygieneViolations);
+  reportSection("File-Size Ratchet (500-Line Ceiling)", fileSizeViolations);
+  reportSection("Single-Owner Screencast (Page.startScreencast)", screencastOwnerViolations);
+  reportSection("CLI Startup Import Isolation", cliStartupViolations);
   process.exit(1);
 }
 
@@ -806,6 +892,8 @@ console.log(
     `${deepImportViolations.length} deep imports, ${undeclaredSpecViolations.length} undeclared specifiers, ` +
     `${l2Violations.length} L2-sibling edges, ${pkgCycleViolations.length} package cycles, ` +
     `${fileCycleViolations.length} file cycles, ${misplacedTestViolations.length} misplaced tests, ` +
-    `${suppressionViolations.length} type/lint suppression violations, ${barrelViolations.length} wildcard barrels, ` +
-    `${quietCdpViolations.length} quiet-CDP violations, ${hygieneViolations.length} tracked-hygiene violations)`,
+    `${suppressionViolations.length} type/lint suppression violations, ${barrelViolations.length} barrel violations, ` +
+    `${quietCdpViolations.length} quiet-CDP violations, ${hygieneViolations.length} tracked-hygiene violations, ` +
+    `${fileSizeViolations.length} file-size violations, ${screencastOwnerViolations.length} screencast-owner violations, ` +
+    `${cliStartupViolations.length} cli-startup violations)`,
 );

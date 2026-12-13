@@ -2,8 +2,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { release as osRelease } from "node:os";
 import { dirname } from "node:path";
 import type { ActionStep, RenderProfile } from "@belljar/contracts";
-import { isProcessAlive, LocalLeaseProvider, runWarmPoolBenchmark } from "@belljar/engine";
-import { percentile } from "@belljar/engine/internal";
+import { isProcessAlive, LocalLeaseProvider } from "@belljar/engine";
+import { percentile, runWarmPoolBenchmark } from "@belljar/engine/internal";
 import {
   captureGoldenRealChrome,
   diffOracleCaptures,
