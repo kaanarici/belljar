@@ -100,7 +100,7 @@ describe("Stateful CLI browse lifecycle", () => {
   test("browse open -> snapshot -> click -> snapshot --diff -> close auto-starts private daemon and leaks 0 PIDs", async () => {
     const fixtureServer = http.createServer((_req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-      res.end(`<!doctype html><html><head><title>CLI Browse Fixture</title></head><body>
+      res.end(`<!doctype html><html><head><title>CLI Browse Fixture @e1</title></head><body>
         <h1>CLI Browse</h1>
         <input id="note" aria-label="Note" />
         <button id="bump" type="button">Bump Count</button>
@@ -196,6 +196,21 @@ describe("Stateful CLI browse lifecycle", () => {
         (n) => n.role === "button" && (n.name ?? "").includes("Bump Count"),
       );
       expect(bumpNode).toBeDefined();
+
+      const queried = await runCmd([
+        "browse",
+        "snapshot",
+        "--query",
+        "Bump Count",
+        "--session",
+        "demo",
+        "--json",
+      ]);
+      expect(queried.status, queried.stderr).toBe(0);
+      const result = JSON.parse(queried.stdout).snapshot;
+      expect(result.tree).toContain("Fixture @e1");
+      expect(result.tree).not.toContain("Note");
+      expect(Object.keys(result.nodes)).toEqual([bumpNode!.ref]);
 
       // 3. browse fill --stdin (must never echo secret value!)
       const secretVal = "TOP_SECRET_STDIN_VALUE_XYZ";

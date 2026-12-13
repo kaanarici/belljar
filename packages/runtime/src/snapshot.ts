@@ -15,8 +15,12 @@ import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
 
 /** An actionable ref: `@eN` in the top document, `@fKeN` inside cross-origin frame `K`. */
 export const SNAPSHOT_REF_PATTERN = "@(?:f\\d+)?e\\d+";
-const SNAPSHOT_REF_RE = new RegExp(SNAPSHOT_REF_PATTERN);
-const SNAPSHOT_REF_RE_G = new RegExp(SNAPSHOT_REF_PATTERN, "g");
+// Only the slot after the role carries identity. Page text and attributes may also contain "@eN".
+const REF_SLOT = new RegExp(String.raw`^(\s*(?:[-+~] )?[\w-]+(?: [\w-]+)* )(${SNAPSHOT_REF_PATTERN})(?= |$)`);
+function lineRef(line: string): string | undefined {
+  return REF_SLOT.exec(line)?.[2];
+}
+
 /** `@fKeN` -> frame `K` and its in-frame ref `@eN`. */
 export function parseFrameRef(ref: string): { frameIndex: number; ref: string } | null {
   const m = /^@f(\d+)(e\d+)$/.exec(ref);
@@ -133,7 +137,9 @@ async function mergeCrossOriginFrames(
 
 /** Renames a frame walk's `@eN` refs to `@fKeN`, only where a ref sits (after the role), never inside text. */
 function rewriteFrameRefs(raw: RawSnapshotResult, frameIndex: number): RawSnapshotResult {
-  const lines = raw.lines.map((line) => line.replace(/^(\s*\S+ )@e(\d+)/, `$1@f${frameIndex}e$2`));
+  const lines = raw.lines.map((line) =>
+    line.replace(REF_SLOT, (_, prefix, ref) => `${prefix}@f${frameIndex}${ref.slice(1)}`),
+  );
   const nodes: Record<string, SnapshotNode> = {};
   for (const [ref, node] of Object.entries(raw.nodes)) {
     const renamed = `@f${frameIndex}${ref.slice(1)}`;
@@ -148,8 +154,8 @@ export function estimateTokens(text: string): number {
 }
 
 function lineIdentityKey(line: string): string | null {
-  const refMatch = line.match(SNAPSHOT_REF_RE);
-  if (refMatch) return `ref:${refMatch[0]}`;
+  const ref = lineRef(line);
+  if (ref) return `ref:${ref}`;
   const indentMatch = line.match(/^(\s*)(\S+)/);
   const indent = indentMatch?.[1];
   const head = indentMatch?.[2];
@@ -345,12 +351,25 @@ export function computeMyersLineDiff(
   };
 }
 
-function lineDepth(line: string): number {
-  let spaces = 0;
-  while (spaces < line.length && line.charCodeAt(spaces) === 32) {
-    spaces++;
+function treeLayout(lines: readonly string[]) {
+  const depths = lines.map((line) => (line.length - line.trimStart().length) / 2);
+  const parentOf: number[] = [];
+  const stack: number[] = [];
+  for (const [i, depth] of depths.entries()) {
+    while ((depths[stack.at(-1) ?? -1] ?? -1) >= depth) stack.pop();
+    parentOf.push(stack.at(-1) ?? -1);
+    stack.push(i);
   }
-  return Math.floor(spaces / 2);
+  return { depths, parentOf };
+}
+
+function visibleNodes(lines: readonly string[], nodes: Readonly<Record<string, SnapshotNode>>) {
+  const visible: Record<string, SnapshotNode> = {};
+  for (const line of lines) {
+    const ref = lineRef(line);
+    if (ref && nodes[ref]) visible[ref] = nodes[ref];
+  }
+  return visible;
 }
 
 export function projectSnapshotQuery(
@@ -366,26 +385,11 @@ export function projectSnapshotQuery(
   }
   const tokens = normalized.split(/\s+/).filter(Boolean);
 
-  const depths = lines.map(lineDepth);
-  const parentOf = new Int32Array(lines.length).fill(-1);
-  const stack: Array<{ idx: number; depth: number }> = [];
-  for (const [i, d] of depths.entries()) {
-    for (;;) {
-      const top = stack[stack.length - 1];
-      if (!top || top.depth < d) break;
-      stack.pop();
-    }
-    const parent = stack[stack.length - 1];
-    if (parent) {
-      parentOf[i] = parent.idx;
-    }
-    stack.push({ idx: i, depth: d });
-  }
-
+  const { depths, parentOf } = treeLayout(lines);
   const matched = new Set<number>();
   for (const [i, line] of lines.entries()) {
-    const refMatch = line.match(SNAPSHOT_REF_RE);
-    const node = refMatch ? nodes[refMatch[0]] : undefined;
+    const ref = lineRef(line);
+    const node = ref ? nodes[ref] : undefined;
     const haystack = [
       line,
       node?.name ?? "",
@@ -424,22 +428,8 @@ export function projectSnapshotQuery(
     }
   }
 
-  const filteredLines: string[] = [];
-  const keptRefs = new Set<string>();
-  for (const [i, line] of lines.entries()) {
-    if (!keep.has(i)) continue;
-    filteredLines.push(line);
-    const refMatch = line.match(SNAPSHOT_REF_RE);
-    if (refMatch) keptRefs.add(refMatch[0]);
-  }
-
-  const filteredNodes: Record<string, SnapshotNode> = {};
-  for (const ref of keptRefs) {
-    const node = nodes[ref];
-    if (node) filteredNodes[ref] = node;
-  }
-
-  return { lines: filteredLines, nodes: filteredNodes };
+  const filteredLines = lines.filter((_, i) => keep.has(i));
+  return { lines: filteredLines, nodes: visibleNodes(filteredLines, nodes) };
 }
 
 interface SnapshotBaseline {
@@ -573,7 +563,7 @@ const INTERACTIVE_ROLES = new Set([
 ]);
 const STRUCTURAL_HEAD_RE =
   /^(?:h[1-6]|main|navigation|banner|contentinfo|form|search|region|complementary|article|dialog|alertdialog|table|list|iframe|shadow)(?:\[|$)/;
-const LINE_HEAD_RE = /^\s*(?:[-+~] )?(\S+)(?: (@(?:f\d+)?e\d+))?/;
+const LINE_HEAD_RE = /^\s*(?:[-+~] )?(\S+)/;
 /** Upper bound for one `  ... (N nodes omitted)` marker line, newline included. */
 const OMITTED_MARKER_CHARS = 32;
 
@@ -624,14 +614,7 @@ function budgetSnapshotTree(
   const budgetChars = budgetTokens * 4;
   if (tree.length <= budgetChars) return { tree, nodes: { ...sourceNodes }, kept: lines.length };
 
-  const depths = lines.map(lineDepth);
-  const parentOf: number[] = [];
-  const stack: number[] = [];
-  for (const [i, depth] of depths.entries()) {
-    while (stack.length > 0 && (depths[stack.at(-1) ?? 0] ?? 0) >= depth) stack.pop();
-    parentOf.push(stack.at(-1) ?? -1);
-    stack.push(i);
-  }
+  const { depths, parentOf } = treeLayout(lines);
   const keptChildren = new Int32Array(lines.length);
   for (const p of parentOf) if (p >= 0) keptChildren[p] = (keptChildren[p] ?? 0) + 1;
 
@@ -651,7 +634,9 @@ function budgetSnapshotTree(
     if (i === 0) return true;
     const head = LINE_HEAD_RE.exec(lines[i] ?? "");
     const role = head?.[1] ?? "";
-    return (head?.[2] !== undefined && INTERACTIVE_ROLES.has(role)) || STRUCTURAL_HEAD_RE.test(role);
+    return (
+      (lineRef(lines[i] ?? "") !== undefined && INTERACTIVE_ROLES.has(role)) || STRUCTURAL_HEAD_RE.test(role)
+    );
   };
   const candidates = lines
     .map((_, i) => i)
@@ -678,7 +663,6 @@ function budgetSnapshotTree(
   }
 
   const out: string[] = [];
-  const nodes: Record<string, SnapshotNode> = {};
   let kept = 0;
   let omitted = 0;
   for (let i = 0; i < cut; i++) {
@@ -691,14 +675,10 @@ function budgetSnapshotTree(
     omitted = 0;
     out.push(line);
     kept++;
-    for (const ref of line.match(SNAPSHOT_REF_RE_G) ?? []) {
-      const node = sourceNodes[ref];
-      if (node) nodes[ref] = node;
-    }
   }
   if (omitted > 0) out.push(`  ... (${omitted} nodes omitted)`);
   if (cut < lines.length) out.push(footer);
-  return { tree: out.join("\n"), nodes, kept };
+  return { tree: out.join("\n"), nodes: visibleNodes(out, sourceNodes), kept };
 }
 
 export async function captureSnapshot(
@@ -774,15 +754,7 @@ export function scanSnapshot(
   const matches = snapshotLineMatcher(pattern);
   const context = Math.min(20, Math.max(0, Math.floor(options.contextLines ?? 3)));
   const lines = snapshotText.split("\n");
-  const parentOf: number[] = [];
-  const stack: Array<{ idx: number; indent: number }> = [];
-  for (const [i, line] of lines.entries()) {
-    const indent = line.length - line.trimStart().length;
-    while ((stack.at(-1)?.indent ?? -1) >= indent) stack.pop();
-    parentOf.push(stack.at(-1)?.idx ?? -1);
-    stack.push({ idx: i, indent });
-  }
-
+  const { parentOf } = treeLayout(lines);
   const keep = new Set<number>();
   let matchedLines = 0;
   for (const [i, line] of lines.entries()) {

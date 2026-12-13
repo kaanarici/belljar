@@ -20,7 +20,7 @@
     "packages/runtime/src/executor/settle.ts": 892,
     "packages/cli/src/browse.ts": 866,
     "packages/runtime/src/session.ts": 844,
-    "packages/runtime/src/snapshot.ts": 814,
+    "packages/runtime/src/snapshot.ts": 786,
     "packages/bridge/src/handoff-server.ts": 813,
     "packages/oracle/src/diff.ts": 811,
     "packages/contracts/src/runtime.ts": 803,

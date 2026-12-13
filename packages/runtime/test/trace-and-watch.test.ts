@@ -9,8 +9,10 @@ import { generateReceiptSigningKeyPair } from "../src/receipts.ts";
 import { RuntimeSession } from "../src/session.ts";
 import {
   applySnapshotTokenBudget,
+  computeMyersLineDiff,
   estimateTokens,
   formatSnapshotTree,
+  projectSnapshotQuery,
   SnapshotTracker,
 } from "../src/snapshot.ts";
 import {
@@ -64,6 +66,34 @@ function bigTree(): string[] {
   lines.push("  contentinfo", '    link @e99 "Privacy"');
   return lines;
 }
+
+describe("snapshot ref identity", () => {
+  test("only the ref after a role identifies a control, including frame refs", () => {
+    const lines = [
+      'page "@e2"',
+      '  text "Sale @e2"',
+      '  button @f1e3 "Buy @e2"',
+      '  button @e2 "Remove"',
+    ] as const;
+    const nodes = {
+      "@e2": { ref: "@e2", role: "button", tag: "button", name: "Remove" },
+      "@f1e3": { ref: "@f1e3", role: "button", tag: "button", name: "Buy @e2" },
+    };
+    expect(projectSnapshotQuery(lines, nodes, "Remove").lines).toEqual([lines[0], lines[3]]);
+    expect(Object.keys(projectSnapshotQuery(lines, nodes, "Buy").nodes)).toEqual(["@f1e3"]);
+    const diff = computeMyersLineDiff(['  text "Sale @e2"'], [lines[3]], 2, 1);
+    expect(diff.text).toContain('-   text "Sale @e2"');
+    expect(diff.text).toContain('+   button @e2 "Remove"');
+  });
+
+  test("a kept label cannot bring back an omitted control", () => {
+    const snap = makeSnapshot(['page "Shop"', '  button @e1 "Ask @e99"', ...bigTree().slice(5)]);
+    const { snapshot } = applySnapshotTokenBudget(snap, 64);
+    expect(snapshot.tree).toContain("Ask @e99");
+    expect(snapshot.tree).not.toContain("Privacy");
+    expect(snapshot.nodes["@e99"]).toBeUndefined();
+  });
+});
 
 describe("applySnapshotTokenBudget", () => {
   test("drops leaf text first and keeps every interactive ref byte-identical", () => {
