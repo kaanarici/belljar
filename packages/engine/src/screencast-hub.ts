@@ -257,25 +257,6 @@ export class ScreencastHub {
     }
   }
 
-  addViewer(
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-    ttlMs: number,
-    meta?: ScreencastSinkOptions,
-  ) {
-    const end = () => {
-      if (!res.writableEnded) res.end();
-      res.destroy();
-    };
-    const write = (chunk: string) => {
-      if (res.writableEnded || res.destroyed) throw new Error("viewer_closed");
-      res.write(chunk);
-    };
-    const handle = this.addSink({ write, end }, ttlMs, meta);
-    req.on("close", handle.remove);
-    return handle;
-  }
-
   addSink(sink: ScreencastSink, ttlMs: number, options: ScreencastSinkOptions = {}): ScreencastSinkHandle {
     const { tokenId, tokenHash } = options;
     const viewer: ActiveViewer = {
@@ -368,12 +349,17 @@ export interface SharedScreencastOptions
   maxSubscribers?: number;
 }
 
+interface ViewerSlot {
+  pending?: ScreencastViewerMeta;
+  cancelled: boolean;
+}
+
 /** Single CDP screencast per control: starts on first subscriber, stops on last, restarts wait for stop. */
 export class SharedScreencast {
   readonly #handle: ScreencastBridge;
   readonly #options: SharedScreencastOptions;
   readonly #maxSubscribers: number;
-  readonly #sinks = new Set<object>();
+  readonly #sinks = new Set<ViewerSlot>();
   readonly #listeners = new Set<object>();
   #hub: Promise<ScreencastHub> | undefined;
   #last: ScreencastHub | undefined;
@@ -404,11 +390,20 @@ export class SharedScreencast {
   }
 
   async addSink(sink: ScreencastSink, ttlMs: number, opts?: ScreencastSinkOptions) {
-    const { hub, release } = await this.#subscribe(this.#sinks);
+    const slot: ViewerSlot = {
+      pending: { tokenId: opts?.tokenId, tokenHash: opts?.tokenHash },
+      cancelled: false,
+    };
+    const { hub, release } = await this.#subscribe(this.#sinks, slot);
     const end = () => {
       release();
       sink.end();
     };
+    if (slot.cancelled || this.#closed) {
+      end();
+      return { isActive: () => false, remove: () => {} };
+    }
+    delete slot.pending;
     const viewer = hub.addSink({ write: (chunk) => sink.write(chunk), end }, ttlMs, opts);
     if (!hub.latestFrame) {
       void hub.captureOnDemand().then((f) => f && viewer.isActive() && hub.broadcastFrame(f));
@@ -417,7 +412,7 @@ export class SharedScreencast {
   }
 
   async addFrameListener(listener: ScreencastFrameListener): Promise<() => void> {
-    const { hub, release } = await this.#subscribe(this.#listeners);
+    const { hub, release } = await this.#subscribe(this.#listeners, {});
     const off = hub.addFrameListener(listener);
     return () => {
       off();
@@ -432,7 +427,9 @@ export class SharedScreencast {
   }
 
   removeViewersMatching(predicate: (meta: ScreencastViewerMeta) => boolean): void {
-    void this.#hub?.then((hub) => hub.removeViewersMatching(predicate)).catch(() => {});
+    // Fence joins still awaiting startup, and detach current viewers before another frame can arrive.
+    for (const slot of this.#sinks) if (slot.pending && predicate({ ...slot.pending })) slot.cancelled = true;
+    this.#last?.removeViewersMatching(predicate);
   }
 
   async close(): Promise<void> {
@@ -445,11 +442,10 @@ export class SharedScreencast {
   }
 
   /** Reserves a slot synchronously (so concurrent callers count), then joins or starts the stream. */
-  async #subscribe(bucket: Set<object>): Promise<{ hub: ScreencastHub; release: () => void }> {
+  async #subscribe<T>(bucket: Set<T>, token: T): Promise<{ hub: ScreencastHub; release: () => void }> {
     const max = this.#maxSubscribers;
     if (this.#closed) throw new Error("screencast_closed");
     if (this.activeSubscribers >= max) throw new ScreencastSubscriberLimitError(max);
-    const token = {};
     bucket.add(token);
     const release = () => {
       if (bucket.delete(token) && this.activeSubscribers === 0) this.#stopHub();

@@ -72,6 +72,37 @@ function recordingSink() {
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("SharedScreencast", () => {
+  test("removal ends active and joining viewers before the next frame, without stopping peers", async () => {
+    const fake = fakeBridge();
+    const shared = new SharedScreencast(fake.bridge, { settleDelayMs: 0 });
+    const [active, joining, peer] = [recordingSink(), recordingSink(), recordingSink()] as const;
+    try {
+      await shared.addSink(peer.sink, 60_000, { tokenId: "peer" });
+      await shared.addSink(active.sink, 60_000, { tokenId: "first" });
+      fake.emit("before");
+      const pending = shared.addSink(joining.sink, 60_000, { tokenId: "first" });
+      const before = active.chunks.length;
+      const checked: (string | undefined)[] = [];
+      shared.removeViewersMatching((meta) => {
+        checked.push(meta.tokenId);
+        return meta.tokenId === "first";
+      });
+      expect(checked.sort()).toEqual(["first", "first", "peer"]);
+      fake.emit("after");
+      const endedBeforeJoin = active.ended();
+      const joined = await pending;
+      expect(endedBeforeJoin).toBe(true);
+      expect(active.chunks).toHaveLength(before);
+      expect(joined.isActive()).toBe(false);
+      expect(joining.chunks).toEqual([]);
+      expect(joining.ended()).toBe(true);
+      expect(peer.chunks.at(-1)).toContain("after");
+      expect(shared.activeViewers).toBe(1);
+    } finally {
+      await shared.close();
+    }
+  });
+
   test("one underlying stream for many subscribers; only the last leaving stops it", async () => {
     const fake = fakeBridge();
     const shared = new SharedScreencast(fake.bridge, { settleDelayMs: 0 });
