@@ -20,6 +20,7 @@ import {
   createBrowser,
   type EgressPolicy,
   type NetworkRequestPart,
+  type PageSnapshot,
   validateRemoteEndpointUrl,
   type WebMcpToolDescriptor,
 } from "@belljar/sdk";
@@ -218,6 +219,7 @@ const integer = (minimum: number, maximum?: number, description?: string): JsonS
 });
 const toggle = (description: string): JsonSchema => ({ type: ["boolean", "object"], description });
 const bool = (description: string): JsonSchema => ({ type: "boolean", description });
+const interactive = bool("Only show controls and their ancestors. Omit to read status text.");
 const sessionIdSchema: JsonSchema = str("Session id from browser_open");
 const sessionSchema = (properties: Record<string, JsonSchema> = {}, ...required: string[]) =>
   objectSchema({ sessionId: sessionIdSchema, ...properties }, ["sessionId", ...required]);
@@ -306,6 +308,17 @@ export interface McpHandler {
 interface SessionEntry extends DynamicToolHost, YieldHost {
   readonly session: BrowserSession;
   readonly createdAtMs: number;
+}
+
+function snapshotMeta(entry: SessionEntry, { url, title, snapshotId, nodes }: PageSnapshot) {
+  return {
+    url,
+    title,
+    snapshotId,
+    refCount: Object.keys(nodes).length,
+    expiresInMs: expiresInMs(entry),
+    ...dynamicSummary(entry),
+  };
 }
 
 const expiresInMs = (entry: SessionEntry): number => Math.max(0, entry.session.lease.deadlineMs - Date.now());
@@ -407,7 +420,7 @@ function createSessionRegistry(options: McpHandlerOptions, toolsChanged: () => v
     try {
       if (closing) throw new ToolError("MCP server is shutting down", "shutting_down");
       const nav = await session.goto(url, { waitUntil: "load", timeoutMs: 30_000 });
-      const snap = await session.snapshot({ diff: false });
+      const snap = await session.snapshot({ diff: false, interactive: args.bool("interactive") });
       if (closing) throw new ToolError("MCP server is shutting down", "shutting_down");
       let sessionId: string;
       do sessionId = `s${randomBytes(6).toString("hex")}`;
@@ -430,14 +443,9 @@ function createSessionRegistry(options: McpHandlerOptions, toolsChanged: () => v
       return treeResult(
         {
           sessionId,
-          url: snap.url,
-          title: snap.title,
+          ...snapshotMeta(entry, snap),
           ...opt("status", nav.status),
-          snapshotId: snap.snapshotId,
-          refCount: Object.keys(snap.nodes).length,
-          expiresInMs: expiresInMs(entry),
           ...(p ? { persona: { id: p.id, preset: p.preset, geo: p.geo } } : {}),
-          ...dynamicSummary(entry),
         },
         snap.tree,
       );
@@ -510,6 +518,7 @@ function openTool(reg: SessionRegistry): ToolDef {
     inputSchema: objectSchema(
       {
         url: str("Absolute http(s) URL"),
+        interactive,
         allow: {
           type: "array",
           items: { type: "string" },
@@ -545,6 +554,7 @@ function pageTools(reg: SessionRegistry, allowEval: boolean): ToolDef[] {
       description:
         "Return metadata JSON, then the page's accessibility tree (stable @eN refs) as a raw text block. With search, the second block holds only matching lines plus their ancestors (refs are not renumbered).",
       inputSchema: sessionSchema({
+        interactive,
         search: str("Case-insensitive text to find"),
         contextLines: integer(0, 20),
         diffOnly: bool("Only lines changed since the previous snapshot"),
@@ -553,34 +563,20 @@ function pageTools(reg: SessionRegistry, allowEval: boolean): ToolDef[] {
       annotations: readOnly("Snapshot page"),
       run: withSession(async (session, args, entry) => {
         const search = args.str("search");
-        const maxNodes = args.num("maxNodes");
+        const snapshotOptions = { maxNodes: args.num("maxNodes"), interactive: args.bool("interactive") };
         if (search !== undefined) {
           const found = await session.searchSnapshot(search, {
             ...opt("contextLines", args.num("contextLines")),
-            ...(maxNodes !== undefined ? { snapshotOptions: { maxNodes } } : {}),
+            snapshotOptions,
           });
           await refreshDynamic(args.need("sessionId"), entry);
           const { matchText, ...meta } = found;
           return treeResult({ ...meta, expiresInMs: expiresInMs(entry) }, matchText);
         }
-        const snap = await session.snapshot({
-          diff: args.bool("diffOnly") === true,
-          ...opt("maxNodes", maxNodes),
-        });
+        const snap = await session.snapshot({ ...snapshotOptions, diff: args.bool("diffOnly") === true });
         entry.url = snap.url;
         await refreshDynamic(args.need("sessionId"), entry, snap.webMcpTools);
-        return treeResult(
-          {
-            ...dynamicSummary(entry),
-            snapshotId: snap.snapshotId,
-            url: snap.url,
-            title: snap.title,
-            diffMode: snap.diffMode,
-            refCount: Object.keys(snap.nodes).length,
-            expiresInMs: expiresInMs(entry),
-          },
-          snap.tree,
-        );
+        return treeResult({ ...snapshotMeta(entry, snap), diffMode: snap.diffMode }, snap.tree);
       }),
     },
     {

@@ -62,6 +62,7 @@ console.log(receipt.effect);
 
 - `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses.
 - `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which you can pass as an action `target`.
+- To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
 - To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 - On Node 24+, run `bun run build`, then import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
 

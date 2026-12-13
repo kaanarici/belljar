@@ -35,6 +35,7 @@ From the clone, use `bun run belljar` wherever this guide says `belljar`. `bun r
 ```bash
 belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
 belljar browse snapshot                 # full tree with @eN refs
+belljar browse snapshot --interactive   # controls with context on long pages
 belljar browse click @e12               # prints the effect
 belljar browse snapshot --diff          # only lines that changed
 belljar browse fill @e4 --stdin < value.txt   # value never echoed
@@ -44,6 +45,8 @@ belljar browse scroll 600
 belljar browse act '{"op":"upload","target":"@e5","files":["/abs/path/report.pdf"]}'
 belljar browse close
 ```
+
+Use `interactive: true` on MCP `browser_open` or `browser_snapshot`, or on SDK `session.snapshot()`, to find controls. Omit it to verify page text after acting. Each view tracks its own changes.
 
 Rules that keep you out of trouble:
 

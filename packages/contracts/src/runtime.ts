@@ -86,6 +86,8 @@ export interface SnapshotOptions {
   maxNodes?: number;
   maxTextLength?: number;
   includeText?: boolean;
+  /** Show controls with their ancestors and the page header. Full and interactive diffs are independent. */
+  interactive?: boolean;
   diff?: boolean;
   query?: string;
   resetDiff?: boolean;
@@ -314,7 +316,7 @@ export interface ScriptResult<T = unknown> {
   durationMs: number;
 }
 
-export interface ActOptions {
+interface ActionRunOptions {
   snapshotId?: number;
   settle?: boolean;
   settleQuietMs?: number;
@@ -323,17 +325,20 @@ export interface ActOptions {
   expectedHumanInteractionSeq?: number;
   idempotencyKey?: string;
   throwOnRefusal?: boolean;
-  /** Postcondition for mutating ops; a step-level `expect` takes precedence. */
-  expect?: ActionExpectation;
   /**
    * Speculatively push a post-settle snapshot (`"diff"` Myers diff or `"full"`) inline
-   * inside the action receipt, eliminating a separate `snapshot()` round trip.
+   * inside the receipt, eliminating a separate `snapshot()` round trip.
    */
   returnSnapshot?: ReturnSnapshotMode;
   returnSnapshotOptions?: Omit<SnapshotOptions, "diff">;
-  /** Overrides session-level humanized input physics for this action (`true`, `false`, or tuning options). */
+  /** Overrides session-level humanized input physics for the action or every step in the batch. */
   humanize?: boolean | HumanizeOptions;
   signal?: AbortSignal;
+}
+
+export interface ActOptions extends ActionRunOptions {
+  /** Postcondition for mutating ops; a step-level `expect` takes precedence. */
+  expect?: ActionExpectation;
 }
 
 export interface ActReceipt {
@@ -362,25 +367,8 @@ export interface ActReceipt {
   hooks?: HookAuditEntry[];
 }
 
-export interface BatchRunOptions {
-  snapshotId?: number;
-  settle?: boolean;
-  settleQuietMs?: number;
-  settleMaxMs?: number;
+export interface BatchRunOptions extends ActionRunOptions {
   stopOnError?: boolean;
-  checkHandoff?: boolean;
-  expectedHumanInteractionSeq?: number;
-  idempotencyKey?: string;
-  throwOnRefusal?: boolean;
-  /**
-   * Speculatively push a post-settle snapshot (`"diff"` Myers diff or `"full"`) inline
-   * inside the batch receipt, eliminating a separate `snapshot()` round trip.
-   */
-  returnSnapshot?: ReturnSnapshotMode;
-  returnSnapshotOptions?: Omit<SnapshotOptions, "diff">;
-  /** Overrides session-level humanized input physics for every step in this batch. */
-  humanize?: boolean | HumanizeOptions;
-  signal?: AbortSignal;
 }
 
 export interface BatchActionReceipt extends ActionReceipt {

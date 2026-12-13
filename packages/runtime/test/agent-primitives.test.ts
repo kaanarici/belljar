@@ -282,6 +282,12 @@ describe("agent primitives on real Chrome", () => {
     // Rects are in top-page coordinates: below the iframe's 40px margin and 4px border.
     expect(pay?.rect?.y).toBeGreaterThan(40);
 
+    const controls = await session.snapshot({ interactive: true, diff: false });
+    expect(controls.tree).toContain('iframe[Payment]\n    frame "/child"');
+    expect(controls.tree).toContain(`button ${pay?.ref} "Pay"`);
+    expect(controls.find({ role: "button", name: "Pay" })?.ref).toBe(pay?.ref);
+    expect(controls.find({ role: "textbox", name: "Card number" })?.ref).toBe(card?.ref);
+
     const fill = await session.act({ op: "fill", target: card?.ref ?? "", value: "4242 4242" });
     expect(fill).toMatchObject({ ok: true, effect: "confirmed", evidence: { valueReadback: "4242 4242" } });
     const click = await session.act({ op: "click", target: { role: "button", name: "Pay" } });

@@ -107,7 +107,7 @@ async function mergeCrossOriginFrames(
         lines.push(line);
         continue;
       }
-      const pad = "  ".repeat(Math.max(0, hit.p.depth - 1));
+      const pad = "  ".repeat(hit.p.depth);
       const [head, ...body] = hit.r.lines;
       lines.push(`${pad}${(head ?? "").replace(/^page /, "frame ")}`);
       for (const l of body) lines.push(pad + l);
@@ -372,6 +372,25 @@ function visibleNodes(lines: readonly string[], nodes: Readonly<Record<string, S
   return visible;
 }
 
+function keepBranch(keep: Set<number>, parentOf: number[], i: number) {
+  for (let p = i; p >= 0 && !keep.has(p); p = parentOf[p] ?? -1) keep.add(p);
+}
+
+function interactiveTree({ lines, nodes }: Pick<RawSnapshotResult, "lines" | "nodes">) {
+  const { parentOf } = treeLayout(lines);
+  const keep = new Set([0]);
+  for (const [i, line] of lines.entries()) {
+    const ref = lineRef(line);
+    if (ref && nodes[ref]) keepBranch(keep, parentOf, i);
+  }
+  return selectLines(lines, nodes, keep);
+}
+
+function selectLines(lines: readonly string[], nodes: Record<string, SnapshotNode>, keep: Set<number>) {
+  const selected = lines.filter((_, i) => keep.has(i));
+  return { lines: selected, nodes: visibleNodes(selected, nodes) };
+}
+
 export function projectSnapshotQuery(
   lines: readonly string[],
   nodes: Record<string, SnapshotNode>,
@@ -386,7 +405,7 @@ export function projectSnapshotQuery(
   const tokens = normalized.split(/\s+/).filter(Boolean);
 
   const { depths, parentOf } = treeLayout(lines);
-  const matched = new Set<number>();
+  const keep = new Set([0]);
   for (const [i, line] of lines.entries()) {
     const ref = lineRef(line);
     const node = ref ? nodes[ref] : undefined;
@@ -401,35 +420,21 @@ export function projectSnapshotQuery(
       .join(" ")
       .toLowerCase();
 
-    if (haystack.includes(normalized) || tokens.every((tok) => haystack.includes(tok))) {
-      matched.add(i);
-    }
-  }
-
-  const keep = new Set<number>();
-  if (lines.length > 0) keep.add(0);
-
-  for (const m of matched) {
-    keep.add(m);
-    let p = parentOf[m] ?? -1;
-    while (p >= 0) {
-      keep.add(p);
-      p = parentOf[p] ?? -1;
-    }
-    const baseDepth = depths[m] ?? 0;
+    if (!tokens.every((tok) => haystack.includes(tok))) continue;
+    keepBranch(keep, parentOf, i);
+    const baseDepth = depths[i] ?? 0;
     let addedDesc = 0;
-    for (let j = m + 1; j < lines.length; j++) {
+    for (let j = i + 1; j < lines.length && addedDesc < maxDescendantsPerMatch; j++) {
       const dj = depths[j] ?? 0;
       if (dj <= baseDepth) break;
-      if (dj - baseDepth <= maxDescendantDepth && addedDesc < maxDescendantsPerMatch) {
+      if (dj - baseDepth <= maxDescendantDepth) {
         keep.add(j);
         addedDesc++;
       }
     }
   }
 
-  const filteredLines = lines.filter((_, i) => keep.has(i));
-  return { lines: filteredLines, nodes: visibleNodes(filteredLines, nodes) };
+  return selectLines(lines, nodes, keep);
 }
 
 interface SnapshotBaseline {
@@ -458,7 +463,8 @@ export class SnapshotTracker {
     return JSON.stringify({
       maxNodes: options.maxNodes ?? 500,
       maxTextLength: options.maxTextLength ?? 120,
-      includeText: options.includeText ?? true,
+      includeText: options.includeText ?? !options.interactive,
+      interactive: options.interactive === true,
       query: options.query?.trim().toLowerCase() ?? "",
       budgetTokens: options.budgetTokens ?? null,
     });
@@ -475,18 +481,15 @@ export class SnapshotTracker {
     const rawFullTree = raw.lines.join("\n");
     const rawFullTokens = estimateTokens(rawFullTree);
 
-    const trimmedQuery = options.query?.trim();
-    const hasQuery = Boolean(trimmedQuery);
-    const queried =
-      trimmedQuery && options.query !== undefined
-        ? projectSnapshotQuery(raw.lines, raw.nodes, options.query)
-        : { lines: raw.lines, nodes: raw.nodes };
+    const query = options.query?.trim();
+    const queried = query ? projectSnapshotQuery(raw.lines, raw.nodes, query) : raw;
+    const view = options.interactive === true ? interactiveTree(queried) : queried;
     // A budget trims the full tree before diffing, so the stored baseline is exactly what the caller saw.
     const budgeted =
       options.budgetTokens === undefined
         ? null
-        : budgetSnapshotTree(queried.lines.join("\n"), queried.nodes, options.budgetTokens);
-    const projected = budgeted ? { lines: budgeted.tree.split("\n"), nodes: budgeted.nodes } : queried;
+        : budgetSnapshotTree(view.lines.join("\n"), view.nodes, options.budgetTokens);
+    const projected = budgeted ? { lines: budgeted.tree.split("\n"), nodes: budgeted.nodes } : view;
 
     const workingFullTree = projected.lines.join("\n");
     const workingFullTokens = estimateTokens(workingFullTree);
@@ -503,7 +506,7 @@ export class SnapshotTracker {
     let tree = workingFullTree;
     let diffMode: "full" | "diff" = "full";
     let estimatedTokens = workingFullTokens;
-    let savedTokens = hasQuery || budgeted ? Math.max(0, rawFullTokens - workingFullTokens) : 0;
+    let savedTokens = Math.max(0, rawFullTokens - workingFullTokens);
 
     if (wantDiff && !options.resetDiff && prev) {
       const diff = computeMyersLineDiff(prev.lines, projected.lines, snapshotId, prev.snapshotId);
@@ -547,20 +550,6 @@ export interface BudgetedSnapshotOptions extends SnapshotOptions {
   budgetTokens?: number;
 }
 
-const INTERACTIVE_ROLES = new Set([
-  "button",
-  "link",
-  "textbox",
-  "combobox",
-  "checkbox",
-  "radio",
-  "menuitem",
-  "tab",
-  "searchbox",
-  "switch",
-  "slider",
-  "option",
-]);
 const STRUCTURAL_HEAD_RE =
   /^(?:h[1-6]|main|navigation|banner|contentinfo|form|search|region|complementary|article|dialog|alertdialog|table|list|iframe|shadow)(?:\[|$)/;
 const LINE_HEAD_RE = /^\s*(?:[-+~] )?(\S+)/;
@@ -632,11 +621,9 @@ function budgetSnapshotTree(
 
   const isProtected = (i: number): boolean => {
     if (i === 0) return true;
-    const head = LINE_HEAD_RE.exec(lines[i] ?? "");
-    const role = head?.[1] ?? "";
-    return (
-      (lineRef(lines[i] ?? "") !== undefined && INTERACTIVE_ROLES.has(role)) || STRUCTURAL_HEAD_RE.test(role)
-    );
+    const line = lines[i] ?? "";
+    const ref = lineRef(line);
+    return ref ? !!sourceNodes[ref] : STRUCTURAL_HEAD_RE.test(LINE_HEAD_RE.exec(line)?.[1] ?? "");
   };
   const candidates = lines
     .map((_, i) => i)
@@ -761,7 +748,7 @@ export function scanSnapshot(
     if (!matches(line)) continue;
     matchedLines++;
     for (let j = Math.max(0, i - context); j <= Math.min(lines.length - 1, i + context); j++) {
-      for (let p = j; p >= 0 && !keep.has(p); p = parentOf[p] ?? -1) keep.add(p);
+      keepBranch(keep, parentOf, j);
     }
   }
   if (matchedLines === 0) return { matchText: "", totalLines: lines.length, matchedLines };

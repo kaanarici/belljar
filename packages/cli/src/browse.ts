@@ -158,7 +158,7 @@ function browseUsage(): string {
     "Subcommands:",
     "  open <url> [--allow <o>...] [--ttl-ms MS] [--replace] [--stealth] [--persona P] [--geo G] [--humanize|--no-humanize]",
     "  goto <url>                         Navigate the open session",
-    "  snapshot [--diff] [--query TEXT]   Print the accessibility tree (@eN refs)",
+    "  snapshot [--diff] [--query TEXT] [--interactive]   Show the tree or just controls with context",
     "  click <target>                     Click an @eN ref or CSS selector",
     "  hover <target>                     Hover a target",
     "  fill <target> [<value> | --stdin]  Fill an input (value is never echoed)",
@@ -199,7 +199,7 @@ const BROWSE_SUBCOMMAND_SPECS = {
     replace: booleanFlag,
     ...STEALTH_SESSION_CLI_OPTIONS,
   }),
-  snapshot: command(false, { diff: booleanFlag, query: stringFlag }),
+  snapshot: command(false, { diff: booleanFlag, query: stringFlag, interactive: booleanFlag }),
   goto: positional,
   click: action,
   hover: action,
@@ -546,10 +546,10 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
 
     if (sub === "snapshot") {
       const diff = values.diff === true;
+      const interactive = values.interactive === true;
       const query = getTrimmedString(values.query);
-      const res = await runOp("snapshot", { diff, ...(query ? { query } : {}) }, false);
-      if (!res.ok) return res.exitCode;
-      return success({ snapshot: res.reply.value }, res.reply.value.tree);
+      const res = await runOp("snapshot", { diff, interactive, query }, false);
+      return res.ok ? success({ snapshot: res.reply.value }, res.reply.value.tree) : res.exitCode;
     }
 
     const humanizeCheck = parseHumanizeActionFlags(values);

@@ -3,7 +3,12 @@ import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
-import { attachSnapshotHelpers, type PageSnapshot, type SnapshotNode } from "@belljar/contracts";
+import {
+  attachSnapshotHelpers,
+  type PageSnapshot,
+  type SnapshotNode,
+  type SnapshotOptions,
+} from "@belljar/contracts";
 import { LocalLeaseProvider, SecretVault } from "@belljar/engine";
 import { generateReceiptSigningKeyPair } from "../src/receipts.ts";
 import { RuntimeSession } from "../src/session.ts";
@@ -28,7 +33,7 @@ import { unifiedLineDiff, type WatchEvent, watchSession } from "../src/watch.ts"
 function makeSnapshot(lines: string[]): PageSnapshot {
   const nodes: Record<string, SnapshotNode> = {};
   for (const line of lines) {
-    const m = line.match(/^\s*(\S+) (@e\d+)/);
+    const m = line.match(/^\s*(\S+) (@(?:f\d+)?e\d+)/);
     if (m?.[1] && m[2]) nodes[m[2]] = { ref: m[2], role: m[1], tag: m[1] === "link" ? "a" : m[1] };
   }
   const tree = lines.join("\n");
@@ -149,6 +154,39 @@ describe("applySnapshotTokenBudget", () => {
     for (const bad of [31, 0, -5, 64.5, Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(() => applySnapshotTokenBudget(snap, bad)).toThrow(RangeError);
     }
+  });
+});
+
+describe("interactive snapshots", () => {
+  test("keeps only controls and their context with an independent diff baseline", () => {
+    const lines = [
+      'page "Shop"',
+      '  text "Tip @e3"',
+      "  main[Checkout]",
+      '    textbox @e1 "Address"',
+      "    iframe[Card]",
+      '      button @f1e2 "Pay"',
+      "  contentinfo",
+      '    text "Delivery details"',
+    ];
+    const raw = { ...makeSnapshot(lines), lines };
+    const tracker = new SnapshotTracker();
+    const capture = (options: SnapshotOptions) =>
+      tracker.finalize(raw, "shop", options, tracker.nextSnapshotId(), 1, 1);
+    const full = capture({});
+    const controls = capture({ interactive: true });
+    expect(controls.diffMode).toBe("full");
+    expect(controls.tree.split("\n")).toEqual([lines[0]!, ...lines.slice(2, 6)]);
+    expect(controls.nodes).toEqual(full.nodes);
+    expect(controls.savedTokens).toBe(full.estimatedTokens - controls.estimatedTokens);
+    expect(capture({ interactive: true }).diffMode).toBe("diff");
+    expect(capture({}).tree).toContain("base=1 (unchanged)");
+    const pay = capture({ query: "Pay", interactive: true });
+    expect(Object.keys(pay.nodes)).toEqual(["@f1e2"]);
+    expect(pay.tree).toContain("iframe[Card]");
+    const none = capture({ query: "Delivery", interactive: true });
+    expect(none.tree).toBe(lines[0]!);
+    expect(none.nodes).toEqual({});
   });
 });
 

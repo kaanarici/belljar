@@ -197,6 +197,13 @@ describe("Stateful CLI browse lifecycle", () => {
       );
       expect(bumpNode).toBeDefined();
 
+      const controls = await runCmd(["browse", "snapshot", "--interactive", "--session", "demo", "--json"]);
+      expect(controls.status, controls.stderr).toBe(0);
+      const focused = JSON.parse(controls.stdout).snapshot;
+      expect(focused.nodes).toEqual(snap1Json.snapshot.nodes);
+      expect(focused.tree).not.toContain("count=0");
+      expect(focused.tree).toContain(`button ${bumpNode!.ref} "Bump Count"`);
+
       const queried = await runCmd([
         "browse",
         "snapshot",

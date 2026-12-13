@@ -866,7 +866,7 @@ export interface CrossOriginFramePlaceholder {
 export function buildSnapshotExpression(options: SnapshotOptions, scope: RefScope): string {
   const maxNodes = options.maxNodes ?? 500;
   const maxTextLength = options.maxTextLength ?? 120;
-  const includeText = options.includeText ?? true;
+  const includeText = options.includeText ?? !options.interactive;
   // Read-only snapshots number themselves in-page; owner snapshots carry the session tracker's id.
   const snapshotIdExpr =
     scope.refs === "owner" ? String(scope.snapshotId ?? 1) : "(globalThis[SLOT.key]?.snapshotId ?? 0) + 1";
@@ -1201,7 +1201,7 @@ export function buildSnapshotExpression(options: SnapshotOptions, scope: RefScop
 
       let childDepth = depth;
       const sr = __pShadow(el);
-      if (__BELLJAR_HEADING_TAGS.has(tagUpper)) {
+      if (${!options.interactive} && __BELLJAR_HEADING_TAGS.has(tagUpper)) {
         const text = __pClean(__pText(el), MAX_TEXT);
         if (text) {
           visited++;

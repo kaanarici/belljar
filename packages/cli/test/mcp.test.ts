@@ -247,6 +247,7 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
       res.end(`<!doctype html><html><head><title>MCP Fixture</title></head><body>
+        ${req.url === "/long" ? "<h2>Order history</h2><p>Details about this order</p>".repeat(600) : ""}
         <nav aria-label="Toolbar"><ul><li><button id="load" type="button">Load data</button></li></ul></nav>
         <div id="out">idle</div>
         <script>
@@ -304,7 +305,13 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       expect(sessionsList).toHaveLength(1);
       expect(sessionsList[0]?.sessionId).toBe(sessionId);
 
+      expect(openedTree).toContain("idle");
+      const focused = await client.call("browser_snapshot", { sessionId, interactive: true });
+      expect(toolJson(focused).refCount).toBe(opened.refCount);
+      expect(toolTree(focused)).not.toContain("idle");
+      expect(toolTree(focused)).toContain("navigation");
       const foundReply = await client.call("browser_snapshot", {
+        interactive: true,
         sessionId,
         search: "load data",
         contextLines: 0,
@@ -317,16 +324,17 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       const ref = matchText.match(/button (@e\d+) "Load data"/)?.[1];
       expect(ref).toBeDefined();
       expect(openedTree).toContain(`button ${ref} "Load data"`);
+      expect(toolTree(focused)).toContain(`button ${ref} "Load data"`);
 
-      const acted = toolJson(
-        await client.call("browser_act", {
-          sessionId,
-          steps: [
-            { op: "click", target: ref },
-            { op: "waitFor", text: "loaded 200", timeoutMs: 5_000 },
-          ],
-        }),
-      );
+      const actionReply = await client.call("browser_act", {
+        sessionId,
+        steps: [
+          { op: "click", target: ref },
+          { op: "waitFor", text: "loaded 200", timeoutMs: 5_000 },
+        ],
+      });
+      const acted = toolJson(actionReply);
+      expect(toolTree(actionReply)).toContain("loaded 200");
       expect(acted.ok).toBe(true);
       const steps = acted.steps as Array<{ op: string; ok: boolean }>;
       expect(steps.map((s) => [s.op, s.ok])).toEqual([
@@ -397,7 +405,23 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       await new Promise((r) => setTimeout(r, Number(shortLived.expiresInMs) + 100));
 
       // Leave a session open so EOF shutdown has to reap it.
-      toolJson(await client.call("browser_open", { url: `${origin}/`, allow: [origin] }));
+      const dense = await client.call("browser_open", {
+        url: `${origin}/long`,
+        allow: [origin],
+        interactive: true,
+      });
+      const denseSession = toolJson(dense).sessionId;
+      const load = toolTree(dense).match(/button (@e\d+) "Load data"/)?.[1];
+      expect(load).toBeDefined();
+      expect(toolTree(dense)).not.toContain("Details about this order");
+      const clicked = await client.call("browser_act", {
+        sessionId: denseSession,
+        steps: [
+          { op: "click", target: load },
+          { op: "waitFor", text: "loaded 200", timeoutMs: 5_000 },
+        ],
+      });
+      expect(toolJson(clicked).ok).toBe(true);
       expect(JSON.parse(toolText(await client.call("browser_sessions", {})))).toHaveLength(1);
       chromePids = descendantPids(child.pid ?? -1);
       expect(chromePids.length).toBeGreaterThan(0);
