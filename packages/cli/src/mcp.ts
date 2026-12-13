@@ -8,7 +8,6 @@ import {
   decodeHumanizeInput,
   decodePersonaInput,
   decodeStealthInput,
-  type HandoffReason,
   normalizeSessionStealth,
   PERSONA_PRESET_NAMES,
   readSecretFile,
@@ -16,17 +15,11 @@ import {
 } from "@belljar/contracts";
 import {
   type ActionStep,
-  type BatchActionReceipt,
   type BelljarBrowser,
   type BrowserSession,
   createBrowser,
   type EgressPolicy,
-  type ExportedApiEndpoint,
-  type HandoffEndpoint,
-  type LiveViewEndpoint,
   type NetworkRequestPart,
-  replayApiEndpoint,
-  UnsupportedRemoteOperationError,
   validateRemoteEndpointUrl,
   type WebMcpToolDescriptor,
 } from "@belljar/sdk";
@@ -39,6 +32,32 @@ import {
   parseCommandArgs,
   parsePositiveIntOption,
 } from "./args.ts";
+import {
+  callSiteTool,
+  compactRun,
+  type DynamicToolHost,
+  dynamicSummary,
+  dynamicToolSessionId,
+  errorCode,
+  errorMessage,
+  errorResult,
+  isRecord,
+  type JsonSchema,
+  newDynamicState,
+  objectSchema,
+  opt,
+  refreshDynamicTools,
+  str,
+  type ToolAnnotations,
+  type ToolArgs,
+  type ToolDef,
+  ToolError,
+  type ToolResult,
+  textResult,
+  treeResult,
+  validateArgs,
+} from "./mcp-tools.ts";
+import { closeActiveHandoff, HANDOFF_REASONS, runBrowserYield, type YieldHost } from "./mcp-yield.ts";
 import { parseSessionStealthFlags, STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
@@ -49,23 +68,6 @@ const DEFAULT_HTTP_PORT = 8795;
 const MAX_TTL_MS = 60 * 60_000;
 /** Matches the SDK and `belljar browse` lease default. */
 export const DEFAULT_MCP_TTL_MS = 5 * 60_000;
-const DYNAMIC_TOOL_CAP = 12;
-const DYNAMIC_BODY_MAX_CHARS = 64 * 1024;
-const SAFE_FORM_IDENT = /^[A-Za-z0-9_.:-]{1,80}$/;
-/** Page-derived schema keys (path/query params, form fields): short and selector/JSON-safe. */
-const SAFE_PARAM_IDENT = /^[A-Za-z0-9_.-]{1,40}$/;
-const MAX_DYNAMIC_PARAMS = 16;
-const MAX_ENUM_OPTIONS = 12;
-const MAX_ENUM_OPTION_CHARS = 64;
-const MAX_PAGE_TEXT_CHARS = 200;
-const UNSAFE_TEXT = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
-
-/** Page text in tool metadata: control/format chars and newlines collapsed, clipped to `max` code points. */
-function pageText(raw: string, max = MAX_PAGE_TEXT_CHARS): string {
-  const flat = raw.replace(new RegExp(UNSAFE_TEXT, "gu"), " ").replace(/\s+/g, " ").trim();
-  const chars = [...flat];
-  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : flat;
-}
 const TOOLS_LIST_CHANGED = { jsonrpc: "2.0", method: "notifications/tools/list_changed" } as const;
 
 type JsonRpcId = string | number | null;
@@ -74,156 +76,6 @@ type JsonRpcResponse =
   | { jsonrpc: "2.0"; id: JsonRpcId; error: { code: number; message: string } };
 export type McpReply = JsonRpcResponse | JsonRpcResponse[] | null;
 export type McpNotification = typeof TOOLS_LIST_CHANGED;
-
-type JsonSchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean";
-
-interface JsonSchema {
-  type: JsonSchemaType | readonly JsonSchemaType[];
-  description?: string;
-  properties?: Record<string, JsonSchema>;
-  required?: string[];
-  items?: JsonSchema;
-  enum?: string[];
-  minimum?: number;
-  maximum?: number;
-  minItems?: number;
-  additionalProperties?: boolean;
-}
-
-interface ToolAnnotations {
-  title: string;
-  readOnlyHint?: boolean;
-  destructiveHint?: boolean;
-  idempotentHint?: boolean;
-  openWorldHint: boolean;
-}
-
-type ToolContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: "image/png" };
-type ToolResult = { content: ToolContent[]; isError?: boolean };
-interface ToolDef {
-  name: string;
-  description: string;
-  inputSchema: JsonSchema;
-  annotations: ToolAnnotations;
-  run(args: ToolArgs): Promise<ToolResult>;
-}
-class ToolError extends Error {
-  constructor(
-    message: string,
-    readonly code = "invalid_arguments",
-  ) {
-    super(message);
-  }
-}
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-/** Stable machine code for an error: ToolError codes, then egress refusal reasons, then `code` fields. */
-function errorCode(e: unknown): string {
-  if (e instanceof ToolError) return e.code;
-  if (isRecord(e) || e instanceof Error) {
-    const { reason, code } = e as { reason?: unknown; code?: unknown };
-    if (typeof reason === "string" && reason !== "") return reason;
-    if (typeof code === "string" && code !== "") return code.toLowerCase();
-  }
-  return "tool_failed";
-}
-const jsonBlock = (payload: unknown): ToolContent => ({ type: "text", text: JSON.stringify(payload) });
-const textResult = (payload: unknown): ToolResult => ({ content: [jsonBlock(payload)] });
-const errorResult = (code: string, message: string): ToolResult => ({
-  content: [jsonBlock({ error: { code, message } })],
-  isError: true,
-});
-/** Compact metadata JSON first, then the accessibility tree as its own raw text block (never JSON-escaped). */
-const treeResult = (meta: Record<string, unknown>, tree: string | undefined): ToolResult =>
-  tree === undefined
-    ? textResult(meta)
-    : { content: [jsonBlock({ ...meta, treeChars: tree.length }), { type: "text", text: tree }] };
-
-const opt = <T>(k: string, v: T | undefined): Record<string, T> => (v === undefined ? {} : { [k]: v });
-class ToolArgs {
-  constructor(private readonly raw: Record<string, unknown>) {}
-  decode<T>(
-    key: string,
-    fn: (raw: unknown) => { ok: true; value: T } | { ok: false; reason: string },
-  ): T | undefined {
-    const raw = this.raw[key];
-    if (raw === undefined) return undefined;
-    const result = fn(raw);
-    if (!result.ok) throw new ToolError(`Invalid ${key}: ${result.reason}`);
-    return result.value;
-  }
-  str(key: string): string | undefined {
-    return typeof this.raw[key] === "string" ? this.raw[key] : undefined;
-  }
-  need(key: string): string {
-    const v = this.str(key);
-    if (v === undefined) throw new ToolError(`Missing required string "${key}"`);
-    return v;
-  }
-  num(key: string): number | undefined {
-    return typeof this.raw[key] === "number" ? this.raw[key] : undefined;
-  }
-  bool(key: string): boolean | undefined {
-    return typeof this.raw[key] === "boolean" ? this.raw[key] : undefined;
-  }
-  list(key: string): unknown[] | undefined {
-    return Array.isArray(this.raw[key]) ? this.raw[key] : undefined;
-  }
-  get(key: string): unknown {
-    return this.raw[key];
-  }
-}
-
-function checkSingleType(path: string, type: JsonSchemaType, schema: JsonSchema, v: unknown): string | null {
-  if (type === "string") {
-    if (typeof v !== "string") return `${path} must be a string`;
-    return schema.enum && !schema.enum.includes(v)
-      ? `${path} must be one of ${schema.enum.join(", ")}`
-      : null;
-  }
-  if (type === "boolean") return typeof v === "boolean" ? null : `${path} must be a boolean`;
-  if (type === "object") return isRecord(v) ? null : `${path} must be an object`;
-  if (type === "array") {
-    if (!Array.isArray(v)) return `${path} must be an array`;
-    if (schema.minItems !== undefined && v.length < schema.minItems)
-      return `${path} must have at least ${schema.minItems} item(s)`;
-    if (schema.items?.type === "object") return null;
-    for (const [i, item] of v.entries()) {
-      const err = schema.items ? checkValue(`${path}[${i}]`, schema.items, item) : null;
-      if (err) return err;
-    }
-    return null;
-  }
-  if (typeof v !== "number" || !Number.isFinite(v)) return `${path} must be a number`;
-  if (type === "integer" && !Number.isSafeInteger(v)) return `${path} must be an integer`;
-  if (schema.minimum !== undefined && v < schema.minimum) return `${path} must be >= ${schema.minimum}`;
-  if (schema.maximum !== undefined && v > schema.maximum) return `${path} must be <= ${schema.maximum}`;
-  return null;
-}
-
-function checkValue(path: string, schema: JsonSchema, v: unknown): string | null {
-  if (!Array.isArray(schema.type)) return checkSingleType(path, schema.type as JsonSchemaType, schema, v);
-  return schema.type.some((t) => checkSingleType(path, t, schema, v) === null)
-    ? null
-    : `${path} must be one of types: ${schema.type.join(" | ")}`;
-}
-
-function validateArgs(schema: JsonSchema, raw: unknown): ToolArgs {
-  const args = raw === undefined ? {} : raw;
-  if (!isRecord(args)) throw new ToolError("arguments must be an object");
-  const props = schema.properties ?? {};
-  for (const key of Object.keys(args)) if (!(key in props)) throw new ToolError(`Unknown argument "${key}"`);
-  for (const key of schema.required ?? [])
-    if (args[key] === undefined) throw new ToolError(`Missing required argument "${key}"`);
-  for (const [key, propSchema] of Object.entries(props)) {
-    if (args[key] === undefined) continue;
-    const err = checkValue(key, propSchema, args[key]);
-    if (err) throw new ToolError(err);
-  }
-  return new ToolArgs(args);
-}
 
 const waitModes = ["commit", "domcontentloaded", "load"] as const;
 const step = (doc: string, ...fields: string[]) => ({ fields, doc });
@@ -353,30 +205,6 @@ function parseStep(raw: unknown, index: number, allowEval: boolean): ActionStep 
   };
 }
 
-const dynamicSummary = (entry: SessionEntry): { dynamicTools?: string[] } =>
-  entry.dynamic.length > 0 ? { dynamicTools: entry.dynamic.map((t) => t.name) } : {};
-
-const compactRun = (r: BatchActionReceipt): Record<string, unknown> => ({
-  ok: r.ok,
-  outcome: r.outcome,
-  url: r.url,
-  title: r.title,
-  ...opt("detail", r.detail || undefined),
-  steps: r.steps.map((st) => ({
-    index: st.index,
-    op: st.op,
-    ok: st.ok,
-    ...opt("target", st.target),
-    ...opt("effect", st.effect),
-    ...opt("outcome", st.outcome),
-    ...opt("error", st.error),
-    ...opt("value", st.value),
-  })),
-  ...opt("extracted", r.extracted),
-  ...(r.handoff?.needed ? { handoff: r.handoff } : {}),
-});
-
-const str = (description: string): JsonSchema => ({ type: "string", description });
 const enumStr = (values: readonly string[], description?: string): JsonSchema => ({
   type: "string",
   enum: [...values],
@@ -391,21 +219,8 @@ const integer = (minimum: number, maximum?: number, description?: string): JsonS
 const toggle = (description: string): JsonSchema => ({ type: ["boolean", "object"], description });
 const bool = (description: string): JsonSchema => ({ type: "boolean", description });
 const sessionIdSchema: JsonSchema = str("Session id from browser_open");
-const objectSchema = (properties: Record<string, JsonSchema>, required: string[] = []): JsonSchema => ({
-  type: "object",
-  properties,
-  ...(required.length > 0 ? { required } : {}),
-  additionalProperties: false,
-});
-
 const sessionSchema = (properties: Record<string, JsonSchema> = {}, ...required: string[]) =>
   objectSchema({ sessionId: sessionIdSchema, ...properties }, ["sessionId", ...required]);
-const HANDOFF_REASONS: readonly HandoffReason[] = [
-  "manual",
-  "auth_required",
-  "interactive_challenge",
-  "security_block",
-];
 const networkParts: NetworkRequestPart[] = [
   "summary",
   "request_headers",
@@ -458,154 +273,6 @@ function stepItemSchema(allowEval: boolean): JsonSchema {
   };
 }
 
-type ActiveHandoff =
-  | { readonly kind: "endpoint"; readonly endpoint: HandoffEndpoint; readonly reason: HandoffReason }
-  | { readonly kind: "live_view"; readonly view: LiveViewEndpoint; readonly reason: HandoffReason };
-
-interface SessionEntry {
-  readonly session: BrowserSession;
-  readonly createdAtMs: number;
-  /** The egress policy the session was opened with; dynamic API replays run under it. */
-  readonly policy: EgressPolicy;
-  url: string;
-  webTools: readonly WebMcpToolDescriptor[];
-  dynamic: ToolDef[];
-  /** Observed GET endpoints, recomputed only when the session's exchange count moves. */
-  api?: { exchanges: number; endpoints: readonly ExportedApiEndpoint[] };
-  handoff?: ActiveHandoff;
-}
-
-const slug = (raw: string): string =>
-  raw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "") || "tool";
-
-/** Dynamic tools are namespaced `<sessionId>__<name>` so sessions on the same site never shadow each other. */
-const DYNAMIC_SEPARATOR = "__";
-function claimName(sessionId: string, raw: string, taken: Set<string>): string {
-  const base = `${sessionId}${DYNAMIC_SEPARATOR}${slug(raw)}`.slice(0, 60);
-  let name = base;
-  for (let i = 2; taken.has(name); i++) name = `${base.slice(0, 63 - String(i).length)}_${i}`;
-  taken.add(name);
-  return name;
-}
-
-/** Null when the endpoint's path params cannot be exposed safely; unsafe or excess query keys are dropped. */
-function apiTool(
-  name: string,
-  sessionId: string,
-  entry: SessionEntry,
-  ep: ExportedApiEndpoint,
-): ToolDef | null {
-  if (ep.pathParams.length > MAX_DYNAMIC_PARAMS || !ep.pathParams.every((p) => SAFE_PARAM_IDENT.test(p)))
-    return null;
-  const path = pageText(ep.urlTemplate.slice(ep.origin.length) || "/");
-  const queryKeys = Object.keys(ep.queryParams)
-    .filter((k) => !ep.pathParams.includes(k) && SAFE_PARAM_IDENT.test(k))
-    .slice(0, MAX_DYNAMIC_PARAMS - ep.pathParams.length);
-  const properties: Record<string, JsonSchema> = {};
-  for (const p of ep.pathParams) properties[p] = str(`Path parameter {${p}}`);
-  for (const q of queryKeys) properties[q] = str("Query parameter");
-  const pick = (keys: readonly string[], args: ToolArgs): Record<string, string> =>
-    Object.fromEntries(keys.flatMap((k) => (args.str(k) === undefined ? [] : [[k, args.str(k) as string]])));
-  return {
-    name,
-    description: `Replay a JSON GET observed in session ${sessionId}, under that session's egress policy. Read-only. Page-provided URL (untrusted): ${JSON.stringify(pageText(ep.urlTemplate))}`,
-    inputSchema: objectSchema(properties, ep.pathParams),
-    annotations: { title: `GET ${path}`, readOnlyHint: true, openWorldHint: true },
-    run: async (args) => {
-      const query = pick(queryKeys, args);
-      const res = await replayApiEndpoint(ep, {
-        ...(ep.pathParams.length > 0 ? { params: pick(ep.pathParams, args) } : {}),
-        ...(Object.keys(query).length > 0 ? { query } : {}),
-        egressPolicy: entry.policy,
-      });
-      const text = typeof res.body === "string" ? res.body : JSON.stringify(res.body);
-      const truncated = text.length > DYNAMIC_BODY_MAX_CHARS;
-      return textResult({
-        status: res.status,
-        ok: res.ok,
-        url: res.url,
-        contentType: res.headers["content-type"] ?? "",
-        truncated,
-        body: truncated ? text.slice(0, DYNAMIC_BODY_MAX_CHARS) : res.body,
-      });
-    },
-  };
-}
-
-/** Only declarative forms with selector-safe names become tools; page JS tools have no deterministic invoker. */
-const isFormTool = (t: WebMcpToolDescriptor): boolean => {
-  const keys = Object.keys(t.inputSchema.properties ?? {});
-  return (
-    t.source === "declarative_form" &&
-    SAFE_FORM_IDENT.test(t.name) &&
-    keys.length <= MAX_DYNAMIC_PARAMS &&
-    keys.every((k) => SAFE_PARAM_IDENT.test(k))
-  );
-};
-
-/** Enum values must match the page exactly, so unsafe or overlong options are dropped, never rewritten. */
-const enumOptions = (values: readonly unknown[]): string[] =>
-  values
-    .filter(
-      (v): v is string => typeof v === "string" && v.length <= MAX_ENUM_OPTION_CHARS && !UNSAFE_TEXT.test(v),
-    )
-    .slice(0, MAX_ENUM_OPTIONS);
-
-function formTool(
-  name: string,
-  sessionId: string,
-  entry: SessionEntry,
-  tool: WebMcpToolDescriptor,
-  refresh: (webTools?: readonly WebMcpToolDescriptor[]) => Promise<void>,
-): ToolDef {
-  const fields = Object.entries(tool.inputSchema.properties ?? {});
-  const properties: Record<string, JsonSchema> = {};
-  for (const [key, s] of fields) {
-    const options = s.enum ? enumOptions(s.enum) : undefined;
-    properties[key] = {
-      type: s.type === "number" || s.type === "integer" || s.type === "boolean" ? s.type : "string",
-      ...(s.description ? { description: `Page-provided (untrusted): ${pageText(s.description)}` } : {}),
-      ...(options ? { enum: options } : {}),
-    };
-  }
-  const required = (tool.inputSchema.required ?? []).filter((k) => k in properties);
-  const scope = `form[toolname="${tool.name}"]`;
-  return {
-    name,
-    description: `Fill and submit the page form "${tool.name}" in session ${sessionId}. Mutates page state. Page-provided description (untrusted): ${JSON.stringify(pageText(tool.description ?? ""))}`,
-    inputSchema: objectSchema(properties, required),
-    annotations: {
-      title: `Submit form ${tool.name}`,
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: false,
-      openWorldHint: true,
-    },
-    run: async (args) => {
-      const steps: ActionStep[] = [];
-      for (const [key, s] of Object.entries(properties)) {
-        if (s.type === "boolean") {
-          if (args.bool(key) !== undefined)
-            throw new ToolError(`Checkbox field "${key}" is not supported; use browser_act`);
-          continue;
-        }
-        const value = args.str(key) ?? args.num(key)?.toString();
-        if (value === undefined) continue;
-        const target = `${scope} [toolparamtitle="${key}"], ${scope} [name="${key}"], ${scope} [id="${key}"]`;
-        steps.push(s.enum ? { op: "select", target, value } : { op: "fill", target, value });
-      }
-      steps.push({ op: "click", target: `${scope} [type="submit"], ${scope} button:not([type])` });
-      const receipt = await entry.session.run(steps, { returnSnapshot: "diff", throwOnRefusal: false });
-      entry.url = receipt.url;
-      await refresh(receipt.snapshot?.webMcpTools);
-      return textResult(compactRun(receipt));
-    },
-  };
-}
-
 export interface McpHandlerOptions {
   /** Browser factory, invoked lazily on the first browser_open. Defaults to local Chrome with no warm pool. */
   createBrowser?: () => BelljarBrowser;
@@ -636,123 +303,86 @@ export interface McpHandler {
   close(): Promise<void>;
 }
 
-export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
+interface SessionEntry extends DynamicToolHost, YieldHost {
+  readonly session: BrowserSession;
+  readonly createdAtMs: number;
+}
+
+const expiresInMs = (entry: SessionEntry): number => Math.max(0, entry.session.lease.deadlineMs - Date.now());
+
+interface SessionRegistry {
+  readonly sessions: Map<string, SessionEntry>;
+  readonly ceiling: string[] | null;
+  liveEntry(id: string): Promise<SessionEntry>;
+  withSession(
+    run: (session: BrowserSession, args: ToolArgs, entry: SessionEntry) => Promise<ToolResult>,
+  ): ToolDef["run"];
+  refreshDynamic(id: string, entry: SessionEntry, webTools?: readonly WebMcpToolDescriptor[]): Promise<void>;
+  openSession(args: ToolArgs): Promise<ToolResult>;
+  closeSession(id: string, entry: SessionEntry): Promise<{ outcome: string }>;
+  readonly isClosing: boolean;
+  close(): Promise<void>;
+}
+
+/** Owns live sessions, the session cap (with in-flight opens reserved), and shutdown. */
+function createSessionRegistry(options: McpHandlerOptions, toolsChanged: () => void): SessionRegistry {
   const maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
-  const allowLoopbackEgress = options.allowLoopbackEgress === true;
-  const allowEval = options.allowEval === true;
-  const allowDynamicMutations = options.allowDynamicMutations === true;
   const ceiling = options.allowCeiling?.length
     ? options.allowCeiling.map((e) => normalizeAllowOrigin(e) ?? e.trim())
     : null;
-  const expiresInMs = (entry: SessionEntry): number =>
-    Math.max(0, entry.session.lease.deadlineMs - Date.now());
-  const notify = options.onNotification ?? (() => {});
-  let toolsRevision = 0;
-  const toolsChanged = (): void => {
-    toolsRevision += 1;
-    notify(TOOLS_LIST_CHANGED);
-  };
   const makeBrowser =
     options.createBrowser ?? (() => createBrowser({ warmPoolSize: 0, maxConcurrent: maxSessions }));
   const sessions = new Map<string, SessionEntry>();
+  /** Whole open flows (open, goto, snapshot, register); each holds one session-cap slot until it settles. */
   const pendingOpens = new Set<Promise<unknown>>();
   let browser: BelljarBrowser | null = null;
   let closing: Promise<void> | null = null;
 
-  const closeActiveHandoff = async (entry: SessionEntry): Promise<void> => {
-    const active = entry.handoff;
-    entry.handoff = undefined;
-    if (active)
-      await (active.kind === "endpoint" ? active.endpoint.close() : active.view.close()).catch(() => {});
-  };
   const dropSession = (id: string, entry: SessionEntry): void => {
     if (sessions.delete(id) && entry.dynamic.length > 0) toolsChanged();
   };
-  const retireExpired = async (id: string, entry: SessionEntry): Promise<void> => {
+  const closeSession = async (id: string, entry: SessionEntry) => {
     dropSession(id, entry);
     await closeActiveHandoff(entry);
-    await entry.session.close("completed").catch(() => {});
+    return entry.session.close("completed");
   };
   const liveEntry = async (id: string): Promise<SessionEntry> => {
     const entry = sessions.get(id);
     if (!entry) throw new ToolError(`Unknown sessionId "${id}" (see browser_sessions)`, "unknown_session");
     if (entry.session.lease.deadlineMs <= Date.now()) {
-      await retireExpired(id, entry);
+      await closeSession(id, entry).catch(() => {});
       throw new ToolError(`Session "${id}" expired; open a new one`, "session_expired");
     }
     return entry;
   };
-  const getEntry = (args: ToolArgs): Promise<SessionEntry> => liveEntry(args.need("sessionId"));
-  const withSession =
-    (
-      run: (session: BrowserSession, args: ToolArgs, entry: SessionEntry) => Promise<ToolResult>,
-    ): ToolDef["run"] =>
-    async (args) => {
-      const entry = await getEntry(args);
-      return run(entry.session, args, entry);
-    };
+  const refreshDynamic = (id: string, entry: SessionEntry, webTools?: readonly WebMcpToolDescriptor[]) =>
+    refreshDynamicTools(
+      id,
+      entry,
+      {
+        allowMutations: options.allowDynamicMutations === true,
+        isCurrent: () => sessions.get(id) === entry,
+        changed: toolsChanged,
+      },
+      webTools,
+    );
 
-  /** Rebuilds a session's dynamic tools from observed JSON GETs and page forms; notifies on change. */
-  const refreshDynamic = async (
-    id: string,
-    entry: SessionEntry,
-    webTools?: readonly WebMcpToolDescriptor[],
-  ): Promise<void> => {
-    if (webTools) entry.webTools = webTools;
-    const exchanges = entry.session.apiExchanges().length;
-    if (entry.api?.exchanges !== exchanges) {
-      const spec = await entry.session.exportApiSpec().catch(() => null);
-      if (sessions.get(id) !== entry) return;
-      if (spec) entry.api = { exchanges, endpoints: spec.endpoints };
-    }
-    const taken = new Set<string>();
-    const seen = new Set<string>();
-    const next: ToolDef[] = [];
-    for (const ep of entry.api?.endpoints ?? []) {
-      if (next.length >= DYNAMIC_TOOL_CAP) break;
-      if (ep.method !== "GET" || seen.has(ep.urlTemplate)) continue;
-      seen.add(ep.urlTemplate);
-      const path = ep.urlTemplate.slice(ep.origin.length);
-      const tool = apiTool(claimName(id, `get ${path}`, taken), id, entry, ep);
-      if (tool) next.push(tool);
-    }
-    // Form tools mutate page state, so they are only advertised when they could actually run.
-    for (const tool of allowDynamicMutations ? entry.webTools.filter(isFormTool) : []) {
-      if (next.length >= DYNAMIC_TOOL_CAP) break;
-      next.push(
-        formTool(claimName(id, tool.name, taken), id, entry, tool, (w) => refreshDynamic(id, entry, w)),
-      );
-    }
-    const signature = (list: readonly ToolDef[]): string =>
-      list.map((t) => `${t.name}\n${t.description}\n${JSON.stringify(t.inputSchema)}`).join("\n");
-    const changed = signature(next) !== signature(entry.dynamic);
-    entry.dynamic = next;
-    if (changed) toolsChanged();
+  const parseAllow = (args: ToolArgs) => {
+    const allowCheck = parseAllowList(
+      (args.list("allow") ?? []).map((v) => String(v)),
+      {
+        allowLoopback: options.allowLoopbackEgress === true,
+        requireNonEmpty: true,
+        ...(ceiling ? { ceiling } : {}),
+        flagName: "allow",
+        loopbackHint: "start the server with --allow-loopback-egress",
+      },
+    );
+    if (!allowCheck.ok) throw new ToolError(allowCheck.message, allowCheck.code);
+    return allowCheck.value;
   };
 
-  const openSession = async (args: ToolArgs): Promise<ToolResult> => {
-    const url = args.need("url");
-    const target = URL.parse(url);
-    if (!target || (target.protocol !== "http:" && target.protocol !== "https:") || !target.hostname)
-      throw new ToolError(`url must be an absolute http(s) URL: ${url}`);
-    const requested = (args.list("allow") ?? []).map((v) => String(v));
-    const allowCheck = parseAllowList(requested, {
-      allowLoopback: allowLoopbackEgress,
-      requireNonEmpty: true,
-      ...(ceiling ? { ceiling } : {}),
-      flagName: "allow",
-      loopbackHint: "start the server with --allow-loopback-egress",
-    });
-    if (!allowCheck.ok) throw new ToolError(allowCheck.message, allowCheck.code);
-    const allow = [...allowCheck.value.entries];
-    const now = Date.now();
-    for (const [id, entry] of sessions)
-      if (entry.session.lease.deadlineMs <= now) await retireExpired(id, entry);
-    if (sessions.size + pendingOpens.size >= maxSessions)
-      throw new ToolError(
-        `Session cap reached (${maxSessions}); close one with browser_close`,
-        "session_cap_reached",
-      );
+  const openReserved = async (url: string, args: ToolArgs, allow: ReturnType<typeof parseAllow>) => {
     browser ??= makeBrowser();
     const egressPolicy: EgressPolicy = {
       ...(args.bool("stripResources") ? { stripResourceTypes: ["image", "media", "font"] } : {}),
@@ -767,37 +397,27 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       ...opt("persona", persona),
       ...opt("humanize", humanize),
     });
-    const opening = browser.open({
-      allow,
+    const session = await browser.open({
+      allow: [...allow.entries],
       egressPolicy,
       ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS,
       ...defaults,
       ...requestedOptions,
     });
-    pendingOpens.add(opening);
-    let session: BrowserSession;
     try {
-      session = await opening;
-    } finally {
-      pendingOpens.delete(opening);
-    }
-    if (closing) {
-      await session.close("pool_shutdown");
-      throw new ToolError("MCP server is shutting down", "shutting_down");
-    }
-    try {
+      if (closing) throw new ToolError("MCP server is shutting down", "shutting_down");
       const nav = await session.goto(url, { waitUntil: "load", timeoutMs: 30_000 });
       const snap = await session.snapshot({ diff: false });
+      if (closing) throw new ToolError("MCP server is shutting down", "shutting_down");
       let sessionId: string;
       do sessionId = `s${randomBytes(6).toString("hex")}`;
       while (sessions.has(sessionId));
       const entry: SessionEntry = {
         session,
         createdAtMs: Date.now(),
-        policy: buildCliEgressPolicy(allowCheck.value, egressPolicy),
+        policy: buildCliEgressPolicy(allow, egressPolicy),
         url: snap.url,
-        webTools: [],
-        dynamic: [],
+        ...newDynamicState(),
       };
       sessions.set(sessionId, entry);
       try {
@@ -822,47 +442,104 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         snap.tree,
       );
     } catch (error) {
-      await session.close("completed").catch(() => {});
+      await session.close(closing ? "pool_shutdown" : "completed").catch(() => {});
       throw error;
     }
   };
 
-  const tools: ToolDef[] = [
-    {
-      name: "browser_open",
-      description: `Open a fresh, isolated Chrome session, navigate to url, and return metadata JSON followed by the raw accessibility tree as a second text block. Egress is deny-by-default: ${
-        ceiling
-          ? `allow defaults to the operator ceiling (${ceiling.join(", ")}) and may only narrow it`
-          : 'allow must list origins (or "*" for public internet)'
-      }; private, loopback, and metadata IPs stay blocked.`,
-      inputSchema: objectSchema(
-        {
-          url: str("Absolute http(s) URL"),
-          allow: {
-            type: "array",
-            items: { type: "string" },
-            minItems: 1,
-            description: 'Allowed origins, or ["*"]',
-          },
-          stripResources: bool("Block images, media, and fonts"),
-          maxBytes: integer(1, undefined, "Egress byte budget for the session"),
-          ttlMs: integer(1_000, MAX_TTL_MS, `Session lifetime (default ${DEFAULT_MCP_TTL_MS})`),
-          stealth: toggle(
-            "Enable host-coherent persona ('auto') plus humanized input physics (true, false, or { persona, humanize })",
-          ),
-          persona: {
-            type: ["string", "object"],
-            description: `Persona preset (${PERSONA_PRESET_NAMES.join("|")}) or PersonaOptions object ({ preset?, geo?, seed?, locale?, timeZone?, colorScheme?, viewport?, screen?, windowPosition?, hardwareConcurrency? })`,
-          },
-          humanize: toggle(
-            "Default human input physics for this session (boolean or { speed?, seed?, pointer?, keyboard?, scroll? })",
-          ),
-        },
-        ceiling ? ["url"] : ["url", "allow"],
-      ),
-      annotations: { title: "Open browser session", destructiveHint: false, openWorldHint: true },
-      run: openSession,
+  return {
+    sessions,
+    ceiling,
+    liveEntry,
+    withSession: (run) => async (args) => {
+      const entry = await liveEntry(args.need("sessionId"));
+      return run(entry.session, args, entry);
     },
+    refreshDynamic,
+    closeSession,
+    get isClosing() {
+      return closing !== null;
+    },
+    async openSession(args) {
+      const url = args.need("url");
+      const target = URL.parse(url);
+      if (!target || (target.protocol !== "http:" && target.protocol !== "https:") || !target.hostname)
+        throw new ToolError(`url must be an absolute http(s) URL: ${url}`);
+      const allow = parseAllow(args);
+      const now = Date.now();
+      for (const [id, entry] of sessions)
+        if (entry.session.lease.deadlineMs <= now) await closeSession(id, entry).catch(() => {});
+      // Checked and reserved with no await in between, so concurrent opens cannot both pass the cap.
+      if (sessions.size + pendingOpens.size >= maxSessions)
+        throw new ToolError(
+          `Session cap reached (${maxSessions}); close one with browser_close`,
+          "session_cap_reached",
+        );
+      const opening = openReserved(url, args, allow);
+      pendingOpens.add(opening);
+      try {
+        return await opening;
+      } finally {
+        pendingOpens.delete(opening);
+      }
+    },
+    close() {
+      closing ??= (async () => {
+        await Promise.allSettled([...pendingOpens]);
+        const entries = [...sessions.values()];
+        sessions.clear();
+        await Promise.allSettled(
+          entries.map((e) => closeActiveHandoff(e).then(() => e.session.close("pool_shutdown"))),
+        );
+        await browser?.close();
+      })();
+      return closing;
+    },
+  };
+}
+
+function openTool(reg: SessionRegistry): ToolDef {
+  const { ceiling } = reg;
+  return {
+    name: "browser_open",
+    description: `Open a fresh, isolated Chrome session, navigate to url, and return metadata JSON followed by the raw accessibility tree as a second text block. Egress is deny-by-default: ${
+      ceiling
+        ? `allow defaults to the operator ceiling (${ceiling.join(", ")}) and may only narrow it`
+        : 'allow must list origins (or "*" for public internet)'
+    }; private, loopback, and metadata IPs stay blocked.`,
+    inputSchema: objectSchema(
+      {
+        url: str("Absolute http(s) URL"),
+        allow: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          description: 'Allowed origins, or ["*"]',
+        },
+        stripResources: bool("Block images, media, and fonts"),
+        maxBytes: integer(1, undefined, "Egress byte budget for the session"),
+        ttlMs: integer(1_000, MAX_TTL_MS, `Session lifetime (default ${DEFAULT_MCP_TTL_MS})`),
+        stealth: toggle(
+          "Enable host-coherent persona ('auto') plus humanized input physics (true, false, or { persona, humanize })",
+        ),
+        persona: {
+          type: ["string", "object"],
+          description: `Persona preset (${PERSONA_PRESET_NAMES.join("|")}) or PersonaOptions object ({ preset?, geo?, seed?, locale?, timeZone?, colorScheme?, viewport?, screen?, windowPosition?, hardwareConcurrency? })`,
+        },
+        humanize: toggle(
+          "Default human input physics for this session (boolean or { speed?, seed?, pointer?, keyboard?, scroll? })",
+        ),
+      },
+      ceiling ? ["url"] : ["url", "allow"],
+    ),
+    annotations: { title: "Open browser session", destructiveHint: false, openWorldHint: true },
+    run: (args) => reg.openSession(args),
+  };
+}
+
+function pageTools(reg: SessionRegistry, allowEval: boolean): ToolDef[] {
+  const { withSession, refreshDynamic } = reg;
+  return [
     {
       name: "browser_snapshot",
       description:
@@ -927,7 +604,8 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         const steps = (args.list("steps") ?? []).map((raw, i) => parseStep(raw, i, allowEval));
         const gotoUrl = args.str("gotoUrl");
         if (steps.length === 0 && gotoUrl === undefined) throw new ToolError("Provide steps and/or gotoUrl");
-        const entry = await getEntry(args);
+        const sessionId = args.need("sessionId");
+        const entry = await reg.liveEntry(sessionId);
         const { session } = entry;
         const nav = gotoUrl
           ? await session.goto(gotoUrl, { waitUntil: "load", timeoutMs: 30_000 })
@@ -937,7 +615,6 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
           outcome: nav.receipt.outcome,
           ...opt("status", nav.status),
         };
-        const sessionId = args.need("sessionId");
         if (steps.length === 0) {
           const snap = await session.snapshot({ diff: true });
           entry.url = snap.url;
@@ -1014,6 +691,12 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         return textResult({ action, tabs, expiresInMs: expiresInMs(entry) });
       }),
     },
+  ];
+}
+
+function inspectAndHandoffTools(reg: SessionRegistry, allowDynamicMutations: boolean): ToolDef[] {
+  const { withSession } = reg;
+  return [
     {
       name: "browser_network_requests",
       description:
@@ -1082,55 +765,14 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         ttlMs: integer(1_000, MAX_TTL_MS, "Viewer URL lifetime in ms"),
       }),
       annotations: { title: "Human handoff", destructiveHint: false, openWorldHint: false },
-      run: withSession(async (session, args, entry) => {
-        const sessionId = args.need("sessionId");
-        const action = args.str("action") ?? "start";
-        const handoff = session.handoff();
-        if (action === "status") {
-          const active = entry.handoff;
-          if (!active)
-            return textResult({
-              sessionId,
-              state: handoff.state,
-              active: false,
-              expiresInMs: expiresInMs(entry),
-            });
-          const snap = describeActiveHandoff(sessionId, active, expiresInMs(entry));
-          if (snap.closed) entry.handoff = undefined;
-          return textResult({ ...snap.payload, state: handoff.state, active: snap.paused });
-        }
-        if (action === "resume" || action === "cancel") {
-          await closeActiveHandoff(entry);
-          if (handoff.state === "paused_for_human")
-            await (action === "resume" ? handoff.resume() : handoff.cancel());
-          const status = action === "resume" ? "resumed" : "cancelled";
-          return textResult({ sessionId, status, state: handoff.state, expiresInMs: expiresInMs(entry) });
-        }
-        if (entry.handoff) {
-          const snap = describeActiveHandoff(sessionId, entry.handoff, expiresInMs(entry));
-          if (snap.paused)
-            return textResult({ ...snap.payload, status: "paused", handoffState: handoff.state });
-          entry.handoff = undefined;
-        }
-        const reason = HANDOFF_REASONS.find((r) => r === args.str("reason")) ?? "manual";
-        const ttlOpt = opt("ttlMs", args.num("ttlMs"));
-        try {
-          const endpoint = await session.openHandoffEndpoint({ reason, includeViewerUrl: true, ...ttlOpt });
-          entry.handoff = { kind: "endpoint", endpoint, reason };
-        } catch (error) {
-          if (!(error instanceof UnsupportedRemoteOperationError)) throw error;
-          await handoff.pause(reason);
-          try {
-            const view = await session.openLiveView({ mode: "interactive", ...ttlOpt });
-            entry.handoff = { kind: "live_view", view, reason };
-          } catch (viewError) {
-            await handoff.cancel().catch(() => {});
-            throw viewError;
-          }
-        }
-        const snap = describeActiveHandoff(sessionId, entry.handoff, expiresInMs(entry));
-        return textResult({ ...snap.payload, status: "paused", handoffState: handoff.state });
-      }),
+      run: withSession((_session, args, entry) =>
+        runBrowserYield(
+          args.need("sessionId"),
+          entry,
+          { action: args.str("action") ?? "start", reason: args.str("reason"), ttlMs: args.num("ttlMs") },
+          () => expiresInMs(entry),
+        ),
+      ),
     },
     {
       name: "browser_call",
@@ -1144,33 +786,21 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
         "tool",
       ),
       annotations: { title: "Call site tool", destructiveHint: true, openWorldHint: true },
-      run: withSession(async (_session, args, entry) => {
-        const sessionId = args.need("sessionId");
-        const requested = args.need("tool").trim();
-        const prefix = `${sessionId}${DYNAMIC_SEPARATOR}`;
-        const found = entry.dynamic.find(
-          (t) =>
-            t.name === requested ||
-            t.name === `${prefix}${requested}` ||
-            t.name === `${prefix}${slug(requested)}`,
-        );
-        if (!found) {
-          const stripped = requested.startsWith(prefix) ? requested.slice(prefix.length) : requested;
-          const hidden =
-            !allowDynamicMutations &&
-            entry.webTools.some(
-              (w) => isFormTool(w) && (w.name === stripped || slug(w.name) === slug(stripped)),
-            );
-          throw hidden
-            ? new ToolError(
-                `Mutating site tool "${requested}" is disabled; start the server with --allow-dynamic-mutations`,
-                "dynamic_mutations_disabled",
-              )
-            : new ToolError(`Unknown site tool "${requested}" for session "${sessionId}"`, "unknown_tool");
-        }
-        return found.run(validateArgs(found.inputSchema, args.get("args") ?? {}));
-      }),
+      run: withSession((_session, args, entry) =>
+        callSiteTool(
+          args.need("sessionId"),
+          entry,
+          args.need("tool").trim(),
+          args.get("args"),
+          allowDynamicMutations,
+        ),
+      ),
     },
+  ];
+}
+
+function sessionListTools(reg: SessionRegistry): ToolDef[] {
+  return [
     {
       name: "browser_sessions",
       description: "List active browser sessions.",
@@ -1178,7 +808,7 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       annotations: readOnly("List sessions"),
       run: async () =>
         textResult(
-          [...sessions].map(([sessionId, entry]) => ({
+          [...reg.sessions].map(([sessionId, entry]) => ({
             sessionId,
             url: entry.url,
             createdAtMs: entry.createdAtMs,
@@ -1193,32 +823,41 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       annotations: { title: "Close session", idempotentHint: true, openWorldHint: false },
       run: async (args) => {
         const sessionId = args.need("sessionId");
-        const entry = sessions.get(sessionId);
+        const entry = reg.sessions.get(sessionId);
         if (!entry) return textResult({ sessionId, closed: false, reason: "unknown_session" });
-        dropSession(sessionId, entry);
-        await closeActiveHandoff(entry);
-        const { outcome } = await entry.session.close("completed");
+        const { outcome } = await reg.closeSession(sessionId, entry);
         return textResult({ sessionId, closed: true, outcome });
       },
     },
   ];
+}
+
+export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
+  const notify = options.onNotification ?? (() => {});
+  let toolsRevision = 0;
+  const reg = createSessionRegistry(options, () => {
+    toolsRevision += 1;
+    notify(TOOLS_LIST_CHANGED);
+  });
+  const tools: ToolDef[] = [
+    openTool(reg),
+    ...pageTools(reg, options.allowEval === true),
+    ...inspectAndHandoffTools(reg, options.allowDynamicMutations === true),
+    ...sessionListTools(reg),
+  ];
   const toolsByName = new Map(tools.map((t) => [t.name, t]));
-  const dynamicOwner = (name: string): { id: string; tool: ToolDef } | undefined => {
-    const sep = name.indexOf(DYNAMIC_SEPARATOR);
-    if (sep <= 0) return undefined;
-    const id = name.slice(0, sep);
-    const tool = sessions.get(id)?.dynamic.find((t) => t.name === name);
-    return tool ? { id, tool } : undefined;
-  };
 
   const callTool = async (params: Record<string, unknown>): Promise<ToolResult | JsonRpcErrorShape> => {
     const name = params.name;
-    const owner = typeof name === "string" && !toolsByName.has(name) ? dynamicOwner(name) : undefined;
-    const tool = typeof name === "string" ? (toolsByName.get(name) ?? owner?.tool) : undefined;
-    if (!tool) return { code: -32602, message: `Unknown tool: ${String(name)}` };
-    if (closing) return errorResult("shutting_down", "MCP server is shutting down");
+    if (typeof name !== "string") return { code: -32602, message: `Unknown tool: ${String(name)}` };
+    const ownerId = toolsByName.has(name) ? undefined : dynamicToolSessionId(name);
+    const tool =
+      toolsByName.get(name) ??
+      (ownerId ? reg.sessions.get(ownerId)?.dynamic.find((t) => t.name === name) : undefined);
+    if (!tool) return { code: -32602, message: `Unknown tool: ${name}` };
+    if (reg.isClosing) return errorResult("shutting_down", "MCP server is shutting down");
     try {
-      if (owner) await liveEntry(owner.id);
+      if (ownerId) await reg.liveEntry(ownerId);
       return await tool.run(validateArgs(tool.inputSchema, params.arguments));
     } catch (error) {
       return errorResult(errorCode(error), errorMessage(error));
@@ -1241,12 +880,12 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
           typeof req === "string" && SUPPORTED_PROTOCOL_VERSIONS.has(req) ? req : MCP_PROTOCOL_VERSION,
         capabilities: { tools: options.onNotification ? { listChanged: true } : {} },
         serverInfo: { name: "belljar", version: "0.1.0" },
-        instructions: `Start with browser_open (${ceiling ? "allow defaults to the operator ceiling" : "allow-list required"}). Use browser_snapshot with search to find @eN refs, then browser_act. Snapshots arrive as a metadata JSON block followed by the raw tree. Sessions expire after ${DEFAULT_MCP_TTL_MS / 60_000} minutes by default; close them with browser_close.`,
+        instructions: `Start with browser_open (${reg.ceiling ? "allow defaults to the operator ceiling" : "allow-list required"}). Use browser_snapshot with search to find @eN refs, then browser_act. Snapshots arrive as a metadata JSON block followed by the raw tree. Sessions expire after ${DEFAULT_MCP_TTL_MS / 60_000} minutes by default; close them with browser_close.`,
       });
     }
     if (msg.method === "tools/list") {
       const now = Date.now();
-      const live = [...sessions.values()].filter((e) => e.session.lease.deadlineMs > now);
+      const live = [...reg.sessions.values()].filter((e) => e.session.lease.deadlineMs > now);
       return rpcResult(id, {
         tools: [...tools, ...live.flatMap((entry) => entry.dynamic)].map(({ run: _run, ...def }) => def),
       });
@@ -1266,47 +905,13 @@ export function createMcpHandler(options: McpHandlerOptions = {}): McpHandler {
       return replies.length > 0 ? replies : null;
     },
     get activeSessionCount() {
-      return sessions.size;
+      return reg.sessions.size;
     },
     get toolsRevision() {
       return toolsRevision;
     },
     toolNames: tools.map((t) => t.name),
-    close() {
-      closing ??= (async () => {
-        await Promise.allSettled([...pendingOpens]);
-        const entries = [...sessions.values()];
-        sessions.clear();
-        await Promise.allSettled(
-          entries.map((e) => closeActiveHandoff(e).then(() => e.session.close("pool_shutdown"))),
-        );
-        await browser?.close();
-      })();
-      return closing;
-    },
-  };
-}
-
-function describeActiveHandoff(sessionId: string, active: ActiveHandoff, expiresInMs: number) {
-  const ep = active.kind === "endpoint" ? active.endpoint : null;
-  const view = active.kind === "live_view" ? active.view : null;
-  const expired = view !== null && Date.now() >= view.expiresAtMs;
-  const closed = ep ? ep.isClosed : Boolean(view?.isClosed || expired);
-  const endpointStatus = ep ? ep.status : view?.isClosed ? "cancelled" : expired ? "expired" : "paused";
-  const url = ep ? ep.url : (view?.url ?? "");
-  return {
-    paused: !closed && endpointStatus === "paused",
-    closed,
-    payload: {
-      sessionId,
-      reason: active.reason,
-      ...(ep ? { handoffId: ep.handoffId, activeViewers: ep.activeViewers } : {}),
-      url,
-      viewerUrl: ep ? (ep.viewerUrl ?? url) : url,
-      expiresAtMs: ep ? ep.expiresAtMs : (view?.expiresAtMs ?? 0),
-      endpointStatus,
-      expiresInMs,
-    },
+    close: () => reg.close(),
   };
 }
 

@@ -3,7 +3,6 @@
 import type {
   ActionEffect,
   ActionEvidence,
-  ActionRefusalReason,
   ActionStep,
   EgressPolicy,
   ExportedApiEndpoint,
@@ -85,12 +84,8 @@ export type CompiledWorkflowDrift = {
       readonly actual: ObservedActionRequest;
     }
   | { readonly kind: "schema_drift"; readonly diffs: readonly string[] }
-  | {
-      readonly kind: "target_drift";
-      readonly descriptor: TraceTargetDescriptor;
-      /** Elements with the recorded role and exact name on the fresh snapshot (0 = gone, >1 = ambiguous). */
-      readonly matches: number;
-    }
+  /** Elements with the recorded role and exact name on the fresh snapshot (0 = gone, >1 = ambiguous). */
+  | { readonly kind: "target_drift"; readonly descriptor: TraceTargetDescriptor; readonly matches: number }
 );
 
 export type DriftDecision =
@@ -224,6 +219,8 @@ export class CompiledWorkflowDriftError extends BelljarError {
   }
 }
 
+const compileFail = (code: TraceCompileErrorCode, detail: string) => new TraceCompileError(code, detail);
+
 const MAX_SHAPE_DEPTH = 8;
 const MAX_SHAPE_DIFFS = 20;
 const MAX_DRIFT_RETRIES = 2;
@@ -248,22 +245,14 @@ const ABORT: DriftDecision = { action: "abort" };
 /** Emitted modules import the SDK; runtime itself never does. */
 const SDK_MODULE = "@belljar/sdk";
 /** Refusals raised before anything was dispatched to the page, so re-running cannot repeat a write. */
-const PRE_DISPATCH_REFUSALS = new Set<string>([
-  "stale_snapshot",
-  "ambiguous_ref",
-  "node_detached",
-  "target_not_found",
-  "target_disabled",
-  "target_invisible",
-  "target_unstable",
-  "target_occluded",
-  "human_activity_yield",
-  "unsupported_op",
-  "hook_denied",
-  "controller_busy",
-  "secret_origin_refused",
-  "upload_path_refused",
-] satisfies ActionRefusalReason[]);
+const PRE_DISPATCH_REFUSALS = new Set(
+  (
+    "stale_snapshot ambiguous_ref node_detached target_not_found target_disabled target_invisible " +
+    "target_unstable target_occluded human_activity_yield unsupported_op hook_denied controller_busy " +
+    "secret_origin_refused upload_path_refused"
+  ).split(" "),
+);
+const READ_ONLY_METHODS = new Set(["GET", "HEAD"]);
 /** Ops that only read, or set state to an absolute value, when no non-GET request is proven. */
 const IDEMPOTENT_OPS = new Set<string>(["goto", "hover", "fill", "select", "scroll", "waitFor", "extract"]);
 /** Refusals and drifts that mean "the element is not there", which an optional step skips. */
@@ -359,13 +348,9 @@ function isTargetValue(value: unknown): boolean {
 }
 
 function isActionStep(value: unknown): value is ActionStep {
-  const fields = isRecord(value) && typeof value.op === "string" ? STEP_FIELDS.get(value.op) : undefined;
-  if (
-    !isRecord(value) ||
-    !fields?.every((field) =>
-      field === "target" ? isTargetValue(value[field]) : typeof value[field] === "string",
-    )
-  )
+  if (!isRecord(value) || typeof value.op !== "string") return false;
+  const fields = STEP_FIELDS.get(value.op);
+  if (!fields?.every((f) => (f === "target" ? isTargetValue(value[f]) : typeof value[f] === "string")))
     return false;
   if (
     value.op === "upload" &&
@@ -378,8 +363,7 @@ function isActionStep(value: unknown): value is ActionStep {
 
 function compileActionStep(entry: TraceActionEntry): ActionStep {
   const where = `seq ${entry.seq} (${entry.step.op})`;
-  if (entry.step.op === "eval")
-    throw new TraceCompileError("unsupported_step", `${where}: eval is not compiled`);
+  if (entry.step.op === "eval") throw compileFail("unsupported_step", `${where}: eval is not compiled`);
   const step: Record<string, JsonValue> = Object.fromEntries(
     Object.entries(entry.step).filter(([key]) => key !== "snapshotId"),
   );
@@ -405,11 +389,11 @@ function compileActionStep(entry: TraceActionEntry): ActionStep {
   }
 
   if (REDACTION_MARK.test(JSON.stringify([step, entry.targetDescriptor ?? null])))
-    throw new TraceCompileError(
+    throw compileFail(
       "redacted_value",
       `${where}: a recorded value was redacted; re-record it as a vault \`secret\` step`,
     );
-  if (!isActionStep(step)) throw new TraceCompileError("unsupported_step", `${where}: not a replayable step`);
+  if (!isActionStep(step)) throw compileFail("unsupported_step", `${where}: not a replayable step`);
   return step;
 }
 
@@ -420,7 +404,7 @@ function expectedRequest(observed: ObservedActionRequest): ExpectedActionRequest
 
 /** Read-only, untruncated 2xx JSON GETs graduate to direct HTTP; replay never carries cookies or credentials. */
 function compileHttp(entry: TraceHttpEntry): CompiledStep | undefined {
-  const graduates =
+  const ok =
     entry.method === "GET" &&
     entry.status >= 200 &&
     entry.status < 300 &&
@@ -430,7 +414,7 @@ function compileHttp(entry: TraceHttpEntry): CompiledStep | undefined {
     /^https?:\/\//.test(entry.url) &&
     scrubTraceUrl(entry.url) === entry.url &&
     !REDACTION_MARK.test(entry.url);
-  if (!graduates || entry.responseBody === undefined) return undefined;
+  if (!ok || entry.responseBody === undefined) return undefined;
   return {
     kind: "http_replay",
     seq: entry.seq,
@@ -446,62 +430,57 @@ function compileHttp(entry: TraceHttpEntry): CompiledStep | undefined {
 function replayableUrl(url: string, seq: number): string {
   const stripped = scrubTraceUrl(url, "strip");
   if (REDACTION_MARK.test(stripped))
-    throw new TraceCompileError("redacted_value", `seq ${seq}: a recorded URL was redacted`);
+    throw compileFail("redacted_value", `seq ${seq}: a recorded URL was redacted`);
   return stripped;
 }
 
 function compileEntry(entry: TraceEntry, options: CompileTraceOptions): CompiledStep | undefined {
-  switch (entry.kind) {
-    case "snapshot":
-      return undefined;
-    case "http":
-      return compileHttp(entry);
-    case "navigate":
-      return {
-        kind: "navigate",
-        seq: entry.seq,
-        url: replayableUrl(entry.url, entry.seq),
-        expectedFinalUrl: replayableUrl(entry.finalUrl, entry.seq),
-      };
-    case "action": {
-      if (entry.effect === "refused") {
-        if (options.refusedActions !== "fail") return undefined;
-        throw new TraceCompileError(
-          "refused_action",
-          `seq ${entry.seq} (${entry.step.op}) was refused: ${entry.refusalReason ?? "unknown"}`,
-        );
-      }
-      const step = compileActionStep(entry);
-      const target = "target" in step ? step.target : undefined;
-      const descriptor = target === undefined ? undefined : entry.targetDescriptor;
-      if (
-        typeof target === "string" &&
-        POSITIONAL_REF.test(target) &&
-        !descriptor &&
-        !options.allowPositionalRefs
-      )
-        throw new TraceCompileError(
-          "ungrounded_ref",
-          `seq ${entry.seq} (${step.op}) targets ${target} with no recorded role/name; record a snapshot first`,
-        );
-      const matched = entry.requestMatched;
-      return {
-        kind: "browser_action",
-        seq: entry.seq,
-        step,
-        ...(descriptor ? { targetDescriptor: descriptor } : {}),
-        expectedUrlAfter: replayableUrl(entry.urlAfter, entry.seq),
-        ...(matched ? { expectedRequest: expectedRequest(matched) } : {}),
-      };
-    }
+  if (entry.kind === "snapshot") return undefined;
+  if (entry.kind === "http") return compileHttp(entry);
+  if (entry.kind === "navigate") {
+    return {
+      kind: "navigate",
+      seq: entry.seq,
+      url: replayableUrl(entry.url, entry.seq),
+      expectedFinalUrl: replayableUrl(entry.finalUrl, entry.seq),
+    };
   }
+  if (entry.effect === "refused") {
+    if (options.refusedActions !== "fail") return undefined;
+    throw compileFail(
+      "refused_action",
+      `seq ${entry.seq} (${entry.step.op}) was refused: ${entry.refusalReason ?? "unknown"}`,
+    );
+  }
+  const step = compileActionStep(entry);
+  const target = "target" in step ? step.target : undefined;
+  const descriptor = target === undefined ? undefined : entry.targetDescriptor;
+  if (
+    typeof target === "string" &&
+    POSITIONAL_REF.test(target) &&
+    !descriptor &&
+    !options.allowPositionalRefs
+  )
+    throw compileFail(
+      "ungrounded_ref",
+      `seq ${entry.seq} (${step.op}) targets ${target} with no recorded role/name; record a snapshot first`,
+    );
+  const matched = entry.requestMatched;
+  return {
+    kind: "browser_action",
+    seq: entry.seq,
+    step,
+    ...(descriptor ? { targetDescriptor: descriptor } : {}),
+    expectedUrlAfter: replayableUrl(entry.urlAfter, entry.seq),
+    ...(matched ? { expectedRequest: expectedRequest(matched) } : {}),
+  };
 }
 
 /** Compiles a verified trace into a zero-LLM workflow of navigations, browser steps, and direct HTTP replays. */
 export function compileTrace(trace: VerifiedTrace, options: CompileTraceOptions = {}): CompiledWorkflow {
   const { traceId } = trace.header;
   if (!trace.keyPinned && !options.allowUnpinnedKey)
-    throw new TraceCompileError(
+    throw compileFail(
       "unpinned_trace_key",
       `trace ${JSON.stringify(traceId)} was not verified against a pinned key; pass the signer's public key to parseAndVerifyTrace`,
     );
@@ -514,12 +493,12 @@ export function compileTrace(trace: VerifiedTrace, options: CompileTraceOptions 
     return [bindings.length > 0 ? parameterizeStep(marked, bindings) : marked];
   });
   if (optional.size > 0)
-    throw new TraceCompileError(
+    throw compileFail(
       "unsupported_step",
       `optionalSeqs ${[...optional].join(", ")} name no compiled browser step`,
     );
   if (steps.length === 0)
-    throw new TraceCompileError("empty_workflow", `trace ${JSON.stringify(traceId)} has no executable steps`);
+    throw compileFail("empty_workflow", `trace ${JSON.stringify(traceId)} has no executable steps`);
   const workflow: CompiledWorkflow = {
     traceId,
     traceSha256: trace.sha256,
@@ -537,9 +516,9 @@ type ParamBinding = { readonly name: string; readonly literal: string };
 function validateParamBindings(params: CompileTraceOptions["params"]): ParamBinding[] {
   const bindings = Object.entries(params ?? {}).map(([name, literal]) => {
     if (!PARAM_NAME.test(name))
-      throw new TraceCompileError("invalid_param", `not a usable param name: ${jsLiteral(name)}`);
+      throw compileFail("invalid_param", `not a usable param name: ${jsLiteral(name)}`);
     if (typeof literal !== "string" || literal.length === 0)
-      throw new TraceCompileError("invalid_param", `param ${name} needs a non-empty recorded value`);
+      throw compileFail("invalid_param", `param ${name} needs a non-empty recorded value`);
     return { name, literal };
   });
   // Longest literal first, so "new york city" binds before "new york".
@@ -548,7 +527,7 @@ function validateParamBindings(params: CompileTraceOptions["params"]): ParamBind
 
 function markOptional(step: CompiledStep): CompiledStep {
   if (step.kind !== "browser_action" || !("target" in step.step))
-    throw new TraceCompileError(
+    throw compileFail(
       "unsupported_step",
       `seq ${step.seq} cannot be optional: only targeted browser steps can`,
     );
@@ -581,42 +560,59 @@ function parameterizeUrl(url: string, bindings: readonly ParamBinding[]): string
   return origin + parameterizePath(rest, bindings);
 }
 
-function mapStepStrings(
-  step: CompiledStep,
-  mapUrl: (url: string) => string,
-  mapText: (text: string) => string,
-  mapPath: (pathname: string) => string,
-): CompiledStep {
-  switch (step.kind) {
-    case "navigate":
-      return {
-        ...step,
-        url: mapUrl(step.url),
-        ...(step.expectedFinalUrl !== undefined ? { expectedFinalUrl: mapUrl(step.expectedFinalUrl) } : {}),
-      };
-    case "http_replay":
-      return { ...step, url: mapUrl(step.url) };
-    case "browser_action": {
-      const action = step.step;
-      const next: ActionStep =
-        action.op === "goto"
-          ? { ...action, url: mapUrl(action.url) }
-          : action.op === "fill" && action.value !== undefined
-            ? { ...action, value: mapText(action.value) }
-            : action.op === "type" && action.text !== undefined
-              ? { ...action, text: mapText(action.text) }
-              : action;
-      const expectedRequest = step.expectedRequest
-        ? { ...step.expectedRequest, pathname: mapPath(step.expectedRequest.pathname) }
-        : undefined;
-      return {
-        ...step,
-        step: next,
-        ...(step.expectedUrlAfter !== undefined ? { expectedUrlAfter: mapUrl(step.expectedUrlAfter) } : {}),
-        ...(expectedRequest !== undefined ? { expectedRequest } : {}),
-      };
-    }
-  }
+type StrMap = (value: string) => string;
+const HAS_ORIGIN = /^(?:[a-z][a-z0-9+.-]*:)?\/\//i;
+const PATH_PREFIX = /^[/?#]/;
+
+function withMappedExpect(action: ActionStep, mapUrl: StrMap, mapPath: StrMap): ActionStep {
+  if (!("expect" in action) || !action.expect) return action;
+  const { request, urlContains, ...rest } = action.expect;
+  const nextReq =
+    request && typeof request.path === "string" ? { ...request, path: mapPath(request.path) } : request;
+  const nextUrl =
+    urlContains === undefined
+      ? undefined
+      : HAS_ORIGIN.test(urlContains)
+        ? mapUrl(urlContains)
+        : PATH_PREFIX.test(urlContains)
+          ? mapPath(urlContains)
+          : urlContains;
+  return {
+    ...action,
+    expect: {
+      ...rest,
+      ...(nextReq && { request: nextReq }),
+      ...(nextUrl !== undefined && { urlContains: nextUrl }),
+    },
+  };
+}
+
+function mapStepStrings(step: CompiledStep, mapUrl: StrMap, mapText: StrMap, mapPath: StrMap): CompiledStep {
+  if (step.kind === "http_replay") return { ...step, url: mapUrl(step.url) };
+  if (step.kind === "navigate")
+    return {
+      ...step,
+      url: mapUrl(step.url),
+      ...(step.expectedFinalUrl !== undefined ? { expectedFinalUrl: mapUrl(step.expectedFinalUrl) } : {}),
+    };
+  const a = step.step;
+  const baseNext: ActionStep =
+    a.op === "goto"
+      ? { ...a, url: mapUrl(a.url) }
+      : a.op === "fill" && a.value !== undefined
+        ? { ...a, value: mapText(a.value) }
+        : a.op === "type" && a.text !== undefined
+          ? { ...a, text: mapText(a.text) }
+          : a;
+  const expectedRequest = step.expectedRequest
+    ? { ...step.expectedRequest, pathname: mapPath(step.expectedRequest.pathname) }
+    : undefined;
+  return {
+    ...step,
+    step: withMappedExpect(baseNext, mapUrl, mapPath),
+    ...(step.expectedUrlAfter !== undefined ? { expectedUrlAfter: mapUrl(step.expectedUrlAfter) } : {}),
+    ...(expectedRequest !== undefined ? { expectedRequest } : {}),
+  };
 }
 
 function parameterizeStep(step: CompiledStep, bindings: readonly ParamBinding[]): CompiledStep {
@@ -657,8 +653,13 @@ function fillUrl(template: string, params: Readonly<Record<string, string>>): st
 /** The step with every `{{name}}` replaced; URL slots are percent-encoded, typed text is literal. */
 function bindStep(step: CompiledStep, params: Readonly<Record<string, string>>): CompiledStep {
   if (!JSON.stringify(step).includes("{{")) return step;
-  if (step.kind === "browser_action" && step.expectedRequest?.origin.includes("{{"))
-    throw new TypeError(`workflow URL has a placeholder in its origin: ${step.expectedRequest.origin}`);
+  if (step.kind === "browser_action") {
+    const exp = "expect" in step.step ? step.step.expect : undefined;
+    const u = exp?.urlContains;
+    const bare = u && !HAS_ORIGIN.test(u) && !PATH_PREFIX.test(u) ? u : undefined;
+    const bad = [step.expectedRequest?.origin, exp?.request?.origin, bare].find((v) => v?.includes("{{"));
+    if (bad) throw new TypeError(`workflow URL has a placeholder in its origin: ${bad}`);
+  }
   return mapStepStrings(
     step,
     (u) => fillUrl(u, params),
@@ -705,18 +706,17 @@ function refusalReason(error: unknown): string | undefined {
 }
 
 /** True when executing the step again cannot repeat a remote write. */
-function replaySafe(step: CompiledStep): boolean {
+function replaySafe(step: CompiledStep, observed?: ObservedActionRequest): boolean {
   if (step.kind !== "browser_action") return true;
+  if (observed !== undefined && !READ_ONLY_METHODS.has(observed.method.toUpperCase())) return false;
   const method = step.expectedRequest?.method.toUpperCase();
-  return method === undefined ? IDEMPOTENT_OPS.has(step.step.op) : method === "GET" || method === "HEAD";
+  return method === undefined ? IDEMPOTENT_OPS.has(step.step.op) : READ_ONLY_METHODS.has(method);
 }
 
 /** Exact role and name: substring hits (`"Delete"` vs `"Delete all"`) do not count. */
 function resolveTarget(snapshot: Pick<PageSnapshot, "findAll">, descriptor: TraceTargetDescriptor) {
-  const name = descriptor.name?.trim() ?? "";
-  return snapshot
-    .findAll({ role: descriptor.role, ...(name ? { name } : {}) })
-    .filter((node) => (node.name ?? "").trim() === name);
+  const { role, name } = descriptor;
+  return snapshot.findAll({ role, name: name ?? "", exact: true, caseSensitive: true });
 }
 
 /** Same URL once credential params are stripped (recorded URLs never carry their values). */
@@ -834,32 +834,34 @@ async function executeStep(
   } catch (error) {
     const reason = refusalReason(error);
     if (reason === undefined || !(error instanceof Error)) throw error;
-    return drift(
-      { kind: "action_refused", reason, detail: error.message },
-      replaySafe(step) || PRE_DISPATCH_REFUSALS.has(reason),
-    );
+    const retryable = PRE_DISPATCH_REFUSALS.has(reason) || (reason !== "expect_unmet" && replaySafe(step));
+    return drift({ kind: "action_refused", reason, detail: error.message }, retryable);
   }
+  const observed = receipt.evidence.requestMatched ?? receipt.evidence.serverRejected;
   if (!receipt.ok || receipt.effect === "refused") {
     const reason = receipt.evidence.reason ?? receipt.effect;
-    return drift(
-      { kind: "action_refused", reason, ...(receipt.error ? { detail: receipt.error } : {}) },
-      replaySafe(step) || PRE_DISPATCH_REFUSALS.has(reason),
-    );
+    const detail = receipt.error ? { detail: receipt.error } : {};
+    const retryable =
+      PRE_DISPATCH_REFUSALS.has(reason) ||
+      ((reason !== "expect_unmet" || observed !== undefined) && replaySafe(step, observed));
+    return drift({ kind: "action_refused", reason, ...detail }, retryable);
   }
   if (step.expectedUrlAfter !== undefined && !sameUrl(step.expectedUrlAfter, receipt.url))
-    return drift({ kind: "url_mismatch", expected: step.expectedUrlAfter, actual: receipt.url });
-  const requestDrift =
+    return drift(
+      { kind: "url_mismatch", expected: step.expectedUrlAfter, actual: receipt.url },
+      replaySafe(step, observed),
+    );
+  const reqDrift =
     step.expectedRequest && verifyExpectedRequest(step.expectedRequest, receipt.evidence.requestMatched);
-  if (requestDrift) return drift(requestDrift);
+  if (reqDrift)
+    return drift(
+      reqDrift,
+      reqDrift.kind !== "missing_request_evidence" && replaySafe(step, receipt.evidence.requestMatched),
+    );
+  const value = receipt.value === undefined ? {} : { value: receipt.value };
   return {
     ok: true,
-    result: {
-      kind: "browser_action",
-      seq: step.seq,
-      effect: receipt.effect,
-      url: receipt.url,
-      ...(receipt.value === undefined ? {} : { value: receipt.value }),
-    },
+    result: { kind: "browser_action", seq: step.seq, effect: receipt.effect, url: receipt.url, ...value },
   };
 }
 
@@ -931,10 +933,7 @@ function jsLiteral(value: unknown, indent?: number): string {
 
 function emitTypeScript(workflow: CompiledWorkflow, functionName: string): string {
   if (!IDENTIFIER.test(functionName) || UNUSABLE_NAMES.has(functionName))
-    throw new TraceCompileError(
-      "invalid_function_name",
-      `not a usable identifier: ${jsLiteral(functionName)}`,
-    );
+    throw compileFail("invalid_function_name", `not a usable identifier: ${jsLiteral(functionName)}`);
   return `// Generated by compileTrace(). Deterministic replay with no LLM calls; secrets are vault names.
 import {
   type CompiledStep,

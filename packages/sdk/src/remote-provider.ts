@@ -174,6 +174,7 @@ export class RemoteBrowserControl implements BrowserControl {
   private readonly provider: RemoteLeaseProvider;
   private latestMeta: SessionMetaDelta;
   private cachedStateView: ControlStateView | null = null;
+  private cachedStateViewSeq = -1;
   private lastActionReceipt: ActionReceipt | null = null;
   private lastNavigateStatus: number | undefined;
   private closed = false;
@@ -222,6 +223,11 @@ export class RemoteBrowserControl implements BrowserControl {
       ...(idempotencyKey ? { idempotencyKey } : {}),
     });
     if (reply.meta.seq >= this.latestMeta.seq) this.latestMeta = reply.meta;
+    const view = reply.stateView ?? (op === "controlTrace" ? (reply.value as ControlStateView) : undefined);
+    if (view && reply.meta.seq >= this.cachedStateViewSeq) {
+      this.cachedStateView = view;
+      this.cachedStateViewSeq = reply.meta.seq;
+    }
     return reply;
   }
 
@@ -253,8 +259,11 @@ export class RemoteBrowserControl implements BrowserControl {
     const reply = await this.callOp("goto", { url, ...(options ? { options } : {}) }, randomUUID());
     this.lastActionReceipt = reply.value.receipt;
     this.lastNavigateStatus = reply.value.status;
-    this.cachedStateView = null;
-    await this.refreshStateView().catch(() => undefined);
+    // Legacy daemons omit stateView: drop older evidence so a blocked nav never shows a prior "ok" trace.
+    if (!reply.stateView && reply.meta.seq > this.cachedStateViewSeq) {
+      this.cachedStateView = null;
+      this.cachedStateViewSeq = reply.meta.seq;
+    }
     return reply.value;
   }
 
@@ -283,8 +292,7 @@ export class RemoteBrowserControl implements BrowserControl {
 
   async refreshStateView(): Promise<ControlStateView> {
     const reply = await this.callOp("controlTrace", {});
-    this.cachedStateView = reply.value;
-    return reply.value;
+    return this.cachedStateView ?? reply.value;
   }
 
   networkReceipts(): NetworkReceipt[] {
@@ -296,9 +304,7 @@ export class RemoteBrowserControl implements BrowserControl {
   }
 
   bytesByResourceType(): Record<ResourceType, number> {
-    return this.cachedStateView
-      ? { ...this.cachedStateView.bytesByResourceType }
-      : createEmptyResourceByteMap();
+    return { ...(this.cachedStateView?.bytesByResourceType ?? createEmptyResourceByteMap()) };
   }
 
   getLastMainDocumentStatus(): number | undefined {
@@ -346,12 +352,9 @@ export class RemoteLeaseProvider implements LeaseProvider {
     return this.tracked.get(leaseId)?.handle;
   }
 
-  getResolvedStealth(leaseId: string):
-    | {
-        persona?: ResolvedPersona;
-        humanize?: boolean | HumanizeOptions;
-      }
-    | undefined {
+  getResolvedStealth(
+    leaseId: string,
+  ): { persona?: ResolvedPersona; humanize?: boolean | HumanizeOptions } | undefined {
     const entry = this.tracked.get(leaseId);
     if (!entry || (entry.resolvedPersona === undefined && entry.resolvedHumanize === undefined)) {
       return undefined;
@@ -388,12 +391,10 @@ export class RemoteLeaseProvider implements LeaseProvider {
 
     const rawText = await res.text();
     let parsed: unknown = null;
-    if (rawText.length > 0) {
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        parsed = null;
-      }
+    try {
+      if (rawText.length > 0) parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
     }
 
     if (!res.ok) {
@@ -667,7 +668,6 @@ export class RemoteLeaseProvider implements LeaseProvider {
         this.tracked.delete(leaseId);
         return res.data;
       }
-      // 202 reap still in progress: join after retry-after backoff
       const retrySec = Number(res.headers.get("retry-after") ?? "0.1");
       const sleepMs = Math.min(500, Math.max(25, Math.round(retrySec * 1000)));
       await new Promise((r) => setTimeout(r, sleepMs));

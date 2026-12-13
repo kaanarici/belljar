@@ -67,6 +67,59 @@ const STATEFUL_SERIALIZED_OPS = new Set<OpName>([
   "tabClose",
 ]);
 
+const STATE_VIEW_OPS = new Set<OpName>(["goto", "act", "run", "tabOpen", "tabSwitch", "tabClose"]);
+const INLINE_STATE_VIEW_BYTES = 2 * 1024 * 1024;
+const TRACE_STATE_VIEW_BYTES = 6 * 1024 * 1024;
+
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+/** Builds the control state view, keeping the newest evidence that fits in maxBytes (truncated: true if trimmed). */
+export function buildBoundedStateView(runtime: RuntimeSession, maxBytes: number): ControlStateView {
+  const lastMainDocumentStatus = runtime.control.getLastMainDocumentStatus?.();
+  const view: ControlStateView = {
+    networkReceipts: runtime.control.networkReceipts(),
+    bytesByResourceType: runtime.control.bytesByResourceType(),
+    ...(lastMainDocumentStatus !== undefined ? { lastMainDocumentStatus } : {}),
+    flightTrace: runtime.control.flightTrace(),
+    apiExchanges: runtime.apiExchanges(),
+  };
+  if (jsonBytes(view) <= maxBytes) return view;
+
+  const { actions, network } = view.flightTrace;
+  const lists: ReadonlyArray<ReadonlyArray<{ startedAtMs?: number; capturedAtMs?: number }>> = [
+    actions,
+    view.networkReceipts,
+    network,
+    view.apiExchanges ?? [],
+  ];
+  const keep = lists.map(() => new Set<number>());
+  const trim = <T>(list: readonly T[], li: number): T[] => list.filter((_, i) => keep[li]?.has(i));
+  const build = (): ControlStateView => ({
+    ...view,
+    networkReceipts: trim(view.networkReceipts, 1),
+    flightTrace: { ...view.flightTrace, actions: trim(actions, 0), network: trim(network, 2) },
+    ...(view.apiExchanges ? { apiExchanges: trim(view.apiExchanges, 3) } : {}),
+    truncated: true,
+  });
+  const newestFirst = lists
+    .flatMap((list, li) =>
+      list.map((item, i) => ({
+        li,
+        i,
+        at: item.startedAtMs ?? item.capturedAtMs ?? 0,
+        bytes: jsonBytes(item) + 1,
+      })),
+    )
+    .sort((a, b) => b.at - a.at || b.i - a.i);
+  let budget = maxBytes - jsonBytes(build());
+  for (const item of newestFirst) {
+    if (item.bytes > budget) continue;
+    budget -= item.bytes;
+    keep[item.li]?.add(item.i);
+  }
+  return build();
+}
+
 interface CachedOpEntry {
   argsHash: string;
   byteSize: number;
@@ -326,16 +379,8 @@ export class LeaseOpLane {
             break;
           }
           case "controlTrace": {
-            const trace = runtime.control.flightTrace();
-            const lastMainDocumentStatus = runtime.control.getLastMainDocumentStatus?.();
-            const stateView: ControlStateView = {
-              networkReceipts: runtime.control.networkReceipts(),
-              bytesByResourceType: runtime.control.bytesByResourceType(),
-              ...(lastMainDocumentStatus !== undefined ? { lastMainDocumentStatus } : {}),
-              flightTrace: trace,
-              apiExchanges: runtime.apiExchanges(),
-            };
-            value = stateView;
+            const budget = Math.min(TRACE_STATE_VIEW_BYTES, this.maxOutputBytes - 64 * 1024);
+            value = buildBoundedStateView(runtime, budget);
             break;
           }
           case "tabList": {
@@ -370,9 +415,20 @@ export class LeaseOpLane {
         meta: this.buildMetaDelta(runtime),
       };
 
-      const encodedBytes = Buffer.byteLength(JSON.stringify(reply), "utf8");
+      const encodedBytes = jsonBytes(reply);
       if (encodedBytes > this.maxOutputBytes) {
         throw new DaemonHttpError(413, "payload_too_large", "operation_result_exceeds_limit");
+      }
+      // Inline the post-op evidence so goto/act/run/tab ops stay one round trip; `,"stateView":` is 13 bytes.
+      const viewBudget = Math.min(INLINE_STATE_VIEW_BYTES, this.maxOutputBytes - encodedBytes - 13);
+      if (
+        STATE_VIEW_OPS.has(request.op) &&
+        viewBudget > 0 &&
+        typeof runtime.control.flightTrace === "function" &&
+        typeof runtime.control.networkReceipts === "function"
+      ) {
+        const stateView = buildBoundedStateView(runtime, viewBudget);
+        if (jsonBytes(stateView) <= viewBudget) reply.stateView = stateView;
       }
 
       return reply;
@@ -391,7 +447,7 @@ export class LeaseOpLane {
 
     try {
       const reply = await promise;
-      const byteSize = Buffer.byteLength(JSON.stringify(reply), "utf8");
+      const byteSize = jsonBytes(reply);
       entry.promise = undefined;
       if (byteSize <= this.maxCacheBytes) {
         this.evictCacheToFit(byteSize);

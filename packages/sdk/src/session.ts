@@ -774,8 +774,7 @@ export class BrowserSession {
     pattern: string | RegExp,
     options: SearchSnapshotOptions = {},
   ): Promise<SnapshotSearchMatch> {
-    const snapshot =
-      options.snapshot ?? (await this.snapshot({ diff: false, readOnly: true, ...options.snapshotOptions }));
+    const snapshot = options.snapshot ?? (await this.snapshot({ diff: false, ...options.snapshotOptions }));
     const result = scanSnapshot(formatSnapshotTree(snapshot), pattern, {
       ...(options.contextLines !== undefined ? { contextLines: options.contextLines } : {}),
     });

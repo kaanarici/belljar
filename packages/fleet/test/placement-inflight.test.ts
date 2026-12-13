@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
 import type { CapacityV1, CreateLease } from "@belljar/contracts";
-import { NodePlacementPool } from "../src/placement.ts";
+import { MAX_PENDING_EVENTS, NodePlacementPool } from "../src/placement.ts";
 
 const SPEC = { ttlMs: 60_000 } as unknown as CreateLease;
 
@@ -257,5 +257,204 @@ describe("NodePlacementPool in-flight accounting and capacity refusal penalty", 
     expect(pool.getNodeCapacity("n1")?.activeSlots).toBe(0);
     expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
     pool.stop();
+  });
+
+  test("does not double-count a concurrent accept already reflected in a 2-slot node's /capacity reply", async () => {
+    const { pendingPolls, fetch } = makeDeferredFetch();
+    const pool = new NodePlacementPool({
+      nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+      sampleK: 1,
+      staleAfterMs: 60_000,
+      fetch,
+    });
+
+    const initialPoll = pool.pollNode("n1");
+    pendingPolls[0]?.resolve(Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 2 })));
+    await initialPoll;
+
+    // Poll starts while activeSlots is 0, then a create is accepted before the node handles /capacity.
+    const inflightPoll = pool.pollNode("n1");
+    pool.recordAcceptedCreate("n1", false);
+    expect(pool.getPendingEventCount("n1")).toBe(1);
+
+    // Node's /capacity reply ALREADY reflects that accepted lease (activeSlots: 1).
+    pendingPolls[1]?.resolve(Response.json(makeCap("n1", { activeSlots: 1, maxActiveSlots: 2 })));
+    await inflightPoll;
+
+    // The in-flight accept was reconciled into activeSlots, leaving 1 free slot (not 0).
+    expect(pool.getPendingEventCount("n1")).toBe(0);
+    expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
+
+    // Accepting a second lease now fills the remaining slot cleanly.
+    pool.recordAcceptedCreate("n1", false);
+    expect(pool.selectCandidate(SPEC)).toBeNull();
+    pool.stop();
+  });
+
+  test("reconciles 1 accept before poll + 1 accept during poll whether /capacity saw 1 or both", async () => {
+    // Subcase A: poll sees only the pre-poll accept (activeSlots: 1).
+    {
+      const { pendingPolls, fetch } = makeDeferredFetch();
+      const pool = new NodePlacementPool({
+        nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+        sampleK: 1,
+        staleAfterMs: 60_000,
+        fetch,
+      });
+
+      const init = pool.pollNode("n1");
+      pendingPolls[0]?.resolve(Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 2 })));
+      await init;
+
+      pool.recordAcceptedCreate("n1", false);
+      const poll = pool.pollNode("n1");
+      pool.recordAcceptedCreate("n1", false);
+
+      pendingPolls[1]?.resolve(Response.json(makeCap("n1", { activeSlots: 1, maxActiveSlots: 2 })));
+      await poll;
+
+      // Pre-poll accept pruned, post-poll accept preserved -> effective active = 1 + 1 = 2 (full).
+      expect(pool.getPendingEventCount("n1")).toBe(1);
+      expect(pool.selectCandidate(SPEC)).toBeNull();
+      pool.stop();
+    }
+
+    // Subcase B: poll sees BOTH accepts (activeSlots: 2).
+    {
+      const { pendingPolls, fetch } = makeDeferredFetch();
+      const pool = new NodePlacementPool({
+        nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+        sampleK: 1,
+        staleAfterMs: 60_000,
+        fetch,
+      });
+
+      const init = pool.pollNode("n1");
+      pendingPolls[0]?.resolve(Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 2 })));
+      await init;
+
+      pool.recordAcceptedCreate("n1", false);
+      const poll = pool.pollNode("n1");
+      pool.recordAcceptedCreate("n1", false);
+
+      pendingPolls[1]?.resolve(Response.json(makeCap("n1", { activeSlots: 2, maxActiveSlots: 2 })));
+      await poll;
+
+      // Both pre-poll and post-poll accepts reconciled -> effective active = 2 (not 3).
+      expect(pool.getPendingEventCount("n1")).toBe(0);
+      expect(pool.selectCandidate(SPEC)).toBeNull();
+
+      // Ending 1 lease immediately frees 1 slot instead of canceling a phantom extra accept.
+      pool.recordEndedLease("n1");
+      expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
+      pool.stop();
+    }
+  });
+
+  test("reconciles a concurrent accept cleanly during the first-ever poll", async () => {
+    // Stale first poll (activeSlots: 0) preserves concurrent accept on a 1-slot node.
+    {
+      const { pendingPolls, fetch } = makeDeferredFetch();
+      const pool = new NodePlacementPool({
+        nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+        sampleK: 1,
+        staleAfterMs: 60_000,
+        fetch,
+      });
+
+      const firstPoll = pool.pollNode("n1");
+      pool.recordAcceptedCreate("n1", false);
+      pendingPolls[0]?.resolve(Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 1 })));
+      await firstPoll;
+
+      expect(pool.getPendingEventCount("n1")).toBe(1);
+      expect(pool.selectCandidate(SPEC)).toBeNull();
+      pool.stop();
+    }
+
+    // First poll already observing the accept (activeSlots: 1) reconciles it on a 2-slot node.
+    {
+      const { pendingPolls, fetch } = makeDeferredFetch();
+      const pool = new NodePlacementPool({
+        nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+        sampleK: 1,
+        staleAfterMs: 60_000,
+        fetch,
+      });
+
+      const firstPoll = pool.pollNode("n1");
+      pool.recordAcceptedCreate("n1", false);
+      pendingPolls[0]?.resolve(Response.json(makeCap("n1", { activeSlots: 1, maxActiveSlots: 2 })));
+      await firstPoll;
+
+      expect(pool.getPendingEventCount("n1")).toBe(0);
+      expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
+      pool.stop();
+    }
+  });
+
+  test("consumes an in-flight ended lease already reflected in /capacity so effective slots stay at 0", async () => {
+    const { pendingPolls, fetch } = makeDeferredFetch();
+    const pool = new NodePlacementPool({
+      nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+      sampleK: 1,
+      staleAfterMs: 60_000,
+      fetch,
+    });
+
+    const init = pool.pollNode("n1");
+    pendingPolls[0]?.resolve(Response.json(makeCap("n1", { activeSlots: 1, maxActiveSlots: 1 })));
+    await init;
+    expect(pool.selectCandidate(SPEC)).toBeNull();
+
+    // Poll starts while activeSlots is 1, lease ends concurrently, and poll already observes activeSlots: 0.
+    const inflightPoll = pool.pollNode("n1");
+    pool.recordEndedLease("n1");
+    pendingPolls[1]?.resolve(Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 1 })));
+    await inflightPoll;
+
+    // The concurrent end was consumed -> effective active = 0 (not -1), so the next accept fills the 1-slot node.
+    expect(pool.getPendingEventCount("n1")).toBe(0);
+    expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
+    pool.recordAcceptedCreate("n1", false);
+    expect(pool.selectCandidate(SPEC)).toBeNull();
+    pool.stop();
+  });
+
+  test("bounds pendingEvents under repeated failed polls and clears cleanly on recovery", async () => {
+    let failPolls = true;
+    const pool = new NodePlacementPool({
+      nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+      sampleK: 1,
+      staleAfterMs: 60_000,
+      breakerFailureThreshold: 10_000,
+      fetch: (async (_input: string | URL | Request) => {
+        if (failPolls) return new Response("unavailable", { status: 503 });
+        return Response.json(makeCap("n1", { activeSlots: 0, maxActiveSlots: 2 }));
+      }) as typeof globalThis.fetch,
+    });
+
+    // Stop background auto-polling on recordEndedLease so we control polls explicitly.
+    pool.stop();
+    const overflowCount = MAX_PENDING_EVENTS + 250;
+    for (let i = 0; i < overflowCount; i++) {
+      if (i % 5 === 0) {
+        await pool.pollNode("n1");
+      }
+      if (i % 2 === 0) {
+        pool.recordAcceptedCreate("n1", false);
+      } else {
+        pool.recordEndedLease("n1");
+      }
+      expect(pool.getPendingEventCount("n1")).toBeLessThanOrEqual(MAX_PENDING_EVENTS);
+    }
+    expect(pool.getPendingEventCount("n1")).toBe(MAX_PENDING_EVENTS);
+
+    // Once polling recovers, the bounded backlog reconciles completely.
+    failPolls = false;
+    const recovered = await pool.pollNode("n1");
+    expect(recovered?.activeSlots).toBe(0);
+    expect(pool.getPendingEventCount("n1")).toBe(0);
+    expect(pool.selectCandidate(SPEC)?.nodeId).toBe("n1");
   });
 });

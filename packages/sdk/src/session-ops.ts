@@ -263,9 +263,7 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     },
     async openTab(url) {
       try {
-        const tab = (await control.callOp("tabOpen", url !== undefined ? { url } : {}, randomUUID())).value;
-        if (url !== undefined) await control.refreshStateView().catch(() => undefined);
-        return tab;
+        return (await control.callOp("tabOpen", url !== undefined ? { url } : {}, randomUUID())).value;
       } catch (error) {
         if (url !== undefined && error instanceof RemoteHttpError && error.code === "egress_refused") {
           throw new EgressRefusedError(url, error.reason ?? "origin_not_allowed");
@@ -291,7 +289,6 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
         { step, ...(wireOptions ? { options: wireOptions } : {}) },
         key,
       );
-      await control.refreshStateView().catch(() => undefined);
       if (reply.value.snapshot) {
         reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
       }
@@ -314,7 +311,6 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
         key,
       );
       lastApiExchanges = reply.value.apiExchanges ?? [];
-      await control.refreshStateView().catch(() => undefined);
       if (reply.value.snapshot) {
         reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
       }

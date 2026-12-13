@@ -294,6 +294,7 @@ export interface ControlStateView {
   lastMainDocumentStatus?: number;
   flightTrace: FlightTrace;
   apiExchanges?: CapturedApiExchange[];
+  truncated?: boolean;
 }
 
 export type Rpc<Args, Result> = { args: Args; result: Result };
@@ -331,6 +332,7 @@ export type OpRequest<K extends OpName = OpName> = {
 export interface OpReply<K extends OpName = OpName> {
   value: OpMap[K]["result"];
   meta: SessionMetaDelta;
+  stateView?: ControlStateView;
 }
 
 export type NodeLifecycleState = "healthy" | "not_ready" | "draining" | "shutting_down";
@@ -378,10 +380,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function checkAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): string | null {
-  for (const key of Object.keys(obj)) {
-    if (!allowed.has(key)) return `unknown_field:${key}`;
-  }
-  return null;
+  const unknown = Object.keys(obj).find((key) => !allowed.has(key));
+  return unknown === undefined ? null : `unknown_field:${unknown}`;
 }
 
 const VALID_RENDER_MODES = new Set<string>(["headless-new", "headed", "xvfb"]);
@@ -1264,9 +1264,7 @@ export function verifyRouterPrincipalAssertion(
   const expectedSig = createHmac("sha256", serviceToken)
     .update(`${version}.${encodedPayload}`, "utf8")
     .digest();
-  if (actualSig.length !== expectedSig.length || !timingSafeEqual(actualSig, expectedSig)) {
-    return null;
-  }
+  if (actualSig.length !== expectedSig.length || !timingSafeEqual(actualSig, expectedSig)) return null;
 
   let parsed: unknown;
   try {

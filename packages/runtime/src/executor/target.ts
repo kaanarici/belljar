@@ -9,7 +9,7 @@ import type {
   PageSnapshot,
   SecretResolver,
 } from "@belljar/contracts";
-import { BelljarError } from "@belljar/contracts";
+import { attachSnapshotHelpers, BelljarError } from "@belljar/contracts";
 import { ISOLATED_PRISTINE_DOM_HELPERS, type RawSnapshotResult } from "@belljar/engine/internal";
 import type { PointerState } from "./humanize.ts";
 import type { IdempotencyLedger } from "./idempotency.ts";
@@ -529,18 +529,17 @@ export function resolveQueryTarget(
   if (!snapshot) {
     throw new ActionRefusalError("target_not_found", "query target needs a snapshot; take one first");
   }
-  const role = query.role?.trim().toLowerCase();
-  const name = query.name?.trim().toLowerCase();
-  const matches = Object.values(snapshot.nodes).filter((node) => {
-    if (role !== undefined && node.role.toLowerCase() !== role) return false;
-    if (name === undefined) return true;
-    const label = (node.name ?? "").trim().toLowerCase();
-    return query.exact ? label === name : label.includes(name);
-  });
+  const snap = typeof snapshot.findAll === "function" ? snapshot : attachSnapshotHelpers({ ...snapshot });
+  const baseQuery = {
+    ...(query.role !== undefined ? { role: query.role } : {}),
+    ...(query.name !== undefined ? { name: query.name } : {}),
+    ...(query.exact ? { exact: true } : {}),
+  };
+  const matches = snap.findAll(baseQuery);
   // A substring query that also has exactly one exact match means that one.
   const exact =
-    !query.exact && name !== undefined && matches.length > 1
-      ? matches.filter((n) => (n.name ?? "").trim().toLowerCase() === name)
+    !query.exact && query.name !== undefined && matches.length > 1
+      ? snap.findAll({ ...baseQuery, exact: true })
       : [];
   const chosen = exact.length === 1 ? exact : matches;
   const [only] = chosen;

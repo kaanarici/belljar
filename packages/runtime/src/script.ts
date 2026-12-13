@@ -4,6 +4,7 @@ import {
   type ActionStep,
   type ActOptions,
   type ActReceipt,
+  attachSnapshotHelpers,
   type BatchActionReceipt,
   type BatchRunOptions,
   type ControlCapability,
@@ -41,55 +42,7 @@ const VM_BOOTSTRAP_SOURCE = `
 (function __belljarBootstrap__(hostDispatch, hostLog, onComplete) {
   "use strict";
 
-  function attachVmSnapshotHelpers(snap) {
-    if (!snap || typeof snap !== "object" || !snap.nodes || typeof snap.nodes !== "object") {
-      return snap;
-    }
-    const matches = (node, query) => {
-      if (!node || typeof node !== "object") return false;
-      if (query && query.role !== undefined && String(node.role || "").toLowerCase() !== String(query.role).toLowerCase()) {
-        return false;
-      }
-      if (query && query.tag !== undefined && String(node.tag || "").toLowerCase() !== String(query.tag).toLowerCase()) {
-        return false;
-      }
-      if (query && query.name !== undefined) {
-        const label = String(node.name || "");
-        if (query.name instanceof RegExp) {
-          if (!query.name.test(label)) return false;
-        } else if (!label.toLowerCase().includes(String(query.name).toLowerCase())) {
-          return false;
-        }
-      }
-      return true;
-    };
-    const findAll = (query) => {
-      const out = [];
-      const vals = Object.values(snap.nodes);
-      for (let i = 0; i < vals.length; i++) {
-        if (matches(vals[i], query)) out.push(vals[i]);
-      }
-      return out;
-    };
-    const find = (query) => {
-      const list = findAll(query);
-      if (list.length <= 1 || !query || typeof query.name !== "string") {
-        return list[0];
-      }
-      const exactName = query.name.trim().toLowerCase();
-      for (let i = 0; i < list.length; i++) {
-        if (String(list[i].name || "").trim().toLowerCase() === exactName) {
-          return list[i];
-        }
-      }
-      return list[0];
-    };
-    Object.defineProperties(snap, {
-      find: { value: find, enumerable: false, configurable: false, writable: false },
-      findAll: { value: findAll, enumerable: false, configurable: false, writable: false },
-    });
-    return snap;
-  }
+  const attachVmSnapshotHelpers = (${attachSnapshotHelpers.toString()});
 
   function invokeHost(method, args, transform) {
     return new Promise((resolve, reject) => {

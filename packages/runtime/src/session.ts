@@ -141,7 +141,6 @@ export class RuntimeSession {
   private readonly uploadRoots: readonly string[];
   private readonly humanize?: boolean | HumanizeOptions;
   private readonly pointerState = createPointerState();
-  /** The last snapshot handed out; `{ role, name }` targets resolve against it. */
   private latestSnapshot?: PageSnapshot;
   private _humanInteractionSeq = 0;
   private lastUrl = "";
@@ -256,13 +255,14 @@ export class RuntimeSession {
     this.tracing = tracing;
     return {
       recorder,
-      stop: async (privateKeyPem) => {
-        if (this.tracing !== tracing) throw new Error("Trace recording already stopped");
-        await this.capture.waitForInFlightApiRequests(2_000);
-        this.traceExchanges();
-        this.tracing = undefined;
-        return recorder.finalize(privateKeyPem);
-      },
+      stop: (privateKeyPem) =>
+        this.withTurn(async () => {
+          if (this.tracing !== tracing) throw new Error("Trace recording already stopped");
+          await this.capture.waitForInFlightApiRequests(2_000);
+          this.traceExchanges();
+          this.tracing = undefined;
+          return recorder.finalize(privateKeyPem);
+        }),
     };
   }
 
@@ -284,6 +284,7 @@ export class RuntimeSession {
 
   /** FIFO turn: starts synchronously when idle so `beginInput()` runs before any microtask yields. */
   private withTurn<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.closed) return Promise.reject(new Error("Runtime session is closed"));
     const done = Promise.withResolvers<void>();
     const prev = this.turnTail;
     this.turnTail = done.promise;
@@ -292,6 +293,10 @@ export class RuntimeSession {
       done.resolve();
     };
     const run = (): Promise<T> => {
+      if (this.closed) {
+        release();
+        return Promise.reject(new Error("Runtime session is closed"));
+      }
       try {
         return fn().finally(release);
       } catch (error) {
@@ -638,11 +643,11 @@ export class RuntimeSession {
     }
 
     const origins: ProfileOriginStorage[] = [];
-    if (
+    const includeOrigin =
       state.origin &&
       state.origin !== "null" &&
-      (resolvedOrigins.length === 0 || resolvedOrigins.includes(state.origin))
-    ) {
+      (resolvedOrigins.length === 0 || resolvedOrigins.includes(state.origin));
+    if (includeOrigin) {
       origins.push({
         origin: state.origin,
         localStorage: { ...state.localStorage },
@@ -679,14 +684,11 @@ export class RuntimeSession {
 
     for (const entry of originsToRestore) {
       const idbDbs = entry.indexedDb ?? [];
-      if (
-        !Object.keys(entry.localStorage).length &&
-        !Object.keys(entry.sessionStorage ?? {}).length &&
-        !idbDbs.length
-      ) {
-        continue;
-      }
-      if (!this.bridge) continue;
+      const hasData =
+        Object.keys(entry.localStorage).length ||
+        Object.keys(entry.sessionStorage ?? {}).length ||
+        idbDbs.length;
+      if (!hasData || !this.bridge) continue;
       const script = `${buildRestoreWebStorageScript(entry.origin, entry.localStorage, entry.sessionStorage ?? {}, idbDbs)};`;
       const { identifier } = await this.bridge.send<{ identifier?: string }>(
         "Page.addScriptToEvaluateOnNewDocument",
@@ -808,9 +810,7 @@ export class RuntimeSession {
     if (this.closed) return;
     this.closed = true;
     this.unsubscribeControlClose();
-    for (const cleanup of this.profileCleanups.splice(0, this.profileCleanups.length)) {
-      cleanup();
-    }
+    for (const cleanup of this.profileCleanups.splice(0)) cleanup();
     removeLiveViewers(this.liveViewers);
     await this.recorder.close();
     this.capture.close();

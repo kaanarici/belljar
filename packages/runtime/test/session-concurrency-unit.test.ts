@@ -70,6 +70,33 @@ describe("RuntimeSession serial op queue", () => {
     expect(results[0]?.status).toBe("rejected");
     expect(results[1]).toMatchObject({ status: "fulfilled", value: { finalUrl: "https://b.test/" } });
   });
+
+  test("queued goto rejects cleanly after session.close() without invoking control.navigate", async () => {
+    const navigated: string[] = [];
+    const releaseFirst = Promise.withResolvers<void>();
+    const session = new RuntimeSession(
+      fakeControl(async (url) => {
+        navigated.push(url);
+        if (url === "https://first.test/") await releaseFirst.promise;
+      }),
+    );
+
+    const first = session.goto("https://first.test/");
+    const second = session.goto("https://second.test/");
+    const closing = session.close();
+    releaseFirst.resolve();
+
+    const [firstRes, secondRes] = await Promise.allSettled([first, second]);
+    await closing;
+    expect(firstRes.status).toBe("fulfilled");
+    expect(secondRes.status).toBe("rejected");
+    expect((secondRes as PromiseRejectedResult).reason).toMatchObject({
+      message: "Runtime session is closed",
+    });
+    expect(navigated).toEqual(["https://first.test/"]);
+    await expect(session.goto("https://third.test/")).rejects.toThrow("Runtime session is closed");
+    expect(navigated).toEqual(["https://first.test/"]);
+  });
 });
 
 describe("HandoffController cancel / expiry", () => {
@@ -132,5 +159,34 @@ describe("trace recording", () => {
       { op: "click", target: "#go", timeoutMs: 1, expect: { urlContains: "/done" } },
       { op: "click", target: "#own", timeoutMs: 1, expect: { urlContains: "/own" } },
     ]);
+  });
+
+  test("trace.stop() waits for an in-flight navigation before finalizing", async () => {
+    const releaseNav = Promise.withResolvers<void>();
+    const session = new RuntimeSession(
+      fakeControl(async () => {
+        await releaseNav.promise;
+      }),
+      { principalId: "p1" },
+    );
+    const trace = session.startTraceRecording();
+    const navPromise = session.goto("https://in-flight.test/");
+    const stopPromise = trace.stop();
+    let stoppedEarly = false;
+    void stopPromise.then(() => {
+      stoppedEarly = true;
+    });
+    await Bun.sleep(10);
+    expect(stoppedEarly).toBe(false);
+
+    releaseNav.resolve();
+    const [, signed] = await Promise.all([navPromise, stopPromise]);
+    const navEvents = signed.ndjson
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.kind === "navigate");
+    expect(navEvents).toHaveLength(1);
+    expect(navEvents[0]?.finalUrl).toBe("https://in-flight.test/");
   });
 });

@@ -14,10 +14,17 @@ type Handler = (method: string, params: Record<string, unknown>, sessionId?: str
 function fakeBridge() {
   const calls: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
   const handlers = new Set<Handler>();
+  const tabListeners = new Set<(previousSessionId: string) => void>();
   const replies: Record<string, () => Promise<Record<string, unknown>>> = {};
+  let activeSessionId = "S1";
   const bridge: ScreencastBridge = {
-    sessionId: "S1",
-    onActiveTabChange: () => () => {},
+    get sessionId() {
+      return activeSessionId;
+    },
+    onActiveTabChange: (listener) => {
+      tabListeners.add(listener);
+      return () => tabListeners.delete(listener);
+    },
     dispatchGuardedCdp: async <T extends Record<string, unknown>>(
       method: string,
       params?: Record<string, unknown>,
@@ -40,7 +47,12 @@ function fakeBridge() {
   const emit = (data: string) => {
     for (const h of [...handlers]) h("Page.screencastFrame", { sessionId: 7, data, metadata: {} });
   };
-  return { bridge, calls, replies, count, emit, handlers };
+  const switchTab = (nextSessionId: string) => {
+    const previous = activeSessionId;
+    activeSessionId = nextSessionId;
+    for (const listener of [...tabListeners]) listener(previous);
+  };
+  return { bridge, calls, replies, count, emit, handlers, switchTab };
 }
 
 function recordingSink() {
@@ -138,6 +150,43 @@ describe("SharedScreencast", () => {
     expect(fake.count("Page.stopScreencast")).toBe(1);
     await expect(shared.addSink(recordingSink().sink, 1_000)).rejects.toThrow("screencast_closed");
   });
+
+  test("tab switch while Page.startScreencast is in flight stops old tab and starts new tab", async () => {
+    const fake = fakeBridge();
+    const shared = new SharedScreencast(fake.bridge, { settleDelayMs: 0 });
+    const firstStart = Promise.withResolvers<Record<string, unknown>>();
+    let starts = 0;
+    fake.replies["Page.startScreencast"] = () => {
+      starts += 1;
+      return starts === 1 ? firstStart.promise : Promise.resolve({});
+    };
+
+    const attached = shared.addFrameListener(() => {});
+    await flush();
+    expect(fake.calls.map((c) => [c.method, c.sessionId])).toEqual([["Page.startScreencast", "S1"]]);
+
+    // Switch active tab from S1 -> S2 before S1's startScreencast resolves.
+    fake.switchTab("S2");
+    firstStart.resolve({});
+    const detach = await attached;
+
+    const screencastCalls = () =>
+      fake.calls.filter((c) => c.method.endsWith("Screencast")).map((c) => [c.method, c.sessionId]);
+    expect(screencastCalls()).toEqual([
+      ["Page.startScreencast", "S1"],
+      ["Page.stopScreencast", "S1"],
+      ["Page.startScreencast", "S2"],
+    ]);
+
+    detach();
+    await shared.close();
+    expect(screencastCalls()).toEqual([
+      ["Page.startScreencast", "S1"],
+      ["Page.stopScreencast", "S1"],
+      ["Page.startScreencast", "S2"],
+      ["Page.stopScreencast", "S2"],
+    ]);
+  });
 });
 
 describe("dispatchHumanInput", () => {
@@ -211,6 +260,28 @@ describe("dispatchHumanInput", () => {
     expect(fake.calls.map((c) => [c.params?.type, c.params?.modifiers])).toEqual([
       ["keyDown", 8],
       ["keyUp", 8],
+    ]);
+  });
+
+  test("concurrent clicks serialize atomically without interleaving CDP commands", async () => {
+    const fake = fakeBridge();
+    fake.replies["Input.dispatchMouseEvent"] = async () => {
+      await flush();
+      return {};
+    };
+    const [first, second] = await Promise.all([
+      dispatchHumanInput(fake.bridge, { type: "click", x: 10, y: 20 }),
+      dispatchHumanInput(fake.bridge, { type: "click", x: 300, y: 400 }),
+    ]);
+    expect(first).toEqual({ dispatched: true });
+    expect(second).toEqual({ dispatched: true });
+    expect(fake.calls.map((c) => [c.params?.type, c.params?.x, c.params?.y])).toEqual([
+      ["mouseMoved", 10, 20],
+      ["mousePressed", 10, 20],
+      ["mouseReleased", 10, 20],
+      ["mouseMoved", 300, 400],
+      ["mousePressed", 300, 400],
+      ["mouseReleased", 300, 400],
     ]);
   });
 });

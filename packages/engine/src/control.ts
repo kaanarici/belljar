@@ -396,6 +396,7 @@ export class QuietBrowserControl implements BrowserControl {
   private blockedNavRedirectReason?: string;
   private lastTerminalOutcome: TerminalOutcome = "ok";
   private closed = false;
+  private closing = false;
 
   private constructor(options: QuietBrowserControlOptions) {
     this.leaseId = options.leaseId;
@@ -1385,16 +1386,14 @@ export class QuietBrowserControl implements BrowserControl {
   }
 
   get isClosed(): boolean {
-    return this.closed;
+    return this.closed || this.closing;
   }
 
   onClose(listener: () => void): () => void {
     if (this.closed) {
       try {
         listener();
-      } catch {
-        // ignore listener cleanup errors
-      }
+      } catch {}
       return () => {};
     }
     this.closeListeners.add(listener);
@@ -1549,7 +1548,7 @@ export class QuietBrowserControl implements BrowserControl {
       browserVersion: this.readiness.engineVersion,
       userAgent: this.userAgent,
       get isClosed(): boolean {
-        return self.closed || self.#cdp.isClosed;
+        return self.isClosed || self.#cdp.isClosed;
       },
       assertControlActive: () => this.assertControlActive(),
       assertControlMutation: (verb: string) => this.assertControlMutation(verb),
@@ -2153,8 +2152,9 @@ export class QuietBrowserControl implements BrowserControl {
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
-    await this.#screencast?.close().catch(() => {});
+    if (this.closed || this.closing) return;
+    this.closing = true;
+    if (this.#screencast) await this.#screencast.close().catch(() => {});
     this.closed = true;
     this.requestHook = null;
     for (const off of this.unsubscribers) off();
@@ -2165,9 +2165,7 @@ export class QuietBrowserControl implements BrowserControl {
     for (const listener of listeners) {
       try {
         listener();
-      } catch {
-        // ignore listener cleanup errors
-      }
+      } catch {}
     }
   }
 }

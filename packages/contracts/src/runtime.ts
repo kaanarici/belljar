@@ -60,6 +60,8 @@ export interface SnapshotNodeQuery {
   role?: string;
   name?: string | RegExp;
   tag?: string;
+  exact?: boolean;
+  caseSensitive?: boolean;
 }
 
 export interface PageSnapshot {
@@ -748,44 +750,38 @@ export interface ScopedLiveViewToken {
   readonly expiresAtMs: number;
 }
 
-function matchesSnapshotNode(node: SnapshotNode, query: SnapshotNodeQuery): boolean {
-  if (query.role !== undefined && node.role.toLowerCase() !== query.role.toLowerCase()) {
-    return false;
-  }
-  if (query.tag !== undefined && node.tag.toLowerCase() !== query.tag.toLowerCase()) {
-    return false;
-  }
-  if (query.name !== undefined) {
-    const label = node.name ?? "";
-    if (query.name instanceof RegExp) {
-      if (!query.name.test(label)) return false;
-    } else if (!label.toLowerCase().includes(query.name.toLowerCase())) {
-      return false;
-    }
-  }
-  return true;
-}
-
 export function attachSnapshotHelpers<T extends Omit<PageSnapshot, "find" | "findAll">>(
   base: T,
 ): T & Pick<PageSnapshot, "find" | "findAll"> {
-  const findAll = (query: SnapshotNodeQuery): SnapshotNode[] => {
-    const out: SnapshotNode[] = [];
-    for (const node of Object.values(base.nodes)) {
-      if (matchesSnapshotNode(node, query)) {
-        out.push(node);
-      }
-    }
-    return out;
+  if (!base || typeof base !== "object" || !base.nodes || typeof base.nodes !== "object")
+    return base as T & Pick<PageSnapshot, "find" | "findAll">;
+  const norm = (v: unknown, ci = true): string => {
+    const s = String(v ?? "")
+      .trim()
+      .replace(/\s+/g, " ");
+    return ci ? s.toLowerCase() : s;
   };
-  const find = (query: SnapshotNodeQuery): SnapshotNode | undefined => {
-    const matches = findAll(query);
-    if (matches.length <= 1 || typeof query.name !== "string") {
-      return matches[0];
-    }
-    const targetName = query.name.trim().toLowerCase();
-    const exact = matches.find((n) => (n.name ?? "").trim().toLowerCase() === targetName);
-    return exact ?? matches[0];
+  const findAll = (q: SnapshotNodeQuery): SnapshotNode[] => {
+    const ci = !q?.caseSensitive;
+    const role = q?.role !== undefined ? norm(q.role) : undefined;
+    const tag = q?.tag !== undefined ? norm(q.tag) : undefined;
+    const re =
+      q?.name instanceof RegExp ? new RegExp(q.name.source, q.name.flags.replace(/[gy]/g, "")) : null;
+    const needle = q?.name !== undefined && !re ? norm(q.name, ci) : undefined;
+    return Object.values(base.nodes).filter((node) => {
+      if (!node || typeof node !== "object") return false;
+      if (role !== undefined && norm(node.role) !== role) return false;
+      if (tag !== undefined && norm(node.tag) !== tag) return false;
+      if (re) return re.test(norm(node.name, false));
+      if (needle === undefined) return true;
+      const label = norm(node.name, ci);
+      return q.exact ? label === needle : label.includes(needle);
+    });
+  };
+  const find = (q: SnapshotNodeQuery): SnapshotNode | undefined => {
+    const matches = findAll(q);
+    if (matches.length <= 1 || !q || typeof q.name !== "string" || q.exact) return matches[0];
+    return findAll({ ...q, exact: true })[0] ?? matches[0];
   };
   Object.defineProperties(base, {
     find: { value: find, enumerable: false, configurable: true, writable: false },

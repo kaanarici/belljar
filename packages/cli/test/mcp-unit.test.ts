@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import http from "node:http";
@@ -29,32 +29,46 @@ interface FakeLog {
   liveViewClosures: number;
 }
 
+/** Mutable knobs read at call time, so a test can change page state between calls. */
+interface FakeControl {
+  /** Declarative form names the page currently exposes (overrides `forms`). */
+  formNames?: string[];
+  gotoGate?: Promise<void>;
+  failOpen?: boolean;
+  liveViewGate?: Promise<void>;
+  liveViewCloseFails?: boolean;
+}
+type FakeOptions = {
+  forms?: boolean;
+  api?: boolean;
+  apiOrigin?: string;
+  remote?: boolean;
+  ctl?: FakeControl;
+};
+
+const formTool = (name: string) => ({
+  name,
+  source: "declarative_form",
+  description: name === "add_item" ? "Add" : `Form ${name}`,
+  inputSchema: { type: "object", properties: { title: { type: "string" } } },
+});
+
 /** Deterministic stand-in for the SDK browser: no Chrome, no network. */
-function fakeBrowser(
-  log: FakeLog,
-  opts: { forms?: boolean; api?: boolean; apiOrigin?: string; remote?: boolean } = {},
-): () => BelljarBrowser {
+function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser {
+  const ctl = opts.ctl ?? {};
   let opened = 0;
   return () =>
     ({
       async open(o: Record<string, unknown>) {
         log.opens.push(o);
+        if (ctl.failOpen) throw new Error("open failed");
         const index = ++opened;
         const ttlMs = typeof o.ttlMs === "number" ? o.ttlMs : 0;
         const deadlineMs = Date.now() + ttlMs;
         const tabs = [{ targetId: "t1", url: "https://a.test/", title: "Fake", active: true }];
         let handoffState: "active" | "paused_for_human" = "active";
         const apiOrigin = opts.apiOrigin ?? "https://a.test";
-        const webMcpTools = opts.forms
-          ? [
-              {
-                name: "add_item",
-                source: "declarative_form",
-                description: "Add",
-                inputSchema: { type: "object", properties: { title: { type: "string" } } },
-              },
-            ]
-          : [];
+        const webMcpTools = () => (ctl.formNames ?? (opts.forms ? ["add_item"] : [])).map(formTool);
         const personaSummary =
           o.persona !== undefined || o.stealth
             ? { id: "fake-desktop:de", preset: "desktop", geo: "DE" }
@@ -62,7 +76,10 @@ function fakeBrowser(
         return {
           lease: { deadlineMs },
           ...(personaSummary ? { persona: personaSummary } : {}),
-          goto: async (url: string) => ({ url, status: 200, receipt: { outcome: "ok" } }),
+          goto: async (url: string) => {
+            await ctl.gotoGate;
+            return { url, status: 200, receipt: { outcome: "ok" } };
+          },
           snapshot: async () => ({
             snapshotId: 1,
             url: "https://a.test/",
@@ -70,7 +87,7 @@ function fakeBrowser(
             diffMode: "full",
             nodes: { "@e1": {}, "@e2": {} },
             tree: TREE,
-            webMcpTools,
+            webMcpTools: webMcpTools(),
           }),
           searchSnapshot: async () => ({
             matchText: 'button @e1 "Say \\"hi\\""',
@@ -85,7 +102,7 @@ function fakeBrowser(
               url: "https://a.test/",
               title: "Fake",
               steps: steps.map((s, i) => ({ index: i, op: s.op, ok: true })),
-              snapshot: { snapshotId: 2, diffMode: "diff", tree: DIFF_TREE, webMcpTools },
+              snapshot: { snapshotId: 2, diffMode: "diff", tree: DIFF_TREE, webMcpTools: webMcpTools() },
             };
           },
           apiExchanges: () => (opts.api ? [{}] : []),
@@ -157,6 +174,7 @@ function fakeBrowser(
           },
           openLiveView: async (lv: { mode?: string; ttlMs?: number } = {}) => {
             log.handoffCalls.push(`live_view:${lv.mode ?? "watch"}`);
+            await ctl.liveViewGate;
             let closed = false;
             return {
               url: `https://remote.test/live/${index}#token=lv_${index}`,
@@ -166,6 +184,7 @@ function fakeBrowser(
               },
               close: async () => {
                 if (closed) return;
+                if (ctl.liveViewCloseFails) throw new Error("revoke failed");
                 closed = true;
                 log.liveViewClosures += 1;
               },
@@ -200,10 +219,7 @@ function fakeBrowser(
     }) as unknown as BelljarBrowser;
 }
 
-function harness(
-  options: Parameters<typeof createMcpHandler>[0] = {},
-  fake: { forms?: boolean; api?: boolean; apiOrigin?: string; remote?: boolean } = {},
-) {
+function harness(options: Parameters<typeof createMcpHandler>[0] = {}, fake: FakeOptions = {}) {
   const log: FakeLog = {
     opens: [],
     runs: [],
@@ -733,6 +749,156 @@ describe("MCP browser_yield and static browser_call (fake browser)", () => {
       await h.handler.close();
       await readOnlyH.handler.close();
       await new Promise<void>((done) => fixture.close(() => done()));
+    }
+  });
+});
+
+describe("MCP lifecycle races and stable tool identity (fake browser)", () => {
+  const formOf = (h: ReturnType<typeof harness>): string | undefined =>
+    String((h.log.runs.at(-1)?.steps.at(-1) as { target?: string } | undefined)?.target ?? "").match(
+      /toolname="([^"]+)"/,
+    )?.[1];
+
+  test("colliding form slugs keep their tool names when the page reorders, drops, or adds forms", async () => {
+    const ctl: FakeControl = { formNames: ["save-item", "save_item"] };
+    const h = harness({ allowDynamicMutations: true }, { ctl });
+    try {
+      const s = String(
+        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
+      );
+      const bound = async (name: string): Promise<string | undefined> => {
+        h.meta(await h.call(name, { title: "x" }));
+        const direct = formOf(h);
+        h.meta(await h.call("browser_call", { sessionId: s, tool: name, args: { title: "x" } }));
+        expect(formOf(h)).toBe(direct);
+        return direct;
+      };
+      expect(await bound(`${s}__save_item`)).toBe("save-item");
+      expect(await bound(`${s}__save_item_2`)).toBe("save_item");
+
+      ctl.formNames = ["save_item", "save-item"];
+      h.meta(await h.call("browser_snapshot", { sessionId: s }));
+      expect((await h.tools()).map((t) => t.name).filter((n) => n.startsWith(s))).toEqual([
+        `${s}__save_item_2`,
+        `${s}__save_item`,
+      ]);
+      expect(await bound(`${s}__save_item`)).toBe("save-item");
+      expect(await bound(`${s}__save_item_2`)).toBe("save_item");
+
+      // A vanished form's name is never handed to a different form, and comes back with its form.
+      ctl.formNames = ["save_item", "save.item"];
+      h.meta(await h.call("browser_snapshot", { sessionId: s }));
+      const names = (await h.tools()).map((t) => t.name).filter((n) => n.startsWith(s));
+      expect(names).toEqual([`${s}__save_item_2`, `${s}__save_item_3`]);
+      expect((await h.call(`${s}__save_item`, { title: "x" })).error?.code).toBe(-32602);
+      expect(await bound(`${s}__save_item_3`)).toBe("save.item");
+      ctl.formNames = ["save-item", "save.item", "save_item"];
+      h.meta(await h.call("browser_snapshot", { sessionId: s }));
+      expect(await bound(`${s}__save_item`)).toBe("save-item");
+      expect(await bound(`${s}__save_item_2`)).toBe("save_item");
+    } finally {
+      await h.handler.close();
+    }
+  });
+
+  test("concurrent browser_yield starts share one viewer (local endpoint and remote live view)", async () => {
+    for (const remote of [false, true]) {
+      const ctl: FakeControl = {};
+      const h = harness({}, { remote, ctl });
+      try {
+        const sessionId = String(
+          h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
+        );
+        const gate = Promise.withResolvers<void>();
+        ctl.liveViewGate = gate.promise;
+        const both = Promise.all([
+          h.call("browser_yield", { sessionId, action: "start" }),
+          h.call("browser_yield", { sessionId, action: "start" }),
+        ]);
+        gate.resolve();
+        const [a, b] = (await both).map((r) => h.meta(r));
+        expect(a?.url).toBe(b?.url);
+        expect(a?.status).toBe("paused");
+        const opened = h.log.handoffCalls.filter((c) => c.startsWith(remote ? "live_view" : "endpoint"));
+        expect(opened).toHaveLength(1);
+        h.meta(await h.call("browser_yield", { sessionId, action: "cancel" }));
+        expect(remote ? h.log.liveViewClosures : h.log.endpointClosures).toBe(1);
+      } finally {
+        await h.handler.close();
+      }
+    }
+  });
+
+  test("an expired remote viewer cancels the handoff out of paused_for_human (status check and timer)", async () => {
+    const ctl: FakeControl = {};
+    const h = harness({}, { remote: true, ctl });
+    try {
+      const sessionId = String(
+        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
+      );
+      // Status path: the clock passes expiry before the timer fires.
+      h.meta(await h.call("browser_yield", { sessionId, ttlMs: 60_000 }));
+      try {
+        setSystemTime(new Date(Date.now() + 61_000));
+        // A failed revocation keeps the session paused and the viewer tracked.
+        ctl.liveViewCloseFails = true;
+        expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
+          state: "paused_for_human",
+          active: false,
+          endpointStatus: "expired",
+        });
+        expect(h.log.handoffCalls).not.toContain("cancel");
+        ctl.liveViewCloseFails = false;
+        expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
+          state: "active",
+          active: false,
+        });
+      } finally {
+        setSystemTime();
+      }
+      expect(h.log.liveViewClosures).toBe(1);
+      expect(h.log.handoffCalls.filter((c) => c === "cancel")).toHaveLength(1);
+
+      // Timer path: nobody polls; the expiry timer revokes and cancels on its own.
+      h.meta(await h.call("browser_yield", { sessionId, ttlMs: 1_000 }));
+      await Bun.sleep(1_150);
+      expect(h.log.liveViewClosures).toBe(2);
+      expect(h.log.handoffCalls.filter((c) => c === "cancel")).toHaveLength(2);
+      expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
+        state: "active",
+        active: false,
+      });
+    } finally {
+      await h.handler.close();
+    }
+  });
+
+  test("maxSessions holds a slot for in-flight opens and releases it when an open fails", async () => {
+    const ctl: FakeControl = {};
+    const h = harness({ maxSessions: 1 }, { ctl });
+    try {
+      const gate = Promise.withResolvers<void>();
+      ctl.gotoGate = gate.promise;
+      const first = h.call("browser_open", { url: "https://a.test/", allow: ["*"] });
+      const second = await h.call("browser_open", { url: "https://a.test/", allow: ["*"] });
+      expect(h.err(second).code).toBe("session_cap_reached");
+      gate.resolve();
+      const sessionId = String(h.meta(await first).sessionId);
+      expect(h.handler.activeSessionCount).toBe(1);
+      expect(h.err(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).code).toBe(
+        "session_cap_reached",
+      );
+      h.meta(await h.call("browser_close", { sessionId }));
+
+      ctl.failOpen = true;
+      expect(h.err(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).message).toContain(
+        "open failed",
+      );
+      ctl.failOpen = false;
+      h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] }));
+      expect(h.handler.activeSessionCount).toBe(1);
+    } finally {
+      await h.handler.close();
     }
   });
 });

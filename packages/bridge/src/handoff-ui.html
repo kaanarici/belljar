@@ -259,12 +259,26 @@
       let profileSaveAvailable = false;
       let active = true;
       let streamAbort = null;
+      let reconnectTimer = null;
       let lastWheelMs = 0;
 
       function authHeaders(extra) {
         const headers = Object.assign({}, extra || {});
         if (token) headers.Authorization = `Bearer ${token}`;
         return headers;
+      }
+
+      function showBanner(message, isError) {
+        banner.style.display = "block";
+        banner.className = isError ? "error" : "";
+        banner.textContent = message;
+      }
+
+      function clearBanner() {
+        if (!active) return;
+        banner.style.display = "none";
+        banner.className = "";
+        banner.textContent = "";
       }
 
       function setEnded(status, message, isError) {
@@ -277,9 +291,11 @@
         sendEnterBtn.disabled = true;
         sendTabBtn.disabled = true;
         quickText.disabled = true;
-        banner.style.display = "block";
-        banner.className = isError ? "error" : "";
-        banner.textContent = message;
+        showBanner(message, isError);
+        if (reconnectTimer !== null) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
         if (streamAbort) {
           streamAbort.abort();
           streamAbort = null;
@@ -307,8 +323,22 @@
           });
           if (res.status === 401) {
             setEnded("expired", "Handoff token expired or revoked.", true);
+            return;
           }
-        } catch {}
+          if (!res.ok) {
+            let detail = "";
+            try {
+              const body = await res.json();
+              detail = body.reason || body.error || "";
+            } catch {}
+            showBanner(
+              detail ? `Input rejected (${res.status}: ${detail}).` : `Input failed (status ${res.status}).`,
+              true,
+            );
+          }
+        } catch {
+          if (active) showBanner("Connection error while sending input.", true);
+        }
       }
 
       img.addEventListener("click", (ev) => {
@@ -459,20 +489,44 @@
         } catch {}
       }
 
-      async function connectStream() {
+      const RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000];
+
+      function scheduleReconnect(attempt) {
+        if (!active) return;
+        if (attempt >= RECONNECT_DELAYS_MS.length) {
+          streamMeta.textContent = "Stream disconnected";
+          showBanner("Live stream disconnected. Refresh the page to reconnect.", true);
+          return;
+        }
+        const delayMs = RECONNECT_DELAYS_MS[attempt];
+        streamMeta.textContent = `Stream disconnected; reconnecting (${attempt + 1}/${RECONNECT_DELAYS_MS.length})...`;
+        showBanner("Stream disconnected; reconnecting...", true);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          if (active) void connectStream(attempt + 1);
+        }, delayMs);
+      }
+
+      async function connectStream(attempt = 0) {
         if (!active) return;
         streamAbort = new AbortController();
+        let nextAttempt = attempt;
         try {
           const res = await fetch(`${BASE}/stream`, {
             headers: authHeaders({ Accept: "text/event-stream" }),
             signal: streamAbort.signal,
           });
-          if (res.status === 401) {
+          if (res.status === 401 || res.status === 403 || res.status === 410) {
             setEnded("expired", "Handoff token revoked or expired.", true);
             return;
           }
-          if (!res.ok || !res.body) return;
+          if (!res.ok || !res.body) {
+            scheduleReconnect(nextAttempt);
+            return;
+          }
+          nextAttempt = 0;
           streamMeta.textContent = "Live stream connected";
+          clearBanner();
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buf = "";
@@ -496,7 +550,10 @@
               } catch {}
             }
           }
-        } catch {}
+          if (active) scheduleReconnect(nextAttempt);
+        } catch {
+          if (active) scheduleReconnect(nextAttempt);
+        }
       }
 
       const timer = setInterval(() => {

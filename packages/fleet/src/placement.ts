@@ -7,6 +7,8 @@ export interface FleetNodeConfig {
   readonly capacityKey: string;
 }
 
+export const MAX_PENDING_EVENTS = 1_024;
+
 interface PendingCapacityEvent {
   readonly seq: number;
   readonly kind: "accept" | "end";
@@ -65,6 +67,62 @@ function shuffleInPlace<T>(arr: T[]): T[] {
   return arr;
 }
 
+function pushPendingEvent(node: TrackedNodeState, kind: "accept" | "end", warm: boolean): void {
+  node.seq += 1;
+  if (node.pendingEvents.length >= MAX_PENDING_EVENTS) {
+    node.pendingEvents.splice(0, node.pendingEvents.length - MAX_PENDING_EVENTS + 1);
+  }
+  node.pendingEvents.push({ seq: node.seq, kind, warm });
+}
+
+function reconcilePendingEvents(
+  pendingEvents: readonly PendingCapacityEvent[],
+  pollStartSeq: number,
+  prevCapacity: CapacityV1 | undefined,
+  nextCapacity: CapacityV1,
+): PendingCapacityEvent[] {
+  let prePollAccepts = 0;
+  let prePollEnds = 0;
+  const postPoll: PendingCapacityEvent[] = [];
+
+  for (const event of pendingEvents) {
+    if (event.seq <= pollStartSeq) {
+      if (event.kind === "accept") {
+        prePollAccepts += 1;
+      } else {
+        prePollEnds += 1;
+      }
+    } else {
+      postPoll.push(event);
+    }
+  }
+
+  if (postPoll.length === 0) {
+    return postPoll;
+  }
+
+  const rebooted = prevCapacity !== undefined && prevCapacity.bootId !== nextCapacity.bootId;
+  const prevActive = rebooted ? 0 : Math.max(0, prevCapacity?.activeSlots ?? 0);
+  const expectedBaseActive = rebooted ? 0 : Math.max(0, prevActive + prePollAccepts - prePollEnds);
+  const newActive = Math.max(0, nextCapacity.activeSlots);
+
+  if (newActive === expectedBaseActive) {
+    return postPoll;
+  }
+
+  const consumeKind: PendingCapacityEvent["kind"] = newActive > expectedBaseActive ? "accept" : "end";
+  let toConsume = Math.abs(newActive - expectedBaseActive);
+  const remaining: PendingCapacityEvent[] = [];
+  for (const event of postPoll) {
+    if (event.kind === consumeKind && toConsume > 0) {
+      toConsume -= 1;
+      continue;
+    }
+    remaining.push(event);
+  }
+  return remaining;
+}
+
 export class NodePlacementPool {
   private readonly nodes = new Map<string, TrackedNodeState>();
   private readonly pollIntervalMs: number;
@@ -114,6 +172,10 @@ export class NodePlacementPool {
 
   getNodeCapacity(nodeId: string): CapacityV1 | undefined {
     return this.nodes.get(nodeId)?.capacity;
+  }
+
+  getPendingEventCount(nodeId: string): number {
+    return this.nodes.get(nodeId)?.pendingEvents.length ?? 0;
   }
 
   hasAcceptingNode(nowMs = Date.now()): boolean {
@@ -175,10 +237,11 @@ export class NodePlacementPool {
       if (pollStartSeq <= node.lastAppliedPollSeq) {
         return null;
       }
+      const prevCapacity = node.capacity;
       node.lastAppliedPollSeq = pollStartSeq;
       node.capacity = cap;
       node.observedAtMs = Date.now();
-      node.pendingEvents = node.pendingEvents.filter((event) => event.seq > pollStartSeq);
+      node.pendingEvents = reconcilePendingEvents(node.pendingEvents, pollStartSeq, prevCapacity, cap);
       this.recordTransportSuccess(nodeId);
       return cap;
     } catch {
@@ -225,8 +288,7 @@ export class NodePlacementPool {
   recordAcceptedCreate(nodeId: string, warm = false): void {
     const node = this.nodes.get(nodeId);
     if (!node) return;
-    node.seq += 1;
-    node.pendingEvents.push({ seq: node.seq, kind: "accept", warm });
+    pushPendingEvent(node, "accept", warm);
   }
 
   /**
@@ -236,8 +298,7 @@ export class NodePlacementPool {
   recordEndedLease(nodeId: string): void {
     const node = this.nodes.get(nodeId);
     if (!node) return;
-    node.seq += 1;
-    node.pendingEvents.push({ seq: node.seq, kind: "end", warm: false });
+    pushPendingEvent(node, "end", false);
     node.recentCapacityRefusalUntilMs = 0;
     if (!this.stopped) {
       void this.pollNode(nodeId);
@@ -322,21 +383,24 @@ export class NodePlacementPool {
       const netAccepted = Math.max(0, acceptedSincePoll - endedSincePoll);
       const netEnded = Math.max(0, endedSincePoll - acceptedSincePoll);
       const pendingTotal = node.inFlightCreates + netAccepted;
-      const pendingWarm = Math.min(node.inFlightWarmCreates + acceptedWarmSincePoll, cap.warmSlots);
+      const clampedWarmSlots = Math.max(0, cap.warmSlots);
+      const pendingWarm = Math.min(node.inFlightWarmCreates + acceptedWarmSincePoll, clampedWarmSlots);
       const pendingCold = Math.max(0, pendingTotal - pendingWarm);
-      const effectiveActiveSlots = Math.max(0, cap.activeSlots - netEnded);
+      const baseActiveSlots = Math.max(0, cap.activeSlots);
+      const freedSlots = Math.min(baseActiveSlots, netEnded);
+      const effectiveActiveSlots = baseActiveSlots - freedSlots;
       const remainingSlots = cap.maxActiveSlots - effectiveActiveSlots - pendingTotal;
       if (remainingSlots < 1) continue;
 
-      const effectiveWarmSlots = Math.max(0, cap.warmSlots - pendingWarm);
+      const effectiveWarmSlots = Math.max(0, clampedWarmSlots - pendingWarm);
       const effectiveFreeMem =
         cap.freeMemoryMiB +
-        netEnded * cap.coldCost.memoryMiB -
+        freedSlots * cap.coldCost.memoryMiB -
         pendingWarm * cap.warmPromotionCost.memoryMiB -
         pendingCold * cap.coldCost.memoryMiB;
       const effectiveFreeCores =
         cap.freeCores +
-        netEnded * cap.coldCost.cores -
+        freedSlots * cap.coldCost.cores -
         pendingWarm * cap.warmPromotionCost.cores -
         pendingCold * cap.coldCost.cores;
       const refusalPenalty = nowMs < node.recentCapacityRefusalUntilMs ? 0.25 : 0;
@@ -350,10 +414,10 @@ export class NodePlacementPool {
         const resSlot = (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots);
         const resMem =
           (effectiveFreeMem - cap.warmPromotionCost.memoryMiB) /
-          Math.max(1, cap.freeMemoryMiB + cap.activeSlots * cap.coldCost.memoryMiB);
+          Math.max(1, cap.freeMemoryMiB + baseActiveSlots * cap.coldCost.memoryMiB);
         const resCpu =
           (effectiveFreeCores - cap.warmPromotionCost.cores) /
-          Math.max(0.1, cap.freeCores + cap.activeSlots * cap.coldCost.cores);
+          Math.max(0.1, cap.freeCores + baseActiveSlots * cap.coldCost.cores);
         warmCandidates.push({
           nodeId: node.nodeId,
           bootId: cap.bootId,
@@ -369,10 +433,10 @@ export class NodePlacementPool {
         const resSlot = (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots);
         const resMem =
           (effectiveFreeMem - cap.coldCost.memoryMiB) /
-          Math.max(1, cap.freeMemoryMiB + cap.activeSlots * cap.coldCost.memoryMiB);
+          Math.max(1, cap.freeMemoryMiB + baseActiveSlots * cap.coldCost.memoryMiB);
         const resCpu =
           (effectiveFreeCores - cap.coldCost.cores) /
-          Math.max(0.1, cap.freeCores + cap.activeSlots * cap.coldCost.cores);
+          Math.max(0.1, cap.freeCores + baseActiveSlots * cap.coldCost.cores);
         coldCandidates.push({
           nodeId: node.nodeId,
           bootId: cap.bootId,

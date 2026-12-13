@@ -25,7 +25,6 @@ export interface ScreencastFrame {
   data: string;
 }
 
-/** Raw frame consumer (e.g. a recorder) that skips SSE formatting. */
 export type ScreencastFrameListener = (frame: ScreencastFrame) => void;
 
 export interface ScreencastHubOptions {
@@ -48,14 +47,12 @@ export interface ScreencastViewerMeta {
   tokenHash?: string;
 }
 
-/** Transport-neutral SSE sink: `write` throws (or the sink reports closed) once the client is gone. */
 export interface ScreencastSink {
   write(chunk: string): void;
   end(): void;
 }
 
 export interface ScreencastSinkOptions extends ScreencastViewerMeta {
-  /** Per-viewer frame floor; frames arriving sooner are skipped for this viewer only. */
   minFrameIntervalMs?: number;
 }
 
@@ -72,15 +69,11 @@ interface ActiveViewer {
   lastFrameAtMs: number;
 }
 
-export function extractRequestToken(
-  req: http.IncomingMessage,
-  parsedUrl: URL,
-  allowQueryFallback: boolean,
-): string | undefined {
+export function extractRequestToken(req: http.IncomingMessage, parsedUrl: URL, allowQueryFallback: boolean) {
   const bearer = req.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
-  if (bearer) return bearer;
-  const queryToken = allowQueryFallback ? parsedUrl.searchParams.get("token")?.trim() : undefined;
-  return queryToken || undefined;
+  return (
+    bearer || (allowQueryFallback ? parsedUrl.searchParams.get("token")?.trim() : undefined) || undefined
+  );
 }
 
 const sseFrame = (frame: ScreencastFrame): string => `event: frame\ndata: ${JSON.stringify(frame)}\n\n`;
@@ -99,8 +92,9 @@ export class ScreencastHub {
   private frameIndex = 0;
   private viewportWidth: number;
   private viewportHeight: number;
-  private unsubscribeFrame: () => void = () => {};
-  private unsubscribeTabChange: () => void = () => {};
+  private readonly unsubscribers: Array<() => void> = [];
+  private streamingSessionId: string | null = null;
+  private syncPromise: Promise<void> | null = null;
   private settleTimer: ReturnType<typeof setTimeout> | undefined;
   private started = false;
   private stopped = false;
@@ -139,53 +133,84 @@ export class ScreencastHub {
     return this.handle.dispatchGuardedCdp<{ data?: string }>(method, params, { scope: "session", sessionId });
   }
 
-  private canBroadcast(): boolean {
-    return this.options.canBroadcast?.() ?? true;
+  private canBroadcast = (): boolean => this.options.canBroadcast?.() ?? true;
+
+  private clearSubs(): void {
+    for (const off of this.unsubscribers.splice(0)) off();
+  }
+
+  private stopSession(sessionId: string): Promise<unknown> {
+    if (this.streamingSessionId === sessionId) this.streamingSessionId = null;
+    return this.send("Page.stopScreencast", undefined, sessionId).catch(() => {});
   }
 
   async start(): Promise<void> {
     if (this.started || this.stopped) return;
     this.started = true;
     const { onInactive } = this.options;
-    this.unsubscribeFrame = this.handle.subscribeGuardedEvents(
-      (_method, params) => {
-        if (typeof params.sessionId === "number") {
-          void this.send("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
-        }
-        if (this.stopped || !this.canBroadcast()) return;
-        const data = typeof params.data === "string" ? params.data : "";
-        if (!data) return;
-        const meta = params.metadata as { deviceWidth?: number; deviceHeight?: number } | undefined;
-        this.setViewportSize(meta?.deviceWidth ?? 0, meta?.deviceHeight ?? 0);
-        this.options.onViewportResize?.(this.viewportWidth, this.viewportHeight);
-        this.broadcastFrame(this.nextFrame(data));
-        this.scheduleSettleCapture();
-      },
-      { method: "Page.screencastFrame", sessionOnly: true, ...(onInactive ? { onInactive } : {}) },
+    this.unsubscribers.push(
+      this.handle.subscribeGuardedEvents(
+        (_method, params) => {
+          if (typeof params.sessionId === "number") {
+            void this.send("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
+          }
+          if (this.stopped || !this.canBroadcast()) return;
+          const data = typeof params.data === "string" ? params.data : "";
+          if (!data) return;
+          const meta = params.metadata as { deviceWidth?: number; deviceHeight?: number } | undefined;
+          this.setViewportSize(meta?.deviceWidth ?? 0, meta?.deviceHeight ?? 0);
+          this.options.onViewportResize?.(this.viewportWidth, this.viewportHeight);
+          this.broadcastFrame(this.nextFrame(data));
+          this.scheduleSettleCapture();
+        },
+        { method: "Page.screencastFrame", sessionOnly: true, ...(onInactive ? { onInactive } : {}) },
+      ),
+      this.handle.onActiveTabChange(() => {
+        if (this.stopped || this.syncPromise) return;
+        void this.syncActiveTab()
+          .then(() => this.captureOnDemand())
+          .then((f) => f && this.broadcastFrame(f))
+          .catch(() => {});
+      }),
     );
     try {
-      await this.startScreencastOnActiveTab();
+      await this.syncActiveTab();
     } catch (error) {
-      this.unsubscribeFrame();
-      this.unsubscribeFrame = () => {};
+      this.clearSubs();
       this.started = false;
       throw error;
     }
-    this.unsubscribeTabChange = this.handle.onActiveTabChange((previousSessionId) => {
-      if (this.stopped) return;
-      void this.send("Page.stopScreencast", undefined, previousSessionId).catch(() => {});
-      void this.startScreencastOnActiveTab()
-        .then(() => this.captureOnDemand())
-        .then((frame) => {
-          if (frame) this.broadcastFrame(frame);
-        })
-        .catch(() => {});
-    });
   }
 
-  private async startScreencastOnActiveTab(): Promise<void> {
+  private syncActiveTab(): Promise<void> {
+    if (this.syncPromise) return this.syncPromise;
     const { quality, maxWidth, maxHeight, everyNthFrame } = this;
-    await this.send("Page.startScreencast", { format: "jpeg", quality, maxWidth, maxHeight, everyNthFrame });
+    const startParams = { format: "jpeg", quality, maxWidth, maxHeight, everyNthFrame };
+    let finished = false;
+    const run = (async () => {
+      try {
+        while (!this.stopped) {
+          if (this.streamingSessionId && this.streamingSessionId !== this.handle.sessionId) {
+            await this.stopSession(this.streamingSessionId);
+            continue;
+          }
+          const target = this.handle.sessionId;
+          if (this.streamingSessionId === target) return;
+          await this.send("Page.startScreencast", startParams, target);
+          if (this.stopped) {
+            await this.stopSession(target);
+            return;
+          }
+          this.streamingSessionId = target;
+          if (this.handle.sessionId === target) return;
+        }
+      } finally {
+        finished = true;
+        this.syncPromise = null;
+      }
+    })();
+    if (!finished) this.syncPromise = run;
+    return run;
   }
 
   private nextFrame(data: string): ScreencastFrame {
@@ -198,14 +223,12 @@ export class ScreencastHub {
     if (this.stopped) return null;
     try {
       const snap = await this.send("Page.captureScreenshot", { format: "jpeg", quality: this.quality });
-      if (snap.data) {
-        this.latest = this.nextFrame(snap.data);
-        return this.latest;
-      }
+      if (!snap.data) return null;
+      this.latest = this.nextFrame(snap.data);
+      return this.latest;
     } catch {
-      // ignore screenshot failure when lease is closing
+      return null;
     }
-    return null;
   }
 
   broadcastFrame(frame: ScreencastFrame, options: { force?: boolean } = {}): void {
@@ -218,9 +241,7 @@ export class ScreencastHub {
     for (const listener of [...this.frameListeners]) {
       try {
         listener(frame);
-      } catch {
-        // a failing listener must not starve the others
-      }
+      } catch {}
     }
     if (this.viewers.size === 0) return;
     const payload = sseFrame(frame);
@@ -240,8 +261,8 @@ export class ScreencastHub {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     ttlMs: number,
-    meta: ScreencastSinkOptions = {},
-  ): ScreencastSinkHandle {
+    meta?: ScreencastSinkOptions,
+  ) {
     const end = () => {
       if (!res.writableEnded) res.end();
       res.destroy();
@@ -281,15 +302,11 @@ export class ScreencastHub {
 
   addFrameListener(listener: ScreencastFrameListener): () => void {
     this.frameListeners.add(listener);
-    return () => {
-      this.frameListeners.delete(listener);
-    };
+    return () => void this.frameListeners.delete(listener);
   }
 
   removeViewersMatching(predicate: (meta: ScreencastViewerMeta) => boolean): void {
-    for (const viewer of [...this.viewers]) {
-      if (predicate({ ...viewer.meta })) this.removeViewer(viewer);
-    }
+    for (const viewer of [...this.viewers]) if (predicate({ ...viewer.meta })) this.removeViewer(viewer);
   }
 
   closeAllViewers(): void {
@@ -300,20 +317,16 @@ export class ScreencastHub {
     if (this.stopped) return;
     this.stopped = true;
     this.clearSettleTimer();
-    this.unsubscribeFrame();
-    this.unsubscribeFrame = () => {};
-    this.unsubscribeTabChange();
+    this.clearSubs();
     this.closeAllViewers();
     this.frameListeners.clear();
-    // ignore if control or CDP is already closed
-    if (this.started) await this.send("Page.stopScreencast").catch(() => {});
+    if (this.syncPromise) await this.syncPromise.catch(() => {});
+    if (this.streamingSessionId) await this.stopSession(this.streamingSessionId);
   }
 
   private clearSettleTimer(): void {
-    if (this.settleTimer !== undefined) {
-      clearTimeout(this.settleTimer);
-      this.settleTimer = undefined;
-    }
+    clearTimeout(this.settleTimer);
+    this.settleTimer = undefined;
   }
 
   private scheduleSettleCapture(): void {
@@ -323,9 +336,7 @@ export class ScreencastHub {
       this.settleTimer = undefined;
       if (this.stopped || this.viewers.size === 0 || !this.canBroadcast()) return;
       void this.captureOnDemand().then((frame) => {
-        if (frame && !this.stopped && this.viewers.size > 0) {
-          this.broadcastFrame(frame, { force: true });
-        }
+        if (frame && !this.stopped && this.viewers.size > 0) this.broadcastFrame(frame, { force: true });
       });
     }, this.settleDelayMs);
     this.settleTimer.unref?.();
@@ -337,9 +348,7 @@ export class ScreencastHub {
     if (this.viewers.size === 0) this.clearSettleTimer();
     try {
       viewer.sink.end();
-    } catch {
-      // ignore
-    }
+    } catch {}
   }
 }
 
@@ -359,10 +368,7 @@ export interface SharedScreencastOptions
   maxSubscribers?: number;
 }
 
-/**
- * The one CDP screencast for a control: the first subscriber (SSE sink or frame listener) starts
- * `Page.startScreencast`, only the last one leaving stops it, and a restart waits for that stop.
- */
+/** Single CDP screencast per control: starts on first subscriber, stops on last, restarts wait for stop. */
 export class SharedScreencast {
   readonly #handle: ScreencastBridge;
   readonly #options: SharedScreencastOptions;
@@ -384,7 +390,6 @@ export class SharedScreencast {
   get activeViewers(): number {
     return this.#sinks.size;
   }
-  /** SSE sinks plus frame listeners; the stream runs while this is above zero. */
   get activeSubscribers(): number {
     return this.#sinks.size + this.#listeners.size;
   }
@@ -398,26 +403,19 @@ export class SharedScreencast {
     return this.#last?.height ?? this.#options.initialHeight ?? this.#options.maxHeight ?? 720;
   }
 
-  async addSink(
-    sink: ScreencastSink,
-    ttlMs: number,
-    options: ScreencastSinkOptions = {},
-  ): Promise<ScreencastSinkHandle> {
+  async addSink(sink: ScreencastSink, ttlMs: number, opts?: ScreencastSinkOptions) {
     const { hub, release } = await this.#subscribe(this.#sinks);
     const end = () => {
       release();
       sink.end();
     };
-    const viewer = hub.addSink({ write: (chunk) => sink.write(chunk), end }, ttlMs, options);
+    const viewer = hub.addSink({ write: (chunk) => sink.write(chunk), end }, ttlMs, opts);
     if (!hub.latestFrame) {
-      void hub.captureOnDemand().then((frame) => {
-        if (frame && viewer.isActive()) hub.broadcastFrame(frame);
-      });
+      void hub.captureOnDemand().then((f) => f && viewer.isActive() && hub.broadcastFrame(f));
     }
     return viewer;
   }
 
-  /** Every frame, unformatted; counts as a subscriber until the returned (idempotent) detach runs. */
   async addFrameListener(listener: ScreencastFrameListener): Promise<() => void> {
     const { hub, release } = await this.#subscribe(this.#listeners);
     const off = hub.addFrameListener(listener);
@@ -427,7 +425,6 @@ export class SharedScreencast {
     };
   }
 
-  /** Latest streamed frame, or a one-off screenshot when nobody is watching. */
   async frame(): Promise<ScreencastFrame | null> {
     if (this.#closed) return null;
     const hub = await this.#hub?.catch(() => undefined);
@@ -478,18 +475,20 @@ export class SharedScreencast {
   }
 
   #ensureHub(): Promise<ScreencastHub> {
-    this.#hub ??= (async () => {
-      await this.#stopping;
-      const hub = this.#createHub();
-      this.#last = hub;
-      await hub.start();
-      return hub;
-    })();
-    const pending = this.#hub;
-    pending.catch(() => {
-      if (this.#hub === pending) this.#hub = undefined;
-    });
-    return pending;
+    if (!this.#hub) {
+      const pending = (async () => {
+        await this.#stopping;
+        const hub = this.#createHub();
+        this.#last = hub;
+        await hub.start();
+        return hub;
+      })();
+      pending.catch(() => {
+        if (this.#hub === pending) this.#hub = undefined;
+      });
+      this.#hub = pending;
+    }
+    return this.#hub;
   }
 
   #stopHub(): void {
