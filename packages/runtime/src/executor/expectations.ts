@@ -14,6 +14,9 @@ export interface ObservedRequest {
   status?: number;
 }
 
+/** A captured exchange, optionally tagged with the real resource type of its request. */
+export type ObservedExchange = Contracts.CapturedApiExchange & { resourceType?: string };
+
 export type ExpectationVerdict =
   | { kind: "matched"; requestMatched?: ObservedStatus }
   | { kind: "server_rejected"; serverRejected: ObservedStatus }
@@ -39,10 +42,13 @@ function toObservedStatus(r: ObservedRequest & { status: number }): ObservedStat
   return { method: r.method, url: r.url, status: r.status };
 }
 
-/** Merge CDP/broker receipts with captured API exchanges started after the action mark. */
+/**
+ * Merge CDP/broker receipts with captured API exchanges started after the action mark. An exchange's
+ * own `resourceType` wins over the legacy `"fetch"` default when no receipt covers it.
+ */
 export function collectObservedRequests(
   receipts: readonly Contracts.NetworkReceipt[],
-  exchanges: readonly Contracts.CapturedApiExchange[],
+  exchanges: readonly ObservedExchange[],
 ): ObservedRequest[] {
   const byId = new Map<string, ObservedRequest>();
   for (const r of receipts) {
@@ -61,7 +67,7 @@ export function collectObservedRequests(
       method: ex.method.toUpperCase(),
       url: ex.url,
       origin: ex.origin.toLowerCase(),
-      resourceType: known?.resourceType ?? "fetch",
+      resourceType: known?.resourceType ?? ex.resourceType ?? "fetch",
       ...(status !== undefined ? { status } : {}),
     });
   }
@@ -195,12 +201,30 @@ async function readExpectationPage(
     .catch(() => ({ url: "", hasText: false }));
 }
 
-/** Poll until the expectation is matched or rejected, or `deadlineMs` passes. */
+/** Sleep up to `maxMs`, waking early on the first `onUpdate` notification. */
+function nextWake(maxMs: number, onUpdate?: (listener: () => void) => () => void): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const wake = () => {
+      clearTimeout(timer);
+      off?.();
+      resolve();
+    };
+    const timer = setTimeout(wake, maxMs);
+    const off = onUpdate?.(wake);
+  });
+}
+
+/**
+ * Re-check until the expectation is matched or rejected, or `deadlineMs` passes. A network-only
+ * expectation wakes on each `onUpdate` event; the 25 ms timer stays as the page-read cadence and as
+ * a fallback for broker receipts that arrive without a capture event.
+ */
 export async function awaitExpectation(
   control: Contracts.BrowserControl,
   expect: Expectation,
   observe: () => ObservedRequest[],
   deadlineMs: number,
+  onUpdate?: (listener: () => void) => () => void,
 ): Promise<ExpectationVerdict> {
   const needsPage = expect.urlContains !== undefined || expect.textContains !== undefined;
   for (;;) {
@@ -209,6 +233,6 @@ export async function awaitExpectation(
       : { url: "", hasText: true };
     const verdict = evaluateExpectation(expect, observe(), page);
     if (verdict.kind !== "unmet" || Date.now() >= deadlineMs) return verdict;
-    await new Promise((r) => setTimeout(r, 25));
+    await nextWake(Math.max(0, Math.min(25, deadlineMs - Date.now())), needsPage ? undefined : onUpdate);
   }
 }

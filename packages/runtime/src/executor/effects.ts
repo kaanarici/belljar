@@ -17,6 +17,14 @@ export interface ActionWindow {
   navTracker: Settle.CrossDocNavTracker | null;
 }
 
+/** Exchanges whose request started after the action mark (not merely finished reading after it). */
+function stepExchanges(window: ActionWindow): Expectations.ObservedExchange[] {
+  const { capture, stepNetMark, stepApiStart } = window;
+  return typeof capture.getObservedExchangesSince === "function"
+    ? capture.getObservedExchangesSince(stepNetMark.seq)
+    : capture.getApiExchanges(stepApiStart);
+}
+
 export interface StepResult {
   value?: unknown;
   effect: Contracts.ActionEffect;
@@ -28,7 +36,7 @@ export interface StepResult {
 }
 
 export async function evaluateScript(fn: string, window: ActionWindow): Promise<StepResult> {
-  const { control, capture, stepNetMark, stepApiStart, stepDlStart, options } = window;
+  const { control, capture, stepNetMark, stepDlStart, options } = window;
   let pre: PreActionState;
   try {
     pre = await Settle.startGlobalPreObserver(control);
@@ -49,7 +57,7 @@ export async function evaluateScript(fn: string, window: ActionWindow): Promise<
         (r) =>
           r.startedAtMs >= stepNetMark.startedAtMs &&
           (r.resourceType === "document" || r.resourceType === "xhr" || r.resourceType === "fetch"),
-      ) || capture.getExchangeCount() > stepApiStart;
+      ) || stepExchanges(window).length > 0;
   return {
     value,
     ...buildEvidenceAndEffect({
@@ -70,7 +78,7 @@ export async function evaluateInput(
   window: ActionWindow,
   snapshot: FusedSnapshotSlot | undefined,
 ): Promise<StepResult> {
-  const { control, options, capture, stepApiStart, stepDlStart, stepNetMark, navTracker } = window;
+  const { control, options, capture, stepDlStart, stepNetMark, navTracker } = window;
   const { pre: preState, expectedValue, typedText, scrollChanged } = result;
   const { settle: settleEnabled = true, settleQuietMs = 50, settleMaxMs = 2000 } = options;
   let expectFailure: string | undefined;
@@ -102,7 +110,7 @@ export async function evaluateInput(
   const observeAll = () =>
     Expectations.collectObservedRequests(
       control.networkReceipts().filter((r) => r.startedAtMs >= stepNetMark.startedAtMs),
-      capture.getApiExchanges(stepApiStart),
+      stepExchanges(window),
     );
   const observed = observeAll().filter((r) => !Expectations.isTelemetryRequest(r, preOrigin));
   const networkActivity =
@@ -123,7 +131,9 @@ export async function evaluateInput(
   });
   let { effect, evidence } = evaluated;
   if (expectation) {
-    const verdict = await Expectations.awaitExpectation(ctl, expectation, observeAll, expectDeadline);
+    const verdict = await Expectations.awaitExpectation(ctl, expectation, observeAll, expectDeadline, (l) =>
+      capture.onNetworkUpdate(l),
+    );
     if (verdict.kind === "matched") {
       effect = "confirmed";
       evidence = {

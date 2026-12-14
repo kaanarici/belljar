@@ -7,6 +7,7 @@ import type { CapturedApiExchange, DownloadReceipt } from "@belljar/contracts";
 import {
   CapturedTraffic,
   STREAMING_CONTENT_TYPE_PATTERN,
+  shouldPromoteJsonResponse,
   type TrackedPendingRequest,
 } from "./captured-traffic.ts";
 import type { CdpSessionBridge } from "./cdp-bridge.ts";
@@ -19,6 +20,9 @@ export interface ActionNetworkMark {
   readonly startedAtMs: number;
   readonly origin?: string;
 }
+
+/** A captured exchange tagged with the CDP resource type of the request that produced it. */
+export type ObservedApiExchange = CapturedApiExchange & { resourceType: string };
 
 export interface NetworkIdleFilter {
   readonly sinceSeq?: number;
@@ -61,6 +65,7 @@ export class NetworkCapture {
   private downloadDir: string | null = null;
   private downloadsEnabled = false;
   private readonly recentCompletions: RecentRequestCompletion[] = [];
+  private readonly updateListeners = new Set<() => void>();
   private closed = false;
   private readonly canToggleNetwork: boolean;
   private networkDomainEnabled: boolean;
@@ -105,6 +110,36 @@ export class NetworkCapture {
     } catch {
       return false;
     }
+  }
+
+  /** Subscribe to every request start, response, finish, failure, captured body, and close. */
+  onNetworkUpdate(listener: () => void): () => void {
+    this.updateListeners.add(listener);
+    return () => this.updateListeners.delete(listener);
+  }
+
+  private notifyUpdate(): void {
+    for (const listener of [...this.updateListeners]) listener();
+  }
+
+  /** True once `remainingMs()` hits 0; false at `deadline` or close. Re-checks on events + one exact timer. */
+  private waitForCondition(deadline: number, remainingMs: () => number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const check = () => {
+        clearTimeout(timer);
+        const left = remainingMs();
+        const untilDeadline = deadline - Date.now();
+        if (left > 0 && untilDeadline > 0 && !this.closed) {
+          timer = setTimeout(check, Math.min(left, untilDeadline));
+          return;
+        }
+        off();
+        resolve(left <= 0);
+      };
+      const off = this.onNetworkUpdate(check);
+      check();
+    });
   }
 
   get inFlightCount(): number {
@@ -184,6 +219,16 @@ export class NetworkCapture {
 
   getApiExchanges(sinceIndex = 0): CapturedApiExchange[] {
     return this.traffic.exchanges.slice(sinceIndex);
+  }
+
+  /** Exchanges whose request started after `sinceSeq` (an action mark), with their real resource type. */
+  getObservedExchangesSince(sinceSeq: number): ObservedApiExchange[] {
+    const out: ObservedApiExchange[] = [];
+    for (const exchange of this.traffic.exchanges) {
+      const meta = this.traffic.exchangeMeta.get(exchange);
+      if (meta && meta.seq > sinceSeq) out.push({ ...exchange, resourceType: meta.resourceType });
+    }
+    return out;
   }
 
   getExchangeCount(): number {
@@ -270,22 +315,11 @@ export class NetworkCapture {
 
   async waitForInFlightApiRequests(timeoutMs = 2_000): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
-    while (Date.now() <= deadline) {
-      let hasInFlightApi = false;
-      for (const req of this.traffic.inFlight.values()) {
-        if (req.isApiCandidate) {
-          hasInFlightApi = true;
-          break;
-        }
-      }
-      if (!hasInFlightApi) {
-        await this.flushPendingBodies(Math.min(400, Math.max(50, deadline - Date.now())));
-        return true;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 15));
-    }
-    await this.flushPendingBodies(150);
-    return false;
+    const drained = await this.waitForCondition(deadline, () =>
+      [...this.traffic.inFlight.values()].some((req) => req.isApiCandidate) ? Number.POSITIVE_INFINITY : 0,
+    );
+    await this.flushPendingBodies(drained ? Math.min(400, Math.max(50, deadline - Date.now())) : 150);
+    return drained;
   }
 
   async flushPendingBodies(timeoutMs = 500): Promise<void> {
@@ -298,26 +332,17 @@ export class NetworkCapture {
 
   async waitForNetworkIdle(idleMs = 60, timeoutMs = 5_000, filter?: NetworkIdleFilter): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
-    while (Date.now() <= deadline) {
-      if (!filter) {
-        if (this.traffic.inFlight.size === 0 && Date.now() - this.traffic.lastActivityMs >= idleMs) {
-          await this.flushPendingBodies(Math.min(300, Math.max(50, deadline - Date.now())));
-          return true;
-        }
-      } else if (!this.hasPendingSettleRequests(filter)) {
-        const lastRelevantMs = this.getLastRelevantCompletionMs(filter);
-        if (lastRelevantMs === 0 || Date.now() - lastRelevantMs >= idleMs) {
-          await this.flushPendingBodies(Math.min(300, Math.max(50, deadline - Date.now())));
-          return true;
-        }
-      }
-      await new Promise((resolve) => setTimeout(resolve, 15));
-    }
-    return false;
+    const idle = await this.waitForCondition(deadline, () => {
+      if (this.hasPendingSettleRequests(filter)) return Number.POSITIVE_INFINITY;
+      const lastMs = filter ? this.getLastRelevantCompletionMs(filter) : this.traffic.lastActivityMs;
+      return lastMs === 0 ? 0 : idleMs - (Date.now() - lastMs);
+    });
+    if (idle) await this.flushPendingBodies(Math.min(300, Math.max(50, deadline - Date.now())));
+    return idle;
   }
 
   private attachListeners(bridge: CdpSessionBridge): void {
-    const offReq = this.traffic.observeRequests(bridge);
+    const offReq = this.traffic.observeRequests(bridge, () => this.notifyUpdate());
 
     const offRes = bridge.on("Network.responseReceived", (params) => {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
@@ -338,10 +363,11 @@ export class NetworkCapture {
         tracked.isStreaming = true;
         tracked.isSettleIgnored = true;
       }
-      if (contentType.toLowerCase().includes("json")) {
+      if (contentType.toLowerCase().includes("json") && shouldPromoteJsonResponse(tracked, res.status)) {
         tracked.isApiCandidate = true;
       }
       this.traffic.lastActivityMs = Date.now();
+      this.notifyUpdate();
     });
 
     const offDone = bridge.on("Network.loadingFinished", (params) => {
@@ -351,12 +377,16 @@ export class NetworkCapture {
       this.traffic.inFlight.delete(requestId);
       this.recordCompletion(tracked);
       this.traffic.lastActivityMs = Date.now();
+      this.notifyUpdate();
 
       if (!tracked.isApiCandidate || this.closed) return;
       const encodedLen = typeof params.encodedDataLength === "number" ? params.encodedDataLength : 0;
       const task = this.traffic.captureExchangeBodies(bridge, tracked, encodedLen).catch(() => {});
       this.pendingReads.add(task);
-      void task.finally(() => this.pendingReads.delete(task));
+      void task.finally(() => {
+        this.pendingReads.delete(task);
+        this.notifyUpdate();
+      });
     });
 
     const offFail = bridge.on("Network.loadingFailed", (params) => {
@@ -367,6 +397,7 @@ export class NetworkCapture {
         this.recordCompletion(tracked);
       }
       this.traffic.lastActivityMs = Date.now();
+      this.notifyUpdate();
     });
 
     const handleDownloadBegin = (params: Record<string, unknown>) => {
@@ -453,6 +484,7 @@ export class NetworkCapture {
       waiter.reject(new Error("NetworkCapture closed while waiting for download"));
     }
     this.downloadWaiters.length = 0;
+    this.notifyUpdate();
     if (this.downloadDir) {
       try {
         rmSync(this.downloadDir, { recursive: true, force: true });

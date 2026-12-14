@@ -8,6 +8,27 @@ export const STREAMING_CONTENT_TYPE_PATTERN =
   /text\/event-stream|application\/x-ndjson|multipart\/x-mixed-replace/i;
 const NON_SETTLE_URL_PATH_PATTERN =
   /(?:^|\/)(?:analytics|telemetry|beacon|collect|metrics|heartbeat|ping|sse|stream|events)(?:\/|$|\?)/i;
+/** Browser-initiated icon/manifest fetches are never caused by an action and never back an API. */
+const FAVICON_PATH_PATTERN = /(?:^|\/)(?:favicon\.ico|apple-touch-icon[^/]*|site\.webmanifest)$/i;
+/** Subresource types whose JSON content-type (often a JSON 404 body) never makes them an API call. */
+const PASSIVE_RESOURCE_TYPES = new Set([
+  "image",
+  "font",
+  "stylesheet",
+  "media",
+  "script",
+  "manifest",
+  "texttrack",
+  "cspviolationreport",
+  "preflight",
+]);
+
+/** Internal per-exchange metadata kept off the public `CapturedApiExchange` wire type. */
+export interface ExchangeMeta {
+  seq: number;
+  resourceType: string;
+  startedAtMs: number;
+}
 
 export interface TrackedPendingRequest {
   seq: number;
@@ -27,6 +48,13 @@ export interface TrackedPendingRequest {
   isApiCandidate: boolean;
   isStreaming: boolean;
   isSettleIgnored: boolean;
+  /** Passive asset or favicon: a JSON content-type never promotes it to an API candidate. */
+  isPassive: boolean;
+}
+
+/** xhr/fetch are always API candidates; other non-passive types only for a non-error JSON response. */
+export function shouldPromoteJsonResponse(req: TrackedPendingRequest, status?: number): boolean {
+  return !req.isPassive && (status ?? 0) < 400;
 }
 
 function tryParseJson(raw: string): { ok: true; value: unknown } | { ok: false } {
@@ -43,10 +71,11 @@ function tryParseJson(raw: string): { ok: true; value: unknown } | { ok: false }
 export class CapturedTraffic {
   lastActivityMs = Date.now();
   readonly exchanges: CapturedApiExchange[] = [];
+  readonly exchangeMeta = new WeakMap<CapturedApiExchange, ExchangeMeta>();
   readonly redactedFields = new Set<string>();
   readonly inFlight = new Map<string, TrackedPendingRequest>();
   reqSeq = 0;
-  observeRequests(bridge: CdpSessionBridge) {
+  observeRequests(bridge: CdpSessionBridge, onRequest: () => void) {
     return bridge.on("Network.requestWillBeSent", (params) => {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
       const req = params.request as
@@ -82,8 +111,10 @@ export class CapturedTraffic {
         resourceType === "eventsource" ||
         resourceType === "websocket" ||
         STREAMING_CONTENT_TYPE_PATTERN.test(acceptHeader);
+      const isFavicon = FAVICON_PATH_PATTERN.test(parsedPath);
       const isSettleIgnored =
         isStreaming ||
+        isFavicon ||
         NON_SETTLE_RESOURCE_TYPES.has(resourceType) ||
         NON_SETTLE_URL_PATH_PATTERN.test(parsedPath);
 
@@ -105,7 +136,9 @@ export class CapturedTraffic {
         isApiCandidate: resourceType === "xhr" || resourceType === "fetch",
         isStreaming,
         isSettleIgnored,
+        isPassive: isFavicon || PASSIVE_RESOURCE_TYPES.has(resourceType),
       });
+      onRequest();
     });
   }
 
@@ -168,7 +201,7 @@ export class CapturedTraffic {
     const { url, origin, pathname, queryParams } = sanitizeUrlAndQuery(tracked.rawUrl, this.redactedFields);
     const status = tracked.status ?? 0;
 
-    this.exchanges.push({
+    const exchange: CapturedApiExchange = {
       requestId: tracked.requestId,
       method: tracked.method,
       url,
@@ -185,6 +218,12 @@ export class CapturedTraffic {
       durationMs: Math.max(0, Date.now() - tracked.startedAtMs),
       authRequired: tracked.hasAuthHeader || status === 401 || status === 403,
       capturedAtMs: Date.now(),
+    };
+    this.exchanges.push(exchange);
+    this.exchangeMeta.set(exchange, {
+      seq: tracked.seq,
+      resourceType: tracked.resourceType,
+      startedAtMs: tracked.startedAtMs,
     });
   }
 }

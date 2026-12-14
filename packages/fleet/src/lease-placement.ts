@@ -283,9 +283,9 @@ export class LeasePlacement {
     });
   }
   private async sendPlacement(ctx: PlacementRequest, origin: URL, attempt: PlacementAttempt, warm: boolean) {
-    const release = this.pool.beginCreate(attempt.nodeId, warm);
+    const create = this.pool.beginCreate(attempt.nodeId, warm);
     try {
-      return await this.nodes.sendCreate({
+      const outcome = await this.nodes.sendCreate({
         origin,
         attempt,
         actor: ctx.actor,
@@ -293,8 +293,11 @@ export class LeasePlacement {
         spec: ctx.spec,
         waitMs: ctx.waitMs,
       });
+      // Accept before release so a create already counted by a `/capacity` poll is never double-counted.
+      if (outcome.kind === "accepted") create.accept();
+      return outcome;
     } finally {
-      release();
+      create();
     }
   }
   private async drivePlacement(record: CreateIntentRecord, ctx: PlacementRequest): Promise<PlaceResult> {
@@ -346,7 +349,6 @@ export class LeasePlacement {
       const attemptingWarm = Boolean(liveCap && liveCap.warmSlots > 0);
       const outcome = await this.sendPlacement(ctx, origin, activeAttempt, attemptingWarm);
       if (outcome.kind === "accepted") {
-        this.pool.recordAcceptedCreate(activeAttempt.nodeId, attemptingWarm);
         const servingBootId = outcome.reply.bootId ?? liveBootId;
         const servingAttempt = { ...activeAttempt, bootId: servingBootId };
         const createdLeaseId = outcome.reply.acquired.leaseId;

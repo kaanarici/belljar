@@ -15,6 +15,14 @@ interface PendingCapacityEvent {
   readonly warm: boolean;
 }
 
+interface InFlightCreate {
+  readonly seq: number;
+  readonly warm: boolean;
+  countedInPoll: boolean;
+}
+
+export type CreateHandle = (() => void) & { accept(): void };
+
 interface TrackedNodeState {
   readonly nodeId: string;
   readonly origin: URL;
@@ -25,8 +33,7 @@ interface TrackedNodeState {
   breakerOpenUntilMs: number;
   breakerBackoffMs: number;
   halfOpenProbeInFlight: boolean;
-  inFlightCreates: number;
-  inFlightWarmCreates: number;
+  inFlightCreates: InFlightCreate[];
   seq: number;
   lastAppliedPollSeq: number;
   pendingEvents: PendingCapacityEvent[];
@@ -75,8 +82,14 @@ function pushPendingEvent(node: TrackedNodeState, kind: "accept" | "end", warm: 
   node.pendingEvents.push({ seq: node.seq, kind, warm });
 }
 
+/**
+ * The daemon admits a create before spawning, so `/capacity` can already count creates still in flight
+ * here. Unexplained growth is attributed first to in-flight creates started before the poll (marking
+ * them `countedInPoll`), then to post-poll accept events.
+ */
 function reconcilePendingEvents(
   pendingEvents: readonly PendingCapacityEvent[],
+  inFlight: readonly InFlightCreate[],
   pollStartSeq: number,
   prevCapacity: CapacityV1 | undefined,
   nextCapacity: CapacityV1,
@@ -97,11 +110,10 @@ function reconcilePendingEvents(
     }
   }
 
-  if (postPoll.length === 0) {
-    return postPoll;
-  }
-
   const rebooted = prevCapacity !== undefined && prevCapacity.bootId !== nextCapacity.bootId;
+  if (rebooted) {
+    for (const entry of inFlight) entry.countedInPoll = false;
+  }
   const prevActive = rebooted ? 0 : Math.max(0, prevCapacity?.activeSlots ?? 0);
   const expectedBaseActive = rebooted ? 0 : Math.max(0, prevActive + prePollAccepts - prePollEnds);
   const newActive = Math.max(0, nextCapacity.activeSlots);
@@ -112,6 +124,15 @@ function reconcilePendingEvents(
 
   const consumeKind: PendingCapacityEvent["kind"] = newActive > expectedBaseActive ? "accept" : "end";
   let toConsume = Math.abs(newActive - expectedBaseActive);
+  if (consumeKind === "accept") {
+    for (const entry of inFlight) {
+      if (toConsume === 0) break;
+      if (entry.seq < pollStartSeq && !entry.countedInPoll) {
+        entry.countedInPoll = true;
+        toConsume -= 1;
+      }
+    }
+  }
   const remaining: PendingCapacityEvent[] = [];
   for (const event of postPoll) {
     if (event.kind === consumeKind && toConsume > 0) {
@@ -156,8 +177,7 @@ export class NodePlacementPool {
         breakerOpenUntilMs: 0,
         breakerBackoffMs: this.breakerInitialCooldownMs,
         halfOpenProbeInFlight: false,
-        inFlightCreates: 0,
-        inFlightWarmCreates: 0,
+        inFlightCreates: [],
         seq: 0,
         lastAppliedPollSeq: 0,
         pendingEvents: [],
@@ -241,7 +261,13 @@ export class NodePlacementPool {
       node.lastAppliedPollSeq = pollStartSeq;
       node.capacity = cap;
       node.observedAtMs = Date.now();
-      node.pendingEvents = reconcilePendingEvents(node.pendingEvents, pollStartSeq, prevCapacity, cap);
+      node.pendingEvents = reconcilePendingEvents(
+        node.pendingEvents,
+        node.inFlightCreates,
+        pollStartSeq,
+        prevCapacity,
+        cap,
+      );
       this.recordTransportSuccess(nodeId);
       return cap;
     } catch {
@@ -265,20 +291,30 @@ export class NodePlacementPool {
 
   /**
    * Tracks a locally in-flight create so concurrent bursts inside one poll interval do not stampede
-   * the same node. Returns an idempotent release function.
+   * the same node. Calling the handle releases it (idempotent); `accept()` records an accepted create
+   * unless a `/capacity` poll already counted it. Releasing a counted create that was not accepted
+   * refreshes `/capacity` so its freed slot shows up promptly.
    */
-  beginCreate(nodeId: string, warm = false): () => void {
+  beginCreate(nodeId: string, warm = false): CreateHandle {
     const node = this.nodes.get(nodeId);
-    if (!node) return () => {};
-    node.inFlightCreates += 1;
-    if (warm) node.inFlightWarmCreates += 1;
+    if (!node) return Object.assign(() => {}, { accept: () => {} });
+    node.seq += 1;
+    const entry: InFlightCreate = { seq: node.seq, warm, countedInPoll: false };
+    node.inFlightCreates.push(entry);
+    let accepted = false;
     let released = false;
-    return () => {
+    const release = () => {
       if (released) return;
       released = true;
-      node.inFlightCreates = Math.max(0, node.inFlightCreates - 1);
-      if (warm) node.inFlightWarmCreates = Math.max(0, node.inFlightWarmCreates - 1);
+      node.inFlightCreates = node.inFlightCreates.filter((e) => e !== entry);
+      if (!accepted && entry.countedInPoll && !this.stopped) void this.pollNode(nodeId);
     };
+    const accept = () => {
+      if (accepted) return;
+      accepted = true;
+      if (!entry.countedInPoll) pushPendingEvent(node, "accept", warm);
+    };
+    return Object.assign(release, { accept });
   }
 
   /**
@@ -382,9 +418,17 @@ export class NodePlacementPool {
       }
       const netAccepted = Math.max(0, acceptedSincePoll - endedSincePoll);
       const netEnded = Math.max(0, endedSincePoll - acceptedSincePoll);
-      const pendingTotal = node.inFlightCreates + netAccepted;
+      // In-flight creates already counted by a `/capacity` poll are inside cap.activeSlots and free resources.
+      let uncountedInFlight = 0;
+      let uncountedWarmInFlight = 0;
+      for (const entry of node.inFlightCreates) {
+        if (entry.countedInPoll) continue;
+        uncountedInFlight += 1;
+        if (entry.warm) uncountedWarmInFlight += 1;
+      }
+      const pendingTotal = uncountedInFlight + netAccepted;
       const clampedWarmSlots = Math.max(0, cap.warmSlots);
-      const pendingWarm = Math.min(node.inFlightWarmCreates + acceptedWarmSincePoll, clampedWarmSlots);
+      const pendingWarm = Math.min(uncountedWarmInFlight + acceptedWarmSincePoll, clampedWarmSlots);
       const pendingCold = Math.max(0, pendingTotal - pendingWarm);
       const baseActiveSlots = Math.max(0, cap.activeSlots);
       const freedSlots = Math.min(baseActiveSlots, netEnded);
@@ -405,45 +449,21 @@ export class NodePlacementPool {
         pendingCold * cap.coldCost.cores;
       const refusalPenalty = nowMs < node.recentCapacityRefusalUntilMs ? 0.25 : 0;
 
-      const warmFits =
-        effectiveWarmSlots > 0 &&
-        effectiveFreeMem >= cap.warmPromotionCost.memoryMiB &&
-        effectiveFreeCores >= cap.warmPromotionCost.cores;
-
-      if (warmFits) {
-        const resSlot = (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots);
-        const resMem =
-          (effectiveFreeMem - cap.warmPromotionCost.memoryMiB) /
-          Math.max(1, cap.freeMemoryMiB + baseActiveSlots * cap.coldCost.memoryMiB);
-        const resCpu =
-          (effectiveFreeCores - cap.warmPromotionCost.cores) /
-          Math.max(0.1, cap.freeCores + baseActiveSlots * cap.coldCost.cores);
-        warmCandidates.push({
-          nodeId: node.nodeId,
-          bootId: cap.bootId,
-          origin: node.origin,
-          warm: true,
-          score: Math.min(resSlot, resMem, resCpu) - refusalPenalty,
-        });
-        continue;
-      }
-
-      const coldFits = effectiveFreeMem >= cap.coldCost.memoryMiB && effectiveFreeCores >= cap.coldCost.cores;
-      if (coldFits) {
-        const resSlot = (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots);
-        const resMem =
-          (effectiveFreeMem - cap.coldCost.memoryMiB) /
-          Math.max(1, cap.freeMemoryMiB + baseActiveSlots * cap.coldCost.memoryMiB);
-        const resCpu =
-          (effectiveFreeCores - cap.coldCost.cores) /
-          Math.max(0.1, cap.freeCores + baseActiveSlots * cap.coldCost.cores);
-        coldCandidates.push({
-          nodeId: node.nodeId,
-          bootId: cap.bootId,
-          origin: node.origin,
-          warm: false,
-          score: Math.min(resSlot, resMem, resCpu) - refusalPenalty,
-        });
+      const score = (cost: CapacityV1["coldCost"]) =>
+        Math.min(
+          (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots),
+          (effectiveFreeMem - cost.memoryMiB) /
+            Math.max(1, cap.freeMemoryMiB + baseActiveSlots * cap.coldCost.memoryMiB),
+          (effectiveFreeCores - cost.cores) /
+            Math.max(0.1, cap.freeCores + baseActiveSlots * cap.coldCost.cores),
+        ) - refusalPenalty;
+      const fits = (cost: CapacityV1["coldCost"]) =>
+        effectiveFreeMem >= cost.memoryMiB && effectiveFreeCores >= cost.cores;
+      const base = { nodeId: node.nodeId, bootId: cap.bootId, origin: node.origin };
+      if (effectiveWarmSlots > 0 && fits(cap.warmPromotionCost)) {
+        warmCandidates.push({ ...base, warm: true, score: score(cap.warmPromotionCost) });
+      } else if (fits(cap.coldCost)) {
+        coldCandidates.push({ ...base, warm: false, score: score(cap.coldCost) });
       }
     }
 

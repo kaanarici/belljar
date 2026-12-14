@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { startDaemon } from "@belljar/daemon";
-import { inspectChromeBinary } from "@belljar/engine";
+import { inspectChromeBinary, QuietCdpClient } from "@belljar/engine";
 import * as R from "@belljar/evals/ruler";
 import { createFleetRouterServer } from "@belljar/fleet";
 import * as Sdk from "@belljar/sdk";
@@ -42,7 +42,7 @@ async function withS<T>(b: B, p: Set<number>, o: string, fn: (s: S) => Promise<T
   track(p, b.liveTrackedPids);
   return await fn(s);
 }
-async function seq<T>(xs: readonly number[], fn: (x: number) => Promise<T>): Promise<T[]> {
+async function seq<X, T>(xs: readonly X[], fn: (x: X) => Promise<T>): Promise<T[]> {
   const out: T[] = [];
   for (const x of xs) out.push(await fn(x));
   return out;
@@ -123,10 +123,23 @@ async function clickSeries(s: S, ctx: Ctx, sp: Spec, sid: string, n: number, tag
   }
   return samples;
 }
-function pack(xs: Sample[]) {
+function pack(xs: Sample[], wire: R.WireMeterMetrics) {
   const [outer, inner] = [sum(xs.map((x) => x.out)), sum(xs.map((x) => x.inn))];
   const [unattributed, unverified] = [sum(xs.map((x) => x.una)), xs.filter((x) => !x.ok).length];
-  return { outer, inner, unattributed, unverified };
+  return { outer, inner, unattributed, unverified, wire };
+}
+function withCdpMeter(meter: R.WireMeter) {
+  const orig = QuietCdpClient.prototype.send;
+  QuietCdpClient.prototype.send = function <T extends Record<string, unknown> = Record<string, unknown>>(
+    this: QuietCdpClient,
+    ...args: Parameters<typeof orig>
+  ): Promise<T> {
+    return orig.apply(this, args).then((res) => {
+      meter.recordCdp(args[0], args[1], res);
+      return res as T;
+    });
+  };
+  return defer(async () => Object.assign(QuietCdpClient.prototype, { send: orig }));
 }
 
 async function runCalibrate(runId: string, ndDir: string | undefined, d: string[]) {
@@ -161,18 +174,25 @@ async function runCalibrate(runId: string, ndDir: string | undefined, d: string[
       return r.outerMs;
     };
     await using _d = defer(async () => srv.setExtraServerDelayMs(0));
-    await one(0, -1);
+    await one(80, -1);
     for (let p = 0; p < 12; p++)
-      for (const ms of p % 2 === 0 ? [0, 20] : [20, 0]) (ms === 0 ? base : delayed).push(await one(ms, p));
+      for (const ms of p % 2 ? [100, 80] : [80, 100]) (ms === 80 ? base : delayed).push(await one(ms, p));
   });
   const alloc = await withS(br, ctx.pids, srv.origin, async (s) => {
-    const tabs: string[] = [];
-    await using _t = defer(() => Promise.all(tabs.map((id) => s.closeTab(id).catch(pushErr(d, "tab")))));
+    const initId = (await s.tabs()).find((t) => t.active)?.targetId;
+    if (!initId) throw new Error("Missing active tab for allocSentinel");
+    const tabIds = [initId];
+    await using _t = defer(() => seq(tabIds.slice(1), (id) => s.closeTab(id).catch(pushErr(d, "tab"))));
+    for (let t = 0; t < 3; t++) tabIds.push((await s.newTab()).targetId);
+    for (const id of tabIds) {
+      await s.switchTab(id);
+      await s.goto(`${srv.origin}/manifest`, { waitUntil: "load" });
+    }
     await Bun.sleep(150);
     const b = readMem(d);
     cgRows.push({ phase: "alloc_before", tsMs: Date.now(), ...b });
-    for (let t = 0; t < 4; t++) {
-      if (t > 0) tabs.push((await s.newTab()).targetId);
+    for (const id of tabIds) {
+      await s.switchTab(id);
       await s.goto(`${srv.origin}/f4-alloc?mb=256`, { waitUntil: "load" });
       await s.act({ op: "waitFor", text: "allocated:256MiB", timeoutMs: 15_000 });
     }
@@ -215,11 +235,8 @@ async function runCalibrate(runId: string, ndDir: string | undefined, d: string[
   const cgroupSamples = saveNdjson(ndDir, "calibrate-cgroup.ndjson", cgRows);
   const [dMs, aaPct] = [r2(delay.observedDeltaMs), r2(aa.ciHalfWidthPct)];
   const allocObs = alloc.cgroupDeltaMiB ?? alloc.memAvailableDropMiB;
-  const campaignChecks = {
-    generatorSaturated: false,
-    reaperClean: reaper.clean && oa.clean,
-    unverifiedSamples: unv,
-  };
+  const reaperClean = reaper.clean && oa.clean;
+  const campaignChecks = { generatorSaturated: false, reaperClean, unverifiedSamples: unv };
   const kpiSummary = { aaCiHalfWidthPct: aaPct, delayObservedMs: dMs, allocObservedMiB: allocObs };
   const meta = { runId, sutCommit: host.commitSha, chromeDigest: chrome.digest, cacheState: "warm" as const };
   const flds = { hostFingerprint: { ...host, cpuCount: host.cpuCores }, fixtureHashes: srv.fixtureHashes };
@@ -251,7 +268,8 @@ async function runOpenLoop(ctx: Ctx, br: B, ndDir: string | undefined) {
         const tA = performance.now();
         const rec = await click(wk.s, wk.lr);
         const actMs = performance.now() - tA;
-        const ok = rec.effect === "confirmed" && ctx.srv.ledger.verifySample(wk.sid, ++wk.w, F0.target).ok;
+        const w = ++wk.w;
+        const ok = rec.effect === "confirmed" && ctx.srv.ledger.verifySample(wk.sid, w, F0.target).ok;
         const unattrMs = Math.max(0, actMs - rec.durationMs);
         const metadata = { effect: rec.effect, innerMs: rec.durationMs, unattrMs };
         return { outcome: "ok", verified: ok, breakdown: { queueMs: tA - t0, actOuterMs: actMs }, metadata };
@@ -299,7 +317,8 @@ async function runKpi2And3(ctx: Ctx) {
     }
     for (const h of held) {
       const rec = await click(h.s, h.lr);
-      if (rec.effect !== "confirmed" || !ctx.srv.ledger.verifySample(h.sid, ++h.w, F1.target).ok)
+      const w = ++h.w;
+      if (rec.effect !== "confirmed" || !ctx.srv.ledger.verifySample(h.sid, w, F1.target).ok)
         ctx.d.push(`kpi3:${n}:${h.sid}`);
     }
     await Bun.sleep(200);
@@ -322,15 +341,17 @@ async function runBaseline(runId: string, ndDir: string | undefined, d: string[]
   const srv = await R.startRulerFixtureServer({ runId: `${runId}-base` });
   await using _srv = defer(() => srv.close());
   const ctx: Ctx = { srv, m: new R.WireMeter(), rows: [], d, pids: new Set() };
+  await using _cdp = withCdpMeter(ctx.m);
   await using b1 = Sdk.createBrowser({ warmPoolSize: 0, maxConcurrent: 6 });
   const runFix = (sp: Spec, pfx: string) =>
     withS(b1, ctx.pids, srv.origin, async (s) => {
       await clickSeries(s, ctx, sp, `${pfx}-w`, 1, "kpi1_warm");
-      return pack(await clickSeries(s, ctx, sp, pfx, 20, "kpi1"));
+      const w0 = ctx.m.snapshot();
+      return pack(await clickSeries(s, ctx, sp, pfx, 20, "kpi1"), ctx.m.diff(w0));
     });
   const [f0S, f1S] = [await runFix(F0, "kpi1-f0"), await runFix(F1, "kpi1-f1")];
   const f2S = await withS(b1, ctx.pids, srv.origin, async (s) => {
-    const samples: Sample[] = [];
+    const [samples, w0] = [[] as Sample[], ctx.m.snapshot()];
     for (let k = 1; k <= 10; k++) {
       const lr = await loadRef(s, `${srv.origin}/f2-mpa`, F2_Q, "f2-mpa");
       const prev = srv.getRequestCounts()["GET /f2-next"] ?? 0;
@@ -342,7 +363,7 @@ async function runBaseline(runId: string, ndDir: string | undefined, d: string[]
       samples.push({ out, inn, una, ok });
       ctx.rows.push({ tag: "kpi1:f2", k, outMs: r2(out), innMs: r2(inn), unattrMs: r2(una), ok });
     }
-    return pack(samples);
+    return pack(samples, ctx.m.diff(w0));
   });
   const openLoop = await runOpenLoop(ctx, b1, ndDir);
   await b1.close();
@@ -364,8 +385,7 @@ async function runFleetCell(br: B, path: string, sp: Spec, conc: number, env: Fl
   let next = 0;
   const runOne = async (i: number) => {
     const [sid, t0] = [`fd-${path}-${sp.id}-c${conc}-${i}`, performance.now()];
-    let s: S | null = null;
-    let bootMode: Sdk.BootMode | "error" = "error";
+    let [s, bootMode]: [S | null, Sdk.BootMode | "error"] = [null, "error"];
     const a = { createMs: 0, gotoMs: 0, snapshotMs: 0, actOuterMs: 0 };
     const b = { actInnerDurationMs: 0, actUnattributedMs: 0, deleteMs: 0, totalCycleMs: 0 };
     let [effect, reason, ledgerVerified, error] = ["error", "error", false, ""];
