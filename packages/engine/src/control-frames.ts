@@ -174,7 +174,7 @@ async function frameOwnerBoxes(
   return { border: quadRect(box.model?.border), content: quadRect(box.model?.content) };
 }
 
-/** The tab session a frame ultimately belongs to. */
+/** The tab session a frame ultimately belongs to. In-process frames name their own session as parent. */
 function frameTabSession(ctx: ChildState, frame: FrameRecord): string {
   let sid = frame.parentSessionId;
   for (let depth = 0; depth < 16; depth++) {
@@ -185,10 +185,70 @@ function frameTabSession(ctx: ChildState, frame: FrameRecord): string {
   return sid;
 }
 
-/** Cross-origin frames under the active tab. */
+interface FrameTreeNode {
+  frame: { id: string; url?: string; securityOrigin?: string };
+  childFrames?: FrameTreeNode[];
+}
+
+/** OOPIF records are keyed by their own session id; in-process frames by `sessionId::frameId`. */
+const isOopifEntry = ([key, frame]: [string, FrameRecord]) => key === frame.sessionId;
+
+/**
+ * Chrome keeps same-site cross-origin iframes (another port on the same host) in the parent's process, so no
+ * OOPIF target attaches for them. Registers every in-process child whose origin differs from its parent's,
+ * under the active tab and its OOPIFs, keeping known frames' indexes and pruning frames that are gone.
+ */
+async function syncInProcessFrames(ctx: ChildState): Promise<void> {
+  const oopifs = [...ctx.frames].filter(isOopifEntry);
+  const oopifFrameIds = new Set(oopifs.map(([, f]) => f.frameId));
+  const roots: Array<{ sid: string; owner?: string }> = [{ sid: ctx.sessionId }];
+  for (const [sid, f] of oopifs)
+    if (frameTabSession(ctx, f) === ctx.sessionId) roots.push({ sid, owner: f.frameId });
+  await Promise.all(
+    roots.map(async ({ sid, owner }) => {
+      const tree = await ctx.cdp
+        .send<{ frameTree?: FrameTreeNode }>("Page.getFrameTree", undefined, sid)
+        .catch(() => debuglog("belljar")("control-frames: Frame tree unavailable"));
+      if (!tree?.frameTree) return;
+      const seen = new Set<string>();
+      const visit = (node: FrameTreeNode, ownerFrameId: string | undefined) => {
+        for (const child of node.childFrames ?? []) {
+          const { id, url, securityOrigin } = child.frame;
+          const crossOrigin = Boolean(securityOrigin) && securityOrigin !== node.frame.securityOrigin;
+          if (!crossOrigin || oopifFrameIds.has(id)) {
+            visit(child, ownerFrameId);
+            continue;
+          }
+          const key = `${sid}::${id}`;
+          seen.add(key);
+          const frameIndex = ctx.frames.get(key)?.frameIndex ?? ctx.nextFrameIndex++;
+          const parent = ownerFrameId === undefined ? {} : { parentFrameId: ownerFrameId };
+          ctx.frames.set(key, {
+            frameIndex,
+            frameId: id,
+            sessionId: sid,
+            parentSessionId: sid,
+            ...parent,
+            url: url ?? "",
+          });
+          visit(child, id);
+        }
+      };
+      visit(tree.frameTree, owner);
+      for (const entry of ctx.frames) {
+        if (!isOopifEntry(entry) && entry[1].sessionId === sid && !seen.has(entry[0]))
+          ctx.frames.delete(entry[0]);
+      }
+    }),
+  );
+}
+
+/** Cross-origin frames under the active tab, out-of-process and same-site in-process alike. */
 export async function listFrameTargets(ctx: ChildState): Promise<Contracts.FrameTargetInfo[]> {
   ctx.ensureOpen();
-  const indexBySession = new Map([...ctx.frames.values()].map((f) => [f.sessionId, f.frameIndex]));
+  await syncInProcessFrames(ctx);
+  const indexBySession = new Map([...ctx.frames].filter(isOopifEntry).map(([sid, f]) => [sid, f.frameIndex]));
+  const indexByFrame = new Map([...ctx.frames.values()].map((f) => [f.frameId, f.frameIndex]));
   const active = [...ctx.frames.values()].filter((f) => frameTabSession(ctx, f) === ctx.sessionId);
   return Promise.all(
     active.map(async (frame) => {
@@ -196,7 +256,10 @@ export async function listFrameTargets(ctx: ChildState): Promise<Contracts.Frame
         debuglog("belljar")("control-frames: Frame bounds unavailable");
         return null;
       });
-      const parentFrameIndex = indexBySession.get(frame.parentSessionId);
+      const parentFrameIndex =
+        frame.parentFrameId === undefined
+          ? indexBySession.get(frame.parentSessionId)
+          : indexByFrame.get(frame.parentFrameId);
       return {
         frameIndex: frame.frameIndex,
         url: redactUrl(frame.url),

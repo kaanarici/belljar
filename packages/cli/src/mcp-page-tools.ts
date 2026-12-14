@@ -46,6 +46,7 @@ export function openTool(reg: McpRegistry.SessionRegistry): ToolDef {
           description: 'Allowed origins, or ["*"]',
         },
         stripResources: bool("Block images, media, and fonts"),
+        readOnly: bool("Read-only egress: only GET/HEAD/OPTIONS leave the browser; writes are refused"),
         maxBytes: integer(1, undefined, "Egress byte budget for the session"),
         ttlMs: integer(
           1_000,
@@ -211,7 +212,36 @@ export function pageTools(reg: McpRegistry.SessionRegistry, allowEval: boolean):
         return textResult({ action, tabs, expiresInMs: McpRegistry.expiresInMs(entry) });
       }),
     },
+    dialogTool(reg),
   ];
+}
+
+/** `browser_dialog`: sets how later JS dialogs are answered, or lists the ones answered so far. */
+function dialogTool(reg: McpRegistry.SessionRegistry): ToolDef {
+  return {
+    name: "browser_dialog",
+    description:
+      "Native alert/confirm/prompt dialogs never block: they are dismissed by default. accept or dismiss sets how later dialogs are answered (promptText fills a prompt on accept); list returns the dialogs answered so far. browser_act also reports dialogs its steps triggered.",
+    inputSchema: sessionSchema(
+      {
+        action: enumStr(["accept", "dismiss", "list"]),
+        promptText: str("For accept: text entered into prompt() dialogs"),
+      },
+      "action",
+    ),
+    annotations: { title: "Handle dialogs", destructiveHint: false, openWorldHint: false },
+    run: reg.withSession(async (session, args) => {
+      const action = args.need("action");
+      const promptText = args.str("promptText");
+      if (promptText !== undefined && action !== "accept")
+        throw new ToolError('promptText only applies to action "accept"');
+      if (action !== "list")
+        await session.setDialogPolicy(
+          promptText !== undefined ? { accept: true, promptText } : (action as "accept" | "dismiss"),
+        );
+      return textResult({ action, dialogs: await session.dialogs() });
+    }),
+  };
 }
 
 export function inspectAndHandoffTools(
@@ -336,7 +366,7 @@ export function sessionListTools(reg: McpRegistry.SessionRegistry): ToolDef[] {
             url: entry.url,
             createdAtMs: entry.createdAtMs,
             expiresInMs: McpRegistry.expiresInMs(entry),
-            capabilities: summarizeSessionCapabilities(entry.session.capabilities()),
+            capabilities: summarizeSessionCapabilities(McpRegistry.mcpCapabilities(entry.session)),
           })),
         ),
     },
@@ -346,7 +376,7 @@ export function sessionListTools(reg: McpRegistry.SessionRegistry): ToolDef[] {
         "Which session features work here (watch, downloads, raw CDP, handoff, ...) and why others do not.",
       inputSchema: sessionSchema(),
       annotations: readOnly("Session capabilities"),
-      run: reg.withSession(async (session) => textResult(session.capabilities())),
+      run: reg.withSession(async (session) => textResult(McpRegistry.mcpCapabilities(session))),
     },
     {
       name: "browser_close",

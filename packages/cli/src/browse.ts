@@ -18,6 +18,13 @@ import * as Browse from "./browse-state.ts";
 import { parseJson, requestOp, wireExit } from "./browse-wire.ts";
 import { parseHumanizeActionFlags } from "./stealth-flags.ts";
 
+/** One line per JS dialog an action answered, so none is ever swallowed silently. */
+function describeDialogs(dialogs: readonly Contracts.JavaScriptDialogEvent[] | undefined): string {
+  return (dialogs ?? [])
+    .map((d) => `\nDialog ${d.type} ${JSON.stringify(d.message)} ${d.handledAction}`)
+    .join("");
+}
+
 function readAllStdin(): string {
   return readFileSync(0, "utf8").replace(/\r?\n$/, "");
 }
@@ -100,13 +107,17 @@ async function useSession(command: BrowseRequest) {
     transport: "remote",
     role: "owner",
     capability: "full",
+    readOnly: cursor.readOnly === true,
   });
   if (sub === "capabilities") {
     const text = SESSION_FEATURES.map((f) => {
       const support = capabilities.features[f];
       return `${f.padEnd(20)}${support.supported ? "yes" : `no (${support.reason})`}`;
     });
-    return success({ capabilities }, text.join("\n"));
+    return success(
+      { capabilities },
+      [`${"readOnly".padEnd(20)}${capabilities.readOnly}`, ...text].join("\n"),
+    );
   }
   const runOp = createRunner(command, cursor, bearer, effectiveEndpoint);
   if (sub === "status") {
@@ -122,9 +133,10 @@ async function useSession(command: BrowseRequest) {
         expiresInMs,
         handoffState: meta.handoffState,
         tabs: tabs.length,
+        readOnly: capabilities.readOnly,
         capabilities: summarizeSessionCapabilities(capabilities),
       },
-      `Session "${sessionName}" lease=${cursor.leaseId} gen=${cursor.generation} expiresIn=${Math.round(expiresInMs / 1000)}s handoff=${meta.handoffState} tabs=${tabs.length}`,
+      `Session "${sessionName}" lease=${cursor.leaseId} gen=${cursor.generation} expiresIn=${Math.round(expiresInMs / 1000)}s handoff=${meta.handoffState} tabs=${tabs.length} readOnly=${capabilities.readOnly}`,
     );
   }
   if (sub === "snapshot") {
@@ -163,14 +175,14 @@ async function useSession(command: BrowseRequest) {
     if (!receipt.ok) {
       return fail(
         receipt.evidence.reason ?? "action_failed",
-        (!sensitive && receipt.error) || `${step.op} failed (${receipt.effect})`,
+        `${(!sensitive && receipt.error) || `${step.op} failed (${receipt.effect})`}${describeDialogs(receipt.dialogs)}`,
       );
     }
     const shown =
       sensitive && receipt.evidence.valueReadback !== undefined
         ? { ...receipt, evidence: { ...receipt.evidence, valueReadback: "[REDACTED]" } }
         : receipt;
-    return success({ receipt: shown }, describe(receipt));
+    return success({ receipt: shown }, `${describe(receipt)}${describeDialogs(receipt.dialogs)}`);
   };
   const usage = (line: string): number => badRequest(`Usage: belljar browse ${line}`);
   return runAction(command, runStep, usage, runOp);
@@ -298,6 +310,29 @@ async function runSessionCommand(
       { tabs },
       tabs.map((t) => `${t.active ? "*" : " "} ${t.targetId}  ${t.url}  ${t.title}`).join("\n"),
     );
+  }
+
+  if (sub === "dialog") {
+    const [action] = pos;
+    const text = getTrimmedString(values.text);
+    if ((action !== "accept" && action !== "dismiss") || pos.length > 1)
+      return usage("dialog accept|dismiss [--text <promptText>]");
+    if (text !== undefined && action !== "accept") return badRequest("--text only applies to dialog accept");
+    const policy: Contracts.JavaScriptDialogWirePolicy =
+      text !== undefined ? { accept: true, promptText: text } : action;
+    const res = await runOp("setDialogPolicy", { policy }, true);
+    if (!res.ok) return res.exitCode;
+    return success(
+      { policy },
+      `Later dialogs will be ${action === "accept" ? "accepted" : "dismissed"}${text !== undefined ? ` (prompt text ${JSON.stringify(text)})` : ""}`,
+    );
+  }
+
+  if (sub === "dialogs") {
+    const res = await runOp("dialogs", {}, false);
+    if (!res.ok) return res.exitCode;
+    const dialogs = res.reply.value;
+    return success({ dialogs }, dialogs.length > 0 ? describeDialogs(dialogs).slice(1) : "No dialogs");
   }
 
   if (sub === "resume") {

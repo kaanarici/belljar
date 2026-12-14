@@ -322,6 +322,11 @@ export class LeaseOpLane {
         await runtime.closeTab(request.args.targetId);
         return null;
       }
+      case "dialogs":
+        return runtime.dialogs();
+      case "setDialogPolicy":
+        runtime.setDialogPolicy(request.args.policy);
+        return null;
     }
   }
 

@@ -206,6 +206,7 @@ export const compactRun = (r: BatchActionReceipt): Record<string, unknown> => ({
   })),
   ...opt("extracted", r.extracted),
   ...(r.handoff?.needed ? { handoff: r.handoff } : {}),
+  ...opt("dialogs", r.dialogs),
 });
 
 /** Session state the dynamic tool registry reads and updates. */

@@ -217,7 +217,7 @@ The [self-check](#measured-numbers) covers default settings, not Playwright comp
 
 ### Dialogs, uploads, one-time codes
 
-Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging: they are dismissed by default, `session.setDialogPolicy("accept")` or a handler changes that, and `session.dialogs()` lists what happened. `browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
+Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire: they are dismissed by default, `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada" })`, a local handler, `belljar browse dialog`, or MCP `browser_dialog` changes that, and `await session.dialogs()` lists what happened. `browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
 
 ### MCP
 

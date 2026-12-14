@@ -28,6 +28,8 @@ export interface FrameRecord {
   readonly frameId: string;
   readonly sessionId: string;
   readonly parentSessionId: string;
+  /** In-process frames only: the nearest tracked cross-origin ancestor frame whose document holds this frame. */
+  readonly parentFrameId?: string;
   readonly url: string;
 }
 
@@ -125,7 +127,7 @@ export class ControlState {
   readonly onExfilAttempt?: (event: Contracts.ExfilAttemptEvent) => void;
   dialogPolicy: Contracts.JavaScriptDialogPolicy;
   readonly dialogEvents: Contracts.JavaScriptDialogEvent[] = [];
-  /** Cross-origin iframe sessions by CDP session id. */
+  /** Cross-origin frames: OOPIFs keyed by CDP session id, in-process frames by `sessionId::frameId`. */
   readonly frames = new Map<string, FrameRecord>();
   nextFrameIndex = 1;
   readonly startedAtMs = Date.now();
@@ -274,7 +276,8 @@ export class ControlState {
     for (const set of [this.ownedSessions, this.childSessions, this.workerSessions, this.networkEnabled]) {
       set.delete(sessionId);
     }
-    this.frames.delete(sessionId);
+    for (const [key, frame] of this.frames)
+      if (key === sessionId || frame.sessionId === sessionId) this.frames.delete(key);
     this.socketRules.delete(sessionId);
   }
 

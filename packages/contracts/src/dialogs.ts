@@ -28,6 +28,25 @@ export type JavaScriptDialogPolicy =
       dialog: JavaScriptDialogInfo,
     ) => JavaScriptDialogDecision | undefined | Promise<JavaScriptDialogDecision | undefined>);
 
+/**
+ * Serializable policy the daemon `/ops` wire, `belljar browse dialog` and MCP `browser_dialog` carry. A
+ * decision answers every later dialog; `{ accept: false }` behaves like `dismiss` (`beforeunload` still proceeds).
+ */
+export type JavaScriptDialogWirePolicy = "dismiss" | "accept" | JavaScriptDialogDecision;
+
+/** Bridges a wire policy (or any local policy) onto `BrowserControl.setDialogPolicy`. */
+export function toDialogPolicy(
+  policy: JavaScriptDialogPolicy | JavaScriptDialogDecision,
+): JavaScriptDialogPolicy {
+  if (typeof policy !== "object" || policy === null) return policy;
+  if (!policy.accept) return "dismiss";
+  const decision: JavaScriptDialogDecision = {
+    accept: true,
+    ...(policy.promptText !== undefined ? { promptText: policy.promptText } : {}),
+  };
+  return () => ({ ...decision });
+}
+
 export interface JavaScriptDialogEvent extends JavaScriptDialogInfo {
   handledAction: "accepted" | "dismissed";
   timestampMs: number;

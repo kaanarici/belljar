@@ -61,7 +61,7 @@ export async function openSession(command: BrowseRequest) {
 
     const createPayload: Contracts.CreateLease = {
       ttlMs,
-      egress: buildCliEgressPolicy(allowCheck.value),
+      egress: buildCliEgressPolicy(allowCheck.value, values["read-only"] === true ? { readOnly: true } : {}),
       ...stealthCheck.value,
     };
     const createPayloadHash = createHash("sha256").update(canonicalWireJson(createPayload)).digest("hex");
@@ -219,6 +219,7 @@ async function attachSession(
     deadlineMs: statusObj.deadlineMs,
     latestSnapshotId: gotoRes.data.meta.latestSnapshotId,
     humanInteractionSeq: gotoRes.data.meta.humanInteractionSeq,
+    ...(command.values["read-only"] === true ? { readOnly: true } : {}),
     updatedAtMs: Date.now(),
   };
   Browse.writeSessionCursor(runtimeDir, sessionName, cursor, sessionBearer);
@@ -230,6 +231,7 @@ async function attachSession(
       url: nav.finalUrl,
       status: nav.status,
       navMs: nav.navMs,
+      readOnly: cursor.readOnly === true,
       ...(statusObj.ready.persona ? { persona: statusObj.ready.persona } : {}),
       ...(statusObj.ready.humanize !== undefined ? { humanize: statusObj.ready.humanize } : {}),
     },

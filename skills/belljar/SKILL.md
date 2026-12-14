@@ -34,6 +34,7 @@ From the clone, use `bun run belljar` wherever this guide says `belljar`. `bun r
 
 ```bash
 belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
+belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com --read-only
 belljar browse snapshot                 # full tree with @eN refs
 belljar browse snapshot --interactive   # controls with context on long pages
 belljar browse click @e12               # prints the effect
@@ -42,9 +43,11 @@ belljar browse fill @e4 --stdin < value.txt   # value never echoed
 belljar browse hover @e9
 belljar browse back
 belljar browse scroll 600
+belljar browse dialog accept            # accept later confirm/prompt dialogs (--text sets prompt text)
+belljar browse dialogs                  # list auto-handled dialogs
 belljar browse act '{"op":"upload","target":"@e5","files":["/abs/path/report.pdf"]}'
-belljar browse status                   # lease, handoff state, tabs, unsupported features
-belljar browse capabilities             # each session feature: yes, or no with the reason
+belljar browse status                   # lease, readOnly, handoff state, tabs, unsupported features
+belljar browse capabilities             # transport, role, readOnly, and each session feature
 belljar browse close
 ```
 
@@ -97,7 +100,7 @@ The value is resolved only on its allowed origins, redacted from receipts, snaps
 
 ## Native dialogs, uploads, cookies
 
-- `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging. Default is dismiss (and accept `beforeunload`). Change it with `session.setDialogPolicy("accept")` or a handler `(d) => ({ accept: true, promptText: "Ada" })`; read what happened with `session.dialogs()`.
+- `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. Default is dismiss (and accept `beforeunload`). Change it with `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada" })`, or a local handler `(d) => ({ accept: true, promptText: "Ada" })`, `belljar browse dialog accept [--text "Ada"]`, or MCP `browser_dialog`; read what happened with `await session.dialogs()` or `belljar browse dialogs`.
 - Uploads read only from allowed roots: `browser.open({ allow, uploadRoots: ["/abs/dir"] })`. Paths outside them, or with `..`, are refused.
 - `session.cookieHeader(url)` returns the `Cookie` header the browser would send (for credentialed replay).
 
@@ -132,7 +135,7 @@ Replay matches by role and name and fails closed when the page drifts. Inspect a
 { "mcpServers": { "belljar": { "command": "bun", "args": ["/abs/path/to/belljar/packages/cli/src/cli.ts", "mcp"] } } }
 ```
 
-Tools: `browser_open` (pass `allow`), `browser_snapshot`, `browser_act`, `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_yield` (human review), `browser_call` (discovered tools), `browser_sessions`, `browser_capabilities`, `browser_close`.
+Tools: `browser_open` (pass `allow`, optional `readOnly`), `browser_snapshot`, `browser_act`, `browser_dialog` (set dialog policy or list handled dialogs), `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_yield` (human review), `browser_call` (discovered tools), `browser_sessions`, `browser_capabilities`, `browser_close`.
 
 ## Playwright escape hatch
 

@@ -53,7 +53,7 @@ function toolErrorText(reply: RpcReply | null): string {
 }
 
 describe("MCP handler protocol", () => {
-  test("initialize, ping, tools/list expose 12 annotated tools; notifications get no reply", async () => {
+  test("initialize, ping, tools/list expose 14 annotated tools; notifications get no reply", async () => {
     const handler = createMcpHandler();
     try {
       const init = (await handler.handle({
@@ -91,6 +91,7 @@ describe("MCP handler protocol", () => {
         "browser_act",
         "browser_screenshot",
         "browser_tabs",
+        "browser_dialog",
         "browser_network_requests",
         "browser_network_request",
         "browser_detect_handoff",
@@ -306,13 +307,13 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       }>;
       expect(sessionsList).toHaveLength(1);
       expect(sessionsList[0]?.sessionId).toBe(sessionId);
-      // Local MCP sessions run on the built-in provider: every feature is available, none listed unsupported.
+      // Local MCP sessions run on the built-in provider: every feature but secret registration is available.
       const localMode = {
         transport: "local",
         role: "owner",
         capability: "full",
         readOnly: false,
-        unsupported: {},
+        unsupported: { secrets: "secret_registration_unavailable" },
       };
       expect(opened.capabilities).toEqual(localMode);
       expect(sessionsList[0]).toMatchObject({ capabilities: localMode });
@@ -839,4 +840,87 @@ describe("MCP --http transport", () => {
     expect(badCap.code).toBe(1);
     expect(badCap.stderr).toContain("--max-sessions");
   }, 30_000);
+});
+
+describe("MCP dialogs and read-only egress (real Chrome)", () => {
+  test("browser_dialog answers confirm/prompt, act reports dialogs, readOnly blocks writes", async () => {
+    let posts = 0;
+    const fixture = http.createServer((req, res) => {
+      if (req.method === "POST") {
+        posts += 1;
+        res.end("ok");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(`<!doctype html><html><head><title>Dialogs</title></head><body>
+        <button id="c" type="button" onclick="out.textContent = confirm('Sure?') ? 'confirmed' : 'cancelled'">Confirm</button>
+        <button id="p" type="button" onclick="out.textContent = 'name:' + prompt('Name?', 'def')">Prompt</button>
+        <button id="w" type="button" onclick="fetch('/w', { method: 'POST' }).then((r) => { out.textContent = r.ok ? 'posted ' + r.status : 'blocked' }, () => { out.textContent = 'blocked' })">Write</button>
+        <div id="out">idle</div>
+      </body></html>`);
+    });
+    fixture.listen(0, "127.0.0.1");
+    await once(fixture, "listening");
+    const origin = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
+    const handler = createMcpHandler({ allowLoopbackEgress: true });
+    let id = 0;
+    const call = async (name: string, args: unknown) =>
+      (await handler.handle({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      })) as RpcReply;
+    const act = async (sessionId: unknown, target: string, text: string) =>
+      toolJson(
+        await call("browser_act", {
+          sessionId,
+          steps: [
+            { op: "click", target },
+            { op: "waitFor", text, timeoutMs: 5_000 },
+          ],
+        }),
+      );
+    const brief = (dialogs: unknown) =>
+      (dialogs as Array<{ type: string; message: string; handledAction: string }>).map(
+        (d) => `${d.type}:${d.message}:${d.handledAction}`,
+      );
+    try {
+      const { sessionId } = toolJson(await call("browser_open", { url: `${origin}/`, allow: [origin] }));
+      expect(brief((await act(sessionId, "#c", "cancelled")).dialogs)).toEqual(["confirm:Sure?:dismissed"]);
+
+      const set = toolJson(await call("browser_dialog", { sessionId, action: "accept", promptText: "Ada" }));
+      expect(set).toMatchObject({ action: "accept" });
+      expect(brief((await act(sessionId, "#p", "name:Ada")).dialogs)).toEqual(["prompt:Name?:accepted"]);
+      expect(brief(toolJson(await call("browser_dialog", { sessionId, action: "list" })).dialogs)).toEqual([
+        "confirm:Sure?:dismissed",
+        "prompt:Name?:accepted",
+      ]);
+      expect(
+        toolErrorText(await call("browser_dialog", { sessionId, action: "dismiss", promptText: "x" })),
+      ).toContain("promptText only applies");
+      const caps = toolJson(await call("browser_capabilities", { sessionId }));
+      expect(caps).toMatchObject({
+        readOnly: false,
+        features: {
+          dialogs: { supported: true },
+          secrets: { supported: false, reason: "secret_registration_unavailable" },
+        },
+      });
+      expect((await act(sessionId, "#w", "posted 200")).dialogs).toBeUndefined();
+      expect(posts).toBe(1);
+      await call("browser_close", { sessionId });
+
+      const ro = toolJson(await call("browser_open", { url: `${origin}/`, allow: [origin], readOnly: true }));
+      expect(ro.capabilities).toMatchObject({ readOnly: true });
+      expect(toolJson(await call("browser_capabilities", { sessionId: ro.sessionId }))).toMatchObject({
+        readOnly: true,
+      });
+      await act(ro.sessionId, "#w", "blocked");
+      expect(posts).toBe(1);
+    } finally {
+      await handler.close();
+      fixture.close();
+    }
+  }, 60_000);
 });

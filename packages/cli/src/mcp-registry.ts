@@ -6,8 +6,10 @@ import {
   decodePersonaInput,
   decodeStealthInput,
   normalizeSessionStealth,
+  type SessionCapabilities,
   type SessionStealthOptions,
   summarizeSessionCapabilities,
+  withoutSecretRegistration,
 } from "@belljar/contracts";
 import {
   type BelljarBrowser,
@@ -79,6 +81,10 @@ export function snapshotMeta(entry: SessionEntry, { url, title, snapshotId, node
     ...Tools.dynamicSummary(entry),
   };
 }
+
+/** MCP has no tool to register vault secrets, so it never advertises `secrets` as usable. */
+export const mcpCapabilities = (session: BrowserSession): SessionCapabilities =>
+  withoutSecretRegistration(session.capabilities());
 
 export const expiresInMs = (entry: SessionEntry): number =>
   Math.max(0, entry.session.lease.deadlineMs - Date.now());
@@ -167,6 +173,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
     const egressPolicy: EgressPolicy = {
       ...(args.bool("stripResources") ? { stripResourceTypes: ["image", "media", "font"] } : {}),
       ...(args.num("maxBytes") !== undefined ? { maxBytes: args.num("maxBytes") } : {}),
+      ...(args.bool("readOnly") ? { readOnly: true } : {}),
     };
     const stealth = args.decode("stealth", decodeStealthInput);
     const persona = args.decode("persona", decodePersonaInput);
@@ -213,7 +220,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
           ...snapshotMeta(entry, snap),
           ...Tools.opt("status", nav.status),
           ...(p ? { persona: { id: p.id, preset: p.preset, geo: p.geo } } : {}),
-          capabilities: summarizeSessionCapabilities(session.capabilities()),
+          capabilities: summarizeSessionCapabilities(mcpCapabilities(session)),
         },
         snap.tree,
       );

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { debuglog } from "node:util";
 import { HTTP_V1_ROUTES, type WireErrorBody, type WireErrorCode } from "@belljar/contracts";
 
 const NO_STORE_JSON = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -159,6 +160,23 @@ const FORWARDED_RESPONSE_HEADERS = [
 ];
 const CDP_DISCOVERY_PATHS = new Set(["/cdp/json/version", "/cdp/json/list", "/cdp/json"]);
 
+/**
+ * After an owner reboot (new bootId) its in-memory leases and grants are gone: a 404/410, or a 401
+ * `unknown_grant` for a grant bearer, means the lease died with the old boot. Other 401s (missing or
+ * malformed credentials, bad API keys) stay authentication failures.
+ */
+async function lostWithDeadBoot(req: Request, res: Response): Promise<boolean> {
+  if (res.status === 404 || res.status === 410) return true;
+  if (res.status !== 401 || !extractBearer(req)?.startsWith("belljar_g1_")) return false;
+  try {
+    const body = (await res.clone().json()) as Partial<WireErrorBody> | null;
+    return body?.error?.reason === "unknown_grant";
+  } catch (error) {
+    debuglog("belljar")(`proxy: unreadable 401 body: ${String(error)}`);
+    return false;
+  }
+}
+
 export interface ForwardLeaseRequest {
   readonly req: Request;
   readonly url: URL;
@@ -206,6 +224,13 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
       await req.body?.cancel("unauthorized").catch(() => {});
       return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_or_missing_grant" });
     }
+    if (params.bootEpochChanged) {
+      // The owner rebooted, so its grants are gone: refuse before streaming up to 10 MiB to a dead lease.
+      await req.body
+        ?.cancel("lease_lost")
+        .catch((error: unknown) => debuglog("belljar")(`proxy: upload cancel failed: ${String(error)}`));
+      return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
+    }
     const declared = Number.parseInt(req.headers.get("content-length") ?? "", 10);
     if (Number.isFinite(declared) && declared > MAX_UPLOAD_JSON_BYTES) {
       await req.body?.cancel("payload_too_large").catch(() => {});
@@ -235,8 +260,7 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
     return makeRouterError(503, "owner_unreachable", requestId, { reason: "owner_node_unreachable" });
   }
 
-  // If node rebooted (new bootId) and lost in-memory lease (404/410), surface authoritative 410 lease_lost.
-  if (params.bootEpochChanged && (upstreamRes.status === 404 || upstreamRes.status === 410)) {
+  if (params.bootEpochChanged && (await lostWithDeadBoot(req, upstreamRes))) {
     return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
   }
 

@@ -55,6 +55,8 @@ export interface BrowseSessionCursor {
   deadlineMs: number;
   latestSnapshotId: number;
   humanInteractionSeq: number;
+  /** Opened with `--read-only` egress: only GET/HEAD/OPTIONS leave the browser. */
+  readOnly?: boolean;
   pendingOp?: {
     key: string;
     hash: string;

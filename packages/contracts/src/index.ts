@@ -18,7 +18,9 @@ export type {
   JavaScriptDialogInfo,
   JavaScriptDialogPolicy,
   JavaScriptDialogType,
+  JavaScriptDialogWirePolicy,
 } from "./dialogs.ts";
+export { toDialogPolicy } from "./dialogs.ts";
 export {
   createEmptyResourceByteMap,
   type EgressMeteringStats,
@@ -209,6 +211,7 @@ export {
   type SessionFeatureSupport,
   type SessionFeatureUnavailableReason,
   summarizeSessionCapabilities,
+  withoutSecretRegistration,
 } from "./session-capabilities.ts";
 export type {
   CapturedApiExchange,

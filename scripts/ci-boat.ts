@@ -263,8 +263,18 @@ async function ensureBoatReady(boatBin: string): Promise<void> {
       : null;
   if (planIncluded && "vmHoursRemaining" in planIncluded) {
     const remaining = Number(planIncluded.vmHoursRemaining ?? 0);
-    if (!Number.isFinite(remaining) || remaining <= 0) {
-      throw new Error("Boat planIncluded.vmHoursRemaining is 0; check `boat billing`.");
+    const wallet =
+      typeof limits.wallet === "object" && limits.wallet !== null ? (limits.wallet as JsonObject) : null;
+    const paid = [limits.creditBalanceHours, limits.packBalanceHours, wallet?.balanceDollars].some(
+      (balance) => {
+        const value = Number(balance ?? 0);
+        return Number.isFinite(value) && value > 0;
+      },
+    );
+    if ((!Number.isFinite(remaining) || remaining <= 0) && !paid) {
+      throw new Error(
+        "Boat planIncluded.vmHoursRemaining is 0 and no credit, pack or wallet balance remains; check `boat billing`.",
+      );
     }
   }
 }

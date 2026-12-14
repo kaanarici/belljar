@@ -1844,3 +1844,59 @@ describe("HostEgressBroker", () => {
     expect(ring.toArray()).toEqual([]);
   });
 });
+
+describe("HostEgressBroker upstream connection drops", () => {
+  const PROXY_USER = "drop-user-41";
+  const PROXY_PASS = "drop-pass-secret-77";
+  let dropper: net.Server;
+  let dropPort = 0;
+  let dropOrigin = "";
+
+  beforeAll(async () => {
+    // Commits to the request (reads its head), then drops the TCP connection without answering.
+    dropper = net.createServer((sock) => {
+      sock.once("data", () => sock.destroy());
+      sock.on("error", () => sock.destroy());
+    });
+    dropper.listen(0, "127.0.0.1");
+    await once(dropper, "listening");
+    dropPort = (dropper.address() as net.AddressInfo).port;
+    dropOrigin = `http://127.0.0.1:${dropPort}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => dropper.close(() => resolve()));
+  });
+
+  test("a direct upstream commit-then-drop resets the client connection instead of synthesizing 502", async () => {
+    const broker = await HostEgressBroker.start({ upstreamTimeoutMs: 2_000 });
+    try {
+      broker.bind("lease-direct-drop", 1, { allowLoopbackOrigins: [dropOrigin] });
+      const outcome = await proxyHttpRequest(broker.port, `${dropOrigin}/order`).then(
+        (res) => ({ status: res.status, error: "" }),
+        (err: Error & { code?: string }) => ({ status: 0, error: err.code ?? err.message }),
+      );
+      expect(outcome.status).toBe(0);
+      expect(outcome.error).toMatch(/ECONNRESET|socket hang up/i);
+    } finally {
+      await broker.close();
+    }
+  });
+
+  test("an upstream proxy that drops the connection still answers 502 without leaking credentials", async () => {
+    const broker = await HostEgressBroker.start({
+      upstreamTimeoutMs: 2_000,
+      upstreamProxy: { url: `http://${PROXY_USER}:${PROXY_PASS}@127.0.0.1:${dropPort}`, tier: "isp" },
+    });
+    try {
+      broker.bind("lease-proxy-drop", 1, { allowLoopbackOrigins: [dropOrigin] });
+      const res = await proxyHttpRequest(broker.port, `${dropOrigin}/order`);
+      expect(res.status).toBe(502);
+      const dump = JSON.stringify({ body: res.body, headers: res.headers, receipts: broker.getReceipts() });
+      expect(dump).not.toContain(PROXY_USER);
+      expect(dump).not.toContain(PROXY_PASS);
+    } finally {
+      await broker.close();
+    }
+  });
+});

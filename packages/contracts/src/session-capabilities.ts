@@ -12,7 +12,7 @@ const FEATURE_RULES = {
   screencastRecording: "l",
   downloads: "lm",
   uploads: "lm",
-  dialogs: "lm",
+  dialogs: "m",
   cookies: "l",
   rawCdp: "",
   playwrightMode: "m",
@@ -34,7 +34,8 @@ export type SessionFeatureUnavailableReason =
   | "observer_role"
   | "read_capability"
   | "full_capability_required"
-  | "secret_tripwire_unwired";
+  | "secret_tripwire_unwired"
+  | "secret_registration_unavailable";
 
 export type SessionFeatureSupport =
   | { readonly supported: true }
@@ -90,6 +91,13 @@ export function describeSessionCapabilities(input: SessionCapabilityInput): Sess
     readOnly: input.readOnly === true,
     features,
   };
+}
+
+/** For hosts (MCP) whose callers cannot register vault secrets: `secrets` must not read as supported. */
+export function withoutSecretRegistration(caps: SessionCapabilities): SessionCapabilities {
+  if (!caps.features.secrets.supported) return caps;
+  const secrets = { supported: false, reason: "secret_registration_unavailable" } as const;
+  return { ...caps, features: { ...caps.features, secrets } };
 }
 
 /** Compact form for agent-facing metadata: every feature not listed in `unsupported` is supported. */

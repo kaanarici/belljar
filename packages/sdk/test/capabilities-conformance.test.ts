@@ -54,9 +54,9 @@ async function cdpSend(
   }
 }
 
-async function until(check: () => boolean, label: string): Promise<void> {
+async function until(check: () => boolean | Promise<boolean>, label: string): Promise<void> {
   const deadline = Date.now() + 3_000;
-  while (!check()) {
+  while (!(await check())) {
     if (Date.now() > deadline) throw new Error(`${label} never happened`);
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -82,7 +82,7 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
   },
   dialogs: async (s, fx) => {
     await s.goto(`${fx.origin}/dialog`);
-    await until(() => s.dialogs().length > 0, "dialog capture");
+    await until(async () => (await s.dialogs()).length > 0, "dialog capture");
   },
   cookies: async (s, fx) => {
     await s.goto(`${fx.origin}/`).catch(() => {});

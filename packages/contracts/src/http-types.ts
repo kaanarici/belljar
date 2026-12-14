@@ -1,3 +1,4 @@
+import type { JavaScriptDialogEvent, JavaScriptDialogWirePolicy } from "./dialogs.ts";
 import type { EgressPolicy, ResourceType } from "./egress-policy.ts";
 import { BelljarError } from "./errors.ts";
 import type * as Render from "./render-profile.ts";
@@ -277,6 +278,8 @@ export interface OpMap {
   tabOpen: Rpc<{ url?: string }, TabInfo>;
   tabSwitch: Rpc<{ targetId: string }, TabInfo>;
   tabClose: Rpc<{ targetId: string }, null>;
+  dialogs: Rpc<Record<string, never>, JavaScriptDialogEvent[]>;
+  setDialogPolicy: Rpc<{ policy: JavaScriptDialogWirePolicy }, null>;
 }
 
 export type OpName = keyof OpMap;

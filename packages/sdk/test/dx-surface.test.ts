@@ -147,9 +147,12 @@ describe("SDK session surface (real Chrome)", () => {
     expect(await session.cookieHeader(`${origin}/`)).toBe("sid=abc123");
 
     await session.goto(`${origin}/dialogs`);
-    session.setDialogPolicy("accept");
+    await session.setDialogPolicy("accept");
     const button = (await session.snapshot()).find({ role: "button", name: "Confirm" });
-    await session.act({ op: "click", target: button?.ref ?? "" });
-    expect(session.dialogs().map((d) => `${d.type}:${d.handledAction}`)).toEqual(["confirm:accepted"]);
+    const receipt = await session.act({ op: "click", target: button?.ref ?? "" });
+    expect((await session.dialogs()).map((d) => `${d.type}:${d.handledAction}`)).toEqual([
+      "confirm:accepted",
+    ]);
+    expect(receipt.dialogs?.map((d) => `${d.type}:${d.handledAction}`)).toEqual(["confirm:accepted"]);
   });
 });

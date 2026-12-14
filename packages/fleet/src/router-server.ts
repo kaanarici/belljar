@@ -252,12 +252,12 @@ function leaseRoute(
 
     // WebSocket upgrade forwarding for /cdp/ws; verify handle and bearer synchronously before upgrade.
     if (req.method === "GET" && subPath === "/cdp/ws") {
-      if (bootEpochChanged) {
-        return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
-      }
       const bearer = extractBearer(req);
       if (!bearer?.startsWith("belljar_g1_")) {
         return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_or_missing_grant" });
+      }
+      if (bootEpochChanged) {
+        return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
       }
       if (srv.upgrade(req, { data: cdpUpgradeData(routed, bearer) })) return undefined;
       return makeRouterError(400, "bad_request", requestId, { reason: "websocket_upgrade_required" });

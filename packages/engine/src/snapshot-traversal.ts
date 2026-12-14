@@ -217,6 +217,7 @@ export const INTERACTIVE_REF = `      if (interactive) {
           frameChain,
           role,
           name,
+          nameMax: MAX_TEXT,
           baseSig,
           nth,
           signature,

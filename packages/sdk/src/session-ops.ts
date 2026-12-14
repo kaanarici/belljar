@@ -35,8 +35,10 @@ export interface SessionOpsFacade {
   readonly isNetworkDomainEnabled: boolean;
   goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult>;
   snapshot(options?: Contracts.SnapshotOptions): Promise<Contracts.PageSnapshot>;
-  dialogs(): Contracts.JavaScriptDialogEvent[];
-  setDialogPolicy(policy: Contracts.JavaScriptDialogPolicy): void;
+  dialogs(): Contracts.JavaScriptDialogEvent[] | Promise<Contracts.JavaScriptDialogEvent[]>;
+  setDialogPolicy(
+    policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
+  ): void | Promise<void>;
   cookieHeader(url: string): Promise<string | undefined>;
   watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void>;
   startTraceRecording(options?: SessionTraceOptions): SessionTraceHandle;
@@ -158,8 +160,14 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       const reply = await control.callOp("snapshot", options, randomUUID());
       return attachSnapshotHelpers(reply.value);
     },
-    dialogs: throws("dialogs"),
-    setDialogPolicy: throws("setDialogPolicy"),
+    async dialogs() {
+      return (await control.callOp("dialogs", {})).value;
+    },
+    async setDialogPolicy(policy) {
+      // Handlers run caller-side code per dialog; only fixed decisions cross the wire.
+      if (typeof policy === "function") throw new UnsupportedRemoteOperationError("setDialogPolicy(handler)");
+      await control.callOp("setDialogPolicy", { policy }, randomUUID());
+    },
     cookieHeader: rejects("cookieHeader"),
     // The daemon's snapshot op advances the agent's snapshot id and diff baseline, which would turn pinned
     // acts stale, so remote watch refuses until the wire has a read-only snapshot op.

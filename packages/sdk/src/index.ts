@@ -67,6 +67,7 @@ export type {
   JavaScriptDialogInfo,
   JavaScriptDialogPolicy,
   JavaScriptDialogType,
+  JavaScriptDialogWirePolicy,
   LeaseProvider,
   LeaseState,
   LiveViewMode,

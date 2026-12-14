@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
-import { attachSnapshotHelpers } from "@belljar/contracts";
+import { attachSnapshotHelpers, toDialogPolicy } from "@belljar/contracts";
 import { buildSnapshotExpression } from "@belljar/engine/internal";
 import { exportApiSpec } from "./api-exporter.ts";
 import { redactSecrets } from "./executor/batch.ts";
@@ -268,10 +268,34 @@ export class RuntimeSession extends SessionResources {
     return redactSecrets(this.control.dialogEvents?.() ?? [], this.secretVault);
   }
 
-  /** How later dialogs are answered; the default dismisses them (and accepts `beforeunload`). */
-  setDialogPolicy(policy: Contracts.JavaScriptDialogPolicy): void {
+  /**
+   * How later dialogs are answered; the default dismisses them (and accepts `beforeunload`). A fixed
+   * `{ accept, promptText }` decision is the serializable form the daemon wire carries.
+   */
+  setDialogPolicy(policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision): void {
     if (!this.control.setDialogPolicy) throw new Error("Dialog policy needs a CDP-backed browser control");
-    this.control.setDialogPolicy(policy);
+    this.control.setDialogPolicy(toDialogPolicy(policy));
+  }
+
+  /** Attaches dialogs answered after `before` so an action never swallows or misattributes one. */
+  private withDialogs<R extends { dialogs?: Contracts.JavaScriptDialogEvent[] }>(
+    receipt: R,
+    before: readonly Contracts.JavaScriptDialogEvent[],
+  ): R {
+    const after = this.dialogs();
+    const same = (a: Contracts.JavaScriptDialogEvent, b: Contracts.JavaScriptDialogEvent | undefined) =>
+      b !== undefined &&
+      a.timestampMs === b.timestampMs &&
+      a.type === b.type &&
+      a.message === b.message &&
+      a.handledAction === b.handledAction;
+    let overlap = Math.min(before.length, after.length);
+    while (overlap > 0 && !before.slice(before.length - overlap).every((e, i) => same(e, after[i]))) {
+      overlap -= 1;
+    }
+    const fired = after.slice(overlap);
+    if (fired.length > 0) receipt.dialogs = fired;
+    return receipt;
   }
 
   private recordedSnapshot(snap: Contracts.PageSnapshot): Contracts.PageSnapshot {
@@ -309,6 +333,7 @@ export class RuntimeSession extends SessionResources {
       throwIfAborted(options?.signal, "action_aborted");
       this.traceExchanges();
       const fused = this.fusedSnapshotSlot(options);
+      const dialogsBefore = this.dialogs();
       const receipt = await Executor.executeAction(
         this.control,
         this.bridge,
@@ -323,7 +348,7 @@ export class RuntimeSession extends SessionResources {
       this.tracing?.recorder.recordAction(withOptionsExpect(step, options?.expect), receipt);
       const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
       if (snap) receipt.snapshot = snap;
-      return receipt;
+      return this.withDialogs(receipt, dialogsBefore);
     });
   }
 
@@ -339,6 +364,7 @@ export class RuntimeSession extends SessionResources {
       this.assertNotTracing("run");
       throwIfAborted(options?.signal, "batch_aborted");
       const fused = this.fusedSnapshotSlot(options);
+      const dialogsBefore = this.dialogs();
       const receipt = await Executor.executeBatch(
         this.control,
         this.bridge,
@@ -353,7 +379,7 @@ export class RuntimeSession extends SessionResources {
       else if (receipt.httpStatus !== undefined) this.lastStatus = receipt.httpStatus;
       const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
       if (snap) receipt.snapshot = snap;
-      return receipt;
+      return this.withDialogs(receipt, dialogsBefore);
     });
   }
 

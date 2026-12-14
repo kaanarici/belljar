@@ -217,15 +217,21 @@ export class BrowserSession {
     return this.#runtime.snapshot(options);
   }
 
-  /** Native JS dialogs (alert/confirm/prompt/beforeunload) auto-answered so far, oldest first. Local only. */
-  dialogs(): Contracts.JavaScriptDialogEvent[] {
+  /** Native JS dialogs (alert/confirm/prompt/beforeunload) auto-answered so far, oldest first. */
+  async dialogs(): Promise<Contracts.JavaScriptDialogEvent[]> {
+    this.#access.assertOpen();
     return this.#runtime.dialogs();
   }
 
-  /** How later dialogs are answered: `dismiss` (default), `accept`, or a handler. Local only. */
-  setDialogPolicy(policy: Contracts.JavaScriptDialogPolicy): void {
+  /**
+   * How later dialogs are answered: `dismiss` (default), `accept`, a fixed `{ accept, promptText }`
+   * decision, or (local sessions only) a handler.
+   */
+  async setDialogPolicy(
+    policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
+  ): Promise<void> {
     this.#access.assertOpen();
-    this.#runtime.setDialogPolicy(policy);
+    await this.#runtime.setDialogPolicy(policy);
   }
 
   /** The `Cookie` header the browser would send to `url` (httpOnly included). Local only. */

@@ -171,6 +171,20 @@ const __belljarCollectCompatibleInputByName = (targetName, origFrameChain, origF
   return { scopedMatches, outOfScopeMatches };
 };
 
+// A pinned node relabelled or re-roled in place (e.g. "Confirm order" became "Cancel order") is no longer what
+// the snapshot showed. Compatible input-role swaps keep their exact name; contenteditable text and names that
+// were empty at snapshot time are allowed to change because typing or late labelling mutates them.
+const __pPinnedRelabel = (rec) => {
+  const liveRole = __pInferRole(rec.el);
+  const liveName = __pLabelFor(rec.el, rec.nameMax || 120);
+  const roleOk =
+    liveRole === rec.role ||
+    (__BELLJAR_COMPATIBLE_INPUT_ROLES.has(liveRole) && __BELLJAR_COMPATIBLE_INPUT_ROLES.has(rec.role) && liveName === rec.name);
+  if (!roleOk) return "role " + rec.role + " became " + liveRole;
+  if (!rec.name || liveName === rec.name || __pAttr(rec.el, "contenteditable") === "true") return null;
+  return 'name "' + rec.name + '" became "' + liveName + '"';
+};
+
 const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
   const slot = __belljarSnapshotSlot(scope);
   if (typeof target === "string" && target.startsWith("@e")) {
@@ -203,6 +217,10 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
       symMeta.snapshotId === state.snapshotId &&
       symMeta.ref === target
     ) {
+      const relabel = __pPinnedRelabel(rec);
+      if (relabel) {
+        return { ok: false, reason: "stale_snapshot", detail: "Node for " + target + " changed in place: " + relabel };
+      }
       return { ok: true, entry: { el: rec.el, frameChain: rec.frameChain }, rerenderSurvived: false };
     }
     // Re-render survival: look up by structural signature (role::name::nth) with strict count guard!

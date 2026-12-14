@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import type { JavaScriptDialogEvent } from "./dialogs.ts";
 import type { EgressPolicy } from "./egress-policy.ts";
 import type { HookAuditEntry } from "./hook-audit.ts";
 import type { HumanizeOptions } from "./render-profile.ts";
@@ -342,6 +343,8 @@ export interface ActReceipt {
   snapshot?: PageSnapshot;
   /** Session hook decisions that shaped this action (`session.use()`). */
   hooks?: HookAuditEntry[];
+  /** Native JS dialogs answered while this action ran (omitted when none fired). */
+  dialogs?: JavaScriptDialogEvent[];
 }
 
 export interface BatchRunOptions extends ActionRunOptions {
@@ -365,6 +368,8 @@ export interface BatchActionReceipt extends ActionReceipt {
   handoff?: HandoffDetection;
   snapshot?: PageSnapshot;
   hooks?: HookAuditEntry[];
+  /** Native JS dialogs answered while the batch ran (omitted when none fired). */
+  dialogs?: JavaScriptDialogEvent[];
 }
 
 export function attachSnapshotHelpers<T extends Omit<PageSnapshot, "find" | "findAll">>(

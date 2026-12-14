@@ -242,12 +242,22 @@ describe("belljar --help and doctor", () => {
 
 describe("belljar browse verbs (real Chrome)", () => {
   test("goto, act, press, scroll, tabs, screenshot, ls, open --replace, daemon status/stop", async () => {
+    let posts = 0;
     const fixture = http.createServer((req, res) => {
+      if (req.method === "POST") {
+        posts += 1;
+        res.end("ok");
+        return;
+      }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
       const page = req.url === "/two" ? "Two" : "One";
       res.end(`<!doctype html><html><head><title>Page ${page}</title></head><body style="height:3000px">
         <h1>${page}</h1><button id="b" type="button" onclick="this.textContent='clicked'">Press me</button>
-        <input id="q" aria-label="Query"></body></html>`);
+        <input id="q" aria-label="Query">
+        <button id="c" type="button" onclick="out.textContent = confirm('Sure?') ? 'confirmed' : 'cancelled'">Confirm</button>
+        <button id="p" type="button" onclick="out.textContent = 'name:' + prompt('Name?', 'def')">Prompt</button>
+        <button id="w" type="button" onclick="fetch('/w', { method: 'POST' }).then((r) => { out.textContent = r.ok ? 'posted' : 'blocked' }, () => { out.textContent = 'blocked' })">Write</button>
+        <div id="out">idle</div></body></html>`);
     });
     fixture.listen(0, "127.0.0.1");
     await once(fixture, "listening");
@@ -316,12 +326,55 @@ describe("belljar browse verbs (real Chrome)", () => {
       expect(await ok(["browse", "status"])).toMatchObject({
         leaseId: first.leaseId,
         handoffState: "active",
+        readOnly: false,
         tabs: (tabs.tabs as unknown[]).length,
         capabilities: { transport: "remote", role: "owner", unsupported: { watch: "remote_transport" } },
       });
       const caps = (await ok(["browse", "capabilities"])).capabilities as SessionCapabilities;
       expect(caps.features.tabs).toEqual({ supported: true });
-      expect(caps.features.dialogs).toEqual({ supported: false, reason: "remote_transport" });
+      expect(caps.features.dialogs).toEqual({ supported: true });
+      expect(caps.readOnly).toBe(false);
+
+      // Dialogs: dismissed by default, then accepted with prompt text; every receipt reports what fired.
+      const brief = (r: Record<string, unknown>) =>
+        (
+          (r.receipt as { dialogs?: Array<{ type: string; message: string; handledAction: string }> })
+            .dialogs ?? []
+        ).map((d) => `${d.type}:${d.message}:${d.handledAction}`);
+      await ok(["browse", "snapshot"]);
+      expect(brief(await ok(["browse", "click", "#c"]))).toEqual(["confirm:Sure?:dismissed"]);
+      expect(await ok(["browse", "dialog", "accept"])).toMatchObject({ policy: "accept" });
+      const confirmText = await run(["browse", "click", "#c", "--session", "v"]);
+      expect(confirmText.stdout).toContain('Dialog confirm "Sure?" accepted');
+      expect(await ok(["browse", "dialog", "accept", "--text", "Ada"])).toMatchObject({
+        policy: { accept: true, promptText: "Ada" },
+      });
+      expect(brief(await ok(["browse", "click", "#p"]))).toEqual(["prompt:Name?:accepted"]);
+      expect(JSON.stringify(await ok(["browse", "snapshot"]))).toContain("name:Ada");
+      const listed = (await ok(["browse", "dialogs"])).dialogs as Array<{ handledAction: string }>;
+      expect(listed.map((d) => d.handledAction)).toEqual(["dismissed", "accepted", "accepted"]);
+      expect((await run(["browse", "dialog", "dismiss", "--text", "x", "--session", "v"])).status).toBe(1);
+      expect(await ok(["browse", "dialog", "dismiss"])).toMatchObject({ policy: "dismiss" });
+
+      // --read-only: reported by open/status/capabilities, and page writes never reach the server.
+      const ro = (args: string[]) => run([...args, "--session", "ro", "--json"]);
+      const roOpen = await ro(["browse", "open", `${origin}/`, "--read-only"]);
+      expect(roOpen.status, roOpen.stderr || roOpen.stdout).toBe(0);
+      expect(JSON.parse(roOpen.stdout)).toMatchObject({ readOnly: true });
+      expect(JSON.parse((await ro(["browse", "status"])).stdout)).toMatchObject({
+        readOnly: true,
+        capabilities: { readOnly: true },
+      });
+      expect(JSON.parse((await ro(["browse", "capabilities"])).stdout).capabilities.readOnly).toBe(true);
+      const roCapsText = await run(["browse", "capabilities", "--session", "ro"]);
+      expect(roCapsText.stdout).toMatch(/^readOnly\s+true$/m);
+      const postsBefore = posts;
+      expect((await ro(["browse", "click", "#w"])).status).toBe(0);
+      expect((await ro(["browse", "act", '{"op":"waitFor","text":"blocked","timeoutMs":5000}'])).status).toBe(
+        0,
+      );
+      expect(posts).toBe(postsBefore);
+      expect((await ro(["browse", "close"])).status).toBe(0);
 
       const shotPath = join(runtimeDir, "shot.png");
       expect(await ok(["browse", "screenshot", "--out", shotPath])).toMatchObject({ outPath: shotPath });

@@ -193,6 +193,15 @@ export async function handleHttpProxyRequest(
   );
 }
 
+const CONNECTION_DROP_CODES = new Set(["ECONNRESET", "EPIPE", "ECONNABORTED", "ERR_HTTP_SOCKET_EOF"]);
+
+function isConnectionDrop(err: Error & { code?: unknown }): boolean {
+  return (
+    (typeof err.code === "string" && CONNECTION_DROP_CODES.has(err.code)) ||
+    /socket hang up/i.test(err.message)
+  );
+}
+
 function forwardHttp(
   state: BrokerState,
   exchange: HttpExchange,
@@ -315,9 +324,13 @@ function forwardHttp(
         responseHeaders: {},
       });
     }
-    if (!res.destroyed && !res.headersSent) {
-      failProxyResponse(res, sanitizedReason, statusCode);
+    if (res.destroyed || res.headersSent) return;
+    // A direct upstream that drops the connection surfaces to Chrome as the same network error plain Chrome sees.
+    if (proxy === null && isConnectionDrop(err)) {
+      res.destroy();
+      return;
     }
+    failProxyResponse(res, sanitizedReason, statusCode);
   });
 
   forwardBody(state, exchange, upstreamReq, scanner, prefixChunks, bodyPrefix, refuseExfil);

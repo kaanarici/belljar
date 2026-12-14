@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { type CreateLease, HTTP_V1_ROUTES } from "@belljar/contracts";
 import { SqliteCreateIntentStore } from "../src/intents.ts";
-import { FleetRouter } from "../src/router.ts";
+import { createFleetRouterServer, FleetRouter } from "../src/router.ts";
 
 const ACTOR = { principalId: "tenant-boot", credentialId: "k1" };
 const SPEC = { ttlMs: 60_000 } as unknown as CreateLease;
@@ -32,6 +32,7 @@ function daemon() {
         warmPromotionCost: { memoryMiB: 768, cores: 0.44 },
       });
     }
+    if (url.pathname !== HTTP_V1_ROUTES.leases) return leaseRoute(url, new Headers(init?.headers));
     const attemptId = new Headers(init?.headers).get("idempotency-key") ?? "";
     let entry = journal.get(attemptId);
     if (entry && entry.boot !== state.boot) {
@@ -57,7 +58,23 @@ function daemon() {
     const status = { leaseId: entry.leaseId, generation: 1, state: "pending", deadlineMs };
     return json(201, { handle: "", bootId: `boot-${state.boot}`, acquired, status });
   };
-  return { state, fetch: fetch as typeof globalThis.fetch };
+  const leaseCalls: string[] = [];
+  /** Grants live in daemon memory, so a reboot forgets them (401 unknown_grant) along with the leases (404). */
+  const leaseRoute = (url: URL, headers: Headers) => {
+    leaseCalls.push(url.pathname);
+    const bearer = headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
+    if (!bearer) return json(401, { error: { code: "unauthorized", reason: "missing_bearer" } });
+    if (bearer.startsWith("belljar_g1_")) {
+      if (!/^belljar_g1_\w{3,}_\w+$/.test(bearer))
+        return json(401, { error: { code: "unauthorized", reason: "invalid_bearer_format" } });
+      if (state.boot !== 1) return json(401, { error: { code: "unauthorized", reason: "unknown_grant" } });
+    } else if (!bearer.startsWith("belljar_sk_") || url.pathname.endsWith("/ops")) {
+      return json(401, { error: { code: "unauthorized", reason: "invalid_bearer_format" } });
+    }
+    if (state.boot !== 1) return json(404, { error: { code: "not_found", reason: "lease_not_found" } });
+    return json(200, { value: null, meta: {} });
+  };
+  return { state, leaseCalls, fetch: fetch as typeof globalThis.fetch };
 }
 
 async function setup() {
@@ -135,6 +152,94 @@ describe("FleetRouter create after an owner reboot", () => {
       expect(replayed.ok && router.owner(replayed.reply.handle)?.bootId).toBe("boot-3");
     } finally {
       await router.close();
+    }
+  });
+});
+
+describe("fleet router lease routes after an owner reboot", () => {
+  const API_KEY = "belljar_sk_boot_replay_0123456789";
+  const GRANT = "belljar_g1_abc123_secretpart";
+
+  async function served() {
+    const node = daemon();
+    const server = createFleetRouterServer({
+      nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "cap" }],
+      routeSecret: "x".repeat(40),
+      intentStore: new SqliteCreateIntentStore(":memory:"),
+      apiKeyPrincipals: [{ key: API_KEY, principalId: ACTOR.principalId, keyId: ACTOR.credentialId }],
+      staleAfterMs: 1e12,
+      reconcileIntervalMs: 0,
+      pollIntervalMs: 60_000,
+      fetch: node.fetch,
+    });
+    await server.router.pool.pollAllNow();
+    const placed = await server.router.place(ACTOR, "k-routes", SPEC, { bearerToken: API_KEY });
+    if (!placed.ok) throw new Error(`placement failed: ${placed.code}`);
+    const base = `${server.origin}${HTTP_V1_ROUTES.lease(placed.reply.handle)}`;
+    const call = async (path: string, init: RequestInit & { bearer?: string } = {}) => {
+      const headers = new Headers(init.headers);
+      if (init.bearer) headers.set("authorization", `Bearer ${init.bearer}`);
+      const res = await fetch(`${base}${path}`, { ...init, headers });
+      const body = (await res.json()) as { error?: { code: string; reason?: string } };
+      return { status: res.status, code: body.error?.code, reason: body.error?.reason };
+    };
+    const ops = (bearer?: string) =>
+      call("/ops", {
+        method: "POST",
+        bearer,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ op: "tabList", args: {} }),
+      });
+    return { node, server, call, ops };
+  }
+
+  const LOST = { status: 410, code: "lease_lost", reason: "owner_boot_lost" };
+
+  test("grant and API-key calls answer 410 lease_lost while bad or missing auth stays 401", async () => {
+    const { node, server, call, ops } = await served();
+    try {
+      expect((await ops(GRANT)).status).toBe(200);
+      node.state.boot = 2;
+      await server.router.pool.pollAllNow();
+
+      expect(await ops(GRANT)).toEqual(LOST);
+      expect(await call("", { bearer: GRANT })).toEqual(LOST);
+      expect(await call("", { bearer: API_KEY })).toEqual(LOST);
+
+      expect(await ops()).toMatchObject({ status: 401, reason: "missing_bearer" });
+      expect(await ops("belljar_g1_x")).toMatchObject({ status: 401, reason: "invalid_bearer_format" });
+      expect(await ops("not-a-grant")).toMatchObject({ status: 401 });
+      expect(await call("")).toMatchObject({ status: 401, reason: "missing_credentials" });
+      expect(await call("", { bearer: "belljar_sk_wrong" })).toMatchObject({
+        status: 401,
+        reason: "invalid_api_key",
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("uploads and CDP websockets check the grant first, then refuse without reaching the dead boot", async () => {
+    const { node, server, call } = await served();
+    try {
+      node.state.boot = 2;
+      await server.router.pool.pollAllNow();
+      const before = node.leaseCalls.length;
+      const upload = (bearer?: string) =>
+        call("/uploads", {
+          method: "POST",
+          bearer,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name: "a.txt", base64: "x".repeat(64 * 1024) }),
+        });
+      expect(await upload(GRANT)).toEqual(LOST);
+      expect(await upload()).toMatchObject({ status: 401, reason: "invalid_or_missing_grant" });
+      expect(await call("/cdp/ws", { bearer: GRANT })).toEqual(LOST);
+      expect(await call("/cdp/ws")).toMatchObject({ status: 401, reason: "invalid_or_missing_grant" });
+      expect(await call("/cdp/ws", { bearer: API_KEY })).toMatchObject({ status: 401 });
+      expect(node.leaseCalls.length).toBe(before);
+    } finally {
+      await server.close();
     }
   });
 });

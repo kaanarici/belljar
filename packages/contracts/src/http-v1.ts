@@ -41,6 +41,8 @@ const VALID_OP_NAMES = new Set<string>([
   "tabOpen",
   "tabSwitch",
   "tabClose",
+  "dialogs",
+  "setDialogPolicy",
 ]);
 
 const ATTACH_KEYS = new Set(["op", "capability"]);
@@ -186,7 +188,20 @@ const OP_ALLOWED_ARGS: Partial<Record<OpName, ReadonlySet<string>>> = {
   tabSwitch: new Set(["targetId"]),
   tabClose: new Set(["targetId"]),
   controlQueryText: new Set(["selector"]),
+  setDialogPolicy: new Set(["policy"]),
 };
+const MAX_DIALOG_PROMPT_CHARS = 8192;
+const DIALOG_DECISION_KEYS = new Set(["accept", "promptText"]);
+
+function checkDialogPolicy(policy: unknown): string | null {
+  if (policy === "dismiss" || policy === "accept") return null;
+  if (!isPlainObject(policy) || typeof policy.accept !== "boolean") return "invalid_dialog_policy";
+  if (checkAllowedKeys(policy, DIALOG_DECISION_KEYS)) return "invalid_dialog_policy";
+  const text = policy.promptText;
+  if (text !== undefined && (typeof text !== "string" || text.length > MAX_DIALOG_PROMPT_CHARS))
+    return "invalid_dialog_prompt_text";
+  return null;
+}
 
 export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
   if (!isPlainObject(raw)) return fail("body_must_be_object");
@@ -231,6 +246,7 @@ export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
     case "controlScreenshot":
     case "controlTrace":
     case "tabList":
+    case "dialogs":
       if (Object.keys(args).length > 0) return fail(`unknown_field:${Object.keys(args)[0]}`);
       break;
     case "handoffPause":
@@ -261,6 +277,11 @@ export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
     case "tabClose":
       if (!isNonEmptyStr(args.targetId, 256)) return fail("invalid_targetId");
       break;
+    case "setDialogPolicy": {
+      const bad = checkDialogPolicy(args.policy);
+      if (bad) return fail(bad);
+      break;
+    }
   }
 
   const steps = op === "act" ? [args.step] : op === "run" && Array.isArray(args.steps) ? args.steps : [];
