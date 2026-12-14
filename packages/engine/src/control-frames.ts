@@ -18,123 +18,88 @@ function quadRect(quad: Quad | undefined): { x: number; y: number; width: number
   return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y };
 }
 
-export function installReadOnlyChildGuard(ctx: ControlState): void {
-  const childTypes: ReadonlySet<string> = new Set(TargetPolicy.READ_ONLY_CHILD_TARGET_TYPES);
-  const offAttach = ctx.cdp.on("Target.attachedToTarget", (params, parentSid) => {
-    if (parentSid === undefined) return;
-    if (
-      !ctx.ownedSessions.has(parentSid) &&
-      !ctx.childSessions.has(parentSid) &&
-      !ctx.workerSessions.has(parentSid)
-    ) {
-      return;
-    }
-    const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
-    const type = (params.targetInfo as { type?: unknown } | undefined)?.type;
-    if (!childSid || typeof type !== "string" || !childTypes.has(type)) return;
-    ctx.childSessions.add(childSid);
-    if (type === "worker") ctx.workerSessions.add(childSid);
-    if (ctx.identity && ctx.renderProfile) {
-      applyChildTargetIdentity(ctx.cdp, childSid, type, ctx.identity, ctx.renderProfile);
-    }
-    const guard: Array<Promise<unknown>> = [];
-    // Dedicated workers' requests pause on the page's Fetch, but their sockets need their own rules.
-    guard.push(ctx.armSocketGuard(childSid));
-    if (type !== "worker") {
-      guard.push(ctx.cdp.send("Fetch.enable", { patterns: TargetPolicy.REQUEST_HOOK_PATTERNS }, childSid));
-    }
-    if (type === "iframe") {
-      guard.push(ctx.cdp.send("Target.setAutoAttach", TargetPolicy.READ_ONLY_CHILD_AUTO_ATTACH, childSid));
-    } else if (type === "worker") {
-      guard.push(
-        ctx.cdp
-          .send("Target.setAutoAttach", TargetPolicy.WORKER_NESTED_AUTO_ATTACH, childSid)
-          .catch(() => debuglog("belljar")("control-frames: Worker auto-attach failed")),
-      );
-    }
-    void Promise.all(guard).then(
-      () =>
-        ctx.cdp
-          .send("Runtime.runIfWaitingForDebugger", undefined, childSid)
-          .catch(() => debuglog("belljar")("control-frames: Worker resume failed")),
-      () => {},
-    );
-  });
-  const offDetach = ctx.cdp.on("Target.detachedFromTarget", (params) => {
-    if (typeof params.sessionId !== "string") return;
-    ctx.childSessions.delete(params.sessionId);
-    ctx.workerSessions.delete(params.sessionId);
-    ctx.socketRules.delete(params.sessionId);
-    ctx.networkEnabled.delete(params.sessionId);
-  });
-  ctx.unsubscribers.push(offAttach, offDetach);
-}
+/** Child-target custody: tracks OOPIFs and workers and arms each one before it may run. */
+type ChildState = Pick<
+  ControlState,
+  | "cdp"
+  | "ownedSessions"
+  | "childSessions"
+  | "workerSessions"
+  | "frames"
+  | "nextFrameIndex"
+  | "identity"
+  | "renderProfile"
+  | "readOnly"
+  | "secretVault"
+  | "interceptsEveryRequest"
+  | "fetchPatterns"
+  | "sessionId"
+  | "mainFrame"
+  | "ensureTabContext"
+  | "armSocketGuard"
+  | "armFrameAutoAttach"
+  | "addUnsubscriber"
+  | "ensureOpen"
+  | "assertMutationAllowed"
+>;
+
+const resume = (ctx: ChildState, sid: string) =>
+  ctx.cdp
+    .send("Runtime.runIfWaitingForDebugger", undefined, sid)
+    .catch(() => debuglog("belljar")("control-frames: Child resume failed"));
 
 /**
- * Arms the browser-level shared and service workers of this lease's context (Fetch and socket rules), then
- * releases them. A worker from another context stays paused for its own control (fail closed).
+ * Applies identity to a paused child, arms it, then resumes it. With `guard`, the child gets its own socket
+ * rules and (except dedicated workers, whose requests pause on the page's Fetch) its own Fetch gate, and a
+ * failed arm leaves it paused (fail closed). Read-only iframes must hold their own children too.
  */
-export function installBrowserWorkerGuard(ctx: ControlState): void {
-  const off = ctx.cdp.on("Target.attachedToTarget", (params, parentSid) => {
-    if (parentSid !== undefined) return;
-    const info = params.targetInfo as { type?: unknown; browserContextId?: unknown } | undefined;
-    const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
-    if (
-      !childSid ||
-      typeof info?.type !== "string" ||
-      !TargetPolicy.BROWSER_WORKER_TARGET_TYPES.has(info.type)
-    )
-      return;
-    void ctx
-      .ensureTabContext()
-      .then(async (contextId) => {
-        if (info.browserContextId !== contextId) return;
-        ctx.childSessions.add(childSid);
-        if (info.type === "shared_worker") ctx.workerSessions.add(childSid);
-        if (ctx.identity && ctx.renderProfile) {
-          applyChildTargetIdentity(ctx.cdp, childSid, info.type as string, ctx.identity, ctx.renderProfile);
-        }
-        if (ctx.interceptsEveryRequest) {
-          await Promise.all([
-            ctx.armSocketGuard(childSid),
-            ctx.cdp.send("Fetch.enable", { patterns: ctx.fetchPatterns }, childSid),
-          ]);
-        }
-        if (info.type === "shared_worker") {
-          await ctx.cdp
-            .send("Target.setAutoAttach", TargetPolicy.WORKER_NESTED_AUTO_ATTACH, childSid)
-            .catch(() => debuglog("belljar")("control-frames: Shared worker auto-attach failed"));
-        }
-        await ctx.cdp.send("Runtime.runIfWaitingForDebugger", undefined, childSid);
-      })
-      .catch(() => {
-        // Identity-only sessions must not strand a worker paused; with a vault or hooks, stay paused (fail closed).
-        if (!ctx.interceptsEveryRequest) {
-          void ctx.cdp
-            .send("Runtime.runIfWaitingForDebugger", undefined, childSid)
-            .catch(() => debuglog("belljar")("control-frames: Worker resume failed"));
-        }
-      });
-  });
-  ctx.unsubscribers.push(off);
+function admitChild(
+  ctx: ChildState,
+  sid: string,
+  type: string,
+  guard?: { patterns: readonly unknown[]; strictFrames?: boolean },
+): void {
+  ctx.childSessions.add(sid);
+  if (type === "worker" || type === "shared_worker") ctx.workerSessions.add(sid);
+  if (ctx.identity && ctx.renderProfile) {
+    applyChildTargetIdentity(ctx.cdp, sid, type, ctx.identity, ctx.renderProfile);
+  }
+  const arm: Array<Promise<unknown>> = [];
+  if (guard) {
+    arm.push(ctx.armSocketGuard(sid));
+    if (type !== "worker") arm.push(ctx.cdp.send("Fetch.enable", { patterns: guard.patterns }, sid));
+  }
+  if (type === "iframe") {
+    arm.push(
+      guard?.strictFrames
+        ? ctx.cdp.send("Target.setAutoAttach", TargetPolicy.CHILD_AUTO_ATTACH, sid)
+        : ctx.armFrameAutoAttach(sid),
+    );
+  } else if (type === "worker" || type === "shared_worker") {
+    arm.push(
+      ctx.cdp
+        .send("Target.setAutoAttach", TargetPolicy.WORKER_NESTED_AUTO_ATTACH, sid)
+        .catch(() => debuglog("belljar")("control-frames: Worker auto-attach failed")),
+    );
+  }
+  void Promise.all(arm).then(
+    () => resume(ctx, sid),
+    () => {
+      if (!guard) void resume(ctx, sid);
+    },
+  );
 }
 
-/** Records out-of-process iframes under lease tabs (any policy) so snapshots and acts can reach them. */
-export function installFrameTracking(ctx: ControlState): void {
-  const offAttach = ctx.cdp.on("Target.attachedToTarget", (params, parentSid) => {
-    if (parentSid === undefined) return;
-    if (
-      !ctx.ownedSessions.has(parentSid) &&
-      !ctx.frames.has(parentSid) &&
-      !ctx.workerSessions.has(parentSid)
-    ) {
+/** Records and arms out-of-process iframes and workers under lease tabs so snapshots and acts can reach them. */
+export function installChildTargets(ctx: ChildState): void {
+  const off = ctx.cdp.on("Target.attachedToTarget", (params, parentSid) => {
+    if (parentSid === undefined || (!ctx.ownedSessions.has(parentSid) && !ctx.childSessions.has(parentSid))) {
       return;
     }
     const info = params.targetInfo as { type?: unknown; targetId?: unknown; url?: unknown } | undefined;
     const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
     const type = info?.type;
-    if (!childSid || typeof type !== "string" || !TargetPolicy.FRAME_CHILD_TARGET_TYPES.has(type)) return;
-    if (type === "worker") ctx.workerSessions.add(childSid);
+    if (!childSid || typeof type !== "string" || !TargetPolicy.CHILD_TARGET_TYPES.has(type)) return;
     if (type === "iframe" && typeof info?.targetId === "string") {
       ctx.frames.set(childSid, {
         frameIndex: ctx.nextFrameIndex++,
@@ -144,82 +109,49 @@ export function installFrameTracking(ctx: ControlState): void {
         url: typeof info.url === "string" ? info.url : "",
       });
     }
-    if (ctx.identity && ctx.renderProfile) {
-      applyChildTargetIdentity(ctx.cdp, childSid, type, ctx.identity, ctx.renderProfile);
-    }
-    if (ctx.readOnly) return; // the read-only child guard arms (and releases) these sessions itself
-    if (!ctx.secretVault) {
-      if (type === "iframe") {
-        void ctx.armFrameAutoAttach(childSid).finally(() => {
-          if (params.waitingForDebugger) {
-            void ctx.cdp
-              .send("Runtime.runIfWaitingForDebugger", undefined, childSid)
-              .catch(() => debuglog("belljar")("control-frames: Child resume failed"));
-          }
-        });
-      } else if (type === "worker") {
-        void ctx.cdp
-          .send("Target.setAutoAttach", TargetPolicy.WORKER_NESTED_AUTO_ATTACH, childSid)
-          .catch(() => debuglog("belljar")("control-frames: Child initialization failed"))
-          .finally(() => {
-            if (params.waitingForDebugger) {
-              void ctx.cdp
-                .send("Runtime.runIfWaitingForDebugger", undefined, childSid)
-                .catch(() => debuglog("belljar")("control-frames: Child resume failed"));
-            }
-          });
-      } else if (params.waitingForDebugger) {
-        void ctx.cdp
-          .send("Runtime.runIfWaitingForDebugger", undefined, childSid)
-          .catch(() => debuglog("belljar")("control-frames: Child resume failed"));
-      }
-      return;
-    }
-    // The child is paused (FRAME_AUTO_ATTACH): the tripwire must see its own requests from the first
-    // one, not only its parent's. Dedicated workers' requests pause on the parent's Fetch, but their
-    // sockets need their own rules. A failed arm leaves the child paused (fail closed).
-    ctx.childSessions.add(childSid);
-    const arm: Array<Promise<unknown>> = [ctx.armSocketGuard(childSid)];
-    if (type !== "worker") {
-      arm.push(ctx.cdp.send("Fetch.enable", { patterns: ctx.fetchPatterns }, childSid));
-    }
-    if (type === "iframe") arm.push(ctx.armFrameAutoAttach(childSid));
-    else if (type === "worker") {
-      arm.push(
-        ctx.cdp
-          .send("Target.setAutoAttach", TargetPolicy.WORKER_NESTED_AUTO_ATTACH, childSid)
-          .catch(() => debuglog("belljar")("control-frames: Worker auto-attach failed")),
-      );
-    }
-    void Promise.all(arm).then(
-      () =>
-        ctx.cdp
-          .send("Runtime.runIfWaitingForDebugger", undefined, childSid)
-          .catch(() => debuglog("belljar")("control-frames: Child resume failed")),
-      () => {},
-    );
+    const guard = ctx.readOnly
+      ? { patterns: TargetPolicy.REQUEST_HOOK_PATTERNS, strictFrames: true }
+      : ctx.secretVault
+        ? { patterns: ctx.fetchPatterns }
+        : undefined;
+    admitChild(ctx, childSid, type, guard);
   });
-  const offDetach = ctx.cdp.on("Target.detachedFromTarget", (params) => {
-    if (typeof params.sessionId !== "string") return;
-    ctx.frames.delete(params.sessionId);
-    ctx.workerSessions.delete(params.sessionId);
-    if (!ctx.readOnly) {
-      ctx.childSessions.delete(params.sessionId);
-      ctx.socketRules.delete(params.sessionId);
-      ctx.networkEnabled.delete(params.sessionId);
-    }
-  });
-  ctx.unsubscribers.push(offAttach, offDetach);
+  ctx.addUnsubscriber(off);
 }
 
-function frameByIndex(ctx: ControlState, frameIndex: number): FrameRecord {
+/**
+ * Arms the browser-level shared and service workers of this lease's context (Fetch and socket rules), then
+ * releases them. A worker from another context stays paused for its own control (fail closed).
+ */
+export function installBrowserWorkerGuard(ctx: ChildState): void {
+  const off = ctx.cdp.on("Target.attachedToTarget", (params, parentSid) => {
+    const info = params.targetInfo as { type?: unknown; browserContextId?: unknown } | undefined;
+    const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
+    const type = info?.type;
+    if (parentSid !== undefined || !childSid || typeof type !== "string") return;
+    if (!TargetPolicy.BROWSER_WORKER_TARGET_TYPES.has(type)) return;
+    const guard = ctx.interceptsEveryRequest ? { patterns: ctx.fetchPatterns } : undefined;
+    void ctx.ensureTabContext().then(
+      (contextId) => {
+        if (info?.browserContextId === contextId) admitChild(ctx, childSid, type, guard);
+      },
+      // Identity-only sessions must not strand a worker paused; with a vault or hooks, stay paused (fail closed).
+      () => {
+        if (!guard) void resume(ctx, childSid);
+      },
+    );
+  });
+  ctx.addUnsubscriber(off);
+}
+
+function frameByIndex(ctx: ChildState, frameIndex: number): FrameRecord {
   for (const frame of ctx.frames.values()) if (frame.frameIndex === frameIndex) return frame;
   throw new Error(`unknown cross-origin frame index ${frameIndex}`);
 }
 
 /** Border and content boxes of `frame`'s `<iframe>` in its parent's viewport (optionally scrolled into view). */
 async function frameOwnerBoxes(
-  ctx: ControlState,
+  ctx: ChildState,
   frame: FrameRecord,
   scroll: boolean,
 ): Promise<{ border: ReturnType<typeof quadRect>; content: ReturnType<typeof quadRect> }> {
@@ -243,7 +175,7 @@ async function frameOwnerBoxes(
 }
 
 /** The tab session a frame ultimately belongs to. */
-function frameTabSession(ctx: ControlState, frame: FrameRecord): string {
+function frameTabSession(ctx: ChildState, frame: FrameRecord): string {
   let sid = frame.parentSessionId;
   for (let depth = 0; depth < 16; depth++) {
     const parent = ctx.frames.get(sid);
@@ -254,7 +186,7 @@ function frameTabSession(ctx: ControlState, frame: FrameRecord): string {
 }
 
 /** Cross-origin frames under the active tab. */
-export async function listFrameTargets(ctx: ControlState): Promise<Contracts.FrameTargetInfo[]> {
+export async function listFrameTargets(ctx: ChildState): Promise<Contracts.FrameTargetInfo[]> {
   ctx.ensureOpen();
   const indexBySession = new Map([...ctx.frames.values()].map((f) => [f.sessionId, f.frameIndex]));
   const active = [...ctx.frames.values()].filter((f) => frameTabSession(ctx, f) === ctx.sessionId);
@@ -276,7 +208,7 @@ export async function listFrameTargets(ctx: ControlState): Promise<Contracts.Fra
 }
 
 export async function evaluateIsolatedInFrame<T = unknown>(
-  ctx: ControlState,
+  ctx: ChildState,
   frameIndex: number,
   expression: string,
 ): Promise<T> {
@@ -287,7 +219,7 @@ export async function evaluateIsolatedInFrame<T = unknown>(
 }
 
 export async function frameViewportOrigin(
-  ctx: ControlState,
+  ctx: ChildState,
   frameIndex: number,
 ): Promise<{ x: number; y: number }> {
   ctx.ensureOpen();
@@ -309,7 +241,7 @@ export async function frameViewportOrigin(
 }
 
 export async function setFileInputFiles(
-  ctx: ControlState,
+  ctx: ChildState,
   elementExpression: string,
   files: readonly string[],
   frameIndex?: number,
@@ -318,7 +250,7 @@ export async function setFileInputFiles(
   ctx.assertMutationAllowed("DOM.setFileInputFiles");
   const frame = frameIndex === undefined ? undefined : frameByIndex(ctx, frameIndex);
   const sessionId = frame?.sessionId ?? ctx.sessionId;
-  const frameId = frame?.frameId ?? ctx.mainFrameId ?? (await ctx.cdp.getMainFrameId(sessionId));
+  const frameId = frame?.frameId ?? (await ctx.mainFrame());
   const evaluate = async () =>
     ctx.cdp.send<{ result?: { objectId?: string; subtype?: string } }>(
       "Runtime.evaluate",

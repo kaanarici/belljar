@@ -75,114 +75,68 @@ export interface SessionOpsFacade {
   close(): Promise<void>;
 }
 
-class RemoteHandoffController implements SessionHandoff {
-  constructor(private readonly control: RemoteBrowserControl) {}
-
-  get state(): Contracts.HandoffState {
-    return this.control.meta.handoffState;
-  }
-
-  events(): Contracts.HandoffEvent[] {
-    return [...(this.control.meta.recentHandoffEvents ?? [])];
-  }
-
-  async detect(): Promise<Contracts.HandoffDetection> {
-    const reply = await this.control.callOp("handoffDetect", {});
-    return reply.value;
-  }
-
-  async exportState(): Promise<Contracts.PortableSessionState> {
-    const reply = await this.control.callOp("handoffExport", {});
-    return reply.value;
-  }
-
-  async importState(state: Contracts.PortableSessionState): Promise<void> {
-    await this.control.callOp("handoffImport", { state }, randomUUID());
-  }
-
-  async pause(reason: Contracts.HandoffReason = "manual"): Promise<{ state: Contracts.HandoffState }> {
-    const reply = await this.control.callOp("handoffPause", { reason }, randomUUID());
-    return reply.value;
-  }
-
-  async resume(updatedState?: Contracts.PortableSessionState): Promise<{ state: Contracts.HandoffState }> {
-    const reply = await this.control.callOp(
-      "handoffResume",
-      updatedState ? { updatedState } : {},
-      randomUUID(),
-    );
-    return reply.value;
-  }
-
-  async cancel(): Promise<{ state: Contracts.HandoffState }> {
-    const reply = await this.control.callOp("handoffCancel", {}, randomUUID());
-    return reply.value;
-  }
-}
-
-function remoteActions(
-  control: RemoteBrowserControl,
-  setExchanges: (exchanges: Contracts.CapturedApiExchange[]) => void,
-): Pick<SessionOpsFacade, "act" | "run"> {
+function remoteHandoff(control: RemoteBrowserControl): SessionHandoff {
+  const value = async <K extends Contracts.OpName>(op: K, args: Contracts.OpMap[K]["args"], key?: string) =>
+    (await control.callOp(op, args, key)).value;
   return {
-    async act(step, options) {
-      let wireOptions: Omit<Contracts.ActOptions, "signal"> | undefined;
-      if (options) {
-        const { signal: _signal, ...rest } = options;
-        wireOptions = { ...rest, throwOnRefusal: false };
-      }
-      const key = options?.idempotencyKey ?? randomUUID();
-      const reply = await control.callOp(
-        "act",
-        { step, ...(wireOptions ? { options: wireOptions } : {}) },
-        key,
-      );
-      if (reply.value.snapshot) {
-        reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
-      }
-      if (options?.throwOnRefusal && reply.value.effect === "refused") {
-        const reason = (reply.value.evidence.reason ?? "target_not_found") as Contracts.ActionRefusalReason;
-        throw new ActionRefusalError(reason, reply.value.error ?? `Action refused (${reason})`);
-      }
-      return reply.value;
+    get state() {
+      return control.meta.handoffState;
     },
-    async run(steps, options) {
-      let wireOptions: Omit<Contracts.BatchRunOptions, "signal"> | undefined;
-      if (options) {
-        const { signal: _signal, ...rest } = options;
-        wireOptions = { ...rest, throwOnRefusal: false };
-      }
-      const key = options?.idempotencyKey ?? randomUUID();
-      const reply = await control.callOp(
-        "run",
-        { steps, ...(wireOptions ? { options: wireOptions } : {}) },
-        key,
-      );
-      setExchanges(reply.value.apiExchanges ?? []);
-      if (reply.value.snapshot) {
-        reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
-      }
-      if (options?.throwOnRefusal && reply.value.effect === "refused") {
-        const reason = (reply.value.evidence?.reason ?? "target_not_found") as Contracts.ActionRefusalReason;
-        throw new ActionRefusalError(reason, reply.value.detail ?? `Batch refused (${reason})`);
-      }
-      return reply.value;
+    events: () => [...(control.meta.recentHandoffEvents ?? [])],
+    detect: () => value("handoffDetect", {}),
+    exportState: () => value("handoffExport", {}),
+    importState: async (state) => {
+      await value("handoffImport", { state }, randomUUID());
     },
+    pause: (reason = "manual") => value("handoffPause", { reason }, randomUUID()),
+    resume: (updatedState) => value("handoffResume", updatedState ? { updatedState } : {}, randomUUID()),
+    cancel: () => value("handoffCancel", {}, randomUUID()),
   };
 }
 
+/** Sends `act`/`run` with `throwOnRefusal` off on the wire, then applies it to the reply locally. */
+async function remoteAction<K extends "act" | "run">(
+  control: RemoteBrowserControl,
+  op: K,
+  payload: { step: Contracts.ActionStep } | { steps: readonly Contracts.ActionStep[] },
+  options: (Contracts.ActOptions & Contracts.BatchRunOptions) | undefined,
+  onReply?: (value: Contracts.OpReply<K>["value"]) => void,
+): Promise<Contracts.OpReply<K>["value"]> {
+  let wireOptions: object | undefined;
+  if (options) {
+    const { signal: _signal, ...rest } = options;
+    wireOptions = { ...rest, throwOnRefusal: false };
+  }
+  const args = { ...payload, ...(wireOptions ? { options: wireOptions } : {}) } as Contracts.OpMap[K]["args"];
+  const reply = await control.callOp(op, args, options?.idempotencyKey ?? randomUUID());
+  onReply?.(reply.value);
+  const value = reply.value as Contracts.ActReceipt | Contracts.BatchActionReceipt;
+  if (value.snapshot) value.snapshot = attachSnapshotHelpers(value.snapshot);
+  if (options?.throwOnRefusal && value.effect === "refused") {
+    const reason = (value.evidence?.reason ?? "target_not_found") as Contracts.ActionRefusalReason;
+    const detail =
+      op === "act" ? (value as Contracts.ActReceipt).error : (value as Contracts.BatchActionReceipt).detail;
+    throw new ActionRefusalError(
+      reason,
+      detail ?? `${op === "act" ? "Action" : "Batch"} refused (${reason})`,
+    );
+  }
+  return reply.value;
+}
+
+const throws = (op: string) => (): never => {
+  throw new UnsupportedRemoteOperationError(op);
+};
+const rejects = (op: string) => () => Promise.reject(new UnsupportedRemoteOperationError(op));
+
 export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOpsFacade {
-  const remoteHandoff = new RemoteHandoffController(control);
+  const handoff = remoteHandoff(control);
   let lastApiExchanges: Contracts.CapturedApiExchange[] = [];
 
   const ops: SessionOpsFacade = {
     isRemote: true,
-    get downloadDirectory() {
-      return null;
-    },
-    get recordingDirectory() {
-      return null;
-    },
+    downloadDirectory: null,
+    recordingDirectory: null,
     get humanInteractionSeq() {
       return control.meta.humanInteractionSeq;
     },
@@ -204,15 +158,9 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       const reply = await control.callOp("snapshot", options, randomUUID());
       return attachSnapshotHelpers(reply.value);
     },
-    dialogs() {
-      throw new UnsupportedRemoteOperationError("dialogs");
-    },
-    setDialogPolicy() {
-      throw new UnsupportedRemoteOperationError("setDialogPolicy");
-    },
-    async cookieHeader() {
-      throw new UnsupportedRemoteOperationError("cookieHeader");
-    },
+    dialogs: throws("dialogs"),
+    setDialogPolicy: throws("setDialogPolicy"),
+    cookieHeader: rejects("cookieHeader"),
     // The daemon's snapshot op advances the agent's snapshot id and diff baseline, which would turn pinned
     // acts stale, so remote watch refuses until the wire has a read-only snapshot op.
     watch(options) {
@@ -221,9 +169,7 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       );
       return watchSession({ snapshot: () => Promise.reject(refusal) }, options);
     },
-    startTraceRecording() {
-      throw new UnsupportedRemoteOperationError("startTraceRecording");
-    },
+    startTraceRecording: throws("startTraceRecording"),
     async tabs() {
       return (await control.callOp("tabList", {})).value;
     },
@@ -243,9 +189,11 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     async closeTab(targetId) {
       await control.callOp("tabClose", { targetId }, randomUUID());
     },
-    ...remoteActions(control, (exchanges) => {
-      lastApiExchanges = exchanges;
-    }),
+    act: (step, options) => remoteAction(control, "act", { step }, options),
+    run: (steps, options) =>
+      remoteAction(control, "run", { steps }, options, (value) => {
+        lastApiExchanges = value.apiExchanges ?? [];
+      }),
     // Run script strictly in the caller's own trust domain (never inside the shared daemon).
     script: (code, options) => executeSandboxedScript(ops, code, options),
     receipts: () => control.networkReceipts(),
@@ -260,37 +208,18 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     },
     async exportApiSpec() {
       const reply = await control.callOp("exportApiSpec", {});
-      const spec: Contracts.ExportedApiSpec = {
-        ...reply.value,
-        toWebMcpTools: () => toWebMcpTools(reply.value),
-      };
-      return spec;
+      return { ...reply.value, toWebMcpTools: () => toWebMcpTools(reply.value) };
     },
-    async detectHandoff() {
-      const reply = await control.callOp("handoffDetect", {});
-      return reply.value;
-    },
-    handoff: () => remoteHandoff,
-    async enableDownloads() {
-      throw new UnsupportedRemoteOperationError("enableDownloads");
-    },
-    async waitForDownload() {
-      throw new UnsupportedRemoteOperationError("waitForDownload");
-    },
+    detectHandoff: () => handoff.detect(),
+    handoff: () => handoff,
+    enableDownloads: rejects("enableDownloads"),
+    waitForDownload: rejects("waitForDownload"),
     downloads: () => [],
     screenshot: () => control.screenshot(),
-    async startRecording() {
-      throw new UnsupportedRemoteOperationError("startRecording");
-    },
-    async stopRecording() {
-      throw new UnsupportedRemoteOperationError("stopRecording");
-    },
-    exportRecording() {
-      throw new UnsupportedRemoteOperationError("exportRecording");
-    },
-    recordingManifest() {
-      throw new UnsupportedRemoteOperationError("recordingManifest");
-    },
+    startRecording: rejects("startRecording"),
+    stopRecording: rejects("stopRecording"),
+    exportRecording: throws("exportRecording"),
+    recordingManifest: throws("recordingManifest"),
     async issueSignedReceipt(options) {
       // Strictly client-side Ed25519 signing: privateKeyPem & caller records NEVER cross the wire!
       const preparedReply = await control.callOp("prepareReceipt", {
@@ -306,12 +235,8 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       });
     },
     flightTrace: () => control.flightTrace(),
-    async captureProfileData() {
-      throw new UnsupportedRemoteOperationError("captureProfileData");
-    },
-    async restoreProfileData() {
-      throw new UnsupportedRemoteOperationError("restoreProfileData");
-    },
+    captureProfileData: rejects("captureProfileData"),
+    restoreProfileData: rejects("restoreProfileData"),
     recordHumanInteraction: () => control.meta.humanInteractionSeq,
     close: () => control.close(),
   };

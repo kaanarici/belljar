@@ -199,6 +199,12 @@ export class SessionEndpoints {
       ownsControl = true;
     }
 
+    const closeTarget = async () => {
+      if (ownsControl)
+        await targetControl
+          .close()
+          .catch(() => debuglog("belljar")("session-endpoints: Target cleanup failed"));
+    };
     const effectiveDeadline =
       options.ttlMs !== undefined
         ? Math.min(this.lease.deadlineMs, token.expiresAtMs, Date.now() + options.ttlMs)
@@ -219,22 +225,14 @@ export class SessionEndpoints {
         ...(options.onAudit ? { onAudit: options.onAudit } : {}),
       });
     } catch (error) {
-      if (ownsControl) {
-        await targetControl
-          .close()
-          .catch(() => debuglog("belljar")("session-endpoints: Target cleanup failed"));
-      }
+      await closeTarget();
       throw error;
     }
 
     const closeEndpoint = async (): Promise<void> => {
       this.endpointClosers.delete(closeEndpoint);
       await bridge.close();
-      if (ownsControl) {
-        await targetControl
-          .close()
-          .catch(() => debuglog("belljar")("session-endpoints: Target cleanup failed"));
-      }
+      await closeTarget();
     };
     this.endpointClosers.add(closeEndpoint);
 

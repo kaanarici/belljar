@@ -21,7 +21,7 @@ async function openLiveStream(
   leaseId: string,
   token: string,
 ): Promise<Response> {
-  const auth = manager.authorizeLiveView(leaseId, token);
+  const auth = manager.access.authorizeLiveView(leaseId, token);
   const encoder = new TextEncoder();
   let open = true;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -87,7 +87,7 @@ async function openLiveStream(
       }
       heartbeat = setInterval(() => {
         try {
-          manager.authorizeLiveView(leaseId, token);
+          manager.access.authorizeLiveView(leaseId, token);
           write(": ping\n\n");
         } catch {
           stop();
@@ -125,8 +125,8 @@ export async function handleLiveRoute(
     return openLiveStream(manager, leaseId, token ?? "");
   }
   if (req.method === "GET" && subPath === "/live/frame") {
-    const frame = await manager.authorizeLiveView(leaseId, token).runtime.liveFrame();
-    manager.authorizeLiveView(leaseId, token);
+    const frame = await manager.access.authorizeLiveView(leaseId, token).runtime.liveFrame();
+    manager.access.authorizeLiveView(leaseId, token);
     if (!frame) return new Response(null, { status: 204, headers: { "x-request-id": requestId } });
     return new Response(Buffer.from(frame.data, "base64"), {
       status: 200,
@@ -134,7 +134,7 @@ export async function handleLiveRoute(
     });
   }
   if (req.method === "POST" && subPath === "/live/input") {
-    const auth = manager.authorizeLiveView(leaseId, token);
+    const auth = manager.access.authorizeLiveView(leaseId, token);
     if (auth.mode !== "interactive") {
       throw new DaemonHttpError(403, "forbidden", "live_view_watch_only");
     }
@@ -142,7 +142,7 @@ export async function handleLiveRoute(
     if (!decoded.ok) {
       throw new DaemonHttpError(400, "bad_request", decoded.reason);
     }
-    const { runtime } = manager.authorizeLiveView(leaseId, token);
+    const { runtime } = manager.access.authorizeLiveView(leaseId, token);
     const humanInteractionSeq = await runtime.dispatchHumanInput(decoded.value);
     return makeJsonResponse(200, { ok: true, humanInteractionSeq }, requestId);
   }

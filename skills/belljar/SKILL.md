@@ -43,6 +43,8 @@ belljar browse hover @e9
 belljar browse back
 belljar browse scroll 600
 belljar browse act '{"op":"upload","target":"@e5","files":["/abs/path/report.pdf"]}'
+belljar browse status                   # lease, handoff state, tabs, unsupported features
+belljar browse capabilities             # each session feature: yes, or no with the reason
 belljar browse close
 ```
 
@@ -72,6 +74,8 @@ console.log(receipt.effect, receipt.snapshot?.tree);
 ```
 
 Steps for `act()`: `goto`, `click`, `hover`, `fill`, `type`, `select`, `press`, `scroll`, `back`, `forward`, `upload`, `waitFor`, `extract`, `eval`. `session.run([...steps])` runs a batch with one receipt.
+
+`session.capabilities()` reports transport (`local` or `remote`), role, capability and `readOnly`, plus whether each feature (`watch`, recordings, downloads, uploads, dialogs, cookies, raw CDP, Playwright mode, live view, handoff, profiles, tabs, fork, humanize, request hooks, secrets) works on this session and the reason when it does not. Check it before reaching for a local-only feature on a remote session.
 
 Errors are typed: `EgressRefusedError`, `ActionRefusalError` (with `reason`), `LeaseRefusedError` (`outcome`, `reason`, `retryAfterMs`), `SessionClosedError` (`reason`, for example `gate_ended`).
 
@@ -128,7 +132,7 @@ Replay matches by role and name and fails closed when the page drifts. Inspect a
 { "mcpServers": { "belljar": { "command": "bun", "args": ["/abs/path/to/belljar/packages/cli/src/cli.ts", "mcp"] } } }
 ```
 
-Tools: `browser_open` (pass `allow`), `browser_snapshot`, `browser_act`, `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_yield` (human review), `browser_call` (discovered tools), `browser_sessions`, `browser_close`.
+Tools: `browser_open` (pass `allow`), `browser_snapshot`, `browser_act`, `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_yield` (human review), `browser_call` (discovered tools), `browser_sessions`, `browser_capabilities`, `browser_close`.
 
 ## Playwright escape hatch
 

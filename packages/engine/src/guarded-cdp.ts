@@ -35,6 +35,23 @@ const GUARDED_READ_ONLY_BROWSER_METHODS = new Set<string>([
   "Target.getBrowserContexts",
 ]);
 
+type GuardedState = Pick<
+  ControlState,
+  | "cdp"
+  | "role"
+  | "capability"
+  | "leaseId"
+  | "sessionId"
+  | "ownedSessions"
+  | "networkEnabled"
+  | "socketGuardActive"
+  | "secretVault"
+  | "ensureOpen"
+  | "assertMutationAllowed"
+  | "ensureNetworkEnabled"
+  | "addUnsubscriber"
+>;
+
 export interface GuardedCdpSendOptions {
   scope?: "session" | "browser";
   sessionId?: string;
@@ -42,7 +59,7 @@ export interface GuardedCdpSendOptions {
 }
 
 export function dispatchGuardedCdp<T extends Record<string, unknown> = Record<string, unknown>>(
-  ctx: ControlState,
+  ctx: GuardedState,
   method: string,
   params?: Record<string, unknown>,
   options: GuardedCdpSendOptions = {},
@@ -100,7 +117,7 @@ export function dispatchGuardedCdp<T extends Record<string, unknown> = Record<st
 }
 
 export function subscribeGuardedEvents(
-  ctx: ControlState,
+  ctx: GuardedState,
   handler: (method: string, params: Record<string, unknown>, sessionId?: string) => void,
   options: {
     method?: string;
@@ -138,6 +155,6 @@ export function subscribeGuardedEvents(
     active = false;
     rawOff();
   };
-  ctx.unsubscribers.push(unsubscribe);
+  ctx.addUnsubscriber(unsubscribe);
   return unsubscribe;
 }

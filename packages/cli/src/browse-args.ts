@@ -26,6 +26,8 @@ export function browseUsage(): string {
     "  handoff [--reason manual|auth_required|interactive_challenge|security_block]",
     "  resume",
     "  export-api --out <path>            Write observed JSON endpoints as an API spec",
+    "  status                             Lease, handoff state, tab count and unsupported features",
+    "  capabilities                       Which session features work here, and why others do not",
     "  close                              Retire the lease",
     "  ls                                 List saved sessions in the runtime dir",
     "",
@@ -69,6 +71,8 @@ const BROWSE_SUBCOMMAND_SPECS = {
   resume: command(false),
   handoff: command(false, { reason: stringFlag }),
   "export-api": outputFile,
+  status: command(false),
+  capabilities: command(false),
   close: command(false),
   ls: command(false),
 };

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { canonicalWireJson, normalizeSessionStealth } from "@belljar/contracts";
+import { canonicalWireJson, mergeSessionPersona, normalizeSessionStealth } from "@belljar/contracts";
 import { resolveMergedPersona, resolveUpstreamProxyWithGeo } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-policy.ts";
@@ -116,6 +116,7 @@ export class LeaseCreator {
           status: 201,
           reply: {
             handle: existing.leaseId,
+            bootId: this.ctx.bootId,
             acquired: existing.acquired,
             status: {
               leaseId: existing.leaseId,
@@ -171,25 +172,24 @@ export class LeaseCreator {
     }
 
     const { persona: personaInput, humanize } = normalizeSessionStealth(body);
-    let resolvedPersona: Contracts.ResolvedPersona | undefined;
-    let renderProfile: Contracts.RenderProfile = body.renderProfile ?? this.defaultRenderProfile;
-    if (personaInput !== undefined) {
-      const isLinuxMicrovm = cap.isolation === "microvm_single_use";
-      const defaultMode = cap.renderModes.includes(this.defaultRenderProfile.mode)
-        ? this.defaultRenderProfile.mode
-        : (cap.renderModes[0] ?? "headless-new");
-      const mode = body.renderProfile?.mode ?? defaultMode;
-      const personaProxy = await resolveUpstreamProxyWithGeo(this.defaultUpstreamProxy);
-      this.hostClosedCheck();
-      const merged = resolveMergedPersona(personaInput, body.renderProfile, {
-        mode,
-        hostPlatform: isLinuxMicrovm ? "linux" : process.platform,
-        hostArch: isLinuxMicrovm ? "x64" : process.arch,
-        ...(personaProxy ? { upstreamProxy: personaProxy } : {}),
-      });
-      renderProfile = merged.renderProfile;
-      resolvedPersona = merged.persona;
-    }
+    const microvm = cap.isolation === "microvm_single_use";
+    const fallbackMode = cap.renderModes.includes(this.defaultRenderProfile.mode)
+      ? this.defaultRenderProfile.mode
+      : (cap.renderModes[0] ?? "headless-new");
+    const merged = await mergeSessionPersona(
+      personaInput,
+      body.renderProfile,
+      {
+        mode: body.renderProfile?.mode ?? fallbackMode,
+        hostPlatform: microvm ? "linux" : process.platform,
+        hostArch: microvm ? "x64" : process.arch,
+        upstreamProxy: this.defaultUpstreamProxy,
+      },
+      { resolveMergedPersona, resolveUpstreamProxyWithGeo },
+    );
+    if (merged) this.hostClosedCheck();
+    const resolvedPersona = merged?.persona;
+    const renderProfile = merged?.renderProfile ?? body.renderProfile ?? this.defaultRenderProfile;
     if (!cap.renderModes.includes(renderProfile.mode)) {
       throw new DaemonHttpError(400, "bad_request", "render_mode_unsupported");
     }

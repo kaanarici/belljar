@@ -145,7 +145,7 @@ async function serveNodeRequest(
     if (!decoded.ok) {
       return makeErrorResponse(400, "bad_request", requestId, { reason: decoded.reason });
     }
-    const result = await manager.createLease({
+    const result = await manager.creator.createLease({
       actor,
       idempotencyKey,
       body: decoded.value,
@@ -195,7 +195,7 @@ async function serveLeaseRequest(
     }
     const waitMs = parseBoundedWaitMs(url.searchParams.get("waitMs"), 0, WIRE_LIMITS.MAX_GET_WAIT_MS);
     const includeOwner = url.searchParams.get("include") === "owner";
-    const statusObj = await manager.getLeaseStatus({
+    const statusObj = await manager.access.getLeaseStatus({
       leaseId,
       ...(apiKey ? { apiKey } : {}),
       ...(grantResult?.ok ? { grant: grantResult.grant } : {}),
@@ -236,7 +236,7 @@ async function serveLeaseRequest(
     const decoded = decodeControlRequest(await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
     if (!decoded.ok) throw badRequest(decoded.reason);
     const idempotencyKey = req.headers.get("idempotency-key")?.trim() || undefined;
-    const result = await manager.handleControl({
+    const result = await manager.access.handleControl({
       leaseId,
       generation,
       grant: verified.grant,
@@ -260,7 +260,7 @@ async function serveLeaseRequest(
     const decoded = decodeOpRequest(await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
     if (!decoded.ok) throw badRequest(decoded.reason);
     const idempotencyKey = req.headers.get("idempotency-key")?.trim() || undefined;
-    const reply = await manager.dispatchOp({
+    const reply = await manager.access.dispatchOp({
       leaseId,
       generation,
       rawToken: token,
@@ -283,7 +283,7 @@ async function serveLeaseResource(
 ) {
   // 8. Lease-scoped files: downloads (read), uploads and encrypted profile save (full)
   if (req.method === "GET" && subPath === "/downloads") {
-    const downloads = manager.listDownloads(leaseId, extractBearerToken(req));
+    const downloads = manager.access.listDownloads(leaseId, extractBearerToken(req));
     return makeJsonResponse(200, { downloads }, requestId);
   }
   if (req.method === "GET" && subPath.startsWith("/downloads/")) {
@@ -293,7 +293,7 @@ async function serveLeaseResource(
     } catch {
       throw badRequest("invalid_filename");
     }
-    const file = manager.resolveDownload(leaseId, extractBearerToken(req), filename);
+    const file = manager.access.resolveDownload(leaseId, extractBearerToken(req), filename);
     return new Response(Bun.file(file.path), {
       status: 200,
       headers: {
@@ -308,14 +308,14 @@ async function serveLeaseResource(
   }
   if (req.method === "POST" && subPath === "/uploads") {
     const token = extractBearerToken(req);
-    manager.authorizeLeaseFiles(leaseId, token, "full");
+    manager.access.authorizeLeaseFiles(leaseId, token, "full");
     const body = decodeStrictBody(await readBoundedJson(req, MAX_UPLOAD_JSON_BYTES), [
       "filename",
       "contentBase64",
     ]);
     if (typeof body.filename !== "string") throw badRequest("invalid_filename");
     if (typeof body.contentBase64 !== "string") throw badRequest("invalid_base64");
-    const receipt = manager.writeUpload(leaseId, token, body.filename, body.contentBase64);
+    const receipt = manager.access.writeUpload(leaseId, token, body.filename, body.contentBase64);
     return makeJsonResponse(201, receipt, requestId);
   }
   if (req.method === "POST" && subPath === "/profile/save") {
@@ -332,7 +332,7 @@ async function serveLeaseResource(
     ) {
       throw badRequest("invalid_expectedVersion");
     }
-    const metadata = await manager.saveProfile(leaseId, token, {
+    const metadata = await manager.access.saveProfile(leaseId, token, {
       ...decodeProfileRequest(body.profileId, body.allowedOrigins),
       ...(expectedVersion !== undefined ? { expectedVersion } : {}),
     });
@@ -352,7 +352,7 @@ async function serveLeaseResource(
       normalizedSubPath === "/cdp/json/list" ||
       normalizedSubPath === "/cdp/json")
   ) {
-    const { gateway } = await manager.getOrCreateCdpGateway(leaseId, requireBearer(req));
+    const { gateway } = await manager.access.getOrCreateCdpGateway(leaseId, requireBearer(req));
     const publicWsUrl = `${toPublicWsOrigin(req)}${HTTP_V1_ROUTES.leaseCdpWs(leaseId)}`;
     const payload =
       normalizedSubPath === "/cdp/json/version"
@@ -362,7 +362,7 @@ async function serveLeaseResource(
   }
 
   if (req.method === "GET" && subPath === "/cdp/ws") {
-    const { gateway } = await manager.getOrCreateCdpGateway(leaseId, requireBearer(req));
+    const { gateway } = await manager.access.getOrCreateCdpGateway(leaseId, requireBearer(req));
     const upgraded = srv.upgrade(req, { data: { gateway } });
     if (upgraded) return undefined;
     return makeErrorResponse(400, "bad_request", requestId, { reason: "websocket_upgrade_required" });

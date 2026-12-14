@@ -4,6 +4,7 @@ import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
 import { resolve } from "node:path";
+import { describeSessionCapabilities } from "@belljar/contracts";
 import { type BelljarBrowser, UnsupportedRemoteOperationError } from "@belljar/sdk";
 import { createMcpHandler, DEFAULT_MCP_TTL_MS } from "../src/mcp.ts";
 
@@ -76,6 +77,12 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
         return {
           lease: { deadlineMs },
           ...(personaSummary ? { persona: personaSummary } : {}),
+          capabilities: () =>
+            describeSessionCapabilities({
+              transport: opts.remote ? "remote" : "local",
+              role: "owner",
+              capability: "full",
+            }),
           goto: async (url: string) => {
             await ctl.gotoGate;
             return { url, status: 200, receipt: { outcome: "ok" } };

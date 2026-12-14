@@ -352,10 +352,6 @@ export class DaemonJournal {
   }
 
   markRetired(leaseId: string, receipt: RetirementReceipt, nowMs = Date.now()): void {
-    this.recordRetirement(leaseId, receipt, nowMs);
-  }
-
-  recordRetirement(leaseId: string, receipt: RetirementReceipt, nowMs = Date.now()): void {
     const sanitized = sanitizeRetirementReceipt(receipt);
     const json = JSON.stringify(sanitized);
     this.db

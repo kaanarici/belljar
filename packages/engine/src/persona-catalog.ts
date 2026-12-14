@@ -54,6 +54,21 @@ export interface HardwareVariant {
   readonly platform: PersonaPlatformSpec;
 }
 
+function macPlatform(platformVersion: string): PersonaPlatformSpec {
+  return {
+    os: "macos",
+    navigatorPlatform: "MacIntel",
+    uaPlatform: "macOS",
+    platformVersion,
+    architecture: "arm",
+    bitness: "64",
+    model: "",
+    mobile: false,
+    userAgentTemplate:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36",
+  };
+}
+
 export const MACOS_VARIANTS: readonly HardwareVariant[] = [
   {
     id: "macos-mbp14",
@@ -64,18 +79,7 @@ export const MACOS_VARIANTS: readonly HardwareVariant[] = [
     expectedDeviceMemoryGb: 8,
     expectedGpuClass: "apple-metal",
     maxTouchPoints: 0,
-    platform: {
-      os: "macos",
-      navigatorPlatform: "MacIntel",
-      uaPlatform: "macOS",
-      platformVersion: "15.3.0",
-      architecture: "arm",
-      bitness: "64",
-      model: "",
-      mobile: false,
-      userAgentTemplate:
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36",
-    },
+    platform: macPlatform("15.3.0"),
   },
   {
     id: "macos-mba13",
@@ -86,18 +90,7 @@ export const MACOS_VARIANTS: readonly HardwareVariant[] = [
     expectedDeviceMemoryGb: 8,
     expectedGpuClass: "apple-metal",
     maxTouchPoints: 0,
-    platform: {
-      os: "macos",
-      navigatorPlatform: "MacIntel",
-      uaPlatform: "macOS",
-      platformVersion: "15.2.0",
-      architecture: "arm",
-      bitness: "64",
-      model: "",
-      mobile: false,
-      userAgentTemplate:
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36",
-    },
+    platform: macPlatform("15.2.0"),
   },
   {
     id: "macos-mbp16",
@@ -108,18 +101,7 @@ export const MACOS_VARIANTS: readonly HardwareVariant[] = [
     expectedDeviceMemoryGb: 8,
     expectedGpuClass: "apple-metal",
     maxTouchPoints: 0,
-    platform: {
-      os: "macos",
-      navigatorPlatform: "MacIntel",
-      uaPlatform: "macOS",
-      platformVersion: "15.4.0",
-      architecture: "arm",
-      bitness: "64",
-      model: "",
-      mobile: false,
-      userAgentTemplate:
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36",
-    },
+    platform: macPlatform("15.4.0"),
   },
 ];
 

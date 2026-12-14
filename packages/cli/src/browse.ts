@@ -4,7 +4,12 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { canonicalWireJson } from "@belljar/contracts";
+import {
+  canonicalWireJson,
+  describeSessionCapabilities,
+  SESSION_FEATURES,
+  summarizeSessionCapabilities,
+} from "@belljar/contracts";
 import { getTrimmedString } from "./args.ts";
 import { type BrowseRequest, browseUsage, parseBrowse } from "./browse-args.ts";
 import { retireCursor } from "./browse-daemon.ts";
@@ -90,7 +95,38 @@ async function useSession(command: BrowseRequest) {
     );
   }
 
+  // `browse` always drives the daemon over HTTP with the full owner grant from `open`.
+  const capabilities = describeSessionCapabilities({
+    transport: "remote",
+    role: "owner",
+    capability: "full",
+  });
+  if (sub === "capabilities") {
+    const text = SESSION_FEATURES.map((f) => {
+      const support = capabilities.features[f];
+      return `${f.padEnd(20)}${support.supported ? "yes" : `no (${support.reason})`}`;
+    });
+    return success({ capabilities }, text.join("\n"));
+  }
   const runOp = createRunner(command, cursor, bearer, effectiveEndpoint);
+  if (sub === "status") {
+    const res = await runOp("tabList", {}, false);
+    if (!res.ok) return res.exitCode;
+    const { meta, value: tabs } = res.reply;
+    const expiresInMs = Math.max(0, cursor.deadlineMs - Date.now());
+    return success(
+      {
+        leaseId: cursor.leaseId,
+        generation: cursor.generation,
+        endpoint: effectiveEndpoint,
+        expiresInMs,
+        handoffState: meta.handoffState,
+        tabs: tabs.length,
+        capabilities: summarizeSessionCapabilities(capabilities),
+      },
+      `Session "${sessionName}" lease=${cursor.leaseId} gen=${cursor.generation} expiresIn=${Math.round(expiresInMs / 1000)}s handoff=${meta.handoffState} tabs=${tabs.length}`,
+    );
+  }
   if (sub === "snapshot") {
     const diff = values.diff === true;
     const interactive = values.interactive === true;

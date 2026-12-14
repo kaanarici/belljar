@@ -1,15 +1,16 @@
+import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { dialogEvents, installDialogHandler, setDialogPolicy } from "./control-dialogs.ts";
 import { installFetchInterceptor } from "./control-fetch.ts";
 import * as ControlFrames from "./control-frames.ts";
-import { capitalizeResourceType, installNetworkListeners } from "./control-network.ts";
+import { installNetworkListeners } from "./control-network.ts";
 import { ControlState, type QuietBrowserControlOptions } from "./control-state.ts";
 import { closeTab, listTabs, openTab, switchTab } from "./control-tabs.ts";
 import { dispatchGuardedCdp, type GuardedCdpSendOptions, subscribeGuardedEvents } from "./guarded-cdp.ts";
 import { navigate } from "./navigation.ts";
 import { buildReadOnlyProbeExpression, type ReadOnlyDomProbe } from "./read-only-probes.ts";
 import { SharedScreencast } from "./screencast-hub.ts";
-import { BROWSER_WORKER_AUTO_ATTACH, REQUEST_HOOK_PATTERNS } from "./target-policy.ts";
+import { BROWSER_WORKER_AUTO_ATTACH } from "./target-policy.ts";
 
 export interface GuardedControlBridge {
   /** CDP session of the lease's active tab; follows `switchTab`/`openTab`. */
@@ -83,66 +84,34 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
 
   private async initialize(): Promise<void> {
     const state = this.#state;
+    const sid = state.sessionId;
     installNetworkListeners(state);
-    ControlFrames.installFrameTracking(state);
+    ControlFrames.installChildTargets(state);
     if (this.role === "owner" && this.capability !== "read") installDialogHandler(state);
     // Enable ONLY Page and Network; NEVER Runtime.enable!
-    if (state.preEnabled) state.networkEnabled.add(this.sessionId);
+    if (state.preEnabled) state.networkEnabled.add(sid);
     const enableCalls: Promise<unknown>[] = state.preEnabled
       ? []
-      : [
-          state.cdp.send("Page.enable", undefined, this.sessionId),
-          state.ensureNetworkEnabled(this.sessionId),
-        ];
-
-    for (const type of state.egressPolicy.stripResourceTypes ?? []) {
-      state.baseFetchPatterns.push({
-        resourceType: capitalizeResourceType(type),
-        requestStage: "Request",
-      });
-    }
-    if (state.interceptsEveryRequest) state.baseFetchPatterns.push(...REQUEST_HOOK_PATTERNS);
-    if (!state.egressPolicy.followOffsiteRedirects) {
-      state.baseFetchPatterns.push({
-        urlPattern: "https://*",
-        requestStage: "Response",
-      });
-    }
-    state.fetchPatterns.push(...state.baseFetchPatterns);
+      : [state.cdp.send("Page.enable", undefined, sid), state.ensureNetworkEnabled(sid)];
     if (state.fetchPatterns.length > 0) {
       installFetchInterceptor(state);
-      enableCalls.push(state.cdp.send("Fetch.enable", { patterns: state.fetchPatterns }, this.sessionId));
+      enableCalls.push(state.cdp.send("Fetch.enable", { patterns: state.fetchPatterns }, sid));
     }
     if (this.role === "owner" && (state.interceptsEveryRequest || (state.identity && state.renderProfile))) {
       ControlFrames.installBrowserWorkerGuard(state);
       enableCalls.push(
-        state.cdp.send("Target.setAutoAttach", BROWSER_WORKER_AUTO_ATTACH).then(
-          () => {},
-          () => {},
-        ),
+        state.cdp
+          .send("Target.setAutoAttach", BROWSER_WORKER_AUTO_ATTACH)
+          .catch(() => debuglog("belljar")("control: Browser worker auto-attach unavailable")),
       );
     }
     if (state.readOnly) {
-      ControlFrames.installReadOnlyChildGuard(state);
-      enableCalls.push(state.armReadOnlyPage(this.sessionId));
+      enableCalls.push(state.armReadOnlyPage(sid));
     } else {
-      if (state.secretVault) enableCalls.push(state.armSocketGuard(this.sessionId));
-      if (this.role === "owner") enableCalls.push(state.armFrameAutoAttach(this.sessionId));
+      if (state.secretVault) enableCalls.push(state.armSocketGuard(sid));
+      if (this.role === "owner") enableCalls.push(state.armFrameAutoAttach(sid));
     }
-
-    if (!state.mainFrameId) {
-      enableCalls.push(
-        state.cdp
-          .getMainFrameId(this.sessionId)
-          .then((frameId) => {
-            if (!state.mainFrameId) {
-              state.mainFrameId = frameId;
-            }
-          })
-          .catch(() => {}),
-      );
-    }
-
+    enableCalls.push(state.mainFrame().catch(() => debuglog("belljar")("control: Main frame unavailable")));
     await Promise.all(enableCalls);
   }
 
@@ -155,17 +124,13 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     const state = this.#state;
     state.ensureOpen();
     state.assertMutationAllowed("Fetch.enable");
-    state.requestHook = fn;
-    state.fetchPatterns.length = 0;
-    state.fetchPatterns.push(
-      ...state.baseFetchPatterns,
-      ...(fn && !state.interceptsEveryRequest ? REQUEST_HOOK_PATTERNS : []),
-    );
+    state.setRequestHook(fn);
     installFetchInterceptor(state);
+    const patterns = state.fetchPatterns;
     await Promise.all(
       [...state.ownedSessions].map((sid) =>
-        state.fetchPatterns.length > 0
-          ? state.cdp.send("Fetch.enable", { patterns: state.fetchPatterns }, sid)
+        patterns.length > 0
+          ? state.cdp.send("Fetch.enable", { patterns }, sid)
           : state.cdp.send("Fetch.disable", undefined, sid),
       ),
     );
@@ -205,7 +170,8 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   }
 
   getLastMainDocumentHeaders(): Record<string, string> | undefined {
-    return this.#state.lastMainDocumentHeaders ? { ...this.#state.lastMainDocumentHeaders } : undefined;
+    const headers = this.#state.lastMainDocumentHeaders;
+    return headers ? { ...headers } : undefined;
   }
 
   get isClosed(): boolean {
@@ -213,16 +179,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   }
 
   onClose(listener: () => void): () => void {
-    if (this.#state.closed) {
-      try {
-        listener();
-      } catch {}
-      return () => {};
-    }
-    this.#state.closeListeners.add(listener);
-    return () => {
-      this.#state.closeListeners.delete(listener);
-    };
+    return this.#state.onClose(listener);
   }
 
   assertControlActive(): void {
@@ -377,21 +334,8 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   }
 
   async close(): Promise<void> {
-    const state = this.#state;
-    if (state.closed || state.closing) return;
-    state.closing = true;
-    if (this.#screencast) await this.#screencast.close().catch(() => {});
-    state.closed = true;
-    state.requestHook = null;
-    for (const off of state.unsubscribers) off();
-    state.unsubscribers.length = 0;
-    state.inFlight.clear();
-    const listeners = [...state.closeListeners];
-    state.closeListeners.clear();
-    for (const listener of listeners) {
-      try {
-        listener();
-      } catch {}
-    }
+    if (!this.#state.beginClose()) return;
+    await this.#screencast?.close().catch(() => debuglog("belljar")("control: Screencast close failed"));
+    this.#state.finishClose();
   }
 }

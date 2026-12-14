@@ -225,36 +225,22 @@ export class UpstreamProxyPool {
     const excludeVendors = options.excludeVendors;
     const allowCooledFallback = options.allowCooledFallback ?? true;
 
-    for (let offset = 0; offset < count; offset++) {
-      const idx = (this.nextCursor + offset) % count;
-      if (excludeIndices?.has(idx)) continue;
-      const entry = this.#exits[idx];
-      if (!entry) continue;
-      if (excludeVendors?.has(entry.vendor)) continue;
-      const domainCooldownUntil = this.getDomainCooldownUntil(entry, domainKey, nowMs);
-      if (entry.cooldownUntilMs <= nowMs && domainCooldownUntil <= nowMs) {
-        this.nextCursor = (idx + 1) % count;
-        return { index: entry.index, label: entry.label, vendor: entry.vendor, config: entry.config };
-      }
-    }
-
-    if (!allowCooledFallback) {
-      return null;
-    }
-
+    // First exit in cursor order that is off cooldown; otherwise (when allowed) the one that recovers soonest.
     let best: InternalExitState | null = null;
     let bestEffectiveUntil = Number.POSITIVE_INFINITY;
     for (let offset = 0; offset < count; offset++) {
       const idx = (this.nextCursor + offset) % count;
-      if (excludeIndices?.has(idx)) continue;
       const entry = this.#exits[idx];
-      if (!entry) continue;
-      if (excludeVendors?.has(entry.vendor)) continue;
+      if (!entry || excludeIndices?.has(idx) || excludeVendors?.has(entry.vendor)) continue;
       const effectiveUntil = Math.max(
         entry.cooldownUntilMs,
         this.getDomainCooldownUntil(entry, domainKey, nowMs),
       );
-      if (!best || effectiveUntil < bestEffectiveUntil) {
+      if (effectiveUntil <= nowMs) {
+        best = entry;
+        break;
+      }
+      if (allowCooledFallback && effectiveUntil < bestEffectiveUntil) {
         best = entry;
         bestEffectiveUntil = effectiveUntil;
       }

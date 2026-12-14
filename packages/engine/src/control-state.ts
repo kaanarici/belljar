@@ -3,7 +3,7 @@ import type * as Contracts from "@belljar/contracts";
 import { ControlAuthError, createEmptyResourceByteMap, TabError } from "@belljar/contracts";
 import { CdpProtocolError, type QuietCdpClient } from "./cdp.ts";
 import { MAX_RECEIPTS_PER_LEASE } from "./egress/broker-state.ts";
-import { BoundedRing, type HostEgressBroker, type SecretVault } from "./egress.ts";
+import { BoundedRing, type HostEgressBroker, redactHeaders, type SecretVault } from "./egress.ts";
 import type { CoherentIdentity } from "./identity.ts";
 import * as TargetPolicy from "./target-policy.ts";
 
@@ -46,6 +46,12 @@ interface TrackedCdpRequest {
   contentType?: string;
 }
 
+/** The active tab at one moment. Async work commits tab state only while its ticket still holds. */
+export interface TabTicket {
+  readonly sessionId: string;
+  readonly epoch: number;
+}
+
 export interface QuietBrowserControlOptions {
   leaseId: string;
   principalId: string;
@@ -72,6 +78,14 @@ export interface QuietBrowserControlOptions {
   /** How native JS dialogs are answered (default `dismiss`); see `JavaScriptDialogPolicy`. */
   dialogPolicy?: Contracts.JavaScriptDialogPolicy;
 }
+
+type FetchPattern = Readonly<Record<string, unknown>>;
+
+/**
+ * Lease control state. It alone writes the active tab, its main-document facts, and the open/closing/closed
+ * lifecycle; helpers get those through fenced transitions, so a late callback from a background tab, a
+ * superseded switch, or a `close()` racing `switchTab()` can never update the wrong tab.
+ */
 export class ControlState {
   readonly leaseId: string;
   readonly generation: number;
@@ -79,28 +93,22 @@ export class ControlState {
   readonly role: Contracts.ControlRole;
   readonly tokenId?: string;
   readonly tokenHash?: string;
-
   readonly principalId: string;
   readonly deadlineMs: number;
-  cdp: QuietCdpClient;
-  sessionId: string;
+  readonly cdp: QuietCdpClient;
   /** Every tab session this control attached, keyed by targetId; all keep Fetch/Network custody. */
   readonly tabSessions = new Map<string, string>();
   readonly ownedSessions = new Set<string>();
-  /** OOPIF and worker sessions auto-attached under a read-only policy; their requests run the same Fetch gate. */
+  /** OOPIF and worker sessions auto-attached under lease tabs; guarded ones run the same Fetch gate. */
   readonly childSessions = new Set<string>();
   /** Dedicated and shared worker sessions tracked so nested workers also receive paused identity overrides. */
   readonly workerSessions = new Set<string>();
   readonly readOnly: boolean;
   readonly activeTabListeners = new Set<(previousSessionId: string) => void>();
-  activeTargetId?: string;
-  browserContextId?: string;
   identitySeed?: TabIdentitySeed;
-  readonly fetchPatterns: Array<Record<string, unknown>> = [];
-  readonly baseFetchPatterns: Array<Record<string, unknown>> = [];
+  readonly baseFetchPatterns: FetchPattern[] = [];
   readonly stripTypes: ReadonlySet<Contracts.ResourceType>;
   fetchInterceptorInstalled = false;
-  requestHook: Contracts.RequestHookHandler | null = null;
   readonly preEnabled: boolean;
   readonly broker: HostEgressBroker;
   readonly egressPolicy: Contracts.EgressPolicy;
@@ -120,22 +128,29 @@ export class ControlState {
   /** Cross-origin iframe sessions by CDP session id. */
   readonly frames = new Map<string, FrameRecord>();
   nextFrameIndex = 1;
-
   readonly startedAtMs = Date.now();
   readonly actions: Contracts.ActionReceipt[] = [];
   readonly cdpReceipts = new BoundedRing<Contracts.NetworkReceipt>(MAX_RECEIPTS_PER_LEASE);
   readonly cdpBytes: Record<Contracts.ResourceType, number> = createEmptyResourceByteMap();
   readonly inFlight = new Map<string, TrackedCdpRequest>();
   inFlightOverflow = 0;
-  readonly unsubscribers: Array<() => void> = [];
-  readonly closeListeners = new Set<() => void>();
-  mainFrameId?: string;
-  lastMainDocumentStatus?: number;
-  lastMainDocumentHeaders?: Record<string, string>;
-  blockedNavRedirectReason?: string;
-  lastTerminalOutcome: Contracts.TerminalOutcome = "ok";
-  closed = false;
-  closing = false;
+
+  #sessionId: string;
+  #epoch = 0;
+  #switchSeq = 0;
+  #activeTargetId?: string;
+  #browserContextId?: string;
+  #fetchPatterns: readonly FetchPattern[];
+  #requestHook: Contracts.RequestHookHandler | null = null;
+  #mainFrameId?: string;
+  #lastMainDocumentStatus?: number;
+  #lastMainDocumentHeaders?: Record<string, string>;
+  #blockedNavRedirectReason?: string;
+  #lastTerminalOutcome: Contracts.TerminalOutcome = "ok";
+  #closing = false;
+  #closed = false;
+  readonly #unsubscribers: Array<() => void> = [];
+  readonly #closeListeners = new Set<() => void>();
 
   constructor(options: QuietBrowserControlOptions) {
     this.leaseId = options.leaseId;
@@ -147,10 +162,10 @@ export class ControlState {
     this.tokenHash = options.tokenHash;
     this.deadlineMs = options.deadlineMs;
     this.cdp = options.cdp;
-    this.sessionId = options.sessionId;
+    this.#sessionId = options.sessionId;
     this.ownedSessions.add(options.sessionId);
     this.preEnabled = Boolean(options.preEnabled);
-    this.mainFrameId = options.initialMainFrameId;
+    this.#mainFrameId = options.initialMainFrameId;
     this.broker = options.broker;
     this.egressPolicy = options.egressPolicy;
     this.stripTypes = new Set(options.egressPolicy.stripResourceTypes ?? []);
@@ -163,6 +178,46 @@ export class ControlState {
     this.secretVault = options.secretVault;
     this.onExfilAttempt = options.onExfilAttempt;
     this.dialogPolicy = options.dialogPolicy ?? "dismiss";
+    for (const type of this.stripTypes) {
+      const resourceType = type.charAt(0).toUpperCase() + type.slice(1);
+      this.baseFetchPatterns.push({ resourceType, requestStage: "Request" });
+    }
+    if (this.interceptsEveryRequest) this.baseFetchPatterns.push(...TargetPolicy.REQUEST_HOOK_PATTERNS);
+    if (!options.egressPolicy.followOffsiteRedirects) {
+      this.baseFetchPatterns.push({ urlPattern: "https://*", requestStage: "Response" });
+    }
+    this.#fetchPatterns = [...this.baseFetchPatterns];
+  }
+
+  get sessionId(): string {
+    return this.#sessionId;
+  }
+  get activeTargetId(): string | undefined {
+    return this.#activeTargetId;
+  }
+  get mainFrameId(): string | undefined {
+    return this.#mainFrameId;
+  }
+  get lastMainDocumentStatus(): number | undefined {
+    return this.#lastMainDocumentStatus;
+  }
+  get lastMainDocumentHeaders(): Readonly<Record<string, string>> | undefined {
+    return this.#lastMainDocumentHeaders;
+  }
+  get lastTerminalOutcome(): Contracts.TerminalOutcome {
+    return this.#lastTerminalOutcome;
+  }
+  get fetchPatterns(): readonly FetchPattern[] {
+    return this.#fetchPatterns;
+  }
+  get requestHook(): Contracts.RequestHookHandler | null {
+    return this.#requestHook;
+  }
+  get closed(): boolean {
+    return this.#closed;
+  }
+  get closing(): boolean {
+    return this.#closing;
   }
 
   /** The vault tripwire and a read-only policy both need every http(s) request paused. */
@@ -173,6 +228,136 @@ export class ControlState {
   /** Read-only, or secrets registered: WebSockets are limited and the Network domain must stay enabled. */
   get socketGuardActive(): boolean {
     return this.readOnly || (this.secretVault?.size ?? 0) > 0;
+  }
+
+  ticket(): TabTicket {
+    return { sessionId: this.#sessionId, epoch: this.#epoch };
+  }
+
+  isCurrent(ticket: TabTicket): boolean {
+    return ticket.epoch === this.#epoch && ticket.sessionId === this.#sessionId;
+  }
+
+  /** Starts a tab switch; only the most recently started one may activate. */
+  beginTabSwitch(): number {
+    return ++this.#switchSeq;
+  }
+
+  adoptTab(targetId: string, sessionId: string): void {
+    this.ownedSessions.add(sessionId);
+    this.tabSessions.set(targetId, sessionId);
+  }
+
+  /**
+   * The only writer of the active tab. Refused once close begins; a no-op for a switch superseded by a later
+   * one. A session change bumps the epoch and drops the previous tab's main-document facts.
+   */
+  activateTab(targetId: string, sessionId: string, switchSeq: number): void {
+    if (this.#closing || this.#closed) throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
+    if (switchSeq !== this.#switchSeq) return;
+    this.#activeTargetId = targetId;
+    if (sessionId === this.#sessionId) return;
+    const previous = this.#sessionId;
+    this.#sessionId = sessionId;
+    this.#epoch += 1;
+    this.#mainFrameId = undefined;
+    this.#lastMainDocumentStatus = undefined;
+    this.#lastMainDocumentHeaders = undefined;
+    this.#blockedNavRedirectReason = undefined;
+    for (const listener of [...this.activeTabListeners]) listener(previous);
+  }
+
+  /** Forgets a detached tab or child session. The active tab's session is never dropped. */
+  detachSession(sessionId: string): void {
+    if (sessionId === this.#sessionId) return;
+    for (const [targetId, sid] of this.tabSessions) if (sid === sessionId) this.tabSessions.delete(targetId);
+    for (const set of [this.ownedSessions, this.childSessions, this.workerSessions, this.networkEnabled]) {
+      set.delete(sessionId);
+    }
+    this.frames.delete(sessionId);
+    this.socketRules.delete(sessionId);
+  }
+
+  /** Clears the active tab's last document and blocked redirect, and pins the navigation to this tab. */
+  beginNavigation(): TabTicket {
+    this.#lastMainDocumentStatus = undefined;
+    this.#blockedNavRedirectReason = undefined;
+    return this.ticket();
+  }
+
+  setMainFrame(frameId: string, at: TabTicket): void {
+    if (this.isCurrent(at)) this.#mainFrameId = frameId;
+  }
+
+  /** A main-frame document response on `sessionId`; ignored unless that is still the active tab. */
+  recordMainDocument(
+    sessionId: string,
+    frameId: string | undefined,
+    status: number,
+    headers: Record<string, string>,
+  ): void {
+    if (sessionId !== this.#sessionId || (this.#mainFrameId && frameId && frameId !== this.#mainFrameId))
+      return;
+    this.#lastMainDocumentStatus = status;
+    this.#lastMainDocumentHeaders = redactHeaders(headers);
+  }
+
+  /** Records a refused document redirect on the active tab; returns false for any other session. */
+  recordBlockedNavRedirect(sessionId: string, reason: string): boolean {
+    if (sessionId !== this.#sessionId) return false;
+    this.#blockedNavRedirectReason = reason;
+    return true;
+  }
+
+  blockedRedirectFor(at: TabTicket): string | undefined {
+    return this.isCurrent(at) ? this.#blockedNavRedirectReason : undefined;
+  }
+
+  recordTerminalOutcome(receipt: Contracts.ActionReceipt): void {
+    this.#lastTerminalOutcome = receipt.outcome;
+    this.actions.push(receipt);
+  }
+
+  setRequestHook(fn: Contracts.RequestHookHandler | null): void {
+    this.#requestHook = fn;
+    const hook = fn && !this.interceptsEveryRequest ? TargetPolicy.REQUEST_HOOK_PATTERNS : [];
+    this.#fetchPatterns = [...this.baseFetchPatterns, ...hook];
+  }
+
+  /** Registers teardown work; once closed, it runs at once so nothing outlives the control. */
+  addUnsubscriber(...offs: Array<() => void>): void {
+    if (this.#closed) for (const off of offs) off();
+    else this.#unsubscribers.push(...offs);
+  }
+
+  onClose(listener: () => void): () => void {
+    if (!this.#closed) {
+      this.#closeListeners.add(listener);
+      return () => this.#closeListeners.delete(listener);
+    }
+    try {
+      listener();
+    } catch (error) {
+      debuglog("belljar")(`control-state: close listener failed: ${String(error)}`);
+    }
+    return () => {};
+  }
+
+  /** Returns false when close already began. From here on no tab switch can commit. */
+  beginClose(): boolean {
+    if (this.#closing || this.#closed) return false;
+    this.#closing = true;
+    return true;
+  }
+
+  finishClose(): void {
+    this.#closed = true;
+    this.#requestHook = null;
+    for (const off of this.#unsubscribers.splice(0)) off();
+    this.inFlight.clear();
+    const listeners = [...this.#closeListeners];
+    this.#closeListeners.clear();
+    for (const listener of listeners) this.onClose(listener);
   }
 
   ensureNetworkEnabled(sid: string): Promise<void> {
@@ -222,16 +407,25 @@ export class ControlState {
     await Promise.all([
       this.armSocketGuard(sid),
       this.cdp.send("Network.setBypassServiceWorker", { bypass: true }, sid),
-      this.cdp.send("Target.setAutoAttach", TargetPolicy.READ_ONLY_CHILD_AUTO_ATTACH, sid),
+      this.cdp.send("Target.setAutoAttach", TargetPolicy.CHILD_AUTO_ATTACH, sid),
     ]);
   }
 
   /** Best effort: a browser without flat iframe auto-attach just keeps cross-origin frames opaque. */
   armFrameAutoAttach(sid: string): Promise<void> {
     return this.cdp
-      .send("Target.setAutoAttach", TargetPolicy.FRAME_AUTO_ATTACH, sid)
+      .send("Target.setAutoAttach", TargetPolicy.CHILD_AUTO_ATTACH, sid)
       .then(() => {})
       .catch(() => debuglog("belljar")("control-state: Frame auto-attach unavailable"));
+  }
+
+  /** The active tab's main frame id, resolved once; an answer for a tab no longer active is not kept. */
+  async mainFrame(): Promise<string> {
+    if (this.#mainFrameId) return this.#mainFrameId;
+    const at = this.ticket();
+    const frameId = await this.cdp.getMainFrameId(at.sessionId);
+    if (this.isCurrent(at)) this.#mainFrameId ??= frameId;
+    return frameId;
   }
 
   evalInternalReadOnly<T = unknown>(expression: string): Promise<T> {
@@ -241,24 +435,20 @@ export class ControlState {
 
   /** Isolated eval in the active tab's main frame, reusing the tracked frame id instead of a `Page.getFrameTree` per call. */
   async evalInMainFrame<T>(expression: string): Promise<T> {
-    const sessionId = this.sessionId;
-    let frameId = this.mainFrameId;
-    if (!frameId) {
-      frameId = await this.cdp.getMainFrameId(sessionId);
-      if (this.sessionId === sessionId) this.mainFrameId ??= frameId;
-    }
+    const at = this.ticket();
+    const frameId = await this.mainFrame();
     try {
-      return await this.cdp.evaluateIsolated<T>(sessionId, expression, frameId);
+      return await this.cdp.evaluateIsolated<T>(at.sessionId, expression, frameId);
     } catch (error) {
       // A stale frame id fails at world creation, before the expression runs, so re-resolving is safe.
       if (!(error instanceof CdpProtocolError && error.method === "Page.createIsolatedWorld")) throw error;
-      if (this.sessionId === sessionId && this.mainFrameId === frameId) this.mainFrameId = undefined;
-      return this.cdp.evaluateIsolated<T>(sessionId, expression);
+      if (this.isCurrent(at) && this.#mainFrameId === frameId) this.#mainFrameId = undefined;
+      return this.cdp.evaluateIsolated<T>(at.sessionId, expression);
     }
   }
 
   ensureOpen(): void {
-    if (this.closed) {
+    if (this.#closed) {
       throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
     }
     this.assertActive();
@@ -282,33 +472,18 @@ export class ControlState {
   }
 
   async ensureTabContext(): Promise<string> {
-    if (this.browserContextId) return this.browserContextId;
+    if (this.#browserContextId) return this.#browserContextId;
+    const sessionId = this.#sessionId;
     const { targetInfo } = await this.cdp.send<{ targetInfo: CdpTargetInfo }>(
       "Target.getTargetInfo",
       undefined,
-      this.sessionId,
+      sessionId,
     );
     if (!targetInfo.browserContextId) throw new TabError("tab_not_found", "lease browser context unknown");
     this.ensureOpen();
-    this.activeTargetId ??= targetInfo.targetId;
-    this.tabSessions.set(targetInfo.targetId, this.sessionId);
-    this.browserContextId = targetInfo.browserContextId;
+    this.#activeTargetId ??= targetInfo.targetId;
+    this.tabSessions.set(targetInfo.targetId, sessionId);
+    this.#browserContextId = targetInfo.browserContextId;
     return targetInfo.browserContextId;
-  }
-
-  pushCdpReceipt(receipt: Contracts.NetworkReceipt): void {
-    const vault = this.secretVault;
-    if (!vault || vault.size === 0) {
-      this.cdpReceipts.push(receipt);
-      return;
-    }
-    const scrub = (headers: Record<string, string>): Record<string, string> =>
-      Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, vault.redact(v)]));
-    this.cdpReceipts.push({
-      ...receipt,
-      url: vault.redact(receipt.url),
-      requestHeaders: scrub(receipt.requestHeaders),
-      responseHeaders: scrub(receipt.responseHeaders),
-    });
   }
 }

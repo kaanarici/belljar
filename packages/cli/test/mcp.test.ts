@@ -97,6 +97,7 @@ describe("MCP handler protocol", () => {
         "browser_yield",
         "browser_call",
         "browser_sessions",
+        "browser_capabilities",
         "browser_close",
       ]);
       const byName = new Map(tools.map((t) => [t.name, t]));
@@ -122,6 +123,7 @@ describe("MCP handler protocol", () => {
         "browser_network_request",
         "browser_detect_handoff",
         "browser_sessions",
+        "browser_capabilities",
       ]) {
         expect(byName.get(name)?.annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
       }
@@ -304,6 +306,18 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       }>;
       expect(sessionsList).toHaveLength(1);
       expect(sessionsList[0]?.sessionId).toBe(sessionId);
+      // Local MCP sessions run on the built-in provider: every feature is available, none listed unsupported.
+      const localMode = {
+        transport: "local",
+        role: "owner",
+        capability: "full",
+        readOnly: false,
+        unsupported: {},
+      };
+      expect(opened.capabilities).toEqual(localMode);
+      expect(sessionsList[0]).toMatchObject({ capabilities: localMode });
+      const caps = toolJson(await client.call("browser_capabilities", { sessionId }));
+      expect(caps).toMatchObject({ transport: "local", features: { watch: { supported: true } } });
 
       expect(openedTree).toContain("idle");
       const focused = await client.call("browser_snapshot", { sessionId, interactive: true });

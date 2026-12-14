@@ -186,6 +186,28 @@ export function buildPersonaUserAgent(
   return buildCleanChromeUserAgent(major, hostPlatform);
 }
 
+/**
+ * `--screen-info` for a render profile: the single owner of screen geometry defaults (desktop screens are at
+ * least 1440x900 with a menu-bar work-area inset; mobile screens match the viewport).
+ */
+export function buildScreenInfoArg(profile: RenderProfile, desktopWorkAreaTop = 25): string {
+  const width = profile.viewport?.width ?? 1280;
+  const height = profile.viewport?.height ?? 720;
+  const screen = profile.screen;
+  return buildChromeScreenInfoArg(
+    screen?.width ?? (profile.mobile ? width : Math.max(1440, width)),
+    screen?.height ?? (profile.mobile ? height : Math.max(900, height)),
+    screen?.workAreaTop ?? (profile.mobile ? 0 : desktopWorkAreaTop),
+    {
+      workAreaLeft: screen?.workAreaLeft,
+      workAreaRight: screen?.workAreaRight,
+      workAreaBottom: screen?.workAreaBottom,
+      devicePixelRatio: profile.viewport?.deviceScaleFactor,
+      colorDepth: screen?.colorDepth,
+    },
+  );
+}
+
 export interface ChromeScreenInfoOptions {
   workAreaLeft?: number;
   workAreaRight?: number;

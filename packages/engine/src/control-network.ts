@@ -4,184 +4,216 @@ import type { ControlState } from "./control-state.ts";
 import { parseTargetUrl, redactHeaders, redactUrl } from "./egress.ts";
 
 const MAX_INFLIGHT_REQUESTS = 1000;
+const RESOURCE_TYPES: ReadonlySet<string> = new Set<Contracts.ResourceType>([
+  "document",
+  "xhr",
+  "fetch",
+  "script",
+  "stylesheet",
+  "image",
+  "font",
+  "media",
+]);
 
 export function mapCdpResourceType(raw: unknown): Contracts.ResourceType {
   const value = String(raw ?? "").toLowerCase();
-  if (value === "document") return "document";
-  if (value === "xhr") return "xhr";
-  if (value === "fetch") return "fetch";
-  if (value === "script") return "script";
-  if (value === "stylesheet") return "stylesheet";
-  if (value === "image") return "image";
-  if (value === "font") return "font";
-  if (value === "media") return "media";
-  return "other";
+  return RESOURCE_TYPES.has(value) ? (value as Contracts.ResourceType) : "other";
 }
 
-export function capitalizeResourceType(t: "image" | "media" | "font"): string {
-  if (t === "image") return "Image";
-  if (t === "media") return "Media";
-  return "Font";
+type ReceiptState = Pick<ControlState, "leaseId" | "generation" | "secretVault" | "cdpReceipts">;
+
+export function pushCdpReceipt(
+  ctx: ReceiptState,
+  fields: Omit<Contracts.NetworkReceipt, "leaseId" | "generation">,
+): void {
+  const receipt = { ...fields, leaseId: ctx.leaseId, generation: ctx.generation };
+  const vault = ctx.secretVault;
+  if (!vault || vault.size === 0) {
+    ctx.cdpReceipts.push(receipt);
+    return;
+  }
+  const scrub = (headers: Record<string, string>): Record<string, string> =>
+    Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, vault.redact(v)]));
+  ctx.cdpReceipts.push({
+    ...receipt,
+    url: vault.redact(receipt.url),
+    requestHeaders: scrub(receipt.requestHeaders),
+    responseHeaders: scrub(receipt.responseHeaders),
+  });
 }
 
-function trackNetworkRequests(ctx: ControlState) {
-  return ctx.cdp.on("Network.requestWillBeSent", (params, sid) => {
-    if (sid === undefined || !ctx.ownedSessions.has(sid)) return;
-    const requestId = String(params.requestId ?? "");
-    const req = params.request as
-      | { url?: string; method?: string; headers?: Record<string, string> }
-      | undefined;
-    if (!requestId || !req?.url) return;
-    const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
-    const parsed = parseTargetUrl(req.url);
-    const safeUrl = redactUrl(req.url);
-    const resourceType = mapCdpResourceType(params.type);
+/** Records a request Belljar refused before it left the browser. */
+export function pushRefusal(
+  ctx: ReceiptState,
+  r: {
+    requestId: string;
+    method: string | undefined;
+    url: string;
+    resourceType: Contracts.ResourceType;
+    blockedReason: string;
+    status?: number;
+    requestHeaders: Record<string, string> | undefined;
+    responseHeaders?: Record<string, string>;
+  },
+): void {
+  const parsed = parseTargetUrl(r.url);
+  pushCdpReceipt(ctx, {
+    requestId: r.requestId,
+    method: r.method ?? "GET",
+    url: redactUrl(r.url),
+    origin: parsed?.origin ?? "",
+    host: parsed?.hostname ?? "",
+    resourceType: r.resourceType,
+    ...(r.status !== undefined ? { status: r.status } : {}),
+    allowed: false,
+    blockedReason: r.blockedReason,
+    bytesSent: 0,
+    bytesReceived: 0,
+    startedAtMs: Date.now(),
+    durationMs: 0,
+    requestHeaders: redactHeaders(r.requestHeaders ?? {}),
+    responseHeaders: redactHeaders(r.responseHeaders ?? {}),
+  });
+}
 
-    if (!ctx.egressPolicy.followOffsiteRedirects && params.redirectResponse) {
-      const redirectRes = params.redirectResponse as { url?: string } | undefined;
-      const fromParsed = redirectRes?.url ? parseTargetUrl(redirectRes.url) : null;
-      if (fromParsed && parsed && fromParsed.origin !== parsed.origin) {
-        if (resourceType === "document" && sid === ctx.sessionId) {
-          ctx.blockedNavRedirectReason = "offsite_redirect_blocked";
-          void ctx.cdp
-            .send("Page.stopLoading", undefined, sid)
-            .catch(() => debuglog("belljar")("control-network: Could not stop loading"));
-        }
-        ctx.pushCdpReceipt({
-          requestId: `${requestId}-redirect`,
-          leaseId: ctx.leaseId,
-          generation: ctx.generation,
-          method: req.method ?? "GET",
-          url: redactUrl(redirectRes?.url ?? req.url),
-          origin: fromParsed.origin,
-          host: fromParsed.hostname,
-          resourceType,
-          status: 403,
-          allowed: false,
-          blockedReason: "offsite_redirect_blocked",
-          bytesSent: 0,
-          bytesReceived: 0,
-          startedAtMs: Date.now(),
-          durationMs: 0,
-          requestHeaders: redactHeaders(req.headers ?? {}),
-          responseHeaders: {},
-        });
+/** CDP events write tab state only through `ControlState`, which ignores any session but the active one. */
+type NetworkState = Pick<
+  ControlState,
+  | "cdp"
+  | "ownedSessions"
+  | "egressPolicy"
+  | "inFlight"
+  | "inFlightOverflow"
+  | "cdpBytes"
+  | "ticket"
+  | "setMainFrame"
+  | "recordMainDocument"
+  | "recordBlockedNavRedirect"
+  | "detachSession"
+  | "leaseId"
+  | "generation"
+  | "secretVault"
+  | "cdpReceipts"
+  | "addUnsubscriber"
+>;
+
+function trackRequest(ctx: NetworkState, params: Record<string, unknown>, sid: string): void {
+  const requestId = String(params.requestId ?? "");
+  const req = params.request as
+    | { url?: string; method?: string; headers?: Record<string, string> }
+    | undefined;
+  if (!requestId || !req?.url) return;
+  const parsed = parseTargetUrl(req.url);
+  const resourceType = mapCdpResourceType(params.type);
+  const redirectFrom = (params.redirectResponse as { url?: string } | undefined)?.url;
+  if (!ctx.egressPolicy.followOffsiteRedirects && redirectFrom) {
+    const fromParsed = parseTargetUrl(redirectFrom);
+    if (fromParsed && parsed && fromParsed.origin !== parsed.origin) {
+      if (resourceType === "document" && ctx.recordBlockedNavRedirect(sid, "offsite_redirect_blocked")) {
+        void ctx.cdp
+          .send("Page.stopLoading", undefined, sid)
+          .catch(() => debuglog("belljar")("control-network: Could not stop loading"));
       }
+      pushRefusal(ctx, {
+        requestId: `${requestId}-redirect`,
+        method: req.method,
+        url: redirectFrom,
+        resourceType,
+        status: 403,
+        blockedReason: "offsite_redirect_blocked",
+        requestHeaders: req.headers,
+      });
     }
-
-    if (ctx.inFlight.size >= MAX_INFLIGHT_REQUESTS && !ctx.inFlight.has(requestId)) {
-      ctx.inFlightOverflow += 1;
-      return;
-    }
-    ctx.inFlight.set(requestId, {
-      requestId,
-      ...(frameId ? { frameId } : {}),
-      method: req.method ?? "GET",
-      url: safeUrl,
-      origin: parsed?.origin ?? "",
-      host: parsed?.hostname ?? "",
-      resourceType,
-      startedAtMs: Date.now(),
-      requestHeaders: redactHeaders(req.headers ?? {}),
-      responseHeaders: {},
-    });
+  }
+  if (ctx.inFlight.size >= MAX_INFLIGHT_REQUESTS && !ctx.inFlight.has(requestId)) {
+    ctx.inFlightOverflow += 1;
+    return;
+  }
+  ctx.inFlight.set(requestId, {
+    requestId,
+    ...(typeof params.frameId === "string" ? { frameId: params.frameId } : {}),
+    method: req.method ?? "GET",
+    url: redactUrl(req.url),
+    origin: parsed?.origin ?? "",
+    host: parsed?.hostname ?? "",
+    resourceType,
+    startedAtMs: Date.now(),
+    requestHeaders: redactHeaders(req.headers ?? {}),
+    responseHeaders: {},
   });
 }
-export function installNetworkListeners(ctx: ControlState): void {
-  const offFrameNav = ctx.cdp.on("Page.frameNavigated", (params, sid) => {
-    if (sid !== ctx.sessionId) return;
-    const frame = params.frame as { id?: string; parentId?: string } | undefined;
-    if (frame?.id && !frame.parentId) {
-      ctx.mainFrameId = frame.id;
-    }
-  });
-  const offReq = trackNetworkRequests(ctx);
-  const offRes = ctx.cdp.on("Network.responseReceived", (params, sid) => {
-    if (sid === undefined || !ctx.ownedSessions.has(sid)) return;
-    const requestId = String(params.requestId ?? "");
-    const tracked = ctx.inFlight.get(requestId);
-    const res = params.response as
-      | { status?: number; headers?: Record<string, string>; mimeType?: string }
-      | undefined;
-    if (!res) return;
-    const frameId = typeof params.frameId === "string" ? params.frameId : tracked?.frameId;
-    const resourceType = tracked?.resourceType ?? mapCdpResourceType(params.type);
-    if (tracked) {
-      tracked.status = res.status;
-      tracked.responseHeaders = redactHeaders(res.headers ?? {});
-      tracked.contentType = res.mimeType;
-    }
-    const isMainFrame =
-      sid === ctx.sessionId && (!ctx.mainFrameId || !frameId || frameId === ctx.mainFrameId);
-    if (resourceType === "document" && typeof res.status === "number" && isMainFrame) {
-      ctx.lastMainDocumentStatus = res.status;
-      ctx.lastMainDocumentHeaders = redactHeaders(res.headers ?? {});
-    }
-  });
-  const offDone = ctx.cdp.on("Network.loadingFinished", (params, sid) => {
-    if (sid === undefined || !ctx.ownedSessions.has(sid)) return;
-    const requestId = String(params.requestId ?? "");
-    const tracked = ctx.inFlight.get(requestId);
-    if (!tracked) return;
-    ctx.inFlight.delete(requestId);
-    const bytesReceived = typeof params.encodedDataLength === "number" ? params.encodedDataLength : 0;
-    ctx.cdpBytes[tracked.resourceType] += bytesReceived;
-    ctx.pushCdpReceipt({
-      requestId,
-      leaseId: ctx.leaseId,
-      generation: ctx.generation,
-      method: tracked.method,
-      url: tracked.url,
-      origin: tracked.origin,
-      host: tracked.host,
-      resourceType: tracked.resourceType,
-      ...(tracked.status !== undefined ? { status: tracked.status } : {}),
-      allowed: true,
-      bytesSent: 0,
-      bytesReceived,
-      startedAtMs: tracked.startedAtMs,
-      durationMs: Math.max(0, Date.now() - tracked.startedAtMs),
-      requestHeaders: tracked.requestHeaders,
-      responseHeaders: tracked.responseHeaders,
-      ...(tracked.contentType
-        ? { bodyMeta: { contentType: tracked.contentType, contentLength: bytesReceived } }
-        : {}),
-    });
-  });
-  const offFail = ctx.cdp.on("Network.loadingFailed", (params, sid) => {
-    if (sid === undefined || !ctx.ownedSessions.has(sid)) return;
-    const requestId = String(params.requestId ?? "");
-    const tracked = ctx.inFlight.get(requestId);
-    if (!tracked) return;
-    ctx.inFlight.delete(requestId);
-    const errorText = typeof params.errorText === "string" ? params.errorText : "network_error";
-    ctx.pushCdpReceipt({
-      requestId,
-      leaseId: ctx.leaseId,
-      generation: ctx.generation,
-      method: tracked.method,
-      url: tracked.url,
-      origin: tracked.origin,
-      host: tracked.host,
-      resourceType: tracked.resourceType,
-      allowed: false,
-      blockedReason: errorText,
-      bytesSent: 0,
-      bytesReceived: 0,
-      startedAtMs: tracked.startedAtMs,
-      durationMs: Math.max(0, Date.now() - tracked.startedAtMs),
-      requestHeaders: tracked.requestHeaders,
-      responseHeaders: tracked.responseHeaders,
-    });
-  });
-  const offDetached = ctx.cdp.on("Target.detachedFromTarget", (params) => {
-    const detached = typeof params.sessionId === "string" ? params.sessionId : undefined;
-    if (!detached || detached === ctx.sessionId || !ctx.ownedSessions.has(detached)) return;
-    ctx.ownedSessions.delete(detached);
-    for (const [targetId, sid] of ctx.tabSessions) {
-      if (sid === detached) ctx.tabSessions.delete(targetId);
-    }
-  });
 
-  ctx.unsubscribers.push(offFrameNav, offReq, offRes, offDone, offFail, offDetached);
+function trackResponse(ctx: NetworkState, params: Record<string, unknown>, sid: string): void {
+  const tracked = ctx.inFlight.get(String(params.requestId ?? ""));
+  const res = params.response as
+    | { status?: number; headers?: Record<string, string>; mimeType?: string }
+    | undefined;
+  if (!res) return;
+  if (tracked) {
+    tracked.status = res.status;
+    tracked.responseHeaders = redactHeaders(res.headers ?? {});
+    tracked.contentType = res.mimeType;
+  }
+  const resourceType = tracked?.resourceType ?? mapCdpResourceType(params.type);
+  if (resourceType === "document" && typeof res.status === "number") {
+    const frameId = typeof params.frameId === "string" ? params.frameId : tracked?.frameId;
+    ctx.recordMainDocument(sid, frameId, res.status, res.headers ?? {});
+  }
+}
+
+function settleRequest(ctx: NetworkState, params: Record<string, unknown>, failed: boolean): void {
+  const requestId = String(params.requestId ?? "");
+  const tracked = ctx.inFlight.get(requestId);
+  if (!tracked) return;
+  ctx.inFlight.delete(requestId);
+  const bytesReceived =
+    !failed && typeof params.encodedDataLength === "number" ? params.encodedDataLength : 0;
+  ctx.cdpBytes[tracked.resourceType] += bytesReceived;
+  const { frameId: _frameId, status, contentType, ...base } = tracked;
+  pushCdpReceipt(ctx, {
+    ...base,
+    ...(!failed && status !== undefined ? { status } : {}),
+    allowed: !failed,
+    ...(failed
+      ? { blockedReason: typeof params.errorText === "string" ? params.errorText : "network_error" }
+      : {}),
+    bytesSent: 0,
+    bytesReceived,
+    durationMs: Math.max(0, Date.now() - tracked.startedAtMs),
+    ...(!failed && contentType ? { bodyMeta: { contentType, contentLength: bytesReceived } } : {}),
+  });
+}
+
+export function installNetworkListeners(ctx: NetworkState): void {
+  const owned =
+    (handler: (params: Record<string, unknown>, sid: string) => void) =>
+    (params: Record<string, unknown>, sid?: string) => {
+      if (sid !== undefined && ctx.ownedSessions.has(sid)) handler(params, sid);
+    };
+  ctx.addUnsubscriber(
+    ctx.cdp.on("Page.frameNavigated", (params, sid) => {
+      const frame = params.frame as { id?: string; parentId?: string } | undefined;
+      const at = ctx.ticket();
+      if (frame?.id && !frame.parentId && sid === at.sessionId) ctx.setMainFrame(frame.id, at);
+    }),
+    ctx.cdp.on(
+      "Network.requestWillBeSent",
+      owned((params, sid) => trackRequest(ctx, params, sid)),
+    ),
+    ctx.cdp.on(
+      "Network.responseReceived",
+      owned((params, sid) => trackResponse(ctx, params, sid)),
+    ),
+    ctx.cdp.on(
+      "Network.loadingFinished",
+      owned((params) => settleRequest(ctx, params, false)),
+    ),
+    ctx.cdp.on(
+      "Network.loadingFailed",
+      owned((params) => settleRequest(ctx, params, true)),
+    ),
+    ctx.cdp.on("Target.detachedFromTarget", (params) => {
+      if (typeof params.sessionId === "string") ctx.detachSession(params.sessionId);
+    }),
+  );
 }

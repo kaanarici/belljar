@@ -1,5 +1,10 @@
 import { debuglog } from "node:util";
-import { parseIfMatchGeneration, type WireErrorBody, type WireErrorCode } from "@belljar/contracts";
+import {
+  parseIfMatchGeneration,
+  readBoundedJson as readBoundedJsonResult,
+  type WireErrorBody,
+  type WireErrorCode,
+} from "@belljar/contracts";
 import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
 import * as Leases from "./leases.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -99,51 +104,11 @@ export async function readBoundedJson(req: Request, maxBytes: number): Promise<u
       .catch(() => debuglog("belljar")("http-request: Failed to cancel unsupported body"));
     throw new DaemonHttpError(415, "unsupported_media_type", "expected_application_json");
   }
-  const declaredLen = req.headers.get("content-length");
-  if (declaredLen !== null) {
-    const parsedLen = Number.parseInt(declaredLen, 10);
-    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
-      await req.body
-        ?.cancel("payload_too_large")
-        .catch(() => debuglog("belljar")("http-request: Failed to cancel oversized body"));
-      throw new DaemonHttpError(413, "payload_too_large", "request_body_too_large");
-    }
-  }
-  if (!req.body) {
-    throw new DaemonHttpError(400, "bad_request", "invalid_json");
-  }
-  const reader = req.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader
-          .cancel("payload_too_large")
-          .catch(() => debuglog("belljar")("http-request: Failed to cancel oversized reader"));
-        throw new DaemonHttpError(413, "payload_too_large", "request_body_too_large");
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const buf = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    buf.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new DaemonHttpError(400, "bad_request", "invalid_json");
-  }
+  const read = await readBoundedJsonResult(req, maxBytes);
+  if (read.ok) return read.value;
+  throw read.reason === "payload_too_large"
+    ? new DaemonHttpError(413, "payload_too_large", "request_body_too_large")
+    : new DaemonHttpError(400, "bad_request", "invalid_json");
 }
 
 export function parseBoundedWaitMs(raw: string | null, defaultMs: number, maxMs: number): number {

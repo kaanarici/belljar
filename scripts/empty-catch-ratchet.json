@@ -16,7 +16,6 @@
     "packages/daemon/src/leases.ts": 1,
     "packages/engine/src/cdp.ts": 1,
     "packages/engine/src/chrome.ts": 5,
-    "packages/engine/src/control.ts": 4,
     "packages/engine/src/egress/proxy-pool.ts": 1,
     "packages/engine/src/identity.ts": 8,
     "packages/engine/src/lease-custody.ts": 2,

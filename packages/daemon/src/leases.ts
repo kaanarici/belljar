@@ -1,14 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0
-import type { CdpGateway } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
-import type { EncryptedProfileStore, RuntimeSession } from "@belljar/runtime";
-import type { AuthenticatedApiKey, StoredGrantRecord } from "./actor-policy.ts";
+import type { EncryptedProfileStore } from "@belljar/runtime";
+import type { AuthenticatedApiKey } from "./actor-policy.ts";
 import type { DaemonAuthStore } from "./auth.ts";
 import type { DaemonJournal } from "./journal.ts";
 import { LeaseAccess } from "./lease-access.ts";
 import { LeaseCreator } from "./lease-create.ts";
-import type { LeaseDownloadEntry, LeaseUploadReceipt } from "./lease-files.ts";
-import type { ControlReply } from "./lease-grants.ts";
 import * as Lease from "./lease-model.ts";
 import { LeaseReaper, raceDeadline } from "./lease-reaper.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -67,8 +63,10 @@ export class DaemonLeaseManager {
   readonly nodeId: string;
   readonly bootId: string;
   private readonly ctx: Lease.LeaseContext;
-  private readonly creator: LeaseCreator;
-  private readonly access: LeaseAccess;
+  /** Idempotent admission: `POST /v1/leases`. */
+  readonly creator: LeaseCreator;
+  /** Grant-scoped status, control, ops, live view, CDP gateway, files, and profiles. */
+  readonly access: LeaseAccess;
   private readonly reaper: LeaseReaper;
   private readonly drainGraceMs: number;
   private readonly asyncReap: boolean;
@@ -237,107 +235,6 @@ export class DaemonLeaseManager {
         ctx.leases.delete(leaseId);
       }
     }
-  }
-
-  createLease(params: {
-    actor: AuthenticatedApiKey;
-    idempotencyKey: string;
-    body: Contracts.CreateLease;
-    profile?: Lease.LeaseProfileRequest;
-    waitMs: number;
-    signal?: AbortSignal;
-  }): Promise<{ status: 201 | 202; reply: Contracts.CreateReply }> {
-    return this.creator.createLease(params);
-  }
-
-  getLeaseStatus(params: {
-    leaseId: string;
-    apiKey?: AuthenticatedApiKey;
-    grant?: StoredGrantRecord;
-    waitMs: number;
-    includeOwner: boolean;
-    signal?: AbortSignal;
-  }): Promise<Contracts.LeaseStatus> {
-    return this.access.getLeaseStatus(params);
-  }
-
-  handleControl(params: {
-    leaseId: string;
-    generation: number;
-    grant: StoredGrantRecord;
-    request: Contracts.ControlRequest;
-    idempotencyKey?: string;
-    /** Origin the live-view `url` is built on (the daemon's public origin). */
-    publicOrigin: string;
-  }): Promise<ControlReply> {
-    return this.access.handleControl(params);
-  }
-
-  dispatchOp(params: {
-    leaseId: string;
-    generation: number;
-    rawToken: string;
-    request: Contracts.OpRequest;
-    idempotencyKey?: string;
-  }): Promise<Contracts.OpReply> {
-    return this.access.dispatchOp(params);
-  }
-
-  authorizeLiveView(
-    leaseId: string,
-    rawToken: string | undefined,
-  ): {
-    runtime: RuntimeSession;
-    grantId: string;
-    mode: Contracts.LiveViewMode;
-    expiresAtMs: number;
-    fps?: number;
-  } {
-    return this.access.authorizeLiveView(leaseId, rawToken);
-  }
-
-  getOrCreateCdpGateway(
-    leaseId: string,
-    rawToken: string,
-  ): Promise<{ gateway: CdpGateway; grant: StoredGrantRecord }> {
-    return this.access.getOrCreateCdpGateway(leaseId, rawToken);
-  }
-
-  authorizeLeaseFiles(
-    leaseId: string,
-    rawToken: string | undefined,
-    need: "read" | "full",
-  ): { managed: Lease.ManagedLease; runtime: RuntimeSession } {
-    return this.access.authorizeLeaseFiles(leaseId, rawToken, need);
-  }
-
-  listDownloads(leaseId: string, rawToken: string | undefined): LeaseDownloadEntry[] {
-    return this.access.listDownloads(leaseId, rawToken);
-  }
-
-  resolveDownload(
-    leaseId: string,
-    rawToken: string | undefined,
-    filename: string,
-  ): { path: string; bytes: number } {
-    return this.access.resolveDownload(leaseId, rawToken, filename);
-  }
-
-  writeUpload(
-    leaseId: string,
-    rawToken: string | undefined,
-    filename: string,
-    contentBase64: string,
-  ): LeaseUploadReceipt {
-    return this.access.writeUpload(leaseId, rawToken, filename, contentBase64);
-  }
-
-  saveProfile(
-    leaseId: string,
-    rawToken: string | undefined,
-    request: Lease.LeaseProfileRequest & { expectedVersion?: number },
-  ): Promise<Contracts.EncryptedProfileMetadata> {
-    return this.access.saveProfile(leaseId, rawToken, request);
   }
 
   async deleteLease(params: {

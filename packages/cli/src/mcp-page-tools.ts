@@ -1,4 +1,4 @@
-import { decodeHumanizeInput, PERSONA_PRESET_NAMES } from "@belljar/contracts";
+import { decodeHumanizeInput, PERSONA_PRESET_NAMES, summarizeSessionCapabilities } from "@belljar/contracts";
 import {
   bool,
   enumStr,
@@ -326,7 +326,7 @@ export function sessionListTools(reg: McpRegistry.SessionRegistry): ToolDef[] {
   return [
     {
       name: "browser_sessions",
-      description: "List active browser sessions.",
+      description: "List active browser sessions with the features each one cannot use.",
       inputSchema: objectSchema({}),
       annotations: readOnly("List sessions"),
       run: async () =>
@@ -336,8 +336,17 @@ export function sessionListTools(reg: McpRegistry.SessionRegistry): ToolDef[] {
             url: entry.url,
             createdAtMs: entry.createdAtMs,
             expiresInMs: McpRegistry.expiresInMs(entry),
+            capabilities: summarizeSessionCapabilities(entry.session.capabilities()),
           })),
         ),
+    },
+    {
+      name: "browser_capabilities",
+      description:
+        "Which session features work here (watch, downloads, raw CDP, handoff, ...) and why others do not.",
+      inputSchema: sessionSchema(),
+      annotations: readOnly("Session capabilities"),
+      run: reg.withSession(async (session) => textResult(session.capabilities())),
     },
     {
       name: "browser_close",

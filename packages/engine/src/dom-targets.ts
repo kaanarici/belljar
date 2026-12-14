@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-export const DOM_TARGETS = `const __belljarCollectInteractiveByBaseSig = (targetBaseSig) => {
-  const matches = [];
+/** `__belljarWalkVisible` visits every visible element (open shadow roots, same-origin iframes) in document order. */
+export const DOM_TARGETS = `const __belljarWalkVisible = (visit) => {
   const walk = (root, frameChain) => {
     if (!root) return;
     const children = __pChildren(root);
@@ -8,32 +8,32 @@ export const DOM_TARGETS = `const __belljarCollectInteractiveByBaseSig = (target
       const el = children[i];
       if (!el) continue;
       const tag = __pTag(el);
-      if (__BELLJAR_SKIP_TAGS.has(tag)) continue;
-      if (!__pVisible(el)) continue;
+      if (__BELLJAR_SKIP_TAGS.has(tag) || !__pVisible(el)) continue;
       if (tag === "IFRAME") {
         const doc = __pIframeDoc(el);
         const body = doc ? (__belljarP.docBody ? __belljarP.docBody.call(doc) : doc.body) : null;
         if (body) walk(body, frameChain.concat(el));
         continue;
       }
-      const role = __pInferRole(el);
-      if (__pIsInteractive(el, role)) {
-        const name = __pLabelFor(el);
-        if (role + "::" + name === targetBaseSig) {
-          matches.push({ el, frameChain });
-        }
-        const sr = __pShadow(el);
-        if (sr) walk(sr, frameChain);
-        continue;
-      }
+      const descend = visit(el, frameChain) !== false;
       const sr = __pShadow(el);
       if (sr) walk(sr, frameChain);
-      if (__pChildren(el).length > 0) walk(el, frameChain);
+      if (descend && __pChildren(el).length > 0) walk(el, frameChain);
     }
   };
   const body = __belljarP.docBody ? __belljarP.docBody.call(document) : document.body;
   const docEl = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
   walk(body || docEl, []);
+};
+
+const __belljarCollectInteractiveByBaseSig = (targetBaseSig) => {
+  const matches = [];
+  __belljarWalkVisible((el, frameChain) => {
+    const role = __pInferRole(el);
+    if (!__pIsInteractive(el, role)) return true;
+    if (role + "::" + __pLabelFor(el) === targetBaseSig) matches.push({ el, frameChain });
+    return false;
+  });
   return matches;
 };
 
@@ -145,50 +145,29 @@ const __belljarCollectCompatibleInputByName = (targetName, origFrameChain, origF
   const scopedMatches = [];
   let outOfScopeMatches = 0;
   if (!targetName) return { scopedMatches, outOfScopeMatches };
-  const walk = (root, frameChain) => {
-    if (!root) return;
-    const children = __pChildren(root);
-    for (let i = 0; i < children.length; i++) {
-      const el = children[i];
-      if (!el) continue;
-      const tag = __pTag(el);
-      if (__BELLJAR_SKIP_TAGS.has(tag)) continue;
-      if (!__pVisible(el)) continue;
-      if (tag === "IFRAME") {
-        const doc = __pIframeDoc(el);
-        const body = doc ? (__belljarP.docBody ? __belljarP.docBody.call(doc) : doc.body) : null;
-        if (body) walk(body, frameChain.concat(el));
-        continue;
-      }
-      const role = __pInferRole(el);
-      if (__BELLJAR_COMPATIBLE_INPUT_ROLES.has(role) && __pStrictlyVisible(el)) {
-        const name = __pLabelFor(el);
-        if (name === targetName) {
-          const sameFrame = __pSameFrameChain(frameChain, origFrameChain);
-          const candidateFormScope = __pFormScope(el);
-          const sameForm = sameFrame && __pMatchesFormScope(candidateFormScope, origFormScope);
-          const existingMeta = el[refSymbol];
-          const ownedByOtherRef = Boolean(
-            existingMeta &&
-              existingMeta.snapshotId === currentSnapshotId &&
-              existingMeta.ref &&
-              existingMeta.ref !== targetRef,
-          );
-          if (sameForm && !ownedByOtherRef) {
-            scopedMatches.push({ el, frameChain, formScope: candidateFormScope });
-          } else {
-            outOfScopeMatches += 1;
-          }
+  __belljarWalkVisible((el, frameChain) => {
+    const role = __pInferRole(el);
+    if (__BELLJAR_COMPATIBLE_INPUT_ROLES.has(role) && __pStrictlyVisible(el)) {
+      const name = __pLabelFor(el);
+      if (name === targetName) {
+        const sameFrame = __pSameFrameChain(frameChain, origFrameChain);
+        const candidateFormScope = __pFormScope(el);
+        const sameForm = sameFrame && __pMatchesFormScope(candidateFormScope, origFormScope);
+        const existingMeta = el[refSymbol];
+        const ownedByOtherRef = Boolean(
+          existingMeta &&
+            existingMeta.snapshotId === currentSnapshotId &&
+            existingMeta.ref &&
+            existingMeta.ref !== targetRef,
+        );
+        if (sameForm && !ownedByOtherRef) {
+          scopedMatches.push({ el, frameChain, formScope: candidateFormScope });
+        } else {
+          outOfScopeMatches += 1;
         }
       }
-      const sr = __pShadow(el);
-      if (sr) walk(sr, frameChain);
-      if (__pChildren(el).length > 0) walk(el, frameChain);
     }
-  };
-  const body = __belljarP.docBody ? __belljarP.docBody.call(document) : document.body;
-  const docEl = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
-  walk(body || docEl, []);
+  });
   return { scopedMatches, outOfScopeMatches };
 };
 

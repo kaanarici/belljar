@@ -3,6 +3,19 @@ import type * as Contracts from "@belljar/contracts";
 import type { ControlState } from "./control-state.ts";
 import { redactUrl } from "./egress.ts";
 
+type DialogState = Pick<
+  ControlState,
+  | "cdp"
+  | "ownedSessions"
+  | "frames"
+  | "dialogPolicy"
+  | "dialogEvents"
+  | "closed"
+  | "addUnsubscriber"
+  | "ensureOpen"
+  | "assertMutationAllowed"
+>;
+
 const MAX_DIALOG_EVENTS = 100;
 const DIALOG_HANDLER_TIMEOUT_MS = 5_000;
 const DIALOG_TYPES: ReadonlySet<string> = new Set<Contracts.JavaScriptDialogType>([
@@ -21,15 +34,16 @@ function defaultDialogDecision(
 }
 
 /** Answers every native JS dialog on a lease tab or frame so `alert`/`confirm`/`prompt` never hang an agent. */
-export function installDialogHandler(ctx: ControlState): void {
-  const off = ctx.cdp.on("Page.javascriptDialogOpening", (params, sid) => {
-    if (sid === undefined || (!ctx.ownedSessions.has(sid) && !ctx.frames.has(sid))) return;
-    void answerDialog(ctx, sid, params);
-  });
-  ctx.unsubscribers.push(off);
+export function installDialogHandler(ctx: DialogState): void {
+  ctx.addUnsubscriber(
+    ctx.cdp.on("Page.javascriptDialogOpening", (params, sid) => {
+      if (sid !== undefined && (ctx.ownedSessions.has(sid) || ctx.frames.has(sid)))
+        void answerDialog(ctx, sid, params);
+    }),
+  );
 }
 
-async function answerDialog(ctx: ControlState, sid: string, params: Record<string, unknown>): Promise<void> {
+async function answerDialog(ctx: DialogState, sid: string, params: Record<string, unknown>): Promise<void> {
   const rawType = String(params.type ?? "alert");
   const type: Contracts.JavaScriptDialogType = DIALOG_TYPES.has(rawType)
     ? (rawType as Contracts.JavaScriptDialogType)
@@ -54,7 +68,6 @@ async function answerDialog(ctx: ControlState, sid: string, params: Record<strin
       if (custom && typeof custom.accept === "boolean") decision = custom;
     } catch {
       // a failing handler falls back to the default answer
-
       debuglog("belljar")("control-dialogs: Dialog handler unavailable");
     } finally {
       if (timer !== undefined) clearTimeout(timer);
@@ -80,11 +93,11 @@ async function answerDialog(ctx: ControlState, sid: string, params: Record<strin
   if (ctx.dialogEvents.length > MAX_DIALOG_EVENTS) ctx.dialogEvents.shift();
 }
 
-export function dialogEvents(ctx: ControlState): Contracts.JavaScriptDialogEvent[] {
+export function dialogEvents(ctx: DialogState): Contracts.JavaScriptDialogEvent[] {
   return ctx.dialogEvents.map((e) => ({ ...e }));
 }
 
-export function setDialogPolicy(ctx: ControlState, policy: Contracts.JavaScriptDialogPolicy): void {
+export function setDialogPolicy(ctx: DialogState, policy: Contracts.JavaScriptDialogPolicy): void {
   ctx.ensureOpen();
   ctx.assertMutationAllowed("setDialogPolicy");
   if (policy !== "dismiss" && policy !== "accept" && typeof policy !== "function") {

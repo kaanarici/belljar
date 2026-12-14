@@ -25,13 +25,8 @@ import {
   UnconfirmedProcessExitError,
 } from "@belljar/contracts";
 import { type CdpTransport, QuietCdpClient, QuietCdpViolationError } from "../src/cdp.ts";
-import {
-  buildChromeArgs,
-  buildCleanChromeUserAgent,
-  createRetryableProcessReaper,
-  inspectChromeBinary,
-  isProcessAlive,
-} from "../src/chrome.ts";
+import { buildChromeArgs, createRetryableProcessReaper, isProcessAlive } from "../src/chrome.ts";
+import { buildCleanChromeUserAgent, inspectChromeBinary } from "../src/chrome-binary.ts";
 import { QuietBrowserControl } from "../src/control.ts";
 import { HostEgressBroker } from "../src/egress.ts";
 import { generateChromeBrandList } from "../src/identity.ts";

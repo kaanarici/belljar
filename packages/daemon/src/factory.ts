@@ -73,6 +73,23 @@ export function resolveHostAdmission(
   };
 }
 
+/** Adapts either engine provider to the daemon's backend view. */
+function hostBackend(
+  provider: LocalLeaseProvider | FirecrackerLeaseProvider,
+  nodeId: string,
+  bootId: string,
+): DaemonHostBackend {
+  return {
+    provider,
+    status: (leaseId) => provider.getLeaseStatus(leaseId),
+    capacity: () => provider.getCapacity(nodeId, bootId),
+    admissionSnapshot: () => provider.getAdmissionSnapshot(),
+    stopRefill: () => provider.stopRefill(),
+    evictRetired: (olderThanMs, maxRetained) => provider.evictRetiredLeases(olderThanMs, maxRetained),
+    close: () => provider.close(),
+  };
+}
+
 export function createLocalHostBackend(
   nodeId: string,
   bootId: string,
@@ -82,27 +99,7 @@ export function createLocalHostBackend(
     ...options,
     handleSignals: false,
   });
-  return {
-    provider,
-    status(leaseId: string) {
-      return provider.getLeaseStatus(leaseId);
-    },
-    capacity() {
-      return provider.getCapacity(nodeId, bootId);
-    },
-    admissionSnapshot() {
-      return provider.getAdmissionSnapshot();
-    },
-    stopRefill() {
-      provider.stopRefill();
-    },
-    evictRetired(olderThanMs?: number, maxRetained?: number) {
-      return provider.evictRetiredLeases(olderThanMs, maxRetained);
-    },
-    close() {
-      return provider.close();
-    },
-  };
+  return hostBackend(provider, nodeId, bootId);
 }
 
 export function createFirecrackerHostBackend(
@@ -141,27 +138,7 @@ export function createFirecrackerHostBackend(
     void provider.ensurePageCachePrewarmed().catch(() => {});
   }
 
-  return {
-    provider,
-    status(leaseId: string) {
-      return provider.getLeaseStatus(leaseId);
-    },
-    capacity() {
-      return provider.getCapacity(nodeId, bootId);
-    },
-    admissionSnapshot() {
-      return provider.getAdmissionSnapshot();
-    },
-    stopRefill() {
-      provider.stopRefill();
-    },
-    evictRetired(olderThanMs?: number, maxRetained?: number) {
-      return provider.evictRetiredLeases(olderThanMs, maxRetained);
-    },
-    close() {
-      return provider.close();
-    },
-  };
+  return hostBackend(provider, nodeId, bootId);
 }
 
 export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {

@@ -12,8 +12,6 @@ import {
 } from "@belljar/contracts";
 import * as ChromeBinary from "./chrome-binary.ts";
 
-export { buildCleanChromeUserAgent, inspectChromeBinary } from "./chrome-binary.ts";
-
 export interface LaunchChromeOptions {
   executablePath?: string;
   renderProfile: RenderProfile;
@@ -130,34 +128,19 @@ export function assertSafeChromeExtraArgs(extraArgs: readonly string[]): void {
   }
 }
 
+const displayModeOf = (options: LaunchChromeOptions) =>
+  options.displayMode === "xvfb"
+    ? "xvfb"
+    : options.displayMode === "headless"
+      ? "headless-new"
+      : options.renderProfile.mode;
+
 export function buildChromeArgs(options: LaunchChromeOptions, userDataDir: string): string[] {
-  const width = options.renderProfile.viewport?.width ?? 1280;
-  const height = options.renderProfile.viewport?.height ?? 720;
-  const screenSpec = options.renderProfile.screen;
-  const screenWidth = screenSpec?.width ?? (options.renderProfile.mobile ? width : Math.max(1440, width));
-  const screenHeight = screenSpec?.height ?? (options.renderProfile.mobile ? height : Math.max(900, height));
-  const workAreaTop = screenSpec?.workAreaTop ?? (options.renderProfile.mobile ? 0 : 25);
-  const dpr = options.renderProfile.viewport?.deviceScaleFactor ?? 1;
-  const locale = options.renderProfile.locale ?? "en-US";
-  const effectiveMode =
-    options.displayMode === "xvfb"
-      ? "xvfb"
-      : options.displayMode === "headless"
-        ? "headless-new"
-        : options.renderProfile.mode;
+  const { viewport, locale = "en-US" } = options.renderProfile;
 
   const args: string[] = [];
-  if (effectiveMode === "headless-new") {
-    args.push(
-      "--headless=new",
-      ChromeBinary.buildChromeScreenInfoArg(screenWidth, screenHeight, workAreaTop, {
-        ...(screenSpec?.workAreaLeft !== undefined ? { workAreaLeft: screenSpec.workAreaLeft } : {}),
-        ...(screenSpec?.workAreaRight !== undefined ? { workAreaRight: screenSpec.workAreaRight } : {}),
-        ...(screenSpec?.workAreaBottom !== undefined ? { workAreaBottom: screenSpec.workAreaBottom } : {}),
-        ...(dpr !== 1 ? { devicePixelRatio: dpr } : {}),
-        ...(screenSpec?.colorDepth !== undefined ? { colorDepth: screenSpec.colorDepth } : {}),
-      }),
-    );
+  if (displayModeOf(options) === "headless-new") {
+    args.push("--headless=new", ChromeBinary.buildScreenInfoArg(options.renderProfile));
   }
   const cleanUserAgent = options.userAgent
     ? options.userAgent.replace(/HeadlessChrome\//g, "Chrome/")
@@ -182,7 +165,7 @@ export function buildChromeArgs(options: LaunchChromeOptions, userDataDir: strin
     "--no-pings",
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     `--lang=${locale}`,
-    `--window-size=${width},${height}`,
+    `--window-size=${viewport?.width ?? 1280},${viewport?.height ?? 720}`,
     ...(options.renderProfile.windowPosition
       ? [
           `--window-position=${Math.max(0, Math.round(options.renderProfile.windowPosition.x))},${Math.max(0, Math.round(options.renderProfile.windowPosition.y))}`,
@@ -240,7 +223,7 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-export function toChromeAcceptLanguagesPref(acceptLanguage: string): string {
+function toChromeAcceptLanguagesPref(acceptLanguage: string): string {
   return acceptLanguage
     .split(",")
     .map((part) => part.split(";")[0]?.trim() ?? "")
@@ -248,7 +231,8 @@ export function toChromeAcceptLanguagesPref(acceptLanguage: string): string {
     .join(",");
 }
 
-export function resolveStartupAcceptLanguages(profile: RenderProfile): string | undefined {
+/** Chrome `--accept-lang`/`intl.accept_languages` value for a profile; the single owner of that cleanup. */
+export function buildAcceptLanguages(profile: RenderProfile): string | undefined {
   const raw =
     profile.acceptLanguage ??
     (profile.locale && profile.locale.toLowerCase() !== "en-us" ? profile.locale : undefined);
@@ -300,7 +284,7 @@ export function createRetryableProcessReaper(
 export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrome {
   const executablePath = ChromeBinary.detectChromeExecutable(options.executablePath);
   const userDataDir = mkdtempSync(join(tmpdir(), "belljar-chrome-"));
-  seedChromeWebRtcPreferences(userDataDir, resolveStartupAcceptLanguages(options.renderProfile));
+  seedChromeWebRtcPreferences(userDataDir, buildAcceptLanguages(options.renderProfile));
   const resolvedUserAgent =
     options.userAgent ??
     ChromeBinary.buildPersonaUserAgent(
@@ -313,28 +297,13 @@ export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrom
   };
   const chromeArgs = buildChromeArgs(resolvedOptions, userDataDir);
   const env = buildSanitizedEnv(options.renderProfile.timeZone, options.renderProfile.locale);
-  const effectiveMode =
-    options.displayMode === "xvfb"
-      ? "xvfb"
-      : options.displayMode === "headless"
-        ? "headless-new"
-        : options.renderProfile.mode;
-
   let command = executablePath;
   let args = chromeArgs;
-
-  if (effectiveMode === "xvfb") {
-    const width = options.renderProfile.viewport?.width ?? 1280;
-    const height = options.renderProfile.viewport?.height ?? 720;
-    const screenWidth = Math.max(1440, width);
-    const screenHeight = Math.max(900, height);
+  if (displayModeOf(options) === "xvfb") {
+    const { width = 1280, height = 720 } = options.renderProfile.viewport ?? {};
     command = "xvfb-run";
-    args = [
-      "--auto-servernum",
-      `--server-args=-screen 0 ${screenWidth}x${screenHeight}x24`,
-      executablePath,
-      ...chromeArgs,
-    ];
+    const screen = `-screen 0 ${Math.max(1440, width)}x${Math.max(900, height)}x24`;
+    args = ["--auto-servernum", `--server-args=${screen}`, executablePath, ...chromeArgs];
   }
 
   const child = spawn(command, args, {

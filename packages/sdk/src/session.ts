@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
+import { describeSessionCapabilities } from "@belljar/contracts";
 import {
   ActionRefusalError,
   type EncryptedProfileStore,
@@ -41,6 +42,8 @@ export interface SessionLineage {
   readonly forkMetadata?: Contracts.ForkSessionMetadata;
   /** The policy this session's lease was created with; forks may only narrow it. */
   readonly egressPolicy: Contracts.EgressPolicy;
+  /** True when the browser's egress path scans with its secret vault. */
+  readonly secretTripwire?: boolean;
   fork(
     parent: BrowserSession,
     count: number,
@@ -60,6 +63,7 @@ export class BrowserSession {
   readonly #actions: SessionActions;
   readonly #access: SessionAccess;
   readonly #runtime: SessionOpsFacade;
+  readonly #control: Contracts.BrowserControl;
   private readonly provider: Contracts.LeaseProvider;
   private readonly onClosed: () => void;
   private _profileVersion?: number;
@@ -88,10 +92,22 @@ export class BrowserSession {
       Boolean(this.retirement),
     );
     this.#runtime = options.runtime;
+    this.#control = options.control;
     this.provider = options.provider;
     this._profileVersion = options.profileVersion;
     this.onClosed = options.onClosed;
     this.#lineage = options.lineage;
+  }
+
+  /** What this session supports (and why not), from its transport, role, capability and egress policy. */
+  capabilities(): Contracts.SessionCapabilities {
+    return describeSessionCapabilities({
+      transport: this.#runtime.isRemote ? "remote" : "local",
+      role: this.#control.role,
+      capability: this.#control.capability,
+      readOnly: this.#lineage.egressPolicy.readOnly === true,
+      secretTripwire: this.#lineage.secretTripwire,
+    });
   }
 
   /** A copy of the egress policy this session's lease was created with. */

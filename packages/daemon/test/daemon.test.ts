@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Database } from "bun:sqlite";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import http from "node:http";
@@ -416,6 +416,29 @@ describe("Daemon HTTP/WS Lease & Ops Plane", () => {
       expect(replayedReceipt.idempotentReplay).toBe(true);
       expect(replayedReceipt.reason).toBe("completed");
 
+      // Once the reaped lease ages out of memory, a same-key replay is answered from the journal and
+      // still carries the live boot epoch.
+      setSystemTime(new Date(Date.now() + 16 * 60_000));
+      daemon.manager.compact();
+      setSystemTime();
+      const retiredReplay = await fetch(`${daemon.origin}/v1/leases?waitMs=0`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${apiKeyA}`,
+          "content-type": "application/json",
+          "idempotency-key": "idem-create-1",
+        },
+        body: JSON.stringify(createPayload),
+      });
+      expect(retiredReplay.status).toBe(201);
+      const retiredReply = (await retiredReplay.json()) as CreateReply;
+      expect(retiredReply.status.state).toBe("reaped");
+      expect([created.bootId, replayed.bootId, retiredReply.bootId]).toEqual([
+        "boot-test-1",
+        "boot-test-1",
+        "boot-test-1",
+      ]);
+
       // 13. Graceful drain: health -> 503 draining, new creates -> 429 host_draining
       const drainTask = daemon.drain(50);
       const healthDraining = await fetch(`${daemon.origin}/v1/health`).catch(() => null);
@@ -622,9 +645,9 @@ describe("Daemon HTTP/WS Lease & Ops Plane", () => {
       // Fire simultaneous getOrCreateCdpGateway calls (simulating concurrent WS upgrades + discovery)
       // on a brand-new grant -> MUST return the EXACT SAME gateway instance!
       const [g1, g2, g3] = await Promise.all([
-        daemon.manager.getOrCreateCdpGateway(created.handle, cdpToken),
-        daemon.manager.getOrCreateCdpGateway(created.handle, cdpToken),
-        daemon.manager.getOrCreateCdpGateway(created.handle, cdpToken),
+        daemon.manager.access.getOrCreateCdpGateway(created.handle, cdpToken),
+        daemon.manager.access.getOrCreateCdpGateway(created.handle, cdpToken),
+        daemon.manager.access.getOrCreateCdpGateway(created.handle, cdpToken),
       ]);
       expect(g1.gateway).toBe(g2.gateway);
       expect(g2.gateway).toBe(g3.gateway);

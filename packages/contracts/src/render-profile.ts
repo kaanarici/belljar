@@ -1,3 +1,5 @@
+import type { UpstreamProxyConfig } from "./egress-policy.ts";
+
 export type RenderMode = "headless-new" | "headed" | "xvfb";
 
 export type ChromeGraphicsMode = "default" | "lavapipe";
@@ -93,6 +95,38 @@ export function normalizeSessionStealth(input: SessionStealthOptions): {
     ...(persona !== undefined ? { persona } : {}),
     ...(humanize !== undefined ? { humanize } : {}),
   };
+}
+
+export interface PersonaContext {
+  mode?: RenderMode;
+  hostPlatform?: NodeJS.Platform;
+  hostArch?: string;
+  upstreamProxy?: UpstreamProxyConfig;
+}
+
+/** Engine persona resolvers, injected so contracts keeps zero workspace dependencies. */
+export interface PersonaResolvers {
+  resolveUpstreamProxyWithGeo(proxy?: UpstreamProxyConfig): Promise<UpstreamProxyConfig | undefined>;
+  resolveMergedPersona(
+    input: PersonaPresetName | PersonaOptions,
+    explicitRenderProfile: RenderProfile | undefined,
+    context: PersonaContext,
+  ): { persona: ResolvedPersona; renderProfile: RenderProfile };
+}
+
+/** Probes proxy geo (when opted in) and overlays an explicit render profile on the resolved persona. */
+export async function mergeSessionPersona(
+  input: PersonaPresetName | PersonaOptions | undefined,
+  explicitRenderProfile: RenderProfile | undefined,
+  { upstreamProxy, ...context }: PersonaContext,
+  resolvers: PersonaResolvers,
+): Promise<{ persona: ResolvedPersona; renderProfile: RenderProfile } | undefined> {
+  if (input === undefined) return undefined;
+  const proxy = await resolvers.resolveUpstreamProxyWithGeo(upstreamProxy);
+  return resolvers.resolveMergedPersona(input, explicitRenderProfile, {
+    ...context,
+    ...(proxy ? { upstreamProxy: proxy } : {}),
+  });
 }
 
 export interface PersonaPlatformSpec {

@@ -7,6 +7,7 @@ import {
   decodeStealthInput,
   normalizeSessionStealth,
   type SessionStealthOptions,
+  summarizeSessionCapabilities,
 } from "@belljar/contracts";
 import {
   type BelljarBrowser,
@@ -212,6 +213,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
           ...snapshotMeta(entry, snap),
           ...Tools.opt("status", nav.status),
           ...(p ? { persona: { id: p.id, preset: p.preset, geo: p.geo } } : {}),
+          capabilities: summarizeSessionCapabilities(session.capabilities()),
         },
         snap.tree,
       );

@@ -2,15 +2,38 @@ import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
 import { CdpConnectionClosedError } from "./cdp.ts";
-import { mapCdpResourceType } from "./control-network.ts";
+import { mapCdpResourceType, pushRefusal } from "./control-network.ts";
 import type { ControlState } from "./control-state.ts";
-import { parseTargetUrl, redactHeaders, redactUrl, resolveAndValidateTarget } from "./egress.ts";
+import { parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
 
 /** Headers a request hook may never set: routing, proxy credentials, and framing. */
 const HOOK_FORBIDDEN_HEADER =
   /^(?::.*|host|connection|content-length|transfer-encoding|keep-alive|upgrade|te|trailer|proxy-.*)$/i;
 
 type FetchHeader = { name: string; value: string };
+
+/** The Fetch gate reads policy and writes only receipts and the active tab's blocked-redirect fact. */
+type FetchState = Pick<
+  ControlState,
+  | "cdp"
+  | "ownedSessions"
+  | "childSessions"
+  | "egressPolicy"
+  | "secretVault"
+  | "onExfilAttempt"
+  | "readOnly"
+  | "stripTypes"
+  | "broker"
+  | "requestHook"
+  | "closed"
+  | "fetchInterceptorInstalled"
+  | "armSocketGuard"
+  | "recordBlockedNavRedirect"
+  | "leaseId"
+  | "generation"
+  | "cdpReceipts"
+  | "addUnsubscriber"
+>;
 
 interface PausedRequest {
   url?: string;
@@ -31,7 +54,7 @@ function mergeHookHeaders(base: Record<string, string>, extra: Record<string, st
 }
 
 async function handleRequestStage(
-  ctx: ControlState,
+  ctx: FetchState,
   sid: string,
   requestId: string,
   req: PausedRequest | undefined,
@@ -41,23 +64,13 @@ async function handleRequestStage(
   const rawUrl = req?.url ?? "";
   const parsed = rawUrl ? parseTargetUrl(rawUrl) : null;
   const refuse = (blockedReason: string, errorReason = "BlockedByClient"): void => {
-    ctx.pushCdpReceipt({
+    pushRefusal(ctx, {
       requestId,
-      leaseId: ctx.leaseId,
-      generation: ctx.generation,
-      method: req?.method ?? "GET",
-      url: redactUrl(rawUrl),
-      origin: parsed?.origin ?? "",
-      host: parsed?.hostname ?? "",
+      method: req?.method,
+      url: rawUrl,
       resourceType,
-      allowed: false,
       blockedReason,
-      bytesSent: 0,
-      bytesReceived: 0,
-      startedAtMs: Date.now(),
-      durationMs: 0,
-      requestHeaders: redactHeaders(req?.headers ?? {}),
-      responseHeaders: {},
+      requestHeaders: req?.headers,
     });
     resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason });
   };
@@ -155,7 +168,7 @@ async function handleRequestStage(
  * cannot be read in full (a file- or blob-backed entry, or a failed `getRequestPostData`) fails closed.
  */
 async function inspectPausedRequest(
-  ctx: ControlState,
+  ctx: FetchState,
   sid: string,
   req: PausedRequest | undefined,
   networkId: string | undefined,
@@ -197,7 +210,7 @@ async function inspectPausedRequest(
 
 /** Resolves a paused request; if Chrome rejects the command, fail it rather than leave it hung. */
 function resolvePaused(
-  ctx: ControlState,
+  ctx: FetchState,
   sid: string,
   requestId: string,
   method: "Fetch.continueRequest" | "Fetch.continueResponse" | "Fetch.fulfillRequest" | "Fetch.failRequest",
@@ -211,101 +224,64 @@ function resolvePaused(
   });
 }
 
-export function installFetchInterceptor(ctx: ControlState): void {
+/** Why a paused https redirect response must not be followed, or null when it stays on its origin. */
+function offsiteRedirect(
+  params: Record<string, unknown>,
+  rawUrl: string,
+): { reason: string; headers: Record<string, string> } | null {
+  const status = params.responseStatusCode as number;
+  const origin = parseTargetUrl(rawUrl)?.origin;
+  if (status < 300 || status >= 400 || !rawUrl.startsWith("https:") || !origin) return null;
+  const headers: Record<string, string> = {};
+  for (const h of Array.isArray(params.responseHeaders) ? (params.responseHeaders as FetchHeader[]) : []) {
+    if (typeof h?.name === "string" && typeof h?.value === "string") headers[h.name.toLowerCase()] = h.value;
+  }
+  if (!headers.location) return null;
+  const target = URL.canParse(headers.location, rawUrl)
+    ? parseTargetUrl(new URL(headers.location, rawUrl).toString())
+    : null;
+  if (!target) return { reason: "offsite_redirect_invalid", headers };
+  return target.origin !== origin ? { reason: "offsite_redirect_blocked", headers } : null;
+}
+
+export function installFetchInterceptor(ctx: FetchState): void {
   if (ctx.fetchInterceptorInstalled) return;
   ctx.fetchInterceptorInstalled = true;
   const blockOffsiteHttpsRedirects = !ctx.egressPolicy.followOffsiteRedirects;
-  const off = ctx.cdp.on("Fetch.requestPaused", (params, eventSid) => {
-    if (eventSid === undefined) return;
-    if (!ctx.ownedSessions.has(eventSid) && !ctx.childSessions.has(eventSid)) return;
-    const sid: string = eventSid;
+  const off = ctx.cdp.on("Fetch.requestPaused", (params, sid) => {
+    if (sid === undefined || (!ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid))) return;
     const requestId = typeof params.requestId === "string" ? params.requestId : "";
     if (!requestId) return;
     const req = params.request as PausedRequest | undefined;
-    const rawUrl = req?.url ?? "";
-    const safeUrl = redactUrl(rawUrl);
-    const parsed = rawUrl ? parseTargetUrl(rawUrl) : null;
     const resourceType = mapCdpResourceType(params.resourceType);
-
-    const isResponseStage =
-      typeof params.responseStatusCode === "number" || typeof params.responseErrorReason === "string";
-
-    if (!isResponseStage) {
+    if (typeof params.responseErrorReason === "string") {
+      resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: params.responseErrorReason });
+      return;
+    }
+    if (typeof params.responseStatusCode !== "number") {
       const networkId = typeof params.networkId === "string" ? params.networkId : undefined;
       handleRequestStage(ctx, sid, requestId, req, resourceType, networkId).catch(() => {
         resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
       });
       return;
     }
-
-    if (typeof params.responseErrorReason === "string") {
-      void ctx.cdp
-        .send("Fetch.failRequest", { requestId, errorReason: params.responseErrorReason }, sid)
-        .catch(() => debuglog("belljar")("control-fetch: Failed to resolve request"));
+    const blocked = blockOffsiteHttpsRedirects ? offsiteRedirect(params, req?.url ?? "") : null;
+    if (!blocked) {
+      resolvePaused(ctx, sid, requestId, "Fetch.continueResponse");
       return;
     }
-
-    const status = typeof params.responseStatusCode === "number" ? params.responseStatusCode : 200;
-    const isRedirect = status >= 300 && status < 400;
-    if (blockOffsiteHttpsRedirects && isRedirect && rawUrl.startsWith("https:")) {
-      const headerList = Array.isArray(params.responseHeaders)
-        ? (params.responseHeaders as Array<{ name?: string; value?: string }>)
-        : [];
-      const responseHeadersMap: Record<string, string> = {};
-      let locationValue: string | undefined;
-      for (const h of headerList) {
-        if (typeof h?.name !== "string" || typeof h?.value !== "string") continue;
-        const lower = h.name.toLowerCase();
-        responseHeadersMap[lower] = h.value;
-        if (lower === "location") locationValue = h.value;
-      }
-      if (locationValue && parsed) {
-        let redirectUrl: URL | null = null;
-        try {
-          redirectUrl = new URL(locationValue, rawUrl);
-        } catch {
-          redirectUrl = null;
-        }
-        const redirectTarget = redirectUrl ? parseTargetUrl(redirectUrl.toString()) : null;
-        const blockReason = !redirectTarget
-          ? "offsite_redirect_invalid"
-          : redirectTarget.origin !== parsed.origin
-            ? "offsite_redirect_blocked"
-            : null;
-        if (blockReason) {
-          if (resourceType === "document" && sid === ctx.sessionId) {
-            ctx.blockedNavRedirectReason = blockReason;
-          }
-          ctx.pushCdpReceipt({
-            requestId,
-            leaseId: ctx.leaseId,
-            generation: ctx.generation,
-            method: req?.method ?? "GET",
-            url: safeUrl,
-            origin: parsed.origin,
-            host: parsed.hostname,
-            resourceType,
-            status: 403,
-            allowed: false,
-            blockedReason: blockReason,
-            bytesSent: 0,
-            bytesReceived: 0,
-            startedAtMs: Date.now(),
-            durationMs: 0,
-            requestHeaders: redactHeaders(req?.headers ?? {}),
-            responseHeaders: redactHeaders(responseHeadersMap),
-          });
-          void ctx.cdp
-            .send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, sid)
-            .catch(() => debuglog("belljar")("control-fetch: Failed to block request"));
-          return;
-        }
-      }
-    }
-
-    void ctx.cdp
-      .send("Fetch.continueResponse", { requestId }, sid)
-      .catch(() => debuglog("belljar")("control-fetch: Failed to continue response"));
+    if (resourceType === "document") ctx.recordBlockedNavRedirect(sid, blocked.reason);
+    pushRefusal(ctx, {
+      requestId,
+      method: req?.method,
+      url: req?.url ?? "",
+      resourceType,
+      status: 403,
+      blockedReason: blocked.reason,
+      requestHeaders: req?.headers,
+      responseHeaders: blocked.headers,
+    });
+    resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
   });
-  ctx.unsubscribers.push(off);
+  ctx.addUnsubscriber(off);
 }

@@ -38,6 +38,19 @@ export type GrantEvictionListener = (
   compacted: boolean,
 ) => void;
 
+interface GrantMeta {
+  grantId: string;
+  leaseId: string;
+  generation: number;
+  principalId: string;
+  scope: GrantScope;
+  capability: ControlCapability;
+  expiresAtMs: number;
+  creatorKeyId: string;
+  creatorKeyVersion: number;
+  compatibility?: CdpCompatibilityMode;
+}
+
 export class DaemonAuthStore {
   private readonly bootSecret: Buffer;
   private readonly apiKeys: ActorPolicy.AuthenticatedApiKey[] = [];
@@ -188,18 +201,7 @@ export class DaemonAuthStore {
     return true;
   }
 
-  private deriveGrantToken(meta: {
-    grantId: string;
-    leaseId: string;
-    generation: number;
-    principalId: string;
-    scope: GrantScope;
-    capability: ControlCapability;
-    expiresAtMs: number;
-    creatorKeyId: string;
-    creatorKeyVersion: number;
-    compatibility?: CdpCompatibilityMode;
-  }): string {
+  private deriveGrantToken(meta: GrantMeta): string {
     const compatPart = meta.compatibility ? `|${meta.compatibility}` : "";
     const mac = createHmac("sha256", this.bootSecret)
       .update(
@@ -220,18 +222,7 @@ export class DaemonAuthStore {
     };
   }
 
-  issueGrant(params: {
-    grantId?: string;
-    leaseId: string;
-    generation: number;
-    principalId: string;
-    scope: GrantScope;
-    capability: ControlCapability;
-    expiresAtMs: number;
-    creatorKeyId: string;
-    creatorKeyVersion: number;
-    compatibility?: CdpCompatibilityMode;
-  }): GrantWire {
+  issueGrant(params: Omit<GrantMeta, "grantId"> & { grantId?: string }): GrantWire {
     const grantId = params.grantId ?? `gr_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
     const existing = this.grantsById.get(grantId);
     if (existing) {

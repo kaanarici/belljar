@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 export { percentile, runWarmPoolBenchmark } from "./bench.ts";
-export { resolveStartupAcceptLanguages, toChromeAcceptLanguagesPref } from "./chrome.ts";
-export { computeFileSha256Streaming } from "./chrome-binary.ts";
+// `resolveStartupAcceptLanguages` stays only until sandbox imports `buildAcceptLanguages`.
+export { buildAcceptLanguages, buildAcceptLanguages as resolveStartupAcceptLanguages } from "./chrome.ts";
+export { buildScreenInfoArg, computeFileSha256Streaming } from "./chrome-binary.ts";
 export { getGuardedControlBridge } from "./control.ts";
 export {
   buildSnapshotExpression,

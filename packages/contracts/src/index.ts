@@ -133,6 +133,7 @@ export {
 export {
   type ChromeDisplayMode,
   type ChromeGraphicsMode,
+  mergeSessionPersona,
   normalizeSessionStealth,
   PERSONA_PRESET_NAMES,
   type PersonaCoherenceReport,
@@ -140,6 +141,7 @@ export {
   type PersonaPlatformId,
   type PersonaPlatformSpec,
   type PersonaPresetName,
+  type PersonaResolvers,
   type RenderMode,
   type RenderProfile,
   type ResolvedPersona,
@@ -198,6 +200,16 @@ export {
   SecretVaultError,
   type SecretVaultErrorCode,
 } from "./secrets.ts";
+export {
+  describeSessionCapabilities,
+  SESSION_FEATURES,
+  type SessionCapabilities,
+  type SessionCapabilityInput,
+  type SessionFeature,
+  type SessionFeatureSupport,
+  type SessionFeatureUnavailableReason,
+  summarizeSessionCapabilities,
+} from "./session-capabilities.ts";
 export type {
   CapturedApiExchange,
   DownloadReceipt,

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { narrowEgressPolicy, normalizeSessionStealth, SecretVaultError } from "@belljar/contracts";
+import {
+  mergeSessionPersona,
+  narrowEgressPolicy,
+  normalizeSessionStealth,
+  SecretVaultError,
+} from "@belljar/contracts";
 import {
   type ChromeBinaryInfo,
   LocalLeaseProvider,
@@ -186,21 +191,21 @@ export class BelljarBrowser {
     }
 
     const { persona: personaInput, humanize: effectiveHumanize } = normalizeSessionStealth(options);
-    const isRemote = this.provider instanceof RemoteLeaseProvider;
-    const effectiveUpstreamProxy = options.upstreamProxy ?? this.defaultUpstreamProxy;
-
-    let resolvedPersona: Contracts.ResolvedPersona | undefined;
-    let effectiveRenderProfile: Contracts.RenderProfile | undefined = options.renderProfile;
-    if (!isRemote && personaInput !== undefined) {
-      const mode = options.renderProfile?.mode ?? this.defaultRenderProfile.mode;
-      const personaProxy = await resolveUpstreamProxyWithGeo(effectiveUpstreamProxy);
-      const merged = resolveMergedPersona(personaInput, options.renderProfile, {
-        mode,
-        ...(personaProxy ? { upstreamProxy: personaProxy } : {}),
-      });
-      effectiveRenderProfile = merged.renderProfile;
-      resolvedPersona = merged.persona;
-    }
+    // Remote daemons resolve the persona themselves (their host, their proxy).
+    const merged =
+      this.provider instanceof RemoteLeaseProvider
+        ? undefined
+        : await mergeSessionPersona(
+            personaInput,
+            options.renderProfile,
+            {
+              mode: options.renderProfile?.mode ?? this.defaultRenderProfile.mode,
+              upstreamProxy: options.upstreamProxy ?? this.defaultUpstreamProxy,
+            },
+            { resolveMergedPersona, resolveUpstreamProxyWithGeo },
+          );
+    const effectiveRenderProfile = merged?.renderProfile ?? options.renderProfile;
+    const resolvedPersona = merged?.persona;
 
     const spec = this.#spec({
       ...(options.principalId?.trim() ? { principalId: options.principalId.trim() } : {}),
@@ -354,6 +359,7 @@ export class BelljarBrowser {
         lineage: {
           ...(origin.forkMetadata ? { forkMetadata: origin.forkMetadata } : {}),
           egressPolicy: spec.egressPolicy,
+          secretTripwire: this.#secretTripwireWired,
           fork: (parent, count, options) => this.#fork(parent, spec, nextOrigin, count, options),
         },
         onClosed: () => {
@@ -380,19 +386,12 @@ export class BelljarBrowser {
     count: number,
     options: Contracts.ForkSessionOptions,
   ): Promise<BrowserSession[]> {
-    const spec = this.#spec({
-      principalId: parentSpec.principalId,
+    const { reusePrincipalSlot: _reuse, ...inherited } = parentSpec;
+    const spec: Contracts.SessionSpec = {
+      ...inherited,
       egressPolicy: narrowEgressPolicy(parentSpec.egressPolicy, options.egressPolicy),
-      renderProfile: parentSpec.renderProfile,
-      ...(parentSpec.explicitRenderProfile !== undefined
-        ? { explicitRenderProfile: parentSpec.explicitRenderProfile }
-        : {}),
-      ...(parentSpec.persona !== undefined ? { persona: parentSpec.persona } : {}),
-      ...(parentSpec.stealth !== undefined ? { stealth: parentSpec.stealth } : {}),
-      ...(parentSpec.humanize !== undefined ? { humanize: parentSpec.humanize } : {}),
-      ...(parentSpec.upstreamProxy ? { upstreamProxy: parentSpec.upstreamProxy } : {}),
-      ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
-    });
+      deadlineMs: Date.now() + (options.ttlMs ?? BrowserOptions.DEFAULT_SESSION_TTL_MS),
+    };
     const origin: SessionOrigin = {
       capability,
       ...(uploadRoots ? { uploadRoots } : {}),

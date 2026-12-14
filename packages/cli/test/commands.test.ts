@@ -6,6 +6,7 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { SessionCapabilities } from "@belljar/contracts";
 import { isProcessAlive } from "@belljar/engine";
 import { chromeFlavorWarning, readSkill, runCli, SKILL_PATH } from "../src/cli.ts";
 import { parseTimeline, renderTimelineHtml, writeTimelineHtml } from "../src/view.ts";
@@ -311,6 +312,16 @@ describe("belljar browse verbs (real Chrome)", () => {
 
       const tabs = await ok(["browse", "tabs"]);
       expect((tabs.tabs as unknown[]).length).toBeGreaterThanOrEqual(1);
+
+      expect(await ok(["browse", "status"])).toMatchObject({
+        leaseId: first.leaseId,
+        handoffState: "active",
+        tabs: (tabs.tabs as unknown[]).length,
+        capabilities: { transport: "remote", role: "owner", unsupported: { watch: "remote_transport" } },
+      });
+      const caps = (await ok(["browse", "capabilities"])).capabilities as SessionCapabilities;
+      expect(caps.features.tabs).toEqual({ supported: true });
+      expect(caps.features.dialogs).toEqual({ supported: false, reason: "remote_transport" });
 
       const shotPath = join(runtimeDir, "shot.png");
       expect(await ok(["browse", "screenshot", "--out", shotPath])).toMatchObject({ outPath: shotPath });

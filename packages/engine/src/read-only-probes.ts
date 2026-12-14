@@ -23,34 +23,29 @@ export type ReadOnlyDomProbe =
   | { kind: "snapshot"; options?: SnapshotOptions };
 
 const CHALLENGE_MARKERS = `  let challengeSignal = null;
-  const isDataDomeScriptSrc = (src) =>
-    /captcha-delivery\\.com|\\bdatadome\\b|(?:^|\\/)dd\\.js(?:$|\\?)/i.test(src || "");
   const dataDomeFrameEl = document.querySelector(
     'iframe[src*="captcha-delivery.com"], iframe[src*="datadome"]',
   );
   const dataDomeMarkerEl = document.querySelector('[id*="datadome"], [class*="datadome"]');
-  let hasDataDomeScriptInterstitial = false;
-  if (!dataDomeFrameEl && trimmedBodyText.length < 500) {
+  const scriptMatches = (srcRe, txtRe) => {
     const scripts = document.scripts || [];
     for (let i = 0; i < scripts.length; i++) {
       const s = scripts[i];
-      const src = (s && (s.getAttribute("src") || s.src)) || "";
-      const txt = (s && s.textContent) || "";
-      if (
-        isDataDomeScriptSrc(src) ||
-        /captcha-delivery\\.com|window\\.dd\\s*=|\\bdatadome\\b|geo\\.captcha-delivery\\.com/i.test(txt)
-      ) {
-        hasDataDomeScriptInterstitial = true;
-        break;
-      }
+      if (srcRe.test((s && (s.getAttribute("src") || s.src)) || "") || txtRe.test((s && s.textContent) || "")) return true;
     }
-    if (!hasDataDomeScriptInterstitial && trimmedBodyText.length === 0) {
-      const htmlSnippet = ((document.documentElement && document.documentElement.innerHTML) || "").slice(0, 8000);
-      if (/captcha-delivery\\.com|\\bdatadome\\b|(?:^|["'\\/])dd\\.js(?:$|[?"'])/i.test(htmlSnippet)) {
-        hasDataDomeScriptInterstitial = true;
-      }
-    }
-  }
+    return false;
+  };
+  const htmlMatches = (re, limit) =>
+    re.test(((document.documentElement && document.documentElement.innerHTML) || "").slice(0, limit));
+  const hasDataDomeScriptInterstitial =
+    !dataDomeFrameEl &&
+    trimmedBodyText.length < 500 &&
+    (scriptMatches(
+      /captcha-delivery\\.com|\\bdatadome\\b|(?:^|\\/)dd\\.js(?:$|\\?)/i,
+      /captcha-delivery\\.com|window\\.dd\\s*=|\\bdatadome\\b|geo\\.captcha-delivery\\.com/i,
+    ) ||
+      (trimmedBodyText.length === 0 &&
+        htmlMatches(/captcha-delivery\\.com|\\bdatadome\\b|(?:^|["'\\/])dd\\.js(?:$|[?"'])/i, 8000)));
 
   const hasChallengeTitleOrHeading = (() => {
     const pat = /just a moment|attention required|checking your browser|security check|verify you are human|are you a robot|human verification|bot verification|captcha/i;
@@ -94,57 +89,21 @@ const CHALLENGE_SCRIPTS = `  const explicitChallengeEl = document.querySelector(
   const hcaptchaEl = document.querySelector('.h-captcha, iframe[src*="hcaptcha.com"]');
   const recaptchaEl = document.querySelector('.g-recaptcha, iframe[src*="recaptcha"]');
 
-  let hasKasadaScriptMarker = false;
-  if (httpStatus === 429 || httpStatus === 403) {
-    const scripts = document.scripts || [];
-    for (let i = 0; i < scripts.length; i++) {
-      const s = scripts[i];
-      const src = (s && (s.getAttribute("src") || s.src)) || "";
-      const txt = (s && s.textContent) || "";
-      if (
-        /(?:\\/149e9513-01fa-4fb0-aad4-566afd725d1b\\/|\\bips\\.js\\b|kpsdk)/i.test(src) ||
-        /(?:window\\.KPSDK|x-kpsdk-ct|x-kpsdk-cd|149e9513-01fa-4fb0-aad4-566afd725d1b)/i.test(txt)
-      ) {
-        hasKasadaScriptMarker = true;
-        break;
-      }
-    }
-    if (!hasKasadaScriptMarker && trimmedBodyText.length < 1500) {
-      const htmlSnippet = ((document.documentElement && document.documentElement.innerHTML) || "").slice(0, 8000);
-      if (/(?:149e9513-01fa-4fb0-aad4-566afd725d1b|\\bips\\.js\\b|window\\.KPSDK|x-kpsdk-ct|x-kpsdk-cd)/i.test(htmlSnippet)) {
-        hasKasadaScriptMarker = true;
-      }
-    }
-  }
+  const hasKasadaScriptMarker =
+    (httpStatus === 429 || httpStatus === 403) &&
+    (scriptMatches(
+      /(?:\\/149e9513-01fa-4fb0-aad4-566afd725d1b\\/|\\bips\\.js\\b|kpsdk)/i,
+      /(?:window\\.KPSDK|x-kpsdk-ct|x-kpsdk-cd|149e9513-01fa-4fb0-aad4-566afd725d1b)/i,
+    ) ||
+      (trimmedBodyText.length < 1500 &&
+        htmlMatches(/(?:149e9513-01fa-4fb0-aad4-566afd725d1b|\\bips\\.js\\b|window\\.KPSDK|x-kpsdk-ct|x-kpsdk-cd)/i, 8000)));
 
-  let hasAkamaiSilentSensorShell = false;
-  if (trimmedBodyText.length === 0 && (httpStatus === null || (httpStatus >= 200 && httpStatus < 300))) {
-    const cookieStr = (document.cookie || "");
-    if (/\\b(?:bm_sc|bm_so|_abck|ak_bmsc)=/i.test(cookieStr)) {
-      hasAkamaiSilentSensorShell = true;
-    }
-    if (!hasAkamaiSilentSensorShell) {
-      const scripts = document.scripts || [];
-      for (let i = 0; i < scripts.length; i++) {
-        const s = scripts[i];
-        const src = (s && (s.getAttribute("src") || s.src)) || "";
-        const txt = (s && s.textContent) || "";
-        if (
-          /(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr)/i.test(src) ||
-          /(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr|\\bbmak\\.)/i.test(txt)
-        ) {
-          hasAkamaiSilentSensorShell = true;
-          break;
-        }
-      }
-    }
-    if (!hasAkamaiSilentSensorShell) {
-      const htmlSnippet = ((document.documentElement && document.documentElement.innerHTML) || "").slice(0, 12000);
-      if (/(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr|\\bbmak\\.)/i.test(htmlSnippet)) {
-        hasAkamaiSilentSensorShell = true;
-      }
-    }
-  }`;
+  const hasAkamaiSilentSensorShell =
+    trimmedBodyText.length === 0 &&
+    (httpStatus === null || (httpStatus >= 200 && httpStatus < 300)) &&
+    (/\\b(?:bm_sc|bm_so|_abck|ak_bmsc)=/i.test(document.cookie || "") ||
+      scriptMatches(/(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr)/i, /(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr|\\bbmak\\.)/i) ||
+      htmlMatches(/(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr|\\bbmak\\.)/i, 12000));`;
 export function buildDetectHandoffExpression(httpStatus?: number): string {
   const statusLiteral = typeof httpStatus === "number" ? JSON.stringify(httpStatus) : "null";
   return `(() => {

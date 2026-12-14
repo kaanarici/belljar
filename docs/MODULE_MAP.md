@@ -17,7 +17,7 @@ Compact owner index for all 11 workspace packages in Belljar. Every backticked p
 
 - **Purpose**: Shared types, error hierarchy, lease state machine, scoped-token hashing, and HTTP security primitives (zero deps).
 - **Entrypoint**: `packages/contracts/src/index.ts`
-- **Single-owner modules**: `packages/contracts/src/state-machine.ts` (lease states & generation fencing), `packages/contracts/src/http-security.ts` (loopback check, private secret files, bounded JSON, bearer & HMAC principal helpers), `packages/contracts/src/scoped-token.ts` (SHA-256 token hashing), `packages/contracts/src/admission.ts` (host slot admission), `packages/contracts/src/http-v1.ts` (wire routes, limits, WS close codes), `packages/contracts/src/control-auth.ts`, `packages/contracts/src/errors.ts`, `packages/contracts/src/secrets.ts`, `packages/contracts/src/hooks.ts`.
+- **Single-owner modules**: `packages/contracts/src/state-machine.ts` (lease states & generation fencing), `packages/contracts/src/http-security.ts` (loopback check, private secret files, bounded JSON, bearer & HMAC principal helpers), `packages/contracts/src/scoped-token.ts` (SHA-256 token hashing), `packages/contracts/src/admission.ts` (host slot admission), `packages/contracts/src/http-v1.ts` (wire routes, limits, WS close codes), `packages/contracts/src/control-auth.ts`, `packages/contracts/src/errors.ts`, `packages/contracts/src/secrets.ts`, `packages/contracts/src/hooks.ts`, `packages/contracts/src/session-capabilities.ts` (per-session feature support shared by SDK, CLI and MCP).
 - **Zero-Chrome tests**: `packages/contracts/test/state-machine.test.ts`, `packages/contracts/test/http-security-unit.test.ts`, `packages/contracts/test/egress-policy-parity.test.ts`, `packages/contracts/test/errors.test.ts`.
 - **Chrome tests**: None.
 
@@ -86,7 +86,7 @@ Compact owner index for all 11 workspace packages in Belljar. Every backticked p
 - **Entrypoint**: `packages/sdk/src/index.ts` (bundled by `scripts/build-sdk.ts`).
 - **Single-owner modules**: `packages/sdk/src/browser.ts` (`BelljarBrowser` local/remote factory), `packages/sdk/src/session.ts` & `packages/sdk/src/session-ops.ts` (public facade and remote operations), `packages/sdk/src/session-actions.ts` (actions), `packages/sdk/src/session-access.ts` (handoff), `packages/sdk/src/session-endpoints.ts` (live view and bridges), `packages/sdk/src/remote-provider.ts` and `packages/sdk/src/remote-control.ts` (remote leases and control), `packages/sdk/src/branch.ts` (branch/race helpers), `packages/sdk/src/hooks.ts` (refusal & baton hooks).
 - **Zero-Chrome tests**: `packages/sdk/test/human-control.test.ts`, `packages/sdk/test/remote-evidence-unit.test.ts`.
-- **Chrome tests**: `packages/sdk/test/sdk.test.ts`, `packages/sdk/test/dx-surface.test.ts`, `packages/sdk/test/remote.test.ts`, `packages/sdk/test/branch-and-race.test.ts`, `packages/sdk/test/hooks-and-baton.test.ts`, `packages/sdk/test/secrets-watch-trace.test.ts`, `packages/sdk/test/stealth-sdk.test.ts`.
+- **Chrome tests**: `packages/sdk/test/sdk.test.ts`, `packages/sdk/test/dx-surface.test.ts`, `packages/sdk/test/remote.test.ts`, `packages/sdk/test/branch-and-race.test.ts`, `packages/sdk/test/hooks-and-baton.test.ts`, `packages/sdk/test/secrets-watch-trace.test.ts`, `packages/sdk/test/stealth-sdk.test.ts`, `packages/sdk/test/capabilities-conformance.test.ts` (live probes for every declared capability).
 
 ### `@belljar/evals` (L4 -> contracts, engine, oracle, sandbox, sdk)
 
