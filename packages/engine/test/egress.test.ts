@@ -1883,6 +1883,51 @@ describe("HostEgressBroker upstream connection drops", () => {
     }
   });
 
+  test("a delayed POST drop (RST or FIN) after body end sends zero bytes and never synthesizes HTTP 200", async () => {
+    for (const mode of ["rst", "fin"] as const) {
+      const delayedDropper = http.createServer((req) => {
+        req.resume();
+        req.once("end", () => {
+          setTimeout(() => {
+            if (mode === "rst") req.socket.resetAndDestroy();
+            else req.socket.destroy();
+          }, 30);
+        });
+      });
+      delayedDropper.listen(0, "127.0.0.1");
+      await once(delayedDropper, "listening");
+      const port = (delayedDropper.address() as net.AddressInfo).port;
+      const origin = `http://127.0.0.1:${port}`;
+      const broker = await HostEgressBroker.start({ upstreamTimeoutMs: 2_000 });
+      try {
+        broker.bind("lease-post-drop", 1, { allowLoopbackOrigins: [origin] });
+        const raw = await new Promise<{ bytes: string; error: string }>((resolve) => {
+          let bytes = "";
+          let error = "";
+          const sock = net.connect(broker.port, "127.0.0.1", () => {
+            const payload = JSON.stringify({ claim: "EXP-5581" });
+            sock.write(
+              `POST ${origin}/submit HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(payload)}\r\nConnection: close\r\n\r\n${payload}`,
+            );
+          });
+          sock.on("data", (chunk) => {
+            bytes += chunk.toString("utf8");
+          });
+          sock.on("error", (err: NodeJS.ErrnoException) => {
+            error = err.code ?? err.message;
+          });
+          sock.on("close", () => resolve({ bytes, error }));
+        });
+        expect(raw.bytes).toBe("");
+        expect(raw.bytes).not.toContain("200 OK");
+        expect(raw.bytes).not.toContain("502");
+      } finally {
+        await broker.close();
+        await new Promise<void>((resolve) => delayedDropper.close(() => resolve()));
+      }
+    }
+  });
+
   test("an upstream proxy that drops the connection still answers 502 without leaking credentials", async () => {
     const broker = await HostEgressBroker.start({
       upstreamTimeoutMs: 2_000,

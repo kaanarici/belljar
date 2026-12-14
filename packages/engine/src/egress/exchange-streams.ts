@@ -17,6 +17,17 @@ export interface HttpExchange {
   upstreamClosed: boolean;
 }
 
+/** Aborts the client socket without letting Bun's node:http flush a synthetic 200 OK. */
+export function abortProxyResponse(req: http.IncomingMessage, res: http.ServerResponse): void {
+  const sock = res.socket ?? req.socket;
+  if (sock && !sock.destroyed) {
+    if (typeof sock.resetAndDestroy === "function") sock.resetAndDestroy();
+    else sock.destroy();
+    return;
+  }
+  if (!res.destroyed) res.destroy();
+}
+
 export function failProxyResponse(res: http.ServerResponse, reason: string, statusCode = 502): void {
   if (res.destroyed) return;
   if (!res.headersSent) {
@@ -50,7 +61,8 @@ export function forwardBody(
     exchange.bytesSent += chunk.length;
     if (state.recordBytes(binding, resourceType, chunk.length, "egress")) return true;
     upstreamReq.destroy();
-    res.destroy();
+    if (!res.headersSent) abortProxyResponse(req, res);
+    else res.destroy();
     return false;
   };
   if (!scanner) {
@@ -72,7 +84,10 @@ export function forwardBody(
       req.pause();
       upstreamReq.destroy();
       refuseExfil(scanned.exfil);
-      if (!res.writableEnded) res.destroy();
+      if (!res.writableEnded) {
+        if (!res.headersSent) abortProxyResponse(req, res);
+        else res.destroy();
+      }
       return;
     }
     if (scanned.forward.length === 0 || !countEgress(scanned.forward)) return;

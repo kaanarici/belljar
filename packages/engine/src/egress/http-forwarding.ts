@@ -14,7 +14,13 @@ import {
   type ValidatedAddress,
 } from "./broker-state.ts";
 import * as BrokerStreams from "./broker-streams.ts";
-import { failProxyResponse, forwardBody, forwardResponse, type HttpExchange } from "./exchange-streams.ts";
+import {
+  abortProxyResponse,
+  failProxyResponse,
+  forwardBody,
+  forwardResponse,
+  type HttpExchange,
+} from "./exchange-streams.ts";
 import { formatAuthorityHost } from "./ip.ts";
 import { sanitizeUpstreamErrorReason } from "./proxy-config.ts";
 import type { BodyScanner } from "./secret-tripwire.ts";
@@ -327,7 +333,7 @@ function forwardHttp(
     if (res.destroyed || res.headersSent) return;
     // A direct upstream that drops the connection surfaces to Chrome as the same network error plain Chrome sees.
     if (proxy === null && isConnectionDrop(err)) {
-      res.destroy();
+      abortProxyResponse(req, res);
       return;
     }
     failProxyResponse(res, sanitizedReason, statusCode);
