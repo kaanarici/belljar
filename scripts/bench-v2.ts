@@ -40,7 +40,7 @@ const track = (p: Set<number>, xs: readonly number[]) => xs.reduce((s, x) => s.a
 async function withS<T>(b: B, p: Set<number>, o: string, fn: (s: S) => Promise<T>): Promise<T> {
   await using s = await b.open({ allow: [o] });
   track(p, b.liveTrackedPids);
-  return fn(s);
+  return await fn(s);
 }
 async function seq<T>(xs: readonly number[], fn: (x: number) => Promise<T>): Promise<T[]> {
   const out: T[] = [];
@@ -241,7 +241,7 @@ async function runOpenLoop(ctx: Ctx, br: B, ndDir: string | undefined) {
   const pool = await Promise.all([0, 1, 2, 3].map(openW));
   await using _p = defer(() => Promise.all(pool.map((wk, i) => closeS(wk.s, ctx.d, `ol:${i}`))));
   if (ndDir) fs.mkdirSync(ndDir, { recursive: true });
-  return seq([4, 10], (ratePerSec) => {
+  return await seq([4, 10], (ratePerSec) => {
     const ndjsonPath = ndDir ? join(ndDir, `openloop-r${ratePerSec}.ndjson`) : undefined;
     const execute = ({ seq: n }: R.LoadRequestContext): Promise<R.LoadRequestResult> => {
       const wk = pool[n % pool.length];
