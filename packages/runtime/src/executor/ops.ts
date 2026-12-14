@@ -1,5 +1,4 @@
 import type { ActionRefusalReason, BrowserControl } from "@belljar/contracts";
-import { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "@belljar/engine";
 import { ISOLATED_PRISTINE_DOM_HELPERS } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 
@@ -17,61 +16,6 @@ export function pointerFor(ctx: ExecutorContext): Humanize.PointerState {
     ctx.pointerState = Humanize.createPointerState();
   }
   return ctx.pointerState;
-}
-
-async function dispatchKey(bridge: CdpSessionBridge, rawKey: string): Promise<void> {
-  const desc = resolveKeyDescriptor(rawKey);
-  if (desc.insertTextOnly && desc.text) {
-    await bridge.send("Input.insertText", { text: desc.text });
-    return;
-  }
-  const modifiers = desc.shift ? CDP_MODIFIER_SHIFT : 0;
-  const wrapShift = desc.shift && desc.key !== "Shift";
-  if (wrapShift) {
-    await bridge.send("Input.dispatchKeyEvent", {
-      type: "rawKeyDown",
-      key: "Shift",
-      code: "ShiftLeft",
-      windowsVirtualKeyCode: 16,
-      modifiers: CDP_MODIFIER_SHIFT,
-    });
-  }
-  let innerErr: unknown;
-  try {
-    await bridge.send("Input.dispatchKeyEvent", {
-      type: desc.text ? "keyDown" : "rawKeyDown",
-      key: desc.key,
-      code: desc.code,
-      windowsVirtualKeyCode: desc.keyCode,
-      modifiers,
-      ...(desc.text ? { text: desc.text, unmodifiedText: desc.unmodifiedText ?? desc.text } : {}),
-    });
-    await bridge.send("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: desc.key,
-      code: desc.code,
-      windowsVirtualKeyCode: desc.keyCode,
-      modifiers,
-    });
-  } catch (err) {
-    innerErr = err;
-    throw err;
-  } finally {
-    if (wrapShift) {
-      const release = bridge.send("Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key: "Shift",
-        code: "ShiftLeft",
-        windowsVirtualKeyCode: 16,
-        modifiers: 0,
-      });
-      if (innerErr !== undefined) {
-        await release.catch(() => {});
-      } else {
-        await release;
-      }
-    }
-  }
 }
 
 /** Per-input bindings. The caller pins the frame and human sequence once, before dispatch. */
@@ -241,7 +185,7 @@ export async function executeFill(
         }
         await typeHumanizedChars(bridge, value, humanize, checkInterference);
       } else if (value.length === 0) {
-        await dispatchKey(bridge, "Backspace");
+        await Humanize.dispatchKey(bridge, "Backspace");
       } else {
         await bridge.send("Input.insertText", { text: value });
       }
@@ -343,7 +287,7 @@ export async function executeType(
     } else if (delayMs > 0 || text.length <= 32) {
       for (const ch of text) {
         checkInterference();
-        await dispatchKey(bridge, ch);
+        await Humanize.dispatchKey(bridge, ch);
         if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
     } else {
@@ -389,7 +333,7 @@ export async function executePress(
     if (humanize?.keyboard) {
       await Humanize.humanizedDispatchKey(bridge, key, humanize);
     } else {
-      await dispatchKey(bridge, key);
+      await Humanize.dispatchKey(bridge, key);
     }
     return { pre, rerenderSurvived };
   }

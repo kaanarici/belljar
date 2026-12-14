@@ -246,8 +246,8 @@ export class MicroVmHost {
         vmmSpawnMs,
         vmmConfigOrLoadMs,
         vsockReadyMs: controlSession.handshakeMs,
-        ...(snapshotRef ? { snapshotRef } : {}),
-        ...(vcpuAffinityPhase ? { vcpuAffinityPhase } : {}),
+        snapshotRef,
+        vcpuAffinityPhase,
       };
     } catch (error) {
       controlSession?.close();
@@ -270,10 +270,10 @@ export class MicroVmHost {
         id,
         workDir,
         broker,
-        ...(egress ? { egress } : {}),
-        ...(controlSession ? { controlSession } : {}),
-        ...(snapshotRef ? { snapshotRef } : {}),
-        ...(options.admissionSlotId ? { admissionSlotId: options.admissionSlotId } : {}),
+        egress,
+        controlSession,
+        snapshotRef,
+        admissionSlotId: options.admissionSlotId,
       };
       if (vmm) {
         const confirmedExit =
@@ -432,8 +432,8 @@ export class MicroVmHost {
       broker: slot.broker,
       egress: slot.egress,
       controlSession: slot.controlSession,
-      ...(slot.snapshotRef ? { snapshotRef: slot.snapshotRef } : {}),
-      ...(admissionSlotId ? { admissionSlotId } : {}),
+      snapshotRef: slot.snapshotRef,
+      admissionSlotId,
     };
     this.unreapedCleanups.add(orphan);
     return orphan;

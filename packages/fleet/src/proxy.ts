@@ -27,8 +27,8 @@ export function makeRouterError(
   const body: WireErrorBody = {
     error: {
       code,
-      ...(options.reason ? { reason: options.reason } : {}),
-      ...(options.retryAfterMs !== undefined ? { retryAfterMs: options.retryAfterMs } : {}),
+      reason: options.reason || undefined,
+      retryAfterMs: options.retryAfterMs,
       requestId,
     },
   };

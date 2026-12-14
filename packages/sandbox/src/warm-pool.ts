@@ -229,9 +229,6 @@ export class WarmPool {
   private async prewarmPoolVm(slot: MicroVmSlot): Promise<void> {
     if (slot.bootStrategy !== "base_snapshot" || !slot.controlSession.ready.prewarmCapable) return;
     const userAgent = guestUserAgent(this.deps.manifest);
-    slot.prewarmed = await slot.controlSession.prewarm({
-      ...(userAgent ? { userAgent } : {}),
-      timeoutMs: 15_000,
-    });
+    slot.prewarmed = await slot.controlSession.prewarm({ userAgent, timeoutMs: 15_000 });
   }
 }

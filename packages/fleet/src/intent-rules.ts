@@ -258,7 +258,7 @@ export function retainUntilFor(
     state,
     createdAtMs,
     updatedAtMs,
-    ...(acceptedMeta ? { acceptedMeta } : {}),
+    acceptedMeta,
     intentTtlMs: limits.intentTtlMs,
     refusedIntentTtlMs: limits.refusedIntentTtlMs,
   });
@@ -295,7 +295,6 @@ export function intentRecordFromRow(
       : undefined;
   const rawMeta = parseJsonColumn<AcceptedIntentMeta | null>(row.accepted_meta_json, null);
   const acceptedStatus = optionalNumber(row.accepted_status);
-  const retryAfterMs = optionalNumber(row.retry_after_ms);
   const retainUntilMs = optionalNumber(row.retain_until_ms) ?? 0;
   return {
     principalId: String(principalId),
@@ -305,18 +304,16 @@ export function intentRecordFromRow(
     bodyHash: String(row.body_hash),
     state: String(row.state) as CreateIntentState,
     attemptSeq: Number(row.attempt_seq),
-    ...(attempt ? { attempt } : {}),
+    attempt,
     triedNodes: parseJsonColumn<string[]>(row.tried_nodes_json, []),
-    ...(acceptedStatus === 201 || acceptedStatus === 202 ? { acceptedStatus } : {}),
-    ...(rawMeta ? { acceptedMeta: sanitizeAcceptedMeta(rawMeta) } : {}),
-    ...(typeof row.refusal_reason === "string" ? { refusalReason: row.refusal_reason } : {}),
-    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    acceptedStatus: acceptedStatus === 201 || acceptedStatus === 202 ? acceptedStatus : undefined,
+    acceptedMeta: rawMeta ? sanitizeAcceptedMeta(rawMeta) : undefined,
+    refusalReason: typeof row.refusal_reason === "string" ? row.refusal_reason : undefined,
+    retryAfterMs: optionalNumber(row.retry_after_ms),
     createdAtMs: Number(row.created_at_ms),
     updatedAtMs: Number(row.updated_at_ms),
-    ...(retainUntilMs > 0 ? { retainUntilMs } : {}),
-    ...(typeof row.claim_owner === "string" && row.claim_owner.length > 0
-      ? { claimOwner: row.claim_owner }
-      : {}),
+    retainUntilMs: retainUntilMs > 0 ? retainUntilMs : undefined,
+    claimOwner: typeof row.claim_owner === "string" && row.claim_owner ? row.claim_owner : undefined,
   };
 }
 

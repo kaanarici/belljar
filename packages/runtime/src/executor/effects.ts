@@ -214,103 +214,48 @@ function buildEvidenceAndEffect(params: {
     focusChanged,
   };
 
-  if (op === "fill") {
-    if (rawAfterVal !== undefined && expectedValue !== undefined && rawAfterVal === expectedValue) {
-      return { effect: "confirmed", evidence };
+  const confirmed = { effect: "confirmed" as const, evidence };
+  const unverifiable = { effect: "unverifiable" as const, evidence };
+  const noop = (reason: string) => ({ effect: "suspected_noop" as const, evidence: { ...evidence, reason } });
+  const changed = urlChanged || domMutated || networkActivity;
+  switch (op) {
+    case "fill":
+    case "type":
+    case "select": {
+      const matched =
+        rawAfterVal !== undefined &&
+        (op === "type"
+          ? typedText !== undefined &&
+            (typedText.length === 0 || (valueChanged && rawAfterVal.endsWith(typedText)))
+          : expectedValue !== undefined && rawAfterVal === expectedValue);
+      if (matched) return confirmed;
+      if (valueChanged) {
+        return {
+          effect: "partial",
+          evidence: { ...evidence, reason: op === "select" ? "selection_partial" : "value_transformed" },
+        };
+      }
+      if ((op !== "fill" || rawAfterVal === undefined) && (domMutated || urlChanged)) return confirmed;
+      return noop(op === "select" ? "selection_unchanged" : "value_unchanged");
     }
-    if (valueChanged) {
-      return { effect: "partial", evidence: { ...evidence, reason: "value_transformed" } };
-    }
-    if (rawAfterVal === undefined && (domMutated || urlChanged)) {
-      return { effect: "confirmed", evidence };
-    }
-    return { effect: "suspected_noop", evidence: { ...evidence, reason: "value_unchanged" } };
-  }
-
-  if (op === "type") {
-    if (
-      rawAfterVal !== undefined &&
-      typedText !== undefined &&
-      (typedText.length === 0 || (valueChanged && rawAfterVal.endsWith(typedText)))
-    ) {
-      return { effect: "confirmed", evidence };
-    }
-    if (valueChanged) {
-      return { effect: "partial", evidence: { ...evidence, reason: "value_transformed" } };
-    }
-    if (domMutated || urlChanged) {
-      return { effect: "confirmed", evidence };
-    }
-    return { effect: "suspected_noop", evidence: { ...evidence, reason: "value_unchanged" } };
-  }
-
-  if (op === "select") {
-    if (rawAfterVal !== undefined && expectedValue !== undefined && rawAfterVal === expectedValue) {
-      return { effect: "confirmed", evidence };
-    }
-    if (valueChanged) {
-      return { effect: "partial", evidence: { ...evidence, reason: "selection_partial" } };
-    }
-    if (domMutated || urlChanged) {
-      return { effect: "confirmed", evidence };
-    }
-    return { effect: "suspected_noop", evidence: { ...evidence, reason: "selection_unchanged" } };
-  }
-
-  if (op === "click") {
-    if (checkedFlipped || urlChanged || domMutated || valueChanged || networkActivity || downloadTriggered) {
-      return { effect: "confirmed", evidence };
-    }
-    if (focusChanged && pre.targetEditable) {
-      return { effect: "confirmed", evidence };
-    }
-    return {
-      effect: "suspected_noop",
-      evidence: { ...evidence, reason: "no_observable_state_change" },
-    };
-  }
-
-  if (op === "press") {
-    if (checkedFlipped || urlChanged || domMutated || valueChanged || networkActivity || downloadTriggered) {
-      return { effect: "confirmed", evidence };
-    }
-    if (focusChanged) {
-      return { effect: "confirmed", evidence };
-    }
-    return {
-      effect: "suspected_noop",
-      evidence: { ...evidence, reason: "no_observable_state_change" },
-    };
-  }
-
-  if (op === "hover") {
+    case "click":
+    case "press":
+      return changed ||
+        checkedFlipped ||
+        valueChanged ||
+        downloadTriggered ||
+        (focusChanged && (op === "press" || pre.targetEditable))
+        ? confirmed
+        : noop("no_observable_state_change");
     // A hover over plain content legitimately changes nothing, so silence is not a failure signal.
-    return urlChanged || domMutated || networkActivity
-      ? { effect: "confirmed", evidence }
-      : { effect: "unverifiable", evidence };
+    case "hover":
+    case "eval":
+      return changed ? confirmed : unverifiable;
+    case "upload":
+      return valueChanged || domMutated || networkActivity ? confirmed : noop("file_input_unchanged");
+    case "scroll":
+      return scrollChanged || domMutated || networkActivity ? confirmed : noop("scroll_position_unchanged");
+    default:
+      return confirmed;
   }
-
-  if (op === "upload") {
-    if (valueChanged || domMutated || networkActivity) return { effect: "confirmed", evidence };
-    return { effect: "suspected_noop", evidence: { ...evidence, reason: "file_input_unchanged" } };
-  }
-
-  if (op === "scroll") {
-    if (scrollChanged || domMutated || networkActivity) {
-      return { effect: "confirmed", evidence };
-    }
-    return {
-      effect: "suspected_noop",
-      evidence: { ...evidence, reason: "scroll_position_unchanged" },
-    };
-  }
-
-  if (op === "eval") {
-    if (urlChanged || domMutated || networkActivity) {
-      return { effect: "confirmed", evidence };
-    }
-    return { effect: "unverifiable", evidence };
-  }
-
-  return { effect: "confirmed", evidence };
 }

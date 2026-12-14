@@ -22,7 +22,7 @@ Belljar aims to keep automated Chrome as close to ordinary Chrome as possible. R
 
 It runs on your laptop, behind a router on your own servers, or, on Linux with `/dev/kvm`, inside single-use Firecracker microVMs (experimental).
 
-> **Status:** v0.1, pre-release. Not on npm yet; run it from a clone. APIs may change.
+> **Status:** v0.1, pre-release. Not on npm yet; install the [release tarballs](#install-from-release-tarballs) or run it from a clone. APIs may change.
 >
 > **Runtimes:** the server, CLI and full SDK need **Bun 1.4.4+**. A bundled SDK client also runs on **Node 24+** (everything except `openCdpEndpoint()`, which needs Bun).
 
@@ -43,6 +43,20 @@ bun run belljar browse open https://news.ycombinator.com --allow https://news.yc
 bun run belljar browse snapshot
 bun run belljar browse close
 ```
+
+### Install from release tarballs
+
+`bun run pack:release` in a clone writes `dist-release/` with two self-contained tarballs and `SHA256SUMS.txt`. Neither has npm dependencies. Copy them to any machine and install them into your own project:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+bun add ./belljar-sdk-0.1.0.tgz ./belljar-cli-0.1.0.tgz   # or: npm install ./belljar-*.tgz
+bunx belljar doctor
+bunx belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
+mkdir -p .agents/skills/belljar && bunx belljar skill > .agents/skills/belljar/SKILL.md
+```
+
+`@belljar/sdk` imports on Node 24+ and Bun 1.4.4+. The `belljar` CLI (`doctor`, `browse`, `mcp`, `skill`, `view`) needs Bun on `PATH`, including under `npx`.
 
 For MCP over stdio, run `bun run mcp` from the clone or use the [client configuration](#mcp). The MCP server opens its own sessions. A named `browse` session belongs to the CLI daemon. Use the local SDK for applications that register secret handles.
 
@@ -66,7 +80,7 @@ console.log(receipt.effect);
 - `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which you can pass as an action `target`.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
 - To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
-- On Node 24+, run `bun run build`, then import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
+- On Node 24+, install the SDK tarball, or run `bun run build` and import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
 
 ## Human review
 

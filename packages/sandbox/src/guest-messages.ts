@@ -17,7 +17,21 @@ export interface GuestReadyMessage {
   prewarmCapable?: boolean;
 }
 
-export interface GuestBindRequest {
+/** Chrome launch flags the guest applies at BIND; an absent field keeps the guest default. */
+export type GuestLaunchFields = Partial<
+  Record<
+    | "userAgent"
+    | "chromeScreenInfo"
+    | "chromeWindowSize"
+    | "chromeWindowPosition"
+    | "chromeLocale"
+    | "chromeAcceptLanguages"
+    | "chromeTimeZone",
+    string
+  >
+>;
+
+export interface GuestBindRequest extends GuestLaunchFields {
   type: "BIND";
   protocol: string;
   leaseId: string;
@@ -29,13 +43,6 @@ export interface GuestBindRequest {
   entropyHex: string;
   requireVmgenidReseed: boolean;
   renderProfile: RenderProfile;
-  userAgent?: string;
-  chromeScreenInfo?: string;
-  chromeWindowSize?: string;
-  chromeWindowPosition?: string;
-  chromeLocale?: string;
-  chromeAcceptLanguages?: string;
-  chromeTimeZone?: string;
 }
 
 export interface GuestBoundReceipt {

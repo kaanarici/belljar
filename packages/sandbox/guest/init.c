@@ -801,16 +801,6 @@ static bool is_safe_chars(const char *s, const char *extra_chars) {
     return true;
 }
 
-static bool launch_config_is_default(const GuestLaunchConfig *cfg) {
-    if (!cfg) return true;
-    return cfg->screen_info[0] == '\0' &&
-        cfg->window_size[0] == '\0' &&
-        cfg->window_position[0] == '\0' &&
-        cfg->locale[0] == '\0' &&
-        cfg->accept_languages[0] == '\0' &&
-        cfg->time_zone[0] == '\0';
-}
-
 static bool launch_config_compatible_with_prewarmed(
     const GuestLaunchConfig *prewarmed,
     const GuestLaunchConfig *requested
@@ -825,9 +815,6 @@ static bool launch_config_compatible_with_prewarmed(
     if (requested->user_agent[0] != '\0' &&
         prewarmed->user_agent[0] != '\0' &&
         strcmp(prewarmed->user_agent, requested->user_agent) != 0) {
-        return false;
-    }
-    if (requested->user_agent[0] != '\0' && !launch_config_is_default(requested)) {
         return false;
     }
     return true;

@@ -237,15 +237,17 @@ export class DnsPolicyProxy {
     }
 
     const gen = this.sealGeneration;
+    const isFenced = () => this.sealed || this.closed || this.sealGeneration !== gen;
+    const refuseSealed = () => {
+      this._stats.queriesRefusedSealed += 1;
+      return encodeDnsResponse(query, { rcode: DNS_RCODE.REFUSED });
+    };
     const rrKind = question.qtype === DNS_QTYPE.AAAA ? "AAAA" : "A";
     let resolved: DnsResolverResult;
     try {
       resolved = await this.resolver(decision.normalizedName, rrKind);
     } catch (err) {
-      if (this.sealed || this.closed || this.sealGeneration !== gen) {
-        this._stats.queriesRefusedSealed += 1;
-        return encodeDnsResponse(query, { rcode: DNS_RCODE.REFUSED });
-      }
+      if (isFenced()) return refuseSealed();
       const code = extractErrorCode(err);
       if (code === "ENOTFOUND" || code === "NXDOMAIN") {
         this._stats.queriesNxdomain += 1;
@@ -258,10 +260,8 @@ export class DnsPolicyProxy {
       return encodeDnsResponse(query, { rcode: DNS_RCODE.SERVFAIL });
     }
 
-    if (this.sealed || this.closed || this.sealGeneration !== gen) {
-      this._stats.queriesRefusedSealed += 1;
-      return encodeDnsResponse(query, { rcode: DNS_RCODE.REFUSED });
-    }
+    // Nothing below awaits until onAllowIps, so this fence also covers the nftables insert.
+    if (isFenced()) return refuseSealed();
 
     const candidates = resolved.ips;
     if (candidates.length === 0) {
@@ -295,28 +295,19 @@ export class DnsPolicyProxy {
         : this.defaultTtlSeconds;
     const ttlSeconds = Math.max(this.minTtlSeconds, Math.min(this.maxTtlSeconds, rawTtl));
 
-    // Fence check BEFORE inserting into nftables sets: if sealed/cycled during resolution, refuse without inserting.
-    if (this.sealed || this.closed || this.sealGeneration !== gen) {
-      this._stats.queriesRefusedSealed += 1;
-      return encodeDnsResponse(query, { rcode: DNS_RCODE.REFUSED });
-    }
-
     // CRITICAL: atomically populate nftables @allowed_v4/@allowed_v6 BEFORE replying to guest Chrome!
     if (this.onAllowIps) {
       try {
         await this.onAllowIps(publicIps, ttlSeconds);
       } catch {
-        if (this.sealed || this.closed || this.sealGeneration !== gen) {
-          this._stats.queriesRefusedSealed += 1;
-          return encodeDnsResponse(query, { rcode: DNS_RCODE.REFUSED });
-        }
+        if (isFenced()) return refuseSealed();
         this._stats.queriesServfail += 1;
         return encodeDnsResponse(query, { rcode: DNS_RCODE.SERVFAIL });
       }
     }
 
     // Fence check RIGHT AFTER onAllowIps: if sealed mid-flight, trigger immediate re-flush and return REFUSED!
-    if (this.sealed || this.closed || this.sealGeneration !== gen) {
+    if (isFenced()) {
       if (this.onSealedPostInsert) {
         try {
           await this.onSealedPostInsert();
@@ -324,8 +315,7 @@ export class DnsPolicyProxy {
           // best-effort re-flush; seal_gate drop remains enforced at priority -10
         }
       }
-      this._stats.queriesRefusedSealed += 1;
-      return encodeDnsResponse(query, { rcode: DNS_RCODE.REFUSED });
+      return refuseSealed();
     }
 
     this._stats.queriesAllowed += 1;

@@ -3,7 +3,6 @@ import type * as Contracts from "@belljar/contracts";
 import { StaleGenerationError } from "@belljar/contracts";
 import {
   applyCoherentIdentity,
-  buildChromeScreenInfoArg,
   buildCoherentIdentity,
   buildPersonaUserAgent,
   type CoherentIdentity,
@@ -11,10 +10,12 @@ import {
   QuietCdpClient,
 } from "@belljar/engine";
 import {
+  buildAcceptLanguages,
+  buildScreenInfoArg,
   type LeaseCustody,
   type LeaseRecordBase,
-  resolveStartupAcceptLanguages,
 } from "@belljar/engine/internal";
+import type { GuestLaunchFields } from "./guest-messages.ts";
 import { canonicalizeJson, type SignedCohortManifest, sha256Hex } from "./manifest.ts";
 import type { MicroVmHost, MicroVmSlot, OrphanedVmCleanup } from "./microvm.ts";
 import type { FirecrackerBootStrategy, SandboxReadinessTrace } from "./provider-types.ts";
@@ -52,58 +53,30 @@ export function guestUserAgent(
   return major > 0 ? buildPersonaUserAgent(major, profile, "linux") : undefined;
 }
 
+/** The guest's `--screen-info` when BIND carries none; sending it anyway would refuse the prewarmed Chrome. */
+const GUEST_DEFAULT_SCREEN_INFO = "{1440x900 workAreaLeft=0 workAreaTop=25 workAreaRight=0 workAreaBottom=0}";
+
 export function buildGuestLaunchBindFields(
   manifest: SignedCohortManifest,
   profile: Contracts.RenderProfile,
-): {
-  userAgent?: string;
-  chromeScreenInfo?: string;
-  chromeWindowSize?: string;
-  chromeWindowPosition?: string;
-  chromeLocale?: string;
-  chromeAcceptLanguages?: string;
-  chromeTimeZone?: string;
-} {
-  const userAgent = guestUserAgent(manifest, profile);
-  const width = profile.viewport?.width ?? 1280;
-  const height = profile.viewport?.height ?? 720;
-  const dpr = profile.viewport?.deviceScaleFactor ?? 1;
-  const screenSpec = profile.screen;
-  const hasCustomScreen =
-    screenSpec !== undefined || Boolean(profile.mobile) || dpr !== 1 || width > 1440 || height > 900;
-  let chromeScreenInfo: string | undefined;
-  if (hasCustomScreen) {
-    const screenWidth = screenSpec?.width ?? (profile.mobile ? width : Math.max(1440, width));
-    const screenHeight = screenSpec?.height ?? (profile.mobile ? height : Math.max(900, height));
-    const workAreaTop = screenSpec?.workAreaTop ?? (profile.mobile ? 0 : 27);
-    const arg = buildChromeScreenInfoArg(screenWidth, screenHeight, workAreaTop, {
-      ...(screenSpec?.workAreaLeft !== undefined ? { workAreaLeft: screenSpec.workAreaLeft } : {}),
-      ...(screenSpec?.workAreaRight !== undefined ? { workAreaRight: screenSpec.workAreaRight } : {}),
-      ...(screenSpec?.workAreaBottom !== undefined ? { workAreaBottom: screenSpec.workAreaBottom } : {}),
-      ...(dpr !== 1 ? { devicePixelRatio: dpr } : {}),
-      ...(screenSpec?.colorDepth !== undefined ? { colorDepth: screenSpec.colorDepth } : {}),
-    });
-    chromeScreenInfo = arg.slice("--screen-info=".length);
-  }
-  const hasCustomViewport =
-    profile.viewport !== undefined && (profile.viewport.width !== 1280 || profile.viewport.height !== 720);
-  const chromeWindowSize = hasCustomViewport ? `${Math.round(width)},${Math.round(height)}` : undefined;
-  const chromeWindowPosition = profile.windowPosition
-    ? `${Math.max(0, Math.round(profile.windowPosition.x))},${Math.max(0, Math.round(profile.windowPosition.y))}`
-    : undefined;
-  const chromeLocale =
-    profile.locale && profile.locale.toLowerCase() !== "en-us" ? profile.locale : undefined;
-  const chromeAcceptLanguages = resolveStartupAcceptLanguages(profile);
-  const chromeTimeZone = profile.timeZone;
-  return {
-    ...(userAgent ? { userAgent } : {}),
-    ...(chromeScreenInfo ? { chromeScreenInfo } : {}),
-    ...(chromeWindowSize ? { chromeWindowSize } : {}),
-    ...(chromeWindowPosition ? { chromeWindowPosition } : {}),
-    ...(chromeLocale ? { chromeLocale } : {}),
-    ...(chromeAcceptLanguages ? { chromeAcceptLanguages } : {}),
-    ...(chromeTimeZone ? { chromeTimeZone } : {}),
+): GuestLaunchFields {
+  const { viewport, windowPosition: pos, locale } = profile;
+  const screenInfo = buildScreenInfoArg(profile).slice("--screen-info=".length);
+  const fields: GuestLaunchFields = {
+    userAgent: guestUserAgent(manifest, profile),
+    chromeScreenInfo: screenInfo === GUEST_DEFAULT_SCREEN_INFO ? undefined : screenInfo,
+    chromeWindowSize:
+      viewport && (viewport.width !== 1280 || viewport.height !== 720)
+        ? `${Math.round(viewport.width)},${Math.round(viewport.height)}`
+        : undefined,
+    chromeWindowPosition: pos
+      ? `${Math.max(0, Math.round(pos.x))},${Math.max(0, Math.round(pos.y))}`
+      : undefined,
+    chromeLocale: locale && locale.toLowerCase() !== "en-us" ? locale : undefined,
+    chromeAcceptLanguages: buildAcceptLanguages(profile),
+    chromeTimeZone: profile.timeZone,
   };
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value));
 }
 
 function guestLaunchTimings(receipt: { chromeLaunchMs?: number; preattachMs?: number }): {

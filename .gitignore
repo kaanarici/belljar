@@ -10,3 +10,4 @@ coverage/
 /tmp/
 /init
 /uffd-pager
+dist-release/

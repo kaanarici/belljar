@@ -111,17 +111,16 @@ export class FleetRouter {
     const fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.pool = new NodePlacementPool({
       nodes: options.nodes,
-      ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
-      ...(options.staleAfterMs !== undefined ? { staleAfterMs: options.staleAfterMs } : {}),
-      ...(options.probeTimeoutMs !== undefined ? { probeTimeoutMs: options.probeTimeoutMs } : {}),
+      pollIntervalMs: options.pollIntervalMs,
+      staleAfterMs: options.staleAfterMs,
+      probeTimeoutMs: options.probeTimeoutMs,
       fetch: fetchFn,
     });
-    const nodeServiceToken = options.nodeServiceToken?.trim();
     this.nodes = new NodeClient({
       pool: this.pool,
       fetch: fetchFn,
       createTimeoutMs: options.createTimeoutMs ?? 10_000,
-      ...(nodeServiceToken ? { nodeServiceToken } : {}),
+      nodeServiceToken: options.nodeServiceToken?.trim(),
     });
     this.placement = new LeasePlacement(options, this.keyring, this.nodes, this.pool, this.intentStore);
   }

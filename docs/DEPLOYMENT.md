@@ -9,7 +9,7 @@ Belljar runs the same router and daemon code in three setups: Local, Single rout
 - `browse` (`bun packages/cli/src/cli.ts browse …`) starts a private daemon on `127.0.0.1` that shuts down when idle. The CLI enables loopback egress on that private daemon.
 - `createBrowser()` in the SDK runs Chrome directly in your process (`LocalLeaseProvider`).
 - Runtimes: Bun 1.4.4+ supports everything, including local `openCdpEndpoint()`. Node 24+ can use the bundled `packages/sdk/dist`: local `createBrowser()` without `openCdpEndpoint()`, remote `createBrowser({ endpoint, apiKey })`, and Playwright `connectOverCDP`.
-- Belljar is not on npm yet. Run scripts from inside the clone so `@belljar/*` resolves.
+- Belljar is not on npm yet. Run scripts from inside the clone, or install the release tarballs (below) outside it.
 
 To run a standalone daemon for local testing, give it a known key. Without one, the daemon generates a random key and never prints it, so every call returns `401`:
 
@@ -87,6 +87,15 @@ Both `belljar-daemon` and `belljar-router` expose:
 `/livez`, `/readyz`, `/metrics` and `/v1/health` need no auth. Keep them on a private network or behind your load balancer's health-check path. On a Postgres-backed router, `/metrics` and the health endpoints query the intent store on every request.
 
 `/readyz` does not launch Chrome. Run `bun run doctor` on each host (or in each image) before sending traffic.
+
+## Release tarballs
+
+`bun run pack:release` builds `dist-release/` (gitignored) with two tarballs and `SHA256SUMS.txt`. Packing twice gives identical bytes.
+
+- `belljar-sdk-<version>.tgz`: `@belljar/sdk`, bundled ESM, self-contained `.d.ts` and `handoff-ui.html`. Runs on Node 24+ and Bun 1.4.4+.
+- `belljar-cli-<version>.tgz`: the `belljar` bin with a bundled CLI, daemon and `skills/belljar/SKILL.md`. Runs on Bun 1.4.4+.
+
+Both have zero npm dependencies, so `bun add ./belljar-*.tgz` or `npm install ./belljar-*.tgz` works offline. Remove them with `bun remove belljar @belljar/sdk` after `belljar daemon stop`.
 
 ## Packaging (`deploy/`)
 

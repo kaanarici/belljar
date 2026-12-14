@@ -379,10 +379,7 @@ export function serveFleetRouter(
           waitMs: parsed.waitMs,
         });
         if (!result.ok) {
-          return makeRouterError(result.status, result.code, requestId, {
-            ...(result.reason ? { reason: result.reason } : {}),
-            ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
-          });
+          return makeRouterError(result.status, result.code, requestId, result);
         }
         return jsonResponse(result.status, result.reply, requestId, {
           location: HTTP_V1_ROUTES.lease(result.reply.handle),

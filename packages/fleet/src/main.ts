@@ -45,16 +45,12 @@ export async function runRouterMain(
   const { intentDb, intentStoreKind, databaseUrl } = storage;
   const { routeSecret, authTokens, nodeServiceToken, adminToken } = credentials;
   const keyring = createRouteKeyring(routeSecret);
+  const limits = { maxEntries: maxIntents, maxEntriesPerTenant: maxIntentsPerTenant };
   let intentStore: CreateIntentStore;
-  if (intentStoreKind === "postgres") {
-    try {
-      const pgClient = deps.createPostgresClient
-        ? deps.createPostgresClient(databaseUrl)
-        : createBunPostgresQueryClient(databaseUrl);
-      const pgStore = new PostgresCreateIntentStore(pgClient, {
-        ...(maxIntents !== undefined ? { maxEntries: maxIntents } : {}),
-        ...(maxIntentsPerTenant !== undefined ? { maxEntriesPerTenant: maxIntentsPerTenant } : {}),
-      });
+  try {
+    if (intentStoreKind === "postgres") {
+      const pgClient = (deps.createPostgresClient ?? createBunPostgresQueryClient)(databaseUrl);
+      const pgStore = new PostgresCreateIntentStore(pgClient, limits);
       try {
         await pgStore.ensureSchema();
       } catch (schemaError) {
@@ -62,20 +58,12 @@ export async function runRouterMain(
         throw schemaError;
       }
       intentStore = pgStore;
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error));
-      return 1;
+    } else {
+      intentStore = new SqliteCreateIntentStore(intentDb, limits);
     }
-  } else {
-    try {
-      intentStore = new SqliteCreateIntentStore(intentDb, {
-        ...(maxIntents !== undefined ? { maxEntries: maxIntents } : {}),
-        ...(maxIntentsPerTenant !== undefined ? { maxEntriesPerTenant: maxIntentsPerTenant } : {}),
-      });
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error));
-      return 1;
-    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 1;
   }
 
   const server = createFleetRouterServer({
@@ -85,10 +73,10 @@ export async function runRouterMain(
     keyring,
     intentStore,
     routerId,
-    ...(reconcileIntervalMs !== undefined ? { reconcileIntervalMs } : {}),
+    reconcileIntervalMs,
     authTokens,
     allowInsecureNodeTransport,
-    ...(nodeServiceToken ? { nodeServiceToken } : {}),
+    nodeServiceToken,
     ...(adminToken ? { adminTokens: [adminToken] } : {}),
   });
 

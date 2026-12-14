@@ -29,24 +29,19 @@ export interface VsockControlSession {
   readonly ready: GuestMessages.GuestReadyMessage;
   readonly vsockAck: string;
   readonly handshakeMs: number;
-  bind(params: {
-    leaseId: string;
-    generation: number;
-    imageDigest: string;
-    expectedChromeDigest: string;
-    policyDigest: string;
-    requireVmgenidReseed: boolean;
-    renderProfile: RenderProfile;
-    userAgent?: string;
-    chromeScreenInfo?: string;
-    chromeWindowSize?: string;
-    chromeWindowPosition?: string;
-    chromeLocale?: string;
-    chromeAcceptLanguages?: string;
-    chromeTimeZone?: string;
-    expectedNicCount?: number;
-    timeoutMs: number;
-  }): Promise<{ bound: GuestMessages.GuestBoundReceipt; transport: CdpTransport; rebindMs: number }>;
+  bind(
+    params: GuestMessages.GuestLaunchFields & {
+      leaseId: string;
+      generation: number;
+      imageDigest: string;
+      expectedChromeDigest: string;
+      policyDigest: string;
+      requireVmgenidReseed: boolean;
+      renderProfile: RenderProfile;
+      expectedNicCount?: number;
+      timeoutMs: number;
+    },
+  ): Promise<{ bound: GuestMessages.GuestBoundReceipt; transport: CdpTransport; rebindMs: number }>;
   /**
    * Warms an UNBOUND pool VM restored from the shared base snapshot. Fails closed unless the guest proves a
    * CRNG reseed and a live Chrome: that Chrome is born after the reseed, so no tenant shares RNG state.
@@ -227,7 +222,7 @@ function createControlSession(
         protocol: GUEST_INIT_PROTOCOL,
         hostTimeMs: Date.now(),
         entropyHex: randomBytes(32).toString("hex"),
-        ...(params.userAgent ? { userAgent: params.userAgent } : {}),
+        userAgent: params.userAgent || undefined,
       };
       buffered.writeLine(JSON.stringify(req));
       const replyLine = await buffered.readLine(params.timeoutMs);
@@ -256,25 +251,19 @@ function createControlSession(
       const rebindStart = performance.now();
       const nonce = randomBytes(24).toString("hex");
       const entropyHex = randomBytes(32).toString("hex");
+      const {
+        expectedChromeDigest: _digest,
+        expectedNicCount: _nics,
+        timeoutMs: _timeout,
+        ...fields
+      } = params;
       const req: GuestMessages.GuestBindRequest = {
         type: "BIND",
         protocol: GUEST_INIT_PROTOCOL,
-        leaseId: params.leaseId,
-        generation: params.generation,
         nonce,
-        imageDigest: params.imageDigest,
-        policyDigest: params.policyDigest,
         hostTimeMs: Date.now(),
         entropyHex,
-        requireVmgenidReseed: params.requireVmgenidReseed,
-        renderProfile: params.renderProfile,
-        ...(params.userAgent ? { userAgent: params.userAgent } : {}),
-        ...(params.chromeScreenInfo ? { chromeScreenInfo: params.chromeScreenInfo } : {}),
-        ...(params.chromeWindowSize ? { chromeWindowSize: params.chromeWindowSize } : {}),
-        ...(params.chromeWindowPosition ? { chromeWindowPosition: params.chromeWindowPosition } : {}),
-        ...(params.chromeLocale ? { chromeLocale: params.chromeLocale } : {}),
-        ...(params.chromeAcceptLanguages ? { chromeAcceptLanguages: params.chromeAcceptLanguages } : {}),
-        ...(params.chromeTimeZone ? { chromeTimeZone: params.chromeTimeZone } : {}),
+        ...fields,
       };
 
       buffered.writeLine(JSON.stringify(req));
