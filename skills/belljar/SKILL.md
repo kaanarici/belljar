@@ -43,11 +43,11 @@ belljar browse fill @e4 --stdin < value.txt   # value never echoed
 belljar browse hover @e9
 belljar browse back
 belljar browse scroll 600
-belljar browse dialog accept            # accept later confirm/prompt dialogs (--text sets prompt text)
+belljar browse dialog accept            # accept the NEXT dialog only, then dismiss (--persist keeps accepting, --text fills a prompt)
 belljar browse dialogs                  # list auto-handled dialogs
 belljar browse act '{"op":"upload","target":"@e5","files":["/abs/path/report.pdf"]}'
 belljar browse status                   # lease, readOnly, handoff state, tabs, unsupported features
-belljar browse capabilities             # transport, role, readOnly, and each session feature
+belljar browse capabilities             # transport, role, readOnly, and which features browse can invoke
 belljar browse close
 ```
 
@@ -78,7 +78,7 @@ console.log(receipt.effect, receipt.snapshot?.tree);
 
 Steps for `act()`: `goto`, `click`, `hover`, `fill`, `type`, `select`, `press`, `scroll`, `back`, `forward`, `upload`, `waitFor`, `extract`, `eval`. `session.run([...steps])` runs a batch with one receipt.
 
-`session.capabilities()` reports transport (`local` or `remote`), role, capability and `readOnly`, plus whether each feature (`watch`, recordings, downloads, uploads, dialogs, cookies, raw CDP, Playwright mode, live view, handoff, profiles, tabs, fork, humanize, request hooks, secrets) works on this session and the reason when it does not. Check it before reaching for a local-only feature on a remote session.
+`session.capabilities()` reports transport (`local` or `remote`), role, capability and `readOnly`, plus whether each feature (`watch`, recordings, downloads, uploads, dialogs, cookies, raw CDP, Playwright mode, live view, handoff, profiles, tabs, fork, humanize, request hooks, secrets) works on this session and the reason when it does not. Check it before reaching for a local-only feature on a remote session. `belljar browse capabilities` and MCP `browser_capabilities` list only features that surface can invoke (dialogs, tabs, handoff, humanize); others read `not_exposed_on_surface`. Local sessions on Node 24 report raw CDP and Playwright mode as `bun_runtime_required`.
 
 Errors are typed: `EgressRefusedError`, `ActionRefusalError` (with `reason`), `LeaseRefusedError` (`outcome`, `reason`, `retryAfterMs`), `SessionClosedError` (`reason`, for example `gate_ended`).
 
@@ -100,7 +100,8 @@ The value is resolved only on its allowed origins, redacted from receipts, snaps
 
 ## Native dialogs, uploads, cookies
 
-- `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. Default is dismiss (and accept `beforeunload`). Change it with `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada" })`, or a local handler `(d) => ({ accept: true, promptText: "Ada" })`, `belljar browse dialog accept [--text "Ada"]`, or MCP `browser_dialog`; read what happened with `await session.dialogs()` or `belljar browse dialogs`.
+- `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. Default is dismiss (and accept `beforeunload`). A policy applies only to **future** dialogs: arm it before the step that opens one. Use `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (next dialog only, then dismiss), or a local handler `(d) => ({ accept: true, promptText: "Ada" })`. `belljar browse dialog accept [--text "Ada"]` and MCP `browser_dialog` `action: "accept"` are one-shot by default; add `--persist` or `persist: true` to keep accepting. Read what happened with `await session.dialogs()` or `belljar browse dialogs`.
+- Migration: `dialogs()` and `setDialogPolicy()` are async. Before: `session.setDialogPolicy("accept"); session.dialogs()`. After: `await session.setDialogPolicy("accept"); await session.dialogs()`.
 - Uploads read only from allowed roots: `browser.open({ allow, uploadRoots: ["/abs/dir"] })`. Paths outside them, or with `..`, are refused.
 - `session.cookieHeader(url)` returns the `Cookie` header the browser would send (for credentialed replay).
 
@@ -135,7 +136,7 @@ Replay matches by role and name and fails closed when the page drifts. Inspect a
 { "mcpServers": { "belljar": { "command": "bun", "args": ["/abs/path/to/belljar/packages/cli/src/cli.ts", "mcp"] } } }
 ```
 
-Tools: `browser_open` (pass `allow`, optional `readOnly`), `browser_snapshot`, `browser_act`, `browser_dialog` (set dialog policy or list handled dialogs), `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_yield` (human review), `browser_call` (discovered tools), `browser_sessions`, `browser_capabilities`, `browser_close`.
+Tools: `browser_open` (pass `allow`, optional `readOnly`), `browser_snapshot`, `browser_act`, `browser_dialog` (one-shot accept by default, `persist: true` to keep accepting, dismiss, or list handled dialogs), `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_yield` (human review), `browser_call` (discovered tools), `browser_sessions`, `browser_capabilities`, `browser_close`.
 
 ## Playwright escape hatch
 

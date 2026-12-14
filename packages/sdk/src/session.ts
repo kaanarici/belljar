@@ -107,6 +107,8 @@ export class BrowserSession {
       capability: this.#control.capability,
       readOnly: this.#lineage.egressPolicy.readOnly === true,
       secretTripwire: this.#lineage.secretTripwire,
+      // The local CDP bridge serves its endpoint with Bun.serve; Node.js hosts reach CDP through a daemon.
+      localBridgeAvailable: typeof Bun !== "undefined",
     });
   }
 
@@ -224,7 +226,7 @@ export class BrowserSession {
   }
 
   /**
-   * How later dialogs are answered: `dismiss` (default), `accept`, a fixed `{ accept, promptText }`
+   * How future dialogs are answered: `dismiss` (default), `accept`, a fixed `{ accept, promptText, once }`
    * decision, or (local sessions only) a handler.
    */
   async setDialogPolicy(

@@ -8,6 +8,7 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
+import { describeSessionCapabilities } from "@belljar/contracts";
 import { LocalLeaseProvider } from "@belljar/engine";
 import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
 import {
@@ -288,6 +289,8 @@ describe("session capabilities match real behavior (real Chrome)", () => {
         store: new EncryptedProfileStore({ masterKey: generateProfileMasterKey() }),
       };
       const mismatches: string[] = [];
+      const working = new Set<SessionFeature>();
+      let declaredCaps: Contracts.SessionCapabilities | undefined;
       for (const feature of SESSION_FEATURES) {
         const root = uploadRoot();
         fx.uploadFile = join(root, "note.txt");
@@ -299,6 +302,7 @@ describe("session capabilities match real behavior (real Chrome)", () => {
         });
         try {
           const caps = session.capabilities();
+          declaredCaps = caps;
           expect(caps).toMatchObject(mode.expectMode);
           const declared = caps.features[feature];
           const probe = await Promise.resolve()
@@ -307,6 +311,7 @@ describe("session capabilities match real behavior (real Chrome)", () => {
               () => "ok",
               (e: unknown) => (e instanceof Error ? e.message : String(e)),
             );
+          if (probe === "ok") working.add(feature);
           if (declared.supported !== (probe === "ok")) {
             mismatches.push(
               `${feature}: declared ${declared.supported ? "supported" : `unsupported (${declared.reason})`}, probe ${probe === "ok" ? "succeeded" : `failed: ${probe}`}`,
@@ -317,6 +322,13 @@ describe("session capabilities match real behavior (real Chrome)", () => {
         }
       }
       expect(mismatches).toEqual([]);
+      // CLI and MCP narrow the same rules to what their commands and tools invoke, never past the SDK.
+      if (!declaredCaps) throw new Error("no session reported capabilities");
+      for (const surface of ["cli", "mcp"] as const) {
+        const narrowed = describeSessionCapabilities({ ...declaredCaps, surface });
+        const overclaimed = SESSION_FEATURES.filter((f) => narrowed.features[f].supported && !working.has(f));
+        expect(`${surface}: ${overclaimed.join(",")}`).toBe(`${surface}: `);
+      }
     }, 240_000);
   }
 });

@@ -250,13 +250,18 @@ export class ControlState {
     this.tabSessions.set(targetId, sessionId);
   }
 
+  /** Whether switch `switchSeq` may still act (in Chrome or here); throws once close began. */
+  isCurrentSwitch(switchSeq: number): boolean {
+    if (this.#closing || this.#closed) throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
+    return switchSeq === this.#switchSeq;
+  }
+
   /**
    * The only writer of the active tab. Refused once close begins; a no-op for a switch superseded by a later
    * one. A session change bumps the epoch and drops the previous tab's main-document facts.
    */
   activateTab(targetId: string, sessionId: string, switchSeq: number): void {
-    if (this.#closing || this.#closed) throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
-    if (switchSeq !== this.#switchSeq) return;
+    if (!this.isCurrentSwitch(switchSeq)) return;
     this.#activeTargetId = targetId;
     if (sessionId === this.#sessionId) return;
     const previous = this.#sessionId;

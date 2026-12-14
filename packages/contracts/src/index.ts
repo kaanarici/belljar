@@ -210,8 +210,8 @@ export {
   type SessionFeature,
   type SessionFeatureSupport,
   type SessionFeatureUnavailableReason,
+  type SessionSurface,
   summarizeSessionCapabilities,
-  withoutSecretRegistration,
 } from "./session-capabilities.ts";
 export type {
   CapturedApiExchange,

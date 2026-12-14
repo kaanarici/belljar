@@ -104,6 +104,7 @@ async function useSession(command: BrowseRequest) {
 
   // `browse` always drives the daemon over HTTP with the full owner grant from `open`.
   const capabilities = describeSessionCapabilities({
+    surface: "cli",
     transport: "remote",
     role: "owner",
     capability: "full",
@@ -315,16 +316,31 @@ async function runSessionCommand(
   if (sub === "dialog") {
     const [action] = pos;
     const text = getTrimmedString(values.text);
+    const persist = values.persist === true;
     if ((action !== "accept" && action !== "dismiss") || pos.length > 1)
-      return usage("dialog accept|dismiss [--text <promptText>]");
-    if (text !== undefined && action !== "accept") return badRequest("--text only applies to dialog accept");
+      return usage("dialog accept|dismiss [--text <promptText>] [--persist]");
+    if ((text !== undefined || persist) && action !== "accept")
+      return badRequest("--text and --persist only apply to dialog accept");
+    // Accept answers just the next dialog unless --persist, so a later surprise confirm() is dismissed.
     const policy: Contracts.JavaScriptDialogWirePolicy =
-      text !== undefined ? { accept: true, promptText: text } : action;
+      action === "dismiss"
+        ? "dismiss"
+        : {
+            accept: true,
+            ...(text !== undefined ? { promptText: text } : {}),
+            ...(persist ? {} : { once: true }),
+          };
     const res = await runOp("setDialogPolicy", { policy }, true);
     if (!res.ok) return res.exitCode;
+    const scope =
+      action === "dismiss"
+        ? "Later dialogs will be dismissed"
+        : persist
+          ? "Later dialogs will be accepted"
+          : "The next dialog will be accepted, later ones dismissed";
     return success(
       { policy },
-      `Later dialogs will be ${action === "accept" ? "accepted" : "dismissed"}${text !== undefined ? ` (prompt text ${JSON.stringify(text)})` : ""}`,
+      `${scope}${text !== undefined ? ` (prompt text ${JSON.stringify(text)})` : ""}`,
     );
   }
 

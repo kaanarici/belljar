@@ -270,11 +270,16 @@ export class RuntimeSession extends SessionResources {
 
   /**
    * How later dialogs are answered; the default dismisses them (and accepts `beforeunload`). A fixed
-   * `{ accept, promptText }` decision is the serializable form the daemon wire carries.
+   * `{ accept, promptText, once }` decision is the serializable form the daemon wire carries. Queued as a
+   * turn, so it never changes how an in-flight action's dialogs are answered.
    */
-  setDialogPolicy(policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision): void {
-    if (!this.control.setDialogPolicy) throw new Error("Dialog policy needs a CDP-backed browser control");
-    this.control.setDialogPolicy(toDialogPolicy(policy));
+  setDialogPolicy(
+    policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
+  ): Promise<void> {
+    return this.withTurn(async () => {
+      if (!this.control.setDialogPolicy) throw new Error("Dialog policy needs a CDP-backed browser control");
+      this.control.setDialogPolicy(toDialogPolicy(policy));
+    });
   }
 
   /** Attaches dialogs answered after `before` so an action never swallows or misattributes one. */

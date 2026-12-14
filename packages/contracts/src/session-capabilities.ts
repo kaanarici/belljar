@@ -2,9 +2,11 @@
 import type { ControlCapability, ControlRole } from "./types.ts";
 
 /**
- * Session features whose availability differs by transport, role, or capability, each with its rule:
+ * Session features whose availability differs by surface, transport, role, or capability, each with its rule:
  * `l` local transport only (no daemon wire op), `m` needs a mutating control (owner role above `read`),
- * `r` needs a mutating control on remote sessions only. Verified against Chrome by the SDK conformance test.
+ * `r` needs a mutating control on remote sessions only, `n` needs the Bun-hosted CDP bridge on local sessions,
+ * `b` invokable from `belljar browse`, `t` invokable as a `belljar mcp` tool. The SDK reaches every feature.
+ * Verified against Chrome by the SDK conformance test and the CLI and MCP suites.
  */
 const FEATURE_RULES = {
   watch: "l",
@@ -12,30 +14,35 @@ const FEATURE_RULES = {
   screencastRecording: "l",
   downloads: "lm",
   uploads: "lm",
-  dialogs: "m",
+  dialogs: "mbt",
   cookies: "l",
-  rawCdp: "",
-  playwrightMode: "m",
+  rawCdp: "n",
+  playwrightMode: "mn",
   liveView: "",
   // Local pause/resume is controller state any role may set; the daemon refuses it on read grants.
-  handoff: "r",
+  handoff: "rbt",
   profiles: "l",
-  tabs: "m",
+  tabs: "mbt",
   fork: "m",
-  humanize: "m",
+  humanize: "mbt",
   requestHook: "lm",
   secrets: "lm",
 } as const;
 export type SessionFeature = keyof typeof FEATURE_RULES;
 export const SESSION_FEATURES = Object.keys(FEATURE_RULES) as readonly SessionFeature[];
 
+/** The caller-facing surface: the SDK API, `belljar browse` commands, or `belljar mcp` tools. */
+export type SessionSurface = "sdk" | "cli" | "mcp";
+const SURFACE_RULE = { sdk: "", cli: "b", mcp: "t" } as const;
+
 export type SessionFeatureUnavailableReason =
+  | "not_exposed_on_surface"
   | "remote_transport"
+  | "bun_runtime_required"
   | "observer_role"
   | "read_capability"
   | "full_capability_required"
-  | "secret_tripwire_unwired"
-  | "secret_registration_unavailable";
+  | "secret_tripwire_unwired";
 
 export type SessionFeatureSupport =
   | { readonly supported: true }
@@ -57,6 +64,10 @@ export interface SessionCapabilityInput {
   readonly readOnly?: boolean;
   /** True when the egress path scans with the browser's secret vault (built-in local provider). */
   readonly secretTripwire?: boolean;
+  /** False when a local session runs outside Bun, so `openCdpEndpoint()` has no bridge server. */
+  readonly localBridgeAvailable?: boolean;
+  /** Surface the caller reaches the session through (default `sdk`). */
+  readonly surface?: SessionSurface;
 }
 
 function unavailableReason(
@@ -64,8 +75,11 @@ function unavailableReason(
   input: SessionCapabilityInput,
 ): SessionFeatureUnavailableReason | undefined {
   const rule: string = FEATURE_RULES[feature];
+  const surfaceRule = SURFACE_RULE[input.surface ?? "sdk"];
+  if (surfaceRule && !rule.includes(surfaceRule)) return "not_exposed_on_surface";
   const remote = input.transport === "remote";
   if (remote && rule.includes("l")) return "remote_transport";
+  if (!remote && rule.includes("n") && input.localBridgeAvailable === false) return "bun_runtime_required";
   if (rule.includes("m") || (remote && rule.includes("r"))) {
     if (input.role === "observer") return "observer_role";
     if (input.capability === "read") return "read_capability";
@@ -91,13 +105,6 @@ export function describeSessionCapabilities(input: SessionCapabilityInput): Sess
     readOnly: input.readOnly === true,
     features,
   };
-}
-
-/** For hosts (MCP) whose callers cannot register vault secrets: `secrets` must not read as supported. */
-export function withoutSecretRegistration(caps: SessionCapabilities): SessionCapabilities {
-  if (!caps.features.secrets.supported) return caps;
-  const secrets = { supported: false, reason: "secret_registration_unavailable" } as const;
-  return { ...caps, features: { ...caps.features, secrets } };
 }
 
 /** Compact form for agent-facing metadata: every feature not listed in `unsupported` is supported. */

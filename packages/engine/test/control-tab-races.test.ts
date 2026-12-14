@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as dns from "node:dns/promises";
 import { type CdpTransport, QuietCdpClient } from "../src/cdp.ts";
 import { getGuardedControlBridge, QuietBrowserControl } from "../src/control.ts";
 
@@ -7,6 +8,7 @@ type Sent = { id: number; method: string; params?: Record<string, unknown>; sess
 type Reply = Record<string, unknown> | Promise<Record<string, unknown>>;
 
 const URL_A = "https://93.184.215.14/a";
+const LOCAL_URL = "http://localhost:8080/a";
 const UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -87,7 +89,11 @@ async function fakeTabs() {
     broker: { getReceipts: () => [], hasUpstreamProxy: false } as unknown as Parameters<
       typeof QuietBrowserControl.attach
     >[0]["broker"],
-    egressPolicy: { allowPublicInternet: true, followOffsiteRedirects: true },
+    egressPolicy: {
+      allowPublicInternet: true,
+      followOffsiteRedirects: true,
+      allowLoopbackOrigins: ["http://localhost:8080"],
+    },
     readiness: { engineVersion: "test" } as Parameters<typeof QuietBrowserControl.attach>[0]["readiness"],
     assertActive: () => {},
   });
@@ -101,6 +107,9 @@ async function fakeTabs() {
     sent,
     tabChanges,
     hold: (method: string) => holding.add(method),
+    /** Targets of every `Target.activateTarget` sent, in wire order. */
+    activations: () =>
+      sent.filter((m) => m.method === "Target.activateTarget").map((m) => m.params?.targetId),
     /** Delivers one held reply for `method`: the oldest, or with `last` the newest. */
     release: async (method: string, last = false) => {
       const queue = held.get(method);
@@ -216,7 +225,75 @@ describe("ControlState fences tab state by session and epoch", () => {
     expect(t.bridge.sessionId).toBe("sess-C");
     expect(bInfo.active).toBe(false);
     expect((await t.control.listTabs()).find((tab) => tab.active)?.targetId).toBe("C");
+    // Chrome's focus agrees with ours: the stale switch to B never sends its activation.
+    expect(t.activations()).toEqual(["C"]);
     await t.control.close();
+  });
+
+  test("a superseded switch already past its gate is followed by the newer activation", async () => {
+    const t = await fakeTabs();
+    t.hold("Target.activateTarget");
+    const toB = t.control.switchTab("B");
+    await t.waitHeld("Target.activateTarget");
+    const toC = t.control.switchTab("C");
+    await t.waitHeld("Target.activateTarget", 2);
+    await t.release("Target.activateTarget", true);
+    await t.release("Target.activateTarget");
+    await Promise.all([toB, toC]);
+
+    expect(t.activations()).toEqual(["B", "C"]);
+    expect(t.bridge.sessionId).toBe("sess-C");
+    expect((await t.control.listTabs()).find((tab) => tab.active)?.targetId).toBe("C");
+    await t.control.close();
+  });
+
+  test("switching tabs during async URL validation never navigates the new tab", async () => {
+    const t = await fakeTabs();
+    let resolveLookup: (v: Array<{ address: string; family: number }>) => void = () => {};
+    const lookup = spyOn(dns, "lookup").mockImplementation((() => {
+      return new Promise((resolve) => {
+        resolveLookup = resolve;
+      });
+    }) as unknown as typeof dns.lookup);
+    try {
+      const nav = t.control.navigate(LOCAL_URL);
+      for (let i = 0; i < 100 && lookup.mock.calls.length === 0; i++) await flush();
+      expect(lookup.mock.calls.length).toBe(1);
+      await t.control.switchTab("B");
+      resolveLookup([{ address: "127.0.0.1", family: 4 }]);
+      const result = await nav;
+
+      expect(result.receipt.outcome).not.toBe("ok");
+      expect(result.receipt.detail).toBe("tab_switched_before_dispatch");
+      expect(t.sent.filter((m) => m.method === "Page.navigate")).toEqual([]);
+      expect(t.bridge.sessionId).toBe("sess-B");
+    } finally {
+      lookup.mockRestore();
+    }
+    await t.control.close();
+  });
+
+  test("close() during async URL validation dispatches no navigation", async () => {
+    const t = await fakeTabs();
+    let resolveLookup: (v: Array<{ address: string; family: number }>) => void = () => {};
+    const lookup = spyOn(dns, "lookup").mockImplementation((() => {
+      return new Promise((resolve) => {
+        resolveLookup = resolve;
+      });
+    }) as unknown as typeof dns.lookup);
+    try {
+      const nav = t.control.navigate(LOCAL_URL);
+      for (let i = 0; i < 100 && lookup.mock.calls.length === 0; i++) await flush();
+      await t.control.close();
+      resolveLookup([{ address: "127.0.0.1", family: 4 }]);
+      const result = await nav;
+
+      expect(result.receipt.outcome).not.toBe("ok");
+      expect(result.receipt.detail).toBe("control_closed_before_dispatch");
+      expect(t.sent.filter((m) => m.method === "Page.navigate")).toEqual([]);
+    } finally {
+      lookup.mockRestore();
+    }
   });
 
   test("close() during switchTab() never activates the new tab", async () => {
@@ -236,6 +313,7 @@ describe("ControlState fences tab state by session and epoch", () => {
     expect(await switching).toMatch(/closed/);
     expect(t.bridge.sessionId).toBe("sess-A");
     expect(t.tabChanges).toEqual([]);
+    expect(t.activations()).toEqual([]);
 
     await t.release("Page.stopScreencast");
     await closing;

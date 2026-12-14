@@ -191,12 +191,13 @@ const OP_ALLOWED_ARGS: Partial<Record<OpName, ReadonlySet<string>>> = {
   setDialogPolicy: new Set(["policy"]),
 };
 const MAX_DIALOG_PROMPT_CHARS = 8192;
-const DIALOG_DECISION_KEYS = new Set(["accept", "promptText"]);
+const DIALOG_DECISION_KEYS = new Set(["accept", "promptText", "once"]);
 
 function checkDialogPolicy(policy: unknown): string | null {
   if (policy === "dismiss" || policy === "accept") return null;
   if (!isPlainObject(policy) || typeof policy.accept !== "boolean") return "invalid_dialog_policy";
   if (checkAllowedKeys(policy, DIALOG_DECISION_KEYS)) return "invalid_dialog_policy";
+  if (policy.once !== undefined && typeof policy.once !== "boolean") return "invalid_dialog_policy";
   const text = policy.promptText;
   if (text !== undefined && (typeof text !== "string" || text.length > MAX_DIALOG_PROMPT_CHARS))
     return "invalid_dialog_prompt_text";

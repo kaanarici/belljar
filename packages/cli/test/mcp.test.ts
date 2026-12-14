@@ -7,10 +7,20 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { SESSION_FEATURES, type SessionFeature } from "@belljar/contracts";
 import { isProcessAlive } from "@belljar/engine";
 import { createMcpHandler, MCP_PROTOCOL_VERSION } from "../src/mcp.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
+
+/** The only session features an MCP tool (or tool argument) can invoke, and how. */
+const MCP_FEATURE_TOOLS: Partial<Record<SessionFeature, [tool: string, argument?: string]>> = {
+  dialogs: ["browser_dialog"],
+  handoff: ["browser_yield"],
+  tabs: ["browser_tabs"],
+  humanize: ["browser_act", "humanize"],
+};
+const MCP_TOOL_FEATURES = Object.keys(MCP_FEATURE_TOOLS);
 
 interface RpcReply {
   id: number | string | null;
@@ -82,7 +92,7 @@ describe("MCP handler protocol", () => {
       const list = (await handler.handle({ jsonrpc: "2.0", id: 4, method: "tools/list" })) as RpcReply;
       const tools = list.result?.tools as Array<{
         name: string;
-        inputSchema: { type: string; required?: string[] };
+        inputSchema: { type: string; required?: string[]; properties?: Record<string, unknown> };
         annotations: Record<string, boolean | string>;
       }>;
       expect(tools.map((t) => t.name)).toEqual([
@@ -103,6 +113,13 @@ describe("MCP handler protocol", () => {
       ]);
       const byName = new Map(tools.map((t) => [t.name, t]));
       for (const t of tools) expect(t.inputSchema.type).toBe("object");
+      for (const [tool, argument] of Object.values(MCP_FEATURE_TOOLS)) {
+        const schema = byName.get(tool)?.inputSchema;
+        expect(schema).toBeDefined();
+        if (argument) expect(schema?.properties?.[argument]).toBeDefined();
+      }
+      // browser_open sets no upload roots, so an upload step is always refused: uploads stay unadvertised.
+      expect(byName.get("browser_open")?.inputSchema.properties).not.toHaveProperty("uploadRoots");
       expect(byName.get("browser_open")?.inputSchema.required).toEqual(["url", "allow"]);
       expect(byName.get("browser_open")?.annotations).toMatchObject({
         destructiveHint: false,
@@ -307,18 +324,29 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       }>;
       expect(sessionsList).toHaveLength(1);
       expect(sessionsList[0]?.sessionId).toBe(sessionId);
-      // Local MCP sessions run on the built-in provider: every feature but secret registration is available.
+      // MCP advertises only features one of its tools can invoke; the rest are not exposed on this surface.
+      const exposed = new Set<string>(MCP_TOOL_FEATURES);
       const localMode = {
         transport: "local",
         role: "owner",
         capability: "full",
         readOnly: false,
-        unsupported: { secrets: "secret_registration_unavailable" },
+        unsupported: Object.fromEntries(
+          SESSION_FEATURES.filter((f) => !exposed.has(f)).map((f) => [f, "not_exposed_on_surface"]),
+        ),
       };
       expect(opened.capabilities).toEqual(localMode);
       expect(sessionsList[0]).toMatchObject({ capabilities: localMode });
       const caps = toolJson(await client.call("browser_capabilities", { sessionId }));
-      expect(caps).toMatchObject({ transport: "local", features: { watch: { supported: true } } });
+      expect(caps).toMatchObject({
+        transport: "local",
+        features: {
+          watch: { supported: false, reason: "not_exposed_on_surface" },
+          rawCdp: { supported: false, reason: "not_exposed_on_surface" },
+          uploads: { supported: false, reason: "not_exposed_on_surface" },
+          handoff: { supported: true },
+        },
+      });
 
       expect(openedTree).toContain("idle");
       const focused = await client.call("browser_snapshot", { sessionId, interactive: true });
@@ -855,6 +883,7 @@ describe("MCP dialogs and read-only egress (real Chrome)", () => {
       res.end(`<!doctype html><html><head><title>Dialogs</title></head><body>
         <button id="c" type="button" onclick="out.textContent = confirm('Sure?') ? 'confirmed' : 'cancelled'">Confirm</button>
         <button id="p" type="button" onclick="out.textContent = 'name:' + prompt('Name?', 'def')">Prompt</button>
+        <button id="t" type="button" onclick="out.textContent = 'twice:' + confirm('First?') + ':' + confirm('Second?')">Twice</button>
         <button id="w" type="button" onclick="fetch('/w', { method: 'POST' }).then((r) => { out.textContent = r.ok ? 'posted ' + r.status : 'blocked' }, () => { out.textContent = 'blocked' })">Write</button>
         <div id="out">idle</div>
       </body></html>`);
@@ -889,22 +918,43 @@ describe("MCP dialogs and read-only egress (real Chrome)", () => {
       const { sessionId } = toolJson(await call("browser_open", { url: `${origin}/`, allow: [origin] }));
       expect(brief((await act(sessionId, "#c", "cancelled")).dialogs)).toEqual(["confirm:Sure?:dismissed"]);
 
-      const set = toolJson(await call("browser_dialog", { sessionId, action: "accept", promptText: "Ada" }));
-      expect(set).toMatchObject({ action: "accept" });
+      // accept is one-shot by default: the first confirm is accepted, the unexpected second one dismissed.
+      expect(toolJson(await call("browser_dialog", { sessionId, action: "accept" }))).toMatchObject({
+        action: "accept",
+      });
+      expect(brief((await act(sessionId, "#t", "twice:true:false")).dialogs)).toEqual([
+        "confirm:First?:accepted",
+        "confirm:Second?:dismissed",
+      ]);
+      expect(brief((await act(sessionId, "#c", "cancelled")).dialogs)).toEqual(["confirm:Sure?:dismissed"]);
+
+      await call("browser_dialog", { sessionId, action: "accept", promptText: "Ada" });
       expect(brief((await act(sessionId, "#p", "name:Ada")).dialogs)).toEqual(["prompt:Name?:accepted"]);
+      await call("browser_dialog", { sessionId, action: "accept", persist: true });
+      expect(brief((await act(sessionId, "#t", "twice:true:true")).dialogs)).toEqual([
+        "confirm:First?:accepted",
+        "confirm:Second?:accepted",
+      ]);
+      await call("browser_dialog", { sessionId, action: "dismiss" });
       expect(brief(toolJson(await call("browser_dialog", { sessionId, action: "list" })).dialogs)).toEqual([
         "confirm:Sure?:dismissed",
+        "confirm:First?:accepted",
+        "confirm:Second?:dismissed",
+        "confirm:Sure?:dismissed",
         "prompt:Name?:accepted",
+        "confirm:First?:accepted",
+        "confirm:Second?:accepted",
       ]);
-      expect(
-        toolErrorText(await call("browser_dialog", { sessionId, action: "dismiss", promptText: "x" })),
-      ).toContain("promptText only applies");
+      for (const extra of [{ promptText: "x" }, { persist: true }])
+        expect(
+          toolErrorText(await call("browser_dialog", { sessionId, action: "dismiss", ...extra })),
+        ).toContain("only apply to action");
       const caps = toolJson(await call("browser_capabilities", { sessionId }));
       expect(caps).toMatchObject({
         readOnly: false,
         features: {
           dialogs: { supported: true },
-          secrets: { supported: false, reason: "secret_registration_unavailable" },
+          secrets: { supported: false, reason: "not_exposed_on_surface" },
         },
       });
       expect((await act(sessionId, "#w", "posted 200")).dialogs).toBeUndefined();

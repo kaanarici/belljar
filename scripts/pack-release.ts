@@ -23,7 +23,11 @@ const stageDir = mkdtempSync(join(tmpdir(), "belljar-release-"));
 process.on("exit", () => rmSync(stageDir, { recursive: true, force: true }));
 const rootPkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const { version, license, homepage, repository, bugs } = rootPkg;
-const common = { version, license, homepage, repository, bugs, type: "module" };
+// Every build names the exact commit it came from; a dirty tree is marked so it never passes as that commit.
+const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim() !== "";
+const belljarCommit = dirty ? `${head}-dirty` : head;
+const common = { version, license, homepage, repository, bugs, type: "module", belljarCommit };
 
 /** Bundled CLI paths that assume the monorepo layout, rewritten to the tarball layout. */
 const CLI_PATH_REWRITES: Record<string, [string, string]> = {
@@ -129,5 +133,8 @@ const sums = readdirSync(outDir)
     console.log(`${f}  ${bytes.length} bytes`);
     return `${createHash("sha256").update(bytes).digest("hex")}  ${f}\n`;
   });
-writeFileSync(join(outDir, "SHA256SUMS.txt"), sums.join(""));
-console.log(`Wrote dist-release/ (${sums.length} tarballs + SHA256SUMS.txt)`);
+writeFileSync(
+  join(outDir, "SHA256SUMS.txt"),
+  `# belljar ${version} commit ${belljarCommit}\n${sums.join("")}`,
+);
+console.log(`Wrote dist-release/ (${sums.length} tarballs + SHA256SUMS.txt) for ${belljarCommit}`);

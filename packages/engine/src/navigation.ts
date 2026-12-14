@@ -10,6 +10,8 @@ export type NavigationState = Pick<
   ControlState,
   | "cdp"
   | "closed"
+  | "closing"
+  | "ticket"
   | "deadlineMs"
   | "egressPolicy"
   | "broker"
@@ -51,11 +53,17 @@ export async function navigate(
     startedAtMs: Date.now(),
     startedPerf: performance.now(),
   };
+  // The tab this navigation targets is fixed now, before validation yields to a concurrent switch or close.
+  const startTab = ctx.ticket();
   const parsed = parseTargetUrl(url);
   if (!parsed) return recordNavFailure(ctx, attempt, "egress_refused", "invalid_url");
   const validation = await resolveAndValidateTarget(parsed, ctx.egressPolicy, parsed.protocol === "https:");
   if (options.signal?.aborted) throw aborted();
   if (!validation.allowed) return recordNavFailure(ctx, attempt, "egress_refused", validation.reason);
+  if (ctx.closed || ctx.closing)
+    return recordNavFailure(ctx, attempt, "action_failed", "control_closed_before_dispatch");
+  if (!ctx.isCurrent(startTab))
+    return recordNavFailure(ctx, attempt, "action_failed", "tab_switched_before_dispatch");
 
   const timeoutMs = Math.min(options.timeoutMs ?? 15_000, Math.max(1, ctx.deadlineMs - Date.now()));
   const waitUntil = options.waitUntil ?? "load";

@@ -217,7 +217,20 @@ The [self-check](#measured-numbers) covers default settings, not Playwright comp
 
 ### Dialogs, uploads, one-time codes
 
-Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire: they are dismissed by default, `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada" })`, a local handler, `belljar browse dialog`, or MCP `browser_dialog` changes that, and `await session.dialogs()` lists what happened. `browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
+Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. They are dismissed by default (`beforeunload` is accepted so navigation proceeds). A policy only applies to **future** dialogs, so arm it before the click that opens one: `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (answer only the next dialog, then dismiss), or a local handler. `belljar browse dialog accept` and MCP `browser_dialog` with `action: "accept"` are one-shot by default: they accept the next dialog and dismiss any later surprise, unless you pass `--persist` or `persist: true`. A policy change waits for in-flight actions, and `await session.dialogs()` lists what happened.
+
+Migrating from earlier builds: `dialogs()` and `setDialogPolicy()` are now async on every session.
+
+```ts
+// Before
+session.setDialogPolicy("accept");
+const events = session.dialogs();
+// After
+await session.setDialogPolicy("accept");
+const events = await session.dialogs();
+```
+
+`browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
 
 ### MCP
 
@@ -237,7 +250,9 @@ Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](exam
 
 - **The secret tripwire is defense in depth.** It catches known secret values, and common encodings of them, leaving for the wrong origin. It does not replace the egress allow-list or least-privilege credentials.
 - **Forks are same-principal only.** A fork copies cookies and storage, so clones stay with the tenant that owns the source. Read-only branches block writes, but side-effecting GETs still go out.
+- **Platform certification.** Linux x86_64 with official Google Chrome is the CI-certified platform. macOS with local Chrome is supported for local development but has no automated CI certification. Firecracker/KVM stays experimental.
 - **Firecracker needs Linux x86_64 with `/dev/kvm`.** macOS and plain Linux run the local Chrome backend, which is not a multi-tenant boundary. The microVM paths are experimental and have no automated CI on real KVM.
+- **Capabilities are per surface.** `session.capabilities()` reports what the SDK can do. `belljar browse capabilities` and MCP `browser_capabilities` report only features their commands or tools can invoke (dialogs, tabs, handoff, humanize); the rest read `not_exposed_on_surface`. On Node 24, local sessions report raw CDP and Playwright mode as `bun_runtime_required`.
 - **Not an anti-bot tool.** Belljar does not solve or bypass CAPTCHAs or challenges. The self-check shows Belljar looks like the same Chrome without automation; whether a site lets that Chrome in depends on the site and your network exit.
 - **Bring your own agent and your own Chrome.** Belljar ships no LLM loop and does not bundle or redistribute Chrome ([THIRD_PARTY.md](THIRD_PARTY.md)).
 

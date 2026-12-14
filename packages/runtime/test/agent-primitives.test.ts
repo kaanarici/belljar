@@ -15,7 +15,9 @@ const PAGES: Record<string, (other: string) => string> = {
   "/dialogs":
     () => `<button id="c" onclick="out.textContent = 'confirm:' + confirm('Delete?')">Confirm</button>
     <button id="p" onclick="out.textContent = 'prompt:' + prompt('Name?', 'anon')">Prompt</button>
-    <button id="a" onclick="alert('hi'); out.textContent = 'alerted'">Alert</button><output id="out"></output>`,
+    <button id="a" onclick="alert('hi'); out.textContent = 'alerted'">Alert</button>
+    <button id="t" onclick="out.textContent = 'twice:' + confirm('First?') + ':' + confirm('Second?')">Twice</button>
+    <output id="out"></output>`,
   "/hover": () => `<nav><button onmouseenter="sub.hidden = false">Products</button>
     <div id="sub" hidden><a href="#laptops">Laptops</a></div></nav>`,
   "/one": () => `<h1>One</h1><a href="/two">Go two</a>`,
@@ -145,15 +147,17 @@ describe("agent primitives on real Chrome", () => {
     await session.act({ op: "click", target: ref(snap, "button", "Prompt") });
     expect(await outText()).toBe("prompt:null");
 
-    session.setDialogPolicy((d) => (d.type === "prompt" ? { accept: true, promptText: "Ada" } : undefined));
+    await session.setDialogPolicy((d) =>
+      d.type === "prompt" ? { accept: true, promptText: "Ada" } : undefined,
+    );
     await session.act({ op: "click", target: ref(snap, "button", "Prompt") });
     expect(await outText()).toBe("prompt:Ada");
-    session.setDialogPolicy("accept");
+    await session.setDialogPolicy("accept");
     await session.act({ op: "click", target: ref(snap, "button", "Confirm") });
     expect(await outText()).toBe("confirm:true");
     await session.act({ op: "click", target: ref(snap, "button", "Alert") });
     expect(await outText()).toBe("alerted");
-    session.setDialogPolicy("dismiss");
+    await session.setDialogPolicy("dismiss");
 
     const dialogs = session.dialogs().map(({ type, message, handledAction, defaultPrompt }) => ({
       type,
@@ -169,6 +173,30 @@ describe("agent primitives on real Chrome", () => {
       { type: "alert", message: "hi", handledAction: "accepted" },
     ]);
     expect(session.dialogs().every((d) => d.url.startsWith(origin) && d.timestampMs > 0)).toBe(true);
+  });
+
+  test("a one-shot accept answers only the next dialog and queues behind in-flight actions", async () => {
+    await session.goto(`${origin}/dialogs`);
+    const snap = await session.snapshot();
+    const twice = ref(snap, "button", "Twice");
+    await session.setDialogPolicy({ accept: true, once: true });
+    const first = await session.act({ op: "click", target: twice });
+    expect(await outText()).toBe("twice:true:false");
+    expect(first.dialogs?.map((d) => `${d.message}:${d.handledAction}`)).toEqual([
+      "First?:accepted",
+      "Second?:dismissed",
+    ]);
+    await session.act({ op: "click", target: twice });
+    expect(await outText()).toBe("twice:false:false");
+
+    // A policy set while an action runs waits for it, so that action's dialogs keep the earlier answer.
+    const inFlight = session.act({ op: "click", target: twice });
+    const queued = session.setDialogPolicy("accept");
+    expect((await inFlight).dialogs?.map((d) => d.handledAction)).toEqual(["dismissed", "dismissed"]);
+    await queued;
+    await session.act({ op: "click", target: twice });
+    expect(await outText()).toBe("twice:true:true");
+    await session.setDialogPolicy("dismiss");
   });
 
   test("hover opens a hover menu; back and forward walk history", async () => {

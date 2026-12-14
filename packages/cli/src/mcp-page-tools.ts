@@ -216,16 +216,17 @@ export function pageTools(reg: McpRegistry.SessionRegistry, allowEval: boolean):
   ];
 }
 
-/** `browser_dialog`: sets how later JS dialogs are answered, or lists the ones answered so far. */
+/** `browser_dialog`: sets how future JS dialogs are answered, or lists the ones answered so far. */
 function dialogTool(reg: McpRegistry.SessionRegistry): ToolDef {
   return {
     name: "browser_dialog",
     description:
-      "Native alert/confirm/prompt dialogs never block: they are dismissed by default. accept or dismiss sets how later dialogs are answered (promptText fills a prompt on accept); list returns the dialogs answered so far. browser_act also reports dialogs its steps triggered.",
+      "Native alert/confirm/prompt dialogs never block: they are dismissed by default. Set the answer before the step that opens a dialog. accept answers only the next dialog (later ones are dismissed) unless persist is true; promptText fills a prompt; dismiss restores the default; list returns the dialogs answered so far. browser_act also reports dialogs its steps triggered.",
     inputSchema: sessionSchema(
       {
         action: enumStr(["accept", "dismiss", "list"]),
         promptText: str("For accept: text entered into prompt() dialogs"),
+        persist: bool("For accept: keep accepting every later dialog instead of only the next one"),
       },
       "action",
     ),
@@ -233,12 +234,16 @@ function dialogTool(reg: McpRegistry.SessionRegistry): ToolDef {
     run: reg.withSession(async (session, args) => {
       const action = args.need("action");
       const promptText = args.str("promptText");
-      if (promptText !== undefined && action !== "accept")
-        throw new ToolError('promptText only applies to action "accept"');
-      if (action !== "list")
-        await session.setDialogPolicy(
-          promptText !== undefined ? { accept: true, promptText } : (action as "accept" | "dismiss"),
-        );
+      const persist = args.bool("persist") === true;
+      if ((promptText !== undefined || persist) && action !== "accept")
+        throw new ToolError('promptText and persist only apply to action "accept"');
+      if (action === "dismiss") await session.setDialogPolicy("dismiss");
+      else if (action === "accept")
+        await session.setDialogPolicy({
+          accept: true,
+          ...opt("promptText", promptText),
+          ...(persist ? {} : { once: true }),
+        });
       return textResult({ action, dialogs: await session.dialogs() });
     }),
   };
@@ -373,7 +378,7 @@ export function sessionListTools(reg: McpRegistry.SessionRegistry): ToolDef[] {
     {
       name: "browser_capabilities",
       description:
-        "Which session features work here (watch, downloads, raw CDP, handoff, ...) and why others do not.",
+        "Which session features MCP tools can use on this session (dialogs, tabs, handoff, humanize) and why the rest are unavailable.",
       inputSchema: sessionSchema(),
       annotations: readOnly("Session capabilities"),
       run: reg.withSession(async (session) => textResult(McpRegistry.mcpCapabilities(session))),

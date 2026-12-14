@@ -5,11 +5,11 @@ import {
   decodeHumanizeInput,
   decodePersonaInput,
   decodeStealthInput,
+  describeSessionCapabilities,
   normalizeSessionStealth,
   type SessionCapabilities,
   type SessionStealthOptions,
   summarizeSessionCapabilities,
-  withoutSecretRegistration,
 } from "@belljar/contracts";
 import {
   type BelljarBrowser,
@@ -82,9 +82,9 @@ export function snapshotMeta(entry: SessionEntry, { url, title, snapshotId, node
   };
 }
 
-/** MCP has no tool to register vault secrets, so it never advertises `secrets` as usable. */
+/** Only features some MCP tool can invoke read as supported (no `secrets`, `watch`, raw CDP, ...). */
 export const mcpCapabilities = (session: BrowserSession): SessionCapabilities =>
-  withoutSecretRegistration(session.capabilities());
+  describeSessionCapabilities({ ...session.capabilities(), surface: "mcp" });
 
 export const expiresInMs = (entry: SessionEntry): number =>
   Math.max(0, entry.session.lease.deadlineMs - Date.now());

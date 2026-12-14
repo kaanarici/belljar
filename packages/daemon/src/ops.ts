@@ -325,7 +325,7 @@ export class LeaseOpLane {
       case "dialogs":
         return runtime.dialogs();
       case "setDialogPolicy":
-        runtime.setDialogPolicy(request.args.policy);
+        await runtime.setDialogPolicy(request.args.policy);
         return null;
     }
   }

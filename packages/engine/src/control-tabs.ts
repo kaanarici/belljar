@@ -28,6 +28,7 @@ type TabState = NavigationState &
     | "armFrameAutoAttach"
     | "addUnsubscriber"
     | "beginTabSwitch"
+    | "isCurrentSwitch"
     | "adoptTab"
     | "activateTab"
     | "detachSession"
@@ -83,6 +84,8 @@ export async function switchTab(ctx: TabState, targetId: string): Promise<Contra
     ctx.adoptTab(targetId, sessionId);
     await prepareTabSession(ctx, sessionId);
   }
+  // One gate for Chrome and our state: a superseded switch must not move Chrome's focus after a newer one did.
+  if (!ctx.isCurrentSwitch(switchSeq)) return toTabInfo(ctx, info);
   await ctx.cdp
     .send("Target.activateTarget", { targetId })
     .catch(() => debuglog("belljar")("control-tabs: Tab activation failed"));

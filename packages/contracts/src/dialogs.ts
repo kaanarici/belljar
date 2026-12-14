@@ -14,6 +14,11 @@ export interface JavaScriptDialogDecision {
   accept: boolean;
   /** Text entered into a `prompt` before it is accepted. */
   promptText?: string;
+  /**
+   * As a policy: answer only the next `alert`/`confirm`/`prompt` this way, then dismiss every later one.
+   * `beforeunload` never consumes it. Ignored when a handler returns the decision.
+   */
+  once?: boolean;
 }
 
 /**
@@ -30,7 +35,8 @@ export type JavaScriptDialogPolicy =
 
 /**
  * Serializable policy the daemon `/ops` wire, `belljar browse dialog` and MCP `browser_dialog` carry. A
- * decision answers every later dialog; `{ accept: false }` behaves like `dismiss` (`beforeunload` still proceeds).
+ * decision answers every later dialog unless `once` limits it to the next one; `{ accept: false }` behaves
+ * like `dismiss` (`beforeunload` still proceeds).
  */
 export type JavaScriptDialogWirePolicy = "dismiss" | "accept" | JavaScriptDialogDecision;
 
@@ -44,7 +50,14 @@ export function toDialogPolicy(
     accept: true,
     ...(policy.promptText !== undefined ? { promptText: policy.promptText } : {}),
   };
-  return () => ({ ...decision });
+  if (!policy.once) return () => ({ ...decision });
+  // Dialog handlers run one at a time on the event loop, so the flag flips before any later dialog is seen.
+  let spent = false;
+  return (dialog) => {
+    if (spent || dialog.type === "beforeunload") return undefined;
+    spent = true;
+    return { ...decision };
+  };
 }
 
 export interface JavaScriptDialogEvent extends JavaScriptDialogInfo {
