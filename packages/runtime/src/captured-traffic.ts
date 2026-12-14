@@ -3,6 +3,9 @@ import type { CapturedApiExchange } from "@belljar/contracts";
 import type { CdpSessionBridge } from "./cdp-bridge.ts";
 import { redactRecordHeaders, sanitizeJsonValue, sanitizeUrlAndQuery } from "./network-redaction.ts";
 
+export const DEFAULT_MAX_CAPTURED_EXCHANGES = 500;
+export const DEFAULT_MAX_CAPTURED_EXCHANGE_BYTES = 16 * 1024 * 1024;
+
 const NON_SETTLE_RESOURCE_TYPES = new Set(["eventsource", "websocket", "media", "ping", "beacon"]);
 export const STREAMING_CONTENT_TYPE_PATTERN =
   /text\/event-stream|application\/x-ndjson|multipart\/x-mixed-replace/i;
@@ -28,6 +31,16 @@ export interface ExchangeMeta {
   seq: number;
   resourceType: string;
   startedAtMs: number;
+}
+
+export type CapturedExchangeMeta = ExchangeMeta;
+
+/** A captured exchange tagged with the CDP resource type of the request that produced it. */
+export type ObservedApiExchange = CapturedApiExchange & { resourceType: string };
+
+export interface CapturedTrafficOptions {
+  readonly maxExchanges?: number;
+  readonly maxExchangeBytes?: number;
 }
 
 export interface TrackedPendingRequest {
@@ -68,6 +81,108 @@ function tryParseJson(raw: string): { ok: true; value: unknown } | { ok: false }
   }
 }
 
+function normalizeLimit(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(1, Math.floor(value)) : fallback;
+}
+
+function estimateValueBytes(value: unknown): number {
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? 0 : Buffer.byteLength(serialized, "utf8");
+  } catch {
+    debuglog("belljar")("captured-traffic: Could not serialize value for byte estimate");
+    return 0;
+  }
+}
+
+export function estimateExchangeBytes(exchange: CapturedApiExchange): number {
+  try {
+    return Buffer.byteLength(JSON.stringify(exchange), "utf8");
+  } catch {
+    debuglog("belljar")("captured-traffic: Could not serialize exchange for byte estimate");
+    return Math.max(0, exchange.responseBytes) + Buffer.byteLength(exchange.url, "utf8") + 256;
+  }
+}
+
+function truncateBodyIfSmaller(body: unknown): { value: unknown; changed: boolean } {
+  const originalBytes = estimateValueBytes(body);
+  const marker = { __truncated: true as const, bytes: originalBytes };
+  if (estimateValueBytes(marker) < originalBytes) {
+    return { value: marker, changed: true };
+  }
+  return { value: body, changed: false };
+}
+
+function withoutBodies(exchange: CapturedApiExchange): CapturedApiExchange {
+  return {
+    requestId: exchange.requestId,
+    method: exchange.method,
+    url: exchange.url,
+    origin: exchange.origin,
+    pathname: exchange.pathname,
+    queryParams: exchange.queryParams,
+    status: exchange.status,
+    contentType: exchange.contentType,
+    requestHeaders: exchange.requestHeaders,
+    responseHeaders: exchange.responseHeaders,
+    responseBytes: exchange.responseBytes,
+    durationMs: exchange.durationMs,
+    authRequired: exchange.authRequired,
+    capturedAtMs: exchange.capturedAtMs,
+  };
+}
+
+function clipField(value: string, maxChars: number): string {
+  return value.length > maxChars ? `${value.slice(0, maxChars)}...` : value;
+}
+
+function boundExchangeToByteLimit(
+  exchange: CapturedApiExchange,
+  maxBytes: number,
+): { exchange: CapturedApiExchange; bytes: number } | null {
+  let bytes = estimateExchangeBytes(exchange);
+  if (bytes <= maxBytes) return { exchange, bytes };
+
+  const bounded: CapturedApiExchange = { ...exchange };
+  const bodyKeys: Array<"responseBody" | "requestBody"> = [];
+  if (bounded.responseBody !== undefined) bodyKeys.push("responseBody");
+  if (bounded.requestBody !== undefined) bodyKeys.push("requestBody");
+
+  bodyKeys.sort((a, b) => estimateValueBytes(bounded[b]) - estimateValueBytes(bounded[a]));
+  for (const key of bodyKeys) {
+    const { value, changed } = truncateBodyIfSmaller(bounded[key]);
+    if (!changed) continue;
+    bounded[key] = value;
+    bytes = estimateExchangeBytes(bounded);
+    if (bytes <= maxBytes) return { exchange: bounded, bytes };
+  }
+
+  const metadataOnly = withoutBodies(bounded);
+  bytes = estimateExchangeBytes(metadataOnly);
+  if (bytes <= maxBytes) return { exchange: metadataOnly, bytes };
+
+  const minimalHeaders: CapturedApiExchange = {
+    ...metadataOnly,
+    requestHeaders: {},
+    responseHeaders: {},
+    queryParams: {},
+  };
+  bytes = estimateExchangeBytes(minimalHeaders);
+  if (bytes <= maxBytes) return { exchange: minimalHeaders, bytes };
+
+  const maxFieldChars = Math.max(16, Math.floor(maxBytes / 24));
+  const clipped: CapturedApiExchange = {
+    ...minimalHeaders,
+    url: clipField(minimalHeaders.url, maxFieldChars),
+    pathname: clipField(minimalHeaders.pathname, maxFieldChars),
+    origin: clipField(minimalHeaders.origin, maxFieldChars),
+    contentType: clipField(minimalHeaders.contentType, maxFieldChars),
+    requestId: clipField(minimalHeaders.requestId, maxFieldChars),
+  };
+  bytes = estimateExchangeBytes(clipped);
+  return bytes <= maxBytes ? { exchange: clipped, bytes } : null;
+}
+
 export class CapturedTraffic {
   lastActivityMs = Date.now();
   readonly exchanges: CapturedApiExchange[] = [];
@@ -75,6 +190,79 @@ export class CapturedTraffic {
   readonly redactedFields = new Set<string>();
   readonly inFlight = new Map<string, TrackedPendingRequest>();
   reqSeq = 0;
+
+  private readonly maxExchanges: number;
+  private readonly maxExchangeBytes: number;
+  private readonly exchangeSizes: number[] = [];
+  private totalBytes = 0;
+  private evictedCount = 0;
+
+  constructor(options: CapturedTrafficOptions = {}) {
+    this.maxExchanges = normalizeLimit(options.maxExchanges, DEFAULT_MAX_CAPTURED_EXCHANGES);
+    this.maxExchangeBytes = normalizeLimit(options.maxExchangeBytes, DEFAULT_MAX_CAPTURED_EXCHANGE_BYTES);
+  }
+
+  get totalCapturedCount(): number {
+    return this.evictedCount + this.exchanges.length;
+  }
+
+  get evictedExchangeCount(): number {
+    return this.evictedCount;
+  }
+
+  get retainedBytes(): number {
+    return this.totalBytes;
+  }
+
+  pushExchange(exchange: CapturedApiExchange, meta: CapturedExchangeMeta): void {
+    const bounded = boundExchangeToByteLimit(exchange, this.maxExchangeBytes);
+    if (!bounded) {
+      this.evictedCount += this.exchanges.length + 1;
+      this.exchanges.length = 0;
+      this.exchangeSizes.length = 0;
+      this.totalBytes = 0;
+      return;
+    }
+
+    const { exchange: stored, bytes } = bounded;
+    this.exchanges.push(stored);
+    this.exchangeSizes.push(bytes);
+    this.exchangeMeta.set(stored, meta);
+    this.totalBytes += bytes;
+
+    let dropCount = 0;
+    let retainedCount = this.exchanges.length;
+    let retainedBytes = this.totalBytes;
+    while (
+      retainedCount > 1 &&
+      (retainedCount > this.maxExchanges || retainedBytes > this.maxExchangeBytes)
+    ) {
+      retainedBytes -= this.exchangeSizes[dropCount] ?? 0;
+      dropCount += 1;
+      retainedCount -= 1;
+    }
+    if (dropCount > 0) {
+      this.exchanges.splice(0, dropCount);
+      this.exchangeSizes.splice(0, dropCount);
+      this.totalBytes = Math.max(0, retainedBytes);
+      this.evictedCount += dropCount;
+    }
+  }
+
+  sliceExchanges(sinceIndex = 0): CapturedApiExchange[] {
+    const normalized = Number.isFinite(sinceIndex) ? Math.floor(sinceIndex) : 0;
+    const localIdx = Math.max(0, normalized - this.evictedCount);
+    return this.exchanges.slice(localIdx);
+  }
+
+  observedSince(sinceSeq: number): ObservedApiExchange[] {
+    const out: ObservedApiExchange[] = [];
+    for (const exchange of this.exchanges) {
+      const meta = this.exchangeMeta.get(exchange);
+      if (meta && meta.seq > sinceSeq) out.push({ ...exchange, resourceType: meta.resourceType });
+    }
+    return out;
+  }
   observeRequests(bridge: CdpSessionBridge, onRequest: () => void) {
     return bridge.on("Network.requestWillBeSent", (params) => {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
@@ -219,8 +407,7 @@ export class CapturedTraffic {
       authRequired: tracked.hasAuthHeader || status === 401 || status === 403,
       capturedAtMs: Date.now(),
     };
-    this.exchanges.push(exchange);
-    this.exchangeMeta.set(exchange, {
+    this.pushExchange(exchange, {
       seq: tracked.seq,
       resourceType: tracked.resourceType,
       startedAtMs: tracked.startedAtMs,

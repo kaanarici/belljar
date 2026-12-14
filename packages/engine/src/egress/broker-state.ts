@@ -93,6 +93,8 @@ export class BrokerState {
   binding: ActiveBinding | null = null;
   bindingEpoch = 0;
   readonly receipts = new BoundedRing<Contracts.NetworkReceipt>(MAX_RECEIPTS_PER_LEASE);
+  /** Notified with each receipt right after it lands in `receipts`. */
+  readonly receiptListeners = new Set<(receipt: Contracts.NetworkReceipt) => void>();
   byteTotals: Record<Contracts.ResourceType, number> = createEmptyResourceByteMap();
   totalBytes = 0;
   ingressBytes = 0;
@@ -153,6 +155,7 @@ export class BrokerState {
   pushReceipt(binding: ActiveBinding, receipt: Contracts.NetworkReceipt): void {
     if (!this.isBindingActive(binding)) return;
     this.receipts.push(receipt);
+    for (const listener of this.receiptListeners) listener(receipt);
   }
 
   /** Active vault, or `undefined` when there is nothing to scan for. */

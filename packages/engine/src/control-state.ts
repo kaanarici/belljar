@@ -132,7 +132,7 @@ export class ControlState {
   nextFrameIndex = 1;
   readonly startedAtMs = Date.now();
   readonly actions: Contracts.ActionReceipt[] = [];
-  readonly cdpReceipts = new BoundedRing<Contracts.NetworkReceipt>(MAX_RECEIPTS_PER_LEASE);
+  readonly cdpReceipts = new BoundedRing<Contracts.NetworkReceipt>(MAX_RECEIPTS_PER_LEASE * 2);
   readonly cdpBytes: Record<Contracts.ResourceType, number> = createEmptyResourceByteMap();
   readonly inFlight = new Map<string, TrackedCdpRequest>();
   inFlightOverflow = 0;

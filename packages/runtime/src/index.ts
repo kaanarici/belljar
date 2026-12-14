@@ -15,6 +15,22 @@ export {
   type ScrollTick,
   sampleTargetPoint,
 } from "./executor.ts";
+export {
+  type ExecuteGraduatedReadOptions,
+  executeGraduatedRead,
+  type GraduatedReadExecutionResult,
+  type GraduatedReadPlan,
+  type GraduatedReadPolicy,
+  type GraduatedReadPredicate,
+  type GraduatedReadQualificationResult,
+  GraduatedReadRegistry,
+  type GraduatedReadRegistryStats,
+  type GraduatedReadStep,
+  type GraduatedReadStepResult,
+  type QualifyGraduatedReadOptions,
+  qualifyGraduatedRead,
+  verifyGraduatedReadPlanDigest,
+} from "./graduated-read.ts";
 export { HandoffController } from "./handoff.ts";
 export { type LiveViewToken, LiveViewTokenStore } from "./live-tokens.ts";
 export {

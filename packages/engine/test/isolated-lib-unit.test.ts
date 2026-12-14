@@ -8,40 +8,56 @@ import {
   DOM_LIB_HELPERS,
   DOM_LIB_SYMBOL_KEY,
   DOM_MODULE_SOURCE,
-  ISOLATED_CALL_FUNCTION,
+  safeJsonArg,
 } from "../src/isolated-lib.ts";
+import { PROBE_MODULE_SOURCE } from "../src/read-only-probes.ts";
 
 const SID = "S1";
+const ACTION = "({go(a){return {went:a}}})";
+const READ_ONLY_SNAPSHOT = { options: {}, scope: { refs: "read_only" } };
 
-/** Mock browser: one main frame per session, fresh context ids per world, scripted failures by method. */
+/** Mock browser: one main frame, a fresh fake-DOM realm per isolated world that really runs every expression. */
 function mockBrowser() {
   const sent: CdpMessage[] = [];
   const failNext = new Map<string, string>();
+  const realms = new Map<number, (code: string) => unknown>();
   let onMessage: (payload: string) => void = () => {};
   let nextContext = 1;
-  let nextObject = 1;
+  const newRealm = () => fakeDom([["p", {}, "hello"]]);
+  const evaluate = async (params: Record<string, unknown>) => {
+    const run = realms.get(params.contextId as number);
+    if (!run) return { error: { code: -32000, message: "Cannot find context with specified id" } };
+    try {
+      const value = await run(String(params.expression));
+      return { result: { result: { value: JSON.parse(JSON.stringify(value ?? null)) } } };
+    } catch (error) {
+      return {
+        result: {
+          result: {},
+          exceptionDetails: { text: "Uncaught", exception: { description: String(error) } },
+        },
+      };
+    }
+  };
   const transport: CdpTransport = {
     send(payload) {
       const msg = JSON.parse(payload) as CdpMessage;
       sent.push(msg);
-      const reply = (body: Record<string, unknown>) =>
-        queueMicrotask(() => onMessage(JSON.stringify({ id: msg.id, ...body })));
+      const reply = (body: Record<string, unknown>) => onMessage(JSON.stringify({ id: msg.id, ...body }));
       const failure = msg.method ? failNext.get(msg.method) : undefined;
       if (msg.method && failure) {
         failNext.delete(msg.method);
-        return reply({ error: { code: -32000, message: failure } });
+        return queueMicrotask(() => reply({ error: { code: -32000, message: failure } }));
       }
+      if (msg.method === "Runtime.evaluate") return void evaluate(msg.params ?? {}).then(reply);
       if (msg.method === "Page.getFrameTree")
-        return reply({ result: { frameTree: { frame: { id: "F1" } } } });
-      if (msg.method === "Page.createIsolatedWorld")
-        return reply({ result: { executionContextId: nextContext++ } });
-      if (msg.method === "Runtime.evaluate")
-        return reply({ result: { result: { objectId: `obj-${nextObject++}` } } });
-      if (msg.method === "Runtime.callFunctionOn") {
-        const [op, arg] = ((msg.params?.arguments ?? []) as Array<{ value: unknown }>).map((a) => a.value);
-        return reply({ result: { result: { value: { op, arg, on: msg.params?.objectId } } } });
+        return queueMicrotask(() => reply({ result: { frameTree: { frame: { id: "F1" } } } }));
+      if (msg.method === "Page.createIsolatedWorld") {
+        const id = nextContext++;
+        realms.set(id, newRealm());
+        return queueMicrotask(() => reply({ result: { executionContextId: id } }));
       }
-      reply({ result: {} });
+      queueMicrotask(() => reply({ result: {} }));
     },
     onMessage: (handler) => {
       onMessage = handler;
@@ -51,55 +67,128 @@ function mockBrowser() {
   };
   const cdp = new QuietCdpClient(transport);
   const count = (method: string) => sent.filter((m) => m.method === method).length;
+  const evals = () =>
+    sent.filter((m) => m.method === "Runtime.evaluate").map((m) => String(m.params?.expression));
   const emit = (msg: CdpMessage) => onMessage(JSON.stringify(msg));
-  return { cdp, sent, count, failNext, emit };
+  /** Wipes every world's globals while keeping its context id, like a same-context reload. */
+  const reloadSameContext = () => {
+    for (const id of realms.keys()) realms.set(id, newRealm());
+  };
+  return { cdp, sent, count, evals, failNext, emit, reloadSameContext };
 }
 
 describe("installed isolated-world library", () => {
-  test("installs dom once, then every call is a <=39-byte callFunctionOn", async () => {
+  test("a cold call installs dom and answers in one Runtime.evaluate; warm calls stay tiny", async () => {
     const b = mockBrowser();
-    const first = await callIsolatedModule<{ op: string; on: string }>(b.cdp, SID, "dom", "", "snapshot", {
-      options: {},
-    });
-    expect(first).toMatchObject({ op: "snapshot", on: "obj-1" });
-    const install = b.sent.find((m) => m.method === "Runtime.evaluate");
-    expect(install?.params).toMatchObject({
-      expression: DOM_MODULE_SOURCE,
-      returnByValue: false,
-      awaitPromise: false,
-    });
-    expect(Buffer.byteLength(ISOLATED_CALL_FUNCTION)).toBeLessThanOrEqual(39);
-    const before = b.sent.length;
-    for (let i = 0; i < 10; i++)
-      await callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", { kind: "x" }, "F1");
-    const steady = b.sent.slice(before);
-    expect(steady.map((m) => m.method)).toEqual(Array(10).fill("Runtime.callFunctionOn"));
-    for (const m of steady) {
-      expect(m.params?.functionDeclaration).toBe(ISOLATED_CALL_FUNCTION);
-      expect(JSON.stringify(m).length).toBeLessThan(300);
-    }
-    expect(b.count("Runtime.evaluate")).toBe(1);
-    expect(b.count("Page.createIsolatedWorld")).toBe(1);
-  });
-
-  test("non-dom modules install dom first, once each, then only call", async () => {
-    const b = mockBrowser();
-    for (let i = 0; i < 5; i++)
-      await callIsolatedModule(b.cdp, SID, "action", "({click(){}})", "click", i, "F1");
-    const evals = b.sent.filter((m) => m.method === "Runtime.evaluate").map((m) => m.params?.expression);
-    expect(evals).toEqual([DOM_MODULE_SOURCE, "({click(){}})"]);
-    expect(b.count("Runtime.callFunctionOn")).toBe(5);
-    await callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", {}, "F1");
-    expect(b.count("Runtime.evaluate")).toBe(2);
-  });
-
-  test("concurrent first calls share one install", async () => {
-    const b = mockBrowser();
-    await Promise.all(
-      [1, 2, 3].map((i) => callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", i, "F1")),
+    const first = await callIsolatedModule<{ lines: string[] }>(
+      b.cdp,
+      SID,
+      "dom",
+      "",
+      "snapshot",
+      READ_ONLY_SNAPSHOT,
     );
+    expect(first.lines[0]).toContain("Fake");
     expect(b.count("Runtime.evaluate")).toBe(1);
+    expect(b.evals()[0]).toContain(DOM_MODULE_SOURCE);
+    expect(b.sent.find((m) => m.method === "Runtime.evaluate")?.params).toMatchObject({
+      returnByValue: true,
+      awaitPromise: true,
+    });
+    for (let i = 0; i < 10; i++) {
+      const warm = await callIsolatedModule<{ lines: string[] }>(
+        b.cdp,
+        SID,
+        "dom",
+        "",
+        "snapshot",
+        READ_ONLY_SNAPSHOT,
+        "F1",
+      );
+      expect(warm.lines).toEqual(first.lines);
+    }
+    const steady = b.evals().slice(1);
+    expect(steady).toHaveLength(10);
+    for (const expression of steady) expect(Buffer.byteLength(expression)).toBeLessThan(250);
     expect(b.count("Page.createIsolatedWorld")).toBe(1);
+    expect(b.count("Runtime.callFunctionOn")).toBe(0);
+  });
+
+  test("a cold non-dom call installs dom, the module and runs the op in one round trip", async () => {
+    const b = mockBrowser();
+    expect(await callIsolatedModule(b.cdp, SID, "action", ACTION, "go", 0, "F1")).toEqual({ went: 0 });
+    for (let i = 1; i < 5; i++)
+      expect(await callIsolatedModule(b.cdp, SID, "action", ACTION, "go", i, "F1")).toEqual({ went: i });
+    const evals = b.evals();
+    expect(evals).toHaveLength(5);
+    expect(evals[0]).toContain(DOM_MODULE_SOURCE);
+    expect(evals[0]).toContain(ACTION);
+    for (const e of evals.slice(1)) expect(e).not.toContain(ACTION);
+    await callIsolatedModule(b.cdp, SID, "dom", "", "snapshot", READ_ONLY_SNAPSHOT, "F1");
+    expect(b.evals()[5]).not.toContain(DOM_MODULE_SOURCE);
+  });
+
+  test("a module installed after dom never resends dom", async () => {
+    const b = mockBrowser();
+    await callIsolatedModule(b.cdp, SID, "dom", "", "snapshot", READ_ONLY_SNAPSHOT, "F1");
+    await callIsolatedModule(b.cdp, SID, "action", ACTION, "go", 1, "F1");
+    expect(b.evals()[1]).toContain(ACTION);
+    expect(b.evals()[1]).not.toContain(DOM_MODULE_SOURCE);
+  });
+
+  test("concurrent cold calls send the module source once", async () => {
+    const b = mockBrowser();
+    const out = await Promise.all(
+      [1, 2, 3].map((i) => callIsolatedModule(b.cdp, SID, "action", ACTION, "go", i, "F1")),
+    );
+    expect(out).toEqual([{ went: 1 }, { went: 2 }, { went: 3 }]);
+    expect(b.evals().filter((e) => e.includes(DOM_MODULE_SOURCE))).toHaveLength(1);
+    expect(b.evals().filter((e) => e.includes(ACTION))).toHaveLength(1);
+    expect(b.count("Page.createIsolatedWorld")).toBe(1);
+  });
+
+  test("read-only probes install only what their kind needs", async () => {
+    const b = mockBrowser();
+    const location = await callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", {
+      kind: "page_location",
+    });
+    expect(location).toEqual({ url: "https://fake.test/", title: "Fake" });
+    expect(Buffer.byteLength(b.evals()[0] ?? "")).toBeLessThanOrEqual(60);
+
+    const handoff = await callIsolatedModule<{ title: string }>(b.cdp, SID, "dom", "", "readOnlyProbe", {
+      kind: "handoff_signals",
+    });
+    expect(handoff.title).toBe("Fake");
+    expect(b.evals()[1]).toContain(PROBE_MODULE_SOURCE);
+    expect(b.evals()[1]).not.toContain(DOM_MODULE_SOURCE);
+
+    const snap = await callIsolatedModule<{ lines: string[] }>(b.cdp, SID, "dom", "", "readOnlyProbe", {
+      kind: "snapshot",
+    });
+    expect(snap.lines[0]).toContain("Fake");
+    expect(b.evals()[2]).toContain(DOM_MODULE_SOURCE);
+    expect(b.evals()[2]).not.toContain(PROBE_MODULE_SOURCE);
+
+    expect(
+      await callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", { kind: "portable_storage" }),
+    ).toMatchObject({
+      url: "https://fake.test/",
+    });
+    expect(b.evals()[3]).not.toContain(PROBE_MODULE_SOURCE);
+    expect(b.evals()[3]).not.toContain(DOM_MODULE_SOURCE);
+  });
+
+  test("a DOM probe on a fresh world installs dom and probe in one round trip", async () => {
+    const b = mockBrowser();
+    const hit = await callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", {
+      kind: "selector_exists",
+      selector: "@e9",
+      scope: { refs: "read_only" },
+    });
+    expect(hit).toMatchObject({ ok: false });
+    expect(b.evals()).toHaveLength(1);
+    expect(b.evals()[0]).toContain(DOM_MODULE_SOURCE);
+    expect(b.evals()[0]).toContain(PROBE_MODULE_SOURCE);
   });
 
   const reinstalls: Array<[string, (b: ReturnType<typeof mockBrowser>) => void]> = [
@@ -113,61 +202,89 @@ describe("installed isolated-world library", () => {
   for (const [name, invalidate] of reinstalls) {
     test(`${name} drops the world and modules`, async () => {
       const b = mockBrowser();
-      await callIsolatedModule(b.cdp, SID, "action", "({})", "go", null, "F1");
+      await callIsolatedModule(b.cdp, SID, "action", ACTION, "go", 1, "F1");
       invalidate(b);
-      await callIsolatedModule(b.cdp, SID, "action", "({})", "go", null, "F1");
+      expect(await callIsolatedModule(b.cdp, SID, "action", ACTION, "go", 2, "F1")).toEqual({ went: 2 });
       expect(b.count("Page.createIsolatedWorld")).toBe(2);
-      expect(b.count("Runtime.evaluate")).toBe(4);
+      expect(b.evals()).toHaveLength(2);
+      expect(b.evals()[1]).toContain(DOM_MODULE_SOURCE);
     });
   }
 
   test("child-frame navigation keeps the main frame's modules", async () => {
     const b = mockBrowser();
-    await callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", null, "F1");
+    await callIsolatedModule(b.cdp, SID, "dom", "", "snapshot", READ_ONLY_SNAPSHOT, "F1");
     b.emit({
       method: "Page.frameNavigated",
       sessionId: SID,
       params: { frame: { id: "F2", parentId: "F1" } },
     });
-    await callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", null, "F1");
-    expect(b.count("Runtime.evaluate")).toBe(1);
+    await callIsolatedModule(b.cdp, SID, "dom", "", "snapshot", READ_ONLY_SNAPSHOT, "F1");
+    expect(b.evals().filter((e) => e.includes(DOM_MODULE_SOURCE))).toHaveLength(1);
   });
 
-  for (const message of ["Cannot find context with specified id", "Could not find object with given id"]) {
-    test(`"${message}" re-creates the world and retries once`, async () => {
-      const b = mockBrowser();
-      await callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", null, "F1");
-      b.failNext.set("Runtime.callFunctionOn", message);
-      const out = await callIsolatedModule<{ on: string }>(
-        b.cdp,
-        SID,
-        "dom",
-        "",
-        "readOnlyProbe",
-        null,
-        "F1",
-      );
-      expect(out.on).toBe("obj-2");
-      expect(b.count("Page.createIsolatedWorld")).toBe(2);
-      expect(b.count("Runtime.evaluate")).toBe(2);
-      expect(b.count("Runtime.callFunctionOn")).toBe(3);
-    });
-  }
-
-  test("other protocol errors and install exceptions are not retried", async () => {
+  test("a module missing from a live world reinstalls in one round trip", async () => {
     const b = mockBrowser();
-    b.failNext.set("Runtime.callFunctionOn", "Some other failure");
-    await expect(callIsolatedModule(b.cdp, SID, "dom", "", "x", null, "F1")).rejects.toThrow(
-      "Some other failure",
+    await callIsolatedModule(b.cdp, SID, "action", ACTION, "go", 1, "F1");
+    b.reloadSameContext();
+    expect(await callIsolatedModule(b.cdp, SID, "action", ACTION, "go", 2, "F1")).toEqual({ went: 2 });
+    expect(b.evals()).toHaveLength(3);
+    expect(b.evals()[2]).toContain(DOM_MODULE_SOURCE);
+    expect(b.evals()[2]).toContain(ACTION);
+    expect(b.count("Page.createIsolatedWorld")).toBe(1);
+    expect(await callIsolatedModule(b.cdp, SID, "action", ACTION, "go", 3, "F1")).toEqual({ went: 3 });
+    expect(b.evals()[3]).not.toContain(ACTION);
+  });
+
+  test('"Cannot find context" re-creates the world and retries once', async () => {
+    const b = mockBrowser();
+    await callIsolatedModule(b.cdp, SID, "dom", "", "snapshot", READ_ONLY_SNAPSHOT, "F1");
+    b.failNext.set("Runtime.evaluate", "Cannot find context with specified id");
+    const out = await callIsolatedModule<{ lines: string[] }>(
+      b.cdp,
+      SID,
+      "dom",
+      "",
+      "snapshot",
+      READ_ONLY_SNAPSHOT,
+      "F1",
     );
-    expect(b.count("Runtime.callFunctionOn")).toBe(1);
+    expect(out.lines[0]).toContain("Fake");
+    expect(b.count("Page.createIsolatedWorld")).toBe(2);
+    expect(b.evals()).toHaveLength(3);
+    expect(b.evals()[2]).toContain(DOM_MODULE_SOURCE);
+  });
+
+  test("other protocol errors, in-page exceptions and bad op names are not retried", async () => {
+    const b = mockBrowser();
+    b.failNext.set("Runtime.evaluate", "Some other failure");
+    await expect(
+      callIsolatedModule(b.cdp, SID, "dom", "", "snapshot", READ_ONLY_SNAPSHOT, "F1"),
+    ).rejects.toThrow("Some other failure");
+    await expect(
+      callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", { kind: "nope" }, "F1"),
+    ).rejects.toThrow("Unknown read-only probe");
+    await expect(callIsolatedModule(b.cdp, SID, "action", ACTION, "go()//", 1, "F1")).rejects.toThrow(
+      "Invalid isolated module op name",
+    );
+    expect(b.count("Runtime.evaluate")).toBe(2);
+  });
+
+  test("args are parsed as JSON in-page, never compiled", () => {
+    const tricky = { s: 'a\u2028b\u2029"); throw 1; ("</script>' };
+    const js = safeJsonArg(tricky);
+    expect(js).not.toContain("\u2028");
+    expect(new Function(`return ${js}`)()).toEqual(tricky);
+    expect(safeJsonArg(undefined)).toBe("undefined");
   });
 
   test("close() forgets installed modules and never sends Runtime.enable", async () => {
     const b = mockBrowser();
-    await callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", null);
+    await callIsolatedModule(b.cdp, SID, "dom", "", "snapshot", READ_ONLY_SNAPSHOT);
     b.cdp.close();
-    await expect(callIsolatedModule(b.cdp, SID, "dom", "", "readOnlyProbe", null, "F1")).rejects.toThrow();
+    await expect(
+      callIsolatedModule(b.cdp, SID, "dom", "", "snapshot", READ_ONLY_SNAPSHOT, "F1"),
+    ).rejects.toThrow();
     expect(b.count("Runtime.enable")).toBe(0);
     expect(b.count("Page.getFrameTree")).toBe(1);
   });
@@ -293,7 +410,7 @@ describe("DOM module source", () => {
     const run = fakeDom([]);
     const lib = run(DOM_MODULE_SOURCE) as Record<string, unknown>;
     expect(Object.isFrozen(lib)).toBe(true);
-    expect(Object.keys(lib).sort()).toEqual([...DOM_LIB_HELPERS, "readOnlyProbe", "snapshot"].sort());
+    expect(Object.keys(lib).sort()).toEqual([...DOM_LIB_HELPERS, "snapshot"].sort());
     expect(run(`globalThis[Symbol.for(${JSON.stringify(DOM_LIB_SYMBOL_KEY)})]`)).toBe(lib);
     expect(run(DOM_MODULE_SOURCE)).toBe(lib);
   });
@@ -320,14 +437,27 @@ describe("DOM module source", () => {
     expect((viaModule as { interactiveCount: number }).interactiveCount).toBe(3);
   });
 
-  test("readOnlyProbe() answers page_location and rejects unknown kinds", () => {
-    const lib = fakeDom([["p", {}, "hello"]])(DOM_MODULE_SOURCE) as {
-      readOnlyProbe: (p: unknown) => unknown;
-    };
-    expect(lib.readOnlyProbe({ kind: "page_location" })).toEqual({
+  test("the lean dom module carries no probe code", () => {
+    expect(DOM_MODULE_SOURCE).not.toContain("captcha-delivery");
+    expect(DOM_MODULE_SOURCE).not.toContain("indexedDB");
+  });
+
+  test("the probe module answers storage-free kinds without dom and rejects unknown kinds", () => {
+    const run = fakeDom([["p", {}, "hello"]]);
+    const probe = run(PROBE_MODULE_SOURCE) as { readOnlyProbe: (p: unknown) => unknown };
+    expect(Object.isFrozen(probe)).toBe(true);
+    expect(probe.readOnlyProbe({ kind: "page_location" })).toEqual({
       url: "https://fake.test/",
       title: "Fake",
     });
-    expect(() => lib.readOnlyProbe({ kind: "nope" })).toThrow("Unknown read-only probe");
+    expect(probe.readOnlyProbe({ kind: "handoff_signals" })).toMatchObject({ challengeSignal: null });
+    expect(() => probe.readOnlyProbe({ kind: "nope" })).toThrow("Unknown read-only probe");
+    expect(() => probe.readOnlyProbe({ kind: "text_includes", text: "x" })).toThrow();
+    run(DOM_MODULE_SOURCE);
+    expect(
+      probe.readOnlyProbe({ kind: "selector_exists", selector: "@e9", scope: { refs: "read_only" } }),
+    ).toMatchObject({
+      ok: false,
+    });
   });
 });

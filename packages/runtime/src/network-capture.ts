@@ -6,6 +6,8 @@ import { join } from "node:path";
 import type { CapturedApiExchange, DownloadReceipt } from "@belljar/contracts";
 import {
   CapturedTraffic,
+  type CapturedTrafficOptions,
+  type ObservedApiExchange,
   STREAMING_CONTENT_TYPE_PATTERN,
   shouldPromoteJsonResponse,
   type TrackedPendingRequest,
@@ -13,6 +15,7 @@ import {
 import type { CdpSessionBridge } from "./cdp-bridge.ts";
 import { redactRecordHeaders, sanitizeUrlAndQuery } from "./network-redaction.ts";
 
+export type { CapturedTrafficOptions, ObservedApiExchange } from "./captured-traffic.ts";
 export { redactRecordHeaders, sanitizeJsonValue } from "./network-redaction.ts";
 
 export interface ActionNetworkMark {
@@ -20,9 +23,6 @@ export interface ActionNetworkMark {
   readonly startedAtMs: number;
   readonly origin?: string;
 }
-
-/** A captured exchange tagged with the CDP resource type of the request that produced it. */
-export type ObservedApiExchange = CapturedApiExchange & { resourceType: string };
 
 export interface NetworkIdleFilter {
   readonly sinceSeq?: number;
@@ -50,7 +50,7 @@ interface PendingDownload {
 }
 
 export class NetworkCapture {
-  private readonly traffic = new CapturedTraffic();
+  private readonly traffic: CapturedTraffic;
   private readonly bridge: CdpSessionBridge | null;
   private readonly pendingReads = new Set<Promise<void>>();
   private readonly unsubscribers: Array<() => void> = [];
@@ -70,7 +70,11 @@ export class NetworkCapture {
   private readonly canToggleNetwork: boolean;
   private networkDomainEnabled: boolean;
 
-  constructor(bridge: CdpSessionBridge | null, options: { allowNetworkToggle?: boolean } = {}) {
+  constructor(
+    bridge: CdpSessionBridge | null,
+    options: CapturedTrafficOptions & { allowNetworkToggle?: boolean } = {},
+  ) {
+    this.traffic = new CapturedTraffic(options);
     this.bridge = bridge;
     this.canToggleNetwork = Boolean(bridge && options.allowNetworkToggle);
     this.networkDomainEnabled = Boolean(bridge);
@@ -218,21 +222,16 @@ export class NetworkCapture {
   }
 
   getApiExchanges(sinceIndex = 0): CapturedApiExchange[] {
-    return this.traffic.exchanges.slice(sinceIndex);
+    return this.traffic.sliceExchanges(sinceIndex);
   }
 
   /** Exchanges whose request started after `sinceSeq` (an action mark), with their real resource type. */
   getObservedExchangesSince(sinceSeq: number): ObservedApiExchange[] {
-    const out: ObservedApiExchange[] = [];
-    for (const exchange of this.traffic.exchanges) {
-      const meta = this.traffic.exchangeMeta.get(exchange);
-      if (meta && meta.seq > sinceSeq) out.push({ ...exchange, resourceType: meta.resourceType });
-    }
-    return out;
+    return this.traffic.observedSince(sinceSeq);
   }
 
   getExchangeCount(): number {
-    return this.traffic.exchanges.length;
+    return this.traffic.totalCapturedCount;
   }
 
   getDownloads(): DownloadReceipt[] {

@@ -378,13 +378,31 @@ const __belljarExtract = (probe, pick, pickAll, read) => {
 };
 `;
 
+/** Isolated-world module key of the read-only probe library, kept apart from the lean `"dom"` module. */
+export const PROBE_MODULE_KEY = "probe";
+
+/** Probe kinds whose in-page code reads `"dom"` helpers; the rest never need `"dom"` installed. */
+export const PROBE_KINDS_NEEDING_DOM: ReadonlySet<string> = new Set([
+  "selector_exists",
+  "text_includes",
+  "extract",
+]);
+
 /**
- * In-page `__belljarReadOnlyProbe(probe)`: every `ReadOnlyDomProbe` kind from one installed source.
- * Needs the pristine helpers and `SNAPSHOT_SOURCE` (`__belljarSnapshot`) in the same scope.
+ * Installer for the `"probe"` module: evaluates to a frozen `{ readOnlyProbe(probe) }` answering every
+ * `ReadOnlyDomProbe` kind. DOM helpers are read lazily off the `"dom"` module's global symbol, so handoff,
+ * storage and IndexedDB probes run without `"dom"` installed.
  */
-export const READ_ONLY_PROBE_SOURCE = `${REF_PROBE_SOURCE}
+export const PROBE_MODULE_SOURCE = `(() => {
 const __belljarDetectHandoff = ${DETECT_HANDOFF_FN};
-const __belljarReadOnlyProbe = (probe) => {
+let domScope = null;
+const withDom = () => domScope || (domScope = (() => {
+  const { __belljarP, __pAttr, __pText, __belljarProbeTarget, __belljarResolveAll, __belljarTextIncludes, snapshot } =
+    globalThis[Symbol.for("belljar.isolated.dom")];
+${REF_PROBE_SOURCE}
+  return { __belljarRefProbe, __belljarExtract, __belljarTextIncludes, snapshot };
+})());
+const readOnlyProbe = (probe) => {
   switch (probe && probe.kind) {
     case "page_location":
       return { url: location.href, title: document.title || "" };
@@ -395,17 +413,20 @@ const __belljarReadOnlyProbe = (probe) => {
     case "portable_indexeddb":
       return ${READ_PORTABLE_INDEXEDDB_EXPR};
     case "selector_exists":
-      return __belljarRefProbe(probe.scope, (pick) => Boolean(pick(probe.selector)));
+      return withDom().__belljarRefProbe(probe.scope, (pick) => Boolean(pick(probe.selector)));
     case "text_includes":
-      return __belljarTextIncludes(probe.text);
-    case "extract":
-      return __belljarRefProbe(probe.scope, (pick, pickAll, read) => __belljarExtract(probe, pick, pickAll, read));
+      return withDom().__belljarTextIncludes(probe.text);
+    case "extract": {
+      const d = withDom();
+      return d.__belljarRefProbe(probe.scope, (pick, pickAll, read) => d.__belljarExtract(probe, pick, pickAll, read));
+    }
     case "snapshot":
-      return __belljarSnapshot({ options: probe.options || {}, scope: { refs: "read_only" } });
+      return withDom().snapshot({ options: probe.options || {}, scope: { refs: "read_only" } });
   }
   throw new Error("Unknown read-only probe: " + (probe && probe.kind));
 };
-`;
+return Object.freeze({ readOnlyProbe });
+})()`;
 
 /** Wraps a value expression so every selector goes through the pinned resolver of `scope`. */
 function refProbeExpression(scope: RefScope, valueJs: string): string {

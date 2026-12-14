@@ -23,7 +23,6 @@ export {
   DOM_LIB_HELPERS,
   DOM_LIB_SYMBOL_KEY,
   DOM_MODULE_SOURCE,
-  ISOLATED_CALL_FUNCTION,
 } from "./isolated-lib.ts";
 export {
   type AcquireWindow,

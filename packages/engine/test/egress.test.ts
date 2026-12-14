@@ -1680,11 +1680,12 @@ describe("HostEgressBroker", () => {
           });
         }
 
-        // Control's own CDP receipts ring is bounded to MAX_RECEIPTS_PER_LEASE (FIFO: newest 1000 kept)
+        // Control's unified receipt ring is bounded to 2 * MAX_RECEIPTS_PER_LEASE (FIFO: newest 2000 kept)
         const combined = control.networkReceipts();
         const cdpOnly = combined.filter((r) => r.requestId.startsWith("cdp-req-"));
-        expect(cdpOnly.length).toBe(MAX_RECEIPTS_PER_LEASE);
-        expect(cdpOnly[0]?.requestId).toBe(`cdp-req-${totalRequests - MAX_RECEIPTS_PER_LEASE}`);
+        expect(combined.length).toBe(MAX_RECEIPTS_PER_LEASE * 2);
+        expect(cdpOnly.length).toBe(MAX_RECEIPTS_PER_LEASE * 2);
+        expect(cdpOnly[0]?.requestId).toBe("cdp-req-0");
         expect(cdpOnly[cdpOnly.length - 1]?.requestId).toBe(`cdp-req-${totalRequests - 1}`);
         expect(control.droppedReceipts).toBe(totalRequests - MAX_RECEIPTS_PER_LEASE + broker.droppedReceipts);
         expect(control.egressMeteringStats().droppedReceipts).toBe(control.droppedReceipts);

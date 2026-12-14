@@ -73,6 +73,8 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   readonly tokenId?: string;
   readonly tokenHash?: string;
   #screencast?: SharedScreencast;
+  /** Broker receipts evicted before this control attached; they never reached `cdpReceipts`. */
+  #brokerDroppedBeforeAttach = 0;
   readonly #state: ControlState;
   private get sessionId() {
     return this.#state.sessionId;
@@ -97,6 +99,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   private async initialize(): Promise<void> {
     const state = this.#state;
     const sid = state.sessionId;
+    this.#brokerDroppedBeforeAttach = state.broker.droppedReceipts ?? 0;
     installNetworkListeners(state);
     ControlFrames.installChildTargets(state);
     if (this.role === "owner" && this.capability !== "read") installDialogHandler(state);
@@ -326,13 +329,12 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   }
 
   get droppedReceipts(): number {
-    return (
-      this.#state.cdpReceipts.dropped + this.#state.inFlightOverflow + this.#state.broker.droppedReceipts
-    );
+    return this.#state.cdpReceipts.dropped + this.#state.inFlightOverflow + this.#brokerDroppedBeforeAttach;
   }
 
+  /** CDP and broker receipts in arrival order; append-only, so held indexes keep their objects. */
   networkReceipts(): Contracts.NetworkReceipt[] {
-    return [...this.#state.cdpReceipts.toArray(), ...this.#state.broker.getReceipts()];
+    return this.#state.cdpReceipts.toArray();
   }
 
   bytesByResourceType(): Record<Contracts.ResourceType, number> {

@@ -95,6 +95,7 @@ type NetworkState = Pick<
   | "secretVault"
   | "cdpReceipts"
   | "addUnsubscriber"
+  | "broker"
 >;
 
 function trackRequest(ctx: NetworkState, params: Record<string, unknown>, sid: string): void {
@@ -184,7 +185,21 @@ function settleRequest(ctx: NetworkState, params: Record<string, unknown>, faile
   });
 }
 
+/**
+ * Appends this lease's broker receipts to `cdpReceipts` as they arrive, so `networkReceipts()` is one
+ * append-only stream whose earlier items never shift. Partial broker test doubles get no stream.
+ */
+function followBrokerReceipts(ctx: NetworkState): void {
+  const mine = (r: Contracts.NetworkReceipt) => r.leaseId === ctx.leaseId && r.generation === ctx.generation;
+  for (const r of ctx.broker.getReceipts?.() ?? []) if (mine(r)) ctx.cdpReceipts.push(r);
+  const off = ctx.broker.onReceipt?.((r) => {
+    if (mine(r)) ctx.cdpReceipts.push(r);
+  });
+  if (off) ctx.addUnsubscriber(off);
+}
+
 export function installNetworkListeners(ctx: NetworkState): void {
+  followBrokerReceipts(ctx);
   const owned =
     (handler: (params: Record<string, unknown>, sid: string) => void) =>
     (params: Record<string, unknown>, sid?: string) => {

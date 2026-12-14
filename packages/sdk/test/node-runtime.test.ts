@@ -50,12 +50,12 @@ describe.skipIf(nodeMajor < 24)("Node.js 24 host (built SDK, real Chrome)", () =
     workDir = mkdtempSync(join(tmpdir(), "belljar-node-"));
     execFileSync(process.execPath, [join(ROOT, "scripts/build-sdk.ts")], { cwd: ROOT, stdio: "ignore" });
     daemon = await spawnTestDaemon(apiKey, workDir);
-  });
+  }, 30_000);
 
   afterAll(async () => {
     await daemon?.stop();
     rmSync(workDir, { recursive: true, force: true });
-  });
+  }, 15_000);
 
   test("local sessions report rawCdp and playwrightMode as needing Bun; remote ones keep them", () => {
     const script = join(workDir, "probe.mjs");

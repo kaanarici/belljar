@@ -120,6 +120,16 @@ export class HostEgressBroker {
     return this.#state.receipts.toArray();
   }
 
+  /** Calls `listener` with every receipt the active binding records; the returned unsubscribe is idempotent. */
+  onReceipt(listener: (receipt: Contracts.NetworkReceipt) => void): () => void {
+    const listeners = this.#state.receiptListeners;
+    const entry = (receipt: Contracts.NetworkReceipt): void => listener(receipt);
+    listeners.add(entry);
+    return () => {
+      listeners.delete(entry);
+    };
+  }
+
   get droppedReceipts(): number {
     return this.#state.receipts.dropped;
   }
@@ -174,6 +184,7 @@ export class HostEgressBroker {
 
   async close(): Promise<void> {
     this.revoke();
+    this.#state.receiptListeners.clear();
     this.#state.httpAgent.destroy();
     this.#state.httpsAgent.destroy();
     this.server.closeIdleConnections?.();
