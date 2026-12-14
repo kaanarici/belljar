@@ -62,6 +62,13 @@ export interface LocalLeaseProviderOptions {
   handleSignals?: boolean;
 }
 
+type WarmSlotSpawnOutcome = "admitted" | "refill_cap" | "ceiling";
+
+type StartWarmSlotResult =
+  | { readonly outcome: "started"; readonly task: Promise<WarmSlotSpawnOutcome> }
+  | { readonly outcome: "refill_cap" }
+  | { readonly outcome: "ceiling" };
+
 export class BrowserSlots {
   readonly binaryInfo: ChromeBinaryInfo;
   readonly warmPoolSize: number;
@@ -81,6 +88,8 @@ export class BrowserSlots {
   readonly principalReusableSlots = new Map<string, BrowserSlot>();
   readonly unreapedCleanups = new Set<OrphanedChromeCleanup>();
   readonly trackedPids = new Set<number>();
+  private readonly inFlightByKey = new Map<string, number>();
+  private readonly inFlightTasksByKey = new Map<string, Set<Promise<void>>>();
 
   refillDisabled = false;
   constructor(
@@ -129,6 +138,49 @@ export class BrowserSlots {
     }
   }
 
+  private warmCountForKey(key: string): number {
+    return this.warmSlots.filter((slot) => slot.renderKey === key).length;
+  }
+
+  private warmAndInFlightForKey(key: string): number {
+    return this.warmCountForKey(key) + (this.inFlightByKey.get(key) ?? 0);
+  }
+
+  private startWarmSlot(
+    profile: Contracts.RenderProfile,
+    spkiPins: readonly string[],
+    key: string,
+    logMessage: string,
+  ): StartWarmSlotResult {
+    if (this.isClosing() || this.refillDisabled) return { outcome: "ceiling" };
+    const adm = this.admission.tryAdmitWarmRefill();
+    if (!adm.admitted || !adm.slotId) {
+      return { outcome: adm.reason === "refill_cap_reached" ? "refill_cap" : "ceiling" };
+    }
+    this.inFlightByKey.set(key, (this.inFlightByKey.get(key) ?? 0) + 1);
+    const task = this.spawnWarmSlot(profile, spkiPins, key, adm.slotId);
+    let tracked!: Promise<void>;
+    tracked = task
+      .then(
+        () => undefined,
+        () => {
+          // Explicit caller observes rejection via `task`; close() only waits for settlement.
+          debuglog("belljar")(logMessage);
+        },
+      )
+      .finally(() => {
+        this.inFlightWarmups.delete(tracked);
+        const keyTasks = this.inFlightTasksByKey.get(key);
+        keyTasks?.delete(tracked);
+        if (keyTasks?.size === 0) this.inFlightTasksByKey.delete(key);
+      });
+    this.inFlightWarmups.add(tracked);
+    const keyTasks = this.inFlightTasksByKey.get(key) ?? new Set<Promise<void>>();
+    keyTasks.add(tracked);
+    this.inFlightTasksByKey.set(key, keyTasks);
+    return { outcome: "started", task };
+  }
+
   async warmup(
     profile: Contracts.RenderProfile = this.defaultRenderProfile,
     count = this.warmPoolSize,
@@ -136,21 +188,46 @@ export class BrowserSlots {
   ): Promise<void> {
     if (this.isClosing() || this.refillDisabled || count <= 0) return;
     const key = makeRenderKey(profile, spkiPins, this.graphicsMode, this.displayMode, this.extraChromeArgs);
-    const existing = this.warmSlots.filter((s) => s.renderKey === key).length;
-    const needed = Math.max(0, count - existing);
-    const tasks: Promise<void>[] = [];
-    for (let i = 0; i < needed; i++) {
-      const task = this.spawnWarmSlot(profile, spkiPins);
-      const tracked = task.catch(() => {
-        // Explicit caller observes rejection via `task`; close() only waits for settlement.
+    const needed = Math.max(0, count - this.warmAndInFlightForKey(key));
+    let firstError: unknown;
+    let hasError = false;
 
-        debuglog("belljar")("browser-slots: Warmup failed");
-      });
-      this.inFlightWarmups.add(tracked);
-      void tracked.finally(() => this.inFlightWarmups.delete(tracked));
-      tasks.push(task);
+    if (needed > 0) {
+      const lanes = Math.max(1, Math.min(needed, this.admission.maxConcurrentRefills || 1));
+      const runLane = async (): Promise<void> => {
+        while (
+          !hasError &&
+          !this.isClosing() &&
+          !this.refillDisabled &&
+          this.warmAndInFlightForKey(key) < count
+        ) {
+          const started = this.startWarmSlot(profile, spkiPins, key, "browser-slots: Warmup failed");
+          if (started.outcome === "ceiling") break;
+          if (started.outcome === "refill_cap") {
+            if (this.inFlightWarmups.size === 0) break;
+            await Promise.race([...this.inFlightWarmups]);
+            continue;
+          }
+          try {
+            if ((await started.task) === "ceiling") break;
+          } catch (error) {
+            if (!hasError) {
+              hasError = true;
+              firstError = error;
+            }
+            break;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: lanes }, () => runLane()));
     }
-    await Promise.all(tasks);
+    if (hasError) throw firstError;
+
+    while (!this.isClosing() && !this.refillDisabled && this.warmCountForKey(key) < count) {
+      const pending = this.inFlightTasksByKey.get(key);
+      if (!pending || pending.size === 0) break;
+      await Promise.allSettled([...pending]);
+    }
   }
 
   scheduleReplenish(
@@ -159,15 +236,20 @@ export class BrowserSlots {
   ): void {
     if (this.isClosing() || this.refillDisabled || this.warmPoolSize <= 0) return;
     const key = makeRenderKey(profile, spkiPins, this.graphicsMode, this.displayMode, this.extraChromeArgs);
-    const existing = this.warmSlots.filter((s) => s.renderKey === key).length;
-    if (existing + this.inFlightWarmups.size >= this.warmPoolSize) return;
-    const task = this.spawnWarmSlot(profile, spkiPins).catch(() => {
-      // ignore background warmup failure on shutdown
-
-      debuglog("belljar")("browser-slots: Slot warmup failed");
-    });
-    this.inFlightWarmups.add(task);
-    void task.finally(() => this.inFlightWarmups.delete(task));
+    const deficit = this.warmPoolSize - this.warmAndInFlightForKey(key);
+    if (deficit <= 0) return;
+    const availableRefillSlots = Math.max(
+      0,
+      this.admission.maxConcurrentRefills - this.admission.getAdmissionSnapshot().slots.inFlight,
+    );
+    const toSchedule = Math.min(deficit, availableRefillSlots);
+    for (let i = 0; i < toSchedule; i++) {
+      if (
+        this.startWarmSlot(profile, spkiPins, key, "browser-slots: Slot warmup failed").outcome !== "started"
+      ) {
+        break;
+      }
+    }
   }
 
   private slotToOrphanCleanup(slot: BrowserSlot, admissionSlotId?: string): OrphanedChromeCleanup {
@@ -182,14 +264,10 @@ export class BrowserSlots {
 
   private async spawnWarmSlot(
     profile: Contracts.RenderProfile,
-    spkiPins: readonly string[] = this.defaultSpkiPins,
-  ): Promise<void> {
-    if (this.isClosing() || this.refillDisabled) return;
-    const adm = this.admission.tryAdmitWarmRefill();
-    if (!adm.admitted || !adm.slotId) {
-      return;
-    }
-    const admissionSlotId = adm.slotId;
+    spkiPins: readonly string[],
+    key: string,
+    admissionSlotId: string,
+  ): Promise<WarmSlotSpawnOutcome> {
     let retainedOrphan: OrphanedChromeCleanup | undefined;
     try {
       const slot = await this.createSlot(profile, {
@@ -213,15 +291,20 @@ export class BrowserSlots {
           this.unreapedCleanups.add(orphan);
           throw destroyError;
         }
-        return;
+        return "ceiling";
       }
       this.admission.markWarmReady(admissionSlotId);
       this.warmSlots.push(slot);
+      return "admitted";
     } catch (error) {
       if (!retainedOrphan) {
         this.admission.releaseSlot(admissionSlotId);
       }
       throw error;
+    } finally {
+      const remaining = (this.inFlightByKey.get(key) ?? 0) - 1;
+      if (remaining <= 0) this.inFlightByKey.delete(key);
+      else this.inFlightByKey.set(key, remaining);
     }
   }
 

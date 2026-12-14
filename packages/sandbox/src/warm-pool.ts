@@ -6,6 +6,9 @@ import type { MicroVmHost, MicroVmSlot, OrphanedVmCleanup } from "./microvm.ts";
 import { type PrewarmAssetsOptions, type PrewarmAssetsResult, prewarmSandboxAssets } from "./prewarm.ts";
 import { type FirecrackerBootStrategy, settle } from "./provider-types.ts";
 
+const DEFAULT_EMPTY_REFILL_QUIET_MS = 100;
+const DEFAULT_PARTIAL_REFILL_QUIET_MS = 500;
+
 export interface WarmPoolDeps {
   readonly vms: MicroVmHost;
   readonly admission: HostAdmissionController;
@@ -15,7 +18,7 @@ export interface WarmPoolDeps {
   readonly autoRefill: boolean;
   readonly prewarmPageCache: boolean;
   readonly prewarmOptions?: PrewarmAssetsOptions;
-  /** Quiet delay before a background refill boots VMs, so refills do not compete with checkouts (default 2000 ms). */
+  /** Quiet delay before a background refill boots VMs (adaptive default: 100 ms when empty, 500 ms when partially stocked). */
   readonly refillQuietMs?: number;
   readonly verifyCohort: () => void;
   readonly isClosing: () => boolean;
@@ -32,6 +35,7 @@ export class WarmPool {
   private pageCachePrewarmPromise: Promise<PrewarmAssetsResult> | null = null;
   private disabled = false;
   private wakeQuiet: (() => void) | undefined;
+  private accelerateQuiet: (() => void) | undefined;
 
   constructor(private readonly deps: WarmPoolDeps) {
     this.size = deps.size;
@@ -51,7 +55,12 @@ export class WarmPool {
   }
 
   take(): MicroVmSlot | undefined {
-    return this.enabled ? this.slots.shift() : undefined;
+    if (!this.enabled) return undefined;
+    const slot = this.slots.shift();
+    if (slot && this.slots.length === 0) {
+      this.accelerateQuiet?.();
+    }
+    return slot;
   }
 
   /** Puts an untouched warm VM back at the front of the pool. */
@@ -62,22 +71,49 @@ export class WarmPool {
   stop(): void {
     this.disabled = true;
     this.refillPending = false;
+    this.accelerateQuiet = undefined;
     this.wakeQuiet?.();
   }
 
-  /** Waits out the refill quiet delay; `stop()` cuts it short. */
+  private quietDelayMs(): number {
+    if (this.deps.refillQuietMs !== undefined) {
+      return this.deps.refillQuietMs;
+    }
+    return this.slots.length === 0 ? DEFAULT_EMPTY_REFILL_QUIET_MS : DEFAULT_PARTIAL_REFILL_QUIET_MS;
+  }
+
+  /** Waits out the refill quiet delay; `stop()` cuts it short and empty-pool pressure accelerates adaptive waits. */
   private quiet(): Promise<void> {
-    const ms = this.deps.refillQuietMs ?? 2_000;
+    const ms = this.quietDelayMs();
     if (ms <= 0) return Promise.resolve();
+    const adaptiveLongWindow = this.deps.refillQuietMs === undefined && ms > DEFAULT_EMPTY_REFILL_QUIET_MS;
+    const startedAt = performance.now();
     return new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout>;
       const wake = () => {
         clearTimeout(timer);
         if (this.wakeQuiet === wake) this.wakeQuiet = undefined;
+        if (this.accelerateQuiet === accelerate) this.accelerateQuiet = undefined;
         resolve();
       };
-      const timer = setTimeout(wake, ms);
+      const accelerate = () => {
+        if (this.accelerateQuiet !== accelerate) return;
+        this.accelerateQuiet = undefined;
+        clearTimeout(timer);
+        const remaining = DEFAULT_EMPTY_REFILL_QUIET_MS - (performance.now() - startedAt);
+        if (remaining <= 0) {
+          wake();
+          return;
+        }
+        timer = setTimeout(wake, remaining);
+        timer.unref?.();
+      };
+      timer = setTimeout(wake, ms);
       timer.unref?.();
       this.wakeQuiet = wake;
+      if (adaptiveLongWindow) {
+        this.accelerateQuiet = accelerate;
+      }
     });
   }
 
@@ -174,47 +210,30 @@ export class WarmPool {
       }
       if (this.stopped) return;
       const needed = Math.max(0, count - (this.slots.length + this.inFlightWarmBootCount));
-      for (let i = 0; i < needed; i++) {
-        if (this.stopped) break;
-        const adm = this.deps.admission.tryAdmitWarmRefill();
-        if (!adm.admitted || !adm.slotId) {
-          break;
-        }
-        const admissionSlotId = adm.slotId;
-        this.inFlightWarmBootCount += 1;
-        let retainedOrphan: OrphanedVmCleanup | undefined;
-        try {
-          const slot = await this.deps.vms.boot(this.deps.bootStrategy, Date.now() + 15_000, {
-            admissionSlotId,
-            warmPool: true,
-            onUnreaped: (cleanup) => {
-              retainedOrphan = cleanup;
-              this.deps.vms.unreapedCleanups.add(cleanup);
-            },
-          });
-          slot.admissionSlotId = admissionSlotId;
-          const prewarm = await settle(this.prewarmPoolVm(slot));
-          if (this.stopped || !prewarm.ok) {
-            try {
-              await this.deps.vms.destroySlot(slot);
-            } catch (destroyError) {
-              retainedOrphan = this.deps.vms.retainSlot(slot, admissionSlotId);
-              throw destroyError;
+      if (needed <= 0) return;
+      const lanes = Math.max(1, Math.min(needed, this.deps.admission.maxConcurrentRefills || 1));
+      let firstError: unknown;
+      let hasError = false;
+      const runLane = async (): Promise<void> => {
+        while (!hasError && !this.stopped && this.slots.length + this.inFlightWarmBootCount < count) {
+          const adm = this.deps.admission.tryAdmitWarmRefill();
+          if (!adm.admitted || !adm.slotId) {
+            break;
+          }
+          try {
+            await this.bootWarmSlot(adm.slotId);
+          } catch (error) {
+            if (!hasError) {
+              hasError = true;
+              firstError = error;
             }
-            if (!prewarm.ok) throw prewarm.error;
-            this.deps.admission.releaseSlot(admissionSlotId);
-            return;
+            break;
           }
-          this.deps.admission.markWarmReady(admissionSlotId);
-          this.slots.push(slot);
-        } catch (error) {
-          if (!retainedOrphan) {
-            this.deps.admission.releaseSlot(admissionSlotId);
-          }
-          throw error;
-        } finally {
-          this.inFlightWarmBootCount = Math.max(0, this.inFlightWarmBootCount - 1);
         }
+      };
+      await Promise.all(Array.from({ length: lanes }, () => runLane()));
+      if (hasError) {
+        throw firstError;
       }
     })();
     this.inFlightWarmups.add(task);
@@ -222,6 +241,43 @@ export class WarmPool {
       await task;
     } finally {
       this.inFlightWarmups.delete(task);
+    }
+  }
+
+  private async bootWarmSlot(admissionSlotId: string): Promise<void> {
+    this.inFlightWarmBootCount += 1;
+    let retainedOrphan: OrphanedVmCleanup | undefined;
+    try {
+      const slot = await this.deps.vms.boot(this.deps.bootStrategy, Date.now() + 15_000, {
+        admissionSlotId,
+        warmPool: true,
+        onUnreaped: (cleanup) => {
+          retainedOrphan = cleanup;
+          this.deps.vms.unreapedCleanups.add(cleanup);
+        },
+      });
+      slot.admissionSlotId = admissionSlotId;
+      const prewarm = await settle(this.prewarmPoolVm(slot));
+      if (this.stopped || !prewarm.ok) {
+        try {
+          await this.deps.vms.destroySlot(slot);
+        } catch (destroyError) {
+          retainedOrphan = this.deps.vms.retainSlot(slot, admissionSlotId);
+          throw destroyError;
+        }
+        if (!prewarm.ok) throw prewarm.error;
+        this.deps.admission.releaseSlot(admissionSlotId);
+        return;
+      }
+      this.deps.admission.markWarmReady(admissionSlotId);
+      this.slots.push(slot);
+    } catch (error) {
+      if (!retainedOrphan) {
+        this.deps.admission.releaseSlot(admissionSlotId);
+      }
+      throw error;
+    } finally {
+      this.inFlightWarmBootCount = Math.max(0, this.inFlightWarmBootCount - 1);
     }
   }
 

@@ -64,7 +64,8 @@ export const INSTALL_OBSERVER = `
     const obsState = {
       observer: null,
       totalMutations: 0,
-      windowMutations: 0,
+      lastMutMs: 0,
+      onMut: null,
       targetEl: el,
       target,
       expectedSnapshotId,
@@ -75,7 +76,8 @@ export const INSTALL_OBSERVER = `
       const obs = new MutationObserver((records) => {
         const delta = records.length || 1;
         obsState.totalMutations += delta;
-        obsState.windowMutations += delta;
+        obsState.lastMutMs = Date.now();
+        if (obsState.onMut) obsState.onMut(delta);
       });
       const cfg = { childList: true, subtree: true, attributes: true, characterData: true };
       try {
@@ -188,6 +190,75 @@ const HIT_TEST = `
     };
 `;
 
+// Resolves once no significant mutation burst arrived for `quietMs`, or at `maxMs`. A burst is significant
+// when the mutations of the trailing `windowMs` exceed 1% of the page's nodes, so live tickers on big pages
+// never starve settlement while any change on a small page restarts the quiet timer.
+const WAIT_QUIET = `
+  const __belljarWaitQuiet = (obsState, windowMs, quietMs, maxMs) => new Promise((resolve) => {
+    const start = Date.now();
+    const countNodes = () => Math.max(1, document.querySelectorAll ? document.querySelectorAll("*").length : 1);
+    let totalNodes = countNodes();
+    let countedAt = start;
+    const recent = [];
+    let done = false;
+    let quietTimer = null;
+    let localObs = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(quietTimer);
+      clearTimeout(hardTimer);
+      if (obsState && obsState.onMut === onMut) obsState.onMut = null;
+      if (localObs) localObs.disconnect();
+      resolve(Date.now() - start);
+    };
+    const arm = () => {
+      clearTimeout(quietTimer);
+      const left = maxMs - (Date.now() - start);
+      if (left <= 0) finish();
+      else quietTimer = setTimeout(finish, Math.min(quietMs, left));
+    };
+    const onMut = (delta) => {
+      if (done) return;
+      const now = Date.now();
+      recent.push([now, delta]);
+      while (recent.length > 0 && now - recent[0][0] >= windowMs) recent.shift();
+      if (now - countedAt >= windowMs) {
+        totalNodes = countNodes();
+        countedAt = now;
+      }
+      let burst = 0;
+      for (const entry of recent) burst += entry[1];
+      if (burst > totalNodes * 0.01) arm();
+    };
+    const hardTimer = setTimeout(finish, maxMs);
+    if (obsState) {
+      obsState.onMut = onMut;
+    } else {
+      localObs = new MutationObserver((records) => onMut(records.length || 1));
+      try {
+        const root = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
+        if (root) localObs.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+      } catch {}
+    }
+    arm();
+  });
+`;
+
+/** Helpers every action op may use; installed once per isolated world by the action library. */
+export const ACTION_PRELUDE = `${ACTIVE_ELEMENT_HELPER}${INSTALL_OBSERVER}${HIT_TEST}${WAIT_QUIET}`;
+
+/** A one-shot isolated eval of `fnSource(args)` for controls without the installed action library. */
+export function opExpression(fnSource: string, args: unknown, tail = ""): string {
+  return `(async () => {
+    ${ISOLATED_PRISTINE_DOM_HELPERS}
+    ${ACTION_PRELUDE}
+    const __result = await (${fnSource})(${JSON.stringify(args ?? {})});
+    ${tail}
+    return __result;
+  })()`;
+}
+
 export interface TargetOptions {
   timeoutMs: number;
   requireEnabled: boolean;
@@ -196,17 +267,18 @@ export interface TargetOptions {
   stabilityMs?: number;
 }
 
-export function targetExpression(target: string, options: TargetOptions) {
-  const stabilityMs = options.stabilityMs ?? 32;
-  return `(async () => {
-    ${ISOLATED_PRISTINE_DOM_HELPERS}
-    ${ACTIVE_ELEMENT_HELPER}
-    const target = ${JSON.stringify(target)};
-    const expectedSnapshotId = ${JSON.stringify(options.expectedSnapshotId ?? null)};
-    const requireEnabled = ${options.requireEnabled ? "true" : "false"};
-    const requireHitTest = ${options.requireHitTest ? "true" : "false"};
-    const stabilityMs = ${JSON.stringify(stabilityMs)};
+export function targetArgs(target: string, options: TargetOptions) {
+  return {
+    target,
+    expectedSnapshotId: options.expectedSnapshotId ?? null,
+    requireEnabled: options.requireEnabled,
+    requireHitTest: options.requireHitTest,
+    stabilityMs: options.stabilityMs ?? 32,
+  };
+}
 
+export const TARGET_OP = `async (a) => {
+    const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs } = a;
     const resolved = __belljarResolvePinned(target, expectedSnapshotId);
     if (!resolved.ok) {
       const immediateRefusal =
@@ -223,11 +295,9 @@ export function targetExpression(target: string, options: TargetOptions) {
     if (!__pConnected(el)) {
       return { ok: false, reason: "node_detached", detail: "Target node is detached: " + target, immediateRefusal: target.startsWith("@e") };
     }
-
     if (requireEnabled && __pDisabled(el)) {
       return { ok: false, reason: "target_disabled", detail: "Target is disabled: " + target };
     }
-
     if (!__pStrictlyVisible(el)) {
       return { ok: false, reason: "target_invisible", detail: "Target is not visible: " + target };
     }
@@ -244,11 +314,9 @@ export function targetExpression(target: string, options: TargetOptions) {
     if (r1.width <= 0 || r1.height <= 0) {
       return { ok: false, reason: "target_invisible", detail: "Target has zero bounding box: " + target };
     }
-
     if (stabilityMs > 0) {
       await new Promise((r) => setTimeout(r, stabilityMs));
     }
-
     if (!__pConnected(el)) {
       return { ok: false, reason: "node_detached", detail: "Target detached during stability check: " + target };
     }
@@ -270,15 +338,12 @@ export function targetExpression(target: string, options: TargetOptions) {
     if (!stable) {
       return { ok: false, reason: "target_unstable", detail: "Target bounding rect moved across 32ms sample: " + target };
     }
-
     if (requireHitTest) {
-      ${HIT_TEST}
       const refusal = checkHit(entry, r2);
       if (refusal) return refusal;
     }
 
-    ${INSTALL_OBSERVER}
-    const {targetRoot,targetDoc} = observeAction(el,target,expectedSnapshotId);
+    const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId);
     const targetRole = __pInferRole(el);
     const targetType = tag === "input" ? (__pAttr(el, "type") || "text").toLowerCase() : "";
     const targetIsCheckboxLike =
@@ -310,7 +375,6 @@ export function targetExpression(target: string, options: TargetOptions) {
       targetIsPassword: tag === "input" && targetType === "password",
       domDigest: __belljarDomDigest(targetRoot !== document ? targetRoot : targetDoc),
     };
-
     return {
       ok: true,
       rerenderSurvived: Boolean(resolved.rerenderSurvived),
@@ -321,113 +385,108 @@ export function targetExpression(target: string, options: TargetOptions) {
       tag,
       pre,
     };
-  })()`;
+  }`;
+
+export interface SettleArgs {
+  settleEnabled: boolean;
+  windowMs: number;
+  effectiveMaxMs: number;
+  /** One quiet window settles when nothing is in flight; otherwise two. */
+  networkSilent: boolean;
 }
 
-export function settledPageExpression(
-  settleEnabled: boolean,
-  windowMs: number,
-  effectiveMaxMs: number,
-  networkSilent: boolean,
-  snapshotExpression?: string,
-) {
-  return `(async () => {
-      ${ISOLATED_PRISTINE_DOM_HELPERS}
-      ${ACTIVE_ELEMENT_HELPER}
-      const settleEnabled = ${settleEnabled ? "true" : "false"};
-      const windowMs = ${JSON.stringify(windowMs)};
-      const maxMs = ${JSON.stringify(effectiveMaxMs)};
-      const requiredQuietWindows = ${networkSilent ? 1 : 2};
-      const obsState = globalThis.__belljarActionObs || null;
+export const SETTLE_OP = `async (a) => {
+    const obsState = globalThis.__belljarActionObs || null;
+    const maxMs = a.effectiveMaxMs;
+    if (a.settleEnabled && maxMs > 0 && typeof MutationObserver !== "undefined") {
+      await __belljarWaitQuiet(obsState, a.windowMs, a.windowMs * (a.networkSilent ? 1 : 2), maxMs);
+    }
 
-      if (settleEnabled && maxMs > 0 && typeof MutationObserver !== "undefined") {
-        let localObs = null;
-        let localWindowMutations = 0;
-        if (!obsState) {
-          localObs = new MutationObserver((records) => {
-            const delta = records.length || 1;
-            localWindowMutations += delta;
-          });
-          try {
-            const root = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
-            if (root) localObs.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
-          } catch {}
+    let totalMutations = 0;
+    let targetConnected = false;
+    let targetValue;
+    let targetChecked;
+    let extraRoot = null;
+    if (obsState) {
+      totalMutations = obsState.totalMutations || 0;
+      try { if (obsState.observer) obsState.observer.disconnect(); } catch {}
+      let el = obsState.targetEl;
+      if (el && !__pConnected(el) && obsState.target) {
+        const postResolved = __belljarResolvePinned(obsState.target, obsState.expectedSnapshotId ?? null);
+        if (postResolved.ok && postResolved.entry?.el) {
+          el = postResolved.entry.el;
         }
-
-        const startTs = Date.now();
-        let quietWindows = 0;
-        while (Date.now() - startTs < maxMs) {
-          if (obsState) obsState.windowMutations = 0;
-          else localWindowMutations = 0;
-
-          const sleepTime = Math.min(windowMs, Math.max(5, maxMs - (Date.now() - startTs)));
-          await new Promise((r) => setTimeout(r, sleepTime));
-
-          const totalNodes = Math.max(1, document.querySelectorAll ? document.querySelectorAll("*").length : 1);
-          const windowMut = obsState ? obsState.windowMutations : localWindowMutations;
-          const rate = windowMut / totalNodes;
-          if (rate <= 0.01) {
-            quietWindows += 1;
-            if (quietWindows >= requiredQuietWindows) break;
-          } else {
-            quietWindows = 0;
+      }
+      if (el) {
+        targetConnected = __pConnected(el);
+        if (targetConnected) {
+          const tag = __pTag(el).toLowerCase();
+          if (tag === "input" || tag === "textarea" || tag === "select") {
+            targetValue = __pVal(el);
+          }
+          const role = __pInferRole(el);
+          if (role === "checkbox" || role === "radio" || role === "switch") {
+            targetChecked = __pChecked(el);
           }
         }
-
-        localObs?.disconnect();
       }
+      extraRoot = obsState.targetRoot && obsState.targetRoot !== document ? obsState.targetRoot : obsState.targetDoc;
+      globalThis.__belljarActionObs = null;
+    }
 
-      let totalMutations = 0;
-      let targetConnected = false;
-      let targetValue;
-      let targetChecked;
-      let extraRoot = null;
+    return {
+      url: location.href,
+      title: document.title || "",
+      activeElementDesc: __belljarActiveDesc(),
+      targetConnected,
+      ...(targetValue !== undefined ? { targetValue } : {}),
+      ...(targetChecked !== undefined ? { targetChecked } : {}),
+      totalMutations,
+      domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
+      observerPresent: Boolean(obsState),
+    };
+  }`;
 
-      if (obsState) {
-        totalMutations = obsState.totalMutations || 0;
-        try { if (obsState.observer) obsState.observer.disconnect(); } catch {}
-        let el = obsState.targetEl;
-        if (el && !__pConnected(el) && obsState.target) {
-          const postResolved = __belljarResolvePinned(obsState.target, obsState.expectedSnapshotId ?? null);
-          if (postResolved.ok && postResolved.entry?.el) {
-            el = postResolved.entry.el;
-          }
-        }
-        if (el) {
-          targetConnected = __pConnected(el);
-          if (targetConnected) {
-            const tag = __pTag(el).toLowerCase();
-            if (tag === "input" || tag === "textarea" || tag === "select") {
-              targetValue = __pVal(el);
-            }
-            const role = __pInferRole(el);
-            if (role === "checkbox" || role === "radio" || role === "switch") {
-              targetChecked = __pChecked(el);
-            }
-          }
-        }
-        extraRoot = obsState.targetRoot && obsState.targetRoot !== document ? obsState.targetRoot : obsState.targetDoc;
-        globalThis.__belljarActionObs = null;
-      }
-
-      const readback = {
-        url: location.href,
-        title: document.title || "",
-        activeElementDesc: __belljarActiveDesc(),
-        targetConnected,
-        ...(targetValue !== undefined ? { targetValue } : {}),
-        ...(targetChecked !== undefined ? { targetChecked } : {}),
-        totalMutations,
-        domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
-        observerPresent: Boolean(obsState),
-      };
-      ${
-        snapshotExpression
-          ? `const snapStart = performance.now();
-      const snapRaw = ${snapshotExpression};
-      readback.snapshot = { raw: snapRaw, ms: performance.now() - snapStart };`
-          : ""
-      }
-      return readback;
-    })()`;
+/** The settle eval for controls without the action library, or when a fused snapshot rides along. */
+export function settledPageExpression(args: SettleArgs, snapshotExpression?: string): string {
+  const tail = snapshotExpression
+    ? `const snapStart = performance.now();
+    const snapRaw = ${snapshotExpression};
+    __result.snapshot = { raw: snapRaw, ms: performance.now() - snapStart };`
+    : "";
+  return opExpression(SETTLE_OP, args, tail);
 }
+
+export const PRE_OBSERVER_OP = `() => {
+    observeAction(null);
+    return {
+      url: location.href,
+      activeElementDesc: __belljarActiveDesc(),
+      targetTag: "",
+      targetType: "",
+      targetRole: "",
+      targetValue: "",
+      targetChecked: false,
+      targetEditable: false,
+      targetIsCheckboxLike: false,
+      targetIsPassword: false,
+      domDigest: __belljarDomDigest(null),
+    };
+  }`;
+
+export const POST_NAV_OP = `() => ({
+    readyState: document.readyState || "",
+    url: location.href,
+    title: document.title || "",
+    activeElementDesc: __belljarActiveDesc(),
+    domDigest: __belljarDomDigest(null),
+  })`;
+
+export const DISCONNECT_OBSERVER_OP = `() => {
+    try {
+      if (globalThis.__belljarActionObs?.observer) {
+        globalThis.__belljarActionObs.observer.disconnect();
+      }
+      globalThis.__belljarActionObs = null;
+    } catch {}
+  }`;

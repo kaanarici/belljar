@@ -1,7 +1,8 @@
 import type * as Contracts from "@belljar/contracts";
 import { attachSnapshotHelpers, BelljarError } from "@belljar/contracts";
-import { ISOLATED_PRISTINE_DOM_HELPERS, type RawSnapshotResult } from "@belljar/engine/internal";
-import { type TargetOptions, targetExpression } from "./action-dom.ts";
+import type { RawSnapshotResult } from "@belljar/engine/internal";
+import { type TargetOptions, targetArgs } from "./action-dom.ts";
+import { callAction, type FrameScopedControl, isFrameScoped } from "./action-lib.ts";
 import type { PointerState } from "./humanize.ts";
 import type { IdempotencyLedger } from "./idempotency.ts";
 
@@ -37,18 +38,7 @@ export interface ExecutorContext {
   pointerState?: PointerState;
 }
 
-/** A control whose isolated evals run inside one cross-origin frame; input still goes to the top page. */
-export interface FrameScopedControl extends Contracts.BrowserControl {
-  readonly frameIndex: number;
-  /** The frame's content-box origin in top-level viewport coordinates. */
-  readonly frameOffset: { readonly x: number; readonly y: number };
-  /** Whether the top page hit-tests `(x, y)` onto a frame boundary rather than an overlay. */
-  frameHitTest(x: number, y: number): Promise<boolean>;
-}
-
-export function isFrameScoped(control: Contracts.BrowserControl): control is FrameScopedControl {
-  return typeof (control as Partial<FrameScopedControl>).frameIndex === "number";
-}
+export { type FrameScopedControl, isFrameScoped };
 
 export function isPointTarget(
   target: Contracts.ActionTarget | undefined,
@@ -179,13 +169,13 @@ export async function prepareActionableTarget(
   options: TargetOptions,
 ): Promise<PreparedTarget> {
   const deadline = Date.now() + options.timeoutMs;
-  const expr = targetExpression(target, options);
+  const args = targetArgs(target, options);
   let last: PreparedTarget = { ok: false, reason: "target_not_found", detail: `Target not found: ${target}` };
   let occludedAttempts = 0;
 
   const frame = isFrameScoped(control) ? control : null;
   while (Date.now() <= deadline) {
-    last = await control.evaluateIsolated<PreparedTarget>(expr);
+    last = await callAction<PreparedTarget>(control, "target", args);
     if (last.ok && frame) {
       // In-frame coordinates move into the top page, where input is dispatched; the frame itself must be hit.
       last = { ...last, cx: last.cx + frame.frameOffset.x, cy: last.cy + frame.frameOffset.y };
@@ -256,25 +246,6 @@ export function resolveQueryTarget(
   return { ref: only.ref, snapshotId: snapshot.snapshotId };
 }
 
-/** Top-page hit test: the point must land on an `<iframe>` (through same-origin frames), not an overlay. */
-const FRAME_HIT_EXPRESSION = (x: number, y: number) => `(() => {
-  ${ISOLATED_PRISTINE_DOM_HELPERS}
-  let doc = document;
-  let px = ${JSON.stringify(x)};
-  let py = ${JSON.stringify(y)};
-  for (let depth = 0; depth < 8 && doc; depth++) {
-    const hit = __belljarP.docElementFromPoint ? __belljarP.docElementFromPoint.call(doc, px, py) : doc.elementFromPoint(px, py);
-    if (!hit || __pTag(hit) !== "IFRAME") return false;
-    const inner = __pIframeDoc(hit);
-    if (!inner) return true;
-    const r = __pRect(hit);
-    px -= r.left;
-    py -= r.top;
-    doc = inner;
-  }
-  return false;
-})()`;
-
 /**
  * A view of `control` whose isolated evals run inside cross-origin frame `frameIndex`. Scrolls the frame
  * into view first and records where its viewport sits in the top page.
@@ -303,7 +274,7 @@ export async function frameScopedControl(
     frameIndex,
     frameOffset,
     evaluateIsolated: (expression: string) => evalInFrame(frameIndex, expression),
-    frameHitTest: (x: number, y: number) => control.evaluateIsolated<boolean>(FRAME_HIT_EXPRESSION(x, y)),
+    frameHitTest: (x: number, y: number) => callAction<boolean>(control, "frameHit", { x, y }),
   };
   return new Proxy(control, {
     get(target, prop) {

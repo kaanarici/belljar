@@ -1,8 +1,9 @@
 import type { BrowserControl } from "@belljar/contracts";
-import { ISOLATED_PRISTINE_DOM_HELPERS, type RawSnapshotResult } from "@belljar/engine/internal";
+import type { RawSnapshotResult } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import type { ActionNetworkMark, NetworkCapture, NetworkIdleFilter } from "../network-capture.ts";
-import { ACTIVE_ELEMENT_HELPER, INSTALL_OBSERVER, settledPageExpression } from "./action-dom.ts";
+import { type SettleArgs, settledPageExpression } from "./action-dom.ts";
+import { callAction } from "./action-lib.ts";
 import type { PreActionState } from "./target.ts";
 
 export interface PostActionReadback {
@@ -32,38 +33,11 @@ export interface CrossDocNavTracker {
 }
 
 export async function disconnectActionObserver(control: BrowserControl): Promise<void> {
-  await control
-    .evaluateIsolated(`(() => {
-      try {
-        if (globalThis.__belljarActionObs?.observer) {
-          globalThis.__belljarActionObs.observer.disconnect();
-        }
-        globalThis.__belljarActionObs = null;
-      } catch {}
-    })()`)
-    .catch(() => {});
+  await callAction(control, "disconnectObserver").catch(() => {});
 }
 
 export async function startGlobalPreObserver(control: BrowserControl): Promise<PreActionState> {
-  return control.evaluateIsolated<PreActionState>(`(() => {
-    ${ISOLATED_PRISTINE_DOM_HELPERS}
-    ${ACTIVE_ELEMENT_HELPER}
-    ${INSTALL_OBSERVER}
-    observeAction(null);
-    return {
-      url: location.href,
-      activeElementDesc: __belljarActiveDesc(),
-      targetTag: "",
-      targetType: "",
-      targetRole: "",
-      targetValue: "",
-      targetChecked: false,
-      targetEditable: false,
-      targetIsCheckboxLike: false,
-      targetIsPassword: false,
-      domDigest: __belljarDomDigest(null),
-    };
-  })()`);
+  return callAction<PreActionState>(control, "preObserver");
 }
 
 export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): CrossDocNavTracker {
@@ -216,28 +190,16 @@ async function readPostNavigationState(
     await navTracker.waitForDocumentReady(Math.min(remaining, 2_500));
   }
 
-  const probeExpr = `(() => {
-    ${ISOLATED_PRISTINE_DOM_HELPERS}
-    ${ACTIVE_ELEMENT_HELPER}
-    return {
-      readyState: document.readyState || "",
-      url: location.href,
-      title: document.title || "",
-      activeElementDesc: __belljarActiveDesc(),
-      domDigest: __belljarDomDigest(null),
-    };
-  })()`;
-
   const probeDeadline = Math.min(deadline, Date.now() + 500);
   while (Date.now() <= probeDeadline) {
     try {
-      const state = await control.evaluateIsolated<{
+      const state = await callAction<{
         readyState: string;
         url: string;
         title: string;
         activeElementDesc: string;
         domDigest: string;
-      }>(probeExpr);
+      }>(control, "postNav");
       if (
         state.readyState === "complete" ||
         state.readyState === "interactive" ||
@@ -317,23 +279,23 @@ export async function settleAndReadPostState(
   const windowMs = Math.max(10, options.windowMs);
   const effectiveMaxMs = options.settleEnabled ? Math.min(remaining, options.maxMs) : 0;
 
-  // With no network activity since the action, one quiet window settles; otherwise keep two.
-  const networkSilent =
-    options.actionNetMark !== undefined &&
-    capture.inFlightCount === 0 &&
-    capture.lastNetworkActivityMs < options.actionNetMark.startedAtMs;
+  // The page settles after one uninterrupted quiet window from its last significant mutation; with a
+  // request still in flight it needs two. Requests that start later are caught by the re-check below.
+  const settleArgs: SettleArgs = {
+    settleEnabled: options.settleEnabled,
+    windowMs,
+    effectiveMaxMs,
+    networkSilent: capture.inFlightCount === 0,
+  };
   let navigatedDuringEval = false;
   let readback: Omit<PostActionReadback, "settledMs">;
   try {
-    const evalPromise = control.evaluateIsolated<Omit<PostActionReadback, "settledMs">>(
-      settledPageExpression(
-        options.settleEnabled,
-        windowMs,
-        effectiveMaxMs,
-        networkSilent,
-        options.snapshotExpression,
-      ),
-    );
+    // A fused snapshot walk only exists as an expression, so it rides the one-shot settle eval.
+    const evalPromise = options.snapshotExpression
+      ? control.evaluateIsolated<Omit<PostActionReadback, "settledMs">>(
+          settledPageExpression(settleArgs, options.snapshotExpression),
+        )
+      : callAction<Omit<PostActionReadback, "settledMs">>(control, "settle", settleArgs);
 
     if (navTracker) {
       const winner = await Promise.race([

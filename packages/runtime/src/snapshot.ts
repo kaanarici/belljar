@@ -12,7 +12,7 @@ import {
   type RawSnapshotResult,
   type RefScope,
 } from "@belljar/engine/internal";
-import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
+import { type CdpSessionBridge, extractCdpBridge, isolatedModuleCaller } from "./cdp-bridge.ts";
 import * as SnapshotBudget from "./snapshot-budget.ts";
 import { computeMyersLineDiff } from "./snapshot-diff.ts";
 import { interactiveTree, keepBranch, projectSnapshotQuery, REF_SLOT, treeLayout } from "./snapshot-tree.ts";
@@ -268,11 +268,15 @@ export async function captureSnapshot(
     scope.readOnlyRefs === true || control.role === "observer" || control.capability === "read";
 
   const refScope: RefScope = isReadOnly ? { refs: "read_only" } : { refs: "owner", snapshotId };
+  // The engine's installed `dom` module walks the page without resending the walker source.
+  const callModule = isolatedModuleCaller(control);
   const topRaw = prefetched
     ? prefetched.raw
     : isReadOnly && activeBridge
       ? await activeBridge.runReadOnlyProbe<RawSnapshotResult>({ kind: "snapshot", options })
-      : await control.evaluateIsolated<RawSnapshotResult>(buildSnapshotExpression(options, refScope));
+      : callModule
+        ? await callModule<RawSnapshotResult>("dom", "", "snapshot", { options, scope: refScope })
+        : await control.evaluateIsolated<RawSnapshotResult>(buildSnapshotExpression(options, refScope));
   const raw = await mergeCrossOriginFrames(control, topRaw, options, refScope);
 
   const snapshotMs = Math.max(1, Math.round(prefetched ? prefetched.ms : performance.now() - startedPerf));

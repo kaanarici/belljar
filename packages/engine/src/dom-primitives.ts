@@ -178,34 +178,31 @@ const __pStyle = (el) => {
     return fn ? fn.call(win, el) : null;
   } catch { return null; }
 };
-const __pVisible = (el) => {
-  const style = __pStyle(el);
-  if (!style) return true;
-  if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return false;
-  return true;
+const __pShown = (st) =>
+  !st || !(st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse");
+const __pVisible = (el) => __pShown(__pStyle(el));
+/** The element's own strict-hidden state from its attributes and an already computed style. */
+const __pSelfHidden = (el, st) => {
+  if (__pHasAttr(el, "hidden") || __pAttr(el, "aria-hidden") === "true") return true;
+  if (!st) return false;
+  if (!__pShown(st)) return true;
+  const op = Number.parseFloat(st.opacity);
+  return Number.isFinite(op) && op <= 0;
 };
-const __pStrictlyVisible = (el) => {
-  let cur = el;
+/** Whether the node or an ancestor (across same-realm shadow hosts, never frames) is strictly hidden. */
+const __pHiddenFrom = (node) => {
+  let cur = node;
   while (cur) {
     const nt = __belljarP.nodeType ? __belljarP.nodeType.call(cur) : cur.nodeType;
-    if (nt === 1) {
-      if (__pHasAttr(cur, "hidden") || __pAttr(cur, "aria-hidden") === "true") return false;
-      const st = __pStyle(cur);
-      if (st) {
-        if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") return false;
-        const op = Number.parseFloat(st.opacity);
-        if (Number.isFinite(op) && op <= 0) return false;
-      }
-    }
+    if (nt === 1 && __pSelfHidden(cur, __pStyle(cur))) return true;
     const parent = __belljarP.parentNode ? __belljarP.parentNode.call(cur) : cur.parentNode;
-    if (parent) {
-      cur = parent;
-    } else if (typeof ShadowRoot !== "undefined" && cur instanceof ShadowRoot) {
-      cur = __belljarP.shadowHost ? __belljarP.shadowHost.call(cur) : cur.host;
-    } else {
-      break;
-    }
+    const isShadow = !parent && typeof ShadowRoot !== "undefined" && cur instanceof ShadowRoot;
+    cur = parent || (isShadow ? (__belljarP.shadowHost ? __belljarP.shadowHost.call(cur) : cur.host) : null);
   }
+  return false;
+};
+const __pStrictlyVisible = (el) => {
+  if (__pHiddenFrom(el)) return false;
   const r = __pRect(el);
   return r.width > 0 && r.height > 0;
 };
@@ -405,13 +402,68 @@ const __pShape = (el) => {
   for (let i = 0; i < kids.length; i++) shape += __pTag(kids[i]) + ",";
   return shape;
 };
+/** Per-walk memo record of a node in the shapeCache WeakMap. */
+const __pMemo = (sc, node) => {
+  let rec = sc.get(node);
+  if (!rec) sc.set(node, (rec = { tags: new Map() }));
+  return rec;
+};
+/** Memoized shape keyed with the tag length, so equal keys mean equal tag and equal shape. */
+const __pShapeKey = (el, sc) => {
+  const rec = __pMemo(sc, el);
+  if (rec.shape === undefined) rec.shape = __pTag(el).length + "|" + __pShape(el);
+  return rec.shape;
+};
+const __pHasTagMemo = (el, tag, sc) => {
+  const rec = __pMemo(sc, el);
+  let hit = rec.tags.get(tag);
+  if (hit === undefined) rec.tags.set(tag, (hit = __pHasTag(el, tag)));
+  return hit;
+};
+const __pClassTokens = (el) => {
+  const c = (__pAttr(el, "class") || "").trim();
+  return c ? new Set(c.split(/\\s+/)) : null;
+};
+/** The sibling scan of __pIsRepeatingCard from per-parent shape counts and a class-token index of peers holding targetTag. */
+const __pCardPeer = (el, tag, parent, targetTag, sc) => {
+  const pr = __pMemo(sc, parent);
+  const siblings = __pChildren(parent);
+  if (!pr.shapes) {
+    pr.shapes = new Map();
+    for (let i = 0; i < siblings.length; i++) {
+      const key = __pShapeKey(siblings[i], sc);
+      pr.shapes.set(key, (pr.shapes.get(key) || 0) + 1);
+    }
+  }
+  if (pr.shapes.get(__pShapeKey(el, sc)) > 1) return true;
+  pr.peers = pr.peers || new Map();
+  let idx = pr.peers.get(tag + " " + targetTag);
+  if (!idx) {
+    idx = { n: 0, plain: 0, tokens: new Map() };
+    for (let i = 0; i < siblings.length; i++) {
+      if (__pTag(siblings[i]) !== tag || !__pHasTagMemo(siblings[i], targetTag, sc)) continue;
+      idx.n++;
+      const toks = __pClassTokens(siblings[i]);
+      if (!toks) idx.plain++;
+      else for (const t of toks) idx.tokens.set(t, (idx.tokens.get(t) || 0) + 1);
+    }
+    pr.peers.set(tag + " " + targetTag, idx);
+  }
+  const self = __pHasTagMemo(el, targetTag, sc) ? 1 : 0;
+  if (tag.includes("-")) return idx.n > self;
+  const own = __pClassTokens(el);
+  if (!own) return idx.plain > self;
+  for (const t of own) if ((idx.tokens.get(t) || 0) > self) return true;
+  return false;
+};
 /** A card in a list: a div, section or custom element with a peer sibling outside the page frame. */
-const __pIsRepeatingCard = (el, targetTag) => {
+const __pIsRepeatingCard = (el, targetTag, shapeCache) => {
   const tag = __pTag(el);
   if (!__P_CARD_TAGS.has(tag) && !tag.includes("-")) return false;
   const parent = __belljarP.parentNode ? __belljarP.parentNode.call(el) : el.parentNode;
   if (!parent || (__pIsElement(parent) && __P_PAGE_TAGS.has(__pTag(parent)))) return false;
   if (typeof Document !== "undefined" && parent instanceof Document) return false;
+  if (shapeCache) return __pCardPeer(el, tag, parent, targetTag, shapeCache);
   const shape = __pShape(el);
   const siblings = __pChildren(parent);
   for (let i = 0; i < siblings.length; i++) {
@@ -423,7 +475,7 @@ const __pIsRepeatingCard = (el, targetTag) => {
   return false;
 };
 /** The nearest semantic row or item across shadow boundaries, else the nearest repeating card, else null. */
-const __pRowContainer = (el) => {
+const __pRowContainer = (el, shapeCache) => {
   const targetTag = __pTag(el);
   for (let cur = __pUp(el); cur && __pIsElement(cur); cur = __pUp(cur)) {
     const role = (__pAttr(cur, "role") || "").toLowerCase();
@@ -431,13 +483,13 @@ const __pRowContainer = (el) => {
   }
   for (let cur = __pUp(el); cur && __pIsElement(cur); cur = __pUp(cur)) {
     if (__P_PAGE_TAGS.has(__pTag(cur))) return null;
-    if (__pIsRepeatingCard(cur, targetTag)) return cur;
+    if (__pIsRepeatingCard(cur, targetTag, shapeCache)) return cur;
   }
   return null;
 };
-/** Fingerprint of the full text of the element's row or card, or "" outside any; cache maps containers. */
-const __pRowContext = (el, cache) => {
-  const container = __pRowContainer(el);
+/** Row or card text fingerprint, or "" outside any; cache maps containers, shapeCache memoizes one walk. */
+const __pRowContext = (el, cache, shapeCache) => {
+  const container = __pRowContainer(el, shapeCache);
   if (!container) return "";
   const hit = cache ? cache.get(container) : undefined;
   if (hit !== undefined) return hit;
@@ -445,26 +497,4 @@ const __pRowContext = (el, cache) => {
   if (cache) cache.set(container, fp);
   return fp;
 };
-
-const __belljarViewportRect = (entry) => {
-  const r = __pRect(entry.el);
-  let ox = 0;
-  let oy = 0;
-  for (let i = 0; i < entry.frameChain.length; i++) {
-    const fr = __pRect(entry.frameChain[i]);
-    ox += fr.left;
-    oy += fr.top;
-  }
-  return {
-    x: Math.round(r.left + ox),
-    y: Math.round(r.top + oy),
-    width: Math.round(r.width),
-    height: Math.round(r.height),
-    cx: r.left + ox + r.width / 2,
-    cy: r.top + oy + r.height / 2,
-    localCx: r.left + r.width / 2,
-    localCy: r.top + r.height / 2,
-  };
-};
-
 `;

@@ -19,6 +19,13 @@ export {
   type HumanInputDispatchResult,
 } from "./human-input.ts";
 export {
+  callIsolatedModule,
+  DOM_LIB_HELPERS,
+  DOM_LIB_SYMBOL_KEY,
+  DOM_MODULE_SOURCE,
+  ISOLATED_CALL_FUNCTION,
+} from "./isolated-lib.ts";
+export {
   type AcquireWindow,
   capacityFromAdmission,
   type LeaseRecordBase,

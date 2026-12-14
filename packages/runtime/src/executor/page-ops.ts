@@ -11,6 +11,7 @@ import {
 } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import type { NetworkCapture } from "../network-capture.ts";
+import { callAction } from "./action-lib.ts";
 import { humanizedWheelScroll } from "./humanize.ts";
 import { guardInterference, type InputContext, pointerFor, prepareGuardedTarget } from "./ops.ts";
 import { startGlobalPreObserver } from "./settle.ts";
@@ -24,28 +25,11 @@ export async function executeSelect(
   const { control, expectedSnapshotId } = input;
   const { info } = await prepareGuardedTarget(input, target);
 
-  const res = await control.evaluateIsolated<{ ok: boolean; selected?: string; error?: string }>(`(() => {
-    ${ISOLATED_PRISTINE_DOM_HELPERS}
-    const resolved = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
-    if (!resolved.ok) return { ok: false, error: "target disappeared" };
-    const el = resolved.entry.el;
-    if (__pTag(el) !== "SELECT") return { ok: false, error: "target is not a <select>" };
-    const wanted = ${JSON.stringify(value)};
-    const options = __belljarP.selectOptions ? __belljarP.selectOptions.call(el) : el.options;
-    let matched = null;
-    for (let i = 0; i < options.length; i++) {
-      const opt = options[i];
-      if (opt.value === wanted || (__pText(opt) || "").trim() === wanted) {
-        matched = opt;
-        break;
-      }
-    }
-    if (!matched) return { ok: false, error: "option not found: " + wanted };
-    el.value = matched.value;
-    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-    return { ok: true, selected: matched.value };
-  })()`);
+  const res = await callAction<{ ok: boolean; selected?: string; error?: string }>(control, "select", {
+    target,
+    snapshotId: expectedSnapshotId,
+    value,
+  });
 
   if (!res.ok) throw new Error(res.error ?? `select failed for ${target}`);
   return {
@@ -64,7 +48,7 @@ interface ScrollPosition {
 
 // Read and write through the same pinned element. The wheel path samples without mutating.
 function scrollProbe(input: InputContext, step: ScrollStep, mode: "locate" | "read" | "apply") {
-  return input.control.evaluateIsolated<
+  return callAction<
     | { ok: false; reason?: ActionRefusalReason; detail?: string }
     | (ScrollPosition & {
         ok: true;
@@ -72,37 +56,13 @@ function scrollProbe(input: InputContext, step: ScrollStep, mode: "locate" | "re
         scrollChanged: boolean;
         rect?: { cx: number; cy: number; width: number; height: number };
       })
-  >(`(() => {
-    ${ISOLATED_PRISTINE_DOM_HELPERS}
-    const target = ${JSON.stringify(normalizeTarget(step.target) ?? null)};
-    const expectedSnapshotId = ${JSON.stringify(input.expectedSnapshotId ?? null)};
-    const y = ${JSON.stringify(step.y ?? null)};
-    const deltaY = ${JSON.stringify(step.deltaY ?? null)};
-    const resolved = target ? __belljarResolvePinned(target, expectedSnapshotId) : null;
-    if (resolved && !resolved.ok) return {ok:false, reason:resolved.reason, detail:resolved.detail};
-    const el = resolved ? resolved.entry.el : document.scrollingElement || document.documentElement;
-    const before = Math.round(el.scrollTop);
-    if (${mode === "apply"}) {
-      if (target) {
-        if (y !== null || deltaY !== null) {
-          if (y !== null) el.scrollTop = y;
-          else el.scrollTop += deltaY;
-          el.dispatchEvent(new Event("scroll", { bubbles: false }));
-        } else el.scrollIntoView({ behavior: "instant", block: "center" });
-      } else if (y !== null) window.scrollTo(0, y);
-      else if (deltaY !== null) window.scrollBy(0, deltaY);
-    }
-    const after = Math.round(el.scrollTop);
-    return {
-      ok: true,
-      scrollTop: after,
-      scrollHeight: Math.round(el.scrollHeight),
-      clientHeight: Math.round(el.clientHeight),
-      rerenderSurvived: Boolean(resolved?.rerenderSurvived),
-      scrollChanged: after !== before || Boolean(target && y === 0),
-      ...(${mode === "locate"} && resolved ? {rect: __belljarViewportRect(resolved.entry)} : {}),
-    };
-  })()`);
+  >(input.control, "scroll", {
+    target: normalizeTarget(step.target) ?? null,
+    snapshotId: input.expectedSnapshotId,
+    y: step.y ?? null,
+    deltaY: step.deltaY ?? null,
+    mode,
+  });
 }
 
 export async function executeScroll(input: InputContext, step: ScrollStep) {
@@ -333,22 +293,12 @@ export async function executeUpload(
   // File inputs are routinely hidden behind a styled label, so only resolution and type are checked.
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const check = await control.evaluateIsolated<{
+    const check = await callAction<{
       ok: boolean;
       reason?: ActionRefusalReason;
       detail?: string;
       retry?: boolean;
-    }>(`(() => {
-      ${ISOLATED_PRISTINE_DOM_HELPERS}
-      const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
-      if (!res.ok) return { ok: false, reason: res.reason, detail: res.detail, retry: res.reason === "target_not_found" };
-      const el = res.entry.el;
-      if (__pTag(el) !== "INPUT" || (__pAttr(el, "type") || "").toLowerCase() !== "file") {
-        return { ok: false, reason: "target_not_found", detail: "upload target is not an <input type=file>: " + ${JSON.stringify(target)} };
-      }
-      if (__pDisabled(el)) return { ok: false, reason: "target_disabled", detail: "upload target is disabled", retry: true };
-      return { ok: true };
-    })()`);
+    }>(control, "uploadCheck", { target, snapshotId: expectedSnapshotId });
     if (check.ok) break;
     if (!check.retry || Date.now() > deadline) {
       throw new ActionRefusalError(

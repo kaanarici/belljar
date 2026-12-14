@@ -443,20 +443,20 @@ export class ControlState {
 
   evalInternalReadOnly<T = unknown>(expression: string): Promise<T> {
     this.ensureOpen();
-    return this.evalInMainFrame<T>(expression);
+    return this.inMainFrame((sid, frameId) => this.cdp.evaluateIsolated<T>(sid, expression, frameId));
   }
 
-  /** Isolated eval in the active tab's main frame, reusing the tracked frame id instead of a `Page.getFrameTree` per call. */
-  async evalInMainFrame<T>(expression: string): Promise<T> {
+  /** Runs `fn` in the active tab's main frame, reusing the tracked frame id instead of a `Page.getFrameTree` per call. */
+  async inMainFrame<T>(fn: (sessionId: string, frameId?: string) => Promise<T>): Promise<T> {
     const at = this.ticket();
     const frameId = await this.mainFrame();
     try {
-      return await this.cdp.evaluateIsolated<T>(at.sessionId, expression, frameId);
+      return await fn(at.sessionId, frameId);
     } catch (error) {
       // A stale frame id fails at world creation, before the expression runs, so re-resolving is safe.
       if (!(error instanceof CdpProtocolError && error.method === "Page.createIsolatedWorld")) throw error;
       if (this.isCurrent(at) && this.#mainFrameId === frameId) this.#mainFrameId = undefined;
-      return this.cdp.evaluateIsolated<T>(at.sessionId, expression);
+      return fn(at.sessionId);
     }
   }
 

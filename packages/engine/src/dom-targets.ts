@@ -37,6 +37,27 @@ const __belljarCollectInteractiveByBaseSig = (targetBaseSig) => {
   return matches;
 };
 
+const __belljarViewportRect = (entry) => {
+  const r = __pRect(entry.el);
+  let ox = 0;
+  let oy = 0;
+  for (let i = 0; i < entry.frameChain.length; i++) {
+    const fr = __pRect(entry.frameChain[i]);
+    ox += fr.left;
+    oy += fr.top;
+  }
+  return {
+    x: Math.round(r.left + ox),
+    y: Math.round(r.top + oy),
+    width: Math.round(r.width),
+    height: Math.round(r.height),
+    cx: r.left + ox + r.width / 2,
+    cy: r.top + oy + r.height / 2,
+    localCx: r.left + r.width / 2,
+    localCy: r.top + r.height / 2,
+  };
+};
+
 const __BELLJAR_COMPATIBLE_INPUT_ROLES = new Set(["searchbox", "textbox", "combobox"]);
 
 const __pSameFrameChain = (a, b) => {
@@ -47,7 +68,32 @@ const __pSameFrameChain = (a, b) => {
   return true;
 };
 
-const __pFormScope = (el) => {
+const __pFormsIn = (root) => {
+  try {
+    if (root instanceof Document && __belljarP.docQuerySelectorAll) {
+      return Array.from(__belljarP.docQuerySelectorAll.call(root, "form"));
+    } else if (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot && __belljarP.shadowQuerySelectorAll) {
+      return Array.from(__belljarP.shadowQuerySelectorAll.call(root, "form"));
+    } else if (root && typeof root.querySelectorAll === "function") {
+      return Array.from(root.querySelectorAll("form"));
+    }
+  } catch {}
+  return [];
+};
+/** Index of formEl among its root's forms; formIndexCache (WeakMap root -> Map form -> index) scans a root once. */
+const __pFormIndex = (root, formEl, formIndexCache) => {
+  if (!formIndexCache || !root || typeof root !== "object") return __pFormsIn(root).indexOf(formEl);
+  let index = formIndexCache.get(root);
+  if (!index) {
+    index = new Map();
+    const forms = __pFormsIn(root);
+    for (let i = 0; i < forms.length; i++) if (!index.has(forms[i])) index.set(forms[i], i);
+    formIndexCache.set(root, index);
+  }
+  return index.has(formEl) ? index.get(formEl) : -1;
+};
+
+const __pFormScope = (el, formIndexCache) => {
   let formEl = null;
   try {
     if (el && el.form && __pTag(el.form) === "FORM") {
@@ -77,18 +123,7 @@ const __pFormScope = (el) => {
       formAction: "",
     };
   }
-  const root = __pRootNode(formEl);
-  let forms = [];
-  try {
-    if (root instanceof Document && __belljarP.docQuerySelectorAll) {
-      forms = Array.from(__belljarP.docQuerySelectorAll.call(root, "form"));
-    } else if (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot && __belljarP.shadowQuerySelectorAll) {
-      forms = Array.from(__belljarP.shadowQuerySelectorAll.call(root, "form"));
-    } else if (root && typeof root.querySelectorAll === "function") {
-      forms = Array.from(root.querySelectorAll("form"));
-    }
-  } catch {}
-  const formIndex = forms.indexOf(formEl);
+  const formIndex = __pFormIndex(__pRootNode(formEl), formEl, formIndexCache);
   const parentEl = __belljarP.parentNode ? __belljarP.parentNode.call(formEl) : formEl.parentNode;
   return {
     hasForm: true,

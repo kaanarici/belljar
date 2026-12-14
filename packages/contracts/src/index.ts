@@ -87,6 +87,8 @@ export {
   type ControlEndpoint,
   type ControlIssueReply,
   type ControlRequest,
+  type ControlStateCursor,
+  type ControlStateDelta,
   type ControlStateView,
   type CreateLease,
   type CreateLeaseEgress,

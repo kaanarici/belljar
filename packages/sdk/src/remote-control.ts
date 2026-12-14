@@ -53,6 +53,7 @@ export interface DispatchCall<K extends Contracts.OpName> extends RemoteCall {
   op: K;
   args: Contracts.OpMap[K]["args"];
   idempotencyKey?: string;
+  stateCursor?: Contracts.ControlStateCursor;
 }
 export interface IssueCall extends RemoteCall {
   request: Extract<Contracts.ControlRequest, { op: "issue" }>;
@@ -61,6 +62,55 @@ export interface IssueCall extends RemoteCall {
 export interface RevokeCall extends RemoteCall {
   grantId: string;
 }
+const STATE_VIEW_OPS = new Set<Contracts.OpName>(["goto", "act", "run", "tabOpen", "tabSwitch", "tabClose"]);
+
+function cursorOf(view: Contracts.ControlStateView): Contracts.ControlStateCursor {
+  return {
+    actions: view.flightTrace.actions.length,
+    networkReceipts: view.networkReceipts.length,
+    flightNetwork: view.flightTrace.network.length,
+    apiExchanges: view.apiExchanges?.length ?? 0,
+  };
+}
+
+function cursorsEqual(a: Contracts.ControlStateCursor, b: Contracts.ControlStateCursor): boolean {
+  return (
+    a.actions === b.actions &&
+    a.networkReceipts === b.networkReceipts &&
+    a.flightNetwork === b.flightNetwork &&
+    a.apiExchanges === b.apiExchanges
+  );
+}
+
+/** Appends a daemon tail delta onto a view whose lengths equal `delta.base`. */
+function applyStateDelta(
+  view: Contracts.ControlStateView,
+  delta: Contracts.ControlStateDelta,
+): Contracts.ControlStateView {
+  const { lastMainDocumentStatus: _status, truncated: _truncated, ...rest } = view;
+  const exchanges =
+    view.apiExchanges || delta.apiExchanges
+      ? [...(view.apiExchanges ?? []), ...(delta.apiExchanges ?? [])]
+      : undefined;
+  return {
+    ...rest,
+    networkReceipts: [...view.networkReceipts, ...delta.networkReceipts],
+    bytesByResourceType: { ...delta.bytesByResourceType },
+    ...(delta.lastMainDocumentStatus !== undefined
+      ? { lastMainDocumentStatus: delta.lastMainDocumentStatus }
+      : {}),
+    flightTrace: {
+      ...view.flightTrace,
+      actions: [...view.flightTrace.actions, ...delta.actions],
+      network: [...view.flightTrace.network, ...delta.flightNetwork],
+      bytesByResourceType: { ...delta.bytesByResourceType },
+      terminalOutcome: delta.terminalOutcome,
+    },
+    ...(exchanges ? { apiExchanges: exchanges } : {}),
+    ...(delta.truncated ? { truncated: true } : {}),
+  };
+}
+
 interface RemoteTransport {
   dispatchRemoteOp<K extends Contracts.OpName>(params: DispatchCall<K>): Promise<Contracts.OpReply<K>>;
   issueControlGrant(params: IssueCall): Promise<Contracts.ControlIssueReply>;
@@ -77,6 +127,10 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
   private latestMeta: Contracts.SessionMetaDelta;
   private cachedStateView: Contracts.ControlStateView | null = null;
   private cachedStateViewSeq = -1;
+  /** False after a delta could not be applied: the next state op omits its cursor and resyncs a full view. */
+  private cursorTrusted = true;
+  /** False once the daemon rejected `stateCursor` (pre-delta daemons decode op bodies strictly). */
+  private cursorSupported = true;
   private lastActionReceipt: Contracts.ActionReceipt | null = null;
   private lastNavigateStatus: number | undefined;
   private closed = false;
@@ -123,20 +177,58 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
     idempotencyKey?: string,
   ): Promise<Contracts.OpReply<K>> {
     if (this.closed) throw new Error(`RemoteBrowserControl for lease ${this.leaseId} is closed`);
-    const reply = await this.provider.dispatchRemoteOp({
-      ...this.remoteCall(),
-      op,
-      args,
-      ...(idempotencyKey ? { idempotencyKey } : {}),
-    });
+    const cached = this.cachedStateView;
+    const stateCursor =
+      STATE_VIEW_OPS.has(op) && cached && !cached.truncated && this.cursorTrusted && this.cursorSupported
+        ? cursorOf(cached)
+        : undefined;
+    const send = (cursor?: Contracts.ControlStateCursor) =>
+      this.provider.dispatchRemoteOp({
+        ...this.remoteCall(),
+        op,
+        args,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        ...(cursor ? { stateCursor: cursor } : {}),
+      });
+    let reply: Contracts.OpReply<K>;
+    try {
+      reply = await send(stateCursor);
+    } catch (error) {
+      // The daemon refused the body at decode time, before running the op, so resending without it is safe.
+      if (
+        !stateCursor ||
+        !(error instanceof RemoteHttpError) ||
+        error.reason !== "unknown_field:stateCursor"
+      ) {
+        throw error;
+      }
+      this.cursorSupported = false;
+      reply = await send();
+    }
     if (reply.meta.seq >= this.latestMeta.seq) this.latestMeta = reply.meta;
+    this.absorbState(reply, op);
+    return reply;
+  }
+
+  private absorbState<K extends Contracts.OpName>(reply: Contracts.OpReply<K>, op: K): void {
+    if (reply.meta.seq < this.cachedStateViewSeq) return;
     const view =
       reply.stateView ?? (op === "controlTrace" ? (reply.value as Contracts.ControlStateView) : undefined);
-    if (view && reply.meta.seq >= this.cachedStateViewSeq) {
+    if (view) {
       this.cachedStateView = view;
       this.cachedStateViewSeq = reply.meta.seq;
+      this.cursorTrusted = true;
+      return;
     }
-    return reply;
+    const delta = reply.stateDelta;
+    if (!delta) return;
+    const cached = this.cachedStateView;
+    if (cached && !cached.truncated && cursorsEqual(cursorOf(cached), delta.base)) {
+      this.cachedStateView = applyStateDelta(cached, delta);
+      this.cachedStateViewSeq = reply.meta.seq;
+    } else {
+      this.cursorTrusted = false;
+    }
   }
 
   async issueControlGrant(
@@ -162,7 +254,7 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
     this.lastActionReceipt = reply.value.receipt;
     this.lastNavigateStatus = reply.value.status;
     // Legacy daemons omit stateView: drop older evidence so a blocked nav never shows a prior "ok" trace.
-    if (!reply.stateView && reply.meta.seq > this.cachedStateViewSeq) {
+    if (!reply.stateView && !reply.stateDelta && reply.meta.seq > this.cachedStateViewSeq) {
       this.cachedStateView = null;
       this.cachedStateViewSeq = reply.meta.seq;
     }

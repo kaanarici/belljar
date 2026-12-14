@@ -13,6 +13,9 @@ import {
 } from "@belljar/contracts";
 import { CdpConnectionClosedError } from "@belljar/engine";
 import { ActionRefusalError, type RuntimeSession } from "@belljar/runtime";
+import { jsonBytes, StateViewMemo, sameCursor } from "./state-view.ts";
+
+export { buildBoundedStateView } from "./state-view.ts";
 
 export class DaemonHttpError extends Error {
   readonly status: number;
@@ -64,55 +67,6 @@ const STATE_VIEW_OPS = new Set<Contracts.OpName>(["goto", "act", "run", "tabOpen
 const INLINE_STATE_VIEW_BYTES = 2 * 1024 * 1024;
 const TRACE_STATE_VIEW_BYTES = 6 * 1024 * 1024;
 
-const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
-
-/** Builds the control state view, keeping the newest evidence that fits in maxBytes (truncated: true if trimmed). */
-export function buildBoundedStateView(runtime: RuntimeSession, maxBytes: number): Contracts.ControlStateView {
-  const lastMainDocumentStatus = runtime.control.getLastMainDocumentStatus?.();
-  const view: Contracts.ControlStateView = {
-    networkReceipts: runtime.control.networkReceipts(),
-    bytesByResourceType: runtime.control.bytesByResourceType(),
-    ...(lastMainDocumentStatus !== undefined ? { lastMainDocumentStatus } : {}),
-    flightTrace: runtime.control.flightTrace(),
-    apiExchanges: runtime.apiExchanges(),
-  };
-  if (jsonBytes(view) <= maxBytes) return view;
-
-  const { actions, network } = view.flightTrace;
-  const lists: ReadonlyArray<ReadonlyArray<{ startedAtMs?: number; capturedAtMs?: number }>> = [
-    actions,
-    view.networkReceipts,
-    network,
-    view.apiExchanges ?? [],
-  ];
-  const keep = lists.map(() => new Set<number>());
-  const trim = <T>(list: readonly T[], li: number): T[] => list.filter((_, i) => keep[li]?.has(i));
-  const build = (): Contracts.ControlStateView => ({
-    ...view,
-    networkReceipts: trim(view.networkReceipts, 1),
-    flightTrace: { ...view.flightTrace, actions: trim(actions, 0), network: trim(network, 2) },
-    ...(view.apiExchanges ? { apiExchanges: trim(view.apiExchanges, 3) } : {}),
-    truncated: true,
-  });
-  const newestFirst = lists
-    .flatMap((list, li) =>
-      list.map((item, i) => ({
-        li,
-        i,
-        at: item.startedAtMs ?? item.capturedAtMs ?? 0,
-        bytes: jsonBytes(item) + 1,
-      })),
-    )
-    .sort((a, b) => b.at - a.at || b.i - a.i);
-  let budget = maxBytes - jsonBytes(build());
-  for (const item of newestFirst) {
-    if (item.bytes > budget) continue;
-    budget -= item.bytes;
-    keep[item.li]?.add(item.i);
-  }
-  return build();
-}
-
 interface CachedOpEntry {
   argsHash: string;
   byteSize: number;
@@ -134,6 +88,7 @@ export class LeaseOpLane {
   private cacheBytes = 0;
   private metaSeq = 0;
   private closed = false;
+  private readonly stateMemo = new StateViewMemo();
   private readonly maxQueued: number;
   private readonly maxCacheBytes: number;
   private readonly maxOutputBytes: number;
@@ -161,6 +116,7 @@ export class LeaseOpLane {
   close(): void {
     this.closed = true;
     this.cache.clear();
+    this.stateMemo.clear();
     this.cacheBytes = 0;
     const waiters = this.queue.splice(0, this.queue.length);
     for (const wake of waiters) {
@@ -307,7 +263,7 @@ export class LeaseOpLane {
       }
       case "controlTrace": {
         const budget = Math.min(TRACE_STATE_VIEW_BYTES, this.maxOutputBytes - 64 * 1024);
-        return buildBoundedStateView(runtime, budget);
+        return this.stateMemo.view(runtime, budget);
       }
       case "tabList": {
         return await runtime.tabs();
@@ -328,6 +284,44 @@ export class LeaseOpLane {
         await runtime.setDialogPolicy(request.args.policy);
         return null;
     }
+  }
+
+  /** Inlines post-op evidence so goto/act/run/tab ops stay one round trip: a tail delta when the caller sent a cursor. */
+  private attachState(
+    reply: Contracts.OpReply,
+    runtime: RuntimeSession,
+    request: Contracts.OpRequest,
+    encodedBytes = jsonBytes(reply),
+  ): Contracts.OpReply {
+    // `,"stateDelta":` is 14 bytes.
+    const budget = Math.min(INLINE_STATE_VIEW_BYTES, this.maxOutputBytes - encodedBytes - 14);
+    if (
+      !STATE_VIEW_OPS.has(request.op) ||
+      budget <= 0 ||
+      typeof runtime.control.flightTrace !== "function" ||
+      typeof runtime.control.networkReceipts !== "function"
+    ) {
+      return reply;
+    }
+    const state = request.stateCursor
+      ? this.stateMemo.delta(runtime, request.stateCursor, budget)
+      : { kind: "full" as const, stateView: this.stateMemo.view(runtime, budget) };
+    if (state.kind === "delta") {
+      if (jsonBytes(state.stateDelta) <= budget) reply.stateDelta = state.stateDelta;
+    } else if (jsonBytes(state.stateView) <= budget) {
+      reply.stateView = state.stateView;
+    }
+    return reply;
+  }
+
+  /** A cached delta is only valid for the cursor it was built against; other replays get fresh state. */
+  private forReplay(
+    reply: Contracts.OpReply,
+    runtime: RuntimeSession,
+    request: Contracts.OpRequest,
+  ): Contracts.OpReply {
+    if (!reply.stateDelta || sameCursor(reply.stateDelta.base, request.stateCursor)) return reply;
+    return this.attachState({ value: reply.value, meta: reply.meta }, runtime, request);
   }
 
   async dispatch(params: {
@@ -371,12 +365,12 @@ export class LeaseOpLane {
         }
         if (existing.completed) {
           assertAuthorized();
-          return existing.completed;
+          return this.forReplay(existing.completed, runtime, request);
         }
         if (existing.promise) {
           const result = await existing.promise;
           assertAuthorized();
-          return result;
+          return this.forReplay(result, runtime, request);
         }
       }
     }
@@ -404,19 +398,7 @@ export class LeaseOpLane {
       if (encodedBytes > this.maxOutputBytes) {
         throw new DaemonHttpError(413, "payload_too_large", "operation_result_exceeds_limit");
       }
-      // Inline the post-op evidence so goto/act/run/tab ops stay one round trip; `,"stateView":` is 13 bytes.
-      const viewBudget = Math.min(INLINE_STATE_VIEW_BYTES, this.maxOutputBytes - encodedBytes - 13);
-      if (
-        STATE_VIEW_OPS.has(request.op) &&
-        viewBudget > 0 &&
-        typeof runtime.control.flightTrace === "function" &&
-        typeof runtime.control.networkReceipts === "function"
-      ) {
-        const stateView = buildBoundedStateView(runtime, viewBudget);
-        if (jsonBytes(stateView) <= viewBudget) reply.stateView = stateView;
-      }
-
-      return reply;
+      return this.attachState(reply, runtime, request, encodedBytes);
     };
 
     const runOp = (): Promise<Contracts.OpReply> =>

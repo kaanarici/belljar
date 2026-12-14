@@ -8,6 +8,7 @@ import type {
 } from "@belljar/contracts";
 import { DOM_PRIMITIVES } from "./dom-primitives.ts";
 import { DOM_TARGETS } from "./dom-targets.ts";
+import * as SnapshotTraversal from "./snapshot-traversal.ts";
 
 /**
  * Which `@eN` ref table a snapshot writes and a resolver reads. Owner, observer and handoff share
@@ -57,22 +58,20 @@ export interface CrossOriginFramePlaceholder {
   framePath: string[];
 }
 
-import * as SnapshotTraversal from "./snapshot-traversal.ts";
-export function buildSnapshotExpression(options: SnapshotOptions, scope: RefScope): string {
-  const maxNodes = options.maxNodes ?? 500;
-  const maxTextLength = options.maxTextLength ?? 120;
-  const includeText = options.includeText ?? !options.interactive;
+/**
+ * In-page `__belljarSnapshot({ options, scope })` over the pristine helpers. One walk computes each element's
+ * style once, carries strict-hidden state down instead of re-walking ancestors, and memoizes row-card shapes and
+ * form indices per walk.
+ */
+export const SNAPSHOT_SOURCE = `const __belljarSnapshot = ({ options, scope }) => {
+  const opts = options || {};
+  const SLOT = __belljarSnapshotSlot(scope.refs);
   // Read-only snapshots number themselves in-page; owner snapshots carry the session tracker's id.
-  const snapshotIdExpr =
-    scope.refs === "owner" ? String(scope.snapshotId ?? 1) : "(globalThis[SLOT.key]?.snapshotId ?? 0) + 1";
-
-  return `(() => {
-  ${ISOLATED_PRISTINE_DOM_HELPERS}
-  const SLOT = __belljarSnapshotSlot(${JSON.stringify(scope.refs)});
-  const SNAPSHOT_ID = ${snapshotIdExpr};
-  const MAX_NODES = ${JSON.stringify(maxNodes)};
-  const MAX_TEXT = ${JSON.stringify(maxTextLength)};
-  const INCLUDE_TEXT = ${JSON.stringify(includeText)};
+  const SNAPSHOT_ID = scope.refs === "owner" ? (scope.snapshotId ?? 1) : (globalThis[SLOT.key]?.snapshotId ?? 0) + 1;
+  const MAX_NODES = opts.maxNodes ?? 500;
+  const MAX_TEXT = opts.maxTextLength ?? 120;
+  const INCLUDE_TEXT = opts.includeText ?? !opts.interactive;
+  const SHOW_HEADINGS = !opts.interactive;
   const LANDMARK_TAGS = new Set(["MAIN", "NAV", "FORM", "HEADER", "FOOTER", "SECTION", "ARTICLE", "ASIDE", "DIALOG", "TABLE", "UL", "OL"]);
 
   const refs = new Map();
@@ -80,6 +79,8 @@ export function buildSnapshotExpression(options: SnapshotOptions, scope: RefScop
   const compatScopeCounts = new Map();
   const rowSigCounts = new Map();
   const rowContexts = new Map();
+  const shapeCache = new WeakMap();
+  const formIndexCache = new WeakMap();
   const usedRefs = new Set();
   const nodes = {};
   const lines = [];
@@ -99,7 +100,8 @@ ${SnapshotTraversal.FORM_TOOL_DISCOVERY}
   const title = __pClean(rawTitle, MAX_TEXT);
   lines.push('page "' + title + '" (' + location.href + ")");
 
-  const walk = (root, depth, shadowDepth, framePath, frameChain, offsetX, offsetY) => {
+  // hiddenAbove: an ancestor in this document (through shadow hosts) is hidden, aria-hidden or transparent.
+  const walk = (root, depth, shadowDepth, framePath, frameChain, offsetX, offsetY, hiddenAbove) => {
     if (!root || visited >= MAX_NODES) return;
     const children = __pChildren(root);
     for (let i = 0; i < children.length && visited < MAX_NODES; i++) {
@@ -107,7 +109,9 @@ ${SnapshotTraversal.FORM_TOOL_DISCOVERY}
       if (!el) continue;
       const tagUpper = String(__pTag(el) || "").toUpperCase();
       if (__BELLJAR_SKIP_TAGS.has(tagUpper)) continue;
-      if (!__pVisible(el)) continue;
+      const style = __pStyle(el);
+      if (!__pShown(style)) continue;
+      const hidden = hiddenAbove || __pSelfHidden(el, style);
 
       if (tagUpper === "FORM" && __pHasAttr(el, "toolname")) {
         extractFormWebMcpTool(el);
@@ -123,7 +127,7 @@ ${SnapshotTraversal.INTERACTIVE_REF}
 
       let childDepth = depth;
       const sr = __pShadow(el);
-      if (${!options.interactive} && __BELLJAR_HEADING_TAGS.has(tagUpper)) {
+      if (SHOW_HEADINGS && __BELLJAR_HEADING_TAGS.has(tagUpper)) {
         const text = __pClean(__pText(el), MAX_TEXT);
         if (text) {
           visited++;
@@ -132,7 +136,7 @@ ${SnapshotTraversal.INTERACTIVE_REF}
       } else if (sr) {
         visited++;
         lines.push(indent + "shadow[" + tagUpper.toLowerCase() + "]");
-        walk(sr, depth + 1, shadowDepth + 1, framePath, frameChain, offsetX, offsetY);
+        walk(sr, depth + 1, shadowDepth + 1, framePath, frameChain, offsetX, offsetY, hidden);
         childDepth = depth + 1;
       } else if (LANDMARK_TAGS.has(tagUpper)) {
         const label = __pClean(__pAttr(el, "aria-label") || __pId(el) || "", MAX_TEXT);
@@ -151,14 +155,15 @@ ${SnapshotTraversal.INTERACTIVE_REF}
       }
 
       if (__pChildren(el).length > 0) {
-        walk(el, childDepth, shadowDepth, framePath, frameChain, offsetX, offsetY);
+        walk(el, childDepth, shadowDepth, framePath, frameChain, offsetX, offsetY, hidden);
       }
     }
   };
 
   const body = __belljarP.docBody ? __belljarP.docBody.call(document) : document.body;
   const docEl = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
-  walk(body || docEl, 1, 0, [], [], 0, 0);
+  const start = body || docEl;
+  walk(start, 1, 0, [], [], 0, 0, Boolean(start) && __pHiddenFrom(start));
 
   for (const rec of refs.values()) {
     rec.expectedCount = sigCounts.get(rec.baseSig) || 1;
@@ -188,5 +193,13 @@ ${SnapshotTraversal.MODEL_CONTEXT_TOOLS}
     webMcpTools,
     ...(crossOriginFrames.length > 0 ? { crossOriginFrames } : {}),
   };
+};
+`;
+
+export function buildSnapshotExpression(options: SnapshotOptions, scope: RefScope): string {
+  return `(() => {
+  ${ISOLATED_PRISTINE_DOM_HELPERS}
+  ${SNAPSHOT_SOURCE}
+  return __belljarSnapshot(${JSON.stringify({ options, scope })});
 })()`;
 }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type ActionStep, type BrowserControl, SecretVaultError } from "@belljar/contracts";
-import { ISOLATED_PRISTINE_DOM_HELPERS } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import { parseFrameRef } from "../snapshot.ts";
+import { callAction } from "./action-lib.ts";
 import * as Ops from "./ops.ts";
 import * as PageOps from "./page-ops.ts";
 import * as Target from "./target.ts";
@@ -81,25 +81,13 @@ function secretInputBridge(
   target: string,
   snapshotId: number | undefined,
 ): CdpSessionBridge {
-  const focused = `(() => {
-    ${ISOLATED_PRISTINE_DOM_HELPERS}
-    const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(snapshotId ?? null)});
-    if (!res.ok) return false;
-    let active = document.activeElement;
-    for (;;) {
-      const inner = active?.shadowRoot?.activeElement ?? (active?.contentDocument?.activeElement || null);
-      if (!inner || inner === active) break;
-      active = inner;
-    }
-    return active === res.entry.el;
-  })()`;
   const guarded: CdpSessionBridge = Object.create(bridge);
   guarded.send = async (method, params) => {
     const isKeyboardSend =
       (method === "Input.dispatchKeyEvent" && params?.type !== "keyUp") || method === "Input.insertText";
     if (isKeyboardSend) {
       await resolveSecretText(control, bridge, ctx, secret);
-      if ((await control.evaluateIsolated<boolean>(focused)) !== true) {
+      if ((await callAction<boolean>(control, "isFocused", { target, snapshotId })) !== true) {
         throw new Target.ActionRefusalError(
           "secret_origin_refused",
           `focus left the target while typing ${secret}`,

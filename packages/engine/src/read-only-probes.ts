@@ -104,10 +104,8 @@ const CHALLENGE_SCRIPTS = `  const explicitChallengeEl = document.querySelector(
     (/\\b(?:bm_sc|bm_so|_abck|ak_bmsc)=/i.test(document.cookie || "") ||
       scriptMatches(/(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr)/i, /(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr|\\bbmak\\.)/i) ||
       htmlMatches(/(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr|\\bbmak\\.)/i, 12000));`;
-export function buildDetectHandoffExpression(httpStatus?: number): string {
-  const statusLiteral = typeof httpStatus === "number" ? JSON.stringify(httpStatus) : "null";
-  return `(() => {
-  const httpStatus = ${statusLiteral};
+/** In-page `(httpStatus) => PageHandoffSignals`; `httpStatus` is a finite number or null. */
+const DETECT_HANDOFF_FN = `(httpStatus) => {
   const title = (document.title || "").trim();
   const bodyText = ((document.body && document.body.innerText) || "").slice(0, 4000).toLowerCase();
   const trimmedBodyText = bodyText.trim();
@@ -202,7 +200,11 @@ ${CHALLENGE_SCRIPTS}
     blockSignal,
     authSignal,
   };
-})()`;
+}`;
+
+export function buildDetectHandoffExpression(httpStatus?: number): string {
+  const statusLiteral = typeof httpStatus === "number" ? JSON.stringify(httpStatus) : "null";
+  return `(${DETECT_HANDOFF_FN})(${statusLiteral})`;
 }
 
 export const READ_PORTABLE_STORAGE_EXPR = `(() => {
@@ -343,40 +345,74 @@ export const READ_PORTABLE_INDEXEDDB_EXPR = `(async () => {
   return out;
 })()`;
 
-const extractValueJs = (probe: Extract<ReadOnlyDomProbe, { kind: "extract" }>): string => {
+/**
+ * In-page ref-probe helpers: `__belljarRefProbe(scope, compute)` resolves every selector through the pinned
+ * resolver of `scope` and fails closed on the first stale or ambiguous ref; `__belljarExtract` reads an
+ * `extract` probe (schema, selector, or the whole body text).
+ */
+const REF_PROBE_SOURCE = `const __belljarRefProbe = (scope, compute) => {
+  const pin = scope.refs === "owner" ? (scope.snapshotId ?? null) : null;
+  let refusal = null;
+  const pick = (selector) => {
+    const hit = __belljarProbeTarget(selector, scope.refs, pin);
+    if (hit.ok) return hit.el;
+    refusal = refusal || hit;
+    return null;
+  };
+  const pickAll = (selector) =>
+    selector.startsWith("@e") ? [pick(selector)].filter(Boolean) : __belljarResolveAll(selector);
+  const read = (el, attr) => (!el ? null : attr ? __pAttr(el, attr) : __pText(el).trim());
+  const value = compute(pick, pickAll, read);
+  return refusal || { ok: true, value };
+};
+const __belljarExtract = (probe, pick, pickAll, read) => {
   if (probe.schema) {
-    return `Object.fromEntries(Object.entries(${JSON.stringify(probe.schema)}).map(([key, spec]) => [
+    return Object.fromEntries(Object.entries(probe.schema).map(([key, spec]) => [
       key,
       spec.all ? pickAll(spec.selector).map((el) => read(el, spec.attr)) : read(pick(spec.selector), spec.attr),
-    ]))`;
+    ]));
   }
-  if (probe.selector) {
-    const selector = JSON.stringify(probe.selector);
-    return probe.all ? `pickAll(${selector}).map((el) => read(el))` : `read(pick(${selector}))`;
-  }
-  return `(() => {
-    const body = __belljarP.docBody.call(document);
-    return body ? __belljarP.innerText.call(body) || "" : "";
-  })()`;
+  if (probe.selector) return probe.all ? pickAll(probe.selector).map((el) => read(el)) : read(pick(probe.selector));
+  const body = __belljarP.docBody.call(document);
+  return body ? __belljarP.innerText.call(body) || "" : "";
 };
+`;
+
+/**
+ * In-page `__belljarReadOnlyProbe(probe)`: every `ReadOnlyDomProbe` kind from one installed source.
+ * Needs the pristine helpers and `SNAPSHOT_SOURCE` (`__belljarSnapshot`) in the same scope.
+ */
+export const READ_ONLY_PROBE_SOURCE = `${REF_PROBE_SOURCE}
+const __belljarDetectHandoff = ${DETECT_HANDOFF_FN};
+const __belljarReadOnlyProbe = (probe) => {
+  switch (probe && probe.kind) {
+    case "page_location":
+      return { url: location.href, title: document.title || "" };
+    case "handoff_signals":
+      return __belljarDetectHandoff(Number.isFinite(probe.httpStatus) ? probe.httpStatus : null);
+    case "portable_storage":
+      return ${READ_PORTABLE_STORAGE_EXPR};
+    case "portable_indexeddb":
+      return ${READ_PORTABLE_INDEXEDDB_EXPR};
+    case "selector_exists":
+      return __belljarRefProbe(probe.scope, (pick) => Boolean(pick(probe.selector)));
+    case "text_includes":
+      return __belljarTextIncludes(probe.text);
+    case "extract":
+      return __belljarRefProbe(probe.scope, (pick, pickAll, read) => __belljarExtract(probe, pick, pickAll, read));
+    case "snapshot":
+      return __belljarSnapshot({ options: probe.options || {}, scope: { refs: "read_only" } });
+  }
+  throw new Error("Unknown read-only probe: " + (probe && probe.kind));
+};
+`;
 
 /** Wraps a value expression so every selector goes through the pinned resolver of `scope`. */
 function refProbeExpression(scope: RefScope, valueJs: string): string {
-  const pin = scope.refs === "owner" ? JSON.stringify(scope.snapshotId ?? null) : "null";
   return `(() => {
     ${ISOLATED_PRISTINE_DOM_HELPERS}
-    let refusal = null;
-    const pick = (selector) => {
-      const hit = __belljarProbeTarget(selector, ${JSON.stringify(scope.refs)}, ${pin});
-      if (hit.ok) return hit.el;
-      refusal = refusal || hit;
-      return null;
-    };
-    const pickAll = (selector) =>
-      selector.startsWith("@e") ? [pick(selector)].filter(Boolean) : __belljarResolveAll(selector);
-    const read = (el, attr) => (!el ? null : attr ? __pAttr(el, attr) : __pText(el).trim());
-    const value = ${valueJs};
-    return refusal || { ok: true, value };
+    ${REF_PROBE_SOURCE}
+    return __belljarRefProbe(${JSON.stringify(scope)}, (pick, pickAll, read) => ${valueJs});
   })()`;
 }
 
@@ -398,7 +434,10 @@ export function buildReadOnlyProbeExpression(probe: ReadOnlyDomProbe): string {
         return __belljarTextIncludes(${JSON.stringify(probe.text)});
       })()`;
     case "extract":
-      return refProbeExpression(probe.scope, extractValueJs(probe));
+      return refProbeExpression(
+        probe.scope,
+        `__belljarExtract(${JSON.stringify(probe)}, pick, pickAll, read)`,
+      );
     case "snapshot":
       return buildSnapshotExpression(probe.options ?? {}, { refs: "read_only" });
   }

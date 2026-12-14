@@ -1,5 +1,6 @@
 import type { Readable, Writable } from "node:stream";
 import { BelljarError } from "@belljar/contracts";
+import * as IsolatedLib from "./isolated-lib.ts";
 
 export class QuietCdpViolationError extends BelljarError {
   readonly code = "QUIET_CDP_VIOLATION";
@@ -233,7 +234,7 @@ export class QuietCdpClient {
   private readonly eventWaiters = new Set<PendingEventWaiter>();
   private readonly listeners = new Map<string, Set<EventHandler>>();
   private readonly anyListeners = new Set<AnyEventHandler>();
-  private readonly isolatedWorlds = new Map<string, number>();
+  private readonly isolatedWorlds = new Map<string, Promise<number>>();
 
   constructor(private readonly transport: CdpTransport) {
     this.transport.onMessage((raw) => this.handleMessage(raw));
@@ -261,10 +262,9 @@ export class QuietCdpClient {
       return;
     }
     if (!msg.method) return;
-    // Drop cached isolated world when the main frame navigates.
     if (msg.method === "Page.frameNavigated" && msg.sessionId) {
       const frame = msg.params?.frame as { id?: string; parentId?: string } | undefined;
-      if (frame?.id && !frame.parentId) this.isolatedWorlds.delete(`${msg.sessionId}:${frame.id}`);
+      if (frame?.id && !frame.parentId) this.clearIsolatedWorlds(msg.sessionId, frame.id);
     }
     const params = msg.params ?? {};
     for (const handler of this.listeners.get(msg.method) ?? []) handler(params, msg.sessionId);
@@ -286,6 +286,7 @@ export class QuietCdpClient {
     this.listeners.clear();
     this.anyListeners.clear();
     this.isolatedWorlds.clear();
+    IsolatedLib.clearAllIsolatedModules(this);
   }
 
   send<T extends Record<string, unknown> = Record<string, unknown>>(
@@ -443,26 +444,31 @@ export class QuietCdpClient {
     const key = `${sessionId}:${resolvedFrameId}`;
     const cached = this.isolatedWorlds.get(key);
     if (cached !== undefined) return cached;
-    const created = await this.send<{ executionContextId: number }>(
+    // Concurrent first callers share one world; a failed creation is forgotten so the next call retries.
+    const created = this.send<{ executionContextId: number }>(
       "Page.createIsolatedWorld",
       { frameId: resolvedFrameId, worldName: "belljar_isolated", grantUniveralAccess: false },
       sessionId,
-    );
-    this.isolatedWorlds.set(key, created.executionContextId);
-    return created.executionContextId;
+    ).then((world) => world.executionContextId);
+    this.isolatedWorlds.set(key, created);
+    created.catch(() => this.isolatedWorlds.get(key) === created && this.isolatedWorlds.delete(key));
+    return created;
   }
 
-  clearIsolatedWorlds(sessionId: string): void {
+  /** Drops cached isolated worlds (and the modules installed in them) of one frame, or of the whole session. */
+  clearIsolatedWorlds(sessionId: string, frameId?: string): void {
+    const prefix = `${sessionId}:${frameId ?? ""}`;
     for (const key of this.isolatedWorlds.keys()) {
-      if (key.startsWith(`${sessionId}:`)) this.isolatedWorlds.delete(key);
+      if (frameId === undefined ? key.startsWith(prefix) : key === prefix) this.isolatedWorlds.delete(key);
     }
+    if (frameId === undefined) IsolatedLib.clearIsolatedModulesForSession(this, sessionId);
+    else IsolatedLib.clearIsolatedModulesForFrame(this, sessionId, frameId);
   }
 
   async evaluateIsolated<T = unknown>(sessionId: string, expression: string, frameId?: string): Promise<T> {
     const attempt = async (freshWorld: boolean): Promise<T> => {
       const resolvedFrameId = frameId ?? (await this.getMainFrameId(sessionId));
-      const key = `${sessionId}:${resolvedFrameId}`;
-      if (freshWorld) this.isolatedWorlds.delete(key);
+      if (freshWorld) this.clearIsolatedWorlds(sessionId, resolvedFrameId);
       const contextId = await this.getOrCreateIsolatedWorld(sessionId, resolvedFrameId);
       const response = await this.send<{
         result?: { value?: T; type?: string; description?: string };

@@ -248,6 +248,27 @@ export interface ControlStateView {
   truncated?: boolean;
 }
 
+/** Evidence list lengths a client already holds; lets the daemon reply with only the new tail. */
+export interface ControlStateCursor {
+  actions: number;
+  networkReceipts: number;
+  flightNetwork: number;
+  apiExchanges: number;
+}
+
+/** Evidence appended since `base`; clients splice it onto a view whose lengths equal `base`. */
+export interface ControlStateDelta {
+  base: ControlStateCursor;
+  actions: Types.ActionReceipt[];
+  networkReceipts: Types.NetworkReceipt[];
+  flightNetwork: Types.NetworkReceipt[];
+  apiExchanges?: SessionState.CapturedApiExchange[];
+  bytesByResourceType: Record<ResourceType, number>;
+  lastMainDocumentStatus?: number;
+  terminalOutcome: Types.TerminalOutcome;
+  truncated?: boolean;
+}
+
 export type Rpc<Args, Result> = { args: Args; result: Result };
 
 export interface OpMap {
@@ -285,13 +306,14 @@ export interface OpMap {
 export type OpName = keyof OpMap;
 
 export type OpRequest<K extends OpName = OpName> = {
-  [P in K]: { op: P; args: OpMap[P]["args"] };
+  [P in K]: { op: P; args: OpMap[P]["args"]; stateCursor?: ControlStateCursor };
 }[K];
 
 export interface OpReply<K extends OpName = OpName> {
   value: OpMap[K]["result"];
   meta: SessionMetaDelta;
   stateView?: ControlStateView;
+  stateDelta?: ControlStateDelta;
 }
 
 export type NodeLifecycleState = "healthy" | "not_ready" | "draining" | "shutting_down";

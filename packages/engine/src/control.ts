@@ -7,8 +7,9 @@ import { installNetworkListeners } from "./control-network.ts";
 import { ControlState, type QuietBrowserControlOptions } from "./control-state.ts";
 import { closeTab, listTabs, openTab, switchTab } from "./control-tabs.ts";
 import { dispatchGuardedCdp, type GuardedCdpSendOptions, subscribeGuardedEvents } from "./guarded-cdp.ts";
+import { callIsolatedModule } from "./isolated-lib.ts";
 import { navigate } from "./navigation.ts";
-import { buildReadOnlyProbeExpression, type ReadOnlyDomProbe } from "./read-only-probes.ts";
+import type { ReadOnlyDomProbe } from "./read-only-probes.ts";
 import { SharedScreencast } from "./screencast-hub.ts";
 import { BROWSER_WORKER_AUTO_ATTACH } from "./target-policy.ts";
 
@@ -42,6 +43,17 @@ export interface GuardedControlBridge {
     },
   ) => () => void;
   runReadOnlyProbe: <T = unknown>(probe: ReadOnlyDomProbe) => Promise<T>;
+  /**
+   * Calls `op(args)` on a module installed once per isolated world (`frameId` defaults to the main frame).
+   * Read-only controls may only run `"dom"` read-only probes and read-only-scope snapshots.
+   */
+  callIsolatedModule: <T = unknown>(
+    moduleKey: string,
+    moduleSource: string,
+    op: string,
+    args?: unknown,
+    frameId?: string,
+  ) => Promise<T>;
   getLastMainDocumentStatus: () => number | undefined;
   getLastMainDocumentHeaders: () => Record<string, string> | undefined;
   readonly screencast: SharedScreencast;
@@ -193,7 +205,18 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
 
   private runReadOnlyProbe<T = unknown>(probe: ReadOnlyDomProbe): Promise<T> {
     this.#state.ensureOpen();
-    return this.#state.evalInMainFrame<T>(buildReadOnlyProbeExpression(probe));
+    return this.callIsolatedModule<T>("dom", "", "readOnlyProbe", probe);
+  }
+
+  private callIsolatedModule<T>(key: string, source: string, op: string, args?: unknown, frameId?: string) {
+    const state = this.#state;
+    const scope = (args as { scope?: { refs?: unknown } } | undefined)?.scope;
+    const readOnly = op === "readOnlyProbe" || (op === "snapshot" && scope?.refs === "read_only");
+    if (key === "dom" && readOnly) this.assertControlActive();
+    else this.assertControlMutation("evaluateIsolated");
+    const call = (sid: string, fid?: string) =>
+      callIsolatedModule<T>(state.cdp, sid, key, source, op, args, fid);
+    return frameId === undefined ? state.inMainFrame(call) : call(state.sessionId, frameId);
   }
 
   private createGuardedBridge(): GuardedControlBridge {
@@ -227,6 +250,13 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
       ) => dispatchGuardedCdp<T>(state, method, params, options),
       subscribeGuardedEvents: (handler, options) => subscribeGuardedEvents(state, handler, options),
       runReadOnlyProbe: <T = unknown>(probe: ReadOnlyDomProbe) => this.runReadOnlyProbe<T>(probe),
+      callIsolatedModule: <T = unknown>(
+        moduleKey: string,
+        moduleSource: string,
+        op: string,
+        args?: unknown,
+        frameId?: string,
+      ) => this.callIsolatedModule<T>(moduleKey, moduleSource, op, args, frameId),
       getLastMainDocumentStatus: () => this.getLastMainDocumentStatus(),
       getLastMainDocumentHeaders: () => this.getLastMainDocumentHeaders(),
       get screencast(): SharedScreencast {
@@ -243,7 +273,8 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   async evaluateIsolated<T = unknown>(expression: string): Promise<T> {
     this.#state.ensureOpen();
     this.#state.assertMutationAllowed("evaluateIsolated");
-    return this.#state.evalInMainFrame<T>(expression);
+    const state = this.#state;
+    return state.inMainFrame((sid, frameId) => state.cdp.evaluateIsolated<T>(sid, expression, frameId));
   }
 
   async waitForSelector(selector: string, timeoutMs = 10_000): Promise<boolean> {

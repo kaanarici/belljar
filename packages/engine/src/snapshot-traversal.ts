@@ -153,6 +153,7 @@ export const FRAME_TRAVERSAL = `      if (tagUpper === "IFRAME") {
             frameChain.concat(el),
             offsetX + fr.left,
             offsetY + fr.top,
+            __pHiddenFrom(body),
           );
         } else {
           lines.push(indent + "  [cross-origin]");
@@ -177,7 +178,10 @@ export const FRAME_TRAVERSAL = `      if (tagUpper === "IFRAME") {
       }`;
 
 export const INTERACTIVE_REF = `      if (interactive) {
-        if (!__pStrictlyVisible(el)) continue;
+        // Same verdict as __pStrictlyVisible(el): ancestors and self came down the walk, only the box is left.
+        if (hidden) continue;
+        const box = __pRect(el);
+        if (!(box.width > 0 && box.height > 0)) continue;
         visited++;
         const prevMeta = el[SLOT.refSymbol];
         let ref = "";
@@ -203,10 +207,10 @@ export const INTERACTIVE_REF = `      if (interactive) {
         const nth = sigCounts.get(baseSig) || 0;
         sigCounts.set(baseSig, nth + 1);
         const signature = baseSig + "::" + nth;
-        const rowContext = __pRowContext(el, rowContexts);
+        const rowContext = __pRowContext(el, rowContexts, shapeCache);
         const rowSig = baseSig + "||" + rowContext;
         rowSigCounts.set(rowSig, (rowSigCounts.get(rowSig) || 0) + 1);
-        const formScope = __BELLJAR_COMPATIBLE_INPUT_ROLES.has(role) ? __pFormScope(el) : null;
+        const formScope = __BELLJAR_COMPATIBLE_INPUT_ROLES.has(role) ? __pFormScope(el, formIndexCache) : null;
         const compatScopeKey =
           formScope && name
             ? framePath.join("/") + "::" + (formScope.hasForm ? "f" + formScope.formIndex : "nof") + "::" + name
@@ -284,7 +288,7 @@ export const INTERACTIVE_REF = `      if (interactive) {
         const sr = __pShadow(el);
         if (sr) {
           lines.push(indent + "  shadow[" + tag + "]");
-          walk(sr, depth + 2, shadowDepth + 1, framePath, frameChain, offsetX, offsetY);
+          walk(sr, depth + 2, shadowDepth + 1, framePath, frameChain, offsetX, offsetY, hidden);
         }
         continue;
       }`;

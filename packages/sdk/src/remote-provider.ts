@@ -355,7 +355,11 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider {
           "if-match": formatGenerationEtag(params.generation),
           ...(params.idempotencyKey ? { "idempotency-key": params.idempotencyKey } : {}),
         },
-        body: { op: params.op, args: params.args },
+        body: {
+          op: params.op,
+          args: params.args,
+          ...(params.stateCursor ? { stateCursor: params.stateCursor } : {}),
+        },
       },
       { leaseId: params.leaseId, generation: params.generation },
     );

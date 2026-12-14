@@ -4,6 +4,7 @@ import {
   checkAllowedKeys,
   type DecodeResult,
   fail,
+  isIntIn,
   isNonEmptyStr,
   isNumIn,
   isPlainObject,
@@ -176,7 +177,13 @@ function checkActOrRunOptions(options: unknown): string | null {
   return null;
 }
 
-const OP_REQUEST_KEYS = new Set(["op", "args"]);
+const OP_REQUEST_KEYS = new Set(["op", "args", "stateCursor"]);
+const STATE_CURSOR_KEYS = ["actions", "networkReceipts", "flightNetwork", "apiExchanges"] as const;
+
+function isStateCursor(value: unknown): boolean {
+  if (!isPlainObject(value) || Object.keys(value).length !== STATE_CURSOR_KEYS.length) return false;
+  return STATE_CURSOR_KEYS.every((key) => isIntIn(value[key], 0, Number.MAX_SAFE_INTEGER));
+}
 const OP_ALLOWED_ARGS: Partial<Record<OpName, ReadonlySet<string>>> = {
   prepareReceipt: new Set(["includeRecording", "settleTimeoutMs"]),
   handoffPause: new Set(["reason"]),
@@ -209,6 +216,7 @@ export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
   const unknown = checkAllowedKeys(raw, OP_REQUEST_KEYS);
   if (unknown) return fail(unknown);
   if (typeof raw.op !== "string" || !VALID_OP_NAMES.has(raw.op)) return fail("unknown_op");
+  if (raw.stateCursor !== undefined && !isStateCursor(raw.stateCursor)) return fail("invalid_stateCursor");
   const args = raw.args;
   if (!isPlainObject(args)) return fail("args_must_be_object");
 

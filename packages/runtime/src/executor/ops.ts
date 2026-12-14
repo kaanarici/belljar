@@ -1,6 +1,7 @@
 import type { ActionRefusalReason, BrowserControl } from "@belljar/contracts";
 import { ISOLATED_PRISTINE_DOM_HELPERS } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
+import { callAction } from "./action-lib.ts";
 
 import * as Humanize from "./humanize.ts";
 import { disconnectActionObserver, startGlobalPreObserver } from "./settle.ts";
@@ -131,13 +132,7 @@ export async function executeClick(
     return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
   }
 
-  const ok = await control.evaluateIsolated<boolean>(`(() => {
-    ${ISOLATED_PRISTINE_DOM_HELPERS}
-    const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
-    if (!res.ok) return false;
-    res.entry.el.click();
-    return true;
-  })()`);
+  const ok = await callAction<boolean>(control, "click", { target, snapshotId: expectedSnapshotId });
   if (!ok) throw new ActionRefusalError("node_detached", `click target disappeared: ${target}`);
   return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
 }
@@ -154,24 +149,11 @@ export async function executeFill(
     if (humanize?.pointer && info.width > 0 && info.height > 0) {
       await Humanize.humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
     }
-    const prepared = await control.evaluateIsolated<{
-      ok: boolean;
-      isTextControl: boolean;
-      hasValue: boolean;
-    }>(`(() => {
-      ${ISOLATED_PRISTINE_DOM_HELPERS}
-      const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
-      if (!res.ok) return { ok: false, isTextControl: false, hasValue: false };
-      const el = res.entry.el;
-      el.focus();
-      const tag = __pTag(el);
-      const isTextControl = tag === "INPUT" || tag === "TEXTAREA";
-      const hasValue = (__pVal(el) || "").length > 0;
-      if (isTextControl && typeof el.select === "function") {
-        try { el.select(); } catch {}
-      }
-      return { ok: true, isTextControl, hasValue };
-    })()`);
+    const prepared = await callAction<{ ok: boolean; isTextControl: boolean; hasValue: boolean }>(
+      control,
+      "fill",
+      { phase: "prepare", target, snapshotId: expectedSnapshotId },
+    );
     if (!prepared.ok) {
       throw new ActionRefusalError("node_detached", `fill target disappeared: ${target}`);
     }
@@ -189,18 +171,12 @@ export async function executeFill(
       } else {
         await bridge.send("Input.insertText", { text: value });
       }
-      const synced = await control.evaluateIsolated<{ ok: boolean; rerenderSurvived: boolean }>(`(() => {
-        ${ISOLATED_PRISTINE_DOM_HELPERS}
-        const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
-        if (!res.ok) return { ok: false, rerenderSurvived: false };
-        const el = res.entry.el;
-        if (globalThis.__belljarActionObs) globalThis.__belljarActionObs.targetEl = el;
-        if (__pVal(el) === ${JSON.stringify(value)}) {
-          el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-          return { ok: true, rerenderSurvived: Boolean(res.rerenderSurvived) };
-        }
-        return { ok: false, rerenderSurvived: Boolean(res.rerenderSurvived) };
-      })()`);
+      const synced = await callAction<{ ok: boolean; rerenderSurvived: boolean }>(control, "fill", {
+        phase: "sync",
+        target,
+        snapshotId: expectedSnapshotId,
+        value,
+      });
       if (synced.ok) {
         return {
           pre: info.pre,
@@ -210,40 +186,12 @@ export async function executeFill(
     }
   }
 
-  const fallbackRes = await control.evaluateIsolated<{
+  const fallbackRes = await callAction<{
     ok: boolean;
     rerenderSurvived: boolean;
     reason?: ActionRefusalReason;
     detail?: string;
-  }>(`(() => {
-    ${ISOLATED_PRISTINE_DOM_HELPERS}
-    const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
-    if (!res.ok) return { ok: false, rerenderSurvived: false, reason: res.reason, detail: res.detail };
-    const el = res.entry.el;
-    el.focus();
-    const proto = __pTag(el) === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-    if (setter) {
-      setter.call(el, ${JSON.stringify(value)});
-    } else {
-      el.value = ${JSON.stringify(value)};
-    }
-    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-    let finalEl = el;
-    let survived = Boolean(res.rerenderSurvived);
-    if (!__pConnected(finalEl)) {
-      const postRes = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
-      if (postRes.ok) {
-        finalEl = postRes.entry.el;
-        survived = survived || Boolean(postRes.rerenderSurvived);
-      } else {
-        return { ok: false, rerenderSurvived: survived, reason: postRes.reason, detail: postRes.detail };
-      }
-    }
-    if (globalThis.__belljarActionObs) globalThis.__belljarActionObs.targetEl = finalEl;
-    return { ok: true, rerenderSurvived: survived };
-  })()`);
+  }>(control, "fill", { phase: "set", target, snapshotId: expectedSnapshotId, value });
   if (!fallbackRes.ok) {
     throw new ActionRefusalError(
       fallbackRes.reason ?? "node_detached",
@@ -269,17 +217,7 @@ export async function executeType(
     await Humanize.humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
   }
 
-  await control.evaluateIsolated(`(() => {
-    ${ISOLATED_PRISTINE_DOM_HELPERS}
-    const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
-    if (!res.ok) return false;
-    const el = res.entry.el;
-    el.focus();
-    if (typeof el.setSelectionRange === "function" && typeof __pVal(el) === "string") {
-      try { const n = __pVal(el).length; el.setSelectionRange(n, n); } catch {}
-    }
-    return true;
-  })()`);
+  await callAction(control, "focus", { target, snapshotId: expectedSnapshotId, caretToEnd: true });
 
   if (bridge) {
     if (humanize?.keyboard) {
@@ -319,11 +257,7 @@ export async function executePress(
   if (target) {
     const { info } = await prepareGuardedTarget(input, target, { requireHitTest: false });
     ({ pre, rerenderSurvived } = info);
-    await control.evaluateIsolated(`(() => {
-      ${ISOLATED_PRISTINE_DOM_HELPERS}
-      const res = __belljarResolvePinned(${JSON.stringify(target)}, ${JSON.stringify(expectedSnapshotId ?? null)});
-      if (res.ok) res.entry.el.focus();
-    })()`);
+    await callAction(control, "focus", { target, snapshotId: expectedSnapshotId });
   } else {
     pre = await startGlobalPreObserver(control);
     await guardInterference(input);
