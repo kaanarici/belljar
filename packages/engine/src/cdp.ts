@@ -15,28 +15,25 @@ export type CdpConnectionClosedReason = "pipe_closed" | "transport_closed" | "cl
 
 export class CdpConnectionClosedError extends BelljarError {
   readonly code = "CDP_CONNECTION_CLOSED" as const;
-  readonly reason: CdpConnectionClosedReason;
-
   constructor(
-    reason: CdpConnectionClosedReason = "transport_closed",
+    readonly reason: CdpConnectionClosedReason = "transport_closed",
     message?: string,
     options?: ErrorOptions,
   ) {
     super(message ?? `CDP connection closed (${reason})`, options);
     this.name = "CdpConnectionClosedError";
-    this.reason = reason;
   }
 }
 
 export class CdpProtocolError extends BelljarError {
   readonly code = "CDP_PROTOCOL_ERROR" as const;
-  readonly method: string;
-  readonly cdpCode: number;
-  constructor(method: string, cdpCode: number, message: string) {
+  constructor(
+    readonly method: string,
+    readonly cdpCode: number,
+    message: string,
+  ) {
     super(`CDP ${method} failed (${cdpCode}): ${message}`);
     this.name = "CdpProtocolError";
-    this.cdpCode = cdpCode;
-    this.method = method;
   }
 }
 
@@ -56,42 +53,137 @@ export interface CdpTransport {
   close(): void;
 }
 
-export function createPipeTransport(writePipe: Writable, readPipe: Readable): CdpTransport {
+export const DEFAULT_MAX_CDP_PIPE_FRAME_BYTES = 64 * 1024 * 1024;
+
+export interface DelimitedFrameDecoderOptions {
+  delimiter: number;
+  maxFrameBytes: number;
+  maxBufferedBytes?: number;
+  stripCr?: boolean;
+  onFrame: (frame: string, byteLength: number) => void;
+  onError: (error: Error) => void;
+}
+
+export class DelimitedFrameDecoder {
+  private readonly chunks: Buffer[] = [];
+  private bufferedBytes = 0;
+  private failed = false;
+  private readonly maxBufferedBytes: number;
+
+  constructor(private readonly opts: DelimitedFrameDecoderOptions) {
+    this.maxBufferedBytes = opts.maxBufferedBytes ?? opts.maxFrameBytes * 4;
+  }
+
+  push(input: Buffer | string): void {
+    if (this.failed) return;
+    const chunk = Buffer.isBuffer(input) ? input : Buffer.from(input);
+    if (chunk.length === 0) return;
+    if (this.bufferedBytes + chunk.length > this.maxBufferedBytes) {
+      this.fail(`Frame buffer exceeded ${this.maxBufferedBytes} bytes`);
+      return;
+    }
+    const { delimiter, maxFrameBytes, stripCr } = this.opts;
+    let offset = 0;
+    while (offset < chunk.length && !this.failed) {
+      const idx = chunk.indexOf(delimiter, offset);
+      if (idx === -1) {
+        const tailLen = chunk.length - offset;
+        if (this.bufferedBytes + tailLen > maxFrameBytes) {
+          this.fail(`Frame exceeded ${maxFrameBytes} bytes`);
+          return;
+        }
+        const slice = offset === 0 ? chunk : chunk.subarray(offset);
+        this.chunks.push(offset > 0 && tailLen < chunk.length / 2 ? Buffer.from(slice) : slice);
+        this.bufferedBytes += tailLen;
+        return;
+      }
+      const pieceLen = idx - offset;
+      const frameLen = this.bufferedBytes + pieceLen;
+      if (frameLen > maxFrameBytes) {
+        this.fail(`Frame exceeded ${maxFrameBytes} bytes`);
+        return;
+      }
+      let frame: string;
+      if (this.chunks.length === 0) {
+        const end = stripCr && idx > offset && chunk[idx - 1] === 0x0d ? idx - 1 : idx;
+        frame = chunk.toString("utf8", offset, end);
+      } else {
+        if (pieceLen > 0) this.chunks.push(chunk.subarray(offset, idx));
+        const first = this.chunks[0];
+        const joined = this.chunks.length === 1 && first ? first : Buffer.concat(this.chunks, frameLen);
+        this.reset();
+        const end = stripCr && frameLen > 0 && joined[frameLen - 1] === 0x0d ? frameLen - 1 : frameLen;
+        frame = joined.toString("utf8", 0, end);
+      }
+      offset = idx + 1;
+      this.opts.onFrame(frame, frameLen);
+    }
+  }
+
+  close(): void {
+    this.failed = true;
+    this.reset();
+  }
+
+  reset(): void {
+    this.chunks.length = 0;
+    this.bufferedBytes = 0;
+  }
+
+  private fail(message: string): void {
+    this.close();
+    this.opts.onError(new Error(message));
+  }
+}
+
+export interface PipeTransportOptions {
+  maxFrameBytes?: number;
+  maxBufferedBytes?: number;
+}
+
+export function createPipeTransport(
+  writePipe: Writable,
+  readPipe: Readable,
+  options?: PipeTransportOptions,
+): CdpTransport {
   let closed = false;
   let messageHandler: ((payload: string) => void) | null = null;
   const closeHandlers = new Set<() => void>();
-  let buffered: Buffer = Buffer.alloc(0);
-
   const emitClose = () => {
     if (closed) return;
     closed = true;
+    decoder.close();
     for (const handler of closeHandlers) handler();
     closeHandlers.clear();
   };
-
-  readPipe.on("data", (chunk: Buffer) => {
-    buffered = buffered.length === 0 ? chunk : Buffer.concat([buffered, chunk]);
-    let zeroIdx = buffered.indexOf(0);
-    while (zeroIdx !== -1) {
-      const payload = buffered.subarray(0, zeroIdx).toString("utf8");
-      buffered = buffered.subarray(zeroIdx + 1);
-      if (payload.length > 0) {
-        messageHandler?.(payload);
-      }
-      zeroIdx = buffered.indexOf(0);
+  const destroyPipes = (error?: Error) => {
+    try {
+      writePipe.destroy();
+      readPipe.destroy(error);
+    } catch {
+      // ignore
     }
+  };
+  const decoder = new DelimitedFrameDecoder({
+    delimiter: 0,
+    maxFrameBytes: options?.maxFrameBytes ?? DEFAULT_MAX_CDP_PIPE_FRAME_BYTES,
+    ...(options?.maxBufferedBytes !== undefined ? { maxBufferedBytes: options.maxBufferedBytes } : {}),
+    onFrame: (payload) => {
+      if (!closed && payload.length > 0) messageHandler?.(payload);
+    },
+    onError: (error) => {
+      emitClose();
+      destroyPipes(error);
+    },
   });
-
+  readPipe.on("data", (chunk: Buffer | string) => decoder.push(chunk));
   readPipe.on("close", emitClose);
   readPipe.on("end", emitClose);
   readPipe.on("error", emitClose);
   writePipe.on("error", emitClose);
-
   return {
     send(payload: string) {
-      if (closed) {
-        throw new CdpConnectionClosedError("pipe_closed", "CDP pipe transport is closed");
-      }
+      if (closed) throw new CdpConnectionClosedError("pipe_closed", "CDP pipe transport is closed");
       try {
         writePipe.write(`${payload}\0`);
       } catch (error) {
@@ -101,24 +193,13 @@ export function createPipeTransport(writePipe: Writable, readPipe: Readable): Cd
         });
       }
     },
-    onMessage(handler) {
+    onMessage: (handler) => {
       messageHandler = handler;
     },
-    onClose(handler) {
-      if (closed) {
-        handler();
-        return;
-      }
-      closeHandlers.add(handler);
-    },
-    close() {
+    onClose: (handler) => (closed ? handler() : void closeHandlers.add(handler)),
+    close: () => {
       emitClose();
-      try {
-        writePipe.destroy();
-        readPipe.destroy();
-      } catch {
-        // ignore
-      }
+      destroyPipes();
     },
   };
 }
@@ -146,7 +227,6 @@ interface PendingEventWaiter {
 }
 
 export class QuietCdpClient {
-  private readonly transport: CdpTransport;
   private nextId = 1;
   private closed = false;
   private readonly pending = new Map<number, PendingCall>();
@@ -155,8 +235,7 @@ export class QuietCdpClient {
   private readonly anyListeners = new Set<AnyEventHandler>();
   private readonly isolatedWorlds = new Map<string, number>();
 
-  constructor(transport: CdpTransport) {
-    this.transport = transport;
+  constructor(private readonly transport: CdpTransport) {
     this.transport.onMessage((raw) => this.handleMessage(raw));
     this.transport.onClose(() => this.handleClose());
   }
@@ -172,56 +251,37 @@ export class QuietCdpClient {
     } catch {
       return;
     }
-
     if (typeof msg.id === "number") {
       const call = this.pending.get(msg.id);
       if (!call) return;
       this.pending.delete(msg.id);
       call.cleanup();
-      if (msg.error) {
-        call.reject(new CdpProtocolError(call.method, msg.error.code, msg.error.message));
-      } else {
-        call.resolve(msg.result ?? {});
-      }
+      if (msg.error) call.reject(new CdpProtocolError(call.method, msg.error.code, msg.error.message));
+      else call.resolve(msg.result ?? {});
       return;
     }
-
-    if (msg.method) {
-      // Drop cached isolated world when the main frame navigates.
-      if (msg.method === "Page.frameNavigated" && msg.sessionId) {
-        const frame = msg.params?.frame as { id?: string; parentId?: string } | undefined;
-        if (frame?.id && !frame.parentId) {
-          this.isolatedWorlds.delete(`${msg.sessionId}:${frame.id}`);
-        }
-      }
-      const handlers = this.listeners.get(msg.method);
-      if (handlers) {
-        for (const handler of handlers) {
-          handler(msg.params ?? {}, msg.sessionId);
-        }
-      }
-      if (this.anyListeners.size > 0) {
-        for (const handler of this.anyListeners) {
-          handler(msg.method, msg.params ?? {}, msg.sessionId);
-        }
-      }
+    if (!msg.method) return;
+    // Drop cached isolated world when the main frame navigates.
+    if (msg.method === "Page.frameNavigated" && msg.sessionId) {
+      const frame = msg.params?.frame as { id?: string; parentId?: string } | undefined;
+      if (frame?.id && !frame.parentId) this.isolatedWorlds.delete(`${msg.sessionId}:${frame.id}`);
     }
+    const params = msg.params ?? {};
+    for (const handler of this.listeners.get(msg.method) ?? []) handler(params, msg.sessionId);
+    for (const handler of this.anyListeners) handler(msg.method, params, msg.sessionId);
   }
 
   private handleClose(): void {
     if (this.closed) return;
     this.closed = true;
     const err = new CdpConnectionClosedError("transport_closed", "CDP connection closed");
-    for (const call of this.pending.values()) {
-      call.cleanup();
-      call.reject(err);
-    }
-    this.pending.clear();
+    const pendingCalls = [...this.pending.values()];
     const waiters = [...this.eventWaiters];
+    this.pending.clear();
     this.eventWaiters.clear();
-    for (const waiter of waiters) {
-      waiter.cleanup();
-      waiter.reject(err);
+    for (const item of [...pendingCalls, ...waiters]) {
+      item.cleanup();
+      item.reject(err);
     }
     this.listeners.clear();
     this.anyListeners.clear();
@@ -247,13 +307,11 @@ export class QuietCdpClient {
       );
     }
 
-    const sessionId = resolvedOptions.sessionId;
-    const timeoutMs = resolvedOptions.timeoutMs;
-    const signal = resolvedOptions.signal;
-
+    const { sessionId, timeoutMs, signal } = resolvedOptions;
     if (signal?.aborted) {
-      const reason = signal.reason instanceof Error ? signal.reason : new Error(`CDP ${method} aborted`);
-      return Promise.reject(reason);
+      return Promise.reject(
+        signal.reason instanceof Error ? signal.reason : new Error(`CDP ${method} aborted`),
+      );
     }
     if (timeoutMs !== undefined && timeoutMs <= 0) {
       return Promise.reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
@@ -269,14 +327,10 @@ export class QuietCdpClient {
       let onAbort: (() => void) | undefined;
 
       const cleanup = () => {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-        if (signal && onAbort) {
-          signal.removeEventListener("abort", onAbort);
-          onAbort = undefined;
-        }
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+        onAbort = undefined;
       };
 
       if (timeoutMs !== undefined) {
@@ -286,17 +340,14 @@ export class QuietCdpClient {
           reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
         }, timeoutMs);
       }
-
       if (signal) {
         onAbort = () => {
           if (!this.pending.delete(id)) return;
           cleanup();
-          const reason = signal.reason instanceof Error ? signal.reason : new Error(`CDP ${method} aborted`);
-          reject(reason);
+          reject(signal.reason instanceof Error ? signal.reason : new Error(`CDP ${method} aborted`));
         };
         signal.addEventListener("abort", onAbort, { once: true });
       }
-
       this.pending.set(id, {
         method,
         resolve: resolve as (result: Record<string, unknown>) => void,
@@ -308,41 +359,32 @@ export class QuietCdpClient {
       } catch (error) {
         this.pending.delete(id);
         cleanup();
-        if (error instanceof CdpConnectionClosedError) {
-          reject(error);
-        } else if (this.closed) {
-          reject(
+        if (error instanceof CdpConnectionClosedError) return reject(error);
+        if (this.closed) {
+          return reject(
             new CdpConnectionClosedError("transport_closed", `CDP transport closed while sending ${method}`, {
               cause: error,
             }),
           );
-        } else {
-          reject(error instanceof Error ? error : new Error(String(error)));
         }
+        reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
   }
 
   on(method: string, handler: EventHandler): () => void {
-    let set = this.listeners.get(method);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(method, set);
-    }
+    const set = this.listeners.get(method) ?? new Set<EventHandler>();
+    this.listeners.set(method, set);
     set.add(handler);
     return () => {
-      set?.delete(handler);
-      if (set && set.size === 0) {
-        this.listeners.delete(method);
-      }
+      set.delete(handler);
+      if (set.size === 0) this.listeners.delete(method);
     };
   }
 
   onAnyEvent(handler: AnyEventHandler): () => void {
     this.anyListeners.add(handler);
-    return () => {
-      this.anyListeners.delete(handler);
-    };
+    return () => this.anyListeners.delete(handler);
   }
 
   waitForEvent(
@@ -357,10 +399,7 @@ export class QuietCdpClient {
       );
     }
     return new Promise<Record<string, unknown>>((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(new Error(`Aborted waiting for CDP event ${method}`));
-        return;
-      }
+      if (signal?.aborted) return reject(new Error(`Aborted waiting for CDP event ${method}`));
       let settled = false;
       const cleanup = () => {
         if (settled) return;
@@ -379,16 +418,12 @@ export class QuietCdpClient {
         reject(new Error(`Timed out after ${timeoutMs}ms waiting for CDP event ${method}`));
       }, timeoutMs);
       timer.unref?.();
-
       const off = this.on(method, (params, sessionId) => {
         if (!predicate(params, sessionId)) return;
         cleanup();
         resolve(params);
       });
-      const waiter: PendingEventWaiter = {
-        reject,
-        cleanup,
-      };
+      const waiter: PendingEventWaiter = { reject, cleanup };
       this.eventWaiters.add(waiter);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
@@ -408,14 +443,9 @@ export class QuietCdpClient {
     const key = `${sessionId}:${resolvedFrameId}`;
     const cached = this.isolatedWorlds.get(key);
     if (cached !== undefined) return cached;
-
     const created = await this.send<{ executionContextId: number }>(
       "Page.createIsolatedWorld",
-      {
-        frameId: resolvedFrameId,
-        worldName: "belljar_isolated",
-        grantUniveralAccess: false,
-      },
+      { frameId: resolvedFrameId, worldName: "belljar_isolated", grantUniveralAccess: false },
       sessionId,
     );
     this.isolatedWorlds.set(key, created.executionContextId);
@@ -424,9 +454,7 @@ export class QuietCdpClient {
 
   clearIsolatedWorlds(sessionId: string): void {
     for (const key of this.isolatedWorlds.keys()) {
-      if (key.startsWith(`${sessionId}:`)) {
-        this.isolatedWorlds.delete(key);
-      }
+      if (key.startsWith(`${sessionId}:`)) this.isolatedWorlds.delete(key);
     }
   }
 
@@ -439,27 +467,16 @@ export class QuietCdpClient {
       const response = await this.send<{
         result?: { value?: T; type?: string; description?: string };
         exceptionDetails?: { text?: string; exception?: { description?: string } };
-      }>(
-        "Runtime.evaluate",
-        {
-          expression,
-          contextId,
-          returnByValue: true,
-          awaitPromise: true,
-        },
-        sessionId,
-      );
-
+      }>("Runtime.evaluate", { expression, contextId, returnByValue: true, awaitPromise: true }, sessionId);
       if (response.exceptionDetails) {
-        const msg =
+        throw new Error(
           response.exceptionDetails.exception?.description ??
-          response.exceptionDetails.text ??
-          "Isolated evaluation failed";
-        throw new Error(msg);
+            response.exceptionDetails.text ??
+            "Isolated evaluation failed",
+        );
       }
       return response.result?.value as T;
     };
-
     try {
       return await attempt(false);
     } catch (error) {

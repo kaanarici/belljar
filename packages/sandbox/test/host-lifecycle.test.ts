@@ -275,6 +275,7 @@ describe("per-VM cgroup v2 confinement", () => {
     expect(writes).toEqual([
       ["/cg/belljar", "<mkdir>"],
       ["/cg/belljar/cgroup.subtree_control", "+cpu"],
+      ["/cg/belljar/cgroup.subtree_control", "+memory"],
       ["/cg/belljar/vm-a", "<mkdir>"],
       ["/cg/belljar/vm-a/cgroup.procs", "4321"],
     ]);

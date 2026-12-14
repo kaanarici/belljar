@@ -5,7 +5,7 @@ import type { GuestErrorFrame, GuestReadyMessage } from "./guest-messages.ts";
 export const VSOCK_CONTROL_PORT = 5001;
 export const VSOCK_EGRESS_PORT = 5002;
 export const GUEST_INIT_PROTOCOL = "belljar-guest-v1";
-const MAX_CONTROL_FRAME_BYTES = 2 * 1024 * 1024;
+export const MAX_CONTROL_FRAME_BYTES = 2 * 1024 * 1024;
 
 export class VmgenidReseedError extends Error {
   readonly code = "VMGENID_RESEED_REQUIRED";
@@ -36,10 +36,19 @@ export class GuestRebindError extends Error {
   }
 }
 
+export interface LineBufferedSocketOptions {
+  maxFrameBytes?: number;
+  maxBufferedBytes?: number;
+}
+
 export class LineBufferedSocket {
   readonly socket: net.Socket;
-  private buffer: Buffer = Buffer.alloc(0);
-  private readonly lineQueue: string[] = [];
+  private readonly chunks: Buffer[] = [];
+  private bufferedBytes = 0;
+  private queuedBytes = 0;
+  private readonly maxFrameBytes: number;
+  private readonly maxBufferedBytes: number;
+  private readonly lineQueue: Array<{ line: string; bytes: number }> = [];
   private readonly waiters: Array<{
     resolve: (line: string) => void;
     reject: (err: Error) => void;
@@ -50,24 +59,64 @@ export class LineBufferedSocket {
   private streamHandler: ((line: string) => void) | null = null;
   private readonly closeHandlers = new Set<() => void>();
 
-  constructor(socket: net.Socket) {
+  constructor(socket: net.Socket, options?: LineBufferedSocketOptions) {
     this.socket = socket;
-    socket.on("data", (chunk: Buffer) => this.onData(chunk));
+    this.maxFrameBytes = options?.maxFrameBytes ?? MAX_CONTROL_FRAME_BYTES;
+    this.maxBufferedBytes = options?.maxBufferedBytes ?? this.maxFrameBytes * 4;
+    socket.on("data", (chunk: Buffer | string) => this.onData(chunk));
     socket.on("close", () => this.onClose(new Error("vsock control connection closed")));
     socket.on("end", () => this.onClose(new Error("vsock control connection ended")));
     socket.on("error", (err) => this.onClose(err));
   }
 
-  private onData(chunk: Buffer): void {
-    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
-    if (this.buffer.length > MAX_CONTROL_FRAME_BYTES) {
-      this.socket.destroy(new Error(`vsock control frame exceeded ${MAX_CONTROL_FRAME_BYTES} bytes`));
+  private failFraming(message: string): void {
+    this.chunks.length = 0;
+    this.bufferedBytes = 0;
+    this.socket.destroy(new Error(message));
+  }
+
+  private onData(input: Buffer | string): void {
+    if (this.closed) return;
+    const chunk = Buffer.isBuffer(input) ? input : Buffer.from(input);
+    if (chunk.length === 0) return;
+    if (this.bufferedBytes + this.queuedBytes + chunk.length > this.maxBufferedBytes) {
+      this.failFraming(`vsock control buffer exceeded ${this.maxBufferedBytes} bytes`);
       return;
     }
-    let nl = this.buffer.indexOf(0x0a);
-    while (nl !== -1) {
-      const line = this.buffer.subarray(0, nl).toString("utf8").replace(/\r$/, "");
-      this.buffer = this.buffer.subarray(nl + 1);
+    let offset = 0;
+    while (offset < chunk.length && !this.closed) {
+      const nl = chunk.indexOf(0x0a, offset);
+      if (nl === -1) {
+        const tailLen = chunk.length - offset;
+        if (this.bufferedBytes + tailLen > this.maxFrameBytes) {
+          this.failFraming(`vsock control frame exceeded ${this.maxFrameBytes} bytes`);
+          return;
+        }
+        const slice = offset === 0 ? chunk : chunk.subarray(offset);
+        this.chunks.push(offset > 0 && tailLen < chunk.length / 2 ? Buffer.from(slice) : slice);
+        this.bufferedBytes += tailLen;
+        return;
+      }
+      const pieceLen = nl - offset;
+      const frameLen = this.bufferedBytes + pieceLen;
+      if (frameLen > this.maxFrameBytes) {
+        this.failFraming(`vsock control frame exceeded ${this.maxFrameBytes} bytes`);
+        return;
+      }
+      let line: string;
+      if (this.chunks.length === 0) {
+        const end = nl > offset && chunk[nl - 1] === 0x0d ? nl - 1 : nl;
+        line = chunk.toString("utf8", offset, end);
+      } else {
+        if (pieceLen > 0) this.chunks.push(chunk.subarray(offset, nl));
+        const first = this.chunks[0];
+        const joined = this.chunks.length === 1 && first ? first : Buffer.concat(this.chunks, frameLen);
+        this.chunks.length = 0;
+        this.bufferedBytes = 0;
+        const end = frameLen > 0 && joined[frameLen - 1] === 0x0d ? frameLen - 1 : frameLen;
+        line = joined.toString("utf8", 0, end);
+      }
+      offset = nl + 1;
       const waiter = this.waiters.shift();
       if (waiter) {
         clearTimeout(waiter.timer);
@@ -75,9 +124,13 @@ export class LineBufferedSocket {
       } else if (this.streamHandler) {
         this.streamHandler(line);
       } else {
-        this.lineQueue.push(line);
+        this.queuedBytes += frameLen;
+        if (this.queuedBytes + this.bufferedBytes > this.maxBufferedBytes) {
+          this.failFraming(`vsock control buffer exceeded ${this.maxBufferedBytes} bytes`);
+          return;
+        }
+        this.lineQueue.push({ line, bytes: frameLen });
       }
-      nl = this.buffer.indexOf(0x0a);
     }
   }
 
@@ -85,6 +138,8 @@ export class LineBufferedSocket {
     if (this.closed) return;
     this.closed = true;
     this.closeError = err;
+    this.chunks.length = 0;
+    this.bufferedBytes = 0;
     for (;;) {
       const waiter = this.waiters.shift();
       if (!waiter) break;
@@ -98,7 +153,8 @@ export class LineBufferedSocket {
   readLine(timeoutMs: number): Promise<string> {
     const queued = this.lineQueue.shift();
     if (queued !== undefined) {
-      return Promise.resolve(queued);
+      this.queuedBytes = Math.max(0, this.queuedBytes - queued.bytes);
+      return Promise.resolve(queued.line);
     }
     if (this.closed) {
       return Promise.reject(this.closeError ?? new Error("vsock control closed"));
@@ -118,8 +174,8 @@ export class LineBufferedSocket {
       throw new Error("vsock control socket is closed");
     }
     const byteLen = Buffer.byteLength(line, "utf8");
-    if (byteLen > MAX_CONTROL_FRAME_BYTES) {
-      throw new Error(`vsock control write exceeded ${MAX_CONTROL_FRAME_BYTES} bytes`);
+    if (byteLen > this.maxFrameBytes) {
+      throw new Error(`vsock control write exceeded ${this.maxFrameBytes} bytes`);
     }
     this.socket.write(`${line}\n`);
   }
@@ -134,7 +190,8 @@ export class LineBufferedSocket {
         for (;;) {
           const queued = this.lineQueue.shift();
           if (queued === undefined) break;
-          if (queued.length > 0) handler(queued);
+          this.queuedBytes = Math.max(0, this.queuedBytes - queued.bytes);
+          if (queued.line.length > 0) handler(queued.line);
         }
       },
       onClose: (handler: () => void) => {

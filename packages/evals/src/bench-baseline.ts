@@ -11,6 +11,7 @@ import {
   startOracleServer,
 } from "@belljar/oracle";
 import { createBrowser } from "@belljar/sdk";
+import { requireSnapshotRef } from "./bench-ops.ts";
 import type { PostRuntimeOracleSummary } from "./bench-oracle.ts";
 import { summarizeRuntimeCheck } from "./bench-oracle.ts";
 import type { StockBaselineComparison } from "./bench-results.ts";
@@ -61,9 +62,8 @@ export async function runPostRuntimeOracleCheck(referenceCapture?: OracleCapture
       await session.goto(`${cluster.primaryOrigin}/bench`, { waitUntil: "load" });
       const preSnap = await session.snapshot();
       snapshotMs = preSnap.snapshotMs;
-      const searchRef = Object.values(preSnap.nodes).find((n) => n.name === "Search")?.ref ?? "#search";
-      const applyRef =
-        Object.values(preSnap.nodes).find((n) => n.name === "Apply Filter")?.ref ?? "#apply-btn";
+      const searchRef = requireSnapshotRef(preSnap.nodes, (n) => n.name === "Search", "Search");
+      const applyRef = requireSnapshotRef(preSnap.nodes, (n) => n.name === "Apply Filter", "Apply Filter");
       const preBatch = await session.run([
         { op: "fill", target: searchRef, value: "oracle-check" },
         { op: "click", target: applyRef },
@@ -84,8 +84,11 @@ export async function runPostRuntimeOracleCheck(referenceCapture?: OracleCapture
 
       const oracleSnap = await session.snapshot();
       snapshotExecuted = preSnap.nodeCount > 0 && oracleSnap.nodeCount > 0;
-      const rerunRef =
-        Object.values(oracleSnap.nodes).find((n) => n.name === "Re-run Oracle Probe")?.ref ?? "#oracle-rerun";
+      const rerunRef = requireSnapshotRef(
+        oracleSnap.nodes,
+        (n) => n.name === "Re-run Oracle Probe",
+        "Re-run Oracle Probe",
+      );
 
       // Reset report & /echo capture slots while keeping initial document TLS/headers so
       // post-action capture MUST come from a brand-new probe run on the same document.

@@ -33,6 +33,8 @@ export interface VmCgroup {
   warmup(): void;
   /** Normal weight plus the deferred `cpu.max` cap, applied after boot and Chrome launch. */
   activate(cores: number): void;
+  /** Reads `memory.current` in bytes when the memory controller is delegated, otherwise `undefined`. */
+  readMemoryCurrentBytes?(): number | undefined;
   /** Writes `cgroup.kill`; returns whether the kernel accepted it. */
   kill(): boolean;
   remove(): void;
@@ -63,13 +65,17 @@ function attempt(fn: () => void): boolean {
  */
 export function createVmCgroupPlacer(config: VmCgroupConfig = {}): VmCgroupPlacer {
   const fs = config.fs ?? nodeFs;
+  const readFile = fs.readFile ?? (config.fs ? undefined : nodeFs.readFile);
   const root = config.root ?? DEFAULT_VM_CGROUP_ROOT;
   let usable: boolean | undefined = (config.platform ?? process.platform) === "linux" ? undefined : false;
   return (vmId, pid) => {
     if (usable === undefined) {
       usable = attempt(() => fs.mkdir(root));
-      // Without the cpu controller the cgroup still confines and kills; only the CPU knobs no-op.
-      if (usable) attempt(() => fs.write(join(root, "cgroup.subtree_control"), "+cpu"));
+      // Enable cpu and memory controllers independently so hosts with only one delegated still use it.
+      if (usable) {
+        attempt(() => fs.write(join(root, "cgroup.subtree_control"), "+cpu"));
+        attempt(() => fs.write(join(root, "cgroup.subtree_control"), "+memory"));
+      }
     }
     if (!usable || pid <= 0) return undefined;
     const path = join(root, vmId);
@@ -87,6 +93,17 @@ export function createVmCgroupPlacer(config: VmCgroupConfig = {}): VmCgroupPlace
         const cap = config.activeCpuCores ?? cores;
         if (cap > 0)
           write("cpu.max", `${Math.round(cap * VM_CGROUP_CPU_PERIOD_US)} ${VM_CGROUP_CPU_PERIOD_US}`);
+      },
+      readMemoryCurrentBytes: () => {
+        if (!readFile) return undefined;
+        try {
+          const raw = readFile(join(path, "memory.current")).trim();
+          if (!/^\d+$/.test(raw)) return undefined;
+          const parsed = Number(raw);
+          return Number.isSafeInteger(parsed) ? parsed : undefined;
+        } catch {
+          return undefined;
+        }
       },
       kill: () => write("cgroup.kill", "1"),
       remove: () => void attempt(() => fs.rmdir(path)),

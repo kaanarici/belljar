@@ -1,6 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { BrowserSession } from "@belljar/sdk";
 
+export interface SnapshotNodeLike {
+  ref: string;
+  name?: string;
+  role?: string;
+}
+
+export function requireSnapshotRef(
+  nodes: Readonly<Record<string, SnapshotNodeLike>>,
+  predicate: (node: SnapshotNodeLike) => boolean,
+  label: string,
+): string {
+  const ref = Object.values(nodes).find(predicate)?.ref;
+  if (!ref) {
+    throw new Error(`snapshot_ref_missing: expected snapshot ref for ${label}`);
+  }
+  return ref;
+}
+
 export async function measureRuntimeOps(session: BrowserSession, origin: string, iterations: number) {
   const snapshotSamples: number[] = [];
   const tokenSamples: number[] = [];
@@ -11,11 +29,10 @@ export async function measureRuntimeOps(session: BrowserSession, origin: string,
   const nav = await session.goto(`${origin}/bench`, { waitUntil: "load" });
   if (nav.receipt.outcome !== "ok") throw new Error("Benchmark navigation failed");
   const initialSnap = await session.snapshot();
-  const searchRef = Object.values(initialSnap.nodes).find((n) => n.name === "Search")?.ref ?? "#search";
-  const noteRef = Object.values(initialSnap.nodes).find((n) => n.name === "Note")?.ref ?? "#note";
-  const catRef = Object.values(initialSnap.nodes).find((n) => n.role === "combobox")?.ref ?? "#category";
-  const applyRef =
-    Object.values(initialSnap.nodes).find((n) => n.name === "Apply Filter")?.ref ?? "#apply-btn";
+  const searchRef = requireSnapshotRef(initialSnap.nodes, (n) => n.name === "Search", "Search");
+  const noteRef = requireSnapshotRef(initialSnap.nodes, (n) => n.name === "Note", "Note");
+  const catRef = requireSnapshotRef(initialSnap.nodes, (n) => n.role === "combobox", "combobox");
+  const applyRef = requireSnapshotRef(initialSnap.nodes, (n) => n.name === "Apply Filter", "Apply Filter");
 
   for (let i = 0; i < iterations; i++) {
     const snap = await session.snapshot();

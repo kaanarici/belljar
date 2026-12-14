@@ -1,3 +1,4 @@
+import type { BootMode } from "@belljar/contracts";
 import { percentile } from "@belljar/engine/internal";
 import type { PostRuntimeOracleSummary } from "./bench-oracle.ts";
 import type { TortureEvalReport } from "./torture.ts";
@@ -42,6 +43,7 @@ export interface StockBaselineComparison {
 export interface LifecycleRunOutcome {
   attempt?: number;
   ok: boolean;
+  bootMode?: BootMode;
   timedOut?: boolean;
   error?: string;
   createMs?: number;
@@ -58,6 +60,9 @@ export interface LifecycleBenchReport {
   runsFailed: number;
   runsTimedOut: number;
   successRatePct: number;
+  warmPoolHits: number;
+  coldSpawns: number;
+  warmPoolHitRatePct: number | null;
   createMs: LatencySummary;
   attachMs: LatencySummary;
   navigateMs: LatencySummary;
@@ -125,6 +130,7 @@ export interface BenchReport {
   engineVersion: string;
   engineDigest: string;
   iterations: number;
+  warmPoolHitRatePct?: number;
   warmReadyMs: LatencySummary;
   warmAcquireToFirstNavMs: LatencySummary;
   snapshotMs: LatencySummary;
@@ -164,6 +170,9 @@ export function summarizeLifecycleRuns(runs: readonly LifecycleRunOutcome[]): Li
   const runsAttempted = runs.length;
   let runsSucceeded = 0;
   let runsTimedOut = 0;
+  let warmPoolHits = 0;
+  let coldSpawns = 0;
+  let bootModeMeasured = 0;
   const createSamples: number[] = [];
   const attachSamples: number[] = [];
   const navSamples: number[] = [];
@@ -173,6 +182,11 @@ export function summarizeLifecycleRuns(runs: readonly LifecycleRunOutcome[]): Li
   for (const run of runs) {
     if (run.ok) runsSucceeded += 1;
     if (run.timedOut) runsTimedOut += 1;
+    if (run.bootMode !== undefined) {
+      bootModeMeasured += 1;
+      if (run.bootMode === "warm_pool") warmPoolHits += 1;
+      else if (run.bootMode === "cold_spawn") coldSpawns += 1;
+    }
     if (run.createMs !== undefined) createSamples.push(run.createMs);
     if (run.attachMs !== undefined) attachSamples.push(run.attachMs);
     if (run.navigateMs !== undefined) navSamples.push(run.navigateMs);
@@ -182,6 +196,10 @@ export function summarizeLifecycleRuns(runs: readonly LifecycleRunOutcome[]): Li
 
   const runsFailed = runsAttempted - runsSucceeded;
   const successRatePct = runsAttempted === 0 ? 0 : Number(((runsSucceeded / runsAttempted) * 100).toFixed(2));
+  const warmPoolHitRatePct =
+    runsAttempted === 0 || bootModeMeasured === 0
+      ? null
+      : Number(((warmPoolHits / runsAttempted) * 100).toFixed(2));
 
   const attempts: LifecycleRunOutcome[] = runs.map((run, idx) => ({
     ...run,
@@ -195,6 +213,9 @@ export function summarizeLifecycleRuns(runs: readonly LifecycleRunOutcome[]): Li
     runsFailed,
     runsTimedOut,
     successRatePct,
+    warmPoolHits,
+    coldSpawns,
+    warmPoolHitRatePct,
     createMs: summarizeLatency(createSamples),
     attachMs: summarizeLatency(attachSamples),
     navigateMs: summarizeLatency(navSamples),
@@ -257,40 +278,70 @@ export function summarizeThroughputSessions(
   };
 }
 
+const MIN_P95_SAMPLES = 20;
+
+function formatTailCell(summary: LatencySummary, smallNTable: boolean): string {
+  if (summary.samples.length < MIN_P95_SAMPLES) return String(summary.max);
+  return smallNTable ? `${summary.p95} (p95)` : String(summary.p95);
+}
+
 export function formatBenchMarkdown(report: BenchReport): string {
   const lc = report.localLifecycleBench;
   const tp = report.localThroughputBench;
+  const mainSmallN = [
+    report.warmReadyMs,
+    report.warmAcquireToFirstNavMs,
+    report.snapshotMs,
+    report.clickMs,
+    report.fillMs,
+    report.typeMs,
+    report.batch5StepMs,
+  ].some((s) => s.samples.length < MIN_P95_SAMPLES);
+  const lcSmallN = [lc.createMs, lc.attachMs, lc.navigateMs, lc.releaseMs, lc.totalMs].some(
+    (s) => s.samples.length < MIN_P95_SAMPLES,
+  );
+  const mainTailHeader = mainSmallN ? "max (n<20)" : "p95";
+  const lcTailHeader = lcSmallN ? "max (n<20) (ms)" : "p95 (ms)";
+  const tpTail =
+    tp.taskMs.samples.length < MIN_P95_SAMPLES ? `max (n<20): ${tp.taskMs.max}ms` : `p95: ${tp.taskMs.p95}ms`;
+  const warmPoolMeta =
+    report.warmPoolHitRatePct !== undefined ? ` | Warm-Pool Hit Rate: ${report.warmPoolHitRatePct}%` : "";
+  const lcWarmMeta =
+    lc.warmPoolHitRatePct === null
+      ? "warm-pool hit rate: unmeasured"
+      : `warm-pool hit rate: ${lc.warmPoolHitRatePct}% (${lc.warmPoolHits}/${lc.runsAttempted} warm, ${lc.coldSpawns} cold)`;
   const lines: string[] = [
     `# Belljar Local Benchmark (${report.generatedAt})`,
-    `Fixture Scope: ${report.fixtureScope} | Engine: Chrome ${report.engineVersion} (${report.engineDigest.slice(0, 19)}) | OS: ${report.hostPlatform} ${report.hostOsRelease} (${report.hostArch}) | Iterations: ${report.iterations} | Attempts: ${report.attempts.length} | Leaked PIDs: ${report.leakedPids.length}`,
+    `Fixture Scope: ${report.fixtureScope} | Engine: Chrome ${report.engineVersion} (${report.engineDigest.slice(0, 19)}) | OS: ${report.hostPlatform} ${report.hostOsRelease} (${report.hostArch}) | Iterations: ${report.iterations} | Attempts: ${report.attempts.length} | Leaked PIDs: ${report.leakedPids.length}${warmPoolMeta}`,
     "",
-    "| Metric | p50 | p95 | min | max |",
+    `| Metric | p50 | ${mainTailHeader} | min | max |`,
     "|---|---:|---:|---:|---:|",
-    `| Warm acquire -> ready (ms) | ${report.warmReadyMs.p50} | ${report.warmReadyMs.p95} | ${report.warmReadyMs.min} | ${report.warmReadyMs.max} |`,
-    `| Warm acquire -> first-nav (ms) | ${report.warmAcquireToFirstNavMs.p50} | ${report.warmAcquireToFirstNavMs.p95} | ${report.warmAcquireToFirstNavMs.min} | ${report.warmAcquireToFirstNavMs.max} |`,
-    `| snapshot() (ms) | ${report.snapshotMs.p50} | ${report.snapshotMs.p95} | ${report.snapshotMs.min} | ${report.snapshotMs.max} |`,
-    `| click() (ms) | ${report.clickMs.p50} | ${report.clickMs.p95} | ${report.clickMs.min} | ${report.clickMs.max} |`,
-    `| fill() (ms) | ${report.fillMs.p50} | ${report.fillMs.p95} | ${report.fillMs.min} | ${report.fillMs.max} |`,
-    `| type() (ms) | ${report.typeMs.p50} | ${report.typeMs.p95} | ${report.typeMs.min} | ${report.typeMs.max} |`,
-    `| 5-step batch run() (ms) | ${report.batch5StepMs.p50} | ${report.batch5StepMs.p95} | ${report.batch5StepMs.min} | ${report.batch5StepMs.max} |`,
+    `| Warm acquire -> ready (ms) | ${report.warmReadyMs.p50} | ${formatTailCell(report.warmReadyMs, mainSmallN)} | ${report.warmReadyMs.min} | ${report.warmReadyMs.max} |`,
+    `| Warm acquire -> first-nav (ms) | ${report.warmAcquireToFirstNavMs.p50} | ${formatTailCell(report.warmAcquireToFirstNavMs, mainSmallN)} | ${report.warmAcquireToFirstNavMs.min} | ${report.warmAcquireToFirstNavMs.max} |`,
+    `| snapshot() (ms) | ${report.snapshotMs.p50} | ${formatTailCell(report.snapshotMs, mainSmallN)} | ${report.snapshotMs.min} | ${report.snapshotMs.max} |`,
+    `| click() (ms) | ${report.clickMs.p50} | ${formatTailCell(report.clickMs, mainSmallN)} | ${report.clickMs.min} | ${report.clickMs.max} |`,
+    `| fill() (ms) | ${report.fillMs.p50} | ${formatTailCell(report.fillMs, mainSmallN)} | ${report.fillMs.min} | ${report.fillMs.max} |`,
+    `| type() (ms) | ${report.typeMs.p50} | ${formatTailCell(report.typeMs, mainSmallN)} | ${report.typeMs.min} | ${report.typeMs.max} |`,
+    `| 5-step batch run() (ms) | ${report.batch5StepMs.p50} | ${formatTailCell(report.batch5StepMs, mainSmallN)} | ${report.batch5StepMs.min} | ${report.batch5StepMs.max} |`,
     "",
-    `## Local Lifecycle Bench (${lc.fixtureScope} | ${lc.runsSucceeded}/${lc.runsAttempted} = ${lc.successRatePct}%)`,
-    "| Phase | p50 (ms) | p95 (ms) | min | max |",
+    `## Local Lifecycle Bench (${lc.fixtureScope} | ${lc.runsSucceeded}/${lc.runsAttempted} = ${lc.successRatePct}% | ${lcWarmMeta})`,
+    `| Phase | p50 (ms) | ${lcTailHeader} | min | max |`,
     "|---|---:|---:|---:|---:|",
-    `| create (acquire+ready) | ${lc.createMs.p50} | ${lc.createMs.p95} | ${lc.createMs.min} | ${lc.createMs.max} |`,
-    `| attach (scoped token) | ${lc.attachMs.p50} | ${lc.attachMs.p95} | ${lc.attachMs.min} | ${lc.attachMs.max} |`,
-    `| navigate | ${lc.navigateMs.p50} | ${lc.navigateMs.p95} | ${lc.navigateMs.min} | ${lc.navigateMs.max} |`,
-    `| release (end+reap) | ${lc.releaseMs.p50} | ${lc.releaseMs.p95} | ${lc.releaseMs.min} | ${lc.releaseMs.max} |`,
-    `| **total lifecycle** | **${lc.totalMs.p50}** | **${lc.totalMs.p95}** | ${lc.totalMs.min} | ${lc.totalMs.max} |`,
+    `| create (acquire+ready) | ${lc.createMs.p50} | ${formatTailCell(lc.createMs, lcSmallN)} | ${lc.createMs.min} | ${lc.createMs.max} |`,
+    `| attach (scoped token) | ${lc.attachMs.p50} | ${formatTailCell(lc.attachMs, lcSmallN)} | ${lc.attachMs.min} | ${lc.attachMs.max} |`,
+    `| navigate | ${lc.navigateMs.p50} | ${formatTailCell(lc.navigateMs, lcSmallN)} | ${lc.navigateMs.min} | ${lc.navigateMs.max} |`,
+    `| release (end+reap) | ${lc.releaseMs.p50} | ${formatTailCell(lc.releaseMs, lcSmallN)} | ${lc.releaseMs.min} | ${lc.releaseMs.max} |`,
+    `| **total lifecycle** | **${lc.totalMs.p50}** | **${formatTailCell(lc.totalMs, lcSmallN)}** | ${lc.totalMs.min} | ${lc.totalMs.max} |`,
     "",
     `## Local 10-Action Throughput Bench (${tp.fixtureScope} | ${tp.sessionsCompleted}/${tp.sessionsAttempted} sessions, ${tp.actionsCompleted}/${tp.actionsAttempted} actions)`,
-    `- Median throughput: **${tp.medianActionsPerSec} actions/s** | Median task: **${tp.taskMs.p50}ms** (p95: ${tp.taskMs.p95}ms) | Median screenshot: **${tp.screenshotMs.p50}ms**`,
+    `- Median throughput: **${tp.medianActionsPerSec} actions/s** | Median task: **${tp.taskMs.p50}ms** (${tpTail}) | Median screenshot: **${tp.screenshotMs.p50}ms**`,
     "",
-    `## Injected-RTT Batching Comparison (${report.injectedRttBatching.actionCount} actions)`,
-    "| Injected RTT | Single-Step Remote (ms) | Batched run() (ms) | Saved (ms) | Speedup |",
+    `## Synthetic Client-Sleep Batching Comparison (${report.injectedRttBatching.actionCount} actions)`,
+    "Synthetic client sleep (not network RTT; see belljar-bench-v2 netem).",
+    "| Synthetic Sleep | Single-Step + Sleep (ms) | Batched + Sleep (ms) | Delta (ms) | Ratio |",
     "|---:|---:|---:|---:|---:|",
     ...report.injectedRttBatching.tiers.map(
-      (t) => `| ${t.rttMs}ms | ${t.singleStepMs} | ${t.batchedMs} | ${t.savedMs} | **${t.speedupFactor}x** |`,
+      (t) => `| ${t.rttMs}ms | ${t.singleStepMs} | ${t.batchedMs} | ${t.savedMs} | ${t.speedupFactor}x |`,
     ),
     "",
     `- Snapshot compact tokens: median=${report.snapshotTokens.median} (min=${report.snapshotTokens.min}, max=${report.snapshotTokens.max})`,

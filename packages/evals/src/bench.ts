@@ -2,7 +2,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { release as osRelease } from "node:os";
 import { dirname } from "node:path";
-import type { ActionStep, RenderProfile } from "@belljar/contracts";
+import type { ActionStep, BootMode, RenderProfile } from "@belljar/contracts";
 import { isProcessAlive, LocalLeaseProvider } from "@belljar/engine";
 import { percentile, runWarmPoolBenchmark } from "@belljar/engine/internal";
 import { createBrowser } from "@belljar/sdk";
@@ -53,12 +53,21 @@ async function runLocalLifecycleBench(
     for (let i = 0; i < runs; i++) {
       if (provider.warmCount === 0) {
         await provider.warmup(renderProfile, 1);
+        const refillDeadline = Date.now() + 10_000;
+        while (
+          provider.warmCount === 0 &&
+          provider.getAdmissionSnapshot().slots.inFlight > 0 &&
+          Date.now() < refillDeadline
+        ) {
+          await sleepMs(25);
+        }
       }
 
       const deadlineMs = Date.now() + 15_000;
       const t0 = performance.now();
       let leaseId: string | null = null;
       let generation = 0;
+      let bootMode: BootMode | undefined;
       let createMs: number | undefined;
       let attachMs: number | undefined;
       let navigateMs: number | undefined;
@@ -77,9 +86,10 @@ async function runLocalLifecycleBench(
         );
         if (!acquired.ok) throw new Error(acquired.reason);
 
-        const { lease, controlToken } = await provider.ready(acquired);
+        const { lease, receipt, controlToken } = await provider.ready(acquired);
         leaseId = lease.leaseId;
         generation = lease.generation;
+        bootMode = receipt.bootMode;
         const tCreate = performance.now();
         createMs = Math.max(1, Math.round(tCreate - t0));
 
@@ -104,6 +114,7 @@ async function runLocalLifecycleBench(
         outcomes.push({
           attempt: i + 1,
           ok: true,
+          bootMode,
           createMs,
           attachMs,
           navigateMs,
@@ -124,6 +135,7 @@ async function runLocalLifecycleBench(
           ok: false,
           timedOut: /timeout|expired/i.test(msg),
           error: msg,
+          ...(bootMode !== undefined ? { bootMode } : {}),
           ...(createMs !== undefined ? { createMs } : {}),
           ...(attachMs !== undefined ? { attachMs } : {}),
           ...(navigateMs !== undefined ? { navigateMs } : {}),
@@ -297,6 +309,56 @@ async function runThroughputAndRttBench(sessions = 5): Promise<{
   };
 }
 
+function buildAttemptRows(
+  poolSamples: Awaited<ReturnType<typeof runWarmPoolBenchmark>>["samples"],
+  lifecycleAttempts: readonly BenchResults.LifecycleRunOutcome[],
+  throughputAttempts: readonly BenchResults.ThroughputSessionOutcome[],
+): BenchResults.BenchAttemptRow[] {
+  return [
+    ...poolSamples.map((s) => ({
+      suite: "warm_pool" as const,
+      attempt: s.iteration,
+      ok: true,
+      durationMs: s.totalAcquireToFirstNavMs,
+      detail: {
+        bootMode: s.bootMode,
+        acquireMs: s.acquireMs,
+        readyMs: s.readyMs,
+        openControlMs: s.openControlMs,
+        firstNavMs: s.firstNavMs,
+      },
+    })),
+    ...lifecycleAttempts.map((a, idx) => ({
+      suite: "local_lifecycle" as const,
+      attempt: a.attempt ?? idx + 1,
+      ok: a.ok,
+      ...(a.timedOut ? { timedOut: true } : {}),
+      durationMs: a.totalMs,
+      ...(a.error ? { error: a.error } : {}),
+      detail: {
+        ...(a.bootMode !== undefined ? { bootMode: a.bootMode } : {}),
+        ...(a.createMs !== undefined ? { createMs: a.createMs } : {}),
+        ...(a.attachMs !== undefined ? { attachMs: a.attachMs } : {}),
+        ...(a.navigateMs !== undefined ? { navigateMs: a.navigateMs } : {}),
+        ...(a.releaseMs !== undefined ? { releaseMs: a.releaseMs } : {}),
+      },
+    })),
+    ...throughputAttempts.map((a, idx) => ({
+      suite: "local_throughput" as const,
+      attempt: a.attempt ?? idx + 1,
+      ok: a.ok,
+      ...(a.timedOut ? { timedOut: true } : {}),
+      durationMs: a.elapsedMs,
+      ...(a.error ? { error: a.error } : {}),
+      detail: {
+        actionsAttempted: a.actionsAttempted,
+        actionsCompleted: a.actionsCompleted,
+        ...(a.screenshotMs !== undefined ? { screenshotMs: a.screenshotMs } : {}),
+      },
+    })),
+  ];
+}
+
 export async function runBenchmark(
   options: { iterations?: number; baselinePath?: string; outPath?: string } = {},
 ): Promise<BenchResults.BenchReport> {
@@ -360,48 +422,20 @@ export async function runBenchmark(
     oracleHighDiffsAfterRuntime: oraclePost.summary.bySeverity.high,
   });
 
-  const attempts: BenchResults.BenchAttemptRow[] = [
-    ...poolBench.samples.map((s) => ({
-      suite: "warm_pool" as const,
-      attempt: s.iteration,
-      ok: true,
-      durationMs: s.totalAcquireToFirstNavMs,
-      detail: {
-        bootMode: s.bootMode,
-        acquireMs: s.acquireMs,
-        readyMs: s.readyMs,
-        openControlMs: s.openControlMs,
-        firstNavMs: s.firstNavMs,
-      },
-    })),
-    ...lifecycleBench.report.attempts.map((a, idx) => ({
-      suite: "local_lifecycle" as const,
-      attempt: a.attempt ?? idx + 1,
-      ok: a.ok,
-      ...(a.timedOut ? { timedOut: true } : {}),
-      durationMs: a.totalMs,
-      ...(a.error ? { error: a.error } : {}),
-      detail: {
-        ...(a.createMs !== undefined ? { createMs: a.createMs } : {}),
-        ...(a.attachMs !== undefined ? { attachMs: a.attachMs } : {}),
-        ...(a.navigateMs !== undefined ? { navigateMs: a.navigateMs } : {}),
-        ...(a.releaseMs !== undefined ? { releaseMs: a.releaseMs } : {}),
-      },
-    })),
-    ...throughputAndRtt.throughput.attempts.map((a, idx) => ({
-      suite: "local_throughput" as const,
-      attempt: a.attempt ?? idx + 1,
-      ok: a.ok,
-      ...(a.timedOut ? { timedOut: true } : {}),
-      durationMs: a.elapsedMs,
-      ...(a.error ? { error: a.error } : {}),
-      detail: {
-        actionsAttempted: a.actionsAttempted,
-        actionsCompleted: a.actionsCompleted,
-        ...(a.screenshotMs !== undefined ? { screenshotMs: a.screenshotMs } : {}),
-      },
-    })),
-  ];
+  const attempts = buildAttemptRows(
+    poolBench.samples,
+    lifecycleBench.report.attempts,
+    throughputAndRtt.throughput.attempts,
+  );
+  const warmPoolHitRatePct =
+    poolBench.samples.length === 0
+      ? 0
+      : Number(
+          (
+            (poolBench.samples.filter((s) => s.bootMode === "warm_pool").length / poolBench.samples.length) *
+            100
+          ).toFixed(2),
+        );
 
   const report: BenchResults.BenchReport = {
     generatedAt: new Date().toISOString(),
@@ -412,6 +446,7 @@ export async function runBenchmark(
     engineVersion: poolBench.engineVersion,
     engineDigest: browser.engineInfo?.digest ?? "unknown",
     iterations,
+    warmPoolHitRatePct,
     warmReadyMs: warmReadySummary,
     warmAcquireToFirstNavMs: warmNavSummary,
     snapshotMs: BenchResults.summarizeLatency(snapshotSamples),
