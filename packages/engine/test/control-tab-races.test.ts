@@ -20,6 +20,8 @@ async function fakeTabs() {
   const sent: Sent[] = [];
   const held = new Map<string, Array<() => void>>();
   const holding = new Set<string>();
+  /** `method:targetId` pairs Chrome rejects; targets outside A/B/C never exist. */
+  const failing = new Set<string>();
   let deliver: ((raw: string) => void) | undefined;
   const reply = (msg: Sent): Reply => {
     const sid = msg.sessionId;
@@ -60,8 +62,15 @@ async function fakeTabs() {
     send(raw: string) {
       const msg = JSON.parse(raw) as Sent;
       sent.push(msg);
+      const targetId = msg.params?.targetId as string | undefined;
+      const missing =
+        msg.method === "Target.getTargetInfo" && targetId && !["A", "B", "C"].includes(targetId);
       const respond = () =>
-        Promise.resolve(reply(msg)).then((result) => deliver?.(JSON.stringify({ id: msg.id, result })));
+        missing || failing.has(`${msg.method}:${targetId}`)
+          ? deliver?.(
+              JSON.stringify({ id: msg.id, error: { code: -32000, message: `No target ${targetId}` } }),
+            )
+          : Promise.resolve(reply(msg)).then((result) => deliver?.(JSON.stringify({ id: msg.id, result })));
       if (!holding.has(msg.method)) {
         queueMicrotask(respond);
         return;
@@ -107,6 +116,12 @@ async function fakeTabs() {
     sent,
     tabChanges,
     hold: (method: string) => holding.add(method),
+    fail: (method: string, targetId: string) => failing.add(`${method}:${targetId}`),
+    /** The session the next `navigate` dispatches `Page.navigate` on. */
+    navigatedSession: async () => {
+      await control.navigate(URL_A, { waitUntil: "commit" });
+      return sent.filter((m) => m.method === "Page.navigate").at(-1)?.sessionId;
+    },
     /** Targets of every `Target.activateTarget` sent, in wire order. */
     activations: () =>
       sent.filter((m) => m.method === "Target.activateTarget").map((m) => m.params?.targetId),
@@ -120,7 +135,7 @@ async function fakeTabs() {
       for (let i = 0; i < 100 && (held.get(method)?.length ?? 0) < count; i++) await flush();
       expect(held.get(method)?.length ?? 0).toBe(count);
     },
-    emit: (method: string, params: Record<string, unknown>, sessionId: string) =>
+    emit: (method: string, params: Record<string, unknown>, sessionId?: string) =>
       deliver?.(JSON.stringify({ method, params, sessionId })),
     document: (sessionId: string, status: number, frameId?: string) =>
       deliver?.(
@@ -244,8 +259,54 @@ describe("ControlState fences tab state by session and epoch", () => {
     expect(t.activations()).toEqual(["B", "C"]);
     expect(t.bridge.sessionId).toBe("sess-C");
     expect((await t.control.listTabs()).find((tab) => tab.active)?.targetId).toBe("C");
+    expect(await t.navigatedSession()).toBe("sess-C");
     await t.control.close();
   });
+
+  test("a failed switch before its activation cannot strand an activation Chrome already acked", async () => {
+    const t = await fakeTabs();
+    t.hold("Target.activateTarget");
+    const toB = t.control.switchTab("B");
+    await t.waitHeld("Target.activateTarget");
+    const missing = await t.control
+      .switchTab("nonexistent")
+      .catch((error: { reason?: string }) => error.reason);
+    expect(missing).toBe("tab_not_found");
+    await t.release("Target.activateTarget");
+
+    expect((await toB).active).toBe(true);
+    expect(t.activations()).toEqual(["B"]);
+    expect((await t.control.listTabs()).find((tab) => tab.active)?.targetId).toBe("B");
+    expect(t.bridge.sessionId).toBe("sess-B");
+    expect(await t.navigatedSession()).toBe("sess-B");
+    await t.control.close();
+  });
+
+  for (const [name, detach, reject, expected] of [
+    ["rejected and detached", true, true, /No target B/],
+    ["rejected while attached", false, true, /No target B/],
+    ["acked after detach", true, false, /detached before activation/],
+  ] as const) {
+    test(`a switch whose activation is ${name} leaves the previous tab active`, async () => {
+      const t = await fakeTabs();
+      t.hold("Target.activateTarget");
+      if (reject) t.fail("Target.activateTarget", "B");
+      const toB = t.control.switchTab("B").then(
+        () => "switched",
+        (error: Error) => error.message,
+      );
+      await t.waitHeld("Target.activateTarget");
+      if (detach) t.emit("Target.detachedFromTarget", { sessionId: "sess-B", targetId: "B" });
+      await t.release("Target.activateTarget");
+
+      expect(await toB).toMatch(expected);
+      expect((await t.control.listTabs()).find((tab) => tab.active)?.targetId).toBe("A");
+      expect(t.bridge.sessionId).toBe("sess-A");
+      expect(t.tabChanges).toEqual([]);
+      expect(await t.navigatedSession()).toBe("sess-A");
+      await t.control.close();
+    });
+  }
 
   test("switching tabs during async URL validation never navigates the new tab", async () => {
     const t = await fakeTabs();

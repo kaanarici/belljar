@@ -17,6 +17,11 @@ const REFS_PAGE = `
   <input id="q" aria-label="Search orders">
   <div id="note" contenteditable="true">Draft</div>`;
 
+/** Each Renew button records the row it actually hit; rows are re-rendered from the test. */
+const ROWS_PAGE = `<table><tbody id="rows"></tbody></table>`;
+const rowHtml = (name: string) =>
+  `<tr><td>${name}</td><td><button onclick="document.body.dataset.writes = (document.body.dataset.writes || '') + this.closest('tr').cells[0].textContent + ','">Renew</button></td></tr>`;
+
 describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
   let mainServer: ReturnType<typeof Bun.serve>;
   let frameServer: ReturnType<typeof Bun.serve>;
@@ -35,6 +40,7 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
       hostname: "127.0.0.1",
       fetch(req) {
         if (new URL(req.url).pathname === "/refs") return html(REFS_PAGE);
+        if (new URL(req.url).pathname === "/rows") return html(ROWS_PAGE);
         return html(
           `<p>outer</p><iframe id="child" src="${frameOrigin}/inner" width="300" height="200" style="margin:40px;border:5px solid #000;padding:3px"></iframe>`,
         );
@@ -126,6 +132,64 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
         ok: true,
         value: "Draft hello",
       });
+    });
+  }, 30_000);
+
+  /** Renders Acme then Beta, snapshots, and returns Acme's Renew ref plus helpers to click it and re-render. */
+  async function acmeRenewRef(control: QuietBrowserControl) {
+    await control.navigate(`${mainOrigin}/rows`, { waitUntil: "load", timeoutMs: 10_000 });
+    const rebuild = (names: string[]) =>
+      control.evaluateIsolated(
+        `document.getElementById("rows").innerHTML = ${JSON.stringify(names.map(rowHtml).join(""))}`,
+      );
+    await rebuild(["Acme", "Beta"]);
+    const snap = await control.evaluateIsolated<RawSnapshotResult>(
+      buildSnapshotExpression({ interactive: true }, { refs: "owner", snapshotId: 1 }),
+    );
+    const renew = Object.values(snap.nodes).filter((n) => n.name === "Renew");
+    expect(renew.length).toBe(2);
+    const ref = renew[0]?.ref ?? "";
+    const click = () =>
+      control.evaluateIsolated<{ ok: boolean; reason?: string }>(`(() => {
+        ${ISOLATED_PRISTINE_DOM_HELPERS}
+        const r = __belljarResolvePinned(${JSON.stringify(ref)}, 1);
+        if (!r.ok) return { ok: false, reason: r.reason };
+        r.entry.el.click();
+        return { ok: true };
+      })()`);
+    const writes = () => control.evaluateIsolated<string>(`document.body.dataset.writes || ""`);
+    return { click, writes, rebuild };
+  }
+
+  test("a ref to a recycled table row is refused once that node shows another row", async () => {
+    await withControl(async (control) => {
+      const { click, writes } = await acmeRenewRef(control);
+      expect(await click()).toEqual({ ok: true });
+      expect(await writes()).toBe("Acme,");
+
+      // Index-keyed re-render: the rows swap text in place and keep their Renew nodes.
+      await control.evaluateIsolated(`(() => {
+        const rows = document.getElementById("rows").rows;
+        rows[0].cells[0].textContent = "Beta";
+        rows[1].cells[0].textContent = "Acme";
+      })()`);
+      expect(await click()).toEqual({ ok: false, reason: "stale_snapshot" });
+      expect(await writes()).toBe("Acme,");
+    });
+  }, 30_000);
+
+  test("a ref to a rebuilt, re-sorted row follows its row and never another row's duplicate", async () => {
+    await withControl(async (control) => {
+      const { click, writes, rebuild } = await acmeRenewRef(control);
+      await rebuild(["Beta", "Acme"]);
+      expect(await click()).toEqual({ ok: true });
+      expect(await writes()).toBe("Acme,");
+
+      await rebuild(["Beta"]);
+      expect((await click()).ok).toBe(false);
+      await rebuild(["Beta", "Acme", "Acme"]);
+      expect(await click()).toEqual({ ok: false, reason: "ambiguous_ref" });
+      expect(await writes()).toBe("Acme,");
     });
   }, 30_000);
 

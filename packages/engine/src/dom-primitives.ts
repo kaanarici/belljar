@@ -343,6 +343,32 @@ const __pLabelFor = (el, maxLen = 120) => {
   return __pClean(__pText(el), maxLen);
 };
 
+const __P_ROW_TAGS = new Set(["TR", "LI", "ARTICLE"]);
+const __P_ROW_ROLES = new Set(["row", "listitem", "option"]);
+/** Row text without form-control values or contenteditable text, which typing changes. */
+const __pRowText = (node, out) => {
+  const children = __pChildNodes(node);
+  for (let i = 0; i < children.length && out.length < 640; i++) {
+    const child = children[i];
+    const nt = __belljarP.nodeType ? __belljarP.nodeType.call(child) : child.nodeType;
+    if (nt === 3) out.push((__belljarP.nodeValue ? __belljarP.nodeValue.call(child) : child.nodeValue) || "");
+    else if (nt === 1 && !__P_LABEL_CONTROLS.has(__pTag(child)) && __pAttr(child, "contenteditable") !== "true") {
+      __pRowText(child, out);
+    }
+  }
+  return out;
+};
+/** Text of the nearest enclosing row or list item in the element's own root, or "" outside any row. */
+const __pRowContext = (el) => {
+  let cur = __belljarP.parentNode ? __belljarP.parentNode.call(el) : el.parentNode;
+  while (cur && (__belljarP.nodeType ? __belljarP.nodeType.call(cur) : cur.nodeType) === 1) {
+    const role = (__pAttr(cur, "role") || "").toLowerCase();
+    if (__P_ROW_TAGS.has(__pTag(cur)) || __P_ROW_ROLES.has(role)) return __pClean(__pRowText(cur, []).join(" "), 160);
+    cur = __belljarP.parentNode ? __belljarP.parentNode.call(cur) : cur.parentNode;
+  }
+  return "";
+};
+
 const __belljarViewportRect = (entry) => {
   const r = __pRect(entry.el);
   let ox = 0;

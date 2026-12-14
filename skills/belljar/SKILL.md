@@ -45,7 +45,6 @@ belljar browse back
 belljar browse scroll 600
 belljar browse dialog accept            # accept the NEXT dialog only, then dismiss (--persist keeps accepting, --text fills a prompt)
 belljar browse dialogs                  # list auto-handled dialogs
-belljar browse act '{"op":"upload","target":"@e5","files":["/abs/path/report.pdf"]}'
 belljar browse status                   # lease, readOnly, handoff state, tabs, unsupported features
 belljar browse capabilities             # transport, role, readOnly, and which features browse can invoke
 belljar browse close
@@ -100,9 +99,9 @@ The value is resolved only on its allowed origins, redacted from receipts, snaps
 
 ## Native dialogs, uploads, cookies
 
-- `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. Default is dismiss (and accept `beforeunload`). A policy applies only to **future** dialogs: arm it before the step that opens one. Use `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (next dialog only, then dismiss), or a local handler `(d) => ({ accept: true, promptText: "Ada" })`. `belljar browse dialog accept [--text "Ada"]` and MCP `browser_dialog` `action: "accept"` are one-shot by default; add `--persist` or `persist: true` to keep accepting. Read what happened with `await session.dialogs()` or `belljar browse dialogs`.
+- `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. Default is dismiss (and accept `beforeunload`). A policy applies only to **future** dialogs: arm it before the step that opens one. Use `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (next dialog only, then dismiss), or a local handler `(d) => ({ accept: true, promptText: "Ada" })`. `belljar browse dialog accept [--text "Ada"]` and MCP `browser_dialog` `action: "accept"` are one-shot by default; add `--persist` or `persist: true` to keep accepting. A one-shot accept (`once: true`) disarms back to dismiss when the next action or batch ends, even if no dialog fired or the action was refused (for example `stale_snapshot` or `controller_busy`), so arm it right before the step that opens the dialog. Read what happened with `await session.dialogs()` or `belljar browse dialogs`.
 - Migration: `dialogs()` and `setDialogPolicy()` are async. Before: `session.setDialogPolicy("accept"); session.dialogs()`. After: `await session.setDialogPolicy("accept"); await session.dialogs()`.
-- Uploads read only from allowed roots: `browser.open({ allow, uploadRoots: ["/abs/dir"] })`. Paths outside them, or with `..`, are refused.
+- Uploads read only from allowed roots: `browser.open({ allow, uploadRoots: ["/abs/dir"] })`. Paths outside them, or with `..`, are refused. `upload` steps need SDK `uploadRoots`; `belljar browse` and MCP sessions configure no upload roots, so they refuse every upload.
 - `session.cookieHeader(url)` returns the `Cookie` header the browser would send (for credentialed replay).
 
 ## Login walls and humans

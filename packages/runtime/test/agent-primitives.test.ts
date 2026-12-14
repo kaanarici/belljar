@@ -18,6 +18,10 @@ const PAGES: Record<string, (other: string) => string> = {
     <button id="a" onclick="alert('hi'); out.textContent = 'alerted'">Alert</button>
     <button id="t" onclick="out.textContent = 'twice:' + confirm('First?') + ':' + confirm('Second?')">Twice</button>
     <output id="out"></output>`,
+  "/danger":
+    () => `<button onclick="if (confirm('Delete all 12 items?')) { fetch('/delete', { method: 'POST' });
+      out.textContent = 'deleted' } else out.textContent = 'kept'">Delete all</button>
+    <button onclick="out.textContent = 'noted'">Note</button><output id="out"></output>`,
   "/hover": () => `<nav><button onmouseenter="sub.hidden = false">Products</button>
     <div id="sub" hidden><a href="#laptops">Laptops</a></div></nav>`,
   "/one": () => `<h1>One</h1><a href="/two">Go two</a>`,
@@ -56,12 +60,18 @@ describe("agent primitives on real Chrome", () => {
   let uploadDir: string;
   let outsideDir: string;
   const collected: string[] = [];
+  let deletes = 0;
   const exfil: ExfilAttemptEvent[] = [];
   const vault = new SecretVault();
 
   beforeAll(async () => {
     srv = http.createServer((req, res) => {
       const path = new URL(req.url ?? "/", "http://x").pathname;
+      if (path === "/delete") {
+        deletes += 1;
+        res.end("ok");
+        return;
+      }
       if (path === "/collect") {
         req.resume();
         req.on("end", () => {
@@ -197,6 +207,34 @@ describe("agent primitives on real Chrome", () => {
     await session.act({ op: "click", target: twice });
     expect(await outText()).toBe("twice:true:true");
     await session.setDialogPolicy("dismiss");
+  });
+
+  test("a one-shot accept expires after the next act or run, even a refused one", async () => {
+    await session.goto(`${origin}/danger`);
+    const snap = await session.snapshot();
+    const del = ref(snap, "button", "Delete all");
+    const brief = (r: { dialogs?: { message: string; handledAction: string }[] }) =>
+      r.dialogs?.map((d) => `${d.message}:${d.handledAction}`);
+
+    await session.setDialogPolicy({ accept: true, once: true });
+    const refused = await session.act({ op: "click", target: del, snapshotId: snap.snapshotId + 1_000 });
+    expect(refused).toMatchObject({ ok: false, effect: "refused", evidence: { reason: "stale_snapshot" } });
+    expect(refused.dialogs).toBeUndefined();
+    expect(brief(await session.act({ op: "click", target: del }))).toEqual([
+      "Delete all 12 items?:dismissed",
+    ]);
+    expect(await outText()).toBe("kept");
+
+    // A run() that opens no dialog spends the one-shot accept too.
+    await session.setDialogPolicy({ accept: true, once: true });
+    const quiet = await session.run([{ op: "click", target: ref(snap, "button", "Note") }]);
+    expect(quiet.ok).toBe(true);
+    expect(quiet.dialogs).toBeUndefined();
+    expect(brief(await session.run([{ op: "click", target: del }]))).toEqual([
+      "Delete all 12 items?:dismissed",
+    ]);
+    expect(await outText()).toBe("kept");
+    expect(deletes).toBe(0);
   });
 
   test("hover opens a hover menu; back and forward walk history", async () => {

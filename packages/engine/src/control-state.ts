@@ -140,6 +140,7 @@ export class ControlState {
   #sessionId: string;
   #epoch = 0;
   #switchSeq = 0;
+  #activationSeq = 0;
   #activeTargetId?: string;
   #browserContextId?: string;
   #fetchPatterns: readonly FetchPattern[];
@@ -240,7 +241,7 @@ export class ControlState {
     return ticket.epoch === this.#epoch && ticket.sessionId === this.#sessionId;
   }
 
-  /** Starts a tab switch; only the most recently started one may activate. */
+  /** Starts a tab switch; only the most recently started one may send `Target.activateTarget`. */
   beginTabSwitch(): number {
     return ++this.#switchSeq;
   }
@@ -250,18 +251,18 @@ export class ControlState {
     this.tabSessions.set(targetId, sessionId);
   }
 
-  /** Whether switch `switchSeq` may still act (in Chrome or here); throws once close began. */
-  isCurrentSwitch(switchSeq: number): boolean {
+  /** Numbers the activation switch `switchSeq` is about to send; `undefined` once superseded or closing. */
+  claimActivation(switchSeq: number): number | undefined {
     if (this.#closing || this.#closed) throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
-    return switchSeq === this.#switchSeq;
+    return switchSeq === this.#switchSeq ? ++this.#activationSeq : undefined;
   }
 
-  /**
-   * The only writer of the active tab. Refused once close begins; a no-op for a switch superseded by a later
-   * one. A session change bumps the epoch and drops the previous tab's main-document facts.
-   */
-  activateTab(targetId: string, sessionId: string, switchSeq: number): void {
-    if (!this.isCurrentSwitch(switchSeq)) return;
+  /** Sole active-tab writer: commits the newest acked activation of a still-attached tab; resets tab facts. */
+  activateTab(targetId: string, sessionId: string, activationSeq: number): void {
+    if (this.#closing || this.#closed) throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
+    if (activationSeq !== this.#activationSeq) return;
+    const attached = this.ownedSessions.has(sessionId) && this.tabSessions.get(targetId) === sessionId;
+    if (!attached) throw new TabError("tab_not_found", `tab ${targetId} detached before activation`);
     this.#activeTargetId = targetId;
     if (sessionId === this.#sessionId) return;
     const previous = this.#sessionId;

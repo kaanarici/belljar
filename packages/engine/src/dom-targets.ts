@@ -221,6 +221,14 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
       if (relabel) {
         return { ok: false, reason: "stale_snapshot", detail: "Node for " + target + " changed in place: " + relabel };
       }
+      // Index-keyed or virtualized lists recycle the same node for another row: the row, not the node, is the target.
+      if (rec.rowContext && __pRowContext(rec.el) !== rec.rowContext) {
+        return {
+          ok: false,
+          reason: "stale_snapshot",
+          detail: "Row for " + target + ' changed in place: "' + rec.rowContext + '" became "' + __pRowContext(rec.el) + '"',
+        };
+      }
       return { ok: true, entry: { el: rec.el, frameChain: rec.frameChain }, rerenderSurvived: false };
     }
     // Re-render survival: look up by structural signature (role::name::nth) with strict count guard!
@@ -281,7 +289,19 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
         detail: "Node for " + target + " (" + rec.signature + ") was detached and no replacement exists",
       };
     }
-    const expectedCount = usedCompatibleFallback ? 1 : rec.expectedCount;
+    // A row-bound ref rebinds only within its own row, never by DOM position among re-sorted or rebuilt rows.
+    if (rec.rowContext) {
+      matches = matches.filter((m) => __pRowContext(m.el) === rec.rowContext);
+      if (matches.length !== 1) {
+        return {
+          ok: false,
+          reason: matches.length === 0 ? "node_detached" : "ambiguous_ref",
+          detail:
+            "Node for " + target + " (" + rec.signature + ") has " + matches.length + ' replacements in row "' + rec.rowContext + '"',
+        };
+      }
+    }
+    const expectedCount = usedCompatibleFallback || rec.rowContext ? 1 : rec.expectedCount;
     if (matches.length !== expectedCount) {
       return {
         ok: false,
@@ -297,7 +317,7 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
           matches.length,
       };
     }
-    const replacement = matches[usedCompatibleFallback ? 0 : rec.nth];
+    const replacement = matches[usedCompatibleFallback || rec.rowContext ? 0 : rec.nth];
     if (!replacement || !__pConnected(replacement.el)) {
       return {
         ok: false,

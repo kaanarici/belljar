@@ -98,9 +98,16 @@ Both `belljar-daemon` and `belljar-router` expose:
 
 Both have zero npm dependencies, so `bun add ./belljar-*.tgz` or `npm install ./belljar-*.tgz` works offline. Remove them with `bun remove belljar @belljar/sdk` after `belljar daemon stop`.
 
+## Build pairing and rollback
+
+- Run the CLI, SDK, daemon and router from one build. Match them by a clean `belljarCommit` (no `-dirty` suffix) from each staged `package.json` or the `SHA256SUMS.txt` header; a matching version number alone is not enough.
+- Drain before replacing a daemon or router: `POST /v1/admin/drain?graceMs=<ms>`, wait until active leases reach zero, then stop the process. Replacing a host with live leases cuts those sessions off.
+- Roll back as a unit. Revert callers (CLI, SDK, MCP clients) together with the daemon and router, and restore the SQLite intent file or Postgres intent table from the same point, so no store holds rows written by a newer build.
+- `capabilities()` reports what one session can do on this build. It does not negotiate versions, so never use it to decide whether a mixed-version client and server will interoperate on the wire.
+
 ## Upgrading clients
 
-`session.dialogs()` and `session.setDialogPolicy()` are async. Change `session.setDialogPolicy("accept")` to `await session.setDialogPolicy("accept")` and `session.dialogs()` to `await session.dialogs()`. A dialog policy applies to future dialogs only and queues behind in-flight actions. `belljar browse dialog accept` and MCP `browser_dialog` `accept` now answer just the next dialog; pass `--persist` or `persist: true` for the old keep-accepting behavior.
+`session.dialogs()` and `session.setDialogPolicy()` are async. Change `session.setDialogPolicy("accept")` to `await session.setDialogPolicy("accept")` and `session.dialogs()` to `await session.dialogs()`. A dialog policy applies to future dialogs only and queues behind in-flight actions. `belljar browse dialog accept` and MCP `browser_dialog` `accept` now answer just the next dialog and disarm when the next action ends, even if no dialog fired or the action was refused; pass `--persist` or `persist: true` for the old keep-accepting behavior.
 
 ## Packaging (`deploy/`)
 

@@ -973,4 +973,59 @@ describe("MCP dialogs and read-only egress (real Chrome)", () => {
       fixture.close();
     }
   }, 60_000);
+
+  test("browser_dialog accept disarms after the next browser_act, even a refused one", async () => {
+    let deletes = 0;
+    const fixture = http.createServer((req, res) => {
+      if (req.method === "POST") {
+        deletes += 1;
+        res.end("ok");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(`<!doctype html><html><head><title>Danger</title></head><body>
+        <button id="d" type="button" onclick="if (confirm('Delete all 12 items?')) { fetch('/d', { method: 'POST' }); out.textContent = 'deleted' } else out.textContent = 'kept'">Delete all</button>
+        <div id="out">idle</div>
+      </body></html>`);
+    });
+    fixture.listen(0, "127.0.0.1");
+    await once(fixture, "listening");
+    const origin = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
+    const handler = createMcpHandler({ allowLoopbackEgress: true });
+    let id = 0;
+    const call = async (name: string, args: unknown) =>
+      toolJson(
+        (await handler.handle({
+          jsonrpc: "2.0",
+          id: ++id,
+          method: "tools/call",
+          params: { name, arguments: args },
+        })) as RpcReply,
+      );
+    try {
+      const { sessionId } = await call("browser_open", { url: `${origin}/`, allow: [origin] });
+      await call("browser_dialog", { sessionId, action: "accept" });
+      const refused = await call("browser_act", {
+        sessionId,
+        steps: [{ op: "click", target: "#d", snapshotId: 9_999 }],
+      });
+      expect(refused).toMatchObject({ ok: false, steps: [{ ok: false, effect: "refused" }] });
+      expect(String((refused.steps as Array<{ error?: string }>)[0]?.error)).toContain("stale");
+      expect(refused.dialogs).toBeUndefined();
+      const next = await call("browser_act", {
+        sessionId,
+        steps: [
+          { op: "click", target: "#d" },
+          { op: "waitFor", text: "kept", timeoutMs: 5_000 },
+        ],
+      });
+      expect(next.dialogs).toMatchObject([
+        { type: "confirm", message: "Delete all 12 items?", handledAction: "dismissed" },
+      ]);
+      expect(deletes).toBe(0);
+    } finally {
+      await handler.close();
+      fixture.close();
+    }
+  }, 60_000);
 });

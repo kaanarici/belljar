@@ -223,6 +223,7 @@ export const INTERACTIVE_REF = `      if (interactive) {
           signature,
           formScope,
           compatScopeKey,
+          rowContext: __pRowContext(el),
           expectedCount: 0,
           expectedCompatibleCount: 0,
         });

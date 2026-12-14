@@ -28,7 +28,7 @@ type TabState = NavigationState &
     | "armFrameAutoAttach"
     | "addUnsubscriber"
     | "beginTabSwitch"
-    | "isCurrentSwitch"
+    | "claimActivation"
     | "adoptTab"
     | "activateTab"
     | "detachSession"
@@ -67,8 +67,8 @@ export async function openTab(ctx: TabState, url?: string): Promise<Contracts.Ta
 }
 
 /**
- * Makes an owned tab active; unknown or foreign targets fail closed with `TabError`. Concurrent switches
- * resolve to the last one started, and none commits once `close()` began.
+ * Makes an owned tab active; unknown, foreign or detached targets fail closed with `TabError`. Concurrent
+ * switches resolve to the last activation sent to Chrome, and none commits once `close()` began.
  */
 export async function switchTab(ctx: TabState, targetId: string): Promise<Contracts.TabInfo> {
   ctx.ensureOpen();
@@ -85,12 +85,12 @@ export async function switchTab(ctx: TabState, targetId: string): Promise<Contra
     await prepareTabSession(ctx, sessionId);
   }
   // One gate for Chrome and our state: a superseded switch must not move Chrome's focus after a newer one did.
-  if (!ctx.isCurrentSwitch(switchSeq)) return toTabInfo(ctx, info);
-  await ctx.cdp
-    .send("Target.activateTarget", { targetId })
-    .catch(() => debuglog("belljar")("control-tabs: Tab activation failed"));
+  const activationSeq = ctx.claimActivation(switchSeq);
+  if (activationSeq === undefined) return toTabInfo(ctx, info);
+  // Chrome's ack is the commit point: a rejection propagates and leaves the active tab unchanged.
+  await ctx.cdp.send("Target.activateTarget", { targetId });
   ctx.ensureOpen();
-  ctx.activateTab(targetId, sessionId, switchSeq);
+  ctx.activateTab(targetId, sessionId, activationSeq);
   return toTabInfo(ctx, info);
 }
 

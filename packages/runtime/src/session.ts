@@ -9,6 +9,7 @@ import * as Executor from "./executor.ts";
 import { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 import { executeSandboxedScript } from "./script.ts";
 import { SessionResources } from "./session-resources.ts";
+import { returnSnapshotOptions, throwIfAborted, withOptionsExpect } from "./session-steps.ts";
 import { captureSnapshot, SnapshotTracker } from "./snapshot.ts";
 import { assertSnapshotBudget } from "./snapshot-budget.ts";
 import { TraceRecorder } from "./trace.ts";
@@ -69,6 +70,7 @@ export class RuntimeSession extends SessionResources {
   private tracing?: { recorder: TraceRecorder; exchangeCursor: number; credentialed: boolean };
   private turnTail: Promise<void> = Promise.resolve();
   private turnActive = false;
+  private dialogPolicyExpiresAfterAction = false;
 
   constructor(control: Contracts.BrowserControl, options: RuntimeSessionOptions = {}) {
     super(control);
@@ -190,6 +192,20 @@ export class RuntimeSession extends SessionResources {
     return prev.then(run);
   }
 
+  /** A one-shot dialog accept never outlives the next action, even one that was refused or threw. */
+  private withActionTurn<T>(fn: () => Promise<T>): Promise<T> {
+    return this.withTurn(async () => {
+      try {
+        return await fn();
+      } finally {
+        if (this.dialogPolicyExpiresAfterAction) {
+          this.dialogPolicyExpiresAfterAction = false;
+          this.control.setDialogPolicy?.("dismiss");
+        }
+      }
+    });
+  }
+
   goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {
     return this.withTurn(async () => {
       using _input = this.handoffCtrl.beginInput();
@@ -270,8 +286,9 @@ export class RuntimeSession extends SessionResources {
 
   /**
    * How later dialogs are answered; the default dismisses them (and accepts `beforeunload`). A fixed
-   * `{ accept, promptText, once }` decision is the serializable form the daemon wire carries. Queued as a
-   * turn, so it never changes how an in-flight action's dialogs are answered.
+   * `{ accept, promptText, once }` decision is the serializable form the daemon wire carries; a `once`
+   * accept reverts to dismiss when the next act()/run() ends, even if no dialog fired or it was refused.
+   * Queued as a turn, so it never changes how an in-flight action's dialogs are answered.
    */
   setDialogPolicy(
     policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
@@ -279,6 +296,7 @@ export class RuntimeSession extends SessionResources {
     return this.withTurn(async () => {
       if (!this.control.setDialogPolicy) throw new Error("Dialog policy needs a CDP-backed browser control");
       this.control.setDialogPolicy(toDialogPolicy(policy));
+      this.dialogPolicyExpiresAfterAction = typeof policy === "object" && policy.once === true;
     });
   }
 
@@ -330,7 +348,7 @@ export class RuntimeSession extends SessionResources {
   }
 
   act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
-    return this.withTurn(async () => {
+    return this.withActionTurn(async () => {
       if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
         return refusedActReceipt(this.control, step, "controller_busy", "Session is paused for handoff");
       }
@@ -361,7 +379,7 @@ export class RuntimeSession extends SessionResources {
     steps: readonly Contracts.ActionStep[],
     options?: Contracts.BatchRunOptions,
   ): Promise<Contracts.BatchActionReceipt> {
-    return this.withTurn(async () => {
+    return this.withActionTurn(async () => {
       if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
         return refusedBatchReceipt(this.control, "controller_busy", "Session is paused for handoff");
       }
@@ -462,37 +480,4 @@ export class RuntimeSession extends SessionResources {
       this.secretVault,
     );
   }
-}
-
-function throwIfAborted(signal: AbortSignal | undefined, message: string): void {
-  if (signal?.aborted) throw Object.assign(new Error(message), { code: "aborted" });
-}
-
-type ExpectStep = Extract<
-  Contracts.ActionStep,
-  { op: "click" | "upload" | "fill" | "type" | "press" | "select" }
->;
-const EXPECT_OPS = new Set<string>([
-  "click",
-  "upload",
-  "fill",
-  "type",
-  "press",
-  "select",
-] satisfies ExpectStep["op"][]);
-
-/** The step `executeAction` actually runs: an options-level `expect` fills in where the op takes one. */
-function withOptionsExpect(
-  step: Contracts.ActionStep,
-  expect: Contracts.ActOptions["expect"],
-): Contracts.ActionStep {
-  if (!expect || !EXPECT_OPS.has(step.op)) return step;
-  const target = step as ExpectStep;
-  return target.expect ? target : { ...target, expect };
-}
-
-function returnSnapshotOptions(
-  options: Contracts.ActOptions | Contracts.BatchRunOptions,
-): Contracts.SnapshotOptions {
-  return { ...(options.returnSnapshotOptions ?? {}), diff: options.returnSnapshot === "diff" };
 }
