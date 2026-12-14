@@ -101,6 +101,8 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
             totalLines: 3,
             matchedLines: 1,
           }),
+          armedOneShotDialogGen: () => null,
+          expireOneShotDialog: async () => {},
           run: async (steps: Array<{ op: string }>, options?: Record<string, unknown>) => {
             log.runs.push({ session: index, steps, ...(options ? { options } : {}) });
             return {

@@ -273,3 +273,43 @@ describe("trace recording", () => {
     expect(navEvents[0]?.finalUrl).toBe("https://in-flight.test/");
   });
 });
+
+describe("one-shot dialog expiry", () => {
+  function dialogSession() {
+    const policies: unknown[] = [];
+    const gate = Promise.withResolvers<void>();
+    const control = fakeControl(() => gate.promise);
+    control.setDialogPolicy = (policy) => policies.push(policy);
+    return { session: new RuntimeSession(control), policies, release: () => gate.resolve() };
+  }
+
+  test("expires only the armed generation, never a persistent or newer queued policy", async () => {
+    const { session, policies, release } = dialogSession();
+    try {
+      await session.setDialogPolicy({ accept: true, once: true });
+      const first = session.armedOneShotDialogGen();
+      expect(first).not.toBeNull();
+      await session.setDialogPolicy({ accept: true });
+      expect(session.armedOneShotDialogGen()).toBeNull();
+      await session.expireOneShotDialog(first as number);
+      expect(policies).not.toContain("dismiss");
+
+      await session.setDialogPolicy({ accept: true, once: true });
+      const armed = session.armedOneShotDialogGen() as number;
+      const busy = session.goto("https://slow.test/");
+      const newer = session.setDialogPolicy({ accept: true, once: true });
+      const expired = session.expireOneShotDialog(armed);
+      release();
+      await Promise.all([busy, newer, expired]);
+      const latest = session.armedOneShotDialogGen();
+      expect(latest).toBeGreaterThan(armed);
+      expect(policies).not.toContain("dismiss");
+
+      await session.expireOneShotDialog(latest as number);
+      expect(session.armedOneShotDialogGen()).toBeNull();
+      expect(policies.at(-1)).toBe("dismiss");
+    } finally {
+      await session.close();
+    }
+  });
+});

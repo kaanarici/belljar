@@ -231,7 +231,7 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
       }
       return { ok: true, entry: { el: rec.el, frameChain: rec.frameChain }, rerenderSurvived: false };
     }
-    // Re-render survival: look up by structural signature (role::name::nth) with strict count guard!
+    // Re-render survival: look up by role and name, then require a provably unique replacement.
     let matches = __belljarCollectInteractiveByBaseSig(rec.baseSig);
     let usedCompatibleFallback = false;
     if (
@@ -282,48 +282,27 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
         };
       }
     }
-    if (matches.length === 0) {
-      return {
-        ok: false,
-        reason: "node_detached",
-        detail: "Node for " + target + " (" + rec.signature + ") was detached and no replacement exists",
-      };
-    }
-    // A row-bound ref rebinds only within its own row, never by DOM position among re-sorted or rebuilt rows.
-    if (rec.rowContext) {
-      matches = matches.filter((m) => __pRowContext(m.el) === rec.rowContext);
-      if (matches.length !== 1) {
+    // Rebind only to a node that is provably the same one: never by DOM position among look-alikes.
+    let replacement = usedCompatibleFallback ? matches[0] : null;
+    if (!replacement) {
+      const rowMatches = rec.rowContext ? matches.filter((m) => __pRowContext(m.el) === rec.rowContext) : [];
+      if (rec.expectedCount === 1 && matches.length === 1 && (!rec.rowContext || rowMatches.length === 1)) {
+        replacement = matches[0];
+      } else if (rec.rowContext && rec.expectedRowSigCount === 1 && rowMatches.length === 1) {
+        replacement = rowMatches[0];
+      } else {
         return {
           ok: false,
-          reason: matches.length === 0 ? "node_detached" : "ambiguous_ref",
+          reason: matches.length > 0 ? "ambiguous_ref" : "node_detached",
           detail:
-            "Node for " + target + " (" + rec.signature + ") has " + matches.length + ' replacements in row "' + rec.rowContext + '"',
+            "No unique replacement for " + target + " (" + rec.signature + "): " + matches.length +
+            " of " + rec.expectedCount + " look-alikes, " + rowMatches.length + " in its row of " +
+            (rec.expectedRowSigCount || 0),
         };
       }
     }
-    const expectedCount = usedCompatibleFallback || rec.rowContext ? 1 : rec.expectedCount;
-    if (matches.length !== expectedCount) {
-      return {
-        ok: false,
-        reason: "ambiguous_ref",
-        detail:
-          "Ambiguous re-render for " +
-          target +
-          " (" +
-          rec.baseSig +
-          "): expected " +
-          expectedCount +
-          " matches, found " +
-          matches.length,
-      };
-    }
-    const replacement = matches[usedCompatibleFallback || rec.rowContext ? 0 : rec.nth];
     if (!replacement || !__pConnected(replacement.el)) {
-      return {
-        ok: false,
-        reason: "node_detached",
-        detail: "Replacement node at index " + rec.nth + " for " + target + " is detached",
-      };
+      return { ok: false, reason: "node_detached", detail: "Replacement node for " + target + " is detached" };
     }
     rec.el = replacement.el;
     rec.frameChain = replacement.frameChain;

@@ -70,7 +70,8 @@ export class RuntimeSession extends SessionResources {
   private tracing?: { recorder: TraceRecorder; exchangeCursor: number; credentialed: boolean };
   private turnTail: Promise<void> = Promise.resolve();
   private turnActive = false;
-  private dialogPolicyExpiresAfterAction = false;
+  #dialogPolicyGen = 0;
+  #oneShotDialogGen: number | null = null;
 
   constructor(control: Contracts.BrowserControl, options: RuntimeSessionOptions = {}) {
     super(control);
@@ -198,10 +199,7 @@ export class RuntimeSession extends SessionResources {
       try {
         return await fn();
       } finally {
-        if (this.dialogPolicyExpiresAfterAction) {
-          this.dialogPolicyExpiresAfterAction = false;
-          this.control.setDialogPolicy?.("dismiss");
-        }
+        this.#disarmOneShotDialog(this.#oneShotDialogGen);
       }
     });
   }
@@ -296,8 +294,27 @@ export class RuntimeSession extends SessionResources {
     return this.withTurn(async () => {
       if (!this.control.setDialogPolicy) throw new Error("Dialog policy needs a CDP-backed browser control");
       this.control.setDialogPolicy(toDialogPolicy(policy));
-      this.dialogPolicyExpiresAfterAction = typeof policy === "object" && policy.once === true;
+      const gen = ++this.#dialogPolicyGen;
+      this.#oneShotDialogGen =
+        typeof policy === "object" && policy.accept && policy.once === true ? gen : null;
     });
+  }
+
+  /** `setDialogPolicy` generation of the unspent one-shot dialog accept, or `null` when none is armed. */
+  armedOneShotDialogGen(): number | null {
+    return this.#oneShotDialogGen;
+  }
+
+  /** Dismisses again if one-shot `gen` is still unspent (an action denied before it ran); never a newer policy. */
+  expireOneShotDialog(gen: number): Promise<void> {
+    if (this.#oneShotDialogGen !== gen) return Promise.resolve();
+    return this.withTurn(async () => this.#disarmOneShotDialog(gen));
+  }
+
+  #disarmOneShotDialog(gen: number | null): void {
+    if (gen === null || this.#oneShotDialogGen !== gen) return;
+    this.#oneShotDialogGen = null;
+    this.control.setDialogPolicy?.("dismiss");
   }
 
   /** Attaches dialogs answered after `before` so an action never swallows or misattributes one. */

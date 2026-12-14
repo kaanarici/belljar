@@ -78,6 +78,8 @@ export function buildSnapshotExpression(options: SnapshotOptions, scope: RefScop
   const refs = new Map();
   const sigCounts = new Map();
   const compatScopeCounts = new Map();
+  const rowSigCounts = new Map();
+  const rowContexts = new Map();
   const usedRefs = new Set();
   const nodes = {};
   const lines = [];
@@ -160,6 +162,7 @@ ${SnapshotTraversal.INTERACTIVE_REF}
 
   for (const rec of refs.values()) {
     rec.expectedCount = sigCounts.get(rec.baseSig) || 1;
+    rec.expectedRowSigCount = rowSigCounts.get(rec.rowSig) || 1;
     if (rec.compatScopeKey) {
       rec.expectedCompatibleCount = compatScopeCounts.get(rec.compatScopeKey) || 1;
     }

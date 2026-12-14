@@ -236,6 +236,20 @@ export class BrowserSession {
     await this.#runtime.setDialogPolicy(policy);
   }
 
+  /** Generation of an unspent one-shot dialog accept (`{ accept: true, once: true }`), or `null` when none is armed. */
+  armedOneShotDialogGen(): number | null {
+    return this.#runtime.armedOneShotDialogGen();
+  }
+
+  /**
+   * Reverts the one-shot accept armed as `gen` to dismiss if it is still unspent, e.g. when a caller rejects
+   * an action before running it. A persistent or newer policy is never touched.
+   */
+  expireOneShotDialog(gen: number): Promise<void> {
+    this.#access.assertOpen();
+    return this.#runtime.expireOneShotDialog(gen);
+  }
+
   /** The `Cookie` header the browser would send to `url` (httpOnly included). Local only. */
   cookieHeader(url: string): Promise<string | undefined> {
     return this.#runtime.cookieHeader(url);

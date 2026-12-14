@@ -319,6 +319,14 @@ async function createRepoArchive(
       throw new Error(`Failed to archive working tree: ${tar.stderr.trim() || tar.stdout.trim()}`);
     }
   } else {
+    // Archive the resolved commit, not the moving HEAD ref, so the logged SHA is exactly what runs.
+    const head = await runCaptured(["git", "-C", REPO_ROOT, "rev-parse", "--verify", "HEAD^{commit}"]);
+    const sha = head.stdout.trim();
+    if (head.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(sha)) {
+      rmSync(tempDir, { recursive: true, force: true });
+      throw new Error(`git rev-parse HEAD failed: ${head.stderr.trim() || sha}`);
+    }
+    console.log(`[ci:boat] Commit: ${sha}`);
     const archive = await runCaptured([
       "git",
       "-C",
@@ -327,11 +335,11 @@ async function createRepoArchive(
       "--format=tar.gz",
       "-o",
       archivePath,
-      "HEAD",
+      sha,
     ]);
     if (archive.exitCode !== 0) {
       rmSync(tempDir, { recursive: true, force: true });
-      throw new Error(`git archive HEAD failed: ${archive.stderr.trim() || archive.stdout.trim()}`);
+      throw new Error(`git archive ${sha} failed: ${archive.stderr.trim() || archive.stdout.trim()}`);
     }
   }
 

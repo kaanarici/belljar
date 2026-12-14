@@ -254,8 +254,29 @@ export class SessionActions {
     return receipt;
   }
 
+  /**
+   * An unspent one-shot dialog accept armed when `op` began never outlives it: if a hook, exclusive
+   * controller or failed hook sync stopped it before the runtime ran, that accept (and only that one) expires.
+   */
+  async #spendingOneShot<T>(op: () => Promise<T>): Promise<T> {
+    const armed = this.runtime.armedOneShotDialogGen();
+    try {
+      return await op();
+    } finally {
+      if (armed !== null && this.runtime.armedOneShotDialogGen() === armed) {
+        await this.runtime
+          .expireOneShotDialog(armed)
+          .catch((error) => debuglog("belljar")("session-actions: one-shot dialog expiry failed: %O", error));
+      }
+    }
+  }
+
   async act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
     this.access.assertOpen();
+    return this.#spendingOneShot(() => this.#act(step, options));
+  }
+
+  async #act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
     await this.#awaitHookSync();
     const receipt = this.access.baton
       ? refusedActReceipt(this.session.lease, step, "controller_busy", "an exclusive controller is attached")
@@ -271,6 +292,13 @@ export class SessionActions {
     options?: Contracts.BatchRunOptions,
   ): Promise<Contracts.BatchActionReceipt> {
     this.access.assertOpen();
+    return this.#spendingOneShot(() => this.#run(steps, options));
+  }
+
+  async #run(
+    steps: readonly Contracts.ActionStep[],
+    options?: Contracts.BatchRunOptions,
+  ): Promise<Contracts.BatchActionReceipt> {
     await this.#awaitHookSync();
     if (this.access.baton) {
       const busy = refusedBatchReceipt(

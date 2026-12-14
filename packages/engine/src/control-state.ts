@@ -140,7 +140,7 @@ export class ControlState {
   #sessionId: string;
   #epoch = 0;
   #switchSeq = 0;
-  #activationSeq = 0;
+  #activationQueue: Promise<unknown> = Promise.resolve();
   #activeTargetId?: string;
   #browserContextId?: string;
   #fetchPatterns: readonly FetchPattern[];
@@ -246,21 +246,28 @@ export class ControlState {
     return ++this.#switchSeq;
   }
 
+  /** True while `switchSeq` is the newest switch; throws once close began. */
+  isCurrentSwitch(switchSeq: number): boolean {
+    if (this.#closing || this.#closed) throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
+    return switchSeq === this.#switchSeq;
+  }
+
   adoptTab(targetId: string, sessionId: string): void {
     this.ownedSessions.add(sessionId);
     this.tabSessions.set(targetId, sessionId);
   }
 
-  /** Numbers the activation switch `switchSeq` is about to send; `undefined` once superseded or closing. */
-  claimActivation(switchSeq: number): number | undefined {
-    if (this.#closing || this.#closed) throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
-    return switchSeq === this.#switchSeq ? ++this.#activationSeq : undefined;
+  /** Runs `activate` after every earlier one settles, unless `switchSeq` was superseded or close began. */
+  activateInOrder(switchSeq: number, activate: () => Promise<void>): Promise<void> {
+    const gated = () => (this.isCurrentSwitch(switchSeq) ? activate() : Promise.resolve());
+    const run = this.#activationQueue.then(gated, gated);
+    this.#activationQueue = run;
+    return run;
   }
 
-  /** Sole active-tab writer: commits the newest acked activation of a still-attached tab; resets tab facts. */
-  activateTab(targetId: string, sessionId: string, activationSeq: number): void {
+  /** Sole active-tab writer: commits an acked activation of a still-attached tab; resets tab facts. */
+  activateTab(targetId: string, sessionId: string): void {
     if (this.#closing || this.#closed) throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
-    if (activationSeq !== this.#activationSeq) return;
     const attached = this.ownedSessions.has(sessionId) && this.tabSessions.get(targetId) === sessionId;
     if (!attached) throw new TabError("tab_not_found", `tab ${targetId} detached before activation`);
     this.#activeTargetId = targetId;
@@ -408,10 +415,7 @@ export class ControlState {
     return armed;
   }
 
-  /**
-   * Blocks WebSockets, bypasses service workers (so Fetch sees page requests), and holds new OOPIFs and
-   * workers until they are guarded.
-   */
+  /** Blocks WebSockets, bypasses service workers so Fetch sees page requests, holds new OOPIFs/workers. */
   async armReadOnlyPage(sid: string): Promise<void> {
     await Promise.all([
       this.armSocketGuard(sid),
@@ -457,9 +461,7 @@ export class ControlState {
   }
 
   ensureOpen(): void {
-    if (this.#closed) {
-      throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
-    }
+    if (this.#closed) throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
     this.assertActive();
   }
 

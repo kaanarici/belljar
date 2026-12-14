@@ -28,7 +28,7 @@ type TabState = NavigationState &
     | "armFrameAutoAttach"
     | "addUnsubscriber"
     | "beginTabSwitch"
-    | "claimActivation"
+    | "activateInOrder"
     | "adoptTab"
     | "activateTab"
     | "detachSession"
@@ -67,8 +67,8 @@ export async function openTab(ctx: TabState, url?: string): Promise<Contracts.Ta
 }
 
 /**
- * Makes an owned tab active; unknown, foreign or detached targets fail closed with `TabError`. Concurrent
- * switches resolve to the last activation sent to Chrome, and none commits once `close()` began.
+ * Makes an owned tab active; unknown, foreign or detached targets fail closed with `TabError`. Activations
+ * run one at a time, so the active tab is the last one Chrome acked; none commits once `close()` began.
  */
 export async function switchTab(ctx: TabState, targetId: string): Promise<Contracts.TabInfo> {
   ctx.ensureOpen();
@@ -84,13 +84,13 @@ export async function switchTab(ctx: TabState, targetId: string): Promise<Contra
     ctx.adoptTab(targetId, sessionId);
     await prepareTabSession(ctx, sessionId);
   }
-  // One gate for Chrome and our state: a superseded switch must not move Chrome's focus after a newer one did.
-  const activationSeq = ctx.claimActivation(switchSeq);
-  if (activationSeq === undefined) return toTabInfo(ctx, info);
-  // Chrome's ack is the commit point: a rejection propagates and leaves the active tab unchanged.
-  await ctx.cdp.send("Target.activateTarget", { targetId });
-  ctx.ensureOpen();
-  ctx.activateTab(targetId, sessionId, activationSeq);
+  const attached = sessionId;
+  await ctx.activateInOrder(switchSeq, async () => {
+    // Chrome's ack is the commit point: a rejection propagates and leaves the active tab unchanged.
+    await ctx.cdp.send("Target.activateTarget", { targetId });
+    ctx.ensureOpen();
+    ctx.activateTab(targetId, attached);
+  });
   return toTabInfo(ctx, info);
 }
 

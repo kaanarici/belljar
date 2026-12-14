@@ -1,3 +1,4 @@
+import { debuglog } from "node:util";
 import { decodeHumanizeInput, PERSONA_PRESET_NAMES, summarizeSessionCapabilities } from "@belljar/contracts";
 import {
   bool,
@@ -121,7 +122,7 @@ export function pageTools(reg: McpRegistry.SessionRegistry, allowEval: boolean):
         idempotentHint: false,
         openWorldHint: true,
       },
-      run: async (args) => {
+      run: expiringOneShotOnError(reg, async (args) => {
         const steps = (args.list("steps") ?? []).map((raw, i) => parseStep(raw, i, allowEval));
         const gotoUrl = args.str("gotoUrl");
         if (steps.length === 0 && gotoUrl === undefined) throw new ToolError("Provide steps and/or gotoUrl");
@@ -170,7 +171,7 @@ export function pageTools(reg: McpRegistry.SessionRegistry, allowEval: boolean):
           },
           snap?.tree,
         );
-      },
+      }),
     },
     {
       name: "browser_screenshot",
@@ -214,6 +215,28 @@ export function pageTools(reg: McpRegistry.SessionRegistry, allowEval: boolean):
     },
     dialogTool(reg),
   ];
+}
+
+/**
+ * A `browser_act` that fails before its steps run (bad arguments, failed navigation) must not leave the
+ * session's one-shot dialog accept armed for a later, unrelated step. Persistent or newer policies stay.
+ */
+function expiringOneShotOnError(reg: McpRegistry.SessionRegistry, run: ToolDef["run"]): ToolDef["run"] {
+  return async (args) => {
+    const id = args.str("sessionId");
+    const session = id === undefined ? undefined : reg.sessions.get(id)?.session;
+    const armed = session?.armedOneShotDialogGen() ?? null;
+    try {
+      return await run(args);
+    } catch (error) {
+      if (session && armed !== null) {
+        await session
+          .expireOneShotDialog(armed)
+          .catch((cause) => debuglog("belljar")("mcp: one-shot dialog expiry failed: %O", cause));
+      }
+      throw error;
+    }
+  };
 }
 
 /** `browser_dialog`: sets how future JS dialogs are answered, or lists the ones answered so far. */

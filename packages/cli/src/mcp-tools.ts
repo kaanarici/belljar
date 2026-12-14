@@ -194,6 +194,7 @@ export const compactRun = (r: BatchActionReceipt): Record<string, unknown> => ({
   url: r.url,
   title: r.title,
   ...opt("detail", r.detail || undefined),
+  ...opt("refusalReason", r.effect === "refused" ? r.evidence?.reason : undefined),
   steps: r.steps.map((st) => ({
     index: st.index,
     op: st.op,
@@ -201,6 +202,7 @@ export const compactRun = (r: BatchActionReceipt): Record<string, unknown> => ({
     ...opt("target", st.target),
     ...opt("effect", st.effect),
     ...opt("outcome", st.outcome),
+    ...opt("refusalReason", st.effect === "refused" ? st.evidence?.reason : undefined),
     ...opt("error", st.error),
     ...opt("value", st.value),
   })),

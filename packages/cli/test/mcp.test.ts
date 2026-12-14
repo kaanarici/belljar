@@ -1009,7 +1009,10 @@ describe("MCP dialogs and read-only egress (real Chrome)", () => {
         sessionId,
         steps: [{ op: "click", target: "#d", snapshotId: 9_999 }],
       });
-      expect(refused).toMatchObject({ ok: false, steps: [{ ok: false, effect: "refused" }] });
+      expect(refused).toMatchObject({
+        ok: false,
+        steps: [{ ok: false, effect: "refused", refusalReason: "stale_snapshot" }],
+      });
       expect(String((refused.steps as Array<{ error?: string }>)[0]?.error)).toContain("stale");
       expect(refused.dialogs).toBeUndefined();
       const next = await call("browser_act", {
@@ -1022,7 +1025,32 @@ describe("MCP dialogs and read-only egress (real Chrome)", () => {
       expect(next.dialogs).toMatchObject([
         { type: "confirm", message: "Delete all 12 items?", handledAction: "dismissed" },
       ]);
-      expect(deletes).toBe(0);
+
+      // A browser_act rejected on its arguments never ran, yet still disarms the one-shot accept.
+      await call("browser_dialog", { sessionId, action: "accept" });
+      const invalid = (await handler.handle({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: { name: "browser_act", arguments: { sessionId, steps: [{ op: "click" }] } },
+      })) as RpcReply;
+      expect(toolErrorText(invalid)).toStartWith("invalid_arguments:");
+      const after = await call("browser_act", { sessionId, steps: [{ op: "click", target: "#d" }] });
+      expect(after.dialogs).toMatchObject([{ type: "confirm", handledAction: "dismissed" }]);
+
+      // A persistent accept survives the same rejection.
+      await call("browser_dialog", { sessionId, action: "accept", persist: true });
+      const rejected = (await handler.handle({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: { name: "browser_act", arguments: { sessionId, steps: [{ op: "click" }] } },
+      })) as RpcReply;
+      expect(toolErrorText(rejected)).toStartWith("invalid_arguments:");
+      const accepted = await call("browser_act", { sessionId, steps: [{ op: "click", target: "#d" }] });
+      expect(accepted.dialogs).toMatchObject([{ type: "confirm", handledAction: "accepted" }]);
+      for (let i = 0; i < 40 && deletes < 1; i++) await new Promise((r) => setTimeout(r, 50));
+      expect(deletes).toBe(1);
     } finally {
       await handler.close();
       fixture.close();

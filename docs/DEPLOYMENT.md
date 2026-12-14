@@ -9,7 +9,7 @@ Belljar runs the same router and daemon code in three setups: Local, Single rout
 - `browse` (`bun packages/cli/src/cli.ts browse …`) starts a private daemon on `127.0.0.1` that shuts down when idle. The CLI enables loopback egress on that private daemon.
 - `createBrowser()` in the SDK runs Chrome directly in your process (`LocalLeaseProvider`).
 - Runtimes: Bun 1.4.4+ supports everything, including local `openCdpEndpoint()`. Node 24+ can use the bundled `packages/sdk/dist`: local `createBrowser()` without `openCdpEndpoint()`, remote `createBrowser({ endpoint, apiKey })`, and Playwright `connectOverCDP`. On Node 24, local sessions report `rawCdp` and `playwrightMode` as `{ supported: false, reason: "bun_runtime_required" }`.
-- Platforms: Linux x86_64 with official Google Chrome is CI-certified. macOS with local Chrome is supported for local development without automated CI certification. Firecracker/KVM stays experimental.
+- Platforms: Linux x86_64 with official Google Chrome is the CI-certified platform. macOS with local Chrome is for developer-local use only and is not CI-certified. Firecracker/KVM (Linux x86_64 with `/dev/kvm`) stays experimental, with no automated CI on real KVM.
 - Belljar is not on npm yet. Run scripts from inside the clone, or install the release tarballs (below) outside it.
 
 To run a standalone daemon for local testing, give it a known key. Without one, the daemon generates a random key and never prints it, so every call returns `401`:
@@ -107,7 +107,7 @@ Both have zero npm dependencies, so `bun add ./belljar-*.tgz` or `npm install ./
 
 ## Upgrading clients
 
-`session.dialogs()` and `session.setDialogPolicy()` are async. Change `session.setDialogPolicy("accept")` to `await session.setDialogPolicy("accept")` and `session.dialogs()` to `await session.dialogs()`. A dialog policy applies to future dialogs only and queues behind in-flight actions. `belljar browse dialog accept` and MCP `browser_dialog` `accept` now answer just the next dialog and disarm when the next action ends, even if no dialog fired or the action was refused; pass `--persist` or `persist: true` for the old keep-accepting behavior.
+`session.dialogs()` and `session.setDialogPolicy()` are async. Change `session.setDialogPolicy("accept")` to `await session.setDialogPolicy("accept")` and `session.dialogs()` to `await session.dialogs()`. A dialog policy applies to future dialogs only and queues behind in-flight actions. `belljar browse dialog accept` and MCP `browser_dialog` `accept` now answer just the next dialog and disarm when the next action ends, even if no dialog fired, the action was refused, a `beforeAction` hook denied it, or MCP `browser_act` rejected its arguments. Only that unspent one-shot accept disarms; a persistent accept or a newer policy stays; pass `--persist` or `persist: true` for the old keep-accepting behavior.
 
 ## Packaging (`deploy/`)
 

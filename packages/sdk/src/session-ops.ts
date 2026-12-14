@@ -39,6 +39,10 @@ export interface SessionOpsFacade {
   setDialogPolicy(
     policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
   ): Promise<void>;
+  /** Generation of an unspent one-shot dialog accept (`setDialogPolicy({ accept: true, once: true })`), or null. */
+  armedOneShotDialogGen(): number | null;
+  /** Reverts one-shot `gen` to dismiss if it is still unspent; never touches a persistent or newer policy. */
+  expireOneShotDialog(gen: number): Promise<void>;
   cookieHeader(url: string): Promise<string | undefined>;
   watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void>;
   startTraceRecording(options?: SessionTraceOptions): SessionTraceHandle;
@@ -134,6 +138,9 @@ const rejects = (op: string) => () => Promise.reject(new UnsupportedRemoteOperat
 export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOpsFacade {
   const handoff = remoteHandoff(control);
   let lastApiExchanges: Contracts.CapturedApiExchange[] = [];
+  // The daemon spends a one-shot accept when an act/run reaches it; this mirrors which one is still unspent.
+  let remoteOneShotGen = 0;
+  let armedRemoteOneShot: number | null = null;
 
   const ops: SessionOpsFacade = {
     isRemote: true,
@@ -166,7 +173,17 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     async setDialogPolicy(policy) {
       // Handlers run caller-side code per dialog; only fixed decisions cross the wire.
       if (typeof policy === "function") throw new UnsupportedRemoteOperationError("setDialogPolicy(handler)");
+      const gen = ++remoteOneShotGen;
       await control.callOp("setDialogPolicy", { policy }, randomUUID());
+      if (gen === remoteOneShotGen) {
+        armedRemoteOneShot = typeof policy === "object" && policy.accept && policy.once === true ? gen : null;
+      }
+    },
+    armedOneShotDialogGen: () => armedRemoteOneShot,
+    async expireOneShotDialog(gen) {
+      if (armedRemoteOneShot !== gen) return;
+      armedRemoteOneShot = null;
+      await control.callOp("setDialogPolicy", { policy: "dismiss" }, randomUUID());
     },
     cookieHeader: rejects("cookieHeader"),
     // The daemon's snapshot op advances the agent's snapshot id and diff baseline, which would turn pinned
@@ -197,11 +214,16 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     async closeTab(targetId) {
       await control.callOp("tabClose", { targetId }, randomUUID());
     },
-    act: (step, options) => remoteAction(control, "act", { step }, options),
-    run: (steps, options) =>
-      remoteAction(control, "run", { steps }, options, (value) => {
+    act: (step, options) => {
+      armedRemoteOneShot = null;
+      return remoteAction(control, "act", { step }, options);
+    },
+    run: (steps, options) => {
+      armedRemoteOneShot = null;
+      return remoteAction(control, "run", { steps }, options, (value) => {
         lastApiExchanges = value.apiExchanges ?? [];
-      }),
+      });
+    },
     // Run script strictly in the caller's own trust domain (never inside the shared daemon).
     script: (code, options) => executeSandboxedScript(ops, code, options),
     receipts: () => control.networkReceipts(),

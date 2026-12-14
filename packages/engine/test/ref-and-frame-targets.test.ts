@@ -17,10 +17,36 @@ const REFS_PAGE = `
   <input id="q" aria-label="Search orders">
   <div id="note" contenteditable="true">Draft</div>`;
 
-/** Each Renew button records the row it actually hit; rows are re-rendered from the test. */
-const ROWS_PAGE = `<table><tbody id="rows"></tbody></table>`;
-const rowHtml = (name: string) =>
-  `<tr><td>${name}</td><td><button onclick="document.body.dataset.writes = (document.body.dataset.writes || '') + this.closest('tr').cells[0].textContent + ','">Renew</button></td></tr>`;
+/** Each Renew button records the row it actually hit (its last cell); rows are re-rendered from the test. */
+const ROWS_PAGE = `<table><tbody id="rows"></tbody></table><div id="cards"></div>`;
+const RECORD_ROW = `document.body.dataset.writes = (document.body.dataset.writes || '') + this.closest('tr').lastElementChild.textContent + ','`;
+const rowHtml = (name: string, prefix = "") =>
+  `<tr><td>${prefix}</td><td><button onclick="${RECORD_ROW}">Renew</button></td><td>${name}</td></tr>`;
+/** Plain div cards (`div`) or custom-element cards whose name and Renew button live in an open shadow root. */
+const renderCards = (kind: "div" | "shadow", names: string[]) => `(() => {
+  const record = (name) => { document.body.dataset.writes = (document.body.dataset.writes || "") + name + ","; };
+  const cards = document.getElementById("cards");
+  cards.replaceChildren();
+  for (const name of ${JSON.stringify(names)}) {
+    const card = document.createElement(${JSON.stringify(kind === "div" ? "div" : "x-card")});
+    const root = ${JSON.stringify(kind)} === "div" ? card : card.attachShadow({ mode: "open" });
+    const label = document.createElement("span");
+    label.textContent = name;
+    const button = document.createElement("button");
+    button.textContent = "Renew";
+    button.addEventListener("click", () => record(label.textContent));
+    root.append(label, button);
+    cards.append(card);
+  }
+})()`;
+/** Swaps the first two card labels in place, keeping every node (an index-keyed recycle). */
+const recycleCards = (kind: "div" | "shadow") => `(() => {
+  const labels = [...document.getElementById("cards").children].map((card) =>
+    (${JSON.stringify(kind)} === "div" ? card : card.shadowRoot).querySelector("span"));
+  const [a, b] = [labels[0].textContent, labels[1].textContent];
+  labels[0].textContent = b;
+  labels[1].textContent = a;
+})()`;
 
 describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
   let mainServer: ReturnType<typeof Bun.serve>;
@@ -135,14 +161,26 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
     });
   }, 30_000);
 
-  /** Renders Acme then Beta, snapshots, and returns Acme's Renew ref plus helpers to click it and re-render. */
-  async function acmeRenewRef(control: QuietBrowserControl) {
+  /**
+   * Renders `initial` (default Acme then Beta) as table rows or cards, snapshots, and returns the first Renew
+   * ref plus helpers to click it and re-render.
+   */
+  async function acmeRenewRef(
+    control: QuietBrowserControl,
+    {
+      initial = ["Acme", "Beta"],
+      prefix = "",
+      cards,
+    }: { initial?: string[]; prefix?: string; cards?: "div" | "shadow" } = {},
+  ) {
     await control.navigate(`${mainOrigin}/rows`, { waitUntil: "load", timeoutMs: 10_000 });
     const rebuild = (names: string[]) =>
       control.evaluateIsolated(
-        `document.getElementById("rows").innerHTML = ${JSON.stringify(names.map(rowHtml).join(""))}`,
+        cards
+          ? renderCards(cards, names)
+          : `document.getElementById("rows").innerHTML = ${JSON.stringify(names.map((n) => rowHtml(n, prefix)).join(""))}`,
       );
-    await rebuild(["Acme", "Beta"]);
+    await rebuild(initial);
     const snap = await control.evaluateIsolated<RawSnapshotResult>(
       buildSnapshotExpression({ interactive: true }, { refs: "owner", snapshotId: 1 }),
     );
@@ -170,8 +208,8 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
       // Index-keyed re-render: the rows swap text in place and keep their Renew nodes.
       await control.evaluateIsolated(`(() => {
         const rows = document.getElementById("rows").rows;
-        rows[0].cells[0].textContent = "Beta";
-        rows[1].cells[0].textContent = "Acme";
+        rows[0].cells[2].textContent = "Beta";
+        rows[1].cells[2].textContent = "Acme";
       })()`);
       expect(await click()).toEqual({ ok: false, reason: "stale_snapshot" });
       expect(await writes()).toBe("Acme,");
@@ -192,6 +230,59 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
       expect(await writes()).toBe("Acme,");
     });
   }, 30_000);
+
+  test("rows sharing a 200-char prefix never rebind to each other once the target row is gone", async () => {
+    await withControl(async (control) => {
+      const { click, writes, rebuild } = await acmeRenewRef(control, { prefix: "Invoice ".repeat(25) });
+      await rebuild(["Beta"]);
+      expect(["ambiguous_ref", "node_detached"]).toContain((await click()).reason ?? "");
+      expect(await writes()).toBe("");
+    });
+  }, 30_000);
+
+  test("of two identical rows, removing one refuses the ref instead of clicking the survivor", async () => {
+    await withControl(async (control) => {
+      const { click, writes, rebuild } = await acmeRenewRef(control, { initial: ["Acme", "Acme"] });
+      await rebuild(["Acme"]);
+      expect(await click()).toEqual({ ok: false, reason: "ambiguous_ref" });
+      expect(await writes()).toBe("");
+    });
+  }, 30_000);
+
+  test("a row moved without changing its text still clicks that row", async () => {
+    await withControl(async (control) => {
+      const { click, writes } = await acmeRenewRef(control);
+      await control.evaluateIsolated(`(() => {
+        const rows = document.getElementById("rows");
+        rows.appendChild(rows.rows[0]);
+      })()`);
+      expect(await click()).toEqual({ ok: true });
+      expect(await writes()).toBe("Acme,");
+    });
+  }, 30_000);
+
+  for (const cards of ["div", "shadow"] as const) {
+    test(`a ${cards} card ref is refused when recycled in place and never writes to another card`, async () => {
+      await withControl(async (control) => {
+        const { click, writes } = await acmeRenewRef(control, { cards });
+        await control.evaluateIsolated(recycleCards(cards));
+        expect(await click()).toEqual({ ok: false, reason: "stale_snapshot" });
+        expect(await writes()).toBe("");
+      });
+    }, 30_000);
+
+    test(`a ${cards} card ref follows its card across remounts and refuses once it is gone`, async () => {
+      await withControl(async (control) => {
+        const { click, writes, rebuild } = await acmeRenewRef(control, { cards });
+        await rebuild(["Beta", "Acme"]);
+        expect(await click()).toEqual({ ok: true });
+        expect(await writes()).toBe("Acme,");
+        await rebuild(["Beta"]);
+        expect(["ambiguous_ref", "node_detached"]).toContain((await click()).reason ?? "");
+        expect(await writes()).toBe("Acme,");
+      });
+    }, 30_000);
+  }
 
   test("a same-site cross-origin iframe kept in-process is listed, evaluable and placed", async () => {
     await withControl(async (control) => {

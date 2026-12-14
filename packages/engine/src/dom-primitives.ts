@@ -345,28 +345,105 @@ const __pLabelFor = (el, maxLen = 120) => {
 
 const __P_ROW_TAGS = new Set(["TR", "LI", "ARTICLE"]);
 const __P_ROW_ROLES = new Set(["row", "listitem", "option"]);
-/** Row text without form-control values or contenteditable text, which typing changes. */
+const __P_CARD_TAGS = new Set(["DIV", "SECTION"]);
+const __P_PAGE_TAGS = new Set(["BODY", "HTML", "MAIN"]);
+/** The parent node, or the host when the parent is a shadow root. */
+const __pUp = (node) => {
+  const parent = __belljarP.parentNode ? __belljarP.parentNode.call(node) : node.parentNode;
+  if (parent && typeof ShadowRoot !== "undefined" && parent instanceof ShadowRoot) {
+    return __belljarP.shadowHost ? __belljarP.shadowHost.call(parent) : parent.host;
+  }
+  return parent;
+};
+const __pIsElement = (node) => (__belljarP.nodeType ? __belljarP.nodeType.call(node) : node.nodeType) === 1;
+/** Rendered row text (open shadow trees, then light children) without form-control values or contenteditable text. */
 const __pRowText = (node, out) => {
+  const sr = __pIsElement(node) ? __pShadow(node) : null;
+  if (sr) __pRowText(sr, out);
   const children = __pChildNodes(node);
-  for (let i = 0; i < children.length && out.length < 640; i++) {
+  for (let i = 0; i < children.length; i++) {
     const child = children[i];
     const nt = __belljarP.nodeType ? __belljarP.nodeType.call(child) : child.nodeType;
     if (nt === 3) out.push((__belljarP.nodeValue ? __belljarP.nodeValue.call(child) : child.nodeValue) || "");
-    else if (nt === 1 && !__P_LABEL_CONTROLS.has(__pTag(child)) && __pAttr(child, "contenteditable") !== "true") {
-      __pRowText(child, out);
+    else if (nt === 1 && !__P_LABEL_CONTROLS.has(__pTag(child)) && !__BELLJAR_SKIP_TAGS.has(__pTag(child))) {
+      if (__pAttr(child, "contenteditable") !== "true") __pRowText(child, out);
     }
   }
   return out;
 };
-/** Text of the nearest enclosing row or list item in the element's own root, or "" outside any row. */
-const __pRowContext = (el) => {
-  let cur = __belljarP.parentNode ? __belljarP.parentNode.call(el) : el.parentNode;
-  while (cur && (__belljarP.nodeType ? __belljarP.nodeType.call(cur) : cur.nodeType) === 1) {
-    const role = (__pAttr(cur, "role") || "").toLowerCase();
-    if (__P_ROW_TAGS.has(__pTag(cur)) || __P_ROW_ROLES.has(role)) return __pClean(__pRowText(cur, []).join(" "), 160);
-    cur = __belljarP.parentNode ? __belljarP.parentNode.call(cur) : cur.parentNode;
+/** Length plus FNV-1a and djb2 over the whole string: two different rows never share a fingerprint by truncation. */
+const __pFingerprint = (s) => {
+  let fnv = 0x811c9dc5;
+  let djb = 5381;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    fnv = Math.imul(fnv ^ c, 0x01000193);
+    djb = (Math.imul(djb, 33) + c) | 0;
   }
-  return "";
+  return s.length + ":" + (fnv >>> 0).toString(16) + ":" + (djb >>> 0).toString(16);
+};
+const __pHasTag = (node, tag) => {
+  const sr = __pIsElement(node) ? __pShadow(node) : null;
+  if (sr && __pHasTag(sr, tag)) return true;
+  const kids = __pChildren(node);
+  for (let i = 0; i < kids.length; i++) {
+    if (__pTag(kids[i]) === tag || __pHasTag(kids[i], tag)) return true;
+  }
+  return false;
+};
+const __pSharesClassOrPlain = (a, b) => {
+  const ca = (__pAttr(a, "class") || "").trim();
+  const cb = (__pAttr(b, "class") || "").trim();
+  if (!ca && !cb) return true;
+  if (!ca || !cb) return false;
+  const setA = new Set(ca.split(/\\s+/));
+  return cb.split(/\\s+/).some((c) => setA.has(c));
+};
+const __pShape = (el) => {
+  let shape = __pTag(el) + "." + (__pAttr(el, "class") || "") + ":";
+  const kids = __pChildren(el);
+  for (let i = 0; i < kids.length; i++) shape += __pTag(kids[i]) + ",";
+  return shape;
+};
+/** A card in a list: a div, section or custom element with a peer sibling outside the page frame. */
+const __pIsRepeatingCard = (el, targetTag) => {
+  const tag = __pTag(el);
+  if (!__P_CARD_TAGS.has(tag) && !tag.includes("-")) return false;
+  const parent = __belljarP.parentNode ? __belljarP.parentNode.call(el) : el.parentNode;
+  if (!parent || (__pIsElement(parent) && __P_PAGE_TAGS.has(__pTag(parent)))) return false;
+  if (typeof Document !== "undefined" && parent instanceof Document) return false;
+  const shape = __pShape(el);
+  const siblings = __pChildren(parent);
+  for (let i = 0; i < siblings.length; i++) {
+    const sib = siblings[i];
+    if (sib === el || __pTag(sib) !== tag) continue;
+    if (__pShape(sib) === shape) return true;
+    if ((tag.includes("-") || __pSharesClassOrPlain(el, sib)) && __pHasTag(sib, targetTag)) return true;
+  }
+  return false;
+};
+/** The nearest semantic row or item across shadow boundaries, else the nearest repeating card, else null. */
+const __pRowContainer = (el) => {
+  const targetTag = __pTag(el);
+  for (let cur = __pUp(el); cur && __pIsElement(cur); cur = __pUp(cur)) {
+    const role = (__pAttr(cur, "role") || "").toLowerCase();
+    if (__P_ROW_TAGS.has(__pTag(cur)) || __P_ROW_ROLES.has(role)) return cur;
+  }
+  for (let cur = __pUp(el); cur && __pIsElement(cur); cur = __pUp(cur)) {
+    if (__P_PAGE_TAGS.has(__pTag(cur))) return null;
+    if (__pIsRepeatingCard(cur, targetTag)) return cur;
+  }
+  return null;
+};
+/** Fingerprint of the full text of the element's row or card, or "" outside any; cache maps containers. */
+const __pRowContext = (el, cache) => {
+  const container = __pRowContainer(el);
+  if (!container) return "";
+  const hit = cache ? cache.get(container) : undefined;
+  if (hit !== undefined) return hit;
+  const fp = __pFingerprint(__pClean(__pRowText(container, []).join(" "), Number.POSITIVE_INFINITY));
+  if (cache) cache.set(container, fp);
+  return fp;
 };
 
 const __belljarViewportRect = (entry) => {

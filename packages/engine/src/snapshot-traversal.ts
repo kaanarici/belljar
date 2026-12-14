@@ -203,6 +203,9 @@ export const INTERACTIVE_REF = `      if (interactive) {
         const nth = sigCounts.get(baseSig) || 0;
         sigCounts.set(baseSig, nth + 1);
         const signature = baseSig + "::" + nth;
+        const rowContext = __pRowContext(el, rowContexts);
+        const rowSig = baseSig + "||" + rowContext;
+        rowSigCounts.set(rowSig, (rowSigCounts.get(rowSig) || 0) + 1);
         const formScope = __BELLJAR_COMPATIBLE_INPUT_ROLES.has(role) ? __pFormScope(el) : null;
         const compatScopeKey =
           formScope && name
@@ -223,8 +226,10 @@ export const INTERACTIVE_REF = `      if (interactive) {
           signature,
           formScope,
           compatScopeKey,
-          rowContext: __pRowContext(el),
+          rowContext,
+          rowSig,
           expectedCount: 0,
+          expectedRowSigCount: 0,
           expectedCompatibleCount: 0,
         });
         try {

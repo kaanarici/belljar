@@ -245,21 +245,52 @@ describe("ControlState fences tab state by session and epoch", () => {
     await t.control.close();
   });
 
-  test("a superseded switch already past its gate is followed by the newer activation", async () => {
+  test("a newer switch waits for the in-flight activation and then ends on its own tab", async () => {
     const t = await fakeTabs();
     t.hold("Target.activateTarget");
     const toB = t.control.switchTab("B");
     await t.waitHeld("Target.activateTarget");
     const toC = t.control.switchTab("C");
-    await t.waitHeld("Target.activateTarget", 2);
-    await t.release("Target.activateTarget", true);
+    await flush();
+    await flush();
+    // C is queued behind B's unsettled activation and has not reached Chrome yet.
+    expect(t.activations()).toEqual(["B"]);
+    await t.release("Target.activateTarget");
+    await t.waitHeld("Target.activateTarget");
     await t.release("Target.activateTarget");
     await Promise.all([toB, toC]);
 
     expect(t.activations()).toEqual(["B", "C"]);
+    expect(t.tabChanges).toEqual(["sess-A->sess-B", "sess-B->sess-C"]);
     expect(t.bridge.sessionId).toBe("sess-C");
     expect((await t.control.listTabs()).find((tab) => tab.active)?.targetId).toBe("C");
     expect(await t.navigatedSession()).toBe("sess-C");
+    await t.control.close();
+  });
+
+  test("an acked activation commits even when a newer switch's activation is then rejected", async () => {
+    const t = await fakeTabs();
+    t.hold("Target.activateTarget");
+    t.fail("Target.activateTarget", "C");
+    const toB = t.control.switchTab("B");
+    await t.waitHeld("Target.activateTarget");
+    const toC = t.control.switchTab("C").then(
+      () => "switched",
+      (error: Error) => error.message,
+    );
+    await flush();
+    await t.release("Target.activateTarget");
+    await t.waitHeld("Target.activateTarget");
+    await t.release("Target.activateTarget");
+
+    expect((await toB).active).toBe(true);
+    expect(await toC).toMatch(/No target C/);
+    expect(t.activations()).toEqual(["B", "C"]);
+    // Chrome acked B and refused C, so B is where Chrome's focus and ours both stay.
+    expect((await t.control.listTabs()).find((tab) => tab.active)?.targetId).toBe("B");
+    expect(t.bridge.sessionId).toBe("sess-B");
+    expect(t.tabChanges).toEqual(["sess-A->sess-B"]);
+    expect(await t.navigatedSession()).toBe("sess-B");
     await t.control.close();
   });
 
