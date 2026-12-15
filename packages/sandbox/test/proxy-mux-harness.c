@@ -391,7 +391,8 @@ static void test_half_close_drain(int upstream_srv, uint16_t proxy_port) {
 }
 
 static void test_slow_reader_backpressure(int upstream_srv, uint16_t proxy_port) {
-    const size_t slow_len = 524288, rev_len = 4096;
+    /* Linux loopback auto-tunes socket buffers past 1 MiB; 8 MiB reliably triggers EAGAIN everywhere. */
+    const size_t slow_len = 8 * 1024 * 1024, rev_len = 4096;
     uint8_t *slow_tx = (uint8_t *)malloc(slow_len), *slow_rx = (uint8_t *)malloc(slow_len);
     uint8_t rev_tx[4096], rev_rx[4096];
     if (!slow_tx || !slow_rx) fail("oom slow test");
@@ -405,7 +406,7 @@ static void test_slow_reader_backpressure(int upstream_srv, uint16_t proxy_port)
     if (!belljar_proxy_set_nonblock(slow_u)) fail("slow_u nonblock");
 
     size_t slow_tx_off = 0;
-    for (int rounds = 0; rounds < 200 && slow_tx_off < slow_len; rounds++) {
+    for (int rounds = 0; rounds < 4000 && slow_tx_off < slow_len; rounds++) {
         ssize_t n = write(slow_u, slow_tx + slow_tx_off, slow_len - slow_tx_off);
         if (n > 0) slow_tx_off += (size_t)n;
         else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -423,7 +424,7 @@ static void test_slow_reader_backpressure(int upstream_srv, uint16_t proxy_port)
 
     run_concurrent_echo_batch(upstream_srv, proxy_port, 1, 32768, 808u, 0);
 
-    pump_pair(slow_u, slow_tx, &slow_tx_off, slow_len, slow_c, slow_rx, slow_len, false, 5000, "slow drain");
+    pump_pair(slow_u, slow_tx, &slow_tx_off, slow_len, slow_c, slow_rx, slow_len, false, 15000, "slow drain");
     if (memcmp(slow_tx, slow_rx, slow_len) != 0) fail("slow_c mismatch");
     close(slow_c);
     close(slow_u);

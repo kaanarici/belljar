@@ -182,12 +182,19 @@ export class VsockEgressListener {
     guestSocket.pipe(brokerSocket);
     brokerSocket.pipe(guestSocket);
 
-    guestSocket.once("close", () => {
-      if (!brokerSocket.destroyed) brokerSocket.destroy();
-    });
-    brokerSocket.once("close", () => {
-      if (!guestSocket.destroyed) guestSocket.destroy();
-    });
+    const teardownPeer = (peer: net.Socket, force: boolean): void => {
+      if (peer.destroyed) return;
+      if (force) {
+        peer.destroy();
+      } else if (!peer.writableEnded) {
+        peer.end();
+      }
+    };
+    guestSocket.once("error", () => teardownPeer(brokerSocket, true));
+    brokerSocket.once("error", () => teardownPeer(guestSocket, true));
+    // Clean close must half-close (end) so buffered responses (>256 KiB) flush over vsock before FIN.
+    guestSocket.once("close", (hadError) => teardownPeer(brokerSocket, hadError));
+    brokerSocket.once("close", (hadError) => teardownPeer(guestSocket, hadError));
   }
 
   async close(): Promise<void> {
