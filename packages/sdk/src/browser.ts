@@ -19,6 +19,7 @@ import { type LoadedProfile, RuntimeSession } from "@belljar/runtime";
 import * as BrowserOptions from "./browser-options.ts";
 import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
 import { allOrNothing, capture, hydrate } from "./fork-state.ts";
+import * as GraduatedReads from "./graduated-reads.ts";
 import { RemoteBrowserControl, UnsupportedRemoteOperationError } from "./remote-control.ts";
 import { RemoteLeaseProvider } from "./remote-provider.ts";
 import { BrowserSession, type SessionLineage } from "./session.ts";
@@ -40,7 +41,7 @@ interface SessionOrigin {
 const browserClosed = (): SessionClosedError =>
   new SessionClosedError("pool_shutdown", "BelljarBrowser instance is closed");
 
-export class BelljarBrowser {
+export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   readonly provider: Contracts.LeaseProvider;
   private readonly localProvider: LocalLeaseProvider | null;
   private readonly ownsProvider: boolean;
@@ -53,6 +54,7 @@ export class BelljarBrowser {
   readonly #secretVault: SecretVault;
   /** False when nothing on the egress path scans with `#secretVault`, so secrets must be refused. */
   readonly #secretTripwireWired: boolean;
+  #localReads: GraduatedReads.LocalGraduatedReads | undefined;
 
   constructor(options: BrowserOptions.CreateBrowserOptions = {}) {
     this.#secretVault = options.secretVault ?? new SecretVault();
@@ -161,6 +163,36 @@ export class BelljarBrowser {
 
   listSecrets(): Contracts.SecretHandle[] {
     return this.#secretVault.list();
+  }
+
+  /** Remote browsers use the server's `/v1/graduated-reads`; local ones keep an in-process registry. */
+  #reads(): GraduatedReads.GraduatedReadClient {
+    if (this.provider instanceof RemoteLeaseProvider) return this.provider;
+    this.#localReads ??= new GraduatedReads.LocalGraduatedReads();
+    return this.#localReads;
+  }
+
+  registerGraduatedRead(
+    plan: Contracts.GraduatedReadPlan,
+    options?: GraduatedReads.RegisterGraduatedReadOptions,
+  ): Promise<Contracts.GraduatedReadPlanSummary> {
+    return this.#reads().registerGraduatedRead(plan, options);
+  }
+
+  listGraduatedReads(): Promise<Contracts.GraduatedReadPlanSummary[]> {
+    return this.#reads().listGraduatedReads();
+  }
+
+  /** Runs a registered plan over plain HTTP before any lease; drift resolves to `{ ok: false, quarantine: true }`. */
+  executeGraduatedRead(
+    planId: string,
+    options?: GraduatedReads.ExecuteGraduatedReadCallOptions,
+  ): Promise<Contracts.GraduatedReadExecutionResult> {
+    return this.#reads().executeGraduatedRead(planId, options);
+  }
+
+  deleteGraduatedRead(planId: string): Promise<boolean> {
+    return this.#reads().deleteGraduatedRead(planId);
   }
 
   async warmup(count?: number, profile: Contracts.RenderProfile = this.defaultRenderProfile): Promise<void> {

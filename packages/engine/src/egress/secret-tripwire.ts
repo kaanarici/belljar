@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHmac } from "node:crypto";
+import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { SecretVaultError } from "@belljar/contracts";
 
@@ -169,6 +170,7 @@ function buildNeedles(value: string): Needle[] {
  */
 export class SecretVault implements Contracts.SecretResolver {
   readonly #secrets = new Map<string, StoredSecret>();
+  readonly #registerListeners = new Set<() => void>();
   #redactionOrder: ReadonlyArray<{ readonly text: string; readonly replacement: string }> = [];
 
   register(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
@@ -226,7 +228,23 @@ export class SecretVault implements Contracts.SecretResolver {
       issued: [],
     });
     this.#rebuildRedaction();
+    for (const listener of [...this.#registerListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        debuglog("belljar")(`secret-tripwire: register listener failed: ${String(error)}`);
+      }
+    }
     return handle;
+  }
+
+  /** Runs `listener` synchronously after every successful `register`; returns an idempotent unsubscribe. */
+  onRegister(listener: () => void): () => void {
+    const entry = () => listener();
+    this.#registerListeners.add(entry);
+    return () => {
+      this.#registerListeners.delete(entry);
+    };
   }
 
   resolveForOrigin(name: string, currentOrigin: string, principalId?: string): string {

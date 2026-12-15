@@ -1,84 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createHash } from "node:crypto";
-import { EgressRefusedError, type ExportedApiEndpoint } from "@belljar/contracts";
+import {
+  EgressRefusedError,
+  type ExportedApiEndpoint,
+  type GraduatedReadExecutionResult,
+  type GraduatedReadFailure,
+  type GraduatedReadPlan,
+  type GraduatedReadPlanPolicy,
+  type GraduatedReadPlanSummary,
+  type GraduatedReadPolicy,
+  type GraduatedReadPredicate,
+  type GraduatedReadStep,
+  type GraduatedReadStepResult,
+  sealGraduatedReadPlan,
+  summarizeGraduatedReadPlan,
+  verifyGraduatedReadPlanDigest,
+} from "@belljar/contracts";
 import { replayApiEndpoint } from "./api-exporter.ts";
 import * as Workflow from "./workflow-model.ts";
 import { bindStep, normalizeOrigin, parseUrl } from "./workflow-params.ts";
 
-/** Checks on the parsed JSON body; at least one is required, since a 200 alone proves nothing. */
-export type GraduatedReadPredicate = Readonly<{
-  /** Top-level keys that must be present. */
-  requiredKeys?: readonly string[];
-  /** Dot path (`"rows"`, `"data.items"`) that must hold an array of at least `minArrayLength` (default 1). */
-  nonEmptyArrayPath?: string;
-  minArrayLength?: number;
-  /** Dot path to the exact primitive it must hold, e.g. `{ ok: true }`. */
-  equals?: Readonly<Record<string, string | number | boolean | null>>;
-}>;
+export type {
+  GraduatedReadExecutionResult,
+  GraduatedReadPlan,
+  GraduatedReadPlanSummary,
+  GraduatedReadPolicy,
+  GraduatedReadPredicate,
+  GraduatedReadStep,
+  GraduatedReadStepResult,
+} from "@belljar/contracts";
+export { verifyGraduatedReadPlanDigest } from "@belljar/contracts";
 
-export type GraduatedReadPolicy = Readonly<{
-  /** Exact `http(s)://host[:port]` origins; `*`, paths and userinfo are refused. Private IPs stay blocked. */
-  allowedOrigins: readonly string[];
-  /** Exact loopback origins for local servers; denied by default. */
-  allowLoopbackOrigins?: readonly string[];
-  /** Default 2 MiB, at most 8 MiB. */
-  maxResponseBytes?: number;
-  /** Default 10 s, at most 30 s. */
-  timeoutMs?: number;
-  /** Default 0 (redirects fail closed), at most 3. Hops stay in the allowlist; replay caps hops at 5. */
-  maxRedirects?: number;
-}>;
-
-export type GraduatedReadStep = Readonly<{
-  seq: number;
-  urlTemplate: string;
-  origin: string;
-  expectedStatus: number;
-  expectedSchema: Workflow.JsonShapeDescriptor;
-  predicate: GraduatedReadPredicate;
-  paramNames: readonly string[];
-}>;
-
-type PlanPolicy = Required<Pick<GraduatedReadPolicy, "maxResponseBytes" | "timeoutMs" | "maxRedirects">> &
-  Pick<GraduatedReadPolicy, "allowedOrigins" | "allowLoopbackOrigins">;
-
-export type GraduatedReadPlan = Readonly<{
-  version: 1;
-  planId: string;
-  traceId: string;
-  /** SHA-256 of the canonical JSON of every other plan field. */
-  planDigest: string;
-  steps: readonly GraduatedReadStep[];
-  policy: PlanPolicy;
-  createdAtIso: string;
-}>;
-
+type PlanPolicy = GraduatedReadPlanPolicy;
 type Refusal = Readonly<{ reason: string; detail: string }>;
 export type GraduatedReadQualificationResult =
   | Readonly<{ ok: true; plan: GraduatedReadPlan }>
   | ({ ok: false } & Refusal);
-export type GraduatedReadStepResult = Readonly<{
-  seq: number;
-  url: string;
-  status: number;
-  durationMs: number;
-  data: unknown;
-}>;
-/** `quarantine`: the plan must not run again until requalified. */
-type StepFailure = Refusal & Readonly<{ ok: false; quarantine: boolean; status?: number }>;
+type StepFailure = GraduatedReadFailure;
 type StepOutcome = Readonly<{ ok: true; result: GraduatedReadStepResult; bytes: number }> | StepFailure;
-
-export type GraduatedReadExecutionResult =
-  | Readonly<{
-      ok: true;
-      planDigest: string;
-      durationMs: number;
-      bytesReceived: number;
-      steps: readonly GraduatedReadStepResult[];
-      /** Set on every `auditEveryN`th registry hit: verify this result independently in a browser. */
-      auditRequested: boolean;
-    }>
-  | (StepFailure & Readonly<{ planDigest: string; durationMs: number }>);
 
 export type QualifyGraduatedReadOptions = Readonly<{
   policy: GraduatedReadPolicy;
@@ -114,24 +72,6 @@ const failure = (reason: string, detail: string, quarantine: boolean, status?: n
     ? { ok: false, reason, detail, quarantine }
     : { ok: false, reason, detail, quarantine, status };
 const allowSet = (p: PlanPolicy) => new Set([...p.allowedOrigins, ...(p.allowLoopbackOrigins ?? [])]);
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (!Workflow.isRecord(value)) return JSON.stringify(value) ?? "null";
-  const keys = Object.keys(value).filter((key) => value[key] !== undefined);
-  return `{${keys
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
-    .join(",")}}`;
-}
-
-const digestOf = (body: Omit<GraduatedReadPlan, "planDigest">) =>
-  createHash("sha256").update(canonicalJson(body)).digest("hex");
-
-export function verifyGraduatedReadPlanDigest(plan: GraduatedReadPlan): boolean {
-  const { planDigest, ...body } = plan;
-  return typeof planDigest === "string" && planDigest === digestOf(body);
-}
 
 /** The template's origin, or null when a placeholder, userinfo or backslash touches the authority. */
 function templateOrigin(template: string): string | null {
@@ -250,12 +190,14 @@ export function qualifyGraduatedRead(
     (options.now?.() ?? new Date()).toISOString(),
     options.planId ?? `gr_${traceId}`,
   ];
-  const body = { version: 1 as const, planId, traceId, steps, policy, createdAtIso };
-  return { ok: true, plan: { ...body, planDigest: digestOf(body) } };
+  return {
+    ok: true,
+    plan: sealGraduatedReadPlan({ version: 1, planId, traceId, steps, policy, createdAtIso }),
+  };
 }
 
 /** Re-checks the invariants qualification established, so a re-digested hand edit cannot widen a plan. */
-function planProblem(plan: GraduatedReadPlan): string | undefined {
+function graduatedReadPlanProblem(plan: GraduatedReadPlan): string | undefined {
   const policy = normalizePolicy(plan.policy);
   if (plan.version !== 1 || plan.steps.length === 0) return "unsupported plan version or no steps";
   if (typeof policy === "string") return policy;
@@ -363,7 +305,7 @@ export async function executeGraduatedRead(
   const fail = (f: StepFailure) => ({ ...f, planDigest, durationMs: ms(started) });
   if (!verifyGraduatedReadPlanDigest(plan))
     return fail(failure("plan_digest_mismatch", "plan contents do not match planDigest", true));
-  const invalid = planProblem(plan);
+  const invalid = graduatedReadPlanProblem(plan);
   if (invalid) return fail(failure("plan_invalid", invalid, true));
   const concurrency = boundedInt(options.concurrency, 1, 1, MAX_CONCURRENCY, "concurrency");
   if (typeof concurrency === "string") return fail(failure("invalid_options", concurrency, false));
@@ -384,6 +326,10 @@ export async function executeGraduatedRead(
       if (outcome.ok) {
         steps[i] = outcome.result;
         bytesReceived += outcome.bytes;
+        if (bytesReceived > 8 * MIB) {
+          failed ??= failure("response_limit", `total response exceeded ${8 * MIB} bytes`, true);
+          stop.abort(new Error("total graduated-read response exceeded byte cap"));
+        }
       } else {
         failed ??= outcome;
         stop.abort(new Error(`sibling step failed: ${outcome.reason}`));
@@ -399,35 +345,60 @@ export type GraduatedReadRegistryStats = Readonly<
   Record<"hits" | "quarantines" | "totalBytesReceived" | "auditsRequested", number>
 >;
 
+type RegistryEntry = { plan: GraduatedReadPlan; quarantined?: string; hits: number; auditEveryN: number };
+
 /** Holds qualified plans; a plan that drifts is quarantined and refused until `requalify`. */
 export class GraduatedReadRegistry {
-  readonly #plans = new Map<string, { plan: GraduatedReadPlan; quarantined?: string; hits: number }>();
+  readonly #plans = new Map<string, RegistryEntry>();
   readonly #auditEveryN: number;
   readonly #concurrency: number;
   readonly #stats = { hits: 0, quarantines: 0, totalBytesReceived: 0, auditsRequested: 0 };
 
   /** `auditEveryN` (0 = off) flags every Nth success of a plan for independent browser verification. */
   constructor(options: Readonly<{ auditEveryN?: number; concurrency?: number }> = {}) {
-    const audit = boundedInt(options.auditEveryN, 0, 0, Number.MAX_SAFE_INTEGER, "auditEveryN");
+    this.#auditEveryN = auditOrThrow(options.auditEveryN, 0);
     const concurrency = boundedInt(options.concurrency, 1, 1, MAX_CONCURRENCY, "concurrency");
-    if (typeof audit === "string") throw new RangeError(audit);
     if (typeof concurrency === "string") throw new RangeError(concurrency);
-    this.#auditEveryN = audit;
     this.#concurrency = concurrency;
   }
 
   /** Adds a plan; an id already registered with another digest must go through `requalify`. */
-  register(plan: GraduatedReadPlan): void {
+  register(plan: GraduatedReadPlan, options: Readonly<{ auditEveryN?: number }> = {}): void {
     const existing = this.#plans.get(plan.planId);
     if (existing && existing.plan.planDigest !== plan.planDigest)
       throw new TypeError(`plan ${plan.planId} is registered with another digest; use requalify()`);
-    if (!existing) this.requalify(plan);
+    if (!existing) this.requalify(plan, options);
   }
 
   /** Replaces the plan with a freshly qualified one and lifts its quarantine. */
-  requalify(plan: GraduatedReadPlan): void {
+  requalify(plan: GraduatedReadPlan, options: Readonly<{ auditEveryN?: number }> = {}): void {
     if (!verifyGraduatedReadPlanDigest(plan)) throw new TypeError(`plan ${plan.planId} fails its digest`);
-    this.#plans.set(plan.planId, { plan: structuredClone(plan), hits: 0 });
+    const invalid = graduatedReadPlanProblem(plan);
+    if (invalid) throw new TypeError(`plan ${plan.planId} is invalid: ${invalid}`);
+    const auditEveryN = auditOrThrow(options.auditEveryN, this.#auditEveryN);
+    this.#plans.set(plan.planId, { plan: structuredClone(plan), hits: 0, auditEveryN });
+  }
+
+  has(planId: string): boolean {
+    return this.#plans.has(planId);
+  }
+
+  get(planId: string): GraduatedReadPlan | undefined {
+    return this.#plans.get(planId)?.plan;
+  }
+
+  get size(): number {
+    return this.#plans.size;
+  }
+
+  delete(planId: string): boolean {
+    return this.#plans.delete(planId);
+  }
+
+  summaries(): GraduatedReadPlanSummary[] {
+    return [...this.#plans.values()].map((e) =>
+      summarizeGraduatedReadPlan(e.plan, { ...e, quarantineReason: e.quarantined }),
+    );
   }
 
   quarantineReason(planId: string): string | undefined {
@@ -438,9 +409,10 @@ export class GraduatedReadRegistry {
     return { ...this.#stats };
   }
 
+  /** `concurrency` defaults to the registry's. */
   async execute(
     planId: string,
-    options: Omit<ExecuteGraduatedReadOptions, "concurrency"> = {},
+    options: ExecuteGraduatedReadOptions = {},
   ): Promise<GraduatedReadExecutionResult> {
     const entry = this.#plans.get(planId);
     const planDigest = entry?.plan.planDigest ?? "";
@@ -449,7 +421,8 @@ export class GraduatedReadRegistry {
       const reason = entry ? "plan_quarantined" : "plan_not_registered";
       return { ok: false, quarantine: Boolean(entry), reason, detail, planDigest, durationMs: 0 };
     }
-    const result = await executeGraduatedRead(entry.plan, { ...options, concurrency: this.#concurrency });
+    const concurrency = options.concurrency ?? this.#concurrency;
+    const result = await executeGraduatedRead(entry.plan, { ...options, concurrency });
     if (!result.ok) {
       if (result.quarantine) {
         entry.quarantined = result.reason;
@@ -460,8 +433,14 @@ export class GraduatedReadRegistry {
     entry.hits++;
     this.#stats.hits++;
     this.#stats.totalBytesReceived += result.bytesReceived;
-    const auditRequested = this.#auditEveryN > 0 && entry.hits % this.#auditEveryN === 0;
+    const auditRequested = entry.auditEveryN > 0 && entry.hits % entry.auditEveryN === 0;
     if (auditRequested) this.#stats.auditsRequested++;
     return { ...result, auditRequested };
   }
+}
+
+function auditOrThrow(value: number | undefined, fallback: number): number {
+  const audit = boundedInt(value, fallback, 0, Number.MAX_SAFE_INTEGER, "auditEveryN");
+  if (typeof audit === "string") throw new RangeError(audit);
+  return audit;
 }

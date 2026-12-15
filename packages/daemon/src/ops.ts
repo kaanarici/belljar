@@ -17,6 +17,27 @@ import { jsonBytes, StateViewMemo, sameCursor } from "./state-view.ts";
 
 export { buildBoundedStateView } from "./state-view.ts";
 
+interface PreencodedJson {
+  json: string;
+  byteLength: number;
+}
+
+/** Wire JSON already built for a reply, keyed by identity so the reply object itself is never touched. */
+const preencoded = new WeakMap<object, PreencodedJson>();
+
+export function attachPreencodedJson<T extends object>(
+  value: T,
+  json: string,
+  byteLength = Buffer.byteLength(json, "utf8"),
+): T {
+  preencoded.set(value, { json, byteLength });
+  return value;
+}
+
+export function getPreencodedJson(value: unknown): PreencodedJson | undefined {
+  return typeof value === "object" && value !== null ? preencoded.get(value) : undefined;
+}
+
 export class DaemonHttpError extends Error {
   readonly status: number;
   readonly code: Contracts.WireErrorCode;
@@ -286,32 +307,39 @@ export class LeaseOpLane {
     }
   }
 
-  /** Inlines post-op evidence so goto/act/run/tab ops stay one round trip: a tail delta when the caller sent a cursor. */
+  /**
+   * Inlines post-op evidence (a tail delta when the caller sent a cursor), encoding it once and splicing
+   * it into `baseJson`; the final wire JSON is attached for `makeJsonResponse`.
+   */
   private attachState(
     reply: Contracts.OpReply,
     runtime: RuntimeSession,
     request: Contracts.OpRequest,
-    encodedBytes = jsonBytes(reply),
+    baseJson = JSON.stringify(reply),
+    baseBytes = Buffer.byteLength(baseJson, "utf8"),
   ): Contracts.OpReply {
     // `,"stateDelta":` is 14 bytes.
-    const budget = Math.min(INLINE_STATE_VIEW_BYTES, this.maxOutputBytes - encodedBytes - 14);
+    const budget = Math.min(INLINE_STATE_VIEW_BYTES, this.maxOutputBytes - baseBytes - 14);
     if (
       !STATE_VIEW_OPS.has(request.op) ||
       budget <= 0 ||
       typeof runtime.control.flightTrace !== "function" ||
       typeof runtime.control.networkReceipts !== "function"
     ) {
-      return reply;
+      return attachPreencodedJson(reply, baseJson, baseBytes);
     }
     const state = request.stateCursor
       ? this.stateMemo.delta(runtime, request.stateCursor, budget)
       : { kind: "full" as const, stateView: this.stateMemo.view(runtime, budget) };
-    if (state.kind === "delta") {
-      if (jsonBytes(state.stateDelta) <= budget) reply.stateDelta = state.stateDelta;
-    } else if (jsonBytes(state.stateView) <= budget) {
-      reply.stateView = state.stateView;
-    }
-    return reply;
+    const stateJson = JSON.stringify(state.kind === "delta" ? state.stateDelta : state.stateView);
+    const stateBytes = Buffer.byteLength(stateJson, "utf8");
+    if (stateBytes > budget) return attachPreencodedJson(reply, baseJson, baseBytes);
+    if (state.kind === "delta") reply.stateDelta = state.stateDelta;
+    else reply.stateView = state.stateView;
+    // ASCII key prefix, so its string length is its UTF-8 length; the replaced `}` is re-appended.
+    const prefix = state.kind === "delta" ? ',"stateDelta":' : ',"stateView":';
+    const json = `${baseJson.slice(0, -1)}${prefix}${stateJson}}`;
+    return attachPreencodedJson(reply, json, baseBytes + prefix.length + stateBytes);
   }
 
   /** A cached delta is only valid for the cursor it was built against; other replays get fresh state. */
@@ -354,8 +382,10 @@ export class LeaseOpLane {
       throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
     }
 
-    const argsHash = createHash("sha256").update(canonicalWireJson(request.args)).digest("hex");
     const cacheKey = idempotencyKey ? `${generation}:${grantId}:${request.op}:${idempotencyKey}` : null;
+    const argsHash = cacheKey
+      ? createHash("sha256").update(canonicalWireJson(request.args)).digest("hex")
+      : "";
 
     if (cacheKey) {
       const existing = this.cache.get(cacheKey);
@@ -394,11 +424,12 @@ export class LeaseOpLane {
         meta: this.buildMetaDelta(runtime),
       };
 
-      const encodedBytes = jsonBytes(reply);
-      if (encodedBytes > this.maxOutputBytes) {
+      const baseJson = JSON.stringify(reply);
+      const baseBytes = Buffer.byteLength(baseJson, "utf8");
+      if (baseBytes > this.maxOutputBytes) {
         throw new DaemonHttpError(413, "payload_too_large", "operation_result_exceeds_limit");
       }
-      return this.attachState(reply, runtime, request, encodedBytes);
+      return this.attachState(reply, runtime, request, baseJson, baseBytes);
     };
 
     const runOp = (): Promise<Contracts.OpReply> =>
@@ -414,7 +445,7 @@ export class LeaseOpLane {
 
     try {
       const reply = await promise;
-      const byteSize = jsonBytes(reply);
+      const byteSize = getPreencodedJson(reply)?.byteLength ?? jsonBytes(reply);
       entry.promise = undefined;
       if (byteSize <= this.maxCacheBytes) {
         this.evictCacheToFit(byteSize);

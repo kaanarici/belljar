@@ -12,6 +12,7 @@ import {
 import type { Server } from "bun";
 import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
 import { createDaemonSockets, type DaemonWsData } from "./daemon-sockets.ts";
+import { DaemonGraduatedReadStore } from "./graduated-reads.ts";
 import {
   badRequest,
   type DaemonHttpServer,
@@ -370,8 +371,15 @@ async function serveLeaseResource(
 
   return makeErrorResponse(404, "not_found", requestId, { reason: "route_not_found" });
 }
-export function createDaemonHttpServer(options: DaemonHttpServerOptions): DaemonHttpServer {
+export type DaemonHttpOptions = DaemonHttpServerOptions & {
+  graduatedReads?: DaemonGraduatedReadStore;
+  allowLoopbackGraduatedReads?: boolean;
+};
+export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpServer {
   const hostname = options.hostname ?? "127.0.0.1";
+  const reads =
+    options.graduatedReads ??
+    new DaemonGraduatedReadStore({ allowLoopback: Boolean(options.allowLoopbackGraduatedReads) });
   const requestedPort = options.port ?? 0;
   const { manager, auth } = options;
   const services = { manager, auth };
@@ -385,6 +393,7 @@ export function createDaemonHttpServer(options: DaemonHttpServerOptions): Daemon
   const sockets = createDaemonSockets(manager, () => {
     lastActivityAtMs = Date.now();
   });
+  const metrics = () => sockets.formatPrometheusMetrics() + reads.formatPrometheusMetrics();
 
   const toPublicWsOrigin = (req: Request): string => {
     const base = options.publicOrigin ?? `http://${hostname}:${server.port}`;
@@ -408,11 +417,12 @@ export function createDaemonHttpServer(options: DaemonHttpServerOptions): Daemon
       lastActivityAtMs = Date.now();
       try {
         const url = new URL(req.url);
-
+        const graduated = await reads.handle(req, url.pathname, auth, requestId);
+        if (graduated) return graduated;
         if (url.pathname.startsWith(`${HTTP_V1_ROUTES.leases}/`)) {
           return await serveLeaseRequest(req, srv, url, services, requestId, origin, toPublicWsOrigin);
         }
-        return await serveNodeRequest(req, url, services, requestId, sockets.formatPrometheusMetrics);
+        return await serveNodeRequest(req, url, services, requestId, metrics);
       } catch (error) {
         if (error instanceof DaemonHttpError) {
           return makeErrorResponse(error.status, error.code, requestId, {

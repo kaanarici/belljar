@@ -2,6 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { hostname as osHostname } from "node:os";
 import type { CreateLease } from "@belljar/contracts";
+import type { GraduatedReadTarget } from "./graduated-reads.ts";
 import { createIngressAuthenticator } from "./ingress-auth.ts";
 import type { CreateIntentStore } from "./intent-rules.ts";
 import { SqliteCreateIntentStore } from "./intents.ts";
@@ -62,6 +63,7 @@ export class FleetRouter {
   private closed = false;
 
   private readonly placement: LeasePlacement;
+  private readonly nodeIds: readonly string[];
   constructor(options: FleetRouterOptions) {
     assertNodeTransportSecurity(options.nodes, Boolean(options.allowInsecureNodeTransport));
 
@@ -109,6 +111,7 @@ export class FleetRouter {
       Math.min(500, Math.floor(options.reconcileBatchSize ?? Reconciler.DEFAULT_RECONCILE_BATCH_SIZE)),
     );
     const fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.nodeIds = options.nodes.map((node) => node.nodeId);
     this.pool = new NodePlacementPool({
       nodes: options.nodes,
       pollIntervalMs: options.pollIntervalMs,
@@ -212,6 +215,16 @@ export class FleetRouter {
   async isHealthy(): Promise<boolean> {
     if (this.placement.draining) return false;
     return this.intentStore.isHealthy();
+  }
+
+  /** Read-only: nodes whose last `/capacity` poll reported a live state and whose breaker is closed. */
+  graduatedReadTargets(nowMs = Date.now()): GraduatedReadTarget[] {
+    return this.nodeIds.flatMap((nodeId) => {
+      const state = this.pool.getNodeCapacity(nodeId)?.state;
+      const origin = this.pool.lookupNodeOrigin(nodeId);
+      const live = state === "accepting" || state === "draining";
+      return live && origin && !this.pool.isPlacementBreakerOpen(nodeId, nowMs) ? [{ nodeId, origin }] : [];
+    });
   }
 
   buildDaemonAuthHeaders(actor: AuthenticatedPrincipal, rawClientBearer?: string): Record<string, string> {

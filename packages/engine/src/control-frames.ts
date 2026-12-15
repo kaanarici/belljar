@@ -30,7 +30,7 @@ type ChildState = Pick<
   | "identity"
   | "renderProfile"
   | "readOnly"
-  | "secretVault"
+  | "pendingChildArms"
   | "interceptsEveryRequest"
   | "fetchPatterns"
   | "sessionId"
@@ -57,7 +57,12 @@ function admitChild(
   ctx: ChildState,
   sid: string,
   type: string,
-  guard?: { patterns: readonly unknown[]; strictFrames?: boolean },
+  guard?: {
+    patterns: readonly unknown[];
+    strictFrames?: boolean;
+    socketGuard?: boolean;
+    failClosed?: boolean;
+  },
 ): void {
   ctx.childSessions.add(sid);
   if (type === "worker" || type === "shared_worker") ctx.workerSessions.add(sid);
@@ -66,7 +71,7 @@ function admitChild(
   }
   const arm: Array<Promise<unknown>> = [];
   if (guard) {
-    arm.push(ctx.armSocketGuard(sid));
+    if (guard.socketGuard) arm.push(ctx.armSocketGuard(sid));
     if (type !== "worker") arm.push(ctx.cdp.send("Fetch.enable", { patterns: guard.patterns }, sid));
   }
   if (type === "iframe") {
@@ -82,12 +87,18 @@ function admitChild(
         .catch(() => debuglog("belljar")("control-frames: Worker auto-attach failed")),
     );
   }
-  void Promise.all(arm).then(
-    () => resume(ctx, sid),
+  const tracked: Promise<void> = Promise.all(arm).then(
     () => {
-      if (!guard) void resume(ctx, sid);
+      void resume(ctx, sid);
+    },
+    () => {
+      if (!guard?.failClosed) void resume(ctx, sid);
     },
   );
+  ctx.pendingChildArms.add(tracked);
+  void tracked.finally(() => {
+    ctx.pendingChildArms.delete(tracked);
+  });
 }
 
 /** Records and arms out-of-process iframes and workers under lease tabs so snapshots and acts can reach them. */
@@ -110,9 +121,18 @@ export function installChildTargets(ctx: ChildState): void {
       });
     }
     const guard = ctx.readOnly
-      ? { patterns: TargetPolicy.REQUEST_HOOK_PATTERNS, strictFrames: true }
-      : ctx.secretVault
-        ? { patterns: ctx.fetchPatterns }
+      ? {
+          patterns: TargetPolicy.REQUEST_HOOK_PATTERNS,
+          strictFrames: true,
+          socketGuard: true,
+          failClosed: true,
+        }
+      : ctx.fetchPatterns.length > 0
+        ? {
+            patterns: ctx.fetchPatterns,
+            socketGuard: ctx.interceptsEveryRequest,
+            failClosed: ctx.interceptsEveryRequest,
+          }
         : undefined;
     admitChild(ctx, childSid, type, guard);
   });
@@ -130,7 +150,14 @@ export function installBrowserWorkerGuard(ctx: ChildState): void {
     const type = info?.type;
     if (parentSid !== undefined || !childSid || typeof type !== "string") return;
     if (!TargetPolicy.BROWSER_WORKER_TARGET_TYPES.has(type)) return;
-    const guard = ctx.interceptsEveryRequest ? { patterns: ctx.fetchPatterns } : undefined;
+    const guard =
+      ctx.fetchPatterns.length > 0
+        ? {
+            patterns: ctx.fetchPatterns,
+            socketGuard: ctx.interceptsEveryRequest,
+            failClosed: ctx.interceptsEveryRequest,
+          }
+        : undefined;
     void ctx.ensureTabContext().then(
       (contextId) => {
         if (info?.browserContextId === contextId) admitChild(ctx, childSid, type, guard);

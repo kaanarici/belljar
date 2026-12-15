@@ -7,7 +7,9 @@ import {
 } from "@belljar/contracts";
 import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
 import * as Leases from "./leases.ts";
-import { DaemonHttpError } from "./ops.ts";
+import { DaemonHttpError, getPreencodedJson } from "./ops.ts";
+
+export { attachPreencodedJson, getPreencodedJson } from "./ops.ts";
 
 export interface DaemonHttpServerOptions {
   hostname?: string;
@@ -85,7 +87,7 @@ export function makeJsonResponse(
   requestId: string,
   extraHeaders: Record<string, string> = {},
 ): Response {
-  return new Response(JSON.stringify(payload), {
+  return new Response(getPreencodedJson(payload)?.json ?? JSON.stringify(payload), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",

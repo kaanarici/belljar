@@ -103,8 +103,8 @@ export class ControlState {
   readonly ownedSessions = new Set<string>();
   /** OOPIF and worker sessions auto-attached under lease tabs; guarded ones run the same Fetch gate. */
   readonly childSessions = new Set<string>();
-  /** Dedicated and shared worker sessions tracked so nested workers also receive paused identity overrides. */
   readonly workerSessions = new Set<string>();
+  readonly pendingChildArms = new Set<Promise<void>>();
   readonly readOnly: boolean;
   readonly activeTabListeners = new Set<(previousSessionId: string) => void>();
   identitySeed?: TabIdentitySeed;
@@ -136,6 +136,8 @@ export class ControlState {
   readonly cdpBytes: Record<Contracts.ResourceType, number> = createEmptyResourceByteMap();
   readonly inFlight = new Map<string, TrackedCdpRequest>();
   inFlightOverflow = 0;
+  /** Guards for a secret registered after attach, while they arm; CDP-sending ops await it first. */
+  secretGuardsPending: Promise<void> | null = null;
 
   #sessionId: string;
   #epoch = 0;
@@ -143,7 +145,7 @@ export class ControlState {
   #activationQueue: Promise<unknown> = Promise.resolve();
   #activeTargetId?: string;
   #browserContextId?: string;
-  #fetchPatterns: readonly FetchPattern[];
+  #fetchPatterns: readonly FetchPattern[] = [];
   #requestHook: Contracts.RequestHookHandler | null = null;
   #mainFrameId?: string;
   #lastMainDocumentStatus?: number;
@@ -185,11 +187,10 @@ export class ControlState {
       const resourceType = type.charAt(0).toUpperCase() + type.slice(1);
       this.baseFetchPatterns.push({ resourceType, requestStage: "Request" });
     }
-    if (this.interceptsEveryRequest) this.baseFetchPatterns.push(...TargetPolicy.REQUEST_HOOK_PATTERNS);
     if (!options.egressPolicy.followOffsiteRedirects) {
       this.baseFetchPatterns.push({ urlPattern: "https://*", requestStage: "Response" });
     }
-    this.#fetchPatterns = [...this.baseFetchPatterns];
+    this.refreshFetchPatterns();
   }
 
   get sessionId(): string {
@@ -223,14 +224,13 @@ export class ControlState {
     return this.#closing;
   }
 
-  /** The vault tripwire and a read-only policy both need every http(s) request paused. */
+  /** Read-only or secrets registered (an empty vault is neither): every http(s) request pauses. */
   get interceptsEveryRequest(): boolean {
-    return this.secretVault !== undefined || this.readOnly;
+    return (this.secretVault?.size ?? 0) > 0 || this.readOnly;
   }
-
-  /** Read-only, or secrets registered: WebSockets are limited and the Network domain must stay enabled. */
+  /** Same condition: WebSockets are limited and the Network domain must stay enabled. */
   get socketGuardActive(): boolean {
-    return this.readOnly || (this.secretVault?.size ?? 0) > 0;
+    return this.interceptsEveryRequest;
   }
 
   ticket(): TabTicket {
@@ -336,8 +336,16 @@ export class ControlState {
 
   setRequestHook(fn: Contracts.RequestHookHandler | null): void {
     this.#requestHook = fn;
-    const hook = fn && !this.interceptsEveryRequest ? TargetPolicy.REQUEST_HOOK_PATTERNS : [];
-    this.#fetchPatterns = [...this.baseFetchPatterns, ...hook];
+    this.refreshFetchPatterns();
+  }
+
+  /** Adds the request-stage patterns to the base set once every request must pause (sticky), keeping any hook. */
+  refreshFetchPatterns(): readonly FetchPattern[] {
+    const all = TargetPolicy.REQUEST_HOOK_PATTERNS;
+    const armed = () => this.baseFetchPatterns.includes(all[0]);
+    if (this.interceptsEveryRequest && !armed()) this.baseFetchPatterns.push(...all);
+    this.#fetchPatterns = [...this.baseFetchPatterns, ...(this.#requestHook && !armed() ? all : [])];
+    return this.#fetchPatterns;
   }
 
   /** Registers teardown work; once closed, it runs at once so nothing outlives the control. */
@@ -466,20 +474,12 @@ export class ControlState {
   }
 
   assertMutationAllowed(verb: string): void {
-    if (this.role === "observer") {
-      throw new ControlAuthError(
-        "observer_mutation_forbidden",
-        this.leaseId,
-        `observer role cannot execute mutating verb "${verb}"`,
-      );
-    }
-    if (this.capability === "read") {
-      throw new ControlAuthError(
-        "capability_exceeded",
-        this.leaseId,
-        `read-only capability cannot execute mutating verb "${verb}"`,
-      );
-    }
+    const observer = this.role === "observer";
+    if (!observer && this.capability !== "read") return;
+    const [code, who] = observer
+      ? (["observer_mutation_forbidden", "observer role"] as const)
+      : (["capability_exceeded", "read-only capability"] as const);
+    throw new ControlAuthError(code, this.leaseId, `${who} cannot execute mutating verb "${verb}"`);
   }
 
   async ensureTabContext(): Promise<string> {

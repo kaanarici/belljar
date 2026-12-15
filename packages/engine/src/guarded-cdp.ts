@@ -44,8 +44,9 @@ type GuardedState = Pick<
   | "sessionId"
   | "ownedSessions"
   | "networkEnabled"
+  | "socketRules"
   | "socketGuardActive"
-  | "secretVault"
+  | "secretGuardsPending"
   | "ensureOpen"
   | "assertMutationAllowed"
   | "ensureNetworkEnabled"
@@ -63,6 +64,19 @@ export function dispatchGuardedCdp<T extends Record<string, unknown> = Record<st
   method: string,
   params?: Record<string, unknown>,
   options: GuardedCdpSendOptions = {},
+): Promise<T> {
+  ctx.ensureOpen();
+  // A secret registered after attach arms its guards first; nothing is sent until they hold.
+  const pending = ctx.secretGuardsPending;
+  if (!pending) return sendGuardedCdp<T>(ctx, method, params, options);
+  return pending.then(() => sendGuardedCdp<T>(ctx, method, params, options));
+}
+
+function sendGuardedCdp<T extends Record<string, unknown>>(
+  ctx: GuardedState,
+  method: string,
+  params: Record<string, unknown> | undefined,
+  options: GuardedCdpSendOptions,
 ): Promise<T> {
   ctx.ensureOpen();
   const isReadOnlyMethod = GUARDED_READ_ONLY_CDP_METHODS.has(method);
@@ -96,11 +110,12 @@ export function dispatchGuardedCdp<T extends Record<string, unknown> = Record<st
   const targetSessionId = options.sessionId ?? ctx.sessionId;
   // Disabling Network drops the socket rules (and they never apply while it is off): keep it enabled.
   if (method === "Network.disable") {
-    // With a vault, secrets can arrive at any moment and their socket rules need the domain on.
-    if (ctx.socketGuardActive || ctx.secretVault) {
+    // An empty vault lets it through; a later secret re-enables Network while its guards arm.
+    if (ctx.socketGuardActive) {
       return ctx.ensureNetworkEnabled(targetSessionId).then(() => ({}) as T);
     }
     ctx.networkEnabled.delete(targetSessionId);
+    ctx.socketRules.delete(targetSessionId);
   }
   const allowRawRuntimeEnable =
     ctx.role === "owner" && ctx.capability !== "read" && options.allowRawRuntimeEnable === true;

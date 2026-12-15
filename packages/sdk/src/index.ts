@@ -43,6 +43,7 @@ export type {
   GateHookContext,
   GateHookDecision,
   GateLiveView,
+  GraduatedReadPlanSummary,
   HandoffDetection,
   HandoffEndpointStatus,
   HandoffEvent,
@@ -227,6 +228,13 @@ export {
   EncryptedProfileStore,
   FileProfileStorage,
   formatSnapshotTree,
+  type GraduatedReadExecutionResult,
+  type GraduatedReadPlan,
+  type GraduatedReadPolicy,
+  type GraduatedReadPredicate,
+  type GraduatedReadQualificationResult,
+  GraduatedReadRegistry,
+  type GraduatedReadStepResult,
   generateProfileMasterKey,
   generateReceiptSigningKeyPair,
   HermeticReplayMissError,
@@ -239,6 +247,7 @@ export {
   planKeystrokeTiming,
   planMousePath,
   planScrollTicks,
+  qualifyGraduatedRead,
   ReceiptCleanCertificationError,
   replayApiEndpoint,
   resolveHumanizeConfig,
@@ -283,6 +292,12 @@ export {
   SessionClosedError,
   type SessionClosedReason,
 } from "./errors.ts";
+export {
+  type ExecuteGraduatedReadCallOptions,
+  type GraduatedReadClient,
+  GraduatedReadRequestError,
+  type RegisterGraduatedReadOptions,
+} from "./graduated-reads.ts";
 export type {
   ListNetworkRequestsOptions,
   NetworkRequestDetail,

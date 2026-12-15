@@ -20,6 +20,7 @@ type FetchState = Pick<
   | "childSessions"
   | "egressPolicy"
   | "secretVault"
+  | "socketGuardActive"
   | "onExfilAttempt"
   | "readOnly"
   | "stripTypes"
@@ -75,7 +76,7 @@ async function handleRequestStage(
     resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason });
   };
   // Secrets can be registered after a page loads: refresh this session's socket rules before it proceeds.
-  if (ctx.secretVault) await ctx.armSocketGuard(sid);
+  if (ctx.socketGuardActive) await ctx.armSocketGuard(sid);
   const exfil = await inspectPausedRequest(ctx, sid, req, networkId);
   if (ctx.closed) return;
   if (exfil) {

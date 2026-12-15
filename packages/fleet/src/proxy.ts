@@ -196,7 +196,7 @@ export interface ForwardLeaseRequest {
 
 /**
  * Forwards one lease-scoped HTTP request pinned to the owning node, then rewrites daemon lease ids
- * and CDP websocket URLs onto the signed handle. SSE and downloads stream through unbuffered.
+ * and CDP websocket URLs onto the signed handle. All other response bodies stream through unbuffered.
  */
 export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<Response> {
   const { req, requestId, handle, subPath, owner } = params;
@@ -261,6 +261,11 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
   }
 
   if (params.bootEpochChanged && (await lostWithDeadBoot(req, upstreamRes))) {
+    await upstreamRes.body
+      ?.cancel("lease_lost")
+      .catch((error: unknown) =>
+        debuglog("belljar")(`proxy: dead-boot body cancel failed: ${String(error)}`),
+      );
     return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
   }
 
@@ -303,14 +308,12 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
     return new Response(JSON.stringify(json), { status: upstreamRes.status, headers: respHeaders });
   }
 
-  // Stream SSE frames and file downloads through unbuffered; client disconnect cancels the upstream body.
-  const streamed = subPath === "/live/stream" || subPath.startsWith("/downloads/");
-  if (upstreamRes.ok && req.method === "GET" && streamed && upstreamRes.body) {
-    if (subPath === "/live/stream") respHeaders.set("x-accel-buffering", "no");
-    return new Response(upstreamRes.body, { status: upstreamRes.status, headers: respHeaders });
+  // Every other body streams through unbuffered (fetch already decoded any content-encoding, and neither
+  // it nor content-length is forwarded); client disconnect cancels the upstream body.
+  if (upstreamRes.ok && req.method === "GET" && subPath === "/live/stream") {
+    respHeaders.set("x-accel-buffering", "no");
   }
-
-  return new Response(await upstreamRes.arrayBuffer(), { status: upstreamRes.status, headers: respHeaders });
+  return new Response(upstreamRes.body, { status: upstreamRes.status, headers: respHeaders });
 }
 
 export {

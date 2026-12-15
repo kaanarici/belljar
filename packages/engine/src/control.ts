@@ -75,6 +75,9 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   #screencast?: SharedScreencast;
   /** Broker receipts evicted before this control attached; they never reached `cdpReceipts`. */
   #brokerDroppedBeforeAttach = 0;
+  /** Request-stage Fetch, socket rules and worker custody are on every session (from attach, or a late secret). */
+  #secretGuardsArmed = false;
+  #browserWorkerGuard = false;
   readonly #state: ControlState;
   private get sessionId() {
     return this.#state.sessionId;
@@ -100,6 +103,15 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     const state = this.#state;
     const sid = state.sessionId;
     this.#brokerDroppedBeforeAttach = state.broker.droppedReceipts ?? 0;
+    this.#secretGuardsArmed = state.interceptsEveryRequest;
+    const vault = state.secretVault;
+    if (vault) {
+      state.addUnsubscriber(
+        vault.onRegister(() => {
+          this.armSecretGuards().catch(() => debuglog("belljar")("control: Secret guards failed to arm"));
+        }),
+      );
+    }
     installNetworkListeners(state);
     ControlFrames.installChildTargets(state);
     if (this.role === "owner" && this.capability !== "read") installDialogHandler(state);
@@ -112,22 +124,82 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
       installFetchInterceptor(state);
       enableCalls.push(state.cdp.send("Fetch.enable", { patterns: state.fetchPatterns }, sid));
     }
-    if (this.role === "owner" && (state.interceptsEveryRequest || (state.identity && state.renderProfile))) {
-      ControlFrames.installBrowserWorkerGuard(state);
-      enableCalls.push(
-        state.cdp
-          .send("Target.setAutoAttach", BROWSER_WORKER_AUTO_ATTACH)
-          .catch(() => debuglog("belljar")("control: Browser worker auto-attach unavailable")),
-      );
+    if (state.fetchPatterns.length > 0 || (state.identity && state.renderProfile)) {
+      enableCalls.push(this.guardBrowserWorkers());
     }
     if (state.readOnly) {
       enableCalls.push(state.armReadOnlyPage(sid));
     } else {
-      if (state.secretVault) enableCalls.push(state.armSocketGuard(sid));
+      if (state.socketGuardActive) enableCalls.push(state.armSocketGuard(sid));
       if (this.role === "owner") enableCalls.push(state.armFrameAutoAttach(sid));
     }
     enableCalls.push(state.mainFrame().catch(() => debuglog("belljar")("control: Main frame unavailable")));
     await Promise.all(enableCalls);
+  }
+
+  /** Owner only, once: holds the context's browser-level shared and service workers until they are armed. */
+  private guardBrowserWorkers(): Promise<unknown> {
+    if (this.role !== "owner" || this.#browserWorkerGuard) return Promise.resolve();
+    this.#browserWorkerGuard = true;
+    ControlFrames.installBrowserWorkerGuard(this.#state);
+    return this.#state.cdp
+      .send("Target.setAutoAttach", BROWSER_WORKER_AUTO_ATTACH)
+      .catch(() => debuglog("belljar")("control: Browser worker auto-attach unavailable"));
+  }
+
+  /**
+   * A secret registered after attach: patterns switch at once (so tabs and children attached from now on
+   * pause every request), then every live session is armed. Runs are serialized, and CDP-sending ops await
+   * `secretGuardsPending`, so none runs before the guards hold. A failed run is retried by the next op.
+   */
+  private armSecretGuards(): Promise<void> {
+    const state = this.#state;
+    if (state.closed || state.closing || !state.interceptsEveryRequest) return Promise.resolve();
+    state.refreshFetchPatterns();
+    installFetchInterceptor(state);
+    const arm = () => this.armSecretSessions();
+    const pending: Promise<void> = (state.secretGuardsPending ?? Promise.resolve())
+      .then(arm, arm)
+      .finally(() => {
+        if (state.secretGuardsPending === pending) state.secretGuardsPending = null;
+      });
+    state.secretGuardsPending = pending;
+    return pending;
+  }
+
+  /** First run: Fetch on every session plus worker auto-attach. Every run refreshes Network and socket rules. */
+  private async armSecretSessions(): Promise<void> {
+    const state = this.#state;
+    if (state.closed) return;
+    const firstArm = !this.#secretGuardsArmed;
+    const patterns = state.fetchPatterns;
+    const arm = (sid: string) =>
+      Promise.all([
+        state.ensureNetworkEnabled(sid).then(() => state.armSocketGuard(sid)),
+        firstArm ? state.cdp.send("Fetch.enable", { patterns }, sid) : undefined,
+      ]);
+    // A child (OOPIF or worker) can detach mid-arm or not speak Fetch; only tab sessions must arm.
+    const child = (sid: string) =>
+      arm(sid).catch(() => debuglog("belljar")("control: Child secret guard failed"));
+    await Promise.all([
+      ...[...state.ownedSessions].map(arm),
+      ...[...state.childSessions].map(child),
+      firstArm ? this.guardBrowserWorkers() : undefined,
+    ]);
+    if (state.pendingChildArms.size > 0) await Promise.all([...state.pendingChildArms]);
+    this.#secretGuardsArmed = true;
+  }
+
+  /** Guards a late secret still needs before a CDP-sending op; null (no await) when they already hold. */
+  private secretGuardsReady(): Promise<void> | null {
+    const state = this.#state;
+    if (state.secretGuardsPending) return state.secretGuardsPending;
+    return !this.#secretGuardsArmed && state.interceptsEveryRequest ? this.armSecretGuards() : null;
+  }
+
+  private afterSecretGuards<T>(run: () => Promise<T>): Promise<T> {
+    const ready = this.secretGuardsReady();
+    return ready ? ready.then(run) : run();
   }
 
   /**
@@ -139,16 +211,23 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     const state = this.#state;
     state.ensureOpen();
     state.assertMutationAllowed("Fetch.enable");
+    const ready = this.secretGuardsReady();
+    if (ready) await ready;
+    state.ensureOpen();
     state.setRequestHook(fn);
     installFetchInterceptor(state);
     const patterns = state.fetchPatterns;
-    await Promise.all(
-      [...state.ownedSessions].map((sid) =>
-        patterns.length > 0
-          ? state.cdp.send("Fetch.enable", { patterns }, sid)
-          : state.cdp.send("Fetch.disable", undefined, sid),
+    const toggleFetch = (sid: string) =>
+      patterns.length > 0
+        ? state.cdp.send("Fetch.enable", { patterns }, sid)
+        : state.cdp.send("Fetch.disable", undefined, sid);
+    await Promise.all([
+      ...[...state.ownedSessions].map(toggleFetch),
+      ...[...state.childSessions].map((sid) =>
+        toggleFetch(sid).catch(() => debuglog("belljar")("control: Child Fetch toggle failed")),
       ),
-    );
+      patterns.length > 0 ? this.guardBrowserWorkers() : undefined,
+    ]);
   }
 
   dialogEvents(): Contracts.JavaScriptDialogEvent[] {
@@ -161,15 +240,17 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
 
   /** Cross-origin frames under the active tab. */
   listFrameTargets(): Promise<Contracts.FrameTargetInfo[]> {
-    return ControlFrames.listFrameTargets(this.#state);
+    return this.afterSecretGuards(() => ControlFrames.listFrameTargets(this.#state));
   }
 
   evaluateIsolatedInFrame<T = unknown>(frameIndex: number, expression: string): Promise<T> {
-    return ControlFrames.evaluateIsolatedInFrame<T>(this.#state, frameIndex, expression);
+    return this.afterSecretGuards(() =>
+      ControlFrames.evaluateIsolatedInFrame<T>(this.#state, frameIndex, expression),
+    );
   }
 
   frameViewportOrigin(frameIndex: number): Promise<{ x: number; y: number }> {
-    return ControlFrames.frameViewportOrigin(this.#state, frameIndex);
+    return this.afterSecretGuards(() => ControlFrames.frameViewportOrigin(this.#state, frameIndex));
   }
 
   setFileInputFiles(
@@ -177,7 +258,9 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     files: readonly string[],
     frameIndex?: number,
   ): Promise<boolean> {
-    return ControlFrames.setFileInputFiles(this.#state, elementExpression, files, frameIndex);
+    return this.afterSecretGuards(() =>
+      ControlFrames.setFileInputFiles(this.#state, elementExpression, files, frameIndex),
+    );
   }
 
   getLastMainDocumentStatus(): number | undefined {
@@ -219,7 +302,9 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     else this.assertControlMutation("evaluateIsolated");
     const call = (sid: string, fid?: string) =>
       callIsolatedModule<T>(state.cdp, sid, key, source, op, args, fid);
-    return frameId === undefined ? state.inMainFrame(call) : call(state.sessionId, frameId);
+    return this.afterSecretGuards(() =>
+      frameId === undefined ? state.inMainFrame(call) : call(state.sessionId, frameId),
+    );
   }
 
   private createGuardedBridge(): GuardedControlBridge {
@@ -250,7 +335,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
         method: string,
         params?: Record<string, unknown>,
         options?: GuardedCdpSendOptions,
-      ) => dispatchGuardedCdp<T>(state, method, params, options),
+      ) => this.afterSecretGuards(() => dispatchGuardedCdp<T>(state, method, params, options)),
       subscribeGuardedEvents: (handler, options) => subscribeGuardedEvents(state, handler, options),
       runReadOnlyProbe: <T = unknown>(probe: ReadOnlyDomProbe) => this.runReadOnlyProbe<T>(probe),
       callIsolatedModule: <T = unknown>(
@@ -270,14 +355,16 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   }
 
   navigate(url: string, options: Contracts.NavigateOptions = {}): Promise<Contracts.NavigateResult> {
-    return navigate(this.#state, url, options);
+    return this.afterSecretGuards(() => navigate(this.#state, url, options));
   }
 
   async evaluateIsolated<T = unknown>(expression: string): Promise<T> {
     this.#state.ensureOpen();
     this.#state.assertMutationAllowed("evaluateIsolated");
     const state = this.#state;
-    return state.inMainFrame((sid, frameId) => state.cdp.evaluateIsolated<T>(sid, expression, frameId));
+    return this.afterSecretGuards(() =>
+      state.inMainFrame((sid, frameId) => state.cdp.evaluateIsolated<T>(sid, expression, frameId)),
+    );
   }
 
   async waitForSelector(selector: string, timeoutMs = 10_000): Promise<boolean> {

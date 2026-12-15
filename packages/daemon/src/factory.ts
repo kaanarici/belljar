@@ -8,6 +8,7 @@ import type { EncryptedProfileStore } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
 import type { DaemonApiKeyConfig } from "./actor-policy.ts";
 import { DaemonAuthStore, type RouterServiceTokenConfig } from "./auth.ts";
+import type { DaemonGraduatedReadStore } from "./graduated-reads.ts";
 import { createDaemonHttpServer } from "./http.ts";
 import type { DaemonHttpServer } from "./http-request.ts";
 import { DaemonJournal } from "./journal.ts";
@@ -43,6 +44,10 @@ export interface CreateDaemonOptions {
   profileStore?: EncryptedProfileStore;
   handleSignals?: boolean;
   onSignalExit?: () => void;
+  /** Pre-lease graduated-read store; one is created when omitted. */
+  graduatedReads?: DaemonGraduatedReadStore;
+  /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
+  allowLoopbackGraduatedReads?: boolean;
 }
 
 const MIB = 1024 * 1024;
@@ -214,6 +219,8 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     auth,
     ...(options.idleShutdownMs !== undefined ? { idleShutdownMs: options.idleShutdownMs } : {}),
     ...(options.onIdleShutdown ? { onIdleShutdown: options.onIdleShutdown } : {}),
+    ...(options.graduatedReads ? { graduatedReads: options.graduatedReads } : {}),
+    allowLoopbackGraduatedReads: options.allowLoopbackGraduatedReads === true,
   });
 
   if (options.handleSignals) {

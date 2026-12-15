@@ -14,6 +14,7 @@ import {
   wireJsonReplacer,
 } from "@belljar/contracts";
 import { isLoopbackIp } from "@belljar/engine";
+import * as GraduatedReads from "./graduated-reads.ts";
 import * as RemoteControl from "./remote-control.ts";
 
 export { RemoteBrowserControl } from "./remote-control.ts";
@@ -91,8 +92,9 @@ function mapWireErrorToDomain(
   });
 }
 
-export class RemoteLeaseProvider implements Contracts.LeaseProvider {
+export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedReads.GraduatedReadClient {
   readonly baseOrigin: string;
+  readonly #reads: GraduatedReads.RemoteGraduatedReads;
   private readonly apiKey: string;
   private readonly fetchFn: typeof globalThis.fetch;
   private readonly tracked = new Map<string, TrackedRemoteLease>();
@@ -105,6 +107,31 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider {
     }
     this.apiKey = options.apiKey.trim();
     this.fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#reads = new GraduatedReads.RemoteGraduatedReads(this.baseOrigin, this.apiKey, this.fetchFn);
+  }
+
+  /** Registers a qualified plan for pre-lease graduated reads; no browser lease is opened. */
+  registerGraduatedRead(
+    plan: Contracts.GraduatedReadPlan,
+    options?: GraduatedReads.RegisterGraduatedReadOptions,
+  ): Promise<Contracts.GraduatedReadPlanSummary> {
+    return this.#reads.registerGraduatedRead(plan, options);
+  }
+
+  listGraduatedReads(): Promise<Contracts.GraduatedReadPlanSummary[]> {
+    return this.#reads.listGraduatedReads();
+  }
+
+  /** Drift, egress and upstream failures resolve to `{ ok: false, ... }`; auth, 404 and transport errors throw. */
+  executeGraduatedRead(
+    planId: string,
+    options?: GraduatedReads.ExecuteGraduatedReadCallOptions,
+  ): Promise<Contracts.GraduatedReadExecutionResult> {
+    return this.#reads.executeGraduatedRead(planId, options);
+  }
+
+  deleteGraduatedRead(planId: string): Promise<boolean> {
+    return this.#reads.deleteGraduatedRead(planId);
   }
 
   getHandleForLease(leaseId: string): string | undefined {

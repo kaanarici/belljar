@@ -1,4 +1,5 @@
 import {
+  HTTP_V1_ROUTES as BASE_HTTP_V1_ROUTES,
   type CdpCompatibilityMode,
   type ControlRequest,
   checkAllowedKeys,
@@ -19,6 +20,16 @@ import type { ControlCapability, RetirementReason } from "./types.ts";
 
 export type { CreateLeaseEgress } from "./http-types.ts";
 export { decodeCreateLease } from "./lease-decoder.ts";
+
+const graduatedRead = (planId: string) => `/v1/graduated-reads/${encodeURIComponent(planId)}`;
+
+export const HTTP_V1_ROUTES = {
+  ...BASE_HTTP_V1_ROUTES,
+  graduatedReads: "/v1/graduated-reads",
+  graduatedReadRun: "/v1/graduated-reads/run",
+  graduatedRead,
+  graduatedReadExecute: (planId: string) => `${graduatedRead(planId)}/execute`,
+} as const;
 
 const VALID_OP_NAMES = new Set<string>([
   "goto",

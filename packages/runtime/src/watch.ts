@@ -6,6 +6,8 @@ import { lineDiffOps } from "./snapshot-diff.ts";
 export interface WatchSnapshotSource {
   snapshot(options?: SnapshotOptions): Promise<PageSnapshot>;
   isClosed?(): boolean;
+  /** Optional cheap revision token; unchanged tokens let idle watch polls skip full DOM snapshots. */
+  watchRevision?(): Promise<string | null>;
 }
 
 export interface WatchOptions {
@@ -14,6 +16,8 @@ export interface WatchOptions {
   readonly debounceMs?: number;
   readonly pollIntervalMs?: number;
   readonly maxEvents?: number;
+  /** Force a full reconciliation snapshot every N idle polls even if `watchRevision` is unchanged. */
+  readonly reconcileEveryPolls?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -53,6 +57,16 @@ const clamp = (value: number | undefined, fallback: number, min: number, max: nu
   value === undefined || !Number.isFinite(value) ? fallback : Math.min(max, Math.max(min, Math.floor(value)));
 
 const MAX_SETTLE_ROUNDS = 8;
+const DEFAULT_RECONCILE_EVERY_POLLS = 10;
+
+async function readWatchRevision(source: WatchSnapshotSource): Promise<string | null> {
+  if (!source.watchRevision) return null;
+  try {
+    return await source.watchRevision();
+  } catch {
+    return null;
+  }
+}
 
 /** Zero-context unified diff (`@@ -a,b +c,d @@` hunks) between two rendered trees. */
 export function unifiedLineDiff(
@@ -108,6 +122,7 @@ export async function* watchSession(
   const debounceMs = clamp(options.debounceMs, 150, 0, 10_000);
   const pollIntervalMs = clamp(options.pollIntervalMs, 250, 10, 60_000);
   const maxEvents = clamp(options.maxEvents, Number.MAX_SAFE_INTEGER, 1, Number.MAX_SAFE_INTEGER);
+  const reconcileEveryPolls = clamp(options.reconcileEveryPolls, DEFAULT_RECONCILE_EVERY_POLLS, 1, 1_000);
 
   const stop = new AbortController();
   const onAbort = () => stop.abort();
@@ -154,8 +169,11 @@ export async function* watchSession(
 
   try {
     if (done()) return;
+    let lastRev = source.watchRevision ? await readWatchRevision(source) : null;
+    if (done()) return;
     let last = await capture();
     if (!last) return;
+    let idlePolls = 0;
     let seq = 1;
     yield {
       kind: "initial",
@@ -171,18 +189,34 @@ export async function* watchSession(
     while (seq < maxEvents) {
       await sleep(pollIntervalMs);
       if (done()) return;
+      if (source.watchRevision) {
+        const rev = await readWatchRevision(source);
+        if (done()) return;
+        if (rev !== null && lastRev !== null && rev === lastRev && idlePolls + 1 < reconcileEveryPolls) {
+          idlePolls++;
+          continue;
+        }
+        idlePolls = 0;
+        lastRev = rev;
+      }
       let next = await capture();
       if (!next) return;
       if (same(next, last)) continue;
+      let settledRev = lastRev;
       for (let round = 0; round < MAX_SETTLE_ROUNDS && debounceMs > 0; round++) {
         await sleep(debounceMs);
         if (done()) return;
+        if (source.watchRevision) {
+          settledRev = await readWatchRevision(source);
+          if (done()) return;
+        }
         const settled = await capture();
         if (!settled) return;
         const stable = same(settled, next);
         next = settled;
         if (stable) break;
       }
+      lastRev = settledRev;
       if (same(next, last)) continue;
       const { diff, addedLines, removedLines } = unifiedLineDiff(last.tree, next.tree);
       seq++;

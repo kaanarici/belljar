@@ -8,6 +8,7 @@ import {
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { Server } from "bun";
+import { FleetGraduatedReadService, type GraduatedReadTarget } from "./graduated-reads.ts";
 import { createAdminAuthenticator, type IngressAuthOptions } from "./ingress-auth.ts";
 import type { AuthenticatedPrincipal, PlaceResult } from "./node-client.ts";
 import {
@@ -46,7 +47,11 @@ export interface RouterCore {
   readonly pool: {
     getNodeCapacity(nodeId: string): { readonly bootId: string } | undefined;
     recordEndedLease?(nodeId: string): void;
+    recordTransportFailure?(nodeId: string): void;
+    recordTransportSuccess?(nodeId: string): void;
   };
+  /** Daemons that may run stateless graduated reads; none means graduated reads answer 503. */
+  graduatedReadTargets?(): readonly GraduatedReadTarget[];
   owner(handle: string): { nodeId: string; bootId: string; leaseId: string; origin: URL } | null;
   place(
     actor: AuthenticatedPrincipal,
@@ -71,6 +76,8 @@ export interface RouterServeOptions extends IngressAuthOptions {
   maxWsBufferedBytes?: number;
   wsConnectTimeoutMs?: number;
   fetch?: typeof globalThis.fetch;
+  /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
+  allowLoopbackGraduatedReads?: boolean;
 }
 
 export interface ServedRouter {
@@ -80,7 +87,11 @@ export interface ServedRouter {
   close(): Promise<void>;
 }
 
-async function formatPrometheusMetrics(router: RouterCore, ws: WsProxyStats): Promise<string> {
+async function formatPrometheusMetrics(
+  router: RouterCore,
+  ws: WsProxyStats,
+  reads: FleetGraduatedReadService,
+): Promise<string> {
   const snap = router.getMetricsSnapshot();
   const ready = await router.isHealthy();
   let intentCount = 0;
@@ -125,6 +136,7 @@ async function formatPrometheusMetrics(router: RouterCore, ws: WsProxyStats): Pr
   for (const [code, count] of ws.closesByCode) {
     lines.push(`belljar_router_ws_closes_total{code="${code}"} ${count}`);
   }
+  lines.push(...reads.formatPrometheusMetrics());
   return `${lines.join("\n")}\n`;
 }
 
@@ -309,6 +321,15 @@ export function serveFleetRouter(
     wsConnectTimeoutMs: Math.max(250, options.wsConnectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS),
   });
 
+  const reads = new FleetGraduatedReadService({
+    targets: () => router.graduatedReadTargets?.() ?? [],
+    authHeaders: (actor, bearer) => router.buildDaemonAuthHeaders(actor, bearer),
+    allowLoopback: options.allowLoopbackGraduatedReads === true,
+    maxBodyBytes,
+    fetch: fetchFn,
+    onTransportFailure: (nodeId) => router.pool.recordTransportFailure?.(nodeId),
+    onTransportSuccess: (nodeId) => router.pool.recordTransportSuccess?.(nodeId),
+  });
   const routeLease = leaseRoute(router, options, authenticateApiKey, hostname, maxBodyBytes, fetchFn);
   let closed = false;
   const server: Server<RouterWsData> = Bun.serve<RouterWsData>({
@@ -335,7 +356,7 @@ export function serveFleetRouter(
       }
 
       if (req.method === "GET" && path === HTTP_V1_ROUTES.metrics) {
-        return new Response(await formatPrometheusMetrics(router, ws.stats), {
+        return new Response(await formatPrometheusMetrics(router, ws.stats, reads), {
           status: 200,
           headers: {
             "content-type": "text/plain; version=0.0.4; charset=utf-8",
@@ -363,6 +384,9 @@ export function serveFleetRouter(
         };
         return jsonResponse(ok ? 200 : 503, body, requestId);
       }
+
+      const graduated = await reads.handle(req, path, authenticateApiKey, requestId);
+      if (graduated) return graduated;
 
       // 2. POST /v1/leases: authenticate at ingress before reading body or touching intentStore.
       if (req.method === "POST" && path === HTTP_V1_ROUTES.leases) {
