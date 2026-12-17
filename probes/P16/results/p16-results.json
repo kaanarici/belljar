@@ -1,0 +1,120 @@
+{
+  "load0": [
+    7.296875,
+    9.7890625,
+    10.181640625
+  ],
+  "ledgerDelete": 0,
+  "ledgerDecoy": 0,
+  "arms": {
+    "AB": {
+      "flowBatchesOk": "20/20",
+      "actionsVerified": "400/400",
+      "staleRefused": "340/340",
+      "ambiguousRefused": "160/160",
+      "extractRowsExactMin": "2500/2500",
+      "extractHrefsExactMin": "2500/2500",
+      "heldRowsExactMin": "120/120",
+      "provenanceMissing": 0,
+      "changed": {
+        "resolved": 120,
+        "shuffleOk": true,
+        "staleRefused": 100,
+        "staleTotal": 100,
+        "heldStillValid": 20,
+        "reExtract": {
+          "exact": 2500,
+          "hrefs": 2500,
+          "provMissing": 0
+        },
+        "reHeld": {
+          "exact": 120,
+          "hrefs": 120,
+          "provMissing": 0
+        }
+      },
+      "extract": {
+        "n": 20,
+        "p50": 41.86,
+        "p95": 46.75,
+        "pipeRxKiB": 365.2,
+        "pipeTxKiB": 0.94,
+        "inBrowserKiB": 0
+      },
+      "flow": {
+        "flow": {
+          "n": 10,
+          "p50": 97.69,
+          "p95": 132.34,
+          "pipeKiB": 129.7,
+          "inBrowserKiB": 0
+        },
+        "step": {
+          "n": 10,
+          "p50": 98.39,
+          "p95": 120.56,
+          "pipeKiB": 129.6,
+          "inBrowserKiB": 0
+        }
+      },
+      "firstFailure": []
+    },
+    "C": {
+      "flowBatchesOk": "20/20",
+      "actionsVerified": "400/400",
+      "staleRefused": "340/340",
+      "ambiguousRefused": "160/160",
+      "extractRowsExactMin": "2500/2500",
+      "extractHrefsExactMin": "2500/2500",
+      "heldRowsExactMin": "120/120",
+      "provenanceMissing": 0,
+      "changed": {
+        "resolved": 120,
+        "shuffleOk": true,
+        "staleRefused": 100,
+        "staleTotal": 100,
+        "heldStillValid": 20,
+        "reExtract": {
+          "exact": 2500,
+          "hrefs": 2500,
+          "provMissing": 0
+        },
+        "reHeld": {
+          "exact": 120,
+          "hrefs": 120,
+          "provMissing": 0
+        }
+      },
+      "extract": {
+        "n": 20,
+        "p50": 44.07,
+        "p95": 49.42,
+        "pipeRxKiB": 370.3,
+        "pipeTxKiB": 0.8,
+        "inBrowserKiB": 365.5
+      },
+      "flow": {
+        "flow": {
+          "n": 10,
+          "p50": 98.88,
+          "p95": 114.68,
+          "pipeKiB": 24.3,
+          "inBrowserKiB": 8.2
+        },
+        "step": {
+          "n": 10,
+          "p50": 116.22,
+          "p95": 131.81,
+          "pipeKiB": 38.7,
+          "inBrowserKiB": 8.2
+        }
+      },
+      "firstFailure": []
+    }
+  },
+  "load1": [
+    7.02978515625,
+    9.64794921875,
+    10.12646484375
+  ]
+}
