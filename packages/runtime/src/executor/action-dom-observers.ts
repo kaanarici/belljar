@@ -98,6 +98,31 @@ const collectAmbientResources = (layout) => {
 };
 `;
 
+/** Clears in-page ambient trackers after an external writer (driver/person) hands back control. */
+export const RESET_PAGE_AMBIENT_EXPRESSION = `(() => {
+  const K = Symbol.for("belljar.isolated.layout");
+  const now = typeof performance !== "undefined" ? performance.now() : 0;
+  const s = globalThis[K];
+  if (s) {
+    s.ambientMut = new WeakMap();
+    s.ambientResourcePaths = new Set();
+    s.ambientNavCount = 0;
+    s.idleSinceTime = now;
+  } else {
+    globalThis[K] = {
+      rects: new WeakMap(),
+      layoutMut: new WeakMap(),
+      ambientMut: new WeakMap(),
+      ambientResourcePaths: new Set(),
+      ambientNavCount: 0,
+      idleSinceTime: now,
+      actionActive: false,
+      obs: null,
+      navObs: false,
+    };
+  }
+})()`;
+
 // Capture causal non-ambient mutations from before dispatch until post-state readback.
 export const INSTALL_OBSERVER = `
   const cleanupActionObs = (obsState) => {

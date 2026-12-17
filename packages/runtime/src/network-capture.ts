@@ -53,9 +53,10 @@ export class NetworkCapture {
   private readonly updateListeners = new Set<() => void>();
   private closed = false;
   private readonly canToggleNetwork: boolean;
-  private networkDomainEnabled: boolean;
-  private currentMainFrameId: string | undefined;
-  private ambientSameDocNav = false;
+  private readonly isExternalWriterActive?: () => boolean;
+  private readonly networkDisabledSessions = new Set<string>();
+  private readonly mainFrameIds = new Map<string, string>();
+  private readonly ambientNavSessions = new Set<string>();
   private inActionSameDocNavCount = 0;
 
   constructor(
@@ -65,22 +66,22 @@ export class NetworkCapture {
     this.traffic = new CapturedTraffic(options);
     this.bridge = bridge;
     this.canToggleNetwork = Boolean(bridge && options.allowNetworkToggle);
-    this.networkDomainEnabled = Boolean(bridge);
+    this.isExternalWriterActive = options.isExternalWriterActive;
     if (bridge) {
       this.attachListeners(bridge);
     }
   }
 
   get isNetworkDomainEnabled(): boolean {
-    return this.networkDomainEnabled;
+    return Boolean(this.bridge) && !this.networkDisabledSessions.has(this.bridge?.sessionId ?? "");
   }
 
   get mainFrameId(): string | undefined {
-    return this.currentMainFrameId;
+    return this.mainFrameIds.get(this.bridge?.sessionId ?? "");
   }
 
   get hasAmbientSameDocNav(): boolean {
-    return this.ambientSameDocNav;
+    return this.ambientNavSessions.has(this.bridge?.sessionId ?? "");
   }
 
   beginActionWindow(): void {
@@ -94,17 +95,18 @@ export class NetworkCapture {
   }
 
   async ensureNetworkEnabled(): Promise<void> {
-    if (!this.canToggleNetwork || !this.bridge || this.closed || this.networkDomainEnabled) return;
+    if (!this.canToggleNetwork || !this.bridge || this.closed || this.isNetworkDomainEnabled) return;
+    const sid = this.bridge.sessionId ?? "";
     try {
       await this.bridge.send("Network.enable", { maxPostDataSize: 0 });
-      this.networkDomainEnabled = true;
+      this.networkDisabledSessions.delete(sid);
     } catch {
       // Ignore if control is closing or read-only
     }
   }
 
   async disableNetworkIfIdle(): Promise<boolean> {
-    if (!this.canToggleNetwork || !this.bridge || this.closed || !this.networkDomainEnabled) return false;
+    if (!this.canToggleNetwork || !this.bridge || this.closed || !this.isNetworkDomainEnabled) return false;
     if (
       this.traffic.inFlight.size > 0 ||
       this.pendingReads.size > 0 ||
@@ -113,9 +115,10 @@ export class NetworkCapture {
     ) {
       return false;
     }
+    const sid = this.bridge.sessionId ?? "";
     try {
       await this.bridge.send("Network.disable");
-      this.networkDomainEnabled = false;
+      this.networkDisabledSessions.add(sid);
       return true;
     } catch {
       return false;
@@ -442,23 +445,22 @@ export class NetworkCapture {
 
     const onDlBegin = (params: Record<string, unknown>) => this.handleDownloadBegin(params);
     const onDlProg = (params: Record<string, unknown>) => this.handleDownloadProgress(params);
-    const offFrameNav = bridge.on("Page.frameNavigated", (params) => {
+    const offFrameNav = bridge.onAny("Page.frameNavigated", (params, sid) => {
       const frame = params.frame as { id?: string; parentId?: string } | undefined;
-      if (frame && !frame.parentId) {
-        if (typeof frame.id === "string" && frame.id.length > 0) this.currentMainFrameId = frame.id;
-        this.ambientSameDocNav = false;
-        this.inActionSameDocNavCount = 0;
-        this.traffic.resetAmbientState();
-      }
+      if (!frame || frame.parentId) return;
+      const frameId = typeof frame.id === "string" && frame.id.length > 0 ? frame.id : undefined;
+      const key = sid ?? bridge.sessionId ?? "";
+      if (frameId) this.mainFrameIds.set(key, frameId);
+      this.ambientNavSessions.delete(key);
+      if (!sid || sid === bridge.sessionId) this.inActionSameDocNavCount = 0;
+      this.traffic.resetAmbientState(frameId);
     });
     const offSameDocNav = bridge.on("Page.navigatedWithinDocument", (params) => {
+      if (this.isExternalWriterActive?.()) return;
       const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
-      if (this.currentMainFrameId && frameId && frameId !== this.currentMainFrameId) return;
-      if (!this.traffic.isActionActive) {
-        this.ambientSameDocNav = true;
-      } else {
-        this.inActionSameDocNavCount += 1;
-        if (this.inActionSameDocNavCount >= 2) this.ambientSameDocNav = true;
+      if (this.mainFrameId && frameId && frameId !== this.mainFrameId) return;
+      if (!this.traffic.isActionActive || ++this.inActionSameDocNavCount >= 2) {
+        this.ambientNavSessions.add(bridge.sessionId ?? "");
       }
     });
 

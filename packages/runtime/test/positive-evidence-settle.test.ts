@@ -33,6 +33,9 @@ function buildFixtureHtml(nonce: string, mode: string): string {
       <button id="noop-spinner-btn" type="button">Spinner No-Op</button>
       <button id="dead-order-btn" type="button">Place Order Dead</button>
       <button id="live-order-btn" type="button">Place Order Live</button>
+      <button id="get-search-btn" type="button">Search Items</button>
+      <button id="dom-counter-btn" type="button">Increment Counter</button>
+      <span id="dom-counter">0</span>
       <button id="delayed-order-btn" type="button">Delayed Order</button>
       <button id="once-delayed-btn" type="button">Once Delayed Order</button>
       <button id="reject-500-btn" type="button">Reject 500</button>
@@ -77,6 +80,18 @@ function buildFixtureHtml(nonce: string, mode: string): string {
         const r = await fetch("/api/order?nonce=" + encodeURIComponent(NONCE), { method: "POST" });
         const d = await r.json();
         statusEl.textContent = "ordered:" + d.key;
+      });
+      let searchSeq = 0;
+      document.getElementById("get-search-btn").addEventListener("click", async () => {
+        searchSeq += 1;
+        const r = await fetch("/api/search?nonce=" + encodeURIComponent(NONCE) + "&q=" + searchSeq);
+        const d = await r.json();
+        statusEl.textContent = "search:" + d.q;
+      });
+      let domCount = 0;
+      document.getElementById("dom-counter-btn").addEventListener("click", () => {
+        domCount += 1;
+        document.getElementById("dom-counter").textContent = String(domCount);
       });
       if (MODE.startsWith("delayed_order_")) {
         const ms = Number(MODE.slice("delayed_order_".length));
@@ -237,6 +252,12 @@ describe("positive destination evidence settle (P19 Arm B2)", () => {
         bump(`order:${nonce}`);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, key: nonce }));
+        return;
+      }
+      if (u.pathname === "/api/search") {
+        bump(`search:${nonce}`);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, q: u.searchParams.get("q") ?? "" }));
         return;
       }
       if (u.pathname === "/api/rerender" || u.pathname === "/api/move" || u.pathname === "/api/decoy") {
@@ -523,5 +544,74 @@ describe("positive destination evidence settle (P19 Arm B2)", () => {
     expect(rOnce.effect).toBe("unverifiable");
     await sleep(500);
     expect(counts.get("order:once-late")).toBe(1);
+  }, 60_000);
+
+  test("clicks confirm after external writer handback without reintroducing false confirms on polling pages", async () => {
+    const clickCenter = async (selector: string) =>
+      session.control.evaluateIsolated<{ x: number; y: number }>(
+        `(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`,
+      );
+
+    // 1. External writer (human live-view input) clicks POST, GET, and DOM-counter buttons on a polling page.
+    await session.goto(`${origin}/page?nonce=handback&mode=live_with_noise`, { waitUntil: "load" });
+    await sleep(120);
+    // Warm in-page layout observer before handoff so ambientMut/ambientResourcePaths are active during the human turn.
+    const preSnap = await session.snapshot({ diff: false });
+    const preDom = await session.act({
+      op: "click",
+      target: preSnap.find({ role: "button", name: "Increment Counter" })!.ref,
+    });
+    expect(preDom.effect).toBe("confirmed");
+
+    for (const sel of ["#live-order-btn", "#get-search-btn", "#dom-counter-btn"]) {
+      const pt = await clickCenter(sel);
+      await session.dispatchHumanInput({ type: "click", x: pt.x, y: pt.y }, { id: "human-grant-1" });
+      await sleep(80);
+    }
+    expect(counts.get("order:handback")).toBe(1);
+    expect(counts.get("search:handback")).toBe(1);
+
+    // 2. Reviewed resume hands control back to automation.
+    await session.takeBack({ reviewed: true });
+    await sleep(100);
+    const snap = await session.snapshot({ diff: false });
+
+    // Dead button on the same polling page MUST still report suspected_noop (0 false confirms).
+    const rDead = await session.act({
+      op: "click",
+      target: snap.find({ role: "button", name: "Place Order Dead" })!.ref,
+    });
+    expect(rDead.ok).toBe(true);
+    expect(rDead.effect).toBe("suspected_noop");
+    expect(rDead.evidence.requestMatched).toBeUndefined();
+
+    // Same POST button the external writer clicked MUST confirm.
+    const rOrder = await session.act({
+      op: "click",
+      target: snap.find({ role: "button", name: "Place Order Live" })!.ref,
+    });
+    expect(rOrder.ok).toBe(true);
+    expect(rOrder.effect).toBe("confirmed");
+    expect(rOrder.evidence.requestMatched?.url).toContain("/api/order");
+    expect(counts.get("order:handback")).toBe(2);
+
+    // Same GET button the external writer clicked MUST confirm.
+    const rSearch = await session.act({
+      op: "click",
+      target: snap.find({ role: "button", name: "Search Items" })!.ref,
+    });
+    expect(rSearch.ok).toBe(true);
+    expect(rSearch.effect).toBe("confirmed");
+    expect(rSearch.evidence.requestMatched?.url).toContain("/api/search");
+    expect(counts.get("search:handback")).toBe(2);
+
+    // Same pure DOM button the external writer mutated MUST confirm.
+    const rDom = await session.act({
+      op: "click",
+      target: snap.find({ role: "button", name: "Increment Counter" })!.ref,
+    });
+    expect(rDom.ok).toBe(true);
+    expect(rDom.effect).toBe("confirmed");
+    expect(rDom.evidence.domMutated).toBe(true);
   }, 60_000);
 });

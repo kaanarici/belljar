@@ -6,7 +6,7 @@ import { exportApiSpec } from "./api-exporter.ts";
 import { redactSecrets } from "./executor/batch.ts";
 import type { FusedSnapshotSlot } from "./executor/target.ts";
 import * as Executor from "./executor.ts";
-import { claimAutomation, trackOpenedTabs } from "./handback.ts";
+import { claimAutomation, trackExternalWriterAmbientReset, trackOpenedTabs } from "./handback.ts";
 import { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 import { executeSandboxedScript } from "./script.ts";
 import { SessionResources } from "./session-resources.ts";
@@ -151,6 +151,7 @@ export class RuntimeSession extends SessionResources {
       });
       try {
         await this.followActiveTab();
+        await this.syncTabAmbientState();
         const snapshot = await this.takeSnapshot(options.snapshot);
         return { ...resumed, snapshot: toSnapshotWire(snapshot, this.watchCursor()) };
       } catch {
@@ -164,6 +165,11 @@ export class RuntimeSession extends SessionResources {
 
   /** After someone else drove the browser, automation continues on the newest tab they opened, else the active one. */
   private readonly openedSinceHandoff = trackOpenedTabs(this.writers, () => this.tabBridge().listTabs());
+  private readonly syncTabAmbientState = trackExternalWriterAmbientReset(
+    this.writers,
+    () => this.bridge?.sessionId,
+    this.control,
+  );
   private async followActiveTab(): Promise<void> {
     if (!this.bridge) return;
     const tabs = await this.tabBridge().listTabs();
@@ -205,7 +211,9 @@ export class RuntimeSession extends SessionResources {
     return this.withTurn(async () => {
       using _w = this.writers.enter(AUTOMATION);
       this.tracer.assertOff("switchTab");
-      return this.onActiveTab(await this.tabBridge().switchTab(targetId));
+      const tab = this.onActiveTab(await this.tabBridge().switchTab(targetId));
+      await this.syncTabAmbientState();
+      return tab;
     });
   }
 
@@ -349,6 +357,7 @@ export class RuntimeSession extends SessionResources {
       }
       using ticket = claim.ticket;
       throwIfAborted(options?.signal, "action_aborted");
+      await this.syncTabAmbientState();
       this.tracer.flush();
       const fused = this.fusedSnapshotSlot(options);
       const dialogsBefore = this.dialogs();
@@ -383,6 +392,7 @@ export class RuntimeSession extends SessionResources {
       using ticket = claim.ticket;
       this.tracer.assertOff("run");
       throwIfAborted(options?.signal, "batch_aborted");
+      await this.syncTabAmbientState();
       const fused = this.fusedSnapshotSlot(options);
       const dialogsBefore = this.dialogs();
       const receipt = await Executor.executeBatch(

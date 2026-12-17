@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Automation's side of the lease writer gate: claiming a turn, and finding where a driver or person left off.
-import { ActionRefusalError, type TabInfo } from "@belljar/contracts";
+import { debuglog } from "node:util";
+import { ActionRefusalError, type BrowserControl, type TabInfo } from "@belljar/contracts";
 import { AUTOMATION, type WriterGate, type WriterTicket } from "@belljar/engine/internal";
+import { RESET_PAGE_AMBIENT_EXPRESSION } from "./executor/action-dom-observers.ts";
 
 type TurnRefusal = ActionRefusalError & { reason: "controller_busy" | "stale_turn" };
 
@@ -47,5 +49,34 @@ export function trackOpenedTabs(writers: WriterGate, listTabs: () => Promise<Tab
     const currentActive = tabs.find((t) => t.active)?.targetId;
     if (wasDriver || (currentActive && currentActive !== snap.activeId)) return undefined;
     return tabs.filter((t) => !snap.ids.has(t.targetId)).at(-1);
+  };
+}
+
+/**
+ * Clears in-page ambient DOM/resource/nav trackers once per tab after a driver or person held control,
+ * so the external writer's own effects are not misclassified as background polling after handback.
+ */
+export function trackExternalWriterAmbientReset(
+  writers: WriterGate,
+  getSessionId: () => string | undefined,
+  control: BrowserControl,
+): () => Promise<void> {
+  let wasPaused = writers.paused;
+  let externalWriterGen = wasPaused ? 1 : 0;
+  const syncedGen = new Map<string, number>();
+  writers.onChange(() => {
+    if (writers.paused && !wasPaused) externalWriterGen += 1;
+    wasPaused = writers.paused;
+  });
+  return async () => {
+    if (externalWriterGen === 0) return;
+    const sid = getSessionId() ?? "";
+    if (syncedGen.get(sid) === externalWriterGen) return;
+    try {
+      await control.evaluateIsolated(RESET_PAGE_AMBIENT_EXPRESSION);
+    } catch (error) {
+      debuglog("belljar")(`handback: ambient reset skipped (${String(error)})`);
+    }
+    syncedGen.set(sid, externalWriterGen);
   };
 }

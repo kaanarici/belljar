@@ -230,4 +230,134 @@ describe("event-driven settlement", () => {
     });
     expect(at - sentAt).toBeLessThan(12);
   });
+
+  test("external-writer traffic and same-doc nav never poison ambient keys, and per-tab state stays isolated", async () => {
+    const handlers = new Map<string, Set<(params: Record<string, unknown>, sid?: string) => void>>();
+    let activeSid = "tab-1";
+    const sent: Array<{ method: string; sid: string }> = [];
+    const on = (method: string, handler: (params: Record<string, unknown>, sid?: string) => void) => {
+      const set = handlers.get(method) ?? new Set();
+      set.add(handler);
+      handlers.set(method, set);
+      return () => set.delete(handler);
+    };
+    const bridge = {
+      get sessionId() {
+        return activeSid;
+      },
+      on,
+      onAny: on,
+      send: async (method: string) => {
+        sent.push({ method, sid: activeSid });
+        return {};
+      },
+      sendBrowser: async () => ({}),
+    } as unknown as CdpSessionBridge;
+    const emit = (method: string, params: Record<string, unknown>, sid = activeSid) => {
+      for (const h of [...(handlers.get(method) ?? [])]) h(params, sid);
+    };
+
+    let externalActive = false;
+    const capture = new NetworkCapture(bridge, {
+      allowNetworkToggle: true,
+      isExternalWriterActive: () => externalActive,
+    });
+
+    // Tab 1 navigates -> mainFrameId tracked per session.
+    emit("Page.frameNavigated", { frame: { id: "frame-1" } }, "tab-1");
+    expect(capture.mainFrameId).toBe("frame-1");
+
+    // Idle background poll on tab 1 IS marked ambient.
+    const pollInit = { type: "script", url: `${ORIGIN}/app.js`, lineNumber: 1, columnNumber: 1 };
+    emit("Network.requestWillBeSent", {
+      requestId: "poll-1",
+      type: "Fetch",
+      frameId: "frame-1",
+      initiator: pollInit,
+      request: { url: `${ORIGIN}/api/poll`, method: "GET" },
+    });
+    emit("Network.responseReceived", {
+      requestId: "poll-1",
+      response: { status: 200, headers: { "content-type": "application/json" } },
+    });
+    emit("Network.loadingFinished", { requestId: "poll-1", encodedDataLength: 2 });
+
+    // External writer takes control, opens tab 2, clicks commit (POST /api/step) and pushes SPA route.
+    externalActive = true;
+    activeSid = "tab-2";
+    emit("Page.frameNavigated", { frame: { id: "frame-2" } }, "tab-2");
+    expect(capture.mainFrameId).toBe("frame-2");
+    const clickInit = { type: "script", url: `${ORIGIN}/flow`, lineNumber: 8, columnNumber: 20 };
+    emit("Network.requestWillBeSent", {
+      requestId: "ext-step",
+      type: "Fetch",
+      frameId: "frame-2",
+      initiator: clickInit,
+      request: { url: `${ORIGIN}/api/step?n=1`, method: "POST" },
+    });
+    emit("Network.responseReceived", {
+      requestId: "ext-step",
+      response: { status: 200, headers: { "content-type": "application/json" } },
+    });
+    emit("Network.loadingFinished", { requestId: "ext-step", encodedDataLength: 2 });
+    emit("Page.navigatedWithinDocument", { frameId: "frame-2", url: `${ORIGIN}/flow#driver` });
+    expect(capture.hasAmbientSameDocNav).toBe(false);
+
+    // Control returns to automation: same click handler POST /api/step is NOT ambient.
+    externalActive = false;
+    capture.beginActionWindow();
+    const mark = capture.markActionStart(ORIGIN);
+    emit("Network.requestWillBeSent", {
+      requestId: "sdk-step",
+      type: "Fetch",
+      frameId: "frame-2",
+      initiator: clickInit,
+      request: { url: `${ORIGIN}/api/step?n=2`, method: "POST" },
+    });
+    emit("Network.responseReceived", {
+      requestId: "sdk-step",
+      response: { status: 200, headers: { "content-type": "application/json" } },
+    });
+    emit("Network.loadingFinished", { requestId: "sdk-step", encodedDataLength: 2 });
+    capture.endActionWindow();
+    const outcomes = capture.getRequestOutcomesSince(mark.seq);
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]?.isAmbient).toBe(false);
+
+    // Disable Network on tab-2, switch back to tab-1: tab-1 keeps its own mainFrameId and enabled Network state.
+    await capture.flushPendingBodies();
+    expect(await capture.disableNetworkIfIdle()).toBe(true);
+    expect(capture.isNetworkDomainEnabled).toBe(false);
+    activeSid = "tab-1";
+    expect(capture.mainFrameId).toBe("frame-1");
+    expect(capture.isNetworkDomainEnabled).toBe(true);
+    // Tab-1's idle poll is STILL ambient after tab-2 navigated!
+    capture.beginActionWindow();
+    const markTab1 = capture.markActionStart(ORIGIN);
+    emit("Network.requestWillBeSent", {
+      requestId: "poll-2",
+      type: "Fetch",
+      frameId: "frame-1",
+      initiator: pollInit,
+      request: { url: `${ORIGIN}/api/poll`, method: "GET" },
+    });
+    emit("Network.responseReceived", {
+      requestId: "poll-2",
+      response: { status: 200, headers: { "content-type": "application/json" } },
+    });
+    emit("Network.loadingFinished", { requestId: "poll-2", encodedDataLength: 2 });
+    capture.endActionWindow();
+    expect(capture.getRequestOutcomesSince(markTab1.seq)[0]?.isAmbient).toBe(true);
+
+    // Switching back to tab-2 re-enables Network cleanly.
+    activeSid = "tab-2";
+    expect(capture.isNetworkDomainEnabled).toBe(false);
+    await capture.ensureNetworkEnabled();
+    expect(capture.isNetworkDomainEnabled).toBe(true);
+    expect(
+      sent
+        .filter((s) => s.method === "Network.disable" || s.method === "Network.enable")
+        .map((s) => `${s.method}@${s.sid}`),
+    ).toEqual(["Network.disable@tab-2", "Network.enable@tab-2"]);
+  });
 });

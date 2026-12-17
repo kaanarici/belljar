@@ -74,6 +74,8 @@ export interface ObservedRequestOutcome {
 export interface CapturedTrafficOptions {
   readonly maxExchanges?: number;
   readonly maxExchangeBytes?: number;
+  /** True while a driver or person owns/pauses the lease; traffic then is not idle background polling. */
+  readonly isExternalWriterActive?: () => boolean;
 }
 
 export interface TrackedPendingRequest {
@@ -119,6 +121,7 @@ export class CapturedTraffic {
 
   private readonly maxExchanges: number;
   private readonly maxExchangeBytes: number;
+  private readonly isExternalWriterActive?: () => boolean;
   private readonly exchangeSizes: number[] = [];
   private totalBytes = 0;
   private evictedCount = 0;
@@ -131,6 +134,7 @@ export class CapturedTraffic {
   constructor(options: CapturedTrafficOptions = {}) {
     this.maxExchanges = normalizeLimit(options.maxExchanges, DEFAULT_MAX_CAPTURED_EXCHANGES);
     this.maxExchangeBytes = normalizeLimit(options.maxExchangeBytes, DEFAULT_MAX_CAPTURED_EXCHANGE_BYTES);
+    this.isExternalWriterActive = options.isExternalWriterActive;
   }
 
   get isActionActive(): boolean {
@@ -147,9 +151,19 @@ export class CapturedTraffic {
     if (this.actionDepth === 0) this.inActionKeyCounts.clear();
   }
 
-  resetAmbientState(): void {
-    this.ambientKeys.clear();
-    this.inActionKeyCounts.clear();
+  resetAmbientState(frameId?: string): void {
+    if (!frameId) {
+      this.ambientKeys.clear();
+      this.inActionKeyCounts.clear();
+      return;
+    }
+    const prefix = `${frameId}\0`;
+    for (const key of this.ambientKeys) {
+      if (key.startsWith(prefix)) this.ambientKeys.delete(key);
+    }
+    for (const key of this.inActionKeyCounts.keys()) {
+      if (key.startsWith(prefix)) this.inActionKeyCounts.delete(key);
+    }
   }
 
   get totalCapturedCount(): number {
@@ -341,8 +355,10 @@ export class CapturedTraffic {
       let isAmbient = false;
       if (ambientKey) {
         if (!this.isActionActive) {
-          if (this.ambientKeys.size < 256) this.ambientKeys.add(ambientKey);
-          isAmbient = true;
+          if (!this.isExternalWriterActive?.()) {
+            if (this.ambientKeys.size < 256) this.ambientKeys.add(ambientKey);
+            isAmbient = true;
+          }
         } else {
           const seenInAction = (this.inActionKeyCounts.get(ambientKey) ?? 0) + 1;
           this.inActionKeyCounts.set(ambientKey, seenInAction);

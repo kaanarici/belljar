@@ -50,8 +50,11 @@ export abstract class SessionResources {
     this.control = control;
     this.bridge = extractCdpBridge(control);
     const allowNetworkToggle = control.role !== "observer" && control.capability !== "read";
-    this.capture = new NetworkCapture(this.bridge, { allowNetworkToggle });
     this.writers = getGuardedControlBridge(control)?.writers ?? new WriterGate();
+    this.capture = new NetworkCapture(this.bridge, {
+      allowNetworkToggle,
+      isExternalWriterActive: () => this.writers.paused,
+    });
     this.handoffCtrl = new Handoff.HandoffController(control, this.bridge, this.writers);
     this.screencast = getGuardedControlBridge(control)?.screencast ?? null;
     this.recorder = new HeadlessScreencastRecorder(this.screencast, control.leaseId, control.generation);
