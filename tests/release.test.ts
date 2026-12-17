@@ -15,6 +15,7 @@ test("a failed build or test cannot suppress the strict oracle or the last scena
     "lint",
     "check:boundaries",
     "check:docs",
+    "check:sdks",
     "build",
     "test",
     "doctor",

@@ -401,7 +401,14 @@ describe("belljar browse verbs (real Chrome)", () => {
       const roCapsText = await run(["browse", "capabilities", "--session", "ro"]);
       expect(roCapsText.stdout).toMatch(/^readOnly\s+true$/m);
       const postsBefore = posts;
-      expect((await ro(["browse", "click", "#w"])).status).toBe(0);
+      const roClick = await ro(["browse", "click", "#w"]);
+      expect(roClick.status, roClick.stderr || roClick.stdout).toBe(0);
+      const roReceipt = JSON.parse(roClick.stdout).receipt as {
+        effect: string;
+        evidence: { reason?: string };
+      };
+      expect(roReceipt.effect).not.toBe("confirmed");
+      expect(roReceipt.evidence.reason).toBe("readonly_egress_blocked");
       expect((await ro(["browse", "act", '{"op":"waitFor","text":"blocked","timeoutMs":5000}'])).status).toBe(
         0,
       );

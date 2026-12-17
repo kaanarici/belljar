@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type * as Contracts from "@belljar/contracts";
+import * as Contracts from "@belljar/contracts";
 import type { InputResult, InputStep } from "./dispatch.ts";
 import { settleWithExpectation } from "./evidence-expect.ts";
 import {
@@ -39,13 +39,14 @@ interface UnannotatedCtx {
 function finalizeRejected(
   ctx: UnannotatedCtx,
   post: Settle.PostActionReadback,
-  rejected: Contracts.ObservedActionRequest,
+  rejected?: Contracts.ObservedActionRequest,
+  reason = "server_rejected",
 ): PositiveSettleOutcome {
   const domMutated = post.totalMutations > 0 || (post.causalMutations ?? 0) > 0;
   const { evidence } = buildBaseEvidence(ctx.result.pre, post, { domMutated });
   return finalizeResult(
     domMutated ? "partial" : "suspected_noop",
-    { ...evidence, serverRejected: rejected, reason: "server_rejected" },
+    { ...evidence, ...(rejected ? { serverRejected: rejected } : {}), reason },
     post,
     ctx.result,
     ctx.fused,
@@ -128,6 +129,8 @@ async function finalizeUnannotatedTerminal(
       fused,
     );
   }
+  if (finalNet.readonlyBlocked)
+    return finalizeRejected(ctx, post, undefined, Contracts.READ_ONLY_EGRESS_BLOCKED);
   if (finalNet.rejected) return finalizeRejected(ctx, post, finalNet.rejected);
   if (finalNet.okApi) {
     const { evidence } = buildBaseEvidence(pre, post, { domMutated: true });
@@ -195,6 +198,7 @@ async function tryDirectLocalConfirm(ctx: UnannotatedCtx): Promise<PositiveSettl
   if (
     afterNet.inFlight.length === 0 &&
     afterNet.failed.length === 0 &&
+    !afterNet.readonlyBlocked &&
     !afterNet.rejected &&
     !navTracker?.started &&
     (checkedFlipped || valueChanged || (focusChanged && (step.op === "press" || pre.targetEditable)))
@@ -305,6 +309,8 @@ async function settleClickOrPressUnannotated(ctx: UnannotatedCtx): Promise<Posit
         t0,
       );
     }
+    if (net.readonlyBlocked)
+      return finalizeRejected(ctx, await readFinal(), undefined, Contracts.READ_ONLY_EGRESS_BLOCKED);
     if (net.rejected) return finalizeRejected(ctx, await readFinal(), net.rejected);
     if (navTracker?.detected) return confirmCrossDocNav(ctx);
     if (net.downloadTriggered) {

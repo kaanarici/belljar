@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type * as Contracts from "@belljar/contracts";
+import * as Contracts from "@belljar/contracts";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import type { NetworkCapture, ObservedRequestOutcome } from "../network-capture.ts";
 import type { InputResult } from "./dispatch.ts";
@@ -43,6 +43,7 @@ export interface NetworkSnapshot {
   inFlight: Expectations.ObservedRequest[];
   sameOriginInFlight: Expectations.ObservedRequest[];
   failed: Expectations.ObservedRequest[];
+  readonlyBlocked: boolean;
   rejected: Contracts.ObservedActionRequest | undefined;
   okApi: Contracts.ObservedActionRequest | undefined;
   downloadTriggered: boolean;
@@ -143,7 +144,21 @@ export function inspectNetwork(
   const sameOriginInFlight = allowUnconfirmed
     ? sameOriginApi.filter((r) => r.finished === false && !r.failed)
     : [];
-  const failed = allowUnconfirmed ? targetRelevant.filter((r) => r.failed === true && !r.canceled) : [];
+  const rawFailed = allowUnconfirmed ? targetRelevant.filter((r) => r.failed === true && !r.canceled) : [];
+  const readonlyKeys = new Set(
+    rawFailed
+      .filter((r) => r.errorText === Contracts.READ_ONLY_EGRESS_BLOCKED)
+      .map((r) => `${r.method} ${r.url}`),
+  );
+  const failed = rawFailed.filter(
+    (r) =>
+      r.errorText !== Contracts.READ_ONLY_EGRESS_BLOCKED &&
+      !(
+        readonlyKeys.has(`${r.method} ${r.url}`) &&
+        (r.errorText === "net::ERR_ACCESS_DENIED" || r.errorText === "net::ERR_BLOCKED_BY_CLIENT")
+      ),
+  );
+  const readonlyBlocked = readonlyKeys.size > 0;
   const rejected = allowUnconfirmed ? Expectations.findServerRejection(sameOriginApi, preOrigin) : undefined;
   const isCausalOkApi = (r: Expectations.ObservedRequest): boolean => {
     if (!(r.finished === true && !r.failed && r.status !== undefined && r.status >= 200 && r.status < 300)) {
@@ -170,6 +185,7 @@ export function inspectNetwork(
     inFlight,
     sameOriginInFlight,
     failed,
+    readonlyBlocked,
     rejected,
     okApi,
     downloadTriggered: capture.getDownloads().length > stepDlStart,
