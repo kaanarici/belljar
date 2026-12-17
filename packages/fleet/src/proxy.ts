@@ -19,12 +19,7 @@ const CATALOG_SQLITE_CODES = [
   "SQLITE_LOCKED",
   "SQLITE_IOERR",
   "SQLITE_CANTOPEN",
-  "SQLITE_READONLY",
-  "SQLITE_CORRUPT",
-  "SQLITE_NOTADB",
-  "SQLITE_FULL",
   "SQLITE_PROTOCOL",
-  "SQLITE_NOLFS",
   "SQLITE_ABORT",
   "SQLITE_INTERRUPT",
 ] as const;
@@ -35,17 +30,10 @@ const CATALOG_EXACT_CODES = new Set([
   "57P03",
   "ERR_POSTGRES_CONNECTION_CLOSED",
   "ERR_POSTGRES_CONNECTION_TIMEOUT",
-  "ECONNREFUSED",
-  "ECONNRESET",
-  "ETIMEDOUT",
-  "EPIPE",
-  "ENOTFOUND",
-  "EHOSTUNREACH",
-  "ECONNABORTED",
 ]);
 
 const CATALOG_MESSAGE_RE =
-  /database is locked|database is closed|database has closed|cannot open database|disk i\/o error|readonly database|database or disk is full|no such table|postgresql query client is closed|connection terminated|connection reset|terminating connection|cannot connect now/i;
+  /database is locked|database is closed|database has closed|cannot open database|disk i\/o error|postgresql query client is closed|connection terminated|terminating connection|cannot connect now/i;
 
 function matchesCatalogError(error: unknown, depth: number): boolean {
   if (!error || depth > 3) return false;
@@ -433,7 +421,15 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
 
   // Rewrite control grant endpoints to use the signed route handle rather than raw daemon leaseId.
   if (upstreamRes.ok && req.method === "POST" && subPath === "/control") {
-    const json = await upstreamRes.json();
+    let json: unknown;
+    try {
+      json = await upstreamRes.json();
+    } catch {
+      return makeRouterError(502, "action_unknown_after_dispatch", requestId, {
+        reason: "owner_control_response_lost",
+        retryable: false,
+      });
+    }
     const rewritten = rewriteControlReplyForHandle(json, handle, owner.leaseId, params.publicOrigin().origin);
     return new Response(JSON.stringify(rewritten), { status: upstreamRes.status, headers: respHeaders });
   }
@@ -445,7 +441,15 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
     const pub = params.publicOrigin();
     const wsProto = pub.protocol === "https:" ? "wss:" : "ws:";
     const publicWsUrl = `${wsProto}//${pub.host}${HTTP_V1_ROUTES.leaseCdpWs(handle)}`;
-    const json = await upstreamRes.json();
+    let json: unknown;
+    try {
+      json = await upstreamRes.json();
+    } catch {
+      return makeRouterError(502, "owner_unreachable", requestId, {
+        reason: "owner_response_unreadable",
+        retryable: false,
+      });
+    }
     if (normalizedSubPath === "/cdp/json/version" && json && typeof json === "object") {
       (json as Record<string, unknown>).webSocketDebuggerUrl = publicWsUrl;
     } else if (normalizedSubPath !== "/cdp/json/version" && Array.isArray(json)) {

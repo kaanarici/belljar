@@ -22,6 +22,7 @@ if (!rawCfg) {
 } else {
   const cfg = JSON.parse(rawCfg) as RouterConfig;
   let dbUnavailable = false;
+  let faultMethods: Set<string> | null = null;
 
   const server = createFleetRouterServer({
     hostname: "127.0.0.1",
@@ -61,7 +62,7 @@ if (!rawCfg) {
     if (typeof orig !== "function") continue;
     const bound = (orig as (...args: unknown[]) => unknown).bind(storeObj);
     storeObj[name] = (...args: unknown[]) => {
-      if (dbUnavailable) {
+      if (dbUnavailable && (!faultMethods || faultMethods.has(name))) {
         const err = new Error("SQLITE_BUSY: database is locked (injected fault)") as Error & { code: string };
         err.code = "SQLITE_BUSY";
         throw err;
@@ -78,9 +79,15 @@ if (!rawCfg) {
     async fetch(req) {
       const url = new URL(req.url);
       if (req.method === "POST" && url.pathname === "/admin/db-fault") {
-        const body = (await req.json()) as { unavailable?: boolean };
+        const body = (await req.json()) as { unavailable?: boolean; methods?: string[] };
         dbUnavailable = Boolean(body.unavailable);
-        return Response.json({ ok: true, dbUnavailable });
+        faultMethods =
+          Array.isArray(body.methods) && body.methods.length > 0 ? new Set(body.methods.map(String)) : null;
+        return Response.json({
+          ok: true,
+          dbUnavailable,
+          methods: faultMethods ? [...faultMethods] : null,
+        });
       }
       if (req.method === "POST" && url.pathname === "/admin/poll-now") {
         await server.router.pool.pollAllNow();

@@ -6,13 +6,16 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   ChromeBinaryProbeError,
+  inspectChromeBinary,
   inspectChromeBinaryAsync,
+  isProcessAlive,
   isProcessGroupAlive,
   signalProcessGroup,
 } from "@belljar/engine";
 import { readSkill } from "../src/cli.ts";
 import {
   classifyLaunchFailure,
+  inspectLiveSandbox,
   preflightSandbox,
   probeManagedNetnsHelper,
   probeStateDir,
@@ -119,15 +122,72 @@ describe("engine version probe and whole-group process reap", () => {
       expect((crashErr as ChromeBinaryProbeError).reason).toBe("chrome_version_failed");
       expect((crashErr as Error).message).toContain("fatal: boom");
 
-      const marker = `belljar_hang_test_${process.pid}_${Date.now()}`;
+      const asyncChildPidFile = join(dir, "async-child.pid");
       const hang = join(dir, "hang.sh");
-      writeFileSync(hang, `#!/bin/sh\nexec -a ${marker} sleep 30 2>/dev/null || sleep 30\n`, { mode: 0o755 });
+      writeFileSync(hang, `#!/bin/sh\nsleep 30 &\necho $! > "${asyncChildPidFile}"\nwait\n`, {
+        mode: 0o755,
+      });
       const t0 = performance.now();
       await expect(inspectChromeBinaryAsync(hang, { versionTimeoutMs: 400 })).rejects.toMatchObject({
         reason: "chrome_version_timeout",
       });
       expect(performance.now() - t0).toBeLessThan(1_800);
+      await new Promise((r) => setTimeout(r, 80));
+      const asyncChildPid = Number(readFileSync(asyncChildPidFile, "utf8").trim());
+      expect(asyncChildPid).toBeGreaterThan(0);
+      try {
+        expect(isProcessAlive(asyncChildPid)).toBe(false);
+      } finally {
+        if (isProcessAlive(asyncChildPid)) process.kill(asyncChildPid, "SIGKILL");
+      }
+
+      const syncChildPidFile = join(dir, "sync-child.pid");
+      const syncHang = join(dir, "sync-hang.sh");
+      writeFileSync(syncHang, `#!/bin/sh\nsleep 30 &\necho $! > "${syncChildPidFile}"\nwait\n`, {
+        mode: 0o755,
+      });
+      const t1 = performance.now();
+      expect(() => inspectChromeBinary(syncHang, { versionTimeoutMs: 400 })).toThrow(ChromeBinaryProbeError);
+      expect(performance.now() - t1).toBeLessThan(2_000);
+      await new Promise((r) => setTimeout(r, 80));
+      const syncChildPid = Number(readFileSync(syncChildPidFile, "utf8").trim());
+      expect(syncChildPid).toBeGreaterThan(0);
+      try {
+        expect(isProcessAlive(syncChildPid)).toBe(false);
+      } finally {
+        if (isProcessAlive(syncChildPid)) process.kill(syncChildPid, "SIGKILL");
+      }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("inspectLiveSandbox catches --no-sandbox on a child process spawned by a wrapper", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-sandbox-wrap-"));
+    const readyFile = join(dir, "ready");
+    const fakeChrome = join(dir, "fake-chrome.sh");
+    const wrapper = join(dir, "wrapper.sh");
+    writeFileSync(fakeChrome, `#!/bin/sh\ntouch "${readyFile}"\nsleep 30\n`, { mode: 0o755 });
+    writeFileSync(wrapper, `#!/bin/sh\n"${fakeChrome}" --no-sandbox &\nwait\n`, { mode: 0o755 });
+    const proc = spawn(wrapper, [], { detached: true, stdio: "ignore" });
+    const pgid = proc.pid!;
+    try {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        try {
+          readFileSync(readyFile);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      }
+      const check = inspectLiveSandbox(pgid);
+      expect(check.ok).toBe(false);
+      expect(check.reason).toBe("sandbox_disabled");
+      expect(check.detail).toContain("--no-sandbox");
+    } finally {
+      signalProcessGroup(pgid, "SIGKILL");
+      await new Promise((r) => setTimeout(r, 80));
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -219,7 +279,8 @@ describe("doctor probes and faults (<=3s)", () => {
     const spyChrome = join(dir, "spy-chrome.sh");
     try {
       spawnSync("mkdir", ["-p", home, roHome]);
-      writeFileSync(hang, "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+      const hangChildPidFile = join(dir, "cli-hang-child.pid");
+      writeFileSync(hang, `#!/bin/sh\nsleep 30 &\necho $! > "${hangChildPidFile}"\nwait\n`, { mode: 0o755 });
       writeFileSync(crash, "#!/bin/sh\necho 'fatal: boom' >&2\nexit 1\n", { mode: 0o755 });
       writeFileSync(spyChrome, `#!/bin/sh\ntouch "${marker}"\necho "Google Chrome 159.0.0.0"\n`, {
         mode: 0o755,
@@ -255,6 +316,13 @@ describe("doctor probes and faults (<=3s)", () => {
       expect(JSON.parse(hangRes.stdout).checks).toContainEqual(
         expect.objectContaining({ name: "chrome_binary", ok: false, reason: "chrome_version_timeout" }),
       );
+      const hangChildPid = Number(readFileSync(hangChildPidFile, "utf8").trim());
+      expect(hangChildPid).toBeGreaterThan(0);
+      try {
+        expect(isProcessAlive(hangChildPid)).toBe(false);
+      } finally {
+        if (isProcessAlive(hangChildPid)) process.kill(hangChildPid, "SIGKILL");
+      }
 
       // Crashing --version must finish within 3s.
       const crashRes = runCliProc(["doctor", "--json"], {

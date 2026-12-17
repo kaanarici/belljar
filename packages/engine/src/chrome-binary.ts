@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { type BigIntStats, closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { RenderProfile } from "@belljar/contracts";
+import { runChromeVersionProbeSync } from "./chrome-version-sync.ts";
 import { signalProcessGroup } from "./process-group.ts";
 
 const CHROME_CANDIDATES = [
@@ -232,12 +233,7 @@ export function inspectChromeBinary(
 
     let raw: string;
     try {
-      raw = execFileSync(executablePath, ["--version"], {
-        encoding: "utf8",
-        timeout: timeoutMs,
-        killSignal: "SIGKILL",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      raw = runChromeVersionProbeSync(executablePath, timeoutMs);
     } catch (error) {
       throw classifySyncProbeError(executablePath, timeoutMs, error);
     }

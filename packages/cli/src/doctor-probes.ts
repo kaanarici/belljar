@@ -230,38 +230,62 @@ export function preflightSandbox(
   return null;
 }
 
+function readProcessCmdlines(
+  pids: readonly number[],
+  platform: NodeJS.Platform,
+): Array<{ pid: number; cmdline: string }> {
+  const uniquePids = [...new Set(pids.filter((p) => Number.isInteger(p) && p > 0))];
+  if (uniquePids.length === 0) return [];
+  if (platform === "linux") {
+    const out: Array<{ pid: number; cmdline: string }> = [];
+    for (const targetPid of uniquePids) {
+      try {
+        const cmdline = readFileSync(`/proc/${targetPid}/cmdline`, "utf8").replace(/\0/g, " ");
+        out.push({ pid: targetPid, cmdline });
+      } catch (error) {
+        debuglog("belljar")(`doctor: /proc/${targetPid}/cmdline unreadable: ${String(error)}`);
+      }
+    }
+    return out;
+  }
+  try {
+    const raw = execFileSync("ps", ["-o", "pid=,args=", "-p", uniquePids.join(",")], {
+      encoding: "utf8",
+      timeout: 500,
+    });
+    const out: Array<{ pid: number; cmdline: string }> = [];
+    for (const line of raw.split("\n")) {
+      const m = /^\s*(\d+)\s+(.*)$/.exec(line);
+      if (!m) continue;
+      out.push({ pid: Number.parseInt(m[1] ?? "0", 10), cmdline: m[2] ?? "" });
+    }
+    return out;
+  } catch (error) {
+    debuglog("belljar")(`doctor: ps cmdline inspection failed: ${String(error)}`);
+    return [];
+  }
+}
+
 export function inspectLiveSandbox(pid: number, platform: NodeJS.Platform = process.platform): DoctorCheck {
   const t0 = performance.now();
   const uid = process.getuid?.();
-  let cmdline = "";
-  if (platform === "linux") {
-    try {
-      cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
-    } catch (error) {
-      debuglog("belljar")(`doctor: /proc/${pid}/cmdline unreadable: ${String(error)}`);
-    }
-  } else {
-    try {
-      cmdline = execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8", timeout: 500 });
-    } catch (error) {
-      debuglog("belljar")(`doctor: ps cmdline inspection failed: ${String(error)}`);
-    }
-  }
-
-  for (const flag of SANDBOX_DISABLE_FLAGS) {
-    if (cmdline.includes(flag)) {
-      return {
-        name: "sandbox",
-        ok: false,
-        reason: "sandbox_disabled",
-        detail: `Chrome pid=${pid} launched with forbidden sandbox-disabling flag ${flag}`,
-        hint: "Remove any wrapper or flag that passes --no-sandbox or disables the Chrome sandbox",
-        ms: elapsedMs(t0),
-      };
-    }
-  }
-
   const members = inspectProcessGroup(pid);
+  const cmdlines = readProcessCmdlines([pid, ...members.map((m) => m.pid)], platform);
+
+  for (const entry of cmdlines) {
+    for (const flag of SANDBOX_DISABLE_FLAGS) {
+      if (entry.cmdline.includes(flag)) {
+        return {
+          name: "sandbox",
+          ok: false,
+          reason: "sandbox_disabled",
+          detail: `Chrome pid=${entry.pid} (pgrp=${pid}) launched with forbidden sandbox-disabling flag ${flag}`,
+          hint: "Remove any wrapper or flag that passes --no-sandbox or disables the Chrome sandbox",
+          ms: elapsedMs(t0),
+        };
+      }
+    }
+  }
   if (platform === "linux") {
     let seccompCount = 0;
     for (const member of members) {

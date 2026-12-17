@@ -260,11 +260,11 @@ describe("I15 catalog loss: real router + daemon", () => {
     const routerOrigin = String(routerReady.origin);
     const routerAdmin = `http://127.0.0.1:${Number(routerReady.adminPort)}`;
 
-    const setDbUnavailable = async (unavailable: boolean) => {
+    const setDbUnavailable = async (unavailable: boolean, methods?: string[]) => {
       const res = await fetch(`${routerAdmin}/admin/db-fault`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ unavailable }),
+        body: JSON.stringify(methods ? { unavailable, methods } : { unavailable }),
       });
       expect(res.ok).toBe(true);
     };
@@ -483,5 +483,40 @@ describe("I15 catalog loss: real router + daemon", () => {
     expect(readyAfter.status).toBe(200);
     expect(recovered2Body.acquired.leaseId).toBe(recovered1.leaseId);
     expect(postRecoveryIncarnations).toBe(1);
+
+    // 9. Post-node-contact catalog fault: isHealthy/reserveOrGet/bindAttempt succeed, node accepts
+    //    the lease, then markAccepted throws SQLITE_BUSY. Router must NOT tell the caller to retry
+    //    as intent_store_unavailable with Retry-After.
+    const createsBeforePostContact = await getDaemonCreatesAccepted();
+    const postContactKey = "i02-post-contact-fault";
+    await setDbUnavailable(true, ["markAccepted"]);
+    let postContactRes: Response;
+    let postContactBody: WireErrorBody;
+    try {
+      postContactRes = await fetch(`${routerOrigin}/v1/leases?waitMs=15000`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          "content-type": "application/json",
+          "idempotency-key": postContactKey,
+        },
+        body: JSON.stringify({ ttlMs: 60_000, egress: { allowLoopbackOrigins: [fixtureOrigin] } }),
+      });
+      postContactBody = (await postContactRes.json()) as WireErrorBody;
+    } finally {
+      await setDbUnavailable(false);
+    }
+    const createsAfterPostContact = await getDaemonCreatesAccepted();
+    expect(createsAfterPostContact - createsBeforePostContact).toBe(1);
+    expect(postContactRes.status).toBe(503);
+    expect(postContactRes.headers.get("retry-after")).toBeNull();
+    expect(postContactBody.error.code).toBe("placement_unknown");
+    expect(postContactBody.error.reason).toBe("intent_store_unavailable_after_dispatch");
+    expect(postContactBody.error.retryable).toBe(false);
+
+    // Replaying the same idempotency key after recovery converges on the single accepted incarnation.
+    const postContactRecovered = await createReadyLease(routerOrigin, apiKey, postContactKey, fixtureOrigin);
+    expect(postContactRecovered.leaseId).toBeTruthy();
+    expect((await getDaemonCreatesAccepted()) - createsBeforePostContact).toBe(1);
   }, 60_000);
 });

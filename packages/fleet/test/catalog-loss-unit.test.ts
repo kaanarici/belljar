@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import net from "node:net";
 import { HTTP_V1_ROUTES, type WireErrorBody } from "@belljar/contracts";
 import type { CreateIntentStore } from "../src/intent-rules.ts";
 import { SqliteCreateIntentStore } from "../src/intents.ts";
 import { isCatalogUnavailableError } from "../src/proxy.ts";
+import { createRouteKeyring, signRouteHandle } from "../src/route-token.ts";
 import { createFleetRouterServer } from "../src/router.ts";
 import { type RouterCore, serveFleetRouter } from "../src/router-server.ts";
 
@@ -15,31 +17,43 @@ function withCode(message: string, code: string): Error {
 }
 
 describe("isCatalogUnavailableError", () => {
-  test("matches SQLite, Postgres, and network outage errors (including cause chain)", () => {
+  test("matches transient SQLite and Postgres outage errors (including cause chain)", () => {
     const positive: unknown[] = [
       withCode("database is locked", "SQLITE_BUSY"),
       withCode("snapshot busy", "SQLITE_BUSY_SNAPSHOT"),
       withCode("disk I/O", "SQLITE_IOERR_READ"),
       withCode("cannot open", "SQLITE_CANTOPEN"),
-      withCode("readonly", "SQLITE_READONLY"),
-      withCode("corrupt", "SQLITE_CORRUPT"),
       withCode("conn failure", "08006"),
       withCode("too many connections", "53300"),
       withCode("admin shutdown", "57P01"),
       withCode("cannot connect now", "57P03"),
       withCode("closed", "ERR_POSTGRES_CONNECTION_CLOSED"),
-      withCode("refused", "ECONNREFUSED"),
       new Error("PostgreSQL query client is closed"),
       new Error("database has closed"),
-      new Error("outer wrapper", { cause: withCode("reset", "ECONNRESET") }),
+      new Error("outer wrapper", { cause: withCode("conn failure", "08006") }),
     ];
     for (const err of positive) {
       expect(isCatalogUnavailableError(err)).toBe(true);
     }
   });
 
-  test("does not match unrelated application or validation errors", () => {
+  test("does not match permanent DB errors, generic socket resets, or unrelated application errors", () => {
     const negative: unknown[] = [
+      withCode("readonly", "SQLITE_READONLY"),
+      withCode("readonly moved", "SQLITE_READONLY_DBMOVED"),
+      withCode("corrupt", "SQLITE_CORRUPT"),
+      withCode("notadb", "SQLITE_NOTADB"),
+      withCode("full", "SQLITE_FULL"),
+      withCode("nolfs", "SQLITE_NOLFS"),
+      new Error("SQLITE_ERROR: no such table: fleet_create_intents"),
+      new Error("attempt to write a readonly database"),
+      new Error("database or disk is full"),
+      withCode("refused", "ECONNREFUSED"),
+      withCode("reset", "ECONNRESET"),
+      withCode("timed out", "ETIMEDOUT"),
+      withCode("broken pipe", "EPIPE"),
+      new Error("outer wrapper", { cause: withCode("reset", "ECONNRESET") }),
+      new Error("read ECONNRESET: connection reset by peer"),
       new TypeError("Cannot read properties of undefined"),
       new RangeError("Invalid array length"),
       withCode("unique violation", "23505"),
@@ -260,6 +274,62 @@ describe("fleet ingress catalog-loss error mapping", () => {
       expect(body.error.traceId).toBeTruthy();
     } finally {
       await srv.close();
+    }
+  });
+
+  test("node TCP reset mid-body on POST /control returns non-retryable 502 action_unknown_after_dispatch without Retry-After", async () => {
+    let controlPosts = 0;
+    const nodeSrv = net.createServer((sock) => {
+      let data = "";
+      sock.on("data", (chunk) => {
+        data += chunk.toString("utf8");
+        if (!data.includes("\r\n\r\n")) return;
+        if (data.startsWith("POST ") && data.includes("/control")) {
+          controlPosts += 1;
+          sock.write(
+            'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"partial":',
+          );
+          setTimeout(() => sock.resetAndDestroy(), 15);
+        } else {
+          sock.end("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+        }
+      });
+    });
+    await new Promise<void>((r) => nodeSrv.listen(0, "127.0.0.1", () => r()));
+    const nodePort = (nodeSrv.address() as net.AddressInfo).port;
+    const keyring = createRouteKeyring(routeSecret);
+    const handle = signRouteHandle(keyring, {
+      nodeId: "node-1",
+      bootId: "boot-1",
+      leaseId: "lease-1",
+      exp: Date.now() + 60_000,
+    });
+    const srv = createFleetRouterServer({
+      hostname: "127.0.0.1",
+      port: 0,
+      nodes: [{ nodeId: "node-1", origin: `http://127.0.0.1:${nodePort}`, capacityKey: "cap" }],
+      routeSecret,
+      intentsDbPath: ":memory:",
+      authTokens: [{ keyId: "k1", key: apiKey, principalId: "t1" }],
+      pollIntervalMs: 60_000,
+      reconcileIntervalMs: 0,
+    });
+    try {
+      const res = await fetch(`${srv.origin}/v1/leases/${encodeURIComponent(handle)}/control`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer belljar_g1_fake" },
+        body: JSON.stringify({ op: "attach", capability: "full" }),
+      });
+      const body = (await res.json()) as WireErrorBody;
+      expect(controlPosts).toBe(1);
+      expect(res.status).toBe(502);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(body.error.code).toBe("action_unknown_after_dispatch");
+      expect(body.error.reason).toBe("owner_control_response_lost");
+      expect(body.error.retryable).toBe(false);
+    } finally {
+      await srv.close();
+      nodeSrv.close();
     }
   });
 });

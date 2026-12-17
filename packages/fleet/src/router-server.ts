@@ -317,7 +317,9 @@ function leaseRoute(
   };
 }
 function handleIngressError(req: Request, path: string, requestId: string, error: unknown): Response {
-  if (isCatalogUnavailableError(error)) {
+  const isCatalog =
+    req.method === "GET" && (path === HTTP_V1_ROUTES.readyz || path === HTTP_V1_ROUTES.health);
+  if (isCatalog && isCatalogUnavailableError(error)) {
     debuglog("belljar")(`router: catalog unavailable on ${req.method} ${path}: ${String(error)}`);
     return makeUnavailableError(requestId, {
       reason: "intent_store_unavailable",

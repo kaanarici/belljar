@@ -43,6 +43,7 @@ interface PlacementRequest {
   refuse: (reason: string, retryAfterMs: number) => PlaceResult;
   errored: (code: WireErrorCode, reason: string) => PlaceResult;
   lost: PlaceResult;
+  markNodeContacted: () => void;
 }
 
 export class LeasePlacement {
@@ -132,6 +133,7 @@ export class LeasePlacement {
     spec: CreateLease,
     waitMs: number,
     bearerToken: string,
+    markNodeContacted: () => void,
   ): Promise<PlaceResult> {
     const attempt = intent.attempt;
     if (!attempt) {
@@ -143,6 +145,7 @@ export class LeasePlacement {
       this.createsErrored += 1;
       return { ok: false, status: 503, code: "owner_unreachable", reason: "node_not_in_registry" };
     }
+    markNodeContacted();
     const outcome = await this.nodes.sendCreate({
       origin,
       attempt,
@@ -208,6 +211,10 @@ export class LeasePlacement {
     const lost: PlaceResult = { ok: false, status: 410, code: "lease_lost", reason: "owner_boot_lost" };
 
     if (this.draining) return refuse("host_draining", 1_000);
+    let nodeContacted = false;
+    const markNodeContacted = () => {
+      nodeContacted = true;
+    };
     try {
       if (!(await this.intentStore.isHealthy())) return catalogUnavailable();
 
@@ -290,15 +297,21 @@ export class LeasePlacement {
         refuse,
         errored,
         lost,
+        markNodeContacted,
       });
     } catch (error) {
-      if (isCatalogUnavailableError(error)) return catalogUnavailable();
+      if (isCatalogUnavailableError(error)) {
+        return nodeContacted
+          ? errored("placement_unknown", "intent_store_unavailable_after_dispatch", { retryable: false })
+          : catalogUnavailable();
+      }
       throw error;
     }
   }
   private async sendPlacement(ctx: PlacementRequest, origin: URL, attempt: PlacementAttempt, warm: boolean) {
     const create = this.pool.beginCreate(attempt.nodeId, warm);
     try {
+      ctx.markNodeContacted();
       const outcome = await this.nodes.sendCreate({
         origin,
         attempt,
@@ -329,7 +342,7 @@ export class LeasePlacement {
         return errored("placement_unknown", "intent_incarnation_changed");
       }
       if (intent.state === "accepted") {
-        return this.replayAcceptedFromDaemon(actor, intent, spec, waitMs, bearerToken);
+        return this.replayAcceptedFromDaemon(actor, intent, spec, waitMs, bearerToken, ctx.markNodeContacted);
       }
       if (intent.state === "refused") {
         return refuse(intent.refusalReason ?? "capacity_refused", intent.retryAfterMs ?? 1_000);
