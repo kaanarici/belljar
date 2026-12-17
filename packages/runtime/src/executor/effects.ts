@@ -2,6 +2,7 @@
 import type * as Contracts from "@belljar/contracts";
 import type { ActionNetworkMark, NetworkCapture } from "../network-capture.ts";
 import type { InputResult, InputStep } from "./dispatch.ts";
+import { settleWithPositiveEvidence } from "./evidence-settle.ts";
 import * as Expectations from "./expectations.ts";
 import { executeEval } from "./page-ops.ts";
 import * as Settle from "./settle.ts";
@@ -27,6 +28,7 @@ function stepExchanges(window: ActionWindow): Expectations.ObservedExchange[] {
 
 export interface StepResult {
   value?: unknown;
+  outcome?: Contracts.TerminalOutcome;
   effect: Contracts.ActionEffect;
   evidence: Contracts.ActionEvidence;
   settledMs?: number;
@@ -36,7 +38,7 @@ export interface StepResult {
 }
 
 export async function evaluateScript(fn: string, window: ActionWindow): Promise<StepResult> {
-  const { control, capture, stepNetMark, stepDlStart, options } = window;
+  const { control, capture, stepNetMark, stepDlStart } = window;
   let pre: PreActionState;
   try {
     pre = await Settle.startGlobalPreObserver(control);
@@ -45,17 +47,14 @@ export async function evaluateScript(fn: string, window: ActionWindow): Promise<
     return { value: await executeEval(control, fn), effect: "unverifiable", evidence: {} };
   }
   const value = await executeEval(control, fn);
-  const post = await Settle.settleAndReadPostState(control, capture, {
-    settleEnabled: false,
-    windowMs: options.settleQuietMs ?? 50,
-    maxMs: 0,
-  });
+  const post = await Settle.readPostActionState(control, { disconnect: true });
   const networkActivity =
     control
       .networkReceipts()
       .some(
         (r) =>
           r.startedAtMs >= stepNetMark.startedAtMs &&
+          r.allowed &&
           (r.resourceType === "document" || r.resourceType === "xhr" || r.resourceType === "fetch"),
       ) || stepExchanges(window).length > 0;
   return {
@@ -89,131 +88,26 @@ export async function evaluateInput(
   snapshot: FusedSnapshotSlot | undefined,
   heldBefore = false,
 ): Promise<StepResult> {
-  const { control, options, capture, stepDlStart, stepNetMark, navTracker } = window;
   const { pre: preState, expectedValue, typedText, scrollChanged } = result;
-  const { settle: settleEnabled = true, settleQuietMs = 50, settleMaxMs = 2000 } = options;
-  let expectFailure: string | undefined;
-  let settledMeta: StepResult["settledMeta"];
-  const preOrigin = preState.url ? URL.parse(preState.url)?.origin : undefined;
-  const actionNetMark: ActionNetworkMark = {
-    ...stepNetMark,
-    ...(preOrigin ? { origin: preOrigin } : {}),
-  };
-  const expectDeadline = Date.now() + settleMaxMs;
-  const expectation = "expect" in step ? step.expect : undefined;
-  // `expect` keeps polling after settle, so only an expect-free last step can walk the snapshot early.
-  // The fused walk is a top-document snapshot, so a step inside a frame settles without it.
-  const fused = !expectation && ctl === control ? snapshot : undefined;
-  if (fused) fused.attempted = true;
-  const post = await Settle.settleAndReadPostState(ctl, capture, {
-    settleEnabled,
-    windowMs: settleQuietMs,
-    maxMs: settleMaxMs,
-    actionNetMark,
-    ...(navTracker ? { navTracker } : {}),
-    ...(fused ? { snapshotExpression: fused.expression } : {}),
-  });
-  if (fused && post.snapshot) fused.result = post.snapshot;
-  if (!expectation && post.title !== undefined) settledMeta = { url: post.url, title: post.title };
-
-  // An explicit `expect` matches every request in the action window (a cross-origin `/events`
-  // write can be the point); only the no-expect heuristic below ignores telemetry.
-  const observeAll = () =>
-    Expectations.collectObservedRequests(
-      control.networkReceipts().filter((r) => r.startedAtMs >= stepNetMark.startedAtMs),
-      stepExchanges(window),
-    );
-  const observed = observeAll().filter((r) => !Expectations.isTelemetryRequest(r, preOrigin));
-  const networkActivity =
-    observed.some(
-      (r) => r.resourceType === "document" || r.resourceType === "xhr" || r.resourceType === "fetch",
-    ) || capture.getInFlightApiRequests(stepNetMark.seq).length > 0;
-  const downloadTriggered = capture.getDownloads().length > stepDlStart;
-
-  const evaluated = buildEvidenceAndEffect({
-    op: step.op,
-    pre: preState,
-    post,
-    ...(expectedValue !== undefined ? { expectedValue } : {}),
-    ...(typedText !== undefined ? { typedText } : {}),
-    networkActivity,
-    downloadTriggered,
-    ...(scrollChanged !== undefined ? { scrollChanged } : {}),
-  });
-  let { effect, evidence } = evaluated;
-  if (expectation) {
-    const verdict = await Expectations.awaitExpectation(ctl, expectation, observeAll, expectDeadline, (l) =>
-      capture.onNetworkUpdate(l),
-    );
-    if (verdict.kind === "matched") {
-      evidence = {
-        ...evidence,
-        ...(verdict.requestMatched ? { requestMatched: verdict.requestMatched } : {}),
-      };
-      delete evidence.reason;
-      // Without a request matcher, a same-origin API rejection in the window outweighs a page match.
-      const serverRejected = verdict.requestMatched
-        ? undefined
-        : Expectations.findServerRejection(
-            observeAll().filter((r) => !Expectations.isTelemetryRequest(r, preOrigin)),
-            preOrigin,
-          );
-      if (serverRejected) {
-        effect = "partial";
-        evidence = { ...evidence, serverRejected, reason: "server_rejected" };
-      } else if (heldBefore) {
-        effect = "unverifiable";
-        evidence.reason = "expect_held_before_action";
-      } else {
-        effect = "confirmed";
-      }
-    } else {
-      const expected = Expectations.describeExpectation(expectation);
-      const reason = verdict.kind === "server_rejected" ? "server_rejected" : "expect_unmet";
-      const closest = verdict.kind === "unmet" ? verdict.closest : verdict.serverRejected;
-      effect = "suspected_noop";
-      evidence = {
-        ...evidence,
-        ...(verdict.kind === "server_rejected" ? { serverRejected: verdict.serverRejected } : {}),
-        expectMiss: {
-          expected,
-          ...(closest
-            ? {
-                closestRequest: {
-                  method: closest.method,
-                  url: closest.url,
-                  ...(closest.status !== undefined ? { status: closest.status } : {}),
-                },
-              }
-            : {}),
-        },
-        reason,
-      };
-      expectFailure =
-        verdict.kind === "server_rejected"
-          ? `${reason}: ${verdict.serverRejected.method} ${verdict.serverRejected.url} returned ${verdict.serverRejected.status} (expected ${expected})`
-          : `${reason}: ${expected} not observed within ${settleMaxMs}ms`;
-    }
-  } else {
-    const serverRejected = Expectations.findServerRejection(observed, preOrigin);
-    if (serverRejected) {
-      evidence = { ...evidence, serverRejected };
-      if (effect === "confirmed") {
-        effect = "partial";
-        evidence.reason = "server_rejected";
-      }
-    }
-  }
-
-  return {
-    effect,
-    evidence,
-    value: result.value,
-    rerenderSurvived: result.rerenderSurvived,
-    ...(settledMeta ? { settledMeta } : {}),
-    ...(expectFailure ? { expectFailure } : {}),
-    ...(settleEnabled ? { settledMs: post.settledMs } : {}),
-  };
+  return settleWithPositiveEvidence(
+    step,
+    ctl,
+    result,
+    window,
+    snapshot,
+    heldBefore,
+    (post, networkActivity, downloadTriggered) =>
+      buildEvidenceAndEffect({
+        op: step.op,
+        pre: preState,
+        post,
+        ...(expectedValue !== undefined ? { expectedValue } : {}),
+        ...(typedText !== undefined ? { typedText } : {}),
+        networkActivity,
+        downloadTriggered,
+        ...(scrollChanged !== undefined ? { scrollChanged } : {}),
+      }),
+  );
 }
 
 function buildEvidenceAndEffect(params: {

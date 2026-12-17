@@ -219,6 +219,7 @@ export const INTERACTIVE_REF = `      if (interactive) {
           compatScopeCounts.set(compatScopeKey, (compatScopeCounts.get(compatScopeKey) || 0) + 1);
         }
 
+        const rect = computeRect(el, offsetX, offsetY);
         refs.set(ref, {
           el,
           frameChain,
@@ -232,16 +233,17 @@ export const INTERACTIVE_REF = `      if (interactive) {
           compatScopeKey,
           rowContext,
           rowSig,
+          rect,
           expectedCount: 0,
           expectedRowSigCount: 0,
           expectedCompatibleCount: 0,
         });
+        __layoutState.rects.set(el, rect);
         try {
           el[SLOT.refSymbol] = { snapshotId: SNAPSHOT_ID, ref, signature };
         } catch {}
 
         const tag = tagUpper.toLowerCase();
-        const rect = computeRect(el, offsetX, offsetY);
         const node = {
           ref,
           role,

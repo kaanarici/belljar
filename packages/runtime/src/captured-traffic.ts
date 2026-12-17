@@ -38,6 +38,26 @@ export type CapturedExchangeMeta = ExchangeMeta;
 /** A captured exchange tagged with the CDP resource type of the request that produced it. */
 export type ObservedApiExchange = CapturedApiExchange & { resourceType: string };
 
+/** Synchronous request lifecycle view for positive-evidence settlement (includes in-flight and failed). */
+export interface ObservedRequestOutcome {
+  readonly seq: number;
+  readonly requestId: string;
+  readonly method: string;
+  readonly url: string;
+  readonly origin: string;
+  readonly resourceType: string;
+  readonly startedAtMs: number;
+  readonly isApiCandidate: boolean;
+  readonly isStreaming: boolean;
+  readonly isSettleIgnored: boolean;
+  readonly status?: number;
+  readonly finished: boolean;
+  readonly failed: boolean;
+  readonly canceled: boolean;
+  readonly errorText?: string;
+  readonly completedAtMs?: number;
+}
+
 export interface CapturedTrafficOptions {
   readonly maxExchanges?: number;
   readonly maxExchangeBytes?: number;
@@ -189,6 +209,7 @@ export class CapturedTraffic {
   readonly exchangeMeta = new WeakMap<CapturedApiExchange, ExchangeMeta>();
   readonly redactedFields = new Set<string>();
   readonly inFlight = new Map<string, TrackedPendingRequest>();
+  readonly outcomes: ObservedRequestOutcome[] = [];
   reqSeq = 0;
 
   private readonly maxExchanges: number;
@@ -260,6 +281,64 @@ export class CapturedTraffic {
     for (const exchange of this.exchanges) {
       const meta = this.exchangeMeta.get(exchange);
       if (meta && meta.seq > sinceSeq) out.push({ ...exchange, resourceType: meta.resourceType });
+    }
+    return out;
+  }
+
+  recordOutcome(
+    tracked: TrackedPendingRequest,
+    failed: boolean,
+    canceled: boolean,
+    errorText?: string,
+  ): void {
+    const { url } = sanitizeUrlAndQuery(tracked.rawUrl, this.redactedFields);
+    this.outcomes.push({
+      seq: tracked.seq,
+      requestId: tracked.requestId,
+      method: tracked.method,
+      url,
+      origin: tracked.origin,
+      resourceType: tracked.resourceType,
+      startedAtMs: tracked.startedAtMs,
+      isApiCandidate: tracked.isApiCandidate,
+      isStreaming: tracked.isStreaming,
+      isSettleIgnored: tracked.isSettleIgnored,
+      ...(tracked.status !== undefined ? { status: tracked.status } : {}),
+      finished: !failed,
+      failed,
+      canceled,
+      ...(errorText ? { errorText } : {}),
+      completedAtMs: Date.now(),
+    });
+    if (this.outcomes.length > 256) {
+      this.outcomes.shift();
+    }
+  }
+
+  outcomesSince(sinceSeq: number): ObservedRequestOutcome[] {
+    const out: ObservedRequestOutcome[] = [];
+    for (const rec of this.outcomes) {
+      if (rec.seq > sinceSeq) out.push(rec);
+    }
+    for (const req of this.inFlight.values()) {
+      if (req.seq <= sinceSeq) continue;
+      const { url } = sanitizeUrlAndQuery(req.rawUrl, this.redactedFields);
+      out.push({
+        seq: req.seq,
+        requestId: req.requestId,
+        method: req.method,
+        url,
+        origin: req.origin,
+        resourceType: req.resourceType,
+        startedAtMs: req.startedAtMs,
+        isApiCandidate: req.isApiCandidate,
+        isStreaming: req.isStreaming,
+        isSettleIgnored: req.isSettleIgnored,
+        ...(req.status !== undefined ? { status: req.status } : {}),
+        finished: false,
+        failed: false,
+        canceled: false,
+      });
     }
     return out;
   }

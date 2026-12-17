@@ -1,7 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
 import type { BrowserControl } from "@belljar/contracts";
 import type { RawSnapshotResult } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
-import type { ActionNetworkMark, NetworkCapture, NetworkIdleFilter } from "../network-capture.ts";
 import { type SettleArgs, settledPageExpression } from "./action-dom.ts";
 import { callAction } from "./action-lib.ts";
 import type { PreActionState } from "./target.ts";
@@ -17,17 +17,23 @@ export interface PostActionReadback {
   targetValue?: string;
   targetChecked?: boolean;
   totalMutations: number;
+  causalMutations?: number;
+  persistentDomChanged?: boolean;
   domDigest: string;
   observerPresent: boolean;
   settledMs: number;
 }
 
 export interface CrossDocNavTracker {
+  readonly started: boolean;
   readonly detected: boolean;
+  readonly sameDocNavigated: boolean;
   readonly domContentLoaded: boolean;
   readonly loadFired: boolean;
   readonly navigatedUrl: string;
+  readonly documentStatus: number | undefined;
   readonly detectedPromise: Promise<void>;
+  onUpdate(listener: () => void): () => void;
   waitForDocumentReady(timeoutMs: number): Promise<boolean>;
   dispose(): void;
 }
@@ -40,48 +46,90 @@ export async function startGlobalPreObserver(control: BrowserControl): Promise<P
   return callAction<PreActionState>(control, "preObserver");
 }
 
-export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): CrossDocNavTracker {
-  if (!bridge) {
-    return {
-      detected: false,
-      domContentLoaded: false,
-      loadFired: false,
-      navigatedUrl: "",
-      detectedPromise: new Promise<void>(() => {}),
-      async waitForDocumentReady() {
-        return false;
+function waitForTrackerSignal(
+  alreadyDone: () => boolean,
+  waiters: Array<() => void>,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (alreadyDone()) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(
+      () => {
+        const idx = waiters.indexOf(onDone);
+        if (idx !== -1) waiters.splice(idx, 1);
+        resolve(alreadyDone());
       },
-      dispose() {},
+      Math.max(10, timeoutMs),
+    );
+    const onDone = () => {
+      clearTimeout(timer);
+      resolve(true);
     };
-  }
+    waiters.push(onDone);
+  });
+}
 
+const NOOP_NAV_TRACKER: CrossDocNavTracker = {
+  started: false,
+  detected: false,
+  sameDocNavigated: false,
+  domContentLoaded: false,
+  loadFired: false,
+  navigatedUrl: "",
+  documentStatus: undefined,
+  detectedPromise: new Promise<void>(() => {}),
+  onUpdate: () => () => {},
+  async waitForDocumentReady() {
+    return false;
+  },
+  dispose() {},
+};
+
+export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): CrossDocNavTracker {
+  if (!bridge) return NOOP_NAV_TRACKER;
+
+  let started = false;
   let detected = false;
+  let sameDocNavigated = false;
   let domContentLoaded = false;
   let loadFired = false;
   let navigatedUrl = "";
+  let documentStatus: number | undefined;
   let resolveDetected: (() => void) | null = null;
   const detectedPromise = new Promise<void>((resolve) => {
     resolveDetected = resolve;
   });
   const dclWaiters: Array<() => void> = [];
   const loadWaiters: Array<() => void> = [];
+  const updateListeners = new Set<() => void>();
+
+  const notify = () => {
+    for (const fn of [...updateListeners]) fn();
+  };
+
+  const markStarted = (url?: string) => {
+    started = true;
+    if (url) navigatedUrl = url;
+    notify();
+  };
 
   const markDetected = (url?: string) => {
+    started = true;
     if (url) navigatedUrl = url;
     if (!detected) {
       detected = true;
       resolveDetected?.();
       resolveDetected = null;
     }
+    notify();
   };
 
   const markDcl = () => {
     markDetected();
     if (!domContentLoaded) {
       domContentLoaded = true;
-      while (dclWaiters.length > 0) {
-        dclWaiters.shift()?.();
-      }
+      while (dclWaiters.length > 0) dclWaiters.shift()?.();
+      notify();
     }
   };
 
@@ -89,17 +137,27 @@ export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): Cross
     markDcl();
     if (!loadFired) {
       loadFired = true;
-      while (loadWaiters.length > 0) {
-        loadWaiters.shift()?.();
-      }
+      while (loadWaiters.length > 0) loadWaiters.shift()?.();
+      notify();
     }
   };
 
+  const offReqNav = bridge.on("Page.frameRequestedNavigation", (params) => {
+    markStarted(typeof params.url === "string" ? params.url : undefined);
+  });
+  const offStartLoad = bridge.on("Page.frameStartedLoading", () => {
+    markStarted();
+  });
   const offFrameNav = bridge.on("Page.frameNavigated", (params) => {
     const frame = params.frame as { parentId?: string; url?: string } | undefined;
     if (frame && !frame.parentId) {
       markDetected(typeof frame.url === "string" ? frame.url : undefined);
     }
+  });
+  const offSameDoc = bridge.on("Page.navigatedWithinDocument", (params) => {
+    sameDocNavigated = true;
+    if (typeof params.url === "string") navigatedUrl = params.url;
+    notify();
   });
   const offDcl = bridge.on("Page.domContentEventFired", () => {
     markDcl();
@@ -107,33 +165,24 @@ export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): Cross
   const offLoad = bridge.on("Page.loadEventFired", () => {
     markLoaded();
   });
-
-  const waitForSignal = (
-    alreadyDone: () => boolean,
-    waiters: Array<() => void>,
-    timeoutMs: number,
-  ): Promise<boolean> => {
-    if (alreadyDone()) return Promise.resolve(true);
-    return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(
-        () => {
-          const idx = waiters.indexOf(onDone);
-          if (idx !== -1) waiters.splice(idx, 1);
-          resolve(alreadyDone());
-        },
-        Math.max(10, timeoutMs),
-      );
-      const onDone = () => {
-        clearTimeout(timer);
-        resolve(true);
-      };
-      waiters.push(onDone);
-    });
-  };
+  const offDocStatus = bridge.on("Network.responseReceived", (params) => {
+    const resourceType = String(params.type ?? "").toLowerCase();
+    const response = params.response as { status?: number } | undefined;
+    if (resourceType === "document" && typeof response?.status === "number") {
+      documentStatus = response.status;
+      notify();
+    }
+  });
 
   return {
+    get started() {
+      return started;
+    },
     get detected() {
       return detected;
+    },
+    get sameDocNavigated() {
+      return sameDocNavigated;
     },
     get domContentLoaded() {
       return domContentLoaded;
@@ -144,33 +193,39 @@ export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): Cross
     get navigatedUrl() {
       return navigatedUrl;
     },
+    get documentStatus() {
+      return documentStatus;
+    },
     detectedPromise,
+    onUpdate(listener: () => void): () => void {
+      updateListeners.add(listener);
+      return () => updateListeners.delete(listener);
+    },
     async waitForDocumentReady(timeoutMs: number): Promise<boolean> {
       if (loadFired) return true;
       if (!domContentLoaded) {
-        await waitForSignal(() => domContentLoaded, dclWaiters, timeoutMs);
+        await waitForTrackerSignal(() => domContentLoaded, dclWaiters, timeoutMs);
       }
       if (loadFired) return true;
-      // After DOMContentLoaded, allow a brief bounded grace window for fast loads so slow
-      // analytics pixels or images never stall cross-document click settlement for 4,000ms.
-      await waitForSignal(() => loadFired, loadWaiters, Math.min(120, Math.max(10, timeoutMs)));
+      await waitForTrackerSignal(() => loadFired, loadWaiters, Math.min(120, Math.max(10, timeoutMs)));
       return domContentLoaded || loadFired;
     },
     dispose(): void {
+      offReqNav();
+      offStartLoad();
       offFrameNav();
+      offSameDoc();
       offDcl();
       offLoad();
-      while (dclWaiters.length > 0) {
-        dclWaiters.shift()?.();
-      }
-      while (loadWaiters.length > 0) {
-        loadWaiters.shift()?.();
-      }
+      offDocStatus();
+      updateListeners.clear();
+      while (dclWaiters.length > 0) dclWaiters.shift()?.();
+      while (loadWaiters.length > 0) loadWaiters.shift()?.();
     },
   };
 }
 
-function isContextDestroyedError(error: unknown): boolean {
+export function isContextDestroyedError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
   return (
     msg.includes("execution context was destroyed") ||
@@ -206,11 +261,12 @@ export const POST_NAV_EXPRESSION = `(() => {
   };
 })()`.replace(/\n\s*/g, "");
 
-async function readPostNavigationState(
+export async function readPostNavigationState(
   control: BrowserControl,
   navTracker: CrossDocNavTracker,
   deadline: number,
-): Promise<Omit<PostActionReadback, "settledMs">> {
+  t0 = performance.now(),
+): Promise<PostActionReadback> {
   const remaining = Math.max(25, deadline - Date.now());
   if (!navTracker.loadFired) {
     await navTracker.waitForDocumentReady(Math.min(remaining, 2_500));
@@ -241,6 +297,7 @@ async function readPostNavigationState(
           totalMutations: 0,
           domDigest: state.domDigest,
           observerPresent: false,
+          settledMs: Math.round(performance.now() - t0),
         };
       }
       await new Promise((r) => setTimeout(r, 15));
@@ -260,69 +317,40 @@ async function readPostNavigationState(
     totalMutations: 0,
     domDigest: "",
     observerPresent: false,
+    settledMs: Math.round(performance.now() - t0),
   };
 }
 
-export async function settleAndReadPostState(
+/** Immediate post-action state readback (zero fixed quiet timers; optionally walks a fused snapshot). */
+export async function readPostActionState(
   control: BrowserControl,
-  capture: NetworkCapture,
   options: {
-    settleEnabled: boolean;
-    windowMs: number;
-    maxMs: number;
+    disconnect?: boolean;
+    disconnectIfDirectChange?: SettleArgs["disconnectIfDirectChange"];
     navTracker?: CrossDocNavTracker;
-    actionNetMark?: ActionNetworkMark;
-    /** Snapshot expression to walk in the settle eval (no navigation path) instead of a separate eval. */
+    deadline?: number;
     snapshotExpression?: string;
-  },
+    t0?: number;
+  } = {},
 ): Promise<PostActionReadback> {
-  const t0 = performance.now();
-  const deadline = Date.now() + options.maxMs;
+  const t0 = options.t0 ?? performance.now();
   const navTracker = options.navTracker;
-  const netFilter: NetworkIdleFilter | undefined = options.actionNetMark
-    ? {
-        sinceSeq: options.actionNetMark.seq,
-        ...(options.actionNetMark.origin ? { origin: options.actionNetMark.origin } : {}),
-        ignoreStreaming: true,
-      }
-    : undefined;
-
-  if (!navTracker?.detected && options.settleEnabled && capture.hasPendingSettleRequests(netFilter)) {
-    const netWait = capture.waitForNetworkIdle(
-      options.windowMs,
-      Math.max(25, deadline - Date.now()),
-      netFilter,
-    );
-    await (navTracker ? Promise.race([netWait, navTracker.detectedPromise]) : netWait);
-  }
+  const deadline = options.deadline ?? Date.now() + 2_000;
   if (navTracker?.detected) {
-    const readback = await readPostNavigationState(control, navTracker, deadline);
-    await capture.flushPendingBodies(Math.min(100, Math.max(20, deadline - Date.now())));
-    return { ...readback, settledMs: Math.round(performance.now() - t0) };
+    return readPostNavigationState(control, navTracker, deadline, t0);
   }
-
-  const remaining = Math.max(10, deadline - Date.now());
-  const windowMs = Math.max(10, options.windowMs);
-  const effectiveMaxMs = options.settleEnabled ? Math.min(remaining, options.maxMs) : 0;
-
-  // The page settles after one uninterrupted quiet window from its last significant mutation; with a
-  // request still in flight it needs two. Requests that start later are caught by the re-check below.
   const settleArgs: SettleArgs = {
-    settleEnabled: options.settleEnabled,
-    windowMs,
-    effectiveMaxMs,
-    networkSilent: capture.inFlightCount === 0,
+    disconnect: options.disconnect ?? true,
+    ...(options.disconnectIfDirectChange
+      ? { disconnectIfDirectChange: options.disconnectIfDirectChange }
+      : {}),
   };
-  let navigatedDuringEval = false;
-  let readback: Omit<PostActionReadback, "settledMs">;
   try {
-    // A fused snapshot walk only exists as an expression, so it rides the one-shot settle eval.
     const evalPromise = options.snapshotExpression
       ? control.evaluateIsolated<Omit<PostActionReadback, "settledMs">>(
           settledPageExpression(settleArgs, options.snapshotExpression),
         )
       : callAction<Omit<PostActionReadback, "settledMs">>(control, "settle", settleArgs);
-
     if (navTracker) {
       const winner = await Promise.race([
         evalPromise.then((value) => ({ kind: "eval" as const, value })),
@@ -330,54 +358,31 @@ export async function settleAndReadPostState(
       ]);
       if (winner.kind === "nav") {
         evalPromise.catch(() => {});
-        navigatedDuringEval = true;
-        readback = await readPostNavigationState(control, navTracker, deadline);
-      } else {
-        readback = winner.value;
+        return readPostNavigationState(control, navTracker, deadline, t0);
       }
-    } else {
-      readback = await evalPromise;
+      return { ...winner.value, settledMs: Math.round(performance.now() - t0) };
     }
+    const readback = await evalPromise;
+    return { ...readback, settledMs: Math.round(performance.now() - t0) };
   } catch (error) {
     if (navTracker && (navTracker.detected || isContextDestroyedError(error))) {
-      navigatedDuringEval = true;
-      readback = await readPostNavigationState(control, navTracker, deadline);
-    } else {
-      readback = {
-        url: "",
-        activeElementDesc: "",
-        targetConnected: false,
-        totalMutations: 0,
-        domDigest: "",
-        observerPresent: false,
-      };
+      return readPostNavigationState(control, navTracker, deadline, t0);
     }
+    return {
+      url: "",
+      activeElementDesc: "",
+      targetConnected: false,
+      totalMutations: 0,
+      domDigest: "",
+      observerPresent: false,
+      settledMs: Math.round(performance.now() - t0),
+    };
   }
+}
 
-  if (
-    !navigatedDuringEval &&
-    !navTracker?.detected &&
-    options.settleEnabled &&
-    capture.hasPendingSettleRequests(netFilter)
-  ) {
-    // The page may change after this wait, so the eval's title/snapshot are no longer the settled state.
-    delete readback.title;
-    delete readback.snapshot;
-    const left = Math.max(20, deadline - Date.now());
-    const netWait = capture.waitForNetworkIdle(options.windowMs, left, netFilter);
-    if (navTracker) {
-      await Promise.race([netWait, navTracker.detectedPromise]);
-      if (navTracker.detected) {
-        readback = await readPostNavigationState(control, navTracker, deadline);
-      }
-    } else {
-      await netWait;
-    }
-  }
-
-  await capture.flushPendingBodies(Math.min(200, Math.max(30, deadline - Date.now())));
-  return {
-    ...readback,
-    settledMs: Math.round(performance.now() - t0),
-  };
+export function waitForPagePredicate(
+  control: BrowserControl,
+  args: { urlContains?: string; textContains?: string; timeoutMs: number },
+): Promise<{ matched: boolean; url: string }> {
+  return callAction<{ matched: boolean; url: string }>(control, "waitPredicate", args);
 }

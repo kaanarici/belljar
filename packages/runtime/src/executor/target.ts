@@ -181,7 +181,7 @@ export async function prepareActionableTarget(
   let occludedAttempts = 0;
 
   const frame = isFrameScoped(control) ? control : null;
-  while (Date.now() <= deadline) {
+  for (;;) {
     last = await callAction<PreparedTarget>(control, "target", args);
     if (last.ok && frame) {
       // In-frame coordinates move into the top page, where input is dispatched; the frame itself must be hit.

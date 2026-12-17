@@ -9,6 +9,7 @@ import {
   PRE_OBSERVER_OP,
   SETTLE_OP,
   TARGET_OP,
+  WAIT_PREDICATE_OP,
 } from "./action-dom.ts";
 
 /** A control whose isolated evals run inside one cross-origin frame; input still goes to the top page. */
@@ -193,6 +194,7 @@ const FRAME_HIT_OP = `(a) => {
 const ACTION_OPS = {
   target: TARGET_OP,
   settle: SETTLE_OP,
+  waitPredicate: WAIT_PREDICATE_OP,
   preObserver: PRE_OBSERVER_OP,
   postNav: POST_NAV_OP,
   disconnectObserver: DISCONNECT_OBSERVER_OP,

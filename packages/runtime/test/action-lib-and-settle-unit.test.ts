@@ -19,7 +19,6 @@ const { prepareActionableTarget } = await import("../src/executor/target.ts");
 const Settle = await import("../src/executor/settle.ts");
 const { executeFill } = await import("../src/executor/ops.ts");
 const { executeScroll, executeSelect } = await import("../src/executor/page-ops.ts");
-const { NetworkCapture } = await import("../src/network-capture.ts");
 
 /** Names the engine guarantees on the installed `dom` module (the W115A contract). */
 const DOM_CONTRACT = new Set(
@@ -82,7 +81,7 @@ function harness(withModules: boolean) {
       // Every one-shot eval must still parse as a script expression.
       expect(() => new Function(`return ${expression};`)).not.toThrow();
       if (!expression.includes("const __result")) return MODULE_RESULTS.snapshot as T;
-      if (expression.includes("__belljarWaitQuiet(obsState, a.")) return MODULE_RESULTS.settle as T;
+      if (expression.includes("disconnectIfDirectChange")) return MODULE_RESULTS.settle as T;
       return READY as T;
     },
   } as unknown as BrowserControl;
@@ -116,11 +115,7 @@ async function exercise(control: BrowserControl) {
     requireHitTest: true,
   });
   await Settle.startGlobalPreObserver(control);
-  await Settle.settleAndReadPostState(control, new NetworkCapture(null), {
-    settleEnabled: true,
-    windowMs: 10,
-    maxMs: 50,
-  });
+  await Settle.readPostActionState(control, { disconnect: true });
   await Settle.disconnectActionObserver(control);
   await executeFill(input, "@e1", "hello");
   await executeSelect(input, "@e2", "b");
@@ -208,80 +203,75 @@ describe("installed action library", () => {
   });
 
   test("the fused-snapshot settle eval still parses", () => {
-    const args = { settleEnabled: true, windowMs: 50, effectiveMaxMs: 100, networkSilent: true };
+    const args = { disconnect: true };
     expect(() => new Function(`return ${settledPageExpression(args, "({ lines: [] })")};`)).not.toThrow();
     expect(() => new Function(`return ${opExpression(SETTLE_OP, args)};`)).not.toThrow();
   });
 });
 
-/** Runs the installed module's `settle` against a fake page whose mutations the test schedules. */
-async function timedSettle(
-  totalNodes: number,
-  mutations: Array<[atMs: number, delta: number]>,
-  networkSilent = true,
-) {
-  const dom = Symbol.for("belljar.isolated.dom");
-  const g = globalThis as Record<PropertyKey, unknown>;
-  const fakeDom = {
-    __belljarP: {},
-    __pConnected: () => true,
-    __pTag: () => "BUTTON",
-    __pVal: () => "",
-    __pInferRole: () => "button",
-    __pChecked: () => false,
-    __pText: () => "",
-  };
-  const document = { title: "t", querySelectorAll: () => ({ length: totalNodes }) };
-  g[dom] = fakeDom;
-  const obsState: { onMut: ((delta: number) => void) | null; totalMutations: number; observer: null } = {
-    onMut: null,
-    totalMutations: 0,
-    observer: null,
-  };
-  g.__belljarActionObs = obsState;
-  try {
-    const lib = new Function("document", "location", "MutationObserver", `return (${ACTION_LIB_SOURCE});`)(
-      document,
-      { href: "https://a.test/" },
-      class {},
-    ) as { settle: (a: unknown) => Promise<unknown> };
-    const start = performance.now();
-    const timers = mutations.map(([at, delta]) => setTimeout(() => obsState.onMut?.(delta), at));
-    await lib.settle({ settleEnabled: true, windowMs: 50, effectiveMaxMs: 1_000, networkSilent });
-    for (const t of timers) clearTimeout(t);
-    return performance.now() - start;
-  } finally {
-    delete g[dom];
-    g.__belljarActionObs = null;
-  }
-}
-
-describe("event-driven settle debounce", () => {
-  test("one mutation at t=5ms settles one full window later, not after fixed buckets", async () => {
-    const ms = await timedSettle(20, [[5, 1]]);
-    expect(ms).toBeGreaterThanOrEqual(53);
-    expect(ms).toBeLessThan(85);
-  });
-
-  test("a later mutation at t=35ms restarts the quiet window", async () => {
-    const ms = await timedSettle(20, [
-      [5, 1],
-      [35, 1],
-    ]);
-    expect(ms).toBeGreaterThanOrEqual(83);
-    expect(ms).toBeLessThan(115);
-  });
-
-  test("a live ticker below 1% of a 5,000-node page never starves settlement", async () => {
-    const ticks: Array<[number, number]> = Array.from({ length: 20 }, (_, i) => [5 + i * 10, 1]);
-    const ms = await timedSettle(5_000, ticks);
-    expect(ms).toBeGreaterThanOrEqual(48);
-    expect(ms).toBeLessThan(80);
-  });
-
-  test("with a request in flight the page must stay quiet for two windows", async () => {
-    const ms = await timedSettle(20, [], false);
-    expect(ms).toBeGreaterThanOrEqual(98);
-    expect(ms).toBeLessThan(140);
+describe("zero-timer post-action readback", () => {
+  test("SETTLE_OP resolves immediately without fixed quiet timers and reports persistent causal mutations", async () => {
+    const dom = Symbol.for("belljar.isolated.dom");
+    const layoutSym = Symbol.for("belljar.isolated.layout");
+    const g = globalThis as Record<PropertyKey, unknown>;
+    const node = {
+      nodeType: 1,
+      childNodes: { length: 1 },
+      textContent: "saved",
+    };
+    const fakeDom = {
+      __belljarP: {},
+      __pConnected: () => true,
+      __pTag: () => "DIV",
+      __pVal: () => "",
+      __pInferRole: () => "generic",
+      __pChecked: () => false,
+      __pText: () => node.textContent,
+      __pAttr: () => null,
+    };
+    const document = { title: "t", querySelectorAll: () => ({ length: 1 }) };
+    g[dom] = fakeDom;
+    g[layoutSym] = {
+      rects: new WeakMap(),
+      layoutMut: new WeakMap(),
+      ambientMut: new WeakMap(),
+      actionActive: true,
+      obs: {},
+    };
+    g.__belljarActionObs = {
+      observer: { disconnect: () => {} },
+      totalMutations: 1,
+      causalMutations: 1,
+      mutTrack: new Map([
+        [
+          node,
+          {
+            firstAt: 0,
+            lastAt: 0,
+            distinctTicks: 1,
+            touchedChildList: true,
+            beforeText: "idle",
+            beforeChildCount: 1,
+            addedNodes: new Set(),
+            removedNodes: new Set(),
+            attrOld: new Map(),
+            charOld: new Map(),
+          },
+        ],
+      ]),
+    };
+    try {
+      const lib = new Function("document", "location", `return (${ACTION_LIB_SOURCE});`)(document, {
+        href: "https://a.test/",
+      }) as { settle: (a: unknown) => Promise<{ persistentDomChanged: boolean }> };
+      const start = performance.now();
+      const res = await lib.settle({ disconnect: true });
+      expect(performance.now() - start).toBeLessThan(20);
+      expect(res.persistentDomChanged).toBe(true);
+    } finally {
+      delete g[dom];
+      delete g[layoutSym];
+      g.__belljarActionObs = null;
+    }
   });
 });

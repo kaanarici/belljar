@@ -74,6 +74,50 @@ export const SNAPSHOT_SOURCE = `const __belljarSnapshot = ({ options, scope }) =
   const SHOW_HEADINGS = !opts.interactive;
   const LANDMARK_TAGS = new Set(["MAIN", "NAV", "FORM", "HEADER", "FOOTER", "SECTION", "ARTICLE", "ASIDE", "DIALOG", "TABLE", "UL", "OL"]);
 
+  const __layoutState = (() => {
+    const K = Symbol.for("belljar.isolated.layout");
+    let s = globalThis[K];
+    if (!s) {
+      s = {
+        rects: new WeakMap(),
+        layoutMut: new WeakMap(),
+        ambientMut: new WeakMap(),
+        actionActive: false,
+        obs: null,
+      };
+      globalThis[K] = s;
+    }
+    if (!s.obs && typeof MutationObserver !== "undefined") {
+      const root = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
+      if (root) {
+        const obs = new MutationObserver((records) => {
+          const now = performance.now();
+          for (let i = 0; i < records.length; i++) {
+            const rec = records[i];
+            const t = rec.target;
+            if (rec.type === "attributes" && (rec.attributeName === "style" || rec.attributeName === "class")) {
+              s.layoutMut.set(t, now);
+            } else if (rec.type === "childList") {
+              s.layoutMut.set(t, now);
+              for (let j = 0; j < rec.addedNodes.length; j++) {
+                if (rec.addedNodes[j].nodeType === 1) s.layoutMut.set(rec.addedNodes[j], now);
+              }
+            }
+            if (!s.actionActive && t) {
+              const elNode = t.nodeType === 3 ? t.parentNode : t;
+              if (elNode) s.ambientMut.set(elNode, (s.ambientMut.get(elNode) || 0) + 1);
+            }
+          }
+        });
+        try {
+          obs.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
+          s.obs = obs;
+        } catch {}
+      }
+    }
+    return s;
+  })();
+
   const refs = new Map();
   const sigCounts = new Map();
   const compatScopeCounts = new Map();

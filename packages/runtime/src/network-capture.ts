@@ -8,14 +8,18 @@ import {
   CapturedTraffic,
   type CapturedTrafficOptions,
   type ObservedApiExchange,
+  type ObservedRequestOutcome,
   STREAMING_CONTENT_TYPE_PATTERN,
   shouldPromoteJsonResponse,
-  type TrackedPendingRequest,
 } from "./captured-traffic.ts";
 import type { CdpSessionBridge } from "./cdp-bridge.ts";
 import { redactRecordHeaders, sanitizeUrlAndQuery } from "./network-redaction.ts";
 
-export type { CapturedTrafficOptions, ObservedApiExchange } from "./captured-traffic.ts";
+export type {
+  CapturedTrafficOptions,
+  ObservedApiExchange,
+  ObservedRequestOutcome,
+} from "./captured-traffic.ts";
 export { redactRecordHeaders, sanitizeJsonValue } from "./network-redaction.ts";
 
 export interface ActionNetworkMark {
@@ -29,15 +33,6 @@ export interface NetworkIdleFilter {
   readonly sinceMs?: number;
   readonly origin?: string;
   readonly ignoreStreaming?: boolean;
-}
-
-interface RecentRequestCompletion {
-  seq: number;
-  startedAtMs: number;
-  completedAtMs: number;
-  origin: string;
-  isStreaming: boolean;
-  isSettleIgnored: boolean;
 }
 
 interface PendingDownload {
@@ -64,7 +59,6 @@ export class NetworkCapture {
 
   private downloadDir: string | null = null;
   private downloadsEnabled = false;
-  private readonly recentCompletions: RecentRequestCompletion[] = [];
   private readonly updateListeners = new Set<() => void>();
   private closed = false;
   private readonly canToggleNetwork: boolean;
@@ -186,27 +180,23 @@ export class NetworkCapture {
 
   private getLastRelevantCompletionMs(filter: NetworkIdleFilter): number {
     let latest = 0;
-    for (let i = this.recentCompletions.length - 1; i >= 0; i--) {
-      const rec = this.recentCompletions[i];
-      if (rec && this.matchesSettleFilter(rec, filter) && rec.completedAtMs > latest) {
+    for (let i = this.traffic.outcomes.length - 1; i >= 0; i--) {
+      const rec = this.traffic.outcomes[i];
+      if (
+        rec &&
+        rec.completedAtMs !== undefined &&
+        this.matchesSettleFilter(rec, filter) &&
+        rec.completedAtMs > latest
+      ) {
         latest = rec.completedAtMs;
       }
     }
     return latest;
   }
 
-  private recordCompletion(tracked: TrackedPendingRequest): void {
-    this.recentCompletions.push({
-      seq: tracked.seq,
-      startedAtMs: tracked.startedAtMs,
-      completedAtMs: Date.now(),
-      origin: tracked.origin,
-      isStreaming: tracked.isStreaming,
-      isSettleIgnored: tracked.isSettleIgnored,
-    });
-    if (this.recentCompletions.length > 64) {
-      this.recentCompletions.shift();
-    }
+  /** In-flight, completed, and failed requests started after `sinceSeq` (synchronous, no body wait). */
+  getRequestOutcomesSince(sinceSeq: number): ObservedRequestOutcome[] {
+    return this.traffic.outcomesSince(sinceSeq);
   }
 
   get lastNetworkActivityMs(): number {
@@ -374,7 +364,7 @@ export class NetworkCapture {
       const tracked = this.traffic.inFlight.get(requestId);
       if (!tracked) return;
       this.traffic.inFlight.delete(requestId);
-      this.recordCompletion(tracked);
+      this.traffic.recordOutcome(tracked, false, false);
       this.traffic.lastActivityMs = Date.now();
       this.notifyUpdate();
 
@@ -393,7 +383,12 @@ export class NetworkCapture {
       const tracked = this.traffic.inFlight.get(requestId);
       if (tracked) {
         this.traffic.inFlight.delete(requestId);
-        this.recordCompletion(tracked);
+        this.traffic.recordOutcome(
+          tracked,
+          true,
+          Boolean(params.canceled),
+          typeof params.errorText === "string" ? params.errorText : "loading_failed",
+        );
       }
       this.traffic.lastActivityMs = Date.now();
       this.notifyUpdate();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
 import { expectationPathRegExp } from "@belljar/contracts";
+import type { ObservedRequestOutcome } from "../network-capture.ts";
 
 type Expectation = NonNullable<Contracts.ActOptions["expect"]>;
 type RequestExpectation = NonNullable<Expectation["request"]>;
@@ -12,6 +13,10 @@ export interface ObservedRequest {
   origin: string;
   resourceType: string;
   status?: number;
+  finished?: boolean;
+  failed?: boolean;
+  canceled?: boolean;
+  errorText?: string;
 }
 
 /** A captured exchange, optionally tagged with the real resource type of its request. */
@@ -49,15 +54,35 @@ function toObservedStatus(r: ObservedRequest & { status: number }): ObservedStat
 export function collectObservedRequests(
   receipts: readonly Contracts.NetworkReceipt[],
   exchanges: readonly ObservedExchange[],
+  outcomes: readonly ObservedRequestOutcome[] = [],
 ): ObservedRequest[] {
   const byId = new Map<string, ObservedRequest>();
   for (const r of receipts) {
+    const failed = !r.allowed && Boolean(r.blockedReason);
     byId.set(r.requestId, {
       method: r.method.toUpperCase(),
       url: r.url,
       origin: r.origin.toLowerCase(),
       resourceType: r.resourceType,
       ...(r.status !== undefined ? { status: r.status } : {}),
+      finished: !failed,
+      failed,
+      ...(failed && r.blockedReason ? { errorText: r.blockedReason } : {}),
+    });
+  }
+  for (const o of outcomes) {
+    const known = byId.get(o.requestId);
+    const status = o.status ?? known?.status;
+    byId.set(o.requestId, {
+      method: o.method.toUpperCase(),
+      url: o.url,
+      origin: o.origin.toLowerCase(),
+      resourceType: o.resourceType || known?.resourceType || "fetch",
+      ...(status !== undefined ? { status } : {}),
+      finished: o.finished,
+      failed: o.failed,
+      canceled: o.canceled,
+      ...(o.errorText ? { errorText: o.errorText } : {}),
     });
   }
   for (const ex of exchanges) {
@@ -69,6 +94,10 @@ export function collectObservedRequests(
       origin: ex.origin.toLowerCase(),
       resourceType: known?.resourceType ?? ex.resourceType ?? "fetch",
       ...(status !== undefined ? { status } : {}),
+      finished: !known?.failed,
+      failed: known?.failed ?? false,
+      ...(known?.canceled !== undefined ? { canceled: known.canceled } : {}),
+      ...(known?.errorText ? { errorText: known.errorText } : {}),
     });
   }
   return [...byId.values()];
@@ -152,6 +181,10 @@ export function describeExpectation(expect: Expectation): string {
   return parts.join(" & ");
 }
 
+export function requestShapeMatches(req: RequestExpectation, r: ObservedRequest): boolean {
+  return shapeScore(req, pathMatcher(req), r).full;
+}
+
 export function evaluateExpectation(
   expect: Expectation,
   observed: readonly ObservedRequest[],
@@ -170,8 +203,9 @@ export function evaluateExpectation(
         closest = r;
         closestScore = score;
       }
-      if (!full || r.status === undefined) continue;
+      if (!full || r.status === undefined || r.failed) continue;
       if (statusMatches(req.status, r.status)) {
+        if (r.finished === false) continue;
         requestMatched = toObservedStatus({ ...r, status: r.status });
         break;
       }

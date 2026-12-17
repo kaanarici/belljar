@@ -264,7 +264,11 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
           detail: "Row for " + target + ' changed in place: "' + rec.rowContext + '" became "' + __pRowContext(rec.el) + '"',
         };
       }
-      return { ok: true, entry: { el: rec.el, frameChain: rec.frameChain }, rerenderSurvived: false };
+      return {
+        ok: true,
+        entry: { el: rec.el, frameChain: rec.frameChain, pinnedRect: rec.rect || null },
+        rerenderSurvived: false,
+      };
     }
     // Re-render survival: look up by role and name, then require a provably unique replacement.
     let matches = __belljarCollectInteractiveByBaseSig(rec.baseSig);
@@ -341,6 +345,7 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
     }
     rec.el = replacement.el;
     rec.frameChain = replacement.frameChain;
+    rec.rect = null;
     if (replacement.formScope) {
       rec.formScope = replacement.formScope;
     }

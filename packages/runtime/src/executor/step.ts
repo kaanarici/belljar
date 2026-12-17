@@ -237,12 +237,13 @@ export async function executeStep(
     ctl = targeting.control;
     const result = await performStep(step, attempt, targeting, progress);
     progress.settledMeta = result.settledMeta;
-    const { settledMs, effect, evidence, value, expectFailure, rerenderSurvived } = result;
+    const { settledMs, outcome, effect, evidence, value, expectFailure, rerenderSurvived } = result;
+    const failed = Boolean(expectFailure) || (outcome !== undefined && outcome !== "ok");
     return {
       ...base(),
       ...(settledMs !== undefined ? { settledMs } : {}),
-      ok: !expectFailure,
-      outcome: expectFailure ? "action_failed" : "ok",
+      ok: !failed,
+      outcome: outcome ?? (expectFailure ? "action_failed" : "ok"),
       effect,
       evidence,
       ...(rerenderSurvived ? { rerenderSurvived: true } : {}),
