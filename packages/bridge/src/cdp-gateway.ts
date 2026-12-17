@@ -83,12 +83,15 @@ async function handleMessage<S extends CdpGatewaySocket>(
   }
   conn.inFlight += 1;
   try {
-    return await dispatchCommand(
-      channel,
-      { conn, id, method, params, requestedSessionId },
-      effectiveParams,
-      decision.targetScope,
-    );
+    // Every frame of the command, however many round trips it takes, rechecks the ticket at the pipe.
+    const run = () =>
+      dispatchCommand(
+        channel,
+        { conn, id, method, params, requestedSessionId },
+        effectiveParams,
+        decision.targetScope,
+      );
+    return await (ticket ? ticket.run(run) : run());
   } catch (error) {
     if (error instanceof CdpProtocolError) {
       channel.sendJsonRpcError(conn, id, error.cdpCode, "cdp_protocol_error", requestedSessionId);

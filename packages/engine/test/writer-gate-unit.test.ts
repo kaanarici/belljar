@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
-import { AUTOMATION, type Writer, WriterGate } from "../src/writer-gate.ts";
+import { AUTOMATION, assertBoundWriterLive, type Writer, WriterGate } from "../src/writer-gate.ts";
 
 const driver: Writer = { kind: "driver", id: "grant-driver" };
 const human: Writer = { kind: "human", id: "grant-human" };
@@ -121,6 +121,62 @@ describe("WriterGate", () => {
     expect(gate.takeBack().interval).toEqual({ writer: "human", writes: 1, outcome: "returned" });
     expect(() => gate.enter(AUTOMATION, before)).toThrow(/stale/);
     gate.enter(AUTOMATION, gate.turn)[Symbol.dispose]();
+  });
+
+  test("after stop, the person's own return is refused and only a reviewed resume continues", () => {
+    const gate = new WriterGate();
+    gate.addChannel(human.id, () => {});
+    const t = gate.enter(human);
+    t.wrote();
+    t[Symbol.dispose]();
+    gate.stop();
+    expect(() => gate.finish(human.id)).toThrow(/stopped/);
+    expect(() => gate.takeBack()).toThrow(/interval_held/);
+    expect(() => gate.enter(AUTOMATION)).toThrow(/stopped/);
+    expect(gate.takeBack({ reviewed: true }).interval?.outcome).toBe("held");
+    // With no interval at all, a stop still needs the review.
+    gate.stop();
+    expect(() => gate.takeBack()).toThrow(/stopped/);
+    gate.takeBack({ reviewed: true });
+    gate.enter(AUTOMATION)[Symbol.dispose]();
+  });
+
+  test("a held or revoked interval cannot be relabelled returned by its own token", () => {
+    const gate = new WriterGate();
+    const drop = gate.addChannel(human.id, () => {});
+    const t = gate.enter(human);
+    t.wrote();
+    t[Symbol.dispose]();
+    drop();
+    gate.release(human.id);
+    expect(gate.interval?.state).toBe("held");
+    expect(() => gate.finish(human.id)).toThrow(/interval_held/);
+    const d = new WriterGate();
+    const dt = d.enter(driver);
+    dt.wrote();
+    dt[Symbol.dispose]();
+    d.revoke(driver.id);
+    expect(() => d.finish(driver.id)).toThrow(/interval_held/);
+  });
+
+  test("a bound ticket refuses every later step once fenced, across awaits", async () => {
+    const gate = new WriterGate();
+    const t = gate.enter(driver);
+    const steps: string[] = [];
+    const step = (name: string) => {
+      assertBoundWriterLive(name);
+      steps.push(name);
+    };
+    const run = t.run(async () => {
+      step("first");
+      await Bun.sleep(5);
+      step("second");
+    });
+    gate.stop();
+    await expect(run).rejects.toMatchObject({ reason: "controller_busy" });
+    expect(steps).toEqual(["first"]);
+    expect(() => step("unbound")).not.toThrow();
+    t[Symbol.dispose]();
   });
 
   test("cancelling a pause after the person wrote does not resume automation", () => {

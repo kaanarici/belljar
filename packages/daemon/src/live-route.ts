@@ -151,7 +151,8 @@ export async function handleLiveRoute(
     const { runtime, grantId } = manager.access.authorizeLiveView(leaseId, token);
     try {
       if (subPath === "/live/return") {
-        // The person closes their own interval: an explicit outcome, so automation continues without review.
+        // The person closes their own open interval, so automation continues without review. After a stop or a
+        // lost channel the gate refuses (409): the token cannot tell the person from the agent that issued it.
         const interval = runtime.writers.finish(grantId);
         return makeJsonResponse(200, { ok: true, turn: runtime.writers.turn, interval }, requestId);
       }

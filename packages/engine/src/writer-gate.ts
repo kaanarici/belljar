@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // The one place a lease decides who may write: SDK automation, a raw CDP driver or a person in a live view.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { debuglog } from "node:util";
 import { ActionRefusalError, type IntervalSummary, type WriterKind } from "@belljar/contracts";
 
@@ -26,9 +27,21 @@ export interface WriterTicket extends Disposable {
   live(): boolean;
   /** Counts one mutating input that may now be on the wire. */
   wrote(): void;
+  /**
+   * Runs `fn` with this ticket bound to its async chain: every CDP frame `fn` sends, however many round trips
+   * later, is refused before the pipe once the ticket is no longer live.
+   */
+  run<T>(fn: () => T): T;
 }
 
 const busy = (detail: string) => new ActionRefusalError("controller_busy", detail);
+const boundTicket = new AsyncLocalStorage<() => boolean>();
+
+/** Throws before a frame reaches the pipe when the write it belongs to was fenced (stop, revoke, take-back). */
+export function assertBoundWriterLive(method: string): void {
+  const live = boundTicket.getStore();
+  if (live && !live()) throw busy(`Writer was fenced before ${method} reached the browser`);
+}
 
 /**
  * Exactly one writer per turn. A turn starts when automation writes, an interval opens, the session pauses or
@@ -51,6 +64,11 @@ export class WriterGate {
 
   get paused(): boolean {
     return this.#paused || this.#interval !== null || this.#stopped;
+  }
+
+  /** Stopped writers resume only through a reviewed `takeBack`. */
+  get stopped(): boolean {
+    return this.#stopped;
   }
 
   get interval(): Readonly<WriteInterval> | null {
@@ -119,6 +137,7 @@ export class WriterGate {
       wrote: () => {
         if (interval && this.#interval === interval) interval.writes += 1;
       },
+      run: (fn) => boundTicket.run(live, fn),
       [Symbol.dispose]: () => {
         if (released) return;
         released = true;
@@ -152,12 +171,17 @@ export class WriterGate {
 
   /**
    * The interval's owner closed it explicitly: its channels close and it cannot write again, and the session
-   * takes control back without a review (the next `takeBack`).
+   * takes control back without a review (the next `takeBack`). Only an open interval can be closed this way:
+   * after stop, a revoke or a lost channel with writes, the outcome is the session's to review.
    */
   finish(writerId: string): IntervalSummary {
     const iv = this.#interval;
     if (!iv || iv.writer.id !== writerId || iv.state === "returned") {
       throw busy("This writer does not hold control");
+    }
+    if (this.#stopped) throw busy("Session writers are stopped; only a reviewed resume continues");
+    if (this.#fenced.has(writerId) || iv.state !== "open") {
+      throw busy(`interval_held: the ${iv.writer.kind}'s interval needs a reviewed resume`);
     }
     iv.state = "returned";
     this.#emit();
@@ -166,8 +190,8 @@ export class WriterGate {
   }
 
   /**
-   * The session takes control back. A held interval needs `reviewed`: whatever the writer did is not inferred
-   * from a closed socket. Fences the writer first, then closes its channels.
+   * The session takes control back. A held interval or a stop needs `reviewed`: whatever the writer did is not
+   * inferred from a closed socket. Fences the writer first, then closes its channels.
    */
   takeBack(options: { reviewed?: boolean } = {}): { turn: number; interval?: IntervalSummary } {
     const iv = this.#interval;
@@ -180,6 +204,9 @@ export class WriterGate {
         "controller_busy",
         `interval_held: a ${iv.writer.kind} made ${iv.writes} write(s) and left without closing; review the page and return with reviewed`,
       );
+    }
+    if (this.#stopped && !options.reviewed) {
+      throw busy("stopped: every writer was stopped; review the page and return with reviewed");
     }
     const interval: IntervalSummary | undefined = iv
       ? {

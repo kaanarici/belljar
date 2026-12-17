@@ -339,8 +339,11 @@ async function handleHandoffMutation(
     if (!reauthOrRelease()) return;
 
     const next = resuming ? "resumed" : "cancelled";
-    // The person's own resume is the explicit outcome of their interval; a cancel leaves any writes held.
-    if (resuming && handle.writers.interval?.writer.id === handoffId) handle.writers.finish(handoffId);
+    // The person's own resume is the explicit outcome of their open interval; a cancel leaves any writes held,
+    // and so does a stop or a lost channel, which only a reviewed resume continues.
+    const own = handle.writers.interval;
+    if (resuming && own?.writer.id === handoffId && own.state === "open" && !handle.writers.stopped)
+      handle.writers.finish(handoffId);
     state.status = next;
     state.tokenRevoked = true;
     state.resolving = false;

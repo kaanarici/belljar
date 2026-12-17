@@ -1,6 +1,6 @@
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
-import { EgressRefusedError, TabError } from "@belljar/contracts";
+import { ActionRefusalError, EgressRefusedError, TabError } from "@belljar/contracts";
 import type { CdpTargetInfo, ControlState, TabIdentitySeed } from "./control-state.ts";
 import { redactUrl } from "./egress.ts";
 import * as Identity from "./identity.ts";
@@ -126,7 +126,11 @@ async function requireOwnedTarget(ctx: TabState, targetId: string): Promise<CdpT
   const info = await ctx.cdp
     .send<{ targetInfo: CdpTargetInfo }>("Target.getTargetInfo", { targetId })
     .then((r) => r.targetInfo)
-    .catch(() => debuglog("belljar")("control-tabs: Target metadata unavailable"));
+    .catch((error) => {
+      // A fenced writer learns it was stopped, not that the tab vanished.
+      if (error instanceof ActionRefusalError) throw error;
+      debuglog("belljar")("control-tabs: Target metadata unavailable");
+    });
   if (info?.type !== "page" || info.browserContextId !== contextId) {
     throw new TabError("tab_not_found", `no tab ${targetId} in this lease`);
   }

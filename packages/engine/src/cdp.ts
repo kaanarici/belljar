@@ -1,6 +1,7 @@
 import type { Readable, Writable } from "node:stream";
 import { BelljarError } from "@belljar/contracts";
 import * as IsolatedLib from "./isolated-lib.ts";
+import { assertBoundWriterLive } from "./writer-gate.ts";
 
 export class QuietCdpViolationError extends BelljarError {
   readonly code = "QUIET_CDP_VIOLATION";
@@ -356,6 +357,8 @@ export class QuietCdpClient {
         cleanup,
       });
       try {
+        // A fenced writer's frame (stop, revoke, take-back) is refused here, before the pipe.
+        assertBoundWriterLive(method);
         this.transport.send(JSON.stringify(payload));
       } catch (error) {
         this.pending.delete(id);
@@ -431,12 +434,8 @@ export class QuietCdpClient {
   }
 
   async getMainFrameId(sessionId: string): Promise<string> {
-    const tree = await this.send<{ frameTree: { frame: { id: string } } }>(
-      "Page.getFrameTree",
-      undefined,
-      sessionId,
-    );
-    return tree.frameTree.frame.id;
+    type Tree = { frameTree: { frame: { id: string } } };
+    return (await this.send<Tree>("Page.getFrameTree", undefined, sessionId)).frameTree.frame.id;
   }
 
   async getOrCreateIsolatedWorld(sessionId: string, frameId?: string): Promise<number> {

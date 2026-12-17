@@ -585,9 +585,19 @@ async function stopWhilePaused() {
   const settled = (await orderState(id)).len;
   await Bun.sleep(1000);
   const after = await orderState(id);
-  // Chrome's pipe is the authority: no key frame may be written once the stop call has returned.
-  const keyFrames = traceLines(h).filter((l) => l.includes("Input.dispatchKeyEvent"));
-  const framesAfterStop = keyFrames.filter((l) => Number(l.split(" ", 1)[0]) > stoppedAt).length;
+  // Chrome's pipe is the authority: every frame written after the stop call returned is counted, and any that
+  // is not a read fails the run (the session's own capture may still read response bodies it already saw).
+  const frames = traceLines(h);
+  const keyFrames = frames.filter((l) => l.includes("Input.dispatchKeyEvent"));
+  const afterStop = frames.filter((l) => Number(l.split(" ", 1)[0]) > stoppedAt);
+  const methodsAfterStop: Record<string, number> = {};
+  for (const l of afterStop) {
+    const m = /"method":"([^"]+)"/.exec(l)?.[1] ?? "?";
+    methodsAfterStop[m] = (methodsAfterStop[m] ?? 0) + 1;
+  }
+  const READ =
+    /^(Browser\.getVersion|Target\.get\w+|(Network|Page|DOM|CSS|Accessibility)\.(get|describe|query)\w*)$/;
+  const writesAfterStop = afterStop.filter((l) => !READ.test(/"method":"([^"]+)"/.exec(l)?.[1] ?? "")).length;
   const read = await cli(h, name, ["snapshot", "--read-only"]);
   const resumed = await cli(h, name, ["resume", "--reviewed"]);
   killDaemon(h);
@@ -597,7 +607,9 @@ async function stopWhilePaused() {
     keysAccepted: keyResults.filter((r) => r.status === 200).length,
     keysRefused: keyResults.filter((r) => r.status !== 200).length,
     keyFramesOnPipe: traced ? keyFrames.length : "no trace",
-    keyFramesAfterStopReturned: traced ? framesAfterStop : "no trace",
+    framesAfterStopReturned: traced ? afterStop.length : "no trace",
+    writeFramesAfterStopReturned: traced ? writesAfterStop : "no trace",
+    methodsAfterStop,
     lenAfterStopPlus300ms: settled,
     lenAfterStopPlus1300ms: after.len,
     sessionStillReadable: read.code === 0,
@@ -606,7 +618,7 @@ async function stopWhilePaused() {
       stop.code === 0 &&
       stop.ms < 2000 &&
       traced &&
-      framesAfterStop === 0 &&
+      writesAfterStop === 0 &&
       after.len === settled &&
       after.len < 2000 &&
       read.code === 0,
