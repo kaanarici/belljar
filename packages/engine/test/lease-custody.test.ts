@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-import { describe, expect, test } from "bun:test";
-import type { SessionSpec } from "@belljar/contracts";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import {
+  ControlAuthError,
+  LeaseExpiredError,
+  type PendingLease,
+  type ReadinessReceipt,
+  type SessionSpec,
+} from "@belljar/contracts";
+import { type CdpTransport, QuietCdpClient } from "../src/cdp.ts";
+import type { SlotControlBinding } from "../src/lease-capacity.ts";
 import { LeaseCustody, type LeaseRecordBase } from "../src/lease-custody.ts";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -79,5 +87,130 @@ describe("LeaseCustody deadline enforcement", () => {
     expect(errors).toHaveLength(1);
     expect(record.endingPromise).toBeUndefined();
     expect(record.machine.state).toBe("revoked");
+  });
+});
+
+function scriptedBinding(): SlotControlBinding {
+  let deliver: ((raw: string) => void) | undefined;
+  const transport: CdpTransport = {
+    send(raw: string) {
+      const msg = JSON.parse(raw) as { id: number; method: string; sessionId?: string };
+      const result: Record<string, unknown> =
+        msg.method === "Page.getFrameTree"
+          ? { frameTree: { frame: { id: `frame-${msg.sessionId ?? "main"}` } } }
+          : msg.method === "Page.createIsolatedWorld"
+            ? { executionContextId: 7 }
+            : msg.method === "Runtime.evaluate"
+              ? { result: { value: "ok" } }
+              : {};
+      queueMicrotask(() => deliver?.(JSON.stringify({ id: msg.id, result })));
+    },
+    onMessage(handler) {
+      deliver = handler;
+    },
+    onClose() {},
+    close() {},
+  };
+  return {
+    cdp: new QuietCdpClient(transport),
+    sessionId: "sess-1",
+    broker: { getReceipts: () => [], hasUpstreamProxy: false } as unknown as SlotControlBinding["broker"],
+  };
+}
+
+async function openAttachedOwner(custody: LeaseCustody<LeaseRecordBase>, leaseId: string, ttlMs: number) {
+  const now = Date.now();
+  const spec = {
+    principalId: "p",
+    deadlineMs: now + ttlMs,
+    egressPolicy: { allowPublicInternet: true, followOffsiteRedirects: true },
+  } as unknown as SessionSpec;
+  const window = custody.window(spec, leaseId, spec.deadlineMs, { closed: false, maxConcurrent: 4 });
+  if (!window.ok) throw new Error("refused");
+  const acquired = custody.track(leaseId, custody.newRecord(leaseId, spec, leaseId, window));
+  if (!acquired.ok) throw new Error("not ok");
+  const record = custody.require(leaseId);
+  record.machine.transition("allocated", acquired.generation, now);
+  const gen = record.machine.transition("rebinding", acquired.generation, now);
+  const ready = custody.issueReady(acquired as PendingLease, record, gen, now, {
+    engineVersion: "test",
+  } as ReadinessReceipt);
+  const control = await custody.attachControl(ready.lease, "full", { token: ready.controlToken.token }, () =>
+    scriptedBinding(),
+  );
+  return { record, ready, control };
+}
+
+describe("LeaseCustody owner control token lifetime", () => {
+  afterEach(() => {
+    setSystemTime();
+  });
+
+  test("owner keeps acting past the old 60 s token TTL for the full lease lifetime", async () => {
+    const t0 = 1_700_000_000_000;
+    setSystemTime(t0);
+    const { custody } = harness(0);
+    try {
+      const { control } = await openAttachedOwner(custody, "l-long", 5 * 60_000);
+      expect(await control.evaluateIsolated("1")).toBe("ok");
+
+      setSystemTime(t0 + 62_000);
+      expect(await control.evaluateIsolated("2")).toBe("ok");
+
+      setSystemTime(t0 + 299_000);
+      expect(await control.evaluateIsolated("3")).toBe("ok");
+    } finally {
+      await Promise.all(custody.endAll("pool_shutdown", []));
+    }
+  });
+
+  test("revoking or expiring the lease immediately rejects the owner token", async () => {
+    const t0 = 1_700_000_000_000;
+    setSystemTime(t0);
+    const { custody } = harness(0);
+    try {
+      const revoked = await openAttachedOwner(custody, "l-revoke", 5 * 60_000);
+      setSystemTime(t0 + 62_000);
+      expect(await revoked.control.evaluateIsolated("0")).toBe("ok");
+      custody.revoke("l-revoke", revoked.ready.lease.generation);
+      let revokeErr: unknown;
+      try {
+        await revoked.control.evaluateIsolated("1");
+      } catch (error) {
+        revokeErr = error;
+      }
+      expect(revokeErr).toBeInstanceOf(ControlAuthError);
+      expect((revokeErr as ControlAuthError).reason).toBe("token_revoked");
+      expect(() =>
+        custody.tokens.verify({
+          leaseId: "l-revoke",
+          generation: revoked.ready.lease.generation,
+          principalId: "p",
+          rawToken: revoked.ready.controlToken.token,
+          requestedCapability: "full",
+        }),
+      ).toThrow(ControlAuthError);
+
+      setSystemTime(t0);
+      const expired = await openAttachedOwner(custody, "l-expire", 5 * 60_000);
+      setSystemTime(t0 + 5 * 60_000 + 1);
+      await expect(expired.control.evaluateIsolated("1")).rejects.toThrow(LeaseExpiredError);
+      let expireErr: unknown;
+      try {
+        custody.tokens.verify({
+          leaseId: "l-expire",
+          generation: expired.ready.lease.generation,
+          principalId: "p",
+          rawToken: expired.ready.controlToken.token,
+          requestedCapability: "full",
+        });
+      } catch (error) {
+        expireErr = error;
+      }
+      expect(expireErr).toBeInstanceOf(ControlAuthError);
+      expect((expireErr as ControlAuthError).reason).toBe("token_expired");
+    } finally {
+      await Promise.all(custody.endAll("pool_shutdown", []));
+    }
   });
 });

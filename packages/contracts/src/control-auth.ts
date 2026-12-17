@@ -56,6 +56,7 @@ const CAPABILITY_RANK: Record<ControlCapability, number> = {
 };
 
 const INTERNAL_READY_TOKEN_SYMBOL = Symbol.for("@belljar/internal-ready-token");
+const DEFAULT_OBSERVER_TOKEN_TTL_MS = 60_000;
 
 export function attachInternalReadyToken(lease: ReadyLease, rawToken: string): ReadyLease {
   Object.defineProperty(lease, INTERNAL_READY_TOKEN_SYMBOL, {
@@ -130,9 +131,14 @@ export class ControlTokenStore {
       );
     }
 
-    const defaultTtlMs = Math.min(60_000, Math.max(1, params.leaseDeadlineMs - now));
-    const ttlMs = params.ttlMs !== undefined ? params.ttlMs : defaultTtlMs;
-    const expiresAtMs = Math.min(params.leaseDeadlineMs, now + ttlMs);
+    // Owner tokens default to the lease deadline: the store is stateful so revoke/expiry fences them
+    // immediately, and attached owner controls hold one verified record for the life of the lease.
+    const defaultExpiresAtMs =
+      params.role === "owner"
+        ? params.leaseDeadlineMs
+        : Math.min(params.leaseDeadlineMs, now + DEFAULT_OBSERVER_TOKEN_TTL_MS);
+    const expiresAtMs =
+      params.ttlMs !== undefined ? Math.min(params.leaseDeadlineMs, now + params.ttlMs) : defaultExpiresAtMs;
     const { token, tokenHash } = generateControlTokenSecret(params.role);
     const tokenId = randomUUID();
 
