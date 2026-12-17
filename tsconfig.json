@@ -23,6 +23,7 @@
       "@belljar/sandbox/testing": ["./packages/sandbox/src/mock-vmm.ts"],
       "@belljar/runtime": ["./packages/runtime/src/index.ts"],
       "@belljar/daemon": ["./packages/daemon/src/index.ts"],
+      "@belljar/daemon/fdpass": ["./packages/daemon/src/fdpass.ts"],
       "@belljar/fleet": ["./packages/fleet/src/index.ts"],
       "@belljar/sdk": ["./packages/sdk/src/index.ts"],
       "@belljar/evals": ["./packages/evals/src/index.ts"],
