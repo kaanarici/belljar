@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomBytes } from "node:crypto";
 import { hostname as osHostname } from "node:os";
+import { debuglog } from "node:util";
 import type { CreateLease } from "@belljar/contracts";
 import type { GraduatedReadTarget } from "./graduated-reads.ts";
 import { createIngressAuthenticator } from "./ingress-auth.ts";
@@ -214,7 +215,12 @@ export class FleetRouter {
 
   async isHealthy(): Promise<boolean> {
     if (this.placement.draining) return false;
-    return this.intentStore.isHealthy();
+    try {
+      return await this.intentStore.isHealthy();
+    } catch (error) {
+      debuglog("belljar")(`router: intent store health check failed: ${String(error)}`);
+      return false;
+    }
   }
 
   /** Read-only: nodes whose last `/capacity` poll reported a live state and whose breaker is closed. */

@@ -25,6 +25,7 @@ export type PlaceResult =
       status: 400 | 401 | 403 | 409 | 410 | 429 | 503;
       code: WireErrorCode;
       reason?: string;
+      retryable?: boolean;
       retryAfterMs?: number;
     };
 

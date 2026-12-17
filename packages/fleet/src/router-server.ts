@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
+import { debuglog } from "node:util";
 import {
   type CreateLease,
   decodeCreateLease,
@@ -16,8 +17,11 @@ import {
   createWsProxy,
   extractBearer,
   forwardLeaseRequest,
+  isCatalogUnavailableError,
   jsonResponse,
+  logRouterUnexpectedError,
   makeRouterError,
+  makeUnavailableError,
   type RouterWsData,
   readBodyCapped,
   type WsProxyStats,
@@ -303,6 +307,21 @@ function leaseRoute(
     return response;
   };
 }
+function handleIngressError(req: Request, path: string, requestId: string, error: unknown): Response {
+  if (isCatalogUnavailableError(error)) {
+    debuglog("belljar")(`router: catalog unavailable on ${req.method} ${path}: ${String(error)}`);
+    return makeUnavailableError(requestId, {
+      reason: "intent_store_unavailable",
+      ...(path === HTTP_V1_ROUTES.readyz ? { extra: { ok: false, state: "not_ready" } } : {}),
+    });
+  }
+  logRouterUnexpectedError(req, requestId, error);
+  return makeRouterError(500, "internal_error", requestId, {
+    reason: "unexpected_error",
+    retryable: false,
+  });
+}
+
 export function serveFleetRouter(
   router: RouterCore,
   options: RouterServeOptions,
@@ -335,82 +354,101 @@ export function serveFleetRouter(
   const server: Server<RouterWsData> = Bun.serve<RouterWsData>({
     hostname,
     port: requestedPort,
+    development: false,
     async fetch(req, srv) {
       const requestId = randomUUID();
-      const url = new URL(req.url);
-      const path = url.pathname;
+      let path = "";
+      try {
+        const url = new URL(req.url);
+        path = url.pathname;
 
-      // 1. Liveness, readiness, metrics, admin drain, and health probes
-      if (req.method === "GET" && path === HTTP_V1_ROUTES.livez) {
-        return jsonResponse(
-          200,
-          { ok: true, state: router.isDraining() ? "draining" : "healthy" },
-          requestId,
-        );
-      }
-
-      if (req.method === "GET" && path === HTTP_V1_ROUTES.readyz) {
-        const ok = await router.isHealthy();
-        const state = router.isDraining() ? "draining" : ok ? "healthy" : "not_ready";
-        return jsonResponse(ok ? 200 : 503, { ok, state }, requestId);
-      }
-
-      if (req.method === "GET" && path === HTTP_V1_ROUTES.metrics) {
-        return new Response(await formatPrometheusMetrics(router, ws.stats, reads), {
-          status: 200,
-          headers: {
-            "content-type": "text/plain; version=0.0.4; charset=utf-8",
-            "cache-control": "no-store",
-            "x-request-id": requestId,
-          },
-        });
-      }
-
-      if (req.method === "POST" && path === HTTP_V1_ROUTES.adminDrain) {
-        if (!admin.enabled) {
-          return makeRouterError(403, "forbidden", requestId, { reason: "admin_drain_disabled" });
+        // 1. Liveness, readiness, metrics, admin drain, and health probes
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.livez) {
+          return jsonResponse(
+            200,
+            { ok: true, state: router.isDraining() ? "draining" : "healthy" },
+            requestId,
+          );
         }
-        if (!admin.verify(extractBearer(req))) {
-          return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_admin_credential" });
+
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.readyz) {
+          const ok = await router.isHealthy();
+          if (ok) return jsonResponse(200, { ok: true, state: "healthy" }, requestId);
+          const draining = router.isDraining();
+          return makeUnavailableError(requestId, {
+            reason: draining ? "host_draining" : "intent_store_unavailable",
+            extra: { ok: false, state: draining ? "draining" : "not_ready" },
+          });
         }
-        router.setDraining(true);
-        return jsonResponse(202, { ok: true, state: "draining" }, requestId);
-      }
 
-      if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
-        const ok = await router.isHealthy();
-        const body: HealthReply = {
-          state: router.isDraining() ? "draining" : ok ? "accepting" : "unhealthy",
-        };
-        return jsonResponse(ok ? 200 : 503, body, requestId);
-      }
-
-      const graduated = await reads.handle(req, path, authenticateApiKey, requestId);
-      if (graduated) return graduated;
-
-      // 2. POST /v1/leases: authenticate at ingress before reading body or touching intentStore.
-      if (req.method === "POST" && path === HTTP_V1_ROUTES.leases) {
-        const bearer = extractBearer(req);
-        const actor = authenticateApiKey(bearer);
-        if (!bearer || !actor) {
-          await req.body?.cancel("unauthorized").catch(() => {});
-          return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.metrics) {
+          return new Response(await formatPrometheusMetrics(router, ws.stats, reads), {
+            status: 200,
+            headers: {
+              "content-type": "text/plain; version=0.0.4; charset=utf-8",
+              "cache-control": "no-store",
+              "x-request-id": requestId,
+              "x-trace-id": requestId,
+            },
+          });
         }
-        const parsed = await parseCreateRequest(req, url, requestId, maxBodyBytes);
-        if (parsed instanceof Response) return parsed;
-        const result = await router.place(actor, parsed.idempotencyKey, parsed.spec, {
-          bearerToken: bearer,
-          waitMs: parsed.waitMs,
-        });
-        if (!result.ok) {
-          return makeRouterError(result.status, result.code, requestId, result);
-        }
-        return jsonResponse(result.status, result.reply, requestId, {
-          location: HTTP_V1_ROUTES.lease(result.reply.handle),
-        });
-      }
 
-      return routeLease(req, srv, url, requestId);
+        if (req.method === "POST" && path === HTTP_V1_ROUTES.adminDrain) {
+          if (!admin.enabled) {
+            return makeRouterError(403, "forbidden", requestId, { reason: "admin_drain_disabled" });
+          }
+          if (!admin.verify(extractBearer(req))) {
+            return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_admin_credential" });
+          }
+          router.setDraining(true);
+          return jsonResponse(202, { ok: true, state: "draining" }, requestId);
+        }
+
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
+          const ok = await router.isHealthy();
+          const body: HealthReply = {
+            state: router.isDraining() ? "draining" : ok ? "accepting" : "unhealthy",
+          };
+          return jsonResponse(ok ? 200 : 503, body, requestId);
+        }
+
+        const graduated = await reads.handle(req, path, authenticateApiKey, requestId);
+        if (graduated) return graduated;
+
+        // 2. POST /v1/leases: authenticate at ingress before reading body or touching intentStore.
+        if (req.method === "POST" && path === HTTP_V1_ROUTES.leases) {
+          const bearer = extractBearer(req);
+          const actor = authenticateApiKey(bearer);
+          if (!bearer || !actor) {
+            await req.body?.cancel("unauthorized").catch(() => {});
+            return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+          }
+          const parsed = await parseCreateRequest(req, url, requestId, maxBodyBytes);
+          if (parsed instanceof Response) return parsed;
+          const result = await router.place(actor, parsed.idempotencyKey, parsed.spec, {
+            bearerToken: bearer,
+            waitMs: parsed.waitMs,
+          });
+          if (!result.ok) {
+            return makeRouterError(result.status, result.code, requestId, result);
+          }
+          return jsonResponse(result.status, result.reply, requestId, {
+            location: HTTP_V1_ROUTES.lease(result.reply.handle),
+          });
+        }
+
+        return await routeLease(req, srv, url, requestId);
+      } catch (error) {
+        return handleIngressError(req, path, requestId, error);
+      }
+    },
+    error(err) {
+      const requestId = randomUUID();
+      logRouterUnexpectedError(null, requestId, err);
+      return makeRouterError(500, "internal_error", requestId, {
+        reason: "unexpected_error",
+        retryable: false,
+      });
     },
     websocket: ws.handlers,
   });

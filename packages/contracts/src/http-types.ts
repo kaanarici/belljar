@@ -86,8 +86,10 @@ export interface WireErrorBody {
   error: {
     code: WireErrorCode;
     reason?: string;
+    retryable?: boolean;
     retryAfterMs?: number;
     requestId: string;
+    traceId?: string;
   };
 }
 

@@ -20,6 +20,7 @@ import {
   type PlaceResult,
 } from "./node-client.ts";
 import type { NodePlacementPool } from "./placement.ts";
+import { DEFAULT_UNAVAILABLE_RETRY_AFTER_MS, isCatalogUnavailableError } from "./proxy.ts";
 import { activeRouteKeyId, type RouteTokenKeyring, signRouteHandle } from "./route-token.ts";
 import type { FleetRouterOptions } from "./router-config.ts";
 import type { FleetRouterMetricsSnapshot } from "./router-server.ts";
@@ -191,96 +192,109 @@ export class LeasePlacement {
       this.recordRefusal(reason);
       return { ok: false, status: 429, code: "capacity_refused", reason, retryAfterMs };
     };
-    const errored = (code: WireErrorCode, reason: string): PlaceResult => {
+    const errored = (
+      code: WireErrorCode,
+      reason: string,
+      opts: { retryable?: boolean; retryAfterMs?: number } = {},
+    ): PlaceResult => {
       this.createsErrored += 1;
-      return { ok: false, status: 503, code, reason };
+      return { ok: false, status: 503, code, reason, ...opts };
     };
+    const catalogUnavailable = (): PlaceResult =>
+      errored("service_unavailable", "intent_store_unavailable", {
+        retryable: true,
+        retryAfterMs: DEFAULT_UNAVAILABLE_RETRY_AFTER_MS,
+      });
     const lost: PlaceResult = { ok: false, status: 410, code: "lease_lost", reason: "owner_boot_lost" };
 
     if (this.draining) return refuse("host_draining", 1_000);
-    if (!(await this.intentStore.isHealthy()))
-      return errored("service_unavailable", "intent_store_unavailable");
+    try {
+      if (!(await this.intentStore.isHealthy())) return catalogUnavailable();
 
-    const waitMs = Math.min(
-      WIRE_LIMITS.MAX_CREATE_WAIT_MS,
-      Math.max(0, options.waitMs ?? WIRE_LIMITS.DEFAULT_CREATE_WAIT_MS),
-    );
-    const bodyHash = createHash("sha256").update(canonicalWireJson(spec)).digest("hex");
-    const key = { principalId: actor.principalId, credentialId: actor.credentialId, idempotencyKey };
-    const readIntent = () => this.intentStore.get(key.principalId, key.credentialId, key.idempotencyKey);
+      const waitMs = Math.min(
+        WIRE_LIMITS.MAX_CREATE_WAIT_MS,
+        Math.max(0, options.waitMs ?? WIRE_LIMITS.DEFAULT_CREATE_WAIT_MS),
+      );
+      const bodyHash = createHash("sha256").update(canonicalWireJson(spec)).digest("hex");
+      const key = { principalId: actor.principalId, credentialId: actor.credentialId, idempotencyKey };
+      const readIntent = () => this.intentStore.get(key.principalId, key.credentialId, key.idempotencyKey);
 
-    const reserved = await this.intentStore.reserveOrGet({ ...key, bodyHash });
-    if (reserved.kind === "conflict") {
-      return { ok: false, status: 409, code: "idempotency_conflict", reason: "create_body_mismatch" };
-    }
-    if (reserved.kind === "quota_exceeded") {
-      this.recordRefusal("intent_store_quota_exceeded");
-      return {
-        ok: false,
-        status: 429,
-        code: "operation_busy",
-        reason: "intent_store_quota_exceeded",
-        retryAfterMs: 5_000,
-      };
-    }
+      const reserved = await this.intentStore.reserveOrGet({ ...key, bodyHash });
+      if (reserved.kind === "conflict") {
+        return { ok: false, status: 409, code: "idempotency_conflict", reason: "create_body_mismatch" };
+      }
+      if (reserved.kind === "quota_exceeded") {
+        this.recordRefusal("intent_store_quota_exceeded");
+        return {
+          ok: false,
+          status: 429,
+          code: "operation_busy",
+          reason: "intent_store_quota_exceeded",
+          retryAfterMs: 5_000,
+        };
+      }
 
-    const reservedIncarnationId = reserved.record.incarnationId;
+      const reservedIncarnationId = reserved.record.incarnationId;
 
-    const bindInitial = async (
-      intent: CreateIntentRecord,
-      minRetryAfterMs: number | undefined,
-    ): Promise<CreateIntentRecord | PlaceResult | null> => {
-      const candidate = this.pool.selectCandidate(spec, new Set(intent.triedNodes));
-      if (!candidate) {
-        const retryAfterMs = minRetryAfterMs ?? 1_000;
-        const refused = await this.intentStore.markTerminalRefusal({
+      const bindInitial = async (
+        intent: CreateIntentRecord,
+        minRetryAfterMs: number | undefined,
+      ): Promise<CreateIntentRecord | PlaceResult | null> => {
+        const candidate = this.pool.selectCandidate(spec, new Set(intent.triedNodes));
+        if (!candidate) {
+          const retryAfterMs = minRetryAfterMs ?? 1_000;
+          const refused = await this.intentStore.markTerminalRefusal({
+            ...key,
+            incarnationId: intent.incarnationId,
+            expectedAttemptSeq: intent.attemptSeq,
+            reason: "no_eligible_nodes",
+            retryAfterMs,
+          });
+          // Not refused: another replica bound or resolved this intent concurrently; follow it.
+          if (!refused) return null;
+          return refuse("no_eligible_nodes", retryAfterMs);
+        }
+
+        const bound = await this.intentStore.bindAttempt({
           ...key,
           incarnationId: intent.incarnationId,
           expectedAttemptSeq: intent.attemptSeq,
-          reason: "no_eligible_nodes",
-          retryAfterMs,
+          attempt: { nodeId: candidate.nodeId, bootId: candidate.bootId, attemptId: newAttemptId() },
         });
-        // Not refused: another replica bound or resolved this intent concurrently; follow it.
-        if (!refused) return null;
-        return refuse("no_eligible_nodes", retryAfterMs);
-      }
-
-      const bound = await this.intentStore.bindAttempt({
-        ...key,
-        incarnationId: intent.incarnationId,
-        expectedAttemptSeq: intent.attemptSeq,
-        attempt: { nodeId: candidate.nodeId, bootId: candidate.bootId, attemptId: newAttemptId() },
-      });
-      if (!bound) {
-        const afterBind = await readIntent();
-        if (
-          !afterBind ||
-          afterBind.incarnationId !== reservedIncarnationId ||
-          afterBind.claimOwner ||
-          (afterBind.state === "pending" && !afterBind.attempt)
-        ) {
-          return errored(
-            "placement_unknown",
-            afterBind?.claimOwner ? "intent_reconciliation_in_progress" : "intent_bind_failed",
-          );
+        if (!bound) {
+          const afterBind = await readIntent();
+          if (
+            !afterBind ||
+            afterBind.incarnationId !== reservedIncarnationId ||
+            afterBind.claimOwner ||
+            (afterBind.state === "pending" && !afterBind.attempt)
+          ) {
+            return errored(
+              "placement_unknown",
+              afterBind?.claimOwner ? "intent_reconciliation_in_progress" : "intent_bind_failed",
+            );
+          }
+          // Another router replica won the CAS on the same incarnation; loop and follow their attempt/state.
+          return null;
         }
-        // Another router replica won the CAS on the same incarnation; loop and follow their attempt/state.
-        return null;
-      }
-      return bound;
-    };
-    return this.drivePlacement(reserved.record, {
-      actor,
-      spec,
-      bearerToken: options.bearerToken,
-      waitMs,
-      key,
-      readIntent,
-      bindInitial,
-      refuse,
-      errored,
-      lost,
-    });
+        return bound;
+      };
+      return await this.drivePlacement(reserved.record, {
+        actor,
+        spec,
+        bearerToken: options.bearerToken,
+        waitMs,
+        key,
+        readIntent,
+        bindInitial,
+        refuse,
+        errored,
+        lost,
+      });
+    } catch (error) {
+      if (isCatalogUnavailableError(error)) return catalogUnavailable();
+      throw error;
+    }
   }
   private async sendPlacement(ctx: PlacementRequest, origin: URL, attempt: PlacementAttempt, warm: boolean) {
     const create = this.pool.beginCreate(attempt.nodeId, warm);

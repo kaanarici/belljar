@@ -4,6 +4,92 @@ import { HTTP_V1_ROUTES, type WireErrorBody, type WireErrorCode } from "@belljar
 
 const NO_STORE_JSON = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 
+/** Default client backoff hint when the router catalog store is unavailable or draining. */
+export const DEFAULT_UNAVAILABLE_RETRY_AFTER_MS = 1_000;
+
+const MAX_ERROR_REASON_LENGTH = 128;
+
+const CATALOG_SQLITE_CODES = [
+  "SQLITE_BUSY",
+  "SQLITE_LOCKED",
+  "SQLITE_IOERR",
+  "SQLITE_CANTOPEN",
+  "SQLITE_READONLY",
+  "SQLITE_CORRUPT",
+  "SQLITE_NOTADB",
+  "SQLITE_FULL",
+  "SQLITE_PROTOCOL",
+  "SQLITE_NOLFS",
+  "SQLITE_ABORT",
+  "SQLITE_INTERRUPT",
+] as const;
+
+const CATALOG_EXACT_CODES = new Set([
+  "57P01",
+  "57P02",
+  "57P03",
+  "ERR_POSTGRES_CONNECTION_CLOSED",
+  "ERR_POSTGRES_CONNECTION_TIMEOUT",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "ECONNABORTED",
+]);
+
+const CATALOG_MESSAGE_RE =
+  /database is locked|database is closed|database has closed|cannot open database|disk i\/o error|readonly database|database or disk is full|no such table|postgresql query client is closed|connection terminated|connection reset|terminating connection|cannot connect now/i;
+
+function matchesCatalogError(error: unknown, depth: number): boolean {
+  if (!error || depth > 3) return false;
+  if (typeof error === "object") {
+    const record = error as { code?: unknown; errno?: unknown; cause?: unknown };
+    const code = typeof record.code === "string" ? record.code : "";
+    if (code) {
+      if (CATALOG_EXACT_CODES.has(code)) return true;
+      if (/^(08|53)[0-9A-Z]{3}$/.test(code)) return true;
+      if (CATALOG_SQLITE_CODES.some((prefix) => code === prefix || code.startsWith(`${prefix}_`))) {
+        return true;
+      }
+    }
+    if (record.cause !== undefined && matchesCatalogError(record.cause, depth + 1)) return true;
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return message.length > 0 && CATALOG_MESSAGE_RE.test(message);
+}
+
+/** Classifies storage/connection failures from the router's intent catalog store. */
+export function isCatalogUnavailableError(error: unknown): boolean {
+  return matchesCatalogError(error, 0);
+}
+
+/** One JSON line on stderr per unexpected 500; clients only ever receive a bounded error envelope. */
+export function logRouterUnexpectedError(req: Request | null, requestId: string, error: unknown): void {
+  let path = "";
+  if (req) {
+    try {
+      path = new URL(req.url).pathname;
+    } catch {
+      debuglog("belljar")("router: could not parse request URL for error log");
+    }
+  }
+  const err = error instanceof Error ? error : undefined;
+  process.stderr.write(
+    `${JSON.stringify({
+      ts: new Date().toISOString(),
+      level: "error",
+      requestId,
+      traceId: requestId,
+      method: req?.method ?? "",
+      path,
+      error: err ? `${err.name}: ${err.message}` : String(error),
+      ...(err?.stack ? { stack: err.stack } : {}),
+    })}\n`,
+  );
+}
+
 /** Base64 of the daemon's 10 MiB upload cap plus JSON envelope slack. */
 export const MAX_UPLOAD_JSON_BYTES = Math.ceil((10 * 1024 * 1024) / 3) * 4 + 4096;
 
@@ -15,29 +101,67 @@ export function jsonResponse(
 ): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...NO_STORE_JSON, "x-request-id": requestId, ...extraHeaders },
+    headers: { ...NO_STORE_JSON, "x-request-id": requestId, "x-trace-id": requestId, ...extraHeaders },
   });
+}
+
+export interface RouterErrorOptions {
+  reason?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  traceId?: string;
 }
 
 export function makeRouterError(
   status: number,
   code: WireErrorCode,
   requestId: string,
-  options: { reason?: string; retryAfterMs?: number } = {},
+  options: RouterErrorOptions = {},
 ): Response {
+  const traceId = options.traceId ?? requestId;
+  const reason = options.reason ? options.reason.slice(0, MAX_ERROR_REASON_LENGTH) : undefined;
   const body: WireErrorBody = {
     error: {
       code,
-      reason: options.reason || undefined,
-      retryAfterMs: options.retryAfterMs,
+      ...(reason ? { reason } : {}),
+      ...(options.retryable !== undefined ? { retryable: options.retryable } : {}),
+      ...(options.retryAfterMs !== undefined ? { retryAfterMs: options.retryAfterMs } : {}),
       requestId,
+      traceId,
     },
   };
-  const headers: Record<string, string> = { ...NO_STORE_JSON, "x-request-id": requestId };
-  if (status === 429 && options.retryAfterMs !== undefined) {
+  const headers: Record<string, string> = {
+    ...NO_STORE_JSON,
+    "x-request-id": requestId,
+    "x-trace-id": traceId,
+  };
+  if ((status === 429 || status === 503) && options.retryAfterMs !== undefined) {
     headers["retry-after"] = String(Math.max(1, Math.ceil(options.retryAfterMs / 1000)));
   }
   return new Response(JSON.stringify(body), { status, headers });
+}
+
+/** Builds the single bounded JSON 503 envelope shared by `/readyz` and fleet ingress error mapping. */
+export function makeUnavailableError(
+  requestId: string,
+  options: { reason?: string; retryAfterMs?: number; extra?: Record<string, unknown> } = {},
+): Response {
+  const retryAfterMs = options.retryAfterMs ?? DEFAULT_UNAVAILABLE_RETRY_AFTER_MS;
+  const reason = (options.reason ?? "intent_store_unavailable").slice(0, MAX_ERROR_REASON_LENGTH);
+  const body = {
+    ...options.extra,
+    error: {
+      code: "service_unavailable" as const,
+      reason,
+      retryable: true,
+      retryAfterMs,
+      requestId,
+      traceId: requestId,
+    },
+  };
+  return jsonResponse(503, body, requestId, {
+    "retry-after": String(Math.max(1, Math.ceil(retryAfterMs / 1000))),
+  });
 }
 
 export function extractBearer(req: Request): string | undefined {
