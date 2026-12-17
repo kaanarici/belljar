@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
-import { WS_CLOSE_CODES } from "@belljar/contracts";
+import { WIRE_LIMITS, WS_CLOSE_CODES } from "@belljar/contracts";
 import { createBoundedWsSocket, type RawBunWsLike } from "../src/ws-backpressure.ts";
 
 function fakeWs(initialBuffered = 0) {
@@ -48,18 +48,17 @@ function fakeWs(initialBuffered = 0) {
 }
 
 describe("createBoundedWsSocket", () => {
-  test("sheds immediately with 1013 and terminate() when buffered + next exceeds maxBufferedBytes", () => {
-    const fake = fakeWs(200 * 1024);
+  test("sheds immediately with 1013 and terminate() when buffered + next exceeds the byte ceiling", () => {
+    const fake = fakeWs(WIRE_LIMITS.MAX_CDP_BUFFERED_BYTES - 1024 * 1024);
     let shedCode = 0;
     const sock = createBoundedWsSocket(fake.ws, {
-      maxBufferedBytes: 256 * 1024,
       maxStallMs: 200,
       onShed(code) {
         shedCode = code;
       },
     });
 
-    expect(() => sock.send("B".repeat(100 * 1024))).toThrow("backpressure");
+    expect(() => sock.send("B".repeat(2 * 1024 * 1024))).toThrow("backpressure");
     expect(shedCode).toBe(WS_CLOSE_CODES.BACKPRESSURE);
     expect(fake.terminated).toBe(true);
     expect(sock.isShed()).toBe(true);
@@ -121,4 +120,95 @@ describe("createBoundedWsSocket", () => {
     expect(fake.closedWith).toEqual({ code: WS_CLOSE_CODES.BACKPRESSURE, reason: "frame_too_large" });
     expect(sock.isShed()).toBe(false);
   });
+
+  test("never sets a byte ceiling below one max CDP frame", () => {
+    const fake = fakeWs(WIRE_LIMITS.MAX_CDP_FRAME_BYTES - 1024);
+    const sock = createBoundedWsSocket(fake.ws, { maxBufferedBytes: 64 * 1024, maxStallMs: 200 });
+    sock.send("x".repeat(1024));
+    expect(sock.isShed()).toBe(false);
+    sock.cleanup();
+  });
+});
+
+// Same Bun options as bridge/server.ts and daemon-sockets.ts, real sockets, a client that reads at full speed.
+async function realSocket(onMessage: (adapter: ReturnType<typeof createBoundedWsSocket>) => void) {
+  let shedReason: string | null = null;
+  const server = Bun.serve<{ adapter?: ReturnType<typeof createBoundedWsSocket> }>({
+    port: 0,
+    fetch(req, srv) {
+      return srv.upgrade(req, { data: {} }) ? undefined : new Response("no", { status: 400 });
+    },
+    websocket: {
+      maxPayloadLength: 2 * WIRE_LIMITS.MAX_CDP_FRAME_BYTES,
+      backpressureLimit: 2 * WIRE_LIMITS.MAX_CDP_BUFFERED_BYTES,
+      closeOnBackpressureLimit: true,
+      open(ws) {
+        ws.data.adapter = createBoundedWsSocket(ws, {
+          onShed: (_code, reason) => {
+            shedReason = reason;
+          },
+        });
+      },
+      message(ws) {
+        if (ws.data.adapter) onMessage(ws.data.adapter);
+      },
+      drain(ws) {
+        ws.data.adapter?.onDrain();
+      },
+      close(ws) {
+        ws.data.adapter?.cleanup();
+      },
+    },
+  });
+  const client = new WebSocket(`ws://127.0.0.1:${server.port}`);
+  const sizes: number[] = [];
+  let close: { code: number; reason: string } | null = null;
+  client.onmessage = (ev) => sizes.push(String(ev.data).length);
+  client.onclose = (ev) => {
+    close = { code: ev.code, reason: ev.reason };
+  };
+  await new Promise((resolve) => {
+    client.onopen = resolve;
+  });
+  client.send("go");
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline && close === null) await Bun.sleep(25);
+  if (close === null) client.close();
+  server.stop(true);
+  return {
+    sizes,
+    close: close as { code: number; reason: string } | null,
+    shedReason: shedReason as string | null,
+  };
+}
+
+describe("createBoundedWsSocket over a real socket with a healthy reader", () => {
+  test("a 3 MiB reply followed by a small event and a second 700 KiB reply all arrive", async () => {
+    const big = "s".repeat(3 * 1024 * 1024);
+    const r = await realSocket((a) => {
+      a.send(big);
+      a.send("e".repeat(200));
+      a.send("m".repeat(700 * 1024));
+      a.send("m".repeat(700 * 1024));
+      a.close(1000, "done");
+    });
+    expect(r.shedReason).toBeNull();
+    expect(r.sizes).toEqual([big.length, 200, 700 * 1024, 700 * 1024]);
+    expect(r.close?.code).toBe(1000);
+  });
+
+  for (const [label, code, reason] of [
+    ["stop/revoke", WS_CLOSE_CODES.SCOPE_OR_REVOKED, "control_revoked"],
+    ["lease end", WS_CLOSE_CODES.LEASE_ENDED, "lease_closed"],
+  ] as const) {
+    test(`${label} delivers the in-flight 4 MiB reply and then close code ${code}`, async () => {
+      const reply = "r".repeat(4 * 1024 * 1024);
+      const r = await realSocket((a) => {
+        a.send(reply);
+        a.close(code, reason);
+      });
+      expect(r.sizes).toEqual([reply.length]);
+      expect(r.close).toEqual({ code, reason });
+    });
+  }
 });

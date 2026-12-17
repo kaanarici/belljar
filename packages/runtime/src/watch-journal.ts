@@ -43,7 +43,8 @@ interface WatchStreamState {
   seq: number;
   droppedBefore: number;
   lastUsedAtMs: number;
-  recreatedAfterEviction: boolean;
+  /** Seq this stream started after; every cursor at or below it belongs to an earlier, evicted stream. */
+  readonly baseSeq: number;
 }
 
 export interface WatchJournalOptions {
@@ -96,7 +97,10 @@ function initialEventFromFrame(frame: WatchFrame, seq: number, timestampMs: numb
  */
 export class SessionWatchJournal {
   private readonly streams = new Map<string, WatchStreamState>();
-  private readonly evictedKeys = new Set<string>();
+  /** Last seq of each evicted stream, so a recreated stream continues numbering and never reuses a cursor. */
+  private readonly evictedSeqs = new Map<string, number>();
+  /** Highest last seq among evicted streams this journal no longer remembers individually. */
+  private forgottenSeqFloor = 0;
   private readonly maxStreams: number;
   private readonly maxRetainedEvents: number;
   private readonly maxStreamRetainedBytes: number;
@@ -119,49 +123,46 @@ export class SessionWatchJournal {
     return this.streams.get(streamKeyOf(args))?.seq ?? 0;
   }
 
-  private rememberEvicted(key: string): void {
-    this.evictedKeys.delete(key);
-    this.evictedKeys.add(key);
-    if (this.evictedKeys.size > MAX_EVICTED_KEYS) {
-      const oldest = this.evictedKeys.values().next().value;
-      if (oldest !== undefined) this.evictedKeys.delete(oldest);
+  private rememberEvicted(stream: WatchStreamState): void {
+    this.evictedSeqs.set(stream.key, stream.seq);
+    if (this.evictedSeqs.size > MAX_EVICTED_KEYS) {
+      const [oldestKey, oldestSeq] = this.evictedSeqs.entries().next().value ?? [];
+      if (oldestKey !== undefined) this.evictedSeqs.delete(oldestKey);
+      if (oldestSeq !== undefined) this.forgottenSeqFloor = Math.max(this.forgottenSeqFloor, oldestSeq);
     }
   }
 
-  private getOrCreateStream(key: string): { stream: WatchStreamState; justEvicted: boolean } {
+  private getOrCreateStream(key: string): WatchStreamState {
     const existing = this.streams.get(key);
     if (existing) {
       existing.lastUsedAtMs = Date.now();
-      return { stream: existing, justEvicted: false };
+      return existing;
     }
     if (this.streams.size >= this.maxStreams) {
-      let oldestKey: string | null = null;
-      let oldestAt = Number.POSITIVE_INFINITY;
-      for (const [k, st] of this.streams) {
-        if (st.lastUsedAtMs < oldestAt) {
-          oldestAt = st.lastUsedAtMs;
-          oldestKey = k;
-        }
+      let oldest: WatchStreamState | undefined;
+      for (const st of this.streams.values()) {
+        if (!oldest || st.lastUsedAtMs < oldest.lastUsedAtMs) oldest = st;
       }
-      if (oldestKey !== null) {
-        this.streams.delete(oldestKey);
-        this.rememberEvicted(oldestKey);
+      if (oldest) {
+        this.streams.delete(oldest.key);
+        this.rememberEvicted(oldest);
       }
     }
-    const justEvicted = this.evictedKeys.delete(key);
+    const baseSeq = this.evictedSeqs.get(key) ?? this.forgottenSeqFloor;
+    this.evictedSeqs.delete(key);
     const created: WatchStreamState = {
       key,
       tracker: new SnapshotTracker(),
       events: [],
       retainedBytes: 0,
       lastFrame: null,
-      seq: 0,
-      droppedBefore: 0,
+      seq: baseSeq,
+      droppedBefore: baseSeq,
       lastUsedAtMs: Date.now(),
-      recreatedAfterEviction: justEvicted,
+      baseSeq,
     };
     this.streams.set(key, created);
-    return { stream: created, justEvicted };
+    return created;
   }
 
   private pruneEvents(stream: WatchStreamState, nowMs: number): void {
@@ -299,17 +300,15 @@ export class SessionWatchJournal {
     const waitMs = args.waitMs ?? 0;
     const pollIntervalMs = args.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const debounceMs = args.debounceMs ?? DEFAULT_DEBOUNCE_MS;
-    const { stream, justEvicted } = this.getOrCreateStream(streamKeyOf(args));
+    const stream = this.getOrCreateStream(streamKeyOf(args));
     this.pruneEvents(stream, Date.now());
 
     // Detect stale cursor from an evicted stream or compacted ring history before slicing.
     let resetReason: WatchResetReason | undefined;
     if (after > 0) {
-      if (justEvicted) {
+      if (after <= stream.baseSeq) {
         resetReason = "stream_evicted";
-      } else if (after > stream.seq) {
-        resetReason = stream.recreatedAfterEviction ? "stream_evicted" : "cursor_out_of_range";
-      } else if (after < stream.droppedBefore) {
+      } else if (after > stream.seq || after < stream.droppedBefore) {
         resetReason = "cursor_out_of_range";
       }
     }

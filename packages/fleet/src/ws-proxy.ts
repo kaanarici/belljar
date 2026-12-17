@@ -10,6 +10,8 @@ export interface RouterWsData {
   connectTimer?: ReturnType<typeof setTimeout>;
   pingTimer?: ReturnType<typeof setTimeout>;
   stallTimer?: ReturnType<typeof setTimeout>;
+  closeDeadline?: ReturnType<typeof setTimeout>;
+  socketGone?: boolean;
   stalledSinceMs?: number;
   lastBufferedBytes?: number;
   closed: boolean;
@@ -174,7 +176,12 @@ export function createWsProxy(limits: WsProxyLimits): {
   readonly handlers: WebSocketHandler<RouterWsData>;
   readonly stats: WsProxyStats;
 } {
-  const { maxPreOpenFrames, maxPreOpenBytes, maxWsMessageBytes, maxWsBufferedBytes } = limits;
+  const { maxPreOpenFrames, maxPreOpenBytes, maxWsMessageBytes } = limits;
+  // Never below one max message plus a chunk: a legal reply must not shed a reader that keeps up.
+  const maxWsBufferedBytes = Math.max(
+    limits.maxWsBufferedBytes,
+    maxWsMessageBytes + WIRE_LIMITS.STREAM_CHUNK_BYTES,
+  );
   const wsPingIntervalMs = limits.wsPingIntervalMs ?? 30_000;
   const maxWsStallMs = Math.max(50, limits.maxWsStallMs ?? WIRE_LIMITS.MAX_WS_STALL_MS);
   const stats: WsProxyStats = { active: 0, total: 0, closesByCode: new Map() };
@@ -263,6 +270,8 @@ export function createWsProxy(limits: WsProxyLimits): {
       if (!clientWs.data.closed) resetPingTimer(clientWs);
     },
     close(clientWs, code, reason) {
+      clientWs.data.socketGone = true;
+      if (clientWs.data.closeDeadline) clearTimeout(clientWs.data.closeDeadline);
       teardownWsPair(clientWs, isAppCloseCode(code) ? code : 1000, reason || "client_closed");
     },
   };
@@ -365,19 +374,33 @@ function createSocketLifecycle(wsPingIntervalMs: number, maxWsStallMs: number, s
     ) {
       closeSocket(upstream, validCode, reason);
     }
-    const hardTerminate =
-      clientWs.getBufferedAmount() > 0 ||
+    // Only a shed reader is cut off at once; policy and upstream closes (4403, 4410, 1000) queue the
+    // close frame behind data already sent, with one stall window before falling back to terminate.
+    const shedding =
       reason === "client_backpressure" ||
-      reason === "client_stall_timeout";
-    if (hardTerminate && typeof clientWs.terminate === "function") {
+      reason === "client_stall_timeout" ||
+      (validCode === WS_CLOSE_CODES.BACKPRESSURE && clientWs.getBufferedAmount() > 0);
+    if (shedding && typeof clientWs.terminate === "function") {
       try {
         clientWs.terminate();
       } catch {
         closeSocket(clientWs, validCode, reason);
       }
       maybeReclaimProxyBuffers(0, true);
-    } else {
-      closeSocket(clientWs, validCode, reason);
+      return;
+    }
+    closeSocket(clientWs, validCode, reason);
+    if (!data.socketGone && clientWs.getBufferedAmount() > 0 && typeof clientWs.terminate === "function") {
+      data.closeDeadline = setTimeout(() => {
+        data.closeDeadline = undefined;
+        if (data.socketGone) return;
+        try {
+          clientWs.terminate();
+        } catch {
+          debug("WebSocket terminate failed after close deadline");
+        }
+      }, maxWsStallMs);
+      data.closeDeadline.unref?.();
     }
   };
   return { teardownWsPair, resetPingTimer, armClientStall, clearClientStall };

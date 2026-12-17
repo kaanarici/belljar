@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import type http from "node:http";
+import http from "node:http";
+import { createConnection } from "node:net";
 import { ScreencastHub } from "../src/screencast-hub.ts";
 import {
   type BoundedSseSink,
@@ -200,8 +201,10 @@ describe("ScreencastHub shared frame buffer & bounded viewer shedding", () => {
     const big = new Uint8Array(192 * 1024);
     big.fill(0x42);
 
-    // First write writes 2 x 64 KiB = 128 KiB, hits cap, returns false (leaves 64 KiB pending).
-    expect(sink.writeBytes?.(big)).toBe(false);
+    // First write writes 2 x 64 KiB = 128 KiB and hits the cap; the sink owns the frame (64 KiB pending).
+    expect(sink.writeBytes?.(big)).toBe(true);
+    // A second frame while the first is still pending is refused, not taken.
+    expect(sink.writeBytes?.(new Uint8Array(1))).toBe(false);
     expect(written.length).toBe(2);
     expect(written[0]?.byteLength).toBe(64 * 1024);
     expect(written[1]?.byteLength).toBe(64 * 1024);
@@ -253,5 +256,56 @@ describe("ScreencastHub shared frame buffer & bounded viewer shedding", () => {
     expect(isClosed()).toBe(true);
     const eof = await reader.read();
     expect(eof.done).toBe(true);
+  });
+
+  test("a real HTTP sink that takes part of a frame is never sent the same frame again", async () => {
+    // The sink owns a frame bigger than one socket write; the hub must not re-deliver it on drain.
+    const hub = new ScreencastHub({ handle: fakeBridge(), settleDelayMs: 0 });
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      hub.addSink(createBoundedHttpSseSink(res), 60_000);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const sock = createConnection({ host: "127.0.0.1", port });
+    const counts = new Map<number, number>();
+    let bytes = 0;
+    let tail = "";
+    sock.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+      const text = tail + chunk.toString("latin1");
+      for (const m of text.matchAll(/"index":(\d+),/g)) {
+        if (m.index !== undefined && m.index >= tail.length - 16) {
+          counts.set(Number(m[1]), (counts.get(Number(m[1])) ?? 0) + 1);
+        }
+      }
+      tail = text.slice(-16);
+    });
+    sock.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    try {
+      for (let i = 0; i < 50 && hub.activeViewers === 0; i++) await Bun.sleep(10);
+      // One 3 MiB frame to a reader at full speed: exactly one copy arrives.
+      hub.broadcastFrame(makeFrame(1, "J", 3 * 1024 * 1024));
+      await Bun.sleep(800);
+      expect(counts.get(1)).toBe(1);
+      expect(bytes).toBeLessThan(4 * 1024 * 1024);
+
+      // A short reader pause while 100 KiB frames arrive, then full-speed reading again.
+      sock.pause();
+      for (let i = 2; i <= 6; i++) {
+        hub.broadcastFrame(makeFrame(i, "K", 100 * 1024));
+        await Bun.sleep(20);
+      }
+      await Bun.sleep(300);
+      sock.resume();
+      await Bun.sleep(600);
+      for (let i = 2; i <= 6; i++) expect(counts.get(i) ?? 0).toBeLessThanOrEqual(1);
+      expect(counts.get(6)).toBe(1);
+      expect(bytes).toBeLessThan(5 * 1024 * 1024);
+    } finally {
+      sock.destroy();
+      await hub.stop();
+      server.close();
+    }
   });
 });

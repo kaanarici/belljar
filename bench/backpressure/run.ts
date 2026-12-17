@@ -632,12 +632,13 @@ async function runWatchCursorResetCheck(
       cursor === 6 &&
       resetVal.reset === true &&
       resetVal.resetReason === "stream_evicted" &&
-      resetVal.cursor === 1 &&
+      // Recreated streams continue numbering, so the reset cursor is past every pre-eviction cursor.
+      resetVal.cursor > cursor &&
       resetVal.events.length === 1 &&
       resetVal.events[0]?.kind === "initial" &&
       Boolean(resetVal.events[0]?.tree?.includes("item-marker-7")) &&
       nextVal.reset === undefined &&
-      nextVal.cursor === 2 &&
+      nextVal.cursor === resetVal.cursor + 1 &&
       nextVal.events[0]?.kind === "diff";
 
     return {

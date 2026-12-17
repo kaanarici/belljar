@@ -20,7 +20,10 @@ export function encodeSharedSseFrame<F>(frame: F): SharedSseFrame<F> {
 
 export interface BoundedSseSink {
   write(chunk: string): void;
-  /** Zero-copy binary write using the shared frame buffer. Returns false when backpressured. */
+  /**
+   * Zero-copy binary write using the shared frame buffer. Returns true once the sink owns the bytes
+   * (it flushes any remainder on drain) and false only when it refused them because it is still busy.
+   */
   writeBytes?(bytes: Uint8Array): boolean | undefined;
   /** Current outbound queued bytes on this viewer's socket/stream. */
   bufferedBytes?(): number;
@@ -111,7 +114,8 @@ export function createBoundedHttpSseSink(
       }
       active = bytes;
       offset = 0;
-      return pump();
+      pump();
+      return true;
     },
     bufferedBytes(): number {
       const rem = active ? active.byteLength - offset : 0;
@@ -269,8 +273,8 @@ export function createBoundedWebSseStream(
       if (controller && (controller.desiredSize ?? 0) <= 0) return false;
       active = bytes;
       offset = 0;
-      if (!controller) return false;
-      return pump();
+      pump();
+      return true;
     },
     bufferedBytes(): number {
       const rem = active ? active.byteLength - offset : 0;

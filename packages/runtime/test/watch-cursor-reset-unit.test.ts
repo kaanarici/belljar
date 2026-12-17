@@ -67,7 +67,8 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
     const recovered = await journal.poll({ query: "alpha", after: 6, debounceMs: 0 });
     expect(recovered.reset).toBe(true);
     expect(recovered.resetReason).toBe("stream_evicted");
-    expect(recovered.cursor).toBe(1);
+    // A recreated stream continues numbering past the evicted one, so no old cursor is ever valid again.
+    expect(recovered.cursor).toBe(7);
     expect(recovered.events.length).toBe(1);
     expect(recovered.events[0]?.kind).toBe("initial");
     if (recovered.events[0]?.kind === "initial") {
@@ -79,7 +80,7 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
     fake.setPage(8);
     const next = await journal.poll({ query: "alpha", after: recovered.cursor, debounceMs: 0 });
     expect(next.reset).toBeUndefined();
-    expect(next.cursor).toBe(2);
+    expect(next.cursor).toBe(8);
     expect(next.events[0]?.kind).toBe("diff");
   });
 
@@ -96,14 +97,14 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
     const resetReply = await journal.poll({ query: "target", after: 1, debounceMs: 0 });
     expect(resetReply.reset).toBe(true);
     expect(resetReply.resetReason).toBe("stream_evicted");
-    expect(resetReply.cursor).toBe(1);
+    expect(resetReply.cursor).toBe(2);
     expect(resetReply.events.length).toBe(1);
 
-    // Subsequent poll at cursor 1 with no change does NOT reset again.
-    const quiet = await journal.poll({ query: "target", after: 1, debounceMs: 0 });
+    // Subsequent poll at the reset cursor with no change does NOT reset again.
+    const quiet = await journal.poll({ query: "target", after: resetReply.cursor, debounceMs: 0 });
     expect(quiet.reset).toBeUndefined();
     expect(quiet.events.length).toBe(0);
-    expect(quiet.cursor).toBe(1);
+    expect(quiet.cursor).toBe(2);
   });
 
   test("bounds retained event bytes and signals cursor_out_of_range for fallen-behind readers", async () => {
@@ -193,15 +194,53 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
     await journal.poll({ query: "evict-b", after: 0, debounceMs: 0 });
     fake.setPage(4);
 
-    // Event 4: stream resets back to seq 1 (initial) instead of stalling at cursor 3.
+    // Event 4: the reset delivers a fresh initial (seq 4) instead of stalling at cursor 3.
     const e4 = await iter.next();
     expect(e4.value?.kind).toBe("initial");
-    expect(e4.value?.seq).toBe(1);
+    expect(e4.value?.seq).toBe(4);
 
-    // Event 5: subsequent diff arrives at seq 2.
+    // Event 5: subsequent diff arrives at seq 5.
     fake.setPage(5);
     const e5 = await iter.next();
     expect(e5.value?.kind).toBe("diff");
-    expect(e5.value?.seq).toBe(2);
+    expect(e5.value?.seq).toBe(5);
+  });
+
+  test("a second reader recreating an evicted stream never makes another reader's old cursor look valid", async () => {
+    const fake = makeFakeSource();
+    const journal = new SessionWatchJournal(fake.source, { maxStreams: 8 });
+    let a = 0;
+    for (let v = 1; v <= 6; v++) {
+      fake.setPage(v);
+      a = (await journal.poll({ query: "alpha", after: a, debounceMs: 0 })).cursor;
+    }
+    for (let i = 1; i <= 8; i++) await journal.poll({ query: `evictor-${i}`, after: 0, debounceMs: 0 });
+
+    // Reader B starts fresh and drives the recreated stream well past reader A's cursor.
+    let b = 0;
+    const bKinds: string[] = [];
+    for (let v = 100; v < 108; v++) {
+      fake.setPage(v);
+      const r = await journal.poll({ query: "alpha", after: b, debounceMs: 0 });
+      expect(r.reset).toBeUndefined();
+      bKinds.push(...r.events.map((e) => e.kind));
+      b = r.cursor;
+    }
+    expect(bKinds[0]).toBe("initial");
+    expect(b).toBeGreaterThan(a + 1);
+
+    // Reader A returns with its pre-eviction cursor: it must get a reset with a full snapshot, not diffs.
+    fake.setPage(200);
+    const stale = await journal.poll({ query: "alpha", after: a, debounceMs: 0 });
+    expect(stale.reset).toBe(true);
+    expect(stale.resetReason).toBe("stream_evicted");
+    expect(stale.events.map((e) => e.kind)).toEqual(["initial"]);
+    expect(stale.cursor).toBeGreaterThan(b);
+
+    // Reader B keeps getting plain diffs from its own cursor.
+    fake.setPage(201);
+    const fresh = await journal.poll({ query: "alpha", after: b, debounceMs: 0 });
+    expect(fresh.reset).toBeUndefined();
+    expect(fresh.events.every((e) => e.kind === "diff")).toBe(true);
   });
 });

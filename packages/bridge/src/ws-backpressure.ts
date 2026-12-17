@@ -44,6 +44,7 @@ export interface BoundedWsOptions {
 }
 
 export interface BoundedWsAdapter extends CdpGatewaySocket {
+  getBufferedAmount(): number;
   readonly isShed: () => boolean;
   readonly onDrain: () => void;
   readonly cleanup: () => void;
@@ -60,12 +61,14 @@ function hardCloseSocket(ws: RawBunWsLike, code: number, reason: string): void {
 }
 
 /**
- * Wraps a Bun ServerWebSocket with byte + progress-based stall-age bounds, immediate hard termination
- * on backpressure so C++ send buffers release right away, and P21 Bun/JSC reclaim cadence.
+ * Wraps a Bun ServerWebSocket with progress-based stall-age shedding plus a byte ceiling above one max
+ * frame (so one large reply never sheds a reader that keeps up), hard termination when shedding so C++
+ * send buffers release right away, and P21 Bun/JSC reclaim cadence.
  */
 export function createBoundedWsSocket(ws: RawBunWsLike, options: BoundedWsOptions = {}): BoundedWsAdapter {
+  // Never below one max frame plus a chunk: a legal reply must not shed a reader that keeps up.
   const maxBufferedBytes = Math.max(
-    WIRE_LIMITS.STREAM_CHUNK_BYTES,
+    WIRE_LIMITS.MAX_CDP_FRAME_BYTES + WIRE_LIMITS.STREAM_CHUNK_BYTES,
     options.maxBufferedBytes ?? WIRE_LIMITS.MAX_CDP_BUFFERED_BYTES,
   );
   const maxStallMs = Math.max(50, options.maxStallMs ?? WIRE_LIMITS.MAX_WS_STALL_MS);
@@ -74,6 +77,7 @@ export function createBoundedWsSocket(ws: RawBunWsLike, options: BoundedWsOption
   let stalledSinceMs: number | null = null;
   let lastBufferedBytes = 0;
   let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  let closeDeadline: ReturnType<typeof setTimeout> | undefined;
 
   const clearStall = (): void => {
     stalledSinceMs = null;
@@ -167,16 +171,25 @@ export function createBoundedWsSocket(ws: RawBunWsLike, options: BoundedWsOption
       if (closed) return;
       closed = true;
       clearStall();
-      const shouldTerminate = ws.getBufferedAmount() > 0;
-      if (shouldTerminate) {
+      const closeCode = code ?? 1000;
+      if (closeCode === WS_CLOSE_CODES.BACKPRESSURE && ws.getBufferedAmount() > 0) {
         shed = true;
-        hardClose(code ?? WS_CLOSE_CODES.BACKPRESSURE, reason ?? "backpressure");
+        hardClose(closeCode, reason ?? "backpressure");
         return;
       }
+      // Policy closes (stop, revoke, lease end) queue the close frame behind replies already sent,
+      // so the client sees both; a reader that never takes them is cut off after one stall window.
       try {
-        ws.close(code, reason);
+        ws.close(closeCode, reason);
       } catch (error) {
         debug("ws-backpressure: ws.close failed (%s)", String(error));
+      }
+      if (ws.getBufferedAmount() > 0 && typeof ws.terminate === "function") {
+        closeDeadline = setTimeout(() => {
+          closeDeadline = undefined;
+          hardCloseSocket(ws, closeCode, reason ?? "close_timeout");
+        }, maxStallMs);
+        closeDeadline.unref?.();
       }
     },
     getBufferedAmount(): number {
@@ -192,6 +205,8 @@ export function createBoundedWsSocket(ws: RawBunWsLike, options: BoundedWsOption
     cleanup(): void {
       closed = true;
       clearStall();
+      clearTimeout(closeDeadline);
+      closeDeadline = undefined;
     },
   };
 }

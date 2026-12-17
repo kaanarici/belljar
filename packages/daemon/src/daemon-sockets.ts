@@ -8,12 +8,18 @@ export interface DaemonWsData {
   readonly gateway: CdpGateway;
 }
 
+/** Commands dispatched at once per socket before the rest wait for a reply or for the starve window. */
 const MAX_WS_CONCURRENT_DISPATCH = 8;
+/** With every slot held by commands that have not replied (in-page waits), one more starts per window. */
+const STARVED_DISPATCH_MS = 20;
 
 interface WsSocketEntry {
   readonly adapter: BoundedWsAdapter;
   readonly queue: string[];
   inFlight: number;
+  /** Last time a dispatch slot freed or an extra command was let past a full set of slots. */
+  lastProgressAtMs: number;
+  repump: ReturnType<typeof setTimeout> | undefined;
 }
 
 function formatDaemonPrometheusMetrics(
@@ -79,16 +85,42 @@ export function createDaemonSockets(manager: DaemonLeaseManager, touch: () => vo
   const wsClosesByCode = new Map<string, number>();
   const formatPrometheusMetrics = (): string =>
     formatDaemonPrometheusMetrics(manager, wsActive, wsTotal, wsClosesByCode);
+  // Paces dispatch on the reader, not on Chrome: nothing new starts while this socket holds more than
+  // MAX_CDP_PACE_BUFFERED_BYTES unsent (a stalled reader is then shed on stall age), and slots held by
+  // long in-page waits never block a later command for more than one starve window.
   const pumpQueue = (ws: ServerWebSocket<DaemonWsData>, entry: WsSocketEntry): void => {
-    while (entry.inFlight < MAX_WS_CONCURRENT_DISPATCH && entry.queue.length > 0 && !entry.adapter.isShed()) {
+    if (entry.repump !== undefined) {
+      clearTimeout(entry.repump);
+      entry.repump = undefined;
+    }
+    while (entry.queue.length > 0 && !entry.adapter.isShed()) {
+      let waitMs = 0;
+      const now = Date.now();
+      if (entry.adapter.getBufferedAmount() > WIRE_LIMITS.MAX_CDP_PACE_BUFFERED_BYTES) {
+        waitMs = STARVED_DISPATCH_MS;
+      } else if (entry.inFlight >= MAX_WS_CONCURRENT_DISPATCH) {
+        waitMs = entry.lastProgressAtMs + STARVED_DISPATCH_MS - now;
+        if (waitMs <= 0) entry.lastProgressAtMs = now;
+      }
+      if (waitMs > 0) {
+        entry.repump = setTimeout(() => pumpQueue(ws, entry), waitMs);
+        entry.repump.unref?.();
+        return;
+      }
       const next = entry.queue.shift();
       if (next === undefined) break;
       entry.inFlight += 1;
       void ws.data.gateway.handleMessage(entry.adapter, next).finally(() => {
         entry.inFlight = Math.max(0, entry.inFlight - 1);
+        entry.lastProgressAtMs = Date.now();
         if (!entry.adapter.isShed()) pumpQueue(ws, entry);
       });
     }
+  };
+  const dropEntry = (entry: WsSocketEntry): void => {
+    entry.queue.length = 0;
+    if (entry.repump !== undefined) clearTimeout(entry.repump);
+    entry.repump = undefined;
   };
 
   const websocket: WebSocketHandler<DaemonWsData> = {
@@ -104,12 +136,14 @@ export function createDaemonSockets(manager: DaemonLeaseManager, touch: () => vo
         adapter: createBoundedWsSocket(ws, {
           onShed(code) {
             shedCodes.set(ws, code);
-            entry.queue.length = 0;
+            dropEntry(entry);
             gateway.detachSocket(entry.adapter);
           },
         }),
         queue: [],
         inFlight: 0,
+        lastProgressAtMs: Date.now(),
+        repump: undefined,
       };
       wsEntries.set(ws, entry);
       const attached = gateway.attachSocket(entry.adapter);
@@ -131,11 +165,6 @@ export function createDaemonSockets(manager: DaemonLeaseManager, touch: () => vo
         typeof message === "string"
           ? message
           : Buffer.from(message instanceof Uint8Array ? message : new Uint8Array(message)).toString("utf8");
-      if (entry.inFlight < MAX_WS_CONCURRENT_DISPATCH && entry.queue.length === 0) {
-        entry.queue.push(text);
-        pumpQueue(ws, entry);
-        return;
-      }
       if (entry.queue.length >= WIRE_LIMITS.MAX_CDP_IN_FLIGHT) {
         try {
           const parsed = JSON.parse(text) as { id?: number; sessionId?: string };
@@ -156,7 +185,10 @@ export function createDaemonSockets(manager: DaemonLeaseManager, touch: () => vo
       pumpQueue(ws, entry);
     },
     drain(ws) {
-      wsEntries.get(ws)?.adapter.onDrain();
+      const entry = wsEntries.get(ws);
+      if (!entry) return;
+      entry.adapter.onDrain();
+      if (entry.queue.length > 0) pumpQueue(ws, entry);
     },
     close(ws, code) {
       wsActive = Math.max(0, wsActive - 1);
@@ -166,7 +198,7 @@ export function createDaemonSockets(manager: DaemonLeaseManager, touch: () => vo
       wsClosesByCode.set(codeKey, (wsClosesByCode.get(codeKey) ?? 0) + 1);
       const entry = wsEntries.get(ws);
       if (entry) {
-        entry.queue.length = 0;
+        dropEntry(entry);
         entry.adapter.cleanup();
         ws.data.gateway.detachSocket(entry.adapter);
         wsEntries.delete(ws);
