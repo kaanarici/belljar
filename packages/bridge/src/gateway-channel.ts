@@ -1,7 +1,7 @@
 import { debuglog } from "node:util";
 // SPDX-License-Identifier: Apache-2.0
 import { WIRE_LIMITS, WS_CLOSE_CODES } from "@belljar/contracts";
-import { getGuardedControlBridge } from "@belljar/engine/internal";
+import { getGuardedControlBridge, type Writer } from "@belljar/engine/internal";
 import type * as GatewayProtocol from "./gateway-protocol.ts";
 import { isObserverAllowedEvent } from "./policy.ts";
 
@@ -31,21 +31,26 @@ export function createChannel<S extends GatewayProtocol.CdpGatewaySocket>(
   const maxBufferedBytes = options.maxBufferedBytes ?? WIRE_LIMITS.MAX_CDP_BUFFERED_BYTES;
   const endedCloseCode = options.endedCloseCode ?? WS_CLOSE_CODES.LEASE_ENDED;
 
-  const primarySessionId = handle.sessionId;
-  const ownedSessionIds = new Set<string>([primarySessionId]);
+  // The page a driver sees by default is the lease's active tab, followed across tab changes.
+  const primary = { sessionId: handle.sessionId, targetId: "" };
+  const ownedSessionIds = new Set<string>([primary.sessionId]);
   const ownedTargetToSession = new Map<string, string>();
-  let primaryTargetId = "";
+  const unfollowActiveTab = handle.onActiveTabChange(() => {
+    primary.sessionId = handle.sessionId;
+    primary.targetId = "";
+    ownedSessionIds.add(primary.sessionId);
+  });
 
   const refreshPrimaryTargetInfo = async (): Promise<Record<string, unknown>> => {
     try {
       const info = await handle.dispatchGuardedCdp<{ targetInfo?: Record<string, unknown> }>(
         "Target.getTargetInfo",
         undefined,
-        { scope: "session", sessionId: primarySessionId },
+        { scope: "session", sessionId: primary.sessionId },
       );
       if (info.targetInfo && typeof info.targetInfo.targetId === "string") {
-        primaryTargetId = info.targetInfo.targetId;
-        ownedTargetToSession.set(primaryTargetId, primarySessionId);
+        primary.targetId = info.targetInfo.targetId;
+        ownedTargetToSession.set(primary.targetId, primary.sessionId);
         return info.targetInfo;
       }
     } catch {
@@ -58,7 +63,7 @@ export function createChannel<S extends GatewayProtocol.CdpGatewaySocket>(
       const tree = await handle.dispatchGuardedCdp<{ frameTree?: { frame?: { url?: string } } }>(
         "Page.getFrameTree",
         undefined,
-        { scope: "session", sessionId: primarySessionId },
+        { scope: "session", sessionId: primary.sessionId },
       );
       if (tree.frameTree?.frame?.url) url = tree.frameTree.frame.url;
     } catch {
@@ -66,9 +71,9 @@ export function createChannel<S extends GatewayProtocol.CdpGatewaySocket>(
 
       debuglog("belljar")("gateway-channel: Target URL unavailable");
     }
-    const fallbackTargetId = primaryTargetId || `target-${options.leaseId}`;
-    primaryTargetId = fallbackTargetId;
-    ownedTargetToSession.set(fallbackTargetId, primarySessionId);
+    const fallbackTargetId = primary.targetId || `target-${options.leaseId}`;
+    primary.targetId = fallbackTargetId;
+    ownedTargetToSession.set(fallbackTargetId, primary.sessionId);
     return {
       targetId: fallbackTargetId,
       type: "page",
@@ -79,14 +84,14 @@ export function createChannel<S extends GatewayProtocol.CdpGatewaySocket>(
     };
   };
 
-  const state: { closed: boolean; activeOwner: GatewayProtocol.ConnectionState<S> | null } = {
-    closed: false,
-    activeOwner: null,
-  };
+  const state = { closed: false };
+  const writer: Writer = { kind: "driver", id: options.writerId ?? `driver:${options.leaseId}` };
   const connections = new Map<S, GatewayProtocol.ConnectionState<S>>();
   return {
     state,
-    primaryTargetId: () => primaryTargetId,
+    writer,
+    primary,
+    unfollowActiveTab,
     options,
     handle,
     allowRawRuntimeEnable,
@@ -94,7 +99,6 @@ export function createChannel<S extends GatewayProtocol.CdpGatewaySocket>(
     maxInFlight,
     maxBufferedBytes,
     endedCloseCode,
-    primarySessionId,
     ownedSessionIds,
     ownedTargetToSession,
     refreshPrimaryTargetInfo,
@@ -123,7 +127,7 @@ export function socketChannel<S extends GatewayProtocol.CdpGatewaySocket>(
     if (conn.closed) return;
     conn.closed = true;
     channel.connections.delete(conn.socket);
-    if (channel.state.activeOwner === conn) channel.state.activeOwner = null;
+    releaseWriter(conn);
     try {
       conn.socket.close(code, reason);
     } catch {
@@ -131,6 +135,14 @@ export function socketChannel<S extends GatewayProtocol.CdpGatewaySocket>(
 
       debuglog("belljar")("gateway-channel: Socket close failed");
     }
+  };
+
+  /** A closed socket is no longer a channel of its driver; the last one leaves the interval closed or held. */
+  const releaseWriter = (conn: GatewayProtocol.ConnectionState<S>): void => {
+    if (!conn.dropChannel) return;
+    conn.dropChannel();
+    conn.dropChannel = undefined;
+    channel.handle.writers.release(channel.writer.id);
   };
 
   const closeAllSockets = (code: number, reason: string): void => {
@@ -198,6 +210,7 @@ export function socketChannel<S extends GatewayProtocol.CdpGatewaySocket>(
     ...channel,
 
     emitAudit,
+    releaseWriter,
     closeConnection,
     closeAllSockets,
     sendSafe,
@@ -224,7 +237,7 @@ export function subscribe<S extends GatewayProtocol.CdpGatewaySocket>(channel: G
           continue;
         }
         const eventPayload: Record<string, unknown> = { method, params };
-        if (conn.flattenedAutoAttach || sid !== channel.primarySessionId) {
+        if (conn.flattenedAutoAttach || sid !== channel.primary.sessionId) {
           eventPayload.sessionId = sid;
         }
         channel.sendSafe(conn, JSON.stringify(eventPayload));
@@ -246,6 +259,7 @@ export function subscribe<S extends GatewayProtocol.CdpGatewaySocket>(channel: G
     channel.state.closed = true;
     unsubscribeEvents();
     unsubscribeControlClose();
+    channel.unfollowActiveTab();
     channel.closeAllSockets(code, reason);
   };
   return closeGateway;

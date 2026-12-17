@@ -11,6 +11,7 @@ import {
   WIRE_LIMITS,
   WS_CLOSE_CODES,
 } from "@belljar/contracts";
+import { WriterGate } from "@belljar/engine/internal";
 import { RuntimeSession } from "@belljar/runtime";
 import { DaemonAuthStore } from "../src/auth.ts";
 import { DaemonJournal } from "../src/journal.ts";
@@ -388,6 +389,7 @@ function createLargeEvidenceRuntime() {
       flightTrace: () => trace,
     },
     apiExchanges: () => exchanges,
+    writers: new WriterGate(),
     handoff: () => ({
       state: "active" as const,
       events: () => [],

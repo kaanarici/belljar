@@ -10,6 +10,7 @@ import type {
   OpRequest,
 } from "@belljar/contracts";
 import { createEmptyResourceByteMap, decodeOpRequest } from "@belljar/contracts";
+import { WriterGate } from "@belljar/engine/internal";
 import type { RuntimeSession } from "@belljar/runtime";
 import { LeaseOpLane } from "../src/ops.ts";
 
@@ -88,6 +89,7 @@ function makeRuntime() {
     async goto() {
       return { receipt: actions.at(-1) ?? null, url: "u", finalUrl: "u", status: 200, navMs: 1 };
     },
+    writers: new WriterGate(),
     handoff: () => ({ state: "active" as const, events: () => [] }),
     latestSnapshotId: 0,
     humanInteractionSeq: 0,

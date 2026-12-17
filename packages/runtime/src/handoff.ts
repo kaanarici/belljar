@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
 import { ControlAuthError } from "@belljar/contracts";
-import { READ_PORTABLE_INDEXEDDB_EXPR, READ_PORTABLE_STORAGE_EXPR } from "@belljar/engine/internal";
+import {
+  AUTOMATION,
+  READ_PORTABLE_INDEXEDDB_EXPR,
+  READ_PORTABLE_STORAGE_EXPR,
+  type WriterGate,
+} from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "./cdp-bridge.ts";
 import { ActionRefusalError } from "./executor/target.ts";
 import { detectHandoff, type PortableStorageProbe } from "./handoff-detection.ts";
@@ -176,16 +181,18 @@ export function buildRestoreWebStorageScript(
 export class HandoffController {
   private readonly control: Contracts.BrowserControl;
   private readonly bridge: CdpSessionBridge | null;
-  private _state: Contracts.HandoffState = "active";
+  readonly writers: WriterGate;
   private readonly _events: Contracts.HandoffEvent[] = [];
 
-  constructor(control: Contracts.BrowserControl, bridge: CdpSessionBridge | null) {
+  constructor(control: Contracts.BrowserControl, bridge: CdpSessionBridge | null, writers: WriterGate) {
     this.control = control;
     this.bridge = bridge;
+    this.writers = writers;
   }
 
+  /** Metadata only: `paused_for_human` while a pause, an interval or a stop keeps automation from writing. */
   get state(): Contracts.HandoffState {
-    return this._state;
+    return this.writers.paused ? "paused_for_human" : "active";
   }
 
   events(): Contracts.HandoffEvent[] {
@@ -255,7 +262,7 @@ export class HandoffController {
   }
 
   async importState(state: Contracts.PortableSessionState): Promise<void> {
-    using _in = this.beginInput();
+    using _w = this.writers.enter(AUTOMATION);
     await this.applyState(state);
   }
 
@@ -294,54 +301,49 @@ export class HandoffController {
     }
   }
 
-  private inputs = 0;
-  private resuming = false;
-
-  beginInput() {
-    if (this._state !== "active")
-      throw new ActionRefusalError("controller_busy", "Session is paused for handoff");
-    this.inputs++;
-    return {
-      [Symbol.dispose]: () => {
-        this.inputs--;
-      },
-    };
-  }
-
   async pause(reason: Contracts.HandoffReason = "manual"): Promise<{ state: Contracts.HandoffState }> {
-    if (this.inputs || this.resuming)
-      throw new ActionRefusalError("controller_busy", "Session input in progress");
-    if (this._state !== "paused_for_human") {
-      this._state = "paused_for_human";
-      this._events.push({ state: this._state, reason, atMs: Date.now() });
-    }
-    return { state: this._state };
-  }
-
-  async resume(updatedState?: Contracts.PortableSessionState): Promise<{ state: Contracts.HandoffState }> {
-    if (this._state !== "paused_for_human" || this.resuming) {
-      throw new ActionRefusalError("controller_busy", "No paused session available to resume");
-    }
-    this.resuming = true;
-    try {
-      if (updatedState) await this.applyState(updatedState);
-      this._events.push({ state: "resumed", atMs: Date.now() });
-      this._state = "active";
-      return { state: "resumed" };
-    } finally {
-      this.resuming = false;
-    }
+    const before = this.state;
+    this.writers.pause();
+    if (before !== "paused_for_human")
+      this._events.push({ state: "paused_for_human", reason, atMs: Date.now() });
+    return { state: this.state };
   }
 
   /**
-   * Ends a pause no human resumed (cancelled or expired) without applying state, so later input and pauses
-   * are not refused with `controller_busy`. Idempotent; a resume already in flight wins.
+   * Takes control back for automation. An interval with writes its owner did not close needs `reviewed`;
+   * `updatedState` is applied as the first automation write of the new turn.
    */
-  async cancel(): Promise<{ state: Contracts.HandoffState }> {
-    if (this._state === "paused_for_human" && !this.resuming) {
-      this._state = "active";
-      this._events.push({ state: "active", atMs: Date.now() });
+  async resume(
+    updatedState?: Contracts.PortableSessionState,
+    options: { reviewed?: boolean } = {},
+  ): Promise<Omit<Contracts.HandoffResumeResult, "snapshot">> {
+    if (!this.writers.paused) {
+      throw new ActionRefusalError("controller_busy", "No paused session available to resume");
     }
-    return { state: this._state };
+    const taken = this.writers.takeBack(options);
+    if (updatedState) {
+      try {
+        await this.importState(updatedState);
+      } catch (error) {
+        // A restore that did not apply leaves the session paused, as it was before the call.
+        this.writers.pause();
+        throw error;
+      }
+    }
+    this._events.push({ state: "resumed", atMs: Date.now() });
+    return {
+      state: "resumed",
+      turn: this.writers.turn,
+      ...(taken.interval ? { interval: taken.interval } : {}),
+    };
+  }
+
+  /** Ends a pause nobody used. After a person wrote, the session stays paused until `resume`. */
+  async cancel(): Promise<{ state: Contracts.HandoffState }> {
+    if (this.writers.paused) {
+      this.writers.cancelPause();
+      if (!this.writers.paused) this._events.push({ state: "active", atMs: Date.now() });
+    }
+    return { state: this.state };
   }
 }

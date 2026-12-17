@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
 import { attachSnapshotHelpers, streamWatchCatalog, toDialogPolicy } from "@belljar/contracts";
-import { buildSnapshotExpression } from "@belljar/engine/internal";
+import { AUTOMATION, buildSnapshotExpression, type WriterTicket } from "@belljar/engine/internal";
 import { exportApiSpec } from "./api-exporter.ts";
 import { redactSecrets } from "./executor/batch.ts";
 import type { FusedSnapshotSlot } from "./executor/target.ts";
 import * as Executor from "./executor.ts";
+import { claimAutomation, trackOpenedTabs } from "./handback.ts";
 import { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 import { executeSandboxedScript } from "./script.ts";
 import { SessionResources } from "./session-resources.ts";
 import { returnSnapshotOptions, throwIfAborted, withOptionsExpect } from "./session-steps.ts";
-import { captureSnapshot, SnapshotTracker } from "./snapshot.ts";
+import { type SessionTraceHandle, type SessionTraceOptions, SessionTracer } from "./session-tracing.ts";
+import { captureSnapshot, SnapshotTracker, toSnapshotWire } from "./snapshot.ts";
 import { assertSnapshotBudget } from "./snapshot-budget.ts";
-import { TraceRecorder } from "./trace.ts";
-import type { SignedTrace } from "./trace-format.ts";
 import type { WatchEvent, WatchOptions } from "./watch.ts";
 import { SessionWatchJournal } from "./watch-journal.ts";
 
@@ -24,30 +24,6 @@ export interface RuntimeSessionOptions {
   principalId?: string;
   uploadRoots?: readonly string[];
   humanize?: boolean | Contracts.HumanizeOptions;
-}
-
-export interface SessionTraceOptions {
-  traceId?: string;
-  redact?: (text: string) => string;
-  recordCredentialedGets?: boolean;
-}
-
-export interface SessionTraceHandle {
-  readonly recorder: TraceRecorder;
-  /** Ends recording, captures settled read-only JSON GETs, and signs (ephemeral key when none is given). */
-  stop(privateKeyPem?: string): Promise<SignedTrace>;
-}
-
-/**
- * JSON GETs are the only exchanges `compileTrace` can graduate to direct HTTP replay; credentialed ones only
- * when the recording opted in (they replay only with the live session's cookies).
- */
-function isReplayableExchange(exchange: Contracts.CapturedApiExchange, credentialed: boolean): boolean {
-  return (
-    exchange.method.toUpperCase() === "GET" &&
-    (credentialed || !exchange.authRequired) &&
-    /json/i.test(exchange.contentType)
-  );
 }
 
 export class RuntimeSession extends SessionResources {
@@ -63,7 +39,7 @@ export class RuntimeSession extends SessionResources {
   private readonly humanize?: boolean | Contracts.HumanizeOptions;
   private readonly pointerState = Executor.createPointerState();
   private latestSnapshot?: Contracts.PageSnapshot;
-  private tracing?: { recorder: TraceRecorder; exchangeCursor: number; credentialed: boolean };
+  private readonly tracer = new SessionTracer(this.capture);
   private turnTail: Promise<void> = Promise.resolve();
   private turnActive = false;
   #dialogPolicyGen = 0;
@@ -81,9 +57,10 @@ export class RuntimeSession extends SessionResources {
     return this.snapshotTracker.latestSnapshotId;
   }
 
-  private createExecutorContext(fusedSnapshot?: FusedSnapshotSlot, durable?: Durable) {
+  private createExecutorContext(fusedSnapshot?: FusedSnapshotSlot, durable?: Durable, ticket?: WriterTicket) {
     return {
       ...durable,
+      ...(ticket ? { writerLive: () => ticket.live() } : {}),
       ...(fusedSnapshot ? { fusedSnapshot } : {}),
       getLatestSnapshotId: () => this.snapshotTracker.latestSnapshotId,
       getHumanInteractionSeq: () => this._humanInteractionSeq,
@@ -109,54 +86,15 @@ export class RuntimeSession extends SessionResources {
   /** Records goto, snapshot, act, and anonymous JSON GETs into a signed `.belljartrace`. */
   startTraceRecording(options: SessionTraceOptions = {}): SessionTraceHandle {
     if (this.closed) throw new Error("Runtime session is closed");
-    if (this.tracing) throw new Error("A trace recording is already active on this session");
-    const vault = this.secretVault;
-    const extra = options.redact;
-    const recorder = new TraceRecorder({
+    return this.tracer.start(options, {
       principalId: this.principalId ?? this.control.flightTrace().principalId,
       startUrl: this.lastUrl || "about:blank",
-      ...(options.traceId !== undefined ? { traceId: options.traceId } : {}),
-      redact: (text) => {
-        const vaulted = vault ? vault.redact(text) : text;
-        return extra ? extra(vaulted) : vaulted;
-      },
+      ...(this.secretVault ? { vault: this.secretVault } : {}),
+      withTurn: (fn) => this.withTurn(fn),
     });
-    const tracing = {
-      recorder,
-      exchangeCursor: this.capture.getExchangeCount(),
-      credentialed: options.recordCredentialedGets === true,
-    };
-    this.tracing = tracing;
-    return {
-      recorder,
-      stop: (privateKeyPem) =>
-        this.withTurn(async () => {
-          if (this.tracing !== tracing) throw new Error("Trace recording already stopped");
-          await this.capture.waitForInFlightApiRequests(2_000);
-          this.traceExchanges();
-          this.tracing = undefined;
-          return recorder.finalize(privateKeyPem);
-        }),
-    };
   }
 
-  /** Records exchanges captured since the last call, after the step that caused them. */
-  private traceExchanges(): void {
-    const tracing = this.tracing;
-    if (!tracing) return;
-    const fresh = this.capture.getApiExchanges(tracing.exchangeCursor);
-    tracing.exchangeCursor += fresh.length;
-    for (const exchange of fresh) {
-      if (!isReplayableExchange(exchange, tracing.credentialed)) continue;
-      tracing.recorder.recordHttp({ ...exchange, ...(exchange.authRequired ? { credentialed: true } : {}) });
-    }
-  }
-
-  private assertNotTracing(op: string): void {
-    if (this.tracing) throw new Error(`${op}() is not recorded into traces; stop the trace recording first`);
-  }
-
-  /** FIFO turn: starts synchronously when idle so `beginInput()` runs before any microtask yields. */
+  /** FIFO turn: starts synchronously when idle so the writer claim runs before any microtask yields. */
   private withTurn<T>(fn: () => Promise<T>): Promise<T> {
     if (this.closed) return Promise.reject(new Error("Runtime session is closed"));
     const done = Promise.withResolvers<void>();
@@ -196,10 +134,48 @@ export class RuntimeSession extends SessionResources {
     });
   }
 
+  /**
+   * Takes control back from a pause, a driver or a person and returns a fresh owner snapshot of the page they
+   * left, so refs and turns from before the handoff can never act on it.
+   */
+  takeBack(
+    options: {
+      updatedState?: Contracts.PortableSessionState;
+      reviewed?: boolean;
+      snapshot?: Contracts.SnapshotOptions;
+    } = {},
+  ): Promise<Contracts.HandoffResumeResult> {
+    return this.withTurn(async () => {
+      const resumed = await this.handoffCtrl.resume(options.updatedState, {
+        ...(options.reviewed ? { reviewed: true } : {}),
+      });
+      try {
+        await this.followActiveTab();
+        const snapshot = await this.takeSnapshot(options.snapshot);
+        return { ...resumed, snapshot: toSnapshotWire(snapshot, this.watchCursor()) };
+      } catch {
+        // Control is back either way; burning an id still makes every pre-handoff ref stale.
+        this.snapshotTracker.nextSnapshotId();
+        this.snapshotTracker.resetBaselines();
+        return resumed;
+      }
+    });
+  }
+
+  /** After someone else drove the browser, automation continues on the newest tab they opened, else the active one. */
+  private readonly openedSinceHandoff = trackOpenedTabs(this.writers, () => this.tabBridge().listTabs());
+  private async followActiveTab(): Promise<void> {
+    if (!this.bridge) return;
+    const tabs = await this.tabBridge().listTabs();
+    const opened = await this.openedSinceHandoff(tabs);
+    const next = opened ? await this.tabBridge().switchTab(opened.targetId) : tabs.find((t) => t.active);
+    if (next) this.onActiveTab(next);
+  }
+
   goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {
     return this.withTurn(async () => {
-      using _input = this.handoffCtrl.beginInput();
-      this.traceExchanges();
+      using _w = this.writers.enter(AUTOMATION);
+      this.tracer.flush();
       throwIfAborted(options?.signal, "navigation_aborted");
       await this.capture.ensureNetworkEnabled();
       throwIfAborted(options?.signal, "navigation_aborted");
@@ -208,7 +184,7 @@ export class RuntimeSession extends SessionResources {
       this.lastStatus = res.status;
       this.snapshotTracker.resetBaselines();
       if (!options?.signal?.aborted) await this.capture.flushPendingBodies(200);
-      this.tracing?.recorder.recordNavigate({ url, finalUrl: res.finalUrl, status: res.status });
+      this.tracer.recorder?.recordNavigate({ url, finalUrl: res.finalUrl, status: res.status });
       return res;
     });
   }
@@ -219,24 +195,24 @@ export class RuntimeSession extends SessionResources {
 
   openTab(url?: string): Promise<Contracts.TabInfo> {
     return this.withTurn(async () => {
-      using _input = this.handoffCtrl.beginInput();
-      this.assertNotTracing("openTab");
+      using _w = this.writers.enter(AUTOMATION);
+      this.tracer.assertOff("openTab");
       return this.onActiveTab(await this.tabBridge().openTab(url));
     });
   }
 
   switchTab(targetId: string): Promise<Contracts.TabInfo> {
     return this.withTurn(async () => {
-      using _input = this.handoffCtrl.beginInput();
-      this.assertNotTracing("switchTab");
+      using _w = this.writers.enter(AUTOMATION);
+      this.tracer.assertOff("switchTab");
       return this.onActiveTab(await this.tabBridge().switchTab(targetId));
     });
   }
 
   closeTab(targetId: string): Promise<void> {
     return this.withTurn(async () => {
-      using _input = this.handoffCtrl.beginInput();
-      this.assertNotTracing("closeTab");
+      using _w = this.writers.enter(AUTOMATION);
+      this.tracer.assertOff("closeTab");
       await this.tabBridge().closeTab(targetId);
       this.snapshotTracker.resetBaselines();
       this.lastUrl = "";
@@ -263,7 +239,7 @@ export class RuntimeSession extends SessionResources {
         }),
       );
     }
-    this.traceExchanges();
+    this.tracer.flush();
     const snap = await captureSnapshot(this.control, options, this.bridge, this.snapshotTracker);
     this.lastUrl = snap.url;
     return this.recordedSnapshot(snap);
@@ -328,7 +304,7 @@ export class RuntimeSession extends SessionResources {
   private recordedSnapshot(snap: Contracts.PageSnapshot): Contracts.PageSnapshot {
     const redacted = this.redactSnapshot(snap);
     this.latestSnapshot = redacted;
-    this.tracing?.recorder.recordSnapshot(redacted);
+    this.tracer.recorder?.recordSnapshot(redacted);
     return redacted;
   }
 
@@ -366,12 +342,14 @@ export class RuntimeSession extends SessionResources {
   /** `durable.beforeEffect` runs right before the step's first mutating input (see `ExecutorContext`). */
   act(step: Contracts.ActionStep, options?: Contracts.ActOptions, durable?: Durable) {
     return this.withActionTurn(async () => {
-      if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
-        return refusedActReceipt(this.control, step, "controller_busy", "Session is paused for handoff");
+      const claim = claimAutomation(this.writers, options?.expectedTurn);
+      if ("refusal" in claim) {
+        if (options?.throwOnRefusal) throw claim.refusal;
+        return refusedActReceipt(this.control, step, claim.refusal.reason, claim.refusal.message);
       }
-      using _input = this.handoffCtrl.beginInput();
+      using ticket = claim.ticket;
       throwIfAborted(options?.signal, "action_aborted");
-      this.traceExchanges();
+      this.tracer.flush();
       const fused = this.fusedSnapshotSlot(options);
       const dialogsBefore = this.dialogs();
       const receipt = await Executor.executeAction(
@@ -380,12 +358,12 @@ export class RuntimeSession extends SessionResources {
         this.capture,
         step,
         options,
-        this.createExecutorContext(fused, durable),
+        this.createExecutorContext(fused, durable, ticket),
       );
       if (receipt.url) this.lastUrl = receipt.url;
       const liveStatus = this.control.getLastMainDocumentStatus?.();
       if (liveStatus !== undefined) this.lastStatus = liveStatus;
-      this.tracing?.recorder.recordAction(withOptionsExpect(step, options?.expect), receipt);
+      this.tracer.recorder?.recordAction(withOptionsExpect(step, options?.expect), receipt);
       const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
       if (snap) receipt.snapshot = snap;
       return this.withDialogs(receipt, dialogsBefore);
@@ -397,11 +375,13 @@ export class RuntimeSession extends SessionResources {
     options?: Contracts.BatchRunOptions,
   ): Promise<Contracts.BatchActionReceipt> {
     return this.withActionTurn(async () => {
-      if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
-        return refusedBatchReceipt(this.control, "controller_busy", "Session is paused for handoff");
+      const claim = claimAutomation(this.writers, options?.expectedTurn);
+      if ("refusal" in claim) {
+        if (options?.throwOnRefusal) throw claim.refusal;
+        return refusedBatchReceipt(this.control, claim.refusal.reason, claim.refusal.message);
       }
-      using _input = this.handoffCtrl.beginInput();
-      this.assertNotTracing("run");
+      using ticket = claim.ticket;
+      this.tracer.assertOff("run");
       throwIfAborted(options?.signal, "batch_aborted");
       const fused = this.fusedSnapshotSlot(options);
       const dialogsBefore = this.dialogs();
@@ -411,7 +391,7 @@ export class RuntimeSession extends SessionResources {
         this.capture,
         steps,
         options,
-        this.createExecutorContext(fused),
+        this.createExecutorContext(fused, undefined, ticket),
       );
       if (receipt.url) this.lastUrl = receipt.url;
       const liveStatus = this.control.getLastMainDocumentStatus?.();

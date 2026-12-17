@@ -18,6 +18,7 @@ mock.module("@belljar/engine/internal", () => ({
 
 const { extractCdpBridge } = await import("../src/cdp-bridge.ts");
 const { HandoffController } = await import("../src/handoff.ts");
+const { WriterGate } = engineInternal;
 const { RuntimeSession } = await import("../src/session.ts");
 
 function fakeControl(navigate: (url: string) => Promise<void> = async () => {}): BrowserControl {
@@ -189,7 +190,7 @@ describe("HandoffController cancel / expiry", () => {
       const handoff = session.handoff();
       await handoff.pause("manual");
       expect(handoff.state).toBe("paused_for_human");
-      expect(() => handoff.beginInput()).toThrow("Session is paused for handoff");
+      await expect(session.goto("https://during.test/")).rejects.toThrow("Session is paused for handoff");
 
       expect(await handoff.cancel()).toEqual({ state: "active" });
       expect(handoff.state).toBe("active");
@@ -198,12 +199,12 @@ describe("HandoffController cancel / expiry", () => {
         finalUrl: "https://after.test/",
       });
       expect(await handoff.pause("manual")).toEqual({ state: "paused_for_human" });
-      await expect(handoff.resume()).resolves.toEqual({ state: "resumed" });
+      await expect(handoff.resume()).resolves.toMatchObject({ state: "resumed" });
     });
   }
 
   test("cancel is a no-op when not paused", async () => {
-    const handoff = new HandoffController(fakeControl(), null);
+    const handoff = new HandoffController(fakeControl(), null, new WriterGate());
     expect(await handoff.cancel()).toEqual({ state: "active" });
     expect(handoff.events()).toEqual([]);
   });

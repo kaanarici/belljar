@@ -78,6 +78,7 @@ function createRunner(
 
     cursor.latestSnapshotId = res.data.meta.latestSnapshotId;
     cursor.humanInteractionSeq = res.data.meta.humanInteractionSeq;
+    if (res.data.meta.turn !== undefined) cursor.turn = res.data.meta.turn;
     cursor.pendingOp = undefined;
     cursor.updatedAtMs = Date.now();
     Browse.writeSessionCursor(runtimeDir, sessionName, cursor);
@@ -143,11 +144,13 @@ async function useSession(command: BrowseRequest) {
         endpoint: effectiveEndpoint,
         expiresInMs,
         handoffState: meta.handoffState,
+        ...(meta.turn !== undefined ? { turn: meta.turn } : {}),
+        ...(meta.writer ? { writer: meta.writer } : {}),
         tabs: tabs.length,
         readOnly: capabilities.readOnly,
         capabilities: summarizeSessionCapabilities(capabilities),
       },
-      `Session "${sessionName}" lease=${cursor.leaseId} gen=${cursor.generation} expiresIn=${Math.round(expiresInMs / 1000)}s handoff=${meta.handoffState} tabs=${tabs.length} readOnly=${capabilities.readOnly}`,
+      `Session "${sessionName}" lease=${cursor.leaseId} gen=${cursor.generation} expiresIn=${Math.round(expiresInMs / 1000)}s handoff=${meta.handoffState} turn=${meta.turn ?? "?"}${meta.writer ? ` writer=${meta.writer}` : ""} tabs=${tabs.length} readOnly=${capabilities.readOnly}`,
     );
   }
   if (sub === "snapshot") {
@@ -186,6 +189,7 @@ async function useSession(command: BrowseRequest) {
     ...(durable ? { expect: durable.expect } : {}),
     ...(cursor.latestSnapshotId > 0 ? { snapshotId: cursor.latestSnapshotId } : {}),
     expectedHumanInteractionSeq: cursor.humanInteractionSeq,
+    ...(cursor.turn !== undefined ? { expectedTurn: cursor.turn } : {}),
     throwOnRefusal: false,
     ...(humanizeOverride !== undefined ? { humanize: humanizeOverride } : {}),
   };
@@ -287,10 +291,11 @@ async function runAction(
   return runSessionCommand(command, runOp, usage);
 }
 async function runSessionCommand(
-  { sub, pos, values, badRequest, success, fail, sessionName }: BrowseRequest,
+  command: BrowseRequest,
   runOp: SessionRunner,
   usage: (line: string) => number,
 ) {
+  const { sub, pos, values, badRequest, success, fail, sessionName } = command;
   if (sub === "goto") {
     const [url] = pos;
     if (!url || pos.length > 1) return usage("goto <url>");
@@ -383,10 +388,54 @@ async function runSessionCommand(
     return success({ dialogs }, dialogs.length > 0 ? describeDialogs(dialogs).slice(1) : "No dialogs");
   }
 
-  if (sub === "resume") {
-    const res = await runOp("handoffResume", {}, true);
+  if (sub === "resume" || sub === "stop" || sub === "handoff") return runHandoffCommand(command, runOp);
+
+  if (sub === "export-api") {
+    const outPath = getTrimmedString(values.out);
+    if (!outPath) return badRequest("Usage: belljar browse export-api --out <path>");
+    const res = await runOp("exportApiSpec", {}, false);
     if (!res.ok) return res.exitCode;
-    return success({ state: res.reply.meta.handoffState }, "Automation resumed");
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, `${JSON.stringify(res.reply.value, null, 2)}\n`, "utf8");
+    return success(
+      { outPath, endpointCount: res.reply.value.endpoints.length },
+      `Exported ${res.reply.value.endpoints.length} API endpoint(s) to ${outPath}`,
+    );
+  }
+
+  return badRequest(`Unknown browse subcommand: ${sub}\n\n${browseUsage()}`);
+}
+
+/** `handoff`, `resume` (control back with a fresh snapshot) and `stop` (every writer, at once). */
+async function runHandoffCommand(
+  { sub, values, badRequest, success, sessionName }: BrowseRequest,
+  runOp: SessionRunner,
+): Promise<number> {
+  if (sub === "resume") {
+    const res = await runOp("handoffResume", values.reviewed === true ? { reviewed: true } : {}, true);
+    if (!res.ok) return res.exitCode;
+    const { turn, interval, snapshot } = res.reply.value;
+    const held = interval
+      ? ` (${interval.writer} made ${interval.writes} write(s): ${interval.outcome})`
+      : "";
+    return success(
+      {
+        state: res.reply.meta.handoffState,
+        turn,
+        ...(interval ? { interval } : {}),
+        ...(snapshot ? { snapshot } : {}),
+      },
+      `Automation resumed at turn ${turn}${held}. Fresh snapshot ${snapshot?.snapshotId ?? "?"}:\n${snapshot?.tree ?? ""}`,
+    );
+  }
+
+  if (sub === "stop") {
+    const res = await runOp("handoffStop", {}, true);
+    if (!res.ok) return res.exitCode;
+    return success(
+      { state: res.reply.value.state, turn: res.reply.value.turn },
+      `Every writer stopped. Run belljar browse resume --session ${sessionName} to continue.`,
+    );
   }
 
   if (sub === "handoff") {
@@ -407,18 +456,5 @@ async function runSessionCommand(
     );
   }
 
-  if (sub === "export-api") {
-    const outPath = getTrimmedString(values.out);
-    if (!outPath) return badRequest("Usage: belljar browse export-api --out <path>");
-    const res = await runOp("exportApiSpec", {}, false);
-    if (!res.ok) return res.exitCode;
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, `${JSON.stringify(res.reply.value, null, 2)}\n`, "utf8");
-    return success(
-      { outPath, endpointCount: res.reply.value.endpoints.length },
-      `Exported ${res.reply.value.endpoints.length} API endpoint(s) to ${outPath}`,
-    );
-  }
-
-  return badRequest(`Unknown browse subcommand: ${sub}\n\n${browseUsage()}`);
+  return badRequest(`Unknown handoff subcommand: ${sub}`);
 }

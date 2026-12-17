@@ -3,6 +3,7 @@ import {
   attachSnapshotHelpers,
   type BrowserControl,
   type PageSnapshot,
+  type SnapshotCatalogResult,
   type SnapshotNode,
   type SnapshotOptions,
 } from "@belljar/contracts";
@@ -354,4 +355,24 @@ export function searchSnapshot(
   options?: SnapshotSearchOptions,
 ): string {
   return scanSnapshot(snapshotText, pattern, options).matchText;
+}
+
+/** The catalog wire form of a snapshot (also returned when control comes back from a handoff). */
+export function toSnapshotWire(snap: PageSnapshot, cursor: number): SnapshotCatalogResult {
+  return {
+    snapshotId: snap.snapshotId,
+    url: snap.url,
+    title: snap.title,
+    tree: snap.tree,
+    nodes: snap.nodes,
+    nodeCount: snap.nodeCount,
+    interactiveCount: snap.interactiveCount,
+    diffMode: snap.diffMode,
+    estimatedTokens: snap.estimatedTokens,
+    savedTokens: snap.savedTokens,
+    webMcpTools: snap.webMcpTools,
+    snapshotMs: snap.snapshotMs,
+    capturedAtMs: snap.capturedAtMs,
+    cursor,
+  };
 }

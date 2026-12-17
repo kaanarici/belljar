@@ -108,7 +108,12 @@ function remoteHandoff(control: RemoteBrowserControl): SessionHandoff {
       await value("handoffImport", { state }, randomUUID());
     },
     pause: (reason = "manual") => value("handoffPause", { reason }, randomUUID()),
-    resume: (updatedState) => value("handoffResume", updatedState ? { updatedState } : {}, randomUUID()),
+    resume: (updatedState, options) =>
+      value(
+        "handoffResume",
+        { ...(updatedState ? { updatedState } : {}), ...(options?.reviewed ? { reviewed: true } : {}) },
+        randomUUID(),
+      ),
     cancel: () => value("handoffCancel", {}, randomUUID()),
   };
 }

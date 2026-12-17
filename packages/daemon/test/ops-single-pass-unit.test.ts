@@ -8,6 +8,7 @@ import type {
   OpRequest,
 } from "@belljar/contracts";
 import { createEmptyResourceByteMap } from "@belljar/contracts";
+import { WriterGate } from "@belljar/engine/internal";
 import type { RuntimeSession } from "@belljar/runtime";
 import { getPreencodedJson, makeJsonResponse } from "../src/http-request.ts";
 import { DaemonHttpError, LeaseOpLane } from "../src/ops.ts";
@@ -66,6 +67,7 @@ function makeRuntime(gotoValue: () => unknown = () => ({ url: "https://a.test/ü
     },
     goto: async () => gotoValue(),
     tabs: async () => [{ targetId: "t1", url: "https://a.test/日本", title: "☃", active: true }],
+    writers: new WriterGate(),
     handoff: () => ({ state: "active" as const, events: () => [] }),
     latestSnapshotId: 0,
     humanInteractionSeq: 0,

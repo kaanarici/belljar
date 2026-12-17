@@ -73,9 +73,9 @@ describe("live view controls, clipboard paste, and crisp settle", () => {
     });
     calls.length = 0;
 
-    await dispatchHumanInput(control, { type: "navigate", action: "reload" });
-    await dispatchHumanInput(control, { type: "navigate", action: "back" });
-    await dispatchHumanInput(control, { type: "navigate", action: "forward" });
+    await dispatchHumanInput(control, { type: "navigate", action: "reload" }, { id: "person" });
+    await dispatchHumanInput(control, { type: "navigate", action: "back" }, { id: "person" });
+    await dispatchHumanInput(control, { type: "navigate", action: "forward" }, { id: "person" });
 
     expect(calls).toEqual([
       { method: "Page.reload", params: {} },

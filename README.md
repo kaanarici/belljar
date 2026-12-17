@@ -93,9 +93,9 @@ const decision = await session.withHumanControl(async ({ url, expiresAtMs }) =>
 if (decision === "resume") await session.snapshot();
 ```
 
-Belljar pauses agent input before sharing the view and revokes it before resuming. Only continue on an explicit `"resume"`. On cancellation, expiry or a review error, stop the loop and close the session. Successful cleanup can return the session to active even without approval. Failed viewer revocation keeps it paused. A raw `openLiveView()` does not pause the agent.
+Belljar pauses agent input before sharing the view and revokes it before resuming. Only continue on an explicit `"resume"`. On cancellation, expiry or a review error, stop the loop and close the session. Cleanup returns the session to active only if the person sent no input; after any input it stays paused until a reviewed resume. Failed viewer revocation keeps it paused. A raw `openLiveView()` does not pause the agent.
 
-For a manual pause only, use `bun run belljar browse handoff`, then `bun run belljar browse resume`. Neither command creates a viewer.
+For a manual pause only, use `bun run belljar browse handoff`, then `bun run belljar browse resume`. Neither command creates a viewer. `resume` prints a fresh snapshot, needs `--reviewed` when a driver or person wrote without returning control, and `browse stop` halts every writer at once. SDK actions, raw CDP owners and interactive live input share one writer turn, so only one of them can act at a time.
 
 **Pre-release API change:** upgrade SDK, CLI and daemon together. `handoff().pause()` returns only the state, not cookies or storage. Call `handoff().exportState()` separately if needed. Handoff events no longer carry page URLs or storage counts.
 

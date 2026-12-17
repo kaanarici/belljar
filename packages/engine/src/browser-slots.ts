@@ -9,6 +9,7 @@ import { buildPersonaUserAgent, type ChromeBinaryInfo, inspectChromeBinary } fro
 import { HostEgressBroker, type SecretVault } from "./egress.ts";
 import { extractFullBrowserVersion } from "./identity.ts";
 import { singleFlightTeardown } from "./lease-capacity.ts";
+import { tracePipe } from "./pipe-trace.ts";
 import { initializePage, makeRenderKey } from "./slot-setup.ts";
 
 export interface BrowserSlot {
@@ -372,7 +373,7 @@ export class BrowserSlots {
       this.trackedPids.delete(chrome.pid);
     });
 
-    const transport = createPipeTransport(chrome.writePipe, chrome.readPipe);
+    const transport = tracePipe(createPipeTransport(chrome.writePipe, chrome.readPipe));
     const cdp = new QuietCdpClient(transport);
 
     try {

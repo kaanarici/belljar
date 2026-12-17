@@ -381,7 +381,7 @@ export class BrowserSession {
       exportState: () => control.exportState(),
       importState: (state) => control.importState(state),
       pause: (reason) => manual(() => control.pause(reason)),
-      resume: (state) => manual(() => control.resume(state)),
+      resume: (state, options) => manual(() => control.resume(state, options)),
       cancel: () => manual(() => control.cancel()),
     };
   }

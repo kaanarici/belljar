@@ -66,13 +66,9 @@ export {
 } from "./receipts.ts";
 export { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 export { executeSandboxedScript } from "./script.ts";
-export {
-  RuntimeSession,
-  type RuntimeSessionOptions,
-  type SessionTraceHandle,
-  type SessionTraceOptions,
-} from "./session.ts";
+export { RuntimeSession, type RuntimeSessionOptions } from "./session.ts";
 export type { IssueReceiptOptions } from "./session-resources.ts";
+export type { SessionTraceHandle, SessionTraceOptions } from "./session-tracing.ts";
 export {
   formatSnapshotTree,
   type SnapshotSearchOptions,

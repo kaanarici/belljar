@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-import { type ControlRole, WS_CLOSE_CODES } from "@belljar/contracts";
+import { ActionRefusalError, type ControlRole, WS_CLOSE_CODES } from "@belljar/contracts";
 import { CdpProtocolError } from "@belljar/engine";
+import type { WriterTicket } from "@belljar/engine/internal";
 import { createChannel, type GatewayChannel, socketChannel, subscribe } from "./gateway-channel.ts";
 import type { CdpGateway, CdpGatewayOptions, CdpGatewaySocket, ConnectionState } from "./gateway-protocol.ts";
 import { commandParams, parseCommand } from "./gateway-protocol.ts";
-import { CDP_FORBIDDEN_ERROR_CODE, evaluateCdpPolicy } from "./policy.ts";
+import { CDP_FORBIDDEN_ERROR_CODE, DRIVER_READS, evaluateCdpPolicy } from "./policy.ts";
 
 export type {
   CdpGateway,
@@ -55,6 +56,25 @@ async function handleMessage<S extends CdpGatewaySocket>(
     return;
   }
 
+  // Raw owner commands other than reads are writes: one writer gate decides, before the pipe sees them.
+  let ticket: WriterTicket | undefined;
+  if (conn.role === "owner" && !DRIVER_READS.has(method)) {
+    try {
+      ticket = channel.handle.writers.enter(channel.writer, conn.turn);
+    } catch (error) {
+      if (!(error instanceof ActionRefusalError)) throw error;
+      channel.emitAudit({ type: "cdp_denied", method, reason: error.reason });
+      channel.sendJsonRpcError(
+        conn,
+        id,
+        CDP_FORBIDDEN_ERROR_CODE,
+        `${error.reason}: ${error.message}`,
+        requestedSessionId,
+      );
+      return;
+    }
+    ticket.wrote();
+  }
   conn.inFlight += 1;
   try {
     return await dispatchCommand(
@@ -71,6 +91,7 @@ async function handleMessage<S extends CdpGatewaySocket>(
     channel.sendJsonRpcError(conn, id, -32000, "cdp_dispatch_failed", requestedSessionId);
   } finally {
     conn.inFlight = Math.max(0, conn.inFlight - 1);
+    ticket?.[Symbol.dispose]();
   }
 }
 interface TargetCommand<S extends CdpGatewaySocket> {
@@ -119,7 +140,7 @@ async function dispatchCommand<S extends CdpGatewaySocket>(
       const requestedTargetId = typeof params?.targetId === "string" ? params.targetId : undefined;
       const targetSessionId = requestedTargetId
         ? channel.ownedTargetToSession.get(requestedTargetId)
-        : (requestedSessionId ?? channel.primarySessionId);
+        : (requestedSessionId ?? channel.primary.sessionId);
       if (!targetSessionId || !channel.ownedSessionIds.has(targetSessionId)) {
         channel.sendJsonRpcError(
           conn,
@@ -157,7 +178,7 @@ async function dispatchCommand<S extends CdpGatewaySocket>(
           return;
         }
         // Session-scoped Target.setAutoAttach (e.g. Playwright page attach): acknowledge
-        // without re-emitting Target.attachedToTarget for primarySessionId.
+        // without re-emitting Target.attachedToTarget for the primary session.
         channel.sendJsonRpcResult(conn, id, {}, requestedSessionId);
         return;
       }
@@ -171,7 +192,7 @@ async function dispatchCommand<S extends CdpGatewaySocket>(
           JSON.stringify({
             method: "Target.attachedToTarget",
             params: {
-              sessionId: channel.primarySessionId,
+              sessionId: channel.primary.sessionId,
               targetInfo,
               waitingForDebugger: false,
             },
@@ -235,7 +256,7 @@ async function dispatchToBrowser<S extends CdpGatewaySocket>(
     case "Target.closeTarget": {
       const targetId = typeof params?.targetId === "string" ? params.targetId : "";
       const mappedSessionId = channel.ownedTargetToSession.get(targetId);
-      if (!mappedSessionId || mappedSessionId === channel.primarySessionId) {
+      if (!mappedSessionId || mappedSessionId === channel.primary.sessionId) {
         channel.sendJsonRpcError(
           conn,
           id,
@@ -290,7 +311,7 @@ async function dispatchToBrowser<S extends CdpGatewaySocket>(
     return;
   }
 
-  const resolvedSessionId = requestedSessionId ?? channel.primarySessionId;
+  const resolvedSessionId = requestedSessionId ?? channel.primary.sessionId;
   if (!channel.ownedSessionIds.has(resolvedSessionId)) {
     channel.sendJsonRpcError(
       conn,
@@ -357,7 +378,7 @@ export async function createCdpGateway<S extends CdpGatewaySocket = CdpGatewaySo
       const targetInfo = await channel.refreshPrimaryTargetInfo();
       return [
         {
-          id: String(targetInfo.targetId ?? channel.primaryTargetId()),
+          id: String(targetInfo.targetId ?? channel.primary.targetId),
           type: String(targetInfo.type ?? "page"),
           title: String(targetInfo.title ?? ""),
           url: String(targetInfo.url ?? "about:blank"),
@@ -371,22 +392,18 @@ export async function createCdpGateway<S extends CdpGatewaySocket = CdpGatewaySo
         return { ok: false as const, code: active.closeCode, reason: active.reason };
       }
       const role = roleOverride ?? channel.options.role;
-      if (role === "owner" && channel.state.activeOwner !== null) {
-        return {
-          ok: false as const,
-          code: WS_CLOSE_CODES.SCOPE_OR_REVOKED,
-          reason: "owner_already_connected",
-        };
-      }
       const state: ConnectionState<S> = {
         socket,
         role,
         flattenedAutoAttach: false,
         inFlight: 0,
         closed: false,
+        turn: channel.handle.writers.turn,
       };
       if (role === "owner") {
-        channel.state.activeOwner = state;
+        state.dropChannel = channel.handle.writers.addChannel(channel.writer.id, () =>
+          channel.closeConnection(state, WS_CLOSE_CODES.SCOPE_OR_REVOKED, "control_revoked"),
+        );
       }
       channel.connections.set(socket, state);
       channel.emitAudit({ type: "ws_connected" });
@@ -398,7 +415,7 @@ export async function createCdpGateway<S extends CdpGatewaySocket = CdpGatewaySo
       if (!conn) return;
       conn.closed = true;
       channel.connections.delete(socket);
-      if (channel.state.activeOwner === conn) channel.state.activeOwner = null;
+      channel.releaseWriter(conn);
       channel.emitAudit({ type: "ws_closed" });
     },
     revokeAll(code: number = WS_CLOSE_CODES.SCOPE_OR_REVOKED, reason = "grant_revoked"): void {

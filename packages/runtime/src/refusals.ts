@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ActionRefusalReason, ActionStep, ActReceipt, BatchActionReceipt } from "@belljar/contracts";
 
-type SessionRefusal = Extract<ActionRefusalReason, "hook_denied" | "controller_busy">;
+type SessionRefusal = Extract<ActionRefusalReason, "hook_denied" | "controller_busy" | "stale_turn">;
 type LeaseRef = { leaseId: string; generation: number };
 
 export function refusedActReceipt(

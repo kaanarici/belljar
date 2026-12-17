@@ -45,6 +45,7 @@ const VALID_OP_NAMES = new Set<string>([
   "handoffPause",
   "handoffResume",
   "handoffCancel",
+  "handoffStop",
   "handoffExport",
   "handoffImport",
   "controlEvaluateIsolated",
@@ -201,7 +202,7 @@ function isStateCursor(value: unknown): boolean {
 const OP_ALLOWED_ARGS: Partial<Record<OpName, ReadonlySet<string>>> = {
   prepareReceipt: new Set(["includeRecording", "settleTimeoutMs"]),
   handoffPause: new Set(["reason"]),
-  handoffResume: new Set(["updatedState"]),
+  handoffResume: new Set(["updatedState", "reviewed"]),
   handoffImport: new Set(["state"]),
   controlEvaluateIsolated: new Set(["expression"]),
   controlWaitForSelector: new Set(["selector", "timeoutMs"]),
@@ -263,7 +264,9 @@ export function decodeOpRequest(
       if (!isNonEmptyStr(args.url, 8192)) return fail("invalid_goto_url");
       break;
     case "prepareReceipt":
+      break;
     case "handoffResume":
+      if (args.reviewed !== undefined && typeof args.reviewed !== "boolean") return fail("invalid_reviewed");
       break;
     case "act": {
       if (!isPlainObject(args.step) || typeof args.step.op !== "string") return fail("invalid_act_step");
@@ -281,6 +284,7 @@ export function decodeOpRequest(
     case "exportApiSpec":
     case "handoffDetect":
     case "handoffCancel":
+    case "handoffStop":
     case "handoffExport":
     case "controlScreenshot":
     case "controlTrace":
@@ -343,6 +347,12 @@ const isLiveScroll = (v: unknown): v is number =>
   typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= MAX_LIVE_SCROLL;
 
 /** Validates one live-view input event (the `HandoffInputEvent` wire shape). */
+/** The writer turn a live-view client says it saw, sent as an optional `turn` beside the input event. */
+export function liveInputTurn(raw: unknown): number | undefined {
+  const turn = isPlainObject(raw) ? raw.turn : undefined;
+  return typeof turn === "number" && Number.isSafeInteger(turn) && turn >= 0 ? turn : undefined;
+}
+
 export function decodeLiveViewInput(raw: unknown): DecodeResult<HandoffInputEvent> {
   if (!isPlainObject(raw)) return { ok: false, reason: "body_must_be_object" };
   switch (raw.type) {

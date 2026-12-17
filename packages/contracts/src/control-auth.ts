@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { BelljarError } from "./errors.ts";
+import type { ActionRefusalReason } from "./runtime.ts";
 import { generateScopedTokenSecret, hashScopedToken, safeTokenHashEqual } from "./scoped-token.ts";
 import { StaleGenerationError } from "./state-machine.ts";
 import type { ControlCapability, ControlRole, ReadyLease, ScopedControlToken } from "./types.ts";
@@ -29,6 +30,17 @@ export class ControlAuthError extends BelljarError {
     this.name = "ControlAuthError";
     this.reason = reason;
     this.leaseId = leaseId;
+  }
+}
+
+export class ActionRefusalError extends BelljarError {
+  readonly code = "ACTION_REFUSED";
+  readonly reason: ActionRefusalReason;
+
+  constructor(reason: ActionRefusalReason, detail: string) {
+    super(detail);
+    this.name = "ActionRefusalError";
+    this.reason = reason;
   }
 }
 

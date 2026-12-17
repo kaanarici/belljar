@@ -44,6 +44,8 @@ export interface CdpBridgeServerOptions {
   verifyToken?: VerifyBridgeTokenFn;
   allowRawRuntimeEnable?: boolean;
   allowedDownloadDir?: string;
+  /** Owner sockets write as this driver on the lease's writer gate (default: one driver per lease). */
+  writerId?: string;
   deadlineMs?: number;
   onAudit?: (event: CdpBridgeAuditEvent) => void;
 }
@@ -196,6 +198,7 @@ export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Pr
     },
     ...(options.allowRawRuntimeEnable ? { allowRawRuntimeEnable: true } : {}),
     ...(options.allowedDownloadDir ? { allowedDownloadDir: options.allowedDownloadDir } : {}),
+    ...(options.writerId ? { writerId: options.writerId } : {}),
     onAudit: ({ type, method, reason }) =>
       emitAudit({ type, ...(method ? { method } : {}), ...(reason ? { reason } : {}) }),
   });

@@ -10,6 +10,7 @@ import {
   isCatalogOpName,
   WIRE_LIMITS,
 } from "@belljar/contracts";
+import { AUTOMATION } from "@belljar/engine/internal";
 import { type RuntimeSession, runtimeCatalogHandlers } from "@belljar/runtime";
 import { type DurableActParams, runDurableAct } from "./effect-gate.ts";
 import {
@@ -103,6 +104,8 @@ export class LeaseOpLane {
       latestSnapshotId: runtime.latestSnapshotId,
       humanInteractionSeq: runtime.humanInteractionSeq,
       handoffState: handoff.state,
+      turn: runtime.writers.turn,
+      ...(runtime.writers.interval ? { writer: runtime.writers.interval.writer.kind } : {}),
       networkEnabled: runtime.isNetworkDomainEnabled,
       ...(events.length > 0 ? { recentHandoffEvents: events.slice(-16) } : {}),
     };
@@ -248,9 +251,10 @@ export class LeaseOpLane {
       case "handoffPause": {
         return await runtime.handoff().pause(request.args.reason);
       }
-      case "handoffResume": {
-        return await runtime.handoff().resume(request.args.updatedState);
-      }
+      case "handoffResume":
+        return await runtime.takeBack(request.args);
+      case "handoffStop":
+        return { turn: runtime.writers.stop().turn, state: runtime.handoff().state };
       case "handoffCancel": {
         return await runtime.handoff().cancel();
       }
@@ -262,7 +266,7 @@ export class LeaseOpLane {
         return null;
       }
       case "controlEvaluateIsolated": {
-        using _input = runtime.handoff().beginInput();
+        using _w = runtime.writers.enter(AUTOMATION);
         return await runtime.control.evaluateIsolated(request.args.expression);
       }
       case "controlWaitForSelector": {

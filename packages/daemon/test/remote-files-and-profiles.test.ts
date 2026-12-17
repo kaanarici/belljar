@@ -165,6 +165,8 @@ async function triggerDownload(lease: Lease, session: string, pageUrl: string): 
   } finally {
     ws.close();
   }
+  // The driver wrote and left without returning control: the session reviews and takes it back.
+  await op(lease, session, { op: "handoffResume", args: { reviewed: true } });
   await op(lease, session, { op: "goto", args: { url: pageUrl, options: { waitUntil: "load" } } });
   await op(lease, session, { op: "act", args: { step: { op: "click", target: "#dl" } } });
 }

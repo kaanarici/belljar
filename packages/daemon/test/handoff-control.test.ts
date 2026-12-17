@@ -1,10 +1,8 @@
 import { expect, test } from "bun:test";
-import type { CdpGateway } from "@belljar/bridge";
 import type { BrowserControl, OpRequest } from "@belljar/contracts";
 import { RuntimeSession } from "@belljar/runtime";
-import { DaemonAuthStore, type StoredGrantRecord } from "../src/auth.ts";
+import { DaemonAuthStore } from "../src/auth.ts";
 import { DaemonJournal } from "../src/journal.ts";
-import { guardOwnerGateway, LeaseAccess } from "../src/lease-access.ts";
 import { LeaseCreator } from "../src/lease-create.ts";
 import { type DaemonHostBackend, LeaseContext } from "../src/lease-model.ts";
 import { LeaseOpLane } from "../src/ops.ts";
@@ -35,76 +33,23 @@ function fixture() {
   return { runtime, dispatch, navigations: () => navigations };
 }
 
-test("owner frames hold the input gate and paused sockets cannot send or attach", async () => {
-  const { runtime } = fixture();
-  const calls: string[] = [];
-  const socket = { send() {}, close: () => calls.push("close") };
-  const gateway = {
-    attachSocket: () => ({ ok: true }),
-    detachSocket: () => calls.push("detach"),
-    async handleMessage() {
-      calls.push("send");
-    },
-  } as unknown as CdpGateway;
-  guardOwnerGateway(gateway, runtime);
-  expect(gateway.attachSocket(socket).ok).toBe(true);
-  const pending = gateway.handleMessage(socket, "first");
-  await expect(runtime.handoff().pause()).rejects.toMatchObject({ reason: "controller_busy" });
-  await pending;
-  await runtime.handoff().pause();
-  expect(gateway.attachSocket(socket).ok).toBe(false);
-  await gateway.handleMessage(socket, "second");
-  expect(calls).toEqual(["send", "detach", "close"]);
-});
-
-test("pause blocks owner grant issuance and cached owner endpoints, not observers", async () => {
-  const { runtime } = fixture();
-  const managed = {
-    principalId: "principal",
-    state: { kind: "active" },
-    acquired: { deadlineMs: Infinity },
-    readySettled: true,
-    readyLease: {},
-    control: {},
-    runtime,
-    capabilityCeiling: "full",
-    attachedSessionGrantId: "session",
-    cdpGateways: new Map([
-      ["cdp_owner", { role: "owner" }],
-      ["cdp_observer", { role: "observer" }],
-    ]),
-  };
-  const grant = (scope: string) =>
-    ({
-      scope,
-      grantId: scope,
-      principalId: "principal",
-      generation: 1,
-      capability: "full",
-    }) as StoredGrantRecord;
-  const access = new LeaseAccess(
-    {
-      leases: new Map([["test", managed]]),
-      generationOf: () => 1,
-      auth: { verifyGrant: (scope: string) => ({ ok: true, grant: grant(scope) }) },
-    } as unknown as LeaseContext,
-    undefined,
-  );
-  await runtime.handoff().pause();
-  const busy = { status: 409, reason: "action_refused:controller_busy" };
-  await expect(access.getOrCreateCdpGateway("test", "cdp_owner")).rejects.toMatchObject(busy);
-  await expect(
-    access.handleControl({
-      leaseId: "test",
-      generation: 1,
-      grant: grant("session"),
-      publicOrigin: "http://localhost",
-      request: { op: "issue", scope: "cdp_owner" },
-    }),
-  ).rejects.toMatchObject(busy);
-  expect((await access.getOrCreateCdpGateway("test", "cdp_observer")).gateway.role).toBe("observer");
-  await runtime.handoff().resume();
-  expect((await access.getOrCreateCdpGateway("test", "cdp_owner")).gateway.role).toBe("owner");
+test("a paused lease still issues cdp_owner and live grants: writes, not attachment, are gated", async () => {
+  const { runtime, dispatch } = fixture();
+  await dispatch({ op: "handoffPause", args: { reason: "manual" } });
+  const gate = runtime.writers;
+  expect(() => gate.enter({ kind: "driver", id: "g1" })).toThrow(/paused for a person/);
+  const person = gate.enter({ kind: "human", id: "g2" }, gate.turn);
+  person.wrote();
+  person[Symbol.dispose]();
+  const stop = await dispatch({ op: "handoffStop", args: {} });
+  expect(stop.value).toMatchObject({ state: "paused_for_human" });
+  await expect(dispatch({ op: "handoffResume", args: {} })).rejects.toMatchObject({ status: 409 });
+  const back = await dispatch({ op: "handoffResume", args: { reviewed: true } });
+  expect(back.value).toMatchObject({
+    state: "resumed",
+    interval: { writer: "human", writes: 1, outcome: "held" },
+  });
+  expect(back.meta.turn).toBe(gate.turn);
 });
 
 test("pause requires no document, blocks input before the first human event, and resumes once", async () => {

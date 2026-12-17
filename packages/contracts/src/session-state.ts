@@ -90,6 +90,17 @@ export type HandoffKind =
 
 export type HandoffState = "active" | "paused_for_human" | "resumed";
 
+/** Who may write to a lease: SDK automation, a raw CDP driver, or a person in an interactive live view. */
+export type WriterKind = "automation" | "driver" | "human";
+
+/** How a driver's or person's control interval ended when the session took control back. */
+export interface IntervalSummary {
+  writer: WriterKind;
+  writes: number;
+  /** `none`: nothing sent. `returned`: its owner closed it. `held`: writes with no explanation, reviewed on return. */
+  outcome: "none" | "returned" | "held";
+}
+
 export interface HandoffDetection {
   needed: boolean;
   kind?: HandoffKind;

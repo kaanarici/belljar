@@ -180,7 +180,8 @@ export class SessionAccess {
         safeToCancel = true;
       }
       if (this.closedReason || Date.now() >= view.expiresAtMs) return "cancel";
-      await handoff.resume();
+      // The reviewer's "resume" is the explicit outcome of the person's interval.
+      await handoff.resume(undefined, { reviewed: true });
       resumed = true;
       return "resume";
     } finally {

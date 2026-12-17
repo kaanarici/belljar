@@ -1,5 +1,5 @@
 import { debuglog } from "node:util";
-import { decodeLiveViewInput } from "@belljar/contracts";
+import { ActionRefusalError, decodeLiveViewInput, liveInputTurn } from "@belljar/contracts";
 import {
   createLiveViewNonce,
   LiveViewerLimitError,
@@ -33,6 +33,7 @@ async function openLiveStream(
     open = false;
     clearInterval(heartbeat);
     viewer?.remove();
+    releaseHuman();
     if (streamController) {
       try {
         streamController.close();
@@ -52,6 +53,14 @@ async function openLiveStream(
     // Slow consumer: drop rather than buffer unbounded frames.
     if ((streamController.desiredSize ?? 0) < -LIVE_MAX_QUEUED_CHUNKS) return;
     streamController.enqueue(encoder.encode(chunk));
+  };
+  // An interactive viewer's stream is a channel of that person: losing the last one leaves their interval held.
+  const dropChannel =
+    auth.mode === "interactive" ? auth.runtime.writers.addChannel(auth.grantId, () => stop()) : undefined;
+  const releaseHuman = (): void => {
+    if (!dropChannel) return;
+    dropChannel();
+    auth.runtime.writers.release(auth.grantId);
   };
   try {
     viewer = await auth.runtime.addLiveViewer(
@@ -133,18 +142,34 @@ export async function handleLiveRoute(
       headers: { "content-type": "image/jpeg", "cache-control": "no-store", "x-request-id": requestId },
     });
   }
-  if (req.method === "POST" && subPath === "/live/input") {
+  if (req.method === "POST" && (subPath === "/live/input" || subPath === "/live/return")) {
     const auth = manager.access.authorizeLiveView(leaseId, token);
     if (auth.mode !== "interactive") {
       throw new DaemonHttpError(403, "forbidden", "live_view_watch_only");
     }
-    const decoded = decodeLiveViewInput(await readBoundedJson(req, LIVE_INPUT_MAX_BYTES));
-    if (!decoded.ok) {
-      throw new DaemonHttpError(400, "bad_request", decoded.reason);
+    const body = await readBoundedJson(req, LIVE_INPUT_MAX_BYTES);
+    const { runtime, grantId } = manager.access.authorizeLiveView(leaseId, token);
+    try {
+      if (subPath === "/live/return") {
+        // The person closes their own interval: an explicit outcome, so automation continues without review.
+        const interval = runtime.writers.finish(grantId);
+        return makeJsonResponse(200, { ok: true, turn: runtime.writers.turn, interval }, requestId);
+      }
+      const decoded = decodeLiveViewInput(body);
+      if (!decoded.ok) {
+        throw new DaemonHttpError(400, "bad_request", decoded.reason);
+      }
+      const result = await runtime.dispatchHumanInput(decoded.value, {
+        id: grantId,
+        turn: liveInputTurn(body),
+      });
+      return makeJsonResponse(200, { ok: true, ...result }, requestId);
+    } catch (error) {
+      if (error instanceof ActionRefusalError) {
+        throw new DaemonHttpError(409, "bad_request", `action_refused:${error.reason}`);
+      }
+      throw error;
     }
-    const { runtime } = manager.access.authorizeLiveView(leaseId, token);
-    const humanInteractionSeq = await runtime.dispatchHumanInput(decoded.value);
-    return makeJsonResponse(200, { ok: true, humanInteractionSeq }, requestId);
   }
   throw new DaemonHttpError(405, "bad_request", "method_not_allowed");
 }

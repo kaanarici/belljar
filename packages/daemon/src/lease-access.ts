@@ -6,12 +6,9 @@ import type { AuthenticatedApiKey, StoredGrantRecord } from "./actor-policy.ts";
 import { openEffectStore } from "./effect-gate.ts";
 import { type EffectStore, resolveEffectsDir } from "./effect-store.ts";
 import * as LeaseFiles from "./lease-files.ts";
-import { assertCdpAvailable, guardOwnerGateway } from "./lease-gateway.ts";
 import { type ControlParams, handleControl, ownedLease } from "./lease-grants.ts";
 import * as Lease from "./lease-model.ts";
 import { DaemonHttpError } from "./ops.ts";
-
-export { guardOwnerGateway };
 
 /**
  * Grant- and key-scoped surfaces on a live lease: status, control grants, ops, live view, CDP, and files.
@@ -253,7 +250,6 @@ export class LeaseAccess {
       throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
     }
 
-    assertCdpAvailable(grant.scope, runtime);
     const existing = managed.cdpGateways.get(grant.grantId);
     if (existing) {
       if (!existing.isClosed) {
@@ -281,6 +277,7 @@ export class LeaseAccess {
         generation: currentGen,
         role,
         allowRawRuntimeEnable: grant.scope === "cdp_owner" && grant.compatibility === "playwright",
+        writerId: grant.grantId,
         ...(allowedDownloadDir ? { allowedDownloadDir } : {}),
         verifyActive: () => {
           if (Lease.isLeaseEndedOrEnding(managed)) {
@@ -302,7 +299,6 @@ export class LeaseAccess {
             created.close(closeCodeFor(postCheck.status), postCheck.reason);
             throw Lease.grantHttpError(postCheck.status, postCheck.reason);
           }
-          if (role === "owner") guardOwnerGateway(created, runtime);
           managed.cdpGateways.set(grant.grantId, created);
           return created;
         })
@@ -323,7 +319,6 @@ export class LeaseAccess {
     if (!postAwaitCheck.ok) {
       throw Lease.grantHttpError(postAwaitCheck.status, postAwaitCheck.reason);
     }
-    assertCdpAvailable(grant.scope, runtime);
     return { gateway: gw, grant };
   }
 

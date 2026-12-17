@@ -2,9 +2,7 @@
 import { createHash } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
 import { canonicalWireJson, HTTP_V1_ROUTES } from "@belljar/contracts";
-import type { RuntimeSession } from "@belljar/runtime";
 import { capabilityExceeds, minCapability, type StoredGrantRecord } from "./actor-policy.ts";
-import { assertCdpAvailable } from "./lease-gateway.ts";
 import * as Lease from "./lease-model.ts";
 import { DaemonHttpError } from "./ops.ts";
 
@@ -12,7 +10,6 @@ function checkIssueScope(
   request: Extract<Contracts.ControlRequest, { op: "issue" }>,
   grant: StoredGrantRecord,
   managed: Lease.ManagedLease,
-  runtime: RuntimeSession,
 ) {
   if (
     request.scope === "cdp_owner" &&
@@ -20,13 +17,21 @@ function checkIssueScope(
   ) {
     throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
   }
-  assertCdpAvailable(request.scope, runtime);
   const liveMode: Contracts.LiveViewMode | undefined =
     request.scope === "live_view" ? (request.mode ?? "watch") : undefined;
   if (liveMode === "interactive" && (grant.capability === "read" || managed.capabilityCeiling === "read")) {
     throw new DaemonHttpError(403, "forbidden", "interactive_requires_interact");
   }
   return liveMode;
+}
+
+const failedOnce = new Set<string>();
+/** Test-only fault injection named in `BELLJAR_TEST_FAILPOINTS`; each fires once per daemon process. */
+function failOnce(name: string): boolean {
+  if (!(process.env.BELLJAR_TEST_FAILPOINTS ?? "").split(",").includes(name) || failedOnce.has(name))
+    return false;
+  failedOnce.add(name);
+  return true;
 }
 
 export type ControlReply =
@@ -122,7 +127,7 @@ export async function handleControl(ctx: Lease.LeaseContext, params: ControlPara
   }
 
   if (request.op === "issue") {
-    const liveMode = checkIssueScope(request, grant, managed, managed.runtime);
+    const liveMode = checkIssueScope(request, grant, managed);
     const argsHash = createHash("sha256").update(canonicalWireJson(request)).digest("hex");
     if (idempotencyKey) {
       const cached = managed.issuedByIdempotency.get(idempotencyKey);
@@ -189,7 +194,16 @@ export async function handleControl(ctx: Lease.LeaseContext, params: ControlPara
     return { status: 201, reply };
   }
 
-  // revoke
+  // revoke: fence the grant's writes first, then close its channels. If closing fails the fence holds, the
+  // session stays paused and the same call can be repeated.
+  const { writers } = managed.runtime;
+  writers.fence(request.grantId);
+  try {
+    if (failOnce("revoke_error")) throw new Error("injected revoke failure");
+    writers.revoke(request.grantId);
+  } catch {
+    throw new DaemonHttpError(503, "service_unavailable", "revoke_incomplete", 250, { retryable: true });
+  }
   const revoked = auth.revokeGrant(leaseId, request.grantId);
   Lease.evictLeaseGrant(managed, request.grantId, "revoked");
   if (!revoked) {

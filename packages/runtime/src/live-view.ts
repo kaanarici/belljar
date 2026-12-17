@@ -2,11 +2,13 @@ import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
 import {
+  ActionRefusalError,
   BelljarError,
   type BrowserControl,
   decodeLiveViewInput,
   type HandoffInputEvent,
   type LiveViewMode,
+  liveInputTurn,
   safeTokenHashEqual,
 } from "@belljar/contracts";
 import {
@@ -67,15 +69,30 @@ export function removeLiveViewers(viewers: Set<LiveViewerHandle>): void {
 }
 
 export { createLiveViewNonce, liveViewPageHeaders, renderLiveViewPage } from "./live-view-page.ts";
-/** Forwards one human input event to the control's active tab (mutation-gated by the control). */
-export async function dispatchHumanInput(control: BrowserControl, event: HandoffInputEvent): Promise<void> {
+/**
+ * Forwards one input as the person `writer.id`: it claims or continues that person's interval through the
+ * lease's writer gate, and every CDP command needs the ticket to still be live (stop, revoke, take-back).
+ */
+export async function dispatchHumanInput(
+  control: BrowserControl,
+  event: HandoffInputEvent,
+  writer: { id: string; turn?: number },
+): Promise<{ turn: number }> {
   const handle = getGuardedControlBridge(control);
   if (!handle) throw new Error("Live input requires an active CDP session bridge");
   handle.assertControlMutation("liveInput");
+  using ticket = handle.writers.enter({ kind: "human", id: writer.id }, writer.turn);
   const { screencast } = handle;
-  await dispatchEngineHumanInput(handle, event, {
+  const { dispatched } = await dispatchEngineHumanInput(handle, event, {
+    beforeEachStep: () => {
+      if (!ticket.live()) return false;
+      ticket.wrote();
+      return true;
+    },
     viewportSize: () => ({ width: screencast.width, height: screencast.height }),
   });
+  if (!dispatched) throw new ActionRefusalError("controller_busy", "Control was taken back mid-gesture");
+  return { turn: ticket.turn };
 }
 
 export interface LiveViewServerOptions {
@@ -211,13 +228,12 @@ function createViewerServer(
         deny(res, recheck.reason);
         return;
       }
-      try {
-        await dispatchHumanInput(options.control, decoded.value);
-      } catch {
-        json(res, 409, { error: "input_failed" });
-        return;
-      }
-      json(res, 200, { ok: true, humanInteractionSeq: options.onHumanInput?.() ?? 0 });
+      const sent = await dispatchHumanInput(options.control, decoded.value, {
+        id: recheck.record.tokenId,
+        turn: liveInputTurn(raw),
+      }).catch((error: unknown) => (error instanceof ActionRefusalError ? error.reason : "input_failed"));
+      if (typeof sent === "string") return json(res, 409, { error: "input_failed", reason: sent });
+      json(res, 200, { ok: true, turn: sent.turn, humanInteractionSeq: options.onHumanInput?.() ?? 0 });
       return;
     }
 

@@ -56,6 +56,8 @@ export interface BrowseSessionCursor {
   deadlineMs: number;
   latestSnapshotId: number;
   humanInteractionSeq: number;
+  /** Writer turn last observed; acts carry it so a turn someone else took refuses before input. */
+  turn?: number;
   /** Opened with `--read-only` egress: only GET/HEAD/OPTIONS leave the browser. */
   readOnly?: boolean;
   pendingOp?: {

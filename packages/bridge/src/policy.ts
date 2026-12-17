@@ -37,6 +37,14 @@ const OBSERVER_READ_ONLY_METHODS = new Set<string>([
   "Network.getRequestPostData",
 ]);
 
+/** Owner commands that change nothing a page or destination can see; every other owner command is a write. */
+export const DRIVER_READS: ReadonlySet<string> = new Set([
+  ...OBSERVER_READ_ONLY_METHODS,
+  "Target.setAutoAttach",
+  "Target.attachToTarget",
+  "Target.detachFromTarget",
+]);
+
 const BROWSER_SCOPE_DOMAINS = new Set<string>(["Browser", "Target"]);
 
 const BLOCKED_DOMAINS = new Set<string>([

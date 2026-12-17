@@ -1,23 +1,16 @@
 import type * as Contracts from "@belljar/contracts";
-import { attachSnapshotHelpers, BelljarError } from "@belljar/contracts";
+import { ActionRefusalError, attachSnapshotHelpers } from "@belljar/contracts";
 import type { RawSnapshotResult } from "@belljar/engine/internal";
 import { type TargetOptions, targetArgs } from "./action-dom.ts";
 import { callAction, type FrameScopedControl, isFrameScoped } from "./action-lib.ts";
 import type { PointerState } from "./humanize.ts";
 import type { IdempotencyLedger } from "./idempotency.ts";
 
-export class ActionRefusalError extends BelljarError {
-  readonly code = "ACTION_REFUSED";
-  readonly reason: Contracts.ActionRefusalReason;
-
-  constructor(reason: Contracts.ActionRefusalReason, detail: string) {
-    super(detail);
-    this.name = "ActionRefusalError";
-    this.reason = reason;
-  }
-}
+export { ActionRefusalError };
 
 export interface ExecutorContext {
+  /** False once the writer gate fenced this action's turn (stop, revoke, handoff); checked before input. */
+  writerLive?: () => boolean;
   getLatestSnapshotId?: () => number;
   getHumanInteractionSeq?: () => number;
   onNavigation?: () => void;
@@ -159,6 +152,9 @@ export function assertHumanDidNotInterfere(
   startHumanSeq: number,
   expectedHumanSeq?: number,
 ): void {
+  if (ctx.writerLive && !ctx.writerLive()) {
+    throw new ActionRefusalError("controller_busy", "This action's turn was revoked before input");
+  }
   const currentSeq = ctx.getHumanInteractionSeq?.() ?? 0;
   if (expectedHumanSeq !== undefined && currentSeq !== expectedHumanSeq) {
     throw new ActionRefusalError(

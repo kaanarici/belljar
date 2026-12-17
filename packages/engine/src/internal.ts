@@ -50,3 +50,12 @@ export {
   ScreencastSubscriberLimitError,
   SharedScreencast,
 } from "./screencast-hub.ts";
+export {
+  AUTOMATION,
+  type IntervalSummary,
+  type WriteInterval,
+  type Writer,
+  WriterGate,
+  type WriterKind,
+  type WriterTicket,
+} from "./writer-gate.ts";

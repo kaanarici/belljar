@@ -4,10 +4,12 @@ import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
 import {
+  ActionRefusalError,
   decodeLiveViewInput,
   type HandoffEndpointStatus,
   type HandoffResolution,
   type HandoffStatusSnapshot,
+  liveInputTurn,
 } from "@belljar/contracts";
 import { redactUrl } from "@belljar/engine";
 import { dispatchHumanInput, extractRequestToken, type RawSnapshotResult } from "@belljar/engine/internal";
@@ -263,10 +265,14 @@ async function handleHandoffMutation(
     });
     pendingInputs.add(trackedInput);
     try {
-      // Re-checked before every CDP step so a revoke or resolution mid-gesture stops it there.
-      const allowed = () => verifyAuth(rawToken).ok && state.status === "paused";
+      // The lease's writer gate decides; auth and the ticket are re-checked before every CDP step.
+      using ticket = handle.writers.enter({ kind: "human", id: handoffId }, liveInputTurn(parsedBody.value));
       const { dispatched } = await dispatchHumanInput(handle, event, {
-        beforeEachStep: allowed,
+        beforeEachStep: () => {
+          if (!verifyAuth(rawToken).ok || !ticket.live()) return false;
+          ticket.wrote();
+          return true;
+        },
         viewportSize: viewport,
       });
       if (!reauth()) return;
@@ -281,7 +287,8 @@ async function handleHandoffMutation(
       emitAudit({ type: "input_dispatched", path: inputPath, inputType: event.type });
       HandoffHttp.writeJson(res, 200, { ok: true, type: event.type, humanInteractionSeq: currentSeq });
     } catch (error) {
-      if (reauth()) fail(500, "input_failed", HandoffHttp.errorReason(error));
+      if (error instanceof ActionRefusalError) fail(409, "conflict", error.reason);
+      else if (reauth()) fail(500, "input_failed", HandoffHttp.errorReason(error));
     } finally {
       pendingInputs.delete(trackedInput);
       resolveTracked();
@@ -332,6 +339,8 @@ async function handleHandoffMutation(
     if (!reauthOrRelease()) return;
 
     const next = resuming ? "resumed" : "cancelled";
+    // The person's own resume is the explicit outcome of their interval; a cancel leaves any writes held.
+    if (resuming && handle.writers.interval?.writer.id === handoffId) handle.writers.finish(handoffId);
     state.status = next;
     state.tokenRevoked = true;
     state.resolving = false;

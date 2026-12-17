@@ -19,6 +19,8 @@ export interface CdpGatewayOptions<S extends CdpGatewaySocket = CdpGatewaySocket
   endedCloseCode?: number;
   allowRawRuntimeEnable?: boolean;
   allowedDownloadDir?: string;
+  /** Owner sockets write as this driver (a grant id); every socket of one grant shares its turn and revocation. */
+  writerId?: string;
   maxFrameBytes?: number;
   maxInFlightCommands?: number;
   maxBufferedBytes?: number;
@@ -36,6 +38,9 @@ export interface ConnectionState<S extends CdpGatewaySocket> {
   flattenedAutoAttach: boolean;
   inFlight: number;
   closed: boolean;
+  /** Writer turn the socket observed when it connected; its first write claims only that turn. */
+  turn: number;
+  dropChannel?: () => void;
 }
 
 export interface IncomingCdpRequest {

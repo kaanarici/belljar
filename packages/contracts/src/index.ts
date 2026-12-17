@@ -50,6 +50,7 @@ export {
   type WatchStreamOptions,
 } from "./catalog-dispatch.ts";
 export {
+  ActionRefusalError,
   ActionUnknownAfterDispatchError,
   attachInternalReadyToken,
   ControlAuthError,
@@ -203,6 +204,7 @@ export {
   type CreateReply,
   type GrantScope,
   type GrantWire,
+  type HandoffResumeResult,
   type HealthReply,
   type HealthState,
   type HostBackend,
@@ -233,6 +235,7 @@ export {
   expectationPathRegExp,
   formatGenerationEtag,
   HTTP_V1_ROUTES,
+  liveInputTurn,
   parseIfMatchGeneration,
   wireJsonReplacer,
 } from "./http-v1.ts";
@@ -340,6 +343,7 @@ export type {
   HandoffResolution,
   HandoffState,
   HandoffStatusSnapshot,
+  IntervalSummary,
   JsonSchemaSummary,
   PortableIndexedDbDatabase,
   PortableIndexedDbEntry,
@@ -360,6 +364,7 @@ export type {
   SignedRecordEntry,
   WebMcpJsonSchema,
   WebMcpToolDescriptor,
+  WriterKind,
 } from "./session-state.ts";
 export { LeaseExpiredError, LeaseStateMachine, StaleGenerationError } from "./state-machine.ts";
 export {

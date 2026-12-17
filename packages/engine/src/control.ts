@@ -12,6 +12,7 @@ import { navigate } from "./navigation.ts";
 import type { ReadOnlyDomProbe } from "./read-only-probes.ts";
 import { SharedScreencast } from "./screencast-hub.ts";
 import { BROWSER_WORKER_AUTO_ATTACH } from "./target-policy.ts";
+import { WriterGate } from "./writer-gate.ts";
 
 export interface GuardedControlBridge {
   /** CDP session of the lease's active tab; follows `switchTab`/`openTab`. */
@@ -57,6 +58,8 @@ export interface GuardedControlBridge {
   getLastMainDocumentStatus: () => number | undefined;
   getLastMainDocumentHeaders: () => Record<string, string> | undefined;
   readonly screencast: SharedScreencast;
+  /** The lease's single write authority, shared by SDK automation, raw drivers and live human input. */
+  readonly writers: WriterGate;
 }
 
 const guardedBridgeRegistry = new WeakMap<Contracts.BrowserControl, GuardedControlBridge>();
@@ -73,6 +76,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   readonly tokenId?: string;
   readonly tokenHash?: string;
   #screencast?: SharedScreencast;
+  readonly #writers = new WriterGate();
   /** Broker receipts evicted before this control attached; they never reached `cdpReceipts`. */
   #brokerDroppedBeforeAttach = 0;
   /** Request-stage Fetch, socket rules and worker custody are on every session (from attach, or a late secret). */
@@ -351,6 +355,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
         self.#screencast ??= new SharedScreencast(this);
         return self.#screencast;
       },
+      writers: this.#writers,
     };
   }
 

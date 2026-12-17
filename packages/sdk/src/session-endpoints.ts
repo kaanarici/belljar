@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 // SPDX-License-Identifier: Apache-2.0
 import { type CdpBridgeAuditEvent, type CdpBridgeServer, createCdpBridgeServer } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
+import { getGuardedControlBridge } from "@belljar/engine/internal";
 import { createLiveViewServer, type LiveViewServer, LiveViewTokenStore } from "@belljar/runtime";
 import { RemoteBrowserControl } from "./remote-control.ts";
 import { RemoteLeaseProvider } from "./remote-provider.ts";
@@ -211,9 +213,11 @@ export class SessionEndpoints {
         : Math.min(this.lease.deadlineMs, token.expiresAtMs);
     const allowedDownloadDir = options.allowedDownloadDir ?? this.runtime.downloadDirectory ?? undefined;
 
+    const writerId = `driver:${token.tokenId ?? randomUUID()}`;
     let bridge: CdpBridgeServer;
     try {
       bridge = await createCdpBridgeServer({
+        writerId,
         control: targetControl,
         leaseId: this.lease.leaseId,
         generation: this.lease.generation,
@@ -232,6 +236,9 @@ export class SessionEndpoints {
     const closeEndpoint = async (): Promise<void> => {
       this.endpointClosers.delete(closeEndpoint);
       await bridge.close();
+      // The session owner closing its own endpoint is an explicit return, unlike a socket that just went away.
+      const writers = getGuardedControlBridge(targetControl)?.writers;
+      if (role === "owner" && writers?.interval?.writer.id === writerId) writers.takeBack({ reviewed: true });
       await closeTarget();
     };
     this.endpointClosers.add(closeEndpoint);

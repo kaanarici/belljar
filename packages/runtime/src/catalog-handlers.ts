@@ -9,7 +9,7 @@ import type {
   WatchCatalogResult,
 } from "@belljar/contracts";
 import type { RuntimeSession } from "./session.ts";
-import { scanSnapshot } from "./snapshot.ts";
+import { scanSnapshot, toSnapshotWire } from "./snapshot.ts";
 
 export interface RuntimeCatalogContext {
   readonly runtime: RuntimeSession;
@@ -77,20 +77,7 @@ export const runtimeCatalogHandlers = {
         : undefined;
     const provenance = args.includeProvenance === true ? buildProvenance(snap) : undefined;
     return {
-      snapshotId: snap.snapshotId,
-      url: snap.url,
-      title: snap.title,
-      tree: snap.tree,
-      nodes: snap.nodes,
-      nodeCount: snap.nodeCount,
-      interactiveCount: snap.interactiveCount,
-      diffMode: snap.diffMode,
-      estimatedTokens: snap.estimatedTokens,
-      savedTokens: snap.savedTokens,
-      webMcpTools: snap.webMcpTools,
-      snapshotMs: snap.snapshotMs,
-      capturedAtMs: snap.capturedAtMs,
-      cursor: ctx.runtime.watchCursor(),
+      ...toSnapshotWire(snap, ctx.runtime.watchCursor()),
       ...(searchMatch ? { searchMatch } : {}),
       ...(provenance ? { provenance } : {}),
     };

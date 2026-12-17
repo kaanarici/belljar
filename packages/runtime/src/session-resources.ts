@@ -2,9 +2,11 @@ import { debuglog } from "node:util";
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
 import {
+  AUTOMATION,
   getGuardedControlBridge,
   type ScreencastFrame,
   type SharedScreencast,
+  WriterGate,
 } from "@belljar/engine/internal";
 import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
 import * as Handoff from "./handoff.ts";
@@ -32,6 +34,8 @@ export abstract class SessionResources {
   protected readonly bridge: CdpSessionBridge | null;
   protected readonly capture: NetworkCapture;
   protected readonly handoffCtrl: Handoff.HandoffController;
+  /** The lease's one write authority (shared with drivers and live input on the same control). */
+  readonly writers: WriterGate;
   private readonly recorder: HeadlessScreencastRecorder;
   private readonly unsubscribeControlClose: () => void;
   private readonly profileCleanups: Array<() => void> = [];
@@ -47,7 +51,8 @@ export abstract class SessionResources {
     this.bridge = extractCdpBridge(control);
     const allowNetworkToggle = control.role !== "observer" && control.capability !== "read";
     this.capture = new NetworkCapture(this.bridge, { allowNetworkToggle });
-    this.handoffCtrl = new Handoff.HandoffController(control, this.bridge);
+    this.writers = getGuardedControlBridge(control)?.writers ?? new WriterGate();
+    this.handoffCtrl = new Handoff.HandoffController(control, this.bridge, this.writers);
     this.screencast = getGuardedControlBridge(control)?.screencast ?? null;
     this.recorder = new HeadlessScreencastRecorder(this.screencast, control.leaseId, control.generation);
     this.unsubscribeControlClose = this.bridge
@@ -93,10 +98,16 @@ export abstract class SessionResources {
     return handle;
   }
 
-  /** Forwards live-view input to the active tab and bumps `humanInteractionSeq`. */
-  async dispatchHumanInput(event: Contracts.HandoffInputEvent): Promise<number> {
-    await dispatchHumanInput(this.control, event);
-    return this.recordHumanInteraction();
+  /**
+   * Forwards one live-view input as the person `writerId` (a live-view grant): it claims or continues that
+   * person's interval, carries the turn they saw, and stops between CDP commands once they are fenced.
+   */
+  async dispatchHumanInput(
+    event: Contracts.HandoffInputEvent,
+    writer: { id: string; turn?: number },
+  ): Promise<{ humanInteractionSeq: number; turn: number }> {
+    const { turn } = await dispatchHumanInput(this.control, event, writer);
+    return { humanInteractionSeq: this.recordHumanInteraction(), turn };
   }
 
   /** Joins the control's one shared screencast; refuses past `MAX_LIVE_VIEWERS` (`LiveViewerLimitError`). */
@@ -208,7 +219,7 @@ export abstract class SessionResources {
     data: Contracts.ProfileBundleData,
     allowedOrigins?: readonly string[],
   ): Promise<void> {
-    using _in = this.handoff().beginInput();
+    using _w = this.writers.enter(AUTOMATION);
     this.bridge?.assertMutation("restoreProfile");
     const allowedSet = allowedOrigins?.length ? new Set(normalizeAllowedOrigins(allowedOrigins)) : null;
     const cookiesToRestore = allowedSet

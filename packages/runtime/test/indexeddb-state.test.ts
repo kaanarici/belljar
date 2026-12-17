@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
 import type { BrowserControl, PortableIndexedDbDatabase } from "@belljar/contracts";
-import { buildReadOnlyProbeExpression } from "@belljar/engine/internal";
+import { buildReadOnlyProbeExpression, WriterGate } from "@belljar/engine/internal";
 import { buildRestoreIndexedDbScript, HandoffController } from "../src/handoff.ts";
 import { EncryptedProfileStore, generateProfileMasterKey } from "../src/profiles.ts";
 import { RuntimeSession } from "../src/session.ts";
@@ -52,7 +52,7 @@ describe("bounded IndexedDB session state export, import, and encrypted profile 
       },
     } as unknown as BrowserControl;
 
-    const handoff = new HandoffController(control, null);
+    const handoff = new HandoffController(control, null, new WriterGate());
     const exported = await handoff.exportState();
     expect(exported.indexedDb).toEqual(sampleIdb);
     expect(exported.localStorage).toEqual({ theme: "dark" });
@@ -71,7 +71,7 @@ describe("bounded IndexedDB session state export, import, and encrypted profile 
     // While paused for human handoff, direct importState is blocked; explicit resume(state) still works.
     await handoff.pause("manual");
     await expect(handoff.importState(exported)).rejects.toMatchObject({ reason: "controller_busy" });
-    await expect(handoff.resume(exported)).resolves.toEqual({ state: "resumed" });
+    await expect(handoff.resume(exported)).resolves.toMatchObject({ state: "resumed" });
   });
 
   test("preserves IndexedDB indexes and guards against lossy non-plain values", () => {

@@ -228,6 +228,10 @@ export interface SessionMetaDelta {
   latestSnapshotId: number;
   humanInteractionSeq: number;
   handoffState: SessionState.HandoffState;
+  /** Writer turn: changes whenever anyone else writes, the session pauses or takes control back. */
+  turn?: number;
+  /** Who holds the current interval, when a driver or person has control. */
+  writer?: SessionState.WriterKind;
   networkEnabled: boolean;
   recentHandoffEvents?: readonly SessionState.HandoffEvent[];
 }
@@ -244,6 +248,14 @@ export type PreparedReceiptEvidence = Omit<
 
 export interface HandoffPauseResult {
   state: SessionState.HandoffState;
+}
+
+export interface HandoffResumeResult {
+  state: SessionState.HandoffState;
+  turn?: number;
+  interval?: SessionState.IntervalSummary;
+  /** Fresh owner snapshot of the page control came back on; refs from before the handoff are stale. */
+  snapshot?: SnapshotWire;
 }
 
 export type SnapshotWire = SnapshotCatalogResult;
@@ -294,9 +306,11 @@ export interface OpMap {
   handoffDetect: Rpc<Record<string, never>, SessionState.HandoffDetection>;
   handoffPause: Rpc<{ reason?: SessionState.HandoffReason }, HandoffPauseResult>;
   handoffResume: Rpc<
-    { updatedState?: SessionState.PortableSessionState },
-    { state: SessionState.HandoffState }
+    { updatedState?: SessionState.PortableSessionState; reviewed?: boolean },
+    HandoffResumeResult
   >;
+  /** Priority stop: fences every writer at once, even while paused; nothing resumes until `handoffResume`. */
+  handoffStop: Rpc<Record<string, never>, { state: SessionState.HandoffState; turn: number }>;
   handoffCancel: Rpc<Record<string, never>, { state: SessionState.HandoffState }>;
   handoffExport: Rpc<Record<string, never>, SessionState.PortableSessionState>;
   handoffImport: Rpc<{ state: SessionState.PortableSessionState }, null>;

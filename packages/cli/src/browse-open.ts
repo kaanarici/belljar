@@ -219,6 +219,7 @@ async function attachSession(
     deadlineMs: statusObj.deadlineMs,
     latestSnapshotId: gotoRes.data.meta.latestSnapshotId,
     humanInteractionSeq: gotoRes.data.meta.humanInteractionSeq,
+    ...(gotoRes.data.meta.turn !== undefined ? { turn: gotoRes.data.meta.turn } : {}),
     ...(command.values["read-only"] === true ? { readOnly: true } : {}),
     updatedAtMs: Date.now(),
   };

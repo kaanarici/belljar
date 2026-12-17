@@ -112,6 +112,8 @@ export type ActionRefusalReason =
   | "server_rejected"
   | "hook_denied"
   | "controller_busy"
+  /** The caller's expected writer turn is no longer current: another writer acted or a handoff began. */
+  | "stale_turn"
   | "secret_origin_refused"
   /** An `upload` file is outside every allowed upload root, traverses with `..`, or is not a regular file. */
   | "upload_path_refused";
@@ -314,6 +316,8 @@ interface ActionRunOptions {
   settleMaxMs?: number;
   checkHandoff?: boolean;
   expectedHumanInteractionSeq?: number;
+  /** Writer turn the caller observed; a newer turn (anyone else wrote, paused or took back) refuses before input. */
+  expectedTurn?: number;
   idempotencyKey?: string;
   throwOnRefusal?: boolean;
   /**
