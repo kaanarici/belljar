@@ -68,6 +68,72 @@ function checkSpecifiers(
   }
 }
 
+function checkPythonSdkBoundaries(
+  repoRoot: string,
+  clientBoundaryViolations: Violation[],
+  bypassViolations: Violation[],
+): void {
+  const pyRoot = join(repoRoot, "sdks/python");
+  if (!existsSync(pyRoot)) return;
+  const pyprojectRel = "sdks/python/pyproject.toml";
+  const pyprojectAbs = join(repoRoot, pyprojectRel);
+  if (!existsSync(pyprojectAbs)) {
+    clientBoundaryViolations.push({
+      file: pyprojectRel,
+      line: 1,
+      detail: "Missing sdks/python/pyproject.toml",
+      repair: "Provide pyproject.toml declaring zero runtime dependencies (dependencies = []).",
+    });
+  } else {
+    const text = readFileSync(pyprojectAbs, "utf8");
+    const depMatch = /^\s*dependencies\s*=\s*(\[[^\]]*\])/m.exec(text);
+    const depVal = depMatch?.[1]?.replace(/\s+/g, "") ?? "";
+    if (depVal !== "[]") {
+      clientBoundaryViolations.push({
+        file: pyprojectRel,
+        line: depMatch ? lineNumberAt(text, depMatch.index) : 1,
+        detail: `Python SDK must declare zero runtime dependencies (found ${depVal || "missing"})`,
+        repair: "Set `dependencies = []` in sdks/python/pyproject.toml (stdlib only).",
+      });
+    }
+  }
+  const srcDir = join(repoRoot, "sdks/python/src/belljar");
+  const pyFiles: string[] = [];
+  const walkPy = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir).sort()) {
+      if (entry === "__pycache__" || entry.startsWith(".")) continue;
+      const full = join(dir, entry);
+      const st = statSync(full);
+      if (st.isDirectory()) walkPy(full);
+      else if (st.isFile() && entry.endsWith(".py")) pyFiles.push(full);
+    }
+  };
+  walkPy(srcDir);
+  for (const abs of pyFiles) {
+    const rel = relative(repoRoot, abs);
+    const text = readFileSync(abs, "utf8");
+    const bypass = /\bcall_op\(\s*["'](?:snapshot|watch)["']/.exec(text);
+    if (bypass) {
+      bypassViolations.push({
+        file: rel,
+        line: lineNumberAt(text, bypass.index),
+        detail: "Direct call_op() bypass for catalog op snapshot/watch in Python SDK",
+        repair: "Call generated CatalogClient.snapshot() / CatalogClient.watch() instead.",
+      });
+    }
+    const forbidden = /^\s*(?:from|import)\s+(?:packages|probes)\b/m.exec(text);
+    if (forbidden) {
+      clientBoundaryViolations.push({
+        file: rel,
+        line: lineNumberAt(text, forbidden.index),
+        detail: `Python SDK imports forbidden repository module (${forbidden[0].trim()})`,
+        repair: "Keep sdks/python strictly limited to stdlib and its own belljar package.",
+      });
+    }
+  }
+}
+
 export function checkCatalogAndEdgeBoundaries(
   repoRoot: string,
   srcTexts: ReadonlyMap<string, string>,
@@ -192,6 +258,8 @@ export function checkCatalogAndEdgeBoundaries(
       }
     }
   }
+
+  checkPythonSdkBoundaries(repoRoot, clientBoundaryViolations, bypassViolations);
 
   return { catalogViolations, clientBoundaryViolations, bypassViolations, runnerViolations };
 }

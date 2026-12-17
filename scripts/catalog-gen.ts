@@ -13,6 +13,7 @@ import {
   OPERATION_CATALOG,
   type OperationCatalog,
 } from "../packages/contracts/src/catalog.ts";
+import { buildPythonGeneratedFiles } from "./catalog-gen-python.ts";
 
 const DEFAULT_ROOT = resolve(import.meta.dir, "..");
 const FROZEN_V1_0_REL = "packages/contracts/src/catalog.v1.0.json";
@@ -435,6 +436,7 @@ export function buildGeneratedFiles(repoRoot = DEFAULT_ROOT): Record<string, str
     "packages/contracts/src/generated/catalog-cli.ts": renderCatalogCli(OPERATION_CATALOG),
     "packages/sdk/src/generated/catalog-client.ts": renderSdkClient(OPERATION_CATALOG),
     "packages/sdk/src/generated/v1_0/catalog-client.ts": renderSdkClient(frozen, "1.0"),
+    ...buildPythonGeneratedFiles(OPERATION_CATALOG, frozen),
   };
 }
 

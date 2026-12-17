@@ -27,6 +27,7 @@ function createTempRepoCopy(): string {
     "tsconfig.json",
     "biome.json",
     "packages",
+    "sdks",
     "scripts",
     "tests",
     "bench",
@@ -35,7 +36,12 @@ function createTempRepoCopy(): string {
     if (!existsSync(src)) continue;
     cpSync(src, join(dir, name), {
       recursive: true,
-      filter: (p) => !p.includes("/node_modules") && !p.includes("/dist"),
+      filter: (p) =>
+        !p.includes("/node_modules") &&
+        !p.includes("/dist") &&
+        !p.includes("/__pycache__") &&
+        !p.includes("/.venv") &&
+        !p.includes(".egg-info"),
     });
   }
   symlinkSync(join(REPO_ROOT, "node_modules"), join(dir, "node_modules"));
@@ -218,5 +224,50 @@ describe("I26 mechanical boundaries: 4 seeded forbidden edges fail check:boundar
     const check = runCmd(root, ["bun", "scripts/check-boundaries.ts"]);
     expect(check.ok).toBe(false);
     expect(check.output).toContain("Independent benchmark runner imports candidate module");
+  });
+
+  test("5. renaming a 1.1 catalog field without regenerating fails check:boundaries for Python target", () => {
+    const root = createTempRepoCopy();
+    patchFile(
+      root,
+      "packages/contracts/src/catalog.ts",
+      /\bincludeProvenance: \{/,
+      "includeProvenanceInfo: {",
+    );
+    const check = runCmd(root, ["bun", "scripts/check-boundaries.ts"]);
+    expect(check.ok).toBe(false);
+    expect(check.output).toContain("sdks/python/src/belljar/_generated/catalog_client.py");
+  });
+
+  test("6. hand-editing generated Python client fails check:boundaries", () => {
+    const root = createTempRepoCopy();
+    patchFile(
+      root,
+      "sdks/python/src/belljar/_generated/catalog_client.py",
+      /args\["after"\] = after/,
+      'args["since"] = after',
+    );
+    const check = runCmd(root, ["bun", "scripts/check-boundaries.ts"]);
+    expect(check.ok).toBe(false);
+    expect(check.output).toContain("Stale or hand-edited generated catalog file: sdks/python/");
+  });
+
+  test("7. Python SDK direct call_op bypass and runtime dependency fail check:boundaries", () => {
+    const root1 = createTempRepoCopy();
+    patchFile(
+      root1,
+      "sdks/python/src/belljar/client.py",
+      /return self\.catalog\.snapshot\(/,
+      'return self.transport.call_op("snapshot", {})  # ',
+    );
+    const c1 = runCmd(root1, ["bun", "scripts/check-boundaries.ts"]);
+    expect(c1.ok).toBe(false);
+    expect(c1.output).toContain("Direct call_op() bypass");
+
+    const root2 = createTempRepoCopy();
+    patchFile(root2, "sdks/python/pyproject.toml", /dependencies = \[\]/, 'dependencies = ["requests>=2.0"]');
+    const c2 = runCmd(root2, ["bun", "scripts/check-boundaries.ts"]);
+    expect(c2.ok).toBe(false);
+    expect(c2.output).toContain("Python SDK must declare zero runtime dependencies");
   });
 });
