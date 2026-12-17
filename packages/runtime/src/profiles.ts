@@ -1,12 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import type { EncryptedProfileMetadata, EncryptedProfileRecord, ProfileBundleData } from "@belljar/contracts";
+import type {
+  EncryptedProfileMetadata,
+  EncryptedProfileRecord,
+  ProfileBundleData,
+  SessionCookieState,
+} from "@belljar/contracts";
+import {
+  type CookieImportConflict,
+  deriveOriginsForImportedCookies,
+  mergeImportedCookies,
+  type ReadChromeCookiesOptions,
+  readChromeCookies,
+} from "./cookie-import.ts";
 import {
   MemoryProfileStorage,
   ProfileAuthError,
   type ProfileStorage,
   ProfileVersionConflictError,
 } from "./profile-storage.ts";
+
+export {
+  type CookieConflictKind,
+  type CookieConflictReason,
+  type CookieImportConflict,
+  CookieImportError,
+  type CookieImportErrorReason,
+  cookieMatchesDomains,
+  deriveOriginsForImportedCookies,
+  type MergeCookiesParams,
+  type MergeCookiesResult,
+  mergeImportedCookies,
+  normalizeDomainFilters,
+  type ReadChromeCookiesOptions,
+  type ReadChromeCookiesResult,
+  readChromeCookies,
+} from "./cookie-import.ts";
 
 export {
   FileProfileStorage,
@@ -85,6 +114,37 @@ export interface LoadProfileParams {
 export interface LoadedProfile {
   metadata: EncryptedProfileMetadata;
   data: ProfileBundleData;
+}
+
+export interface ImportCookiesParams {
+  principalId: string;
+  profileId: string;
+  cookies: readonly SessionCookieState[];
+  domains: readonly string[];
+  allowedOrigins?: readonly string[];
+  ttlMs?: number;
+  expiresAtMs?: number;
+  nowMs?: number;
+}
+
+export interface ImportFromChromeParams extends ReadChromeCookiesOptions {
+  principalId: string;
+  profileId: string;
+  allowedOrigins?: readonly string[];
+  ttlMs?: number;
+  expiresAtMs?: number;
+}
+
+export interface CookieImportResult {
+  readonly metadata: EncryptedProfileMetadata;
+  readonly importedCount: number;
+  readonly unchangedCount: number;
+  readonly filteredOutCount: number;
+  readonly expiredCount: number;
+  readonly totalCookies: number;
+  readonly conflicts: readonly CookieImportConflict[];
+  readonly normalizedDomains: readonly string[];
+  readonly updated: boolean;
 }
 
 function toKeyBuffer(raw: Uint8Array | Buffer, keyId: string): Buffer {
@@ -338,5 +398,102 @@ export class EncryptedProfileStore {
       throw new ProfileAuthError("tenant_mismatch", profileId, "cannot delete another principal's profile");
     }
     return this.storage.delete(key);
+  }
+
+  /**
+   * Filters `params.cookies` by `params.domains` and merges them into the encrypted profile
+   * without overwriting conflicting duplicates.
+   */
+  importCookies(params: ImportCookiesParams): CookieImportResult {
+    const nowMs = params.nowMs ?? Date.now();
+    const existing = this.load({
+      principalId: params.principalId,
+      profileId: params.profileId,
+      nowMs,
+    });
+    const merged = mergeImportedCookies({
+      existing: existing?.data.cookies ?? [],
+      incoming: params.cookies,
+      domains: params.domains,
+    });
+
+    const baseOrigins = existing?.metadata.allowedOrigins ?? [];
+    const addedOrigins =
+      params.allowedOrigins && params.allowedOrigins.length > 0
+        ? params.allowedOrigins
+        : deriveOriginsForImportedCookies(merged.normalizedDomains, merged.mergedCookies);
+    const nextOrigins = normalizeAllowedOrigins([...baseOrigins, ...addedOrigins]);
+
+    const originsChanged =
+      !existing ||
+      nextOrigins.length !== existing.metadata.allowedOrigins.length ||
+      nextOrigins.some((origin, idx) => origin !== existing.metadata.allowedOrigins[idx]);
+    const needsSave =
+      !existing ||
+      merged.importedCount > 0 ||
+      originsChanged ||
+      params.ttlMs !== undefined ||
+      params.expiresAtMs !== undefined;
+
+    if (!needsSave && existing) {
+      return {
+        metadata: existing.metadata,
+        importedCount: 0,
+        unchangedCount: merged.unchangedCount,
+        filteredOutCount: merged.filteredOutCount,
+        expiredCount: 0,
+        totalCookies: existing.data.cookies.length,
+        conflicts: merged.conflicts,
+        normalizedDomains: merged.normalizedDomains,
+        updated: false,
+      };
+    }
+
+    const metadata = this.save({
+      principalId: params.principalId,
+      profileId: params.profileId,
+      data: {
+        cookies: merged.mergedCookies,
+        origins: existing?.data.origins ?? [],
+        savedAtMs: nowMs,
+      },
+      allowedOrigins: nextOrigins,
+      expectedVersion: existing?.metadata.version ?? 0,
+      ...(params.ttlMs !== undefined ? { ttlMs: params.ttlMs } : {}),
+      ...(params.expiresAtMs !== undefined ? { expiresAtMs: params.expiresAtMs } : {}),
+      nowMs,
+    });
+
+    return {
+      metadata,
+      importedCount: merged.importedCount,
+      unchangedCount: merged.unchangedCount,
+      filteredOutCount: merged.filteredOutCount,
+      expiredCount: 0,
+      totalCookies: merged.mergedCookies.length,
+      conflicts: merged.conflicts,
+      normalizedDomains: merged.normalizedDomains,
+      updated: true,
+    };
+  }
+
+  /** Reads domain-filtered cookies from a local Chrome profile (read-only) into this encrypted store. */
+  async importFromChrome(params: ImportFromChromeParams): Promise<CookieImportResult> {
+    const read = await readChromeCookies(params);
+    const result = this.importCookies({
+      principalId: params.principalId,
+      profileId: params.profileId,
+      cookies: read.cookies,
+      domains: read.normalizedDomains,
+      ...(params.allowedOrigins ? { allowedOrigins: params.allowedOrigins } : {}),
+      ...(params.ttlMs !== undefined ? { ttlMs: params.ttlMs } : {}),
+      ...(params.expiresAtMs !== undefined ? { expiresAtMs: params.expiresAtMs } : {}),
+      ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
+    });
+    return {
+      ...result,
+      filteredOutCount: read.filteredOutCount + result.filteredOutCount,
+      expiredCount: read.expiredCount,
+    };
   }
 }

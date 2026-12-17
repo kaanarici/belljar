@@ -379,6 +379,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDependencies =
     return runRouterMain(rest);
   }
   if (command === "mcp") return runMcpCommand(rest);
+  if (command === "profile") return (await import("./profile-command.ts")).runProfileCommand(rest);
 
   const spec = LOCAL_COMMANDS[command];
   if (!spec) {

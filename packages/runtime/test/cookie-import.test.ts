@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: Apache-2.0
+import { Database } from "bun:sqlite";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import http from "node:http";
+import type net from "node:net";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import type { SessionCookieState } from "@belljar/contracts";
+import { inspectChromeBinary } from "@belljar/engine";
+import {
+  CookieImportError,
+  cookieMatchesDomains,
+  EncryptedProfileStore,
+  FileProfileStorage,
+  generateProfileMasterKey,
+  mergeImportedCookies,
+  normalizeDomainFilters,
+  readChromeCookies,
+} from "../src/profiles.ts";
+
+function hashDirectoryTree(root: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir).sort()) {
+      const full = join(dir, entry);
+      const st = statSync(full);
+      const rel = relative(root, full);
+      if (st.isDirectory()) {
+        out[`${rel}/`] = "dir";
+        walk(full);
+      } else if (st.isFile()) {
+        out[rel] = createHash("sha256").update(readFileSync(full)).digest("hex");
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
+async function seedMockChromeProfile(
+  chromePath: string,
+  userDataDir: string,
+  fakeHome: string,
+  urls: readonly string[],
+  hostRules: string,
+): Promise<void> {
+  for (const url of urls) {
+    const child = spawn(
+      chromePath,
+      [
+        "--headless=new",
+        "--use-mock-keychain",
+        `--user-data-dir=${userDataDir}`,
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-sync",
+        "--disable-background-networking",
+        `--host-resolver-rules=${hostRules}`,
+        "--dump-dom",
+        url,
+      ],
+      { env: { ...process.env, HOME: fakeHome }, stdio: ["ignore", "pipe", "ignore"] },
+    );
+    child.stdout.resume();
+    const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+    const [code] = await once(child, "exit");
+    clearTimeout(timer);
+    if (code !== 0) throw new Error(`Chrome seed failed for ${url} (rc=${code})`);
+  }
+}
+
+describe("cookie-import domain filtering and conflict merge", () => {
+  test("normalizes domain filters and rejects empty or invalid domains", () => {
+    expect(normalizeDomainFilters(["Fixture.TEST", ".sub.fixture.test", "fixture.test"])).toEqual([
+      "fixture.test",
+      "sub.fixture.test",
+    ]);
+    expect(() => normalizeDomainFilters([])).toThrow(CookieImportError);
+    for (const bad of ["", "  ", "*", "https://fixture.test", "a/b", "fixture..test", "fixture.test:80"]) {
+      expect(() => normalizeDomainFilters([bad])).toThrow(CookieImportError);
+    }
+  });
+
+  test("matches exact host and subdomains while rejecting suffix collisions and parent domains", () => {
+    const filters = normalizeDomainFilters(["fixture.test"]);
+    expect(cookieMatchesDomains("fixture.test", filters)).toBe(true);
+    expect(cookieMatchesDomains(".fixture.test", filters)).toBe(true);
+    expect(cookieMatchesDomains("app.fixture.test", filters)).toBe(true);
+    expect(cookieMatchesDomains(".api.fixture.test", filters)).toBe(true);
+    expect(cookieMatchesDomains("evilfixture.test", filters)).toBe(false);
+    expect(cookieMatchesDomains("not-fixture.test", filters)).toBe(false);
+    expect(cookieMatchesDomains("test", filters)).toBe(false);
+    expect(cookieMatchesDomains("other.test", filters)).toBe(false);
+  });
+
+  test("filters outside domains, reports conflicting duplicates without overwriting, and preserves storage", () => {
+    const store = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
+    store.save({
+      principalId: "tenant-1",
+      profileId: "acct",
+      allowedOrigins: ["https://fixture.test"],
+      data: {
+        cookies: [
+          { name: "sid", value: "existing-secret-1", domain: "fixture.test", path: "/", httpOnly: true },
+        ],
+        origins: [{ origin: "https://fixture.test", localStorage: { theme: "dark" } }],
+        savedAtMs: 1_000,
+      },
+      nowMs: 1_000,
+    });
+
+    const incoming: SessionCookieState[] = [
+      // Conflicting with existing profile cookie
+      { name: "sid", value: "new-secret-2", domain: "fixture.test", path: "/", httpOnly: true },
+      // Non-conflicting new cookie on subdomain
+      { name: "prefs", value: "compact", domain: "app.fixture.test", path: "/" },
+      // Source-batch conflict: host-only vs dot-domain with different values
+      { name: "dup", value: "first-val", domain: "fixture.test", path: "/v1" },
+      { name: "dup", value: "second-val", domain: ".fixture.test", path: "/v1" },
+      // Outside domain filter: must never enter profile
+      { name: "leak", value: "nope", domain: "evilfixture.test", path: "/" },
+      { name: "other", value: "nope2", domain: "other.test", path: "/" },
+    ];
+
+    const res = store.importCookies({
+      principalId: "tenant-1",
+      profileId: "acct",
+      cookies: incoming,
+      domains: ["fixture.test"],
+      nowMs: 2_000,
+    });
+
+    expect(res.importedCount).toBe(2); // prefs + first dup
+    expect(res.filteredOutCount).toBe(2); // evilfixture.test + other.test
+    expect(res.updated).toBe(true);
+    expect(res.metadata.version).toBe(2);
+    expect(res.conflicts).toEqual([
+      {
+        name: "dup",
+        domain: ".fixture.test",
+        path: "/v1",
+        kind: "source_duplicate",
+        reason: "value_mismatch",
+      },
+      {
+        name: "sid",
+        domain: "fixture.test",
+        path: "/",
+        kind: "existing_conflict",
+        reason: "value_mismatch",
+      },
+    ]);
+    // Conflict payloads never leak cookie values.
+    expect(JSON.stringify(res.conflicts)).not.toContain("existing-secret-1");
+    expect(JSON.stringify(res.conflicts)).not.toContain("new-secret-2");
+
+    const loaded = store.load({ principalId: "tenant-1", profileId: "acct", nowMs: 2_000 });
+    expect(loaded).not.toBeNull();
+    const byName = new Map(loaded?.data.cookies.map((c) => [c.name, c]));
+    expect(byName.get("sid")?.value).toBe("existing-secret-1"); // NOT overwritten
+    expect(byName.get("dup")?.value).toBe("first-val"); // NOT overwritten
+    expect(byName.get("prefs")?.value).toBe("compact");
+    expect(byName.has("leak")).toBe(false);
+    expect(byName.has("other")).toBe(false);
+    expect(loaded?.data.origins).toEqual([
+      { origin: "https://fixture.test", localStorage: { theme: "dark" } },
+    ]);
+
+    // Re-importing identical + conflicting batch does not bump version or overwrite.
+    const rerun = store.importCookies({
+      principalId: "tenant-1",
+      profileId: "acct",
+      cookies: incoming,
+      domains: ["fixture.test"],
+      nowMs: 3_000,
+    });
+    expect(rerun.importedCount).toBe(0);
+    expect(rerun.updated).toBe(false);
+    expect(rerun.metadata.version).toBe(2);
+    expect(rerun.conflicts).toHaveLength(2);
+  });
+
+  test("handles plaintext synthetic Chrome SQLite DB, skips expired cookies, and fails closed on corrupt blobs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-sql-import-"));
+    try {
+      const defDir = join(dir, "Default");
+      mkdirSync(defDir, { recursive: true });
+      const dbPath = join(defDir, "Cookies");
+      const db = new Database(dbPath);
+      db.run(`
+        CREATE TABLE cookies (
+          host_key TEXT NOT NULL,
+          name TEXT NOT NULL,
+          value TEXT NOT NULL,
+          path TEXT NOT NULL,
+          expires_utc INTEGER NOT NULL,
+          is_secure INTEGER NOT NULL,
+          is_httponly INTEGER NOT NULL,
+          samesite INTEGER NOT NULL,
+          is_persistent INTEGER NOT NULL,
+          encrypted_value BLOB
+        )
+      `);
+      const nowMs = Date.now();
+      const futureUs = Number(BigInt(nowMs + 3600_000) * 1000n + 11_644_473_600_000_000n);
+      const pastUs = Number(BigInt(nowMs - 3600_000) * 1000n + 11_644_473_600_000_000n);
+      const ins = db.prepare("INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+      ins.run("fixture.test", "live", "ok1", "/", futureUs, 0, 1, 1, 1, null);
+      ins.run("fixture.test", "sess", "ok2", "/", 0, 0, 0, -1, 0, null);
+      ins.run("fixture.test", "old", "expired", "/", pastUs, 0, 0, 1, 1, null);
+      ins.run("other.test", "foreign", "no", "/", futureUs, 0, 0, 1, 1, null);
+      db.close();
+
+      const beforeHash = hashDirectoryTree(dir);
+      const read = await readChromeCookies({ fromChromeDir: dir, domains: ["fixture.test"], nowMs });
+      expect(read.filteredOutCount).toBe(1);
+      expect(read.expiredCount).toBe(1);
+      expect(read.cookies.map((c) => `${c.name}=${c.value}`)).toEqual(["live=ok1", "sess=ok2"]);
+      expect(read.cookies.find((c) => c.name === "sess")?.expires).toBeUndefined();
+      expect(hashDirectoryTree(dir)).toEqual(beforeHash);
+
+      // Direct profile dir path (Default/) also works.
+      const directRead = await readChromeCookies({ fromChromeDir: defDir, domains: ["fixture.test"], nowMs });
+      expect(directRead.cookies).toHaveLength(2);
+      expect(hashDirectoryTree(dir)).toEqual(beforeHash);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("mergeImportedCookies reports domain_scope_mismatch and attributes_mismatch", () => {
+    const merged = mergeImportedCookies({
+      existing: [
+        { name: "a", value: "same", domain: "fixture.test", path: "/", httpOnly: true },
+        { name: "b", value: "same", domain: "fixture.test", path: "/", httpOnly: true },
+      ],
+      incoming: [
+        { name: "a", value: "same", domain: ".fixture.test", path: "/", httpOnly: true },
+        { name: "b", value: "same", domain: "fixture.test", path: "/", httpOnly: false },
+      ],
+      domains: ["fixture.test"],
+    });
+    expect(merged.importedCount).toBe(0);
+    expect(merged.conflicts.map((c) => `${c.name}:${c.reason}`).sort()).toEqual([
+      "a:domain_scope_mismatch",
+      "b:attributes_mismatch",
+    ]);
+  });
+
+  test("fails closed with decryption_failed when encrypted_value cannot be decrypted by Chrome", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-bad-enc-"));
+    try {
+      const defDir = join(dir, "Default");
+      mkdirSync(defDir, { recursive: true });
+      const db = new Database(join(defDir, "Cookies"));
+      db.run(`
+        CREATE TABLE cookies (
+          creation_utc INTEGER NOT NULL,
+          host_key TEXT NOT NULL,
+          top_frame_site_key TEXT NOT NULL DEFAULT '',
+          name TEXT NOT NULL,
+          value TEXT NOT NULL,
+          encrypted_value BLOB NOT NULL,
+          path TEXT NOT NULL,
+          expires_utc INTEGER NOT NULL,
+          is_secure INTEGER NOT NULL,
+          is_httponly INTEGER NOT NULL,
+          last_access_utc INTEGER NOT NULL,
+          has_expires INTEGER NOT NULL,
+          is_persistent INTEGER NOT NULL,
+          priority INTEGER NOT NULL DEFAULT 1,
+          samesite INTEGER NOT NULL DEFAULT -1,
+          source_scheme INTEGER NOT NULL DEFAULT 0,
+          source_port INTEGER NOT NULL DEFAULT -1,
+          last_update_utc INTEGER NOT NULL DEFAULT 0,
+          source_type INTEGER NOT NULL DEFAULT 0,
+          has_cross_site_ancestor INTEGER NOT NULL DEFAULT 0
+        )
+      `);
+      db.run("CREATE TABLE meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)");
+      db.run("INSERT INTO meta VALUES ('version', '24'), ('last_compatible_version', '24')");
+      const nowMs = Date.now();
+      const nowUs = Number(BigInt(nowMs) * 1000n + 11_644_473_600_000_000n);
+      const futureUs = Number(BigInt(nowMs + 3600_000) * 1000n + 11_644_473_600_000_000n);
+      const bogusCiphertext = Buffer.concat([Buffer.from("v11"), Buffer.alloc(48, 0xaa)]);
+      db.prepare(
+        "INSERT INTO cookies (creation_utc, host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires, is_persistent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(nowUs, "fixture.test", "broken", "", bogusCiphertext, "/", futureUs, 0, 1, nowUs, 1, 1);
+      db.close();
+
+      await expect(
+        readChromeCookies({ fromChromeDir: dir, domains: ["fixture.test"], nowMs }),
+      ).rejects.toThrow(/could not decrypt/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe("real temp-HOME Chrome profile import (mock keychain)", () => {
+  let server: http.Server;
+  let port: number;
+  let chromePath: string;
+
+  beforeAll(async () => {
+    chromePath = inspectChromeBinary().executablePath;
+    server = http.createServer((req, res) => {
+      res.setHeader("connection", "close");
+      if (req.url === "/fixture-login") {
+        res.writeHead(200, {
+          "content-type": "text/html",
+          "set-cookie": [
+            "auth_tok=tok_fixture_42; Path=/; HttpOnly; Max-Age=3600; SameSite=Lax",
+            "sess_tok=ephemeral_77; Path=/; HttpOnly",
+          ],
+        });
+        res.end("<html><body>fixture logged in</body></html>");
+        return;
+      }
+      if (req.url === "/other-login") {
+        res.writeHead(200, {
+          "content-type": "text/html",
+          "set-cookie": ["other_secret=do_not_import; Path=/; HttpOnly; Max-Age=3600"],
+        });
+        res.end("<html><body>other logged in</body></html>");
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    port = (server.address() as net.AddressInfo).port;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((r) => server.close(() => r()));
+  });
+
+  test("reads encrypted mock-keychain cookies into EncryptedProfileStore, filters outside domains, and leaves source byte-identical", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "belljar-n6-unit-"));
+    try {
+      const fakeHome = join(scratch, "home");
+      const chromeDir = join(scratch, "chrome-src");
+      const storeDir = join(scratch, "profiles");
+      mkdirSync(fakeHome, { recursive: true });
+      mkdirSync(chromeDir, { recursive: true });
+
+      await seedMockChromeProfile(
+        chromePath,
+        chromeDir,
+        fakeHome,
+        [`http://other.test:${port}/other-login`, `http://fixture.test:${port}/fixture-login`],
+        "MAP fixture.test 127.0.0.1, MAP other.test 127.0.0.1",
+      );
+
+      const beforeSnapshot = hashDirectoryTree(chromeDir);
+      const store = new EncryptedProfileStore({
+        masterKey: generateProfileMasterKey(),
+        storage: new FileProfileStorage(storeDir),
+      });
+
+      const res = await store.importFromChrome({
+        principalId: "local-user",
+        profileId: "chrome-login",
+        fromChromeDir: chromeDir,
+        domains: ["fixture.test"],
+        chromePath,
+      });
+
+      expect(res.importedCount).toBe(2);
+      expect(res.filteredOutCount).toBe(1);
+      expect(res.conflicts).toEqual([]);
+      expect(res.metadata.allowedOrigins).toEqual(["https://fixture.test"]);
+
+      const loaded = store.load({ principalId: "local-user", profileId: "chrome-login" });
+      expect(loaded).not.toBeNull();
+      const map = new Map(loaded?.data.cookies.map((c) => [c.name, c]));
+      expect(map.get("auth_tok")).toMatchObject({
+        value: "tok_fixture_42",
+        domain: "fixture.test",
+        path: "/",
+        httpOnly: true,
+        sameSite: "Lax",
+      });
+      expect(map.get("sess_tok")).toMatchObject({
+        value: "ephemeral_77",
+        domain: "fixture.test",
+        path: "/",
+        httpOnly: true,
+      });
+      expect(map.get("sess_tok")?.expires).toBeUndefined();
+      expect(map.has("other_secret")).toBe(false);
+
+      // Source Chrome profile must remain 100% byte-identical.
+      expect(hashDirectoryTree(chromeDir)).toEqual(beforeSnapshot);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 45_000);
+});
