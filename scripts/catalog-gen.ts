@@ -1,10 +1,6 @@
 #!/usr/bin/env bun
 // SPDX-License-Identifier: Apache-2.0
-// Operation catalog generator (ADR 02, P06 Option A).
-// Usage:
-//   bun scripts/catalog-gen.ts                # regenerate outputs
-//   bun scripts/catalog-gen.ts --check        # verify frozen 1.0 surface and generated files
-//   bun scripts/catalog-gen.ts --freeze 1.0   # freeze a release surface once
+// Operation catalog generator (ADR 02, P06 Option A). Flags: (none), --check, --freeze <major.minor>.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -13,6 +9,7 @@ import {
   OPERATION_CATALOG,
   type OperationCatalog,
 } from "../packages/contracts/src/catalog.ts";
+import { buildGoGeneratedFiles } from "./catalog-gen-go.ts";
 import { buildPythonGeneratedFiles } from "./catalog-gen-python.ts";
 
 const DEFAULT_ROOT = resolve(import.meta.dir, "..");
@@ -437,6 +434,7 @@ export function buildGeneratedFiles(repoRoot = DEFAULT_ROOT): Record<string, str
     "packages/sdk/src/generated/catalog-client.ts": renderSdkClient(OPERATION_CATALOG),
     "packages/sdk/src/generated/v1_0/catalog-client.ts": renderSdkClient(frozen, "1.0"),
     ...buildPythonGeneratedFiles(OPERATION_CATALOG, frozen),
+    ...buildGoGeneratedFiles(OPERATION_CATALOG, frozen),
   };
 }
 

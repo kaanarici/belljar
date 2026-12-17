@@ -134,6 +134,70 @@ function checkPythonSdkBoundaries(
   }
 }
 
+function checkGoSdkBoundaries(
+  repoRoot: string,
+  clientBoundaryViolations: Violation[],
+  bypassViolations: Violation[],
+): void {
+  const goRoot = join(repoRoot, "sdks/go");
+  if (!existsSync(goRoot)) return;
+  const goModRel = "sdks/go/go.mod";
+  const goModAbs = join(repoRoot, goModRel);
+  if (!existsSync(goModAbs)) {
+    clientBoundaryViolations.push({
+      file: goModRel,
+      line: 1,
+      detail: "Missing sdks/go/go.mod",
+      repair: "Provide go.mod declaring zero runtime dependencies (stdlib only).",
+    });
+  } else {
+    const text = readFileSync(goModAbs, "utf8");
+    const reqMatch = /^\s*require\b/m.exec(text);
+    if (reqMatch) {
+      clientBoundaryViolations.push({
+        file: goModRel,
+        line: lineNumberAt(text, reqMatch.index),
+        detail: "Go SDK must declare zero runtime dependencies (found require directive in go.mod)",
+        repair: "Remove all require directives from sdks/go/go.mod (stdlib only).",
+      });
+    }
+  }
+  const goFiles: string[] = [];
+  const walkGo = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir).sort()) {
+      if (entry === "testdata" || entry.startsWith(".")) continue;
+      const full = join(dir, entry);
+      const st = statSync(full);
+      if (st.isDirectory()) walkGo(full);
+      else if (st.isFile() && entry.endsWith(".go") && !entry.endsWith("_test.go")) goFiles.push(full);
+    }
+  };
+  walkGo(goRoot);
+  for (const abs of goFiles) {
+    const rel = relative(repoRoot, abs);
+    const text = readFileSync(abs, "utf8");
+    const bypass = /\bCallOp\([^)]*,\s*"(?:snapshot|watch)"/.exec(text);
+    if (bypass) {
+      bypassViolations.push({
+        file: rel,
+        line: lineNumberAt(text, bypass.index),
+        detail: "Direct CallOp() bypass for catalog op snapshot/watch in Go SDK",
+        repair: "Call generated CatalogClient.Snapshot() / CatalogClient.Watch() instead.",
+      });
+    }
+    const forbidden = /"[^"]*(?:\/packages\/|\/probes\/)[^"]*"/.exec(text);
+    if (forbidden) {
+      clientBoundaryViolations.push({
+        file: rel,
+        line: lineNumberAt(text, forbidden.index),
+        detail: `Go SDK imports forbidden repository path (${forbidden[0]})`,
+        repair: "Keep sdks/go strictly limited to Go stdlib and its own module packages.",
+      });
+    }
+  }
+}
+
 export function checkCatalogAndEdgeBoundaries(
   repoRoot: string,
   srcTexts: ReadonlyMap<string, string>,
@@ -260,6 +324,7 @@ export function checkCatalogAndEdgeBoundaries(
   }
 
   checkPythonSdkBoundaries(repoRoot, clientBoundaryViolations, bypassViolations);
+  checkGoSdkBoundaries(repoRoot, clientBoundaryViolations, bypassViolations);
 
   return { catalogViolations, clientBoundaryViolations, bypassViolations, runnerViolations };
 }

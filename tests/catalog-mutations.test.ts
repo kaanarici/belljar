@@ -270,4 +270,49 @@ describe("I26 mechanical boundaries: 4 seeded forbidden edges fail check:boundar
     expect(c2.ok).toBe(false);
     expect(c2.output).toContain("Python SDK must declare zero runtime dependencies");
   });
+
+  test("8. renaming a 1.1 catalog field without regenerating fails check:boundaries for Go target", () => {
+    const root = createTempRepoCopy();
+    patchFile(
+      root,
+      "packages/contracts/src/catalog.ts",
+      /\bincludeProvenance: \{/,
+      "includeProvenanceInfo: {",
+    );
+    const check = runCmd(root, ["bun", "scripts/check-boundaries.ts"]);
+    expect(check.ok).toBe(false);
+    expect(check.output).toContain("sdks/go/catalog_client_gen.go");
+  });
+
+  test("9. hand-editing generated Go client fails check:boundaries", () => {
+    const root = createTempRepoCopy();
+    patchFile(
+      root,
+      "sdks/go/catalog_client_gen.go",
+      /args\["after"\] = \*in\.After/,
+      'args["since"] = *in.After',
+    );
+    const check = runCmd(root, ["bun", "scripts/check-boundaries.ts"]);
+    expect(check.ok).toBe(false);
+    expect(check.output).toContain("Stale or hand-edited generated catalog file: sdks/go/");
+  });
+
+  test("10. Go SDK direct CallOp bypass and runtime dependency fail check:boundaries", () => {
+    const root1 = createTempRepoCopy();
+    patchFile(
+      root1,
+      "sdks/go/client.go",
+      /return s\.Catalog\.Snapshot\(/,
+      'return s.Transport.CallOp(ctx, "snapshot", nil, nil) // ',
+    );
+    const c1 = runCmd(root1, ["bun", "scripts/check-boundaries.ts"]);
+    expect(c1.ok).toBe(false);
+    expect(c1.output).toContain("Direct CallOp() bypass");
+
+    const root2 = createTempRepoCopy();
+    patchFile(root2, "sdks/go/go.mod", /go 1\.22\n/, "go 1.22\n\nrequire example.com/dep v1.0.0\n");
+    const c2 = runCmd(root2, ["bun", "scripts/check-boundaries.ts"]);
+    expect(c2.ok).toBe(false);
+    expect(c2.output).toContain("Go SDK must declare zero runtime dependencies");
+  });
 });
