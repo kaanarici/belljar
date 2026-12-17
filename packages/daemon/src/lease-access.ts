@@ -3,6 +3,8 @@ import type * as Contracts from "@belljar/contracts";
 import { WS_CLOSE_CODES } from "@belljar/contracts";
 import type { EncryptedProfileStore, RuntimeSession } from "@belljar/runtime";
 import type { AuthenticatedApiKey, StoredGrantRecord } from "./actor-policy.ts";
+import { openEffectStore } from "./effect-gate.ts";
+import { type EffectStore, resolveEffectsDir } from "./effect-store.ts";
 import * as LeaseFiles from "./lease-files.ts";
 import { assertCdpAvailable, guardOwnerGateway } from "./lease-gateway.ts";
 import { type ControlParams, handleControl, ownedLease } from "./lease-grants.ts";
@@ -16,6 +18,13 @@ export { guardOwnerGateway };
  * Every entry point re-verifies the caller against the current lease generation before acting.
  */
 export class LeaseAccess {
+  #effects: EffectStore | undefined;
+  /** Opened on the first durable action so a daemon that never runs one never touches the effects dir. */
+  readonly effectStore = (): EffectStore => {
+    this.#effects ??= openEffectStore(resolveEffectsDir());
+    return this.#effects;
+  };
+
   constructor(
     private readonly ctx: Lease.LeaseContext,
     private readonly profileStore: EncryptedProfileStore | undefined,
@@ -119,9 +128,14 @@ export class LeaseAccess {
     clientVersion?: string;
     omitState?: boolean;
     auditLog?: Contracts.AccessAuditLog;
+    /** Run stream named by `x-belljar-effect-run`; with an idempotency key it makes `act` durable. */
+    effectRun?: string;
   }): Promise<Contracts.OpReply> {
     const { leaseId, generation, rawToken, request, idempotencyKey, clientVersion, omitState, auditLog } =
       params;
+    if (params.effectRun !== undefined && (params.effectRun.length > 96 || !idempotencyKey)) {
+      throw new DaemonHttpError(400, "invalid_argument", "effect_run_requires_idempotency_key");
+    }
     const grant = this.verifyGrant(rawToken, leaseId, ["session"]);
     const managed = ownedLease(this.ctx, leaseId, grant.principalId);
     if (!managed.readySettled || !managed.readyLease || !managed.runtime) {
@@ -154,6 +168,16 @@ export class LeaseAccess {
       ...(clientVersion !== undefined ? { clientVersion } : {}),
       ...(omitState ? { omitState: true } : {}),
       ...(auditLog ? { auditLog } : {}),
+      ...(params.effectRun
+        ? {
+            durable: {
+              store: this.effectStore,
+              project: grant.principalId ?? "local",
+              run: params.effectRun,
+              writer: { writer: `daemon:${this.ctx.bootId}`, inc: generation },
+            },
+          }
+        : {}),
       assertAuthorized,
     });
   }

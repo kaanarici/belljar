@@ -36,6 +36,17 @@ export interface ExecutorContext {
   humanize?: boolean | Contracts.HumanizeOptions;
   /** Persistent per-session pointer coordinates for smooth cross-action cursor paths. */
   pointerState?: PointerState;
+  /**
+   * Runs after target and interference checks, immediately before the first mutating input of a step.
+   * A durable caller prepares here and rechecks authority and target; a throw means nothing was sent.
+   */
+  beforeEffect?: (guard: EffectGuard) => Promise<void>;
+}
+
+export interface EffectGuard {
+  checkInterference: () => void;
+  /** Re-resolves the step's target once; throws an `ActionRefusalError` when it changed. */
+  recheckTarget?: () => Promise<void>;
 }
 
 export { type FrameScopedControl, isFrameScoped };

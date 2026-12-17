@@ -11,6 +11,7 @@ import {
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import { type RuntimeSession, runtimeCatalogHandlers } from "@belljar/runtime";
+import { type DurableActParams, runDurableAct } from "./effect-gate.ts";
 import {
   attachPreencodedJson,
   DaemonHttpError,
@@ -39,6 +40,8 @@ const READ_ALLOWED_OPS = new Set<Contracts.OpName>([
 ]);
 
 const FULL_ONLY_OPS = new Set<Contracts.OpName>(["controlEvaluateIsolated"]);
+
+export type DurableOp = Pick<DurableActParams, "store" | "project" | "run" | "writer">;
 
 const STATEFUL_SERIALIZED_OPS = new Set<Contracts.OpName>([
   "goto",
@@ -169,6 +172,8 @@ export class LeaseOpLane {
       grantId: string;
       capability: Contracts.ControlCapability;
       auditLog?: AccessAuditLog;
+      durable?: DurableOp;
+      assertAuthorized: () => void;
     },
   ): Promise<unknown> {
     if (isCatalogOpName(request.op)) {
@@ -195,6 +200,16 @@ export class LeaseOpLane {
         return await runtime.goto(request.args.url, request.args.options);
       }
       case "act": {
+        if (meta.durable && idempotencyKey) {
+          return await runDurableAct({
+            ...meta.durable,
+            key: idempotencyKey,
+            step: request.args.step,
+            options: request.args.options,
+            runtime,
+            assertAuthorized: meta.assertAuthorized,
+          });
+        }
         const opts = request.args.options ? { ...request.args.options } : undefined;
         if (idempotencyKey && opts && !opts.idempotencyKey) {
           opts.idempotencyKey = idempotencyKey;
@@ -343,6 +358,8 @@ export class LeaseOpLane {
     clientVersion?: string;
     omitState?: boolean;
     auditLog?: AccessAuditLog;
+    /** A keyed `act` on this run stream is decided by its durable records, never by this cache. */
+    durable?: DurableOp;
     assertAuthorized: () => void;
   }): Promise<Contracts.OpReply> {
     const {
@@ -358,6 +375,7 @@ export class LeaseOpLane {
       auditLog,
       assertAuthorized,
     } = params;
+    const durable = request.op === "act" && idempotencyKey ? params.durable : undefined;
 
     assertAuthorized();
 
@@ -381,7 +399,8 @@ export class LeaseOpLane {
       denied("capability_requires_full");
     }
 
-    const cacheKey = idempotencyKey ? `${generation}:${grantId}:${request.op}:${idempotencyKey}` : null;
+    const cacheKey =
+      idempotencyKey && !durable ? `${generation}:${grantId}:${request.op}:${idempotencyKey}` : null;
     const argsHash = cacheKey
       ? createHash("sha256").update(canonicalWireJson(request.args)).digest("hex")
       : "";
@@ -415,6 +434,8 @@ export class LeaseOpLane {
           grantId,
           capability,
           ...(auditLog ? { auditLog } : {}),
+          ...(durable ? { durable } : {}),
+          assertAuthorized,
         });
       } catch (error) {
         const mapped = mapRuntimeErrorToHttp(error);

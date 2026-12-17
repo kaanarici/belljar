@@ -36,6 +36,8 @@ export async function wireRequest<T>(
     headers?: Record<string, string>;
     body?: unknown;
     timeoutMs?: number;
+    /** Fresh connection: a reset reused socket can make fetch resend a request on its own. */
+    noReuse?: boolean;
   },
 ): Promise<{ ok: true; status: number; data: T } | WireFailure> {
   let res: Response;
@@ -55,6 +57,7 @@ export async function wireRequest<T>(
         ...(init.headers ?? {}),
       },
       redirect: "error",
+      ...(init.noReuse ? { keepalive: false } : {}),
       ...(ac ? { signal: ac.signal } : {}),
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
     });
@@ -89,6 +92,7 @@ export function requestOp<K extends OpName>(
   key: string,
   op: K,
   args: OpMap[K]["args"],
+  effectRun?: string,
 ) {
   return wireRequest<OpReply<K>>(`${endpoint}${HTTP_V1_ROUTES.leaseOps(handle)}`, {
     method: "POST",
@@ -98,7 +102,9 @@ export function requestOp<K extends OpName>(
       "idempotency-key": key,
       [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
       "x-belljar-state": "none",
+      ...(effectRun ? { "x-belljar-effect-run": effectRun, connection: "close" } : {}),
     },
+    ...(effectRun ? { noReuse: true } : {}),
     body: { op, args },
   });
 }

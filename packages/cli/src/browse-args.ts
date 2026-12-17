@@ -38,6 +38,10 @@ export function browseUsage(): string {
     "--read-only on open: only GET/HEAD/OPTIONS leave the browser; writes and WebSockets are refused.",
     "Stealth flags on open: --stealth, --persona <preset>, --geo <code>, --seed <v>, --locale <tag>, --timezone <tz>, --color-scheme <light|dark>, --humanize, --no-humanize, --humanize-speed <n>, --humanize-seed <n>",
     "Input override flags on click/hover/fill/type/press/scroll/act: --humanize, --no-humanize, --humanize-speed <n>, --humanize-seed <n>",
+    "Durable flags on click/fill/type/press/select/act: --key K [--run R] --expect-text T|--expect-url U",
+    "  (prepared on disk before input; a lost reply exits 4 and the same key never sends twice)",
+    "  effect [<key>] [--run R]           Read the durable record of a keyed action",
+    "  settle <key> --applied|--not-applied --proof TEXT [--run R]  Close a held keyed action",
     "Common options: --session NAME (default: default), --endpoint URL, --api-key-file <path>, --json",
   ].join("\n");
 }
@@ -50,7 +54,18 @@ export const command = (allowPositionals: boolean, options: CliOptionSpecMap = {
 });
 const positional = command(true);
 export const action = command(true, HUMANIZE_ACTION_CLI_OPTIONS);
-const input = command(true, { stdin: booleanFlag, ...HUMANIZE_ACTION_CLI_OPTIONS });
+const DURABLE_ACTION_CLI_OPTIONS = {
+  key: stringFlag,
+  run: stringFlag,
+  "expect-text": stringFlag,
+  "expect-url": stringFlag,
+};
+const durable = command(true, { ...HUMANIZE_ACTION_CLI_OPTIONS, ...DURABLE_ACTION_CLI_OPTIONS });
+const input = command(true, {
+  stdin: booleanFlag,
+  ...HUMANIZE_ACTION_CLI_OPTIONS,
+  ...DURABLE_ACTION_CLI_OPTIONS,
+});
 const outputFile = command(false, { out: stringFlag });
 const BROWSE_SUBCOMMAND_SPECS = {
   open: command(true, {
@@ -63,16 +78,23 @@ const BROWSE_SUBCOMMAND_SPECS = {
   snapshot: command(false, catalogCliOptionMap("snapshot")),
   watch: command(false, catalogCliOptionMap("watch")),
   goto: positional,
-  click: action,
+  click: durable,
   hover: action,
   fill: input,
   type: input,
-  select: positional,
-  press: action,
+  select: durable,
+  press: durable,
   scroll: action,
   back: command(false),
   forward: command(false),
-  act: action,
+  act: durable,
+  effect: command(true, { run: stringFlag }),
+  settle: command(true, {
+    run: stringFlag,
+    applied: booleanFlag,
+    "not-applied": booleanFlag,
+    proof: stringFlag,
+  }),
   screenshot: outputFile,
   tabs: positional,
   dialog: command(true, { text: stringFlag, persist: booleanFlag }),

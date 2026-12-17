@@ -30,9 +30,13 @@ export interface InputContext {
   checkInterference: () => void;
 }
 
-export async function guardInterference({ control, checkInterference }: InputContext) {
+export async function guardInterference(
+  { control, checkInterference, ctx }: InputContext,
+  recheckTarget?: () => Promise<void>,
+) {
   try {
     checkInterference();
+    await ctx.beforeEffect?.({ checkInterference, ...(recheckTarget ? { recheckTarget } : {}) });
   } catch (err) {
     await disconnectActionObserver(control);
     throw err;
@@ -46,14 +50,19 @@ export async function prepareGuardedTarget(
   { requireEnabled = true, requireHitTest = true } = {},
 ) {
   const { control, timeoutMs, expectedSnapshotId } = input;
-  const info = await prepareActionableTarget(control, target, {
-    timeoutMs,
+  const opts = {
     requireEnabled,
     requireHitTest,
     ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
+  };
+  const first = await prepareActionableTarget(control, target, { ...opts, timeoutMs });
+  if (!first.ok) throw new ActionRefusalError(first.reason, first.detail);
+  let info = first;
+  const checkInterference = await guardInterference(input, async () => {
+    const again = await prepareActionableTarget(control, target, { ...opts, timeoutMs: 0 });
+    if (!again.ok) throw new ActionRefusalError(again.reason, again.detail);
+    info = again;
   });
-  if (!info.ok) throw new ActionRefusalError(info.reason, info.detail);
-  const checkInterference = await guardInterference(input);
   return { info, checkInterference };
 }
 

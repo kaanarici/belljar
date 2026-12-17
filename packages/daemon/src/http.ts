@@ -14,6 +14,7 @@ import {
 import type { Server } from "bun";
 import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
 import { createDaemonSockets, type DaemonWsData } from "./daemon-sockets.ts";
+import { EFFECT_RUN_HEADER, EFFECTS_ROUTE, serveEffectRoute } from "./effect-route.ts";
 import { DaemonGraduatedReadStore } from "./graduated-reads.ts";
 import {
   assertAllowedRequestOrigin,
@@ -49,6 +50,7 @@ async function serveNodeRequest(
   formatPrometheusMetrics: () => string,
 ) {
   const path = url.pathname;
+  if (path.startsWith(EFFECTS_ROUTE)) return serveEffectRoute(req, path, auth, manager, requestId);
   // 1. Liveness, readiness, Prometheus metrics, health, and admin drain
   if (req.method === "GET" && path === HTTP_V1_ROUTES.livez) {
     return makeJsonResponse(200, { ok: true, state: manager.getNodeState() }, requestId);
@@ -249,6 +251,7 @@ async function serveLeaseRequest(
     const { request, negotiatedVersion } = decodeOpsBodyWithVersion(req, rawBody);
     const idempotencyKey = req.headers.get("idempotency-key")?.trim() || undefined;
     const omitState = req.headers.get("x-belljar-state") === "none";
+    const effectRun = req.headers.get(EFFECT_RUN_HEADER)?.trim() || undefined;
     const reply = await manager.access.dispatchOp({
       leaseId,
       generation,
@@ -258,6 +261,7 @@ async function serveLeaseRequest(
       ...(negotiatedVersion ? { clientVersion: negotiatedVersion } : {}),
       ...(omitState ? { omitState: true } : {}),
       ...(auditLog ? { auditLog } : {}),
+      ...(effectRun ? { effectRun } : {}),
     });
     return makeJsonResponse(
       200,

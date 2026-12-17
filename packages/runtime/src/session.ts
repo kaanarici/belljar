@@ -17,6 +17,8 @@ import type { SignedTrace } from "./trace-format.ts";
 import type { WatchEvent, WatchOptions } from "./watch.ts";
 import { SessionWatchJournal } from "./watch-journal.ts";
 
+type Durable = Pick<Executor.ExecutorContext, "beforeEffect">;
+
 export interface RuntimeSessionOptions {
   secretVault?: Contracts.SecretResolver;
   principalId?: string;
@@ -79,8 +81,9 @@ export class RuntimeSession extends SessionResources {
     return this.snapshotTracker.latestSnapshotId;
   }
 
-  private createExecutorContext(fusedSnapshot?: FusedSnapshotSlot): Executor.ExecutorContext {
+  private createExecutorContext(fusedSnapshot?: FusedSnapshotSlot, durable?: Durable) {
     return {
+      ...durable,
       ...(fusedSnapshot ? { fusedSnapshot } : {}),
       getLatestSnapshotId: () => this.snapshotTracker.latestSnapshotId,
       getHumanInteractionSeq: () => this._humanInteractionSeq,
@@ -360,7 +363,8 @@ export class RuntimeSession extends SessionResources {
     return streamWatchCatalog((args) => this.watchJournal.poll(args), options);
   }
 
-  act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
+  /** `durable.beforeEffect` runs right before the step's first mutating input (see `ExecutorContext`). */
+  act(step: Contracts.ActionStep, options?: Contracts.ActOptions, durable?: Durable) {
     return this.withActionTurn(async () => {
       if (this.handoffCtrl.state !== "active" && !options?.throwOnRefusal) {
         return refusedActReceipt(this.control, step, "controller_busy", "Session is paused for handoff");
@@ -376,7 +380,7 @@ export class RuntimeSession extends SessionResources {
         this.capture,
         step,
         options,
-        this.createExecutorContext(fused),
+        this.createExecutorContext(fused, durable),
       );
       if (receipt.url) this.lastUrl = receipt.url;
       const liveStatus = this.control.getLastMainDocumentStatus?.();

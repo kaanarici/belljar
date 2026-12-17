@@ -14,6 +14,7 @@ import {
 import { getTrimmedString } from "./args.ts";
 import { type BrowseRequest, browseUsage, parseBrowse } from "./browse-args.ts";
 import { retireCursor } from "./browse-daemon.ts";
+import { type DurableFlags, parseDurableFlags, runEffectCommand } from "./browse-effect.ts";
 import { openSession } from "./browse-open.ts";
 import * as Browse from "./browse-state.ts";
 import { parseJson, requestOp, wireExit } from "./browse-wire.ts";
@@ -33,6 +34,7 @@ export async function runBrowseCommand(argv: readonly string[]): Promise<number>
   const command = parseBrowse(argv);
   if (typeof command === "number") return command;
   if (command.sub === "open") return openSession(command);
+  if (command.sub === "effect" || command.sub === "settle") return runEffectCommand(command);
   return Browse.withFileLock(command.lockPath, 15000, () => useSession(command));
 }
 function createRunner(
@@ -45,10 +47,11 @@ function createRunner(
     op: K,
     args: Contracts.OpMap[K]["args"],
     isMutation: boolean,
+    durable?: DurableFlags,
   ): Promise<{ ok: true; reply: Contracts.OpReply<K> } | { ok: false; exitCode: number }> => {
     const payloadHash = createHash("sha256").update(canonicalWireJson({ op, args })).digest("hex");
-    let opKey: string = randomUUID();
-    if (isMutation) {
+    let opKey: string = durable?.key ?? randomUUID();
+    if (isMutation && !durable) {
       if (cursor.pendingOp && cursor.pendingOp.hash === payloadHash) {
         opKey = cursor.pendingOp.key;
       } else {
@@ -57,8 +60,14 @@ function createRunner(
       }
     }
 
-    const res = await requestOp(effectiveEndpoint, cursor, bearer, opKey, op, args);
+    const res = await requestOp(effectiveEndpoint, cursor, bearer, opKey, op, args, durable?.run);
     if (!res.ok) {
+      // A keyed action whose reply never arrived may have been sent: report it as unknown, never as failed.
+      if (durable && res.error === null)
+        return {
+          ok: false,
+          exitCode: fail("action_unknown_after_dispatch", res.message, Browse.EXIT_AMBIGUOUS),
+        };
       const code = res.error?.error.code;
       if (res.status === 410 || code === "lease_expired" || code === "lease_lost")
         Browse.clearSessionCursor(runtimeDir, sessionName);
@@ -171,7 +180,10 @@ async function useSession(command: BrowseRequest) {
   const humanizeCheck = parseHumanizeActionFlags(values);
   if (!humanizeCheck.ok) return badRequest(humanizeCheck.error);
   const humanizeOverride = humanizeCheck.value;
+  const durable = parseDurableFlags(values);
+  if (typeof durable === "string") return badRequest(durable);
   const actOptions = {
+    ...(durable ? { expect: durable.expect } : {}),
     ...(cursor.latestSnapshotId > 0 ? { snapshotId: cursor.latestSnapshotId } : {}),
     expectedHumanInteractionSeq: cursor.humanInteractionSeq,
     throwOnRefusal: false,
@@ -183,7 +195,7 @@ async function useSession(command: BrowseRequest) {
     describe: (r: Contracts.ActReceipt) => string,
   ): Promise<number> => {
     const sensitive = step.op === "fill" || step.op === "type";
-    const res = await runOp("act", { step, options: actOptions }, true);
+    const res = await runOp("act", { step, options: actOptions }, true, durable);
     if (!res.ok) return res.exitCode;
     const receipt = res.reply.value;
     if (receipt.effect === "refused" && receipt.evidence.reason === "stale_snapshot") {
