@@ -29,6 +29,7 @@ import {
   makeUnavailableError,
   type RouterWsData,
   readBodyCapped,
+  resolveCdpWsAuth,
   type WsProxyStats,
 } from "./proxy.ts";
 
@@ -284,15 +285,14 @@ function leaseRoute(
     const bootEpochChanged = Boolean(knownCap && knownCap.bootId !== routed.bootId);
 
     if (req.method === "GET" && subPath === "/cdp/ws") {
-      const bearer = extractBearer(req);
-      if (!bearer?.startsWith("belljar_g1_")) {
-        auditDeny("invalid_or_missing_grant", "unauthorized");
-        return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_or_missing_grant" });
+      const wsAuth = resolveCdpWsAuth(extractBearer(req), url, hostname);
+      if (!wsAuth.ok) {
+        auditDeny(wsAuth.reason, "unauthorized");
+        return makeRouterError(401, "unauthorized", requestId, { reason: wsAuth.reason });
       }
-      if (bootEpochChanged) {
+      if (bootEpochChanged)
         return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
-      }
-      if (srv.upgrade(req, { data: cdpUpgradeData(routed, bearer) })) return undefined;
+      if (srv.upgrade(req, { data: cdpUpgradeData(routed, wsAuth.auth) })) return undefined;
       return makeRouterError(400, "bad_request", requestId, { reason: "websocket_upgrade_required" });
     }
 

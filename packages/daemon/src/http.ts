@@ -13,6 +13,7 @@ import {
 } from "@belljar/contracts";
 import type { Server } from "bun";
 import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
+import { handleCdpRoute } from "./cdp-route.ts";
 import { createDaemonSockets, type DaemonWsData } from "./daemon-sockets.ts";
 import { EFFECT_RUN_HEADER, EFFECTS_ROUTE, serveEffectRoute } from "./effect-route.ts";
 import { DaemonGraduatedReadStore } from "./graduated-reads.ts";
@@ -270,13 +271,15 @@ async function serveLeaseRequest(
     );
   }
 
-  return serveLeaseResource(req, srv, leaseId, subPath, manager, requestId, toPublicWsOrigin);
+  return serveLeaseResource(req, srv, url, leaseId, subPath, origin, manager, requestId, toPublicWsOrigin);
 }
 async function serveLeaseResource(
   req: Request,
   srv: Server<DaemonWsData>,
+  url: URL,
   leaseId: string,
   subPath: string,
+  serverOrigin: string,
   manager: DaemonLeaseManager,
   requestId: string,
   toPublicWsOrigin: WsOrigin,
@@ -344,29 +347,20 @@ async function serveLeaseResource(
     return await handleLiveRoute(req, subPath, leaseId, manager, requestId);
   }
 
-  // 10. CDP Discovery & WebSocket Upgrade (accept optional trailing slash for Playwright connectOverCDP)
-  const normalizedSubPath = subPath.endsWith("/") && subPath.length > 1 ? subPath.slice(0, -1) : subPath;
-  if (
-    req.method === "GET" &&
-    (normalizedSubPath === "/cdp/json/version" ||
-      normalizedSubPath === "/cdp/json/list" ||
-      normalizedSubPath === "/cdp/json")
-  ) {
-    const { gateway } = await manager.access.getOrCreateCdpGateway(leaseId, requireBearer(req));
-    const publicWsUrl = `${toPublicWsOrigin(req)}${HTTP_V1_ROUTES.leaseCdpWs(leaseId)}`;
-    const payload =
-      normalizedSubPath === "/cdp/json/version"
-        ? await gateway.getVersionPayload(publicWsUrl)
-        : await gateway.getTargetListPayload(publicWsUrl);
-    return makeJsonResponse(200, payload, requestId);
-  }
-
-  if (req.method === "GET" && subPath === "/cdp/ws") {
-    const { gateway } = await manager.access.getOrCreateCdpGateway(leaseId, requireBearer(req));
-    const upgraded = srv.upgrade(req, { data: { gateway } });
-    if (upgraded) return undefined;
-    return makeErrorResponse(400, "bad_request", requestId, { reason: "websocket_upgrade_required" });
-  }
+  // 10. CDP Discovery & WebSocket Upgrade (shared discovery normalizer + loopback tickets)
+  const serverHost = new URL(serverOrigin).hostname;
+  const cdp = await handleCdpRoute(
+    req,
+    srv,
+    url,
+    leaseId,
+    subPath,
+    serverHost,
+    manager,
+    requestId,
+    toPublicWsOrigin,
+  );
+  if (cdp !== null) return cdp;
 
   return makeErrorResponse(404, "not_found", requestId, { reason: "route_not_found" });
 }

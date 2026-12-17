@@ -3,6 +3,8 @@ import { debuglog } from "node:util";
 import {
   CATALOG_VERSION_HEADER,
   HTTP_V1_ROUTES,
+  isLoopbackHost,
+  matchCdpDiscoveryPath,
   type WireErrorBody,
   type WireErrorCode,
 } from "@belljar/contracts";
@@ -274,6 +276,17 @@ function rewriteControlReplyForHandle(
     }
     obj.endpoint = endpoint;
   }
+  const ticketRaw = obj.ticket;
+  if (ticketRaw && typeof ticketRaw === "object" && !Array.isArray(ticketRaw)) {
+    const ticket = { ...(ticketRaw as Record<string, unknown>) };
+    if (typeof ticket.token === "string" && ticket.token.length > 0) {
+      const wsOrigin = publicOrigin.replace(/^http/i, "ws");
+      const qs = `?ticket=${encodeURIComponent(ticket.token)}`;
+      ticket.discoveryUrl = `${publicOrigin}${HTTP_V1_ROUTES.leaseCdpBase(handle)}${qs}`;
+      ticket.wsUrl = `${wsOrigin}${HTTP_V1_ROUTES.leaseCdpWs(handle)}${qs}`;
+    }
+    obj.ticket = ticket;
+  }
   return obj;
 }
 
@@ -296,7 +309,6 @@ const FORWARDED_RESPONSE_HEADERS = [
   "x-belljar-live-view",
   "content-disposition",
 ];
-const CDP_DISCOVERY_PATHS = new Set(["/cdp/json/version", "/cdp/json/list", "/cdp/json"]);
 
 /**
  * After an owner reboot (new bootId) its in-memory leases and grants are gone: a 404/410, or a 401
@@ -435,12 +447,19 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
   }
 
   // Rewrite webSocketDebuggerUrl on CDP discovery to router's public origin + signed handle
-  // (accept optional trailing slash for Playwright connectOverCDP)
-  const normalizedSubPath = subPath.endsWith("/") && subPath.length > 1 ? subPath.slice(0, -1) : subPath;
-  if (upstreamRes.ok && CDP_DISCOVERY_PATHS.has(normalizedSubPath)) {
+  // using the shared discovery path normalizer.
+  const discovery = matchCdpDiscoveryPath(subPath, "/cdp");
+  if (upstreamRes.ok && discovery) {
     const pub = params.publicOrigin();
     const wsProto = pub.protocol === "https:" ? "wss:" : "ws:";
-    const publicWsUrl = `${wsProto}//${pub.host}${HTTP_V1_ROUTES.leaseCdpWs(handle)}`;
+    const rawTicket = !req.headers.get("authorization")
+      ? params.url.searchParams.get("ticket")?.trim()
+      : undefined;
+    const ticketSuffix =
+      rawTicket && isLoopbackHost(pub.hostname) && isLoopbackHost(params.url.hostname)
+        ? `?ticket=${encodeURIComponent(rawTicket)}`
+        : "";
+    const publicWsUrl = `${wsProto}//${pub.host}${HTTP_V1_ROUTES.leaseCdpWs(handle)}${ticketSuffix}`;
     let json: unknown;
     try {
       json = await upstreamRes.json();
@@ -450,9 +469,9 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
         retryable: false,
       });
     }
-    if (normalizedSubPath === "/cdp/json/version" && json && typeof json === "object") {
+    if (discovery === "version" && json && typeof json === "object") {
       (json as Record<string, unknown>).webSocketDebuggerUrl = publicWsUrl;
-    } else if (normalizedSubPath !== "/cdp/json/version" && Array.isArray(json)) {
+    } else if (discovery === "list" && Array.isArray(json)) {
       for (const item of json) {
         if (item && typeof item === "object") {
           (item as Record<string, unknown>).webSocketDebuggerUrl = publicWsUrl;
@@ -474,6 +493,7 @@ export {
   cdpUpgradeData,
   createWsProxy,
   type RouterWsData,
+  resolveCdpWsAuth,
   type WsProxyLimits,
   type WsProxyStats,
 } from "./ws-proxy.ts";

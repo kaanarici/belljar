@@ -223,6 +223,20 @@ export class LeaseAccess {
     };
   }
 
+  async getOrCreateCdpGatewayByTicket(
+    leaseId: string,
+    rawTicket: string,
+  ): Promise<{ gateway: CdpGateway; grant: StoredGrantRecord }> {
+    const verified = this.ctx.auth.verifyCdpTicket(rawTicket, { leaseId });
+    if (!verified.ok) {
+      throw Lease.grantHttpError(verified.status, verified.reason, {
+        ...(verified.principalId ? { principalId: verified.principalId } : {}),
+        ...(verified.credentialId ? { credentialId: verified.credentialId } : {}),
+      });
+    }
+    return this.getOrCreateCdpGateway(leaseId, verified.grantToken);
+  }
+
   async getOrCreateCdpGateway(
     leaseId: string,
     rawToken: string,

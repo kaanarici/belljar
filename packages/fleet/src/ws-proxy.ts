@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { debuglog } from "node:util";
-import { HTTP_V1_ROUTES, WS_CLOSE_CODES } from "@belljar/contracts";
+import { HTTP_V1_ROUTES, isLoopbackHost, WS_CLOSE_CODES } from "@belljar/contracts";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 export interface RouterWsData {
   readonly upstreamUrl: string;
-  readonly authorization: string;
+  readonly authorization?: string;
   upstream?: WebSocket;
   connectTimer?: ReturnType<typeof setTimeout>;
   pingTimer?: ReturnType<typeof setTimeout>;
@@ -14,12 +14,30 @@ export interface RouterWsData {
   readonly pendingFrames: Array<{ payload: string | Uint8Array<ArrayBuffer>; byteLength: number }>;
 }
 
+/** Resolves CDP WebSocket auth on ingress: Bearer grant (`belljar_g1_`) or loopback ticket (`belljar_t1_`). */
+export function resolveCdpWsAuth(
+  bearer: string | undefined,
+  url: URL,
+  hostname: string,
+): { ok: true; auth: string | { ticket: string } } | { ok: false; reason: string } {
+  if (bearer?.startsWith("belljar_g1_")) return { ok: true, auth: bearer };
+  const rawTicket = !bearer ? url.searchParams.get("ticket")?.trim() : undefined;
+  if (rawTicket?.startsWith("belljar_t1_") && isLoopbackHost(hostname) && isLoopbackHost(url.hostname)) {
+    return { ok: true, auth: { ticket: rawTicket } };
+  }
+  return { ok: false, reason: rawTicket ? "invalid_ticket" : "invalid_or_missing_grant" };
+}
+
 /** Upgrade payload pinning a client CDP socket to the owning node's daemon-side lease socket. */
-export function cdpUpgradeData(owner: { origin: URL; leaseId: string }, grantBearer: string): RouterWsData {
+export function cdpUpgradeData(
+  owner: { origin: URL; leaseId: string },
+  auth: string | { ticket: string },
+): RouterWsData {
   const proto = owner.origin.protocol === "https:" ? "wss:" : "ws:";
+  const base = `${proto}//${owner.origin.host}${HTTP_V1_ROUTES.leaseCdpWs(owner.leaseId)}`;
   return {
-    upstreamUrl: `${proto}//${owner.origin.host}${HTTP_V1_ROUTES.leaseCdpWs(owner.leaseId)}`,
-    authorization: `Bearer ${grantBearer}`,
+    upstreamUrl: typeof auth === "string" ? base : `${base}?ticket=${encodeURIComponent(auth.ticket)}`,
+    ...(typeof auth === "string" ? { authorization: `Bearer ${auth}` } : {}),
     closed: false,
     pendingBytes: 0,
     pendingFrames: [],
@@ -73,9 +91,11 @@ export function createWsProxy(limits: WsProxyLimits): {
       stats.active += 1;
       stats.total += 1;
       const data = clientWs.data;
-      const upstream = new WebSocket(data.upstreamUrl, {
-        headers: { authorization: data.authorization },
-      } as unknown as string[]);
+      const upstream = data.authorization
+        ? new WebSocket(data.upstreamUrl, {
+            headers: { authorization: data.authorization },
+          } as unknown as string[])
+        : new WebSocket(data.upstreamUrl);
       data.upstream = upstream;
 
       data.connectTimer = setTimeout(() => {

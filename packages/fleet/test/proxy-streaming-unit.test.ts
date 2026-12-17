@@ -144,6 +144,64 @@ test("/control and /cdp/json rewrites still map onto the signed handle", async (
     Response.json([{ id: "t", webSocketDebuggerUrl: "ws://node/page" }]),
   ).response;
   expect(await list.json()).toEqual([{ id: "t", webSocketDebuggerUrl: publicWs }]);
+
+  // Loopback /control ticket URLs rewrite onto the signed handle, and loopback discovery preserves ?ticket=
+  const loopControl = await forwardLeaseRequest({
+    req: new Request(`http://127.0.0.1:9000/v1/leases/${HANDLE}/control`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    }),
+    url: new URL(`http://127.0.0.1:9000/v1/leases/${HANDLE}/control`),
+    requestId: "req-loop-ctl",
+    handle: HANDLE,
+    subPath: "/control",
+    owner: { origin: new URL("http://127.0.0.1:9999"), leaseId: DAEMON_LEASE },
+    daemonAuth: null,
+    bootEpochChanged: false,
+    maxBodyBytes: 64 * 1024,
+    fetch: (async () =>
+      Response.json({
+        leaseId: DAEMON_LEASE,
+        endpoint: { scope: "cdp_owner", leaseId: DAEMON_LEASE },
+        ticket: {
+          token: "belljar_t1_tk1_sig",
+          expiresAtMs: 12345,
+          discoveryUrl: `http://127.0.0.1:9999/v1/leases/${DAEMON_LEASE}/cdp?ticket=belljar_t1_tk1_sig`,
+          wsUrl: `ws://127.0.0.1:9999/v1/leases/${DAEMON_LEASE}/cdp/ws?ticket=belljar_t1_tk1_sig`,
+        },
+      })) as unknown as typeof fetch,
+    publicOrigin: () => new URL("http://127.0.0.1:9000"),
+  });
+  const loopJson = (await loopControl.json()) as { ticket: { discoveryUrl: string; wsUrl: string } };
+  expect(loopJson.ticket.discoveryUrl).toBe(
+    `http://127.0.0.1:9000${HTTP_V1_ROUTES.leaseCdpBase(HANDLE)}?ticket=belljar_t1_tk1_sig`,
+  );
+  expect(loopJson.ticket.wsUrl).toBe(
+    `ws://127.0.0.1:9000${HTTP_V1_ROUTES.leaseCdpWs(HANDLE)}?ticket=belljar_t1_tk1_sig`,
+  );
+
+  const loopVer = await forwardLeaseRequest({
+    req: new Request(`http://127.0.0.1:9000/v1/leases/${HANDLE}/cdp/json/version/?ticket=belljar_t1_tk1_sig`),
+    url: new URL(`http://127.0.0.1:9000/v1/leases/${HANDLE}/cdp/json/version/?ticket=belljar_t1_tk1_sig`),
+    requestId: "req-loop-ver",
+    handle: HANDLE,
+    subPath: "/cdp/json/version/",
+    owner: { origin: new URL("http://127.0.0.1:9999"), leaseId: DAEMON_LEASE },
+    daemonAuth: null,
+    bootEpochChanged: false,
+    maxBodyBytes: 64 * 1024,
+    fetch: (async () =>
+      Response.json({
+        Browser: "Chrome/159",
+        webSocketDebuggerUrl: `ws://127.0.0.1:9999/v1/leases/${DAEMON_LEASE}/cdp/ws?ticket=belljar_t1_tk1_sig`,
+      })) as unknown as typeof fetch,
+    publicOrigin: () => new URL("http://127.0.0.1:9000"),
+  });
+  expect(await loopVer.json()).toEqual({
+    Browser: "Chrome/159",
+    webSocketDebuggerUrl: `ws://127.0.0.1:9000${HTTP_V1_ROUTES.leaseCdpWs(HANDLE)}?ticket=belljar_t1_tk1_sig`,
+  });
 });
 
 test("bootEpochChanged maps dead-boot replies to 410 and streams the rest untouched", async () => {

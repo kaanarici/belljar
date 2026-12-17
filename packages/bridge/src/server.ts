@@ -1,7 +1,11 @@
+import { randomBytes } from "node:crypto";
 import {
   type BrowserControl,
   type ControlRole,
   hashScopedToken,
+  MAX_CDP_TICKET_TTL_MS,
+  MIN_CDP_TICKET_TTL_MS,
+  matchCdpDiscoveryPath,
   safeTokenHashEqual,
   WIRE_LIMITS,
 } from "@belljar/contracts";
@@ -50,6 +54,13 @@ export interface CdpBridgeServerOptions {
   onAudit?: (event: CdpBridgeAuditEvent) => void;
 }
 
+export interface CdpBridgeTicket {
+  readonly token: string;
+  readonly expiresAtMs: number;
+  readonly httpUrl: string;
+  readonly wsUrl: string;
+}
+
 export interface CdpBridgeServer {
   readonly leaseId: string;
   readonly generation: number;
@@ -59,20 +70,31 @@ export interface CdpBridgeServer {
   readonly wsUrl: string;
   readonly isClosed: boolean;
   readonly activeConnections: number;
+  issueTicket(ttlMs?: number): CdpBridgeTicket;
   revoke(reason?: string): void;
   close(): Promise<void>;
 }
 
 interface BridgeSocketData {
-  readonly rawToken: string;
+  readonly rawToken?: string;
+  readonly ticketId?: string;
 }
 
 type BridgeSocket = ServerWebSocket<BridgeSocketData>;
 
-type AccessResult = { ok: true; rawToken: string } | { ok: false; status: 401 | 403; reason: string };
+type AccessResult =
+  | { ok: true; rawToken?: string; ticketId?: string; rawTicket?: string }
+  | { ok: false; status: 401 | 403 | 410; reason: string };
 
 /** Local bridge close code for revocation, lease end and deadline (kept for existing clients). */
 const BRIDGE_CLOSED = 4001;
+const DEFAULT_BRIDGE_TICKET_TTL_MS = 30_000;
+
+interface StoredBridgeTicket {
+  readonly id: string;
+  readonly hash: string;
+  readonly expiresAtMs: number;
+}
 
 function extractRawToken(req: Request, url: URL): string | undefined {
   const bearer = req.headers
@@ -163,6 +185,99 @@ function createVerifier(
     return { ok: true, rawToken };
   };
 }
+function createBridgeTicketStore(
+  verifyBridgeActive: () => { ok: true } | { ok: false; status: 403; reason: string },
+  deadlineMs: number,
+) {
+  const tickets = new Map<string, StoredBridgeTicket>();
+  return {
+    issue(httpUrl: string, wsUrl: string, ttlMs = DEFAULT_BRIDGE_TICKET_TTL_MS): CdpBridgeTicket {
+      const active = verifyBridgeActive();
+      if (!active.ok) throw new Error(`Cannot issue ticket: ${active.reason}`);
+      const clampedTtl = Math.min(MAX_CDP_TICKET_TTL_MS, Math.max(MIN_CDP_TICKET_TTL_MS, Math.floor(ttlMs)));
+      const now = Date.now();
+      for (const [k, rec] of tickets) if (now > rec.expiresAtMs) tickets.delete(k);
+      const id = randomBytes(8).toString("hex");
+      const secret = randomBytes(24).toString("base64url");
+      const token = `belljar_t1_${id}_${secret}`;
+      const expiresAtMs = Math.min(deadlineMs, now + clampedTtl);
+      tickets.set(id, { id, hash: hashScopedToken(token), expiresAtMs });
+      const qs = `?ticket=${encodeURIComponent(token)}`;
+      return { token, expiresAtMs, httpUrl: `${httpUrl}${qs}`, wsUrl: `${wsUrl}${qs}` };
+    },
+    verify(rawTicket: string): AccessResult {
+      const active = verifyBridgeActive();
+      if (!active.ok) return active;
+      if (rawTicket.startsWith("belljar_sk_")) {
+        return { ok: false, status: 401, reason: "api_key_in_url_forbidden" };
+      }
+      if (!rawTicket.startsWith("belljar_t1_")) {
+        return { ok: false, status: 401, reason: "invalid_ticket_format" };
+      }
+      const rest = rawTicket.slice("belljar_t1_".length);
+      const sep = rest.indexOf("_");
+      if (sep <= 0) return { ok: false, status: 401, reason: "invalid_ticket_format" };
+      const id = rest.slice(0, sep);
+      const stored = tickets.get(id);
+      if (!stored || !safeTokenHashEqual(stored.hash, hashScopedToken(rawTicket))) {
+        return { ok: false, status: 401, reason: "invalid_ticket" };
+      }
+      if (Date.now() > stored.expiresAtMs) {
+        tickets.delete(id);
+        return { ok: false, status: 410, reason: "ticket_expired" };
+      }
+      return { ok: true, ticketId: id, rawTicket };
+    },
+    clear(): void {
+      tickets.clear();
+    },
+  };
+}
+
+function createBridgeFetchHandler(params: {
+  options: CdpBridgeServerOptions;
+  cdpPath: string;
+  getWsUrl: () => string;
+  gateway: Awaited<ReturnType<typeof createCdpGateway<BridgeSocket>>>;
+  verifyRequest: (req: Request, url: URL) => AccessResult;
+  emitAudit: (event: Omit<CdpBridgeAuditEvent, "leaseId" | "generation" | "role" | "atMs">) => void;
+}) {
+  const { options, cdpPath, getWsUrl, gateway, verifyRequest, emitAudit } = params;
+  return async (req: Request, srv: Server<BridgeSocketData>): Promise<Response | undefined> => {
+    const url = new URL(req.url);
+    const safePath = redactBridgeUrl(`${url.pathname}${url.search}`);
+    const access = verifyRequest(req, url);
+    if (!access.ok) {
+      emitAudit({ type: "http_rejected", path: safePath, reason: access.reason });
+      return jsonHttpResponse({ error: "unauthorized", reason: access.reason }, access.status);
+    }
+    const discovery = req.method === "GET" ? matchCdpDiscoveryPath(url.pathname) : null;
+    if (discovery) {
+      const baseWs = getWsUrl();
+      const targetWsUrl = access.rawTicket
+        ? `${baseWs}?ticket=${encodeURIComponent(access.rawTicket)}`
+        : baseWs;
+      return jsonHttpResponse(
+        discovery === "version"
+          ? await gateway.getVersionPayload(targetWsUrl)
+          : await gateway.getTargetListPayload(targetWsUrl),
+      );
+    }
+    if (url.pathname === cdpPath) {
+      if (options.role === "owner" && gateway.activeConnections > 0) {
+        emitAudit({ type: "http_rejected", path: safePath, reason: "owner_already_connected" });
+        return jsonHttpResponse({ error: "conflict", reason: "owner_already_connected" }, 409);
+      }
+      const socketData: BridgeSocketData = access.ticketId
+        ? { ticketId: access.ticketId }
+        : { rawToken: access.rawToken ?? "" };
+      if (srv.upgrade(req, { data: socketData })) return undefined;
+      return jsonHttpResponse({ error: "upgrade_required" }, 426);
+    }
+    return jsonHttpResponse({ error: "not_found" }, 404);
+  };
+}
+
 export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Promise<CdpBridgeServer> {
   const handle = requireBridge(options);
 
@@ -185,6 +300,27 @@ export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Pr
   };
 
   const verifyAccess = createVerifier(options, handle, deadlineMs, () => closed || revoked);
+  const verifyBridgeActive = (): { ok: true } | { ok: false; status: 403; reason: string } => {
+    if (closed || revoked) return { ok: false, status: 403, reason: "bridge_revoked" };
+    if (Date.now() > deadlineMs) return { ok: false, status: 403, reason: "lease_expired" };
+    try {
+      handle.assertControlActive();
+    } catch {
+      return { ok: false, status: 403, reason: "lease_inactive" };
+    }
+    return { ok: true };
+  };
+  const ticketStore = createBridgeTicketStore(verifyBridgeActive, deadlineMs);
+
+  const verifyRequest = (req: Request, url: URL): AccessResult => {
+    const rawTicket = url.searchParams.get("ticket")?.trim();
+    if (rawTicket && !req.headers.get("authorization")) return ticketStore.verify(rawTicket);
+    const rawToken = extractRawToken(req, url);
+    if (rawToken?.startsWith("belljar_sk_") && url.searchParams.has("token")) {
+      return { ok: false, status: 401, reason: "api_key_in_url_forbidden" };
+    }
+    return verifyAccess(rawToken);
+  };
 
   const gateway = await createCdpGateway<BridgeSocket>({
     control: options.control,
@@ -193,8 +329,8 @@ export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Pr
     role: options.role,
     endedCloseCode: BRIDGE_CLOSED,
     verifyActive: (ws) => {
-      const access = verifyAccess(ws.data.rawToken);
-      return access.ok ? { ok: true } : { ok: false, closeCode: BRIDGE_CLOSED, reason: access.reason };
+      const check = ws.data.ticketId ? verifyBridgeActive() : verifyAccess(ws.data.rawToken);
+      return check.ok ? { ok: true } : { ok: false, closeCode: BRIDGE_CLOSED, reason: check.reason };
     },
     ...(options.allowRawRuntimeEnable ? { allowRawRuntimeEnable: true } : {}),
     ...(options.allowedDownloadDir ? { allowedDownloadDir: options.allowedDownloadDir } : {}),
@@ -211,6 +347,7 @@ export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Pr
     if (closed) return;
     closed = true;
     revoked = true;
+    ticketStore.clear();
     clearTimeout(deadlineTimer);
     unsubscribeControlClose();
     gateway.close(BRIDGE_CLOSED, reason);
@@ -225,35 +362,18 @@ export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Pr
   );
 
   const cdpPath = `/cdp/${options.leaseId}`;
+  let wsUrl = "";
   server = Bun.serve<BridgeSocketData>({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(req, srv): Promise<Response | undefined> {
-      const url = new URL(req.url);
-      const safePath = redactBridgeUrl(`${url.pathname}${url.search}`);
-      const access = verifyAccess(extractRawToken(req, url));
-      if (!access.ok) {
-        emitAudit({ type: "http_rejected", path: safePath, reason: access.reason });
-        return jsonHttpResponse({ error: "unauthorized", reason: access.reason }, access.status);
-      }
-
-      const path = url.pathname.length > 1 ? url.pathname.replace(/\/$/, "") : url.pathname;
-      if (req.method === "GET" && path === "/json/version") {
-        return jsonHttpResponse(await gateway.getVersionPayload(wsUrl));
-      }
-      if (req.method === "GET" && (path === "/json/list" || path === "/json")) {
-        return jsonHttpResponse(await gateway.getTargetListPayload(wsUrl));
-      }
-      if (url.pathname === cdpPath) {
-        if (options.role === "owner" && gateway.activeConnections > 0) {
-          emitAudit({ type: "http_rejected", path: safePath, reason: "owner_already_connected" });
-          return jsonHttpResponse({ error: "conflict", reason: "owner_already_connected" }, 409);
-        }
-        if (srv.upgrade(req, { data: { rawToken: access.rawToken } })) return undefined;
-        return jsonHttpResponse({ error: "upgrade_required" }, 426);
-      }
-      return jsonHttpResponse({ error: "not_found" }, 404);
-    },
+    fetch: createBridgeFetchHandler({
+      options,
+      cdpPath,
+      getWsUrl: () => wsUrl,
+      gateway,
+      verifyRequest,
+      emitAudit,
+    }),
     websocket: {
       // Transport ceiling only: the gateway refuses frames over MAX_CDP_FRAME_BYTES with BACKPRESSURE.
       maxPayloadLength: 2 * WIRE_LIMITS.MAX_CDP_FRAME_BYTES,
@@ -273,7 +393,7 @@ export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Pr
 
   const port = server.port ?? 0;
   const httpUrl = `http://127.0.0.1:${port}`;
-  const wsUrl = `ws://127.0.0.1:${port}${cdpPath}`;
+  wsUrl = `ws://127.0.0.1:${port}${cdpPath}`;
 
   return {
     leaseId: options.leaseId,
@@ -288,8 +408,10 @@ export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Pr
     get activeConnections(): number {
       return gateway.activeConnections;
     },
+    issueTicket: (ttlMs?: number) => ticketStore.issue(httpUrl, wsUrl, ttlMs),
     revoke(reason = "Token revoked"): void {
       revoked = true;
+      ticketStore.clear();
       gateway.revokeAll(BRIDGE_CLOSED, reason);
     },
     close(): Promise<void> {

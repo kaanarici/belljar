@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { debuglog } from "node:util";
 import { ActionRefusalError, type ControlRole, WS_CLOSE_CODES } from "@belljar/contracts";
 import { CdpProtocolError } from "@belljar/engine";
 import type { WriterTicket } from "@belljar/engine/internal";
@@ -6,6 +7,11 @@ import { createChannel, type GatewayChannel, socketChannel, subscribe } from "./
 import type { CdpGateway, CdpGatewayOptions, CdpGatewaySocket, ConnectionState } from "./gateway-protocol.ts";
 import { commandParams, parseCommand } from "./gateway-protocol.ts";
 import { CDP_FORBIDDEN_ERROR_CODE, DRIVER_READS, evaluateCdpPolicy } from "./policy.ts";
+import {
+  dispatchTargetReadCommand,
+  dispatchTargetWriteCommand,
+  type TargetCommand,
+} from "./target-commands.ts";
 
 export type {
   CdpGateway,
@@ -94,13 +100,6 @@ async function handleMessage<S extends CdpGatewaySocket>(
     ticket?.[Symbol.dispose]();
   }
 }
-interface TargetCommand<S extends CdpGatewaySocket> {
-  conn: ConnectionState<S>;
-  id: number | undefined;
-  method: string;
-  params: Record<string, unknown> | undefined;
-  requestedSessionId: string | undefined;
-}
 
 async function dispatchCommand<S extends CdpGatewaySocket>(
   channel: GatewayChannel<S>,
@@ -108,196 +107,10 @@ async function dispatchCommand<S extends CdpGatewaySocket>(
   effectiveParams: Record<string, unknown> | undefined,
   targetScope: "browser" | "session",
 ) {
-  const { conn, id, method, params, requestedSessionId } = command;
-  switch (method) {
-    case "Target.getTargets": {
-      const infos: Record<string, unknown>[] = [];
-      for (const sid of channel.ownedSessionIds) {
-        try {
-          const res = await channel.handle.dispatchGuardedCdp<{ targetInfo?: Record<string, unknown> }>(
-            "Target.getTargetInfo",
-            undefined,
-            { scope: "session", sessionId: sid },
-          );
-          if (res.targetInfo) infos.push(res.targetInfo);
-        } catch {
-          // ignore closed target
-        }
-      }
-      if (infos.length === 0) {
-        infos.push(await channel.refreshPrimaryTargetInfo());
-      }
-      const post = channel.checkActive(conn.socket);
-      if (!post.ok) {
-        channel.closeConnection(conn, post.closeCode, post.reason);
-        return;
-      }
-      channel.sendJsonRpcResult(conn, id, { targetInfos: infos }, requestedSessionId);
-      return;
-    }
+  if (await dispatchTargetReadCommand(channel, command)) return;
+  if (await dispatchTargetWriteCommand(channel, command)) return;
 
-    case "Target.getTargetInfo": {
-      const requestedTargetId = typeof params?.targetId === "string" ? params.targetId : undefined;
-      const targetSessionId = requestedTargetId
-        ? channel.ownedTargetToSession.get(requestedTargetId)
-        : (requestedSessionId ?? channel.primary.sessionId);
-      if (!targetSessionId || !channel.ownedSessionIds.has(targetSessionId)) {
-        channel.sendJsonRpcError(
-          conn,
-          id,
-          CDP_FORBIDDEN_ERROR_CODE,
-          "Target is not owned by this lease",
-          requestedSessionId,
-        );
-        return;
-      }
-      const info = await channel.handle.dispatchGuardedCdp<Record<string, unknown>>(
-        "Target.getTargetInfo",
-        undefined,
-        { scope: "session", sessionId: targetSessionId },
-      );
-      channel.sendJsonRpcResult(conn, id, info, requestedSessionId);
-      return;
-    }
-
-    case "Target.getBrowserContexts": {
-      channel.sendJsonRpcResult(conn, id, { browserContextIds: [] }, requestedSessionId);
-      return;
-    }
-
-    case "Target.setAutoAttach": {
-      if (requestedSessionId) {
-        if (!channel.ownedSessionIds.has(requestedSessionId)) {
-          channel.sendJsonRpcError(
-            conn,
-            id,
-            CDP_FORBIDDEN_ERROR_CODE,
-            "Session is not owned by this lease",
-            requestedSessionId,
-          );
-          return;
-        }
-        // Session-scoped Target.setAutoAttach (e.g. Playwright page attach): acknowledge
-        // without re-emitting Target.attachedToTarget for the primary session.
-        channel.sendJsonRpcResult(conn, id, {}, requestedSessionId);
-        return;
-      }
-      const autoAttach = Boolean(params?.autoAttach);
-      const flatten = params?.flatten !== false;
-      conn.flattenedAutoAttach = autoAttach && flatten;
-      if (autoAttach) {
-        const targetInfo = await channel.refreshPrimaryTargetInfo();
-        channel.sendSafe(
-          conn,
-          JSON.stringify({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: channel.primary.sessionId,
-              targetInfo,
-              waitingForDebugger: false,
-            },
-          }),
-        );
-      }
-      channel.sendJsonRpcResult(conn, id, {}, requestedSessionId);
-      return;
-    }
-
-    case "Target.attachToTarget": {
-      const targetId = typeof params?.targetId === "string" ? params.targetId : "";
-      const mappedSessionId = channel.ownedTargetToSession.get(targetId);
-      if (!mappedSessionId) {
-        channel.sendJsonRpcError(
-          conn,
-          id,
-          CDP_FORBIDDEN_ERROR_CODE,
-          "Target is not owned by this lease",
-          requestedSessionId,
-        );
-        return;
-      }
-      conn.flattenedAutoAttach = true;
-      channel.sendJsonRpcResult(conn, id, { sessionId: mappedSessionId }, requestedSessionId);
-      return;
-    }
-
-    case "Target.detachFromTarget": {
-      channel.sendJsonRpcResult(conn, id, {}, requestedSessionId);
-      return;
-    }
-    default:
-      return dispatchToBrowser(channel, command, effectiveParams, targetScope);
-  }
-}
-async function dispatchToBrowser<S extends CdpGatewaySocket>(
-  channel: GatewayChannel<S>,
-  { conn, id, method, params, requestedSessionId }: TargetCommand<S>,
-  effectiveParams: Record<string, unknown> | undefined,
-  targetScope: "browser" | "session",
-) {
-  switch (method) {
-    case "Target.createTarget": {
-      const created = await channel.handle.dispatchGuardedCdp<{ targetId: string }>(
-        "Target.createTarget",
-        { url: typeof params?.url === "string" ? params.url : "about:blank" },
-        { scope: "browser" },
-      );
-      const attached = await channel.handle.dispatchGuardedCdp<{ sessionId: string }>(
-        "Target.attachToTarget",
-        { targetId: created.targetId, flatten: true },
-        { scope: "browser" },
-      );
-      channel.ownedSessionIds.add(attached.sessionId);
-      channel.ownedTargetToSession.set(created.targetId, attached.sessionId);
-      channel.sendJsonRpcResult(conn, id, { targetId: created.targetId }, requestedSessionId);
-      return;
-    }
-
-    case "Target.closeTarget": {
-      const targetId = typeof params?.targetId === "string" ? params.targetId : "";
-      const mappedSessionId = channel.ownedTargetToSession.get(targetId);
-      if (!mappedSessionId || mappedSessionId === channel.primary.sessionId) {
-        channel.sendJsonRpcError(
-          conn,
-          id,
-          CDP_FORBIDDEN_ERROR_CODE,
-          "Cannot close foreign or primary lease target",
-          requestedSessionId,
-        );
-        return;
-      }
-      const closedRes = await channel.handle.dispatchGuardedCdp<Record<string, unknown>>(
-        "Target.closeTarget",
-        { targetId },
-        { scope: "browser" },
-      );
-      channel.ownedTargetToSession.delete(targetId);
-      channel.ownedSessionIds.delete(mappedSessionId);
-      channel.sendJsonRpcResult(conn, id, closedRes, requestedSessionId);
-      return;
-    }
-
-    case "Target.activateTarget": {
-      const targetId = typeof params?.targetId === "string" ? params.targetId : "";
-      if (!channel.ownedTargetToSession.has(targetId)) {
-        channel.sendJsonRpcError(
-          conn,
-          id,
-          CDP_FORBIDDEN_ERROR_CODE,
-          "Target is not owned by this lease",
-          requestedSessionId,
-        );
-        return;
-      }
-      const res = await channel.handle.dispatchGuardedCdp<Record<string, unknown>>(
-        "Target.activateTarget",
-        { targetId },
-        { scope: "browser" },
-      );
-      channel.sendJsonRpcResult(conn, id, res, requestedSessionId);
-      return;
-    }
-  }
+  const { conn, id, method, requestedSessionId } = command;
   if (targetScope === "browser") {
     const res = await channel.handle.dispatchGuardedCdp<Record<string, unknown>>(method, effectiveParams, {
       scope: "browser",
@@ -328,6 +141,16 @@ async function dispatchToBrowser<S extends CdpGatewaySocket>(
     sessionId: resolvedSessionId,
     ...(method === "Runtime.enable" && channel.allowRawRuntimeEnable ? { allowRawRuntimeEnable: true } : {}),
   });
+  if (method === "Page.bringToFront" && resolvedSessionId !== channel.primary.sessionId) {
+    for (const [tid, sid] of channel.ownedTargetToSession) {
+      if (sid === resolvedSessionId) {
+        await channel.handle.switchTab(tid).catch(() => {
+          debuglog("belljar")(`cdp-gateway: switchTab failed after Page.bringToFront (${tid})`);
+        });
+        break;
+      }
+    }
+  }
   const post = channel.checkActive(conn.socket);
   if (!post.ok) {
     channel.closeConnection(conn, post.closeCode, post.reason);
@@ -335,6 +158,7 @@ async function dispatchToBrowser<S extends CdpGatewaySocket>(
   }
   channel.sendJsonRpcResult(conn, id, res, requestedSessionId);
 }
+
 export async function createCdpGateway<S extends CdpGatewaySocket = CdpGatewaySocket>(
   options: CdpGatewayOptions<S>,
 ): Promise<CdpGateway<S>> {
@@ -365,7 +189,7 @@ export async function createCdpGateway<S extends CdpGatewaySocket = CdpGatewaySo
         if (ver.userAgent) userAgent = ver.userAgent;
         if (ver.protocolVersion) protocolVersion = ver.protocolVersion;
       } catch {
-        // use cached version metadata
+        debuglog("belljar")("cdp-gateway: Browser.getVersion unavailable");
       }
       return {
         Browser: product,
@@ -375,16 +199,14 @@ export async function createCdpGateway<S extends CdpGatewaySocket = CdpGatewaySo
       };
     },
     async getTargetListPayload(publicWsUrl: string): Promise<Array<Record<string, unknown>>> {
-      const targetInfo = await channel.refreshPrimaryTargetInfo();
-      return [
-        {
-          id: String(targetInfo.targetId ?? channel.primary.targetId),
-          type: String(targetInfo.type ?? "page"),
-          title: String(targetInfo.title ?? ""),
-          url: String(targetInfo.url ?? "about:blank"),
-          webSocketDebuggerUrl: publicWsUrl,
-        },
-      ];
+      const infos = await channel.syncOwnedTargets();
+      return infos.map((targetInfo) => ({
+        id: String(targetInfo.targetId ?? channel.primary.targetId),
+        type: String(targetInfo.type ?? "page"),
+        title: String(targetInfo.title ?? ""),
+        url: String(targetInfo.url ?? "about:blank"),
+        webSocketDebuggerUrl: publicWsUrl,
+      }));
     },
     attachSocket(socket: S, roleOverride?: ControlRole) {
       const active = channel.checkActive(socket);
@@ -396,6 +218,9 @@ export async function createCdpGateway<S extends CdpGatewaySocket = CdpGatewaySo
         socket,
         role,
         flattenedAutoAttach: false,
+        discoverTargets: false,
+        notifiedDiscovered: new Set<string>(),
+        notifiedAttached: new Set<string>(),
         inFlight: 0,
         closed: false,
         turn: channel.handle.writers.turn,

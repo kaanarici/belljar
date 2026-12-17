@@ -18,6 +18,7 @@ const OBSERVER_READ_ONLY_METHODS = new Set<string>([
   "Target.getTargets",
   "Target.getTargetInfo",
   "Target.getBrowserContexts",
+  "Target.setDiscoverTargets",
   "Page.getFrameTree",
   "Page.getLayoutMetrics",
   "Page.getNavigationHistory",
@@ -92,6 +93,7 @@ const OWNER_ALLOWED_TARGET_METHODS = new Set<string>([
   "Target.getTargets",
   "Target.getTargetInfo",
   "Target.getBrowserContexts",
+  "Target.setDiscoverTargets",
   "Target.attachToTarget",
   "Target.detachFromTarget",
   "Target.setAutoAttach",
@@ -163,6 +165,17 @@ export function evaluateCdpPolicy(
     return deny(
       'CDP method "Runtime.enable" is disabled on this quiet CDP bridge (set allowRawRuntimeEnable: true to opt in)',
     );
+  }
+
+  if (method === "Audits.enable" || method === "Performance.enable") {
+    if (options.allowRawRuntimeEnable) {
+      return { allowed: true, targetScope: "session" };
+    }
+    return deny(`CDP method "${method}" is disabled on this quiet CDP bridge (requires compat mode)`);
+  }
+
+  if (domain === "Extensions") {
+    return deny(`extension_confinement_unavailable: CDP method "${method}" requires confined extension mode`);
   }
 
   if (BLOCKED_DOMAINS.has(domain) || BLOCKED_METHODS.has(method)) {
@@ -240,7 +253,7 @@ export function isObserverAllowedEvent(method: string): boolean {
 export function redactBridgeUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl, "http://127.0.0.1");
-    for (const key of ["token", "access_token", "auth", "key", "secret"]) {
+    for (const key of ["token", "ticket", "access_token", "auth", "key", "secret"]) {
       if (parsed.searchParams.has(key)) {
         parsed.searchParams.set(key, "[REDACTED]");
       }
@@ -252,6 +265,6 @@ export function redactBridgeUrl(rawUrl: string): string {
       ? parsed.toString()
       : `${parsed.pathname}${parsed.search}`;
   } catch {
-    return rawUrl.replace(/([?&](?:token|access_token|auth|key|secret)=)[^&#]*/gi, "$1[REDACTED]");
+    return rawUrl.replace(/([?&](?:token|ticket|access_token|auth|key|secret)=)[^&#]*/gi, "$1[REDACTED]");
   }
 }

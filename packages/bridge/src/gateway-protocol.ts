@@ -36,6 +36,9 @@ export interface ConnectionState<S extends CdpGatewaySocket> {
   readonly socket: S;
   readonly role: ControlRole;
   flattenedAutoAttach: boolean;
+  discoverTargets: boolean;
+  readonly notifiedDiscovered: Set<string>;
+  readonly notifiedAttached: Set<string>;
   inFlight: number;
   closed: boolean;
   /** Writer turn the socket observed when it connected; its first write claims only that turn. */

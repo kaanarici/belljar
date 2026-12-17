@@ -1,6 +1,5 @@
 {
   "counts": {
-    "packages/bridge/src/cdp-gateway.ts": 2,
     "packages/bridge/src/handoff-server.ts": 3,
     "packages/bridge/src/server.ts": 1,
     "packages/cli/src/browse-state.ts": 8,

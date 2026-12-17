@@ -192,6 +192,7 @@ export {
 export {
   type CapacityV1,
   type CdpCompatibilityMode,
+  type CdpDiscoveryRoute,
   type ControlAttachReply,
   type ControlEndpoint,
   type ControlIssueReply,
@@ -210,6 +211,8 @@ export {
   type HostBackend,
   type LeaseStatus,
   type LiveViewMode,
+  type LoopbackCdpTicket,
+  matchCdpDiscoveryPath,
   type NodeLifecycleState,
   type OpMap,
   type OpName,
@@ -236,6 +239,8 @@ export {
   formatGenerationEtag,
   HTTP_V1_ROUTES,
   liveInputTurn,
+  MAX_CDP_TICKET_TTL_MS,
+  MIN_CDP_TICKET_TTL_MS,
   parseIfMatchGeneration,
   wireJsonReplacer,
 } from "./http-v1.ts";

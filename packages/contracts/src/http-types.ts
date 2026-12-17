@@ -181,7 +181,27 @@ export interface CreateReply {
   status: LeaseStatus;
 }
 
+export type CdpDiscoveryRoute = "version" | "list";
+
+/**
+ * Classifies a CDP discovery path with optional single trailing slash (Playwright requests `/json/version/`).
+ * Use `prefix = "/cdp"` for lease-scoped daemon/router routes, or `""` for local bridge root routes.
+ */
+export function matchCdpDiscoveryPath(pathname: string, prefix: "" | "/cdp" = ""): CdpDiscoveryRoute | null {
+  const trimmed = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  if (trimmed === `${prefix}/json/version`) return "version";
+  if (trimmed === `${prefix}/json/list` || trimmed === `${prefix}/json`) return "list";
+  return null;
+}
+
 export type CdpCompatibilityMode = "quiet" | "playwright";
+
+export interface LoopbackCdpTicket {
+  token: string;
+  expiresAtMs: number;
+  discoveryUrl: string;
+  wsUrl: string;
+}
 
 export type ControlRequest =
   | { op: "attach"; capability: Types.ControlCapability }
@@ -190,8 +210,10 @@ export type ControlRequest =
       scope: "cdp_owner";
       ttlMs?: number;
       compatibility?: CdpCompatibilityMode;
+      extensions?: readonly string[];
+      ticketTtlMs?: number;
     }
-  | { op: "issue"; scope: "cdp_observer"; ttlMs?: number }
+  | { op: "issue"; scope: "cdp_observer"; ttlMs?: number; ticketTtlMs?: number }
   | { op: "issue"; scope: "live_view"; mode?: LiveViewMode; ttlMs?: number; fps?: number }
   | { op: "revoke"; grantId: string };
 
@@ -221,6 +243,7 @@ export interface ControlAttachReply {
 export interface ControlIssueReply {
   grant: GrantWire;
   endpoint: ControlEndpoint;
+  ticket?: LoopbackCdpTicket;
 }
 
 export interface SessionMetaDelta {

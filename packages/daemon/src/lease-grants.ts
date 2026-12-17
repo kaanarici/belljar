@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { canonicalWireJson, HTTP_V1_ROUTES } from "@belljar/contracts";
+import { canonicalWireJson, HTTP_V1_ROUTES, isLoopbackHost } from "@belljar/contracts";
 import { capabilityExceeds, minCapability, type StoredGrantRecord } from "./actor-policy.ts";
 import * as Lease from "./lease-model.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -10,6 +10,7 @@ function checkIssueScope(
   request: Extract<Contracts.ControlRequest, { op: "issue" }>,
   grant: StoredGrantRecord,
   managed: Lease.ManagedLease,
+  publicOrigin: string,
 ) {
   if (
     request.scope === "cdp_owner" &&
@@ -17,12 +18,56 @@ function checkIssueScope(
   ) {
     throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
   }
+  if (request.scope === "cdp_owner" && request.extensions && request.extensions.length > 0) {
+    throw new DaemonHttpError(403, "forbidden", "extension_confinement_unavailable", undefined, {
+      retryable: false,
+      principalId: grant.principalId,
+      credentialId: grant.grantId,
+    });
+  }
+  if (
+    (request.scope === "cdp_owner" || request.scope === "cdp_observer") &&
+    request.ticketTtlMs !== undefined
+  ) {
+    let host = "";
+    try {
+      host = new URL(publicOrigin).hostname;
+    } catch {
+      host = "";
+    }
+    if (!isLoopbackHost(host)) {
+      throw new DaemonHttpError(403, "forbidden", "loopback_ticket_requires_loopback", undefined, {
+        retryable: false,
+        principalId: grant.principalId,
+        credentialId: grant.grantId,
+      });
+    }
+  }
   const liveMode: Contracts.LiveViewMode | undefined =
     request.scope === "live_view" ? (request.mode ?? "watch") : undefined;
   if (liveMode === "interactive" && (grant.capability === "read" || managed.capabilityCeiling === "read")) {
     throw new DaemonHttpError(403, "forbidden", "interactive_requires_interact");
   }
   return liveMode;
+}
+
+function buildLoopbackTicket(
+  auth: Lease.LeaseContext["auth"],
+  leaseId: string,
+  grantId: string,
+  publicOrigin: string,
+  ticketTtlMs: number,
+): Contracts.LoopbackCdpTicket | undefined {
+  const minted = auth.issueCdpTicket(grantId, ticketTtlMs);
+  if (!minted) return undefined;
+  const wsOrigin = publicOrigin.replace(/^http/i, "ws");
+  const qs = `?ticket=${encodeURIComponent(minted.token)}`;
+  return {
+    token: minted.token,
+    expiresAtMs: minted.expiresAtMs,
+    discoveryUrl: `${publicOrigin}${HTTP_V1_ROUTES.leaseCdpBase(leaseId)}${qs}`,
+    wsUrl: `${wsOrigin}${HTTP_V1_ROUTES.leaseCdpWs(leaseId)}${qs}`,
+  };
 }
 
 const failedOnce = new Set<string>();
@@ -68,8 +113,103 @@ export interface ControlParams {
   /** Origin the live-view `url` is built on (the daemon's public origin). */
   publicOrigin: string;
 }
+function handleIssue(
+  ctx: Lease.LeaseContext,
+  managed: Lease.ManagedLease,
+  currentGen: number,
+  params: ControlParams & { request: Extract<Contracts.ControlRequest, { op: "issue" }> },
+): ControlReply {
+  const { leaseId, grant, request, idempotencyKey, publicOrigin } = params;
+  const { auth } = ctx;
+  const liveMode = checkIssueScope(request, grant, managed, publicOrigin);
+  const ticketTtlMs =
+    request.scope === "cdp_owner" || request.scope === "cdp_observer" ? request.ticketTtlMs : undefined;
+  const argsHash = createHash("sha256").update(canonicalWireJson(request)).digest("hex");
+  if (idempotencyKey) {
+    const cached = managed.issuedByIdempotency.get(idempotencyKey);
+    if (cached) {
+      if (cached.argsHash !== argsHash) {
+        throw new DaemonHttpError(409, "idempotency_conflict", "issue_args_mismatch");
+      }
+      const replayed = auth.replayGrant(cached.reply.grant.grantId);
+      if (!replayed) {
+        throw new DaemonHttpError(403, "forbidden", "grant_revoked");
+      }
+      const replayedTicket =
+        ticketTtlMs !== undefined
+          ? buildLoopbackTicket(auth, leaseId, replayed.grantId, publicOrigin, ticketTtlMs)
+          : undefined;
+      return {
+        status: 201,
+        reply: {
+          grant: replayed,
+          endpoint: cached.reply.endpoint,
+          ...(replayedTicket ? { ticket: replayedTicket } : {}),
+        },
+      };
+    }
+  }
+
+  const now = Date.now();
+  Lease.pruneExpiredLeaseGrants(managed, auth, now);
+  const maxExpiry = Math.min(managed.acquired.deadlineMs, grant.expiresAtMs);
+  const expiresAtMs = request.ttlMs ? Math.min(maxExpiry, now + request.ttlMs) : maxExpiry;
+  const issuedCapability: Contracts.ControlCapability =
+    request.scope === "cdp_observer" || liveMode === "watch"
+      ? "read"
+      : liveMode === "interactive"
+        ? "interact"
+        : minCapability(grant.capability, managed.capabilityCeiling);
+
+  const issuedGrant = auth.issueGrant({
+    leaseId,
+    generation: currentGen,
+    principalId: managed.principalId,
+    scope: request.scope,
+    capability: issuedCapability,
+    expiresAtMs,
+    creatorKeyId: managed.credentialId,
+    creatorKeyVersion: managed.creatorKeyVersion,
+    ...(request.scope === "cdp_owner" ? { compatibility: request.compatibility ?? "quiet" } : {}),
+  });
+
+  const endpoint: Contracts.ControlEndpoint = liveMode
+    ? {
+        scope: "live_view",
+        mode: liveMode,
+        url: `${publicOrigin}${HTTP_V1_ROUTES.leaseLive(leaseId)}`,
+        livePath: HTTP_V1_ROUTES.leaseLive(leaseId),
+        streamPath: HTTP_V1_ROUTES.leaseLiveStream(leaseId),
+        framePath: HTTP_V1_ROUTES.leaseLiveFrame(leaseId),
+        inputPath: HTTP_V1_ROUTES.leaseLiveInput(leaseId),
+      }
+    : {
+        scope: request.scope === "cdp_owner" ? "cdp_owner" : "cdp_observer",
+        cdpBasePath: HTTP_V1_ROUTES.leaseCdpBase(leaseId),
+        discoveryPath: HTTP_V1_ROUTES.leaseCdpVersion(leaseId),
+        wsPath: HTTP_V1_ROUTES.leaseCdpWs(leaseId),
+      };
+  if (request.scope === "live_view" && request.fps !== undefined) {
+    managed.liveViewFps.set(issuedGrant.grantId, request.fps);
+  }
+
+  const ticket =
+    ticketTtlMs !== undefined
+      ? buildLoopbackTicket(auth, leaseId, issuedGrant.grantId, publicOrigin, ticketTtlMs)
+      : undefined;
+  const reply: Contracts.ControlIssueReply = {
+    grant: issuedGrant,
+    endpoint,
+    ...(ticket ? { ticket } : {}),
+  };
+  if (idempotencyKey) {
+    managed.issuedByIdempotency.set(idempotencyKey, { argsHash, reply });
+  }
+  return { status: 201, reply };
+}
+
 export async function handleControl(ctx: Lease.LeaseContext, params: ControlParams): Promise<ControlReply> {
-  const { leaseId, generation, grant, request, idempotencyKey, publicOrigin } = params;
+  const { leaseId, generation, grant, request } = params;
   const managed = ownedLease(ctx, leaseId, grant.principalId);
   if (Lease.isLeaseEndedOrEnding(managed) || Date.now() > managed.acquired.deadlineMs) {
     throw new DaemonHttpError(410, "lease_expired", "lease_ended");
@@ -127,71 +267,7 @@ export async function handleControl(ctx: Lease.LeaseContext, params: ControlPara
   }
 
   if (request.op === "issue") {
-    const liveMode = checkIssueScope(request, grant, managed);
-    const argsHash = createHash("sha256").update(canonicalWireJson(request)).digest("hex");
-    if (idempotencyKey) {
-      const cached = managed.issuedByIdempotency.get(idempotencyKey);
-      if (cached) {
-        if (cached.argsHash !== argsHash) {
-          throw new DaemonHttpError(409, "idempotency_conflict", "issue_args_mismatch");
-        }
-        const replayed = auth.replayGrant(cached.reply.grant.grantId);
-        if (!replayed) {
-          throw new DaemonHttpError(403, "forbidden", "grant_revoked");
-        }
-        return { status: 201, reply: { grant: replayed, endpoint: cached.reply.endpoint } };
-      }
-    }
-
-    const now = Date.now();
-    Lease.pruneExpiredLeaseGrants(managed, auth, now);
-    const maxExpiry = Math.min(managed.acquired.deadlineMs, grant.expiresAtMs);
-    const expiresAtMs = request.ttlMs ? Math.min(maxExpiry, now + request.ttlMs) : maxExpiry;
-    // Live-view mode is carried by the grant's capability: watch = read, interactive = interact.
-    const issuedCapability: Contracts.ControlCapability =
-      request.scope === "cdp_observer" || liveMode === "watch"
-        ? "read"
-        : liveMode === "interactive"
-          ? "interact"
-          : minCapability(grant.capability, managed.capabilityCeiling);
-
-    const issuedGrant = auth.issueGrant({
-      leaseId,
-      generation: currentGen,
-      principalId: managed.principalId,
-      scope: request.scope,
-      capability: issuedCapability,
-      expiresAtMs,
-      creatorKeyId: managed.credentialId,
-      creatorKeyVersion: managed.creatorKeyVersion,
-      ...(request.scope === "cdp_owner" ? { compatibility: request.compatibility ?? "quiet" } : {}),
-    });
-
-    const endpoint: Contracts.ControlEndpoint = liveMode
-      ? {
-          scope: "live_view",
-          mode: liveMode,
-          url: `${publicOrigin}${HTTP_V1_ROUTES.leaseLive(leaseId)}`,
-          livePath: HTTP_V1_ROUTES.leaseLive(leaseId),
-          streamPath: HTTP_V1_ROUTES.leaseLiveStream(leaseId),
-          framePath: HTTP_V1_ROUTES.leaseLiveFrame(leaseId),
-          inputPath: HTTP_V1_ROUTES.leaseLiveInput(leaseId),
-        }
-      : {
-          scope: request.scope === "cdp_owner" ? "cdp_owner" : "cdp_observer",
-          cdpBasePath: HTTP_V1_ROUTES.leaseCdpBase(leaseId),
-          discoveryPath: HTTP_V1_ROUTES.leaseCdpVersion(leaseId),
-          wsPath: HTTP_V1_ROUTES.leaseCdpWs(leaseId),
-        };
-    if (request.scope === "live_view" && request.fps !== undefined) {
-      managed.liveViewFps.set(issuedGrant.grantId, request.fps);
-    }
-
-    const reply: Contracts.ControlIssueReply = { grant: issuedGrant, endpoint };
-    if (idempotencyKey) {
-      managed.issuedByIdempotency.set(idempotencyKey, { argsHash, reply });
-    }
-    return { status: 201, reply };
+    return handleIssue(ctx, managed, currentGen, { ...params, request });
   }
 
   // revoke: fence the grant's writes first, then close its channels. If closing fails the fence holds, the

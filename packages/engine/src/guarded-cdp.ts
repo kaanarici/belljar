@@ -6,6 +6,7 @@ const GUARDED_READ_ONLY_CDP_METHODS = new Set<string>([
   "Target.getTargets",
   "Target.getTargetInfo",
   "Target.getBrowserContexts",
+  "Target.setDiscoverTargets",
   "Page.getFrameTree",
   "Page.getLayoutMetrics",
   "Page.getNavigationHistory",
@@ -33,6 +34,7 @@ const GUARDED_READ_ONLY_BROWSER_METHODS = new Set<string>([
   "Browser.getVersion",
   "Target.getTargets",
   "Target.getBrowserContexts",
+  "Target.setDiscoverTargets",
 ]);
 
 type GuardedState = Pick<

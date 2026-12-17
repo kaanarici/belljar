@@ -26,16 +26,26 @@ export function claimAutomation(
  * tabs at a return, yields the newest tab opened since (a popup or new page the person or driver left in front).
  */
 export function trackOpenedTabs(writers: WriterGate, listTabs: () => Promise<TabInfo[]>) {
-  let before: Promise<Set<string>> | undefined;
+  let before: Promise<{ ids: Set<string>; activeId?: string }> | undefined;
+  let sawDriver = false;
   writers.onChange(() => {
+    if (writers.interval?.writer.kind === "driver") sawDriver = true;
     if (!writers.paused || before) return;
     before = listTabs()
-      .then((tabs) => new Set(tabs.map((t) => t.targetId)))
-      .catch(() => new Set<string>());
+      .then((tabs) => ({
+        ids: new Set(tabs.map((t) => t.targetId)),
+        activeId: tabs.find((t) => t.active)?.targetId,
+      }))
+      .catch(() => ({ ids: new Set<string>() }));
   });
   return async (tabs: readonly TabInfo[]): Promise<TabInfo | undefined> => {
-    const seen = await before;
+    const snap = await before;
+    const wasDriver = sawDriver;
     before = undefined;
-    return seen ? tabs.filter((t) => !seen.has(t.targetId)).at(-1) : undefined;
+    sawDriver = false;
+    if (!snap) return undefined;
+    const currentActive = tabs.find((t) => t.active)?.targetId;
+    if (wasDriver || (currentActive && currentActive !== snap.activeId)) return undefined;
+    return tabs.filter((t) => !snap.ids.has(t.targetId)).at(-1);
   };
 }

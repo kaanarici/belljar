@@ -13,6 +13,7 @@ import {
   verifyRouterPrincipalAssertion,
 } from "@belljar/contracts";
 import * as ActorPolicy from "./actor-policy.ts";
+import { CdpTicketStore, type VerifyCdpTicketResult } from "./cdp-tickets.ts";
 
 export type { StoredGrantRecord } from "./actor-policy.ts";
 
@@ -53,6 +54,7 @@ interface GrantMeta {
 
 export class DaemonAuthStore {
   private readonly bootSecret: Buffer;
+  private readonly tickets: CdpTicketStore;
   private readonly apiKeys: ActorPolicy.AuthenticatedApiKey[] = [];
   private readonly apiKeysById = new Map<string, ActorPolicy.AuthenticatedApiKey>();
   private readonly routerServiceTokens: StoredRouterServiceToken[] = [];
@@ -71,6 +73,7 @@ export class DaemonAuthStore {
     onGrantEvicted?: GrantEvictionListener;
   }) {
     this.bootSecret = options.bootSecret ?? randomBytes(32);
+    this.tickets = new CdpTicketStore(this.bootSecret);
     if (options.onGrantEvicted) {
       this.grantEvictionListeners.add(options.onGrantEvicted);
     }
@@ -343,6 +346,36 @@ export class DaemonAuthStore {
     return { ok: true, grant: rec };
   }
 
+  issueCdpTicket(
+    grantId: string,
+    ttlMs = 30_000,
+    nowMs = Date.now(),
+  ): { ticketId: string; token: string; expiresAtMs: number } | null {
+    const rec = this.grantsById.get(grantId);
+    if (!rec) return null;
+    const creator = this.apiKeysById.get(rec.creatorKeyId);
+    if (creator && (creator.revoked || creator.keyVersion !== rec.creatorKeyVersion)) return null;
+    return this.tickets.issue(rec, ttlMs, nowMs);
+  }
+
+  verifyCdpTicket(
+    rawTicket: string | undefined,
+    expected: { leaseId?: string; nowMs?: number } = {},
+  ): VerifyCdpTicketResult {
+    return this.tickets.verify(rawTicket, expected, (grantId) => {
+      const grant = this.grantsById.get(grantId);
+      const creator = grant ? this.apiKeysById.get(grant.creatorKeyId) : undefined;
+      return {
+        grant,
+        creatorRevoked: Boolean(
+          grant && creator && (creator.revoked || creator.keyVersion !== grant.creatorKeyVersion),
+        ),
+        deriveToken: (g) => this.deriveGrantToken(g),
+        onGrantExpired: (g) => this.notifyGrantEvicted(g.grantId, g.leaseId, "expired", false),
+      };
+    });
+  }
+
   getGrant(grantId: string): ActorPolicy.StoredGrantRecord | undefined {
     return this.grantsById.get(grantId);
   }
@@ -351,6 +384,7 @@ export class DaemonAuthStore {
     const rec = this.grantsById.get(grantId);
     if (!rec || rec.leaseId !== leaseId) return false;
     rec.revoked = true;
+    this.tickets.revokeForGrant(grantId);
     this.notifyGrantEvicted(grantId, leaseId, "revoked", false);
     return true;
   }
@@ -363,6 +397,7 @@ export class DaemonAuthStore {
       const rec = this.grantsById.get(id);
       if (rec && !rec.revoked) {
         rec.revoked = true;
+        this.tickets.revokeForGrant(id);
         count += 1;
         this.notifyGrantEvicted(id, leaseId, "revoked", false);
       }
@@ -372,9 +407,11 @@ export class DaemonAuthStore {
 
   compactExpired(nowMs = Date.now()): number {
     let removed = 0;
+    this.tickets.compactExpired(nowMs);
     for (const [id, rec] of this.grantsById) {
       if (rec.revoked || nowMs > rec.expiresAtMs) {
         this.grantsById.delete(id);
+        this.tickets.purgeForGrant(id);
         const set = this.grantsByLease.get(rec.leaseId);
         if (set) {
           set.delete(id);

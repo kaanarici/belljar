@@ -62,9 +62,20 @@ const VALID_OP_NAMES = new Set<string>([
 ]);
 
 const ATTACH_KEYS = new Set(["op", "capability"]);
-const ISSUE_KEYS = new Set(["op", "scope", "ttlMs", "compatibility", "mode", "fps"]);
+const ISSUE_KEYS = new Set([
+  "op",
+  "scope",
+  "ttlMs",
+  "compatibility",
+  "extensions",
+  "ticketTtlMs",
+  "mode",
+  "fps",
+]);
 const REVOKE_KEYS = new Set(["op", "grantId"]);
 const VALID_CDP_COMPATIBILITY = new Set<CdpCompatibilityMode>(["quiet", "playwright"]);
+export const MIN_CDP_TICKET_TTL_MS = 50;
+export const MAX_CDP_TICKET_TTL_MS = 60_000;
 
 export function decodeControlRequest(raw: unknown): DecodeResult<ControlRequest> {
   if (!isPlainObject(raw)) return fail("body_must_be_object");
@@ -86,10 +97,21 @@ export function decodeControlRequest(raw: unknown): DecodeResult<ControlRequest>
     }
     if (scope !== "cdp_owner" && raw.compatibility !== undefined)
       return fail("compatibility_requires_cdp_owner");
+    if (scope !== "cdp_owner" && raw.extensions !== undefined) return fail("extensions_requires_cdp_owner");
+    if (scope !== "cdp_owner" && scope !== "cdp_observer" && raw.ticketTtlMs !== undefined) {
+      return fail("ticket_requires_cdp_scope");
+    }
+    if (
+      raw.ticketTtlMs !== undefined &&
+      !isNumIn(raw.ticketTtlMs, MIN_CDP_TICKET_TTL_MS, MAX_CDP_TICKET_TTL_MS)
+    ) {
+      return fail("invalid_ticketTtlMs");
+    }
     if (scope !== "live_view" && (raw.mode !== undefined || raw.fps !== undefined)) {
       return fail("mode_requires_live_view");
     }
     const ttl = raw.ttlMs !== undefined ? { ttlMs: Math.floor(raw.ttlMs) } : {};
+    const ticketTtl = raw.ticketTtlMs !== undefined ? { ticketTtlMs: Math.floor(raw.ticketTtlMs) } : {};
     if (scope === "cdp_owner") {
       if (
         raw.compatibility !== undefined &&
@@ -98,15 +120,27 @@ export function decodeControlRequest(raw: unknown): DecodeResult<ControlRequest>
       ) {
         return fail("invalid_compatibility");
       }
+      if (raw.extensions !== undefined) {
+        if (
+          !Array.isArray(raw.extensions) ||
+          raw.extensions.length === 0 ||
+          raw.extensions.length > 16 ||
+          !raw.extensions.every((item) => isNonEmptyStr(item, 128))
+        ) {
+          return fail("invalid_extensions");
+        }
+      }
       return {
         ok: true,
         value: {
           op: "issue",
           scope,
           ...ttl,
+          ...ticketTtl,
           ...(raw.compatibility !== undefined
             ? { compatibility: raw.compatibility as CdpCompatibilityMode }
             : {}),
+          ...(raw.extensions !== undefined ? { extensions: raw.extensions as readonly string[] } : {}),
         },
       };
     }
@@ -125,7 +159,7 @@ export function decodeControlRequest(raw: unknown): DecodeResult<ControlRequest>
         },
       };
     }
-    if (scope === "cdp_observer") return { ok: true, value: { op: "issue", scope, ...ttl } };
+    if (scope === "cdp_observer") return { ok: true, value: { op: "issue", scope, ...ttl, ...ticketTtl } };
     return fail("invalid_scope");
   }
   if (op === "revoke") {

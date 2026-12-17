@@ -54,7 +54,11 @@ export function classifyAnonDenialReason(reason: string | undefined, code?: stri
     r.includes("invalid_grant") ||
     r.includes("invalid_or_missing_grant") ||
     r.includes("invalid_admin") ||
-    r.includes("invalid_capacity")
+    r.includes("invalid_capacity") ||
+    r.includes("invalid_ticket") ||
+    r.includes("unknown_ticket") ||
+    r.includes("raw_token_in_url") ||
+    r.includes("api_key_in_url")
   ) {
     return "invalid_token";
   }
