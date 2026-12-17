@@ -135,7 +135,11 @@ const displayModeOf = (options: LaunchChromeOptions) =>
       ? "headless-new"
       : options.renderProfile.mode;
 
-export function buildChromeArgs(options: LaunchChromeOptions, userDataDir: string): string[] {
+export function buildChromeArgs(
+  options: LaunchChromeOptions,
+  userDataDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
   const { viewport, locale = "en-US" } = options.renderProfile;
 
   const args: string[] = [];
@@ -155,6 +159,7 @@ export function buildChromeArgs(options: LaunchChromeOptions, userDataDir: strin
     `--user-data-dir=${userDataDir}`,
     "--no-first-run",
     "--no-default-browser-check",
+    ...(platform === "darwin" ? ["--use-mock-keychain"] : []),
     "--disable-blink-features=AutomationControlled",
     "--disable-background-networking",
     "--disable-breakpad",

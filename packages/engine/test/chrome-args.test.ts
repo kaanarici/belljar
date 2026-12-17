@@ -108,6 +108,9 @@ describe("Chrome extraArgs guard", () => {
     const pinnedArgs = buildChromeArgs({ ...base, spkiPins: ["abc123="] }, "/tmp/profile");
     expect(pinnedArgs).not.toContain("--disable-infobars");
 
+    expect(buildChromeArgs(base, "/tmp/profile", "darwin")).toContain("--use-mock-keychain");
+    expect(buildChromeArgs(base, "/tmp/profile", "linux")).not.toContain("--use-mock-keychain");
+
     const dir = mkdtempSync(join(tmpdir(), "belljar-prefs-"));
     try {
       seedChromeWebRtcPreferences(dir, "de-DE,de;q=0.9,en-US;q=0.8");
