@@ -432,9 +432,13 @@ export async function resolveOrStartBrowseEndpoint(options: {
       }
     }
 
-    // Generate private bootstrap credential (stored 0600 on disk, never passed on argv!)
-    const apiKey = `belljar_local_${randomBytes(24).toString("base64url")}`;
-    writeAtomicPrivateFile(keyPath, `${apiKey}\n`);
+    // Private bootstrap credential (0600 on disk, never on argv). Reused across restarts: session owners that
+    // outlived the previous daemon still authenticate with it.
+    let apiKey = existsSync(keyPath) ? readFileSync(keyPath, "utf8").trim() : "";
+    if (!apiKey) {
+      apiKey = `belljar_local_${randomBytes(24).toString("base64url")}`;
+      writeAtomicPrivateFile(keyPath, `${apiKey}\n`);
+    }
     removeIfPresent(locatorPath);
 
     const { command, args } = resolveSelfInvocation([
@@ -456,6 +460,8 @@ export async function resolveOrStartBrowseEndpoint(options: {
       locatorPath,
       "--journal-db",
       journalPath,
+      // Opt-in until owner mode passes the handoff bench: sessions then outlive daemon restarts.
+      ...(process.env.BELLJAR_SESSION_OWNERS === "1" ? ["--owner-dir", join(runtimeDir, "o")] : []),
     ]);
     const child = spawn(command, args, {
       detached: true,

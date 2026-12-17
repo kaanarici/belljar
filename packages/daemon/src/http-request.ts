@@ -7,6 +7,7 @@ import {
   CATALOG_VERSION_HEADER,
   classifyAnonDenialReason,
   decodeOpRequest,
+  HTTP_V1_ROUTES,
   isCatalogOpName,
   negotiateCatalogVersion,
   type OpRequest,
@@ -30,6 +31,14 @@ export interface DaemonHttpServerOptions {
   auditLog?: AccessAuditLog;
   idleShutdownMs?: number;
   onIdleShutdown?: () => void;
+  /** Serve on this unix socket instead of hostname:port; `publicOrigin` then names the public front. */
+  unix?: string;
+  /** Answer `connection: close` on every plain response, so a handed-off socket carries one request. */
+  closeAfterResponse?: boolean;
+  /** Extra work that keeps idle shutdown away, such as live session owners. */
+  isBusy?: () => boolean;
+  /** The agent front hands creates to session owners; its own server must never launch a browser. */
+  refuseCreates?: boolean;
 }
 
 export interface DaemonHttpServer {
@@ -42,6 +51,31 @@ export interface DaemonHttpServer {
   readonly auth: DaemonAuthStore;
   drain(graceMs?: number): Promise<Leases.DrainResult>;
   close(): Promise<void>;
+}
+
+/** The agent's own server never creates: a create that reached it was not routed to an owner. */
+export function refusedCreate(req: Request, options: DaemonHttpServerOptions): Response | undefined {
+  if (
+    !options.refuseCreates ||
+    req.method !== "POST" ||
+    new URL(req.url).pathname !== HTTP_V1_ROUTES.leases
+  ) {
+    return undefined;
+  }
+  return makeErrorResponse(503, "service_unavailable", crypto.randomUUID(), {
+    reason: "create_not_routed_to_owner",
+    retryAfterMs: 100,
+    retryable: true,
+  });
+}
+
+/** Marks a plain response `connection: close` when the server hands each socket one request. */
+export function closeIfAsked(
+  res: Response | undefined,
+  options: DaemonHttpServerOptions,
+): Response | undefined {
+  if (res && options.closeAfterResponse) res.headers.set("connection", "close");
+  return res;
 }
 
 /** One JSON line on stderr per unexpected 500; the client only ever sees `internal_error` + requestId. */

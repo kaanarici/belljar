@@ -26,6 +26,11 @@ export interface ParsedDaemonCliConfig {
   warmPoolSize: number;
   allowAnyLoopback: boolean;
   asyncReap: boolean;
+  /** Run each local session in its own owner process under this private directory (survives agent restarts). */
+  ownerDir?: string;
+  /** Internal: run as the owner process for this slot. */
+  ownerSlot?: string;
+  publicOrigin?: string;
   firecracker?: {
     kernelPath?: string;
     rootfsPath?: string;
@@ -57,6 +62,8 @@ export function daemonUsage(): string {
     "  --node-id <id>                     Node identifier (env: BELLJAR_DAEMON_NODE_ID)",
     "  --journal-db <path>                Durable lease journal SQLite path (env: BELLJAR_DAEMON_JOURNAL_DB)",
     "  --locator-file <path>              Write private daemon locator JSON file",
+    "  --owner-dir <dir>                  Hold each local session in an owner process that outlives the daemon;",
+    "                                     a daemon started on the same dir adopts its sessions (local backend)",
     "  --api-key-file <path>              Direct API key file (env: BELLJAR_DAEMON_API_KEY_FILE / BELLJAR_DAEMON_API_KEY)",
     "  --ephemeral-dev-key                Generate a per-boot dev API key and print it to stderr",
     "                                     (implied on a TTY; env: BELLJAR_DAEMON_EPHEMERAL_DEV_KEY=1)",
@@ -109,6 +116,9 @@ const DAEMON_OPTIONS = {
   "node-id": { type: "string" },
   "journal-db": { type: "string" },
   "locator-file": { type: "string" },
+  "owner-dir": { type: "string" },
+  "owner-slot": { type: "string" },
+  "public-origin": { type: "string" },
   "api-key-file": { type: "string" },
   "ephemeral-dev-key": { type: "boolean" },
   "capacity-key-file": { type: "string" },
@@ -249,6 +259,15 @@ export function parseDaemonCliArgs(
   const nodeId = str("node-id") ?? env.BELLJAR_DAEMON_NODE_ID?.trim();
   const journalDbPath = str("journal-db") ?? env.BELLJAR_DAEMON_JOURNAL_DB?.trim();
   const locatorFile = str("locator-file");
+  const ownerDir = str("owner-dir");
+  const ownerSlot = str("owner-slot");
+  const publicOrigin = str("public-origin");
+  if (ownerDir && backendRaw !== "local") {
+    return { ok: false, error: "--owner-dir requires --backend local" };
+  }
+  if (ownerSlot && !(ownerDir && publicOrigin && /^[0-9a-f]{8}$/.test(ownerSlot))) {
+    return { ok: false, error: "--owner-slot requires --owner-dir and --public-origin" };
+  }
   const apiKeyFile = str("api-key-file") ?? env.BELLJAR_DAEMON_API_KEY_FILE?.trim();
   const ephemeralDevKey = flag("ephemeral-dev-key", "BELLJAR_DAEMON_EPHEMERAL_DEV_KEY", false);
   const capacityKeyFile = str("capacity-key-file") ?? env.BELLJAR_DAEMON_CAPACITY_KEY_FILE?.trim();
@@ -297,6 +316,9 @@ export function parseDaemonCliArgs(
       ...(nodeId ? { nodeId } : {}),
       ...(journalDbPath ? { journalDbPath } : {}),
       ...(locatorFile ? { locatorFile } : {}),
+      ...(ownerDir ? { ownerDir } : {}),
+      ...(ownerSlot ? { ownerSlot } : {}),
+      ...(publicOrigin ? { publicOrigin } : {}),
       ...(apiKeyFile ? { apiKeyFile } : {}),
       ...(ephemeralDevKey ? { ephemeralDevKey: true } : {}),
       ...(capacityKeyFile ? { capacityKeyFile } : {}),

@@ -334,7 +334,7 @@ export class LeaseCreator {
           state: { kind: "active" },
           ...(loadedProfile ? { pendingProfile: loadedProfile } : {}),
         };
-        ctx.leases.set(managed.leaseId, managed);
+        ctx.admit(managed);
         if (!ctx.draining) {
           this.startReadinessPump(managed);
         }

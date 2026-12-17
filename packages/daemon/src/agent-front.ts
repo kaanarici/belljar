@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: Apache-2.0
+// The agent front: owns the public listener and routes each accepted connection by its request head.
+// Lease-scoped connections go to the lease's owner process over SCM_RIGHTS with the bytes already read;
+// keyed creates go to a new owner; everything else is relayed to the agent's own server on a unix socket.
+// On boot it takes the listener from a running agent (planned restart) or from any owner (after a crash),
+// adopts the owners it finds, and tells the old agent to retire without touching them.
+
+import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { extractBearerToken } from "./auth.ts";
+import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
+import { type FdPass, loadFdPass } from "./fdpass.ts";
+import type { DaemonHttpServer } from "./http-request.ts";
+import { makeErrorResponse } from "./http-request.ts";
+import { agentDebug, askListener, type Debug, type Owner, OwnerRegistry } from "./owner-registry.ts";
+import {
+  type ControlClient,
+  connectControl,
+  connectUpstream,
+  type FdChannel,
+  Relay,
+  type RelayData,
+  serveControl,
+} from "./owner-wire.ts";
+
+const MAX_HEAD_BYTES = 16 * 1024;
+const HEAD_TIMEOUT_MS = 10_000;
+
+export interface AgentOptions {
+  dir: string;
+  hostname: string;
+  port: number;
+  maxOwners: number;
+  /** argv that runs this binary's daemon as an owner; the agent appends the owner flags. */
+  ownerCommand: readonly string[];
+  ownerEnv: Record<string, string | undefined>;
+  daemon: CreateDaemonOptions;
+  drainGraceMs?: number;
+  onExit: () => void;
+}
+
+export interface Agent {
+  readonly origin: string;
+  readonly nodeId: string;
+  readonly bootId: string;
+  /** How this agent got its listener: bound fresh, from the previous agent, or from a surviving owner. */
+  readonly listenerSource: "bound" | "agent" | "owner";
+  readonly adopted: number;
+}
+
+interface Head {
+  method: string;
+  path: string;
+  headers: Map<string, string>;
+}
+
+type FrontData = {
+  parts: Uint8Array[];
+  size: number;
+  routing: boolean;
+  /** Handed to an owner, relayed or answered; until then a retiring agent must not exit. */
+  settled?: boolean;
+  relay?: Relay;
+  timer?: ReturnType<typeof setTimeout>;
+};
+type FrontSocket = Bun.Socket<FrontData>;
+
+function concat(parts: readonly Uint8Array[]): Uint8Array {
+  return parts.length === 1 ? (parts[0] as Uint8Array) : Buffer.concat(parts);
+}
+
+function parseHead(buf: Uint8Array): Head | null {
+  const text = Buffer.from(buf.subarray(0, MAX_HEAD_BYTES)).toString("latin1");
+  const end = text.indexOf("\r\n\r\n");
+  if (end < 0) return null;
+  const [line = "", ...rest] = text.slice(0, end).split("\r\n");
+  const [method = "", target = ""] = line.split(" ");
+  const headers = new Map<string, string>();
+  for (const h of rest) {
+    const colon = h.indexOf(":");
+    if (colon > 0) {
+      const name = h.slice(0, colon).trim().toLowerCase();
+      if (!headers.has(name)) headers.set(name, h.slice(colon + 1).trim());
+    }
+  }
+  return { method, path: target.split("?")[0] ?? "", headers };
+}
+
+const STATUS_TEXT: Record<number, string> = {
+  410: "Gone",
+  429: "Too Many Requests",
+  503: "Service Unavailable",
+};
+
+async function writeError(
+  sock: FrontSocket,
+  status: number,
+  code: "capacity_refused" | "lease_lost" | "service_unavailable",
+  reason: string,
+  retryAfterMs?: number,
+): Promise<void> {
+  const res = makeErrorResponse(status, code, randomUUID(), {
+    reason,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+  });
+  const body = await res.text();
+  let head = `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Error"}\r\n`;
+  for (const [k, v] of res.headers) head += `${k}: ${v}\r\n`;
+  head += `content-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n`;
+  sock.write(head + body);
+  sock.end();
+}
+
+function socketFd(sock: unknown): number {
+  return (sock as { fd: number }).fd;
+}
+
+/** Routes accepted connections: to owners by fd, to the agent's own server by relay, or answers itself. */
+class Front {
+  unsettled = 0;
+  localRelays = 0;
+  server!: DaemonHttpServer;
+  origin = "";
+  listenFd = -1;
+  private ready!: () => void;
+  private readonly readyP = new Promise<void>((resolve) => {
+    this.ready = resolve;
+  });
+
+  constructor(
+    private readonly fp: FdPass,
+    private readonly owners: OwnerRegistry,
+    private readonly httpPath: string,
+    private readonly maxOwners: number,
+    private readonly debug: Debug,
+  ) {}
+
+  start(): void {
+    this.ready();
+  }
+
+  readonly handlers: Bun.SocketHandler<FrontData> = {
+    open: (s) => {
+      // Listener `data` is one shared object, so each connection gets its own state here.
+      s.data = { parts: [], size: 0, routing: false };
+      this.unsettled += 1;
+      s.data.timer = setTimeout(() => {
+        if (!s.data.routing && !s.data.relay) s.end();
+      }, HEAD_TIMEOUT_MS);
+    },
+    data: (s, chunk) => {
+      if (s.data.relay) {
+        s.data.relay.push(0, chunk);
+        return;
+      }
+      s.data.parts.push(chunk.slice());
+      s.data.size += chunk.length;
+      if (s.data.routing) return;
+      const head = parseHead(concat(s.data.parts));
+      if (!head && s.data.size < MAX_HEAD_BYTES) return;
+      s.data.routing = true;
+      clearTimeout(s.data.timer);
+      void this.readyP
+        .then(() => this.route(s, head))
+        .catch((error) => {
+          this.debug("route_error", { error: String(error) });
+          s.end();
+        });
+    },
+    drain: (s) => s.data.relay?.flush(0),
+    close: (s) => {
+      this.settle(s);
+      clearTimeout(s.data.timer);
+      s.data.relay?.closed(0);
+    },
+    error: (s) => s.data.relay?.closed(0),
+  };
+
+  private settle(s: FrontSocket): void {
+    if (s.data.settled) return;
+    s.data.settled = true;
+    this.unsettled -= 1;
+  }
+
+  private handoff(s: FrontSocket, owner: Owner): void {
+    this.settle(s);
+    const fd = this.fp.dup(socketFd(s));
+    const prefix = Buffer.from(concat(s.data.parts)).toString("base64");
+    s.data.parts = [];
+    s.close();
+    try {
+      owner.client.post({ t: "conn", prefix }, [fd]);
+    } finally {
+      this.fp.close(fd);
+    }
+  }
+
+  private relayLocal(s: FrontSocket): void {
+    this.settle(s);
+    this.localRelays += 1;
+    const relay = new Relay(() => {
+      this.localRelays -= 1;
+    });
+    s.data.relay = relay;
+    relay.attach(0, s as unknown as Bun.Socket<RelayData>);
+    relay.push(0, concat(s.data.parts));
+    s.data.parts = [];
+    connectUpstream(relay, this.httpPath);
+  }
+
+  private async route(s: FrontSocket, head: Head | null): Promise<void> {
+    this.debug("route", { method: head?.method, path: head?.path });
+    if (!head) return this.relayLocal(s);
+    const lease = /^\/v1\/leases\/([^/]+)(?:\/|$)/.exec(head.path);
+    if (lease?.[1]) return this.routeLease(s, lease[1]);
+    if (head.method === "POST" && head.path === "/v1/leases") return this.routeCreate(s, head);
+    return this.relayLocal(s);
+  }
+
+  private async routeLease(s: FrontSocket, segment: string): Promise<void> {
+    let leaseId: string;
+    try {
+      leaseId = decodeURIComponent(segment);
+    } catch {
+      return this.relayLocal(s);
+    }
+    const owner = await this.owners.find(leaseId);
+    if (owner) return this.handoff(s, owner);
+    const gone = this.owners.gone(leaseId);
+    if (gone) return writeError(s, 410, "lease_lost", gone === "lost" ? "owner_lost" : "lease_ended");
+    return this.relayLocal(s);
+  }
+
+  private async routeCreate(s: FrontSocket, head: Head): Promise<void> {
+    const authorization = head.headers.get("authorization");
+    const actor = this.server.auth.authenticateApiKey(
+      extractBearerToken(new Request("http://x/", { headers: authorization ? { authorization } : {} })),
+    );
+    const idem = head.headers.get("idempotency-key")?.trim();
+    // Unauthenticated or unkeyed creates get the normal 401/400 from the agent's own server.
+    if (!actor || !idem || idem.length > 256) return this.relayLocal(s);
+    const key = `${actor.principalId}\u0000${actor.keyId}\u0000${idem}`;
+    const existing = this.owners.keyOwner(key);
+    if (existing) return this.handoff(s, existing);
+    if (this.owners.keyEnded(key)) return writeError(s, 410, "lease_lost", "create_key_owner_ended");
+    if (!this.owners.keyPending(key) && this.owners.size + this.owners.spawning >= this.maxOwners) {
+      return writeError(s, 429, "capacity_refused", "host_capacity_exhausted", 1_000);
+    }
+    try {
+      return this.handoff(s, await this.owners.create(key, this.origin, this.listenFd));
+    } catch (error) {
+      this.debug("owner_start_failed", { error: String(error) });
+      return writeError(s, 503, "service_unavailable", "owner_start_failed", 1_000);
+    }
+  }
+}
+
+/** The listener from the agent being replaced, else from any live owner; null means bind a fresh one. */
+async function inheritListener(agentBase: string, owners: OwnerRegistry, debug: Debug) {
+  let oldAgent: ControlClient | undefined;
+  try {
+    oldAgent = await connectControl(
+      agentBase,
+      () => {},
+      () => {},
+    );
+    const got = askListener(oldAgent);
+    debug("ask_old_agent", { got: Boolean(got) });
+    if (got) return { ...got, source: "agent" as const, oldAgent };
+  } catch (error) {
+    debug("no_old_agent", { error: String(error) });
+  }
+  const fromOwner = await owners.listenerFromOwners();
+  return fromOwner
+    ? { ...fromOwner, source: "owner" as const, oldAgent }
+    : { source: "bound" as const, oldAgent };
+}
+
+export async function startAgent(options: AgentOptions): Promise<Agent> {
+  const { dir } = options;
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const fp = await loadFdPass();
+  const debug = agentDebug(dir);
+  const agentBase = join(dir, "agent");
+  const owners = new OwnerRegistry(dir, debug, { command: options.ownerCommand, env: options.ownerEnv });
+  const front = new Front(fp, owners, join(dir, `a${process.pid}.h`), options.maxOwners, debug);
+
+  // 1. The listener. Owners keep a copy, so after a crash the port and its accept queue survive.
+  const inherited = await inheritListener(agentBase, owners, debug);
+  let listener: Bun.TCPSocketListener<FrontData>;
+  if ("fd" in inherited) {
+    const opts = { fd: inherited.fd, socket: front.handlers };
+    listener = Bun.listen<FrontData>(opts as unknown as Bun.TCPSocketListenOptions<FrontData>);
+    front.origin = inherited.origin;
+    front.listenFd = inherited.fd;
+  } else {
+    listener = Bun.listen<FrontData>({
+      hostname: options.hostname,
+      port: options.port,
+      socket: front.handlers,
+    });
+    const host = options.hostname.includes(":") ? `[${options.hostname}]` : options.hostname;
+    front.origin = `http://${host}:${listener.port}`;
+    front.listenFd = socketFd(listener);
+  }
+  const { origin } = front;
+
+  // 2. The agent's own routes (health, capacity, effects, refusals) on a private unix socket.
+  let exited = false;
+  const exit = () => {
+    if (exited) return;
+    exited = true;
+    debug("exit");
+    options.onExit();
+  };
+  front.server = startDaemon({
+    ...options.daemon,
+    unix: join(dir, `a${process.pid}.h`),
+    publicOrigin: origin,
+    isBusy: () => owners.size > 0 || owners.spawning > 0 || front.localRelays > 0,
+    // One request per connection: the front routes every request by its own head.
+    closeAfterResponse: true,
+    refuseCreates: true,
+    handleSignals: false,
+    onIdleShutdown: exit,
+  });
+
+  // 3. Adopt surviving owners, then answer the next successor.
+  const adopted = await owners.scan();
+  debug("ready", { source: inherited.source, adopted, origin });
+  const rawChannels = new Set<FdChannel>();
+  const drainRaw = () => {
+    for (const ch of rawChannels) {
+      for (const { msg, fds } of ch.read(0)) {
+        for (const fd of fds) fp.close(fd);
+        if (msg.t === "listener") ch.send({ t: "listener", origin }, [front.listenFd]);
+      }
+      if (ch.closed) {
+        rawChannels.delete(ch);
+        ch.close();
+      }
+    }
+  };
+  let retiring = false;
+  const retire = async () => {
+    if (retiring) return;
+    retiring = true;
+    debug("retire", { owners: owners.size, localRelays: front.localRelays, unsettled: front.unsettled });
+    // Stop accepting; the successor shares this accept queue. Connections accepted here are routed while
+    // owners are still reachable, and relays finish before exit. The control socket paths now belong to the
+    // successor, so our control listeners stay up (stopping them would unlink its paths).
+    listener.stop(false);
+    const deadline = Date.now() + 5_000;
+    while ((front.unsettled > 0 || front.localRelays > 0) && Date.now() < deadline) await Bun.sleep(10);
+    owners.detachAll();
+    exit();
+  };
+  const control = await serveControl(agentBase, {
+    onRaw(ch) {
+      rawChannels.add(ch);
+      drainRaw();
+    },
+    onBell(bell, msg) {
+      if (msg.t === "ring") drainRaw();
+      else if (msg.t === "hello") bell.send({ t: "hello", origin, pid: process.pid });
+      else if (msg.t === "retire") void retire();
+    },
+  });
+
+  // `daemon stop`: end every owner's session, then the agent.
+  const stopAll = async () => {
+    if (owners.stopping || retiring) return;
+    await owners.endAll(options.drainGraceMs ?? 10_000);
+    await front.server.drain(0);
+    control.stop();
+    exit();
+  };
+  process.once("SIGTERM", () => void stopAll());
+  process.once("SIGINT", () => void stopAll());
+
+  front.start();
+  if (inherited.oldAgent) {
+    inherited.oldAgent.bell.send({ t: "retire" });
+    inherited.oldAgent.bell.close();
+  }
+  const { nodeId, bootId } = front.server;
+  return { origin, nodeId, bootId, listenerSource: inherited.source, adopted };
+}

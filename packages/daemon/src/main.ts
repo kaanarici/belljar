@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@belljar/sandbox";
+import { startAgent } from "./agent-front.ts";
 import { daemonUsage, type ParsedDaemonCliConfig, parseDaemonCliArgs } from "./daemon-options.ts";
 import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
+import { runOwner } from "./owner-process.ts";
 
 export { daemonUsage, type ParsedDaemonCliConfig, parseDaemonCliArgs };
 
@@ -75,6 +77,29 @@ function writeAtomicPrivateFile(path: string, content: string): void {
   renameSync(tmp, path);
 }
 
+/** argv that runs this same binary's daemon, compiled or from source. */
+function selfDaemonCommand(): string[] {
+  const main = Bun.main;
+  if (main.startsWith("/$bunfs/") || main.includes("~BUN")) return [process.execPath, "daemon"];
+  return basename(main) === "cli.ts" ? [process.execPath, main, "daemon"] : [process.execPath, main];
+}
+
+/** Flags an owner needs to serve its lease exactly as this daemon would. */
+function ownerArgs(cfg: ParsedDaemonCliConfig): string[] {
+  return [
+    "--backend",
+    "local",
+    "--warm-pool",
+    "0",
+    "--max-concurrent",
+    "1",
+    ...(cfg.allowAnyLoopback ? ["--allow-loopback-egress"] : []),
+    ...(cfg.asyncReap ? ["--async-reap"] : []),
+    ...(cfg.apiKeyFile ? ["--api-key-file", cfg.apiKeyFile] : []),
+    ...(cfg.routerServiceTokenFile ? ["--router-service-token-file", cfg.routerServiceTokenFile] : []),
+  ];
+}
+
 export function readSecretFromFileOrEnv(
   filePath: string | undefined,
   envVal: string | undefined,
@@ -85,6 +110,60 @@ export function readSecretFromFileOrEnv(
   }
   const fromEnv = envVal?.trim();
   return fromEnv && fromEnv.length > 0 ? fromEnv : undefined;
+}
+
+type Announced = {
+  origin: string;
+  nodeId: string;
+  bootId: string;
+  listenerSource?: string;
+  adopted?: number;
+};
+
+/** Runs the agent front: sessions live in owner processes under `--owner-dir` and survive this process. */
+function startAgentForConfig(
+  cfg: ParsedDaemonCliConfig,
+  daemon: CreateDaemonOptions,
+  apiKey: string,
+  onExit: () => void,
+): Promise<Announced> {
+  // Owners keep an in-memory journal; inheriting the agent's would mark the agent's leases lost.
+  const { BELLJAR_DAEMON_JOURNAL_DB: _journal, ...env } = process.env;
+  return startAgent({
+    dir: cfg.ownerDir as string,
+    hostname: cfg.host,
+    port: cfg.port,
+    maxOwners: cfg.maxConcurrent,
+    ownerCommand: [...selfDaemonCommand(), ...ownerArgs(cfg)],
+    ownerEnv: { ...env, BELLJAR_DAEMON_API_KEY: apiKey },
+    daemon,
+    onExit,
+  });
+}
+
+/** Writes the private locator file, or prints where the daemon listens. */
+function announce(cfg: ParsedDaemonCliConfig, server: Announced): void {
+  const owner =
+    server.listenerSource !== undefined
+      ? { listenerSource: server.listenerSource, adoptedOwners: server.adopted }
+      : {};
+  const where = {
+    url: server.origin,
+    pid: process.pid,
+    nodeId: server.nodeId,
+    bootId: server.bootId,
+    ...owner,
+  };
+  if (cfg.locatorFile) {
+    writeAtomicPrivateFile(
+      cfg.locatorFile,
+      `${JSON.stringify({ ...where, startedAtMs: Date.now() }, null, 2)}\n`,
+    );
+  } else {
+    console.log(
+      JSON.stringify({ event: "daemon_listening", ...where, backend: cfg.backend, asyncReap: cfg.asyncReap }),
+    );
+  }
 }
 
 export async function runDaemonMain(argv: readonly string[]): Promise<number> {
@@ -198,37 +277,19 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     onSignalExit: () => doneResolve(),
   };
 
-  const server = startDaemon(daemonOptions);
-
-  if (cfg.locatorFile) {
-    writeAtomicPrivateFile(
-      cfg.locatorFile,
-      `${JSON.stringify(
-        {
-          url: server.origin,
-          pid: process.pid,
-          nodeId: server.nodeId,
-          bootId: server.bootId,
-          startedAtMs: Date.now(),
-        },
-        null,
-        2,
-      )}\n`,
-    );
-  } else {
-    console.log(
-      JSON.stringify({
-        event: "daemon_listening",
-        url: server.origin,
-        nodeId: server.nodeId,
-        bootId: server.bootId,
-        backend: cfg.backend,
-        asyncReap: cfg.asyncReap,
-        pid: process.pid,
-      }),
-    );
+  if (cfg.ownerSlot && cfg.ownerDir && cfg.publicOrigin) {
+    return runOwner({
+      dir: cfg.ownerDir,
+      slot: cfg.ownerSlot,
+      origin: cfg.publicOrigin,
+      daemon: daemonOptions,
+    });
   }
 
+  const server = cfg.ownerDir
+    ? await startAgentForConfig(cfg, daemonOptions, apiKey, () => doneResolve())
+    : startDaemon(daemonOptions);
+  announce(cfg, server);
   await donePromise;
   return 0;
 }

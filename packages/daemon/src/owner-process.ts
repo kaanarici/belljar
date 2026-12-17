@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: Apache-2.0
+// A session owner: one detached process per lease. It runs the daemon's lease code on a private unix socket and
+// holds Chrome's pipe, the lease's grants and tickets, and every client socket the agent hands it, so an agent
+// restart or SIGKILL touches none of them. It also keeps a copy of the public listener so the port outlives the
+// agent, and gives that copy to a successor agent on request.
+
+import { randomUUID } from "node:crypto";
+import { readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { debuglog } from "node:util";
+import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
+import { adoptFd, loadFdPass } from "./fdpass.ts";
+import {
+  type Bell,
+  connectUpstream,
+  type FdChannel,
+  Relay,
+  relayHandlers,
+  serveControl,
+} from "./owner-wire.ts";
+
+/** The public listener arrives on this fd when the agent spawns an owner. */
+export const OWNER_LISTENER_FD = 3;
+
+export interface OwnerRecord {
+  slot: string;
+  pid: number;
+  /** Fresh per process; the agent adopts by control socket and this id, never by PID. */
+  incarnation: string;
+  origin: string;
+  leaseId?: string;
+  createKey?: string;
+  startedAtMs: number;
+}
+
+export function readOwnerRecords(dir: string): OwnerRecord[] {
+  const out: OwnerRecord[] = [];
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith(".json") || name === "agent.json") continue;
+    try {
+      out.push(JSON.parse(readFileSync(join(dir, name), "utf8")) as OwnerRecord);
+    } catch (error) {
+      // A torn record is skipped; the owner's control socket, not this file, decides liveness.
+      debuglog("belljar")(`owner record ${name} unreadable: ${String(error)}`);
+    }
+  }
+  return out;
+}
+
+/** What a successor must still answer for a session that is gone: its lease and its create key. */
+export interface Tombstone {
+  slot: string;
+  leaseId?: string;
+  createKey?: string;
+  reason: "lost" | "ended";
+  atMs: number;
+}
+
+const TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function writeTombstone(dir: string, t: Omit<Tombstone, "atMs">): void {
+  if (!t.leaseId && !t.createKey) return;
+  writeFileSync(join(dir, `${t.slot}.tomb`), JSON.stringify({ ...t, atMs: Date.now() }), { mode: 0o600 });
+}
+
+/** Reads tombstones, deleting those older than a day. */
+export function readTombstones(dir: string): Tombstone[] {
+  const out: Tombstone[] = [];
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith(".tomb")) continue;
+    try {
+      const t = JSON.parse(readFileSync(join(dir, name), "utf8")) as Tombstone;
+      if (Date.now() - t.atMs > TOMBSTONE_TTL_MS) rmSync(join(dir, name), { force: true });
+      else out.push(t);
+    } catch (error) {
+      debuglog("belljar")(`tombstone ${name} unreadable: ${String(error)}`);
+    }
+  }
+  return out;
+}
+
+export function removeOwnerFiles(dir: string, slot: string): void {
+  for (const suffix of [".json", ".r", ".b", ".h", ".log"])
+    rmSync(join(dir, `${slot}${suffix}`), { force: true });
+}
+
+export async function runOwner(params: {
+  dir: string;
+  slot: string;
+  origin: string;
+  daemon: CreateDaemonOptions;
+}): Promise<number> {
+  const { dir, slot, origin } = params;
+  const fp = await loadFdPass();
+  const base = join(dir, slot);
+  const record: OwnerRecord = {
+    slot,
+    pid: process.pid,
+    incarnation: randomUUID(),
+    origin,
+    startedAtMs: Date.now(),
+  };
+  const writeRecord = () => {
+    const tmp = `${base}.json.tmp`;
+    writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
+    renameSync(tmp, `${base}.json`);
+  };
+  const channels = new Set<FdChannel>();
+  const bells = new Set<Bell>();
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+
+  const server = startDaemon({
+    ...params.daemon,
+    unix: `${base}.h`,
+    publicOrigin: origin,
+    closeAfterResponse: true,
+    // Exits shortly after its lease is reaped, or when the create it was spawned for never arrives.
+    idleShutdownMs: 3_000,
+    onIdleShutdown: () => finish(),
+    handleSignals: true,
+    onSignalExit: () => finish(),
+    onLeaseAdmitted: (leaseId) => {
+      record.leaseId = leaseId;
+      writeRecord();
+      for (const bell of bells) bell.send({ t: "lease", leaseId });
+    },
+  });
+
+  const adopt = (fd: number, prefix: Uint8Array) => {
+    if (process.env.BELLJAR_AGENT_DEBUG) console.error(JSON.stringify({ t: Date.now(), event: "adopt", fd }));
+    const relay = new Relay();
+    relay.push(0, prefix);
+    adoptFd({ fd, socket: relayHandlers, data: { relay, side: 0 } } as unknown as Bun.FdSocketOptions).catch(
+      (error) => {
+        console.error(JSON.stringify({ event: "owner_adopt_failed", error: String(error) }));
+        relay.shut();
+      },
+    );
+    connectUpstream(relay, `${base}.h`);
+  };
+
+  const drain = () => {
+    for (const ch of channels) {
+      for (const { msg, fds } of ch.read(0)) {
+        const [fd, ...extra] = fds;
+        for (const x of extra) fp.close(x);
+        if (msg.t === "conn" && fd !== undefined) {
+          adopt(fd, Buffer.from(String(msg.prefix ?? ""), "base64"));
+        } else {
+          if (fd !== undefined) fp.close(fd);
+          if (msg.t === "listener") ch.send({ t: "listener", origin }, [OWNER_LISTENER_FD]);
+        }
+      }
+      if (ch.closed) {
+        channels.delete(ch);
+        ch.close();
+      }
+    }
+  };
+
+  const control = await serveControl(base, {
+    onRaw(ch) {
+      channels.add(ch);
+      drain();
+    },
+    onBell(bell, msg) {
+      bells.add(bell);
+      if (msg.t === "ring") {
+        drain();
+      } else if (msg.t === "hello") {
+        if (typeof msg.createKey === "string" && !record.createKey) {
+          record.createKey = msg.createKey;
+          writeRecord();
+        }
+        bell.send({ t: "hello", ...record });
+      } else if (msg.t === "end") {
+        void server.drain(Number(msg.graceMs ?? 5_000)).finally(finish);
+      }
+    },
+    onBellClose: (bell) => void bells.delete(bell),
+  });
+  writeRecord();
+
+  await finished;
+  // Tombstone, then remove the record: a successor that still saw the record would count this lease as lost.
+  writeTombstone(dir, { ...record, reason: "ended" });
+  removeOwnerFiles(dir, slot);
+  for (const bell of bells) bell.send({ t: "bye" });
+  control.stop();
+  return 0;
+}

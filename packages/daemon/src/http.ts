@@ -20,6 +20,7 @@ import { DaemonGraduatedReadStore } from "./graduated-reads.ts";
 import {
   assertAllowedRequestOrigin,
   badRequest,
+  closeIfAsked,
   type DaemonHttpServer,
   type DaemonHttpServerOptions,
   decodeLeaseIdSegment,
@@ -33,6 +34,7 @@ import {
   parseBoundedWaitMs,
   readBoundedJson,
   recordDaemonHttpDenial,
+  refusedCreate,
   requireBearer,
   requireIfMatchGeneration,
   splitCreateProfile,
@@ -402,41 +404,42 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
   };
 
   server = Bun.serve<DaemonWsData>({
-    hostname,
-    port: requestedPort,
-    async fetch(req, srv) {
-      const requestId = randomUUID();
-      inFlightRequests += 1;
-      lastActivityAtMs = Date.now();
-      try {
-        const url = new URL(req.url);
-        const graduated = await reads.handle(req, url.pathname, auth, requestId);
-        if (graduated) return graduated;
-        if (url.pathname.startsWith(EFFECTS_ROUTE)) {
-          return await serveEffectRoute(req, url.pathname, auth, manager, requestId, origin);
-        }
-        if (url.pathname.startsWith(`${HTTP_V1_ROUTES.leases}/`)) {
-          return await serveLeaseRequest(req, srv, url, services, requestId, origin, toPublicWsOrigin);
-        }
-        return await serveNodeRequest(req, url, services, requestId, metrics);
-      } catch (error) {
-        if (error instanceof DaemonHttpError) {
-          recordDaemonHttpDenial(auditLog, auth, req, new URL(req.url).pathname, error);
-          return makeErrorResponse(error.status, error.code, requestId, {
-            ...(error.reason ? { reason: error.reason } : {}),
-            ...(error.retryable !== undefined ? { retryable: error.retryable } : {}),
-            ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
-          });
-        }
-        logUnexpectedError(req, requestId, error);
-        return makeErrorResponse(500, "internal_error", requestId, { reason: "unexpected_error" });
-      } finally {
-        inFlightRequests = Math.max(0, inFlightRequests - 1);
-        lastActivityAtMs = Date.now();
-      }
-    },
+    ...(options.unix ? { unix: options.unix } : { hostname, port: requestedPort }),
+    fetch: async (req, srv) => closeIfAsked(refusedCreate(req, options) ?? (await serve(req, srv)), options),
     websocket: sockets.websocket,
   });
+
+  async function serve(req: Request, srv: Server<DaemonWsData>): Promise<Response | undefined> {
+    const requestId = randomUUID();
+    inFlightRequests += 1;
+    lastActivityAtMs = Date.now();
+    try {
+      const url = new URL(req.url);
+      const graduated = await reads.handle(req, url.pathname, auth, requestId);
+      if (graduated) return graduated;
+      if (url.pathname.startsWith(EFFECTS_ROUTE)) {
+        return await serveEffectRoute(req, url.pathname, auth, manager, requestId, origin);
+      }
+      if (url.pathname.startsWith(`${HTTP_V1_ROUTES.leases}/`)) {
+        return await serveLeaseRequest(req, srv, url, services, requestId, origin, toPublicWsOrigin);
+      }
+      return await serveNodeRequest(req, url, services, requestId, metrics);
+    } catch (error) {
+      if (error instanceof DaemonHttpError) {
+        recordDaemonHttpDenial(auditLog, auth, req, new URL(req.url).pathname, error);
+        return makeErrorResponse(error.status, error.code, requestId, {
+          ...(error.reason ? { reason: error.reason } : {}),
+          ...(error.retryable !== undefined ? { retryable: error.retryable } : {}),
+          ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
+        });
+      }
+      logUnexpectedError(req, requestId, error);
+      return makeErrorResponse(500, "internal_error", requestId, { reason: "unexpected_error" });
+    } finally {
+      inFlightRequests = Math.max(0, inFlightRequests - 1);
+      lastActivityAtMs = Date.now();
+    }
+  }
 
   const boundPort = server.port ?? requestedPort;
   const origin = options.publicOrigin ?? `http://${hostname}:${boundPort}`;
@@ -465,6 +468,7 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
         !serverClosed &&
         inFlightRequests === 0 &&
         manager.activeLeaseCount() === 0 &&
+        !options.isBusy?.() &&
         manager.pendingReapCount() === 0 &&
         Date.now() - lastActivityAtMs >= idleCutoff
       ) {

@@ -53,6 +53,7 @@ export interface DaemonLeaseManagerOptions {
   profileStore?: EncryptedProfileStore;
   /** Optional default upstream proxy used to align remote persona geo/timezone/locale. */
   defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
+  onLeaseAdmitted?: (leaseId: string) => void;
 }
 
 /**
@@ -77,6 +78,7 @@ export class DaemonLeaseManager {
     this.nodeId = options.nodeId;
     this.bootId = options.bootId;
     this.ctx = new Lease.LeaseContext(options.backend, options.auth, options.journal, options.bootId);
+    if (options.onLeaseAdmitted) this.ctx.onAdmitted = options.onLeaseAdmitted;
     this.creator = new LeaseCreator(
       this.ctx,
       options.profileStore,

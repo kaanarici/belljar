@@ -291,6 +291,13 @@ export class LeaseContext {
   journalClosed = false;
   drainPromise: Promise<DrainResult> | null = null;
   retiredEgressBytes = 0;
+  /** Called once per admitted lease (a session owner records which lease it holds). */
+  onAdmitted?: (leaseId: string) => void;
+
+  admit(managed: ManagedLease): void {
+    this.leases.set(managed.leaseId, managed);
+    this.onAdmitted?.(managed.leaseId);
+  }
 
   constructor(
     readonly backend: DaemonHostBackend,

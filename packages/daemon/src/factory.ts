@@ -55,6 +55,12 @@ export interface CreateDaemonOptions {
   graduatedReads?: DaemonGraduatedReadStore;
   /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
   allowLoopbackGraduatedReads?: boolean;
+  /** Session owner and agent front wiring; see owner-process.ts and agent-front.ts. */
+  unix?: string;
+  closeAfterResponse?: boolean;
+  isBusy?: () => boolean;
+  refuseCreates?: boolean;
+  onLeaseAdmitted?: (leaseId: string) => void;
 }
 
 const MIB = 1024 * 1024;
@@ -216,6 +222,7 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.maxConcurrentReaps !== undefined ? { maxConcurrentReaps: options.maxConcurrentReaps } : {}),
     ...(options.maxReapQueueDepth !== undefined ? { maxReapQueueDepth: options.maxReapQueueDepth } : {}),
     ...(options.profileStore ? { profileStore: options.profileStore } : {}),
+    ...(options.onLeaseAdmitted ? { onLeaseAdmitted: options.onLeaseAdmitted } : {}),
   });
 
   const server = createDaemonHttpServer({
@@ -229,6 +236,10 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.onIdleShutdown ? { onIdleShutdown: options.onIdleShutdown } : {}),
     ...(options.graduatedReads ? { graduatedReads: options.graduatedReads } : {}),
     allowLoopbackGraduatedReads: options.allowLoopbackGraduatedReads === true,
+    ...(options.unix ? { unix: options.unix } : {}),
+    ...(options.closeAfterResponse ? { closeAfterResponse: true } : {}),
+    ...(options.isBusy ? { isBusy: options.isBusy } : {}),
+    ...(options.refuseCreates ? { refuseCreates: true } : {}),
   });
 
   if (options.handleSignals) {

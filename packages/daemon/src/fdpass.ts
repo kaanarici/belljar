@@ -16,8 +16,8 @@ const MAX_FDS = 64;
 export interface FdPass {
   readonly libPath: string;
   socketpair(): [number, number];
-  /** Sends payload plus fds; the caller still owns (and should close) its copies. */
-  send(sockFd: number, payload: Uint8Array, fds?: readonly number[]): void;
+  /** Sends payload plus fds and returns the bytes written (may be short); the caller still owns its fd copies. */
+  send(sockFd: number, payload: Uint8Array, fds?: readonly number[]): number;
   /** null on timeout; payload length 0 means EOF. */
   recv(sockFd: number, cap: number, timeoutMs: number): { payload: Uint8Array; fds: number[] } | null;
   /** Unread bytes without consuming them; null while nothing is buffered. */
@@ -99,7 +99,7 @@ export function openFdPass(libPath: string): FdPass {
       if (payload.byteLength === 0) throw new Error("fdpass send needs a non-empty payload");
       if (fds.length > MAX_FDS) throw new Error(`fdpass send takes at most ${MAX_FDS} fds`);
       const fdArr = new Int32Array(fds.length > 0 ? fds : [0]);
-      check("send", s.fdpass_send(sockFd, ptr(payload), payload.byteLength, ptr(fdArr), fds.length));
+      return check("send", s.fdpass_send(sockFd, ptr(payload), payload.byteLength, ptr(fdArr), fds.length));
     },
     recv(sockFd, cap, timeoutMs) {
       const buf = new Uint8Array(cap);
