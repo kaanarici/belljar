@@ -19,6 +19,8 @@ export interface RouterWsData {
   stalledSinceMs?: number;
   lastBufferedBytes?: number;
   closed: boolean;
+  batchCount?: number;
+  batchTimer?: ReturnType<typeof setTimeout>;
   pendingBytes: number;
   readonly pendingFrames: Array<{ payload: string | Uint8Array<ArrayBuffer>; byteLength: number }>;
 }
@@ -95,6 +97,42 @@ function maybeReclaimProxyBuffers(byteLength: number, force = false): void {
   t.unref?.();
 }
 
+const COMMANDS_PER_TURN = 8;
+type Teardown = ReturnType<typeof createSocketLifecycle>["teardownWsPair"];
+
+function forward(
+  client: ServerWebSocket<RouterWsData>,
+  upstream: Upstream,
+  frame: RouterWsData["pendingFrames"][number],
+  limit: number,
+  teardown: Teardown,
+): void {
+  if (upstream.bufferedAmount + frame.byteLength > limit) {
+    teardown(client, WS_CLOSE_CODES.BACKPRESSURE, "upstream_backpressure");
+    return;
+  }
+  try {
+    upstream.send(frame.payload);
+  } catch {
+    teardown(client, WS_CLOSE_CODES.SHUTDOWN, "upstream_send_failed");
+  }
+}
+
+function forwardPending(
+  client: ServerWebSocket<RouterWsData>,
+  upstream: Upstream,
+  count: number,
+  limit: number,
+  teardown: Teardown,
+): void {
+  const data = client.data;
+  for (const frame of data.pendingFrames.splice(0, count)) {
+    data.pendingBytes -= frame.byteLength;
+    forward(client, upstream, frame, limit, teardown);
+    if (data.closed) return;
+  }
+}
+
 function attachUpstreamHandlers(
   clientWs: ServerWebSocket<RouterWsData>,
   upstream: Upstream,
@@ -114,20 +152,7 @@ function attachUpstreamHandlers(
       closeSocket(upstream, 1000, "client_closed");
       return;
     }
-    const queued = data.pendingFrames.splice(0, data.pendingFrames.length);
-    data.pendingBytes = 0;
-    for (const frame of queued) {
-      if (upstream.bufferedAmount + frame.byteLength > maxWsBufferedBytes) {
-        teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "upstream_backpressure");
-        return;
-      }
-      try {
-        upstream.send(frame.payload);
-      } catch {
-        teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "upstream_send_failed");
-        return;
-      }
-    }
+    forwardPending(clientWs, upstream, data.pendingFrames.length, maxWsBufferedBytes, teardownWsPair);
   });
   upstream.addEventListener("message", (ev) => {
     if (data.closed) return;
@@ -195,6 +220,18 @@ export function createWsProxy(limits: WsProxyLimits): {
   const lifecycle = createSocketLifecycle(wsPingIntervalMs, maxWsStallMs, stats);
   const { teardownWsPair, resetPingTimer } = lifecycle;
 
+  const flushBatch = (client: ServerWebSocket<RouterWsData>): void => {
+    const data = client.data;
+    data.batchTimer = undefined;
+    data.batchCount = 0;
+    if (data.closed || !data.upstream) return;
+    if (!data.pendingFrames.length && !client.isPaused) return;
+    forwardPending(client, data.upstream, COMMANDS_PER_TURN, maxWsBufferedBytes, teardownWsPair);
+    if (data.closed) return;
+    if (data.pendingFrames.length) data.batchTimer = setTimeout(flushBatch, 1, client);
+    else if (client.isPaused) client.resume();
+  };
+
   const handlers: WebSocketHandler<RouterWsData> = {
     maxPayloadLength: 2 * maxWsMessageBytes,
     backpressureLimit: 2 * maxWsBufferedBytes,
@@ -231,38 +268,34 @@ export function createWsProxy(limits: WsProxyLimits): {
         return;
       }
       const upstream = data.upstream;
-      if (upstream && upstream.readyState === WebSocket.OPEN) {
-        if (upstream.bufferedAmount + byteLength > maxWsBufferedBytes) {
-          teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "upstream_backpressure");
+      const payload = typeof message === "string" ? message : new Uint8Array(message);
+      const frame = { payload, byteLength };
+      if (upstream?.readyState === WebSocket.OPEN) {
+        data.batchCount = (data.batchCount ?? 0) + 1;
+        if (!data.batchTimer) data.batchTimer = setTimeout(flushBatch, 1, clientWs);
+        if (data.batchCount <= COMMANDS_PER_TURN && !data.pendingFrames.length) {
+          forward(clientWs, upstream, frame, maxWsBufferedBytes, teardownWsPair);
           return;
         }
-        try {
-          upstream.send(
-            typeof message === "string"
-              ? message
-              : message instanceof Uint8Array
-                ? message
-                : new Uint8Array(message),
-          );
-        } catch {
-          teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "upstream_send_failed");
+        // pause stops future reads, but Bun can still dispatch the rest of this TCP read.
+        // Flush early at either limit so a writable upstream is never shed for pacing.
+        if (
+          data.pendingFrames.length >= 4 * WIRE_LIMITS.MAX_CDP_IN_FLIGHT ||
+          upstream.bufferedAmount + data.pendingBytes + byteLength > maxWsBufferedBytes
+        ) {
+          forwardPending(clientWs, upstream, data.pendingFrames.length, maxWsBufferedBytes, teardownWsPair);
+          if (!data.closed) forward(clientWs, upstream, frame, maxWsBufferedBytes, teardownWsPair);
+          return;
         }
-        return;
-      }
-
-      if (data.pendingFrames.length >= maxPreOpenFrames || data.pendingBytes + byteLength > maxPreOpenBytes) {
+        if (!clientWs.isPaused) clientWs.pause();
+      } else if (
+        data.pendingFrames.length >= maxPreOpenFrames ||
+        data.pendingBytes + byteLength > maxPreOpenBytes
+      ) {
         teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "preopen_queue_overflow");
         return;
       }
-      const payload: string | Uint8Array<ArrayBuffer> =
-        typeof message === "string"
-          ? message
-          : (new Uint8Array(
-              message instanceof Uint8Array
-                ? message.buffer.slice(message.byteOffset, message.byteOffset + message.byteLength)
-                : message,
-            ) as Uint8Array<ArrayBuffer>);
-      data.pendingFrames.push({ payload, byteLength });
+      data.pendingFrames.push(frame);
       data.pendingBytes += byteLength;
     },
     drain: lifecycle.checkClientDrain,
@@ -364,6 +397,7 @@ function createSocketLifecycle(wsPingIntervalMs: number, maxWsStallMs: number, s
       clearTimeout(data.connectTimer);
       data.connectTimer = undefined;
     }
+    if (data.batchTimer) clearTimeout(data.batchTimer);
     data.pendingFrames.length = 0;
     data.pendingBytes = 0;
     const upstream = data.upstream;

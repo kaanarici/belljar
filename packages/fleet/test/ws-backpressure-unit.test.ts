@@ -186,7 +186,10 @@ describe("fleet WS & SSE backpressure shedding", () => {
 });
 
 // Real upstream, real router, real client reading at full speed; router uses its production defaults.
-function startRelay(upstreamReply: (ws: ServerWebSocket<unknown>) => void, maxWsStallMs?: number) {
+function startRelay(
+  upstreamReply: (ws: ServerWebSocket<unknown>, message: string | Buffer) => void,
+  maxWsStallMs?: number,
+) {
   const upstream = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -196,7 +199,7 @@ function startRelay(upstreamReply: (ws: ServerWebSocket<unknown>) => void, maxWs
     websocket: {
       backpressureLimit: 5 * WIRE_LIMITS.MAX_CDP_FRAME_BYTES,
       maxPayloadLength: 2 * WIRE_LIMITS.MAX_CDP_FRAME_BYTES,
-      message: (ws) => upstreamReply(ws),
+      message: (ws, message) => upstreamReply(ws, message),
     },
   });
   const { handlers, stats } = createWsProxy({
@@ -252,6 +255,46 @@ async function relay(upstreamReply: (ws: ServerWebSocket<unknown>) => void) {
 }
 
 describe("fleet WS relay with a healthy reader", () => {
+  test("a command burst yields to a sibling without dropping or reordering commands", async () => {
+    const received: string[] = [];
+    const { router, upstream } = startRelay((ws, message) => {
+      const command = message.toString();
+      if (command !== "ready") received.push(command);
+      if (command === "0") sibling.send("sibling");
+      if (command === "ready" || command === "159" || command === "after") ws.send(command);
+    });
+    const burst = new WebSocket(`ws://127.0.0.1:${router.port}`);
+    const sibling = new WebSocket(burst.url);
+    const next = (client: WebSocket) =>
+      new Promise<string>((resolve, reject) => {
+        client.onmessage = (ev) => resolve(ev.data);
+        client.onclose = (ev) => reject(new Error(`closed during burst: ${ev.code} ${ev.reason}`));
+      });
+    try {
+      await Promise.all(
+        [burst, sibling].map((client) => {
+          client.onopen = () => client.send("ready");
+          return next(client);
+        }),
+      );
+      const commands = Array.from({ length: 160 }, (_, i) => String(i));
+      const last = next(burst);
+      for (const command of commands) burst.send(command);
+      expect(await last).toBe("159");
+      const resumed = next(burst);
+      burst.send("after");
+      expect(await resumed).toBe("after");
+      expect(received.filter((value) => value !== "sibling")).toEqual([...commands, "after"]);
+      expect(received.indexOf("sibling")).toBeGreaterThan(0);
+      expect(received.indexOf("sibling")).toBeLessThan(received.indexOf("159"));
+    } finally {
+      burst.close();
+      sibling.close();
+      router.stop(true);
+      upstream.stop(true);
+    }
+  });
+
   for (const count of [2, 3, 4]) {
     test(`${count} concurrent maximum replies arrive in order before the upstream close`, async () => {
       const replies = Array.from({ length: count }, (_, i) =>
