@@ -144,7 +144,8 @@ describe("network-proven actions", () => {
   test("third-party beacon/analytics-only click is not confirmed", async () => {
     await session.goto(`${app.origin}/beacon`, { waitUntil: "load" });
     const r = await session.act({ op: "click", target: "#b" }, { settleMaxMs: 800 });
-    expect(r.effect).toBe("suspected_noop");
+    expect(r.effect).toBe("unverifiable");
+    expect(r.outcome).toBe("action_unknown_after_dispatch");
     expect(r.evidence.domMutated).toBe(false);
   });
 

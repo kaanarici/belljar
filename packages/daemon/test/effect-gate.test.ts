@@ -64,9 +64,13 @@ function shop(req: http.IncomingMessage, res: http.ServerResponse): void {
     return;
   }
   // /checkout/... pages already match `urlContains: "checkout"`; `pre=1` already shows the confirmation;
-  // `optimistic=1` shows it whatever the server answered.
+  // `optimistic=1` shows it whatever the server answered; `thirdparty=1` runs failing cross-origin fetches.
   const delay = Number(url.searchParams.get("delay") ?? 0);
   const fail = url.searchParams.get("fail") === "1" ? "&fail=1" : "";
+  const thirdPartyNoise =
+    url.searchParams.get("thirdparty") === "1"
+      ? `<script>setInterval(() => fetch("http://127.0.0.1:9/x").catch(() => {}), 40);</script>`
+      : "";
   const action =
     url.searchParams.get("noop") === "1"
       ? ""
@@ -75,7 +79,7 @@ function shop(req: http.IncomingMessage, res: http.ServerResponse): void {
   const pre = url.searchParams.get("pre") === "1" ? `Order confirmed ${id}` : "";
   res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
   res.end(`<!doctype html><html><body><p id="s">${pre}</p>
-    <button id="buy" onclick="${action}">Buy</button></body></html>`);
+    <button id="buy" onclick="${action}">Buy</button>${thirdPartyNoise}</body></html>`);
 }
 
 const writer = { writer: "test", inc: 1 };
@@ -167,7 +171,7 @@ beforeAll(async () => {
       principalId: "effect-gate",
       engineDigest: provider.engineInfo.digest,
       renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-      egressPolicy: { allowLoopbackOrigins: [app.origin] },
+      egressPolicy: { allowLoopbackOrigins: [app.origin, "http://127.0.0.1:9"] },
       deadlineMs: deadline,
     },
     "req-effect-gate",
@@ -353,6 +357,20 @@ describe("durable keyed act on the real executor", () => {
       "idempotency_conflict:effect_key_reused_with_changed_inputs",
     );
     expect(orders.get(id)).toBe(1);
+  });
+
+  test("S3: failing unrelated third-party requests do not make a durable keyed click unknown or block the run", async () => {
+    const k1 = { principal: "p", run: "r-thirdparty", key: "k1" };
+    const id1 = await openOrder(k1, "&thirdparty=1&delay=120");
+    await Bun.sleep(100);
+    expect(await outcome(act(k1, id1))).toBe("ok:confirmed");
+    expect(orders.get(id1)).toBe(1);
+    expect(stepOnDisk(k1)?.state).toBe("confirmed");
+
+    const k2 = { principal: "p", run: "r-thirdparty", key: "k2" };
+    const id2 = await openOrder(k2, "&thirdparty=1");
+    expect(await outcome(act(k2, id2))).toBe("ok:confirmed");
+    expect(orders.get(id2)).toBe(1);
   });
 });
 

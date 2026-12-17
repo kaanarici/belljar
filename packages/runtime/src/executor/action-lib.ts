@@ -157,7 +157,20 @@ const FOCUS_OP = `(a) => {
 const CLICK_OP = `(a) => {
     ${RESOLVE}
     if (!res.ok) return false;
+    const obs = globalThis.__belljarActionObs;
+    if (obs) {
+      obs.urlBeforeInput = typeof location !== "undefined" ? location.href : obs.urlBeforeInput;
+      obs.inInputTurn = true;
+    }
     res.entry.el.click();
+    if (obs) {
+      if (typeof location !== "undefined" && location.href !== obs.urlBeforeInput) {
+        obs.urlChangedInInputTurn = true;
+      }
+      const endTurn = () => { obs.inInputTurn = false; };
+      if (typeof queueMicrotask === "function") queueMicrotask(() => queueMicrotask(endTurn));
+      else Promise.resolve().then(() => Promise.resolve().then(endTurn));
+    }
     return true;
   }`;
 

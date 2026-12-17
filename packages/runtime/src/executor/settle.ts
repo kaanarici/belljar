@@ -19,6 +19,8 @@ export interface PostActionReadback {
   totalMutations: number;
   causalMutations?: number;
   persistentDomChanged?: boolean;
+  urlChangedInInputTurn?: boolean;
+  invalidEventFired?: boolean;
   domDigest: string;
   observerPresent: boolean;
   settledMs: number;
@@ -35,6 +37,7 @@ export interface CrossDocNavTracker {
   readonly detectedPromise: Promise<void>;
   onUpdate(listener: () => void): () => void;
   waitForDocumentReady(timeoutMs: number): Promise<boolean>;
+  reset(): void;
   dispose(): void;
 }
 
@@ -82,10 +85,23 @@ const NOOP_NAV_TRACKER: CrossDocNavTracker = {
   async waitForDocumentReady() {
     return false;
   },
+  reset() {},
   dispose() {},
 };
 
-export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): CrossDocNavTracker {
+function isForeignMainFrame(
+  getMainFrameId: (() => string | undefined) | undefined,
+  params: Record<string, unknown>,
+): boolean {
+  const mainId = getMainFrameId?.();
+  const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
+  return Boolean(mainId && frameId && frameId !== mainId);
+}
+
+export function createCrossDocNavTracker(
+  bridge: CdpSessionBridge | null,
+  getMainFrameId?: () => string | undefined,
+): CrossDocNavTracker {
   if (!bridge) return NOOP_NAV_TRACKER;
 
   let started = false;
@@ -96,7 +112,7 @@ export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): Cross
   let navigatedUrl = "";
   let documentStatus: number | undefined;
   let resolveDetected: (() => void) | null = null;
-  const detectedPromise = new Promise<void>((resolve) => {
+  let detectedPromise = new Promise<void>((resolve) => {
     resolveDetected = resolve;
   });
   const dclWaiters: Array<() => void> = [];
@@ -106,13 +122,11 @@ export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): Cross
   const notify = () => {
     for (const fn of [...updateListeners]) fn();
   };
-
   const markStarted = (url?: string) => {
     started = true;
     if (url) navigatedUrl = url;
     notify();
   };
-
   const markDetected = (url?: string) => {
     started = true;
     if (url) navigatedUrl = url;
@@ -123,7 +137,6 @@ export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): Cross
     }
     notify();
   };
-
   const markDcl = () => {
     markDetected();
     if (!domContentLoaded) {
@@ -132,7 +145,6 @@ export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): Cross
       notify();
     }
   };
-
   const markLoaded = () => {
     markDcl();
     if (!loadFired) {
@@ -142,37 +154,35 @@ export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): Cross
     }
   };
 
-  const offReqNav = bridge.on("Page.frameRequestedNavigation", (params) => {
-    markStarted(typeof params.url === "string" ? params.url : undefined);
-  });
-  const offStartLoad = bridge.on("Page.frameStartedLoading", () => {
-    markStarted();
-  });
-  const offFrameNav = bridge.on("Page.frameNavigated", (params) => {
-    const frame = params.frame as { parentId?: string; url?: string } | undefined;
-    if (frame && !frame.parentId) {
-      markDetected(typeof frame.url === "string" ? frame.url : undefined);
-    }
-  });
-  const offSameDoc = bridge.on("Page.navigatedWithinDocument", (params) => {
-    sameDocNavigated = true;
-    if (typeof params.url === "string") navigatedUrl = params.url;
-    notify();
-  });
-  const offDcl = bridge.on("Page.domContentEventFired", () => {
-    markDcl();
-  });
-  const offLoad = bridge.on("Page.loadEventFired", () => {
-    markLoaded();
-  });
-  const offDocStatus = bridge.on("Network.responseReceived", (params) => {
-    const resourceType = String(params.type ?? "").toLowerCase();
-    const response = params.response as { status?: number } | undefined;
-    if (resourceType === "document" && typeof response?.status === "number") {
-      documentStatus = response.status;
+  const offs = [
+    bridge.on("Page.frameRequestedNavigation", (params) => {
+      if (!isForeignMainFrame(getMainFrameId, params)) {
+        markStarted(typeof params.url === "string" ? params.url : undefined);
+      }
+    }),
+    bridge.on("Page.frameStartedLoading", (params) => {
+      if (!isForeignMainFrame(getMainFrameId, params)) markStarted();
+    }),
+    bridge.on("Page.frameNavigated", (params) => {
+      const frame = params.frame as { parentId?: string; url?: string } | undefined;
+      if (frame && !frame.parentId) markDetected(typeof frame.url === "string" ? frame.url : undefined);
+    }),
+    bridge.on("Page.navigatedWithinDocument", (params) => {
+      if (isForeignMainFrame(getMainFrameId, params)) return;
+      sameDocNavigated = true;
+      if (typeof params.url === "string") navigatedUrl = params.url;
       notify();
-    }
-  });
+    }),
+    bridge.on("Page.domContentEventFired", markDcl),
+    bridge.on("Page.loadEventFired", markLoaded),
+    bridge.on("Network.responseReceived", (params) => {
+      const response = params.response as { status?: number } | undefined;
+      if (String(params.type ?? "").toLowerCase() === "document" && typeof response?.status === "number") {
+        documentStatus = response.status;
+        notify();
+      }
+    }),
+  ];
 
   return {
     get started() {
@@ -196,28 +206,30 @@ export function createCrossDocNavTracker(bridge: CdpSessionBridge | null): Cross
     get documentStatus() {
       return documentStatus;
     },
-    detectedPromise,
+    get detectedPromise() {
+      return detectedPromise;
+    },
     onUpdate(listener: () => void): () => void {
       updateListeners.add(listener);
       return () => updateListeners.delete(listener);
     },
     async waitForDocumentReady(timeoutMs: number): Promise<boolean> {
       if (loadFired) return true;
-      if (!domContentLoaded) {
-        await waitForTrackerSignal(() => domContentLoaded, dclWaiters, timeoutMs);
-      }
+      if (!domContentLoaded) await waitForTrackerSignal(() => domContentLoaded, dclWaiters, timeoutMs);
       if (loadFired) return true;
       await waitForTrackerSignal(() => loadFired, loadWaiters, Math.min(120, Math.max(10, timeoutMs)));
       return domContentLoaded || loadFired;
     },
+    reset(): void {
+      started = detected = sameDocNavigated = domContentLoaded = loadFired = false;
+      navigatedUrl = "";
+      documentStatus = undefined;
+      detectedPromise = new Promise<void>((resolve) => {
+        resolveDetected = resolve;
+      });
+    },
     dispose(): void {
-      offReqNav();
-      offStartLoad();
-      offFrameNav();
-      offSameDoc();
-      offDcl();
-      offLoad();
-      offDocStatus();
+      for (const off of offs) off();
       updateListeners.clear();
       while (dclWaiters.length > 0) dclWaiters.shift()?.();
       while (loadWaiters.length > 0) loadWaiters.shift()?.();

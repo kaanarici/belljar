@@ -3,6 +3,8 @@ import type * as Contracts from "@belljar/contracts";
 import type { InputResult } from "./dispatch.ts";
 import {
   buildBaseEvidence,
+  buildCausalScope,
+  type CausalNetworkScope,
   finalizeResult,
   formatLostDetail,
   inspectNetwork,
@@ -18,12 +20,13 @@ import type { PreActionState } from "./target.ts";
 function watchForFailure(
   window: PositiveSettleWindow,
   preOrigin: string | undefined,
+  causalScope: CausalNetworkScope,
   expectReq: Contracts.ActionRequestExpectation | undefined,
 ): { promise: Promise<Expectations.ObservedRequest | null>; cancel: () => void } {
   let done = false;
   let offNet: (() => void) | null = null;
   const findFailed = (): Expectations.ObservedRequest | null => {
-    const net = inspectNetwork(window, preOrigin);
+    const net = inspectNetwork(window, preOrigin, causalScope);
     if (expectReq) {
       return (
         net.all.find(
@@ -117,6 +120,7 @@ async function waitPageClause(
   expectation: Contracts.ActionExpectation,
   window: PositiveSettleWindow,
   preOrigin: string | undefined,
+  causalScope: CausalNetworkScope,
   deadline: number,
   t0: number,
 ): Promise<
@@ -141,7 +145,7 @@ async function waitPageClause(
     }).catch(() => ({ matched: false, url: postNav.url }));
     return pred.matched ? { kind: "matched" } : { kind: "unmet" };
   }
-  const failWatch = watchForFailure(window, preOrigin, expectation.request);
+  const failWatch = watchForFailure(window, preOrigin, causalScope, expectation.request);
   const predPromise = Settle.waitForPagePredicate(ctl, {
     ...(expectation.urlContains !== undefined ? { urlContains: expectation.urlContains } : {}),
     ...(expectation.textContains !== undefined ? { textContains: expectation.textContains } : {}),
@@ -172,6 +176,7 @@ async function finalizeMatchedPageExpect(
   result: InputResult,
   window: PositiveSettleWindow,
   preOrigin: string | undefined,
+  causalScope: CausalNetworkScope,
   heldBefore: boolean,
   settleEnabled: boolean,
   settleMaxMs: number,
@@ -182,7 +187,7 @@ async function finalizeMatchedPageExpect(
   const pre = result.pre;
   // Wait for any in-flight same-origin API call so an optimistic DOM/URL match never hides a 500 or lost reply.
   while (!expectation.request && Date.now() < deadline) {
-    const netNow = inspectNetwork(window, preOrigin);
+    const netNow = inspectNetwork(window, preOrigin, causalScope);
     if (netNow.failed.length > 0 && !navTracker?.detected) {
       await Settle.disconnectActionObserver(ctl);
       return uncertainOutcome(
@@ -198,7 +203,7 @@ async function finalizeMatchedPageExpect(
     if (netNow.sameOriginInFlight.length === 0) break;
     await waitForEventOrTime(capture, navTracker, deadline);
   }
-  const netAfter = inspectNetwork(window, preOrigin);
+  const netAfter = inspectNetwork(window, preOrigin, causalScope);
   if (!expectation.request && netAfter.failed.length > 0 && !navTracker?.detected) {
     await Settle.disconnectActionObserver(ctl);
     return uncertainOutcome(
@@ -272,13 +277,14 @@ async function finalizeExpiredExpect(
   result: InputResult,
   window: PositiveSettleWindow,
   preOrigin: string | undefined,
+  causalScope: CausalNetworkScope,
   settleEnabled: boolean,
   settleMaxMs: number,
   t0: number,
 ): Promise<PositiveSettleOutcome> {
   const { navTracker } = window;
   const pre = result.pre;
-  const finalNet = inspectNetwork(window, preOrigin);
+  const finalNet = inspectNetwork(window, preOrigin, causalScope);
   const reqExp = expectation.request;
   const relevantFailed = reqExp
     ? finalNet.all.filter(
@@ -340,12 +346,13 @@ export async function settleWithExpectation(
 ): Promise<PositiveSettleOutcome> {
   const { capture, navTracker } = window;
   const pre = result.pre;
+  const causalScope = buildCausalScope(window, result);
   const deadline = Date.now() + settleMaxMs;
   const needsPage = expectation.urlContains !== undefined || expectation.textContains !== undefined;
   let requestMatched: Contracts.ObservedActionRequest | undefined;
 
   while (Date.now() <= deadline) {
-    const net = inspectNetwork(window, preOrigin);
+    const net = inspectNetwork(window, preOrigin, causalScope);
     if (expectation.request) {
       const reqExp = expectation.request;
       const failedMatch = net.all.find(
@@ -414,7 +421,7 @@ export async function settleWithExpectation(
       );
     }
 
-    const pageRes = await waitPageClause(ctl, expectation, window, preOrigin, deadline, t0);
+    const pageRes = await waitPageClause(ctl, expectation, window, preOrigin, causalScope, deadline, t0);
     if (pageRes.kind === "nav") continue;
     if (pageRes.kind === "lost") {
       await Settle.disconnectActionObserver(ctl);
@@ -436,6 +443,7 @@ export async function settleWithExpectation(
         result,
         window,
         preOrigin,
+        causalScope,
         heldBefore,
         settleEnabled,
         settleMaxMs,
@@ -447,5 +455,15 @@ export async function settleWithExpectation(
     await waitForEventOrTime(capture, navTracker, deadline);
   }
 
-  return finalizeExpiredExpect(ctl, expectation, result, window, preOrigin, settleEnabled, settleMaxMs, t0);
+  return finalizeExpiredExpect(
+    ctl,
+    expectation,
+    result,
+    window,
+    preOrigin,
+    causalScope,
+    settleEnabled,
+    settleMaxMs,
+    t0,
+  );
 }

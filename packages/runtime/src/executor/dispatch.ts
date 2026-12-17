@@ -142,6 +142,11 @@ export interface InputResult {
   expectedValue?: string;
   typedText?: string;
   scrollChanged?: boolean;
+  hasPossibleHandler?: boolean;
+  hasJsListener?: boolean;
+  targetFrameId?: string;
+  dispatchPoint?: { x: number; y: number };
+  dispatchEndedAtMs?: number;
 }
 
 /** Mark only non-repeatable operations, after target and payload validation. */

@@ -268,6 +268,33 @@ describe("zero-timer post-action readback", () => {
       const res = await lib.settle({ disconnect: true });
       expect(performance.now() - start).toBeLessThan(20);
       expect(res.persistentDomChanged).toBe(true);
+
+      // Mutations occurring outside the input turn (e.g. unrelated setTimeout) do not count as persistent causal changes.
+      g.__belljarActionObs = {
+        observer: { disconnect: () => {} },
+        totalMutations: 1,
+        causalMutations: 1,
+        mutTrack: new Map([
+          [
+            node,
+            {
+              firstAt: 0,
+              lastAt: 0,
+              distinctTicks: 1,
+              fromInputTurn: false,
+              touchedChildList: true,
+              beforeText: "idle",
+              beforeChildCount: 1,
+              addedNodes: new Set(),
+              removedNodes: new Set(),
+              attrOld: new Map(),
+              charOld: new Map(),
+            },
+          ],
+        ]),
+      };
+      const nonTurn = await lib.settle({ disconnect: true });
+      expect(nonTurn.persistentDomChanged).toBe(false);
     } finally {
       delete g[dom];
       delete g[layoutSym];

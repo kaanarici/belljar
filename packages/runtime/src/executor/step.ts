@@ -56,6 +56,7 @@ interface StepAttempt extends BatchContext, ActionWindow {
   checkInterference: () => void;
   dispatched: boolean;
   last: boolean;
+  openActionWindow: () => void;
 }
 
 async function performStep(
@@ -114,6 +115,8 @@ async function performStep(
       return evaluateScript(step.fn, attempt);
     default: {
       const heldBefore = await expectationBaseline(step, targeting.control);
+      const isClickOrPress = step.op === "click" || step.op === "press";
+      if (!isClickOrPress) attempt.openActionWindow();
       const input = await dispatchInput(
         step,
         targeting,
@@ -125,6 +128,13 @@ async function performStep(
           timeoutMs: step.timeoutMs ?? 3000,
           humanize,
           checkInterference,
+          hasExpectation: "expect" in step && Boolean(step.expect),
+          ...(capture.mainFrameId ? { mainFrameId: capture.mainFrameId } : {}),
+          onBeforeInputDispatch: () => {
+            attempt.openActionWindow();
+            attempt.stepNetMark = capture.markActionStart();
+            attempt.navTracker?.reset();
+          },
         },
         control,
         attempt,
@@ -206,18 +216,25 @@ export async function executeStep(
   const startHumanSeq = ctx.getHumanInteractionSeq?.() ?? 0;
   const checkInterference = () =>
     Target.assertHumanDidNotInterfere(ctx, startHumanSeq, options.expectedHumanInteractionSeq);
+  let actionWindowOpened = false;
+  const openActionWindow = () => {
+    if (actionWindowOpened) return;
+    actionWindowOpened = true;
+    capture.beginActionWindow?.();
+  };
   const attempt: StepAttempt = {
     ...env,
     pinnedSnapshotId,
     checkInterference,
     dispatched: false,
     last,
+    openActionWindow,
     stepApiStart: capture.getExchangeCount(),
     stepDlStart: capture.getDownloads().length,
     stepNetMark: capture.markActionStart(),
     navTracker:
       step.op === "click" || step.op === "press" || step.op === "hover" || step.op === "upload"
-        ? createCrossDocNavTracker(bridge)
+        ? createCrossDocNavTracker(bridge, () => capture.mainFrameId)
         : null,
   };
   let ctl = control;
@@ -271,6 +288,7 @@ export async function executeStep(
       error: msg,
     };
   } finally {
+    if (actionWindowOpened) capture.endActionWindow?.();
     attempt.navTracker?.dispose();
   }
 }

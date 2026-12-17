@@ -4,10 +4,12 @@ import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import { callAction } from "./action-lib.ts";
 
 import * as Humanize from "./humanize.ts";
+import { probeTargetActivationListeners } from "./listener-probe.ts";
 import { disconnectActionObserver, startGlobalPreObserver } from "./settle.ts";
 import {
   ActionRefusalError,
   type ExecutorContext,
+  isFrameScoped,
   type PreActionState,
   prepareActionableTarget,
 } from "./target.ts";
@@ -28,6 +30,10 @@ export interface InputContext {
   timeoutMs: number;
   humanize: Humanize.ResolvedHumanizeConfig | null;
   checkInterference: () => void;
+  hasExpectation?: boolean;
+  mainFrameId?: string;
+  /** Runs immediately before the mutating input event is dispatched to Chrome. */
+  onBeforeInputDispatch?: () => void;
 }
 
 export async function guardInterference(
@@ -125,25 +131,97 @@ async function dispatchClickAt(
   });
 }
 
-export async function executeClick(
-  input: InputContext,
-  target: string,
-): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
+export interface ClickDispatchResult {
+  pre: PreActionState;
+  rerenderSurvived: boolean;
+  hasPossibleHandler?: boolean;
+  hasJsListener?: boolean;
+  targetFrameId?: string;
+  dispatchPoint?: { x: number; y: number };
+  dispatchEndedAtMs?: number;
+}
+
+export async function executeClick(input: InputContext, target: string): Promise<ClickDispatchResult> {
   const { control, bridge, expectedSnapshotId, ctx, humanize } = input;
   const { info, checkInterference } = await prepareGuardedTarget(input, target);
 
   if (bridge && info.width > 0 && info.height > 0) {
+    const x = Math.max(1, Math.round(info.cx));
+    const y = Math.max(1, Math.round(info.cy));
+    const needListenerProbe =
+      !input.hasExpectation &&
+      !info.pre.targetHasInlineHandler &&
+      !info.pre.targetHasNativeAction &&
+      !isFrameScoped(control);
+    let hasPossibleHandler = true;
+    let hasJsListener: boolean | undefined = info.pre.targetHasInlineHandler ? true : undefined;
+    let targetFrameId = input.mainFrameId;
+
     if (humanize?.pointer) {
+      if (needListenerProbe) {
+        const probe = await probeTargetActivationListeners(bridge, "click", { x, y }, input.mainFrameId);
+        hasJsListener = probe.known ? probe.hasListener : true;
+        hasPossibleHandler = hasJsListener;
+        if (probe.frameId) targetFrameId = probe.frameId;
+      }
+      input.onBeforeInputDispatch?.();
       await Humanize.humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
     } else {
-      await dispatchClickAt(bridge, info.cx, info.cy, { minCoord: 1, withForce: true, pointerType: "mouse" });
+      await bridge.send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x,
+        y,
+        buttons: 0,
+        pointerType: "mouse",
+      });
+      if (needListenerProbe) {
+        const probe = await probeTargetActivationListeners(bridge, "click", { x, y }, input.mainFrameId);
+        hasJsListener = probe.known ? probe.hasListener : true;
+        hasPossibleHandler = hasJsListener;
+        if (probe.frameId) targetFrameId = probe.frameId;
+      }
+      input.onBeforeInputDispatch?.();
+      await bridge.send("Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        x,
+        y,
+        button: "left",
+        buttons: 1,
+        clickCount: 1,
+        force: 0.5,
+        pointerType: "mouse",
+      });
+      await bridge.send("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        x,
+        y,
+        button: "left",
+        buttons: 0,
+        clickCount: 1,
+        force: 0,
+        pointerType: "mouse",
+      });
     }
-    return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
+    return {
+      pre: info.pre,
+      rerenderSurvived: info.rerenderSurvived,
+      hasPossibleHandler,
+      ...(hasJsListener !== undefined ? { hasJsListener } : {}),
+      ...(targetFrameId ? { targetFrameId } : {}),
+      dispatchPoint: { x, y },
+      dispatchEndedAtMs: Date.now(),
+    };
   }
 
+  input.onBeforeInputDispatch?.();
   const ok = await callAction<boolean>(control, "click", { target, snapshotId: expectedSnapshotId });
   if (!ok) throw new ActionRefusalError("node_detached", `click target disappeared: ${target}`);
-  return { pre: info.pre, rerenderSurvived: info.rerenderSurvived };
+  return {
+    pre: info.pre,
+    rerenderSurvived: info.rerenderSurvived,
+    hasPossibleHandler: true,
+    dispatchEndedAtMs: Date.now(),
+  };
 }
 
 export async function executeFill(
@@ -259,7 +337,7 @@ export async function executePress(
   input: InputContext,
   key: string,
   target: string | undefined,
-): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
+): Promise<ClickDispatchResult> {
   const { control, bridge, expectedSnapshotId, humanize } = input;
   let pre: PreActionState;
   let rerenderSurvived = false;
@@ -272,20 +350,27 @@ export async function executePress(
     await guardInterference(input);
   }
 
+  input.onBeforeInputDispatch?.();
   if (bridge) {
     if (humanize?.keyboard) {
       await Humanize.humanizedDispatchKey(bridge, key, humanize);
     } else {
       await Humanize.dispatchKey(bridge, key);
     }
-    return { pre, rerenderSurvived };
+    return {
+      pre,
+      rerenderSurvived,
+      hasPossibleHandler: true,
+      ...(input.mainFrameId ? { targetFrameId: input.mainFrameId } : {}),
+      dispatchEndedAtMs: Date.now(),
+    };
   }
   await control.evaluateIsolated(`(() => {
     const el = document.activeElement || document.body;
     el.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(key)}, bubbles: true, composed: true }));
     el.dispatchEvent(new KeyboardEvent("keyup", { key: ${JSON.stringify(key)}, bubbles: true, composed: true }));
   })()`);
-  return { pre, rerenderSurvived };
+  return { pre, rerenderSurvived, hasPossibleHandler: true, dispatchEndedAtMs: Date.now() };
 }
 
 function assertPoint(point: { x: number; y: number }): void {
@@ -301,12 +386,13 @@ function assertPoint(point: { x: number; y: number }): void {
 export async function executePointClick(
   input: InputContext,
   point: { x: number; y: number },
-): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
+): Promise<ClickDispatchResult> {
   const { control, bridge, ctx, humanize } = input;
   assertPoint(point);
   if (!bridge) throw new ActionRefusalError("unsupported_op", "point targets need a CDP-backed control");
   const pre = await startGlobalPreObserver(control);
   const checkInterference = await guardInterference(input);
+  input.onBeforeInputDispatch?.();
   if (humanize?.pointer) {
     await Humanize.humanizedClick(
       bridge,
@@ -318,7 +404,14 @@ export async function executePointClick(
   } else {
     await dispatchClickAt(bridge, point.x, point.y);
   }
-  return { pre, rerenderSurvived: false };
+  return {
+    pre,
+    rerenderSurvived: false,
+    hasPossibleHandler: true,
+    ...(input.mainFrameId ? { targetFrameId: input.mainFrameId } : {}),
+    dispatchPoint: { x: Math.round(point.x), y: Math.round(point.y) },
+    dispatchEndedAtMs: Date.now(),
+  };
 }
 
 /** Moves the pointer onto the target (or a point) so hover menus and tooltips open. */

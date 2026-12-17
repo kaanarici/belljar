@@ -101,6 +101,13 @@ export interface PreActionState {
   targetEditable: boolean;
   targetIsCheckboxLike: boolean;
   targetIsPassword: boolean;
+  targetHasInlineHandler?: boolean;
+  targetHasNativeAction?: boolean;
+  targetIsAnchorLink?: boolean;
+  targetIsFormSubmit?: boolean;
+  targetInSubframe?: boolean;
+  ambientResourcePaths?: readonly string[];
+  ambientNavSeen?: boolean;
   domDigest: string;
 }
 

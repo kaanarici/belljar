@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
+import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import type { NetworkCapture, ObservedRequestOutcome } from "../network-capture.ts";
 import type { InputResult } from "./dispatch.ts";
 import * as Expectations from "./expectations.ts";
@@ -8,12 +9,21 @@ import type { FusedSnapshotSlot, PreActionState } from "./target.ts";
 
 export interface PositiveSettleWindow {
   control: Contracts.BrowserControl;
+  bridge?: CdpSessionBridge | null;
   capture: NetworkCapture;
   options: Contracts.BatchRunOptions;
   stepApiStart: number;
   stepDlStart: number;
   stepNetMark: { readonly seq: number; readonly startedAtMs: number };
   navTracker: Settle.CrossDocNavTracker | null;
+}
+
+export interface CausalNetworkScope {
+  readonly targetFrameId?: string;
+  readonly targetInSubframe?: boolean;
+  readonly dispatchEndedAtMs?: number;
+  readonly ambientResourcePaths?: ReadonlySet<string>;
+  readonly allowUnconfirmedRequests?: boolean;
 }
 
 export interface PositiveSettleOutcome {
@@ -42,11 +52,41 @@ function isApiType(rt: string): boolean {
   return rt === "xhr" || rt === "fetch";
 }
 
-function isRelevantType(rt: string): boolean {
-  return rt === "xhr" || rt === "fetch" || rt === "document";
+function isSafeReadMethod(method: string): boolean {
+  return method === "GET" || method === "HEAD" || method === "OPTIONS";
 }
 
-export function inspectNetwork(window: PositiveSettleWindow, preOrigin: string | undefined): NetworkSnapshot {
+function pathnameWithoutQuery(url: string): string {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return url;
+  }
+}
+
+export function buildCausalScope(
+  window: PositiveSettleWindow,
+  result: InputResult,
+  opts: { allowUnconfirmedRequests?: boolean } = {},
+): CausalNetworkScope {
+  const paths = result.pre.ambientResourcePaths;
+  const targetFrameId = result.targetFrameId ?? window.capture.mainFrameId;
+  return {
+    ...(targetFrameId ? { targetFrameId } : {}),
+    ...(result.pre.targetInSubframe ? { targetInSubframe: true } : {}),
+    ...(result.dispatchEndedAtMs !== undefined ? { dispatchEndedAtMs: result.dispatchEndedAtMs } : {}),
+    ...(paths && paths.length > 0 ? { ambientResourcePaths: new Set(paths) } : {}),
+    ...(opts.allowUnconfirmedRequests !== undefined
+      ? { allowUnconfirmedRequests: opts.allowUnconfirmedRequests }
+      : {}),
+  };
+}
+
+export function inspectNetwork(
+  window: PositiveSettleWindow,
+  preOrigin: string | undefined,
+  causal?: CausalNetworkScope,
+): NetworkSnapshot {
   const { control, capture, stepNetMark, stepApiStart, stepDlStart } = window;
   const receipts = control.networkReceipts().filter((r) => r.startedAtMs >= stepNetMark.startedAtMs);
   const exchanges =
@@ -69,18 +109,57 @@ export function inspectNetwork(window: PositiveSettleWindow, preOrigin: string |
     activeOutcomes,
   );
   const filtered = activeAll.filter((r) => !Expectations.isTelemetryRequest(r, preOrigin));
-  const relevant = filtered.filter((r) => isRelevantType(r.resourceType));
   const originLower = preOrigin?.toLowerCase();
+  const matchesTargetFrame = (r: Expectations.ObservedRequest): boolean => {
+    if (causal?.targetInSubframe) return true;
+    if (causal?.targetFrameId && r.frameId) return r.frameId === causal.targetFrameId;
+    return true;
+  };
+  const isAmbientReq = (r: Expectations.ObservedRequest): boolean => {
+    if (r.isAmbient) return true;
+    if (!causal?.ambientResourcePaths?.size) return false;
+    const key = `${r.origin}${r.pathname ?? pathnameWithoutQuery(r.url)}`;
+    if (!causal.ambientResourcePaths.has(key)) return false;
+    if (isSafeReadMethod(r.method)) return true;
+    // Non-GET ambient path (e.g. GraphQL polling): ignore if started outside the input dispatch turn.
+    return (
+      causal.dispatchEndedAtMs !== undefined &&
+      r.startedAtMs !== undefined &&
+      r.startedAtMs > causal.dispatchEndedAtMs + 25
+    );
+  };
   const sameOriginApi = filtered.filter(
-    (r) => isApiType(r.resourceType) && Boolean(originLower && r.origin === originLower),
+    (r) =>
+      isApiType(r.resourceType) &&
+      Boolean(originLower && r.origin === originLower) &&
+      matchesTargetFrame(r) &&
+      !isAmbientReq(r),
   );
-  const inFlight = relevant.filter((r) => r.finished === false && !r.failed);
-  const sameOriginInFlight = sameOriginApi.filter((r) => r.finished === false && !r.failed);
-  const failed = relevant.filter((r) => r.failed === true && !r.canceled);
-  const rejected = Expectations.findServerRejection(filtered, preOrigin);
-  const okCandidate = sameOriginApi.find(
-    (r) => r.finished === true && !r.failed && r.status !== undefined && r.status >= 200 && r.status < 300,
-  );
+  const targetDocRequests = filtered.filter((r) => r.resourceType === "document" && matchesTargetFrame(r));
+  const targetRelevant = [...sameOriginApi, ...targetDocRequests];
+
+  const allowUnconfirmed = causal?.allowUnconfirmedRequests !== false;
+  const inFlight = allowUnconfirmed ? targetRelevant.filter((r) => r.finished === false && !r.failed) : [];
+  const sameOriginInFlight = allowUnconfirmed
+    ? sameOriginApi.filter((r) => r.finished === false && !r.failed)
+    : [];
+  const failed = allowUnconfirmed ? targetRelevant.filter((r) => r.failed === true && !r.canceled) : [];
+  const rejected = allowUnconfirmed ? Expectations.findServerRejection(sameOriginApi, preOrigin) : undefined;
+  const isCausalOkApi = (r: Expectations.ObservedRequest): boolean => {
+    if (!(r.finished === true && !r.failed && r.status !== undefined && r.status >= 200 && r.status < 300)) {
+      return false;
+    }
+    if (
+      isSafeReadMethod(r.method) &&
+      causal?.dispatchEndedAtMs !== undefined &&
+      r.startedAtMs !== undefined &&
+      r.startedAtMs > causal.dispatchEndedAtMs + 25
+    ) {
+      return false;
+    }
+    return true;
+  };
+  const okCandidate = allowUnconfirmed ? sameOriginApi.find(isCausalOkApi) : undefined;
   const okApi =
     okCandidate && okCandidate.status !== undefined
       ? { method: okCandidate.method, url: okCandidate.url, status: okCandidate.status }
@@ -154,15 +233,17 @@ export function buildBaseEvidence(
 }
 
 export function uncertainOutcome(
-  reason: "lost_reply" | "in_flight_timeout",
+  reason: "lost_reply" | "in_flight_timeout" | "unconfirmed_handler_activity",
   detail: string,
   pre: PreActionState,
   post: Settle.PostActionReadback | null,
   result: InputResult,
   settleEnabled: boolean,
   t0: number,
+  fused?: FusedSnapshotSlot,
 ): PositiveSettleOutcome {
-  const { evidence } = buildBaseEvidence(pre, post, { domMutated: false });
+  if (fused && post?.snapshot) fused.result = post.snapshot;
+  const { evidence } = buildBaseEvidence(pre, post, { domMutated: false, urlChanged: false });
   return {
     outcome: "action_unknown_after_dispatch",
     effect: "unverifiable",
@@ -170,7 +251,7 @@ export function uncertainOutcome(
     value: result.value,
     rerenderSurvived: result.rerenderSurvived,
     expectFailure: `${reason}: ${detail}`,
-    ...(settleEnabled ? { settledMs: Math.round(performance.now() - t0) } : {}),
+    ...(settleEnabled ? { settledMs: post?.settledMs ?? Math.round(performance.now() - t0) } : {}),
   };
 }
 

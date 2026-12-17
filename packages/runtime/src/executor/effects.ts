@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
+import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import type { ActionNetworkMark, NetworkCapture } from "../network-capture.ts";
 import type { InputResult, InputStep } from "./dispatch.ts";
 import { settleWithPositiveEvidence } from "./evidence-settle.ts";
@@ -10,6 +11,7 @@ import type { FusedSnapshotSlot, PreActionState } from "./target.ts";
 
 export interface ActionWindow {
   control: Contracts.BrowserControl;
+  bridge: CdpSessionBridge | null;
   capture: NetworkCapture;
   options: Contracts.BatchRunOptions;
   stepApiStart: number;

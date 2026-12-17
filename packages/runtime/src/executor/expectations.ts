@@ -11,7 +11,11 @@ export interface ObservedRequest {
   method: string;
   url: string;
   origin: string;
+  pathname?: string;
   resourceType: string;
+  frameId?: string;
+  startedAtMs?: number;
+  isAmbient?: boolean;
   status?: number;
   finished?: boolean;
   failed?: boolean;
@@ -64,6 +68,7 @@ export function collectObservedRequests(
       url: r.url,
       origin: r.origin.toLowerCase(),
       resourceType: r.resourceType,
+      startedAtMs: r.startedAtMs,
       ...(r.status !== undefined ? { status: r.status } : {}),
       finished: !failed,
       failed,
@@ -77,7 +82,11 @@ export function collectObservedRequests(
       method: o.method.toUpperCase(),
       url: o.url,
       origin: o.origin.toLowerCase(),
+      pathname: o.pathname,
       resourceType: o.resourceType || known?.resourceType || "fetch",
+      ...(o.frameId ? { frameId: o.frameId } : {}),
+      startedAtMs: o.startedAtMs,
+      isAmbient: o.isAmbient,
       ...(status !== undefined ? { status } : {}),
       finished: o.finished,
       failed: o.failed,
@@ -92,7 +101,11 @@ export function collectObservedRequests(
       method: ex.method.toUpperCase(),
       url: ex.url,
       origin: ex.origin.toLowerCase(),
+      ...(known?.pathname !== undefined ? { pathname: known.pathname } : { pathname: ex.pathname }),
       resourceType: known?.resourceType ?? ex.resourceType ?? "fetch",
+      ...(known?.frameId ? { frameId: known.frameId } : {}),
+      ...(known?.startedAtMs !== undefined ? { startedAtMs: known.startedAtMs } : {}),
+      ...(known?.isAmbient !== undefined ? { isAmbient: known.isAmbient } : {}),
       ...(status !== undefined ? { status } : {}),
       finished: !known?.failed,
       failed: known?.failed ?? false,

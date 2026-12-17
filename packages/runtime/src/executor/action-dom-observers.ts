@@ -6,14 +6,37 @@ const ensureLayoutState = () => {
   const K = Symbol.for("belljar.isolated.layout");
   let s = globalThis[K];
   if (!s) {
-    s = { rects: new WeakMap(), layoutMut: new WeakMap(), ambientMut: new WeakMap(), actionActive: false, obs: null };
+    s = {
+      rects: new WeakMap(),
+      layoutMut: new WeakMap(),
+      ambientMut: new WeakMap(),
+      ambientResourcePaths: new Set(),
+      ambientNavCount: 0,
+      idleSinceTime: 0,
+      actionActive: false,
+      obs: null,
+      navObs: false,
+    };
     globalThis[K] = s;
+  }
+  if (!s.ambientResourcePaths) s.ambientResourcePaths = new Set();
+  if (typeof s.ambientNavCount !== "number") s.ambientNavCount = 0;
+  if (typeof s.idleSinceTime !== "number") s.idleSinceTime = 0;
+  if (!s.navObs && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    const onAmbientNav = () => {
+      if (!s.actionActive) s.ambientNavCount += 1;
+    };
+    try {
+      window.addEventListener("hashchange", onAmbientNav, true);
+      window.addEventListener("popstate", onAmbientNav, true);
+      s.navObs = true;
+    } catch {}
   }
   if (!s.obs && typeof MutationObserver !== "undefined") {
     const root = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
     if (root) {
       const obs = new MutationObserver((records) => {
-        const now = performance.now();
+        const now = typeof performance !== "undefined" ? performance.now() : 0;
         for (let i = 0; i < records.length; i++) {
           const rec = records[i];
           const t = rec.target;
@@ -39,22 +62,60 @@ const ensureLayoutState = () => {
   }
   return s;
 };
+
+const collectAmbientResources = (layout) => {
+  if (typeof performance === "undefined" || typeof performance.getEntriesByType !== "function") {
+    return [...layout.ambientResourcePaths];
+  }
+  try {
+    const navEntries = performance.getEntriesByType("navigation");
+    const navEnd =
+      navEntries && navEntries[0]
+        ? Math.max(navEntries[0].loadEventEnd || 0, navEntries[0].domContentLoadedEventEnd || 0)
+        : 0;
+    const since = layout.idleSinceTime > 0 ? layout.idleSinceTime : 0;
+    const entries = performance.getEntriesByType("resource");
+    const seenCounts = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (!e || (e.initiatorType !== "fetch" && e.initiatorType !== "xmlhttprequest")) continue;
+      if (since > 0 && e.startTime < since) continue;
+      let key = "";
+      try {
+        const u = new URL(e.name, location.href);
+        key = u.origin.toLowerCase() + u.pathname;
+      } catch {
+        continue;
+      }
+      const nextCount = (seenCounts.get(key) || 0) + 1;
+      seenCounts.set(key, nextCount);
+      if (since > 0 || nextCount >= 2 || (navEnd > 0 && e.startTime >= navEnd + 5)) {
+        if (layout.ambientResourcePaths.size < 128) layout.ambientResourcePaths.add(key);
+      }
+    }
+  } catch {}
+  return [...layout.ambientResourcePaths];
+};
 `;
 
 // Capture causal non-ambient mutations from before dispatch until post-state readback.
 export const INSTALL_OBSERVER = `
+  const cleanupActionObs = (obsState) => {
+    if (!obsState) return;
+    try { if (obsState.observer) obsState.observer.disconnect(); } catch {}
+    try { if (obsState.cleanupTurn) obsState.cleanupTurn(); } catch {}
+  };
+
   const observeAction = (el, target, expectedSnapshotId) => {
     const layout = ensureLayoutState();
-    try {
-      if (globalThis.__belljarActionObs?.observer) {
-        globalThis.__belljarActionObs.observer.disconnect();
-      }
-    } catch {}
+    cleanupActionObs(globalThis.__belljarActionObs);
 
     const targetRoot = el ? __pRootNode(el) : document;
     const targetDoc = el ? __pOwnerDoc(el) || document : document;
     const obsState = {
       observer: null,
+      cleanupTurn: null,
+      turnTimer: null,
       totalMutations: 0,
       causalMutations: 0,
       mutTrack: new Map(),
@@ -63,65 +124,148 @@ export const INSTALL_OBSERVER = `
       expectedSnapshotId,
       targetRoot,
       targetDoc,
+      inInputTurn: false,
+      turnSeq: 0,
+      urlBeforeInput: typeof location !== "undefined" ? location.href : "",
+      urlChangedInInputTurn: false,
+      invalidEventFired: false,
     };
-    layout.actionActive = true;
-    if (typeof MutationObserver !== "undefined") {
-      const obs = new MutationObserver((records) => {
-        const now = performance.now();
-        obsState.totalMutations += records.length || 1;
-        for (let i = 0; i < records.length; i++) {
-          const rec = records[i];
-          const rawTarget = rec.target;
-          const node = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentNode : rawTarget;
-          if (!node || layout.ambientMut.has(node)) continue;
-          obsState.causalMutations += 1;
-          let tr = obsState.mutTrack.get(node);
-          if (!tr) {
-            tr = {
-              firstAt: now,
-              lastAt: now,
-              distinctTicks: 1,
-              touchedChildList: false,
-              beforeText: null,
-              beforeChildCount: 0,
-              addedNodes: new Set(),
-              removedNodes: new Set(),
-              attrOld: new Map(),
-              charOld: new Map(),
-            };
-            obsState.mutTrack.set(node, tr);
-          } else {
-            if (now - tr.lastAt >= 8) tr.distinctTicks += 1;
-            tr.lastAt = now;
+
+    const processRecords = (records, forceInputTurn) => {
+      if (!records || records.length === 0) return;
+      const now = typeof performance !== "undefined" ? performance.now() : 0;
+      const fromTurn = Boolean(forceInputTurn || obsState.inInputTurn);
+      obsState.totalMutations += records.length || 1;
+      for (let i = 0; i < records.length; i++) {
+        const rec = records[i];
+        const rawTarget = rec.target;
+        const node = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentNode : rawTarget;
+        if (!node || layout.ambientMut.has(node)) continue;
+        obsState.causalMutations += 1;
+        let tr = obsState.mutTrack.get(node);
+        if (!tr) {
+          tr = {
+            firstAt: now,
+            lastAt: now,
+            distinctTicks: 1,
+            fromInputTurn: fromTurn,
+            touchedChildList: false,
+            beforeText: null,
+            beforeChildCount: 0,
+            addedNodes: new Set(),
+            removedNodes: new Set(),
+            attrOld: new Map(),
+            charOld: new Map(),
+          };
+          obsState.mutTrack.set(node, tr);
+        } else {
+          if (now - tr.lastAt >= 8) tr.distinctTicks += 1;
+          tr.lastAt = now;
+          if (fromTurn) tr.fromInputTurn = true;
+        }
+        if (rec.type === "attributes" && rec.attributeName && !tr.attrOld.has(rec.attributeName)) {
+          tr.attrOld.set(rec.attributeName, rec.oldValue);
+        } else if (rec.type === "characterData" && !tr.charOld.has(rawTarget)) {
+          tr.charOld.set(rawTarget, rec.oldValue);
+        } else if (rec.type === "childList") {
+          const addedLen = rec.addedNodes ? rec.addedNodes.length : 0;
+          const removedLen = rec.removedNodes ? rec.removedNodes.length : 0;
+          if (!tr.touchedChildList) {
+            tr.touchedChildList = true;
+            const curCount = node.childNodes ? node.childNodes.length : 0;
+            tr.beforeChildCount = Math.max(0, curCount - addedLen + removedLen);
+            if (curCount === addedLen) {
+              let removedText = "";
+              for (let j = 0; j < removedLen; j++) removedText += rec.removedNodes[j].textContent || "";
+              tr.beforeText = removedText;
+            }
           }
-          if (rec.type === "attributes" && rec.attributeName && !tr.attrOld.has(rec.attributeName)) {
-            tr.attrOld.set(rec.attributeName, rec.oldValue);
-          } else if (rec.type === "characterData" && !tr.charOld.has(rawTarget)) {
-            tr.charOld.set(rawTarget, rec.oldValue);
-          } else if (rec.type === "childList") {
-            const addedLen = rec.addedNodes ? rec.addedNodes.length : 0;
-            const removedLen = rec.removedNodes ? rec.removedNodes.length : 0;
-            if (!tr.touchedChildList) {
-              tr.touchedChildList = true;
-              const curCount = node.childNodes ? node.childNodes.length : 0;
-              tr.beforeChildCount = Math.max(0, curCount - addedLen + removedLen);
-              if (curCount === addedLen) {
-                let removedText = "";
-                for (let j = 0; j < removedLen; j++) removedText += rec.removedNodes[j].textContent || "";
-                tr.beforeText = removedText;
-              }
-            }
-            for (let j = 0; j < addedLen; j++) {
-              const n = rec.addedNodes[j];
-              if (!tr.removedNodes.delete(n)) tr.addedNodes.add(n);
-            }
-            for (let j = 0; j < removedLen; j++) {
-              const n = rec.removedNodes[j];
-              if (!tr.addedNodes.delete(n)) tr.removedNodes.add(n);
-            }
+          for (let j = 0; j < addedLen; j++) {
+            const n = rec.addedNodes[j];
+            if (!tr.removedNodes.delete(n)) tr.addedNodes.add(n);
+          }
+          for (let j = 0; j < removedLen; j++) {
+            const n = rec.removedNodes[j];
+            if (!tr.addedNodes.delete(n)) tr.removedNodes.add(n);
           }
         }
-      });
+      }
+    };
+
+    const TURN_EVENTS = [
+      "pointerdown",
+      "mousedown",
+      "pointerup",
+      "mouseup",
+      "click",
+      "keydown",
+      "keyup",
+      "input",
+      "change",
+      "submit",
+      "invalid",
+    ];
+    const onInputEvent = (ev) => {
+      if (!ev || !ev.isTrusted) return;
+      if (ev.type === "invalid") obsState.invalidEventFired = true;
+      if (!obsState.inInputTurn) {
+        obsState.urlBeforeInput = typeof location !== "undefined" ? location.href : obsState.urlBeforeInput;
+      }
+      obsState.inInputTurn = true;
+      const seq = ++obsState.turnSeq;
+      if (obsState.turnTimer !== null) {
+        try { clearTimeout(obsState.turnTimer); } catch {}
+        obsState.turnTimer = null;
+      }
+      const closeTurn = () => {
+        obsState.turnTimer = null;
+        if (obsState.turnSeq !== seq) return;
+        try {
+          if (obsState.observer && typeof obsState.observer.takeRecords === "function") {
+            const pending = obsState.observer.takeRecords();
+            if (pending.length > 0) processRecords(pending, true);
+          }
+        } catch {}
+        if (typeof location !== "undefined" && location.href !== obsState.urlBeforeInput) {
+          obsState.urlChangedInInputTurn = true;
+        }
+        obsState.inInputTurn = false;
+      };
+      if (typeof setTimeout === "function") {
+        obsState.turnTimer = setTimeout(closeTurn, 0);
+      } else {
+        Promise.resolve().then(closeTurn);
+      }
+    };
+    const eventTargets = [];
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      eventTargets.push(document);
+    }
+    if (targetDoc && targetDoc !== document && typeof targetDoc.addEventListener === "function") {
+      eventTargets.push(targetDoc);
+    }
+    for (let i = 0; i < eventTargets.length; i++) {
+      const et = eventTargets[i];
+      for (let j = 0; j < TURN_EVENTS.length; j++) {
+        try { et.addEventListener(TURN_EVENTS[j], onInputEvent, true); } catch {}
+      }
+    }
+    obsState.cleanupTurn = () => {
+      if (obsState.turnTimer !== null) {
+        try { clearTimeout(obsState.turnTimer); } catch {}
+        obsState.turnTimer = null;
+      }
+      for (let i = 0; i < eventTargets.length; i++) {
+        const et = eventTargets[i];
+        for (let j = 0; j < TURN_EVENTS.length; j++) {
+          try { et.removeEventListener(TURN_EVENTS[j], onInputEvent, true); } catch {}
+        }
+      }
+    };
+
+    layout.actionActive = true;
+    if (typeof MutationObserver !== "undefined") {
+      const obs = new MutationObserver((records) => processRecords(records, false));
       const cfg = {
         childList: true,
         subtree: true,
@@ -154,6 +298,7 @@ export const INSTALL_OBSERVER = `
     const layout = ensureLayoutState();
     for (const [node, tr] of obsState.mutTrack) {
       if (layout.ambientMut.has(node)) continue;
+      if (tr.fromInputTurn === false) continue;
       if (tr.distinctTicks >= 3 && tr.lastAt - tr.firstAt >= 30) {
         layout.ambientMut.set(node, (layout.ambientMut.get(node) || 0) + tr.distinctTicks);
         continue;
@@ -177,6 +322,65 @@ export const INSTALL_OBSERVER = `
       }
     }
     return false;
+  };
+
+  const inspectTargetActivation = (el) => {
+    const INLINE_ATTRS = [
+      "onclick", "ondblclick", "onauxclick", "onmousedown", "onmouseup",
+      "onpointerdown", "onpointerup", "ontouchstart", "ontouchend",
+      "onsubmit", "onchange", "oninput", "onfocus", "onfocusin", "onkeydown", "onkeyup",
+    ];
+    const NATIVE_INPUT_TYPES = new Set([
+      "reset", "checkbox", "radio", "file", "range", "color",
+      "date", "datetime-local", "month", "time", "week",
+    ]);
+    const parentOf = (n) => {
+      const p = __belljarP.parentNode ? __belljarP.parentNode.call(n) : n.parentNode;
+      if (p) return p;
+      if (typeof ShadowRoot !== "undefined" && n instanceof ShadowRoot) {
+        return __belljarP.shadowHost ? __belljarP.shadowHost.call(n) : n.host;
+      }
+      return null;
+    };
+    const hasFormAncestor = (n) => {
+      for (let f = n, d = 0; f && d < 32; d++, f = parentOf(f)) {
+        if (__pTag(f) === "FORM") return true;
+      }
+      return false;
+    };
+    let targetHasInlineHandler = false;
+    let targetHasNativeAction = false;
+    let targetIsAnchorLink = false;
+    let targetIsFormSubmit = false;
+    for (let cur = el, depth = 0; cur && depth < 32; depth++, cur = parentOf(cur)) {
+      if (cur.nodeType !== 1) continue;
+      if (!targetHasInlineHandler) {
+        for (let i = 0; i < INLINE_ATTRS.length; i++) {
+          if (__pAttr(cur, INLINE_ATTRS[i]) !== null) { targetHasInlineHandler = true; break; }
+        }
+      }
+      const ctag = __pTag(cur);
+      if ((ctag === "A" || ctag === "AREA") && __pAttr(cur, "href") !== null) {
+        targetIsAnchorLink = true;
+        targetHasNativeAction = true;
+      } else if (ctag === "BUTTON") {
+        const btype = (__pAttr(cur, "type") || "submit").toLowerCase();
+        if ((btype === "submit" || btype === "reset") && (__pAttr(cur, "form") !== null || hasFormAncestor(cur))) {
+          targetHasNativeAction = true;
+          if (btype === "submit") targetIsFormSubmit = true;
+        }
+      } else if (ctag === "INPUT") {
+        const itype = (__pAttr(cur, "type") || "text").toLowerCase();
+        if (itype === "submit" || itype === "image") { targetHasNativeAction = true; targetIsFormSubmit = true; }
+        else if (NATIVE_INPUT_TYPES.has(itype)) targetHasNativeAction = true;
+      } else if (
+        ctag === "LABEL" || ctag === "SUMMARY" || ctag === "SELECT" || ctag === "OPTION" ||
+        __pAttr(cur, "contenteditable") === "true"
+      ) {
+        targetHasNativeAction = true;
+      }
+    }
+    return { targetHasInlineHandler, targetHasNativeAction, targetIsAnchorLink, targetIsFormSubmit };
   };
 `;
 

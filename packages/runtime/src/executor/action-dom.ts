@@ -280,6 +280,8 @@ export const TARGET_OP = `async (a) => {
 
     layout.rects.set(el, { x: r2.x, y: r2.y, width: r2.width, height: r2.height });
 
+    const ambientResourcePaths = collectAmbientResources(layout);
+    const ambientNavSeen = layout.ambientNavCount > 0;
     const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId);
     const targetRole = __pInferRole(el);
     const targetType = tag === "input" ? (__pAttr(el, "type") || "text").toLowerCase() : "";
@@ -299,6 +301,9 @@ export const TARGET_OP = `async (a) => {
         targetType !== "checkbox" &&
         targetType !== "radio");
 
+    const { targetHasInlineHandler, targetHasNativeAction, targetIsAnchorLink, targetIsFormSubmit } =
+      inspectTargetActivation(el);
+
     const pre = {
       url: location.href,
       activeElementDesc: __belljarActiveDesc(),
@@ -310,6 +315,13 @@ export const TARGET_OP = `async (a) => {
       targetEditable,
       targetIsCheckboxLike,
       targetIsPassword: tag === "input" && targetType === "password",
+      targetHasInlineHandler,
+      targetHasNativeAction,
+      targetIsAnchorLink,
+      targetIsFormSubmit,
+      targetInSubframe: Boolean(targetDoc && targetDoc !== document),
+      ambientResourcePaths,
+      ambientNavSeen,
       domDigest: __belljarDomDigest(targetRoot !== document ? targetRoot : targetDoc),
     };
     return {
@@ -344,6 +356,8 @@ export const SETTLE_OP = `async (a) => {
     let totalMutations = 0;
     let causalMutations = 0;
     let persistentDomChanged = false;
+    let urlChangedInInputTurn = false;
+    let invalidEventFired = false;
     let targetConnected = false;
     let targetValue;
     let targetChecked;
@@ -353,6 +367,8 @@ export const SETTLE_OP = `async (a) => {
       totalMutations = obsState.totalMutations || 0;
       causalMutations = obsState.causalMutations || 0;
       persistentDomChanged = hasPersistentCausalDomChange(obsState);
+      urlChangedInInputTurn = Boolean(obsState.urlChangedInInputTurn);
+      invalidEventFired = Boolean(obsState.invalidEventFired);
       let el = obsState.targetEl;
       if (el && !__pConnected(el) && obsState.target) {
         const postResolved = __belljarResolvePinned(obsState.target, obsState.expectedSnapshotId ?? null);
@@ -376,12 +392,16 @@ export const SETTLE_OP = `async (a) => {
         if (cFlip || vFlip || fFlip) disconnect = true;
       }
       if (disconnect) {
-        try { if (obsState.observer) obsState.observer.disconnect(); } catch {}
+        cleanupActionObs(obsState);
         globalThis.__belljarActionObs = null;
-        ensureLayoutState().actionActive = false;
+        const layout = ensureLayoutState();
+        layout.actionActive = false;
+        layout.idleSinceTime = typeof performance !== "undefined" ? performance.now() : 0;
       }
     } else if (disconnect) {
-      ensureLayoutState().actionActive = false;
+      const layout = ensureLayoutState();
+      layout.actionActive = false;
+      layout.idleSinceTime = typeof performance !== "undefined" ? performance.now() : 0;
     }
 
     return {
@@ -394,6 +414,8 @@ export const SETTLE_OP = `async (a) => {
       totalMutations,
       causalMutations,
       persistentDomChanged,
+      urlChangedInInputTurn,
+      invalidEventFired,
       domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
       observerPresent: Boolean(obsState),
     };
@@ -410,6 +432,9 @@ export function settledPageExpression(args: SettleArgs, snapshotExpression?: str
 }
 
 export const PRE_OBSERVER_OP = `() => {
+    const layout = ensureLayoutState();
+    const ambientResourcePaths = collectAmbientResources(layout);
+    const ambientNavSeen = layout.ambientNavCount > 0;
     observeAction(null);
     return {
       url: location.href,
@@ -422,6 +447,8 @@ export const PRE_OBSERVER_OP = `() => {
       targetEditable: false,
       targetIsCheckboxLike: false,
       targetIsPassword: false,
+      ambientResourcePaths,
+      ambientNavSeen,
       domDigest: __belljarDomDigest(null),
     };
   }`;
@@ -436,10 +463,10 @@ export const POST_NAV_OP = `() => ({
 
 export const DISCONNECT_OBSERVER_OP = `() => {
     try {
-      if (globalThis.__belljarActionObs?.observer) {
-        globalThis.__belljarActionObs.observer.disconnect();
-      }
+      cleanupActionObs(globalThis.__belljarActionObs);
       globalThis.__belljarActionObs = null;
-      ensureLayoutState().actionActive = false;
+      const layout = ensureLayoutState();
+      layout.actionActive = false;
+      layout.idleSinceTime = typeof performance !== "undefined" ? performance.now() : 0;
     } catch {}
   }`;

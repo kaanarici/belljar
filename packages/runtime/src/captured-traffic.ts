@@ -1,7 +1,16 @@
 import { debuglog } from "node:util";
 import type { CapturedApiExchange } from "@belljar/contracts";
+import {
+  boundExchangeToByteLimit,
+  estimateExchangeBytes,
+  initiatorSignatureOf,
+  normalizeLimit,
+  tryParseJson,
+} from "./captured-traffic-utils.ts";
 import type { CdpSessionBridge } from "./cdp-bridge.ts";
 import { redactRecordHeaders, sanitizeJsonValue, sanitizeUrlAndQuery } from "./network-redaction.ts";
+
+export { estimateExchangeBytes };
 
 export const DEFAULT_MAX_CAPTURED_EXCHANGES = 500;
 export const DEFAULT_MAX_CAPTURED_EXCHANGE_BYTES = 16 * 1024 * 1024;
@@ -45,7 +54,11 @@ export interface ObservedRequestOutcome {
   readonly method: string;
   readonly url: string;
   readonly origin: string;
+  readonly pathname: string;
   readonly resourceType: string;
+  readonly frameId?: string;
+  readonly initiatorSig?: string;
+  readonly isAmbient: boolean;
   readonly startedAtMs: number;
   readonly isApiCandidate: boolean;
   readonly isStreaming: boolean;
@@ -69,7 +82,12 @@ export interface TrackedPendingRequest {
   method: string;
   rawUrl: string;
   origin: string;
+  pathname: string;
   resourceType: string;
+  frameId?: string;
+  initiatorSig?: string;
+  ambientKey?: string;
+  isAmbient: boolean;
   startedAtMs: number;
   requestHeaders: Record<string, string>;
   hasAuthHeader: boolean;
@@ -90,119 +108,6 @@ export function shouldPromoteJsonResponse(req: TrackedPendingRequest, status?: n
   return !req.isPassive && (status ?? 0) < 400;
 }
 
-function tryParseJson(raw: string): { ok: true; value: unknown } | { ok: false } {
-  const trimmed = raw.trim();
-  if (!trimmed) return { ok: false };
-  if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) return { ok: false };
-  try {
-    return { ok: true, value: JSON.parse(trimmed) };
-  } catch {
-    return { ok: false };
-  }
-}
-
-function normalizeLimit(value: number | undefined, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? Math.max(1, Math.floor(value)) : fallback;
-}
-
-function estimateValueBytes(value: unknown): number {
-  try {
-    const serialized = JSON.stringify(value);
-    return serialized === undefined ? 0 : Buffer.byteLength(serialized, "utf8");
-  } catch {
-    debuglog("belljar")("captured-traffic: Could not serialize value for byte estimate");
-    return 0;
-  }
-}
-
-export function estimateExchangeBytes(exchange: CapturedApiExchange): number {
-  try {
-    return Buffer.byteLength(JSON.stringify(exchange), "utf8");
-  } catch {
-    debuglog("belljar")("captured-traffic: Could not serialize exchange for byte estimate");
-    return Math.max(0, exchange.responseBytes) + Buffer.byteLength(exchange.url, "utf8") + 256;
-  }
-}
-
-function truncateBodyIfSmaller(body: unknown): { value: unknown; changed: boolean } {
-  const originalBytes = estimateValueBytes(body);
-  const marker = { __truncated: true as const, bytes: originalBytes };
-  if (estimateValueBytes(marker) < originalBytes) {
-    return { value: marker, changed: true };
-  }
-  return { value: body, changed: false };
-}
-
-function withoutBodies(exchange: CapturedApiExchange): CapturedApiExchange {
-  return {
-    requestId: exchange.requestId,
-    method: exchange.method,
-    url: exchange.url,
-    origin: exchange.origin,
-    pathname: exchange.pathname,
-    queryParams: exchange.queryParams,
-    status: exchange.status,
-    contentType: exchange.contentType,
-    requestHeaders: exchange.requestHeaders,
-    responseHeaders: exchange.responseHeaders,
-    responseBytes: exchange.responseBytes,
-    durationMs: exchange.durationMs,
-    authRequired: exchange.authRequired,
-    capturedAtMs: exchange.capturedAtMs,
-  };
-}
-
-function clipField(value: string, maxChars: number): string {
-  return value.length > maxChars ? `${value.slice(0, maxChars)}...` : value;
-}
-
-function boundExchangeToByteLimit(
-  exchange: CapturedApiExchange,
-  maxBytes: number,
-): { exchange: CapturedApiExchange; bytes: number } | null {
-  let bytes = estimateExchangeBytes(exchange);
-  if (bytes <= maxBytes) return { exchange, bytes };
-
-  const bounded: CapturedApiExchange = { ...exchange };
-  const bodyKeys: Array<"responseBody" | "requestBody"> = [];
-  if (bounded.responseBody !== undefined) bodyKeys.push("responseBody");
-  if (bounded.requestBody !== undefined) bodyKeys.push("requestBody");
-
-  bodyKeys.sort((a, b) => estimateValueBytes(bounded[b]) - estimateValueBytes(bounded[a]));
-  for (const key of bodyKeys) {
-    const { value, changed } = truncateBodyIfSmaller(bounded[key]);
-    if (!changed) continue;
-    bounded[key] = value;
-    bytes = estimateExchangeBytes(bounded);
-    if (bytes <= maxBytes) return { exchange: bounded, bytes };
-  }
-
-  const metadataOnly = withoutBodies(bounded);
-  bytes = estimateExchangeBytes(metadataOnly);
-  if (bytes <= maxBytes) return { exchange: metadataOnly, bytes };
-
-  const minimalHeaders: CapturedApiExchange = {
-    ...metadataOnly,
-    requestHeaders: {},
-    responseHeaders: {},
-    queryParams: {},
-  };
-  bytes = estimateExchangeBytes(minimalHeaders);
-  if (bytes <= maxBytes) return { exchange: minimalHeaders, bytes };
-
-  const maxFieldChars = Math.max(16, Math.floor(maxBytes / 24));
-  const clipped: CapturedApiExchange = {
-    ...minimalHeaders,
-    url: clipField(minimalHeaders.url, maxFieldChars),
-    pathname: clipField(minimalHeaders.pathname, maxFieldChars),
-    origin: clipField(minimalHeaders.origin, maxFieldChars),
-    contentType: clipField(minimalHeaders.contentType, maxFieldChars),
-    requestId: clipField(minimalHeaders.requestId, maxFieldChars),
-  };
-  bytes = estimateExchangeBytes(clipped);
-  return bytes <= maxBytes ? { exchange: clipped, bytes } : null;
-}
-
 export class CapturedTraffic {
   lastActivityMs = Date.now();
   readonly exchanges: CapturedApiExchange[] = [];
@@ -217,10 +122,34 @@ export class CapturedTraffic {
   private readonly exchangeSizes: number[] = [];
   private totalBytes = 0;
   private evictedCount = 0;
+  private actionDepth = 0;
+  /** Request signatures observed firing while idle (background polling/tickers), reset on top-level navigation. */
+  private readonly ambientKeys = new Set<string>();
+  /** Counts per signature within the current active action window to catch fast repeaters. */
+  private readonly inActionKeyCounts = new Map<string, number>();
 
   constructor(options: CapturedTrafficOptions = {}) {
     this.maxExchanges = normalizeLimit(options.maxExchanges, DEFAULT_MAX_CAPTURED_EXCHANGES);
     this.maxExchangeBytes = normalizeLimit(options.maxExchangeBytes, DEFAULT_MAX_CAPTURED_EXCHANGE_BYTES);
+  }
+
+  get isActionActive(): boolean {
+    return this.actionDepth > 0;
+  }
+
+  beginActionWindow(): void {
+    if (this.actionDepth === 0) this.inActionKeyCounts.clear();
+    this.actionDepth += 1;
+  }
+
+  endActionWindow(): void {
+    this.actionDepth = Math.max(0, this.actionDepth - 1);
+    if (this.actionDepth === 0) this.inActionKeyCounts.clear();
+  }
+
+  resetAmbientState(): void {
+    this.ambientKeys.clear();
+    this.inActionKeyCounts.clear();
   }
 
   get totalCapturedCount(): number {
@@ -292,13 +221,19 @@ export class CapturedTraffic {
     errorText?: string,
   ): void {
     const { url } = sanitizeUrlAndQuery(tracked.rawUrl, this.redactedFields);
+    const isAmbient =
+      tracked.isAmbient || Boolean(tracked.ambientKey && this.ambientKeys.has(tracked.ambientKey));
     this.outcomes.push({
       seq: tracked.seq,
       requestId: tracked.requestId,
       method: tracked.method,
       url,
       origin: tracked.origin,
+      pathname: tracked.pathname,
       resourceType: tracked.resourceType,
+      ...(tracked.frameId ? { frameId: tracked.frameId } : {}),
+      ...(tracked.initiatorSig ? { initiatorSig: tracked.initiatorSig } : {}),
+      isAmbient,
       startedAtMs: tracked.startedAtMs,
       isApiCandidate: tracked.isApiCandidate,
       isStreaming: tracked.isStreaming,
@@ -318,18 +253,29 @@ export class CapturedTraffic {
   outcomesSince(sinceSeq: number): ObservedRequestOutcome[] {
     const out: ObservedRequestOutcome[] = [];
     for (const rec of this.outcomes) {
-      if (rec.seq > sinceSeq) out.push(rec);
+      if (rec.seq > sinceSeq) {
+        const key = rec.initiatorSig
+          ? `${rec.frameId ?? ""}\0${rec.method}\0${rec.origin}\0${rec.pathname}\0${rec.initiatorSig}`
+          : undefined;
+        const promotedAmbient = !rec.isAmbient && Boolean(key && this.ambientKeys.has(key));
+        out.push(promotedAmbient ? { ...rec, isAmbient: true } : rec);
+      }
     }
     for (const req of this.inFlight.values()) {
       if (req.seq <= sinceSeq) continue;
       const { url } = sanitizeUrlAndQuery(req.rawUrl, this.redactedFields);
+      const isAmbient = req.isAmbient || Boolean(req.ambientKey && this.ambientKeys.has(req.ambientKey));
       out.push({
         seq: req.seq,
         requestId: req.requestId,
         method: req.method,
         url,
         origin: req.origin,
+        pathname: req.pathname,
         resourceType: req.resourceType,
+        ...(req.frameId ? { frameId: req.frameId } : {}),
+        ...(req.initiatorSig ? { initiatorSig: req.initiatorSig } : {}),
+        isAmbient,
         startedAtMs: req.startedAtMs,
         isApiCandidate: req.isApiCandidate,
         isStreaming: req.isStreaming,
@@ -385,22 +331,49 @@ export class CapturedTraffic {
         NON_SETTLE_RESOURCE_TYPES.has(resourceType) ||
         NON_SETTLE_URL_PATH_PATTERN.test(parsedPath);
 
+      const isApiCandidate = resourceType === "xhr" || resourceType === "fetch";
+      const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
+      const method = (req.method ?? "GET").toUpperCase();
+      const initiatorSig = initiatorSignatureOf(params.initiator);
+      const ambientKey = isApiCandidate
+        ? `${frameId ?? ""}\0${method}\0${parsedOrigin}\0${parsedPath}\0${initiatorSig}`
+        : undefined;
+      let isAmbient = false;
+      if (ambientKey) {
+        if (!this.isActionActive) {
+          if (this.ambientKeys.size < 256) this.ambientKeys.add(ambientKey);
+          isAmbient = true;
+        } else {
+          const seenInAction = (this.inActionKeyCounts.get(ambientKey) ?? 0) + 1;
+          this.inActionKeyCounts.set(ambientKey, seenInAction);
+          if (seenInAction >= 2) {
+            if (this.ambientKeys.size < 256) this.ambientKeys.add(ambientKey);
+          }
+          isAmbient = this.ambientKeys.has(ambientKey);
+        }
+      }
+
       this.reqSeq += 1;
       this.lastActivityMs = Date.now();
       this.inFlight.set(requestId, {
         seq: this.reqSeq,
         requestId,
-        method: (req.method ?? "GET").toUpperCase(),
+        method,
         rawUrl: req.url,
         origin: parsedOrigin,
+        pathname: parsedPath,
         resourceType,
+        ...(frameId ? { frameId } : {}),
+        initiatorSig,
+        ...(ambientKey ? { ambientKey } : {}),
+        isAmbient,
         startedAtMs: Date.now(),
         requestHeaders: headers,
         hasAuthHeader,
         hasPostData: Boolean(req.hasPostData),
         ...(typeof req.postData === "string" ? { postData: req.postData } : {}),
         responseHeaders: {},
-        isApiCandidate: resourceType === "xhr" || resourceType === "fetch",
+        isApiCandidate,
         isStreaming,
         isSettleIgnored,
         isPassive: isFavicon || PASSIVE_RESOURCE_TYPES.has(resourceType),

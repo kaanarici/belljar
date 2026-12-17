@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CapturedApiExchange, DownloadReceipt } from "@belljar/contracts";
@@ -13,6 +12,7 @@ import {
   shouldPromoteJsonResponse,
 } from "./captured-traffic.ts";
 import type { CdpSessionBridge } from "./cdp-bridge.ts";
+import { buildDownloadReceipt, type PendingDownload } from "./network-downloads.ts";
 import { redactRecordHeaders, sanitizeUrlAndQuery } from "./network-redaction.ts";
 
 export type {
@@ -35,15 +35,6 @@ export interface NetworkIdleFilter {
   readonly ignoreStreaming?: boolean;
 }
 
-interface PendingDownload {
-  guid: string;
-  url: string;
-  suggestedFilename: string;
-  startedAtMs: number;
-  totalBytes: number;
-  receivedBytes: number;
-}
-
 export class NetworkCapture {
   private readonly traffic: CapturedTraffic;
   private readonly bridge: CdpSessionBridge | null;
@@ -63,6 +54,9 @@ export class NetworkCapture {
   private closed = false;
   private readonly canToggleNetwork: boolean;
   private networkDomainEnabled: boolean;
+  private currentMainFrameId: string | undefined;
+  private ambientSameDocNav = false;
+  private inActionSameDocNavCount = 0;
 
   constructor(
     bridge: CdpSessionBridge | null,
@@ -79,6 +73,24 @@ export class NetworkCapture {
 
   get isNetworkDomainEnabled(): boolean {
     return this.networkDomainEnabled;
+  }
+
+  get mainFrameId(): string | undefined {
+    return this.currentMainFrameId;
+  }
+
+  get hasAmbientSameDocNav(): boolean {
+    return this.ambientSameDocNav;
+  }
+
+  beginActionWindow(): void {
+    if (!this.traffic.isActionActive) this.inActionSameDocNavCount = 0;
+    this.traffic.beginActionWindow();
+  }
+
+  endActionWindow(): void {
+    this.traffic.endActionWindow();
+    if (!this.traffic.isActionActive) this.inActionSameDocNavCount = 0;
   }
 
   async ensureNetworkEnabled(): Promise<void> {
@@ -330,6 +342,40 @@ export class NetworkCapture {
     return idle;
   }
 
+  private handleDownloadBegin(params: Record<string, unknown>): void {
+    const guid = typeof params.guid === "string" ? params.guid : "";
+    if (!guid) return;
+    this.pendingDownloads.set(guid, {
+      guid,
+      url: typeof params.url === "string" ? params.url : "",
+      suggestedFilename: typeof params.suggestedFilename === "string" ? params.suggestedFilename : guid,
+      startedAtMs: Date.now(),
+      totalBytes: 0,
+      receivedBytes: 0,
+    });
+  }
+
+  private handleDownloadProgress(params: Record<string, unknown>): void {
+    const guid = typeof params.guid === "string" ? params.guid : "";
+    const state = typeof params.state === "string" ? params.state : "";
+    const pending = this.pendingDownloads.get(guid);
+    if (!pending) return;
+
+    if (typeof params.totalBytes === "number") pending.totalBytes = params.totalBytes;
+    if (typeof params.receivedBytes === "number") pending.receivedBytes = params.receivedBytes;
+    if (state !== "completed" && state !== "canceled") return;
+
+    this.pendingDownloads.delete(guid);
+    const receipt = buildDownloadReceipt(pending, this.downloadDir, state);
+    this.completedDownloads.push(receipt);
+    for (;;) {
+      const waiter = this.downloadWaiters.shift();
+      if (!waiter) break;
+      clearTimeout(waiter.timer);
+      waiter.resolve(receipt);
+    }
+  }
+
   private attachListeners(bridge: CdpSessionBridge): void {
     const offReq = this.traffic.observeRequests(bridge, () => this.notifyUpdate());
 
@@ -394,77 +440,39 @@ export class NetworkCapture {
       this.notifyUpdate();
     });
 
-    const handleDownloadBegin = (params: Record<string, unknown>) => {
-      const guid = typeof params.guid === "string" ? params.guid : "";
-      if (!guid) return;
-      this.pendingDownloads.set(guid, {
-        guid,
-        url: typeof params.url === "string" ? params.url : "",
-        suggestedFilename: typeof params.suggestedFilename === "string" ? params.suggestedFilename : guid,
-        startedAtMs: Date.now(),
-        totalBytes: 0,
-        receivedBytes: 0,
-      });
-    };
-
-    const handleDownloadProgress = (params: Record<string, unknown>) => {
-      const guid = typeof params.guid === "string" ? params.guid : "";
-      const state = typeof params.state === "string" ? params.state : "";
-      const pending = this.pendingDownloads.get(guid);
-      if (!pending) return;
-
-      if (typeof params.totalBytes === "number") pending.totalBytes = params.totalBytes;
-      if (typeof params.receivedBytes === "number") pending.receivedBytes = params.receivedBytes;
-
-      if (state === "completed" || state === "canceled") {
-        this.pendingDownloads.delete(guid);
-        let filePath = this.downloadDir ? join(this.downloadDir, guid) : "";
-        if (this.downloadDir && !existsSync(filePath)) {
-          const fallback = join(this.downloadDir, pending.suggestedFilename);
-          if (existsSync(fallback)) filePath = fallback;
-        }
-        let sha256 = "";
-        let actualBytes = pending.receivedBytes;
-        if (state === "completed" && filePath && existsSync(filePath)) {
-          const content = readFileSync(filePath);
-          actualBytes = content.byteLength;
-          sha256 = createHash("sha256").update(content).digest("hex");
-        }
-        const receipt: DownloadReceipt = {
-          guid,
-          url: pending.url,
-          suggestedFilename: pending.suggestedFilename,
-          filePath,
-          totalBytes: pending.totalBytes || actualBytes,
-          receivedBytes: actualBytes,
-          sha256,
-          state: state === "completed" ? "completed" : "canceled",
-          durationMs: Math.max(1, Date.now() - pending.startedAtMs),
-        };
-        this.completedDownloads.push(receipt);
-        for (;;) {
-          const waiter = this.downloadWaiters.shift();
-          if (!waiter) break;
-          clearTimeout(waiter.timer);
-          waiter.resolve(receipt);
-        }
+    const onDlBegin = (params: Record<string, unknown>) => this.handleDownloadBegin(params);
+    const onDlProg = (params: Record<string, unknown>) => this.handleDownloadProgress(params);
+    const offFrameNav = bridge.on("Page.frameNavigated", (params) => {
+      const frame = params.frame as { id?: string; parentId?: string } | undefined;
+      if (frame && !frame.parentId) {
+        if (typeof frame.id === "string" && frame.id.length > 0) this.currentMainFrameId = frame.id;
+        this.ambientSameDocNav = false;
+        this.inActionSameDocNavCount = 0;
+        this.traffic.resetAmbientState();
       }
-    };
-
-    const offDlBeginBrowser = bridge.onAny("Browser.downloadWillBegin", handleDownloadBegin);
-    const offDlProgBrowser = bridge.onAny("Browser.downloadProgress", handleDownloadProgress);
-    const offDlBeginPage = bridge.on("Page.downloadWillBegin", handleDownloadBegin);
-    const offDlProgPage = bridge.on("Page.downloadProgress", handleDownloadProgress);
+    });
+    const offSameDocNav = bridge.on("Page.navigatedWithinDocument", (params) => {
+      const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
+      if (this.currentMainFrameId && frameId && frameId !== this.currentMainFrameId) return;
+      if (!this.traffic.isActionActive) {
+        this.ambientSameDocNav = true;
+      } else {
+        this.inActionSameDocNavCount += 1;
+        if (this.inActionSameDocNavCount >= 2) this.ambientSameDocNav = true;
+      }
+    });
 
     this.unsubscribers.push(
       offReq,
       offRes,
       offDone,
       offFail,
-      offDlBeginBrowser,
-      offDlProgBrowser,
-      offDlBeginPage,
-      offDlProgPage,
+      bridge.onAny("Browser.downloadWillBegin", onDlBegin),
+      bridge.onAny("Browser.downloadProgress", onDlProg),
+      bridge.on("Page.downloadWillBegin", onDlBegin),
+      bridge.on("Page.downloadProgress", onDlProg),
+      offFrameNav,
+      offSameDocNav,
     );
   }
 

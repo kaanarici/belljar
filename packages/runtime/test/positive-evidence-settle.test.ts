@@ -20,8 +20,10 @@ function buildFixtureHtml(nonce: string, mode: string): string {
     .css-moving { animation: slideDown 160ms linear forwards; }
   </style></head><body>
     <div id="live-ticker">tick:0</div>
+    <div id="banner">-</div>
     <div id="status">idle</div>
     <div id="rerender-host"><button id="rerender-btn" type="button">Rerender Submit</button></div>
+    <div id="delegated-host"><button id="delegated-dead-btn" type="button">Delegated Dead</button></div>
     <div>
       <button id="delayed-nav-js-btn" type="button">Delayed JS Nav</button>
       <a id="delayed-nav-server-link" href="/slow-redirect?nonce=${encodeURIComponent(nonce)}&delayMs=160">Delayed Server Nav</a>
@@ -29,6 +31,10 @@ function buildFixtureHtml(nonce: string, mode: string): string {
       <button id="noop-silent-btn" type="button">Silent No-Op</button>
       <button id="noop-ticker-btn" type="button">Ticker No-Op</button>
       <button id="noop-spinner-btn" type="button">Spinner No-Op</button>
+      <button id="dead-order-btn" type="button">Place Order Dead</button>
+      <button id="live-order-btn" type="button">Place Order Live</button>
+      <button id="delayed-order-btn" type="button">Delayed Order</button>
+      <button id="once-delayed-btn" type="button">Once Delayed Order</button>
       <button id="reject-500-btn" type="button">Reject 500</button>
       <button id="reject-422-btn" type="button">Reject 422</button>
       <button id="lost-reset-btn" type="button">Lost Reset</button>
@@ -41,11 +47,47 @@ function buildFixtureHtml(nonce: string, mode: string): string {
     </div>
     <script>
       const NONCE = ${JSON.stringify(nonce)};
+      const MODE = ${JSON.stringify(mode)};
       const statusEl = document.getElementById("status");
       const tickerEl = document.getElementById("live-ticker");
-      if (${JSON.stringify(mode)} === "ambient_ticker") {
+      const bannerEl = document.getElementById("banner");
+      if (MODE === "ambient_ticker") {
         let t = 0;
         setInterval(() => { t += 1; tickerEl.textContent = "tick:" + t; }, 15);
+      }
+      if (MODE === "poll" || MODE === "all_noise" || MODE === "live_with_noise") {
+        setInterval(() => fetch("/api/poll").then((r) => r.text()).catch(() => {}), 40);
+      }
+      if (MODE === "hash" || MODE === "all_noise") {
+        let h = 0;
+        setInterval(() => { location.hash = "slide-" + (++h); }, 40);
+      }
+      if (MODE === "late" || MODE === "all_noise") {
+        setTimeout(() => { bannerEl.textContent = "Prices updated"; }, 230);
+      }
+      if (MODE === "thirdparty" || MODE === "all_noise" || MODE === "live_with_noise") {
+        setInterval(() => fetch("http://127.0.0.1:9/x").catch(() => {}), 40);
+      }
+      if (MODE === "all_noise") {
+        document.getElementById("delegated-host").addEventListener("click", (ev) => {
+          if (ev.target && ev.target.id === "nonexistent-real-btn") fetch("/api/order?nonce=" + encodeURIComponent(NONCE), { method: "POST" });
+        });
+      }
+      document.getElementById("live-order-btn").addEventListener("click", async () => {
+        const r = await fetch("/api/order?nonce=" + encodeURIComponent(NONCE), { method: "POST" });
+        const d = await r.json();
+        statusEl.textContent = "ordered:" + d.key;
+      });
+      if (MODE.startsWith("delayed_order_")) {
+        const ms = Number(MODE.slice("delayed_order_".length));
+        document.getElementById("delayed-order-btn").addEventListener("click", () => {
+          setTimeout(() => { fetch("/api/order?nonce=" + encodeURIComponent(NONCE), { method: "POST" }); }, ms);
+        });
+      }
+      if (MODE === "once_delayed") {
+        document.getElementById("once-delayed-btn").addEventListener("pointerdown", () => {
+          setTimeout(() => { fetch("/api/order?nonce=" + encodeURIComponent(NONCE), { method: "POST" }); }, 350);
+        }, { once: true });
       }
       document.getElementById("delayed-nav-js-btn").addEventListener("click", () => {
         setTimeout(() => { location.assign("/dest?case=delayed_nav_js&nonce=" + encodeURIComponent(NONCE)); }, 130);
@@ -186,6 +228,17 @@ describe("positive destination evidence settle (P19 Arm B2)", () => {
         req.socket.once("close", () => hungSockets.delete(req.socket));
         return;
       }
+      if (u.pathname === "/api/poll") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      if (u.pathname === "/api/order") {
+        bump(`order:${nonce}`);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, key: nonce }));
+        return;
+      }
       if (u.pathname === "/api/rerender" || u.pathname === "/api/move" || u.pathname === "/api/decoy") {
         bump(`${u.pathname.slice(5)}:${nonce}`);
         res.writeHead(200, { "content-type": "application/json" });
@@ -205,7 +258,7 @@ describe("positive destination evidence settle (P19 Arm B2)", () => {
         principalId: "p19-test",
         engineDigest: provider.engineInfo.digest,
         renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [origin] },
+        egressPolicy: { allowLoopbackOrigins: [origin, "http://127.0.0.1:9"] },
         deadlineMs: deadline,
       },
       "req-p19-test",
@@ -295,7 +348,9 @@ describe("positive destination evidence settle (P19 Arm B2)", () => {
       op: "click",
       target: sSpin.find({ role: "button", name: "Spinner No-Op" })!.ref,
     });
-    expect(rSpin.effect).toBe("suspected_noop");
+    expect(rSpin.effect).toBe("unverifiable");
+    expect(rSpin.outcome).toBe("action_unknown_after_dispatch");
+    expect(rSpin.ok).toBe(false);
 
     const sSilent = await openPage("noop-silent");
     const rSilent = await session.act({
@@ -395,4 +450,78 @@ describe("positive destination evidence settle (P19 Arm B2)", () => {
     expect(rChk.evidence.checkedFlipped).toBe(true);
     expect(performance.now() - t0).toBeLessThan(120);
   });
+
+  test("background polling, hash ticks, unrelated late text, and third-party failures never falsely confirm or block", async () => {
+    for (const mode of ["poll", "hash", "late", "thirdparty"] as const) {
+      for (let rep = 0; rep < 2; rep++) {
+        await session.goto(`${origin}/page?nonce=noise-${mode}-${rep}&mode=${mode}`, { waitUntil: "load" });
+        await sleep(150);
+        const snap = await session.snapshot({ diff: false });
+        const r = await session.act({
+          op: "click",
+          target: snap.find({ role: "button", name: "Place Order Dead" })!.ref,
+        });
+        expect(r.ok).toBe(true);
+        expect(r.effect).toBe("suspected_noop");
+        expect(r.evidence.requestMatched).toBeUndefined();
+        expect(r.evidence.urlChanged).toBe(false);
+        expect(r.evidence.domMutated).toBe(false);
+      }
+    }
+
+    // Delegated listener on ancestor + all background noises simultaneously: never confirms, never lost_reply.
+    await session.goto(`${origin}/page?nonce=noise-all&mode=all_noise`, { waitUntil: "load" });
+    await sleep(150);
+    const sAll = await session.snapshot({ diff: false });
+    const rAll = await session.act({
+      op: "click",
+      target: sAll.find({ role: "button", name: "Delegated Dead" })!.ref,
+    });
+    expect(rAll.effect).toBe("unverifiable");
+    expect(rAll.outcome).toBe("action_unknown_after_dispatch");
+    expect(rAll.evidence.reason).toBe("unconfirmed_handler_activity");
+    expect(rAll.evidence.requestMatched).toBeUndefined();
+    expect(counts.get("order:noise-all") ?? 0).toBe(0);
+
+    // Live order button on a page with polling + failing third-party fetches confirms on /api/order only.
+    await session.goto(`${origin}/page?nonce=live-noise&mode=live_with_noise`, { waitUntil: "load" });
+    await sleep(150);
+    const sLive = await session.snapshot({ diff: false });
+    const rLive = await session.act({
+      op: "click",
+      target: sLive.find({ role: "button", name: "Place Order Live" })!.ref,
+    });
+    expect(rLive.ok).toBe(true);
+    expect(rLive.effect).toBe("confirmed");
+    expect(rLive.evidence.requestMatched?.url).toContain("/api/order");
+    expect(counts.get("order:live-noise")).toBe(1);
+  }, 60_000);
+
+  test("late handlers (>180ms) and {once:true} handlers report unknown rather than suspected_noop", async () => {
+    for (const delay of [200, 400, 800] as const) {
+      const nonce = `late-${delay}`;
+      const snap = await openPage(nonce, `delayed_order_${delay}`);
+      const r = await session.act({
+        op: "click",
+        target: snap.find({ role: "button", name: "Delayed Order" })!.ref,
+      });
+      expect(r.ok).toBe(false);
+      expect(r.outcome).toBe("action_unknown_after_dispatch");
+      expect(r.effect).toBe("unverifiable");
+      expect(r.evidence.reason).toBe("unconfirmed_handler_activity");
+      await sleep(delay + 150);
+      expect(counts.get(`order:${nonce}`)).toBe(1);
+    }
+
+    const sOnce = await openPage("once-late", "once_delayed");
+    const rOnce = await session.act({
+      op: "click",
+      target: sOnce.find({ role: "button", name: "Once Delayed Order" })!.ref,
+    });
+    expect(rOnce.ok).toBe(false);
+    expect(rOnce.outcome).toBe("action_unknown_after_dispatch");
+    expect(rOnce.effect).toBe("unverifiable");
+    await sleep(500);
+    expect(counts.get("order:once-late")).toBe(1);
+  }, 60_000);
 });
