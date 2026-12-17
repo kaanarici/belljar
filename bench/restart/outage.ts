@@ -451,8 +451,15 @@ origin.kill();
 await origin.exited;
 Bun.spawnSync([bin, "daemon", "stop"], { env });
 await Bun.sleep(1_000);
-const left = execFileSync("sh", ["-c", `pgrep -f '${root}' || true`], { encoding: "utf8" }).trim();
+let left = "";
+try {
+  left = execFileSync("pgrep", ["-f", root], { encoding: "utf8" }).trim();
+} catch {}
 console.log(JSON.stringify({ leftovers: left ? left.split("\n").length : 0 }));
-if (left) execFileSync("sh", ["-c", `pkill -9 -f '${root}' || true`]);
+if (left) {
+  try {
+    execFileSync("pkill", ["-9", "-f", root]);
+  } catch {}
+}
 if (!process.env.KEEP) rmSync(root, { recursive: true, force: true });
 process.exit(0);
