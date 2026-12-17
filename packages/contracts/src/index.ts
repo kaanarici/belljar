@@ -40,6 +40,7 @@ export {
   toWireSnapshotOptions,
   type WatchCatalogResult,
   type WatchEvent,
+  type WatchResetReason,
 } from "./catalog.ts";
 export {
   CatalogDispatcher,

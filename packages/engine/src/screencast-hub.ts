@@ -1,31 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
-import type http from "node:http";
+import { WIRE_LIMITS } from "@belljar/contracts";
+import {
+  attachViewerDrain,
+  type BoundedSseSink,
+  cleanupViewerDelivery,
+  deliverSharedFrame,
+  encodeSharedSseFrame,
+  extractRequestToken,
+  MAX_SCREENCAST_SUBSCRIBERS,
+  type ScreencastBridge,
+  type ScreencastFrame,
+  type ScreencastFrameListener,
+  type ScreencastSinkHandle,
+  type ScreencastSinkOptions,
+  ScreencastSubscriberLimitError,
+  type ScreencastViewerMeta,
+  type SharedSseFrame,
+  type ViewerBackpressurePolicy,
+  type ViewerDeliveryState,
+  wrapSinkWithEnd,
+} from "./sse-sink.ts";
 
-/** The slice of `GuardedControlBridge` a screencast needs (kept local so control.ts can own one). */
-export interface ScreencastBridge {
-  readonly sessionId: string;
-  onActiveTabChange(listener: (previousSessionId: string) => void): () => void;
-  dispatchGuardedCdp<T extends Record<string, unknown> = Record<string, unknown>>(
-    method: string,
-    params?: Record<string, unknown>,
-    options?: { scope?: "session" | "browser"; sessionId?: string },
-  ): Promise<T>;
-  subscribeGuardedEvents(
-    handler: (method: string, params: Record<string, unknown>, sessionId?: string) => void,
-    options?: { method?: string; sessionOnly?: boolean; onInactive?: () => void },
-  ): () => void;
-}
-
-export interface ScreencastFrame {
-  index: number;
-  capturedAtMs: number;
-  width: number;
-  height: number;
-  mimeType: "image/jpeg";
-  data: string;
-}
-
-export type ScreencastFrameListener = (frame: ScreencastFrame) => void;
+export {
+  extractRequestToken,
+  MAX_SCREENCAST_SUBSCRIBERS,
+  type ScreencastBridge,
+  type ScreencastFrame,
+  type ScreencastFrameListener,
+  type ScreencastSinkHandle,
+  type ScreencastSinkOptions,
+  ScreencastSubscriberLimitError,
+  type ScreencastViewerMeta,
+};
 
 export interface ScreencastHubOptions {
   handle: ScreencastBridge;
@@ -40,43 +46,19 @@ export interface ScreencastHubOptions {
   canBroadcast?: () => boolean;
   onViewportResize?: (width: number, height: number) => void;
   onInactive?: () => void;
+  /** Per-viewer outbound byte ceiling before coalescing/shedding (default `WIRE_LIMITS.MAX_LIVE_VIEW_BUFFERED_BYTES`). */
+  maxViewerBufferedBytes?: number;
+  /** Per-viewer no-progress stall timeout before shedding (default `WIRE_LIMITS.MAX_LIVE_VIEW_STALL_MS`). */
+  maxViewerStallMs?: number;
 }
 
-export interface ScreencastViewerMeta {
-  tokenId?: string;
-  tokenHash?: string;
-}
+export type ScreencastSink = BoundedSseSink;
 
-export interface ScreencastSink {
-  write(chunk: string): void;
-  end(): void;
-}
-
-export interface ScreencastSinkOptions extends ScreencastViewerMeta {
-  minFrameIntervalMs?: number;
-}
-
-export interface ScreencastSinkHandle {
-  isActive(): boolean;
-  remove(): void;
-}
-
-interface ActiveViewer {
-  readonly sink: ScreencastSink;
+interface ActiveViewer extends ViewerDeliveryState<ScreencastFrame> {
   readonly expiryTimer: ReturnType<typeof setTimeout>;
   readonly meta: ScreencastViewerMeta;
   readonly minFrameIntervalMs: number;
-  lastFrameAtMs: number;
 }
-
-export function extractRequestToken(req: http.IncomingMessage, parsedUrl: URL, allowQueryFallback: boolean) {
-  const bearer = req.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
-  return (
-    bearer || (allowQueryFallback ? parsedUrl.searchParams.get("token")?.trim() : undefined) || undefined
-  );
-}
-
-const sseFrame = (frame: ScreencastFrame): string => `event: frame\ndata: ${JSON.stringify(frame)}\n\n`;
 
 export class ScreencastHub {
   private readonly handle: ScreencastBridge;
@@ -86,9 +68,12 @@ export class ScreencastHub {
   readonly maxHeight: number;
   readonly everyNthFrame: number;
   readonly settleDelayMs: number;
+  readonly maxViewerBufferedBytes: number;
+  readonly maxViewerStallMs: number;
   private readonly viewers = new Set<ActiveViewer>();
   private readonly frameListeners = new Set<ScreencastFrameListener>();
   private latest: ScreencastFrame | null = null;
+  private latestShared: SharedSseFrame<ScreencastFrame> | null = null;
   private frameIndex = 0;
   private viewportWidth: number;
   private viewportHeight: number;
@@ -98,6 +83,8 @@ export class ScreencastHub {
   private settleTimer: ReturnType<typeof setTimeout> | undefined;
   private started = false;
   private stopped = false;
+  shedViewersCount = 0;
+  coalescedFramesCount = 0;
 
   constructor(options: ScreencastHubOptions) {
     this.handle = options.handle;
@@ -107,6 +94,11 @@ export class ScreencastHub {
     this.maxHeight = options.maxHeight ?? 720;
     this.everyNthFrame = Math.max(1, options.everyNthFrame ?? 1);
     this.settleDelayMs = Math.max(0, options.settleDelayMs ?? 150);
+    this.maxViewerBufferedBytes = Math.max(
+      16 * 1024,
+      options.maxViewerBufferedBytes ?? WIRE_LIMITS.MAX_LIVE_VIEW_BUFFERED_BYTES,
+    );
+    this.maxViewerStallMs = Math.max(50, options.maxViewerStallMs ?? WIRE_LIMITS.MAX_LIVE_VIEW_STALL_MS);
     this.viewportWidth = options.initialWidth ?? this.maxWidth;
     this.viewportHeight = options.initialHeight ?? this.maxHeight;
   }
@@ -225,10 +217,34 @@ export class ScreencastHub {
       const snap = await this.send("Page.captureScreenshot", { format: "jpeg", quality: this.quality });
       if (!snap.data) return null;
       this.latest = this.nextFrame(snap.data);
+      this.latestShared = null;
       return this.latest;
     } catch {
       return null;
     }
+  }
+
+  private sharedFrameFor(frame: ScreencastFrame): SharedSseFrame<ScreencastFrame> {
+    if (this.latestShared?.frame === frame) return this.latestShared;
+    const encoded = encodeSharedSseFrame(frame);
+    if (this.latest === frame) this.latestShared = encoded;
+    return encoded;
+  }
+
+  private deliveryPolicy(): ViewerBackpressurePolicy<ScreencastFrame, ActiveViewer> {
+    return {
+      maxBufferedBytes: this.maxViewerBufferedBytes,
+      maxStallMs: this.maxViewerStallMs,
+      isAlive: (v) => this.viewers.has(v),
+      onCoalesced: () => {
+        this.coalescedFramesCount += 1;
+      },
+      onShed: (v) => {
+        this.shedViewersCount += 1;
+        this.removeViewer(v);
+      },
+      onError: (v) => this.removeViewer(v),
+    };
   }
 
   broadcastFrame(frame: ScreencastFrame, options: { force?: boolean } = {}): void {
@@ -238,43 +254,39 @@ export class ScreencastHub {
       return;
     }
     this.latest = frame;
+    this.latestShared = null;
     for (const listener of [...this.frameListeners]) {
       try {
         listener(frame);
       } catch {}
     }
     if (this.viewers.size === 0) return;
-    const payload = sseFrame(frame);
+    const shared = this.sharedFrameFor(frame);
+    const policy = this.deliveryPolicy();
     const now = Date.now();
     for (const viewer of [...this.viewers]) {
       if (!options.force && now - viewer.lastFrameAtMs < viewer.minFrameIntervalMs) continue;
-      try {
-        viewer.sink.write(payload);
-        viewer.lastFrameAtMs = now;
-      } catch {
-        this.removeViewer(viewer);
-      }
+      deliverSharedFrame(viewer, shared, now, policy);
     }
   }
 
   addSink(sink: ScreencastSink, ttlMs: number, options: ScreencastSinkOptions = {}): ScreencastSinkHandle {
-    const { tokenId, tokenHash } = options;
     const viewer: ActiveViewer = {
       sink,
-      meta: { tokenId, tokenHash },
+      meta: { tokenId: options.tokenId, tokenHash: options.tokenHash },
       minFrameIntervalMs: Math.max(0, options.minFrameIntervalMs ?? 0),
       lastFrameAtMs: 0,
+      pendingFrame: null,
+      stalledSinceMs: null,
+      lastBufferedBytes: 0,
+      stallTimer: undefined,
+      offDrain: undefined,
       expiryTimer: setTimeout(() => this.removeViewer(viewer), Math.max(1, ttlMs)),
     };
+    const policy = this.deliveryPolicy();
+    attachViewerDrain(viewer, policy);
     this.viewers.add(viewer);
-    if (this.latest) {
-      try {
-        sink.write(sseFrame(this.latest));
-        viewer.lastFrameAtMs = Date.now();
-      } catch {
-        this.removeViewer(viewer);
-      }
-    }
+    if (this.latest) deliverSharedFrame(viewer, this.sharedFrameFor(this.latest), Date.now(), policy);
     return {
       isActive: () => !this.stopped && this.viewers.has(viewer),
       remove: () => this.removeViewer(viewer),
@@ -326,20 +338,11 @@ export class ScreencastHub {
   private removeViewer(viewer: ActiveViewer): void {
     if (!this.viewers.delete(viewer)) return;
     clearTimeout(viewer.expiryTimer);
+    cleanupViewerDelivery(viewer);
     if (this.viewers.size === 0) this.clearSettleTimer();
     try {
       viewer.sink.end();
     } catch {}
-  }
-}
-
-export const MAX_SCREENCAST_SUBSCRIBERS = 16;
-
-export class ScreencastSubscriberLimitError extends Error {
-  readonly code = "SCREENCAST_SUBSCRIBER_LIMIT" as const;
-  constructor(readonly limit: number) {
-    super(`screencast is limited to ${limit} concurrent subscribers`);
-    this.name = "ScreencastSubscriberLimitError";
   }
 }
 
@@ -404,7 +407,7 @@ export class SharedScreencast {
       return { isActive: () => false, remove: () => {} };
     }
     delete slot.pending;
-    const viewer = hub.addSink({ write: (chunk) => sink.write(chunk), end }, ttlMs, opts);
+    const viewer = hub.addSink(wrapSinkWithEnd(sink, end), ttlMs, opts);
     if (!hub.latestFrame) {
       void hub.captureOnDemand().then((f) => f && viewer.isActive() && hub.broadcastFrame(f));
     }

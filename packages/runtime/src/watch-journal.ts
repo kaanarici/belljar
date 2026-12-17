@@ -5,13 +5,17 @@ import type {
   WatchCatalogInput,
   WatchCatalogResult,
   WatchEvent,
+  WatchResetReason,
 } from "@belljar/contracts";
 import { SnapshotTracker } from "./snapshot.ts";
 import { applySnapshotTokenBudget, assertSnapshotBudget, estimateTokens } from "./snapshot-budget.ts";
 import { unifiedLineDiff } from "./watch.ts";
 
 const MAX_WATCH_STREAMS = 8;
+const MAX_EVICTED_KEYS = 256;
 const MAX_RETAINED_EVENTS = 128;
+const MAX_STREAM_RETAINED_BYTES = 512 * 1024;
+const MAX_EVENT_AGE_MS = 60_000;
 const MAX_WATCH_REPLY_BYTES = 256 * 1024;
 const DEFAULT_WATCH_LIMIT = 20;
 const DEFAULT_POLL_INTERVAL_MS = 100;
@@ -25,14 +29,28 @@ interface WatchFrame {
   readonly truncated: boolean;
 }
 
+interface RetainedWatchEvent {
+  readonly event: WatchEvent;
+  readonly bytes: number;
+}
+
 interface WatchStreamState {
   readonly key: string;
   readonly tracker: SnapshotTracker;
-  readonly events: WatchEvent[];
+  readonly events: RetainedWatchEvent[];
+  retainedBytes: number;
   lastFrame: WatchFrame | null;
   seq: number;
   droppedBefore: number;
   lastUsedAtMs: number;
+  recreatedAfterEviction: boolean;
+}
+
+export interface WatchJournalOptions {
+  readonly maxStreams?: number;
+  readonly maxRetainedEvents?: number;
+  readonly maxStreamRetainedBytes?: number;
+  readonly maxEventAgeMs?: number;
 }
 
 export interface WatchJournalSource {
@@ -59,26 +77,64 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+function initialEventFromFrame(frame: WatchFrame, seq: number, timestampMs: number): WatchEvent {
+  return {
+    kind: "initial",
+    seq,
+    timestampMs,
+    url: frame.url,
+    snapshotId: frame.snapshotId,
+    tree: frame.tree,
+    estimatedTokens: estimateTokens(frame.tree),
+    truncated: frame.truncated,
+  };
+}
+
 /**
  * Owner-side bounded watch journal for the generated `watch` catalog operation.
  * Keeps read-only `@wN` ref tables completely separate from owner `@eN` refs and `latestSnapshotId`.
  */
 export class SessionWatchJournal {
   private readonly streams = new Map<string, WatchStreamState>();
+  private readonly evictedKeys = new Set<string>();
+  private readonly maxStreams: number;
+  private readonly maxRetainedEvents: number;
+  private readonly maxStreamRetainedBytes: number;
+  private readonly maxEventAgeMs: number;
 
-  constructor(private readonly source: WatchJournalSource) {}
+  constructor(
+    private readonly source: WatchJournalSource,
+    options: WatchJournalOptions = {},
+  ) {
+    this.maxStreams = Math.max(1, options.maxStreams ?? MAX_WATCH_STREAMS);
+    this.maxRetainedEvents = Math.max(1, options.maxRetainedEvents ?? MAX_RETAINED_EVENTS);
+    this.maxStreamRetainedBytes = Math.max(
+      4 * 1024,
+      options.maxStreamRetainedBytes ?? MAX_STREAM_RETAINED_BYTES,
+    );
+    this.maxEventAgeMs = Math.max(100, options.maxEventAgeMs ?? MAX_EVENT_AGE_MS);
+  }
 
   currentCursor(args: WatchCatalogInput = {}): number {
     return this.streams.get(streamKeyOf(args))?.seq ?? 0;
   }
 
-  private getOrCreateStream(key: string): WatchStreamState {
+  private rememberEvicted(key: string): void {
+    this.evictedKeys.delete(key);
+    this.evictedKeys.add(key);
+    if (this.evictedKeys.size > MAX_EVICTED_KEYS) {
+      const oldest = this.evictedKeys.values().next().value;
+      if (oldest !== undefined) this.evictedKeys.delete(oldest);
+    }
+  }
+
+  private getOrCreateStream(key: string): { stream: WatchStreamState; justEvicted: boolean } {
     const existing = this.streams.get(key);
     if (existing) {
       existing.lastUsedAtMs = Date.now();
-      return existing;
+      return { stream: existing, justEvicted: false };
     }
-    if (this.streams.size >= MAX_WATCH_STREAMS) {
+    if (this.streams.size >= this.maxStreams) {
       let oldestKey: string | null = null;
       let oldestAt = Number.POSITIVE_INFINITY;
       for (const [k, st] of this.streams) {
@@ -87,29 +143,48 @@ export class SessionWatchJournal {
           oldestKey = k;
         }
       }
-      if (oldestKey !== null) this.streams.delete(oldestKey);
+      if (oldestKey !== null) {
+        this.streams.delete(oldestKey);
+        this.rememberEvicted(oldestKey);
+      }
     }
+    const justEvicted = this.evictedKeys.delete(key);
     const created: WatchStreamState = {
       key,
       tracker: new SnapshotTracker(),
       events: [],
+      retainedBytes: 0,
       lastFrame: null,
       seq: 0,
       droppedBefore: 0,
       lastUsedAtMs: Date.now(),
+      recreatedAfterEviction: justEvicted,
     };
     this.streams.set(key, created);
-    return created;
+    return { stream: created, justEvicted };
+  }
+
+  private pruneEvents(stream: WatchStreamState, nowMs: number): void {
+    let droppedSeq = stream.droppedBefore;
+    while (stream.events.length > 0) {
+      const first = stream.events[0];
+      if (!first) break;
+      const overCount = stream.events.length > this.maxRetainedEvents;
+      const overBytes = stream.events.length > 1 && stream.retainedBytes > this.maxStreamRetainedBytes;
+      const overAge = nowMs - first.event.timestampMs > this.maxEventAgeMs;
+      if (!overCount && !overBytes && !overAge) break;
+      stream.events.shift();
+      stream.retainedBytes = Math.max(0, stream.retainedBytes - first.bytes);
+      droppedSeq = Math.max(droppedSeq, first.event.seq);
+    }
+    stream.droppedBefore = droppedSeq;
   }
 
   private appendEvent(stream: WatchStreamState, event: WatchEvent): void {
-    stream.events.push(event);
-    if (stream.events.length > MAX_RETAINED_EVENTS) {
-      const drop = stream.events.length - MAX_RETAINED_EVENTS;
-      stream.events.splice(0, drop);
-      const first = stream.events[0];
-      if (first) stream.droppedBefore = first.seq - 1;
-    }
+    const bytes = Buffer.byteLength(JSON.stringify(event), "utf8");
+    stream.events.push({ event, bytes });
+    stream.retainedBytes += bytes;
+    this.pruneEvents(stream, event.timestampMs);
   }
 
   private async captureFrame(stream: WatchStreamState, args: WatchCatalogInput): Promise<WatchFrame | null> {
@@ -143,16 +218,7 @@ export class SessionWatchJournal {
     if (!stream.lastFrame) {
       stream.seq += 1;
       stream.lastFrame = next;
-      this.appendEvent(stream, {
-        kind: "initial",
-        seq: stream.seq,
-        timestampMs: Date.now(),
-        url: next.url,
-        snapshotId: next.snapshotId,
-        tree: next.tree,
-        estimatedTokens: estimateTokens(next.tree),
-        truncated: next.truncated,
-      });
+      this.appendEvent(stream, initialEventFromFrame(next, stream.seq, Date.now()));
       return true;
     }
     if (sameFrame(next, stream.lastFrame)) return false;
@@ -185,23 +251,37 @@ export class SessionWatchJournal {
     return true;
   }
 
+  private buildResetReply(stream: WatchStreamState, resetReason: WatchResetReason): WatchCatalogResult {
+    const events: WatchEvent[] = stream.lastFrame
+      ? [initialEventFromFrame(stream.lastFrame, stream.seq, Date.now())]
+      : [];
+    return {
+      cursor: stream.seq,
+      events,
+      hasMore: false,
+      truncated: false,
+      droppedBefore: stream.droppedBefore,
+      reset: true,
+      resetReason,
+    };
+  }
+
   private sliceBounded(stream: WatchStreamState, after: number, limit: number): WatchCatalogResult {
-    const matching = stream.events.filter((ev) => ev.seq > after);
+    const matching = stream.events.filter((entry) => entry.event.seq > after);
     const selected: WatchEvent[] = [];
     let bytes = 0;
     let truncated = false;
-    for (const ev of matching) {
+    for (const entry of matching) {
       if (selected.length >= limit) break;
-      const evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
-      if (selected.length > 0 && bytes + evBytes > MAX_WATCH_REPLY_BYTES) {
+      if (selected.length > 0 && bytes + entry.bytes > MAX_WATCH_REPLY_BYTES) {
         truncated = true;
         break;
       }
-      selected.push(ev);
-      bytes += evBytes;
+      selected.push(entry.event);
+      bytes += entry.bytes;
     }
     const lastSelected = selected.at(-1);
-    const cursor = lastSelected ? lastSelected.seq : Math.max(after, stream.seq);
+    const cursor = lastSelected ? lastSelected.seq : stream.seq;
     const hasMore = matching.length > selected.length;
     return {
       cursor,
@@ -219,14 +299,33 @@ export class SessionWatchJournal {
     const waitMs = args.waitMs ?? 0;
     const pollIntervalMs = args.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const debounceMs = args.debounceMs ?? DEFAULT_DEBOUNCE_MS;
-    const stream = this.getOrCreateStream(streamKeyOf(args));
+    const { stream, justEvicted } = this.getOrCreateStream(streamKeyOf(args));
+    this.pruneEvents(stream, Date.now());
 
-    const alreadyPending = stream.events.some((ev) => ev.seq > after);
+    // Detect stale cursor from an evicted stream or compacted ring history before slicing.
+    let resetReason: WatchResetReason | undefined;
+    if (after > 0) {
+      if (justEvicted) {
+        resetReason = "stream_evicted";
+      } else if (after > stream.seq) {
+        resetReason = stream.recreatedAfterEviction ? "stream_evicted" : "cursor_out_of_range";
+      } else if (after < stream.droppedBefore) {
+        resetReason = "cursor_out_of_range";
+      }
+    }
+
+    if (resetReason) {
+      await this.sampleOnce(stream, args, debounceMs);
+      this.pruneEvents(stream, Date.now());
+      return this.buildResetReply(stream, resetReason);
+    }
+
+    const alreadyPending = stream.events.some((entry) => entry.event.seq > after);
     if (!alreadyPending || after === 0) {
       await this.sampleOnce(stream, args, debounceMs);
     }
 
-    if (!stream.events.some((ev) => ev.seq > after) && waitMs > 0) {
+    if (!stream.events.some((entry) => entry.event.seq > after) && waitMs > 0) {
       const deadline = Date.now() + waitMs;
       while (!this.source.isClosed() && Date.now() < deadline) {
         const remaining = deadline - Date.now();
@@ -238,6 +337,7 @@ export class SessionWatchJournal {
       }
     }
 
+    this.pruneEvents(stream, Date.now());
     return this.sliceBounded(stream, after, limit);
   }
 }

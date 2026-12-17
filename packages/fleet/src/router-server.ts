@@ -34,8 +34,8 @@ import {
 } from "./proxy.ts";
 
 export const DEFAULT_WS_MAX_PREOPEN_FRAMES = 16;
-export const DEFAULT_WS_MAX_PREOPEN_BYTES = 1024 * 1024;
-export const DEFAULT_WS_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_WS_MAX_PREOPEN_BYTES = 256 * 1024;
+export const DEFAULT_WS_MAX_BUFFERED_BYTES = WIRE_LIMITS.MAX_CDP_BUFFERED_BYTES;
 export const DEFAULT_WS_CONNECT_TIMEOUT_MS = 10_000;
 
 export interface FleetRouterMetricsSnapshot {

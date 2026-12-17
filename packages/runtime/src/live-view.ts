@@ -12,11 +12,13 @@ import {
   safeTokenHashEqual,
 } from "@belljar/contracts";
 import {
+  createBoundedHttpSseSink,
   dispatchHumanInput as dispatchEngineHumanInput,
   extractRequestToken,
   getGuardedControlBridge,
   ScreencastSubscriberLimitError,
   type SharedScreencast,
+  wrapSinkWithEnd,
 } from "@belljar/engine/internal";
 import { type LiveViewLeaseRef, type LiveViewToken, LiveViewTokenStore } from "./live-tokens.ts";
 import { createLiveViewNonce, liveViewPageHeaders, renderLiveViewPage } from "./live-view-page.ts";
@@ -55,7 +57,7 @@ export async function joinLiveView(
     sink.end();
   };
   try {
-    viewer = await screencast.addSink({ write: (chunk) => sink.write(chunk), end }, ttlMs, options);
+    viewer = await screencast.addSink(wrapSinkWithEnd(sink, end), ttlMs, options);
   } catch (error) {
     throw error instanceof ScreencastSubscriberLimitError ? new LiveViewerLimitError() : error;
   }
@@ -276,16 +278,7 @@ function createViewerServer(
       viewer = await joinLiveView(
         screencast,
         viewers,
-        {
-          write: (chunk) => {
-            if (res.writableEnded || res.destroyed) throw new Error("viewer_closed");
-            res.write(chunk);
-          },
-          end: () => {
-            if (!res.writableEnded) res.end();
-            res.destroy();
-          },
-        },
+        createBoundedHttpSseSink(res),
         Math.max(1, verified.record.expiresAtMs - Date.now()),
         { tokenId: verified.record.tokenId, tokenHash: verified.record.tokenHash, minFrameIntervalMs },
       );

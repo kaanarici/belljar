@@ -224,7 +224,7 @@ export async function* streamWatchCatalog(
       }),
     );
     if (!reply || signal?.aborted) return;
-    cursor = Math.max(cursor, reply.cursor);
+    cursor = reply.reset ? reply.cursor : Math.max(cursor, reply.cursor);
     for (const ev of reply.events) {
       yield ev;
       emitted += 1;

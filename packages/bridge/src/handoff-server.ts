@@ -12,7 +12,12 @@ import {
   liveInputTurn,
 } from "@belljar/contracts";
 import { redactUrl } from "@belljar/engine";
-import { dispatchHumanInput, extractRequestToken, type RawSnapshotResult } from "@belljar/engine/internal";
+import {
+  createBoundedHttpSseSink,
+  dispatchHumanInput,
+  extractRequestToken,
+  type RawSnapshotResult,
+} from "@belljar/engine/internal";
 import type { HandoffPageSnapshot } from "./handoff-http.ts";
 import * as HandoffHttp from "./handoff-http.ts";
 import * as HandoffSession from "./handoff-session.ts";
@@ -198,17 +203,11 @@ async function handleHandoffRead(
     res.write(": connected\n\n");
     let viewer: HandoffSession.ViewerHandle | undefined;
     req.on("close", () => viewer?.remove());
-    const sink = {
-      write: (chunk: string) => {
-        if (res.writableEnded || res.destroyed) throw new Error("viewer_closed");
-        res.write(chunk);
-      },
-      end: () => {
+    const sink = createBoundedHttpSseSink(res, {
+      onEnd: () => {
         if (viewer) viewers.delete(viewer);
-        if (!res.writableEnded) res.end();
-        res.destroy();
       },
-    };
+    });
     try {
       viewer = await screencast.addSink(sink, Math.max(1, expiresAtMs - Date.now()), { tokenHash });
     } catch {

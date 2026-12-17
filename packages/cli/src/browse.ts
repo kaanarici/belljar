@@ -167,13 +167,14 @@ async function useSession(command: BrowseRequest) {
     const res = await runOp("watch", parsed.value, false);
     if (!res.ok) return res.exitCode;
     const result = res.reply.value;
+    const resetTag = result.reset ? ` (reset: ${result.resetReason ?? "cursor_reset"})` : "";
     const text =
       result.events.length === 0
-        ? `cursor=${result.cursor} (no changes)`
+        ? `cursor=${result.cursor}${resetTag} (no changes)`
         : result.events
             .map((ev) =>
               ev.kind === "initial"
-                ? `[#${ev.seq} initial ${ev.url}]\n${ev.tree}`
+                ? `[#${ev.seq} initial${resetTag} ${ev.url}]\n${ev.tree}`
                 : `[#${ev.seq} diff ${ev.url}]\n${ev.diff}`,
             )
             .join("\n");

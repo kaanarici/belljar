@@ -1,5 +1,5 @@
-import { debuglog } from "node:util";
 import { ActionRefusalError, decodeLiveViewInput, liveInputTurn } from "@belljar/contracts";
+import { createBoundedWebSseStream } from "@belljar/engine/internal";
 import {
   createLiveViewNonce,
   LiveViewerLimitError,
@@ -13,7 +13,6 @@ import { DaemonHttpError } from "./ops.ts";
 
 const LIVE_HEARTBEAT_MS = 5_000;
 const LIVE_INPUT_MAX_BYTES = 16 * 1024;
-const LIVE_MAX_QUEUED_CHUNKS = 8;
 
 /** SSE frames for one live-view grant; the grant is re-verified on every heartbeat. */
 async function openLiveStream(
@@ -22,38 +21,9 @@ async function openLiveStream(
   token: string,
 ): Promise<Response> {
   const auth = manager.access.authorizeLiveView(leaseId, token);
-  const encoder = new TextEncoder();
   let open = true;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
-  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
-  const pendingChunks: string[] = [];
   let viewer: { remove: () => void } | undefined;
-  const stop = (): void => {
-    if (!open) return;
-    open = false;
-    clearInterval(heartbeat);
-    viewer?.remove();
-    releaseHuman();
-    if (streamController) {
-      try {
-        streamController.close();
-      } catch {
-        // already closed by the client
-
-        debuglog("belljar")("live-route: Could not close live stream");
-      }
-    }
-  };
-  const write = (chunk: string): void => {
-    if (!open) throw new Error("live_stream_closed");
-    if (!streamController) {
-      if (pendingChunks.length < LIVE_MAX_QUEUED_CHUNKS) pendingChunks.push(chunk);
-      return;
-    }
-    // Slow consumer: drop rather than buffer unbounded frames.
-    if ((streamController.desiredSize ?? 0) < -LIVE_MAX_QUEUED_CHUNKS) return;
-    streamController.enqueue(encoder.encode(chunk));
-  };
   // An interactive viewer's stream is a channel of that person: losing the last one leaves their interval held.
   const dropChannel =
     auth.mode === "interactive" ? auth.runtime.writers.addChannel(auth.grantId, () => stop()) : undefined;
@@ -62,57 +32,47 @@ async function openLiveStream(
     dropChannel();
     auth.runtime.writers.release(auth.grantId);
   };
+  const bounded = createBoundedWebSseStream({
+    initialComment: ": connected\n\n",
+    onEnd: () => stop(),
+  });
+  const stop = (): void => {
+    if (!open) return;
+    open = false;
+    clearInterval(heartbeat);
+    viewer?.remove();
+    releaseHuman();
+    bounded.sink.end();
+  };
   try {
-    viewer = await auth.runtime.addLiveViewer(
-      { write, end: () => stop() },
-      {
-        ttlMs: Math.max(1, auth.expiresAtMs - Date.now()),
-        tokenId: auth.grantId,
-        ...(auth.fps ? { minFrameIntervalMs: Math.round(1000 / auth.fps) } : {}),
-      },
-    );
+    viewer = await auth.runtime.addLiveViewer(bounded.sink, {
+      ttlMs: Math.max(1, auth.expiresAtMs - Date.now()),
+      tokenId: auth.grantId,
+      ...(auth.fps ? { minFrameIntervalMs: Math.round(1000 / auth.fps) } : {}),
+    });
   } catch (err) {
+    stop();
     if (err instanceof LiveViewerLimitError) {
       throw new DaemonHttpError(429, "capacity_refused", "too_many_live_viewers", 1_000);
     }
     throw err;
   }
-  const body = new ReadableStream<Uint8Array>({
-    start(controller) {
-      streamController = controller;
-      if (!open) {
-        try {
-          controller.close();
-        } catch {
-          // already closed
-
-          debuglog("belljar")("live-route: Could not close expired stream");
-        }
-        return;
-      }
-      write(": connected\n\n");
-      for (const chunk of pendingChunks.splice(0)) {
-        write(chunk);
-      }
-      heartbeat = setInterval(() => {
-        try {
-          manager.access.authorizeLiveView(leaseId, token);
-          write(": ping\n\n");
-        } catch {
-          stop();
-        }
-      }, LIVE_HEARTBEAT_MS);
-    },
-    cancel() {
+  heartbeat = setInterval(() => {
+    try {
+      manager.access.authorizeLiveView(leaseId, token);
+      bounded.sink.write(": ping\n\n");
+    } catch {
       stop();
-    },
-  });
-  return new Response(body, {
+    }
+  }, LIVE_HEARTBEAT_MS);
+  heartbeat.unref?.();
+  return new Response(bounded.stream, {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-store",
       "x-accel-buffering": "no",
+      connection: "close",
       "x-belljar-live-view": auth.mode,
     },
   });

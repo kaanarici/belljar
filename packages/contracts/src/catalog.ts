@@ -341,12 +341,17 @@ export type WatchEvent =
       readonly truncated: boolean;
     };
 
+export type WatchResetReason = "stream_evicted" | "cursor_out_of_range";
+
 export interface WatchCatalogResult {
   readonly cursor: number;
   readonly events: readonly WatchEvent[];
   readonly hasMore: boolean;
   readonly truncated: boolean;
   readonly droppedBefore: number;
+  /** True when the requested `after` cursor was evicted or fell behind retained history and the stream reset from a fresh initial snapshot. */
+  readonly reset?: boolean;
+  readonly resetReason?: WatchResetReason;
 }
 
 /** Strips non-serializable fields (such as `AbortSignal`) before sending snapshot input through the catalog. */

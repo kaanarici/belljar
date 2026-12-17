@@ -8,6 +8,7 @@ import {
   type WireErrorBody,
   type WireErrorCode,
 } from "@belljar/contracts";
+import { wrapProxyLiveStreamResponse } from "./ws-proxy.ts";
 
 const NO_STORE_JSON = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 
@@ -473,18 +474,15 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
       (json as Record<string, unknown>).webSocketDebuggerUrl = publicWsUrl;
     } else if (discovery === "list" && Array.isArray(json)) {
       for (const item of json) {
-        if (item && typeof item === "object") {
+        if (item && typeof item === "object")
           (item as Record<string, unknown>).webSocketDebuggerUrl = publicWsUrl;
-        }
       }
     }
     return new Response(JSON.stringify(json), { status: upstreamRes.status, headers: respHeaders });
   }
 
-  // Every other body streams through unbuffered (fetch already decoded any content-encoding, and neither
-  // it nor content-length is forwarded); client disconnect cancels the upstream body.
   if (upstreamRes.ok && req.method === "GET" && subPath === "/live/stream") {
-    respHeaders.set("x-accel-buffering", "no");
+    return wrapProxyLiveStreamResponse(upstreamRes, respHeaders);
   }
   return new Response(upstreamRes.body, { status: upstreamRes.status, headers: respHeaders });
 }

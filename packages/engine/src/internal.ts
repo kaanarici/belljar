@@ -47,9 +47,19 @@ export {
   type ScreencastFrame,
   type ScreencastFrameListener,
   ScreencastHub,
+  type ScreencastSink,
   ScreencastSubscriberLimitError,
   SharedScreencast,
 } from "./screencast-hub.ts";
+export {
+  type BoundedSseOptions,
+  type BoundedSseSink,
+  createBoundedHttpSseSink,
+  createBoundedWebSseStream,
+  encodeSharedSseFrame,
+  type SharedSseFrame,
+  wrapSinkWithEnd,
+} from "./sse-sink.ts";
 export {
   AUTOMATION,
   type IntervalSummary,

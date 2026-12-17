@@ -13,6 +13,7 @@ import { getGuardedControlBridge } from "@belljar/engine/internal";
 import type { Server, ServerWebSocket } from "bun";
 import { createCdpGateway } from "./cdp-gateway.ts";
 import { redactBridgeUrl } from "./policy.ts";
+import { type BoundedWsAdapter, createBoundedWsSocket } from "./ws-backpressure.ts";
 
 export interface CdpBridgeAuditEvent {
   type: "http_rejected" | "ws_connected" | "ws_closed" | "cdp_denied";
@@ -80,7 +81,7 @@ interface BridgeSocketData {
   readonly ticketId?: string;
 }
 
-type BridgeSocket = ServerWebSocket<BridgeSocketData>;
+type BridgeSocket = BoundedWsAdapter & { readonly data: BridgeSocketData };
 
 type AccessResult =
   | { ok: true; rawToken?: string; ticketId?: string; rawTicket?: string }
@@ -278,6 +279,46 @@ function createBridgeFetchHandler(params: {
   };
 }
 
+function createBridgeWebsocketHandler(gateway: Awaited<ReturnType<typeof createCdpGateway<BridgeSocket>>>) {
+  const wsAdapters = new WeakMap<ServerWebSocket<BridgeSocketData>, BridgeSocket>();
+  return {
+    // Transport ceiling only: the gateway refuses frames over MAX_CDP_FRAME_BYTES with BACKPRESSURE.
+    maxPayloadLength: 2 * WIRE_LIMITS.MAX_CDP_FRAME_BYTES,
+    backpressureLimit: 2 * WIRE_LIMITS.MAX_CDP_BUFFERED_BYTES,
+    closeOnBackpressureLimit: true,
+    open(ws: ServerWebSocket<BridgeSocketData>) {
+      const bounded = createBoundedWsSocket(ws, {
+        onShed: () => gateway.detachSocket(adapter),
+      });
+      const adapter: BridgeSocket = { ...bounded, data: ws.data };
+      wsAdapters.set(ws, adapter);
+      const attached = gateway.attachSocket(adapter);
+      if (!attached.ok) {
+        wsAdapters.delete(ws);
+        adapter.cleanup();
+        ws.close(attached.code, attached.reason);
+      }
+    },
+    message(ws: ServerWebSocket<BridgeSocketData>, message: string | Buffer) {
+      const adapter = wsAdapters.get(ws);
+      if (!adapter || adapter.isShed()) return;
+      const text = typeof message === "string" ? message : Buffer.from(message).toString("utf8");
+      void gateway.handleMessage(adapter, text);
+    },
+    drain(ws: ServerWebSocket<BridgeSocketData>) {
+      wsAdapters.get(ws)?.onDrain();
+    },
+    close(ws: ServerWebSocket<BridgeSocketData>) {
+      const adapter = wsAdapters.get(ws);
+      if (adapter) {
+        adapter.cleanup();
+        gateway.detachSocket(adapter);
+        wsAdapters.delete(ws);
+      }
+    },
+  };
+}
+
 export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Promise<CdpBridgeServer> {
   const handle = requireBridge(options);
 
@@ -374,21 +415,7 @@ export async function createCdpBridgeServer(options: CdpBridgeServerOptions): Pr
       verifyRequest,
       emitAudit,
     }),
-    websocket: {
-      // Transport ceiling only: the gateway refuses frames over MAX_CDP_FRAME_BYTES with BACKPRESSURE.
-      maxPayloadLength: 2 * WIRE_LIMITS.MAX_CDP_FRAME_BYTES,
-      open(ws) {
-        const attached = gateway.attachSocket(ws);
-        if (!attached.ok) ws.close(attached.code, attached.reason);
-      },
-      message(ws, message) {
-        const text = typeof message === "string" ? message : Buffer.from(message).toString("utf8");
-        void gateway.handleMessage(ws, text);
-      },
-      close(ws) {
-        gateway.detachSocket(ws);
-      },
-    },
+    websocket: createBridgeWebsocketHandler(gateway),
   });
 
   const port = server.port ?? 0;

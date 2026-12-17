@@ -4,3 +4,10 @@ export { createHandoffServer } from "./handoff-server.ts";
 export type { HandoffAuditEvent, HandoffServer } from "./handoff-session.ts";
 export { evaluateCdpPolicy } from "./policy.ts";
 export { type CdpBridgeAuditEvent, type CdpBridgeServer, createCdpBridgeServer } from "./server.ts";
+export {
+  type BoundedWsAdapter,
+  type BoundedWsOptions,
+  createBoundedWsSocket,
+  maybeReclaimLargeBuffers,
+  type RawBunWsLike,
+} from "./ws-backpressure.ts";
