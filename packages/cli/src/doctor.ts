@@ -13,6 +13,7 @@ import {
   type DoctorCheck,
   inspectLiveSandbox,
   preflightSandbox,
+  probeFdHandoff,
   probeManagedNetnsHelper,
   probeStateDir,
   verifyProcessGroupReap,
@@ -163,6 +164,7 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
   const warnings: string[] = [];
   const stateDir = resolveRuntimeDir();
   checks.push(probeStateDir(stateDir));
+  checks.push(await probeFdHandoff());
 
   let managedBlocked = false;
   if (managed) {

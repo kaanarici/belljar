@@ -351,6 +351,18 @@ describe("doctor probes and faults (<=3s)", () => {
         expect.objectContaining({ name: "state_dir", ok: false, reason: "state_dir_read_only" }),
       );
 
+      // A missing fd helper must fail: owners could not keep client sockets across an agent restart.
+      const noHelper = runCliProc(["doctor", "--json"], {
+        HOME: home,
+        BELLJAR_RUNTIME_DIR: join(home, "run"),
+        BELLJAR_FDPASS_LIB: join(home, "missing-libfdpass"),
+      });
+      expect(noHelper.status).toBe(1);
+      expect(noHelper.elapsedMs).toBeLessThan(3_000);
+      expect(JSON.parse(noHelper.stdout).checks).toContainEqual(
+        expect.objectContaining({ name: "fd_handoff", ok: false, reason: "fd_helper_unavailable" }),
+      );
+
       // Healthy doctor (JSON and human).
       const healthyJson = runCliProc(["doctor", "--json"], {
         HOME: home,
@@ -366,6 +378,7 @@ describe("doctor probes and faults (<=3s)", () => {
       expect(parsed.ok).toBe(true);
       expect(parsed.checks.map((c) => c.name)).toEqual([
         "state_dir",
+        "fd_handoff",
         "chrome_binary",
         "cold_launch",
         "sandbox",

@@ -45,6 +45,29 @@ function elapsedMs(t0: number): number {
   return Math.max(0, Math.round(performance.now() - t0));
 }
 
+export async function probeFdHandoff(): Promise<DoctorCheck> {
+  const t0 = performance.now();
+  try {
+    const { verifyFdHandoff } = await import("@belljar/daemon/fdpass");
+    const { libPath } = await verifyFdHandoff();
+    return {
+      name: "fd_handoff",
+      ok: true,
+      detail: `SCM_RIGHTS pass and Bun fd adoption via ${libPath}`,
+      ms: elapsedMs(t0),
+    };
+  } catch (error) {
+    return {
+      name: "fd_handoff",
+      ok: false,
+      reason: "fd_helper_unavailable",
+      detail: error instanceof Error ? error.message : String(error),
+      hint: "Session owners cannot keep client sockets across an agent restart; reinstall the Belljar binary for this platform.",
+      ms: elapsedMs(t0),
+    };
+  }
+}
+
 export function probeStateDir(stateDir: string): DoctorCheck {
   const t0 = performance.now();
   const probePath = join(stateDir, `.doctor-probe-${process.pid}-${randomBytes(4).toString("hex")}`);
