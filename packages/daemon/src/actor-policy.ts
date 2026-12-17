@@ -61,6 +61,8 @@ export interface StoredGrantRecord {
   readonly creatorKeyId: string;
   readonly creatorKeyVersion: number;
   readonly compatibility?: Contracts.CdpCompatibilityMode;
+  /** The grant that issued this one (server-side only; never part of the token). */
+  readonly issuerGrantId?: string;
   revoked: boolean;
 }
 

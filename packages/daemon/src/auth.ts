@@ -50,6 +50,7 @@ interface GrantMeta {
   creatorKeyId: string;
   creatorKeyVersion: number;
   compatibility?: CdpCompatibilityMode;
+  issuerGrantId?: string;
 }
 
 export class DaemonAuthStore {
@@ -253,6 +254,7 @@ export class DaemonAuthStore {
       creatorKeyId: params.creatorKeyId,
       creatorKeyVersion: params.creatorKeyVersion,
       ...(params.compatibility ? { compatibility: params.compatibility } : {}),
+      ...(params.issuerGrantId ? { issuerGrantId: params.issuerGrantId } : {}),
       revoked: false,
     };
     this.grantsById.set(grantId, record);

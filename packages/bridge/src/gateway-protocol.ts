@@ -21,6 +21,8 @@ export interface CdpGatewayOptions<S extends CdpGatewaySocket = CdpGatewaySocket
   allowedDownloadDir?: string;
   /** Owner sockets write as this driver (a grant id); every socket of one grant shares its turn and revocation. */
   writerId?: string;
+  /** The grant that issued `writerId`; a later grant from it may continue a driver interval a lost socket held. */
+  writerIssuer?: string;
   maxFrameBytes?: number;
   maxInFlightCommands?: number;
   maxBufferedBytes?: number;

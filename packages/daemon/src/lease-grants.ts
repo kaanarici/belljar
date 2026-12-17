@@ -170,7 +170,9 @@ function handleIssue(
     expiresAtMs,
     creatorKeyId: managed.credentialId,
     creatorKeyVersion: managed.creatorKeyVersion,
-    ...(request.scope === "cdp_owner" ? { compatibility: request.compatibility ?? "quiet" } : {}),
+    ...(request.scope === "cdp_owner"
+      ? { compatibility: request.compatibility ?? "quiet", issuerGrantId: grant.grantId }
+      : {}),
   });
 
   const endpoint: Contracts.ControlEndpoint = liveMode

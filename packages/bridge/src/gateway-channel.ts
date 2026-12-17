@@ -176,7 +176,11 @@ export function createChannel<S extends GatewayProtocol.CdpGatewaySocket>(
   const tracker = createTargetTracker(handle, options.leaseId, options.role);
   return {
     state: { closed: false, creatingTargetCount: 0 },
-    writer: { kind: "driver", id: options.writerId ?? `driver:${options.leaseId}` } satisfies Writer,
+    writer: {
+      kind: "driver",
+      id: options.writerId ?? `driver:${options.leaseId}`,
+      ...(options.writerIssuer ? { issuer: options.writerIssuer } : {}),
+    } satisfies Writer,
     ...tracker,
     options,
     handle,

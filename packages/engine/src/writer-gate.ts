@@ -9,6 +9,8 @@ export interface Writer {
   readonly kind: WriterKind;
   /** `automation`, or the grant / handoff id whose channels share this writer's turn. */
   readonly id: string;
+  /** The grant that issued this driver's grant; a fresh grant from it may pick up an interval a lost channel held. */
+  readonly issuer?: string;
 }
 export const AUTOMATION: Writer = { kind: "automation", id: "automation" };
 
@@ -95,7 +97,11 @@ export class WriterGate {
   enter(writer: Writer, expectedTurn?: number): WriterTicket {
     if (this.#stopped) throw busy("Session writers are stopped; return control to continue");
     if (this.#fenced.has(writer.id)) throw busy(`Writer ${writer.kind} was revoked`);
-    const iv = this.#interval;
+    let iv = this.#interval;
+    if (iv && this.#reconnects(iv, writer)) {
+      // Same writer on a new socket (its route restarted): it continues the interval; the old grant's tickets die.
+      iv = this.#interval = { writer, writes: iv.writes, state: "held" };
+    }
     const own = iv?.writer.id === writer.id && iv.state !== "returned";
     if (expectedTurn !== undefined && expectedTurn !== this.#turn && !own) {
       throw new ActionRefusalError(
@@ -274,6 +280,24 @@ export class WriterGate {
     }
     if (errors.length > 0) throw errors[0];
     return { turn: this.#turn };
+  }
+
+  /**
+   * A driver whose channels all went away mid-interval, unrevoked, may return on a fresh grant from the same
+   * issuer. That issuer can already end the hold with a reviewed resume, so this grants it nothing new.
+   */
+  #reconnects(iv: WriteInterval, writer: Writer): boolean {
+    return (
+      writer.kind === "driver" &&
+      writer.issuer !== undefined &&
+      iv.writer.kind === "driver" &&
+      iv.writer.id !== writer.id &&
+      iv.writer.issuer === writer.issuer &&
+      iv.state === "held" &&
+      this.#op === null &&
+      !this.#fenced.has(iv.writer.id) &&
+      !this.#hasChannels(iv.writer.id)
+    );
   }
 
   #hasChannels(writerId: string): boolean {

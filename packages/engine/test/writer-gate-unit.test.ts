@@ -61,6 +61,52 @@ describe("WriterGate", () => {
     gate.enter(AUTOMATION)[Symbol.dispose]();
   });
 
+  test("a driver whose route restarted continues its held interval on a fresh grant from the same issuer", () => {
+    const gate = new WriterGate();
+    const before: Writer = { kind: "driver", id: "grant-a", issuer: "session-1" };
+    const after: Writer = { kind: "driver", id: "grant-b", issuer: "session-1" };
+    const drop = gate.addChannel(before.id, () => {});
+    const t = gate.enter(before);
+    t.wrote();
+    t[Symbol.dispose]();
+    drop();
+    gate.release(before.id);
+    expect(gate.interval?.state).toBe("held");
+    const turn = gate.turn;
+    const again = gate.enter(after);
+    again.wrote();
+    expect(t.live()).toBe(false);
+    again[Symbol.dispose]();
+    expect(gate.interval).toMatchObject({ writer: after, writes: 2, state: "open" });
+    expect(gate.turn).toBe(turn);
+    expect(() => gate.enter(before)).toThrow(/driver holds control \(open\)/);
+    expect(() => gate.enter(AUTOMATION)).toThrow(/driver holds control/);
+  });
+
+  test("no reconnect for another issuer, a live socket, a revoked writer or a stop", () => {
+    const held = (setup: (gate: WriterGate) => void) => {
+      const gate = new WriterGate();
+      const old: Writer = { kind: "driver", id: "grant-a", issuer: "session-1" };
+      const drop = gate.addChannel(old.id, () => {});
+      const t = gate.enter(old);
+      t.wrote();
+      t[Symbol.dispose]();
+      drop();
+      gate.release(old.id);
+      setup(gate);
+      return gate;
+    };
+    const fresh: Writer = { kind: "driver", id: "grant-b", issuer: "session-1" };
+    expect(() => held(() => {}).enter({ ...fresh, issuer: "session-2" })).toThrow(/holds control \(held\)/);
+    expect(() => held(() => {}).enter({ kind: "driver", id: "grant-b" })).toThrow(/holds control \(held\)/);
+    const live = new WriterGate();
+    live.addChannel("grant-a", () => {});
+    live.enter({ kind: "driver", id: "grant-a", issuer: "session-1" }).wrote();
+    expect(() => live.enter(fresh)).toThrow(/holds control \(open\)/);
+    expect(() => held((g) => g.revoke("grant-a")).enter(fresh)).toThrow(/holds control \(held\)/);
+    expect(() => held((g) => g.stop()).enter(fresh)).toThrow(/stopped/);
+  });
+
   test("a driver that only read closes its interval cleanly when its last socket goes", () => {
     const gate = new WriterGate();
     const drop = gate.addChannel(driver.id, () => {});

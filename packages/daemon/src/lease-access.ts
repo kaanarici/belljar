@@ -292,6 +292,7 @@ export class LeaseAccess {
         role,
         allowRawRuntimeEnable: grant.scope === "cdp_owner" && grant.compatibility === "playwright",
         writerId: grant.grantId,
+        ...(grant.issuerGrantId ? { writerIssuer: grant.issuerGrantId } : {}),
         ...(allowedDownloadDir ? { allowedDownloadDir } : {}),
         verifyActive: () => {
           if (Lease.isLeaseEndedOrEnding(managed)) {
