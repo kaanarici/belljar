@@ -7,6 +7,9 @@ from typing import Any, Literal, Protocol, TypedDict
 GENERATED_CATALOG_VERSION: str = "1.1"
 GENERATED_CATALOG_MIN_CLIENT: str = "1.0"
 CATALOG_VERSION_HEADER: str = "x-belljar-catalog-version"
+STATE_HEADER: str = "x-belljar-state"
+STATE_HEADER_NONE: str = "none"
+MAX_RESPONSE_BYTES: int = 8388608
 
 CatalogOpName = Literal["snapshot", "watch"]
 CATALOG_OP_NAMES: tuple[str, ...] = ("snapshot", "watch",)

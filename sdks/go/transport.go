@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -65,15 +66,39 @@ func parseRetryAfterMs(headerValue string) *int {
 	return &ms
 }
 
+func readBoundedBody(r io.Reader, maxBytes int) ([]byte, error) {
+	limited := io.LimitReader(r, int64(maxBytes)+1)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, &HTTPError{
+			Status:    0,
+			Code:      "network_error",
+			Retryable: true,
+			Reason:    err.Error(),
+		}
+	}
+	if len(raw) > maxBytes {
+		return nil, &HTTPError{
+			Status:    http.StatusRequestEntityTooLarge,
+			Code:      "payload_too_large",
+			Retryable: false,
+			Reason:    fmt.Sprintf("response_exceeded_%d_bytes", maxBytes),
+		}
+	}
+	return raw, nil
+}
+
 func decodeHTTPError(status int, rawBody []byte, retryAfterHeader string) error {
 	var parsed map[string]any
 	if len(rawBody) > 0 {
 		_ = json.Unmarshal(rawBody, &parsed)
 	}
 	errObj, _ := parsed["error"].(map[string]any)
-	code, _ := errObj["code"].(string)
-	if code == "" {
-		code = "internal_error"
+	rawCode, _ := errObj["code"].(string)
+	code := strings.TrimSpace(rawCode)
+	hasCode := code != ""
+	if !hasCode {
+		code = fmt.Sprintf("http_%d", status)
 	}
 	reason, _ := errObj["reason"].(string)
 	var retryablePtr *bool
@@ -89,8 +114,10 @@ func decodeHTTPError(status int, rawBody []byte, retryAfterHeader string) error 
 	}
 	requestID, _ := errObj["requestId"].(string)
 	message, _ := errObj["message"].(string)
-	if _, known := CatalogErrors[code]; known {
-		return NewCatalogOpError(code, reason, &status, retryablePtr, retryAfterMs, requestID, message)
+	if hasCode {
+		if _, known := CatalogErrors[code]; known {
+			return NewCatalogOpError(code, reason, &status, retryablePtr, retryAfterMs, requestID, message)
+		}
 	}
 	retryable := false
 	if retryablePtr != nil {
@@ -192,14 +219,9 @@ func (c *HTTPClient) RequestJSON(ctx context.Context, method, path string, opts 
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := readBoundedBody(resp.Body, MaxResponseBytes)
 	if err != nil {
-		return 0, nil, resp.Header, &HTTPError{
-			Status:    0,
-			Code:      "network_error",
-			Retryable: true,
-			Reason:    err.Error(),
-		}
+		return 0, nil, resp.Header, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp.StatusCode, nil, resp.Header, decodeHTTPError(resp.StatusCode, raw, resp.Header.Get("Retry-After"))
@@ -212,17 +234,6 @@ func (c *HTTPClient) RequestJSON(ctx context.Context, method, path string, opts 
 		return resp.StatusCode, nil, resp.Header, err
 	}
 	return resp.StatusCode, decoded, resp.Header, nil
-}
-
-func IsProcessAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	if err == nil || errors.Is(err, syscall.EPERM) {
-		return true
-	}
-	return false
 }
 
 func newUUID() string {
@@ -269,13 +280,13 @@ func resolveRuntimeDir(override string) (string, error) {
 	if strings.TrimSpace(override) != "" {
 		return override, nil
 	}
-	if v := strings.TrimSpace(os.Getenv("BELLJAR_RUNTIME_DIR")); v != "" {
+	if v := strings.TrimSpace(os.Getenv(envRuntimeDir)); v != "" {
 		return v, nil
 	}
-	if v := strings.TrimSpace(os.Getenv("BELLJAR_HOME")); v != "" {
+	if v := strings.TrimSpace(os.Getenv(envHome)); v != "" {
 		return filepath.Join(v, "run"), nil
 	}
-	if v := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); v != "" {
+	if v := strings.TrimSpace(os.Getenv(envXdgRuntimeDir)); v != "" {
 		return filepath.Join(v, "belljar"), nil
 	}
 	home, err := os.UserHomeDir()
@@ -296,7 +307,7 @@ func resolveBinaryPath(override string) (string, error) {
 	if strings.TrimSpace(override) != "" {
 		return checkFile(override, "Belljar binary")
 	}
-	if v := strings.TrimSpace(os.Getenv("BELLJAR_BIN")); v != "" {
+	if v := strings.TrimSpace(os.Getenv(envBin)); v != "" {
 		return checkFile(v, "BELLJAR_BIN")
 	}
 	found, err := exec.LookPath("belljar")
@@ -306,14 +317,63 @@ func resolveBinaryPath(override string) (string, error) {
 	return found, nil
 }
 
+func resolveIdleShutdownMs(override int) int {
+	if override > 0 {
+		return override
+	}
+	if raw := strings.TrimSpace(os.Getenv(envIdleShutdownMs)); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return daemonDefaultIdleMs
+}
+
 type ResolvedEndpoint struct {
 	Endpoint    string
 	APIKey      string
 	IsLocal     bool
 	DaemonPID   int
 	LocatorPath string
+	RuntimeDir  string
+	BinaryPath  string
 	StartedByUs bool
 	done        <-chan error
+}
+
+func (r ResolvedEndpoint) Format(s fmt.State, verb rune) {
+	type redactedEndpoint struct {
+		Endpoint    string
+		APIKey      string
+		IsLocal     bool
+		DaemonPID   int
+		LocatorPath string
+		RuntimeDir  string
+		BinaryPath  string
+		StartedByUs bool
+	}
+	masked := ""
+	if r.APIKey != "" {
+		masked = "[REDACTED]"
+	}
+	view := redactedEndpoint{
+		Endpoint:    r.Endpoint,
+		APIKey:      masked,
+		IsLocal:     r.IsLocal,
+		DaemonPID:   r.DaemonPID,
+		LocatorPath: r.LocatorPath,
+		RuntimeDir:  r.RuntimeDir,
+		BinaryPath:  r.BinaryPath,
+		StartedByUs: r.StartedByUs,
+	}
+	switch {
+	case verb == 'v' && s.Flag('#'):
+		fmt.Fprintf(s, "%#v", view)
+	case verb == 'v' && s.Flag('+'):
+		fmt.Fprintf(s, "%+v", view)
+	default:
+		fmt.Fprintf(s, "%v", view)
+	}
 }
 
 func isDaemonHealthy(ctx context.Context, rawURL string) bool {
@@ -321,7 +381,7 @@ func isDaemonHealthy(ctx context.Context, rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	status, _, _, err := httpClient.RequestJSON(ctx, http.MethodGet, "/v1/health", RequestOptions{Timeout: 2 * time.Second})
+	status, _, _, err := httpClient.RequestJSON(ctx, http.MethodGet, daemonHealthPath, RequestOptions{Timeout: 2 * time.Second})
 	return err == nil && status >= 200 && status < 300
 }
 
@@ -355,154 +415,144 @@ type daemonLocator struct {
 	PID int    `json:"pid"`
 }
 
+func killStartupChild(pid int, done <-chan error) {
+	if pid > 0 {
+		if err := syscall.Kill(-pid, syscall.SIGKILL); errors.Is(err, syscall.EPERM) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
 func ResolveOrStartLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (*ResolvedEndpoint, error) {
 	rtDir, err := resolveRuntimeDir(opts.RuntimeDir)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(rtDir, 0o700); err != nil {
-		return nil, err
-	}
-	_ = os.Chmod(rtDir, 0o700)
-	locatorPath := filepath.Join(rtDir, "daemon.json")
-	keyPath := filepath.Join(rtDir, "daemon.key")
-	journalPath := filepath.Join(rtDir, "daemon-journal.sqlite")
-
-	if locBytes, err := os.ReadFile(locatorPath); err == nil {
-		if keyBytes, err := os.ReadFile(keyPath); err == nil {
-			var loc daemonLocator
-			if json.Unmarshal(locBytes, &loc) == nil {
-				apiKey := strings.TrimSpace(string(keyBytes))
-				if loc.URL != "" && apiKey != "" && IsProcessAlive(loc.PID) && isDaemonHealthy(ctx, loc.URL) {
-					return &ResolvedEndpoint{
-						Endpoint:    loc.URL,
-						APIKey:      apiKey,
-						IsLocal:     true,
-						DaemonPID:   loc.PID,
-						LocatorPath: locatorPath,
-						StartedByUs: false,
-					}, nil
-				}
-			}
-		}
-	}
-
-	binary, err := resolveBinaryPath(opts.BinaryPath)
-	if err != nil {
-		return nil, err
-	}
-	apiKey := newLocalAPIKey()
-	if err := writePrivateFile(keyPath, apiKey+"\n"); err != nil {
-		return nil, err
-	}
-	_ = os.Remove(locatorPath)
-
-	idleMs := opts.IdleShutdownMs
-	if idleMs <= 0 {
-		idleMs = 60_000
-	}
-	allowLoopback := opts.AllowLoopbackEgress || os.Getenv("BELLJAR_ALLOW_LOOPBACK_EGRESS") == "1"
-	args := []string{
-		"daemon",
-		"--host", "127.0.0.1",
-		"--port", "0",
-		"--backend", "local",
-		"--warm-pool", "0",
-		"--idle-shutdown-ms", strconv.Itoa(idleMs),
-		"--api-key-file", keyPath,
-		"--locator-file", locatorPath,
-		"--journal-db", journalPath,
-	}
-	if allowLoopback {
-		args = append(args, "--allow-loopback-egress")
-	}
-
-	cmd := exec.Command(binary, args...)
-	cmd.Env = cleanLocalEnv()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
+	locatorPath := filepath.Join(rtDir, daemonLocatorFile)
+	keyPath := filepath.Join(rtDir, daemonKeyFile)
+	journalPath := filepath.Join(rtDir, daemonJournalFile)
 
 	startupTimeout := opts.StartupTimeout
 	if startupTimeout <= 0 {
-		startupTimeout = 15 * time.Second
+		startupTimeout = daemonStartupTimeout
 	}
-	deadline := time.Now().Add(startupTimeout)
-	for time.Now().Before(deadline) {
-		select {
-		case waitErr := <-done:
-			return nil, fmt.Errorf("local belljar daemon exited early: %v", waitErr)
-		case <-ctx.Done():
-			StopLocalDaemon(cmd.Process.Pid, locatorPath, done, time.Second)
-			return nil, ctx.Err()
-		default:
-		}
-		if locBytes, err := os.ReadFile(locatorPath); err == nil {
-			var loc daemonLocator
-			if json.Unmarshal(locBytes, &loc) == nil && loc.URL != "" {
-				pid := loc.PID
-				if pid == 0 {
-					pid = cmd.Process.Pid
-				}
-				if isDaemonHealthy(ctx, loc.URL) {
-					return &ResolvedEndpoint{
-						Endpoint:    loc.URL,
-						APIKey:      apiKey,
-						IsLocal:     true,
-						DaemonPID:   pid,
-						LocatorPath: locatorPath,
-						StartedByUs: true,
-						done:        done,
-					}, nil
+	lockTimeout := daemonLockTimeout
+	if candidate := startupTimeout + 5*time.Second; candidate > lockTimeout {
+		lockTimeout = candidate
+	}
+	idleMs := resolveIdleShutdownMs(opts.IdleShutdownMs)
+
+	var resolved *ResolvedEndpoint
+	err = withDaemonLock(ctx, rtDir, lockTimeout, func() error {
+		if locBytes, readErr := os.ReadFile(locatorPath); readErr == nil {
+			if keyBytes, keyErr := os.ReadFile(keyPath); keyErr == nil {
+				var loc daemonLocator
+				if json.Unmarshal(locBytes, &loc) == nil {
+					apiKey := strings.TrimSpace(string(keyBytes))
+					if loc.URL != "" && apiKey != "" && IsProcessAlive(loc.PID) && isDaemonHealthy(ctx, loc.URL) {
+						resolved = &ResolvedEndpoint{
+							Endpoint:    loc.URL,
+							APIKey:      apiKey,
+							IsLocal:     true,
+							DaemonPID:   loc.PID,
+							LocatorPath: locatorPath,
+							RuntimeDir:  rtDir,
+							BinaryPath:  strings.TrimSpace(opts.BinaryPath),
+							StartedByUs: false,
+						}
+						return nil
+					}
 				}
 			}
 		}
-		time.Sleep(40 * time.Millisecond)
-	}
 
-	StopLocalDaemon(cmd.Process.Pid, locatorPath, done, time.Second)
-	return nil, errors.New("timed out starting private local belljar daemon")
+		binary, binErr := resolveBinaryPath(opts.BinaryPath)
+		if binErr != nil {
+			return binErr
+		}
+		apiKey := newLocalAPIKey()
+		if writeErr := writePrivateFile(keyPath, apiKey+"\n"); writeErr != nil {
+			return writeErr
+		}
+		_ = os.Remove(locatorPath)
+
+		allowLoopback := opts.AllowLoopbackEgress || os.Getenv(envAllowLoopbackEgress) == "1"
+		args := buildDaemonStartArgs(idleMs, keyPath, locatorPath, journalPath, allowLoopback)
+		cmd := exec.Command(binary, args...)
+		cmd.Env = cleanLocalEnv()
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if startErr := cmd.Start(); startErr != nil {
+			return startErr
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- cmd.Wait()
+		}()
+
+		deadline := time.Now().Add(startupTimeout)
+		for time.Now().Before(deadline) {
+			select {
+			case waitErr := <-done:
+				_ = os.Remove(locatorPath)
+				return fmt.Errorf("local belljar daemon exited early: %v", waitErr)
+			case <-ctx.Done():
+				killStartupChild(cmd.Process.Pid, done)
+				_ = os.Remove(locatorPath)
+				return ctx.Err()
+			default:
+			}
+			if locBytes, readErr := os.ReadFile(locatorPath); readErr == nil {
+				var loc daemonLocator
+				if json.Unmarshal(locBytes, &loc) == nil && loc.URL != "" {
+					pid := loc.PID
+					if pid == 0 {
+						pid = cmd.Process.Pid
+					}
+					if pid == cmd.Process.Pid && isDaemonHealthy(ctx, loc.URL) {
+						resolved = &ResolvedEndpoint{
+							Endpoint:    loc.URL,
+							APIKey:      apiKey,
+							IsLocal:     true,
+							DaemonPID:   pid,
+							LocatorPath: locatorPath,
+							RuntimeDir:  rtDir,
+							BinaryPath:  binary,
+							StartedByUs: true,
+							done:        done,
+						}
+						return nil
+					}
+				}
+			}
+			time.Sleep(daemonStartupPoll)
+		}
+
+		killStartupChild(cmd.Process.Pid, done)
+		_ = os.Remove(locatorPath)
+		return errors.New("timed out starting private local belljar daemon")
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resolved, nil
 }
 
-func StopLocalDaemon(pid int, locatorPath string, done <-chan error, grace time.Duration) {
-	if grace <= 0 {
-		grace = 5 * time.Second
+func StopLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (CLIDaemonStopResult, error) {
+	rtDir, err := resolveRuntimeDir(opts.RuntimeDir)
+	if err != nil {
+		return CLIDaemonStopResult{}, err
 	}
-	waitExit := func(d time.Duration) bool {
-		if done != nil {
-			select {
-			case <-done:
-				return true
-			case <-time.After(d):
-				return !IsProcessAlive(pid)
-			}
-		}
-		deadline := time.Now().Add(d)
-		for time.Now().Before(deadline) {
-			if !IsProcessAlive(pid) {
-				return true
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		return !IsProcessAlive(pid)
+	binary, err := resolveBinaryPath(opts.BinaryPath)
+	if err != nil {
+		return CLIDaemonStopResult{}, err
 	}
-	if pid > 0 && IsProcessAlive(pid) {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-		if !waitExit(grace) && IsProcessAlive(pid) {
-			if err := syscall.Kill(-pid, syscall.SIGKILL); errors.Is(err, syscall.EPERM) {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-			}
-			_ = waitExit(2 * time.Second)
-		}
-	}
-	if locatorPath != "" {
-		_ = os.Remove(locatorPath)
-	}
+	return runCLIDaemonStop(ctx, binary, rtDir, cleanLocalEnv(), daemonStopCommandTimeout)
 }
 
 type CallOpOptions struct {
@@ -517,7 +567,7 @@ type HTTPSessionTransport struct {
 	Generation    int
 	grantToken    string
 	transportKind string
-	Closed        bool
+	closed        atomic.Bool
 }
 
 func NewHTTPSessionTransport(httpClient *HTTPClient, handle string, generation int, grantToken, transportKind string) *HTTPSessionTransport {
@@ -534,15 +584,24 @@ func (t *HTTPSessionTransport) TransportKind() string {
 	return t.transportKind
 }
 
+func (t *HTTPSessionTransport) MarkClosed() {
+	t.closed.Store(true)
+}
+
+func (t *HTTPSessionTransport) IsClosed() bool {
+	return t.closed.Load()
+}
+
 func (t *HTTPSessionTransport) CallOp(ctx context.Context, op string, args map[string]any, opts *CallOpOptions) (map[string]any, error) {
-	if t.Closed {
+	if t.closed.Load() {
 		return nil, fmt.Errorf("session for handle %s is closed", t.Handle)
 	}
 	if args == nil {
 		args = map[string]any{}
 	}
 	headers := map[string]string{
-		"If-Match": FormatGenerationETag(t.Generation),
+		"If-Match":  FormatGenerationETag(t.Generation),
+		StateHeader: StateHeaderNone,
 	}
 	timeout := 35 * time.Second
 	if opts != nil {

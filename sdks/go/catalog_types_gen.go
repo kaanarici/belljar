@@ -9,6 +9,9 @@ const (
 	GeneratedCatalogVersion   = "1.1"
 	GeneratedCatalogMinClient = "1.0"
 	CatalogVersionHeader      = "x-belljar-catalog-version"
+	StateHeader               = "x-belljar-state"
+	StateHeaderNone           = "none"
+	MaxResponseBytes          = 8388608
 )
 
 var CatalogOpNames = []string{"snapshot", "watch"}

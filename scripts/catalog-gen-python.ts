@@ -5,6 +5,7 @@ import {
   type CatalogFieldSpec,
   type OperationCatalog,
 } from "../packages/contracts/src/catalog.ts";
+import { LOCAL_DAEMON_SPEC, renderPythonLocalDaemon } from "./catalog-gen-daemon.ts";
 
 function pascalCase(name: string): string {
   return name.replace(/(^|_)(\w)/g, (_, __, ch: string) => ch.toUpperCase());
@@ -40,6 +41,9 @@ function renderPythonCatalogTypes(catalog: OperationCatalog): string {
     `GENERATED_CATALOG_VERSION: str = ${JSON.stringify(catalog.version)}`,
     `GENERATED_CATALOG_MIN_CLIENT: str = ${JSON.stringify(catalog.minClient)}`,
     `CATALOG_VERSION_HEADER: str = ${JSON.stringify(CATALOG_VERSION_HEADER)}`,
+    `STATE_HEADER: str = ${JSON.stringify(LOCAL_DAEMON_SPEC.stateHeader)}`,
+    `STATE_HEADER_NONE: str = ${JSON.stringify(LOCAL_DAEMON_SPEC.stateNone)}`,
+    `MAX_RESPONSE_BYTES: int = ${LOCAL_DAEMON_SPEC.maxResponseBytes}`,
     "",
     `CatalogOpName = Literal[${opNames.map((n) => JSON.stringify(n)).join(", ")}]`,
     `CATALOG_OP_NAMES: tuple[str, ...] = (${opNames.map((n) => JSON.stringify(n)).join(", ")},)`,
@@ -176,10 +180,11 @@ export function buildPythonGeneratedFiles(
 ): Record<string, string> {
   return {
     "sdks/python/src/belljar/_generated/__init__.py": renderPythonInit(
-      'from .catalog_client import CATALOG_CLIENT_VERSION, CatalogClient\nfrom .catalog_types import (\n    CATALOG_ERRORS,\n    CATALOG_OP_FIELDS,\n    CATALOG_OP_NAMES,\n    CATALOG_VERSION_HEADER,\n    GENERATED_CATALOG_MIN_CLIENT,\n    GENERATED_CATALOG_VERSION,\n    CatalogTransport,\n)\n\n__all__ = [\n    "CATALOG_CLIENT_VERSION",\n    "CATALOG_ERRORS",\n    "CATALOG_OP_FIELDS",\n    "CATALOG_OP_NAMES",\n    "CATALOG_VERSION_HEADER",\n    "GENERATED_CATALOG_MIN_CLIENT",\n    "GENERATED_CATALOG_VERSION",\n    "CatalogClient",\n    "CatalogTransport",\n]',
+      'from .catalog_client import CATALOG_CLIENT_VERSION, CatalogClient\nfrom .catalog_types import (\n    CATALOG_ERRORS,\n    CATALOG_OP_FIELDS,\n    CATALOG_OP_NAMES,\n    CATALOG_VERSION_HEADER,\n    GENERATED_CATALOG_MIN_CLIENT,\n    GENERATED_CATALOG_VERSION,\n    MAX_RESPONSE_BYTES,\n    STATE_HEADER,\n    STATE_HEADER_NONE,\n    CatalogTransport,\n)\nfrom .local_daemon import (\n    DAEMON_DEFAULT_IDLE_SHUTDOWN_MS,\n    DAEMON_HEALTH_PATH,\n    DAEMON_JOURNAL_FILE,\n    DAEMON_KEY_FILE,\n    DAEMON_LOCATOR_FILE,\n    DAEMON_LOCK_FILE,\n    DAEMON_LOCK_TIMEOUT_S,\n    DAEMON_STARTUP_POLL_S,\n    DAEMON_STARTUP_TIMEOUT_S,\n    DAEMON_STOP_ARGS,\n    DAEMON_STOP_TIMEOUT_S,\n    ENV_ALLOW_LOOPBACK_EGRESS,\n    ENV_BIN,\n    ENV_HOME,\n    ENV_IDLE_SHUTDOWN_MS,\n    ENV_RUNTIME_DIR,\n    ENV_XDG_RUNTIME_DIR,\n    build_daemon_start_args,\n    is_process_alive,\n    run_cli_daemon_stop,\n    with_daemon_lock,\n)\n\n__all__ = [\n    "CATALOG_CLIENT_VERSION",\n    "CATALOG_ERRORS",\n    "CATALOG_OP_FIELDS",\n    "CATALOG_OP_NAMES",\n    "CATALOG_VERSION_HEADER",\n    "DAEMON_DEFAULT_IDLE_SHUTDOWN_MS",\n    "DAEMON_HEALTH_PATH",\n    "DAEMON_JOURNAL_FILE",\n    "DAEMON_KEY_FILE",\n    "DAEMON_LOCATOR_FILE",\n    "DAEMON_LOCK_FILE",\n    "DAEMON_LOCK_TIMEOUT_S",\n    "DAEMON_STARTUP_POLL_S",\n    "DAEMON_STARTUP_TIMEOUT_S",\n    "DAEMON_STOP_ARGS",\n    "DAEMON_STOP_TIMEOUT_S",\n    "ENV_ALLOW_LOOPBACK_EGRESS",\n    "ENV_BIN",\n    "ENV_HOME",\n    "ENV_IDLE_SHUTDOWN_MS",\n    "ENV_RUNTIME_DIR",\n    "ENV_XDG_RUNTIME_DIR",\n    "GENERATED_CATALOG_MIN_CLIENT",\n    "GENERATED_CATALOG_VERSION",\n    "MAX_RESPONSE_BYTES",\n    "STATE_HEADER",\n    "STATE_HEADER_NONE",\n    "CatalogClient",\n    "CatalogTransport",\n    "build_daemon_start_args",\n    "is_process_alive",\n    "run_cli_daemon_stop",\n    "with_daemon_lock",\n]',
     ),
     "sdks/python/src/belljar/_generated/catalog_types.py": renderPythonCatalogTypes(catalog),
     "sdks/python/src/belljar/_generated/catalog_client.py": renderPythonCatalogClient(catalog),
+    "sdks/python/src/belljar/_generated/local_daemon.py": renderPythonLocalDaemon(),
     "sdks/python/src/belljar/_generated/v1_0/__init__.py": renderPythonInit(
       'from .catalog_client import CATALOG_CLIENT_VERSION, CatalogClientV10\n\n__all__ = ["CATALOG_CLIENT_VERSION", "CatalogClientV10"]',
     ),

@@ -3,14 +3,23 @@
 package belljar
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/kaanarici/belljar/sdks/go/v1_0"
 )
@@ -53,6 +62,9 @@ func TestGeneratedMetadata(t *testing.T) {
 	}
 	if CatalogVersionHeader != "x-belljar-catalog-version" {
 		t.Fatalf("CatalogVersionHeader = %q", CatalogVersionHeader)
+	}
+	if StateHeader != "x-belljar-state" || StateHeaderNone != "none" {
+		t.Fatalf("StateHeader=%q StateHeaderNone=%q", StateHeader, StateHeaderNone)
 	}
 	if !slices.Equal(CatalogOpNames, []string{"snapshot", "watch"}) {
 		t.Fatalf("CatalogOpNames = %v", CatalogOpNames)
@@ -143,7 +155,7 @@ func TestOpFieldsMatchStructFields(t *testing.T) {
 	}
 }
 
-func TestErrorMapping(t *testing.T) {
+func TestErrorMappingAndNonJSONErrors(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{
 		"error": map[string]any{"code": "version_unsupported", "reason": "bad_ver", "retryable": false},
 	})
@@ -175,6 +187,201 @@ func TestErrorMapping(t *testing.T) {
 	if httpErr2.Status != 503 || !httpErr2.Retryable || httpErr2.RetryAfterMs == nil || *httpErr2.RetryAfterMs != 2000 {
 		t.Fatalf("unexpected HTTPError: %+v", httpErr2)
 	}
+
+	// S3: non-JSON HTML 401 from a proxy must not become retryable internal_error
+	err3 := decodeHTTPError(401, []byte("<html><body>Unauthorized</body></html>"), "")
+	var catErr3 *CatalogOpError
+	if errors.As(err3, &catErr3) {
+		t.Fatalf("did not expect *CatalogOpError for HTML 401")
+	}
+	var httpErr3 *HTTPError
+	if !errors.As(err3, &httpErr3) {
+		t.Fatalf("expected *HTTPError, got %T", err3)
+	}
+	if httpErr3.Status != 401 || httpErr3.Code != "http_401" || httpErr3.Retryable {
+		t.Fatalf("unexpected HTML 401 error: %+v", httpErr3)
+	}
+}
+
+func TestResponseBoundAndRedactedEndpointFormat(t *testing.T) {
+	raw, err := readBoundedBody(bytes.NewReader([]byte("abcd")), 4)
+	if err != nil || string(raw) != "abcd" {
+		t.Fatalf("readBoundedBody exact failed: raw=%q err=%v", raw, err)
+	}
+	_, err = readBoundedBody(bytes.NewReader([]byte("abcde")), 4)
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Status != 413 || httpErr.Code != "payload_too_large" || httpErr.Retryable {
+		t.Fatalf("expected 413 payload_too_large, got %v", err)
+	}
+
+	ep := ResolvedEndpoint{Endpoint: "http://127.0.0.1:9999", APIKey: "secret_token_xyz", IsLocal: true}
+	for _, formatted := range []string{fmt.Sprintf("%v", ep), fmt.Sprintf("%+v", ep), fmt.Sprintf("%#v", ep)} {
+		if strings.Contains(formatted, "secret_token_xyz") {
+			t.Fatalf("ResolvedEndpoint leaked APIKey in %q", formatted)
+		}
+		if !strings.Contains(formatted, "[REDACTED]") {
+			t.Fatalf("ResolvedEndpoint missing [REDACTED] in %q", formatted)
+		}
+	}
+}
+
+func TestCallOpSendsStateNoneHeader(t *testing.T) {
+	var mu sync.Mutex
+	var stateHeaders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		stateHeaders = append(stateHeaders, r.Header.Get(StateHeader))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"value":{"ok":true}}`))
+	}))
+	defer srv.Close()
+
+	hc, err := NewHTTPClient(srv.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := NewHTTPSessionTransport(hc, "h1", 1, "grant", "local")
+	if _, err := tr.CallOp(context.Background(), "goto", map[string]any{"url": "http://127.0.0.1/"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.CallOp(context.Background(), "act", map[string]any{"step": map[string]any{"op": "click"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(stateHeaders, []string{"none", "none"}) {
+		t.Fatalf("state headers = %v, want [none none]", stateHeaders)
+	}
+}
+
+func TestDaemonLockSerializesAndRecoversStalePID(t *testing.T) {
+	rt := t.TempDir()
+	lockPath := filepath.Join(rt, daemonLockFile)
+	if err := os.WriteFile(lockPath, []byte("99999999\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := withDaemonLock(context.Background(), rt, 2*time.Second, func() error {
+		if _, err := os.Stat(lockPath); err != nil {
+			t.Fatalf("lock file missing while held: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("withDaemonLock failed to recover stale PID: %v", err)
+	}
+	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock file still exists after release: %v", err)
+	}
+
+	var active, maxActive atomic.Int32
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := withDaemonLock(context.Background(), rt, 5*time.Second, func() error {
+				cur := active.Add(1)
+				for {
+					prev := maxActive.Load()
+					if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(40 * time.Millisecond)
+				active.Add(-1)
+				return nil
+			}); err != nil {
+				t.Errorf("concurrent withDaemonLock failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if maxActive.Load() != 1 {
+		t.Fatalf("max concurrent lock holders = %d, want 1", maxActive.Load())
+	}
+}
+
+func TestStopLocalDaemonDelegatesToCLIAndDefaultCloseDoesNotStop(t *testing.T) {
+	dir := t.TempDir()
+	rt := filepath.Join(dir, "rt")
+	if err := os.MkdirAll(rt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(dir, "invoked.txt")
+	stub := filepath.Join(dir, "belljar")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n%%s\\n' \"$*\" \"$BELLJAR_RUNTIME_DIR\" > %q\nprintf '{\"ok\":true,\"stopped\":true,\"pid\":12345,\"stale\":false}\\n'\n", record)
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default Belljar.Close() leaves shared daemon running
+	b := CreateBrowser(Options{RuntimeDir: rt, BinaryPath: stub})
+	b.resolved = &ResolvedEndpoint{
+		Endpoint:    "http://127.0.0.1:9999",
+		APIKey:      "k",
+		IsLocal:     true,
+		DaemonPID:   12345,
+		RuntimeDir:  rt,
+		BinaryPath:  stub,
+		StartedByUs: true,
+	}
+	b.Close()
+	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("default Close() unexpectedly invoked daemon stop")
+	}
+
+	res, err := StopLocalDaemon(context.Background(), LocalDaemonOptions{RuntimeDir: rt, BinaryPath: stub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Stopped || res.PID != 12345 {
+		t.Fatalf("unexpected stop result: %+v", res)
+	}
+	got, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(got)), "\n")
+	if len(lines) != 2 || lines[0] != "daemon stop --json" || lines[1] != rt {
+		t.Fatalf("unexpected CLI invocation: %q", string(got))
+	}
+}
+
+func TestWatchCloseConcurrentRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"value":{"cursor":1,"events":[]}}`))
+	}))
+	defer srv.Close()
+
+	hc, err := NewHTTPClient(srv.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := NewHTTPSessionTransport(hc, "h1", 1, "grant", "local")
+	sess := &BrowserSession{
+		http:       hc,
+		apiKey:     "k",
+		LeaseID:    "l",
+		Handle:     "h1",
+		Generation: 1,
+		Transport:  tr,
+		Catalog:    NewCatalogClient(tr),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = sess.Watch(ctx, WatchCatalogInput{After: Ptr(0), WaitMs: Ptr(0)}, func(_ map[string]any) error {
+			return nil
+		})
+	}()
+	time.Sleep(10 * time.Millisecond)
+	_ = sess.Close(context.Background(), "client_ended")
+	<-done
 }
 
 func TestEndpointValidationAndEgressSplit(t *testing.T) {

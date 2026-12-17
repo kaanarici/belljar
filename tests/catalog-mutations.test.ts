@@ -315,4 +315,18 @@ describe("I26 mechanical boundaries: 4 seeded forbidden edges fail check:boundar
     expect(c2.ok).toBe(false);
     expect(c2.output).toContain("Go SDK must declare zero runtime dependencies");
   });
+
+  test("11. extra stale file in generated SDK directories fails check:boundaries", () => {
+    const rootPy = createTempRepoCopy();
+    writeFileSync(join(rootPy, "sdks/python/src/belljar/_generated/stale_extra.py"), "# stale\n", "utf8");
+    const cPy = runCmd(rootPy, ["bun", "scripts/check-boundaries.ts"]);
+    expect(cPy.ok).toBe(false);
+    expect(cPy.output).toContain("Unexpected stale file in generated catalog directory");
+
+    const rootGo = createTempRepoCopy();
+    writeFileSync(join(rootGo, "sdks/go/stale_extra_gen.go"), "package belljar\n", "utf8");
+    const cGo = runCmd(rootGo, ["bun", "scripts/check-boundaries.ts"]);
+    expect(cGo.ok).toBe(false);
+    expect(cGo.output).toContain("Unexpected stale file in generated catalog directory");
+  });
 });

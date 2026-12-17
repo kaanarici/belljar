@@ -8,16 +8,43 @@ import secrets
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ._generated import CATALOG_ERRORS, CATALOG_VERSION_HEADER, GENERATED_CATALOG_VERSION
+from ._generated import (
+    CATALOG_ERRORS,
+    CATALOG_VERSION_HEADER,
+    DAEMON_DEFAULT_IDLE_SHUTDOWN_MS,
+    DAEMON_HEALTH_PATH,
+    DAEMON_JOURNAL_FILE,
+    DAEMON_KEY_FILE,
+    DAEMON_LOCATOR_FILE,
+    DAEMON_LOCK_TIMEOUT_S,
+    DAEMON_STARTUP_POLL_S,
+    DAEMON_STARTUP_TIMEOUT_S,
+    DAEMON_STOP_TIMEOUT_S,
+    ENV_ALLOW_LOOPBACK_EGRESS,
+    ENV_BIN,
+    ENV_HOME,
+    ENV_IDLE_SHUTDOWN_MS,
+    ENV_RUNTIME_DIR,
+    ENV_XDG_RUNTIME_DIR,
+    GENERATED_CATALOG_VERSION,
+    MAX_RESPONSE_BYTES,
+    STATE_HEADER,
+    STATE_HEADER_NONE,
+    build_daemon_start_args,
+    is_process_alive,
+    run_cli_daemon_stop,
+    with_daemon_lock,
+)
 from .errors import BelljarHttpError, CatalogOpError
 
 
@@ -68,6 +95,18 @@ def _parse_retry_after_ms(header_value: str | None) -> int | None:
     return None
 
 
+def _read_bounded(stream: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
+    raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise BelljarHttpError(
+            status=413,
+            code="payload_too_large",
+            retryable=False,
+            reason=f"response_exceeded_{max_bytes}_bytes",
+        )
+    return raw
+
+
 def _raise_http_error(status: int, raw_body: bytes, retry_after_header: str | None) -> None:
     parsed: Any = None
     if raw_body:
@@ -76,7 +115,9 @@ def _raise_http_error(status: int, raw_body: bytes, retry_after_header: str | No
         except (UnicodeDecodeError, json.JSONDecodeError):
             parsed = None
     err = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict) else {}
-    code = str(err.get("code") or "internal_error")
+    raw_code = err.get("code")
+    has_code = isinstance(raw_code, str) and bool(raw_code.strip())
+    code = raw_code.strip() if has_code else f"http_{status}"
     reason = err.get("reason") if isinstance(err.get("reason"), str) else None
     retryable = err.get("retryable") if isinstance(err.get("retryable"), bool) else None
     retry_after_ms = (
@@ -86,7 +127,7 @@ def _raise_http_error(status: int, raw_body: bytes, retry_after_header: str | No
     )
     request_id = err.get("requestId") if isinstance(err.get("requestId"), str) else None
     message = err.get("message") if isinstance(err.get("message"), str) else None
-    if code in CATALOG_ERRORS:
+    if has_code and code in CATALOG_ERRORS:
         raise CatalogOpError(
             code,
             reason,
@@ -99,7 +140,7 @@ def _raise_http_error(status: int, raw_body: bytes, retry_after_header: str | No
     raise BelljarHttpError(
         status=status,
         code=code,
-        retryable=bool(retryable),
+        retryable=bool(retryable) if retryable is not None else False,
         reason=reason,
         retry_after_ms=retry_after_ms,
         request_id=request_id,
@@ -140,12 +181,12 @@ class HttpClient:
         try:
             with self._opener.open(req, timeout=timeout) as res:
                 status = res.status
-                raw = res.read()
+                raw = _read_bounded(res)
                 if status == 204 or not raw:
                     return status, None, res.headers
                 return status, json.loads(raw.decode("utf-8")), res.headers
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            raw = _read_bounded(exc)
             _raise_http_error(exc.code, raw, exc.headers.get("retry-after") if exc.headers else None)
             raise  # unreachable
         except urllib.error.URLError as exc:
@@ -155,18 +196,6 @@ class HttpClient:
                 retryable=True,
                 reason=str(exc.reason),
             ) from None
-
-
-def is_process_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
 
 
 def _write_private_file(path: Path, content: str) -> None:
@@ -185,13 +214,13 @@ def _write_private_file(path: Path, content: str) -> None:
 def resolve_runtime_dir(override: str | os.PathLike[str] | None = None) -> Path:
     if override is not None and str(override).strip():
         return Path(override)
-    env_rt = os.environ.get("BELLJAR_RUNTIME_DIR", "").strip()
+    env_rt = os.environ.get(ENV_RUNTIME_DIR, "").strip()
     if env_rt:
         return Path(env_rt)
-    env_home = os.environ.get("BELLJAR_HOME", "").strip()
+    env_home = os.environ.get(ENV_HOME, "").strip()
     if env_home:
         return Path(env_home) / "run"
-    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    xdg = os.environ.get(ENV_XDG_RUNTIME_DIR, "").strip()
     if xdg:
         return Path(xdg) / "belljar"
     return Path.home() / ".belljar" / "run"
@@ -203,7 +232,7 @@ def resolve_binary_path(override: str | os.PathLike[str] | None = None) -> str:
         if not path.is_file():
             raise FileNotFoundError(f"Belljar binary not found: {path}")
         return str(path)
-    env_bin = os.environ.get("BELLJAR_BIN", "").strip()
+    env_bin = os.environ.get(ENV_BIN, "").strip()
     if env_bin:
         path = Path(env_bin)
         if not path.is_file():
@@ -217,19 +246,35 @@ def resolve_binary_path(override: str | os.PathLike[str] | None = None) -> str:
     return found
 
 
+def _resolve_idle_shutdown_ms(override: int | None) -> int:
+    if override is not None and override > 0:
+        return int(override)
+    raw = os.environ.get(ENV_IDLE_SHUTDOWN_MS, "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return DAEMON_DEFAULT_IDLE_SHUTDOWN_MS
+
+
 @dataclass
 class ResolvedEndpoint:
     endpoint: str
-    api_key: str
+    api_key: str = field(repr=False)
     is_local: bool
     daemon_pid: int | None = None
     locator_path: Path | None = None
+    runtime_dir: Path | None = None
+    binary_path: str | None = None
     started_by_us: bool = False
 
 
 def _is_daemon_healthy(url: str) -> bool:
     try:
-        status, _, _ = HttpClient(url).request_json("GET", "/v1/health", timeout=2.0)
+        status, _, _ = HttpClient(url).request_json("GET", DAEMON_HEALTH_PATH, timeout=2.0)
         return 200 <= status < 300
     except Exception:
         return False
@@ -242,101 +287,116 @@ def _clean_local_env() -> dict[str, str]:
     return env
 
 
+def _kill_startup_child(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def resolve_or_start_local_daemon(
     *,
     binary_path: str | os.PathLike[str] | None = None,
     runtime_dir: str | os.PathLike[str] | None = None,
     allow_loopback_egress: bool = False,
-    idle_shutdown_ms: int = 60_000,
-    startup_timeout_s: float = 15.0,
+    idle_shutdown_ms: int | None = None,
+    startup_timeout_s: float = DAEMON_STARTUP_TIMEOUT_S,
 ) -> ResolvedEndpoint:
     rt_dir = resolve_runtime_dir(runtime_dir)
-    rt_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(rt_dir, 0o700)
-    locator_path = rt_dir / "daemon.json"
-    key_path = rt_dir / "daemon.key"
-    journal_path = rt_dir / "daemon-journal.sqlite"
+    locator_path = rt_dir / DAEMON_LOCATOR_FILE
+    key_path = rt_dir / DAEMON_KEY_FILE
+    journal_path = rt_dir / DAEMON_JOURNAL_FILE
+    idle_ms = _resolve_idle_shutdown_ms(idle_shutdown_ms)
+    lock_timeout_s = max(DAEMON_LOCK_TIMEOUT_S, startup_timeout_s + 5.0)
+    explicit_bin = str(binary_path) if binary_path is not None and str(binary_path).strip() else None
 
-    if locator_path.is_file() and key_path.is_file():
-        try:
-            locator = json.loads(locator_path.read_text("utf-8"))
-            api_key = key_path.read_text("utf-8").strip()
-            pid = int(locator.get("pid", 0))
-            url = str(locator.get("url", ""))
-            if url and api_key and is_process_alive(pid) and _is_daemon_healthy(url):
-                return ResolvedEndpoint(
-                    endpoint=url,
-                    api_key=api_key,
-                    is_local=True,
-                    daemon_pid=pid,
-                    locator_path=locator_path,
-                    started_by_us=False,
-                )
-        except Exception:
-            pass
-
-    binary = resolve_binary_path(binary_path)
-    api_key = f"belljar_local_{secrets.token_urlsafe(24)}"
-    _write_private_file(key_path, f"{api_key}\n")
-    locator_path.unlink(missing_ok=True)
-
-    allow_loopback = allow_loopback_egress or os.environ.get("BELLJAR_ALLOW_LOOPBACK_EGRESS") == "1"
-    cmd = [
-        binary,
-        "daemon",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "0",
-        "--backend",
-        "local",
-        "--warm-pool",
-        "0",
-        "--idle-shutdown-ms",
-        str(idle_shutdown_ms),
-        "--api-key-file",
-        str(key_path),
-        "--locator-file",
-        str(locator_path),
-        "--journal-db",
-        str(journal_path),
-    ]
-    if allow_loopback:
-        cmd.append("--allow-loopback-egress")
-
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        env=_clean_local_env(),
-    )
-
-    deadline = time.monotonic() + startup_timeout_s
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"Local belljar daemon exited early with code {proc.returncode}")
-        if locator_path.is_file():
+    with with_daemon_lock(rt_dir, timeout_s=lock_timeout_s):
+        if locator_path.is_file() and key_path.is_file():
             try:
                 locator = json.loads(locator_path.read_text("utf-8"))
+                api_key = key_path.read_text("utf-8").strip()
+                pid = int(locator.get("pid", 0))
                 url = str(locator.get("url", ""))
-                pid = int(locator.get("pid", proc.pid))
-                if url and _is_daemon_healthy(url):
+                if url and api_key and is_process_alive(pid) and _is_daemon_healthy(url):
                     return ResolvedEndpoint(
                         endpoint=url,
                         api_key=api_key,
                         is_local=True,
                         daemon_pid=pid,
                         locator_path=locator_path,
-                        started_by_us=True,
+                        runtime_dir=rt_dir,
+                        binary_path=explicit_bin,
+                        started_by_us=False,
                     )
             except Exception:
                 pass
-        time.sleep(0.04)
 
-    stop_local_daemon(proc.pid, locator_path, grace_s=1.0)
-    raise TimeoutError("Timed out starting private local belljar daemon")
+        binary = resolve_binary_path(binary_path)
+        api_key = f"belljar_local_{secrets.token_urlsafe(24)}"
+        _write_private_file(key_path, f"{api_key}\n")
+        locator_path.unlink(missing_ok=True)
+
+        allow_loopback = allow_loopback_egress or os.environ.get(ENV_ALLOW_LOOPBACK_EGRESS) == "1"
+        cmd = build_daemon_start_args(
+            binary,
+            idle_shutdown_ms=idle_ms,
+            key_path=key_path,
+            locator_path=locator_path,
+            journal_path=journal_path,
+            allow_loopback_egress=allow_loopback,
+        )
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=_clean_local_env(),
+        )
+
+        deadline = time.monotonic() + startup_timeout_s
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                locator_path.unlink(missing_ok=True)
+                raise RuntimeError(f"Local belljar daemon exited early with code {proc.returncode}")
+            if locator_path.is_file():
+                try:
+                    locator = json.loads(locator_path.read_text("utf-8"))
+                    url = str(locator.get("url", ""))
+                    pid = int(locator.get("pid", proc.pid))
+                    if url and pid == proc.pid and _is_daemon_healthy(url):
+                        threading.Thread(
+                            target=proc.wait,
+                            name=f"belljar-reap-{proc.pid}",
+                            daemon=True,
+                        ).start()
+                        return ResolvedEndpoint(
+                            endpoint=url,
+                            api_key=api_key,
+                            is_local=True,
+                            daemon_pid=pid,
+                            locator_path=locator_path,
+                            runtime_dir=rt_dir,
+                            binary_path=binary,
+                            started_by_us=True,
+                        )
+                except Exception:
+                    pass
+            time.sleep(DAEMON_STARTUP_POLL_S)
+
+        _kill_startup_child(proc)
+        locator_path.unlink(missing_ok=True)
+        raise TimeoutError("Timed out starting private local belljar daemon")
 
 
 def _reap_if_child(pid: int) -> None:
@@ -346,38 +406,20 @@ def _reap_if_child(pid: int) -> None:
         pass
 
 
-def stop_local_daemon(pid: int | None, locator_path: Path | None = None, *, grace_s: float = 5.0) -> None:
-    if pid:
-        _reap_if_child(pid)
-    if pid and is_process_alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        deadline = time.monotonic() + grace_s
-        while time.monotonic() < deadline and is_process_alive(pid):
-            _reap_if_child(pid)
-            if not is_process_alive(pid):
-                break
-            time.sleep(0.05)
-        if is_process_alive(pid):
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            kill_deadline = time.monotonic() + 2.0
-            while time.monotonic() < kill_deadline and is_process_alive(pid):
-                _reap_if_child(pid)
-                if not is_process_alive(pid):
-                    break
-                time.sleep(0.025)
-    if locator_path is not None:
-        locator_path.unlink(missing_ok=True)
+def stop_local_daemon(
+    *,
+    runtime_dir: str | os.PathLike[str] | None = None,
+    binary_path: str | os.PathLike[str] | None = None,
+    pid: int | None = None,
+    timeout_s: float = DAEMON_STOP_TIMEOUT_S,
+) -> dict[str, Any]:
+    rt_dir = resolve_runtime_dir(runtime_dir)
+    binary = resolve_binary_path(binary_path)
+    result = run_cli_daemon_stop(binary, rt_dir, env=_clean_local_env(), timeout_s=timeout_s)
+    stopped_pid = pid or (int(result["pid"]) if isinstance(result.get("pid"), int) else None)
+    if stopped_pid:
+        _reap_if_child(stopped_pid)
+    return result
 
 
 class HttpSessionTransport:
@@ -408,7 +450,10 @@ class HttpSessionTransport:
     ) -> dict[str, Any]:
         if self.closed:
             raise RuntimeError(f"Session for handle {self.handle} is closed")
-        headers: dict[str, str] = {"if-match": format_generation_etag(self.generation)}
+        headers: dict[str, str] = {
+            "if-match": format_generation_etag(self.generation),
+            STATE_HEADER: STATE_HEADER_NONE,
+        }
         if idempotency_key is not None:
             headers["idempotency-key"] = idempotency_key
         if catalog_version is not None:

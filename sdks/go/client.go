@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/kaanarici/belljar/sdks/go/v1_0"
@@ -70,7 +71,7 @@ type BrowserSession struct {
 	Transport  *HTTPSessionTransport
 	Catalog    *CatalogClient
 	CatalogV10 *v1_0.CatalogClient
-	closed     bool
+	closed     atomic.Bool
 }
 
 func (s *BrowserSession) Goto(ctx context.Context, rawURL string, options map[string]any) (map[string]any, error) {
@@ -105,7 +106,7 @@ func (s *BrowserSession) Watch(ctx context.Context, in WatchCatalogInput, onEven
 	if in.WaitMs == nil {
 		in.WaitMs = Ptr(5_000)
 	}
-	for !s.closed {
+	for !s.closed.Load() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -130,11 +131,10 @@ func (s *BrowserSession) Watch(ctx context.Context, in WatchCatalogInput, onEven
 }
 
 func (s *BrowserSession) Close(ctx context.Context, reason string) error {
-	if s.closed {
+	if s.closed.Swap(true) {
 		return nil
 	}
-	s.closed = true
-	s.Transport.Closed = true
+	s.Transport.MarkClosed()
 	if reason == "" {
 		reason = "client_ended"
 	}
@@ -212,17 +212,13 @@ func CreateBrowser(opts Options) *Belljar {
 	if apiKey == "" {
 		apiKey = strings.TrimSpace(os.Getenv("BELLJAR_API_KEY"))
 	}
-	idleMs := opts.IdleShutdownMs
-	if idleMs <= 0 {
-		idleMs = 60_000
-	}
 	return &Belljar{
 		endpoint:            endpoint,
 		apiKey:              apiKey,
 		binaryPath:          opts.BinaryPath,
 		runtimeDir:          opts.RuntimeDir,
 		allowLoopbackEgress: opts.AllowLoopbackEgress,
-		idleShutdownMs:      idleMs,
+		idleShutdownMs:      opts.IdleShutdownMs,
 		stopDaemonOnClose:   opts.StopDaemonOnClose,
 	}
 }
@@ -390,12 +386,21 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 
 func (b *Belljar) Close() {
 	if b.resolved != nil {
-		shouldStop := b.resolved.IsLocal && b.resolved.StartedByUs
+		shouldStop := false
 		if b.stopDaemonOnClose != nil {
 			shouldStop = *b.stopDaemonOnClose
 		}
-		if shouldStop {
-			StopLocalDaemon(b.resolved.DaemonPID, b.resolved.LocatorPath, b.resolved.done, 5*time.Second)
+		if shouldStop && b.resolved.IsLocal {
+			_, _ = StopLocalDaemon(context.Background(), LocalDaemonOptions{
+				BinaryPath: b.resolved.BinaryPath,
+				RuntimeDir: b.resolved.RuntimeDir,
+			})
+			if b.resolved.done != nil {
+				select {
+				case <-b.resolved.done:
+				case <-time.After(250 * time.Millisecond):
+				}
+			}
 		}
 		b.resolved = nil
 		b.http = nil

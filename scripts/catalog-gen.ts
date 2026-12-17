@@ -9,6 +9,7 @@ import {
   OPERATION_CATALOG,
   type OperationCatalog,
 } from "../packages/contracts/src/catalog.ts";
+import { findUnexpectedGeneratedFiles } from "./catalog-gen-daemon.ts";
 import { buildGoGeneratedFiles } from "./catalog-gen-go.ts";
 import { buildPythonGeneratedFiles } from "./catalog-gen-python.ts";
 
@@ -452,12 +453,14 @@ export function checkCatalogConformance(repoRoot = DEFAULT_ROOT): string[] {
       `Catalog changed the frozen 1.0 surface in ${FROZEN_V1_0_REL} (breaking change without a major version bump)`,
     );
   }
-  for (const [rel, expected] of Object.entries(buildGeneratedFiles(repoRoot))) {
+  const generated = buildGeneratedFiles(repoRoot);
+  for (const [rel, expected] of Object.entries(generated)) {
     const abs = join(repoRoot, rel);
     if (!existsSync(abs) || readFileSync(abs, "utf8") !== expected) {
       problems.push(`Stale or hand-edited generated catalog file: ${rel}`);
     }
   }
+  problems.push(...findUnexpectedGeneratedFiles(repoRoot, generated));
   return problems;
 }
 
@@ -478,7 +481,6 @@ if (import.meta.main) {
     console.log(`Froze ${target}`);
     process.exit(0);
   }
-
   if (mode === "--check") {
     const problems = checkCatalogConformance(DEFAULT_ROOT);
     if (problems.length > 0) {
@@ -488,7 +490,6 @@ if (import.meta.main) {
     console.log("catalog-gen --check: PASS");
     process.exit(0);
   }
-
   for (const [rel, content] of Object.entries(buildGeneratedFiles(DEFAULT_ROOT))) {
     const abs = join(DEFAULT_ROOT, rel);
     mkdirSync(dirname(abs), { recursive: true });

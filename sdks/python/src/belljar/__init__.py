@@ -15,6 +15,7 @@ from ._generated import (
 from ._generated.v1_0 import CatalogClientV10
 from .client import Belljar, BrowserSession, create_browser
 from .errors import BelljarHttpError, CatalogOpError
+from .transport import stop_local_daemon
 
 __all__ = [
     "CATALOG_CLIENT_VERSION",
@@ -32,4 +33,5 @@ __all__ = [
     "CatalogOpError",
     "CatalogTransport",
     "create_browser",
+    "stop_local_daemon",
 ]

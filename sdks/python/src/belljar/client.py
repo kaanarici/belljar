@@ -80,86 +80,22 @@ class BrowserSession:
             args["options"] = options
         return self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()))
 
-    def snapshot(
-        self,
-        *,
-        max_nodes: int | None = None,
-        max_text_length: int | None = None,
-        include_text: bool | None = None,
-        interactive: bool | None = None,
-        diff: bool | None = None,
-        diff_only: bool | None = None,
-        query: str | None = None,
-        reset_diff: bool | None = None,
-        budget_tokens: int | None = None,
-        read_only: bool | None = None,
-        search: str | None = None,
-        context_lines: int | None = None,
-        include_provenance: bool | None = None,
-    ) -> dict[str, Any]:
-        return self.catalog.snapshot(
-            max_nodes=max_nodes,
-            max_text_length=max_text_length,
-            include_text=include_text,
-            interactive=interactive,
-            diff=diff,
-            diff_only=diff_only,
-            query=query,
-            reset_diff=reset_diff,
-            budget_tokens=budget_tokens,
-            read_only=read_only,
-            search=search,
-            context_lines=context_lines,
-            include_provenance=include_provenance,
-        )
+    def snapshot(self, **kwargs: Any) -> dict[str, Any]:
+        return self.catalog.snapshot(**kwargs)
 
-    def watch_poll(
-        self,
-        *,
-        after: int | None = None,
-        limit: int | None = None,
-        wait_ms: int | None = None,
-        poll_interval_ms: int | None = None,
-        debounce_ms: int | None = None,
-        query: str | None = None,
-        budget_tokens: int | None = None,
-        interactive: bool | None = None,
-    ) -> dict[str, Any]:
-        return self.catalog.watch(
-            after=after,
-            limit=limit,
-            wait_ms=wait_ms,
-            poll_interval_ms=poll_interval_ms,
-            debounce_ms=debounce_ms,
-            query=query,
-            budget_tokens=budget_tokens,
-            interactive=interactive,
-        )
+    def watch_poll(self, **kwargs: Any) -> dict[str, Any]:
+        return self.catalog.watch(**kwargs)
 
     def watch(
         self,
         *,
         after: int = 0,
-        limit: int | None = None,
         wait_ms: int = 5_000,
-        poll_interval_ms: int | None = None,
-        debounce_ms: int | None = None,
-        query: str | None = None,
-        budget_tokens: int | None = None,
-        interactive: bool | None = None,
+        **kwargs: Any,
     ) -> Iterator[dict[str, Any]]:
         cursor = after
         while not self._closed:
-            reply = self.catalog.watch(
-                after=cursor,
-                limit=limit,
-                wait_ms=wait_ms,
-                poll_interval_ms=poll_interval_ms,
-                debounce_ms=debounce_ms,
-                query=query,
-                budget_tokens=budget_tokens,
-                interactive=interactive,
-            )
+            reply = self.catalog.watch(after=cursor, wait_ms=wait_ms, **kwargs)
             cursor = int(reply.get("cursor", cursor))
             for event in reply.get("events", []):
                 yield event
@@ -203,8 +139,8 @@ class Belljar:
         binary_path: str | os.PathLike[str] | None = None,
         runtime_dir: str | os.PathLike[str] | None = None,
         allow_loopback_egress: bool = False,
-        idle_shutdown_ms: int = 60_000,
-        stop_daemon_on_close: bool | None = None,
+        idle_shutdown_ms: int | None = None,
+        stop_daemon_on_close: bool = False,
     ) -> None:
         self._endpoint = endpoint.strip() if endpoint else os.environ.get("BELLJAR_ENDPOINT", "").strip() or None
         self._api_key = api_key.strip() if api_key else os.environ.get("BELLJAR_API_KEY", "").strip() or None
@@ -314,13 +250,12 @@ class Belljar:
 
     def close(self) -> None:
         if self._resolved is not None:
-            should_stop = (
-                self._stop_daemon_on_close
-                if self._stop_daemon_on_close is not None
-                else (self._resolved.is_local and self._resolved.started_by_us)
-            )
-            if should_stop:
-                stop_local_daemon(self._resolved.daemon_pid, self._resolved.locator_path)
+            if self._stop_daemon_on_close and self._resolved.is_local:
+                stop_local_daemon(
+                    runtime_dir=self._resolved.runtime_dir,
+                    binary_path=self._resolved.binary_path,
+                    pid=self._resolved.daemon_pid,
+                )
             self._resolved = None
             self._http = None
 
@@ -332,8 +267,8 @@ def create_browser(
     binary_path: str | os.PathLike[str] | None = None,
     runtime_dir: str | os.PathLike[str] | None = None,
     allow_loopback_egress: bool = False,
-    idle_shutdown_ms: int = 60_000,
-    stop_daemon_on_close: bool | None = None,
+    idle_shutdown_ms: int | None = None,
+    stop_daemon_on_close: bool = False,
 ) -> Belljar:
     return Belljar(
         endpoint=endpoint,

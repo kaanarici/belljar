@@ -5,6 +5,7 @@ import {
   type CatalogFieldSpec,
   type OperationCatalog,
 } from "../packages/contracts/src/catalog.ts";
+import { LOCAL_DAEMON_SPEC, renderGoLocalDaemon } from "./catalog-gen-daemon.ts";
 
 function pascalCase(name: string): string {
   return name.replace(/(^|_)(\w)/g, (_, __, ch: string) => ch.toUpperCase());
@@ -62,6 +63,9 @@ function renderGoCatalogTypes(catalog: OperationCatalog): string {
     `\tGeneratedCatalogVersion   = ${JSON.stringify(catalog.version)}`,
     `\tGeneratedCatalogMinClient = ${JSON.stringify(catalog.minClient)}`,
     `\tCatalogVersionHeader      = ${JSON.stringify(CATALOG_VERSION_HEADER)}`,
+    `\tStateHeader               = ${JSON.stringify(LOCAL_DAEMON_SPEC.stateHeader)}`,
+    `\tStateHeaderNone           = ${JSON.stringify(LOCAL_DAEMON_SPEC.stateNone)}`,
+    `\tMaxResponseBytes          = ${LOCAL_DAEMON_SPEC.maxResponseBytes}`,
     ")",
     "",
     `var CatalogOpNames = []string{${opNames.map((n) => JSON.stringify(n)).join(", ")}}`,
@@ -183,6 +187,7 @@ export function buildGoGeneratedFiles(
   return {
     "sdks/go/catalog_types_gen.go": renderGoCatalogTypes(catalog),
     "sdks/go/catalog_client_gen.go": renderGoCatalogClient(catalog),
+    "sdks/go/local_daemon_gen.go": renderGoLocalDaemon(),
     "sdks/go/v1_0/catalog_client_gen.go": renderGoCatalogClient(frozen, "1.0"),
   };
 }

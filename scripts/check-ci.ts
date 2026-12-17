@@ -7,6 +7,7 @@ export async function runChecks(run: (args: string[]) => Promise<number>): Promi
     "lint",
     "check:boundaries",
     "check:docs",
+    "check:sdks",
     "build",
     "test",
     "doctor",

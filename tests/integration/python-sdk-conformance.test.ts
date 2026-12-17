@@ -13,6 +13,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -25,12 +26,18 @@ import { CATALOG_VERSION } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
 import { createFleetRouterServer } from "@belljar/fleet";
 import type { BelljarBrowser } from "@belljar/sdk";
-import { buildBelljarBinary } from "../../scripts/build-binary.ts";
+import { type BinaryTarget, buildBelljarBinary } from "../../scripts/build-binary.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 const PY_SDK_DIR = join(REPO_ROOT, "sdks/python");
 const BUILT_SDK_PATH = join(REPO_ROOT, "packages/sdk/dist/index.js");
-const BINARY_SRC = join(REPO_ROOT, "dist-bin/belljar-darwin-arm64");
+
+function currentBinaryTarget(): BinaryTarget {
+  if (process.platform === "darwin" && process.arch === "arm64") return "darwin-arm64";
+  if (process.platform === "linux" && process.arch === "arm64") return "linux-arm64";
+  if (process.platform === "linux" && process.arch === "x64") return "linux-x64";
+  throw new Error(`Unsupported host platform for belljar binary build: ${process.platform}-${process.arch}`);
+}
 
 type BuiltSdkModule = typeof import("@belljar/sdk");
 
@@ -157,6 +164,7 @@ function runCheckedAsync(
 describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK across local, daemon, routed", () => {
   let workDir: string;
   let installedBin: string;
+  let pinnedBinarySha256 = "";
   let venvPython: string;
   let builtSdk: BuiltSdkModule;
   let fixture: { server: Server; origin: string };
@@ -168,13 +176,21 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
 
   beforeAll(async () => {
     workDir = mkdtempSync(join(tmpdir(), "belljar-i03b-"));
-    if (!existsSync(BINARY_SRC)) {
-      await buildBelljarBinary("darwin-arm64", join(REPO_ROOT, "dist-bin"), { gzip: false });
-    }
     const binDir = join(workDir, "bin");
     mkdirSync(binDir, { recursive: true });
     installedBin = join(binDir, "belljar");
-    copyFileSync(BINARY_SRC, installedBin);
+    const envBin = process.env.BELLJAR_CONFORMANCE_BIN?.trim();
+    if (envBin) {
+      if (!existsSync(envBin)) throw new Error(`BELLJAR_CONFORMANCE_BIN not found: ${envBin}`);
+      copyFileSync(envBin, installedBin);
+      pinnedBinarySha256 = createHash("sha256").update(readFileSync(installedBin)).digest("hex");
+    } else {
+      const built = await buildBelljarBinary(currentBinaryTarget(), join(workDir, "built-bin"), {
+        gzip: false,
+      });
+      copyFileSync(built.path, installedBin);
+      pinnedBinarySha256 = built.sha256;
+    }
     chmodSync(installedBin, 0o755);
 
     const pySrcCopy = join(workDir, "py-src");
@@ -341,6 +357,10 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
         routerKey,
         "--runtime-dir",
         join(pyHome, "rt"),
+        "--binary-path",
+        installedBin,
+        "--expected-binary-sha256",
+        pinnedBinarySha256,
       ],
       { cwd: pyHome, env: cleanEnv, timeoutMs: 180_000 },
     );
@@ -348,7 +368,28 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
     const report = JSON.parse(stdout) as {
       importedFrom: string;
       catalogVersion: string;
+      pinnedBinaryPath: string;
+      pinnedBinarySha256: string;
       localDaemonPidStopped: number | null;
+      sharedDaemon: {
+        bHealthyAfterAClose: boolean;
+        pidAliveAfterAClose: boolean;
+        stoppedByCli: boolean;
+        pidAliveAfterStop: boolean;
+        concurrentRuns401: number;
+        concurrentRunsErr: number;
+        concurrentOrphans: number;
+        reuseDecoyAlive: boolean;
+        reuseStaleRemoved: boolean;
+        reuseStopped: boolean;
+      };
+      stateGrowth: {
+        count: number;
+        firstBytes: number;
+        lastBytes: number;
+        growthPct: number;
+        sawStateKey: boolean;
+      };
       tiers: Record<
         string,
         {
@@ -368,7 +409,24 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
 
     expect(report.importedFrom.startsWith(realpathSync(join(workDir, "venv")))).toBe(true);
     expect(report.catalogVersion).toBe(CATALOG_VERSION);
+    expect(report.pinnedBinaryPath).toBe(realpathSync(installedBin));
+    expect(report.pinnedBinarySha256).toBe(pinnedBinarySha256);
     expect(report.localDaemonPidStopped).toBeGreaterThan(0);
+
+    expect(report.sharedDaemon.bHealthyAfterAClose).toBe(true);
+    expect(report.sharedDaemon.pidAliveAfterAClose).toBe(true);
+    expect(report.sharedDaemon.stoppedByCli).toBe(true);
+    expect(report.sharedDaemon.pidAliveAfterStop).toBe(false);
+    expect(report.sharedDaemon.concurrentRuns401).toBe(0);
+    expect(report.sharedDaemon.concurrentRunsErr).toBe(0);
+    expect(report.sharedDaemon.concurrentOrphans).toBe(0);
+    expect(report.sharedDaemon.reuseDecoyAlive).toBe(true);
+    expect(report.sharedDaemon.reuseStaleRemoved).toBe(true);
+    expect(report.sharedDaemon.reuseStopped).toBe(false);
+
+    expect(report.stateGrowth.count).toBe(40);
+    expect(report.stateGrowth.sawStateKey).toBe(false);
+    expect(report.stateGrowth.growthPct).toBeLessThanOrEqual(5);
 
     for (const tier of ["local", "daemon", "routed"]) {
       const t = report.tiers[tier];
@@ -383,14 +441,15 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
       expect(t!.changed.provenance?.linkCount).toBeGreaterThanOrEqual(3);
       expect(t!.changed.watchDiff).toContain("rev=1");
 
-      if (t!.negotiation) {
-        expect(t!.negotiation.version.version).toBe(CATALOG_VERSION);
-        expect(t!.negotiation.version.minClient).toBe("1.0");
-        expect(t!.negotiation.v10SnapshotOk).toBe(true);
-        expect(t!.negotiation.v10WatchOk).toBe(true);
-        expect(t!.negotiation.unsupportedStatuses).toEqual({ "0.9": 426, "1.2": 426, "2.0": 426, "": 426 });
-        expect(t!.negotiation.v11FieldUnderV10Status).toBe(400);
-        expect(t!.negotiation.unknownFieldStatus).toBe(400);
+      if (tier === "daemon" || tier === "routed") {
+        expect(t!.negotiation).toBeDefined();
+        expect(t!.negotiation!.version.version).toBe(CATALOG_VERSION);
+        expect(t!.negotiation!.version.minClient).toBe("1.0");
+        expect(t!.negotiation!.v10SnapshotOk).toBe(true);
+        expect(t!.negotiation!.v10WatchOk).toBe(true);
+        expect(t!.negotiation!.unsupportedStatuses).toEqual({ "0.9": 426, "1.2": 426, "2.0": 426, "": 426 });
+        expect(t!.negotiation!.v11FieldUnderV10Status).toBe(400);
+        expect(t!.negotiation!.unknownFieldStatus).toBe(400);
       }
     }
   }, 180_000);
