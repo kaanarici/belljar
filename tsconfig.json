@@ -35,6 +35,7 @@
     "packages/*/test/**/*.ts",
     "tests/**/*.ts",
     "scripts/*.ts",
+    "bench/**/*.ts",
     "examples/**/*.ts",
     "packages/sandbox/rootfs/emit-manifest.ts"
   ]
