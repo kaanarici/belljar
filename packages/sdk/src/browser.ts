@@ -15,20 +15,16 @@ import {
   resolveUpstreamProxyWithGeo,
   SecretVault,
 } from "@belljar/engine";
-import { type LoadedProfile, RuntimeSession } from "@belljar/runtime";
+import type { LoadedProfile } from "@belljar/runtime";
 import * as BrowserOptions from "./browser-options.ts";
 import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
 import { allOrNothing, capture, hydrate } from "./fork-state.ts";
 import * as GraduatedReads from "./graduated-reads.ts";
+import { LocalSession } from "./local-session.ts";
 import { RemoteBrowserControl, UnsupportedRemoteOperationError } from "./remote-control.ts";
 import { RemoteLeaseProvider } from "./remote-provider.ts";
 import { BrowserSession, type SessionLineage } from "./session.ts";
 import { createRemoteSessionOps, type SessionOpsFacade } from "./session-ops.ts";
-
-// Local sessions already implement the operation contract. Only the remote path needs an adapter.
-class LocalSession extends RuntimeSession implements SessionOpsFacade {
-  readonly isRemote = false;
-}
 
 interface SessionOrigin {
   capability: Contracts.ControlCapability;
@@ -353,6 +349,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
           : new LocalSession(control, {
               secretVault: this.#secretVault,
               principalId: spec.principalId,
+              credentialId: controlToken.tokenId,
               ...(origin.uploadRoots ? { uploadRoots: origin.uploadRoots } : {}),
               ...(origin.humanize !== undefined ? { humanize: origin.humanize } : {}),
             });

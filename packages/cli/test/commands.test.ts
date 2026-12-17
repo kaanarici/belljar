@@ -332,12 +332,13 @@ describe("belljar browse verbs (real Chrome)", () => {
         capabilities: {
           transport: "remote",
           role: "owner",
-          unsupported: { watch: "not_exposed_on_surface", rawCdp: "not_exposed_on_surface" },
+          unsupported: { traceRecording: "not_exposed_on_surface", rawCdp: "not_exposed_on_surface" },
         },
       });
-      // browse advertises only what a subcommand can invoke: dialog(s), handoff/resume, tabs, --humanize.
+      // browse advertises only what a subcommand can invoke: watch, dialog(s), handoff/resume, tabs, --humanize.
       const caps = (await ok(["browse", "capabilities"])).capabilities as SessionCapabilities;
       expect(SESSION_FEATURES.filter((f) => caps.features[f].supported)).toEqual([
+        "watch",
         "dialogs",
         "handoff",
         "tabs",

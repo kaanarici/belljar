@@ -1,6 +1,8 @@
+import type { SnapshotCatalogResult, WatchCatalogResult } from "./catalog.ts";
 import type { JavaScriptDialogEvent, JavaScriptDialogWirePolicy } from "./dialogs.ts";
 import type { EgressPolicy, ResourceType } from "./egress-policy.ts";
 import { BelljarError } from "./errors.ts";
+import type { SnapshotCatalogInput, WatchCatalogInput } from "./generated/catalog-types.ts";
 import type * as Render from "./render-profile.ts";
 import type * as Runtime from "./runtime.ts";
 import type * as SessionState from "./session-state.ts";
@@ -41,6 +43,7 @@ export const HTTP_V1_ROUTES = {
   readyz: "/readyz",
   metrics: "/metrics",
   adminDrain: "/v1/admin/drain",
+  version: "/v1/version",
   health: "/v1/health",
   capacity: "/v1/capacity",
   leases: "/v1/leases",
@@ -58,10 +61,14 @@ export const HTTP_V1_ROUTES = {
 } as const;
 
 export type WireErrorCode =
+  | "unauthenticated"
   | "unauthorized"
   | "forbidden"
   | "not_found"
+  | "unknown_op"
   | "bad_request"
+  | "invalid_argument"
+  | "version_unsupported"
   | "unsupported_media_type"
   | "payload_too_large"
   | "precondition_required"
@@ -239,7 +246,7 @@ export interface HandoffPauseResult {
   state: SessionState.HandoffState;
 }
 
-export type SnapshotWire = Omit<Runtime.PageSnapshot, "find" | "findAll">;
+export type SnapshotWire = SnapshotCatalogResult;
 
 export interface ControlStateView {
   networkReceipts: Types.NetworkReceipt[];
@@ -275,7 +282,8 @@ export type Rpc<Args, Result> = { args: Args; result: Result };
 
 export interface OpMap {
   goto: Rpc<{ url: string; options?: Types.NavigateOptions }, Types.NavigateResult>;
-  snapshot: Rpc<Runtime.SnapshotOptions, SnapshotWire>;
+  snapshot: Rpc<SnapshotCatalogInput, SnapshotCatalogResult>;
+  watch: Rpc<WatchCatalogInput, WatchCatalogResult>;
   act: Rpc<{ step: Runtime.ActionStep; options?: Runtime.ActOptions }, Runtime.ActReceipt>;
   run: Rpc<
     { steps: readonly Runtime.ActionStep[]; options?: Runtime.BatchRunOptions },

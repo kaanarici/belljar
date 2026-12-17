@@ -32,7 +32,12 @@ export class LeaseAccess {
       scopes,
       ...(generation !== undefined ? { generation } : {}),
     });
-    if (!verified.ok) throw Lease.grantHttpError(verified.status, verified.reason);
+    if (!verified.ok) {
+      throw Lease.grantHttpError(verified.status, verified.reason, {
+        ...(verified.principalId ? { principalId: verified.principalId } : {}),
+        ...(verified.credentialId ? { credentialId: verified.credentialId } : {}),
+      });
+    }
     return verified.grant;
   }
 
@@ -49,14 +54,26 @@ export class LeaseAccess {
     if (managed) {
       if (apiKey) {
         if (managed.principalId !== apiKey.principalId) {
-          throw new DaemonHttpError(404, "not_found", "lease_not_found");
+          throw new DaemonHttpError(404, "not_found", "lease_not_found", undefined, {
+            retryable: false,
+            principalId: apiKey.principalId,
+            credentialId: apiKey.keyId,
+          });
         }
       } else if (grant) {
         if (grant.leaseId !== leaseId || grant.principalId !== managed.principalId) {
-          throw new DaemonHttpError(404, "not_found", "lease_not_found");
+          throw new DaemonHttpError(404, "not_found", "lease_not_found", undefined, {
+            retryable: false,
+            principalId: grant.principalId,
+            credentialId: grant.grantId,
+          });
         }
         if (includeOwner) {
-          throw new DaemonHttpError(403, "forbidden", "include_owner_requires_creating_api_key");
+          throw new DaemonHttpError(403, "forbidden", "include_owner_requires_creating_api_key", undefined, {
+            retryable: false,
+            principalId: grant.principalId,
+            credentialId: grant.grantId,
+          });
         }
       } else {
         throw new DaemonHttpError(401, "unauthorized", "missing_credentials");
@@ -99,8 +116,12 @@ export class LeaseAccess {
     rawToken: string;
     request: Contracts.OpRequest;
     idempotencyKey?: string;
+    clientVersion?: string;
+    omitState?: boolean;
+    auditLog?: Contracts.AccessAuditLog;
   }): Promise<Contracts.OpReply> {
-    const { leaseId, generation, rawToken, request, idempotencyKey } = params;
+    const { leaseId, generation, rawToken, request, idempotencyKey, clientVersion, omitState, auditLog } =
+      params;
     const grant = this.verifyGrant(rawToken, leaseId, ["session"]);
     const managed = ownedLease(this.ctx, leaseId, grant.principalId);
     if (!managed.readySettled || !managed.readyLease || !managed.runtime) {
@@ -126,9 +147,13 @@ export class LeaseAccess {
       runtime: managed.runtime,
       generation,
       grantId: grant.grantId,
+      principalId: grant.principalId,
       capability: grant.capability,
       request,
       ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(clientVersion !== undefined ? { clientVersion } : {}),
+      ...(omitState ? { omitState: true } : {}),
+      ...(auditLog ? { auditLog } : {}),
       assertAuthorized,
     });
   }

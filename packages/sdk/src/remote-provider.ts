@@ -4,10 +4,14 @@ import type * as Contracts from "@belljar/contracts";
 import {
   ActionUnknownAfterDispatchError,
   attachInternalReadyToken,
+  CATALOG_VERSION,
+  CATALOG_VERSION_HEADER,
+  CatalogOpError,
   ControlAuthError,
   formatGenerationEtag,
   HTTP_V1_ROUTES,
   hashScopedToken,
+  isCatalogOpName,
   LeaseExpiredError,
   StaleGenerationError,
   TabError,
@@ -70,6 +74,9 @@ function mapWireErrorToDomain(
       ? Number(retryAfterHeader) * 1000
       : undefined);
 
+  if (code === "version_unsupported" || code === "invalid_argument" || code === "unknown_op") {
+    return new CatalogOpError(code, reason);
+  }
   if (code === "stale_generation") return new StaleGenerationError(leaseId, generation, -1);
   if (code === "lease_expired") return new LeaseExpiredError(leaseId, Date.now());
   if (code === "action_unknown_after_dispatch") {
@@ -87,6 +94,7 @@ function mapWireErrorToDomain(
     status,
     code,
     ...(reason ? { reason } : {}),
+    ...(body?.error?.retryable !== undefined ? { retryable: body.error.retryable } : {}),
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(body?.error?.requestId ? { requestId: body.error.requestId } : {}),
   });
@@ -373,6 +381,8 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   async dispatchRemoteOp<K extends Contracts.OpName>(
     params: RemoteControl.DispatchCall<K>,
   ): Promise<Contracts.OpReply<K>> {
+    const catalogVersion =
+      params.catalogVersion ?? (isCatalogOpName(params.op) ? CATALOG_VERSION : undefined);
     const { data } = await this.requestJson<Contracts.OpReply<K>>(
       HTTP_V1_ROUTES.leaseOps(params.handle),
       {
@@ -381,6 +391,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
         headers: {
           "if-match": formatGenerationEtag(params.generation),
           ...(params.idempotencyKey ? { "idempotency-key": params.idempotencyKey } : {}),
+          ...(catalogVersion ? { [CATALOG_VERSION_HEADER]: catalogVersion } : {}),
         },
         body: {
           op: params.op,

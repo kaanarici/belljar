@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import {
+  CATALOG_MIN_CLIENT_VERSION,
+  CATALOG_VERSION,
+  CATALOG_VERSION_HEADER,
   decodeControlRequest,
   decodeCreateLease,
-  decodeOpRequest,
   decodeRetirementReason,
   type HealthReply,
   HTTP_V1_ROUTES,
@@ -14,10 +16,12 @@ import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
 import { createDaemonSockets, type DaemonWsData } from "./daemon-sockets.ts";
 import { DaemonGraduatedReadStore } from "./graduated-reads.ts";
 import {
+  assertAllowedRequestOrigin,
   badRequest,
   type DaemonHttpServer,
   type DaemonHttpServerOptions,
   decodeLeaseIdSegment,
+  decodeOpsBodyWithVersion,
   decodeProfileRequest,
   decodeStrictBody,
   logUnexpectedError,
@@ -26,6 +30,7 @@ import {
   makeJsonResponse,
   parseBoundedWaitMs,
   readBoundedJson,
+  recordDaemonHttpDenial,
   requireBearer,
   requireIfMatchGeneration,
   splitCreateProfile,
@@ -48,13 +53,11 @@ async function serveNodeRequest(
   if (req.method === "GET" && path === HTTP_V1_ROUTES.livez) {
     return makeJsonResponse(200, { ok: true, state: manager.getNodeState() }, requestId);
   }
-
   if (req.method === "GET" && path === HTTP_V1_ROUTES.readyz) {
     const nodeState = manager.getNodeState();
     const ready = nodeState === "healthy";
     return makeJsonResponse(ready ? 200 : 503, { ok: ready, state: nodeState }, requestId);
   }
-
   if (req.method === "GET" && path === HTTP_V1_ROUTES.metrics) {
     return new Response(formatPrometheusMetrics(), {
       status: 200,
@@ -65,26 +68,16 @@ async function serveNodeRequest(
       },
     });
   }
-
   if (req.method === "POST" && path === HTTP_V1_ROUTES.adminDrain) {
-    if (!auth.hasAdminTokens()) {
-      return makeErrorResponse(403, "forbidden", requestId, {
-        reason: "admin_drain_disabled",
-      });
-    }
-    const token = extractBearerToken(req);
-    if (!auth.authenticateAdmin(token)) {
-      return makeErrorResponse(401, "unauthorized", requestId, {
-        reason: "invalid_admin_credential",
-      });
+    if (!auth.hasAdminTokens()) throw new DaemonHttpError(403, "forbidden", "admin_drain_disabled");
+    if (!auth.authenticateAdmin(extractBearerToken(req))) {
+      throw new DaemonHttpError(401, "unauthorized", "invalid_admin_credential");
     }
     const graceRaw = url.searchParams.get("graceMs");
     let graceMs: number | undefined;
     if (graceRaw !== null && graceRaw !== "") {
       const parsed = Number.parseInt(graceRaw, 10);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        return makeErrorResponse(400, "bad_request", requestId, { reason: "invalid_graceMs" });
-      }
+      if (!Number.isFinite(parsed) || parsed < 0) throw badRequest("invalid_graceMs");
       graceMs = parsed;
     }
     manager.transitionNodeState("draining");
@@ -100,26 +93,24 @@ async function serveNodeRequest(
       requestId,
     );
   }
-
-  // Unauthenticated health probe (zero tenant/engine/lease leaks)
+  if (req.method === "GET" && path === HTTP_V1_ROUTES.version) {
+    return makeJsonResponse(
+      200,
+      { version: CATALOG_VERSION, minClient: CATALOG_MIN_CLIENT_VERSION },
+      requestId,
+    );
+  }
   if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
     const state = manager.getHealthState();
     const body: HealthReply = { state };
     return makeJsonResponse(state === "accepting" ? 200 : 503, body, requestId);
   }
-
-  // 2. Internal capacity probe (separate capacity-reader credential)
   if (req.method === "GET" && path === HTTP_V1_ROUTES.capacity) {
-    const token = extractBearerToken(req);
-    if (!auth.authenticateCapacityReader(token)) {
-      return makeErrorResponse(401, "unauthorized", requestId, {
-        reason: "invalid_capacity_credential",
-      });
+    if (!auth.authenticateCapacityReader(extractBearerToken(req))) {
+      throw new DaemonHttpError(401, "unauthorized", "invalid_capacity_credential");
     }
     if (manager.getHealthState() === "starting") {
-      return makeErrorResponse(503, "service_unavailable", requestId, {
-        reason: "sampler_uninitialized",
-      });
+      return makeErrorResponse(503, "service_unavailable", requestId, { reason: "sampler_uninitialized" });
     }
     return makeJsonResponse(200, manager.getCapacity(), requestId);
   }
@@ -127,9 +118,7 @@ async function serveNodeRequest(
   // 3. POST /v1/leases
   if (req.method === "POST" && path === HTTP_V1_ROUTES.leases) {
     const actor = auth.authenticateRequestActor(req);
-    if (!actor) {
-      return makeErrorResponse(401, "unauthorized", requestId, { reason: "invalid_api_key" });
-    }
+    if (!actor) throw new DaemonHttpError(401, "unauthorized", "invalid_api_key");
     const idempotencyKey = req.headers.get("idempotency-key")?.trim();
     if (!idempotencyKey || idempotencyKey.length > 256) {
       return makeErrorResponse(400, "bad_request", requestId, { reason: "missing_idempotency_key" });
@@ -165,21 +154,17 @@ async function serveLeaseRequest(
   req: Request,
   srv: Server<DaemonWsData>,
   url: URL,
-  { manager, auth }: DaemonHttpServerOptions,
+  { manager, auth, auditLog }: DaemonHttpServerOptions,
   requestId: string,
   origin: string,
   toPublicWsOrigin: WsOrigin,
 ) {
+  assertAllowedRequestOrigin(req, origin);
   const path = url.pathname;
-  // Lease-scoped routes: /v1/leases/:id[...]
   const leaseMatch = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
-  if (!leaseMatch?.[1]) {
-    return makeErrorResponse(404, "not_found", requestId, { reason: "route_not_found" });
-  }
+  if (!leaseMatch?.[1]) throw new DaemonHttpError(404, "not_found", "route_not_found");
   const leaseId = decodeLeaseIdSegment(leaseMatch[1]);
-  if (!leaseId) {
-    return makeErrorResponse(400, "bad_request", requestId, { reason: "invalid_lease_id" });
-  }
+  if (!leaseId) throw badRequest("invalid_lease_id");
   const subPath = leaseMatch[2] ?? "";
 
   // 4. GET /v1/leases/:id
@@ -210,7 +195,7 @@ async function serveLeaseRequest(
   // 5. DELETE /v1/leases/:id
   if (req.method === "DELETE" && subPath === "") {
     const actor = auth.authenticateRequestActor(req);
-    if (!actor) return makeErrorResponse(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+    if (!actor) throw new DaemonHttpError(401, "unauthorized", "invalid_api_key");
     const generation = requireIfMatchGeneration(req);
     const reasonRes = decodeRetirementReason(url.searchParams.get("reason"));
     if (!reasonRes.ok) throw badRequest(reasonRes.reason);
@@ -257,18 +242,29 @@ async function serveLeaseRequest(
   // 7. POST /v1/leases/:id/ops
   if (req.method === "POST" && subPath === "/ops") {
     const token = requireBearer(req);
+    const verified = auth.verifyGrant(token, { leaseId, scopes: ["session"] });
+    if (!verified.ok) throwGrantFailure(verified);
     const generation = requireIfMatchGeneration(req);
-    const decoded = decodeOpRequest(await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
-    if (!decoded.ok) throw badRequest(decoded.reason);
+    const rawBody = await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES);
+    const { request, negotiatedVersion } = decodeOpsBodyWithVersion(req, rawBody);
     const idempotencyKey = req.headers.get("idempotency-key")?.trim() || undefined;
+    const omitState = req.headers.get("x-belljar-state") === "none";
     const reply = await manager.access.dispatchOp({
       leaseId,
       generation,
       rawToken: token,
-      request: decoded.value,
+      request,
       ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(negotiatedVersion ? { clientVersion: negotiatedVersion } : {}),
+      ...(omitState ? { omitState: true } : {}),
+      ...(auditLog ? { auditLog } : {}),
     });
-    return makeJsonResponse(200, reply, requestId);
+    return makeJsonResponse(
+      200,
+      reply,
+      requestId,
+      negotiatedVersion ? { [CATALOG_VERSION_HEADER]: negotiatedVersion } : {},
+    );
   }
 
   return serveLeaseResource(req, srv, leaseId, subPath, manager, requestId, toPublicWsOrigin);
@@ -381,8 +377,8 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
     options.graduatedReads ??
     new DaemonGraduatedReadStore({ allowLoopback: Boolean(options.allowLoopbackGraduatedReads) });
   const requestedPort = options.port ?? 0;
-  const { manager, auth } = options;
-  const services = { manager, auth };
+  const { manager, auth, auditLog } = options;
+  const services = { manager, auth, ...(auditLog ? { auditLog } : {}) };
 
   let inFlightRequests = 0;
   let lastActivityAtMs = Date.now();
@@ -425,8 +421,10 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
         return await serveNodeRequest(req, url, services, requestId, metrics);
       } catch (error) {
         if (error instanceof DaemonHttpError) {
+          recordDaemonHttpDenial(auditLog, auth, req, new URL(req.url).pathname, error);
           return makeErrorResponse(error.status, error.code, requestId, {
             ...(error.reason ? { reason: error.reason } : {}),
+            ...(error.retryable !== undefined ? { retryable: error.retryable } : {}),
             ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
           });
         }
@@ -485,6 +483,7 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
     port: boundPort,
     origin,
     manager,
+    auth,
     drain(graceMs?: number): Promise<DrainResult> {
       return closeAll(graceMs);
     },

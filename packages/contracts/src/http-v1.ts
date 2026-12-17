@@ -1,3 +1,6 @@
+import { CATALOG_VERSION } from "./catalog.ts";
+import { CATALOG_OP_NAMES, isCatalogOpName } from "./generated/catalog-types.ts";
+import { validateCatalogOpInput } from "./generated/catalog-validators.ts";
 import {
   HTTP_V1_ROUTES as BASE_HTTP_V1_ROUTES,
   type CdpCompatibilityMode,
@@ -32,8 +35,8 @@ export const HTTP_V1_ROUTES = {
 } as const;
 
 const VALID_OP_NAMES = new Set<string>([
+  ...CATALOG_OP_NAMES,
   "goto",
-  "snapshot",
   "act",
   "run",
   "exportApiSpec",
@@ -222,7 +225,10 @@ function checkDialogPolicy(policy: unknown): string | null {
   return null;
 }
 
-export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
+export function decodeOpRequest(
+  raw: unknown,
+  clientVersion: string = CATALOG_VERSION,
+): DecodeResult<OpRequest> {
   if (!isPlainObject(raw)) return fail("body_must_be_object");
   const unknown = checkAllowedKeys(raw, OP_REQUEST_KEYS);
   if (unknown) return fail(unknown);
@@ -232,6 +238,20 @@ export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
   if (!isPlainObject(args)) return fail("args_must_be_object");
 
   const op = raw.op as OpName;
+  if (isCatalogOpName(op)) {
+    const validated = validateCatalogOpInput(op, args, clientVersion);
+    if (!validated.ok) return fail(validated.reason);
+    return {
+      ok: true,
+      value: {
+        op,
+        args: validated.value,
+        ...(raw.stateCursor !== undefined
+          ? { stateCursor: raw.stateCursor as OpRequest["stateCursor"] }
+          : {}),
+      } as OpRequest,
+    };
+  }
   const allowedArgs = OP_ALLOWED_ARGS[op];
   if (allowedArgs) {
     const unknownArg = checkAllowedKeys(args, allowedArgs);
@@ -242,7 +262,6 @@ export function decodeOpRequest(raw: unknown): DecodeResult<OpRequest> {
     case "goto":
       if (!isNonEmptyStr(args.url, 8192)) return fail("invalid_goto_url");
       break;
-    case "snapshot":
     case "prepareReceipt":
     case "handoffResume":
       break;

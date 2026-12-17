@@ -2,7 +2,11 @@
 import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import {
+  type AccessAuditLog,
+  CATALOG_MIN_CLIENT_VERSION,
+  CATALOG_VERSION,
   type CreateLease,
+  classifyAnonDenialReason,
   decodeCreateLease,
   type HealthReply,
   HTTP_V1_ROUTES,
@@ -17,6 +21,7 @@ import {
   createWsProxy,
   extractBearer,
   forwardLeaseRequest,
+  isAllowedRouterOrigin,
   isCatalogUnavailableError,
   jsonResponse,
   logRouterUnexpectedError,
@@ -80,6 +85,8 @@ export interface RouterServeOptions extends IngressAuthOptions {
   maxWsBufferedBytes?: number;
   wsConnectTimeoutMs?: number;
   fetch?: typeof globalThis.fetch;
+  /** Optional I06 access-denial audit logger (authenticated individual records + 10 s anonymous buckets). */
+  auditLog?: AccessAuditLog;
   /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
   allowLoopbackGraduatedReads?: boolean;
 }
@@ -213,63 +220,73 @@ function leaseRoute(
   maxBodyBytes: number,
   fetchFn: typeof globalThis.fetch,
 ) {
+  const auditDeny = (reason: string, code: string) => {
+    options.auditLog?.recordAnonymousDenial(classifyAnonDenialReason(reason, code));
+  };
   return async (req: Request, srv: Server<RouterWsData>, url: URL, requestId: string) => {
     const path = url.pathname;
-    // 3. Lease-scoped signed handle routes: /v1/leases/:handle[...]
-    const match = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
-    if (!match?.[1]) {
-      return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
+    const pubOrigin = () => {
+      if (options.publicOrigin) return new URL(options.publicOrigin);
+      try {
+        return new URL(req.url);
+      } catch {
+        return new URL(`http://${hostname}:${srv.port}`);
+      }
+    };
+    if (!isAllowedRouterOrigin(req, pubOrigin())) {
+      auditDeny("origin_not_allowed", "forbidden");
+      return makeRouterError(403, "forbidden", requestId, { reason: "origin_not_allowed", retryable: false });
     }
+    const match = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
+    if (!match?.[1]) return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
     let handle: string;
     try {
       handle = decodeURIComponent(match[1]);
     } catch {
+      auditDeny("invalid_handle", "not_found");
       return makeRouterError(404, "not_found", requestId, { reason: "invalid_handle" });
     }
     const subPath = match[2] ?? "";
-
-    // In-daemon /script execution is disabled to prevent multi-tenant daemon OOM;
-    // scripts run caller-side via SDK session.script().
-    if (subPath === "/script") {
+    if (subPath === "/script")
       return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
-    }
 
     const routed = router.owner(handle);
     if (!routed) {
+      auditDeny("invalid_or_expired_handle", "not_found");
       return makeRouterError(404, "not_found", requestId, { reason: "invalid_or_expired_handle" });
     }
 
-    // Verify API key at fleet ingress on API-key routes before touching body or forwarding
     let authenticatedActor: AuthenticatedPrincipal | null = null;
     let rawClientBearer: string | undefined;
     if (subPath === "" && req.method === "DELETE") {
       rawClientBearer = extractBearer(req);
       authenticatedActor = authenticateApiKey(rawClientBearer);
       if (!authenticatedActor) {
+        auditDeny("invalid_api_key", "unauthorized");
         return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
       }
     } else if (subPath === "" && req.method === "GET") {
       rawClientBearer = extractBearer(req);
       if (!rawClientBearer) {
+        auditDeny("missing_credentials", "unauthorized");
         return makeRouterError(401, "unauthorized", requestId, { reason: "missing_credentials" });
       }
       if (!rawClientBearer.startsWith("belljar_g1_")) {
         authenticatedActor = authenticateApiKey(rawClientBearer);
         if (!authenticatedActor) {
+          auditDeny("invalid_api_key", "unauthorized");
           return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
         }
       }
     }
 
-    // Check for dead boot epoch: if the owning node is known to be on a new bootId,
-    // allow GET/DELETE to check journaled retired records on the node or return 410 lease_lost.
     const knownCap = router.pool.getNodeCapacity(routed.nodeId);
     const bootEpochChanged = Boolean(knownCap && knownCap.bootId !== routed.bootId);
 
-    // WebSocket upgrade forwarding for /cdp/ws; verify handle and bearer synchronously before upgrade.
     if (req.method === "GET" && subPath === "/cdp/ws") {
       const bearer = extractBearer(req);
       if (!bearer?.startsWith("belljar_g1_")) {
+        auditDeny("invalid_or_missing_grant", "unauthorized");
         return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_or_missing_grant" });
       }
       if (bootEpochChanged) {
@@ -292,18 +309,10 @@ function leaseRoute(
       bootEpochChanged,
       maxBodyBytes,
       fetch: fetchFn,
-      publicOrigin: () => {
-        if (options.publicOrigin) return new URL(options.publicOrigin);
-        try {
-          return new URL(req.url);
-        } catch {
-          return new URL(`http://${hostname}:${srv.port}`);
-        }
-      },
+      publicOrigin: pubOrigin,
     });
-    if (req.method === "DELETE" && subPath === "" && response.ok) {
+    if (req.method === "DELETE" && subPath === "" && response.ok)
       router.pool.recordEndedLease?.(routed.nodeId);
-    }
     return response;
   };
 }
@@ -322,6 +331,35 @@ function handleIngressError(req: Request, path: string, requestId: string, error
   });
 }
 
+function createLeaseHandler(
+  router: RouterCore,
+  authenticateApiKey: (rawToken: string | undefined) => AuthenticatedPrincipal | null,
+  maxBodyBytes: number,
+  auditLog: AccessAuditLog | undefined,
+) {
+  return async (req: Request, url: URL, requestId: string): Promise<Response> => {
+    const bearer = extractBearer(req);
+    const actor = authenticateApiKey(bearer);
+    if (!bearer || !actor) {
+      await req.body?.cancel("unauthorized").catch(() => {});
+      auditLog?.recordAnonymousDenial(
+        classifyAnonDenialReason(bearer ? "invalid_api_key" : "missing_credentials", "unauthorized"),
+      );
+      return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+    }
+    const parsed = await parseCreateRequest(req, url, requestId, maxBodyBytes);
+    if (parsed instanceof Response) return parsed;
+    const result = await router.place(actor, parsed.idempotencyKey, parsed.spec, {
+      bearerToken: bearer,
+      waitMs: parsed.waitMs,
+    });
+    if (!result.ok) return makeRouterError(result.status, result.code, requestId, result);
+    return jsonResponse(result.status, result.reply, requestId, {
+      location: HTTP_V1_ROUTES.lease(result.reply.handle),
+    });
+  };
+}
+
 export function serveFleetRouter(
   router: RouterCore,
   options: RouterServeOptions,
@@ -332,6 +370,7 @@ export function serveFleetRouter(
   const admin = createAdminAuthenticator(options.adminTokens);
   const maxBodyBytes = Math.max(1024, options.maxBodyBytes ?? WIRE_LIMITS.MAX_JSON_INPUT_BYTES);
   const fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const handleCreateLease = createLeaseHandler(router, authenticateApiKey, maxBodyBytes, options.auditLog);
   const ws = createWsProxy({
     maxPreOpenFrames: Math.max(1, options.maxPreOpenFrames ?? DEFAULT_WS_MAX_PREOPEN_FRAMES),
     maxPreOpenBytes: Math.max(1024, options.maxPreOpenBytes ?? DEFAULT_WS_MAX_PREOPEN_BYTES),
@@ -404,6 +443,13 @@ export function serveFleetRouter(
           return jsonResponse(202, { ok: true, state: "draining" }, requestId);
         }
 
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.version) {
+          return jsonResponse(
+            200,
+            { version: CATALOG_VERSION, minClient: CATALOG_MIN_CLIENT_VERSION },
+            requestId,
+          );
+        }
         if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
           const ok = await router.isHealthy();
           const body: HealthReply = {
@@ -417,24 +463,7 @@ export function serveFleetRouter(
 
         // 2. POST /v1/leases: authenticate at ingress before reading body or touching intentStore.
         if (req.method === "POST" && path === HTTP_V1_ROUTES.leases) {
-          const bearer = extractBearer(req);
-          const actor = authenticateApiKey(bearer);
-          if (!bearer || !actor) {
-            await req.body?.cancel("unauthorized").catch(() => {});
-            return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
-          }
-          const parsed = await parseCreateRequest(req, url, requestId, maxBodyBytes);
-          if (parsed instanceof Response) return parsed;
-          const result = await router.place(actor, parsed.idempotencyKey, parsed.spec, {
-            bearerToken: bearer,
-            waitMs: parsed.waitMs,
-          });
-          if (!result.ok) {
-            return makeRouterError(result.status, result.code, requestId, result);
-          }
-          return jsonResponse(result.status, result.reply, requestId, {
-            location: HTTP_V1_ROUTES.lease(result.reply.handle),
-          });
+          return await handleCreateLease(req, url, requestId);
         }
 
         return await routeLease(req, srv, url, requestId);

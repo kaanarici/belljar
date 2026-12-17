@@ -56,6 +56,19 @@ export interface PageSnapshot {
   webMcpTools: WebMcpToolDescriptor[];
   snapshotMs: number;
   capturedAtMs: number;
+  cursor?: number;
+  truncated?: boolean;
+  searchMatch?: {
+    readonly matchText: string;
+    readonly totalLines: number;
+    readonly matchedLines: number;
+  };
+  provenance?: {
+    readonly origin: string;
+    readonly frameCount: number;
+    readonly linkCount: number;
+    readonly refCount: number;
+  };
   find(query: SnapshotNodeQuery): SnapshotNode | undefined;
   findAll(query: SnapshotNodeQuery): SnapshotNode[];
 }

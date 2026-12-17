@@ -36,6 +36,8 @@
     "belljar": "bun packages/cli/src/cli.ts",
     "build": "bun scripts/build-sdk.ts",
     "build:binary": "bun scripts/build-binary.ts",
+    "catalog:gen": "bun scripts/catalog-gen.ts",
+    "catalog:check": "bun scripts/catalog-gen.ts --check",
     "pack:release": "bun scripts/pack-release.ts",
     "type-check": "tsc --noEmit",
     "lint": "biome check .",

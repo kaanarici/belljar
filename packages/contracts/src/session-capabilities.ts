@@ -9,7 +9,7 @@ import type { ControlCapability, ControlRole } from "./types.ts";
  * Verified against Chrome by the SDK conformance test and the CLI and MCP suites.
  */
 const FEATURE_RULES = {
-  watch: "l",
+  watch: "bt",
   traceRecording: "l",
   screencastRecording: "l",
   downloads: "lm",

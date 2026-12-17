@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { attachSnapshotHelpers, EgressRefusedError } from "@belljar/contracts";
+import {
+  attachSnapshotHelpers,
+  CATALOG_VERSION,
+  type CatalogInputMap,
+  type CatalogOpName,
+  type CatalogOutputMap,
+  type CatalogTransport,
+  EgressRefusedError,
+  streamWatchCatalog,
+  toWireSnapshotOptions,
+} from "@belljar/contracts";
 import {
   ActionRefusalError,
   executeSandboxedScript,
@@ -13,8 +23,8 @@ import {
   toWebMcpTools,
   type WatchEvent,
   type WatchOptions,
-  watchSession,
 } from "@belljar/runtime";
+import { CatalogClient } from "./generated/catalog-client.ts";
 import {
   type RemoteBrowserControl,
   RemoteHttpError,
@@ -34,7 +44,10 @@ export interface SessionOpsFacade {
   readonly latestSnapshotId: number;
   readonly isNetworkDomainEnabled: boolean;
   goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult>;
-  snapshot(options?: Contracts.SnapshotOptions): Promise<Contracts.PageSnapshot>;
+  snapshot(
+    options?: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput,
+  ): Promise<Contracts.PageSnapshot>;
+  watchPoll(options?: Contracts.WatchCatalogInput): Promise<Contracts.WatchCatalogResult>;
   dialogs(): Contracts.JavaScriptDialogEvent[] | Promise<Contracts.JavaScriptDialogEvent[]>;
   setDialogPolicy(
     policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
@@ -135,7 +148,27 @@ const throws = (op: string) => (): never => {
 };
 const rejects = (op: string) => () => Promise.reject(new UnsupportedRemoteOperationError(op));
 
+export function createRemoteCatalogTransport(control: RemoteBrowserControl): CatalogTransport {
+  return {
+    transportKind: "remote",
+    async invoke<K extends CatalogOpName>(
+      op: K,
+      args: CatalogInputMap[K],
+      options?: { clientVersion?: string },
+    ): Promise<CatalogOutputMap[K]> {
+      const reply = await control.callOp(
+        op,
+        args,
+        op === "snapshot" ? randomUUID() : undefined,
+        options?.clientVersion ?? CATALOG_VERSION,
+      );
+      return reply.value as CatalogOutputMap[K];
+    },
+  };
+}
+
 export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOpsFacade {
+  const catalog = new CatalogClient(createRemoteCatalogTransport(control));
   const handoff = remoteHandoff(control);
   let lastApiExchanges: Contracts.CapturedApiExchange[] = [];
   // The daemon spends a one-shot accept when an act/run reaches it; this mirrors which one is still unspent.
@@ -164,8 +197,11 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       return control.navigate(url, wireOptions);
     },
     async snapshot(options = {}) {
-      const reply = await control.callOp("snapshot", options, randomUUID());
-      return attachSnapshotHelpers(reply.value);
+      const result = await catalog.snapshot(toWireSnapshotOptions(options));
+      return attachSnapshotHelpers(result);
+    },
+    watchPoll(options = {}) {
+      return catalog.watch(options);
     },
     async dialogs() {
       return (await control.callOp("dialogs", {})).value;
@@ -186,13 +222,8 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       await control.callOp("setDialogPolicy", { policy: "dismiss" }, randomUUID());
     },
     cookieHeader: rejects("cookieHeader"),
-    // The daemon's snapshot op advances the agent's snapshot id and diff baseline, which would turn pinned
-    // acts stale, so remote watch refuses until the wire has a read-only snapshot op.
     watch(options) {
-      const refusal = new Error(
-        "watch() is not supported on remote sessions: it would invalidate pinned snapshot ids",
-      );
-      return watchSession({ snapshot: () => Promise.reject(refusal) }, options);
+      return streamWatchCatalog((args) => catalog.watch(args), options);
     },
     startTraceRecording: throws("startTraceRecording"),
     async tabs() {

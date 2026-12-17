@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
-import { attachSnapshotHelpers, toDialogPolicy } from "@belljar/contracts";
+import { attachSnapshotHelpers, streamWatchCatalog, toDialogPolicy } from "@belljar/contracts";
 import { buildSnapshotExpression } from "@belljar/engine/internal";
 import { exportApiSpec } from "./api-exporter.ts";
 import { redactSecrets } from "./executor/batch.ts";
@@ -14,29 +14,19 @@ import { captureSnapshot, SnapshotTracker } from "./snapshot.ts";
 import { assertSnapshotBudget } from "./snapshot-budget.ts";
 import { TraceRecorder } from "./trace.ts";
 import type { SignedTrace } from "./trace-format.ts";
-import { type WatchEvent, type WatchOptions, watchSession } from "./watch.ts";
+import type { WatchEvent, WatchOptions } from "./watch.ts";
+import { SessionWatchJournal } from "./watch-journal.ts";
 
 export interface RuntimeSessionOptions {
   secretVault?: Contracts.SecretResolver;
-  /** Principal this session acts for; principal-scoped secrets resolve only for it. */
   principalId?: string;
-  /**
-   * Directories `upload` steps may read files from (symlinks resolved). The session's download directory,
-   * once enabled, is always allowed; with neither, every upload is refused.
-   */
   uploadRoots?: readonly string[];
-  /** Enables realistic human pointer, scroll, and keyboard physics across act() and run(). */
   humanize?: boolean | Contracts.HumanizeOptions;
 }
 
 export interface SessionTraceOptions {
   traceId?: string;
-  /** Extra redactor, applied after the session's secret vault (which always runs). */
   redact?: (text: string) => string;
-  /**
-   * Also record JSON GETs the page sent with cookies or auth (their bodies land in the trace). They replay
-   * only through `runCompiledWorkflow({ includeSessionCookies, cookieOrigins })` inside a live session.
-   */
   recordCredentialedGets?: boolean;
 }
 
@@ -60,6 +50,10 @@ function isReplayableExchange(exchange: Contracts.CapturedApiExchange, credentia
 
 export class RuntimeSession extends SessionResources {
   private readonly snapshotTracker = new SnapshotTracker();
+  private readonly watchJournal = new SessionWatchJournal({
+    captureReadOnlySnapshot: (tracker, options) => this.captureReadOnlyWatchSnapshot(tracker, options),
+    isClosed: () => this.closed,
+  });
   private readonly idempotencyLedger = new Executor.IdempotencyLedger();
   private readonly secretVault?: Contracts.SecretResolver;
   private readonly principalId?: string;
@@ -109,12 +103,7 @@ export class RuntimeSession extends SessionResources {
     };
   }
 
-  /**
-   * Records `goto`, `snapshot` and `act` (with each target's role and name) plus anonymous JSON GETs into
-   * a signed trace: `const t = session.startTraceRecording(); ...; compileTrace(parseAndVerifyTrace((await
-   * t.stop(key)).ndjson, publicKey))`. `run()` and tab switches refuse while recording, so a trace never
-   * silently misses a step.
-   */
+  /** Records goto, snapshot, act, and anonymous JSON GETs into a signed `.belljartrace`. */
   startTraceRecording(options: SessionTraceOptions = {}): SessionTraceHandle {
     if (this.closed) throw new Error("Runtime session is closed");
     if (this.tracing) throw new Error("A trace recording is already active on this session");
@@ -282,12 +271,7 @@ export class RuntimeSession extends SessionResources {
     return redactSecrets(this.control.dialogEvents?.() ?? [], this.secretVault);
   }
 
-  /**
-   * How later dialogs are answered; the default dismisses them (and accepts `beforeunload`). A fixed
-   * `{ accept, promptText, once }` decision is the serializable form the daemon wire carries; a `once`
-   * accept reverts to dismiss when the next act()/run() ends, even if no dialog fired or it was refused.
-   * Queued as a turn, so it never changes how an in-flight action's dialogs are answered.
-   */
+  /** Sets how later JS dialogs are answered (`dismiss` default; one-shot `once` reverts after the next action). */
   setDialogPolicy(
     policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
   ): Promise<void> {
@@ -352,16 +336,28 @@ export class RuntimeSession extends SessionResources {
     return attachSnapshotHelpers(redactSecrets(data, this.secretVault));
   }
 
-  /** Streams compact line diffs via a separate read-only ref table without mutating owner snapshot state. */
+  private async captureReadOnlyWatchSnapshot(
+    tracker: SnapshotTracker,
+    options: Contracts.SnapshotOptions,
+  ): Promise<Contracts.PageSnapshot> {
+    return this.redactSnapshot(
+      await captureSnapshot(this.control, options, this.bridge, tracker, { readOnlyRefs: true }),
+    );
+  }
+
+  /** Latest watch cursor for the given watch filter (0 before the first observation). */
+  watchCursor(args?: Contracts.WatchCatalogInput): number {
+    return this.watchJournal.currentCursor(args);
+  }
+
+  /** Cursor-based bounded watch poll backing the generated `watch` catalog operation. */
+  watchPoll(args?: Contracts.WatchCatalogInput): Promise<Contracts.WatchCatalogResult> {
+    return this.watchJournal.poll(args);
+  }
+
+  /** Streams compact line diffs via the read-only watch journal without mutating owner snapshot state. */
   watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void> {
-    const watchTracker = new SnapshotTracker();
-    const snapshot = async (snapOptions?: Contracts.SnapshotOptions): Promise<Contracts.PageSnapshot> => {
-      const snap = this.redactSnapshot(
-        await captureSnapshot(this.control, snapOptions, this.bridge, watchTracker, { readOnlyRefs: true }),
-      );
-      return { ...snap, tree: snap.tree.replace(/@(f\d+)?e(\d+)/g, "@$1w$2") };
-    };
-    return watchSession({ snapshot, isClosed: () => this.closed }, options);
+    return streamWatchCatalog((args) => this.watchJournal.poll(args), options);
   }
 
   act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {

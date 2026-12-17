@@ -135,6 +135,14 @@ export class DaemonAuthStore {
     return matched;
   }
 
+  /** Identifies a revoked API key for authenticated-denial auditing without granting access. */
+  identifyRevokedApiKey(rawToken: string | undefined): { principalId: string; keyId: string } | null {
+    if (!rawToken) return null;
+    const matched = findConstantTimeMatch(hashScopedToken(rawToken), this.apiKeys, (r) => r.keyHash);
+    if (!matched?.revoked) return null;
+    return { principalId: matched.principalId, keyId: matched.keyId };
+  }
+
   authenticateRouterPrincipal(
     rawServiceToken: string | undefined,
     principalHeader: string | null | undefined,
@@ -282,7 +290,13 @@ export class DaemonAuthStore {
     } = {},
   ):
     | { ok: true; grant: ActorPolicy.StoredGrantRecord }
-    | { ok: false; status: 401 | 403 | 410; reason: string } {
+    | {
+        ok: false;
+        status: 401 | 403 | 410;
+        reason: string;
+        principalId?: string;
+        credentialId?: string;
+      } {
     if (!rawToken) {
       return { ok: false, status: 401, reason: "missing_bearer" };
     }
@@ -304,26 +318,27 @@ export class DaemonAuthStore {
     if (!constantTimeEqualUtf8(rec.tokenHash, candidateHash)) {
       return { ok: false, status: 401, reason: "invalid_grant_token" };
     }
+    const authMeta = { principalId: rec.principalId, credentialId: rec.grantId };
     if (rec.revoked) {
-      return { ok: false, status: 403, reason: "grant_revoked" };
+      return { ok: false, status: 403, reason: "grant_revoked", ...authMeta };
     }
     const creator = this.apiKeysById.get(rec.creatorKeyId);
     if (creator && (creator.revoked || creator.keyVersion !== rec.creatorKeyVersion)) {
-      return { ok: false, status: 403, reason: "creator_key_revoked" };
+      return { ok: false, status: 403, reason: "creator_key_revoked", ...authMeta };
     }
     const nowMs = expected.nowMs ?? Date.now();
     if (nowMs > rec.expiresAtMs) {
       this.notifyGrantEvicted(rec.grantId, rec.leaseId, "expired", false);
-      return { ok: false, status: 410, reason: "grant_expired" };
+      return { ok: false, status: 410, reason: "grant_expired", ...authMeta };
     }
     if (expected.leaseId !== undefined && rec.leaseId !== expected.leaseId) {
-      return { ok: false, status: 403, reason: "grant_lease_mismatch" };
+      return { ok: false, status: 403, reason: "grant_lease_mismatch", ...authMeta };
     }
     if (expected.generation !== undefined && rec.generation !== expected.generation) {
-      return { ok: false, status: 403, reason: "grant_generation_mismatch" };
+      return { ok: false, status: 403, reason: "grant_generation_mismatch", ...authMeta };
     }
     if (expected.scopes && !expected.scopes.includes(rec.scope)) {
-      return { ok: false, status: 403, reason: "insufficient_scope" };
+      return { ok: false, status: 403, reason: "insufficient_scope", ...authMeta };
     }
     return { ok: true, grant: rec };
   }

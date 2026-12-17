@@ -1,6 +1,8 @@
-import type { PageSnapshot, SnapshotOptions } from "@belljar/contracts";
+import type { PageSnapshot, SnapshotOptions, WatchEvent } from "@belljar/contracts";
 import { applySnapshotTokenBudget, assertSnapshotBudget, estimateTokens } from "./snapshot-budget.ts";
 import { lineDiffOps } from "./snapshot-diff.ts";
+
+export type { WatchEvent };
 
 /** Anything that can take a snapshot: `RuntimeSession`, `BrowserSession`, or a test double. */
 export interface WatchSnapshotSource {
@@ -20,31 +22,6 @@ export interface WatchOptions {
   readonly reconcileEveryPolls?: number;
   readonly signal?: AbortSignal;
 }
-
-export type WatchEvent =
-  | {
-      readonly kind: "initial";
-      readonly seq: number;
-      readonly timestampMs: number;
-      readonly url: string;
-      readonly snapshotId: number;
-      readonly tree: string;
-      readonly estimatedTokens: number;
-      readonly truncated: boolean;
-    }
-  | {
-      readonly kind: "diff";
-      readonly seq: number;
-      readonly timestampMs: number;
-      readonly url: string;
-      readonly urlChanged: boolean;
-      readonly snapshotId: number;
-      readonly diff: string;
-      readonly addedLines: number;
-      readonly removedLines: number;
-      readonly estimatedTokens: number;
-      readonly truncated: boolean;
-    };
 
 interface Frame {
   readonly url: string;

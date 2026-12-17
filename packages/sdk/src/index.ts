@@ -22,6 +22,10 @@ export type {
   BootMode,
   BrowserControl,
   CapturedApiExchange,
+  CatalogInputMap,
+  CatalogOpName,
+  CatalogOutputMap,
+  CatalogTransport,
   CdpCompatibilityMode,
   ControlCapability,
   ControlRole,
@@ -122,9 +126,13 @@ export type {
   SessionSpec,
   SessionStealthOptions,
   SignedEvidenceReceipt,
+  SnapshotCatalogInput,
+  SnapshotCatalogResult,
   SnapshotNode,
   SnapshotNodeQuery,
   SnapshotOptions,
+  SnapshotProvenanceSummary,
+  SnapshotSearchMatchWire,
   StealthOptions,
   StepReceipt,
   StrippableResourceType,
@@ -133,6 +141,8 @@ export type {
   TerminalOutcome,
   UpstreamProxyConfig,
   ViewportSpec,
+  WatchCatalogInput,
+  WatchCatalogResult,
   WebMcpJsonSchema,
   WebMcpToolDescriptor,
   WindowPositionSpec,
@@ -140,6 +150,10 @@ export type {
 export {
   ActionUnknownAfterDispatchError,
   BelljarError,
+  CATALOG_MIN_CLIENT_VERSION,
+  CATALOG_VERSION,
+  CATALOG_VERSION_HEADER,
+  CatalogOpError,
   ControlAuthError,
   EgressRefusedError,
   narrowEgressPolicy,
@@ -292,6 +306,12 @@ export {
   SessionClosedError,
   type SessionClosedReason,
 } from "./errors.ts";
+export { CATALOG_CLIENT_VERSION, CatalogClient } from "./generated/catalog-client.ts";
+export {
+  CatalogClientV10,
+  type SnapshotV10Input,
+  type WatchV10Input,
+} from "./generated/v1_0/catalog-client.ts";
 export {
   type ExecuteGraduatedReadCallOptions,
   type GraduatedReadClient,
@@ -328,3 +348,4 @@ export type {
   OpenCdpEndpointOptions,
   OpenLiveViewOptions,
 } from "./session-endpoints.ts";
+export { createRemoteCatalogTransport } from "./session-ops.ts";

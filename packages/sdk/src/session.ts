@@ -214,7 +214,9 @@ export class BrowserSession {
   script<T = unknown>(code: string, options?: Contracts.ScriptOptions): Promise<Contracts.ScriptResult<T>> {
     return this.#actions.script<T>(code, options);
   }
-  async snapshot(options?: Contracts.SnapshotOptions): Promise<Contracts.PageSnapshot> {
+  async snapshot(
+    options?: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput,
+  ): Promise<Contracts.PageSnapshot> {
     this.#access.assertOpen();
     return this.#runtime.snapshot(options);
   }
@@ -282,6 +284,21 @@ export class BrowserSession {
     pattern: string | RegExp,
     options: SearchSnapshotOptions = {},
   ): Promise<SnapshotSearchMatch> {
+    if (!options.snapshot && typeof pattern === "string") {
+      const snapshot = await this.snapshot({
+        diff: false,
+        ...options.snapshotOptions,
+        search: pattern,
+        ...(options.contextLines !== undefined ? { contextLines: options.contextLines } : {}),
+      });
+      if (snapshot.searchMatch) {
+        return { snapshotId: snapshot.snapshotId, ...snapshot.searchMatch };
+      }
+      const result = scanSnapshot(formatSnapshotTree(snapshot), pattern, {
+        ...(options.contextLines !== undefined ? { contextLines: options.contextLines } : {}),
+      });
+      return { snapshotId: snapshot.snapshotId, ...result };
+    }
     const snapshot = options.snapshot ?? (await this.snapshot({ diff: false, ...options.snapshotOptions }));
     const result = scanSnapshot(formatSnapshotTree(snapshot), pattern, {
       ...(options.contextLines !== undefined ? { contextLines: options.contextLines } : {}),
@@ -290,10 +307,20 @@ export class BrowserSession {
   }
 
   /**
-   * Streams compact line diffs whenever the page changes, without mutating the agent's snapshot ID, diff
-   * baseline, or pinned refs. Frame refs are read-only `@wN` and cannot be acted on. Local sessions only.
+   * Cursor-based watch operation from the generated catalog: returns bounded changed events since `after`
+   * without mutating owner `@eN` refs or `latestSnapshotId`. Works identically on local, daemon, and routed sessions.
+   */
+  async watchPoll(options?: Contracts.WatchCatalogInput): Promise<Contracts.WatchCatalogResult> {
+    this.#access.assertOpen();
+    return this.#runtime.watchPoll(options);
+  }
+
+  /**
+   * Streams compact line diffs whenever the page changes, calling the same generated `watch` catalog
+   * operation across local, daemon, and routed sessions without mutating owner refs or `latestSnapshotId`.
    */
   watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void> {
+    this.#access.assertOpen();
     return this.#runtime.watch(options);
   }
 

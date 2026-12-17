@@ -7,6 +7,7 @@ export class RemoteHttpError extends Error {
   readonly status: number;
   readonly code: Contracts.WireErrorCode | "network_error";
   readonly reason?: string;
+  readonly retryable?: boolean;
   readonly retryAfterMs?: number;
   readonly requestId?: string;
 
@@ -14,6 +15,7 @@ export class RemoteHttpError extends Error {
     status: number;
     code: Contracts.WireErrorCode | "network_error";
     reason?: string;
+    retryable?: boolean;
     retryAfterMs?: number;
     requestId?: string;
     message?: string;
@@ -25,6 +27,7 @@ export class RemoteHttpError extends Error {
     this.status = params.status;
     this.code = params.code;
     this.reason = params.reason;
+    this.retryable = params.retryable;
     this.retryAfterMs = params.retryAfterMs;
     this.requestId = params.requestId;
   }
@@ -54,6 +57,7 @@ export interface DispatchCall<K extends Contracts.OpName> extends RemoteCall {
   args: Contracts.OpMap[K]["args"];
   idempotencyKey?: string;
   stateCursor?: Contracts.ControlStateCursor;
+  catalogVersion?: string;
 }
 export interface IssueCall extends RemoteCall {
   request: Extract<Contracts.ControlRequest, { op: "issue" }>;
@@ -175,6 +179,7 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
     op: K,
     args: Contracts.OpMap[K]["args"],
     idempotencyKey?: string,
+    catalogVersion?: string,
   ): Promise<Contracts.OpReply<K>> {
     if (this.closed) throw new Error(`RemoteBrowserControl for lease ${this.leaseId} is closed`);
     const cached = this.cachedStateView;
@@ -189,6 +194,7 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
         args,
         ...(idempotencyKey ? { idempotencyKey } : {}),
         ...(cursor ? { stateCursor: cursor } : {}),
+        ...(catalogVersion ? { catalogVersion } : {}),
       });
     let reply: Contracts.OpReply<K>;
     try {

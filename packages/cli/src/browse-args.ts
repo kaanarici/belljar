@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { catalogCliOptionMap } from "@belljar/contracts";
 import { type CliOptionSpecMap, emitError, emitOutput, getTrimmedString, parseCommandArgs } from "./args.ts";
 import { listSessions } from "./browse-daemon.ts";
 import { EXIT_ERROR, EXIT_OK, resolveRuntimeDir, sessionCursorPaths } from "./browse-state.ts";
@@ -11,7 +12,8 @@ export function browseUsage(): string {
     "Subcommands:",
     "  open <url> [--allow <o>...] [--ttl-ms MS] [--replace] [--read-only] [--stealth] [--persona P] [--geo G] [--humanize|--no-humanize]",
     "  goto <url>                         Navigate the open session",
-    "  snapshot [--diff] [--query TEXT] [--interactive]   Show the tree or just controls with context",
+    "  snapshot [--diff] [--query TEXT] [--interactive] [--max-nodes N] [--read-only]  Show bounded page tree",
+    "  watch [--after N] [--limit N] [--wait-ms MS] [--query TEXT] [--interactive]     Read changed events from cursor",
     "  click <target>                     Click an @eN ref or CSS selector",
     "  hover <target>                     Hover a target",
     "  fill <target> [<value> | --stdin]  Fill an input (value is never echoed)",
@@ -58,7 +60,8 @@ const BROWSE_SUBCOMMAND_SPECS = {
     "read-only": booleanFlag,
     ...STEALTH_SESSION_CLI_OPTIONS,
   }),
-  snapshot: command(false, { diff: booleanFlag, query: stringFlag, interactive: booleanFlag }),
+  snapshot: command(false, catalogCliOptionMap("snapshot")),
+  watch: command(false, catalogCliOptionMap("watch")),
   goto: positional,
   click: action,
   hover: action,

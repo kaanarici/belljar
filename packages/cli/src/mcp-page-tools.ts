@@ -1,5 +1,11 @@
 import { debuglog } from "node:util";
-import { decodeHumanizeInput, PERSONA_PRESET_NAMES, summarizeSessionCapabilities } from "@belljar/contracts";
+import {
+  CATALOG_MCP_TOOLS,
+  type CatalogMcpToolSpec,
+  decodeHumanizeInput,
+  PERSONA_PRESET_NAMES,
+  summarizeSessionCapabilities,
+} from "@belljar/contracts";
 import {
   bool,
   enumStr,
@@ -17,6 +23,7 @@ import {
   callSiteTool,
   compactRun,
   dynamicSummary,
+  type JsonSchema,
   objectSchema,
   opt,
   str,
@@ -72,39 +79,87 @@ export function openTool(reg: McpRegistry.SessionRegistry): ToolDef {
   };
 }
 
+function toMcpJsonSchema(spec: CatalogMcpToolSpec["inputSchema"]): JsonSchema {
+  const properties: Record<string, JsonSchema> = {};
+  for (const [k, prop] of Object.entries(spec.properties)) {
+    properties[k] = {
+      type: prop.type,
+      description: prop.description,
+      ...(prop.enum ? { enum: [...prop.enum] } : {}),
+      ...(prop.minimum !== undefined ? { minimum: prop.minimum } : {}),
+      ...(prop.maximum !== undefined ? { maximum: prop.maximum } : {}),
+    };
+  }
+  return {
+    type: "object",
+    properties,
+    required: [...spec.required],
+    additionalProperties: false,
+  };
+}
+
+function catalogObservationTools(reg: McpRegistry.SessionRegistry): ToolDef[] {
+  const { withSession, refreshDynamic } = reg;
+  return CATALOG_MCP_TOOLS.map((spec): ToolDef => {
+    const inputSchema = toMcpJsonSchema(spec.inputSchema);
+    const annotations = readOnly(spec.title);
+    if (spec.op === "snapshot") {
+      return {
+        name: spec.name,
+        description: spec.description,
+        inputSchema,
+        annotations,
+        run: withSession(async (session, args, entry) => {
+          const search = args.str("search");
+          const snapshotOptions = {
+            ...opt("maxNodes", args.num("maxNodes")),
+            ...opt("interactive", args.bool("interactive")),
+          };
+          if (search !== undefined) {
+            const found = await session.searchSnapshot(search, {
+              ...opt("contextLines", args.num("contextLines")),
+              snapshotOptions,
+            });
+            await refreshDynamic(args.need("sessionId"), entry);
+            const { matchText, ...meta } = found;
+            return treeResult({ ...meta, expiresInMs: McpRegistry.expiresInMs(entry) }, matchText);
+          }
+          const snap = await session.snapshot({
+            ...snapshotOptions,
+            diff: args.bool("diffOnly") === true,
+          });
+          entry.url = snap.url;
+          await refreshDynamic(args.need("sessionId"), entry, snap.webMcpTools);
+          return treeResult({ ...McpRegistry.snapshotMeta(entry, snap), diffMode: snap.diffMode }, snap.tree);
+        }),
+      };
+    }
+    return {
+      name: spec.name,
+      description: spec.description,
+      inputSchema,
+      annotations,
+      run: withSession(async (session, args, entry) => {
+        const result = await session.watchPoll({
+          ...opt("after", args.num("after")),
+          ...opt("limit", args.num("limit")),
+          ...opt("waitMs", args.num("waitMs")),
+          ...opt("pollIntervalMs", args.num("pollIntervalMs")),
+          ...opt("debounceMs", args.num("debounceMs")),
+          ...opt("query", args.str("query")),
+          ...opt("budgetTokens", args.num("budgetTokens")),
+          ...opt("interactive", args.bool("interactive")),
+        });
+        return textResult({ ...result, expiresInMs: McpRegistry.expiresInMs(entry) });
+      }),
+    };
+  });
+}
+
 export function pageTools(reg: McpRegistry.SessionRegistry, allowEval: boolean): ToolDef[] {
   const { withSession, refreshDynamic } = reg;
   return [
-    {
-      name: "browser_snapshot",
-      description:
-        "Return metadata JSON, then the page's accessibility tree (stable @eN refs) as a raw text block. With search, the second block holds only matching lines plus their ancestors (refs are not renumbered).",
-      inputSchema: sessionSchema({
-        interactive,
-        search: str("Case-insensitive text to find"),
-        contextLines: integer(0, 20),
-        diffOnly: bool("Only lines changed since the previous snapshot"),
-        maxNodes: integer(1),
-      }),
-      annotations: readOnly("Snapshot page"),
-      run: withSession(async (session, args, entry) => {
-        const search = args.str("search");
-        const snapshotOptions = { maxNodes: args.num("maxNodes"), interactive: args.bool("interactive") };
-        if (search !== undefined) {
-          const found = await session.searchSnapshot(search, {
-            ...opt("contextLines", args.num("contextLines")),
-            snapshotOptions,
-          });
-          await refreshDynamic(args.need("sessionId"), entry);
-          const { matchText, ...meta } = found;
-          return treeResult({ ...meta, expiresInMs: McpRegistry.expiresInMs(entry) }, matchText);
-        }
-        const snap = await session.snapshot({ ...snapshotOptions, diff: args.bool("diffOnly") === true });
-        entry.url = snap.url;
-        await refreshDynamic(args.need("sessionId"), entry, snap.webMcpTools);
-        return treeResult({ ...McpRegistry.snapshotMeta(entry, snap), diffMode: snap.diffMode }, snap.tree);
-      }),
-    },
+    ...catalogObservationTools(reg),
     {
       name: "browser_act",
       description:

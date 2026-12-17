@@ -2,60 +2,31 @@
 import { createHash } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
 import {
-  ActionUnknownAfterDispatchError,
-  ControlAuthError,
+  type AccessAuditLog,
+  CATALOG_VERSION,
+  CatalogDispatcher,
   canonicalWireJson,
-  EgressRefusedError,
-  LeaseExpiredError,
-  StaleGenerationError,
-  TabError,
+  catalogRightsForControl,
+  isCatalogOpName,
   WIRE_LIMITS,
 } from "@belljar/contracts";
-import { CdpConnectionClosedError } from "@belljar/engine";
-import { ActionRefusalError, type RuntimeSession } from "@belljar/runtime";
+import { type RuntimeSession, runtimeCatalogHandlers } from "@belljar/runtime";
+import {
+  attachPreencodedJson,
+  DaemonHttpError,
+  getPreencodedJson,
+  mapRuntimeErrorToHttp,
+} from "./op-errors.ts";
 import { jsonBytes, StateViewMemo, sameCursor } from "./state-view.ts";
 
 export { buildBoundedStateView } from "./state-view.ts";
+export { attachPreencodedJson, DaemonHttpError, getPreencodedJson, mapRuntimeErrorToHttp };
 
-interface PreencodedJson {
-  json: string;
-  byteLength: number;
-}
-
-/** Wire JSON already built for a reply, keyed by identity so the reply object itself is never touched. */
-const preencoded = new WeakMap<object, PreencodedJson>();
-
-export function attachPreencodedJson<T extends object>(
-  value: T,
-  json: string,
-  byteLength = Buffer.byteLength(json, "utf8"),
-): T {
-  preencoded.set(value, { json, byteLength });
-  return value;
-}
-
-export function getPreencodedJson(value: unknown): PreencodedJson | undefined {
-  return typeof value === "object" && value !== null ? preencoded.get(value) : undefined;
-}
-
-export class DaemonHttpError extends Error {
-  readonly status: number;
-  readonly code: Contracts.WireErrorCode;
-  readonly reason?: string;
-  readonly retryAfterMs?: number;
-
-  constructor(status: number, code: Contracts.WireErrorCode, reason?: string, retryAfterMs?: number) {
-    super(reason ? `${code}: ${reason}` : code);
-    this.name = "DaemonHttpError";
-    this.status = status;
-    this.code = code;
-    this.reason = reason;
-    this.retryAfterMs = retryAfterMs;
-  }
-}
+const runtimeCatalogDispatcher = new CatalogDispatcher(runtimeCatalogHandlers);
 
 const READ_ALLOWED_OPS = new Set<Contracts.OpName>([
   "snapshot",
+  "watch",
   "exportApiSpec",
   "prepareReceipt",
   "handoffDetect",
@@ -191,30 +162,37 @@ export class LeaseOpLane {
   private async invoke(
     runtime: RuntimeSession,
     request: Contracts.OpRequest,
-    idempotencyKey?: string,
+    meta: {
+      idempotencyKey?: string;
+      clientVersion?: string;
+      principalId?: string;
+      grantId: string;
+      capability: Contracts.ControlCapability;
+      auditLog?: AccessAuditLog;
+    },
   ): Promise<unknown> {
+    if (isCatalogOpName(request.op)) {
+      const dispatched = await runtimeCatalogDispatcher.invoke(
+        { runtime },
+        {
+          op: request.op,
+          args: request.args,
+          clientVersion: meta.clientVersion ?? CATALOG_VERSION,
+          auth: {
+            authenticated: true,
+            ...(meta.principalId ? { principalId: meta.principalId } : {}),
+            credentialId: meta.grantId,
+            rights: catalogRightsForControl("owner", meta.capability),
+          },
+          ...(meta.auditLog ? { auditLog: meta.auditLog } : {}),
+        },
+      );
+      return dispatched.value;
+    }
+    const { idempotencyKey } = meta;
     switch (request.op) {
       case "goto": {
         return await runtime.goto(request.args.url, request.args.options);
-      }
-      case "snapshot": {
-        const snap = await runtime.snapshot(request.args);
-        const wire: Contracts.SnapshotWire = {
-          snapshotId: snap.snapshotId,
-          url: snap.url,
-          title: snap.title,
-          tree: snap.tree,
-          nodes: snap.nodes,
-          nodeCount: snap.nodeCount,
-          interactiveCount: snap.interactiveCount,
-          diffMode: snap.diffMode,
-          estimatedTokens: snap.estimatedTokens,
-          savedTokens: snap.savedTokens,
-          webMcpTools: snap.webMcpTools,
-          snapshotMs: snap.snapshotMs,
-          capturedAtMs: snap.capturedAtMs,
-        };
-        return wire;
       }
       case "act": {
         const opts = request.args.options ? { ...request.args.options } : undefined;
@@ -317,10 +295,12 @@ export class LeaseOpLane {
     request: Contracts.OpRequest,
     baseJson = JSON.stringify(reply),
     baseBytes = Buffer.byteLength(baseJson, "utf8"),
+    omitState = false,
   ): Contracts.OpReply {
-    // `,"stateDelta":` is 14 bytes.
     const budget = Math.min(INLINE_STATE_VIEW_BYTES, this.maxOutputBytes - baseBytes - 14);
     if (
+      omitState ||
+      isCatalogOpName(request.op) ||
       !STATE_VIEW_OPS.has(request.op) ||
       budget <= 0 ||
       typeof runtime.control.flightTrace !== "function" ||
@@ -356,30 +336,49 @@ export class LeaseOpLane {
     runtime: RuntimeSession;
     generation: number;
     grantId: string;
+    principalId?: string;
     capability: Contracts.ControlCapability;
     request: Contracts.OpRequest;
     idempotencyKey?: string;
+    clientVersion?: string;
+    omitState?: boolean;
+    auditLog?: AccessAuditLog;
     assertAuthorized: () => void;
   }): Promise<Contracts.OpReply> {
-    const { runtime, generation, grantId, capability, request, idempotencyKey, assertAuthorized } = params;
+    const {
+      runtime,
+      generation,
+      grantId,
+      principalId,
+      capability,
+      request,
+      idempotencyKey,
+      clientVersion,
+      omitState,
+      auditLog,
+      assertAuthorized,
+    } = params;
 
     assertAuthorized();
 
-    if (capability === "read" && !READ_ALLOWED_OPS.has(request.op)) {
-      throw new DaemonHttpError(403, "forbidden", "capability_read_only");
-    }
-    if (capability !== "full" && FULL_ONLY_OPS.has(request.op)) {
-      throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
-    }
+    const denied = (reason: string): never => {
+      throw new DaemonHttpError(403, "forbidden", reason, undefined, {
+        retryable: false,
+        ...(principalId ? { principalId } : {}),
+        credentialId: grantId,
+      });
+    };
+    if (capability === "read" && !READ_ALLOWED_OPS.has(request.op)) denied("capability_read_only");
+    if (capability !== "full" && FULL_ONLY_OPS.has(request.op)) denied("capability_requires_full");
     if (request.op === "act" && capability !== "full" && request.args.step.op === "eval") {
-      throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
+      denied("capability_requires_full");
     }
     if (
       request.op === "run" &&
       capability !== "full" &&
       request.args.steps.some((step) => step.op === "eval")
     ) {
-      throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
+      denied("capability_requires_full");
     }
 
     const cacheKey = idempotencyKey ? `${generation}:${grantId}:${request.op}:${idempotencyKey}` : null;
@@ -409,7 +408,14 @@ export class LeaseOpLane {
       assertAuthorized();
       let value: unknown;
       try {
-        value = await this.invoke(runtime, request, idempotencyKey);
+        value = await this.invoke(runtime, request, {
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          ...(clientVersion !== undefined ? { clientVersion } : {}),
+          ...(principalId ? { principalId } : {}),
+          grantId,
+          capability,
+          ...(auditLog ? { auditLog } : {}),
+        });
       } catch (error) {
         const mapped = mapRuntimeErrorToHttp(error);
         if (mapped.status === 500) {
@@ -429,7 +435,7 @@ export class LeaseOpLane {
       if (baseBytes > this.maxOutputBytes) {
         throw new DaemonHttpError(413, "payload_too_large", "operation_result_exceeds_limit");
       }
-      return this.attachState(reply, runtime, request, baseJson, baseBytes);
+      return this.attachState(reply, runtime, request, baseJson, baseBytes, omitState === true);
     };
 
     const runOp = (): Promise<Contracts.OpReply> =>
@@ -462,35 +468,4 @@ export class LeaseOpLane {
       throw error;
     }
   }
-}
-
-export function mapRuntimeErrorToHttp(error: unknown): DaemonHttpError {
-  if (error instanceof DaemonHttpError) return error;
-  if (error instanceof StaleGenerationError) {
-    return new DaemonHttpError(409, "stale_generation", "generation_mismatch");
-  }
-  if (error instanceof LeaseExpiredError) {
-    return new DaemonHttpError(410, "lease_expired", "lease_deadline_expired");
-  }
-  if (error instanceof CdpConnectionClosedError) {
-    return new DaemonHttpError(410, "lease_expired", "cdp_connection_closed");
-  }
-  if (error instanceof ControlAuthError) {
-    return new DaemonHttpError(403, "forbidden", error.reason);
-  }
-  if (error instanceof ActionUnknownAfterDispatchError) {
-    return new DaemonHttpError(503, "action_unknown_after_dispatch", "action_outcome_uncertain");
-  }
-  if (error instanceof EgressRefusedError) {
-    return new DaemonHttpError(403, "egress_refused", error.reason);
-  }
-  if (error instanceof TabError) {
-    return error.reason === "tab_not_found"
-      ? new DaemonHttpError(404, "not_found", error.reason)
-      : new DaemonHttpError(409, "bad_request", error.reason);
-  }
-  if (error instanceof ActionRefusalError) {
-    return new DaemonHttpError(409, "bad_request", `action_refused:${error.reason}`);
-  }
-  return new DaemonHttpError(500, "internal_error", "operation_failed");
 }

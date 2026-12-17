@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 export { replayApiEndpoint, toWebMcpTools } from "./api-exporter.ts";
+export { type RuntimeCatalogContext, runtimeCatalogHandlers } from "./catalog-handlers.ts";
 export {
   ActionRefusalError,
   createPointerState,
@@ -122,6 +123,7 @@ export {
   type WatchSnapshotSource,
   watchSession,
 } from "./watch.ts";
+export { SessionWatchJournal, type WatchJournalSource } from "./watch-journal.ts";
 export {
   type CompiledStep,
   type CompiledStepResult,

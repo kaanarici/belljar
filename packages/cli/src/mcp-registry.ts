@@ -82,7 +82,7 @@ export function snapshotMeta(entry: SessionEntry, { url, title, snapshotId, node
   };
 }
 
-/** Only features some MCP tool can invoke read as supported (no `secrets`, `watch`, raw CDP, ...). */
+/** Only features some MCP tool can invoke read as supported (no `secrets`, raw CDP, ...). */
 export const mcpCapabilities = (session: BrowserSession): SessionCapabilities =>
   describeSessionCapabilities({ ...session.capabilities(), surface: "mcp" });
 

@@ -2,7 +2,12 @@
 import { randomUUID } from "node:crypto";
 import { accessSync, constants as fsConstants } from "node:fs";
 import { availableParallelism, totalmem } from "node:os";
-import { HostAdmissionController, type HostAdmissionOptions, type RenderProfile } from "@belljar/contracts";
+import {
+  type AccessAuditLog,
+  HostAdmissionController,
+  type HostAdmissionOptions,
+  type RenderProfile,
+} from "@belljar/contracts";
 import { LocalLeaseProvider, type LocalLeaseProviderOptions } from "@belljar/engine";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
@@ -44,6 +49,8 @@ export interface CreateDaemonOptions {
   profileStore?: EncryptedProfileStore;
   handleSignals?: boolean;
   onSignalExit?: () => void;
+  /** Optional I06 access-denial audit logger (authenticated individual records + 10 s anonymous buckets). */
+  auditLog?: AccessAuditLog;
   /** Pre-lease graduated-read store; one is created when omitted. */
   graduatedReads?: DaemonGraduatedReadStore;
   /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
@@ -217,6 +224,7 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.publicOrigin ? { publicOrigin: options.publicOrigin } : {}),
     manager,
     auth,
+    ...(options.auditLog ? { auditLog: options.auditLog } : {}),
     ...(options.idleShutdownMs !== undefined ? { idleShutdownMs: options.idleShutdownMs } : {}),
     ...(options.onIdleShutdown ? { onIdleShutdown: options.onIdleShutdown } : {}),
     ...(options.graduatedReads ? { graduatedReads: options.graduatedReads } : {}),

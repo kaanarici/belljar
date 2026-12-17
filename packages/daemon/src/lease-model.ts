@@ -134,9 +134,13 @@ export function provisionalReceipt(
 }
 
 /** Maps a failed grant verification onto the daemon's wire error codes. */
-export function grantHttpError(status: 401 | 403 | 410, reason: string): DaemonHttpError {
+export function grantHttpError(
+  status: 401 | 403 | 410,
+  reason: string,
+  extra?: { principalId?: string; credentialId?: string },
+): DaemonHttpError {
   const code = status === 410 ? "lease_expired" : status === 403 ? "forbidden" : "unauthorized";
-  return new DaemonHttpError(status, code, reason);
+  return new DaemonHttpError(status, code, reason, undefined, { retryable: false, ...extra });
 }
 
 export function profileHttpError(error: unknown): DaemonHttpError {

@@ -1,5 +1,15 @@
 import { debuglog } from "node:util";
 import {
+  type AccessAuditLog,
+  CATALOG_ERRORS,
+  CATALOG_MIN_CLIENT_VERSION,
+  CATALOG_VERSION,
+  CATALOG_VERSION_HEADER,
+  classifyAnonDenialReason,
+  decodeOpRequest,
+  isCatalogOpName,
+  negotiateCatalogVersion,
+  type OpRequest,
   parseIfMatchGeneration,
   readBoundedJson as readBoundedJsonResult,
   type WireErrorBody,
@@ -17,6 +27,7 @@ export interface DaemonHttpServerOptions {
   publicOrigin?: string;
   manager: Leases.DaemonLeaseManager;
   auth: DaemonAuthStore;
+  auditLog?: AccessAuditLog;
   idleShutdownMs?: number;
   onIdleShutdown?: () => void;
 }
@@ -28,6 +39,7 @@ export interface DaemonHttpServer {
   readonly port: number;
   readonly origin: string;
   readonly manager: Leases.DaemonLeaseManager;
+  readonly auth: DaemonAuthStore;
   drain(graceMs?: number): Promise<Leases.DrainResult>;
   close(): Promise<void>;
 }
@@ -60,12 +72,15 @@ export function makeErrorResponse(
   status: number,
   code: WireErrorCode,
   requestId: string,
-  options: { reason?: string; retryAfterMs?: number; authenticated?: boolean } = {},
+  options: { reason?: string; retryAfterMs?: number; retryable?: boolean; authenticated?: boolean } = {},
 ): Response {
+  const catalogMeta = (CATALOG_ERRORS as Readonly<Record<string, { retryable: boolean }>>)[code];
+  const retryable = options.retryable ?? catalogMeta?.retryable;
   const body: WireErrorBody = {
     error: {
       code,
       ...(options.reason ? { reason: options.reason } : {}),
+      ...(retryable !== undefined ? { retryable } : {}),
       ...(options.retryAfterMs !== undefined ? { retryAfterMs: options.retryAfterMs } : {}),
       requestId,
     },
@@ -79,6 +94,90 @@ export function makeErrorResponse(
     headers["retry-after"] = String(Math.max(1, Math.ceil(options.retryAfterMs / 1000)));
   }
   return new Response(JSON.stringify(body), { status, headers });
+}
+
+/** Rejects cross-origin browser requests carrying an Origin header outside the serving origin/host. */
+export function assertAllowedRequestOrigin(req: Request, serverOrigin: string): void {
+  const rawOrigin = req.headers.get("origin");
+  if (!rawOrigin) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawOrigin);
+  } catch {
+    throw new DaemonHttpError(403, "forbidden", "origin_not_allowed", undefined, { retryable: false });
+  }
+  const reqHost = req.headers.get("host");
+  if (parsed.origin === serverOrigin) return;
+  if (reqHost && parsed.host === reqHost) return;
+  throw new DaemonHttpError(403, "forbidden", "origin_not_allowed", undefined, { retryable: false });
+}
+
+/** Decodes `/ops` body and negotiates `x-belljar-catalog-version` for catalog operations. */
+export function decodeOpsBodyWithVersion(
+  req: Request,
+  rawBody: unknown,
+): { request: OpRequest; negotiatedVersion?: string } {
+  const rawOp =
+    typeof rawBody === "object" && rawBody !== null && !Array.isArray(rawBody)
+      ? (rawBody as { op?: unknown }).op
+      : undefined;
+  let clientVersion: string = CATALOG_VERSION;
+  let negotiatedVersion: string | undefined;
+  if (typeof rawOp === "string" && isCatalogOpName(rawOp)) {
+    const header = req.headers.get(CATALOG_VERSION_HEADER);
+    const effective = header === null && rawOp === "snapshot" ? CATALOG_MIN_CLIENT_VERSION : (header ?? "");
+    const ver = negotiateCatalogVersion(effective, CATALOG_MIN_CLIENT_VERSION, CATALOG_VERSION);
+    if (!ver.ok) {
+      throw new DaemonHttpError(426, "version_unsupported", ver.reason, undefined, { retryable: false });
+    }
+    clientVersion = ver.version;
+    negotiatedVersion = ver.version;
+  }
+  const decoded = decodeOpRequest(rawBody, clientVersion);
+  if (!decoded.ok) {
+    const code = typeof rawOp === "string" && isCatalogOpName(rawOp) ? "invalid_argument" : "bad_request";
+    throw new DaemonHttpError(400, code, decoded.reason, undefined, { retryable: false });
+  }
+  return { request: decoded.value, ...(negotiatedVersion ? { negotiatedVersion } : {}) };
+}
+
+/** Records HTTP-level access denials into the dual-lane I06 audit log (authenticated vs anonymous). */
+export function recordDaemonHttpDenial(
+  auditLog: AccessAuditLog | undefined,
+  auth: DaemonAuthStore,
+  req: Request,
+  op: string,
+  err: DaemonHttpError,
+): void {
+  if (!auditLog) return;
+  const isAccessDenial =
+    err.status === 401 ||
+    err.status === 403 ||
+    err.status === 404 ||
+    err.status === 410 ||
+    err.status === 426;
+  if (!isAccessDenial) return;
+  let principalId = err.principalId;
+  let credentialId = err.credentialId;
+  if (!principalId) {
+    const revoked = auth.identifyRevokedApiKey(extractBearerToken(req));
+    if (revoked) {
+      principalId = revoked.principalId;
+      credentialId = revoked.keyId;
+    }
+  }
+  if (principalId) {
+    auditLog.recordAuthenticatedDenial({
+      principalId,
+      ...(credentialId ? { credentialId } : {}),
+      op,
+      code: err.code,
+      reason: err.reason ?? err.code,
+      status: err.status,
+    });
+  } else {
+    auditLog.recordAnonymousDenial(classifyAnonDenialReason(err.reason, err.code));
+  }
 }
 
 export function makeJsonResponse(
@@ -147,9 +246,18 @@ export function requireIfMatchGeneration(req: Request): number {
   return generation;
 }
 
-export function throwGrantFailure(result: { status: 401 | 403 | 410; reason: string }): never {
+export function throwGrantFailure(result: {
+  status: 401 | 403 | 410;
+  reason: string;
+  principalId?: string;
+  credentialId?: string;
+}): never {
   const code = result.status === 410 ? "lease_expired" : result.status === 403 ? "forbidden" : "unauthorized";
-  throw new DaemonHttpError(result.status, code, result.reason);
+  throw new DaemonHttpError(result.status, code, result.reason, undefined, {
+    retryable: false,
+    ...(result.principalId ? { principalId: result.principalId } : {}),
+    ...(result.credentialId ? { credentialId: result.credentialId } : {}),
+  });
 }
 
 export function decodeProfileRequest(

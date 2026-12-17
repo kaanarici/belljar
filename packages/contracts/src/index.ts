@@ -1,10 +1,54 @@
 // SPDX-License-Identifier: Apache-2.0
 
 export {
+  AccessAuditLog,
+  type AccessAuditRecord,
+  type AccessAuditSink,
+  ANON_DENIAL_BUCKET_MS,
+  type AnonymousDenialBucketRecord,
+  type AuthenticatedDenialRecord,
+  classifyAnonDenialReason,
+  FIXED_ANON_DENIAL_REASONS,
+  type FixedAnonDenialReason,
+} from "./access-audit.ts";
+export {
   HostAdmissionController,
   type HostAdmissionOptions,
   type HostAdmissionSnapshot,
 } from "./admission.ts";
+export {
+  CATALOG_ERRORS,
+  CATALOG_MIN_CLIENT_VERSION,
+  CATALOG_VERSION,
+  CATALOG_VERSION_HEADER,
+  type CatalogEffectClass,
+  type CatalogErrorCode,
+  type CatalogErrorSpec,
+  type CatalogFieldSpec,
+  type CatalogFieldType,
+  CatalogOpError,
+  type CatalogOpSpec,
+  type CatalogRight,
+  compareCatalogVersion,
+  negotiateCatalogVersion,
+  OPERATION_CATALOG,
+  type OperationCatalog,
+  parseCatalogVersion,
+  type SnapshotCatalogResult,
+  type SnapshotProvenanceSummary,
+  type SnapshotSearchMatchWire,
+  toWireSnapshotOptions,
+  type WatchCatalogResult,
+  type WatchEvent,
+} from "./catalog.ts";
+export {
+  CatalogDispatcher,
+  type CatalogInvokeRequest,
+  type CatalogPrincipalAuth,
+  catalogRightsForControl,
+  streamWatchCatalog,
+  type WatchStreamOptions,
+} from "./catalog-dispatch.ts";
 export {
   ActionUnknownAfterDispatchError,
   attachInternalReadyToken,
@@ -36,6 +80,35 @@ export {
   type UpstreamProxyConfig,
 } from "./egress-policy.ts";
 export { BelljarError, type BelljarErrorOptions } from "./errors.ts";
+export {
+  CATALOG_CLI_SPECS,
+  type CatalogCliFlagSpec,
+  type CatalogCliOpSpec,
+  catalogCliOptionMap,
+  parseCatalogCliInput,
+} from "./generated/catalog-cli.ts";
+export {
+  CATALOG_MCP_TOOLS,
+  type CatalogMcpPropertySchema,
+  type CatalogMcpToolSpec,
+} from "./generated/catalog-mcp.ts";
+export {
+  CATALOG_OP_NAMES,
+  type CatalogHandlers,
+  type CatalogInputMap,
+  type CatalogOpName,
+  type CatalogOutputMap,
+  type CatalogTransport,
+  GENERATED_CATALOG_MIN_CLIENT,
+  GENERATED_CATALOG_VERSION,
+  isCatalogOpName,
+  type SnapshotCatalogInput,
+  type WatchCatalogInput,
+} from "./generated/catalog-types.ts";
+export {
+  type CatalogValidationResult,
+  validateCatalogOpInput,
+} from "./generated/catalog-validators.ts";
 export {
   decodeExecuteGraduatedRead,
   decodeGraduatedReadPlan,

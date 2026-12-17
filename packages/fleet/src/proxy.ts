@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { debuglog } from "node:util";
-import { HTTP_V1_ROUTES, type WireErrorBody, type WireErrorCode } from "@belljar/contracts";
+import {
+  CATALOG_VERSION_HEADER,
+  HTTP_V1_ROUTES,
+  type WireErrorBody,
+  type WireErrorCode,
+} from "@belljar/contracts";
 
 const NO_STORE_JSON = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 
@@ -164,6 +169,19 @@ export function makeUnavailableError(
   });
 }
 
+export function isAllowedRouterOrigin(req: Request, publicOrigin: URL): boolean {
+  const rawOrigin = req.headers.get("origin");
+  if (!rawOrigin) return true;
+  try {
+    const parsed = new URL(rawOrigin);
+    if (parsed.origin === publicOrigin.origin) return true;
+    const reqHost = req.headers.get("host");
+    return Boolean(reqHost && parsed.host === reqHost);
+  } catch {
+    return false;
+  }
+}
+
 export function extractBearer(req: Request): string | undefined {
   const auth = req.headers.get("authorization");
   if (!auth) return undefined;
@@ -271,11 +289,19 @@ function rewriteControlReplyForHandle(
   return obj;
 }
 
-const FORWARDED_REQUEST_HEADERS = ["content-type", "if-match", "idempotency-key", "accept"];
+const FORWARDED_REQUEST_HEADERS = [
+  "content-type",
+  "if-match",
+  "idempotency-key",
+  "accept",
+  CATALOG_VERSION_HEADER,
+  "x-belljar-state",
+];
 // Live-view responses keep their security/stream headers (CSP, mode); never add X-Frame-Options.
 const FORWARDED_RESPONSE_HEADERS = [
   "content-type",
   "retry-after",
+  CATALOG_VERSION_HEADER,
   "content-security-policy",
   "referrer-policy",
   "x-content-type-options",

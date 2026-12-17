@@ -7,6 +7,7 @@ import type * as Contracts from "@belljar/contracts";
 import {
   canonicalWireJson,
   describeSessionCapabilities,
+  parseCatalogCliInput,
   SESSION_FEATURES,
   summarizeSessionCapabilities,
 } from "@belljar/contracts";
@@ -141,11 +142,30 @@ async function useSession(command: BrowseRequest) {
     );
   }
   if (sub === "snapshot") {
-    const diff = values.diff === true;
-    const interactive = values.interactive === true;
-    const query = getTrimmedString(values.query);
-    const res = await runOp("snapshot", { diff, interactive, query }, false);
-    return res.ok ? success({ snapshot: res.reply.value }, res.reply.value.tree) : res.exitCode;
+    const parsed = parseCatalogCliInput("snapshot", values);
+    if (!parsed.ok) return badRequest(parsed.reason);
+    const res = await runOp("snapshot", parsed.value, false);
+    if (!res.ok) return res.exitCode;
+    const text = res.reply.value.searchMatch ? res.reply.value.searchMatch.matchText : res.reply.value.tree;
+    return success({ snapshot: res.reply.value }, text);
+  }
+  if (sub === "watch") {
+    const parsed = parseCatalogCliInput("watch", values);
+    if (!parsed.ok) return badRequest(parsed.reason);
+    const res = await runOp("watch", parsed.value, false);
+    if (!res.ok) return res.exitCode;
+    const result = res.reply.value;
+    const text =
+      result.events.length === 0
+        ? `cursor=${result.cursor} (no changes)`
+        : result.events
+            .map((ev) =>
+              ev.kind === "initial"
+                ? `[#${ev.seq} initial ${ev.url}]\n${ev.tree}`
+                : `[#${ev.seq} diff ${ev.url}]\n${ev.diff}`,
+            )
+            .join("\n");
+    return success({ watch: result }, text);
   }
 
   const humanizeCheck = parseHumanizeActionFlags(values);
