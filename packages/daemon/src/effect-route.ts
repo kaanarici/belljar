@@ -2,15 +2,22 @@
 // Durable action records outlive their lease: read a step's evidence, or settle a held one with proof.
 
 import type { DaemonAuthStore } from "./auth.ts";
-import { readEffect, settleEffect } from "./effect-gate.ts";
+import { assertEffectNames, readEffect, settleEffect } from "./effect-gate.ts";
 import { type EffectStore, EffectStoreError } from "./effect-store.ts";
-import { makeJsonResponse, readBoundedJson } from "./http-request.ts";
+import { assertAllowedRequestOrigin, makeJsonResponse, readBoundedJson } from "./http-request.ts";
 import type { DaemonLeaseManager } from "./leases.ts";
 import { DaemonHttpError } from "./op-errors.ts";
 
 export { EFFECT_RUN_HEADER } from "./effect-gate.ts";
 export const EFFECTS_ROUTE = "/v1/effects/";
-const SEGMENT = /^[A-Za-z0-9._:-]{1,256}$/;
+
+const decodeSegments = (path: string): string[] => {
+  try {
+    return path.slice(EFFECTS_ROUTE.length).split("/").map(decodeURIComponent);
+  } catch {
+    throw new DaemonHttpError(400, "invalid_argument", "bad_effect_path");
+  }
+};
 
 export async function serveEffectRoute(
   req: Request,
@@ -18,7 +25,9 @@ export async function serveEffectRoute(
   auth: DaemonAuthStore,
   manager: DaemonLeaseManager,
   requestId: string,
+  serverOrigin: string,
 ): Promise<Response> {
+  assertAllowedRequestOrigin(req, serverOrigin);
   const { status, body } = await route(req, path, auth, manager.access.effectStore, manager.bootId);
   return makeJsonResponse(status, body, requestId);
 }
@@ -32,10 +41,9 @@ async function route(
 ): Promise<{ status: number; body: unknown }> {
   const actor = auth.authenticateRequestActor(req);
   if (!actor) throw new DaemonHttpError(401, "unauthorized", "invalid_api_key");
-  const [run, key, verb, ...extra] = path.slice(EFFECTS_ROUTE.length).split("/").map(decodeURIComponent);
-  if (!run || !SEGMENT.test(run) || (key !== undefined && !SEGMENT.test(key)) || extra.length > 0) {
-    throw new DaemonHttpError(400, "invalid_argument", "bad_effect_path");
-  }
+  const [run = "", key, verb, ...extra] = decodeSegments(path);
+  if (extra.length > 0) throw new DaemonHttpError(400, "invalid_argument", "bad_effect_path");
+  assertEffectNames(run, key);
   try {
     if (req.method === "GET" && verb === undefined) {
       return { status: 200, body: readEffect(store(), actor.principalId, run, key) };

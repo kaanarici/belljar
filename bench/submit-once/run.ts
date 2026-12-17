@@ -4,6 +4,7 @@
 // usage: bun run.ts <binary> <durable|nokey> <outDir> '<plan json: {"after_send:immediate": 100, ...}>'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { EffectStore } from "../../packages/daemon/src/effect-store.ts";
 
 type Cut =
   | "none"
@@ -129,7 +130,8 @@ const summary: Record<
   }
 > = {};
 
-async function trial(cut: Cut, flow: "immediate" | "delayed" | "noop", i: number) {
+type Flow = "immediate" | "delayed" | "noop" | "reject";
+async function trial(cut: Cut, flow: Flow, i: number) {
   const order = `${arm}-${cut}-${flow}-${i}`;
   const expectText = `Order confirmed ${order}`;
   const fp: Record<string, string> =
@@ -244,7 +246,10 @@ function lostPrepare(flushRemoved: boolean) {
   for (const [order, atMs] of firsts) {
     if (order.includes("-disk_")) continue;
     checked += 1;
-    const dir = join(env0.BELLJAR_HOME as string, "effects", "local", "local-user", `run-${order}`);
+    const dir = new EffectStore({ root: join(env0.BELLJAR_HOME as string, "effects") }).stream(
+      "local-user",
+      order,
+    ).dir;
     const synced = flushRemoved ? [] : trace.filter((t) => t.ok && t.atMs < atMs && t.path.startsWith(dir));
     const fileSync = synced.find((t) => t.path.startsWith(`${dir}/.tmp-`));
     const dirSync = synced.filter((t) => t.path === dir).at(-1);
@@ -270,7 +275,7 @@ const loadBefore = load();
 try {
   if (Object.keys(plan).some((k) => k.startsWith("disk"))) mountSmall();
   for (const [key, n] of Object.entries(plan)) {
-    const [cut, flow = "immediate"] = key.split(":") as [Cut, "immediate" | "delayed" | "noop"];
+    const [cut, flow = "immediate"] = key.split(":") as [Cut, Flow];
     for (let i = 0; i < n; i++) await trial(cut, flow, i);
     console.log(`${key} ${JSON.stringify(summary[`${cut}:${flow}`])}`);
   }

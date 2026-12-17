@@ -5,7 +5,13 @@ import { CdpConnectionClosedError } from "@belljar/engine";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import type { NetworkCapture } from "../network-capture.ts";
 import { dispatchInput, resolveStepTargeting, type StepTargeting, stepKinds } from "./dispatch.ts";
-import { type ActionWindow, evaluateInput, evaluateScript, type StepResult } from "./effects.ts";
+import {
+  type ActionWindow,
+  evaluateInput,
+  evaluateScript,
+  expectationBaseline,
+  type StepResult,
+} from "./effects.ts";
 import type { ResolvedHumanizeConfig } from "./humanize.ts";
 import { executeExtract, executeHistory, executeWaitFor, refScopeFor, runReadOnlyProbe } from "./page-ops.ts";
 import { createCrossDocNavTracker, disconnectActionObserver } from "./settle.ts";
@@ -107,6 +113,7 @@ async function performStep(
     case "eval":
       return evaluateScript(step.fn, attempt);
     default: {
+      const heldBefore = await expectationBaseline(step, targeting.control);
       const input = await dispatchInput(
         step,
         targeting,
@@ -128,6 +135,7 @@ async function performStep(
         input,
         attempt,
         last ? ctx.fusedSnapshot : undefined,
+        heldBefore,
       );
       if (result.evidence.urlChanged) ctx.onNavigation?.();
       if (

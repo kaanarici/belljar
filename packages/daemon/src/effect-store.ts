@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// ADR 03 record streams on local disk: one immutable file per revision at deployment/project/stream/{seq:012},
+// ADR 03 record streams on local disk: one immutable file per revision at streams/<sha256(tuple)>/{seq:012},
 // published without replacement under a per-stream flock, with F_FULLFSYNC on Darwin before success.
-import { dlopen, FFIType } from "bun:ffi";
+// The directory name is a digest of the full (deployment, project, stream) tuple and `stream.json` stores
+// the tuple itself, so distinct principals or runs never share a stream and every directory maps back.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import {
-  appendFileSync,
   closeSync,
-  fsyncSync,
   linkSync,
   mkdirSync,
   openSync,
@@ -17,31 +16,21 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import {
+  type Barrier,
+  EffectStoreError,
+  LOCK_EX,
+  LOCK_NB,
+  LOCK_UN,
+  libc,
+  type SyncTrace,
+  systemBarrier,
+} from "./effect-disk.ts";
+
+export { type Barrier, EffectStoreError, type EffectStoreErrorCode, envSyncTrace } from "./effect-disk.ts";
 
 export const RECORD_SCHEMA = "belljar.record/1";
 const INLINE_LIMIT = 4096;
-const LOCK_EX = 2;
-const LOCK_NB = 4;
-const LOCK_UN = 8;
-const F_FULLFSYNC = 51;
-
-export type EffectStoreErrorCode =
-  | "storage_unavailable"
-  | "barrier_failed"
-  | "backend_unqualified"
-  | "lock_timeout"
-  | "stream_corrupt"
-  | "invalid_transition";
-
-export class EffectStoreError extends Error {
-  constructor(
-    readonly code: EffectStoreErrorCode,
-    message: string,
-  ) {
-    super(`${code}: ${message}`);
-    this.name = "EffectStoreError";
-  }
-}
 
 export type RecordKind = "prepare" | "confirm" | "aborted_before_dispatch" | "settle";
 export interface StreamRecord {
@@ -76,60 +65,10 @@ export interface StepView {
   reason?: string;
 }
 
-/** One storage barrier per file or directory; any failure blocks durable mode. */
-export interface Barrier {
-  readonly name: string;
-  sync(fd: number, path: string): void;
-}
-
-export type SyncTrace = (event: { op: string; path: string; ok: boolean; atMs: number }) => void;
-
-let fcntlFn: ((fd: number, cmd: number) => number) | undefined;
-let flockFn: ((fd: number, op: number) => number) | undefined;
-function libc() {
-  if (fcntlFn && flockFn) return { fcntl: fcntlFn, flock: flockFn };
-  const lib = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6";
-  // F_FULLFSYNC takes no third argument, so the non-variadic binding is safe.
-  const h = dlopen(lib, {
-    fcntl: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-    flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-  });
-  fcntlFn = (fd, cmd) => h.symbols.fcntl(fd, cmd);
-  flockFn = (fd, op) => h.symbols.flock(fd, op);
-  return { fcntl: fcntlFn, flock: flockFn };
-}
-
-const nowMs = () => performance.timeOrigin + performance.now();
-
-/** Darwin: fsync plus F_FULLFSYNC; Linux: fsync. Every other platform is unqualified. */
-export function systemBarrier(trace?: SyncTrace, failInjected = false): Barrier {
-  const platform = process.platform;
-  if (platform !== "darwin" && platform !== "linux") {
-    throw new EffectStoreError("backend_unqualified", `no qualified storage barrier on ${platform}`);
-  }
-  return {
-    name: platform === "darwin" ? "darwin-f_fullfsync" : "linux-fsync",
-    sync(fd, path) {
-      let ok = false;
-      try {
-        if (failInjected) throw new Error("injected barrier failure");
-        fsyncSync(fd);
-        if (platform === "darwin" && libc().fcntl(fd, F_FULLFSYNC) !== 0)
-          throw new Error("F_FULLFSYNC failed");
-        ok = true;
-      } catch (error) {
-        throw new EffectStoreError("barrier_failed", `${path}: ${(error as Error).message}`);
-      } finally {
-        trace?.({ op: platform === "darwin" ? "f_fullfsync" : "fsync", path, ok, atMs: nowMs() });
-      }
-    },
-  };
-}
-
 export const digestOf = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const slotName = (seq: number) => String(seq).padStart(12, "0");
 const SLOT_RE = /^\d{12}$/;
-const safeSegment = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 96) || "_";
+const TUPLE_FILE = "stream.json";
 
 function storageError(error: unknown, what: string): EffectStoreError {
   if (error instanceof EffectStoreError) return error;
@@ -156,7 +95,7 @@ export class EffectStore {
 
   constructor(options: EffectStoreOptions) {
     this.root = options.root;
-    this.deployment = safeSegment(options.deployment ?? "local");
+    this.deployment = options.deployment ?? "local";
     const failInjected = (process.env.BELLJAR_TEST_FAILPOINTS ?? "").split(",").includes("barrier_error");
     this.barrier = options.barrier ?? systemBarrier(options.trace, failInjected);
     this.lockTimeoutMs = options.lockTimeoutMs ?? 5000;
@@ -229,14 +168,11 @@ export class EffectStore {
   }
 
   stream(project: string, stream: string): EffectStream {
-    const id = `${safeSegment(project)}/${safeSegment(stream)}`;
+    const tuple = JSON.stringify({ deployment: this.deployment, project, stream });
+    const id = digestOf(tuple);
     let s = this.#streams.get(id);
     if (!s) {
-      s = new EffectStream(
-        this,
-        join(this.root, this.deployment, id),
-        join(this.root, this.deployment, safeSegment(project), "blobs"),
-      );
+      s = new EffectStream(this, join(this.root, "streams", id), tuple);
       this.#streams.set(id, s);
     }
     return s;
@@ -253,13 +189,36 @@ export class EffectStream {
   #seq = 0;
   #digest = "genesis";
   #opened = false;
+  #tupleChecked = false;
   readonly #steps = new Map<string, StepView>();
+  readonly blobDir: string;
 
   constructor(
     readonly store: EffectStore,
     readonly dir: string,
-    readonly blobDir: string,
-  ) {}
+    /** Canonical `{deployment, project, stream}` JSON this directory belongs to. */
+    readonly tuple: string,
+  ) {
+    this.blobDir = join(dir, "blobs");
+  }
+
+  /** Fails closed when the tuple file is missing or names another tuple; `create` publishes it on first write. */
+  #checkTuple(create: boolean): void {
+    if (this.#tupleChecked) return;
+    const path = join(this.dir, TUPLE_FILE);
+    let stored: string;
+    try {
+      stored = readFileSync(path, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw storageError(error, "read stream tuple");
+      if (!create) throw new EffectStoreError("stream_corrupt", `${this.dir} has no ${TUPLE_FILE}`);
+      this.store.publishFile(this.dir, TUPLE_FILE, Buffer.from(this.tuple));
+      stored = readFileSync(path, "utf8");
+    }
+    if (stored !== this.tuple)
+      throw new EffectStoreError("stream_corrupt", `${this.dir} belongs to ${stored}`);
+    this.#tupleChecked = true;
+  }
 
   get tip(): number {
     return this.#seq;
@@ -274,6 +233,7 @@ export class EffectStream {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw storageError(error, "list stream");
       }
+      if (names.length > 0) this.#checkTuple(false);
       this.#opened = true;
       this.#readFrom();
       if (names.length > this.#seq) {
@@ -379,9 +339,40 @@ export class EffectStream {
     return undefined;
   }
 
+  /**
+   * Marks this stream's act as executing until the returned release runs or the process dies.
+   * Returns undefined when another act, in this or another process, holds it.
+   */
+  tryClaimInFlight(): (() => void) | undefined {
+    this.store.ensureDir(this.dir);
+    let fd: number;
+    try {
+      fd = openSync(join(this.dir, ".inflight"), "a", 0o600);
+    } catch (error) {
+      throw storageError(error, "open in-flight lock");
+    }
+    const { flock } = libc();
+    if (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
+      closeSync(fd);
+      return undefined;
+    }
+    return () => {
+      flock(fd, LOCK_UN);
+      closeSync(fd);
+    };
+  }
+
+  /** True while some act (in this or another process) holds the stream's in-flight claim. */
+  isInFlight(): boolean {
+    const release = this.tryClaimInFlight();
+    release?.();
+    return release === undefined;
+  }
+
   /** Holds the per-stream flock across refresh, validation, publication and sync. */
   async withLock<T>(fn: () => T): Promise<T> {
     this.store.ensureDir(this.dir);
+    this.#checkTuple(true);
     let fd: number;
     try {
       fd = openSync(join(this.dir, ".lock"), "a", 0o600);
@@ -456,13 +447,6 @@ export class EffectStream {
       JSON.stringify({ schema: RECORD_SCHEMA, ...head, blob: { digest, size: sealed.length }, payload: "" }),
     );
   }
-}
-
-/** Appends one JSON line per barrier to `BELLJAR_EFFECT_TRACE` so a harness can order syncs against effects. */
-export function envSyncTrace(): SyncTrace | undefined {
-  const path = process.env.BELLJAR_EFFECT_TRACE?.trim();
-  if (!path) return undefined;
-  return (event) => appendFileSync(path, `${JSON.stringify({ pid: process.pid, ...event })}\n`);
 }
 
 /** `BELLJAR_EFFECTS_DIR`, else `$BELLJAR_HOME/effects`, else `~/.belljar/effects`. */

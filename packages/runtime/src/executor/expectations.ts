@@ -201,6 +201,19 @@ async function readExpectationPage(
     .catch(() => ({ url: "", hasText: false }));
 }
 
+/**
+ * True when a page-only expectation (URL or text, no request matcher) already holds before the action,
+ * so seeing it afterwards is no evidence that the action did anything.
+ */
+export async function pageExpectationHolds(
+  control: Contracts.BrowserControl,
+  expect: Expectation,
+): Promise<boolean> {
+  if (expect.request || (expect.urlContains === undefined && expect.textContains === undefined)) return false;
+  const page = await readExpectationPage(control, expect.textContains);
+  return page.url !== "" && evaluateExpectation(expect, [], page).kind === "matched";
+}
+
 /** Sleep up to `maxMs`, waking early on the first `onUpdate` notification. */
 function nextWake(maxMs: number, onUpdate?: (listener: () => void) => () => void): Promise<void> {
   return new Promise<void>((resolve) => {

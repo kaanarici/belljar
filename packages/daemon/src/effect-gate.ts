@@ -50,6 +50,18 @@ function durableArgDigest(step: Contracts.ActionStep, options: Contracts.ActOpti
     .digest("hex");
 }
 
+const hasControlChar = (s: string) => [...s].some((c) => c.charCodeAt(0) < 0x20 || c === "\u007f");
+/**
+ * The one naming rule for durable runs and keys, shared by the act path and `/v1/effects`, so every key
+ * an act accepts can be read and settled. Store paths hash the full tuple, so any other character is safe.
+ */
+export function assertEffectNames(run: string, key: string | undefined): void {
+  const bad = (s: string, max: number) => s.length === 0 || s.length > max || hasControlChar(s);
+  if (bad(run, 96)) throw new DaemonHttpError(400, "invalid_argument", "bad_effect_run");
+  if (key !== undefined && bad(key, 256))
+    throw new DaemonHttpError(400, "invalid_argument", "bad_effect_key");
+}
+
 const conflict = (reason: string) => new DaemonHttpError(409, "idempotency_conflict", reason);
 const held = (reason: string) => new DaemonHttpError(409, "action_unknown_after_dispatch", reason);
 
@@ -123,12 +135,15 @@ interface InFlight {
   arg: string;
   deliveries: number;
   promise: Promise<Contracts.ActReceipt>;
+  /** Held from just before prepare until the act returns, so a settle cannot close a step still executing. */
+  release?: () => void;
 }
 const inFlight = new Map<string, InFlight>();
 /** Deliveries of a key already in flight in this process: a transport resend, counted and never re-run. */
 export const durableCounters = { duplicateDeliveries: 0 };
 
 export function runDurableAct(p: DurableActParams): Promise<Contracts.ActReceipt> {
+  assertEffectNames(p.run, p.key);
   if (!DURABLE_OPS.has(p.step.op)) {
     throw new DaemonHttpError(400, "invalid_argument", `durable_op_unsupported:${p.step.op}`);
   }
@@ -139,7 +154,7 @@ export function runDurableAct(p: DurableActParams): Promise<Contracts.ActReceipt
   }
   let stream: EffectStream;
   try {
-    stream = p.store().stream(p.project, `run-${p.run}`);
+    stream = p.store().stream(p.project, p.run);
   } catch (error) {
     throw storeError(error);
   }
@@ -153,7 +168,10 @@ export function runDurableAct(p: DurableActParams): Promise<Contracts.ActReceipt
     return live.promise;
   }
   const entry: InFlight = { arg, deliveries: 1, promise: Promise.resolve(undefined as never) };
-  entry.promise = execute(p, stream, arg, entry).finally(() => inFlight.delete(id));
+  entry.promise = execute(p, stream, arg, entry).finally(() => {
+    entry.release?.();
+    inFlight.delete(id);
+  });
   inFlight.set(id, entry);
   return entry.promise;
 }
@@ -189,6 +207,8 @@ async function execute(
   }) => {
     if (gate.state !== "not_reached") return;
     try {
+      entry.release = stream.tryClaimInFlight();
+      if (!entry.release) throw new DaemonHttpError(409, "operation_busy", "effect_stream_in_flight");
       await stream.append(
         p.writer,
         (steps) => {
@@ -289,12 +309,15 @@ export function settleEffect(
   proof: string,
   writer: AppendContext,
 ): Promise<StepView> {
-  return store.stream(project, `run-${run}`).append(
+  const stream = store.stream(project, run);
+  return stream.append(
     writer,
     (steps) => {
       const s = steps.get(key);
       if (s?.state !== "pending")
         throw new EffectStoreError("invalid_transition", `${key} is ${s?.state ?? "absent"}`);
+      // The act that prepared this step may still click; settling now would let the next key send again.
+      if (stream.isInFlight()) throw new EffectStoreError("invalid_transition", `${key} is still in flight`);
       return { kind: "settle", settle: { key, applied } };
     },
     { proof: proof.slice(0, 2000), settledAtMs: Date.now() },
@@ -302,11 +325,12 @@ export function settleEffect(
 }
 
 export function readEffect(store: EffectStore, project: string, run: string, key?: string) {
-  const stream = store.stream(project, `run-${run}`);
+  const stream = store.stream(project, run);
   const steps = stream.refresh();
   return {
-    dir: stream.dir,
+    run,
     tip: stream.tip,
+    inFlight: stream.tip > 0 && stream.isInFlight(),
     steps: key === undefined ? [...steps.values()] : [steps.get(key)].filter(Boolean),
   };
 }

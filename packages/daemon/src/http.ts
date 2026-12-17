@@ -50,7 +50,6 @@ async function serveNodeRequest(
   formatPrometheusMetrics: () => string,
 ) {
   const path = url.pathname;
-  if (path.startsWith(EFFECTS_ROUTE)) return serveEffectRoute(req, path, auth, manager, requestId);
   // 1. Liveness, readiness, Prometheus metrics, health, and admin drain
   if (req.method === "GET" && path === HTTP_V1_ROUTES.livez) {
     return makeJsonResponse(200, { ok: true, state: manager.getNodeState() }, requestId);
@@ -419,6 +418,9 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
         const url = new URL(req.url);
         const graduated = await reads.handle(req, url.pathname, auth, requestId);
         if (graduated) return graduated;
+        if (url.pathname.startsWith(EFFECTS_ROUTE)) {
+          return await serveEffectRoute(req, url.pathname, auth, manager, requestId, origin);
+        }
         if (url.pathname.startsWith(`${HTTP_V1_ROUTES.leases}/`)) {
           return await serveLeaseRequest(req, srv, url, services, requestId, origin, toPublicWsOrigin);
         }

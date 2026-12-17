@@ -23,7 +23,8 @@ document.getElementById("buy").addEventListener("click", async () => {
     const res = await fetch("/api/buy", { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ order: ${JSON.stringify(order)}, mode: ${JSON.stringify(mode)} }) });
     const data = await res.json();
-    if (!res.ok) { status.textContent = "error " + res.status; return; }
+    // "reject": the server refuses and records nothing, but the page confirms optimistically anyway.
+    if (!res.ok && ${JSON.stringify(mode)} !== "reject") { status.textContent = "error " + res.status; return; }
     if (data.noop) { status.textContent = "Request accepted"; return; }
     if (${JSON.stringify(mode)} === "delayed") { status.textContent = "processing";
       setTimeout(() => { location.href = "/done?order=" + encodeURIComponent(data.order); }, 700); return; }
@@ -45,6 +46,7 @@ const server = Bun.serve({
     if (req.method === "POST" && url.pathname === "/api/buy") {
       const body = (await req.json()) as { order: string; mode: string };
       if (body.mode === "noop") return Response.json({ ok: true, noop: true, order: body.order });
+      if (body.mode === "reject") return Response.json({ order: body.order }, { status: 500 });
       const n = (counts.get(body.order) ?? 0) + 1;
       counts.set(body.order, n);
       appendFileSync(ledgerPath, `${JSON.stringify({ order: body.order, n, atMs: Date.now() })}\n`);

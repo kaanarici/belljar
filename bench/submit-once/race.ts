@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Local record_race: N writer processes append to one stream through the real store (flock + no-replace publish
 // + F_FULLFSYNC). A seeded writer that overwrites instead of publishing exclusively must be detected.
-// usage: bun race.ts <root> <writers> <perWriter> [--unconditional-writer]   (spawns itself as `writer`)
+// usage: bun race.ts main <root> <writers> <perWriter> [--unconditional-writer]   (spawns itself as `writer`)
 import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EffectStore, type StreamRecord } from "../../packages/daemon/src/effect-store.ts";
 
 const [mode, root = "", a = "8", b = "1250", flag] = process.argv.slice(2);
-const dir = join(root, "local", "race", "run-race");
+const dir = new EffectStore({ root }).stream("race", "run-race").dir;
 
 if (mode === "writer") {
   const [id, n, unconditional] = [a, Number(b), flag === "1"];

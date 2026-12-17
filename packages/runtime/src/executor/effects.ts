@@ -70,13 +70,24 @@ export async function evaluateScript(fn: string, window: ActionWindow): Promise<
   };
 }
 
-/** Only an expectation-free final input in the main document can reuse the settled snapshot. */
+/** Reads, before the input, whether the step's page expectation already holds (see `evaluateInput`). */
+export function expectationBaseline(step: InputStep, ctl: Contracts.BrowserControl): Promise<boolean> {
+  const expectation = "expect" in step ? step.expect : undefined;
+  return expectation ? Expectations.pageExpectationHolds(ctl, expectation) : Promise.resolve(false);
+}
+
+/**
+ * Only an expectation-free final input in the main document can reuse the settled snapshot.
+ * `heldBefore` is the step's `expectationBaseline`: a match that was already true before the input
+ * proves nothing, so it never upgrades the effect to confirmed.
+ */
 export async function evaluateInput(
   step: InputStep,
   ctl: Contracts.BrowserControl,
   result: InputResult,
   window: ActionWindow,
   snapshot: FusedSnapshotSlot | undefined,
+  heldBefore = false,
 ): Promise<StepResult> {
   const { control, options, capture, stepDlStart, stepNetMark, navTracker } = window;
   const { pre: preState, expectedValue, typedText, scrollChanged } = result;
@@ -135,12 +146,27 @@ export async function evaluateInput(
       capture.onNetworkUpdate(l),
     );
     if (verdict.kind === "matched") {
-      effect = "confirmed";
       evidence = {
         ...evidence,
         ...(verdict.requestMatched ? { requestMatched: verdict.requestMatched } : {}),
       };
       delete evidence.reason;
+      // Without a request matcher, a same-origin API rejection in the window outweighs a page match.
+      const serverRejected = verdict.requestMatched
+        ? undefined
+        : Expectations.findServerRejection(
+            observeAll().filter((r) => !Expectations.isTelemetryRequest(r, preOrigin)),
+            preOrigin,
+          );
+      if (serverRejected) {
+        effect = "partial";
+        evidence = { ...evidence, serverRejected, reason: "server_rejected" };
+      } else if (heldBefore) {
+        effect = "unverifiable";
+        evidence.reason = "expect_held_before_action";
+      } else {
+        effect = "confirmed";
+      }
     } else {
       const expected = Expectations.describeExpectation(expectation);
       const reason = verdict.kind === "server_rejected" ? "server_rejected" : "expect_unmet";
