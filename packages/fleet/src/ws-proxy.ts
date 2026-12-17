@@ -3,10 +3,14 @@
 import { debuglog } from "node:util";
 import { HTTP_V1_ROUTES, isLoopbackHost, WIRE_LIMITS, WS_CLOSE_CODES } from "@belljar/contracts";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
+
+// Bun can stop reading the upstream TCP socket while a downstream reply drains.
+type Upstream = WebSocket & Pick<Bun.WebSocket, "pause" | "resume" | "isPaused" | "terminate">;
+
 export interface RouterWsData {
   readonly upstreamUrl: string;
   readonly authorization?: string;
-  upstream?: WebSocket;
+  upstream?: Upstream;
   connectTimer?: ReturnType<typeof setTimeout>;
   pingTimer?: ReturnType<typeof setTimeout>;
   stallTimer?: ReturnType<typeof setTimeout>;
@@ -93,7 +97,7 @@ function maybeReclaimProxyBuffers(byteLength: number, force = false): void {
 
 function attachUpstreamHandlers(
   clientWs: ServerWebSocket<RouterWsData>,
-  upstream: WebSocket,
+  upstream: Upstream,
   limits: { maxWsMessageBytes: number; maxWsBufferedBytes: number },
   lifecycle: ReturnType<typeof createSocketLifecycle>,
 ): void {
@@ -150,6 +154,8 @@ function attachUpstreamHandlers(
         teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "client_backpressure");
         return;
       }
+      // Reserve room for the next legal frame by applying TCP backpressure to the producer.
+      if (bufferedAfter > maxWsBufferedBytes - maxWsMessageBytes) upstream.pause();
       if (sent === -1 || bufferedAfter > 0) armClientStall(clientWs, Math.max(bufferedAfter, 1));
       else clearClientStall(data);
     } catch {
@@ -187,7 +193,7 @@ export function createWsProxy(limits: WsProxyLimits): {
   const stats: WsProxyStats = { active: 0, total: 0, closesByCode: new Map() };
 
   const lifecycle = createSocketLifecycle(wsPingIntervalMs, maxWsStallMs, stats);
-  const { teardownWsPair, resetPingTimer, armClientStall, clearClientStall } = lifecycle;
+  const { teardownWsPair, resetPingTimer } = lifecycle;
 
   const handlers: WebSocketHandler<RouterWsData> = {
     maxPayloadLength: 2 * maxWsMessageBytes,
@@ -197,11 +203,13 @@ export function createWsProxy(limits: WsProxyLimits): {
       stats.active += 1;
       stats.total += 1;
       const data = clientWs.data;
-      const upstream = data.authorization
-        ? new WebSocket(data.upstreamUrl, {
-            headers: { authorization: data.authorization },
-          } as unknown as string[])
-        : new WebSocket(data.upstreamUrl);
+      const upstream = (
+        data.authorization
+          ? new WebSocket(data.upstreamUrl, {
+              headers: { authorization: data.authorization },
+            } as unknown as string[])
+          : new WebSocket(data.upstreamUrl)
+      ) as Upstream;
       data.upstream = upstream;
 
       data.connectTimer = setTimeout(() => {
@@ -257,15 +265,7 @@ export function createWsProxy(limits: WsProxyLimits): {
       data.pendingFrames.push({ payload, byteLength });
       data.pendingBytes += byteLength;
     },
-    drain(clientWs) {
-      const data = clientWs.data;
-      if (data.closed) return;
-      const buffered = clientWs.getBufferedAmount();
-      if (buffered === 0) clearClientStall(data);
-      else if (data.lastBufferedBytes !== undefined && buffered < data.lastBufferedBytes) {
-        armClientStall(clientWs, buffered);
-      }
-    },
+    drain: lifecycle.checkClientDrain,
     pong(clientWs) {
       if (!clientWs.data.closed) resetPingTimer(clientWs);
     },
@@ -295,40 +295,39 @@ function createSocketLifecycle(wsPingIntervalMs: number, maxWsStallMs: number, s
     }
   };
 
+  const checkClientDrain = (clientWs: ServerWebSocket<RouterWsData>): void => {
+    const data = clientWs.data;
+    if (data.closed) return;
+    const buffered = clientWs.getBufferedAmount();
+    if (buffered > 0) {
+      armClientStall(clientWs, buffered);
+      return;
+    }
+    clearClientStall(data);
+    if (data.upstream?.isPaused) data.upstream.resume();
+  };
+
   const armClientStall = (clientWs: ServerWebSocket<RouterWsData>, buffered: number): void => {
     const data = clientWs.data;
     if (data.closed) return;
     const now = Date.now();
-    if (data.stalledSinceMs === undefined) {
+    if (data.stalledSinceMs === undefined || buffered < (data.lastBufferedBytes ?? 0)) {
       data.stalledSinceMs = now;
       data.lastBufferedBytes = buffered;
-    } else if (data.lastBufferedBytes !== undefined && buffered < data.lastBufferedBytes) {
-      data.stalledSinceMs = now;
-      data.lastBufferedBytes = buffered;
-      if (data.stallTimer) {
-        clearTimeout(data.stallTimer);
-        data.stallTimer = undefined;
-      }
     } else if (now - data.stalledSinceMs >= maxWsStallMs) {
       teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "client_stall_timeout");
       return;
     }
     if (!data.stallTimer) {
       const remaining = Math.max(10, maxWsStallMs - (now - data.stalledSinceMs));
-      data.stallTimer = setTimeout(() => {
-        data.stallTimer = undefined;
-        if (data.closed) return;
-        const cur = clientWs.getBufferedAmount();
-        if (cur === 0) {
-          clearClientStall(data);
-          return;
-        }
-        if (data.lastBufferedBytes !== undefined && cur < data.lastBufferedBytes) {
-          armClientStall(clientWs, cur);
-          return;
-        }
-        teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "client_stall_timeout");
-      }, remaining);
+      // Bun may only signal drain when empty. Sample partial progress before the deadline.
+      data.stallTimer = setTimeout(
+        () => {
+          data.stallTimer = undefined;
+          checkClientDrain(clientWs);
+        },
+        Math.min(50, remaining),
+      );
       data.stallTimer.unref?.();
     }
   };
@@ -372,7 +371,9 @@ function createSocketLifecycle(wsPingIntervalMs: number, maxWsStallMs: number, s
       upstream &&
       (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING)
     ) {
-      closeSocket(upstream, validCode, reason);
+      // The client WebSocket API rejects reserved codes (including 1005 on a no-status disconnect).
+      if (upstream.isPaused || (validCode !== 1000 && validCode < 3000)) upstream.terminate();
+      else closeSocket(upstream, validCode, reason);
     }
     // Only a shed reader is cut off at once; policy and upstream closes (4403, 4410, 1000) queue the
     // close frame behind data already sent, with one stall window before falling back to terminate.
@@ -403,7 +404,7 @@ function createSocketLifecycle(wsPingIntervalMs: number, maxWsStallMs: number, s
       data.closeDeadline.unref?.();
     }
   };
-  return { teardownWsPair, resetPingTimer, armClientStall, clearClientStall };
+  return { teardownWsPair, resetPingTimer, armClientStall, clearClientStall, checkClientDrain };
 }
 
 export { createBoundedProxySseBody, wrapProxyLiveStreamResponse } from "./sse-proxy.ts";

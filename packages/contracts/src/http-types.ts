@@ -17,7 +17,7 @@ export const WIRE_LIMITS = {
   MAX_CDP_BUFFERED_BYTES: 16 * 1024 * 1024,
   /** Above this many unsent bytes the daemon stops dispatching a socket's queued commands. */
   MAX_CDP_PACE_BUFFERED_BYTES: 1024 * 1024,
-  /** The router cannot pace replies, so its ceiling is one max frame plus headroom; stalls shed first. */
+  /** The router pauses upstream reads when less than one max frame fits in this budget. */
   MAX_ROUTER_WS_BUFFERED_BYTES: 9 * 1024 * 1024,
   MAX_WS_STALL_MS: 1_500,
   MAX_LIVE_VIEW_BUFFERED_BYTES: 256 * 1024,

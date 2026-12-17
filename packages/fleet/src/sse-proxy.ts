@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { debuglog } from "node:util";
-import { WIRE_LIMITS } from "@belljar/contracts";
+import { liveStreamBody, WIRE_LIMITS } from "@belljar/contracts";
 
 const debug = debuglog("belljar-fleet");
 
@@ -109,7 +109,7 @@ export function createBoundedProxySseBody(
 export function wrapProxyLiveStreamResponse(upstreamRes: Response, headers: Headers): Response {
   headers.set("x-accel-buffering", "no");
   headers.set("connection", "close");
-  return new Response(upstreamRes.body ? createBoundedProxySseBody(upstreamRes.body) : null, {
+  return new Response(upstreamRes.body ? liveStreamBody(createBoundedProxySseBody(upstreamRes.body)) : null, {
     status: upstreamRes.status,
     headers,
   });

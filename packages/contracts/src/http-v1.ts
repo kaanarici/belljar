@@ -464,3 +464,34 @@ export function parseIfMatchGeneration(header: string | null | undefined): numbe
   if (!Number.isSafeInteger(parsed) || parsed < 1) return null;
   return parsed;
 }
+
+// A blocked Bun TCP write never pulls a Web stream's close/error. Bound the write itself.
+export function liveStreamBody(source: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  const cancel = () => reader.cancel("viewer_disconnected");
+  const DirectStream = ReadableStream as unknown as new (
+    source: Bun.DirectUnderlyingSource<Uint8Array>,
+  ) => ReadableStream<Uint8Array>;
+  return new DirectStream({
+    type: "direct",
+    cancel,
+    async pull(controller) {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) return;
+          const written = controller.write(value);
+          if (written === 0) return;
+          const drain = typeof written === "number" ? controller.flush(true) : written;
+          if (typeof drain === "number") continue;
+          const timer = setTimeout(() => {
+            controller.close(new Error("slow_viewer_shed"));
+          }, WIRE_LIMITS.MAX_LIVE_VIEW_STALL_MS);
+          await drain.finally(() => clearTimeout(timer));
+        }
+      } finally {
+        await cancel();
+      }
+    },
+  });
+}

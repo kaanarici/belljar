@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
+import { createConnection } from "node:net";
 import { WIRE_LIMITS, WS_CLOSE_CODES } from "@belljar/contracts";
 import type { ServerWebSocket } from "bun";
 import { DEFAULT_WS_MAX_BUFFERED_BYTES } from "../src/router-server.ts";
-import { createBoundedProxySseBody, createWsProxy, type RouterWsData } from "../src/ws-proxy.ts";
+import {
+  createBoundedProxySseBody,
+  createWsProxy,
+  type RouterWsData,
+  wrapProxyLiveStreamResponse,
+} from "../src/ws-proxy.ts";
 
 describe("fleet WS & SSE backpressure shedding", () => {
   test("createWsProxy sheds a sub-cap stalled client after maxWsStallMs with 1013 and terminate()", async () => {
@@ -66,6 +72,85 @@ describe("fleet WS & SSE backpressure shedding", () => {
     }
   });
 
+  test("client disconnect without a code releases the upstream socket", async () => {
+    const { upstream, router } = startRelay((ws) => ws.send("ready"));
+    const client = new WebSocket(`ws://127.0.0.1:${router.port}`);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        client.onopen = () => client.send("go");
+        client.onmessage = () => resolve();
+        client.onclose = (ev) => reject(new Error(`closed before ready: ${ev.code} ${ev.reason}`));
+      });
+      expect(upstream.pendingWebSockets).toBe(1);
+      client.close();
+      const deadline = Date.now() + 500;
+      while (upstream.pendingWebSockets && Date.now() < deadline) await Bun.sleep(5);
+      expect(upstream.pendingWebSockets).toBe(0);
+    } finally {
+      router.stop(true);
+      upstream.stop(true);
+    }
+  });
+
+  test("early TCP progress does not buy a stalled reader a second full window", async () => {
+    const { upstream, router, stats } = startRelay(
+      (ws) => ws.send("a".repeat(WIRE_LIMITS.MAX_CDP_FRAME_BYTES)),
+      250,
+    );
+    const client = new WebSocket(`ws://127.0.0.1:${router.port}`) as WebSocket &
+      Pick<Bun.WebSocket, "pause" | "terminate">;
+    try {
+      await new Promise<void>((resolve) => {
+        client.onopen = () => {
+          client.pause();
+          client.send("go");
+          resolve();
+        };
+      });
+      const deadline = Date.now() + 450;
+      while (stats.active && Date.now() < deadline) await Bun.sleep(5);
+      expect(stats.closesByCode.get("1013")).toBe(1);
+    } finally {
+      client.terminate();
+      router.stop(true);
+      upstream.stop(true);
+    }
+  });
+
+  test("a paused viewer releases its HTTP request without the peer resuming", async () => {
+    let ended = false;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      development: false,
+      port: 0,
+      fetch() {
+        const source = new ReadableStream<Uint8Array>({
+          pull(c) {
+            c.enqueue(new Uint8Array(64 * 1024));
+          },
+          cancel() {
+            ended = true;
+          },
+        });
+        return wrapProxyLiveStreamResponse(new Response(source), new Headers());
+      },
+    });
+    const socket = createConnection({ host: "127.0.0.1", port: Number(server.port) });
+    socket.on("error", () => {});
+    socket.pause();
+    socket.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try {
+      const until = Date.now() + WIRE_LIMITS.MAX_LIVE_VIEW_STALL_MS + 1000;
+      while (!ended && Date.now() < until) await Bun.sleep(10);
+      expect(ended).toBe(true);
+      while (server.pendingRequests && Date.now() < until) await Bun.sleep(10);
+      expect(server.pendingRequests).toBe(0);
+    } finally {
+      socket.destroy();
+      server.stop(true);
+    }
+  });
+
   test("createBoundedProxySseBody sheds a stalled reader and cancels upstream after maxStallMs", async () => {
     let upstreamCancelled = false;
     const encoder = new TextEncoder();
@@ -101,15 +186,21 @@ describe("fleet WS & SSE backpressure shedding", () => {
 });
 
 // Real upstream, real router, real client reading at full speed; router uses its production defaults.
-async function relay(upstreamReply: (ws: import("bun").ServerWebSocket<unknown>) => void) {
+function startRelay(upstreamReply: (ws: ServerWebSocket<unknown>) => void, maxWsStallMs?: number) {
   const upstream = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch(req, srv) {
       return srv.upgrade(req) ? undefined : new Response("no", { status: 400 });
     },
-    websocket: { maxPayloadLength: 2 * WIRE_LIMITS.MAX_CDP_FRAME_BYTES, message: (ws) => upstreamReply(ws) },
+    websocket: {
+      backpressureLimit: 5 * WIRE_LIMITS.MAX_CDP_FRAME_BYTES,
+      maxPayloadLength: 2 * WIRE_LIMITS.MAX_CDP_FRAME_BYTES,
+      message: (ws) => upstreamReply(ws),
+    },
   });
-  const { handlers } = createWsProxy({
+  const { handlers, stats } = createWsProxy({
+    maxWsStallMs,
     maxPreOpenFrames: 16,
     maxPreOpenBytes: 256 * 1024,
     maxWsMessageBytes: WIRE_LIMITS.MAX_CDP_FRAME_BYTES,
@@ -118,6 +209,7 @@ async function relay(upstreamReply: (ws: import("bun").ServerWebSocket<unknown>)
     wsPingIntervalMs: 0,
   });
   const router = Bun.serve<RouterWsData>({
+    hostname: "127.0.0.1",
     port: 0,
     fetch(req, srv) {
       const data: RouterWsData = {
@@ -130,10 +222,19 @@ async function relay(upstreamReply: (ws: import("bun").ServerWebSocket<unknown>)
     },
     websocket: handlers,
   });
+  return { router, upstream, stats };
+}
+
+async function relay(upstreamReply: (ws: ServerWebSocket<unknown>) => void) {
+  const { router, upstream } = startRelay(upstreamReply);
   const client = new WebSocket(`ws://127.0.0.1:${router.port}`);
   const sizes: number[] = [];
+  const markers: string[] = [];
   let close: { code: number; reason: string } | null = null;
-  client.onmessage = (ev) => sizes.push(String(ev.data).length);
+  client.onmessage = (ev) => {
+    sizes.push(String(ev.data).length);
+    markers.push(String(ev.data).slice(-1));
+  };
   client.onclose = (ev) => {
     close = { code: ev.code, reason: ev.reason };
   };
@@ -147,10 +248,25 @@ async function relay(upstreamReply: (ws: import("bun").ServerWebSocket<unknown>)
   if (close === null) client.close();
   router.stop(true);
   upstream.stop(true);
-  return { sizes, close: close as { code: number; reason: string } | null };
+  return { sizes, markers, close: close as { code: number; reason: string } | null };
 }
 
 describe("fleet WS relay with a healthy reader", () => {
+  for (const count of [2, 3, 4]) {
+    test(`${count} concurrent maximum replies arrive in order before the upstream close`, async () => {
+      const replies = Array.from({ length: count }, (_, i) =>
+        String(i).repeat(WIRE_LIMITS.MAX_CDP_FRAME_BYTES),
+      );
+      const r = await relay((ws) => {
+        for (const reply of replies) ws.send(reply);
+        ws.close(1000, "done");
+      });
+      expect(r.close).toEqual({ code: 1000, reason: "done" });
+      expect(r.sizes).toEqual(replies.map((reply) => reply.length));
+      expect(r.markers).toEqual(replies.map((reply) => reply.slice(-1)));
+    });
+  }
+
   test("a 3 MiB reply followed by a small event both reach the client", async () => {
     const big = "s".repeat(3 * 1024 * 1024);
     const r = await relay((ws) => {

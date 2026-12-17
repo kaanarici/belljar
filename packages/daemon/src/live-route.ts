@@ -1,4 +1,4 @@
-import { ActionRefusalError, decodeLiveViewInput, liveInputTurn } from "@belljar/contracts";
+import { ActionRefusalError, decodeLiveViewInput, liveInputTurn, liveStreamBody } from "@belljar/contracts";
 import { createBoundedWebSseStream } from "@belljar/engine/internal";
 import {
   createLiveViewNonce,
@@ -66,7 +66,7 @@ async function openLiveStream(
     }
   }, LIVE_HEARTBEAT_MS);
   heartbeat.unref?.();
-  return new Response(bounded.stream, {
+  return new Response(liveStreamBody(bounded.stream), {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
