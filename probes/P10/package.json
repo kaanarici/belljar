@@ -1,0 +1,10 @@
+{
+  "name": "p10-compat-probe",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@browserbasehq/stagehand": "4.5.0",
+    "playwright-core": "1.66.0",
+    "puppeteer-core": "26.2.0"
+  }
+}
