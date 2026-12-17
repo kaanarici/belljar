@@ -68,7 +68,7 @@ for a in bun go rust; do
   t0=$(now)
   su u -c "mkdir -p ~/.local/bin && gzip -9 -c $src | gunzip > ~/.local/bin/belljar && chmod +x ~/.local/bin/belljar"
   t1=$(now)
-  B=/home/u/.local/bin/belljar
+  B=$(su u -c 'printf %s "$HOME/.local/bin/belljar"')
   d="doctor"; [ $a = bun ] && d="doctor --json"
   v="version"; [ $a = bun ] && v="--help"
   rc=0; out=$(su u -c "cd ~ && $B $d" 2>&1) || rc=$?

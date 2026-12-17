@@ -15,7 +15,6 @@ import {
 import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { BunPlugin } from "bun";
 
 const root = join(import.meta.dir, "..");
 const outDir = join(root, "dist-release");
@@ -29,26 +28,6 @@ const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: root, encodi
 const belljarCommit = dirty ? `${head}-dirty` : head;
 const common = { version, license, homepage, repository, bugs, type: "module", belljarCommit };
 
-/** Bundled CLI paths that assume the monorepo layout, rewritten to the tarball layout. */
-const CLI_PATH_REWRITES: Record<string, [string, string]> = {
-  "cli.ts": ['"../../../skills/belljar/SKILL.md"', '"../skills/belljar/SKILL.md"'],
-  "browse-state.ts": ['"./cli.ts"', '"../bin/belljar"'],
-  "mcp.ts": ['"cli.ts"', '"../bin/belljar"'],
-};
-
-const releasePaths: BunPlugin = {
-  name: "release-paths",
-  setup(build) {
-    build.onLoad({ filter: /packages\/cli\/src\/(cli|browse-state|mcp)\.ts$/ }, ({ path }) => {
-      const [from, to] = CLI_PATH_REWRITES[path.split("/").pop() ?? ""] ?? [];
-      const source = readFileSync(path, "utf8");
-      if (!from || !to || !source.includes(from))
-        throw new Error(`pack-release: ${from} not found in ${path}`);
-      return { contents: source.replaceAll(from, to), loader: "ts" };
-    });
-  },
-};
-
 function writePackage(dir: string, fields: Record<string, unknown>): void {
   writeFileSync(join(dir, "package.json"), `${JSON.stringify({ ...fields, ...common }, null, 2)}\n`);
   for (const file of ["LICENSE", "NOTICE"]) cpSync(join(root, file), join(dir, file));
@@ -57,11 +36,10 @@ function writePackage(dir: string, fields: Record<string, unknown>): void {
 /** Fails when a bundle imports anything other than a runtime builtin. */
 function assertSelfContained(file: string): void {
   const text = readFileSync(file, "utf8");
-  const specs = text.matchAll(
-    /^\s*(?:import|export)\b[^;"']*?["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/gm,
-  );
-  const bare = [...specs]
-    .map((m) => m[1] ?? m[2] ?? "")
+  const transpiler = new Bun.Transpiler({ loader: "js" });
+  const bare = transpiler
+    .scanImports(text)
+    .map((imp) => imp.path)
     .filter((spec) => !spec.startsWith(".") && !isBuiltin(spec) && !spec.startsWith("bun"));
   if (bare.length > 0) throw new Error(`pack-release: ${file} imports ${[...new Set(bare)].join(", ")}`);
 }
@@ -100,7 +78,6 @@ const cliBuild = await Bun.build({
   naming: "cli.js",
   target: "bun",
   format: "esm",
-  plugins: [releasePaths],
 });
 if (!cliBuild.success) {
   for (const log of cliBuild.logs) console.error(log);

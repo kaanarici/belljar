@@ -11,6 +11,15 @@ import {
   type RenderProfile,
 } from "@belljar/contracts";
 import * as ChromeBinary from "./chrome-binary.ts";
+import { isProcessAlive, isProcessGroupAlive } from "./process-group.ts";
+
+export {
+  inspectProcessGroup,
+  isProcessAlive,
+  isProcessGroupAlive,
+  type ProcessGroupMember,
+  signalProcessGroup,
+} from "./process-group.ts";
 
 export interface LaunchChromeOptions {
   executablePath?: string;
@@ -32,6 +41,7 @@ export interface LaunchedChrome {
   readonly readPipe: Readable;
   readonly process: ChildProcess;
   readonly exited: Promise<number | null>;
+  stderrTail(): string;
   killAndReap(): Promise<{ exited: boolean }>;
 }
 
@@ -219,15 +229,6 @@ export function buildChromeArgs(
   return args;
 }
 
-export function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function toChromeAcceptLanguagesPref(acceptLanguage: string): string {
   return acceptLanguage
     .split(",")
@@ -329,8 +330,14 @@ export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrom
     throw new Error("Failed to establish Chrome CDP stdio pipes (fd 3/4)");
   }
 
-  // Drain stdout/stderr so pipes never stall Chrome.
+  // Drain stdout/stderr continuously so pipes never stall Chrome, retaining a bounded stderr tail for diagnostics.
+  const STDERR_TAIL_LIMIT = 2_048;
+  let stderrTailText = "";
   child.stdout?.resume();
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    stderrTailText = `${stderrTailText}${text}`.slice(-STDERR_TAIL_LIMIT);
+  });
   child.stderr?.resume();
 
   const pid = child.pid;
@@ -356,7 +363,7 @@ export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrom
       // ignore
     }
 
-    if (!hasExited) {
+    if (!hasExited || isProcessGroupAlive(pid)) {
       try {
         process.kill(-pid, "SIGKILL");
       } catch {
@@ -366,15 +373,17 @@ export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrom
           // ignore
         }
       }
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        exited,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, 1_500);
-          timer.unref?.();
-        }),
-      ]);
-      if (timer !== undefined) clearTimeout(timer);
+      if (!hasExited) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          exited,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 1_500);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
+      }
     }
 
     const confirmed = hasExited || !isProcessAlive(pid);
@@ -404,6 +413,7 @@ export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrom
     readPipe,
     process: child,
     exited,
+    stderrTail: () => stderrTailText.trim(),
     killAndReap,
   };
 }

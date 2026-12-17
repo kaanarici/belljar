@@ -11,3 +11,4 @@ coverage/
 /init
 /uffd-pager
 dist-release/
+dist-bin/

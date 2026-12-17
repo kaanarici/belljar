@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { runLiveWebDiagnostic } from "@belljar/evals";
 import type { GoldenMode } from "@belljar/oracle";
+import EMBEDDED_SKILL_TEXT from "../../../skills/belljar/SKILL.md" with { type: "text" };
 import {
   type CliCommandSpec,
   flag,
@@ -52,7 +53,16 @@ function usage(): string {
   ].join("\n");
 }
 
-export function readSkill(path = SKILL_PATH): { ok: true; text: string } | { ok: false; error: string } {
+export function readSkill(path?: string): { ok: true; text: string } | { ok: false; error: string } {
+  if (path === undefined) {
+    if (EMBEDDED_SKILL_TEXT.length === 0) {
+      return {
+        ok: false,
+        error: "Embedded Belljar skill (skills/belljar/SKILL.md) is missing or empty.",
+      };
+    }
+    return { ok: true, text: EMBEDDED_SKILL_TEXT };
+  }
   if (!existsSync(path)) {
     return {
       ok: false,
@@ -84,8 +94,10 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
     allowPositionals: false,
     options: {
       json: flag("Emit JSON diagnostics"),
+      managed: flag("Require the managed Linux netns helper before launching Chrome"),
     },
-    run: (parsed) => runDoctor(parsed.values.json === true),
+    run: (parsed) =>
+      runDoctor({ jsonOnly: parsed.values.json === true, managed: parsed.values.managed === true }),
   },
   open: {
     name: "open",

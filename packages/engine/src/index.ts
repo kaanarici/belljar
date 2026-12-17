@@ -8,14 +8,27 @@ export {
   createPipeTransport,
   QuietCdpClient,
 } from "./cdp.ts";
-export { assertSafeChromeExtraArgs, ChromeArgRejectedError, isProcessAlive } from "./chrome.ts";
+export {
+  assertSafeChromeExtraArgs,
+  ChromeArgRejectedError,
+  inspectProcessGroup,
+  isProcessAlive,
+  isProcessGroupAlive,
+  type ProcessGroupMember,
+  signalProcessGroup,
+} from "./chrome.ts";
 export {
   buildChromeScreenInfoArg,
   buildCleanChromeUserAgent,
   buildPersonaUserAgent,
   type ChromeBinaryInfo,
+  ChromeBinaryProbeError,
+  type ChromeBinaryProbeReason,
   type ChromeScreenInfoOptions,
+  DEFAULT_CHROME_VERSION_TIMEOUT_MS,
+  type InspectChromeBinaryOptions,
   inspectChromeBinary,
+  inspectChromeBinaryAsync,
 } from "./chrome-binary.ts";
 export { QuietBrowserControl } from "./control.ts";
 export { type ParsedUpstreamProxyEntry, parseUpstreamProxyPool } from "./egress/proxy-config.ts";

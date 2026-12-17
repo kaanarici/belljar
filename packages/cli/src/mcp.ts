@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import { readSecretFile } from "@belljar/contracts";
 import { createBrowser, validateRemoteEndpointUrl } from "@belljar/sdk";
 import { isLoopbackHostname, parseAllowList } from "./allow.ts";
@@ -7,6 +6,7 @@ import { inspectAndHandoffTools, openTool, pageTools, sessionListTools } from ".
 import * as McpRegistry from "./mcp-registry.ts";
 import * as Tools from "./mcp-tools.ts";
 import * as McpTransport from "./mcp-transport.ts";
+import { resolveSelfInvocation } from "./self-exec.ts";
 import { parseSessionStealthFlags, STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
 
 export { DEFAULT_MCP_TTL_MS } from "./mcp-registry.ts";
@@ -145,12 +145,11 @@ export const MCP_COMMAND: Args.CliCommandSpec = {
   },
 };
 
-/** `mcpServers` snippet that relaunches this exact server (absolute bun + cli.ts) with the given flags. */
-export const mcpClientConfig = (forwardArgs: readonly string[]): Record<string, unknown> => ({
-  mcpServers: {
-    belljar: { command: process.execPath, args: [resolve(import.meta.dir, "cli.ts"), "mcp", ...forwardArgs] },
-  },
-});
+/** `mcpServers` snippet that relaunches this exact server (installed executable, or bun + cli.ts in source mode). */
+export const mcpClientConfig = (forwardArgs: readonly string[]): Record<string, unknown> => {
+  const { command, args } = resolveSelfInvocation(["mcp", ...forwardArgs]);
+  return { mcpServers: { belljar: { command, args } } };
+};
 
 const ARGV_SECRET_FLAGS = new Map([
   ["--auth-token", "--auth-token-file or BELLJAR_MCP_AUTH_TOKEN_FILE"],

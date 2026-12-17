@@ -1,7 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+import { once } from "node:events";
+import http from "node:http";
+import type net from "node:net";
 import { release as osRelease } from "node:os";
 import { debuglog } from "node:util";
-import { inspectChromeBinary, isProcessAlive } from "@belljar/engine";
-import { createBrowser, EgressRefusedError } from "@belljar/sdk";
+import { type ChromeBinaryInfo, inspectChromeBinaryAsync } from "@belljar/engine";
+import { type BrowserSession, createBrowser, EgressRefusedError } from "@belljar/sdk";
+import { resolveRuntimeDir } from "./browse-state.ts";
+import {
+  classifyChromeBinaryFailure,
+  classifyLaunchFailure,
+  type DoctorCheck,
+  inspectLiveSandbox,
+  preflightSandbox,
+  probeManagedNetnsHelper,
+  probeStateDir,
+  verifyProcessGroupReap,
+} from "./doctor-probes.ts";
+
+export type { DoctorCheck } from "./doctor-probes.ts";
+
+export interface DoctorOptions {
+  jsonOnly?: boolean;
+  managed?: boolean;
+  timeoutMs?: number;
+}
+
+const DEFAULT_DOCTOR_BUDGET_MS = 2_600;
 
 export function extractUpstreamProxyError(tree: string): string | null {
   const match = tree.match(/upstream_error:\s*[^\n]+/i);
@@ -15,101 +40,234 @@ export function chromeFlavorWarning(executablePath: string): string | null {
     : null;
 }
 
-export async function runDoctor(jsonOnly: boolean): Promise<number> {
-  const checks: Array<{ name: string; ok: boolean; detail: string; hint?: string }> = [];
-  const warnings: string[] = [];
-  let chromeInfo: ReturnType<typeof inspectChromeBinary> | null = null;
+function resolveDoctorBudgetMs(explicit?: number): number {
+  if (explicit !== undefined && Number.isFinite(explicit) && explicit > 0) return explicit;
+  const fromEnv = process.env.BELLJAR_DOCTOR_TIMEOUT_MS
+    ? Number.parseInt(process.env.BELLJAR_DOCTOR_TIMEOUT_MS, 10)
+    : undefined;
+  if (fromEnv !== undefined && Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
+  return DEFAULT_DOCTOR_BUDGET_MS;
+}
 
+function isManagedRequested(explicit?: boolean): boolean {
+  if (explicit === true) return true;
+  const mode = (process.env.BELLJAR_MODE ?? process.env.BELLJAR_ISOLATION ?? "").trim().toLowerCase();
+  return mode === "managed";
+}
+
+async function probeDenyAllEgress(session: BrowserSession, timeoutMs: number): Promise<DoctorCheck> {
+  const t0 = performance.now();
+  let originHits = 0;
+  const server = http.createServer((_req, res) => {
+    originHits += 1;
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("origin-reached");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = (server.address() as net.AddressInfo).port;
+  const probeUrl = `http://127.0.0.1:${port}/doctor-deny-probe`;
   try {
-    chromeInfo = inspectChromeBinary();
-    const flavor = chromeFlavorWarning(chromeInfo.executablePath);
-    if (flavor) warnings.push(flavor);
-    const isFullSha256 = /^sha256:[0-9a-f]{64}$/.test(chromeInfo.digest);
-    checks.push({
-      name: "chrome_binary",
-      ok: isFullSha256 && chromeInfo.major > 0,
-      detail: `${chromeInfo.executablePath} (${chromeInfo.productName ?? "Chrome"} ${chromeInfo.version}, ${chromeInfo.digest})`,
-      ...(!isFullSha256 ? { hint: "Binary digest did not match sha256:<64 hex>" } : {}),
-    });
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    checks.push({
-      name: "chrome_binary",
+    await session.goto(probeUrl, { timeoutMs: Math.max(400, timeoutMs) });
+    return {
+      name: "deny_all_egress",
       ok: false,
-      detail: msg,
-      hint: "Install Google Chrome Stable or set BELLJAR_CHROME_PATH=/path/to/google-chrome",
-    });
+      reason: "deny_all_egress_bypassed",
+      detail: `Deny-all egress unexpectedly allowed navigation to ${probeUrl} (originHits=${originHits})`,
+      hint: "Verify HostEgressBroker refuses navigation when no allow list is passed",
+      ms: Math.max(0, Math.round(performance.now() - t0)),
+    };
+  } catch (err) {
+    const ms = Math.max(0, Math.round(performance.now() - t0));
+    if (
+      err instanceof EgressRefusedError &&
+      (err.reason === "origin_not_allowed" || err.reason === "ssrf_private_ip_blocked") &&
+      originHits === 0
+    ) {
+      return {
+        name: "deny_all_egress",
+        ok: true,
+        detail: `Refused unallowed origin as expected (${err.reason}, originHits=0)`,
+        ms,
+      };
+    }
+    if (originHits > 0) {
+      return {
+        name: "deny_all_egress",
+        ok: false,
+        reason: "deny_all_egress_bypassed",
+        detail: `Probe origin received ${originHits} request(s) under deny-all policy`,
+        hint: "Verify HostEgressBroker blocks traffic before dialing any origin",
+        ms,
+      };
+    }
+    return {
+      name: "deny_all_egress",
+      ok: false,
+      reason: "deny_all_egress_unexpected_error",
+      detail: `Unexpected error: ${err instanceof Error ? err.message : String(err)}`,
+      hint: "Verify HostEgressBroker refuses navigation when no allow list is passed",
+      ms,
+    };
+  } finally {
+    await new Promise<void>((done) => server.close(() => done()));
   }
+}
+
+function renderDoctorOutput(
+  jsonOnly: boolean,
+  payload: {
+    ok: boolean;
+    platform: NodeJS.Platform;
+    osRelease: string;
+    arch: string;
+    stateDir: string;
+    managed: boolean;
+    chrome: ChromeBinaryInfo | null;
+    coldLaunchMs: number;
+    leakedPids: number[];
+    checks: DoctorCheck[];
+    warnings: string[];
+  },
+): void {
+  if (jsonOnly) {
+    console.log(JSON.stringify(payload, null, 2));
+    return;
+  }
+  console.log(`Belljar Doctor (${payload.platform} ${payload.osRelease} ${payload.arch})`);
+  if (payload.chrome) {
+    console.log(`Chrome: ${payload.chrome.version} (${payload.chrome.executablePath})`);
+    console.log(`Digest: ${payload.chrome.digest}`);
+  }
+  for (const check of payload.checks) {
+    const icon = check.ok ? "PASS" : "FAIL";
+    const reasonTag = !check.ok && check.reason ? ` [${check.reason}]` : "";
+    console.log(`  [${icon}] ${check.name}${reasonTag}: ${check.detail}`);
+    if (!check.ok && check.hint) {
+      console.log(`         fix: ${check.hint}`);
+    }
+  }
+  for (const warning of payload.warnings) console.log(`  [WARN] ${warning}`);
+}
+
+export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = false): Promise<number> {
+  const opts: DoctorOptions =
+    typeof optionsOrJsonOnly === "boolean" ? { jsonOnly: optionsOrJsonOnly } : optionsOrJsonOnly;
+  const jsonOnly = opts.jsonOnly === true;
+  const managed = isManagedRequested(opts.managed);
+  const budgetMs = resolveDoctorBudgetMs(opts.timeoutMs);
+  const startedAt = performance.now();
+  const remainingMs = () => Math.max(200, Math.round(budgetMs - (performance.now() - startedAt)));
+
+  const checks: DoctorCheck[] = [];
+  const warnings: string[] = [];
+  const stateDir = resolveRuntimeDir();
+  checks.push(probeStateDir(stateDir));
+
+  let managedBlocked = false;
+  if (managed) {
+    const netnsCheck = await probeManagedNetnsHelper();
+    checks.push(netnsCheck);
+    managedBlocked = !netnsCheck.ok;
+  }
+
+  let chromeInfo: ChromeBinaryInfo | null = null;
+  if (!managedBlocked) {
+    const binaryStart = performance.now();
+    try {
+      const versionTimeoutMs = Math.min(1_500, remainingMs());
+      chromeInfo = await inspectChromeBinaryAsync(undefined, { versionTimeoutMs });
+      const flavor = chromeFlavorWarning(chromeInfo.executablePath);
+      if (flavor) warnings.push(flavor);
+      const isFullSha256 = /^sha256:[0-9a-f]{64}$/.test(chromeInfo.digest);
+      checks.push({
+        name: "chrome_binary",
+        ok: isFullSha256 && chromeInfo.major > 0,
+        ...(!isFullSha256 || chromeInfo.major <= 0 ? { reason: "chrome_corrupt" } : {}),
+        detail: `${chromeInfo.executablePath} (${chromeInfo.productName ?? "Chrome"} ${chromeInfo.version}, ${chromeInfo.digest})`,
+        ...(!isFullSha256 ? { hint: "Binary digest did not match sha256:<64 hex>" } : {}),
+        ms: Math.max(0, Math.round(performance.now() - binaryStart)),
+      });
+    } catch (error) {
+      checks.push(classifyChromeBinaryFailure(error, binaryStart));
+    }
+  }
+
+  const sandboxPreFail = !managedBlocked && chromeInfo ? preflightSandbox() : null;
+  if (sandboxPreFail) checks.push(sandboxPreFail);
 
   let coldLaunchMs = 0;
   let leakedPids: number[] = [];
 
-  if (chromeInfo) {
-    const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
-    const t0 = performance.now();
+  if (!managedBlocked && chromeInfo && !sandboxPreFail) {
+    const launchStart = performance.now();
+    const browser = createBrowser({
+      warmPoolSize: 0,
+      maxConcurrent: 1,
+      slotStartupTimeoutMs: Math.max(500, Math.min(2_000, remainingMs())),
+    });
+    const spawnedPgids = new Set<number>();
     try {
-      const session = await browser.open({ ttlMs: 15_000 });
-      coldLaunchMs = Math.max(1, Math.round(performance.now() - t0));
+      const session = await browser.open({ ttlMs: 15_000, quietDenyAllWarning: true });
+      coldLaunchMs = Math.max(1, Math.round(performance.now() - launchStart));
+      for (const pid of browser.liveTrackedPids) spawnedPgids.add(pid);
+
+      const digestMatched = session.readiness.engineDigest === chromeInfo.digest;
       checks.push({
         name: "cold_launch",
-        ok: true,
+        ok: digestMatched,
+        ...(!digestMatched ? { reason: "chrome_digest_mismatch" } : {}),
         detail: `Ready in ${coldLaunchMs}ms (boot=${session.readiness.bootMode}, digest=${session.readiness.engineDigest})`,
+        ...(!digestMatched ? { hint: "Launched browser digest did not match inspected Chrome binary" } : {}),
+        ms: coldLaunchMs,
       });
 
-      let egressBlockedCorrectly = false;
-      let egressDetail = "";
-      try {
-        await session.goto("https://example.com", { timeoutMs: 5_000 });
-        egressDetail = "Deny-all egress unexpectedly allowed navigation to https://example.com";
-      } catch (err) {
-        if (err instanceof EgressRefusedError && err.reason === "origin_not_allowed") {
-          egressBlockedCorrectly = true;
-          egressDetail = `Refused unallowed origin as expected (${err.reason})`;
-        } else {
-          egressDetail = `Unexpected error: ${err instanceof Error ? err.message : String(err)}`;
-        }
-      }
-      checks.push({
-        name: "deny_all_egress",
-        ok: egressBlockedCorrectly,
-        detail: egressDetail,
-        ...(!egressBlockedCorrectly
-          ? { hint: "Verify HostEgressBroker refuses navigation when no allow list is passed" }
-          : {}),
-      });
+      const primaryPid = [...spawnedPgids][0];
+      checks.push(
+        primaryPid !== undefined
+          ? inspectLiveSandbox(primaryPid)
+          : {
+              name: "sandbox",
+              ok: false,
+              reason: "sandbox_pid_missing",
+              detail: "Could not locate Chrome PID to verify sandbox state",
+              hint: "Verify LocalLeaseProvider tracks the spawned Chrome PID",
+              ms: 0,
+            },
+      );
+
+      checks.push(await probeDenyAllEgress(session, Math.min(1_500, remainingMs())));
 
       const retired = await session.close("completed");
       await browser.close();
-      await new Promise((r) => setTimeout(r, 80));
-      const candidatePids = [...(retired.reapedPid ? [retired.reapedPid] : []), ...browser.liveTrackedPids];
-      leakedPids = [...new Set(candidatePids)].filter((pid) => isProcessAlive(pid));
-      checks.push({
-        name: "process_reap",
-        ok: leakedPids.length === 0,
-        detail:
-          leakedPids.length === 0
-            ? "0 leaked Chrome processes"
-            : `Leaked Chrome PIDs: ${leakedPids.join(", ")}`,
-        ...(leakedPids.length > 0 ? { hint: "Check OS signal / process group cleanup permissions" } : {}),
-      });
+      if (retired.reapedPid) spawnedPgids.add(retired.reapedPid);
+      for (const pid of browser.liveTrackedPids) spawnedPgids.add(pid);
+
+      const reapResult = await verifyProcessGroupReap([...spawnedPgids], Math.min(600, remainingMs()));
+      leakedPids = reapResult.leakedPids;
+      checks.push(reapResult.check);
     } catch (error) {
-      await browser.close().catch(() => debuglog("belljar")("doctor: Browser cleanup failed"));
-      const msg = error instanceof Error ? error.message : String(error);
-      checks.push({
-        name: "cold_launch",
-        ok: false,
-        detail: msg,
-        hint: "Ensure Google Chrome can launch with --headless=new and stdio pipe fd 3/4 on this host",
+      for (const pid of browser.liveTrackedPids) spawnedPgids.add(pid);
+      await browser.close().catch((closeErr) => {
+        debuglog("belljar")(`doctor: Browser cleanup failed: ${String(closeErr)}`);
       });
+      checks.push(classifyLaunchFailure(error, launchStart));
+      if (spawnedPgids.size > 0) {
+        const reapResult = await verifyProcessGroupReap([...spawnedPgids], 300);
+        leakedPids = reapResult.leakedPids;
+        if (!reapResult.check.ok) checks.push(reapResult.check);
+      }
     }
   }
 
   const allPassed = checks.every((c) => c.ok);
-  const payload = {
+  renderDoctorOutput(jsonOnly, {
     ok: allPassed,
     platform: process.platform,
     osRelease: osRelease(),
     arch: process.arch,
+    stateDir,
+    managed,
     chrome: chromeInfo
       ? {
           executablePath: chromeInfo.executablePath,
@@ -123,25 +281,7 @@ export async function runDoctor(jsonOnly: boolean): Promise<number> {
     leakedPids,
     checks,
     warnings,
-  };
-
-  if (jsonOnly) {
-    console.log(JSON.stringify(payload, null, 2));
-  } else {
-    console.log(`Belljar Doctor (${payload.platform} ${payload.osRelease} ${payload.arch})`);
-    if (chromeInfo) {
-      console.log(`Chrome: ${chromeInfo.version} (${chromeInfo.executablePath})`);
-      console.log(`Digest: ${chromeInfo.digest}`);
-    }
-    for (const check of checks) {
-      const icon = check.ok ? "PASS" : "FAIL";
-      console.log(`  [${icon}] ${check.name}: ${check.detail}`);
-      if (!check.ok && check.hint) {
-        console.log(`         fix: ${check.hint}`);
-      }
-    }
-    for (const warning of warnings) console.log(`  [WARN] ${warning}`);
-  }
+  });
 
   return allPassed ? 0 : 1;
 }

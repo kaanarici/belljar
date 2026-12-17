@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import type http from "node:http";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { generateScopedTokenSecret, hashScopedToken, safeTokenHashEqual } from "@belljar/contracts";
 import { redactUrl } from "@belljar/engine";
 import { getGuardedControlBridge, type SharedScreencast } from "@belljar/engine/internal";
+import handoffUiTemplate from "./handoff-ui.html" with { type: "text" };
 
-export const HANDOFF_UI_TEMPLATE = readFileSync(new URL("./handoff-ui.html", import.meta.url), "utf8");
+export const HANDOFF_UI_TEMPLATE: string = String(handoffUiTemplate);
 export const handoffUiCsp = (nonce: string) =>
   `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`;
 

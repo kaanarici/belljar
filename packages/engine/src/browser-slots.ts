@@ -402,6 +402,12 @@ export class BrowserSlots {
         reusable: false,
       };
     } catch (error) {
+      const stderrTail = chrome.stderrTail();
+      const baseMsg = error instanceof Error ? error.message : String(error);
+      const enrichedError =
+        stderrTail && !baseMsg.includes(stderrTail)
+          ? new Error(`${baseMsg}; chrome stderr: ${stderrTail.slice(-600)}`, { cause: error })
+          : error;
       broker.revoke();
       cdp.close();
       const reapRes = await chrome.killAndReap().catch(() => ({ exited: false }));
@@ -424,13 +430,13 @@ export class BrowserSlots {
           "chrome",
           chrome.pid,
           `chrome process (pid=${chrome.pid}) did not confirm exit during startup cleanup after: ${
-            error instanceof Error ? error.message : String(error)
+            enrichedError instanceof Error ? enrichedError.message : String(enrichedError)
           }`,
         );
       }
       await broker.close();
       this.trackedPids.delete(chrome.pid);
-      throw error;
+      throw enrichedError;
     }
   }
 
