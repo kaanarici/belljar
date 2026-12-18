@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -12,8 +11,64 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import type { SessionCookieState } from "@belljar/contracts";
+
+interface SqliteStatement {
+  all(...params: unknown[]): unknown[];
+  get(...params: unknown[]): unknown;
+  run(...params: unknown[]): unknown;
+}
+
+interface SqliteDb {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatement;
+  close(): void;
+}
+
+type BunSqliteCtor = new (
+  path: string,
+  opts?: { readonly?: boolean },
+) => {
+  run(sql: string, params?: unknown[]): unknown;
+  prepare(sql: string): SqliteStatement;
+  close(): void;
+};
+
+type NodeSqliteCtor = new (
+  path: string,
+  opts?: { readOnly?: boolean },
+) => {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatement;
+  close(): void;
+};
+
+const runtimeRequire = createRequire(import.meta.url);
+
+function openSqliteDb(target: string, readonly = false): SqliteDb {
+  if ("Bun" in globalThis) {
+    const bunMod = ["bun", "sqlite"].join(":");
+    const { Database } = runtimeRequire(bunMod) as { Database: BunSqliteCtor };
+    const db = new Database(target, readonly ? { readonly: true } : undefined);
+    return {
+      exec: (sql) => {
+        db.run(sql);
+      },
+      prepare: (sql) => db.prepare(sql),
+      close: () => db.close(),
+    };
+  }
+  const nodeMod = ["node", "sqlite"].join(":");
+  const { DatabaseSync } = runtimeRequire(nodeMod) as { DatabaseSync: NodeSqliteCtor };
+  const db = new DatabaseSync(target, readonly ? { readOnly: true } : undefined);
+  return {
+    exec: (sql) => db.exec(sql),
+    prepare: (sql) => db.prepare(sql),
+    close: () => db.close(),
+  };
+}
 
 const WAL_FINGERPRINT_EXTS = ["", "-wal", "-shm"] as const;
 const ROLLBACK_FINGERPRINT_EXTS = ["", "-journal"] as const;
@@ -81,9 +136,9 @@ function removeDbWithSidecars(dbPath: string): void {
 }
 
 function verifySnapshotIntegrity(dstPath: string): void {
-  const checkDb = new Database(dstPath, { readonly: true });
+  const checkDb = openSqliteDb(dstPath, true);
   try {
-    const row = checkDb.query("PRAGMA integrity_check(1)").get() as { integrity_check?: string } | null;
+    const row = checkDb.prepare("PRAGMA integrity_check(1)").get() as { integrity_check?: string } | null;
     if (row?.integrity_check !== "ok") {
       throw new Error(`SQLite integrity check failed: ${row?.integrity_check ?? "unknown"}`);
     }
@@ -94,10 +149,10 @@ function verifySnapshotIntegrity(dstPath: string): void {
 
 function vacuumIntoCleanDb(srcTarget: string, dstCookies: string, readonly: boolean): void {
   removeDbWithSidecars(dstCookies);
-  const db = new Database(srcTarget, readonly ? { readonly: true } : undefined);
+  const db = openSqliteDb(srcTarget, readonly);
   try {
-    db.run(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
-    db.run("VACUUM INTO ?", [dstCookies]);
+    db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    db.prepare("VACUUM INTO ?").run(dstCookies);
   } finally {
     db.close();
   }
@@ -199,18 +254,18 @@ export function prepareCookiesDb(params: {
   exactRowKey: (domain: string, path: string, name: string) => string;
   nowMs: number;
 }) {
-  let db: Database | undefined;
+  let db: SqliteDb | undefined;
   try {
-    db = new Database(params.tempCookiesPath);
+    db = openSqliteDb(params.tempCookiesPath);
     const cols = new Set(
-      (db.query("PRAGMA table_info(cookies)").all() as Array<{ name: string }>).map((x) => x.name),
+      (db.prepare("PRAGMA table_info(cookies)").all() as Array<{ name: string }>).map((x) => x.name),
     );
     if (!cols.has("host_key") || !cols.has("name") || !cols.has("path")) {
       throw new Error("Chrome Cookies table missing required columns");
     }
     const col = (name: string, fallback: string) => (cols.has(name) ? name : `${fallback} AS ${name}`);
     const sql = `rowid, host_key, name, ${col("value", "''")}, path, ${col("expires_utc", "0")}, ${col("is_secure", "0")}, ${col("is_httponly", "0")}, ${col("samesite", "-1")}, ${col("is_persistent", "1")}, ${col("encrypted_value", "NULL")}`;
-    const rows = db.query(`SELECT ${sql} FROM cookies`).all() as RawSqlRow[];
+    const rows = db.prepare(`SELECT ${sql} FROM cookies`).all() as RawSqlRow[];
     const nowUs = BigInt(params.nowMs) * 1000n + CHROME_EPOCH_US;
     const boostUs = Number(BigInt(params.nowMs + SESSION_BOOST_MS) * 1000n + CHROME_EPOCH_US);
     const deleteIds: number[] = [];
