@@ -71,16 +71,18 @@ test("a control endpoint answers on the bell of the connection that asked", asyn
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("the relay disconnects a reader that falls behind its cap instead of buffering", async () => {
+test("the relay disconnects a permanently stalled reader after pausing at the cap", async () => {
   const dir = mkdtempSync(join(tmpdir(), "bj-relay-"));
   const path = join(dir, "up.sock");
   // Upstream floods; the client below never reads, so the relay's client-side queue must hit the cap.
+  let flood: ReturnType<typeof setInterval> | undefined;
   const up = Bun.listen({
     unix: path,
     socket: {
       open(s) {
         const chunk = new Uint8Array(256 * 1024);
-        setInterval(() => s.write(chunk), 1).unref();
+        flood = setInterval(() => s.write(chunk), 1);
+        flood.unref();
       },
       data() {},
     },
@@ -108,10 +110,11 @@ test("the relay disconnects a reader that falls behind its cap instead of buffer
   stalled.pause?.();
   const deadline = Date.now() + 5_000;
   while (!done && Date.now() < deadline) await Bun.sleep(10);
-  expect(done).toBe(true);
+  clearInterval(flood);
   stalled.end();
   front.stop(true);
   up.stop(true);
+  expect(done).toBe(true);
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -282,3 +285,61 @@ test("a busy owner receives a bounded window, then one queued fd per receipt in 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the bell wakes the owner while a raw frame larger than the Unix send buffer is in progress", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bj-raw-"));
+  const base = join(dir, "r");
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `
+    import {serveControl} from "./owner-wire.ts";
+    let channel;
+    const drain=()=> {
+      for (const {msg} of channel?.read(0)??[]) {
+        if(msg.t==="large") process.stdout.write(msg.payload);
+      }
+    };
+    await serveControl(process.env.BASE,{onRaw(ch){channel=ch;drain();Bun.write(process.env.BASE+".accepted","ok");},onBell(){drain();}});
+    await Bun.write(process.env.BASE+".ready","ok");
+  `,
+    ],
+    {
+      cwd: join(import.meta.dir, "../src"),
+      env: { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, BASE: base },
+      stdout: "pipe",
+      stderr: "inherit",
+    },
+  );
+  try {
+    const until = Date.now() + 2000;
+    while (!(await Bun.file(`${base}.ready`).exists()) && Date.now() < until) await Bun.sleep(5);
+    const client = await connectControl(
+      base,
+      () => {},
+      () => {},
+    );
+    const payload = "a".repeat(65536);
+    try {
+      const accepted = Bun.file(`${base}.accepted`);
+      while (!(await accepted.exists()) && Date.now() < until) await Bun.sleep(5);
+      expect(await accepted.exists()).toBe(true);
+      client.post({ t: "large", payload });
+      const reader = child.stdout.getReader();
+      let reply = "";
+      while (reply.length < payload.length) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        reply += new TextDecoder().decode(value);
+      }
+      expect(reply === payload).toBe(true);
+    } finally {
+      client.bell.close();
+    }
+  } finally {
+    child.kill("SIGKILL");
+    await child.exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 6000);

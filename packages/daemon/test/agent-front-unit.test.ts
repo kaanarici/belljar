@@ -74,7 +74,9 @@ test("a successor sweeps dead sockets and lets an accepted health request finish
     });
     agents.push(owner);
     const readyBy = Date.now() + 2_000;
-    while (!existsSync(join(dir, `${slot}.json`)) && Date.now() < readyBy) await Bun.sleep(5);
+    // A record announces startup. The private listener announces HTTP readiness.
+    while (!existsSync(join(dir, `${slot}.h`)) && Date.now() < readyBy) await Bun.sleep(5);
+    expect(existsSync(join(dir, `${slot}.json`))).toBe(true);
     const ownerHealth = async () => {
       const response = await fetch(`${old.url}/v1/health`, {
         unix: join(dir, `${slot}.h`),
@@ -83,7 +85,16 @@ test("a successor sweeps dead sockets and lets an accepted health request finish
       return response.json();
     };
     expect(await ownerHealth()).toMatchObject({ state: "accepting" });
-    const successor = await start();
+    // Another owner may have bound but not published a record on a rolling upgrade.
+    const starting = join(dir, "a7000000.h");
+    const socketOnly = Bun.listen({ unix: starting, socket: { data() {} } });
+    const successor = await start().finally(() => {
+      try {
+        expect(existsSync(starting)).toBe(true);
+      } finally {
+        socketOnly.stop(true);
+      }
+    });
     expect(await ownerHealth()).toMatchObject({ state: "accepting" });
     expect(successor.url).toBe(old.url);
     socket.write("Connection: close\r\n\r\n");

@@ -6,6 +6,7 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
+import { debuglog } from "node:util";
 import { type FdPass, loadFdPass } from "./fdpass.ts";
 
 export type WireMsg = { t: string } & Record<string, unknown>;
@@ -22,15 +23,17 @@ export class FdChannel {
     readonly fd: number,
   ) {}
 
-  send(msg: WireMsg, fds: readonly number[] = []): void {
+  send(msg: WireMsg, fds: readonly number[] = [], ring?: () => void): void {
     if (this.closed) throw new Error("control_channel_closed");
     const body = new TextEncoder().encode(JSON.stringify({ ...msg, nfds: fds.length }));
     let frame = new Uint8Array(4 + body.length);
     new DataView(frame.buffer).setUint32(0, body.length);
     frame.set(body, 4);
     let attach = fds;
+    ring?.();
     while (frame.length > 0) {
       const n = this.fp.send(this.fd, frame, attach);
+      ring?.();
       frame = frame.subarray(n);
       attach = [];
     }
@@ -41,7 +44,7 @@ export class FdChannel {
     const out: Array<{ msg: WireMsg; fds: number[] }> = [];
     const deadline = Date.now() + timeoutMs;
     while (!this.closed) {
-      const wait = out.length > 0 ? 0 : Math.max(0, deadline - Date.now());
+      const wait = this.buf.length ? 20 : out.length ? 0 : Math.max(0, deadline - Date.now());
       const got = this.fp.recv(this.fd, 65_536, wait);
       if (!got) break;
       if (got.payload.byteLength === 0) {
@@ -193,7 +196,7 @@ export interface ControlClient {
   bell: Bell;
   canHandoff(prefixBytes: number): boolean;
   /** Owns the fd until receipt, channel loss or timeout. */
-  handoff(prefix: string, fd: number): void;
+  handoff(prefix: string, fd: number, recording?: boolean): void;
   readonly pending: number;
   /** Sends on the raw channel and rings the bell so the peer drains it. */
   post(msg: WireMsg, fds?: readonly number[]): void;
@@ -209,27 +212,25 @@ export async function connectControl(
   const pending = new Map<string, () => void>();
   // sendmsg can block the accept loop if the peer is busy. Keep a small window on the raw
   // socket. The remaining fds wait in order, bounded by count, prefix bytes and deadline.
-  const waiting = new Map<string, { prefix: string; fd: number }>();
+  const waiting = new Map<string, { prefix: string; fd: number; recording?: boolean }>();
   let waitingBytes = 0;
   let channel: FdChannel | undefined;
+  let disposed = false;
   const dispose = () => {
+    if (disposed) return;
+    disposed = true;
     waiting.clear();
     waitingBytes = 0;
     for (const release of pending.values()) release();
     channel?.close();
+    onClose();
   };
   const bellSock = await Bun.connect<BellData>({
     unix: `${base}.b`,
-    socket: bellHandlers(
-      (_b, msg) => {
-        if (msg.t === "received" && typeof msg.id === "string") pending.get(msg.id)?.();
-        else onMsg(msg);
-      },
-      () => {
-        dispose();
-        onClose();
-      },
-    ),
+    socket: bellHandlers((_b, msg) => {
+      if (msg.t === "received" && typeof msg.id === "string") pending.get(msg.id)?.();
+      else onMsg(msg);
+    }, dispose),
     data: { buf: "" },
   });
   let rawSock: Bun.Socket<undefined>;
@@ -238,6 +239,10 @@ export async function connectControl(
   } catch (error) {
     bellSock.end();
     throw error;
+  }
+  if (disposed) {
+    rawSock.close();
+    throw new Error("control_bell_closed");
   }
   const fd = fp.dup((rawSock as unknown as { fd: number }).fd);
   rawSock.close();
@@ -252,20 +257,24 @@ export async function connectControl(
     },
   };
   const post = (msg: WireMsg, fds: readonly number[] = []) => {
-    ch.send(msg, fds);
-    bell.send({ t: "ring" });
+    // Wake before sendmsg and after each write. The first ring can race ahead of the frame.
+    try {
+      ch.send(msg, fds, () => bell.send({ t: "ring" }));
+    } catch (error) {
+      bell.close();
+      throw error;
+    }
   };
   const pump = () => {
-    for (const [id, { prefix, fd }] of waiting) {
+    for (const [id, { prefix, fd, recording }] of waiting) {
       if (pending.size - waiting.size >= 8) break;
       waiting.delete(id);
       waitingBytes -= prefix.length;
       try {
-        post({ t: "conn", prefix, id }, [fd]);
+        post({ t: "conn", prefix, id, recording }, [fd]);
       } catch (error) {
         // A partial frame cannot be resumed on a new channel or followed by more frames.
         console.error(JSON.stringify({ event: "owner_transfer_failed", error: String(error) }));
-        dispose();
         break;
       }
     }
@@ -280,7 +289,7 @@ export async function connectControl(
     get pending() {
       return pending.size;
     },
-    handoff(prefix, clientFd) {
+    handoff(prefix, clientFd, recording) {
       // On Darwin, the kernel can flush a socket whose only reference is in a queued SCM_RIGHTS
       // message. Retain a real fd until recvmsg, never resend the request, and bound stalled transfers.
       const id = randomUUID();
@@ -292,17 +301,38 @@ export async function connectControl(
         fp.close(clientFd);
         pump();
       };
-      const timer = setTimeout(release, 5_000);
+      const timer = setTimeout(() => {
+        const body = JSON.stringify({
+          error: {
+            code: "service_unavailable",
+            reason: "owner_handoff_timeout",
+            requestId: id,
+            retryable: true,
+          },
+        });
+        try {
+          fp.send(
+            clientFd,
+            Buffer.from(
+              `HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`,
+            ),
+          );
+        } catch (error) {
+          debuglog("belljar")("handoff timeout response failed: %s", String(error));
+        } finally {
+          release();
+        }
+      }, 5_000);
       timer.unref();
       pending.set(id, release);
-      waiting.set(id, { prefix, fd: clientFd });
+      waiting.set(id, { prefix, fd: clientFd, recording });
       waitingBytes += prefix.length;
       pump();
     },
   };
 }
 
-/** Default per-direction queue cap; a reader that falls this far behind is disconnected, never buffered. */
+/** Per-direction high-water mark. Stop reading until the queued writes drain. */
 export const RELAY_CAP_BYTES = 8 * 1024 * 1024;
 
 export type RelayData = { relay: Relay; side: 0 | 1 };
@@ -312,15 +342,17 @@ interface RelayEnd {
   queue: Uint8Array[];
   bytes: number;
   done: boolean;
+  stalled?: ReturnType<typeof setTimeout>;
 }
 
-/** Copies bytes between two sockets; ends both when either side closes or a queue passes the cap. */
+/** Copies bytes between two sockets; disconnects permanently stalled readers. */
 export class Relay {
   private finished = false;
 
   private finish(): void {
     if (this.finished) return;
     this.finished = true;
+    for (const end of this.ends) clearTimeout(end.stalled);
     this.onDone();
   }
 
@@ -361,7 +393,11 @@ export class Relay {
     }
     to.queue.push(rest.slice());
     to.bytes += rest.length;
-    if (to.bytes > this.cap) this.shut();
+    if (to.bytes >= this.cap && !to.stalled) {
+      this.ends[from].sock?.pause();
+      to.stalled = setTimeout(() => this.shut(), 4_000);
+      to.stalled.unref();
+    }
   }
 
   flush(side: 0 | 1): void {
@@ -372,11 +408,17 @@ export class Relay {
       const head = end.queue[0] as Uint8Array;
       const n = Math.max(0, sock.write(head));
       end.bytes -= n;
+      if (n && end.stalled) end.stalled.refresh();
       if (n < head.length) {
         end.queue[0] = head.subarray(n);
         return;
       }
       end.queue.shift();
+    }
+    if (end.stalled) {
+      clearTimeout(end.stalled);
+      end.stalled = undefined;
+      if (!end.done) this.ends[side === 0 ? 1 : 0].sock?.resume();
     }
     if (end.done) {
       sock.end();

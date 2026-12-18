@@ -27,7 +27,7 @@ export class LeaseAccess {
     private readonly profileStore: EncryptedProfileStore | undefined,
   ) {}
 
-  private verifyGrant(
+  verifyGrant(
     rawToken: string | undefined,
     leaseId: string,
     scopes: readonly Contracts.GrantScope[],
@@ -39,12 +39,50 @@ export class LeaseAccess {
       ...(generation !== undefined ? { generation } : {}),
     });
     if (!verified.ok) {
-      throw Lease.grantHttpError(verified.status, verified.reason, {
-        ...(verified.principalId ? { principalId: verified.principalId } : {}),
-        ...(verified.credentialId ? { credentialId: verified.credentialId } : {}),
-      });
+      const status = scopes[0] === "live_view" && verified.status === 403 ? 401 : verified.status;
+      throw Lease.grantHttpError(status, verified.reason, verified);
     }
     return verified.grant;
+  }
+
+  private activeGrant(leaseId: string, rawToken: string | undefined, use: "ops" | "live" | "cdp" | "files") {
+    const scopes = {
+      ops: ["session"],
+      live: ["live_view"],
+      cdp: ["cdp_owner", "cdp_observer"],
+      files: ["owner_bootstrap", "session"],
+    } as const;
+    const grant = this.verifyGrant(rawToken, leaseId, scopes[use]);
+    const identity = { principalId: grant.principalId, credentialId: grant.grantId };
+    const managed =
+      use === "ops" ? ownedLease(this.ctx, leaseId, grant.principalId) : this.ctx.leases.get(leaseId);
+    if (!managed || managed.principalId !== grant.principalId) {
+      if (use === "live") throw Lease.grantHttpError(401, "lease_not_found", identity);
+      throw new DaemonHttpError(404, "not_found", "lease_not_found", undefined, identity);
+    }
+    if (
+      grant.scope === "cdp_owner" &&
+      (grant.capability !== "full" || managed.capabilityCeiling !== "full")
+    ) {
+      throw Lease.grantHttpError(403, "capability_requires_full", identity);
+    }
+    if (use !== "ops" && Lease.isLeaseEndedOrEnding(managed)) {
+      throw Lease.grantHttpError(410, "lease_ended", identity);
+    }
+    if (!managed.readyLease || !managed.runtime || (use === "ops" && !managed.readySettled)) {
+      throw new DaemonHttpError(409, "lease_not_ready", "lease_still_starting");
+    }
+    const currentGen = this.ctx.generationOf(managed);
+    if (grant.generation !== currentGen) {
+      if (use === "live") throw Lease.grantHttpError(401, "stale_generation", identity);
+      throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
+    }
+    return { managed, runtime: managed.runtime, currentGen, grant };
+  }
+
+  retirement(leaseId: string): Contracts.RetirementReceipt | undefined {
+    const state = this.ctx.leases.get(leaseId)?.state;
+    return state?.kind === "reaped" ? state.receipt : undefined;
   }
 
   async getLeaseStatus(params: {
@@ -140,13 +178,8 @@ export class LeaseAccess {
     if (params.effectRun !== undefined && (params.effectRun.length > 96 || !idempotencyKey)) {
       throw new DaemonHttpError(400, "invalid_argument", "effect_run_requires_idempotency_key");
     }
-    const grant = this.verifyGrant(rawToken, leaseId, ["session"]);
-    const managed = ownedLease(this.ctx, leaseId, grant.principalId);
-    if (!managed.readySettled || !managed.readyLease || !managed.runtime) {
-      throw new DaemonHttpError(409, "lease_not_ready", "lease_still_starting");
-    }
-    const currentGen = this.ctx.generationOf(managed);
-    if (generation !== currentGen || grant.generation !== currentGen) {
+    const { grant, managed, runtime, currentGen } = this.activeGrant(leaseId, rawToken, "ops");
+    if (generation !== currentGen) {
       throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
     }
 
@@ -162,7 +195,7 @@ export class LeaseAccess {
     };
 
     return managed.opLane.dispatch({
-      runtime: managed.runtime,
+      runtime,
       generation,
       grantId: grant.grantId,
       principalId: grant.principalId,
@@ -200,29 +233,10 @@ export class LeaseAccess {
     expiresAtMs: number;
     fps?: number;
   } {
-    const verified = this.ctx.auth.verifyGrant(rawToken, { leaseId, scopes: ["live_view"] });
-    if (!verified.ok) {
-      throw verified.status === 410
-        ? new DaemonHttpError(410, "lease_expired", verified.reason)
-        : new DaemonHttpError(401, "unauthorized", verified.reason);
-    }
-    const { grant } = verified;
-    const managed = this.ctx.leases.get(leaseId);
-    if (!managed || managed.principalId !== grant.principalId) {
-      throw new DaemonHttpError(401, "unauthorized", "lease_not_found");
-    }
-    if (Lease.isLeaseEndedOrEnding(managed)) {
-      throw new DaemonHttpError(410, "lease_expired", "lease_ended");
-    }
-    if (!managed.runtime || !managed.readyLease) {
-      throw new DaemonHttpError(409, "lease_not_ready", "lease_still_starting");
-    }
-    if (grant.generation !== this.ctx.generationOf(managed)) {
-      throw new DaemonHttpError(401, "unauthorized", "stale_generation");
-    }
+    const { grant, managed, runtime } = this.activeGrant(leaseId, rawToken, "live");
     const fps = managed.liveViewFps.get(grant.grantId);
     return {
-      runtime: managed.runtime,
+      runtime,
       grantId: grant.grantId,
       mode: grant.capability === "read" ? "watch" : "interactive",
       expiresAtMs: grant.expiresAtMs,
@@ -235,12 +249,7 @@ export class LeaseAccess {
     rawTicket: string,
   ): Promise<{ gateway: CdpGateway; grant: StoredGrantRecord }> {
     const verified = this.ctx.auth.verifyCdpTicket(rawTicket, { leaseId });
-    if (!verified.ok) {
-      throw Lease.grantHttpError(verified.status, verified.reason, {
-        ...(verified.principalId ? { principalId: verified.principalId } : {}),
-        ...(verified.credentialId ? { credentialId: verified.credentialId } : {}),
-      });
-    }
+    if (!verified.ok) throw Lease.grantHttpError(verified.status, verified.reason, verified);
     return this.getOrCreateCdpGateway(leaseId, verified.grantToken);
   }
 
@@ -248,29 +257,8 @@ export class LeaseAccess {
     leaseId: string,
     rawToken: string,
   ): Promise<{ gateway: CdpGateway; grant: StoredGrantRecord }> {
-    const grant = this.verifyGrant(rawToken, leaseId, ["cdp_owner", "cdp_observer"]);
-    const managed = this.ctx.leases.get(leaseId);
-    if (!managed || managed.principalId !== grant.principalId) {
-      throw new DaemonHttpError(404, "not_found", "lease_not_found");
-    }
-    if (
-      grant.scope === "cdp_owner" &&
-      (grant.capability !== "full" || managed.capabilityCeiling !== "full")
-    ) {
-      throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
-    }
-    if (Lease.isLeaseEndedOrEnding(managed)) {
-      throw new DaemonHttpError(410, "lease_expired", "lease_ended");
-    }
-    const runtime = managed.runtime;
-    if (!managed.control || !managed.readyLease || !runtime) {
-      throw new DaemonHttpError(409, "lease_not_ready", "lease_still_starting");
-    }
-    const currentGen = this.ctx.generationOf(managed);
-    if (grant.generation !== currentGen) {
-      throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
-    }
-
+    const { grant, managed, currentGen } = this.activeGrant(leaseId, rawToken, "cdp");
+    if (!managed.control) throw new DaemonHttpError(409, "lease_not_ready", "lease_still_starting");
     const existing = managed.cdpGateways.get(grant.grantId);
     if (existing) {
       if (!existing.isClosed) {
@@ -319,7 +307,7 @@ export class LeaseAccess {
           const postCheck = recheck();
           if (!postCheck.ok) {
             created.close(closeCodeFor(postCheck.status), postCheck.reason);
-            throw Lease.grantHttpError(postCheck.status, postCheck.reason);
+            throw Lease.grantHttpError(postCheck.status, postCheck.reason, postCheck);
           }
           managed.cdpGateways.set(grant.grantId, created);
           return created;
@@ -339,7 +327,7 @@ export class LeaseAccess {
     }
     const postAwaitCheck = recheck();
     if (!postAwaitCheck.ok) {
-      throw Lease.grantHttpError(postAwaitCheck.status, postAwaitCheck.reason);
+      throw Lease.grantHttpError(postAwaitCheck.status, postAwaitCheck.reason, postAwaitCheck);
     }
     return { gateway: gw, grant };
   }
@@ -350,24 +338,11 @@ export class LeaseAccess {
     rawToken: string | undefined,
     need: "read" | "full",
   ): { managed: Lease.ManagedLease; runtime: RuntimeSession } {
-    const grant = this.verifyGrant(rawToken, leaseId, ["owner_bootstrap", "session"]);
-    const managed = this.ctx.leases.get(leaseId);
-    if (!managed || managed.principalId !== grant.principalId) {
-      throw new DaemonHttpError(404, "not_found", "lease_not_found");
-    }
-    if (Lease.isLeaseEndedOrEnding(managed)) {
-      throw new DaemonHttpError(410, "lease_expired", "lease_ended");
-    }
-    if (!managed.runtime || !managed.readyLease) {
-      throw new DaemonHttpError(409, "lease_not_ready", "lease_still_starting");
-    }
-    if (grant.generation !== this.ctx.generationOf(managed)) {
-      throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
-    }
+    const { grant, managed, runtime } = this.activeGrant(leaseId, rawToken, "files");
     if (need === "full" && (grant.capability !== "full" || managed.capabilityCeiling !== "full")) {
       throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
     }
-    return { managed, runtime: managed.runtime };
+    return { managed, runtime };
   }
 
   listDownloads(leaseId: string, rawToken: string | undefined): LeaseFiles.LeaseDownloadEntry[] {

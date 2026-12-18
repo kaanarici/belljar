@@ -3,47 +3,34 @@ import { randomUUID } from "node:crypto";
 import {
   CATALOG_MIN_CLIENT_VERSION,
   CATALOG_VERSION,
-  CATALOG_VERSION_HEADER,
-  decodeControlRequest,
   decodeCreateLease,
-  decodeRetirementReason,
   HTTP_V1_ROUTES,
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { Server } from "bun";
-import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
-import { handleCdpRoute } from "./cdp-route.ts";
+import { extractBearerToken } from "./auth.ts";
 import { createDaemonSockets, type DaemonWsData } from "./daemon-sockets.ts";
-import { EFFECT_RUN_HEADER, EFFECTS_ROUTE, serveEffectRoute } from "./effect-route.ts";
+import { EFFECTS_ROUTE, serveEffectRoute } from "./effect-route.ts";
 import { DaemonGraduatedReadStore } from "./graduated-reads.ts";
+import { agentOwners, serveLeaseRequest } from "./http-lease-routes.ts";
 import {
   assertAllowedRequestOrigin,
   badRequest,
   closeIfAsked,
   type DaemonHttpServer,
   type DaemonHttpServerOptions,
-  decodeLeaseIdSegment,
-  decodeOpsBodyWithVersion,
-  decodeProfileRequest,
-  decodeStrictBody,
   healthResponse,
   logUnexpectedError,
-  MAX_UPLOAD_JSON_BYTES,
   makeErrorResponse,
   makeJsonResponse,
   parseBoundedWaitMs,
   readBoundedJson,
   recordDaemonHttpDenial,
   refusedCreate,
-  requireBearer,
-  requireIfMatchGeneration,
   splitCreateProfile,
-  throwGrantFailure,
-  type WsOrigin,
 } from "./http-request.ts";
 import { bindDirectory, listResponse } from "./lease-directory.ts";
-import type { DaemonLeaseManager, DrainResult } from "./leases.ts";
-import { handleLiveRoute } from "./live-route.ts";
+import type { DrainResult } from "./leases.ts";
 import { DaemonHttpError } from "./ops.ts";
 import { serveWebhookRoute } from "./webhook-route.ts";
 
@@ -92,7 +79,7 @@ async function serveNodeRequest(
       {
         ok: true,
         state: manager.getNodeState(),
-        activeLeases: manager.activeLeaseCount(),
+        activeLeases: agentOwners.get(manager)?.active ?? manager.activeLeaseCount(),
         outstandingWork: manager.outstandingWorkCount(),
       },
       requestId,
@@ -115,7 +102,13 @@ async function serveNodeRequest(
     if (manager.getHealthState() === "starting") {
       return makeErrorResponse(503, "service_unavailable", requestId, { reason: "sampler_uninitialized" });
     }
-    return makeJsonResponse(200, manager.getCapacity(), requestId);
+    const capacity = manager.getCapacity();
+    const owners = agentOwners.get(manager);
+    return makeJsonResponse(
+      200,
+      owners ? { ...capacity, activeSlots: owners.active, maxActiveSlots: owners.maxOwners } : capacity,
+      requestId,
+    );
   }
 
   if (req.method === "POST" && path === HTTP_V1_ROUTES.leases) {
@@ -152,216 +145,44 @@ async function serveNodeRequest(
   return makeErrorResponse(404, "not_found", requestId, { reason: "route_not_found" });
 }
 
-async function serveLeaseRequest(
-  req: Request,
-  srv: Server<DaemonWsData>,
-  url: URL,
-  { manager, auth, auditLog }: DaemonHttpServerOptions,
-  requestId: string,
-  origin: string,
-  toPublicWsOrigin: WsOrigin,
-) {
-  assertAllowedRequestOrigin(req, origin);
-  const path = url.pathname;
-  const leaseMatch = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
-  if (!leaseMatch?.[1]) throw new DaemonHttpError(404, "not_found", "route_not_found");
-  const leaseId = decodeLeaseIdSegment(leaseMatch[1]);
-  if (!leaseId) throw badRequest("invalid_lease_id");
-  const subPath = leaseMatch[2] ?? "";
-
-  if (req.method === "GET" && subPath === "") {
-    const token = requireBearer(req, "missing_credentials");
-    const apiKey = auth.authenticateRequestActor(req);
-    let grantResult: ReturnType<DaemonAuthStore["verifyGrant"]> | undefined;
-    if (!apiKey) {
-      grantResult = auth.verifyGrant(token, {
-        leaseId,
-        scopes: ["owner_bootstrap", "session", "cdp_owner", "cdp_observer"],
-      });
-      if (!grantResult.ok) throwGrantFailure(grantResult);
-    }
-    const waitMs = parseBoundedWaitMs(url.searchParams.get("waitMs"), 0, WIRE_LIMITS.MAX_GET_WAIT_MS);
-    const includeOwner = url.searchParams.get("include") === "owner";
-    const statusObj = await manager.access.getLeaseStatus({
-      leaseId,
-      ...(apiKey ? { apiKey } : {}),
-      ...(grantResult?.ok ? { grant: grantResult.grant } : {}),
-      waitMs,
-      includeOwner,
-      signal: req.signal,
-    });
-    return makeJsonResponse(200, statusObj, requestId);
-  }
-
-  if (req.method === "DELETE" && subPath === "") {
-    const actor = auth.authenticateRequestActor(req);
-    if (!actor) throw new DaemonHttpError(401, "unauthorized", "invalid_api_key");
-    const generation = requireIfMatchGeneration(req);
-    const reasonRes = decodeRetirementReason(url.searchParams.get("reason"));
-    if (!reasonRes.ok) throw badRequest(reasonRes.reason);
-    const syncRaw = url.searchParams.get("sync");
-    const sync = syncRaw === "1" || syncRaw === "true";
-    const receipt = await manager.deleteLease({
-      leaseId,
-      generation,
-      actor,
-      reason: reasonRes.value,
-      ...(sync ? { sync: true } : {}),
-    });
-    return makeJsonResponse(200, receipt, requestId);
-  }
-
-  if (req.method === "POST" && subPath === "/control") {
-    const verified = auth.verifyGrant(extractBearerToken(req), {
-      leaseId,
-      scopes: ["owner_bootstrap", "session"],
-    });
-    if (!verified.ok) throwGrantFailure(verified);
-    const generation = requireIfMatchGeneration(req);
-    const decoded = decodeControlRequest(await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
-    if (!decoded.ok) throw badRequest(decoded.reason);
-    const idempotencyKey = req.headers.get("idempotency-key")?.trim() || undefined;
-    const result = await manager.access.handleControl({
-      leaseId,
-      generation,
-      grant: verified.grant,
-      request: decoded.value,
-      publicOrigin: origin,
-      ...(idempotencyKey ? { idempotencyKey } : {}),
-    });
-    if (result.status === 204) {
-      return new Response(null, {
-        status: 204,
-        headers: { "x-request-id": requestId, "cache-control": "no-store" },
-      });
-    }
-    return makeJsonResponse(result.status, result.reply, requestId);
-  }
-
-  if (req.method === "POST" && subPath === "/ops") {
-    const token = requireBearer(req);
-    const verified = auth.verifyGrant(token, { leaseId, scopes: ["session"] });
-    if (!verified.ok) throwGrantFailure(verified);
-    const generation = requireIfMatchGeneration(req);
-    const rawBody = await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES);
-    const { request, negotiatedVersion } = decodeOpsBodyWithVersion(req, rawBody);
-    const idempotencyKey = req.headers.get("idempotency-key")?.trim() || undefined;
-    const omitState = req.headers.get("x-belljar-state") === "none";
-    const effectRun = req.headers.get(EFFECT_RUN_HEADER)?.trim() || undefined;
-    const reply = await manager.access.dispatchOp({
-      leaseId,
-      generation,
-      rawToken: token,
-      request,
-      ...(idempotencyKey ? { idempotencyKey } : {}),
-      ...(negotiatedVersion ? { clientVersion: negotiatedVersion } : {}),
-      ...(omitState ? { omitState: true } : {}),
-      ...(auditLog ? { auditLog } : {}),
-      ...(effectRun ? { effectRun } : {}),
-    });
-    return makeJsonResponse(200, reply, requestId, {
-      ...(negotiatedVersion ? { [CATALOG_VERSION_HEADER]: negotiatedVersion } : {}),
-      ...manager.webhooks.handoff(verified.grant.principalId, leaseId, request.op, reply),
-    });
-  }
-
-  return serveLeaseResource(req, srv, url, leaseId, subPath, origin, manager, requestId, toPublicWsOrigin);
-}
-async function serveLeaseResource(
-  req: Request,
-  srv: Server<DaemonWsData>,
-  url: URL,
-  leaseId: string,
-  subPath: string,
-  serverOrigin: string,
-  manager: DaemonLeaseManager,
-  requestId: string,
-  toPublicWsOrigin: WsOrigin,
-) {
-  // 8. Lease-scoped files: downloads (read), uploads and encrypted profile save (full)
-  if (req.method === "GET" && subPath === "/downloads") {
-    const downloads = manager.access.listDownloads(leaseId, extractBearerToken(req));
-    return makeJsonResponse(200, { downloads }, requestId);
-  }
-  if (req.method === "GET" && subPath.startsWith("/downloads/")) {
-    let filename: string;
-    try {
-      filename = decodeURIComponent(subPath.slice("/downloads/".length));
-    } catch {
-      throw badRequest("invalid_filename");
-    }
-    const file = manager.access.resolveDownload(leaseId, extractBearerToken(req), filename);
-    return new Response(Bun.file(file.path), {
-      status: 200,
-      headers: {
-        "content-type": "application/octet-stream",
-        "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
-        "content-length": String(file.bytes),
-        "x-content-type-options": "nosniff",
-        "cache-control": "no-store",
-        "x-request-id": requestId,
-      },
-    });
-  }
-  if (req.method === "POST" && subPath === "/uploads") {
-    const token = extractBearerToken(req);
-    manager.access.authorizeLeaseFiles(leaseId, token, "full");
-    const body = decodeStrictBody(await readBoundedJson(req, MAX_UPLOAD_JSON_BYTES), [
-      "filename",
-      "contentBase64",
-    ]);
-    if (typeof body.filename !== "string") throw badRequest("invalid_filename");
-    if (typeof body.contentBase64 !== "string") throw badRequest("invalid_base64");
-    const receipt = manager.access.writeUpload(leaseId, token, body.filename, body.contentBase64);
-    return makeJsonResponse(201, receipt, requestId);
-  }
-  if (req.method === "POST" && subPath === "/profile/save") {
-    const token = extractBearerToken(req);
-    const body = decodeStrictBody(await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES), [
-      "profileId",
-      "allowedOrigins",
-      "expectedVersion",
-    ]);
-    const { expectedVersion } = body;
-    if (
-      expectedVersion !== undefined &&
-      (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0)
-    ) {
-      throw badRequest("invalid_expectedVersion");
-    }
-    const metadata = await manager.access.saveProfile(leaseId, token, {
-      ...decodeProfileRequest(body.profileId, body.allowedOrigins),
-      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-    });
-    return makeJsonResponse(200, metadata, requestId);
-  }
-
-  // 9. Embeddable live view: page, SSE frames, single frame, interactive input
-  if (subPath === "/live" || subPath.startsWith("/live/")) {
-    return await handleLiveRoute(req, subPath, leaseId, manager, requestId);
-  }
-
-  // 10. CDP Discovery & WebSocket Upgrade (shared discovery normalizer + loopback tickets)
-  const serverHost = new URL(serverOrigin).hostname;
-  const cdp = await handleCdpRoute(
-    req,
-    srv,
-    url,
-    leaseId,
-    subPath,
-    serverHost,
-    manager,
-    requestId,
-    toPublicWsOrigin,
-  );
-  if (cdp !== null) return cdp;
-
-  return makeErrorResponse(404, "not_found", requestId, { reason: "route_not_found" });
-}
 export type DaemonHttpOptions = DaemonHttpServerOptions & {
   graduatedReads?: DaemonGraduatedReadStore;
   allowLoopbackGraduatedReads?: boolean;
 };
+export function isRecordingExport(method: string, path: string): boolean {
+  return method === "GET" && /^\/v1\/leases\/[^/]+\/live\/recording\/export$/.test(path);
+}
+
+// Bun 1.4.4 ignores per-request timeout overrides on Unix sockets. Use the same handler
+// on a lazy export-only listener so the standard idle limit still protects other routes.
+const exportListeners = new WeakMap<DaemonHttpServerOptions["manager"], () => string>();
+export function recordingSocket(server: DaemonHttpServer): string {
+  const listen = exportListeners.get(server.manager);
+  if (!listen) throw new Error("owner_export_unavailable");
+  return listen();
+}
+
+function listenForExports(
+  path: string,
+  serve: (req: Request, srv: Server<DaemonWsData>) => Promise<Response | undefined>,
+) {
+  // Bun's UnixServeOptions omits idleTimeout even though the Unix listener honors it.
+  const bind = { unix: path, idleTimeout: 0 } satisfies Bun.Serve.UnixServeOptions<DaemonWsData> & {
+    idleTimeout: number;
+  };
+  return Bun.serve<DaemonWsData>({
+    ...(bind as Bun.Serve.UnixServeOptions<DaemonWsData>),
+    async fetch(req, srv) {
+      if (!isRecordingExport(req.method, new URL(req.url).pathname))
+        return new Response(null, { status: 404 });
+      const response = await serve(req, srv);
+      if (!response) throw new Error("missing_recording_response");
+      response.headers.set("connection", "close");
+      return response;
+    },
+  });
+}
+
 export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpServer {
   const hostname = options.hostname ?? "127.0.0.1";
   const reads =
@@ -400,12 +221,22 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
     websocket: sockets.websocket,
   });
 
+  let exports: Server<DaemonWsData> | undefined;
+  if (options.unix && !options.refuseCreates) {
+    const path = `${options.unix}.e`;
+    exportListeners.set(manager, () => {
+      exports ??= listenForExports(path, serve);
+      return path;
+    });
+  }
+
   async function serve(req: Request, srv: Server<DaemonWsData>): Promise<Response | undefined> {
     const requestId = randomUUID();
     inFlightRequests += 1;
     lastActivityAtMs = Date.now();
     try {
       const url = new URL(req.url);
+      if (isRecordingExport(req.method, url.pathname)) srv.timeout(req, 0);
       if (/^\/v1\/webhooks(?:\/|$)/.test(url.pathname))
         return await serveWebhookRoute(req, options, requestId, origin);
       const graduated = await reads.handle(req, url.pathname, auth, requestId);
@@ -451,6 +282,8 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
     }
     closePromise = (async () => {
       const result = await manager.drain(graceMs);
+      exportListeners.delete(manager);
+      exports?.stop(true);
       server.stop(true);
       return result;
     })();

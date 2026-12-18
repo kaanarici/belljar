@@ -8,8 +8,10 @@ import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { debuglog } from "node:util";
+import type { RetirementReceipt } from "@belljar/contracts";
 import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
 import { adoptFd, loadFdPass } from "./fdpass.ts";
+import { recordingSocket } from "./http.ts";
 import {
   type Bell,
   connectUpstream,
@@ -44,6 +46,7 @@ export interface OwnerRecord {
   principalId?: string;
   labels?: Record<string, string>;
   retired?: boolean;
+  retirement?: RetirementReceipt;
   createKey?: string;
   startedAtMs: number;
 }
@@ -67,6 +70,8 @@ export interface Tombstone {
   slot: string;
   leaseId?: string;
   createKey?: string;
+  principalId?: string;
+  retirement?: RetirementReceipt;
   reason: "lost" | "ended";
   atMs: number;
 }
@@ -75,17 +80,33 @@ const TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
 
 export function writeTombstone(dir: string, t: Omit<Tombstone, "atMs">): void {
   if (!t.leaseId && !t.createKey) return;
+  const path = join(dir, `${t.slot}.tomb`);
+  const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(
-    join(dir, `${t.slot}.tomb`),
+    tmp,
     JSON.stringify({
       slot: t.slot,
       leaseId: t.leaseId,
       createKey: t.createKey,
       reason: t.reason,
+      principalId: t.principalId,
+      retirement: t.retirement,
       atMs: Date.now(),
     }),
     { mode: 0o600 },
   );
+  renameSync(tmp, path);
+}
+
+export function readTombstone(dir: string, slot: string): Tombstone | undefined {
+  const path = join(dir, `${slot}.tomb`);
+  try {
+    const t = JSON.parse(readFileSync(path, "utf8")) as Tombstone;
+    if (Date.now() - t.atMs <= TOMBSTONE_TTL_MS) return t;
+    rmSync(path, { force: true });
+  } catch (error) {
+    debuglog("belljar")(`tombstone ${slot} unreadable: ${String(error)}`);
+  }
 }
 
 /** Reads tombstones, deleting those older than a day. */
@@ -93,19 +114,14 @@ export function readTombstones(dir: string): Tombstone[] {
   const out: Tombstone[] = [];
   for (const name of readdirSync(dir)) {
     if (!name.endsWith(".tomb")) continue;
-    try {
-      const t = JSON.parse(readFileSync(join(dir, name), "utf8")) as Tombstone;
-      if (Date.now() - t.atMs > TOMBSTONE_TTL_MS) rmSync(join(dir, name), { force: true });
-      else out.push(t);
-    } catch (error) {
-      debuglog("belljar")(`tombstone ${name} unreadable: ${String(error)}`);
-    }
+    const t = readTombstone(dir, name.slice(0, -5));
+    if (t) out.push(t);
   }
   return out;
 }
 
 export function removeOwnerFiles(dir: string, slot: string): void {
-  for (const suffix of [".json", ".r", ".b", ".h", ".log"])
+  for (const suffix of [".json", ".r", ".b", ".h", ".h.e", ".log"])
     rmSync(join(dir, `${slot}${suffix}`), { force: true });
 }
 
@@ -114,6 +130,7 @@ export async function runOwner(params: {
   slot: string;
   origin: string;
   daemon: CreateDaemonOptions;
+  maxLingerMs?: number;
 }): Promise<number> {
   const { dir, slot, origin } = params;
   const fp = await loadFdPass();
@@ -137,6 +154,7 @@ export async function runOwner(params: {
     finish = resolve;
   });
 
+  writeRecord();
   const server = startDaemon({
     ...params.daemon,
     unix: `${base}.h`,
@@ -163,13 +181,18 @@ export async function runOwner(params: {
   };
 
   // Release admission independently of process exit. The retiring owner can still flush its receipt.
+  let linger: ReturnType<typeof setTimeout> | undefined;
   server.manager.onLeaseRetired((leaseId) => {
-    if (leaseId !== record.leaseId) return;
+    if (leaseId !== record.leaseId || record.retired) return;
     record.retired = true;
-    for (const bell of bells) bell.send({ t: "retired", leaseId });
+    linger = setTimeout(finish, params.maxLingerMs ?? (params.daemon.drainGraceMs ?? 30_000) + 5_000);
+    record.retirement = server.manager.access.retirement(leaseId);
+    writeRecord();
+    writeTombstone(dir, { ...record, reason: "ended" });
+    for (const bell of bells) bell.send({ t: "retired", leaseId, retirement: record.retirement });
   });
 
-  const adopt = (fd: number, prefix: Uint8Array) => {
+  const adopt = (fd: number, prefix: Uint8Array, recording: boolean) => {
     if (process.env.BELLJAR_AGENT_DEBUG) console.error(JSON.stringify({ t: Date.now(), event: "adopt", fd }));
     const relay = new Relay();
     relay.push(0, prefix);
@@ -179,7 +202,12 @@ export async function runOwner(params: {
         relay.shut();
       },
     );
-    connectUpstream(relay, `${base}.h`);
+    try {
+      connectUpstream(relay, recording ? recordingSocket(server) : `${base}.h`);
+    } catch (error) {
+      console.error(JSON.stringify({ event: "owner_upstream_failed", error: String(error) }));
+      relay.shut();
+    }
   };
 
   const drain = () => {
@@ -191,7 +219,7 @@ export async function runOwner(params: {
           if (typeof msg.id === "string") {
             for (const bell of bells) bell.send({ t: "received", id: msg.id });
           }
-          adopt(fd, Buffer.from(String(msg.prefix ?? ""), "base64"));
+          adopt(fd, Buffer.from(String(msg.prefix ?? ""), "base64"), msg.recording === true);
         } else {
           if (fd !== undefined) fp.close(fd);
           if (msg.t === "listener") ch.send({ t: "listener", origin }, [OWNER_LISTENER_FD]);
@@ -229,11 +257,15 @@ export async function runOwner(params: {
         void server.drain(Number(msg.graceMs ?? 5_000)).finally(finish);
       }
     },
-    onBellClose: (bell) => void bells.delete(bell),
+    onBellClose(bell) {
+      bells.delete(bell);
+      drain();
+    },
   });
-  writeRecord();
-
   await finished;
+  clearTimeout(linger);
+  void server.close();
+  for (const ch of channels) ch.close();
   // Tombstone, then remove the record: a successor that still saw the record would count this lease as lost.
   writeTombstone(dir, { ...record, reason: "ended" });
   removeOwnerFiles(dir, slot);

@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // The agent front: owns the public listener and routes each accepted connection by its request head.
-// Lease-scoped connections go to the lease's owner process over SCM_RIGHTS with the bytes already read;
+// Lease-scoped connections go to the lease's owner process over SCM_RIGHTS with the request still on the socket;
 // keyed creates go to a new owner; everything else is relayed to the agent's own server on a unix socket.
-// On boot it takes the listener from a running agent (planned restart) or from any owner (after a crash),
+// On boot it takes the listener from a running agent (planned restart) or from an owner (after a crash),
 // adopts the owners it finds, and tells the old agent to retire without touching them.
 
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { HTTP_V1_ROUTES, hashScopedToken, matchCdpDiscoveryPath } from "@belljar/contracts";
 import { extractBearerToken } from "./auth.ts";
 import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
 import { type FdPass, loadFdPass } from "./fdpass.ts";
+import { isRecordingExport } from "./http.ts";
+import { agentOwners } from "./http-lease-routes.ts";
 import type { DaemonHttpServer } from "./http-request.ts";
 import { makeErrorResponse } from "./http-request.ts";
 import { agentDebug, askListener, type Debug, type Owner, OwnerRegistry } from "./owner-registry.ts";
@@ -58,19 +60,12 @@ interface Head {
 }
 
 type FrontData = {
-  parts: Uint8Array[];
-  size: number;
-  routing: boolean;
   /** Handed to an owner, relayed or answered; until then a retiring agent must not exit. */
   settled?: boolean;
+  recording?: boolean;
   relay?: Relay;
-  timer?: ReturnType<typeof setTimeout>;
 };
 type FrontSocket = Bun.Socket<FrontData>;
-
-function concat(parts: readonly Uint8Array[]): Uint8Array {
-  return parts.length === 1 ? (parts[0] as Uint8Array) : Buffer.concat(parts);
-}
 
 function parseHead(buf: Uint8Array): Head | null {
   const text = Buffer.from(buf.subarray(0, MAX_HEAD_BYTES)).toString("latin1");
@@ -107,6 +102,7 @@ function parseHead(buf: Uint8Array): Head | null {
 const STATUS_TEXT: Record<number, string> = {
   200: "OK",
   410: "Gone",
+  413: "Payload Too Large",
   429: "Too Many Requests",
   503: "Service Unavailable",
 };
@@ -114,7 +110,7 @@ const STATUS_TEXT: Record<number, string> = {
 async function writeError(
   sock: FrontSocket,
   status: number,
-  code: "capacity_refused" | "lease_lost" | "service_unavailable",
+  code: "payload_too_large" | "capacity_refused" | "lease_lost" | "service_unavailable",
   reason: string,
   retryAfterMs?: number,
 ): Promise<void> {
@@ -155,7 +151,6 @@ class Front {
     private readonly fp: FdPass,
     private readonly owners: OwnerRegistry,
     private readonly httpPath: string,
-    private readonly maxOwners: number,
     private readonly debug: Debug,
   ) {}
 
@@ -166,39 +161,45 @@ class Front {
   readonly handlers: Bun.SocketHandler<FrontData> = {
     open: (s) => {
       // Listener `data` is one shared object, so each connection gets its own state here.
-      s.data = { parts: [], size: 0, routing: false };
+      s.data = {};
       this.unsettled += 1;
-      s.data.timer = setTimeout(() => {
-        if (!s.data.routing && !s.data.relay) s.end();
-      }, HEAD_TIMEOUT_MS);
+      // A single Bun data callback may contain a whole upload. Peek without consuming
+      // anything so SCM_RIGHTS transfers the original stream with a zero-byte prefix.
+      s.pause();
+      void this.readHead(s).catch((error) => {
+        this.debug("route_error", { error: String(error) });
+        s.end();
+      });
     },
-    data: (s, chunk) => {
-      if (s.data.relay) {
-        s.data.relay.push(0, chunk);
-        return;
-      }
-      s.data.parts.push(chunk.slice());
-      s.data.size += chunk.length;
-      if (s.data.routing) return;
-      const head = parseHead(concat(s.data.parts));
-      if (!head && s.data.size < MAX_HEAD_BYTES) return;
-      s.data.routing = true;
-      clearTimeout(s.data.timer);
-      void this.readyP
-        .then(() => this.route(s, head))
-        .catch((error) => {
-          this.debug("route_error", { error: String(error) });
-          s.end();
-        });
-    },
+    data: (s, chunk) => s.data.relay?.push(0, chunk),
     drain: (s) => s.data.relay?.flush(0),
     close: (s) => {
       this.settle(s);
-      clearTimeout(s.data.timer);
       s.data.relay?.closed(0);
     },
     error: (s) => s.data.relay?.closed(0),
   };
+
+  private async readHead(s: FrontSocket): Promise<void> {
+    const deadline = Date.now() + HEAD_TIMEOUT_MS;
+    let delay = 1;
+    while (!s.data.settled && Date.now() < deadline) {
+      const bytes = this.fp.peek(socketFd(s), MAX_HEAD_BYTES);
+      if (bytes?.length === 0) break;
+      const head = bytes && parseHead(bytes);
+      if (head) {
+        await this.readyP;
+        if (!s.data.settled) return this.route(s, head);
+        return;
+      }
+      if (bytes?.length === MAX_HEAD_BYTES) {
+        return writeError(s, 413, "payload_too_large", "request_head_too_large");
+      }
+      await Bun.sleep(delay);
+      delay = Math.min(50, delay * 2);
+    }
+    if (!s.data.settled) s.end();
+  }
 
   private settle(s: FrontSocket): void {
     if (s.data.settled) return;
@@ -208,18 +209,17 @@ class Front {
 
   private handoff(s: FrontSocket, owner: Owner): void | Promise<void> {
     if (s.data.settled) return;
-    if (!owner.client.canHandoff(4 * Math.ceil(s.data.size / 3))) {
+    if (!owner.client.canHandoff(0)) {
       return writeError(s, 503, "service_unavailable", "owner_handoff_busy", 1_000);
     }
     this.settle(s);
-    const prefix = Buffer.from(concat(s.data.parts)).toString("base64");
     const fd = this.fp.dup(socketFd(s));
-    s.data.parts = [];
     s.close();
-    owner.client.handoff(prefix, fd);
+    owner.client.handoff("", fd, s.data.recording);
   }
 
   private relayLocal(s: FrontSocket): void {
+    if (s.data.settled) return;
     this.settle(s);
     this.localRelays += 1;
     const relay = new Relay(() => {
@@ -227,14 +227,12 @@ class Front {
     });
     s.data.relay = relay;
     relay.attach(0, s as unknown as Bun.Socket<RelayData>);
-    relay.push(0, concat(s.data.parts));
-    s.data.parts = [];
+    s.resume();
     connectUpstream(relay, this.httpPath);
   }
 
-  private async route(s: FrontSocket, head: Head | null): Promise<void> {
-    this.debug("route", { method: head?.method, path: head?.path });
-    if (!head) return this.relayLocal(s);
+  private async route(s: FrontSocket, head: Head): Promise<void> {
+    this.debug("route", { method: head.method, path: head.path });
     // Answer from the same live manager without a second socket between accept and reply.
     if (head.method === "GET" && head.path === HTTP_V1_ROUTES.health) {
       return writeResponse(s, this.server.health());
@@ -242,15 +240,18 @@ class Front {
     const lease = /^\/v1\/leases\/([^/]+)(?:\/|$)/.exec(head.path);
     if (lease?.[1]) {
       // A valid ticket on the wrong lease must be checked by its issuer, not mistaken for an unknown one.
+      if (isRecordingExport(head.method, head.path)) s.data.recording = true;
       const hash = head.ticketHash;
       const issuer = hash && this.owners.all().find((owner) => owner.tickets.active(hash));
-      return issuer ? this.handoff(s, issuer) : this.routeLease(s, lease[1]);
+      const replay =
+        (head.method === "GET" || head.method === "DELETE") && head.path === `/v1/leases/${lease[1]}`;
+      return issuer ? this.handoff(s, issuer) : this.routeLease(s, lease[1], replay);
     }
     if (head.method === "POST" && head.path === "/v1/leases") return this.routeCreate(s, head);
     return this.relayLocal(s);
   }
 
-  private async routeLease(s: FrontSocket, segment: string): Promise<void> {
+  private async routeLease(s: FrontSocket, segment: string, replay: boolean): Promise<void> {
     let leaseId: string;
     try {
       leaseId = decodeURIComponent(segment);
@@ -259,7 +260,10 @@ class Front {
     }
     const owner = await this.owners.find(leaseId);
     if (owner) return this.handoff(s, owner);
+    if (this.owners.leaseUnavailable(leaseId))
+      return writeError(s, 503, "service_unavailable", "owner_unreachable", 1000);
     const gone = this.owners.gone(leaseId);
+    if (replay && gone === "ended" && this.owners.hasReceipt(leaseId)) return this.relayLocal(s);
     if (gone) return writeError(s, 410, "lease_lost", gone === "lost" ? "owner_lost" : "lease_ended");
     return this.relayLocal(s);
   }
@@ -273,10 +277,16 @@ class Front {
     // Unauthenticated or unkeyed creates get the normal 401/400 from the agent's own server.
     if (!actor || !idem || idem.length > 256) return this.relayLocal(s);
     const key = `${actor.principalId}\u0000${actor.keyId}\u0000${idem}`;
+    await this.owners.recover();
+    if (this.owners.keyUnavailable(key))
+      return writeError(s, 503, "service_unavailable", "owner_unreachable", 1000);
     const existing = this.owners.keyOwner(key);
     if (existing) return this.handoff(s, existing);
     if (this.owners.keyEnded(key)) return writeError(s, 410, "lease_lost", "create_key_owner_ended");
-    if (!this.owners.keyPending(key) && this.owners.occupied >= this.maxOwners) {
+    if (this.owners.stopping || this.server.manager.getNodeState() !== "healthy") {
+      return writeError(s, 503, "service_unavailable", "host_draining", 1_000);
+    }
+    if (!this.owners.keyPending(key) && this.owners.occupied >= this.owners.maxOwners) {
       return writeError(s, 429, "capacity_refused", "host_capacity_exhausted", 1_000);
     }
     try {
@@ -288,7 +298,7 @@ class Front {
   }
 }
 
-/** The listener from the agent being replaced, else from any live owner; null means bind a fresh one. */
+/** The listener from the agent being replaced, else from a live owner; null means bind a fresh one. */
 async function inheritListener(agentBase: string, owners: OwnerRegistry, debug: Debug) {
   let oldAgent: ControlClient | undefined;
   try {
@@ -311,10 +321,8 @@ async function inheritListener(agentBase: string, owners: OwnerRegistry, debug: 
 
 function sweepAgentSockets(dir: string): void {
   for (const name of readdirSync(dir)) {
-    const match = /^[ag]([1-9]\d*)\.h$/.exec(name);
+    const match = /^g([1-9]\d*)\.h$/.exec(name);
     if (!match) continue;
-    // Legacy a<pid>.h can also name an eight-hex-digit owner. Never unlink its HTTP socket.
-    if (name.startsWith("a") && existsSync(join(dir, `${name.slice(0, -2)}.json`))) continue;
     const path = join(dir, name);
     try {
       process.kill(Number(match[1]), 0);
@@ -335,10 +343,15 @@ export async function startAgent(options: AgentOptions): Promise<Agent> {
   const fp = await loadFdPass();
   const debug = agentDebug(dir);
   const agentBase = join(dir, "agent");
-  const owners = new OwnerRegistry(dir, debug, { command: options.ownerCommand, env: options.ownerEnv });
+  const owners = new OwnerRegistry(
+    dir,
+    debug,
+    { command: options.ownerCommand, env: options.ownerEnv },
+    options.maxOwners,
+  );
   sweepAgentSockets(dir);
   const httpPath = join(dir, `g${process.pid}.h`);
-  const front = new Front(fp, owners, httpPath, options.maxOwners, debug);
+  const front = new Front(fp, owners, httpPath, debug);
 
   // 1. The listener. Owners keep a copy, so after a crash the port and its accept queue survive.
   const inherited = await inheritListener(agentBase, owners, debug);
@@ -381,6 +394,11 @@ export async function startAgent(options: AgentOptions): Promise<Agent> {
     onIdleShutdown: exit,
   });
 
+  const { manager } = front.server;
+  agentOwners.set(manager, owners);
+  const snapshot = manager.getMetricsSnapshot.bind(manager);
+  manager.getMetricsSnapshot = () => ({ ...snapshot(), activeLeases: owners.active });
+
   // 3. Adopt surviving owners, then answer the next successor.
   const adopted = await owners.scan();
   debug("ready", { source: inherited.source, adopted, origin });
@@ -418,6 +436,7 @@ export async function startAgent(options: AgentOptions): Promise<Agent> {
     exit();
   };
   const control = await serveControl(agentBase, {
+    onBellClose: drainRaw,
     onRaw(ch) {
       rawChannels.add(ch);
       drainRaw();
