@@ -1,6 +1,6 @@
 # Belljar Go SDK
 
-Generated Go client for Belljar's unified operation catalog (`snapshot` and `watch`).
+Go client for Belljar sessions, covering the unified operation catalog (`snapshot` and `watch`), navigation, actions, tabs, screenshots, human handoff, downloads and uploads, encrypted profiles, live view grants, and CDP endpoint grants.
 Zero third-party runtime dependencies (Go 1.22+ standard library only).
 
 ## Install
@@ -44,6 +44,18 @@ func main() {
 	}
 	fmt.Println(snap["tree"])
 
+	// Tabs and screenshots
+	tab2, err := session.OpenTab(ctx, "https://example.com/about")
+	if err != nil {
+		log.Fatal(err)
+	}
+	shot, err := session.Screenshot(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(shot.Format, shot.Bytes, shot.SHA256)
+	_ = session.CloseTab(ctx, tab2.TargetID)
+
 	initial, err := session.WatchPoll(ctx, belljar.WatchCatalogInput{After: belljar.Ptr(0), WaitMs: belljar.Ptr(0)})
 	if err != nil {
 		log.Fatal(err)
@@ -52,11 +64,36 @@ func main() {
 }
 ```
 
-For an explicit daemon or routed fleet endpoint:
+For an explicit daemon or routed fleet endpoint (with profiles, files, handoff, live view, and CDP grants):
 
 ```go
 browser := belljar.CreateBrowser(belljar.Options{
 	Endpoint: "http://127.0.0.1:8787",
 	APIKey:   "...",
 })
+defer browser.Close()
+
+session, err := browser.Open(ctx, belljar.OpenOptions{
+	Allow: []string{"https://example.com"},
+	Profile: &belljar.ProfileOptions{
+		ProfileID:      "acct",
+		AllowedOrigins: []string{"https://example.com"},
+	},
+})
+if err != nil {
+	log.Fatal(err)
+}
+defer session.Close(ctx, "client_ended")
+
+_, _ = session.Upload(ctx, "hello.txt", []byte("hello"))
+_, _ = session.SaveProfile(ctx, belljar.SaveProfileOptions{
+	ProfileID:      "acct",
+	AllowedOrigins: []string{"https://example.com"},
+})
+live, _ := session.CreateLiveViewGrant(ctx, belljar.LiveViewGrantOptions{Mode: "watch", TTLMs: 30_000})
+_, _ = session.FetchLiveFrame(ctx, live.Token)
+cdp, _ := session.CreateCdpGrant(ctx, belljar.CdpGrantOptions{Scope: "cdp_owner", TTLMs: 30_000})
+fmt.Println(cdp.DiscoveryURL, cdp.WSURL)
+_, _ = session.PauseHandoff(ctx, "manual")
+_, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
 ```

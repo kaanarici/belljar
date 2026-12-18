@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 import time
 import urllib.parse
@@ -12,6 +14,7 @@ from ._generated import CatalogClient
 from ._generated.v1_0 import CatalogClientV10
 from .errors import BelljarHttpError
 from .transport import (
+    DEFAULT_MAX_DOWNLOAD_BYTES,
     HttpClient,
     HttpSessionTransport,
     ResolvedEndpoint,
@@ -19,6 +22,25 @@ from .transport import (
     is_loopback_host,
     resolve_or_start_local_daemon,
     stop_local_daemon,
+)
+from .types import (
+    CdpCompatibility,
+    CdpGrant,
+    CdpScope,
+    DownloadEntry,
+    HandoffCancelResult,
+    HandoffDetection,
+    HandoffPauseResult,
+    HandoffReason,
+    HandoffResumeResult,
+    LiveViewGrant,
+    LiveViewMode,
+    LoopbackCdpTicket,
+    ProfileMetadata,
+    ProfileOptions,
+    ScreenshotResult,
+    TabInfo,
+    UploadReceipt,
 )
 
 
@@ -39,6 +61,55 @@ def _split_egress(allow: Sequence[str] | None, egress: dict[str, Any] | None) ->
         if loopback:
             out["allowLoopbackOrigins"] = loopback
     return out if out else None
+
+
+def _resolve_profile_fields(
+    profile: str | ProfileOptions | dict[str, Any] | None,
+    profile_allowed_origins: Sequence[str] | None,
+) -> dict[str, Any]:
+    if profile is None:
+        if profile_allowed_origins is not None:
+            raise ValueError("profile_allowed_origins requires profile")
+        return {}
+    profile_id: str | None = None
+    origins: Sequence[str] | None = profile_allowed_origins
+    if isinstance(profile, str):
+        profile_id = profile
+    elif isinstance(profile, ProfileOptions):
+        profile_id = profile.profile_id
+        if origins is None:
+            origins = profile.allowed_origins
+    elif isinstance(profile, dict):
+        raw_id = profile.get("profileId", profile.get("profile_id"))
+        profile_id = raw_id if isinstance(raw_id, str) else None
+        if origins is None:
+            raw_origins = profile.get(
+                "allowedOrigins",
+                profile.get("allowed_origins", profile.get("profileAllowedOrigins")),
+            )
+            if isinstance(raw_origins, Sequence) and not isinstance(raw_origins, (str, bytes)):
+                origins = raw_origins
+    else:
+        raise TypeError("profile must be a str, ProfileOptions, or dict")
+    if not profile_id:
+        raise ValueError("profile must specify a non-empty profile_id")
+    out: dict[str, Any] = {"profileId": profile_id}
+    if origins is not None:
+        out["profileAllowedOrigins"] = list(origins)
+    return out
+
+
+def _origin_from_url(raw_url: str, fallback: str) -> str:
+    parsed = urllib.parse.urlsplit(raw_url)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return fallback
+
+
+def _ws_origin_from_http(http_origin: str) -> str:
+    parsed = urllib.parse.urlsplit(http_origin)
+    ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+    return f"{ws_scheme}://{parsed.netloc}"
 
 
 class BrowserSession:
@@ -99,6 +170,260 @@ class BrowserSession:
             cursor = int(reply.get("cursor", cursor))
             for event in reply.get("events", []):
                 yield event
+
+    def list_tabs(self) -> list[TabInfo]:
+        raw = self.transport.call_op("tabList", {})
+        if not isinstance(raw, list):
+            return []
+        return [TabInfo.from_wire(item) for item in raw if isinstance(item, dict)]
+
+    def tabs(self) -> list[TabInfo]:
+        return self.list_tabs()
+
+    def open_tab(self, url: str | None = None) -> TabInfo:
+        args: dict[str, Any] = {"url": url} if url is not None else {}
+        raw = self.transport.call_op("tabOpen", args, idempotency_key=str(uuid.uuid4()))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Unexpected tabOpen reply: {raw!r}")
+        return TabInfo.from_wire(raw)
+
+    def switch_tab(self, target_id: str) -> TabInfo:
+        raw = self.transport.call_op("tabSwitch", {"targetId": target_id}, idempotency_key=str(uuid.uuid4()))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Unexpected tabSwitch reply: {raw!r}")
+        return TabInfo.from_wire(raw)
+
+    def close_tab(self, target_id: str) -> None:
+        self.transport.call_op("tabClose", {"targetId": target_id}, idempotency_key=str(uuid.uuid4()))
+
+    def screenshot(self) -> ScreenshotResult:
+        raw, meta = self.transport.call_op_envelope("controlScreenshot", {})
+        b64 = raw.get("base64") if isinstance(raw, dict) else None
+        if not isinstance(b64, str) or not b64:
+            raise ValueError("Missing base64 image payload in controlScreenshot reply")
+        try:
+            image_bytes = base64.b64decode(b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Invalid base64 image payload in controlScreenshot reply") from exc
+        return ScreenshotResult.from_bytes(image_bytes, meta=meta)
+
+    def detect_handoff(self) -> HandoffDetection:
+        raw = self.transport.call_op("handoffDetect", {})
+        if not isinstance(raw, dict):
+            raise ValueError(f"Unexpected handoffDetect reply: {raw!r}")
+        return HandoffDetection.from_wire(raw)
+
+    def pause_handoff(self, *, reason: HandoffReason = "manual") -> HandoffPauseResult:
+        args: dict[str, Any] = {"reason": reason}
+        raw = self.transport.call_op("handoffPause", args, idempotency_key=str(uuid.uuid4()))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Unexpected handoffPause reply: {raw!r}")
+        return HandoffPauseResult.from_wire(raw)
+
+    def resume_handoff(
+        self,
+        *,
+        reviewed: bool = False,
+        updated_state: dict[str, Any] | None = None,
+    ) -> HandoffResumeResult:
+        args: dict[str, Any] = {}
+        if reviewed:
+            args["reviewed"] = True
+        if updated_state is not None:
+            args["updatedState"] = updated_state
+        raw = self.transport.call_op("handoffResume", args, idempotency_key=str(uuid.uuid4()))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Unexpected handoffResume reply: {raw!r}")
+        return HandoffResumeResult.from_wire(raw)
+
+    def cancel_handoff(self) -> HandoffCancelResult:
+        raw = self.transport.call_op("handoffCancel", {}, idempotency_key=str(uuid.uuid4()))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Unexpected handoffCancel reply: {raw!r}")
+        return HandoffCancelResult.from_wire(raw)
+
+    def list_downloads(self) -> list[DownloadEntry]:
+        _, data, _ = self.transport.request_lease_json("GET", "/downloads", timeout=20.0)
+        raw_list = data.get("downloads") if isinstance(data, dict) else None
+        if not isinstance(raw_list, list):
+            return []
+        return [DownloadEntry.from_wire(item) for item in raw_list if isinstance(item, dict)]
+
+    def download(self, filename: str, *, max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES) -> bytes:
+        encoded_name = urllib.parse.quote(filename, safe="")
+        _, raw, _ = self.transport.request_lease_bytes(
+            "GET",
+            f"/downloads/{encoded_name}",
+            timeout=60.0,
+            max_bytes=max_bytes,
+        )
+        return raw
+
+    def upload(self, filename: str, content: bytes | bytearray | memoryview) -> UploadReceipt:
+        raw_bytes = bytes(content)
+        encoded = base64.b64encode(raw_bytes).decode("ascii")
+        _, data, _ = self.transport.request_lease_json(
+            "POST",
+            "/uploads",
+            body={"filename": filename, "contentBase64": encoded},
+            timeout=60.0,
+        )
+        if not isinstance(data, dict):
+            raise ValueError(f"Unexpected upload reply: {data!r}")
+        return UploadReceipt.from_wire(data)
+
+    def save_profile(
+        self,
+        profile_id: str,
+        *,
+        allowed_origins: Sequence[str] | None = None,
+        expected_version: int | None = None,
+    ) -> ProfileMetadata:
+        body: dict[str, Any] = {"profileId": profile_id}
+        if allowed_origins is not None:
+            body["allowedOrigins"] = list(allowed_origins)
+        if expected_version is not None:
+            body["expectedVersion"] = int(expected_version)
+        _, data, _ = self.transport.request_lease_json(
+            "POST",
+            "/profile/save",
+            body=body,
+            timeout=30.0,
+        )
+        if not isinstance(data, dict):
+            raise ValueError(f"Unexpected save_profile reply: {data!r}")
+        return ProfileMetadata.from_wire(data)
+
+    def create_live_view_grant(
+        self,
+        *,
+        mode: LiveViewMode = "watch",
+        ttl_ms: int | None = None,
+        fps: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> LiveViewGrant:
+        body: dict[str, Any] = {"op": "issue", "scope": "live_view", "mode": mode}
+        if ttl_ms is not None:
+            body["ttlMs"] = int(ttl_ms)
+        if fps is not None:
+            body["fps"] = int(fps)
+        _, data, _ = self.transport.control(body, idempotency_key=idempotency_key or str(uuid.uuid4()))
+        if not isinstance(data, dict):
+            raise ValueError(f"Unexpected live_view grant reply: {data!r}")
+        grant = data.get("grant")
+        endpoint = data.get("endpoint")
+        if not isinstance(grant, dict) or not isinstance(endpoint, dict):
+            raise ValueError(f"Malformed live_view grant reply: {data!r}")
+        if endpoint.get("scope") != "live_view":
+            raise ValueError(f"Unexpected endpoint scope for live_view grant: {endpoint.get('scope')!r}")
+        token = str(grant["token"])
+        live_path = str(endpoint["livePath"])
+        stream_path = str(endpoint["streamPath"])
+        frame_path = str(endpoint["framePath"])
+        input_path = str(endpoint["inputPath"])
+        raw_page_url = str(endpoint.get("url") or f"{self._http.origin}{live_path}")
+        origin = _origin_from_url(raw_page_url, self._http.origin)
+        embed_url = f"{raw_page_url}#token={urllib.parse.quote(token, safe='')}"
+        return LiveViewGrant(
+            grant_id=str(grant["grantId"]),
+            scope=str(grant["scope"]),
+            mode=str(endpoint["mode"]),
+            capability=str(grant["capability"]),
+            generation=int(grant["generation"]),
+            expires_at_ms=int(grant["expiresAtMs"]),
+            page_url=raw_page_url,
+            url=embed_url,
+            stream_url=f"{origin}{stream_path}",
+            frame_url=f"{origin}{frame_path}",
+            input_url=f"{origin}{input_path}",
+            live_path=live_path,
+            stream_path=stream_path,
+            frame_path=frame_path,
+            input_path=input_path,
+            token=token,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    def fetch_live_frame(
+        self,
+        grant_or_token: LiveViewGrant | str,
+        *,
+        timeout: float = 15.0,
+    ) -> bytes | None:
+        self.transport._ensure_open()
+        token = grant_or_token.token if isinstance(grant_or_token, LiveViewGrant) else grant_or_token
+        if isinstance(grant_or_token, LiveViewGrant) and grant_or_token.frame_path:
+            status, raw, _ = self._http.request_bytes(
+                "GET",
+                grant_or_token.frame_path,
+                bearer=token,
+                timeout=timeout,
+            )
+            return None if status == 204 or not raw else raw
+        status, raw, _ = self.transport.request_lease_bytes(
+            "GET",
+            "/live/frame",
+            bearer=token,
+            timeout=timeout,
+        )
+        return None if status == 204 or not raw else raw
+
+    def create_cdp_grant(
+        self,
+        *,
+        scope: CdpScope = "cdp_owner",
+        ttl_ms: int | None = None,
+        compatibility: CdpCompatibility | None = None,
+        ticket_ttl_ms: int | None = None,
+        extensions: Sequence[str] | None = None,
+        idempotency_key: str | None = None,
+    ) -> CdpGrant:
+        body: dict[str, Any] = {"op": "issue", "scope": scope}
+        if ttl_ms is not None:
+            body["ttlMs"] = int(ttl_ms)
+        if compatibility is not None:
+            body["compatibility"] = compatibility
+        if ticket_ttl_ms is not None:
+            body["ticketTtlMs"] = int(ticket_ttl_ms)
+        if extensions is not None:
+            body["extensions"] = list(extensions)
+        _, data, _ = self.transport.control(body, idempotency_key=idempotency_key or str(uuid.uuid4()))
+        if not isinstance(data, dict):
+            raise ValueError(f"Unexpected cdp grant reply: {data!r}")
+        grant = data.get("grant")
+        endpoint = data.get("endpoint")
+        if not isinstance(grant, dict) or not isinstance(endpoint, dict):
+            raise ValueError(f"Malformed cdp grant reply: {data!r}")
+        ep_scope = endpoint.get("scope")
+        if ep_scope not in ("cdp_owner", "cdp_observer"):
+            raise ValueError(f"Unexpected endpoint scope for CDP grant: {ep_scope!r}")
+        token = str(grant["token"])
+        cdp_base_path = str(endpoint["cdpBasePath"])
+        discovery_path = str(endpoint["discoveryPath"])
+        ws_path = str(endpoint["wsPath"])
+        http_origin = self._http.origin
+        ws_origin = _ws_origin_from_http(http_origin)
+        raw_ticket = data.get("ticket")
+        ticket = LoopbackCdpTicket.from_wire(raw_ticket) if isinstance(raw_ticket, dict) else None
+        return CdpGrant(
+            grant_id=str(grant["grantId"]),
+            scope=str(grant["scope"]),
+            capability=str(grant["capability"]),
+            generation=int(grant["generation"]),
+            expires_at_ms=int(grant["expiresAtMs"]),
+            cdp_base_url=f"{http_origin}{cdp_base_path}",
+            discovery_url=f"{http_origin}{discovery_path}",
+            ws_url=f"{ws_origin}{ws_path}",
+            cdp_base_path=cdp_base_path,
+            discovery_path=discovery_path,
+            ws_path=ws_path,
+            token=token,
+            headers={"Authorization": f"Bearer {token}"},
+            ticket=ticket,
+        )
+
+    def revoke_grant(self, grant_id: str) -> None:
+        self.transport.control({"op": "revoke", "grantId": grant_id})
 
     def close(self, *, reason: str = "client_ended") -> None:
         if self._closed:
@@ -188,14 +513,17 @@ class Belljar:
         allow: Sequence[str] | None = None,
         egress: dict[str, Any] | None = None,
         ttl_ms: int = 60_000,
-        capability: Literal["read", "write", "full"] = "full",
+        capability: Literal["read", "interact", "full"] = "full",
         ready_timeout_s: float = 30.0,
+        profile: str | ProfileOptions | dict[str, Any] | None = None,
+        profile_allowed_origins: Sequence[str] | None = None,
     ) -> BrowserSession:
         resolved, http = self._ensure_endpoint()
         payload: dict[str, Any] = {"ttlMs": int(ttl_ms)}
         merged_egress = _split_egress(allow, egress)
         if merged_egress is not None:
             payload["egress"] = merged_egress
+        payload.update(_resolve_profile_fields(profile, profile_allowed_origins))
         _, created, _ = http.request_json(
             "POST",
             "/v1/leases?waitMs=2000",

@@ -135,10 +135,11 @@ func decodeHTTPError(status int, rawBody []byte, retryAfterHeader string) error 
 }
 
 type RequestOptions struct {
-	Bearer  string
-	Headers map[string]string
-	Body    any
-	Timeout time.Duration
+	Bearer   string
+	Headers  map[string]string
+	Body     any
+	Timeout  time.Duration
+	MaxBytes int
 }
 
 type HTTPClient struct {
@@ -174,10 +175,14 @@ func NewHTTPClient(endpoint string, allowInsecureLoopback bool) (*HTTPClient, er
 	return &HTTPClient{Origin: origin, IsLoopback: loopback, client: client}, nil
 }
 
-func (c *HTTPClient) RequestJSON(ctx context.Context, method, path string, opts RequestOptions) (int, any, http.Header, error) {
+func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts RequestOptions) (int, []byte, http.Header, error) {
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 35 * time.Second
+	}
+	maxBytes := opts.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxResponseBytes
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -219,21 +224,33 @@ func (c *HTTPClient) RequestJSON(ctx context.Context, method, path string, opts 
 	}
 	defer resp.Body.Close()
 
-	raw, err := readBoundedBody(resp.Body, MaxResponseBytes)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errRaw, readErr := readBoundedBody(resp.Body, MaxResponseBytes)
+		if readErr != nil {
+			return 0, nil, resp.Header, readErr
+		}
+		return resp.StatusCode, nil, resp.Header, decodeHTTPError(resp.StatusCode, errRaw, resp.Header.Get("Retry-After"))
+	}
+	raw, err := readBoundedBody(resp.Body, maxBytes)
 	if err != nil {
 		return 0, nil, resp.Header, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, nil, resp.Header, decodeHTTPError(resp.StatusCode, raw, resp.Header.Get("Retry-After"))
+	return resp.StatusCode, raw, resp.Header, nil
+}
+
+func (c *HTTPClient) RequestJSON(ctx context.Context, method, path string, opts RequestOptions) (int, any, http.Header, error) {
+	status, raw, headers, err := c.RequestBytes(ctx, method, path, opts)
+	if err != nil {
+		return status, nil, headers, err
 	}
-	if resp.StatusCode == http.StatusNoContent || len(raw) == 0 {
-		return resp.StatusCode, nil, resp.Header, nil
+	if status == http.StatusNoContent || len(raw) == 0 {
+		return status, nil, headers, nil
 	}
 	var decoded any
 	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return resp.StatusCode, nil, resp.Header, err
+		return status, nil, headers, err
 	}
-	return resp.StatusCode, decoded, resp.Header, nil
+	return status, decoded, headers, nil
 }
 
 func newUUID() string {
@@ -592,9 +609,20 @@ func (t *HTTPSessionTransport) IsClosed() bool {
 	return t.closed.Load()
 }
 
-func (t *HTTPSessionTransport) CallOp(ctx context.Context, op string, args map[string]any, opts *CallOpOptions) (map[string]any, error) {
+func (t *HTTPSessionTransport) ensureOpen() error {
 	if t.closed.Load() {
-		return nil, fmt.Errorf("session for handle %s is closed", t.Handle)
+		return fmt.Errorf("session for handle %s is closed", t.Handle)
+	}
+	return nil
+}
+
+func (t *HTTPSessionTransport) leasePath(subPath string) string {
+	return "/v1/leases/" + url.PathEscape(t.Handle) + subPath
+}
+
+func (t *HTTPSessionTransport) CallOpEnvelope(ctx context.Context, op string, args map[string]any, opts *CallOpOptions) (any, map[string]any, error) {
+	if err := t.ensureOpen(); err != nil {
+		return nil, nil, err
 	}
 	if args == nil {
 		args = map[string]any{}
@@ -615,19 +643,77 @@ func (t *HTTPSessionTransport) CallOp(ctx context.Context, op string, args map[s
 			timeout = opts.Timeout
 		}
 	}
-	encoded := url.PathEscape(t.Handle)
-	_, data, _, err := t.http.RequestJSON(ctx, http.MethodPost, "/v1/leases/"+encoded+"/ops", RequestOptions{
+	_, data, _, err := t.http.RequestJSON(ctx, http.MethodPost, t.leasePath("/ops"), RequestOptions{
 		Bearer:  t.grantToken,
 		Headers: headers,
 		Body:    map[string]any{"op": op, "args": args},
 		Timeout: timeout,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	envelope, _ := data.(map[string]any)
-	val, _ := envelope["value"].(map[string]any)
+	meta, _ := envelope["meta"].(map[string]any)
+	return envelope["value"], meta, nil
+}
+
+func (t *HTTPSessionTransport) CallOpRaw(ctx context.Context, op string, args map[string]any, opts *CallOpOptions) (any, error) {
+	val, _, err := t.CallOpEnvelope(ctx, op, args, opts)
+	return val, err
+}
+
+func (t *HTTPSessionTransport) CallOp(ctx context.Context, op string, args map[string]any, opts *CallOpOptions) (map[string]any, error) {
+	raw, err := t.CallOpRaw(ctx, op, args, opts)
+	if err != nil {
+		return nil, err
+	}
+	val, _ := raw.(map[string]any)
 	return val, nil
+}
+
+func (t *HTTPSessionTransport) RequestLeaseJSON(ctx context.Context, method, subPath string, opts RequestOptions, includeIfMatch bool) (int, any, http.Header, error) {
+	if err := t.ensureOpen(); err != nil {
+		return 0, nil, nil, err
+	}
+	reqOpts := opts
+	if reqOpts.Bearer == "" {
+		reqOpts.Bearer = t.grantToken
+	}
+	if includeIfMatch {
+		headers := make(map[string]string, len(reqOpts.Headers)+1)
+		for k, v := range reqOpts.Headers {
+			headers[k] = v
+		}
+		headers["If-Match"] = FormatGenerationETag(t.Generation)
+		reqOpts.Headers = headers
+	}
+	return t.http.RequestJSON(ctx, method, t.leasePath(subPath), reqOpts)
+}
+
+func (t *HTTPSessionTransport) RequestLeaseBytes(ctx context.Context, method, subPath string, opts RequestOptions) (int, []byte, http.Header, error) {
+	if err := t.ensureOpen(); err != nil {
+		return 0, nil, nil, err
+	}
+	reqOpts := opts
+	if reqOpts.Bearer == "" {
+		reqOpts.Bearer = t.grantToken
+	}
+	if reqOpts.MaxBytes <= 0 {
+		reqOpts.MaxBytes = DefaultMaxDownloadBytes
+	}
+	return t.http.RequestBytes(ctx, method, t.leasePath(subPath), reqOpts)
+}
+
+func (t *HTTPSessionTransport) Control(ctx context.Context, body map[string]any, idempotencyKey string) (int, any, http.Header, error) {
+	headers := map[string]string{}
+	if idempotencyKey != "" {
+		headers["Idempotency-Key"] = idempotencyKey
+	}
+	return t.RequestLeaseJSON(ctx, http.MethodPost, "/control", RequestOptions{
+		Headers: headers,
+		Body:    body,
+		Timeout: 20 * time.Second,
+	}, true)
 }
 
 func (t *HTTPSessionTransport) Invoke(ctx context.Context, op string, args map[string]any, clientVersion string) (map[string]any, error) {

@@ -148,6 +148,9 @@ def _raise_http_error(status: int, raw_body: bytes, retry_after_header: str | No
     )
 
 
+DEFAULT_MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
+
+
 class HttpClient:
     def __init__(self, endpoint: str, *, allow_insecure_loopback: bool = True) -> None:
         self.origin, self.is_loopback = validate_endpoint_url(
@@ -158,7 +161,7 @@ class HttpClient:
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
 
-    def request_json(
+    def request_bytes(
         self,
         method: str,
         path: str,
@@ -167,7 +170,8 @@ class HttpClient:
         headers: dict[str, str] | None = None,
         body: Any = None,
         timeout: float = 35.0,
-    ) -> tuple[int, Any, Any]:
+        max_bytes: int = MAX_RESPONSE_BYTES,
+    ) -> tuple[int, bytes, Any]:
         req_headers: dict[str, str] = {}
         if bearer is not None:
             req_headers["authorization"] = f"Bearer {bearer}"
@@ -181,10 +185,8 @@ class HttpClient:
         try:
             with self._opener.open(req, timeout=timeout) as res:
                 status = res.status
-                raw = _read_bounded(res)
-                if status == 204 or not raw:
-                    return status, None, res.headers
-                return status, json.loads(raw.decode("utf-8")), res.headers
+                raw = _read_bounded(res, max_bytes=max_bytes)
+                return status, raw, res.headers
         except urllib.error.HTTPError as exc:
             raw = _read_bounded(exc)
             _raise_http_error(exc.code, raw, exc.headers.get("retry-after") if exc.headers else None)
@@ -196,6 +198,29 @@ class HttpClient:
                 retryable=True,
                 reason=str(exc.reason),
             ) from None
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        bearer: str | None = None,
+        headers: dict[str, str] | None = None,
+        body: Any = None,
+        timeout: float = 35.0,
+    ) -> tuple[int, Any, Any]:
+        status, raw, resp_headers = self.request_bytes(
+            method,
+            path,
+            bearer=bearer,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            max_bytes=MAX_RESPONSE_BYTES,
+        )
+        if status == 204 or not raw:
+            return status, None, resp_headers
+        return status, json.loads(raw.decode("utf-8")), resp_headers
 
 
 def _write_private_file(path: Path, content: str) -> None:
@@ -439,7 +464,15 @@ class HttpSessionTransport:
         self.transport_kind: Literal["local", "remote"] = transport_kind
         self.closed = False
 
-    def call_op(
+    def _ensure_open(self) -> None:
+        if self.closed:
+            raise RuntimeError(f"Session for handle {self.handle} is closed")
+
+    def _lease_path(self, sub_path: str) -> str:
+        encoded = urllib.parse.quote(self.handle, safe="")
+        return f"/v1/leases/{encoded}{sub_path}"
+
+    def call_op_envelope(
         self,
         op: str,
         args: dict[str, Any],
@@ -447,9 +480,8 @@ class HttpSessionTransport:
         idempotency_key: str | None = None,
         catalog_version: str | None = None,
         timeout: float = 35.0,
-    ) -> dict[str, Any]:
-        if self.closed:
-            raise RuntimeError(f"Session for handle {self.handle} is closed")
+    ) -> tuple[Any, dict[str, Any]]:
+        self._ensure_open()
         headers: dict[str, str] = {
             "if-match": format_generation_etag(self.generation),
             STATE_HEADER: STATE_HEADER_NONE,
@@ -458,16 +490,97 @@ class HttpSessionTransport:
             headers["idempotency-key"] = idempotency_key
         if catalog_version is not None:
             headers[CATALOG_VERSION_HEADER] = catalog_version
-        encoded = urllib.parse.quote(self.handle, safe="")
         _, data, _ = self._http.request_json(
             "POST",
-            f"/v1/leases/{encoded}/ops",
+            self._lease_path("/ops"),
             bearer=self._grant_token,
             headers=headers,
             body={"op": op, "args": args},
             timeout=timeout,
         )
-        return data["value"]
+        meta = data.get("meta") if isinstance(data, dict) and isinstance(data.get("meta"), dict) else {}
+        value = data["value"] if isinstance(data, dict) else None
+        return value, meta
+
+    def call_op(
+        self,
+        op: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        catalog_version: str | None = None,
+        timeout: float = 35.0,
+    ) -> Any:
+        value, _ = self.call_op_envelope(
+            op,
+            args,
+            idempotency_key=idempotency_key,
+            catalog_version=catalog_version,
+            timeout=timeout,
+        )
+        return value
+
+    def request_lease_json(
+        self,
+        method: str,
+        sub_path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: Any = None,
+        include_if_match: bool = False,
+        idempotency_key: str | None = None,
+        timeout: float = 35.0,
+    ) -> tuple[int, Any, Any]:
+        self._ensure_open()
+        req_headers: dict[str, str] = dict(headers) if headers else {}
+        if include_if_match:
+            req_headers["if-match"] = format_generation_etag(self.generation)
+        if idempotency_key is not None:
+            req_headers["idempotency-key"] = idempotency_key
+        return self._http.request_json(
+            method,
+            self._lease_path(sub_path),
+            bearer=self._grant_token,
+            headers=req_headers or None,
+            body=body,
+            timeout=timeout,
+        )
+
+    def request_lease_bytes(
+        self,
+        method: str,
+        sub_path: str,
+        *,
+        bearer: str | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 60.0,
+        max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+    ) -> tuple[int, bytes, Any]:
+        self._ensure_open()
+        return self._http.request_bytes(
+            method,
+            self._lease_path(sub_path),
+            bearer=self._grant_token if bearer is None else bearer,
+            headers=headers,
+            timeout=timeout,
+            max_bytes=max_bytes,
+        )
+
+    def control(
+        self,
+        body: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        timeout: float = 20.0,
+    ) -> tuple[int, Any, Any]:
+        return self.request_lease_json(
+            "POST",
+            "/control",
+            body=body,
+            include_if_match=True,
+            idempotency_key=idempotency_key,
+            timeout=timeout,
+        )
 
     def invoke(
         self,

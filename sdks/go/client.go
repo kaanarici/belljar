@@ -189,6 +189,7 @@ type OpenOptions struct {
 	TTLMs        int
 	Capability   string
 	ReadyTimeout time.Duration
+	Profile      *ProfileOptions
 }
 
 type Belljar struct {
@@ -308,6 +309,15 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 	payload := map[string]any{"ttlMs": ttlMs}
 	if merged := splitEgress(opts.Allow, opts.Egress); merged != nil {
 		payload["egress"] = merged
+	}
+	if opts.Profile != nil {
+		if strings.TrimSpace(opts.Profile.ProfileID) == "" {
+			return nil, errors.New("profile requires a non-empty ProfileID")
+		}
+		payload["profileId"] = opts.Profile.ProfileID
+		if len(opts.Profile.AllowedOrigins) > 0 {
+			payload["profileAllowedOrigins"] = opts.Profile.AllowedOrigins
+		}
 	}
 	_, createdRaw, _, err := httpClient.RequestJSON(ctx, http.MethodPost, "/v1/leases?waitMs=2000", RequestOptions{
 		Bearer:  resolved.APIKey,

@@ -16,6 +16,27 @@ from ._generated.v1_0 import CatalogClientV10
 from .client import Belljar, BrowserSession, create_browser
 from .errors import BelljarHttpError, CatalogOpError
 from .transport import stop_local_daemon
+from .types import (
+    CdpCompatibility,
+    CdpGrant,
+    CdpScope,
+    DownloadEntry,
+    HandoffCancelResult,
+    HandoffDetection,
+    HandoffIntervalSummary,
+    HandoffPauseResult,
+    HandoffReason,
+    HandoffResumeResult,
+    HandoffState,
+    LiveViewGrant,
+    LiveViewMode,
+    LoopbackCdpTicket,
+    ProfileMetadata,
+    ProfileOptions,
+    ScreenshotResult,
+    TabInfo,
+    UploadReceipt,
+)
 
 __all__ = [
     "CATALOG_CLIENT_VERSION",
@@ -32,6 +53,25 @@ __all__ = [
     "CatalogClientV10",
     "CatalogOpError",
     "CatalogTransport",
+    "CdpCompatibility",
+    "CdpGrant",
+    "CdpScope",
+    "DownloadEntry",
+    "HandoffCancelResult",
+    "HandoffDetection",
+    "HandoffIntervalSummary",
+    "HandoffPauseResult",
+    "HandoffReason",
+    "HandoffResumeResult",
+    "HandoffState",
+    "LiveViewGrant",
+    "LiveViewMode",
+    "LoopbackCdpTicket",
+    "ProfileMetadata",
+    "ProfileOptions",
+    "ScreenshotResult",
+    "TabInfo",
+    "UploadReceipt",
     "create_browser",
     "stop_local_daemon",
 ]
