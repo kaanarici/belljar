@@ -410,3 +410,15 @@ export {
   type TerminalOutcome,
   UnconfirmedProcessExitError,
 } from "./types.ts";
+export {
+  type CreateWebhook,
+  decodeCreateWebhook,
+  type RegisteredWebhook,
+  signWebhookPayload,
+  verifyWebhookSignature,
+  type Webhook,
+  type WebhookEvent,
+  type WebhookOptions,
+  type WebhookPayload,
+  WebhookRegistry,
+} from "./webhooks.ts";

@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { hostname as osHostname } from "node:os";
 import { debuglog } from "node:util";
-import { type CreateLease, WIRE_LIMITS } from "@belljar/contracts";
+import { type CreateLease, type WebhookOptions, WIRE_LIMITS } from "@belljar/contracts";
 import type { GraduatedReadTarget } from "./graduated-reads.ts";
 import { createIngressAuthenticator } from "./ingress-auth.ts";
 import type { CreateIntentStore } from "./intent-rules.ts";
@@ -23,6 +23,7 @@ import {
   type RouterServeOptions,
   serveFleetRouter,
 } from "./router-server.ts";
+import { FleetWebhooks } from "./webhook-route.ts";
 
 export type { FleetAuthTokenConfig } from "./ingress-auth.ts";
 export {
@@ -66,7 +67,9 @@ export class FleetRouter {
   private readonly placement: LeasePlacement;
   private readonly handleHorizonMs: number;
   private readonly nodeIds: readonly string[];
-  constructor(options: FleetRouterOptions) {
+  readonly webhooks: FleetWebhooks;
+  constructor(options: FleetRouterOptions & WebhookOptions) {
+    this.webhooks = new FleetWebhooks(options);
     assertNodeTransportSecurity(options.nodes, Boolean(options.allowInsecureNodeTransport));
 
     if (options.keyring) {
@@ -199,13 +202,15 @@ export class FleetRouter {
   getMetricsSnapshot(): FleetRouterMetricsSnapshot {
     return this.placement.getMetricsSnapshot();
   }
-  place(
+  async place(
     actor: AuthenticatedPrincipal,
     idempotencyKey: string,
     spec: CreateLease,
     options: { bearerToken: string; waitMs?: number } = { bearerToken: "" },
   ): Promise<PlaceResult> {
-    return this.placement.place(actor, idempotencyKey, spec, options);
+    const result = await this.placement.place(actor, idempotencyKey, spec, options);
+    this.webhooks.placed(actor, idempotencyKey, result);
+    return result;
   }
   setDraining(draining: boolean): void {
     this.placement.draining = draining;
@@ -276,6 +281,7 @@ export class FleetRouter {
 
   stop(): void {
     this.halt();
+    void this.webhooks.close();
     if (this.ownsIntentStore) {
       void this.intentStore.close();
     }
@@ -283,6 +289,7 @@ export class FleetRouter {
 
   async close(): Promise<void> {
     this.halt();
+    await this.webhooks.close();
     if (this.reconcilingPromise) {
       await this.reconcilingPromise.catch(() => 0);
     }
@@ -292,7 +299,7 @@ export class FleetRouter {
   }
 }
 
-export interface FleetRouterServerOptions extends FleetRouterOptions, RouterServeOptions {}
+export interface FleetRouterServerOptions extends FleetRouterOptions, RouterServeOptions, WebhookOptions {}
 
 export interface FleetRouterServer {
   readonly router: FleetRouter;

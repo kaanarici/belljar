@@ -8,6 +8,7 @@ import { LeaseCreator } from "./lease-create.ts";
 import * as Lease from "./lease-model.ts";
 import { LeaseReaper, raceDeadline } from "./lease-reaper.ts";
 import { DaemonHttpError } from "./ops.ts";
+import { DaemonWebhooks } from "./webhooks.ts";
 
 export {
   isSafeBasename,
@@ -34,7 +35,7 @@ class DirectoryLeaseCreator extends LeaseCreator {
   }
 }
 
-export interface DaemonLeaseManagerOptions {
+export interface DaemonLeaseManagerOptions extends Contracts.WebhookOptions {
   nodeId: string;
   bootId: string;
   backend: Lease.DaemonHostBackend;
@@ -68,6 +69,7 @@ export interface DaemonLeaseManagerOptions {
  * (`LeaseCreator`), grant-scoped access (`LeaseAccess`), and teardown/drain (`LeaseReaper`).
  */
 export class DaemonLeaseManager {
+  readonly webhooks: DaemonWebhooks;
   readonly nodeId: string;
   readonly bootId: string;
   private readonly ctx: Lease.LeaseContext;
@@ -85,7 +87,11 @@ export class DaemonLeaseManager {
     this.nodeId = options.nodeId;
     this.bootId = options.bootId;
     this.ctx = new Lease.LeaseContext(options.backend, options.auth, options.journal, options.bootId);
-    if (options.onLeaseAdmitted) this.ctx.onAdmitted = options.onLeaseAdmitted;
+    this.webhooks = new DaemonWebhooks({
+      allowLoopbackWebhooks: options.allowLoopbackWebhooks,
+      webhookTimeoutMs: options.webhookTimeoutMs,
+    });
+    this.webhooks.bind(this.ctx, options.onLeaseAdmitted);
     this.creator = new DirectoryLeaseCreator(
       this.ctx,
       options.profileStore,
@@ -253,7 +259,7 @@ export class DaemonLeaseManager {
 
   /** Called only after confirmed provider teardown and journal retirement. */
   onLeaseRetired(callback: (leaseId: string) => void): void {
-    this.ctx.onRetired = callback;
+    this.webhooks.onRetired = callback;
   }
 
   activeLeaseCount(): number {
@@ -274,13 +280,14 @@ export class DaemonLeaseManager {
     if (!ctx.journalClosed) {
       ctx.journal.compact();
     }
-    ctx.backend.evictRetired?.();
     const now = Date.now();
     for (const [leaseId, managed] of ctx.leases) {
+      this.webhooks.observeProvider(ctx, managed);
       if (managed.state.kind === "reaped" && now - managed.state.receipt.reapedAtMs > 15 * 60_000) {
         ctx.leases.delete(leaseId);
       }
     }
+    ctx.backend.evictRetired?.();
   }
 
   async deleteLease(params: {
@@ -399,6 +406,7 @@ export class DaemonLeaseManager {
       timedOut = true;
     }
 
+    await this.webhooks.close();
     ctx.journalClosed = true;
     ctx.journal.close();
     this.transitionNodeState("shutting_down");

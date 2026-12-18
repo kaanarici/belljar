@@ -45,6 +45,7 @@ import { bindDirectory, listResponse } from "./lease-directory.ts";
 import type { DaemonLeaseManager, DrainResult } from "./leases.ts";
 import { handleLiveRoute } from "./live-route.ts";
 import { DaemonHttpError } from "./ops.ts";
+import { serveWebhookRoute } from "./webhook-route.ts";
 
 async function serveNodeRequest(
   req: Request,
@@ -258,12 +259,10 @@ async function serveLeaseRequest(
       ...(auditLog ? { auditLog } : {}),
       ...(effectRun ? { effectRun } : {}),
     });
-    return makeJsonResponse(
-      200,
-      reply,
-      requestId,
-      negotiatedVersion ? { [CATALOG_VERSION_HEADER]: negotiatedVersion } : {},
-    );
+    return makeJsonResponse(200, reply, requestId, {
+      ...(negotiatedVersion ? { [CATALOG_VERSION_HEADER]: negotiatedVersion } : {}),
+      ...manager.webhooks.handoff(verified.grant.principalId, leaseId, request.op, reply),
+    });
   }
 
   return serveLeaseResource(req, srv, url, leaseId, subPath, origin, manager, requestId, toPublicWsOrigin);
@@ -395,7 +394,6 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
       return `${wsProto}//${fallback.host}`;
     }
   };
-
   server = Bun.serve<DaemonWsData>({
     ...(options.unix ? { unix: options.unix } : { hostname, port: requestedPort }),
     fetch: async (req, srv) => closeIfAsked(refusedCreate(req, options) ?? (await serve(req, srv)), options),
@@ -408,6 +406,8 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
     lastActivityAtMs = Date.now();
     try {
       const url = new URL(req.url);
+      if (/^\/v1\/webhooks(?:\/|$)/.test(url.pathname))
+        return await serveWebhookRoute(req, options, requestId, origin);
       const graduated = await reads.handle(req, url.pathname, auth, requestId);
       if (graduated) return graduated;
       if (url.pathname.startsWith(EFFECTS_ROUTE)) {

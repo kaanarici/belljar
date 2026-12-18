@@ -132,15 +132,12 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   get engineInfo(): ChromeBinaryInfo | null {
     return this.localProvider?.engineInfo ?? null;
   }
-
   get warmCount(): number {
     return this.localProvider?.warmCount ?? 0;
   }
-
   get liveTrackedPids(): number[] {
     return this.localProvider?.liveTrackedPids ?? [];
   }
-
   getAdmissionSnapshot(): Contracts.HostAdmissionSnapshot | null {
     return this.localProvider?.getAdmissionSnapshot() ?? null;
   }
@@ -206,10 +203,13 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   #remote(): RemoteLeaseProvider {
     if (this.closed) throw browserClosed();
     if (!(this.provider instanceof RemoteLeaseProvider))
-      throw new Error("Session directory requires a remote endpoint");
+      throw new Error("This operation requires a remote endpoint");
     return this.provider;
   }
 
+  readonly registerWebhook = (input: Contracts.CreateWebhook) => this.#remote().registerWebhook(input);
+  readonly listWebhooks = () => this.#remote().listWebhooks();
+  readonly deleteWebhook = (id: string) => this.#remote().deleteWebhook(id);
   listSessions(filter?: Parameters<RemoteLeaseProvider["listSessions"]>[0]) {
     return this.#remote().listSessions(filter);
   }

@@ -7,6 +7,7 @@ import {
   HostAdmissionController,
   type HostAdmissionOptions,
   type RenderProfile,
+  type WebhookOptions,
 } from "@belljar/contracts";
 import { LocalLeaseProvider, type LocalLeaseProviderOptions } from "@belljar/engine";
 import type { EncryptedProfileStore } from "@belljar/runtime";
@@ -21,7 +22,7 @@ import { type DaemonHostBackend, DaemonLeaseManager } from "./leases.ts";
 
 export type DaemonBackendKind = "local" | "firecracker";
 
-export interface CreateDaemonOptions {
+export interface CreateDaemonOptions extends WebhookOptions {
   nodeId?: string;
   bootId?: string;
   hostname?: string;
@@ -215,6 +216,8 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     backend,
     auth,
     journal,
+    allowLoopbackWebhooks: options.allowLoopbackWebhooks,
+    webhookTimeoutMs: options.webhookTimeoutMs,
     ...(options.defaultRenderProfile ? { defaultRenderProfile: options.defaultRenderProfile } : {}),
     ...(defaultUpstreamProxy ? { defaultUpstreamProxy } : {}),
     ...(options.drainGraceMs !== undefined ? { drainGraceMs: options.drainGraceMs } : {}),

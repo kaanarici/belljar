@@ -21,6 +21,7 @@ import {
 import { isLoopbackIp } from "@belljar/engine";
 import * as GraduatedReads from "./graduated-reads.ts";
 import * as RemoteControl from "./remote-control.ts";
+import { RemoteWebhooks } from "./webhooks.ts";
 
 export { RemoteBrowserControl } from "./remote-control.ts";
 
@@ -98,6 +99,12 @@ function mapWireErrorToDomain(
 }
 
 export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedReads.GraduatedReadClient {
+  readonly #hooks = new RemoteWebhooks((path, method, body) =>
+    this.requestJson(path, { method, body, bearer: this.apiKey }, { leaseId: "", generation: 0 }),
+  );
+  readonly registerWebhook = (input: Contracts.CreateWebhook) => this.#hooks.registerWebhook(input);
+  readonly listWebhooks = () => this.#hooks.listWebhooks();
+  readonly deleteWebhook = (id: string) => this.#hooks.deleteWebhook(id);
   readonly baseOrigin: string;
   readonly #reads: GraduatedReads.RemoteGraduatedReads;
   private readonly apiKey: string;
@@ -114,7 +121,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     this.fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.#reads = new GraduatedReads.RemoteGraduatedReads(this.baseOrigin, this.apiKey, this.fetchFn);
   }
-
   /** Registers a qualified plan for pre-lease graduated reads; no browser lease is opened. */
   registerGraduatedRead(
     plan: Contracts.GraduatedReadPlan,
@@ -122,11 +128,9 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   ): Promise<Contracts.GraduatedReadPlanSummary> {
     return this.#reads.registerGraduatedRead(plan, options);
   }
-
   listGraduatedReads(): Promise<Contracts.GraduatedReadPlanSummary[]> {
     return this.#reads.listGraduatedReads();
   }
-
   /** Drift, egress and upstream failures resolve to `{ ok: false, ... }`; auth, 404 and transport errors throw. */
   executeGraduatedRead(
     planId: string,
@@ -134,7 +138,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   ): Promise<Contracts.GraduatedReadExecutionResult> {
     return this.#reads.executeGraduatedRead(planId, options);
   }
-
   deleteGraduatedRead(planId: string): Promise<boolean> {
     return this.#reads.deleteGraduatedRead(planId);
   }
@@ -142,7 +145,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   getHandleForLease(leaseId: string): string | undefined {
     return this.tracked.get(leaseId)?.handle;
   }
-
   getResolvedStealth(
     leaseId: string,
   ): { persona?: Contracts.ResolvedPersona; humanize?: boolean | Contracts.HumanizeOptions } | undefined {
@@ -283,7 +285,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     );
     return data.leases;
   }
-
   async attachSession(id: string) {
     const matches = (await this.listSessions()).filter((row) => row.handle === id || row.leaseId === id);
     const row = matches[0];

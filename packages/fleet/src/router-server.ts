@@ -33,6 +33,7 @@ import {
   resolveCdpWsAuth,
   type WsProxyStats,
 } from "./proxy.ts";
+import type { FleetWebhooks } from "./webhook-route.ts";
 
 export const DEFAULT_WS_MAX_PREOPEN_FRAMES = 16;
 export const DEFAULT_WS_MAX_PREOPEN_BYTES = 256 * 1024;
@@ -50,6 +51,7 @@ export interface FleetRouterMetricsSnapshot {
 
 /** The slice of `FleetRouter` the HTTP/WS front end drives. */
 export interface RouterCore extends DirectoryRouter {
+  readonly webhooks?: FleetWebhooks;
   isDraining(): boolean;
   setDraining(draining: boolean): void;
   isHealthy(): Promise<boolean>;
@@ -236,6 +238,8 @@ function leaseRoute(
       auditDeny("origin_not_allowed", "forbidden");
       return makeRouterError(403, "forbidden", requestId, { reason: "origin_not_allowed", retryable: false });
     }
+    if (router.webhooks && /^\/v1\/webhooks(?:\/|$)/.test(path))
+      return router.webhooks.route(req, requestId, authenticateApiKey);
     if (req.method === "GET" && path === HTTP_V1_ROUTES.leases)
       return listDirectory(router, req, url, requestId, authenticateApiKey, fetchFn);
     const match = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
@@ -308,11 +312,12 @@ function leaseRoute(
         : null,
       bootEpochChanged,
       maxBodyBytes,
-      fetch: fetchFn,
+      fetch: router.webhooks?.observeOps(handle, subPath, fetchFn) ?? fetchFn,
       publicOrigin: pubOrigin,
     });
-    if (req.method === "DELETE" && subPath === "" && response.ok)
-      router.pool.recordEndedLease?.(routed.nodeId);
+    const deleted = req.method === "DELETE" && subPath === "";
+    router.webhooks?.observed(handle, response, deleted, authenticatedActor, bootEpochChanged);
+    if (deleted && response.ok) router.pool.recordEndedLease?.(routed.nodeId);
     return response;
   };
 }

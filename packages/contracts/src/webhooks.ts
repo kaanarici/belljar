@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: Apache-2.0
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
+import { isLoopbackHost, readBoundedJson } from "./http-security.ts";
+
+const events = ["lease.created", "lease.ended", "lease.lost", "handoff.paused", "handoff.resumed"] as const;
+export type WebhookEvent = (typeof events)[number];
+export interface CreateWebhook {
+  url: string;
+  events: readonly WebhookEvent[];
+  secret?: string;
+}
+export interface Webhook extends Omit<CreateWebhook, "secret"> {
+  id: string;
+  createdAtMs: number;
+}
+export interface RegisteredWebhook {
+  webhook: Webhook;
+  secret: string;
+}
+export interface WebhookPayload {
+  event: WebhookEvent;
+  deliveryId: string;
+  occurredAtMs: number;
+  leaseId: string;
+}
+export interface WebhookOptions {
+  allowLoopbackWebhooks?: boolean;
+  webhookTimeoutMs?: number;
+}
+
+function digest(body: string | Uint8Array, secret: string, t: number) {
+  return createHmac("sha256", secret).update(`${t}.`).update(body).digest();
+}
+
+export function signWebhookPayload(
+  rawBody: string | Uint8Array,
+  secret: string,
+  t = Math.floor(Date.now() / 1000),
+): string {
+  return `t=${t},v1=${digest(rawBody, secret, t).toString("hex")}`;
+}
+
+/** Verify the unmodified request bytes before parsing JSON. Deduplicate by the signed deliveryId. */
+export function verifyWebhookSignature(
+  rawBody: string | Uint8Array,
+  signatureHeader: string | null | undefined,
+  secret: string,
+  { maxSkewSec = 300 }: { maxSkewSec?: number } = {},
+): boolean {
+  const match = /^t=(0|[1-9]\d{0,11}),v1=([0-9a-f]{64})$/.exec(signatureHeader ?? "");
+  if (!match?.[2] || !Number.isFinite(maxSkewSec)) return false;
+  const t = Number(match[1]);
+  return (
+    Math.abs(Math.floor(Date.now() / 1000) - t) <= maxSkewSec &&
+    timingSafeEqual(digest(rawBody, secret, t), Buffer.from(match[2], "hex"))
+  );
+}
+
+export function decodeCreateWebhook(
+  input: unknown,
+): { ok: true; value: CreateWebhook } | { ok: false; reason: string } {
+  const bad = { ok: false, reason: "invalid_webhook" } as const;
+  if (
+    !input ||
+    typeof input !== "object" ||
+    Array.isArray(input) ||
+    Object.keys(input).some((k) => !["url", "events", "secret"].includes(k))
+  )
+    return bad;
+  const { url, events: requested, secret } = input as Record<string, unknown>;
+  if (typeof url !== "string" || url.length > 2048 || !/^https?:\/\//i.test(url) || /[\s\\#]/.test(url))
+    return bad;
+  const parsed = URL.parse(url);
+  if (!parsed || parsed.username || parsed.password) return bad;
+  if (
+    !Array.isArray(requested) ||
+    !requested.length ||
+    requested.length > events.length ||
+    new Set(requested).size !== requested.length ||
+    !requested.every((x) => events.includes(x))
+  )
+    return bad;
+  if (
+    secret !== undefined &&
+    (typeof secret !== "string" ||
+      !secret.isWellFormed() ||
+      [...secret].length < 16 ||
+      [...secret].length > 256)
+  )
+    return bad;
+  return { ok: true, value: { url, events: [...requested], secret } };
+}
+
+// Only global unicast. Deny transition ranges (including mapped IPv4, NAT64 and 6to4),
+// documentation, benchmarking, shared space and cloud infrastructure addresses.
+function publicAddress(address: string) {
+  if (isIP(address) === 6) {
+    const ip = new URL(`http://[${address}]`).hostname.slice(1, -1);
+    return (
+      /^[23][0-9a-f]{3}:/.test(ip) &&
+      !/^(2001:(:|[0-9a-f]{1,2}:|1[0-9a-f]{2}:|db8:)|2002:|3ff[0-9a-f]:)/.test(ip)
+    );
+  }
+  if (isIP(address) !== 4) return false;
+  const [a = 0, b = 0, c = 0] = address.split(".").map(Number);
+  return !(
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && (b === 0 || b === 168 || (b === 88 && c === 99))) ||
+    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+    (a === 203 && b === 0 && c === 113) ||
+    address === "168.63.129.16"
+  );
+}
+
+async function resolveTarget(raw: string, allowLoopback: boolean) {
+  const target = new URL(raw);
+  const host = target.hostname.replace(/^\[|\]$/g, "");
+  const local = allowLoopback && isLoopbackHost(host);
+  if (target.protocol !== "https:" && !(local && target.protocol === "http:")) return;
+  const addresses = isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
+  if (
+    !addresses.length ||
+    !addresses.every(({ address }) => (local ? isLoopbackHost(address) : publicAddress(address)))
+  )
+    return;
+  const address = addresses.find((row) => isIP(row.address) === 4)?.address ?? addresses[0]?.address;
+  if (!address) return;
+  // Dial exactly the validated literal. Never pass a DNS name back to the transport.
+  const authority = target.host;
+  target.hostname = isIP(address) === 6 ? `[${address}]` : address;
+  if (isIP(target.hostname.replace(/^\[|\]$/g, "")) === 0) return;
+  return { url: target.href, authority, serverName: host };
+}
+
+type Subscription = RegisteredWebhook & {
+  target: NonNullable<Awaited<ReturnType<typeof resolveTarget>>>;
+  cancellation: AbortController;
+};
+type Delivery = { subscription: Subscription; payload: WebhookPayload };
+
+async function deliver({ subscription, payload }: Delivery, timeoutMs: number) {
+  const { target, secret, cancellation } = subscription;
+  const body = JSON.stringify(payload);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await delay(100 * 2 ** (attempt - 1), undefined, { signal: cancellation.signal });
+    if (cancellation.signal.aborted) return;
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(), timeoutMs);
+    let response: Response;
+    try {
+      response = await fetch(target.url, {
+        method: "POST",
+        redirect: "error",
+        proxy: false,
+        keepalive: false,
+        tls: { serverName: target.serverName, rejectUnauthorized: true },
+        signal: AbortSignal.any([timeout.signal, cancellation.signal]),
+        headers: {
+          host: target.authority,
+          "content-type": "application/json",
+          "x-belljar-event": payload.event,
+          "x-belljar-delivery-id": payload.deliveryId,
+          "x-belljar-signature-256": signWebhookPayload(body, secret),
+        },
+        body,
+      });
+      await response.body?.cancel();
+    } catch (error) {
+      if (cancellation.signal.aborted) return;
+      if (attempt === 2) throw error;
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (response.ok) return;
+    if (attempt === 2 || (response.status < 500 && response.status !== 429 && response.status !== 408))
+      throw new Error("webhook_rejected");
+  }
+}
+
+/** Process-local. The registration pins an address for its lifetime, including every retry. */
+export class WebhookRegistry {
+  private readonly tenants = new Map<string, Map<string, Subscription>>();
+  private readonly pending: Delivery[] = [];
+  private readonly active = new Set<Promise<void>>();
+  private closed = false;
+  private size = 0;
+  private resolving = 0;
+  dropped = 0;
+  failed = 0;
+
+  constructor(private readonly options: WebhookOptions = {}) {}
+
+  protected subscribed(principal: string) {
+    return this.tenants.has(principal);
+  }
+
+  get outstanding() {
+    return this.pending.length + this.active.size;
+  }
+
+  async handle(req: Request, principal: string, requestId: string, permits?: (url: URL) => boolean) {
+    const path = new URL(req.url).pathname;
+    const headers = { "cache-control": "no-store", "x-request-id": requestId };
+    const error = (status: number, code: string, reason: string) =>
+      Response.json({ error: { code, reason, requestId } }, { status, headers });
+    const missing = () => error(404, "not_found", "webhook_not_found");
+    const records = this.tenants.get(principal);
+    if (req.method === "DELETE") {
+      const id = /^\/v1\/webhooks\/([^/]+)$/.exec(path)?.[1];
+      const entry = id && records?.get(id);
+      if (!entry || !records) return missing();
+      records.delete(entry.webhook.id);
+      if (!records.size) this.tenants.delete(principal);
+      this.size--;
+      entry.cancellation.abort();
+      for (let i = this.pending.length - 1; i >= 0; i--)
+        if (this.pending[i]?.subscription === entry) this.pending.splice(i, 1);
+      return new Response(null, { status: 204, headers });
+    }
+    if (path !== "/v1/webhooks") return missing();
+    if (req.method === "GET")
+      return Response.json({ webhooks: Array.from(records?.values() ?? [], (x) => x.webhook) }, { headers });
+    if (req.method !== "POST") return missing();
+    if (req.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json")
+      return error(415, "unsupported_media_type", "expected_application_json");
+    const input = await readBoundedJson(req, 8192);
+    if (!input.ok)
+      return error(input.reason === "payload_too_large" ? 413 : 400, "bad_request", input.reason);
+    const decoded = decodeCreateWebhook(input.value);
+    if (!decoded.ok) return error(400, "bad_request", decoded.reason);
+    const { url, events, secret = randomBytes(32).toString("hex") } = decoded.value;
+    if (permits && !permits(new URL(url))) return error(403, "forbidden", "webhook_origin_forbidden");
+    const full = () => this.size >= 4096 || (this.tenants.get(principal)?.size ?? 0) >= 16;
+    const limited = () => error(429, "capacity_refused", "webhook_limit");
+    if (full() || this.resolving >= 32) return limited();
+    this.resolving++;
+    let target: Subscription["target"] | undefined;
+    try {
+      target = await resolveTarget(url, this.options.allowLoopbackWebhooks === true);
+    } catch {
+      return error(400, "bad_request", "webhook_resolution_failed");
+    } finally {
+      this.resolving--;
+    }
+    if (!target) return error(400, "bad_request", "webhook_destination_refused");
+    if (this.closed || req.signal.aborted) return error(503, "service_unavailable", "webhooks_closed");
+    if (full()) return limited();
+    const webhook = { id: randomUUID(), url, events, createdAtMs: Date.now() };
+    const tenant = this.tenants.get(principal) ?? new Map<string, Subscription>();
+    tenant.set(webhook.id, { webhook, secret, target, cancellation: new AbortController() });
+    this.tenants.set(principal, tenant);
+    return Response.json({ webhook, secret }, { status: 201, headers });
+  }
+
+  emit(principal: string, event: WebhookEvent, leaseId: string) {
+    const records = this.tenants.get(principal);
+    if (!records) return;
+    const occurredAtMs = Date.now();
+    for (const subscription of records.values()) {
+      if (!subscription.webhook.events.includes(event)) continue;
+      if (this.pending.length >= 256) {
+        this.dropped++;
+        continue;
+      }
+      this.pending.push({
+        subscription,
+        payload: { event, leaseId, occurredAtMs, deliveryId: randomUUID() },
+      });
+    }
+    this.pump();
+  }
+
+  private pump() {
+    while (this.active.size < 4 && this.pending.length) {
+      const job = this.pending.shift();
+      if (!job) return;
+      const task = Promise.resolve()
+        .then(() => deliver(job, this.options.webhookTimeoutMs ?? 5000))
+        .catch(() => {
+          if (!job.subscription.cancellation.signal.aborted) this.failed++;
+        })
+        .finally(() => {
+          this.active.delete(task);
+          this.pump();
+        });
+      this.active.add(task);
+    }
+  }
+
+  async close() {
+    this.closed = true;
+    this.pending.length = 0;
+    for (const records of this.tenants.values())
+      for (const entry of records.values()) entry.cancellation.abort();
+    this.tenants.clear();
+    await Promise.all(this.active);
+  }
+}
