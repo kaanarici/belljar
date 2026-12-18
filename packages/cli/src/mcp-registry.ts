@@ -16,6 +16,7 @@ import {
   type BrowserSession,
   createBrowser,
   type EgressPolicy,
+  type ModelPort,
   type PageSnapshot,
   type WebMcpToolDescriptor,
 } from "@belljar/sdk";
@@ -53,6 +54,8 @@ export interface McpHandlerOptions {
   allowCeiling?: readonly string[];
   /** Default stealth/persona/humanize options applied to browser_open unless overridden by tool arguments. */
   defaultStealth?: SessionStealthOptions;
+  /** Operator model for the browser_nl_* tools; they are not listed without one. */
+  model?: ModelPort;
   /** Receives server-initiated notifications (`notifications/tools/list_changed`). */
   onNotification?: (notification: McpNotification) => void;
 }

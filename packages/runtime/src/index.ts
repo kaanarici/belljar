@@ -66,6 +66,25 @@ export {
 } from "./receipts.ts";
 export { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 export { executeSandboxedScript } from "./script.ts";
+export {
+  createOpenAICompatibleModel,
+  type ModelMessage,
+  type ModelPort,
+  modelFromEnv,
+  type OpenAICompatibleModelOptions,
+  SemanticError,
+  type SemanticErrorCode,
+} from "./semantic/model.ts";
+export type { PlannedStep, SemanticPage } from "./semantic/plan.ts";
+export { checkExtractSchema, type ExtractSchema, validateExtracted } from "./semantic/schema.ts";
+export {
+  createSemanticSession,
+  replaySteps,
+  type SemanticActResult,
+  type SemanticDriver,
+  type SemanticSession,
+  type SemanticTranscriptEntry,
+} from "./semantic/session.ts";
 export { RuntimeSession, type RuntimeSessionOptions } from "./session.ts";
 export type { IssueReceiptOptions } from "./session-resources.ts";
 export type { SessionTraceHandle, SessionTraceOptions } from "./session-tracing.ts";

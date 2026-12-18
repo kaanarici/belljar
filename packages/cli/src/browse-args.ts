@@ -23,6 +23,12 @@ export function browseUsage(): string {
     "  scroll <deltaY>                    Scroll by px (use -- before negatives: scroll -- -400)",
     "  back | forward                     History navigation",
     '  act \'<json-step>\'                  Run one raw ActionStep, e.g. \'{"op":"click","target":"@e3"}\'',
+    '  do "<instruction>"                 Natural-language act: your model picks one step, Belljar runs it',
+    '  observe "<instruction>"            Typed candidate steps for an instruction (runs nothing)',
+    '  extract "<instruction>" --schema F Data that strictly matches the JSON schema in file F',
+    "  replay <transcript.jsonl>          Rerun recorded do steps with no model calls",
+    "    Model flags: --model-url URL --model NAME (or BELLJAR_MODEL_URL, BELLJAR_MODEL, BELLJAR_MODEL_API_KEY_FILE);",
+    "    --transcript F appends each model request, reply and receipt as JSON lines. No model is ever implied.",
     "  screenshot [--out <path>]          Save a PNG (default: a temp file) and print its path",
     "  tabs [list | new [url] | switch <targetId> | close <targetId>]",
     "  dialog accept|dismiss [--text T] [--persist]  Answer future dialogs: accept is one-shot unless --persist",
@@ -68,6 +74,7 @@ const input = command(true, {
   ...DURABLE_ACTION_CLI_OPTIONS,
 });
 const outputFile = command(false, { out: stringFlag });
+const MODEL_CLI_OPTIONS = { "model-url": stringFlag, model: stringFlag, transcript: stringFlag };
 const BROWSE_SUBCOMMAND_SPECS = {
   open: command(true, {
     allow: { ...stringFlag, multiple: true },
@@ -96,6 +103,10 @@ const BROWSE_SUBCOMMAND_SPECS = {
     "not-applied": booleanFlag,
     proof: stringFlag,
   }),
+  do: command(true, MODEL_CLI_OPTIONS),
+  observe: command(true, MODEL_CLI_OPTIONS),
+  extract: command(true, { ...MODEL_CLI_OPTIONS, schema: stringFlag }),
+  replay: command(true),
   screenshot: outputFile,
   tabs: positional,
   dialog: command(true, { text: stringFlag, persist: booleanFlag }),

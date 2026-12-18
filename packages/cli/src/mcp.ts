@@ -1,9 +1,10 @@
 import { readSecretFile } from "@belljar/contracts";
-import { createBrowser, validateRemoteEndpointUrl } from "@belljar/sdk";
+import { createBrowser, type ModelPort, modelFromEnv, validateRemoteEndpointUrl } from "@belljar/sdk";
 import { isLoopbackHostname, parseAllowList } from "./allow.ts";
 import * as Args from "./args.ts";
 import { inspectAndHandoffTools, openTool, pageTools, sessionListTools } from "./mcp-page-tools.ts";
 import * as McpRegistry from "./mcp-registry.ts";
+import { semanticTools } from "./mcp-semantic.ts";
 import * as Tools from "./mcp-tools.ts";
 import * as McpTransport from "./mcp-transport.ts";
 import { resolveSelfInvocation } from "./self-exec.ts";
@@ -26,6 +27,7 @@ export function createMcpHandler(options: McpRegistry.McpHandlerOptions = {}): M
     ...pageTools(reg, options.allowEval === true),
     ...inspectAndHandoffTools(reg, options.allowDynamicMutations === true),
     ...sessionListTools(reg),
+    ...(options.model ? semanticTools(reg, options.model) : []),
   ];
   const toolsByName = new Map(tools.map((t) => [t.name, t]));
 
@@ -141,6 +143,14 @@ export const MCP_COMMAND: Args.CliCommandSpec = {
       "Expose session-born page form tools (readOnlyHint: false) that submit forms",
     ),
     ...STEALTH_SESSION_CLI_OPTIONS,
+    "model-url": option(
+      "<url>",
+      "OpenAI-compatible model for browser_nl_* tools (or BELLJAR_MODEL_URL); none by default",
+    ),
+    model: option(
+      "<name>",
+      "Model name for --model-url (or BELLJAR_MODEL; key via BELLJAR_MODEL_API_KEY_FILE)",
+    ),
     "print-config": flag("Print a Claude Desktop / Cursor mcpServers JSON snippet for these flags and exit"),
   },
 };
@@ -211,7 +221,12 @@ export async function runMcpCommand(
   let token: string | null;
   let endpoint: string | undefined;
   let apiKey: string | null = null;
+  let model: ModelPort | null;
   try {
+    model = modelFromEnv(env, {
+      ...Tools.opt("url", setting("model-url", undefined)),
+      ...Tools.opt("model", setting("model", undefined)),
+    });
     token = useHttp
       ? readSecret(
           "auth token",
@@ -244,6 +259,7 @@ export async function runMcpCommand(
     ...(hasDefaultStealth ? { defaultStealth: stealthCheck.value } : {}),
     ...(useHttp ? {} : { onNotification: (n) => process.stdout.write(`${JSON.stringify(n)}\n`) }),
     ...(remote ? { createBrowser: () => createBrowser(remote) } : {}),
+    ...(model ? { model } : {}),
   });
 
   const { promise: stop, resolve: signalStop } = Promise.withResolvers<void>();

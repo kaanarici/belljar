@@ -16,6 +16,7 @@ import { type BrowseRequest, browseUsage, parseBrowse } from "./browse-args.ts";
 import { retireCursor } from "./browse-daemon.ts";
 import { type DurableFlags, parseDurableFlags, runEffectCommand } from "./browse-effect.ts";
 import { openSession } from "./browse-open.ts";
+import { runSemanticCommand, SEMANTIC_SUBCOMMANDS } from "./browse-semantic.ts";
 import * as Browse from "./browse-state.ts";
 import { parseJson, requestOp, wireExit } from "./browse-wire.ts";
 import { parseHumanizeActionFlags } from "./stealth-flags.ts";
@@ -132,6 +133,7 @@ async function useSession(command: BrowseRequest) {
     );
   }
   const runOp = createRunner(command, cursor, bearer, effectiveEndpoint);
+  if (SEMANTIC_SUBCOMMANDS.has(sub)) return runSemanticCommand(command, runOp, cursor);
   if (sub === "status") {
     const res = await runOp("tabList", {}, false);
     if (!res.ok) return res.exitCode;
