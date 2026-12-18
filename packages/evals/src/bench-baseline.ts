@@ -17,6 +17,21 @@ import { summarizeRuntimeCheck } from "./bench-oracle.ts";
 import type { StockBaselineComparison } from "./bench-results.ts";
 import { startEvalFixtureCluster } from "./fixtures.ts";
 
+async function resolveGoldenReference(
+  server: Awaited<ReturnType<typeof startOracleServer>>,
+  referenceCapture?: OracleCapture,
+): Promise<OracleCapture> {
+  if (referenceCapture && !referenceCapture.documentRequest?.tlsClientHello?.extensions.includes("0029")) {
+    return referenceCapture;
+  }
+  let golden = await captureGoldenRealChrome(server, { mode: "headless-new" });
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (!golden.documentRequest?.tlsClientHello?.extensions.includes("0029")) break;
+    golden = await captureGoldenRealChrome(server, { mode: "headless-new" });
+  }
+  return golden;
+}
+
 export async function runPostRuntimeOracleCheck(referenceCapture?: OracleCapture): Promise<{
   comparison: OracleComparison;
   summary: PostRuntimeOracleSummary;
@@ -36,15 +51,7 @@ export async function runPostRuntimeOracleCheck(referenceCapture?: OracleCapture
   let freshPostActionCaptureVerified = false;
 
   try {
-    if (referenceCapture && !referenceCapture.documentRequest?.tlsClientHello?.extensions.includes("0029")) {
-      golden = referenceCapture;
-    } else {
-      golden = await captureGoldenRealChrome(server, { mode: "headless-new" });
-      for (let attempt = 0; attempt < 4; attempt++) {
-        if (!golden.documentRequest?.tlsClientHello?.extensions.includes("0029")) break;
-        golden = await captureGoldenRealChrome(server, { mode: "headless-new" });
-      }
-    }
+    golden = await resolveGoldenReference(server, referenceCapture);
 
     await browser.warmup(1, renderProfile);
     server.reset();
@@ -93,16 +100,23 @@ export async function runPostRuntimeOracleCheck(referenceCapture?: OracleCapture
       // Reset report & /echo capture slots while keeping initial document TLS/headers so
       // post-action capture MUST come from a brand-new probe run on the same document.
       server.resetReport();
-      const postBatch = await session.run([
-        { op: "click", target: rerunRef },
-        { op: "waitFor", text: "run:2", timeoutMs: 10_000 },
-        { op: "extract", selector: "#oracle-run-seq" },
-      ]);
+      const postBatch = await session.run(
+        [
+          {
+            op: "click",
+            target: rerunRef,
+            expect: { request: { method: "POST", path: "/report", status: 200 }, textContains: "run:2" },
+          },
+          { op: "waitFor", text: "run:2", timeoutMs: 10_000 },
+          { op: "extract", selector: "#oracle-run-seq" },
+        ],
+        { settleMaxMs: 10_000 },
+      );
       const postBatchOk =
         postBatch.ok &&
         postBatch.outcome === "ok" &&
         postBatch.steps.length === 3 &&
-        postBatch.steps.every((s) => s.ok) &&
+        postBatch.steps.every((s) => s.ok && s.effect === "confirmed") &&
         postBatch.extracted?.step_2 === "run:2";
 
       const freshPostedReport = await server.waitForReport(10_000);

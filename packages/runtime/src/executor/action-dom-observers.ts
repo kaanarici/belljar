@@ -154,6 +154,7 @@ export const INSTALL_OBSERVER = `
       urlBeforeInput: typeof location !== "undefined" ? location.href : "",
       urlChangedInInputTurn: false,
       invalidEventFired: false,
+      submitEventFired: false,
     };
 
     const processRecords = (records, forceInputTurn) => {
@@ -231,7 +232,9 @@ export const INSTALL_OBSERVER = `
       "invalid",
     ];
     const onInputEvent = (ev) => {
-      if (!ev || !ev.isTrusted) return;
+      if (!ev) return;
+      if (ev.type === "submit") obsState.submitEventFired = true;
+      if (!ev.isTrusted) return;
       if (ev.type === "invalid") obsState.invalidEventFired = true;
       if (!obsState.inInputTurn) {
         obsState.urlBeforeInput = typeof location !== "undefined" ? location.href : obsState.urlBeforeInput;

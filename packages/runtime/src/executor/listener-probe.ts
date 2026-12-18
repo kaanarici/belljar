@@ -34,6 +34,14 @@ const PRESS_EVENT_TYPES = new Set([
   "click",
 ]);
 
+/** Activation listeners that can still fire when HTML5 constraint validation blocks `submit`. */
+const BLOCKED_SUBMIT_EVENT_TYPES = new Set([
+  ...[...CLICK_EVENT_TYPES].filter((t) => t !== "submit"),
+  "invalid",
+]);
+
+const INVALID_CONTROL_EVENT_TYPES = new Set(["invalid", "focus", "focusin"]);
+
 export interface ActivationListenerProbe {
   /** True only when inspection completed cleanly; false falls back conservatively to unknown. */
   readonly known: boolean;
@@ -146,18 +154,137 @@ export function clearProbeWorldCache(bridge: CdpSessionBridge | null): void {
   if (bridge) probeWorlds.delete(bridge);
 }
 
+function buildInvalidControlsExpression(point: { x: number; y: number }): string {
+  return `(() => {
+    let doc = document, px = ${Math.round(point.x)}, py = ${Math.round(point.y)}, hit = null;
+    for (let d = 0; d < 8 && doc; d++) {
+      hit = Document.prototype.elementFromPoint.call(doc, px, py);
+      if (!hit) break;
+      for (let sd = 0; sd < 12 && hit && hit.shadowRoot; sd++) {
+        const inner = hit.shadowRoot.elementFromPoint ? hit.shadowRoot.elementFromPoint(px, py) : null;
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      if (hit && hit.tagName === "IFRAME") {
+        try {
+          const idoc = hit.contentDocument;
+          if (idoc) {
+            const r = Element.prototype.getBoundingClientRect.call(hit);
+            px -= r.left; py -= r.top; doc = idoc; continue;
+          }
+        } catch {}
+      }
+      break;
+    }
+    let form = null;
+    for (let cur = hit, d = 0; cur && d < 32; d++, cur = cur.parentNode) {
+      if (cur.nodeType === 1) {
+        if (cur.form) { form = cur.form; break; }
+        if (cur.tagName === "FORM") { form = cur; break; }
+      }
+    }
+    if (!form || typeof form.querySelectorAll !== "function") return [];
+    const controls = Array.from(form.querySelectorAll(":invalid")).slice(0, 20);
+    for (const c of controls) {
+      if (c.getAttribute("oninvalid") !== null || c.getAttribute("onfocus") !== null || c.getAttribute("onfocusin") !== null) {
+        return "inline";
+      }
+    }
+    return controls;
+  })()`;
+}
+
+async function resolveNodeListeners(
+  bridge: CdpSessionBridge,
+  nodeObjIds: readonly string[],
+  objectGroup: string,
+  extraObjIds: readonly string[] = [],
+): Promise<Array<{ listeners?: Array<{ type?: string }> }>> {
+  const described = await Promise.all(
+    nodeObjIds.map((objectId) =>
+      bridge
+        .send<{ node?: { backendNodeId?: number } }>("DOM.describeNode", { objectId, depth: 0 })
+        .catch(() => ({ node: undefined })),
+    ),
+  );
+  const backendIds = described
+    .map((d) => d.node?.backendNodeId)
+    .filter((id): id is number => typeof id === "number");
+  const resolvedNodes = await Promise.all(
+    backendIds.map((backendNodeId) =>
+      bridge
+        .send<{ object?: { objectId?: string } }>("DOM.resolveNode", { backendNodeId, objectGroup })
+        .catch(() => ({ object: undefined })),
+    ),
+  );
+  const mainObjIds = resolvedNodes
+    .map((r) => r.object?.objectId)
+    .filter((id): id is string => typeof id === "string" && id.length > 0);
+  mainObjIds.push(...extraObjIds);
+  return Promise.all(
+    mainObjIds.map((objectId) =>
+      bridge
+        .send<{ listeners?: Array<{ type?: string }> }>("DOMDebugger.getEventListeners", {
+          objectId,
+          depth: 1,
+        })
+        .catch(() => ({ listeners: undefined })),
+    ),
+  );
+}
+
+async function collectArrayObjectIds(bridge: CdpSessionBridge, arrayObjId: string): Promise<string[]> {
+  const props = await bridge.send<{ result?: Array<{ name?: string; value?: { objectId?: string } }> }>(
+    "Runtime.getProperties",
+    { objectId: arrayObjId, ownProperties: true },
+  );
+  const out: string[] = [];
+  for (const p of props.result ?? []) {
+    if (typeof p.name === "string" && /^\d+$/.test(p.name) && p.value?.objectId) {
+      out.push(p.value.objectId);
+    }
+  }
+  return out;
+}
+
+async function hasInvalidControlListener(
+  bridge: CdpSessionBridge,
+  point: { x: number; y: number },
+  mainFrameId: string | undefined,
+  objectGroup: string,
+): Promise<boolean> {
+  const { contextId } = await getProbeContextId(bridge, mainFrameId);
+  const res = await bridge.send<{ result?: { value?: unknown; objectId?: string } }>("Runtime.evaluate", {
+    expression: buildInvalidControlsExpression(point),
+    contextId,
+    returnByValue: false,
+    objectGroup,
+  });
+  if (res.result?.value === "inline") return true;
+  if (!res.result?.objectId) return false;
+  const controlObjIds = await collectArrayObjectIds(bridge, res.result.objectId);
+  if (controlObjIds.length === 0) return false;
+  const listenerResults = await resolveNodeListeners(bridge, controlObjIds, objectGroup);
+  return listenerResults.some((entry) => hasMatchingListener(entry.listeners, INVALID_CONTROL_EVENT_TYPES));
+}
+
 /**
  * Inspects main-world event listeners on the target's propagation path (`target -> ancestors -> document -> window`).
  * Fast path checks the hit node alone in 3 CDP calls; only walks ancestors when the leaf node has no matching listener.
  */
 export async function probeTargetActivationListeners(
   bridge: CdpSessionBridge | null,
-  op: "click" | "press",
+  op: "click" | "press" | "blocked_submit",
   point: { x: number; y: number } | undefined,
   mainFrameId: string | undefined,
 ): Promise<ActivationListenerProbe> {
   if (!bridge || bridge.isClosed) return { known: false, hasListener: true };
-  const wanted = op === "press" ? PRESS_EVENT_TYPES : CLICK_EVENT_TYPES;
+  const wanted =
+    op === "press"
+      ? PRESS_EVENT_TYPES
+      : op === "blocked_submit"
+        ? BLOCKED_SUBMIT_EVENT_TYPES
+        : CLICK_EVENT_TYPES;
   const objectGroup = `belljar_lp_${Math.random().toString(36).slice(2, 8)}`;
   let detectedFrameId: string | undefined = mainFrameId;
 
@@ -220,51 +347,19 @@ export async function probeTargetActivationListeners(
     const pathObjId = pathEv.result?.objectId;
     if (!pathObjId) return { known: false, hasListener: true };
 
-    const props = await bridge.send<{ result?: Array<{ name?: string; value?: { objectId?: string } }> }>(
-      "Runtime.getProperties",
-      { objectId: pathObjId, ownProperties: true },
-    );
-    const nodeObjIds: string[] = [];
-    for (const p of props.result ?? []) {
-      if (typeof p.name === "string" && /^\d+$/.test(p.name) && p.value?.objectId) {
-        nodeObjIds.push(p.value.objectId);
-      }
-    }
+    const nodeObjIds = await collectArrayObjectIds(bridge, pathObjId);
     if (nodeObjIds.length === 0) return { known: false, hasListener: true };
 
-    const described = await Promise.all(
-      nodeObjIds.map((objectId) =>
-        bridge
-          .send<{ node?: { backendNodeId?: number } }>("DOM.describeNode", { objectId, depth: 0 })
-          .catch(() => ({ node: undefined })),
-      ),
+    const listenerResults = await resolveNodeListeners(
+      bridge,
+      nodeObjIds,
+      objectGroup,
+      winEv.result?.objectId ? [winEv.result.objectId] : [],
     );
-    const backendIds = described
-      .map((d) => d.node?.backendNodeId)
-      .filter((id): id is number => typeof id === "number");
-    const resolvedNodes = await Promise.all(
-      backendIds.map((backendNodeId) =>
-        bridge
-          .send<{ object?: { objectId?: string } }>("DOM.resolveNode", { backendNodeId, objectGroup })
-          .catch(() => ({ object: undefined })),
-      ),
-    );
-    const mainObjIds = resolvedNodes
-      .map((r) => r.object?.objectId)
-      .filter((id): id is string => typeof id === "string" && id.length > 0);
-    if (winEv.result?.objectId) mainObjIds.push(winEv.result.objectId);
-
-    const listenerResults = await Promise.all(
-      mainObjIds.map((objectId) =>
-        bridge
-          .send<{ listeners?: Array<{ type?: string }> }>("DOMDebugger.getEventListeners", {
-            objectId,
-            depth: 1,
-          })
-          .catch(() => ({ listeners: undefined })),
-      ),
-    );
-    const found = listenerResults.some((res) => hasMatchingListener(res.listeners, wanted));
+    let found = listenerResults.some((res) => hasMatchingListener(res.listeners, wanted));
+    if (!found && op === "blocked_submit" && point) {
+      found = await hasInvalidControlListener(bridge, point, detectedFrameId, objectGroup);
+    }
     return { known: true, hasListener: found, ...(detectedFrameId ? { frameId: detectedFrameId } : {}) };
   } catch (err) {
     debuglog("belljar")(

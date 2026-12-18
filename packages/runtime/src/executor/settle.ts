@@ -21,6 +21,7 @@ export interface PostActionReadback {
   persistentDomChanged?: boolean;
   urlChangedInInputTurn?: boolean;
   invalidEventFired?: boolean;
+  submitEventFired?: boolean;
   domDigest: string;
   observerPresent: boolean;
   settledMs: number;

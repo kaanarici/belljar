@@ -413,7 +413,9 @@ export const ORACLE_PAGE_HTML = `<!doctype html>
     credentials: "same-origin",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(result),
-  }).catch(() => null);
+  })
+    .then((r) => r.text())
+    .catch(() => null);
   document.querySelector("#status").textContent = "ready";
   }
 

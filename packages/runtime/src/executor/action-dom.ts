@@ -358,6 +358,7 @@ export const SETTLE_OP = `async (a) => {
     let persistentDomChanged = false;
     let urlChangedInInputTurn = false;
     let invalidEventFired = false;
+    let submitEventFired = false;
     let targetConnected = false;
     let targetValue;
     let targetChecked;
@@ -369,6 +370,7 @@ export const SETTLE_OP = `async (a) => {
       persistentDomChanged = hasPersistentCausalDomChange(obsState);
       urlChangedInInputTurn = Boolean(obsState.urlChangedInInputTurn);
       invalidEventFired = Boolean(obsState.invalidEventFired);
+      submitEventFired = Boolean(obsState.submitEventFired);
       let el = obsState.targetEl;
       if (el && !__pConnected(el) && obsState.target) {
         const postResolved = __belljarResolvePinned(obsState.target, obsState.expectedSnapshotId ?? null);
@@ -416,6 +418,7 @@ export const SETTLE_OP = `async (a) => {
       persistentDomChanged,
       urlChangedInInputTurn,
       invalidEventFired,
+      submitEventFired,
       domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
       observerPresent: Boolean(obsState),
     };
