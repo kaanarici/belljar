@@ -11,7 +11,7 @@ import type { ControlCapability, ControlRole } from "./types.ts";
 const FEATURE_RULES = {
   watch: "bt",
   traceRecording: "l",
-  screencastRecording: "l",
+  screencastRecording: "b",
   downloads: "lm",
   uploads: "lm",
   dialogs: "mbt",

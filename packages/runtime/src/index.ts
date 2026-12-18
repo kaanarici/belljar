@@ -64,6 +64,14 @@ export {
   signPreparedReceiptEvidence,
   verifyReceipt,
 } from "./receipts.ts";
+export {
+  concatList,
+  type EncodeRecordingVideoInput,
+  encodeRecordingVideo,
+  RECORDING_EXPORT_ERROR_CODES,
+  RecordingExportError,
+  type RecordingExportErrorCode,
+} from "./recording-export.ts";
 export { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 export { executeSandboxedScript } from "./script.ts";
 export {

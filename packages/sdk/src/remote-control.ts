@@ -116,6 +116,8 @@ function applyStateDelta(
 }
 
 interface RemoteTransport {
+  /** Daemon origin for the lease's plain HTTP routes (recording export streams bytes, not op JSON). */
+  readonly baseOrigin?: string;
   dispatchRemoteOp<K extends Contracts.OpName>(params: DispatchCall<K>): Promise<Contracts.OpReply<K>>;
   issueControlGrant(params: IssueCall): Promise<Contracts.ControlIssueReply>;
   revokeControlGrant(params: RevokeCall): Promise<void>;
@@ -235,6 +237,33 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
     } else {
       this.cursorTrusted = false;
     }
+  }
+
+  /** `/live/recording{subPath}` on the lease's daemon with the session grant; non-2xx throws `RemoteHttpError`. */
+  async recordingRequest(subPath: string, method: "GET" | "POST", body?: object): Promise<Response> {
+    const origin = this.provider.baseOrigin;
+    if (!origin) throw new UnsupportedRemoteOperationError("recording");
+    const res = await fetch(
+      `${origin}/v1/leases/${encodeURIComponent(this.handle)}/live/recording${subPath}`,
+      {
+        method,
+        redirect: "error",
+        headers: {
+          authorization: `Bearer ${this.sessionGrant.token}`,
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      },
+    );
+    if (res.ok) return res;
+    const isJson = res.headers.get("content-type")?.includes("application/json") === true;
+    const wire = isJson ? ((await res.json()) as Contracts.WireErrorBody) : null;
+    throw new RemoteHttpError({
+      status: res.status,
+      code: wire?.error?.code ?? "internal_error",
+      ...(wire?.error?.reason ? { reason: wire.error.reason } : {}),
+      ...(wire?.error?.requestId ? { requestId: wire.error.requestId } : {}),
+    });
   }
 
   async issueControlGrant(

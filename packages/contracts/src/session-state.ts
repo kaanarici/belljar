@@ -251,6 +251,36 @@ export interface ScreencastFrameMetadata {
   deviceWidth: number;
   deviceHeight: number;
   filePath: string;
+  /** Tab (CDP targetId) whose compositor produced this frame. */
+  tabId?: string;
+}
+
+/** One tab's span in a recording; video for the tab holds its last frame until `endOffsetMs`. */
+export interface RecordingTabTimeline {
+  tabId: string;
+  frameCount: number;
+  firstOffsetMs: number;
+  /** Tab close, else recording stop (absent while recording). */
+  endOffsetMs?: number;
+  closed?: boolean;
+}
+
+export interface RecordingVideoOptions {
+  /** One tab's video; omit for the whole session across tabs. */
+  tabId?: string;
+}
+
+/** An on-demand H.264 MP4 cut from recorded frames; offsets are from the recording's `startedAtMs`. */
+export interface RecordingVideoExport {
+  recordingId: string;
+  tabId?: string;
+  path: string;
+  bytes: number;
+  codec: "h264";
+  startOffsetMs: number;
+  endOffsetMs: number;
+  durationMs: number;
+  frameCount: number;
 }
 
 export interface RecordingManifest {
@@ -270,6 +300,7 @@ export interface RecordingManifest {
   exportedDir?: string;
   manifestSha256: string;
   frames: ScreencastFrameMetadata[];
+  tabs?: RecordingTabTimeline[];
 }
 
 export interface ReceiptBackingFailure {

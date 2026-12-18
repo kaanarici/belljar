@@ -86,7 +86,14 @@ describe("session capability rules", () => {
     expect(supported(mcp)).toEqual(exposed);
     expect(mcp.features.secrets).toEqual({ supported: false, reason: "not_exposed_on_surface" });
     const cli = describeSessionCapabilities({ transport: "remote", ...owner, surface: "cli" });
-    expect(supported(cli)).toEqual(exposed);
+    expect(supported(cli)).toEqual([
+      "watch",
+      "screencastRecording",
+      "dialogs",
+      "handoff",
+      "tabs",
+      "humanize",
+    ]);
     expect(cli.features.rawCdp).toEqual({ supported: false, reason: "not_exposed_on_surface" });
     expect(
       describeSessionCapabilities({ transport: "remote", role: "owner", capability: "read", surface: "cli" })

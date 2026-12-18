@@ -419,6 +419,19 @@ export class BrowserSession {
     return this.#runtime.recordingManifest();
   }
 
+  /** Recording manifest with per-tab spans; works on remote sessions (daemon paths are blanked). */
+  recordingStatus(): Promise<Contracts.RecordingManifest> {
+    return this.#runtime.recordingStatus();
+  }
+
+  /** H.264 MP4 of one tab (`tabId`) or the whole session at `destPath`, after `stopRecording()`. */
+  exportRecordingVideo(
+    destPath: string,
+    options?: Contracts.RecordingVideoOptions,
+  ): Promise<Contracts.RecordingVideoExport> {
+    return this.#runtime.exportRecordingVideo(destPath, options);
+  }
+
   issueSignedReceipt(options: IssueReceiptOptions): Promise<Contracts.SignedEvidenceReceipt> {
     return this.#runtime.issueSignedReceipt(options);
   }

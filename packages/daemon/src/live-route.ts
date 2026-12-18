@@ -9,6 +9,7 @@ import {
 import { extractBearerToken } from "./auth.ts";
 import { makeJsonResponse, readBoundedJson } from "./http-request.ts";
 import type { DaemonLeaseManager } from "./leases.ts";
+import { handleRecordingRoute } from "./live-recording.ts";
 import { DaemonHttpError } from "./ops.ts";
 
 const LIVE_HEARTBEAT_MS = 5_000;
@@ -88,6 +89,9 @@ export async function handleLiveRoute(
   if (req.method === "GET" && subPath === "/live") {
     const nonce = createLiveViewNonce();
     return new Response(renderLiveViewPage(nonce), { status: 200, headers: liveViewPageHeaders(nonce) });
+  }
+  if (subPath === "/live/recording" || subPath.startsWith("/live/recording/")) {
+    return handleRecordingRoute(req, subPath, leaseId, manager, requestId);
   }
   const token = extractBearerToken(req);
   if (req.method === "GET" && subPath === "/live/stream") {

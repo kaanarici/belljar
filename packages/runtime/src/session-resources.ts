@@ -298,6 +298,22 @@ export abstract class SessionResources {
     return this.recorder.manifest();
   }
 
+  recordingStatus(): Promise<Contracts.RecordingManifest> {
+    return Promise.resolve(this.recorder.manifest());
+  }
+
+  /** On-demand H.264 MP4 of one tab or the whole session; `RecordingExportError` until stopped. */
+  exportRecordingVideo(
+    destPath: string,
+    options?: Contracts.RecordingVideoOptions,
+  ): Promise<Contracts.RecordingVideoExport> {
+    return this.recorder.exportVideo(destPath, options);
+  }
+
+  protected noteTabClosed(targetId: string): void {
+    this.recorder.noteTabClosed(targetId);
+  }
+
   async prepareReceiptEvidence(
     options: Contracts.ReceiptPrepareOptions = {},
   ): Promise<Contracts.PreparedReceiptEvidence> {

@@ -222,6 +222,7 @@ export class RuntimeSession extends SessionResources {
       using _w = this.writers.enter(AUTOMATION);
       this.tracer.assertOff("closeTab");
       await this.tabBridge().closeTab(targetId);
+      this.noteTabClosed(targetId);
       this.snapshotTracker.resetBaselines();
       this.lastUrl = "";
     });

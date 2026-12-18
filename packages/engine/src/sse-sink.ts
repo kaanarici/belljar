@@ -471,6 +471,8 @@ export interface ScreencastFrame {
   height: number;
   mimeType: "image/jpeg";
   data: string;
+  /** Tab (CDP targetId) the frame shows, once resolved. */
+  tabId?: string;
 }
 
 export type ScreencastFrameListener = (frame: ScreencastFrame) => void;

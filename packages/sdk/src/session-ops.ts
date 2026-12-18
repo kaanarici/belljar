@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import {
   attachSnapshotHelpers,
@@ -17,6 +19,8 @@ import {
   executeSandboxedScript,
   type HandoffController,
   type IssueReceiptOptions,
+  RECORDING_EXPORT_ERROR_CODES,
+  RecordingExportError,
   type SessionTraceHandle,
   type SessionTraceOptions,
   signPreparedReceiptEvidence,
@@ -83,6 +87,11 @@ export interface SessionOpsFacade {
   stopRecording(): Promise<Contracts.RecordingManifest>;
   exportRecording(destDir: string): Contracts.RecordingManifest;
   recordingManifest(): Contracts.RecordingManifest;
+  recordingStatus(): Promise<Contracts.RecordingManifest>;
+  exportRecordingVideo(
+    destPath: string,
+    options?: Contracts.RecordingVideoOptions,
+  ): Promise<Contracts.RecordingVideoExport>;
   issueSignedReceipt(options: IssueReceiptOptions): Promise<Contracts.SignedEvidenceReceipt>;
   flightTrace(): Contracts.FlightTrace;
   captureProfileData(allowedOrigins?: readonly string[]): Promise<{
@@ -146,6 +155,23 @@ async function remoteAction<K extends "act" | "run">(
     );
   }
   return reply.value;
+}
+
+/** Daemon recording calls; typed export refusals surface as the same `RecordingExportError` as local. */
+async function remoteRecording(
+  control: RemoteBrowserControl,
+  subPath: string,
+  method: "GET" | "POST",
+  body?: object,
+): Promise<Response> {
+  try {
+    return await control.recordingRequest(subPath, method, body);
+  } catch (error) {
+    const reason = error instanceof RemoteHttpError ? error.reason : undefined;
+    const code = RECORDING_EXPORT_ERROR_CODES.find((c) => c === reason);
+    if (!code) throw error;
+    throw new RecordingExportError(code, "Remote recording export refused");
+  }
 }
 
 const throws = (op: string) => (): never => {
@@ -282,8 +308,21 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     waitForDownload: rejects("waitForDownload"),
     downloads: () => [],
     screenshot: () => control.screenshot(),
-    startRecording: rejects("startRecording"),
-    stopRecording: rejects("stopRecording"),
+    startRecording: async (options = {}) =>
+      (await remoteRecording(control, "/start", "POST", options)).json(),
+    stopRecording: async () => (await remoteRecording(control, "/stop", "POST", {})).json(),
+    recordingStatus: async () => (await remoteRecording(control, "", "GET")).json(),
+    async exportRecordingVideo(destPath, options = {}) {
+      const query = options.tabId ? `?tab=${encodeURIComponent(options.tabId)}` : "";
+      const res = await remoteRecording(control, `/export${query}`, "GET");
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      mkdirSync(dirname(destPath), { recursive: true });
+      writeFileSync(destPath, bytes, { mode: 0o600 });
+      const meta = JSON.parse(
+        res.headers.get("x-belljar-recording") ?? "{}",
+      ) as Contracts.RecordingVideoExport;
+      return { ...meta, path: destPath, bytes: bytes.byteLength };
+    },
     exportRecording: throws("exportRecording"),
     recordingManifest: throws("recordingManifest"),
     async issueSignedReceipt(options) {
