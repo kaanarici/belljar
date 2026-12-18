@@ -188,8 +188,13 @@ class HttpClient:
                 raw = _read_bounded(res, max_bytes=max_bytes)
                 return status, raw, res.headers
         except urllib.error.HTTPError as exc:
-            raw = _read_bounded(exc)
-            _raise_http_error(exc.code, raw, exc.headers.get("retry-after") if exc.headers else None)
+            try:
+                raw = _read_bounded(exc)
+                retry_after = exc.headers.get("retry-after") if exc.headers else None
+                status_code = exc.code
+            finally:
+                exc.close()
+            _raise_http_error(status_code, raw, retry_after)
             raise  # unreachable
         except urllib.error.URLError as exc:
             raise BelljarHttpError(

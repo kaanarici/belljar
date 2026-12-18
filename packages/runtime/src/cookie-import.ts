@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { Database } from "bun:sqlite";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -18,11 +17,10 @@ import {
   signalProcessGroup,
 } from "@belljar/engine";
 
+import { prepareCookiesDb, snapshotChromeProfileCookies } from "./cookie-snapshot.ts";
+
 const log = debuglog("belljar");
-const CHROME_EPOCH_US = 11_644_473_600_000_000n;
-const SESSION_BOOST_MS = 7 * 24 * 60 * 60 * 1000;
 const VALID_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
-const SIDEKICK_EXTS = ["", "-wal", "-shm", "-journal"] as const;
 const SCRUB_ENV_RE = /(SECRET|TOKEN|API_KEY|PASSWORD|CREDENTIAL|COOKIE|AUTH|PROXY)/i;
 const CHROME_READER_FLAGS =
   "--headless=new --remote-debugging-pipe --no-first-run --no-default-browser-check --disable-background-networking --disable-breakpad --disable-component-update --disable-domain-reliability --disable-sync --metrics-recording-only --no-pings --proxy-server=http://127.0.0.1:1".split(
@@ -88,19 +86,6 @@ export interface MergeCookiesResult {
   readonly conflicts: CookieImportConflict[];
   readonly normalizedDomains: string[];
 }
-type RawSqlRow = {
-  rowid: number;
-  host_key: string;
-  name: string;
-  value: string;
-  path: string;
-  expires_utc: number;
-  is_secure: number;
-  is_httponly: number;
-  samesite: number;
-  is_persistent: number;
-  encrypted_value: Uint8Array | null;
-};
 type RawCdpCookie = SessionCookieState & { session?: boolean };
 
 export function normalizeDomainFilters(domains: readonly string[]): string[] {
@@ -249,92 +234,20 @@ function resolveProfileLayout(fromChromeDir: string, profileName = "Default") {
   );
 }
 
-const sqlSameSite = (raw: number): "Strict" | "Lax" | "None" | undefined =>
-  raw === 0 ? "None" : raw === 1 ? "Lax" : raw === 2 ? "Strict" : undefined;
-
-const chromeUtcToSec = (us: number): number | undefined => {
-  if (!Number.isFinite(us) || us <= 0) return undefined;
-  const diff = BigInt(Math.trunc(us)) - CHROME_EPOCH_US;
-  return diff > 0n ? Number(diff) / 1_000_000 : undefined;
-};
-
 function prepareTempDb(tempCookiesPath: string, normalizedDomains: readonly string[], nowMs: number) {
-  let db: Database | undefined;
   try {
-    db = new Database(tempCookiesPath);
-    const cols = new Set(
-      (db.query("PRAGMA table_info(cookies)").all() as Array<{ name: string }>).map((x) => x.name),
-    );
-    if (!cols.has("host_key") || !cols.has("name") || !cols.has("path")) {
-      throw new CookieImportError("cookies_db_corrupt", "Chrome Cookies table missing required columns");
-    }
-    const c = (n: string, fb: string) => (cols.has(n) ? n : `${fb} AS ${n}`);
-    const sql = `rowid, host_key, name, ${c("value", "''")}, path, ${c("expires_utc", "0")}, ${c("is_secure", "0")}, ${c("is_httponly", "0")}, ${c("samesite", "-1")}, ${c("is_persistent", "1")}, ${c("encrypted_value", "NULL")}`;
-    const rows = db.query(`SELECT ${sql} FROM cookies`).all() as RawSqlRow[];
-    const nowUs = BigInt(nowMs) * 1000n + CHROME_EPOCH_US;
-    const boostUs = Number(BigInt(nowMs + SESSION_BOOST_MS) * 1000n + CHROME_EPOCH_US);
-    const deleteIds: number[] = [];
-    const boostIds: number[] = [];
-    const encryptedRowKeys = new Set<string>();
-    const sessionRowKeys = new Set<string>();
-    const plaintextCookies: SessionCookieState[] = [];
-    let filteredOutCount = 0;
-    let expiredCount = 0;
-
-    for (const row of rows) {
-      if (!cookieMatchesDomains(row.host_key, normalizedDomains)) {
-        filteredOutCount += 1;
-        deleteIds.push(row.rowid);
-        continue;
-      }
-      const expBig = BigInt(Math.trunc(row.expires_utc || 0));
-      const isSession = row.is_persistent === 0 || expBig <= 0n;
-      if (!isSession && expBig <= nowUs) {
-        expiredCount += 1;
-        deleteIds.push(row.rowid);
-        continue;
-      }
-      const rowKey = exactRowKey(row.host_key, row.path, row.name);
-      if (isSession) {
-        sessionRowKeys.add(rowKey);
-        boostIds.push(row.rowid);
-      }
-      if (row.encrypted_value && row.encrypted_value.byteLength > 0) {
-        encryptedRowKeys.add(rowKey);
-      } else {
-        const sameSite = sqlSameSite(row.samesite);
-        const expires = isSession ? undefined : chromeUtcToSec(row.expires_utc);
-        const cookie: SessionCookieState = {
-          name: row.name,
-          value: row.value ?? "",
-          domain: row.host_key,
-          path: row.path || "/",
-          httpOnly: Boolean(row.is_httponly),
-          secure: Boolean(row.is_secure),
-        };
-        if (expires !== undefined) cookie.expires = expires;
-        if (sameSite) cookie.sameSite = sameSite;
-        plaintextCookies.push(cookie);
-      }
-    }
-    if (encryptedRowKeys.size > 0) {
-      const delStmt = db.prepare("DELETE FROM cookies WHERE rowid = ?");
-      for (const id of deleteIds) delStmt.run(id);
-      const boostSql = cols.has("is_persistent")
-        ? "UPDATE cookies SET is_persistent = 1, expires_utc = ? WHERE rowid = ?"
-        : "UPDATE cookies SET expires_utc = ? WHERE rowid = ?";
-      const boostStmt = db.prepare(boostSql);
-      for (const id of boostIds) boostStmt.run(boostUs, id);
-    }
-    return { plaintextCookies, encryptedRowKeys, sessionRowKeys, filteredOutCount, expiredCount };
+    return prepareCookiesDb({
+      tempCookiesPath,
+      matchesDomain: (hostKey) => cookieMatchesDomains(hostKey, normalizedDomains),
+      exactRowKey,
+      nowMs,
+    });
   } catch (error) {
     if (error instanceof CookieImportError) throw error;
     throw new CookieImportError(
       "cookies_db_corrupt",
       `Failed to read Chrome Cookies database: ${error instanceof Error ? error.message : String(error)}`,
     );
-  } finally {
-    db?.close();
   }
 }
 
@@ -437,12 +350,19 @@ export async function readChromeCookies(options: ReadChromeCookiesOptions): Prom
   mkdirSync(tempHomeDir, { recursive: true, mode: 0o700 });
   try {
     const dstCookies = join(tempUserDataDir, layout.target, layout.rel);
-    mkdirSync(dirname(dstCookies), { recursive: true, mode: 0o700 });
-    const localState = join(layout.srcUserData, "Local State");
-    if (existsSync(localState)) copyFileSync(localState, join(tempUserDataDir, "Local State"));
     const srcBase = join(layout.srcProfile, layout.rel);
-    for (const ext of SIDEKICK_EXTS)
-      if (existsSync(`${srcBase}${ext}`)) copyFileSync(`${srcBase}${ext}`, `${dstCookies}${ext}`);
+    try {
+      snapshotChromeProfileCookies({
+        srcUserData: layout.srcUserData,
+        srcBase,
+        tempUserDataDir,
+        dstCookies,
+        stageDir: join(tempRoot, "stage"),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new CookieImportError("cookies_db_corrupt", `Failed to snapshot Chrome Cookies database: ${msg}`);
+    }
 
     const prepared = prepareTempDb(dstCookies, normalizedDomains, nowMs);
     if (prepared.encryptedRowKeys.size === 0) {

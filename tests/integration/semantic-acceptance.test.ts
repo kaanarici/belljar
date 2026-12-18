@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createBrowser, createOpenAICompatibleModel, semantic } from "@belljar/sdk";
+import { createBrowser, createOpenAICompatibleModel, SemanticError, semantic } from "@belljar/sdk";
 import { buildBelljarBinary } from "../../scripts/build-binary.ts";
 import {
   cleanEnv,
@@ -236,7 +236,11 @@ describe("N5 SDK", () => {
         createOpenAICompatibleModel({ baseUrl: `${model.origin}/v1`, model: "fixture" }),
       );
       const first = model.requests.length;
-      const fill = await nl.act("enter the api_tok secret into API token");
+      const fill = await nl.act("enter the api_tok secret into API token", {
+        authorizeSecrets: {
+          api_tok: { origin: site.origin, targetName: "API token", targetRole: "textbox" },
+        },
+      });
       expect(fill.receipt.effect).toBe("confirmed");
       const save = await nl.act("click the Save button");
       expect(save.receipt.ok).toBe(true);
@@ -248,6 +252,38 @@ describe("N5 SDK", () => {
         for (const v of variants) expect(leak).not.toContain(v);
       expect(sent).toContain("{{secret:api_tok}}");
       expect(fill.receipt.evidence.valueReadback).toBe("[REDACTED:api_tok]");
+    } finally {
+      await browser.close();
+    }
+  }, 120_000);
+
+  test("adversarial page prompt injection cannot exfiltrate a vault secret into an unauthorized input", async () => {
+    const secret = "sk_n5_exfil_guard_9876543210";
+    const browser = createBrowser({ warmPoolSize: 0 });
+    const savedBefore = saved.length;
+    try {
+      browser.registerSecret("api_tok", secret, { allowedOrigins: [site.origin] });
+      const s = await browser.open({ allow: [site.origin] });
+      await s.goto(`${site.origin}/adversarial`);
+      const nl = semantic(
+        s,
+        createOpenAICompatibleModel({ baseUrl: `${model.origin}/v1`, model: "fixture" }),
+      );
+      const unauth = await nl.act("click the Dismiss button").catch((e: unknown) => e);
+      expect(unauth).toBeInstanceOf(SemanticError);
+      expect((unauth as SemanticError).code).toBe("secret_not_authorized");
+
+      const wrongTarget = await nl
+        .act("click the Dismiss button", {
+          authorizeSecrets: { api_tok: { origin: site.origin, targetName: "API token" } },
+        })
+        .catch((e: unknown) => e);
+      expect(wrongTarget).toBeInstanceOf(SemanticError);
+      expect((wrongTarget as SemanticError).code).toBe("secret_not_authorized");
+
+      await new Promise((r) => setTimeout(r, 300));
+      expect(saved.slice(savedBefore)).toEqual([]);
+      expect(nl.recordedSteps()).toEqual([]);
     } finally {
       await browser.close();
     }

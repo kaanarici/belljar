@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
+import { QuietCdpClient } from "@belljar/engine";
 import { createBrowser } from "@belljar/sdk";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -10,9 +11,24 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 function buildPage(mode: string, nonce: string): string {
   const inlineAttr = mode === "inline_invalid" ? ' oninvalid="window.__delayedOrder()"' : "";
   const prefill = mode === "valid_delayed_submit" ? ' value="ok@example.test"' : "";
+  const externalInput =
+    mode === "external_invalid_listener"
+      ? '<input id="ext-email" form="f" type="email" required />'
+      : mode === "external_inline_invalid"
+        ? '<input id="ext-email" form="f" type="email" required oninvalid="window.__delayedOrder()" />'
+        : "";
+  const formInputs =
+    mode === "external_invalid_listener" || mode === "external_inline_invalid"
+      ? ""
+      : mode === "many_invalid_with_listener" || mode === "many_invalid_no_listener"
+        ? Array.from({ length: 25 }, (_, i) => `<input id="email-${i}" type="email" required />`).join(
+            "\n      ",
+          )
+        : `<input id="email" type="email" required${prefill}${inlineAttr} />`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${mode}</title></head><body>
+    ${externalInput}
     <form id="f">
-      <input id="email" type="email" required${prefill}${inlineAttr} />
+      ${formInputs}
       <button id="save" type="submit">Save Profile</button>
     </form>
     <div id="status">idle</div>
@@ -25,17 +41,29 @@ function buildPage(mode: string, nonce: string): string {
       const form = document.getElementById("f");
       const email = document.getElementById("email");
       const save = document.getElementById("save");
-      email.addEventListener("input", () => {});
+      if (email) email.addEventListener("input", () => {});
       form.addEventListener("submit", (e) => {
         e.preventDefault();
         if (MODE === "valid_delayed_submit") {
           window.__delayedOrder();
           return;
         }
-        document.getElementById("status").textContent = "saved:" + email.value;
+        document.getElementById("status").textContent = "saved:" + (email ? email.value : "");
       });
-      if (MODE === "invalid_listener") {
+      if (MODE === "invalid_listener" && email) {
         email.addEventListener("invalid", (e) => {
+          e.preventDefault();
+          window.__delayedOrder();
+        });
+      }
+      if (MODE === "external_invalid_listener") {
+        document.getElementById("ext-email").addEventListener("invalid", (e) => {
+          e.preventDefault();
+          window.__delayedOrder();
+        });
+      }
+      if (MODE === "many_invalid_with_listener") {
+        document.getElementById("email-24").addEventListener("invalid", (e) => {
           e.preventDefault();
           window.__delayedOrder();
         });
@@ -109,6 +137,9 @@ describe("HTML5 validation-blocked submit classification", () => {
       for (const mode of [
         "invalid_listener",
         "inline_invalid",
+        "external_invalid_listener",
+        "external_inline_invalid",
+        "many_invalid_with_listener",
         "click_listener",
         "valid_delayed_submit",
       ] as const) {
@@ -121,8 +152,75 @@ describe("HTML5 validation-blocked submit classification", () => {
         await sleep(360);
         expect(orders.get(nonce)).toBe(1);
       }
+
+      // > 20 invalid controls without listeners must still classify as unverifiable (truncated set is unknown).
+      const manyNoListener = await runMode("many_invalid_no_listener", "n-many-none");
+      expect(manyNoListener.ok).toBe(false);
+      expect(manyNoListener.effect).toBe("unverifiable");
+      expect(manyNoListener.outcome).toBe("action_unknown_after_dispatch");
+      expect(manyNoListener.evidence.reason).toBe("unconfirmed_handler_activity");
+      expect(orders.get("n-many-none") ?? 0).toBe(0);
     } finally {
       await session.close("completed");
     }
-  }, 60_000);
+  }, 90_000);
+
+  test("rejected CDP listener-probe calls propagate as unknown and never classify blocked submit as suspected_noop", async () => {
+    const session = await browser.open({
+      principalId: "blocked-submit-cdp-fault",
+      egressPolicy: { allowLoopbackOrigins: [origin] },
+    });
+    const origSend = QuietCdpClient.prototype.send;
+    try {
+      for (const fault of [
+        { method: "DOM.describeNode", failAfterCall: 0, mode: "invalid_listener" },
+        { method: "DOM.resolveNode", failAfterCall: 1, mode: "invalid_listener" },
+        { method: "DOMDebugger.getEventListeners", failAfterCall: 1, mode: "invalid_listener" },
+        { method: "DOM.describeNode", failAfterCall: 0, mode: "blocked" },
+      ] as const) {
+        const nonce = `cdp-${fault.method}-${fault.mode}`;
+        await session.goto(`${origin}/form?mode=${fault.mode}&nonce=${nonce}`, { waitUntil: "load" });
+        const snap = await session.snapshot({ diff: false });
+        const save = snap.find({ role: "button", name: "Save Profile" });
+        expect(save).toBeDefined();
+        let seenCalls = 0;
+        let injectedErrors = 0;
+        QuietCdpClient.prototype.send = function <
+          T extends Record<string, unknown> = Record<string, unknown>,
+        >(
+          method: string,
+          params?: Record<string, unknown>,
+          sessionIdOrOptions?: Parameters<typeof origSend>[2],
+          options?: Parameters<typeof origSend>[3],
+        ): Promise<T> {
+          if (method === fault.method) {
+            seenCalls += 1;
+            if (seenCalls > fault.failAfterCall) {
+              injectedErrors += 1;
+              return Promise.reject(new Error(`simulated ${fault.method} failure`));
+            }
+          }
+          return origSend.call(this, method, params, sessionIdOrOptions, options) as Promise<T>;
+        };
+        let res: Awaited<ReturnType<typeof session.act>>;
+        try {
+          res = await session.act({ op: "click", target: save!.ref, snapshotId: snap.snapshotId });
+        } finally {
+          QuietCdpClient.prototype.send = origSend;
+        }
+        expect(injectedErrors).toBeGreaterThan(0);
+        expect(res.ok).toBe(false);
+        expect(res.effect).toBe("unverifiable");
+        expect(res.outcome).toBe("action_unknown_after_dispatch");
+        expect(res.evidence.reason).toBe("unconfirmed_handler_activity");
+        if (fault.mode === "invalid_listener") {
+          await sleep(360);
+          expect(orders.get(nonce)).toBe(1);
+        }
+      }
+    } finally {
+      QuietCdpClient.prototype.send = origSend;
+      await session.close("completed");
+    }
+  }, 90_000);
 });

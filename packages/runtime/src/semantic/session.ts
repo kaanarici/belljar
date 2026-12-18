@@ -2,10 +2,12 @@
 import type { ActionStep, ActReceipt } from "@belljar/contracts";
 import { type ModelMessage, type ModelPort, SemanticError } from "./model.ts";
 import {
+  assertSecretAuthorized,
   buildMessages,
   type PlannedStep,
   parseReplyObject,
   planStep,
+  type SecretAuthorization,
   type SemanticPage,
   throwIfRefusal,
 } from "./plan.ts";
@@ -35,6 +37,17 @@ export interface SemanticTranscriptEntry {
   readonly error?: { readonly code: string; readonly message: string };
 }
 
+export type { SecretAuthorization } from "./plan.ts";
+
+export interface SemanticActOptions {
+  /**
+   * Explicit caller-authorized secret bindings keyed by secret name. Any model-proposed
+   * `{{secret:NAME}}` fill or type step is refused with `SemanticError("secret_not_authorized")`
+   * unless a matching binding constrains at least `origin` or `targetName`.
+   */
+  readonly authorizeSecrets?: Readonly<Record<string, SecretAuthorization>>;
+}
+
 export interface SemanticActResult {
   readonly ref: string;
   readonly step: ActionStep;
@@ -43,7 +56,7 @@ export interface SemanticActResult {
 
 export interface SemanticSession {
   /** One step from an instruction, run and receipted by Belljar's executor. */
-  act(instruction: string): Promise<SemanticActResult>;
+  act(instruction: string, options?: SemanticActOptions): Promise<SemanticActResult>;
   /** Typed candidate steps for an instruction; runs nothing. */
   observe(instruction: string): Promise<PlannedStep[]>;
   /** Data from the current page, strictly valid against `schema` (refused otherwise). */
@@ -89,9 +102,10 @@ export function createSemanticSession(driver: SemanticDriver, model: ModelPort):
     transcript,
     recordedSteps: () =>
       transcript.flatMap((e) => (e.kind === "act" && e.step && e.receipt?.ok ? [e.step] : [])),
-    act: (instruction) =>
+    act: (instruction, options) =>
       ask("act", instruction, async (reply, page) => {
         const planned = planStep(reply, page);
+        assertSecretAuthorized(planned, page, options?.authorizeSecrets);
         const receipt = await driver.act(planned.step);
         if (receipt.effect === "refused" && receipt.evidence.reason === "ambiguous_ref")
           throw new SemanticError("ambiguous_target", receipt.error ?? "executor found several matches");

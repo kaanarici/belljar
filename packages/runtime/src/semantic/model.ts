@@ -14,7 +14,8 @@ export type SemanticErrorCode =
   | "invalid_schema"
   | "invalid_instruction"
   | "ambiguous_target"
-  | "target_not_found";
+  | "target_not_found"
+  | "secret_not_authorized";
 
 export class SemanticError extends Error {
   override readonly name = "SemanticError";

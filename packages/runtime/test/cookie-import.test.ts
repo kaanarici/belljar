@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
@@ -299,6 +299,101 @@ describe("cookie-import domain filtering and conflict merge", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("consistent SQLite snapshot survives concurrent WAL writes + wal_checkpoint(TRUNCATE) and preserves byte-identical quiescent sources", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-wal-snapshot-"));
+    try {
+      const defDir = join(dir, "Default");
+      mkdirSync(defDir, { recursive: true });
+      const dbPath = join(defDir, "Cookies");
+      const nowMs = Date.now();
+      const futureUs = Number(BigInt(nowMs + 3600_000) * 1000n + 11_644_473_600_000_000n);
+      const rowCount = 250;
+
+      const initDb = new Database(dbPath);
+      initDb.run("PRAGMA journal_mode=WAL");
+      initDb.run(`
+        CREATE TABLE cookies (
+          host_key TEXT NOT NULL,
+          name TEXT NOT NULL,
+          value TEXT NOT NULL,
+          path TEXT NOT NULL,
+          expires_utc INTEGER NOT NULL,
+          is_secure INTEGER NOT NULL,
+          is_httponly INTEGER NOT NULL,
+          samesite INTEGER NOT NULL,
+          is_persistent INTEGER NOT NULL,
+          encrypted_value BLOB
+        )
+      `);
+      initDb.run("BEGIN");
+      const ins = initDb.prepare("INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+      for (let i = 0; i < rowCount; i++) {
+        ins.run("fixture.test", `c_${i}`, `b0_${"x".repeat(512)}`, "/", futureUs, 0, 1, 1, 1, null);
+      }
+      initDb.run("COMMIT");
+      initDb.close();
+
+      // Part 1: Concurrent writer committing atomic multi-row updates + PRAGMA wal_checkpoint(TRUNCATE).
+      const writerCode = `
+        import { Database } from "bun:sqlite";
+        const db = new Database(${JSON.stringify(dbPath)});
+        db.run("PRAGMA busy_timeout = 5000");
+        db.run("PRAGMA synchronous = OFF");
+        const upd = db.prepare("UPDATE cookies SET value = ? || substr(value, instr(value, '_'))");
+        let b = 1;
+        const stopAt = Date.now() + 15000;
+        while (Date.now() < stopAt) {
+          try {
+            db.run("BEGIN IMMEDIATE");
+            upd.run("b" + b);
+            db.run("COMMIT");
+            if (b % 2 === 0) db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+            b++;
+          } catch {
+            // Transient contention while reader checkpoints is expected.
+          }
+        }
+        db.close();
+      `;
+      const writer = Bun.spawn(["bun", "-e", writerCode], { stdout: "ignore", stderr: "ignore" });
+      try {
+        await new Promise((r) => setTimeout(r, 80));
+        const seenBatches = new Set<string>();
+        for (let i = 0; i < 60; i++) {
+          const read = await readChromeCookies({ fromChromeDir: dir, domains: ["fixture.test"], nowMs });
+          expect(read.cookies).toHaveLength(rowCount);
+          const batches = new Set(read.cookies.map((c) => c.value.split("_")[0]));
+          expect(batches.size).toBe(1);
+          seenBatches.add([...batches][0] as string);
+        }
+        expect(seenBatches.size).toBeGreaterThan(1);
+      } finally {
+        writer.kill();
+        await writer.exited;
+      }
+
+      // Part 2: Quiescent WAL directory (with -wal and -shm present) stays 100% byte-identical.
+      const beforeQuiescent = hashDirectoryTree(dir);
+      const quietRead = await readChromeCookies({ fromChromeDir: dir, domains: ["fixture.test"], nowMs });
+      expect(quietRead.cookies).toHaveLength(rowCount);
+      expect(hashDirectoryTree(dir)).toEqual(beforeQuiescent);
+
+      // Part 3: Read-only WAL directory without -shm also succeeds and stays 100% byte-identical.
+      rmSync(`${dbPath}-shm`, { force: true });
+      const beforeReadOnly = hashDirectoryTree(dir);
+      chmodSync(defDir, 0o555);
+      try {
+        const roRead = await readChromeCookies({ fromChromeDir: dir, domains: ["fixture.test"], nowMs });
+        expect(roRead.cookies).toHaveLength(rowCount);
+      } finally {
+        chmodSync(defDir, 0o755);
+      }
+      expect(hashDirectoryTree(dir)).toEqual(beforeReadOnly);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });
 
 describe("real temp-HOME Chrome profile import (mock keychain)", () => {

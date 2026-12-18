@@ -41,6 +41,8 @@ const BLOCKED_SUBMIT_EVENT_TYPES = new Set([
 ]);
 
 const INVALID_CONTROL_EVENT_TYPES = new Set(["invalid", "focus", "focusin"]);
+const MAX_INVALID_CONTROLS = 20;
+const UNKNOWN_PROBE: ActivationListenerProbe = { known: false, hasListener: false };
 
 export interface ActivationListenerProbe {
   /** True only when inspection completed cleanly; false falls back conservatively to unknown. */
@@ -75,7 +77,10 @@ function buildEventPathExpression(point: { x: number; y: number } | undefined): 
                const r = Element.prototype.getBoundingClientRect.call(hit);
                px -= r.left; py -= r.top; doc = idoc; continue;
              }
-           } catch {}
+             return "uninspectable";
+           } catch {
+             return "uninspectable";
+           }
          }
          break;
        }`
@@ -87,7 +92,10 @@ function buildEventPathExpression(point: { x: number; y: number } | undefined): 
            try {
              const inner = hit.contentDocument && hit.contentDocument.activeElement;
              if (inner && inner !== hit) { hit = inner; continue; }
-           } catch {}
+             if (!hit.contentDocument) return "uninspectable";
+           } catch {
+             return "uninspectable";
+           }
          }
          break;
        }`;
@@ -95,7 +103,9 @@ function buildEventPathExpression(point: { x: number; y: number } | undefined): 
     ${drill}
     const out = [];
     let cur = hit;
-    while (cur && out.length < 40) {
+    let truncated = false;
+    while (cur) {
+      if (out.length >= 40) { truncated = true; break; }
       out.push(cur);
       const p = cur.parentNode;
       if (p) { cur = p; continue; }
@@ -106,6 +116,7 @@ function buildEventPathExpression(point: { x: number; y: number } | undefined): 
       }
       break;
     }
+    if (truncated) return "truncated";
     return out;
   })()`;
 }
@@ -172,87 +183,122 @@ function buildInvalidControlsExpression(point: { x: number; y: number }): string
             const r = Element.prototype.getBoundingClientRect.call(hit);
             px -= r.left; py -= r.top; doc = idoc; continue;
           }
-        } catch {}
+          return "uninspectable";
+        } catch {
+          return "uninspectable";
+        }
       }
       break;
     }
     let form = null;
-    for (let cur = hit, d = 0; cur && d < 32; d++, cur = cur.parentNode) {
+    for (let cur = hit, d = 0; cur && d < 32; d++) {
       if (cur.nodeType === 1) {
         if (cur.form) { form = cur.form; break; }
         if (cur.tagName === "FORM") { form = cur; break; }
       }
+      if (cur.parentNode) { cur = cur.parentNode; continue; }
+      if (typeof ShadowRoot !== "undefined" && cur instanceof ShadowRoot) { cur = cur.host; continue; }
+      break;
     }
-    if (!form || typeof form.querySelectorAll !== "function") return [];
-    const controls = Array.from(form.querySelectorAll(":invalid")).slice(0, 20);
-    for (const c of controls) {
-      if (c.getAttribute("oninvalid") !== null || c.getAttribute("onfocus") !== null || c.getAttribute("onfocusin") !== null) {
+    if (!form) return "uninspectable";
+    const win = doc && doc.defaultView ? doc.defaultView : window;
+    const formProto = (win && win.HTMLFormElement ? win.HTMLFormElement : HTMLFormElement).prototype;
+    const elProto = (win && win.Element ? win.Element : Element).prototype;
+    const elementsGetter = Object.getOwnPropertyDescriptor(formProto, "elements")?.get;
+    const rawElements = elementsGetter ? elementsGetter.call(form) : form.elements;
+    if (!rawElements || typeof rawElements.length !== "number") return "uninspectable";
+    const controls = [];
+    let truncated = false;
+    for (let i = 0; i < rawElements.length; i++) {
+      const c = rawElements[i];
+      if (!c || c.nodeType !== 1 || !elProto.matches.call(c, ":invalid")) continue;
+      if (
+        elProto.getAttribute.call(c, "oninvalid") !== null ||
+        elProto.getAttribute.call(c, "onfocus") !== null ||
+        elProto.getAttribute.call(c, "onfocusin") !== null
+      ) {
         return "inline";
       }
+      if (controls.length >= ${MAX_INVALID_CONTROLS}) {
+        truncated = true;
+        continue;
+      }
+      controls.push(c);
     }
+    if (truncated) return "truncated";
     return controls;
   })()`;
 }
 
+/** Resolves every node and returns its listeners; returns null if any node cannot be fully inspected. */
 async function resolveNodeListeners(
   bridge: CdpSessionBridge,
   nodeObjIds: readonly string[],
   objectGroup: string,
   extraObjIds: readonly string[] = [],
-): Promise<Array<{ listeners?: Array<{ type?: string }> }>> {
+): Promise<Array<ReadonlyArray<{ type?: string }>> | null> {
   const described = await Promise.all(
     nodeObjIds.map((objectId) =>
-      bridge
-        .send<{ node?: { backendNodeId?: number } }>("DOM.describeNode", { objectId, depth: 0 })
-        .catch(() => ({ node: undefined })),
+      bridge.send<{ node?: { backendNodeId?: number } }>("DOM.describeNode", { objectId, depth: 0 }),
     ),
   );
-  const backendIds = described
-    .map((d) => d.node?.backendNodeId)
-    .filter((id): id is number => typeof id === "number");
+  const backendIds: number[] = [];
+  for (const d of described) {
+    if (typeof d.node?.backendNodeId !== "number") return null;
+    backendIds.push(d.node.backendNodeId);
+  }
   const resolvedNodes = await Promise.all(
     backendIds.map((backendNodeId) =>
-      bridge
-        .send<{ object?: { objectId?: string } }>("DOM.resolveNode", { backendNodeId, objectGroup })
-        .catch(() => ({ object: undefined })),
+      bridge.send<{ object?: { objectId?: string } }>("DOM.resolveNode", { backendNodeId, objectGroup }),
     ),
   );
-  const mainObjIds = resolvedNodes
-    .map((r) => r.object?.objectId)
-    .filter((id): id is string => typeof id === "string" && id.length > 0);
+  const mainObjIds: string[] = [];
+  for (const r of resolvedNodes) {
+    if (typeof r.object?.objectId !== "string" || r.object.objectId.length === 0) return null;
+    mainObjIds.push(r.object.objectId);
+  }
   mainObjIds.push(...extraObjIds);
-  return Promise.all(
+  const listenerReplies = await Promise.all(
     mainObjIds.map((objectId) =>
-      bridge
-        .send<{ listeners?: Array<{ type?: string }> }>("DOMDebugger.getEventListeners", {
-          objectId,
-          depth: 1,
-        })
-        .catch(() => ({ listeners: undefined })),
+      bridge.send<{ listeners?: Array<{ type?: string }> }>("DOMDebugger.getEventListeners", {
+        objectId,
+        depth: 1,
+      }),
     ),
   );
-}
-
-async function collectArrayObjectIds(bridge: CdpSessionBridge, arrayObjId: string): Promise<string[]> {
-  const props = await bridge.send<{ result?: Array<{ name?: string; value?: { objectId?: string } }> }>(
-    "Runtime.getProperties",
-    { objectId: arrayObjId, ownProperties: true },
-  );
-  const out: string[] = [];
-  for (const p of props.result ?? []) {
-    if (typeof p.name === "string" && /^\d+$/.test(p.name) && p.value?.objectId) {
-      out.push(p.value.objectId);
-    }
+  const out: Array<ReadonlyArray<{ type?: string }>> = [];
+  for (const entry of listenerReplies) {
+    if (!Array.isArray(entry.listeners)) return null;
+    out.push(entry.listeners);
   }
   return out;
 }
 
-async function hasInvalidControlListener(
+async function collectArrayObjectIds(bridge: CdpSessionBridge, arrayObjId: string): Promise<string[] | null> {
+  const props = await bridge.send<{
+    result?: Array<{ name?: string; value?: { value?: unknown; objectId?: string } }>;
+  }>("Runtime.getProperties", { objectId: arrayObjId, ownProperties: true });
+  if (!Array.isArray(props.result)) return null;
+  let expectedLength: number | undefined;
+  const out: string[] = [];
+  for (const p of props.result) {
+    if (p.name === "length" && typeof p.value?.value === "number") {
+      expectedLength = p.value.value;
+    } else if (typeof p.name === "string" && /^\d+$/.test(p.name)) {
+      if (!p.value?.objectId) return null;
+      out.push(p.value.objectId);
+    }
+  }
+  if (expectedLength === undefined || out.length !== expectedLength) return null;
+  return out;
+}
+
+async function probeInvalidControlListeners(
   bridge: CdpSessionBridge,
   point: { x: number; y: number },
   mainFrameId: string | undefined,
   objectGroup: string,
-): Promise<boolean> {
+): Promise<{ known: boolean; hasListener: boolean }> {
   const { contextId } = await getProbeContextId(bridge, mainFrameId);
   const res = await bridge.send<{ result?: { value?: unknown; objectId?: string } }>("Runtime.evaluate", {
     expression: buildInvalidControlsExpression(point),
@@ -260,12 +306,22 @@ async function hasInvalidControlListener(
     returnByValue: false,
     objectGroup,
   });
-  if (res.result?.value === "inline") return true;
-  if (!res.result?.objectId) return false;
+  if (res.result?.value === "inline") return { known: true, hasListener: true };
+  if (res.result?.value === "truncated" || res.result?.value === "uninspectable") {
+    return { known: false, hasListener: false };
+  }
+  if (!res.result?.objectId) return { known: false, hasListener: false };
   const controlObjIds = await collectArrayObjectIds(bridge, res.result.objectId);
-  if (controlObjIds.length === 0) return false;
-  const listenerResults = await resolveNodeListeners(bridge, controlObjIds, objectGroup);
-  return listenerResults.some((entry) => hasMatchingListener(entry.listeners, INVALID_CONTROL_EVENT_TYPES));
+  if (controlObjIds === null) return { known: false, hasListener: false };
+  if (controlObjIds.length === 0) return { known: true, hasListener: false };
+  const listenerSets = await resolveNodeListeners(bridge, controlObjIds, objectGroup);
+  if (listenerSets === null) return { known: false, hasListener: false };
+  return {
+    known: true,
+    hasListener: listenerSets.some((listeners) =>
+      hasMatchingListener(listeners, INVALID_CONTROL_EVENT_TYPES),
+    ),
+  };
 }
 
 /**
@@ -278,7 +334,8 @@ export async function probeTargetActivationListeners(
   point: { x: number; y: number } | undefined,
   mainFrameId: string | undefined,
 ): Promise<ActivationListenerProbe> {
-  if (!bridge || bridge.isClosed) return { known: false, hasListener: true };
+  if (!bridge || bridge.isClosed) return UNKNOWN_PROBE;
+  if (op === "blocked_submit" && !point) return UNKNOWN_PROBE;
   const wanted =
     op === "press"
       ? PRESS_EVENT_TYPES
@@ -322,7 +379,7 @@ export async function probeTargetActivationListeners(
       const { contextId, frameId } = await getProbeContextId(bridge, mainFrameId);
       if (!detectedFrameId) detectedFrameId = frameId;
       try {
-        return await bridge.send<{ result?: { objectId?: string } }>("Runtime.evaluate", {
+        return await bridge.send<{ result?: { value?: unknown; objectId?: string } }>("Runtime.evaluate", {
           expression: buildEventPathExpression(point),
           contextId,
           returnByValue: false,
@@ -345,27 +402,28 @@ export async function probeTargetActivationListeners(
     ]);
 
     const pathObjId = pathEv.result?.objectId;
-    if (!pathObjId) return { known: false, hasListener: true };
+    const winObjId = winEv.result?.objectId;
+    if (!pathObjId || !winObjId) return UNKNOWN_PROBE;
 
     const nodeObjIds = await collectArrayObjectIds(bridge, pathObjId);
-    if (nodeObjIds.length === 0) return { known: false, hasListener: true };
+    if (!nodeObjIds || nodeObjIds.length === 0) return UNKNOWN_PROBE;
 
-    const listenerResults = await resolveNodeListeners(
-      bridge,
-      nodeObjIds,
-      objectGroup,
-      winEv.result?.objectId ? [winEv.result.objectId] : [],
-    );
-    let found = listenerResults.some((res) => hasMatchingListener(res.listeners, wanted));
-    if (!found && op === "blocked_submit" && point) {
-      found = await hasInvalidControlListener(bridge, point, detectedFrameId, objectGroup);
+    const listenerSets = await resolveNodeListeners(bridge, nodeObjIds, objectGroup, [winObjId]);
+    if (listenerSets === null) return UNKNOWN_PROBE;
+    const foundOnPath = listenerSets.some((listeners) => hasMatchingListener(listeners, wanted));
+    if (foundOnPath) {
+      return { known: true, hasListener: true, ...(detectedFrameId ? { frameId: detectedFrameId } : {}) };
     }
-    return { known: true, hasListener: found, ...(detectedFrameId ? { frameId: detectedFrameId } : {}) };
+    if (op === "blocked_submit" && point) {
+      const invalid = await probeInvalidControlListeners(bridge, point, detectedFrameId, objectGroup);
+      return { ...invalid, ...(detectedFrameId ? { frameId: detectedFrameId } : {}) };
+    }
+    return { known: true, hasListener: false, ...(detectedFrameId ? { frameId: detectedFrameId } : {}) };
   } catch (err) {
     debuglog("belljar")(
       `listener-probe: Activation listener inspection failed (${err instanceof Error ? err.message : String(err)})`,
     );
-    return { known: false, hasListener: true };
+    return UNKNOWN_PROBE;
   } finally {
     void bridge
       .send("Runtime.releaseObjectGroup", { objectGroup })

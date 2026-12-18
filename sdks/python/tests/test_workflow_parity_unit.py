@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import base64
+from email.message import Message
 import hashlib
 import http.server
+import io
 import json
 import threading
 import unittest
+import urllib.error
 from collections.abc import Callable
 from typing import Any
 
@@ -27,7 +30,7 @@ from belljar import (
     UploadReceipt,
     create_browser,
 )
-from belljar.transport import HttpClient, HttpSessionTransport
+from belljar.transport import HttpClient, HttpSessionTransport, MAX_RESPONSE_BYTES
 
 PNG_HEADER_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
 JPEG_HEADER_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01"
@@ -676,6 +679,59 @@ class WorkflowParityUnitTest(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 fn()
+
+    def test_http_error_response_closed_on_standard_and_oversize_errors(self) -> None:
+        class _TrackedBody(io.BytesIO):
+            def __init__(self, data: bytes) -> None:
+                super().__init__(data)
+                self.close_calls = 0
+
+            def close(self) -> None:
+                self.close_calls += 1
+                super().close()
+
+        # 1. Standard JSON HTTPError closes exc and its underlying stream.
+        std_body = _TrackedBody(b'{"error":{"code":"bad_request","reason":"nope"}}')
+        std_err = urllib.error.HTTPError("http://127.0.0.1/x", 400, "Bad Request", Message(), std_body)
+        std_close_calls = 0
+        orig_std_close = std_err.close
+
+        def _track_std_close() -> None:
+            nonlocal std_close_calls
+            std_close_calls += 1
+            orig_std_close()
+
+        std_err.close = _track_std_close  # type: ignore[method-assign]
+        client = HttpClient("http://127.0.0.1:1")
+        client._opener.open = lambda *a, **k: (_ for _ in ()).throw(std_err)  # type: ignore[method-assign]
+        with self.assertRaises(BelljarHttpError) as std_ctx:
+            client.request_bytes("GET", "/x")
+        self.assertEqual(std_ctx.exception.status, 400)
+        self.assertEqual(std_ctx.exception.code, "bad_request")
+        self.assertEqual(std_close_calls, 1)
+        self.assertTrue(std_body.closed)
+        self.assertGreaterEqual(std_body.close_calls, 1)
+
+        # 2. Oversize HTTPError where _read_bounded(exc) raises 413 still closes exc in finally.
+        big_body = _TrackedBody(b"x" * (MAX_RESPONSE_BYTES + 16))
+        big_err = urllib.error.HTTPError("http://127.0.0.1/x", 500, "Server Error", Message(), big_body)
+        big_close_calls = 0
+        orig_big_close = big_err.close
+
+        def _track_big_close() -> None:
+            nonlocal big_close_calls
+            big_close_calls += 1
+            orig_big_close()
+
+        big_err.close = _track_big_close  # type: ignore[method-assign]
+        client._opener.open = lambda *a, **k: (_ for _ in ()).throw(big_err)  # type: ignore[method-assign]
+        with self.assertRaises(BelljarHttpError) as big_ctx:
+            client.request_bytes("GET", "/x")
+        self.assertEqual(big_ctx.exception.status, 413)
+        self.assertEqual(big_ctx.exception.code, "payload_too_large")
+        self.assertEqual(big_close_calls, 1)
+        self.assertTrue(big_body.closed)
+        self.assertGreaterEqual(big_body.close_calls, 1)
 
 
 if __name__ == "__main__":

@@ -79,8 +79,7 @@ async function isKnownNoopAfterWindow(
     !post.submitEventFired &&
     !pre.targetHasInlineHandler
   ) {
-    if (result.hasJsListener === false) return true;
-    if (!window.bridge) return false;
+    if (!window.bridge || !result.dispatchPoint) return false;
     const probe = await probeTargetActivationListeners(
       window.bridge,
       "blocked_submit",
