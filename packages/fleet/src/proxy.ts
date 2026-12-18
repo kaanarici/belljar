@@ -308,6 +308,7 @@ const FORWARDED_RESPONSE_HEADERS = [
   "referrer-policy",
   "x-content-type-options",
   "x-belljar-live-view",
+  "x-belljar-recording",
   "content-disposition",
 ];
 

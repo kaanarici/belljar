@@ -50,6 +50,9 @@ from .errors import BelljarHttpError, CatalogOpError
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        # The 3xx response is never returned to a caller, so nothing else would close its socket.
+        if fp is not None:
+            fp.close()
         raise BelljarHttpError(
             status=code,
             code="unexpected_redirect",

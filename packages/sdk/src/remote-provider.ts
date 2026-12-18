@@ -108,7 +108,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   readonly baseOrigin: string;
   readonly #reads: GraduatedReads.RemoteGraduatedReads;
   private readonly apiKey: string;
-  private readonly fetchFn: typeof globalThis.fetch;
+  readonly fetchImpl: typeof globalThis.fetch;
   private readonly tracked = new Map<string, TrackedRemoteLease>();
 
   constructor(options: RemoteLeaseProviderOptions) {
@@ -118,8 +118,8 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       throw new Error("RemoteLeaseProvider requires a non-empty apiKey");
     }
     this.apiKey = options.apiKey.trim();
-    this.fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
-    this.#reads = new GraduatedReads.RemoteGraduatedReads(this.baseOrigin, this.apiKey, this.fetchFn);
+    this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#reads = new GraduatedReads.RemoteGraduatedReads(this.baseOrigin, this.apiKey, this.fetchImpl);
   }
   /** Registers a qualified plan for pre-lease graduated reads; no browser lease is opened. */
   registerGraduatedRead(
@@ -173,7 +173,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
       ...(init.headers ?? {}),
     };
-    const res = await this.fetchFn(`${this.baseOrigin}${path}`, {
+    const res = await this.fetchImpl(`${this.baseOrigin}${path}`, {
       method: init.method,
       headers,
       redirect: "error",

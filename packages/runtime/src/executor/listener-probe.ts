@@ -59,6 +59,17 @@ interface ProbeWorldEntry {
 
 const probeWorlds = new WeakMap<CdpSessionBridge, ProbeWorldEntry>();
 
+/**
+ * Prototype getters for the walks below. A form (or document) exposes named children as properties, so
+ * `<input name="parentNode" form="f">` would make `form.parentNode` skip the form's real ancestors.
+ */
+const SAFE_GETTERS = `const getter = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+     const parentOf = getter(Node.prototype, "parentNode");
+     const nodeTypeOf = getter(Node.prototype, "nodeType");
+     const viewOf = getter(Document.prototype, "defaultView");`;
+
+type EvaluateReply = { result?: { value?: unknown; objectId?: string }; exceptionDetails?: unknown };
+
 function buildEventPathExpression(point: { x: number; y: number } | undefined): string {
   const drill = point
     ? `let doc = document, px = ${Math.round(point.x)}, py = ${Math.round(point.y)}, hit = null;
@@ -100,6 +111,7 @@ function buildEventPathExpression(point: { x: number; y: number } | undefined): 
          break;
        }`;
   return `(() => {
+    ${SAFE_GETTERS}
     ${drill}
     const out = [];
     let cur = hit;
@@ -107,11 +119,12 @@ function buildEventPathExpression(point: { x: number; y: number } | undefined): 
     while (cur) {
       if (out.length >= 40) { truncated = true; break; }
       out.push(cur);
-      const p = cur.parentNode;
+      const p = parentOf.call(cur);
       if (p) { cur = p; continue; }
       if (typeof ShadowRoot !== "undefined" && cur instanceof ShadowRoot) { cur = cur.host; continue; }
-      if (cur.nodeType === 9 && cur.defaultView && cur.defaultView.frameElement) {
-        cur = cur.defaultView.frameElement;
+      const view = nodeTypeOf.call(cur) === 9 ? viewOf.call(cur) : null;
+      if (view && view.frameElement) {
+        cur = view.frameElement;
         continue;
       }
       break;
@@ -161,12 +174,10 @@ async function getProbeContextId(
   return { contextId: created.executionContextId, frameId };
 }
 
-export function clearProbeWorldCache(bridge: CdpSessionBridge | null): void {
-  if (bridge) probeWorlds.delete(bridge);
-}
-
 function buildInvalidControlsExpression(point: { x: number; y: number }): string {
   return `(() => {
+    ${SAFE_GETTERS}
+    const tagOf = getter(Element.prototype, "tagName");
     let doc = document, px = ${Math.round(point.x)}, py = ${Math.round(point.y)}, hit = null;
     for (let d = 0; d < 8 && doc; d++) {
       hit = Document.prototype.elementFromPoint.call(doc, px, py);
@@ -192,11 +203,12 @@ function buildInvalidControlsExpression(point: { x: number; y: number }): string
     }
     let form = null;
     for (let cur = hit, d = 0; cur && d < 32; d++) {
-      if (cur.nodeType === 1) {
+      if (nodeTypeOf.call(cur) === 1) {
+        if (tagOf.call(cur) === "FORM") { form = cur; break; }
         if (cur.form) { form = cur.form; break; }
-        if (cur.tagName === "FORM") { form = cur; break; }
       }
-      if (cur.parentNode) { cur = cur.parentNode; continue; }
+      const p = parentOf.call(cur);
+      if (p) { cur = p; continue; }
       if (typeof ShadowRoot !== "undefined" && cur instanceof ShadowRoot) { cur = cur.host; continue; }
       break;
     }
@@ -300,12 +312,13 @@ async function probeInvalidControlListeners(
   objectGroup: string,
 ): Promise<{ known: boolean; hasListener: boolean }> {
   const { contextId } = await getProbeContextId(bridge, mainFrameId);
-  const res = await bridge.send<{ result?: { value?: unknown; objectId?: string } }>("Runtime.evaluate", {
+  const res = await bridge.send<EvaluateReply>("Runtime.evaluate", {
     expression: buildInvalidControlsExpression(point),
     contextId,
     returnByValue: false,
     objectGroup,
   });
+  if (res.exceptionDetails) return { known: false, hasListener: false };
   if (res.result?.value === "inline") return { known: true, hasListener: true };
   if (res.result?.value === "truncated" || res.result?.value === "uninspectable") {
     return { known: false, hasListener: false };
@@ -379,7 +392,7 @@ export async function probeTargetActivationListeners(
       const { contextId, frameId } = await getProbeContextId(bridge, mainFrameId);
       if (!detectedFrameId) detectedFrameId = frameId;
       try {
-        return await bridge.send<{ result?: { value?: unknown; objectId?: string } }>("Runtime.evaluate", {
+        return await bridge.send<EvaluateReply>("Runtime.evaluate", {
           expression: buildEventPathExpression(point),
           contextId,
           returnByValue: false,
@@ -394,12 +407,14 @@ export async function probeTargetActivationListeners(
 
     const [pathEv, winEv] = await Promise.all([
       evalPath(true),
-      bridge.send<{ result?: { objectId?: string } }>("Runtime.evaluate", {
+      bridge.send<EvaluateReply>("Runtime.evaluate", {
         expression: "window",
         returnByValue: false,
         objectGroup,
       }),
     ]);
+    // A thrown value comes back as `result` too: never walk it as if it were the path.
+    if (pathEv.exceptionDetails || winEv.exceptionDetails) return UNKNOWN_PROBE;
 
     const pathObjId = pathEv.result?.objectId;
     const winObjId = winEv.result?.objectId;

@@ -14,7 +14,7 @@ import { dispatchHumanInput, joinLiveView, type LiveViewerHandle, removeLiveView
 import { NetworkCapture } from "./network-capture.ts";
 import { normalizeAllowedOrigins } from "./profiles.ts";
 import { prepareReceiptEvidence, signPreparedReceiptEvidence } from "./receipts.ts";
-import { HeadlessScreencastRecorder } from "./recorder.ts";
+import { HeadlessScreencastRecorder, type RecordingVideoExportOptions } from "./recorder.ts";
 
 type GuardedControlBridge = NonNullable<ReturnType<typeof getGuardedControlBridge>>;
 type ScreencastSink = Parameters<SharedScreencast["addSink"]>[0];
@@ -305,7 +305,7 @@ export abstract class SessionResources {
   /** On-demand H.264 MP4 of one tab or the whole session; `RecordingExportError` until stopped. */
   exportRecordingVideo(
     destPath: string,
-    options?: Contracts.RecordingVideoOptions,
+    options?: RecordingVideoExportOptions,
   ): Promise<Contracts.RecordingVideoExport> {
     return this.recorder.exportVideo(destPath, options);
   }

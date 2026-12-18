@@ -17,7 +17,7 @@ import {
   signalProcessGroup,
 } from "@belljar/engine";
 
-import { prepareCookiesDb, snapshotChromeProfileCookies } from "./cookie-snapshot.ts";
+import { prepareCookiesDb, SqliteUnavailableError, snapshotChromeProfileCookies } from "./cookie-snapshot.ts";
 
 const log = debuglog("belljar");
 const VALID_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
@@ -33,6 +33,7 @@ export type CookieImportErrorReason =
   | "source_not_found"
   | "cookies_db_not_found"
   | "cookies_db_corrupt"
+  | "sqlite_unavailable"
   | "chrome_launch_failed"
   | "decryption_failed";
 
@@ -245,7 +246,7 @@ function prepareTempDb(tempCookiesPath: string, normalizedDomains: readonly stri
   } catch (error) {
     if (error instanceof CookieImportError) throw error;
     throw new CookieImportError(
-      "cookies_db_corrupt",
+      error instanceof SqliteUnavailableError ? "sqlite_unavailable" : "cookies_db_corrupt",
       `Failed to read Chrome Cookies database: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
@@ -361,7 +362,8 @@ export async function readChromeCookies(options: ReadChromeCookiesOptions): Prom
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      throw new CookieImportError("cookies_db_corrupt", `Failed to snapshot Chrome Cookies database: ${msg}`);
+      const reason = error instanceof SqliteUnavailableError ? "sqlite_unavailable" : "cookies_db_corrupt";
+      throw new CookieImportError(reason, `Failed to snapshot Chrome Cookies database: ${msg}`);
     }
 
     const prepared = prepareTempDb(dstCookies, normalizedDomains, nowMs);

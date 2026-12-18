@@ -100,4 +100,21 @@ describe("session capability rules", () => {
         .features.dialogs,
     ).toEqual({ supported: false, reason: "read_capability" });
   });
+  test("remote recording start/stop and Playwright need a full grant; local recording does not", () => {
+    const full = { supported: false, reason: "full_capability_required" } as const;
+    for (const capability of ["read", "interact"] as const) {
+      const remote = describeSessionCapabilities({ transport: "remote", role: "owner", capability });
+      expect(remote.features.screencastRecording).toEqual(full);
+      if (capability === "interact") expect(remote.features.playwrightMode).toEqual(full);
+    }
+    expect(
+      describeSessionCapabilities({ transport: "remote", ...owner }).features.screencastRecording,
+    ).toEqual({
+      supported: true,
+    });
+    expect(
+      describeSessionCapabilities({ transport: "local", role: "owner", capability: "read" }).features
+        .screencastRecording,
+    ).toEqual({ supported: true });
+  });
 });

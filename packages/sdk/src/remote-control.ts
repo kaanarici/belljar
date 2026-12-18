@@ -33,6 +33,27 @@ export class RemoteHttpError extends Error {
   }
 }
 
+/** A non-2xx daemon reply as `RemoteHttpError`; a body that is not a wire error keeps the HTTP status. */
+async function remoteHttpError(res: Response): Promise<RemoteHttpError> {
+  let wire: Partial<Contracts.WireErrorBody> | null = null;
+  try {
+    wire = JSON.parse(await res.text()) as Partial<Contracts.WireErrorBody> | null;
+  } catch {
+    wire = null;
+  }
+  const error = wire?.error;
+  const retryAfter = Number(res.headers.get("retry-after") ?? Number.NaN);
+  const retryAfterMs = error?.retryAfterMs ?? (Number.isFinite(retryAfter) ? retryAfter * 1000 : undefined);
+  return new RemoteHttpError({
+    status: res.status,
+    code: error?.code ?? "internal_error",
+    ...(error?.reason ? { reason: error.reason } : {}),
+    ...(error?.retryable !== undefined ? { retryable: error.retryable } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    ...(error?.requestId ? { requestId: error.requestId } : {}),
+  });
+}
+
 export class UnsupportedRemoteOperationError extends Error {
   readonly code = "unsupported_remote_operation" as const;
   readonly operation: string;
@@ -118,6 +139,8 @@ function applyStateDelta(
 interface RemoteTransport {
   /** Daemon origin for the lease's plain HTTP routes (recording export streams bytes, not op JSON). */
   readonly baseOrigin?: string;
+  /** The provider's injected fetch for those routes; global `fetch` when the provider exposes none. */
+  readonly fetchImpl?: typeof globalThis.fetch;
   dispatchRemoteOp<K extends Contracts.OpName>(params: DispatchCall<K>): Promise<Contracts.OpReply<K>>;
   issueControlGrant(params: IssueCall): Promise<Contracts.ControlIssueReply>;
   revokeControlGrant(params: RevokeCall): Promise<void>;
@@ -243,7 +266,8 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
   async recordingRequest(subPath: string, method: "GET" | "POST", body?: object): Promise<Response> {
     const origin = this.provider.baseOrigin;
     if (!origin) throw new UnsupportedRemoteOperationError("recording");
-    const res = await fetch(
+    const fetchImpl = this.provider.fetchImpl ?? globalThis.fetch;
+    const res = await fetchImpl(
       `${origin}/v1/leases/${encodeURIComponent(this.handle)}/live/recording${subPath}`,
       {
         method,
@@ -256,14 +280,7 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
       },
     );
     if (res.ok) return res;
-    const isJson = res.headers.get("content-type")?.includes("application/json") === true;
-    const wire = isJson ? ((await res.json()) as Contracts.WireErrorBody) : null;
-    throw new RemoteHttpError({
-      status: res.status,
-      code: wire?.error?.code ?? "internal_error",
-      ...(wire?.error?.reason ? { reason: wire.error.reason } : {}),
-      ...(wire?.error?.requestId ? { requestId: wire.error.requestId } : {}),
-    });
+    throw await remoteHttpError(res);
   }
 
   async issueControlGrant(

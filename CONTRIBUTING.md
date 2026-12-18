@@ -39,8 +39,6 @@ gcc -O2 -Wall -Wextra -Werror packages/sandbox/guest/init.c -o /tmp/belljar-init
 gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o /tmp/belljar-prewarm-cache
 ```
 
-`bun run ci:boat` is for maintainers. It runs all of the above on Ubuntu 24.04 in a paid Boat.dev sandbox and needs a Boat account. You don't need it to contribute.
-
 ## Rules every change keeps
 
 1. **Deny-by-default egress.** Never weaken the private, loopback, link-local or metadata address checks, even under `allow: ["*"]` or `allowPublicInternet: true`.

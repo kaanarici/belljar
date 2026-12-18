@@ -4,20 +4,23 @@ import type { ControlCapability, ControlRole } from "./types.ts";
 /**
  * Session features whose availability differs by surface, transport, role, or capability, each with its rule:
  * `l` local transport only (no daemon wire op), `m` needs a mutating control (owner role above `read`),
- * `r` needs a mutating control on remote sessions only, `n` needs the Bun-hosted CDP bridge on local sessions,
- * `b` invokable from `belljar browse`, `t` invokable as a `belljar mcp` tool. The SDK reaches every feature.
+ * `r` needs a mutating control on remote sessions only, `f` needs a `full` grant on remote sessions,
+ * `n` needs the Bun-hosted CDP bridge on local sessions, `b` invokable from `belljar browse`, `t` invokable as
+ * a `belljar mcp` tool. The SDK reaches every feature.
  * Verified against Chrome by the SDK conformance test and the CLI and MCP suites.
  */
 const FEATURE_RULES = {
   watch: "bt",
   traceRecording: "l",
-  screencastRecording: "b",
+  // The daemon serves status and export to any grant, but start/stop wipe or cut a recording: full only.
+  screencastRecording: "bf",
   downloads: "lm",
   uploads: "lm",
   dialogs: "mbt",
   cookies: "l",
   rawCdp: "n",
-  playwrightMode: "mn",
+  // The daemon issues `cdp_owner` grants (the only Playwright-capable endpoint) to full grants only.
+  playwrightMode: "mnf",
   liveView: "",
   // Local pause/resume is controller state any role may set; the daemon refuses it on read grants.
   handoff: "rbt",
@@ -84,9 +87,7 @@ function unavailableReason(
     if (input.role === "observer") return "observer_role";
     if (input.capability === "read") return "read_capability";
   }
-  // The daemon issues `cdp_owner` grants (the only Playwright-capable endpoint) to full grants only.
-  if (feature === "playwrightMode" && remote && input.capability !== "full")
-    return "full_capability_required";
+  if (remote && rule.includes("f") && input.capability !== "full") return "full_capability_required";
   if (feature === "secrets" && !input.secretTripwire) return "secret_tripwire_unwired";
   return undefined;
 }

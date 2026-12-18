@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, rmSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { dirname } from "node:path";
+import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import {
   attachSnapshotHelpers,
@@ -174,6 +177,80 @@ async function remoteRecording(
   }
 }
 
+function isVideoExport(value: unknown): value is Contracts.RecordingVideoExport {
+  if (value === null || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.recordingId === "string" &&
+    v.codec === "h264" &&
+    ["startOffsetMs", "endOffsetMs", "durationMs", "frameCount"].every((k) => typeof v[k] === "number")
+  );
+}
+
+/** The export's metadata header, or a loud `recording_export_invalid` (a stripped header is not `{}`). */
+function exportMetadata(res: Response): Contracts.RecordingVideoExport {
+  let meta: unknown;
+  try {
+    meta = JSON.parse(res.headers.get("x-belljar-recording") ?? "");
+  } catch {
+    meta = undefined;
+  }
+  const type = res.headers.get("content-type") ?? "";
+  if (!type.startsWith("video/mp4") || !isVideoExport(meta)) {
+    throw new RecordingExportError(
+      "recording_export_invalid",
+      `Export reply is not an MP4 with recording metadata (content-type ${type || "missing"})`,
+    );
+  }
+  return meta;
+}
+
+/** Streams the body to a private `.partial` beside `destPath`, then renames it into place. */
+async function saveVideo(res: Response, destPath: string): Promise<number> {
+  mkdirSync(dirname(destPath), { recursive: true });
+  const partial = `${destPath}.${randomUUID()}.partial`;
+  const file = await open(partial, "wx", 0o600);
+  let bytes = 0;
+  try {
+    const reader = res.body?.getReader();
+    for (let chunk = await reader?.read(); chunk && !chunk.done; chunk = await reader?.read()) {
+      await file.write(chunk.value);
+      bytes += chunk.value.byteLength;
+    }
+    await file.close();
+    renameSync(partial, destPath);
+    return bytes;
+  } catch (error) {
+    await file
+      .close()
+      .catch((error: unknown) => debuglog("belljar")(`recording: partial close failed: ${String(error)}`));
+    rmSync(partial, { force: true });
+    throw error;
+  }
+}
+
+async function exportRemoteVideo(
+  control: RemoteBrowserControl,
+  destPath: string,
+  tabId: string | undefined,
+): Promise<Contracts.RecordingVideoExport> {
+  const res = await remoteRecording(
+    control,
+    `/export${tabId ? `?tab=${encodeURIComponent(tabId)}` : ""}`,
+    "GET",
+  );
+  let meta: Contracts.RecordingVideoExport;
+  try {
+    meta = exportMetadata(res);
+  } catch (error) {
+    await res.body
+      ?.cancel()
+      .catch((e: unknown) => debuglog("belljar")(`recording: body cancel failed: ${String(e)}`));
+    throw error;
+  }
+  return { ...meta, path: destPath, bytes: await saveVideo(res, destPath) };
+}
+
 const throws = (op: string) => (): never => {
   throw new UnsupportedRemoteOperationError(op);
 };
@@ -312,17 +389,7 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       (await remoteRecording(control, "/start", "POST", options)).json(),
     stopRecording: async () => (await remoteRecording(control, "/stop", "POST", {})).json(),
     recordingStatus: async () => (await remoteRecording(control, "", "GET")).json(),
-    async exportRecordingVideo(destPath, options = {}) {
-      const query = options.tabId ? `?tab=${encodeURIComponent(options.tabId)}` : "";
-      const res = await remoteRecording(control, `/export${query}`, "GET");
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      mkdirSync(dirname(destPath), { recursive: true });
-      writeFileSync(destPath, bytes, { mode: 0o600 });
-      const meta = JSON.parse(
-        res.headers.get("x-belljar-recording") ?? "{}",
-      ) as Contracts.RecordingVideoExport;
-      return { ...meta, path: destPath, bytes: bytes.byteLength };
-    },
+    exportRecordingVideo: (destPath, options = {}) => exportRemoteVideo(control, destPath, options.tabId),
     exportRecording: throws("exportRecording"),
     recordingManifest: throws("recordingManifest"),
     async issueSignedReceipt(options) {

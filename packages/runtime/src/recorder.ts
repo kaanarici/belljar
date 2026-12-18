@@ -10,8 +10,22 @@ import type {
   ScreencastFrameMetadata,
   ScreencastRecordingOptions,
 } from "@belljar/contracts";
-import type { ScreencastFrame, SharedScreencast } from "@belljar/engine/internal";
-import { encodeRecordingVideo, RecordingExportError } from "./recording-export.ts";
+import {
+  type ScreencastFrame,
+  ScreencastSubscriberLimitError,
+  type SharedScreencast,
+} from "@belljar/engine/internal";
+import {
+  encodeRecordingVideo,
+  jpegSize,
+  type RecordedVideoFrame,
+  RecordingExportError,
+} from "./recording-export.ts";
+
+/** `signal` cancels the encode (the daemon passes the HTTP request's). */
+export interface RecordingVideoExportOptions extends RecordingVideoOptions {
+  signal?: AbortSignal;
+}
 
 const DEFAULT_MAX_FRAMES = 120;
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
@@ -21,6 +35,7 @@ function computeManifestSha256(
   leaseId: string,
   generation: number,
   frames: readonly ScreencastFrameMetadata[],
+  tabs: readonly RecordingTabTimeline[],
 ): string {
   const hash = createHash("sha256");
   hash.update(`${recordingId}:${leaseId}:${generation}`);
@@ -28,7 +43,20 @@ function computeManifestSha256(
     hash.update(`|${frame.index}:${frame.offsetMs}:${frame.byteLength}:${frame.sha256}`);
     if (frame.tabId) hash.update(`@${frame.tabId}`);
   }
+  for (const t of tabs) {
+    hash.update(`#${t.tabId}:${t.frameCount}:${t.firstOffsetMs}:${t.endOffsetMs ?? ""}:${t.closed ? 1 : 0}`);
+  }
   return hash.digest("hex");
+}
+
+function startError(error: unknown): unknown {
+  if (error instanceof ScreencastSubscriberLimitError) {
+    return new RecordingExportError("recording_subscriber_limit", error.message);
+  }
+  if (error instanceof Error && error.message === "screencast_closed") {
+    return new RecordingExportError("recording_closed", "The session's screencast is closed");
+  }
+  return error;
 }
 
 /**
@@ -53,6 +81,10 @@ export class HeadlessScreencastRecorder {
   /** When a cap first refused a frame: video stops there instead of holding a stale frame. */
   private cappedAtMs: number | undefined;
   private readonly frames: ScreencastFrameMetadata[] = [];
+  /** JPEG pixel size per frame index, taken while the bytes are in memory so export never re-reads files. */
+  private readonly sizes = new Map<number, { width: number; height: number }>();
+  /** Exports encoding right now; `start()` would delete the frames under them. */
+  private exporting = 0;
   private readonly tabs = new Map<string, RecordingTabTimeline>();
   private unsubscribe: (() => void) | null = null;
   private closed = false;
@@ -73,13 +105,19 @@ export class HeadlessScreencastRecorder {
 
   async start(options: ScreencastRecordingOptions = {}): Promise<RecordingManifest> {
     if (this.closed) {
-      throw new Error("Screencast recorder is closed");
+      throw new RecordingExportError("recording_closed", "Screencast recorder is closed");
     }
     if (!this.screencast) {
       throw new Error("Screencast recording requires an active CDP session bridge");
     }
     if (this.active) {
       return this.manifest();
+    }
+    if (this.exporting > 0) {
+      throw new RecordingExportError(
+        "recording_export_in_progress",
+        "An export of the previous recording is still encoding",
+      );
     }
 
     this.cleanupTempDir();
@@ -94,6 +132,7 @@ export class HeadlessScreencastRecorder {
     this.cappedBy = undefined;
     this.cappedAtMs = undefined;
     this.frames.length = 0;
+    this.sizes.clear();
     this.tabs.clear();
 
     this.active = true;
@@ -102,7 +141,7 @@ export class HeadlessScreencastRecorder {
       detach = await this.screencast.addFrameListener((frame) => this.saveFrame(frame));
     } catch (error) {
       this.active = false;
-      throw error;
+      throw startError(error);
     }
     // stop() or close() ran while the stream was starting.
     if (!this.active) detach();
@@ -122,6 +161,7 @@ export class HeadlessScreencastRecorder {
     const index = this.frames.length + 1;
     const filePath = join(this.tempDir, `frame-${String(index).padStart(4, "0")}.jpg`);
     writeFileSync(filePath, bytes);
+    this.sizes.set(index, jpegSize(bytes) ?? { width: 0, height: 0 });
     this.totalBytes += bytes.byteLength;
     const capturedAtMs = Math.max(frame.capturedAtMs, this.startedAtMs);
     const offsetMs = capturedAtMs - this.startedAtMs;
@@ -166,11 +206,16 @@ export class HeadlessScreencastRecorder {
   }
 
   manifest(): RecordingManifest {
+    const tabs = [...this.tabs.values()].map((t) => ({
+      ...t,
+      endOffsetMs: t.endOffsetMs ?? this.endOffsetMs(),
+    }));
     const manifestSha256 = computeManifestSha256(
       this.recordingId,
       this.leaseId,
       this.generation,
       this.frames,
+      tabs,
     );
     return {
       recordingId: this.recordingId,
@@ -189,7 +234,7 @@ export class HeadlessScreencastRecorder {
       ...(this.exportedDir ? { exportedDir: this.exportedDir } : {}),
       manifestSha256,
       frames: this.frames.map((f) => ({ ...f })),
-      tabs: [...this.tabs.values()].map((t) => ({ ...t, endOffsetMs: t.endOffsetMs ?? this.endOffsetMs() })),
+      tabs,
     };
   }
 
@@ -198,27 +243,48 @@ export class HeadlessScreencastRecorder {
     return Math.min(this.stoppedAtMs, this.cappedAtMs ?? Number.POSITIVE_INFINITY) - this.startedAtMs;
   }
 
-  /** Encodes one tab (or the whole session) to H.264 MP4 at `destPath`; only after `stop()`. */
-  async exportVideo(destPath: string, options: RecordingVideoOptions = {}): Promise<RecordingVideoExport> {
+  /**
+   * Encodes one tab (or the whole session) to H.264 MP4 at `destPath`; only after `stop()`. Everything the
+   * result reports is read before the encode, and `start()` is refused until it finishes.
+   */
+  async exportVideo(
+    destPath: string,
+    options: RecordingVideoExportOptions = {},
+  ): Promise<RecordingVideoExport> {
     if (!this.recordingId || !this.tempDir) {
       throw new RecordingExportError("recording_not_enabled", "No recording was started on this session");
     }
     if (this.active) throw new RecordingExportError("recording_in_progress", "Stop the recording first");
-    const { tabId } = options;
+    const { tabId, signal } = options;
     const tab = tabId === undefined ? undefined : this.tabs.get(tabId);
     if (tabId !== undefined && !tab) {
       throw new RecordingExportError("recording_tab_not_found", `No frames recorded for tab ${tabId}`);
     }
-    const frames = tabId === undefined ? this.frames : this.frames.filter((f) => f.tabId === tabId);
+    const recordingId = this.recordingId;
+    const startedAtMs = this.startedAtMs;
+    const frames: RecordedVideoFrame[] = this.frames
+      .filter((f) => tabId === undefined || f.tabId === tabId)
+      .map((f) => ({
+        filePath: f.filePath,
+        capturedAtMs: f.capturedAtMs,
+        ...(this.sizes.get(f.index) ?? { width: 0, height: 0 }),
+      }));
     const endOffsetMs = tab?.endOffsetMs ?? this.endOffsetMs() ?? 0;
-    const video = await encodeRecordingVideo({
-      frames,
-      endAtMs: this.startedAtMs + endOffsetMs,
-      outPath: destPath,
-    });
-    const startOffsetMs = (frames[0]?.capturedAtMs ?? this.startedAtMs) - this.startedAtMs;
+    this.exporting += 1;
+    let video: { bytes: number; durationMs: number };
+    try {
+      video = await encodeRecordingVideo({
+        frames,
+        endAtMs: startedAtMs + endOffsetMs,
+        outPath: destPath,
+        ...(signal ? { signal } : {}),
+      });
+    } finally {
+      this.exporting -= 1;
+    }
+    const startOffsetMs = (frames[0]?.capturedAtMs ?? startedAtMs) - startedAtMs;
     return {
-      recordingId: this.recordingId,
+      recordingId,
       ...(tabId !== undefined ? { tabId } : {}),
       path: destPath,
       bytes: video.bytes,

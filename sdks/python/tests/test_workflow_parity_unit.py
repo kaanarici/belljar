@@ -734,5 +734,16 @@ class WorkflowParityUnitTest(unittest.TestCase):
         self.assertGreaterEqual(big_body.close_calls, 1)
 
 
+class RedirectRefusalTest(unittest.TestCase):
+    def test_refused_redirect_closes_its_response(self) -> None:
+        from belljar.transport import _NoRedirectHandler
+
+        body = io.BytesIO(b"<html>moved</html>")
+        with self.assertRaises(BelljarHttpError) as caught:
+            _NoRedirectHandler().redirect_request(None, body, 302, "Found", Message(), "http://elsewhere.test/")
+        self.assertEqual(caught.exception.code, "unexpected_redirect")
+        self.assertTrue(body.closed)
+
+
 if __name__ == "__main__":
     unittest.main()

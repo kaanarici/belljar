@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { getTrimmedString } from "./args.ts";
 import type { BrowseRequest } from "./browse-args.ts";
@@ -16,6 +20,46 @@ function describe(m: Contracts.RecordingManifest): string {
     (t) => `\n  ${t.tabId}  frames=${t.frameCount}  ${t.firstOffsetMs}-${t.endOffsetMs ?? "?"}ms`,
   );
   return `Recording ${m.recordingId || "(none)"} ${state} frames=${m.frameCount}${m.cappedBy ? ` capped=${m.cappedBy}` : ""}${tabs.join("")}`;
+}
+
+/** A session name or tab id as one safe filename part. */
+const filePart = (raw: string) => raw.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64);
+
+/** The export's metadata, or undefined when the reply is not an MP4 carrying a well-formed header. */
+function exportMetadata(res: Response): Contracts.RecordingVideoExport | undefined {
+  if (!(res.headers.get("content-type") ?? "").startsWith("video/mp4")) return undefined;
+  const meta = parseJson(res.headers.get("x-belljar-recording") ?? "") as Record<string, unknown> | undefined;
+  const numbers = ["startOffsetMs", "endOffsetMs", "durationMs", "frameCount"];
+  if (
+    typeof meta?.recordingId !== "string" ||
+    meta.codec !== "h264" ||
+    !numbers.every((k) => typeof meta[k] === "number")
+  )
+    return undefined;
+  return meta as unknown as Contracts.RecordingVideoExport;
+}
+
+/** Streams the body to a private `.partial` beside `outPath`, then renames it into place. */
+async function saveVideo(res: Response, outPath: string): Promise<number> {
+  mkdirSync(dirname(outPath), { recursive: true });
+  const partial = `${outPath}.${randomUUID()}.partial`;
+  const file = await open(partial, "wx", 0o600);
+  let bytes = 0;
+  try {
+    for await (const chunk of res.body ?? []) {
+      await file.write(chunk);
+      bytes += chunk.byteLength;
+    }
+    await file.close();
+    renameSync(partial, outPath);
+    return bytes;
+  } catch (error) {
+    await file
+      .close()
+      .catch((error: unknown) => debuglog("belljar")(`recording: partial close failed: ${String(error)}`));
+    rmSync(partial, { force: true });
+    throw error;
+  }
 }
 
 async function exportMp4(url: string, bearer: string): Promise<{ ok: true; res: Response } | WireFailure> {
@@ -53,16 +97,21 @@ export async function runRecordingCommand(
     const tab = getTrimmedString(values.tab);
     const res = await exportMp4(`${base}/export${tab ? `?tab=${encodeURIComponent(tab)}` : ""}`, bearer);
     if (!res.ok) return failed(res);
+    const meta = exportMetadata(res.res);
+    if (!meta) {
+      await res.res.body
+        ?.cancel()
+        .catch((error: unknown) => debuglog("belljar")(`recording: body cancel failed: ${String(error)}`));
+      return fail("recording_export_invalid", "Export reply is not an MP4 with recording metadata");
+    }
     const outPath =
       getTrimmedString(values.out) ??
-      join(mkdtempSync(join(tmpdir(), "belljar-recording-")), `${sessionName}-${tab ?? "session"}.mp4`);
-    const bytes = new Uint8Array(await res.res.arrayBuffer());
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, bytes, { mode: 0o600 });
-    const meta = JSON.parse(
-      res.res.headers.get("x-belljar-recording") ?? "{}",
-    ) as Contracts.RecordingVideoExport;
-    return success({ video: { ...meta, path: outPath, bytes: bytes.byteLength } }, outPath);
+      join(
+        mkdtempSync(join(tmpdir(), "belljar-recording-")),
+        `${filePart(sessionName)}-${filePart(tab ?? "session")}.mp4`,
+      );
+    const bytes = await saveVideo(res.res, outPath);
+    return success({ video: { ...meta, path: outPath, bytes } }, outPath);
   }
 
   let res: Awaited<ReturnType<typeof wireRequest<Contracts.RecordingManifest>>>;

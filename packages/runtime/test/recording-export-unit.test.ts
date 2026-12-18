@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ScreencastFrame, SharedScreencast } from "@belljar/engine/internal";
+import {
+  type ScreencastFrame,
+  ScreencastSubscriberLimitError,
+  type SharedScreencast,
+} from "@belljar/engine/internal";
 import { HeadlessScreencastRecorder } from "../src/recorder.ts";
 import { concatList, encodeRecordingVideo, jpegSize, RecordingExportError } from "../src/recording-export.ts";
 
@@ -17,6 +21,24 @@ const hasFfmpeg = (() => {
     return false;
   }
 })();
+
+function packetCount(path: string): number {
+  const out = execFileSync(
+    "ffprobe",
+    [
+      "-v",
+      "error",
+      "-select_streams",
+      "v:0",
+      "-count_packets",
+      "-show_entries",
+      "stream=nb_read_packets",
+      path,
+    ],
+    { encoding: "utf8" },
+  );
+  return Number(out.match(/nb_read_packets=(\d+)/)?.[1] ?? Number.NaN);
+}
 
 function probe(path: string): {
   codec: string;
@@ -52,11 +74,14 @@ function probe(path: string): {
   };
 }
 
-/** Names the dominant color of pixel (5,5) at `seconds` into the video. */
+/**
+ * Names the dominant color of pixel (5,5) on screen at `seconds` into the video. Decodes onto a 25 fps
+ * grid first: a variable-rate stream holds a frame for its whole duration, and an input seek would skip it.
+ */
 function colorAt(path: string, seconds: number): string {
   const rgb = execFileSync("ffmpeg", [
-    ...["-v", "error", "-ss", String(seconds), "-i", path, "-frames:v", "1"],
-    ...["-vf", "format=rgb24,crop=1:1:5:5", "-f", "rawvideo", "-"],
+    ...["-v", "error", "-i", path, "-frames:v", "1"],
+    ...["-vf", `fps=25,trim=start=${seconds},format=rgb24,crop=1:1:5:5`, "-f", "rawvideo", "-"],
   ]);
   const [r = 0, g = 0, b = 0] = rgb;
   if (r > 180 && g > 180 && b < 90) return "yellow";
@@ -64,6 +89,12 @@ function colorAt(path: string, seconds: number): string {
   if (g > 90 && r < 90 && b < 90) return "green";
   if (b > 180 && r < 90 && g < 90) return "blue";
   return `rgb(${r},${g},${b})`;
+}
+
+/** A frame with the pixel size the recorder takes from the JPEG while its bytes are in memory. */
+function sized(filePath: string, capturedAtMs: number) {
+  const size = existsSync(filePath) ? jpegSize(readFileSync(filePath)) : undefined;
+  return { filePath, capturedAtMs, width: size?.width ?? 0, height: size?.height ?? 0 };
 }
 
 /** A fake shared screencast: the test pushes frames; `frame()` returns the current screen. */
@@ -149,7 +180,7 @@ describe("recording MP4 export", () => {
     const frame = join(dir, "fake.jpg");
     writeFileSync(frame, new Uint8Array([0xff, 0xd8]));
     const err = await encodeRecordingVideo({
-      frames: [{ filePath: frame, capturedAtMs: 0 }],
+      frames: [sized(frame, 0)],
       endAtMs: 1_000,
       outPath: join(dir, "never.mp4"),
       ffmpegPath: join(dir, "no-such-ffmpeg"),
@@ -163,9 +194,9 @@ describe("recording MP4 export", () => {
     async () => {
       const out = join(dir, "span.mp4");
       const frames = [
-        { filePath: jpeg.red ?? "", capturedAtMs: 10_000 },
-        { filePath: jpeg.green ?? "", capturedAtMs: 10_040 },
-        { filePath: jpeg.blue ?? "", capturedAtMs: 12_500 },
+        sized(jpeg.red ?? "", 10_000),
+        sized(jpeg.green ?? "", 10_040),
+        sized(jpeg.blue ?? "", 12_500),
       ];
       const video = await encodeRecordingVideo({ frames, endAtMs: 15_700, outPath: out });
       expect(Math.abs(video.durationMs - 5_700)).toBeLessThanOrEqual(20);
@@ -185,11 +216,7 @@ describe("recording MP4 export", () => {
 
   test.skipIf(!hasFfmpeg)("a mid-recording size change keeps the full length on one canvas", async () => {
     const out = join(dir, "mixed.mp4");
-    const frames = [
-      { filePath: jpeg.red ?? "", capturedAtMs: 0 },
-      { filePath: jpeg.big ?? "", capturedAtMs: 1_000 },
-      { filePath: jpeg.blue ?? "", capturedAtMs: 2_000 },
-    ];
+    const frames = [sized(jpeg.red ?? "", 0), sized(jpeg.big ?? "", 1_000), sized(jpeg.blue ?? "", 2_000)];
     await encodeRecordingVideo({ frames, endAtMs: 3_000, outPath: out });
     const info = probe(out);
     expect(info).toMatchObject({ width: 640, height: 482 });
@@ -249,4 +276,162 @@ describe("recording MP4 export", () => {
       await rec.close();
     },
   );
+  test("a frame path with a line break cannot reach the concat list", () => {
+    expect(() => concatList([{ filePath: "/x\nfile /etc/passwd", capturedAtMs: 0 }], 1_000)).toThrow(
+      /line break/,
+    );
+    expect(() => concatList([{ filePath: "/x\r.jpg", capturedAtMs: 0 }], 1_000)).toThrow(/line break/);
+  });
+
+  test("a span past the export cap is refused as recording_too_long before ffmpeg runs", async () => {
+    const err = await encodeRecordingVideo({
+      frames: [sized(join(dir, "fake.jpg"), 0)],
+      endAtMs: 31 * 60 * 1000,
+      outPath: join(dir, "long.mp4"),
+      ffmpegPath: join(dir, "no-such-ffmpeg"),
+    }).catch((e: unknown) => e);
+    expect((err as RecordingExportError).code).toBe("recording_too_long");
+  });
+
+  test.skipIf(!hasFfmpeg)(
+    "a static 10-minute recording encodes its distinct frames, not 15,000 slots",
+    async () => {
+      const out = join(dir, "static.mp4");
+      const frames = [sized(jpeg.red ?? "", 0), sized(jpeg.blue ?? "", 300_000)];
+      const video = await encodeRecordingVideo({ frames, endAtMs: 600_000, outPath: out });
+      expect(video.durationMs).toBe(600_000);
+      expect(packetCount(out)).toBeLessThanOrEqual(4);
+      expect(Math.abs(probe(out).duration - 600)).toBeLessThan(0.1);
+      expect([1, 299.9, 300.1, 599.9].map((t) => colorAt(out, t))).toEqual(["red", "red", "blue", "blue"]);
+    },
+  );
+
+  test.skipIf(!hasFfmpeg)("the canvas comes from recorded sizes, never from re-reading frames", async () => {
+    const out = join(dir, "canvas.mp4");
+    const frames = [{ filePath: jpeg.red ?? "", capturedAtMs: 0, width: 401, height: 301 }];
+    await encodeRecordingVideo({ frames, endAtMs: 1_000, outPath: out });
+    expect(probe(out)).toMatchObject({ width: 402, height: 302 });
+  });
+
+  test.skipIf(!hasFfmpeg)(
+    "relative output paths starting with '-' or a URL scheme write local files",
+    async () => {
+      const cwd = process.cwd();
+      process.chdir(dir);
+      try {
+        for (const [outPath, expectedFile] of [
+          ["-dash.mp4", join(dir, "-dash.mp4")],
+          ["tcp://127.0.0.1:1/x.mp4", join(dir, "tcp:/127.0.0.1:1/x.mp4")],
+        ] as const) {
+          const video = await encodeRecordingVideo({
+            frames: [sized(jpeg.red ?? "", 0)],
+            endAtMs: 1_000,
+            outPath,
+          });
+          expect(video.bytes).toBeGreaterThan(0);
+          expect(existsSync(expectedFile)).toBe(true);
+        }
+      } finally {
+        process.chdir(cwd);
+      }
+    },
+  );
+
+  test.skipIf(!hasFfmpeg)("an aborted export kills ffmpeg and leaves no output", async () => {
+    const slow = join(dir, "slow-ffmpeg.sh");
+    writeFileSync(slow, "#!/bin/sh\nexec sleep 30\n");
+    chmodSync(slow, 0o755);
+    const controller = new AbortController();
+    const started = Date.now();
+    const pending = encodeRecordingVideo({
+      frames: [sized(jpeg.red ?? "", 0)],
+      endAtMs: 1_000,
+      outPath: join(dir, "aborted.mp4"),
+      ffmpegPath: slow,
+      signal: controller.signal,
+    }).catch((e: unknown) => e);
+    setTimeout(() => controller.abort(), 100);
+    const err = await pending;
+    expect((err as RecordingExportError).code).toBe("recording_export_aborted");
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(existsSync(join(dir, "aborted.mp4"))).toBe(false);
+  });
+
+  test("start is refused while an export is encoding, so the encode keeps its frames", async () => {
+    const slow = join(dir, "slow-fail-ffmpeg.sh");
+    writeFileSync(slow, "#!/bin/sh\nsleep 1\nexit 1\n");
+    chmodSync(slow, 0o755);
+    const prior = process.env.BELLJAR_FFMPEG;
+    process.env.BELLJAR_FFMPEG = slow;
+    const { screencast, push } = fakeScreencast();
+    const rec = new HeadlessScreencastRecorder(screencast, "lease-2", 1);
+    try {
+      await rec.start();
+      const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 9, 0, 17, 3, 0, 0]);
+      push({
+        index: 0,
+        capturedAtMs: Date.now(),
+        width: 17,
+        height: 9,
+        mimeType: "image/jpeg",
+        data: Buffer.from(bytes).toString("base64"),
+      });
+      const before = await rec.stop();
+      const exporting = rec.exportVideo(join(dir, "race.mp4")).catch((e: unknown) => e);
+      const refused = await rec.start().catch((e: unknown) => e);
+      expect((refused as RecordingExportError).code).toBe("recording_export_in_progress");
+      expect(((await exporting) as RecordingExportError).code).toBe("ffmpeg_failed");
+      expect(rec.manifest()).toMatchObject({ recordingId: before.recordingId, frameCount: 1 });
+      expect(rec.manifest().frames[0]).not.toHaveProperty("width");
+      expect((await rec.start()).recordingId).not.toBe(before.recordingId);
+    } finally {
+      if (prior === undefined) delete process.env.BELLJAR_FFMPEG;
+      else process.env.BELLJAR_FFMPEG = prior;
+      await rec.close();
+    }
+  });
+
+  test("the manifest hash covers per-tab spans", async () => {
+    const { screencast, push } = fakeScreencast();
+    const rec = new HeadlessScreencastRecorder(screencast, "lease-3", 1);
+    await rec.start();
+    push({
+      index: 0,
+      capturedAtMs: Date.now(),
+      width: 1,
+      height: 1,
+      mimeType: "image/jpeg",
+      data: "AA==",
+      tabId: "T",
+    });
+    const open = rec.manifest().manifestSha256;
+    rec.noteTabClosed("T");
+    expect(rec.manifest().manifestSha256).not.toBe(open);
+    await rec.close();
+  });
+  test("a full or closed screencast refuses start with a typed code", async () => {
+    const refusing = (error: Error) =>
+      new HeadlessScreencastRecorder(
+        {
+          addFrameListener: async () => {
+            throw error;
+          },
+        } as unknown as SharedScreencast,
+        "lease-4",
+        1,
+      );
+    const full = await refusing(new ScreencastSubscriberLimitError(16))
+      .start()
+      .catch((e: unknown) => e);
+    expect((full as RecordingExportError).code).toBe("recording_subscriber_limit");
+    const closed = await refusing(new Error("screencast_closed"))
+      .start()
+      .catch((e: unknown) => e);
+    expect((closed as RecordingExportError).code).toBe("recording_closed");
+    const rec = refusing(new Error("unused"));
+    await rec.close();
+    expect(((await rec.start().catch((e: unknown) => e)) as RecordingExportError).code).toBe(
+      "recording_closed",
+    );
+  });
 });

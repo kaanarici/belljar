@@ -1,6 +1,6 @@
 # Firecracker `/dev/kvm` sandbox
 
-> **Experimental.** The maintainers' Ubuntu 24.04 x86_64 check run (`bun run ci:boat`, a paid Boat.dev sandbox) compiles `guest/init.c` and the host C helpers, syntax-checks `rootfs/build-rootfs.sh`, and runs `FirecrackerLeaseProvider` tests against an in-process mock VMM (`packages/sandbox/src/mock-vmm.ts`). No automated run uses real `/dev/kvm`. Measured numbers and how to rerun them are in [BENCHMARKS.md](BENCHMARKS.md#linux-kvm-speed-and-memory).
+> **Experimental.** The Linux checks in [CONTRIBUTING.md](../CONTRIBUTING.md) compile `guest/init.c` and the host C helpers, syntax-check `rootfs/build-rootfs.sh`, and run `FirecrackerLeaseProvider` tests against an in-process mock VMM (`packages/sandbox/src/mock-vmm.ts`). No automated run uses real `/dev/kvm`. Measured numbers and how to rerun them are in [BENCHMARKS.md](BENCHMARKS.md#linux-kvm-speed-and-memory).
 
 `@belljar/sandbox` runs single-use Firecracker microVMs on Linux x86_64 hosts with `/dev/kvm`. By default (`vsock_connect`) the VM has no NIC: guest browser traffic exits over vsock port `5002` into `HostEgressBroker` on the host, and control runs on vsock port `5001`. The opt-in `netns_tap` transport is described below.
 

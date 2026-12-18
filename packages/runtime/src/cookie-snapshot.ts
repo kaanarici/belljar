@@ -47,10 +47,26 @@ type NodeSqliteCtor = new (
 
 const runtimeRequire = createRequire(import.meta.url);
 
+/** Neither `bun:sqlite` nor `node:sqlite` loads (Node older than 22.5, or a runtime without SQLite). */
+export class SqliteUnavailableError extends Error {
+  constructor(cause: unknown) {
+    super(`No SQLite runtime available: ${cause instanceof Error ? cause.message : String(cause)}`);
+    this.name = "SqliteUnavailableError";
+  }
+}
+
+function loadSqlite<T>(mod: string): T {
+  try {
+    return runtimeRequire(mod) as T;
+  } catch (error) {
+    throw new SqliteUnavailableError(error);
+  }
+}
+
 function openSqliteDb(target: string, readonly = false): SqliteDb {
   if ("Bun" in globalThis) {
     const bunMod = ["bun", "sqlite"].join(":");
-    const { Database } = runtimeRequire(bunMod) as { Database: BunSqliteCtor };
+    const { Database } = loadSqlite<{ Database: BunSqliteCtor }>(bunMod);
     const db = new Database(target, readonly ? { readonly: true } : undefined);
     return {
       exec: (sql) => {
@@ -61,8 +77,9 @@ function openSqliteDb(target: string, readonly = false): SqliteDb {
     };
   }
   const nodeMod = ["node", "sqlite"].join(":");
-  const { DatabaseSync } = runtimeRequire(nodeMod) as { DatabaseSync: NodeSqliteCtor };
-  const db = new DatabaseSync(target, readonly ? { readOnly: true } : undefined);
+  const { DatabaseSync } = loadSqlite<{ DatabaseSync: NodeSqliteCtor }>(nodeMod);
+  // Node rejects an explicit `undefined` options argument (ERR_INVALID_ARG_TYPE).
+  const db = new DatabaseSync(target, { readOnly: readonly });
   return {
     exec: (sql) => db.exec(sql),
     prepare: (sql) => db.prepare(sql),
@@ -84,7 +101,8 @@ type RawSqlRow = {
   name: string;
   value: string;
   path: string;
-  expires_utc: number;
+  /** Selected as TEXT: Chrome's microsecond timestamps exceed 2^53 (Node throws, Bun rounds). */
+  expires_utc: string | null;
   is_secure: number;
   is_httponly: number;
   samesite: number;
@@ -184,7 +202,12 @@ function tryQuiescentSnapshot(
     }
     const after = fingerprintFiles(srcBase, exts);
     if (before !== after) return false;
-    vacuumIntoCleanDb(stageCookies, dstCookies, false);
+    try {
+      vacuumIntoCleanDb(stageCookies, dstCookies, false);
+    } catch (error) {
+      if (error instanceof SqliteUnavailableError) throw error;
+      return false;
+    }
     return true;
   } finally {
     removeDbWithSidecars(stageCookies);
@@ -216,6 +239,7 @@ export function snapshotSqliteDatabase(srcBase: string, dstCookies: string, stag
       vacuumIntoCleanDb(toSqliteReadOnlyUri(srcBase), dstCookies, true);
       return;
     } catch (onlineErr) {
+      if (onlineErr instanceof SqliteUnavailableError) throw onlineErr;
       for (let i = 0; i < QUIESCENT_FALLBACK_ATTEMPTS; i++) {
         if (tryQuiescentSnapshot(srcBase, dstCookies, stageDir, "rollback")) return;
       }
@@ -231,6 +255,7 @@ export function snapshotSqliteDatabase(srcBase: string, dstCookies: string, stag
     vacuumIntoCleanDb(toSqliteReadOnlyUri(srcBase), dstCookies, true);
     return;
   } catch (onlineErr) {
+    if (onlineErr instanceof SqliteUnavailableError) throw onlineErr;
     for (let i = 0; i < QUIESCENT_FALLBACK_ATTEMPTS; i++) {
       if (tryQuiescentSnapshot(srcBase, dstCookies, stageDir, "wal")) return;
     }
@@ -241,9 +266,15 @@ export function snapshotSqliteDatabase(srcBase: string, dstCookies: string, stag
 const sqlSameSite = (raw: number): "Strict" | "Lax" | "None" | undefined =>
   raw === 0 ? "None" : raw === 1 ? "Lax" : raw === 2 ? "Strict" : undefined;
 
-const chromeUtcToSec = (us: number): number | undefined => {
-  if (!Number.isFinite(us) || us <= 0) return undefined;
-  const diff = BigInt(Math.trunc(us)) - CHROME_EPOCH_US;
+/** Integer text parses exactly; a REAL-typed legacy value truncates like the old numeric read did. */
+const chromeUtc = (text: string | null): bigint => {
+  if (text && /^-?\d+$/.test(text)) return BigInt(text);
+  const n = Number(text ?? 0);
+  return Number.isFinite(n) ? BigInt(Math.trunc(n)) : 0n;
+};
+
+const chromeUtcToSec = (us: bigint): number | undefined => {
+  const diff = us - CHROME_EPOCH_US;
   return diff > 0n ? Number(diff) / 1_000_000 : undefined;
 };
 
@@ -264,10 +295,11 @@ export function prepareCookiesDb(params: {
       throw new Error("Chrome Cookies table missing required columns");
     }
     const col = (name: string, fallback: string) => (cols.has(name) ? name : `${fallback} AS ${name}`);
-    const sql = `rowid, host_key, name, ${col("value", "''")}, path, ${col("expires_utc", "0")}, ${col("is_secure", "0")}, ${col("is_httponly", "0")}, ${col("samesite", "-1")}, ${col("is_persistent", "1")}, ${col("encrypted_value", "NULL")}`;
+    const sql = `rowid, host_key, name, ${col("value", "''")}, path, ${cols.has("expires_utc") ? "CAST(expires_utc AS TEXT) AS expires_utc" : "'0' AS expires_utc"}, ${col("is_secure", "0")}, ${col("is_httponly", "0")}, ${col("samesite", "-1")}, ${col("is_persistent", "1")}, ${col("encrypted_value", "NULL")}`;
     const rows = db.prepare(`SELECT ${sql} FROM cookies`).all() as RawSqlRow[];
     const nowUs = BigInt(params.nowMs) * 1000n + CHROME_EPOCH_US;
-    const boostUs = Number(BigInt(params.nowMs + SESSION_BOOST_MS) * 1000n + CHROME_EPOCH_US);
+    // Bound as a BigInt so neither runtime rounds the 64-bit value.
+    const boostUs = BigInt(params.nowMs + SESSION_BOOST_MS) * 1000n + CHROME_EPOCH_US;
     const deleteIds: number[] = [];
     const boostIds: number[] = [];
     const encryptedRowKeys = new Set<string>();
@@ -282,7 +314,7 @@ export function prepareCookiesDb(params: {
         deleteIds.push(row.rowid);
         continue;
       }
-      const expBig = BigInt(Math.trunc(row.expires_utc || 0));
+      const expBig = chromeUtc(row.expires_utc);
       const isSession = row.is_persistent === 0 || expBig <= 0n;
       if (!isSession && expBig <= nowUs) {
         expiredCount += 1;
@@ -298,7 +330,7 @@ export function prepareCookiesDb(params: {
         encryptedRowKeys.add(rowKey);
       } else {
         const sameSite = sqlSameSite(row.samesite);
-        const expires = isSession ? undefined : chromeUtcToSec(row.expires_utc);
+        const expires = isSession ? undefined : chromeUtcToSec(expBig);
         const cookie: SessionCookieState = {
           name: row.name,
           value: row.value ?? "",
