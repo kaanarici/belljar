@@ -32,6 +32,13 @@ from belljar import (
     stop_local_daemon,
 )
 from belljar._generated import STATE_HEADER, STATE_HEADER_NONE, with_daemon_lock
+from belljar._generated.local_daemon import (
+    DAEMON_NO_PROXY_VALUE,
+    DAEMON_OWNER_DIR,
+    ENV_SESSION_OWNERS,
+    build_daemon_start_args,
+    clean_local_daemon_env,
+)
 from belljar.client import _split_egress
 from belljar.transport import (
     HttpClient,
@@ -304,6 +311,61 @@ class CatalogUnitTest(unittest.TestCase):
                 "allowLoopbackOrigins": ["http://127.0.0.1:9000"],
             },
         )
+
+    def test_daemon_launch_spec_owners_and_proxy_strip(self) -> None:
+        rt = Path("/tmp/belljar-rt")
+        locator = rt / "daemon.json"
+        key = rt / "daemon.key"
+        journal = rt / "daemon-journal.sqlite"
+        prev = os.environ.get(ENV_SESSION_OWNERS)
+        try:
+            os.environ.pop(ENV_SESSION_OWNERS, None)
+            args_off = build_daemon_start_args(
+                "/bin/belljar",
+                idle_shutdown_ms=60_000,
+                key_path=key,
+                locator_path=locator,
+                journal_path=journal,
+                allow_loopback_egress=True,
+            )
+            self.assertNotIn("--owner-dir", args_off)
+            self.assertIn("--allow-loopback-egress", args_off)
+
+            os.environ[ENV_SESSION_OWNERS] = "1"
+            args_on = build_daemon_start_args(
+                "/bin/belljar",
+                idle_shutdown_ms=60_000,
+                key_path=key,
+                locator_path=locator,
+                journal_path=journal,
+                allow_loopback_egress=False,
+            )
+            idx = args_on.index("--owner-dir")
+            self.assertEqual(args_on[idx + 1], str(rt / DAEMON_OWNER_DIR))
+            self.assertNotIn("--allow-loopback-egress", args_on)
+        finally:
+            if prev is None:
+                os.environ.pop(ENV_SESSION_OWNERS, None)
+            else:
+                os.environ[ENV_SESSION_OWNERS] = prev
+
+        cleaned = clean_local_daemon_env(
+            {
+                "PATH": "/usr/bin",
+                "HTTP_PROXY": "http://u:p@proxy:8080",
+                "HTTPS_PROXY": "http://u:p@proxy:8080",
+                "ALL_PROXY": "socks5://proxy:1080",
+                "http_proxy": "http://proxy:8080",
+                "https_proxy": "http://proxy:8080",
+                "all_proxy": "socks5://proxy:1080",
+                "NO_PROXY": "example.com",
+            }
+        )
+        self.assertEqual(cleaned["PATH"], "/usr/bin")
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            self.assertNotIn(k, cleaned)
+        self.assertEqual(cleaned["NO_PROXY"], DAEMON_NO_PROXY_VALUE)
+        self.assertEqual(cleaned["no_proxy"], DAEMON_NO_PROXY_VALUE)
 
     def test_zero_runtime_dependencies_in_pyproject(self) -> None:
         pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"

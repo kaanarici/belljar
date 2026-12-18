@@ -7,6 +7,7 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -22,6 +23,7 @@ import {
   isProcessGroupAlive,
   type ProcessGroupMember,
 } from "@belljar/engine";
+import { LOCAL_DAEMON_SPEC } from "./local-daemon-gen.ts";
 
 export interface DoctorCheck {
   name: string;
@@ -34,6 +36,7 @@ export interface DoctorCheck {
 
 const DEFAULT_NETNS_HELPER_SOCKET = "/run/belljar/netns-helper.sock";
 const STATE_PROBE_BYTES = 4_096;
+const OWNER_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
 const SANDBOX_DISABLE_FLAGS = [
   "--no-sandbox",
   "--disable-setuid-sandbox",
@@ -45,26 +48,97 @@ function elapsedMs(t0: number): number {
   return Math.max(0, Math.round(performance.now() - t0));
 }
 
+function passCheck(name: string, detail: string, t0: number): DoctorCheck {
+  return { name, ok: true, detail, ms: elapsedMs(t0) };
+}
+
+function failCheck(name: string, reason: string, detail: string, hint: string, t0: number): DoctorCheck {
+  return { name, ok: false, reason, detail, hint, ms: elapsedMs(t0) };
+}
+
+function readJsonField(path: string, label: string, field: string): unknown {
+  try {
+    return (JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>)[field];
+  } catch (error) {
+    debuglog("belljar")(`doctor: unreadable ${label}: ${String(error)}`);
+    return undefined;
+  }
+}
+
+export interface ProbeOwnerStateOptions {
+  nowMs?: number;
+  tombstoneTtlMs?: number;
+  isPidAlive?: (pid: number) => boolean;
+}
+
+/** Read-only check of `<stateDir>/o` for orphaned owner records (dead PID / corrupt JSON) or expired tombstones. */
+export function probeOwnerState(stateDir: string, options: ProbeOwnerStateOptions = {}): DoctorCheck {
+  const t0 = performance.now();
+  const ownerDir = join(stateDir, LOCAL_DAEMON_SPEC.ownerDir);
+  if (!existsSync(ownerDir)) return passCheck("owner_state", `${ownerDir} absent (owner mode inactive)`, t0);
+  let entries: string[];
+  try {
+    entries = readdirSync(ownerDir).sort();
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    return failCheck(
+      "owner_state",
+      "owner_dir_unreadable",
+      `Could not inspect ${ownerDir} (${err.code ?? err.message})`,
+      `Verify permissions on ${ownerDir} or set BELLJAR_RUNTIME_DIR to a readable runtime directory`,
+      t0,
+    );
+  }
+  const nowMs = options.nowMs ?? Date.now();
+  const tombstoneTtlMs = options.tombstoneTtlMs ?? OWNER_TOMBSTONE_TTL_MS;
+  const checkAlive = options.isPidAlive ?? isProcessAlive;
+  let liveOwners = 0;
+  let orphanedOwners = 0;
+  let freshTombstones = 0;
+  let staleTombstones = 0;
+
+  for (const name of entries) {
+    if (name === "agent.json") continue;
+    const fullPath = join(ownerDir, name);
+    if (name.endsWith(".json")) {
+      const pid = readJsonField(fullPath, `owner record ${name}`, "pid");
+      if (typeof pid === "number" && Number.isInteger(pid) && pid > 0 && checkAlive(pid)) liveOwners += 1;
+      else orphanedOwners += 1;
+    } else if (name.endsWith(".tomb")) {
+      const atMs = readJsonField(fullPath, `owner tombstone ${name}`, "atMs");
+      if (typeof atMs === "number" && Number.isFinite(atMs) && nowMs - atMs <= tombstoneTtlMs)
+        freshTombstones += 1;
+      else staleTombstones += 1;
+    }
+  }
+
+  const detail = `${ownerDir}: ${liveOwners} live owner(s), ${orphanedOwners} orphaned, ${freshTombstones} active tombstone(s), ${staleTombstones} stale`;
+  if (orphanedOwners > 0 || staleTombstones > 0) {
+    return failCheck(
+      "owner_state",
+      orphanedOwners > 0 ? "orphaned_owner_records" : "stale_owner_tombstones",
+      detail,
+      `Run "belljar daemon stop" or restart the local daemon to reap orphaned owner files and compact expired tombstones under ${ownerDir}`,
+      t0,
+    );
+  }
+  return passCheck("owner_state", detail, t0);
+}
+
 export async function probeFdHandoff(): Promise<DoctorCheck> {
   const t0 = performance.now();
   try {
     const { verifyFdHandoff } = await import("@belljar/daemon/fdpass");
     const { libPath } = await verifyFdHandoff();
-    return {
-      name: "fd_handoff",
-      ok: true,
-      detail: `SCM_RIGHTS pass and Bun fd adoption via ${libPath}`,
-      ms: elapsedMs(t0),
-    };
+    return passCheck("fd_handoff", `SCM_RIGHTS pass and Bun fd adoption via ${libPath}`, t0);
   } catch (error) {
-    return {
-      name: "fd_handoff",
-      ok: false,
-      reason: "fd_helper_unavailable",
-      detail: error instanceof Error ? error.message : String(error),
-      hint: "Session owners cannot keep client sockets across an agent restart; reinstall the Belljar binary for this platform.",
-      ms: elapsedMs(t0),
-    };
+    return failCheck(
+      "fd_handoff",
+      "fd_helper_unavailable",
+      error instanceof Error ? error.message : String(error),
+      "Session owners cannot keep client sockets across an agent restart; reinstall the Belljar binary for this platform.",
+      t0,
+    );
   }
 }
 
@@ -84,12 +158,7 @@ export function probeStateDir(stateDir: string): DoctorCheck {
     closeSync(fd);
     fd = null;
     rmSync(probePath);
-    return {
-      name: "state_dir",
-      ok: true,
-      detail: `${stateDir} (write/sync/remove ${STATE_PROBE_BYTES}B verified)`,
-      ms: elapsedMs(t0),
-    };
+    return passCheck("state_dir", `${stateDir} (write/sync/remove ${STATE_PROBE_BYTES}B verified)`, t0);
   } catch (error) {
     if (fd !== null) {
       try {
@@ -105,34 +174,25 @@ export function probeStateDir(stateDir: string): DoctorCheck {
     }
     const err = error as NodeJS.ErrnoException;
     const code = err.code ?? "UNKNOWN";
-    if (code === "EACCES" || code === "EROFS" || code === "EPERM") {
-      return {
-        name: "state_dir",
-        ok: false,
-        reason: "state_dir_read_only",
-        detail: `${stateDir} is not writable (${code}: ${err.message})`,
-        hint: `Make ${stateDir} writable or set BELLJAR_RUNTIME_DIR to a writable directory`,
-        ms: elapsedMs(t0),
-      };
-    }
-    if (code === "ENOSPC" || code === "EDQUOT") {
-      return {
-        name: "state_dir",
-        ok: false,
-        reason: "state_dir_full",
-        detail: `${stateDir} has no free space (${code}: ${err.message})`,
-        hint: `Free disk space on ${stateDir} or set BELLJAR_RUNTIME_DIR to a volume with free space`,
-        ms: elapsedMs(t0),
-      };
-    }
-    return {
-      name: "state_dir",
-      ok: false,
-      reason: "state_dir_unavailable",
-      detail: `${stateDir} write/sync probe failed (${code}: ${err.message})`,
-      hint: `Ensure ${stateDir} is a writable directory or set BELLJAR_RUNTIME_DIR`,
-      ms: elapsedMs(t0),
-    };
+    const [reason, detail, hint] =
+      code === "EACCES" || code === "EROFS" || code === "EPERM"
+        ? [
+            "state_dir_read_only",
+            `${stateDir} is not writable (${code}: ${err.message})`,
+            `Make ${stateDir} writable or set BELLJAR_RUNTIME_DIR to a writable directory`,
+          ]
+        : code === "ENOSPC" || code === "EDQUOT"
+          ? [
+              "state_dir_full",
+              `${stateDir} has no free space (${code}: ${err.message})`,
+              `Free disk space on ${stateDir} or set BELLJAR_RUNTIME_DIR to a volume with free space`,
+            ]
+          : [
+              "state_dir_unavailable",
+              `${stateDir} write/sync probe failed (${code}: ${err.message})`,
+              `Ensure ${stateDir} is a writable directory or set BELLJAR_RUNTIME_DIR`,
+            ];
+    return failCheck("state_dir", reason, detail, hint, t0);
   }
 }
 
@@ -141,38 +201,27 @@ export async function probeManagedNetnsHelper(
   platform: NodeJS.Platform = process.platform,
 ): Promise<DoctorCheck> {
   const t0 = performance.now();
+  const failNetns = (detail: string, hint: string) =>
+    failCheck("managed_netns", "netns_helper_unavailable", detail, hint, t0);
   if (platform !== "linux") {
-    return {
-      name: "managed_netns",
-      ok: false,
-      reason: "netns_helper_unavailable",
-      detail: `Managed netns isolation requires Linux with belljar netns-helper (host is ${platform})`,
-      hint: "Run without --managed on macOS, or deploy on Linux with the belljar netns-helper systemd socket unit",
-      ms: elapsedMs(t0),
-    };
+    return failNetns(
+      `Managed netns isolation requires Linux with belljar netns-helper (host is ${platform})`,
+      "Run without --managed on macOS, or deploy on Linux with the belljar netns-helper systemd socket unit",
+    );
   }
   try {
-    const st = statSync(socketPath);
-    if (!st.isSocket()) {
-      return {
-        name: "managed_netns",
-        ok: false,
-        reason: "netns_helper_unavailable",
-        detail: `${socketPath} exists but is not a Unix domain socket`,
-        hint: "Install and enable the belljar netns-helper systemd socket unit, or run without --managed",
-        ms: elapsedMs(t0),
-      };
+    if (!statSync(socketPath).isSocket()) {
+      return failNetns(
+        `${socketPath} exists but is not a Unix domain socket`,
+        "Install and enable the belljar netns-helper systemd socket unit, or run without --managed",
+      );
     }
   } catch (error) {
     const err = error as NodeJS.ErrnoException;
-    return {
-      name: "managed_netns",
-      ok: false,
-      reason: "netns_helper_unavailable",
-      detail: `Managed netns helper socket unavailable at ${socketPath} (${err.code ?? err.message})`,
-      hint: "Install and enable the belljar netns-helper systemd socket unit, or run without --managed for local mode",
-      ms: elapsedMs(t0),
-    };
+    return failNetns(
+      `Managed netns helper socket unavailable at ${socketPath} (${err.code ?? err.message})`,
+      "Install and enable the belljar netns-helper systemd socket unit, or run without --managed for local mode",
+    );
   }
 
   const connected = await new Promise<{ ok: true } | { ok: false; detail: string }>((resolveConn) => {
@@ -194,21 +243,12 @@ export async function probeManagedNetnsHelper(
   });
 
   if (!connected.ok) {
-    return {
-      name: "managed_netns",
-      ok: false,
-      reason: "netns_helper_unavailable",
-      detail: `Managed netns helper unreachable: ${connected.detail}`,
-      hint: "Start the belljar netns-helper systemd socket service and verify peer permissions, or run without --managed",
-      ms: elapsedMs(t0),
-    };
+    return failNetns(
+      `Managed netns helper unreachable: ${connected.detail}`,
+      "Start the belljar netns-helper systemd socket service and verify peer permissions, or run without --managed",
+    );
   }
-  return {
-    name: "managed_netns",
-    ok: true,
-    detail: `Managed netns helper socket reachable at ${socketPath}`,
-    ms: elapsedMs(t0),
-  };
+  return passCheck("managed_netns", `Managed netns helper socket reachable at ${socketPath}`, t0);
 }
 
 export function preflightSandbox(
@@ -217,14 +257,13 @@ export function preflightSandbox(
 ): DoctorCheck | null {
   const t0 = performance.now();
   if (uid === 0) {
-    return {
-      name: "sandbox",
-      ok: false,
-      reason: "running_as_root",
-      detail: "Refusing to launch sandboxed Chrome as root (uid=0)",
-      hint: "Run Belljar as a non-root user; Belljar never disables the Chrome sandbox with --no-sandbox",
-      ms: elapsedMs(t0),
-    };
+    return failCheck(
+      "sandbox",
+      "running_as_root",
+      "Refusing to launch sandboxed Chrome as root (uid=0)",
+      "Run Belljar as a non-root user; Belljar never disables the Chrome sandbox with --no-sandbox",
+      t0,
+    );
   }
   if (platform === "linux") {
     const sysctls: ReadonlyArray<{ path: string; label: string }> = [
@@ -234,16 +273,14 @@ export function preflightSandbox(
     for (const { path, label } of sysctls) {
       if (!existsSync(path)) continue;
       try {
-        const val = readFileSync(path, "utf8").trim();
-        if (val === "0") {
-          return {
-            name: "sandbox",
-            ok: false,
-            reason: "user_namespaces_disabled",
-            detail: `Linux unprivileged user namespaces disabled (${label}=0)`,
-            hint: `Enable unprivileged user namespaces (${label}=1 or >0, or use a container seccomp profile permitting unshare(CLONE_NEWUSER)); never use --no-sandbox`,
-            ms: elapsedMs(t0),
-          };
+        if (readFileSync(path, "utf8").trim() === "0") {
+          return failCheck(
+            "sandbox",
+            "user_namespaces_disabled",
+            `Linux unprivileged user namespaces disabled (${label}=0)`,
+            `Enable unprivileged user namespaces (${label}=1 or >0, or use a container seccomp profile permitting unshare(CLONE_NEWUSER)); never use --no-sandbox`,
+            t0,
+          );
         }
       } catch (error) {
         debuglog("belljar")(`doctor: could not read ${path}: ${String(error)}`);
@@ -298,47 +335,41 @@ export function inspectLiveSandbox(pid: number, platform: NodeJS.Platform = proc
   for (const entry of cmdlines) {
     for (const flag of SANDBOX_DISABLE_FLAGS) {
       if (entry.cmdline.includes(flag)) {
-        return {
-          name: "sandbox",
-          ok: false,
-          reason: "sandbox_disabled",
-          detail: `Chrome pid=${entry.pid} (pgrp=${pid}) launched with forbidden sandbox-disabling flag ${flag}`,
-          hint: "Remove any wrapper or flag that passes --no-sandbox or disables the Chrome sandbox",
-          ms: elapsedMs(t0),
-        };
+        return failCheck(
+          "sandbox",
+          "sandbox_disabled",
+          `Chrome pid=${entry.pid} (pgrp=${pid}) launched with forbidden sandbox-disabling flag ${flag}`,
+          "Remove any wrapper or flag that passes --no-sandbox or disables the Chrome sandbox",
+          t0,
+        );
       }
     }
   }
+  let extra = "";
   if (platform === "linux") {
     let seccompCount = 0;
     for (const member of members) {
       try {
-        const status = readFileSync(`/proc/${member.pid}/status`, "utf8");
-        if (/^Seccomp:\s*2\b/m.test(status)) seccompCount += 1;
+        if (/^Seccomp:\s*2\b/m.test(readFileSync(`/proc/${member.pid}/status`, "utf8"))) seccompCount += 1;
       } catch (error) {
         debuglog("belljar")(`doctor: skipped /proc/${member.pid}/status: ${String(error)}`);
       }
     }
-    return {
-      name: "sandbox",
-      ok: true,
-      detail: `Chrome sandbox active (non-root uid=${uid ?? "?"}, no --no-sandbox, pgrp=${pid} procs=${members.length}, seccomp-filter=${seccompCount})`,
-      ms: elapsedMs(t0),
-    };
+    extra = `, seccomp-filter=${seccompCount}`;
   }
-  return {
-    name: "sandbox",
-    ok: true,
-    detail: `Chrome sandbox active (non-root uid=${uid ?? "?"}, no --no-sandbox, pgrp=${pid} procs=${members.length})`,
-    ms: elapsedMs(t0),
-  };
+  return passCheck(
+    "sandbox",
+    `Chrome sandbox active (non-root uid=${uid ?? "?"}, no --no-sandbox, pgrp=${pid} procs=${members.length}${extra})`,
+    t0,
+  );
 }
 
 export function classifyChromeBinaryFailure(error: unknown, t0: number): DoctorCheck {
   const msg = error instanceof Error ? error.message : String(error);
   const reason = error instanceof ChromeBinaryProbeError ? error.reason : "chrome_missing";
+  const defaultHint = "Install Google Chrome Stable or set BELLJAR_CHROME_PATH=/path/to/google-chrome";
   const hints: Record<string, string> = {
-    chrome_missing: "Install Google Chrome Stable or set BELLJAR_CHROME_PATH=/path/to/google-chrome",
+    chrome_missing: defaultHint,
     chrome_version_timeout:
       "Chrome --version hung; check BELLJAR_CHROME_PATH, filesystem mounts, or reinstall Google Chrome",
     chrome_version_failed:
@@ -346,58 +377,42 @@ export function classifyChromeBinaryFailure(error: unknown, t0: number): DoctorC
     chrome_corrupt:
       "Chrome binary is corrupt or non-executable; reinstall Google Chrome or fix BELLJAR_CHROME_PATH",
   };
-  return {
-    name: "chrome_binary",
-    ok: false,
-    reason,
-    detail: msg,
-    hint: hints[reason] ?? hints.chrome_missing,
-    ms: elapsedMs(t0),
-  };
+  return failCheck("chrome_binary", reason, msg, hints[reason] ?? defaultHint, t0);
 }
+
+const LAUNCH_FAILURE_RULES: ReadonlyArray<readonly [RegExp, string, string, string]> = [
+  [
+    /running as root without --no-sandbox/i,
+    "sandbox",
+    "running_as_root",
+    "Run Belljar as a non-root user; Belljar never disables the Chrome sandbox with --no-sandbox",
+  ],
+  [
+    /no usable sandbox|failed to move to new namespace|unprivileged user namespaces|suid sandbox/i,
+    "sandbox",
+    "user_namespaces_disabled",
+    "Enable unprivileged user namespaces (in containers, use a seccomp profile permitting unshare(CLONE_NEWUSER)); never pass --no-sandbox",
+  ],
+  [
+    /timed out|deadline|timeout/i,
+    "cold_launch",
+    "chrome_launch_timeout",
+    "Chrome did not reply over stdio pipe fd 3/4 within the doctor timeout; check BELLJAR_CHROME_PATH and host load",
+  ],
+];
 
 export function classifyLaunchFailure(error: unknown, t0: number): DoctorCheck {
   const msg = error instanceof Error ? error.message : String(error);
-  if (/running as root without --no-sandbox/i.test(msg)) {
-    return {
-      name: "sandbox",
-      ok: false,
-      reason: "running_as_root",
-      detail: msg,
-      hint: "Run Belljar as a non-root user; Belljar never disables the Chrome sandbox with --no-sandbox",
-      ms: elapsedMs(t0),
-    };
+  for (const [pattern, name, reason, hint] of LAUNCH_FAILURE_RULES) {
+    if (pattern.test(msg)) return failCheck(name, reason, msg, hint, t0);
   }
-  if (
-    /no usable sandbox|failed to move to new namespace|unprivileged user namespaces|suid sandbox/i.test(msg)
-  ) {
-    return {
-      name: "sandbox",
-      ok: false,
-      reason: "user_namespaces_disabled",
-      detail: msg,
-      hint: "Enable unprivileged user namespaces (in containers, use a seccomp profile permitting unshare(CLONE_NEWUSER)); never pass --no-sandbox",
-      ms: elapsedMs(t0),
-    };
-  }
-  if (/timed out|deadline|timeout/i.test(msg)) {
-    return {
-      name: "cold_launch",
-      ok: false,
-      reason: "chrome_launch_timeout",
-      detail: msg,
-      hint: "Chrome did not reply over stdio pipe fd 3/4 within the doctor timeout; check BELLJAR_CHROME_PATH and host load",
-      ms: elapsedMs(t0),
-    };
-  }
-  return {
-    name: "cold_launch",
-    ok: false,
-    reason: "chrome_launch_crashed",
-    detail: msg,
-    hint: "Ensure Google Chrome can launch with --headless=new and stdio pipe fd 3/4 on this host",
-    ms: elapsedMs(t0),
-  };
+  return failCheck(
+    "cold_launch",
+    "chrome_launch_crashed",
+    msg,
+    "Ensure Google Chrome can launch with --headless=new and stdio pipe fd 3/4 on this host",
+    t0,
+  );
 }
 
 export async function verifyProcessGroupReap(
@@ -436,12 +451,7 @@ export async function verifyProcessGroupReap(
   const leakedList = [...leakedPids];
   if (leakedList.length === 0) {
     return {
-      check: {
-        name: "process_reap",
-        ok: true,
-        detail: "0 leaked Chrome processes (whole process group reaped)",
-        ms: elapsedMs(t0),
-      },
+      check: passCheck("process_reap", "0 leaked Chrome processes (whole process group reaped)", t0),
       leakedPids: [],
       leakedMembers: [],
     };
@@ -451,14 +461,13 @@ export async function verifyProcessGroupReap(
   if (zombiesUnderInit.length > 0) {
     const desc = zombiesUnderInit.map((m) => `${m.pid}(${m.command}:${m.state})`).join(", ");
     return {
-      check: {
-        name: "process_reap",
-        ok: false,
-        reason: "missing_init_reaper",
-        detail: `Orphaned Chrome child process(es) left as zombies under PID 1: ${desc}`,
-        hint: "Run containers with --init (tini) or an init process that reaps orphaned children",
-        ms: elapsedMs(t0),
-      },
+      check: failCheck(
+        "process_reap",
+        "missing_init_reaper",
+        `Orphaned Chrome child process(es) left as zombies under PID 1: ${desc}`,
+        "Run containers with --init (tini) or an init process that reaps orphaned children",
+        t0,
+      ),
       leakedPids: leakedList,
       leakedMembers,
     };
@@ -469,14 +478,13 @@ export async function verifyProcessGroupReap(
       ? leakedMembers.map((m) => `${m.pid}(${m.command}:${m.state},ppid=${m.ppid})`).join(", ")
       : leakedList.join(", ");
   return {
-    check: {
-      name: "process_reap",
-      ok: false,
-      reason: "process_group_leaked",
-      detail: `Chrome process group still alive after close: ${desc}`,
-      hint: "Check OS signal / process group cleanup permissions and container init reaping",
-      ms: elapsedMs(t0),
-    },
+    check: failCheck(
+      "process_reap",
+      "process_group_leaked",
+      `Chrome process group still alive after close: ${desc}`,
+      "Check OS signal / process group cleanup permissions and container init reaping",
+      t0,
+    ),
     leakedPids: leakedList,
     leakedMembers,
   };

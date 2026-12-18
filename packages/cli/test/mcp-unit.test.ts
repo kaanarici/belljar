@@ -266,7 +266,7 @@ function harness(options: Parameters<typeof createMcpHandler>[0] = {}, fake: Fak
 }
 
 describe("MCP step ops (fake browser)", () => {
-  test("hover, back, forward, upload, and secret fill parse into exact ActionSteps", async () => {
+  test("hover, back, forward, upload, fill, and type parse into exact ActionSteps and reject secret", async () => {
     const h = harness();
     try {
       const sessionId = String(
@@ -277,7 +277,7 @@ describe("MCP step ops (fake browser)", () => {
         { op: "back" },
         { op: "forward", timeoutMs: 500 },
         { op: "upload", target: "@e2", files: ["/tmp/uploads/a.txt"] },
-        { op: "fill", target: "@e2", secret: "work_email" },
+        { op: "fill", target: "@e2", value: "alice@example.test" },
         { op: "type", target: "@e2", text: "hi", delayMs: 5 },
       ];
       h.meta(await h.call("browser_act", { sessionId, steps }));
@@ -287,8 +287,10 @@ describe("MCP step ops (fake browser)", () => {
         h.err(await h.call("browser_act", { sessionId, steps: [step] })).message;
       expect(await bad({ op: "upload", target: "@e2", files: [] })).toContain("files");
       expect(await bad({ op: "upload", target: "@e2" })).toContain("files");
-      expect(await bad({ op: "fill", target: "@e2", value: "x", secret: "s" })).toContain("exactly one");
-      expect(await bad({ op: "fill", target: "@e2" })).toContain("exactly one");
+      expect(await bad({ op: "fill", target: "@e2", secret: "s" })).toContain('unknown field "secret"');
+      expect(await bad({ op: "type", target: "@e2", secret: "s" })).toContain('unknown field "secret"');
+      expect(await bad({ op: "fill", target: "@e2" })).toContain("value is required");
+      expect(await bad({ op: "type", target: "@e2" })).toContain("text is required");
       expect(await bad({ op: "hover", target: "@e1", files: ["/x"] })).toContain('unknown field "files"');
       expect(await bad({ op: "back", target: "@e1" })).toContain('unknown field "target"');
       expect(await bad({ op: "hover" })).toContain("target is required");
@@ -323,7 +325,7 @@ describe("MCP step ops (fake browser)", () => {
         ]),
       );
       expect(ops.includes("eval")).toBe(allowEval);
-      expect(Object.keys(item.properties as object)).toContain("secret");
+      expect(Object.keys(item.properties as object)).not.toContain("secret");
       expect(Object.keys(item.properties as object).includes("fn")).toBe(allowEval);
       expect(String(item.description)).toContain("upload: target (file input) + files");
       expect(item.additionalProperties).toBe(false);

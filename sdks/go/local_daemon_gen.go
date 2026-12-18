@@ -23,6 +23,7 @@ const (
 	daemonLocatorFile        = "daemon.json"
 	daemonKeyFile            = "daemon.key"
 	daemonJournalFile        = "daemon-journal.sqlite"
+	daemonOwnerDir           = "o"
 	daemonHealthPath         = "/v1/health"
 	daemonLockTimeout        = 20000 * time.Millisecond
 	daemonLockRetry          = 30 * time.Millisecond
@@ -31,12 +32,14 @@ const (
 	daemonStartupTimeout     = 15000 * time.Millisecond
 	daemonStartupPoll        = 40 * time.Millisecond
 	daemonStopCommandTimeout = 20000 * time.Millisecond
+	daemonNoProxyValue       = "127.0.0.1,localhost"
 	envRuntimeDir            = "BELLJAR_RUNTIME_DIR"
 	envHome                  = "BELLJAR_HOME"
 	envXdgRuntimeDir         = "XDG_RUNTIME_DIR"
 	envBin                   = "BELLJAR_BIN"
 	envAllowLoopbackEgress   = "BELLJAR_ALLOW_LOOPBACK_EGRESS"
 	envIdleShutdownMs        = "BELLJAR_DAEMON_IDLE_MS"
+	envSessionOwners         = "BELLJAR_SESSION_OWNERS"
 )
 
 type CLIDaemonStopResult struct {
@@ -110,6 +113,23 @@ func withDaemonLock(ctx context.Context, runtimeDir string, timeout time.Duratio
 	return fn()
 }
 
+func cleanLocalDaemonEnv(baseEnv []string) []string {
+	out := make([]string, 0, len(baseEnv)+2)
+	for _, entry := range baseEnv {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		lower := strings.ToLower(key)
+		if lower == "http_proxy" || lower == "https_proxy" || lower == "all_proxy" || lower == "no_proxy" {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, "NO_PROXY="+daemonNoProxyValue, "no_proxy="+daemonNoProxyValue)
+	return out
+}
+
 func buildDaemonStartArgs(idleMs int, keyPath, locatorPath, journalPath string, allowLoopback bool) []string {
 	args := []string{
 		"daemon", "--host", "127.0.0.1", "--port", "0", "--backend", "local", "--warm-pool", "0",
@@ -121,6 +141,9 @@ func buildDaemonStartArgs(idleMs int, keyPath, locatorPath, journalPath string, 
 	if allowLoopback {
 		args = append(args, "--allow-loopback-egress")
 	}
+	if os.Getenv(envSessionOwners) == "1" {
+		args = append(args, "--owner-dir", filepath.Join(filepath.Dir(locatorPath), daemonOwnerDir))
+	}
 	return args
 }
 
@@ -131,9 +154,10 @@ func runCLIDaemonStop(ctx context.Context, binary, runtimeDir string, baseEnv []
 	stopCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(stopCtx, binary, "daemon", "stop", "--json")
-	env := make([]string, 0, len(baseEnv)+1)
+	cleaned := cleanLocalDaemonEnv(baseEnv)
+	env := make([]string, 0, len(cleaned)+1)
 	prefix := envRuntimeDir + "="
-	for _, entry := range baseEnv {
+	for _, entry := range cleaned {
 		if strings.HasPrefix(entry, prefix) {
 			continue
 		}

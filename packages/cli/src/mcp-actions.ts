@@ -18,8 +18,8 @@ const STEP_OPS = {
   goto: step("url (required), waitUntil?", "url", "waitUntil", "timeoutMs"),
   click: targeted("target"),
   hover: targeted("target"),
-  fill: targeted("target + value, or target + secret (vault secret name)", "value", "secret"),
-  type: targeted("target + text (or secret), delayMs?", "text", "secret", "delayMs"),
+  fill: targeted("target + value", "value"),
+  type: targeted("target + text, delayMs?", "text", "delayMs"),
   press: targeted('key (e.g. "Enter"), target?', "key"),
   select: targeted("target + value (option value)", "value"),
   scroll: targeted("deltaY (relative px) or y (absolute), target?", "y", "deltaY"),
@@ -76,13 +76,6 @@ export function parseStep(raw: unknown, index: number, allowEval: boolean): Acti
   };
   const timeout = opt("timeoutMs", n("timeoutMs"));
   const common = { ...opt("snapshotId", n("snapshotId")), ...timeout };
-  /** fill/type take literal text or a vault secret name, never both. */
-  const literalOrSecret = (k: "value" | "text"): { literal: string } | { secret: string } => {
-    const [literal, secret] = [s(k), s("secret")];
-    if ((literal === undefined) === (secret === undefined))
-      throw new ToolError(`${where}: op "${op}" needs exactly one of "${k}" or "secret"`);
-    return secret !== undefined ? { secret } : { literal: literal as string };
-  };
   if (op === "goto") {
     const rawWait = s("waitUntil");
     const waitUntil = waitModes.find((m) => m === rawWait);
@@ -106,18 +99,9 @@ export function parseStep(raw: unknown, index: number, allowEval: boolean): Acti
       throw new ToolError(`${where}.files must be a non-empty array of absolute paths`);
     return { op, target: req("target"), files, ...common };
   }
-  if (op === "fill") {
-    const v = literalOrSecret("value");
-    return "secret" in v
-      ? { op, target: req("target"), secret: v.secret, ...common }
-      : { op, target: req("target"), value: v.literal, ...common };
-  }
+  if (op === "fill") return { op, target: req("target"), value: req("value"), ...common };
   if (op === "type") {
-    const v = literalOrSecret("text");
-    const delay = opt("delayMs", n("delayMs"));
-    return "secret" in v
-      ? { op, target: req("target"), secret: v.secret, ...delay, ...common }
-      : { op, target: req("target"), text: v.literal, ...delay, ...common };
+    return { op, target: req("target"), text: req("text"), ...opt("delayMs", n("delayMs")), ...common };
   }
   if (op === "scroll")
     return {
@@ -179,9 +163,6 @@ export function stepItemSchema(allowEval: boolean): JsonSchema {
         `@eN ref or CSS selector. ${forOps("click", "hover", "fill", "type", "select", "upload", "press", "scroll")}`,
       ),
       value: str(`Literal value. ${forOps("fill", "select")}`),
-      secret: str(
-        `Vault secret name, resolved only on its allowed origin; never echoed. ${forOps("fill", "type")}`,
-      ),
       text: str(`Text to type, or text to wait for. ${forOps("type", "waitFor")}`),
       key: str(`Key name such as Enter, Tab, ArrowDown. ${forOps("press")}`),
       url: str(`Absolute URL. ${forOps("goto")}`),

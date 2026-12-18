@@ -45,19 +45,48 @@ export interface LaunchedChrome {
   killAndReap(): Promise<{ exited: boolean }>;
 }
 
-const SCRUBBED_ENV_PATTERN = /(SECRET|TOKEN|API_KEY|PASSWORD|CREDENTIAL|COOKIE|AUTH)/i;
+const ALLOWED_CHROME_ENV_KEYS: ReadonlySet<string> = new Set([
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "TZ",
+  "DISPLAY",
+  "WAYLAND_DISPLAY",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+]);
 
-function buildSanitizedEnv(timeZone?: string, locale?: string): NodeJS.ProcessEnv {
+const ALLOWED_CHROME_ENV_PREFIXES: readonly string[] = ["LC_", "XDG_", "FONTCONFIG_"];
+const DENIED_PREFIX_SUFFIX_PATTERN = /(PROXY|KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE|AUTH|DATABASE_URL)/i;
+
+function isAllowedChromeEnvKey(key: string): boolean {
+  if (ALLOWED_CHROME_ENV_KEYS.has(key)) return true;
+  if (!ALLOWED_CHROME_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) return false;
+  return !DENIED_PREFIX_SUFFIX_PATTERN.test(key);
+}
+
+/** Builds a minimal allowlisted environment for Chrome; unknown vars and all proxy/secret vars are dropped. */
+export function buildChromeEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  timeZone?: string,
+  locale?: string,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(sourceEnv)) {
     if (value === undefined) continue;
-    if (SCRUBBED_ENV_PATTERN.test(key)) continue;
+    if (!isAllowedChromeEnvKey(key)) continue;
     env[key] = value;
   }
   if (timeZone) {
     env.TZ = timeZone;
   }
-  if (locale && process.platform === "linux") {
+  if (locale && platform === "linux") {
     env.LANG = `${locale.replace(/-/g, "_")}.UTF-8`;
   }
   return env;
@@ -302,7 +331,7 @@ export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrom
     userAgent: resolvedUserAgent,
   };
   const chromeArgs = buildChromeArgs(resolvedOptions, userDataDir);
-  const env = buildSanitizedEnv(options.renderProfile.timeZone, options.renderProfile.locale);
+  const env = buildChromeEnv(process.env, options.renderProfile.timeZone, options.renderProfile.locale);
   let command = executablePath;
   let args = chromeArgs;
   if (displayModeOf(options) === "xvfb") {

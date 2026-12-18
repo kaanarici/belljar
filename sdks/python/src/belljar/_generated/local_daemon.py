@@ -15,6 +15,7 @@ DAEMON_LOCK_FILE: str = "daemon.lock"
 DAEMON_LOCATOR_FILE: str = "daemon.json"
 DAEMON_KEY_FILE: str = "daemon.key"
 DAEMON_JOURNAL_FILE: str = "daemon-journal.sqlite"
+DAEMON_OWNER_DIR: str = "o"
 DAEMON_HEALTH_PATH: str = "/v1/health"
 DAEMON_LOCK_TIMEOUT_S: float = 20
 DAEMON_LOCK_RETRY_S: float = 0.03
@@ -25,12 +26,15 @@ DAEMON_STARTUP_POLL_S: float = 0.04
 DAEMON_STOP_TIMEOUT_S: float = 20
 DAEMON_STOP_ARGS: tuple[str, ...] = ("daemon", "stop", "--json",)
 DAEMON_START_BASE_ARGS: tuple[str, ...] = ("daemon", "--host", "127.0.0.1", "--port", "0", "--backend", "local", "--warm-pool", "0",)
+DAEMON_STRIP_PROXY_ENV_VARS: tuple[str, ...] = ("http_proxy", "https_proxy", "all_proxy",)
+DAEMON_NO_PROXY_VALUE: str = "127.0.0.1,localhost"
 ENV_RUNTIME_DIR: str = "BELLJAR_RUNTIME_DIR"
 ENV_HOME: str = "BELLJAR_HOME"
 ENV_XDG_RUNTIME_DIR: str = "XDG_RUNTIME_DIR"
 ENV_BIN: str = "BELLJAR_BIN"
 ENV_ALLOW_LOOPBACK_EGRESS: str = "BELLJAR_ALLOW_LOOPBACK_EGRESS"
 ENV_IDLE_SHUTDOWN_MS: str = "BELLJAR_DAEMON_IDLE_MS"
+ENV_SESSION_OWNERS: str = "BELLJAR_SESSION_OWNERS"
 
 
 def is_process_alive(pid: int) -> bool:
@@ -83,6 +87,14 @@ def with_daemon_lock(runtime_dir: Path, timeout_s: float = DAEMON_LOCK_TIMEOUT_S
         lock_path.unlink(missing_ok=True)
 
 
+def clean_local_daemon_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    src = os.environ if base_env is None else base_env
+    env = {k: v for k, v in src.items() if k.lower() not in DAEMON_STRIP_PROXY_ENV_VARS and k.lower() != "no_proxy"}
+    env["NO_PROXY"] = DAEMON_NO_PROXY_VALUE
+    env["no_proxy"] = DAEMON_NO_PROXY_VALUE
+    return env
+
+
 def build_daemon_start_args(
     binary: str,
     *,
@@ -91,41 +103,33 @@ def build_daemon_start_args(
     locator_path: Path,
     journal_path: Path,
     allow_loopback_egress: bool,
+    session_owners: bool | None = None,
+    owner_dir: Path | None = None,
 ) -> list[str]:
     cmd = [
         binary,
         *DAEMON_START_BASE_ARGS,
-        "--idle-shutdown-ms",
-        str(idle_shutdown_ms),
-        "--api-key-file",
-        str(key_path),
-        "--locator-file",
-        str(locator_path),
-        "--journal-db",
-        str(journal_path),
+        "--idle-shutdown-ms", str(idle_shutdown_ms),
+        "--api-key-file", str(key_path),
+        "--locator-file", str(locator_path),
+        "--journal-db", str(journal_path),
     ]
     if allow_loopback_egress:
         cmd.append("--allow-loopback-egress")
+    use_owners = (os.environ.get(ENV_SESSION_OWNERS) == "1") if session_owners is None else session_owners
+    if use_owners:
+        cmd.extend(["--owner-dir", str(owner_dir if owner_dir is not None else locator_path.parent / DAEMON_OWNER_DIR)])
     return cmd
 
 
 def run_cli_daemon_stop(
-    binary: str,
-    runtime_dir: Path,
-    *,
-    env: dict[str, str],
-    timeout_s: float = DAEMON_STOP_TIMEOUT_S,
+    binary: str, runtime_dir: Path, *, env: dict[str, str], timeout_s: float = DAEMON_STOP_TIMEOUT_S
 ) -> dict[str, Any]:
-    stop_env = dict(env)
+    stop_env = clean_local_daemon_env(env)
     stop_env[ENV_RUNTIME_DIR] = str(runtime_dir)
     res = subprocess.run(
         [binary, *DAEMON_STOP_ARGS],
-        env=stop_env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
+        env=stop_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s, check=False,
     )
     if res.returncode != 0:
         raise RuntimeError(f"belljar daemon stop failed ({res.returncode}): {res.stderr.strip() or res.stdout.strip()}")

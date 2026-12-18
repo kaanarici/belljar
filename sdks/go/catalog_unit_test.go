@@ -407,6 +407,61 @@ func TestEndpointValidationAndEgressSplit(t *testing.T) {
 	}
 }
 
+func TestDaemonLaunchSpecOwnersAndProxyStrip(t *testing.T) {
+	rt := "/tmp/belljar-rt"
+	locator := filepath.Join(rt, daemonLocatorFile)
+	key := filepath.Join(rt, daemonKeyFile)
+	journal := filepath.Join(rt, daemonJournalFile)
+
+	t.Setenv(envSessionOwners, "")
+	argsOff := buildDaemonStartArgs(60000, key, locator, journal, true)
+	if slices.Contains(argsOff, "--owner-dir") {
+		t.Fatalf("expected no --owner-dir when %s is unset: %v", envSessionOwners, argsOff)
+	}
+	if !slices.Contains(argsOff, "--allow-loopback-egress") {
+		t.Fatalf("expected --allow-loopback-egress: %v", argsOff)
+	}
+
+	t.Setenv(envSessionOwners, "1")
+	argsOn := buildDaemonStartArgs(60000, key, locator, journal, false)
+	idx := slices.Index(argsOn, "--owner-dir")
+	if idx < 0 || idx+1 >= len(argsOn) || argsOn[idx+1] != filepath.Join(rt, daemonOwnerDir) {
+		t.Fatalf("expected --owner-dir %q in %v", filepath.Join(rt, daemonOwnerDir), argsOn)
+	}
+	if slices.Contains(argsOn, "--allow-loopback-egress") {
+		t.Fatalf("unexpected --allow-loopback-egress: %v", argsOn)
+	}
+
+	cleaned := cleanLocalDaemonEnv([]string{
+		"PATH=/usr/bin",
+		"HTTP_PROXY=http://u:p@proxy:8080",
+		"HTTPS_PROXY=http://u:p@proxy:8080",
+		"ALL_PROXY=socks5://proxy:1080",
+		"http_proxy=http://proxy:8080",
+		"https_proxy=http://proxy:8080",
+		"all_proxy=socks5://proxy:1080",
+		"NO_PROXY=example.com",
+	})
+	envMap := make(map[string]string, len(cleaned))
+	for _, entry := range cleaned {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["PATH"] != "/usr/bin" {
+		t.Fatalf("PATH missing from cleaned env: %v", envMap)
+	}
+	for _, forbidden := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		if _, exists := envMap[forbidden]; exists {
+			t.Fatalf("proxy var %s leaked into cleaned env: %v", forbidden, envMap)
+		}
+	}
+	if envMap["NO_PROXY"] != daemonNoProxyValue || envMap["no_proxy"] != daemonNoProxyValue {
+		t.Fatalf("unexpected NO_PROXY/no_proxy in cleaned env: %v", envMap)
+	}
+}
+
 func TestZeroRuntimeDependenciesInGoMod(t *testing.T) {
 	data, err := os.ReadFile("go.mod")
 	if err != nil {
