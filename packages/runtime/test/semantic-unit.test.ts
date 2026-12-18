@@ -288,7 +288,10 @@ describe("OpenAI-compatible model adapter", () => {
         bodies.push(await req.json());
         if (new URL(req.url).pathname !== "/v1/chat/completions")
           return new Response("nope", { status: 404 });
-        return Response.json({ choices: [{ message: { content: '{"op":"click","ref":"@e3"}' } }] });
+        return Response.json({
+          choices: [{ message: { content: '{"op":"click","ref":"@e3"}' } }],
+          usage: { prompt_tokens: 42, completion_tokens: 8, total_tokens: 50 },
+        });
       },
     });
   });
@@ -300,6 +303,10 @@ describe("OpenAI-compatible model adapter", () => {
       model: "fixture",
     });
     expect(await model.complete([{ role: "user", content: "hi" }])).toBe('{"op":"click","ref":"@e3"}');
+    expect(await model.completeWithUsage?.([{ role: "user", content: "hi" }])).toEqual({
+      content: '{"op":"click","ref":"@e3"}',
+      usage: { promptTokens: 42, completionTokens: 8, totalTokens: 50 },
+    });
     expect(bodies.at(-1)).toEqual({
       model: "fixture",
       messages: [{ role: "user", content: "hi" }],

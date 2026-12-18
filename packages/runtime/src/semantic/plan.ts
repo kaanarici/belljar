@@ -170,12 +170,42 @@ export function assertSecretAuthorized(
 ): void {
   const secret = planned.step.op === "fill" || planned.step.op === "type" ? planned.step.secret : undefined;
   if (secret === undefined) return;
+  const node = Object.hasOwn(page.nodes, planned.ref) ? page.nodes[planned.ref] : undefined;
+  assertSecretBinding(secret, node, planned.ref, page, authorizeSecrets);
+}
+
+/**
+ * Refuses any replayed fill/type step carrying a secret unless the caller explicitly authorized that
+ * secret for the actual current snapshot's page origin and uniquely resolved target node.
+ */
+export function assertStepSecretAuthorized(
+  step: ActionStep,
+  page: SemanticPage,
+  authorizeSecrets: Readonly<Record<string, SecretAuthorization>> | undefined,
+): void {
+  if (step.op !== "fill" && step.op !== "type") return;
+  const rawSecret = (step as { secret?: unknown }).secret;
+  if (rawSecret === undefined) return;
+  if (typeof rawSecret !== "string" || !rawSecret.trim()) {
+    throw new SemanticError("secret_not_authorized", "step secret name is invalid");
+  }
+  const node = resolveTargetNodeOnPage(step.target, page);
+  assertSecretBinding(rawSecret, node, describeTarget(step.target), page, authorizeSecrets);
+}
+
+function assertSecretBinding(
+  secret: string,
+  node: SnapshotNode | undefined,
+  targetLabel: string,
+  page: SemanticPage,
+  authorizeSecrets: Readonly<Record<string, SecretAuthorization>> | undefined,
+): void {
   const binding =
     authorizeSecrets && Object.hasOwn(authorizeSecrets, secret) ? authorizeSecrets[secret] : undefined;
   if (!binding || typeof binding !== "object") {
     throw new SemanticError(
       "secret_not_authorized",
-      `secret ${JSON.stringify(secret)} is not authorized for this act call`,
+      `secret ${JSON.stringify(secret)} is not authorized for this call`,
     );
   }
   const hasOrigin = typeof binding.origin === "string" && binding.origin.trim().length > 0;
@@ -196,11 +226,10 @@ export function assertSecretAuthorized(
       );
     }
   }
-  const node = Object.hasOwn(page.nodes, planned.ref) ? page.nodes[planned.ref] : undefined;
   if (!node) {
     throw new SemanticError(
       "secret_not_authorized",
-      `secret ${JSON.stringify(secret)} target ${JSON.stringify(planned.ref)} could not be resolved`,
+      `secret ${JSON.stringify(secret)} target ${JSON.stringify(targetLabel)} could not be resolved`,
     );
   }
   if (binding.targetName !== undefined) {
@@ -208,7 +237,7 @@ export function assertSecretAuthorized(
     if (!expectedName || norm(node.name) !== expectedName) {
       throw new SemanticError(
         "secret_not_authorized",
-        `secret ${JSON.stringify(secret)} is not authorized for target ${JSON.stringify(node.name ?? planned.ref)}`,
+        `secret ${JSON.stringify(secret)} is not authorized for target ${JSON.stringify(node.name ?? targetLabel)}`,
       );
     }
   }
@@ -221,6 +250,39 @@ export function assertSecretAuthorized(
       );
     }
   }
+}
+
+function resolveTargetNodeOnPage(target: ActionTarget, page: SemanticPage): SnapshotNode | undefined {
+  if (typeof target === "string") {
+    return Object.hasOwn(page.nodes, target) ? page.nodes[target] : undefined;
+  }
+  if (!isRecord(target)) return undefined;
+  if (typeof target.ref === "string") {
+    // Always re-resolve against the live snapshot, never trust caller/transcript node fields.
+    return Object.hasOwn(page.nodes, target.ref) ? page.nodes[target.ref] : undefined;
+  }
+  if (typeof target.x === "number" || typeof target.y === "number") return undefined;
+  const role = typeof target.role === "string" ? norm(target.role) : undefined;
+  const name = typeof target.name === "string" ? norm(target.name) : undefined;
+  if (role === undefined && name === undefined) return undefined;
+  const exact = target.exact === true;
+  const matches = Object.values(page.nodes).filter((n) => {
+    if (role !== undefined && norm(n.role) !== role) return false;
+    if (name === undefined) return true;
+    const label = norm(n.name);
+    return exact ? label === name : label.includes(name);
+  });
+  const chosen =
+    !exact && name !== undefined && matches.length > 1
+      ? matches.filter((n) => norm(n.name) === name)
+      : matches;
+  return chosen.length === 1 ? chosen[0] : undefined;
+}
+
+function describeTarget(target: ActionTarget): string {
+  if (typeof target === "string") return target;
+  if (isRecord(target) && typeof target.ref === "string") return target.ref;
+  return JSON.stringify(target);
 }
 
 function parseHttpOrigin(raw: string): string | undefined {

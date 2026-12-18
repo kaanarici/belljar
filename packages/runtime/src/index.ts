@@ -1,5 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 export { replayApiEndpoint, toWebMcpTools } from "./api-exporter.ts";
+export {
+  type BudgetCancellation,
+  BudgetExceededError,
+  BudgetKeyConflictError,
+  BudgetLedgerError,
+  type BudgetLedgerErrorCode,
+  type BudgetLimitKind,
+  type BudgetReservation,
+  type BudgetReservationStatus,
+  type BudgetSettlement,
+  type BudgetSnapshot,
+  calculateMicroUsd,
+  MICRO_USD_PER_USD,
+  type ModelPricing,
+  parseUsdToMicroUsd,
+  type ReserveBudgetInput,
+  type SettleBudgetInput,
+  SpendingCapLedger,
+  type SpendingCapOptions,
+} from "./budget/index.ts";
 export { type RuntimeCatalogContext, runtimeCatalogHandlers } from "./catalog-handlers.ts";
 export {
   ActionRefusalError,
@@ -76,21 +96,27 @@ export { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 export { executeSandboxedScript } from "./script.ts";
 export {
   createOpenAICompatibleModel,
+  type ModelCompletionResult,
   type ModelMessage,
   type ModelPort,
+  type ModelUsage,
   modelFromEnv,
   type OpenAICompatibleModelOptions,
   SemanticError,
   type SemanticErrorCode,
 } from "./semantic/model.ts";
-export type { PlannedStep, SemanticPage } from "./semantic/plan.ts";
+export type { PlannedStep, SecretAuthorization, SemanticPage } from "./semantic/plan.ts";
 export { checkExtractSchema, type ExtractSchema, validateExtracted } from "./semantic/schema.ts";
 export {
   createSemanticSession,
   replaySteps,
+  type SemanticActOptions,
   type SemanticActResult,
+  type SemanticBudgetOptions,
   type SemanticDriver,
+  type SemanticMetrics,
   type SemanticSession,
+  type SemanticSessionOptions,
   type SemanticTranscriptEntry,
 } from "./semantic/session.ts";
 export { RuntimeSession, type RuntimeSessionOptions } from "./session.ts";

@@ -34,11 +34,24 @@ export interface ModelMessage {
   readonly content: string;
 }
 
+export interface ModelUsage {
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly totalTokens: number;
+}
+
+export interface ModelCompletionResult {
+  readonly content: string;
+  readonly usage?: ModelUsage;
+}
+
 export interface ModelPort {
   /** Stable label for transcripts, e.g. `openai-compatible:qwen3@http://127.0.0.1:11434/v1`. */
   readonly id: string;
   /** Returns the model's raw text reply. Throws `SemanticError("model_unavailable")` on transport failure. */
   complete(messages: readonly ModelMessage[], signal?: AbortSignal): Promise<string>;
+  /** Optional usage-aware completion returning raw text plus provider-reported token counts. */
+  completeWithUsage?(messages: readonly ModelMessage[], signal?: AbortSignal): Promise<ModelCompletionResult>;
 }
 
 export interface OpenAICompatibleModelOptions {
@@ -63,44 +76,43 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
   const endpoint = `${base.href.replace(/\/$/, "")}/chat/completions`;
   const doFetch = options.fetch ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const completeWithUsage = async (
+    messages: readonly ModelMessage[],
+    signal?: AbortSignal,
+  ): Promise<ModelCompletionResult> => {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    let res: Response;
+    try {
+      res = await doFetch(endpoint, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          "content-type": "application/json",
+          ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
+        },
+        body: JSON.stringify({ model: options.model, messages, temperature: 0 }),
+        signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      });
+    } catch (error) {
+      throw new SemanticError("model_unavailable", `model ${endpoint} unreachable: ${describe(error)}`);
+    }
+    const text = await res.text().catch((error: unknown) => {
+      throw new SemanticError("model_unavailable", `model ${endpoint} reply unreadable: ${describe(error)}`);
+    });
+    if (!res.ok)
+      throw new SemanticError(
+        "model_unavailable",
+        `model ${endpoint} answered ${res.status}: ${text.slice(0, 200)}`,
+      );
+    const parsed = parseChatReply(text);
+    if (parsed === undefined)
+      throw new SemanticError("model_output_invalid", "model reply has no choices[0].message.content string");
+    return parsed;
+  };
   return {
     id: `openai-compatible:${options.model}@${base.origin}${base.pathname.replace(/\/$/, "")}`,
-    async complete(messages, signal) {
-      const deadline = AbortSignal.timeout(timeoutMs);
-      let res: Response;
-      try {
-        res = await doFetch(endpoint, {
-          method: "POST",
-          redirect: "error",
-          headers: {
-            "content-type": "application/json",
-            ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
-          },
-          body: JSON.stringify({ model: options.model, messages, temperature: 0 }),
-          signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-        });
-      } catch (error) {
-        throw new SemanticError("model_unavailable", `model ${endpoint} unreachable: ${describe(error)}`);
-      }
-      const text = await res.text().catch((error: unknown) => {
-        throw new SemanticError(
-          "model_unavailable",
-          `model ${endpoint} reply unreadable: ${describe(error)}`,
-        );
-      });
-      if (!res.ok)
-        throw new SemanticError(
-          "model_unavailable",
-          `model ${endpoint} answered ${res.status}: ${text.slice(0, 200)}`,
-        );
-      const content = chatContent(text);
-      if (content === undefined)
-        throw new SemanticError(
-          "model_output_invalid",
-          "model reply has no choices[0].message.content string",
-        );
-      return content;
-    },
+    completeWithUsage,
+    complete: async (messages, signal) => (await completeWithUsage(messages, signal)).content,
   };
 }
 
@@ -132,18 +144,42 @@ function parseBaseUrl(raw: string): URL {
   throw new SemanticError("model_not_configured", "model URL must be http(s)");
 }
 
-function chatContent(body: string): string | undefined {
+function parseChatReply(body: string): ModelCompletionResult | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);
   } catch {
     return undefined;
   }
-  const choices = (parsed as { choices?: unknown } | null)?.choices;
+  const obj = parsed as { choices?: unknown; usage?: unknown } | null;
+  const choices = obj?.choices;
   const content = Array.isArray(choices)
     ? (choices[0] as { message?: { content?: unknown } } | undefined)?.message?.content
     : undefined;
-  return typeof content === "string" ? content : undefined;
+  if (typeof content !== "string") return undefined;
+  const usage = parseUsage(obj?.usage);
+  return usage ? { content, usage } : { content };
+}
+
+function parseUsage(raw: unknown): ModelUsage | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const obj = raw as { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown };
+  const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  const prompt = isCount(obj.prompt_tokens) ? obj.prompt_tokens : undefined;
+  const completion = isCount(obj.completion_tokens) ? obj.completion_tokens : undefined;
+  const total = isCount(obj.total_tokens) ? obj.total_tokens : undefined;
+  if (prompt !== undefined && completion !== undefined) {
+    const sum = prompt + completion;
+    return {
+      promptTokens: prompt,
+      completionTokens: completion,
+      totalTokens: total !== undefined && total >= sum ? total : sum,
+    };
+  }
+  if (total !== undefined && prompt === undefined && completion === undefined) {
+    return { promptTokens: 0, completionTokens: 0, totalTokens: total };
+  }
+  return undefined;
 }
 
 const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error));

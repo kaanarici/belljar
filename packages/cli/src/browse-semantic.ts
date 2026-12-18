@@ -3,18 +3,27 @@ import { appendFileSync, readFileSync } from "node:fs";
 import type * as Contracts from "@belljar/contracts";
 import {
   type ActionStep,
+  BudgetExceededError,
+  BudgetLedgerError,
   createSemanticSession,
   modelFromEnv,
+  parseUsdToMicroUsd,
   replaySteps,
+  type SecretAuthorization,
+  type SemanticActOptions,
+  type SemanticDriver,
   SemanticError,
   type SemanticSession,
+  type SemanticSessionOptions,
   type SemanticTranscriptEntry,
+  SpendingCapLedger,
 } from "@belljar/sdk";
-import { getTrimmedString } from "./args.ts";
+import { getStringList, getTrimmedString, parsePositiveIntOption } from "./args.ts";
 import type { BrowseRequest } from "./browse-args.ts";
 import type { BrowseSessionCursor } from "./browse-state.ts";
 
 export const SEMANTIC_SUBCOMMANDS = new Set(["do", "observe", "extract", "replay"]);
+const SECRET_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
 type RunOp = <K extends Contracts.OpName>(
   op: K,
@@ -30,7 +39,7 @@ class ReportedFailure extends Error {
 }
 
 /** The same daemon ops `browse snapshot` and `browse act` use, so receipts come from Belljar's executor. */
-function cliDriver(runOp: RunOp, cursor: BrowseSessionCursor) {
+function cliDriver(runOp: RunOp, cursor: BrowseSessionCursor): SemanticDriver {
   let snapshotId = 0;
   return {
     async snapshot() {
@@ -53,6 +62,83 @@ function cliDriver(runOp: RunOp, cursor: BrowseSessionCursor) {
   };
 }
 
+function parseAllowSecretNames(
+  values: BrowseRequest["values"],
+): { ok: true; names: string[] } | { ok: false; error: string } {
+  const names = getStringList(values["allow-secret"]).map((s) => s.trim());
+  for (const name of names) {
+    if (!SECRET_NAME_RE.test(name)) {
+      return { ok: false, error: `Invalid --allow-secret ${JSON.stringify(name)}` };
+    }
+  }
+  return { ok: true, names };
+}
+
+function parseBudgetOptions(
+  values: BrowseRequest["values"],
+): { ok: true; options?: SemanticSessionOptions } | { ok: false; error: string } {
+  const maxTokensCheck = parsePositiveIntOption("--max-tokens", getTrimmedString(values["max-tokens"]), 0);
+  if (!maxTokensCheck.ok) return { ok: false, error: maxTokensCheck.error };
+  const rawCost = getTrimmedString(values["max-cost-usd"]);
+  let maxMicroUsd: number | undefined;
+  if (rawCost !== undefined) {
+    try {
+      maxMicroUsd = parseUsdToMicroUsd(rawCost);
+    } catch (error) {
+      return {
+        ok: false,
+        error: `Invalid --max-cost-usd: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+  if (maxTokensCheck.value === undefined && maxMicroUsd === undefined) return { ok: true };
+  const ledger = new SpendingCapLedger({
+    ...(maxMicroUsd !== undefined ? { maxMicroUsd } : {}),
+    ...(maxTokensCheck.value !== undefined ? { maxTokens: maxTokensCheck.value } : {}),
+  });
+  return { ok: true, options: { budget: { ledger } } };
+}
+
+function parseHttpOrigin(raw: string): string | undefined {
+  try {
+    const url = new URL(raw.trim());
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.origin === "null") return undefined;
+    return url.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Binds explicit `--allow-secret NAME` flags to the session's current http(s) origin before acting. */
+async function bindAllowedSecrets(
+  driver: SemanticDriver,
+  names: readonly string[],
+): Promise<{ driver: SemanticDriver; actOptions?: SemanticActOptions }> {
+  if (names.length === 0) return { driver };
+  let initial: Awaited<ReturnType<SemanticDriver["snapshot"]>> | undefined = await driver.snapshot();
+  const origin = parseHttpOrigin(initial.url);
+  if (!origin) {
+    throw new SemanticError(
+      "secret_not_authorized",
+      `cannot authorize secrets on non-http(s) page ${JSON.stringify(initial.url)}`,
+    );
+  }
+  const authorizeSecrets: Record<string, SecretAuthorization> = {};
+  for (const name of names) authorizeSecrets[name] = { origin };
+  const cachedDriver: SemanticDriver = {
+    snapshot: async () => {
+      if (initial !== undefined) {
+        const snap = initial;
+        initial = undefined;
+        return snap;
+      }
+      return driver.snapshot();
+    },
+    act: (step) => driver.act(step),
+  };
+  return { driver: cachedDriver, actOptions: { authorizeSecrets } };
+}
+
 /** `browse do|observe|extract` (needs a model) and `browse replay` (never calls one). */
 export async function runSemanticCommand(
   command: BrowseRequest,
@@ -62,13 +148,16 @@ export async function runSemanticCommand(
   const { sub, pos, values, badRequest, success, fail } = command;
   const driver = cliDriver(runOp, cursor);
   const transcriptPath = getTrimmedString(values.transcript);
+  const secretsCheck = parseAllowSecretNames(values);
+  if (!secretsCheck.ok) return badRequest(secretsCheck.error);
   try {
     if (sub === "replay") {
       const [file] = pos;
       if (!file || pos.length > 1) return badRequest("Usage: belljar browse replay <transcript.jsonl>");
       const steps = readRecordedSteps(file);
       if (!steps?.length) return badRequest(`No readable successful do steps in ${file}`);
-      const receipts = await replaySteps(driver, steps);
+      const bound = await bindAllowedSecrets(driver, secretsCheck.names);
+      const receipts = await replaySteps(bound.driver, steps, bound.actOptions);
       const ok = receipts.length === steps.length && receipts.every((r) => r.ok);
       const shown = receipts.map(redactReadback);
       if (!ok) return fail("replay_failed", `Replay stopped at step ${receipts.length} of ${steps.length}`);
@@ -79,6 +168,8 @@ export async function runSemanticCommand(
       return badRequest(
         `Usage: belljar browse ${sub} "<instruction>"${sub === "extract" ? " --schema <file>" : ""}`,
       );
+    const budgetCheck = parseBudgetOptions(values);
+    if (!budgetCheck.ok) return badRequest(budgetCheck.error);
     const url = getTrimmedString(values["model-url"]);
     const name = getTrimmedString(values.model);
     const model = modelFromEnv(process.env, { ...(url ? { url } : {}), ...(name ? { model: name } : {}) });
@@ -87,9 +178,10 @@ export async function runSemanticCommand(
         "model_not_configured",
         "Set --model-url and --model (or BELLJAR_MODEL_URL and BELLJAR_MODEL)",
       );
-    const nl = createSemanticSession(driver, model);
+    const bound = await bindAllowedSecrets(driver, secretsCheck.names);
+    const nl = createSemanticSession(bound.driver, model, budgetCheck.options);
     try {
-      return await runInstruction(command, nl, instruction);
+      return await runInstruction(command, nl, instruction, bound.actOptions);
     } finally {
       if (transcriptPath) writeTranscript(transcriptPath, nl.transcript);
     }
@@ -99,26 +191,34 @@ export async function runSemanticCommand(
       const refs = error.candidates.length > 0 ? ` (candidates: ${error.candidates.join(", ")})` : "";
       return fail(error.code, `${error.message}${refs}`);
     }
+    if (error instanceof BudgetExceededError || error instanceof BudgetLedgerError) {
+      return fail(error.code, error.message);
+    }
     throw error;
   }
 }
 
-async function runInstruction(command: BrowseRequest, nl: SemanticSession, instruction: string) {
+async function runInstruction(
+  command: BrowseRequest,
+  nl: SemanticSession,
+  instruction: string,
+  actOptions?: SemanticActOptions,
+) {
   const { sub, values, badRequest, success, fail } = command;
   if (sub === "do") {
-    const { ref, step, receipt } = await nl.act(instruction);
+    const { ref, step, receipt } = await nl.act(instruction, actOptions);
     const shown = redactReadback(receipt);
     if (!receipt.ok)
       return fail(receipt.evidence.reason ?? "action_failed", `${step.op} ${ref} failed (${receipt.effect})`);
     return success(
-      { ref, step, receipt: shown },
+      { ref, step, receipt: shown, metrics: nl.metrics() },
       `${step.op} ${ref} (effect=${receipt.effect}, url=${receipt.url})`,
     );
   }
   if (sub === "observe") {
     const candidates = await nl.observe(instruction);
     return success(
-      { candidates },
+      { candidates, metrics: nl.metrics() },
       candidates
         .map((c) => `${c.ref || "(page)"} ${JSON.stringify(c.step)} ${c.description ?? ""}`)
         .join("\n"),
@@ -133,7 +233,7 @@ async function runInstruction(command: BrowseRequest, nl: SemanticSession, instr
     return badRequest(`Cannot read --schema: ${error instanceof Error ? error.message : String(error)}`);
   }
   const data = await nl.extract(instruction, schema);
-  return success({ data }, JSON.stringify(data, null, 2));
+  return success({ data, metrics: nl.metrics() }, JSON.stringify(data, null, 2));
 }
 
 /** fill/type readback never reaches stdout, same as `browse fill`. */

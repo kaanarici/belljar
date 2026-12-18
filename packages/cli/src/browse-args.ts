@@ -29,6 +29,7 @@ export function browseUsage(): string {
     "  replay <transcript.jsonl>          Rerun recorded do steps with no model calls",
     "    Model flags: --model-url URL --model NAME (or BELLJAR_MODEL_URL, BELLJAR_MODEL, BELLJAR_MODEL_API_KEY_FILE);",
     "    --transcript F appends each model request, reply and receipt as JSON lines. No model is ever implied.",
+    "    Budget & secret flags: --max-tokens N, --max-cost-usd X (do/observe/extract); --allow-secret NAME (do/replay, bound to current origin).",
     "  screenshot [--out <path>]          Save a PNG (default: a temp file) and print its path",
     "  tabs [list | new [url] | switch <targetId> | close <targetId>]",
     "  recording start [--max-frames N] | stop | status   Screencast recording of every tab the session shows",
@@ -76,7 +77,16 @@ const input = command(true, {
   ...DURABLE_ACTION_CLI_OPTIONS,
 });
 const outputFile = command(false, { out: stringFlag });
-const MODEL_CLI_OPTIONS = { "model-url": stringFlag, model: stringFlag, transcript: stringFlag };
+const MODEL_CLI_OPTIONS = {
+  "model-url": stringFlag,
+  model: stringFlag,
+  transcript: stringFlag,
+  "max-tokens": stringFlag,
+  "max-cost-usd": stringFlag,
+};
+const ALLOW_SECRET_CLI_OPTIONS = {
+  "allow-secret": { ...stringFlag, multiple: true },
+};
 const BROWSE_SUBCOMMAND_SPECS = {
   open: command(true, {
     allow: { ...stringFlag, multiple: true },
@@ -105,10 +115,10 @@ const BROWSE_SUBCOMMAND_SPECS = {
     "not-applied": booleanFlag,
     proof: stringFlag,
   }),
-  do: command(true, MODEL_CLI_OPTIONS),
+  do: command(true, { ...MODEL_CLI_OPTIONS, ...ALLOW_SECRET_CLI_OPTIONS }),
   observe: command(true, MODEL_CLI_OPTIONS),
   extract: command(true, { ...MODEL_CLI_OPTIONS, schema: stringFlag }),
-  replay: command(true),
+  replay: command(true, ALLOW_SECRET_CLI_OPTIONS),
   screenshot: outputFile,
   tabs: positional,
   recording: command(true, { tab: stringFlag, out: stringFlag, "max-frames": stringFlag }),

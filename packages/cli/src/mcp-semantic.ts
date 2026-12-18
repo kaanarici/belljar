@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
   type BrowserSession,
+  BudgetExceededError,
+  BudgetLedgerError,
   type ModelPort,
   replaySemanticSteps,
   SemanticError,
   type SemanticSession,
+  type SemanticSessionOptions,
   semantic,
 } from "@belljar/sdk";
 import { sessionSchema } from "./mcp-actions.ts";
@@ -19,12 +22,16 @@ const nlAnnotations = (title: string, readOnlyHint: boolean) => ({
 });
 
 /** Natural-language tools, listed only when the operator configured a model (`--model-url`, `--model`). */
-export function semanticTools(reg: SessionRegistry, model: ModelPort): ToolDef[] {
+export function semanticTools(
+  reg: SessionRegistry,
+  model: ModelPort,
+  options?: SemanticSessionOptions,
+): ToolDef[] {
   const bySession = new WeakMap<BrowserSession, SemanticSession>();
   const nlFor = (session: BrowserSession): SemanticSession => {
     const existing = bySession.get(session);
     if (existing) return existing;
-    const nl = semantic(session, model);
+    const nl = semantic(session, model, options);
     bySession.set(session, nl);
     return nl;
   };
@@ -33,8 +40,10 @@ export function semanticTools(reg: SessionRegistry, model: ModelPort): ToolDef[]
       try {
         return await run(session, args, entry);
       } catch (error) {
-        if (!(error instanceof SemanticError)) throw error;
-        return semanticError(error);
+        if (error instanceof SemanticError) return semanticError(error);
+        if (error instanceof BudgetExceededError) return budgetError(error);
+        if (error instanceof BudgetLedgerError) return errorResult(error.code, error.message);
+        throw error;
       }
     });
   const instruction = str("What to do or find, in plain words");
@@ -45,8 +54,9 @@ export function semanticTools(reg: SessionRegistry, model: ModelPort): ToolDef[]
       inputSchema: sessionSchema({ instruction }, "instruction"),
       annotations: nlAnnotations("Act from an instruction", false),
       run: typed(async (session, args) => {
-        const { ref, step, receipt } = await nlFor(session).act(args.need("instruction"));
-        return textResult({ ok: receipt.ok, ref, step, receipt });
+        const nl = nlFor(session);
+        const { ref, step, receipt } = await nl.act(args.need("instruction"));
+        return textResult({ ok: receipt.ok, ref, step, receipt, metrics: nl.metrics() });
       }),
     },
     {
@@ -55,9 +65,11 @@ export function semanticTools(reg: SessionRegistry, model: ModelPort): ToolDef[]
         "Typed candidate steps (with refs) for an instruction, from the operator's model. Runs nothing.",
       inputSchema: sessionSchema({ instruction }, "instruction"),
       annotations: nlAnnotations("Observe from an instruction", true),
-      run: typed(async (session, args) =>
-        textResult({ candidates: await nlFor(session).observe(args.need("instruction")) }),
-      ),
+      run: typed(async (session, args) => {
+        const nl = nlFor(session);
+        const candidates = await nl.observe(args.need("instruction"));
+        return textResult({ candidates, metrics: nl.metrics() });
+      }),
     },
     {
       name: "browser_nl_extract",
@@ -69,9 +81,11 @@ export function semanticTools(reg: SessionRegistry, model: ModelPort): ToolDef[]
         "schema",
       ),
       annotations: nlAnnotations("Extract from an instruction", true),
-      run: typed(async (session, args) =>
-        textResult({ data: await nlFor(session).extract(args.need("instruction"), args.get("schema")) }),
-      ),
+      run: typed(async (session, args) => {
+        const nl = nlFor(session);
+        const data = await nl.extract(args.need("instruction"), args.get("schema"));
+        return textResult({ data, metrics: nl.metrics() });
+      }),
     },
     {
       name: "browser_nl_replay",
@@ -83,6 +97,7 @@ export function semanticTools(reg: SessionRegistry, model: ModelPort): ToolDef[]
         const steps = nlFor(session).recordedSteps();
         if (steps.length === 0)
           return errorResult("nothing_recorded", "No successful browser_nl_act steps yet");
+        // No authorizeSecrets is passed by default, so secret steps in untrusted replay input are refused.
         const receipts = await replaySemanticSteps(session, steps);
         return textResult({
           ok: receipts.every((r) => r.ok) && receipts.length === steps.length,
@@ -97,4 +112,13 @@ export function semanticTools(reg: SessionRegistry, model: ModelPort): ToolDef[]
 function semanticError({ code, message, candidates }: SemanticError): ToolResult {
   const error = { code, message, ...(candidates.length > 0 ? { candidates } : {}) };
   return { content: [{ type: "text", text: JSON.stringify({ error }) }], isError: true };
+}
+
+function budgetError({ code, message, limit, remaining, requested, cap }: BudgetExceededError): ToolResult {
+  return {
+    content: [
+      { type: "text", text: JSON.stringify({ error: { code, message, limit, remaining, requested, cap } }) },
+    ],
+    isError: true,
+  };
 }
