@@ -212,6 +212,11 @@ export class DaemonLeaseManager {
     };
   }
 
+  /** Called only after confirmed provider teardown and journal retirement. */
+  onLeaseRetired(callback: (leaseId: string) => void): void {
+    this.ctx.onRetired = callback;
+  }
+
   activeLeaseCount(): number {
     return this.countLeases((m) => m.state.kind !== "reaped");
   }

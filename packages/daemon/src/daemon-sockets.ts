@@ -12,10 +12,14 @@ export interface DaemonWsData {
 const MAX_WS_CONCURRENT_DISPATCH = 8;
 /** With every slot held by commands that have not replied (in-page waits), one more starts per window. */
 const STARVED_DISPATCH_MS = 20;
+// A multi-tab attach pipelines several batches before Chrome replies. Bound waiting work separately
+// from dispatched commands so a burst of small frames cannot reserve hundreds of maximum-sized frames.
+const MAX_QUEUED_COMMANDS = 4 * WIRE_LIMITS.MAX_CDP_IN_FLIGHT;
 
 interface WsSocketEntry {
   readonly adapter: BoundedWsAdapter;
   readonly queue: string[];
+  queuedBytes: number;
   inFlight: number;
   /** Last time a dispatch slot freed or an extra command was let past a full set of slots. */
   lastProgressAtMs: number;
@@ -94,6 +98,7 @@ export function createDaemonSockets(manager: DaemonLeaseManager, touch: () => vo
       entry.repump = undefined;
     }
     while (entry.queue.length > 0 && !entry.adapter.isShed()) {
+      if (entry.inFlight >= WIRE_LIMITS.MAX_CDP_IN_FLIGHT) return;
       let waitMs = 0;
       const now = Date.now();
       if (entry.adapter.getBufferedAmount() > WIRE_LIMITS.MAX_CDP_PACE_BUFFERED_BYTES) {
@@ -109,6 +114,7 @@ export function createDaemonSockets(manager: DaemonLeaseManager, touch: () => vo
       }
       const next = entry.queue.shift();
       if (next === undefined) break;
+      entry.queuedBytes -= Buffer.byteLength(next);
       entry.inFlight += 1;
       void ws.data.gateway.handleMessage(entry.adapter, next).finally(() => {
         entry.inFlight = Math.max(0, entry.inFlight - 1);
@@ -119,6 +125,7 @@ export function createDaemonSockets(manager: DaemonLeaseManager, touch: () => vo
   };
   const dropEntry = (entry: WsSocketEntry): void => {
     entry.queue.length = 0;
+    entry.queuedBytes = 0;
     if (entry.repump !== undefined) clearTimeout(entry.repump);
     entry.repump = undefined;
   };
@@ -141,6 +148,7 @@ export function createDaemonSockets(manager: DaemonLeaseManager, touch: () => vo
           },
         }),
         queue: [],
+        queuedBytes: 0,
         inFlight: 0,
         lastProgressAtMs: Date.now(),
         repump: undefined,
@@ -165,7 +173,11 @@ export function createDaemonSockets(manager: DaemonLeaseManager, touch: () => vo
         typeof message === "string"
           ? message
           : Buffer.from(message instanceof Uint8Array ? message : new Uint8Array(message)).toString("utf8");
-      if (entry.queue.length >= WIRE_LIMITS.MAX_CDP_IN_FLIGHT) {
+      const bytes = Buffer.byteLength(text);
+      if (
+        entry.queue.length >= MAX_QUEUED_COMMANDS ||
+        entry.queuedBytes + bytes > WIRE_LIMITS.MAX_CDP_BUFFERED_BYTES
+      ) {
         try {
           const parsed = JSON.parse(text) as { id?: number; sessionId?: string };
           if (typeof parsed.id === "number") {
@@ -181,6 +193,7 @@ export function createDaemonSockets(manager: DaemonLeaseManager, touch: () => vo
         }
         return;
       }
+      entry.queuedBytes += bytes;
       entry.queue.push(text);
       pumpQueue(ws, entry);
     },

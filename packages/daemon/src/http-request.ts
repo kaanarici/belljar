@@ -7,6 +7,7 @@ import {
   CATALOG_VERSION_HEADER,
   classifyAnonDenialReason,
   decodeOpRequest,
+  type HealthReply,
   HTTP_V1_ROUTES,
   isCatalogOpName,
   negotiateCatalogVersion,
@@ -49,6 +50,7 @@ export interface DaemonHttpServer {
   readonly origin: string;
   readonly manager: Leases.DaemonLeaseManager;
   readonly auth: DaemonAuthStore;
+  health(): Response;
   drain(graceMs?: number): Promise<Leases.DrainResult>;
   close(): Promise<void>;
 }
@@ -212,6 +214,11 @@ export function recordDaemonHttpDenial(
   } else {
     auditLog.recordAnonymousDenial(classifyAnonDenialReason(err.reason, err.code));
   }
+}
+
+export function healthResponse(manager: Leases.DaemonLeaseManager, requestId: string): Response {
+  const state = manager.getHealthState();
+  return makeJsonResponse(state === "accepting" ? 200 : 503, { state } satisfies HealthReply, requestId);
 }
 
 export function makeJsonResponse(

@@ -5,11 +5,14 @@ import { adoptFd, loadFdPass } from "../../src/fdpass.ts";
 const fp = await loadFdPass();
 let counter = 0;
 const keep: unknown[] = [];
-setInterval(() => {
+const poll = setInterval(() => {
   const msg = fp.recv(3, 16, 0);
   if (!msg) return;
-  if (msg.payload.byteLength === 0) process.exit(0);
+  // Losing the agent ends the control channel only. The adopted client still owns the session.
+  if (msg.payload.byteLength === 0) return clearInterval(poll);
   for (const fd of msg.fds) {
+    fp.send(3, new Uint8Array([1]));
+    if (!fp.recv(3, 1, 1_000)?.payload.length) throw new Error("agent did not release fd");
     keep.push(
       adoptFd({
         fd,

@@ -460,7 +460,7 @@ export async function resolveOrStartBrowseEndpoint(options: {
       locatorPath,
       "--journal-db",
       journalPath,
-      // Opt-in until owner mode passes the handoff bench: sessions then outlive daemon restarts.
+      // Keep restart-surviving sessions opt-in until the health and handoff gates pass together.
       ...(process.env.BELLJAR_SESSION_OWNERS === "1" ? ["--owner-dir", join(runtimeDir, "o")] : []),
     ]);
     const child = spawn(command, args, {

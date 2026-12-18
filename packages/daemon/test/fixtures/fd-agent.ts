@@ -11,7 +11,10 @@ const listener = Bun.listen({
       const fd = fp.dup((sock as unknown as { fd: number }).fd);
       sock.close();
       fp.send(3, new TextEncoder().encode("c"), [fd]);
+      // A queued SCM_RIGHTS message alone cannot keep the TCP receive side alive on Darwin.
+      if (!fp.recv(3, 1, 1_000)?.payload.length) throw new Error("owner did not receive fd");
       fp.close(fd);
+      fp.send(3, new Uint8Array([1]));
     },
     data() {},
   },

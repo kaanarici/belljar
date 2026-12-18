@@ -7,7 +7,6 @@ import {
   decodeControlRequest,
   decodeCreateLease,
   decodeRetirementReason,
-  type HealthReply,
   HTTP_V1_ROUTES,
   WIRE_LIMITS,
 } from "@belljar/contracts";
@@ -27,6 +26,7 @@ import {
   decodeOpsBodyWithVersion,
   decodeProfileRequest,
   decodeStrictBody,
+  healthResponse,
   logUnexpectedError,
   MAX_UPLOAD_JSON_BYTES,
   makeErrorResponse,
@@ -105,9 +105,7 @@ async function serveNodeRequest(
     );
   }
   if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
-    const state = manager.getHealthState();
-    const body: HealthReply = { state };
-    return makeJsonResponse(state === "accepting" ? 200 : 503, body, requestId);
+    return healthResponse(manager, requestId);
   }
   if (req.method === "GET" && path === HTTP_V1_ROUTES.capacity) {
     if (!auth.authenticateCapacityReader(extractBearerToken(req))) {
@@ -488,6 +486,10 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
     origin,
     manager,
     auth,
+    health() {
+      lastActivityAtMs = Date.now();
+      return healthResponse(manager, randomUUID());
+    },
     drain(graceMs?: number): Promise<DrainResult> {
       return closeAll(graceMs);
     },

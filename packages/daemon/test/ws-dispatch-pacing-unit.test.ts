@@ -24,7 +24,13 @@ function waitingGateway() {
       }
     },
   } as unknown as CdpGateway;
-  return { gateway, dispatchedCount: () => dispatched };
+  return {
+    gateway,
+    dispatchedCount: () => dispatched,
+    release: () => {
+      for (const done of waits.splice(0)) done();
+    },
+  };
 }
 
 async function serve(gateway: CdpGateway) {
@@ -92,3 +98,50 @@ describe("daemon CDP socket dispatch pacing", () => {
     }
   });
 });
+
+test("a pipelined multi-tab init queues behind busy dispatch slots and a flood is still refused", async () => {
+  const { gateway, dispatchedCount, release } = waitingGateway();
+  const s = await serve(gateway);
+  try {
+    for (let i = 0; i < 8; i++) s.client.send(`wait:${i}`);
+    const init = (id: number) => JSON.stringify({ id, sessionId: "tab", method: "Target.getTargetInfo" });
+    for (let i = 0; i < 96; i++) s.client.send(init(i));
+    s.client.send("go");
+    await Bun.sleep(30);
+    release();
+    expect(await until(() => s.received.includes("released"), 1_000)).toBe(true);
+    expect(s.received.some((msg) => msg.includes("Too many in-flight"))).toBe(false);
+    expect(dispatchedCount()).toBe(105);
+    for (let i = 0; i < 8; i++) s.client.send(`wait:${i}`);
+    for (let i = 0; i < 512; i++) s.client.send(init(i));
+    expect(await until(() => s.received.some((msg) => msg.includes("Too many in-flight")), 1_000)).toBe(true);
+    const refusal = s.received.find((msg) => msg.includes("Too many in-flight"));
+    expect(JSON.parse(refusal ?? "{}")).toMatchObject({ sessionId: "tab", error: { code: -32000 } });
+  } finally {
+    release();
+    await Bun.sleep(0);
+    s.stop();
+  }
+});
+
+test("a saturated CDP socket caps active commands and waiting bytes independently", async () => {
+  const { gateway, dispatchedCount, release } = waitingGateway();
+  const s = await serve(gateway);
+  try {
+    for (let i = 0; i < 64; i++) s.client.send(`wait:${i}`);
+    expect(await until(() => dispatchedCount() === 64, 3_000)).toBe(true);
+    // Each command fits the 8 MiB frame limit. Only the first two fit the 16 MiB wait queue.
+    const payload = "x".repeat(6 * 1024 * 1024);
+    for (const id of [1, 2, 3]) s.client.send(JSON.stringify({ id, payload }));
+    expect(await until(() => s.received.length > 0, 2_000)).toBe(true);
+    expect(JSON.parse(s.received[0] ?? "{}")).toMatchObject({ id: 3, error: { code: -32000 } });
+    expect(dispatchedCount()).toBe(64);
+    release();
+    expect(await until(() => dispatchedCount() === 66, 1_000)).toBe(true);
+    s.client.send(JSON.stringify({ id: 4, payload }));
+    expect(await until(() => dispatchedCount() === 67, 1_000)).toBe(true);
+  } finally {
+    release();
+    s.stop();
+  }
+}, 10_000);

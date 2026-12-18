@@ -1,6 +1,6 @@
 import { type CdpGateway, createCdpGateway } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
-import { WS_CLOSE_CODES } from "@belljar/contracts";
+import { hashScopedToken, WS_CLOSE_CODES } from "@belljar/contracts";
 import type { EncryptedProfileStore, RuntimeSession } from "@belljar/runtime";
 import type { AuthenticatedApiKey, StoredGrantRecord } from "./actor-policy.ts";
 import { openEffectStore } from "./effect-gate.ts";
@@ -113,8 +113,15 @@ export class LeaseAccess {
     throw new DaemonHttpError(410, "lease_lost", "owner_boot_lost");
   }
 
-  handleControl(params: ControlParams) {
-    return handleControl(this.ctx, params);
+  onTicketIssued?: (hash: string, expiresAtMs: number) => void;
+
+  async handleControl(params: ControlParams) {
+    const result = await handleControl(this.ctx, params);
+    if (result.status === 201 && result.reply.ticket && this.onTicketIssued) {
+      const { token, expiresAtMs } = result.reply.ticket;
+      this.onTicketIssued(hashScopedToken(token), expiresAtMs);
+    }
+    return result;
   }
   async dispatchOp(params: {
     leaseId: string;

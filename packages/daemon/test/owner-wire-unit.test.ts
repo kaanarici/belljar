@@ -114,3 +114,171 @@ test("the relay disconnects a reader that falls behind its cap instead of buffer
   up.stop(true);
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("a complete reply survives upstream EOF before the client socket opens", async () => {
+  const relay = new Relay();
+  const received: string[] = [];
+  let finished = false;
+  const listener = Bun.listen<RelayData>({
+    hostname: "127.0.0.1",
+    port: 0,
+    data: { relay, side: 0 },
+    socket: relayHandlers,
+  });
+  try {
+    relay.push(1, Buffer.from("receipt"));
+    relay.closed(1);
+    const client = await Bun.connect({
+      hostname: "127.0.0.1",
+      port: listener.port,
+      socket: {
+        data: (_, bytes) => void received.push(bytes.toString()),
+        close: () => {
+          finished = true;
+        },
+      },
+    });
+    const deadline = Date.now() + 1_000;
+    while (!finished && Date.now() < deadline) await Bun.sleep(5);
+    client.end();
+    expect(received.join("")).toBe("receipt");
+    expect(finished).toBe(true);
+  } finally {
+    listener.stop(true);
+  }
+});
+
+test("a queued client fd stays live until the matching receipt and is released on channel loss", async () => {
+  const fp = await loadFdPass();
+  const dir = mkdtempSync(join(tmpdir(), "bj-transfer-"));
+  const base = join(dir, "c");
+  const channels: FdChannel[] = [];
+  const server = await serveControl(base, {
+    onRaw: (ch) => void channels.push(ch),
+    onBell(bell, msg) {
+      if (msg.t === "ack") bell.send({ t: "received", id: msg.id });
+    },
+  });
+  const client = await connectControl(
+    base,
+    () => {},
+    () => {},
+  );
+  const [peer, fd] = fp.socketpair();
+  const [other, second] = fp.socketpair();
+  try {
+    client.handoff("prefix", fd);
+    client.handoff("other", second);
+    const deadline = Date.now() + 1_000;
+    while (!channels.length && Date.now() < deadline) await Bun.sleep(1);
+    // Closing unrelated Unix sockets while the descriptor is in transit triggers GC on Darwin.
+    for (let i = 0; i < 5; i++) for (const sock of fp.socketpair()) fp.close(sock);
+    await Bun.sleep(5);
+    expect(fp.peek(fd, 1)).toBeNull();
+    const raw = channels[0] as FdChannel;
+    const frames = raw.read(100);
+    expect(frames.map(({ msg }) => msg.prefix)).toEqual(["prefix", "other"]);
+    for (const { fds } of frames) for (const received of fds) fp.close(received);
+    client.bell.send({ t: "ack", id: frames[0]?.msg.id });
+    while (client.pending === 2 && Date.now() < deadline) await Bun.sleep(1);
+    expect(client.pending).toBe(1);
+    expect(fp.peek(peer, 1)?.length).toBe(0);
+    expect(fp.peek(other, 1)).toBeNull();
+    client.bell.close();
+    expect(client.pending).toBe(0);
+    expect(fp.peek(other, 1)?.length).toBe(0);
+  } finally {
+    client.bell.close();
+    for (const ch of channels) ch.close();
+    fp.close(peer);
+    fp.close(other);
+    server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the control bell delivers an adoption snapshot larger than its Unix send buffer", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bj-bell-"));
+  const base = join(dir, "c");
+  const raw: FdChannel[] = [];
+  const count = 4096;
+  const server = await serveControl(base, {
+    onRaw: (ch) => void raw.push(ch),
+    onBell: (bell) => {
+      for (let i = 0; i < count; i++)
+        bell.send({ t: "ticket", hash: i.toString(16).padStart(64, "0"), expiresAtMs: Date.now() + 60000 });
+      bell.send({ t: "hello" });
+    },
+  });
+  const seen = new Set<string>();
+  let hello = false;
+  const client = await connectControl(
+    base,
+    (msg) => {
+      if (msg.t === "ticket") seen.add(String(msg.hash));
+      if (msg.t === "hello") hello = true;
+    },
+    () => {},
+  );
+  try {
+    client.bell.send({ t: "hello" });
+    const deadline = Date.now() + 1_000;
+    while (!hello && Date.now() < deadline) await Bun.sleep(5);
+    expect(hello).toBe(true);
+    expect(seen.size).toBe(count);
+  } finally {
+    client.bell.close();
+    for (const ch of raw) ch.close();
+    server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a busy owner receives a bounded window, then one queued fd per receipt in order", async () => {
+  const fp = await loadFdPass();
+  const dir = mkdtempSync(join(tmpdir(), "bj-window-"));
+  const channels: FdChannel[] = [];
+  const base = join(dir, "w");
+  const server = await serveControl(base, {
+    onRaw: (ch) => void channels.push(ch),
+    onBell(bell, msg) {
+      if (msg.t === "ack") bell.send({ t: "received", id: msg.id });
+    },
+  });
+  const client = await connectControl(
+    base,
+    () => {},
+    () => {},
+  );
+  const peers: number[] = [];
+  try {
+    for (let i = 0; i < 10; i++) {
+      const [peer, fd] = fp.socketpair();
+      peers.push(peer);
+      client.handoff(String(i), fd);
+    }
+    const until = Date.now() + 1_000;
+    while (!channels.length && Date.now() < until) await Bun.sleep(1);
+    const raw = channels[0] as FdChannel;
+    const take = () =>
+      raw.read(100).map(({ msg, fds }) => {
+        for (const fd of fds) fp.close(fd);
+        return msg;
+      });
+    const first = take();
+    expect(first.map((msg) => msg.prefix)).toEqual(["0", "1", "2", "3", "4", "5", "6", "7"]);
+    expect(client.canHandoff(16 * 1024 * 1024)).toBe(false);
+    client.bell.send({ t: "ack", id: first[4]?.id });
+    while (client.pending === 10 && Date.now() < until) await Bun.sleep(1);
+    expect(take().map((msg) => msg.prefix)).toEqual(["8"]);
+    client.bell.close();
+    expect(client.pending).toBe(0);
+    for (const peer of peers) expect(fp.peek(peer, 1)?.length).toBe(0);
+  } finally {
+    client.bell.close();
+    for (const peer of peers) fp.close(peer);
+    for (const ch of channels) ch.close();
+    server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

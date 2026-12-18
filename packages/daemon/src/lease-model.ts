@@ -293,6 +293,7 @@ export class LeaseContext {
   retiredEgressBytes = 0;
   /** Called once per admitted lease (a session owner records which lease it holds). */
   onAdmitted?: (leaseId: string) => void;
+  onRetired?: (leaseId: string) => void;
 
   admit(managed: ManagedLease): void {
     this.leases.set(managed.leaseId, managed);
@@ -341,6 +342,7 @@ export class LeaseContext {
     if (!this.journalClosed) {
       this.journal.markRetired(managed.leaseId, confirmed);
     }
+    this.onRetired?.(managed.leaseId);
     return confirmed;
   }
 

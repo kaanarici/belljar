@@ -4,6 +4,7 @@
 // Bun-managed bell carrying newline JSON. A ring on the bell tells the peer to drain its raw channel, so neither
 // side polls. Relay pipes bytes between two Bun sockets with a bounded queue per direction.
 
+import { randomUUID } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
 import { type FdPass, loadFdPass } from "./fdpass.ts";
 
@@ -14,6 +15,7 @@ export class FdChannel {
   private buf: Uint8Array = new Uint8Array(0);
   private readonly fds: number[] = [];
   closed = false;
+  private disposed = false;
 
   constructor(
     private readonly fp: FdPass,
@@ -21,6 +23,7 @@ export class FdChannel {
   ) {}
 
   send(msg: WireMsg, fds: readonly number[] = []): void {
+    if (this.closed) throw new Error("control_channel_closed");
     const body = new TextEncoder().encode(JSON.stringify({ ...msg, nfds: fds.length }));
     let frame = new Uint8Array(4 + body.length);
     new DataView(frame.buffer).setUint32(0, body.length);
@@ -64,6 +67,8 @@ export class FdChannel {
   }
 
   close(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.closed = true;
     for (const fd of this.fds.splice(0)) this.fp.close(fd);
     this.fp.close(this.fd);
@@ -75,17 +80,45 @@ export interface Bell {
   close(): void;
 }
 
-type BellData = { buf: string; bell?: Bell };
+type BellData = { buf: string; bell?: Bell; flush?: () => void };
+
+// A burst of acknowledgments or adoption hints can exceed the Unix socket send buffer.
+function makeBell(s: Bun.Socket<BellData>): Bell {
+  const queue: Uint8Array[] = [];
+  let queued = 0;
+  const flush = () => {
+    while (queue.length) {
+      const head = queue[0] as Uint8Array;
+      const sent = Math.max(0, s.write(head));
+      queued -= sent;
+      if (sent < head.length) {
+        queue[0] = head.subarray(sent);
+        return;
+      }
+      queue.shift();
+    }
+  };
+  s.data.flush = flush;
+  return {
+    send(msg) {
+      const frame = Buffer.from(`${JSON.stringify(msg)}\n`);
+      queued += frame.length;
+      if (queued > 1024 * 1024) {
+        s.end();
+        return;
+      }
+      if (queue.push(frame) === 1) flush();
+    },
+    close: () => s.end(),
+  };
+}
 
 function bellHandlers(
   onMsg: (bell: Bell, msg: WireMsg) => void,
   onClose: (bell: Bell) => void,
 ): Bun.SocketHandler<BellData> {
   const wrap = (s: Bun.Socket<BellData>): Bell => {
-    s.data.bell ??= {
-      send: (msg) => void s.write(`${JSON.stringify(msg)}\n`),
-      close: () => s.end(),
-    };
+    s.data.bell ??= makeBell(s);
     return s.data.bell;
   };
   return {
@@ -104,6 +137,7 @@ function bellHandlers(
         nl = s.data.buf.indexOf("\n");
       }
     },
+    drain: (s) => s.data.flush?.(),
     close: (s) => onClose(wrap(s)),
     error: (s) => onClose(wrap(s)),
   };
@@ -157,6 +191,10 @@ export async function serveControl(
 export interface ControlClient {
   ch: FdChannel;
   bell: Bell;
+  canHandoff(prefixBytes: number): boolean;
+  /** Owns the fd until receipt, channel loss or timeout. */
+  handoff(prefix: string, fd: number): void;
+  readonly pending: number;
   /** Sends on the raw channel and rings the bell so the peer drains it. */
   post(msg: WireMsg, fds?: readonly number[]): void;
 }
@@ -168,11 +206,29 @@ export async function connectControl(
   onClose: () => void,
 ): Promise<ControlClient> {
   const fp = await loadFdPass();
+  const pending = new Map<string, () => void>();
+  // sendmsg can block the accept loop if the peer is busy. Keep a small window on the raw
+  // socket. The remaining fds wait in order, bounded by count, prefix bytes and deadline.
+  const waiting = new Map<string, { prefix: string; fd: number }>();
+  let waitingBytes = 0;
+  let channel: FdChannel | undefined;
+  const dispose = () => {
+    waiting.clear();
+    waitingBytes = 0;
+    for (const release of pending.values()) release();
+    channel?.close();
+  };
   const bellSock = await Bun.connect<BellData>({
     unix: `${base}.b`,
     socket: bellHandlers(
-      (_b, msg) => onMsg(msg),
-      () => onClose(),
+      (_b, msg) => {
+        if (msg.t === "received" && typeof msg.id === "string") pending.get(msg.id)?.();
+        else onMsg(msg);
+      },
+      () => {
+        dispose();
+        onClose();
+      },
     ),
     data: { buf: "" },
   });
@@ -186,19 +242,62 @@ export async function connectControl(
   const fd = fp.dup((rawSock as unknown as { fd: number }).fd);
   rawSock.close();
   const ch = new FdChannel(fp, fd);
+  channel = ch;
+  const writer = bellSock.data.bell ?? makeBell(bellSock);
   const bell: Bell = {
-    send: (msg) => void bellSock.write(`${JSON.stringify(msg)}\n`),
+    send: (msg) => writer.send(msg),
     close: () => {
       bellSock.end();
-      ch.close();
+      dispose();
     },
+  };
+  const post = (msg: WireMsg, fds: readonly number[] = []) => {
+    ch.send(msg, fds);
+    bell.send({ t: "ring" });
+  };
+  const pump = () => {
+    for (const [id, { prefix, fd }] of waiting) {
+      if (pending.size - waiting.size >= 8) break;
+      waiting.delete(id);
+      waitingBytes -= prefix.length;
+      try {
+        post({ t: "conn", prefix, id }, [fd]);
+      } catch (error) {
+        // A partial frame cannot be resumed on a new channel or followed by more frames.
+        console.error(JSON.stringify({ event: "owner_transfer_failed", error: String(error) }));
+        dispose();
+        break;
+      }
+    }
   };
   return {
     ch,
     bell,
-    post(msg, fds = []) {
-      ch.send(msg, fds);
-      bell.send({ t: "ring" });
+    post,
+    canHandoff(prefixBytes) {
+      return !ch.closed && pending.size < 4096 && waitingBytes + prefixBytes <= 16 * 1024 * 1024;
+    },
+    get pending() {
+      return pending.size;
+    },
+    handoff(prefix, clientFd) {
+      // On Darwin, the kernel can flush a socket whose only reference is in a queued SCM_RIGHTS
+      // message. Retain a real fd until recvmsg, never resend the request, and bound stalled transfers.
+      const id = randomUUID();
+      const release = () => {
+        if (!pending.delete(id)) return;
+        clearTimeout(timer);
+        const queued = waiting.get(id);
+        if (queued && waiting.delete(id)) waitingBytes -= queued.prefix.length;
+        fp.close(clientFd);
+        pump();
+      };
+      const timer = setTimeout(release, 5_000);
+      timer.unref();
+      pending.set(id, release);
+      waiting.set(id, { prefix, fd: clientFd });
+      waitingBytes += prefix.length;
+      pump();
     },
   };
 }
@@ -217,6 +316,14 @@ interface RelayEnd {
 
 /** Copies bytes between two sockets; ends both when either side closes or a queue passes the cap. */
 export class Relay {
+  private finished = false;
+
+  private finish(): void {
+    if (this.finished) return;
+    this.finished = true;
+    this.onDone();
+  }
+
   private readonly ends: [RelayEnd, RelayEnd] = [
     { queue: [], bytes: 0, done: false },
     { queue: [], bytes: 0, done: false },
@@ -229,12 +336,18 @@ export class Relay {
 
   attach(side: 0 | 1, sock: Bun.Socket<RelayData>): void {
     const end = this.ends[side];
-    if (end.done) {
+    // A fast upstream can send its complete reply and EOF before Bun opens the passed client fd.
+    // Flush those bytes, but never dispatch queued work after a client has already disconnected.
+    if (end.done && (side === 1 || !end.bytes)) {
       sock.end();
       return;
     }
     end.sock = sock;
     this.flush(side);
+  }
+
+  get closedByClient(): boolean {
+    return this.ends[0].done;
   }
 
   /** Bytes read on `from` go to the other side. */
@@ -265,7 +378,10 @@ export class Relay {
       }
       end.queue.shift();
     }
-    if (end.done) sock.end();
+    if (end.done) {
+      sock.end();
+      this.finish();
+    }
   }
 
   closed(side: 0 | 1): void {
@@ -274,21 +390,24 @@ export class Relay {
     self.done = true;
     self.sock = undefined;
     self.queue = [];
+    self.bytes = 0;
     const other = this.ends[side === 0 ? 1 : 0];
     if (!other.done) {
       other.done = true;
-      if (other.sock && other.queue.length === 0) other.sock.end();
-      this.onDone();
+      if (other.queue.length > 0 && (side === 1 || other.sock)) return;
+      other.sock?.end();
     }
+    this.finish();
   }
 
   shut(): void {
     for (const end of this.ends) {
       end.done = true;
       end.queue = [];
+      end.bytes = 0;
       end.sock?.end();
     }
-    this.onDone();
+    this.finish();
   }
 }
 
@@ -301,10 +420,27 @@ export const relayHandlers: Bun.SocketHandler<RelayData> = {
   end: (s) => s.data.relay.closed(s.data.side),
 };
 
-/** Opens the upstream leg of a relay to a local unix HTTP server. */
-export function connectUpstream(relay: Relay, unixPath: string): void {
+const UPSTREAM_RETRY_MS = 10_000;
+
+/**
+ * Opens the upstream leg of a relay to a local unix HTTP server in this process. A burst of handed-off clients
+ * outruns the server's unix listen backlog (128 on macOS), and the kernel refuses the overflow at once
+ * (ECONNREFUSED on macOS, EAGAIN on Linux). The server is alive and will accept, so a refusal is retried
+ * until the client leaves or the deadline passes.
+ */
+export function connectUpstream(
+  relay: Relay,
+  unixPath: string,
+  deadline = Date.now() + UPSTREAM_RETRY_MS,
+): void {
+  if (relay.closedByClient) return;
   Bun.connect<RelayData>({ unix: unixPath, socket: relayHandlers, data: { relay, side: 1 } }).catch(
     (error) => {
+      const code = (error as { code?: string }).code;
+      if ((code === "ECONNREFUSED" || code === "EAGAIN") && !relay.closedByClient && Date.now() < deadline) {
+        setTimeout(() => connectUpstream(relay, unixPath, deadline), 5);
+        return;
+      }
       console.error(JSON.stringify({ event: "relay_upstream_failed", path: unixPath, error: String(error) }));
       relay.shut();
     },

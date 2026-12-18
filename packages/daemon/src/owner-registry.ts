@@ -11,6 +11,7 @@ import {
   readOwnerRecords,
   readTombstones,
   removeOwnerFiles,
+  TicketRoutes,
   type Tombstone,
   writeTombstone,
 } from "./owner-process.ts";
@@ -34,6 +35,7 @@ export interface Owner {
   slot: string;
   record: OwnerRecord;
   client: ControlClient;
+  tickets: TicketRoutes;
   ended: boolean;
 }
 
@@ -69,6 +71,12 @@ export class OwnerRegistry {
 
   get size(): number {
     return this.owners.size;
+  }
+
+  get occupied(): number {
+    let count = this.spawning;
+    for (const owner of this.owners.values()) if (!owner.record.retired) count += 1;
+    return count;
   }
 
   all(): Owner[] {
@@ -134,6 +142,8 @@ export class OwnerRegistry {
   private async connect(slot: string, createKey?: string): Promise<Owner> {
     let owner: Owner | undefined;
     let clean = false;
+    let retired = false;
+    const tickets = new TicketRoutes();
     let hello!: (rec: OwnerRecord) => void;
     const helloP = new Promise<OwnerRecord>((resolve) => {
       hello = resolve;
@@ -143,7 +153,12 @@ export class OwnerRegistry {
       (msg: WireMsg) => {
         if (msg.t === "hello") hello(msg as unknown as OwnerRecord);
         else if (msg.t === "bye") clean = true;
-        else if (msg.t === "lease" && owner && typeof msg.leaseId === "string") {
+        else if (msg.t === "ticket" && typeof msg.hash === "string" && typeof msg.expiresAtMs === "number") {
+          tickets.remember(msg.hash, msg.expiresAtMs);
+        } else if (msg.t === "retired") {
+          retired = true;
+          if (owner) owner.record.retired = true;
+        } else if (msg.t === "lease" && owner && typeof msg.leaseId === "string") {
           owner.record.leaseId = msg.leaseId;
           this.byLease.set(msg.leaseId, owner);
         }
@@ -159,7 +174,8 @@ export class OwnerRegistry {
       client.bell.close();
       throw new OwnerSilent(slot);
     }
-    owner = { slot, record, client, ended: false };
+    if (retired) record.retired = true;
+    owner = { slot, record, client, tickets, ended: false };
     this.owners.set(slot, owner);
     if (record.leaseId) this.byLease.set(record.leaseId, owner);
     if (record.createKey) this.byKey.set(record.createKey, owner);

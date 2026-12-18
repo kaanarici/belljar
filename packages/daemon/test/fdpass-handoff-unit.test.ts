@@ -67,6 +67,7 @@ test("a client socket handed to an owner survives SIGKILL of the agent that acce
   expect(await ask("before")).toBe(`${ownerPid}:1:before`);
   agent.kill("SIGKILL");
   await agent.exited;
+  await Bun.sleep(30); // Let the owner observe control EOF before checking the client again.
   expect(await ask("after")).toBe(`${ownerPid}:2:after`);
   client.end();
 });

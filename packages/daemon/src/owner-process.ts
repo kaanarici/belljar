@@ -19,6 +19,18 @@ import {
   serveControl,
 } from "./owner-wire.ts";
 
+/** Short-lived routing hints only. The issuing owner still verifies the complete ticket and lease. */
+export class TicketRoutes extends Map<string, number> {
+  remember(hash: string, expiresAtMs: number): void {
+    if (this.size >= 4096) this.delete(this.keys().next().value as string);
+    this.set(hash, expiresAtMs);
+  }
+
+  active(hash: string): boolean {
+    return (this.get(hash) ?? 0) >= Date.now();
+  }
+}
+
 /** The public listener arrives on this fd when the agent spawns an owner. */
 export const OWNER_LISTENER_FD = 3;
 
@@ -29,6 +41,7 @@ export interface OwnerRecord {
   incarnation: string;
   origin: string;
   leaseId?: string;
+  retired?: boolean;
   createKey?: string;
   startedAtMs: number;
 }
@@ -129,6 +142,19 @@ export async function runOwner(params: {
     },
   });
 
+  const tickets = new TicketRoutes();
+  server.manager.access.onTicketIssued = (hash, expiresAtMs) => {
+    tickets.remember(hash, expiresAtMs);
+    for (const bell of bells) bell.send({ t: "ticket", hash, expiresAtMs });
+  };
+
+  // Release admission independently of process exit. The retiring owner can still flush its receipt.
+  server.manager.onLeaseRetired((leaseId) => {
+    if (leaseId !== record.leaseId) return;
+    record.retired = true;
+    for (const bell of bells) bell.send({ t: "retired", leaseId });
+  });
+
   const adopt = (fd: number, prefix: Uint8Array) => {
     if (process.env.BELLJAR_AGENT_DEBUG) console.error(JSON.stringify({ t: Date.now(), event: "adopt", fd }));
     const relay = new Relay();
@@ -148,6 +174,9 @@ export async function runOwner(params: {
         const [fd, ...extra] = fds;
         for (const x of extra) fp.close(x);
         if (msg.t === "conn" && fd !== undefined) {
+          if (typeof msg.id === "string") {
+            for (const bell of bells) bell.send({ t: "received", id: msg.id });
+          }
           adopt(fd, Buffer.from(String(msg.prefix ?? ""), "base64"));
         } else {
           if (fd !== undefined) fp.close(fd);
@@ -174,6 +203,10 @@ export async function runOwner(params: {
         if (typeof msg.createKey === "string" && !record.createKey) {
           record.createKey = msg.createKey;
           writeRecord();
+        }
+        for (const [hash, expiresAtMs] of tickets) {
+          if (tickets.active(hash)) bell.send({ t: "ticket", hash, expiresAtMs });
+          else tickets.delete(hash);
         }
         bell.send({ t: "hello", ...record });
       } else if (msg.t === "end") {

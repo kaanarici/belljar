@@ -6,8 +6,9 @@
 // adopts the owners it finds, and tells the old agent to retire without touching them.
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { HTTP_V1_ROUTES, hashScopedToken, matchCdpDiscoveryPath } from "@belljar/contracts";
 import { extractBearerToken } from "./auth.ts";
 import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
 import { type FdPass, loadFdPass } from "./fdpass.ts";
@@ -53,6 +54,7 @@ interface Head {
   method: string;
   path: string;
   headers: Map<string, string>;
+  ticketHash?: string;
 }
 
 type FrontData = {
@@ -84,10 +86,26 @@ function parseHead(buf: Uint8Array): Head | null {
       if (!headers.has(name)) headers.set(name, h.slice(colon + 1).trim());
     }
   }
-  return { method, path: target.split("?")[0] ?? "", headers };
+  const path = target.split("?", 1)[0] ?? "";
+  const query = target.slice(path.length + 1);
+  const head: Head = { method, path, headers };
+  const resource = /^\/v1\/leases\/[^/]+(\/cdp\/.*)$/.exec(path)?.[1];
+  if (
+    method === "GET" &&
+    resource &&
+    query &&
+    !headers.has("authorization") &&
+    (resource === "/cdp/ws" || matchCdpDiscoveryPath(resource, "/cdp"))
+  ) {
+    const params = new URLSearchParams(query);
+    const ticket = params.get("ticket")?.trim();
+    if (ticket && !params.get("token")?.trim()) head.ticketHash = hashScopedToken(ticket);
+  }
+  return head;
 }
 
 const STATUS_TEXT: Record<number, string> = {
+  200: "OK",
   410: "Gone",
   429: "Too Many Requests",
   503: "Service Unavailable",
@@ -104,6 +122,11 @@ async function writeError(
     reason,
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
   });
+  return writeResponse(sock, res);
+}
+
+async function writeResponse(sock: FrontSocket, res: Response): Promise<void> {
+  const { status } = res;
   const body = await res.text();
   let head = `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Error"}\r\n`;
   for (const [k, v] of res.headers) head += `${k}: ${v}\r\n`;
@@ -183,17 +206,17 @@ class Front {
     this.unsettled -= 1;
   }
 
-  private handoff(s: FrontSocket, owner: Owner): void {
+  private handoff(s: FrontSocket, owner: Owner): void | Promise<void> {
+    if (s.data.settled) return;
+    if (!owner.client.canHandoff(4 * Math.ceil(s.data.size / 3))) {
+      return writeError(s, 503, "service_unavailable", "owner_handoff_busy", 1_000);
+    }
     this.settle(s);
-    const fd = this.fp.dup(socketFd(s));
     const prefix = Buffer.from(concat(s.data.parts)).toString("base64");
+    const fd = this.fp.dup(socketFd(s));
     s.data.parts = [];
     s.close();
-    try {
-      owner.client.post({ t: "conn", prefix }, [fd]);
-    } finally {
-      this.fp.close(fd);
-    }
+    owner.client.handoff(prefix, fd);
   }
 
   private relayLocal(s: FrontSocket): void {
@@ -212,8 +235,17 @@ class Front {
   private async route(s: FrontSocket, head: Head | null): Promise<void> {
     this.debug("route", { method: head?.method, path: head?.path });
     if (!head) return this.relayLocal(s);
+    // Answer from the same live manager without a second socket between accept and reply.
+    if (head.method === "GET" && head.path === HTTP_V1_ROUTES.health) {
+      return writeResponse(s, this.server.health());
+    }
     const lease = /^\/v1\/leases\/([^/]+)(?:\/|$)/.exec(head.path);
-    if (lease?.[1]) return this.routeLease(s, lease[1]);
+    if (lease?.[1]) {
+      // A valid ticket on the wrong lease must be checked by its issuer, not mistaken for an unknown one.
+      const hash = head.ticketHash;
+      const issuer = hash && this.owners.all().find((owner) => owner.tickets.active(hash));
+      return issuer ? this.handoff(s, issuer) : this.routeLease(s, lease[1]);
+    }
     if (head.method === "POST" && head.path === "/v1/leases") return this.routeCreate(s, head);
     return this.relayLocal(s);
   }
@@ -244,7 +276,7 @@ class Front {
     const existing = this.owners.keyOwner(key);
     if (existing) return this.handoff(s, existing);
     if (this.owners.keyEnded(key)) return writeError(s, 410, "lease_lost", "create_key_owner_ended");
-    if (!this.owners.keyPending(key) && this.owners.size + this.owners.spawning >= this.maxOwners) {
+    if (!this.owners.keyPending(key) && this.owners.occupied >= this.maxOwners) {
       return writeError(s, 429, "capacity_refused", "host_capacity_exhausted", 1_000);
     }
     try {
@@ -277,6 +309,26 @@ async function inheritListener(agentBase: string, owners: OwnerRegistry, debug: 
     : { source: "bound" as const, oldAgent };
 }
 
+function sweepAgentSockets(dir: string): void {
+  for (const name of readdirSync(dir)) {
+    const match = /^[ag]([1-9]\d*)\.h$/.exec(name);
+    if (!match) continue;
+    // Legacy a<pid>.h can also name an eight-hex-digit owner. Never unlink its HTTP socket.
+    if (name.startsWith("a") && existsSync(join(dir, `${name.slice(0, -2)}.json`))) continue;
+    const path = join(dir, name);
+    try {
+      process.kill(Number(match[1]), 0);
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code === "ESRCH" &&
+        lstatSync(path, { throwIfNoEntry: false })?.isSocket()
+      ) {
+        rmSync(path, { force: true });
+      }
+    }
+  }
+}
+
 export async function startAgent(options: AgentOptions): Promise<Agent> {
   const { dir } = options;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -284,7 +336,9 @@ export async function startAgent(options: AgentOptions): Promise<Agent> {
   const debug = agentDebug(dir);
   const agentBase = join(dir, "agent");
   const owners = new OwnerRegistry(dir, debug, { command: options.ownerCommand, env: options.ownerEnv });
-  const front = new Front(fp, owners, join(dir, `a${process.pid}.h`), options.maxOwners, debug);
+  sweepAgentSockets(dir);
+  const httpPath = join(dir, `g${process.pid}.h`);
+  const front = new Front(fp, owners, httpPath, options.maxOwners, debug);
 
   // 1. The listener. Owners keep a copy, so after a crash the port and its accept queue survive.
   const inherited = await inheritListener(agentBase, owners, debug);
@@ -311,14 +365,15 @@ export async function startAgent(options: AgentOptions): Promise<Agent> {
   const exit = () => {
     if (exited) return;
     exited = true;
+    rmSync(httpPath, { force: true });
     debug("exit");
     options.onExit();
   };
   front.server = startDaemon({
     ...options.daemon,
-    unix: join(dir, `a${process.pid}.h`),
+    unix: httpPath,
     publicOrigin: origin,
-    isBusy: () => owners.size > 0 || owners.spawning > 0 || front.localRelays > 0,
+    isBusy: () => front.unsettled > 0 || owners.size > 0 || owners.spawning > 0 || front.localRelays > 0,
     // One request per connection: the front routes every request by its own head.
     closeAfterResponse: true,
     refuseCreates: true,
@@ -352,7 +407,13 @@ export async function startAgent(options: AgentOptions): Promise<Agent> {
     // successor, so our control listeners stay up (stopping them would unlink its paths).
     listener.stop(false);
     const deadline = Date.now() + 5_000;
-    while ((front.unsettled > 0 || front.localRelays > 0) && Date.now() < deadline) await Bun.sleep(10);
+    while (
+      (front.unsettled > 0 ||
+        front.localRelays > 0 ||
+        owners.all().some((owner) => owner.client.pending > 0)) &&
+      Date.now() < deadline
+    )
+      await Bun.sleep(10);
     owners.detachAll();
     exit();
   };
