@@ -2,7 +2,7 @@ import type * as Contracts from "@belljar/contracts";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 import type { AuthenticatedApiKey } from "./actor-policy.ts";
 import type { DaemonAuthStore } from "./auth.ts";
-import type { DaemonJournal } from "./journal.ts";
+import { admissionLabels, type DaemonJournal } from "./journal.ts";
 import { LeaseAccess } from "./lease-access.ts";
 import { LeaseCreator } from "./lease-create.ts";
 import * as Lease from "./lease-model.ts";
@@ -26,6 +26,13 @@ export type {
   LeaseProfileRequest,
   ManagedLeaseReapState,
 } from "./lease-model.ts";
+
+class DirectoryLeaseCreator extends LeaseCreator {
+  override createLease(params: Parameters<LeaseCreator["createLease"]>[0]) {
+    const labels = params.body.labels;
+    return admissionLabels.run(labels && { ...labels }, () => super.createLease(params));
+  }
+}
 
 export interface DaemonLeaseManagerOptions {
   nodeId: string;
@@ -79,7 +86,7 @@ export class DaemonLeaseManager {
     this.bootId = options.bootId;
     this.ctx = new Lease.LeaseContext(options.backend, options.auth, options.journal, options.bootId);
     if (options.onLeaseAdmitted) this.ctx.onAdmitted = options.onLeaseAdmitted;
-    this.creator = new LeaseCreator(
+    this.creator = new DirectoryLeaseCreator(
       this.ctx,
       options.profileStore,
       options.defaultRenderProfile,
@@ -103,6 +110,38 @@ export class DaemonLeaseManager {
       }, intervalMs);
       this.compactionTimer.unref?.();
     }
+  }
+
+  ownerMetadata(leaseId: string) {
+    const managed = this.ctx.leases.get(leaseId);
+    if (!managed) throw new Error("unknown_owner_lease");
+    return { principalId: managed.principalId, labels: managed.labels ?? {} };
+  }
+
+  listLeases(principalId: string): Contracts.LeaseSummaryV1[] {
+    const leases: Contracts.LeaseSummaryV1[] = [];
+    const now = Date.now();
+    for (const managed of this.ctx.leases.values()) {
+      if (
+        managed.principalId !== principalId ||
+        Lease.isLeaseEndedOrEnding(managed) ||
+        managed.failureCode ||
+        managed.acquired.deadlineMs <= now
+      )
+        continue;
+      const status = this.ctx.buildLeaseStatus(managed);
+      if (status.state === "revoked" || status.state === "reaped") continue;
+      leases.push({
+        leaseId: managed.leaseId,
+        handle: managed.leaseId,
+        state: status.ready ? "active" : "starting",
+        createdAtMs: managed.acquired.acquiredAtMs,
+        expiresAtMs: managed.acquired.deadlineMs,
+        labels: { ...managed.labels },
+        generation: status.generation,
+      });
+    }
+    return leases;
   }
 
   getNodeState(): Contracts.NodeLifecycleState {

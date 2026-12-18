@@ -8,6 +8,7 @@ import {
   CATALOG_VERSION_HEADER,
   CatalogOpError,
   ControlAuthError,
+  decodeLabels,
   formatGenerationEtag,
   HTTP_V1_ROUTES,
   hashScopedToken,
@@ -32,15 +33,11 @@ export interface RemoteLeaseProviderOptions {
 
 interface TrackedRemoteLease {
   handle: string;
-  leaseId: string;
-  pending: Contracts.PendingLease;
   generation: number;
   cachedStatus?: Contracts.LeaseStatus;
   resolvedPersona?: Contracts.ResolvedPersona;
   resolvedHumanize?: boolean | Contracts.HumanizeOptions;
   ownerGrant?: Contracts.GrantWire;
-  sessionGrant?: Contracts.GrantWire;
-  initialMeta?: Contracts.SessionMetaDelta;
 }
 
 export function validateRemoteEndpointUrl(rawEndpoint: string, allowInsecureLoopback = true): URL {
@@ -205,7 +202,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   }
 
   async acquire(
-    spec: Contracts.SessionSpec,
+    spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels">,
     requestId: string,
     deadlineMs: number,
   ): Promise<Contracts.AcquireResult> {
@@ -230,6 +227,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     const includeRenderProfile = spec.explicitRenderProfile !== false || !hasStealthPersona;
     const payload: Contracts.CreateLease = {
       ttlMs,
+      ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
       ...(spec.engineDigest && spec.engineDigest !== "external" ? { engineDigest: spec.engineDigest } : {}),
       ...(includeRenderProfile ? { renderProfile: spec.renderProfile } : {}),
       ...(spec.persona !== undefined ? { persona: spec.persona } : {}),
@@ -252,8 +250,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
 
       this.tracked.set(data.acquired.leaseId, {
         handle: data.handle,
-        leaseId: data.acquired.leaseId,
-        pending: data.acquired,
         generation: data.status.generation,
         cachedStatus: data.status,
         ...(data.status.owner ? { ownerGrant: data.status.owner } : {}),
@@ -273,10 +269,46 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     }
   }
 
+  async listSessions(filter: { labels?: Record<string, string>; label?: string } = {}) {
+    const query = new URLSearchParams();
+    if (filter.label !== undefined) query.append("label", filter.label);
+    const labels = decodeLabels(filter.labels === undefined ? {} : filter.labels);
+    if (!labels.ok) throw new TypeError(labels.reason);
+    for (const [k, v] of Object.entries(labels.value)) query.append("label", `${k}=${v}`);
+    const path = HTTP_V1_ROUTES.leases + (query.size ? `?${query}` : "");
+    const { data } = await this.requestJson<Contracts.ListLeasesReplyV1>(
+      path,
+      { method: "GET", bearer: this.apiKey },
+      { leaseId: "", generation: 0 },
+    );
+    return data.leases;
+  }
+
+  async attachSession(id: string) {
+    const matches = (await this.listSessions()).filter((row) => row.handle === id || row.leaseId === id);
+    const row = matches[0];
+    if (!row || matches.length !== 1)
+      throw new RemoteControl.RemoteHttpError({ status: 404, code: "not_found", reason: "lease_not_found" });
+    const { leaseId, handle, generation, expiresAtMs: deadlineMs } = row;
+    const entry: TrackedRemoteLease = { handle, generation };
+    const ready = await this.resolveReady({ leaseId, deadlineMs }, entry);
+    const capability = entry.cachedStatus?.attachedCapability ?? ready.controlToken.capability;
+    this.tracked.set(leaseId, entry);
+    const control = await this.openControl(ready.lease, capability);
+    return { ...ready, control };
+  }
+
   async ready(lease: Contracts.PendingLease): Promise<Contracts.ReadyResult> {
     const entry = this.tracked.get(lease.leaseId);
     if (!entry) throw new Error(`Unknown remote lease: ${lease.leaseId}`);
 
+    return this.resolveReady(lease, entry);
+  }
+
+  private async resolveReady(
+    lease: Pick<Contracts.PendingLease, "leaseId" | "deadlineMs">,
+    entry: TrackedRemoteLease,
+  ) {
     let statusObj = entry.cachedStatus;
     while (
       (!statusObj?.ready || !statusObj.owner) &&
@@ -291,6 +323,9 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
         { method: "GET", bearer: this.apiKey },
         { leaseId: lease.leaseId, generation: entry.generation },
       );
+      if (data.leaseId !== lease.leaseId) throw new Error("Remote lease identity mismatch");
+      if (data.ready && !data.owner)
+        throw new ControlAuthError("missing_control_token", lease.leaseId, "creating API key required");
       statusObj = data;
       entry.cachedStatus = data;
       entry.generation = data.generation;
@@ -319,11 +354,8 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       expiresAtMs: owner.expiresAtMs,
     };
 
-    const readyLease: Contracts.ReadyLease = attachInternalReadyToken(
-      {
-        ...statusObj.ready.lease,
-        controlTokenHash: tokenHash,
-      },
+    const readyLease = attachInternalReadyToken(
+      { ...statusObj.ready.lease, controlTokenHash: tokenHash },
       owner.token,
     );
 
@@ -332,11 +364,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     if (statusObj.ready.persona) entry.resolvedPersona = statusObj.ready.persona;
     if (statusObj.ready.humanize !== undefined) entry.resolvedHumanize = statusObj.ready.humanize;
 
-    return {
-      lease: readyLease,
-      receipt: statusObj.ready.receipt,
-      controlToken,
-    };
+    return { lease: readyLease, receipt: statusObj.ready.receipt, controlToken };
   }
 
   async openControl(
@@ -362,8 +390,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       { leaseId: lease.leaseId, generation: lease.generation },
     );
 
-    entry.sessionGrant = data.grant;
-    entry.initialMeta = data.meta;
     entry.generation = data.grant.generation;
 
     return new RemoteControl.RemoteBrowserControl({

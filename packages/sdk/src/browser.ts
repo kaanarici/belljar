@@ -26,6 +26,13 @@ import { RemoteLeaseProvider } from "./remote-provider.ts";
 import { BrowserSession, type SessionLineage } from "./session.ts";
 import { createRemoteSessionOps, type SessionOpsFacade } from "./session-ops.ts";
 
+declare module "./browser-options.ts" {
+  interface OpenSessionOptions {
+    /** Searchable metadata for remote sessions. */
+    labels?: Record<string, string>;
+  }
+}
+
 interface SessionOrigin {
   capability: Contracts.ControlCapability;
   uploadRoots?: readonly string[];
@@ -196,6 +203,24 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     await this.localProvider.warmup(profile, count);
   }
 
+  #remote(): RemoteLeaseProvider {
+    if (this.closed) throw browserClosed();
+    if (!(this.provider instanceof RemoteLeaseProvider))
+      throw new Error("Session directory requires a remote endpoint");
+    return this.provider;
+  }
+
+  listSessions(filter?: Parameters<RemoteLeaseProvider["listSessions"]>[0]) {
+    return this.#remote().listSessions(filter);
+  }
+
+  async attachSession(leaseIdOrHandle: string): Promise<BrowserSession> {
+    const ready = await this.#remote().attachSession(leaseIdOrHandle);
+    const { principalId, deadlineMs } = ready.lease;
+    const spec = this.#spec({ principalId, deadlineMs, egressPolicy: {} });
+    return this.#adopt(ready, spec, { capability: ready.control.capability }, { attached: ready.control });
+  }
+
   async open(options: BrowserOptions.OpenSessionOptions = {}): Promise<BrowserSession> {
     if (this.closed) {
       throw browserClosed();
@@ -235,7 +260,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     const effectiveRenderProfile = merged?.renderProfile ?? options.renderProfile;
     const resolvedPersona = merged?.persona;
 
-    const spec = this.#spec({
+    const spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels"> = this.#spec({
       ...(options.principalId?.trim() ? { principalId: options.principalId.trim() } : {}),
       egressPolicy: BrowserOptions.mergeEgressPolicy(options.allow, options.egressPolicy),
       ...(effectiveRenderProfile ? { renderProfile: effectiveRenderProfile } : {}),
@@ -248,6 +273,11 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options.reusePrincipalSlot !== undefined ? { reusePrincipalSlot: options.reusePrincipalSlot } : {}),
     });
+
+    if (options.labels !== undefined) {
+      this.#remote();
+      spec.labels = options.labels;
+    }
 
     // Decrypt and authenticate tenant profile BEFORE allocating a browser slot so cross-tenant
     // / tampered-AAD / expired / revoked profiles fail closed with zero Chrome launch overhead.
@@ -332,17 +362,23 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     return this.#adopt(ready, spec, origin, extras);
   }
 
-  /** Wraps a ready lease in a `BrowserSession`; ends the lease if attaching fails. */
+  /** Only a newly acquired lease is ours to retire on initialization failure. */
   async #adopt(
     { lease, receipt, controlToken }: Contracts.ReadyResult,
     spec: Contracts.SessionSpec,
     origin: SessionOrigin,
-    extras: { enableDownloads?: boolean; loadedProfile?: LoadedProfile } = {},
+    extras: {
+      enableDownloads?: boolean;
+      loadedProfile?: LoadedProfile;
+      attached?: RemoteBrowserControl;
+    } = {},
   ): Promise<BrowserSession> {
     let control: Contracts.BrowserControl | undefined;
     let runtime: SessionOpsFacade | undefined;
     try {
-      control = await this.provider.openControl(lease, origin.capability, { token: controlToken.token });
+      control =
+        extras.attached ??
+        (await this.provider.openControl(lease, origin.capability, { token: controlToken.token }));
       runtime =
         control instanceof RemoteBrowserControl
           ? createRemoteSessionOps(control)
@@ -403,7 +439,8 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       } else if (control) {
         await control.close().catch(() => {});
       }
-      await this.provider.end(lease.leaseId, lease.generation, "engine_crash").catch(() => {});
+      if (!extras.attached)
+        await this.provider.end(lease.leaseId, lease.generation, "engine_crash").catch(() => {});
       throw error;
     }
   }

@@ -41,6 +41,7 @@ import {
   throwGrantFailure,
   type WsOrigin,
 } from "./http-request.ts";
+import { bindDirectory, listResponse } from "./lease-directory.ts";
 import type { DaemonLeaseManager, DrainResult } from "./leases.ts";
 import { handleLiveRoute } from "./live-route.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -53,7 +54,6 @@ async function serveNodeRequest(
   formatPrometheusMetrics: () => string,
 ) {
   const path = url.pathname;
-  // 1. Liveness, readiness, Prometheus metrics, health, and admin drain
   if (req.method === "GET" && path === HTTP_V1_ROUTES.livez) {
     return makeJsonResponse(200, { ok: true, state: manager.getNodeState() }, requestId);
   }
@@ -117,7 +117,6 @@ async function serveNodeRequest(
     return makeJsonResponse(200, manager.getCapacity(), requestId);
   }
 
-  // 3. POST /v1/leases
   if (req.method === "POST" && path === HTTP_V1_ROUTES.leases) {
     const actor = auth.authenticateRequestActor(req);
     if (!actor) throw new DaemonHttpError(401, "unauthorized", "invalid_api_key");
@@ -169,7 +168,6 @@ async function serveLeaseRequest(
   if (!leaseId) throw badRequest("invalid_lease_id");
   const subPath = leaseMatch[2] ?? "";
 
-  // 4. GET /v1/leases/:id
   if (req.method === "GET" && subPath === "") {
     const token = requireBearer(req, "missing_credentials");
     const apiKey = auth.authenticateRequestActor(req);
@@ -194,7 +192,6 @@ async function serveLeaseRequest(
     return makeJsonResponse(200, statusObj, requestId);
   }
 
-  // 5. DELETE /v1/leases/:id
   if (req.method === "DELETE" && subPath === "") {
     const actor = auth.authenticateRequestActor(req);
     if (!actor) throw new DaemonHttpError(401, "unauthorized", "invalid_api_key");
@@ -213,7 +210,6 @@ async function serveLeaseRequest(
     return makeJsonResponse(200, receipt, requestId);
   }
 
-  // 6. POST /v1/leases/:id/control
   if (req.method === "POST" && subPath === "/control") {
     const verified = auth.verifyGrant(extractBearerToken(req), {
       leaseId,
@@ -241,7 +237,6 @@ async function serveLeaseRequest(
     return makeJsonResponse(result.status, result.reply, requestId);
   }
 
-  // 7. POST /v1/leases/:id/ops
   if (req.method === "POST" && subPath === "/ops") {
     const token = requireBearer(req);
     const verified = auth.verifyGrant(token, { leaseId, scopes: ["session"] });
@@ -375,7 +370,7 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
     new DaemonGraduatedReadStore({ allowLoopback: Boolean(options.allowLoopbackGraduatedReads) });
   const requestedPort = options.port ?? 0;
   const { manager, auth, auditLog } = options;
-  const services = { manager, auth, ...(auditLog ? { auditLog } : {}) };
+  const owners = bindDirectory(options);
 
   let inFlightRequests = 0;
   let lastActivityAtMs = Date.now();
@@ -419,9 +414,13 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
         return await serveEffectRoute(req, url.pathname, auth, manager, requestId, origin);
       }
       if (url.pathname.startsWith(`${HTTP_V1_ROUTES.leases}/`)) {
-        return await serveLeaseRequest(req, srv, url, services, requestId, origin, toPublicWsOrigin);
+        return await serveLeaseRequest(req, srv, url, options, requestId, origin, toPublicWsOrigin);
       }
-      return await serveNodeRequest(req, url, services, requestId, metrics);
+      if (req.method === "GET" && url.pathname === HTTP_V1_ROUTES.leases) {
+        assertAllowedRequestOrigin(req, origin);
+        return await listResponse(options, req, url, requestId, owners);
+      }
+      return await serveNodeRequest(req, url, options, requestId, metrics);
     } catch (error) {
       if (error instanceof DaemonHttpError) {
         recordDaemonHttpDenial(auditLog, auth, req, new URL(req.url).pathname, error);

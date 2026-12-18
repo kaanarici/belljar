@@ -13,8 +13,9 @@ import {
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { Server } from "bun";
-import { FleetGraduatedReadService, type GraduatedReadTarget } from "./graduated-reads.ts";
+import { FleetGraduatedReadService } from "./graduated-reads.ts";
 import { createAdminAuthenticator, type IngressAuthOptions } from "./ingress-auth.ts";
+import { type DirectoryRouter, listDirectory } from "./lease-directory.ts";
 import type { AuthenticatedPrincipal, PlaceResult } from "./node-client.ts";
 import {
   cdpUpgradeData,
@@ -48,7 +49,7 @@ export interface FleetRouterMetricsSnapshot {
 }
 
 /** The slice of `FleetRouter` the HTTP/WS front end drives. */
-export interface RouterCore {
+export interface RouterCore extends DirectoryRouter {
   isDraining(): boolean;
   setDraining(draining: boolean): void;
   isHealthy(): Promise<boolean>;
@@ -60,8 +61,6 @@ export interface RouterCore {
     recordTransportFailure?(nodeId: string): void;
     recordTransportSuccess?(nodeId: string): void;
   };
-  /** Daemons that may run stateless graduated reads; none means graduated reads answer 503. */
-  graduatedReadTargets?(): readonly GraduatedReadTarget[];
   owner(handle: string): { nodeId: string; bootId: string; leaseId: string; origin: URL } | null;
   place(
     actor: AuthenticatedPrincipal,
@@ -69,7 +68,6 @@ export interface RouterCore {
     spec: CreateLease,
     options: { bearerToken: string; waitMs?: number },
   ): Promise<PlaceResult>;
-  buildDaemonAuthHeaders(actor: AuthenticatedPrincipal, rawClientBearer?: string): Record<string, string>;
   close(): Promise<void>;
 }
 
@@ -238,6 +236,8 @@ function leaseRoute(
       auditDeny("origin_not_allowed", "forbidden");
       return makeRouterError(403, "forbidden", requestId, { reason: "origin_not_allowed", retryable: false });
     }
+    if (req.method === "GET" && path === HTTP_V1_ROUTES.leases)
+      return listDirectory(router, req, url, requestId, authenticateApiKey, fetchFn);
     const match = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
     if (!match?.[1]) return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
     let handle: string;
@@ -405,11 +405,8 @@ export function serveFleetRouter(
 
         // 1. Liveness, readiness, metrics, admin drain, and health probes
         if (req.method === "GET" && path === HTTP_V1_ROUTES.livez) {
-          return jsonResponse(
-            200,
-            { ok: true, state: router.isDraining() ? "draining" : "healthy" },
-            requestId,
-          );
+          const state = router.isDraining() ? "draining" : "healthy";
+          return jsonResponse(200, { ok: true, state }, requestId);
         }
 
         if (req.method === "GET" && path === HTTP_V1_ROUTES.readyz) {
@@ -446,11 +443,8 @@ export function serveFleetRouter(
         }
 
         if (req.method === "GET" && path === HTTP_V1_ROUTES.version) {
-          return jsonResponse(
-            200,
-            { version: CATALOG_VERSION, minClient: CATALOG_MIN_CLIENT_VERSION },
-            requestId,
-          );
+          const version = { version: CATALOG_VERSION, minClient: CATALOG_MIN_CLIENT_VERSION };
+          return jsonResponse(200, version, requestId);
         }
         if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
           const ok = await router.isHealthy();

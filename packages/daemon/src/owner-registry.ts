@@ -3,9 +3,12 @@
 // key, and tombstones that let any later agent answer for a session that is gone.
 
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, openSync } from "node:fs";
 import { join } from "node:path";
+import type { LeaseSummaryV1 } from "@belljar/contracts";
+import { registerOwnerDirectory } from "./lease-directory.ts";
+import { DaemonHttpError } from "./ops.ts";
 import {
   type OwnerRecord,
   readOwnerRecords,
@@ -37,6 +40,7 @@ export interface Owner {
   client: ControlClient;
   tickets: TicketRoutes;
   ended: boolean;
+  list(principalId: string): Promise<LeaseSummaryV1[]>;
 }
 
 /** An owner that accepted the connection but never answered: alive, so neither adopted nor lost. */
@@ -67,7 +71,14 @@ export class OwnerRegistry {
     private readonly dir: string,
     private readonly debug: Debug,
     private readonly spawnArgs: { command: readonly string[]; env: Record<string, string | undefined> },
-  ) {}
+  ) {
+    registerOwnerDirectory(dir, async (principalId, matches) => {
+      const live = this.all().filter(
+        ({ record }) => !record.retired && record.principalId === principalId && matches(record.labels ?? {}),
+      );
+      return (await Promise.all(live.map((owner) => owner.list(principalId)))).flat();
+    });
+  }
 
   get size(): number {
     return this.owners.size;
@@ -141,6 +152,9 @@ export class OwnerRegistry {
 
   private async connect(slot: string, createKey?: string): Promise<Owner> {
     let owner: Owner | undefined;
+    let pending:
+      | { id: string; resolve: (rows: LeaseSummaryV1[]) => void; promise: Promise<LeaseSummaryV1[]> }
+      | undefined;
     let clean = false;
     let retired = false;
     const tickets = new TicketRoutes();
@@ -152,7 +166,9 @@ export class OwnerRegistry {
       join(this.dir, slot),
       (msg: WireMsg) => {
         if (msg.t === "hello") hello(msg as unknown as OwnerRecord);
-        else if (msg.t === "bye") clean = true;
+        else if (msg.t === "directory" && pending && msg.id === pending.id && Array.isArray(msg.leases)) {
+          pending.resolve(msg.leases as LeaseSummaryV1[]);
+        } else if (msg.t === "bye") clean = true;
         else if (msg.t === "ticket" && typeof msg.hash === "string" && typeof msg.expiresAtMs === "number") {
           tickets.remember(msg.hash, msg.expiresAtMs);
         } else if (msg.t === "retired") {
@@ -160,10 +176,13 @@ export class OwnerRegistry {
           if (owner) owner.record.retired = true;
         } else if (msg.t === "lease" && owner && typeof msg.leaseId === "string") {
           owner.record.leaseId = msg.leaseId;
+          if (typeof msg.principalId === "string") owner.record.principalId = msg.principalId;
+          owner.record.labels = msg.labels as Record<string, string>;
           this.byLease.set(msg.leaseId, owner);
         }
       },
       () => {
+        pending?.resolve([]);
         if (owner) this.forget(owner, !clean && !this.stopping);
       },
     );
@@ -175,7 +194,23 @@ export class OwnerRegistry {
       throw new OwnerSilent(slot);
     }
     if (retired) record.retired = true;
-    owner = { slot, record, client, tickets, ended: false };
+    const list = (principalId: string) => {
+      if (pending) return pending.promise;
+      const id = randomUUID();
+      const result = Promise.withResolvers<LeaseSummaryV1[]>();
+      const timer = setTimeout(
+        () => result.reject(new DaemonHttpError(503, "service_unavailable", "owner_directory_timeout")),
+        HELLO_MS,
+      );
+      const promise = result.promise.finally(() => {
+        clearTimeout(timer);
+        pending = undefined;
+      });
+      pending = { id, resolve: result.resolve, promise };
+      client.bell.send({ t: "directory", id, principalId });
+      return promise;
+    };
+    owner = { slot, record, client, tickets, ended: false, list };
     this.owners.set(slot, owner);
     if (record.leaseId) this.byLease.set(record.leaseId, owner);
     if (record.createKey) this.byKey.set(record.createKey, owner);

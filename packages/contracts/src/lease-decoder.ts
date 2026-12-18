@@ -33,6 +33,7 @@ export const VALID_RETIREMENT_REASONS = new Set<string>([
 
 const CREATE_LEASE_KEYS = new Set([
   "ttlMs",
+  "labels",
   "engineDigest",
   "renderProfile",
   "egress",
@@ -373,6 +374,34 @@ function decodeCreateLeaseEgress(raw: unknown): DecodeResult<CreateLeaseEgress> 
   return { ok: true, value: egress };
 }
 
+export function decodeLabels(raw: unknown): DecodeResult<Record<string, string>> {
+  if (!isPlainObject(raw)) return fail("invalid_labels:expected_object");
+  const entries = Object.entries(raw);
+  if (entries.length > 16) return fail("invalid_labels:too_many");
+  const labels: Record<string, string> = {};
+  for (const [key, value] of entries) {
+    if (!/^[a-z0-9][a-z0-9_.-]{0,62}$/.test(key)) return fail("invalid_labels:invalid_key");
+    if (typeof value !== "string" || value.length > 128 || /\p{Cc}/u.test(value))
+      return fail(`invalid_labels:invalid_value:${key}`);
+    labels[key] = value;
+  }
+  return { ok: true, value: labels };
+}
+
+export function decodeLabelFilters(query: URLSearchParams): DecodeResult<[string, string][]> {
+  const filters: [string, string][] = [];
+  for (const raw of query.getAll("label")) {
+    const split = raw.search(/[:=]/);
+    if (split < 1) return fail("invalid_labels:expected_key_value");
+    const key = raw.slice(0, split);
+    const value = raw.slice(split + 1);
+    const decoded = decodeLabels({ [key]: value });
+    if (!decoded.ok) return decoded;
+    filters.push([key, value]);
+  }
+  return { ok: true, value: filters };
+}
+
 export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
   if (!isPlainObject(raw)) return fail("body_must_be_object");
   const unknownKey = checkAllowedKeys(raw, CREATE_LEASE_KEYS);
@@ -380,6 +409,11 @@ export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
   if (!isNumIn(raw.ttlMs, WIRE_LIMITS.MIN_TTL_MS, WIRE_LIMITS.MAX_TTL_MS)) return fail("invalid_ttlMs");
 
   const out: CreateLease = { ttlMs: Math.floor(raw.ttlMs) };
+  if (raw.labels !== undefined) {
+    const labels = decodeLabels(raw.labels);
+    if (!labels.ok) return labels;
+    out.labels = labels.value;
+  }
   if (raw.engineDigest !== undefined) {
     if (!isNonEmptyStr(raw.engineDigest, 256)) return fail("invalid_engineDigest");
     out.engineDigest = raw.engineDigest;

@@ -122,6 +122,7 @@ export type CreateLeaseEgress = Pick<
 };
 
 export interface CreateLease extends Render.SessionStealthOptions {
+  labels?: Record<string, string>;
   ttlMs: number;
   engineDigest?: string;
   renderProfile?: Render.RenderProfile;
@@ -166,7 +167,23 @@ export interface GrantWire {
   expiresAtMs: number;
 }
 
+export interface LeaseSummaryV1 {
+  leaseId: string;
+  handle: string;
+  state: "starting" | "active";
+  createdAtMs: number;
+  expiresAtMs: number;
+  labels: Record<string, string>;
+  generation: number;
+}
+
+export interface ListLeasesReplyV1 {
+  leases: LeaseSummaryV1[];
+}
+
 export interface LeaseStatus {
+  labels?: Record<string, string>;
+  attachedCapability?: Types.ControlCapability;
   leaseId: string;
   generation: number;
   state: Types.LeaseState;

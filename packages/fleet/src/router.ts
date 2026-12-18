@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { hostname as osHostname } from "node:os";
 import { debuglog } from "node:util";
-import type { CreateLease } from "@belljar/contracts";
+import { type CreateLease, WIRE_LIMITS } from "@belljar/contracts";
 import type { GraduatedReadTarget } from "./graduated-reads.ts";
 import { createIngressAuthenticator } from "./ingress-auth.ts";
 import type { CreateIntentStore } from "./intent-rules.ts";
@@ -64,6 +64,7 @@ export class FleetRouter {
   private closed = false;
 
   private readonly placement: LeasePlacement;
+  private readonly handleHorizonMs: number;
   private readonly nodeIds: readonly string[];
   constructor(options: FleetRouterOptions) {
     assertNodeTransportSecurity(options.nodes, Boolean(options.allowInsecureNodeTransport));
@@ -112,6 +113,7 @@ export class FleetRouter {
       Math.min(500, Math.floor(options.reconcileBatchSize ?? Reconciler.DEFAULT_RECONCILE_BATCH_SIZE)),
     );
     const fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.handleHorizonMs = options.handleHorizonMs ?? WIRE_LIMITS.DEFAULT_DEDUP_HORIZON_MS;
     this.nodeIds = options.nodes.map((node) => node.nodeId);
     this.pool = new NodePlacementPool({
       nodes: options.nodes,
@@ -230,6 +232,15 @@ export class FleetRouter {
       const origin = this.pool.lookupNodeOrigin(nodeId);
       const live = state === "accepting" || state === "draining";
       return live && origin && !this.pool.isPlacementBreakerOpen(nodeId, nowMs) ? [{ nodeId, origin }] : [];
+    });
+  }
+
+  directoryHandle(nodeId: string, bootId: string, leaseId: string, expiresAtMs: number) {
+    return RouteToken.signRouteHandle(this.keyring, {
+      nodeId,
+      bootId,
+      leaseId,
+      exp: expiresAtMs + this.handleHorizonMs,
     });
   }
 

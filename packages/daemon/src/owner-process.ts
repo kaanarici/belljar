@@ -41,6 +41,8 @@ export interface OwnerRecord {
   incarnation: string;
   origin: string;
   leaseId?: string;
+  principalId?: string;
+  labels?: Record<string, string>;
   retired?: boolean;
   createKey?: string;
   startedAtMs: number;
@@ -73,7 +75,17 @@ const TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
 
 export function writeTombstone(dir: string, t: Omit<Tombstone, "atMs">): void {
   if (!t.leaseId && !t.createKey) return;
-  writeFileSync(join(dir, `${t.slot}.tomb`), JSON.stringify({ ...t, atMs: Date.now() }), { mode: 0o600 });
+  writeFileSync(
+    join(dir, `${t.slot}.tomb`),
+    JSON.stringify({
+      slot: t.slot,
+      leaseId: t.leaseId,
+      createKey: t.createKey,
+      reason: t.reason,
+      atMs: Date.now(),
+    }),
+    { mode: 0o600 },
+  );
 }
 
 /** Reads tombstones, deleting those older than a day. */
@@ -137,8 +149,10 @@ export async function runOwner(params: {
     onSignalExit: () => finish(),
     onLeaseAdmitted: (leaseId) => {
       record.leaseId = leaseId;
+      const metadata = server.manager.ownerMetadata(leaseId);
+      Object.assign(record, metadata);
       writeRecord();
-      for (const bell of bells) bell.send({ t: "lease", leaseId });
+      for (const bell of bells) bell.send({ t: "lease", leaseId, ...metadata });
     },
   });
 
@@ -209,6 +223,8 @@ export async function runOwner(params: {
           else tickets.delete(hash);
         }
         bell.send({ t: "hello", ...record });
+      } else if (msg.t === "directory" && typeof msg.principalId === "string") {
+        bell.send({ t: "directory", id: msg.id, leases: server.manager.listLeases(msg.principalId) });
       } else if (msg.t === "end") {
         void server.drain(Number(msg.graceMs ?? 5_000)).finally(finish);
       }

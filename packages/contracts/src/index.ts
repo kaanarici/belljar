@@ -211,6 +211,8 @@ export {
   type HealthState,
   type HostBackend,
   type LeaseStatus,
+  type LeaseSummaryV1,
+  type ListLeasesReplyV1,
   type LiveViewMode,
   type LoopbackCdpTicket,
   matchCdpDiscoveryPath,
@@ -249,6 +251,8 @@ export {
 export {
   decodeCreateLease,
   decodeHumanizeInput,
+  decodeLabelFilters,
+  decodeLabels,
   decodePersonaInput,
   decodeStealthInput,
 } from "./lease-decoder.ts";

@@ -9,7 +9,7 @@ import {
   type RuntimeSession,
 } from "@belljar/runtime";
 import type { DaemonAuthStore, GrantEvictionReason } from "./auth.ts";
-import type { DaemonJournal } from "./journal.ts";
+import { admissionLabels, type DaemonJournal } from "./journal.ts";
 import { DaemonHttpError, type LeaseOpLane } from "./ops.ts";
 
 /** One in-flight teardown. `started` is the provisional receipt for async reaps (=== `confirmed` for sync). */
@@ -37,6 +37,7 @@ export interface DrainResult {
 }
 
 export interface ManagedLease {
+  labels?: Record<string, string>;
   readonly leaseId: string;
   readonly principalId: string;
   readonly credentialId: string;
@@ -296,6 +297,8 @@ export class LeaseContext {
   onRetired?: (leaseId: string) => void;
 
   admit(managed: ManagedLease): void {
+    const labels = admissionLabels.getStore();
+    if (labels) managed.labels = labels;
     this.leases.set(managed.leaseId, managed);
     this.onAdmitted?.(managed.leaseId);
   }
@@ -367,6 +370,7 @@ export class LeaseContext {
                 : (backendStatus?.state ?? managed.acquired.state);
 
     const status: Contracts.LeaseStatus = {
+      ...(managed.labels ? { labels: managed.labels } : {}),
       leaseId: managed.leaseId,
       generation,
       state,
@@ -395,6 +399,7 @@ export class LeaseContext {
         const ownerGrant = this.auth.replayGrant(managed.ownerBootstrapGrantId);
         if (ownerGrant) {
           status.owner = ownerGrant;
+          if (managed.attachedCapability) status.attachedCapability = managed.attachedCapability;
         }
       }
     }
