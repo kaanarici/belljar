@@ -12,6 +12,7 @@ import {
   summarizeSessionCapabilities,
 } from "@belljar/contracts";
 import { getTrimmedString } from "./args.ts";
+import { runAgentCommand } from "./browse-agent.ts";
 import { type BrowseRequest, browseUsage, parseBrowse } from "./browse-args.ts";
 import { retireCursor } from "./browse-daemon.ts";
 import { type DurableFlags, parseDurableFlags, runEffectCommand } from "./browse-effect.ts";
@@ -136,6 +137,7 @@ async function useSession(command: BrowseRequest) {
   if (sub === "recording") return runRecordingCommand(command, cursor, bearer, effectiveEndpoint);
   const runOp = createRunner(command, cursor, bearer, effectiveEndpoint);
   if (SEMANTIC_SUBCOMMANDS.has(sub)) return runSemanticCommand(command, runOp, cursor);
+  if (sub === "task") return runAgentCommand(command, runOp, cursor);
   if (sub === "status") {
     const res = await runOp("tabList", {}, false);
     if (!res.ok) return res.exitCode;

@@ -1,11 +1,21 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type net from "node:net";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describeSessionCapabilities } from "@belljar/contracts";
-import { type BelljarBrowser, UnsupportedRemoteOperationError } from "@belljar/sdk";
+import {
+  type ActionStep,
+  type BelljarBrowser,
+  createOpenAICompatibleModel,
+  UnsupportedRemoteOperationError,
+} from "@belljar/sdk";
+import { type AgentRunOp, runAgentCommand } from "../src/browse-agent.ts";
+import { parseBrowse } from "../src/browse-args.ts";
+import type { BrowseSessionCursor } from "../src/browse-state.ts";
 import { createMcpHandler, DEFAULT_MCP_TTL_MS } from "../src/mcp.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
@@ -909,5 +919,400 @@ describe("MCP lifecycle races and stable tool identity (fake browser)", () => {
     } finally {
       await h.handler.close();
     }
+  });
+});
+
+describe("MCP browser_agent_run and CLI browse task (Chrome-free)", () => {
+  const PROXY_KEYS = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+  ] as const;
+
+  function withUnsetProxy<T>(fn: () => Promise<T>): Promise<T> {
+    const saved: Partial<Record<(typeof PROXY_KEYS)[number], string | undefined>> = {};
+    for (const k of PROXY_KEYS) {
+      saved[k] = process.env[k];
+      delete process.env[k];
+    }
+    return fn().finally(() => {
+      for (const k of PROXY_KEYS) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    });
+  }
+
+  test("browser_agent_run is listed ONLY when a model is configured, bounds maxSteps, runs tasks/cache/handoff", async () => {
+    await withUnsetProxy(async () => {
+      const noModel = harness();
+      try {
+        expect((await noModel.tools()).map((t) => t.name)).not.toContain("browser_agent_run");
+      } finally {
+        await noModel.handler.close();
+      }
+
+      const queued: string[] = [];
+      let httpCalls = 0;
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: async (req) => {
+          await req.text();
+          httpCalls += 1;
+          const content = queued.shift() ?? '{"done":true}';
+          return Response.json({
+            choices: [{ message: { content } }],
+            usage: { prompt_tokens: 50, completion_tokens: 25, total_tokens: 75 },
+          });
+        },
+      });
+      const model = createOpenAICompatibleModel({
+        baseUrl: `http://127.0.0.1:${server.port}/v1`,
+        model: "mcp-agent-fixture",
+      });
+
+      let handoffNeeded = false;
+      const acted: ActionStep[] = [];
+      let stepState = "start";
+      const agentBrowser = (): BelljarBrowser =>
+        ({
+          async open() {
+            return {
+              lease: { deadlineMs: Date.now() + 60_000 },
+              capabilities: () =>
+                describeSessionCapabilities({ transport: "local", role: "owner", capability: "full" }),
+              goto: async (url: string) => ({ url, status: 200, receipt: { outcome: "ok" } }),
+              snapshot: async () => ({
+                snapshotId: acted.length + 1,
+                url: "https://shop.example/search",
+                title: `State ${stepState}`,
+                diffMode: "full",
+                tree: `textbox @e1 "Search"\nbutton @e2 "Go"\nlink @e3 "Widget"`,
+                nodes: {
+                  "@e1": { ref: "@e1", role: "textbox", tag: "input", name: "Search" },
+                  "@e2": { ref: "@e2", role: "button", tag: "button", name: "Go" },
+                  "@e3": { ref: "@e3", role: "link", tag: "a", name: "Widget", href: "/items/widget" },
+                },
+                webMcpTools: [],
+              }),
+              act: async (step: ActionStep) => {
+                acted.push(step);
+                if (step.op === "click") stepState = "clicked";
+                return {
+                  ok: true,
+                  effect: "confirmed",
+                  op: step.op,
+                  url: "https://shop.example/search",
+                  evidence: step.op === "fill" && "value" in step ? { valueReadback: step.value } : {},
+                };
+              },
+              detectHandoff: async () =>
+                handoffNeeded
+                  ? { needed: true, reason: "interactive_challenge", url: "https://shop.example/search" }
+                  : { needed: false, url: "https://shop.example/search" },
+              apiExchanges: () => [],
+              exportApiSpec: async () => ({ endpoints: [] }),
+              armedOneShotDialogGen: () => null,
+              expireOneShotDialog: async () => {},
+              tabs: async () => [],
+              close: async () => ({ outcome: "ok" }),
+            };
+          },
+          close: async () => {},
+        }) as unknown as BelljarBrowser;
+
+      const handler = createMcpHandler({ createBrowser: agentBrowser, model });
+      let id = 0;
+      const rpc = async (method: string, params?: unknown): Promise<Reply> =>
+        (await handler.handle({ jsonrpc: "2.0", id: ++id, method, ...(params ? { params } : {}) })) as Reply;
+      const call = (name: string, args: unknown) => rpc("tools/call", { name, arguments: args });
+      const meta = (r: Reply): Record<string, unknown> => {
+        expect(r.result?.isError).toBeUndefined();
+        return JSON.parse(r.result?.content?.[0]?.text ?? "null");
+      };
+      const err = (r: Reply): { code: string; message: string } => {
+        expect(r.result?.isError).toBe(true);
+        return (
+          JSON.parse(r.result?.content?.[0]?.text ?? "{}") as { error: { code: string; message: string } }
+        ).error;
+      };
+
+      try {
+        const listed = (await rpc("tools/list")).result?.tools ?? [];
+        const agentTool = listed.find((t) => t.name === "browser_agent_run");
+        expect(agentTool).toBeDefined();
+        const maxStepsProp = (agentTool?.inputSchema.properties as { maxSteps?: Record<string, unknown> })
+          ?.maxSteps;
+        expect(maxStepsProp?.minimum).toBe(1);
+        expect(maxStepsProp?.maximum).toBe(100);
+
+        const sessionId = String(
+          meta(await call("browser_open", { url: "https://shop.example/search", allow: ["*"] })).sessionId,
+        );
+
+        // Out-of-bounds maxSteps rejected before any model HTTP call.
+        expect(err(await call("browser_agent_run", { sessionId, goal: "x", maxSteps: 101 })).code).toBe(
+          "invalid_arguments",
+        );
+        expect(httpCalls).toBe(0);
+
+        // Multi-step task + strict schema + redacted fill readback + follow-up.
+        queued.push(
+          '{"action":{"op":"fill","ref":"@e1","value":"secret-query"}}',
+          '{"action":{"op":"click","ref":"@e2"}}',
+          JSON.stringify({
+            done: true,
+            output: { title: "Widget", href: "/items/widget" },
+            summary: "Found Widget",
+          }),
+          '{"done":true,"summary":"Follow-up confirmed"}',
+        );
+        const runRes = meta(
+          await call("browser_agent_run", {
+            sessionId,
+            goal: "Search for Widget",
+            schema: {
+              type: "object",
+              required: ["title", "href"],
+              properties: {
+                title: { type: "string" },
+                href: { type: "string", format: "uri-reference" },
+              },
+            },
+            followUps: ["Confirm state"],
+            maxSteps: 5,
+          }),
+        );
+        expect(runRes.status).toBe("completed");
+        expect(runRes.summary).toBe("Follow-up confirmed");
+        expect((runRes.turns as Array<{ status: string; output?: unknown }>)[0]?.output).toEqual({
+          title: "Widget",
+          href: "/items/widget",
+        });
+        const steps = runRes.steps as Array<{ receipt: { evidence: { valueReadback?: string } } }>;
+        expect(steps).toHaveLength(2);
+        expect(steps[0]?.receipt.evidence.valueReadback).toBe("[REDACTED]");
+        expect((runRes.metrics as { calls: number; totalTokens: number }).calls).toBe(4);
+        expect((runRes.metrics as { calls: number; totalTokens: number }).totalTokens).toBe(300);
+
+        // Cache hit on 2nd call makes 0 model HTTP calls!
+        queued.push('{"action":{"op":"click","ref":"@e2"}}', '{"done":true,"summary":"Clicked Go"}');
+        const c1 = meta(await call("browser_agent_run", { sessionId, goal: "Click Go", useCache: true }));
+        expect(c1.status).toBe("completed");
+        expect(c1.cacheHits).toBe(0);
+        const callsBeforeCacheHit = httpCalls;
+        const c2 = meta(
+          await call("browser_agent_run", { sessionId, goal: "  click   go ", useCache: true }),
+        );
+        expect(c2.status).toBe("completed");
+        expect(c2.cacheHits).toBe(1);
+        expect((c2.metrics as { calls: number }).calls).toBe(0);
+        expect(httpCalls).toBe(callsBeforeCacheHit);
+
+        // Blocked handoff stops cleanly with 0 model HTTP calls.
+        handoffNeeded = true;
+        const callsBeforeBlocked = httpCalls;
+        const blocked = meta(await call("browser_agent_run", { sessionId, goal: "Continue" }));
+        expect(blocked.status).toBe("blocked_handoff");
+        expect(httpCalls).toBe(callsBeforeBlocked);
+      } finally {
+        await handler.close();
+        server.stop(true);
+      }
+    });
+  });
+
+  test("CLI browse task parses flags, runs with schema/cache/transcript, and replays with 0 model HTTP calls", async () => {
+    await withUnsetProxy(async () => {
+      const dir = mkdtempSync(join(tmpdir(), "belljar-cli-agent-unit-"));
+      const schemaPath = join(dir, "schema.json");
+      const cachePath = join(dir, "cache.json");
+      const transcriptPath = join(dir, "transcript.jsonl");
+      writeFileSync(
+        schemaPath,
+        JSON.stringify({
+          type: "object",
+          required: ["name", "href"],
+          properties: {
+            name: { type: "string" },
+            href: { type: "string", format: "uri-reference" },
+          },
+        }),
+      );
+
+      const queued: string[] = [
+        '{"action":{"op":"fill","ref":"@e1","value":"hello"}}',
+        '{"action":{"op":"click","ref":"@e2"}}',
+        '{"done":true,"output":{"name":"Widget","href":"/items/widget"},"summary":"Done"}',
+      ];
+      let httpCalls = 0;
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: async (req) => {
+          await req.text();
+          httpCalls += 1;
+          return Response.json({
+            choices: [{ message: { content: queued.shift() ?? '{"done":true}' } }],
+            usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
+          });
+        },
+      });
+      const baseUrl = `http://127.0.0.1:${server.port}/v1`;
+      const cursor: BrowseSessionCursor = {
+        sessionName: "demo",
+        endpoint: "http://127.0.0.1:9999",
+        isLocalDaemon: true,
+        handle: "h1",
+        leaseId: "l1",
+        generation: 1,
+        deadlineMs: Date.now() + 60_000,
+        latestSnapshotId: 1,
+        humanInteractionSeq: 0,
+        updatedAtMs: Date.now(),
+      };
+      const fakeRunOp: AgentRunOp = (async (op: string, args: unknown) => {
+        const meta = {
+          seq: 1,
+          latestSnapshotId: 1,
+          humanInteractionSeq: 0,
+          handoffState: "active" as const,
+          networkEnabled: false,
+        };
+        if (op === "snapshot") {
+          return {
+            ok: true as const,
+            reply: {
+              meta,
+              value: {
+                snapshotId: 1,
+                url: "https://shop.example/search",
+                title: "Shop",
+                diffMode: "full" as const,
+                tree: 'textbox @e1 "Search"\nbutton @e2 "Go"\nlink @e3 "Widget"',
+                nodes: {
+                  "@e1": { ref: "@e1", role: "textbox", tag: "input", name: "Search" },
+                  "@e2": { ref: "@e2", role: "button", tag: "button", name: "Go" },
+                  "@e3": { ref: "@e3", role: "link", tag: "a", name: "Widget", href: "/items/widget" },
+                },
+              },
+            },
+          };
+        }
+        if (op === "handoffDetect") {
+          return {
+            ok: true as const,
+            reply: { meta, value: { needed: false, url: "https://shop.example/search" } },
+          };
+        }
+        const step = (args as { step: ActionStep }).step;
+        return {
+          ok: true as const,
+          reply: {
+            meta,
+            value: {
+              ok: true,
+              effect: "confirmed" as const,
+              op: step.op,
+              url: "https://shop.example/search",
+              evidence: step.op === "fill" && "value" in step ? { valueReadback: step.value } : {},
+            },
+          },
+        };
+      }) as unknown as AgentRunOp;
+
+      const origLog = console.log;
+      const origErr = console.error;
+      const logs: string[] = [];
+      const errs: string[] = [];
+      console.log = (...a: unknown[]) => logs.push(a.map(String).join(" "));
+      console.error = (...a: unknown[]) => errs.push(a.map(String).join(" "));
+      try {
+        // 1. Valid CLI task run with schema, budget, cache, and transcript.
+        const req1 = parseBrowse([
+          "task",
+          "Search widgets",
+          "--model-url",
+          baseUrl,
+          "--model",
+          "cli-fixture",
+          "--schema",
+          schemaPath,
+          "--max-steps",
+          "5",
+          "--max-tokens",
+          "500",
+          "--max-cost-usd",
+          "0.05",
+          "--cache",
+          cachePath,
+          "--transcript",
+          transcriptPath,
+          "--json",
+        ]);
+        expect(typeof req1).toBe("object");
+        if (typeof req1 === "number") throw new Error("expected BrowseRequest");
+        const rc1 = await runAgentCommand(req1, fakeRunOp, cursor);
+        expect(rc1).toBe(0);
+        const out1 = JSON.parse(logs.at(-1) ?? "{}") as {
+          ok: boolean;
+          status: string;
+          output?: unknown;
+          steps: Array<{ receipt: { evidence: { valueReadback?: string } } }>;
+          metrics: { calls: number; totalTokens: number };
+        };
+        expect(out1.ok).toBe(true);
+        expect(out1.status).toBe("completed");
+        expect(out1.output).toEqual({ name: "Widget", href: "/items/widget" });
+        expect(out1.steps[0]?.receipt.evidence.valueReadback).toBe("[REDACTED]");
+        expect(out1.metrics.calls).toBe(3);
+        expect(httpCalls).toBe(3);
+        expect(statSync(cachePath).mode & 0o777).toBe(0o600);
+        expect(statSync(transcriptPath).mode & 0o777).toBe(0o600);
+        expect(readFileSync(transcriptPath, "utf8")).not.toContain('"valueReadback":"hello"');
+
+        // 2. Second CLI task run (same goal + --cache, no schema) makes 0 model HTTP calls!
+        const req2 = parseBrowse([
+          "task",
+          "search widgets",
+          "--model-url",
+          baseUrl,
+          "--model",
+          "cli-fixture",
+          "--cache",
+          cachePath,
+          "--json",
+        ]);
+        if (typeof req2 === "number") throw new Error("expected BrowseRequest");
+        const rc2 = await runAgentCommand(req2, fakeRunOp, cursor);
+        expect(rc2).toBe(0);
+        const out2 = JSON.parse(logs.at(-1) ?? "{}") as {
+          status: string;
+          cacheHits: number;
+          metrics: { calls: number };
+        };
+        expect(out2.status).toBe("completed");
+        expect(out2.cacheHits).toBe(1);
+        expect(out2.metrics.calls).toBe(0);
+        expect(httpCalls).toBe(3);
+
+        // 3. Invalid --max-steps and --on-drift rejected with exit 1.
+        const badSteps = parseBrowse(["task", "x", "--max-steps", "101", "--json"]);
+        if (typeof badSteps === "number") throw new Error("expected BrowseRequest");
+        expect(await runAgentCommand(badSteps, fakeRunOp, cursor)).toBe(1);
+        const badDrift = parseBrowse(["task", "x", "--on-drift", "ignore", "--json"]);
+        if (typeof badDrift === "number") throw new Error("expected BrowseRequest");
+        expect(await runAgentCommand(badDrift, fakeRunOp, cursor)).toBe(1);
+      } finally {
+        console.log = origLog;
+        console.error = origErr;
+        server.stop(true);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });

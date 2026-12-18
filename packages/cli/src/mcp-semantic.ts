@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
+  ActionCache,
+  type AgentRunnerOptions,
+  type AgentStepRecord,
+  type AgentTurnResult,
   type BrowserSession,
   BudgetExceededError,
   BudgetLedgerError,
+  createAgent,
+  createModelJudge,
+  DEFAULT_AGENT_MAX_STEPS,
+  MAX_AGENT_MAX_STEPS,
   type ModelPort,
+  redactActReceipt,
   replaySemanticSteps,
   SemanticError,
   type SemanticSession,
   type SemanticSessionOptions,
   semantic,
 } from "@belljar/sdk";
-import { sessionSchema } from "./mcp-actions.ts";
+import { bool, enumStr, integer, sessionSchema } from "./mcp-actions.ts";
 import type { SessionRegistry } from "./mcp-registry.ts";
 import { errorResult, str, type ToolDef, type ToolResult, textResult } from "./mcp-tools.ts";
 
@@ -21,13 +30,103 @@ const nlAnnotations = (title: string, readOnlyHint: boolean) => ({
   openWorldHint: true,
 });
 
-/** Natural-language tools, listed only when the operator configured a model (`--model-url`, `--model`). */
+const redactStep = (step: AgentStepRecord): AgentStepRecord => ({
+  ...step,
+  receipt: redactActReceipt(step.receipt),
+});
+
+const redactTurn = (turn: AgentTurnResult): AgentTurnResult => ({
+  ...turn,
+  steps: turn.steps.map(redactStep),
+});
+
+function agentRunTool(
+  typed: (run: Parameters<SessionRegistry["withSession"]>[0]) => ToolDef["run"],
+  model: ModelPort,
+  options: SemanticSessionOptions | undefined,
+  caches: WeakMap<BrowserSession, ActionCache>,
+): ToolDef {
+  return {
+    name: "browser_agent_run",
+    description: `Run a bounded multi-step agent task through the operator's model (${model.id}). Enforces maxSteps (default ${DEFAULT_AGENT_MAX_STEPS}, max ${MAX_AGENT_MAX_STEPS}), budgets, handoff detection, strict JSON schema output validation, optional judge, and optional instruction-keyed action cache. Belljar executes and receipts every browser action.`,
+    inputSchema: sessionSchema(
+      {
+        goal: str("Task goal for the agent in plain words"),
+        schema: { type: "object", description: "Optional strict JSON schema for structured output" },
+        maxSteps: integer(
+          1,
+          MAX_AGENT_MAX_STEPS,
+          `Maximum planning steps (default ${DEFAULT_AGENT_MAX_STEPS}, max ${MAX_AGENT_MAX_STEPS})`,
+        ),
+        followUps: {
+          type: "array",
+          items: str("Follow-up instruction"),
+          description: "Optional sequential follow-up goals in the same live browser session",
+        },
+        judge: bool("Verify completion with an independent model judge against the live page and receipts"),
+        useCache: bool("Reuse verified steps from this session's instruction-keyed action cache"),
+        onDrift: enumStr(
+          ["fail", "replan"],
+          "Behavior when a cached step fails on a changed page (default: fail)",
+        ),
+      },
+      "goal",
+    ),
+    annotations: nlAnnotations("Run bounded agent task", false),
+    run: typed(async (session, args) => {
+      const goal = args.need("goal");
+      const maxSteps = args.num("maxSteps") ?? DEFAULT_AGENT_MAX_STEPS;
+      const schema = args.get("schema");
+      const followUps =
+        args.list("followUps")?.filter((item): item is string => typeof item === "string") ?? [];
+      const useJudge = args.bool("judge") === true;
+      const useCache = args.bool("useCache") === true;
+      const driftRaw = args.str("onDrift");
+      const onDrift = driftRaw === "replan" ? "replan" : "fail";
+
+      let cache: ActionCache | undefined;
+      if (useCache) {
+        cache = caches.get(session);
+        if (!cache) {
+          cache = new ActionCache({ onDrift });
+          caches.set(session, cache);
+        }
+      }
+      const runnerOptions: AgentRunnerOptions = {
+        maxSteps,
+        ...(options?.budget ? { budget: options.budget } : {}),
+        ...(options?.pricing ? { pricing: options.pricing } : {}),
+        ...(cache ? { cache, onDrift } : {}),
+        ...(useJudge ? { judge: createModelJudge(model) } : {}),
+      };
+      const handle = createAgent(session, model, runnerOptions).start(goal, {
+        ...(schema !== undefined ? { schema } : {}),
+      });
+      for (const next of followUps) handle.enqueueFollowUp(next);
+      const res = await handle.result;
+      return textResult({
+        status: res.status,
+        ...(res.output !== undefined ? { output: res.output } : {}),
+        ...(res.summary !== undefined ? { summary: res.summary } : {}),
+        ...(res.judge ? { judge: res.judge } : {}),
+        metrics: res.metrics,
+        steps: res.steps.map(redactStep),
+        turns: res.turns.map(redactTurn),
+        cacheHits: res.cacheHits,
+        ...(res.error ? { error: res.error } : {}),
+      });
+    }),
+  };
+}
+
+/** Natural-language and agent tools, listed only when the operator configured a model (`--model-url`, `--model`). */
 export function semanticTools(
   reg: SessionRegistry,
   model: ModelPort,
   options?: SemanticSessionOptions,
 ): ToolDef[] {
   const bySession = new WeakMap<BrowserSession, SemanticSession>();
+  const caches = new WeakMap<BrowserSession, ActionCache>();
   const nlFor = (session: BrowserSession): SemanticSession => {
     const existing = bySession.get(session);
     if (existing) return existing;
@@ -106,6 +205,7 @@ export function semanticTools(
         });
       }),
     },
+    agentRunTool(typed, model, options, caches),
   ];
 }
 
