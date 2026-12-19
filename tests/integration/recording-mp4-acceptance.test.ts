@@ -59,9 +59,9 @@ async function spawnDaemon(workDir: string): Promise<{ origin: string; stop(): P
   while (Date.now() < deadline) {
     try {
       const { url } = JSON.parse(readFileSync(locatorFile, "utf8")) as { url?: string };
-      if (url && (await fetch(`${url}/v1/health`).catch(() => null))?.ok) return { origin: url, stop };
+      if (url && (await fetch(`${url}/v1/health`)).ok) return { origin: url, stop };
     } catch {
-      // daemon still starting
+      if (proc.exitCode !== null) break;
     }
     await new Promise((r) => setTimeout(r, 40));
   }
@@ -97,10 +97,20 @@ function inspect(path: string): { codec: string; pixFmt: string; durationMs: num
 }
 
 function colorAt(path: string, ms: number): string {
-  const [r = 0, g = 0, b = 0] = execFileSync("ffmpeg", [
-    ...["-v", "error", "-ss", (ms / 1000).toFixed(3), "-i", path, "-frames:v", "1"],
-    ...["-vf", "format=rgb24,crop=1:1:5:5", "-f", "rawvideo", "-"],
+  // On variable-rate video -ss skips the held frame. Read the last pixel at or before the sample.
+  const pixels = execFileSync("ffmpeg", [
+    ...[
+      "-v",
+      "error",
+      "-i",
+      path,
+      "-vf",
+      `select='lte(t,${(ms / 1000).toFixed(3)})',format=rgb24,crop=1:1:5:5`,
+    ],
+    ...["-fps_mode", "passthrough", "-f", "rawvideo", "-"],
   ]);
+  expect(pixels.length).toBeGreaterThanOrEqual(3);
+  const [r = 0, g = 0, b = 0] = pixels.subarray(-3);
   const hi = (v: number) => v > 170;
   const lo = (v: number) => v < 90;
   const name = [
@@ -120,6 +130,75 @@ interface Click {
   color: string;
   beforeMs: number;
   afterMs: number;
+}
+
+async function verifyVideos(
+  session: BrowserSession,
+  out: string,
+  manifest: Contracts.RecordingManifest,
+  startedAtMs: number,
+  tabIds: string[],
+  born: number[],
+  died: number[],
+  clicks: Click[],
+) {
+  const startBefore = born[0] ?? 0;
+  const videos: Contracts.RecordingVideoExport[] = [];
+  for (const [tab, tabId] of tabIds.entries()) {
+    const video = await session.exportRecordingVideo(join(out, `tab-${tab}.mp4`), { tabId });
+    videos.push(video);
+    const info = inspect(video.path);
+    expect({ codec: info.codec, pixFmt: info.pixFmt, decodeErrors: info.decodeErrors }).toEqual({
+      codec: "h264",
+      pixFmt: "yuv420p",
+      decodeErrors: "",
+    });
+    const lifetimeMs = (died[tab] ?? 0) - (born[tab] ?? 0);
+    console.log(`[n2] tab ${tab} video=${info.durationMs.toFixed(0)}ms lifetime=${lifetimeMs}ms`);
+    expect(Math.abs(info.durationMs - lifetimeMs)).toBeLessThan(1_000);
+  }
+  const whole = await session.exportRecordingVideo(join(out, "session.mp4"));
+  expect(Math.abs(inspect(whole.path).durationMs - ((died[0] ?? 0) - startBefore))).toBeLessThan(1_000);
+
+  for (const c of clicks) {
+    const tabId = tabIds[c.tab];
+    // Manifest offsets: the tab's first frame after the click starts lands within the click's receipt window.
+    const frame = manifest.frames.find((f) => f.tabId === tabId && f.capturedAtMs >= c.beforeMs);
+    expect(frame?.capturedAtMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(c.afterMs + 1_000);
+    // Optical: 300 ms after the click the tab's own video and the session video show its new color.
+    const video = videos[c.tab];
+    if (!video) throw new Error(`Missing video for tab ${c.tab}`);
+    const tabAt = c.afterMs + 300 - startedAtMs - video.startOffsetMs;
+    const wholeAt = c.afterMs + 300 - startedAtMs - whole.startOffsetMs;
+    expect(tabAt).toBeLessThan(video.durationMs);
+    expect(wholeAt).toBeLessThan(whole.durationMs);
+    expect({ click: c.color, tab: colorAt(video.path, tabAt) }).toEqual({
+      click: c.color,
+      tab: c.color,
+    });
+    expect(colorAt(whole.path, wholeAt)).toBe(c.color);
+  }
+}
+
+function browseCli(env: NodeJS.ProcessEnv) {
+  const cliEntry = resolve(import.meta.dir, "../../packages/cli/src/cli.ts");
+  // Async on purpose: the fixture server lives in this process and must keep serving during the CLI run.
+  return async (args: string[]) => {
+    const child = spawn(process.execPath, [cliEntry, "browse", ...args, "--session", "rec", "--json"], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (d: Buffer) => {
+      stdout += d.toString("utf8");
+    });
+    child.stderr?.on("data", (d: Buffer) => {
+      stderr += d.toString("utf8");
+    });
+    const [status] = (await once(child, "exit")) as [number | null];
+    return { status, json: JSON.parse(stdout.trim() || "{}") as Record<string, unknown>, stderr };
+  };
 }
 
 describe("multi-tab recording exports playable MP4 per tab (daemon + SDK remote + CLI)", () => {
@@ -202,39 +281,7 @@ describe("multi-tab recording exports playable MP4 per tab (daemon + SDK remote 
           .catch((e) => e);
         expect((unknown as { code?: string }).code).toBe("recording_tab_not_found");
 
-        const videos: Contracts.RecordingVideoExport[] = [];
-        for (const [tab, tabId] of tabIds.entries()) {
-          const video = await session.exportRecordingVideo(join(out, `tab-${tab}.mp4`), { tabId });
-          videos.push(video);
-          const info = inspect(video.path);
-          expect({ codec: info.codec, pixFmt: info.pixFmt, decodeErrors: info.decodeErrors }).toEqual({
-            codec: "h264",
-            pixFmt: "yuv420p",
-            decodeErrors: "",
-          });
-          const lifetimeMs = (died[tab] ?? 0) - (born[tab] ?? 0);
-          console.log(`[n2] tab ${tab} video=${info.durationMs.toFixed(0)}ms lifetime=${lifetimeMs}ms`);
-          expect(Math.abs(info.durationMs - lifetimeMs)).toBeLessThan(1_000);
-        }
-        const whole = await session.exportRecordingVideo(join(out, "session.mp4"));
-        expect(Math.abs(inspect(whole.path).durationMs - ((died[0] ?? 0) - startBefore))).toBeLessThan(1_000);
-
-        for (const c of clicks) {
-          const tabId = tabIds[c.tab];
-          // Manifest offsets: the tab's first frame after the click starts lands within the click's receipt window.
-          const frame = manifest.frames.find((f) => f.tabId === tabId && f.capturedAtMs >= c.beforeMs);
-          expect(frame?.capturedAtMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(c.afterMs + 1_000);
-          // Optical: 300 ms after the click the tab's own video and the session video show its new color.
-          const video = videos[c.tab];
-          const tabAt = c.afterMs + 300 - started.startedAtMs - (video?.startOffsetMs ?? 0);
-          expect({ click: c.color, tab: colorAt(video?.path ?? "", tabAt) }).toEqual({
-            click: c.color,
-            tab: c.color,
-          });
-          expect(colorAt(whole.path, c.afterMs + 300 - started.startedAtMs - whole.startOffsetMs)).toBe(
-            c.color,
-          );
-        }
+        await verifyVideos(session, out, manifest, started.startedAtMs, tabIds, born, died, clicks);
         await session.close();
       } finally {
         await browser.close();
@@ -249,24 +296,7 @@ describe("multi-tab recording exports playable MP4 per tab (daemon + SDK remote 
       const runtimeDir = mkdtempSync(join(workDir, "cli-"));
       const keyFile = join(workDir, "api.key");
       const env = cleanEnv({ BELLJAR_RUNTIME_DIR: runtimeDir, HOME: join(workDir, "home") });
-      const cliEntry = resolve(import.meta.dir, "../../packages/cli/src/cli.ts");
-      // Async on purpose: the fixture server lives in this process and must keep serving during the CLI run.
-      const cli = async (args: string[]) => {
-        const child = spawn(process.execPath, [cliEntry, "browse", ...args, "--session", "rec", "--json"], {
-          env,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        let stdout = "";
-        let stderr = "";
-        child.stdout?.on("data", (d: Buffer) => {
-          stdout += d.toString("utf8");
-        });
-        child.stderr?.on("data", (d: Buffer) => {
-          stderr += d.toString("utf8");
-        });
-        const [status] = (await once(child, "exit")) as [number | null];
-        return { status, json: JSON.parse(stdout.trim() || "{}") as Record<string, unknown>, stderr };
-      };
+      const cli = browseCli(env);
       const opened = await cli([
         "open",
         `${origin}/tab/0`,

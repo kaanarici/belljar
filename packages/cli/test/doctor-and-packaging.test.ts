@@ -268,7 +268,9 @@ describe("doctor probes and faults (<=3s)", () => {
       "chrome_launch_timeout",
     );
   });
+});
 
+describe("doctor CLI", () => {
   test("CLI doctor diagnoses faults within 3s and passes healthy in both human and JSON modes", () => {
     const dir = mkdtempSync(join(tmpdir(), "belljar-doc-cli-"));
     const home = join(dir, "home");
@@ -378,6 +380,7 @@ describe("doctor probes and faults (<=3s)", () => {
       expect(parsed.ok).toBe(true);
       expect(parsed.checks.map((c) => c.name)).toEqual([
         "state_dir",
+        "owner_state",
         "fd_handoff",
         "chrome_binary",
         "cold_launch",
@@ -385,6 +388,8 @@ describe("doctor probes and faults (<=3s)", () => {
         "deny_all_egress",
         "process_reap",
       ]);
+
+      expect(parsed.checks.find((c) => c.name === "owner_state")?.ok).toBe(true);
 
       const healthyHuman = runCliProc(["doctor"], {
         HOME: home,
@@ -394,6 +399,7 @@ describe("doctor probes and faults (<=3s)", () => {
       expect(healthyHuman.status).toBe(0);
       expect(healthyHuman.elapsedMs).toBeLessThan(3_000);
       expect(healthyHuman.stdout).toContain("[PASS] state_dir");
+      expect(healthyHuman.stdout).toContain("[PASS] owner_state");
       expect(healthyHuman.stdout).toContain("[PASS] process_reap");
     } finally {
       chmodSync(roHome, 0o700);

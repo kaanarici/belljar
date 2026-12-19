@@ -116,7 +116,18 @@ export async function video(session: BrowserSession, f: Fixtures, metrics: Recor
 }
 
 export async function agent(session: BrowserSession, f: Fixtures, metrics: Record<string, unknown>) {
-  const model = (model: string) => createOpenAICompatibleModel({ baseUrl: `${f.model}/v1`, model });
+  const requests: { prompt: string; dispatches: number }[] = [];
+  const observe = (...args: Parameters<typeof fetch>) => {
+    const body = JSON.parse(String(args[1]?.body)) as { messages: { content: string }[] };
+    requests.push({ prompt: body.messages.at(-1)?.content ?? "", dispatches: f.state.dispatches });
+    return fetch(...args);
+  };
+  const model = (model: string) =>
+    createOpenAICompatibleModel({
+      baseUrl: `${f.model}/v1`,
+      model,
+      fetch: Object.assign(observe, { preconnect: fetch.preconnect }),
+    });
   const judge = createModelJudge(model("judge"));
   const cache = new ActionCache();
   const budget = { ledger: new SpendingCapLedger({ maxCalls: 7 }) };
@@ -135,7 +146,8 @@ export async function agent(session: BrowserSession, f: Fixtures, metrics: Recor
     const result = await runner.start(goal, withSchema ? { schema } : {}).result;
     const calls = f.state.models.slice(before);
     assert.equal(result.metrics.calls, calls.length, result.error?.message);
-    return { result, calls };
+    assert.equal(requests.length, f.state.models.length);
+    return { result, calls, requests: requests.slice(before) };
   }
   const cold = await run(task);
   metrics.coldCalls = cold.calls;
@@ -152,10 +164,32 @@ export async function agent(session: BrowserSession, f: Fixtures, metrics: Recor
   assert.equal(replay.result.steps.length, 1);
   assert.equal(replay.result.steps[0]?.source, "cache");
   assert.equal(f.state.dispatches, 2);
+  assert.deepEqual(replay.calls, ["planner", "judge"]);
+  assert.deepEqual(
+    replay.requests.map((r) => r.dispatches),
+    [2, 2],
+  );
+  const [extraction, verification] = replay.requests;
+  assert(extraction && verification);
+  assert(extraction.prompt.includes(JSON.stringify(schema)));
+  assert(extraction.prompt.includes('"source":"cache"'));
+  for (const { prompt } of replay.requests) {
+    const snapshot = prompt.split("--- BEGIN UNTRUSTED PAGE SNAPSHOT ---")[1] ?? "";
+    assert(snapshot.includes("Dispatch confirmed"), "expected the live post-click page");
+    assert(!snapshot.includes('"name":"Dispatch"'), "unexpected click-planning request");
+  }
+  assert.deepEqual(replay.result.output, { dispatched: true });
+  assert.equal(replay.result.judge?.verdict, "pass");
+  assert(verification.prompt.includes(JSON.stringify(replay.result.output)));
   const control = await run(createAgent(session, planner, { cache, budget }), false);
   metrics.actionOnlyCalls = control.calls.length;
+  metrics.actionOnlyCacheHits = control.result.cacheHits;
   assert.equal(control.result.status, "completed");
   assert.equal(control.result.cacheHits, 1);
+  assert.deepEqual(
+    control.result.steps.map((step) => step.source),
+    ["cache"],
+  );
   assert.equal(control.calls.length, 0);
   assert.equal(f.state.dispatches, 3);
   const lie = await run(createAgent(session, model("liar"), { judge, budget }));
@@ -180,5 +214,5 @@ export async function agent(session: BrowserSession, f: Fixtures, metrics: Recor
   assert.deepEqual(invalid.calls, ["invalid"]);
   assert.equal(capped.result.status, "budget_exceeded");
   assert.equal(capped.calls.length, 0);
-  assert.equal(replay.calls.length, 0, "Identical schema and judge replay must make zero model calls");
+  assert.equal(f.state.dispatches, 3);
 }

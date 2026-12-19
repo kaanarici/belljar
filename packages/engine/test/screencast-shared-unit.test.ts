@@ -103,6 +103,30 @@ describe("SharedScreencast", () => {
     }
   });
 
+  test("a delayed initial screenshot cannot replace a live frame for existing or late viewers", async () => {
+    const fake = fakeBridge();
+    const shared = new SharedScreencast(fake.bridge, { settleDelayMs: 0 });
+    const capture = Promise.withResolvers<Record<string, unknown>>();
+    fake.replies["Page.captureScreenshot"] = () => capture.promise;
+    const viewer = recordingSink();
+    const late = recordingSink();
+    try {
+      await shared.addSink(viewer.sink, 60_000);
+      await flush();
+      expect(fake.count("Page.captureScreenshot")).toBe(1);
+      fake.emit("live");
+      capture.resolve({ data: "stale" });
+      await flush();
+      await shared.addSink(late.sink, 60_000);
+      expect(viewer.chunks).toHaveLength(1);
+      expect(viewer.chunks[0]).toContain('"data":"live"');
+      expect(late.chunks).toEqual(viewer.chunks);
+      expect((await shared.frame())?.data).toBe("live");
+    } finally {
+      await shared.close();
+    }
+  });
+
   test("one underlying stream for many subscribers; only the last leaving stops it", async () => {
     const fake = fakeBridge();
     const shared = new SharedScreencast(fake.bridge, { settleDelayMs: 0 });
@@ -143,7 +167,9 @@ describe("SharedScreencast", () => {
     await shared.close();
     expect(fake.count("Page.stopScreencast")).toBe(1);
   });
+});
 
+describe("SharedScreencast lifecycle", () => {
   test("a restart waits for the previous stop before starting again", async () => {
     const fake = fakeBridge();
     const shared = new SharedScreencast(fake.bridge, { settleDelayMs: 0 });
@@ -194,7 +220,10 @@ describe("SharedScreencast", () => {
 
     const attached = shared.addFrameListener(() => {});
     await flush();
-    expect(fake.calls.map((c) => [c.method, c.sessionId])).toEqual([["Page.startScreencast", "S1"]]);
+    expect(fake.calls.map((c) => [c.method, c.sessionId])).toEqual([
+      ["Target.getTargetInfo", "S1"],
+      ["Page.startScreencast", "S1"],
+    ]);
 
     // Switch active tab from S1 -> S2 before S1's startScreencast resolves.
     fake.switchTab("S2");

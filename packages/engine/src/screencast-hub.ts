@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { debuglog } from "node:util";
 import { WIRE_LIMITS } from "@belljar/contracts";
 import {
   attachViewerDrain,
@@ -53,6 +54,8 @@ export interface ScreencastHubOptions {
 }
 
 export type ScreencastSink = BoundedSseSink;
+const debug = debuglog("belljar");
+const onFailure = (op: string) => () => debug("screencast: %s failed", op);
 type CdpReply = { data?: string; targetInfo?: { targetId?: string } };
 
 interface ActiveViewer extends ViewerDeliveryState<ScreencastFrame> {
@@ -94,10 +97,8 @@ export class ScreencastHub {
     this.maxHeight = options.maxHeight ?? 720;
     this.everyNthFrame = Math.max(1, options.everyNthFrame ?? 1);
     this.settleDelayMs = Math.max(0, options.settleDelayMs ?? 150);
-    this.maxViewerBufferedBytes = Math.max(
-      16 * 1024,
-      options.maxViewerBufferedBytes ?? WIRE_LIMITS.MAX_LIVE_VIEW_BUFFERED_BYTES,
-    );
+    const bufferLimit = options.maxViewerBufferedBytes ?? WIRE_LIMITS.MAX_LIVE_VIEW_BUFFERED_BYTES;
+    this.maxViewerBufferedBytes = Math.max(16 * 1024, bufferLimit);
     this.maxViewerStallMs = Math.max(50, options.maxViewerStallMs ?? WIRE_LIMITS.MAX_LIVE_VIEW_STALL_MS);
     this.viewportWidth = options.initialWidth ?? this.maxWidth;
     this.viewportHeight = options.initialHeight ?? this.maxHeight;
@@ -129,7 +130,7 @@ export class ScreencastHub {
 
   private stopSession(sessionId: string): Promise<unknown> {
     if (this.streamingSessionId === sessionId) this.streamingSessionId = null;
-    return this.send("Page.stopScreencast", undefined, sessionId).catch(() => {});
+    return this.send("Page.stopScreencast", undefined, sessionId).catch(onFailure("stop"));
   }
 
   async start(): Promise<void> {
@@ -138,12 +139,10 @@ export class ScreencastHub {
     this.unsubscribers.push(
       this.handle.subscribeGuardedEvents(
         (_method, params, sid) => {
-          if (typeof params.sessionId === "number") {
-            void this.send("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
-          }
-          if (this.stopped || !this.canBroadcast()) return;
-          const data = typeof params.data === "string" ? params.data : "";
-          if (!data) return;
+          const { sessionId, data } = params;
+          if (typeof sessionId === "number")
+            void this.send("Page.screencastFrameAck", { sessionId }).catch(onFailure("ack"));
+          if (this.stopped || !this.canBroadcast() || typeof data !== "string" || !data) return;
           const meta = params.metadata as { deviceWidth?: number; deviceHeight?: number } | undefined;
           this.setViewportSize(meta?.deviceWidth ?? 0, meta?.deviceHeight ?? 0);
           this.options.onViewportResize?.(this.viewportWidth, this.viewportHeight);
@@ -157,7 +156,7 @@ export class ScreencastHub {
         void this.syncActiveTab()
           .then(() => this.captureOnDemand())
           .then((f) => f && this.broadcastFrame(f))
-          .catch(() => {});
+          .catch(onFailure("tab sync"));
       }),
     );
     try {
@@ -217,10 +216,12 @@ export class ScreencastHub {
   async captureOnDemand(): Promise<ScreencastFrame | null> {
     if (this.stopped) return null;
     const sid = this.handle.sessionId;
+    const prior = this.latest;
     try {
       await this.resolveTabId(sid);
       const snap = await this.send("Page.captureScreenshot", { format: "jpeg", quality: this.quality }, sid);
-      if (!snap.data) return null;
+      // A live frame or a tab change supersedes a screenshot still in flight.
+      if (!snap.data || this.stopped || sid !== this.handle.sessionId || this.latest !== prior) return null;
       this.latest = this.nextFrame(snap.data, sid);
       this.latestShared = null;
       return this.latest;
@@ -230,10 +231,9 @@ export class ScreencastHub {
   }
 
   private sharedFrameFor(frame: ScreencastFrame): SharedSseFrame<ScreencastFrame> {
-    if (this.latestShared?.frame === frame) return this.latestShared;
-    const encoded = encodeSharedSseFrame(frame);
-    if (this.latest === frame) this.latestShared = encoded;
-    return encoded;
+    if (this.latest !== frame) return encodeSharedSseFrame(frame);
+    this.latestShared ??= encodeSharedSseFrame(frame);
+    return this.latestShared;
   }
 
   private deliveryPolicy(): ViewerBackpressurePolicy<ScreencastFrame, ActiveViewer> {
@@ -241,9 +241,7 @@ export class ScreencastHub {
       maxBufferedBytes: this.maxViewerBufferedBytes,
       maxStallMs: this.maxViewerStallMs,
       isAlive: (v) => this.viewers.has(v),
-      onCoalesced: () => {
-        this.coalescedFramesCount += 1;
-      },
+      onCoalesced: () => void this.coalescedFramesCount++,
       onShed: (v) => {
         this.shedViewersCount += 1;
         this.removeViewer(v);
@@ -258,12 +256,16 @@ export class ScreencastHub {
       this.closeAllViewers();
       return;
     }
+    // A newer frame can also land between capture resolution and its broadcast callback.
+    if (this.latest && frame.index < this.latest.index) return;
     this.latest = frame;
     this.latestShared = null;
     for (const listener of [...this.frameListeners]) {
       try {
         listener(frame);
-      } catch {}
+      } catch {
+        debug("screencast: frame listener failed");
+      }
     }
     if (this.viewers.size === 0) return;
     const shared = this.sharedFrameFor(frame);
@@ -318,7 +320,7 @@ export class ScreencastHub {
     for (const off of this.unsubscribers.splice(0)) off();
     this.closeAllViewers();
     this.frameListeners.clear();
-    if (this.syncPromise) await this.syncPromise.catch(() => {});
+    if (this.syncPromise) await this.syncPromise.catch(onFailure("tab sync during stop"));
     if (this.streamingSessionId) await this.stopSession(this.streamingSessionId);
   }
 
@@ -347,7 +349,9 @@ export class ScreencastHub {
     if (this.viewers.size === 0) this.clearSettleTimer();
     try {
       viewer.sink.end();
-    } catch {}
+    } catch {
+      debug("screencast: sink end failed");
+    }
   }
 }
 
@@ -395,10 +399,8 @@ export class SharedScreencast {
   }
 
   async addSink(sink: ScreencastSink, ttlMs: number, opts?: ScreencastSinkOptions) {
-    const slot: ViewerSlot = {
-      pending: { tokenId: opts?.tokenId, tokenHash: opts?.tokenHash },
-      cancelled: false,
-    };
+    const { tokenId, tokenHash } = opts ?? {};
+    const slot: ViewerSlot = { pending: { tokenId, tokenHash }, cancelled: false };
     const { hub, release } = await this.#subscribe(this.#sinks, slot);
     const end = () => {
       release();
@@ -410,9 +412,8 @@ export class SharedScreencast {
     }
     delete slot.pending;
     const viewer = hub.addSink(wrapSinkWithEnd(sink, end), ttlMs, opts);
-    if (!hub.latestFrame) {
-      void hub.captureOnDemand().then((f) => f && viewer.isActive() && hub.broadcastFrame(f));
-    }
+    if (!hub.latestFrame)
+      void hub.captureOnDemand().then((f) => f && hub.activeViewers && hub.broadcastFrame(f));
     return viewer;
   }
 
@@ -427,8 +428,8 @@ export class SharedScreencast {
 
   async frame(): Promise<ScreencastFrame | null> {
     if (this.#closed) return null;
-    const hub = await this.#hub?.catch(() => undefined);
-    return hub?.latestFrame ?? (hub ?? this.#createHub()).captureOnDemand();
+    const hub = (await this.#hub?.catch(onFailure("hub startup"))) ?? this.#createHub();
+    return hub.latestFrame ?? (await hub.captureOnDemand()) ?? hub.latestFrame;
   }
 
   removeViewersMatching(predicate: (meta: ScreencastViewerMeta) => boolean): void {
@@ -477,13 +478,12 @@ export class SharedScreencast {
 
   #ensureHub(): Promise<ScreencastHub> {
     if (!this.#hub) {
-      const pending = (async () => {
-        await this.#stopping;
+      const pending = this.#stopping.then(async () => {
         const hub = this.#createHub();
         this.#last = hub;
         await hub.start();
         return hub;
-      })();
+      });
       pending.catch(() => {
         if (this.#hub === pending) this.#hub = undefined;
       });
@@ -495,6 +495,6 @@ export class SharedScreencast {
   #stopHub(): void {
     const hub = this.#hub;
     this.#hub = undefined;
-    if (hub) this.#stopping = hub.then((h) => h.stop()).catch(() => {});
+    if (hub) this.#stopping = hub.then((h) => h.stop()).catch(onFailure("hub shutdown"));
   }
 }

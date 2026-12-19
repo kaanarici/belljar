@@ -20,7 +20,6 @@
     "packages/engine/src/lease-custody.ts": 2,
     "packages/engine/src/persona.ts": 1,
     "packages/engine/src/pool.ts": 1,
-    "packages/engine/src/screencast-hub.ts": 8,
     "packages/evals/src/bench.ts": 2,
     "packages/evals/src/live-web.ts": 3,
     "packages/evals/src/torture/scenarios/12-encrypted-profiles-live-view.ts": 1,
