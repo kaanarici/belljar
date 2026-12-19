@@ -231,6 +231,8 @@ if (!existsSync(moduleMapPath)) {
     }
   }
 
+  const listedSources = new Set<string>();
+  let owner: string | undefined;
   let fenceChar: string | null = null;
   let fenceLen = 0;
   const mapLines = moduleMapContent.split(/\r?\n/);
@@ -257,15 +259,28 @@ if (!existsSync(moduleMapPath)) {
     }
     if (fenceChar !== null) continue;
 
+    if (/^#{1,3}\s/.test(rawLine)) owner = /^### `@belljar\/([\w-]+)`/.exec(rawLine)?.[1];
     for (const match of rawLine.matchAll(backtickPathRe)) {
       const relPath = (match[1] ?? "").trim();
       if (!relPath) continue;
+      if (owner && relPath.startsWith(`packages/${owner}/src/`)) listedSources.add(relPath);
       checkedModuleMapPaths += 1;
       if (!existsSync(join(root, relPath))) {
         errors.push(
           `${moduleMapRel}:${idx + 1}: stale path "${relPath}" does not exist on disk; update ${moduleMapRel} to match the current tree`,
         );
       }
+    }
+  }
+
+  // Include new files before staging, as well as tracked sources. Generated clients have their own checks.
+  for (const { dir, name } of pkgs) {
+    const src = `packages/${dir}/src`;
+    for (const path of readdirSync(join(root, src), { recursive: true, withFileTypes: true })) {
+      if (!path.isFile() || !path.name.endsWith(".ts") || path.name.endsWith(".d.ts")) continue;
+      const file = relative(root, join(path.parentPath, path.name)).replaceAll("\\", "/");
+      if (file.startsWith(`${src}/generated/`)) continue;
+      if (!listedSources.has(file)) errors.push(`${moduleMapRel}: missing source "${file}" under ${name}`);
     }
   }
 
@@ -327,8 +342,9 @@ for (const rel of trackedMdFiles) {
     try {
       pathPart = decodeURIComponent(rawPathPart);
       anchorPart = decodeURIComponent(rawAnchorPart);
-    } catch {
-      // Keep raw strings if percent-encoding is malformed
+    } catch (error) {
+      if (!(error instanceof URIError)) throw error;
+      // Keep malformed percent-encoding literal.
     }
 
     const targetAbsPath = pathPart.length === 0 ? absPath : resolve(dirname(absPath), pathPart);

@@ -26,6 +26,8 @@ export async function runRouterMain(
   if (typeof flags === "number") return flags;
   const placement = RouterOptions.parsePlacementOptions(flags, env);
   if (typeof placement === "number") return placement;
+  const webhooks = RouterOptions.parseWebhookOptions(flags, env);
+  if (typeof webhooks === "number") return webhooks;
   const storage = RouterOptions.parseIntentStorage(flags, env);
   if (typeof storage === "number") return storage;
 
@@ -67,6 +69,7 @@ export async function runRouterMain(
   }
 
   const server = createFleetRouterServer({
+    ...webhooks,
     hostname: host,
     port,
     nodes,

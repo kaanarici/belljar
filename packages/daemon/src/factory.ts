@@ -10,7 +10,7 @@ import {
   type WebhookOptions,
 } from "@belljar/contracts";
 import { LocalLeaseProvider, type LocalLeaseProviderOptions } from "@belljar/engine";
-import type { EncryptedProfileStore } from "@belljar/runtime";
+import { type EncryptedProfileStore, sweepStaleRecordingDirs } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
 import type { DaemonApiKeyConfig } from "./actor-policy.ts";
 import { DaemonAuthStore, type RouterServiceTokenConfig } from "./auth.ts";
@@ -161,6 +161,7 @@ export function createFirecrackerHostBackend(
 }
 
 export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
+  sweepStaleRecordingDirs();
   const nodeId = options.nodeId ?? `node-${randomUUID().slice(0, 8)}`;
   const bootId = options.bootId ?? `boot-${randomUUID().slice(0, 12)}`;
   const backendKind = options.backend ?? "local";

@@ -1,7 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { debuglog } from "node:util";
 import type {
   RecordingManifest,
   RecordingTabTimeline,
@@ -29,6 +40,68 @@ export interface RecordingVideoExportOptions extends RecordingVideoOptions {
 
 const DEFAULT_MAX_FRAMES = 120;
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
+
+function ownerAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // Lack of permission or an uncertain result is never evidence of death.
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+const UNOWNED_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Best effort at boot. Only the creating user may reclaim a recording directory. */
+export function sweepStaleRecordingDirs(baseDir = tmpdir(), isAlive = ownerAlive): number {
+  let removed = 0;
+  let names: string[];
+  try {
+    if (!lstatSync(baseDir).isDirectory()) return 0;
+    names = readdirSync(baseDir);
+  } catch {
+    return 0;
+  }
+  const uid = process.getuid?.();
+  for (const name of names) {
+    if (!name.startsWith("belljar-rec-")) continue;
+    try {
+      const dir = join(baseDir, name);
+      const stat = lstatSync(dir);
+      if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid)) continue;
+      const path = join(dir, ".owner");
+      const stamp = lstatSync(path, { throwIfNoEntry: false });
+      if (stamp && (!stamp.isFile() || stamp.size > 1024)) continue;
+      const pid = stamp && recordingPid(readFileSync(path, "utf8"));
+      if (pid ? isAlive(pid) : Date.now() - stat.mtimeMs < UNOWNED_TTL_MS) continue;
+      rmSync(dir, { recursive: true });
+      removed++;
+    } catch (error) {
+      debuglog("belljar")("Recording sweep skipped %s: %s", name, String(error));
+    }
+  }
+  return removed;
+}
+
+function recordingPid(json: string): number | undefined {
+  try {
+    const owner: unknown = JSON.parse(json);
+    if (
+      owner &&
+      typeof owner === "object" &&
+      "pid" in owner &&
+      typeof owner.pid === "number" &&
+      Number.isSafeInteger(owner.pid) &&
+      owner.pid > 0
+    )
+      return owner.pid;
+  } catch {
+    // A partial write follows the same grace period as a missing stamp.
+    return undefined;
+  }
+  return undefined;
+}
 
 function computeManifestSha256(
   recordingId: string,
@@ -138,9 +211,15 @@ export class HeadlessScreencastRecorder {
     this.active = true;
     let detach: () => void;
     try {
+      writeFileSync(
+        join(this.tempDir, ".owner"),
+        JSON.stringify({ pid: process.pid, startedAtMs: this.startedAtMs }),
+        { mode: 0o600, flag: "wx" },
+      );
       detach = await this.screencast.addFrameListener((frame) => this.saveFrame(frame));
     } catch (error) {
       this.active = false;
+      this.cleanupTempDir();
       throw startError(error);
     }
     // stop() or close() ran while the stream was starting.

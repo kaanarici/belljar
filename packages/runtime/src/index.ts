@@ -151,6 +151,7 @@ export {
   signPreparedReceiptEvidence,
   verifyReceipt,
 } from "./receipts.ts";
+export { sweepStaleRecordingDirs } from "./recorder.ts";
 export {
   concatList,
   type EncodeRecordingVideoInput,

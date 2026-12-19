@@ -41,6 +41,8 @@ export function routerUsage(): string {
     "  --allow-ephemeral-intents            Allow in-memory SQLite intents for single-replica dev/test",
     "  --allow-ephemeral-secret             Allow random route secret for single-replica dev/test",
     "  --insecure-node-transport            Allow plaintext http:// to non-loopback nodes",
+    "  --webhook-allow-hosts <csv>          Exact HTTPS hosts[:port] for all tenants (env: BELLJAR_FLEET_WEBHOOK_ALLOW_HOSTS)",
+    "  --webhook-allow-loopback             Permit loopback webhooks for all tenants (env: BELLJAR_FLEET_WEBHOOK_ALLOW_LOOPBACK)",
     "  -h, --help                           Show this help text and exit",
   ].join("\n");
 }
@@ -162,6 +164,8 @@ export function readRouterFlags(argv: readonly string[]) {
         "admin-token-file": { type: "string" },
         "allow-ephemeral-intents": { type: "boolean" },
         "allow-ephemeral-secret": { type: "boolean" },
+        "webhook-allow-hosts": { type: "string" },
+        "webhook-allow-loopback": { type: "boolean" },
         "insecure-node-transport": { type: "boolean" },
       },
     });
@@ -179,6 +183,30 @@ export function readRouterFlags(argv: readonly string[]) {
   return { values, str };
 }
 type RouterFlags = Exclude<ReturnType<typeof readRouterFlags>, number>;
+export function parseWebhookOptions({ values }: RouterFlags, env: RouterEnv) {
+  const csv = values["webhook-allow-hosts"] ?? env.BELLJAR_FLEET_WEBHOOK_ALLOW_HOSTS ?? "";
+  const allowLoopbackWebhooks =
+    values["webhook-allow-loopback"] === true || isTruthyEnv(env.BELLJAR_FLEET_WEBHOOK_ALLOW_LOOPBACK);
+  const allowedOrigins = new Set<string>();
+  for (const item of String(csv).split(",")) {
+    const host = item.trim();
+    if (!host) continue;
+    const url = URL.parse(`https://${host}`);
+    if (
+      !url ||
+      !/^[a-z0-9.-]+(?::[0-9]+)?$/i.test(host) ||
+      url.hostname !== host.split(":")[0]?.toLowerCase()
+    ) {
+      console.error("Invalid --webhook-allow-hosts entry (expected a host or host:port)");
+      return 1;
+    }
+    allowedOrigins.add(url.origin);
+  }
+  if (!allowedOrigins.size && !allowLoopbackWebhooks) return {};
+  const policy = { allowPublicInternet: false, allowedOrigins, allowAnyLoopback: allowLoopbackWebhooks };
+  return { allowLoopbackWebhooks, webhookPolicy: () => policy };
+}
+
 export function parsePlacementOptions({ values, str }: RouterFlags, env: RouterEnv) {
   const host = str("host") ?? env.BELLJAR_FLEET_HOST?.trim() ?? "127.0.0.1";
   const portRaw = str("port") ?? env.BELLJAR_FLEET_PORT?.trim() ?? "8780";
