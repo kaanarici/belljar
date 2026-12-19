@@ -36,6 +36,7 @@ const READ_ALLOWED_OPS = new Set<Contracts.OpName>([
   "controlQueryText",
   "controlWaitForSelector",
   "controlScreenshot",
+  "controlPdf",
   "controlTrace",
   "tabList",
 ]);
@@ -279,6 +280,8 @@ export class LeaseOpLane {
         const bytes = await runtime.control.screenshot();
         return { base64: Buffer.from(bytes).toString("base64") };
       }
+      case "controlPdf":
+        return await runtime.pdf(request.args);
       case "controlTrace": {
         const budget = Math.min(TRACE_STATE_VIEW_BYTES, this.maxOutputBytes - 64 * 1024);
         return this.stateMemo.view(runtime, budget);
@@ -443,9 +446,7 @@ export class LeaseOpLane {
         });
       } catch (error) {
         const mapped = mapRuntimeErrorToHttp(error);
-        if (mapped.status === 500) {
-          assertAuthorized();
-        }
+        if (mapped.status === 500) assertAuthorized();
         throw mapped;
       }
 

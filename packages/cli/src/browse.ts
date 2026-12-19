@@ -16,6 +16,7 @@ import { runAgentCommand } from "./browse-agent.ts";
 import { type BrowseRequest, browseUsage, parseBrowse } from "./browse-args.ts";
 import { retireCursor } from "./browse-daemon.ts";
 import { type DurableFlags, parseDurableFlags, runEffectCommand } from "./browse-effect.ts";
+import { FILE_SUBCOMMANDS, runFilesCommand } from "./browse-files.ts";
 import { openSession } from "./browse-open.ts";
 import { runRecordingCommand } from "./browse-recording.ts";
 import { runSemanticCommand, SEMANTIC_SUBCOMMANDS } from "./browse-semantic.ts";
@@ -137,6 +138,7 @@ async function useSession(command: BrowseRequest) {
   if (sub === "recording") return runRecordingCommand(command, cursor, bearer, effectiveEndpoint);
   const runOp = createRunner(command, cursor, bearer, effectiveEndpoint);
   if (SEMANTIC_SUBCOMMANDS.has(sub)) return runSemanticCommand(command, runOp, cursor);
+  if (FILE_SUBCOMMANDS.has(sub)) return runFilesCommand(command, cursor, bearer, effectiveEndpoint, runOp);
   if (sub === "task") return runAgentCommand(command, runOp, cursor);
   if (sub === "status") {
     const res = await runOp("tabList", {}, false);

@@ -4,11 +4,9 @@ import { describeSessionCapabilities } from "@belljar/contracts";
 import {
   ActionRefusalError,
   type EncryptedProfileStore,
-  formatSnapshotTree,
   type IssueReceiptOptions,
   type SessionTraceHandle,
   type SessionTraceOptions,
-  scanSnapshot,
   type WatchEvent,
   type WatchOptions,
 } from "@belljar/runtime";
@@ -23,19 +21,9 @@ import {
 import { SessionActions, type SessionHookRegistration } from "./session-actions.ts";
 import type * as Endpoints from "./session-endpoints.ts";
 import type { SessionHandoff, SessionOpsFacade } from "./session-ops.ts";
+import { type SearchSnapshotOptions, type SnapshotSearchMatch, searchSnapshot } from "./session-search.ts";
 
-export interface SearchSnapshotOptions {
-  snapshot?: Contracts.PageSnapshot;
-  contextLines?: number;
-  snapshotOptions?: Contracts.SnapshotOptions;
-}
-
-export interface SnapshotSearchMatch {
-  snapshotId: number;
-  matchText: string;
-  totalLines: number;
-  matchedLines: number;
-}
+export type { SearchSnapshotOptions, SnapshotSearchMatch };
 
 /** Browser-side fork implementation bound to the session's creating `BelljarBrowser`. */
 export interface SessionLineage {
@@ -280,30 +268,11 @@ export class BrowserSession {
     return this.#runtime.closeTab(targetId);
   }
 
-  async searchSnapshot(
+  searchSnapshot(
     pattern: string | RegExp,
     options: SearchSnapshotOptions = {},
   ): Promise<SnapshotSearchMatch> {
-    if (!options.snapshot && typeof pattern === "string") {
-      const snapshot = await this.snapshot({
-        diff: false,
-        ...options.snapshotOptions,
-        search: pattern,
-        ...(options.contextLines !== undefined ? { contextLines: options.contextLines } : {}),
-      });
-      if (snapshot.searchMatch) {
-        return { snapshotId: snapshot.snapshotId, ...snapshot.searchMatch };
-      }
-      const result = scanSnapshot(formatSnapshotTree(snapshot), pattern, {
-        ...(options.contextLines !== undefined ? { contextLines: options.contextLines } : {}),
-      });
-      return { snapshotId: snapshot.snapshotId, ...result };
-    }
-    const snapshot = options.snapshot ?? (await this.snapshot({ diff: false, ...options.snapshotOptions }));
-    const result = scanSnapshot(formatSnapshotTree(snapshot), pattern, {
-      ...(options.contextLines !== undefined ? { contextLines: options.contextLines } : {}),
-    });
-    return { snapshotId: snapshot.snapshotId, ...result };
+    return searchSnapshot((o) => this.snapshot(o), pattern, options);
   }
 
   /**
@@ -396,6 +365,31 @@ export class BrowserSession {
 
   downloads(): Contracts.DownloadReceipt[] {
     return this.#runtime.downloads();
+  }
+
+  /** Files this session downloaded, each with bytes and SHA-256; same-name downloads stay separate. */
+  async listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
+    this.#access.assertOpen();
+    return this.#runtime.listDownloads();
+  }
+
+  /** One download (on-disk or unique suggested filename): its bytes, or with `destPath` the saved path. */
+  async downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
+    this.#access.assertOpen();
+    return this.#runtime.downloadFile(filename, destPath);
+  }
+
+  /** Stages bytes or a local file (up to 100 MiB) where `upload` steps can read it, at the receipt's `path`. */
+  async uploadFile(filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt> {
+    this.#access.assertOpen();
+    return this.#runtime.uploadFile(filename, source);
+  }
+
+  /** `Page.printToPDF` of the active tab, with its bytes, SHA-256 and page count. */
+  async pdf(options?: Contracts.PdfOptions): Promise<Contracts.PdfResult & { data: Uint8Array }> {
+    this.#access.assertOpen();
+    const result = await this.#runtime.pdf(options);
+    return { ...result, data: new Uint8Array(Buffer.from(result.dataBase64, "base64")) };
   }
 
   async screenshot(): Promise<Uint8Array> {

@@ -345,7 +345,7 @@ export class LeaseAccess {
     return { managed, runtime };
   }
 
-  listDownloads(leaseId: string, rawToken: string | undefined): LeaseFiles.LeaseDownloadEntry[] {
+  listDownloads(leaseId: string, rawToken: string | undefined): Promise<LeaseFiles.LeaseDownloadEntry[]> {
     const { managed, runtime } = this.authorizeLeaseFiles(leaseId, rawToken, "read");
     return LeaseFiles.listLeaseDownloads(managed, runtime);
   }
@@ -354,7 +354,7 @@ export class LeaseAccess {
     leaseId: string,
     rawToken: string | undefined,
     filename: string,
-  ): { path: string; bytes: number } {
+  ): { path: string; bytes: number; filename: string } {
     const { managed, runtime } = this.authorizeLeaseFiles(leaseId, rawToken, "read");
     return LeaseFiles.resolveLeaseDownload(managed, runtime, filename);
   }
@@ -363,10 +363,12 @@ export class LeaseAccess {
     leaseId: string,
     rawToken: string | undefined,
     filename: string,
-    contentBase64: string,
-  ): LeaseFiles.LeaseUploadReceipt {
-    const { managed } = this.authorizeLeaseFiles(leaseId, rawToken, "full");
-    return LeaseFiles.writeLeaseUpload(managed, filename, contentBase64);
+    content: string | { body: ReadableStream<Uint8Array> | null; declaredBytes?: number },
+  ): Promise<LeaseFiles.LeaseUploadReceipt> {
+    const { managed, runtime } = this.authorizeLeaseFiles(leaseId, rawToken, "full");
+    return typeof content === "string"
+      ? LeaseFiles.writeLeaseUpload(managed, runtime, filename, content)
+      : LeaseFiles.streamLeaseUpload(managed, runtime, filename, content.body, content.declaredBytes);
   }
 
   async saveProfile(

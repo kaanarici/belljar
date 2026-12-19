@@ -16,6 +16,9 @@ const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
 /** The only session features an MCP tool (or tool argument) can invoke, and how. */
 const MCP_FEATURE_TOOLS: Partial<Record<SessionFeature, [tool: string, argument?: string]>> = {
   watch: ["browser_watch"],
+  downloads: ["browser_downloads"],
+  uploads: ["browser_upload", "contentBase64"],
+  pdf: ["browser_pdf"],
   dialogs: ["browser_dialog"],
   handoff: ["browser_yield"],
   tabs: ["browser_tabs"],
@@ -64,7 +67,7 @@ function toolErrorText(reply: RpcReply | null): string {
 }
 
 describe("MCP handler protocol", () => {
-  test("initialize, ping, tools/list expose 15 annotated tools; notifications get no reply", async () => {
+  test("initialize, ping, tools/list expose 19 annotated tools; notifications get no reply", async () => {
     const handler = createMcpHandler();
     try {
       const init = (await handler.handle({
@@ -112,6 +115,10 @@ describe("MCP handler protocol", () => {
         "browser_sessions",
         "browser_capabilities",
         "browser_close",
+        "browser_downloads",
+        "browser_download",
+        "browser_upload",
+        "browser_pdf",
       ]);
       const byName = new Map(tools.map((t) => [t.name, t]));
       for (const t of tools) expect(t.inputSchema.type).toBe("object");
@@ -120,7 +127,7 @@ describe("MCP handler protocol", () => {
         expect(schema).toBeDefined();
         if (argument) expect(schema?.properties?.[argument]).toBeDefined();
       }
-      // browser_open sets no upload roots, so an upload step is always refused: uploads stay unadvertised.
+      // browser_open takes no host upload roots: an upload step reads only bytes staged by browser_upload.
       expect(byName.get("browser_open")?.inputSchema.properties).not.toHaveProperty("uploadRoots");
       expect(byName.get("browser_open")?.inputSchema.required).toEqual(["url", "allow"]);
       expect(byName.get("browser_open")?.annotations).toMatchObject({
@@ -346,7 +353,7 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
         features: {
           watch: { supported: true },
           rawCdp: { supported: false, reason: "not_exposed_on_surface" },
-          uploads: { supported: false, reason: "not_exposed_on_surface" },
+          uploads: { supported: true },
           handoff: { supported: true },
         },
       });

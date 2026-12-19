@@ -3,6 +3,7 @@ import type { JavaScriptDialogEvent, JavaScriptDialogWirePolicy } from "./dialog
 import type { EgressPolicy, ResourceType } from "./egress-policy.ts";
 import { BelljarError } from "./errors.ts";
 import type { SnapshotCatalogInput, WatchCatalogInput } from "./generated/catalog-types.ts";
+import { MAX_PDF_BYTES, type PdfOptions, type PdfResult } from "./pdf-types.ts";
 import type * as Render from "./render-profile.ts";
 import type * as Runtime from "./runtime.ts";
 import type * as SessionState from "./session-state.ts";
@@ -38,6 +39,14 @@ export const WIRE_LIMITS = {
   SCRIPT_MAX_OPS: 100,
   SCRIPT_MAX_LOGS: 100,
   SCRIPT_MAX_RESULT_BYTES: 256 * 1024,
+  /** One streamed `application/octet-stream` upload (daemon, FleetRouter, SDK, CLI and MCP). */
+  MAX_UPLOAD_BYTES: 100 * 1024 * 1024,
+  /** One legacy JSON `{ filename, contentBase64 }` upload, before base64. */
+  MAX_JSON_UPLOAD_BYTES: 10 * 1024 * 1024,
+  /** Per-lease upload quota so one full-capability holder cannot fill the host disk. */
+  MAX_LEASE_UPLOAD_TOTAL_BYTES: 250 * 1024 * 1024,
+  MAX_LEASE_UPLOAD_FILES: 16,
+  MAX_PDF_BYTES,
 } as const;
 
 export const WS_CLOSE_CODES = {
@@ -367,6 +376,7 @@ export interface OpMap {
   controlWaitForSelector: Rpc<{ selector: string; timeoutMs?: number }, boolean>;
   controlQueryText: Rpc<{ selector: string }, string | null>;
   controlScreenshot: Rpc<Record<string, never>, { base64: string }>;
+  controlPdf: Rpc<PdfOptions, PdfResult>;
   controlTrace: Rpc<Record<string, never>, ControlStateView>;
   tabList: Rpc<Record<string, never>, TabInfo[]>;
   tabOpen: Rpc<{ url?: string }, TabInfo>;

@@ -1,5 +1,5 @@
-import { debuglog } from "node:util";
 // SPDX-License-Identifier: Apache-2.0
+import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import {
   AUTOMATION,
@@ -15,6 +15,7 @@ import { NetworkCapture } from "./network-capture.ts";
 import { normalizeAllowedOrigins } from "./profiles.ts";
 import { prepareReceiptEvidence, signPreparedReceiptEvidence } from "./receipts.ts";
 import { HeadlessScreencastRecorder, type RecordingVideoExportOptions } from "./recorder.ts";
+import * as SessionFiles from "./session-files.ts";
 
 type GuardedControlBridge = NonNullable<ReturnType<typeof getGuardedControlBridge>>;
 type ScreencastSink = Parameters<SharedScreencast["addSink"]>[0];
@@ -45,6 +46,7 @@ export abstract class SessionResources {
   protected lastUrl = "";
   protected lastStatus?: number;
   protected closed = false;
+  #downloadsReady?: Promise<string | null>;
 
   constructor(control: Contracts.BrowserControl) {
     this.control = control;
@@ -90,9 +92,20 @@ export abstract class SessionResources {
     return this.recorder.tempDirectory;
   }
 
-  async enableDownloads(): Promise<string | null> {
-    await this.capture.ensureNetworkEnabled();
-    return this.capture.enableDownloads();
+  /** Single-flight: concurrent callers share one download directory. */
+  enableDownloads(): Promise<string | null> {
+    this.#downloadsReady ??= (async () => {
+      try {
+        await this.capture.ensureNetworkEnabled();
+        const dir = await this.capture.enableDownloads();
+        if (!dir) this.#downloadsReady = undefined;
+        return dir;
+      } catch (error) {
+        this.#downloadsReady = undefined;
+        throw error;
+      }
+    })();
+    return this.#downloadsReady;
   }
 
   protected tabBridge(): GuardedControlBridge {
@@ -276,6 +289,29 @@ export abstract class SessionResources {
 
   downloads(): Contracts.DownloadReceipt[] {
     return this.capture.getDownloads();
+  }
+
+  /** Files in the download directory, each with its SHA-256; same-name downloads stay separate entries. */
+  listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
+    return SessionFiles.listDownloads(this.downloadDirectory, this.downloads());
+  }
+
+  /** A downloaded file's bytes, or (with `destPath`) the path it was atomically written to. */
+  downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
+    return SessionFiles.readDownload(this.downloadDirectory, this.downloads(), filename, destPath);
+  }
+
+  /** Stages a file (bytes or a local path) where `upload` steps may read it, up to `MAX_UPLOAD_BYTES`. */
+  async uploadFile(filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt> {
+    this.bridge?.assertMutation("uploadFile");
+    const root = await this.enableDownloads();
+    if (!root) throw new Error("uploadFile needs a CDP-backed session");
+    return SessionFiles.stageUpload(root, filename, source);
+  }
+
+  /** `Page.printToPDF` of the active tab: `%PDF-` checked, page-counted, bounded by `MAX_PDF_BYTES`. */
+  pdf(options?: Contracts.PdfOptions): Promise<Contracts.PdfResult> {
+    return this.tabBridge().printPdf(options);
   }
 
   async screenshot(): Promise<Uint8Array> {

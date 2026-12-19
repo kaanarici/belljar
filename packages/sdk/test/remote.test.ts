@@ -182,7 +182,9 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
 
         // 8. Unsupported local filesystem/recording ops fail with typed UnsupportedRemoteOperationError
         await expect(session.startRecording()).rejects.toThrow(UnsupportedRemoteOperationError);
-        await expect(session.enableDownloads()).rejects.toThrow(UnsupportedRemoteOperationError);
+        await expect(session.waitForDownload(10)).rejects.toThrow(UnsupportedRemoteOperationError);
+        // Downloads need no opt-in remotely: the daemon captures them, so there is no local directory.
+        expect(await session.enableDownloads()).toBeNull();
       } finally {
         await session.close("completed");
       }

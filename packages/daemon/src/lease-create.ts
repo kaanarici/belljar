@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, randomUUID } from "node:crypto";
+import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { canonicalWireJson, mergeSessionPersona, normalizeSessionStealth } from "@belljar/contracts";
 import { resolveMergedPersona, resolveUpstreamProxyWithGeo } from "@belljar/engine";
@@ -375,6 +376,11 @@ export class LeaseCreator {
         const runtime = new RuntimeSession(control, {
           ...(managed.humanize !== undefined ? { humanize: managed.humanize } : {}),
         });
+        // One lease files dir from the start: page downloads (guid-named), staged uploads, and the CDP
+        // gateway's download and file-input root all resolve to it, whoever writes first.
+        await runtime
+          .enableDownloads()
+          .catch((error: unknown) => debuglog("belljar")(`lease: downloads not enabled: ${String(error)}`));
         const profile = managed.pendingProfile;
         if (profile) {
           managed.pendingProfile = undefined;

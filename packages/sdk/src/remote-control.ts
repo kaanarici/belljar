@@ -262,25 +262,30 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
     }
   }
 
-  /** `/live/recording{subPath}` on the lease's daemon with the session grant; non-2xx throws `RemoteHttpError`. */
-  async recordingRequest(subPath: string, method: "GET" | "POST", body?: object): Promise<Response> {
+  /** `/v1/leases/{handle}{subPath}` on the lease's daemon with the session grant; non-2xx throws `RemoteHttpError`. */
+  async leaseRequest(
+    subPath: string,
+    init: { operation: string; method: "GET" | "POST"; headers?: Record<string, string>; body?: BodyInit },
+  ): Promise<Response> {
     const origin = this.provider.baseOrigin;
-    if (!origin) throw new UnsupportedRemoteOperationError("recording");
+    if (!origin) throw new UnsupportedRemoteOperationError(init.operation);
     const fetchImpl = this.provider.fetchImpl ?? globalThis.fetch;
-    const res = await fetchImpl(
-      `${origin}/v1/leases/${encodeURIComponent(this.handle)}/live/recording${subPath}`,
-      {
-        method,
-        redirect: "error",
-        headers: {
-          authorization: `Bearer ${this.sessionGrant.token}`,
-          ...(body ? { "content-type": "application/json" } : {}),
-        },
-        ...(body ? { body: JSON.stringify(body) } : {}),
-      },
-    );
+    const res = await fetchImpl(`${origin}/v1/leases/${encodeURIComponent(this.handle)}${subPath}`, {
+      method: init.method,
+      redirect: "error",
+      headers: { authorization: `Bearer ${this.sessionGrant.token}`, ...init.headers },
+      ...(init.body !== undefined ? { body: init.body } : {}),
+    });
     if (res.ok) return res;
     throw await remoteHttpError(res);
+  }
+
+  recordingRequest(subPath: string, method: "GET" | "POST", body?: object): Promise<Response> {
+    return this.leaseRequest(`/live/recording${subPath}`, {
+      operation: "recording",
+      method,
+      ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+    });
   }
 
   async issueControlGrant(

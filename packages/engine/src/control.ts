@@ -4,6 +4,7 @@ import { dialogEvents, installDialogHandler, setDialogPolicy } from "./control-d
 import { installFetchInterceptor } from "./control-fetch.ts";
 import * as ControlFrames from "./control-frames.ts";
 import { installNetworkListeners } from "./control-network.ts";
+import { printPdf } from "./control-pdf.ts";
 import { ControlState, type QuietBrowserControlOptions } from "./control-state.ts";
 import { closeTab, listTabs, openTab, switchTab } from "./control-tabs.ts";
 import { dispatchGuardedCdp, type GuardedCdpSendOptions, subscribeGuardedEvents } from "./guarded-cdp.ts";
@@ -30,6 +31,8 @@ export interface GuardedControlBridge {
   openTab: (url?: string) => Promise<Contracts.TabInfo>;
   switchTab: (targetId: string) => Promise<Contracts.TabInfo>;
   closeTab: (targetId: string) => Promise<void>;
+  /** `Page.printToPDF` of the active tab, bounded by `MAX_PDF_BYTES`; a read, so any role may print. */
+  printPdf: (options?: Contracts.PdfOptions) => Promise<Contracts.PdfResult>;
   dispatchGuardedCdp: <T extends Record<string, unknown> = Record<string, unknown>>(
     method: string,
     params?: Record<string, unknown>,
@@ -335,6 +338,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
       openTab: (url) => this.openTab(url),
       switchTab: (targetId) => this.switchTab(targetId),
       closeTab: (targetId) => this.closeTab(targetId),
+      printPdf: (options) => printPdf(state, options),
       dispatchGuardedCdp: <T extends Record<string, unknown> = Record<string, unknown>>(
         method: string,
         params?: Record<string, unknown>,

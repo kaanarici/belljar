@@ -24,7 +24,9 @@ const PAGES: Record<string, string> = {
   "/": `<title>Home</title><input id="name" aria-label="Name" /><button id="go" type="button">Go</button>
     <input id="file" type="file" aria-label="File" />`,
   "/dialog": `<title>Dialog</title><script>setTimeout(() => alert("hi"), 20)</script>`,
+  "/dl": `<title>Download</title><a id="dl" href="/report.txt" download>Get report</a>`,
 };
+const REPORT = "capabilities report\n";
 
 interface Fixture {
   origin: string;
@@ -74,12 +76,28 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
     await s.startRecording({ maxFrames: 2 });
     return s.stopRecording();
   },
-  downloads: async (s) => {
-    if (!(await s.enableDownloads())) throw new Error("no download directory");
+  downloads: async (s, fx) => {
+    // Local sessions opt in; the daemon routes every owner action's downloads into the lease directory.
+    if (s.capabilities().transport === "local" && !(await s.enableDownloads()))
+      throw new Error("no download dir");
+    await s.goto(`${fx.origin}/dl`);
+    await s.act({ op: "click", target: "#dl" }, { throwOnRefusal: true });
+    await until(async () => (await s.listDownloads()).length > 0, "download listing");
+    const [entry] = await s.listDownloads();
+    const file = await s.downloadFile(entry?.filename ?? "");
+    if (Buffer.from(file.data ?? []).toString() !== REPORT) throw new Error("download bytes differ");
   },
   uploads: async (s, fx) => {
+    const staged = await s.uploadFile("note.txt", Buffer.from("hello"));
     await s.goto(`${fx.origin}/`);
-    return s.act({ op: "upload", target: "#file", files: [fx.uploadFile] }, { throwOnRefusal: true });
+    return s.act({ op: "upload", target: "#file", files: [staged.path] }, { throwOnRefusal: true });
+  },
+  pdf: async (s, fx) => {
+    await s.goto(`${fx.origin}/`).catch(() => {});
+    const pdf = await s.pdf();
+    if (Buffer.from(pdf.data.subarray(0, 5)).toString() !== "%PDF-" || pdf.pageCount !== 1) {
+      throw new Error(`bad pdf: ${pdf.pageCount} pages`);
+    }
   },
   dialogs: async (s, fx) => {
     await s.goto(`${fx.origin}/dialog`);
@@ -185,6 +203,14 @@ describe("session capabilities match real behavior (real Chrome)", () => {
     workDir = mkdtempSync(join(tmpdir(), "belljar-caps-"));
     server = http.createServer((req, res) => {
       const path = new URL(req.url ?? "/", "http://x").pathname;
+      if (path === "/report.txt") {
+        res.writeHead(200, {
+          "content-type": "text/plain",
+          "content-disposition": 'attachment; filename="report.txt"',
+        });
+        res.end(REPORT);
+        return;
+      }
       res.setHeader("content-type", "text/html; charset=utf-8");
       res.setHeader("set-cookie", "sid=abc123; Path=/");
       res.end(`<!doctype html><html><body>${PAGES[path] ?? PAGES["/"]}</body></html>`);

@@ -3,6 +3,7 @@ import { createBrowser, type ModelPort, modelFromEnv, validateRemoteEndpointUrl 
 import { isLoopbackHostname, parseAllowList } from "./allow.ts";
 import * as Args from "./args.ts";
 import { parseCostBudget } from "./browse-semantic.ts";
+import { fileTools } from "./mcp-files.ts";
 import { inspectAndHandoffTools, openTool, pageTools, sessionListTools } from "./mcp-page-tools.ts";
 import * as McpRegistry from "./mcp-registry.ts";
 import { type CancellableToolDef, semanticTools } from "./mcp-semantic.ts";
@@ -45,6 +46,7 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
     ...pageTools(reg, options.allowEval === true),
     ...inspectAndHandoffTools(reg, options.allowDynamicMutations === true),
     ...sessionListTools(reg),
+    ...fileTools(reg),
     ...semanticToolsFor(reg, options),
   ];
   const toolsByName = new Map(tools.map((t) => [t.name, t]));

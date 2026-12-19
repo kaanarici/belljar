@@ -14,8 +14,10 @@ const FEATURE_RULES = {
   traceRecording: "l",
   // The daemon serves status and export to any grant, but start/stop wipe or cut a recording: full only.
   screencastRecording: "bf",
-  downloads: "lm",
-  uploads: "lm",
+  // Listing and fetching need a mutating owner (the daemon refuses observer grants); uploads write files.
+  downloads: "mbt",
+  uploads: "mfbt",
+  pdf: "bt",
   dialogs: "mbt",
   cookies: "l",
   rawCdp: "n",

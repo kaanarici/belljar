@@ -189,6 +189,8 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
     });
     const session = await browser.open({
       allow: [...allow.entries],
+      // browser_downloads/browser_download read what the page downloads; browser_upload stages into it.
+      enableDownloads: true,
       egressPolicy,
       ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS,
       ...defaults,

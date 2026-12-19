@@ -83,6 +83,19 @@ export {
 } from "./egress-policy.ts";
 export { BelljarError, type BelljarErrorOptions } from "./errors.ts";
 export {
+  FileTooLargeError,
+  isSafeBasename,
+  listDownloadFiles,
+  MAX_JSON_UPLOAD_BODY_BYTES,
+  type ResolvedDownload,
+  resolveDownloadFile,
+  saveAtomically,
+  sha256OfFile,
+  UPLOAD_FILENAME_HEADER,
+  type WrittenFile,
+  writePrivateFile,
+} from "./file-transfer.ts";
+export {
   CATALOG_CLI_SPECS,
   type CatalogCliFlagSpec,
   type CatalogCliOpSpec,
@@ -256,6 +269,16 @@ export {
   decodePersonaInput,
   decodeStealthInput,
 } from "./lease-decoder.ts";
+export {
+  countPdfPages,
+  type DownloadedFile,
+  decodePdfOptions,
+  isPdf,
+  type LeaseDownloadEntry,
+  type LeaseUploadReceipt,
+  type PdfOptions,
+  type PdfResult,
+} from "./pdf-types.ts";
 export {
   type ChromeDisplayMode,
   type ChromeGraphicsMode,

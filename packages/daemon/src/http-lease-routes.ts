@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { debuglog } from "node:util";
 import {
   CATALOG_VERSION_HEADER,
   decodeControlRequest,
   decodeRetirementReason,
+  MAX_JSON_UPLOAD_BODY_BYTES,
   type RetirementReceipt,
+  UPLOAD_FILENAME_HEADER,
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { Server } from "bun";
@@ -20,7 +23,6 @@ import {
   decodeOpsBodyWithVersion,
   decodeProfileRequest,
   decodeStrictBody,
-  MAX_UPLOAD_JSON_BYTES,
   makeErrorResponse,
   makeJsonResponse,
   parseBoundedWaitMs,
@@ -174,6 +176,49 @@ export async function serveLeaseRequest(
 
   return serveLeaseResource(req, srv, url, leaseId, subPath, origin, manager, requestId, toPublicWsOrigin);
 }
+/**
+ * `application/octet-stream` streams up to `MAX_UPLOAD_BYTES`, named by `?filename=` or a percent-encoded
+ * `x-belljar-filename` header; a JSON `{ filename, contentBase64 }` body is the legacy 10 MiB form.
+ */
+async function receiveUpload(req: Request, url: URL, leaseId: string, manager: DaemonLeaseManager) {
+  const token = extractBearerToken(req);
+  try {
+    manager.access.authorizeLeaseFiles(leaseId, token, "full");
+    const type = (req.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+    if (type !== "application/octet-stream") {
+      const body = decodeStrictBody(await readBoundedJson(req, MAX_JSON_UPLOAD_BODY_BYTES), [
+        "filename",
+        "contentBase64",
+      ]);
+      if (typeof body.filename !== "string") throw badRequest("invalid_filename");
+      if (typeof body.contentBase64 !== "string") throw badRequest("invalid_base64");
+      return await manager.access.writeUpload(leaseId, token, body.filename, body.contentBase64);
+    }
+    const header = req.headers.get(UPLOAD_FILENAME_HEADER);
+    let filename = url.searchParams.get("filename") ?? "";
+    if (header !== null && !url.searchParams.has("filename")) {
+      try {
+        filename = decodeURIComponent(header);
+      } catch {
+        throw badRequest("invalid_filename");
+      }
+    }
+    const length = req.headers.get("content-length");
+    const declaredBytes = length !== null && /^\d+$/.test(length) ? Number(length) : undefined;
+    return await manager.access.writeUpload(leaseId, token, filename, { body: req.body, declaredBytes });
+  } catch (error) {
+    // The client went away mid-body: nothing was kept, and there is no one to answer.
+    if (req.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+      throw badRequest("upload_aborted");
+    }
+    // Refused before (or while) reading: release the rest of the body instead of draining it.
+    await req.body
+      ?.cancel("upload_refused")
+      .catch((e: unknown) => debuglog("belljar")(`upload: body cancel failed: ${String(e)}`));
+    throw error;
+  }
+}
+
 async function serveLeaseResource(
   req: Request,
   srv: Server<DaemonWsData>,
@@ -187,7 +232,7 @@ async function serveLeaseResource(
 ) {
   // 8. Lease-scoped files: downloads (read), uploads and encrypted profile save (full)
   if (req.method === "GET" && subPath === "/downloads") {
-    const downloads = manager.access.listDownloads(leaseId, extractBearerToken(req));
+    const downloads = await manager.access.listDownloads(leaseId, extractBearerToken(req));
     return makeJsonResponse(200, { downloads }, requestId);
   }
   if (req.method === "GET" && subPath.startsWith("/downloads/")) {
@@ -202,7 +247,7 @@ async function serveLeaseResource(
       status: 200,
       headers: {
         "content-type": "application/octet-stream",
-        "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+        "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.filename)}`,
         "content-length": String(file.bytes),
         "x-content-type-options": "nosniff",
         "cache-control": "no-store",
@@ -211,16 +256,7 @@ async function serveLeaseResource(
     });
   }
   if (req.method === "POST" && subPath === "/uploads") {
-    const token = extractBearerToken(req);
-    manager.access.authorizeLeaseFiles(leaseId, token, "full");
-    const body = decodeStrictBody(await readBoundedJson(req, MAX_UPLOAD_JSON_BYTES), [
-      "filename",
-      "contentBase64",
-    ]);
-    if (typeof body.filename !== "string") throw badRequest("invalid_filename");
-    if (typeof body.contentBase64 !== "string") throw badRequest("invalid_base64");
-    const receipt = manager.access.writeUpload(leaseId, token, body.filename, body.contentBase64);
-    return makeJsonResponse(201, receipt, requestId);
+    return makeJsonResponse(201, await receiveUpload(req, url, leaseId, manager), requestId);
   }
   if (req.method === "POST" && subPath === "/profile/save") {
     const token = extractBearerToken(req);

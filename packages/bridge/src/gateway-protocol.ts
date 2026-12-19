@@ -121,8 +121,13 @@ export function commandParams(
   ) {
     const behavior = typeof params.behavior === "string" ? params.behavior : "";
     if (behavior === "allow" || behavior === "allowAndName" || typeof params.downloadPath === "string") {
+      const browserScope = method === "Browser.setDownloadBehavior";
       effectiveParams = {
         ...params,
+        // Plain `allow` saves under the suggested name, so a second same-name download overwrites the first.
+        // Guid names never collide, and the lease's receipts need the progress events.
+        ...(browserScope && behavior === "allow" ? { behavior: "allowAndName" } : {}),
+        ...(browserScope ? { eventsEnabled: true } : {}),
         downloadPath: allowedDownloadDir,
       };
     }

@@ -4,7 +4,10 @@ import {
   CATALOG_VERSION_HEADER,
   HTTP_V1_ROUTES,
   isLoopbackHost,
+  MAX_JSON_UPLOAD_BODY_BYTES,
   matchCdpDiscoveryPath,
+  UPLOAD_FILENAME_HEADER,
+  WIRE_LIMITS,
   type WireErrorBody,
   type WireErrorCode,
 } from "@belljar/contracts";
@@ -46,9 +49,7 @@ function matchesCatalogError(error: unknown, depth: number): boolean {
     if (code) {
       if (CATALOG_EXACT_CODES.has(code)) return true;
       if (/^(08|53)[0-9A-Z]{3}$/.test(code)) return true;
-      if (CATALOG_SQLITE_CODES.some((prefix) => code === prefix || code.startsWith(`${prefix}_`))) {
-        return true;
-      }
+      if (CATALOG_SQLITE_CODES.some((p) => code === p || code.startsWith(`${p}_`))) return true;
     }
     if (record.cause !== undefined && matchesCatalogError(record.cause, depth + 1)) return true;
   }
@@ -85,9 +86,6 @@ export function logRouterUnexpectedError(req: Request | null, requestId: string,
     })}\n`,
   );
 }
-
-/** Base64 of the daemon's 10 MiB upload cap plus JSON envelope slack. */
-export const MAX_UPLOAD_JSON_BYTES = Math.ceil((10 * 1024 * 1024) / 3) * 4 + 4096;
 
 export function jsonResponse(
   status: number,
@@ -298,6 +296,7 @@ const FORWARDED_REQUEST_HEADERS = [
   "accept",
   CATALOG_VERSION_HEADER,
   "x-belljar-state",
+  UPLOAD_FILENAME_HEADER,
 ];
 // Live-view responses keep their security/stream headers (CSP, mode); never add X-Frame-Options.
 const FORWARDED_RESPONSE_HEADERS = [
@@ -370,25 +369,27 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
   let body: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array> | undefined;
   const uploadCap = { over: false };
   if (req.method === "POST" && subPath === "/uploads") {
-    // Uploads carry up to 10 MiB of base64. Only grant holders may send that much, and the router
-    // streams it so the owning daemon authenticates the grant before any of it is buffered.
+    // Uploads stream up to 100 MiB raw (10 MiB legacy JSON base64). Only grant holders may send that much,
+    // and the router never buffers it, so the owning daemon authenticates the grant before writing any.
     if (!extractBearer(req)?.startsWith("belljar_g1_")) {
       await req.body?.cancel("unauthorized").catch(() => {});
       return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_or_missing_grant" });
     }
     if (params.bootEpochChanged) {
-      // The owner rebooted, so its grants are gone: refuse before streaming up to 10 MiB to a dead lease.
+      // The owner rebooted, so its grants are gone: refuse before streaming the upload to a dead lease.
       await req.body
         ?.cancel("lease_lost")
         .catch((error: unknown) => debuglog("belljar")(`proxy: upload cancel failed: ${String(error)}`));
       return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
     }
+    const json = req.headers.get("content-type")?.toLowerCase().includes("application/json");
+    const cap = json ? MAX_JSON_UPLOAD_BODY_BYTES : WIRE_LIMITS.MAX_UPLOAD_BYTES;
     const declared = Number.parseInt(req.headers.get("content-length") ?? "", 10);
-    if (Number.isFinite(declared) && declared > MAX_UPLOAD_JSON_BYTES) {
+    if (Number.isFinite(declared) && declared > cap) {
       await req.body?.cancel("payload_too_large").catch(() => {});
       return makeRouterError(413, "payload_too_large", requestId, { reason: "request_body_too_large" });
     }
-    if (req.body) body = cappedStream(req.body, MAX_UPLOAD_JSON_BYTES, uploadCap);
+    if (req.body) body = cappedStream(req.body, cap, uploadCap);
   } else if (req.method !== "GET" && req.method !== "HEAD") {
     const bodyRead = await readBodyCapped(req, params.maxBodyBytes);
     if (!bodyRead.ok) {

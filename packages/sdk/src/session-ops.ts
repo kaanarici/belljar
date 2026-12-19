@@ -37,6 +37,7 @@ import {
   RemoteHttpError,
   UnsupportedRemoteOperationError,
 } from "./remote-control.ts";
+import { downloadRemoteFile, listRemoteDownloads, uploadRemoteFile } from "./remote-files.ts";
 
 export type SessionHandoff = Pick<
   HandoffController,
@@ -85,6 +86,10 @@ export interface SessionOpsFacade {
   enableDownloads(): Promise<string | null>;
   waitForDownload(timeoutMs?: number): Promise<Contracts.DownloadReceipt>;
   downloads(): Contracts.DownloadReceipt[];
+  listDownloads(): Promise<Contracts.LeaseDownloadEntry[]>;
+  downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile>;
+  uploadFile(filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt>;
+  pdf(options?: Contracts.PdfOptions): Promise<Contracts.PdfResult>;
   screenshot(): Promise<Uint8Array>;
   startRecording(options?: Contracts.ScreencastRecordingOptions): Promise<Contracts.RecordingManifest>;
   stopRecording(): Promise<Contracts.RecordingManifest>;
@@ -381,9 +386,14 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     },
     detectHandoff: () => handoff.detect(),
     handoff: () => handoff,
-    enableDownloads: rejects("enableDownloads"),
+    // The daemon captures every owner action's downloads itself; there is no local directory to report.
+    enableDownloads: async () => null,
     waitForDownload: rejects("waitForDownload"),
     downloads: () => [],
+    listDownloads: () => listRemoteDownloads(control),
+    downloadFile: (filename, destPath) => downloadRemoteFile(control, filename, destPath),
+    uploadFile: (filename, source) => uploadRemoteFile(control, filename, source),
+    pdf: async (options = {}) => (await control.callOp("controlPdf", options)).value,
     screenshot: () => control.screenshot(),
     startRecording: async (options = {}) =>
       (await remoteRecording(control, "/start", "POST", options)).json(),

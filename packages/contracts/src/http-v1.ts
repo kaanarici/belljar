@@ -17,6 +17,7 @@ import {
   WIRE_LIMITS,
 } from "./http-types.ts";
 import * as LeaseDecoder from "./lease-decoder.ts";
+import { decodePdfOptions } from "./pdf-types.ts";
 import type { ActionRequestExpectation, ReturnSnapshotMode } from "./runtime.ts";
 import type { HandoffInputEvent } from "./session-state.ts";
 import type { ControlCapability, RetirementReason } from "./types.ts";
@@ -52,6 +53,7 @@ const VALID_OP_NAMES = new Set<string>([
   "controlWaitForSelector",
   "controlQueryText",
   "controlScreenshot",
+  "controlPdf",
   "controlTrace",
   "tabList",
   "tabOpen",
@@ -297,8 +299,6 @@ export function decodeOpRequest(
     case "goto":
       if (!isNonEmptyStr(args.url, 8192)) return fail("invalid_goto_url");
       break;
-    case "prepareReceipt":
-      break;
     case "handoffResume":
       if (args.reviewed !== undefined && typeof args.reviewed !== "boolean") return fail("invalid_reviewed");
       break;
@@ -359,6 +359,10 @@ export function decodeOpRequest(
       if (bad) return fail(bad);
       break;
     }
+    case "controlPdf": {
+      const pdf = decodePdfOptions(args);
+      if (!pdf.ok) return pdf;
+    }
   }
 
   const steps = op === "act" ? [args.step] : op === "run" && Array.isArray(args.steps) ? args.steps : [];
@@ -380,7 +384,6 @@ const isLiveCoord = (v: unknown): v is number =>
 const isLiveScroll = (v: unknown): v is number =>
   typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= MAX_LIVE_SCROLL;
 
-/** Validates one live-view input event (the `HandoffInputEvent` wire shape). */
 /** The writer turn a live-view client says it saw, sent as an optional `turn` beside the input event. */
 export function liveInputTurn(raw: unknown): number | undefined {
   const turn = isPlainObject(raw) ? raw.turn : undefined;

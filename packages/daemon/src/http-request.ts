@@ -18,7 +18,7 @@ import {
   type WireErrorCode,
 } from "@belljar/contracts";
 import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
-import * as Leases from "./leases.ts";
+import type * as Leases from "./leases.ts";
 import { DaemonHttpError, getPreencodedJson } from "./ops.ts";
 
 export { attachPreencodedJson, getPreencodedJson } from "./ops.ts";
@@ -264,7 +264,6 @@ export function parseBoundedWaitMs(raw: string | null, defaultMs: number, maxMs:
 
 const PROFILE_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const MAX_PROFILE_ORIGINS = 64;
-export const MAX_UPLOAD_JSON_BYTES = Math.ceil(Leases.MAX_UPLOAD_BYTES / 3) * 4 + 4096;
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);

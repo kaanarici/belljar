@@ -76,7 +76,16 @@ describe("session capability rules", () => {
   test("CLI and MCP advertise only features they can invoke", () => {
     const local = describeSessionCapabilities({ transport: "local", ...owner, secretTripwire: true });
     expect(supported(local)).toEqual([...SESSION_FEATURES]);
-    const exposed: SessionFeature[] = ["watch", "dialogs", "handoff", "tabs", "humanize"];
+    const exposed: SessionFeature[] = [
+      "watch",
+      "downloads",
+      "uploads",
+      "pdf",
+      "dialogs",
+      "handoff",
+      "tabs",
+      "humanize",
+    ];
     const mcp = describeSessionCapabilities({
       transport: "local",
       ...owner,
@@ -89,6 +98,9 @@ describe("session capability rules", () => {
     expect(supported(cli)).toEqual([
       "watch",
       "screencastRecording",
+      "downloads",
+      "uploads",
+      "pdf",
       "dialogs",
       "handoff",
       "tabs",
