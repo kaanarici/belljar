@@ -306,12 +306,14 @@ export async function connectControl(
         if (acknowledged) pump();
       };
       const timer = setTimeout(() => {
+        // Once posted, the owner may already be answering on this socket, so drop only our copy.
+        if (!waiting.has(id)) return release(false);
         const body = JSON.stringify({
           error: {
             code: "service_unavailable",
-            reason: waiting.has(id) ? "owner_handoff_timeout" : "outcome_unknown",
+            reason: "owner_handoff_timeout",
             requestId: id,
-            retryable: waiting.has(id),
+            retryable: true,
           },
         });
         try {

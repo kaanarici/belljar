@@ -124,3 +124,47 @@ test("a successor sweeps dead sockets and lets an accepted health request finish
     rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("idle unauthenticated connections past the pending cap get an immediate 503 and free routing once they leave", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bj-front-cap-"));
+  const locator = join(root, "locator");
+  const env = {
+    PATH: process.env.PATH,
+    HOME: root,
+    TMPDIR: root,
+    BELLJAR_DAEMON_API_KEY: crypto.randomUUID(),
+    BELLJAR_AGENT_MAX_PENDING_CONNECTIONS: "2",
+  };
+  const agent = Bun.spawn(
+    [
+      process.execPath,
+      join(import.meta.dir, "../src/main.ts"),
+      ...["--host", "127.0.0.1", "--port", "0", "--backend", "local", "--warm-pool", "0"],
+      ...["--owner-dir", join(root, "o"), "--locator-file", locator],
+    ],
+    { env, stdout: "ignore", stderr: "inherit" },
+  );
+  const idle: Bun.Socket[] = [];
+  try {
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(locator) && Date.now() < deadline) await Bun.sleep(5);
+    const { url } = JSON.parse(readFileSync(locator, "utf8")) as { url: string };
+    const port = Number(new URL(url).port);
+    for (let i = 0; i < 2; i++) {
+      idle.push(await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } }));
+    }
+    await Bun.sleep(50);
+    const refused = await fetch(`${url}/v1/health`, { keepalive: false });
+    expect(refused.status).toBe(503);
+    expect(await refused.json()).toMatchObject({ error: { reason: "front_connections_full" } });
+    idle.pop()?.end();
+    await Bun.sleep(50);
+    const ok = await fetch(`${url}/v1/health`, { keepalive: false });
+    expect(await ok.json()).toMatchObject({ state: "accepting" });
+  } finally {
+    for (const socket of idle) socket.end();
+    agent.kill("SIGTERM");
+    await agent.exited;
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);

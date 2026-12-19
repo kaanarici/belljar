@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-/** Provided only inside compiled binaries by scripts/build-binary.ts: path of the embedded helper. */
+/** Compiled binaries embed the helper path here; release tarballs stub it to undefined. */
 declare module "belljar:fdpass-lib" {
-  const path: string;
+  const path: string | undefined;
   export default path;
 }

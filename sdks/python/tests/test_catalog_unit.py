@@ -311,6 +311,12 @@ class CatalogUnitTest(unittest.TestCase):
                 "allowLoopbackOrigins": ["http://127.0.0.1:9000"],
             },
         )
+        # "*" means the public web, as in the TypeScript SDK; the daemon rejects it as an origin.
+        self.assertEqual(
+            _split_egress(["*", " https://docs.example.com ", ""], None),
+            {"allowPublicInternet": True, "allowedOrigins": ["https://docs.example.com"]},
+        )
+        self.assertEqual(_split_egress(["*"], None), {"allowPublicInternet": True})
 
     def test_daemon_launch_spec_owners_and_proxy_strip(self) -> None:
         rt = Path("/tmp/belljar-rt")

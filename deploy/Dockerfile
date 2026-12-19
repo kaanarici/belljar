@@ -11,7 +11,7 @@ COPY skills ./skills
 
 # The runtime executes TypeScript sources directly, so no `bun run build` here.
 # Compile the tiny SCM_RIGHTS fdpass helper in the builder stage so the runtime image stays compiler-free
-# and stripped-env child processes find the digest-verified library directly beside native/fdpass.c.
+# and stripped-env child processes find the source-hash-named library directly beside native/fdpass.c.
 RUN bun install --frozen-lockfile \
     && apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev \

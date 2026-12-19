@@ -35,7 +35,15 @@ func splitEgress(allow []string, egress map[string]any) map[string]any {
 		if existing, ok := out["allowLoopbackOrigins"].([]string); ok {
 			loopback = append(loopback, existing...)
 		}
-		for _, origin := range allow {
+		for _, raw := range allow {
+			origin := strings.TrimSpace(raw)
+			if origin == "" {
+				continue
+			}
+			if origin == "*" {
+				out["allowPublicInternet"] = true
+				continue
+			}
 			parsed, err := url.Parse(origin)
 			host := ""
 			if err == nil {

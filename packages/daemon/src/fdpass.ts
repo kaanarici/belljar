@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // bun:ffi binding to native/fdpass.c. Compiled binaries embed the per-target library through the
-// `belljar:fdpass-lib` module that scripts/build-binary.ts provides; source checkouts build it once.
+// `belljar:fdpass-lib` module that scripts/build-binary.ts provides; release tarballs stub it to undefined
+// and ship native/fdpass.c beside dist/, so they build it from source like a checkout.
 
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  type Stats,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -26,18 +37,24 @@ export interface FdPass {
   close(fd: number): void;
 }
 
-function sourceLibPath(): string {
-  const nativeDir = join(import.meta.dir, "..", "native");
-  const src = join(nativeDir, "fdpass.c");
-  const ext = process.platform === "darwin" ? "dylib" : "so";
-  const digest = createHash("sha256").update(readFileSync(src)).digest("hex").slice(0, 16);
-  const libName = `libfdpass-${process.platform}-${process.arch}-${digest}.${ext}`;
-  const prebuilt = join(nativeDir, libName);
-  if (existsSync(prebuilt)) return prebuilt;
-  const dir = join(tmpdir(), `belljar-fdpass-${process.getuid?.() ?? 0}`);
-  const out = join(dir, libName);
-  if (existsSync(out)) return out;
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+function ownedBy(path: string, uid: number): Stats | undefined {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  return st && !st.isSymbolicLink() && st.uid === uid ? st : undefined;
+}
+
+/** A cache dir is trusted only when this user owns it, it is a real directory and nobody else can enter it. */
+export function isPrivateDir(path: string, uid: number): boolean {
+  const st = ownedBy(path, uid);
+  return !!st && st.isDirectory() && (st.mode & 0o077) === 0;
+}
+
+/** A cached library is trusted only when this user owns it and nobody else can rewrite it. */
+function isTrustedLib(path: string, uid: number): boolean {
+  const st = ownedBy(path, uid);
+  return !!st && st.isFile() && (st.mode & 0o022) === 0;
+}
+
+function compileLib(src: string, out: string): string {
   const tmp = `${out}.${process.pid}.tmp`;
   const args = ["-shared", "-fPIC", "-O2", "-o", tmp, src];
   const cc = spawnSync("cc", args, { encoding: "utf8" });
@@ -47,19 +64,55 @@ function sourceLibPath(): string {
       `fdpass helper build failed: ${(built.stderr || cc.stderr || String(built.error)).trim()}`,
     );
   }
+  chmodSync(tmp, 0o700);
   renameSync(tmp, out);
   return out;
+}
+
+/**
+ * Source checkouts and release tarballs build the helper from native/fdpass.c. The per-user cache in
+ * tmpdir() is reused only when lstat proves this user owns it privately; a shared /tmp lets another
+ * user pre-create the dir or plant a library, so anything else gets a fresh mkdtemp build instead.
+ */
+export function sourceLibPath(
+  nativeDir = join(import.meta.dir, "..", "native"),
+  cacheRoot = tmpdir(),
+): string {
+  const src = join(nativeDir, "fdpass.c");
+  const ext = process.platform === "darwin" ? "dylib" : "so";
+  const digest = createHash("sha256").update(readFileSync(src)).digest("hex").slice(0, 16);
+  const libName = `libfdpass-${process.platform}-${process.arch}-${digest}.${ext}`;
+  const prebuilt = join(nativeDir, libName);
+  if (existsSync(prebuilt)) return prebuilt;
+  const uid = process.getuid?.() ?? 0;
+  const dir = join(cacheRoot, `belljar-fdpass-${uid}`);
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    // An existing entry is expected; isPrivateDir below decides whether it can be trusted.
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  if (isPrivateDir(dir, uid)) {
+    const out = join(dir, libName);
+    return isTrustedLib(out, uid) ? out : compileLib(src, out);
+  }
+  process.stderr.write(`belljar: ignoring untrusted fdpass cache ${dir}; building a private copy\n`);
+  const fresh = mkdtempSync(join(cacheRoot, "belljar-fdpass-"));
+  process.once("exit", () => rmSync(fresh, { recursive: true, force: true }));
+  return compileLib(src, join(fresh, libName));
 }
 
 export async function resolveFdPassLib(): Promise<string> {
   const override = process.env.BELLJAR_FDPASS_LIB?.trim();
   if (override) return override;
+  let embedded: string | undefined;
   try {
-    const embedded = await import("belljar:fdpass-lib");
-    return embedded.default as string;
-  } catch {
-    return sourceLibPath();
+    embedded = (await import("belljar:fdpass-lib")).default;
+  } catch (error) {
+    // Only compiled binaries provide this module; a source checkout cannot resolve it and builds from source.
+    if ((error as { code?: unknown }).code !== "ERR_MODULE_NOT_FOUND") throw error;
   }
+  return embedded || sourceLibPath();
 }
 
 let loaded: Promise<FdPass> | undefined;

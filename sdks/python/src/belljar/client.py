@@ -49,7 +49,13 @@ def _split_egress(allow: Sequence[str] | None, egress: dict[str, Any] | None) ->
     if allow:
         allowed: list[str] = list(out.get("allowedOrigins", []))
         loopback: list[str] = list(out.get("allowLoopbackOrigins", []))
-        for origin in allow:
+        for raw in allow:
+            origin = raw.strip()
+            if not origin:
+                continue
+            if origin == "*":
+                out["allowPublicInternet"] = True
+                continue
             host = urllib.parse.urlsplit(origin).hostname or ""
             if is_loopback_host(host):
                 if origin not in loopback:

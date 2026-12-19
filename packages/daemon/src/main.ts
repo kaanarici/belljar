@@ -128,11 +128,13 @@ function startAgentForConfig(
 ): Promise<Announced> {
   // Owners keep an in-memory journal; inheriting the agent's would mark the agent's leases lost.
   const { BELLJAR_DAEMON_JOURNAL_DB: _journal, ...env } = process.env;
+  const maxPending = Number.parseInt(env.BELLJAR_AGENT_MAX_PENDING_CONNECTIONS ?? "", 10);
   return startAgent({
     dir: cfg.ownerDir as string,
     hostname: cfg.host,
     port: cfg.port,
     maxOwners: cfg.maxConcurrent,
+    ...(maxPending > 0 ? { maxPendingConnections: maxPending } : {}),
     ownerCommand: [...selfDaemonCommand(), ...ownerArgs(cfg)],
     ownerEnv: { ...env, BELLJAR_DAEMON_API_KEY: apiKey },
     daemon,

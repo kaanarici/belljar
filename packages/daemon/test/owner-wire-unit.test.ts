@@ -344,7 +344,7 @@ test("the bell wakes the owner while a raw frame larger than the Unix send buffe
   }
 }, 6000);
 
-test("posted timeouts are uncertain and only a never-posted request is retryable", async () => {
+test("a timed-out handoff answers 503 only when never posted; a posted one just drops the agent's copy", async () => {
   const fp = await loadFdPass();
   const dir = mkdtempSync(join(tmpdir(), "bj-time-"));
   const base = join(dir, "c");
@@ -365,17 +365,25 @@ test("posted timeouts are uncertain and only a never-posted request is retryable
     const posted = new Set(frames.map(({ msg }) => msg.id));
     for (const { fds } of frames) for (const fd of fds) fp.close(fd);
     expect(posted.size).toBe(8);
+    const answered: string[] = [];
     for (const [peer] of pairs) {
-      const response = Buffer.from(fp.recv(peer, 4096, 100)?.payload ?? []).toString();
+      const got = fp.recv(peer, 4096, 100);
+      // Every copy is closed by now, so a null (still open) would mean the agent leaked its fd.
+      expect(got).not.toBeNull();
+      const response = Buffer.from(got?.payload ?? []).toString();
+      // The owner may already be writing to a posted socket, so the agent must add no bytes: plain EOF.
+      if (response === "") continue;
       expect(response).toStartWith("HTTP/1.1 503");
       const { error } = JSON.parse(response.split("\r\n\r\n")[1] ?? "");
-      expect(error.code).toBe("service_unavailable");
-      expect(error).toMatchObject(
-        posted.has(error.requestId)
-          ? { reason: "outcome_unknown", retryable: false }
-          : { reason: "owner_handoff_timeout", retryable: true },
-      );
+      expect(error).toMatchObject({
+        code: "service_unavailable",
+        reason: "owner_handoff_timeout",
+        retryable: true,
+      });
+      expect(posted.has(error.requestId)).toBe(false);
+      answered.push(error.requestId);
     }
+    expect(answered.length).toBe(pairs.length - posted.size);
   } finally {
     client.bell.close();
     for (const [peer] of pairs) fp.close(peer);

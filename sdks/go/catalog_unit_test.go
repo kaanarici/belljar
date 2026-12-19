@@ -405,6 +405,19 @@ func TestEndpointValidationAndEgressSplit(t *testing.T) {
 	if !reflect.DeepEqual(egress, want) {
 		t.Fatalf("splitEgress = %#v, want %#v", egress, want)
 	}
+
+	// "*" means the public web, as in the TypeScript SDK; the daemon rejects it as an origin.
+	egress = splitEgress([]string{"*", " https://docs.example.com ", ""}, nil)
+	want = map[string]any{
+		"allowPublicInternet": true,
+		"allowedOrigins":      []string{"https://docs.example.com"},
+	}
+	if !reflect.DeepEqual(egress, want) {
+		t.Fatalf("splitEgress(*) = %#v, want %#v", egress, want)
+	}
+	if got := splitEgress([]string{"*"}, nil); !reflect.DeepEqual(got, map[string]any{"allowPublicInternet": true}) {
+		t.Fatalf("splitEgress([*]) = %#v", got)
+	}
 }
 
 func TestDaemonLaunchSpecOwnersAndProxyStrip(t *testing.T) {

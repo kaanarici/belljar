@@ -41,6 +41,8 @@ export interface AgentOptions {
   ownerEnv: Record<string, string | undefined>;
   daemon: CreateDaemonOptions;
   drainGraceMs?: number;
+  /** Accepted connections still waiting for a request head; past this, new ones get an immediate 503. */
+  maxPendingConnections?: number;
   onExit: () => void;
 }
 
@@ -164,6 +166,7 @@ class Front {
     private readonly owners: OwnerRegistry,
     private readonly httpPath: string,
     private readonly debug: Debug,
+    private readonly maxUnsettled = 256,
   ) {}
 
   start(): void {
@@ -173,6 +176,12 @@ class Front {
   readonly handlers: Bun.SocketHandler<FrontData> = {
     open: (s) => {
       // Listener `data` is one shared object, so each connection gets its own state here.
+      // Every unsettled socket is polled before auth, so idle clients past the cap would starve routing.
+      if (this.unsettled >= this.maxUnsettled) {
+        s.data = { settled: true };
+        void writeError(s, 503, "service_unavailable", "front_connections_full", 1_000);
+        return;
+      }
       s.data = {};
       this.unsettled += 1;
       // A single Bun data callback may contain a whole upload. Peek without consuming
@@ -372,7 +381,7 @@ export async function startAgent(options: AgentOptions): Promise<Agent> {
   );
   sweepAgentSockets(dir);
   const httpPath = join(dir, `g${process.pid}.h`);
-  const front = new Front(fp, owners, httpPath, debug);
+  const front = new Front(fp, owners, httpPath, debug, options.maxPendingConnections);
 
   // 1. The listener. Owners keep a copy, so after a crash the port and its accept queue survive.
   const inherited = await inheritListener(agentBase, owners, debug);
