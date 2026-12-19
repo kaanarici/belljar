@@ -26,6 +26,39 @@ export function redactSecrets<T>(value: T, vault: Contracts.SecretResolver | und
   return vault && vault.size > 0 ? mapStrings(value, (text) => vault.redact(text)) : value;
 }
 
+interface NetworkReceiptCursor {
+  readonly cursor: number;
+  readonly hasDirectSlice: boolean;
+}
+
+function captureNetworkReceiptCursor(control: Contracts.BrowserControl): NetworkReceiptCursor {
+  if (control.networkReceiptCursor && control.sliceNetworkReceipts) {
+    return { cursor: control.networkReceiptCursor(), hasDirectSlice: true };
+  }
+  const dropped = control.egressMeteringStats?.()?.droppedReceipts ?? 0;
+  return { cursor: dropped + control.networkReceipts().length, hasDirectSlice: false };
+}
+
+function sliceBatchNetworkReceipts(
+  control: Contracts.BrowserControl,
+  start: NetworkReceiptCursor,
+): { receipts: Contracts.NetworkReceipt[]; dropped: number } {
+  if (start.hasDirectSlice && control.sliceNetworkReceipts) {
+    const { receipts, dropped } = control.sliceNetworkReceipts(start.cursor);
+    return { receipts, dropped };
+  }
+  const all = control.networkReceipts();
+  const droppedNow = control.egressMeteringStats?.()?.droppedReceipts ?? 0;
+  const total = droppedNow + all.length;
+  if (start.cursor < droppedNow) {
+    return { receipts: all, dropped: droppedNow - start.cursor };
+  }
+  if (start.cursor > total) {
+    return { receipts: all, dropped: start.cursor - total };
+  }
+  return { receipts: all.slice(start.cursor - droppedNow), dropped: 0 };
+}
+
 function buildActReceiptFromBatch(
   batch: Contracts.BatchActionReceipt,
   step: Contracts.ActionStep,
@@ -124,7 +157,7 @@ export async function executeBatchCore(
   const env = { control, bridge, capture, options, ctx, humanize };
 
   await capture.ensureNetworkEnabled();
-  const netStartIdx = control.networkReceipts().length;
+  const netStart = captureNetworkReceiptCursor(control);
   const apiStartIdx = capture.getExchangeCount();
   const stepReceipts: Contracts.StepReceipt[] = [];
   let extracted: Record<string, unknown> | undefined;
@@ -182,9 +215,16 @@ export async function executeBatchCore(
   }
 
   const totalMs = Math.max(1, Math.round(performance.now() - batchStartPerf));
-  const allReceipts = control.networkReceipts();
-  const batchNetworkReceipts = allReceipts.slice(netStartIdx);
-  const batchApiExchanges = capture.getApiExchanges(apiStartIdx);
+  const { receipts: batchNetworkReceipts, dropped: droppedNetworkReceipts } = sliceBatchNetworkReceipts(
+    control,
+    netStart,
+  );
+  const { exchanges: batchApiExchanges, dropped: droppedApiExchanges } =
+    capture.getApiExchangesSince(apiStartIdx);
+  const evidenceGap =
+    droppedNetworkReceipts > 0 || droppedApiExchanges > 0
+      ? { droppedNetworkReceipts, droppedApiExchanges }
+      : undefined;
 
   const last = stepReceipts.at(-1);
   const batchOk = outcome === "ok" && stepReceipts.every((s) => s.ok);
@@ -208,6 +248,7 @@ export async function executeBatchCore(
     steps: stepReceipts,
     networkReceipts: batchNetworkReceipts,
     apiExchanges: batchApiExchanges,
+    ...(evidenceGap ? { evidenceGap } : {}),
     ...(extracted ? { extracted } : {}),
     ...(handoff ? { handoff } : {}),
   };

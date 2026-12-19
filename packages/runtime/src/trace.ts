@@ -61,6 +61,7 @@ export class TraceRecorder {
   private readonly now: () => number;
   private readonly redact?: (text: string) => string;
   private seq = 0;
+  private droppedExchanges = 0;
   private finalized = false;
 
   constructor(options: TraceRecorderOptions) {
@@ -132,6 +133,16 @@ export class TraceRecorder {
     });
   }
 
+  recordGap(gap: { readonly reason: "http_ring_overrun"; readonly dropped: number }): void {
+    if (!Number.isSafeInteger(gap.dropped) || gap.dropped <= 0) return;
+    this.droppedExchanges += gap.dropped;
+    this.push({
+      kind: "gap",
+      reason: gap.reason,
+      dropped: gap.dropped,
+    });
+  }
+
   /** Signs every preceding line; generates an ephemeral key when none is given. */
   finalize(privateKeyPem?: string): SignedTrace {
     if (this.finalized) throw new Error("Trace already finalized.");
@@ -155,6 +166,7 @@ export class TraceRecorder {
       entryCount: this.lines.length,
       sha256,
       publicKeyPem,
+      ...(this.droppedExchanges > 0 ? { droppedExchanges: this.droppedExchanges } : {}),
     };
   }
 

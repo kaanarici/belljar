@@ -64,11 +64,17 @@ export type TraceEntry =
       readonly responseBodyTruncated?: boolean;
       /** The page sent credentials (cookies or auth) with this request. */
       readonly credentialed?: boolean;
+    })
+  | (Stamped & {
+      readonly kind: "gap";
+      readonly reason: "http_ring_overrun";
+      readonly dropped: number;
     });
 
 export type TraceSnapshotEntry = Extract<TraceEntry, { kind: "snapshot" }>;
 export type TraceActionEntry = Extract<TraceEntry, { kind: "action" }>;
 export type TraceHttpEntry = Extract<TraceEntry, { kind: "http" }>;
+export type TraceGapEntry = Extract<TraceEntry, { kind: "gap" }>;
 
 export interface TraceSignature {
   readonly kind: "signature";
@@ -85,6 +91,8 @@ export interface SignedTrace {
   readonly entryCount: number;
   readonly sha256: string;
   readonly publicKeyPem: string;
+  /** Number of captured HTTP exchanges dropped before trace flush when the capture ring overran (omitted when 0). */
+  readonly droppedExchanges?: number;
 }
 
 export interface VerifiedTrace {

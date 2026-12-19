@@ -12,6 +12,8 @@ export interface SessionTraceOptions {
 
 export interface SessionTraceHandle {
   readonly recorder: TraceRecorder;
+  /** Number of HTTP exchanges evicted past the trace cursor before flush. */
+  readonly droppedExchanges: number;
   /** Ends recording, captures settled read-only JSON GETs, and signs (ephemeral key when none is given). */
   stop(privateKeyPem?: string): Promise<SignedTrace>;
 }
@@ -28,7 +30,12 @@ function isReplayableExchange(exchange: Contracts.CapturedApiExchange, credentia
   );
 }
 
-type Tracing = { recorder: TraceRecorder; exchangeCursor: number; credentialed: boolean };
+type Tracing = {
+  recorder: TraceRecorder;
+  exchangeCursor: number;
+  droppedExchanges: number;
+  credentialed: boolean;
+};
 
 /** The session's one active trace recording, if any. */
 export class SessionTracer {
@@ -63,11 +70,15 @@ export class SessionTracer {
     const tracing: Tracing = {
       recorder,
       exchangeCursor: this.capture.getExchangeCount(),
+      droppedExchanges: 0,
       credentialed: options.recordCredentialedGets === true,
     };
     this.#tracing = tracing;
     return {
       recorder,
+      get droppedExchanges(): number {
+        return tracing.droppedExchanges;
+      },
       stop: (privateKeyPem) =>
         base.withTurn(async () => {
           if (this.#tracing !== tracing) throw new Error("Trace recording already stopped");
@@ -80,15 +91,22 @@ export class SessionTracer {
   }
 
   /** Records exchanges captured since the last call, after the step that caused them. */
-  flush(): void {
+  flush(): { recorded: number; dropped: number } {
     const tracing = this.#tracing;
-    if (!tracing) return;
-    const fresh = this.capture.getApiExchanges(tracing.exchangeCursor);
-    tracing.exchangeCursor += fresh.length;
-    for (const exchange of fresh) {
+    if (!tracing) return { recorded: 0, dropped: 0 };
+    const { exchanges, nextCursor, dropped } = this.capture.getApiExchangesSince(tracing.exchangeCursor);
+    tracing.exchangeCursor = nextCursor;
+    if (dropped > 0) {
+      tracing.droppedExchanges += dropped;
+      tracing.recorder.recordGap({ reason: "http_ring_overrun", dropped });
+    }
+    let recorded = 0;
+    for (const exchange of exchanges) {
       if (!isReplayableExchange(exchange, tracing.credentialed)) continue;
       tracing.recorder.recordHttp({ ...exchange, ...(exchange.authRequired ? { credentialed: true } : {}) });
+      recorded += 1;
     }
+    return { recorded, dropped };
   }
 
   assertOff(op: string): void {

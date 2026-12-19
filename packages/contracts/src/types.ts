@@ -235,6 +235,10 @@ export interface BrowserControl {
   queryText(selector: string): Promise<string | null>;
   screenshot(): Promise<Uint8Array>;
   networkReceipts(): NetworkReceipt[];
+  /** Monotonic cursor for `networkReceipts()` so callers detect ring evictions instead of slicing a full ring. */
+  networkReceiptCursor?(): number;
+  /** Slices receipts recorded at or after `since`, reporting how many were evicted before the oldest retained item. */
+  sliceNetworkReceipts?(since: number): { receipts: NetworkReceipt[]; nextCursor: number; dropped: number };
   bytesByResourceType(): Record<ResourceType, number>;
   egressMeteringStats?(): EgressMeteringStats;
   getLastMainDocumentStatus?(): number | undefined;

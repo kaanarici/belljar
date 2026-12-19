@@ -381,6 +381,11 @@ export interface BatchActionReceipt extends ActionReceipt {
   steps: StepReceipt[];
   networkReceipts: NetworkReceipt[];
   apiExchanges: CapturedApiExchange[];
+  /** Present when an evidence ring evicted entries past the batch start cursor (receipt lists are incomplete). */
+  evidenceGap?: {
+    droppedNetworkReceipts: number;
+    droppedApiExchanges: number;
+  };
   extracted?: Record<string, unknown>;
   handoff?: HandoffDetection;
   snapshot?: PageSnapshot;

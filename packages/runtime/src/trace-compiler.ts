@@ -147,7 +147,7 @@ function replayableUrl(url: string, seq: number): string {
 }
 
 function compileEntry(entry: Trace.TraceEntry, options: CompileTraceOptions): CompiledStep | undefined {
-  if (entry.kind === "snapshot") return undefined;
+  if (entry.kind === "snapshot" || entry.kind === "gap") return undefined;
   if (entry.kind === "http") return compileHttp(entry);
   if (entry.kind === "navigate") {
     return {

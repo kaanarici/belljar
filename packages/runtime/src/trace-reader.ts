@@ -46,6 +46,9 @@ const SHAPES: Readonly<Record<string, { req: FieldSpec; opt?: FieldSpec }>> = {
       credentialed: "boolean",
     },
   },
+  gap: {
+    req: { ...STAMP, reason: "string", dropped: "number" },
+  },
   signature: {
     req: { entryCount: "number", sha256: "string", algorithm: "string", signatureBase64: "string" },
     opt: { publicKeyPem: "string" },
@@ -123,6 +126,14 @@ function isEntry(v: Record<string, unknown>): v is Record<string, unknown> & Tra
           typeof req.method === "string" &&
           typeof req.url === "string" &&
           typeof req.status === "number"))
+    );
+  }
+  if (v.kind === "gap") {
+    return (
+      v.reason === "http_ring_overrun" &&
+      typeof v.dropped === "number" &&
+      Number.isSafeInteger(v.dropped) &&
+      v.dropped > 0
     );
   }
   return v.kind === "navigate" || v.kind === "snapshot" || v.kind === "http";

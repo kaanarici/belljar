@@ -433,6 +433,19 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     return this.#state.cdpReceipts.toArray();
   }
 
+  networkReceiptCursor(): number {
+    return this.#state.cdpReceipts.total;
+  }
+
+  sliceNetworkReceipts(since: number): {
+    receipts: Contracts.NetworkReceipt[];
+    nextCursor: number;
+    dropped: number;
+  } {
+    const { items, nextCursor, dropped } = this.#state.cdpReceipts.sliceSince(since);
+    return { receipts: items, nextCursor, dropped };
+  }
+
   bytesByResourceType(): Record<Contracts.ResourceType, number> {
     if (this.#state.broker.getTotalBytes() > 0) {
       return this.#state.broker.getBytesByResourceType();

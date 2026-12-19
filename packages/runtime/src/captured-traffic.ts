@@ -46,6 +46,11 @@ export type CapturedExchangeMeta = ExchangeMeta;
 
 /** A captured exchange tagged with the CDP resource type of the request that produced it. */
 export type ObservedApiExchange = CapturedApiExchange & { resourceType: string };
+export interface ExchangeSlice {
+  readonly exchanges: CapturedApiExchange[];
+  readonly nextCursor: number;
+  readonly dropped: number;
+}
 
 /** Synchronous request lifecycle view for positive-evidence settlement (includes in-flight and failed). */
 export interface ObservedRequestOutcome {
@@ -214,9 +219,17 @@ export class CapturedTraffic {
   }
 
   sliceExchanges(sinceIndex = 0): CapturedApiExchange[] {
-    const normalized = Number.isFinite(sinceIndex) ? Math.floor(sinceIndex) : 0;
-    const localIdx = Math.max(0, normalized - this.evictedCount);
-    return this.exchanges.slice(localIdx);
+    return this.sliceExchangesWithGap(sinceIndex).exchanges;
+  }
+
+  sliceExchangesWithGap(sinceIndex = 0): ExchangeSlice {
+    const cursor = Number.isFinite(sinceIndex) ? Math.max(0, Math.floor(sinceIndex)) : 0;
+    const total = this.totalCapturedCount;
+    if (cursor < this.evictedCount || cursor > total) {
+      const dropped = cursor < this.evictedCount ? this.evictedCount - cursor : cursor - total;
+      return { exchanges: this.exchanges.slice(), nextCursor: total, dropped };
+    }
+    return { exchanges: this.exchanges.slice(cursor - this.evictedCount), nextCursor: total, dropped: 0 };
   }
 
   observedSince(sinceSeq: number): ObservedApiExchange[] {

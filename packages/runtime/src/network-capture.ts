@@ -6,6 +6,7 @@ import type { CapturedApiExchange, DownloadReceipt } from "@belljar/contracts";
 import {
   CapturedTraffic,
   type CapturedTrafficOptions,
+  type ExchangeSlice,
   type ObservedApiExchange,
   type ObservedRequestOutcome,
   STREAMING_CONTENT_TYPE_PATTERN,
@@ -229,16 +230,16 @@ export class NetworkCapture {
   getApiExchanges(sinceIndex = 0): CapturedApiExchange[] {
     return this.traffic.sliceExchanges(sinceIndex);
   }
-
+  getApiExchangesSince(sinceIndex = 0): ExchangeSlice {
+    return this.traffic.sliceExchangesWithGap(sinceIndex);
+  }
   /** Exchanges whose request started after `sinceSeq` (an action mark), with their real resource type. */
   getObservedExchangesSince(sinceSeq: number): ObservedApiExchange[] {
     return this.traffic.observedSince(sinceSeq);
   }
-
   getExchangeCount(): number {
     return this.traffic.totalCapturedCount;
   }
-
   getDownloads(): DownloadReceipt[] {
     return [...this.completedDownloads];
   }
@@ -257,10 +258,7 @@ export class NetworkCapture {
       });
     } catch {
       await this.bridge
-        .send("Page.setDownloadBehavior", {
-          behavior: "allow",
-          downloadPath: dir,
-        })
+        .send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: dir })
         .catch(() => {});
     }
     this.downloadsEnabled = true;
@@ -269,9 +267,7 @@ export class NetworkCapture {
 
   async waitForDownload(timeoutMs = 10_000, sinceCount = 0): Promise<DownloadReceipt> {
     const existing = this.completedDownloads[sinceCount];
-    if (existing) {
-      return existing;
-    }
+    if (existing) return existing;
     return new Promise<DownloadReceipt>((resolve, reject) => {
       const timer = setTimeout(() => {
         const idx = this.downloadWaiters.findIndex((w) => w.resolve === resolve);
