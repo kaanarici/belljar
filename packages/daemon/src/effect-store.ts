@@ -234,7 +234,6 @@ export class EffectStream {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw storageError(error, "list stream");
       }
       if (names.length > 0) this.#checkTuple(false);
-      this.#opened = true;
       this.#readFrom();
       if (names.length > this.#seq) {
         throw new EffectStoreError(
@@ -242,6 +241,7 @@ export class EffectStream {
           `${this.dir}: ${names.length} records but contiguous tip ${this.#seq}`,
         );
       }
+      this.#opened = true;
       return this.#steps;
     }
     this.#readFrom();
@@ -299,10 +299,22 @@ export class EffectStream {
   }
 
   #apply(rec: StreamRecord, bytes: Uint8Array): void {
+    if (rec.schema !== RECORD_SCHEMA || rec.seq !== this.#seq + 1 || rec.pred !== this.#digest) {
+      throw new EffectStoreError("stream_corrupt", `${this.dir}/${slotName(this.#seq + 1)} breaks the chain`);
+    }
     const payload = this.#payload(rec);
-    this.#seq = rec.seq;
-    this.#digest = digestOf(bytes);
-    if (rec.kind === "prepare" && rec.prepare) {
+    const nextDigest = digestOf(bytes);
+    if (rec.kind === "prepare") {
+      if (
+        !rec.prepare ||
+        typeof rec.prepare.key !== "string" ||
+        typeof rec.prepare.arg !== "string" ||
+        !rec.prepare.delegation ||
+        typeof rec.prepare.delegation.owner !== "string" ||
+        typeof rec.prepare.delegation.inc !== "number"
+      ) {
+        throw new EffectStoreError("stream_corrupt", `prepare at ${rec.seq} has invalid prepare body`);
+      }
       const { key, arg, delegation } = rec.prepare;
       this.#steps.set(key, {
         key,
@@ -312,10 +324,18 @@ export class EffectStream {
         owner: delegation.owner,
         inc: delegation.inc,
       });
+      this.#seq = rec.seq;
+      this.#digest = nextDigest;
       return;
     }
-    const key = rec.confirm?.key ?? rec.settle?.key ?? rec.ref?.key;
-    const step = key === undefined ? undefined : this.#steps.get(key);
+    let key: string | undefined;
+    if (rec.kind === "confirm") key = rec.confirm?.key;
+    else if (rec.kind === "aborted_before_dispatch") key = rec.ref?.key;
+    else if (rec.kind === "settle") key = rec.settle?.key;
+    else {
+      throw new EffectStoreError("stream_corrupt", `unknown record kind "${String(rec.kind)}" at ${rec.seq}`);
+    }
+    const step = typeof key === "string" ? this.#steps.get(key) : undefined;
     if (step?.state !== "pending") {
       throw new EffectStoreError("stream_corrupt", `${rec.kind} at ${rec.seq} has no pending step`);
     }
@@ -332,6 +352,8 @@ export class EffectStream {
       step.applied = rec.settle?.applied === true;
       step.proof = String(payload.proof ?? "");
     }
+    this.#seq = rec.seq;
+    this.#digest = nextDigest;
   }
 
   pending(): StepView | undefined {
