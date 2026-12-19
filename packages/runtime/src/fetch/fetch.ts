@@ -262,7 +262,9 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}):
           detail: "invalid_redirect_location",
         });
       }
-      if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+      // Fetch spec: 303 turns any method but GET and HEAD into a bodiless GET; 301/302 only do so for POST.
+      const seeOther = res.status === 303 && method !== "GET" && method !== "HEAD";
+      if (seeOther || ((res.status === 301 || res.status === 302) && method === "POST")) {
         method = "GET";
         body = undefined;
         dropHdrs(baseHeaders, (k) => BODY_HEADERS.has(k));

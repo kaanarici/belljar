@@ -140,7 +140,13 @@ async function commitUpload(
     throw error;
   }
   const path = join(dir, filename);
-  renameSync(partial, path);
+  try {
+    renameSync(partial, path);
+  } catch (error) {
+    // A failed commit (EXDEV, I/O) must not strand a full partial outside the counted directory.
+    rmSync(partial, { force: true });
+    throw error;
+  }
   return { uploadId: randomUUID(), filename, path, ...written };
 }
 

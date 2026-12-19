@@ -1,18 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { debuglog } from "node:util";
 import type {
   RecordingManifest,
   RecordingTabTimeline,
@@ -32,6 +20,7 @@ import {
   type RecordedVideoFrame,
   RecordingExportError,
 } from "./recording-export.ts";
+import { createRecordingTempDir, removeRecordingTempDir } from "./recording-temp.ts";
 
 /** `signal` cancels the encode (the daemon passes the HTTP request's). */
 export interface RecordingVideoExportOptions extends RecordingVideoOptions {
@@ -40,68 +29,6 @@ export interface RecordingVideoExportOptions extends RecordingVideoOptions {
 
 const DEFAULT_MAX_FRAMES = 120;
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
-
-function ownerAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // Lack of permission or an uncertain result is never evidence of death.
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
-const UNOWNED_TTL_MS = 24 * 60 * 60 * 1000;
-
-/** Best effort at boot. Only the creating user may reclaim a recording directory. */
-export function sweepStaleRecordingDirs(baseDir = tmpdir(), isAlive = ownerAlive): number {
-  let removed = 0;
-  let names: string[];
-  try {
-    if (!lstatSync(baseDir).isDirectory()) return 0;
-    names = readdirSync(baseDir);
-  } catch {
-    return 0;
-  }
-  const uid = process.getuid?.();
-  for (const name of names) {
-    if (!name.startsWith("belljar-rec-")) continue;
-    try {
-      const dir = join(baseDir, name);
-      const stat = lstatSync(dir);
-      if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid)) continue;
-      const path = join(dir, ".owner");
-      const stamp = lstatSync(path, { throwIfNoEntry: false });
-      if (stamp && (!stamp.isFile() || stamp.size > 1024)) continue;
-      const pid = stamp && recordingPid(readFileSync(path, "utf8"));
-      if (pid ? isAlive(pid) : Date.now() - stat.mtimeMs < UNOWNED_TTL_MS) continue;
-      rmSync(dir, { recursive: true });
-      removed++;
-    } catch (error) {
-      debuglog("belljar")("Recording sweep skipped %s: %s", name, String(error));
-    }
-  }
-  return removed;
-}
-
-function recordingPid(json: string): number | undefined {
-  try {
-    const owner: unknown = JSON.parse(json);
-    if (
-      owner &&
-      typeof owner === "object" &&
-      "pid" in owner &&
-      typeof owner.pid === "number" &&
-      Number.isSafeInteger(owner.pid) &&
-      owner.pid > 0
-    )
-      return owner.pid;
-  } catch {
-    // A partial write follows the same grace period as a missing stamp.
-    return undefined;
-  }
-  return undefined;
-}
 
 function computeManifestSha256(
   recordingId: string,
@@ -194,10 +121,14 @@ export class HeadlessScreencastRecorder {
     }
 
     this.cleanupTempDir();
-    this.recordingId = randomUUID();
-    this.tempDir = mkdtempSync(join(tmpdir(), "belljar-rec-"));
+    // Per attempt: a stop and restart while this attach is pending must not let it touch the next attempt.
+    const recordingId = randomUUID();
+    const startedAtMs = Date.now();
+    const tempDir = createRecordingTempDir(recordingId, startedAtMs);
+    this.recordingId = recordingId;
+    this.tempDir = tempDir;
     this.exportedDir = undefined;
-    this.startedAtMs = Date.now();
+    this.startedAtMs = startedAtMs;
     this.stoppedAtMs = undefined;
     this.maxFrames = Math.max(1, options.maxFrames ?? DEFAULT_MAX_FRAMES);
     this.maxBytes = Math.max(1024, options.maxBytes ?? DEFAULT_MAX_BYTES);
@@ -209,21 +140,22 @@ export class HeadlessScreencastRecorder {
     this.tabs.clear();
 
     this.active = true;
+    const current = () => this.recordingId === recordingId;
     let detach: () => void;
     try {
-      writeFileSync(
-        join(this.tempDir, ".owner"),
-        JSON.stringify({ pid: process.pid, startedAtMs: this.startedAtMs }),
-        { mode: 0o600, flag: "wx" },
-      );
-      detach = await this.screencast.addFrameListener((frame) => this.saveFrame(frame));
+      detach = await this.screencast.addFrameListener((frame) => {
+        if (current()) this.saveFrame(frame);
+      });
     } catch (error) {
-      this.active = false;
-      this.cleanupTempDir();
+      if (current()) {
+        this.active = false;
+        this.cleanupTempDir();
+      } else removeRecordingTempDir(tempDir);
       throw startError(error);
     }
-    // stop() or close() ran while the stream was starting.
-    if (!this.active) detach();
+    // stop(), close() or a later start() ran while the stream was starting; stop() returned this attempt's
+    // final manifest, and the result here describes the recorder's current state.
+    if (!this.active || !current()) detach();
     else this.unsubscribe = detach;
     return this.manifest();
   }
@@ -400,13 +332,7 @@ export class HeadlessScreencastRecorder {
   }
 
   private cleanupTempDir(): void {
-    if (this.tempDir && existsSync(this.tempDir)) {
-      try {
-        rmSync(this.tempDir, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
-    }
+    if (this.tempDir) removeRecordingTempDir(this.tempDir);
     this.tempDir = null;
   }
 

@@ -127,6 +127,37 @@ describe("SharedScreencast", () => {
     }
   });
 
+  for (const order of ["one-shot read first", "viewer capture first"] as const)
+    test(`a one-shot frame read cannot leave a joining viewer blank (${order})`, async () => {
+      const fake = fakeBridge();
+      const shared = new SharedScreencast(fake.bridge, { settleDelayMs: 0 });
+      const captures: Array<PromiseWithResolvers<Record<string, unknown>>> = [];
+      fake.replies["Page.captureScreenshot"] = () => {
+        const capture = Promise.withResolvers<Record<string, unknown>>();
+        captures.push(capture);
+        return capture.promise;
+      };
+      const viewer = recordingSink();
+      try {
+        await shared.addSink(viewer.sink, 60_000);
+        await flush();
+        const read = shared.frame();
+        await flush();
+        const [forViewer, forRead] = captures;
+        if (!forViewer || !forRead) throw new Error("both captures should be in flight");
+        const [first, second] = order === "one-shot read first" ? [forRead, forViewer] : [forViewer, forRead];
+        first.resolve({ data: "first" });
+        await flush();
+        second.resolve({ data: "second" });
+        await flush();
+        expect((await read)?.data).toBe("first");
+        expect(viewer.chunks).toHaveLength(1);
+        expect(viewer.chunks[0]).toContain('"data":"first"');
+      } finally {
+        await shared.close();
+      }
+    });
+
   test("one underlying stream for many subscribers; only the last leaving stops it", async () => {
     const fake = fakeBridge();
     const shared = new SharedScreencast(fake.bridge, { settleDelayMs: 0 });

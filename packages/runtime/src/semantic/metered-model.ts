@@ -69,9 +69,11 @@ type Reservation = { readonly microUsd: number; readonly tokens: number; readonl
 
 /** Largest completion count with est*promptRate + n*completionRate <= ceiling micro-USD, exactly. */
 function affordableCompletion(ceiling: number, est: number, pricing: ModelPricing): number {
-  if (pricing.completionPerMillionMicroUsd === 0) return Number.POSITIVE_INFINITY;
+  // The prompt alone must fit first: a free completion rate cannot make an unaffordable prompt affordable.
   const room = BigInt(ceiling) * 1_000_000n - BigInt(est) * BigInt(pricing.promptPerMillionMicroUsd);
-  return room < 0n ? -1 : Number(room / BigInt(pricing.completionPerMillionMicroUsd));
+  if (room < 0n) return -1;
+  if (pricing.completionPerMillionMicroUsd === 0) return Number.POSITIVE_INFINITY;
+  return Number(room / BigInt(pricing.completionPerMillionMicroUsd));
 }
 
 const refuse = (limit: "tokens" | "micro_usd", requested: number, remaining?: number, cap?: number) =>

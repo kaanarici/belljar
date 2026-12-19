@@ -353,9 +353,13 @@ test("Linux identity comes from /proc/<pid>/stat starttime plus btime, with no p
   expect(await sameProcess(root.dir, ownerAt(born + 200), probe)).toBe(false);
   writeStat("Z", 12_345);
   expect(await sameProcess(root.dir, ownerAt(born + 200), probe)).toBe(false);
+  // A missing /proc entry for a pid that still answers kill(pid, 0) is uncertainty, not death.
   rmSync(join(proc, String(process.pid), "stat"));
-  expect(await probe(process.pid)).toBe("gone");
-  expect(await sameProcess(root.dir, ownerAt(born + 200), probe)).toBe(false);
+  expect(await probe(process.pid)).toBe("unknown");
+  expect(await sameProcess(root.dir, ownerAt(born + 200), probe)).toBe(true);
+  const exited = (pid: number) =>
+    readProcessStart(pid, { platform: "linux", procRoot: proc, exists: () => false });
+  expect(await exited(process.pid)).toBe("gone");
   // An unreadable boot time keeps the live pid rather than burying it.
   writeStat("S", 12_345);
   writeFileSync(join(proc, "stat"), "cpu 1 2 3\n");

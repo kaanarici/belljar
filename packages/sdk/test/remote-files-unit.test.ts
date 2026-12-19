@@ -46,3 +46,55 @@ test("an in-memory remote download under the limit keeps its bytes and sha256", 
   expect(file.sha256).toBe(createHash("sha256").update(expected).digest("hex"));
   expect(Buffer.from(file.data ?? new Uint8Array()).equals(Buffer.from(expected))).toBe(true);
 });
+
+/** A lease whose download is exactly these chunks, with an optional Content-Length. */
+function leaseOf(parts: Uint8Array[], contentLength?: number) {
+  const queue = [...parts];
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const next = queue.shift();
+      if (next) controller.enqueue(next);
+      else controller.close();
+    },
+  });
+  const headers: Record<string, string> = { "content-type": "application/octet-stream" };
+  if (contentLength !== undefined) headers["content-length"] = String(contentLength);
+  return { leaseRequest: async () => new Response(body, { headers }) } as unknown as RemoteBrowserControl;
+}
+
+const distinct = (sizes: number[]) => sizes.map((n, i) => new Uint8Array(n).fill(i + 1));
+const joined = (parts: Uint8Array[]) => Buffer.concat(parts);
+
+for (const declared of [false, true])
+  test(`distinct chunks with a short last chunk keep exact bytes (Content-Length ${declared})`, async () => {
+    const parts = distinct([70_000, 65_536, 200_000, 13]);
+    const expected = joined(parts);
+    const file = await downloadRemoteFile(
+      leaseOf(parts, declared ? expected.byteLength : undefined),
+      "mixed.bin",
+    );
+    expect(file.bytes).toBe(expected.byteLength);
+    expect(file.data?.byteLength).toBe(expected.byteLength);
+    expect(Buffer.from(file.data ?? new Uint8Array()).equals(expected)).toBe(true);
+    expect(file.sha256).toBe(createHash("sha256").update(expected).digest("hex"));
+  });
+
+test("exactly the limit is accepted and one byte over is refused", async () => {
+  const limit = WIRE_LIMITS.MAX_UPLOAD_BYTES;
+  const at = await downloadRemoteFile(
+    leaseOf([new Uint8Array(limit - 1).fill(3), new Uint8Array(1)]),
+    "at.bin",
+  );
+  expect(at.bytes).toBe(limit);
+  expect(at.data?.byteLength).toBe(limit);
+  expect(at.data?.[limit - 2]).toBe(3);
+  const over = await downloadRemoteFile(
+    leaseOf([new Uint8Array(limit), new Uint8Array(1)]),
+    "over.bin",
+  ).catch((e: unknown) => e);
+  expect((over as CatalogOpError).reason).toBe("download_too_large");
+  const declaredOver = await downloadRemoteFile(leaseOf([], limit + 1), "declared.bin").catch(
+    (e: unknown) => e,
+  );
+  expect((declaredOver as CatalogOpError).reason).toBe("download_too_large");
+});

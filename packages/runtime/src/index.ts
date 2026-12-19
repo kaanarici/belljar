@@ -151,7 +151,6 @@ export {
   signPreparedReceiptEvidence,
   verifyReceipt,
 } from "./receipts.ts";
-export { sweepStaleRecordingDirs } from "./recorder.ts";
 export {
   concatList,
   type EncodeRecordingVideoInput,
@@ -160,6 +159,7 @@ export {
   RecordingExportError,
   type RecordingExportErrorCode,
 } from "./recording-export.ts";
+export { sweepStaleRecordingDirs } from "./recording-temp.ts";
 export { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 export { executeSandboxedScript } from "./script.ts";
 export {

@@ -43,25 +43,33 @@ export async function downloadRemoteFile(
   }
   const tooLarge = () =>
     new CatalogOpError("payload_too_large", "download_too_large", "Pass destPath to stream it to disk");
+  const limit = WIRE_LIMITS.MAX_UPLOAD_BYTES;
   const declared = Number(res.headers.get("content-length") ?? Number.NaN);
-  if (declared > WIRE_LIMITS.MAX_UPLOAD_BYTES) {
+  if (declared > limit) {
     await res.body
       ?.cancel()
       .catch((e: unknown) => debuglog("belljar")(`download: cancel failed: ${String(e)}`));
     throw tooLarge();
   }
-  // Count every chunk: a chunked reply (no Content-Length) must not be buffered past the limit either.
-  const chunks: Uint8Array[] = [];
+  // One destination sized to the declared length (or grown by doubling), never past the limit. Every chunk
+  // is counted first: a chunked reply (no Content-Length) must not be buffered past the limit either.
+  let data = new Uint8Array(Number.isSafeInteger(declared) && declared >= 0 ? declared : 64 * 1024);
   const hash = createHash("sha256");
   let bytes = 0;
   // Leaving the loop early cancels the body, so the rest is never pulled.
   for await (const chunk of res.body ?? []) {
-    bytes += chunk.byteLength;
-    if (bytes > WIRE_LIMITS.MAX_UPLOAD_BYTES) throw tooLarge();
+    const end = bytes + chunk.byteLength;
+    if (end > limit) throw tooLarge();
+    if (end > data.byteLength) {
+      const grown = new Uint8Array(Math.min(limit, Math.max(end, data.byteLength * 2)));
+      grown.set(data.subarray(0, bytes));
+      data = grown;
+    }
+    data.set(chunk, bytes);
     hash.update(chunk);
-    chunks.push(chunk);
+    bytes = end;
   }
-  return { filename: name, bytes, sha256: hash.digest("hex"), data: new Uint8Array(Buffer.concat(chunks)) };
+  return { filename: name, bytes, sha256: hash.digest("hex"), data: data.subarray(0, bytes) };
 }
 
 /** Streams bytes or a local file to the lease as `application/octet-stream` (up to `MAX_UPLOAD_BYTES`). */

@@ -47,13 +47,28 @@ export function parseBootTimeMs(procStat: string): number | undefined {
   return Number.isSafeInteger(sec) && sec > 0 ? sec * 1000 : undefined;
 }
 
+/** False only on `ESRCH`: a permission error or anything else is no evidence that the process exited. */
+export function pidExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
 /**
  * Linux reads `/proc` with plain fs (slim images ship no `ps`; USER_HZ is 100 on every mainstream arch).
  * Elsewhere `/bin/ps` runs asynchronously so the agent's accept loop never blocks on it.
  */
 export async function readProcessStart(
   pid: number,
-  opts: { platform?: NodeJS.Platform; procRoot?: string; ps?: string } = {},
+  opts: {
+    platform?: NodeJS.Platform;
+    procRoot?: string;
+    ps?: string;
+    exists?: (pid: number) => boolean;
+  } = {},
 ): Promise<ProcessStart> {
   const unknown = (e: unknown): null => {
     debuglog("belljar")(`owner: process ${pid} identity unreadable: ${String(e)}`);
@@ -62,9 +77,12 @@ export async function readProcessStart(
   if ((opts.platform ?? process.platform) === "linux") {
     const root = opts.procRoot ?? "/proc";
     const stat = await readFile(join(root, String(pid), "stat"), "utf8").catch((e: NodeJS.ErrnoException) =>
-      e.code === "ENOENT" || e.code === "ESRCH" ? "gone" : unknown(e),
+      e.code === "ENOENT" || e.code === "ESRCH" ? "missing" : unknown(e),
     );
-    if (stat === "gone" || stat === null) return stat ?? "unknown";
+    // A missing entry proves nothing while the pid still answers (an absent or partial /proc mount);
+    // only ESRCH from the pid itself is evidence of exit.
+    if (stat === "missing") return (opts.exists ?? pidExists)(pid) ? "unknown" : "gone";
+    if (stat === null) return "unknown";
     const boot = await readFile(join(root, "stat"), "utf8").catch(unknown);
     const bootMs = boot === null ? undefined : parseBootTimeMs(boot);
     return bootMs === undefined ? "unknown" : parseProcStat(stat, bootMs);

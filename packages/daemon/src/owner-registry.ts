@@ -13,6 +13,7 @@ import {
   type OwnerRecord,
   type ProcessProbe,
   type ProcessStart,
+  pidExists,
   readOwnerRecords,
   readProcessStart,
   readTombstone,
@@ -66,12 +67,7 @@ export function askListener(peer: ControlClient): { fd: number; origin: string }
 // kept: wrongly burying a live session deletes its sockets, while a dead one is still caught by kill(pid, 0).
 export async function sameProcess(dir: string, record: OwnerRecord, probe: ProcessProbe): Promise<boolean> {
   const { pid, slot } = record;
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-  }
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !pidExists(pid)) return false;
   const stamp = record.startedAtMs ?? statSync(join(dir, `${slot}.json`), { throwIfNoEntry: false })?.mtimeMs;
   if (!stamp) return false;
   const start = await probe(pid).catch((): ProcessStart => "unknown");
@@ -85,6 +81,8 @@ export class OwnerRegistry {
   private nextScan = 0;
   private readonly starting = new Set<string>();
   private readonly unreachable = new Map<string, OwnerRecord>();
+  /** Bumped when a slot is adopted or finalized, so a probe started earlier cannot act on stale state. */
+  private readonly generations = new Map<string, number>();
   private readonly owners = new Map<string, Owner>();
   private readonly byLease = new Map<string, Owner>();
   private readonly byKey = new Map<string, Owner>();
@@ -216,6 +214,19 @@ export class OwnerRegistry {
     this.goneLeases.remember(entry);
     this.endedKeys.remember(entry);
     this.unreachable.delete(t.slot);
+    this.advance(t.slot);
+  }
+
+  private generation(slot: string): number {
+    return this.generations.get(slot) ?? 0;
+  }
+
+  private advance(slot: string): void {
+    const next = this.generation(slot) + 1;
+    this.generations.delete(slot);
+    this.generations.set(slot, next);
+    // Old entries only fence probes that are long finished; keep the map bounded.
+    if (this.generations.size > 8192) this.generations.delete(this.generations.keys().next().value as string);
   }
 
   private forget(owner: Owner, lost: boolean): void {
@@ -345,6 +356,7 @@ export class OwnerRegistry {
     owner = { slot, record, client, tickets, ended: false, list };
     if (record.retired) this.bury({ ...record, reason: "ended" }, this.unreachable.has(slot));
     this.unreachable.delete(slot);
+    this.advance(slot);
     this.owners.set(slot, owner);
     if (record.leaseId) this.byLease.set(record.leaseId, owner);
     if (record.createKey) this.byKey.set(record.createKey, owner);
@@ -368,15 +380,20 @@ export class OwnerRegistry {
     const records = new Map(this.unreachable);
     // During stop, live owners are already draining. Never re-adopt one from a stale disk snapshot.
     if (!this.stopping) for (const rec of readOwnerRecords(this.dir)) records.set(rec.slot, rec);
+    // Sampled with the snapshot: a slot adopted or finalized after this point is no longer ours to decide.
+    const sampled = new Map(Array.from(records.keys(), (slot) => [slot, this.generation(slot)]));
+    const stale = (slot: string) => this.generation(slot) !== sampled.get(slot);
     const adopt = async (rec: OwnerRecord) => {
-      if (this.owners.has(rec.slot) || this.starting.has(rec.slot)) return;
+      if (this.owners.has(rec.slot) || this.starting.has(rec.slot) || stale(rec.slot)) return;
       try {
         await this.connect(rec.slot);
         adopted += 1;
       } catch (error) {
         this.debug("owner_unreachable", { slot: rec.slot, silent: error instanceof OwnerSilent });
-        if (error instanceof OwnerSilent || (await sameProcess(this.dir, rec, this.probe)))
-          this.unreachable.set(rec.slot, rec);
+        if (stale(rec.slot)) return;
+        const alive = error instanceof OwnerSilent || (await sameProcess(this.dir, rec, this.probe));
+        if (stale(rec.slot)) return;
+        if (alive) this.unreachable.set(rec.slot, rec);
         else this.finishRecord(rec, true);
       }
     };

@@ -110,6 +110,7 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
         `model call aborted before dispatch: ${describe(signal.reason)}`,
       );
     const deadline = AbortSignal.timeout(timeoutMs);
+    const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
     let res: Response;
     try {
       res = await doFetch(endpoint, {
@@ -125,12 +126,13 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
           temperature: 0,
           ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
         }),
-        signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+        signal: combined,
       });
     } catch (error) {
       // Only a failure to connect proves the request never reached the provider. A timeout or abort after
-      // dispatch may still be billed for a full generation, so it settles the whole reservation.
-      const billing = neverSent(error) ? undefined : {};
+      // dispatch may still be billed for a full generation, so it settles the whole reservation. The abort is
+      // checked first: a propagated abort reason can carry a connect code from some other operation.
+      const billing = !combined.aborted && neverSent(error) ? undefined : {};
       throw new SemanticError(
         "model_unavailable",
         `model ${endpoint} unreachable: ${describe(error)}`,

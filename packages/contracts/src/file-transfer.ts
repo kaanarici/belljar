@@ -10,7 +10,7 @@ import {
   renameSync,
   rmSync,
 } from "node:fs";
-import { open } from "node:fs/promises";
+import { type FileHandle, open } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { debuglog } from "node:util";
 import { WIRE_LIMITS } from "./http-types.ts";
@@ -67,7 +67,7 @@ export async function writePrivateFile(
       bytes += chunk.byteLength;
       if (bytes > maxBytes) throw new FileTooLargeError(maxBytes);
       hash.update(chunk);
-      await file.write(chunk);
+      await writeFully(file, chunk);
     }
     await file.close();
   } catch (error) {
@@ -76,6 +76,16 @@ export async function writePrivateFile(
     throw error;
   }
   return { bytes, sha256: hash.digest("hex") };
+}
+
+/** `write` may store fewer bytes than asked; the receipt attests every byte, so write the rest too. */
+async function writeFully(file: FileHandle, chunk: Uint8Array): Promise<void> {
+  for (let done = 0; done < chunk.byteLength; ) {
+    const { bytesWritten } = await file.write(chunk, done, chunk.byteLength - done);
+    if (bytesWritten <= 0)
+      throw new Error(`file write made no progress at byte ${done} of ${chunk.byteLength}`);
+    done += bytesWritten;
+  }
 }
 
 /**

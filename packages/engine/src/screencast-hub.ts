@@ -22,17 +22,8 @@ import {
   wrapSinkWithEnd,
 } from "./sse-sink.ts";
 
-export {
-  extractRequestToken,
-  MAX_SCREENCAST_SUBSCRIBERS,
-  type ScreencastBridge,
-  type ScreencastFrame,
-  type ScreencastFrameListener,
-  type ScreencastSinkHandle,
-  type ScreencastSinkOptions,
-  ScreencastSubscriberLimitError,
-  type ScreencastViewerMeta,
-};
+export type { ScreencastBridge, ScreencastFrame, ScreencastFrameListener };
+export { extractRequestToken, MAX_SCREENCAST_SUBSCRIBERS, ScreencastSubscriberLimitError };
 
 export interface ScreencastHubOptions {
   handle: ScreencastBridge;
@@ -429,7 +420,10 @@ export class SharedScreencast {
   async frame(): Promise<ScreencastFrame | null> {
     if (this.#closed) return null;
     const hub = (await this.#hub?.catch(onFailure("hub startup"))) ?? this.#createHub();
-    return hub.latestFrame ?? (await hub.captureOnDemand()) ?? hub.latestFrame;
+    const captured = hub.latestFrame ? null : await hub.captureOnDemand();
+    // A viewer that joined meanwhile waits on its own capture, which now yields to this one: deliver it.
+    if (captured && hub.activeViewers) hub.broadcastFrame(captured);
+    return captured ?? hub.latestFrame;
   }
 
   removeViewersMatching(predicate: (meta: ScreencastViewerMeta) => boolean): void {
