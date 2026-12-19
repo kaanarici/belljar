@@ -73,7 +73,9 @@ export interface FetchPageResult {
 }
 
 const VALID_FORMATS = new Set<string>(["markdown", "text", "html", "json"]);
-const STRIP_CROSS_ORIGIN = new Set(["authorization", "cookie", "proxy-authorization"]);
+/** The only caller headers that follow a redirect to another origin; any other may carry a credential. */
+const CROSS_ORIGIN_SAFE = new Set(["accept", "accept-language", "accept-encoding", "user-agent"]);
+const BODY_HEADERS = new Set(["content-type", "content-length"]);
 
 const firstHdr = (v: string | string[] | undefined): string => (Array.isArray(v) ? (v[0] ?? "") : (v ?? ""));
 const dropHdrs = (h: Record<string, string>, fn: (lower: string) => boolean): void => {
@@ -260,13 +262,14 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}):
           detail: "invalid_redirect_location",
         });
       }
-      if (canonicalOrigin(next) !== canonicalOrigin(hopUrl)) {
-        dropHdrs(baseHeaders, (k) => STRIP_CROSS_ORIGIN.has(k));
-      }
       if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
         method = "GET";
         body = undefined;
-        dropHdrs(baseHeaders, (k) => k === "content-type" || k === "content-length");
+        dropHdrs(baseHeaders, (k) => BODY_HEADERS.has(k));
+      }
+      if (canonicalOrigin(next) !== canonicalOrigin(hopUrl)) {
+        const kept = (k: string) => CROSS_ORIGIN_SAFE.has(k) || (body !== undefined && BODY_HEADERS.has(k));
+        dropHdrs(baseHeaders, (k) => !kept(k));
       }
       currentUrlStr = next.toString();
       redirectCount += 1;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
@@ -68,6 +68,16 @@ const urlHostname = (raw: string): string | null => {
   return host ? stripBrackets(host) : null;
 };
 
+const SESSION_ID_RE = /^[\x21-\x7e]{1,128}$/;
+const hasInitialize = (msg: unknown): boolean =>
+  (Array.isArray(msg) ? msg : [msg]).some((m) => (m as { method?: unknown } | null)?.method === "initialize");
+
+/** The client's `Mcp-Session-Id`, or a new one when it initializes; unnamed clients share the empty scope. */
+function clientScope(header: string | string[] | undefined, msg: unknown): string | undefined {
+  if (typeof header === "string" && SESSION_ID_RE.test(header)) return header;
+  return hasInitialize(msg) ? randomUUID() : undefined;
+}
+
 async function readBody(req: IncomingMessage): Promise<string | null> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -120,9 +130,11 @@ export async function serveHttp(
     if (body === null) return httpError(res, 413, "Request body exceeds 1 MiB", { connection: "close" });
     const parsed = parseJson(body);
     if (!parsed.ok) return sendJson(res, 400, rpcError(null, -32700, "Parse error"));
-    const reply = await handler.handle(parsed.value);
-    if (reply === null) res.writeHead(202).end();
-    else sendJson(res, 200, reply, { "mcp-tools-revision": String(handler.toolsRevision) });
+    const scope = clientScope(req.headers["mcp-session-id"], parsed.value);
+    const reply = await handler.handle(parsed.value, scope ?? "");
+    const session: Record<string, string> = scope ? { "mcp-session-id": scope } : {};
+    if (reply === null) res.writeHead(202, session).end();
+    else sendJson(res, 200, reply, { "mcp-tools-revision": String(handler.toolsRevision), ...session });
   };
 
   const server = createServer((req, res) => {

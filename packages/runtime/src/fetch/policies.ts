@@ -133,20 +133,59 @@ function globMatch(text: string, pattern: string): boolean {
   return pi === pattern.length;
 }
 
-function matchesBlockedPattern(url: URL, host: string, rawPattern: string): boolean {
-  const p = rawPattern.trim();
-  if (!p) return false;
-  const pq = `${url.pathname}${url.search}`;
-  if (p.startsWith("/")) {
-    if (p.includes("*") || p.includes("?")) return globMatch(pq, p);
-    return p.endsWith("/") ? pq.startsWith(p) : pq === p || pq.startsWith(`${p}/`);
+function decodeEscapes(run: string): string {
+  try {
+    return decodeURIComponent(run);
+  } catch {
+    // Not valid UTF-8: decode each byte on its own so a malformed escape can never hide a match.
+    return run.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
   }
-  if (p.includes("://")) return globMatch(`${canonicalOrigin(url)}${pq}`.toLowerCase(), p.toLowerCase());
-  if (p.includes("/")) return globMatch(`${host}${pq}`.toLowerCase(), p.toLowerCase());
-  const tail = p.startsWith("*.") ? p.slice(2) : p;
-  return !tail.includes("*") && !tail.includes("?")
-    ? hostMatchesDomain(host, p)
-    : globMatch(host, p.toLowerCase());
+}
+
+function removeDotSegments(path: string): string {
+  const out: string[] = [];
+  const segments = path.split("/").slice(1);
+  for (const seg of segments) {
+    if (seg === "..") out.pop();
+    else if (seg !== ".") out.push(seg);
+  }
+  const last = segments.at(-1);
+  return `/${out.join("/")}${(last === "." || last === "..") && out.length > 0 ? "/" : ""}`;
+}
+
+/**
+ * Every reading of a path a server might route on, lower-cased: as sent, percent-decoded (to a fixed point,
+ * `%2F` and `%5C` included, slashes collapsed), and decoded with dot segments resolved. So `/%61dmin`,
+ * `/Admin`, `//admin` and `/admin%2F..` all meet a `/admin` rule.
+ */
+function pathReadings(pathname: string): string[] {
+  let decoded = pathname;
+  for (let round = 0; round < 4; round++) {
+    const next = decoded.replace(/(?:%[0-9a-f]{2})+/gi, decodeEscapes);
+    if (next === decoded) break;
+    decoded = next;
+  }
+  decoded = decoded.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  return dedupe([pathname, decoded, removeDotSegments(decoded)].map((p) => p.toLowerCase()));
+}
+
+function matchesBlockedPattern(url: URL, host: string, rawPattern: string): boolean {
+  const p = rawPattern.trim().toLowerCase();
+  if (!p) return false;
+  if (!p.includes("/")) {
+    const tail = p.startsWith("*.") ? p.slice(2) : p;
+    return !tail.includes("*") && !tail.includes("?") ? hostMatchesDomain(host, p) : globMatch(host, p);
+  }
+  const search = url.search.toLowerCase();
+  return pathReadings(url.pathname).some((path) => {
+    const pq = `${path}${search}`;
+    if (p.startsWith("/")) {
+      if (p.includes("*") || p.includes("?")) return globMatch(pq, p);
+      return p.endsWith("/") ? pq.startsWith(p) : pq === p || pq.startsWith(`${p}/`);
+    }
+    if (p.includes("://")) return globMatch(`${canonicalOrigin(url)}${pq}`.toLowerCase(), p);
+    return globMatch(`${host}${pq}`.toLowerCase(), p);
+  });
 }
 
 const merge = (

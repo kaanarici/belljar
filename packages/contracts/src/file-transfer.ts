@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   createReadStream,
+  linkSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -77,20 +78,24 @@ export async function writePrivateFile(
   return { bytes, sha256: hash.digest("hex") };
 }
 
-/** Streams `source` to a private `.partial` beside `destPath`, then renames it into place. */
+/**
+ * Streams `source` to a private `.partial` beside `destPath`, then moves it into place. With `exclusive`, the
+ * move is `link` + `unlink`, which fails with `EEXIST` instead of replacing a file created in the meantime.
+ */
 export async function saveAtomically(
   destPath: string,
   source: AsyncIterable<Uint8Array> | Uint8Array,
   maxBytes: number,
+  options: { exclusive?: boolean } = {},
 ): Promise<WrittenFile> {
   mkdirSync(dirname(destPath), { recursive: true });
   const partial = `${destPath}.${randomUUID()}.partial`;
   const written = await writePrivateFile(partial, source, maxBytes);
   try {
-    renameSync(partial, destPath);
-  } catch (error) {
+    if (options.exclusive) linkSync(partial, destPath);
+    else renameSync(partial, destPath);
+  } finally {
     rmSync(partial, { force: true });
-    throw error;
   }
   return written;
 }

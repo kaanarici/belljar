@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
@@ -331,9 +331,20 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
   }, 180_000);
 
   test("MCP browser_downloads/download/upload/pdf over stdio against the daemon", async () => {
+    const mcpOut = realpathSync(mkdtempSync(join(workDir, "mcp-out-")));
     const child = spawn(
       process.execPath,
-      [CLI_ENTRY, "mcp", "--endpoint", daemon.origin, "--allow", origin, "--allow-loopback-egress"],
+      [
+        CLI_ENTRY,
+        "mcp",
+        "--endpoint",
+        daemon.origin,
+        "--allow",
+        origin,
+        "--allow-loopback-egress",
+        "--output-dir",
+        mcpOut,
+      ],
       {
         env: cleanEnv({ BELLJAR_API_KEY_FILE: join(workDir, "api.key"), HOME: join(workDir, "home") }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -375,7 +386,7 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
       );
       checkListing(downloads);
       for (const d of downloads) {
-        const outPath = join(workDir, `mcp-${d.filename}`);
+        const outPath = join(mcpOut, `mcp-${d.filename}`);
         const got = await call("browser_download", { sessionId, filename: d.filename, outPath });
         expect([got.path, got.sha256, sha(readFileSync(outPath))]).toEqual([outPath, d.sha256, d.sha256]);
       }
@@ -403,8 +414,16 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
       expect(received.get("mcp-upload.txt")).toBe(sha(payload));
 
       await call("browser_act", { sessionId, gotoUrl: `${origin}/pages` });
-      const outPath = join(workDir, "mcp-pages.pdf");
+      const outPath = join(mcpOut, "mcp-pages.pdf");
       const pdf = await call("browser_pdf", { sessionId, outPath });
+      // Outside the output dir is refused, and an existing file is never replaced.
+      const refused = await rpc("tools/call", {
+        name: "browser_pdf",
+        arguments: { sessionId, outPath: join(workDir, "outside.pdf") },
+      });
+      expect(JSON.stringify(refused.result)).toContain("out_path_outside_root");
+      const again = await rpc("tools/call", { name: "browser_pdf", arguments: { sessionId, outPath } });
+      expect(JSON.stringify(again.result)).toContain("out_path_exists");
       expect([pdf.pageCount, isThreePagePdf(readFileSync(outPath)), sha(readFileSync(outPath))]).toEqual([
         3,
         true,

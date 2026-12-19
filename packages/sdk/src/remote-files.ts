@@ -41,20 +41,27 @@ export async function downloadRemoteFile(
     const written = await saveAtomically(destPath, res.body ?? new Uint8Array(0), Number.POSITIVE_INFINITY);
     return { filename: name, ...written, path: destPath };
   }
+  const tooLarge = () =>
+    new CatalogOpError("payload_too_large", "download_too_large", "Pass destPath to stream it to disk");
   const declared = Number(res.headers.get("content-length") ?? Number.NaN);
   if (declared > WIRE_LIMITS.MAX_UPLOAD_BYTES) {
     await res.body
       ?.cancel()
       .catch((e: unknown) => debuglog("belljar")(`download: cancel failed: ${String(e)}`));
-    throw new CatalogOpError("payload_too_large", "download_too_large", "Pass destPath to stream it to disk");
+    throw tooLarge();
   }
-  const data = new Uint8Array(await res.arrayBuffer());
-  return {
-    filename: name,
-    bytes: data.byteLength,
-    sha256: createHash("sha256").update(data).digest("hex"),
-    data,
-  };
+  // Count every chunk: a chunked reply (no Content-Length) must not be buffered past the limit either.
+  const chunks: Uint8Array[] = [];
+  const hash = createHash("sha256");
+  let bytes = 0;
+  // Leaving the loop early cancels the body, so the rest is never pulled.
+  for await (const chunk of res.body ?? []) {
+    bytes += chunk.byteLength;
+    if (bytes > WIRE_LIMITS.MAX_UPLOAD_BYTES) throw tooLarge();
+    hash.update(chunk);
+    chunks.push(chunk);
+  }
+  return { filename: name, bytes, sha256: hash.digest("hex"), data: new Uint8Array(Buffer.concat(chunks)) };
 }
 
 /** Streams bytes or a local file to the lease as `application/octet-stream` (up to `MAX_UPLOAD_BYTES`). */

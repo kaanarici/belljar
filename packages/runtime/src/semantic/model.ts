@@ -58,7 +58,8 @@ export interface ModelPort {
   readonly id: string;
   /**
    * Returns the model's raw text reply. Throws `SemanticError("model_unavailable")` without `billing` only
-   * when the provider never accepted the call; any failure after a 200 must carry `billing`.
+   * when the request provably never reached the provider (connect/DNS failure, non-2xx answer, or aborted
+   * before dispatch); a timeout or abort after dispatch, and any failure after a 200, must carry `billing`.
    */
   complete(
     messages: readonly ModelMessage[],
@@ -103,6 +104,11 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
     const maxTokens = callOptions?.maxTokens;
     if (maxTokens !== undefined && (!Number.isSafeInteger(maxTokens) || maxTokens < 1))
       throw new SemanticError("invalid_instruction", "maxTokens must be a positive integer");
+    if (signal?.aborted)
+      throw new SemanticError(
+        "model_unavailable",
+        `model call aborted before dispatch: ${describe(signal.reason)}`,
+      );
     const deadline = AbortSignal.timeout(timeoutMs);
     let res: Response;
     try {
@@ -122,7 +128,15 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       });
     } catch (error) {
-      throw new SemanticError("model_unavailable", `model ${endpoint} unreachable: ${describe(error)}`);
+      // Only a failure to connect proves the request never reached the provider. A timeout or abort after
+      // dispatch may still be billed for a full generation, so it settles the whole reservation.
+      const billing = neverSent(error) ? undefined : {};
+      throw new SemanticError(
+        "model_unavailable",
+        `model ${endpoint} unreachable: ${describe(error)}`,
+        [],
+        billing,
+      );
     }
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
@@ -225,4 +239,18 @@ function parseUsage(raw: unknown): ModelUsage | undefined {
   return undefined;
 }
 
+/** DNS and connect failures: the request body never left this host. */
+const PRE_CONNECT = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_NONAME",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+]);
+function neverSent(error: unknown): boolean {
+  const code = (e: unknown) => (e as { code?: unknown } | null)?.code;
+  const cause = (error as { cause?: unknown } | null)?.cause;
+  return [code(error), code(cause)].some((c) => typeof c === "string" && PRE_CONNECT.has(c));
+}
 const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error));

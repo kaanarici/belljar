@@ -12,8 +12,8 @@ import {
   verifyWebhookSignature,
   type WebhookPayload,
 } from "@belljar/contracts";
-import { readOwnerRecords } from "../src/owner-process.ts";
-import { OwnerRegistry } from "../src/owner-registry.ts";
+import { parseProcStat, readOwnerRecords, readProcessStart } from "../src/owner-process.ts";
+import { OwnerRegistry, sameProcess } from "../src/owner-registry.ts";
 import { type FdChannel, serveControl } from "../src/owner-wire.ts";
 
 const src = join(import.meta.dir, "../src");
@@ -302,6 +302,66 @@ test("a different process with a recycled PID does not reserve a lost lease", as
   expect(owners.occupied).toBe(0);
   expect(owners.gone(record.leaseId)).toBe("lost");
   expect(owners.keyEnded(record.createKey)).toBe(true);
+});
+
+test("a live owner whose identity cannot be read (no ps) stays reserved instead of being buried", async () => {
+  using root = scratch();
+  const record = {
+    slot: "def12345",
+    leaseId: "live",
+    createKey: "k2",
+    pid: process.pid,
+    startedAtMs: Date.now(),
+  };
+  writeFileSync(join(root.dir, `${record.slot}.json`), JSON.stringify(record));
+  const noPs = (pid: number) =>
+    readProcessStart(pid, { platform: "darwin", ps: join(root.dir, "missing-ps") });
+  expect(await noPs(process.pid)).toBe("unknown");
+  const owners = new OwnerRegistry(root.dir, () => {}, { command: [], env: {} }, 1, noPs);
+  await owners.scan();
+  expect([owners.occupied, owners.gone(record.leaseId), owners.keyEnded(record.createKey)]).toEqual([
+    1,
+    undefined,
+    false,
+  ]);
+  expect(existsSync(join(root.dir, `${record.slot}.json`))).toBe(true);
+});
+
+test("Linux identity comes from /proc/<pid>/stat starttime plus btime, with no ps", async () => {
+  using root = scratch();
+  const proc = join(root.dir, "proc");
+  const btime = 1_700_000_000;
+  const stat = (state: string, ticks: number) =>
+    `${process.pid} (bun (worker) x) ${state} 1 2 2 0 -1 4194560 10 0 0 0 5 1 0 0 20 0 8 0 ${ticks} 1 2 3\n`;
+  mkdirSync(join(proc, String(process.pid)), { recursive: true });
+  writeFileSync(join(proc, "stat"), `cpu  1 2 3\nbtime ${btime}\nprocesses 9\n`);
+  const probe = (pid: number) => readProcessStart(pid, { platform: "linux", procRoot: proc });
+  const ownerAt = (startedAtMs: number) =>
+    ({ slot: "a1", pid: process.pid, incarnation: "i", origin: "http://127.0.0.1:1", startedAtMs }) as const;
+  const writeStat = (state: string, ticks: number) =>
+    writeFileSync(join(proc, String(process.pid), "stat"), stat(state, ticks));
+
+  writeStat("S", 12_345);
+  expect(parseProcStat(stat("S", 12_345), btime * 1000)).toEqual({
+    zombie: false,
+    startedMs: btime * 1000 + 123_450,
+  });
+  const born = btime * 1000 + 123_450;
+  expect(await sameProcess(root.dir, ownerAt(born + 200), probe)).toBe(true);
+  // A recycled pid started 60 s after the record was written.
+  writeStat("S", 12_345 + 6_000);
+  expect(await sameProcess(root.dir, ownerAt(born + 200), probe)).toBe(false);
+  writeStat("Z", 12_345);
+  expect(await sameProcess(root.dir, ownerAt(born + 200), probe)).toBe(false);
+  rmSync(join(proc, String(process.pid), "stat"));
+  expect(await probe(process.pid)).toBe("gone");
+  expect(await sameProcess(root.dir, ownerAt(born + 200), probe)).toBe(false);
+  // An unreadable boot time keeps the live pid rather than burying it.
+  writeStat("S", 12_345);
+  writeFileSync(join(proc, "stat"), "cpu 1 2 3\n");
+  expect(await probe(process.pid)).toBe("unknown");
+  expect(await sameProcess(root.dir, ownerAt(born + 200), probe)).toBe(true);
+  expect(parseProcStat("garbage", 0)).toBe("unknown");
 });
 
 test("cold boot bounds both tombstone indexes without allowing an evicted create to run twice", async () => {

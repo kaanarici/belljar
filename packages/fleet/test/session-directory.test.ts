@@ -235,7 +235,19 @@ test("forwarded API keys cannot expose a different principal when node mappings 
   try {
     await router.router.pool.pollAllNow();
     expect(await list(origin, a, "?label=scope:private")).toHaveLength(1);
-    expect(await list(router.origin, a, "?label=scope:private")).toEqual([]);
+    // The node answers for another principal: the router refuses by name and exposes no rows.
+    const refused = await request(router.origin, a, "?label=scope:private");
+    const body = (await refused.json()) as {
+      leases?: unknown;
+      missingNodes?: string[];
+      error?: { reason?: string };
+    };
+    expect([refused.status, body.error?.reason, body.missingNodes, body.leases]).toEqual([
+      503,
+      "directory_incomplete",
+      ["east"],
+      undefined,
+    ]);
   } finally {
     await router.close();
     const end = await fetch(`${origin}/v1/leases/${handle}`, {
@@ -338,16 +350,18 @@ test("R6 P2-3: unhealthy or breaker-open nodes are still listed, and an unreacha
     labels: { job: "42" },
   });
   let westDown = false;
+  let westPrincipal = "tenant-0";
   const fetchFn = (async (input: string | URL | Request) => {
     const node = new URL(String(input)).hostname === "127.0.0.2" ? "east" : "west";
     if (node === "west" && westDown) throw new TypeError("connect ECONNREFUSED");
     const nodeRequestId = crypto.randomUUID();
+    const principal = node === "west" ? westPrincipal : "tenant-0";
     return new Response(JSON.stringify({ leases: [lease(`lease-${node}`)] }), {
       headers: {
         "content-type": "application/json",
         "x-belljar-boot-id": `boot-${node}`,
         "x-request-id": nodeRequestId,
-        "x-belljar-directory-scope": hashScopedToken(JSON.stringify([nodeRequestId, "tenant-0"])),
+        "x-belljar-directory-scope": hashScopedToken(JSON.stringify([nodeRequestId, principal])),
       },
     });
   }) as typeof fetch;
@@ -382,6 +396,15 @@ test("R6 P2-3: unhealthy or breaker-open nodes are still listed, and an unreacha
   const body = (await down.json()) as { missingNodes?: string[]; error?: { reason?: string } };
   expect(body.error?.reason).toBe("directory_incomplete");
   expect(body.missingNodes).toEqual(["west"]);
+
+  // West maps the key to another principal: refused by name, not answered as a silent subset of east only.
+  westDown = false;
+  westPrincipal = "tenant-other";
+  const mismatch = await list();
+  expect(mismatch.status).toBe(503);
+  const mismatchBody = (await mismatch.json()) as { missingNodes?: string[]; error?: { reason?: string } };
+  expect([mismatchBody.error?.reason, mismatchBody.missingNodes]).toEqual(["directory_incomplete", ["west"]]);
+  westPrincipal = "tenant-0";
 
   const unaddressable = await listDirectory(
     {

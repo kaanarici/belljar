@@ -4,10 +4,12 @@
 // restart or SIGKILL touches none of them. It also keeps a copy of the public listener so the port outlives the
 // agent, and gives that copy to a successor agent on request.
 
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { debuglog } from "node:util";
+import { debuglog, promisify } from "node:util";
 import { hashScopedToken, type RetirementReceipt } from "@belljar/contracts";
 import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
 import { adoptFd, loadFdPass } from "./fdpass.ts";
@@ -20,6 +22,63 @@ import {
   relayHandlers,
   serveControl,
 } from "./owner-wire.ts";
+
+/** A process's state and start time, `gone` when it no longer exists, `unknown` when it cannot be read. */
+export type ProcessStart = { zombie: boolean; startedMs: number } | "gone" | "unknown";
+export type ProcessProbe = (pid: number) => Promise<ProcessStart>;
+
+/** `/proc/<pid>/stat`: state is field 3 and starttime (clock ticks since boot) field 22, after the last `)`. */
+export function parseProcStat(stat: string, bootTimeMs: number, clockTicks = 100): ProcessStart {
+  const fields = stat
+    .slice(stat.lastIndexOf(")") + 1)
+    .trim()
+    .split(/\s+/);
+  const ticks = Number(fields[19]);
+  if (!stat.includes(")") || !fields[0] || !Number.isSafeInteger(ticks) || ticks < 0) return "unknown";
+  return {
+    zombie: fields[0] === "Z" || fields[0] === "X",
+    startedMs: bootTimeMs + (ticks * 1000) / clockTicks,
+  };
+}
+
+/** Boot time from `/proc/stat` (`btime`, whole seconds), the base `ps` itself uses on Linux. */
+export function parseBootTimeMs(procStat: string): number | undefined {
+  const sec = Number(/^btime\s+(\d+)\s*$/m.exec(procStat)?.[1]);
+  return Number.isSafeInteger(sec) && sec > 0 ? sec * 1000 : undefined;
+}
+
+/**
+ * Linux reads `/proc` with plain fs (slim images ship no `ps`; USER_HZ is 100 on every mainstream arch).
+ * Elsewhere `/bin/ps` runs asynchronously so the agent's accept loop never blocks on it.
+ */
+export async function readProcessStart(
+  pid: number,
+  opts: { platform?: NodeJS.Platform; procRoot?: string; ps?: string } = {},
+): Promise<ProcessStart> {
+  const unknown = (e: unknown): null => {
+    debuglog("belljar")(`owner: process ${pid} identity unreadable: ${String(e)}`);
+    return null;
+  };
+  if ((opts.platform ?? process.platform) === "linux") {
+    const root = opts.procRoot ?? "/proc";
+    const stat = await readFile(join(root, String(pid), "stat"), "utf8").catch((e: NodeJS.ErrnoException) =>
+      e.code === "ENOENT" || e.code === "ESRCH" ? "gone" : unknown(e),
+    );
+    if (stat === "gone" || stat === null) return stat ?? "unknown";
+    const boot = await readFile(join(root, "stat"), "utf8").catch(unknown);
+    const bootMs = boot === null ? undefined : parseBootTimeMs(boot);
+    return bootMs === undefined ? "unknown" : parseProcStat(stat, bootMs);
+  }
+  const args = ["-p", String(pid), "-o", "stat=", "-o", "lstart="];
+  const env = { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" };
+  const ran = await promisify(execFile)(opts.ps ?? "/bin/ps", args, { encoding: "utf8", env, timeout: 1000 })
+    .then((r) => r.stdout)
+    .catch(unknown);
+  const match = ran?.trim().match(/^(\S+)\s+(.+)$/);
+  const startedMs = match ? Date.parse(`${match[2]} UTC`) : Number.NaN;
+  if (!match?.[1] || Number.isNaN(startedMs)) return "unknown";
+  return { zombie: match[1].startsWith("Z"), startedMs };
+}
 
 /** Short-lived routing hints only. The issuing owner still verifies the complete ticket and lease. */
 export class TicketRoutes extends Map<string, number> {

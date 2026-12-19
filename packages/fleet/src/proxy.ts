@@ -430,9 +430,7 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
     if (v) respHeaders.set(h, v);
   }
 
-  if (upstreamRes.status === 204) {
-    return new Response(null, { status: 204, headers: respHeaders });
-  }
+  if (upstreamRes.status === 204) return new Response(null, { status: 204, headers: respHeaders });
 
   // Rewrite control grant endpoints to use the signed route handle rather than raw daemon leaseId.
   if (upstreamRes.ok && req.method === "POST" && subPath === "/control") {
@@ -486,6 +484,9 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
   if (upstreamRes.ok && req.method === "GET" && subPath === "/live/stream") {
     return wrapProxyLiveStreamResponse(upstreamRes, respHeaders);
   }
+  // Pass-through bodies keep their declared length so clients can refuse an oversized download up front.
+  const length = upstreamRes.headers.get("content-length");
+  if (length && !upstreamRes.headers.has("content-encoding")) respHeaders.set("content-length", length);
   return new Response(upstreamRes.body, { status: upstreamRes.status, headers: respHeaders });
 }
 

@@ -1,10 +1,19 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import type net from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describeSessionCapabilities } from "@belljar/contracts";
 import {
@@ -1431,5 +1440,219 @@ describe("MCP browser_agent_run and CLI browse task (Chrome-free)", () => {
         rmSync(dir, { recursive: true, force: true });
       }
     });
+  });
+});
+
+/** A fake browser with downloads and PDF; `race` names a path the fake fills just before returning. */
+function fileBrowser(race: { path?: string }): () => BelljarBrowser {
+  const data = new TextEncoder().encode("%PDF-1.4 fake");
+  return () =>
+    ({
+      async open() {
+        return {
+          lease: { deadlineMs: Date.now() + 60_000 },
+          capabilities: () =>
+            describeSessionCapabilities({ transport: "local", role: "owner", capability: "full" }),
+          goto: async (url: string) => ({ url, status: 200, receipt: { outcome: "ok" } }),
+          snapshot: async () => ({
+            snapshotId: 1,
+            url: "https://a.test/",
+            title: "Files",
+            diffMode: "full",
+            tree: 'button @e1 "Go"',
+            nodes: { "@e1": { ref: "@e1", role: "button", tag: "button", name: "Go" } },
+            webMcpTools: [],
+          }),
+          apiExchanges: () => [],
+          exportApiSpec: async () => ({ endpoints: [] }),
+          armedOneShotDialogGen: () => null,
+          expireOneShotDialog: async () => {},
+          detectHandoff: async () => ({ needed: false, url: "https://a.test/" }),
+          act: async (step: ActionStep) => ({
+            ok: true,
+            effect: "confirmed",
+            op: step.op,
+            url: "https://a.test/",
+            evidence: {},
+          }),
+          tabs: async () => [],
+          downloadFile: async (filename: string, dest: string) => {
+            writeFileSync(dest, `bytes of ${filename}`);
+            if (race.path) writeFileSync(race.path, "raced");
+            return { filename, path: dest, bytes: 9 + filename.length, sha256: "f".repeat(64) };
+          },
+          pdf: async () => {
+            if (race.path) writeFileSync(race.path, "raced");
+            return {
+              data,
+              pageCount: 1,
+              bytes: data.byteLength,
+              sha256: "e".repeat(64),
+              mimeType: "application/pdf",
+            };
+          },
+          close: async () => ({ outcome: "ok" }),
+        };
+      },
+      close: async () => {},
+    }) as unknown as BelljarBrowser;
+}
+
+describe("MCP file outputs stay inside the output dir (fake browser)", () => {
+  test("browser_download and browser_pdf refuse host paths, .. and symlink escapes, and never overwrite", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "belljar-mcp-out-unit-")));
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "belljar-mcp-outside-")));
+    symlinkSync(outside, join(root, "link"));
+    const race: { path?: string } = {};
+    const h = { ...harness({ createBrowser: fileBrowser(race), outputDir: root }) };
+    try {
+      const sessionId = String(
+        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
+      );
+      const fresh = h.meta(await h.call("browser_download", { sessionId, filename: "a.txt" }));
+      expect(String(fresh.path).startsWith(`${root}/out-`)).toBe(true);
+      expect(readFileSync(String(fresh.path), "utf8")).toBe("bytes of a.txt");
+      const nested = h.meta(
+        await h.call("browser_download", { sessionId, filename: "a.txt", outPath: "sub/a.txt" }),
+      );
+      expect(nested.path).toBe(join(root, "sub", "a.txt"));
+      const absolute = h.meta(await h.call("browser_pdf", { sessionId, outPath: join(root, "page.pdf") }));
+      expect([absolute.path, readFileSync(join(root, "page.pdf"), "utf8")]).toEqual([
+        join(root, "page.pdf"),
+        "%PDF-1.4 fake",
+      ]);
+
+      const escapes = [
+        "/tmp/outside.pdf",
+        join(outside, "x.pdf"),
+        join(homedir(), ".ssh", "authorized_keys"),
+        "../escape.pdf",
+        "sub/../../escape.pdf",
+        join(root, "sub", "..", "..", "escape.pdf"),
+        "link/x.pdf",
+        "link/deeper/x.pdf",
+        root,
+      ];
+      for (const outPath of escapes) {
+        for (const tool of ["browser_pdf", "browser_download"]) {
+          const args =
+            tool === "browser_pdf" ? { sessionId, outPath } : { sessionId, filename: "a.txt", outPath };
+          expect([tool, outPath, h.err(await h.call(tool, args)).code]).toEqual([
+            tool,
+            outPath,
+            "out_path_outside_root",
+          ]);
+        }
+      }
+      expect(readdirSync(outside)).toEqual([]);
+
+      writeFileSync(join(root, "taken.pdf"), "keep");
+      expect(h.err(await h.call("browser_pdf", { sessionId, outPath: "taken.pdf" })).code).toBe(
+        "out_path_exists",
+      );
+      // A file created after the existence check is not replaced either (the final step is link, not rename).
+      for (const tool of ["browser_pdf", "browser_download"]) {
+        race.path = join(root, `${tool}-race.bin`);
+        const args = {
+          sessionId,
+          outPath: race.path,
+          ...(tool === "browser_pdf" ? {} : { filename: "a.txt" }),
+        };
+        expect(h.err(await h.call(tool, args)).code).toBe("out_path_exists");
+        expect(readFileSync(race.path, "utf8")).toBe("raced");
+      }
+      race.path = undefined;
+      expect(readFileSync(join(root, "taken.pdf"), "utf8")).toBe("keep");
+      expect(readdirSync(root).filter((n) => n.startsWith(".stage-") || n.endsWith(".partial"))).toEqual([]);
+    } finally {
+      await h.handler.close();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("without --output-dir, outputs land in one private temp dir and absolute host paths are refused", async () => {
+    const h = harness({ createBrowser: fileBrowser({}) });
+    try {
+      const sessionId = String(
+        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
+      );
+      const first = String(h.meta(await h.call("browser_pdf", { sessionId })).path);
+      const second = String(h.meta(await h.call("browser_pdf", { sessionId })).path);
+      const dir = join(first, "..", "..");
+      expect(join(second, "..", "..")).toBe(dir);
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+      const target = join(tmpdir(), `belljar-mcp-host-${process.pid}.pdf`);
+      expect(h.err(await h.call("browser_pdf", { sessionId, outPath: target })).code).toBe(
+        "out_path_outside_root",
+      );
+      rmSync(dir, { recursive: true, force: true });
+    } finally {
+      await h.handler.close();
+    }
+  });
+});
+
+describe("MCP cancellation is scoped per client", () => {
+  test("client A cancelling JSON-RPC id 7 cannot stop client B's id 7", async () => {
+    const started: string[] = [];
+    const tool = (scope: string) => ({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "browser_agent_run", arguments: { sessionId: scope, goal: "g" } },
+    });
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        await req.text();
+        started.push("call");
+        await Bun.sleep(300);
+        return Response.json({ choices: [{ message: { content: '{"done":true,"summary":"ok"}' } }] });
+      },
+    });
+    const model = createOpenAICompatibleModel({ baseUrl: `http://127.0.0.1:${server.port}/v1`, model: "m" });
+    const h = harness({ createBrowser: fileBrowser({}), model, env: {} });
+    try {
+      const open = async (scope: string) =>
+        JSON.parse(
+          (
+            (await h.handler.handle(
+              {
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: { name: "browser_open", arguments: { url: "https://a.test/", allow: ["*"] } },
+              },
+              scope,
+            )) as Reply
+          ).result?.content?.[0]?.text ?? "{}",
+        ).sessionId as string;
+      const [sa, sb] = [await open("A"), await open("B")];
+      const runA = h.handler.handle(
+        { ...tool("A"), params: { name: "browser_agent_run", arguments: { sessionId: sa, goal: "g" } } },
+        "A",
+      ) as Promise<Reply>;
+      const runB = h.handler.handle(
+        { ...tool("B"), params: { name: "browser_agent_run", arguments: { sessionId: sb, goal: "g" } } },
+        "B",
+      ) as Promise<Reply>;
+      while (started.length < 2) await Bun.sleep(10);
+      await h.handler.handle(
+        {
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 7, reason: "a_cancelled" },
+        },
+        "A",
+      );
+      const status = async (p: Promise<Reply>) =>
+        JSON.parse((await p).result?.content?.[0]?.text ?? "{}").status;
+      expect([await status(runA), await status(runB)]).toEqual(["stopped", "completed"]);
+    } finally {
+      await h.handler.close();
+      server.stop(true);
+    }
   });
 });

@@ -3,7 +3,7 @@ import { createBrowser, type ModelPort, modelFromEnv, validateRemoteEndpointUrl 
 import { isLoopbackHostname, parseAllowList } from "./allow.ts";
 import * as Args from "./args.ts";
 import { parseCostBudget } from "./browse-semantic.ts";
-import { fileTools } from "./mcp-files.ts";
+import { fileTools, outputRoot } from "./mcp-files.ts";
 import { inspectAndHandoffTools, openTool, pageTools, sessionListTools } from "./mcp-page-tools.ts";
 import * as McpRegistry from "./mcp-registry.ts";
 import { type CancellableToolDef, semanticTools } from "./mcp-semantic.ts";
@@ -20,11 +20,14 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set([MCP_PROTOCOL_VERSION, "2024-11-05"]
 export interface McpServerOptions extends McpRegistry.McpHandlerOptions {
   /** Source of `BELLJAR_PRICE_*` model prices for semantic and agent tools (default: process.env). */
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /** The only directory browser_download and browser_pdf write into (default: a private temp dir). */
+  readonly outputDir?: string;
 }
 
 const isCancellable = (tool: Tools.ToolDef): tool is CancellableToolDef => "runCancellable" in tool;
-const requestKey = (id: unknown): string | undefined =>
-  typeof id === "string" || typeof id === "number" ? `${typeof id}:${id}` : undefined;
+/** In-flight requests are keyed by client scope plus JSON-RPC id, so one client cannot cancel another's. */
+const requestKey = (scope: string, id: unknown): string | undefined =>
+  typeof id === "string" || typeof id === "number" ? `${scope}\0${typeof id}:${id}` : undefined;
 
 function semanticToolsFor(reg: McpRegistry.SessionRegistry, options: McpServerOptions): Tools.ToolDef[] {
   if (!options.model) return [];
@@ -46,7 +49,7 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
     ...pageTools(reg, options.allowEval === true),
     ...inspectAndHandoffTools(reg, options.allowDynamicMutations === true),
     ...sessionListTools(reg),
-    ...fileTools(reg),
+    ...fileTools(reg, outputRoot(options.outputDir)),
     ...semanticToolsFor(reg, options),
   ];
   const toolsByName = new Map(tools.map((t) => [t.name, t]));
@@ -73,7 +76,7 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
     }
   };
 
-  const handleOne = async (msg: unknown): Promise<McpRegistry.JsonRpcResponse | null> => {
+  const handleOne = async (msg: unknown, scope: string): Promise<McpRegistry.JsonRpcResponse | null> => {
     if (!Tools.isRecord(msg) || msg.jsonrpc !== "2.0")
       return McpTransport.rpcError(null, -32600, "Invalid Request");
     const hasId = "id" in msg;
@@ -83,7 +86,7 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
       return "result" in msg || "error" in msg ? null : McpTransport.rpcError(id, -32600, "Invalid Request");
     const params = Tools.isRecord(msg.params) ? msg.params : {};
     if (!hasId) {
-      const key = msg.method === "notifications/cancelled" ? requestKey(params.requestId) : undefined;
+      const key = msg.method === "notifications/cancelled" ? requestKey(scope, params.requestId) : undefined;
       if (key !== undefined) inflight.get(key)?.abort(String(params.reason ?? "cancelled_by_client"));
       return null; // notifications: initialized, cancelled, etc.
     }
@@ -106,7 +109,7 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
       });
     }
     if (msg.method === "tools/call") {
-      const key = requestKey(msg.id);
+      const key = requestKey(scope, msg.id);
       const ac = new AbortController();
       if (key !== undefined) inflight.set(key, ac);
       const out = await callTool(params, ac.signal).finally(() => {
@@ -120,10 +123,12 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
   };
 
   return {
-    async handle(message) {
-      if (!Array.isArray(message)) return handleOne(message);
+    async handle(message, scope = "") {
+      if (!Array.isArray(message)) return handleOne(message, scope);
       if (message.length === 0) return McpTransport.rpcError(null, -32600, "Invalid Request: empty batch");
-      const replies = (await Promise.all(message.map(handleOne))).filter((reply) => reply !== null);
+      const replies = (await Promise.all(message.map((m) => handleOne(m, scope)))).filter(
+        (reply) => reply !== null,
+      );
       return replies.length > 0 ? replies : null;
     },
     get activeSessionCount() {
@@ -166,6 +171,10 @@ export const MCP_COMMAND: Args.CliCommandSpec = {
     endpoint: option("<url>", "Remote daemon or router instead of local Chrome (or BELLJAR_ENDPOINT)"),
     "api-key-file": option("<path>", "API key for --endpoint (or BELLJAR_API_KEY_FILE / BELLJAR_API_KEY)"),
     "max-sessions": option("<n>", `Concurrent session cap (default: ${McpRegistry.DEFAULT_MAX_SESSIONS})`),
+    "output-dir": option(
+      "<dir>",
+      "Only directory browser_download/browser_pdf may write (or BELLJAR_MCP_OUTPUT_DIR; default: private temp dir)",
+    ),
     allow: {
       type: "string",
       multiple: true,
@@ -297,6 +306,7 @@ export async function runMcpCommand(
     ...(useHttp ? {} : { onNotification: (n) => process.stdout.write(`${JSON.stringify(n)}\n`) }),
     ...(remote ? { createBrowser: () => createBrowser(remote) } : {}),
     ...(model ? { model } : {}),
+    ...Tools.opt("outputDir", setting("output-dir", env.BELLJAR_MCP_OUTPUT_DIR)),
     env,
   });
 

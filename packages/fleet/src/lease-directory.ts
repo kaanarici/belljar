@@ -81,9 +81,10 @@ export async function listDirectory(
           await res.body.cancel();
           throw marked("missing_directory_scope");
         }
+        // A node that maps this key to another principal is refused by name, never dropped silently.
         if (scope !== hashScopedToken(JSON.stringify([nodeRequestId, actor.principalId]))) {
           await res.body.cancel();
-          return [];
+          throw marked("directory_scope_mismatch");
         }
         const parsed = await readBoundedJson(
           new Request(endpoint, { method: "POST", body: res.body, headers: res.headers }),

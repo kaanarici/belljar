@@ -61,7 +61,8 @@ export interface McpHandlerOptions {
 }
 
 export interface McpHandler {
-  handle(message: unknown): Promise<McpReply>;
+  /** `scope` names the client (an HTTP `Mcp-Session-Id`); cancellations only reach requests in the same scope. */
+  handle(message: unknown, scope?: string): Promise<McpReply>;
   readonly activeSessionCount: number;
   /** Bumped whenever the dynamic tool set changes (also signalled via `onNotification`). */
   readonly toolsRevision: number;

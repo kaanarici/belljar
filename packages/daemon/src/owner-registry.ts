@@ -2,7 +2,7 @@
 // The agent's view of its session owners: adoption from records on disk, spawning, lookup by lease and create
 // key, and tombstones that let a later agent answer for a session that is gone.
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, openSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -11,7 +11,10 @@ import { registerOwnerDirectory } from "./lease-directory.ts";
 import { DaemonHttpError } from "./ops.ts";
 import {
   type OwnerRecord,
+  type ProcessProbe,
+  type ProcessStart,
   readOwnerRecords,
+  readProcessStart,
   readTombstone,
   readTombstones,
   removeOwnerFiles,
@@ -58,9 +61,10 @@ export function askListener(peer: ControlClient): { fd: number; origin: string }
   return null;
 }
 
-// ps reports whole seconds. A process born after the record cannot be its owner.
-// Older records predate startedAtMs, so use their last write as an upper bound.
-function sameProcess(dir: string, record: OwnerRecord): boolean {
+// Start times are whole seconds at best. A process born after the record cannot be its owner; older records
+// predate startedAtMs, so use their last write as an upper bound. A live pid whose identity cannot be read is
+// kept: wrongly burying a live session deletes its sockets, while a dead one is still caught by kill(pid, 0).
+export async function sameProcess(dir: string, record: OwnerRecord, probe: ProcessProbe): Promise<boolean> {
   const { pid, slot } = record;
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -70,15 +74,10 @@ function sameProcess(dir: string, record: OwnerRecord): boolean {
   }
   const stamp = record.startedAtMs ?? statSync(join(dir, `${slot}.json`), { throwIfNoEntry: false })?.mtimeMs;
   if (!stamp) return false;
-  const result = spawnSync("ps", ["-p", String(pid), "-o", "stat=", "-o", "lstart="], {
-    encoding: "utf8",
-    env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
-    timeout: 1000,
-  });
-  const match = result.stdout?.trim().match(/^(\S+)\s+(.+)$/);
-  if (!match || match[1]?.startsWith("Z")) return false;
-  const started = Date.parse(`${match[2]} UTC`);
-  return started <= stamp + 1000 && (!record.startedAtMs || started >= stamp - OWNER_BOOT_MS);
+  const start = await probe(pid).catch((): ProcessStart => "unknown");
+  if (start === "unknown") return true;
+  if (start === "gone" || start.zombie) return false;
+  return start.startedMs <= stamp + 1000 && (!record.startedAtMs || start.startedMs >= stamp - OWNER_BOOT_MS);
 }
 
 export class OwnerRegistry {
@@ -104,6 +103,7 @@ export class OwnerRegistry {
     private readonly debug: Debug,
     private readonly spawnArgs: { command: readonly string[]; env: Record<string, string | undefined> },
     readonly maxOwners: number,
+    private readonly probe: ProcessProbe = readProcessStart,
   ) {
     this.goneLeases = new TombstoneIndex(dir, "leaseId");
     this.endedKeys = new TombstoneIndex(dir, "createKey");
@@ -225,17 +225,26 @@ export class OwnerRegistry {
     const { leaseId, createKey } = owner.record;
     if (leaseId) this.byLease.delete(leaseId);
     if (createKey) this.byKey.delete(createKey);
-    if (lost && sameProcess(this.dir, owner.record)) {
-      // A failed transport is not a dead session. Reserve its key and capacity until re-adoption.
-      this.unreachable.set(owner.slot, owner.record);
-      this.nextScan = 0;
-      setTimeout(() => {
-        if (!this.stopping && this.unreachable.has(owner.slot))
-          void this.recover().catch((error) => this.debug("recover_failed", { error: String(error) }));
-      }, 300).unref();
+    if (!lost) {
+      this.finishRecord(owner.record, false);
       return;
     }
-    this.finishRecord(owner.record, lost);
+    // A failed transport is not a dead session. Reserve its key and capacity while its identity is checked.
+    this.unreachable.set(owner.slot, owner.record);
+    void sameProcess(this.dir, owner.record, this.probe)
+      .then((alive) => {
+        if (this.unreachable.get(owner.slot) !== owner.record) return;
+        if (!alive) {
+          this.finishRecord(owner.record, true);
+          return;
+        }
+        this.nextScan = 0;
+        setTimeout(() => {
+          if (!this.stopping && this.unreachable.has(owner.slot))
+            void this.recover().catch((error) => this.debug("recover_failed", { error: String(error) }));
+        }, 300).unref();
+      })
+      .catch((error) => this.debug("identity_check_failed", { slot: owner.slot, error: String(error) }));
   }
 
   private finishRecord(record: OwnerRecord, lost: boolean): void {
@@ -366,7 +375,8 @@ export class OwnerRegistry {
         adopted += 1;
       } catch (error) {
         this.debug("owner_unreachable", { slot: rec.slot, silent: error instanceof OwnerSilent });
-        if (error instanceof OwnerSilent || sameProcess(this.dir, rec)) this.unreachable.set(rec.slot, rec);
+        if (error instanceof OwnerSilent || (await sameProcess(this.dir, rec, this.probe)))
+          this.unreachable.set(rec.slot, rec);
         else this.finishRecord(rec, true);
       }
     };

@@ -307,6 +307,26 @@ describe("streamed uploads at the 100 MiB limit (no Chrome)", () => {
     expect(readdirSync(dir).length).toBe(2);
   }, 120_000);
 
+  test("names that look like upload partials still count against the lease quota", async () => {
+    const lease = await openLease(daemon.origin, "partial-names");
+    const small = new TextEncoder().encode("x");
+    const statuses: number[] = [];
+    for (let i = 1; i <= WIRE_LIMITS.MAX_LEASE_UPLOAD_FILES + 1; i++) {
+      const res = await upload(lease, `.upload-${i}.partial`, small);
+      statuses.push(res.status);
+      if (res.status !== 201) {
+        expect(res.json).toMatchObject({ error: { reason: "lease_upload_quota_exceeded" } });
+      }
+    }
+    expect(statuses).toEqual([...Array(WIRE_LIMITS.MAX_LEASE_UPLOAD_FILES).fill(201), 413]);
+    // Partials stage beside uploads/, so the uploads dir only ever holds committed files.
+    const big = await upload(lease, ".upload-1.partial", Bun.file(file99));
+    expect(big.status).toBe(201);
+    const dir = dirname((big.json as unknown as LeaseUploadReceipt).path);
+    expect(readdirSync(join(dir, "..", ".partials"))).toEqual([]);
+    expect(readdirSync(dir)).toHaveLength(WIRE_LIMITS.MAX_LEASE_UPLOAD_FILES);
+  }, 120_000);
+
   test("downloads, uploads and pdf are supported over remote transport on every surface", () => {
     for (const surface of ["sdk", "cli", "mcp"] as const) {
       const caps = describeSessionCapabilities({

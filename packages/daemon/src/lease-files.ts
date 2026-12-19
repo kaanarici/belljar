@@ -27,7 +27,8 @@ export const MAX_UPLOAD_BYTES = WIRE_LIMITS.MAX_UPLOAD_BYTES;
 export const MAX_LEASE_UPLOAD_FILES = WIRE_LIMITS.MAX_LEASE_UPLOAD_FILES;
 export const MAX_LEASE_UPLOAD_TOTAL_BYTES = WIRE_LIMITS.MAX_LEASE_UPLOAD_TOTAL_BYTES;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
-const PARTIAL_RE = /^\.upload-.*\.partial$/;
+/** In-progress uploads, beside `uploads/` (never inside it), on the same filesystem so the commit is a rename. */
+const PARTIALS_DIR = ".partials";
 const tooLarge = (reason: string) => new DaemonHttpError(413, "payload_too_large", reason);
 
 /** Lazily creates the lease's isolated 0700 files directory (removed when the lease is revoked). */
@@ -90,15 +91,19 @@ async function withUploadSlot(
   write: (dir: string, cap: number, overLimit: string) => Promise<LeaseUploadReceipt>,
 ): Promise<LeaseUploadReceipt> {
   if (!isSafeBasename(filename)) throw new DaemonHttpError(400, "bad_request", "invalid_filename");
-  const dir = join((await runtime.enableDownloads()) ?? leaseFilesDir(holder), "uploads");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
+  const root = (await runtime.enableDownloads()) ?? leaseFilesDir(holder);
+  const dir = join(root, "uploads");
+  for (const d of [dir, join(root, PARTIALS_DIR)]) {
+    mkdirSync(d, { recursive: true, mode: 0o700 });
+    chmodSync(d, 0o700);
+  }
   const others = inFlight.get(dir) ?? new Set<{ bytes: number }>();
-  // Committed files (minus the one being replaced) plus every in-flight reservation.
+  // Every committed file (minus the one this upload replaces) plus every in-flight reservation. Partials
+  // live outside `uploads/`, so no user-chosen name can hide a committed file from the count.
   let files = 1 + others.size;
   let total = [...others].reduce((sum, slot) => sum + slot.bytes, 0);
   for (const name of readdirSync(dir)) {
-    if (name === filename || PARTIAL_RE.test(name)) continue;
+    if (name === filename) continue;
     files += 1;
     total += lstatSync(join(dir, name), { throwIfNoEntry: false })?.size ?? 0;
   }
@@ -118,7 +123,7 @@ async function withUploadSlot(
   }
 }
 
-/** Writes beside the target, then renames into place, so a failed or oversized upload leaves nothing. */
+/** Writes into the sibling partials dir, then renames into place, so a failed or oversized upload leaves nothing. */
 async function commitUpload(
   dir: string,
   filename: string,
@@ -126,7 +131,7 @@ async function commitUpload(
   limit: number,
   overLimit: string,
 ): Promise<LeaseUploadReceipt> {
-  const partial = join(dir, `.upload-${randomUUID()}.partial`);
+  const partial = join(dir, "..", PARTIALS_DIR, `${randomUUID()}.partial`);
   let written: Awaited<ReturnType<typeof writePrivateFile>>;
   try {
     written = await writePrivateFile(partial, source, limit);

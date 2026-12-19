@@ -25,6 +25,7 @@ interface RecordedReq {
   method: string;
   cookie?: string;
   authorization?: string;
+  headers: http.IncomingHttpHeaders;
 }
 
 function startFixtureServer(
@@ -123,6 +124,38 @@ describe("NavigationPolicyRegistry and dot-boundary evaluation", () => {
   });
 });
 
+describe("blockedPatterns path rules see through encoding, case and dot segments", () => {
+  test("/%61dmin, /Admin, /admin%2F.., //admin and double encoding all meet a /admin rule", () => {
+    const registry = new NavigationPolicyRegistry();
+    registry.register({
+      name: "no-admin",
+      allowedOrigins: ["https://corp.test"],
+      blockedPatterns: ["/admin", "https://corp.test/*/export"],
+    });
+    const policy = registry.resolve("no-admin");
+    const blocked = (path: string) => !evaluateNavigationPolicy(`https://corp.test${path}`, policy).allowed;
+    for (const path of [
+      "/admin",
+      "/%61dmin",
+      "/Admin",
+      "/ADMIN/users",
+      "/admin%2F..",
+      "/admin%2f..%2fx",
+      "//admin",
+      "/x/%2e%2e/admin",
+      "/%2561dmin",
+      "/x%5C..%5Cadmin",
+      "/reports/q3/EXPORT",
+      "/reports/q3/%65xport",
+    ]) {
+      expect([path, blocked(path)]).toEqual([path, true]);
+    }
+    for (const path of ["/", "/administrator", "/docs/admin-guide", "/adm%E0in", "/%zz/admin-x"]) {
+      expect([path, blocked(path)]).toEqual([path, false]);
+    }
+  });
+});
+
 describe("HTML to Markdown and plain text extractor", () => {
   test("strips script/style/noscript/template/comments, preserves exact hrefs, decodes entities once", () => {
     expect(decodeHtmlEntities("A &amp; B &lt;tag&gt; &quot;q&quot; &#39;s&#39; &#65; &#x42; &amp;lt;")).toBe(
@@ -196,6 +229,7 @@ describe("fetchPage loopback fixture: formats, SSRF, redirects, policies, and au
         method: req.method ?? "GET",
         cookie: req.headers.cookie,
         authorization: req.headers.authorization,
+        headers: req.headers,
       });
     const send = (
       res: http.ServerResponse,
@@ -429,6 +463,43 @@ describe("fetchPage loopback fixture: formats, SSRF, redirects, policies, and au
     expect(
       (await fetchPage(`${originA}/page`, { policy: "no-secrets", policyRegistry: registry })).policyName,
     ).toBe("no-secrets");
+  });
+
+  test("a cross-origin redirect keeps only safe caller headers; a same-origin one keeps them all", async () => {
+    const headers = {
+      "x-api-key": "k-secret",
+      "x-auth-token": "t-secret",
+      authorization: "Bearer a-secret",
+      "x-custom": "maybe-secret",
+      accept: "application/json",
+      "user-agent": "belljar-test",
+    };
+    const before = hitsB.length;
+    const cross = await fetchPage(`${originA}/redir-to-b`, {
+      allowLoopbackOrigins: [originA, originB],
+      format: "json",
+      headers,
+    });
+    expect(cross.finalUrl).toBe(`${originB}/land`);
+    const seen = hitsB[before]?.headers ?? {};
+    expect([seen["x-api-key"], seen["x-auth-token"], seen.authorization, seen["x-custom"]]).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect([seen.accept, seen["user-agent"]]).toEqual(["application/json", "belljar-test"]);
+
+    const sameBefore = hitsA.length;
+    const same = await fetchPage(`${originA}/redir-hop-1`, { allowLoopbackOrigins: [originA], headers });
+    expect(same.redirectCount).toBe(1);
+    const kept = hitsA[sameBefore + 1]?.headers ?? {};
+    expect([kept["x-api-key"], kept["x-auth-token"], kept.authorization]).toEqual([
+      "k-secret",
+      "t-secret",
+      "Bearer a-secret",
+    ]);
+    expect(hitsA[sameBefore + 1]?.path).toBe("/page");
   });
 
   test("Authenticated Fetch sends exact profile cookies for origin A and never leaks them across origins", async () => {

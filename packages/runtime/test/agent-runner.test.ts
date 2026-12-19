@@ -12,11 +12,13 @@ import {
   createModelJudge,
   createOpenAICompatibleModel,
   type JudgeFn,
+  type ModelMessage,
   type ModelPricing,
   SemanticError,
   type SemanticPage,
   SpendingCapLedger,
 } from "../src/index.ts";
+import { estimatePromptTokens } from "../src/semantic/metered-model.ts";
 
 const PROXY_KEYS = [
   "HTTP_PROXY",
@@ -476,10 +478,11 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
   test("4. clean mid-run stop() and AbortSignal interrupt preserve partial transcript and metrics", async () => {
     fixture.reset();
     const app = createShopApp();
-    const ledger = new SpendingCapLedger({ maxTokens: 1_000 });
+    const ledger = new SpendingCapLedger({ maxTokens: 100_000 });
     const model = createOpenAICompatibleModel({ baseUrl: fixture.baseUrl, model: "agent-fixture" });
 
-    // A) Call stop() while step 2 model request is in flight -> step 1 preserved, step 2 never acts, reservation cancelled.
+    // A) Call stop() while step 2 model request is in flight -> step 1 preserved, step 2 never acts, and the
+    // dispatched call settles its full reservation (the provider may bill a generation the client abandoned).
     fixture.enqueue(
       {
         content: '{"action":{"op":"fill","ref":"@e1","value":"widgets"}}',
@@ -500,9 +503,10 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     expect(stoppedRes.error).toEqual({ code: "stopped", message: "caller_stopped" });
     expect(stoppedRes.steps).toHaveLength(1);
     expect(app.acted).toHaveLength(1); // Step 2 click never ran!
-    expect(stoppedRes.metrics.calls).toBe(1);
-    expect(stoppedRes.metrics.totalTokens).toBe(100);
-    expect(ledger.snapshot().reservedTokens).toBe(0);
+    const abandoned = estimatePromptTokens(fixture.requests[1]?.messages as ModelMessage[]) + 150;
+    expect(stoppedRes.metrics.calls).toBe(2);
+    expect(stoppedRes.metrics.totalTokens).toBe(100 + abandoned);
+    expect(ledger.snapshot()).toMatchObject({ reservedTokens: 0, totalTokens: 100 + abandoned });
     expect(stoppedRes.transcript.length).toBeGreaterThanOrEqual(2);
 
     // B) Pre-aborted AbortSignal makes 0 model HTTP calls and 0 driver calls.

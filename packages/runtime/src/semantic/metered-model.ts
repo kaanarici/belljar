@@ -15,7 +15,7 @@ export interface SemanticBudgetOptions {
   readonly pricing?: ModelPricing;
   /** Per-call micro-USD reservation; the completion ceiling sent on the wire is derived to fit it. */
   readonly reserveMaxMicroUsd?: number;
-  /** Per-call token reservation, also the completion ceiling sent on the wire. */
+  /** Per-call completion ceiling sent on the wire; under a token cap the prompt estimate is reserved on top. */
   readonly reserveMaxTokens?: number;
 }
 
@@ -101,7 +101,8 @@ function planReservation(
     microUsd =
       budget.reserveMaxMicroUsd ?? calculateMicroUsd({ promptTokens: est, completionTokens: wire }, pricing);
   }
-  const tokens = deriveTokens ? est + (wire ?? 0) : (budget.reserveMaxTokens ?? 0);
+  // Settlement counts prompt plus completion, so a token cap must reserve both.
+  const tokens = snap.capTokens !== undefined ? est + (wire ?? 0) : (budget.reserveMaxTokens ?? 0);
   return { microUsd, tokens, ...(wire !== undefined ? { wireMaxTokens: wire } : {}) };
 }
 
