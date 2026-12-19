@@ -1,7 +1,7 @@
 # P01 result: agent restart with live client sockets and Chrome
 
 Question: can the node agent restart or upgrade while every live client socket and its Chrome stay intact?
-Code: `~/peel-browser/probes/P01/` (`owner.go`, `socket.ts`), raw JSON in `probes/P01/results/`. Host: Mac, 18 cores, 48 GiB, Chrome 159.0.8154.59 headless over `--remote-debugging-pipe`, Playwright `connectOverCDP` (playwright-core 1.66), temp HOME, `--use-mock-keychain`.
+Code: `probes/P01/` (`owner.go`, `socket.ts`). Tested on macOS with headless Chrome 159.0.8154.59 over `--remote-debugging-pipe`, Playwright `connectOverCDP` (playwright-core 1.66), temp `HOME`, and `--use-mock-keychain`.
 
 ## Setup
 
@@ -30,7 +30,7 @@ Code: `~/peel-browser/probes/P01/` (`owner.go`, `socket.ts`), raw JSON in `probe
 
 Ephemeral group (agent launched with `-ephemeral`, each session watches a stdin pipe from the parent): after a `SIGKILL` of the parent, 0/50 sessions and 0/50 Chrome groups were alive at 0.5 s and at 2 s. **PASS.**
 
-Load average (1 min) was 7 to 67 on 18 cores during the runs. Other workers shared the host: fd run 1 went 7→35, term run 1 32→31, fd run 2 27→37, term run 2 38→67.
+Host load was elevated during the runs (1-minute load average ranged from 7 to 67: fd run 1 went 7->35, term run 1 32->31, fd run 2 27->37, term run 2 38->67).
 
 ## Verdict
 
