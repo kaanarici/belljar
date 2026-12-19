@@ -10,12 +10,17 @@ COPY packages ./packages
 COPY skills ./skills
 
 # The runtime executes TypeScript sources directly, so no `bun run build` here.
-# Compile the tiny SCM_RIGHTS fdpass helper in the builder stage so the runtime image stays compiler-free.
+# Compile the tiny SCM_RIGHTS fdpass helper in the builder stage so the runtime image stays compiler-free
+# and stripped-env child processes find the digest-verified library directly beside native/fdpass.c.
 RUN bun install --frozen-lockfile \
     && apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && ARCH="$(bun -e 'console.log(process.arch)')" \
+    && DIGEST="$(sha256sum /app/packages/daemon/native/fdpass.c | cut -c1-16)" \
+    && LIB="/app/packages/daemon/native/libfdpass-linux-${ARCH}-${DIGEST}.so" \
+    && gcc -shared -fPIC -O2 -o "${LIB}" /app/packages/daemon/native/fdpass.c \
     && mkdir -p /usr/local/lib/belljar \
-    && gcc -shared -fPIC -O2 -o /usr/local/lib/belljar/libfdpass.so /app/packages/daemon/native/fdpass.c \
+    && ln -s "${LIB}" /usr/local/lib/belljar/libfdpass.so \
     && rm -rf /var/lib/apt/lists/*
 
 FROM debian:bookworm-slim AS runtime

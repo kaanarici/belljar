@@ -27,11 +27,15 @@ export interface FdPass {
 }
 
 function sourceLibPath(): string {
-  const src = join(import.meta.dir, "..", "native", "fdpass.c");
+  const nativeDir = join(import.meta.dir, "..", "native");
+  const src = join(nativeDir, "fdpass.c");
   const ext = process.platform === "darwin" ? "dylib" : "so";
   const digest = createHash("sha256").update(readFileSync(src)).digest("hex").slice(0, 16);
+  const libName = `libfdpass-${process.platform}-${process.arch}-${digest}.${ext}`;
+  const prebuilt = join(nativeDir, libName);
+  if (existsSync(prebuilt)) return prebuilt;
   const dir = join(tmpdir(), `belljar-fdpass-${process.getuid?.() ?? 0}`);
-  const out = join(dir, `libfdpass-${process.platform}-${process.arch}-${digest}.${ext}`);
+  const out = join(dir, libName);
   if (existsSync(out)) return out;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmp = `${out}.${process.pid}.tmp`;
