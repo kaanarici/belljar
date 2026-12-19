@@ -6,10 +6,11 @@
 // adopts the owners it finds, and tells the old agent to retire without touching them.
 
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { HTTP_V1_ROUTES, hashScopedToken, matchCdpDiscoveryPath } from "@belljar/contracts";
 import { extractBearerToken } from "./auth.ts";
+import { LOCK_EX, LOCK_NB, libc } from "./effect-disk.ts";
 import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
 import { type FdPass, loadFdPass } from "./fdpass.ts";
 import { isRecordingExport } from "./http.ts";
@@ -135,6 +136,17 @@ function socketFd(sock: unknown): number {
   return (sock as { fd: number }).fd;
 }
 
+// Pass the lock with the client socket. It survives agent replacement and releases on relay EOF or owner exit.
+function exportPermit(dir: string): number | undefined {
+  const { flock } = libc();
+  for (let i = 0; i < 2; i++) {
+    const fd = openSync(join(dir, `export-${i}.lock`), "a", 0o600);
+    if (flock(fd, LOCK_EX | LOCK_NB) === 0) return fd;
+    closeSync(fd);
+  }
+  return undefined;
+}
+
 /** Routes accepted connections: to owners by fd, to the agent's own server by relay, or answers itself. */
 class Front {
   unsettled = 0;
@@ -212,10 +224,19 @@ class Front {
     if (!owner.client.canHandoff(0)) {
       return writeError(s, 503, "service_unavailable", "owner_handoff_busy", 1_000);
     }
+    const permit = s.data.recording ? exportPermit(dirname(this.httpPath)) : undefined;
+    if (s.data.recording && permit === undefined)
+      return writeError(s, 429, "capacity_refused", "recording_export_busy", 1_000);
+    let fd: number;
+    try {
+      fd = this.fp.dup(socketFd(s));
+    } catch (error) {
+      if (permit !== undefined) closeSync(permit);
+      throw error;
+    }
     this.settle(s);
-    const fd = this.fp.dup(socketFd(s));
     s.close();
-    owner.client.handoff("", fd, s.data.recording);
+    owner.client.handoff("", fd, permit);
   }
 
   private relayLocal(s: FrontSocket): void {
@@ -286,7 +307,7 @@ class Front {
     if (this.owners.stopping || this.server.manager.getNodeState() !== "healthy") {
       return writeError(s, 503, "service_unavailable", "host_draining", 1_000);
     }
-    if (!this.owners.keyPending(key) && this.owners.occupied >= this.owners.maxOwners) {
+    if (!this.owners.keyPending(key) && this.owners.atCapacity) {
       return writeError(s, 429, "capacity_refused", "host_capacity_exhausted", 1_000);
     }
     try {
@@ -395,6 +416,7 @@ export async function startAgent(options: AgentOptions): Promise<Agent> {
   });
 
   const { manager } = front.server;
+  owners.webhooks = manager.webhooks;
   agentOwners.set(manager, owners);
   const snapshot = manager.getMetricsSnapshot.bind(manager);
   manager.getMetricsSnapshot = () => ({ ...snapshot(), activeLeases: owners.active });

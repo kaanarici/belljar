@@ -5,10 +5,10 @@
 // agent, and gives that copy to a successor agent on request.
 
 import { randomUUID } from "node:crypto";
-import { readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { debuglog } from "node:util";
-import type { RetirementReceipt } from "@belljar/contracts";
+import { hashScopedToken, type RetirementReceipt } from "@belljar/contracts";
 import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
 import { adoptFd, loadFdPass } from "./fdpass.ts";
 import { recordingSocket } from "./http.ts";
@@ -46,6 +46,7 @@ export interface OwnerRecord {
   principalId?: string;
   labels?: Record<string, string>;
   retired?: boolean;
+  lost?: boolean;
   retirement?: RetirementReceipt;
   createKey?: string;
   startedAtMs: number;
@@ -72,6 +73,7 @@ export interface Tombstone {
   createKey?: string;
   principalId?: string;
   retirement?: RetirementReceipt;
+  lost?: boolean;
   reason: "lost" | "ended";
   atMs: number;
 }
@@ -89,6 +91,7 @@ export function writeTombstone(dir: string, t: Omit<Tombstone, "atMs">): void {
       leaseId: t.leaseId,
       createKey: t.createKey,
       reason: t.reason,
+      lost: t.lost,
       principalId: t.principalId,
       retirement: t.retirement,
       atMs: Date.now(),
@@ -103,26 +106,104 @@ export function readTombstone(dir: string, slot: string): Tombstone | undefined 
   try {
     const t = JSON.parse(readFileSync(path, "utf8")) as Tombstone;
     if (Date.now() - t.atMs <= TOMBSTONE_TTL_MS) return t;
+    if (t.leaseId) rmSync(indexPath(dir, "leaseId", t.leaseId), { force: true });
+    if (t.createKey) rmSync(indexPath(dir, "createKey", t.createKey), { force: true });
     rmSync(path, { force: true });
   } catch (error) {
     debuglog("belljar")(`tombstone ${slot} unreadable: ${String(error)}`);
   }
 }
 
-/** Reads tombstones, deleting those older than a day. */
-export function readTombstones(dir: string): Tombstone[] {
-  const out: Tombstone[] = [];
+type IndexField = "leaseId" | "createKey";
+const indexPath = (dir: string, field: IndexField, key: string) =>
+  join(dir, `${field}-${hashScopedToken(key)}.idx`);
+
+// Eviction must never make a create key reusable. Spill just a slot pointer, and check the
+// original receipt and its TTL on a cold lookup. No directory scans on the request path.
+export class TombstoneIndex {
+  private readonly entries = new Map<string, Tombstone>();
+  private spilled = false;
+  constructor(
+    private readonly dir: string,
+    private readonly field: IndexField,
+  ) {}
+  get size() {
+    return this.entries.size;
+  }
+  remember(t: Tombstone) {
+    const key = t[this.field];
+    if (!key) return;
+    this.entries.delete(key);
+    this.entries.set(key, t);
+    if (this.entries.size > 4096) {
+      const oldest = this.entries.keys().next().value as string;
+      const slot = this.entries.get(oldest)?.slot;
+      if (slot) {
+        const path = indexPath(this.dir, this.field, oldest);
+        const tmp = `${path}.${process.pid}.tmp`;
+        writeFileSync(tmp, slot, { mode: 0o600 });
+        renameSync(tmp, path);
+        this.spilled = true;
+      }
+      this.entries.delete(oldest);
+    }
+  }
+  get(key: string): Tombstone | undefined {
+    const t = this.entries.get(key);
+    if (t) {
+      this.entries.delete(key);
+      if (Date.now() - t.atMs > TOMBSTONE_TTL_MS) return;
+      this.entries.set(key, t);
+      return t;
+    }
+    if (!this.spilled) return;
+    const path = indexPath(this.dir, this.field, key);
+    if (!existsSync(path)) return;
+    const slot = readFileSync(path, "utf8");
+    if (!/^[0-9a-f]{8}$/.test(slot)) return;
+    const cold = readTombstone(this.dir, slot);
+    if (cold?.[this.field] === key) return cold;
+  }
+}
+
+export function* readTombstones(dir: string): Generator<Tombstone> {
   for (const name of readdirSync(dir)) {
     if (!name.endsWith(".tomb")) continue;
     const t = readTombstone(dir, name.slice(0, -5));
-    if (t) out.push(t);
+    if (t) yield t;
   }
-  return out;
 }
 
 export function removeOwnerFiles(dir: string, slot: string): void {
   for (const suffix of [".json", ".r", ".b", ".h", ".h.e", ".log"])
     rmSync(join(dir, `${slot}${suffix}`), { force: true });
+}
+
+function adopt(
+  server: ReturnType<typeof startDaemon>,
+  base: string,
+  fd: number,
+  prefix: Uint8Array,
+  recording: boolean,
+  permit?: number,
+) {
+  if (process.env.BELLJAR_AGENT_DEBUG) console.error(JSON.stringify({ t: Date.now(), event: "adopt", fd }));
+  const relay = new Relay(() => {
+    if (permit !== undefined) closeSync(permit);
+  });
+  relay.push(0, prefix);
+  adoptFd({ fd, socket: relayHandlers, data: { relay, side: 0 } } as unknown as Bun.FdSocketOptions).catch(
+    (error) => {
+      console.error(JSON.stringify({ event: "owner_adopt_failed", error: String(error) }));
+      relay.shut();
+    },
+  );
+  try {
+    connectUpstream(relay, recording ? recordingSocket(server) : `${base}.h`);
+  } catch (error) {
+    console.error(JSON.stringify({ event: "owner_upstream_failed", error: String(error) }));
+    relay.shut();
+  }
 }
 
 export async function runOwner(params: {
@@ -140,7 +221,7 @@ export async function runOwner(params: {
     pid: process.pid,
     incarnation: randomUUID(),
     origin,
-    startedAtMs: Date.now(),
+    startedAtMs: Date.now() - process.uptime() * 1000,
   };
   const writeRecord = () => {
     const tmp = `${base}.json.tmp`;
@@ -180,46 +261,45 @@ export async function runOwner(params: {
     for (const bell of bells) bell.send({ t: "ticket", hash, expiresAtMs });
   };
 
+  // The agent owns subscriptions. Preserve the manager's replay filtering and failure classification.
+  server.manager.webhooks.emit = (_principal, event, leaseId) => {
+    if (event === "lease.lost") record.lost = true;
+    if (event === "handoff.paused" || event === "handoff.resumed")
+      for (const bell of bells) bell.send({ t: "handoff", event, leaseId });
+  };
+
   // Release admission independently of process exit. The retiring owner can still flush its receipt.
   let linger: ReturnType<typeof setTimeout> | undefined;
   server.manager.onLeaseRetired((leaseId) => {
     if (leaseId !== record.leaseId || record.retired) return;
     record.retired = true;
-    linger = setTimeout(finish, params.maxLingerMs ?? (params.daemon.drainGraceMs ?? 30_000) + 5_000);
     record.retirement = server.manager.access.retirement(leaseId);
     writeRecord();
     writeTombstone(dir, { ...record, reason: "ended" });
-    for (const bell of bells) bell.send({ t: "retired", leaseId, retirement: record.retirement });
+    linger = setTimeout(finish, params.maxLingerMs ?? 5000);
+    for (const bell of bells)
+      bell.send({ t: "retired", leaseId, retirement: record.retirement, lost: record.lost });
   });
-
-  const adopt = (fd: number, prefix: Uint8Array, recording: boolean) => {
-    if (process.env.BELLJAR_AGENT_DEBUG) console.error(JSON.stringify({ t: Date.now(), event: "adopt", fd }));
-    const relay = new Relay();
-    relay.push(0, prefix);
-    adoptFd({ fd, socket: relayHandlers, data: { relay, side: 0 } } as unknown as Bun.FdSocketOptions).catch(
-      (error) => {
-        console.error(JSON.stringify({ event: "owner_adopt_failed", error: String(error) }));
-        relay.shut();
-      },
-    );
-    try {
-      connectUpstream(relay, recording ? recordingSocket(server) : `${base}.h`);
-    } catch (error) {
-      console.error(JSON.stringify({ event: "owner_upstream_failed", error: String(error) }));
-      relay.shut();
-    }
-  };
 
   const drain = () => {
     for (const ch of channels) {
       for (const { msg, fds } of ch.read(0)) {
         const [fd, ...extra] = fds;
+        const permit =
+          msg.t === "conn" && fd !== undefined && msg.recording === true ? extra.shift() : undefined;
         for (const x of extra) fp.close(x);
         if (msg.t === "conn" && fd !== undefined) {
           if (typeof msg.id === "string") {
             for (const bell of bells) bell.send({ t: "received", id: msg.id });
           }
-          adopt(fd, Buffer.from(String(msg.prefix ?? ""), "base64"), msg.recording === true);
+          adopt(
+            server,
+            base,
+            fd,
+            Buffer.from(String(msg.prefix ?? ""), "base64"),
+            msg.recording === true,
+            permit,
+          );
         } else {
           if (fd !== undefined) fp.close(fd);
           if (msg.t === "listener") ch.send({ t: "listener", origin }, [OWNER_LISTENER_FD]);

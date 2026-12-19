@@ -23,6 +23,7 @@ export const LOCAL_DAEMON_SPEC = {
   defaultIdleShutdownMs: 60_000,
   startupTimeoutMs: 15_000,
   startupPollMs: 40,
+  stopGraceMs: 10_000 + 3_000,
   stopCommandTimeoutMs: 20_000,
   daemonStopArgs: ["daemon", "stop", "--json"],
   daemonStartBaseArgs: "daemon --host 127.0.0.1 --port 0 --backend local --warm-pool 0".split(" "),
@@ -36,7 +37,6 @@ export const LOCAL_DAEMON_SPEC = {
   envIdleShutdownMs: "BELLJAR_DAEMON_IDLE_MS",
   envSessionOwners: "BELLJAR_SESSION_OWNERS",
 } as const;
-
 const quoteList = (vals: readonly string[]) => vals.map((v) => JSON.stringify(v)).join(", ");
 
 const DAEMON_CONST_FIELDS: ReadonlyArray<
@@ -54,6 +54,7 @@ const DAEMON_CONST_FIELDS: ReadonlyArray<
   ["defaultIdleShutdownMs", "DAEMON_DEFAULT_IDLE_SHUTDOWN_MS", "daemonDefaultIdleMs", "int"],
   ["startupTimeoutMs", "DAEMON_STARTUP_TIMEOUT_S", "daemonStartupTimeout", "ms"],
   ["startupPollMs", "DAEMON_STARTUP_POLL_S", "daemonStartupPoll", "ms"],
+  ["stopGraceMs", "DAEMON_STOP_GRACE_S", "daemonStopGrace", "ms"],
   ["stopCommandTimeoutMs", "DAEMON_STOP_TIMEOUT_S", "daemonStopCommandTimeout", "ms"],
   ["noProxyValue", "DAEMON_NO_PROXY_VALUE", "daemonNoProxyValue", "str"],
   ["envRuntimeDir", "ENV_RUNTIME_DIR", "envRuntimeDir", "str"],
@@ -266,9 +267,9 @@ export function renderPythonLocalDaemon(): string {
     "# SPDX-License-Identifier: Apache-2.0\n# GENERATED from scripts/catalog-gen-daemon.ts (CLI browse-state.ts protocol). Do not edit.",
     "from __future__ import annotations\n\nimport json\nimport os\nimport subprocess\nimport time",
     "from collections.abc import Iterator\nfrom contextlib import contextmanager\nfrom pathlib import Path\nfrom typing import Any\n",
-    ...pyLines.slice(0, 13),
+    ...pyLines.slice(0, 14),
     ...pyTuples,
-    ...pyLines.slice(13),
+    ...pyLines.slice(14),
     `\n\n${renderPythonDaemonBody()}\n`,
   ].join("\n");
 }

@@ -196,7 +196,7 @@ export interface ControlClient {
   bell: Bell;
   canHandoff(prefixBytes: number): boolean;
   /** Owns the fd until receipt, channel loss or timeout. */
-  handoff(prefix: string, fd: number, recording?: boolean): void;
+  handoff(prefix: string, fd: number, permit?: number): void;
   readonly pending: number;
   /** Sends on the raw channel and rings the bell so the peer drains it. */
   post(msg: WireMsg, fds?: readonly number[]): void;
@@ -212,7 +212,7 @@ export async function connectControl(
   const pending = new Map<string, () => void>();
   // sendmsg can block the accept loop if the peer is busy. Keep a small window on the raw
   // socket. The remaining fds wait in order, bounded by count, prefix bytes and deadline.
-  const waiting = new Map<string, { prefix: string; fd: number; recording?: boolean }>();
+  const waiting = new Map<string, { prefix: string; fd: number; permit?: number }>();
   let waitingBytes = 0;
   let channel: FdChannel | undefined;
   let disposed = false;
@@ -266,12 +266,15 @@ export async function connectControl(
     }
   };
   const pump = () => {
-    for (const [id, { prefix, fd, recording }] of waiting) {
+    for (const [id, { prefix, fd, permit }] of waiting) {
       if (pending.size - waiting.size >= 8) break;
       waiting.delete(id);
       waitingBytes -= prefix.length;
       try {
-        post({ t: "conn", prefix, id, recording }, [fd]);
+        post(
+          { t: "conn", prefix, id, recording: permit !== undefined },
+          permit === undefined ? [fd] : [fd, permit],
+        );
       } catch (error) {
         // A partial frame cannot be resumed on a new channel or followed by more frames.
         console.error(JSON.stringify({ event: "owner_transfer_failed", error: String(error) }));
@@ -289,25 +292,26 @@ export async function connectControl(
     get pending() {
       return pending.size;
     },
-    handoff(prefix, clientFd, recording) {
+    handoff(prefix, clientFd, permit) {
       // On Darwin, the kernel can flush a socket whose only reference is in a queued SCM_RIGHTS
       // message. Retain a real fd until recvmsg, never resend the request, and bound stalled transfers.
       const id = randomUUID();
-      const release = () => {
+      const release = (acknowledged = true) => {
         if (!pending.delete(id)) return;
         clearTimeout(timer);
         const queued = waiting.get(id);
         if (queued && waiting.delete(id)) waitingBytes -= queued.prefix.length;
         fp.close(clientFd);
-        pump();
+        if (permit !== undefined) fp.close(permit);
+        if (acknowledged) pump();
       };
       const timer = setTimeout(() => {
         const body = JSON.stringify({
           error: {
             code: "service_unavailable",
-            reason: "owner_handoff_timeout",
+            reason: waiting.has(id) ? "owner_handoff_timeout" : "outcome_unknown",
             requestId: id,
-            retryable: true,
+            retryable: waiting.has(id),
           },
         });
         try {
@@ -320,12 +324,12 @@ export async function connectControl(
         } catch (error) {
           debuglog("belljar")("handoff timeout response failed: %s", String(error));
         } finally {
-          release();
+          release(false);
         }
       }, 5_000);
       timer.unref();
       pending.set(id, release);
-      waiting.set(id, { prefix, fd: clientFd, recording });
+      waiting.set(id, { prefix, fd: clientFd, permit });
       waitingBytes += prefix.length;
       pump();
     },

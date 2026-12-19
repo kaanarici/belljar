@@ -23,6 +23,7 @@ DAEMON_STALE_EMPTY_LOCK_AGE_S: float = 2
 DAEMON_DEFAULT_IDLE_SHUTDOWN_MS: int = 60000
 DAEMON_STARTUP_TIMEOUT_S: float = 15
 DAEMON_STARTUP_POLL_S: float = 0.04
+DAEMON_STOP_GRACE_S: float = 13
 DAEMON_STOP_TIMEOUT_S: float = 20
 DAEMON_STOP_ARGS: tuple[str, ...] = ("daemon", "stop", "--json",)
 DAEMON_START_BASE_ARGS: tuple[str, ...] = ("daemon", "--host", "127.0.0.1", "--port", "0", "--backend", "local", "--warm-pool", "0",)

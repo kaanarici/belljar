@@ -4,13 +4,12 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AccessAuditLog, formatGenerationEtag } from "@belljar/contracts";
+import { AccessAuditLog, formatGenerationEtag, verifyWebhookSignature } from "@belljar/contracts";
 import { startDaemon } from "../src/factory.ts";
 import { loadFdPass } from "../src/fdpass.ts";
 import { readOwnerRecords } from "../src/owner-process.ts";
 import { OwnerRegistry } from "../src/owner-registry.ts";
 import {
-  connectControl,
   connectUpstream,
   type FdChannel,
   Relay,
@@ -24,9 +23,9 @@ const agentScript = `
 import {startAgent} from "./agent-front.ts";
 const {DIR: dir, KEY: key, OTHER: other, SCRIPT: script} = process.env;
 const agent = await startAgent({
-  dir, hostname:"127.0.0.1", port:0, maxOwners:2, drainGraceMs:0, onExit:()=>process.exit(0),
+  dir, hostname:"127.0.0.1", port:0, maxOwners:process.env.HOLD_EXPORTS?3:2, drainGraceMs:0, onExit:()=>process.exit(0),
   ownerCommand:[process.execPath,"-e",script,"--"], ownerEnv:process.env,
-  daemon:{apiKeys:[{key, principalId:"one"},{key:other,principalId:"two"}],
+  daemon:{allowLoopbackWebhooks:true,apiKeys:[{key, principalId:"one",allowAnyLoopback:true},{key:other,principalId:"two"}],
     capacityReaderKeys:[key], adminTokens:[key],localProviderOptions:{warmPoolSize:0}},
 });
 await Bun.write(dir+"/origin",agent.origin);
@@ -39,7 +38,13 @@ import {runOwner} from "./owner-process.ts";
 import {RuntimeSession} from "@belljar/runtime";
 // A delayed encoder exercises Bun's real HTTP idle timer without invoking ffmpeg.
 RuntimeSession.prototype.exportRecordingVideo=async function(path) {
-  await Bun.sleep(12000);
+  if (process.env.HOLD_EXPORTS) {
+    await Bun.write(process.env.DIR+"/encoding-"+process.pid,"");
+    while (!(await Bun.file(process.env.DIR+"/release").exists())) {
+      if ((await import("node:fs")).readdirSync(process.env.DIR).filter(n=>n.startsWith("encoding-")).length===3) break;
+      await Bun.sleep(5);
+    }
+  } else await Bun.sleep(12000);
   const bytes=await Bun.write(path,"delayed export");
   return {path,bytes};
 };
@@ -74,10 +79,9 @@ async function until(check: () => boolean, ms = 1500) {
   expect(check()).toBe(true);
 }
 
-async function fixture() {
+async function fixture(holdExports = false) {
   const dir = mkdtempSync(join(tmpdir(), "bj-hard-"));
-  const key = randomUUID(),
-    other = randomUUID();
+  const [key, other] = [randomUUID(), randomUUID()];
   const start = async () => {
     const child = Bun.spawn([process.execPath, "-e", agentScript], {
       cwd: src,
@@ -91,6 +95,7 @@ async function fixture() {
         KEY: key,
         OTHER: other,
         SCRIPT: ownerScript,
+        HOLD_EXPORTS: holdExports ? "1" : undefined,
       },
     });
     try {
@@ -350,35 +355,6 @@ test("oversized request heads are rejected by the front", async () => {
   expect((await f.request(`/v1/health?${"x".repeat(17000)}`)).status).toBe(413);
 });
 
-test("unacknowledged handoff returns a typed 503 before releasing the descriptor", async () => {
-  const fp = await loadFdPass();
-  const dir = mkdtempSync(join(tmpdir(), "bj-time-"));
-  const base = join(dir, "c");
-  const raw: FdChannel[] = [];
-  const control = await serveControl(base, { onRaw: (ch) => void raw.push(ch), onBell() {} });
-  const client = await connectControl(
-    base,
-    () => {},
-    () => {},
-  );
-  const [peer, fd] = fp.socketpair();
-  try {
-    client.handoff("", fd);
-    await until(() => client.pending === 0, 5800);
-    const response = Buffer.from(fp.recv(peer, 4096, 100)?.payload ?? []).toString();
-    expect(response).toStartWith("HTTP/1.1 503");
-    expect(JSON.parse(response.split("\r\n\r\n")[1] ?? "")).toMatchObject({
-      error: { code: "service_unavailable", reason: "owner_handoff_timeout" },
-    });
-  } finally {
-    client.bell.close();
-    fp.close(peer);
-    for (const ch of raw) ch.close();
-    control.stop();
-    rmSync(dir, { recursive: true, force: true });
-  }
-}, 7000);
-
 test("concurrent misses share one scan and do not remove a live starting owner's files", async () => {
   const dir = mkdtempSync(join(tmpdir(), "bj-scan-"));
   const base = join(dir, "abc12345");
@@ -467,4 +443,56 @@ test("a stale owner snapshot cannot replace a confirmed receipt with a loss", as
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("two acknowledged exports block a third owner until the response completes", async () => {
+  await using f = await fixture(true);
+  const requests: (() => Promise<Response>)[] = [];
+  for (let i = 0; i < 3; i++) {
+    const r = (await (await f.create()).json()) as { handle: string; status: { owner: { token: string } } };
+    requests.push(() =>
+      f.request(`/v1/leases/${r.handle}/live/recording/export`, "GET", undefined, r.status.owner.token),
+    );
+  }
+  const running = requests.slice(0, 2).map((run) => run());
+  try {
+    await until(
+      () => readOwnerRecords(f.dir).filter((r) => existsSync(join(f.dir, `encoding-${r.pid}`))).length === 2,
+    );
+    const third = await requests[2]?.();
+    expect(third?.status).toBe(429);
+    expect(await third?.json()).toMatchObject({
+      error: { code: "capacity_refused", reason: "recording_export_busy" },
+    });
+  } finally {
+    writeFileSync(join(f.dir, "release"), "");
+    await Promise.allSettled(running);
+  }
+  for (const res of await Promise.all(running)) expect(await res.text()).toBe("delayed export");
+  expect((await requests[2]?.())?.status).toBe(200);
+}, 10000);
+
+test("the agent signs a loss when the owner dies without a retirement", async () => {
+  await using f = await fixture();
+  const hits: string[] = [];
+  const secret = randomUUID();
+  using receiver = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const body = await req.text();
+      if (verifyWebhookSignature(body, req.headers.get("x-belljar-signature-256") ?? "", secret))
+        hits.push(JSON.parse(body).leaseId);
+      return new Response(null, { status: 204 });
+    },
+  });
+  const body = JSON.stringify({ url: receiver.url.href, secret, events: ["lease.lost"] });
+  expect((await f.request("/v1/webhooks", "POST", body)).status).toBe(201);
+  const path = await lease(f);
+  const [owner] = readOwnerRecords(f.dir);
+  if (!owner?.leaseId) throw Error("missing owner lease");
+  process.kill(owner.pid, "SIGKILL");
+  await until(() => hits.length === 1);
+  expect((await f.request(path)).status).toBe(410);
+  expect(hits).toEqual([owner.leaseId]);
 });

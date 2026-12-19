@@ -12,9 +12,6 @@ export function serveWebhookRoute(
   assertAllowedRequestOrigin(req, origin);
   const actor = options.auth.authenticateRequestActor(req);
   if (!actor) throw new DaemonHttpError(401, "unauthorized", "invalid_api_key");
-  // The split-owner front does not observe individual owners' transitions.
-  if (options.refuseCreates)
-    throw new DaemonHttpError(503, "service_unavailable", "webhook_owner_unavailable");
   return options.manager.webhooks.handle(req, actor.principalId, requestId, ({ hostname, origin }) => {
     if (isLoopbackHost(hostname))
       return actor.allowAnyLoopback || (actor.allowLoopbackOrigins?.has(origin) ?? actor.allowPublicInternet);

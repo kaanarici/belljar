@@ -343,3 +343,44 @@ test("the bell wakes the owner while a raw frame larger than the Unix send buffe
     rmSync(dir, { recursive: true, force: true });
   }
 }, 6000);
+
+test("posted timeouts are uncertain and only a never-posted request is retryable", async () => {
+  const fp = await loadFdPass();
+  const dir = mkdtempSync(join(tmpdir(), "bj-time-"));
+  const base = join(dir, "c");
+  const raw: FdChannel[] = [];
+  const control = await serveControl(base, { onRaw: (ch) => void raw.push(ch), onBell() {} });
+  const client = await connectControl(
+    base,
+    () => {},
+    () => {},
+  );
+  const pairs = Array.from({ length: 10 }, () => fp.socketpair());
+  try {
+    for (const [, fd] of pairs) client.handoff("", fd);
+    const deadline = Date.now() + 5800;
+    while (client.pending && Date.now() < deadline) await Bun.sleep(10);
+    expect(client.pending).toBe(0);
+    const frames = raw.flatMap((ch) => ch.read());
+    const posted = new Set(frames.map(({ msg }) => msg.id));
+    for (const { fds } of frames) for (const fd of fds) fp.close(fd);
+    expect(posted.size).toBe(8);
+    for (const [peer] of pairs) {
+      const response = Buffer.from(fp.recv(peer, 4096, 100)?.payload ?? []).toString();
+      expect(response).toStartWith("HTTP/1.1 503");
+      const { error } = JSON.parse(response.split("\r\n\r\n")[1] ?? "");
+      expect(error.code).toBe("service_unavailable");
+      expect(error).toMatchObject(
+        posted.has(error.requestId)
+          ? { reason: "outcome_unknown", retryable: false }
+          : { reason: "owner_handoff_timeout", retryable: true },
+      );
+    }
+  } finally {
+    client.bell.close();
+    for (const [peer] of pairs) fp.close(peer);
+    for (const ch of raw) ch.close();
+    control.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 7000);

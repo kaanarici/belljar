@@ -331,7 +331,7 @@ export async function localDaemonStatus(runtimeDir: string): Promise<LocalDaemon
  */
 export async function stopLocalDaemon(
   runtimeDir: string,
-  graceMs = 5_000,
+  graceMs: number = LOCAL_DAEMON_SPEC.stopGraceMs,
 ): Promise<{ stopped: boolean; pid?: number; forced?: boolean; stale: boolean }> {
   ensurePrivateDir(runtimeDir);
   return withFileLock(

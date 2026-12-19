@@ -16,6 +16,7 @@ export const LOCAL_DAEMON_SPEC = {
   defaultIdleShutdownMs: 60000,
   startupTimeoutMs: 15000,
   startupPollMs: 40,
+  stopGraceMs: 13000,
   stopCommandTimeoutMs: 20000,
   daemonStopArgs: ["daemon", "stop", "--json"],
   daemonStartBaseArgs: [

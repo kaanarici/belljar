@@ -2,9 +2,9 @@
 // The agent's view of its session owners: adoption from records on disk, spawning, lookup by lease and create
 // key, and tombstones that let a later agent answer for a session that is gone.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, openSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { LeaseSummaryV1, RetirementReceipt } from "@belljar/contracts";
 import { registerOwnerDirectory } from "./lease-directory.ts";
@@ -17,9 +17,11 @@ import {
   removeOwnerFiles,
   TicketRoutes,
   type Tombstone,
+  TombstoneIndex,
   writeTombstone,
 } from "./owner-process.ts";
 import { type ControlClient, connectControl, type WireMsg } from "./owner-wire.ts";
+import type { DaemonWebhooks } from "./webhooks.ts";
 
 const OWNER_BOOT_MS = 15_000;
 const HELLO_MS = 2_000;
@@ -56,13 +58,27 @@ export function askListener(peer: ControlClient): { fd: number; origin: string }
   return null;
 }
 
-function isAlive(pid: number): boolean {
+// ps reports whole seconds. A process born after the record cannot be its owner.
+// Older records predate startedAtMs, so use their last write as an upper bound.
+function sameProcess(dir: string, record: OwnerRecord): boolean {
+  const { pid, slot } = record;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
   }
+  const stamp = record.startedAtMs ?? statSync(join(dir, `${slot}.json`), { throwIfNoEntry: false })?.mtimeMs;
+  if (!stamp) return false;
+  const result = spawnSync("ps", ["-p", String(pid), "-o", "stat=", "-o", "lstart="], {
+    encoding: "utf8",
+    env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
+    timeout: 1000,
+  });
+  const match = result.stdout?.trim().match(/^(\S+)\s+(.+)$/);
+  if (!match || match[1]?.startsWith("Z")) return false;
+  const started = Date.parse(`${match[2]} UTC`);
+  return started <= stamp + 1000 && (!record.startedAtMs || started >= stamp - OWNER_BOOT_MS);
 }
 
 export class OwnerRegistry {
@@ -75,8 +91,10 @@ export class OwnerRegistry {
   private readonly byKey = new Map<string, Owner>();
   private readonly pendingKeys = new Map<string, Promise<Owner>>();
   /** Leases whose owner is gone, with why; persisted as tombstones so a successor answers the same. */
-  private readonly goneLeases = new Map<string, Omit<Tombstone, "atMs">>();
-  private readonly endedKeys = new Set<string>();
+  private readonly goneLeases: TombstoneIndex;
+  private readonly endedKeys: TombstoneIndex;
+  webhooks?: DaemonWebhooks;
+  private stopDeadline?: number;
   spawning = 0;
   /** Set while `daemon stop` ends owners, so their exits are not recorded as lost sessions. */
   stopping = false;
@@ -87,6 +105,9 @@ export class OwnerRegistry {
     private readonly spawnArgs: { command: readonly string[]; env: Record<string, string | undefined> },
     readonly maxOwners: number,
   ) {
+    this.goneLeases = new TombstoneIndex(dir, "leaseId");
+    this.endedKeys = new TombstoneIndex(dir, "createKey");
+    for (const t of readTombstones(dir)) this.bury(t);
     registerOwnerDirectory(dir, async (principalId, matches) => {
       const live = this.all().filter(
         ({ record }) => !record.retired && record.principalId === principalId && matches(record.labels ?? {}),
@@ -111,6 +132,12 @@ export class OwnerRegistry {
     for (const rec of this.unreachable.values()) if (!rec.retired) count += 1;
     for (const owner of this.owners.values()) if (!owner.record.retired) count += 1;
     return count;
+  }
+
+  get atCapacity(): boolean {
+    const active = this.occupied;
+    const retired = this.size + this.unreachable.size + this.spawning - active;
+    return active >= this.maxOwners || retired >= this.maxOwners;
   }
 
   all(): Owner[] {
@@ -152,7 +179,7 @@ export class OwnerRegistry {
   }
 
   keyEnded(key: string): boolean {
-    return this.endedKeys.has(key);
+    return Boolean(this.endedKeys.get(key));
   }
 
   keyPending(key: string): boolean {
@@ -179,10 +206,16 @@ export class OwnerRegistry {
     return null;
   }
 
-  private bury(t: Omit<Tombstone, "atMs">): void {
-    if (t.leaseId) this.goneLeases.set(t.leaseId, t);
+  private bury(t: Omit<Tombstone, "atMs">, notify = false): void {
+    const entry = { atMs: Date.now(), ...t };
+    const { leaseId, principalId } = entry;
+    if (notify && leaseId && principalId && !this.gone(leaseId)) {
+      const lost = entry.reason === "lost" || entry.lost || entry.retirement?.reason === "engine_crash";
+      this.webhooks?.emit(principalId, lost ? "lease.lost" : "lease.ended", leaseId);
+    }
+    this.goneLeases.remember(entry);
+    this.endedKeys.remember(entry);
     this.unreachable.delete(t.slot);
-    if (t.createKey) this.endedKeys.add(t.createKey);
   }
 
   private forget(owner: Owner, lost: boolean): void {
@@ -192,14 +225,14 @@ export class OwnerRegistry {
     const { leaseId, createKey } = owner.record;
     if (leaseId) this.byLease.delete(leaseId);
     if (createKey) this.byKey.delete(createKey);
-    if (lost && isAlive(owner.record.pid)) {
-      if (owner.record.retired) {
-        this.bury({ ...owner.record, reason: "ended" });
-        return;
-      }
+    if (lost && sameProcess(this.dir, owner.record)) {
       // A failed transport is not a dead session. Reserve its key and capacity until re-adoption.
       this.unreachable.set(owner.slot, owner.record);
       this.nextScan = 0;
+      setTimeout(() => {
+        if (!this.stopping && this.unreachable.has(owner.slot))
+          void this.recover().catch((error) => this.debug("recover_failed", { error: String(error) }));
+      }, 300).unref();
       return;
     }
     this.finishRecord(owner.record, lost);
@@ -213,13 +246,13 @@ export class OwnerRegistry {
       final.leaseId === record.leaseId &&
       final.createKey === record.createKey
     ) {
-      this.bury(final);
+      this.bury(final, true);
       removeOwnerFiles(this.dir, record.slot);
       return;
     }
     const reason = lost && !record.retired ? "lost" : "ended";
     const t = { ...record, reason } as const;
-    this.bury(t);
+    this.bury(t, true);
     if (lost) {
       writeTombstone(this.dir, t);
       removeOwnerFiles(this.dir, record.slot);
@@ -232,8 +265,7 @@ export class OwnerRegistry {
       | { id: string; resolve: (rows: LeaseSummaryV1[]) => void; promise: Promise<LeaseSummaryV1[]> }
       | undefined;
     let clean = false;
-    let retired = false;
-    let retirement: RetirementReceipt | undefined;
+    let greeting: OwnerRecord | undefined;
     const tickets = new TicketRoutes();
     let hello!: (rec: OwnerRecord) => void;
     const helloP = new Promise<OwnerRecord>((resolve) => {
@@ -242,21 +274,35 @@ export class OwnerRegistry {
     const client = await connectControl(
       join(this.dir, slot),
       (msg: WireMsg) => {
-        if (msg.t === "hello") hello(msg as unknown as OwnerRecord);
-        else if (msg.t === "directory" && pending && msg.id === pending.id && Array.isArray(msg.leases)) {
+        if (msg.t === "hello") {
+          greeting = msg as unknown as OwnerRecord;
+          hello(greeting);
+        } else if (msg.t === "directory" && pending && msg.id === pending.id && Array.isArray(msg.leases)) {
           pending.resolve(msg.leases as LeaseSummaryV1[]);
         } else if (msg.t === "bye") clean = true;
         else if (msg.t === "ticket" && typeof msg.hash === "string" && typeof msg.expiresAtMs === "number") {
           tickets.remember(msg.hash, msg.expiresAtMs);
-        } else if (msg.t === "retired") {
-          retired = true;
-          retirement = msg.retirement as RetirementReceipt | undefined;
-          if (owner) Object.assign(owner.record, { retired, retirement });
-        } else if (msg.t === "lease" && owner && typeof msg.leaseId === "string") {
-          owner.record.leaseId = msg.leaseId;
-          if (typeof msg.principalId === "string") owner.record.principalId = msg.principalId;
-          owner.record.labels = msg.labels as Record<string, string>;
-          this.byLease.set(msg.leaseId, owner);
+        } else if (greeting) {
+          const rec = greeting;
+          if (msg.t === "retired" && !rec.retired) {
+            rec.retired = true;
+            rec.retirement = msg.retirement as RetirementReceipt | undefined;
+            rec.lost = msg.lost === true;
+            this.bury({ ...rec, reason: "ended" }, true);
+          } else if (msg.t === "lease" && typeof msg.leaseId === "string" && !rec.leaseId) {
+            rec.leaseId = msg.leaseId;
+            if (typeof msg.principalId === "string") rec.principalId = msg.principalId;
+            rec.labels = msg.labels as Record<string, string>;
+            if (owner) this.byLease.set(msg.leaseId, owner);
+            if (rec.principalId) this.webhooks?.emit(rec.principalId, "lease.created", msg.leaseId);
+          } else if (
+            msg.t === "handoff" &&
+            rec.principalId &&
+            rec.leaseId &&
+            (msg.event === "handoff.paused" || msg.event === "handoff.resumed")
+          ) {
+            this.webhooks?.emit(rec.principalId, msg.event, rec.leaseId);
+          }
         }
       },
       () => {
@@ -271,7 +317,6 @@ export class OwnerRegistry {
       client.bell.close();
       throw new OwnerSilent(slot);
     }
-    if (retired) Object.assign(record, { retired, retirement });
     const list = (principalId: string) => {
       if (pending) return pending.promise;
       const id = randomUUID();
@@ -289,10 +334,12 @@ export class OwnerRegistry {
       return promise;
     };
     owner = { slot, record, client, tickets, ended: false, list };
+    if (record.retired) this.bury({ ...record, reason: "ended" }, this.unreachable.has(slot));
     this.unreachable.delete(slot);
     this.owners.set(slot, owner);
     if (record.leaseId) this.byLease.set(record.leaseId, owner);
     if (record.createKey) this.byKey.set(record.createKey, owner);
+    if (this.stopping) this.end(owner);
     return owner;
   }
 
@@ -309,26 +356,28 @@ export class OwnerRegistry {
 
   private async adoptRecords(): Promise<number> {
     let adopted = 0;
-    for (const t of readTombstones(this.dir)) this.bury(t);
     const records = new Map(this.unreachable);
-    for (const rec of readOwnerRecords(this.dir)) records.set(rec.slot, rec);
-    for (const rec of records.values()) {
-      if (this.owners.has(rec.slot) || this.starting.has(rec.slot)) continue;
+    // During stop, live owners are already draining. Never re-adopt one from a stale disk snapshot.
+    if (!this.stopping) for (const rec of readOwnerRecords(this.dir)) records.set(rec.slot, rec);
+    const adopt = async (rec: OwnerRecord) => {
+      if (this.owners.has(rec.slot) || this.starting.has(rec.slot)) return;
       try {
         await this.connect(rec.slot);
         adopted += 1;
       } catch (error) {
         this.debug("owner_unreachable", { slot: rec.slot, silent: error instanceof OwnerSilent });
-        if (isAlive(rec.pid)) this.unreachable.set(rec.slot, rec);
+        if (error instanceof OwnerSilent || sameProcess(this.dir, rec)) this.unreachable.set(rec.slot, rec);
         else this.finishRecord(rec, true);
       }
-    }
+    };
+    if (this.stopping) await Promise.all(Array.from(records.values(), adopt));
+    else for (const rec of records.values()) await adopt(rec);
     return adopted;
   }
 
   async find(leaseId: string): Promise<Owner | undefined> {
     const known = this.byLease.get(leaseId);
-    if (known || this.goneLeases.has(leaseId)) return known;
+    if (known || this.goneLeases.get(leaseId)) return known;
     await this.scan();
     return this.byLease.get(leaseId);
   }
@@ -391,13 +440,26 @@ export class OwnerRegistry {
     }
   }
 
-  /** `daemon stop`: ask every owner to end its session and wait for them to go. */
+  private end(owner: Owner) {
+    const graceMs = Math.max(0, (this.stopDeadline ?? 0) - Date.now());
+    owner.client.bell.send({ t: "end", graceMs });
+  }
+
   async endAll(graceMs: number): Promise<void> {
     this.stopping = true;
+    this.stopDeadline = Date.now() + graceMs;
+    for (const owner of this.owners.values()) this.end(owner);
     this.nextScan = 0;
-    await this.recover();
-    for (const owner of this.owners.values()) owner.client.bell.send({ t: "end", graceMs });
-    const deadline = Date.now() + graceMs + 2_000;
-    while (this.owners.size > 0 && Date.now() < deadline) await Bun.sleep(25);
+    const deadline = this.stopDeadline + 2000;
+    if (this.unreachable.size || this.scanning) {
+      const timeout = Promise.withResolvers<void>();
+      const timer = setTimeout(timeout.resolve, Math.max(0, deadline - Date.now()));
+      try {
+        await Promise.race([this.scan(), timeout.promise]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    while ((this.owners.size || this.spawning) && Date.now() < deadline) await Bun.sleep(25);
   }
 }

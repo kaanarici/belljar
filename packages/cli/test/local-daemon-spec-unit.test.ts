@@ -69,3 +69,8 @@ describe("unified local daemon launch spec (TS)", () => {
     );
   });
 });
+
+test("daemon stop covers the owner drain and escalation before the SDK deadline", () => {
+  expect(LOCAL_DAEMON_SPEC.stopGraceMs).toBe(13_000);
+  expect(LOCAL_DAEMON_SPEC.stopCommandTimeoutMs).toBeGreaterThan(LOCAL_DAEMON_SPEC.stopGraceMs + 2_000);
+});

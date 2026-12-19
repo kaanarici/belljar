@@ -96,7 +96,6 @@ function ownerArgs(cfg: ParsedDaemonCliConfig): string[] {
     ...(cfg.allowAnyLoopback ? ["--allow-loopback-egress"] : []),
     ...(cfg.asyncReap ? ["--async-reap"] : []),
     ...(cfg.apiKeyFile ? ["--api-key-file", cfg.apiKeyFile] : []),
-    ...(cfg.routerServiceTokenFile ? ["--router-service-token-file", cfg.routerServiceTokenFile] : []),
   ];
 }
 
@@ -178,6 +177,15 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     return 1;
   }
   const cfg = parsed.config;
+  if (
+    cfg.ownerDir &&
+    (cfg.routerServiceTokenFile || process.env.BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN?.trim())
+  ) {
+    console.error(
+      "fleet_owners_unsupported: --owner-dir cannot be combined with --router-service-token-file or a router service token",
+    );
+    return 1;
+  }
 
   let firecrackerProviderOptions: FirecrackerLeaseProviderOptions | undefined;
   if (cfg.backend === "firecracker") {

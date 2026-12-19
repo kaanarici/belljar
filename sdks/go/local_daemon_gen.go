@@ -31,6 +31,7 @@ const (
 	daemonDefaultIdleMs      = 60000
 	daemonStartupTimeout     = 15000 * time.Millisecond
 	daemonStartupPoll        = 40 * time.Millisecond
+	daemonStopGrace          = 13000 * time.Millisecond
 	daemonStopCommandTimeout = 20000 * time.Millisecond
 	daemonNoProxyValue       = "127.0.0.1,localhost"
 	envRuntimeDir            = "BELLJAR_RUNTIME_DIR"
