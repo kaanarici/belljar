@@ -32,6 +32,7 @@ function usage(): string {
     "",
     "Commands:",
     "  doctor                  Check Chrome, cold launch, deny-all egress, and process reaping",
+    "  fetch <url> --allow <o> Fetch a URL to Markdown, text, HTML, or JSON without Chrome",
     "  open <url> --allow <o>  Open a URL in a single-use browser and print its snapshot",
     "  browse <subcommand>     Stateful session: open, goto, snapshot, click, fill, act, tabs, handoff, resume, close",
     "  mcp [--allow <o>]       Serve browser tools over MCP (stdio, or loopback HTTP with --http)",
@@ -379,6 +380,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDependencies =
     return runRouterMain(rest);
   }
   if (command === "mcp") return runMcpCommand(rest);
+  if (command === "fetch") return (await import("./fetch-command.ts")).runFetchCommand(rest);
   if (command === "profile") return (await import("./profile-command.ts")).runProfileCommand(rest);
 
   const spec = LOCAL_COMMANDS[command];
