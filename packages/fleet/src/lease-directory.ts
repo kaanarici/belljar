@@ -13,8 +13,17 @@ import type { GraduatedReadTarget } from "./graduated-reads.ts";
 import type { AuthenticatedPrincipal } from "./node-client.ts";
 import { extractBearer, jsonResponse, makeRouterError, makeUnavailableError } from "./proxy.ts";
 
+export interface DirectoryTargets {
+  readonly targets: readonly GraduatedReadTarget[];
+  /** Configured nodes the router cannot address; any entry makes the listing incomplete. */
+  readonly missing: readonly string[];
+}
+
 export interface DirectoryRouter {
+  /** Healthy nodes only, for graduated reads. The directory never uses this subset. */
   graduatedReadTargets?(): readonly GraduatedReadTarget[];
+  /** Every configured node, healthy or not: a directory is complete or it is refused. */
+  directoryTargets?(): DirectoryTargets;
   directoryHandle?(node: string, boot: string, id: string, expiry: number): string;
   buildDaemonAuthHeaders(actor: AuthenticatedPrincipal, rawClientBearer?: string): Record<string, string>;
 }
@@ -33,9 +42,13 @@ export async function listDirectory(
     return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
   const filters = decodeLabelFilters(url.searchParams);
   if (!filters.ok) return makeRouterError(400, "bad_request", requestId, { reason: filters.reason });
-  const targets = router.graduatedReadTargets?.() ?? [];
+  const { targets, missing } = router.directoryTargets?.() ?? { targets: [], missing: [] };
   const sign = router.directoryHandle?.bind(router);
   if (!targets.length || !sign) return makeUnavailableError(requestId, { reason: "no_eligible_nodes" });
+  const incomplete = (missingNodes: readonly string[]) =>
+    makeUnavailableError(requestId, { reason: "directory_incomplete", extra: { missingNodes } });
+  if (missing.length > 0) return incomplete(missing);
+  const failed = new Set<string>();
   const search = new URLSearchParams();
   for (const [k, v] of filters.value) search.append("label", `${k}=${v}`);
   const controller = new AbortController();
@@ -43,16 +56,22 @@ export async function listDirectory(
   try {
     const results = await Promise.all(
       targets.map(async ({ nodeId, origin }) => {
+        const marked = (reason: string) => {
+          failed.add(nodeId);
+          return new Error(reason);
+        };
         const endpoint = `${origin.origin + HTTP_V1_ROUTES.leases}?${search}`;
         const res = await fetchFn(endpoint, {
           headers: router.buildDaemonAuthHeaders(actor, bearer),
           redirect: "error",
           signal,
+        }).catch(() => {
+          throw marked("node_unreachable");
         });
         const bootId = res.headers.get("x-belljar-boot-id");
         if (!res.ok || !bootId || !res.body) {
           await res.body?.cancel();
-          throw new Error("directory_unavailable");
+          throw marked("directory_unavailable");
         }
         // An API key can be mapped differently at ingress and on a node. Only aggregate
         // replies bound to the same authenticated principal, even in bearer passthrough mode.
@@ -60,7 +79,7 @@ export async function listDirectory(
         const nodeRequestId = res.headers.get("x-request-id");
         if (!scope || !nodeRequestId) {
           await res.body.cancel();
-          throw new Error("missing_directory_scope");
+          throw marked("missing_directory_scope");
         }
         if (scope !== hashScopedToken(JSON.stringify([nodeRequestId, actor.principalId]))) {
           await res.body.cancel();
@@ -70,7 +89,7 @@ export async function listDirectory(
           new Request(endpoint, { method: "POST", body: res.body, headers: res.headers }),
           WIRE_LIMITS.MAX_JSON_OUTPUT_BYTES,
         );
-        if (!parsed.ok) throw new Error(parsed.reason);
+        if (!parsed.ok) throw marked(parsed.reason);
         const { leases } = parsed.value as ListLeasesReplyV1;
         return leases.map((row) => {
           const { leaseId, state, generation, createdAtMs, expiresAtMs } = row;
@@ -84,7 +103,7 @@ export async function listDirectory(
             !Number.isSafeInteger(expiresAtMs) ||
             (state !== "starting" && state !== "active")
           )
-            throw new Error("invalid_lease_summary");
+            throw marked("invalid_lease_summary");
           const handle = sign(nodeId, bootId, leaseId, expiresAtMs);
           return { leaseId, handle, state, generation, createdAtMs, expiresAtMs, labels: labels.value };
         });
@@ -100,6 +119,8 @@ export async function listDirectory(
     return jsonResponse(200, { leases } satisfies ListLeasesReplyV1, requestId);
   } catch {
     controller.abort();
-    return makeUnavailableError(requestId, { reason: "directory_unavailable" });
+    return failed.size > 0
+      ? incomplete([...failed].sort())
+      : makeUnavailableError(requestId, { reason: "directory_unavailable" });
   }
 }

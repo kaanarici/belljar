@@ -323,3 +323,80 @@ test("100 mixed concurrent creates across two nodes use tenant-scoped AND filter
     expect(await list(server.origin, key)).toEqual(own.slice(1));
   }
 }, 15000);
+
+test("R6 P2-3: unhealthy or breaker-open nodes are still listed, and an unreachable node fails closed by name", async () => {
+  const { hashScopedToken } = await import("@belljar/contracts");
+  const { listDirectory } = await import("../src/lease-directory.ts");
+  const nodeIds = ["east", "west"];
+  const origins = Object.fromEntries(nodeIds.map((n, i) => [n, new URL(`http://127.0.0.${i + 2}:9`)]));
+  const lease = (id: string) => ({
+    leaseId: id,
+    state: "active",
+    generation: 1,
+    createdAtMs: Date.now(),
+    expiresAtMs: Date.now() + 60_000,
+    labels: { job: "42" },
+  });
+  let westDown = false;
+  const fetchFn = (async (input: string | URL | Request) => {
+    const node = new URL(String(input)).hostname === "127.0.0.2" ? "east" : "west";
+    if (node === "west" && westDown) throw new TypeError("connect ECONNREFUSED");
+    const nodeRequestId = crypto.randomUUID();
+    return new Response(JSON.stringify({ leases: [lease(`lease-${node}`)] }), {
+      headers: {
+        "content-type": "application/json",
+        "x-belljar-boot-id": `boot-${node}`,
+        "x-request-id": nodeRequestId,
+        "x-belljar-directory-scope": hashScopedToken(JSON.stringify([nodeRequestId, "tenant-0"])),
+      },
+    });
+  }) as typeof fetch;
+  // West is unhealthy with an open breaker, so the old graduated-read subset held only east.
+  const router = {
+    graduatedReadTargets: () => [{ nodeId: "east", origin: origins.east as URL }],
+    directoryTargets: () => ({
+      targets: nodeIds.map((nodeId) => ({ nodeId, origin: origins[nodeId] as URL })),
+      missing: [],
+    }),
+    directoryHandle: (node: string, _boot: string, id: string) => `${node}:${id}`,
+    buildDaemonAuthHeaders: () => ({}),
+  };
+  const auth = () => ({ principalId: "tenant-0", keyId: "key-0" }) as never;
+  const list = () =>
+    listDirectory(
+      router,
+      new Request("http://router/v1/leases?label=job%3D42", { headers: { authorization: "Bearer k" } }),
+      new URL("http://router/v1/leases?label=job%3D42"),
+      "req-1",
+      auth,
+      fetchFn,
+    );
+  const ok = await list();
+  expect(ok.status).toBe(200);
+  const { leases } = (await ok.json()) as ListLeasesReplyV1;
+  expect(leases.map((l) => l.leaseId).sort()).toEqual(["lease-east", "lease-west"]);
+
+  westDown = true;
+  const down = await list();
+  expect(down.status).toBe(503);
+  const body = (await down.json()) as { missingNodes?: string[]; error?: { reason?: string } };
+  expect(body.error?.reason).toBe("directory_incomplete");
+  expect(body.missingNodes).toEqual(["west"]);
+
+  const unaddressable = await listDirectory(
+    {
+      ...router,
+      directoryTargets: () => ({
+        targets: [{ nodeId: "east", origin: origins.east as URL }],
+        missing: ["west"],
+      }),
+    },
+    new Request("http://router/v1/leases", { headers: { authorization: "Bearer k" } }),
+    new URL("http://router/v1/leases"),
+    "req-2",
+    auth,
+    fetchFn,
+  );
+  expect(unaddressable.status).toBe(503);
+  expect(((await unaddressable.json()) as { missingNodes?: string[] }).missingNodes).toEqual(["west"]);
+});

@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-import { randomUUID } from "node:crypto";
-import { type BudgetSnapshot, calculateMicroUsd, type ModelPricing } from "../budget/index.ts";
+import type { ModelPricing } from "../budget/index.ts";
+import {
+  createModelMeter,
+  type SemanticBudgetOptions,
+  type SemanticMetrics,
+  zeroTotals,
+} from "../semantic/metered-model.ts";
 import { type ModelMessage, type ModelPort, SemanticError } from "../semantic/model.ts";
 import { renderPage, type SecretAuthorization, type SemanticPage } from "../semantic/plan.ts";
 import { checkExtractSchema, type ExtractSchema } from "../semantic/schema.ts";
-import type { SemanticBudgetOptions, SemanticMetrics } from "../semantic/session.ts";
 import type { ActionCache, ActionCacheDriftPolicy } from "./cache.ts";
 import type { JudgeFn, JudgeVerdict } from "./judge.ts";
 import {
@@ -16,7 +20,6 @@ import {
   DEFAULT_AGENT_MAX_STEPS,
   executeAgentTurn,
   MAX_AGENT_MAX_STEPS,
-  type MeteredModelCall,
   type TurnRunContext,
 } from "./runner.ts";
 
@@ -73,15 +76,6 @@ const SYSTEM_PROMPT = [
   '4) Target refusal: {"refusal":"ambiguous"|"not_found","refs":["@eN"],"reason":"..."}.',
 ].join(" ");
 
-const zeroTotals = () => ({
-  calls: 0,
-  promptTokens: 0,
-  completionTokens: 0,
-  totalTokens: 0,
-  spentMicroUsd: 0,
-});
-type Totals = ReturnType<typeof zeroTotals>;
-
 function checkSteps(raw: number | undefined): number {
   const n = raw ?? DEFAULT_AGENT_MAX_STEPS;
   if (!Number.isSafeInteger(n) || n < 1 || n > MAX_AGENT_MAX_STEPS)
@@ -90,83 +84,6 @@ function checkSteps(raw: number | undefined): number {
       `maxSteps must be an integer between 1 and ${MAX_AGENT_MAX_STEPS}`,
     );
   return n;
-}
-
-function reserveMicroUsd(b: SemanticBudgetOptions, snap: BudgetSnapshot): number {
-  if (b.reserveMaxMicroUsd !== undefined) return b.reserveMaxMicroUsd;
-  if (snap.capMicroUsd === undefined) return 0;
-  if (!b.pricing || b.reserveMaxTokens === undefined) return 1;
-  const r = Math.max(b.pricing.promptPerMillionMicroUsd, b.pricing.completionPerMillionMicroUsd);
-  const flat = { promptPerMillionMicroUsd: r, completionPerMillionMicroUsd: r };
-  return r === 0
-    ? 0
-    : Math.max(1, calculateMicroUsd({ promptTokens: 0, completionTokens: b.reserveMaxTokens }, flat));
-}
-
-function createMeter(budget: SemanticBudgetOptions | undefined, pricing: ModelPricing | undefined) {
-  const prefix = `agent:${randomUUID()}`;
-  const totals = zeroTotals();
-  let seq = 0;
-  const metrics = (acc: Totals = totals): SemanticMetrics => {
-    const s = budget?.ledger.snapshot();
-    return {
-      ...acc,
-      reservedMicroUsd: s?.reservedMicroUsd ?? 0,
-      ...(s?.capMicroUsd !== undefined
-        ? { capMicroUsd: s.capMicroUsd, remainingMicroUsd: s.remainingMicroUsd }
-        : {}),
-      ...(s?.capTokens !== undefined ? { capTokens: s.capTokens, remainingTokens: s.remainingTokens } : {}),
-      ...(s?.capCalls !== undefined ? { capCalls: s.capCalls, remainingCalls: s.remainingCalls } : {}),
-    };
-  };
-  const invoke =
-    (runTotals: Totals): MeteredModelCall =>
-    async (model, request, signal) => {
-      let key: string | undefined;
-      if (budget) {
-        const snap = budget.ledger.snapshot();
-        key = `${prefix}:${++seq}`;
-        budget.ledger.reserve({
-          key,
-          maxMicroUsd: reserveMicroUsd(budget, snap),
-          maxTokens: budget.reserveMaxTokens ?? (snap.capTokens === undefined ? 0 : 1),
-          calls: 1,
-        });
-      }
-      try {
-        const res = model.completeWithUsage
-          ? await model.completeWithUsage(request, signal)
-          : { content: await model.complete(request, signal) };
-        const u = res.usage;
-        const [p, c] = [u?.promptTokens ?? 0, u?.completionTokens ?? 0];
-        const t = u?.totalTokens ?? p + c;
-        const micro = pricing && u ? calculateMicroUsd({ promptTokens: p, completionTokens: c }, pricing) : 0;
-        if (budget && key !== undefined)
-          budget.ledger.settle(key, {
-            actualMicroUsd: micro,
-            promptTokens: p,
-            completionTokens: c,
-            totalTokens: t,
-            allowOverflow: true,
-          });
-        for (const acc of [totals, runTotals]) {
-          acc.calls += 1;
-          acc.promptTokens += p;
-          acc.completionTokens += c;
-          acc.totalTokens += t;
-          acc.spentMicroUsd += micro;
-        }
-        return {
-          reply: res.content,
-          ...(u ? { usage: u } : {}),
-          ...(pricing && u ? { costMicroUsd: micro } : {}),
-        };
-      } catch (error) {
-        if (budget && key !== undefined) budget.ledger.cancel(key);
-        throw error;
-      }
-    };
-  return { invoke, metrics };
 }
 
 function buildMessages(
@@ -254,7 +171,7 @@ export function createAgentRunner(
   options?: AgentRunnerOptions,
 ): AgentRunner {
   const defaultMaxSteps = checkSteps(options?.maxSteps);
-  const meter = createMeter(options?.budget, options?.budget?.pricing ?? options?.pricing);
+  const meter = createModelMeter("agent", options?.budget, options?.pricing);
   return {
     metrics: () => meter.metrics(),
     start(goal: string, runOptions?: AgentRunOptions): AgentRunHandle {
@@ -270,11 +187,10 @@ export function createAgentRunner(
       const allSteps: AgentStepRecord[] = [];
       const followUps: Array<{ readonly instruction: string; readonly schema?: ExtractSchema }> = [];
       let finished = false;
-      const callModel = meter.invoke(runTotals);
       const ctx: TurnRunContext = {
         driver,
         model,
-        callModel: (m, msgs, sig) => callModel(m, msgs, sig ?? stopBridge.signal),
+        callModel: (m, msgs, sig) => meter.invoke(m, msgs, sig ?? stopBridge.signal, [runTotals]),
         buildMessages: (g, p, i, sc, st) =>
           buildMessages(options?.systemInstructions, maxSteps, turns, g, p, i, sc, st),
         maxSteps,

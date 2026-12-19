@@ -19,9 +19,17 @@ import {
   type SemanticSessionOptions,
   semantic,
 } from "@belljar/sdk";
+import { PRICE_ENV, parseCostBudget } from "./browse-semantic.ts";
 import { bool, enumStr, integer, sessionSchema } from "./mcp-actions.ts";
 import type { SessionRegistry } from "./mcp-registry.ts";
-import { errorResult, str, type ToolDef, type ToolResult, textResult } from "./mcp-tools.ts";
+import { errorResult, str, type ToolArgs, type ToolDef, type ToolResult, textResult } from "./mcp-tools.ts";
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+/** A tool that stops its work when the MCP client cancels the request (`notifications/cancelled`). */
+export interface CancellableToolDef extends ToolDef {
+  runCancellable(args: ToolArgs, signal: AbortSignal): Promise<ToolResult>;
+}
 
 const nlAnnotations = (title: string, readOnlyHint: boolean) => ({
   title,
@@ -45,10 +53,57 @@ function agentRunTool(
   model: ModelPort,
   options: SemanticSessionOptions | undefined,
   caches: WeakMap<BrowserSession, ActionCache>,
-): ToolDef {
+  env: Env,
+): CancellableToolDef {
+  const runFor = (signal?: AbortSignal): ToolDef["run"] =>
+    typed(async (session, args) => {
+      const goal = args.need("goal");
+      const maxSteps = args.num("maxSteps") ?? DEFAULT_AGENT_MAX_STEPS;
+      const schema = args.get("schema");
+      const followUps =
+        args.list("followUps")?.filter((item): item is string => typeof item === "string") ?? [];
+      const budgetCheck = parseCostBudget(args.num("maxTokens"), args.str("maxCostUsd"), env);
+      if (!budgetCheck.ok) return errorResult(budgetCheck.code, budgetCheck.error);
+      const budget = budgetCheck.budget ?? options?.budget;
+      const pricing = budgetCheck.pricing ?? options?.pricing;
+      const useJudge = args.bool("judge") === true;
+      const onDrift = args.str("onDrift") === "replan" ? "replan" : "fail";
+      let cache: ActionCache | undefined;
+      if (args.bool("useCache") === true) {
+        cache = caches.get(session);
+        if (!cache) {
+          cache = new ActionCache({ onDrift });
+          caches.set(session, cache);
+        }
+      }
+      const runnerOptions: AgentRunnerOptions = {
+        maxSteps,
+        ...(budget ? { budget } : {}),
+        ...(pricing ? { pricing } : {}),
+        ...(cache ? { cache, onDrift } : {}),
+        ...(useJudge ? { judge: createModelJudge(model) } : {}),
+      };
+      const handle = createAgent(session, model, runnerOptions).start(goal, {
+        ...(schema !== undefined ? { schema } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      for (const next of followUps) handle.enqueueFollowUp(next);
+      const res = await handle.result;
+      return textResult({
+        status: res.status,
+        ...(res.output !== undefined ? { output: res.output } : {}),
+        ...(res.summary !== undefined ? { summary: res.summary } : {}),
+        ...(res.judge ? { judge: res.judge } : {}),
+        metrics: res.metrics,
+        steps: res.steps.map(redactStep),
+        turns: res.turns.map(redactTurn),
+        cacheHits: res.cacheHits,
+        ...(res.error ? { error: res.error } : {}),
+      });
+    });
   return {
     name: "browser_agent_run",
-    description: `Run a bounded multi-step agent task through the operator's model (${model.id}). Enforces maxSteps (default ${DEFAULT_AGENT_MAX_STEPS}, max ${MAX_AGENT_MAX_STEPS}), budgets, handoff detection, strict JSON schema output validation, optional judge, and optional instruction-keyed action cache. Belljar executes and receipts every browser action.`,
+    description: `Run a bounded multi-step agent task through the operator's model (${model.id}). Enforces maxSteps (default ${DEFAULT_AGENT_MAX_STEPS}, max ${MAX_AGENT_MAX_STEPS}), optional per-run maxTokens and maxCostUsd caps (a USD cap needs ${PRICE_ENV.input} and ${PRICE_ENV.output} on the server and is refused without them), handoff detection, strict JSON schema output validation, optional judge, and optional instruction-keyed action cache. Cancelling the request stops the run. Belljar executes and receipts every browser action.`,
     inputSchema: sessionSchema(
       {
         goal: str("Task goal for the agent in plain words"),
@@ -69,53 +124,14 @@ function agentRunTool(
           ["fail", "replan"],
           "Behavior when a cached step fails on a changed page (default: fail)",
         ),
+        maxTokens: integer(1, undefined, "Optional total token cap for this run"),
+        maxCostUsd: str('Optional USD cap for this run as a decimal string, e.g. "0.10"'),
       },
       "goal",
     ),
     annotations: nlAnnotations("Run bounded agent task", false),
-    run: typed(async (session, args) => {
-      const goal = args.need("goal");
-      const maxSteps = args.num("maxSteps") ?? DEFAULT_AGENT_MAX_STEPS;
-      const schema = args.get("schema");
-      const followUps =
-        args.list("followUps")?.filter((item): item is string => typeof item === "string") ?? [];
-      const useJudge = args.bool("judge") === true;
-      const useCache = args.bool("useCache") === true;
-      const driftRaw = args.str("onDrift");
-      const onDrift = driftRaw === "replan" ? "replan" : "fail";
-
-      let cache: ActionCache | undefined;
-      if (useCache) {
-        cache = caches.get(session);
-        if (!cache) {
-          cache = new ActionCache({ onDrift });
-          caches.set(session, cache);
-        }
-      }
-      const runnerOptions: AgentRunnerOptions = {
-        maxSteps,
-        ...(options?.budget ? { budget: options.budget } : {}),
-        ...(options?.pricing ? { pricing: options.pricing } : {}),
-        ...(cache ? { cache, onDrift } : {}),
-        ...(useJudge ? { judge: createModelJudge(model) } : {}),
-      };
-      const handle = createAgent(session, model, runnerOptions).start(goal, {
-        ...(schema !== undefined ? { schema } : {}),
-      });
-      for (const next of followUps) handle.enqueueFollowUp(next);
-      const res = await handle.result;
-      return textResult({
-        status: res.status,
-        ...(res.output !== undefined ? { output: res.output } : {}),
-        ...(res.summary !== undefined ? { summary: res.summary } : {}),
-        ...(res.judge ? { judge: res.judge } : {}),
-        metrics: res.metrics,
-        steps: res.steps.map(redactStep),
-        turns: res.turns.map(redactTurn),
-        cacheHits: res.cacheHits,
-        ...(res.error ? { error: res.error } : {}),
-      });
-    }),
+    run: runFor(),
+    runCancellable: (args, signal) => runFor(signal)(args),
   };
 }
 
@@ -124,6 +140,7 @@ export function semanticTools(
   reg: SessionRegistry,
   model: ModelPort,
   options?: SemanticSessionOptions,
+  env: Env = process.env,
 ): ToolDef[] {
   const bySession = new WeakMap<BrowserSession, SemanticSession>();
   const caches = new WeakMap<BrowserSession, ActionCache>();
@@ -205,7 +222,7 @@ export function semanticTools(
         });
       }),
     },
-    agentRunTool(typed, model, options, caches),
+    agentRunTool(typed, model, options, caches, env),
   ];
 }
 

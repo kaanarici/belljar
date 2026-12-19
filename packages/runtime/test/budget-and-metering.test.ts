@@ -506,3 +506,118 @@ describe("replaySteps secret authorization (R5B parity)", () => {
     expect(okActed).toEqual([fillSecretStep]);
   });
 });
+
+describe("R6 P1-A spending cap probe (30,000 prompt + 500 completion, $2.50/M in, $10/M out, $0.10 cap)", () => {
+  const CAP = 100_000;
+  const PRICING: ModelPricing = {
+    promptPerMillionMicroUsd: 2_500_000,
+    completionPerMillionMicroUsd: 10_000_000,
+  };
+  const BILLED_PER_CALL = 80_000; // 30,000 x 2.5 + 500 x 10
+  const USAGE = { prompt_tokens: 30_000, completion_tokens: 500, total_tokens: 30_500 };
+  let server: ReturnType<typeof Bun.serve>;
+  let mode: "ok" | "noUsage" | "badBody" | "badReply" = "ok";
+  let billedResponses = 0;
+  let maxTokensSeen: Array<number | undefined> = [];
+  // 400 named nodes so the prompt estimate (about 33,000 tokens) honestly bounds the 30,000-token bill.
+  const bigPage = makePage(
+    "https://shop.example/catalog",
+    Array.from({ length: 400 }, (_, i) => node(`@e${i + 1}`, "button", `Item ${i} ${"x".repeat(120)}`)),
+  );
+
+  beforeAll(() => {
+    server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        const body = (await req.json()) as { max_tokens?: number };
+        maxTokensSeen.push(body.max_tokens);
+        await new Promise((r) => setTimeout(r, 10));
+        billedResponses += 1;
+        if (mode === "badBody")
+          return Response.json({ choices: [{ message: { content: 42 } }], usage: USAGE });
+        const content = mode === "badReply" ? "not json at all" : '{"op":"click","ref":"@e1"}';
+        return Response.json({
+          choices: [{ message: { content } }],
+          ...(mode === "noUsage" ? {} : { usage: USAGE }),
+        });
+      },
+    });
+  });
+  afterAll(() => server.stop(true));
+
+  const reset = (next: typeof mode) => {
+    mode = next;
+    billedResponses = 0;
+    maxTokensSeen = [];
+  };
+  const session = (ledger: SpendingCapLedger, pricing?: ModelPricing) =>
+    createSemanticSession(
+      makeDriver([bigPage]).driver,
+      createOpenAICompatibleModel({ baseUrl: `http://127.0.0.1:${server.port}/v1`, model: "probe" }),
+      { budget: { ledger, ...(pricing ? { pricing } : {}) } },
+    );
+
+  test("1. an unpriced cost cap is refused synchronously with zero HTTP calls", () => {
+    reset("ok");
+    const err = (() => {
+      try {
+        session(new SpendingCapLedger({ maxMicroUsd: CAP }));
+        return undefined;
+      } catch (e) {
+        return e;
+      }
+    })();
+    expect(err).toBeInstanceOf(SemanticError);
+    expect((err as SemanticError).code).toBe("pricing_required_for_cost_cap");
+    expect(billedResponses).toBe(0);
+  });
+
+  test("2. sequential priced calls never exceed 100% of the cap and send max_tokens", async () => {
+    reset("ok");
+    const ledger = new SpendingCapLedger({ maxMicroUsd: CAP });
+    const nl = session(ledger, PRICING);
+    for (let i = 0; i < 20; i++) await nl.act("click Item 0").catch(() => undefined);
+    expect(billedResponses * BILLED_PER_CALL).toBeLessThanOrEqual(CAP);
+    expect(ledger.snapshot().spentMicroUsd).toBe(billedResponses * BILLED_PER_CALL);
+    expect(billedResponses).toBe(1);
+    expect(maxTokensSeen.every((t) => typeof t === "number" && t >= 1)).toBe(true);
+    assertMicroUsdConservation(ledger, CAP);
+  });
+
+  test("3. ten concurrent priced calls never exceed 100% of the cap", async () => {
+    reset("ok");
+    const ledger = new SpendingCapLedger({ maxMicroUsd: CAP });
+    const nl = session(ledger, PRICING);
+    const out = await Promise.allSettled(Array.from({ length: 10 }, () => nl.act("click Item 0")));
+    expect(billedResponses * BILLED_PER_CALL).toBeLessThanOrEqual(CAP);
+    expect(out.filter((o) => o.status === "fulfilled")).toHaveLength(billedResponses);
+    expect(ledger.snapshot().spentMicroUsd).toBe(billedResponses * BILLED_PER_CALL);
+    assertMicroUsdConservation(ledger, CAP);
+  });
+
+  test("4. a reply with no usage settles the full reservation, never $0", async () => {
+    reset("noUsage");
+    const ledger = new SpendingCapLedger({ maxMicroUsd: CAP });
+    const nl = session(ledger, PRICING);
+    await nl.act("click Item 0");
+    expect(billedResponses).toBe(1);
+    expect(ledger.snapshot().spentMicroUsd).toBeGreaterThanOrEqual(BILLED_PER_CALL);
+    expect(nl.metrics().spentMicroUsd).toBe(ledger.snapshot().spentMicroUsd);
+    assertMicroUsdConservation(ledger, CAP);
+  });
+
+  test("5. HTTP 200 with an invalid body or reply still settles the reported usage", async () => {
+    for (const bad of ["badBody", "badReply"] as const) {
+      reset(bad);
+      const ledger = new SpendingCapLedger({ maxMicroUsd: CAP });
+      const nl = session(ledger, PRICING);
+      const err = await nl.act("click Item 0").catch((e: unknown) => e);
+      expect((err as SemanticError).code).toBe("model_output_invalid");
+      expect(billedResponses).toBe(1);
+      expect(ledger.snapshot().spentMicroUsd).toBe(BILLED_PER_CALL);
+      expect(ledger.snapshot().reservedMicroUsd).toBe(0);
+      expect(nl.metrics().spentMicroUsd).toBe(BILLED_PER_CALL);
+    }
+  });
+});

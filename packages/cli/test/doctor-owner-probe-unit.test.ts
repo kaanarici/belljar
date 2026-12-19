@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runDoctor } from "../src/doctor.ts";
 import { probeOwnerState } from "../src/doctor-probes.ts";
 
 describe("probeOwnerState read-only doctor check (Chrome-free)", () => {
@@ -90,6 +91,57 @@ describe("probeOwnerState read-only doctor check (Chrome-free)", () => {
       expect(check.reason).toBe("owner_dir_unreadable");
       expect(check.hint).toBeTruthy();
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("R6 P2-11: runDoctor reports owner_state; orphans fail, stale tombstones alone only warn", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-doc-wired-"));
+    const saved = { runtime: process.env.BELLJAR_RUNTIME_DIR, chrome: process.env.BELLJAR_CHROME_PATH };
+    const origLog = console.log;
+    const run = async () => {
+      const out: string[] = [];
+      console.log = (...a: unknown[]) => out.push(a.map(String).join(" "));
+      try {
+        const code = await runDoctor({ jsonOnly: true });
+        const payload = JSON.parse(out.join("\n")) as {
+          checks: { name: string; ok: boolean; reason?: string }[];
+          warnings: string[];
+        };
+        return {
+          code,
+          owner: payload.checks.find((c) => c.name === "owner_state"),
+          warnings: payload.warnings,
+        };
+      } finally {
+        console.log = origLog;
+      }
+    };
+    try {
+      // A missing Chrome keeps doctor from launching a browser; only the cheap probes run.
+      process.env.BELLJAR_RUNTIME_DIR = dir;
+      process.env.BELLJAR_CHROME_PATH = join(dir, "no-chrome");
+      const ownerDir = join(dir, "o");
+      mkdirSync(ownerDir, { mode: 0o700 });
+      writeFileSync(join(ownerDir, "slot1.json"), JSON.stringify({ slot: "slot1", pid: 2_147_483_000 }));
+      const orphaned = await run();
+      expect(orphaned.code).toBe(1);
+      expect(orphaned.owner).toMatchObject({ ok: false, reason: "orphaned_owner_records" });
+
+      rmSync(join(ownerDir, "slot1.json"));
+      writeFileSync(join(ownerDir, "slot3.tomb"), JSON.stringify({ slot: "slot3", atMs: 0 }));
+      const stale = await run();
+      expect(stale.owner?.ok).toBe(true);
+      expect(stale.warnings.some((w) => w.startsWith("owner_state:"))).toBe(true);
+    } finally {
+      console.log = origLog;
+      for (const [k, v] of [
+        ["BELLJAR_RUNTIME_DIR", saved.runtime],
+        ["BELLJAR_CHROME_PATH", saved.chrome],
+      ] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
       rmSync(dir, { recursive: true, force: true });
     }
   });

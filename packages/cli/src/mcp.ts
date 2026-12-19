@@ -2,9 +2,10 @@ import { readSecretFile } from "@belljar/contracts";
 import { createBrowser, type ModelPort, modelFromEnv, validateRemoteEndpointUrl } from "@belljar/sdk";
 import { isLoopbackHostname, parseAllowList } from "./allow.ts";
 import * as Args from "./args.ts";
+import { parseCostBudget } from "./browse-semantic.ts";
 import { inspectAndHandoffTools, openTool, pageTools, sessionListTools } from "./mcp-page-tools.ts";
 import * as McpRegistry from "./mcp-registry.ts";
-import { semanticTools } from "./mcp-semantic.ts";
+import { type CancellableToolDef, semanticTools } from "./mcp-semantic.ts";
 import * as Tools from "./mcp-tools.ts";
 import * as McpTransport from "./mcp-transport.ts";
 import { resolveSelfInvocation } from "./self-exec.ts";
@@ -15,7 +16,24 @@ export { DEFAULT_MCP_TTL_MS } from "./mcp-registry.ts";
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([MCP_PROTOCOL_VERSION, "2024-11-05"]);
 
-export function createMcpHandler(options: McpRegistry.McpHandlerOptions = {}): McpRegistry.McpHandler {
+export interface McpServerOptions extends McpRegistry.McpHandlerOptions {
+  /** Source of `BELLJAR_PRICE_*` model prices for semantic and agent tools (default: process.env). */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}
+
+const isCancellable = (tool: Tools.ToolDef): tool is CancellableToolDef => "runCancellable" in tool;
+const requestKey = (id: unknown): string | undefined =>
+  typeof id === "string" || typeof id === "number" ? `${typeof id}:${id}` : undefined;
+
+function semanticToolsFor(reg: McpRegistry.SessionRegistry, options: McpServerOptions): Tools.ToolDef[] {
+  if (!options.model) return [];
+  const env = options.env ?? process.env;
+  const priced = parseCostBudget(undefined, undefined, env);
+  const pricing = priced.ok ? priced.pricing : undefined;
+  return semanticTools(reg, options.model, pricing ? { pricing } : undefined, env);
+}
+
+export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.McpHandler {
   const notify = options.onNotification ?? (() => {});
   let toolsRevision = 0;
   const reg = McpRegistry.createSessionRegistry(options, () => {
@@ -27,12 +45,14 @@ export function createMcpHandler(options: McpRegistry.McpHandlerOptions = {}): M
     ...pageTools(reg, options.allowEval === true),
     ...inspectAndHandoffTools(reg, options.allowDynamicMutations === true),
     ...sessionListTools(reg),
-    ...(options.model ? semanticTools(reg, options.model) : []),
+    ...semanticToolsFor(reg, options),
   ];
   const toolsByName = new Map(tools.map((t) => [t.name, t]));
+  const inflight = new Map<string, AbortController>();
 
   const callTool = async (
     params: Record<string, unknown>,
+    signal: AbortSignal,
   ): Promise<Tools.ToolResult | McpTransport.JsonRpcErrorShape> => {
     const name = params.name;
     if (typeof name !== "string") return { code: -32602, message: `Unknown tool: ${String(name)}` };
@@ -44,7 +64,8 @@ export function createMcpHandler(options: McpRegistry.McpHandlerOptions = {}): M
     if (reg.isClosing) return Tools.errorResult("shutting_down", "MCP server is shutting down");
     try {
       if (ownerId) await reg.liveEntry(ownerId);
-      return await tool.run(Tools.validateArgs(tool.inputSchema, params.arguments));
+      const args = Tools.validateArgs(tool.inputSchema, params.arguments);
+      return await (isCancellable(tool) ? tool.runCancellable(args, signal) : tool.run(args));
     } catch (error) {
       return Tools.errorResult(Tools.errorCode(error), Tools.errorMessage(error));
     }
@@ -58,8 +79,12 @@ export function createMcpHandler(options: McpRegistry.McpHandlerOptions = {}): M
       typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null;
     if (typeof msg.method !== "string")
       return "result" in msg || "error" in msg ? null : McpTransport.rpcError(id, -32600, "Invalid Request");
-    if (!hasId) return null; // notifications: initialized, cancelled, etc.
     const params = Tools.isRecord(msg.params) ? msg.params : {};
+    if (!hasId) {
+      const key = msg.method === "notifications/cancelled" ? requestKey(params.requestId) : undefined;
+      if (key !== undefined) inflight.get(key)?.abort(String(params.reason ?? "cancelled_by_client"));
+      return null; // notifications: initialized, cancelled, etc.
+    }
     if (msg.method === "ping") return McpTransport.rpcResult(id, {});
     if (msg.method === "initialize") {
       const req = params.protocolVersion;
@@ -79,7 +104,12 @@ export function createMcpHandler(options: McpRegistry.McpHandlerOptions = {}): M
       });
     }
     if (msg.method === "tools/call") {
-      const out = await callTool(params);
+      const key = requestKey(msg.id);
+      const ac = new AbortController();
+      if (key !== undefined) inflight.set(key, ac);
+      const out = await callTool(params, ac.signal).finally(() => {
+        if (key !== undefined && inflight.get(key) === ac) inflight.delete(key);
+      });
       return "code" in out
         ? McpTransport.rpcError(id, out.code, out.message)
         : McpTransport.rpcResult(id, out);
@@ -101,7 +131,10 @@ export function createMcpHandler(options: McpRegistry.McpHandlerOptions = {}): M
       return toolsRevision;
     },
     toolNames: tools.map((t) => t.name),
-    close: () => reg.close(),
+    close: () => {
+      for (const ac of inflight.values()) ac.abort("shutting_down");
+      return reg.close();
+    },
   };
 }
 
@@ -246,6 +279,8 @@ export async function runMcpCommand(
   }
   if (useHttp && !isLoopbackHostname(host) && token === null)
     return reject(`Refusing to bind non-loopback host ${host} without an auth token (set --auth-token-file)`);
+  const priceCheck = parseCostBudget(undefined, undefined, env);
+  if (!priceCheck.ok) return reject(priceCheck.error);
   const stealthCheck = parseSessionStealthFlags(v);
   if (!stealthCheck.ok) return reject(stealthCheck.error);
   const hasDefaultStealth = Object.values(stealthCheck.value).some((value) => value !== undefined);
@@ -260,6 +295,7 @@ export async function runMcpCommand(
     ...(useHttp ? {} : { onNotification: (n) => process.stdout.write(`${JSON.stringify(n)}\n`) }),
     ...(remote ? { createBrowser: () => createBrowser(remote) } : {}),
     ...(model ? { model } : {}),
+    env,
   });
 
   const { promise: stop, resolve: signalStop } = Promise.withResolvers<void>();

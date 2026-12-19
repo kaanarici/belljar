@@ -6,15 +6,16 @@ import {
   BudgetExceededError,
   BudgetLedgerError,
   createSemanticSession,
+  type ModelPricing,
   modelFromEnv,
   parseUsdToMicroUsd,
   replaySteps,
   type SecretAuthorization,
   type SemanticActOptions,
+  type SemanticBudgetOptions,
   type SemanticDriver,
   SemanticError,
   type SemanticSession,
-  type SemanticSessionOptions,
   type SemanticTranscriptEntry,
   SpendingCapLedger,
 } from "@belljar/sdk";
@@ -74,29 +75,74 @@ function parseAllowSecretNames(
   return { ok: true, names };
 }
 
-function parseBudgetOptions(
-  values: BrowseRequest["values"],
-): { ok: true; options?: SemanticSessionOptions } | { ok: false; error: string } {
-  const maxTokensCheck = parsePositiveIntOption("--max-tokens", getTrimmedString(values["max-tokens"]), 0);
-  if (!maxTokensCheck.ok) return { ok: false, error: maxTokensCheck.error };
-  const rawCost = getTrimmedString(values["max-cost-usd"]);
+export const PRICE_ENV = {
+  input: "BELLJAR_PRICE_INPUT_PER_M",
+  output: "BELLJAR_PRICE_OUTPUT_PER_M",
+} as const;
+
+export type CostBudgetCheck =
+  | { readonly ok: true; readonly budget?: SemanticBudgetOptions; readonly pricing?: ModelPricing }
+  | { readonly ok: false; readonly code: string; readonly error: string };
+
+const describeError = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** Explicit pricing from `BELLJAR_PRICE_INPUT_PER_M` and `BELLJAR_PRICE_OUTPUT_PER_M` (USD per 1M tokens). */
+function pricingFromEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): { ok: true; pricing?: ModelPricing } | { ok: false; error: string } {
+  const input = env[PRICE_ENV.input]?.trim();
+  const output = env[PRICE_ENV.output]?.trim();
+  if (!input && !output) return { ok: true };
+  if (!input || !output) return { ok: false, error: `Set both ${PRICE_ENV.input} and ${PRICE_ENV.output}` };
+  try {
+    return {
+      ok: true,
+      pricing: {
+        promptPerMillionMicroUsd: parseUsdToMicroUsd(input),
+        completionPerMillionMicroUsd: parseUsdToMicroUsd(output),
+      },
+    };
+  } catch (error) {
+    return { ok: false, error: `Invalid model price: ${describeError(error)}` };
+  }
+}
+
+/** Token and USD caps shared by `browse do|observe|extract`, `browse task` and MCP `browser_agent_run`. */
+export function parseCostBudget(
+  maxTokens: number | undefined,
+  rawCost: string | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): CostBudgetCheck {
   let maxMicroUsd: number | undefined;
   if (rawCost !== undefined) {
     try {
       maxMicroUsd = parseUsdToMicroUsd(rawCost);
     } catch (error) {
-      return {
-        ok: false,
-        error: `Invalid --max-cost-usd: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return { ok: false, code: "bad_request", error: `Invalid --max-cost-usd: ${describeError(error)}` };
     }
   }
-  if (maxTokensCheck.value === undefined && maxMicroUsd === undefined) return { ok: true };
+  const priced = pricingFromEnv(env);
+  if (!priced.ok) return { ok: false, code: "bad_request", error: priced.error };
+  const { pricing } = priced;
+  if (maxMicroUsd !== undefined && !pricing)
+    return {
+      ok: false,
+      code: "pricing_required_for_cost_cap",
+      error: `A USD cap needs explicit model prices: set ${PRICE_ENV.input} and ${PRICE_ENV.output} (USD per 1M tokens)`,
+    };
+  if (maxTokens === undefined && maxMicroUsd === undefined)
+    return { ok: true, ...(pricing ? { pricing } : {}) };
   const ledger = new SpendingCapLedger({
     ...(maxMicroUsd !== undefined ? { maxMicroUsd } : {}),
-    ...(maxTokensCheck.value !== undefined ? { maxTokens: maxTokensCheck.value } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
   });
-  return { ok: true, options: { budget: { ledger } } };
+  return { ok: true, budget: { ledger, ...(pricing ? { pricing } : {}) } };
+}
+
+function parseBudgetOptions(values: BrowseRequest["values"]): CostBudgetCheck {
+  const maxTokensCheck = parsePositiveIntOption("--max-tokens", getTrimmedString(values["max-tokens"]), 0);
+  if (!maxTokensCheck.ok) return { ok: false, code: "bad_request", error: maxTokensCheck.error };
+  return parseCostBudget(maxTokensCheck.value, getTrimmedString(values["max-cost-usd"]));
 }
 
 function parseHttpOrigin(raw: string): string | undefined {
@@ -169,7 +215,7 @@ export async function runSemanticCommand(
         `Usage: belljar browse ${sub} "<instruction>"${sub === "extract" ? " --schema <file>" : ""}`,
       );
     const budgetCheck = parseBudgetOptions(values);
-    if (!budgetCheck.ok) return badRequest(budgetCheck.error);
+    if (!budgetCheck.ok) return fail(budgetCheck.code, budgetCheck.error);
     const url = getTrimmedString(values["model-url"]);
     const name = getTrimmedString(values.model);
     const model = modelFromEnv(process.env, { ...(url ? { url } : {}), ...(name ? { model: name } : {}) });
@@ -179,7 +225,10 @@ export async function runSemanticCommand(
         "Set --model-url and --model (or BELLJAR_MODEL_URL and BELLJAR_MODEL)",
       );
     const bound = await bindAllowedSecrets(driver, secretsCheck.names);
-    const nl = createSemanticSession(bound.driver, model, budgetCheck.options);
+    const nl = createSemanticSession(bound.driver, model, {
+      ...(budgetCheck.budget ? { budget: budgetCheck.budget } : {}),
+      ...(budgetCheck.pricing ? { pricing: budgetCheck.pricing } : {}),
+    });
     try {
       return await runInstruction(command, nl, instruction, bound.actOptions);
     } finally {

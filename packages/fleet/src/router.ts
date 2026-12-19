@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { hostname as osHostname } from "node:os";
 import { debuglog } from "node:util";
-import { type CreateLease, type WebhookOptions, WIRE_LIMITS } from "@belljar/contracts";
+import { type CreateLease, WIRE_LIMITS } from "@belljar/contracts";
 import type { GraduatedReadTarget } from "./graduated-reads.ts";
 import { createIngressAuthenticator } from "./ingress-auth.ts";
 import type { CreateIntentStore } from "./intent-rules.ts";
@@ -23,7 +23,7 @@ import {
   type RouterServeOptions,
   serveFleetRouter,
 } from "./router-server.ts";
-import { FleetWebhooks } from "./webhook-route.ts";
+import { type FleetWebhookOptions, FleetWebhooks } from "./webhook-route.ts";
 
 export type { FleetAuthTokenConfig } from "./ingress-auth.ts";
 export {
@@ -68,7 +68,7 @@ export class FleetRouter {
   private readonly handleHorizonMs: number;
   private readonly nodeIds: readonly string[];
   readonly webhooks: FleetWebhooks;
-  constructor(options: FleetRouterOptions & WebhookOptions) {
+  constructor(options: FleetRouterOptions & FleetWebhookOptions) {
     this.webhooks = new FleetWebhooks(options);
     assertNodeTransportSecurity(options.nodes, Boolean(options.allowInsecureNodeTransport));
 
@@ -240,6 +240,18 @@ export class FleetRouter {
     });
   }
 
+  /** Every configured node for the lease directory, including unhealthy and breaker-open ones. */
+  directoryTargets(): { targets: GraduatedReadTarget[]; missing: string[] } {
+    const targets: GraduatedReadTarget[] = [];
+    const missing: string[] = [];
+    for (const nodeId of this.nodeIds) {
+      const origin = this.pool.lookupNodeOrigin(nodeId);
+      if (origin) targets.push({ nodeId, origin });
+      else missing.push(nodeId);
+    }
+    return { targets, missing };
+  }
+
   directoryHandle(nodeId: string, bootId: string, leaseId: string, expiresAtMs: number) {
     return RouteToken.signRouteHandle(this.keyring, {
       nodeId,
@@ -299,7 +311,10 @@ export class FleetRouter {
   }
 }
 
-export interface FleetRouterServerOptions extends FleetRouterOptions, RouterServeOptions, WebhookOptions {}
+export interface FleetRouterServerOptions
+  extends FleetRouterOptions,
+    RouterServeOptions,
+    FleetWebhookOptions {}
 
 export interface FleetRouterServer {
   readonly router: FleetRouter;

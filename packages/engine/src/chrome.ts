@@ -56,6 +56,7 @@ const ALLOWED_CHROME_ENV_KEYS: ReadonlySet<string> = new Set([
   "TZ",
   "DISPLAY",
   "WAYLAND_DISPLAY",
+  "XAUTHORITY",
   "DBUS_SESSION_BUS_ADDRESS",
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",

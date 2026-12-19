@@ -403,7 +403,7 @@ test("an opted-in loopback receiver cannot redirect to a second target", async (
   }
 });
 
-test("hung requests do not hold lease routes, exceed four workers or survive shutdown", async () => {
+test("hung requests do not hold lease routes, exceed one worker per tenant or survive shutdown", async () => {
   let disconnected = 0;
   const f = fixture(
     (_, _n, req) =>
@@ -427,14 +427,16 @@ test("hung requests do not hold lease routes, exceed four workers or survive shu
     expect(performance.now() - start).toBeLessThan(200);
     const hooks = f.daemon.manager.webhooks;
     for (let i = 0; i < 300; i++) hooks.emit("one", "lease.created", `synthetic-${i}`);
-    await waitFor(() => f.hits.length === 4);
-    expect(hooks.outstanding).toBe(260);
-    expect(hooks.dropped).toBe(42);
+    await Bun.sleep(100);
+    // One tenant holds at most one worker: 1 in flight plus its 32-entry queue (lease.ended + 31).
+    expect(f.hits).toHaveLength(1);
+    expect(hooks.outstanding).toBe(33);
+    expect(hooks.dropped).toBe(269);
     const shutdown = performance.now();
     await f.daemon.close();
     expect(performance.now() - shutdown).toBeLessThan(500);
     expect(hooks.outstanding).toBe(0);
-    await waitFor(() => disconnected === 4);
+    await waitFor(() => disconnected === 1);
   } finally {
     await f.close();
   }

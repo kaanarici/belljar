@@ -15,7 +15,8 @@ export type SemanticErrorCode =
   | "invalid_instruction"
   | "ambiguous_target"
   | "target_not_found"
-  | "secret_not_authorized";
+  | "secret_not_authorized"
+  | "pricing_required_for_cost_cap";
 
 export class SemanticError extends Error {
   override readonly name = "SemanticError";
@@ -24,6 +25,8 @@ export class SemanticError extends Error {
     message: string,
     /** Refs that matched when the target was ambiguous or missing. */
     readonly candidates: readonly string[] = [],
+    /** Set when the provider already answered 200, so the call is billed (with usage when reported). */
+    readonly billing?: { readonly usage?: ModelUsage },
   ) {
     super(message);
   }
@@ -45,13 +48,29 @@ export interface ModelCompletionResult {
   readonly usage?: ModelUsage;
 }
 
+export interface ModelCallOptions {
+  /** Completion-token ceiling sent on the wire as `max_tokens`; cost caps rely on the port honoring it. */
+  readonly maxTokens?: number;
+}
+
 export interface ModelPort {
   /** Stable label for transcripts, e.g. `openai-compatible:qwen3@http://127.0.0.1:11434/v1`. */
   readonly id: string;
-  /** Returns the model's raw text reply. Throws `SemanticError("model_unavailable")` on transport failure. */
-  complete(messages: readonly ModelMessage[], signal?: AbortSignal): Promise<string>;
+  /**
+   * Returns the model's raw text reply. Throws `SemanticError("model_unavailable")` without `billing` only
+   * when the provider never accepted the call; any failure after a 200 must carry `billing`.
+   */
+  complete(
+    messages: readonly ModelMessage[],
+    signal?: AbortSignal,
+    options?: ModelCallOptions,
+  ): Promise<string>;
   /** Optional usage-aware completion returning raw text plus provider-reported token counts. */
-  completeWithUsage?(messages: readonly ModelMessage[], signal?: AbortSignal): Promise<ModelCompletionResult>;
+  completeWithUsage?(
+    messages: readonly ModelMessage[],
+    signal?: AbortSignal,
+    options?: ModelCallOptions,
+  ): Promise<ModelCompletionResult>;
 }
 
 export interface OpenAICompatibleModelOptions {
@@ -79,7 +98,11 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
   const completeWithUsage = async (
     messages: readonly ModelMessage[],
     signal?: AbortSignal,
+    callOptions?: ModelCallOptions,
   ): Promise<ModelCompletionResult> => {
+    const maxTokens = callOptions?.maxTokens;
+    if (maxTokens !== undefined && (!Number.isSafeInteger(maxTokens) || maxTokens < 1))
+      throw new SemanticError("invalid_instruction", "maxTokens must be a positive integer");
     const deadline = AbortSignal.timeout(timeoutMs);
     let res: Response;
     try {
@@ -90,29 +113,50 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
           "content-type": "application/json",
           ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
         },
-        body: JSON.stringify({ model: options.model, messages, temperature: 0 }),
+        body: JSON.stringify({
+          model: options.model,
+          messages,
+          temperature: 0,
+          ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+        }),
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       });
     } catch (error) {
       throw new SemanticError("model_unavailable", `model ${endpoint} unreachable: ${describe(error)}`);
     }
-    const text = await res.text().catch((error: unknown) => {
-      throw new SemanticError("model_unavailable", `model ${endpoint} reply unreadable: ${describe(error)}`);
-    });
-    if (!res.ok)
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
       throw new SemanticError(
         "model_unavailable",
-        `model ${endpoint} answered ${res.status}: ${text.slice(0, 200)}`,
+        `model ${endpoint} answered ${res.status}: ${detail.slice(0, 200)}`,
       );
+    }
+    // From here the provider accepted the call, so every failure is billed.
+    const text = await res.text().catch((error: unknown) => {
+      throw new SemanticError(
+        "model_unavailable",
+        `model ${endpoint} reply unreadable: ${describe(error)}`,
+        [],
+        {},
+      );
+    });
     const parsed = parseChatReply(text);
-    if (parsed === undefined)
-      throw new SemanticError("model_output_invalid", "model reply has no choices[0].message.content string");
-    return parsed;
+    if (parsed.content === undefined) {
+      const billing = parsed.usage ? { usage: parsed.usage } : {};
+      throw new SemanticError(
+        "model_output_invalid",
+        "model reply has no choices[0].message.content string",
+        [],
+        billing,
+      );
+    }
+    return parsed.usage ? { content: parsed.content, usage: parsed.usage } : { content: parsed.content };
   };
   return {
     id: `openai-compatible:${options.model}@${base.origin}${base.pathname.replace(/\/$/, "")}`,
     completeWithUsage,
-    complete: async (messages, signal) => (await completeWithUsage(messages, signal)).content,
+    complete: async (messages, signal, callOptions) =>
+      (await completeWithUsage(messages, signal, callOptions)).content,
   };
 }
 
@@ -144,21 +188,20 @@ function parseBaseUrl(raw: string): URL {
   throw new SemanticError("model_not_configured", "model URL must be http(s)");
 }
 
-function parseChatReply(body: string): ModelCompletionResult | undefined {
+function parseChatReply(body: string): { content?: string; usage?: ModelUsage } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);
   } catch {
-    return undefined;
+    return {};
   }
   const obj = parsed as { choices?: unknown; usage?: unknown } | null;
   const choices = obj?.choices;
   const content = Array.isArray(choices)
     ? (choices[0] as { message?: { content?: unknown } } | undefined)?.message?.content
     : undefined;
-  if (typeof content !== "string") return undefined;
   const usage = parseUsage(obj?.usage);
-  return usage ? { content, usage } : { content };
+  return { ...(typeof content === "string" ? { content } : {}), ...(usage ? { usage } : {}) };
 }
 
 function parseUsage(raw: unknown): ModelUsage | undefined {

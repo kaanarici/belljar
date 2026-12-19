@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { randomUUID } from "node:crypto";
 import type { ActionStep, ActReceipt } from "@belljar/contracts";
-import {
-  BudgetExceededError,
-  BudgetLedgerError,
-  type BudgetSnapshot,
-  calculateMicroUsd,
-  type ModelPricing,
-  type SpendingCapLedger,
-} from "../budget/index.ts";
+import { BudgetExceededError, BudgetLedgerError, type ModelPricing } from "../budget/index.ts";
+import { createModelMeter, type SemanticBudgetOptions, type SemanticMetrics } from "./metered-model.ts";
 import { type ModelMessage, type ModelPort, type ModelUsage, SemanticError } from "./model.ts";
 import {
   assertSecretAuthorized,
@@ -60,33 +53,13 @@ export interface SemanticActOptions {
   readonly authorizeSecrets?: Readonly<Record<string, SecretAuthorization>>;
 }
 
-export interface SemanticBudgetOptions {
-  readonly ledger: SpendingCapLedger;
-  readonly pricing?: ModelPricing;
-  readonly reserveMaxMicroUsd?: number;
-  readonly reserveMaxTokens?: number;
-}
-
 export interface SemanticSessionOptions {
   readonly budget?: SemanticBudgetOptions;
   /** Optional explicit pricing when metering spend without a spending-cap ledger. */
   readonly pricing?: ModelPricing;
 }
 
-export interface SemanticMetrics {
-  readonly calls: number;
-  readonly promptTokens: number;
-  readonly completionTokens: number;
-  readonly totalTokens: number;
-  readonly spentMicroUsd: number;
-  readonly reservedMicroUsd: number;
-  readonly remainingMicroUsd?: number;
-  readonly capMicroUsd?: number;
-  readonly capTokens?: number;
-  readonly remainingTokens?: number;
-  readonly capCalls?: number;
-  readonly remainingCalls?: number;
-}
+export type { SemanticBudgetOptions, SemanticMetrics } from "./metered-model.ts";
 
 export interface SemanticActResult {
   readonly ref: string;
@@ -108,41 +81,6 @@ export interface SemanticSession {
   recordedSteps(): ActionStep[];
 }
 
-interface SessionMeterState {
-  readonly budget: SemanticBudgetOptions | undefined;
-  readonly pricing: ModelPricing | undefined;
-  readonly keyPrefix: string;
-  reserveSeq: number;
-  calls: number;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  spentMicroUsd: number;
-}
-
-function computeReserveMicroUsd(budget: SemanticBudgetOptions, snap: BudgetSnapshot): number {
-  if (budget.reserveMaxMicroUsd !== undefined) return budget.reserveMaxMicroUsd;
-  if (snap.capMicroUsd === undefined) return 0;
-  if (budget.pricing !== undefined && budget.reserveMaxTokens !== undefined) {
-    const rate = Math.max(
-      budget.pricing.promptPerMillionMicroUsd,
-      budget.pricing.completionPerMillionMicroUsd,
-    );
-    if (rate === 0) return 0;
-    const est = calculateMicroUsd(
-      { promptTokens: 0, completionTokens: budget.reserveMaxTokens },
-      { promptPerMillionMicroUsd: rate, completionPerMillionMicroUsd: rate },
-    );
-    return Math.max(1, est);
-  }
-  return 1;
-}
-
-function computeReserveTokens(budget: SemanticBudgetOptions, snap: BudgetSnapshot): number {
-  if (budget.reserveMaxTokens !== undefined) return budget.reserveMaxTokens;
-  return snap.capTokens === undefined ? 0 : 1;
-}
-
 function errorCodeOf(error: unknown): string {
   if (
     error instanceof SemanticError ||
@@ -154,97 +92,13 @@ function errorCodeOf(error: unknown): string {
   return "semantic_failed";
 }
 
-async function invokeMeteredModel(
-  model: ModelPort,
-  request: readonly ModelMessage[],
-  meter: SessionMeterState,
-): Promise<{ reply: string; usage?: ModelUsage; costMicroUsd?: number }> {
-  let reservationKey: string | undefined;
-  if (meter.budget) {
-    const snap = meter.budget.ledger.snapshot();
-    const key = `${meter.keyPrefix}:${++meter.reserveSeq}`;
-    meter.budget.ledger.reserve({
-      key,
-      maxMicroUsd: computeReserveMicroUsd(meter.budget, snap),
-      maxTokens: computeReserveTokens(meter.budget, snap),
-      calls: 1,
-    });
-    reservationKey = key;
-  }
-  try {
-    const completion = model.completeWithUsage
-      ? await model.completeWithUsage(request)
-      : { content: await model.complete(request) };
-    const usage = completion.usage;
-    const callPrompt = usage?.promptTokens ?? 0;
-    const callCompletion = usage?.completionTokens ?? 0;
-    const callTotal = usage?.totalTokens ?? callPrompt + callCompletion;
-    const actualMicroUsd =
-      meter.pricing && usage
-        ? calculateMicroUsd({ promptTokens: callPrompt, completionTokens: callCompletion }, meter.pricing)
-        : 0;
-    const costMicroUsd = meter.pricing && usage ? actualMicroUsd : undefined;
-    if (meter.budget && reservationKey !== undefined) {
-      meter.budget.ledger.settle(reservationKey, {
-        actualMicroUsd,
-        promptTokens: callPrompt,
-        completionTokens: callCompletion,
-        totalTokens: callTotal,
-        allowOverflow: true,
-      });
-    }
-    meter.calls += 1;
-    meter.promptTokens += callPrompt;
-    meter.completionTokens += callCompletion;
-    meter.totalTokens += callTotal;
-    meter.spentMicroUsd += actualMicroUsd;
-    return {
-      reply: completion.content,
-      ...(usage ? { usage } : {}),
-      ...(costMicroUsd !== undefined ? { costMicroUsd } : {}),
-    };
-  } catch (error) {
-    if (meter.budget && reservationKey !== undefined) meter.budget.ledger.cancel(reservationKey);
-    throw error;
-  }
-}
-
-function buildMetrics(meter: SessionMeterState): SemanticMetrics {
-  const snap = meter.budget?.ledger.snapshot();
-  return {
-    calls: meter.calls,
-    promptTokens: meter.promptTokens,
-    completionTokens: meter.completionTokens,
-    totalTokens: meter.totalTokens,
-    spentMicroUsd: meter.spentMicroUsd,
-    reservedMicroUsd: snap?.reservedMicroUsd ?? 0,
-    ...(snap?.capMicroUsd !== undefined
-      ? { capMicroUsd: snap.capMicroUsd, remainingMicroUsd: snap.remainingMicroUsd }
-      : {}),
-    ...(snap?.capTokens !== undefined
-      ? { capTokens: snap.capTokens, remainingTokens: snap.remainingTokens }
-      : {}),
-    ...(snap?.capCalls !== undefined ? { capCalls: snap.capCalls, remainingCalls: snap.remainingCalls } : {}),
-  };
-}
-
 export function createSemanticSession(
   driver: SemanticDriver,
   model: ModelPort,
   options?: SemanticSessionOptions,
 ): SemanticSession {
   const transcript: SemanticTranscriptEntry[] = [];
-  const meter: SessionMeterState = {
-    budget: options?.budget,
-    pricing: options?.budget?.pricing ?? options?.pricing,
-    keyPrefix: `semantic:${randomUUID()}`,
-    reserveSeq: 0,
-    calls: 0,
-    promptTokens: 0,
-    completionTokens: 0,
-    totalTokens: 0,
-    spentMicroUsd: 0,
-  };
+  const meter = createModelMeter("semantic", options?.budget, options?.pricing);
 
   async function ask<T>(
     kind: SemanticTranscriptEntry["kind"],
@@ -263,7 +117,7 @@ export function createSemanticSession(
     let usage: ModelUsage | undefined;
     let costMicroUsd: number | undefined;
     try {
-      const invoked = await invokeMeteredModel(model, request, meter);
+      const invoked = await meter.invoke(model, request);
       reply = invoked.reply;
       usage = invoked.usage;
       costMicroUsd = invoked.costMicroUsd;
@@ -293,7 +147,7 @@ export function createSemanticSession(
 
   return {
     transcript,
-    metrics: () => buildMetrics(meter),
+    metrics: () => meter.metrics(),
     recordedSteps: () =>
       transcript.flatMap((e) => (e.kind === "act" && e.step && e.receipt?.ok ? [e.step] : [])),
     act: (instruction, actOptions) =>

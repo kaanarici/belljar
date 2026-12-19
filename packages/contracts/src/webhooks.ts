@@ -187,10 +187,23 @@ async function deliver({ subscription, payload }: Delivery, timeoutMs: number) {
   }
 }
 
-/** Process-local. The registration pins an address for its lifetime, including every retry. */
+const MAX_WEBHOOKS = 4096;
+const MAX_WEBHOOKS_PER_TENANT = 16;
+const MAX_ACTIVE = 4;
+const MAX_ACTIVE_PER_TENANT = 1;
+const MAX_QUEUED_PER_TENANT = 32;
+const MAX_QUEUED = 4096;
+
+/**
+ * Process-local. The registration pins an address for its lifetime, including every retry.
+ * Deliveries queue per tenant and are pumped round-robin, so one slow tenant holds at most one slot.
+ */
 export class WebhookRegistry {
   private readonly tenants = new Map<string, Map<string, Subscription>>();
-  private readonly pending: Delivery[] = [];
+  /** Insertion order is the round-robin order; a tenant moves to the back after each dispatch. */
+  private readonly queues = new Map<string, Delivery[]>();
+  private readonly activeByTenant = new Map<string, number>();
+  private queued = 0;
   private readonly active = new Set<Promise<void>>();
   private closed = false;
   private size = 0;
@@ -205,7 +218,7 @@ export class WebhookRegistry {
   }
 
   get outstanding() {
-    return this.pending.length + this.active.size;
+    return this.queued + this.active.size;
   }
 
   async handle(req: Request, principal: string, requestId: string, permits?: (url: URL) => boolean) {
@@ -223,8 +236,11 @@ export class WebhookRegistry {
       if (!records.size) this.tenants.delete(principal);
       this.size--;
       entry.cancellation.abort();
-      for (let i = this.pending.length - 1; i >= 0; i--)
-        if (this.pending[i]?.subscription === entry) this.pending.splice(i, 1);
+      const queue = this.queues.get(principal) ?? [];
+      const kept = queue.filter((job) => job.subscription !== entry);
+      this.queued -= queue.length - kept.length;
+      if (kept.length) this.queues.set(principal, kept);
+      else this.queues.delete(principal);
       return new Response(null, { status: 204, headers });
     }
     if (path !== "/v1/webhooks") return missing();
@@ -240,7 +256,8 @@ export class WebhookRegistry {
     if (!decoded.ok) return error(400, "bad_request", decoded.reason);
     const { url, events, secret = randomBytes(32).toString("hex") } = decoded.value;
     if (permits && !permits(new URL(url))) return error(403, "forbidden", "webhook_origin_forbidden");
-    const full = () => this.size >= 4096 || (this.tenants.get(principal)?.size ?? 0) >= 16;
+    const full = () =>
+      this.size >= MAX_WEBHOOKS || (this.tenants.get(principal)?.size ?? 0) >= MAX_WEBHOOKS_PER_TENANT;
     const limited = () => error(429, "capacity_refused", "webhook_limit");
     if (full() || this.resolving >= 32) return limited();
     this.resolving++;
@@ -259,6 +276,7 @@ export class WebhookRegistry {
     const tenant = this.tenants.get(principal) ?? new Map<string, Subscription>();
     tenant.set(webhook.id, { webhook, secret, target, cancellation: new AbortController() });
     this.tenants.set(principal, tenant);
+    this.size++;
     return Response.json({ webhook, secret }, { status: 201, headers });
   }
 
@@ -268,28 +286,47 @@ export class WebhookRegistry {
     const occurredAtMs = Date.now();
     for (const subscription of records.values()) {
       if (!subscription.webhook.events.includes(event)) continue;
-      if (this.pending.length >= 256) {
+      const queue = this.queues.get(principal) ?? [];
+      if (queue.length >= MAX_QUEUED_PER_TENANT || this.queued >= MAX_QUEUED) {
         this.dropped++;
         continue;
       }
-      this.pending.push({
-        subscription,
-        payload: { event, leaseId, occurredAtMs, deliveryId: randomUUID() },
-      });
+      queue.push({ subscription, payload: { event, leaseId, occurredAtMs, deliveryId: randomUUID() } });
+      this.queues.set(principal, queue);
+      this.queued++;
     }
     this.pump();
   }
 
+  /** The first tenant in round-robin order with queued work and a free per-tenant slot. */
+  private nextJob(): { principal: string; job: Delivery } | undefined {
+    for (const [principal, queue] of this.queues) {
+      if ((this.activeByTenant.get(principal) ?? 0) >= MAX_ACTIVE_PER_TENANT) continue;
+      const job = queue.shift();
+      this.queues.delete(principal);
+      if (!job) continue;
+      if (queue.length) this.queues.set(principal, queue);
+      this.queued--;
+      return { principal, job };
+    }
+    return undefined;
+  }
+
   private pump() {
-    while (this.active.size < 4 && this.pending.length) {
-      const job = this.pending.shift();
-      if (!job) return;
+    while (this.active.size < MAX_ACTIVE) {
+      const next = this.nextJob();
+      if (!next) return;
+      const { principal, job } = next;
+      this.activeByTenant.set(principal, (this.activeByTenant.get(principal) ?? 0) + 1);
       const task = Promise.resolve()
         .then(() => deliver(job, this.options.webhookTimeoutMs ?? 5000))
         .catch(() => {
           if (!job.subscription.cancellation.signal.aborted) this.failed++;
         })
         .finally(() => {
+          const left = (this.activeByTenant.get(principal) ?? 1) - 1;
+          if (left > 0) this.activeByTenant.set(principal, left);
+          else this.activeByTenant.delete(principal);
           this.active.delete(task);
           this.pump();
         });
@@ -299,10 +336,12 @@ export class WebhookRegistry {
 
   async close() {
     this.closed = true;
-    this.pending.length = 0;
+    this.queues.clear();
+    this.queued = 0;
     for (const records of this.tenants.values())
       for (const entry of records.values()) entry.cancellation.abort();
     this.tenants.clear();
+    this.size = 0;
     await Promise.all(this.active);
   }
 }

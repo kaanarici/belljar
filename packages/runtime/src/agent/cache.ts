@@ -27,6 +27,11 @@ export interface ActionCacheOptions {
   readonly onDrift?: ActionCacheDriftPolicy;
   /** Maximum retained entries in FIFO order (default: 500). */
   readonly maxEntries?: number;
+  /**
+   * Persist literal `fill`/`type` text to `filePath` (default false). Off by default because goals carry
+   * emails and passwords; in-memory caches keep literals since nothing reaches disk.
+   */
+  readonly allowLiteralValues?: boolean;
 }
 
 const CACHE_FORMAT_VERSION = 1;
@@ -34,6 +39,7 @@ const DEFAULT_MAX_ENTRIES = 500;
 const SECRET_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const SECRET_MARKER_RE = /\{\{secret:|\[REDACTED:/;
 const CACHEABLE_OPS = new Set<string>(["click", "hover", "fill", "type", "select", "press"]);
+const SNAPSHOT_REF_RE = /^@e\d+$/;
 
 interface PersistedActionCache {
   readonly version: number;
@@ -116,6 +122,19 @@ function validateCachedStep(raw: unknown): ActionStep {
   return structuredClone(raw as unknown as ActionStep);
 }
 
+/** Why a verified sequence must not be cached, or undefined when it may be. */
+function uncacheableReason(steps: readonly ActionStep[], refuseLiterals: boolean): string | undefined {
+  for (const step of steps) {
+    const target = "target" in step ? step.target : undefined;
+    // Refs are renumbered on every snapshot, so a later replay could click a different element.
+    if (typeof target === "string" && SNAPSHOT_REF_RE.test(target)) return "snapshot_ref_target";
+    if (isRecord(target) && "ref" in target) return "snapshot_ref_target";
+    if (refuseLiterals && ((step.op === "fill" && "value" in step) || (step.op === "type" && "text" in step)))
+      return "literal_value";
+  }
+  return undefined;
+}
+
 /**
  * Instruction-keyed cache of verified `ActionStep[]` keyed by `(origin, pathname, normalizedInstruction)`.
  * Secret steps store only vault handle names (never raw secret values), and replay always re-enforces
@@ -125,7 +144,10 @@ export class ActionCache {
   readonly onDrift: ActionCacheDriftPolicy;
   private readonly filePath: string | undefined;
   private readonly maxEntries: number;
+  private readonly refuseLiterals: boolean;
   private readonly map = new Map<string, ActionCacheEntry>();
+  /** Sequences not cached because they hold snapshot refs or (when persisted) literal values. */
+  skipped = 0;
 
   constructor(options: ActionCacheOptions = {}) {
     this.onDrift = options.onDrift ?? "fail";
@@ -135,6 +157,7 @@ export class ActionCache {
       throw new SemanticError("invalid_instruction", "ActionCache maxEntries must be a positive integer");
     }
     this.maxEntries = max;
+    this.refuseLiterals = this.filePath !== undefined && options.allowLiteralValues !== true;
     if (this.filePath && existsSync(this.filePath)) this.loadFromDisk(this.filePath);
   }
 
@@ -143,17 +166,23 @@ export class ActionCache {
     return entry ? structuredClone(entry) : undefined;
   }
 
-  record(key: ActionCacheKey, steps: readonly ActionStep[]): ActionCacheEntry {
+  /** Stores a verified sequence; returns undefined (and counts `skipped`) when it is unsafe to replay or persist. */
+  record(key: ActionCacheKey, steps: readonly ActionStep[]): ActionCacheEntry | undefined {
     if (steps.length === 0) {
       throw new SemanticError("invalid_instruction", "cannot cache an empty step sequence");
     }
     const norm = normalizeKey(key);
+    const validated = steps.map((step) => validateCachedStep(step));
+    if (uncacheableReason(validated, this.refuseLiterals)) {
+      this.skipped++;
+      return undefined;
+    }
     const entry: ActionCacheEntry = {
       key: norm.encoded,
       origin: norm.origin,
       pathname: norm.pathname,
       instruction: norm.instruction,
-      steps: steps.map((step) => validateCachedStep(step)),
+      steps: validated,
       recordedAtMs: Date.now(),
     };
     this.map.delete(norm.encoded);
@@ -216,12 +245,14 @@ export class ActionCache {
       });
       const recordedAtMs =
         typeof item.recordedAtMs === "number" && Number.isFinite(item.recordedAtMs) ? item.recordedAtMs : 0;
+      const steps = item.steps.map((s) => validateCachedStep(s));
+      if (uncacheableReason(steps, this.refuseLiterals)) continue;
       this.map.set(norm.encoded, {
         key: norm.encoded,
         origin: norm.origin,
         pathname: norm.pathname,
         instruction: norm.instruction,
-        steps: item.steps.map((s) => validateCachedStep(s)),
+        steps,
         recordedAtMs,
       });
     }

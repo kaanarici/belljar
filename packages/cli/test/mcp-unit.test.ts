@@ -959,12 +959,14 @@ describe("MCP browser_agent_run and CLI browse task (Chrome-free)", () => {
 
       const queued: string[] = [];
       let httpCalls = 0;
+      let replyDelayMs = 0;
       const server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
         fetch: async (req) => {
           await req.text();
           httpCalls += 1;
+          if (replyDelayMs > 0) await new Promise((r) => setTimeout(r, replyDelayMs));
           const content = queued.shift() ?? '{"done":true}';
           return Response.json({
             choices: [{ message: { content } }],
@@ -1027,7 +1029,7 @@ describe("MCP browser_agent_run and CLI browse task (Chrome-free)", () => {
           close: async () => {},
         }) as unknown as BelljarBrowser;
 
-      const handler = createMcpHandler({ createBrowser: agentBrowser, model });
+      const handler = createMcpHandler({ createBrowser: agentBrowser, model, env: {} });
       let id = 0;
       const rpc = async (method: string, params?: unknown): Promise<Reply> =>
         (await handler.handle({ jsonrpc: "2.0", id: ++id, method, ...(params ? { params } : {}) })) as Reply;
@@ -1121,8 +1123,72 @@ describe("MCP browser_agent_run and CLI browse task (Chrome-free)", () => {
         const blocked = meta(await call("browser_agent_run", { sessionId, goal: "Continue" }));
         expect(blocked.status).toBe("blocked_handoff");
         expect(httpCalls).toBe(callsBeforeBlocked);
+        handoffNeeded = false;
+
+        // A USD cap without server prices is refused before any model HTTP call.
+        const callsBeforeUnpriced = httpCalls;
+        expect(err(await call("browser_agent_run", { sessionId, goal: "x", maxCostUsd: "0.10" })).code).toBe(
+          "pricing_required_for_cost_cap",
+        );
+        expect(httpCalls).toBe(callsBeforeUnpriced);
+
+        // Cancelling the MCP request stops the run mid model call; the pending click never runs.
+        queued.push('{"action":{"op":"click","ref":"@e2"}}');
+        replyDelayMs = 400;
+        const actedBefore = acted.length;
+        const pending = handler.handle({
+          jsonrpc: "2.0",
+          id: "cancel-me",
+          method: "tools/call",
+          params: { name: "browser_agent_run", arguments: { sessionId, goal: "Click Go slowly" } },
+        }) as Promise<Reply>;
+        await new Promise((r) => setTimeout(r, 60));
+        await handler.handle({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: "cancel-me", reason: "user_cancelled" },
+        });
+        const cancelled = meta(await pending);
+        replyDelayMs = 0;
+        queued.length = 0;
+        expect(cancelled.status).toBe("stopped");
+        expect((cancelled.error as { message: string }).message).toBe("user_cancelled");
+        expect(acted.length).toBe(actedBefore);
       } finally {
         await handler.close();
+      }
+
+      // With server prices, per-run caps are enforced before HTTP and spend is priced.
+      const priced = createMcpHandler({
+        createBrowser: agentBrowser,
+        model,
+        env: { BELLJAR_PRICE_INPUT_PER_M: "2.50", BELLJAR_PRICE_OUTPUT_PER_M: "10" },
+      });
+      const pcall = async (name: string, args: unknown): Promise<Reply> =>
+        (await priced.handle({
+          jsonrpc: "2.0",
+          id: ++id,
+          method: "tools/call",
+          params: { name, arguments: args },
+        })) as Reply;
+      try {
+        const sid = String(
+          meta(await pcall("browser_open", { url: "https://shop.example/search", allow: ["*"] })).sessionId,
+        );
+        const before = httpCalls;
+        const tooSmall = meta(
+          await pcall("browser_agent_run", { sessionId: sid, goal: "x", maxCostUsd: "0.001" }),
+        );
+        expect(tooSmall.status).toBe("budget_exceeded");
+        expect(httpCalls).toBe(before);
+        queued.push('{"done":true,"summary":"ok"}');
+        const ran = meta(await pcall("browser_agent_run", { sessionId: sid, goal: "x", maxCostUsd: "0.10" }));
+        expect(ran.status).toBe("completed");
+        // 50 x $2.50/M + 25 x $10/M = 375 micro-USD.
+        expect((ran.metrics as { spentMicroUsd: number; capMicroUsd: number }).spentMicroUsd).toBe(375);
+        expect((ran.metrics as { spentMicroUsd: number; capMicroUsd: number }).capMicroUsd).toBe(100_000);
+      } finally {
+        await priced.close();
         server.stop(true);
       }
     });
@@ -1233,8 +1299,48 @@ describe("MCP browser_agent_run and CLI browse task (Chrome-free)", () => {
       const errs: string[] = [];
       console.log = (...a: unknown[]) => logs.push(a.map(String).join(" "));
       console.error = (...a: unknown[]) => errs.push(a.map(String).join(" "));
+      const savedPrices = [process.env.BELLJAR_PRICE_INPUT_PER_M, process.env.BELLJAR_PRICE_OUTPUT_PER_M];
       try {
-        // 1. Valid CLI task run with schema, budget, cache, and transcript.
+        // 0. A USD cap without explicit prices is refused before any model HTTP call.
+        delete process.env.BELLJAR_PRICE_INPUT_PER_M;
+        delete process.env.BELLJAR_PRICE_OUTPUT_PER_M;
+        const unpriced = parseBrowse([
+          "task",
+          "x",
+          "--model-url",
+          baseUrl,
+          "--model",
+          "m",
+          "--max-cost-usd",
+          "0.05",
+          "--json",
+        ]);
+        if (typeof unpriced === "number") throw new Error("expected BrowseRequest");
+        expect(await runAgentCommand(unpriced, fakeRunOp, cursor)).toBe(1);
+        expect(errs.join("\n") + logs.join("\n")).toContain("pricing_required_for_cost_cap");
+        expect(httpCalls).toBe(0);
+        process.env.BELLJAR_PRICE_INPUT_PER_M = "2.50";
+        process.env.BELLJAR_PRICE_OUTPUT_PER_M = "10";
+        // A 500-token cap cannot hold this prompt's worst case, so it stops before any HTTP call.
+        const tiny = parseBrowse([
+          "task",
+          "x",
+          "--model-url",
+          baseUrl,
+          "--model",
+          "m",
+          "--max-tokens",
+          "500",
+          "--json",
+        ]);
+        if (typeof tiny === "number") throw new Error("expected BrowseRequest");
+        expect(await runAgentCommand(tiny, fakeRunOp, cursor)).toBe(1);
+        expect(logs.at(-1) ?? "").toContain("budget_exceeded");
+        expect(httpCalls).toBe(0);
+
+        // 1. Valid CLI task run with schema, budget, cache, and transcript. The flow fills a literal,
+        // which the cache file stores only with the explicit opt-in.
+        process.env.BELLJAR_CACHE_LITERAL_VALUES = "1";
         const req1 = parseBrowse([
           "task",
           "Search widgets",
@@ -1247,7 +1353,7 @@ describe("MCP browser_agent_run and CLI browse task (Chrome-free)", () => {
           "--max-steps",
           "5",
           "--max-tokens",
-          "500",
+          "20000",
           "--max-cost-usd",
           "0.05",
           "--cache",
@@ -1265,9 +1371,12 @@ describe("MCP browser_agent_run and CLI browse task (Chrome-free)", () => {
           status: string;
           output?: unknown;
           steps: Array<{ receipt: { evidence: { valueReadback?: string } } }>;
-          metrics: { calls: number; totalTokens: number };
+          metrics: { calls: number; totalTokens: number; spentMicroUsd: number; capMicroUsd: number };
         };
         expect(out1.ok).toBe(true);
+        // 3 calls x (40 x $2.50/M + 20 x $10/M) = 900 micro-USD, priced and inside the $0.05 cap.
+        expect(out1.metrics.spentMicroUsd).toBe(900);
+        expect(out1.metrics.capMicroUsd).toBe(50_000);
         expect(out1.status).toBe("completed");
         expect(out1.output).toEqual({ name: "Widget", href: "/items/widget" });
         expect(out1.steps[0]?.receipt.evidence.valueReadback).toBe("[REDACTED]");
@@ -1310,6 +1419,12 @@ describe("MCP browser_agent_run and CLI browse task (Chrome-free)", () => {
         if (typeof badDrift === "number") throw new Error("expected BrowseRequest");
         expect(await runAgentCommand(badDrift, fakeRunOp, cursor)).toBe(1);
       } finally {
+        delete process.env.BELLJAR_CACHE_LITERAL_VALUES;
+        const [inPrice, outPrice] = savedPrices;
+        if (inPrice === undefined) delete process.env.BELLJAR_PRICE_INPUT_PER_M;
+        else process.env.BELLJAR_PRICE_INPUT_PER_M = inPrice;
+        if (outPrice === undefined) delete process.env.BELLJAR_PRICE_OUTPUT_PER_M;
+        else process.env.BELLJAR_PRICE_OUTPUT_PER_M = outPrice;
         console.log = origLog;
         console.error = origErr;
         server.stop(true);

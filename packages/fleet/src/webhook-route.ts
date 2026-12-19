@@ -1,20 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
-import { type WebhookOptions, WebhookRegistry } from "@belljar/contracts";
+import { isLoopbackHost, type WebhookOptions, WebhookRegistry } from "@belljar/contracts";
 import type { AuthenticatedPrincipal, PlaceResult } from "./node-client.ts";
 import { extractBearer, makeRouterError } from "./proxy.ts";
 
 type Owner = { principal: string; handle: string; terminal: boolean };
 
+/** The same egress fields a daemon API key carries; webhook URLs must pass them like any other egress. */
+export interface FleetWebhookPolicy {
+  readonly allowPublicInternet: boolean;
+  readonly allowedOrigins?: ReadonlySet<string>;
+  readonly allowLoopbackOrigins?: ReadonlySet<string>;
+  readonly allowAnyLoopback?: boolean;
+}
+
+export interface FleetWebhookOptions extends WebhookOptions {
+  /**
+   * The caller's egress policy. The router cannot see node-side key policy, so without this hook
+   * every registration is refused rather than letting a barred key reach any public host.
+   */
+  readonly webhookPolicy?: (actor: AuthenticatedPrincipal) => FleetWebhookPolicy | undefined;
+  /** Placement intents tracked for terminal events (default 4,096). */
+  readonly maxTrackedIntents?: number;
+}
+
+/** Mirrors the daemon's webhook route check. */
+export function webhookPermits(policy: FleetWebhookPolicy) {
+  return ({ hostname, origin }: URL): boolean => {
+    if (isLoopbackHost(hostname))
+      return (
+        policy.allowAnyLoopback === true ||
+        (policy.allowLoopbackOrigins?.has(origin) ?? policy.allowPublicInternet)
+      );
+    return policy.allowedOrigins?.has(origin) ?? policy.allowPublicInternet;
+  };
+}
+
 /** Observe only this router's placements. A handle by itself does not authenticate the caller. */
 export class FleetWebhooks extends WebhookRegistry {
   private readonly owners = new Map<string, Owner>();
   private readonly intents = new Map<string, Owner>();
+  private readonly policy: FleetWebhookOptions["webhookPolicy"];
+  private readonly maxIntents: number;
+  /** Intents dropped at the cap; `evictedLive` counts those whose terminal event can no longer fire. */
+  evictions = 0;
+  evictedLive = 0;
 
-  constructor(options: WebhookOptions) {
+  constructor(options: FleetWebhookOptions) {
     super({
       allowLoopbackWebhooks: options.allowLoopbackWebhooks,
       webhookTimeoutMs: options.webhookTimeoutMs,
     });
+    this.policy = options.webhookPolicy;
+    this.maxIntents = options.maxTrackedIntents ?? 4096;
+  }
+
+  isTracked(handle: string): boolean {
+    return this.owners.has(handle);
   }
 
   route(
@@ -24,7 +65,26 @@ export class FleetWebhooks extends WebhookRegistry {
   ) {
     const actor = authenticate(extractBearer(req));
     if (!actor) return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
-    return this.handle(req, actor.principalId, requestId);
+    const policy = this.policy?.(actor);
+    if (req.method === "POST" && !policy)
+      return makeRouterError(403, "forbidden", requestId, { reason: "webhook_egress_policy_required" });
+    return this.handle(req, actor.principalId, requestId, policy ? webhookPermits(policy) : () => false);
+  }
+
+  /** Terminal intents go first; a live one is evicted only when every tracked intent is live. */
+  private evictOne() {
+    let victim: [string, Owner] | undefined;
+    for (const entry of this.intents)
+      if (entry[1].terminal) {
+        victim = entry;
+        break;
+      }
+    victim ??= this.intents.entries().next().value;
+    if (!victim) return;
+    this.intents.delete(victim[0]);
+    if (this.owners.get(victim[1].handle) === victim[1]) this.owners.delete(victim[1].handle);
+    this.evictions++;
+    if (!victim[1].terminal) this.evictedLive++;
   }
 
   placed(actor: AuthenticatedPrincipal, key: string, result: PlaceResult) {
@@ -42,13 +102,7 @@ export class FleetWebhooks extends WebhookRegistry {
       return;
     }
     if (previous) this.owners.delete(previous.handle);
-    if (this.intents.size >= 4096) {
-      const oldest = this.intents.entries().next().value;
-      if (oldest) {
-        this.intents.delete(oldest[0]);
-        this.owners.delete(oldest[1].handle);
-      }
-    }
+    if (this.intents.size >= this.maxIntents) this.evictOne();
     const owner = { principal, handle, terminal: false };
     this.intents.set(intent, owner);
     this.owners.set(handle, owner);

@@ -18,15 +18,16 @@ import {
   createAgentRunner,
   createModelJudge,
   MAX_AGENT_MAX_STEPS,
+  type ModelPricing,
   modelFromEnv,
-  parseUsdToMicroUsd,
   redactActReceipt,
   type SecretAuthorization,
+  type SemanticBudgetOptions,
   SemanticError,
-  SpendingCapLedger,
 } from "@belljar/sdk";
 import { emitOutput, getStringList, getTrimmedString, parsePositiveIntOption } from "./args.ts";
 import type { BrowseRequest } from "./browse-args.ts";
+import { parseCostBudget } from "./browse-semantic.ts";
 import { type BrowseSessionCursor, EXIT_ERROR } from "./browse-state.ts";
 
 const SECRET_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -121,7 +122,8 @@ async function bindAllowedSecrets(
 
 interface ParsedAgentFlags {
   readonly maxSteps?: number;
-  readonly ledger?: SpendingCapLedger;
+  readonly budget?: SemanticBudgetOptions;
+  readonly pricing?: ModelPricing;
   readonly schema?: unknown;
   readonly cachePath?: string;
   readonly onDrift: ActionCacheDriftPolicy;
@@ -132,26 +134,16 @@ interface ParsedAgentFlags {
 
 function parseAgentTaskFlags(
   values: BrowseRequest["values"],
-): { ok: true; flags: ParsedAgentFlags } | { ok: false; error: string } {
+): { ok: true; flags: ParsedAgentFlags } | { ok: false; code?: string; error: string } {
   const maxStepsCheck = parsePositiveIntOption("--max-steps", getTrimmedString(values["max-steps"]), 1);
   if (!maxStepsCheck.ok) return { ok: false, error: maxStepsCheck.error };
   if (maxStepsCheck.value !== undefined && maxStepsCheck.value > MAX_AGENT_MAX_STEPS) {
     return { ok: false, error: `Invalid --max-steps: must be <= ${MAX_AGENT_MAX_STEPS}` };
   }
   const maxTokensCheck = parsePositiveIntOption("--max-tokens", getTrimmedString(values["max-tokens"]), 0);
-  if (!maxTokensCheck.ok) return { ok: false, error: maxTokensCheck.error };
-  const rawCost = getTrimmedString(values["max-cost-usd"]);
-  let maxMicroUsd: number | undefined;
-  if (rawCost !== undefined) {
-    try {
-      maxMicroUsd = parseUsdToMicroUsd(rawCost);
-    } catch (error) {
-      return {
-        ok: false,
-        error: `Invalid --max-cost-usd: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-  }
+  if (!maxTokensCheck.ok) return { ok: false, code: "bad_request", error: maxTokensCheck.error };
+  const budgetCheck = parseCostBudget(maxTokensCheck.value, getTrimmedString(values["max-cost-usd"]));
+  if (!budgetCheck.ok) return budgetCheck;
   const rawDrift = getTrimmedString(values["on-drift"]) ?? "fail";
   if (rawDrift !== "fail" && rawDrift !== "replan") {
     return { ok: false, error: `Invalid --on-drift: "${rawDrift}" (expected fail|replan)` };
@@ -174,20 +166,14 @@ function parseAgentTaskFlags(
       };
     }
   }
-  const ledger =
-    maxMicroUsd !== undefined || maxTokensCheck.value !== undefined
-      ? new SpendingCapLedger({
-          ...(maxMicroUsd !== undefined ? { maxMicroUsd } : {}),
-          ...(maxTokensCheck.value !== undefined ? { maxTokens: maxTokensCheck.value } : {}),
-        })
-      : undefined;
   const cachePath = getTrimmedString(values.cache);
   const transcriptPath = getTrimmedString(values.transcript);
   return {
     ok: true,
     flags: {
       ...(maxStepsCheck.value !== undefined ? { maxSteps: maxStepsCheck.value } : {}),
-      ...(ledger ? { ledger } : {}),
+      ...(budgetCheck.budget ? { budget: budgetCheck.budget } : {}),
+      ...(budgetCheck.pricing ? { pricing: budgetCheck.pricing } : {}),
       ...(schema !== undefined ? { schema } : {}),
       ...(cachePath ? { cachePath } : {}),
       onDrift: rawDrift,
@@ -231,7 +217,7 @@ export async function runAgentCommand(
     return badRequest('Usage: belljar browse task "<goal>" --model-url URL --model NAME [options]');
   }
   const parsed = parseAgentTaskFlags(values);
-  if (!parsed.ok) return badRequest(parsed.error);
+  if (!parsed.ok) return fail(parsed.code ?? "bad_request", parsed.error);
   const { flags } = parsed;
   try {
     const url = getTrimmedString(values["model-url"]);
@@ -245,12 +231,18 @@ export async function runAgentCommand(
     }
     const baseDriver = cliAgentDriver(runOp, cursor);
     const bound = await bindAllowedSecrets(baseDriver, flags.allowSecrets);
+    // Literal fill/type text reaches the cache file only with BELLJAR_CACHE_LITERAL_VALUES=1.
     const cache = flags.cachePath
-      ? new ActionCache({ filePath: flags.cachePath, onDrift: flags.onDrift })
+      ? new ActionCache({
+          filePath: flags.cachePath,
+          onDrift: flags.onDrift,
+          allowLiteralValues: process.env.BELLJAR_CACHE_LITERAL_VALUES === "1",
+        })
       : undefined;
     const runnerOptions: AgentRunnerOptions = {
       ...(flags.maxSteps !== undefined ? { maxSteps: flags.maxSteps } : {}),
-      ...(flags.ledger ? { budget: { ledger: flags.ledger } } : {}),
+      ...(flags.budget ? { budget: flags.budget } : {}),
+      ...(flags.pricing ? { pricing: flags.pricing } : {}),
       ...(cache ? { cache, onDrift: flags.onDrift } : {}),
       ...(flags.useJudge ? { judge: createModelJudge(model) } : {}),
       ...(bound.authorizeSecrets ? { authorizeSecrets: bound.authorizeSecrets } : {}),

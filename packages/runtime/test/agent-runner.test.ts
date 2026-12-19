@@ -710,7 +710,8 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     const app = createShopApp();
     const model = createOpenAICompatibleModel({ baseUrl: fixture.baseUrl, model: "agent-fixture" });
     const cacheFile = join(scratchDir, "action-cache.json");
-    const cache = new ActionCache({ filePath: cacheFile, onDrift: "fail" });
+    // This flow persists the literal "widgets", so it opts in; the default refuses literals on disk (test 9).
+    const cache = new ActionCache({ filePath: cacheFile, onDrift: "fail", allowLiteralValues: true });
 
     // 1st run: calls model (3 HTTP requests) and populates atomic JSON cache file on disk.
     fixture.enqueue(
@@ -725,7 +726,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     expect(statSync(cacheFile).mode & 0o777).toBe(0o600);
 
     // 2nd run: reloaded from disk with differently cased/spaced instruction -> 0 model HTTP calls!
-    const reloadedCache = new ActionCache({ filePath: cacheFile, onDrift: "fail" });
+    const reloadedCache = new ActionCache({ filePath: cacheFile, onDrift: "fail", allowLiteralValues: true });
     app.resetToSearch();
     const beforeRun2 = fixture.requests.length;
     const run2 = await createAgentRunner(app.driver, model, { cache: reloadedCache }).start(
@@ -844,5 +845,163 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
         { op: "eval", fn: "() => 1" },
       ]),
     ).toThrow(SemanticError);
+  });
+});
+
+describe("R6 P2-14 action cache safety", () => {
+  const key = () => cacheKeyFromUrl("https://shop.example/search", "sign in")!;
+  test("bare snapshot refs are never cached, even in memory or with literal opt-in", () => {
+    for (const cache of [new ActionCache(), new ActionCache({ allowLiteralValues: true })]) {
+      expect(cache.record(key(), [{ op: "click", target: "@e7" }])).toBeUndefined();
+      expect(
+        cache.record(key(), [{ op: "click", target: { ref: "@e7", role: "button", tag: "button" } }]),
+      ).toBeUndefined();
+      expect(cache.size).toBe(0);
+      expect(cache.skipped).toBe(2);
+    }
+  });
+
+  test("persisted caches refuse literal fill/type text unless opted in, and drop such entries on load", () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-cache-"));
+    try {
+      const file = join(dir, "cache.json");
+      const steps: ActionStep[] = [
+        { op: "fill", target: { role: "textbox", name: "Email", exact: true }, value: "kaan@example.com" },
+        { op: "type", target: { role: "textbox", name: "Password", exact: true }, text: "hunter2" },
+        { op: "click", target: { role: "button", name: "Sign in", exact: true } },
+      ];
+      const safe = new ActionCache({ filePath: file });
+      expect(safe.record(key(), steps)).toBeUndefined();
+      safe.record(cacheKeyFromUrl("https://shop.example/search", "open menu")!, [steps[2]!]);
+      const onDisk = readFileSync(file, "utf8");
+      expect(onDisk).not.toContain("kaan@example.com");
+      expect(onDisk).not.toContain("hunter2");
+      expect(safe.size).toBe(1);
+      // Memory-only caches keep literals: nothing reaches disk.
+      expect(new ActionCache().record(key(), steps)).toBeDefined();
+      // Opt-in persists them, and a default cache loading that file drops the literal entry.
+      new ActionCache({ filePath: file, allowLiteralValues: true }).record(key(), steps);
+      expect(readFileSync(file, "utf8")).toContain("hunter2");
+      const reloaded = new ActionCache({ filePath: file });
+      expect(reloaded.lookup(key())).toBeUndefined();
+      expect(reloaded.size).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("R6 P1-A agent spending cap probe (30,000 prompt + 500 completion, $2.50/M in, $10/M out, $0.10 cap)", () => {
+  const CAP = 100_000;
+  const PRICING: ModelPricing = {
+    promptPerMillionMicroUsd: 2_500_000,
+    completionPerMillionMicroUsd: 10_000_000,
+  };
+  const BILLED = 80_000;
+  const USAGE = { prompt_tokens: 30_000, completion_tokens: 500, total_tokens: 30_500 };
+  let server: ReturnType<typeof Bun.serve>;
+  let mode: "ok" | "noUsage" | "badReply" = "ok";
+  let billed = 0;
+  const nodes = Array.from({ length: 400 }, (_, i) =>
+    mkNode(`@e${i + 1}`, "button", `Item ${i} ${"x".repeat(120)}`),
+  );
+  const page: SemanticPage = {
+    snapshotId: 1,
+    url: "https://shop.example/catalog",
+    title: "Fixture",
+    tree: nodes.map((n) => `${n.role} ${n.ref} "${n.name}"`).join("\n"),
+    nodes: Object.fromEntries(nodes.map((n) => [n.ref, n])),
+  };
+  const driver: AgentDriver = {
+    snapshot: async () => page,
+    act: async (step) =>
+      ({ ok: true, effect: "confirmed", op: step.op, evidence: {}, url: page.url }) as ActReceipt,
+  };
+
+  beforeAll(() => {
+    server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        await req.text();
+        await new Promise((r) => setTimeout(r, 10));
+        billed += 1;
+        const content = mode === "badReply" ? "not json" : '{"action":{"op":"click","ref":"@e1"}}';
+        return Response.json({
+          choices: [{ message: { content } }],
+          ...(mode === "noUsage" ? {} : { usage: USAGE }),
+        });
+      },
+    });
+  });
+  afterAll(() => server.stop(true));
+
+  const model = () =>
+    createOpenAICompatibleModel({ baseUrl: `http://127.0.0.1:${server.port}/v1`, model: "probe" });
+  const reset = (next: typeof mode) => {
+    mode = next;
+    billed = 0;
+  };
+
+  test("unpriced cost cap is refused before any HTTP call", () => {
+    reset("ok");
+    let err: unknown;
+    try {
+      createAgentRunner(driver, model(), { budget: { ledger: new SpendingCapLedger({ maxMicroUsd: CAP }) } });
+    } catch (e) {
+      err = e;
+    }
+    expect((err as SemanticError).code).toBe("pricing_required_for_cost_cap");
+    expect(billed).toBe(0);
+  });
+
+  test("sequential steps and ten concurrent runs on one ledger stay within 100% of the cap", async () => {
+    reset("ok");
+    const seqLedger = new SpendingCapLedger({ maxMicroUsd: CAP });
+    const seq = await createAgentRunner(driver, model(), {
+      maxSteps: 20,
+      budget: { ledger: seqLedger, pricing: PRICING },
+    }).start("click forever").result;
+    expect(seq.status).toBe("budget_exceeded");
+    expect(billed).toBe(1);
+    expect(seqLedger.snapshot().spentMicroUsd).toBe(BILLED);
+
+    reset("ok");
+    const ledger = new SpendingCapLedger({ maxMicroUsd: CAP });
+    const runs = await Promise.all(
+      Array.from(
+        { length: 10 },
+        () =>
+          createAgentRunner(driver, model(), { maxSteps: 20, budget: { ledger, pricing: PRICING } }).start(
+            "click",
+          ).result,
+      ),
+    );
+    expect(billed * BILLED).toBeLessThanOrEqual(CAP);
+    expect(ledger.snapshot().spentMicroUsd).toBe(billed * BILLED);
+    expect(runs.every((r) => r.status === "budget_exceeded")).toBe(true);
+    expect(ledger.snapshot().reservedMicroUsd).toBe(0);
+  });
+
+  test("missing usage settles the full reservation and invalid 200 replies still settle usage", async () => {
+    reset("noUsage");
+    const ledger = new SpendingCapLedger({ maxMicroUsd: CAP });
+    const res = await createAgentRunner(driver, model(), {
+      maxSteps: 1,
+      budget: { ledger, pricing: PRICING },
+    }).start("click").result;
+    expect(billed).toBe(1);
+    expect(res.metrics.spentMicroUsd).toBeGreaterThanOrEqual(BILLED);
+    expect(ledger.snapshot().spentMicroUsd).toBe(res.metrics.spentMicroUsd);
+
+    reset("badReply");
+    const bad = new SpendingCapLedger({ maxMicroUsd: CAP });
+    const failed = await createAgentRunner(driver, model(), {
+      budget: { ledger: bad, pricing: PRICING },
+    }).start("click").result;
+    expect(failed.status).toBe("failed");
+    expect(failed.error?.code).toBe("model_output_invalid");
+    expect(bad.snapshot().spentMicroUsd).toBe(BILLED);
+    expect(failed.metrics.spentMicroUsd).toBe(BILLED);
   });
 });

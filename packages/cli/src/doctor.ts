@@ -12,9 +12,11 @@ import {
   classifyLaunchFailure,
   type DoctorCheck,
   inspectLiveSandbox,
+  type ProbeOwnerStateOptions,
   preflightSandbox,
   probeFdHandoff,
   probeManagedNetnsHelper,
+  probeOwnerState,
   probeStateDir,
   verifyProcessGroupReap,
 } from "./doctor-probes.ts";
@@ -28,6 +30,21 @@ export interface DoctorOptions {
 }
 
 const DEFAULT_DOCTOR_BUDGET_MS = 2_600;
+
+/**
+ * Owner records with dead PIDs fail doctor. Stale tombstones alone only warn: they are compacted by an
+ * owner-mode scan, so a host that left owner mode would otherwise fail doctor forever.
+ */
+export function ownerStateCheck(
+  stateDir: string,
+  warnings: string[],
+  options?: ProbeOwnerStateOptions,
+): DoctorCheck {
+  const check = probeOwnerState(stateDir, options);
+  if (check.ok || check.reason !== "stale_owner_tombstones") return check;
+  if (check.hint) warnings.push(`owner_state: ${check.hint}`);
+  return { name: check.name, ok: true, detail: check.detail, ms: check.ms };
+}
 
 export function extractUpstreamProxyError(tree: string): string | null {
   const match = tree.match(/upstream_error:\s*[^\n]+/i);
@@ -164,6 +181,7 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
   const warnings: string[] = [];
   const stateDir = resolveRuntimeDir();
   checks.push(probeStateDir(stateDir));
+  checks.push(ownerStateCheck(stateDir, warnings));
   checks.push(await probeFdHandoff());
 
   let managedBlocked = false;
