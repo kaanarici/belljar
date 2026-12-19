@@ -1,4 +1,5 @@
-import { resolve, sep } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, resolve, sep } from "node:path";
 import type { ControlRole } from "@belljar/contracts";
 
 export const CDP_FORBIDDEN_ERROR_CODE = -32003;
@@ -85,6 +86,11 @@ const BLOCKED_METHODS = new Set<string>([
   "Target.createBrowserContext",
   "Target.disposeBrowserContext",
   "Page.addCompilationCache",
+  "Page.handleFileChooser",
+  "Input.setInterceptDrags",
+  "DOM.getFileInfo",
+  "Network.setRequestInterception",
+  "Network.continueInterceptedRequest",
 ]);
 
 const OWNER_ALLOWED_BROWSER_METHODS = new Set<string>(["Browser.getVersion", "Browser.setDownloadBehavior"]);
@@ -120,9 +126,54 @@ const OWNER_ALLOWED_SESSION_DOMAINS = new Set<string>([
 ]);
 
 function isPathWithinDirectory(candidatePath: string, allowedDir: string): boolean {
+  if (candidatePath.includes("\0") || allowedDir.includes("\0")) return false;
   const base = resolve(allowedDir);
   const target = resolve(candidatePath);
-  return target === base || target.startsWith(`${base}${sep}`);
+  if (target !== base && !target.startsWith(`${base}${sep}`)) return false;
+  if (!existsSync(base)) return true;
+  const realBase = realpathSync(base);
+  let probe = target;
+  while (!existsSync(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) return false;
+    probe = parent;
+  }
+  const realProbe = realpathSync(probe);
+  return realProbe === realBase || realProbe.startsWith(`${realBase}${sep}`);
+}
+
+function evaluateDragEventPolicy(params: Record<string, unknown> | undefined): CdpPolicyDecision {
+  const data = params?.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return deny('CDP method "Input.dispatchDragEvent" requires a drag data object');
+  }
+  const dragData = data as Record<string, unknown>;
+  if (dragData.files !== undefined) {
+    if (!Array.isArray(dragData.files) || dragData.files.length > 0) {
+      return deny('CDP method "Input.dispatchDragEvent" cannot attach host files via data.files');
+    }
+  }
+  if (dragData.items !== undefined) {
+    if (!Array.isArray(dragData.items)) {
+      return deny('CDP method "Input.dispatchDragEvent" requires data.items to be an array');
+    }
+    for (const item of dragData.items) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        return deny('CDP method "Input.dispatchDragEvent" contains an invalid drag item');
+      }
+      const rec = item as Record<string, unknown>;
+      const baseUrl = typeof rec.baseURL === "string" ? rec.baseURL.trim() : "";
+      const mime = typeof rec.mimeType === "string" ? rec.mimeType.toLowerCase() : "";
+      const itemData = typeof rec.data === "string" ? rec.data : "";
+      if (
+        /^file:/i.test(baseUrl) ||
+        ((mime.includes("uri-list") || mime.includes("moz-url")) && /(?:^|\r?\n)\s*file:/i.test(itemData))
+      ) {
+        return deny('CDP method "Input.dispatchDragEvent" cannot reference file: URIs');
+      }
+    }
+  }
+  return { allowed: true, targetScope: "session" };
 }
 
 function isAllowedNavigationUrl(rawUrl: unknown): boolean {
@@ -214,6 +265,10 @@ export function evaluateCdpPolicy(
       }
     }
     return { allowed: true, targetScope: "session" };
+  }
+
+  if (method === "Input.dispatchDragEvent") {
+    return evaluateDragEventPolicy(params);
   }
 
   if (method === "Page.navigate" || method === "Target.createTarget") {

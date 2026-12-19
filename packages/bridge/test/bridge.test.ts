@@ -380,6 +380,14 @@ describe("packages/bridge policy & authenticated CDP WebSocket bridge", () => {
       const sysInfoErr = await ownerWs.sendRaw("SystemInfo.getInfo");
       expect(sysInfoErr.error?.code).toBe(CDP_FORBIDDEN_ERROR_CODE);
 
+      const dragFileErr = await ownerWs.sendRaw("Input.dispatchDragEvent", {
+        type: "drop",
+        x: 10,
+        y: 10,
+        data: { items: [], files: ["/etc/passwd"] },
+      });
+      expect(dragFileErr.error?.code).toBe(CDP_FORBIDDEN_ERROR_CODE);
+
       const browserCloseErr = await ownerWs.sendRaw("Browser.close");
       expect(browserCloseErr.error?.code).toBe(CDP_FORBIDDEN_ERROR_CODE);
 
