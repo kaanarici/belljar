@@ -49,7 +49,7 @@ export interface McpHandlerOptions {
   allowDynamicMutations?: boolean;
   /**
    * Operator egress ceiling (`belljar mcp --allow`). When set, browser_open may omit `allow` and inherit it,
-   * and any `allow` it does pass must stay inside it.
+   * and each `allow` it does pass must stay inside it.
    */
   allowCeiling?: readonly string[];
   /** Default stealth/persona/humanize options applied to browser_open unless overridden by tool arguments. */
@@ -63,6 +63,7 @@ export interface McpHandlerOptions {
 export interface McpHandler {
   /** `scope` names the client (an HTTP `Mcp-Session-Id`); cancellations only reach requests in the same scope. */
   handle(message: unknown, scope?: string): Promise<McpReply>;
+  closeScope(scope: string): void;
   readonly activeSessionCount: number;
   /** Bumped whenever the dynamic tool set changes (also signalled via `onNotification`). */
   readonly toolsRevision: number;

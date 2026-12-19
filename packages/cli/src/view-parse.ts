@@ -7,6 +7,8 @@ export type TimelineKind = "navigate" | "action" | "snapshot" | "http" | "note" 
 export interface TimelineEvent {
   kind: TimelineKind;
   label: string;
+  turn?: number;
+  stepIndex?: number;
   atMs?: number;
   target?: string;
   status?: string;
@@ -89,6 +91,31 @@ function verdictEvent(judge: Rec): TimelineEvent {
   };
 }
 
+const transcriptKinds = new Set(["plan", "judge", "cache_replay", "stop", "handoff", "budget"]);
+
+function transcriptEvent(entry: Rec): TimelineEvent {
+  const turn = num(entry.turn) ?? 0;
+  const stepIndex = num(entry.stepIndex) ?? 0;
+  const source =
+    str(entry.source) ??
+    (entry.kind === "cache_replay"
+      ? "cache"
+      : entry.kind === "plan"
+        ? "model"
+        : (str(entry.kind) ?? "model"));
+  const label = `Turn ${turn + 1} · Iteration ${stepIndex + 1} · ${source}`;
+  const base = { turn, stepIndex, label, url: str(entry.url) };
+  if (entry.kind === "judge" && isRec(entry.verdict)) return { ...verdictEvent(entry.verdict), ...base };
+  if (isRec(entry.receipt)) return { ...receiptEvent(label, entry), turn, stepIndex };
+  return {
+    ...base,
+    kind: entry.kind === "judge" ? "judge" : "note",
+    ok: !entry.error && entry.kind === "plan",
+    status: isRec(entry.error) ? str(entry.error.code) : undefined,
+    detail: lines(entry.model, entry.usage, entry.summary, entry.output, entry.error),
+  };
+}
+
 function taskEvents(task: Rec, timeline: Timeline) {
   const { events, meta } = timeline;
   timeline.cards ??= [];
@@ -117,24 +144,10 @@ function taskEvents(task: Rec, timeline: Timeline) {
       detail: lines(turn.summary, turn.output, isRec(turn.error) ? turn.error.message : turn.error),
     });
     const iterations = entries.length ? entries : records(turn.steps);
-    for (const entry of iterations) {
-      if (entry.kind === "judge" && isRec(entry.verdict)) continue;
-      const source =
-        str(entry.source) ??
-        (entry.kind === "cache_replay" ? "cache" : entry.kind === "plan" ? "model" : str(entry.kind));
-      const label = `Iteration ${(num(entry.stepIndex) ?? 0) + 1} · ${source ?? "model"}`;
-      if (isRec(entry.receipt)) events.push(receiptEvent(label, entry));
-      else
-        events.push({
-          kind: "note",
-          label,
-          url: str(entry.url),
-          ok: !entry.error,
-          detail: lines(entry.model, entry.usage, entry.summary, entry.output, entry.error),
-        });
-    }
+    for (const entry of iterations) events.push(transcriptEvent(entry));
     const judge = turn.judge ?? (i === turns.length - 1 ? task.judge : undefined);
-    if (isRec(judge)) events.push(verdictEvent(judge));
+    if (isRec(judge) && !entries.some((e) => e.kind === "judge" && isRec(e.verdict)))
+      events.push(verdictEvent(judge));
   }
   if (task.error && !turns.at(-1)?.error)
     events.push({ kind: "note", label: "Task error", ok: false, detail: detail(task.error) });
@@ -212,6 +225,12 @@ export function collectArtifact(value: Rec, timeline: Timeline): boolean {
   if (str(value.session)) timeline.meta.push(["session", String(value.session)]);
   if (Array.isArray(value.turns) && Array.isArray(value.steps)) {
     taskEvents(value, timeline);
+  } else if (
+    num(value.turn) !== undefined &&
+    num(value.stepIndex) !== undefined &&
+    transcriptKinds.has(str(value.kind) ?? "")
+  ) {
+    events.push(transcriptEvent(value));
   } else if (Array.isArray(value.receipts)) {
     const steps = records(value.steps);
     for (const [i, receipt] of records(value.receipts).entries()) {

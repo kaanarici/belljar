@@ -90,6 +90,10 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
       if (key !== undefined) inflight.get(key)?.abort(String(params.reason ?? "cancelled_by_client"));
       return null; // notifications: initialized, cancelled, etc.
     }
+    const key = requestKey(scope, msg.id);
+    if (scope && key === undefined) return McpTransport.rpcError(null, -32600, "Invalid request ID");
+    if (key !== undefined && inflight.has(key))
+      return McpTransport.rpcError(id, -32600, "Request ID already in use");
     if (msg.method === "ping") return McpTransport.rpcResult(id, {});
     if (msg.method === "initialize") {
       const req = params.protocolVersion;
@@ -109,7 +113,6 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
       });
     }
     if (msg.method === "tools/call") {
-      const key = requestKey(scope, msg.id);
       const ac = new AbortController();
       if (key !== undefined) inflight.set(key, ac);
       const out = await callTool(params, ac.signal).finally(() => {
@@ -131,6 +134,13 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
       );
       return replies.length > 0 ? replies : null;
     },
+    closeScope(scope) {
+      for (const [key, ac] of inflight) {
+        if (!key.startsWith(`${scope}\0`)) continue;
+        inflight.delete(key);
+        ac.abort("session_closed");
+      }
+    },
     get activeSessionCount() {
       return reg.sessions.size;
     },
@@ -140,6 +150,7 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
     toolNames: tools.map((t) => t.name),
     close: () => {
       for (const ac of inflight.values()) ac.abort("shutting_down");
+      inflight.clear();
       return reg.close();
     },
   };
@@ -159,7 +170,7 @@ export const MCP_COMMAND: Args.CliCommandSpec = {
   options: {
     http: flag("Serve Streamable HTTP instead of stdio"),
     host: option("<host>", "HTTP bind host (default: 127.0.0.1)"),
-    port: option("<n>", `HTTP port (default: ${McpTransport.DEFAULT_HTTP_PORT}; 0 = any free port)`),
+    port: option("<n>", `HTTP port (default: ${McpTransport.DEFAULT_HTTP_PORT}; 0 = a free port)`),
     "auth-token-file": option(
       "<path>",
       "Require this bearer token over HTTP (or BELLJAR_MCP_AUTH_TOKEN_FILE / BELLJAR_MCP_AUTH_TOKEN)",

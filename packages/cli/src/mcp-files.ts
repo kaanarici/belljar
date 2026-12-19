@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
 import type { BrowserSession } from "@belljar/sdk";
 import { bool, readOnly, sessionSchema } from "./mcp-actions.ts";
@@ -13,14 +13,16 @@ const outPathSchema = str(
   "New file inside the server's output dir (absolute or relative to it; never overwritten); default: a fresh subdir",
 );
 
+type OutputRoot = { configuredRoot: string; canonicalRoot: string };
+
 /** The one directory MCP may write into: `--output-dir`, else a private temp dir made on first use. */
-export function outputRoot(configured: string | undefined): () => string {
-  let root: string | undefined;
+export function outputRoot(configured: string | undefined): () => OutputRoot {
+  let root: OutputRoot | undefined;
   return () => {
     if (root) return root;
     const dir = configured ?? mkdtempSync(join(tmpdir(), "belljar-mcp-out-"));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    root = realpathSync(dir);
+    root = { configuredRoot: resolve(dir), canonicalRoot: realpathSync(dir) };
     return root;
   };
 }
@@ -28,14 +30,28 @@ export function outputRoot(configured: string | undefined): () => string {
 const inside = (root: string, path: string) => path === root || path.startsWith(root + sep);
 const escapes = () => new ToolError("outPath must stay inside the MCP output dir", "out_path_outside_root");
 
-/** Resolves `raw` strictly inside `root`: no `..` segments, no symlinked parent leading out, no existing file. */
-function outputPath(root: string, raw: string | undefined, fallbackName: string): string {
+/** Resolves `raw` strictly inside `root`: no `..` segments, no symlinked parent, no existing file. */
+function outputPath(
+  { configuredRoot, canonicalRoot: root }: OutputRoot,
+  raw: string | undefined,
+  fallbackName: string,
+): string {
   if (raw === undefined) return join(mkdtempSync(join(root, "out-")), fallbackName);
   if (raw.split(/[\\/]/).includes("..")) throw escapes();
-  const path = resolve(root, raw);
+  const absolute = resolve(root, raw);
+  const path =
+    isAbsolute(raw) && inside(configuredRoot, absolute)
+      ? resolve(root, relative(configuredRoot, absolute))
+      : absolute;
   if (path === root || !inside(root, path)) throw escapes();
-  let ancestor = dirname(path);
-  while (!existsSync(ancestor)) ancestor = dirname(ancestor);
+  let ancestor = root;
+  for (const part of relative(root, dirname(path)).split(sep)) {
+    const next = join(ancestor, part);
+    const stat = lstatSync(next, { throwIfNoEntry: false });
+    if (!stat) break;
+    if (stat.isSymbolicLink()) throw escapes();
+    ancestor = next;
+  }
   if (!inside(root, realpathSync(ancestor))) throw escapes();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   if (!inside(root, realpathSync(dirname(path)))) throw escapes();
@@ -70,7 +86,7 @@ async function saveDownload(session: BrowserSession, root: string, filename: str
  * content cannot be written over host files, and uploads take caller-supplied bytes, never a host path, so a
  * page cannot pull host files either.
  */
-export function fileTools(reg: SessionRegistry, root: () => string): ToolDef[] {
+export function fileTools(reg: SessionRegistry, root: () => OutputRoot): ToolDef[] {
   return [
     {
       name: "browser_downloads",
@@ -97,7 +113,7 @@ export function fileTools(reg: SessionRegistry, root: () => string): ToolDef[] {
       run: reg.withSession(async (session, args) => {
         const filename = args.need("filename");
         const path = outputPath(root(), args.str("outPath"), filename);
-        const file = await saveDownload(session, root(), filename, path);
+        const file = await saveDownload(session, root().canonicalRoot, filename, path);
         return textResult({
           filename: file.filename,
           path: file.path,

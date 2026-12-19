@@ -115,7 +115,7 @@ export async function video(session: BrowserSession, f: Fixtures, metrics: Recor
   }
 }
 
-export async function agent(session: BrowserSession, f: Fixtures, metrics: Record<string, unknown>) {
+function agentRuns(session: BrowserSession, f: Fixtures) {
   const requests: { prompt: string; dispatches: number }[] = [];
   const observe = (...args: Parameters<typeof fetch>) => {
     const body = JSON.parse(String(args[1]?.body)) as { messages: { content: string }[] };
@@ -128,11 +128,7 @@ export async function agent(session: BrowserSession, f: Fixtures, metrics: Recor
       model,
       fetch: Object.assign(observe, { preconnect: fetch.preconnect }),
     });
-  const judge = createModelJudge(model("judge"));
-  const cache = new ActionCache();
-  const budget = { ledger: new SpendingCapLedger({ maxCalls: 7 }) };
   const planner = model("planner");
-  const task = createAgent(session, planner, { judge, cache, budget, maxSteps: 3 });
   const goal = "Dispatch the order and confirm completion";
   const schema = {
     type: "object",
@@ -140,7 +136,7 @@ export async function agent(session: BrowserSession, f: Fixtures, metrics: Recor
     required: ["dispatched"],
     additionalProperties: false,
   };
-  async function run(runner: typeof task, withSchema = true) {
+  async function run(runner: ReturnType<typeof createAgent>, withSchema = true) {
     await session.goto(`${f.a}/order`, { waitUntil: "load" });
     const before = f.state.models.length;
     const result = await runner.start(goal, withSchema ? { schema } : {}).result;
@@ -149,6 +145,20 @@ export async function agent(session: BrowserSession, f: Fixtures, metrics: Recor
     assert.equal(requests.length, f.state.models.length);
     return { result, calls, requests: requests.slice(before) };
   }
+  return { session, model, planner, schema, run };
+}
+
+type AgentRuns = ReturnType<typeof agentRuns>;
+
+async function structuredChecks(
+  f: Fixtures,
+  metrics: Record<string, unknown>,
+  { session, model, planner, schema, run }: AgentRuns,
+) {
+  const judge = createModelJudge(model("judge"));
+  const cache = new ActionCache();
+  const budget = { ledger: new SpendingCapLedger({ maxCalls: 7 }) };
+  const task = createAgent(session, planner, { judge, cache, budget, maxSteps: 3 });
   const cold = await run(task);
   metrics.coldCalls = cold.calls;
   assert.equal(cold.result.status, "completed", cold.result.error?.message);
@@ -159,6 +169,26 @@ export async function agent(session: BrowserSession, f: Fixtures, metrics: Recor
   const replay = await run(task);
   metrics.replayCalls = replay.calls;
   metrics.cacheHits = replay.result.cacheHits;
+  // The same planner endpoint also produces structured output. Only credit a
+  // schema request returning output from the live post-dispatch page as extraction.
+  const plans = replay.result.transcript.filter((entry) => entry.kind === "plan");
+  const plannerCalls = replay.calls.filter((name) => name === "planner").length;
+  const extractionCalls = replay.requests.filter(
+    ({ prompt, dispatches }, i) =>
+      replay.calls[i] === "planner" &&
+      dispatches === 2 &&
+      prompt.includes(JSON.stringify(schema)) &&
+      plans[i]?.output !== undefined &&
+      prompt.split("--- BEGIN UNTRUSTED PAGE SNAPSHOT ---")[1]?.includes("Dispatch confirmed"),
+  ).length;
+  const judgeCalls = replay.calls.filter((name) => name === "judge").length;
+  Object.assign(metrics, {
+    structuredReplayPlannerActionCalls: plannerCalls - extractionCalls,
+    structuredReplayExtractionCalls: extractionCalls,
+    structuredReplayJudgeCalls: judgeCalls,
+    structuredReplayPassed: false,
+  });
+  assert.deepEqual([plannerCalls - extractionCalls, extractionCalls, judgeCalls], [0, 1, 1]);
   assert.equal(replay.result.status, "completed", replay.result.error?.message);
   assert.equal(replay.result.cacheHits, 1);
   assert.equal(replay.result.steps.length, 1);
@@ -181,6 +211,8 @@ export async function agent(session: BrowserSession, f: Fixtures, metrics: Recor
   assert.deepEqual(replay.result.output, { dispatched: true });
   assert.equal(replay.result.judge?.verdict, "pass");
   assert(verification.prompt.includes(JSON.stringify(replay.result.output)));
+  metrics.structuredReplayPassed = true;
+  // Keep the original cross-mode control as well as the identical action-only pair.
   const control = await run(createAgent(session, planner, { cache, budget }), false);
   metrics.actionOnlyCalls = control.calls.length;
   metrics.actionOnlyCacheHits = control.result.cacheHits;
@@ -215,4 +247,53 @@ export async function agent(session: BrowserSession, f: Fixtures, metrics: Recor
   assert.equal(capped.result.status, "budget_exceeded");
   assert.equal(capped.calls.length, 0);
   assert.equal(f.state.dispatches, 3);
+}
+
+async function actionOnlyChecks(
+  f: Fixtures,
+  metrics: Record<string, unknown>,
+  { session, planner, run }: AgentRuns,
+) {
+  const before = f.state.dispatches;
+  const actionLedger = new SpendingCapLedger({ maxCalls: 3 });
+  const actionOnly = createAgent(session, planner, {
+    cache: new ActionCache(),
+    budget: { ledger: actionLedger },
+  });
+  const warm = await run(actionOnly, false);
+  metrics.actionOnlyColdCalls = warm.calls;
+  assert.equal(warm.result.status, "completed");
+  assert.equal(warm.result.cacheHits, 0);
+  assert.deepEqual(warm.calls, ["planner", "planner"]);
+  assert.equal(f.state.dispatches, before + 1);
+  const identical = await run(actionOnly, false);
+  metrics.actionOnlyReplayModelCalls = identical.calls.length;
+  metrics.actionOnlyReplayCacheHits = identical.result.cacheHits;
+  metrics.actionOnlyReplayPassed = false;
+  assert.equal(identical.calls.length, 0);
+  assert.equal(identical.result.status, "completed");
+  assert.equal(identical.result.cacheHits, 1);
+  assert.deepEqual(
+    identical.result.steps.map((step) => step.source),
+    ["cache"],
+  );
+  assert.equal(f.state.dispatches, before + 2);
+  assert.equal(actionLedger.snapshot().calls, warm.calls.length);
+  assert.equal(actionLedger.snapshot().reservedCalls, 0);
+  metrics.actionOnlyReplayPassed = true;
+}
+
+export async function agent(session: BrowserSession, f: Fixtures, metrics: Record<string, unknown>) {
+  metrics.rubricVersion = "v2";
+  const runs = agentRuns(session, f);
+  // Collect both results even when the other replay fails. Each uses its own cache and ledger.
+  const failures: string[] = [];
+  for (const check of [structuredChecks, actionOnlyChecks]) {
+    try {
+      await check(f, metrics, runs);
+    } catch (error) {
+      failures.push(error instanceof Error ? (error.stack ?? error.message) : String(error));
+    }
+  }
+  if (failures.length) throw new Error(failures.join("\n"));
 }

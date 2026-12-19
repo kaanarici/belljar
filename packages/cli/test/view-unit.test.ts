@@ -3,7 +3,10 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runAgentCommand } from "../src/browse-agent.ts";
+import { parseBrowse } from "../src/browse-args.ts";
 import { parseTimeline, renderTimelineHtml, writeTimelineHtml } from "../src/view.ts";
+import { cliFixture, withUnsetProxy } from "./agent-cli-fixture.ts";
 
 const hostile = `</script><script>alert("bad")</script><img src=x onerror='bad()'>`;
 const metrics = { calls: 3, promptTokens: 115, completionTokens: 14, totalTokens: 129, spentMicroUsd: 2345 };
@@ -210,4 +213,76 @@ test("legacy NDJSON, retirement flight trace and batch receipt keep their order"
       ],
     }).events.map((e) => e.ok),
   ).toEqual([true, false]);
+});
+
+test("standalone CLI transcript retains a confirmed click and independent rejection in Failures only", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "viewer-agent-"));
+  const file = join(dir, "task.jsonl");
+  const replies = [
+    { action: { op: "click", ref: "@e2" } },
+    { done: true, summary: "Clicked" },
+    { verdict: "fail", reason: "No order confirmation" },
+  ];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (req) => {
+      await req.text();
+      return Response.json({ choices: [{ message: { content: JSON.stringify(replies.shift()) } }] });
+    },
+  });
+  try {
+    const cmd = parseBrowse([
+      "task",
+      "Submit order",
+      "--model-url",
+      `http://127.0.0.1:${server.port}/v1`,
+      "--model",
+      "viewer-test",
+      "--judge",
+      "--transcript",
+      file,
+      "--json",
+    ]);
+    if (typeof cmd === "number") throw new Error("invalid CLI invocation");
+    const { fakeRunOp, cursor } = cliFixture();
+    expect(await withUnsetProxy(() => runAgentCommand(cmd, fakeRunOp, cursor))).toBe(1);
+    const text = readFileSync(file, "utf8");
+    expect(text).toContain("BEGIN UNTRUSTED PAGE SNAPSHOT");
+    const { events } = parseTimeline(text, file);
+    expect(events.map((e) => [e.kind, e.ok, e.turn, e.stepIndex])).toEqual([
+      ["action", true, 0, 0],
+      ["note", true, 0, 1],
+      ["judge", false, 0, 1],
+    ]);
+    const html = readFileSync(writeTimelineHtml(file, join(dir, "out.html")), "utf8");
+    expect(html).toContain('class="ev ok" data-kind="action"');
+    expect(html).toContain('class="ev bad" data-kind="judge"');
+    expect(html).toContain("No order confirmation");
+    expect(html).not.toContain("BEGIN UNTRUSTED PAGE SNAPSHOT");
+  } finally {
+    server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("transcript-only cache hits, stops and failures keep their turn and step without raw messages", () => {
+  const base = {
+    turn: 2,
+    stepIndex: 4,
+    goal: "read",
+    request: [{ content: "private prompt" }],
+    reply: "private response",
+  };
+  const hit = parse({ ...base, kind: "cache_replay", receipt, step });
+  expect(hit.events[0]).toMatchObject({ kind: "action", ok: true, turn: 2, stepIndex: 4 });
+  expect(hit.events[0]?.label).toContain("cache");
+  for (const kind of ["plan", "judge", "handoff", "budget", "cache_replay", "stop"]) {
+    const timeline = parse({ ...base, kind, error: { code: "failed", message: "task interrupted" } });
+    expect(timeline.events[0]).toMatchObject({ turn: 2, stepIndex: 4, ok: false });
+    const html = renderTimelineHtml(timeline);
+    expect(html).toContain("task interrupted");
+    expect(html).not.toContain("private prompt");
+    expect(html).not.toContain("private response");
+  }
 });

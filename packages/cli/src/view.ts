@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * `belljar view`: renders a `.belljartrace` NDJSON file, a flight trace, a task, recording, semantic, retirement, or batch
+ * `belljar view`: renders a `.belljartrace` NDJSON file, a flight trace, a task, CLI agent transcript, recording, semantic, retirement, or batch
  * receipt export as one self-contained HTML timeline. No external assets; every page value is escaped.
  */
 
@@ -344,6 +344,7 @@ export function renderTimelineHtml(timeline: Timeline): string {
   const net = networkSummary(events);
   const actions = events.filter((e) => e.kind === "action" || e.kind === "navigate");
   const failed = actions.filter((e) => e.ok === false).length;
+  const failedJudges = events.filter((e) => e.kind === "judge" && e.ok === false).length;
   const kinds = [...new Set(events.map((e) => e.kind))];
   const card = (value: string, label: string): string =>
     `<div class="card"><b>${escapeHtml(value)}</b><span>${escapeHtml(label)}</span></div>`;
@@ -391,6 +392,7 @@ export function renderTimelineHtml(timeline: Timeline): string {
 <div class="cards">
 ${timeline.cards?.map(([value, label]) => card(value, label)).join("") ?? ""}
 ${actions.length ? card(String(actions.length), `${actions.length === 1 ? "step" : "steps"} (${failed} failed or refused)`) : ""}
+${failedJudges ? card(String(failedJudges), failedJudges === 1 ? "failed judge check" : "failed judge checks") : ""}
 ${first !== undefined && last !== undefined ? card(`${((last - first) / 1000).toFixed(2)} s`, "span") : ""}
 ${net.total ? card(String(net.total), `requests (${net.failed} failed)`) + card(formatBytes(net.bytes), "received") : ""}
 </div>
