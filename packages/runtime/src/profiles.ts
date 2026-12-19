@@ -1,64 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import type {
+  EncryptedProfileMetadata,
+  EncryptedProfileRecord,
+  ProfileBundleData,
+  SessionCookieState,
+} from "@belljar/contracts";
 import {
-  chmodSync,
-  closeSync,
-  existsSync,
-  fstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { join } from "node:path";
-import type { EncryptedProfileMetadata, EncryptedProfileRecord, ProfileBundleData } from "@belljar/contracts";
-import { BelljarError } from "@belljar/contracts";
+  type CookieImportConflict,
+  deriveOriginsForImportedCookies,
+  mergeImportedCookies,
+  type ReadChromeCookiesOptions,
+  readChromeCookies,
+} from "./cookie-import.ts";
+import {
+  MemoryProfileStorage,
+  ProfileAuthError,
+  type ProfileStorage,
+  ProfileVersionConflictError,
+} from "./profile-storage.ts";
 
-export type ProfileAuthErrorReason =
-  | "invalid_key"
-  | "unknown_key_id"
-  | "aad_or_tag_mismatch"
-  | "tenant_mismatch"
-  | "profile_expired"
-  | "profile_revoked"
-  | "invalid_ciphertext";
+export {
+  type CookieConflictKind,
+  type CookieConflictReason,
+  type CookieImportConflict,
+  CookieImportError,
+  type CookieImportErrorReason,
+  cookieMatchesDomains,
+  deriveOriginsForImportedCookies,
+  type MergeCookiesParams,
+  type MergeCookiesResult,
+  mergeImportedCookies,
+  normalizeDomainFilters,
+  type ReadChromeCookiesOptions,
+  type ReadChromeCookiesResult,
+  readChromeCookies,
+} from "./cookie-import.ts";
 
-export class ProfileAuthError extends BelljarError {
-  readonly code = "PROFILE_AUTH_FAILED";
-  readonly reason: ProfileAuthErrorReason;
-  readonly profileId: string;
-
-  constructor(reason: ProfileAuthErrorReason, profileId: string, detail?: string) {
-    super(
-      detail
-        ? `Encrypted profile auth failed (${reason}) for profile ${profileId}: ${detail}`
-        : `Encrypted profile auth failed (${reason}) for profile ${profileId}`,
-    );
-    this.name = "ProfileAuthError";
-    this.reason = reason;
-    this.profileId = profileId;
-  }
-}
-
-export class ProfileVersionConflictError extends BelljarError {
-  readonly code = "PROFILE_VERSION_CONFLICT";
-  readonly principalId: string;
-  readonly profileId: string;
-  readonly expectedVersion: number;
-  readonly actualVersion: number;
-
-  constructor(principalId: string, profileId: string, expectedVersion: number, actualVersion: number) {
-    super(
-      `Profile version conflict for ${principalId}/${profileId}: expected version ${expectedVersion}, actual version ${actualVersion}`,
-    );
-    this.name = "ProfileVersionConflictError";
-    this.principalId = principalId;
-    this.profileId = profileId;
-    this.expectedVersion = expectedVersion;
-    this.actualVersion = actualVersion;
-  }
-}
+export {
+  FileProfileStorage,
+  type FileProfileStorageOptions,
+  MemoryProfileStorage,
+  ProfileAuthError,
+  type ProfileAuthErrorReason,
+  type ProfileStorage,
+  ProfileVersionConflictError,
+} from "./profile-storage.ts";
 
 export function generateProfileMasterKey(): Uint8Array {
   return new Uint8Array(randomBytes(32));
@@ -98,378 +85,6 @@ export function profileStorageKey(principalId: string, profileId: string): strin
   return `${ns}:${profileId}`;
 }
 
-export interface ProfileStorage {
-  get(key: string): EncryptedProfileRecord | null;
-  put(key: string, record: EncryptedProfileRecord, expectedVersion?: number): void;
-  delete(key: string): boolean;
-}
-
-function cloneRecord(record: EncryptedProfileRecord): EncryptedProfileRecord {
-  return { ...record, allowedOrigins: [...record.allowedOrigins] };
-}
-
-export class MemoryProfileStorage implements ProfileStorage {
-  private readonly records = new Map<string, EncryptedProfileRecord>();
-
-  get(key: string): EncryptedProfileRecord | null {
-    const existing = this.records.get(key);
-    return existing ? cloneRecord(existing) : null;
-  }
-
-  put(key: string, record: EncryptedProfileRecord, expectedVersion?: number): void {
-    const existing = this.records.get(key);
-    if (existing && existing.principalId !== record.principalId) {
-      throw new ProfileAuthError(
-        "tenant_mismatch",
-        record.profileId,
-        "profile is owned by a different principal",
-      );
-    }
-    const currentVersion = existing ? existing.version : 0;
-    if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
-      throw new ProfileVersionConflictError(
-        record.principalId,
-        record.profileId,
-        expectedVersion,
-        currentVersion,
-      );
-    }
-    this.records.set(key, cloneRecord(record));
-  }
-
-  delete(key: string): boolean {
-    return this.records.delete(key);
-  }
-}
-
-const LOCK_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
-
-function sleepSyncMs(ms: number): void {
-  Atomics.wait(LOCK_SLEEP_BUFFER, 0, 0, Math.max(1, ms));
-}
-
-function isPidDead(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "ESRCH";
-  }
-}
-
-export interface FileProfileStorageOptions {
-  lockTimeoutMs?: number;
-  staleLockMs?: number;
-}
-
-interface LockSnapshot {
-  dev: number;
-  ino: number;
-  mtimeMs: number;
-  token?: string;
-  pid?: number;
-  corrupt: boolean;
-}
-
-export class FileProfileStorage implements ProfileStorage {
-  readonly directory: string;
-  private readonly lockTimeoutMs: number;
-  private readonly staleLockMs: number;
-
-  constructor(directory: string, options: FileProfileStorageOptions = {}) {
-    this.directory = directory;
-    this.lockTimeoutMs = Math.max(20, options.lockTimeoutMs ?? 5_000);
-    this.staleLockMs = Math.max(50, options.staleLockMs ?? 15_000);
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-  }
-
-  private filePathForKey(key: string): string {
-    const safePrefix = key.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48);
-    const digest = createHash("sha256").update(key, "utf8").digest("hex").slice(0, 16);
-    return join(this.directory, `${safePrefix || "profile"}-${digest}.json`);
-  }
-
-  private inspectLock(lockPath: string): LockSnapshot | null {
-    let fd: number | undefined;
-    try {
-      fd = openSync(lockPath, "r");
-      const stat = fstatSync(fd);
-      const raw = readFileSync(fd, "utf8").trim();
-      if (!raw) {
-        return { dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, corrupt: true };
-      }
-      try {
-        const parsed = JSON.parse(raw) as { token?: unknown; pid?: unknown };
-        const pid =
-          typeof parsed?.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0
-            ? parsed.pid
-            : undefined;
-        const token = typeof parsed?.token === "string" && parsed.token.length > 0 ? parsed.token : undefined;
-        if (pid === undefined) {
-          return {
-            dev: stat.dev,
-            ino: stat.ino,
-            mtimeMs: stat.mtimeMs,
-            ...(token ? { token } : {}),
-            corrupt: true,
-          };
-        }
-        return {
-          dev: stat.dev,
-          ino: stat.ino,
-          mtimeMs: stat.mtimeMs,
-          pid,
-          ...(token ? { token } : {}),
-          corrupt: false,
-        };
-      } catch {
-        return { dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, corrupt: true };
-      }
-    } catch {
-      return null;
-    } finally {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // ignore close error
-        }
-      }
-    }
-  }
-
-  private isLockStale(snap: LockSnapshot): boolean {
-    if (!snap.corrupt && snap.pid !== undefined) {
-      return isPidDead(snap.pid);
-    }
-    return Date.now() - snap.mtimeMs > this.staleLockMs;
-  }
-
-  private releaseOwnedLock(lockPath: string, token: string, dev: number, ino: number): void {
-    const current = this.inspectLock(lockPath);
-    if (!current) return;
-    if (current.token !== token || current.dev !== dev || current.ino !== ino) {
-      return;
-    }
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // ignore if already unlinked
-    }
-  }
-
-  private tryRecoverStaleLock(lockPath: string, expected: LockSnapshot): boolean {
-    const recoverPath = `${lockPath}.recover`;
-    const recoverToken = randomBytes(16).toString("hex");
-    let recoverDev = 0;
-    let recoverIno = 0;
-
-    try {
-      const fd = openSync(recoverPath, "wx", 0o600);
-      let acquired = false;
-      try {
-        writeFileSync(
-          fd,
-          JSON.stringify({ token: recoverToken, pid: process.pid, createdAtMs: Date.now() }),
-          "utf8",
-        );
-        const st = fstatSync(fd);
-        recoverDev = st.dev;
-        recoverIno = st.ino;
-        acquired = true;
-      } finally {
-        closeSync(fd);
-        if (!acquired) {
-          try {
-            unlinkSync(recoverPath);
-          } catch {
-            // best-effort cleanup
-          }
-        }
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
-        const recoverSnap = this.inspectLock(recoverPath);
-        if (recoverSnap && this.isLockStale(recoverSnap)) {
-          const recheck = this.inspectLock(recoverPath);
-          if (
-            recheck &&
-            recheck.dev === recoverSnap.dev &&
-            recheck.ino === recoverSnap.ino &&
-            recheck.token === recoverSnap.token &&
-            this.isLockStale(recheck)
-          ) {
-            try {
-              unlinkSync(recoverPath);
-            } catch {
-              // another contender already cleaned it up
-            }
-          }
-        }
-      }
-      return false;
-    }
-
-    try {
-      const current = this.inspectLock(lockPath);
-      if (!current) return true;
-      if (
-        current.dev !== expected.dev ||
-        current.ino !== expected.ino ||
-        current.token !== expected.token ||
-        !this.isLockStale(current)
-      ) {
-        return false;
-      }
-      const staleTrashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
-      try {
-        renameSync(lockPath, staleTrashPath);
-        try {
-          unlinkSync(staleTrashPath);
-        } catch {
-          // best-effort trash cleanup
-        }
-        return true;
-      } catch {
-        return false;
-      }
-    } finally {
-      this.releaseOwnedLock(recoverPath, recoverToken, recoverDev, recoverIno);
-    }
-  }
-
-  private withKeyLock<T>(key: string, fn: () => T): T {
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    const lockPath = `${this.filePathForKey(key)}.lock`;
-    const lockToken = randomBytes(16).toString("hex");
-    const deadline = Date.now() + this.lockTimeoutMs;
-    let backoffMs = 4;
-    let lockDev = 0;
-    let lockIno = 0;
-
-    while (true) {
-      try {
-        const fd = openSync(lockPath, "wx", 0o600);
-        let acquired = false;
-        try {
-          writeFileSync(
-            fd,
-            JSON.stringify({ token: lockToken, pid: process.pid, createdAtMs: Date.now() }),
-            "utf8",
-          );
-          const st = fstatSync(fd);
-          lockDev = st.dev;
-          lockIno = st.ino;
-          acquired = true;
-        } finally {
-          closeSync(fd);
-          if (!acquired) {
-            try {
-              unlinkSync(lockPath);
-            } catch {
-              // best-effort cleanup of half-written lock
-            }
-          }
-        }
-        break;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code !== "EEXIST") {
-          throw err;
-        }
-        const snap = this.inspectLock(lockPath);
-        if (snap && this.isLockStale(snap) && this.tryRecoverStaleLock(lockPath, snap)) {
-          continue;
-        }
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          throw new Error(`Timed out acquiring FileProfileStorage lock for key "${key}"`);
-        }
-        sleepSyncMs(Math.min(backoffMs, remaining));
-        backoffMs = Math.min(40, backoffMs * 2);
-      }
-    }
-
-    try {
-      return fn();
-    } finally {
-      this.releaseOwnedLock(lockPath, lockToken, lockDev, lockIno);
-    }
-  }
-
-  get(key: string): EncryptedProfileRecord | null {
-    const filePath = this.filePathForKey(key);
-    if (!existsSync(filePath)) return null;
-    try {
-      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as EncryptedProfileRecord;
-      if (!parsed || typeof parsed !== "object" || typeof parsed.profileId !== "string") {
-        return null;
-      }
-      return cloneRecord(parsed);
-    } catch {
-      return null;
-    }
-  }
-
-  put(key: string, record: EncryptedProfileRecord, expectedVersion?: number): void {
-    this.withKeyLock(key, () => {
-      const existing = this.get(key);
-      if (existing && existing.principalId !== record.principalId) {
-        throw new ProfileAuthError(
-          "tenant_mismatch",
-          record.profileId,
-          "profile is owned by a different principal",
-        );
-      }
-      const currentVersion = existing ? existing.version : 0;
-      if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
-        throw new ProfileVersionConflictError(
-          record.principalId,
-          record.profileId,
-          expectedVersion,
-          currentVersion,
-        );
-      }
-      const targetPath = this.filePathForKey(key);
-      const tempPath = join(this.directory, `.tmp-${process.pid}-${randomBytes(8).toString("hex")}.json`);
-      const payload = `${JSON.stringify(record, null, 2)}\n`;
-      let renamed = false;
-      try {
-        writeFileSync(tempPath, payload, { encoding: "utf8", mode: 0o600 });
-        try {
-          chmodSync(tempPath, 0o600);
-        } catch {
-          // best-effort on filesystems without POSIX chmod
-        }
-        renameSync(tempPath, targetPath);
-        renamed = true;
-      } finally {
-        if (!renamed) {
-          try {
-            unlinkSync(tempPath);
-          } catch {
-            // temp file may not have been created
-          }
-        }
-      }
-    });
-  }
-
-  delete(key: string): boolean {
-    return this.withKeyLock(key, () => {
-      const filePath = this.filePathForKey(key);
-      if (!existsSync(filePath)) return false;
-      try {
-        unlinkSync(filePath);
-        return true;
-      } catch {
-        return false;
-      }
-    });
-  }
-}
-
 export interface EncryptedProfileStoreOptions {
   keyId?: string;
   masterKey?: Uint8Array | Buffer;
@@ -499,6 +114,37 @@ export interface LoadProfileParams {
 export interface LoadedProfile {
   metadata: EncryptedProfileMetadata;
   data: ProfileBundleData;
+}
+
+export interface ImportCookiesParams {
+  principalId: string;
+  profileId: string;
+  cookies: readonly SessionCookieState[];
+  domains: readonly string[];
+  allowedOrigins?: readonly string[];
+  ttlMs?: number;
+  expiresAtMs?: number;
+  nowMs?: number;
+}
+
+export interface ImportFromChromeParams extends ReadChromeCookiesOptions {
+  principalId: string;
+  profileId: string;
+  allowedOrigins?: readonly string[];
+  ttlMs?: number;
+  expiresAtMs?: number;
+}
+
+export interface CookieImportResult {
+  readonly metadata: EncryptedProfileMetadata;
+  readonly importedCount: number;
+  readonly unchangedCount: number;
+  readonly filteredOutCount: number;
+  readonly expiredCount: number;
+  readonly totalCookies: number;
+  readonly conflicts: readonly CookieImportConflict[];
+  readonly normalizedDomains: readonly string[];
+  readonly updated: boolean;
 }
 
 function toKeyBuffer(raw: Uint8Array | Buffer, keyId: string): Buffer {
@@ -752,5 +398,102 @@ export class EncryptedProfileStore {
       throw new ProfileAuthError("tenant_mismatch", profileId, "cannot delete another principal's profile");
     }
     return this.storage.delete(key);
+  }
+
+  /**
+   * Filters `params.cookies` by `params.domains` and merges them into the encrypted profile
+   * without overwriting conflicting duplicates.
+   */
+  importCookies(params: ImportCookiesParams): CookieImportResult {
+    const nowMs = params.nowMs ?? Date.now();
+    const existing = this.load({
+      principalId: params.principalId,
+      profileId: params.profileId,
+      nowMs,
+    });
+    const merged = mergeImportedCookies({
+      existing: existing?.data.cookies ?? [],
+      incoming: params.cookies,
+      domains: params.domains,
+    });
+
+    const baseOrigins = existing?.metadata.allowedOrigins ?? [];
+    const addedOrigins =
+      params.allowedOrigins && params.allowedOrigins.length > 0
+        ? params.allowedOrigins
+        : deriveOriginsForImportedCookies(merged.normalizedDomains, merged.mergedCookies);
+    const nextOrigins = normalizeAllowedOrigins([...baseOrigins, ...addedOrigins]);
+
+    const originsChanged =
+      !existing ||
+      nextOrigins.length !== existing.metadata.allowedOrigins.length ||
+      nextOrigins.some((origin, idx) => origin !== existing.metadata.allowedOrigins[idx]);
+    const needsSave =
+      !existing ||
+      merged.importedCount > 0 ||
+      originsChanged ||
+      params.ttlMs !== undefined ||
+      params.expiresAtMs !== undefined;
+
+    if (!needsSave && existing) {
+      return {
+        metadata: existing.metadata,
+        importedCount: 0,
+        unchangedCount: merged.unchangedCount,
+        filteredOutCount: merged.filteredOutCount,
+        expiredCount: 0,
+        totalCookies: existing.data.cookies.length,
+        conflicts: merged.conflicts,
+        normalizedDomains: merged.normalizedDomains,
+        updated: false,
+      };
+    }
+
+    const metadata = this.save({
+      principalId: params.principalId,
+      profileId: params.profileId,
+      data: {
+        cookies: merged.mergedCookies,
+        origins: existing?.data.origins ?? [],
+        savedAtMs: nowMs,
+      },
+      allowedOrigins: nextOrigins,
+      expectedVersion: existing?.metadata.version ?? 0,
+      ...(params.ttlMs !== undefined ? { ttlMs: params.ttlMs } : {}),
+      ...(params.expiresAtMs !== undefined ? { expiresAtMs: params.expiresAtMs } : {}),
+      nowMs,
+    });
+
+    return {
+      metadata,
+      importedCount: merged.importedCount,
+      unchangedCount: merged.unchangedCount,
+      filteredOutCount: merged.filteredOutCount,
+      expiredCount: 0,
+      totalCookies: merged.mergedCookies.length,
+      conflicts: merged.conflicts,
+      normalizedDomains: merged.normalizedDomains,
+      updated: true,
+    };
+  }
+
+  /** Reads domain-filtered cookies from a local Chrome profile (read-only) into this encrypted store. */
+  async importFromChrome(params: ImportFromChromeParams): Promise<CookieImportResult> {
+    const read = await readChromeCookies(params);
+    const result = this.importCookies({
+      principalId: params.principalId,
+      profileId: params.profileId,
+      cookies: read.cookies,
+      domains: read.normalizedDomains,
+      ...(params.allowedOrigins ? { allowedOrigins: params.allowedOrigins } : {}),
+      ...(params.ttlMs !== undefined ? { ttlMs: params.ttlMs } : {}),
+      ...(params.expiresAtMs !== undefined ? { expiresAtMs: params.expiresAtMs } : {}),
+      ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
+    });
+    return {
+      ...result,
+      filteredOutCount: read.filteredOutCount + result.filteredOutCount,
+      expiredCount: read.expiredCount,
+    };
   }
 }

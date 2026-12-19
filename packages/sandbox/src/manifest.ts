@@ -1,6 +1,7 @@
 import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import { type BigIntStats, existsSync, statSync } from "node:fs";
 import { computeFileSha256Streaming } from "@belljar/engine/internal";
+import type { FirecrackerUdsClient } from "./firecracker-client.ts";
 
 export class ManifestVerificationError extends Error {
   readonly code = "MANIFEST_VERIFICATION_FAILED";
@@ -299,4 +300,19 @@ export function verifyCohortManifest(
     errors,
     manifestDigest: computedSha,
   };
+}
+
+export async function verifyVersion(manifest: SignedCohortManifest, fcClient: FirecrackerUdsClient) {
+  const versionInfo = await fcClient.getVersion();
+  const expectedVersion = manifest.payload.firecrackerVersion;
+  if (
+    expectedVersion &&
+    versionInfo.firecracker_version !== expectedVersion &&
+    `v${versionInfo.firecracker_version}` !== expectedVersion
+  ) {
+    throw new ManifestVerificationError([
+      `live VMM firecracker_version mismatch (expected ${expectedVersion}, got ${versionInfo.firecracker_version})`,
+    ]);
+  }
+  return versionInfo;
 }

@@ -7,9 +7,21 @@ WORKDIR /app
 
 COPY package.json bun.lock tsconfig.json ./
 COPY packages ./packages
+COPY skills ./skills
 
 # The runtime executes TypeScript sources directly, so no `bun run build` here.
-RUN bun install --frozen-lockfile
+# Compile the tiny SCM_RIGHTS fdpass helper in the builder stage so the runtime image stays compiler-free
+# and stripped-env child processes find the source-hash-named library directly beside native/fdpass.c.
+RUN bun install --frozen-lockfile \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && ARCH="$(bun -e 'console.log(process.arch)')" \
+    && DIGEST="$(sha256sum /app/packages/daemon/native/fdpass.c | cut -c1-16)" \
+    && LIB="/app/packages/daemon/native/libfdpass-linux-${ARCH}-${DIGEST}.so" \
+    && gcc -shared -fPIC -O2 -o "${LIB}" /app/packages/daemon/native/fdpass.c \
+    && mkdir -p /usr/local/lib/belljar \
+    && ln -s "${LIB}" /usr/local/lib/belljar/libfdpass.so \
+    && rm -rf /var/lib/apt/lists/*
 
 FROM debian:bookworm-slim AS runtime
 
@@ -50,6 +62,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Copy the Bun runtime from the pinned oven/bun:1.4.4-slim stage
 COPY --from=builder /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=builder /usr/local/lib/belljar/libfdpass.so /usr/local/lib/belljar/libfdpass.so
 
 RUN useradd --system --create-home --home-dir /var/lib/belljar --shell /usr/sbin/nologin belljar \
     && mkdir -p /etc/belljar /var/lib/belljar \
@@ -60,6 +73,7 @@ WORKDIR /app
 COPY --from=builder --chown=belljar:belljar /app/package.json /app/bun.lock /app/tsconfig.json ./
 COPY --from=builder --chown=belljar:belljar /app/node_modules ./node_modules
 COPY --from=builder --chown=belljar:belljar /app/packages ./packages
+COPY --from=builder --chown=belljar:belljar /app/skills ./skills
 
 USER belljar
 
@@ -67,8 +81,8 @@ USER belljar
 #   - Set BELLJAR_DAEMON_API_KEY (or mount a 0600 key file and set BELLJAR_DAEMON_API_KEY_FILE) so clients
 #     can authenticate with `Authorization: Bearer <key>`. Without a key the daemon exits at startup
 #     (containers have no TTY); pass `--ephemeral-dev-key` for a throwaway key printed to stderr.
-#   - Example (pass --shm-size=1g so Chrome has adequate /dev/shm):
-#       docker run --rm --shm-size=1g -p 8790:8790 \
+#   - Example (pass --shm-size=1g for /dev/shm and --cap-add=SYS_ADMIN or a Chrome seccomp profile for the Chromium namespace sandbox):
+#       docker run --rm --init --shm-size=1g --cap-add=SYS_ADMIN -p 8790:8790 \
 #         -e BELLJAR_DAEMON_API_KEY="belljar_sk_replace_me" belljar
 #   - Override BELLJAR_DAEMON_PORT to change both the daemon bind port (read by packages/daemon/src/main.ts)
 #     and the container HEALTHCHECK target.
@@ -77,7 +91,8 @@ USER belljar
 #   - Loopback egress stays disabled by default; never pass --allow-loopback-egress
 #     (or BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS=1) on multi-tenant hosts.
 ENV BELLJAR_DAEMON_HOST=0.0.0.0 \
-    BELLJAR_DAEMON_PORT=8790
+    BELLJAR_DAEMON_PORT=8790 \
+    BELLJAR_FDPASS_LIB=/usr/local/lib/belljar/libfdpass.so
 
 EXPOSE 8790 8780
 

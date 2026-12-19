@@ -1,40 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * `belljar view`: renders a `.belljartrace` NDJSON file, a flight trace, a retirement receipt, or a batch
+ * `belljar view`: renders a `.belljartrace` NDJSON file, a flight trace, a task, CLI agent transcript, recording, semantic, retirement, or batch
  * receipt export as one self-contained HTML timeline. No external assets; every page value is escaped.
  */
+
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import {
+  collectArtifact,
+  isRec,
+  num,
+  type Rec,
+  str,
+  type Timeline,
+  type TimelineEvent,
+  type TimelineKind,
+} from "./view-parse.ts";
 
-export type TimelineKind = "navigate" | "action" | "snapshot" | "http" | "note";
+export type { Timeline, TimelineEvent, TimelineKind } from "./view-parse.ts";
 
-export interface TimelineEvent {
-  kind: TimelineKind;
-  label: string;
-  atMs?: number;
-  target?: string;
-  status?: string;
-  ok?: boolean;
-  url?: string;
-  durationMs?: number;
-  detail?: string;
-  /** Validated `data:image/...;base64,` URI. */
-  screenshot?: string;
-  bytes?: number;
-}
-
-export interface Timeline {
-  title: string;
-  source: string;
-  meta: Array<[string, string]>;
-  events: TimelineEvent[];
-}
-
-type Rec = Record<string, unknown>;
-const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
-const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
-const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 const MAX_SCREENSHOT_CHARS = 12 * 1024 * 1024;
 const MAX_DETAIL_CHARS = 200_000;
 
@@ -60,7 +46,7 @@ function targetText(v: unknown): string | undefined {
   return role || name ? `${role ?? "*"}${name ? ` "${name}"` : ""}` : undefined;
 }
 
-/** Maps one record of any supported shape to a timeline event (or null for headers and footers). */
+/** Maps one legacy record to a timeline event (or null for headers and footers). */
 function toEvent(rec: Rec): TimelineEvent | null {
   const shot = screenshotUri(rec);
   const withShot = (e: TimelineEvent): TimelineEvent => (shot ? { ...e, screenshot: shot } : e);
@@ -143,12 +129,14 @@ function httpEvent(rec: Rec, base: (kind: TimelineKind, label: string) => Timeli
   };
 }
 
-function collect(value: unknown, out: Rec[], meta: Array<[string, string]>): void {
+function collect(value: unknown, timeline: Timeline): void {
+  const { meta, events } = timeline;
   if (Array.isArray(value)) {
-    for (const v of value) collect(v, out, meta);
+    for (const v of value) collect(v, timeline);
     return;
   }
   if (!isRec(value)) return;
+  if (collectArtifact(value, timeline)) return;
   if (value.kind === "header") {
     for (const k of ["traceId", "principalId", "startUrl", "format"]) {
       if (str(value[k])) meta.push([k, String(value[k])]);
@@ -157,29 +145,30 @@ function collect(value: unknown, out: Rec[], meta: Array<[string, string]>): voi
   }
   if (isRec(value.trace)) {
     for (const k of ["leaseId", "reason", "outcome"]) if (str(value[k])) meta.push([k, String(value[k])]);
-    collect(value.trace, out, meta);
+    collect(value.trace, timeline);
     return;
   }
   if (Array.isArray(value.actions) || Array.isArray(value.network)) {
     for (const k of ["leaseId", "principalId", "terminalOutcome"])
       if (str(value[k])) meta.push([k, String(value[k])]);
-    collect(value.actions ?? [], out, meta);
-    collect(value.network ?? [], out, meta);
+    collect(value.actions ?? [], timeline);
+    collect(value.network ?? [], timeline);
     return;
   }
   if (Array.isArray(value.steps)) {
     for (const k of ["outcome", "url", "title"]) if (str(value[k])) meta.push([k, String(value[k])]);
-    collect(value.steps, out, meta);
-    if (isRec(value.snapshot) && str(value.snapshot.tree)) out.push({ kind: "snapshot", ...value.snapshot });
+    collect(value.steps, timeline);
+    if (isRec(value.snapshot) && str(value.snapshot.tree))
+      collect({ ...value.snapshot, kind: "snapshot" }, timeline);
     return;
   }
-  out.push(value);
+  const event = toEvent(value);
+  if (event) events.push(event);
 }
 
 /** Parses a whole JSON document, or NDJSON when that fails. */
 export function parseTimeline(text: string, source: string): Timeline {
-  const records: Rec[] = [];
-  const meta: Array<[string, string]> = [];
+  const timeline: Timeline = { title: `Belljar session: ${basename(source)}`, source, meta: [], events: [] };
   let doc: unknown;
   try {
     doc = JSON.parse(text);
@@ -195,12 +184,12 @@ export function parseTimeline(text: string, source: string): Timeline {
         }
       });
   }
-  collect(doc, records, meta);
-  const events = records.map(toEvent).filter((e): e is TimelineEvent => e !== null);
+  collect(doc, timeline);
+  const { events } = timeline;
   // Records without timestamps keep file order; timed ones sort stably by time.
   if (events.every((e) => e.atMs !== undefined)) events.sort((a, b) => (a.atMs ?? 0) - (b.atMs ?? 0));
   if (events.length === 0) throw new Error(`${source}: no trace entries, receipts, or steps found`);
-  return { title: `Belljar session: ${basename(source)}`, source, meta, events };
+  return timeline;
 }
 
 const escapeHtml = (raw: string): string =>
@@ -256,7 +245,7 @@ li.ev{position:relative;margin:0 0 8px 14px;background:var(--panel);border:1px s
 li.ev::before{content:"";position:absolute;left:-21px;top:14px;width:10px;height:10px;border-radius:50%;background:var(--muted)}
 li.ok::before{background:var(--ok)}li.bad::before{background:var(--bad)}li.bad{border-color:color-mix(in srgb,var(--bad) 45%,var(--line))}
 .row{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
-.t{color:var(--muted);font-variant-numeric:tabular-nums;font-size:12px;min-width:64px}
+.t:empty{display:none}.t{color:var(--muted);font-variant-numeric:tabular-nums;font-size:12px;min-width:64px}
 .k{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);background:var(--chip);border-radius:4px;padding:1px 6px}
 .op{font-weight:600}.tg{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
 .st{font-size:12px;border-radius:4px;padding:1px 6px;background:var(--chip)}.ok .st{color:var(--ok)}.bad .st{color:var(--bad)}
@@ -267,14 +256,86 @@ pre{white-space:pre-wrap;word-break:break-word;max-height:420px;overflow:auto;ba
 img{max-width:100%;border:1px solid var(--line);border-radius:8px;margin-top:6px}
 .hosts{color:var(--muted);font-size:12px;margin:-8px 0 16px}
 .hidden{display:none}
+.card,.row{overflow-wrap:anywhere;min-width:0}
+li.ev:focus{outline:2px solid var(--acc);outline-offset:2px}
+li[data-kind=goal]{background:var(--chip);margin-top:18px}
+.description{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;margin-top:6px;max-height:260px;overflow:auto}
+.strip{display:flex;overflow-x:auto;gap:10px;padding:4px 0}
+figure{flex:0 0 168px;margin:0;background:var(--chip);padding:6px;border-radius:8px}
+figure img{display:block;margin:0;width:100%;aspect-ratio:16/10;object-fit:contain;background:var(--panel)}
+figcaption,.hint{font-size:12px;color:var(--muted)}
+figcaption{margin-top:4px}
+#failures[aria-pressed=true]{color:var(--bad);border-color:currentColor}
+#failures[aria-pressed=false]{opacity:1}
 `;
 
 const SCRIPT = `
-(()=>{const off=new Set();const q=document.getElementById("q");const items=[...document.querySelectorAll("li.ev")];
-const apply=()=>{const s=q.value.trim().toLowerCase();for(const li of items){const hide=off.has(li.dataset.kind)||(s!==""&&!li.textContent.toLowerCase().includes(s));li.classList.toggle("hidden",hide);}};
-for(const b of document.querySelectorAll("button[data-kind]")){b.addEventListener("click",()=>{const k=b.dataset.kind;if(off.has(k))off.delete(k);else off.add(k);b.setAttribute("aria-pressed",String(!off.has(k)));apply();});}
-q.addEventListener("input",apply);})();
+(() => {
+  const off = new Set();
+  const q = document.getElementById("q");
+  const failures = document.getElementById("failures");
+  const items = Array.from(document.querySelectorAll("li.ev"));
+  function apply() {
+    const query = q.value.trim().toLowerCase();
+    const failedOnly = failures.getAttribute("aria-pressed") === "true";
+    for (const li of items) {
+      const hide = off.has(li.dataset.kind) || (failedOnly && !li.classList.contains("bad"))
+        || !li.textContent.toLowerCase().includes(query);
+      li.classList.toggle("hidden", hide);
+    }
+    document.getElementById("empty").hidden = items.some(li => !li.classList.contains("hidden"));
+  }
+  for (const b of document.querySelectorAll("button[data-kind]")) {
+    b.addEventListener("click", () => {
+      const k = b.dataset.kind;
+      if (off.has(k)) off.delete(k); else off.add(k);
+      b.setAttribute("aria-pressed", String(!off.has(k)));
+      apply();
+    });
+  }
+  failures.addEventListener("click", () => {
+    failures.setAttribute("aria-pressed", String(failures.getAttribute("aria-pressed") !== "true"));
+    apply();
+  });
+  q.addEventListener("input", apply);
+  document.addEventListener("keydown", event => {
+    if (event.target === q || event.ctrlKey || event.metaKey || event.altKey || !["j","k"].includes(event.key)) return;
+    const visible = items.filter(li => !li.classList.contains("hidden"));
+    if (!visible.length) return;
+    event.preventDefault();
+    const current = visible.indexOf(document.activeElement?.closest("li.ev"));
+    const next = event.key === "j" ? current + 1 : current < 0 ? visible.length - 1 : current - 1;
+    const item = visible[Math.max(0, Math.min(next, visible.length - 1))];
+    item.focus({preventScroll:true});
+    item.scrollIntoView({block:"center"});
+  });
+})();
 `;
+
+const hash = (text: string) => createHash("sha256").update(text).digest("base64");
+
+function frameStrip(frames: TimelineEvent["frames"]): string {
+  if (!frames?.length) return "";
+  return `<div class="strip">${frames
+    .map(({ label, image }) => {
+      const preview = image
+        ? `<img loading="lazy" alt="" src="${escapeHtml(image)}">`
+        : "Preview unavailable";
+      return `<figure>${preview}<figcaption>${escapeHtml(label)}</figcaption></figure>`;
+    })
+    .join("")}</div>`;
+}
+
+function eventDetail(event: TimelineEvent): string {
+  if (!event.detail) return "";
+  const text = escapeHtml(event.detail.slice(0, MAX_DETAIL_CHARS));
+  if (event.kind === "tab" || event.kind === "goal" || event.kind === "judge") {
+    return `<div class="description">${text}</div>`;
+  }
+  const collapsed = event.kind === "snapshot" || (event.kind === "action" && event.ok);
+  const label = event.kind === "snapshot" ? "accessibility tree" : "detail";
+  return `<details${collapsed ? "" : " open"}><summary>${label}</summary><pre>${text}</pre></details>`;
+}
 
 export function renderTimelineHtml(timeline: Timeline): string {
   const { events } = timeline;
@@ -283,6 +344,7 @@ export function renderTimelineHtml(timeline: Timeline): string {
   const net = networkSummary(events);
   const actions = events.filter((e) => e.kind === "action" || e.kind === "navigate");
   const failed = actions.filter((e) => e.ok === false).length;
+  const failedJudges = events.filter((e) => e.kind === "judge" && e.ok === false).length;
   const kinds = [...new Set(events.map((e) => e.kind))];
   const card = (value: string, label: string): string =>
     `<div class="card"><b>${escapeHtml(value)}</b><span>${escapeHtml(label)}</span></div>`;
@@ -299,19 +361,18 @@ export function renderTimelineHtml(timeline: Timeline): string {
         .filter(Boolean)
         .join(" · ");
       return [
-        `<li class="ev${cls}" data-kind="${e.kind}">`,
-        `<div class="row"><span class="t">${rel}</span><span class="k">${e.kind}</span>`,
+        `<li tabindex="-1" class="ev${cls}" data-kind="${escapeHtml(e.kind)}">`,
+        `<div class="row"><span class="t">${rel}</span><span class="k">${escapeHtml(e.kind)}</span>`,
         `<span class="op">${escapeHtml(e.label)}</span>`,
         e.target ? `<span class="tg">${escapeHtml(e.target)}</span>` : "",
         e.status ? `<span class="st">${escapeHtml(e.status)}</span>` : "",
         extras ? `<span class="d">${escapeHtml(extras)}</span>` : "",
         "</div>",
         e.url ? `<div class="u">${escapeHtml(e.url)}</div>` : "",
-        e.detail
-          ? `<details${e.kind === "snapshot" ? "" : " open"}><summary>${e.kind === "snapshot" ? "accessibility tree" : "detail"}</summary><pre>${escapeHtml(e.detail.slice(0, MAX_DETAIL_CHARS))}</pre></details>`
-          : "",
+        eventDetail(e),
+        frameStrip(e.frames),
         e.screenshot
-          ? `<details open><summary>screenshot</summary><img alt="screenshot" src="${e.screenshot}"></details>`
+          ? `<details open><summary>screenshot</summary><img alt="screenshot" src="${escapeHtml(e.screenshot)}"></details>`
           : "",
         "</li>",
       ].join("");
@@ -323,20 +384,21 @@ export function renderTimelineHtml(timeline: Timeline): string {
   );
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'sha256-${hash(CSS)}'; script-src 'sha256-${hash(SCRIPT)}'; base-uri 'none'; form-action 'none'">
 <title>${escapeHtml(timeline.title)}</title><style>${CSS}</style></head>
 <body><main>
 <h1>${escapeHtml(timeline.title)}</h1>
 <div class="sub">${escapeHtml(metaLine)}</div>
 <div class="cards">
-${card(String(actions.length), "steps")}
-${card(String(failed), "failed or refused")}
-${card(first !== undefined && last !== undefined ? `${((last - first) / 1000).toFixed(2)} s` : "n/a", "span")}
-${card(String(net.total), `requests (${net.failed} failed)`)}
-${card(formatBytes(net.bytes), "received")}
+${timeline.cards?.map(([value, label]) => card(value, label)).join("") ?? ""}
+${actions.length ? card(String(actions.length), `${actions.length === 1 ? "step" : "steps"} (${failed} failed or refused)`) : ""}
+${failedJudges ? card(String(failedJudges), failedJudges === 1 ? "failed judge check" : "failed judge checks") : ""}
+${first !== undefined && last !== undefined ? card(`${((last - first) / 1000).toFixed(2)} s`, "span") : ""}
+${net.total ? card(String(net.total), `requests (${net.failed} failed)`) + card(formatBytes(net.bytes), "received") : ""}
 </div>
 ${net.hosts.length > 0 ? `<div class="hosts">${escapeHtml(net.hosts.map(([h, n]) => `${h} (${n})`).join(", "))}</div>` : ""}
-<div class="bar">${kinds.map((k) => `<button type="button" data-kind="${k}" aria-pressed="true">${k}</button>`).join("")}<input id="q" type="search" placeholder="Filter by text, URL, or target"></div>
+<div class="bar">${kinds.map((k) => `<button type="button" data-kind="${escapeHtml(k)}" aria-pressed="true">${escapeHtml(k)}</button>`).join("")}<button type="button" id="failures" aria-pressed="false">Failures only</button><input aria-label="Filter timeline" id="q" type="search" placeholder="Filter by text, URL, or target"><span class="hint">j next · k previous</span></div>
+<p id="empty" hidden>No matching events</p>
 <ol>
 ${rows}
 </ol>

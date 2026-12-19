@@ -356,8 +356,9 @@ describe("packages/sandbox FirecrackerLeaseProvider", () => {
       expect(warmProvider.warmCount).toBe(2);
 
       // Reconciler removes orphaned vm-* dir while preserving live warm VMs!
-      const reapedOrphans = warmProvider.reconcileOrphans();
-      expect(reapedOrphans).toEqual([orphanDir]);
+      const reapedOrphans = await warmProvider.reconcileOrphans();
+      expect(reapedOrphans.dirs).toEqual([orphanDir]);
+      expect(reapedOrphans.killedPids).toEqual([]);
       expect(existsSync(orphanDir)).toBe(false);
       expect(warmProvider.warmCount).toBe(2);
 
@@ -1113,11 +1114,10 @@ int main(void) {
     expect(xvfbFn).toContain('"-noreset"');
 
     // Egress pump must not close idle WebSockets/SSE after 30s, and PID 1 must reap zombies non-blockingly.
-    const pumpStart = initSrc.indexOf("pump_egress_connection");
-    const pumpEnd = initSrc.indexOf("start_loopback_egress_proxy");
-    const pumpFn = initSrc.slice(pumpStart, pumpEnd);
-    expect(pumpFn).toContain("poll(pfds, 2, -1)");
-    expect(pumpFn).not.toContain("30000");
+    const proxySrc = readFileSync(resolve(import.meta.dir, "../guest/init-proxy.h"), "utf8");
+    expect(initSrc).toContain("belljar_run_egress_proxy_loop");
+    expect(proxySrc).toContain("poll(pfds, nfds, -1)");
+    expect(proxySrc).not.toContain("30000");
     expect(initSrc).toContain("waitpid(-1, NULL, WNOHANG)");
   });
 

@@ -165,6 +165,8 @@ async function triggerDownload(lease: Lease, session: string, pageUrl: string): 
   } finally {
     ws.close();
   }
+  // The driver wrote and left without returning control: the session reviews and takes it back.
+  await op(lease, session, { op: "handoffResume", args: { reviewed: true } });
   await op(lease, session, { op: "goto", args: { url: pageUrl, options: { waitUntil: "load" } } });
   await op(lease, session, { op: "act", args: { step: { op: "click", target: "#dl" } } });
 }
@@ -302,17 +304,9 @@ describe("remote lease files and encrypted profiles", () => {
       expect(existsSync(join(dirname(receipt.path), "big.bin"))).toBe(false);
       expect((await upload(lease, session, "exact.bin", Buffer.alloc(10 * 1024 * 1024))).status).toBe(201);
 
-      // Per-lease quota: 25 MiB and 16 files in total; replacing a file never double-counts it.
+      // Per-lease quota: 16 files (bytes: 250 MiB, see files-upload-scale-unit); replacing never double-counts.
       expect((await upload(lease, session, "exact.bin", Buffer.alloc(10 * 1024 * 1024))).status).toBe(201);
       expect((await upload(lease, session, "second.bin", Buffer.alloc(10 * 1024 * 1024))).status).toBe(201);
-      expect(await errorOf(await upload(lease, session, "third.bin", Buffer.alloc(6 * 1024 * 1024)))).toEqual(
-        {
-          status: 413,
-          code: "payload_too_large",
-          reason: "lease_upload_quota_exceeded",
-        },
-      );
-      expect(existsSync(join(dirname(receipt.path), "third.bin"))).toBe(false);
       for (let i = 3; i < 16; i++) {
         expect((await upload(lease, session, `small-${i}.txt`, payload)).status).toBe(201);
       }

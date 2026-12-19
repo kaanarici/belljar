@@ -1,40 +1,14 @@
-// SPDX-License-Identifier: Apache-2.0
-import type { CdpGateway } from "@belljar/bridge";
-import type {
-  ControlRequest,
-  CreateLease,
-  CreateReply,
-  EncryptedProfileMetadata,
-  HealthState,
-  LeaseStatus,
-  LiveViewMode,
-  NodeLifecycleState,
-  OpReply,
-  OpRequest,
-  RenderProfile,
-  RetirementReason,
-  RetirementReceipt,
-} from "@belljar/contracts";
-import type { EncryptedProfileStore, RuntimeSession } from "@belljar/runtime";
-import type { AuthenticatedApiKey, DaemonAuthStore, StoredGrantRecord } from "./auth.ts";
-import type { DaemonJournal } from "./journal.ts";
-import { type ControlReply, LeaseAccess } from "./lease-access.ts";
+import type * as Contracts from "@belljar/contracts";
+import type { EncryptedProfileStore } from "@belljar/runtime";
+import type { AuthenticatedApiKey } from "./actor-policy.ts";
+import type { DaemonAuthStore } from "./auth.ts";
+import { admissionLabels, type DaemonJournal } from "./journal.ts";
+import { LeaseAccess } from "./lease-access.ts";
 import { LeaseCreator } from "./lease-create.ts";
-import type { LeaseDownloadEntry, LeaseUploadReceipt } from "./lease-files.ts";
-import {
-  type DaemonCapacity,
-  type DaemonHostBackend,
-  type DaemonMetricsSnapshot,
-  type DrainResult,
-  LeaseContext,
-  type LeaseProfileRequest,
-  type ManagedLease,
-  sumLeaseEgressBytes,
-  teardownOf,
-  wakeWaiters,
-} from "./lease-model.ts";
+import * as Lease from "./lease-model.ts";
 import { LeaseReaper, raceDeadline } from "./lease-reaper.ts";
 import { DaemonHttpError } from "./ops.ts";
+import { DaemonWebhooks } from "./webhooks.ts";
 
 export {
   isSafeBasename,
@@ -54,16 +28,23 @@ export type {
   ManagedLeaseReapState,
 } from "./lease-model.ts";
 
-export interface DaemonLeaseManagerOptions {
+class DirectoryLeaseCreator extends LeaseCreator {
+  override createLease(params: Parameters<LeaseCreator["createLease"]>[0]) {
+    const labels = params.body.labels;
+    return admissionLabels.run(labels && { ...labels }, () => super.createLease(params));
+  }
+}
+
+export interface DaemonLeaseManagerOptions extends Contracts.WebhookOptions {
   nodeId: string;
   bootId: string;
-  backend: DaemonHostBackend;
+  backend: Lease.DaemonHostBackend;
   auth: DaemonAuthStore;
   journal: DaemonJournal;
-  defaultRenderProfile?: RenderProfile;
+  defaultRenderProfile?: Contracts.RenderProfile;
   drainGraceMs?: number;
   compactionIntervalMs?: number;
-  initialNodeState?: NodeLifecycleState;
+  initialNodeState?: Contracts.NodeLifecycleState;
   /**
    * When true, DELETE /v1/leases/:id synchronously revokes auth, gateways, op lane, and egress
    * binding, marks the lease `reaping`, returns 200 { ok: true, reaping: true } in <2ms, and
@@ -78,6 +59,9 @@ export interface DaemonLeaseManagerOptions {
   maxReapQueueDepth?: number;
   /** Encrypted principal-bound profile store backing `profileId` on create and `/profile/save`. */
   profileStore?: EncryptedProfileStore;
+  /** Optional default upstream proxy used to align remote persona geo/timezone/locale. */
+  defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
+  onLeaseAdmitted?: (leaseId: string) => void;
 }
 
 /**
@@ -85,22 +69,35 @@ export interface DaemonLeaseManagerOptions {
  * (`LeaseCreator`), grant-scoped access (`LeaseAccess`), and teardown/drain (`LeaseReaper`).
  */
 export class DaemonLeaseManager {
+  readonly webhooks: DaemonWebhooks;
   readonly nodeId: string;
   readonly bootId: string;
-  private readonly ctx: LeaseContext;
-  private readonly creator: LeaseCreator;
-  private readonly access: LeaseAccess;
+  private readonly ctx: Lease.LeaseContext;
+  /** Idempotent admission: `POST /v1/leases`. */
+  readonly creator: LeaseCreator;
+  /** Grant-scoped status, control, ops, live view, CDP gateway, files, and profiles. */
+  readonly access: LeaseAccess;
   private readonly reaper: LeaseReaper;
   private readonly drainGraceMs: number;
   private readonly asyncReap: boolean;
-  private healthState: HealthState = "accepting";
+  private healthState: Contracts.HealthState = "accepting";
   private compactionTimer?: ReturnType<typeof setInterval>;
 
   constructor(options: DaemonLeaseManagerOptions) {
     this.nodeId = options.nodeId;
     this.bootId = options.bootId;
-    this.ctx = new LeaseContext(options.backend, options.auth, options.journal);
-    this.creator = new LeaseCreator(this.ctx, options.profileStore, options.defaultRenderProfile);
+    this.ctx = new Lease.LeaseContext(options.backend, options.auth, options.journal, options.bootId);
+    this.webhooks = new DaemonWebhooks({
+      allowLoopbackWebhooks: options.allowLoopbackWebhooks,
+      webhookTimeoutMs: options.webhookTimeoutMs,
+    });
+    this.webhooks.bind(this.ctx, options.onLeaseAdmitted);
+    this.creator = new DirectoryLeaseCreator(
+      this.ctx,
+      options.profileStore,
+      options.defaultRenderProfile,
+      options.defaultUpstreamProxy,
+    );
     this.access = new LeaseAccess(this.ctx, options.profileStore);
     this.reaper = new LeaseReaper(this.ctx, {
       maxConcurrentReaps: Math.max(1, Math.floor(options.maxConcurrentReaps ?? 4)),
@@ -121,7 +118,39 @@ export class DaemonLeaseManager {
     }
   }
 
-  getNodeState(): NodeLifecycleState {
+  ownerMetadata(leaseId: string) {
+    const managed = this.ctx.leases.get(leaseId);
+    if (!managed) throw new Error("unknown_owner_lease");
+    return { principalId: managed.principalId, labels: managed.labels ?? {} };
+  }
+
+  listLeases(principalId: string): Contracts.LeaseSummaryV1[] {
+    const leases: Contracts.LeaseSummaryV1[] = [];
+    const now = Date.now();
+    for (const managed of this.ctx.leases.values()) {
+      if (
+        managed.principalId !== principalId ||
+        Lease.isLeaseEndedOrEnding(managed) ||
+        managed.failureCode ||
+        managed.acquired.deadlineMs <= now
+      )
+        continue;
+      const status = this.ctx.buildLeaseStatus(managed);
+      if (status.state === "revoked" || status.state === "reaped") continue;
+      leases.push({
+        leaseId: managed.leaseId,
+        handle: managed.leaseId,
+        state: status.ready ? "active" : "starting",
+        createdAtMs: managed.acquired.acquiredAtMs,
+        expiresAtMs: managed.acquired.deadlineMs,
+        labels: { ...managed.labels },
+        generation: status.generation,
+      });
+    }
+    return leases;
+  }
+
+  getNodeState(): Contracts.NodeLifecycleState {
     return this.ctx.nodeState;
   }
 
@@ -129,7 +158,7 @@ export class DaemonLeaseManager {
    * Transitions the E2B-style 4-state node lifecycle (`healthy | not_ready | draining | shutting_down`).
    * `shutting_down` is terminal and cannot transition back to any other state.
    */
-  transitionNodeState(next: NodeLifecycleState): boolean {
+  transitionNodeState(next: Contracts.NodeLifecycleState): boolean {
     const { ctx } = this;
     if (ctx.nodeState === "shutting_down" && next !== "shutting_down") {
       return false;
@@ -148,11 +177,11 @@ export class DaemonLeaseManager {
     return true;
   }
 
-  getHealthState(): HealthState {
+  getHealthState(): Contracts.HealthState {
     return this.healthState;
   }
 
-  setHealthState(state: HealthState): void {
+  setHealthState(state: Contracts.HealthState): void {
     const { ctx } = this;
     if (ctx.nodeState === "shutting_down") {
       return;
@@ -173,7 +202,7 @@ export class DaemonLeaseManager {
     return this.creator.inFlightCount + this.reaper.pendingCount;
   }
 
-  private countLeases(match: (managed: ManagedLease) => boolean): number {
+  private countLeases(match: (managed: Lease.ManagedLease) => boolean): number {
     let count = 0;
     for (const managed of this.ctx.leases.values()) {
       if (match(managed)) count += 1;
@@ -181,10 +210,10 @@ export class DaemonLeaseManager {
     return count;
   }
 
-  getMetricsSnapshot(): DaemonMetricsSnapshot {
+  getMetricsSnapshot(): Lease.DaemonMetricsSnapshot {
     let liveEgressBytes = 0;
     for (const managed of this.ctx.leases.values()) {
-      if (managed.state.kind === "active") liveEgressBytes += sumLeaseEgressBytes(managed.control);
+      if (managed.state.kind === "active") liveEgressBytes += Lease.sumLeaseEgressBytes(managed.control);
     }
     const { counters } = this.creator;
     return {
@@ -202,7 +231,7 @@ export class DaemonLeaseManager {
     };
   }
 
-  getCapacity(): DaemonCapacity {
+  getCapacity(): Lease.DaemonCapacity {
     const { backend, nodeState } = this.ctx;
     const cap = backend.capacity();
     const admission = backend.admissionSnapshot?.().config;
@@ -228,6 +257,11 @@ export class DaemonLeaseManager {
     };
   }
 
+  /** Called only after confirmed provider teardown and journal retirement. */
+  onLeaseRetired(callback: (leaseId: string) => void): void {
+    this.webhooks.onRetired = callback;
+  }
+
   activeLeaseCount(): number {
     return this.countLeases((m) => m.state.kind !== "reaped");
   }
@@ -246,117 +280,23 @@ export class DaemonLeaseManager {
     if (!ctx.journalClosed) {
       ctx.journal.compact();
     }
-    ctx.backend.evictRetired?.();
     const now = Date.now();
     for (const [leaseId, managed] of ctx.leases) {
+      this.webhooks.observeProvider(ctx, managed);
       if (managed.state.kind === "reaped" && now - managed.state.receipt.reapedAtMs > 15 * 60_000) {
         ctx.leases.delete(leaseId);
       }
     }
-  }
-
-  createLease(params: {
-    actor: AuthenticatedApiKey;
-    idempotencyKey: string;
-    body: CreateLease;
-    profile?: LeaseProfileRequest;
-    waitMs: number;
-    signal?: AbortSignal;
-  }): Promise<{ status: 201 | 202; reply: CreateReply }> {
-    return this.creator.createLease(params);
-  }
-
-  getLeaseStatus(params: {
-    leaseId: string;
-    apiKey?: AuthenticatedApiKey;
-    grant?: StoredGrantRecord;
-    waitMs: number;
-    includeOwner: boolean;
-    signal?: AbortSignal;
-  }): Promise<LeaseStatus> {
-    return this.access.getLeaseStatus(params);
-  }
-
-  handleControl(params: {
-    leaseId: string;
-    generation: number;
-    grant: StoredGrantRecord;
-    request: ControlRequest;
-    idempotencyKey?: string;
-    /** Origin the live-view `url` is built on (the daemon's public origin). */
-    publicOrigin: string;
-  }): Promise<ControlReply> {
-    return this.access.handleControl(params);
-  }
-
-  dispatchOp(params: {
-    leaseId: string;
-    generation: number;
-    rawToken: string;
-    request: OpRequest;
-    idempotencyKey?: string;
-  }): Promise<OpReply> {
-    return this.access.dispatchOp(params);
-  }
-
-  authorizeLiveView(
-    leaseId: string,
-    rawToken: string | undefined,
-  ): { runtime: RuntimeSession; grantId: string; mode: LiveViewMode; expiresAtMs: number; fps?: number } {
-    return this.access.authorizeLiveView(leaseId, rawToken);
-  }
-
-  getOrCreateCdpGateway(
-    leaseId: string,
-    rawToken: string,
-  ): Promise<{ gateway: CdpGateway; grant: StoredGrantRecord }> {
-    return this.access.getOrCreateCdpGateway(leaseId, rawToken);
-  }
-
-  authorizeLeaseFiles(
-    leaseId: string,
-    rawToken: string | undefined,
-    need: "read" | "full",
-  ): { managed: ManagedLease; runtime: RuntimeSession } {
-    return this.access.authorizeLeaseFiles(leaseId, rawToken, need);
-  }
-
-  listDownloads(leaseId: string, rawToken: string | undefined): LeaseDownloadEntry[] {
-    return this.access.listDownloads(leaseId, rawToken);
-  }
-
-  resolveDownload(
-    leaseId: string,
-    rawToken: string | undefined,
-    filename: string,
-  ): { path: string; bytes: number } {
-    return this.access.resolveDownload(leaseId, rawToken, filename);
-  }
-
-  writeUpload(
-    leaseId: string,
-    rawToken: string | undefined,
-    filename: string,
-    contentBase64: string,
-  ): LeaseUploadReceipt {
-    return this.access.writeUpload(leaseId, rawToken, filename, contentBase64);
-  }
-
-  saveProfile(
-    leaseId: string,
-    rawToken: string | undefined,
-    request: LeaseProfileRequest & { expectedVersion?: number },
-  ): Promise<EncryptedProfileMetadata> {
-    return this.access.saveProfile(leaseId, rawToken, request);
+    ctx.backend.evictRetired?.();
   }
 
   async deleteLease(params: {
     leaseId: string;
     generation: number;
     actor: AuthenticatedApiKey;
-    reason: RetirementReason;
+    reason: Contracts.RetirementReason;
     sync?: boolean;
-  }): Promise<RetirementReceipt> {
+  }): Promise<Contracts.RetirementReceipt> {
     const { leaseId, generation, actor, reason, sync } = params;
     const managed = this.ctx.leases.get(leaseId);
     if (!managed) {
@@ -389,7 +329,7 @@ export class DaemonLeaseManager {
       throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
     }
 
-    const teardown = teardownOf(state);
+    const teardown = Lease.teardownOf(state);
     if (teardown) {
       if (!sync && state.kind === "reaping" && state.provisional) {
         return { ...state.provisional, idempotentReplay: true };
@@ -405,14 +345,14 @@ export class DaemonLeaseManager {
     return this.reaper.startTeardown(managed, generation, reason, background).started;
   }
 
-  async drain(graceMs = this.drainGraceMs): Promise<DrainResult> {
+  async drain(graceMs = this.drainGraceMs): Promise<Lease.DrainResult> {
     if (this.ctx.drainPromise) return this.ctx.drainPromise;
     this.transitionNodeState("draining");
     this.ctx.drainPromise = this.performDrain(graceMs);
     return this.ctx.drainPromise;
   }
 
-  private async performDrain(graceMs: number): Promise<DrainResult> {
+  private async performDrain(graceMs: number): Promise<Lease.DrainResult> {
     const { ctx } = this;
     if (this.compactionTimer) {
       clearInterval(this.compactionTimer);
@@ -421,7 +361,7 @@ export class DaemonLeaseManager {
 
     // Wake any readiness waiters so in-flight createLease calls settle immediately
     for (const managed of ctx.leases.values()) {
-      wakeWaiters(managed);
+      Lease.wakeWaiters(managed);
     }
 
     const startMs = Date.now();
@@ -466,6 +406,7 @@ export class DaemonLeaseManager {
       timedOut = true;
     }
 
+    await this.webhooks.close();
     ctx.journalClosed = true;
     ctx.journal.close();
     this.transitionNodeState("shutting_down");

@@ -1,127 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { isProcessAlive } from "@belljar/engine";
 import {
+  type BrowserSession,
   createBrowser,
   generateReceiptSigningKeyPair,
   UnsupportedRemoteOperationError,
   verifyReceipt,
 } from "../src/index.ts";
+import { type SpawnedDaemon, spawnTestDaemon } from "./test-daemon.ts";
 
-interface SpawnedDaemon {
-  origin: string;
-  pid: number;
-  proc: ChildProcess;
-  stop(): Promise<void>;
-}
-
-async function spawnTestDaemon(apiKey: string, workDir: string): Promise<SpawnedDaemon> {
-  const keyFile = join(workDir, "api.key");
-  const locatorFile = join(workDir, "locator.json");
-  const dbPath = join(workDir, "journal.sqlite");
-  writeFileSync(keyFile, `${apiKey}\n`, { mode: 0o600 });
-
-  const daemonEntry = resolve(import.meta.dir, "../../daemon/src/main.ts");
-  const proc = spawn(
-    process.execPath,
-    [
-      daemonEntry,
-      "--host",
-      "127.0.0.1",
-      "--port",
-      "0",
-      "--backend",
-      "local",
-      "--max-concurrent",
-      "2",
-      "--warm-pool",
-      "0",
-      "--allow-loopback-egress",
-      "--api-key-file",
-      keyFile,
-      "--locator-file",
-      locatorFile,
-      "--journal-db",
-      dbPath,
-    ],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-
-  let stderr = "";
-  proc.stderr?.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString("utf8");
-  });
-
-  const exited = new Promise<number | null>((resolveExit) => {
-    proc.once("exit", (code) => resolveExit(code));
-  });
-
-  const deadline = Date.now() + 10_000;
-  let origin = "";
-  while (Date.now() < deadline) {
-    try {
-      const raw = readFileSync(locatorFile, "utf8");
-      const parsed = JSON.parse(raw) as { url?: string };
-      if (parsed.url) {
-        const res = await fetch(`${parsed.url}/v1/health`).catch(() => null);
-        if (res?.ok) {
-          origin = parsed.url;
-          break;
-        }
-      }
-    } catch {
-      // wait for daemon startup
-    }
-    await new Promise((r) => setTimeout(r, 40));
+function serveFixture(req: http.IncomingMessage, res: http.ServerResponse) {
+  if (req.url === "/api/catalog") {
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify({ products: [{ id: "sku-1", name: "Bolt", price: 12 }] }));
+    return;
   }
-  if (!origin) {
-    proc.kill("SIGKILL");
-    throw new Error(`Test daemon failed to start within 10s. stderr: ${stderr}`);
-  }
-
-  return {
-    origin,
-    pid: proc.pid!,
-    proc,
-    async stop() {
-      if (proc.exitCode === null) {
-        proc.kill("SIGTERM");
-        await Promise.race([exited, new Promise((r) => setTimeout(r, 5_000))]);
-        if (proc.exitCode === null) {
-          proc.kill("SIGKILL");
-          await exited;
-        }
-      }
-    },
-  };
-}
-
-describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
-  let fixtureServer: http.Server;
-  let fixtureOrigin: string;
-  let workDir: string;
-  let daemon: SpawnedDaemon;
-  const apiKey = "belljar_sk_remote_sdk_test_key_0123456789";
-
-  beforeAll(async () => {
-    workDir = mkdtempSync(join(tmpdir(), "belljar-sdk-remote-"));
-    fixtureServer = http.createServer((req, res) => {
-      if (req.url === "/api/catalog") {
-        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-        res.end(JSON.stringify({ products: [{ id: "sku-1", name: "Bolt", price: 12 }] }));
-        return;
-      }
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-      res.end(`<!doctype html><html><head><title>Remote SDK Fixture</title></head><body>
+  res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+  res.end(`<!doctype html><html><head><title>Remote SDK Fixture</title></head><body>
         <h1 id="title">Remote Store</h1>
         <input id="search" aria-label="Search Catalog" placeholder="Search..." />
         <input id="qty" aria-label="Quantity" value="1" />
@@ -131,7 +33,7 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
         <div id="out">idle</div>
         <script>
           let n = 0;
-          fetch('/api/catalog').then((r) => r.json()).catch(() => {});
+          fetch('/api/catalog').then((r) => r.json()).catch(console.error);
           document.getElementById('inc').addEventListener('click', () => {
             n += 1;
             document.getElementById('counter').textContent = 'count=' + n;
@@ -143,7 +45,34 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
           });
         </script>
       </body></html>`);
-    });
+}
+
+async function verifyRemoteRecording(session: BrowserSession, fixtureOrigin: string) {
+  const started = await session.startRecording({ maxFrames: 4 });
+  expect(started.recordingId).toBeTruthy();
+  expect(started.stoppedAtMs).toBeUndefined();
+  await session.goto(fixtureOrigin, { waitUntil: "load" });
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline && (await session.recordingStatus()).frameCount === 0) {
+    await Bun.sleep(25);
+  }
+  const stopped = await session.stopRecording();
+  expect(stopped.recordingId).toBe(started.recordingId);
+  expect(stopped.stoppedAtMs).toBeGreaterThanOrEqual(started.startedAtMs);
+  expect(stopped.frameCount).toBeGreaterThan(0);
+  expect(stopped.totalBytes).toBeGreaterThan(0);
+}
+
+describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
+  let fixtureServer: http.Server;
+  let fixtureOrigin: string;
+  let workDir: string;
+  let daemon: SpawnedDaemon;
+  const apiKey = "belljar_sk_remote_sdk_test_key_0123456789";
+
+  beforeAll(async () => {
+    workDir = mkdtempSync(join(tmpdir(), "belljar-sdk-remote-"));
+    fixtureServer = http.createServer(serveFixture);
     fixtureServer.listen(0, "127.0.0.1");
     await once(fixtureServer, "listening");
     fixtureOrigin = `http://127.0.0.1:${(fixtureServer.address() as net.AddressInfo).port}`;
@@ -264,14 +193,17 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
         const detection = await session.detectHandoff();
         expect(detection.needed).toBe(false);
         const paused = await session.handoff().pause("manual");
-        expect(paused.state).toBe("paused_for_human");
+        expect(paused).toEqual({ state: "paused_for_human" });
         expect(session.handoff().state).toBe("paused_for_human");
+        expect((await session.act({ op: "click", target: "@e1" })).evidence.reason).toBe("controller_busy");
         const resumed = await session.handoff().resume();
         expect(resumed.state).toBe("resumed");
 
-        // 8. Unsupported local filesystem/recording ops fail with typed UnsupportedRemoteOperationError
-        await expect(session.startRecording()).rejects.toThrow(UnsupportedRemoteOperationError);
-        await expect(session.enableDownloads()).rejects.toThrow(UnsupportedRemoteOperationError);
+        // 8. The daemon records real frames, but local download paths remain unavailable.
+        await verifyRemoteRecording(session, fixtureOrigin);
+        await expect(session.waitForDownload(10)).rejects.toThrow(UnsupportedRemoteOperationError);
+        // Downloads need no opt-in remotely: the daemon captures them, so there is no local directory.
+        expect(await session.enableDownloads()).toBeNull();
       } finally {
         await session.close("completed");
       }

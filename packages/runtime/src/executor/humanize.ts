@@ -282,33 +282,27 @@ export async function humanizedMoveMouse(
   config: ResolvedHumanizeConfig,
   checkInterference?: () => void,
 ): Promise<{ readonly x: number; readonly y: number }> {
-  if (!pointer.initialized) {
-    const start = initialPointerOrigin(config.rng, target);
-    pointer.x = start.x;
-    pointer.y = start.y;
-    pointer.initialized = true;
+  const moveTo = async ({ x, y }: { x: number; y: number }) => {
     await bridge.send("Input.dispatchMouseEvent", {
       type: "mouseMoved",
-      x: start.x,
-      y: start.y,
+      x,
+      y,
       buttons: 0,
       pointerType: "mouse",
     });
+    pointer.x = x;
+    pointer.y = y;
+  };
+  if (!pointer.initialized) {
+    pointer.initialized = true;
+    await moveTo(initialPointerOrigin(config.rng, target));
   }
 
   const { points, landing } = planMousePath({ x: pointer.x, y: pointer.y }, target, config);
   for (const pt of points) {
     checkInterference?.();
     await sleep(pt.delayMs);
-    await bridge.send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x: pt.x,
-      y: pt.y,
-      buttons: 0,
-      pointerType: "mouse",
-    });
-    pointer.x = pt.x;
-    pointer.y = pt.y;
+    await moveTo(pt);
   }
   return landing;
 }
@@ -412,67 +406,56 @@ export async function humanizedDispatchKey(
   prevChar?: string,
 ): Promise<KeystrokeTiming> {
   const timing = planKeystrokeTiming(rawKey, prevChar, config);
-  const desc = resolveKeyDescriptor(rawKey);
-  if (desc.insertTextOnly && desc.text) {
-    await sleep(timing.holdMs);
-    await bridge.send("Input.insertText", { text: desc.text });
-    return timing;
-  }
-  const modifiers = desc.shift ? CDP_MODIFIER_SHIFT : 0;
-  const wrapShift = desc.shift && desc.key !== "Shift";
-  if (wrapShift) {
-    await bridge.send("Input.dispatchKeyEvent", {
-      type: "rawKeyDown",
-      key: "Shift",
-      code: "ShiftLeft",
-      windowsVirtualKeyCode: 16,
-      modifiers: CDP_MODIFIER_SHIFT,
-    });
-    await sleep(timing.shiftLeadMs);
-  }
-  let innerErr: unknown;
-  try {
-    await bridge.send("Input.dispatchKeyEvent", {
-      type: desc.text ? "keyDown" : "rawKeyDown",
-      key: desc.key,
-      code: desc.code,
-      windowsVirtualKeyCode: desc.keyCode,
-      modifiers,
-      ...(desc.text ? { text: desc.text, unmodifiedText: desc.unmodifiedText ?? desc.text } : {}),
-    });
-    await sleep(timing.holdMs);
-    await bridge.send("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: desc.key,
-      code: desc.code,
-      windowsVirtualKeyCode: desc.keyCode,
-      modifiers,
-    });
-  } catch (err) {
-    innerErr = err;
-    throw err;
-  } finally {
-    if (wrapShift) {
-      const release = (async () => {
-        await sleep(timing.shiftTrailMs);
-        await bridge.send("Input.dispatchKeyEvent", {
-          type: "keyUp",
-          key: "Shift",
-          code: "ShiftLeft",
-          windowsVirtualKeyCode: 16,
-          modifiers: 0,
-        });
-      })();
-      if (innerErr !== undefined) {
-        await release.catch(() => {});
-      } else {
-        await release;
-      }
-    }
-  }
+  await dispatchKey(bridge, rawKey, timing);
   return timing;
 }
 
-export async function sleepHumanFlight(ms: number): Promise<void> {
-  await sleep(ms);
+const SHIFT = { key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 } as const;
+
+/** One key press over CDP, Shift-wrapped when needed; `timing` adds human hold and Shift lead/trail pauses. */
+export async function dispatchKey(
+  bridge: CdpSessionBridge,
+  rawKey: string,
+  timing?: KeystrokeTiming,
+): Promise<void> {
+  const pause = (ms: number | undefined) => (timing ? sleep(ms ?? 0) : undefined);
+  const desc = resolveKeyDescriptor(rawKey);
+  if (desc.insertTextOnly && desc.text) {
+    await pause(timing?.holdMs);
+    await bridge.send("Input.insertText", { text: desc.text });
+    return;
+  }
+  const modifiers = desc.shift ? CDP_MODIFIER_SHIFT : 0;
+  const wrapShift = desc.shift && desc.key !== "Shift";
+  const key = { key: desc.key, code: desc.code, windowsVirtualKeyCode: desc.keyCode, modifiers };
+  if (wrapShift) {
+    await bridge.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      ...SHIFT,
+      modifiers: CDP_MODIFIER_SHIFT,
+    });
+    await pause(timing?.shiftLeadMs);
+  }
+  let pressed = false;
+  try {
+    await bridge.send("Input.dispatchKeyEvent", {
+      type: desc.text ? "keyDown" : "rawKeyDown",
+      ...key,
+      ...(desc.text ? { text: desc.text, unmodifiedText: desc.unmodifiedText ?? desc.text } : {}),
+    });
+    await pause(timing?.holdMs);
+    await bridge.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+    pressed = true;
+  } finally {
+    if (wrapShift) {
+      const release = (async () => {
+        await pause(timing?.shiftTrailMs);
+        await bridge.send("Input.dispatchKeyEvent", { type: "keyUp", ...SHIFT, modifiers: 0 });
+      })();
+      // A failed key press is the error to surface; its Shift release is best effort.
+      await (pressed ? release : release.catch(() => {}));
+    }
+  }
 }
+
+export const sleepHumanFlight = sleep;

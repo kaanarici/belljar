@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Database } from "bun:sqlite";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import http from "node:http";
@@ -29,6 +29,7 @@ import {
   WS_CLOSE_CODES,
 } from "@belljar/contracts";
 import { CdpConnectionClosedError, isProcessAlive, LocalLeaseProvider } from "@belljar/engine";
+import { WriterGate } from "@belljar/engine/internal";
 import { createLocalHostBackend, resolveHostAdmission } from "../src/factory.ts";
 import { parseDaemonCliArgs, startDaemon } from "../src/index.ts";
 import { DaemonJournal } from "../src/journal.ts";
@@ -416,6 +417,29 @@ describe("Daemon HTTP/WS Lease & Ops Plane", () => {
       expect(replayedReceipt.idempotentReplay).toBe(true);
       expect(replayedReceipt.reason).toBe("completed");
 
+      // Once the reaped lease ages out of memory, a same-key replay is answered from the journal and
+      // still carries the live boot epoch.
+      setSystemTime(new Date(Date.now() + 16 * 60_000));
+      daemon.manager.compact();
+      setSystemTime();
+      const retiredReplay = await fetch(`${daemon.origin}/v1/leases?waitMs=0`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${apiKeyA}`,
+          "content-type": "application/json",
+          "idempotency-key": "idem-create-1",
+        },
+        body: JSON.stringify(createPayload),
+      });
+      expect(retiredReplay.status).toBe(201);
+      const retiredReply = (await retiredReplay.json()) as CreateReply;
+      expect(retiredReply.status.state).toBe("reaped");
+      expect([created.bootId, replayed.bootId, retiredReply.bootId]).toEqual([
+        "boot-test-1",
+        "boot-test-1",
+        "boot-test-1",
+      ]);
+
       // 13. Graceful drain: health -> 503 draining, new creates -> 429 host_draining
       const drainTask = daemon.drain(50);
       const healthDraining = await fetch(`${daemon.origin}/v1/health`).catch(() => null);
@@ -622,15 +646,15 @@ describe("Daemon HTTP/WS Lease & Ops Plane", () => {
       // Fire simultaneous getOrCreateCdpGateway calls (simulating concurrent WS upgrades + discovery)
       // on a brand-new grant -> MUST return the EXACT SAME gateway instance!
       const [g1, g2, g3] = await Promise.all([
-        daemon.manager.getOrCreateCdpGateway(created.handle, cdpToken),
-        daemon.manager.getOrCreateCdpGateway(created.handle, cdpToken),
-        daemon.manager.getOrCreateCdpGateway(created.handle, cdpToken),
+        daemon.manager.access.getOrCreateCdpGateway(created.handle, cdpToken),
+        daemon.manager.access.getOrCreateCdpGateway(created.handle, cdpToken),
+        daemon.manager.access.getOrCreateCdpGateway(created.handle, cdpToken),
       ]);
       expect(g1.gateway).toBe(g2.gateway);
       expect(g2.gateway).toBe(g3.gateway);
 
-      // Now open TWO simultaneous WS connections with the same cdp_owner grant -> single-owner fencing
-      // MUST reject/close one of them, and revoking the grant MUST close the remaining active owner!
+      // Two sockets of one cdp_owner grant are one driver on the lease writer gate: both stay open, and
+      // revoking the grant MUST close both.
       const wsUrl = `ws://127.0.0.1:${daemon.port}/v1/leases/${encodeURIComponent(created.handle)}/cdp/ws`;
       const ws1 = new WebSocket(wsUrl, {
         headers: { authorization: `Bearer ${cdpToken}` },
@@ -640,26 +664,19 @@ describe("Daemon HTTP/WS Lease & Ops Plane", () => {
       } as unknown as string[]);
 
       const closedCodes: number[] = [];
-      const ws1Closed = new Promise<number>((r) =>
-        ws1.addEventListener("close", (ev) => {
-          closedCodes.push(ev.code);
-          r(ev.code);
-        }),
-      );
-      const ws2Closed = new Promise<number>((r) =>
-        ws2.addEventListener("close", (ev) => {
-          closedCodes.push(ev.code);
-          r(ev.code);
-        }),
-      );
-
-      // Wait until at least one socket is rejected by single-owner fencing (within 2s)
-      const firstClose = await Promise.race([
-        ws1Closed,
-        ws2Closed,
-        new Promise<number>((r) => setTimeout(() => r(-1), 2_000)),
-      ]);
-      expect(firstClose).not.toBe(-1);
+      const closed = (ws: WebSocket) =>
+        new Promise<number>((r) =>
+          ws.addEventListener("close", (ev) => {
+            closedCodes.push(ev.code);
+            r(ev.code);
+          }),
+        );
+      const ws1Closed = closed(ws1);
+      const ws2Closed = closed(ws2);
+      const opened = (ws: WebSocket) => new Promise<void>((r) => ws.addEventListener("open", () => r()));
+      await Promise.all([opened(ws1), opened(ws2)]);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(closedCodes).toEqual([]);
 
       // Revoke the grant -> MUST immediately close the remaining owner socket too!
       const revokeRes = await fetch(
@@ -694,6 +711,7 @@ describe("Daemon HTTP/WS Lease & Ops Plane", () => {
         latestSnapshotId: 0,
         humanInteractionSeq: 0,
         isNetworkDomainEnabled: false,
+        writers: new WriterGate(),
         handoff: () => ({ state: "idle" as const, events: () => [] }),
         goto: async () => {
           resolveStarted();

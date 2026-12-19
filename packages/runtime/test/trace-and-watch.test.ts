@@ -3,14 +3,21 @@ import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
-import { attachSnapshotHelpers, type PageSnapshot, type SnapshotNode } from "@belljar/contracts";
+import {
+  attachSnapshotHelpers,
+  type PageSnapshot,
+  type SnapshotNode,
+  type SnapshotOptions,
+} from "@belljar/contracts";
 import { LocalLeaseProvider, SecretVault } from "@belljar/engine";
 import { generateReceiptSigningKeyPair } from "../src/receipts.ts";
 import { RuntimeSession } from "../src/session.ts";
 import {
   applySnapshotTokenBudget,
+  computeMyersLineDiff,
   estimateTokens,
   formatSnapshotTree,
+  projectSnapshotQuery,
   SnapshotTracker,
 } from "../src/snapshot.ts";
 import {
@@ -26,7 +33,7 @@ import { unifiedLineDiff, type WatchEvent, watchSession } from "../src/watch.ts"
 function makeSnapshot(lines: string[]): PageSnapshot {
   const nodes: Record<string, SnapshotNode> = {};
   for (const line of lines) {
-    const m = line.match(/^\s*(\S+) (@e\d+)/);
+    const m = line.match(/^\s*(\S+) (@(?:f\d+)?e\d+)/);
     if (m?.[1] && m[2]) nodes[m[2]] = { ref: m[2], role: m[1], tag: m[1] === "link" ? "a" : m[1] };
   }
   const tree = lines.join("\n");
@@ -64,6 +71,34 @@ function bigTree(): string[] {
   lines.push("  contentinfo", '    link @e99 "Privacy"');
   return lines;
 }
+
+describe("snapshot ref identity", () => {
+  test("only the ref after a role identifies a control, including frame refs", () => {
+    const lines = [
+      'page "@e2"',
+      '  text "Sale @e2"',
+      '  button @f1e3 "Buy @e2"',
+      '  button @e2 "Remove"',
+    ] as const;
+    const nodes = {
+      "@e2": { ref: "@e2", role: "button", tag: "button", name: "Remove" },
+      "@f1e3": { ref: "@f1e3", role: "button", tag: "button", name: "Buy @e2" },
+    };
+    expect(projectSnapshotQuery(lines, nodes, "Remove").lines).toEqual([lines[0], lines[3]]);
+    expect(Object.keys(projectSnapshotQuery(lines, nodes, "Buy").nodes)).toEqual(["@f1e3"]);
+    const diff = computeMyersLineDiff(['  text "Sale @e2"'], [lines[3]], 2, 1);
+    expect(diff.text).toContain('-   text "Sale @e2"');
+    expect(diff.text).toContain('+   button @e2 "Remove"');
+  });
+
+  test("a kept label cannot bring back an omitted control", () => {
+    const snap = makeSnapshot(['page "Shop"', '  button @e1 "Ask @e99"', ...bigTree().slice(5)]);
+    const { snapshot } = applySnapshotTokenBudget(snap, 64);
+    expect(snapshot.tree).toContain("Ask @e99");
+    expect(snapshot.tree).not.toContain("Privacy");
+    expect(snapshot.nodes["@e99"]).toBeUndefined();
+  });
+});
 
 describe("applySnapshotTokenBudget", () => {
   test("drops leaf text first and keeps every interactive ref byte-identical", () => {
@@ -119,6 +154,39 @@ describe("applySnapshotTokenBudget", () => {
     for (const bad of [31, 0, -5, 64.5, Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(() => applySnapshotTokenBudget(snap, bad)).toThrow(RangeError);
     }
+  });
+});
+
+describe("interactive snapshots", () => {
+  test("keeps only controls and their context with an independent diff baseline", () => {
+    const lines = [
+      'page "Shop"',
+      '  text "Tip @e3"',
+      "  main[Checkout]",
+      '    textbox @e1 "Address"',
+      "    iframe[Card]",
+      '      button @f1e2 "Pay"',
+      "  contentinfo",
+      '    text "Delivery details"',
+    ];
+    const raw = { ...makeSnapshot(lines), lines };
+    const tracker = new SnapshotTracker();
+    const capture = (options: SnapshotOptions) =>
+      tracker.finalize(raw, "shop", options, tracker.nextSnapshotId(), 1, 1);
+    const full = capture({});
+    const controls = capture({ interactive: true });
+    expect(controls.diffMode).toBe("full");
+    expect(controls.tree.split("\n")).toEqual([lines[0]!, ...lines.slice(2, 6)]);
+    expect(controls.nodes).toEqual(full.nodes);
+    expect(controls.savedTokens).toBe(full.estimatedTokens - controls.estimatedTokens);
+    expect(capture({ interactive: true }).diffMode).toBe("diff");
+    expect(capture({}).tree).toContain("base=1 (unchanged)");
+    const pay = capture({ query: "Pay", interactive: true });
+    expect(Object.keys(pay.nodes)).toEqual(["@f1e2"]);
+    expect(pay.tree).toContain("iframe[Card]");
+    const none = capture({ query: "Delivery", interactive: true });
+    expect(none.tree).toBe(lines[0]!);
+    expect(none.nodes).toEqual({});
   });
 });
 

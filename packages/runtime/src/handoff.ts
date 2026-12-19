@@ -1,253 +1,223 @@
+// SPDX-License-Identifier: Apache-2.0
+import type * as Contracts from "@belljar/contracts";
+import { ControlAuthError } from "@belljar/contracts";
 import {
-  type BrowserControl,
-  ControlAuthError,
-  type HandoffDetection,
-  type HandoffEvent,
-  type HandoffKind,
-  type HandoffReason,
-  type HandoffState,
-  type PortableSessionState,
-  type SessionCookieState,
-} from "@belljar/contracts";
-import { buildDetectHandoffExpression, READ_PORTABLE_STORAGE_EXPR } from "@belljar/engine/internal";
-import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
+  AUTOMATION,
+  READ_PORTABLE_INDEXEDDB_EXPR,
+  READ_PORTABLE_STORAGE_EXPR,
+  type WriterGate,
+} from "@belljar/engine/internal";
+import type { CdpSessionBridge } from "./cdp-bridge.ts";
+import { ActionRefusalError } from "./executor/target.ts";
+import { detectHandoff, type PortableStorageProbe } from "./handoff-detection.ts";
 
-interface PageHandoffSignals {
-  url: string;
-  title: string;
-  visibleTextLength?: number;
-  challengeSignal: string | null;
-  blockSignal?: string | null;
-  authSignal: string | null;
-}
+const STATE_COOKIES_TIMEOUT_MS = 5_000;
+const STATE_INDEXEDDB_TIMEOUT_MS = 3_000;
 
-const AKAMAI_SENSOR_COOKIES = new Set(["bm_sc", "bm_so", "_abck", "ak_bmsc"]);
-
-function classifyChallengeKind(signal: string): HandoffKind {
-  switch (signal) {
-    case "datadome_interstitial":
-      return "datadome_challenge";
-    case "kasada_challenge":
-    case "akamai_sensor_shell":
-      return "challenge";
-    case "turnstile_or_challenge_dom":
-      return "cloudflare_challenge";
-    case "hcaptcha_widget":
-      return "hcaptcha";
-    case "recaptcha_widget":
-      return "recaptcha";
-    default:
-      return "challenge_interstitial";
+async function withTimeoutFallback<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.catch(() => fallback),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
-function hasKasadaHeader(headers?: Record<string, string>): boolean {
-  if (!headers) return false;
-  for (const key of Object.keys(headers)) {
-    const lower = key.toLowerCase();
-    if (lower === "x-kpsdk-ct" || lower === "x-kpsdk-cd") {
-      return true;
-    }
-  }
-  return false;
-}
-
-function resolveMainDocumentResponseHeaders(
-  control: BrowserControl,
-  bridge: CdpSessionBridge | null,
-): Record<string, string> | undefined {
-  const direct = control.getLastMainDocumentHeaders?.() ?? bridge?.getLastMainDocumentHeaders?.();
-  if (direct && Object.keys(direct).length > 0) {
-    return direct;
-  }
-  const receipts = control.networkReceipts?.();
-  if (!receipts || receipts.length === 0) return undefined;
-  for (let i = receipts.length - 1; i >= 0; i--) {
-    const r = receipts[i];
-    if (r?.resourceType === "document" && r.responseHeaders && Object.keys(r.responseHeaders).length > 0) {
-      return r.responseHeaders;
-    }
-  }
-  return undefined;
-}
-
-export async function detectHandoff(
-  control: BrowserControl,
-  lastHttpStatus?: number,
-  bridge?: CdpSessionBridge | null,
-): Promise<HandoffDetection> {
-  const activeBridge = bridge === undefined ? extractCdpBridge(control) : bridge;
-  const effectiveStatus =
-    control.getLastMainDocumentStatus?.() ?? activeBridge?.getLastMainDocumentStatus?.() ?? lastHttpStatus;
-  const signals = activeBridge
-    ? await activeBridge.runReadOnlyProbe<PageHandoffSignals>({
-        kind: "handoff_signals",
-        ...(effectiveStatus !== undefined ? { httpStatus: effectiveStatus } : {}),
-      })
-    : await control.evaluateIsolated<PageHandoffSignals>(buildDetectHandoffExpression(effectiveStatus));
-
-  if (signals.challengeSignal) {
-    return {
-      needed: true,
-      kind: classifyChallengeKind(signals.challengeSignal),
-      reason: "interactive_challenge",
-      outcome: "interactive_challenge",
-      signal: signals.challengeSignal,
-      url: signals.url,
-    };
-  }
-
-  // Classify Kasada (`x-kpsdk-ct` / `x-kpsdk-cd`) on HTTP 429/403 as `kasada_challenge` (`kind: "challenge"`)
-  // BEFORE falling through to plain `rate_limited` or generic HTTP security block.
-  if (effectiveStatus === 429 || effectiveStatus === 403) {
-    const mainDocHeaders = resolveMainDocumentResponseHeaders(control, activeBridge);
-    if (hasKasadaHeader(mainDocHeaders)) {
-      return {
-        needed: true,
-        kind: "challenge",
-        reason: "interactive_challenge",
-        outcome: "interactive_challenge",
-        signal: "kasada_challenge",
-        url: signals.url,
-      };
-    }
-  }
-
-  // Catch silent HTTP 200 Akamai sensor shells even when bm_sc/bm_so/_abck are HttpOnly cookies
-  // (strictly gated on 0 visible text so normal HTTP 200 pages with _abck + real text have 0 false positives).
-  if (
-    activeBridge &&
-    signals.visibleTextLength === 0 &&
-    (effectiveStatus === undefined || (effectiveStatus >= 200 && effectiveStatus < 300)) &&
-    signals.url.startsWith("http")
-  ) {
-    try {
-      const cookieRes = await activeBridge.send<{ cookies?: Array<{ name?: string }> }>(
-        "Network.getCookies",
-        { urls: [signals.url] },
-      );
-      const hasAkamaiCookie = (cookieRes.cookies ?? []).some(
-        (c) => typeof c.name === "string" && AKAMAI_SENSOR_COOKIES.has(c.name.toLowerCase()),
-      );
-      if (hasAkamaiCookie) {
-        return {
-          needed: true,
-          kind: "challenge",
-          reason: "interactive_challenge",
-          outcome: "interactive_challenge",
-          signal: "akamai_sensor_shell",
-          url: signals.url,
-        };
+export function buildRestoreIndexedDbScript(
+  databases: readonly Contracts.PortableIndexedDbDatabase[],
+  expectedOrigin?: string,
+): string {
+  const payload = JSON.stringify(databases);
+  const originGuard = expectedOrigin
+    ? `if (location.origin !== ${JSON.stringify(expectedOrigin)}) return false;`
+    : "";
+  return `(async () => {
+    ${originGuard}
+    if (typeof indexedDB === "undefined") return false;
+    const dbs = ${payload};
+    for (const dbSpec of dbs) {
+      if (!dbSpec || typeof dbSpec.name !== "string" || !dbSpec.name) continue;
+      const version = typeof dbSpec.version === "number" && dbSpec.version >= 1 ? Math.floor(dbSpec.version) : 1;
+      const stores = Array.isArray(dbSpec.stores) ? dbSpec.stores : [];
+      const db = await new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(dbSpec.name, version);
+          req.onupgradeneeded = () => {
+            const d = req.result;
+            for (const s of stores) {
+              if (!s || typeof s.name !== "string") continue;
+              let os;
+              if (!d.objectStoreNames.contains(s.name)) {
+                const opts = {};
+                if (s.keyPath !== undefined && s.keyPath !== null) opts.keyPath = s.keyPath;
+                if (s.autoIncrement) opts.autoIncrement = true;
+                os = d.createObjectStore(s.name, opts);
+              } else {
+                os = req.transaction ? req.transaction.objectStore(s.name) : null;
+              }
+              if (os && Array.isArray(s.indexes)) {
+                for (const idx of s.indexes) {
+                  if (!idx || typeof idx.name !== "string" || os.indexNames.contains(idx.name)) continue;
+                  try {
+                    os.createIndex(idx.name, idx.keyPath, {
+                      unique: Boolean(idx.unique),
+                      multiEntry: Boolean(idx.multiEntry),
+                    });
+                  } catch {}
+                }
+              }
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+          req.onblocked = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      if (!db) continue;
+      try {
+        for (const s of stores) {
+          if (!s || !db.objectStoreNames.contains(s.name) || !Array.isArray(s.entries) || s.entries.length === 0) continue;
+          await new Promise((resolve) => {
+            try {
+              const tx = db.transaction(s.name, "readwrite");
+              const store = tx.objectStore(s.name);
+              const inlineKey = store.keyPath !== null && store.keyPath !== undefined;
+              for (const entry of s.entries) {
+                try {
+                  if (inlineKey || entry.key === undefined) store.put(entry.value);
+                  else store.put(entry.value, entry.key);
+                } catch {}
+              }
+              tx.oncomplete = () => resolve(true);
+              tx.onerror = () => resolve(false);
+              tx.onabort = () => resolve(false);
+            } catch {
+              resolve(false);
+            }
+          });
+        }
+      } finally {
+        try { db.close(); } catch {}
       }
-    } catch {
-      // ignore cookie inspection failure on restricted bridges
     }
-  }
+    return true;
+  })()`;
+}
 
-  if (signals.blockSignal) {
-    const isRateLimit = effectiveStatus === 429 || signals.blockSignal === "http_rate_limit_block";
-    return {
-      needed: true,
-      kind: isRateLimit ? "rate_limited" : "http_security_block",
-      reason: "security_block",
-      outcome: "source_blocked",
-      signal: signals.blockSignal,
-      url: signals.url,
-    };
-  }
+type RawCdpCookie = {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires?: number;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: "Strict" | "Lax" | "None";
+};
 
-  if (signals.authSignal || effectiveStatus === 401) {
-    return {
-      needed: true,
-      kind: "auth_required",
-      reason: "auth_required",
-      outcome: "source_blocked",
-      signal: signals.authSignal ?? `http_${effectiveStatus}`,
-      url: signals.url,
-    };
-  }
+export function mapCdpCookiesToPortable(
+  raw: readonly RawCdpCookie[] | undefined,
+): Contracts.SessionCookieState[] {
+  return (raw ?? []).map((c) => ({
+    name: c.name,
+    value: c.value,
+    domain: c.domain,
+    path: c.path,
+    ...(c.expires !== undefined ? { expires: c.expires } : {}),
+    ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
+    ...(c.secure !== undefined ? { secure: c.secure } : {}),
+    ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
+  }));
+}
 
-  if (effectiveStatus === 403 || effectiveStatus === 429) {
-    return {
-      needed: true,
-      kind: effectiveStatus === 429 ? "rate_limited" : "http_security_block",
-      reason: "security_block",
-      outcome: "source_blocked",
-      signal: `http_${effectiveStatus}`,
-      url: signals.url,
-    };
-  }
+export async function setPortableCookies(
+  bridge: CdpSessionBridge,
+  cookies: readonly Contracts.SessionCookieState[],
+): Promise<void> {
+  if (cookies.length === 0) return;
+  await bridge.send("Network.setCookies", {
+    cookies: cookies.map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path || "/",
+      ...(c.expires !== undefined && c.expires > 0 ? { expires: c.expires } : {}),
+      ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
+      ...(c.secure !== undefined ? { secure: c.secure } : {}),
+      ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
+    })),
+  });
+}
 
-  return { needed: false, url: signals.url };
+export function buildRestoreWebStorageScript(
+  origin: string,
+  localStorage: Record<string, string>,
+  sessionStorage: Record<string, string>,
+  indexedDb?: readonly Contracts.PortableIndexedDbDatabase[],
+): string {
+  const idbSnippet =
+    indexedDb && indexedDb.length > 0 ? `void (${buildRestoreIndexedDbScript(indexedDb, origin)});` : "";
+  return `(() => {
+    if (location.origin !== ${JSON.stringify(origin)}) return false;
+    try {
+      for (const [k, v] of Object.entries(${JSON.stringify(localStorage)})) window.localStorage.setItem(k, String(v));
+    } catch {}
+    try {
+      for (const [k, v] of Object.entries(${JSON.stringify(sessionStorage)})) window.sessionStorage.setItem(k, String(v));
+    } catch {}
+    ${idbSnippet}
+    return true;
+  })()`;
 }
 
 export class HandoffController {
-  private readonly control: BrowserControl;
+  private readonly control: Contracts.BrowserControl;
   private readonly bridge: CdpSessionBridge | null;
-  private _state: HandoffState = "active";
-  private readonly _events: HandoffEvent[] = [];
+  readonly writers: WriterGate;
+  private readonly _events: Contracts.HandoffEvent[] = [];
 
-  constructor(control: BrowserControl, bridge: CdpSessionBridge | null) {
+  constructor(control: Contracts.BrowserControl, bridge: CdpSessionBridge | null, writers: WriterGate) {
     this.control = control;
     this.bridge = bridge;
+    this.writers = writers;
   }
 
-  get state(): HandoffState {
-    return this._state;
+  /** Metadata only: `paused_for_human` while a pause, an interval or a stop keeps automation from writing. */
+  get state(): Contracts.HandoffState {
+    return this.writers.paused ? "paused_for_human" : "active";
   }
 
-  /**
-   * Returns sanitized handoff lifecycle events (counts only, NEVER secret cookie/storage values).
-   */
-  events(): HandoffEvent[] {
+  events(): Contracts.HandoffEvent[] {
     return [...this._events];
   }
 
-  async detect(lastHttpStatus?: number): Promise<HandoffDetection> {
+  async detect(lastHttpStatus?: number): Promise<Contracts.HandoffDetection> {
     return detectHandoff(this.control, lastHttpStatus, this.bridge);
   }
 
-  async exportState(): Promise<PortableSessionState> {
+  async exportState(): Promise<Contracts.PortableSessionState> {
     const pageInfo = this.bridge
-      ? await this.bridge.runReadOnlyProbe<{
-          url: string;
-          origin: string;
-          localStorage: Record<string, string>;
-          sessionStorage: Record<string, string>;
-          documentCookie: string;
-        }>({ kind: "portable_storage" })
-      : await this.control.evaluateIsolated<{
-          url: string;
-          origin: string;
-          localStorage: Record<string, string>;
-          sessionStorage: Record<string, string>;
-          documentCookie: string;
-        }>(READ_PORTABLE_STORAGE_EXPR);
+      ? await this.bridge.runReadOnlyProbe<PortableStorageProbe>({ kind: "portable_storage" })
+      : await this.control.evaluateIsolated<PortableStorageProbe>(READ_PORTABLE_STORAGE_EXPR);
 
-    let cookies: SessionCookieState[] = [];
+    let cookies: Contracts.SessionCookieState[] = [];
     if (this.bridge) {
-      const res = await this.bridge.send<{
-        cookies?: Array<{
-          name: string;
-          value: string;
-          domain: string;
-          path: string;
-          expires?: number;
-          httpOnly?: boolean;
-          secure?: boolean;
-          sameSite?: "Strict" | "Lax" | "None";
-        }>;
-      }>("Network.getCookies", { urls: pageInfo.url.startsWith("http") ? [pageInfo.url] : [] });
-      cookies = (res.cookies ?? []).map((c) => ({
-        name: c.name,
-        value: c.value,
-        domain: c.domain,
-        path: c.path,
-        ...(c.expires !== undefined ? { expires: c.expires } : {}),
-        ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
-        ...(c.secure !== undefined ? { secure: c.secure } : {}),
-        ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
-      }));
+      const res = await withTimeoutFallback(
+        this.bridge.send<{ cookies?: RawCdpCookie[] }>("Network.getCookies", {
+          urls: pageInfo.url.startsWith("http") ? [pageInfo.url] : [],
+        }),
+        STATE_COOKIES_TIMEOUT_MS,
+        { cookies: [] },
+      );
+      cookies = mapCdpCookiesToPortable(res.cookies);
     } else if (pageInfo.documentCookie) {
       const host = new URL(pageInfo.url).hostname;
       cookies = pageInfo.documentCookie
@@ -262,6 +232,24 @@ export class HandoffController {
         });
     }
 
+    let indexedDb: Contracts.PortableIndexedDbDatabase[] | undefined;
+    if (pageInfo.origin.startsWith("http")) {
+      const rawIdb = await withTimeoutFallback(
+        this.bridge
+          ? this.bridge.runReadOnlyProbe<Contracts.PortableIndexedDbDatabase[]>({
+              kind: "portable_indexeddb",
+            })
+          : this.control.evaluateIsolated<Contracts.PortableIndexedDbDatabase[]>(
+              READ_PORTABLE_INDEXEDDB_EXPR,
+            ),
+        STATE_INDEXEDDB_TIMEOUT_MS,
+        [],
+      );
+      if (Array.isArray(rawIdb) && rawIdb.length > 0) {
+        indexedDb = rawIdb;
+      }
+    }
+
     return {
       origin: pageInfo.origin,
       url: pageInfo.url,
@@ -269,10 +257,16 @@ export class HandoffController {
       cookies,
       localStorage: pageInfo.localStorage,
       sessionStorage: pageInfo.sessionStorage,
+      ...(indexedDb ? { indexedDb } : {}),
     };
   }
 
-  async importState(state: PortableSessionState): Promise<void> {
+  async importState(state: Contracts.PortableSessionState): Promise<void> {
+    using _w = this.writers.enter(AUTOMATION);
+    await this.applyState(state);
+  }
+
+  private async applyState(state: Contracts.PortableSessionState): Promise<void> {
     if (this.bridge) {
       this.bridge.assertMutation("importState");
     } else if (this.control.role === "observer") {
@@ -289,85 +283,67 @@ export class HandoffController {
       );
     }
 
-    if (this.bridge && state.cookies.length > 0) {
-      await this.bridge.send("Network.setCookies", {
-        cookies: state.cookies.map((c) => ({
-          name: c.name,
-          value: c.value,
-          domain: c.domain,
-          path: c.path || "/",
-          ...(c.expires !== undefined && c.expires > 0 ? { expires: c.expires } : {}),
-          ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
-          ...(c.secure !== undefined ? { secure: c.secure } : {}),
-          ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
-        })),
-      });
+    if (this.bridge) {
+      await setPortableCookies(this.bridge, state.cookies);
     }
 
-    const lsJson = JSON.stringify(state.localStorage);
-    const ssJson = JSON.stringify(state.sessionStorage);
-    await this.control.evaluateIsolated(`(() => {
-      try {
-        const ls = ${lsJson};
-        for (const [k, v] of Object.entries(ls)) window.localStorage.setItem(k, String(v));
-      } catch {}
-      try {
-        const ss = ${ssJson};
-        for (const [k, v] of Object.entries(ss)) window.sessionStorage.setItem(k, String(v));
-      } catch {}
-      return true;
-    })()`);
+    const expectedOrigin = state.origin;
+    if (!expectedOrigin || expectedOrigin === "null") {
+      await this.control.evaluateIsolated("false");
+      return;
+    }
+
+    await this.control.evaluateIsolated(
+      buildRestoreWebStorageScript(expectedOrigin, state.localStorage, state.sessionStorage),
+    );
+    if (state.indexedDb && state.indexedDb.length > 0) {
+      await this.control.evaluateIsolated(buildRestoreIndexedDbScript(state.indexedDb, expectedOrigin));
+    }
+  }
+
+  async pause(reason: Contracts.HandoffReason = "manual"): Promise<{ state: Contracts.HandoffState }> {
+    const before = this.state;
+    this.writers.pause();
+    if (before !== "paused_for_human")
+      this._events.push({ state: "paused_for_human", reason, atMs: Date.now() });
+    return { state: this.state };
   }
 
   /**
-   * Pauses automation for live human intervention (e.g., challenge or login) and returns
-   * portable cookies/storage strictly to the caller (never written into traces/receipts).
+   * Takes control back for automation. An interval with writes its owner did not close needs `reviewed`;
+   * `updatedState` is applied as the first automation write of the new turn.
    */
-  async pause(reason: HandoffReason = "manual"): Promise<{
-    state: HandoffState;
-    sessionState: PortableSessionState;
-  }> {
-    if (this._state === "paused_for_human") {
-      const sessionState = await this.exportState();
-      return { state: this._state, sessionState };
+  async resume(
+    updatedState?: Contracts.PortableSessionState,
+    options: { reviewed?: boolean } = {},
+  ): Promise<Omit<Contracts.HandoffResumeResult, "snapshot">> {
+    if (!this.writers.paused) {
+      throw new ActionRefusalError("controller_busy", "No paused session available to resume");
     }
-    const sessionState = await this.exportState();
-    this._state = "paused_for_human";
-    this._events.push({
-      state: "paused_for_human",
-      reason,
-      atMs: Date.now(),
-      url: sessionState.url,
-      cookieCount: sessionState.cookies.length,
-      localStorageKeys: Object.keys(sessionState.localStorage).length,
-      sessionStorageKeys: Object.keys(sessionState.sessionStorage).length,
-    });
-    return { state: this._state, sessionState };
-  }
-
-  /**
-   * Resumes automation after human handoff, optionally importing updated cookies/storage.
-   */
-  async resume(updatedState?: PortableSessionState): Promise<{ state: HandoffState }> {
-    if (this._state !== "paused_for_human") {
-      throw new Error(`Cannot resume handoff from state "${this._state}"`);
-    }
+    const taken = this.writers.takeBack(options);
     if (updatedState) {
-      await this.importState(updatedState);
+      try {
+        await this.importState(updatedState);
+      } catch (error) {
+        // A restore that did not apply leaves the session paused, as it was before the call.
+        this.writers.pause();
+        throw error;
+      }
     }
-    const currentUrl = this.bridge
-      ? (await this.bridge.runReadOnlyProbe<{ url: string; title: string }>({ kind: "page_location" })).url
-      : await this.control.evaluateIsolated<string>("location.href");
-    this._state = "resumed";
-    this._events.push({
+    this._events.push({ state: "resumed", atMs: Date.now() });
+    return {
       state: "resumed",
-      atMs: Date.now(),
-      url: currentUrl,
-      cookieCount: updatedState?.cookies.length ?? 0,
-      localStorageKeys: updatedState ? Object.keys(updatedState.localStorage).length : 0,
-      sessionStorageKeys: updatedState ? Object.keys(updatedState.sessionStorage).length : 0,
-    });
-    this._state = "active";
-    return { state: "resumed" };
+      turn: this.writers.turn,
+      ...(taken.interval ? { interval: taken.interval } : {}),
+    };
+  }
+
+  /** Ends a pause nobody used. After a person wrote, the session stays paused until `resume`. */
+  async cancel(): Promise<{ state: Contracts.HandoffState }> {
+    if (this.writers.paused) {
+      this.writers.cancelPause();
+      if (!this.writers.paused) this._events.push({ state: "active", atMs: Date.now() });
+    }
+    return { state: this.state };
   }
 }

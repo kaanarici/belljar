@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RenderProfile } from "@belljar/contracts";
+import { HostLockHeldError } from "../src/host-lock.ts";
 import {
   computeRenderProfileDigest,
   FirecrackerLeaseProvider,
@@ -175,6 +176,8 @@ describe("Firecracker warm lifecycle, page-cache prewarm, auto-refill & pre-atta
       warmVmPoolSize: 2,
       warmChrome: true,
       autoRefill: true,
+      warmRefillQuietMs: 0,
+      admission: { hostMemoryMiB: 16_384, hostPhysicalCores: 8 },
       spawnVmm: async (req) => {
         spawnCount += 1;
         await new Promise((r) => setTimeout(r, 25));
@@ -353,5 +356,96 @@ describe("Firecracker warm lifecycle, page-cache prewarm, auto-refill & pre-atta
     } finally {
       await provider.close();
     }
+  });
+
+  test("provider runs pool VMs at cpu.weight=1, caps them on bind, holds a stable host lock independent of runtimeDir, and preserves survivor dirs", async () => {
+    const runtimeDir = mkdtempSync(join(tmpdir(), "belljar-hostlock-"));
+    const deadDir = join(runtimeDir, "vm-dead");
+    const survivorDir = join(runtimeDir, "vm-stuck");
+    mkdirSync(deadDir, { recursive: true });
+    mkdirSync(survivorDir, { recursive: true });
+    const cgroupLog: string[] = [];
+    const baseSpawner = createMockFirecrackerSpawner({ chromeDigest });
+    const reclaimLog: string[] = [];
+    const provider = new FirecrackerLeaseProvider({
+      manifest,
+      manifestPublicKeyPem: publicKeyPem,
+      bootStrategy: "warm_vm_pool",
+      warmVmPoolSize: 1,
+      runtimeDir,
+      hostLock: true,
+      hostReclaimAdapter: {
+        async exec({ command, args }) {
+          reclaimLog.push(`${command} ${args.join(" ")}`);
+          return { stdout: command === "ip" && args[0] === "netns" ? "belljar-vm-3\n" : "", stderr: "" };
+        },
+        listProcesses: () => [
+          { pid: 999991, argv: ["firecracker", "--api-sock", join(survivorDir, "api.sock")] },
+        ],
+        kill: () => {},
+        isAlive: (pid) => pid === 999991,
+        sleep: async () => {},
+      },
+      spawnVmm: async (req) => ({
+        ...(await baseSpawner(req)),
+        cgroup: {
+          path: `/cg/${req.id}`,
+          warmup: () => cgroupLog.push("warmup"),
+          activate: (cores) => cgroupLog.push(`activate:${cores}`),
+          kill: () => true,
+          remove: () => {},
+        },
+      }),
+    });
+    try {
+      // A second provider with default (unique) runtimeDir STILL collides on the shared host lock.
+      expect(
+        () =>
+          new FirecrackerLeaseProvider({
+            manifest,
+            manifestPublicKeyPem: publicKeyPem,
+            hostLock: true,
+            spawnVmm: baseSpawner,
+          }),
+      ).toThrow(HostLockHeldError);
+
+      const report = await provider.reconcileOrphans();
+      expect(report.netns).toEqual(["belljar-vm-3"]);
+      expect(report.survivingWorkDirs).toEqual([survivorDir]);
+      expect(report.dirs).toEqual([deadDir]);
+      expect(existsSync(deadDir)).toBe(false);
+      expect(existsSync(survivorDir)).toBe(true);
+      expect(reclaimLog.at(-1)).toBe("ip netns del belljar-vm-3");
+
+      await provider.warmup(1);
+      expect(cgroupLog).toEqual(["warmup"]);
+      const deadline = Date.now() + 10_000;
+      const acq = await provider.acquire(
+        {
+          principalId: "tenant-cg",
+          engineDigest: chromeDigest,
+          renderProfile,
+          egressPolicy: {},
+          deadlineMs: deadline,
+        },
+        "req-cg",
+        deadline,
+      );
+      expect(acq.ok).toBe(true);
+      if (!acq.ok) return;
+      const { lease } = await provider.ready(acq);
+      expect(cgroupLog).toEqual(["warmup", "activate:2"]);
+      await provider.end(lease.leaseId, lease.generation, "completed");
+    } finally {
+      await provider.close();
+    }
+    const next = new FirecrackerLeaseProvider({
+      manifest,
+      manifestPublicKeyPem: publicKeyPem,
+      hostLock: true,
+      spawnVmm: baseSpawner,
+    });
+    await next.close();
+    rmSync(runtimeDir, { recursive: true, force: true });
   });
 });

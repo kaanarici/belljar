@@ -197,13 +197,69 @@ describe("packages/bridge policy & authenticated CDP WebSocket bridge", () => {
       ).allowed,
     ).toBe(true);
 
-    // Token URL redaction
+    // Token and ticket URL redaction
     expect(redactBridgeUrl("/cdp/lease-1?token=secret_123&foo=bar")).toBe(
       "/cdp/lease-1?token=%5BREDACTED%5D&foo=bar",
     );
     expect(redactBridgeUrl("ws://127.0.0.1:9999/cdp/l1?token=pbct_super_secret")).not.toContain(
       "pbct_super_secret",
     );
+    expect(redactBridgeUrl("/cdp/json/version?ticket=belljar_t1_abc_secret")).toBe(
+      "/cdp/json/version?ticket=%5BREDACTED%5D",
+    );
+
+    // Compat-only Audits.enable and Performance.enable; other Audits.* and quiet/observer stay denied
+    expect(evaluateCdpPolicy("Audits.enable", undefined, { role: "owner" }).allowed).toBe(false);
+    expect(evaluateCdpPolicy("Audits.enable", undefined, { role: "observer" }).allowed).toBe(false);
+    expect(
+      evaluateCdpPolicy("Audits.enable", undefined, { role: "owner", allowRawRuntimeEnable: true }),
+    ).toEqual({ allowed: true, targetScope: "session" });
+    expect(
+      evaluateCdpPolicy("Audits.disable", undefined, { role: "owner", allowRawRuntimeEnable: true }).allowed,
+    ).toBe(false);
+    expect(
+      evaluateCdpPolicy("Audits.getEncodedResponse", undefined, {
+        role: "owner",
+        allowRawRuntimeEnable: true,
+      }).allowed,
+    ).toBe(false);
+    expect(
+      evaluateCdpPolicy("Audits.checkContrast", undefined, { role: "owner", allowRawRuntimeEnable: true })
+        .allowed,
+    ).toBe(false);
+    expect(evaluateCdpPolicy("Performance.enable", undefined, { role: "owner" }).allowed).toBe(false);
+    expect(
+      evaluateCdpPolicy("Performance.enable", undefined, { role: "owner", allowRawRuntimeEnable: true }),
+    ).toEqual({ allowed: true, targetScope: "session" });
+    expect(
+      evaluateCdpPolicy("Performance.getMetrics", undefined, { role: "owner", allowRawRuntimeEnable: true })
+        .allowed,
+    ).toBe(false);
+
+    // Extensions.* gets a typed confinement refusal until slice 09
+    const extDecision = evaluateCdpPolicy(
+      "Extensions.loadUnpacked",
+      { path: "/tmp/ext" },
+      {
+        role: "owner",
+        allowRawRuntimeEnable: true,
+      },
+    );
+    expect(extDecision.allowed).toBe(false);
+    if (!extDecision.allowed) {
+      expect(extDecision.code).toBe(CDP_FORBIDDEN_ERROR_CODE);
+      expect(extDecision.reason).toContain("extension_confinement_unavailable");
+    }
+
+    // Target.setDiscoverTargets is allowed read-only for owner and observer
+    expect(evaluateCdpPolicy("Target.setDiscoverTargets", { discover: true }, { role: "owner" })).toEqual({
+      allowed: true,
+      targetScope: "browser",
+    });
+    expect(evaluateCdpPolicy("Target.setDiscoverTargets", { discover: true }, { role: "observer" })).toEqual({
+      allowed: true,
+      targetScope: "browser",
+    });
   });
 
   test("authenticated CDP bridge serves /json/version, /json/list, WS JSON-RPC, observer fencing, and immediate revocation close", async () => {
@@ -323,6 +379,14 @@ describe("packages/bridge policy & authenticated CDP WebSocket bridge", () => {
 
       const sysInfoErr = await ownerWs.sendRaw("SystemInfo.getInfo");
       expect(sysInfoErr.error?.code).toBe(CDP_FORBIDDEN_ERROR_CODE);
+
+      const dragFileErr = await ownerWs.sendRaw("Input.dispatchDragEvent", {
+        type: "drop",
+        x: 10,
+        y: 10,
+        data: { items: [], files: ["/etc/passwd"] },
+      });
+      expect(dragFileErr.error?.code).toBe(CDP_FORBIDDEN_ERROR_CODE);
 
       const browserCloseErr = await ownerWs.sendRaw("Browser.close");
       expect(browserCloseErr.error?.code).toBe(CDP_FORBIDDEN_ERROR_CODE);
@@ -587,6 +651,101 @@ describe("packages/bridge policy & authenticated CDP WebSocket bridge", () => {
       ws.sendText("x".repeat(WIRE_LIMITS.MAX_CDP_FRAME_BYTES + 1));
       expect((await ws.closed).code).toBe(WS_CLOSE_CODES.BACKPRESSURE);
 
+      await bridge.close();
+      await provider.end(lease.leaseId, lease.generation, "completed");
+    } finally {
+      await provider.close();
+    }
+    expect(provider.liveTrackedPids).toEqual([]);
+  });
+
+  test("local bridge supports /json/version/ trailing slash, short-lived loopback tickets, and live target tracking", async () => {
+    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
+    const audits: CdpBridgeAuditEvent[] = [];
+    try {
+      const deadline = Date.now() + 20_000;
+      const pending = await provider.acquire(
+        {
+          principalId: "bridge-slice06",
+          engineDigest: provider.engineInfo.digest,
+          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+          egressPolicy: {},
+          deadlineMs: deadline,
+        },
+        "bridge-slice06-req",
+        deadline,
+      );
+      expect(pending.ok).toBe(true);
+      if (!pending.ok) return;
+
+      const { lease, controlToken } = await provider.ready(pending);
+      const ownerControl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const bridge = await createCdpBridgeServer({
+        control: ownerControl,
+        leaseId: lease.leaseId,
+        generation: lease.generation,
+        role: "owner",
+        tokenHash: controlToken.tokenHash,
+        allowRawRuntimeEnable: true,
+        onAudit: (ev) => audits.push(ev),
+      });
+
+      // Trailing-slash discovery and short-lived loopback ticket
+      const shortTicket = bridge.issueTicket(80);
+      expect(shortTicket.token.startsWith("belljar_t1_")).toBe(true);
+      const verRes = await fetch(
+        `${bridge.httpUrl}/json/version/?ticket=${encodeURIComponent(shortTicket.token)}`,
+      );
+      expect(verRes.status).toBe(200);
+      const verJson = (await verRes.json()) as { webSocketDebuggerUrl: string };
+      expect(verJson.webSocketDebuggerUrl).toContain("?ticket=");
+
+      // API keys in query params are refused and redacted from audit logs
+      const apiKeyRes = await fetch(`${bridge.httpUrl}/json/version?ticket=belljar_sk_secret_value`);
+      expect(apiKeyRes.status).toBe(401);
+      expect(JSON.stringify(audits)).not.toContain("belljar_sk_secret_value");
+
+      // Expired ticket is refused with 410
+      await new Promise((r) => setTimeout(r, 120));
+      const expRes = await fetch(
+        `${bridge.httpUrl}/json/version?ticket=${encodeURIComponent(shortTicket.token)}`,
+      );
+      expect(expRes.status).toBe(410);
+
+      // Live target tracking via valid ticket WS: setDiscoverTargets, createTarget, activateTarget, closeTarget
+      const liveTicket = bridge.issueTicket(15_000);
+      const ws = await connectBridgeWs(liveTicket.wsUrl);
+      await ws.send("Target.setDiscoverTargets", { discover: true });
+      const created = (await ws.send("Target.createTarget", { url: "about:blank" })) as { targetId: string };
+      expect(typeof created.targetId).toBe("string");
+
+      const listRes = await fetch(
+        `${bridge.httpUrl}/json/list/?ticket=${encodeURIComponent(liveTicket.token)}`,
+      );
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as Array<{ id: string }>;
+      expect(listJson.length).toBe(2);
+
+      // Activate and close second target; closing last remaining target must be refused
+      await ws.send("Target.activateTarget", { targetId: created.targetId });
+      const closedRes = await ws.send("Target.closeTarget", { targetId: created.targetId });
+      expect(closedRes.success).toBe(true);
+
+      const remaining = (await ws.send("Target.getTargets")) as { targetInfos: Array<{ targetId: string }> };
+      expect(remaining.targetInfos.length).toBe(1);
+      const lastCloseErr = await ws.sendRaw("Target.closeTarget", {
+        targetId: remaining.targetInfos[0]!.targetId,
+      });
+      expect(lastCloseErr.error?.code).toBe(CDP_FORBIDDEN_ERROR_CODE);
+
+      // Audits.enable allowed in compat; Audits.disable denied; Extensions.loadUnpacked typed refusal
+      expect((await ws.sendRaw("Audits.enable")).error).toBeUndefined();
+      expect((await ws.sendRaw("Audits.disable")).error?.code).toBe(CDP_FORBIDDEN_ERROR_CODE);
+      const extErr = await ws.sendRaw("Extensions.loadUnpacked", { path: "/tmp/ext" });
+      expect(extErr.error?.code).toBe(CDP_FORBIDDEN_ERROR_CODE);
+      expect(extErr.error?.message).toContain("extension_confinement_unavailable");
+
+      ws.close();
       await bridge.close();
       await provider.end(lease.leaseId, lease.generation, "completed");
     } finally {

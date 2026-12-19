@@ -7,10 +7,24 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { SESSION_FEATURES, type SessionFeature } from "@belljar/contracts";
 import { isProcessAlive } from "@belljar/engine";
 import { createMcpHandler, MCP_PROTOCOL_VERSION } from "../src/mcp.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
+
+/** The only session features an MCP tool (or tool argument) can invoke, and how. */
+const MCP_FEATURE_TOOLS: Partial<Record<SessionFeature, [tool: string, argument?: string]>> = {
+  watch: ["browser_watch"],
+  downloads: ["browser_downloads"],
+  uploads: ["browser_upload", "contentBase64"],
+  pdf: ["browser_pdf"],
+  dialogs: ["browser_dialog"],
+  handoff: ["browser_yield"],
+  tabs: ["browser_tabs"],
+  humanize: ["browser_act", "humanize"],
+};
+const MCP_TOOL_FEATURES = Object.keys(MCP_FEATURE_TOOLS);
 
 interface RpcReply {
   id: number | string | null;
@@ -53,7 +67,7 @@ function toolErrorText(reply: RpcReply | null): string {
 }
 
 describe("MCP handler protocol", () => {
-  test("initialize, ping, tools/list expose 10 annotated tools; notifications get no reply", async () => {
+  test("initialize, ping, tools/list expose 19 annotated tools; notifications get no reply", async () => {
     const handler = createMcpHandler();
     try {
       const init = (await handler.handle({
@@ -82,23 +96,39 @@ describe("MCP handler protocol", () => {
       const list = (await handler.handle({ jsonrpc: "2.0", id: 4, method: "tools/list" })) as RpcReply;
       const tools = list.result?.tools as Array<{
         name: string;
-        inputSchema: { type: string; required?: string[] };
+        inputSchema: { type: string; required?: string[]; properties?: Record<string, unknown> };
         annotations: Record<string, boolean | string>;
       }>;
       expect(tools.map((t) => t.name)).toEqual([
         "browser_open",
         "browser_snapshot",
+        "browser_watch",
         "browser_act",
         "browser_screenshot",
         "browser_tabs",
+        "browser_dialog",
         "browser_network_requests",
         "browser_network_request",
         "browser_detect_handoff",
+        "browser_yield",
+        "browser_call",
         "browser_sessions",
+        "browser_capabilities",
         "browser_close",
+        "browser_downloads",
+        "browser_download",
+        "browser_upload",
+        "browser_pdf",
       ]);
       const byName = new Map(tools.map((t) => [t.name, t]));
       for (const t of tools) expect(t.inputSchema.type).toBe("object");
+      for (const [tool, argument] of Object.values(MCP_FEATURE_TOOLS)) {
+        const schema = byName.get(tool)?.inputSchema;
+        expect(schema).toBeDefined();
+        if (argument) expect(schema?.properties?.[argument]).toBeDefined();
+      }
+      // browser_open takes no host upload roots: an upload step reads only bytes staged by browser_upload.
+      expect(byName.get("browser_open")?.inputSchema.properties).not.toHaveProperty("uploadRoots");
       expect(byName.get("browser_open")?.inputSchema.required).toEqual(["url", "allow"]);
       expect(byName.get("browser_open")?.annotations).toMatchObject({
         destructiveHint: false,
@@ -115,11 +145,13 @@ describe("MCP handler protocol", () => {
       });
       for (const name of [
         "browser_snapshot",
+        "browser_watch",
         "browser_screenshot",
         "browser_network_requests",
         "browser_network_request",
         "browser_detect_handoff",
         "browser_sessions",
+        "browser_capabilities",
       ]) {
         expect(byName.get(name)?.annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
       }
@@ -245,6 +277,7 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
       res.end(`<!doctype html><html><head><title>MCP Fixture</title></head><body>
+        ${req.url === "/long" ? "<h2>Order history</h2><p>Details about this order</p>".repeat(600) : ""}
         <nav aria-label="Toolbar"><ul><li><button id="load" type="button">Load data</button></li></ul></nav>
         <div id="out">idle</div>
         <script>
@@ -301,8 +334,37 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       }>;
       expect(sessionsList).toHaveLength(1);
       expect(sessionsList[0]?.sessionId).toBe(sessionId);
+      // MCP advertises only features one of its tools can invoke; the rest are not exposed on this surface.
+      const exposed = new Set<string>(MCP_TOOL_FEATURES);
+      const localMode = {
+        transport: "local",
+        role: "owner",
+        capability: "full",
+        readOnly: false,
+        unsupported: Object.fromEntries(
+          SESSION_FEATURES.filter((f) => !exposed.has(f)).map((f) => [f, "not_exposed_on_surface"]),
+        ),
+      };
+      expect(opened.capabilities).toEqual(localMode);
+      expect(sessionsList[0]).toMatchObject({ capabilities: localMode });
+      const caps = toolJson(await client.call("browser_capabilities", { sessionId }));
+      expect(caps).toMatchObject({
+        transport: "local",
+        features: {
+          watch: { supported: true },
+          rawCdp: { supported: false, reason: "not_exposed_on_surface" },
+          uploads: { supported: true },
+          handoff: { supported: true },
+        },
+      });
 
+      expect(openedTree).toContain("idle");
+      const focused = await client.call("browser_snapshot", { sessionId, interactive: true });
+      expect(toolJson(focused).refCount).toBe(opened.refCount);
+      expect(toolTree(focused)).not.toContain("idle");
+      expect(toolTree(focused)).toContain("navigation");
       const foundReply = await client.call("browser_snapshot", {
+        interactive: true,
         sessionId,
         search: "load data",
         contextLines: 0,
@@ -315,16 +377,17 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       const ref = matchText.match(/button (@e\d+) "Load data"/)?.[1];
       expect(ref).toBeDefined();
       expect(openedTree).toContain(`button ${ref} "Load data"`);
+      expect(toolTree(focused)).toContain(`button ${ref} "Load data"`);
 
-      const acted = toolJson(
-        await client.call("browser_act", {
-          sessionId,
-          steps: [
-            { op: "click", target: ref },
-            { op: "waitFor", text: "loaded 200", timeoutMs: 5_000 },
-          ],
-        }),
-      );
+      const actionReply = await client.call("browser_act", {
+        sessionId,
+        steps: [
+          { op: "click", target: ref },
+          { op: "waitFor", text: "loaded 200", timeoutMs: 5_000 },
+        ],
+      });
+      const acted = toolJson(actionReply);
+      expect(toolTree(actionReply)).toContain("loaded 200");
       expect(acted.ok).toBe(true);
       const steps = acted.steps as Array<{ op: string; ok: boolean }>;
       expect(steps.map((s) => [s.op, s.ok])).toEqual([
@@ -395,7 +458,23 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       await new Promise((r) => setTimeout(r, Number(shortLived.expiresInMs) + 100));
 
       // Leave a session open so EOF shutdown has to reap it.
-      toolJson(await client.call("browser_open", { url: `${origin}/`, allow: [origin] }));
+      const dense = await client.call("browser_open", {
+        url: `${origin}/long`,
+        allow: [origin],
+        interactive: true,
+      });
+      const denseSession = toolJson(dense).sessionId;
+      const load = toolTree(dense).match(/button (@e\d+) "Load data"/)?.[1];
+      expect(load).toBeDefined();
+      expect(toolTree(dense)).not.toContain("Details about this order");
+      const clicked = await client.call("browser_act", {
+        sessionId: denseSession,
+        steps: [
+          { op: "click", target: load },
+          { op: "waitFor", text: "loaded 200", timeoutMs: 5_000 },
+        ],
+      });
+      expect(toolJson(clicked).ok).toBe(true);
       expect(JSON.parse(toolText(await client.call("browser_sessions", {})))).toHaveLength(1);
       chromePids = descendantPids(child.pid ?? -1);
       expect(chromePids.length).toBeGreaterThan(0);
@@ -799,4 +878,192 @@ describe("MCP --http transport", () => {
     expect(badCap.code).toBe(1);
     expect(badCap.stderr).toContain("--max-sessions");
   }, 30_000);
+});
+
+describe("MCP dialogs and read-only egress (real Chrome)", () => {
+  test("browser_dialog answers confirm/prompt, act reports dialogs, readOnly blocks writes", async () => {
+    let posts = 0;
+    const fixture = http.createServer((req, res) => {
+      if (req.method === "POST") {
+        posts += 1;
+        res.end("ok");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(`<!doctype html><html><head><title>Dialogs</title></head><body>
+        <button id="c" type="button" onclick="out.textContent = confirm('Sure?') ? 'confirmed' : 'cancelled'">Confirm</button>
+        <button id="p" type="button" onclick="out.textContent = 'name:' + prompt('Name?', 'def')">Prompt</button>
+        <button id="t" type="button" onclick="out.textContent = 'twice:' + confirm('First?') + ':' + confirm('Second?')">Twice</button>
+        <button id="w" type="button" onclick="fetch('/w', { method: 'POST' }).then((r) => { out.textContent = r.ok ? 'posted ' + r.status : 'blocked' }, () => { out.textContent = 'blocked' })">Write</button>
+        <div id="out">idle</div>
+      </body></html>`);
+    });
+    fixture.listen(0, "127.0.0.1");
+    await once(fixture, "listening");
+    const origin = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
+    const handler = createMcpHandler({ allowLoopbackEgress: true });
+    let id = 0;
+    const call = async (name: string, args: unknown) =>
+      (await handler.handle({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      })) as RpcReply;
+    const act = async (sessionId: unknown, target: string, text: string) =>
+      toolJson(
+        await call("browser_act", {
+          sessionId,
+          steps: [
+            { op: "click", target },
+            { op: "waitFor", text, timeoutMs: 5_000 },
+          ],
+        }),
+      );
+    const brief = (dialogs: unknown) =>
+      (dialogs as Array<{ type: string; message: string; handledAction: string }>).map(
+        (d) => `${d.type}:${d.message}:${d.handledAction}`,
+      );
+    try {
+      const { sessionId } = toolJson(await call("browser_open", { url: `${origin}/`, allow: [origin] }));
+      expect(brief((await act(sessionId, "#c", "cancelled")).dialogs)).toEqual(["confirm:Sure?:dismissed"]);
+
+      // accept is one-shot by default: the first confirm is accepted, the unexpected second one dismissed.
+      expect(toolJson(await call("browser_dialog", { sessionId, action: "accept" }))).toMatchObject({
+        action: "accept",
+      });
+      expect(brief((await act(sessionId, "#t", "twice:true:false")).dialogs)).toEqual([
+        "confirm:First?:accepted",
+        "confirm:Second?:dismissed",
+      ]);
+      expect(brief((await act(sessionId, "#c", "cancelled")).dialogs)).toEqual(["confirm:Sure?:dismissed"]);
+
+      await call("browser_dialog", { sessionId, action: "accept", promptText: "Ada" });
+      expect(brief((await act(sessionId, "#p", "name:Ada")).dialogs)).toEqual(["prompt:Name?:accepted"]);
+      await call("browser_dialog", { sessionId, action: "accept", persist: true });
+      expect(brief((await act(sessionId, "#t", "twice:true:true")).dialogs)).toEqual([
+        "confirm:First?:accepted",
+        "confirm:Second?:accepted",
+      ]);
+      await call("browser_dialog", { sessionId, action: "dismiss" });
+      expect(brief(toolJson(await call("browser_dialog", { sessionId, action: "list" })).dialogs)).toEqual([
+        "confirm:Sure?:dismissed",
+        "confirm:First?:accepted",
+        "confirm:Second?:dismissed",
+        "confirm:Sure?:dismissed",
+        "prompt:Name?:accepted",
+        "confirm:First?:accepted",
+        "confirm:Second?:accepted",
+      ]);
+      for (const extra of [{ promptText: "x" }, { persist: true }])
+        expect(
+          toolErrorText(await call("browser_dialog", { sessionId, action: "dismiss", ...extra })),
+        ).toContain("only apply to action");
+      const caps = toolJson(await call("browser_capabilities", { sessionId }));
+      expect(caps).toMatchObject({
+        readOnly: false,
+        features: {
+          dialogs: { supported: true },
+          secrets: { supported: false, reason: "not_exposed_on_surface" },
+        },
+      });
+      expect((await act(sessionId, "#w", "posted 200")).dialogs).toBeUndefined();
+      expect(posts).toBe(1);
+      await call("browser_close", { sessionId });
+
+      const ro = toolJson(await call("browser_open", { url: `${origin}/`, allow: [origin], readOnly: true }));
+      expect(ro.capabilities).toMatchObject({ readOnly: true });
+      expect(toolJson(await call("browser_capabilities", { sessionId: ro.sessionId }))).toMatchObject({
+        readOnly: true,
+      });
+      await act(ro.sessionId, "#w", "blocked");
+      expect(posts).toBe(1);
+    } finally {
+      await handler.close();
+      fixture.close();
+    }
+  }, 60_000);
+
+  test("browser_dialog accept disarms after the next browser_act, even a refused one", async () => {
+    let deletes = 0;
+    const fixture = http.createServer((req, res) => {
+      if (req.method === "POST") {
+        deletes += 1;
+        res.end("ok");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(`<!doctype html><html><head><title>Danger</title></head><body>
+        <button id="d" type="button" onclick="if (confirm('Delete all 12 items?')) { fetch('/d', { method: 'POST' }); out.textContent = 'deleted' } else out.textContent = 'kept'">Delete all</button>
+        <div id="out">idle</div>
+      </body></html>`);
+    });
+    fixture.listen(0, "127.0.0.1");
+    await once(fixture, "listening");
+    const origin = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
+    const handler = createMcpHandler({ allowLoopbackEgress: true });
+    let id = 0;
+    const call = async (name: string, args: unknown) =>
+      toolJson(
+        (await handler.handle({
+          jsonrpc: "2.0",
+          id: ++id,
+          method: "tools/call",
+          params: { name, arguments: args },
+        })) as RpcReply,
+      );
+    try {
+      const { sessionId } = await call("browser_open", { url: `${origin}/`, allow: [origin] });
+      await call("browser_dialog", { sessionId, action: "accept" });
+      const refused = await call("browser_act", {
+        sessionId,
+        steps: [{ op: "click", target: "#d", snapshotId: 9_999 }],
+      });
+      expect(refused).toMatchObject({
+        ok: false,
+        steps: [{ ok: false, effect: "refused", refusalReason: "stale_snapshot" }],
+      });
+      expect(String((refused.steps as Array<{ error?: string }>)[0]?.error)).toContain("stale");
+      expect(refused.dialogs).toBeUndefined();
+      const next = await call("browser_act", {
+        sessionId,
+        steps: [
+          { op: "click", target: "#d" },
+          { op: "waitFor", text: "kept", timeoutMs: 5_000 },
+        ],
+      });
+      expect(next.dialogs).toMatchObject([
+        { type: "confirm", message: "Delete all 12 items?", handledAction: "dismissed" },
+      ]);
+
+      // A browser_act rejected on its arguments never ran, yet still disarms the one-shot accept.
+      await call("browser_dialog", { sessionId, action: "accept" });
+      const invalid = (await handler.handle({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: { name: "browser_act", arguments: { sessionId, steps: [{ op: "click" }] } },
+      })) as RpcReply;
+      expect(toolErrorText(invalid)).toStartWith("invalid_arguments:");
+      const after = await call("browser_act", { sessionId, steps: [{ op: "click", target: "#d" }] });
+      expect(after.dialogs).toMatchObject([{ type: "confirm", handledAction: "dismissed" }]);
+
+      // A persistent accept survives the same rejection.
+      await call("browser_dialog", { sessionId, action: "accept", persist: true });
+      const rejected = (await handler.handle({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: { name: "browser_act", arguments: { sessionId, steps: [{ op: "click" }] } },
+      })) as RpcReply;
+      expect(toolErrorText(rejected)).toStartWith("invalid_arguments:");
+      const accepted = await call("browser_act", { sessionId, steps: [{ op: "click", target: "#d" }] });
+      expect(accepted.dialogs).toMatchObject([{ type: "confirm", handledAction: "accepted" }]);
+      for (let i = 0; i < 40 && deletes < 1; i++) await new Promise((r) => setTimeout(r, 50));
+      expect(deletes).toBe(1);
+    } finally {
+      await handler.close();
+      fixture.close();
+    }
+  }, 60_000);
 });

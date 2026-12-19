@@ -744,13 +744,22 @@ describe("compileTrace fail-closed compilation", () => {
 describe("compiled workflow replay guards", () => {
   const origin = "https://shop.test";
 
-  function fakeSession(nodes: SnapshotNode[], urlAfter: string) {
+  function fakeSession(
+    nodes: SnapshotNode[],
+    urlAfter: string,
+    requestMatched?: { method: string; url: string; status: number },
+  ) {
     const acted: ActionStep[] = [];
     const session: CompiledWorkflowSession = {
       goto: async (url) => ({ finalUrl: url }),
       act: async (step) => {
         acted.push(step);
-        return { ok: true, effect: "confirmed", url: urlAfter, evidence: {} };
+        return {
+          ok: true,
+          effect: "confirmed",
+          url: urlAfter,
+          evidence: requestMatched ? { requestMatched } : {},
+        };
       },
       snapshot: async () =>
         attachSnapshotHelpers({
@@ -809,6 +818,7 @@ describe("compiled workflow replay guards", () => {
     const ok = fakeSession(
       [button("@e1", "Accept cookies"), button("@e2", "Place order")],
       `${origin}/thanks`,
+      { method: "POST", url: `${origin}/api/order`, status: 200 },
     );
     await clickTrace("POST").run({ session: ok.session, egressPolicy });
     expect(ok.acted).toEqual([{ op: "click", target: "@e2", snapshotId: 5 }]);

@@ -6,7 +6,6 @@ import { buildChromeArgs } from "../src/chrome.ts";
 import {
   buildChromeScreenInfoArg,
   buildPersonaUserAgent,
-  ENGINE_STEALTH_GAP_MAP,
   extractFullBrowserVersion,
   inferGeoFromUpstreamProxy,
   inspectChromeBinary,
@@ -173,12 +172,6 @@ describe("Stealth persona resolution & Chrome arg coherence (unit)", () => {
     expect(args).toContain("--uxr-seed=12345");
     expect(args.some((a) => a.startsWith("--screen-info={3024x1964"))).toBe(true);
     expect(args.some((a) => a.includes("devicePixelRatio=2"))).toBe(true);
-  });
-
-  test("ENGINE_STEALTH_GAP_MAP cleanly separates Belljar native surfaces from C++ Chromium patches", () => {
-    expect(ENGINE_STEALTH_GAP_MAP.length).toBeGreaterThanOrEqual(8);
-    expect(ENGINE_STEALTH_GAP_MAP.some((e) => e.layer === "belljar_native")).toBe(true);
-    expect(ENGINE_STEALTH_GAP_MAP.some((e) => e.layer === "requires_cpp_chromium_patch")).toBe(true);
   });
 
   test("inspectChromeBinary resolves macOS .app bundle paths cleanly for BELLJAR_CHROME_PATH", () => {

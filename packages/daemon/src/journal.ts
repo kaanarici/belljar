@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Database } from "bun:sqlite";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import {
@@ -70,7 +71,11 @@ export interface JournalCreateRecord {
   updatedAtMs: number;
 }
 
+// Keep metadata local to a single async admission, including concurrent idempotent retries.
+export const admissionLabels = new AsyncLocalStorage<Record<string, string> | undefined>();
+
 export interface JournalLeaseRecord {
+  labels: Record<string, string>;
   leaseId: string;
   principalId: string;
   credentialId: string;
@@ -136,6 +141,13 @@ export class DaemonJournal {
         updated_at_ms INTEGER NOT NULL
       );
     `);
+    this.db
+      .transaction(() => {
+        if (!this.db.query("SELECT 1 FROM pragma_table_info('lease_index') WHERE name='labels_json'").get()) {
+          this.db.exec("ALTER TABLE lease_index ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'");
+        }
+      })
+      .immediate();
     this.markPreviousBootsLost();
     tightenSqliteFileModes(this.dbPath);
   }
@@ -288,10 +300,17 @@ export class DaemonJournal {
       );
     this.db
       .query(
-        `INSERT OR REPLACE INTO lease_index (lease_id, principal_id, credential_id, boot_id, state, updated_at_ms)
-         VALUES (?, ?, ?, ?, 'active', ?)`,
+        `INSERT OR REPLACE INTO lease_index (lease_id, principal_id, credential_id, boot_id, state, updated_at_ms, labels_json)
+         VALUES (?, ?, ?, ?, 'active', ?, ?)`,
       )
-      .run(params.acquired.leaseId, params.principalId, params.credentialId, this.bootId, now);
+      .run(
+        params.acquired.leaseId,
+        params.principalId,
+        params.credentialId,
+        this.bootId,
+        now,
+        JSON.stringify(admissionLabels.getStore() ?? {}),
+      );
   }
 
   bindRefused(params: {
@@ -352,10 +371,6 @@ export class DaemonJournal {
   }
 
   markRetired(leaseId: string, receipt: RetirementReceipt, nowMs = Date.now()): void {
-    this.recordRetirement(leaseId, receipt, nowMs);
-  }
-
-  recordRetirement(leaseId: string, receipt: RetirementReceipt, nowMs = Date.now()): void {
     const sanitized = sanitizeRetirementReceipt(receipt);
     const json = JSON.stringify(sanitized);
     this.db
@@ -376,6 +391,7 @@ export class DaemonJournal {
     if (!row) return null;
     return {
       leaseId: String(row.lease_id),
+      labels: JSON.parse(String(row.labels_json)),
       principalId: String(row.principal_id),
       credentialId: String(row.credential_id),
       bootId: String(row.boot_id),

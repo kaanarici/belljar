@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import type { CdpBridgeEndpoint } from "@belljar/sdk";
 import {
   assert,
   CDP_FORBIDDEN_ERROR_CODE,
@@ -24,43 +25,7 @@ export const cdpBridgeScenario: TortureScenario = {
         const ownerBridge = await session.openCdpEndpoint({ role: "owner" });
 
         // Unauthenticated and wrong-token discovery probes rejected with 401
-        assert(
-          (await fetch(`${ownerBridge.httpUrl}/json/version`)).status === 401,
-          "Missing token must return 401",
-        );
-        assert(
-          (await fetch(`${ownerBridge.httpUrl}/json/list?token=bad_secret_token`)).status === 401,
-          "Wrong token must return 401",
-        );
-
-        // Authenticated /json/version and /json/list return valid discovery JSON with zero leaked token
-        const verRes = await fetch(`${ownerBridge.httpUrl}/json/version`, {
-          headers: { authorization: `Bearer ${ownerBridge.token}` },
-        });
-        assert(verRes.status === 200, `Expected /json/version 200, got ${verRes.status}`);
-        const verJson = (await verRes.json()) as Record<string, string>;
-        assert(verJson.Browser?.startsWith("Chrome/"), "Missing Chrome Browser version");
-        assert(verJson.webSocketDebuggerUrl === ownerBridge.wsUrl, "Unexpected webSocketDebuggerUrl");
-        assert(!JSON.stringify(verJson).includes(ownerBridge.token), "Raw token leaked into /json/version!");
-
-        const listRes = await fetch(`${ownerBridge.httpUrl}/json/list`, {
-          headers: { authorization: `Bearer ${ownerBridge.token}` },
-        });
-        assert(listRes.status === 200, `Expected /json/list 200, got ${listRes.status}`);
-        const listJson = (await listRes.json()) as Array<{ webSocketDebuggerUrl?: string }>;
-        assert(
-          listJson.length === 1 && listJson[0]?.webSocketDebuggerUrl === ownerBridge.wsUrl,
-          "Invalid /json/list",
-        );
-
-        // Unauthenticated WS upgrade rejected
-        let unauthWsRejected = false;
-        try {
-          await connectEvalCdpWs(ownerBridge.wsUrl);
-        } catch {
-          unauthWsRejected = true;
-        }
-        assert(unauthWsRejected, "Unauthenticated CDP WebSocket must be rejected");
+        await checkDiscovery(ownerBridge);
 
         // Authenticated owner WS executes real CDP protocol handshake + commands
         ownerWs = await connectEvalCdpWs(ownerBridge.wsUrl, {
@@ -186,3 +151,43 @@ export const cdpBridgeScenario: TortureScenario = {
     return "json-discovery-ok ws-cdp-ok host-escape-blocked download-clamped observer-fenced revoke+end-close=4001";
   },
 };
+
+async function checkDiscovery(ownerBridge: CdpBridgeEndpoint) {
+  assert(
+    (await fetch(`${ownerBridge.httpUrl}/json/version`)).status === 401,
+    "Missing token must return 401",
+  );
+  assert(
+    (await fetch(`${ownerBridge.httpUrl}/json/list?token=bad_secret_token`)).status === 401,
+    "Wrong token must return 401",
+  );
+
+  // Authenticated /json/version and /json/list return valid discovery JSON with zero leaked token
+  const verRes = await fetch(`${ownerBridge.httpUrl}/json/version`, {
+    headers: { authorization: `Bearer ${ownerBridge.token}` },
+  });
+  assert(verRes.status === 200, `Expected /json/version 200, got ${verRes.status}`);
+  const verJson = (await verRes.json()) as Record<string, string>;
+  assert(verJson.Browser?.startsWith("Chrome/"), "Missing Chrome Browser version");
+  assert(verJson.webSocketDebuggerUrl === ownerBridge.wsUrl, "Unexpected webSocketDebuggerUrl");
+  assert(!JSON.stringify(verJson).includes(ownerBridge.token), "Raw token leaked into /json/version!");
+
+  const listRes = await fetch(`${ownerBridge.httpUrl}/json/list`, {
+    headers: { authorization: `Bearer ${ownerBridge.token}` },
+  });
+  assert(listRes.status === 200, `Expected /json/list 200, got ${listRes.status}`);
+  const listJson = (await listRes.json()) as Array<{ webSocketDebuggerUrl?: string }>;
+  assert(
+    listJson.length === 1 && listJson[0]?.webSocketDebuggerUrl === ownerBridge.wsUrl,
+    "Invalid /json/list",
+  );
+
+  // Unauthenticated WS upgrade rejected
+  let unauthWsRejected = false;
+  try {
+    await connectEvalCdpWs(ownerBridge.wsUrl);
+  } catch {
+    unauthWsRejected = true;
+  }
+  assert(unauthWsRejected, "Unauthenticated CDP WebSocket must be rejected");
+}

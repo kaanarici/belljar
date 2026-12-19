@@ -2,18 +2,27 @@
 import { randomUUID } from "node:crypto";
 import { accessSync, constants as fsConstants } from "node:fs";
 import { availableParallelism, totalmem } from "node:os";
-import { HostAdmissionController, type HostAdmissionOptions, type RenderProfile } from "@belljar/contracts";
+import {
+  type AccessAuditLog,
+  HostAdmissionController,
+  type HostAdmissionOptions,
+  type RenderProfile,
+  type WebhookOptions,
+} from "@belljar/contracts";
 import { LocalLeaseProvider, type LocalLeaseProviderOptions } from "@belljar/engine";
-import type { EncryptedProfileStore } from "@belljar/runtime";
+import { type EncryptedProfileStore, sweepStaleRecordingDirs } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
-import { type DaemonApiKeyConfig, DaemonAuthStore, type RouterServiceTokenConfig } from "./auth.ts";
-import { createDaemonHttpServer, type DaemonHttpServer } from "./http.ts";
+import type { DaemonApiKeyConfig } from "./actor-policy.ts";
+import { DaemonAuthStore, type RouterServiceTokenConfig } from "./auth.ts";
+import type { DaemonGraduatedReadStore } from "./graduated-reads.ts";
+import { createDaemonHttpServer } from "./http.ts";
+import type { DaemonHttpServer } from "./http-request.ts";
 import { DaemonJournal } from "./journal.ts";
 import { type DaemonHostBackend, DaemonLeaseManager } from "./leases.ts";
 
 export type DaemonBackendKind = "local" | "firecracker";
 
-export interface CreateDaemonOptions {
+export interface CreateDaemonOptions extends WebhookOptions {
   nodeId?: string;
   bootId?: string;
   hostname?: string;
@@ -41,6 +50,18 @@ export interface CreateDaemonOptions {
   profileStore?: EncryptedProfileStore;
   handleSignals?: boolean;
   onSignalExit?: () => void;
+  /** Optional I06 access-denial audit logger (authenticated individual records + 10 s anonymous buckets). */
+  auditLog?: AccessAuditLog;
+  /** Pre-lease graduated-read store; one is created when omitted. */
+  graduatedReads?: DaemonGraduatedReadStore;
+  /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
+  allowLoopbackGraduatedReads?: boolean;
+  /** Session owner and agent front wiring; see owner-process.ts and agent-front.ts. */
+  unix?: string;
+  closeAfterResponse?: boolean;
+  isBusy?: () => boolean;
+  refuseCreates?: boolean;
+  onLeaseAdmitted?: (leaseId: string) => void;
 }
 
 const MIB = 1024 * 1024;
@@ -71,6 +92,23 @@ export function resolveHostAdmission(
   };
 }
 
+/** Adapts either engine provider to the daemon's backend view. */
+function hostBackend(
+  provider: LocalLeaseProvider | FirecrackerLeaseProvider,
+  nodeId: string,
+  bootId: string,
+): DaemonHostBackend {
+  return {
+    provider,
+    status: (leaseId) => provider.getLeaseStatus(leaseId),
+    capacity: () => provider.getCapacity(nodeId, bootId),
+    admissionSnapshot: () => provider.getAdmissionSnapshot(),
+    stopRefill: () => provider.stopRefill(),
+    evictRetired: (olderThanMs, maxRetained) => provider.evictRetiredLeases(olderThanMs, maxRetained),
+    close: () => provider.close(),
+  };
+}
+
 export function createLocalHostBackend(
   nodeId: string,
   bootId: string,
@@ -80,27 +118,7 @@ export function createLocalHostBackend(
     ...options,
     handleSignals: false,
   });
-  return {
-    provider,
-    status(leaseId: string) {
-      return provider.getLeaseStatus(leaseId);
-    },
-    capacity() {
-      return provider.getCapacity(nodeId, bootId);
-    },
-    admissionSnapshot() {
-      return provider.getAdmissionSnapshot();
-    },
-    stopRefill() {
-      provider.stopRefill();
-    },
-    evictRetired(olderThanMs?: number, maxRetained?: number) {
-      return provider.evictRetiredLeases(olderThanMs, maxRetained);
-    },
-    close() {
-      return provider.close();
-    },
-  };
+  return hostBackend(provider, nodeId, bootId);
 }
 
 export function createFirecrackerHostBackend(
@@ -139,30 +157,11 @@ export function createFirecrackerHostBackend(
     void provider.ensurePageCachePrewarmed().catch(() => {});
   }
 
-  return {
-    provider,
-    status(leaseId: string) {
-      return provider.getLeaseStatus(leaseId);
-    },
-    capacity() {
-      return provider.getCapacity(nodeId, bootId);
-    },
-    admissionSnapshot() {
-      return provider.getAdmissionSnapshot();
-    },
-    stopRefill() {
-      provider.stopRefill();
-    },
-    evictRetired(olderThanMs?: number, maxRetained?: number) {
-      return provider.evictRetiredLeases(olderThanMs, maxRetained);
-    },
-    close() {
-      return provider.close();
-    },
-  };
+  return hostBackend(provider, nodeId, bootId);
 }
 
 export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
+  sweepStaleRecordingDirs();
   const nodeId = options.nodeId ?? `node-${randomUUID().slice(0, 8)}`;
   const bootId = options.bootId ?? `boot-${randomUUID().slice(0, 12)}`;
   const backendKind = options.backend ?? "local";
@@ -208,18 +207,26 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     bootId,
     ...(options.journalDbPath ? { dbPath: options.journalDbPath } : {}),
   });
+  const defaultUpstreamProxy =
+    backendKind === "firecracker"
+      ? options.firecrackerProviderOptions?.upstreamProxy
+      : options.localProviderOptions?.upstreamProxy;
   const manager = new DaemonLeaseManager({
     nodeId,
     bootId,
     backend,
     auth,
     journal,
+    allowLoopbackWebhooks: options.allowLoopbackWebhooks,
+    webhookTimeoutMs: options.webhookTimeoutMs,
     ...(options.defaultRenderProfile ? { defaultRenderProfile: options.defaultRenderProfile } : {}),
+    ...(defaultUpstreamProxy ? { defaultUpstreamProxy } : {}),
     ...(options.drainGraceMs !== undefined ? { drainGraceMs: options.drainGraceMs } : {}),
     ...(options.asyncReap !== undefined ? { asyncReap: options.asyncReap } : {}),
     ...(options.maxConcurrentReaps !== undefined ? { maxConcurrentReaps: options.maxConcurrentReaps } : {}),
     ...(options.maxReapQueueDepth !== undefined ? { maxReapQueueDepth: options.maxReapQueueDepth } : {}),
     ...(options.profileStore ? { profileStore: options.profileStore } : {}),
+    ...(options.onLeaseAdmitted ? { onLeaseAdmitted: options.onLeaseAdmitted } : {}),
   });
 
   const server = createDaemonHttpServer({
@@ -228,8 +235,15 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.publicOrigin ? { publicOrigin: options.publicOrigin } : {}),
     manager,
     auth,
+    ...(options.auditLog ? { auditLog: options.auditLog } : {}),
     ...(options.idleShutdownMs !== undefined ? { idleShutdownMs: options.idleShutdownMs } : {}),
     ...(options.onIdleShutdown ? { onIdleShutdown: options.onIdleShutdown } : {}),
+    ...(options.graduatedReads ? { graduatedReads: options.graduatedReads } : {}),
+    allowLoopbackGraduatedReads: options.allowLoopbackGraduatedReads === true,
+    ...(options.unix ? { unix: options.unix } : {}),
+    ...(options.closeAfterResponse ? { closeAfterResponse: true } : {}),
+    ...(options.isBusy ? { isBusy: options.isBusy } : {}),
+    ...(options.refuseCreates ? { refuseCreates: true } : {}),
   });
 
   if (options.handleSignals) {

@@ -3,44 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EgressPolicy } from "@belljar/contracts";
 import { DnsPolicyProxy } from "./dns-policy-proxy.ts";
-import {
-  assertPort,
-  buildHostUnderlayNftablesRuleset,
-  buildNetnsNftablesRuleset,
-  buildNftAllowIpsBatch,
-  buildNftFlushAllowedSetsBatch,
-  buildNftSealBatch,
-  buildNftUnsealBatch,
-  execNftFileBatch,
-  type HostIpFilterRuleHandle,
-  installHostIpFilterInteropRules,
-  isLinuxResourceAbsentError,
-  netnsExec,
-  removeHostIpFilterInteropRules,
-} from "./netns-nft.ts";
-import {
-  allocateNetnsSlotSubnet,
-  DEFAULT_NETNS_MTU,
-  type NetnsCommandInvocation,
-  type NetnsDnsProxyLike,
-  type NetnsSealOptions,
-  type NetnsSlotAllocator,
-  type NetnsSubnetAllocation,
-  type NetnsSystemAdapter,
-  type NetnsTapConfig,
-  type NetnsTapSessionLike,
-  NetnsTeardownError,
-  type NetnsTeardownStepFailure,
-  validateNetnsEgressPolicy,
-} from "./netns-types.ts";
-import {
-  configureUpstreamExit,
-  createDefaultSystemAdapter,
-  type PreparedUpstreamExit,
-  prepareUpstreamExit,
-  releaseUpstreamExit,
-  type UpstreamExitCustody,
-} from "./netns-upstream.ts";
+import * as HostFilter from "./host-filter.ts";
+import * as NetnsNft from "./netns-nft.ts";
+import * as Netns from "./netns-types.ts";
+import * as NetnsUpstream from "./netns-upstream.ts";
+import { tapRules } from "./tap-rules.ts";
 
 export {
   buildHostUnderlayNftablesRuleset,
@@ -86,9 +53,9 @@ export { parseWireGuardEndpoint } from "./netns-upstream.ts";
  * errors, retains the allocated slot on partial failure by throwing `NetnsTeardownError`, and
  * retries ONLY remaining uncleaned steps on subsequent `destroy()` calls until everything succeeds.
  */
-export class NetnsTapSession implements NetnsTapSessionLike {
+export class NetnsTapSession implements Netns.NetnsTapSessionLike {
   readonly slot: number;
-  readonly subnet: NetnsSubnetAllocation;
+  readonly subnet: Netns.NetnsSubnetAllocation;
   readonly netnsName: string;
   readonly tapName: string;
   readonly guestMac: string;
@@ -97,16 +64,16 @@ export class NetnsTapSession implements NetnsTapSessionLike {
   readonly nftablesRuleset: string;
   readonly hostNftablesRuleset: string;
 
-  private readonly adapter: NetnsSystemAdapter;
+  private readonly adapter: Netns.NetnsSystemAdapter;
   private readonly tempDir: string;
   private readonly allowIpOnlyDomainPolicy: boolean;
   private readonly releaseSlot?: () => void;
-  private readonly upstreamCustody: UpstreamExitCustody = {};
-  private dnsProxy?: NetnsDnsProxyLike;
+  private readonly upstreamCustody: NetnsUpstream.UpstreamExitCustody = {};
+  private dnsProxy?: Netns.NetnsDnsProxyLike;
   private netnsCreated = false;
   private vethHostCreated = false;
   private hostNftTableCreated = false;
-  private hostIpFilterRuleHandles: HostIpFilterRuleHandle[] = [];
+  private hostIpFilterRuleHandles: HostFilter.HostIpFilterRuleHandle[] = [];
   private netnsNftInstalled = false;
   private tapCreated = false;
   private sealed: boolean;
@@ -117,11 +84,11 @@ export class NetnsTapSession implements NetnsTapSessionLike {
   private destroyPromise: Promise<void> | null = null;
 
   private constructor(params: {
-    subnet: NetnsSubnetAllocation;
+    subnet: Netns.NetnsSubnetAllocation;
     runVmmInNetns: boolean;
     nftablesRuleset: string;
     hostNftablesRuleset: string;
-    adapter: NetnsSystemAdapter;
+    adapter: Netns.NetnsSystemAdapter;
     tempDir: string;
     allowIpOnlyDomainPolicy: boolean;
     startSealed: boolean;
@@ -149,30 +116,30 @@ export class NetnsTapSession implements NetnsTapSessionLike {
 
   static async create(options: {
     slot?: number;
-    allocator?: NetnsSlotAllocator;
-    config?: NetnsTapConfig;
+    allocator?: Netns.NetnsSlotAllocator;
+    config?: Netns.NetnsTapConfig;
     policy?: EgressPolicy;
     startSealed?: boolean;
   }): Promise<NetnsTapSession> {
     const cfg = options.config ?? {};
     const allowIpOnlyDomainPolicy = Boolean(cfg.allowIpOnlyDomainPolicy);
     const initialPolicy = options.policy ?? {};
-    validateNetnsEgressPolicy(initialPolicy, { allowIpOnlyDomainPolicy });
+    Netns.validateNetnsEgressPolicy(initialPolicy, { allowIpOnlyDomainPolicy });
 
-    const mtu = cfg.mtu ?? DEFAULT_NETNS_MTU;
-    const dnsPort = assertPort(cfg.dnsPort ?? 53, "dnsPort");
+    const mtu = cfg.mtu ?? Netns.DEFAULT_NETNS_MTU;
+    const dnsPort = NetnsNft.assertPort(cfg.dnsPort ?? 53, "dnsPort");
     const startSealed = options.startSealed ?? true;
-    const adapter = cfg.systemAdapter ?? createDefaultSystemAdapter();
+    const adapter = cfg.systemAdapter ?? NetnsUpstream.createDefaultSystemAdapter();
     const tempDir = cfg.tempConfigDir ?? join(tmpdir(), "belljar-netns-cfg");
 
     // Pre-validate & resolve underlay peer BEFORE allocating slot or mutating kernel namespaces.
-    const upstream = await prepareUpstreamExit(
+    const upstream = await NetnsUpstream.prepareUpstreamExit(
       cfg.upstreamExit ?? { mode: "direct_nat" },
       adapter,
       cfg.dnsResolver,
     );
 
-    let subnet: NetnsSubnetAllocation;
+    let subnet: Netns.NetnsSubnetAllocation;
     let releaseSlot: (() => void) | undefined;
     const allocator = options.allocator;
     if (allocator) {
@@ -186,46 +153,13 @@ export class NetnsTapSession implements NetnsTapSessionLike {
         }
       };
     } else {
-      subnet = allocateNetnsSlotSubnet(options.slot ?? 0, mtu);
+      subnet = Netns.allocateNetnsSlotSubnet(options.slot ?? 0, mtu);
     }
-
-    const upstreamInterface =
-      upstream.mode === "direct_nat"
-        ? subnet.vethNetnsName
-        : upstream.mode === "wireguard"
-          ? subnet.wgInterfaceName
-          : subnet.tunInterfaceName;
 
     const session = new NetnsTapSession({
       subnet,
       runVmmInNetns: cfg.runVmmInNetns ?? true,
-      nftablesRuleset: buildNetnsNftablesRuleset({
-        slot: subnet.slot,
-        tableName: subnet.nftTableName,
-        tapName: subnet.tapName,
-        gatewayIp: subnet.gatewayIp,
-        guestIp: subnet.guestIp,
-        transitHostIp: subnet.transitHostIp,
-        vethNetnsName: subnet.vethNetnsName,
-        dnsPort,
-        upstreamInterface,
-        enableMasquerade: upstream.mode === "direct_nat",
-        startSealed,
-        ...(cfg.setTimeoutSeconds !== undefined ? { setTimeoutSeconds: cfg.setTimeoutSeconds } : {}),
-      }),
-      hostNftablesRuleset: buildHostUnderlayNftablesRuleset({
-        slot: subnet.slot,
-        tableName: subnet.hostNftTableName,
-        vethHostName: subnet.vethHostName,
-        transitHostIp: subnet.transitHostIp,
-        transitNetnsIp: subnet.transitNetnsIp,
-        dnsPort,
-        mode: upstream.mode,
-        ...(upstream.mode === "direct_nat" && upstream.exit.hostOutInterface
-          ? { hostOutInterface: upstream.exit.hostOutInterface }
-          : {}),
-        ...(upstream.underlayPeer ? { underlayPeer: upstream.underlayPeer } : {}),
-      }),
+      ...tapRules(subnet, upstream, cfg, dnsPort, startSealed),
       adapter,
       tempDir,
       allowIpOnlyDomainPolicy,
@@ -244,15 +178,15 @@ export class NetnsTapSession implements NetnsTapSessionLike {
   }
 
   private async setup(params: {
-    upstream: PreparedUpstreamExit;
-    cfg: NetnsTapConfig;
+    upstream: NetnsUpstream.PreparedUpstreamExit;
+    cfg: Netns.NetnsTapConfig;
     dnsPort: number;
     policy: EgressPolicy;
     startSealed: boolean;
   }): Promise<void> {
     const { subnet, adapter } = this;
     const exec = (...args: string[]) => adapter.exec({ command: "ip", args });
-    const ns = (...args: string[]) => netnsExec(adapter, subnet.netnsName, args);
+    const ns = (...args: string[]) => NetnsNft.netnsExec(adapter, subnet.netnsName, args);
 
     // 1. Ensure host IPv4 forwarding is enabled for the veth transit underlay.
     const hostForward = await adapter.exec({ command: "sysctl", args: ["-n", "net.ipv4.ip_forward"] });
@@ -284,12 +218,12 @@ export class NetnsTapSession implements NetnsTapSessionLike {
 
     // 5. Install scoped per-slot host `nftables` table (`inet belljar_host_<slot>`) via 0600 temp file,
     //    plus `table ip filter` interop rules on `policy drop` (UFW/Docker) hosts.
-    await execNftFileBatch(adapter, this.hostNftablesRuleset, {
+    await HostFilter.execNftFileBatch(adapter, this.hostNftablesRuleset, {
       tempDir: this.tempDir,
       label: `host-${subnet.slot}`,
     });
     this.hostNftTableCreated = true;
-    await installHostIpFilterInteropRules(
+    await HostFilter.installHostIpFilterInteropRules(
       adapter,
       {
         subnet,
@@ -302,10 +236,16 @@ export class NetnsTapSession implements NetnsTapSessionLike {
     );
 
     // 6. Configure pluggable upstream exit mode inside the netns.
-    await configureUpstreamExit(adapter, subnet, params.upstream, this.tempDir, this.upstreamCustody);
+    await NetnsUpstream.configureUpstreamExit(
+      adapter,
+      subnet,
+      params.upstream,
+      this.tempDir,
+      this.upstreamCustody,
+    );
 
     // 7. Install fail-closed per-VM nftables ruleset via 0600 temp file BEFORE starting DNS or VM.
-    await execNftFileBatch(adapter, this.nftablesRuleset, {
+    await HostFilter.execNftFileBatch(adapter, this.nftablesRuleset, {
       netnsName: subnet.netnsName,
       tempDir: this.tempDir,
       label: `vm-${subnet.slot}`,
@@ -326,7 +266,7 @@ export class NetnsTapSession implements NetnsTapSessionLike {
         if (this.sealed || this._destroyed) {
           throw new Error(`netns ${subnet.netnsName} is sealed`);
         }
-        const batch = buildNftAllowIpsBatch(subnet.nftTableName, ips, ttlSeconds);
+        const batch = NetnsNft.buildNftAllowIpsBatch(subnet.nftTableName, ips, ttlSeconds);
         if (!batch) return;
         await this.execNetnsNft(batch, `allow-${subnet.slot}`);
         if (this.sealed || this._destroyed || this.sealGeneration !== gen) {
@@ -338,7 +278,7 @@ export class NetnsTapSession implements NetnsTapSessionLike {
   }
 
   private execNetnsNft(batch: string, label: string): Promise<void> {
-    return execNftFileBatch(this.adapter, batch, {
+    return HostFilter.execNftFileBatch(this.adapter, batch, {
       netnsName: this.subnet.netnsName,
       tempDir: this.tempDir,
       label,
@@ -347,11 +287,14 @@ export class NetnsTapSession implements NetnsTapSessionLike {
 
   private async flushAllowedSets(): Promise<void> {
     if (!this.netnsNftInstalled || !this.netnsCreated) return;
-    await this.execNetnsNft(buildNftFlushAllowedSetsBatch(this.subnet.nftTableName), `flush-${this.slot}`);
+    await this.execNetnsNft(
+      NetnsNft.buildNftFlushAllowedSetsBatch(this.subnet.nftTableName),
+      `flush-${this.slot}`,
+    );
   }
 
   bindPolicy(policy: EgressPolicy): void {
-    validateNetnsEgressPolicy(policy, { allowIpOnlyDomainPolicy: this.allowIpOnlyDomainPolicy });
+    Netns.validateNetnsEgressPolicy(policy, { allowIpOnlyDomainPolicy: this.allowIpOnlyDomainPolicy });
     this.dnsProxy?.setPolicy(policy);
   }
 
@@ -365,7 +308,7 @@ export class NetnsTapSession implements NetnsTapSessionLike {
     return run;
   }
 
-  async seal(options?: NetnsSealOptions): Promise<void> {
+  async seal(options?: Netns.NetnsSealOptions): Promise<void> {
     // Synchronously bump generation and seal DNS BEFORE queueing so no new queries or
     // concurrent/queued unseal operations can ever reopen the kernel gate or DNS proxy.
     this.sealed = true;
@@ -377,7 +320,7 @@ export class NetnsTapSession implements NetnsTapSessionLike {
 
     return this.enqueueGateOp(async () => {
       if (this.netnsNftInstalled && this.netnsCreated) {
-        await this.execNetnsNft(buildNftSealBatch(this.subnet.nftTableName), `seal-${this.slot}`);
+        await this.execNetnsNft(NetnsNft.buildNftSealBatch(this.subnet.nftTableName), `seal-${this.slot}`);
       }
     });
   }
@@ -392,7 +335,10 @@ export class NetnsTapSession implements NetnsTapSessionLike {
         throw new Error(`Aborted unseal for netns session ${this.netnsName}: sealed concurrently`);
       }
       if (this.netnsNftInstalled && this.netnsCreated) {
-        await this.execNetnsNft(buildNftUnsealBatch(this.subnet.nftTableName), `unseal-${this.slot}`);
+        await this.execNetnsNft(
+          NetnsNft.buildNftUnsealBatch(this.subnet.nftTableName),
+          `unseal-${this.slot}`,
+        );
       }
       // Recheck after awaiting nft: if seal() arrived while nft was executing, do NOT open DNS
       // and leave the subsequent queued seal() to re-install seal_gate drop.
@@ -426,21 +372,21 @@ export class NetnsTapSession implements NetnsTapSessionLike {
   private async removeResource(
     step: string,
     kind: "nft_table" | "ip_link" | "ip_netns",
-    invocation: NetnsCommandInvocation,
-    failures: NetnsTeardownStepFailure[],
+    invocation: Netns.NetnsCommandInvocation,
+    failures: Netns.NetnsTeardownStepFailure[],
   ): Promise<boolean> {
     try {
       await this.adapter.exec(invocation);
       return true;
     } catch (error) {
-      if (isLinuxResourceAbsentError(kind, error)) return true;
+      if (HostFilter.isLinuxResourceAbsentError(kind, error)) return true;
       failures.push({ step, error });
       return false;
     }
   }
 
   private async performDestroy(): Promise<void> {
-    const failures: NetnsTeardownStepFailure[] = [];
+    const failures: Netns.NetnsTeardownStepFailure[] = [];
     const { subnet } = this;
 
     // 1. Synchronously seal DNS proxy and close socket.
@@ -458,11 +404,11 @@ export class NetnsTapSession implements NetnsTapSessionLike {
     }
 
     // 2-3. Kill any tunnel subprocess (confirming exit) and zero-wipe its 0600 config file.
-    await releaseUpstreamExit(this.upstreamCustody, failures);
+    await NetnsUpstream.releaseUpstreamExit(this.upstreamCustody, failures);
 
     // 4. Delete handle-verified host `table ip filter` interop rules, then the per-slot host table.
     if (this.hostIpFilterRuleHandles.length > 0) {
-      this.hostIpFilterRuleHandles = await removeHostIpFilterInteropRules(
+      this.hostIpFilterRuleHandles = await HostFilter.removeHostIpFilterInteropRules(
         this.adapter,
         this.slot,
         this.hostIpFilterRuleHandles,
@@ -515,7 +461,7 @@ export class NetnsTapSession implements NetnsTapSessionLike {
 
     if (failures.length > 0) {
       // Retain custody, retryable session handle, and slot allocation until a retry confirms cleanup!
-      throw new NetnsTeardownError(this.netnsName, this.slot, failures, this);
+      throw new Netns.NetnsTeardownError(this.netnsName, this.slot, failures, this);
     }
 
     this._destroyed = true;

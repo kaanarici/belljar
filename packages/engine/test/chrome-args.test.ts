@@ -45,7 +45,15 @@ describe("Chrome extraArgs guard", () => {
       "--disable-extensions-except=/tmp/proxy-ext",
       "--no-sandbox",
       "--disable-setuid-sandbox",
+      "--disable-seccomp-filter-sandbox",
+      "--disable-namespace-sandbox",
+      "--disable-gpu-sandbox",
+      "--single-process",
+      "--no-zygote",
       "--disable-site-isolation-trials",
+      "--ssl-key-log-file=/tmp/keys.log",
+      "--log-net-log=/tmp/net.json",
+      "--disk-cache-dir=/tmp/shared-cache",
       "--renderer-cmd-prefix=/tmp/wrap",
       "--utility-cmd-prefix=/tmp/wrap",
       "--browser-subprocess-path=/tmp/helper",
@@ -99,6 +107,9 @@ describe("Chrome extraArgs guard", () => {
 
     const pinnedArgs = buildChromeArgs({ ...base, spkiPins: ["abc123="] }, "/tmp/profile");
     expect(pinnedArgs).not.toContain("--disable-infobars");
+
+    expect(buildChromeArgs(base, "/tmp/profile", "darwin")).toContain("--use-mock-keychain");
+    expect(buildChromeArgs(base, "/tmp/profile", "linux")).not.toContain("--use-mock-keychain");
 
     const dir = mkdtempSync(join(tmpdir(), "belljar-prefs-"));
     try {

@@ -8,17 +8,7 @@ import {
 } from "@belljar/contracts";
 import type { RuntimeSession } from "@belljar/runtime";
 import { removeLeaseFilesDir } from "./lease-files.ts";
-import {
-  closeCdpGateways,
-  isConfirmedRetirementReceipt,
-  type LeaseContext,
-  type ManagedLease,
-  provisionalReceipt,
-  sumLeaseEgressBytes,
-  type Teardown,
-  teardownOf,
-  wakeWaiters,
-} from "./lease-model.ts";
+import * as Lease from "./lease-model.ts";
 import { DaemonHttpError } from "./ops.ts";
 
 export interface LeaseReaperLimits {
@@ -61,7 +51,7 @@ export class LeaseReaper {
   private active = 0;
 
   constructor(
-    private readonly ctx: LeaseContext,
+    private readonly ctx: Lease.LeaseContext,
     private readonly limits: LeaseReaperLimits,
   ) {}
 
@@ -109,11 +99,11 @@ export class LeaseReaper {
   }
 
   private async revokeAndConfirmFence(
-    managed: ManagedLease,
+    managed: Lease.ManagedLease,
     generation: number,
   ): Promise<RuntimeSession | undefined> {
     this.ctx.auth.revokeLeaseGrants(managed.leaseId);
-    closeCdpGateways(managed, WS_CLOSE_CODES.LEASE_ENDED, "lease_ended");
+    Lease.closeCdpGateways(managed, WS_CLOSE_CODES.LEASE_ENDED, "lease_ended");
     managed.opLane.close();
     managed.runtime?.removeLiveViewers();
 
@@ -122,7 +112,7 @@ export class LeaseReaper {
     await this.ctx.backend.provider.revokeLease?.(managed.leaseId, generation);
 
     const runtime = managed.runtime;
-    this.ctx.retiredEgressBytes += sumLeaseEgressBytes(managed.control);
+    this.ctx.retiredEgressBytes += Lease.sumLeaseEgressBytes(managed.control);
     managed.runtime = undefined;
     managed.control = undefined;
     removeLeaseFilesDir(managed);
@@ -135,11 +125,11 @@ export class LeaseReaper {
    * (background, which resolves `started` with a provisional receipt once queued).
    */
   startTeardown(
-    managed: ManagedLease,
+    managed: Lease.ManagedLease,
     generation: number,
     reason: RetirementReason,
     background: boolean,
-  ): Teardown {
+  ): Lease.Teardown {
     const prior = managed.state;
     if (prior.kind !== "active" && prior.kind !== "reap_failed") {
       throw new Error(`startTeardown from ${prior.kind}`);
@@ -148,13 +138,18 @@ export class LeaseReaper {
     const confirmedSignal = Promise.withResolvers<RetirementReceipt>();
     const confirmed = confirmedSignal.promise;
     const started = background ? Promise.race([startedSignal.promise, confirmed]) : confirmed;
-    const teardown: Teardown = { started, confirmed };
+    const teardown: Lease.Teardown = { started, confirmed };
     const run = async (): Promise<RetirementReceipt> => {
       let runtime: RuntimeSession | undefined;
       try {
         runtime = await this.revokeAndConfirmFence(managed, generation);
       } catch (error) {
-        managed.state = prior;
+        // Grants, CDP gateways, and opLane are already closed before revokeLease; keep state
+        // as `reap_failed` (reported as revoked) so retries stay allowed without lying "active".
+        managed.state = {
+          kind: "reap_failed",
+          error: error instanceof Error ? error.message : String(error),
+        };
         throw error;
       }
       // The lease is now sealed and revoked: never fall back to "active" past this point.
@@ -162,13 +157,15 @@ export class LeaseReaper {
         await runtime?.close().catch(() => {});
         managed.state = { kind: "reap_failed", error: "reap_queue_full" };
         managed.readySettled = true;
-        wakeWaiters(managed);
+        Lease.wakeWaiters(managed);
         throw queueFullError();
       }
-      const provisional = background ? provisionalReceipt(managed.leaseId, generation, reason) : undefined;
+      const provisional = background
+        ? Lease.provisionalReceipt(managed.leaseId, generation, reason)
+        : undefined;
       managed.state = { kind: "reaping", teardown, provisional };
       managed.readySettled = true;
-      wakeWaiters(managed);
+      Lease.wakeWaiters(managed);
       if (!provisional) return this.finishReap(managed, generation, reason, runtime);
       const queued = this.enqueue(() => this.finishReap(managed, generation, reason, runtime));
       startedSignal.resolve(provisional);
@@ -184,7 +181,7 @@ export class LeaseReaper {
 
   /** provider.end → confirm → mark reaped → journal; failures map to the same HTTP errors on every path. */
   private async finishReap(
-    managed: ManagedLease,
+    managed: Lease.ManagedLease,
     generation: number,
     reason: RetirementReason,
     runtime: RuntimeSession | undefined,
@@ -201,7 +198,7 @@ export class LeaseReaper {
       const unconfirmed = error instanceof UnconfirmedProcessExitError;
       throw new DaemonHttpError(503, "service_unavailable", unconfirmed ? "reap_unconfirmed" : "reap_failed");
     }
-    if (!isConfirmedRetirementReceipt(receipt)) {
+    if (!Lease.isConfirmedRetirementReceipt(receipt)) {
       const error = `unconfirmed_reap_receipt: ok=${String((receipt as { ok?: unknown }).ok)} reaping=${String(receipt.reaping)}`;
       managed.state = { kind: "reap_failed", error };
       throw new DaemonHttpError(503, "service_unavailable", "reap_unconfirmed");
@@ -209,7 +206,7 @@ export class LeaseReaper {
     await managed.readyPromise?.catch(() => {});
     managed.readySettled = true;
     const confirmed = this.ctx.retire(managed, receipt);
-    wakeWaiters(managed);
+    Lease.wakeWaiters(managed);
     return confirmed;
   }
 
@@ -222,11 +219,11 @@ export class LeaseReaper {
       const tasks: Promise<unknown>[] = [];
       for (const managed of this.ctx.leases.values()) {
         if (managed.state.kind === "reaped") continue;
-        closeCdpGateways(managed, WS_CLOSE_CODES.SHUTDOWN, "host_draining");
+        Lease.closeCdpGateways(managed, WS_CLOSE_CODES.SHUTDOWN, "host_draining");
         this.ctx.auth.revokeLeaseGrants(managed.leaseId);
         managed.opLane.close();
         const task =
-          teardownOf(managed.state)?.confirmed ??
+          Lease.teardownOf(managed.state)?.confirmed ??
           this.startTeardown(managed, this.ctx.generationOf(managed), "pool_shutdown", false).confirmed;
         tasks.push(task.catch(() => {}));
       }

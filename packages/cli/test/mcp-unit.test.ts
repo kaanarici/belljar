@@ -1,117 +1,74 @@
-import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
-import type { BelljarBrowser } from "@belljar/sdk";
-import { createMcpHandler, DEFAULT_MCP_TTL_MS } from "../src/mcp.ts";
+// SPDX-License-Identifier: Apache-2.0
+import { describe, expect, setSystemTime, test } from "bun:test";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { describeSessionCapabilities } from "@belljar/contracts";
+import { type ActionStep, type BelljarBrowser, createOpenAICompatibleModel } from "@belljar/sdk";
+import { serveHttp } from "../src/mcp-transport.ts";
+import { harness, type Reply } from "./mcp-harness.ts";
+import "./mcp-tool-cases.ts";
+import "./mcp-lifecycle-cases.ts";
+import "./mcp-agent-cases.ts";
+import "./browse-agent-cases.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
-const TREE = 'page "Fake"\n  button @e1 "Say \\"hi\\""\n  textbox @e2 "Email"';
-const DIFF_TREE = '+ status "done"';
-
-interface Reply {
-  result?: {
-    content?: Array<{ type: string; text?: string }>;
-    isError?: boolean;
-    tools?: Array<{ name: string; inputSchema: Record<string, unknown> }>;
-  };
-  error?: { code: number; message: string };
-}
-
-interface FakeLog {
-  opens: Array<Record<string, unknown>>;
-  runs: Array<{ session: number; steps: unknown[]; options?: Record<string, unknown> }>;
-  tabCalls: string[];
-}
-
-/** Deterministic stand-in for the SDK browser: no Chrome, no network. */
-function fakeBrowser(log: FakeLog, opts: { forms?: boolean; api?: boolean } = {}): () => BelljarBrowser {
-  let opened = 0;
+/** A fake browser with downloads and PDF; `race` names a path the fake fills just before returning. */
+function fileBrowser(race: { path?: string }): () => BelljarBrowser {
+  const data = new TextEncoder().encode("%PDF-1.4 fake");
   return () =>
     ({
-      async open(o: Record<string, unknown>) {
-        log.opens.push(o);
-        const index = ++opened;
-        const ttlMs = typeof o.ttlMs === "number" ? o.ttlMs : 0;
-        const deadlineMs = Date.now() + ttlMs;
-        const tabs = [{ targetId: "t1", url: "https://a.test/", title: "Fake", active: true }];
-        const webMcpTools = opts.forms
-          ? [
-              {
-                name: "add_item",
-                source: "declarative_form",
-                description: "Add",
-                inputSchema: { type: "object", properties: { title: { type: "string" } } },
-              },
-            ]
-          : [];
-        const personaSummary =
-          o.persona !== undefined || o.stealth
-            ? { id: "fake-desktop:de", preset: "desktop", geo: "DE" }
-            : undefined;
+      async open() {
         return {
-          lease: { deadlineMs },
-          ...(personaSummary ? { persona: personaSummary } : {}),
+          lease: { deadlineMs: Date.now() + 60_000 },
+          capabilities: () =>
+            describeSessionCapabilities({ transport: "local", role: "owner", capability: "full" }),
           goto: async (url: string) => ({ url, status: 200, receipt: { outcome: "ok" } }),
           snapshot: async () => ({
             snapshotId: 1,
             url: "https://a.test/",
-            title: "Fake",
+            title: "Files",
             diffMode: "full",
-            nodes: { "@e1": {}, "@e2": {} },
-            tree: TREE,
-            webMcpTools,
+            tree: 'button @e1 "Go"',
+            nodes: { "@e1": { ref: "@e1", role: "button", tag: "button", name: "Go" } },
+            webMcpTools: [],
           }),
-          searchSnapshot: async () => ({
-            matchText: 'button @e1 "Say \\"hi\\""',
-            totalLines: 3,
-            matchedLines: 1,
+          apiExchanges: () => [],
+          exportApiSpec: async () => ({ endpoints: [] }),
+          armedOneShotDialogGen: () => null,
+          expireOneShotDialog: async () => {},
+          detectHandoff: async () => ({ needed: false, url: "https://a.test/" }),
+          act: async (step: ActionStep) => ({
+            ok: true,
+            effect: "confirmed",
+            op: step.op,
+            url: "https://a.test/",
+            evidence: {},
           }),
-          run: async (steps: Array<{ op: string }>, options?: Record<string, unknown>) => {
-            log.runs.push({ session: index, steps, ...(options ? { options } : {}) });
+          tabs: async () => [],
+          downloadFile: async (filename: string, dest: string) => {
+            writeFileSync(dest, `bytes of ${filename}`);
+            if (race.path) writeFileSync(race.path, "raced");
+            return { filename, path: dest, bytes: 9 + filename.length, sha256: "f".repeat(64) };
+          },
+          pdf: async () => {
+            if (race.path) writeFileSync(race.path, "raced");
             return {
-              ok: true,
-              outcome: "ok",
-              url: "https://a.test/",
-              title: "Fake",
-              steps: steps.map((s, i) => ({ index: i, op: s.op, ok: true })),
-              snapshot: { snapshotId: 2, diffMode: "diff", tree: DIFF_TREE, webMcpTools },
+              data,
+              pageCount: 1,
+              bytes: data.byteLength,
+              sha256: "e".repeat(64),
+              mimeType: "application/pdf",
             };
-          },
-          apiExchanges: () => (opts.api ? [{}] : []),
-          exportApiSpec: async () => ({
-            endpoints: opts.api
-              ? [
-                  {
-                    method: "GET",
-                    origin: "https://a.test",
-                    urlTemplate: "https://a.test/api/items",
-                    pathParams: [],
-                    queryParams: {},
-                  },
-                ]
-              : [],
-          }),
-          tabs: async () => {
-            log.tabCalls.push("list");
-            return tabs;
-          },
-          newTab: async (url?: string) => {
-            log.tabCalls.push(`new:${url ?? ""}`);
-            const tab = {
-              targetId: `t${tabs.length + 1}`,
-              url: url ?? "about:blank",
-              title: "",
-              active: false,
-            };
-            tabs.push(tab);
-            return tab;
-          },
-          switchTab: async (id: string) => {
-            log.tabCalls.push(`switch:${id}`);
-            return tabs[0];
-          },
-          closeTab: async (id: string) => {
-            log.tabCalls.push(`close:${id}`);
           },
           close: async () => ({ outcome: "ok" }),
         };
@@ -120,334 +77,392 @@ function fakeBrowser(log: FakeLog, opts: { forms?: boolean; api?: boolean } = {}
     }) as unknown as BelljarBrowser;
 }
 
-function harness(
-  options: Parameters<typeof createMcpHandler>[0] = {},
-  fake: { forms?: boolean; api?: boolean } = {},
-) {
-  const log: FakeLog = { opens: [], runs: [], tabCalls: [] };
-  const handler = createMcpHandler({ createBrowser: fakeBrowser(log, fake), ...options });
-  let id = 0;
-  const rpc = async (method: string, params?: unknown): Promise<Reply> =>
-    (await handler.handle({ jsonrpc: "2.0", id: ++id, method, ...(params ? { params } : {}) })) as Reply;
-  const call = (name: string, args: unknown) => rpc("tools/call", { name, arguments: args });
-  const meta = (r: Reply): Record<string, unknown> => {
-    expect(r.result?.isError).toBeUndefined();
-    return JSON.parse(r.result?.content?.[0]?.text ?? "null");
+describe("MCP file outputs stay inside the output dir (fake browser)", () => {
+  test("browser_download and browser_pdf refuse host paths, .. and symlink escapes, and never overwrite", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "belljar-mcp-out-unit-")));
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "belljar-mcp-outside-")));
+    symlinkSync(outside, join(root, "link"));
+    const race: { path?: string } = {};
+    const h = { ...harness({ createBrowser: fileBrowser(race), outputDir: root }) };
+    try {
+      const sessionId = String(
+        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
+      );
+      const fresh = h.meta(await h.call("browser_download", { sessionId, filename: "a.txt" }));
+      expect(String(fresh.path).startsWith(`${root}/out-`)).toBe(true);
+      expect(readFileSync(String(fresh.path), "utf8")).toBe("bytes of a.txt");
+      const nested = h.meta(
+        await h.call("browser_download", { sessionId, filename: "a.txt", outPath: "sub/a.txt" }),
+      );
+      expect(nested.path).toBe(join(root, "sub", "a.txt"));
+      const absolute = h.meta(await h.call("browser_pdf", { sessionId, outPath: join(root, "page.pdf") }));
+      expect([absolute.path, readFileSync(join(root, "page.pdf"), "utf8")]).toEqual([
+        join(root, "page.pdf"),
+        "%PDF-1.4 fake",
+      ]);
+
+      const escapes = [
+        "/tmp/outside.pdf",
+        join(outside, "x.pdf"),
+        join(homedir(), ".ssh", "authorized_keys"),
+        "../escape.pdf",
+        "sub/../../escape.pdf",
+        join(root, "sub", "..", "..", "escape.pdf"),
+        "link/x.pdf",
+        "link/deeper/x.pdf",
+        root,
+      ];
+      for (const outPath of escapes) {
+        for (const tool of ["browser_pdf", "browser_download"]) {
+          const args =
+            tool === "browser_pdf" ? { sessionId, outPath } : { sessionId, filename: "a.txt", outPath };
+          expect([tool, outPath, h.err(await h.call(tool, args)).code]).toEqual([
+            tool,
+            outPath,
+            "out_path_outside_root",
+          ]);
+        }
+      }
+      expect(readdirSync(outside)).toEqual([]);
+
+      writeFileSync(join(root, "taken.pdf"), "keep");
+      expect(h.err(await h.call("browser_pdf", { sessionId, outPath: "taken.pdf" })).code).toBe(
+        "out_path_exists",
+      );
+      // A file created after the existence check is not replaced either (the final step is link, not rename).
+      for (const tool of ["browser_pdf", "browser_download"]) {
+        race.path = join(root, `${tool}-race.bin`);
+        const args = {
+          sessionId,
+          outPath: race.path,
+          ...(tool === "browser_pdf" ? {} : { filename: "a.txt" }),
+        };
+        expect(h.err(await h.call(tool, args)).code).toBe("out_path_exists");
+        expect(readFileSync(race.path, "utf8")).toBe("raced");
+      }
+      race.path = undefined;
+      expect(readFileSync(join(root, "taken.pdf"), "utf8")).toBe("keep");
+      expect(readdirSync(root).filter((n) => n.startsWith(".stage-") || n.endsWith(".partial"))).toEqual([]);
+    } finally {
+      await h.handler.close();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("without --output-dir, outputs land in one private temp dir and absolute host paths are refused", async () => {
+    const h = harness({ createBrowser: fileBrowser({}) });
+    try {
+      const sessionId = String(
+        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
+      );
+      const first = String(h.meta(await h.call("browser_pdf", { sessionId })).path);
+      const second = String(h.meta(await h.call("browser_pdf", { sessionId })).path);
+      const dir = join(first, "..", "..");
+      expect(join(second, "..", "..")).toBe(dir);
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+      const target = join(tmpdir(), `belljar-mcp-host-${process.pid}.pdf`);
+      expect(h.err(await h.call("browser_pdf", { sessionId, outPath: target })).code).toBe(
+        "out_path_outside_root",
+      );
+      rmSync(dir, { recursive: true, force: true });
+    } finally {
+      await h.handler.close();
+    }
+  });
+});
+
+describe("MCP cancellation is scoped per client", () => {
+  test("client A cancelling JSON-RPC id 7 cannot stop client B's id 7", async () => {
+    const started: string[] = [];
+    const tool = (scope: string) => ({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "browser_agent_run", arguments: { sessionId: scope, goal: "g" } },
+    });
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        await req.text();
+        started.push("call");
+        await Bun.sleep(300);
+        return Response.json({ choices: [{ message: { content: '{"done":true,"summary":"ok"}' } }] });
+      },
+    });
+    const model = createOpenAICompatibleModel({ baseUrl: `http://127.0.0.1:${server.port}/v1`, model: "m" });
+    const h = harness({ createBrowser: fileBrowser({}), model, env: {} });
+    try {
+      const open = async (scope: string) =>
+        JSON.parse(
+          (
+            (await h.handler.handle(
+              {
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: { name: "browser_open", arguments: { url: "https://a.test/", allow: ["*"] } },
+              },
+              scope,
+            )) as Reply
+          ).result?.content?.[0]?.text ?? "{}",
+        ).sessionId as string;
+      const [sa, sb] = [await open("A"), await open("B")];
+      const runA = h.handler.handle(
+        { ...tool("A"), params: { name: "browser_agent_run", arguments: { sessionId: sa, goal: "g" } } },
+        "A",
+      ) as Promise<Reply>;
+      const runB = h.handler.handle(
+        { ...tool("B"), params: { name: "browser_agent_run", arguments: { sessionId: sb, goal: "g" } } },
+        "B",
+      ) as Promise<Reply>;
+      while (started.length < 2) await Bun.sleep(10);
+      await h.handler.handle(
+        {
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 7, reason: "a_cancelled" },
+        },
+        "A",
+      );
+      const status = async (p: Promise<Reply>) =>
+        JSON.parse((await p).result?.content?.[0]?.text ?? "{}").status;
+      expect([await status(runA), await status(runB)]).toEqual(["stopped", "completed"]);
+    } finally {
+      await h.handler.close();
+      server.stop(true);
+    }
+  });
+});
+
+test("both absolute output root spellings create nested files and refuse replacements and escapes", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "mcp-alias-")));
+  const root = join(base, "real");
+  const alias = join(base, "alias");
+  const outside = join(base, "outside");
+  mkdirSync(root);
+  mkdirSync(outside);
+  symlinkSync(root, alias);
+  symlinkSync(root, join(root, "internal"));
+  symlinkSync(outside, join(root, "link"));
+  const h = harness({ createBrowser: fileBrowser({}), outputDir: alias });
+  try {
+    const { sessionId } = h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] }));
+    for (const [index, spelling] of [alias, root].entries()) {
+      for (const tool of ["browser_download", "browser_pdf"]) {
+        const save = (outPath: string) =>
+          h.call(tool, { sessionId, outPath, ...(tool === "browser_download" ? { filename: "a.txt" } : {}) });
+        const name = join(String(index), tool, "file");
+        const path = join(spelling, name);
+        expect(h.meta(await save(path)).path).toBe(join(root, name));
+        expect(h.err(await save(path)).code).toBe("out_path_exists");
+        expect(readFileSync(path, "utf8")).toBe(
+          tool === "browser_download" ? "bytes of a.txt" : "%PDF-1.4 fake",
+        );
+        for (const link of ["link", "internal"]) {
+          expect(h.err(await save(join(spelling, link, "fresh", name))).code).toBe("out_path_outside_root");
+        }
+      }
+    }
+    expect(readdirSync(outside)).toEqual([]);
+  } finally {
+    await h.handler.close();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+const initialize = {
+  jsonrpc: "2.0",
+  id: 1,
+  method: "initialize",
+  params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+};
+const ping = { jsonrpc: "2.0", id: 7, method: "ping" };
+const cancel = {
+  jsonrpc: "2.0",
+  method: "notifications/cancelled",
+  params: { requestId: 7, reason: "client_cancelled" },
+};
+
+async function loopback() {
+  const ready = Promise.withResolvers<number>();
+  const stop = Promise.withResolvers<void>();
+  const signals: AbortSignal[] = [];
+  let started = Promise.withResolvers<void>();
+  const h = harness({
+    createBrowser: fileBrowser({}),
+    env: {},
+    model: {
+      id: "waiting",
+      async complete(_messages, signal) {
+        if (!signal) throw new Error("missing model cancellation signal");
+        signals.push(signal);
+        started.resolve();
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+        throw new Error("interrupted");
+      },
+    },
+  });
+  const done = serveHttp(
+    h.handler,
+    { host: "127.0.0.1", port: 0, allowedHosts: [], token: null, onListening: ready.resolve },
+    stop.promise,
+  );
+  const port = await Promise.race([
+    ready.promise,
+    done.then(() => {
+      throw new Error("server stopped before listening");
+    }),
+  ]);
+  const request = (message: unknown, scope?: string) =>
+    fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: message === null ? "DELETE" : "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(scope !== undefined ? { "Mcp-Session-Id": scope } : {}),
+      },
+      body: message === null ? undefined : JSON.stringify(message),
+      signal: AbortSignal.timeout(3000),
+    });
+  const init = async () => {
+    const response = await request(initialize);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ id: 1, result: { protocolVersion: "2025-03-26" } });
+    const id = response.headers.get("Mcp-Session-Id");
+    if (!id) throw new Error("initialize returned no session");
+    return id;
   };
-  const err = (r: Reply): { code: string; message: string } => {
-    expect(r.result?.isError).toBe(true);
-    return (JSON.parse(r.result?.content?.[0]?.text ?? "{}") as { error: { code: string; message: string } })
-      .error;
+  const run = async (scope: string) => {
+    const tool = (id: number, name: string, args: unknown) =>
+      request({ jsonrpc: "2.0", method: "tools/call", id, params: { name, arguments: args } }, scope);
+    const open = await tool(2, "browser_open", { url: "https://a.test/", allow: ["*"] });
+    const { sessionId } = h.meta((await open.json()) as Reply);
+    started = Promise.withResolvers<void>();
+    const result = tool(7, "browser_agent_run", { sessionId, goal: "wait" }).then(async (r) =>
+      h.meta((await r.json()) as Reply),
+    );
+    const settled = result.then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error }),
+    );
+    await Promise.race([
+      started.promise,
+      settled.then(() => {
+        throw new Error("agent exited before model call");
+      }),
+    ]);
+    return { result, settled };
   };
-  const tools = async () => (await rpc("tools/list")).result?.tools ?? [];
-  return { log, handler, rpc, call, meta, err, tools };
+  const shutdown = async () => {
+    stop.resolve();
+    await done;
+  };
+  return {
+    request,
+    init,
+    run,
+    signals,
+    shutdown,
+    close: async () => {
+      await shutdown();
+      await h.handler.close();
+    },
+  };
 }
 
-describe("MCP step ops (fake browser)", () => {
-  test("hover, back, forward, upload, and secret fill parse into exact ActionSteps", async () => {
-    const h = harness();
-    try {
-      const sessionId = String(
-        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
-      );
-      const steps = [
-        { op: "hover", target: "@e1" },
-        { op: "back" },
-        { op: "forward", timeoutMs: 500 },
-        { op: "upload", target: "@e2", files: ["/tmp/uploads/a.txt"] },
-        { op: "fill", target: "@e2", secret: "work_email" },
-        { op: "type", target: "@e2", text: "hi", delayMs: 5 },
-      ];
-      h.meta(await h.call("browser_act", { sessionId, steps }));
-      expect(h.log.runs[0]?.steps).toEqual(steps);
-
-      const bad = async (step: unknown): Promise<string> =>
-        h.err(await h.call("browser_act", { sessionId, steps: [step] })).message;
-      expect(await bad({ op: "upload", target: "@e2", files: [] })).toContain("files");
-      expect(await bad({ op: "upload", target: "@e2" })).toContain("files");
-      expect(await bad({ op: "fill", target: "@e2", value: "x", secret: "s" })).toContain("exactly one");
-      expect(await bad({ op: "fill", target: "@e2" })).toContain("exactly one");
-      expect(await bad({ op: "hover", target: "@e1", files: ["/x"] })).toContain('unknown field "files"');
-      expect(await bad({ op: "back", target: "@e1" })).toContain('unknown field "target"');
-      expect(await bad({ op: "hover" })).toContain("target is required");
-      expect(h.log.runs).toHaveLength(1);
-    } finally {
-      await h.handler.close();
+test("HTTP issues a session only for successful initialization and refuses missing, stale and unknown IDs", async () => {
+  const server = await loopback();
+  let id: string;
+  try {
+    const { request } = server;
+    for (const message of [
+      { ...initialize, jsonrpc: "1.0" },
+      { ...initialize, id: null },
+      { jsonrpc: "2.0", method: "initialize" },
+      [initialize, ping],
+    ]) {
+      const invalid = await request(message);
+      expect(invalid.headers.has("Mcp-Session-Id")).toBe(false);
+      expect(invalid.status).toBe(400);
     }
-  });
-
-  test("step schema documents every op and hides eval unless --allow-eval", async () => {
-    for (const allowEval of [false, true]) {
-      const h = harness({ allowEval });
-      const act = (await h.tools()).find((t) => t.name === "browser_act");
-      if (!act) throw new Error("browser_act missing");
-      const item = (act.inputSchema.properties as { steps: { items: Record<string, unknown> } }).steps.items;
-      const ops = (item.properties as { op: { enum: string[] } }).op.enum;
-      expect(ops).toEqual(
-        expect.arrayContaining([
-          "click",
-          "hover",
-          "fill",
-          "type",
-          "press",
-          "select",
-          "scroll",
-          "back",
-          "forward",
-          "upload",
-          "waitFor",
-          "extract",
-          "goto",
-        ]),
-      );
-      expect(ops.includes("eval")).toBe(allowEval);
-      expect(Object.keys(item.properties as object)).toContain("secret");
-      expect(Object.keys(item.properties as object).includes("fn")).toBe(allowEval);
-      expect(String(item.description)).toContain("upload: target (file input) + files");
-      expect(item.additionalProperties).toBe(false);
-      await h.handler.close();
-    }
-  });
+    expect((await request(ping, "unknown")).status).toBe(404);
+    expect((await request({ ...ping, method: "tools/call" })).status).toBe(400);
+    expect((await request(cancel)).status).toBe(400);
+    expect((await request(null)).status).toBe(400);
+    id = await server.init();
+    expect((await request(initialize, id)).status).toBe(400);
+    expect((await request(ping, id)).status).toBe(200);
+    expect((await request(null, id)).status).toBe(204);
+    expect((await request(ping, id)).status).toBe(404);
+    expect((await request(null, id)).status).toBe(404);
+    id = await server.init();
+  } finally {
+    await server.close();
+  }
+  const restarted = await loopback();
+  try {
+    expect((await restarted.request(ping, id)).status).toBe(404);
+  } finally {
+    await restarted.close();
+  }
 });
 
-describe("MCP results (fake browser)", () => {
-  test("snapshot tree is a raw text block after compact metadata; TTL defaults to 5 minutes", async () => {
-    const h = harness();
-    try {
-      const openReply = await h.call("browser_open", { url: "https://a.test/", allow: ["https://a.test"] });
-      expect(h.log.opens[0]?.ttlMs).toBe(DEFAULT_MCP_TTL_MS);
-      expect(DEFAULT_MCP_TTL_MS).toBe(300_000);
-      expect(openReply.result?.content).toHaveLength(2);
-      expect(openReply.result?.content?.[1]).toEqual({ type: "text", text: TREE });
-      const opened = h.meta(openReply);
-      expect(opened).not.toHaveProperty("tree");
-      expect(opened.treeChars).toBe(TREE.length);
-      expect(opened.expiresInMs as number).toBeGreaterThan(DEFAULT_MCP_TTL_MS - 5_000);
-      expect(opened.expiresInMs as number).toBeLessThanOrEqual(DEFAULT_MCP_TTL_MS);
-      const sessionId = String(opened.sessionId);
-
-      const snap = await h.call("browser_snapshot", { sessionId });
-      expect(snap.result?.content?.[1]?.text).toBe(TREE);
-      expect(h.meta(snap)).toMatchObject({ snapshotId: 1, diffMode: "full", refCount: 2 });
-
-      const search = await h.call("browser_snapshot", { sessionId, search: "hi" });
-      expect(search.result?.content?.[1]?.text).toBe('button @e1 "Say \\"hi\\""');
-      expect(h.meta(search)).toMatchObject({ matchedLines: 1 });
-      expect(h.meta(search)).not.toHaveProperty("matchText");
-
-      const acted = await h.call("browser_act", { sessionId, steps: [{ op: "click", target: "@e1" }] });
-      expect(acted.result?.content?.[1]?.text).toBe(DIFF_TREE);
-      expect(h.meta(acted).snapshot).toEqual({ snapshotId: 2, diffMode: "diff" });
-
-      const sessions = h.meta(await h.call("browser_sessions", {})) as unknown as Array<
-        Record<string, unknown>
-      >;
-      expect(sessions[0]?.expiresInMs as number).toBeGreaterThan(0);
-    } finally {
-      await h.handler.close();
-    }
-  });
-
-  test("tool errors are structured { error: { code, message } } JSON", async () => {
-    const h = harness();
-    try {
-      expect(h.err(await h.call("browser_snapshot", { sessionId: "nope" }))).toMatchObject({
-        code: "unknown_session",
-        message: expect.stringContaining("Unknown sessionId"),
-      });
-      expect(h.err(await h.call("browser_open", { url: "https://a.test/" })).code).toBe("invalid_arguments");
-      expect(
-        h.err(await h.call("browser_open", { url: "http://127.0.0.1:1/", allow: ["http://127.0.0.1:1"] }))
-          .code,
-      ).toBe("loopback_refused");
-    } finally {
-      await h.handler.close();
-    }
-  });
-
-  test("browser_tabs lists, opens, switches, and closes tabs", async () => {
-    const h = harness();
-    try {
-      const sessionId = String(
-        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
-      );
-      const listed = h.meta(await h.call("browser_tabs", { sessionId }));
-      expect((listed.tabs as unknown[]).length).toBe(1);
-      const created = h.meta(
-        await h.call("browser_tabs", { sessionId, action: "new", url: "https://a.test/2" }),
-      );
-      expect((created.tabs as unknown[]).length).toBe(2);
-      h.meta(await h.call("browser_tabs", { sessionId, action: "switch", targetId: "t2" }));
-      h.meta(await h.call("browser_tabs", { sessionId, action: "close", targetId: "t2" }));
-      expect(h.err(await h.call("browser_tabs", { sessionId, action: "close" })).message).toContain(
-        "targetId",
-      );
-      expect(h.log.tabCalls.filter((c) => c !== "list")).toEqual([
-        "new:https://a.test/2",
-        "switch:t2",
-        "close:t2",
-      ]);
-    } finally {
-      await h.handler.close();
-    }
-  });
-});
-
-describe("MCP operator --allow ceiling (fake browser)", () => {
-  test("browser_open inherits the ceiling, may narrow it, and cannot widen it", async () => {
-    const h = harness({ allowCeiling: ["https://a.test/", "https://b.test"] });
-    try {
-      const open = (await h.tools()).find((t) => t.name === "browser_open");
-      expect(open?.inputSchema.required).toEqual(["url"]);
-      h.meta(await h.call("browser_open", { url: "https://a.test/" }));
-      expect(h.log.opens[0]?.allow).toEqual(["https://a.test", "https://b.test"]);
-      h.meta(await h.call("browser_open", { url: "https://b.test/", allow: ["https://b.test"] }));
-      expect(h.log.opens[1]?.allow).toEqual(["https://b.test"]);
-      const widened = h.err(
-        await h.call("browser_open", { url: "https://c.test/", allow: ["https://c.test"] }),
-      );
-      expect(widened.code).toBe("allow_outside_ceiling");
-      expect(h.err(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).code).toBe(
-        "allow_outside_ceiling",
-      );
-      expect(h.log.opens).toHaveLength(2);
-    } finally {
-      await h.handler.close();
-    }
-
-    const pub = harness({ allowCeiling: ["*"] });
-    try {
-      pub.meta(await pub.call("browser_open", { url: "https://c.test/", allow: ["https://c.test"] }));
-      pub.meta(await pub.call("browser_open", { url: "https://c.test/" }));
-      expect(pub.log.opens.map((o) => o.allow)).toEqual([["https://c.test"], ["*"]]);
-    } finally {
-      await pub.handler.close();
-    }
-  });
-
-  test("without a ceiling, allow stays required", async () => {
-    const h = harness();
-    try {
-      const open = (await h.tools()).find((t) => t.name === "browser_open");
-      expect(open?.inputSchema.required).toEqual(["url", "allow"]);
-    } finally {
-      await h.handler.close();
-    }
-  });
-});
-
-describe("MCP session-namespaced dynamic tools (fake browser)", () => {
-  test("two sessions on the same site get distinct <sessionId>__ tools that route to their own session", async () => {
-    const h = harness({ allowDynamicMutations: true }, { forms: true, api: true });
-    try {
-      const a = String(
-        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
-      );
-      const b = String(
-        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
-      );
-      expect(a).not.toBe(b);
-      const names = (await h.tools()).map((t) => t.name).filter((n) => n.includes("__"));
-      expect(names.sort()).toEqual(
-        [`${a}__add_item`, `${a}__get_api_items`, `${b}__add_item`, `${b}__get_api_items`].sort(),
-      );
-      for (const n of names) expect(n).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
-
-      h.meta(await h.call(`${b}__add_item`, { title: "x" }));
-      h.meta(await h.call(`${a}__add_item`, { title: "y" }));
-      expect(h.log.runs.map((r) => r.session)).toEqual([2, 1]);
-
-      h.meta(await h.call("browser_close", { sessionId: a }));
-      expect((await h.call(`${a}__add_item`, { title: "z" })).error?.code).toBe(-32602);
-      expect((await h.tools()).map((t) => t.name)).toContain(`${b}__add_item`);
-    } finally {
-      await h.handler.close();
-    }
-  });
-});
-
-describe("belljar mcp --print-config and --allow validation", () => {
-  const cli = (...args: string[]) =>
-    spawnSync(process.execPath, [CLI_ENTRY, "mcp", ...args], { encoding: "utf8", timeout: 10_000 });
-
-  test("prints a ready-to-paste mcpServers snippet with absolute bun and cli.ts paths", () => {
-    const res = cli("--print-config", "--allow", "https://a.test", "--allow-eval");
-    expect(res.status).toBe(0);
-    const config = JSON.parse(res.stdout) as { mcpServers: { belljar: { command: string; args: string[] } } };
-    expect(config.mcpServers.belljar.command).toBe(process.execPath);
-    expect(config.mcpServers.belljar.args).toEqual([
-      CLI_ENTRY,
-      "mcp",
-      "--allow",
-      "https://a.test",
-      "--allow-eval",
-    ]);
-  });
-
-  test("rejects --print-config with --http and bad or unflagged loopback --allow entries", () => {
-    expect(cli("--print-config", "--http").status).toBe(1);
-    const bad = cli("--print-config", "--allow", "ftp://x.test");
-    expect(bad.status).toBe(1);
-    expect(bad.stderr).toContain("Invalid --allow");
-    const loop = cli("--print-config", "--allow", "http://127.0.0.1:9");
-    expect(loop.status).toBe(1);
-    expect(loop.stderr).toContain("--allow-loopback-egress");
-    expect(cli("--print-config", "--allow", "http://127.0.0.1:9", "--allow-loopback-egress").status).toBe(0);
-  });
-
-  test("wires stealth, persona, and humanize through MCP server defaults, browser_open, browser_act, and --print-config", async () => {
-    const h = harness({ defaultStealth: { stealth: true } });
-    try {
-      const opened = h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] }));
-      expect(h.log.opens[0]).toMatchObject({ persona: "auto", humanize: true });
-      expect(opened.persona).toEqual({ id: "fake-desktop:de", preset: "desktop", geo: "DE" });
-
-      const sessionId = String(opened.sessionId);
-      h.meta(
-        await h.call("browser_act", {
-          sessionId,
-          steps: [{ op: "click", target: "@e1" }],
-          humanize: { speed: 1.8, seed: 42 },
-        }),
-      );
-      expect(h.log.runs[0]?.options).toMatchObject({ humanize: { speed: 1.8, seed: 42 } });
-
-      // Explicit per-call stealth/persona overrides server defaults.
-      h.meta(
-        await h.call("browser_open", {
-          url: "https://a.test/",
-          allow: ["*"],
-          persona: { preset: "desktop", geo: "DE", seed: "s1" },
-          humanize: false,
-        }),
-      );
-      expect(h.log.opens[1]).toMatchObject({
-        persona: { preset: "desktop", geo: "DE", seed: "s1" },
-        humanize: false,
-      });
-
-      // Invalid persona preset or humanize speed fails with structured invalid_arguments.
-      expect(
-        h.err(await h.call("browser_open", { url: "https://a.test/", allow: ["*"], persona: "bogus" })).code,
-      ).toBe("invalid_arguments");
-      expect(
-        h.err(
-          await h.call("browser_act", {
-            sessionId,
-            steps: [{ op: "click", target: "@e1" }],
-            humanize: { speed: 99 },
-          }),
-        ).code,
-      ).toBe("invalid_arguments");
-    } finally {
-      await h.handler.close();
-    }
-
-    const res = cli("--print-config", "--allow", "*", "--stealth", "--geo", "DE", "--humanize-speed", "1.5");
-    expect(res.status).toBe(0);
-    const config = JSON.parse(res.stdout) as { mcpServers: { belljar: { args: string[] } } };
-    expect(config.mcpServers.belljar.args).toEqual(
-      expect.arrayContaining(["--stealth", "--geo", "DE", "--humanize-speed", "1.5"]),
+test("HTTP rejects duplicate active IDs and cancels the two clients' id 7 independently", async () => {
+  const server = await loopback();
+  try {
+    const [a, b] = await Promise.all([server.init(), server.init()]);
+    expect(a).not.toBe(b);
+    const first = await server.run(a);
+    const second = await server.run(b);
+    const duplicate = await server.request(
+      { ...ping, method: "tools/call", params: { name: "browser_sessions", arguments: {} } },
+      a,
     );
-  });
+    expect(await duplicate.json()).toMatchObject({ id: 7, error: { code: -32600 } });
+    expect((await server.request(cancel, a)).status).toBe(202);
+    expect(await first.result).toMatchObject({ status: "stopped", error: { message: "client_cancelled" } });
+    expect(server.signals.map((s) => s.aborted)).toEqual([true, false]);
+    expect(await (await server.request(ping, a)).json()).toEqual({ jsonrpc: "2.0", id: 7, result: {} });
+    expect((await server.request(cancel, b)).status).toBe(202);
+    expect(await second.result).toMatchObject({ status: "stopped", error: { message: "client_cancelled" } });
+  } finally {
+    await server.close();
+  }
+});
+
+test("HTTP DELETE aborts only its scope and transport shutdown aborts outstanding work", async () => {
+  const server = await loopback();
+  try {
+    const [a, b] = await Promise.all([server.init(), server.init()]);
+    const first = await server.run(a);
+    const second = await server.run(b);
+    expect((await server.request(null, a)).status).toBe(204);
+    expect(await first.result).toMatchObject({ status: "stopped", error: { message: "session_closed" } });
+    expect(server.signals.map((s) => s.aborted)).toEqual([true, false]);
+    expect((await server.request(cancel, a)).status).toBe(404);
+    await server.shutdown();
+    expect(server.signals.map((s) => s.aborted)).toEqual([true, true]);
+    await second.settled;
+  } finally {
+    await server.close();
+  }
+});
+
+test("HTTP idle expiry leaves a running request reachable for cancellation", async () => {
+  const server = await loopback();
+  try {
+    const idle = await server.init();
+    const active = await server.init();
+    const run = await server.run(active);
+    setSystemTime(new Date(Date.now() + 31 * 60_000));
+    expect((await server.request(ping, idle)).status).toBe(404);
+    expect((await server.request(cancel, active)).status).toBe(202);
+    expect(await run.result).toMatchObject({ status: "stopped" });
+  } finally {
+    setSystemTime();
+    await server.close();
+  }
 });

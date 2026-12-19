@@ -13,11 +13,18 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { HTTP_V1_ROUTES } from "@belljar/contracts";
-import { isProcessAlive } from "@belljar/engine";
+import { isProcessAlive, isProcessGroupAlive, signalProcessGroup } from "@belljar/engine";
 import { validateRemoteEndpointUrl } from "@belljar/sdk";
+import {
+  buildLocalDaemonStartArgs,
+  cleanLocalDaemonEnv,
+  LOCAL_DAEMON_SPEC,
+  resolveLocalDaemonIdleShutdownMs,
+  resolveLocalDaemonRuntimeDir,
+} from "./local-daemon-gen.ts";
+import { resolveSelfInvocation } from "./self-exec.ts";
 
 export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
@@ -55,6 +62,10 @@ export interface BrowseSessionCursor {
   deadlineMs: number;
   latestSnapshotId: number;
   humanInteractionSeq: number;
+  /** Writer turn last observed; acts carry it so a turn someone else took refuses before input. */
+  turn?: number;
+  /** Opened with `--read-only` egress: only GET/HEAD/OPTIONS leave the browser. */
+  readOnly?: boolean;
   pendingOp?: {
     key: string;
     hash: string;
@@ -71,11 +82,7 @@ export interface ResolvedBrowseEndpoint {
 }
 
 export function resolveRuntimeDir(): string {
-  const override = process.env.BELLJAR_RUNTIME_DIR?.trim();
-  if (override) return override;
-  const xdg = process.env.XDG_RUNTIME_DIR?.trim();
-  if (xdg) return join(xdg, "belljar");
-  return join(homedir(), ".belljar", "run");
+  return resolveLocalDaemonRuntimeDir();
 }
 
 function ensurePrivateDir(dir: string): void {
@@ -84,6 +91,14 @@ function ensurePrivateDir(dir: string): void {
     chmodSync(dir, 0o700);
   } catch {
     // ignore on platforms without posix chmod
+  }
+}
+
+function removeIfPresent(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // Cleanup is best effort, including on platforms that lock open files.
   }
 }
 
@@ -127,7 +142,7 @@ export async function withFileLock<T>(lockPath: string, timeoutMs: number, fn: (
       } catch {
         // retry
       }
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, LOCAL_DAEMON_SPEC.lockRetryMs));
     }
   }
 
@@ -143,11 +158,7 @@ export async function withFileLock<T>(lockPath: string, timeoutMs: number, fn: (
     } catch {
       // ignore
     }
-    try {
-      rmSync(lockPath, { force: true });
-    } catch {
-      // ignore
-    }
+    removeIfPresent(lockPath);
   }
 }
 
@@ -223,11 +234,7 @@ export function writePendingCreateCursor(
   if (existsSync(bearerPath)) {
     const live = readSessionCursor(runtimeDir, sessionName);
     if (!live || live.cursor.deadlineMs <= Date.now()) {
-      try {
-        rmSync(bearerPath, { force: true });
-      } catch {
-        // ignore
-      }
+      removeIfPresent(bearerPath);
     }
   }
   writeAtomicPrivateFile(cursorPath, `${JSON.stringify({ pendingCreate }, null, 2)}\n`);
@@ -251,17 +258,9 @@ export function clearPendingCreateCursor(runtimeDir: string, sessionName: string
       // corrupt cursor file, safe to remove
     }
   }
-  try {
-    rmSync(cursorPath, { force: true });
-  } catch {
-    // ignore
-  }
+  removeIfPresent(cursorPath);
   if (existsSync(bearerPath)) {
-    try {
-      rmSync(bearerPath, { force: true });
-    } catch {
-      // ignore
-    }
+    removeIfPresent(bearerPath);
   }
 }
 
@@ -280,16 +279,8 @@ export function writeSessionCursor(
 
 export function clearSessionCursor(runtimeDir: string, sessionName: string): void {
   const { cursorPath, bearerPath } = sessionCursorPaths(runtimeDir, sessionName);
-  try {
-    rmSync(cursorPath, { force: true });
-  } catch {
-    // ignore
-  }
-  try {
-    rmSync(bearerPath, { force: true });
-  } catch {
-    // ignore
-  }
+  removeIfPresent(cursorPath);
+  removeIfPresent(bearerPath);
 }
 
 /** Every saved session under the runtime dir, live or not; never reads bearer contents. */
@@ -322,7 +313,7 @@ export interface LocalDaemonStatus {
 }
 
 export async function localDaemonStatus(runtimeDir: string): Promise<LocalDaemonStatus> {
-  const locatorPath = join(runtimeDir, "daemon.json");
+  const locatorPath = join(runtimeDir, LOCAL_DAEMON_SPEC.locatorFile);
   if (!existsSync(locatorPath)) return { running: false, stale: false, locator: null };
   let locator: LocalDaemonLocator;
   try {
@@ -340,35 +331,43 @@ export async function localDaemonStatus(runtimeDir: string): Promise<LocalDaemon
  */
 export async function stopLocalDaemon(
   runtimeDir: string,
-  graceMs = 5_000,
+  graceMs: number = LOCAL_DAEMON_SPEC.stopGraceMs,
 ): Promise<{ stopped: boolean; pid?: number; forced?: boolean; stale: boolean }> {
   ensurePrivateDir(runtimeDir);
-  return withFileLock(join(runtimeDir, "daemon.lock"), 10_000, async () => {
-    const status = await localDaemonStatus(runtimeDir);
-    const clear = (): void => {
-      rmSync(join(runtimeDir, "daemon.json"), { force: true });
-      for (const { name, cursor } of listSessionCursors(runtimeDir)) {
-        if (cursor.isLocalDaemon) clearSessionCursor(runtimeDir, name);
+  return withFileLock(
+    join(runtimeDir, LOCAL_DAEMON_SPEC.lockFile),
+    LOCAL_DAEMON_SPEC.lockTimeoutMs,
+    async () => {
+      const status = await localDaemonStatus(runtimeDir);
+      const clear = (): void => {
+        rmSync(join(runtimeDir, LOCAL_DAEMON_SPEC.locatorFile), { force: true });
+        for (const { name, cursor } of listSessionCursors(runtimeDir)) {
+          if (cursor.isLocalDaemon) clearSessionCursor(runtimeDir, name);
+        }
+      };
+      if (!status.running || !status.locator) {
+        if (status.stale) clear();
+        return { stopped: false, stale: status.stale };
       }
-    };
-    if (!status.running || !status.locator) {
-      if (status.stale) clear();
-      return { stopped: false, stale: status.stale };
-    }
-    const { pid } = status.locator;
-    process.kill(pid, "SIGTERM");
-    const deadline = Date.now() + graceMs;
-    while (Date.now() < deadline && isProcessAlive(pid)) await new Promise((r) => setTimeout(r, 50));
-    const forced = isProcessAlive(pid);
-    if (forced) {
-      process.kill(pid, "SIGKILL");
-      // SIGKILL is delivered asynchronously: wait until the PID is gone so callers never observe it alive.
-      const killDeadline = Date.now() + 2_000;
-      while (Date.now() < killDeadline && isProcessAlive(pid)) await new Promise((r) => setTimeout(r, 25));
-    }
-    clear();
-    return { stopped: true, pid, forced, stale: false };
-  });
+      const { pid } = status.locator;
+      process.kill(pid, "SIGTERM");
+      const deadline = Date.now() + graceMs;
+      while (Date.now() < deadline && (isProcessAlive(pid) || isProcessGroupAlive(pid))) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const forced = isProcessAlive(pid) || isProcessGroupAlive(pid);
+      if (forced) {
+        signalProcessGroup(pid, "SIGKILL");
+        // SIGKILL is delivered asynchronously: wait until the process group is gone so callers never observe it alive.
+        const killDeadline = Date.now() + 2_000;
+        while (Date.now() < killDeadline && (isProcessAlive(pid) || isProcessGroupAlive(pid))) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+      clear();
+      return { stopped: true, pid, forced, stale: false };
+    },
+  );
 }
 
 async function isDaemonHealthy(url: string): Promise<boolean> {
@@ -407,18 +406,13 @@ export async function resolveOrStartBrowseEndpoint(options: {
 
   const runtimeDir = options.runtimeDir ?? resolveRuntimeDir();
   ensurePrivateDir(runtimeDir);
-  const locatorPath = join(runtimeDir, "daemon.json");
-  const keyPath = join(runtimeDir, "daemon.key");
-  const journalPath = join(runtimeDir, "daemon-journal.sqlite");
-  const lockPath = join(runtimeDir, "daemon.lock");
+  const locatorPath = join(runtimeDir, LOCAL_DAEMON_SPEC.locatorFile);
+  const keyPath = join(runtimeDir, LOCAL_DAEMON_SPEC.keyFile);
+  const journalPath = join(runtimeDir, LOCAL_DAEMON_SPEC.journalFile);
+  const lockPath = join(runtimeDir, LOCAL_DAEMON_SPEC.lockFile);
+  const idleShutdownMs = resolveLocalDaemonIdleShutdownMs(options.idleShutdownMs);
 
-  const envIdle = process.env.BELLJAR_DAEMON_IDLE_MS
-    ? Number.parseInt(process.env.BELLJAR_DAEMON_IDLE_MS, 10)
-    : undefined;
-  const idleShutdownMs =
-    options.idleShutdownMs ?? (envIdle && Number.isFinite(envIdle) && envIdle > 0 ? envIdle : 60_000);
-
-  return withFileLock(lockPath, 10_000, async () => {
+  return withFileLock(lockPath, LOCAL_DAEMON_SPEC.lockTimeoutMs, async () => {
     // Check if an existing private local daemon is alive and healthy
     if (existsSync(locatorPath) && existsSync(keyPath)) {
       try {
@@ -437,47 +431,32 @@ export async function resolveOrStartBrowseEndpoint(options: {
       }
     }
 
-    // Generate private bootstrap credential (stored 0600 on disk, never passed on argv!)
-    const apiKey = `belljar_local_${randomBytes(24).toString("base64url")}`;
-    writeAtomicPrivateFile(keyPath, `${apiKey}\n`);
-    try {
-      rmSync(locatorPath, { force: true });
-    } catch {
-      // ignore
+    // Private bootstrap credential (0600 on disk, never on argv). Reused across restarts: session owners that
+    // outlived the previous daemon still authenticate with it.
+    let apiKey = existsSync(keyPath) ? readFileSync(keyPath, "utf8").trim() : "";
+    if (!apiKey) {
+      apiKey = `belljar_local_${randomBytes(24).toString("base64url")}`;
+      writeAtomicPrivateFile(keyPath, `${apiKey}\n`);
     }
+    removeIfPresent(locatorPath);
 
-    const cliEntry = resolve(import.meta.dir, "./cli.ts");
-    const child = spawn(
-      process.execPath,
-      [
-        cliEntry,
-        "daemon",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "0",
-        "--backend",
-        "local",
-        "--allow-loopback-egress",
-        "--warm-pool",
-        "0",
-        "--idle-shutdown-ms",
-        String(idleShutdownMs),
-        "--api-key-file",
+    const { command, args } = resolveSelfInvocation(
+      buildLocalDaemonStartArgs({
+        idleShutdownMs,
         keyPath,
-        "--locator-file",
         locatorPath,
-        "--journal-db",
         journalPath,
-      ],
-      {
-        detached: true,
-        stdio: "ignore",
-      },
+        allowLoopbackEgress: true,
+      }),
     );
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: "ignore",
+      env: cleanLocalDaemonEnv(),
+    });
     child.unref();
 
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + LOCAL_DAEMON_SPEC.startupTimeoutMs;
     while (Date.now() < deadline) {
       if (existsSync(locatorPath)) {
         try {
@@ -494,7 +473,7 @@ export async function resolveOrStartBrowseEndpoint(options: {
           // retry
         }
       }
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, LOCAL_DAEMON_SPEC.startupPollMs));
     }
 
     try {

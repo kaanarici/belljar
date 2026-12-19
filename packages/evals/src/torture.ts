@@ -5,7 +5,9 @@ import { startEvalFixtureCluster } from "./fixtures.ts";
 import type { TortureContext } from "./torture/context.ts";
 import { TIER1_SCENARIOS } from "./torture/scenarios/index.ts";
 
-export const EXPECTED_TIER1_SCENARIO_IDS: readonly number[] = TIER1_SCENARIOS.map((s) => s.id);
+export const EXPECTED_TIER1_SCENARIO_IDS: readonly number[] = Object.freeze([
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+]);
 
 export interface ScenarioResult {
   id: number;
@@ -29,10 +31,20 @@ export interface TortureEvalReport {
   scenarios: ScenarioResult[];
 }
 
+function validResult(s: ScenarioResult) {
+  return (
+    s.passed === true &&
+    s.error === undefined &&
+    Number.isFinite(s.durationMs) &&
+    s.durationMs > 0 &&
+    s.name.trim() !== "" &&
+    s.detail.trim() !== ""
+  );
+}
+
 export function evaluateTier1SuiteManifest(
   scenarios: readonly ScenarioResult[],
   leakedPids: readonly number[],
-  expectedScenarioIds: readonly number[] = EXPECTED_TIER1_SCENARIO_IDS,
 ): {
   passed: number;
   total: number;
@@ -42,6 +54,7 @@ export function evaluateTier1SuiteManifest(
   unexpectedScenarioIds: number[];
   allPassed: boolean;
 } {
+  const expectedScenarioIds = EXPECTED_TIER1_SCENARIO_IDS;
   const expectedSet = new Set<number>(expectedScenarioIds);
   const seen = new Set<number>();
   const duplicateScenarioIds: number[] = [];
@@ -54,7 +67,9 @@ export function evaluateTier1SuiteManifest(
   }
 
   const missingScenarioIds = expectedScenarioIds.filter((id) => !seen.has(id));
-  const passed = scenarios.filter((s) => s.passed && expectedSet.has(s.id)).length;
+  const passed = scenarios.filter(
+    (s) => expectedSet.has(s.id) && !duplicateScenarioIds.includes(s.id) && validResult(s),
+  ).length;
   const total = Math.max(expectedScenarioIds.length, scenarios.length);
   const allPassed =
     missingScenarioIds.length === 0 &&
@@ -134,7 +149,7 @@ export async function runTier1TortureSuite(): Promise<TortureEvalReport> {
 
   await new Promise((resolve) => setTimeout(resolve, 100));
   const leakedPids = [...reapedPids, ...browser.liveTrackedPids].filter((pid) => isProcessAlive(pid));
-  const evaluated = evaluateTier1SuiteManifest(scenarios, leakedPids, EXPECTED_TIER1_SCENARIO_IDS);
+  const evaluated = evaluateTier1SuiteManifest(scenarios, leakedPids);
 
   return {
     generatedAt: new Date().toISOString(),
@@ -154,13 +169,16 @@ export function formatTortureMarkdown(report: TortureEvalReport): string {
   const lines: string[] = [
     `# Tier-1 Torture Eval Suite (${report.generatedAt})`,
     `Engine: Chrome ${report.engineVersion} | Passed: ${report.passed}/${report.total} | Duration: ${report.totalDurationMs}ms | Leaked PIDs: ${report.leakedPids.length}`,
+    ...(report.missingScenarioIds.length
+      ? [`Missing scenarios: ${report.missingScenarioIds.join(", ")}`]
+      : []),
     "",
     "| # | Scenario | Status | ms | Detail |",
     "|---|---|---|---:|---|",
   ];
   for (const s of report.scenarios) {
     lines.push(
-      `| ${s.id} | ${s.name} | ${s.passed ? "PASS" : "FAIL"} | ${s.durationMs} | ${s.passed ? s.detail : (s.error ?? "failed")} |`,
+      `| ${s.id} | ${s.name} | ${validResult(s) ? "PASS" : "FAIL"} | ${s.durationMs} | ${validResult(s) ? s.detail : (s.error ?? "failed")} |`,
     );
   }
   return `${lines.join("\n")}\n`;

@@ -1,30 +1,43 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
+import { debuglog } from "node:util";
 import {
+  type AccessAuditLog,
+  CATALOG_MIN_CLIENT_VERSION,
+  CATALOG_VERSION,
   type CreateLease,
+  classifyAnonDenialReason,
   decodeCreateLease,
   type HealthReply,
   HTTP_V1_ROUTES,
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { Server } from "bun";
+import { FleetGraduatedReadService } from "./graduated-reads.ts";
 import { createAdminAuthenticator, type IngressAuthOptions } from "./ingress-auth.ts";
+import { type DirectoryRouter, listDirectory } from "./lease-directory.ts";
 import type { AuthenticatedPrincipal, PlaceResult } from "./node-client.ts";
 import {
   cdpUpgradeData,
   createWsProxy,
   extractBearer,
   forwardLeaseRequest,
+  isAllowedRouterOrigin,
+  isCatalogUnavailableError,
   jsonResponse,
+  logRouterUnexpectedError,
   makeRouterError,
+  makeUnavailableError,
   type RouterWsData,
   readBodyCapped,
+  resolveCdpWsAuth,
   type WsProxyStats,
 } from "./proxy.ts";
+import type { FleetWebhooks } from "./webhook-route.ts";
 
 export const DEFAULT_WS_MAX_PREOPEN_FRAMES = 16;
-export const DEFAULT_WS_MAX_PREOPEN_BYTES = 1024 * 1024;
-export const DEFAULT_WS_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_WS_MAX_PREOPEN_BYTES = 256 * 1024;
+export const DEFAULT_WS_MAX_BUFFERED_BYTES = WIRE_LIMITS.MAX_ROUTER_WS_BUFFERED_BYTES;
 export const DEFAULT_WS_CONNECT_TIMEOUT_MS = 10_000;
 
 export interface FleetRouterMetricsSnapshot {
@@ -37,13 +50,19 @@ export interface FleetRouterMetricsSnapshot {
 }
 
 /** The slice of `FleetRouter` the HTTP/WS front end drives. */
-export interface RouterCore {
+export interface RouterCore extends DirectoryRouter {
+  readonly webhooks?: FleetWebhooks;
   isDraining(): boolean;
   setDraining(draining: boolean): void;
   isHealthy(): Promise<boolean>;
   getMetricsSnapshot(): FleetRouterMetricsSnapshot;
   readonly intentStore: { count(): Promise<number> };
-  readonly pool: { getNodeCapacity(nodeId: string): { readonly bootId: string } | undefined };
+  readonly pool: {
+    getNodeCapacity(nodeId: string): { readonly bootId: string } | undefined;
+    recordEndedLease?(nodeId: string): void;
+    recordTransportFailure?(nodeId: string): void;
+    recordTransportSuccess?(nodeId: string): void;
+  };
   owner(handle: string): { nodeId: string; bootId: string; leaseId: string; origin: URL } | null;
   place(
     actor: AuthenticatedPrincipal,
@@ -51,7 +70,6 @@ export interface RouterCore {
     spec: CreateLease,
     options: { bearerToken: string; waitMs?: number },
   ): Promise<PlaceResult>;
-  buildDaemonAuthHeaders(actor: AuthenticatedPrincipal, rawClientBearer?: string): Record<string, string>;
   close(): Promise<void>;
 }
 
@@ -68,6 +86,10 @@ export interface RouterServeOptions extends IngressAuthOptions {
   maxWsBufferedBytes?: number;
   wsConnectTimeoutMs?: number;
   fetch?: typeof globalThis.fetch;
+  /** Optional I06 access-denial audit logger (authenticated individual records + 10 s anonymous buckets). */
+  auditLog?: AccessAuditLog;
+  /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
+  allowLoopbackGraduatedReads?: boolean;
 }
 
 export interface ServedRouter {
@@ -77,7 +99,11 @@ export interface ServedRouter {
   close(): Promise<void>;
 }
 
-async function formatPrometheusMetrics(router: RouterCore, ws: WsProxyStats): Promise<string> {
+async function formatPrometheusMetrics(
+  router: RouterCore,
+  ws: WsProxyStats,
+  reads: FleetGraduatedReadService,
+): Promise<string> {
   const snap = router.getMetricsSnapshot();
   const ready = await router.isHealthy();
   let intentCount = 0;
@@ -122,6 +148,7 @@ async function formatPrometheusMetrics(router: RouterCore, ws: WsProxyStats): Pr
   for (const [code, count] of ws.closesByCode) {
     lines.push(`belljar_router_ws_closes_total{code="${code}"} ${count}`);
   }
+  lines.push(...reads.formatPrometheusMetrics());
   return `${lines.join("\n")}\n`;
 }
 
@@ -186,6 +213,160 @@ async function parseCreateRequest(
 }
 
 /** Serves the fleet router's public HTTP + CDP WebSocket surface on Bun.serve. */
+function leaseRoute(
+  router: RouterCore,
+  options: RouterServeOptions,
+  authenticateApiKey: (token: string | undefined) => AuthenticatedPrincipal | null,
+  hostname: string,
+  maxBodyBytes: number,
+  fetchFn: typeof globalThis.fetch,
+) {
+  const auditDeny = (reason: string, code: string) => {
+    options.auditLog?.recordAnonymousDenial(classifyAnonDenialReason(reason, code));
+  };
+  return async (req: Request, srv: Server<RouterWsData>, url: URL, requestId: string) => {
+    const path = url.pathname;
+    const pubOrigin = () => {
+      if (options.publicOrigin) return new URL(options.publicOrigin);
+      try {
+        return new URL(req.url);
+      } catch {
+        return new URL(`http://${hostname}:${srv.port}`);
+      }
+    };
+    if (!isAllowedRouterOrigin(req, pubOrigin())) {
+      auditDeny("origin_not_allowed", "forbidden");
+      return makeRouterError(403, "forbidden", requestId, { reason: "origin_not_allowed", retryable: false });
+    }
+    if (router.webhooks && /^\/v1\/webhooks(?:\/|$)/.test(path))
+      return router.webhooks.route(req, requestId, authenticateApiKey);
+    if (req.method === "GET" && path === HTTP_V1_ROUTES.leases)
+      return listDirectory(router, req, url, requestId, authenticateApiKey, fetchFn);
+    const match = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
+    if (!match?.[1]) return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
+    let handle: string;
+    try {
+      handle = decodeURIComponent(match[1]);
+    } catch {
+      auditDeny("invalid_handle", "not_found");
+      return makeRouterError(404, "not_found", requestId, { reason: "invalid_handle" });
+    }
+    const subPath = match[2] ?? "";
+    if (subPath === "/script")
+      return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
+
+    const routed = router.owner(handle);
+    if (!routed) {
+      auditDeny("invalid_or_expired_handle", "not_found");
+      return makeRouterError(404, "not_found", requestId, { reason: "invalid_or_expired_handle" });
+    }
+
+    let authenticatedActor: AuthenticatedPrincipal | null = null;
+    let rawClientBearer: string | undefined;
+    if (subPath === "" && req.method === "DELETE") {
+      rawClientBearer = extractBearer(req);
+      authenticatedActor = authenticateApiKey(rawClientBearer);
+      if (!authenticatedActor) {
+        auditDeny("invalid_api_key", "unauthorized");
+        return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+      }
+    } else if (subPath === "" && req.method === "GET") {
+      rawClientBearer = extractBearer(req);
+      if (!rawClientBearer) {
+        auditDeny("missing_credentials", "unauthorized");
+        return makeRouterError(401, "unauthorized", requestId, { reason: "missing_credentials" });
+      }
+      if (!rawClientBearer.startsWith("belljar_g1_")) {
+        authenticatedActor = authenticateApiKey(rawClientBearer);
+        if (!authenticatedActor) {
+          auditDeny("invalid_api_key", "unauthorized");
+          return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+        }
+      }
+    }
+
+    const knownCap = router.pool.getNodeCapacity(routed.nodeId);
+    const bootEpochChanged = Boolean(knownCap && knownCap.bootId !== routed.bootId);
+
+    if (req.method === "GET" && subPath === "/cdp/ws") {
+      const wsAuth = resolveCdpWsAuth(extractBearer(req), url, hostname);
+      if (!wsAuth.ok) {
+        auditDeny(wsAuth.reason, "unauthorized");
+        return makeRouterError(401, "unauthorized", requestId, { reason: wsAuth.reason });
+      }
+      if (bootEpochChanged)
+        return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
+      if (srv.upgrade(req, { data: cdpUpgradeData(routed, wsAuth.auth) })) return undefined;
+      return makeRouterError(400, "bad_request", requestId, { reason: "websocket_upgrade_required" });
+    }
+
+    const response = await forwardLeaseRequest({
+      req,
+      url,
+      requestId,
+      handle,
+      subPath,
+      owner: routed,
+      daemonAuth: authenticatedActor
+        ? router.buildDaemonAuthHeaders(authenticatedActor, rawClientBearer)
+        : null,
+      bootEpochChanged,
+      maxBodyBytes,
+      fetch: router.webhooks?.observeOps(handle, subPath, fetchFn) ?? fetchFn,
+      publicOrigin: pubOrigin,
+    });
+    const deleted = req.method === "DELETE" && subPath === "";
+    router.webhooks?.observed(handle, response, deleted, authenticatedActor, bootEpochChanged);
+    if (deleted && response.ok) router.pool.recordEndedLease?.(routed.nodeId);
+    return response;
+  };
+}
+function handleIngressError(req: Request, path: string, requestId: string, error: unknown): Response {
+  const isCatalog =
+    req.method === "GET" && (path === HTTP_V1_ROUTES.readyz || path === HTTP_V1_ROUTES.health);
+  if (isCatalog && isCatalogUnavailableError(error)) {
+    debuglog("belljar")(`router: catalog unavailable on ${req.method} ${path}: ${String(error)}`);
+    return makeUnavailableError(requestId, {
+      reason: "intent_store_unavailable",
+      ...(path === HTTP_V1_ROUTES.readyz ? { extra: { ok: false, state: "not_ready" } } : {}),
+    });
+  }
+  logRouterUnexpectedError(req, requestId, error);
+  return makeRouterError(500, "internal_error", requestId, {
+    reason: "unexpected_error",
+    retryable: false,
+  });
+}
+
+function createLeaseHandler(
+  router: RouterCore,
+  authenticateApiKey: (rawToken: string | undefined) => AuthenticatedPrincipal | null,
+  maxBodyBytes: number,
+  auditLog: AccessAuditLog | undefined,
+) {
+  return async (req: Request, url: URL, requestId: string): Promise<Response> => {
+    const bearer = extractBearer(req);
+    const actor = authenticateApiKey(bearer);
+    if (!bearer || !actor) {
+      await req.body?.cancel("unauthorized").catch(() => {});
+      auditLog?.recordAnonymousDenial(
+        classifyAnonDenialReason(bearer ? "invalid_api_key" : "missing_credentials", "unauthorized"),
+      );
+      return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+    }
+    const parsed = await parseCreateRequest(req, url, requestId, maxBodyBytes);
+    if (parsed instanceof Response) return parsed;
+    const result = await router.place(actor, parsed.idempotencyKey, parsed.spec, {
+      bearerToken: bearer,
+      waitMs: parsed.waitMs,
+    });
+    if (!result.ok) return makeRouterError(result.status, result.code, requestId, result);
+    return jsonResponse(result.status, result.reply, requestId, {
+      location: HTTP_V1_ROUTES.lease(result.reply.handle),
+    });
+  };
+}
+
 export function serveFleetRouter(
   router: RouterCore,
   options: RouterServeOptions,
@@ -196,6 +377,7 @@ export function serveFleetRouter(
   const admin = createAdminAuthenticator(options.adminTokens);
   const maxBodyBytes = Math.max(1024, options.maxBodyBytes ?? WIRE_LIMITS.MAX_JSON_INPUT_BYTES);
   const fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const handleCreateLease = createLeaseHandler(router, authenticateApiKey, maxBodyBytes, options.auditLog);
   const ws = createWsProxy({
     maxPreOpenFrames: Math.max(1, options.maxPreOpenFrames ?? DEFAULT_WS_MAX_PREOPEN_FRAMES),
     maxPreOpenBytes: Math.max(1024, options.maxPreOpenBytes ?? DEFAULT_WS_MAX_PREOPEN_BYTES),
@@ -204,170 +386,98 @@ export function serveFleetRouter(
     wsConnectTimeoutMs: Math.max(250, options.wsConnectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS),
   });
 
+  const reads = new FleetGraduatedReadService({
+    targets: () => router.graduatedReadTargets?.() ?? [],
+    authHeaders: (actor, bearer) => router.buildDaemonAuthHeaders(actor, bearer),
+    allowLoopback: options.allowLoopbackGraduatedReads === true,
+    maxBodyBytes,
+    fetch: fetchFn,
+    onTransportFailure: (nodeId) => router.pool.recordTransportFailure?.(nodeId),
+    onTransportSuccess: (nodeId) => router.pool.recordTransportSuccess?.(nodeId),
+  });
+  const routeLease = leaseRoute(router, options, authenticateApiKey, hostname, maxBodyBytes, fetchFn);
   let closed = false;
   const server: Server<RouterWsData> = Bun.serve<RouterWsData>({
     hostname,
     port: requestedPort,
+    development: false,
     async fetch(req, srv) {
       const requestId = randomUUID();
-      const url = new URL(req.url);
-      const path = url.pathname;
+      let path = "";
+      try {
+        const url = new URL(req.url);
+        path = url.pathname;
 
-      // 1. Liveness, readiness, metrics, admin drain, and health probes
-      if (req.method === "GET" && path === HTTP_V1_ROUTES.livez) {
-        return jsonResponse(
-          200,
-          { ok: true, state: router.isDraining() ? "draining" : "healthy" },
-          requestId,
-        );
-      }
-
-      if (req.method === "GET" && path === HTTP_V1_ROUTES.readyz) {
-        const ok = await router.isHealthy();
-        const state = router.isDraining() ? "draining" : ok ? "healthy" : "not_ready";
-        return jsonResponse(ok ? 200 : 503, { ok, state }, requestId);
-      }
-
-      if (req.method === "GET" && path === HTTP_V1_ROUTES.metrics) {
-        return new Response(await formatPrometheusMetrics(router, ws.stats), {
-          status: 200,
-          headers: {
-            "content-type": "text/plain; version=0.0.4; charset=utf-8",
-            "cache-control": "no-store",
-            "x-request-id": requestId,
-          },
-        });
-      }
-
-      if (req.method === "POST" && path === HTTP_V1_ROUTES.adminDrain) {
-        if (!admin.enabled) {
-          return makeRouterError(403, "forbidden", requestId, { reason: "admin_drain_disabled" });
+        // 1. Liveness, readiness, metrics, admin drain, and health probes
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.livez) {
+          const state = router.isDraining() ? "draining" : "healthy";
+          return jsonResponse(200, { ok: true, state }, requestId);
         }
-        if (!admin.verify(extractBearer(req))) {
-          return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_admin_credential" });
-        }
-        router.setDraining(true);
-        return jsonResponse(202, { ok: true, state: "draining" }, requestId);
-      }
 
-      if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
-        const ok = await router.isHealthy();
-        const body: HealthReply = {
-          state: router.isDraining() ? "draining" : ok ? "accepting" : "unhealthy",
-        };
-        return jsonResponse(ok ? 200 : 503, body, requestId);
-      }
-
-      // 2. POST /v1/leases: authenticate at ingress before reading body or touching intentStore.
-      if (req.method === "POST" && path === HTTP_V1_ROUTES.leases) {
-        const bearer = extractBearer(req);
-        const actor = authenticateApiKey(bearer);
-        if (!bearer || !actor) {
-          await req.body?.cancel("unauthorized").catch(() => {});
-          return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
-        }
-        const parsed = await parseCreateRequest(req, url, requestId, maxBodyBytes);
-        if (parsed instanceof Response) return parsed;
-        const result = await router.place(actor, parsed.idempotencyKey, parsed.spec, {
-          bearerToken: bearer,
-          waitMs: parsed.waitMs,
-        });
-        if (!result.ok) {
-          return makeRouterError(result.status, result.code, requestId, {
-            ...(result.reason ? { reason: result.reason } : {}),
-            ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.readyz) {
+          const ok = await router.isHealthy();
+          if (ok) return jsonResponse(200, { ok: true, state: "healthy" }, requestId);
+          const draining = router.isDraining();
+          return makeUnavailableError(requestId, {
+            reason: draining ? "host_draining" : "intent_store_unavailable",
+            extra: { ok: false, state: draining ? "draining" : "not_ready" },
           });
         }
-        return jsonResponse(result.status, result.reply, requestId, {
-          location: HTTP_V1_ROUTES.lease(result.reply.handle),
-        });
-      }
 
-      // 3. Lease-scoped signed handle routes: /v1/leases/:handle[...]
-      const match = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
-      if (!match?.[1]) {
-        return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
-      }
-      let handle: string;
-      try {
-        handle = decodeURIComponent(match[1]);
-      } catch {
-        return makeRouterError(404, "not_found", requestId, { reason: "invalid_handle" });
-      }
-      const subPath = match[2] ?? "";
-
-      // In-daemon /script execution is disabled to prevent multi-tenant daemon OOM;
-      // scripts run caller-side via SDK session.script().
-      if (subPath === "/script") {
-        return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
-      }
-
-      const routed = router.owner(handle);
-      if (!routed) {
-        return makeRouterError(404, "not_found", requestId, { reason: "invalid_or_expired_handle" });
-      }
-
-      // Verify API key at fleet ingress on API-key routes before touching body or forwarding
-      let authenticatedActor: AuthenticatedPrincipal | null = null;
-      let rawClientBearer: string | undefined;
-      if (subPath === "" && req.method === "DELETE") {
-        rawClientBearer = extractBearer(req);
-        authenticatedActor = authenticateApiKey(rawClientBearer);
-        if (!authenticatedActor) {
-          return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.metrics) {
+          return new Response(await formatPrometheusMetrics(router, ws.stats, reads), {
+            status: 200,
+            headers: {
+              "content-type": "text/plain; version=0.0.4; charset=utf-8",
+              "cache-control": "no-store",
+              "x-request-id": requestId,
+              "x-trace-id": requestId,
+            },
+          });
         }
-      } else if (subPath === "" && req.method === "GET") {
-        rawClientBearer = extractBearer(req);
-        if (!rawClientBearer) {
-          return makeRouterError(401, "unauthorized", requestId, { reason: "missing_credentials" });
-        }
-        if (!rawClientBearer.startsWith("belljar_g1_")) {
-          authenticatedActor = authenticateApiKey(rawClientBearer);
-          if (!authenticatedActor) {
-            return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
+
+        if (req.method === "POST" && path === HTTP_V1_ROUTES.adminDrain) {
+          if (!admin.enabled) {
+            return makeRouterError(403, "forbidden", requestId, { reason: "admin_drain_disabled" });
           }
-        }
-      }
-
-      // Check for dead boot epoch: if the owning node is known to be on a new bootId,
-      // allow GET/DELETE to check journaled retired records on the node or return 410 lease_lost.
-      const knownCap = router.pool.getNodeCapacity(routed.nodeId);
-      const bootEpochChanged = Boolean(knownCap && knownCap.bootId !== routed.bootId);
-
-      // WebSocket upgrade forwarding for /cdp/ws; verify handle and bearer synchronously before upgrade.
-      if (req.method === "GET" && subPath === "/cdp/ws") {
-        if (bootEpochChanged) {
-          return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
-        }
-        const bearer = extractBearer(req);
-        if (!bearer?.startsWith("belljar_g1_")) {
-          return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_or_missing_grant" });
-        }
-        if (srv.upgrade(req, { data: cdpUpgradeData(routed, bearer) })) return undefined;
-        return makeRouterError(400, "bad_request", requestId, { reason: "websocket_upgrade_required" });
-      }
-
-      return forwardLeaseRequest({
-        req,
-        url,
-        requestId,
-        handle,
-        subPath,
-        owner: routed,
-        daemonAuth: authenticatedActor
-          ? router.buildDaemonAuthHeaders(authenticatedActor, rawClientBearer)
-          : null,
-        bootEpochChanged,
-        maxBodyBytes,
-        fetch: fetchFn,
-        publicOrigin: () => {
-          if (options.publicOrigin) return new URL(options.publicOrigin);
-          try {
-            return new URL(req.url);
-          } catch {
-            return new URL(`http://${hostname}:${server.port}`);
+          if (!admin.verify(extractBearer(req))) {
+            return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_admin_credential" });
           }
-        },
+          router.setDraining(true);
+          return jsonResponse(202, { ok: true, state: "draining" }, requestId);
+        }
+
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.version) {
+          const version = { version: CATALOG_VERSION, minClient: CATALOG_MIN_CLIENT_VERSION };
+          return jsonResponse(200, version, requestId);
+        }
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
+          const ok = await router.isHealthy();
+          const body: HealthReply = {
+            state: router.isDraining() ? "draining" : ok ? "accepting" : "unhealthy",
+          };
+          return jsonResponse(ok ? 200 : 503, body, requestId);
+        }
+
+        const graduated = await reads.handle(req, path, authenticateApiKey, requestId);
+        if (graduated) return graduated;
+
+        // 2. POST /v1/leases: authenticate at ingress before reading body or touching intentStore.
+        if (req.method === "POST" && path === HTTP_V1_ROUTES.leases) {
+          return await handleCreateLease(req, url, requestId);
+        }
+
+        return await routeLease(req, srv, url, requestId);
+      } catch (error) {
+        return handleIngressError(req, path, requestId, error);
+      }
+    },
+    error(err) {
+      const requestId = randomUUID();
+      logRouterUnexpectedError(null, requestId, err);
+      return makeRouterError(500, "internal_error", requestId, {
+        reason: "unexpected_error",
+        retryable: false,
       });
     },
     websocket: ws.handlers,

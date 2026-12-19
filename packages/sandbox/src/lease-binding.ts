@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-import {
-  type BootMode,
-  type PendingLease,
-  type ReadinessReceipt,
-  type ReadyResult,
-  type RenderProfile,
-  StaleGenerationError,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
+import { StaleGenerationError } from "@belljar/contracts";
 import {
   applyCoherentIdentity,
-  buildChromeScreenInfoArg,
   buildCoherentIdentity,
   buildPersonaUserAgent,
   type CoherentIdentity,
   installWorkerIdentityAutoAttach,
   QuietCdpClient,
 } from "@belljar/engine";
-import type { LeaseCustody, LeaseRecordBase } from "@belljar/engine/internal";
+import {
+  buildAcceptLanguages,
+  buildScreenInfoArg,
+  type LeaseCustody,
+  type LeaseRecordBase,
+} from "@belljar/engine/internal";
+import type { GuestLaunchFields } from "./guest-messages.ts";
 import { canonicalizeJson, type SignedCohortManifest, sha256Hex } from "./manifest.ts";
 import type { MicroVmHost, MicroVmSlot, OrphanedVmCleanup } from "./microvm.ts";
 import type { FirecrackerBootStrategy, SandboxReadinessTrace } from "./provider-types.ts";
@@ -46,76 +45,38 @@ export interface LeaseBinderDeps {
   readonly isClosing: () => boolean;
 }
 
-export function guestUserAgent(manifest: SignedCohortManifest, profile?: RenderProfile): string | undefined {
+export function guestUserAgent(
+  manifest: SignedCohortManifest,
+  profile?: Contracts.RenderProfile,
+): string | undefined {
   const major = Number.parseInt(manifest.payload.chromeVersion?.split(".")[0] ?? "0", 10);
   return major > 0 ? buildPersonaUserAgent(major, profile, "linux") : undefined;
 }
 
-function toGuestAcceptLanguages(profile: RenderProfile): string | undefined {
-  const raw =
-    profile.acceptLanguage ??
-    (profile.locale && profile.locale.toLowerCase() !== "en-us" ? profile.locale : undefined);
-  if (!raw) return undefined;
-  const cleaned = raw
-    .split(",")
-    .map((part) => part.split(";")[0]?.trim() ?? "")
-    .filter((tag) => /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(tag))
-    .join(",");
-  return cleaned || undefined;
-}
+/** The guest's `--screen-info` when BIND carries none; sending it anyway would refuse the prewarmed Chrome. */
+const GUEST_DEFAULT_SCREEN_INFO = "{1440x900 workAreaLeft=0 workAreaTop=25 workAreaRight=0 workAreaBottom=0}";
 
 export function buildGuestLaunchBindFields(
   manifest: SignedCohortManifest,
-  profile: RenderProfile,
-): {
-  userAgent?: string;
-  chromeScreenInfo?: string;
-  chromeWindowSize?: string;
-  chromeWindowPosition?: string;
-  chromeLocale?: string;
-  chromeAcceptLanguages?: string;
-  chromeTimeZone?: string;
-} {
-  const userAgent = guestUserAgent(manifest, profile);
-  const width = profile.viewport?.width ?? 1280;
-  const height = profile.viewport?.height ?? 720;
-  const dpr = profile.viewport?.deviceScaleFactor ?? 1;
-  const screenSpec = profile.screen;
-  const hasCustomScreen =
-    screenSpec !== undefined || Boolean(profile.mobile) || dpr !== 1 || width > 1440 || height > 900;
-  let chromeScreenInfo: string | undefined;
-  if (hasCustomScreen) {
-    const screenWidth = screenSpec?.width ?? (profile.mobile ? width : Math.max(1440, width));
-    const screenHeight = screenSpec?.height ?? (profile.mobile ? height : Math.max(900, height));
-    const workAreaTop = screenSpec?.workAreaTop ?? (profile.mobile ? 0 : 27);
-    const arg = buildChromeScreenInfoArg(screenWidth, screenHeight, workAreaTop, {
-      ...(screenSpec?.workAreaLeft !== undefined ? { workAreaLeft: screenSpec.workAreaLeft } : {}),
-      ...(screenSpec?.workAreaRight !== undefined ? { workAreaRight: screenSpec.workAreaRight } : {}),
-      ...(screenSpec?.workAreaBottom !== undefined ? { workAreaBottom: screenSpec.workAreaBottom } : {}),
-      ...(dpr !== 1 ? { devicePixelRatio: dpr } : {}),
-      ...(screenSpec?.colorDepth !== undefined ? { colorDepth: screenSpec.colorDepth } : {}),
-    });
-    chromeScreenInfo = arg.slice("--screen-info=".length);
-  }
-  const hasCustomViewport =
-    profile.viewport !== undefined && (profile.viewport.width !== 1280 || profile.viewport.height !== 720);
-  const chromeWindowSize = hasCustomViewport ? `${Math.round(width)},${Math.round(height)}` : undefined;
-  const chromeWindowPosition = profile.windowPosition
-    ? `${Math.max(0, Math.round(profile.windowPosition.x))},${Math.max(0, Math.round(profile.windowPosition.y))}`
-    : undefined;
-  const chromeLocale =
-    profile.locale && profile.locale.toLowerCase() !== "en-us" ? profile.locale : undefined;
-  const chromeAcceptLanguages = toGuestAcceptLanguages(profile);
-  const chromeTimeZone = profile.timeZone;
-  return {
-    ...(userAgent ? { userAgent } : {}),
-    ...(chromeScreenInfo ? { chromeScreenInfo } : {}),
-    ...(chromeWindowSize ? { chromeWindowSize } : {}),
-    ...(chromeWindowPosition ? { chromeWindowPosition } : {}),
-    ...(chromeLocale ? { chromeLocale } : {}),
-    ...(chromeAcceptLanguages ? { chromeAcceptLanguages } : {}),
-    ...(chromeTimeZone ? { chromeTimeZone } : {}),
+  profile: Contracts.RenderProfile,
+): GuestLaunchFields {
+  const { viewport, windowPosition: pos, locale } = profile;
+  const screenInfo = buildScreenInfoArg(profile).slice("--screen-info=".length);
+  const fields: GuestLaunchFields = {
+    userAgent: guestUserAgent(manifest, profile),
+    chromeScreenInfo: screenInfo === GUEST_DEFAULT_SCREEN_INFO ? undefined : screenInfo,
+    chromeWindowSize:
+      viewport && (viewport.width !== 1280 || viewport.height !== 720)
+        ? `${Math.round(viewport.width)},${Math.round(viewport.height)}`
+        : undefined,
+    chromeWindowPosition: pos
+      ? `${Math.max(0, Math.round(pos.x))},${Math.max(0, Math.round(pos.y))}`
+      : undefined,
+    chromeLocale: locale && locale.toLowerCase() !== "en-us" ? locale : undefined,
+    chromeAcceptLanguages: buildAcceptLanguages(profile),
+    chromeTimeZone: profile.timeZone,
   };
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value));
 }
 
 function guestLaunchTimings(receipt: { chromeLaunchMs?: number; preattachMs?: number }): {
@@ -128,7 +89,7 @@ function guestLaunchTimings(receipt: { chromeLaunchMs?: number; preattachMs?: nu
   };
 }
 
-function publicBootMode(strategy: FirecrackerBootStrategy): BootMode {
+function publicBootMode(strategy: FirecrackerBootStrategy): Contracts.BootMode {
   return strategy === "warm_vm_pool" ? "warm_pool" : "cold_spawn";
 }
 
@@ -165,37 +126,17 @@ export class LeaseBinder {
     return booted;
   }
 
-  /** Generation-fenced rebind: binds egress + guest for the new generation, attaches CDP, issues readiness. */
-  async bindAndIssueReady(
-    lease: PendingLease,
-    record: ActiveSandboxLease,
+  private bindGuest(
+    lease: Contracts.PendingLease,
     slot: MicroVmSlot,
-    { manifestDigest, verifyMs, queueMs, allocateMs, readyStartPerf }: BindContext,
-  ): Promise<ReadyResult> {
-    const { custody, manifest, vms } = this.deps;
-    const generation = record.machine.transition("rebinding", lease.generation);
-    const policyDigest = sha256Hex(canonicalizeJson(record.spec.egressPolicy));
-
-    // Bind egress policy and unseal egress ONLY for this bound generation.
-    slot.broker.bind(lease.leaseId, generation, record.spec.egressPolicy);
-    if (slot.egress.transport === "netns_tap") {
-      const session = slot.egress.session;
-      session.bindPolicy(record.spec.egressPolicy);
-      const fence = async () => {
-        if (record.machine.generation !== generation || record.machine.state !== "rebinding") {
-          await session.seal({ permanent: true });
-          throw new StaleGenerationError(lease.leaseId, generation, record.machine.generation);
-        }
-      };
-      await fence();
-      await session.unseal();
-      await fence();
-    } else {
-      slot.egress.listener.allowEgress();
-    }
-
+    record: ActiveSandboxLease,
+    generation: number,
+    manifestDigest: string,
+    policyDigest: string,
+  ) {
+    const { manifest } = this.deps;
     const launchFields = buildGuestLaunchBindFields(manifest, record.spec.renderProfile);
-    const bindRes = await slot.controlSession.bind({
+    return slot.controlSession.bind({
       leaseId: lease.leaseId,
       generation,
       imageDigest: manifestDigest,
@@ -209,11 +150,33 @@ export class LeaseBinder {
       ...launchFields,
       timeoutMs: Math.max(250, record.spec.deadlineMs - Date.now()),
     });
+  }
+  /** Generation-fenced rebind: binds egress + guest for the new generation, attaches CDP, issues readiness. */
+  async bindAndIssueReady(
+    lease: Contracts.PendingLease,
+    record: ActiveSandboxLease,
+    slot: MicroVmSlot,
+    { manifestDigest, verifyMs, queueMs, allocateMs, readyStartPerf }: BindContext,
+  ): Promise<Contracts.ReadyResult> {
+    const { custody, vms } = this.deps;
+    const generation = record.machine.transition("rebinding", lease.generation);
+    const policyDigest = sha256Hex(canonicalizeJson(record.spec.egressPolicy));
+
+    // Bind egress policy and unseal egress ONLY for this bound generation.
+    slot.broker.bind(lease.leaseId, generation, record.spec.egressPolicy);
+    if (slot.egress.transport === "netns_tap") {
+      await this.unsealGuestNetwork(slot.egress, record, generation, lease);
+    } else {
+      slot.egress.listener.allowEgress();
+    }
+
+    const bindRes = await this.bindGuest(lease, slot, record, generation, manifestDigest, policyDigest);
     const { bound, rebindMs } = bindRes;
     slot.bound = bound;
 
     const pinned = await vms.applyAffinity(slot.id, slot.vmm.pid, "pinned_steady");
     if (pinned) slot.vcpuAffinityPhase = pinned;
+    vms.activateCpu(slot);
 
     const cdp = new QuietCdpClient(bindRes.transport);
     slot.cdp = cdp;
@@ -271,7 +234,7 @@ export class LeaseBinder {
     }
 
     const now = Date.now();
-    const receipt: ReadinessReceipt = {
+    const receipt: Contracts.ReadinessReceipt = {
       leaseId: lease.leaseId,
       generation,
       bootMode: slot.prewarmed ? "warm_pool" : publicBootMode(slot.bootStrategy),
@@ -325,5 +288,24 @@ export class LeaseBinder {
       },
     };
     return result;
+  }
+
+  private async unsealGuestNetwork(
+    egress: Extract<MicroVmSlot["egress"], { transport: "netns_tap" }>,
+    record: ActiveSandboxLease,
+    generation: number,
+    lease: Contracts.PendingLease,
+  ) {
+    const session = egress.session;
+    session.bindPolicy(record.spec.egressPolicy);
+    const fence = async () => {
+      if (record.machine.generation !== generation || record.machine.state !== "rebinding") {
+        await session.seal({ permanent: true });
+        throw new StaleGenerationError(lease.leaseId, generation, record.machine.generation);
+      }
+    };
+    await fence();
+    await session.unseal();
+    await fence();
   }
 }

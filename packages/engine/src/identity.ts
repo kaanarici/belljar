@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import type { RenderProfile } from "@belljar/contracts";
 import type { QuietCdpClient } from "./cdp.ts";
-import { buildPersonaUserAgent } from "./chrome.ts";
+import { buildPersonaUserAgent } from "./chrome-binary.ts";
 
 export interface BrandVersion {
   brand: string;
@@ -239,6 +239,13 @@ function clampHardwareConcurrency(value: number): number {
   return Math.max(1, Math.min(128, Math.round(value)));
 }
 
+function touchEmulationParams(profile: RenderProfile): { enabled: true; maxTouchPoints: number } | null {
+  const isMobile = Boolean(profile.mobile ?? profile.platform?.mobile);
+  const touchPoints = profile.maxTouchPoints ?? (isMobile ? 5 : 0);
+  if (!isMobile && touchPoints <= 0) return null;
+  return { enabled: true, maxTouchPoints: Math.max(1, touchPoints) };
+}
+
 export async function applyCoherentIdentity(
   cdp: QuietCdpClient,
   sessionId: string,
@@ -284,15 +291,9 @@ export async function applyCoherentIdentity(
   }
 
   const isMobile = Boolean(profile.mobile ?? profile.platform?.mobile);
-  const touchPoints = profile.maxTouchPoints ?? (isMobile ? 5 : 0);
-  if (isMobile || touchPoints > 0) {
-    tasks.push(
-      cdp.send(
-        "Emulation.setTouchEmulationEnabled",
-        { enabled: true, maxTouchPoints: Math.max(1, touchPoints) },
-        sessionId,
-      ),
-    );
+  const touchParams = touchEmulationParams(profile);
+  if (touchParams) {
+    tasks.push(cdp.send("Emulation.setTouchEmulationEnabled", touchParams, sessionId));
   }
 
   // On headless-new desktop, --screen-info sets screen, workArea, and DPR natively without collapsing
@@ -408,16 +409,9 @@ export function applyChildTargetIdentity(
         )
         .catch(() => {});
     }
-    const isMobile = Boolean(profile.mobile ?? profile.platform?.mobile);
-    const touchPoints = profile.maxTouchPoints ?? (isMobile ? 5 : 0);
-    if (isMobile || touchPoints > 0) {
-      void cdp
-        .send(
-          "Emulation.setTouchEmulationEnabled",
-          { enabled: true, maxTouchPoints: Math.max(1, touchPoints) },
-          childSessionId,
-        )
-        .catch(() => {});
+    const touchParams = touchEmulationParams(profile);
+    if (touchParams) {
+      void cdp.send("Emulation.setTouchEmulationEnabled", touchParams, childSessionId).catch(() => {});
     }
   }
 }

@@ -28,6 +28,7 @@ export async function captureGoldenRealChrome(
     `--ignore-certificate-errors-spki-list=${server.pin}`,
     "--no-first-run",
     "--no-default-browser-check",
+    ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
     "--lang=en-US",
     "--window-size=1280,720",
     `${server.origin}/`,

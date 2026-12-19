@@ -7,6 +7,22 @@ export interface FleetNodeConfig {
   readonly capacityKey: string;
 }
 
+export const MAX_PENDING_EVENTS = 1_024;
+
+interface PendingCapacityEvent {
+  readonly seq: number;
+  readonly kind: "accept" | "end";
+  readonly warm: boolean;
+}
+
+interface InFlightCreate {
+  readonly seq: number;
+  readonly warm: boolean;
+  countedInPoll: boolean;
+}
+
+export type CreateHandle = (() => void) & { accept(): void };
+
 interface TrackedNodeState {
   readonly nodeId: string;
   readonly origin: URL;
@@ -17,6 +33,11 @@ interface TrackedNodeState {
   breakerOpenUntilMs: number;
   breakerBackoffMs: number;
   halfOpenProbeInFlight: boolean;
+  inFlightCreates: InFlightCreate[];
+  seq: number;
+  lastAppliedPollSeq: number;
+  pendingEvents: PendingCapacityEvent[];
+  recentCapacityRefusalUntilMs: number;
   pollTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -53,6 +74,76 @@ function shuffleInPlace<T>(arr: T[]): T[] {
   return arr;
 }
 
+function pushPendingEvent(node: TrackedNodeState, kind: "accept" | "end", warm: boolean): void {
+  node.seq += 1;
+  if (node.pendingEvents.length >= MAX_PENDING_EVENTS) {
+    node.pendingEvents.splice(0, node.pendingEvents.length - MAX_PENDING_EVENTS + 1);
+  }
+  node.pendingEvents.push({ seq: node.seq, kind, warm });
+}
+
+/**
+ * The daemon admits a create before spawning, so `/capacity` can already count creates still in flight
+ * here. Unexplained growth is attributed first to in-flight creates started before the poll (marking
+ * them `countedInPoll`), then to post-poll accept events.
+ */
+function reconcilePendingEvents(
+  pendingEvents: readonly PendingCapacityEvent[],
+  inFlight: readonly InFlightCreate[],
+  pollStartSeq: number,
+  prevCapacity: CapacityV1 | undefined,
+  nextCapacity: CapacityV1,
+): PendingCapacityEvent[] {
+  let prePollAccepts = 0;
+  let prePollEnds = 0;
+  const postPoll: PendingCapacityEvent[] = [];
+
+  for (const event of pendingEvents) {
+    if (event.seq <= pollStartSeq) {
+      if (event.kind === "accept") {
+        prePollAccepts += 1;
+      } else {
+        prePollEnds += 1;
+      }
+    } else {
+      postPoll.push(event);
+    }
+  }
+
+  const rebooted = prevCapacity !== undefined && prevCapacity.bootId !== nextCapacity.bootId;
+  if (rebooted) {
+    for (const entry of inFlight) entry.countedInPoll = false;
+  }
+  const prevActive = rebooted ? 0 : Math.max(0, prevCapacity?.activeSlots ?? 0);
+  const expectedBaseActive = rebooted ? 0 : Math.max(0, prevActive + prePollAccepts - prePollEnds);
+  const newActive = Math.max(0, nextCapacity.activeSlots);
+
+  if (newActive === expectedBaseActive) {
+    return postPoll;
+  }
+
+  const consumeKind: PendingCapacityEvent["kind"] = newActive > expectedBaseActive ? "accept" : "end";
+  let toConsume = Math.abs(newActive - expectedBaseActive);
+  if (consumeKind === "accept") {
+    for (const entry of inFlight) {
+      if (toConsume === 0) break;
+      if (entry.seq < pollStartSeq && !entry.countedInPoll) {
+        entry.countedInPoll = true;
+        toConsume -= 1;
+      }
+    }
+  }
+  const remaining: PendingCapacityEvent[] = [];
+  for (const event of postPoll) {
+    if (event.kind === consumeKind && toConsume > 0) {
+      toConsume -= 1;
+      continue;
+    }
+    remaining.push(event);
+  }
+  return remaining;
+}
+
 export class NodePlacementPool {
   private readonly nodes = new Map<string, TrackedNodeState>();
   private readonly pollIntervalMs: number;
@@ -86,6 +177,11 @@ export class NodePlacementPool {
         breakerOpenUntilMs: 0,
         breakerBackoffMs: this.breakerInitialCooldownMs,
         halfOpenProbeInFlight: false,
+        inFlightCreates: [],
+        seq: 0,
+        lastAppliedPollSeq: 0,
+        pendingEvents: [],
+        recentCapacityRefusalUntilMs: 0,
       });
     }
   }
@@ -96,6 +192,10 @@ export class NodePlacementPool {
 
   getNodeCapacity(nodeId: string): CapacityV1 | undefined {
     return this.nodes.get(nodeId)?.capacity;
+  }
+
+  getPendingEventCount(nodeId: string): number {
+    return this.nodes.get(nodeId)?.pendingEvents.length ?? 0;
   }
 
   hasAcceptingNode(nowMs = Date.now()): boolean {
@@ -135,6 +235,8 @@ export class NodePlacementPool {
   async pollNode(nodeId: string): Promise<CapacityV1 | null> {
     const node = this.nodes.get(nodeId);
     if (!node) return null;
+    node.seq += 1;
+    const pollStartSeq = node.seq;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.probeTimeoutMs);
     timer.unref?.();
@@ -146,16 +248,32 @@ export class NodePlacementPool {
         signal: ac.signal,
       });
       if (!res.ok) {
-        this.recordTransportFailure(nodeId);
+        if (pollStartSeq > node.lastAppliedPollSeq) {
+          this.recordTransportFailure(nodeId);
+        }
         return null;
       }
       const cap = (await res.json()) as CapacityV1;
+      if (pollStartSeq <= node.lastAppliedPollSeq) {
+        return null;
+      }
+      const prevCapacity = node.capacity;
+      node.lastAppliedPollSeq = pollStartSeq;
       node.capacity = cap;
       node.observedAtMs = Date.now();
+      node.pendingEvents = reconcilePendingEvents(
+        node.pendingEvents,
+        node.inFlightCreates,
+        pollStartSeq,
+        prevCapacity,
+        cap,
+      );
       this.recordTransportSuccess(nodeId);
       return cap;
     } catch {
-      this.recordTransportFailure(nodeId);
+      if (pollStartSeq > node.lastAppliedPollSeq) {
+        this.recordTransportFailure(nodeId);
+      }
       return null;
     } finally {
       clearTimeout(timer);
@@ -169,6 +287,67 @@ export class NodePlacementPool {
     node.breakerOpenUntilMs = 0;
     node.breakerBackoffMs = this.breakerInitialCooldownMs;
     node.halfOpenProbeInFlight = false;
+  }
+
+  /**
+   * Tracks a locally in-flight create so concurrent bursts inside one poll interval do not stampede
+   * the same node. Calling the handle releases it (idempotent); `accept()` records an accepted create
+   * unless a `/capacity` poll already counted it. Releasing a counted create that was not accepted
+   * refreshes `/capacity` so its freed slot shows up promptly.
+   */
+  beginCreate(nodeId: string, warm = false): CreateHandle {
+    const node = this.nodes.get(nodeId);
+    if (!node) return Object.assign(() => {}, { accept: () => {} });
+    node.seq += 1;
+    const entry: InFlightCreate = { seq: node.seq, warm, countedInPoll: false };
+    node.inFlightCreates.push(entry);
+    let accepted = false;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      node.inFlightCreates = node.inFlightCreates.filter((e) => e !== entry);
+      if (!accepted && entry.countedInPoll && !this.stopped) void this.pollNode(nodeId);
+    };
+    const accept = () => {
+      if (accepted) return;
+      accepted = true;
+      if (!entry.countedInPoll) pushPendingEvent(node, "accept", warm);
+    };
+    return Object.assign(release, { accept });
+  }
+
+  /**
+   * Records a locally accepted create until the next `/capacity` poll refreshes the node's counts,
+   * preventing fast sequential creates within one poll interval from piling onto the same node.
+   */
+  recordAcceptedCreate(nodeId: string, warm = false): void {
+    const node = this.nodes.get(nodeId);
+    if (!node) return;
+    pushPendingEvent(node, "accept", warm);
+  }
+
+  /**
+   * Records a confirmed lease deletion on a node so fast create -> delete -> create loops
+   * within one poll interval do not falsely exhaust local capacity estimates.
+   */
+  recordEndedLease(nodeId: string): void {
+    const node = this.nodes.get(nodeId);
+    if (!node) return;
+    pushPendingEvent(node, "end", false);
+    node.recentCapacityRefusalUntilMs = 0;
+    if (!this.stopped) {
+      void this.pollNode(nodeId);
+    }
+  }
+
+  /**
+   * Softly penalizes a node after an honest 429 capacity_refused without opening the transport breaker.
+   */
+  recordCapacityRefusal(nodeId: string, nowMs = Date.now(), cooldownMs = 5_000): void {
+    const node = this.nodes.get(nodeId);
+    if (!node) return;
+    node.recentCapacityRefusalUntilMs = Math.max(node.recentCapacityRefusalUntilMs, nowMs + cooldownMs);
   }
 
   /**
@@ -226,48 +405,65 @@ export class NodePlacementPool {
     const coldCandidates: PlacementCandidate[] = [];
 
     for (const { node, cap } of sampled) {
-      const remainingSlots = cap.maxActiveSlots - cap.activeSlots;
+      let acceptedSincePoll = 0;
+      let acceptedWarmSincePoll = 0;
+      let endedSincePoll = 0;
+      for (const event of node.pendingEvents) {
+        if (event.kind === "accept") {
+          acceptedSincePoll += 1;
+          if (event.warm) acceptedWarmSincePoll += 1;
+        } else {
+          endedSincePoll += 1;
+        }
+      }
+      const netAccepted = Math.max(0, acceptedSincePoll - endedSincePoll);
+      const netEnded = Math.max(0, endedSincePoll - acceptedSincePoll);
+      // In-flight creates already counted by a `/capacity` poll are inside cap.activeSlots and free resources.
+      let uncountedInFlight = 0;
+      let uncountedWarmInFlight = 0;
+      for (const entry of node.inFlightCreates) {
+        if (entry.countedInPoll) continue;
+        uncountedInFlight += 1;
+        if (entry.warm) uncountedWarmInFlight += 1;
+      }
+      const pendingTotal = uncountedInFlight + netAccepted;
+      const clampedWarmSlots = Math.max(0, cap.warmSlots);
+      const pendingWarm = Math.min(uncountedWarmInFlight + acceptedWarmSincePoll, clampedWarmSlots);
+      const pendingCold = Math.max(0, pendingTotal - pendingWarm);
+      const baseActiveSlots = Math.max(0, cap.activeSlots);
+      const freedSlots = Math.min(baseActiveSlots, netEnded);
+      const effectiveActiveSlots = baseActiveSlots - freedSlots;
+      const remainingSlots = cap.maxActiveSlots - effectiveActiveSlots - pendingTotal;
       if (remainingSlots < 1) continue;
 
-      const warmFits =
-        cap.warmSlots > 0 &&
-        cap.freeMemoryMiB >= cap.warmPromotionCost.memoryMiB &&
-        cap.freeCores >= cap.warmPromotionCost.cores;
+      const effectiveWarmSlots = Math.max(0, clampedWarmSlots - pendingWarm);
+      const effectiveFreeMem =
+        cap.freeMemoryMiB +
+        freedSlots * cap.coldCost.memoryMiB -
+        pendingWarm * cap.warmPromotionCost.memoryMiB -
+        pendingCold * cap.coldCost.memoryMiB;
+      const effectiveFreeCores =
+        cap.freeCores +
+        freedSlots * cap.coldCost.cores -
+        pendingWarm * cap.warmPromotionCost.cores -
+        pendingCold * cap.coldCost.cores;
+      const refusalPenalty = nowMs < node.recentCapacityRefusalUntilMs ? 0.25 : 0;
 
-      if (warmFits) {
-        const resSlot = (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots);
-        const resMem =
-          (cap.freeMemoryMiB - cap.warmPromotionCost.memoryMiB) /
-          Math.max(1, cap.freeMemoryMiB + cap.activeSlots * cap.coldCost.memoryMiB);
-        const resCpu =
-          (cap.freeCores - cap.warmPromotionCost.cores) /
-          Math.max(0.1, cap.freeCores + cap.activeSlots * cap.coldCost.cores);
-        warmCandidates.push({
-          nodeId: node.nodeId,
-          bootId: cap.bootId,
-          origin: node.origin,
-          warm: true,
-          score: Math.min(resSlot, resMem, resCpu),
-        });
-        continue;
-      }
-
-      const coldFits = cap.freeMemoryMiB >= cap.coldCost.memoryMiB && cap.freeCores >= cap.coldCost.cores;
-      if (coldFits) {
-        const resSlot = (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots);
-        const resMem =
-          (cap.freeMemoryMiB - cap.coldCost.memoryMiB) /
-          Math.max(1, cap.freeMemoryMiB + cap.activeSlots * cap.coldCost.memoryMiB);
-        const resCpu =
-          (cap.freeCores - cap.coldCost.cores) /
-          Math.max(0.1, cap.freeCores + cap.activeSlots * cap.coldCost.cores);
-        coldCandidates.push({
-          nodeId: node.nodeId,
-          bootId: cap.bootId,
-          origin: node.origin,
-          warm: false,
-          score: Math.min(resSlot, resMem, resCpu),
-        });
+      const score = (cost: CapacityV1["coldCost"]) =>
+        Math.min(
+          (remainingSlots - 1) / Math.max(1, cap.maxActiveSlots),
+          (effectiveFreeMem - cost.memoryMiB) /
+            Math.max(1, cap.freeMemoryMiB + baseActiveSlots * cap.coldCost.memoryMiB),
+          (effectiveFreeCores - cost.cores) /
+            Math.max(0.1, cap.freeCores + baseActiveSlots * cap.coldCost.cores),
+        ) - refusalPenalty;
+      const fits = (cost: CapacityV1["coldCost"]) =>
+        effectiveFreeMem >= cost.memoryMiB && effectiveFreeCores >= cost.cores;
+      const base = { nodeId: node.nodeId, bootId: cap.bootId, origin: node.origin };
+      if (effectiveWarmSlots > 0 && fits(cap.warmPromotionCost)) {
+        warmCandidates.push({ ...base, warm: true, score: score(cap.warmPromotionCost) });
+      } else if (fits(cap.coldCost)) {
+        coldCandidates.push({ ...base, warm: false, score: score(cap.coldCost) });
       }
     }
 

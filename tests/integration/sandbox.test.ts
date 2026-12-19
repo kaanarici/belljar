@@ -11,13 +11,13 @@ import type { RenderProfile } from "@belljar/contracts";
 import { QuietBrowserControl } from "@belljar/engine";
 import {
   computeRenderProfileDigest,
-  createMockFirecrackerSpawner,
   FirecrackerLeaseProvider,
   GUEST_INIT_PROTOCOL,
   generateManifestSigningKeyPair,
   sha256File,
   signCohortManifest,
 } from "@belljar/sandbox";
+import { createMockFirecrackerSpawner } from "@belljar/sandbox/testing";
 
 type CohortManifestPayload = Parameters<typeof signCohortManifest>[0];
 type MockFirecrackerInstance = Parameters<

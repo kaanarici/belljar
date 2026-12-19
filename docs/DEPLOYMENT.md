@@ -8,8 +8,9 @@ Belljar runs the same router and daemon code in three setups: Local, Single rout
 
 - `browse` (`bun packages/cli/src/cli.ts browse …`) starts a private daemon on `127.0.0.1` that shuts down when idle. The CLI enables loopback egress on that private daemon.
 - `createBrowser()` in the SDK runs Chrome directly in your process (`LocalLeaseProvider`).
-- Runtimes: Bun 1.4.4+ supports everything, including local `openCdpEndpoint()`. Node 24+ can use the bundled `packages/sdk/dist`: local `createBrowser()` without `openCdpEndpoint()`, remote `createBrowser({ endpoint, apiKey })`, and Playwright `connectOverCDP`.
-- Belljar is not on npm yet. Run scripts from inside the clone so `@belljar/*` resolves.
+- Runtimes: Bun 1.4.4+ supports everything, including local `openCdpEndpoint()`. Node 24+ can use the bundled `packages/sdk/dist`: local `createBrowser()` without `openCdpEndpoint()`, remote `createBrowser({ endpoint, apiKey })`, and Playwright `connectOverCDP`. On Node 24, local sessions report `rawCdp` and `playwrightMode` as `{ supported: false, reason: "bun_runtime_required" }`.
+- Platforms: Linux x86_64 with official Google Chrome is the primary platform, verified locally with `bun run check:ci` on Linux x86_64; there is no hosted CI. macOS with local Chrome is for developer-local use only and is not part of that verification. Firecracker/KVM (Linux x86_64 with `/dev/kvm`) stays experimental, with no automated CI on real KVM.
+- Belljar is not on npm yet. Run scripts from inside the clone, or install the release tarballs (below) outside it.
 
 To run a standalone daemon for local testing, give it a known key. Without one, the daemon generates a random key and never prints it, so every call returns `401`:
 
@@ -88,11 +89,34 @@ Both `belljar-daemon` and `belljar-router` expose:
 
 `/readyz` does not launch Chrome. Run `bun run doctor` on each host (or in each image) before sending traffic.
 
+## Release tarballs
+
+`bun run pack:release` builds `dist-release/` (gitignored) with two tarballs and `SHA256SUMS.txt`. Each staged `package.json` carries `belljarCommit` (the git commit SHA, suffixed `-dirty` for an uncommitted tree) and `SHA256SUMS.txt` starts with a `# belljar <version> commit <sha>` comment, so every build names its source. Packing the same commit twice gives identical bytes.
+
+- `belljar-sdk-<version>.tgz`: `@belljar/sdk`, bundled ESM, self-contained `.d.ts` and `handoff-ui.html`. Runs on Node 24+ and Bun 1.4.4+.
+- `belljar-cli-<version>.tgz`: the `belljar` bin with a bundled CLI, daemon, `skills/belljar/SKILL.md` and `native/fdpass.c`. Runs on Bun 1.4.4+. On first use, `belljar doctor` and session owners compile `native/fdpass.c` with `cc` (or `zig cc`) into a per-user cache under the temp dir. The cache is reused only when this user owns it and nobody else can write to it; otherwise each process builds a private copy.
+
+Both have zero npm dependencies, so `bun add ./belljar-*.tgz` or `npm install ./belljar-*.tgz` works offline. Remove them with `bun remove belljar @belljar/sdk` after `belljar daemon stop`.
+
+## Build pairing and rollback
+
+- Run the CLI, SDK, daemon and router from one build. Match them by a clean `belljarCommit` (no `-dirty` suffix) from each staged `package.json` or the `SHA256SUMS.txt` header; a matching version number alone is not enough.
+- Drain before replacing a daemon or router: `POST /v1/admin/drain?graceMs=<ms>`, wait until active leases reach zero, then stop the process. Replacing a host with live leases cuts those sessions off.
+- Roll back as a unit. Revert callers (CLI, SDK, MCP clients) together with the daemon and router, and restore the SQLite intent file or Postgres intent table from the same point, so no store holds rows written by a newer build.
+- `capabilities()` reports what one session can do on this build. It does not negotiate versions, so never use it to decide whether a mixed-version client and server will interoperate on the wire.
+
+## Upgrading clients
+
+`session.dialogs()` and `session.setDialogPolicy()` are async. Change `session.setDialogPolicy("accept")` to `await session.setDialogPolicy("accept")` and `session.dialogs()` to `await session.dialogs()`. A dialog policy applies to future dialogs only and queues behind in-flight actions. `belljar browse dialog accept` and MCP `browser_dialog` `accept` now answer just the next dialog and disarm when the next action ends, even if no dialog fired, the action was refused, a `beforeAction` hook denied it, or MCP `browser_act` rejected its arguments. Only that unspent one-shot accept disarms; a persistent accept or a newer policy stays; pass `--persist` or `persist: true` for the old keep-accepting behavior.
+
+`@belljar/sdk` no longer exports `ENGINE_STEALTH_GAP_MAP` or the `EngineStealthGapEntry` type. Nothing replaces them; remove those imports.
+
 ## Packaging (`deploy/`)
 
 The deploy pack runs Bun 1.4.4 on the TypeScript sources. No compiled binaries are published.
 
-- `deploy/Dockerfile`: multi-stage `oven/bun:1.4.4-slim` build and `debian:bookworm-slim` runtime, non-root `belljar` user, `/readyz` healthcheck on `BELLJAR_DAEMON_PORT`. On amd64 it installs Google Chrome Stable from Google's APT repository **when you build the image**. On arm64 it falls back to Debian's Chromium, which works for browsing but doesn't meet the Google Chrome oracle parity bar. Don't publish images that contain Google Chrome ([THIRD_PARTY.md](../THIRD_PARTY.md)). Set `BELLJAR_DAEMON_API_KEY` (or `BELLJAR_DAEMON_API_KEY_FILE`) and run with `--shm-size=1g`.
+- `deploy/Dockerfile`: multi-stage `oven/bun:1.4.4-slim` build and `debian:bookworm-slim` runtime, non-root `belljar` user, `/readyz` healthcheck on `BELLJAR_DAEMON_PORT`. The builder stage compiles the `libfdpass` helper (named by a hash of `fdpass.c`, not verified against a digest) so the runtime image stays compiler-free. On amd64 it installs Google Chrome Stable from Google's APT repository **when you build the image**. On arm64 it falls back to Debian's Chromium, which works for browsing but doesn't meet the Google Chrome oracle parity bar. Don't publish images that contain Google Chrome ([THIRD_PARTY.md](../THIRD_PARTY.md)). Set `BELLJAR_DAEMON_API_KEY` (or `BELLJAR_DAEMON_API_KEY_FILE`) and run with `--init --shm-size=1g --cap-add=SYS_ADMIN` (or a Chrome seccomp profile) so Chromium's namespace sandbox runs without `--no-sandbox`.
+- **Crash-surviving session owners (opt-in, single-host only):** Pass `--owner-dir <dir>` (or `BELLJAR_SESSION_OWNERS=1` for `belljar browse`) to isolate each lease in its own owner process so active tabs and cookies survive a daemon front restart. Like Docker's `live-restore`, Browserbase's `keepAlive`, and Browserless's `processKeepAlive`, this is opt-in by default and is refused in fleet mode (`fleet_owners_unsupported`). The front answers `503` (`front_connections_full`) to new connections once 256 accepted connections are still waiting for a request head; set `BELLJAR_AGENT_MAX_PENDING_CONNECTIONS` to change that cap.
 - `deploy/systemd/belljar-daemon.service`: hardened systemd unit for `belljar-daemon` reading `0600` credential files from `/etc/belljar/`.
 - `deploy/systemd/belljar-router.service`: hardened systemd unit for `belljar-router` reading `0600` credential files and its SQLite intent file.
 - `deploy/install.sh`: single-command Ubuntu 24.04 systemd bootstrap creating `/etc/belljar` (`0700`), `/var/lib/belljar` (`0700`), generating `0600` secret files, and enabling the units.

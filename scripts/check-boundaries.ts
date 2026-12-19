@@ -2,6 +2,19 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import {
+  checkCliStartupImports,
+  checkEmptyCatchRatchet,
+  checkFileSizeRatchet,
+  checkFunctionRatchet,
+  countLines,
+  type EmptyCatchRatchet,
+  type FileSizeRatchet,
+  type FunctionRatchet,
+  findPrimitiveOwnerViolations,
+  type Violation,
+} from "./ast-checks.ts";
+import { checkCatalogAndEdgeBoundaries } from "./catalog-boundaries.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const PACKAGES_DIR = join(REPO_ROOT, "packages");
@@ -24,6 +37,11 @@ const RUNTIME_ENABLE_ALLOWLIST = new Set([
   "packages/bridge/src/cdp-gateway.ts",
   "packages/evals/src/torture/scenarios/11-cdp-bridge.ts",
 ]);
+const CLI_ENTRY = "packages/cli/src/cli.ts";
+const readJson = <T>(rel: string): T => JSON.parse(readFileSync(join(REPO_ROOT, rel), "utf8")) as T;
+const FILE_SIZE_RATCHET = readJson<FileSizeRatchet>("scripts/file-size-ratchet.json");
+const FUNCTION_RATCHET = readJson<FunctionRatchet>("scripts/function-ratchet.json");
+const EMPTY_CATCH_RATCHET = readJson<EmptyCatchRatchet>("scripts/empty-catch-ratchet.json");
 
 const TEST_FILE_RE = /\.(test|spec)\.(ts|tsx|mts|cts|js|mjs|cjs)$/;
 const SPECIFIER_RE =
@@ -36,17 +54,11 @@ const ANY_BAN_RE = /\bas\s+any\b|:\s*any\b/g;
 const PROCESS_EXIT_RE = /\bprocess\.exit\s*\(/g;
 const EXPORT_STAR_RE = /\bexport\s+\*/g;
 const RUNTIME_ENABLE_RE = /["'`]Runtime\.enable["'`]/g;
+const BARREL_TEST_SYMBOL_RE = /\b(createMock[A-Za-z0-9_]*|Mock[A-Za-z0-9_]*|runWarmPoolBenchmark)\b/g;
 const FORBIDDEN_HYGIENE_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
   { label: "hardcoded local macOS user path", re: /\/Users\/[A-Za-z0-9._-]+\//g },
   { label: "hardcoded local Linux user path", re: /\/home\/[A-Za-z0-9._-]+\//g },
 ];
-
-interface Violation {
-  file: string;
-  line: number;
-  detail: string;
-  repair: string;
-}
 
 interface SourceMasks {
   codeWithoutComments: string;
@@ -464,6 +476,9 @@ const suppressionViolations: Violation[] = [];
 const barrelViolations: Violation[] = [];
 const quietCdpViolations: Violation[] = [];
 const hygieneViolations: Violation[] = [];
+const primitiveOwnerViolations: Violation[] = [];
+const srcTexts = new Map<string, string>();
+const srcLineCounts = new Map<string, number>();
 const srcFileGraph = new Map<string, string[]>();
 
 function resolveRelativeTarget(fromFile: string, specifier: string): string | null {
@@ -614,7 +629,7 @@ for (const file of packageFiles) {
       }
     }
 
-    // Check E: Curated barrels (no `export *` in packages/*/src/index.ts)
+    // Check E: Curated barrels (no `export *` or mock/benchmark helpers in packages/*/src/index.ts)
     if (parts.length === 4 && parts[3] === "index.ts") {
       EXPORT_STAR_RE.lastIndex = 0;
       for (;;) {
@@ -626,6 +641,18 @@ for (const file of packageFiles) {
           line,
           detail: 'Forbidden wildcard re-export ("export *") in package barrel',
           repair: `Replace wildcard re-exports with explicit named exports in packages/${pkgName}/src/index.ts.`,
+        });
+      }
+      BARREL_TEST_SYMBOL_RE.lastIndex = 0;
+      for (;;) {
+        const match = BARREL_TEST_SYMBOL_RE.exec(masks.codeOnly);
+        if (!match) break;
+        const line = lineNumberAt(rawText, match.index);
+        barrelViolations.push({
+          file: relPath,
+          line,
+          detail: `Forbidden test/benchmark symbol "${match[1]}" exported from public barrel`,
+          repair: "Move test/mock/benchmark exports to an explicit ./testing or ./internal subpath export.",
         });
       }
     }
@@ -646,8 +673,30 @@ for (const file of packageFiles) {
         });
       }
     }
+
+    // Checks H/K/L inputs: production src/*.ts text for the AST and exact ratchets
+    if (file.endsWith(".ts") && !TEST_FILE_RE.test(relPath)) {
+      srcTexts.set(relPath, rawText);
+      srcLineCounts.set(relPath, countLines(rawText));
+    }
+
+    // Check I: Single-owner CDP primitives (screencast, human input) via AST call arguments
+    primitiveOwnerViolations.push(...findPrimitiveOwnerViolations(relPath, rawText));
   }
 }
+
+// Check H: exact file-size ratchet; Check K: exact function-body ratchet; Check L: silent-catch ratchet
+const fileSizeViolations = checkFileSizeRatchet(srcLineCounts, FILE_SIZE_RATCHET);
+const functionSizeViolations = checkFunctionRatchet(srcTexts, FUNCTION_RATCHET);
+const silentCatchViolations = checkEmptyCatchRatchet(srcTexts, EMPTY_CATCH_RATCHET);
+
+// Check J: transitive CLI startup import isolation (static value imports reachable from cli.ts)
+const cliSrcTexts = new Map([...srcTexts].filter(([rel]) => rel.startsWith("packages/cli/src/")));
+const cliStartupViolations = checkCliStartupImports(CLI_ENTRY, cliSrcTexts);
+
+// Check M: generated operation catalog conformance + I26 client/bypass/runner boundaries
+const { catalogViolations, clientBoundaryViolations, bypassViolations, runnerViolations } =
+  checkCatalogAndEdgeBoundaries(REPO_ROOT, srcTexts);
 
 // Check A (root tests/): Ban packages/*/src/ deep imports from tests/
 for (const file of rootTestFiles) {
@@ -766,7 +815,16 @@ const totalViolations =
   suppressionViolations.length +
   barrelViolations.length +
   quietCdpViolations.length +
-  hygieneViolations.length;
+  hygieneViolations.length +
+  fileSizeViolations.length +
+  functionSizeViolations.length +
+  silentCatchViolations.length +
+  primitiveOwnerViolations.length +
+  cliStartupViolations.length +
+  catalogViolations.length +
+  clientBoundaryViolations.length +
+  bypassViolations.length +
+  runnerViolations.length;
 
 if (totalViolations > 0) {
   reportSection("Zero Runtime npm Dependencies", runtimeDepViolations);
@@ -797,6 +855,15 @@ if (totalViolations > 0) {
   reportSection("Curated Package Barrels (No export *)", barrelViolations);
   reportSection("Quiet CDP (Runtime.enable Allowlist)", quietCdpViolations);
   reportSection("Tracked Hygiene (No Local User Paths)", hygieneViolations);
+  reportSection("Exact File-Size Ratchet (scripts/file-size-ratchet.json)", fileSizeViolations);
+  reportSection("Exact Function-Size Ratchet (scripts/function-ratchet.json)", functionSizeViolations);
+  reportSection("Silent Catch Ratchet (scripts/empty-catch-ratchet.json)", silentCatchViolations);
+  reportSection("Single-Owner CDP Primitives (Screencast / Human Input)", primitiveOwnerViolations);
+  reportSection("Transitive CLI Startup Import Isolation", cliStartupViolations);
+  reportSection("Generated Operation Catalog Conformance (I01)", catalogViolations);
+  reportSection("Client-to-Engine Import Boundary (I26)", clientBoundaryViolations);
+  reportSection("Catalog Route Bypass / Local-Only Shortcut Ban (I01/I26)", bypassViolations);
+  reportSection("Independent Runner Isolation (I26)", runnerViolations);
   process.exit(1);
 }
 
@@ -806,6 +873,11 @@ console.log(
     `${deepImportViolations.length} deep imports, ${undeclaredSpecViolations.length} undeclared specifiers, ` +
     `${l2Violations.length} L2-sibling edges, ${pkgCycleViolations.length} package cycles, ` +
     `${fileCycleViolations.length} file cycles, ${misplacedTestViolations.length} misplaced tests, ` +
-    `${suppressionViolations.length} type/lint suppression violations, ${barrelViolations.length} wildcard barrels, ` +
-    `${quietCdpViolations.length} quiet-CDP violations, ${hygieneViolations.length} tracked-hygiene violations)`,
+    `${suppressionViolations.length} type/lint suppression violations, ${barrelViolations.length} barrel violations, ` +
+    `${quietCdpViolations.length} quiet-CDP violations, ${hygieneViolations.length} tracked-hygiene violations, ` +
+    `${fileSizeViolations.length} file-size violations, ${functionSizeViolations.length} function-size violations, ` +
+    `${silentCatchViolations.length} silent-catch violations, ${primitiveOwnerViolations.length} primitive-owner violations, ` +
+    `${cliStartupViolations.length} cli-startup violations, ${catalogViolations.length} catalog violations, ` +
+    `${clientBoundaryViolations.length} client-boundary violations, ${bypassViolations.length} bypass violations, ` +
+    `${runnerViolations.length} runner-isolation violations)`,
 );

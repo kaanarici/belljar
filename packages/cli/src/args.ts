@@ -11,6 +11,14 @@ export interface CliOptionSpec {
 
 export type CliOptionSpecMap = Record<string, CliOptionSpec>;
 
+export function flag(help: string): CliOptionSpec {
+  return { type: "boolean", help };
+}
+
+export function option(valueName: string, help: string): CliOptionSpec {
+  return { type: "string", valueName, help };
+}
+
 export type ParsedOptionValue = string | boolean | (string | boolean)[] | undefined;
 
 export interface ParsedCliArgs {

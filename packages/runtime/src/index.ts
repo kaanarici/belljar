@@ -1,5 +1,60 @@
 // SPDX-License-Identifier: Apache-2.0
+export {
+  ActionCache,
+  type ActionCacheDriftPolicy,
+  type ActionCacheEntry,
+  type ActionCacheKey,
+  type ActionCacheOptions,
+  type AgentDriver,
+  type AgentHandoffCheck,
+  type AgentRunHandle,
+  type AgentRunner,
+  type AgentRunnerOptions,
+  type AgentRunOptions,
+  type AgentRunResult,
+  type AgentRunStatus,
+  type AgentStepRecord,
+  type AgentTranscriptEntry,
+  type AgentTurnResult,
+  buildJudgeMessages,
+  cacheKeyFromUrl,
+  createAgentRunner,
+  createModelJudge,
+  DEFAULT_AGENT_MAX_STEPS,
+  formatActionCacheKey,
+  type JudgeDecision,
+  type JudgeFn,
+  type JudgeInput,
+  type JudgeModelTrace,
+  type JudgeVerdict,
+  MAX_AGENT_MAX_STEPS,
+  normalizeCacheInstruction,
+  parseJudgeVerdict,
+  redactActReceipt,
+  validateJudgeVerdict,
+} from "./agent/index.ts";
 export { replayApiEndpoint, toWebMcpTools } from "./api-exporter.ts";
+export {
+  type BudgetCancellation,
+  BudgetExceededError,
+  BudgetKeyConflictError,
+  BudgetLedgerError,
+  type BudgetLedgerErrorCode,
+  type BudgetLimitKind,
+  type BudgetReservation,
+  type BudgetReservationStatus,
+  type BudgetSettlement,
+  type BudgetSnapshot,
+  calculateMicroUsd,
+  MICRO_USD_PER_USD,
+  type ModelPricing,
+  parseUsdToMicroUsd,
+  type ReserveBudgetInput,
+  type SettleBudgetInput,
+  SpendingCapLedger,
+  type SpendingCapOptions,
+} from "./budget/index.ts";
+export { type RuntimeCatalogContext, runtimeCatalogHandlers } from "./catalog-handlers.ts";
 export {
   ActionRefusalError,
   createPointerState,
@@ -15,28 +70,78 @@ export {
   type ScrollTick,
   sampleTargetPoint,
 } from "./executor.ts";
+export {
+  BUILT_IN_BLOCK_LISTS,
+  BUILTIN_NAVIGATION_POLICIES,
+  createDefaultNavigationPolicyRegistry,
+  DEFAULT_FETCH_MAX_BYTES,
+  DEFAULT_FETCH_MAX_REDIRECTS,
+  DEFAULT_FETCH_TIMEOUT_MS,
+  decodeHtmlEntities,
+  type ExtractedHtmlDocument,
+  evaluateNavigationPolicy,
+  extractHtmlDocument,
+  type FetchDnsLookup,
+  type FetchErrorMeta,
+  type FetchOutputFormat,
+  type FetchPageOptions,
+  type FetchPageResult,
+  FetchPolicyError,
+  type FetchPolicyErrorCode,
+  type FetchProfileAuth,
+  fetchPage,
+  hostMatchesDomain,
+  htmlToMarkdown,
+  htmlToText,
+  MAX_FETCH_MAX_BYTES,
+  NAVIGATION_BLOCK_CATEGORIES,
+  type NavigationBlockCategory,
+  type NavigationPolicy,
+  type NavigationPolicyDecision,
+  NavigationPolicyRegistry,
+  type ResolvedNavigationPolicy,
+  resolveNavigationPolicy,
+  selectCookiesForRequest,
+} from "./fetch/index.ts";
+export {
+  type ExecuteGraduatedReadOptions,
+  executeGraduatedRead,
+  type GraduatedReadExecutionResult,
+  type GraduatedReadPlan,
+  type GraduatedReadPolicy,
+  type GraduatedReadPredicate,
+  type GraduatedReadQualificationResult,
+  GraduatedReadRegistry,
+  type GraduatedReadRegistryStats,
+  type GraduatedReadStep,
+  type GraduatedReadStepResult,
+  type QualifyGraduatedReadOptions,
+  qualifyGraduatedRead,
+  verifyGraduatedReadPlanDigest,
+} from "./graduated-read.ts";
 export { HandoffController } from "./handoff.ts";
+export { type LiveViewToken, LiveViewTokenStore } from "./live-tokens.ts";
 export {
   createLiveViewNonce,
   createLiveViewServer,
   LiveViewerLimitError,
   type LiveViewServer,
-  type LiveViewToken,
-  LiveViewTokenStore,
   liveViewPageHeaders,
   renderLiveViewPage,
 } from "./live-view.ts";
 export {
-  EncryptedProfileStore,
-  type EncryptedProfileStoreOptions,
   FileProfileStorage,
-  generateProfileMasterKey,
-  type LoadedProfile,
-  type LoadProfileParams,
   MemoryProfileStorage,
   ProfileAuthError,
   type ProfileStorage,
   ProfileVersionConflictError,
+} from "./profile-storage.ts";
+export {
+  EncryptedProfileStore,
+  type EncryptedProfileStoreOptions,
+  generateProfileMasterKey,
+  type LoadedProfile,
+  type LoadProfileParams,
   type SaveProfileParams,
 } from "./profiles.ts";
 export {
@@ -46,34 +151,64 @@ export {
   signPreparedReceiptEvidence,
   verifyReceipt,
 } from "./receipts.ts";
+export {
+  concatList,
+  type EncodeRecordingVideoInput,
+  encodeRecordingVideo,
+  RECORDING_EXPORT_ERROR_CODES,
+  RecordingExportError,
+  type RecordingExportErrorCode,
+} from "./recording-export.ts";
+export { sweepStaleRecordingDirs } from "./recording-temp.ts";
+export { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 export { executeSandboxedScript } from "./script.ts";
 export {
-  type IssueReceiptOptions,
-  RuntimeSession,
-  type RuntimeSessionOptions,
-  type SessionTraceHandle,
-  type SessionTraceOptions,
-} from "./session.ts";
+  createOpenAICompatibleModel,
+  type ModelCompletionResult,
+  type ModelMessage,
+  type ModelPort,
+  type ModelUsage,
+  modelFromEnv,
+  type OpenAICompatibleModelOptions,
+  SemanticError,
+  type SemanticErrorCode,
+} from "./semantic/model.ts";
+export type { PlannedStep, SecretAuthorization, SemanticPage } from "./semantic/plan.ts";
+export { checkExtractSchema, type ExtractSchema, validateExtracted } from "./semantic/schema.ts";
 export {
-  applySnapshotTokenBudget,
-  assertSnapshotBudget,
-  type BudgetedSnapshotOptions,
+  createSemanticSession,
+  replaySteps,
+  type SemanticActOptions,
+  type SemanticActResult,
+  type SemanticBudgetOptions,
+  type SemanticDriver,
+  type SemanticMetrics,
+  type SemanticSession,
+  type SemanticSessionOptions,
+  type SemanticTranscriptEntry,
+} from "./semantic/session.ts";
+export { RuntimeSession, type RuntimeSessionOptions } from "./session.ts";
+export type { IssueReceiptOptions } from "./session-resources.ts";
+export type { SessionTraceHandle, SessionTraceOptions } from "./session-tracing.ts";
+export {
   formatSnapshotTree,
-  lineDiffOps,
-  type SnapshotBudgetReport,
   type SnapshotSearchOptions,
   type SnapshotSearchResult,
   scanSnapshot,
   searchSnapshot,
 } from "./snapshot.ts";
 export {
-  createHermeticReplayer,
-  type HermeticReplayer,
-  HermeticReplayMissError,
+  applySnapshotTokenBudget,
+  assertSnapshotBudget,
+  type BudgetedSnapshotOptions,
+  type SnapshotBudgetReport,
+} from "./snapshot-budget.ts";
+export { lineDiffOps } from "./snapshot-diff.ts";
+export { type TraceHttpInput, TraceRecorder, type TraceRecorderOptions } from "./trace.ts";
+export { compileTrace } from "./trace-compiler.ts";
+export {
   type JsonValue,
   normalizeTraceStep,
-  parseAndVerifyTrace,
-  type ReplayActionResult,
   type SignedTrace,
   scrubTraceUrl,
   TRACE_FILE_EXTENSION,
@@ -84,16 +219,28 @@ export {
   type TraceEntry,
   type TraceHeader,
   type TraceHttpEntry,
-  type TraceHttpInput,
-  TraceRecorder,
-  type TraceRecorderOptions,
   type TraceSignature,
   type TraceSnapshotEntry,
   type TraceTargetDescriptor,
   type TraceVerificationCode,
   TraceVerificationError,
   type VerifiedTrace,
-} from "./trace.ts";
+} from "./trace-format.ts";
+export {
+  createHermeticReplayer,
+  type HermeticReplayer,
+  HermeticReplayMissError,
+  parseAndVerifyTrace,
+  type ReplayActionResult,
+} from "./trace-reader.ts";
+export {
+  unifiedLineDiff,
+  type WatchEvent,
+  type WatchOptions,
+  type WatchSnapshotSource,
+  watchSession,
+} from "./watch.ts";
+export { SessionWatchJournal, type WatchJournalSource } from "./watch-journal.ts";
 export {
   type CompiledStep,
   type CompiledStepResult,
@@ -103,21 +250,13 @@ export {
   type CompiledWorkflowResult,
   type CompiledWorkflowSession,
   type CompileTraceOptions,
-  compileTrace,
   type DriftDecision,
   diffJsonShape,
   type ExpectedActionRequest,
   inferJsonShape,
   type JsonShapeDescriptor,
   type RunCompiledWorkflowOptions,
-  runCompiledWorkflow,
   TraceCompileError,
   type TraceCompileErrorCode,
-} from "./trace-compiler.ts";
-export {
-  unifiedLineDiff,
-  type WatchEvent,
-  type WatchOptions,
-  type WatchSnapshotSource,
-  watchSession,
-} from "./watch.ts";
+} from "./workflow-model.ts";
+export { runCompiledWorkflow } from "./workflow-replay.ts";

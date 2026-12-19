@@ -1,0 +1,189 @@
+[
+  {
+    "name": "create",
+    "since": "1.0",
+    "rights": [
+      "session:create"
+    ],
+    "mcp": true,
+    "stream": false,
+    "creates": true,
+    "fields": [
+      {
+        "name": "url",
+        "type": "string",
+        "optional": false,
+        "since": "1.0"
+      }
+    ]
+  },
+  {
+    "name": "snapshot",
+    "since": "1.0",
+    "rights": [
+      "session:read"
+    ],
+    "mcp": true,
+    "stream": false,
+    "creates": false,
+    "fields": [
+      {
+        "name": "session",
+        "type": "string",
+        "optional": false,
+        "since": "1.0"
+      }
+    ]
+  },
+  {
+    "name": "act",
+    "since": "1.0",
+    "rights": [
+      "session:write"
+    ],
+    "mcp": true,
+    "stream": false,
+    "creates": false,
+    "fields": [
+      {
+        "name": "session",
+        "type": "string",
+        "optional": false,
+        "since": "1.0"
+      },
+      {
+        "name": "ref",
+        "type": "string",
+        "optional": false,
+        "since": "1.0"
+      },
+      {
+        "name": "action",
+        "type": "string",
+        "optional": false,
+        "since": "1.0",
+        "enum": [
+          "click"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "upload",
+    "since": "1.0",
+    "rights": [
+      "session:write"
+    ],
+    "mcp": false,
+    "stream": false,
+    "creates": false,
+    "fields": [
+      {
+        "name": "session",
+        "type": "string",
+        "optional": false,
+        "since": "1.0"
+      },
+      {
+        "name": "ref",
+        "type": "string",
+        "optional": false,
+        "since": "1.0"
+      },
+      {
+        "name": "name",
+        "type": "string",
+        "optional": false,
+        "since": "1.0"
+      },
+      {
+        "name": "data_b64",
+        "type": "string",
+        "optional": false,
+        "since": "1.0"
+      }
+    ]
+  },
+  {
+    "name": "handoff",
+    "since": "1.0",
+    "rights": [
+      "session:control"
+    ],
+    "mcp": true,
+    "stream": false,
+    "creates": false,
+    "fields": [
+      {
+        "name": "session",
+        "type": "string",
+        "optional": false,
+        "since": "1.0"
+      },
+      {
+        "name": "to",
+        "type": "string",
+        "optional": false,
+        "since": "1.0",
+        "enum": [
+          "agent",
+          "human"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "watch",
+    "since": "1.0",
+    "rights": [
+      "session:read"
+    ],
+    "mcp": true,
+    "stream": true,
+    "creates": false,
+    "fields": [
+      {
+        "name": "session",
+        "type": "string",
+        "optional": false,
+        "since": "1.0"
+      },
+      {
+        "name": "after",
+        "type": "integer",
+        "optional": false,
+        "since": "1.0"
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "optional": false,
+        "since": "1.0"
+      },
+      {
+        "name": "wait_ms",
+        "type": "integer",
+        "optional": false,
+        "since": "1.0"
+      }
+    ]
+  },
+  {
+    "name": "close",
+    "since": "1.0",
+    "rights": [
+      "session:create"
+    ],
+    "mcp": true,
+    "stream": false,
+    "creates": false,
+    "fields": [
+      {
+        "name": "session",
+        "type": "string",
+        "optional": false,
+        "since": "1.0"
+      }
+    ]
+  }
+]

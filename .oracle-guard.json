@@ -1,0 +1,10 @@
+{
+  "oracle": [
+    "packages/evals/src/ruler/**",
+    "packages/evals/src/bench-verdict.ts",
+    "packages/evals/test/bench-honesty.test.ts",
+    "packages/evals/test/ruler-*.test.ts",
+    "scripts/check-boundaries.ts",
+    "scripts/ast-checks.ts"
+  ]
+}

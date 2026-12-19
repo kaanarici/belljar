@@ -1,44 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
+import type * as Contracts from "@belljar/contracts";
 import {
-  ActionUnknownAfterDispatchError,
-  ControlAuthError,
-  type ControlCapability,
-  type ControlStateView,
+  type AccessAuditLog,
+  CATALOG_VERSION,
+  CatalogDispatcher,
   canonicalWireJson,
-  EgressRefusedError,
-  LeaseExpiredError,
-  type OpName,
-  type OpReply,
-  type OpRequest,
-  type SessionMetaDelta,
-  type SnapshotWire,
-  StaleGenerationError,
-  TabError,
+  catalogRightsForControl,
+  isCatalogOpName,
   WIRE_LIMITS,
-  type WireErrorCode,
 } from "@belljar/contracts";
-import { CdpConnectionClosedError } from "@belljar/engine";
-import { ActionRefusalError, type RuntimeSession } from "@belljar/runtime";
+import { AUTOMATION } from "@belljar/engine/internal";
+import { type RuntimeSession, runtimeCatalogHandlers } from "@belljar/runtime";
+import { type DurableActParams, runDurableAct } from "./effect-gate.ts";
+import {
+  attachPreencodedJson,
+  DaemonHttpError,
+  getPreencodedJson,
+  mapRuntimeErrorToHttp,
+} from "./op-errors.ts";
+import { jsonBytes, StateViewMemo, sameCursor } from "./state-view.ts";
 
-export class DaemonHttpError extends Error {
-  readonly status: number;
-  readonly code: WireErrorCode;
-  readonly reason?: string;
-  readonly retryAfterMs?: number;
+export { buildBoundedStateView } from "./state-view.ts";
+export { attachPreencodedJson, DaemonHttpError, getPreencodedJson, mapRuntimeErrorToHttp };
 
-  constructor(status: number, code: WireErrorCode, reason?: string, retryAfterMs?: number) {
-    super(reason ? `${code}: ${reason}` : code);
-    this.name = "DaemonHttpError";
-    this.status = status;
-    this.code = code;
-    this.reason = reason;
-    this.retryAfterMs = retryAfterMs;
-  }
-}
+const runtimeCatalogDispatcher = new CatalogDispatcher(runtimeCatalogHandlers);
 
-const READ_ALLOWED_OPS = new Set<OpName>([
+const READ_ALLOWED_OPS = new Set<Contracts.OpName>([
   "snapshot",
+  "watch",
   "exportApiSpec",
   "prepareReceipt",
   "handoffDetect",
@@ -46,19 +36,23 @@ const READ_ALLOWED_OPS = new Set<OpName>([
   "controlQueryText",
   "controlWaitForSelector",
   "controlScreenshot",
+  "controlPdf",
   "controlTrace",
   "tabList",
 ]);
 
-const FULL_ONLY_OPS = new Set<OpName>(["controlEvaluateIsolated"]);
+const FULL_ONLY_OPS = new Set<Contracts.OpName>(["controlEvaluateIsolated"]);
 
-const STATEFUL_SERIALIZED_OPS = new Set<OpName>([
+export type DurableOp = Pick<DurableActParams, "store" | "project" | "run" | "writer">;
+
+const STATEFUL_SERIALIZED_OPS = new Set<Contracts.OpName>([
   "goto",
   "snapshot",
   "act",
   "run",
   "handoffPause",
   "handoffResume",
+  "handoffCancel",
   "handoffImport",
   "controlEvaluateIsolated",
   "tabOpen",
@@ -66,11 +60,15 @@ const STATEFUL_SERIALIZED_OPS = new Set<OpName>([
   "tabClose",
 ]);
 
+const STATE_VIEW_OPS = new Set<Contracts.OpName>(["goto", "act", "run", "tabOpen", "tabSwitch", "tabClose"]);
+const INLINE_STATE_VIEW_BYTES = 2 * 1024 * 1024;
+const TRACE_STATE_VIEW_BYTES = 6 * 1024 * 1024;
+
 interface CachedOpEntry {
   argsHash: string;
   byteSize: number;
-  promise?: Promise<OpReply>;
-  completed?: OpReply;
+  promise?: Promise<Contracts.OpReply>;
+  completed?: Contracts.OpReply;
   completedAtMs?: number;
 }
 
@@ -87,6 +85,7 @@ export class LeaseOpLane {
   private cacheBytes = 0;
   private metaSeq = 0;
   private closed = false;
+  private readonly stateMemo = new StateViewMemo();
   private readonly maxQueued: number;
   private readonly maxCacheBytes: number;
   private readonly maxOutputBytes: number;
@@ -97,7 +96,7 @@ export class LeaseOpLane {
     this.maxOutputBytes = options.maxOutputBytes ?? WIRE_LIMITS.MAX_JSON_OUTPUT_BYTES;
   }
 
-  buildMetaDelta(runtime: RuntimeSession): SessionMetaDelta {
+  buildMetaDelta(runtime: RuntimeSession): Contracts.SessionMetaDelta {
     this.metaSeq += 1;
     const handoff = runtime.handoff();
     const events = handoff.events();
@@ -106,6 +105,8 @@ export class LeaseOpLane {
       latestSnapshotId: runtime.latestSnapshotId,
       humanInteractionSeq: runtime.humanInteractionSeq,
       handoffState: handoff.state,
+      turn: runtime.writers.turn,
+      ...(runtime.writers.interval ? { writer: runtime.writers.interval.writer.kind } : {}),
       networkEnabled: runtime.isNetworkDomainEnabled,
       ...(events.length > 0 ? { recentHandoffEvents: events.slice(-16) } : {}),
     };
@@ -114,6 +115,7 @@ export class LeaseOpLane {
   close(): void {
     this.closed = true;
     this.cache.clear();
+    this.stateMemo.clear();
     this.cacheBytes = 0;
     const waiters = this.queue.splice(0, this.queue.length);
     for (const wake of waiters) {
@@ -164,38 +166,251 @@ export class LeaseOpLane {
     }
   }
 
+  private async invoke(
+    runtime: RuntimeSession,
+    request: Contracts.OpRequest,
+    meta: {
+      idempotencyKey?: string;
+      clientVersion?: string;
+      principalId?: string;
+      grantId: string;
+      capability: Contracts.ControlCapability;
+      auditLog?: AccessAuditLog;
+      durable?: DurableOp;
+      assertAuthorized: () => void;
+    },
+  ): Promise<unknown> {
+    if (isCatalogOpName(request.op)) {
+      const dispatched = await runtimeCatalogDispatcher.invoke(
+        { runtime },
+        {
+          op: request.op,
+          args: request.args,
+          clientVersion: meta.clientVersion ?? CATALOG_VERSION,
+          auth: {
+            authenticated: true,
+            ...(meta.principalId ? { principalId: meta.principalId } : {}),
+            credentialId: meta.grantId,
+            rights: catalogRightsForControl("owner", meta.capability),
+          },
+          ...(meta.auditLog ? { auditLog: meta.auditLog } : {}),
+        },
+      );
+      return dispatched.value;
+    }
+    const { idempotencyKey } = meta;
+    switch (request.op) {
+      case "goto": {
+        return await runtime.goto(request.args.url, request.args.options);
+      }
+      case "act": {
+        if (meta.durable && idempotencyKey) {
+          return await runDurableAct({
+            ...meta.durable,
+            key: idempotencyKey,
+            step: request.args.step,
+            options: request.args.options,
+            runtime,
+            assertAuthorized: meta.assertAuthorized,
+          });
+        }
+        const opts = request.args.options ? { ...request.args.options } : undefined;
+        if (idempotencyKey && opts && !opts.idempotencyKey) {
+          opts.idempotencyKey = idempotencyKey;
+        }
+        return await runtime.act(
+          request.args.step,
+          opts ?? (idempotencyKey ? { idempotencyKey } : undefined),
+        );
+      }
+      case "run": {
+        const opts = request.args.options ? { ...request.args.options } : undefined;
+        if (idempotencyKey && opts && !opts.idempotencyKey) {
+          opts.idempotencyKey = idempotencyKey;
+        }
+        return await runtime.run(
+          request.args.steps,
+          opts ?? (idempotencyKey ? { idempotencyKey } : undefined),
+        );
+      }
+      case "exportApiSpec": {
+        const spec = await runtime.exportApiSpec();
+        return {
+          version: spec.version,
+          generatedAt: spec.generatedAt,
+          sourceUrl: spec.sourceUrl,
+          endpoints: spec.endpoints,
+          redactedFields: spec.redactedFields,
+        };
+      }
+      case "prepareReceipt": {
+        return await runtime.prepareReceiptEvidence(request.args);
+      }
+      case "handoffDetect": {
+        return await runtime.detectHandoff();
+      }
+      case "handoffPause": {
+        return await runtime.handoff().pause(request.args.reason);
+      }
+      case "handoffResume":
+        return await runtime.takeBack(request.args);
+      case "handoffStop":
+        return { turn: runtime.writers.stop().turn, state: runtime.handoff().state };
+      case "handoffCancel": {
+        return await runtime.handoff().cancel();
+      }
+      case "handoffExport": {
+        return await runtime.handoff().exportState();
+      }
+      case "handoffImport": {
+        await runtime.handoff().importState(request.args.state);
+        return null;
+      }
+      case "controlEvaluateIsolated": {
+        using _w = runtime.writers.enter(AUTOMATION);
+        return await runtime.control.evaluateIsolated(request.args.expression);
+      }
+      case "controlWaitForSelector": {
+        return await runtime.control.waitForSelector(request.args.selector, request.args.timeoutMs);
+      }
+      case "controlQueryText": {
+        return await runtime.control.queryText(request.args.selector);
+      }
+      case "controlScreenshot": {
+        const bytes = await runtime.control.screenshot();
+        return { base64: Buffer.from(bytes).toString("base64") };
+      }
+      case "controlPdf":
+        return await runtime.pdf(request.args);
+      case "controlTrace": {
+        const budget = Math.min(TRACE_STATE_VIEW_BYTES, this.maxOutputBytes - 64 * 1024);
+        return this.stateMemo.view(runtime, budget);
+      }
+      case "tabList": {
+        return await runtime.tabs();
+      }
+      case "tabOpen": {
+        return await runtime.openTab(request.args.url);
+      }
+      case "tabSwitch": {
+        return await runtime.switchTab(request.args.targetId);
+      }
+      case "tabClose": {
+        await runtime.closeTab(request.args.targetId);
+        return null;
+      }
+      case "dialogs":
+        return runtime.dialogs();
+      case "setDialogPolicy":
+        await runtime.setDialogPolicy(request.args.policy);
+        return null;
+    }
+  }
+
+  /**
+   * Inlines post-op evidence (a tail delta when the caller sent a cursor), encoding it once and splicing
+   * it into `baseJson`; the final wire JSON is attached for `makeJsonResponse`.
+   */
+  private attachState(
+    reply: Contracts.OpReply,
+    runtime: RuntimeSession,
+    request: Contracts.OpRequest,
+    baseJson = JSON.stringify(reply),
+    baseBytes = Buffer.byteLength(baseJson, "utf8"),
+    omitState = false,
+  ): Contracts.OpReply {
+    const budget = Math.min(INLINE_STATE_VIEW_BYTES, this.maxOutputBytes - baseBytes - 14);
+    if (
+      omitState ||
+      isCatalogOpName(request.op) ||
+      !STATE_VIEW_OPS.has(request.op) ||
+      budget <= 0 ||
+      typeof runtime.control.flightTrace !== "function" ||
+      typeof runtime.control.networkReceipts !== "function"
+    ) {
+      return attachPreencodedJson(reply, baseJson, baseBytes);
+    }
+    const state = request.stateCursor
+      ? this.stateMemo.delta(runtime, request.stateCursor, budget)
+      : { kind: "full" as const, stateView: this.stateMemo.view(runtime, budget) };
+    const stateJson = JSON.stringify(state.kind === "delta" ? state.stateDelta : state.stateView);
+    const stateBytes = Buffer.byteLength(stateJson, "utf8");
+    if (stateBytes > budget) return attachPreencodedJson(reply, baseJson, baseBytes);
+    if (state.kind === "delta") reply.stateDelta = state.stateDelta;
+    else reply.stateView = state.stateView;
+    // ASCII key prefix, so its string length is its UTF-8 length; the replaced `}` is re-appended.
+    const prefix = state.kind === "delta" ? ',"stateDelta":' : ',"stateView":';
+    const json = `${baseJson.slice(0, -1)}${prefix}${stateJson}}`;
+    return attachPreencodedJson(reply, json, baseBytes + prefix.length + stateBytes);
+  }
+
+  /** A cached delta is only valid for the cursor it was built against; other replays get fresh state. */
+  private forReplay(
+    reply: Contracts.OpReply,
+    runtime: RuntimeSession,
+    request: Contracts.OpRequest,
+  ): Contracts.OpReply {
+    if (!reply.stateDelta || sameCursor(reply.stateDelta.base, request.stateCursor)) return reply;
+    return this.attachState({ value: reply.value, meta: reply.meta }, runtime, request);
+  }
+
   async dispatch(params: {
     runtime: RuntimeSession;
     generation: number;
     grantId: string;
-    capability: ControlCapability;
-    request: OpRequest;
+    principalId?: string;
+    capability: Contracts.ControlCapability;
+    request: Contracts.OpRequest;
     idempotencyKey?: string;
+    clientVersion?: string;
+    omitState?: boolean;
+    auditLog?: AccessAuditLog;
+    /** A keyed `act` on this run stream is decided by its durable records, never by this cache. */
+    durable?: DurableOp;
     assertAuthorized: () => void;
-  }): Promise<OpReply> {
-    const { runtime, generation, grantId, capability, request, idempotencyKey, assertAuthorized } = params;
+  }): Promise<Contracts.OpReply> {
+    const {
+      runtime,
+      generation,
+      grantId,
+      principalId,
+      capability,
+      request,
+      idempotencyKey,
+      clientVersion,
+      omitState,
+      auditLog,
+      assertAuthorized,
+    } = params;
+    const durable = request.op === "act" && idempotencyKey ? params.durable : undefined;
 
     assertAuthorized();
 
-    if (capability === "read" && !READ_ALLOWED_OPS.has(request.op)) {
-      throw new DaemonHttpError(403, "forbidden", "capability_read_only");
-    }
-    if (capability !== "full" && FULL_ONLY_OPS.has(request.op)) {
-      throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
-    }
+    const denied = (reason: string): never => {
+      throw new DaemonHttpError(403, "forbidden", reason, undefined, {
+        retryable: false,
+        ...(principalId ? { principalId } : {}),
+        credentialId: grantId,
+      });
+    };
+    if (capability === "read" && !READ_ALLOWED_OPS.has(request.op)) denied("capability_read_only");
+    if (capability !== "full" && FULL_ONLY_OPS.has(request.op)) denied("capability_requires_full");
     if (request.op === "act" && capability !== "full" && request.args.step.op === "eval") {
-      throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
+      denied("capability_requires_full");
     }
     if (
       request.op === "run" &&
       capability !== "full" &&
       request.args.steps.some((step) => step.op === "eval")
     ) {
-      throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
+      denied("capability_requires_full");
     }
 
-    const argsHash = createHash("sha256").update(canonicalWireJson(request.args)).digest("hex");
-    const cacheKey = idempotencyKey ? `${generation}:${grantId}:${request.op}:${idempotencyKey}` : null;
+    const cacheKey =
+      idempotencyKey && !durable ? `${generation}:${grantId}:${request.op}:${idempotencyKey}` : null;
+    const argsHash = cacheKey
+      ? createHash("sha256").update(canonicalWireJson(request.args)).digest("hex")
+      : "";
 
     if (cacheKey) {
       const existing = this.cache.get(cacheKey);
@@ -205,173 +420,51 @@ export class LeaseOpLane {
         }
         if (existing.completed) {
           assertAuthorized();
-          return existing.completed;
+          return this.forReplay(existing.completed, runtime, request);
         }
         if (existing.promise) {
           const result = await existing.promise;
           assertAuthorized();
-          return result;
+          return this.forReplay(result, runtime, request);
         }
       }
     }
 
-    const execute = async (): Promise<OpReply> => {
+    const execute = async (): Promise<Contracts.OpReply> => {
       assertAuthorized();
       let value: unknown;
       try {
-        switch (request.op) {
-          case "goto": {
-            value = await runtime.goto(request.args.url, request.args.options);
-            break;
-          }
-          case "snapshot": {
-            const snap = await runtime.snapshot(request.args);
-            const wire: SnapshotWire = {
-              snapshotId: snap.snapshotId,
-              url: snap.url,
-              title: snap.title,
-              tree: snap.tree,
-              nodes: snap.nodes,
-              nodeCount: snap.nodeCount,
-              interactiveCount: snap.interactiveCount,
-              diffMode: snap.diffMode,
-              estimatedTokens: snap.estimatedTokens,
-              savedTokens: snap.savedTokens,
-              webMcpTools: snap.webMcpTools,
-              snapshotMs: snap.snapshotMs,
-              capturedAtMs: snap.capturedAtMs,
-            };
-            value = wire;
-            break;
-          }
-          case "act": {
-            const opts = request.args.options ? { ...request.args.options } : undefined;
-            if (idempotencyKey && opts && !opts.idempotencyKey) {
-              opts.idempotencyKey = idempotencyKey;
-            }
-            value = await runtime.act(
-              request.args.step,
-              opts ?? (idempotencyKey ? { idempotencyKey } : undefined),
-            );
-            break;
-          }
-          case "run": {
-            const opts = request.args.options ? { ...request.args.options } : undefined;
-            if (idempotencyKey && opts && !opts.idempotencyKey) {
-              opts.idempotencyKey = idempotencyKey;
-            }
-            value = await runtime.run(
-              request.args.steps,
-              opts ?? (idempotencyKey ? { idempotencyKey } : undefined),
-            );
-            break;
-          }
-          case "exportApiSpec": {
-            const spec = await runtime.exportApiSpec();
-            value = {
-              version: spec.version,
-              generatedAt: spec.generatedAt,
-              sourceUrl: spec.sourceUrl,
-              endpoints: spec.endpoints,
-              redactedFields: spec.redactedFields,
-            };
-            break;
-          }
-          case "prepareReceipt": {
-            value = await runtime.prepareReceiptEvidence(request.args);
-            break;
-          }
-          case "handoffDetect": {
-            value = await runtime.detectHandoff();
-            break;
-          }
-          case "handoffPause": {
-            value = await runtime.handoff().pause(request.args.reason);
-            break;
-          }
-          case "handoffResume": {
-            value = await runtime.handoff().resume(request.args.updatedState);
-            break;
-          }
-          case "handoffExport": {
-            value = await runtime.handoff().exportState();
-            break;
-          }
-          case "handoffImport": {
-            await runtime.handoff().importState(request.args.state);
-            value = null;
-            break;
-          }
-          case "controlEvaluateIsolated": {
-            value = await runtime.control.evaluateIsolated(request.args.expression);
-            break;
-          }
-          case "controlWaitForSelector": {
-            value = await runtime.control.waitForSelector(request.args.selector, request.args.timeoutMs);
-            break;
-          }
-          case "controlQueryText": {
-            value = await runtime.control.queryText(request.args.selector);
-            break;
-          }
-          case "controlScreenshot": {
-            const bytes = await runtime.control.screenshot();
-            value = { base64: Buffer.from(bytes).toString("base64") };
-            break;
-          }
-          case "controlTrace": {
-            const trace = runtime.control.flightTrace();
-            const lastMainDocumentStatus = runtime.control.getLastMainDocumentStatus?.();
-            const stateView: ControlStateView = {
-              networkReceipts: runtime.control.networkReceipts(),
-              bytesByResourceType: runtime.control.bytesByResourceType(),
-              ...(lastMainDocumentStatus !== undefined ? { lastMainDocumentStatus } : {}),
-              flightTrace: trace,
-            };
-            value = stateView;
-            break;
-          }
-          case "tabList": {
-            value = await runtime.tabs();
-            break;
-          }
-          case "tabOpen": {
-            value = await runtime.openTab(request.args.url);
-            break;
-          }
-          case "tabSwitch": {
-            value = await runtime.switchTab(request.args.targetId);
-            break;
-          }
-          case "tabClose": {
-            await runtime.closeTab(request.args.targetId);
-            value = null;
-            break;
-          }
-        }
+        value = await this.invoke(runtime, request, {
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          ...(clientVersion !== undefined ? { clientVersion } : {}),
+          ...(principalId ? { principalId } : {}),
+          grantId,
+          capability,
+          ...(auditLog ? { auditLog } : {}),
+          ...(durable ? { durable } : {}),
+          assertAuthorized,
+        });
       } catch (error) {
         const mapped = mapRuntimeErrorToHttp(error);
-        if (mapped.status === 500) {
-          assertAuthorized();
-        }
+        if (mapped.status === 500) assertAuthorized();
         throw mapped;
       }
 
       assertAuthorized();
-      const reply: OpReply = {
-        value: value as OpReply["value"],
+      const reply: Contracts.OpReply = {
+        value: value as Contracts.OpReply["value"],
         meta: this.buildMetaDelta(runtime),
       };
 
-      const encodedBytes = Buffer.byteLength(JSON.stringify(reply), "utf8");
-      if (encodedBytes > this.maxOutputBytes) {
+      const baseJson = JSON.stringify(reply);
+      const baseBytes = Buffer.byteLength(baseJson, "utf8");
+      if (baseBytes > this.maxOutputBytes) {
         throw new DaemonHttpError(413, "payload_too_large", "operation_result_exceeds_limit");
       }
-
-      return reply;
+      return this.attachState(reply, runtime, request, baseJson, baseBytes, omitState === true);
     };
 
-    const runOp = (): Promise<OpReply> =>
+    const runOp = (): Promise<Contracts.OpReply> =>
       STATEFUL_SERIALIZED_OPS.has(request.op) ? this.runSerialized(execute) : execute();
 
     if (!cacheKey) {
@@ -384,7 +477,7 @@ export class LeaseOpLane {
 
     try {
       const reply = await promise;
-      const byteSize = Buffer.byteLength(JSON.stringify(reply), "utf8");
+      const byteSize = getPreencodedJson(reply)?.byteLength ?? jsonBytes(reply);
       entry.promise = undefined;
       if (byteSize <= this.maxCacheBytes) {
         this.evictCacheToFit(byteSize);
@@ -401,35 +494,4 @@ export class LeaseOpLane {
       throw error;
     }
   }
-}
-
-export function mapRuntimeErrorToHttp(error: unknown): DaemonHttpError {
-  if (error instanceof DaemonHttpError) return error;
-  if (error instanceof StaleGenerationError) {
-    return new DaemonHttpError(409, "stale_generation", "generation_mismatch");
-  }
-  if (error instanceof LeaseExpiredError) {
-    return new DaemonHttpError(410, "lease_expired", "lease_deadline_expired");
-  }
-  if (error instanceof CdpConnectionClosedError) {
-    return new DaemonHttpError(410, "lease_expired", "cdp_connection_closed");
-  }
-  if (error instanceof ControlAuthError) {
-    return new DaemonHttpError(403, "forbidden", error.reason);
-  }
-  if (error instanceof ActionUnknownAfterDispatchError) {
-    return new DaemonHttpError(503, "action_unknown_after_dispatch", "action_outcome_uncertain");
-  }
-  if (error instanceof EgressRefusedError) {
-    return new DaemonHttpError(403, "egress_refused", error.reason);
-  }
-  if (error instanceof TabError) {
-    return error.reason === "tab_not_found"
-      ? new DaemonHttpError(404, "not_found", error.reason)
-      : new DaemonHttpError(409, "bad_request", error.reason);
-  }
-  if (error instanceof ActionRefusalError) {
-    return new DaemonHttpError(409, "bad_request", `action_refused:${error.reason}`);
-  }
-  return new DaemonHttpError(500, "internal_error", "operation_failed");
 }

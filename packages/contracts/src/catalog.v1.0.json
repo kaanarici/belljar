@@ -1,0 +1,244 @@
+{
+  "version": "1.0",
+  "minClient": "1.0",
+  "errors": {
+    "unauthenticated": {
+      "status": 401,
+      "retryable": false
+    },
+    "unauthorized": {
+      "status": 401,
+      "retryable": false
+    },
+    "forbidden": {
+      "status": 403,
+      "retryable": false
+    },
+    "not_found": {
+      "status": 404,
+      "retryable": false
+    },
+    "unknown_op": {
+      "status": 404,
+      "retryable": false
+    },
+    "invalid_argument": {
+      "status": 400,
+      "retryable": false
+    },
+    "version_unsupported": {
+      "status": 426,
+      "retryable": false
+    },
+    "stale_generation": {
+      "status": 409,
+      "retryable": false
+    },
+    "lease_not_ready": {
+      "status": 409,
+      "retryable": true
+    },
+    "lease_expired": {
+      "status": 410,
+      "retryable": false
+    },
+    "operation_busy": {
+      "status": 429,
+      "retryable": true
+    },
+    "payload_too_large": {
+      "status": 413,
+      "retryable": false
+    },
+    "internal_error": {
+      "status": 500,
+      "retryable": true
+    }
+  },
+  "ops": {
+    "snapshot": {
+      "since": "1.0",
+      "rights": ["session:read"],
+      "effect": "read",
+      "mcp": true,
+      "mcpName": "browser_snapshot",
+      "mcpTitle": "Snapshot page",
+      "mcpDescription": "Return metadata JSON, then the page's accessibility tree (stable @eN refs) as a raw text block. With search, the second block holds only matching lines plus their ancestors (refs are not renumbered).",
+      "cli": true,
+      "cliName": "snapshot",
+      "input": {
+        "maxNodes": {
+          "type": "integer",
+          "optional": true,
+          "min": 1,
+          "max": 10000,
+          "cli": "max-nodes",
+          "mcp": true,
+          "description": "Maximum DOM nodes to collect"
+        },
+        "maxTextLength": {
+          "type": "integer",
+          "optional": true,
+          "min": 1,
+          "max": 10000,
+          "cli": "max-text-length",
+          "mcp": false,
+          "description": "Maximum text characters per node"
+        },
+        "includeText": {
+          "type": "boolean",
+          "optional": true,
+          "cli": "include-text",
+          "mcp": false,
+          "description": "Include non-interactive text nodes"
+        },
+        "interactive": {
+          "type": "boolean",
+          "optional": true,
+          "cli": "interactive",
+          "mcp": true,
+          "description": "Only show controls and their ancestors. Omit to read status text."
+        },
+        "diff": {
+          "type": "boolean",
+          "optional": true,
+          "cli": "diff",
+          "mcp": false,
+          "description": "Only lines changed since the previous snapshot"
+        },
+        "diffOnly": {
+          "type": "boolean",
+          "optional": true,
+          "mcp": true,
+          "description": "Only lines changed since the previous snapshot"
+        },
+        "query": {
+          "type": "string",
+          "optional": true,
+          "maxLength": 500,
+          "cli": "query",
+          "mcp": false,
+          "description": "Filter snapshot to matching nodes and ancestors"
+        },
+        "resetDiff": {
+          "type": "boolean",
+          "optional": true,
+          "cli": "reset-diff",
+          "mcp": false,
+          "description": "Reset snapshot diff baseline"
+        },
+        "budgetTokens": {
+          "type": "integer",
+          "optional": true,
+          "min": 1,
+          "max": 200000,
+          "cli": "budget-tokens",
+          "mcp": false,
+          "description": "Approximate token budget for the rendered tree"
+        },
+        "readOnly": {
+          "type": "boolean",
+          "optional": true,
+          "cli": "read-only",
+          "mcp": false,
+          "description": "Observe without mutating owner snapshot id or diff baseline"
+        },
+        "search": {
+          "type": "string",
+          "optional": true,
+          "maxLength": 500,
+          "cli": "search",
+          "mcp": true,
+          "description": "Case-insensitive text to find"
+        },
+        "contextLines": {
+          "type": "integer",
+          "optional": true,
+          "min": 0,
+          "max": 20,
+          "cli": "context-lines",
+          "mcp": true,
+          "description": "Lines of context around each search match"
+        }
+      },
+      "outputType": "SnapshotCatalogResult"
+    },
+    "watch": {
+      "since": "1.0",
+      "rights": ["session:read"],
+      "effect": "read",
+      "mcp": true,
+      "mcpName": "browser_watch",
+      "mcpTitle": "Watch page changes",
+      "mcpDescription": "Observe bounded page changes from a cursor without mutating owner @eN refs or snapshotId. Pass after=0 for the initial snapshot and after=<cursor> for subsequent diffs.",
+      "cli": true,
+      "cliName": "watch",
+      "cursorField": "after",
+      "input": {
+        "after": {
+          "type": "integer",
+          "optional": true,
+          "min": 0,
+          "max": 1000000000,
+          "cli": "after",
+          "mcp": true,
+          "description": "Watch cursor sequence number to resume from (0 for initial state)"
+        },
+        "limit": {
+          "type": "integer",
+          "optional": true,
+          "min": 1,
+          "max": 100,
+          "cli": "limit",
+          "mcp": true,
+          "description": "Maximum changed events to return in one call"
+        },
+        "waitMs": {
+          "type": "integer",
+          "optional": true,
+          "min": 0,
+          "max": 30000,
+          "cli": "wait-ms",
+          "mcp": true,
+          "description": "Long-poll wait in ms for a page change when no new events are ready"
+        },
+        "pollIntervalMs": {
+          "type": "integer",
+          "optional": true,
+          "min": 10,
+          "max": 10000,
+          "cli": "poll-interval-ms",
+          "mcp": true,
+          "description": "Internal observation interval in ms while waiting"
+        },
+        "debounceMs": {
+          "type": "integer",
+          "optional": true,
+          "min": 0,
+          "max": 5000,
+          "cli": "debounce-ms",
+          "mcp": true,
+          "description": "Settle debounce window in ms before emitting a diff"
+        },
+        "query": {
+          "type": "string",
+          "optional": true,
+          "maxLength": 500,
+          "cli": "query",
+          "mcp": true,
+          "description": "Filter observed tree to matching nodes and ancestors"
+        },
+        "budgetTokens": {
+          "type": "integer",
+          "optional": true,
+          "min": 1,
+          "max": 200000,
+          "cli": "budget-tokens",
+          "mcp": true,
+          "description": "Approximate token budget for each watch event"
+        }
+      },
+      "outputType": "WatchCatalogResult"
+    }
+  }
+}

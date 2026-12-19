@@ -4,6 +4,7 @@ import {
   type CreateReply,
   formatGenerationEtag,
   HTTP_V1_ROUTES,
+  isLoopbackHost,
   ROUTER_PRINCIPAL_HEADER,
   signRouterPrincipalAssertion,
   type WireErrorBody,
@@ -24,6 +25,7 @@ export type PlaceResult =
       status: 400 | 401 | 403 | 409 | 410 | 429 | 503;
       code: WireErrorCode;
       reason?: string;
+      retryable?: boolean;
       retryAfterMs?: number;
     };
 
@@ -36,11 +38,7 @@ export type NodeCreateOutcome =
 
 export function isLoopbackNodeOrigin(origin: string | URL): boolean {
   const parsed = origin instanceof URL ? origin : new URL(origin);
-  const host = parsed.hostname.toLowerCase();
-  if (host === "localhost" || host === "::1" || host === "[::1]" || host === "127.0.0.1") {
-    return true;
-  }
-  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  return isLoopbackHost(parsed.hostname);
 }
 
 export function assertNodeTransportSecurity(

@@ -223,4 +223,97 @@ describe("ControlTokenStore", () => {
     expect(issued[2]!.token.startsWith("pblv_")).toBe(true);
     expect(issued[3]!.token.startsWith("pbho_")).toBe(true);
   });
+
+  test("owner token defaults to the lease deadline while observer tokens keep the 60 s default and explicit ttlMs caps both", () => {
+    const store = new ControlTokenStore();
+    const now = 1_000_000;
+    const deadline = now + 5 * 60_000;
+
+    const owner = store.issue({
+      leaseId: "lease-ttl",
+      generation: 1,
+      principalId: "tenant-1",
+      role: "owner",
+      leaseDeadlineMs: deadline,
+      nowMs: now,
+    });
+    expect(owner.expiresAtMs).toBe(deadline);
+    expect(
+      store.verify({
+        leaseId: "lease-ttl",
+        generation: 1,
+        principalId: "tenant-1",
+        rawToken: owner.token,
+        requestedCapability: "full",
+        nowMs: now + 62_000,
+      }).tokenId,
+    ).toBe(owner.tokenId);
+    expect(
+      store.verify({
+        leaseId: "lease-ttl",
+        generation: 1,
+        principalId: "tenant-1",
+        rawToken: owner.token,
+        requestedCapability: "full",
+        nowMs: deadline,
+      }).tokenId,
+    ).toBe(owner.tokenId);
+    expect(() =>
+      store.verify({
+        leaseId: "lease-ttl",
+        generation: 1,
+        principalId: "tenant-1",
+        rawToken: owner.token,
+        requestedCapability: "full",
+        nowMs: deadline + 1,
+      }),
+    ).toThrow(ControlAuthError);
+
+    const shortOwner = store.issue({
+      leaseId: "lease-ttl",
+      generation: 1,
+      principalId: "tenant-1",
+      role: "owner",
+      ttlMs: 15_000,
+      leaseDeadlineMs: deadline,
+      nowMs: now,
+    });
+    expect(shortOwner.expiresAtMs).toBe(now + 15_000);
+
+    const observer = store.issue({
+      leaseId: "lease-ttl",
+      generation: 1,
+      principalId: "tenant-1",
+      role: "observer",
+      leaseDeadlineMs: deadline,
+      nowMs: now,
+    });
+    expect(observer.expiresAtMs).toBe(now + 60_000);
+    expect(() =>
+      store.verify({
+        leaseId: "lease-ttl",
+        generation: 1,
+        principalId: "tenant-1",
+        rawToken: observer.token,
+        requestedCapability: "read",
+        nowMs: now + 60_001,
+      }),
+    ).toThrow(ControlAuthError);
+
+    store.revokeLease("lease-ttl", now + 10_000);
+    let reason: string | undefined;
+    try {
+      store.verify({
+        leaseId: "lease-ttl",
+        generation: 1,
+        principalId: "tenant-1",
+        rawToken: owner.token,
+        requestedCapability: "full",
+        nowMs: now + 10_000,
+      });
+    } catch (error) {
+      reason = error instanceof ControlAuthError ? error.reason : undefined;
+    }
+    expect(reason).toBe("token_revoked");
+  });
 });
