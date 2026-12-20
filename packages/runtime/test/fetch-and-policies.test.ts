@@ -299,6 +299,21 @@ describe("fetchPage loopback fixture: formats, SSRF, redirects, policies, and au
         res.end();
         return;
       }
+      if (path === "/set-cookie-same") {
+        return send(res, 302, { "set-cookie": "demo=belljar; Path=/; HttpOnly", location: "/public" }, "");
+      }
+      if (path === "/set-cookie-cross") {
+        return send(
+          res,
+          302,
+          { "set-cookie": "demo=secret-from-a; Path=/", location: `${originB}/land` },
+          "",
+        );
+      }
+      if (path === "/require-ua") {
+        if (!req.headers["user-agent"]) return send(res, 403, { "content-type": "text/plain" }, "missing UA");
+        return send(res, 200, { "content-type": "text/plain" }, `ua=${req.headers["user-agent"]}`);
+      }
       if (path === "/app/me" || path === "/public") {
         return send(
           res,
@@ -612,5 +627,30 @@ describe("fetchPage loopback fixture: formats, SSRF, redirects, policies, and au
         profile: { store, profileId: "acct-a", principalId: "tenant-fetch", nowMs: nowMs + 2 },
       }),
     ).rejects.toThrow(/revoked/);
+  });
+
+  test("fetchPage sends a default User-Agent and forwards Set-Cookie across same-origin redirects without leaking cross-origin", async () => {
+    const uaRes = await fetchPage(`${originA}/require-ua`, {
+      allowLoopbackOrigins: [originA],
+      format: "text",
+    });
+    expect(uaRes.status).toBe(200);
+    expect(uaRes.content).toContain("BelljarFetch/");
+
+    const sameOriginCookie = await fetchPage(`${originA}/set-cookie-same`, {
+      allowLoopbackOrigins: [originA],
+      format: "json",
+    });
+    expect(sameOriginCookie.redirectCount).toBe(1);
+    expect(sameOriginCookie.json).toEqual({ path: "/public", cookie: "demo=belljar" });
+
+    const hitsBBefore = hitsB.length;
+    const crossOriginCookie = await fetchPage(`${originA}/set-cookie-cross`, {
+      allowLoopbackOrigins: [originA, originB],
+      format: "json",
+    });
+    expect(crossOriginCookie.redirectCount).toBe(1);
+    expect(crossOriginCookie.json).toEqual({ server: "B", path: "/land", cookie: null, authorization: null });
+    expect(hitsB[hitsBBefore]?.cookie).toBeUndefined();
   });
 });

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import type { SessionCookieState } from "@belljar/contracts";
 import { isLoopbackIp, isPrivateOrReservedIp, redactUrl } from "@belljar/engine";
 import { parseIpv6Bytes } from "@belljar/engine/internal";
 import type { EncryptedProfileStore } from "../profiles.ts";
@@ -18,6 +19,7 @@ import {
   type FetchOutputFormat,
   FetchPolicyError,
   type FetchPolicyErrorCode,
+  parseSetCookieHeaders,
   pinnedHttpRequest,
   redactResponseHeaders,
   selectCookiesForRequest,
@@ -27,6 +29,7 @@ export const DEFAULT_FETCH_MAX_BYTES = 2 * 1024 * 1024;
 export const MAX_FETCH_MAX_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_FETCH_MAX_REDIRECTS = 5;
 export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+export const DEFAULT_FETCH_USER_AGENT = "BelljarFetch/1.0 (+https://github.com/kaanarici/belljar)";
 
 export type FetchDnsLookup = (
   hostname: string,
@@ -201,6 +204,65 @@ function loadProfileAuth(profile: FetchProfileAuth | undefined) {
   return { cookies: loaded.data.cookies, origins, nowMs: profile.nowMs };
 }
 
+const MAX_REDIRECT_COOKIES = 64;
+
+function storeOriginCookies(
+  jar: Map<string, SessionCookieState[]>,
+  originKey: string,
+  incoming: readonly SessionCookieState[],
+): void {
+  if (incoming.length === 0) return;
+  const list = jar.get(originKey) ?? [];
+  for (const c of incoming) {
+    const idx = list.findIndex((e) => e.name === c.name && e.domain === c.domain && e.path === c.path);
+    if (idx >= 0) list[idx] = c;
+    else if (list.length < MAX_REDIRECT_COOKIES) list.push(c);
+  }
+  jar.set(originKey, list);
+}
+
+function mergeOriginCookies(
+  base: readonly SessionCookieState[],
+  jar: readonly SessionCookieState[],
+): SessionCookieState[] {
+  if (jar.length === 0) return [...base];
+  const merged = [...base];
+  for (const c of jar) {
+    const idx = merged.findIndex((e) => e.name === c.name && e.domain === c.domain && e.path === c.path);
+    if (idx >= 0) merged[idx] = c;
+    else merged.push(c);
+  }
+  return merged;
+}
+
+function applyHopCookies(
+  hopHeaders: Record<string, string>,
+  hopUrl: URL,
+  hopOrigin: string,
+  profileAuth: ReturnType<typeof loadProfileAuth>,
+  jarForOrigin: readonly SessionCookieState[],
+  nowMs: number,
+): void {
+  if (profileAuth) {
+    dropHdrs(hopHeaders, (k) => k === "cookie");
+    const baseCookies = profileAuth.origins.has(hopOrigin) ? profileAuth.cookies : [];
+    const cookieHeader = selectCookiesForRequest(
+      mergeOriginCookies(baseCookies, jarForOrigin),
+      hopUrl,
+      nowMs,
+    );
+    if (cookieHeader) hopHeaders.cookie = cookieHeader;
+    return;
+  }
+  if (jarForOrigin.length === 0) return;
+  const jarHeader = selectCookiesForRequest(jarForOrigin, hopUrl, nowMs);
+  if (!jarHeader) return;
+  const existingKey = Object.keys(hopHeaders).find((k) => k.toLowerCase() === "cookie");
+  const existing = existingKey ? hopHeaders[existingKey] : undefined;
+  if (existingKey && existingKey !== "cookie") delete hopHeaders[existingKey];
+  hopHeaders.cookie = existing ? `${existing}; ${jarHeader}` : jarHeader;
+}
+
 /** Policy-bound, SSRF-safe, no-browser page fetch with optional encrypted profile cookie injection. */
 export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}): Promise<FetchPageResult> {
   const started = performance.now();
@@ -225,6 +287,10 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}):
   if (!Object.keys(baseHeaders).some((k) => k.toLowerCase() === "accept-encoding")) {
     baseHeaders["accept-encoding"] = "identity";
   }
+  if (!Object.keys(baseHeaders).some((k) => k.toLowerCase() === "user-agent")) {
+    baseHeaders["user-agent"] = DEFAULT_FETCH_USER_AGENT;
+  }
+  const redirectCookies = new Map<string, SessionCookieState[]>();
   let body = options.body;
   let currentUrlStr = rawUrl;
   let redirectCount = 0;
@@ -234,18 +300,10 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}):
 
   for (let hop = 0; ; hop++) {
     const { url: hopUrl, pin } = await validateAndPinHop(currentUrlStr, policy, hop > 0, lookupFn);
+    const hopOrigin = canonicalOrigin(hopUrl);
     const hopHeaders: Record<string, string> = { ...baseHeaders };
-    if (profileAuth) {
-      dropHdrs(hopHeaders, (k) => k === "cookie");
-      if (profileAuth.origins.has(canonicalOrigin(hopUrl))) {
-        const cookieHeader = selectCookiesForRequest(
-          profileAuth.cookies,
-          hopUrl,
-          profileAuth.nowMs ?? Date.now(),
-        );
-        if (cookieHeader) hopHeaders.cookie = cookieHeader;
-      }
-    }
+    const nowMs = profileAuth?.nowMs ?? Date.now();
+    applyHopCookies(hopHeaders, hopUrl, hopOrigin, profileAuth, redirectCookies.get(hopOrigin) ?? [], nowMs);
     const res = await pinnedHttpRequest(hopUrl, pin, method, hopHeaders, body, maxBytes, signal);
     const location = firstHdr(res.rawHeaders.location);
     if (res.status >= 300 && res.status < 400 && location) {
@@ -262,6 +320,11 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}):
           detail: "invalid_redirect_location",
         });
       }
+      storeOriginCookies(
+        redirectCookies,
+        hopOrigin,
+        parseSetCookieHeaders(res.rawHeaders["set-cookie"], hopUrl, nowMs),
+      );
       // Fetch spec: 303 turns any method but GET and HEAD into a bodiless GET; 301/302 only do so for POST.
       const seeOther = res.status === 303 && method !== "GET" && method !== "HEAD";
       if (seeOther || ((res.status === 301 || res.status === 302) && method === "POST")) {
@@ -269,7 +332,7 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}):
         body = undefined;
         dropHdrs(baseHeaders, (k) => BODY_HEADERS.has(k));
       }
-      if (canonicalOrigin(next) !== canonicalOrigin(hopUrl)) {
+      if (canonicalOrigin(next) !== hopOrigin) {
         const kept = (k: string) => CROSS_ORIGIN_SAFE.has(k) || (body !== undefined && BODY_HEADERS.has(k));
         dropHdrs(baseHeaders, (k) => !kept(k));
       }

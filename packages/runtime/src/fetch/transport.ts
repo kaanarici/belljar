@@ -103,6 +103,67 @@ export function selectCookiesForRequest(
   return matched.map((c) => `${c.name}=${c.value}`).join("; ");
 }
 
+function defaultCookiePath(pathname: string): string {
+  if (!pathname.startsWith("/")) return "/";
+  const slash = pathname.lastIndexOf("/");
+  return slash <= 0 ? "/" : pathname.slice(0, slash);
+}
+
+/** Parses `Set-Cookie` headers into host-validated RFC 6265 cookie entries for one origin. */
+export function parseSetCookieHeaders(
+  raw: string | readonly string[] | undefined,
+  originUrl: URL,
+  nowMs = Date.now(),
+): SessionCookieState[] {
+  if (!raw) return [];
+  const list = Array.isArray(raw) ? raw : [raw];
+  const reqHost = normalizeHostname(originUrl.hostname);
+  const out: SessionCookieState[] = [];
+  for (const header of list) {
+    if (typeof header !== "string") continue;
+    const parts = header.split(";");
+    const pair = parts[0]?.trim() ?? "";
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    if (!name || COOKIE_CTL_RE.test(name) || COOKIE_CTL_RE.test(value)) continue;
+    let domain = reqHost;
+    let path = defaultCookiePath(originUrl.pathname || "/");
+    let secure = false;
+    let httpOnly = false;
+    let expires: number | undefined;
+    let domainInvalid = false;
+    for (let i = 1; i < parts.length; i++) {
+      const seg = parts[i]?.trim() ?? "";
+      if (!seg) continue;
+      const idx = seg.indexOf("=");
+      const attr = (idx === -1 ? seg : seg.slice(0, idx)).trim().toLowerCase();
+      const val = idx === -1 ? "" : seg.slice(idx + 1).trim();
+      if (attr === "secure") secure = true;
+      else if (attr === "httponly") httpOnly = true;
+      else if (attr === "path" && val.startsWith("/")) path = val;
+      else if (attr === "domain" && val) {
+        const cand = val.toLowerCase().replace(/^\.+/, "").replace(/\.+$/, "");
+        if (!cand || !cookieMatchesHost(reqHost, `.${cand}`)) {
+          domainInvalid = true;
+          break;
+        }
+        domain = `.${cand}`;
+      } else if (attr === "max-age" && /^-?\d+$/.test(val)) {
+        const secs = Number.parseInt(val, 10);
+        expires = secs <= 0 ? 1 : Math.floor(nowMs / 1000) + secs;
+      } else if (attr === "expires" && expires === undefined) {
+        const ms = Date.parse(val);
+        if (Number.isFinite(ms)) expires = Math.max(1, Math.floor(ms / 1000));
+      }
+    }
+    if (domainInvalid) continue;
+    out.push({ name, value, domain, path, secure, httpOnly, ...(expires !== undefined ? { expires } : {}) });
+  }
+  return out;
+}
+
 export function pinnedHttpRequest(
   url: URL,
   pin: { ip: string; family: 4 | 6 },
