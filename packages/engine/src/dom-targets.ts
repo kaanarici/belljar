@@ -9,7 +9,7 @@ export const DOM_TARGETS = `const __belljarWalkVisible = (visit) => {
       if (!el) continue;
       const tag = __pTag(el);
       if (__BELLJAR_SKIP_TAGS.has(tag) || !__pVisible(el)) continue;
-      if (tag === "IFRAME") {
+      if (tag === "IFRAME" || tag === "FRAME") {
         const doc = __pIframeDoc(el);
         const body = doc ? (__belljarP.docBody ? __belljarP.docBody.call(doc) : doc.body) : null;
         if (body) walk(body, frameChain.concat(el));
@@ -375,7 +375,7 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
     if (!root) return null;
     try {
       let direct = null;
-      if (root instanceof Document && __belljarP.docQuerySelector) {
+      if (root?.nodeType === 9 && __belljarP.docQuerySelector) {
         direct = __belljarP.docQuerySelector.call(root, target);
       } else if (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot && __belljarP.shadowQuerySelector) {
         direct = __belljarP.shadowQuerySelector.call(root, target);
@@ -386,7 +386,7 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
     } catch {
       return null;
     }
-    const owner = root instanceof Document ? root : __pOwnerDoc(root) || document;
+    const owner = root?.nodeType === 9 ? root : __pOwnerDoc(root) || document;
     const walker = __belljarP.docCreateTreeWalker
       ? __belljarP.docCreateTreeWalker.call(owner, root, NodeFilter.SHOW_ELEMENT)
       : owner.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
@@ -397,7 +397,7 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
         const hit = searchRoot(sr, frameChain);
         if (hit) return hit;
       }
-      if (__pTag(node) === "IFRAME") {
+      if (__pTag(node) === "IFRAME" || __pTag(node) === "FRAME") {
         const doc = __pIframeDoc(node);
         if (doc) {
           const hit = searchRoot(doc, frameChain.concat(node));
@@ -437,7 +437,7 @@ const __belljarResolveAll = (selector) => {
     if (!root) return;
     try {
       const matches =
-        root instanceof Document && __belljarP.docQuerySelectorAll
+        root?.nodeType === 9 && __belljarP.docQuerySelectorAll
           ? __belljarP.docQuerySelectorAll.call(root, selector)
           : typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot && __belljarP.shadowQuerySelectorAll
             ? __belljarP.shadowQuerySelectorAll.call(root, selector)
@@ -450,7 +450,7 @@ const __belljarResolveAll = (selector) => {
     let node = walker.nextNode();
     while (node) {
       collect(__pShadow(node));
-      if (__pTag(node) === "IFRAME") collect(__pIframeDoc(node));
+      if (__pTag(node) === "IFRAME" || __pTag(node) === "FRAME") collect(__pIframeDoc(node));
       node = walker.nextNode();
     }
   };
@@ -462,7 +462,7 @@ const __belljarTextIncludes = (needle) => {
   const lower = needle.toLowerCase();
   const check = (root) => {
     if (!root) return false;
-    const body = root instanceof Document ? (__belljarP.docBody ? __belljarP.docBody.call(root) : root.body) : null;
+    const body = root?.nodeType === 9 ? (__belljarP.docBody ? __belljarP.docBody.call(root) : root.body) : null;
     let txt = "";
     try {
       txt = body ? (__belljarP.innerText ? __belljarP.innerText.call(body) : body.innerText) || "" : __pText(root);
@@ -472,7 +472,7 @@ const __belljarTextIncludes = (needle) => {
     let node = walker.nextNode();
     while (node) {
       if (check(__pShadow(node))) return true;
-      if (__pTag(node) === "IFRAME" && check(__pIframeDoc(node))) return true;
+      if ((__pTag(node) === "IFRAME" || __pTag(node) === "FRAME") && check(__pIframeDoc(node))) return true;
       node = walker.nextNode();
     }
     return false;

@@ -421,9 +421,18 @@ export const WAIT_PREDICATE_OP = `(a) => {
       const url = location.href;
       if (urlContains && !url.includes(urlContains)) return false;
       if (textContains) {
-        const body = __belljarP.docBody ? __belljarP.docBody.call(document) : document.body;
-        const text = body ? body.innerText || "" : "";
-        if (!text.includes(textContains)) return false;
+        const has = (win) => {
+          try {
+            const doc = win.document;
+            const body = doc ? (__belljarP.docBody ? __belljarP.docBody.call(doc) : doc.body) : null;
+            if (body && (body.innerText || "").includes(textContains)) return true;
+            for (let i = 0; i < win.frames.length; i++) {
+              if (has(win.frames[i])) return true;
+            }
+          } catch {}
+          return false;
+        };
+        if (!has(window)) return false;
       }
       return true;
     };

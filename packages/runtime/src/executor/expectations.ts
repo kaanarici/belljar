@@ -242,8 +242,17 @@ async function readExpectationPage(
   return control
     .evaluateIsolated<{ url: string; hasText: boolean }>(`(() => {
       const needle = ${needle};
-      const text = document.body ? document.body.innerText || "" : "";
-      return { url: location.href, hasText: needle === null || text.includes(needle) };
+      const has = (win) => {
+        try {
+          const doc = win.document;
+          if (doc?.body && (doc.body.innerText || "").includes(needle)) return true;
+          for (let i = 0; i < win.frames.length; i++) {
+            if (has(win.frames[i])) return true;
+          }
+        } catch {}
+        return false;
+      };
+      return { url: location.href, hasText: needle === null || has(window) };
     })()`)
     .catch(() => ({ url: "", hasText: false }));
 }

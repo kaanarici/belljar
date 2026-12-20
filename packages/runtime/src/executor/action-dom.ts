@@ -17,7 +17,7 @@ const __belljarActiveDesc = () => {
         const inner = __belljarP.shadowActiveElement ? __belljarP.shadowActiveElement.call(sr) : sr.activeElement;
         if (inner && inner !== active) { active = inner; continue; }
       }
-      if (__pTag(active) === "IFRAME") {
+      if (__pTag(active) === "IFRAME" || __pTag(active) === "FRAME") {
         const doc = __pIframeDoc(active);
         const inner = doc ? (__belljarP.docActiveElement ? __belljarP.docActiveElement.call(doc) : doc.activeElement) : null;
         if (inner && inner !== active) { active = inner; continue; }

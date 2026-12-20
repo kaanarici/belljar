@@ -193,7 +193,8 @@ const FRAME_HIT_OP = `(a) => {
     let py = a.y;
     for (let depth = 0; depth < 8 && doc; depth++) {
       const hit = __belljarP.docElementFromPoint ? __belljarP.docElementFromPoint.call(doc, px, py) : doc.elementFromPoint(px, py);
-      if (!hit || __pTag(hit) !== "IFRAME") return false;
+      const hitTag = hit ? __pTag(hit) : "";
+      if (!hit || (hitTag !== "IFRAME" && hitTag !== "FRAME")) return false;
       const inner = __pIframeDoc(hit);
       if (!inner) return true;
       const r = __pRect(hit);

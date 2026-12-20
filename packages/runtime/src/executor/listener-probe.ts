@@ -81,7 +81,7 @@ function buildEventPathExpression(point: { x: number; y: number } | undefined): 
            if (!inner || inner === hit) break;
            hit = inner;
          }
-         if (hit && hit.tagName === "IFRAME") {
+         if (hit && (hit.tagName === "IFRAME" || hit.tagName === "FRAME")) {
            try {
              const idoc = hit.contentDocument;
              if (idoc) {
@@ -99,7 +99,7 @@ function buildEventPathExpression(point: { x: number; y: number } | undefined): 
        for (let d = 0; d < 12 && hit; d++) {
          const sr = hit.shadowRoot;
          if (sr && sr.activeElement && sr.activeElement !== hit) { hit = sr.activeElement; continue; }
-         if (hit.tagName === "IFRAME") {
+         if (hit.tagName === "IFRAME" || hit.tagName === "FRAME") {
            try {
              const inner = hit.contentDocument && hit.contentDocument.activeElement;
              if (inner && inner !== hit) { hit = inner; continue; }
@@ -187,7 +187,7 @@ function buildInvalidControlsExpression(point: { x: number; y: number }): string
         if (!inner || inner === hit) break;
         hit = inner;
       }
-      if (hit && hit.tagName === "IFRAME") {
+      if (hit && (hit.tagName === "IFRAME" || hit.tagName === "FRAME")) {
         try {
           const idoc = hit.contentDocument;
           if (idoc) {

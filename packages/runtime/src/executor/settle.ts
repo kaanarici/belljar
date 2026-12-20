@@ -261,7 +261,7 @@ export const POST_NAV_EXPRESSION = `(() => {
   for (let n = 0; a && n < 10; n++) {
     const s = a.shadowRoot && a.shadowRoot.activeElement;
     if (s && s !== a) { a = s; continue; }
-    const f = tag(a) === "IFRAME" && a.contentDocument ? a.contentDocument.activeElement : null;
+    const f = (tag(a) === "IFRAME" || tag(a) === "FRAME") && a.contentDocument ? a.contentDocument.activeElement : null;
     if (f && f !== a) { a = f; continue; }
     break;
   }

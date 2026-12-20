@@ -207,7 +207,15 @@ ${SnapshotTraversal.INTERACTIVE_REF}
   const body = __belljarP.docBody ? __belljarP.docBody.call(document) : document.body;
   const docEl = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
   const start = body || docEl;
-  walk(start, 1, 0, [], [], 0, 0, Boolean(start) && __pHiddenFrom(start));
+  const startHidden = Boolean(start) && __pHiddenFrom(start);
+  if (INCLUDE_TEXT && start && !startHidden && visited < MAX_NODES) {
+    const own = directText(start);
+    if (own) {
+      visited++;
+      lines.push('  text "' + own + '"');
+    }
+  }
+  walk(start, 1, 0, [], [], 0, 0, startHidden);
 
   for (const rec of refs.values()) {
     rec.expectedCount = sigCounts.get(rec.baseSig) || 1;

@@ -134,7 +134,7 @@ export const FORM_TOOL_DISCOVERY = `  const extractFormWebMcpTool = (formEl) => 
     webMcpTools.push(tool);
   };`;
 
-export const FRAME_TRAVERSAL = `      if (tagUpper === "IFRAME") {
+export const FRAME_TRAVERSAL = `      if (tagUpper === "IFRAME" || tagUpper === "FRAME") {
         visited++;
         const frameLabel = __pClean(
           __pAttr(el, "title") || __pAttr(el, "name") || __pId(el) || __pAttr(el, "src") || "frame",
@@ -145,6 +145,14 @@ export const FRAME_TRAVERSAL = `      if (tagUpper === "IFRAME") {
         const body = doc ? (__belljarP.docBody ? __belljarP.docBody.call(doc) : doc.body) : null;
         if (body) {
           const fr = __pRect(el);
+          const bodyHidden = __pHiddenFrom(body);
+          if (INCLUDE_TEXT && !bodyHidden && visited < MAX_NODES) {
+            const own = directText(body);
+            if (own) {
+              visited++;
+              lines.push("  ".repeat(Math.min(depth + 1, 10)) + 'text "' + own + '"');
+            }
+          }
           walk(
             body,
             depth + 1,
@@ -153,7 +161,7 @@ export const FRAME_TRAVERSAL = `      if (tagUpper === "IFRAME") {
             frameChain.concat(el),
             offsetX + fr.left,
             offsetY + fr.top,
-            __pHiddenFrom(body),
+            bodyHidden,
           );
         } else {
           lines.push(indent + "  [cross-origin]");

@@ -17,7 +17,7 @@ const __belljarP = (() => {
   const SP = HTMLSelectElement.prototype;
   const BP = HTMLButtonElement.prototype;
   const FP = HTMLFieldSetElement.prototype;
-  const IFP = HTMLIFrameElement.prototype;
+  const IFP = HTMLIFrameElement.prototype, FRP = typeof HTMLFrameElement !== "undefined" ? HTMLFrameElement.prototype : null;
   const DP = Document.prototype;
   const SRP = typeof ShadowRoot !== "undefined" ? ShadowRoot.prototype : null;
 
@@ -54,7 +54,7 @@ const __belljarP = (() => {
     selectOptions: g(SP, "options"),
     buttonDisabled: g(BP, "disabled"),
     fieldsetDisabled: g(FP, "disabled"),
-    iframeContentDocument: g(IFP, "contentDocument"),
+    iframeContentDocument: g(IFP, "contentDocument"), frameContentDocument: FRP ? g(FRP, "contentDocument") : null,
     docTitle: g(DP, "title"),
     docBody: g(DP, "body"),
     docElement: g(DP, "documentElement"),
@@ -87,18 +87,10 @@ const __pTag = (el) => {
     return raw ? String(raw).toUpperCase() : "";
   } catch { return ""; }
 };
-const __pId = (el) => {
-  try { return __belljarP.id ? __belljarP.id.call(el) : (el.id || ""); } catch { return ""; }
-};
-const __pAttr = (el, name) => {
-  try { return __belljarP.getAttribute ? __belljarP.getAttribute.call(el, name) : el.getAttribute(name); } catch { return null; }
-};
-const __pHasAttr = (el, name) => {
-  try { return __belljarP.hasAttribute ? __belljarP.hasAttribute.call(el, name) : el.hasAttribute(name); } catch { return false; }
-};
-const __pConnected = (el) => {
-  try { return Boolean(__belljarP.isConnected ? __belljarP.isConnected.call(el) : el.isConnected); } catch { return false; }
-};
+const __pId = (el) => { try { return __belljarP.id ? __belljarP.id.call(el) : (el.id || ""); } catch { return ""; } };
+const __pAttr = (el, name) => { try { return __belljarP.getAttribute ? __belljarP.getAttribute.call(el, name) : el.getAttribute(name); } catch { return null; } };
+const __pHasAttr = (el, name) => { try { return __belljarP.hasAttribute ? __belljarP.hasAttribute.call(el, name) : el.hasAttribute(name); } catch { return false; } };
+const __pConnected = (el) => { try { return Boolean(__belljarP.isConnected ? __belljarP.isConnected.call(el) : el.isConnected); } catch { return false; } };
 const __pText = (el) => {
   try { return (__belljarP.textContent ? __belljarP.textContent.call(el) : el.textContent) || ""; } catch { return ""; }
 };
@@ -124,7 +116,10 @@ const __pRect = (el) => {
   try { return __belljarP.getBoundingClientRect ? __belljarP.getBoundingClientRect.call(el) : el.getBoundingClientRect(); } catch { return { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }; }
 };
 const __pIframeDoc = (el) => {
-  try { return __belljarP.iframeContentDocument ? __belljarP.iframeContentDocument.call(el) : el.contentDocument; } catch { return null; }
+  try {
+    const fn = __pTag(el) === "FRAME" ? __belljarP.frameContentDocument : __belljarP.iframeContentDocument;
+    return fn ? fn.call(el) : el.contentDocument;
+  } catch { return null; }
 };
 const __pVal = (el) => {
   const tag = __pTag(el);
