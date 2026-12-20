@@ -249,7 +249,10 @@ const __pIsInteractive = (el, role) => {
   if (__pAttr(el, "contenteditable") === "true") return true;
   if (__pHasAttr(el, "onclick")) return true;
   const tabIndex = __pAttr(el, "tabindex");
-  if (tabIndex !== null && tabIndex !== "-1") return true;
+  if (tabIndex !== null && tabIndex !== "-1") {
+    const q = __belljarP.querySelector;
+    return !(q && q.call(el, "a[href],button,input,textarea,select,[role=button],[role=link],h1,h2,h3,article,main,nav,table,ul,ol,iframe,frame"));
+  }
   return false;
 };
 

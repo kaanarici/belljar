@@ -10,7 +10,7 @@ export const ELEMENT_GEOMETRY_AND_TEXT = `  const directText = (el) => {
         if (nv) out += " " + nv;
       }
     }
-    return __pClean(out, MAX_TEXT);
+    return __pClean(out, MAX_PROSE);
   };
 
   const computeRect = (el, offsetX, offsetY) => {
@@ -299,6 +299,12 @@ export const INTERACTIVE_REF = `      if (interactive) {
         if (sr) {
           lines.push(indent + "  shadow[" + tag + "]");
           walk(sr, depth + 2, shadowDepth + 1, framePath, frameChain, offsetX, offsetY, hidden);
+        }
+        const isLeafInteractive =
+          __BELLJAR_INTERACTIVE_TAGS.has(tagUpper) ||
+          (role !== "listbox" && role !== "combobox" && __BELLJAR_INTERACTIVE_ROLES.has(role));
+        if (!isLeafInteractive && __pChildren(el).length > 0) {
+          walk(el, depth + 1, shadowDepth, framePath, frameChain, offsetX, offsetY, hidden);
         }
         continue;
       }`;

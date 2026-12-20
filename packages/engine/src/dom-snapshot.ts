@@ -70,6 +70,7 @@ export const SNAPSHOT_SOURCE = `const __belljarSnapshot = ({ options, scope }) =
   const SNAPSHOT_ID = scope.refs === "owner" ? (scope.snapshotId ?? 1) : (globalThis[SLOT.key]?.snapshotId ?? 0) + 1;
   const MAX_NODES = opts.maxNodes ?? 500;
   const MAX_TEXT = opts.maxTextLength ?? 120;
+  const MAX_PROSE = opts.maxTextLength ?? 500;
   const INCLUDE_TEXT = opts.includeText ?? !opts.interactive;
   const SHOW_HEADINGS = !opts.interactive;
   const LANDMARK_TAGS = new Set(["MAIN", "NAV", "FORM", "HEADER", "FOOTER", "SECTION", "ARTICLE", "ASIDE", "DIALOG", "TABLE", "UL", "OL"]);
