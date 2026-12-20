@@ -39,6 +39,12 @@ describe("FleetRouter artifact routes (no Chrome)", () => {
         if (path === "/v1/leases/lease-live/downloads") {
           return Response.json({ downloads: [{ filename: "live.pdf", bytes: 1, sha256: "x" }] });
         }
+        if (path.startsWith("/v1/leases/lease-live/downloads/")) {
+          return Response.json(
+            { error: { code: "not_found", reason: "download_not_found" } },
+            { status: 404 },
+          );
+        }
         return Response.json({ error: { code: "not_found", reason: "lease_not_found" } }, { status: 404 });
       },
     });
@@ -97,6 +103,9 @@ describe("FleetRouter artifact routes (no Chrome)", () => {
     const res = await get(`/v1/leases/${handle("node-live", "lease-live")}/downloads`, KEY_A);
     expect(await res.json()).toEqual({ downloads: [{ filename: "live.pdf", bytes: 1, sha256: "x" }] });
     expect(daemonSaw.at(-1)).toBe("/v1/leases/lease-live/downloads asserted");
+    const missing = await get(`/v1/leases/${handle("node-live", "lease-live")}/downloads/missing.pdf`, KEY_A);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ error: { reason: "download_not_found" } });
   });
 
   for (const [label, nodeId, leaseId] of [

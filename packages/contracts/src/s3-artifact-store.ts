@@ -126,7 +126,7 @@ export class S3ArtifactStore implements ArtifactStore {
         res = await this.#fetch(url, {
           method: call.method,
           headers,
-          ...(call.body ? { body: call.body.slice() } : {}),
+          ...(call.body ? { body: call.body as Uint8Array<ArrayBuffer> } : {}),
           redirect: "manual",
           signal: AbortSignal.timeout(this.#o.timeoutMs ?? 30_000),
         });
@@ -141,7 +141,9 @@ export class S3ArtifactStore implements ArtifactStore {
           cause: error,
         });
       }
-      if (!RETRY_STATUSES.has(res.status) || attempt >= maxRetries) return res;
+      // Conditional PUTs (!retryNetwork) retry only 429; 5xx may have already committed and would falsely 412.
+      const canRetryStatus = call.retryNetwork ? RETRY_STATUSES.has(res.status) : res.status === 429;
+      if (!canRetryStatus || attempt >= maxRetries) return res;
       log(`artifact-store: s3 ${call.method} HTTP ${res.status}, retrying`);
       await res.body?.cancel();
       await backoff();
@@ -183,7 +185,11 @@ export class S3ArtifactStore implements ArtifactStore {
     }
     if (res.status !== 200) return this.#fail(res, "get");
     const body = new Uint8Array(await res.arrayBuffer());
-    return { ...this.#meta(k, res.headers, body.byteLength), body };
+    const meta = this.#meta(k, res.headers, body.byteLength);
+    if (meta.sha256 && SigV4.sha256Hex(body) !== meta.sha256) {
+      throw new ArtifactStoreError("integrity_mismatch");
+    }
+    return { ...meta, body };
   }
   async head(key: string): Promise<ArtifactMeta | null> {
     const k = normalizeArtifactKey(key);

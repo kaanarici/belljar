@@ -249,6 +249,25 @@ describe("persistent workspaces (no Chrome)", () => {
     });
     expect(((await (await ws(KEY_A, "/files")).json()) as { files: unknown[] }).files).toEqual([]);
   });
+
+  test("concurrent workspace PUT burst enforces file quota strictly", async () => {
+    const responses = await Promise.all(
+      Array.from({ length: 24 }, (_, i) =>
+        call(daemon.origin, `/v1/workspaces/burst-ws/files/b${i}.txt`, KEY_A, {
+          method: "PUT",
+          body: `file-${i}`,
+        }),
+      ),
+    );
+    const created = responses.filter((r) => r.status === 201);
+    const rejected = responses.filter((r) => r.status === 413);
+    expect(created).toHaveLength(16);
+    expect(rejected).toHaveLength(8);
+    const listed = (await (await call(daemon.origin, "/v1/workspaces/burst-ws/files", KEY_A)).json()) as {
+      files: unknown[];
+    };
+    expect(listed.files).toHaveLength(16);
+  });
 });
 
 describe("without an artifact store (no Chrome)", () => {
@@ -371,6 +390,22 @@ describe("cross-node async EncryptedProfileStore on daemon", () => {
         }),
       });
       expect(foreignCreate.status).toBe(404);
+
+      // Tampering with the stored profile returns 403 forbidden (not an uncaught 500).
+      const keys = (await sharedStore.list("profiles/")).items.map((m) => m.key);
+      expect(keys).toHaveLength(1);
+      await sharedStore.put(keys[0] as string, new TextEncoder().encode("{not-valid-profile-json"));
+      const corruptCreate = await call(daemon2.origin, "/v1/leases?waitMs=2000", KEY_A, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": randomUUID() },
+        body: JSON.stringify({
+          ttlMs: 60_000,
+          profileId: "shared-login",
+          profileAllowedOrigins: ["https://app.example.test"],
+        }),
+      });
+      expect(corruptCreate.status).toBe(403);
+      expect(await corruptCreate.json()).toMatchObject({ error: { code: "forbidden" } });
     } finally {
       await daemon2.close();
     }

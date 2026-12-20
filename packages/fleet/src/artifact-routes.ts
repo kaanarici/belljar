@@ -69,6 +69,14 @@ export async function archivedFallback(
   requestId: string,
 ): Promise<Response> {
   if (!artifactStore || ![404, 410, 503].includes(forwarded.status)) return forwarded;
+  if (forwarded.status === 404) {
+    try {
+      const body = (await forwarded.clone().json()) as { error?: { reason?: string } } | null;
+      if (body?.error?.reason && body.error.reason !== "lease_not_found") return forwarded;
+    } catch (error) {
+      log(`downloads: unreadable 404 body: ${String(error)}`);
+    }
+  }
   await forwarded.body?.cancel("archived").catch((e: unknown) => log(`downloads: cancel failed: ${e}`));
   return serveArchivedLeaseDownloads(artifactStore, actor.principalId, routed.leaseId, subPath, requestId);
 }

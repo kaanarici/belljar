@@ -193,7 +193,7 @@ export class ArtifactProfileStorage implements AsyncProfileStorage {
         if (!existing || cur !== expectedVersion) {
           throw new ProfileVersionConflictError(principalId, profileId, expectedVersion, cur);
         }
-        if (existing.etag === undefined) {
+        if (!existing.etag) {
           throw new ProfileAuthError("invalid_ciphertext", profileId, "stored profile is missing an ETag");
         }
         etag = existing.etag;
@@ -225,7 +225,7 @@ export class ArtifactProfileStorage implements AsyncProfileStorage {
     } catch (error) {
       if (error instanceof ProfileAuthError && error.reason === "tenant_mismatch") throw error;
       log(`profile-artifact-storage: failed to read latest version after CAS conflict: ${String(error)}`);
-      return 0;
+      return -1;
     }
   }
 }

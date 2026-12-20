@@ -53,6 +53,10 @@ export async function archiveLeaseDownloads(
   try {
     let total = 0;
     for (const entry of await listLeaseDownloads(lease, runtime)) {
+      if (archived.length >= MAX_LEASE_UPLOAD_FILES) {
+        log(`lease-artifacts: archive file limit (${MAX_LEASE_UPLOAD_FILES}) reached for ${lease.leaseId}`);
+        break;
+      }
       if (entry.bytes > MAX_UPLOAD_BYTES || total + entry.bytes > MAX_LEASE_UPLOAD_TOTAL_BYTES) {
         log(`lease-artifacts: skipping ${entry.filename} (${entry.bytes} bytes) over the archive cap`);
         continue;
@@ -105,6 +109,13 @@ export async function hydrateWorkspace(
     if (!isSafeBasename(file.filename)) continue;
     const object = await store.get(workspaceFileKey(lease.principalId, workspaceId, file.filename));
     if (!object) continue;
+    if (
+      object.body.byteLength > MAX_UPLOAD_BYTES ||
+      total + object.body.byteLength > MAX_LEASE_UPLOAD_TOTAL_BYTES
+    ) {
+      log(`lease-artifacts: workspace ${workspaceId} actual bytes exceed quota at ${file.filename}`);
+      break;
+    }
     writeFileSync(join(dir, file.filename), object.body, { mode: 0o600 });
     total += object.body.byteLength;
     count += 1;

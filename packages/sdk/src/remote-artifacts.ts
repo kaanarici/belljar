@@ -79,15 +79,32 @@ async function readFile(
     return { filename, ...written, path: destPath };
   }
   const limit = WIRE_LIMITS.MAX_UPLOAD_BYTES;
-  if (Number(res.headers.get("content-length") ?? 0) > limit) {
+  const declared = Number(res.headers.get("content-length") ?? Number.NaN);
+  const tooLarge = () =>
+    new RemoteHttpError({ status: 413, code: "payload_too_large", reason: "pass destPath" });
+  if (declared > limit) {
     await res.body?.cancel().catch((e: unknown) => log(`remote-artifacts: cancel failed: ${String(e)}`));
-    throw new RemoteHttpError({ status: 413, code: "payload_too_large", reason: "pass destPath" });
+    throw tooLarge();
   }
-  const data = new Uint8Array(await res.arrayBuffer());
-  if (data.byteLength > limit) {
-    throw new RemoteHttpError({ status: 413, code: "payload_too_large", reason: "pass destPath" });
+  // Stream with a running cap so chunked or misdeclared responses never buffer past `MAX_UPLOAD_BYTES`.
+  let data = new Uint8Array(Number.isSafeInteger(declared) && declared >= 0 ? declared : 64 * 1024);
+  let bytes = 0;
+  for await (const chunk of res.body ?? []) {
+    const end = bytes + chunk.byteLength;
+    if (end > limit) {
+      await res.body?.cancel().catch((e: unknown) => log(`remote-artifacts: cancel failed: ${String(e)}`));
+      throw tooLarge();
+    }
+    if (end > data.byteLength) {
+      const grown = new Uint8Array(Math.min(limit, Math.max(end, data.byteLength * 2)));
+      grown.set(data.subarray(0, bytes));
+      data = grown;
+    }
+    data.set(chunk, bytes);
+    bytes = end;
   }
-  return { filename, bytes: data.byteLength, sha256: sha256Hex(data), data };
+  const view = data.subarray(0, bytes);
+  return { filename, bytes, sha256: sha256Hex(view), data: view };
 }
 
 /**

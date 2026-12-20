@@ -117,7 +117,9 @@ export class LeaseReaper {
     managed.runtime = undefined;
     managed.control = undefined;
     // Fenced, so nothing new lands: copy completed downloads out before the files dir goes.
-    await archiveLeaseDownloads(this.ctx.artifactStore, managed, runtime);
+    // Archive completed downloads into the configured ArtifactStore within a bounded deadline so a degraded
+    // remote store can never stall reap slots or keep browser processes alive indefinitely.
+    await raceDeadline(archiveLeaseDownloads(this.ctx.artifactStore, managed, runtime), Date.now() + 10_000);
     removeLeaseFilesDir(managed);
     return runtime;
   }

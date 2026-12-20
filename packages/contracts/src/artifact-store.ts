@@ -9,6 +9,7 @@ import {
   mkdirSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
 } from "node:fs";
 import { open, rename, rm, writeFile } from "node:fs/promises";
@@ -118,7 +119,11 @@ export class LocalArtifactStore implements ArtifactStore {
       if (isErrno(error, "ENOENT") || isErrno(error, "ENOTDIR")) return null;
       throw error;
     }
-    return JSON.parse(text) as ArtifactMeta;
+    try {
+      return JSON.parse(text) as ArtifactMeta;
+    } catch (error) {
+      throw new ArtifactStoreError("corrupt_metadata", undefined, { cause: error });
+    }
   }
 
   async #lock(file: string): Promise<() => void> {
@@ -126,15 +131,40 @@ export class LocalArtifactStore implements ArtifactStore {
     const deadline = Date.now() + LOCK_WAIT_MS;
     for (;;) {
       try {
-        await writeFile(lock, String(process.pid), { flag: "wx", mode: 0o600 });
-        return () => rmSync(lock, { force: true });
+        const handle = await open(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+        let ownerStat: { dev: number; ino: number };
+        try {
+          await handle.writeFile(String(process.pid), "utf8");
+          const st = await handle.stat();
+          ownerStat = { dev: st.dev, ino: st.ino };
+        } finally {
+          await handle.close();
+        }
+        return () => {
+          const cur = lstatSync(lock, { throwIfNoEntry: false });
+          if (cur && cur.dev === ownerStat.dev && cur.ino === ownerStat.ino) {
+            rmSync(lock, { force: true });
+          }
+        };
       } catch (error) {
         if (!isErrno(error, "EEXIST")) throw error;
       }
-      const heldMs = Date.now() - (lstatSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
-      if (heldMs > LOCK_STALE_MS) {
-        log(`artifact-store: removing stale lock ${lock}`);
-        rmSync(lock, { force: true });
+      const st = lstatSync(lock, { throwIfNoEntry: false });
+      const heldMs = st ? Date.now() - st.mtimeMs : 0;
+      if (st && heldMs > LOCK_STALE_MS) {
+        // Rename stale lock aside atomically so two waiters can never unlink a newly acquired live lock.
+        const stale = `${lock}.${randomUUID()}.belljar-tmp`;
+        try {
+          const recheck = lstatSync(lock, { throwIfNoEntry: false });
+          if (recheck && recheck.dev === st.dev && recheck.ino === st.ino && recheck.mtimeMs === st.mtimeMs) {
+            renameSync(lock, stale);
+            rmSync(stale, { force: true });
+            log(`artifact-store: removed stale lock ${lock}`);
+          }
+        } catch (error) {
+          if (!isErrno(error, "ENOENT")) log(`artifact-store: stale lock cleanup raced: ${String(error)}`);
+          rmSync(stale, { force: true });
+        }
       } else if (Date.now() > deadline) {
         throw new ArtifactStoreError("lock_timeout", undefined, { retryable: true });
       }
@@ -155,16 +185,28 @@ export class LocalArtifactStore implements ArtifactStore {
 
   async get(key: string): Promise<ArtifactObject | null> {
     const file = this.#path(key, false);
-    const meta = file === null ? null : await this.#readMeta(file);
-    if (file === null || meta === null) return null;
-    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-    const body = new Uint8Array(await handle.readFile().finally(() => handle.close()));
-    if (sha256Hex(body) !== meta.sha256) throw new ArtifactStoreError("integrity_mismatch");
-    return { ...meta, body };
+    if (file === null) return null;
+    const release = await this.#lock(file);
+    try {
+      const meta = await this.#readMeta(file);
+      if (meta === null) return null;
+      const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const body = new Uint8Array(await handle.readFile().finally(() => handle.close()));
+      if (sha256Hex(body) !== meta.sha256) throw new ArtifactStoreError("integrity_mismatch");
+      return { ...meta, body };
+    } finally {
+      release();
+    }
   }
   async head(key: string): Promise<ArtifactMeta | null> {
     const file = this.#path(key, false);
-    return file === null ? null : this.#readMeta(file);
+    if (file === null) return null;
+    const release = await this.#lock(file);
+    try {
+      return await this.#readMeta(file);
+    } finally {
+      release();
+    }
   }
   async put(key: string, body: Uint8Array, options: ArtifactPutOptions = {}): Promise<ArtifactMeta> {
     const k = normalizeArtifactKey(key);

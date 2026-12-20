@@ -8,6 +8,7 @@ import {
   type ArchivedDownloadsIndex,
   type ArtifactMeta,
   type ArtifactStore,
+  ArtifactStoreError,
   isValidWorkspaceId,
   leaseDownloadFileKey,
   leaseDownloadIndexKey,
@@ -225,28 +226,85 @@ function workspaceEntry(prefix: string, meta: ArtifactMeta): WorkspaceFileEntry 
   };
 }
 
+const HEAD_CONCURRENCY = 4;
+const workspaceLocks = new WeakMap<ArtifactStore, Map<string, Promise<void>>>();
+
+async function withWorkspaceLock<T>(
+  store: ArtifactStore,
+  scopeKey: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  let map = workspaceLocks.get(store);
+  if (!map) {
+    map = new Map();
+    workspaceLocks.set(store, map);
+  }
+  const prev = map.get(scopeKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  map.set(scopeKey, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (map.get(scopeKey) === tail) map.delete(scopeKey);
+  }
+}
+
 async function listWorkspaceFiles(
   store: ArtifactStore,
   principalId: string,
   workspaceId: string,
 ): Promise<WorkspaceFileEntry[]> {
   const prefix = workspaceFilesPrefix(principalId, workspaceId);
-  // S3 listings carry only the ETag; the SHA-256 and content type come back on HEAD.
-  const full = async (meta: ArtifactMeta) => (meta.sha256 ? meta : ((await store.head(meta.key)) ?? meta));
-  return Promise.all(
-    (await listAll(store, prefix)).map(async (meta) => workspaceEntry(prefix, await full(meta))),
-  );
+  const items = await listAll(store, prefix);
+  const out = new Array<WorkspaceFileEntry>(items.length);
+  let next = 0;
+  // S3 listings carry only the ETag; the SHA-256 and content type come back on HEAD, bounded in flight.
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const idx = next++;
+      const meta = items[idx];
+      if (!meta) continue;
+      const resolved = meta.sha256 ? meta : ((await store.head(meta.key)) ?? meta);
+      out[idx] = workspaceEntry(prefix, resolved);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(HEAD_CONCURRENCY, items.length) }, worker));
+  return out;
 }
 
-async function readCapped(body: ReadableStream<Uint8Array> | null, cap: number): Promise<Uint8Array | null> {
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  for await (const chunk of body ?? []) {
-    bytes += chunk.byteLength;
-    if (bytes > cap) return null;
-    chunks.push(chunk);
+async function readCapped(
+  body: ReadableStream<Uint8Array> | null,
+  cap: number,
+  declaredLength?: number,
+): Promise<Uint8Array | null> {
+  if (!body) return new Uint8Array(0);
+  const hint =
+    declaredLength !== undefined &&
+    Number.isInteger(declaredLength) &&
+    declaredLength >= 0 &&
+    declaredLength <= cap
+      ? declaredLength
+      : Math.min(cap, 64 * 1024);
+  let buf = new Uint8Array(hint);
+  let offset = 0;
+  for await (const chunk of body) {
+    const end = offset + chunk.byteLength;
+    if (end > cap) return null;
+    if (end > buf.byteLength) {
+      const grown = new Uint8Array(Math.min(cap, Math.max(end, buf.byteLength * 2 || 64 * 1024)));
+      grown.set(buf.subarray(0, offset));
+      buf = grown;
+    }
+    buf.set(chunk, offset);
+    offset = end;
   }
-  return Buffer.concat(chunks);
+  return offset === buf.byteLength ? buf : buf.slice(0, offset);
 }
 
 function decodeSegment(raw: string | undefined, reason: string): string {
@@ -257,31 +315,48 @@ function decodeSegment(raw: string | undefined, reason: string): string {
   }
 }
 
+function safeWorkspaceFileKey(principalId: string, workspaceId: string, filename: string): string {
+  try {
+    return workspaceFileKey(principalId, workspaceId, filename);
+  } catch (error) {
+    if (error instanceof ArtifactStoreError && error.code.startsWith("invalid_key")) {
+      throw fail(400, "bad_request", "invalid_filename");
+    }
+    throw error;
+  }
+}
+
 async function putWorkspaceFile(
   req: Request,
   store: ArtifactStore,
   principalId: string,
   workspaceId: string,
   filename: string,
+  key: string,
 ): Promise<WorkspaceFileEntry> {
-  const others = (await listWorkspaceFiles(store, principalId, workspaceId)).filter(
-    (f) => f.filename !== filename,
-  );
-  if (others.length + 1 > MAX_LEASE_UPLOAD_FILES)
-    throw fail(413, "payload_too_large", "workspace_quota_exceeded");
-  const room = MAX_LEASE_UPLOAD_TOTAL_BYTES - others.reduce((sum, f) => sum + f.bytes, 0);
-  const overLimit = room < MAX_UPLOAD_BYTES ? "workspace_quota_exceeded" : "upload_too_large";
-  const cap = Math.max(0, Math.min(MAX_UPLOAD_BYTES, room));
-  if (Number(req.headers.get("content-length") ?? Number.NaN) > cap)
-    throw fail(413, "payload_too_large", overLimit);
-  const body = await readCapped(req.body, cap);
-  if (!body) throw fail(413, "payload_too_large", overLimit);
+  const rawLen = req.headers.get("content-length");
+  const declaredLen = rawLen !== null && /^\d+$/.test(rawLen.trim()) ? Number(rawLen.trim()) : undefined;
+  if (declaredLen !== undefined && declaredLen > MAX_UPLOAD_BYTES) {
+    throw fail(413, "payload_too_large", "upload_too_large");
+  }
+  const body = await readCapped(req.body, MAX_UPLOAD_BYTES, declaredLen);
+  if (!body) throw fail(413, "payload_too_large", "upload_too_large");
   const type = (req.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
   const prefix = workspaceFilesPrefix(principalId, workspaceId);
-  const meta = await store.put(workspaceFileKey(principalId, workspaceId, filename), body, {
-    contentType: MIME_RE.test(type) ? type : OCTET,
+  return withWorkspaceLock(store, prefix, async () => {
+    const others = (await listAll(store, prefix)).filter(
+      (m) => decodeURIComponent(m.key.slice(prefix.length)) !== filename,
+    );
+    if (others.length + 1 > MAX_LEASE_UPLOAD_FILES) {
+      throw fail(413, "payload_too_large", "workspace_quota_exceeded");
+    }
+    const usedBytes = others.reduce((sum, m) => sum + m.bytes, 0);
+    if (usedBytes + body.byteLength > MAX_LEASE_UPLOAD_TOTAL_BYTES) {
+      throw fail(413, "payload_too_large", "workspace_quota_exceeded");
+    }
+    const meta = await store.put(key, body, { contentType: MIME_RE.test(type) ? type : OCTET });
+    return workspaceEntry(prefix, meta);
   });
-  return workspaceEntry(prefix, meta);
 }
 
 export const ArtifactHttp = {
@@ -298,9 +373,14 @@ export const ArtifactHttp = {
   ): Promise<Response> {
     return runHttp(requestId, async () => {
       const found = await store.get(leaseDownloadIndexKey(principalId, leaseId));
-      const index = found
-        ? (JSON.parse(new TextDecoder().decode(found.body)) as Partial<ArchivedDownloadsIndex>)
-        : undefined;
+      let index: Partial<ArchivedDownloadsIndex> | undefined;
+      if (found) {
+        try {
+          index = JSON.parse(new TextDecoder().decode(found.body)) as Partial<ArchivedDownloadsIndex>;
+        } catch {
+          throw fail(500, "internal_error", "corrupt_downloads_index");
+        }
+      }
       if (index?.leaseId !== leaseId || !Array.isArray(index.downloads)) {
         throw fail(404, "not_found", "lease_not_found");
       }
@@ -340,13 +420,13 @@ export const ArtifactHttp = {
       if (!isValidWorkspaceId(workspaceId)) throw fail(400, "bad_request", "invalid_workspace_id");
       if (match[2] === undefined) {
         if (req.method !== "DELETE") throw fail(404, "not_found", "route_not_found");
-        const keys = (await listAll(store, workspaceFilesPrefix(principalId, workspaceId))).map((m) => m.key);
-        for (const key of keys) await store.delete(key);
-        return jsonResponse(
-          200,
-          { ok: true, deleted: true, workspaceId, deletedFiles: keys.length },
-          requestId,
-        );
+        const prefix = workspaceFilesPrefix(principalId, workspaceId);
+        const deletedFiles = await withWorkspaceLock(store, prefix, async () => {
+          const keys = (await listAll(store, prefix)).map((m) => m.key);
+          for (const key of keys) await store.delete(key);
+          return keys.length;
+        });
+        return jsonResponse(200, { ok: true, deleted: true, workspaceId, deletedFiles }, requestId);
       }
       if (match[3] === undefined) {
         if (req.method !== "GET") throw fail(404, "not_found", "route_not_found");
@@ -355,12 +435,12 @@ export const ArtifactHttp = {
       }
       const filename = decodeSegment(match[3], "invalid_filename");
       if (!isSafeBasename(filename)) throw fail(400, "bad_request", "invalid_filename");
-      const key = workspaceFileKey(principalId, workspaceId, filename);
+      const key = safeWorkspaceFileKey(principalId, workspaceId, filename);
       if (req.method === "PUT") {
         try {
           return jsonResponse(
             201,
-            await putWorkspaceFile(req, store, principalId, workspaceId, filename),
+            await putWorkspaceFile(req, store, principalId, workspaceId, filename, key),
             requestId,
           );
         } catch (error) {
@@ -385,8 +465,11 @@ export const ArtifactHttp = {
         );
       }
       if (req.method === "DELETE") {
-        if (!(await store.head(key))) throw fail(404, "not_found", "workspace_file_not_found");
-        await store.delete(key);
+        const prefix = workspaceFilesPrefix(principalId, workspaceId);
+        await withWorkspaceLock(store, prefix, async () => {
+          if (!(await store.head(key))) throw fail(404, "not_found", "workspace_file_not_found");
+          await store.delete(key);
+        });
         return jsonResponse(200, { ok: true, deleted: true, filename }, requestId);
       }
       throw fail(404, "not_found", "route_not_found");

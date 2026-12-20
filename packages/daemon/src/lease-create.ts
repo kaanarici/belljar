@@ -9,6 +9,7 @@ import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-pol
 import { definiteCapacityRefusal, sanitizeAdmissionReason } from "./admission.ts";
 import type { JournalCreateRecord } from "./journal.ts";
 import { artifactStoreUnavailable, hydrateWorkspace } from "./lease-artifacts.ts";
+import { removeLeaseFilesDir } from "./lease-files.ts";
 import * as Lease from "./lease-model.ts";
 import { DaemonHttpError, LeaseOpLane } from "./ops.ts";
 export type CreateResult = { status: 201 | 202; reply: Contracts.CreateReply };
@@ -459,6 +460,7 @@ export class LeaseCreator {
             managed.state = { kind: "reap_failed", error: "readiness_cleanup_failed" };
           }
         }
+        removeLeaseFilesDir(managed);
         Lease.wakeWaiters(managed);
       }
     })();
@@ -468,11 +470,8 @@ export class LeaseCreator {
     if (!this.profileStore) {
       throw new DaemonHttpError(400, "bad_request", "profile_store_unavailable");
     }
-    // Missing and foreign profiles look identical so profile ids never leak across principals.
-    if (!(await this.profileStore.getMetadataAsync(principalId, request.profileId))) {
-      throw new DaemonHttpError(404, "not_found", "profile_not_found");
-    }
     try {
+      // Missing and foreign profiles both return null so profile ids never leak across principals.
       const loaded = await this.profileStore.loadAsync({
         principalId,
         profileId: request.profileId,
@@ -481,6 +480,7 @@ export class LeaseCreator {
       if (!loaded) throw new DaemonHttpError(404, "not_found", "profile_not_found");
       return loaded;
     } catch (error) {
+      if (error instanceof DaemonHttpError) throw error;
       throw Lease.profileHttpError(error);
     }
   }

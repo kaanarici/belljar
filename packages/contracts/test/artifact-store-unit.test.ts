@@ -497,6 +497,27 @@ describe("S3ArtifactStore security and transport", () => {
     await expect(noRetry.head("retry/a")).rejects.toMatchObject({ status: 503, retryable: true });
   });
 
+  test("conditional PUT does not retry 503 into a false 412 conflict", async () => {
+    const store = new S3ArtifactStore(s3Options({ maxRetries: 2 }));
+    const before = emulator.state.requests;
+    emulator.state.failNext = 1;
+    await expect(store.put("cas/no-retry", enc("v1"), { ifNoneMatch: "*" })).rejects.toMatchObject({
+      status: 503,
+      retryable: true,
+    });
+    expect(emulator.state.requests - before).toBe(1);
+  });
+
+  test("S3 get verifies belljar sha256 metadata and rejects tampered bodies", async () => {
+    const opts = s3Options();
+    const store = new S3ArtifactStore(opts);
+    await store.put("tamper/k", enc("good-bytes"));
+    const stored = emulator.objects.get(`${opts.prefix}tamper/k`);
+    expect(stored).toBeDefined();
+    if (stored) stored.body = enc("evil-bytes");
+    await expect(store.get("tamper/k")).rejects.toMatchObject({ reason: "integrity_mismatch" });
+  });
+
   test("bucket prefix scopes keys and is stripped from listings", async () => {
     const store = new S3ArtifactStore(s3Options({ prefix: "/tenant-x/" }));
     await store.put("w/f", enc("f"));
@@ -556,5 +577,22 @@ describe("LocalArtifactStore security", () => {
     await store.put("k", enc("good"));
     await Bun.write(join(root, "k"), "evil");
     await expect(store.get("k")).rejects.toMatchObject({ reason: "integrity_mismatch" });
+  });
+
+  test("concurrent readers and writers on the same key never observe torn metadata", async () => {
+    const root = mkdtempSync(join(tmpRoot, "rw-race-"));
+    const store = new LocalArtifactStore(root);
+    await store.put("hot/key", enc("init"));
+    const ops: Promise<unknown>[] = [];
+    for (let i = 0; i < 20; i++) {
+      ops.push(store.put("hot/key", enc(`val-${i}-${"x".repeat(i * 17)}`)));
+      ops.push(
+        store.get("hot/key").then((obj) => {
+          expect(obj).not.toBeNull();
+          expect(obj?.sha256).toBe(sha256Hex(obj?.body ?? new Uint8Array()));
+        }),
+      );
+    }
+    await Promise.all(ops);
   });
 });
