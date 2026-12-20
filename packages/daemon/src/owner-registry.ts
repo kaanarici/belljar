@@ -225,7 +225,6 @@ export class OwnerRegistry {
     const next = this.generation(slot) + 1;
     this.generations.delete(slot);
     this.generations.set(slot, next);
-    // Old entries only fence probes that are long finished; keep the map bounded.
     if (this.generations.size > 8192) this.generations.delete(this.generations.keys().next().value as string);
   }
 
@@ -236,12 +235,13 @@ export class OwnerRegistry {
     const { leaseId, createKey } = owner.record;
     if (leaseId) this.byLease.delete(leaseId);
     if (createKey) this.byKey.delete(createKey);
-    if (!lost) {
+    if (!lost || owner.record.retired) {
       this.finishRecord(owner.record, false);
       return;
     }
     // A failed transport is not a dead session. Reserve its key and capacity while its identity is checked.
     this.unreachable.set(owner.slot, owner.record);
+    this.nextScan = 0;
     void sameProcess(this.dir, owner.record, this.probe)
       .then((alive) => {
         if (this.unreachable.get(owner.slot) !== owner.record) return;
@@ -249,7 +249,6 @@ export class OwnerRegistry {
           this.finishRecord(owner.record, true);
           return;
         }
-        this.nextScan = 0;
         setTimeout(() => {
           if (!this.stopping && this.unreachable.has(owner.slot))
             void this.recover().catch((error) => this.debug("recover_failed", { error: String(error) }));
@@ -287,11 +286,12 @@ export class OwnerRegistry {
     let clean = false;
     let greeting: OwnerRecord | undefined;
     const tickets = new TicketRoutes();
-    let hello!: (rec: OwnerRecord) => void;
-    const helloP = new Promise<OwnerRecord>((resolve) => {
+    let hello!: (rec: OwnerRecord | null) => void;
+    const helloP = new Promise<OwnerRecord | null>((resolve) => {
       hello = resolve;
     });
-    const client = await connectControl(
+    let client: ControlClient | undefined;
+    client = await connectControl(
       join(this.dir, slot),
       (msg: WireMsg) => {
         if (msg.t === "hello") {
@@ -299,8 +299,16 @@ export class OwnerRegistry {
           hello(greeting);
         } else if (msg.t === "directory" && pending && msg.id === pending.id && Array.isArray(msg.leases)) {
           pending.resolve(msg.leases as LeaseSummaryV1[]);
-        } else if (msg.t === "bye") clean = true;
-        else if (msg.t === "ticket" && typeof msg.hash === "string" && typeof msg.expiresAtMs === "number") {
+        } else if (msg.t === "bye") {
+          clean = true;
+          hello(null);
+          if (owner) this.forget(owner, false);
+          client?.closeWhenIdle();
+        } else if (
+          msg.t === "ticket" &&
+          typeof msg.hash === "string" &&
+          typeof msg.expiresAtMs === "number"
+        ) {
           tickets.remember(msg.hash, msg.expiresAtMs);
         } else if (greeting) {
           const rec = greeting;
@@ -333,9 +341,9 @@ export class OwnerRegistry {
     client.bell.send({ t: "hello", ...(createKey ? { createKey } : {}) });
     const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), HELLO_MS).unref?.());
     const record = await Promise.race([helloP, timeout]);
-    if (!record || client.ch.closed) {
+    if (!record || clean || client.ch.closed) {
       client.bell.close();
-      throw new OwnerSilent(slot);
+      throw clean ? new Error("owner_exiting") : new OwnerSilent(slot);
     }
     const list = (principalId: string) => {
       if (pending) return pending.promise;

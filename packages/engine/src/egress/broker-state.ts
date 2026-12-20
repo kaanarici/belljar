@@ -61,6 +61,22 @@ export function receiptBase(
 }
 export const MAX_RECEIPTS_PER_LEASE = 1000;
 
+/** Computes the wire byte length of an HTTP/1.x start-line and header block including CRLF terminators. */
+export function estimateHttpHeadBytes(
+  firstLine: string,
+  headers: http.OutgoingHttpHeaders | http.IncomingHttpHeaders,
+): number {
+  let bytes = Buffer.byteLength(firstLine) + 4;
+  for (const [key, value] of Object.entries(headers)) {
+    if (value === undefined) continue;
+    const values = Array.isArray(value) ? value : [String(value)];
+    for (const item of values) {
+      bytes += Buffer.byteLength(key) + 2 + Buffer.byteLength(String(item)) + 2;
+    }
+  }
+  return bytes;
+}
+
 export interface HostEgressBrokerOptions {
   upstreamTimeoutMs?: number;
   upstreamProxy?: Contracts.UpstreamProxyConfig;

@@ -9,7 +9,7 @@ Belljar runs the same router and daemon code in three setups: Local, Single rout
 - `browse` (`bun packages/cli/src/cli.ts browse …`) starts a private daemon on `127.0.0.1` that shuts down when idle. The CLI enables loopback egress on that private daemon.
 - `createBrowser()` in the SDK runs Chrome directly in your process (`LocalLeaseProvider`).
 - Runtimes: Bun 1.4.4+ supports everything, including local `openCdpEndpoint()`. Node 24+ can use the bundled `packages/sdk/dist`: local `createBrowser()` without `openCdpEndpoint()`, remote `createBrowser({ endpoint, apiKey })`, and Playwright `connectOverCDP`. On Node 24, local sessions report `rawCdp` and `playwrightMode` as `{ supported: false, reason: "bun_runtime_required" }`.
-- Platforms: Linux x86_64 with official Google Chrome is the primary platform, verified locally with `bun run check:ci` on Linux x86_64; there is no hosted CI. macOS with local Chrome is for developer-local use only and is not part of that verification. Firecracker/KVM (Linux x86_64 with `/dev/kvm`) stays experimental, with no automated CI on real KVM.
+- Platforms: Linux x86_64 with official Google Chrome is the primary platform, verified on every push and pull request by [GitHub Actions CI](../.github/workflows/ci.yml) and locally via `bun run check:ci`. macOS with local Chrome works for developer-local use. Firecracker/KVM (Linux x86_64 with `/dev/kvm`) stays experimental, with no automated CI on real KVM.
 - Belljar is not on npm yet. Run scripts from inside the clone, or install the release tarballs (below) outside it.
 
 To run a standalone daemon for local testing, give it a known key. Without one, the daemon generates a random key and never prints it, so every call returns `401`:

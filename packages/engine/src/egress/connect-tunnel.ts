@@ -350,7 +350,15 @@ function negotiateTunnel(
       reqLines.push(`Proxy-Authorization: ${candidate.proxyAuthHeader}`);
     }
     reqLines.push("Proxy-Connection: Keep-Alive", "", "");
-    upstream.write(reqLines.join("\r\n"));
+    const handshakeReq = Buffer.from(reqLines.join("\r\n"), "latin1");
+    tunnel.bytesSent += handshakeReq.byteLength;
+    if (!state.recordBytes(binding, "tunnel", handshakeReq.byteLength, "egress")) {
+      finalizeTunnel(state, tunnel, 413, false, "max_bytes_exceeded");
+      clientSocket.destroy();
+      upstream.destroy();
+      return;
+    }
+    upstream.write(handshakeReq);
 
     let handshakeBuf: Buffer = Buffer.alloc(0);
     const onHandshakeData = (chunk: Buffer) => {
@@ -377,6 +385,14 @@ function negotiateTunnel(
       }
 
       upstream.off("data", onHandshakeData);
+      const handshakeResBytes = headerEnd + 4;
+      tunnel.bytesReceived += handshakeResBytes;
+      if (!state.recordBytes(binding, "tunnel", handshakeResBytes, "ingress")) {
+        finalizeTunnel(state, tunnel, 413, false, "max_bytes_exceeded");
+        clientSocket.destroy();
+        upstream.destroy();
+        return;
+      }
       const headerText = handshakeBuf.subarray(0, headerEnd).toString("latin1");
       const statusLine = headerText.split("\r\n")[0] ?? "";
       const match = /^HTTP\/1\.[01]\s+(\d{3})/i.exec(statusLine);

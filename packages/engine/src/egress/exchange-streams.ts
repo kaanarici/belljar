@@ -1,6 +1,12 @@
 import type http from "node:http";
 import type * as Contracts from "@belljar/contracts";
-import { type ActiveBinding, type BrokerState, type ReceiptContext, receiptBase } from "./broker-state.ts";
+import {
+  type ActiveBinding,
+  type BrokerState,
+  estimateHttpHeadBytes,
+  type ReceiptContext,
+  receiptBase,
+} from "./broker-state.ts";
 import type { BodyPrefix } from "./broker-streams.ts";
 import type { BodyScanner } from "./secret-tripwire.ts";
 import { parseTargetUrl, redactHeaders, resolveAndValidateTarget } from "./target-policy.ts";
@@ -13,6 +19,7 @@ export interface HttpExchange {
   ctx: ReceiptContext;
   bytesSent: number;
   bytesReceived: number;
+  bodyBytesReceived: number;
   activeUpstreamRes: http.IncomingMessage | null;
   upstreamClosed: boolean;
 }
@@ -133,6 +140,26 @@ export async function forwardResponse(
     }
     const status = upstreamRes.statusCode ?? 502;
     const redactedResHeaders = redactHeaders(upstreamRes.headers);
+    const resHeadBytes = estimateHttpHeadBytes(
+      `HTTP/${upstreamRes.httpVersion || "1.1"} ${status} ${upstreamRes.statusMessage || ""}`,
+      upstreamRes.headers,
+    );
+    exchange.bytesReceived += resHeadBytes;
+    if (!state.recordBytes(binding, resourceType, resHeadBytes, "ingress")) {
+      state.pushReceipt(binding, {
+        ...receiptBase(binding, ctx),
+        status: 413,
+        allowed: false,
+        blockedReason: "max_bytes_exceeded",
+        bytesSent: exchange.bytesSent,
+        bytesReceived: exchange.bytesReceived,
+        responseHeaders: redactedResHeaders,
+      });
+      upstreamRes.destroy();
+      upstreamReq.destroy();
+      abortProxyResponse(exchange.req, res);
+      return;
+    }
 
     // Enforce off-site redirect custody on 3xx responses.
     if (status >= 300 && status < 400 && typeof upstreamRes.headers.location === "string") {
@@ -168,7 +195,7 @@ export async function forwardResponse(
           allowed: false,
           blockedReason: blockReason,
           bytesSent: exchange.bytesSent,
-          bytesReceived: 0,
+          bytesReceived: exchange.bytesReceived,
           responseHeaders: redactedResHeaders,
         });
         if (!res.destroyed && !res.headersSent) {
@@ -190,6 +217,7 @@ export async function forwardResponse(
     res.writeHead(status, upstreamRes.headers);
     upstreamRes.on("data", (chunk: Buffer) => {
       exchange.bytesReceived += chunk.length;
+      exchange.bodyBytesReceived += chunk.length;
       if (!state.recordBytes(binding, resourceType, chunk.length, "ingress")) {
         upstreamRes.destroy();
         upstreamReq.destroy();
@@ -208,7 +236,7 @@ export async function forwardResponse(
           ...(typeof upstreamRes.headers["content-type"] === "string"
             ? { contentType: upstreamRes.headers["content-type"] }
             : {}),
-          contentLength: exchange.bytesReceived,
+          contentLength: exchange.bodyBytesReceived,
         },
       });
     });

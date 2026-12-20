@@ -9,6 +9,7 @@ import { READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
 import {
   type ActiveBinding,
   type BrokerState,
+  estimateHttpHeadBytes,
   type ReceiptContext,
   receiptBase,
   type ValidatedAddress,
@@ -187,6 +188,7 @@ export async function handleHttpProxyRequest(
       ctx,
       bytesSent: 0,
       bytesReceived: 0,
+      bodyBytesReceived: 0,
       activeUpstreamRes: null,
       upstreamClosed: false,
     },
@@ -206,6 +208,29 @@ function isConnectionDrop(err: Error & { code?: unknown }): boolean {
     (typeof err.code === "string" && CONNECTION_DROP_CODES.has(err.code)) ||
     /socket hang up/i.test(err.message)
   );
+}
+
+function recordRequestHeadBytes(
+  state: BrokerState,
+  exchange: HttpExchange,
+  firstLine: string,
+  headers: http.OutgoingHttpHeaders,
+): boolean {
+  const headBytes = estimateHttpHeadBytes(firstLine, headers);
+  exchange.bytesSent += headBytes;
+  if (state.recordBytes(exchange.binding, exchange.ctx.resourceType, headBytes, "egress")) return true;
+  state.recordBlockedRequest(exchange.binding);
+  state.pushReceipt(exchange.binding, {
+    ...receiptBase(exchange.binding, exchange.ctx),
+    status: 413,
+    allowed: false,
+    blockedReason: "max_bytes_exceeded",
+    bytesSent: exchange.bytesSent,
+    bytesReceived: 0,
+    responseHeaders: {},
+  });
+  abortProxyResponse(exchange.req, exchange.res);
+  return false;
 }
 
 function forwardHttp(
@@ -247,6 +272,13 @@ function forwardHttp(
           return `${parsedUrl.protocol}//${pinnedAuthority}${parsedUrl.pathname}${parsedUrl.search}`;
         })()
       : rawUrl;
+
+  const wirePath = proxy ? upstreamHttpPath : `${parsedUrl.pathname}${parsedUrl.search}`;
+  if (
+    !recordRequestHeadBytes(state, exchange, `${req.method ?? "GET"} ${wirePath} HTTP/1.1`, forwardHeaders)
+  ) {
+    return;
+  }
 
   const upstreamReq = proxy
     ? proxy.protocol === "https:"

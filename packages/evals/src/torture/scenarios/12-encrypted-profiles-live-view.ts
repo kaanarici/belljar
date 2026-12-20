@@ -106,10 +106,12 @@ export const encryptedProfilesLiveViewScenario: TortureScenario = {
       );
       liveFramesReceived = 1;
 
-      // Revoking live-view token terminates the active SSE stream and rejects subsequent requests with 401
+      // Revoking live-view token detaches the viewer synchronously, terminates the active SSE stream,
+      // and rejects subsequent requests with 401.
+      const revokedAtMs = Date.now();
       assert(live.revokeToken(live.tokenId), "Revoking live-view token must return true");
-      const nextChunk = await sse.reader.read();
-      assert(nextChunk.done, "Active live-view SSE stream must close immediately on token revocation");
+      assert(live.isClosed, "Revoking live-view token must mark endpoint closed synchronously");
+      await assertStreamClosedAfterRevoke(sse.reader, revokedAtMs);
       sse.abort();
       assert(
         (await fetch(live.streamUrl, { headers: { authorization: `Bearer ${live.token}` } })).status === 401,
@@ -128,6 +130,41 @@ export const encryptedProfilesLiveViewScenario: TortureScenario = {
     return `aes-256-gcm-v2-restored cas-conflict-ok cross-tenant-aad-blocked live-view-jpeg=${liveFramesReceived}`;
   },
 };
+
+async function assertStreamClosedAfterRevoke(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  revokedAtMs: number,
+): Promise<void> {
+  const decoder = new TextDecoder();
+  let tail = "";
+  let closed = false;
+  const deadline = Date.now() + 1_000;
+  while (Date.now() < deadline) {
+    const remaining = Math.max(1, deadline - Date.now());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const step = await Promise.race([
+      reader.read(),
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), remaining);
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (step === "timeout") break;
+    if (step.done) {
+      closed = true;
+      break;
+    }
+    tail += decoder.decode(step.value, { stream: true });
+  }
+  assert(closed, "Active live-view SSE stream must close promptly on token revocation");
+  for (const match of tail.matchAll(/"capturedAtMs":(\d+)/g)) {
+    const capturedAtMs = Number(match[1]);
+    assert(
+      capturedAtMs <= revokedAtMs + 50,
+      `Received post-revocation frame (capturedAtMs=${capturedAtMs}, revokedAtMs=${revokedAtMs})`,
+    );
+  }
+}
 
 async function checkProfilePersistence(
   ctx: TortureContext,
