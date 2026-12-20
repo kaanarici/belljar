@@ -1,4 +1,4 @@
-import type * as Contracts from "@belljar/contracts";
+import * as Contracts from "@belljar/contracts";
 import { isLoopbackIp, type LocalLeaseProviderOptions, parseTargetUrl } from "@belljar/engine";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 
@@ -17,6 +17,12 @@ export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
   principalId?: string;
   capability?: Contracts.ControlCapability;
   renderProfile?: Contracts.RenderProfile;
+  /**
+   * Chrome's built-in PDF viewer (default `true`). `false` downloads `application/pdf` navigations instead,
+   * so pair it with `enableDownloads`. Shorthand for `renderProfile.enablePdfViewer`, which it overrides.
+   * Pages then see `navigator.pdfViewerEnabled === false` and no plugins, which stock Chrome never reports.
+   */
+  enablePdfViewer?: boolean;
   /**
    * Shorthand allow-list of origins (e.g. `["https://example.com"]`) or `["*"]` to allow
    * public HTTP/HTTPS internet origins while still blocking private, loopback, link-local,
@@ -51,6 +57,20 @@ export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
   apiKey?: string;
   /** Optional fetch implementation override for remote transport (standard Web Fetch API). */
   fetch?: typeof globalThis.fetch;
+}
+
+/**
+ * The caller's render profile with `enablePdfViewer` applied. With a persona only `mode` sits under the flag,
+ * so the persona keeps its own geometry and locale; a remote create needs `mode` to decode.
+ */
+export function requestedRenderProfile(
+  options: OpenSessionOptions,
+  defaults: Contracts.RenderProfile,
+): Contracts.RenderProfile | undefined {
+  if (options.enablePdfViewer === undefined) return options.renderProfile;
+  const hasPersona = Contracts.normalizeSessionStealth(options).persona !== undefined;
+  const base = options.renderProfile ?? (hasPersona ? { mode: defaults.mode } : defaults);
+  return { ...base, enablePdfViewer: options.enablePdfViewer };
 }
 
 export function mergeEgressPolicy(

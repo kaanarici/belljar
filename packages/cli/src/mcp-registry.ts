@@ -193,6 +193,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
       allow: [...allow.entries],
       // browser_downloads/browser_download read what the page downloads; browser_upload stages into it.
       enableDownloads: true,
+      ...Tools.opt("enablePdfViewer", args.bool("enablePdfViewer")),
       egressPolicy,
       ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS,
       ...defaults,

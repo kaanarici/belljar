@@ -196,6 +196,7 @@ export function computeRenderProfileDigest(profile: Contracts.RenderProfile): st
       ...(profile.maxTouchPoints !== undefined ? { maxTouchPoints: profile.maxTouchPoints } : {}),
       ...(profile.platform ? { platform: profile.platform } : {}),
       ...(profile.colorScheme ? { colorScheme: profile.colorScheme } : {}),
+      ...(profile.enablePdfViewer === false ? { enablePdfViewer: false } : {}),
     }),
   );
 }

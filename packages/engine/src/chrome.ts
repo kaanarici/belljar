@@ -277,13 +277,19 @@ export function buildAcceptLanguages(profile: RenderProfile): string | undefined
   return cleaned || undefined;
 }
 
-export function seedChromeWebRtcPreferences(userDataDir: string, acceptLanguage?: string): void {
+/** `disablePdfViewer` makes Chrome download `application/pdf` navigations instead of opening its viewer. */
+export function seedChromeWebRtcPreferences(
+  userDataDir: string,
+  acceptLanguage?: string,
+  { disablePdfViewer = false }: { disablePdfViewer?: boolean } = {},
+): void {
   const defaultDir = join(userDataDir, "Default");
   mkdirSync(defaultDir, { recursive: true, mode: 0o700 });
   const prefLangs = acceptLanguage ? toChromeAcceptLanguagesPref(acceptLanguage) : "";
   const prefs: Record<string, unknown> = {
     webrtc: { ip_handling_policy: "disable_non_proxied_udp" },
     ...(prefLangs ? { intl: { accept_languages: prefLangs } } : {}),
+    ...(disablePdfViewer ? { plugins: { always_open_pdf_externally: true } } : {}),
   };
   writeFileSync(join(defaultDir, "Preferences"), JSON.stringify(prefs), {
     encoding: "utf8",
@@ -320,7 +326,9 @@ export function createRetryableProcessReaper(
 export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrome {
   const executablePath = ChromeBinary.detectChromeExecutable(options.executablePath);
   const userDataDir = mkdtempSync(join(tmpdir(), "belljar-chrome-"));
-  seedChromeWebRtcPreferences(userDataDir, buildAcceptLanguages(options.renderProfile));
+  seedChromeWebRtcPreferences(userDataDir, buildAcceptLanguages(options.renderProfile), {
+    disablePdfViewer: options.renderProfile.enablePdfViewer === false,
+  });
   const resolvedUserAgent =
     options.userAgent ??
     ChromeBinary.buildPersonaUserAgent(

@@ -189,8 +189,17 @@ export class LeaseCreator {
       { resolveMergedPersona, resolveUpstreamProxyWithGeo },
     );
     if (merged) this.hostClosedCheck();
-    const resolvedPersona = merged?.persona;
-    const renderProfile = merged?.renderProfile ?? body.renderProfile ?? this.defaultRenderProfile;
+    const baseProfile =
+      merged?.renderProfile ??
+      (body.renderProfile
+        ? { ...this.defaultRenderProfile, ...body.renderProfile }
+        : this.defaultRenderProfile);
+    const renderProfile =
+      body.enablePdfViewer !== undefined
+        ? { ...baseProfile, enablePdfViewer: body.enablePdfViewer }
+        : baseProfile;
+    const resolvedPersona =
+      merged && body.enablePdfViewer !== undefined ? { ...merged.persona, renderProfile } : merged?.persona;
     if (!cap.renderModes.includes(renderProfile.mode)) {
       throw new DaemonHttpError(400, "bad_request", "render_mode_unsupported");
     }

@@ -48,11 +48,13 @@ export {
   calculateMicroUsd,
   MICRO_USD_PER_USD,
   type ModelPricing,
+  modelPricingFromUsd,
   parseUsdToMicroUsd,
   type ReserveBudgetInput,
   type SettleBudgetInput,
   SpendingCapLedger,
   type SpendingCapOptions,
+  usdToMicroUsd,
 } from "./budget/index.ts";
 export { type RuntimeCatalogContext, runtimeCatalogHandlers } from "./catalog-handlers.ts";
 export {

@@ -6,6 +6,7 @@ import { mapStrings } from "./executor/batch.ts";
 import { canonicalJsonStringify } from "./receipts.ts";
 import {
   type JsonValue,
+  markInProcessSignedTrace,
   normalizeTraceStep,
   type SignedTrace,
   scrubEmbeddedUrls,
@@ -160,14 +161,14 @@ export class TraceRecorder {
       signatureBase64: sign(null, Buffer.from(body, "utf8"), keyPem).toString("base64"),
       publicKeyPem,
     };
-    return {
+    return markInProcessSignedTrace({
       ndjson: `${body}${canonicalJsonStringify(footer)}\n`,
       traceId: this.header.traceId,
       entryCount: this.lines.length,
       sha256,
       publicKeyPem,
       ...(this.droppedExchanges > 0 ? { droppedExchanges: this.droppedExchanges } : {}),
-    };
+    });
   }
 
   private push(entry: Record<string, unknown> & { kind: TraceEntry["kind"] }): void {

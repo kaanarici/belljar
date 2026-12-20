@@ -165,12 +165,7 @@ const { winnerIndex, value } = await raceSession(session, [
 ### Record once, replay without an LLM
 
 ```ts
-import { generateKeyPairSync } from "node:crypto";
-import { compileTrace, createBrowser, parseAndVerifyTrace } from "@belljar/sdk";
-
-const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+import { compileTrace, createBrowser } from "@belljar/sdk";
 
 await using browser = createBrowser();
 await using session = await browser.open({ allow: ["https://example.com"] });
@@ -178,13 +173,13 @@ await using session = await browser.open({ allow: ["https://example.com"] });
 const rec = session.startTraceRecording({ traceId: "checkout" });
 await session.goto("https://example.com");
 // ...snapshot and act as usual...
-const signed = await rec.stop(privateKeyPem); // signed .belljartrace
+const trace = await rec.stop(); // signed .belljartrace (pass a privateKeyPem to pin your own key)
 
-const workflow = compileTrace(parseAndVerifyTrace(signed.ndjson, publicKeyPem));
+const workflow = compileTrace(trace);
 await workflow.run({ session, egressPolicy: { allowedOrigins: ["https://example.com"] } });
 ```
 
-Replay matches targets by role and name and fails closed when the page drifts. Read-only JSON GETs in the trace graduate to direct HTTP replay. `workflow.toTypeScript()` emits the same steps as code.
+Replay matches targets by role and name and fails closed when the page drifts. Read-only JSON GETs in the trace graduate to direct HTTP replay. `workflow.toTypeScript()` emits the same steps as code. When loading a `.belljartrace` file from disk, pass your pinned Ed25519 public key to `parseAndVerifyTrace(ndjson, publicKeyPem)` before compiling.
 
 ### Hooks, exclusive control, live view
 
@@ -231,7 +226,7 @@ await session.setDialogPolicy("accept");
 const events = await session.dialogs();
 ```
 
-`browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
+`browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. Pass `enablePdfViewer: false` (or `belljar browse open --no-pdf-viewer`, or MCP `browser_open` with `enablePdfViewer: false`) to download direct `application/pdf` navigations instead of opening Chrome's built-in PDF viewer (Chrome aborts the page navigation with `net::ERR_ABORTED` as the download begins; retrieve the file via `waitForDownload()`, `listDownloads()`, or `downloadFile()`). `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
 
 ### MCP
 

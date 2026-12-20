@@ -55,6 +55,9 @@ export function openTool(reg: McpRegistry.SessionRegistry): ToolDef {
         },
         stripResources: bool("Block images, media, and fonts"),
         readOnly: bool("Read-only egress: only GET/HEAD/OPTIONS leave the browser; writes are refused"),
+        enablePdfViewer: bool(
+          "Chrome's built-in PDF viewer (default true); false downloads application/pdf pages for browser_downloads",
+        ),
         maxBytes: integer(1, undefined, "Egress byte budget for the session"),
         ttlMs: integer(
           1_000,

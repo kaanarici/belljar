@@ -25,9 +25,11 @@ const MAX_SERVED_STATES = 4;
 
 function readState(runtime: RuntimeSession): StateRead {
   const lastMainDocumentStatus = runtime.control.getLastMainDocumentStatus?.();
+  const egressMeteringStats = runtime.control.egressMeteringStats?.();
   const view: Contracts.ControlStateView = {
     networkReceipts: runtime.control.networkReceipts(),
     bytesByResourceType: runtime.control.bytesByResourceType(),
+    ...(egressMeteringStats ? { egressMeteringStats } : {}),
     ...(lastMainDocumentStatus !== undefined ? { lastMainDocumentStatus } : {}),
     flightTrace: runtime.control.flightTrace(),
     apiExchanges: runtime.apiExchanges(),
@@ -142,6 +144,7 @@ export class StateViewMemo {
         flightNetwork: read.flightNetwork.slice(cursor.flightNetwork),
         ...(view.apiExchanges ? { apiExchanges: view.apiExchanges.slice(cursor.apiExchanges) } : {}),
         bytesByResourceType: view.bytesByResourceType,
+        ...(view.egressMeteringStats ? { egressMeteringStats: view.egressMeteringStats } : {}),
         ...(view.lastMainDocumentStatus !== undefined
           ? { lastMainDocumentStatus: view.lastMainDocumentStatus }
           : {}),

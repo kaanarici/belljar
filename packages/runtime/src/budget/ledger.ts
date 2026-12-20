@@ -51,6 +51,7 @@ export class BudgetKeyConflictError extends BudgetLedgerError {
 
 export interface SpendingCapOptions {
   readonly maxMicroUsd?: number;
+  readonly maxCostUsd?: number | string;
   readonly maxTokens?: number;
   readonly maxCalls?: number;
 }
@@ -118,6 +119,31 @@ interface ReservationRecord extends BudgetReservation {
   settlement?: BudgetSettlement;
 }
 
+/** 1 USD expressed in integer micro-dollars (no floating-point drift). */
+export const MICRO_USD_PER_USD = 1_000_000;
+
+const USD_DECIMAL_RE = /^(\d+)(?:\.(\d{1,6}))?$/;
+
+/** Parses a non-negative decimal USD string (up to 6 fractional digits) into exact integer micro-USD. */
+export function parseUsdToMicroUsd(raw: string): number {
+  const match = USD_DECIMAL_RE.exec(raw.trim());
+  if (!match)
+    throw new BudgetLedgerError("budget_invalid_amount", `invalid USD amount ${JSON.stringify(raw)}`);
+  const microUsd =
+    BigInt(match[1] ?? "0") * BigInt(MICRO_USD_PER_USD) + BigInt((match[2] ?? "").padEnd(6, "0"));
+  if (microUsd > BigInt(Number.MAX_SAFE_INTEGER))
+    throw new BudgetLedgerError("budget_invalid_amount", `USD amount ${JSON.stringify(raw)} is too large`);
+  return Number(microUsd);
+}
+
+/** Converts a non-negative USD string or finite number (up to 6 fractional digits) into exact integer micro-USD. */
+export function usdToMicroUsd(amount: number | string): number {
+  if (typeof amount === "string") return parseUsdToMicroUsd(amount);
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0)
+    throw new BudgetLedgerError("budget_invalid_amount", `invalid USD amount ${String(amount)}`);
+  return parseUsdToMicroUsd(String(amount));
+}
+
 export function assertNonNegativeBudgetInt(label: string, value: number): void {
   if (!Number.isSafeInteger(value) || value < 0)
     throw new BudgetLedgerError("budget_invalid_amount", `${label} must be a non-negative integer`);
@@ -146,10 +172,13 @@ export class SpendingCapLedger {
   private readonly reservations = new Map<string, ReservationRecord>();
 
   constructor(options: SpendingCapOptions) {
+    if (options.maxMicroUsd !== undefined && options.maxCostUsd !== undefined)
+      throw new BudgetLedgerError("budget_invalid_amount", "pass either maxMicroUsd or maxCostUsd, not both");
     if (options.maxMicroUsd !== undefined) assertNonNegativeBudgetInt("maxMicroUsd", options.maxMicroUsd);
     if (options.maxTokens !== undefined) assertNonNegativeBudgetInt("maxTokens", options.maxTokens);
     if (options.maxCalls !== undefined) assertNonNegativeBudgetInt("maxCalls", options.maxCalls);
-    this.capMicroUsd = options.maxMicroUsd;
+    this.capMicroUsd =
+      options.maxCostUsd !== undefined ? usdToMicroUsd(options.maxCostUsd) : options.maxMicroUsd;
     this.capTokens = options.maxTokens;
     this.capCalls = options.maxCalls;
   }

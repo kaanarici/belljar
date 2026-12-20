@@ -9,7 +9,9 @@ import {
   ChromeArgRejectedError,
   seedChromeWebRtcPreferences,
 } from "../src/chrome.ts";
+import { resolveMergedPersona } from "../src/persona.ts";
 import { LocalLeaseProvider } from "../src/pool.ts";
+import { makeRenderKey } from "../src/slot-setup.ts";
 
 const base = { renderProfile: { mode: "headless-new" as const }, proxyPort: 4321 };
 
@@ -131,5 +133,37 @@ describe("Chrome extraArgs guard", () => {
           extraChromeArgs: ["--proxy-server=http://evil:8080"],
         }),
     ).toThrow(ChromeArgRejectedError);
+  });
+
+  test("enablePdfViewer: false seeds always_open_pdf_externally, splits warm slots, and survives persona merges", () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-prefs-pdf-"));
+    const prefsPath = join(dir, "Default", "Preferences");
+    try {
+      seedChromeWebRtcPreferences(dir);
+      const stock = '{"webrtc":{"ip_handling_policy":"disable_non_proxied_udp"}}';
+      expect(readFileSync(prefsPath, "utf8")).toBe(stock);
+      seedChromeWebRtcPreferences(dir, undefined, {});
+      expect(readFileSync(prefsPath, "utf8")).toBe(stock);
+      seedChromeWebRtcPreferences(dir, undefined, { disablePdfViewer: false });
+      expect(readFileSync(prefsPath, "utf8")).toBe(stock);
+      seedChromeWebRtcPreferences(dir, "de-DE", { disablePdfViewer: true });
+      expect(JSON.parse(readFileSync(prefsPath, "utf8"))).toEqual({
+        webrtc: { ip_handling_policy: "disable_non_proxied_udp" },
+        intl: { accept_languages: "de-DE" },
+        plugins: { always_open_pdf_externally: true },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const stockKey = makeRenderKey({ mode: "headless-new", timeZone: "UTC" });
+    expect(makeRenderKey({ mode: "headless-new", timeZone: "UTC", enablePdfViewer: true })).toBe(stockKey);
+    expect(makeRenderKey({ mode: "headless-new", timeZone: "UTC", enablePdfViewer: false })).not.toBe(
+      stockKey,
+    );
+
+    const merged = resolveMergedPersona("desktop", { mode: "headless-new", enablePdfViewer: false });
+    expect(merged.renderProfile.enablePdfViewer).toBe(false);
+    expect(merged.persona.renderProfile.enablePdfViewer).toBe(false);
   });
 });

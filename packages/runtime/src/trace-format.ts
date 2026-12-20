@@ -95,6 +95,18 @@ export interface SignedTrace {
   readonly droppedExchanges?: number;
 }
 
+/** In-process brand set populated only by `TraceRecorder.finalize()`; JSON-deserialized objects are never members. */
+const IN_PROCESS_SIGNED_TRACES = new WeakSet<SignedTrace>();
+
+export function markInProcessSignedTrace(trace: SignedTrace): SignedTrace {
+  IN_PROCESS_SIGNED_TRACES.add(trace);
+  return trace;
+}
+
+export function isInProcessSignedTrace(trace: SignedTrace): boolean {
+  return IN_PROCESS_SIGNED_TRACES.has(trace);
+}
+
 export interface VerifiedTrace {
   readonly header: TraceHeader;
   readonly entries: readonly TraceEntry[];

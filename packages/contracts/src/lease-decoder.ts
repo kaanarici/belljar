@@ -36,6 +36,7 @@ const CREATE_LEASE_KEYS = new Set([
   "labels",
   "engineDigest",
   "renderProfile",
+  "enablePdfViewer",
   "egress",
   "persona",
   "stealth",
@@ -54,6 +55,7 @@ const RENDER_PROFILE_KEYS = new Set([
   "maxTouchPoints",
   "platform",
   "colorScheme",
+  "enablePdfViewer",
 ]);
 const VIEWPORT_KEYS = new Set(["width", "height", "deviceScaleFactor"]);
 const SCREEN_KEYS = new Set([
@@ -453,7 +455,15 @@ export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
       if (!pl.ok) return pl;
       rp.platform = pl.value;
     }
+    if (raw.renderProfile.enablePdfViewer !== undefined) {
+      if (typeof raw.renderProfile.enablePdfViewer !== "boolean") return fail("invalid_enablePdfViewer");
+      rp.enablePdfViewer = raw.renderProfile.enablePdfViewer;
+    }
     out.renderProfile = rp;
+  }
+  if (raw.enablePdfViewer !== undefined) {
+    if (typeof raw.enablePdfViewer !== "boolean") return fail("invalid_enablePdfViewer");
+    out.enablePdfViewer = raw.enablePdfViewer;
   }
   if (raw.persona !== undefined) {
     const p = decodePersonaInput(raw.persona);

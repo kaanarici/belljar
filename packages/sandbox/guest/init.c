@@ -752,6 +752,7 @@ typedef struct {
     char locale[64];
     char accept_languages[192];
     char time_zone[64];
+    bool disable_pdf_viewer;
 } GuestLaunchConfig;
 
 static bool is_safe_chars(const char *s, const char *extra_chars) {
@@ -775,6 +776,7 @@ static bool launch_config_compatible_with_prewarmed(
     if (strcmp(prewarmed->locale, requested->locale) != 0) return false;
     if (strcmp(prewarmed->accept_languages, requested->accept_languages) != 0) return false;
     if (strcmp(prewarmed->time_zone, requested->time_zone) != 0) return false;
+    if (prewarmed->disable_pdf_viewer != requested->disable_pdf_viewer) return false;
     if (requested->user_agent[0] != '\0' &&
         prewarmed->user_agent[0] != '\0' &&
         strcmp(prewarmed->user_agent, requested->user_agent) != 0) {
@@ -1032,24 +1034,31 @@ static bool setup_webrtc_preferences(
     unsigned int browser_uid,
     unsigned int browser_gid,
     const char *accept_languages,
+    bool disable_pdf_viewer,
     const char **err_out
 ) {
     const char *profile_dir = "/tmp/belljar-profile";
     const char *default_dir = "/tmp/belljar-profile/Default";
     const char *prefs_path = "/tmp/belljar-profile/Default/Preferences";
     char prefs_buf[512];
-    const char *webrtc_prefs = "{\"webrtc\":{\"ip_handling_policy\":\"disable_non_proxied_udp\"}}";
-    if (accept_languages && accept_languages[0] != '\0' && is_safe_chars(accept_languages, ",-")) {
-        int n = snprintf(
-            prefs_buf,
-            sizeof(prefs_buf),
-            "{\"webrtc\":{\"ip_handling_policy\":\"disable_non_proxied_udp\"},\"intl\":{\"accept_languages\":\"%.191s\"}}",
-            accept_languages
-        );
-        if (n > 0 && (size_t)n < sizeof(prefs_buf)) {
-            webrtc_prefs = prefs_buf;
-        }
+    const bool has_langs =
+        accept_languages && accept_languages[0] != '\0' && is_safe_chars(accept_languages, ",-");
+    /* Same key order as the host engine's Default/Preferences; plugins only when the viewer is off. */
+    int n = snprintf(
+        prefs_buf,
+        sizeof(prefs_buf),
+        "{\"webrtc\":{\"ip_handling_policy\":\"disable_non_proxied_udp\"}%s%.191s%s%s}",
+        has_langs ? ",\"intl\":{\"accept_languages\":\"" : "",
+        has_langs ? accept_languages : "",
+        has_langs ? "\"}" : "",
+        disable_pdf_viewer ? ",\"plugins\":{\"always_open_pdf_externally\":true}" : ""
+    );
+    if (n < 0 || (size_t)n >= sizeof(prefs_buf)) {
+        fprintf(stderr, "belljar-init: Preferences buffer overflow\n");
+        *err_out = "webrtc_prefs_write_failed";
+        return false;
     }
+    const char *webrtc_prefs = prefs_buf;
 
     if (mkdir(profile_dir, 0700) != 0 && errno != EEXIST) {
         fprintf(stderr, "belljar-init: mkdir(%s) failed: errno=%d\n", profile_dir, errno);
@@ -1189,7 +1198,8 @@ static void launch_chrome_instance(
     const char *accept_langs =
         (launch_cfg && launch_cfg->accept_languages[0] != '\0') ? launch_cfg->accept_languages : NULL;
 
-    if (!setup_webrtc_preferences(browser_uid, browser_gid, accept_langs, &inst->err_msg)) {
+    const bool disable_pdf_viewer = launch_cfg && launch_cfg->disable_pdf_viewer;
+    if (!setup_webrtc_preferences(browser_uid, browser_gid, accept_langs, disable_pdf_viewer, &inst->err_msg)) {
         destroy_chrome_instance(inst);
         return;
     }
@@ -1592,6 +1602,7 @@ int main(void) {
         extract_json_string(line, "chromeLocale", bind_cfg.locale, sizeof(bind_cfg.locale));
         extract_json_string(line, "chromeAcceptLanguages", bind_cfg.accept_languages, sizeof(bind_cfg.accept_languages));
         extract_json_string(line, "chromeTimeZone", bind_cfg.time_zone, sizeof(bind_cfg.time_zone));
+        extract_json_bool(line, "disablePdfViewer", &bind_cfg.disable_pdf_viewer);
         extract_json_int(line, "generation", &generation);
         extract_json_int(line, "hostTimeMs", &host_time_ms);
         extract_json_bool(line, "requireVmgenidReseed", &require_vmgenid);

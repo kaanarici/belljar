@@ -140,6 +140,44 @@ export async function navigate(
   return finishNavigation(ctx, attempt, tab, parsed.origin);
 }
 
+function receiptOrigin(receipt: Contracts.NetworkReceipt): string | undefined {
+  return receipt.origin || parseTargetUrl(receipt.url)?.origin;
+}
+
+function redirectLocationOrigin(receipt: Contracts.NetworkReceipt): string | undefined {
+  for (const [key, value] of Object.entries(receipt.responseHeaders)) {
+    if (key.toLowerCase() !== "location") continue;
+    try {
+      return new URL(value, receipt.url).origin;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function navigationOrigins(
+  recentReceipts: readonly Contracts.NetworkReceipt[],
+  attemptOrigin: string | undefined,
+): Set<string> | null {
+  if (!attemptOrigin) return null;
+  const origins = new Set<string>([attemptOrigin]);
+  for (const r of recentReceipts) {
+    if (!r.allowed || r.status === undefined || r.status < 300 || r.status >= 400) continue;
+    const from = receiptOrigin(r);
+    if (!from || !origins.has(from)) continue;
+    const next = redirectLocationOrigin(r);
+    if (next) origins.add(next);
+  }
+  return origins;
+}
+
+function matchesNavigationOrigins(receipt: Contracts.NetworkReceipt, origins: Set<string> | null): boolean {
+  if (!origins) return true;
+  const candidate = receiptOrigin(receipt);
+  return candidate !== undefined && origins.has(candidate);
+}
+
 function recordNavigationError(
   ctx: NavigationState,
   attempt: NavigationAttempt,
@@ -148,15 +186,33 @@ function recordNavigationError(
 ): Contracts.NavigateResult {
   const blockedReason = attempt.tab && ctx.blockedRedirectFor(attempt.tab);
   if (blockedReason) return recordNavFailure(ctx, attempt, "egress_refused", blockedReason);
-  const recentBrokerFailures = ctx.broker
-    .getReceipts()
-    .slice(brokerReceiptOffset)
-    .filter((r) => !r.allowed && r.blockedReason)
-    .reverse();
-  const upstreamProxyFailure = recentBrokerFailures.find((r) =>
-    r.blockedReason?.startsWith("upstream_proxy_"),
-  );
-  const policyRefusal = recentBrokerFailures.find((r) => r.status === 403 || r.status === 413);
+  const attemptOrigin = parseTargetUrl(attempt.url)?.origin;
+  const recentReceipts = ctx.broker.getReceipts().slice(brokerReceiptOffset);
+  const allowedOrigins = navigationOrigins(recentReceipts, attemptOrigin);
+  const isTunnelError =
+    errorText.includes("TUNNEL_CONNECTION_FAILED") || errorText.includes("ERR_PROXY_CONNECTION_FAILED");
+  const recentBrokerFailures = recentReceipts.filter((r) => !r.allowed && r.blockedReason).reverse();
+  const upstreamProxyFailure =
+    recentBrokerFailures.find(
+      (r) => r.blockedReason?.startsWith("upstream_proxy_") && matchesNavigationOrigins(r, allowedOrigins),
+    ) ??
+    (isTunnelError
+      ? recentBrokerFailures.find((r) => r.blockedReason?.startsWith("upstream_proxy_"))
+      : undefined);
+  // Ignore unrelated 403s from Chrome's own background pings (e.g. accounts.google.com) when an allowed
+  // document navigation aborts (such as a PDF download with enablePdfViewer: false).
+  const directPolicyRefusal = recentBrokerFailures.find((r) => {
+    if (r.status !== 403 && r.status !== 413) return false;
+    if (r.status === 413) return true;
+    if (r.blockedReason === "offsite_redirect_blocked" || r.blockedReason === "offsite_redirect_invalid")
+      return true;
+    return matchesNavigationOrigins(r, allowedOrigins);
+  });
+  const policyRefusal =
+    directPolicyRefusal ??
+    (ctx.egressPolicy.followOffsiteRedirects === true && isTunnelError
+      ? recentBrokerFailures.find((r) => r.status === 403)
+      : undefined);
   if (upstreamProxyFailure?.blockedReason) {
     const detail = `upstream_proxy_failed: ${upstreamProxyFailure.blockedReason} (${errorText})`;
     return recordNavFailure(ctx, attempt, "action_failed", detail);
@@ -164,10 +220,7 @@ function recordNavigationError(
   if (policyRefusal?.blockedReason) {
     return recordNavFailure(ctx, attempt, "egress_refused", policyRefusal.blockedReason);
   }
-  if (
-    ctx.broker.hasUpstreamProxy &&
-    (errorText.includes("TUNNEL_CONNECTION_FAILED") || errorText.includes("ERR_PROXY_CONNECTION_FAILED"))
-  ) {
+  if (ctx.broker.hasUpstreamProxy && isTunnelError) {
     return recordNavFailure(ctx, attempt, "action_failed", `upstream_proxy_failed (${errorText})`);
   }
   const outcome = errorText.includes("ERR_BLOCKED_BY_CLIENT") ? "egress_refused" : "source_blocked";

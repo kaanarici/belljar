@@ -198,4 +198,9 @@ export interface RenderProfile {
   platform?: PersonaPlatformSpec;
   /** Optional CSS prefers-color-scheme emulation. */
   colorScheme?: "light" | "dark";
+  /**
+   * Chrome's built-in PDF viewer (default `true`); `false` downloads `application/pdf` navigations instead.
+   * Pages then see `navigator.pdfViewerEnabled === false` and empty `navigator.plugins`, unlike stock Chrome.
+   */
+  enablePdfViewer?: boolean;
 }

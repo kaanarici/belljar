@@ -76,7 +76,10 @@ export function buildGuestLaunchBindFields(
     chromeAcceptLanguages: buildAcceptLanguages(profile),
     chromeTimeZone: profile.timeZone,
   };
-  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value));
+  return {
+    ...Object.fromEntries(Object.entries(fields).filter(([, value]) => value)),
+    ...(profile.enablePdfViewer === false ? { disablePdfViewer: true } : {}),
+  };
 }
 
 function guestLaunchTimings(receipt: { chromeLaunchMs?: number; preattachMs?: number }): {

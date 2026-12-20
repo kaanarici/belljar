@@ -107,12 +107,26 @@ function cursorsEqual(a: Contracts.ControlStateCursor, b: Contracts.ControlState
   );
 }
 
+function cloneEgressMeteringStats(stats: Contracts.EgressMeteringStats): Contracts.EgressMeteringStats {
+  return {
+    ...stats,
+    bytesByResourceType: { ...stats.bytesByResourceType },
+    ...(stats.failoverReasons ? { failoverReasons: [...stats.failoverReasons] } : {}),
+  };
+}
+
 /** Appends a daemon tail delta onto a view whose lengths equal `delta.base`. */
 function applyStateDelta(
   view: Contracts.ControlStateView,
   delta: Contracts.ControlStateDelta,
 ): Contracts.ControlStateView {
-  const { lastMainDocumentStatus: _status, truncated: _truncated, ...rest } = view;
+  const {
+    lastMainDocumentStatus: _status,
+    truncated: _truncated,
+    egressMeteringStats: _egress,
+    ...rest
+  } = view;
+  const egressMeteringStats = delta.egressMeteringStats ?? view.egressMeteringStats;
   const exchanges =
     view.apiExchanges || delta.apiExchanges
       ? [...(view.apiExchanges ?? []), ...(delta.apiExchanges ?? [])]
@@ -121,6 +135,7 @@ function applyStateDelta(
     ...rest,
     networkReceipts: [...view.networkReceipts, ...delta.networkReceipts],
     bytesByResourceType: { ...delta.bytesByResourceType },
+    ...(egressMeteringStats ? { egressMeteringStats: cloneEgressMeteringStats(egressMeteringStats) } : {}),
     ...(delta.lastMainDocumentStatus !== undefined
       ? { lastMainDocumentStatus: delta.lastMainDocumentStatus }
       : {}),
@@ -356,6 +371,12 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
 
   bytesByResourceType(): Record<Contracts.ResourceType, number> {
     return { ...(this.cachedStateView?.bytesByResourceType ?? createEmptyResourceByteMap()) };
+  }
+
+  getEgressMeteringStats(): Contracts.EgressMeteringStats | null {
+    return this.cachedStateView?.egressMeteringStats
+      ? cloneEgressMeteringStats(this.cachedStateView.egressMeteringStats)
+      : null;
   }
 
   getLastMainDocumentStatus(): number | undefined {

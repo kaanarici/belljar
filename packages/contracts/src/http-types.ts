@@ -1,6 +1,6 @@
 import type { SnapshotCatalogResult, WatchCatalogResult } from "./catalog.ts";
 import type { JavaScriptDialogEvent, JavaScriptDialogWirePolicy } from "./dialogs.ts";
-import type { EgressPolicy, ResourceType } from "./egress-policy.ts";
+import type { EgressMeteringStats, EgressPolicy, ResourceType } from "./egress-policy.ts";
 import { BelljarError } from "./errors.ts";
 import type { SnapshotCatalogInput, WatchCatalogInput } from "./generated/catalog-types.ts";
 import { MAX_PDF_BYTES, type PdfOptions, type PdfResult } from "./pdf-types.ts";
@@ -135,6 +135,8 @@ export interface CreateLease extends Render.SessionStealthOptions {
   ttlMs: number;
   engineDigest?: string;
   renderProfile?: Render.RenderProfile;
+  /** Chrome's built-in PDF viewer (default true). False downloads direct PDF navigations while keeping the daemon's default render profile. */
+  enablePdfViewer?: boolean;
   egress?: CreateLeaseEgress;
 }
 
@@ -321,6 +323,7 @@ export type SnapshotWire = SnapshotCatalogResult;
 export interface ControlStateView {
   networkReceipts: Types.NetworkReceipt[];
   bytesByResourceType: Record<ResourceType, number>;
+  egressMeteringStats?: EgressMeteringStats;
   lastMainDocumentStatus?: number;
   flightTrace: Types.FlightTrace;
   apiExchanges?: SessionState.CapturedApiExchange[];
@@ -343,6 +346,7 @@ export interface ControlStateDelta {
   flightNetwork: Types.NetworkReceipt[];
   apiExchanges?: SessionState.CapturedApiExchange[];
   bytesByResourceType: Record<ResourceType, number>;
+  egressMeteringStats?: EgressMeteringStats;
   lastMainDocumentStatus?: number;
   terminalOutcome: Types.TerminalOutcome;
   truncated?: boolean;

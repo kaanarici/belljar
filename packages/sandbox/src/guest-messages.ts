@@ -29,7 +29,10 @@ export type GuestLaunchFields = Partial<
     | "chromeTimeZone",
     string
   >
->;
+> & {
+  /** Seeds `plugins.always_open_pdf_externally` so `application/pdf` navigations download. */
+  disablePdfViewer?: boolean;
+};
 
 export interface GuestBindRequest extends GuestLaunchFields {
   type: "BIND";

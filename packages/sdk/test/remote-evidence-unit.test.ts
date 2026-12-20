@@ -8,6 +8,7 @@ import {
   type CapturedApiExchange,
   type ControlStateView,
   createEmptyResourceByteMap,
+  type EgressMeteringStats,
   type FlightTrace,
   type NavigateResult,
   type NetworkReceipt,
@@ -176,6 +177,24 @@ function makeTrace(overrides: Partial<FlightTrace> = {}): FlightTrace {
     network: [],
     bytesByResourceType: createEmptyResourceByteMap(),
     terminalOutcome: "ok",
+    ...overrides,
+  };
+}
+
+function makeMeteringStats(overrides: Partial<EgressMeteringStats> = {}): EgressMeteringStats {
+  return {
+    tier: "direct",
+    egressLabel: "direct",
+    costUsdPerGb: 0,
+    ingressBytes: 1840,
+    egressBytes: 120,
+    totalBilledBytes: 1960,
+    blockedRequests: 0,
+    strippedRequests: 0,
+    strippedBytesEstimate: 0,
+    estimatedTrafficCostUsd: 0,
+    estimatedSavedTrafficCostUsd: 0,
+    bytesByResourceType: { ...createEmptyResourceByteMap(), document: 1840 },
     ...overrides,
   };
 }
@@ -414,20 +433,47 @@ describe("remote evidence truthfulness", () => {
   });
 
   test("a truncated inline stateView surfaces the newest evidence", async () => {
-    const { control } = createRemoteHarness({
+    const metering = makeMeteringStats({
+      ingressBytes: 9_000,
+      totalBilledBytes: 9_120,
+      failoverReasons: ["upstream_proxy_connect_522"],
+    });
+    const { control, session } = createRemoteHarness({
       onOp: () => makeBatch(),
       stateView: () => ({
         networkReceipts: [makeNetworkReceipt({ requestId: "req-doc-newest" })],
         bytesByResourceType: createEmptyResourceByteMap(),
+        egressMeteringStats: metering,
         flightTrace: makeTrace(),
         apiExchanges: [makeApiExchange({ requestId: "req-api-newest" })],
         truncated: true,
       }),
     });
 
-    await createRemoteSessionOps(control).run([{ op: "click", target: "@e1" }]);
+    expect(session.egressMeteringStats()).toBeNull();
+    await session.run([{ op: "click", target: "@e1" }]);
     expect(control.networkReceipts().map((r) => r.requestId)).toEqual(["req-doc-newest"]);
     expect(control.apiExchanges().map((ex) => ex.requestId)).toEqual(["req-api-newest"]);
+    const got = session.egressMeteringStats();
+    expect(got).toEqual(metering);
+    if (got) {
+      got.bytesByResourceType.document = 0;
+      (got.failoverReasons as string[] | undefined)?.push("mutated");
+    }
+    expect(session.egressMeteringStats()).toEqual(metering);
+  });
+
+  test("older daemon omitting egressMeteringStats returns null from session.egressMeteringStats()", async () => {
+    const { session } = createRemoteHarness({
+      onOp: () => makeBatch(),
+      stateView: () => ({
+        networkReceipts: [],
+        bytesByResourceType: createEmptyResourceByteMap(),
+        flightTrace: makeTrace(),
+      }),
+    });
+    await session.run([{ op: "click", target: "@e1" }]);
+    expect(session.egressMeteringStats()).toBeNull();
   });
 
   test("CapacityV1 exposes explicit egressCapabilities readOnly attestation", () => {

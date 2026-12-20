@@ -7,6 +7,7 @@ import {
   type ControlStateDelta,
   type ControlStateView,
   createEmptyResourceByteMap,
+  type EgressMeteringStats,
   type NetworkReceipt,
   type OpReply,
   type SessionMetaDelta,
@@ -31,6 +32,9 @@ class FakeDaemon {
   replies: OpReply[] = [];
   responseBytes = 0;
   seq = 0;
+  ingressBytes = 0;
+  egressBytes = 0;
+  includeMetering = true;
 
   constructor(readonly mode: "delta" | "legacy" | "strict-legacy") {}
 
@@ -86,12 +90,33 @@ class FakeDaemon {
     });
     this.bytes.document += 4096;
     this.bytes.fetch += 8192;
+    this.egressBytes += 900;
+    this.ingressBytes += 12288;
+  }
+
+  metering(): EgressMeteringStats {
+    return {
+      tier: "direct",
+      egressLabel: "direct",
+      costUsdPerGb: 0,
+      ingressBytes: this.ingressBytes,
+      egressBytes: this.egressBytes,
+      totalBilledBytes: this.ingressBytes + this.egressBytes,
+      blockedRequests: 0,
+      strippedRequests: 0,
+      strippedBytesEstimate: 0,
+      estimatedTrafficCostUsd: 0,
+      estimatedSavedTrafficCostUsd: 0,
+      bytesByResourceType: { ...this.bytes },
+      droppedReceipts: 0,
+    };
   }
 
   view(): ControlStateView {
     return {
       networkReceipts: [...this.receipts],
       bytesByResourceType: { ...this.bytes },
+      ...(this.includeMetering ? { egressMeteringStats: this.metering() } : {}),
       lastMainDocumentStatus: 200,
       flightTrace: {
         leaseId: LEASE,
@@ -115,6 +140,7 @@ class FakeDaemon {
       flightNetwork: this.receipts.slice(base.flightNetwork),
       apiExchanges: this.exchanges.slice(base.apiExchanges),
       bytesByResourceType: { ...this.bytes },
+      ...(this.includeMetering ? { egressMeteringStats: this.metering() } : {}),
       lastMainDocumentStatus: 200,
       terminalOutcome: "ok",
     };
@@ -211,6 +237,7 @@ function expectParity(control: RemoteBrowserControl, daemon: FakeDaemon): void {
   expect(control.apiExchanges()).toEqual(view.apiExchanges ?? []);
   expect(control.flightTrace()).toEqual(view.flightTrace);
   expect(control.bytesByResourceType()).toEqual(view.bytesByResourceType);
+  expect(control.getEgressMeteringStats()).toEqual(view.egressMeteringStats ?? null);
   expect(control.getLastMainDocumentStatus()).toBe(200);
 }
 
@@ -339,5 +366,33 @@ describe("remote evidence delta streaming", () => {
     await act(control);
     expect(daemon.requests.at(-1)?.stateCursor).toBeUndefined();
     expectParity(control, daemon);
+  });
+
+  test("egressMeteringStats updates on deltas, preserves cached stats when delta omits it, and clones defensively", async () => {
+    const daemon = new FakeDaemon("delta");
+    const control = harness(daemon);
+    expect(control.getEgressMeteringStats()).toBeNull();
+
+    await drive(control, 2);
+    const afterTwo = control.getEgressMeteringStats();
+    expect(afterTwo).toEqual(daemon.metering());
+    expect(afterTwo?.totalBilledBytes).toBe(3 * (12288 + 900));
+
+    // Mutating the returned object must not affect the cached state view.
+    if (afterTwo) afterTwo.bytesByResourceType.document = 0;
+    expect(control.getEgressMeteringStats()?.bytesByResourceType.document).toBe(3 * 4096);
+
+    // If a delta omits egressMeteringStats, the prior cached stats remain intact.
+    daemon.includeMetering = false;
+    await act(control);
+    expect(daemon.replies.at(-1)?.stateDelta?.egressMeteringStats).toBeUndefined();
+    expect(control.getEgressMeteringStats()?.totalBilledBytes).toBe(3 * (12288 + 900));
+
+    // Older daemon that never sends egressMeteringStats yields null.
+    const oldDaemon = new FakeDaemon("delta");
+    oldDaemon.includeMetering = false;
+    const oldControl = harness(oldDaemon);
+    await drive(oldControl, 2);
+    expect(oldControl.getEgressMeteringStats()).toBeNull();
   });
 });
