@@ -312,6 +312,17 @@ export interface LocalDaemonStatus {
   locator: LocalDaemonLocator | null;
 }
 
+export function isLocalDaemonFrontAlive(runtimeDir: string): boolean {
+  const locatorPath = join(runtimeDir, LOCAL_DAEMON_SPEC.locatorFile);
+  if (!existsSync(locatorPath)) return false;
+  try {
+    const loc = JSON.parse(readFileSync(locatorPath, "utf8")) as LocalDaemonLocator;
+    return Boolean(loc.url) && isProcessAlive(loc.pid);
+  } catch {
+    return false;
+  }
+}
+
 export async function localDaemonStatus(runtimeDir: string): Promise<LocalDaemonStatus> {
   const locatorPath = join(runtimeDir, LOCAL_DAEMON_SPEC.locatorFile);
   if (!existsSync(locatorPath)) return { running: false, stale: false, locator: null };
@@ -385,6 +396,7 @@ export async function resolveOrStartBrowseEndpoint(options: {
   apiKey?: string;
   runtimeDir?: string;
   idleShutdownMs?: number;
+  sessionOwners?: boolean;
 }): Promise<ResolvedBrowseEndpoint> {
   const remoteEndpoint =
     options.explicitEndpoint?.trim() || process.env.BELLJAR_ENDPOINT?.trim() || undefined;
@@ -447,6 +459,7 @@ export async function resolveOrStartBrowseEndpoint(options: {
         locatorPath,
         journalPath,
         allowLoopbackEgress: true,
+        ...(options.sessionOwners !== undefined ? { sessionOwners: options.sessionOwners } : {}),
       }),
     );
     const child = spawn(command, args, {

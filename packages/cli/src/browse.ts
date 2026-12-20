@@ -14,7 +14,7 @@ import {
 import { getTrimmedString } from "./args.ts";
 import { runAgentCommand } from "./browse-agent.ts";
 import { type BrowseRequest, browseUsage, parseBrowse } from "./browse-args.ts";
-import { retireCursor } from "./browse-daemon.ts";
+import { recoverLocalBrowseEndpoint, retireCursor } from "./browse-daemon.ts";
 import { type DurableFlags, parseDurableFlags, runEffectCommand } from "./browse-effect.ts";
 import { FILE_SUBCOMMANDS, runFilesCommand } from "./browse-files.ts";
 import { openSession } from "./browse-open.ts";
@@ -101,7 +101,11 @@ async function useSession(command: BrowseRequest) {
     );
   }
   const { cursor, bearer } = loaded;
-  const effectiveEndpoint = explicitEndpoint ? new URL(explicitEndpoint).origin : cursor.endpoint;
+  const effectiveEndpoint = explicitEndpoint
+    ? new URL(explicitEndpoint).origin
+    : sub === "close"
+      ? cursor.endpoint
+      : await recoverLocalBrowseEndpoint(runtimeDir, cursor, keyOpt);
 
   if (sub === "close") {
     const retired = await retireCursor(runtimeDir, sessionName, cursor, effectiveEndpoint, keyOpt);

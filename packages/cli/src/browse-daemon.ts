@@ -1,3 +1,5 @@
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { debuglog } from "node:util";
 import { formatGenerationEtag, HTTP_V1_ROUTES, type RetirementReceipt } from "@belljar/contracts";
 import { emitError, emitOutput, parseCommandArgs } from "./args.ts";
@@ -7,6 +9,24 @@ import { wireExit, wireRequest } from "./browse-wire.ts";
 type RetireResult =
   | { ok: true; receipt?: RetirementReceipt; alreadyEnded?: boolean }
   | { ok: false; code: string; message: string; exitCode: number };
+
+/**
+ * If a local split-owner daemon front died while detached owners still hold the listener fd,
+ * spawn a replacement front so subsequent browse commands adopt the live session instead of hanging.
+ */
+export async function recoverLocalBrowseEndpoint(
+  runtimeDir: string,
+  cursor: Browse.BrowseSessionCursor,
+  keyOpt: { apiKey?: string },
+): Promise<string> {
+  if (!cursor.isLocalDaemon || Browse.isLocalDaemonFrontAlive(runtimeDir)) return cursor.endpoint;
+  const ownerDir = join(runtimeDir, "o");
+  if (!existsSync(ownerDir) || !readdirSync(ownerDir).some((name) => name.endsWith(".json"))) {
+    return cursor.endpoint;
+  }
+  const ep = await Browse.resolveOrStartBrowseEndpoint({ runtimeDir, ...keyOpt, sessionOwners: true });
+  return ep.endpoint;
+}
 
 /** Retires a session's lease and clears its cursor; shared by `close` and `open --replace`. */
 export async function retireCursor(
