@@ -17,7 +17,7 @@ function buildFixtureHtml(nonce: string, mode: string): string {
     #decoy-btn { position: absolute; left: 10px; top: 10px; z-index: 1; }
     #move-btn { position: absolute; left: 10px; top: 10px; z-index: 2; }
     @keyframes slideDown { from { transform: translateY(0px); } to { transform: translateY(80px); } }
-    .css-moving { animation: slideDown 160ms linear forwards; }
+    .css-moving { animation: slideDown 350ms linear forwards; }
   </style></head><body>
     <div id="live-ticker">tick:0</div>
     <div id="banner">-</div>
@@ -169,7 +169,7 @@ function buildFixtureHtml(nonce: string, mode: string): string {
         const mb = document.getElementById("move-btn");
         const start = performance.now();
         const step = (now) => {
-          const p = Math.min(1, (now - start) / 160);
+          const p = Math.min(1, (now - start) / 350);
           mb.style.transform = "translateY(" + Math.round(p * 80) + "px)";
           if (p < 1) requestAnimationFrame(step);
         };
@@ -441,7 +441,7 @@ describe("positive destination evidence settle (P19 Arm B2)", () => {
     expect(rCssMoving.effect).toBe("refused");
     expect(rCssMoving.evidence.reason).toBe("target_unstable");
     expect(counts.get("decoy:move-css") ?? 0).toBe(0);
-    await sleep(170);
+    await sleep(370);
     const rCssSettled = await session.act({ op: "click", target: cssRef });
     expect(rCssSettled.effect).toBe("confirmed");
     expect(counts.get("move:move-css")).toBe(1);
@@ -456,7 +456,7 @@ describe("positive destination evidence settle (P19 Arm B2)", () => {
     expect(rRafMoving.effect).toBe("refused");
     expect(rRafMoving.evidence.reason).toBe("target_unstable");
     expect(counts.get("decoy:move-raf") ?? 0).toBe(0);
-    await sleep(170);
+    await sleep(370);
     const rRafSettled = await session.act({ op: "click", target: rafRef });
     expect(rRafSettled.effect).toBe("confirmed");
     expect(counts.get("move:move-raf")).toBe(1);
