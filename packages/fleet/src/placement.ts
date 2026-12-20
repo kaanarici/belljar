@@ -158,7 +158,7 @@ export class NodePlacementPool {
 
   constructor(options: NodePlacementPoolOptions) {
     this.pollIntervalMs = options.pollIntervalMs ?? 2_000;
-    this.staleAfterMs = options.staleAfterMs ?? 6_000;
+    this.staleAfterMs = options.staleAfterMs ?? Math.max(6_000, this.pollIntervalMs * 3);
     this.probeTimeoutMs = options.probeTimeoutMs ?? 1_500;
     this.breakerFailureThreshold = options.breakerFailureThreshold ?? 3;
     this.breakerInitialCooldownMs = options.breakerInitialCooldownMs ?? 10_000;
