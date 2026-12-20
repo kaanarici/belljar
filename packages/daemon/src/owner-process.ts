@@ -263,10 +263,12 @@ function adopt(
   prefix: Uint8Array,
   recording: boolean,
   permit?: number,
+  onDone?: () => void,
 ) {
   if (process.env.BELLJAR_AGENT_DEBUG) console.error(JSON.stringify({ t: Date.now(), event: "adopt", fd }));
   const relay = new Relay(() => {
     if (permit !== undefined) closeSync(permit);
+    onDone?.();
   });
   relay.push(0, prefix);
   adoptFd({ fd, socket: relayHandlers, data: { relay, side: 0 } } as unknown as Bun.FdSocketOptions).catch(
@@ -280,6 +282,46 @@ function adopt(
   } catch (error) {
     console.error(JSON.stringify({ event: "owner_upstream_failed", error: String(error) }));
     relay.shut();
+  }
+}
+
+function drainControlChannels(ctx: {
+  channels: Set<FdChannel>;
+  bells: Set<Bell>;
+  fp: Awaited<ReturnType<typeof loadFdPass>>;
+  server: ReturnType<typeof startDaemon>;
+  base: string;
+  origin: string;
+  onAdopt: () => () => void;
+}): void {
+  for (const ch of ctx.channels) {
+    for (const { msg, fds } of ch.read(0)) {
+      const [fd, ...extra] = fds;
+      const permit =
+        msg.t === "conn" && fd !== undefined && msg.recording === true ? extra.shift() : undefined;
+      for (const x of extra) ctx.fp.close(x);
+      if (msg.t === "conn" && fd !== undefined) {
+        if (typeof msg.id === "string") {
+          for (const bell of ctx.bells) bell.send({ t: "received", id: msg.id });
+        }
+        adopt(
+          ctx.server,
+          ctx.base,
+          fd,
+          Buffer.from(String(msg.prefix ?? ""), "base64"),
+          msg.recording === true,
+          permit,
+          ctx.onAdopt(),
+        );
+      } else {
+        if (fd !== undefined) ctx.fp.close(fd);
+        if (msg.t === "listener") ch.send({ t: "listener", origin: ctx.origin }, [OWNER_LISTENER_FD]);
+      }
+    }
+    if (ch.closed) {
+      ctx.channels.delete(ch);
+      ch.close();
+    }
   }
 }
 
@@ -307,6 +349,8 @@ export async function runOwner(params: {
   };
   const channels = new Set<FdChannel>();
   const bells = new Set<Bell>();
+  let activeRelays = 0;
+  let exiting = false;
   let finish!: () => void;
   const finished = new Promise<void>((resolve) => {
     finish = resolve;
@@ -358,36 +402,21 @@ export async function runOwner(params: {
       bell.send({ t: "retired", leaseId, retirement: record.retirement, lost: record.lost });
   });
 
-  const drain = () => {
-    for (const ch of channels) {
-      for (const { msg, fds } of ch.read(0)) {
-        const [fd, ...extra] = fds;
-        const permit =
-          msg.t === "conn" && fd !== undefined && msg.recording === true ? extra.shift() : undefined;
-        for (const x of extra) fp.close(x);
-        if (msg.t === "conn" && fd !== undefined) {
-          if (typeof msg.id === "string") {
-            for (const bell of bells) bell.send({ t: "received", id: msg.id });
-          }
-          adopt(
-            server,
-            base,
-            fd,
-            Buffer.from(String(msg.prefix ?? ""), "base64"),
-            msg.recording === true,
-            permit,
-          );
-        } else {
-          if (fd !== undefined) fp.close(fd);
-          if (msg.t === "listener") ch.send({ t: "listener", origin }, [OWNER_LISTENER_FD]);
-        }
-      }
-      if (ch.closed) {
-        channels.delete(ch);
-        ch.close();
-      }
-    }
-  };
+  const drain = () =>
+    drainControlChannels({
+      channels,
+      bells,
+      fp,
+      server,
+      base,
+      origin,
+      onAdopt: () => {
+        activeRelays += 1;
+        return () => {
+          activeRelays -= 1;
+        };
+      },
+    });
 
   const control = await serveControl(base, {
     onRaw(ch) {
@@ -399,6 +428,11 @@ export async function runOwner(params: {
       if (msg.t === "ring") {
         drain();
       } else if (msg.t === "hello") {
+        if (exiting) {
+          bell.send({ t: "bye" });
+          bell.close();
+          return;
+        }
         if (typeof msg.createKey === "string" && !record.createKey) {
           record.createKey = msg.createKey;
           writeRecord();
@@ -420,13 +454,20 @@ export async function runOwner(params: {
     },
   });
   await finished;
+  exiting = true;
   clearTimeout(linger);
-  void server.close();
-  for (const ch of channels) ch.close();
-  // Tombstone, then remove the record: a successor that still saw the record would count this lease as lost.
+  // Tombstone and notify agents before closing channels so in-flight handoffs finish without EPIPE/ECONNRESET.
   writeTombstone(dir, { ...record, reason: "ended" });
-  removeOwnerFiles(dir, slot);
+  drain();
   for (const bell of bells) bell.send({ t: "bye" });
+  const exitBy = Date.now() + 100;
+  while ((bells.size > 0 || channels.size > 0 || activeRelays > 0) && Date.now() < exitBy) {
+    drain();
+    await Bun.sleep(2);
+  }
+  for (const ch of channels) ch.close();
+  removeOwnerFiles(dir, slot);
   control.stop();
+  void server.close();
   return 0;
 }

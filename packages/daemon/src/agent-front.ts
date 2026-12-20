@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The agent front: owns the public listener and routes each accepted connection by its request head.
-// Lease-scoped connections go to the lease's owner process over SCM_RIGHTS with the request still on the socket;
-// keyed creates go to a new owner; everything else is relayed to the agent's own server on a unix socket.
-// On boot it takes the listener from a running agent (planned restart) or from an owner (after a crash),
-// adopts the owners it finds, and tells the old agent to retire without touching them.
+// Agent front: owns the public listener, hands lease connections to owners over SCM_RIGHTS, relays other
+// routes locally, and inherits the listener on restart/crash without disrupting live owners.
 
 import { randomUUID } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync } from "node:fs";
@@ -228,14 +225,18 @@ class Front {
     this.unsettled -= 1;
   }
 
-  private handoff(s: FrontSocket, owner: Owner): void | Promise<void> {
-    if (s.data.settled) return;
+  private async handoff(s: FrontSocket, owner: Owner): Promise<boolean> {
+    if (s.data.settled) return true;
+    if (owner.ended || owner.client.ch.closed) return false;
     if (!owner.client.canHandoff(0)) {
-      return writeError(s, 503, "service_unavailable", "owner_handoff_busy", 1_000);
+      await writeError(s, 503, "service_unavailable", "owner_handoff_busy", 1_000);
+      return true;
     }
     const permit = s.data.recording ? exportPermit(dirname(this.httpPath)) : undefined;
-    if (s.data.recording && permit === undefined)
-      return writeError(s, 429, "capacity_refused", "recording_export_busy", 1_000);
+    if (s.data.recording && permit === undefined) {
+      await writeError(s, 429, "capacity_refused", "recording_export_busy", 1_000);
+      return true;
+    }
     let fd: number;
     try {
       fd = this.fp.dup(socketFd(s));
@@ -243,9 +244,11 @@ class Front {
       if (permit !== undefined) closeSync(permit);
       throw error;
     }
+    // Keep `s` open until send succeeds so an unsent EPIPE can fall back instead of closing with ECONNRESET.
+    if (!owner.client.handoff("", fd, permit)) return false;
     this.settle(s);
     s.close();
-    owner.client.handoff("", fd, permit);
+    return true;
   }
 
   private relayLocal(s: FrontSocket): void {
@@ -275,7 +278,8 @@ class Front {
       const issuer = hash && this.owners.all().find((owner) => owner.tickets.active(hash));
       const replay =
         (head.method === "GET" || head.method === "DELETE") && head.path === `/v1/leases/${lease[1]}`;
-      return issuer ? this.handoff(s, issuer) : this.routeLease(s, lease[1], replay);
+      if (issuer && (await this.handoff(s, issuer))) return;
+      return this.routeLease(s, lease[1], replay);
     }
     if (head.method === "POST" && head.path === "/v1/leases") return this.routeCreate(s, head);
     return this.relayLocal(s);
@@ -289,7 +293,7 @@ class Front {
       return this.relayLocal(s);
     }
     const owner = await this.owners.find(leaseId);
-    if (owner) return this.handoff(s, owner);
+    if (owner && (await this.handoff(s, owner))) return;
     if (this.owners.leaseUnavailable(leaseId))
       return writeError(s, 503, "service_unavailable", "owner_unreachable", 1000);
     const gone = this.owners.gone(leaseId);
@@ -304,27 +308,25 @@ class Front {
       extractBearerToken(new Request("http://x/", { headers: authorization ? { authorization } : {} })),
     );
     const idem = head.headers.get("idempotency-key")?.trim();
-    // Unauthenticated or unkeyed creates get the normal 401/400 from the agent's own server.
     if (!actor || !idem || idem.length > 256) return this.relayLocal(s);
     const key = `${actor.principalId}\u0000${actor.keyId}\u0000${idem}`;
     await this.owners.recover();
+    const existing = this.owners.keyOwner(key);
+    if (existing && (await this.handoff(s, existing))) return;
     if (this.owners.keyUnavailable(key))
       return writeError(s, 503, "service_unavailable", "owner_unreachable", 1000);
-    const existing = this.owners.keyOwner(key);
-    if (existing) return this.handoff(s, existing);
     if (this.owners.keyEnded(key)) return writeError(s, 410, "lease_lost", "create_key_owner_ended");
-    if (this.owners.stopping || this.server.manager.getNodeState() !== "healthy") {
+    if (existing) return writeError(s, 503, "service_unavailable", "owner_unreachable", 1000);
+    if (this.owners.stopping || this.server.manager.getNodeState() !== "healthy")
       return writeError(s, 503, "service_unavailable", "host_draining", 1_000);
-    }
-    if (!this.owners.keyPending(key) && this.owners.atCapacity) {
+    if (!this.owners.keyPending(key) && this.owners.atCapacity)
       return writeError(s, 429, "capacity_refused", "host_capacity_exhausted", 1_000);
-    }
     try {
-      return this.handoff(s, await this.owners.create(key, this.origin, this.listenFd));
+      if (await this.handoff(s, await this.owners.create(key, this.origin, this.listenFd))) return;
     } catch (error) {
       this.debug("owner_start_failed", { error: String(error) });
-      return writeError(s, 503, "service_unavailable", "owner_start_failed", 1_000);
     }
+    return writeError(s, 503, "service_unavailable", "owner_start_failed", 1_000);
   }
 }
 
@@ -451,15 +453,11 @@ export async function startAgent(options: AgentOptions): Promise<Agent> {
     if (retiring) return;
     retiring = true;
     debug("retire", { owners: owners.size, localRelays: front.localRelays, unsettled: front.unsettled });
-    // Stop accepting; the successor shares this accept queue. Connections accepted here are routed while
-    // owners are still reachable, and relays finish before exit. The control socket paths now belong to the
-    // successor, so our control listeners stay up (stopping them would unlink its paths).
+    // Stop accepting while draining in-flight sockets; keep control listeners alive so successor paths stay intact.
     listener.stop(false);
     const deadline = Date.now() + 5_000;
     while (
-      (front.unsettled > 0 ||
-        front.localRelays > 0 ||
-        owners.all().some((owner) => owner.client.pending > 0)) &&
+      (front.unsettled > 0 || front.localRelays > 0 || owners.all().some((o) => o.client.pending > 0)) &&
       Date.now() < deadline
     )
       await Bun.sleep(10);

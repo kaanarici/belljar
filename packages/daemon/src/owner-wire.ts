@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Agent/owner plumbing. Each control endpoint is a pair of unix sockets: `<base>.r` carries framed JSON plus
-// SCM_RIGHTS fds and is only ever read through the helper (a plain read drops passed fds), and `<base>.b` is a
-// Bun-managed bell carrying newline JSON. A ring on the bell tells the peer to drain its raw channel, so neither
-// side polls. Relay pipes bytes between two Bun sockets with a bounded queue per direction.
+// Agent/owner plumbing: `<base>.r` carries framed JSON + SCM_RIGHTS fds via the helper; `<base>.b` is a
+// Bun-managed bell carrying newline JSON. Relay pipes bytes between two Bun sockets with bounded queues.
 
 import { randomUUID } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
@@ -24,15 +22,23 @@ export class FdChannel {
   ) {}
 
   send(msg: WireMsg, fds: readonly number[] = [], ring?: () => void): void {
-    if (this.closed) throw new Error("control_channel_closed");
+    if (this.closed) throw Object.assign(new Error("control_channel_closed"), { unsent: true });
     const body = new TextEncoder().encode(JSON.stringify({ ...msg, nfds: fds.length }));
     let frame = new Uint8Array(4 + body.length);
     new DataView(frame.buffer).setUint32(0, body.length);
     frame.set(body, 4);
     let attach = fds;
+    let sentAny = false;
     ring?.();
     while (frame.length > 0) {
-      const n = this.fp.send(this.fd, frame, attach);
+      let n: number;
+      try {
+        n = this.fp.send(this.fd, frame, attach);
+      } catch (e) {
+        if (!sentAny) throw Object.assign(e instanceof Error ? e : new Error(String(e)), { unsent: true });
+        throw e;
+      }
+      sentAny = sentAny || n > 0;
       ring?.();
       frame = frame.subarray(n);
       attach = [];
@@ -106,10 +112,7 @@ function makeBell(s: Bun.Socket<BellData>): Bell {
     send(msg) {
       const frame = Buffer.from(`${JSON.stringify(msg)}\n`);
       queued += frame.length;
-      if (queued > 1024 * 1024) {
-        s.end();
-        return;
-      }
+      if (queued > 1024 * 1024) return void s.end();
       if (queue.push(frame) === 1) flush();
     },
     close: () => s.end(),
@@ -146,10 +149,7 @@ function bellHandlers(
   };
 }
 
-function clearPath(path: string): void {
-  if (existsSync(path)) rmSync(path, { force: true });
-}
-
+const clearPath = (path: string) => void (existsSync(path) && rmSync(path, { force: true }));
 export interface ControlServer {
   stop(): void;
 }
@@ -195,11 +195,23 @@ export interface ControlClient {
   ch: FdChannel;
   bell: Bell;
   canHandoff(prefixBytes: number): boolean;
-  /** Owns the fd until receipt, channel loss or timeout. */
-  handoff(prefix: string, fd: number, permit?: number): void;
+  /** Owns fd/permit until receipt, loss or timeout. Returns false if send failed before writing any bytes. */
+  handoff(prefix: string, fd: number, permit?: number): boolean;
+  /** Stops new handoffs and closes the bell once every in-flight transfer is acknowledged. */
+  closeWhenIdle(): void;
   readonly pending: number;
-  /** Sends on the raw channel and rings the bell so the peer drains it. */
   post(msg: WireMsg, fds?: readonly number[]): void;
+}
+
+function sendHandoffTimeout(fp: FdPass, fd: number, requestId: string): void {
+  const err = { code: "service_unavailable", reason: "owner_handoff_timeout", requestId, retryable: true };
+  const body = JSON.stringify({ error: err });
+  const head = `HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`;
+  try {
+    fp.send(fd, Buffer.from(head + body));
+  } catch (error) {
+    debuglog("belljar")("handoff timeout response failed: %s", String(error));
+  }
 }
 
 /** Connects to a control endpoint; rejects when nobody is listening (a dead owner or agent). */
@@ -210,15 +222,16 @@ export async function connectControl(
 ): Promise<ControlClient> {
   const fp = await loadFdPass();
   const pending = new Map<string, () => void>();
-  // sendmsg can block the accept loop if the peer is busy. Keep a small window on the raw
-  // socket. The remaining fds wait in order, bounded by count, prefix bytes and deadline.
-  const waiting = new Map<string, { prefix: string; fd: number; permit?: number }>();
+  type Waiting = { prefix: string; fd: number; permit?: number; onUnsent?: () => void };
+  const waiting = new Map<string, Waiting>();
   let waitingBytes = 0;
   let channel: FdChannel | undefined;
+  let closing = false;
   let disposed = false;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    for (const entry of waiting.values()) entry.onUnsent?.();
     waiting.clear();
     waitingBytes = 0;
     for (const release of pending.values()) release();
@@ -251,13 +264,12 @@ export async function connectControl(
   const writer = bellSock.data.bell ?? makeBell(bellSock);
   const bell: Bell = {
     send: (msg) => writer.send(msg),
-    close: () => {
+    close() {
       bellSock.end();
       dispose();
     },
   };
   const post = (msg: WireMsg, fds: readonly number[] = []) => {
-    // Wake before sendmsg and after each write. The first ring can race ahead of the frame.
     try {
       ch.send(msg, fds, () => bell.send({ t: "ring" }));
     } catch (error) {
@@ -266,74 +278,70 @@ export async function connectControl(
     }
   };
   const pump = () => {
-    for (const [id, { prefix, fd, permit }] of waiting) {
+    for (const [id, entry] of waiting) {
       if (pending.size - waiting.size >= 8) break;
       waiting.delete(id);
-      waitingBytes -= prefix.length;
+      waitingBytes -= entry.prefix.length;
       try {
         post(
-          { t: "conn", prefix, id, recording: permit !== undefined },
-          permit === undefined ? [fd] : [fd, permit],
+          { t: "conn", prefix: entry.prefix, id, recording: entry.permit !== undefined },
+          entry.permit === undefined ? [entry.fd] : [entry.fd, entry.permit],
         );
       } catch (error) {
-        // A partial frame cannot be resumed on a new channel or followed by more frames.
+        if ((error as { unsent?: boolean }).unsent) entry.onUnsent?.();
         console.error(JSON.stringify({ event: "owner_transfer_failed", error: String(error) }));
         break;
       }
     }
   };
+  const closeFds = (clientFd: number, permit?: number) => {
+    fp.close(clientFd);
+    if (permit !== undefined) fp.close(permit);
+  };
   return {
     ch,
     bell,
     post,
-    canHandoff(prefixBytes) {
-      return !ch.closed && pending.size < 4096 && waitingBytes + prefixBytes <= 16 * 1024 * 1024;
+    canHandoff: (n) => !closing && !ch.closed && pending.size < 4096 && waitingBytes + n <= 16 * 1024 * 1024,
+    closeWhenIdle() {
+      closing = true;
+      if (pending.size === 0) bell.close();
     },
     get pending() {
       return pending.size;
     },
     handoff(prefix, clientFd, permit) {
-      // On Darwin, the kernel can flush a socket whose only reference is in a queued SCM_RIGHTS
-      // message. Retain a real fd until recvmsg, never resend the request, and bound stalled transfers.
+      if (disposed || closing || ch.closed) {
+        closeFds(clientFd, permit);
+        return false;
+      }
+      // Retain a real fd until recvmsg (Darwin can GC unreferenced queued fds) and bound stalled transfers.
       const id = randomUUID();
       const release = (acknowledged = true) => {
         if (!pending.delete(id)) return;
         clearTimeout(timer);
         const queued = waiting.get(id);
         if (queued && waiting.delete(id)) waitingBytes -= queued.prefix.length;
-        fp.close(clientFd);
-        if (permit !== undefined) fp.close(permit);
-        if (acknowledged) pump();
+        closeFds(clientFd, permit);
+        if (closing && pending.size === 0) bell.close();
+        else if (acknowledged) pump();
       };
       const timer = setTimeout(() => {
-        // Once posted, the owner may already be answering on this socket, so drop only our copy.
-        if (!waiting.has(id)) return release(false);
-        const body = JSON.stringify({
-          error: {
-            code: "service_unavailable",
-            reason: "owner_handoff_timeout",
-            requestId: id,
-            retryable: true,
-          },
-        });
-        try {
-          fp.send(
-            clientFd,
-            Buffer.from(
-              `HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`,
-            ),
-          );
-        } catch (error) {
-          debuglog("belljar")("handoff timeout response failed: %s", String(error));
-        } finally {
-          release(false);
-        }
+        if (waiting.has(id)) sendHandoffTimeout(fp, clientFd, id);
+        release(false);
       }, 5_000);
       timer.unref();
+      let accepted = true;
+      const onUnsent = () => {
+        accepted = false;
+      };
+      const entry: Waiting = { prefix, fd: clientFd, permit, onUnsent };
       pending.set(id, release);
-      waiting.set(id, { prefix, fd: clientFd, permit });
+      waiting.set(id, entry);
       waitingBytes += prefix.length;
       pump();
+      entry.onUnsent = undefined;
+      return accepted;
     },
   };
 }
@@ -374,12 +382,8 @@ export class Relay {
 
   attach(side: 0 | 1, sock: Bun.Socket<RelayData>): void {
     const end = this.ends[side];
-    // A fast upstream can send its complete reply and EOF before Bun opens the passed client fd.
-    // Flush those bytes, but never dispatch queued work after a client has already disconnected.
-    if (end.done && (side === 1 || !end.bytes)) {
-      sock.end();
-      return;
-    }
+    // Flush an already-finished upstream reply; never dispatch queued work after the client closed.
+    if (end.done && (side === 1 || !end.bytes)) return void sock.end();
     end.sock = sock;
     this.flush(side);
   }
@@ -470,12 +474,7 @@ export const relayHandlers: Bun.SocketHandler<RelayData> = {
 
 const UPSTREAM_RETRY_MS = 10_000;
 
-/**
- * Opens the upstream leg of a relay to a local unix HTTP server in this process. A burst of handed-off clients
- * outruns the server's unix listen backlog (128 on macOS), and the kernel refuses the overflow at once
- * (ECONNREFUSED on macOS, EAGAIN on Linux). The server is alive and will accept, so a refusal is retried
- * until the client leaves or the deadline passes.
- */
+/** Retries local unix ECONNREFUSED/EAGAIN when a burst overflows the owner's listen backlog. */
 export function connectUpstream(
   relay: Relay,
   unixPath: string,
