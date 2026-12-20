@@ -3,11 +3,21 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { runCli } from "@belljar/cli";
 import {
   type ControlAttachReply,
@@ -17,7 +27,14 @@ import {
   type OpReply,
 } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
-import { inspectChromeBinary, LocalLeaseProvider } from "@belljar/engine";
+import {
+  createPipeTransport,
+  inspectChromeBinary,
+  isProcessGroupAlive,
+  LocalLeaseProvider,
+  QuietCdpClient,
+  signalProcessGroup,
+} from "@belljar/engine";
 import { EncryptedProfileStore, FileProfileStorage } from "@belljar/sdk";
 
 const API_KEY = "belljar_sk_n6_profile_import_0123456789";
@@ -47,28 +64,123 @@ async function seedMockChromeProfile(
   userDataDir: string,
   fakeHome: string,
   urls: readonly string[],
+  hostRules?: string,
 ): Promise<void> {
-  for (const url of urls) {
-    const child = spawn(
-      chromePath,
-      [
-        "--headless=new",
-        "--use-mock-keychain",
-        `--user-data-dir=${userDataDir}`,
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-sync",
-        "--disable-background-networking",
-        "--dump-dom",
-        url,
-      ],
-      { env: { ...process.env, HOME: fakeHome }, stdio: ["ignore", "pipe", "ignore"] },
+  // On Linux, Chrome persists session cookies (is_persistent=0) to Default/Cookies only when
+  // restore_on_startup=1 ("Continue where you left off"); drive navigation via CDP + Browser.close
+  // rather than --dump-dom, which hangs on Linux when session restore is enabled.
+  const defDir = join(userDataDir, "Default");
+  mkdirSync(defDir, { recursive: true });
+  const prefsPath = join(defDir, "Preferences");
+  if (!existsSync(prefsPath)) {
+    writeFileSync(prefsPath, JSON.stringify({ session: { restore_on_startup: 1 } }));
+  }
+  const keychainFlags =
+    process.platform === "darwin"
+      ? ["--use-mock-keychain"]
+      : process.platform === "linux"
+        ? ["--password-store=basic"]
+        : [];
+  const child = spawn(
+    chromePath,
+    [
+      "--headless=new",
+      "--remote-debugging-pipe",
+      ...keychainFlags,
+      `--user-data-dir=${userDataDir}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-sync",
+      "--disable-background-networking",
+      ...(hostRules ? [`--host-resolver-rules=${hostRules}`] : []),
+      "about:blank",
+    ],
+    {
+      env: { ...process.env, HOME: fakeHome },
+      stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
+      detached: true,
+    },
+  );
+  const writePipe = child.stdio[3] as Writable | null;
+  const readPipe = child.stdio[4] as Readable | null;
+  const pid = child.pid;
+  let stderrTail = "";
+  child.stderr?.on("data", (d: Buffer | string) => {
+    stderrTail = `${stderrTail}${typeof d === "string" ? d : d.toString("utf8")}`.slice(-2048);
+  });
+  child.stderr?.resume();
+  const exited = once(child, "exit").then(
+    ([code]) => (typeof code === "number" ? code : null),
+    () => null,
+  );
+  if (!writePipe || !readPipe || pid === undefined) {
+    if (pid !== undefined) signalProcessGroup(pid, "SIGKILL");
+    throw new Error(`Chrome seed failed to open CDP pipes (stderr: ${stderrTail.trim()})`);
+  }
+  const cdp = new QuietCdpClient(createPipeTransport(writePipe, readPipe));
+  try {
+    const { targetId } = await cdp.send<{ targetId: string }>(
+      "Target.createTarget",
+      { url: "about:blank" },
+      { timeoutMs: 15_000 },
     );
-    child.stdout.resume();
-    const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
-    const [code] = await once(child, "exit");
-    clearTimeout(timer);
-    if (code !== 0) throw new Error(`Chrome seed failed for ${url} (rc=${code})`);
+    const { sessionId } = await cdp.send<{ sessionId: string }>(
+      "Target.attachToTarget",
+      { targetId, flatten: true },
+      { timeoutMs: 15_000 },
+    );
+    await cdp.send("Page.enable", {}, { sessionId, timeoutMs: 15_000 });
+    for (const url of urls) {
+      let loadTimer: ReturnType<typeof setTimeout> | undefined;
+      let offLoad: (() => void) | undefined;
+      const loaded = new Promise<void>((resolveLoad, rejectLoad) => {
+        offLoad = cdp.on("Page.loadEventFired", (_params, sid) => {
+          if (sid === sessionId) {
+            offLoad?.();
+            resolveLoad();
+          }
+        });
+        loadTimer = setTimeout(() => {
+          offLoad?.();
+          rejectLoad(new Error(`Timed out waiting for loadEventFired on ${url}`));
+        }, 15_000);
+      });
+      try {
+        const nav = await cdp.send<{ errorText?: string }>(
+          "Page.navigate",
+          { url },
+          { sessionId, timeoutMs: 15_000 },
+        );
+        if (nav.errorText) throw new Error(`Navigation error for ${url}: ${nav.errorText}`);
+        await loaded;
+      } finally {
+        offLoad?.();
+        if (loadTimer !== undefined) clearTimeout(loadTimer);
+      }
+    }
+    await cdp.send("Browser.close", {}, { timeoutMs: 10_000 });
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
+    const code = await Promise.race([
+      exited,
+      new Promise<"timeout">((resolveExit) => {
+        exitTimer = setTimeout(() => resolveExit("timeout"), 10_000);
+      }),
+    ]);
+    if (exitTimer !== undefined) clearTimeout(exitTimer);
+    if (code !== 0) {
+      throw new Error(
+        `Chrome seed exit failed (rc=${String(code)}, stderr=${stderrTail.trim().slice(-400)})`,
+      );
+    }
+  } finally {
+    cdp.close();
+    writePipe.destroy();
+    readPipe.destroy();
+    child.stderr?.destroy();
+    if (isProcessGroupAlive(pid)) {
+      signalProcessGroup(pid, "SIGKILL");
+      await exited;
+    }
   }
 }
 
@@ -443,26 +555,13 @@ describe("profile import end-to-end into remote signed-in session", () => {
       const belljarHome = join(scratch, "belljar-home");
       mkdirSync(fakeHome, { recursive: true });
       mkdirSync(chromeDir, { recursive: true });
-      const child = spawn(
+      await seedMockChromeProfile(
         chromePath,
-        [
-          "--headless=new",
-          "--use-mock-keychain",
-          `--user-data-dir=${chromeDir}`,
-          "--no-first-run",
-          "--no-default-browser-check",
-          "--disable-sync",
-          "--disable-background-networking",
-          "--host-resolver-rules=MAP fixture.test 127.0.0.1",
-          "--dump-dom",
-          `http://fixture.test:${port}/login-v1`,
-        ],
-        { env: { ...process.env, HOME: fakeHome }, stdio: ["ignore", "pipe", "ignore"] },
+        chromeDir,
+        fakeHome,
+        [`http://fixture.test:${port}/login-v1`],
+        "MAP fixture.test 127.0.0.1",
       );
-      child.stdout.resume();
-      const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
-      await once(child, "exit");
-      clearTimeout(timer);
 
       process.env.BELLJAR_HOME = belljarHome;
       const before = hashDirectoryTree(chromeDir);

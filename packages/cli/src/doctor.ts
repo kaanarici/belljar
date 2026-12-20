@@ -29,7 +29,10 @@ export interface DoctorOptions {
   timeoutMs?: number;
 }
 
-const DEFAULT_DOCTOR_BUDGET_MS = 2_600;
+const DEFAULT_VERSION_TIMEOUT_MS = 1_500;
+const DEFAULT_LAUNCH_TIMEOUT_MS = 5_000;
+const DEFAULT_EGRESS_TIMEOUT_MS = 1_500;
+const DEFAULT_REAP_TIMEOUT_MS = 600;
 
 /**
  * Owner records with dead PIDs fail doctor. Stale tombstones alone only warn: they are compacted by an
@@ -58,13 +61,32 @@ export function chromeFlavorWarning(executablePath: string): string | null {
     : null;
 }
 
-function resolveDoctorBudgetMs(explicit?: number): number {
+function resolveExplicitDoctorBudgetMs(explicit?: number): number | undefined {
   if (explicit !== undefined && Number.isFinite(explicit) && explicit > 0) return explicit;
   const fromEnv = process.env.BELLJAR_DOCTOR_TIMEOUT_MS
     ? Number.parseInt(process.env.BELLJAR_DOCTOR_TIMEOUT_MS, 10)
     : undefined;
   if (fromEnv !== undefined && Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
-  return DEFAULT_DOCTOR_BUDGET_MS;
+  return undefined;
+}
+
+/**
+ * Computes a single doctor phase timeout. Without an explicit total budget, each phase gets its
+ * own bounded default so one-time cold work (compiling libfdpass.so, hashing a 250 MiB Chrome
+ * binary on cold disk) cannot starve cold_launch down to 500ms. When timeoutMs or
+ * BELLJAR_DOCTOR_TIMEOUT_MS is set, the remaining total budget bounds each phase down to its floor.
+ */
+export function resolveDoctorPhaseTimeoutMs(
+  phaseDefaultMs: number,
+  phaseFloorMs: number,
+  explicitBudgetMs: number | undefined,
+  elapsedMs: number,
+  allowBudgetExtension = false,
+): number {
+  if (explicitBudgetMs === undefined) return phaseDefaultMs;
+  const remaining = Math.round(explicitBudgetMs - elapsedMs);
+  const cap = allowBudgetExtension ? Math.max(phaseDefaultMs, explicitBudgetMs) : phaseDefaultMs;
+  return Math.max(phaseFloorMs, Math.min(cap, remaining));
 }
 
 function isManagedRequested(explicit?: boolean): boolean {
@@ -173,9 +195,16 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
     typeof optionsOrJsonOnly === "boolean" ? { jsonOnly: optionsOrJsonOnly } : optionsOrJsonOnly;
   const jsonOnly = opts.jsonOnly === true;
   const managed = isManagedRequested(opts.managed);
-  const budgetMs = resolveDoctorBudgetMs(opts.timeoutMs);
+  const explicitBudgetMs = resolveExplicitDoctorBudgetMs(opts.timeoutMs);
   const startedAt = performance.now();
-  const remainingMs = () => Math.max(200, Math.round(budgetMs - (performance.now() - startedAt)));
+  const phaseTimeoutMs = (phaseDefaultMs: number, phaseFloorMs: number, allowBudgetExtension = false) =>
+    resolveDoctorPhaseTimeoutMs(
+      phaseDefaultMs,
+      phaseFloorMs,
+      explicitBudgetMs,
+      performance.now() - startedAt,
+      allowBudgetExtension,
+    );
 
   const checks: DoctorCheck[] = [];
   const warnings: string[] = [];
@@ -195,7 +224,7 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
   if (!managedBlocked) {
     const binaryStart = performance.now();
     try {
-      const versionTimeoutMs = Math.min(1_500, remainingMs());
+      const versionTimeoutMs = phaseTimeoutMs(DEFAULT_VERSION_TIMEOUT_MS, 200);
       chromeInfo = await inspectChromeBinaryAsync(undefined, { versionTimeoutMs });
       const flavor = chromeFlavorWarning(chromeInfo.executablePath);
       if (flavor) warnings.push(flavor);
@@ -224,7 +253,7 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
     const browser = createBrowser({
       warmPoolSize: 0,
       maxConcurrent: 1,
-      slotStartupTimeoutMs: Math.max(500, Math.min(2_000, remainingMs())),
+      slotStartupTimeoutMs: phaseTimeoutMs(DEFAULT_LAUNCH_TIMEOUT_MS, 500, true),
     });
     const spawnedPgids = new Set<number>();
     try {
@@ -256,14 +285,17 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
             },
       );
 
-      checks.push(await probeDenyAllEgress(session, Math.min(1_500, remainingMs())));
+      checks.push(await probeDenyAllEgress(session, phaseTimeoutMs(DEFAULT_EGRESS_TIMEOUT_MS, 200)));
 
       const retired = await session.close("completed");
       await browser.close();
       if (retired.reapedPid) spawnedPgids.add(retired.reapedPid);
       for (const pid of browser.liveTrackedPids) spawnedPgids.add(pid);
 
-      const reapResult = await verifyProcessGroupReap([...spawnedPgids], Math.min(600, remainingMs()));
+      const reapResult = await verifyProcessGroupReap(
+        [...spawnedPgids],
+        phaseTimeoutMs(DEFAULT_REAP_TIMEOUT_MS, 200),
+      );
       leakedPids = reapResult.leakedPids;
       checks.push(reapResult.check);
     } catch (error) {

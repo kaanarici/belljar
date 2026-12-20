@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBrowser, createOpenAICompatibleModel, SemanticError, semantic } from "@belljar/sdk";
-import { buildBelljarBinary } from "../../scripts/build-binary.ts";
+import { buildBelljarBinary, hostBinaryTarget } from "../../scripts/build-binary.ts";
 import {
   cleanEnv,
   type FixtureModel,
@@ -58,7 +58,7 @@ beforeAll(async () => {
   work = mkdtempSync(join(tmpdir(), "belljar-n5-"));
   bin =
     process.env.BELLJAR_N5_BIN ??
-    (await buildBelljarBinary("darwin-arm64", join(work, "bin"), { gzip: false })).path;
+    (await buildBelljarBinary(hostBinaryTarget(), join(work, "bin"), { gzip: false })).path;
   site = await startSite(saved);
   model = await startFixtureModel();
   const home = mkdtempSync(join(work, "home-"));

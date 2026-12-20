@@ -207,4 +207,47 @@ describe("NodePlacementPool in-flight creates already counted by /capacity", () 
     pool.stop();
     create();
   });
+
+  test("default staleAfterMs scales with pollIntervalMs so healthy nodes do not go stale before their next poll", async () => {
+    const fetchOk = (async () => Response.json(makeCap())) as unknown as typeof globalThis.fetch;
+    const slowPool = new NodePlacementPool({
+      nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+      pollIntervalMs: 10_000,
+      fetch: fetchOk,
+    });
+    const defaultPool = new NodePlacementPool({
+      nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+      fetch: fetchOk,
+    });
+    const explicitPool = new NodePlacementPool({
+      nodes: [{ nodeId: "n1", origin: "http://127.0.0.1:7101", capacityKey: "k" }],
+      pollIntervalMs: 60_000,
+      staleAfterMs: 4_000,
+      fetch: fetchOk,
+    });
+    try {
+      await slowPool.pollNode("n1");
+      await defaultPool.pollNode("n1");
+      await explicitPool.pollNode("n1");
+      const now = Date.now();
+
+      // With pollIntervalMs=10s and omitted staleAfterMs, node stays eligible past 6s (until 3x=30s).
+      expect(slowPool.hasAcceptingNode(now + 7_000)).toBe(true);
+      expect(slowPool.selectCandidate(SPEC, new Set(), now + 7_000)?.nodeId).toBe("n1");
+      expect(slowPool.hasAcceptingNode(now + 31_000)).toBe(false);
+      expect(slowPool.selectCandidate(SPEC, new Set(), now + 31_000)).toBeNull();
+
+      // Default pollIntervalMs=2s preserves the 6s staleness window.
+      expect(defaultPool.hasAcceptingNode(now + 5_000)).toBe(true);
+      expect(defaultPool.hasAcceptingNode(now + 7_000)).toBe(false);
+
+      // Explicit staleAfterMs is still honored verbatim.
+      expect(explicitPool.hasAcceptingNode(now + 3_000)).toBe(true);
+      expect(explicitPool.hasAcceptingNode(now + 5_000)).toBe(false);
+    } finally {
+      slowPool.stop();
+      defaultPool.stop();
+      explicitPool.stop();
+    }
+  });
 });

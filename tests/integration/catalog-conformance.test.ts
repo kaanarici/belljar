@@ -18,11 +18,12 @@ import {
 import { startDaemon } from "@belljar/daemon";
 import { createFleetRouterServer } from "@belljar/fleet";
 import type { BelljarBrowser } from "@belljar/sdk";
-import { buildBelljarBinary } from "../../scripts/build-binary.ts";
+import { buildBelljarBinary, hostBinaryTarget } from "../../scripts/build-binary.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 const BUILT_SDK_PATH = join(REPO_ROOT, "packages/sdk/dist/index.js");
-const BINARY_SRC = join(REPO_ROOT, "dist-bin/belljar-darwin-arm64");
+const HOST_TARGET = hostBinaryTarget();
+const BINARY_SRC = join(REPO_ROOT, `dist-bin/belljar-${HOST_TARGET}`);
 
 type BuiltSdkModule = typeof import("@belljar/sdk");
 
@@ -237,7 +238,7 @@ describe("I01 catalog_matrix: installed TS SDK, CLI binary, and MCP across local
   beforeAll(async () => {
     workDir = mkdtempSync(join(tmpdir(), "belljar-i03a-"));
     if (!existsSync(BINARY_SRC)) {
-      await buildBelljarBinary("darwin-arm64", join(REPO_ROOT, "dist-bin"), { gzip: false });
+      await buildBelljarBinary(HOST_TARGET, join(REPO_ROOT, "dist-bin"), { gzip: false });
     }
     installedBin = join(workDir, "belljar");
     copyFileSync(BINARY_SRC, installedBin);

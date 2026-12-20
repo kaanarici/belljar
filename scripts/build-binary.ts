@@ -22,6 +22,20 @@ const ZIG_TARGETS: Readonly<Record<BinaryTarget, { triple: string; ext: string }
 
 const ALL_TARGETS: readonly BinaryTarget[] = ["darwin-arm64", "linux-arm64", "linux-x64"];
 
+export function hostBinaryTarget(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): BinaryTarget {
+  if (platform === "darwin" && arch === "arm64") return "darwin-arm64";
+  if (platform === "linux" && arch === "arm64") return "linux-arm64";
+  if (platform === "linux" && arch === "x64") return "linux-x64";
+  throw new Error(`Unsupported binary target: ${platform}-${arch}`);
+}
+
+function isHostTarget(target: BinaryTarget): boolean {
+  return `${process.platform}-${process.arch}` === target;
+}
+
 export interface BuiltBinaryArtifact {
   readonly target: BinaryTarget;
   readonly bunTarget: string;
@@ -41,21 +55,29 @@ export interface BuiltBinaryArtifact {
   };
 }
 
-/** Cross-builds the fd-passing helper for one target with zig cc (no per-target C toolchain needed). */
+/**
+ * Builds the fd-passing helper for one target with zig cc (for cross-target glibc-2.17 ABI),
+ * falling back to native `cc` when building for the current host without zig installed.
+ */
 export function buildFdPassLib(target: BinaryTarget, outDir: string, repoRoot: string): string {
   const { triple, ext } = ZIG_TARGETS[target];
   const out = join(outDir, `libfdpass-${target}.${ext}`);
   const src = join(repoRoot, "packages/daemon/native/fdpass.c");
   // -O0: an -O1/-O2 x86_64 build bus-errors on its first call under Rosetta (I08a); the helper is
   // only syscall wrappers, so optimization buys nothing.
-  const flags = ["-shared", "-fPIC", "-O0", "-fno-sanitize=all", "-s"];
-  const zig = spawnSync("zig", ["cc", "-target", triple, ...flags, "-o", out, src], {
+  const zigFlags = ["-shared", "-fPIC", "-O0", "-fno-sanitize=all", "-s"];
+  const zig = spawnSync("zig", ["cc", "-target", triple, ...zigFlags, "-o", out, src], {
     encoding: "utf8",
   });
-  if (zig.status !== 0) {
-    throw new Error(`fdpass helper build failed for ${target}: ${(zig.stderr || String(zig.error)).trim()}`);
+  if (zig.status === 0) return out;
+  if (isHostTarget(target)) {
+    const cc = spawnSync("cc", ["-shared", "-fPIC", "-O0", "-o", out, src], { encoding: "utf8" });
+    if (cc.status === 0) return out;
+    throw new Error(
+      `fdpass helper build failed for ${target}: zig (${(zig.stderr || String(zig.error)).trim()}); cc (${(cc.stderr || String(cc.error)).trim()})`,
+    );
   }
-  return out;
+  throw new Error(`fdpass helper build failed for ${target}: ${(zig.stderr || String(zig.error)).trim()}`);
 }
 
 function sha256Hex(buf: Buffer): string {
@@ -132,7 +154,7 @@ export async function buildBelljarBinary(
     writeFileSync(gzPath, gzBuf);
   }
   const gzSha256 = sha256Hex(gzBuf);
-  const fileKind = spawnSync("file", ["-b", outfile], { encoding: "utf8" }).stdout.trim();
+  const fileKind = (spawnSync("file", ["-b", outfile], { encoding: "utf8" }).stdout ?? "").trim();
   const fdpassRaw = readFileSync(fdpassPath);
   return {
     target,
@@ -149,7 +171,7 @@ export async function buildBelljarBinary(
       path: fdpassPath,
       bytes: fdpassRaw.length,
       sha256: sha256Hex(fdpassRaw),
-      fileKind: spawnSync("file", ["-b", fdpassPath], { encoding: "utf8" }).stdout.trim(),
+      fileKind: (spawnSync("file", ["-b", fdpassPath], { encoding: "utf8" }).stdout ?? "").trim(),
     },
   };
 }

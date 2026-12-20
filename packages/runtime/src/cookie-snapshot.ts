@@ -123,11 +123,6 @@ function isWalModeDatabase(dbPath: string): boolean {
   }
 }
 
-function toSqliteReadOnlyUri(filePath: string): string {
-  const encoded = filePath.replace(/%/g, "%25").replace(/\?/g, "%3f").replace(/#/g, "%23");
-  return `file:${encoded}?mode=ro`;
-}
-
 function fingerprintFiles(basePath: string, exts: readonly string[]): string {
   const parts: string[] = [];
   for (const ext of exts) {
@@ -236,7 +231,7 @@ export function snapshotChromeProfileCookies(params: {
 export function snapshotSqliteDatabase(srcBase: string, dstCookies: string, stageDir: string): void {
   if (!isWalModeDatabase(srcBase)) {
     try {
-      vacuumIntoCleanDb(toSqliteReadOnlyUri(srcBase), dstCookies, true);
+      vacuumIntoCleanDb(srcBase, dstCookies, true);
       return;
     } catch (onlineErr) {
       if (onlineErr instanceof SqliteUnavailableError) throw onlineErr;
@@ -252,7 +247,7 @@ export function snapshotSqliteDatabase(srcBase: string, dstCookies: string, stag
   }
 
   try {
-    vacuumIntoCleanDb(toSqliteReadOnlyUri(srcBase), dstCookies, true);
+    vacuumIntoCleanDb(srcBase, dstCookies, true);
     return;
   } catch (onlineErr) {
     if (onlineErr instanceof SqliteUnavailableError) throw onlineErr;
