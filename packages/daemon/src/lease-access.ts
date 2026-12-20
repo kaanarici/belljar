@@ -345,18 +345,13 @@ export class LeaseAccess {
     return { managed, runtime };
   }
 
-  listDownloads(leaseId: string, rawToken: string | undefined): Promise<LeaseFiles.LeaseDownloadEntry[]> {
-    const { managed, runtime } = this.authorizeLeaseFiles(leaseId, rawToken, "read");
-    return LeaseFiles.listLeaseDownloads(managed, runtime);
-  }
-
-  resolveDownload(
-    leaseId: string,
-    rawToken: string | undefined,
-    filename: string,
-  ): { path: string; bytes: number; filename: string } {
-    const { managed, runtime } = this.authorizeLeaseFiles(leaseId, rawToken, "read");
-    return LeaseFiles.resolveLeaseDownload(managed, runtime, filename);
+  /** The live lease's files for its owning principal (API key auth), or undefined once it is ending. */
+  ownedLeaseFiles(leaseId: string, principalId: string) {
+    const managed = this.ctx.leases.get(leaseId);
+    if (!managed?.runtime || managed.principalId !== principalId || Lease.isLeaseEndedOrEnding(managed)) {
+      return undefined;
+    }
+    return { managed, runtime: managed.runtime };
   }
 
   writeUpload(
@@ -383,7 +378,7 @@ export class LeaseAccess {
     }
     try {
       const captured = await runtime.captureProfileData(request.allowedOrigins);
-      return store.save({
+      return await store.saveAsync({
         principalId: managed.principalId,
         profileId: request.profileId,
         data: captured.data,

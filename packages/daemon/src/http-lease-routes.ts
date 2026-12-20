@@ -31,6 +31,8 @@ import {
   requireIfMatchGeneration,
   type WsOrigin,
 } from "./http-request.ts";
+import { fileResponse, listStagedUploads, serveArchivedDownloads } from "./lease-artifacts.ts";
+import { listLeaseDownloads, resolveLeaseDownload } from "./lease-files.ts";
 import type { DaemonLeaseManager } from "./leases.ts";
 import { handleLiveRoute } from "./live-route.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -174,7 +176,58 @@ export async function serveLeaseRequest(
     });
   }
 
+  if (req.method === "GET" && /^\/(downloads(\/[^/]+)?|uploads)$/.test(subPath)) {
+    return serveLeaseFileReads(req, manager, auth, leaseId, subPath, requestId);
+  }
+
   return serveLeaseResource(req, srv, url, leaseId, subPath, origin, manager, requestId, toPublicWsOrigin);
+}
+
+/**
+ * Downloads and staged uploads: a session grant reads the live lease; an API key reads its principal's
+ * live lease, then the downloads archived when the lease closed.
+ */
+async function serveLeaseFileReads(
+  req: Request,
+  manager: DaemonLeaseManager,
+  auth: DaemonHttpServerOptions["auth"],
+  leaseId: string,
+  subPath: string,
+  requestId: string,
+): Promise<Response> {
+  let filename: string | undefined;
+  try {
+    const rest = subPath.startsWith("/downloads/") ? subPath.slice("/downloads/".length) : undefined;
+    filename = rest === undefined ? undefined : decodeURIComponent(rest);
+  } catch {
+    throw badRequest("invalid_filename");
+  }
+  const token = extractBearerToken(req);
+  const actor = token?.startsWith("belljar_g1_") ? undefined : auth.authenticateRequestActor(req);
+  if (!token?.startsWith("belljar_g1_") && !actor) {
+    throw new DaemonHttpError(401, "unauthorized", "invalid_api_key");
+  }
+  const live = actor
+    ? manager.access.ownedLeaseFiles(leaseId, actor.principalId)
+    : manager.access.authorizeLeaseFiles(leaseId, token, "read");
+  if (live && subPath === "/uploads") {
+    return makeJsonResponse(200, { uploads: listStagedUploads(live.managed, live.runtime) }, requestId);
+  }
+  if (live && filename === undefined) {
+    return makeJsonResponse(
+      200,
+      { downloads: await listLeaseDownloads(live.managed, live.runtime) },
+      requestId,
+    );
+  }
+  if (live && filename !== undefined) {
+    const file = resolveLeaseDownload(live.managed, live.runtime, filename);
+    return fileResponse(Bun.file(file.path), file, requestId);
+  }
+  const store = manager.artifactStore;
+  if (!actor || !store || subPath === "/uploads")
+    throw new DaemonHttpError(404, "not_found", "lease_not_found");
+  return serveArchivedDownloads(store, actor.principalId, leaseId, filename, requestId);
 }
 /**
  * `application/octet-stream` streams up to `MAX_UPLOAD_BYTES`, named by `?filename=` or a percent-encoded
@@ -230,31 +283,7 @@ async function serveLeaseResource(
   requestId: string,
   toPublicWsOrigin: WsOrigin,
 ) {
-  // 8. Lease-scoped files: downloads (read), uploads and encrypted profile save (full)
-  if (req.method === "GET" && subPath === "/downloads") {
-    const downloads = await manager.access.listDownloads(leaseId, extractBearerToken(req));
-    return makeJsonResponse(200, { downloads }, requestId);
-  }
-  if (req.method === "GET" && subPath.startsWith("/downloads/")) {
-    let filename: string;
-    try {
-      filename = decodeURIComponent(subPath.slice("/downloads/".length));
-    } catch {
-      throw badRequest("invalid_filename");
-    }
-    const file = manager.access.resolveDownload(leaseId, extractBearerToken(req), filename);
-    return new Response(Bun.file(file.path), {
-      status: 200,
-      headers: {
-        "content-type": "application/octet-stream",
-        "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.filename)}`,
-        "content-length": String(file.bytes),
-        "x-content-type-options": "nosniff",
-        "cache-control": "no-store",
-        "x-request-id": requestId,
-      },
-    });
-  }
+  // 8. Lease-scoped files: uploads and encrypted profile save (full); reads are served above
   if (req.method === "POST" && subPath === "/uploads") {
     return makeJsonResponse(201, await receiveUpload(req, url, leaseId, manager), requestId);
   }

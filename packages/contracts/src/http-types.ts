@@ -76,6 +76,14 @@ export const HTTP_V1_ROUTES = {
   leaseLiveStream: (id: string) => `/v1/leases/${encodeURIComponent(id)}/live/stream`,
   leaseLiveFrame: (id: string) => `/v1/leases/${encodeURIComponent(id)}/live/frame`,
   leaseLiveInput: (id: string) => `/v1/leases/${encodeURIComponent(id)}/live/input`,
+  leaseDownloads: (id: string) => `/v1/leases/${encodeURIComponent(id)}/downloads`,
+  leaseDownload: (id: string, filename: string) =>
+    `/v1/leases/${encodeURIComponent(id)}/downloads/${encodeURIComponent(filename)}`,
+  workspaces: "/v1/workspaces",
+  workspace: (id: string) => `/v1/workspaces/${encodeURIComponent(id)}`,
+  workspaceFiles: (id: string) => `/v1/workspaces/${encodeURIComponent(id)}/files`,
+  workspaceFile: (id: string, filename: string) =>
+    `/v1/workspaces/${encodeURIComponent(id)}/files/${encodeURIComponent(filename)}`,
 } as const;
 
 export type WireErrorCode =
@@ -138,6 +146,8 @@ export interface CreateLease extends Render.SessionStealthOptions {
   /** Chrome's built-in PDF viewer (default true). False downloads direct PDF navigations while keeping the daemon's default render profile. */
   enablePdfViewer?: boolean;
   egress?: CreateLeaseEgress;
+  /** Persistent cross-run workspace to mount (`[a-z0-9][a-z0-9._-]{0,63}`). */
+  workspaceId?: string;
 }
 
 export type ReadyWire = Omit<Types.ReadyLease, "controlTokenHash">;

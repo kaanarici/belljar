@@ -20,6 +20,7 @@ import {
 } from "@belljar/contracts";
 import { isLoopbackIp } from "@belljar/engine";
 import * as GraduatedReads from "./graduated-reads.ts";
+import { RemoteArtifactsClient } from "./remote-artifacts.ts";
 import * as RemoteControl from "./remote-control.ts";
 import { RemoteWebhooks } from "./webhooks.ts";
 
@@ -110,6 +111,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   private readonly apiKey: string;
   readonly fetchImpl: typeof globalThis.fetch;
   private readonly tracked = new Map<string, TrackedRemoteLease>();
+  readonly artifacts: RemoteArtifactsClient;
 
   constructor(options: RemoteLeaseProviderOptions) {
     const url = validateRemoteEndpointUrl(options.endpoint, options.allowInsecureLoopback ?? true);
@@ -120,6 +122,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     this.apiKey = options.apiKey.trim();
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.#reads = new GraduatedReads.RemoteGraduatedReads(this.baseOrigin, this.apiKey, this.fetchImpl);
+    this.artifacts = new RemoteArtifactsClient(this.baseOrigin, this.apiKey, this.fetchImpl, this);
   }
   /** Registers a qualified plan for pre-lease graduated reads; no browser lease is opened. */
   registerGraduatedRead(
@@ -204,7 +207,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   }
 
   async acquire(
-    spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels">,
+    spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels" | "workspaceId">,
     requestId: string,
     deadlineMs: number,
   ): Promise<Contracts.AcquireResult> {
@@ -230,6 +233,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     const payload: Contracts.CreateLease = {
       ttlMs,
       ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
+      ...(spec.workspaceId !== undefined ? { workspaceId: spec.workspaceId } : {}),
       ...(spec.engineDigest && spec.engineDigest !== "external" ? { engineDigest: spec.engineDigest } : {}),
       ...(includeRenderProfile ? { renderProfile: spec.renderProfile } : {}),
       ...(spec.persona !== undefined ? { persona: spec.persona } : {}),
@@ -302,7 +306,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   async ready(lease: Contracts.PendingLease): Promise<Contracts.ReadyResult> {
     const entry = this.tracked.get(lease.leaseId);
     if (!entry) throw new Error(`Unknown remote lease: ${lease.leaseId}`);
-
     return this.resolveReady(lease, entry);
   }
 
@@ -359,12 +362,10 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       { ...statusObj.ready.lease, controlTokenHash: tokenHash },
       owner.token,
     );
-
     entry.generation = readyLease.generation;
     entry.ownerGrant = owner;
     if (statusObj.ready.persona) entry.resolvedPersona = statusObj.ready.persona;
     if (statusObj.ready.humanize !== undefined) entry.resolvedHumanize = statusObj.ready.humanize;
-
     return { lease: readyLease, receipt: statusObj.ready.receipt, controlToken };
   }
 
@@ -390,9 +391,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       },
       { leaseId: lease.leaseId, generation: lease.generation },
     );
-
     entry.generation = data.grant.generation;
-
     return new RemoteControl.RemoteBrowserControl({
       leaseId: lease.leaseId,
       generation: data.grant.generation,
@@ -483,6 +482,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       );
       if (res.status === 200) {
         this.tracked.delete(leaseId);
+        this.artifacts.remember(leaseId, handle);
         return res.data;
       }
       const retrySec = Number(res.headers.get("retry-after") ?? "0.1");

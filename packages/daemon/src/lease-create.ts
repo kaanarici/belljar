@@ -8,6 +8,7 @@ import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-policy.ts";
 import { definiteCapacityRefusal, sanitizeAdmissionReason } from "./admission.ts";
 import type { JournalCreateRecord } from "./journal.ts";
+import { artifactStoreUnavailable, hydrateWorkspace } from "./lease-artifacts.ts";
 import * as Lease from "./lease-model.ts";
 import { DaemonHttpError, LeaseOpLane } from "./ops.ts";
 export type CreateResult = { status: 201 | 202; reply: Contracts.CreateReply };
@@ -161,6 +162,7 @@ export class LeaseCreator {
     if (body.ttlMs > actor.maxTtlMs) {
       throw new DaemonHttpError(400, "bad_request", "ttl_exceeds_policy_ceiling");
     }
+    if (body.workspaceId !== undefined && !ctx.artifactStore) throw artifactStoreUnavailable();
 
     const egressChecked = buildPolicyEnforcedEgress(body.egress, actor);
     if (!egressChecked.ok) {
@@ -205,8 +207,13 @@ export class LeaseCreator {
     }
 
     // Decrypt and authenticate the principal-bound profile before allocating a browser slot.
-    const loadedProfile = profile ? this.loadProfile(actor.principalId, profile) : undefined;
-    return { cap, egressChecked, renderProfile, resolvedPersona, humanize, loadedProfile };
+    const loadedProfile = profile ? await this.loadProfile(actor.principalId, profile) : undefined;
+    // Restored and mounted by the readiness pump before the lease reports ready.
+    const pending = {
+      ...(loadedProfile ? { pendingProfile: loadedProfile } : {}),
+      ...(body.workspaceId ? { workspaceId: body.workspaceId } : {}),
+    };
+    return { cap, egressChecked, renderProfile, resolvedPersona, humanize, pending };
   }
 
   async createLease(params: {
@@ -254,7 +261,7 @@ export class LeaseCreator {
     this.inFlightCreates.add(inFlight.promise);
 
     try {
-      const { cap, egressChecked, renderProfile, resolvedPersona, humanize, loadedProfile } =
+      const { cap, egressChecked, renderProfile, resolvedPersona, humanize, pending } =
         await this.prepareLease(body, actor, profile);
 
       const latePending = this.createInFlight.get(flightKey);
@@ -342,7 +349,7 @@ export class LeaseCreator {
           waiters: new Set(),
           readySettled: false,
           state: { kind: "active" },
-          ...(loadedProfile ? { pendingProfile: loadedProfile } : {}),
+          ...pending,
         };
         ctx.admit(managed);
         if (!ctx.draining) {
@@ -391,19 +398,20 @@ export class LeaseCreator {
           .enableDownloads()
           .catch((error: unknown) => debuglog("belljar")(`lease: downloads not enabled: ${String(error)}`));
         const profile = managed.pendingProfile;
-        if (profile) {
-          managed.pendingProfile = undefined;
-          try {
-            await runtime.restoreProfileData(profile.data, profile.metadata.allowedOrigins);
-          } catch (error) {
-            await control.close().catch(() => {});
-            throw error;
-          }
-          // A DELETE during restore found no runtime to close: release it here and never grant.
-          if (Lease.isLeaseEndedOrEnding(managed)) {
-            await released(runtime, control);
-            return;
-          }
+        const store = this.ctx.artifactStore;
+        managed.pendingProfile = undefined;
+        try {
+          if (profile) await runtime.restoreProfileData(profile.data, profile.metadata.allowedOrigins);
+          if (managed.workspaceId && store)
+            await hydrateWorkspace(store, managed, runtime, managed.workspaceId);
+        } catch (error) {
+          await control.close().catch(() => {});
+          throw error;
+        }
+        // A DELETE during restore found no runtime to close: release it here and never grant.
+        if (Lease.isLeaseEndedOrEnding(managed)) {
+          await released(runtime, control);
+          return;
         }
         const ownerGrant = auth.issueGrant({
           leaseId: managed.leaseId,
@@ -456,16 +464,16 @@ export class LeaseCreator {
     })();
   }
 
-  private loadProfile(principalId: string, request: Lease.LeaseProfileRequest): LoadedProfile {
+  private async loadProfile(principalId: string, request: Lease.LeaseProfileRequest): Promise<LoadedProfile> {
     if (!this.profileStore) {
       throw new DaemonHttpError(400, "bad_request", "profile_store_unavailable");
     }
     // Missing and foreign profiles look identical so profile ids never leak across principals.
-    if (!this.profileStore.getMetadata(principalId, request.profileId)) {
+    if (!(await this.profileStore.getMetadataAsync(principalId, request.profileId))) {
       throw new DaemonHttpError(404, "not_found", "profile_not_found");
     }
     try {
-      const loaded = this.profileStore.load({
+      const loaded = await this.profileStore.loadAsync({
         principalId,
         profileId: request.profileId,
         ...(request.allowedOrigins ? { allowedOrigins: request.allowedOrigins } : {}),

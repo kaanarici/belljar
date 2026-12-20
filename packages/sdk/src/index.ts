@@ -437,6 +437,11 @@ export type {
   NetworkRequestPart,
   NetworkRequestSummary,
 } from "./network-inspection.ts";
+export {
+  RemoteArtifactsClient,
+  type StagedLeaseUpload,
+  type WorkspaceHandle,
+} from "./remote-artifacts.ts";
 export { RemoteHttpError, UnsupportedRemoteOperationError } from "./remote-control.ts";
 export {
   RemoteLeaseProvider,

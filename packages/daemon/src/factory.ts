@@ -4,6 +4,7 @@ import { accessSync, constants as fsConstants } from "node:fs";
 import { availableParallelism, totalmem } from "node:os";
 import {
   type AccessAuditLog,
+  type ArtifactStore,
   HostAdmissionController,
   type HostAdmissionOptions,
   type RenderProfile,
@@ -48,6 +49,8 @@ export interface CreateDaemonOptions extends WebhookOptions {
   admission?: HostAdmissionOptions;
   /** Enables `profileId` on create and `POST /v1/leases/:id/profile/save`, bound to each lease's principal. */
   profileStore?: EncryptedProfileStore;
+  /** Archives downloads at lease close and serves `/v1/workspaces` and `CreateLease.workspaceId`. */
+  artifactStore?: ArtifactStore;
   handleSignals?: boolean;
   onSignalExit?: () => void;
   /** Optional I06 access-denial audit logger (authenticated individual records + 10 s anonymous buckets). */
@@ -226,6 +229,7 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.maxConcurrentReaps !== undefined ? { maxConcurrentReaps: options.maxConcurrentReaps } : {}),
     ...(options.maxReapQueueDepth !== undefined ? { maxReapQueueDepth: options.maxReapQueueDepth } : {}),
     ...(options.profileStore ? { profileStore: options.profileStore } : {}),
+    ...(options.artifactStore ? { artifactStore: options.artifactStore } : {}),
     ...(options.onLeaseAdmitted ? { onLeaseAdmitted: options.onLeaseAdmitted } : {}),
   });
 

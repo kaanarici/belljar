@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { openRouterArtifactStore } from "./artifact-routes.ts";
 import { createBunPostgresQueryClient } from "./bun-postgres.ts";
 import type { CreateIntentStore } from "./intent-rules.ts";
 import { SqliteCreateIntentStore } from "./intents.ts";
@@ -33,6 +34,11 @@ export async function runRouterMain(
 
   const credentials = RouterOptions.parseRouterCredentials(flags, env);
   if (typeof credentials === "number") return credentials;
+  const artifacts = openRouterArtifactStore(flags.values, env);
+  if (!artifacts.ok) {
+    console.error(artifacts.error);
+    return 1;
+  }
 
   const {
     host,
@@ -81,6 +87,7 @@ export async function runRouterMain(
     allowInsecureNodeTransport,
     nodeServiceToken,
     ...(adminToken ? { adminTokens: [adminToken] } : {}),
+    ...(artifacts.store ? { artifactStore: artifacts.store } : {}),
   });
 
   await server.router.pool.pollAllNow();
@@ -93,6 +100,7 @@ export async function runRouterMain(
       intentStore: intentStoreKind,
       nodes: nodes.map((n) => ({ nodeId: n.nodeId, origin: n.origin })),
       nodeServiceAuth: Boolean(nodeServiceToken),
+      artifactStore: artifacts.store?.kind ?? null,
       pid: process.pid,
     }),
   );

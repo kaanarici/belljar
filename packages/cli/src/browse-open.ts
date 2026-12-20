@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { canonicalWireJson, formatGenerationEtag, HTTP_V1_ROUTES } from "@belljar/contracts";
+import {
+  canonicalWireJson,
+  formatGenerationEtag,
+  HTTP_V1_ROUTES,
+  isValidWorkspaceId,
+} from "@belljar/contracts";
 import { buildCliEgressPolicy, parseAllowList } from "./allow.ts";
 import { getStringList, parsePositiveIntOption } from "./args.ts";
 import type { BrowseRequest } from "./browse-args.ts";
@@ -30,6 +35,10 @@ export async function openSession(command: BrowseRequest) {
   const ttlMs = ttlCheck.value ?? 5 * 60_000;
   const stealthCheck = parseSessionStealthFlags(values);
   if (!stealthCheck.ok) return badRequest(stealthCheck.error);
+  const workspaceId = typeof values.workspace === "string" ? values.workspace.trim() : undefined;
+  if (workspaceId !== undefined && !isValidWorkspaceId(workspaceId)) {
+    return badRequest("--workspace must match [a-z0-9][a-z0-9._-]{0,63}");
+  }
 
   return Browse.withFileLock(lockPath, 15_000, async () => {
     const existing = Browse.readSessionCursor(runtimeDir, sessionName);
@@ -65,6 +74,7 @@ export async function openSession(command: BrowseRequest) {
       ...stealthCheck.value,
       // Downloads `application/pdf` navigations instead of opening Chrome's viewer (`browse downloads` lists them).
       ...(values["no-pdf-viewer"] === true ? { enablePdfViewer: false } : {}),
+      ...(workspaceId ? { workspaceId } : {}),
     };
     const createPayloadHash = createHash("sha256").update(canonicalWireJson(createPayload)).digest("hex");
     const nowMs = Date.now();
@@ -226,6 +236,14 @@ async function attachSession(
     updatedAtMs: Date.now(),
   };
   Browse.writeSessionCursor(runtimeDir, sessionName, cursor, sessionBearer);
+  // Mounted workspace files, with the daemon-side paths `upload` steps take.
+  const uploads = command.values.workspace
+    ? await wireRequest<{ uploads: Array<{ filename: string; path: string }> }>(
+        `${ep.endpoint}${HTTP_V1_ROUTES.lease(handle)}/uploads`,
+        { method: "GET", bearer: sessionBearer },
+      )
+    : undefined;
+  const workspaceFiles = uploads?.ok ? uploads.data.uploads : undefined;
 
   return success(
     {
@@ -237,6 +255,7 @@ async function attachSession(
       readOnly: cursor.readOnly === true,
       ...(statusObj.ready.persona ? { persona: statusObj.ready.persona } : {}),
       ...(statusObj.ready.humanize !== undefined ? { humanize: statusObj.ready.humanize } : {}),
+      ...(workspaceFiles ? { workspaceFiles } : {}),
     },
     `Opened ${nav.finalUrl} (session=${sessionName}, lease=${cursor.leaseId}, status=${nav.status ?? "n/a"})`,
   );

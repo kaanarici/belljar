@@ -10,7 +10,6 @@ import {
 import {
   type ChromeBinaryInfo,
   LocalLeaseProvider,
-  type LocalLeaseProviderOptions,
   resolveMergedPersona,
   resolveUpstreamProxyWithGeo,
   SecretVault,
@@ -77,38 +76,9 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         ? options.endpoint
         : undefined;
     if (remoteEndpoint !== undefined) {
-      if (options.provider) {
-        throw new Error("createBrowser({ endpoint }) cannot be combined with a custom provider");
-      }
-      const forbiddenLocalKnobs: Array<keyof LocalLeaseProviderOptions> = [
-        "executablePath",
-        "warmPoolSize",
-        "maxConcurrent",
-        "defaultSpkiPins",
-        "graphicsMode",
-        "displayMode",
-        "extraChromeArgs",
-        "controlTokenTtlMs",
-        "slotStartupTimeoutMs",
-        "admission",
-        "upstreamProxy",
-        "handleSignals",
-        "secretVault",
-        "onExfilAttempt",
-      ];
-      for (const knob of forbiddenLocalKnobs) {
-        if (options[knob] !== undefined) {
-          throw new Error(
-            `createBrowser({ endpoint }) cannot be combined with local engine option "${knob}"`,
-          );
-        }
-      }
-      if (!options.apiKey || options.apiKey.trim().length === 0) {
-        throw new Error("createBrowser({ endpoint }) requires apiKey");
-      }
       this.provider = new RemoteLeaseProvider({
         endpoint: remoteEndpoint,
-        apiKey: options.apiKey,
+        apiKey: BrowserOptions.remoteApiKey(options),
         ...(options.fetch ? { fetch: options.fetch } : {}),
       });
       this.localProvider = null;
@@ -207,6 +177,14 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     return this.provider;
   }
 
+  /** Principal-scoped files that persist across sessions; mount them with `open({ workspaceId })`. Remote only. */
+  readonly workspace = (id: string) => this.#remote().artifacts.workspace(id);
+  /** A lease's downloads by lease id or handle: live, or archived after `session.close()`. Remote only. */
+  readonly listLeaseDownloads = (lease: string) => this.#remote().artifacts.listLeaseDownloads(lease);
+  readonly downloadLeaseArtifact = (lease: string, filename: string, destPath?: string) =>
+    this.#remote().artifacts.downloadLeaseArtifact(lease, filename, destPath);
+  /** Files staged in a live lease's uploads dir (workspace mounts included) with the paths `upload` takes. */
+  readonly listLeaseUploads = (lease: string) => this.#remote().artifacts.listLeaseUploads(lease);
   readonly registerWebhook = (input: Contracts.CreateWebhook) => this.#remote().registerWebhook(input);
   readonly listWebhooks = () => this.#remote().listWebhooks();
   readonly deleteWebhook = (id: string) => this.#remote().deleteWebhook(id);
@@ -261,7 +239,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     const effectiveRenderProfile = merged?.renderProfile ?? requestedRenderProfile;
     const resolvedPersona = merged?.persona;
 
-    const spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels"> = this.#spec({
+    const spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels" | "workspaceId"> = this.#spec({
       ...(options.principalId?.trim() ? { principalId: options.principalId.trim() } : {}),
       egressPolicy: BrowserOptions.mergeEgressPolicy(options.allow, options.egressPolicy),
       ...(effectiveRenderProfile ? { renderProfile: effectiveRenderProfile } : {}),
@@ -275,10 +253,9 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       ...(options.reusePrincipalSlot !== undefined ? { reusePrincipalSlot: options.reusePrincipalSlot } : {}),
     });
 
-    if (options.labels !== undefined) {
-      this.#remote();
-      spec.labels = options.labels;
-    }
+    if (options.labels !== undefined || options.workspaceId !== undefined) this.#remote();
+    if (options.labels !== undefined) spec.labels = options.labels;
+    if (options.workspaceId !== undefined) spec.workspaceId = options.workspaceId;
 
     // Decrypt and authenticate tenant profile BEFORE allocating a browser slot so cross-tenant
     // / tampered-AAD / expired / revoked profiles fail closed with zero Chrome launch overhead.
