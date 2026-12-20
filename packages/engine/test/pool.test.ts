@@ -190,7 +190,7 @@ describe("LocalLeaseProvider", () => {
       const trace = control.flightTrace();
       const brokerTotal = receipts
         .filter((r) => r.allowed && r.bytesReceived > 0 && r.requestHeaders.accept !== undefined)
-        .reduce((acc, r) => acc + r.bytesReceived, 0);
+        .reduce((acc, r) => acc + r.bytesSent + r.bytesReceived, 0);
       const traceTotal = Object.values(trace.bytesByResourceType).reduce((a, b) => a + b, 0);
       expect(traceTotal).toBeGreaterThan(0);
       if (brokerTotal > 0) {

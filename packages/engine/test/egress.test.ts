@@ -1945,4 +1945,120 @@ describe("HostEgressBroker upstream connection drops", () => {
       await broker.close();
     }
   });
+
+  test("Cold-Eyes P2-5: egress metering counts HTTP headers and upstream-proxy CONNECT handshakes toward maxBytes and cost", async () => {
+    let originHits = 0;
+    const emptyBodyOrigin = http.createServer((_req, res) => {
+      originHits += 1;
+      res.writeHead(204, { "x-origin-pad": "p".repeat(120) });
+      res.end();
+    });
+    emptyBodyOrigin.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => emptyBodyOrigin.once("listening", resolve));
+    const emptyPort = (emptyBodyOrigin.address() as net.AddressInfo).port;
+    const emptyOriginUrl = `http://127.0.0.1:${emptyPort}`;
+
+    let proxyConnectHits = 0;
+    const mockProxy = net.createServer((client) => {
+      let buf = "";
+      client.on("data", (chunk) => {
+        buf += chunk.toString("latin1");
+        if (buf.includes("\r\n\r\n")) {
+          proxyConnectHits += 1;
+          client.write("HTTP/1.1 200 Connection Established\r\nX-Proxy-Pad: ok\r\n\r\n");
+          client.end();
+        }
+      });
+    });
+    mockProxy.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => mockProxy.once("listening", resolve));
+    const mockProxyPort = (mockProxy.address() as net.AddressInfo).port;
+
+    const broker = await HostEgressBroker.start({ upstreamTimeoutMs: 2_000 });
+    const proxyBroker = await HostEgressBroker.start({
+      upstreamTimeoutMs: 2_000,
+      upstreamProxy: {
+        url: `http://${PROXY_USER}:${PROXY_PASS}@127.0.0.1:${mockProxyPort}`,
+        tier: "isp",
+        costUsdPerGb: 2.0,
+      },
+    });
+    try {
+      // 1. Empty-body HTTP 204 counts both request and response header bytes while keeping bodyMeta.contentLength=0.
+      broker.bind("lease-http-headers", 1, {
+        allowLoopbackOrigins: [emptyOriginUrl],
+        maxBytes: 600,
+      });
+      const r1 = await proxyHttpRequest(broker.port, `${emptyOriginUrl}/ping`);
+      expect(r1.status).toBe(204);
+      const stats1 = broker.getMeteringStats();
+      expect(stats1.egressBytes).toBeGreaterThan(0);
+      expect(stats1.ingressBytes).toBeGreaterThan(120);
+      expect(stats1.totalBilledBytes).toBe(stats1.egressBytes + stats1.ingressBytes);
+      const firstReceipt = broker.getReceipts().find((r) => r.allowed && r.status === 204);
+      expect(firstReceipt?.bytesSent).toBeGreaterThan(0);
+      expect(firstReceipt?.bytesReceived).toBeGreaterThan(120);
+      expect(firstReceipt?.bodyMeta?.contentLength).toBe(0);
+
+      // Repeated header-only requests must trip maxBytes BEFORE reaching upstream.
+      let blockedCount = 0;
+      for (let i = 0; i < 6; i++) {
+        try {
+          await proxyHttpRequest(broker.port, `${emptyOriginUrl}/ping?i=${i}`);
+        } catch {
+          blockedCount += 1;
+        }
+      }
+      expect(blockedCount).toBeGreaterThan(0);
+      expect(originHits).toBeLessThan(7);
+      expect(broker.getReceipts().some((r) => !r.allowed && r.blockedReason === "max_bytes_exceeded")).toBe(
+        true,
+      );
+
+      // 2. Upstream-proxy CONNECT handshake request and response headers are counted even with zero tunnel payload.
+      proxyBroker.bind("lease-proxy-connect-headers", 1, {
+        allowLoopbackOrigins: [`https://127.0.0.1:${emptyPort}`],
+        maxBytes: 2_000,
+      });
+      await new Promise<void>((resolve) => {
+        const sock = net.connect(proxyBroker.port, "127.0.0.1", () => {
+          sock.write(`CONNECT 127.0.0.1:${emptyPort} HTTP/1.1\r\nHost: 127.0.0.1:${emptyPort}\r\n\r\n`);
+        });
+        sock.on("data", () => {});
+        sock.once("close", () => resolve());
+        sock.once("error", () => resolve());
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const pStats = proxyBroker.getMeteringStats();
+      expect(proxyConnectHits).toBe(1);
+      expect(pStats.egressBytes).toBeGreaterThan(40);
+      expect(pStats.ingressBytes).toBeGreaterThan(40);
+      expect(pStats.totalBilledBytes).toBe(pStats.egressBytes + pStats.ingressBytes);
+      expect(pStats.estimatedTrafficCostUsd).toBeGreaterThan(0);
+
+      // Tight maxBytes below handshake size blocks CONNECT BEFORE writing the handshake to upstream proxy.
+      proxyBroker.revoke();
+      proxyBroker.bind("lease-proxy-connect-cap", 2, {
+        allowLoopbackOrigins: [`https://127.0.0.1:${emptyPort}`],
+        maxBytes: 16,
+      });
+      await new Promise<void>((resolve) => {
+        const sock = net.connect(proxyBroker.port, "127.0.0.1", () => {
+          sock.write(`CONNECT 127.0.0.1:${emptyPort} HTTP/1.1\r\nHost: 127.0.0.1:${emptyPort}\r\n\r\n`);
+        });
+        sock.once("close", () => resolve());
+        sock.once("error", () => resolve());
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(proxyConnectHits).toBe(1);
+      expect(
+        proxyBroker.getReceipts().some((r) => !r.allowed && r.blockedReason === "max_bytes_exceeded"),
+      ).toBe(true);
+    } finally {
+      await broker.close();
+      await proxyBroker.close();
+      await new Promise<void>((resolve) => emptyBodyOrigin.close(() => resolve()));
+      await new Promise<void>((resolve) => mockProxy.close(() => resolve()));
+    }
+  });
 });
