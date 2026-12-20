@@ -62,7 +62,7 @@ export interface ReadChromeCookiesOptions {
   domains: readonly string[];
   chromeProfileName?: string;
   chromePath?: string;
-  /** On macOS, defaults to mock keychain so imports never touch the real OS keychain unless opted in. */
+  /** On macOS/Linux, defaults to mock/basic keychain so imports never touch the real OS keyring unless opted in. */
   useSystemKeychain?: boolean;
   timeoutMs?: number;
   nowMs?: number;
@@ -292,7 +292,13 @@ async function readViaChromeCdp(params: {
       ...CHROME_READER_FLAGS,
       `--user-data-dir=${params.tempUserDataDir}`,
       `--profile-directory=${params.targetProfileName}`,
-      ...(process.platform === "darwin" && !params.useSystemKeychain ? ["--use-mock-keychain"] : []),
+      ...(!params.useSystemKeychain
+        ? process.platform === "darwin"
+          ? ["--use-mock-keychain"]
+          : process.platform === "linux"
+            ? ["--password-store=basic"]
+            : []
+        : []),
       "about:blank",
     ],
     { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"], env, detached: true },

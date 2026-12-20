@@ -3,7 +3,16 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
@@ -47,18 +56,34 @@ async function seedMockChromeProfile(
   userDataDir: string,
   fakeHome: string,
   urls: readonly string[],
+  hostRules?: string,
 ): Promise<void> {
+  // On Linux, Chrome persists session cookies (is_persistent=0) to Default/Cookies only when
+  // restore_on_startup=1 ("Continue where you left off"); macOS persists them unconditionally.
+  const defDir = join(userDataDir, "Default");
+  mkdirSync(defDir, { recursive: true });
+  const prefsPath = join(defDir, "Preferences");
+  if (!existsSync(prefsPath)) {
+    writeFileSync(prefsPath, JSON.stringify({ session: { restore_on_startup: 1 } }));
+  }
+  const keychainFlags =
+    process.platform === "darwin"
+      ? ["--use-mock-keychain"]
+      : process.platform === "linux"
+        ? ["--password-store=basic"]
+        : [];
   for (const url of urls) {
     const child = spawn(
       chromePath,
       [
         "--headless=new",
-        "--use-mock-keychain",
+        ...keychainFlags,
         `--user-data-dir=${userDataDir}`,
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-sync",
         "--disable-background-networking",
+        ...(hostRules ? [`--host-resolver-rules=${hostRules}`] : []),
         "--dump-dom",
         url,
       ],
@@ -443,26 +468,13 @@ describe("profile import end-to-end into remote signed-in session", () => {
       const belljarHome = join(scratch, "belljar-home");
       mkdirSync(fakeHome, { recursive: true });
       mkdirSync(chromeDir, { recursive: true });
-      const child = spawn(
+      await seedMockChromeProfile(
         chromePath,
-        [
-          "--headless=new",
-          "--use-mock-keychain",
-          `--user-data-dir=${chromeDir}`,
-          "--no-first-run",
-          "--no-default-browser-check",
-          "--disable-sync",
-          "--disable-background-networking",
-          "--host-resolver-rules=MAP fixture.test 127.0.0.1",
-          "--dump-dom",
-          `http://fixture.test:${port}/login-v1`,
-        ],
-        { env: { ...process.env, HOME: fakeHome }, stdio: ["ignore", "pipe", "ignore"] },
+        chromeDir,
+        fakeHome,
+        [`http://fixture.test:${port}/login-v1`],
+        "MAP fixture.test 127.0.0.1",
       );
-      child.stdout.resume();
-      const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
-      await once(child, "exit");
-      clearTimeout(timer);
 
       process.env.BELLJAR_HOME = belljarHome;
       const before = hashDirectoryTree(chromeDir);

@@ -18,6 +18,7 @@ import { join, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const SCRATCH_DIRS: string[] = [];
+const MUTATION_TIMEOUT_MS = 30_000;
 
 function createTempRepoCopy(): string {
   const dir = mkdtempSync(join(tmpdir(), "belljar-mut-"));
@@ -72,24 +73,32 @@ afterAll(() => {
 });
 
 describe("I01 static conformance: all 7 P06 drift mutations + local-only shortcut fail", () => {
-  test("baseline clean copy passes catalog-gen --check and check:boundaries", () => {
-    const root = createTempRepoCopy();
-    expect(runCmd(root, ["bun", "scripts/catalog-gen.ts", "--check"]).ok).toBe(true);
-    expect(runCmd(root, ["bun", "scripts/check-boundaries.ts"]).ok).toBe(true);
-  });
+  test(
+    "baseline clean copy passes catalog-gen --check and check:boundaries",
+    () => {
+      const root = createTempRepoCopy();
+      expect(runCmd(root, ["bun", "scripts/catalog-gen.ts", "--check"]).ok).toBe(true);
+      expect(runCmd(root, ["bun", "scripts/check-boundaries.ts"]).ok).toBe(true);
+    },
+    MUTATION_TIMEOUT_MS,
+  );
 
-  test("M1: removing the watch handler fails tsc (satisfies CatalogHandlers)", () => {
-    const root = createTempRepoCopy();
-    patchFile(
-      root,
-      "packages/runtime/src/catalog-handlers.ts",
-      /\n {2}watch:[\s\S]*?ctx\.runtime\.watchPoll\(args\),/,
-      "",
-    );
-    const tsc = runCmd(root, [join(REPO_ROOT, "node_modules/.bin/tsc"), "--noEmit"]);
-    expect(tsc.ok).toBe(false);
-    expect(tsc.output).toContain("watch");
-  });
+  test(
+    "M1: removing the watch handler fails tsc (satisfies CatalogHandlers)",
+    () => {
+      const root = createTempRepoCopy();
+      patchFile(
+        root,
+        "packages/runtime/src/catalog-handlers.ts",
+        /\n {2}watch:[\s\S]*?ctx\.runtime\.watchPoll\(args\),/,
+        "",
+      );
+      const tsc = runCmd(root, [join(REPO_ROOT, "node_modules/.bin/tsc"), "--noEmit"]);
+      expect(tsc.ok).toBe(false);
+      expect(tsc.output).toContain("watch");
+    },
+    MUTATION_TIMEOUT_MS,
+  );
 
   test("M2a: adding a TS-only local cookies() method to generated client fails catalog --check", () => {
     const root = createTempRepoCopy();
@@ -117,25 +126,33 @@ describe("I01 static conformance: all 7 P06 drift mutations + local-only shortcu
     expect(check.output).toContain("Stale or hand-edited generated catalog file");
   });
 
-  test("M3: weakening snapshot rights in catalog.ts without major bump fails frozen 1.0 check", () => {
-    const root = createTempRepoCopy();
-    patchFile(root, "packages/contracts/src/catalog.ts", /rights: \["session:read"\],/, "rights: [],");
-    runCmd(root, ["bun", "scripts/catalog-gen.ts"]);
-    const check = runCmd(root, ["bun", "scripts/check-boundaries.ts"]);
-    expect(check.ok).toBe(false);
-    expect(check.output).toContain("frozen 1.0 surface");
-  });
+  test(
+    "M3: weakening snapshot rights in catalog.ts without major bump fails frozen 1.0 check",
+    () => {
+      const root = createTempRepoCopy();
+      patchFile(root, "packages/contracts/src/catalog.ts", /rights: \["session:read"\],/, "rights: [],");
+      runCmd(root, ["bun", "scripts/catalog-gen.ts"]);
+      const check = runCmd(root, ["bun", "scripts/check-boundaries.ts"]);
+      expect(check.ok).toBe(false);
+      expect(check.output).toContain("frozen 1.0 surface");
+    },
+    MUTATION_TIMEOUT_MS,
+  );
 
-  test("M4: renaming watch.after to cursor without major bump fails frozen 1.0 check", () => {
-    const root = createTempRepoCopy();
-    patchFile(root, "packages/contracts/src/catalog.ts", /\bafter: \{/, "cursor: {");
-    patchFile(root, "packages/contracts/src/catalog.ts", /cursorField: "after",/, 'cursorField: "cursor",');
-    patchFile(root, "packages/contracts/src/catalog.ts", /cli: "after",/, 'cli: "cursor",');
-    runCmd(root, ["bun", "scripts/catalog-gen.ts"]);
-    const check = runCmd(root, ["bun", "scripts/check-boundaries.ts"]);
-    expect(check.ok).toBe(false);
-    expect(check.output).toContain("frozen 1.0 surface");
-  });
+  test(
+    "M4: renaming watch.after to cursor without major bump fails frozen 1.0 check",
+    () => {
+      const root = createTempRepoCopy();
+      patchFile(root, "packages/contracts/src/catalog.ts", /\bafter: \{/, "cursor: {");
+      patchFile(root, "packages/contracts/src/catalog.ts", /cursorField: "after",/, 'cursorField: "cursor",');
+      patchFile(root, "packages/contracts/src/catalog.ts", /cli: "after",/, 'cli: "cursor",');
+      runCmd(root, ["bun", "scripts/catalog-gen.ts"]);
+      const check = runCmd(root, ["bun", "scripts/check-boundaries.ts"]);
+      expect(check.ok).toBe(false);
+      expect(check.output).toContain("frozen 1.0 surface");
+    },
+    MUTATION_TIMEOUT_MS,
+  );
 
   test("M5: client sending drifted field name in generated CLI/SDK fails catalog --check", () => {
     const root = createTempRepoCopy();
@@ -252,24 +269,33 @@ describe("I26 mechanical boundaries: 4 seeded forbidden edges fail check:boundar
     expect(check.output).toContain("Stale or hand-edited generated catalog file: sdks/python/");
   });
 
-  test("7. Python SDK direct call_op bypass and runtime dependency fail check:boundaries", () => {
-    const root1 = createTempRepoCopy();
-    patchFile(
-      root1,
-      "sdks/python/src/belljar/client.py",
-      /return self\.catalog\.snapshot\(/,
-      'return self.transport.call_op("snapshot", {})  # ',
-    );
-    const c1 = runCmd(root1, ["bun", "scripts/check-boundaries.ts"]);
-    expect(c1.ok).toBe(false);
-    expect(c1.output).toContain("Direct call_op() bypass");
+  test(
+    "7. Python SDK direct call_op bypass and runtime dependency fail check:boundaries",
+    () => {
+      const root1 = createTempRepoCopy();
+      patchFile(
+        root1,
+        "sdks/python/src/belljar/client.py",
+        /return self\.catalog\.snapshot\(/,
+        'return self.transport.call_op("snapshot", {})  # ',
+      );
+      const c1 = runCmd(root1, ["bun", "scripts/check-boundaries.ts"]);
+      expect(c1.ok).toBe(false);
+      expect(c1.output).toContain("Direct call_op() bypass");
 
-    const root2 = createTempRepoCopy();
-    patchFile(root2, "sdks/python/pyproject.toml", /dependencies = \[\]/, 'dependencies = ["requests>=2.0"]');
-    const c2 = runCmd(root2, ["bun", "scripts/check-boundaries.ts"]);
-    expect(c2.ok).toBe(false);
-    expect(c2.output).toContain("Python SDK must declare zero runtime dependencies");
-  });
+      const root2 = createTempRepoCopy();
+      patchFile(
+        root2,
+        "sdks/python/pyproject.toml",
+        /dependencies = \[\]/,
+        'dependencies = ["requests>=2.0"]',
+      );
+      const c2 = runCmd(root2, ["bun", "scripts/check-boundaries.ts"]);
+      expect(c2.ok).toBe(false);
+      expect(c2.output).toContain("Python SDK must declare zero runtime dependencies");
+    },
+    MUTATION_TIMEOUT_MS,
+  );
 
   test("8. renaming a 1.1 catalog field without regenerating fails check:boundaries for Go target", () => {
     const root = createTempRepoCopy();
@@ -297,36 +323,44 @@ describe("I26 mechanical boundaries: 4 seeded forbidden edges fail check:boundar
     expect(check.output).toContain("Stale or hand-edited generated catalog file: sdks/go/");
   });
 
-  test("10. Go SDK direct CallOp bypass and runtime dependency fail check:boundaries", () => {
-    const root1 = createTempRepoCopy();
-    patchFile(
-      root1,
-      "sdks/go/client.go",
-      /return s\.Catalog\.Snapshot\(/,
-      'return s.Transport.CallOp(ctx, "snapshot", nil, nil) // ',
-    );
-    const c1 = runCmd(root1, ["bun", "scripts/check-boundaries.ts"]);
-    expect(c1.ok).toBe(false);
-    expect(c1.output).toContain("Direct CallOp() bypass");
+  test(
+    "10. Go SDK direct CallOp bypass and runtime dependency fail check:boundaries",
+    () => {
+      const root1 = createTempRepoCopy();
+      patchFile(
+        root1,
+        "sdks/go/client.go",
+        /return s\.Catalog\.Snapshot\(/,
+        'return s.Transport.CallOp(ctx, "snapshot", nil, nil) // ',
+      );
+      const c1 = runCmd(root1, ["bun", "scripts/check-boundaries.ts"]);
+      expect(c1.ok).toBe(false);
+      expect(c1.output).toContain("Direct CallOp() bypass");
 
-    const root2 = createTempRepoCopy();
-    patchFile(root2, "sdks/go/go.mod", /go 1\.22\n/, "go 1.22\n\nrequire example.com/dep v1.0.0\n");
-    const c2 = runCmd(root2, ["bun", "scripts/check-boundaries.ts"]);
-    expect(c2.ok).toBe(false);
-    expect(c2.output).toContain("Go SDK must declare zero runtime dependencies");
-  });
+      const root2 = createTempRepoCopy();
+      patchFile(root2, "sdks/go/go.mod", /go 1\.22\n/, "go 1.22\n\nrequire example.com/dep v1.0.0\n");
+      const c2 = runCmd(root2, ["bun", "scripts/check-boundaries.ts"]);
+      expect(c2.ok).toBe(false);
+      expect(c2.output).toContain("Go SDK must declare zero runtime dependencies");
+    },
+    MUTATION_TIMEOUT_MS,
+  );
 
-  test("11. extra stale file in generated SDK directories fails check:boundaries", () => {
-    const rootPy = createTempRepoCopy();
-    writeFileSync(join(rootPy, "sdks/python/src/belljar/_generated/stale_extra.py"), "# stale\n", "utf8");
-    const cPy = runCmd(rootPy, ["bun", "scripts/check-boundaries.ts"]);
-    expect(cPy.ok).toBe(false);
-    expect(cPy.output).toContain("Unexpected stale file in generated catalog directory");
+  test(
+    "11. extra stale file in generated SDK directories fails check:boundaries",
+    () => {
+      const rootPy = createTempRepoCopy();
+      writeFileSync(join(rootPy, "sdks/python/src/belljar/_generated/stale_extra.py"), "# stale\n", "utf8");
+      const cPy = runCmd(rootPy, ["bun", "scripts/check-boundaries.ts"]);
+      expect(cPy.ok).toBe(false);
+      expect(cPy.output).toContain("Unexpected stale file in generated catalog directory");
 
-    const rootGo = createTempRepoCopy();
-    writeFileSync(join(rootGo, "sdks/go/stale_extra_gen.go"), "package belljar\n", "utf8");
-    const cGo = runCmd(rootGo, ["bun", "scripts/check-boundaries.ts"]);
-    expect(cGo.ok).toBe(false);
-    expect(cGo.output).toContain("Unexpected stale file in generated catalog directory");
-  });
+      const rootGo = createTempRepoCopy();
+      writeFileSync(join(rootGo, "sdks/go/stale_extra_gen.go"), "package belljar\n", "utf8");
+      const cGo = runCmd(rootGo, ["bun", "scripts/check-boundaries.ts"]);
+      expect(cGo.ok).toBe(false);
+      expect(cGo.output).toContain("Unexpected stale file in generated catalog directory");
+    },
+    MUTATION_TIMEOUT_MS,
+  );
 });

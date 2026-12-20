@@ -4,7 +4,17 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
@@ -48,12 +58,26 @@ async function seedMockChromeProfile(
   urls: readonly string[],
   hostRules: string,
 ): Promise<void> {
+  // On Linux, Chrome persists session cookies (is_persistent=0) to Default/Cookies only when
+  // restore_on_startup=1 ("Continue where you left off"); macOS persists them unconditionally.
+  const defDir = join(userDataDir, "Default");
+  mkdirSync(defDir, { recursive: true });
+  const prefsPath = join(defDir, "Preferences");
+  if (!existsSync(prefsPath)) {
+    writeFileSync(prefsPath, JSON.stringify({ session: { restore_on_startup: 1 } }));
+  }
+  const keychainFlags =
+    process.platform === "darwin"
+      ? ["--use-mock-keychain"]
+      : process.platform === "linux"
+        ? ["--password-store=basic"]
+        : [];
   for (const url of urls) {
     const child = spawn(
       chromePath,
       [
         "--headless=new",
-        "--use-mock-keychain",
+        ...keychainFlags,
         `--user-data-dir=${userDataDir}`,
         "--no-first-run",
         "--no-default-browser-check",
@@ -390,6 +414,25 @@ describe("cookie-import domain filtering and conflict merge", () => {
         chmodSync(defDir, 0o755);
       }
       expect(hashDirectoryTree(dir)).toEqual(beforeReadOnly);
+
+      // Part 4: Plain filesystem path with URI-special characters (? and #) succeeds without SQLITE_OPEN_URI.
+      const specialDir = join(dir, "prof?q=1#frag");
+      const specialDef = join(specialDir, "Default");
+      mkdirSync(specialDef, { recursive: true });
+      const specialDb = new Database(join(specialDef, "Cookies"));
+      specialDb.run(
+        "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, samesite INTEGER, is_persistent INTEGER, encrypted_value BLOB)",
+      );
+      specialDb
+        .prepare("INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run("fixture.test", "special_path", "ok_uri_free", "/", futureUs, 0, 1, 1, 1, null);
+      specialDb.close();
+      const specialRead = await readChromeCookies({
+        fromChromeDir: specialDir,
+        domains: ["fixture.test"],
+        nowMs,
+      });
+      expect(specialRead.cookies.map((c) => `${c.name}=${c.value}`)).toEqual(["special_path=ok_uri_free"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
