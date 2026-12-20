@@ -1,346 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, unlinkSync } from "node:fs";
 import net from "node:net";
 import type { RenderProfile } from "@belljar/contracts";
 import type { CdpTransport } from "@belljar/engine";
+import type * as GuestMessages from "./guest-messages.ts";
+import {
+  dialVsockPort5001Once,
+  GUEST_INIT_PROTOCOL,
+  GuestRebindError,
+  type LineBufferedSocket,
+  VmgenidReseedError,
+  VSOCK_EGRESS_PORT,
+} from "./vsock-transport.ts";
 
-export const VSOCK_CONTROL_PORT = 5001;
-export const VSOCK_EGRESS_PORT = 5002;
-export const GUEST_INIT_PROTOCOL = "belljar-guest-v1";
-const MAX_CONTROL_FRAME_BYTES = 2 * 1024 * 1024;
-
-export class VmgenidReseedError extends Error {
-  readonly code = "VMGENID_RESEED_REQUIRED";
-  readonly leaseId: string;
-  readonly vmgenidForkCount: number;
-  readonly crngReseeded: boolean;
-
-  constructor(leaseId: string, vmgenidForkCount: number, crngReseeded: boolean, detail?: string) {
-    super(
-      detail ??
-        `Snapshot restore for lease ${leaseId} failed VMGenID/CRNG reseed gate (forkCount=${vmgenidForkCount}, crngReseeded=${crngReseeded})`,
-    );
-    this.name = "VmgenidReseedError";
-    this.leaseId = leaseId;
-    this.vmgenidForkCount = vmgenidForkCount;
-    this.crngReseeded = crngReseeded;
-  }
-}
-
-export class GuestRebindError extends Error {
-  readonly code = "GUEST_REBIND_FAILED";
-  readonly reason: string;
-
-  constructor(reason: string, detail: string) {
-    super(`Guest rebind failed (${reason}): ${detail}`);
-    this.name = "GuestRebindError";
-    this.reason = reason;
-  }
-}
-
-export interface GuestReadyMessage {
-  type: "GUEST_READY";
-  protocol: string;
-  state: "UNBOUND";
-  vmgenidForkCount: number;
-  crngReseeded: boolean;
-  nicCount: number;
-  chromePageCacheWarm?: boolean;
-  chromePrewarmed?: boolean;
-  preattachedReady?: boolean;
-  chromeReady?: boolean;
-  chromeVersion?: string;
-  chromeDigest?: string;
-  /** The guest understands `PREWARM` (launch a sealed Chrome on about:blank before any BIND). */
-  prewarmCapable?: boolean;
-}
-
-export interface GuestBindRequest {
-  type: "BIND";
-  protocol: string;
-  leaseId: string;
-  generation: number;
-  nonce: string;
-  imageDigest: string;
-  policyDigest: string;
-  hostTimeMs: number;
-  entropyHex: string;
-  requireVmgenidReseed: boolean;
-  renderProfile: RenderProfile;
-  userAgent?: string;
-  chromeScreenInfo?: string;
-  chromeWindowSize?: string;
-  chromeWindowPosition?: string;
-  chromeLocale?: string;
-  chromeAcceptLanguages?: string;
-  chromeTimeZone?: string;
-}
-
-export interface GuestBoundReceipt {
-  type: "BOUND";
-  protocol: string;
-  leaseId: string;
-  generation: number;
-  nonce: string;
-  imageDigest: string;
-  engineDigest: string;
-  engineVersion: string;
-  runtimeInstanceId: string;
-  vmgenidForkCount: number;
-  crngReseeded: boolean;
-  nicCount: number;
-  chromeReady: boolean;
-  chromePrewarmed?: boolean;
-  chromePid?: number;
-  preattachedTargetId?: string;
-  preattachedSessionId?: string;
-  /** The guest wall clock agrees with `hostTimeMs` (stepped with `clock_settime` when it lagged). */
-  clockSynced?: boolean;
-  /** `hostTimeMs` minus the guest wall clock before any correction. */
-  clockSkewMs?: number;
-  /** Guest-measured Chrome fork+exec to first `Browser.getVersion` reply (absent on older guests). */
-  chromeLaunchMs?: number;
-}
-
-/** Unbound-pool warmup: reseed the CRNG, set the clock, then launch Chrome on about:blank with egress sealed. */
-export interface GuestPrewarmRequest {
-  type: "PREWARM";
-  protocol: string;
-  hostTimeMs: number;
-  entropyHex: string;
-  userAgent?: string;
-}
-
-export interface GuestPrewarmedReceipt {
-  type: "PREWARMED";
-  protocol: string;
-  vmgenidForkCount: number;
-  crngReseeded: boolean;
-  chromeReady: boolean;
-  preattachedReady: boolean;
-  clockSynced?: boolean;
-  clockSkewMs?: number;
-  /** Guest-measured Chrome launch and blank-target preattach round trips (absent on older guests). */
-  chromeLaunchMs?: number;
-  preattachMs?: number;
-  error?: string;
-}
-
-export interface GuestErrorFrame {
-  type: "ERROR";
-  code: string;
-  message: string;
-}
-
-class LineBufferedSocket {
-  readonly socket: net.Socket;
-  private buffer: Buffer = Buffer.alloc(0);
-  private readonly lineQueue: string[] = [];
-  private readonly waiters: Array<{
-    resolve: (line: string) => void;
-    reject: (err: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
-  }> = [];
-  private closed = false;
-  private closeError: Error | null = null;
-  private streamHandler: ((line: string) => void) | null = null;
-  private readonly closeHandlers = new Set<() => void>();
-
-  constructor(socket: net.Socket) {
-    this.socket = socket;
-    socket.on("data", (chunk: Buffer) => this.onData(chunk));
-    socket.on("close", () => this.onClose(new Error("vsock control connection closed")));
-    socket.on("end", () => this.onClose(new Error("vsock control connection ended")));
-    socket.on("error", (err) => this.onClose(err));
-  }
-
-  private onData(chunk: Buffer): void {
-    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
-    if (this.buffer.length > MAX_CONTROL_FRAME_BYTES) {
-      this.socket.destroy(new Error(`vsock control frame exceeded ${MAX_CONTROL_FRAME_BYTES} bytes`));
-      return;
-    }
-    let nl = this.buffer.indexOf(0x0a);
-    while (nl !== -1) {
-      const line = this.buffer.subarray(0, nl).toString("utf8").replace(/\r$/, "");
-      this.buffer = this.buffer.subarray(nl + 1);
-      const waiter = this.waiters.shift();
-      if (waiter) {
-        clearTimeout(waiter.timer);
-        waiter.resolve(line);
-      } else if (this.streamHandler) {
-        this.streamHandler(line);
-      } else {
-        this.lineQueue.push(line);
-      }
-      nl = this.buffer.indexOf(0x0a);
-    }
-  }
-
-  private onClose(err: Error): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.closeError = err;
-    for (;;) {
-      const waiter = this.waiters.shift();
-      if (!waiter) break;
-      clearTimeout(waiter.timer);
-      waiter.reject(err);
-    }
-    for (const handler of this.closeHandlers) handler();
-    this.closeHandlers.clear();
-  }
-
-  readLine(timeoutMs: number): Promise<string> {
-    const queued = this.lineQueue.shift();
-    if (queued !== undefined) {
-      return Promise.resolve(queued);
-    }
-    if (this.closed) {
-      return Promise.reject(this.closeError ?? new Error("vsock control closed"));
-    }
-    return new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = this.waiters.findIndex((w) => w.resolve === resolve);
-        if (idx !== -1) this.waiters.splice(idx, 1);
-        reject(new Error(`Timed out after ${timeoutMs}ms waiting for vsock line`));
-      }, timeoutMs);
-      this.waiters.push({ resolve, reject, timer });
-    });
-  }
-
-  writeLine(line: string): void {
-    if (this.closed) {
-      throw new Error("vsock control socket is closed");
-    }
-    const byteLen = Buffer.byteLength(line, "utf8");
-    if (byteLen > MAX_CONTROL_FRAME_BYTES) {
-      throw new Error(`vsock control write exceeded ${MAX_CONTROL_FRAME_BYTES} bytes`);
-    }
-    this.socket.write(`${line}\n`);
-  }
-
-  toCdpTransport(): CdpTransport {
-    return {
-      send: (payload: string) => {
-        this.writeLine(payload);
-      },
-      onMessage: (handler: (payload: string) => void) => {
-        this.streamHandler = handler;
-        for (;;) {
-          const queued = this.lineQueue.shift();
-          if (queued === undefined) break;
-          if (queued.length > 0) handler(queued);
-        }
-      },
-      onClose: (handler: () => void) => {
-        if (this.closed) {
-          handler();
-          return;
-        }
-        this.closeHandlers.add(handler);
-      },
-      close: () => {
-        this.destroy();
-      },
-    };
-  }
-
-  destroy(): void {
-    if (!this.socket.destroyed) {
-      this.socket.destroy();
-    }
-  }
-}
+export type {
+  GuestBindRequest,
+  GuestBoundReceipt,
+  GuestErrorFrame,
+  GuestPrewarmedReceipt,
+  GuestPrewarmRequest,
+  GuestReadyMessage,
+} from "./guest-messages.ts";
+export { GUEST_INIT_PROTOCOL, GuestRebindError } from "./vsock-transport.ts";
 
 export interface VsockControlSession {
-  readonly ready: GuestReadyMessage;
+  readonly ready: GuestMessages.GuestReadyMessage;
   readonly vsockAck: string;
   readonly handshakeMs: number;
-  bind(params: {
-    leaseId: string;
-    generation: number;
-    imageDigest: string;
-    expectedChromeDigest: string;
-    policyDigest: string;
-    requireVmgenidReseed: boolean;
-    renderProfile: RenderProfile;
-    userAgent?: string;
-    chromeScreenInfo?: string;
-    chromeWindowSize?: string;
-    chromeWindowPosition?: string;
-    chromeLocale?: string;
-    chromeAcceptLanguages?: string;
-    chromeTimeZone?: string;
-    expectedNicCount?: number;
-    timeoutMs: number;
-  }): Promise<{ bound: GuestBoundReceipt; transport: CdpTransport; rebindMs: number }>;
+  bind(
+    params: GuestMessages.GuestLaunchFields & {
+      leaseId: string;
+      generation: number;
+      imageDigest: string;
+      expectedChromeDigest: string;
+      policyDigest: string;
+      requireVmgenidReseed: boolean;
+      renderProfile: RenderProfile;
+      expectedNicCount?: number;
+      timeoutMs: number;
+    },
+  ): Promise<{ bound: GuestMessages.GuestBoundReceipt; transport: CdpTransport; rebindMs: number }>;
   /**
    * Warms an UNBOUND pool VM restored from the shared base snapshot. Fails closed unless the guest proves a
    * CRNG reseed and a live Chrome: that Chrome is born after the reseed, so no tenant shares RNG state.
    */
-  prewarm(params: { userAgent?: string; timeoutMs: number }): Promise<GuestPrewarmedReceipt>;
+  prewarm(params: { userAgent?: string; timeoutMs: number }): Promise<GuestMessages.GuestPrewarmedReceipt>;
   close(): void;
-}
-
-async function dialVsockPort5001Once(
-  vsockUdsPath: string,
-  timeoutMs: number,
-  expectedNicCount: number,
-): Promise<{ buffered: LineBufferedSocket; vsockAck: string; ready: GuestReadyMessage }> {
-  const socket = net.createConnection({ path: vsockUdsPath });
-  const buffered = new LineBufferedSocket(socket);
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        socket.destroy();
-        reject(new Error(`Timed out connecting to vsock UDS ${vsockUdsPath}`));
-      }, timeoutMs);
-      socket.once("connect", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      socket.once("error", (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-    });
-
-    buffered.writeLine(`CONNECT ${VSOCK_CONTROL_PORT}`);
-    const ackLine = await buffered.readLine(timeoutMs);
-    if (!ackLine.startsWith("OK ")) {
-      throw new GuestRebindError("vsock_connect_rejected", `expected "OK <port>", got "${ackLine}"`);
-    }
-
-    const readyLine = await buffered.readLine(timeoutMs);
-    const parsed = JSON.parse(readyLine) as GuestReadyMessage | GuestErrorFrame;
-    if (parsed.type === "ERROR") {
-      throw new GuestRebindError(parsed.code, parsed.message);
-    }
-    if (parsed.type !== "GUEST_READY" || parsed.state !== "UNBOUND") {
-      throw new GuestRebindError("invalid_ready_frame", `expected UNBOUND guest, got: ${readyLine}`);
-    }
-    if (parsed.protocol !== GUEST_INIT_PROTOCOL) {
-      throw new GuestRebindError(
-        "protocol_mismatch",
-        `expected ${GUEST_INIT_PROTOCOL}, got ${parsed.protocol}`,
-      );
-    }
-    if (parsed.nicCount !== expectedNicCount) {
-      throw new GuestRebindError(
-        expectedNicCount === 0 ? "nic_present" : "nic_count_mismatch",
-        expectedNicCount === 0
-          ? `NIC-less invariant violated (nicCount=${parsed.nicCount})`
-          : `Expected nicCount=${expectedNicCount}, got nicCount=${parsed.nicCount}`,
-      );
-    }
-    return { buffered, vsockAck: ackLine, ready: parsed };
-  } catch (error) {
-    buffered.destroy();
-    throw error;
-  }
 }
 
 export async function connectVsockControl(
@@ -370,150 +77,7 @@ export async function connectVsockControl(
       );
       const handshakeMs = Math.max(1, Math.round(performance.now() - started));
 
-      return {
-        ready,
-        vsockAck,
-        handshakeMs,
-        async prewarm(params) {
-          const req: GuestPrewarmRequest = {
-            type: "PREWARM",
-            protocol: GUEST_INIT_PROTOCOL,
-            hostTimeMs: Date.now(),
-            entropyHex: randomBytes(32).toString("hex"),
-            ...(params.userAgent ? { userAgent: params.userAgent } : {}),
-          };
-          buffered.writeLine(JSON.stringify(req));
-          const replyLine = await buffered.readLine(params.timeoutMs);
-          const reply = JSON.parse(replyLine) as GuestPrewarmedReceipt | GuestErrorFrame;
-          const fail = (error: Error): never => {
-            buffered.destroy();
-            throw error;
-          };
-          if (reply.type === "ERROR") return fail(new GuestRebindError(reply.code, reply.message));
-          if (reply.type !== "PREWARMED" || reply.protocol !== GUEST_INIT_PROTOCOL) {
-            return fail(
-              new GuestRebindError("invalid_prewarmed_frame", `expected PREWARMED, got ${replyLine}`),
-            );
-          }
-          if (!reply.crngReseeded || reply.vmgenidForkCount < 1) {
-            return fail(new VmgenidReseedError("prewarm", reply.vmgenidForkCount, reply.crngReseeded));
-          }
-          if (!reply.chromeReady) {
-            return fail(
-              new GuestRebindError("chrome_not_ready", `guest PREWARM failed: ${reply.error ?? "unknown"}`),
-            );
-          }
-          return reply;
-        },
-        async bind(params) {
-          const rebindStart = performance.now();
-          const nonce = randomBytes(24).toString("hex");
-          const entropyHex = randomBytes(32).toString("hex");
-          const req: GuestBindRequest = {
-            type: "BIND",
-            protocol: GUEST_INIT_PROTOCOL,
-            leaseId: params.leaseId,
-            generation: params.generation,
-            nonce,
-            imageDigest: params.imageDigest,
-            policyDigest: params.policyDigest,
-            hostTimeMs: Date.now(),
-            entropyHex,
-            requireVmgenidReseed: params.requireVmgenidReseed,
-            renderProfile: params.renderProfile,
-            ...(params.userAgent ? { userAgent: params.userAgent } : {}),
-            ...(params.chromeScreenInfo ? { chromeScreenInfo: params.chromeScreenInfo } : {}),
-            ...(params.chromeWindowSize ? { chromeWindowSize: params.chromeWindowSize } : {}),
-            ...(params.chromeWindowPosition ? { chromeWindowPosition: params.chromeWindowPosition } : {}),
-            ...(params.chromeLocale ? { chromeLocale: params.chromeLocale } : {}),
-            ...(params.chromeAcceptLanguages ? { chromeAcceptLanguages: params.chromeAcceptLanguages } : {}),
-            ...(params.chromeTimeZone ? { chromeTimeZone: params.chromeTimeZone } : {}),
-          };
-
-          buffered.writeLine(JSON.stringify(req));
-          const replyLine = await buffered.readLine(params.timeoutMs);
-          const reply = JSON.parse(replyLine) as GuestBoundReceipt | GuestErrorFrame;
-
-          if (reply.type === "ERROR") {
-            buffered.destroy();
-            if (reply.code === "VMGENID_RESEED_REQUIRED") {
-              throw new VmgenidReseedError(
-                params.leaseId,
-                ready.vmgenidForkCount,
-                ready.crngReseeded,
-                reply.message,
-              );
-            }
-            throw new GuestRebindError(reply.code, reply.message);
-          }
-
-          if (reply.type !== "BOUND") {
-            buffered.destroy();
-            throw new GuestRebindError("invalid_bound_frame", `expected BOUND, got ${replyLine}`);
-          }
-          if (reply.protocol !== GUEST_INIT_PROTOCOL) {
-            buffered.destroy();
-            throw new GuestRebindError("protocol_mismatch", `guest replied protocol ${reply.protocol}`);
-          }
-          if (reply.leaseId !== params.leaseId) {
-            buffered.destroy();
-            throw new GuestRebindError(
-              "lease_id_mismatch",
-              `expected ${params.leaseId}, got ${reply.leaseId}`,
-            );
-          }
-          if (reply.generation !== params.generation) {
-            buffered.destroy();
-            throw new GuestRebindError(
-              "generation_mismatch",
-              `expected generation ${params.generation}, got ${reply.generation}`,
-            );
-          }
-          if (reply.nonce !== nonce) {
-            buffered.destroy();
-            throw new GuestRebindError("nonce_mismatch", "guest BOUND nonce did not match host challenge");
-          }
-          if (reply.imageDigest !== params.imageDigest) {
-            buffered.destroy();
-            throw new GuestRebindError(
-              "image_digest_mismatch",
-              `expected ${params.imageDigest}, got ${reply.imageDigest}`,
-            );
-          }
-          if (reply.engineDigest !== params.expectedChromeDigest) {
-            buffered.destroy();
-            throw new GuestRebindError(
-              "chrome_digest_mismatch",
-              `expected ${params.expectedChromeDigest}, got ${reply.engineDigest}`,
-            );
-          }
-          const bindExpectedNicCount = params.expectedNicCount ?? expectedNicCount;
-          if (reply.nicCount !== bindExpectedNicCount) {
-            buffered.destroy();
-            throw new GuestRebindError(
-              bindExpectedNicCount === 0 ? "nic_present" : "nic_count_mismatch",
-              `guest reported nicCount=${reply.nicCount} (expected ${bindExpectedNicCount})`,
-            );
-          }
-          if (params.requireVmgenidReseed && (!reply.crngReseeded || reply.vmgenidForkCount < 1)) {
-            buffered.destroy();
-            throw new VmgenidReseedError(params.leaseId, reply.vmgenidForkCount, reply.crngReseeded);
-          }
-          if (!reply.chromeReady) {
-            buffered.destroy();
-            throw new GuestRebindError("chrome_not_ready", "guest reported chromeReady=false after BIND");
-          }
-
-          return {
-            bound: reply,
-            transport: buffered.toCdpTransport(),
-            rebindMs: Math.max(1, Math.round(performance.now() - rebindStart)),
-          };
-        },
-        close() {
-          buffered.destroy();
-        },
-      };
+      return createControlSession(ready, vsockAck, handshakeMs, buffered, expectedNicCount);
     } catch (error) {
       lastError = error;
       if (error instanceof GuestRebindError && error.reason !== "vsock_connect_rejected") {
@@ -618,12 +182,19 @@ export class VsockEgressListener {
     guestSocket.pipe(brokerSocket);
     brokerSocket.pipe(guestSocket);
 
-    guestSocket.once("close", () => {
-      if (!brokerSocket.destroyed) brokerSocket.destroy();
-    });
-    brokerSocket.once("close", () => {
-      if (!guestSocket.destroyed) guestSocket.destroy();
-    });
+    const teardownPeer = (peer: net.Socket, force: boolean): void => {
+      if (peer.destroyed) return;
+      if (force) {
+        peer.destroy();
+      } else if (!peer.writableEnded) {
+        peer.end();
+      }
+    };
+    guestSocket.once("error", () => teardownPeer(brokerSocket, true));
+    brokerSocket.once("error", () => teardownPeer(guestSocket, true));
+    // Clean close must half-close (end) so buffered responses (>256 KiB) flush over vsock before FIN.
+    guestSocket.once("close", (hadError) => teardownPeer(brokerSocket, hadError));
+    brokerSocket.once("close", (hadError) => teardownPeer(guestSocket, hadError));
   }
 
   async close(): Promise<void> {
@@ -639,4 +210,148 @@ export class VsockEgressListener {
       }
     }
   }
+}
+
+function createControlSession(
+  ready: GuestMessages.GuestReadyMessage,
+  vsockAck: string,
+  handshakeMs: number,
+  buffered: LineBufferedSocket,
+  expectedNicCount: number,
+): VsockControlSession {
+  return {
+    ready,
+    vsockAck,
+    handshakeMs,
+    async prewarm(params) {
+      const req: GuestMessages.GuestPrewarmRequest = {
+        type: "PREWARM",
+        protocol: GUEST_INIT_PROTOCOL,
+        hostTimeMs: Date.now(),
+        entropyHex: randomBytes(32).toString("hex"),
+        userAgent: params.userAgent || undefined,
+      };
+      buffered.writeLine(JSON.stringify(req));
+      const replyLine = await buffered.readLine(params.timeoutMs);
+      const reply = JSON.parse(replyLine) as
+        | GuestMessages.GuestPrewarmedReceipt
+        | GuestMessages.GuestErrorFrame;
+      const fail = (error: Error): never => {
+        buffered.destroy();
+        throw error;
+      };
+      if (reply.type === "ERROR") return fail(new GuestRebindError(reply.code, reply.message));
+      if (reply.type !== "PREWARMED" || reply.protocol !== GUEST_INIT_PROTOCOL) {
+        return fail(new GuestRebindError("invalid_prewarmed_frame", `expected PREWARMED, got ${replyLine}`));
+      }
+      if (!reply.crngReseeded || reply.vmgenidForkCount < 1) {
+        return fail(new VmgenidReseedError("prewarm", reply.vmgenidForkCount, reply.crngReseeded));
+      }
+      if (!reply.chromeReady) {
+        return fail(
+          new GuestRebindError("chrome_not_ready", `guest PREWARM failed: ${reply.error ?? "unknown"}`),
+        );
+      }
+      return reply;
+    },
+    async bind(params) {
+      const rebindStart = performance.now();
+      const nonce = randomBytes(24).toString("hex");
+      const entropyHex = randomBytes(32).toString("hex");
+      const {
+        expectedChromeDigest: _digest,
+        expectedNicCount: _nics,
+        timeoutMs: _timeout,
+        ...fields
+      } = params;
+      const req: GuestMessages.GuestBindRequest = {
+        type: "BIND",
+        protocol: GUEST_INIT_PROTOCOL,
+        nonce,
+        hostTimeMs: Date.now(),
+        entropyHex,
+        ...fields,
+      };
+
+      buffered.writeLine(JSON.stringify(req));
+      const replyLine = await buffered.readLine(params.timeoutMs);
+      const reply = JSON.parse(replyLine) as GuestMessages.GuestBoundReceipt | GuestMessages.GuestErrorFrame;
+
+      if (reply.type === "ERROR") {
+        buffered.destroy();
+        if (reply.code === "VMGENID_RESEED_REQUIRED") {
+          throw new VmgenidReseedError(
+            params.leaseId,
+            ready.vmgenidForkCount,
+            ready.crngReseeded,
+            reply.message,
+          );
+        }
+        throw new GuestRebindError(reply.code, reply.message);
+      }
+
+      if (reply.type !== "BOUND") {
+        buffered.destroy();
+        throw new GuestRebindError("invalid_bound_frame", `expected BOUND, got ${replyLine}`);
+      }
+      if (reply.protocol !== GUEST_INIT_PROTOCOL) {
+        buffered.destroy();
+        throw new GuestRebindError("protocol_mismatch", `guest replied protocol ${reply.protocol}`);
+      }
+      if (reply.leaseId !== params.leaseId) {
+        buffered.destroy();
+        throw new GuestRebindError("lease_id_mismatch", `expected ${params.leaseId}, got ${reply.leaseId}`);
+      }
+      if (reply.generation !== params.generation) {
+        buffered.destroy();
+        throw new GuestRebindError(
+          "generation_mismatch",
+          `expected generation ${params.generation}, got ${reply.generation}`,
+        );
+      }
+      if (reply.nonce !== nonce) {
+        buffered.destroy();
+        throw new GuestRebindError("nonce_mismatch", "guest BOUND nonce did not match host challenge");
+      }
+      if (reply.imageDigest !== params.imageDigest) {
+        buffered.destroy();
+        throw new GuestRebindError(
+          "image_digest_mismatch",
+          `expected ${params.imageDigest}, got ${reply.imageDigest}`,
+        );
+      }
+      if (reply.engineDigest !== params.expectedChromeDigest) {
+        buffered.destroy();
+        throw new GuestRebindError(
+          "chrome_digest_mismatch",
+          `expected ${params.expectedChromeDigest}, got ${reply.engineDigest}`,
+        );
+      }
+      const bindExpectedNicCount = params.expectedNicCount ?? expectedNicCount;
+      if (reply.nicCount !== bindExpectedNicCount) {
+        buffered.destroy();
+        throw new GuestRebindError(
+          bindExpectedNicCount === 0 ? "nic_present" : "nic_count_mismatch",
+          `guest reported nicCount=${reply.nicCount} (expected ${bindExpectedNicCount})`,
+        );
+      }
+      if (params.requireVmgenidReseed && (!reply.crngReseeded || reply.vmgenidForkCount < 1)) {
+        buffered.destroy();
+        throw new VmgenidReseedError(params.leaseId, reply.vmgenidForkCount, reply.crngReseeded);
+      }
+      if (!reply.chromeReady) {
+        buffered.destroy();
+        throw new GuestRebindError("chrome_not_ready", "guest reported chromeReady=false after BIND");
+      }
+
+      return {
+        bound: reply,
+        transport: buffered.toCdpTransport(),
+        rebindMs: Math.max(1, Math.round(performance.now() - rebindStart)),
+      };
+    },
+    close() {
+      buffered.destroy();
+    },
+  };
 }

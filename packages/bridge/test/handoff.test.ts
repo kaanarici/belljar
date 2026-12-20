@@ -739,6 +739,7 @@ describe("packages/bridge visible human handoff server", () => {
       await control.navigate(`${fixtureOrigin}/private-path`, { waitUntil: "load" });
 
       let viewHtmlA = "";
+      let viewCspA = "";
       const handoffA = await createHandoffServer({
         control,
         leaseId: lease.leaseId,
@@ -752,6 +753,7 @@ describe("packages/bridge visible human handoff server", () => {
       try {
         const viewResA = await fetch(`${handoffA.url}/view`);
         expect(viewResA.status).toBe(200);
+        viewCspA = viewResA.headers.get("content-security-policy") ?? "";
         viewHtmlA = await viewResA.text();
 
         expect(viewHtmlA).not.toContain(String(handoffA.expiresAtMs));
@@ -808,10 +810,33 @@ describe("packages/bridge visible human handoff server", () => {
       try {
         const viewResB = await fetch(`${handoffB.url}/view`);
         expect(viewResB.status).toBe(200);
+        const viewCspB = viewResB.headers.get("content-security-policy") ?? "";
         const viewHtmlB = await viewResB.text();
 
-        // /view MUST be a 100% static generic HTML shell (byte-for-byte identical across distinct sessions)
-        expect(viewHtmlA).toBe(viewHtmlB);
+        // /view MUST enforce nonce-based CSP (zero 'unsafe-inline'), use distinct nonces per response,
+        // and stay a 100% static generic HTML shell (byte-for-byte identical once nonces are normalized).
+        const extractCspNonce = (csp: string): string => {
+          expect(csp).not.toContain("'unsafe-inline'");
+          const scriptNonce = csp.match(/script-src 'nonce-([^']+)'/)?.[1] ?? "";
+          const styleNonce = csp.match(/style-src 'nonce-([^']+)'/)?.[1] ?? "";
+          expect(scriptNonce.length).toBeGreaterThan(0);
+          expect(styleNonce).toBe(scriptNonce);
+          return scriptNonce;
+        };
+        const extractHtmlNonces = (html: string): string[] =>
+          [...html.matchAll(/\bnonce="([^"]+)"/g)].map((m) => m[1] ?? "");
+
+        const nonceA = extractCspNonce(viewCspA);
+        const nonceB = extractCspNonce(viewCspB);
+        expect(nonceA).not.toBe(nonceB);
+        const htmlNoncesA = extractHtmlNonces(viewHtmlA);
+        const htmlNoncesB = extractHtmlNonces(viewHtmlB);
+        expect(htmlNoncesA.length).toBeGreaterThanOrEqual(2);
+        expect(htmlNoncesA.every((n) => n === nonceA)).toBe(true);
+        expect(htmlNoncesB.length).toBeGreaterThanOrEqual(2);
+        expect(htmlNoncesB.every((n) => n === nonceB)).toBe(true);
+        const normalizeNonce = (html: string) => html.replace(/\bnonce="[^"]+"/g, 'nonce="NONCE"');
+        expect(normalizeNonce(viewHtmlA)).toBe(normalizeNonce(viewHtmlB));
         expect(viewHtmlB).not.toContain(String(handoffB.expiresAtMs));
 
         const statusResB = await fetch(handoffB.statusUrl, {

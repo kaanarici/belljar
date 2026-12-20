@@ -39,8 +39,6 @@ gcc -O2 -Wall -Wextra -Werror packages/sandbox/guest/init.c -o /tmp/belljar-init
 gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o /tmp/belljar-prewarm-cache
 ```
 
-`bun run ci:boat` is for maintainers. It runs all of the above on Ubuntu 24.04 in a paid Boat.dev sandbox and needs a Boat account. You don't need it to contribute.
-
 ## Rules every change keeps
 
 1. **Deny-by-default egress.** Never weaken the private, loopback, link-local or metadata address checks, even under `allow: ["*"]` or `allowPublicInternet: true`.
@@ -48,3 +46,7 @@ gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o /tmp/bell
 3. **No leaked processes.** Every test, eval and benchmark must leave no Chrome or VMM processes behind.
 4. **Keep failures in benchmarks.** Never drop failed or timed-out runs from denominators or percentiles.
 5. **No secrets on argv or disk.** Router and daemon secrets come from `0600` files or environment variables. Intent stores keep non-secret metadata only, never `owner.token`.
+
+## Release decisions
+
+Use the [release review](docs/RELEASE.md) after a major change. The automated suite runs all stages and returns failure if any stage fails. Keep its full output alongside independent product, engineering and architecture evidence.

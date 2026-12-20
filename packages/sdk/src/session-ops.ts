@@ -1,62 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { randomUUID } from "node:crypto";
+import { mkdirSync, renameSync, rmSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { dirname } from "node:path";
+import { debuglog } from "node:util";
+import type * as Contracts from "@belljar/contracts";
 import {
-  type ActionRefusalReason,
-  type ActionStep,
-  type ActOptions,
-  type ActReceipt,
   attachSnapshotHelpers,
-  type BatchActionReceipt,
-  type BatchRunOptions,
-  type CapturedApiExchange,
-  type DownloadReceipt,
-  type EgressMeteringStats,
+  CATALOG_VERSION,
+  type CatalogInputMap,
+  type CatalogOpName,
+  type CatalogOutputMap,
+  type CatalogTransport,
   EgressRefusedError,
-  type ExportedApiSpec,
-  type FlightTrace,
-  type HandoffDetection,
-  type HandoffEvent,
-  type HandoffReason,
-  type HandoffState,
-  type JavaScriptDialogEvent,
-  type JavaScriptDialogPolicy,
-  type NavigateOptions,
-  type NavigateResult,
-  type NetworkReceipt,
-  type PageSnapshot,
-  type PortableSessionState,
-  type ProfileBundleData,
-  type RecordingManifest,
-  type ScreencastRecordingOptions,
-  type ScriptOptions,
-  type ScriptResult,
-  type SignedEvidenceReceipt,
-  type SnapshotOptions,
-  type TabInfo,
+  streamWatchCatalog,
+  toWireSnapshotOptions,
 } from "@belljar/contracts";
 import {
   ActionRefusalError,
   executeSandboxedScript,
   type HandoffController,
   type IssueReceiptOptions,
-  type RuntimeSession,
+  RECORDING_EXPORT_ERROR_CODES,
+  RecordingExportError,
   type SessionTraceHandle,
   type SessionTraceOptions,
   signPreparedReceiptEvidence,
   toWebMcpTools,
   type WatchEvent,
   type WatchOptions,
-  watchSession,
 } from "@belljar/runtime";
+import { CatalogClient } from "./generated/catalog-client.ts";
 import {
   type RemoteBrowserControl,
   RemoteHttpError,
   UnsupportedRemoteOperationError,
-} from "./remote-provider.ts";
+} from "./remote-control.ts";
+import { downloadRemoteFile, listRemoteDownloads, uploadRemoteFile } from "./remote-files.ts";
 
 export type SessionHandoff = Pick<
   HandoffController,
-  "state" | "events" | "detect" | "exportState" | "importState" | "pause" | "resume"
+  "state" | "events" | "detect" | "exportState" | "importState" | "pause" | "resume" | "cancel"
 >;
 
 export interface SessionOpsFacade {
@@ -66,183 +51,247 @@ export interface SessionOpsFacade {
   readonly humanInteractionSeq: number;
   readonly latestSnapshotId: number;
   readonly isNetworkDomainEnabled: boolean;
-  goto(url: string, options?: NavigateOptions): Promise<NavigateResult>;
-  snapshot(options?: SnapshotOptions): Promise<PageSnapshot>;
-  dialogs(): JavaScriptDialogEvent[];
-  setDialogPolicy(policy: JavaScriptDialogPolicy): void;
+  goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult>;
+  snapshot(
+    options?: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput,
+  ): Promise<Contracts.PageSnapshot>;
+  watchPoll(options?: Contracts.WatchCatalogInput): Promise<Contracts.WatchCatalogResult>;
+  dialogs(): Contracts.JavaScriptDialogEvent[] | Promise<Contracts.JavaScriptDialogEvent[]>;
+  setDialogPolicy(
+    policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
+  ): Promise<void>;
+  /** Generation of an unspent one-shot dialog accept (`setDialogPolicy({ accept: true, once: true })`), or null. */
+  armedOneShotDialogGen(): number | null;
+  /** Reverts one-shot `gen` to dismiss if it is still unspent; never touches a persistent or newer policy. */
+  expireOneShotDialog(gen: number): Promise<void>;
   cookieHeader(url: string): Promise<string | undefined>;
   watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void>;
   startTraceRecording(options?: SessionTraceOptions): SessionTraceHandle;
-  tabs(): Promise<TabInfo[]>;
-  openTab(url?: string): Promise<TabInfo>;
-  switchTab(targetId: string): Promise<TabInfo>;
+  tabs(): Promise<Contracts.TabInfo[]>;
+  openTab(url?: string): Promise<Contracts.TabInfo>;
+  switchTab(targetId: string): Promise<Contracts.TabInfo>;
   closeTab(targetId: string): Promise<void>;
-  act(step: ActionStep, options?: ActOptions): Promise<ActReceipt>;
-  run(steps: readonly ActionStep[], options?: BatchRunOptions): Promise<BatchActionReceipt>;
-  script<T = unknown>(code: string, options?: ScriptOptions): Promise<ScriptResult<T>>;
-  receipts(): NetworkReceipt[];
-  egressMeteringStats(): EgressMeteringStats | null;
-  apiExchanges(): CapturedApiExchange[];
-  exportApiSpec(): Promise<ExportedApiSpec>;
-  detectHandoff(): Promise<HandoffDetection>;
+  act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt>;
+  run(
+    steps: readonly Contracts.ActionStep[],
+    options?: Contracts.BatchRunOptions,
+  ): Promise<Contracts.BatchActionReceipt>;
+  script<T = unknown>(code: string, options?: Contracts.ScriptOptions): Promise<Contracts.ScriptResult<T>>;
+  receipts(): Contracts.NetworkReceipt[];
+  egressMeteringStats(): Contracts.EgressMeteringStats | null;
+  apiExchanges(): Contracts.CapturedApiExchange[];
+  exportApiSpec(): Promise<Contracts.ExportedApiSpec>;
+  detectHandoff(): Promise<Contracts.HandoffDetection>;
   handoff(): SessionHandoff;
   enableDownloads(): Promise<string | null>;
-  waitForDownload(timeoutMs?: number): Promise<DownloadReceipt>;
-  downloads(): DownloadReceipt[];
+  waitForDownload(timeoutMs?: number): Promise<Contracts.DownloadReceipt>;
+  downloads(): Contracts.DownloadReceipt[];
+  listDownloads(): Promise<Contracts.LeaseDownloadEntry[]>;
+  downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile>;
+  uploadFile(filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt>;
+  pdf(options?: Contracts.PdfOptions): Promise<Contracts.PdfResult>;
   screenshot(): Promise<Uint8Array>;
-  startRecording(options?: ScreencastRecordingOptions): Promise<RecordingManifest>;
-  stopRecording(): Promise<RecordingManifest>;
-  exportRecording(destDir: string): RecordingManifest;
-  recordingManifest(): RecordingManifest;
-  issueSignedReceipt(options: IssueReceiptOptions): Promise<SignedEvidenceReceipt>;
-  flightTrace(): FlightTrace;
+  startRecording(options?: Contracts.ScreencastRecordingOptions): Promise<Contracts.RecordingManifest>;
+  stopRecording(): Promise<Contracts.RecordingManifest>;
+  exportRecording(destDir: string): Contracts.RecordingManifest;
+  recordingManifest(): Contracts.RecordingManifest;
+  recordingStatus(): Promise<Contracts.RecordingManifest>;
+  exportRecordingVideo(
+    destPath: string,
+    options?: Contracts.RecordingVideoOptions,
+  ): Promise<Contracts.RecordingVideoExport>;
+  issueSignedReceipt(options: IssueReceiptOptions): Promise<Contracts.SignedEvidenceReceipt>;
+  flightTrace(): Contracts.FlightTrace;
   captureProfileData(allowedOrigins?: readonly string[]): Promise<{
-    data: ProfileBundleData;
+    data: Contracts.ProfileBundleData;
     allowedOrigins: string[];
   }>;
-  restoreProfileData(data: ProfileBundleData, allowedOrigins?: readonly string[]): Promise<void>;
+  restoreProfileData(data: Contracts.ProfileBundleData, allowedOrigins?: readonly string[]): Promise<void>;
   recordHumanInteraction(seq?: number): number;
-  syncHumanInteractionSeq(seq: number): number;
-  setHumanHandoffActive(active: boolean): void;
   close(): Promise<void>;
 }
 
-export function createLocalSessionOps(runtime: RuntimeSession): SessionOpsFacade {
+function remoteHandoff(control: RemoteBrowserControl): SessionHandoff {
+  const value = async <K extends Contracts.OpName>(op: K, args: Contracts.OpMap[K]["args"], key?: string) =>
+    (await control.callOp(op, args, key)).value;
   return {
-    isRemote: false,
-    get downloadDirectory() {
-      return runtime.downloadDirectory;
+    get state() {
+      return control.meta.handoffState;
     },
-    get recordingDirectory() {
-      return runtime.recordingDirectory;
+    events: () => [...(control.meta.recentHandoffEvents ?? [])],
+    detect: () => value("handoffDetect", {}),
+    exportState: () => value("handoffExport", {}),
+    importState: async (state) => {
+      await value("handoffImport", { state }, randomUUID());
     },
-    get humanInteractionSeq() {
-      return runtime.humanInteractionSeq;
-    },
-    get latestSnapshotId() {
-      return runtime.latestSnapshotId;
-    },
-    get isNetworkDomainEnabled() {
-      return runtime.isNetworkDomainEnabled;
-    },
-    goto: (url, options) => runtime.goto(url, options),
-    snapshot: (options) => runtime.snapshot(options),
-    dialogs: () => runtime.dialogs(),
-    setDialogPolicy: (policy) => runtime.setDialogPolicy(policy),
-    cookieHeader: (url) => runtime.cookieHeader(url),
-    watch: (options) => runtime.watch(options),
-    startTraceRecording: (options) => runtime.startTraceRecording(options),
-    tabs: () => runtime.tabs(),
-    openTab: (url) => runtime.openTab(url),
-    switchTab: (targetId) => runtime.switchTab(targetId),
-    closeTab: (targetId) => runtime.closeTab(targetId),
-    act: (step, options) => runtime.act(step, options),
-    run: (steps, options) => runtime.run(steps, options),
-    script: (code, options) => runtime.script(code, options),
-    receipts: () => runtime.receipts(),
-    egressMeteringStats: () => runtime.egressMeteringStats(),
-    apiExchanges: () => runtime.apiExchanges(),
-    exportApiSpec: () => runtime.exportApiSpec(),
-    detectHandoff: () => runtime.detectHandoff(),
-    handoff: () => runtime.handoff(),
-    enableDownloads: () => runtime.enableDownloads(),
-    waitForDownload: (timeoutMs) => runtime.waitForDownload(timeoutMs),
-    downloads: () => runtime.downloads(),
-    screenshot: () => runtime.screenshot(),
-    startRecording: (options) => runtime.startRecording(options),
-    stopRecording: () => runtime.stopRecording(),
-    exportRecording: (destDir) => runtime.exportRecording(destDir),
-    recordingManifest: () => runtime.recordingManifest(),
-    issueSignedReceipt: (options) => runtime.issueSignedReceipt(options),
-    flightTrace: () => runtime.flightTrace(),
-    captureProfileData: (allowedOrigins) => runtime.captureProfileData(allowedOrigins),
-    restoreProfileData: (data, allowedOrigins) => runtime.restoreProfileData(data, allowedOrigins),
-    recordHumanInteraction: (seq) => runtime.recordHumanInteraction(seq),
-    syncHumanInteractionSeq: (seq) => runtime.syncHumanInteractionSeq(seq),
-    setHumanHandoffActive: (active) => runtime.setHumanHandoffActive(active),
-    close: () => runtime.close(),
+    pause: (reason = "manual") => value("handoffPause", { reason }, randomUUID()),
+    resume: (updatedState, options) =>
+      value(
+        "handoffResume",
+        { ...(updatedState ? { updatedState } : {}), ...(options?.reviewed ? { reviewed: true } : {}) },
+        randomUUID(),
+      ),
+    cancel: () => value("handoffCancel", {}, randomUUID()),
   };
 }
 
-class RemoteHandoffController implements SessionHandoff {
-  private readonly control: RemoteBrowserControl;
-  private cachedState: HandoffState;
-  private cachedEvents: HandoffEvent[] = [];
-
-  constructor(control: RemoteBrowserControl) {
-    this.control = control;
-    this.cachedState = control.meta.handoffState;
-    if (control.meta.recentHandoffEvents) {
-      this.cachedEvents = [...control.meta.recentHandoffEvents];
-    }
+/** Sends `act`/`run` with `throwOnRefusal` off on the wire, then applies it to the reply locally. */
+async function remoteAction<K extends "act" | "run">(
+  control: RemoteBrowserControl,
+  op: K,
+  payload: { step: Contracts.ActionStep } | { steps: readonly Contracts.ActionStep[] },
+  options: (Contracts.ActOptions & Contracts.BatchRunOptions) | undefined,
+  onReply?: (value: Contracts.OpReply<K>["value"]) => void,
+): Promise<Contracts.OpReply<K>["value"]> {
+  let wireOptions: object | undefined;
+  if (options) {
+    const { signal: _signal, ...rest } = options;
+    wireOptions = { ...rest, throwOnRefusal: false };
   }
-
-  private syncMeta(): void {
-    this.cachedState = this.control.meta.handoffState;
-    if (this.control.meta.recentHandoffEvents) {
-      this.cachedEvents = [...this.control.meta.recentHandoffEvents];
-    }
-  }
-
-  get state(): HandoffState {
-    this.syncMeta();
-    return this.cachedState;
-  }
-
-  events(): HandoffEvent[] {
-    this.syncMeta();
-    return [...this.cachedEvents];
-  }
-
-  async detect(): Promise<HandoffDetection> {
-    const reply = await this.control.callOp("handoffDetect", {});
-    this.syncMeta();
-    return reply.value;
-  }
-
-  async exportState(): Promise<PortableSessionState> {
-    const reply = await this.control.callOp("handoffExport", {});
-    this.syncMeta();
-    return reply.value;
-  }
-
-  async importState(state: PortableSessionState): Promise<void> {
-    await this.control.callOp("handoffImport", { state }, randomUUID());
-    this.syncMeta();
-  }
-
-  async pause(reason: HandoffReason = "manual"): Promise<{
-    state: HandoffState;
-    sessionState: PortableSessionState;
-  }> {
-    const reply = await this.control.callOp("handoffPause", { reason }, randomUUID());
-    this.syncMeta();
-    return reply.value;
-  }
-
-  async resume(updatedState?: PortableSessionState): Promise<{ state: HandoffState }> {
-    const reply = await this.control.callOp(
-      "handoffResume",
-      updatedState ? { updatedState } : {},
-      randomUUID(),
+  const args = { ...payload, ...(wireOptions ? { options: wireOptions } : {}) } as Contracts.OpMap[K]["args"];
+  const reply = await control.callOp(op, args, options?.idempotencyKey ?? randomUUID());
+  onReply?.(reply.value);
+  const value = reply.value as Contracts.ActReceipt | Contracts.BatchActionReceipt;
+  if (value.snapshot) value.snapshot = attachSnapshotHelpers(value.snapshot);
+  if (options?.throwOnRefusal && value.effect === "refused") {
+    const reason = (value.evidence?.reason ?? "target_not_found") as Contracts.ActionRefusalReason;
+    const detail =
+      op === "act" ? (value as Contracts.ActReceipt).error : (value as Contracts.BatchActionReceipt).detail;
+    throw new ActionRefusalError(
+      reason,
+      detail ?? `${op === "act" ? "Action" : "Batch"} refused (${reason})`,
     );
-    this.syncMeta();
-    return reply.value;
+  }
+  return reply.value;
+}
+
+/** Daemon recording calls; typed export refusals surface as the same `RecordingExportError` as local. */
+async function remoteRecording(
+  control: RemoteBrowserControl,
+  subPath: string,
+  method: "GET" | "POST",
+  body?: object,
+): Promise<Response> {
+  try {
+    return await control.recordingRequest(subPath, method, body);
+  } catch (error) {
+    const reason = error instanceof RemoteHttpError ? error.reason : undefined;
+    const code = RECORDING_EXPORT_ERROR_CODES.find((c) => c === reason);
+    if (!code) throw error;
+    throw new RecordingExportError(code, "Remote recording export refused");
   }
 }
 
+function isVideoExport(value: unknown): value is Contracts.RecordingVideoExport {
+  if (value === null || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.recordingId === "string" &&
+    v.codec === "h264" &&
+    ["startOffsetMs", "endOffsetMs", "durationMs", "frameCount"].every((k) => typeof v[k] === "number")
+  );
+}
+
+/** The export's metadata header, or a loud `recording_export_invalid` (a stripped header is not `{}`). */
+function exportMetadata(res: Response): Contracts.RecordingVideoExport {
+  let meta: unknown;
+  try {
+    meta = JSON.parse(res.headers.get("x-belljar-recording") ?? "");
+  } catch {
+    meta = undefined;
+  }
+  const type = res.headers.get("content-type") ?? "";
+  if (!type.startsWith("video/mp4") || !isVideoExport(meta)) {
+    throw new RecordingExportError(
+      "recording_export_invalid",
+      `Export reply is not an MP4 with recording metadata (content-type ${type || "missing"})`,
+    );
+  }
+  return meta;
+}
+
+/** Streams the body to a private `.partial` beside `destPath`, then renames it into place. */
+async function saveVideo(res: Response, destPath: string): Promise<number> {
+  mkdirSync(dirname(destPath), { recursive: true });
+  const partial = `${destPath}.${randomUUID()}.partial`;
+  const file = await open(partial, "wx", 0o600);
+  let bytes = 0;
+  try {
+    const reader = res.body?.getReader();
+    for (let chunk = await reader?.read(); chunk && !chunk.done; chunk = await reader?.read()) {
+      await file.write(chunk.value);
+      bytes += chunk.value.byteLength;
+    }
+    await file.close();
+    renameSync(partial, destPath);
+    return bytes;
+  } catch (error) {
+    await file
+      .close()
+      .catch((error: unknown) => debuglog("belljar")(`recording: partial close failed: ${String(error)}`));
+    rmSync(partial, { force: true });
+    throw error;
+  }
+}
+
+async function exportRemoteVideo(
+  control: RemoteBrowserControl,
+  destPath: string,
+  tabId: string | undefined,
+): Promise<Contracts.RecordingVideoExport> {
+  const res = await remoteRecording(
+    control,
+    `/export${tabId ? `?tab=${encodeURIComponent(tabId)}` : ""}`,
+    "GET",
+  );
+  let meta: Contracts.RecordingVideoExport;
+  try {
+    meta = exportMetadata(res);
+  } catch (error) {
+    await res.body
+      ?.cancel()
+      .catch((e: unknown) => debuglog("belljar")(`recording: body cancel failed: ${String(e)}`));
+    throw error;
+  }
+  return { ...meta, path: destPath, bytes: await saveVideo(res, destPath) };
+}
+
+const throws = (op: string) => (): never => {
+  throw new UnsupportedRemoteOperationError(op);
+};
+const rejects = (op: string) => () => Promise.reject(new UnsupportedRemoteOperationError(op));
+
+export function createRemoteCatalogTransport(control: RemoteBrowserControl): CatalogTransport {
+  return {
+    transportKind: "remote",
+    async invoke<K extends CatalogOpName>(
+      op: K,
+      args: CatalogInputMap[K],
+      options?: { clientVersion?: string },
+    ): Promise<CatalogOutputMap[K]> {
+      const reply = await control.callOp(
+        op,
+        args,
+        op === "snapshot" ? randomUUID() : undefined,
+        options?.clientVersion ?? CATALOG_VERSION,
+      );
+      return reply.value as CatalogOutputMap[K];
+    },
+  };
+}
+
 export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOpsFacade {
-  const remoteHandoff = new RemoteHandoffController(control);
-  let lastApiExchanges: CapturedApiExchange[] = [];
+  const catalog = new CatalogClient(createRemoteCatalogTransport(control));
+  const handoff = remoteHandoff(control);
+  let lastApiExchanges: Contracts.CapturedApiExchange[] = [];
+  // The daemon spends a one-shot accept when an act/run reaches it; this mirrors which one is still unspent.
+  let remoteOneShotGen = 0;
+  let armedRemoteOneShot: number | null = null;
 
   const ops: SessionOpsFacade = {
     isRemote: true,
-    get downloadDirectory() {
-      return null;
-    },
-    get recordingDirectory() {
-      return null;
-    },
+    downloadDirectory: null,
+    recordingDirectory: null,
     get humanInteractionSeq() {
       return control.meta.humanInteractionSeq;
     },
@@ -253,42 +302,43 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       return control.meta.networkEnabled;
     },
     async goto(url, options) {
-      let wireOptions: Omit<NavigateOptions, "signal"> | undefined;
+      let wireOptions: Omit<Contracts.NavigateOptions, "signal"> | undefined;
       if (options) {
         const { signal: _signal, ...rest } = options;
         if (Object.keys(rest).length > 0) wireOptions = rest;
       }
-      const reply = await control.callOp(
-        "goto",
-        { url, ...(wireOptions ? { options: wireOptions } : {}) },
-        randomUUID(),
-      );
-      return reply.value;
+      return control.navigate(url, wireOptions);
     },
     async snapshot(options = {}) {
-      const reply = await control.callOp("snapshot", options, randomUUID());
-      return attachSnapshotHelpers(reply.value);
+      const result = await catalog.snapshot(toWireSnapshotOptions(options));
+      return attachSnapshotHelpers(result);
     },
-    dialogs() {
-      throw new UnsupportedRemoteOperationError("dialogs");
+    watchPoll(options = {}) {
+      return catalog.watch(options);
     },
-    setDialogPolicy() {
-      throw new UnsupportedRemoteOperationError("setDialogPolicy");
+    async dialogs() {
+      return (await control.callOp("dialogs", {})).value;
     },
-    async cookieHeader() {
-      throw new UnsupportedRemoteOperationError("cookieHeader");
+    async setDialogPolicy(policy) {
+      // Handlers run caller-side code per dialog; only fixed decisions cross the wire.
+      if (typeof policy === "function") throw new UnsupportedRemoteOperationError("setDialogPolicy(handler)");
+      const gen = ++remoteOneShotGen;
+      await control.callOp("setDialogPolicy", { policy }, randomUUID());
+      if (gen === remoteOneShotGen) {
+        armedRemoteOneShot = typeof policy === "object" && policy.accept && policy.once === true ? gen : null;
+      }
     },
-    // The daemon's snapshot op advances the agent's snapshot id and diff baseline, which would turn pinned
-    // acts stale, so remote watch refuses until the wire has a read-only snapshot op.
+    armedOneShotDialogGen: () => armedRemoteOneShot,
+    async expireOneShotDialog(gen) {
+      if (armedRemoteOneShot !== gen) return;
+      armedRemoteOneShot = null;
+      await control.callOp("setDialogPolicy", { policy: "dismiss" }, randomUUID());
+    },
+    cookieHeader: rejects("cookieHeader"),
     watch(options) {
-      const refusal = new Error(
-        "watch() is not supported on remote sessions: it would invalidate pinned snapshot ids",
-      );
-      return watchSession({ snapshot: () => Promise.reject(refusal) }, options);
+      return streamWatchCatalog((args) => catalog.watch(args), options);
     },
-    startTraceRecording() {
-      throw new UnsupportedRemoteOperationError("startTraceRecording");
-    },
+    startTraceRecording: throws("startTraceRecording"),
     async tabs() {
       return (await control.callOp("tabList", {})).value;
     },
@@ -308,87 +358,50 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     async closeTab(targetId) {
       await control.callOp("tabClose", { targetId }, randomUUID());
     },
-    async act(step, options) {
-      let wireOptions: Omit<ActOptions, "signal"> | undefined;
-      if (options) {
-        const { signal: _signal, ...rest } = options;
-        wireOptions = { ...rest, throwOnRefusal: false };
-      }
-      const key = options?.idempotencyKey ?? randomUUID();
-      const reply = await control.callOp(
-        "act",
-        { step, ...(wireOptions ? { options: wireOptions } : {}) },
-        key,
-      );
-      if (reply.value.snapshot) {
-        reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
-      }
-      if (options?.throwOnRefusal && reply.value.effect === "refused") {
-        const reason = (reply.value.evidence.reason ?? "target_not_found") as ActionRefusalReason;
-        throw new ActionRefusalError(reason, reply.value.error ?? `Action refused (${reason})`);
-      }
-      return reply.value;
+    act: (step, options) => {
+      armedRemoteOneShot = null;
+      return remoteAction(control, "act", { step }, options);
     },
-    async run(steps, options) {
-      let wireOptions: Omit<BatchRunOptions, "signal"> | undefined;
-      if (options) {
-        const { signal: _signal, ...rest } = options;
-        wireOptions = { ...rest, throwOnRefusal: false };
-      }
-      const key = options?.idempotencyKey ?? randomUUID();
-      const reply = await control.callOp(
-        "run",
-        { steps, ...(wireOptions ? { options: wireOptions } : {}) },
-        key,
-      );
-      lastApiExchanges = reply.value.apiExchanges ?? [];
-      if (reply.value.snapshot) {
-        reply.value.snapshot = attachSnapshotHelpers(reply.value.snapshot);
-      }
-      if (options?.throwOnRefusal && reply.value.effect === "refused") {
-        const reason = (reply.value.evidence?.reason ?? "target_not_found") as ActionRefusalReason;
-        throw new ActionRefusalError(reason, reply.value.detail ?? `Batch refused (${reason})`);
-      }
-      return reply.value;
+    run: (steps, options) => {
+      armedRemoteOneShot = null;
+      return remoteAction(control, "run", { steps }, options, (value) => {
+        lastApiExchanges = value.apiExchanges ?? [];
+      });
     },
     // Run script strictly in the caller's own trust domain (never inside the shared daemon).
     script: (code, options) => executeSandboxedScript(ops, code, options),
     receipts: () => control.networkReceipts(),
     egressMeteringStats: () => null,
-    apiExchanges: () => [...lastApiExchanges],
+    apiExchanges: () => {
+      const stateExchanges = control.apiExchanges();
+      if (stateExchanges.length === 0) return [...lastApiExchanges];
+      if (lastApiExchanges.length === 0) return stateExchanges;
+      const seen = new Set(stateExchanges.map((ex) => ex.requestId));
+      const extra = lastApiExchanges.filter((ex) => !seen.has(ex.requestId));
+      return extra.length > 0 ? [...stateExchanges, ...extra] : stateExchanges;
+    },
     async exportApiSpec() {
       const reply = await control.callOp("exportApiSpec", {});
-      const spec: ExportedApiSpec = {
-        ...reply.value,
-        toWebMcpTools: () => toWebMcpTools(reply.value),
-      };
-      return spec;
+      return { ...reply.value, toWebMcpTools: () => toWebMcpTools(reply.value) };
     },
-    async detectHandoff() {
-      const reply = await control.callOp("handoffDetect", {});
-      return reply.value;
-    },
-    handoff: () => remoteHandoff,
-    async enableDownloads() {
-      throw new UnsupportedRemoteOperationError("enableDownloads");
-    },
-    async waitForDownload() {
-      throw new UnsupportedRemoteOperationError("waitForDownload");
-    },
+    detectHandoff: () => handoff.detect(),
+    handoff: () => handoff,
+    // The daemon captures every owner action's downloads itself; there is no local directory to report.
+    enableDownloads: async () => null,
+    waitForDownload: rejects("waitForDownload"),
     downloads: () => [],
+    listDownloads: () => listRemoteDownloads(control),
+    downloadFile: (filename, destPath) => downloadRemoteFile(control, filename, destPath),
+    uploadFile: (filename, source) => uploadRemoteFile(control, filename, source),
+    pdf: async (options = {}) => (await control.callOp("controlPdf", options)).value,
     screenshot: () => control.screenshot(),
-    async startRecording() {
-      throw new UnsupportedRemoteOperationError("startRecording");
-    },
-    async stopRecording() {
-      throw new UnsupportedRemoteOperationError("stopRecording");
-    },
-    exportRecording() {
-      throw new UnsupportedRemoteOperationError("exportRecording");
-    },
-    recordingManifest() {
-      throw new UnsupportedRemoteOperationError("recordingManifest");
-    },
+    startRecording: async (options = {}) =>
+      (await remoteRecording(control, "/start", "POST", options)).json(),
+    stopRecording: async () => (await remoteRecording(control, "/stop", "POST", {})).json(),
+    recordingStatus: async () => (await remoteRecording(control, "", "GET")).json(),
+    exportRecordingVideo: (destPath, options = {}) => exportRemoteVideo(control, destPath, options.tabId),
+    exportRecording: throws("exportRecording"),
+    recordingManifest: throws("recordingManifest"),
     async issueSignedReceipt(options) {
       // Strictly client-side Ed25519 signing: privateKeyPem & caller records NEVER cross the wire!
       const preparedReply = await control.callOp("prepareReceipt", {
@@ -404,15 +417,9 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       });
     },
     flightTrace: () => control.flightTrace(),
-    async captureProfileData() {
-      throw new UnsupportedRemoteOperationError("captureProfileData");
-    },
-    async restoreProfileData() {
-      throw new UnsupportedRemoteOperationError("restoreProfileData");
-    },
+    captureProfileData: rejects("captureProfileData"),
+    restoreProfileData: rejects("restoreProfileData"),
     recordHumanInteraction: () => control.meta.humanInteractionSeq,
-    syncHumanInteractionSeq: () => control.meta.humanInteractionSeq,
-    setHumanHandoffActive: () => {},
     close: () => control.close(),
   };
   return ops;

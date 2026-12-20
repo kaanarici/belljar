@@ -25,13 +25,8 @@ import {
   UnconfirmedProcessExitError,
 } from "@belljar/contracts";
 import { type CdpTransport, QuietCdpClient, QuietCdpViolationError } from "../src/cdp.ts";
-import {
-  buildChromeArgs,
-  buildCleanChromeUserAgent,
-  createRetryableProcessReaper,
-  inspectChromeBinary,
-  isProcessAlive,
-} from "../src/chrome.ts";
+import { buildChromeArgs, createRetryableProcessReaper, isProcessAlive } from "../src/chrome.ts";
+import { buildCleanChromeUserAgent, inspectChromeBinary } from "../src/chrome-binary.ts";
 import { QuietBrowserControl } from "../src/control.ts";
 import { HostEgressBroker } from "../src/egress.ts";
 import { generateChromeBrandList } from "../src/identity.ts";
@@ -609,9 +604,9 @@ exec sleep 60
     );
     expect(defaultArgs).toContain("--webrtc-ip-handling-policy=disable_non_proxied_udp");
     expect(defaultArgs).toContain("--headless=new");
-    expect(defaultArgs).toContain("--disable-background-timer-throttling");
-    expect(defaultArgs).toContain("--disable-renderer-backgrounding");
-    expect(defaultArgs).toContain("--disable-backgrounding-occluded-windows");
+    expect(defaultArgs).not.toContain("--disable-background-timer-throttling");
+    expect(defaultArgs).not.toContain("--disable-renderer-backgrounding");
+    expect(defaultArgs).not.toContain("--disable-backgrounding-occluded-windows");
     expect(defaultArgs).toContain("--disable-breakpad");
     const defaultDisableFeatures = defaultArgs.filter((arg) => arg.startsWith("--disable-features="));
     expect(defaultDisableFeatures).toEqual([

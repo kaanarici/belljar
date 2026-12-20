@@ -20,11 +20,14 @@
       "@belljar/engine/internal": ["./packages/engine/src/internal.ts"],
       "@belljar/bridge": ["./packages/bridge/src/index.ts"],
       "@belljar/sandbox": ["./packages/sandbox/src/index.ts"],
+      "@belljar/sandbox/testing": ["./packages/sandbox/src/mock-vmm.ts"],
       "@belljar/runtime": ["./packages/runtime/src/index.ts"],
       "@belljar/daemon": ["./packages/daemon/src/index.ts"],
+      "@belljar/daemon/fdpass": ["./packages/daemon/src/fdpass.ts"],
       "@belljar/fleet": ["./packages/fleet/src/index.ts"],
       "@belljar/sdk": ["./packages/sdk/src/index.ts"],
       "@belljar/evals": ["./packages/evals/src/index.ts"],
+      "@belljar/evals/ruler": ["./packages/evals/src/ruler/index.ts"],
       "@belljar/cli": ["./packages/cli/src/index.ts"]
     }
   },
@@ -33,6 +36,7 @@
     "packages/*/test/**/*.ts",
     "tests/**/*.ts",
     "scripts/*.ts",
+    "bench/**/*.ts",
     "examples/**/*.ts",
     "packages/sandbox/rootfs/emit-manifest.ts"
   ]

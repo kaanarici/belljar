@@ -2,65 +2,65 @@
 
 # Belljar
 
-**Real Chrome for AI agents, with network access you control.**
+**Real Chrome for agents. Run it yourself and hand control to a person when needed.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-3b82f6)](LICENSE)
 [![Runtime npm deps: 0](https://img.shields.io/badge/runtime_npm_deps-0-22c55e)](package.json)
 
-[Numbers](#measured-numbers) · [Quickstart](#quickstart) · [How it works](#how-it-works) · [Capabilities](#capabilities) · [Limits](#scope-and-limits) · [Docs](#documentation)
+[Quickstart](#quickstart) · [Human review](#human-review) · [How it works](#how-it-works) · [Limits](#scope-and-limits) · [Numbers](#measured-numbers) · [Docs](#documentation)
 
 </div>
 
 ---
 
-Belljar gives your agent a real headless Google Chrome and keeps four promises about it:
+Belljar aims to keep automated Chrome as close to ordinary Chrome as possible. Run the same agent locally or on your own infrastructure. A page loading is not proof that the agent completed its task.
 
-- **Secrets stay on their origin.** You register a secret once and the agent fills it by name. Requests that carry it to any other origin are blocked.
+- **Local sessions support origin-scoped secrets.** Register a secret once and fill it by name. Remote sessions do not support secret handles.
 - **Egress is denied by default.** The browser reaches only the hosts you allow. Private, loopback and cloud-metadata addresses stay blocked even with `allow: ["*"]`.
 - **Every action leaves a receipt.** Clicks, fills and network calls produce structured receipts you can sign with your own Ed25519 key.
 - **Recorded runs replay without an LLM.** A signed trace compiles to deterministic steps that fail closed when the page drifts.
 
-It runs on your laptop, behind a router on your own servers, or, on Linux with `/dev/kvm`, inside single-use Firecracker microVMs (experimental).
+It runs in-process, or behind a router on your own servers. Linux x86_64 with official Google Chrome is the primary platform, verified locally with `bun run check:ci` on Linux x86_64 (there is no hosted CI). macOS with local Chrome works for developer-local use but is not part of that verification. On Linux x86_64 with `/dev/kvm`, sessions can also run inside single-use Firecracker microVMs (experimental, no automated CI on real KVM).
 
-> **Status:** v0.1, pre-release. Not on npm yet; run it from a clone. APIs may change.
+> **Status:** v0.1, pre-release. Not on npm yet; install the [release tarballs](#install-from-release-tarballs) or run it from a clone. APIs may change.
 >
 > **Runtimes:** the server, CLI and full SDK need **Bun 1.4.4+**. A bundled SDK client also runs on **Node 24+** (everything except `openCdpEndpoint()`, which needs Bun).
 
-## Paste this into your agent
-
-```text
-Set up Belljar for browser work: clone https://github.com/kaanarici/belljar, run `bun install` and
-`bun run doctor`, then read skills/belljar/SKILL.md and follow it. Always open sessions with an explicit
-allow-list, act on @eN refs from the latest snapshot, and fill passwords and codes only through
-registered secrets.
-```
-
-To install the skill globally instead: `npx skills add kaanarici/belljar --skill belljar -g`, or `mkdir -p .agents/skills/belljar && belljar skill > .agents/skills/belljar/SKILL.md` from a clone.
-
-## Measured numbers
-
-All numbers come from pre-release builds on the hardware named in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), which also gives sample sizes, method and rerun commands. Sample sizes are small; treat them as indicative, not as SLOs.
-
-| What                                       | Result                                                                                                                                                                                                                                                                                           |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Real-Chrome self-check (`oracle --strict`) | 55/55 signals match on macOS Chrome 158; GPU-less Linux compares 50 of 55 (no WebGL). It compares Belljar against the same headless Chrome binary launched without automation, so it checks that Belljar adds no CDP drift. It does not show that a site's anti-bot system will let you through. |
-| Warm checkout                              | 47 ms median (n = 5, 768 MiB guest) from a full `base_snapshot` pool. Refilling the pool takes ~5.5 s in the background; a cold microVM boot with Chrome takes ~2.3 s with a warm page cache.                                                                                                    |
-| Action cost                                | 7 CDP commands per click (~95-98 ms median on a local fixture, down from 13 / 158 ms). Diff snapshots cut 93.9% of tokens on a local fixture, where tokens are counted as characters / 4.                                                                                                        |
-| Runtime npm dependencies                   | 0, enforced by `bun run check:boundaries`.                                                                                                                                                                                                                                                       |
-
-The microVM rows need Linux x86_64 with `/dev/kvm` and are not run by any automated CI.
-
 ## Quickstart
 
-You need Bun 1.4.4+ and Google Chrome (auto-detected, or set `BELLJAR_CHROME_PATH`).
+You need Bun 1.4.4+ and Google Chrome. On Linux, install [Google Chrome](https://www.google.com/chrome/) for your distribution. Run `bun run doctor` after installation to check detection. Set `BELLJAR_CHROME_PATH` if you installed the binary outside the usual locations.
 
 ```bash
 git clone https://github.com/kaanarici/belljar.git && cd belljar
 bun install
-bun run doctor   # finds Chrome, cold-launches it, checks that egress is denied by default
+bun run belljar browse --help
 ```
 
-Save this as `hn.ts` inside the clone and run `bun hn.ts`:
+Help does not launch Chrome. To start a real session from the clone:
+
+```bash
+bun run belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
+bun run belljar browse snapshot
+bun run belljar browse close
+```
+
+### Install from release tarballs
+
+`bun run pack:release` in a clone writes `dist-release/` with two self-contained tarballs and `SHA256SUMS.txt`. Neither has npm dependencies. Copy them to any machine and install them into your own project:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+bun add ./belljar-sdk-0.1.0.tgz ./belljar-cli-0.1.0.tgz   # or: npm install ./belljar-*.tgz
+bunx belljar doctor
+bunx belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
+mkdir -p .agents/skills/belljar && bunx belljar skill > .agents/skills/belljar/SKILL.md
+```
+
+`@belljar/sdk` imports on Node 24+ and Bun 1.4.4+. The `belljar` CLI (`doctor`, `browse`, `mcp`, `skill`, `view`) needs Bun on `PATH`, including under `npx`.
+
+For MCP over stdio, run `bun run mcp` from the clone or use the [client configuration](#mcp). The MCP server opens its own sessions. A named `browse` session belongs to the CLI daemon. Use the local SDK for applications that register secret handles.
+
+For an agent, see the [skill](skills/belljar/SKILL.md). For the SDK, save this as `hn.ts` inside the clone and run `bun hn.ts`:
 
 ```ts
 import { createBrowser } from "@belljar/sdk";
@@ -78,8 +78,26 @@ console.log(receipt.effect);
 
 - `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses.
 - `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which you can pass as an action `target`.
+- To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
 - To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
-- On Node 24+, run `bun run build`, then import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
+- On Node 24+, install the SDK tarball, or run `bun run build` and import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
+
+## Human review
+
+Use `session.withHumanControl()` for local or remote review. Your app supplies `askReviewer`, which privately shows the temporary link and waits for a decision. Never log the link.
+
+```ts
+const decision = await session.withHumanControl(async ({ url, expiresAtMs }) =>
+  (await askReviewer(url, expiresAtMs)) ? "resume" : "cancel",
+);
+if (decision === "resume") await session.snapshot();
+```
+
+Belljar pauses agent input before sharing the view and revokes it before resuming. Only continue on an explicit `"resume"`. On cancellation, expiry or a review error, stop the loop and close the session. Cleanup returns the session to active only if the person sent no input; after any input it stays paused until a reviewed resume. Failed viewer revocation keeps it paused. A raw `openLiveView()` does not pause the agent.
+
+For a manual pause only, use `bun run belljar browse handoff`, then `bun run belljar browse resume`. Neither command creates a viewer. `resume` prints a fresh snapshot, needs `--reviewed` when a driver or person wrote without returning control, and `browse stop` halts every writer at once. SDK actions, raw CDP owners and interactive live input share one writer turn, so only one of them can act at a time.
+
+**Pre-release API change:** upgrade SDK, CLI and daemon together. `handoff().pause()` returns only the state, not cookies or storage. Call `handoff().exportState()` separately if needed. Handoff events no longer carry page URLs or storage counts.
 
 ## How it works
 
@@ -180,11 +198,6 @@ session.use({
     console.log("about to run", ctx);
     return ctx.allow();
   },
-  onGate: async (ctx) => {
-    const view = await ctx.openLiveView({ mode: "watch" }); // embeddable <iframe src>
-    console.log("watch at", view.url);
-    return ctx.continue();
-  },
 });
 
 // Hand raw CDP to another controller. goto/act/run refuse with controller_busy until release().
@@ -200,15 +213,28 @@ const pw = await chromium.connectOverCDP(wsEndpoint, { headers }); // from playw
 await release();
 ```
 
-`compatibility: "playwright"` turns on raw `Runtime.enable`, which pages can detect, so the self-check result above no longer holds while it is attached. The default `quiet` mode keeps it.
+The [self-check](#measured-numbers) covers default settings, not Playwright compatibility mode.
 
 ### Dialogs, uploads, one-time codes
 
-Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging: they are dismissed by default, `session.setDialogPolicy("accept")` or a handler changes that, and `session.dialogs()` lists what happened. `browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
+Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. They are dismissed by default (`beforeunload` is accepted so navigation proceeds). A policy only applies to **future** dialogs, so arm it before the click that opens one: `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (answer only the next dialog, then dismiss), or a local handler. `belljar browse dialog accept` and MCP `browser_dialog` with `action: "accept"` are one-shot by default: they accept the next dialog and dismiss any later surprise, unless you pass `--persist` or `persist: true`. A one-shot accept disarms back to dismiss when the next action or batch ends, even if no dialog fired, and also when that action is denied before it runs: a refusal (`stale_snapshot`, `controller_busy`), a `beforeAction` hook deny or fault, or an MCP `browser_act` rejected on its arguments. Only that unspent one-shot accept is disarmed; a persistent accept or a newer policy stays. A policy change waits for in-flight actions, and `await session.dialogs()` lists what happened.
+
+Migrating from earlier builds: `dialogs()` and `setDialogPolicy()` are now async on every session.
+
+```ts
+// Before
+session.setDialogPolicy("accept");
+const events = session.dialogs();
+// After
+await session.setDialogPolicy("accept");
+const events = await session.dialogs();
+```
+
+`browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
 
 ### MCP
 
-`belljar mcp` serves the same sessions to Claude Code, Cursor, Codex or any MCP client, over stdio or loopback HTTP. APIs the session discovers can be added as tools at runtime. Replace the path with the absolute path to your clone:
+`belljar mcp` serves its own browser sessions to Claude Code, Cursor, Codex or any MCP client, over stdio or loopback HTTP. APIs the session discovers can be added as tools at runtime. Replace the path with the absolute path to your clone:
 
 ```json
 {
@@ -224,9 +250,24 @@ Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](exam
 
 - **The secret tripwire is defense in depth.** It catches known secret values, and common encodings of them, leaving for the wrong origin. It does not replace the egress allow-list or least-privilege credentials.
 - **Forks are same-principal only.** A fork copies cookies and storage, so clones stay with the tenant that owns the source. Read-only branches block writes, but side-effecting GETs still go out.
+- **Platform verification.** Linux x86_64 with official Google Chrome is the primary platform, verified locally with `bun run check:ci` on Linux x86_64; there is no hosted CI. macOS with local Chrome is for developer-local use only and is not part of that verification. Firecracker/KVM stays experimental.
 - **Firecracker needs Linux x86_64 with `/dev/kvm`.** macOS and plain Linux run the local Chrome backend, which is not a multi-tenant boundary. The microVM paths are experimental and have no automated CI on real KVM.
+- **Capabilities are per surface.** `session.capabilities()` reports what the SDK can do. `belljar browse capabilities` and MCP `browser_capabilities` report only features their commands or tools can invoke (dialogs, tabs, handoff, humanize); the rest read `not_exposed_on_surface`. On Node 24, local sessions report raw CDP and Playwright mode as `bun_runtime_required`.
 - **Not an anti-bot tool.** Belljar does not solve or bypass CAPTCHAs or challenges. The self-check shows Belljar looks like the same Chrome without automation; whether a site lets that Chrome in depends on the site and your network exit.
 - **Bring your own agent and your own Chrome.** Belljar ships no LLM loop and does not bundle or redistribute Chrome ([THIRD_PARTY.md](THIRD_PARTY.md)).
+
+## Measured numbers
+
+All numbers come from pre-release builds on the hardware named in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), which also gives sample sizes, method and rerun commands. Sample sizes are small; treat them as indicative, not as SLOs.
+
+| What                                       | Result                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Real-Chrome self-check (`oracle --strict`) | On Linux x86_64 with official Google Chrome (GPU-less), verified locally with `bun run check:ci`, 50 of 55 signals are compared (no WebGL) and must match. 55/55 match on developer-local macOS Chrome 158, which is not part of that verification. It compares Belljar against the same headless Chrome binary launched without automation, so it checks that Belljar adds no CDP drift. It does not show that a site's anti-bot system will let you through. |
+| Warm checkout                              | 47 ms median (n = 5, 768 MiB guest) from a full `base_snapshot` pool. Refilling the pool takes ~5.5 s in the background; a cold microVM boot with Chrome takes ~2.3 s with a warm page cache.                                                                                                                                                                                                                                                                  |
+| Action cost                                | 7 CDP commands per click (~95-98 ms median on a local fixture, down from 13 / 158 ms). Diff snapshots cut 93.9% of tokens on a local fixture, where tokens are counted as characters / 4.                                                                                                                                                                                                                                                                      |
+| Runtime npm dependencies                   | 0, enforced by `bun run check:boundaries`.                                                                                                                                                                                                                                                                                                                                                                                                                     |
+
+The microVM rows need Linux x86_64 with `/dev/kvm` and are not run by any automated CI.
 
 ## Documentation
 

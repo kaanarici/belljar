@@ -1,32 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, randomUUID } from "node:crypto";
-import {
-  type CreateLease,
-  type CreateReply,
-  canonicalWireJson,
-  type HostBackend,
-  normalizeSessionStealth,
-  type RenderProfile,
-  type ResolvedPersona,
-  type SessionSpec,
-} from "@belljar/contracts";
-import { resolvePersona } from "@belljar/engine";
+import { debuglog } from "node:util";
+import type * as Contracts from "@belljar/contracts";
+import { canonicalWireJson, mergeSessionPersona, normalizeSessionStealth } from "@belljar/contracts";
+import { resolveMergedPersona, resolveUpstreamProxyWithGeo } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
-import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./auth.ts";
+import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-policy.ts";
+import { definiteCapacityRefusal, sanitizeAdmissionReason } from "./admission.ts";
 import type { JournalCreateRecord } from "./journal.ts";
-import {
-  isConfirmedRetirementReceipt,
-  isLeaseEndedOrEnding,
-  type LeaseContext,
-  type LeaseProfileRequest,
-  type ManagedLease,
-  profileHttpError,
-  waitForReadinessOrChange,
-  wakeWaiters,
-} from "./lease-model.ts";
+import * as Lease from "./lease-model.ts";
 import { DaemonHttpError, LeaseOpLane } from "./ops.ts";
-
-export type CreateResult = { status: 201 | 202; reply: CreateReply };
+export type CreateResult = { status: 201 | 202; reply: Contracts.CreateReply };
 
 export interface CreateCounters {
   accepted: number;
@@ -36,55 +20,11 @@ export interface CreateCounters {
   readonly refusalsByReason: Map<string, number>;
 }
 
-const DEFAULT_RENDER_PROFILE: RenderProfile = {
+const DEFAULT_RENDER_PROFILE: Contracts.RenderProfile = {
   mode: "headless-new",
   viewport: { width: 1280, height: 720 },
   locale: "en-US",
 };
-
-function sanitizeAdmissionReason(raw: string | undefined): string {
-  if (!raw) return "max_active_slots_reached";
-  if (raw.includes("host_memory_ceiling")) return "host_memory_ceiling";
-  if (raw.includes("host_cpu_ceiling")) return "host_cpu_ceiling";
-  if (raw.includes("refill_cap_reached")) return "refill_cap_reached";
-  if (raw.includes("warm_slot_not_found")) return "warm_slot_not_found";
-  if (raw.includes("draining") || raw.includes("provider_closed")) return "host_draining";
-  return "max_active_slots_reached";
-}
-
-/** A backend exception that definitely allocated nothing, so it may be journaled as a 429 refusal. */
-function definiteCapacityRefusal(error: unknown): { reason: string; retryAfterMs: number } | null {
-  if (error instanceof DaemonHttpError && error.code === "capacity_refused") {
-    return {
-      reason: sanitizeAdmissionReason(error.reason),
-      retryAfterMs: Math.max(1_000, error.retryAfterMs ?? 1_000),
-    };
-  }
-  if (!error || typeof error !== "object") return null;
-  const obj = error as {
-    name?: unknown;
-    code?: unknown;
-    outcome?: unknown;
-    reason?: unknown;
-    message?: unknown;
-    retryAfterMs?: unknown;
-  };
-  const isExplicitRefusal =
-    obj.name === "HostAdmissionError" ||
-    obj.name === "CapacityRefusedError" ||
-    obj.code === "capacity_refused" ||
-    obj.outcome === "capacity_refused";
-  if (!isExplicitRefusal) return null;
-  const rawReason =
-    typeof obj.reason === "string" ? obj.reason : typeof obj.message === "string" ? obj.message : undefined;
-  return {
-    reason: sanitizeAdmissionReason(rawReason),
-    retryAfterMs:
-      typeof obj.retryAfterMs === "number" && Number.isFinite(obj.retryAfterMs)
-        ? Math.max(1_000, obj.retryAfterMs)
-        : 1_000,
-  };
-}
 
 /** Idempotent lease admission: journal reservation, provider acquire, and the readiness pump. */
 export class LeaseCreator {
@@ -97,12 +37,13 @@ export class LeaseCreator {
   };
   private readonly createInFlight = new Map<string, Promise<void>>();
   private readonly inFlightCreates = new Set<Promise<void>>();
-  private readonly defaultRenderProfile: RenderProfile;
+  private readonly defaultRenderProfile: Contracts.RenderProfile;
 
   constructor(
-    private readonly ctx: LeaseContext,
+    private readonly ctx: Lease.LeaseContext,
     private readonly profileStore: EncryptedProfileStore | undefined,
-    defaultRenderProfile: RenderProfile | undefined,
+    defaultRenderProfile: Contracts.RenderProfile | undefined,
+    private readonly defaultUpstreamProxy?: Contracts.UpstreamProxyConfig,
   ) {
     this.defaultRenderProfile = defaultRenderProfile ?? DEFAULT_RENDER_PROFILE;
   }
@@ -127,18 +68,18 @@ export class LeaseCreator {
   }
 
   private async replyFor(
-    managed: ManagedLease,
+    managed: Lease.ManagedLease,
     actor: AuthenticatedApiKey,
     waitMs: number,
     signal?: AbortSignal,
   ) {
     if (!this.ctx.draining) {
-      await waitForReadinessOrChange(managed, waitMs, signal);
+      await Lease.waitForReadinessOrChange(managed, waitMs, signal);
     }
     const status = this.ctx.buildLeaseStatus(managed, { includeOwner: true, callerKeyId: actor.keyId });
     const result: CreateResult = {
       status: status.ready ? 201 : 202,
-      reply: { handle: managed.leaseId, acquired: managed.acquired, status },
+      reply: { handle: managed.leaseId, bootId: this.ctx.bootId, acquired: managed.acquired, status },
     };
     return result;
   }
@@ -176,6 +117,7 @@ export class LeaseCreator {
           status: 201,
           reply: {
             handle: existing.leaseId,
+            bootId: this.ctx.bootId,
             acquired: existing.acquired,
             status: {
               leaseId: existing.leaseId,
@@ -193,11 +135,76 @@ export class LeaseCreator {
     throw new DaemonHttpError(503, "service_unavailable", "create_in_progress");
   }
 
+  private capacityRefusal(journalKey: { principalId: string; credentialId: string; idempotencyKey: string }) {
+    const { ctx } = this;
+    const refuse = (reason: string, retryAfterMs: number): DaemonHttpError => {
+      if (!ctx.journalClosed) {
+        ctx.journal.bindRefused({
+          ...journalKey,
+          refusalCode: "capacity_refused",
+          refusalReason: reason,
+          retryAfterMs,
+        });
+      }
+      this.recordRefusal(reason);
+      return new DaemonHttpError(429, "capacity_refused", reason, retryAfterMs);
+    };
+    return refuse;
+  }
+
+  private async prepareLease(
+    body: Contracts.CreateLease,
+    actor: AuthenticatedApiKey,
+    profile?: Lease.LeaseProfileRequest,
+  ) {
+    const { ctx } = this;
+    if (body.ttlMs > actor.maxTtlMs) {
+      throw new DaemonHttpError(400, "bad_request", "ttl_exceeds_policy_ceiling");
+    }
+
+    const egressChecked = buildPolicyEnforcedEgress(body.egress, actor);
+    if (!egressChecked.ok) {
+      throw new DaemonHttpError(403, "forbidden", egressChecked.reason);
+    }
+
+    const cap = ctx.backend.capacity();
+    if (body.engineDigest && body.engineDigest !== cap.engineDigest) {
+      throw new DaemonHttpError(400, "bad_request", "engine_digest_mismatch");
+    }
+
+    const { persona: personaInput, humanize } = normalizeSessionStealth(body);
+    const microvm = cap.isolation === "microvm_single_use";
+    const fallbackMode = cap.renderModes.includes(this.defaultRenderProfile.mode)
+      ? this.defaultRenderProfile.mode
+      : (cap.renderModes[0] ?? "headless-new");
+    const merged = await mergeSessionPersona(
+      personaInput,
+      body.renderProfile,
+      {
+        mode: body.renderProfile?.mode ?? fallbackMode,
+        hostPlatform: microvm ? "linux" : process.platform,
+        hostArch: microvm ? "x64" : process.arch,
+        upstreamProxy: this.defaultUpstreamProxy,
+      },
+      { resolveMergedPersona, resolveUpstreamProxyWithGeo },
+    );
+    if (merged) this.hostClosedCheck();
+    const resolvedPersona = merged?.persona;
+    const renderProfile = merged?.renderProfile ?? body.renderProfile ?? this.defaultRenderProfile;
+    if (!cap.renderModes.includes(renderProfile.mode)) {
+      throw new DaemonHttpError(400, "bad_request", "render_mode_unsupported");
+    }
+
+    // Decrypt and authenticate the principal-bound profile before allocating a browser slot.
+    const loadedProfile = profile ? this.loadProfile(actor.principalId, profile) : undefined;
+    return { cap, egressChecked, renderProfile, resolvedPersona, humanize, loadedProfile };
+  }
+
   async createLease(params: {
     actor: AuthenticatedApiKey;
     idempotencyKey: string;
-    body: CreateLease;
-    profile?: LeaseProfileRequest;
+    body: Contracts.CreateLease;
+    profile?: Lease.LeaseProfileRequest;
     waitMs: number;
     signal?: AbortSignal;
   }): Promise<CreateResult> {
@@ -238,46 +245,8 @@ export class LeaseCreator {
     this.inFlightCreates.add(inFlight.promise);
 
     try {
-      if (body.ttlMs > actor.maxTtlMs) {
-        throw new DaemonHttpError(400, "bad_request", "ttl_exceeds_policy_ceiling");
-      }
-
-      const egressChecked = buildPolicyEnforcedEgress(body.egress, actor);
-      if (!egressChecked.ok) {
-        throw new DaemonHttpError(403, "forbidden", egressChecked.reason);
-      }
-
-      const cap = ctx.backend.capacity();
-      if (body.engineDigest && body.engineDigest !== cap.engineDigest) {
-        throw new DaemonHttpError(400, "bad_request", "engine_digest_mismatch");
-      }
-
-      const { persona: personaInput, humanize } = normalizeSessionStealth(body);
-      let resolvedPersona: ResolvedPersona | undefined;
-      let renderProfile: RenderProfile = body.renderProfile ?? this.defaultRenderProfile;
-      if (personaInput !== undefined) {
-        const isLinuxMicrovm = cap.isolation === "microvm_single_use";
-        const defaultMode = cap.renderModes.includes(this.defaultRenderProfile.mode)
-          ? this.defaultRenderProfile.mode
-          : (cap.renderModes[0] ?? "headless-new");
-        const mode = body.renderProfile?.mode ?? defaultMode;
-        const resolved = resolvePersona(personaInput, {
-          mode,
-          hostPlatform: isLinuxMicrovm ? "linux" : process.platform,
-          hostArch: isLinuxMicrovm ? "x64" : process.arch,
-        });
-        renderProfile = body.renderProfile
-          ? { ...resolved.renderProfile, ...body.renderProfile }
-          : resolved.renderProfile;
-        resolvedPersona =
-          renderProfile === resolved.renderProfile ? resolved : { ...resolved, renderProfile };
-      }
-      if (!cap.renderModes.includes(renderProfile.mode)) {
-        throw new DaemonHttpError(400, "bad_request", "render_mode_unsupported");
-      }
-
-      // Decrypt and authenticate the principal-bound profile before allocating a browser slot.
-      const loadedProfile = profile ? this.loadProfile(actor.principalId, profile) : undefined;
+      const { cap, egressChecked, renderProfile, resolvedPersona, humanize, loadedProfile } =
+        await this.prepareLease(body, actor, profile);
 
       const latePending = this.createInFlight.get(flightKey);
       if (latePending) {
@@ -299,33 +268,22 @@ export class LeaseCreator {
       const flight = Promise.withResolvers<void>();
       this.createInFlight.set(flightKey, flight.promise);
 
-      const refuse = (reason: string, retryAfterMs: number): DaemonHttpError => {
-        if (!ctx.journalClosed) {
-          ctx.journal.bindRefused({
-            ...journalKey,
-            refusalCode: "capacity_refused",
-            refusalReason: reason,
-            retryAfterMs,
-          });
-        }
-        this.recordRefusal(reason);
-        return new DaemonHttpError(429, "capacity_refused", reason, retryAfterMs);
-      };
+      const refuse = this.capacityRefusal(journalKey);
 
-      let managed: ManagedLease;
+      let managed: Lease.ManagedLease;
       try {
         const closedReason = ctx.admissionClosedReason();
         if (closedReason) throw refuse(closedReason, 1_000);
 
         const deadlineMs = Date.now() + body.ttlMs;
-        const spec: SessionSpec = {
+        const spec: Contracts.SessionSpec = {
           principalId: actor.principalId,
           engineDigest: cap.engineDigest,
           renderProfile,
           egressPolicy: egressChecked.policy,
           deadlineMs,
         };
-        let acquireResult: Awaited<ReturnType<HostBackend["provider"]["acquire"]>>;
+        let acquireResult: Awaited<ReturnType<Contracts.HostBackend["provider"]["acquire"]>>;
         try {
           acquireResult = await ctx.backend.provider.acquire(spec, randomUUID(), deadlineMs);
         } catch (error) {
@@ -377,7 +335,7 @@ export class LeaseCreator {
           state: { kind: "active" },
           ...(loadedProfile ? { pendingProfile: loadedProfile } : {}),
         };
-        ctx.leases.set(managed.leaseId, managed);
+        ctx.admit(managed);
         if (!ctx.draining) {
           this.startReadinessPump(managed);
         }
@@ -393,12 +351,12 @@ export class LeaseCreator {
     }
   }
 
-  private startReadinessPump(managed: ManagedLease): void {
+  private startReadinessPump(managed: Lease.ManagedLease): void {
     const { backend, auth, journal } = this.ctx;
     const released = async (...closers: Array<{ close(): Promise<void> }>): Promise<void> => {
       for (const closer of closers) await closer.close().catch(() => {});
       managed.readySettled = true;
-      wakeWaiters(managed);
+      Lease.wakeWaiters(managed);
     };
     managed.readyPromise = (async () => {
       try {
@@ -410,7 +368,7 @@ export class LeaseCreator {
           role: "owner",
         });
 
-        if (isLeaseEndedOrEnding(managed)) {
+        if (Lease.isLeaseEndedOrEnding(managed)) {
           await released(control);
           return;
         }
@@ -418,6 +376,11 @@ export class LeaseCreator {
         const runtime = new RuntimeSession(control, {
           ...(managed.humanize !== undefined ? { humanize: managed.humanize } : {}),
         });
+        // One lease files dir from the start: page downloads (guid-named), staged uploads, and the CDP
+        // gateway's download and file-input root all resolve to it, whoever writes first.
+        await runtime
+          .enableDownloads()
+          .catch((error: unknown) => debuglog("belljar")(`lease: downloads not enabled: ${String(error)}`));
         const profile = managed.pendingProfile;
         if (profile) {
           managed.pendingProfile = undefined;
@@ -428,7 +391,7 @@ export class LeaseCreator {
             throw error;
           }
           // A DELETE during restore found no runtime to close: release it here and never grant.
-          if (isLeaseEndedOrEnding(managed)) {
+          if (Lease.isLeaseEndedOrEnding(managed)) {
             await released(runtime, control);
             return;
           }
@@ -461,7 +424,7 @@ export class LeaseCreator {
         managed.runtime = runtime;
         managed.ownerBootstrapGrantId = ownerGrant.grantId;
         managed.readySettled = true;
-        wakeWaiters(managed);
+        Lease.wakeWaiters(managed);
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         managed.failureCode = /expired/i.test(msg) ? "lease_expired" : "readiness_failed";
@@ -469,22 +432,22 @@ export class LeaseCreator {
           journal.recordFailureCode(managed.leaseId, managed.failureCode);
         }
         managed.readySettled = true;
-        if (!isLeaseEndedOrEnding(managed)) {
+        if (!Lease.isLeaseEndedOrEnding(managed)) {
           const receipt = await backend.provider
             .end(managed.leaseId, this.ctx.generationOf(managed), "engine_crash")
             .catch(() => undefined);
-          if (receipt && isConfirmedRetirementReceipt(receipt)) {
+          if (receipt && Lease.isConfirmedRetirementReceipt(receipt)) {
             this.ctx.retire(managed, receipt);
           } else {
             managed.state = { kind: "reap_failed", error: "readiness_cleanup_failed" };
           }
         }
-        wakeWaiters(managed);
+        Lease.wakeWaiters(managed);
       }
     })();
   }
 
-  private loadProfile(principalId: string, request: LeaseProfileRequest): LoadedProfile {
+  private loadProfile(principalId: string, request: Lease.LeaseProfileRequest): LoadedProfile {
     if (!this.profileStore) {
       throw new DaemonHttpError(400, "bad_request", "profile_store_unavailable");
     }
@@ -501,7 +464,7 @@ export class LeaseCreator {
       if (!loaded) throw new DaemonHttpError(404, "not_found", "profile_not_found");
       return loaded;
     } catch (error) {
-      throw profileHttpError(error);
+      throw Lease.profileHttpError(error);
     }
   }
 }

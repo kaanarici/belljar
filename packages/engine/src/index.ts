@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-export { runWarmPoolBenchmark } from "./bench.ts";
+
+export type { LocalLeaseProviderOptions } from "./browser-slots.ts";
 export {
   CdpConnectionClosedError,
   CdpProtocolError,
@@ -9,25 +10,35 @@ export {
 } from "./cdp.ts";
 export {
   assertSafeChromeExtraArgs,
+  ChromeArgRejectedError,
+  inspectProcessGroup,
+  isProcessAlive,
+  isProcessGroupAlive,
+  type ProcessGroupMember,
+  signalProcessGroup,
+} from "./chrome.ts";
+export {
   buildChromeScreenInfoArg,
   buildCleanChromeUserAgent,
   buildPersonaUserAgent,
-  ChromeArgRejectedError,
   type ChromeBinaryInfo,
+  ChromeBinaryProbeError,
+  type ChromeBinaryProbeReason,
   type ChromeScreenInfoOptions,
+  DEFAULT_CHROME_VERSION_TIMEOUT_MS,
+  type InspectChromeBinaryOptions,
   inspectChromeBinary,
-  isProcessAlive,
-} from "./chrome.ts";
+  inspectChromeBinaryAsync,
+} from "./chrome-binary.ts";
 export { QuietBrowserControl } from "./control.ts";
+export { type ParsedUpstreamProxyEntry, parseUpstreamProxyPool } from "./egress/proxy-config.ts";
 export {
   generateTotp,
   HostEgressBroker,
   isLoopbackIp,
   isPrivateOrReservedIp,
   type OutboundRequest,
-  type ParsedUpstreamProxyEntry,
   parseTargetUrl,
-  parseUpstreamProxyPool,
   redactUrl,
   SecretVault,
   type SelectedProxyExit,
@@ -45,14 +56,18 @@ export {
 } from "./identity.ts";
 export { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "./keyboard.ts";
 export {
-  ENGINE_STEALTH_GAP_MAP,
-  type EngineStealthGapEntry,
-  GEO_PROFILES,
-  type GeoProfileSpec,
   inferGeoFromUpstreamProxy,
   normalizeGeoCode,
   type ProxyGeoHint,
   type ResolvePersonaContext,
+  resolveMergedPersona,
   resolvePersona,
 } from "./persona.ts";
-export { LocalLeaseProvider, type LocalLeaseProviderOptions } from "./pool.ts";
+export { GEO_PROFILES, type GeoProfileSpec } from "./persona-catalog.ts";
+export { LocalLeaseProvider } from "./pool.ts";
+export {
+  clearProxyGeoProbeCache,
+  type ProbeUpstreamProxyGeoOptions,
+  probeUpstreamProxyGeo,
+  resolveUpstreamProxyWithGeo,
+} from "./proxy-geo.ts";

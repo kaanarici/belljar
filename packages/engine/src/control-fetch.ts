@@ -1,0 +1,288 @@
+import { debuglog } from "node:util";
+import type * as Contracts from "@belljar/contracts";
+import { READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
+import { CdpConnectionClosedError } from "./cdp.ts";
+import { mapCdpResourceType, pushRefusal } from "./control-network.ts";
+import type { ControlState } from "./control-state.ts";
+import { parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
+
+/** Headers a request hook may never set: routing, proxy credentials, and framing. */
+const HOOK_FORBIDDEN_HEADER =
+  /^(?::.*|host|connection|content-length|transfer-encoding|keep-alive|upgrade|te|trailer|proxy-.*)$/i;
+
+type FetchHeader = { name: string; value: string };
+
+/** The Fetch gate reads policy and writes only receipts and the active tab's blocked-redirect fact. */
+type FetchState = Pick<
+  ControlState,
+  | "cdp"
+  | "ownedSessions"
+  | "childSessions"
+  | "egressPolicy"
+  | "secretVault"
+  | "socketGuardActive"
+  | "onExfilAttempt"
+  | "readOnly"
+  | "stripTypes"
+  | "broker"
+  | "requestHook"
+  | "closed"
+  | "fetchInterceptorInstalled"
+  | "armSocketGuard"
+  | "recordBlockedNavRedirect"
+  | "leaseId"
+  | "generation"
+  | "cdpReceipts"
+  | "addUnsubscriber"
+>;
+
+interface PausedRequest {
+  url?: string;
+  method?: string;
+  headers?: Record<string, string>;
+  postData?: string;
+  hasPostData?: boolean;
+  postDataEntries?: Array<{ bytes?: string }>;
+}
+
+function mergeHookHeaders(base: Record<string, string>, extra: Record<string, string>): FetchHeader[] {
+  const merged = new Map<string, FetchHeader>();
+  for (const [name, value] of Object.entries(base)) merged.set(name.toLowerCase(), { name, value });
+  for (const [name, value] of Object.entries(extra)) {
+    if (!HOOK_FORBIDDEN_HEADER.test(name)) merged.set(name.toLowerCase(), { name, value: String(value) });
+  }
+  return [...merged.values()];
+}
+
+async function handleRequestStage(
+  ctx: FetchState,
+  sid: string,
+  requestId: string,
+  req: PausedRequest | undefined,
+  resourceType: Contracts.ResourceType,
+  networkId: string | undefined,
+): Promise<void> {
+  const rawUrl = req?.url ?? "";
+  const parsed = rawUrl ? parseTargetUrl(rawUrl) : null;
+  const refuse = (blockedReason: string, errorReason = "BlockedByClient"): void => {
+    pushRefusal(ctx, {
+      requestId,
+      method: req?.method,
+      url: rawUrl,
+      resourceType,
+      blockedReason,
+      requestHeaders: req?.headers,
+    });
+    resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason });
+  };
+  // Secrets can be registered after a page loads: refresh this session's socket rules before it proceeds.
+  if (ctx.socketGuardActive) await ctx.armSocketGuard(sid);
+  const exfil = await inspectPausedRequest(ctx, sid, req, networkId);
+  if (ctx.closed) return;
+  if (exfil) {
+    refuse(
+      exfil.encoding === "unscannable" ? "exfiltration_unscannable_body" : "exfiltration_blocked",
+      "AccessDenied",
+    );
+    try {
+      ctx.onExfilAttempt?.(exfil);
+    } catch {
+      // an observer failure must never reopen the request
+
+      debuglog("belljar")("control-fetch: Audit callback failed");
+    }
+    return;
+  }
+  if (ctx.readOnly && !READ_ONLY_EGRESS_METHODS.has((req?.method ?? "GET").toUpperCase())) {
+    refuse(READ_ONLY_EGRESS_BLOCKED, "AccessDenied");
+    return;
+  }
+  if (ctx.stripTypes.has(resourceType)) {
+    if (resourceType === "image" || resourceType === "media" || resourceType === "font") {
+      ctx.broker.recordExternalStripped(resourceType);
+    }
+    refuse("asset_stripped");
+    return;
+  }
+  const hook = ctx.requestHook;
+  if (!hook || !parsed) {
+    resolvePaused(ctx, sid, requestId, "Fetch.continueRequest");
+    return;
+  }
+  const validation = await resolveAndValidateTarget(parsed, ctx.egressPolicy, parsed.protocol === "https:");
+  if (!validation.allowed) {
+    refuse(validation.reason);
+    return;
+  }
+  let decision: Contracts.RequestHookDecision;
+  try {
+    decision = await hook({
+      url: rawUrl,
+      method: req?.method ?? "GET",
+      resourceType,
+      headers: { ...req?.headers },
+    });
+  } catch {
+    decision = { kind: "block", reason: "hook_error" };
+  }
+  if (ctx.closed) return;
+  switch (decision.kind) {
+    case "continue":
+      resolvePaused(ctx, sid, requestId, "Fetch.continueRequest");
+      return;
+    case "block":
+      refuse(decision.reason ? `hook_blocked: ${decision.reason}` : "hook_blocked");
+      return;
+    case "setHeaders":
+      resolvePaused(ctx, sid, requestId, "Fetch.continueRequest", {
+        headers: mergeHookHeaders(req?.headers ?? {}, decision.headers ?? {}),
+      });
+      return;
+    case "fulfill": {
+      if (!Number.isInteger(decision.status) || decision.status < 100 || decision.status > 599) {
+        refuse("hook_invalid_fulfill_status");
+        return;
+      }
+      const responseHeaders = Object.entries(decision.headers ?? {})
+        .filter(([name]) => !HOOK_FORBIDDEN_HEADER.test(name))
+        .map(([name, value]) => ({ name, value: String(value) }));
+      const body =
+        typeof decision.body === "string"
+          ? Buffer.from(decision.body, "utf8")
+          : decision.body instanceof Uint8Array
+            ? Buffer.from(decision.body)
+            : Buffer.alloc(0);
+      resolvePaused(ctx, sid, requestId, "Fetch.fulfillRequest", {
+        responseCode: decision.status,
+        responseHeaders,
+        body: body.toString("base64"),
+      });
+      return;
+    }
+    default:
+      refuse("hook_invalid_decision");
+  }
+}
+
+/**
+ * Scans a paused request (URL, headers, and the whole body) for out-of-scope vault secrets. A body that
+ * cannot be read in full (a file- or blob-backed entry, or a failed `getRequestPostData`) fails closed.
+ */
+async function inspectPausedRequest(
+  ctx: FetchState,
+  sid: string,
+  req: PausedRequest | undefined,
+  networkId: string | undefined,
+): Promise<Contracts.ExfilAttemptEvent | null> {
+  const vault = ctx.secretVault;
+  if (!vault || vault.size === 0 || !req?.url) return null;
+  const headersOnly = (): Contracts.ExfilAttemptEvent | null =>
+    vault.inspectOutbound({ url: req.url ?? "", ...(req.headers ? { headers: req.headers } : {}) }) ??
+    vault.unscannableBody(req.url ?? "");
+  const entries = req.postDataEntries ?? [];
+  // An entry without inline bytes is file- or blob-backed: its contents never reach this scan.
+  if (entries.some((e) => typeof e.bytes !== "string")) return headersOnly();
+  let body: string | Uint8Array | undefined =
+    entries.length > 0
+      ? Buffer.concat(entries.map((e) => Buffer.from(e.bytes ?? "", "base64")))
+      : req.postData;
+  if (body === undefined && req.hasPostData) {
+    const fetched = networkId
+      ? await ctx.cdp
+          .send<{ postData?: string; base64Encoded?: boolean }>(
+            "Network.getRequestPostData",
+            { requestId: networkId },
+            sid,
+          )
+          .catch(() => {
+            debuglog("belljar")("control-fetch: Request body unavailable");
+            return null;
+          })
+      : null;
+    if (typeof fetched?.postData !== "string") return headersOnly();
+    body = fetched.base64Encoded ? Buffer.from(fetched.postData, "base64") : fetched.postData;
+  }
+  return vault.inspectOutbound({
+    url: req.url,
+    ...(req.headers ? { headers: req.headers } : {}),
+    ...(body !== undefined ? { body } : {}),
+  });
+}
+
+/** Resolves a paused request; if Chrome rejects the command, fail it rather than leave it hung. */
+function resolvePaused(
+  ctx: FetchState,
+  sid: string,
+  requestId: string,
+  method: "Fetch.continueRequest" | "Fetch.continueResponse" | "Fetch.fulfillRequest" | "Fetch.failRequest",
+  params: Record<string, unknown> = {},
+): void {
+  void ctx.cdp.send(method, { requestId, ...params }, sid).catch((error: unknown) => {
+    if (error instanceof CdpConnectionClosedError || method === "Fetch.failRequest") return;
+    return ctx.cdp
+      .send("Fetch.failRequest", { requestId, errorReason: "Failed" }, sid)
+      .catch(() => debuglog("belljar")("control-fetch: Failed to resolve request"));
+  });
+}
+
+/** Why a paused https redirect response must not be followed, or null when it stays on its origin. */
+function offsiteRedirect(
+  params: Record<string, unknown>,
+  rawUrl: string,
+): { reason: string; headers: Record<string, string> } | null {
+  const status = params.responseStatusCode as number;
+  const origin = parseTargetUrl(rawUrl)?.origin;
+  if (status < 300 || status >= 400 || !rawUrl.startsWith("https:") || !origin) return null;
+  const headers: Record<string, string> = {};
+  for (const h of Array.isArray(params.responseHeaders) ? (params.responseHeaders as FetchHeader[]) : []) {
+    if (typeof h?.name === "string" && typeof h?.value === "string") headers[h.name.toLowerCase()] = h.value;
+  }
+  if (!headers.location) return null;
+  const target = URL.canParse(headers.location, rawUrl)
+    ? parseTargetUrl(new URL(headers.location, rawUrl).toString())
+    : null;
+  if (!target) return { reason: "offsite_redirect_invalid", headers };
+  return target.origin !== origin ? { reason: "offsite_redirect_blocked", headers } : null;
+}
+
+export function installFetchInterceptor(ctx: FetchState): void {
+  if (ctx.fetchInterceptorInstalled) return;
+  ctx.fetchInterceptorInstalled = true;
+  const blockOffsiteHttpsRedirects = !ctx.egressPolicy.followOffsiteRedirects;
+  const off = ctx.cdp.on("Fetch.requestPaused", (params, sid) => {
+    if (sid === undefined || (!ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid))) return;
+    const requestId = typeof params.requestId === "string" ? params.requestId : "";
+    if (!requestId) return;
+    const req = params.request as PausedRequest | undefined;
+    const resourceType = mapCdpResourceType(params.resourceType);
+    if (typeof params.responseErrorReason === "string") {
+      resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: params.responseErrorReason });
+      return;
+    }
+    if (typeof params.responseStatusCode !== "number") {
+      const networkId = typeof params.networkId === "string" ? params.networkId : undefined;
+      handleRequestStage(ctx, sid, requestId, req, resourceType, networkId).catch(() => {
+        resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
+      });
+      return;
+    }
+    const blocked = blockOffsiteHttpsRedirects ? offsiteRedirect(params, req?.url ?? "") : null;
+    if (!blocked) {
+      resolvePaused(ctx, sid, requestId, "Fetch.continueResponse");
+      return;
+    }
+    if (resourceType === "document") ctx.recordBlockedNavRedirect(sid, blocked.reason);
+    pushRefusal(ctx, {
+      requestId,
+      method: req?.method,
+      url: req?.url ?? "",
+      resourceType,
+      status: 403,
+      blockedReason: blocked.reason,
+      requestHeaders: req?.headers,
+      responseHeaders: blocked.headers,
+    });
+    resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
+  });
+  ctx.addUnsubscriber(off);
+}

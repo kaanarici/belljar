@@ -1680,11 +1680,12 @@ describe("HostEgressBroker", () => {
           });
         }
 
-        // Control's own CDP receipts ring is bounded to MAX_RECEIPTS_PER_LEASE (FIFO: newest 1000 kept)
+        // Control's unified receipt ring is bounded to 2 * MAX_RECEIPTS_PER_LEASE (FIFO: newest 2000 kept)
         const combined = control.networkReceipts();
         const cdpOnly = combined.filter((r) => r.requestId.startsWith("cdp-req-"));
-        expect(cdpOnly.length).toBe(MAX_RECEIPTS_PER_LEASE);
-        expect(cdpOnly[0]?.requestId).toBe(`cdp-req-${totalRequests - MAX_RECEIPTS_PER_LEASE}`);
+        expect(combined.length).toBe(MAX_RECEIPTS_PER_LEASE * 2);
+        expect(cdpOnly.length).toBe(MAX_RECEIPTS_PER_LEASE * 2);
+        expect(cdpOnly[0]?.requestId).toBe("cdp-req-0");
         expect(cdpOnly[cdpOnly.length - 1]?.requestId).toBe(`cdp-req-${totalRequests - 1}`);
         expect(control.droppedReceipts).toBe(totalRequests - MAX_RECEIPTS_PER_LEASE + broker.droppedReceipts);
         expect(control.egressMeteringStats().droppedReceipts).toBe(control.droppedReceipts);
@@ -1842,5 +1843,106 @@ describe("HostEgressBroker", () => {
     expect(ring.size).toBe(0);
     expect(ring.dropped).toBe(0);
     expect(ring.toArray()).toEqual([]);
+  });
+});
+
+describe("HostEgressBroker upstream connection drops", () => {
+  const PROXY_USER = "drop-user-41";
+  const PROXY_PASS = "drop-pass-secret-77";
+  let dropper: net.Server;
+  let dropPort = 0;
+  let dropOrigin = "";
+
+  beforeAll(async () => {
+    // Commits to the request (reads its head), then drops the TCP connection without answering.
+    dropper = net.createServer((sock) => {
+      sock.once("data", () => sock.destroy());
+      sock.on("error", () => sock.destroy());
+    });
+    dropper.listen(0, "127.0.0.1");
+    await once(dropper, "listening");
+    dropPort = (dropper.address() as net.AddressInfo).port;
+    dropOrigin = `http://127.0.0.1:${dropPort}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => dropper.close(() => resolve()));
+  });
+
+  test("a direct upstream commit-then-drop resets the client connection instead of synthesizing 502", async () => {
+    const broker = await HostEgressBroker.start({ upstreamTimeoutMs: 2_000 });
+    try {
+      broker.bind("lease-direct-drop", 1, { allowLoopbackOrigins: [dropOrigin] });
+      const outcome = await proxyHttpRequest(broker.port, `${dropOrigin}/order`).then(
+        (res) => ({ status: res.status, error: "" }),
+        (err: Error & { code?: string }) => ({ status: 0, error: err.code ?? err.message }),
+      );
+      expect(outcome.status).toBe(0);
+      expect(outcome.error).toMatch(/ECONNRESET|socket hang up/i);
+    } finally {
+      await broker.close();
+    }
+  });
+
+  test("a delayed POST drop (RST or FIN) after body end sends zero bytes and never synthesizes HTTP 200", async () => {
+    for (const mode of ["rst", "fin"] as const) {
+      const delayedDropper = http.createServer((req) => {
+        req.resume();
+        req.once("end", () => {
+          setTimeout(() => {
+            if (mode === "rst") req.socket.resetAndDestroy();
+            else req.socket.destroy();
+          }, 30);
+        });
+      });
+      delayedDropper.listen(0, "127.0.0.1");
+      await once(delayedDropper, "listening");
+      const port = (delayedDropper.address() as net.AddressInfo).port;
+      const origin = `http://127.0.0.1:${port}`;
+      const broker = await HostEgressBroker.start({ upstreamTimeoutMs: 2_000 });
+      try {
+        broker.bind("lease-post-drop", 1, { allowLoopbackOrigins: [origin] });
+        const raw = await new Promise<{ bytes: string; error: string }>((resolve) => {
+          let bytes = "";
+          let error = "";
+          const sock = net.connect(broker.port, "127.0.0.1", () => {
+            const payload = JSON.stringify({ claim: "EXP-5581" });
+            sock.write(
+              `POST ${origin}/submit HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(payload)}\r\nConnection: close\r\n\r\n${payload}`,
+            );
+          });
+          sock.on("data", (chunk) => {
+            bytes += chunk.toString("utf8");
+          });
+          sock.on("error", (err: NodeJS.ErrnoException) => {
+            error = err.code ?? err.message;
+          });
+          sock.on("close", () => resolve({ bytes, error }));
+        });
+        expect(raw.bytes).toBe("");
+        expect(raw.bytes).not.toContain("200 OK");
+        expect(raw.bytes).not.toContain("502");
+      } finally {
+        await broker.close();
+        await new Promise<void>((resolve) => delayedDropper.close(() => resolve()));
+      }
+    }
+  });
+
+  test("an upstream proxy that drops the connection still answers 502 without leaking credentials", async () => {
+    const broker = await HostEgressBroker.start({
+      upstreamTimeoutMs: 2_000,
+      upstreamProxy: { url: `http://${PROXY_USER}:${PROXY_PASS}@127.0.0.1:${dropPort}`, tier: "isp" },
+    });
+    try {
+      broker.bind("lease-proxy-drop", 1, { allowLoopbackOrigins: [dropOrigin] });
+      const res = await proxyHttpRequest(broker.port, `${dropOrigin}/order`);
+      expect(res.status).toBe(502);
+      const dump = JSON.stringify({ body: res.body, headers: res.headers, receipts: broker.getReceipts() });
+      expect(dump).not.toContain(PROXY_USER);
+      expect(dump).not.toContain(PROXY_PASS);
+    } finally {
+      await broker.close();
+    }
   });
 });

@@ -274,22 +274,24 @@ export async function prewarmSandboxAssets(
     }
   }
 
-  if (uniqueExisting.length === 0) {
+  const statsByPath = new Map<string, PrewarmFileStats>();
+  const summarize = (timedOut: boolean): PrewarmAssetsResult => {
+    const files = uniqueExisting.flatMap((p) => statsByPath.get(p) ?? []);
     return {
-      files: [],
-      filesWarmed: 0,
-      bytesRead: 0,
+      files,
+      filesWarmed: files.length,
+      bytesRead: files.reduce((acc, f) => acc + f.bytes, 0),
       durationMs: Math.max(0, Math.round(performance.now() - started)),
-      mode: "empty",
-      timedOut: false,
+      mode: summarizeMode(files),
+      timedOut,
     };
-  }
+  };
+  if (uniqueExisting.length === 0) return summarize(false);
 
   const nativeBin = options.preferFallback
     ? null
     : resolvePrewarmCacheBinary(options.binaryPath, options.env);
 
-  const statsByPath = new Map<string, PrewarmFileStats>();
   let fallbackTargets: string[] = uniqueExisting;
   let nativeTimedOut = false;
 
@@ -337,21 +339,7 @@ export async function prewarmSandboxAssets(
 
     nativeTimedOut = poolTimedOut || results.some((r) => r.timedOut);
 
-    if (failedPaths.length === 0) {
-      const files = uniqueExisting.flatMap((p) => {
-        const s = statsByPath.get(p);
-        return s ? [s] : [];
-      });
-      const bytesRead = files.reduce((acc, f) => acc + f.bytes, 0);
-      return {
-        files,
-        filesWarmed: files.length,
-        bytesRead,
-        durationMs: Math.max(0, Math.round(performance.now() - started)),
-        mode: summarizeMode(files),
-        timedOut: nativeTimedOut,
-      };
-    }
+    if (failedPaths.length === 0) return summarize(nativeTimedOut);
 
     fallbackTargets = failedPaths;
   }
@@ -366,19 +354,5 @@ export async function prewarmSandboxAssets(
   for (const r of jsResults) {
     statsByPath.set(r.stats.path, r.stats);
   }
-  const files = uniqueExisting.flatMap((p) => {
-    const s = statsByPath.get(p);
-    return s ? [s] : [];
-  });
-  const bytesRead = files.reduce((acc, f) => acc + f.bytes, 0);
-  const timedOut = nativeTimedOut || jsPoolTimedOut || jsResults.some((r) => r.timedOut);
-
-  return {
-    files,
-    filesWarmed: files.length,
-    bytesRead,
-    durationMs: Math.max(0, Math.round(performance.now() - started)),
-    mode: summarizeMode(files),
-    timedOut,
-  };
+  return summarize(nativeTimedOut || jsPoolTimedOut || jsResults.some((r) => r.timedOut));
 }

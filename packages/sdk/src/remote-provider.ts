@@ -1,93 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
+import type * as Contracts from "@belljar/contracts";
 import {
-  type AcquireResult,
   ActionUnknownAfterDispatchError,
   attachInternalReadyToken,
-  type BrowserControl,
-  type ControlAttachOptions,
-  type ControlAttachReply,
+  CATALOG_VERSION,
+  CATALOG_VERSION_HEADER,
+  CatalogOpError,
   ControlAuthError,
-  type ControlCapability,
-  type ControlIssueReply,
-  type ControlRequest,
-  type ControlRole,
-  type ControlStateView,
-  type CreateLease,
-  type CreateReply,
-  createEmptyResourceByteMap,
-  type FlightTrace,
+  decodeLabels,
   formatGenerationEtag,
-  type GrantWire,
   HTTP_V1_ROUTES,
-  type HumanizeOptions,
   hashScopedToken,
+  isCatalogOpName,
   LeaseExpiredError,
-  type LeaseProvider,
-  type LeaseStatus,
-  type NavigateOptions,
-  type NavigateResult,
-  type NetworkReceipt,
-  type OpMap,
-  type OpName,
-  type OpReply,
-  type PendingLease,
-  type ReadyLease,
-  type ReadyResult,
-  type ResolvedPersona,
-  type ResourceType,
-  type RetirementReason,
-  type RetirementReceipt,
-  type ScopedControlToken,
-  type SessionMetaDelta,
-  type SessionSpec,
   StaleGenerationError,
   TabError,
-  type WireErrorBody,
-  type WireErrorCode,
   wireJsonReplacer,
 } from "@belljar/contracts";
 import { isLoopbackIp } from "@belljar/engine";
+import * as GraduatedReads from "./graduated-reads.ts";
+import * as RemoteControl from "./remote-control.ts";
+import { RemoteWebhooks } from "./webhooks.ts";
 
-export class RemoteHttpError extends Error {
-  readonly status: number;
-  readonly code: WireErrorCode | "network_error";
-  readonly reason?: string;
-  readonly retryAfterMs?: number;
-  readonly requestId?: string;
-
-  constructor(params: {
-    status: number;
-    code: WireErrorCode | "network_error";
-    reason?: string;
-    retryAfterMs?: number;
-    requestId?: string;
-    message?: string;
-  }) {
-    super(
-      params.message ?? `${params.code}${params.reason ? `: ${params.reason}` : ""} (HTTP ${params.status})`,
-    );
-    this.name = "RemoteHttpError";
-    this.status = params.status;
-    this.code = params.code;
-    this.reason = params.reason;
-    this.retryAfterMs = params.retryAfterMs;
-    this.requestId = params.requestId;
-  }
-}
-
-export class UnsupportedRemoteOperationError extends Error {
-  readonly code = "unsupported_remote_operation" as const;
-  readonly operation: string;
-
-  constructor(operation: string) {
-    super(
-      `Operation "${operation}" is not supported on remote browser sessions (unsupported_remote_operation)`,
-    );
-    this.name = "UnsupportedRemoteOperationError";
-    this.operation = operation;
-  }
-}
+export { RemoteBrowserControl } from "./remote-control.ts";
 
 export interface RemoteLeaseProviderOptions {
   endpoint: string;
@@ -98,15 +34,11 @@ export interface RemoteLeaseProviderOptions {
 
 interface TrackedRemoteLease {
   handle: string;
-  leaseId: string;
-  pending: PendingLease;
   generation: number;
-  cachedStatus?: LeaseStatus;
-  resolvedPersona?: ResolvedPersona;
-  resolvedHumanize?: boolean | HumanizeOptions;
-  ownerGrant?: GrantWire;
-  sessionGrant?: GrantWire;
-  initialMeta?: SessionMetaDelta;
+  cachedStatus?: Contracts.LeaseStatus;
+  resolvedPersona?: Contracts.ResolvedPersona;
+  resolvedHumanize?: boolean | Contracts.HumanizeOptions;
+  ownerGrant?: Contracts.GrantWire;
 }
 
 export function validateRemoteEndpointUrl(rawEndpoint: string, allowInsecureLoopback = true): URL {
@@ -116,14 +48,10 @@ export function validateRemoteEndpointUrl(rawEndpoint: string, allowInsecureLoop
   } catch {
     throw new Error(`Invalid remote endpoint URL: ${rawEndpoint}`);
   }
-  if (parsed.protocol === "https:") {
-    return parsed;
-  }
+  if (parsed.protocol === "https:") return parsed;
   const host = parsed.hostname.replace(/^\[|\]$/g, "");
   const isLoopback = host === "localhost" || isLoopbackIp(host);
-  if (parsed.protocol === "http:" && allowInsecureLoopback && isLoopback) {
-    return parsed;
-  }
+  if (parsed.protocol === "http:" && allowInsecureLoopback && isLoopback) return parsed;
   throw new Error(
     `Remote endpoint must use HTTPS for non-loopback origins (received ${parsed.protocol}//${parsed.host})`,
   );
@@ -133,7 +61,7 @@ function mapWireErrorToDomain(
   leaseId: string,
   generation: number,
   status: number,
-  body: WireErrorBody | null,
+  body: Contracts.WireErrorBody | null,
   retryAfterHeader?: string | null,
 ): Error {
   const code = body?.error?.code ?? "internal_error";
@@ -144,12 +72,11 @@ function mapWireErrorToDomain(
       ? Number(retryAfterHeader) * 1000
       : undefined);
 
-  if (code === "stale_generation") {
-    return new StaleGenerationError(leaseId, generation, -1);
+  if (code === "version_unsupported" || code === "invalid_argument" || code === "unknown_op") {
+    return new CatalogOpError(code, reason);
   }
-  if (code === "lease_expired") {
-    return new LeaseExpiredError(leaseId, Date.now());
-  }
+  if (code === "stale_generation") return new StaleGenerationError(leaseId, generation, -1);
+  if (code === "lease_expired") return new LeaseExpiredError(leaseId, Date.now());
   if (code === "action_unknown_after_dispatch") {
     return new ActionUnknownAfterDispatchError(
       "remote_op",
@@ -157,182 +84,31 @@ function mapWireErrorToDomain(
       reason ?? "Action outcome uncertain after dispatch",
     );
   }
-  if (reason === "tab_not_found" || reason === "last_tab") {
-    return new TabError(reason);
-  }
+  if (reason === "tab_not_found" || reason === "last_tab") return new TabError(reason);
   if (code === "forbidden") {
     return new ControlAuthError("capability_exceeded", leaseId, reason ?? "forbidden");
   }
-  return new RemoteHttpError({
+  return new RemoteControl.RemoteHttpError({
     status,
     code,
     ...(reason ? { reason } : {}),
+    ...(body?.error?.retryable !== undefined ? { retryable: body.error.retryable } : {}),
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(body?.error?.requestId ? { requestId: body.error.requestId } : {}),
   });
 }
 
-export class RemoteBrowserControl implements BrowserControl {
-  readonly leaseId: string;
-  readonly generation: number;
-  readonly capability: ControlCapability;
-  readonly role: ControlRole;
-  readonly handle: string;
-  readonly sessionGrant: GrantWire;
-  private readonly provider: RemoteLeaseProvider;
-  private latestMeta: SessionMetaDelta;
-  private cachedStateView: ControlStateView | null = null;
-  private closed = false;
-
-  constructor(params: {
-    leaseId: string;
-    generation: number;
-    capability: ControlCapability;
-    role: ControlRole;
-    handle: string;
-    sessionGrant: GrantWire;
-    initialMeta: SessionMetaDelta;
-    provider: RemoteLeaseProvider;
-  }) {
-    this.leaseId = params.leaseId;
-    this.generation = params.generation;
-    this.capability = params.capability;
-    this.role = params.role;
-    this.handle = params.handle;
-    this.sessionGrant = params.sessionGrant;
-    this.latestMeta = params.initialMeta;
-    this.provider = params.provider;
-  }
-
-  get isClosed(): boolean {
-    return this.closed;
-  }
-
-  get meta(): SessionMetaDelta {
-    return this.latestMeta;
-  }
-
-  async callOp<K extends OpName>(
-    op: K,
-    args: OpMap[K]["args"],
-    idempotencyKey?: string,
-  ): Promise<OpReply<K>> {
-    if (this.closed) {
-      throw new Error(`RemoteBrowserControl for lease ${this.leaseId} is closed`);
-    }
-    const reply = await this.provider.dispatchRemoteOp({
-      handle: this.handle,
-      leaseId: this.leaseId,
-      generation: this.generation,
-      bearerToken: this.sessionGrant.token,
-      op,
-      args,
-      ...(idempotencyKey ? { idempotencyKey } : {}),
-    });
-    if (reply.meta.seq >= this.latestMeta.seq) {
-      this.latestMeta = reply.meta;
-    }
-    return reply;
-  }
-
-  async issueControlGrant(
-    request: Extract<ControlRequest, { op: "issue" }>,
-    idempotencyKey?: string,
-  ): Promise<ControlIssueReply> {
-    return this.provider.issueControlGrant({
-      handle: this.handle,
-      leaseId: this.leaseId,
-      generation: this.generation,
-      bearerToken: this.sessionGrant.token,
-      request,
-      ...(idempotencyKey ? { idempotencyKey } : {}),
-    });
-  }
-
-  async revokeControlGrant(grantId: string): Promise<void> {
-    await this.provider.revokeControlGrant({
-      handle: this.handle,
-      leaseId: this.leaseId,
-      generation: this.generation,
-      bearerToken: this.sessionGrant.token,
-      grantId,
-    });
-  }
-
-  async navigate(url: string, options?: NavigateOptions): Promise<NavigateResult> {
-    const reply = await this.callOp("goto", { url, ...(options ? { options } : {}) }, randomUUID());
-    return reply.value;
-  }
-
-  async evaluateIsolated<T = unknown>(expression: string): Promise<T> {
-    const reply = await this.callOp("controlEvaluateIsolated", { expression });
-    return reply.value as T;
-  }
-
-  async waitForSelector(selector: string, timeoutMs?: number): Promise<boolean> {
-    const reply = await this.callOp("controlWaitForSelector", {
-      selector,
-      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-    });
-    return reply.value;
-  }
-
-  async queryText(selector: string): Promise<string | null> {
-    const reply = await this.callOp("controlQueryText", { selector });
-    return reply.value;
-  }
-
-  async screenshot(): Promise<Uint8Array> {
-    const reply = await this.callOp("controlScreenshot", {});
-    return new Uint8Array(Buffer.from(reply.value.base64, "base64"));
-  }
-
-  async refreshStateView(): Promise<ControlStateView> {
-    const reply = await this.callOp("controlTrace", {});
-    this.cachedStateView = reply.value;
-    return reply.value;
-  }
-
-  networkReceipts(): NetworkReceipt[] {
-    return this.cachedStateView ? [...this.cachedStateView.networkReceipts] : [];
-  }
-
-  bytesByResourceType(): Record<ResourceType, number> {
-    return this.cachedStateView
-      ? { ...this.cachedStateView.bytesByResourceType }
-      : createEmptyResourceByteMap();
-  }
-
-  getLastMainDocumentStatus(): number | undefined {
-    return this.cachedStateView?.lastMainDocumentStatus;
-  }
-
-  flightTrace(): FlightTrace {
-    if (this.cachedStateView) {
-      return this.cachedStateView.flightTrace;
-    }
-    return {
-      leaseId: this.leaseId,
-      generation: this.generation,
-      principalId: "",
-      startedAtMs: 0,
-      actions: [],
-      network: [],
-      bytesByResourceType: createEmptyResourceByteMap(),
-      terminalOutcome: "ok",
-    };
-  }
-
-  /** Closes the client adapter only; does NOT end the remote lease (end() is the retirement authority). */
-  async close(): Promise<void> {
-    this.closed = true;
-  }
-}
-
-export class RemoteLeaseProvider implements LeaseProvider {
+export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedReads.GraduatedReadClient {
+  readonly #hooks = new RemoteWebhooks((path, method, body) =>
+    this.requestJson(path, { method, body, bearer: this.apiKey }, { leaseId: "", generation: 0 }),
+  );
+  readonly registerWebhook = (input: Contracts.CreateWebhook) => this.#hooks.registerWebhook(input);
+  readonly listWebhooks = () => this.#hooks.listWebhooks();
+  readonly deleteWebhook = (id: string) => this.#hooks.deleteWebhook(id);
   readonly baseOrigin: string;
+  readonly #reads: GraduatedReads.RemoteGraduatedReads;
   private readonly apiKey: string;
-  private readonly fetchFn: typeof globalThis.fetch;
+  readonly fetchImpl: typeof globalThis.fetch;
   private readonly tracked = new Map<string, TrackedRemoteLease>();
 
   constructor(options: RemoteLeaseProviderOptions) {
@@ -342,19 +118,36 @@ export class RemoteLeaseProvider implements LeaseProvider {
       throw new Error("RemoteLeaseProvider requires a non-empty apiKey");
     }
     this.apiKey = options.apiKey.trim();
-    this.fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#reads = new GraduatedReads.RemoteGraduatedReads(this.baseOrigin, this.apiKey, this.fetchImpl);
+  }
+  /** Registers a qualified plan for pre-lease graduated reads; no browser lease is opened. */
+  registerGraduatedRead(
+    plan: Contracts.GraduatedReadPlan,
+    options?: GraduatedReads.RegisterGraduatedReadOptions,
+  ): Promise<Contracts.GraduatedReadPlanSummary> {
+    return this.#reads.registerGraduatedRead(plan, options);
+  }
+  listGraduatedReads(): Promise<Contracts.GraduatedReadPlanSummary[]> {
+    return this.#reads.listGraduatedReads();
+  }
+  /** Drift, egress and upstream failures resolve to `{ ok: false, ... }`; auth, 404 and transport errors throw. */
+  executeGraduatedRead(
+    planId: string,
+    options?: GraduatedReads.ExecuteGraduatedReadCallOptions,
+  ): Promise<Contracts.GraduatedReadExecutionResult> {
+    return this.#reads.executeGraduatedRead(planId, options);
+  }
+  deleteGraduatedRead(planId: string): Promise<boolean> {
+    return this.#reads.deleteGraduatedRead(planId);
   }
 
   getHandleForLease(leaseId: string): string | undefined {
     return this.tracked.get(leaseId)?.handle;
   }
-
-  getResolvedStealth(leaseId: string):
-    | {
-        persona?: ResolvedPersona;
-        humanize?: boolean | HumanizeOptions;
-      }
-    | undefined {
+  getResolvedStealth(
+    leaseId: string,
+  ): { persona?: Contracts.ResolvedPersona; humanize?: boolean | Contracts.HumanizeOptions } | undefined {
     const entry = this.tracked.get(leaseId);
     if (!entry || (entry.resolvedPersona === undefined && entry.resolvedHumanize === undefined)) {
       return undefined;
@@ -380,25 +173,21 @@ export class RemoteLeaseProvider implements LeaseProvider {
       ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
       ...(init.headers ?? {}),
     };
-    const res = await this.fetchFn(`${this.baseOrigin}${path}`, {
+    const res = await this.fetchImpl(`${this.baseOrigin}${path}`, {
       method: init.method,
       headers,
       redirect: "error",
       ...(init.body !== undefined ? { body: JSON.stringify(init.body, wireJsonReplacer) } : {}),
     });
 
-    if (res.status === 204) {
-      return { status: 204, data: undefined as T, headers: res.headers };
-    }
+    if (res.status === 204) return { status: 204, data: undefined as T, headers: res.headers };
 
     const rawText = await res.text();
     let parsed: unknown = null;
-    if (rawText.length > 0) {
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        parsed = null;
-      }
+    try {
+      if (rawText.length > 0) parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
     }
 
     if (!res.ok) {
@@ -406,7 +195,7 @@ export class RemoteLeaseProvider implements LeaseProvider {
         leaseContext.leaseId,
         leaseContext.generation,
         res.status,
-        parsed as WireErrorBody | null,
+        parsed as Contracts.WireErrorBody | null,
         res.headers.get("retry-after"),
       );
     }
@@ -414,9 +203,13 @@ export class RemoteLeaseProvider implements LeaseProvider {
     return { status: res.status, data: parsed as T, headers: res.headers };
   }
 
-  async acquire(spec: SessionSpec, requestId: string, deadlineMs: number): Promise<AcquireResult> {
+  async acquire(
+    spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels">,
+    requestId: string,
+    deadlineMs: number,
+  ): Promise<Contracts.AcquireResult> {
     const ttlMs = Math.max(1_000, Math.floor(Math.min(spec.deadlineMs, deadlineMs) - Date.now()));
-    const egress: CreateLease["egress"] = {};
+    const egress: Contracts.CreateLease["egress"] = {};
     if (spec.egressPolicy.allowedOrigins?.length)
       egress.allowedOrigins = [...spec.egressPolicy.allowedOrigins];
     if (spec.egressPolicy.allowLoopbackOrigins?.length) {
@@ -434,8 +227,9 @@ export class RemoteLeaseProvider implements LeaseProvider {
 
     const hasStealthPersona = spec.persona !== undefined || spec.stealth !== undefined;
     const includeRenderProfile = spec.explicitRenderProfile !== false || !hasStealthPersona;
-    const payload: CreateLease = {
+    const payload: Contracts.CreateLease = {
       ttlMs,
+      ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
       ...(spec.engineDigest && spec.engineDigest !== "external" ? { engineDigest: spec.engineDigest } : {}),
       ...(includeRenderProfile ? { renderProfile: spec.renderProfile } : {}),
       ...(spec.persona !== undefined ? { persona: spec.persona } : {}),
@@ -445,7 +239,7 @@ export class RemoteLeaseProvider implements LeaseProvider {
     };
 
     try {
-      const { data } = await this.requestJson<CreateReply>(
+      const { data } = await this.requestJson<Contracts.CreateReply>(
         `${HTTP_V1_ROUTES.leases}?waitMs=1000`,
         {
           method: "POST",
@@ -458,15 +252,13 @@ export class RemoteLeaseProvider implements LeaseProvider {
 
       this.tracked.set(data.acquired.leaseId, {
         handle: data.handle,
-        leaseId: data.acquired.leaseId,
-        pending: data.acquired,
         generation: data.status.generation,
         cachedStatus: data.status,
         ...(data.status.owner ? { ownerGrant: data.status.owner } : {}),
       });
       return data.acquired;
     } catch (error) {
-      if (error instanceof RemoteHttpError && error.code === "capacity_refused") {
+      if (error instanceof RemoteControl.RemoteHttpError && error.code === "capacity_refused") {
         return {
           ok: false,
           outcome: "capacity_refused",
@@ -479,12 +271,45 @@ export class RemoteLeaseProvider implements LeaseProvider {
     }
   }
 
-  async ready(lease: PendingLease): Promise<ReadyResult> {
-    const entry = this.tracked.get(lease.leaseId);
-    if (!entry) {
-      throw new Error(`Unknown remote lease: ${lease.leaseId}`);
-    }
+  async listSessions(filter: { labels?: Record<string, string>; label?: string } = {}) {
+    const query = new URLSearchParams();
+    if (filter.label !== undefined) query.append("label", filter.label);
+    const labels = decodeLabels(filter.labels === undefined ? {} : filter.labels);
+    if (!labels.ok) throw new TypeError(labels.reason);
+    for (const [k, v] of Object.entries(labels.value)) query.append("label", `${k}=${v}`);
+    const path = HTTP_V1_ROUTES.leases + (query.size ? `?${query}` : "");
+    const { data } = await this.requestJson<Contracts.ListLeasesReplyV1>(
+      path,
+      { method: "GET", bearer: this.apiKey },
+      { leaseId: "", generation: 0 },
+    );
+    return data.leases;
+  }
+  async attachSession(id: string) {
+    const matches = (await this.listSessions()).filter((row) => row.handle === id || row.leaseId === id);
+    const row = matches[0];
+    if (!row || matches.length !== 1)
+      throw new RemoteControl.RemoteHttpError({ status: 404, code: "not_found", reason: "lease_not_found" });
+    const { leaseId, handle, generation, expiresAtMs: deadlineMs } = row;
+    const entry: TrackedRemoteLease = { handle, generation };
+    const ready = await this.resolveReady({ leaseId, deadlineMs }, entry);
+    const capability = entry.cachedStatus?.attachedCapability ?? ready.controlToken.capability;
+    this.tracked.set(leaseId, entry);
+    const control = await this.openControl(ready.lease, capability);
+    return { ...ready, control };
+  }
 
+  async ready(lease: Contracts.PendingLease): Promise<Contracts.ReadyResult> {
+    const entry = this.tracked.get(lease.leaseId);
+    if (!entry) throw new Error(`Unknown remote lease: ${lease.leaseId}`);
+
+    return this.resolveReady(lease, entry);
+  }
+
+  private async resolveReady(
+    lease: Pick<Contracts.PendingLease, "leaseId" | "deadlineMs">,
+    entry: TrackedRemoteLease,
+  ) {
     let statusObj = entry.cachedStatus;
     while (
       (!statusObj?.ready || !statusObj.owner) &&
@@ -494,11 +319,14 @@ export class RemoteLeaseProvider implements LeaseProvider {
     ) {
       const remaining = Math.max(0, lease.deadlineMs - Date.now());
       const waitMs = Math.min(2_000, remaining);
-      const { data } = await this.requestJson<LeaseStatus>(
+      const { data } = await this.requestJson<Contracts.LeaseStatus>(
         `${HTTP_V1_ROUTES.lease(entry.handle)}?waitMs=${waitMs}&include=owner`,
         { method: "GET", bearer: this.apiKey },
         { leaseId: lease.leaseId, generation: entry.generation },
       );
+      if (data.leaseId !== lease.leaseId) throw new Error("Remote lease identity mismatch");
+      if (data.ready && !data.owner)
+        throw new ControlAuthError("missing_control_token", lease.leaseId, "creating API key required");
       statusObj = data;
       entry.cachedStatus = data;
       entry.generation = data.generation;
@@ -514,7 +342,7 @@ export class RemoteLeaseProvider implements LeaseProvider {
 
     const owner = statusObj.owner;
     const tokenHash = hashScopedToken(owner.token);
-    const controlToken: ScopedControlToken = {
+    const controlToken: Contracts.ScopedControlToken = {
       tokenId: owner.grantId,
       leaseId: statusObj.ready.lease.leaseId,
       generation: owner.generation,
@@ -527,11 +355,8 @@ export class RemoteLeaseProvider implements LeaseProvider {
       expiresAtMs: owner.expiresAtMs,
     };
 
-    const readyLease: ReadyLease = attachInternalReadyToken(
-      {
-        ...statusObj.ready.lease,
-        controlTokenHash: tokenHash,
-      },
+    const readyLease = attachInternalReadyToken(
+      { ...statusObj.ready.lease, controlTokenHash: tokenHash },
       owner.token,
     );
 
@@ -540,45 +365,35 @@ export class RemoteLeaseProvider implements LeaseProvider {
     if (statusObj.ready.persona) entry.resolvedPersona = statusObj.ready.persona;
     if (statusObj.ready.humanize !== undefined) entry.resolvedHumanize = statusObj.ready.humanize;
 
-    return {
-      lease: readyLease,
-      receipt: statusObj.ready.receipt,
-      controlToken,
-    };
+    return { lease: readyLease, receipt: statusObj.ready.receipt, controlToken };
   }
 
   async openControl(
-    lease: ReadyLease,
-    capability: ControlCapability,
-    options: ControlAttachOptions = {},
-  ): Promise<RemoteBrowserControl> {
+    lease: Contracts.ReadyLease,
+    capability: Contracts.ControlCapability,
+    options: Contracts.ControlAttachOptions = {},
+  ): Promise<RemoteControl.RemoteBrowserControl> {
     const entry = this.tracked.get(lease.leaseId);
-    if (!entry) {
-      throw new Error(`Unknown remote lease: ${lease.leaseId}`);
-    }
+    if (!entry) throw new Error(`Unknown remote lease: ${lease.leaseId}`);
     const bearer = options.token ?? entry.ownerGrant?.token;
     if (!bearer) {
       throw new ControlAuthError("missing_control_token", lease.leaseId, "missing owner bootstrap token");
     }
 
-    const { data } = await this.requestJson<ControlAttachReply>(
+    const { data } = await this.requestJson<Contracts.ControlAttachReply>(
       HTTP_V1_ROUTES.leaseControl(entry.handle),
       {
         method: "POST",
         bearer,
-        headers: {
-          "if-match": formatGenerationEtag(lease.generation),
-        },
-        body: { op: "attach", capability } satisfies ControlRequest,
+        headers: { "if-match": formatGenerationEtag(lease.generation) },
+        body: { op: "attach", capability } satisfies Contracts.ControlRequest,
       },
       { leaseId: lease.leaseId, generation: lease.generation },
     );
 
-    entry.sessionGrant = data.grant;
-    entry.initialMeta = data.meta;
     entry.generation = data.grant.generation;
 
-    return new RemoteBrowserControl({
+    return new RemoteControl.RemoteBrowserControl({
       leaseId: lease.leaseId,
       generation: data.grant.generation,
       capability: data.grant.capability,
@@ -590,16 +405,12 @@ export class RemoteLeaseProvider implements LeaseProvider {
     });
   }
 
-  async dispatchRemoteOp<K extends OpName>(params: {
-    handle: string;
-    leaseId: string;
-    generation: number;
-    bearerToken: string;
-    op: K;
-    args: OpMap[K]["args"];
-    idempotencyKey?: string;
-  }): Promise<OpReply<K>> {
-    const { data } = await this.requestJson<OpReply<K>>(
+  async dispatchRemoteOp<K extends Contracts.OpName>(
+    params: RemoteControl.DispatchCall<K>,
+  ): Promise<Contracts.OpReply<K>> {
+    const catalogVersion =
+      params.catalogVersion ?? (isCatalogOpName(params.op) ? CATALOG_VERSION : undefined);
+    const { data } = await this.requestJson<Contracts.OpReply<K>>(
       HTTP_V1_ROUTES.leaseOps(params.handle),
       {
         method: "POST",
@@ -607,23 +418,21 @@ export class RemoteLeaseProvider implements LeaseProvider {
         headers: {
           "if-match": formatGenerationEtag(params.generation),
           ...(params.idempotencyKey ? { "idempotency-key": params.idempotencyKey } : {}),
+          ...(catalogVersion ? { [CATALOG_VERSION_HEADER]: catalogVersion } : {}),
         },
-        body: { op: params.op, args: params.args },
+        body: {
+          op: params.op,
+          args: params.args,
+          ...(params.stateCursor ? { stateCursor: params.stateCursor } : {}),
+        },
       },
       { leaseId: params.leaseId, generation: params.generation },
     );
     return data;
   }
 
-  async issueControlGrant(params: {
-    handle: string;
-    leaseId: string;
-    generation: number;
-    bearerToken: string;
-    request: Extract<ControlRequest, { op: "issue" }>;
-    idempotencyKey?: string;
-  }): Promise<ControlIssueReply> {
-    const { data } = await this.requestJson<ControlIssueReply>(
+  async issueControlGrant(params: RemoteControl.IssueCall): Promise<Contracts.ControlIssueReply> {
+    const { data } = await this.requestJson<Contracts.ControlIssueReply>(
       HTTP_V1_ROUTES.leaseControl(params.handle),
       {
         method: "POST",
@@ -639,42 +448,36 @@ export class RemoteLeaseProvider implements LeaseProvider {
     return data;
   }
 
-  async revokeControlGrant(params: {
-    handle: string;
-    leaseId: string;
-    generation: number;
-    bearerToken: string;
-    grantId: string;
-  }): Promise<void> {
+  async revokeControlGrant(params: RemoteControl.RevokeCall): Promise<void> {
     await this.requestJson<undefined>(
       HTTP_V1_ROUTES.leaseControl(params.handle),
       {
         method: "POST",
         bearer: params.bearerToken,
-        headers: {
-          "if-match": formatGenerationEtag(params.generation),
-        },
-        body: { op: "revoke", grantId: params.grantId } satisfies ControlRequest,
+        headers: { "if-match": formatGenerationEtag(params.generation) },
+        body: { op: "revoke", grantId: params.grantId } satisfies Contracts.ControlRequest,
       },
       { leaseId: params.leaseId, generation: params.generation },
     );
   }
 
-  async end(leaseId: string, generation: number, reason: RetirementReason): Promise<RetirementReceipt> {
+  async end(
+    leaseId: string,
+    generation: number,
+    reason: Contracts.RetirementReason,
+  ): Promise<Contracts.RetirementReceipt> {
     const entry = this.tracked.get(leaseId);
     const handle = entry?.handle ?? leaseId;
     const wireReason =
       reason === "deadline_expired" || reason === "egress_violation" ? "client_ended" : reason;
 
     for (let attempt = 0; attempt < 20; attempt++) {
-      const res = await this.requestJson<RetirementReceipt>(
+      const res = await this.requestJson<Contracts.RetirementReceipt>(
         `${HTTP_V1_ROUTES.lease(handle)}?reason=${encodeURIComponent(wireReason)}`,
         {
           method: "DELETE",
           bearer: this.apiKey,
-          headers: {
-            "if-match": formatGenerationEtag(generation),
-          },
+          headers: { "if-match": formatGenerationEtag(generation) },
         },
         { leaseId, generation },
       );
@@ -682,13 +485,12 @@ export class RemoteLeaseProvider implements LeaseProvider {
         this.tracked.delete(leaseId);
         return res.data;
       }
-      // 202 reap still in progress: join after retry-after backoff
       const retrySec = Number(res.headers.get("retry-after") ?? "0.1");
       const sleepMs = Math.min(500, Math.max(25, Math.round(retrySec * 1000)));
       await new Promise((r) => setTimeout(r, sleepMs));
     }
 
-    throw new RemoteHttpError({
+    throw new RemoteControl.RemoteHttpError({
       status: 503,
       code: "service_unavailable",
       reason: "retirement_reap_timeout",

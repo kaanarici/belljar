@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHmac } from "node:crypto";
-import {
-  type ExfilAttemptEvent,
-  type ExfilEncoding,
-  type SecretHandle,
-  type SecretResolver,
-  type SecretScopeOptions,
-  SecretVaultError,
-} from "@belljar/contracts";
+import { debuglog } from "node:util";
+import type * as Contracts from "@belljar/contracts";
+import { SecretVaultError } from "@belljar/contracts";
 
 const DEFAULT_MIN_LENGTH = 6;
 const SECRET_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -64,7 +59,7 @@ export interface OutboundRequest {
 /** Streaming body scan for one request, bounded to one chunk plus the longest needle. */
 export interface BodyScanner {
   /** Scans `chunk` with the held-back tail; returns the bytes now safe to forward, or the hit. */
-  push(chunk: Uint8Array): { readonly forward: Buffer; readonly exfil: ExfilAttemptEvent | null };
+  push(chunk: Uint8Array): { readonly forward: Buffer; readonly exfil: Contracts.ExfilAttemptEvent | null };
   /** Releases the held-back tail once the body has ended cleanly. */
   end(): Buffer;
 }
@@ -72,11 +67,11 @@ export interface BodyScanner {
 interface Needle {
   readonly text: string;
   readonly bytes: Buffer;
-  readonly encoding: ExfilEncoding;
+  readonly encoding: Contracts.ExfilEncoding;
 }
 
 interface StoredSecret {
-  readonly handle: SecretHandle;
+  readonly handle: Contracts.SecretHandle;
   readonly value: string;
   readonly needles: readonly Needle[];
   /** The value as a snapshot renders it (whitespace collapsed), for truncated-prefix redaction. */
@@ -148,7 +143,7 @@ function websocketHttpOrigin(raw: string): string | null {
 
 function buildNeedles(value: string): Needle[] {
   const needles: Needle[] = [];
-  const add = (text: string, encoding: ExfilEncoding): void => {
+  const add = (text: string, encoding: Contracts.ExfilEncoding): void => {
     if (text.length > 0 && !needles.some((n) => n.text === text))
       needles.push({ text, bytes: Buffer.from(text, "utf8"), encoding });
   };
@@ -173,11 +168,12 @@ function buildNeedles(value: string): Needle[] {
  * Holds secrets by name, hands plaintext only to pages on allowed origins, and flags outbound requests
  * that carry a secret (raw or commonly encoded) to any other origin. Defense in depth, not taint tracking.
  */
-export class SecretVault implements SecretResolver {
+export class SecretVault implements Contracts.SecretResolver {
   readonly #secrets = new Map<string, StoredSecret>();
+  readonly #registerListeners = new Set<() => void>();
   #redactionOrder: ReadonlyArray<{ readonly text: string; readonly replacement: string }> = [];
 
-  register(name: string, value: string, options: SecretScopeOptions): SecretHandle {
+  register(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
     if (!SECRET_NAME.test(name)) {
       throw new SecretVaultError("invalid_secret", "name must be 1-64 chars of [A-Za-z0-9_.-]");
     }
@@ -208,7 +204,7 @@ export class SecretVault implements SecretResolver {
     if (options.principalId !== undefined && !principalId) {
       throw new SecretVaultError("invalid_secret", `${name} has an empty principalId`);
     }
-    const handle: SecretHandle = Object.freeze({
+    const handle: Contracts.SecretHandle = Object.freeze({
       name,
       allowedOrigins: Object.freeze(allowedOrigins),
       ...(principalId ? { principalId } : {}),
@@ -232,7 +228,23 @@ export class SecretVault implements SecretResolver {
       issued: [],
     });
     this.#rebuildRedaction();
+    for (const listener of [...this.#registerListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        debuglog("belljar")(`secret-tripwire: register listener failed: ${String(error)}`);
+      }
+    }
     return handle;
+  }
+
+  /** Runs `listener` synchronously after every successful `register`; returns an idempotent unsubscribe. */
+  onRegister(listener: () => void): () => void {
+    const entry = () => listener();
+    this.#registerListeners.add(entry);
+    return () => {
+      this.#registerListeners.delete(entry);
+    };
   }
 
   resolveForOrigin(name: string, currentOrigin: string, principalId?: string): string {
@@ -258,11 +270,11 @@ export class SecretVault implements SecretResolver {
   }
 
   /** First secret found (URL, headers, then the whole body) in a request bound outside its scope, or `null`. */
-  inspectOutbound(request: OutboundRequest): ExfilAttemptEvent | null {
+  inspectOutbound(request: OutboundRequest): Contracts.ExfilAttemptEvent | null {
     const targetOrigin = httpOrigin(request.url) ?? "";
     const exposed = this.#exposedTo(targetOrigin);
     if (exposed.length === 0) return null;
-    const sources: Array<[ExfilAttemptEvent["location"], string]> = [["url", request.url]];
+    const sources: Array<[Contracts.ExfilAttemptEvent["location"], string]> = [["url", request.url]];
     for (const [key, value] of Object.entries(request.headers ?? {})) {
       if (value !== undefined)
         sources.push(["header", `${key}: ${typeof value === "string" ? value : value.join(", ")}`]);
@@ -282,7 +294,7 @@ export class SecretVault implements SecretResolver {
    * The refusal for a request to `url` whose body could not be read: `null` when no secret is exposed to
    * that origin (nothing to protect), otherwise an `unscannable` event naming the first exposed secret.
    */
-  unscannableBody(url: string): ExfilAttemptEvent | null {
+  unscannableBody(url: string): Contracts.ExfilAttemptEvent | null {
     const targetOrigin = httpOrigin(url) ?? "";
     const [first] = this.#exposedTo(targetOrigin);
     if (!first) return null;
@@ -346,7 +358,7 @@ export class SecretVault implements SecretResolver {
     return out.includes("…") ? this.#redactTruncated(out) : out;
   }
 
-  list(): SecretHandle[] {
+  list(): Contracts.SecretHandle[] {
     return [...this.#secrets.values()].map((s) => s.handle);
   }
 
@@ -377,7 +389,11 @@ export class SecretVault implements SecretResolver {
     return [...this.#secrets.values()].filter((s) => !s.handle.allowedOrigins.includes(targetOrigin));
   }
 
-  #scanBytes(exposed: readonly StoredSecret[], bytes: Buffer, url: string): ExfilAttemptEvent | null {
+  #scanBytes(
+    exposed: readonly StoredSecret[],
+    bytes: Buffer,
+    url: string,
+  ): Contracts.ExfilAttemptEvent | null {
     for (const secret of exposed) {
       const needle = this.#tripwireNeedles(secret).find((n) => bytes.includes(n.bytes));
       if (needle) return this.#event(secret, needle, url, httpOrigin(url) ?? "", "body");
@@ -390,8 +406,8 @@ export class SecretVault implements SecretResolver {
     needle: Needle,
     url: string,
     targetOrigin: string,
-    location: ExfilAttemptEvent["location"],
-  ): ExfilAttemptEvent {
+    location: Contracts.ExfilAttemptEvent["location"],
+  ): Contracts.ExfilAttemptEvent {
     return {
       secretName: secret.handle.name,
       targetOrigin,

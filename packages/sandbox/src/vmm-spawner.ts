@@ -1,12 +1,35 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { isProcessAlive } from "@belljar/engine";
-import {
-  type SpawnVmmRequest,
-  UnreapedVmmBootError,
-  type VmmProcessHandle,
-  type VmmSpawner,
-} from "./provider-types.ts";
+import * as Provider from "./provider-types.ts";
+import type { VmCgroup, VmCgroupPlacer } from "./vm-cgroup.ts";
+
+export interface ReapableProcess {
+  signal(signal: NodeJS.Signals): void;
+  /** Resolves once the process exited or `ms` elapsed. */
+  exitWithin(ms: number): Promise<void>;
+  exited(): boolean;
+}
+
+/** SIGTERM, then SIGKILL, then `cgroup.kill` as the last resort; removes the cgroup once exit is confirmed. */
+export async function killAndReapVmm(proc: ReapableProcess, cgroup?: VmCgroup): Promise<{ exited: boolean }> {
+  for (const [signal, graceMs] of [
+    ["SIGTERM", 1_000],
+    ["SIGKILL", 500],
+  ] as const) {
+    if (proc.exited()) break;
+    try {
+      proc.signal(signal);
+    } catch {
+      // already gone
+    }
+    await proc.exitWithin(graceMs);
+  }
+  if (!proc.exited() && cgroup?.kill()) await proc.exitWithin(500);
+  const exited = proc.exited();
+  if (exited) cgroup?.remove();
+  return { exited };
+}
 
 function waitForPathExists(filePath: string, isAlive: () => boolean, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -32,7 +55,7 @@ function waitForPathExists(filePath: string, isAlive: () => boolean, timeoutMs: 
 
 export function buildFirecrackerSpawnCommand(
   binaryPath: string,
-  req: Pick<SpawnVmmRequest, "apiSocketPath" | "id" | "netnsName">,
+  req: Pick<Provider.SpawnVmmRequest, "apiSocketPath" | "id" | "netnsName">,
   platform: NodeJS.Platform = process.platform,
 ): { command: string; args: string[] } {
   const fcArgs = ["--api-sock", req.apiSocketPath, "--id", req.id];
@@ -42,8 +65,12 @@ export function buildFirecrackerSpawnCommand(
   return { command: binaryPath, args: fcArgs };
 }
 
-export function createRealFirecrackerSpawner(binaryPath: string, apiSocketTimeoutMs = 5_000): VmmSpawner {
-  return async (req: SpawnVmmRequest): Promise<VmmProcessHandle> => {
+export function createRealFirecrackerSpawner(
+  binaryPath: string,
+  apiSocketTimeoutMs = 5_000,
+  placeInCgroup?: VmCgroupPlacer,
+): Provider.VmmSpawner {
+  return async (req: Provider.SpawnVmmRequest): Promise<Provider.VmmProcessHandle> => {
     const spec = buildFirecrackerSpawnCommand(binaryPath, req);
     const child = spawn(spec.command, spec.args, {
       cwd: req.workDir,
@@ -76,23 +103,18 @@ export function createRealFirecrackerSpawner(binaryPath: string, apiSocketTimeou
       clearTimeout(timer);
     };
 
-    const killAndReap = async (): Promise<{ exited: boolean }> => {
-      for (const [signal, graceMs] of [
-        ["SIGTERM", 1_000],
-        ["SIGKILL", 500],
-      ] as const) {
-        if (exited) break;
-        try {
-          child.kill(signal);
-        } catch {
-          // already gone
-        }
-        await exitWithin(graceMs);
-      }
-      return { exited: exited || (pid > 0 && !isProcessAlive(pid)) };
-    };
+    const cgroup = exited ? undefined : placeInCgroup?.(req.id, pid);
+    const killAndReap = () =>
+      killAndReapVmm(
+        {
+          signal: (signal) => child.kill(signal),
+          exitWithin,
+          exited: () => exited || (pid > 0 && !isProcessAlive(pid)),
+        },
+        cgroup,
+      );
 
-    const handle: VmmProcessHandle = {
+    const handle: Provider.VmmProcessHandle = {
       id: req.id,
       pid,
       apiSocketPath: req.apiSocketPath,
@@ -100,6 +122,7 @@ export function createRealFirecrackerSpawner(binaryPath: string, apiSocketTimeou
       workDir: req.workDir,
       isAlive: () => !exited && (pid <= 0 || isProcessAlive(pid)),
       killAndReap,
+      ...(cgroup ? { cgroup } : {}),
     };
 
     try {
@@ -107,7 +130,7 @@ export function createRealFirecrackerSpawner(binaryPath: string, apiSocketTimeou
     } catch (error) {
       const reapRes = await killAndReap().catch(() => ({ exited: false }));
       if (!reapRes.exited) {
-        throw new UnreapedVmmBootError(handle, error);
+        throw new Provider.UnreapedVmmBootError(handle, error);
       }
       throw error;
     }

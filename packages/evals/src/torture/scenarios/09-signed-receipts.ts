@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-import { generateReceiptSigningKeyPair, ReceiptCleanCertificationError, verifyReceipt } from "@belljar/sdk";
+import {
+  type BrowserSession,
+  generateReceiptSigningKeyPair,
+  ReceiptCleanCertificationError,
+  verifyReceipt,
+} from "@belljar/sdk";
 import { SPA_CATALOG_ITEMS } from "../../fixtures.ts";
 import { assert, type TortureScenario } from "../context.ts";
 
@@ -19,75 +24,7 @@ export const signedReceiptsScenario: TortureScenario = {
         await cleanSession.goto(`${ctx.cluster.primaryOrigin}/spa`, { waitUntil: "load" });
         await cleanSession.run([{ op: "waitFor", selector: ".catalog-card", timeoutMs: 3_000 }]);
 
-        const domExtract = await cleanSession.act({
-          op: "eval",
-          fn: `Array.from(document.querySelectorAll(".catalog-card")).map((card) => {
-            const btn = card.querySelector("button[data-item-id]");
-            const nameText = (card.querySelector(".item-name")?.textContent || "").trim();
-            const priceText = (card.querySelector(".item-price")?.textContent || "").replace(/[^0-9.]/g, "");
-            return {
-              id: Number(btn?.getAttribute("data-item-id") || 0),
-              name: nameText,
-              priceUsd: Number(priceText),
-            };
-          })`,
-        });
-        const extractedDomRows = Array.isArray(domExtract.value)
-          ? (domExtract.value as Array<{ id: number; name: string; priceUsd: number }>)
-          : [];
-        assert(
-          extractedDomRows.length === SPA_CATALOG_ITEMS.length,
-          `Expected ${SPA_CATALOG_ITEMS.length} DOM catalog cards, got ${extractedDomRows.length}`,
-        );
-
-        const catalogApiExchange = cleanSession
-          .apiExchanges()
-          .find((ex) => ex.pathname === "/api/catalog" && ex.status === 200);
-        const apiItems = (
-          catalogApiExchange?.responseBody as
-            | {
-                items?: Array<{
-                  id: number;
-                  name: string;
-                  category: string;
-                  priceUsd: number;
-                  available: boolean;
-                }>;
-              }
-            | undefined
-        )?.items;
-        assert(
-          Array.isArray(apiItems) && apiItems.length === extractedDomRows.length,
-          "Expected captured /api/catalog exchange matching rendered DOM cards",
-        );
-
-        const extractedRecords = extractedDomRows.map((domRow) => {
-          const apiRow = apiItems.find((item) => item.id === domRow.id);
-          assert(apiRow, `DOM item id=${domRow.id} missing from captured /api/catalog response`);
-          assert(
-            apiRow.name === domRow.name && apiRow.priceUsd === domRow.priceUsd,
-            `DOM vs network mismatch for item ${domRow.id}`,
-          );
-          return {
-            id: domRow.id,
-            name: domRow.name,
-            category: apiRow.category,
-            priceUsd: domRow.priceUsd,
-            available: apiRow.available,
-          };
-        });
-
-        for (const expected of SPA_CATALOG_ITEMS) {
-          const actual = extractedRecords.find((r) => r.id === expected.id);
-          assert(
-            actual &&
-              actual.name === expected.name &&
-              actual.priceUsd === expected.priceUsd &&
-              actual.category === expected.category &&
-              actual.available === expected.available,
-            `Extracted catalog record mismatch for id=${expected.id}`,
-          );
-        }
+        const extractedRecords = await readCatalog(cleanSession);
 
         const cleanReceipt = await cleanSession.issueSignedReceipt({
           records: extractedRecords,
@@ -167,3 +104,76 @@ export const signedReceiptsScenario: TortureScenario = {
     return "ed25519-verified tamper-rejected red-control=not_authorized";
   },
 };
+
+async function readCatalog(cleanSession: BrowserSession) {
+  const domExtract = await cleanSession.act({
+    op: "eval",
+    fn: `Array.from(document.querySelectorAll(".catalog-card")).map((card) => {
+            const btn = card.querySelector("button[data-item-id]");
+            const nameText = (card.querySelector(".item-name")?.textContent || "").trim();
+            const priceText = (card.querySelector(".item-price")?.textContent || "").replace(/[^0-9.]/g, "");
+            return {
+              id: Number(btn?.getAttribute("data-item-id") || 0),
+              name: nameText,
+              priceUsd: Number(priceText),
+            };
+          })`,
+  });
+  const extractedDomRows = Array.isArray(domExtract.value)
+    ? (domExtract.value as Array<{ id: number; name: string; priceUsd: number }>)
+    : [];
+  assert(
+    extractedDomRows.length === SPA_CATALOG_ITEMS.length,
+    `Expected ${SPA_CATALOG_ITEMS.length} DOM catalog cards, got ${extractedDomRows.length}`,
+  );
+
+  const catalogApiExchange = cleanSession
+    .apiExchanges()
+    .find((ex) => ex.pathname === "/api/catalog" && ex.status === 200);
+  const apiItems = (
+    catalogApiExchange?.responseBody as
+      | {
+          items?: Array<{
+            id: number;
+            name: string;
+            category: string;
+            priceUsd: number;
+            available: boolean;
+          }>;
+        }
+      | undefined
+  )?.items;
+  assert(
+    Array.isArray(apiItems) && apiItems.length === extractedDomRows.length,
+    "Expected captured /api/catalog exchange matching rendered DOM cards",
+  );
+
+  const extractedRecords = extractedDomRows.map((domRow) => {
+    const apiRow = apiItems.find((item) => item.id === domRow.id);
+    assert(apiRow, `DOM item id=${domRow.id} missing from captured /api/catalog response`);
+    assert(
+      apiRow.name === domRow.name && apiRow.priceUsd === domRow.priceUsd,
+      `DOM vs network mismatch for item ${domRow.id}`,
+    );
+    return {
+      id: domRow.id,
+      name: domRow.name,
+      category: apiRow.category,
+      priceUsd: domRow.priceUsd,
+      available: apiRow.available,
+    };
+  });
+
+  for (const expected of SPA_CATALOG_ITEMS) {
+    const actual = extractedRecords.find((r) => r.id === expected.id);
+    assert(
+      actual &&
+        actual.name === expected.name &&
+        actual.priceUsd === expected.priceUsd &&
+        actual.category === expected.category &&
+        actual.available === expected.available,
+      `Extracted catalog record mismatch for id=${expected.id}`,
+    );
+  }
+  return extractedRecords;
+}

@@ -40,6 +40,11 @@ function makeStubLiveReport(includeFlows: boolean): LiveWebDiagnosticReport {
     },
     assetStripSavings: {
       pairedSites: 0,
+      usablePairs: 0,
+      firstAttempt: {
+        unstripped: { usable: 0, visits: 0, missing: 0, attempts: 0 },
+        stripped: { usable: 0, visits: 0, missing: 0, attempts: 0 },
+      },
       unpairedSites: 0,
       usableUnstripped: 0,
       usableStripped: 0,
@@ -49,7 +54,7 @@ function makeStubLiveReport(includeFlows: boolean): LiveWebDiagnosticReport {
       meanBilledBytesUnstripped: 0,
       meanBilledBytesStripped: 0,
       savedBytesPerTaskMean: 0,
-      byteSavingsPct: 0,
+      byteSavingsPct: null,
     },
     attempts: [],
     ...(includeFlows
@@ -100,7 +105,7 @@ describe("Stateful CLI browse lifecycle", () => {
   test("browse open -> snapshot -> click -> snapshot --diff -> close auto-starts private daemon and leaks 0 PIDs", async () => {
     const fixtureServer = http.createServer((_req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-      res.end(`<!doctype html><html><head><title>CLI Browse Fixture</title></head><body>
+      res.end(`<!doctype html><html><head><title>CLI Browse Fixture @e1</title></head><body>
         <h1>CLI Browse</h1>
         <input id="note" aria-label="Note" />
         <button id="bump" type="button">Bump Count</button>
@@ -196,6 +201,28 @@ describe("Stateful CLI browse lifecycle", () => {
         (n) => n.role === "button" && (n.name ?? "").includes("Bump Count"),
       );
       expect(bumpNode).toBeDefined();
+
+      const controls = await runCmd(["browse", "snapshot", "--interactive", "--session", "demo", "--json"]);
+      expect(controls.status, controls.stderr).toBe(0);
+      const focused = JSON.parse(controls.stdout).snapshot;
+      expect(focused.nodes).toEqual(snap1Json.snapshot.nodes);
+      expect(focused.tree).not.toContain("count=0");
+      expect(focused.tree).toContain(`button ${bumpNode!.ref} "Bump Count"`);
+
+      const queried = await runCmd([
+        "browse",
+        "snapshot",
+        "--query",
+        "Bump Count",
+        "--session",
+        "demo",
+        "--json",
+      ]);
+      expect(queried.status, queried.stderr).toBe(0);
+      const result = JSON.parse(queried.stdout).snapshot;
+      expect(result.tree).toContain("Fixture @e1");
+      expect(result.tree).not.toContain("Note");
+      expect(Object.keys(result.nodes)).toEqual([bumpNode!.ref]);
 
       // 3. browse fill --stdin (must never echo secret value!)
       const secretVal = "TOP_SECRET_STDIN_VALUE_XYZ";
@@ -385,6 +412,17 @@ describe("Stateful CLI browse lifecycle", () => {
       }
 
       if (req.method === "POST" && url.pathname.endsWith("/ops")) {
+        if (body.op === "handoffPause" || body.op === "handoffResume") {
+          const paused = body.op === "handoffPause";
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              value: { state: paused ? "paused_for_human" : "resumed" },
+              meta: { handoffState: paused ? "paused_for_human" : "active" },
+            }),
+          );
+          return;
+        }
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -511,6 +549,15 @@ describe("Stateful CLI browse lifecycle", () => {
       };
       expect(liveState.handle).toBe("lease_mock_1");
       expect(liveState.pendingCreate).toBeUndefined();
+
+      for (const [command, state] of [
+        ["handoff", "paused_for_human"],
+        ["resume", "active"],
+      ] as const) {
+        const result = await runCmd(["browse", command, "--session", "p17", "--json"]);
+        expect(result.status, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout)).toEqual({ ok: true, session: "p17", state });
+      }
 
       // 3. Definite 429 refusal MUST clear pendingCreate so a subsequent open uses a fresh key
       failNextWith429 = true;

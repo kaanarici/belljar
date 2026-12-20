@@ -1,57 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createHash, randomUUID } from "node:crypto";
-import {
-  chmodSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { join } from "node:path";
+import {
+  FileTooLargeError,
+  isSafeBasename,
+  type LeaseDownloadEntry,
+  type LeaseUploadReceipt,
+  listDownloadFiles,
+  resolveDownloadFile,
+  WIRE_LIMITS,
+  writePrivateFile,
+} from "@belljar/contracts";
 import type { RuntimeSession } from "@belljar/runtime";
 import { DaemonHttpError } from "./ops.ts";
 
-export interface LeaseDownloadEntry {
-  filename: string;
-  bytes: number;
-  suggestedFilename?: string;
-  sha256?: string;
-}
-
-export interface LeaseUploadReceipt {
-  uploadId: string;
-  filename: string;
-  path: string;
-  bytes: number;
-  sha256: string;
-}
+export { isSafeBasename, type LeaseDownloadEntry, type LeaseUploadReceipt };
 
 /** The slice of a managed lease that owns its isolated files directory. */
 export interface LeaseFilesHolder {
   downloadDir?: string;
 }
 
-export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-/** Per-lease upload quota so one full-capability holder cannot fill the host disk. */
-export const MAX_LEASE_UPLOAD_FILES = 16;
-export const MAX_LEASE_UPLOAD_TOTAL_BYTES = 25 * 1024 * 1024;
+export const MAX_UPLOAD_BYTES = WIRE_LIMITS.MAX_UPLOAD_BYTES;
+export const MAX_LEASE_UPLOAD_FILES = WIRE_LIMITS.MAX_LEASE_UPLOAD_FILES;
+export const MAX_LEASE_UPLOAD_TOTAL_BYTES = WIRE_LIMITS.MAX_LEASE_UPLOAD_TOTAL_BYTES;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
-
-/** Single path segment only: no separators, dot segments, NUL, or control characters. */
-export function isSafeBasename(name: string): boolean {
-  return (
-    name.length > 0 &&
-    name.length <= 255 &&
-    name !== "." &&
-    !name.includes("..") &&
-    !/[/\\]/.test(name) &&
-    ![...name].some((c) => c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f)
-  );
-}
+/** In-progress uploads, beside `uploads/` (never inside it), on the same filesystem so the commit is a rename. */
+const PARTIALS_DIR = ".partials";
+const tooLarge = (reason: string) => new DaemonHttpError(413, "payload_too_large", reason);
 
 /** Lazily creates the lease's isolated 0700 files directory (removed when the lease is revoked). */
 export function leaseFilesDir(holder: LeaseFilesHolder): string {
@@ -76,82 +54,132 @@ function downloadDirs(holder: LeaseFilesHolder, runtime: RuntimeSession): string
   return [...new Set(dirs.filter((d): d is string => typeof d === "string"))];
 }
 
-export function listLeaseDownloads(holder: LeaseFilesHolder, runtime: RuntimeSession): LeaseDownloadEntry[] {
-  const receipts = new Map(runtime.downloads().map((r) => [r.filePath, r]));
-  const out: LeaseDownloadEntry[] = [];
-  for (const dir of downloadDirs(holder, runtime)) {
-    for (const filename of readdirSync(dir).sort()) {
-      const path = join(dir, filename);
-      const st = lstatSync(path, { throwIfNoEntry: false });
-      if (!st?.isFile()) continue;
-      const receipt = receipts.get(path);
-      out.push({
-        filename,
-        bytes: st.size,
-        ...(receipt ? { suggestedFilename: receipt.suggestedFilename, sha256: receipt.sha256 } : {}),
-      });
-    }
-  }
-  return out;
+/** Every downloaded file with its SHA-256; two same-name downloads are two entries. */
+export function listLeaseDownloads(
+  holder: LeaseFilesHolder,
+  runtime: RuntimeSession,
+): Promise<LeaseDownloadEntry[]> {
+  return listDownloadFiles(downloadDirs(holder, runtime), runtime.downloads());
 }
 
-/** Resolves a downloaded file to a real path strictly inside the lease's download directories. */
+/** Resolves a downloaded file (by on-disk or unique suggested filename) strictly inside the lease's directories. */
 export function resolveLeaseDownload(
   holder: LeaseFilesHolder,
   runtime: RuntimeSession,
   filename: string,
-): { path: string; bytes: number } {
-  if (!isSafeBasename(filename)) {
-    throw new DaemonHttpError(400, "bad_request", "invalid_filename");
-  }
-  for (const dir of downloadDirs(holder, runtime)) {
-    const path = join(dir, filename);
-    const st = lstatSync(path, { throwIfNoEntry: false });
-    if (!st) continue;
-    if (!st.isFile() || !realpathSync(path).startsWith(realpathSync(dir) + sep)) break;
-    return { path, bytes: st.size };
-  }
-  throw new DaemonHttpError(404, "not_found", "download_not_found");
+): { path: string; bytes: number; filename: string } {
+  const found = resolveDownloadFile(downloadDirs(holder, runtime), runtime.downloads(), filename);
+  if (found.ok) return found;
+  if (found.reason === "invalid_filename") throw new DaemonHttpError(400, "bad_request", found.reason);
+  if (found.reason === "download_ambiguous") throw new DaemonHttpError(409, "bad_request", found.reason);
+  throw new DaemonHttpError(404, "not_found", found.reason);
 }
 
-export function writeLeaseUpload(
+/** Bytes each in-flight upload may still write, per uploads dir, so concurrent uploads share one quota. */
+const inFlight = new Map<string, Set<{ bytes: number }>>();
+
+/**
+ * Reserves quota for one upload, then runs `write` with its byte cap. Uploads live under the runtime's
+ * download dir: it is an `upload` step root and the CDP gateway's file root, so staged files are reachable by
+ * actions and drivers alike (the lease dir only when there is no runtime dir).
+ */
+async function withUploadSlot(
   holder: LeaseFilesHolder,
+  runtime: RuntimeSession,
   filename: string,
-  contentBase64: string,
-): LeaseUploadReceipt {
-  if (!isSafeBasename(filename)) {
-    throw new DaemonHttpError(400, "bad_request", "invalid_filename");
+  want: number | undefined,
+  write: (dir: string, cap: number, overLimit: string) => Promise<LeaseUploadReceipt>,
+): Promise<LeaseUploadReceipt> {
+  if (!isSafeBasename(filename)) throw new DaemonHttpError(400, "bad_request", "invalid_filename");
+  const root = (await runtime.enableDownloads()) ?? leaseFilesDir(holder);
+  const dir = join(root, "uploads");
+  for (const d of [dir, join(root, PARTIALS_DIR)]) {
+    mkdirSync(d, { recursive: true, mode: 0o700 });
+    chmodSync(d, 0o700);
   }
-  if (contentBase64.length % 4 !== 0 || !BASE64_RE.test(contentBase64)) {
-    throw new DaemonHttpError(400, "bad_request", "invalid_base64");
-  }
-  const size = (contentBase64.length / 4) * 3 - (contentBase64.match(/=+$/)?.[0].length ?? 0);
-  if (size > MAX_UPLOAD_BYTES) {
-    throw new DaemonHttpError(413, "payload_too_large", "upload_too_large");
-  }
-  const dir = join(leaseFilesDir(holder), "uploads");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
-  const path = join(dir, filename);
-  // Quota counts what is on disk minus the file being replaced, so overwrites never double-count.
-  let files = 1;
-  let total = size;
+  const others = inFlight.get(dir) ?? new Set<{ bytes: number }>();
+  // Every committed file (minus the one this upload replaces) plus every in-flight reservation. Partials
+  // live outside `uploads/`, so no user-chosen name can hide a committed file from the count.
+  let files = 1 + others.size;
+  let total = [...others].reduce((sum, slot) => sum + slot.bytes, 0);
   for (const name of readdirSync(dir)) {
     if (name === filename) continue;
     files += 1;
     total += lstatSync(join(dir, name), { throwIfNoEntry: false })?.size ?? 0;
   }
-  if (files > MAX_LEASE_UPLOAD_FILES || total > MAX_LEASE_UPLOAD_TOTAL_BYTES) {
-    throw new DaemonHttpError(413, "payload_too_large", "lease_upload_quota_exceeded");
+  if (files > MAX_LEASE_UPLOAD_FILES) throw tooLarge("lease_upload_quota_exceeded");
+  const room = MAX_LEASE_UPLOAD_TOTAL_BYTES - total;
+  const overLimit = room < MAX_UPLOAD_BYTES ? "lease_upload_quota_exceeded" : "upload_too_large";
+  const limit = Math.max(0, Math.min(MAX_UPLOAD_BYTES, room));
+  if (want !== undefined && want > limit) throw tooLarge(overLimit);
+  const slot = { bytes: want ?? limit };
+  others.add(slot);
+  inFlight.set(dir, others);
+  try {
+    return await write(dir, slot.bytes, overLimit);
+  } finally {
+    others.delete(slot);
+    if (others.size === 0) inFlight.delete(dir);
   }
-  const bytes = Buffer.from(contentBase64, "base64");
-  rmSync(path, { force: true });
-  writeFileSync(path, bytes, { mode: 0o600, flag: "wx" });
-  return {
-    uploadId: randomUUID(),
-    filename,
-    path,
-    bytes: bytes.byteLength,
-    sha256: createHash("sha256").update(bytes).digest("hex"),
-  };
+}
+
+/** Writes into the sibling partials dir, then renames into place, so a failed or oversized upload leaves nothing. */
+async function commitUpload(
+  dir: string,
+  filename: string,
+  source: AsyncIterable<Uint8Array> | Uint8Array,
+  limit: number,
+  overLimit: string,
+): Promise<LeaseUploadReceipt> {
+  const partial = join(dir, "..", PARTIALS_DIR, `${randomUUID()}.partial`);
+  let written: Awaited<ReturnType<typeof writePrivateFile>>;
+  try {
+    written = await writePrivateFile(partial, source, limit);
+  } catch (error) {
+    if (error instanceof FileTooLargeError) throw tooLarge(overLimit);
+    throw error;
+  }
+  const path = join(dir, filename);
+  try {
+    renameSync(partial, path);
+  } catch (error) {
+    // A failed commit (EXDEV, I/O) must not strand a full partial outside the counted directory.
+    rmSync(partial, { force: true });
+    throw error;
+  }
+  return { uploadId: randomUUID(), filename, path, ...written };
+}
+
+/**
+ * Streams a raw `application/octet-stream` body into the lease's uploads dir, never buffering it: past
+ * `MAX_UPLOAD_BYTES` (or the lease quota) it stops reading, deletes the partial file and answers 413.
+ */
+export function streamLeaseUpload(
+  holder: LeaseFilesHolder,
+  runtime: RuntimeSession,
+  filename: string,
+  body: ReadableStream<Uint8Array> | null,
+  declaredBytes: number | undefined,
+): Promise<LeaseUploadReceipt> {
+  return withUploadSlot(holder, runtime, filename, declaredBytes, (dir, cap, overLimit) =>
+    commitUpload(dir, filename, body ?? new Uint8Array(0), cap, overLimit),
+  );
+}
+
+/** Legacy JSON `{ filename, contentBase64 }` upload, capped at `MAX_JSON_UPLOAD_BYTES`. */
+export async function writeLeaseUpload(
+  holder: LeaseFilesHolder,
+  runtime: RuntimeSession,
+  filename: string,
+  contentBase64: string,
+): Promise<LeaseUploadReceipt> {
+  if (!isSafeBasename(filename)) throw new DaemonHttpError(400, "bad_request", "invalid_filename");
+  if (contentBase64.length % 4 !== 0 || !BASE64_RE.test(contentBase64)) {
+    throw new DaemonHttpError(400, "bad_request", "invalid_base64");
+  }
+  const size = (contentBase64.length / 4) * 3 - (contentBase64.match(/=+$/)?.[0].length ?? 0);
+  if (size > WIRE_LIMITS.MAX_JSON_UPLOAD_BYTES) throw tooLarge("upload_too_large");
+  return withUploadSlot(holder, runtime, filename, size, (dir, cap, overLimit) =>
+    commitUpload(dir, filename, Buffer.from(contentBase64, "base64"), cap, overLimit),
+  );
 }

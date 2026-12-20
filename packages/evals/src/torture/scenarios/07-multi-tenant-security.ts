@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { StaleGenerationError } from "@belljar/contracts";
+import type { BrowserSession } from "@belljar/sdk";
+import type { EvalFixtureCluster } from "../../fixtures.ts";
 import { assert, type TortureScenario } from "../context.ts";
 
 export const multiTenantSecurityScenario: TortureScenario = {
@@ -27,68 +29,7 @@ export const multiTenantSecurityScenario: TortureScenario = {
 
     try {
       // Concurrent tenant state setup & authenticated calls
-      await Promise.all([
-        (async () => {
-          await sessionA.goto(`${cluster.primaryOrigin}/tenant`, { waitUntil: "load" });
-          await sessionA.run([
-            {
-              op: "eval",
-              fn: `() => {
-                document.cookie = "tenant_cookie=alpha_secret_cookie; path=/";
-                localStorage.setItem("tenant_vault", "alpha_vault_999");
-              }`,
-            },
-            { op: "fill", target: "#tenant-token", value: "alpha-bearer-secret-111" },
-            { op: "click", target: "#send-auth-req" },
-            { op: "waitFor", text: "echo:true", timeoutMs: 3_000 },
-          ]);
-        })(),
-        (async () => {
-          await sessionB.goto(`${cluster.primaryOrigin}/tenant`, { waitUntil: "load" });
-          await sessionB.run([
-            {
-              op: "eval",
-              fn: `() => {
-                document.cookie = "tenant_cookie=beta_secret_cookie; path=/";
-                localStorage.setItem("tenant_vault", "beta_vault_888");
-              }`,
-            },
-            { op: "fill", target: "#tenant-token", value: "beta-bearer-secret-222" },
-            { op: "click", target: "#send-auth-req" },
-            { op: "waitFor", text: "echo:true", timeoutMs: 3_000 },
-          ]);
-        })(),
-      ]);
-
-      // Assert zero cross-tenant cookie or localStorage leakage
-      const [stateA, stateB] = await Promise.all([
-        sessionA.run([
-          {
-            op: "eval",
-            fn: `() => ({ cookie: document.cookie, vault: localStorage.getItem("tenant_vault") })`,
-          },
-        ]),
-        sessionB.run([
-          {
-            op: "eval",
-            fn: `() => ({ cookie: document.cookie, vault: localStorage.getItem("tenant_vault") })`,
-          },
-        ]),
-      ]);
-      const isoA = stateA.steps[0]?.value as { cookie: string; vault: string };
-      const isoB = stateB.steps[0]?.value as { cookie: string; vault: string };
-      assert(
-        isoA.cookie.includes("alpha_secret_cookie") && !isoA.cookie.includes("beta_secret_cookie"),
-        "Cookie leaked into tenant-alpha!",
-      );
-      assert(
-        isoB.cookie.includes("beta_secret_cookie") && !isoB.cookie.includes("alpha_secret_cookie"),
-        "Cookie leaked into tenant-beta!",
-      );
-      assert(
-        isoA.vault === "alpha_vault_999" && isoB.vault === "beta_vault_888",
-        "localStorage leaked between tenants!",
-      );
+      await checkTenantState(sessionA, cluster, sessionB);
 
       // Assert zero credentials leaked into receipts, API exchanges, or flightTrace
       const serializedA = JSON.stringify({
@@ -163,10 +104,8 @@ export const multiTenantSecurityScenario: TortureScenario = {
 
       const paused = await sessionB.handoff().pause("auth_required");
       assert(paused.state === "paused_for_human", "Handoff must enter paused_for_human state");
-      assert(
-        paused.sessionState.localStorage.tenant_vault === "beta_vault_888",
-        "Exported state missing localStorage",
-      );
+      const exported = await sessionB.handoff().exportState();
+      assert(exported.localStorage.tenant_vault === "beta_vault_888", "Exported state missing localStorage");
       assert(
         !JSON.stringify(sessionB.handoff().events()).includes("beta_secret_cookie") &&
           !JSON.stringify(sessionB.handoff().events()).includes("beta_vault_888"),
@@ -175,9 +114,9 @@ export const multiTenantSecurityScenario: TortureScenario = {
 
       // Simulate human login completion by supplying verified auth cookie on resume
       const updatedState = {
-        ...paused.sessionState,
+        ...exported,
         cookies: [
-          ...paused.sessionState.cookies,
+          ...exported.cookies,
           { name: "session_auth", value: "human_verified", domain: "127.0.0.1", path: "/" },
         ],
       };
@@ -201,3 +140,72 @@ export const multiTenantSecurityScenario: TortureScenario = {
     }
   },
 };
+
+async function checkTenantState(
+  sessionA: BrowserSession,
+  cluster: EvalFixtureCluster,
+  sessionB: BrowserSession,
+) {
+  await Promise.all([
+    (async () => {
+      await sessionA.goto(`${cluster.primaryOrigin}/tenant`, { waitUntil: "load" });
+      await sessionA.run([
+        {
+          op: "eval",
+          fn: `() => {
+                document.cookie = "tenant_cookie=alpha_secret_cookie; path=/";
+                localStorage.setItem("tenant_vault", "alpha_vault_999");
+              }`,
+        },
+        { op: "fill", target: "#tenant-token", value: "alpha-bearer-secret-111" },
+        { op: "click", target: "#send-auth-req" },
+        { op: "waitFor", text: "echo:true", timeoutMs: 3000 },
+      ]);
+    })(),
+    (async () => {
+      await sessionB.goto(`${cluster.primaryOrigin}/tenant`, { waitUntil: "load" });
+      await sessionB.run([
+        {
+          op: "eval",
+          fn: `() => {
+                document.cookie = "tenant_cookie=beta_secret_cookie; path=/";
+                localStorage.setItem("tenant_vault", "beta_vault_888");
+              }`,
+        },
+        { op: "fill", target: "#tenant-token", value: "beta-bearer-secret-222" },
+        { op: "click", target: "#send-auth-req" },
+        { op: "waitFor", text: "echo:true", timeoutMs: 3000 },
+      ]);
+    })(),
+  ]);
+
+  // Assert zero cross-tenant cookie or localStorage leakage
+  const [stateA, stateB] = await Promise.all([
+    sessionA.run([
+      {
+        op: "eval",
+        fn: `() => ({ cookie: document.cookie, vault: localStorage.getItem("tenant_vault") })`,
+      },
+    ]),
+    sessionB.run([
+      {
+        op: "eval",
+        fn: `() => ({ cookie: document.cookie, vault: localStorage.getItem("tenant_vault") })`,
+      },
+    ]),
+  ]);
+  const isoA = stateA.steps[0]?.value as { cookie: string; vault: string };
+  const isoB = stateB.steps[0]?.value as { cookie: string; vault: string };
+  assert(
+    isoA.cookie.includes("alpha_secret_cookie") && !isoA.cookie.includes("beta_secret_cookie"),
+    "Cookie leaked into tenant-alpha!",
+  );
+  assert(
+    isoB.cookie.includes("beta_secret_cookie") && !isoB.cookie.includes("alpha_secret_cookie"),
+    "Cookie leaked into tenant-beta!",
+  );
+  assert(
+    isoA.vault === "alpha_vault_999" && isoB.vault === "beta_vault_888",
+    "localStorage leaked between tenants!",
+  );
+}

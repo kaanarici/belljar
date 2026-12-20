@@ -66,6 +66,7 @@
 
 #include "init-cdp.h"
 #include "init-json.h"
+#include "init-proxy.h"
 
 #define BELLJAR_PROTOCOL "belljar-guest-v1"
 #define VSOCK_CONTROL_PORT 5001
@@ -650,12 +651,16 @@ static bool sync_guest_clock(long host_ms, long long *skew_ms) {
     return clock_settime(CLOCK_REALTIME, &host) == 0;
 }
 
-static void pump_egress_connection(int client_fd) {
+static int dial_host_vsock_egress(void *ctx, bool *in_progress) {
+    (void)ctx;
+    if (in_progress) *in_progress = false;
     int vsock_fd = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (vsock_fd < 0) {
-        close(client_fd);
-        return;
+    if (vsock_fd < 0) return -1;
+    if (!belljar_proxy_set_nonblock(vsock_fd)) {
+        close(vsock_fd);
+        return -1;
     }
+
     struct sockaddr_vm host_addr;
     memset(&host_addr, 0, sizeof(host_addr));
     host_addr.svm_family = AF_VSOCK;
@@ -663,48 +668,14 @@ static void pump_egress_connection(int client_fd) {
     host_addr.svm_port = VSOCK_EGRESS_PORT;
 
     if (connect(vsock_fd, (const struct sockaddr *)&host_addr, sizeof(host_addr)) != 0) {
+        if (errno == EINPROGRESS) {
+            if (in_progress) *in_progress = true;
+            return vsock_fd;
+        }
         close(vsock_fd);
-        close(client_fd);
-        return;
+        return -1;
     }
-
-    /*
-     * Half-close aware: POLLHUP/POLLERR are treated as "read now", so bytes queued behind a FIN (close-delimited
-     * HTTP bodies, TLS close_notify) are drained before EOF. A clean EOF on one side becomes shutdown(SHUT_WR)
-     * on the other; the pump ends once both directions reach EOF or any read/write fails. A read direction
-     * that has ended is parked with fd = -1, which poll() ignores.
-     */
-    const int fds[2] = { client_fd, vsock_fd };
-    struct pollfd pfds[2] = {
-        { .fd = client_fd, .events = POLLIN },
-        { .fd = vsock_fd, .events = POLLIN },
-    };
-    char buf[16384];
-    int open_dirs = 2;
-    bool failed = false;
-    while (open_dirs > 0 && !failed) {
-        int rc = poll(pfds, 2, -1);
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        for (int i = 0; i < 2 && !failed; i++) {
-            if (pfds[i].fd < 0 || !(pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
-            int dst_fd = fds[1 - i];
-            ssize_t n = read(fds[i], buf, sizeof(buf));
-            if (n > 0) {
-                if (!write_all(dst_fd, buf, (size_t)n)) failed = true;
-            } else if (n == 0) {
-                shutdown(dst_fd, SHUT_WR);
-                pfds[i].fd = -1;
-                open_dirs--;
-            } else if (errno != EINTR && errno != EAGAIN) {
-                failed = true;
-            }
-        }
-    }
-    close(vsock_fd);
-    close(client_fd);
+    return vsock_fd;
 }
 
 static pid_t start_loopback_egress_proxy(void) {
@@ -722,20 +693,12 @@ static pid_t start_loopback_egress_proxy(void) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(LOCAL_PROXY_PORT);
 
-    if (bind(srv, (const struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 64) != 0) {
+    if (bind(srv, (const struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 128) != 0) {
         _exit(2);
     }
-    signal(SIGCHLD, SIG_IGN);
-    for (;;) {
-        int c = accept(srv, NULL, NULL);
-        if (c < 0) continue;
-        if (fork() == 0) {
-            close(srv);
-            pump_egress_connection(c);
-            _exit(0);
-        }
-        close(c);
-    }
+    belljar_run_egress_proxy_loop(srv, dial_host_vsock_egress, NULL);
+    close(srv);
+    _exit(0);
 }
 
 static bool probe_chrome_cdp_ready(
@@ -801,16 +764,6 @@ static bool is_safe_chars(const char *s, const char *extra_chars) {
     return true;
 }
 
-static bool launch_config_is_default(const GuestLaunchConfig *cfg) {
-    if (!cfg) return true;
-    return cfg->screen_info[0] == '\0' &&
-        cfg->window_size[0] == '\0' &&
-        cfg->window_position[0] == '\0' &&
-        cfg->locale[0] == '\0' &&
-        cfg->accept_languages[0] == '\0' &&
-        cfg->time_zone[0] == '\0';
-}
-
 static bool launch_config_compatible_with_prewarmed(
     const GuestLaunchConfig *prewarmed,
     const GuestLaunchConfig *requested
@@ -825,9 +778,6 @@ static bool launch_config_compatible_with_prewarmed(
     if (requested->user_agent[0] != '\0' &&
         prewarmed->user_agent[0] != '\0' &&
         strcmp(prewarmed->user_agent, requested->user_agent) != 0) {
-        return false;
-    }
-    if (requested->user_agent[0] != '\0' && !launch_config_is_default(requested)) {
         return false;
     }
     return true;
@@ -1812,7 +1762,7 @@ int main(void) {
                 { .fd = ctrl, .events = POLLIN },
                 { .fd = active_chrome.from_fd, .events = POLLIN },
             };
-            char cbuf[8192];
+            static char cbuf[65536];
             for (;;) {
                 int rc = poll(pfds, 2, 1000);
                 if (rc < 0) {

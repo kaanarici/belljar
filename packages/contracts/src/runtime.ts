@@ -1,11 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import type { JavaScriptDialogEvent } from "./dialogs.ts";
+import type { EgressPolicy } from "./egress-policy.ts";
 import type { HookAuditEntry } from "./hook-audit.ts";
-import type {
-  ActionReceipt,
-  EgressPolicy,
-  HumanizeOptions,
-  NetworkReceipt,
-  TerminalOutcome,
-} from "./types.ts";
+import type { HumanizeOptions } from "./render-profile.ts";
+import type { CapturedApiExchange, HandoffDetection, WebMcpToolDescriptor } from "./session-state.ts";
+import type { ActionReceipt, NetworkReceipt, TerminalOutcome } from "./types.ts";
 
 export type { HumanizeOptions };
 
@@ -34,32 +34,12 @@ export interface SnapshotNode {
   rect?: SnapshotRect;
 }
 
-export interface WebMcpJsonSchema {
-  type: "object" | "array" | "string" | "number" | "integer" | "boolean" | "null";
-  description?: string;
-  properties?: Record<string, WebMcpJsonSchema>;
-  required?: string[];
-  items?: WebMcpJsonSchema;
-  enum?: string[];
-  default?: unknown;
-  nullable?: boolean;
-}
-
-export interface WebMcpToolDescriptor {
-  name: string;
-  description: string;
-  inputSchema: WebMcpJsonSchema;
-  source: "declarative_form" | "model_context" | "exported_api";
-  formRef?: string;
-  action?: string;
-  method?: string;
-  readOnlyHint?: boolean;
-}
-
 export interface SnapshotNodeQuery {
   role?: string;
   name?: string | RegExp;
   tag?: string;
+  exact?: boolean;
+  caseSensitive?: boolean;
 }
 
 export interface PageSnapshot {
@@ -76,6 +56,19 @@ export interface PageSnapshot {
   webMcpTools: WebMcpToolDescriptor[];
   snapshotMs: number;
   capturedAtMs: number;
+  cursor?: number;
+  truncated?: boolean;
+  searchMatch?: {
+    readonly matchText: string;
+    readonly totalLines: number;
+    readonly matchedLines: number;
+  };
+  provenance?: {
+    readonly origin: string;
+    readonly frameCount: number;
+    readonly linkCount: number;
+    readonly refCount: number;
+  };
   find(query: SnapshotNodeQuery): SnapshotNode | undefined;
   findAll(query: SnapshotNodeQuery): SnapshotNode[];
 }
@@ -84,11 +77,13 @@ export interface SnapshotOptions {
   maxNodes?: number;
   maxTextLength?: number;
   includeText?: boolean;
+  /** Show controls with their ancestors and the page header. Full and interactive diffs are independent. */
+  interactive?: boolean;
   diff?: boolean;
   query?: string;
   resetDiff?: boolean;
-  /** Optional token cap; trims low-priority static nodes while preserving interactive `@eN` refs. */
   budgetTokens?: number;
+  readOnly?: boolean;
   signal?: AbortSignal;
 }
 
@@ -117,6 +112,8 @@ export type ActionRefusalReason =
   | "server_rejected"
   | "hook_denied"
   | "controller_busy"
+  /** The caller's expected writer turn is no longer current: another writer acted or a handoff began. */
+  | "stale_turn"
   | "secret_origin_refused"
   /** An `upload` file is outside every allowed upload root, traverses with `..`, or is not a regular file. */
   | "upload_path_refused";
@@ -312,26 +309,31 @@ export interface ScriptResult<T = unknown> {
   durationMs: number;
 }
 
-export interface ActOptions {
+interface ActionRunOptions {
   snapshotId?: number;
   settle?: boolean;
   settleQuietMs?: number;
   settleMaxMs?: number;
   checkHandoff?: boolean;
   expectedHumanInteractionSeq?: number;
+  /** Writer turn the caller observed; a newer turn (anyone else wrote, paused or took back) refuses before input. */
+  expectedTurn?: number;
   idempotencyKey?: string;
   throwOnRefusal?: boolean;
-  /** Postcondition for mutating ops; a step-level `expect` takes precedence. */
-  expect?: ActionExpectation;
   /**
    * Speculatively push a post-settle snapshot (`"diff"` Myers diff or `"full"`) inline
-   * inside the action receipt, eliminating a separate `snapshot()` round trip.
+   * inside the receipt, eliminating a separate `snapshot()` round trip.
    */
   returnSnapshot?: ReturnSnapshotMode;
   returnSnapshotOptions?: Omit<SnapshotOptions, "diff">;
-  /** Overrides session-level humanized input physics for this action (`true`, `false`, or tuning options). */
+  /** Overrides session-level humanized input physics for the action or every step in the batch. */
   humanize?: boolean | HumanizeOptions;
   signal?: AbortSignal;
+}
+
+export interface ActOptions extends ActionRunOptions {
+  /** Postcondition for mutating ops; a step-level `expect` takes precedence. */
+  expect?: ActionExpectation;
 }
 
 export interface ActReceipt {
@@ -358,27 +360,12 @@ export interface ActReceipt {
   snapshot?: PageSnapshot;
   /** Session hook decisions that shaped this action (`session.use()`). */
   hooks?: HookAuditEntry[];
+  /** Native JS dialogs answered while this action ran (omitted when none fired). */
+  dialogs?: JavaScriptDialogEvent[];
 }
 
-export interface BatchRunOptions {
-  snapshotId?: number;
-  settle?: boolean;
-  settleQuietMs?: number;
-  settleMaxMs?: number;
+export interface BatchRunOptions extends ActionRunOptions {
   stopOnError?: boolean;
-  checkHandoff?: boolean;
-  expectedHumanInteractionSeq?: number;
-  idempotencyKey?: string;
-  throwOnRefusal?: boolean;
-  /**
-   * Speculatively push a post-settle snapshot (`"diff"` Myers diff or `"full"`) inline
-   * inside the batch receipt, eliminating a separate `snapshot()` round trip.
-   */
-  returnSnapshot?: ReturnSnapshotMode;
-  returnSnapshotOptions?: Omit<SnapshotOptions, "diff">;
-  /** Overrides session-level humanized input physics for every step in this batch. */
-  humanize?: boolean | HumanizeOptions;
-  signal?: AbortSignal;
 }
 
 export interface BatchActionReceipt extends ActionReceipt {
@@ -394,370 +381,51 @@ export interface BatchActionReceipt extends ActionReceipt {
   steps: StepReceipt[];
   networkReceipts: NetworkReceipt[];
   apiExchanges: CapturedApiExchange[];
+  /** Present when an evidence ring evicted entries past the batch start cursor (receipt lists are incomplete). */
+  evidenceGap?: {
+    droppedNetworkReceipts: number;
+    droppedApiExchanges: number;
+  };
   extracted?: Record<string, unknown>;
   handoff?: HandoffDetection;
   snapshot?: PageSnapshot;
   hooks?: HookAuditEntry[];
-}
-
-export interface CapturedApiExchange {
-  requestId: string;
-  method: string;
-  url: string;
-  origin: string;
-  pathname: string;
-  queryParams: Record<string, string>;
-  status: number;
-  contentType: string;
-  requestHeaders: Record<string, string>;
-  responseHeaders: Record<string, string>;
-  requestBody?: unknown;
-  responseBody?: unknown;
-  responseBytes: number;
-  durationMs: number;
-  authRequired: boolean;
-  capturedAtMs: number;
-}
-
-export interface JsonSchemaSummary {
-  type: "object" | "array" | "string" | "number" | "boolean" | "null" | "mixed";
-  properties?: Record<string, JsonSchemaSummary>;
-  required?: string[];
-  items?: JsonSchemaSummary;
-  nullable?: boolean;
-}
-
-export interface ExportedApiEndpoint {
-  id: string;
-  method: string;
-  urlTemplate: string;
-  origin: string;
-  sampleUrl: string;
-  pathParams: string[];
-  queryParams: Record<string, string>;
-  bodySchema?: JsonSchemaSummary;
-  responseSchema: JsonSchemaSummary;
-  contentType: string;
-  authRequired: boolean;
-  statusCodes: number[];
-  sampleCount: number;
-  replayHeaders: Record<string, string>;
-}
-
-export interface ExportedApiSpec {
-  version: "1.0";
-  generatedAt: string;
-  sourceUrl: string;
-  endpoints: ExportedApiEndpoint[];
-  redactedFields: string[];
-  toWebMcpTools?: () => WebMcpToolDescriptor[];
-}
-
-export type HandoffReason = "interactive_challenge" | "auth_required" | "security_block" | "manual";
-
-export type HandoffKind =
-  | "cloudflare_challenge"
-  | "datadome_challenge"
-  | "challenge"
-  | "hcaptcha"
-  | "recaptcha"
-  | "challenge_interstitial"
-  | "http_security_block"
-  | "rate_limited"
-  | "auth_required";
-
-export type HandoffState = "active" | "paused_for_human" | "resumed";
-
-export interface HandoffDetection {
-  needed: boolean;
-  kind?: HandoffKind;
-  reason?: HandoffReason;
-  outcome?: Extract<TerminalOutcome, "interactive_challenge" | "source_blocked">;
-  signal?: string;
-  url: string;
-}
-
-export interface SessionCookieState {
-  name: string;
-  value: string;
-  domain: string;
-  path: string;
-  expires?: number;
-  httpOnly?: boolean;
-  secure?: boolean;
-  sameSite?: "Strict" | "Lax" | "None";
-}
-
-export interface PortableSessionState {
-  origin: string;
-  url: string;
-  exportedAtMs: number;
-  cookies: SessionCookieState[];
-  localStorage: Record<string, string>;
-  sessionStorage: Record<string, string>;
-}
-
-export interface HandoffEvent {
-  state: HandoffState;
-  reason?: HandoffReason;
-  atMs: number;
-  url: string;
-  cookieCount: number;
-  localStorageKeys: number;
-  sessionStorageKeys: number;
-}
-
-export type HandoffEndpointStatus = "paused" | "resumed" | "cancelled" | "expired";
-
-export type HandoffInputEvent =
-  | {
-      type: "click";
-      x: number;
-      y: number;
-      button?: "left" | "right" | "middle";
-      clickCount?: number;
-    }
-  | {
-      type: "move";
-      x: number;
-      y: number;
-    }
-  | {
-      type: "scroll";
-      x?: number;
-      y?: number;
-      deltaX?: number;
-      deltaY: number;
-    }
-  | {
-      type: "type";
-      text: string;
-    }
-  | {
-      type: "key";
-      key: string;
-    };
-
-export interface HandoffStatusSnapshot {
-  handoffId: string;
-  leaseId: string;
-  status: HandoffEndpointStatus;
-  reason: HandoffReason;
-  redactedUrl: string;
-  expiresAtMs: number;
-  humanInteractionSeq: number;
-  viewport: { width: number; height: number };
-  profileSaveAvailable: boolean;
-}
-
-export interface HandoffResolution {
-  handoffId: string;
-  leaseId: string;
-  status: Exclude<HandoffEndpointStatus, "paused">;
-  reason: HandoffReason;
-  redactedUrl: string;
-  resolvedAtMs: number;
-  profileSaved: boolean;
-  profileMetadata?: EncryptedProfileMetadata;
-}
-
-export interface DownloadReceipt {
-  guid: string;
-  url: string;
-  suggestedFilename: string;
-  filePath: string;
-  totalBytes: number;
-  receivedBytes: number;
-  sha256: string;
-  state: "completed" | "canceled";
-  durationMs: number;
-}
-
-export interface ScreencastRecordingOptions {
-  quality?: number;
-  maxWidth?: number;
-  maxHeight?: number;
-  everyNthFrame?: number;
-  maxFrames?: number;
-  maxBytes?: number;
-}
-
-export interface ScreencastFrameMetadata {
-  index: number;
-  capturedAtMs: number;
-  offsetMs: number;
-  byteLength: number;
-  sha256: string;
-  deviceWidth: number;
-  deviceHeight: number;
-  filePath: string;
-}
-
-export interface RecordingManifest {
-  recordingId: string;
-  leaseId: string;
-  generation: number;
-  format: "jpeg";
-  headless: true;
-  startedAtMs: number;
-  stoppedAtMs?: number;
-  frameCount: number;
-  totalBytes: number;
-  maxFrames: number;
-  maxBytes: number;
-  cappedBy?: "max_frames" | "max_bytes";
-  tempDir: string;
-  exportedDir?: string;
-  manifestSha256: string;
-  frames: ScreencastFrameMetadata[];
-}
-
-export interface ReceiptBackingFailure {
-  method: string;
-  url: string;
-  status?: number;
-  reason: string;
-}
-
-export interface ReceiptNetworkEntry {
-  method: string;
-  url: string;
-  resourceType: string;
-  status?: number;
-  allowed: boolean;
-  blockedReason?: string;
-  bytesReceived: number;
-}
-
-export interface SignedRecordEntry {
-  recordId: string;
-  sha256: string;
-  data: unknown;
-}
-
-export interface EvidenceReceiptPayload {
-  schemaVersion: "1.0";
-  receiptId: string;
-  issuedAt: string;
-  leaseId: string;
-  generation: number;
-  principalId: string;
-  engineVersion: string;
-  engineDigest: string;
-  manifestDigest?: string;
-  sourceUrl: string;
-  finalOrigin: string;
-  documentStatus?: number;
-  outcome: TerminalOutcome;
-  certifiedClean: boolean;
-  backingFailures: ReceiptBackingFailure[];
-  redactionVersion: "1.0";
-  redactedFields: string[];
-  networkReceipts: ReceiptNetworkEntry[];
-  records: SignedRecordEntry[];
-  recordsManifestSha256: string;
-  recording?: {
-    recordingId: string;
-    frameCount: number;
-    totalBytes: number;
-    manifestSha256: string;
-  };
-}
-
-export interface SignedEvidenceReceipt {
-  payload: EvidenceReceiptPayload;
-  payloadSha256: string;
-  keyId: string;
-  algorithm: "Ed25519";
-  signature: string;
-}
-
-export interface ReceiptVerificationResult {
-  valid: boolean;
-  errors: string[];
-}
-
-export interface ProfileOriginStorage {
-  origin: string;
-  localStorage: Record<string, string>;
-  sessionStorage?: Record<string, string>;
-}
-
-export interface ProfileBundleData {
-  cookies: SessionCookieState[];
-  origins: ProfileOriginStorage[];
-  savedAtMs: number;
-}
-
-export interface EncryptedProfileMetadata {
-  readonly principalId: string;
-  readonly profileId: string;
-  readonly version: number;
-  readonly keyId: string;
-  readonly algorithm: "aes-256-gcm";
-  readonly allowedOrigins: readonly string[];
-  readonly createdAtMs: number;
-  readonly updatedAtMs: number;
-  readonly expiresAtMs?: number;
-  readonly revokedAtMs?: number;
-}
-
-export interface EncryptedProfileRecord extends EncryptedProfileMetadata {
-  readonly iv: string;
-  readonly authTag: string;
-  readonly ciphertext: string;
-}
-
-export interface ScopedLiveViewToken {
-  readonly tokenId: string;
-  readonly leaseId: string;
-  readonly generation: number;
-  readonly principalId: string;
-  readonly scope: "live_view_read_only";
-  readonly token: string;
-  readonly tokenHash: string;
-  readonly issuedAtMs: number;
-  readonly expiresAtMs: number;
-}
-
-function matchesSnapshotNode(node: SnapshotNode, query: SnapshotNodeQuery): boolean {
-  if (query.role !== undefined && node.role.toLowerCase() !== query.role.toLowerCase()) {
-    return false;
-  }
-  if (query.tag !== undefined && node.tag.toLowerCase() !== query.tag.toLowerCase()) {
-    return false;
-  }
-  if (query.name !== undefined) {
-    const label = node.name ?? "";
-    if (query.name instanceof RegExp) {
-      if (!query.name.test(label)) return false;
-    } else if (!label.toLowerCase().includes(query.name.toLowerCase())) {
-      return false;
-    }
-  }
-  return true;
+  /** Native JS dialogs answered while the batch ran (omitted when none fired). */
+  dialogs?: JavaScriptDialogEvent[];
 }
 
 export function attachSnapshotHelpers<T extends Omit<PageSnapshot, "find" | "findAll">>(
   base: T,
 ): T & Pick<PageSnapshot, "find" | "findAll"> {
-  const findAll = (query: SnapshotNodeQuery): SnapshotNode[] => {
-    const out: SnapshotNode[] = [];
-    for (const node of Object.values(base.nodes)) {
-      if (matchesSnapshotNode(node, query)) {
-        out.push(node);
-      }
-    }
-    return out;
+  if (!base || typeof base !== "object" || !base.nodes || typeof base.nodes !== "object")
+    return base as T & Pick<PageSnapshot, "find" | "findAll">;
+  const norm = (v: unknown, ci = true): string => {
+    const s = String(v ?? "")
+      .trim()
+      .replace(/\s+/g, " ");
+    return ci ? s.toLowerCase() : s;
   };
-  const find = (query: SnapshotNodeQuery): SnapshotNode | undefined => {
-    const matches = findAll(query);
-    if (matches.length <= 1 || typeof query.name !== "string") {
-      return matches[0];
-    }
-    const targetName = query.name.trim().toLowerCase();
-    const exact = matches.find((n) => (n.name ?? "").trim().toLowerCase() === targetName);
-    return exact ?? matches[0];
+  const findAll = (q: SnapshotNodeQuery): SnapshotNode[] => {
+    const ci = !q?.caseSensitive;
+    const role = q?.role !== undefined ? norm(q.role) : undefined;
+    const tag = q?.tag !== undefined ? norm(q.tag) : undefined;
+    const re =
+      q?.name instanceof RegExp ? new RegExp(q.name.source, q.name.flags.replace(/[gy]/g, "")) : null;
+    const needle = q?.name !== undefined && !re ? norm(q.name, ci) : undefined;
+    return Object.values(base.nodes).filter((node) => {
+      if (!node || typeof node !== "object") return false;
+      if (role !== undefined && norm(node.role) !== role) return false;
+      if (tag !== undefined && norm(node.tag) !== tag) return false;
+      if (re) return re.test(norm(node.name, false));
+      if (needle === undefined) return true;
+      const label = norm(node.name, ci);
+      return q.exact ? label === needle : label.includes(needle);
+    });
+  };
+  const find = (q: SnapshotNodeQuery): SnapshotNode | undefined => {
+    const matches = findAll(q);
+    if (matches.length <= 1 || !q || typeof q.name !== "string" || q.exact) return matches[0];
+    return findAll({ ...q, exact: true })[0] ?? matches[0];
   };
   Object.defineProperties(base, {
     find: { value: find, enumerable: false, configurable: true, writable: false },

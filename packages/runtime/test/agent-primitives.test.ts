@@ -15,7 +15,13 @@ const PAGES: Record<string, (other: string) => string> = {
   "/dialogs":
     () => `<button id="c" onclick="out.textContent = 'confirm:' + confirm('Delete?')">Confirm</button>
     <button id="p" onclick="out.textContent = 'prompt:' + prompt('Name?', 'anon')">Prompt</button>
-    <button id="a" onclick="alert('hi'); out.textContent = 'alerted'">Alert</button><output id="out"></output>`,
+    <button id="a" onclick="alert('hi'); out.textContent = 'alerted'">Alert</button>
+    <button id="t" onclick="out.textContent = 'twice:' + confirm('First?') + ':' + confirm('Second?')">Twice</button>
+    <output id="out"></output>`,
+  "/danger":
+    () => `<button onclick="if (confirm('Delete all 12 items?')) { fetch('/delete', { method: 'POST' });
+      out.textContent = 'deleted' } else out.textContent = 'kept'">Delete all</button>
+    <button onclick="out.textContent = 'noted'">Note</button><output id="out"></output>`,
   "/hover": () => `<nav><button onmouseenter="sub.hidden = false">Products</button>
     <div id="sub" hidden><a href="#laptops">Laptops</a></div></nav>`,
   "/one": () => `<h1>One</h1><a href="/two">Go two</a>`,
@@ -54,12 +60,18 @@ describe("agent primitives on real Chrome", () => {
   let uploadDir: string;
   let outsideDir: string;
   const collected: string[] = [];
+  let deletes = 0;
   const exfil: ExfilAttemptEvent[] = [];
   const vault = new SecretVault();
 
   beforeAll(async () => {
     srv = http.createServer((req, res) => {
       const path = new URL(req.url ?? "/", "http://x").pathname;
+      if (path === "/delete") {
+        deletes += 1;
+        res.end("ok");
+        return;
+      }
       if (path === "/collect") {
         req.resume();
         req.on("end", () => {
@@ -145,15 +157,17 @@ describe("agent primitives on real Chrome", () => {
     await session.act({ op: "click", target: ref(snap, "button", "Prompt") });
     expect(await outText()).toBe("prompt:null");
 
-    session.setDialogPolicy((d) => (d.type === "prompt" ? { accept: true, promptText: "Ada" } : undefined));
+    await session.setDialogPolicy((d) =>
+      d.type === "prompt" ? { accept: true, promptText: "Ada" } : undefined,
+    );
     await session.act({ op: "click", target: ref(snap, "button", "Prompt") });
     expect(await outText()).toBe("prompt:Ada");
-    session.setDialogPolicy("accept");
+    await session.setDialogPolicy("accept");
     await session.act({ op: "click", target: ref(snap, "button", "Confirm") });
     expect(await outText()).toBe("confirm:true");
     await session.act({ op: "click", target: ref(snap, "button", "Alert") });
     expect(await outText()).toBe("alerted");
-    session.setDialogPolicy("dismiss");
+    await session.setDialogPolicy("dismiss");
 
     const dialogs = session.dialogs().map(({ type, message, handledAction, defaultPrompt }) => ({
       type,
@@ -169,6 +183,58 @@ describe("agent primitives on real Chrome", () => {
       { type: "alert", message: "hi", handledAction: "accepted" },
     ]);
     expect(session.dialogs().every((d) => d.url.startsWith(origin) && d.timestampMs > 0)).toBe(true);
+  });
+
+  test("a one-shot accept answers only the next dialog and queues behind in-flight actions", async () => {
+    await session.goto(`${origin}/dialogs`);
+    const snap = await session.snapshot();
+    const twice = ref(snap, "button", "Twice");
+    await session.setDialogPolicy({ accept: true, once: true });
+    const first = await session.act({ op: "click", target: twice });
+    expect(await outText()).toBe("twice:true:false");
+    expect(first.dialogs?.map((d) => `${d.message}:${d.handledAction}`)).toEqual([
+      "First?:accepted",
+      "Second?:dismissed",
+    ]);
+    await session.act({ op: "click", target: twice });
+    expect(await outText()).toBe("twice:false:false");
+
+    // A policy set while an action runs waits for it, so that action's dialogs keep the earlier answer.
+    const inFlight = session.act({ op: "click", target: twice });
+    const queued = session.setDialogPolicy("accept");
+    expect((await inFlight).dialogs?.map((d) => d.handledAction)).toEqual(["dismissed", "dismissed"]);
+    await queued;
+    await session.act({ op: "click", target: twice });
+    expect(await outText()).toBe("twice:true:true");
+    await session.setDialogPolicy("dismiss");
+  });
+
+  test("a one-shot accept expires after the next act or run, even a refused one", async () => {
+    await session.goto(`${origin}/danger`);
+    const snap = await session.snapshot();
+    const del = ref(snap, "button", "Delete all");
+    const brief = (r: { dialogs?: { message: string; handledAction: string }[] }) =>
+      r.dialogs?.map((d) => `${d.message}:${d.handledAction}`);
+
+    await session.setDialogPolicy({ accept: true, once: true });
+    const refused = await session.act({ op: "click", target: del, snapshotId: snap.snapshotId + 1_000 });
+    expect(refused).toMatchObject({ ok: false, effect: "refused", evidence: { reason: "stale_snapshot" } });
+    expect(refused.dialogs).toBeUndefined();
+    expect(brief(await session.act({ op: "click", target: del }))).toEqual([
+      "Delete all 12 items?:dismissed",
+    ]);
+    expect(await outText()).toBe("kept");
+
+    // A run() that opens no dialog spends the one-shot accept too.
+    await session.setDialogPolicy({ accept: true, once: true });
+    const quiet = await session.run([{ op: "click", target: ref(snap, "button", "Note") }]);
+    expect(quiet.ok).toBe(true);
+    expect(quiet.dialogs).toBeUndefined();
+    expect(brief(await session.run([{ op: "click", target: del }]))).toEqual([
+      "Delete all 12 items?:dismissed",
+    ]);
+    expect(await outText()).toBe("kept");
+    expect(deletes).toBe(0);
   });
 
   test("hover opens a hover menu; back and forward walk history", async () => {
@@ -281,6 +347,12 @@ describe("agent primitives on real Chrome", () => {
     expect(pay?.framePath).toEqual(["Payment"]);
     // Rects are in top-page coordinates: below the iframe's 40px margin and 4px border.
     expect(pay?.rect?.y).toBeGreaterThan(40);
+
+    const controls = await session.snapshot({ interactive: true, diff: false });
+    expect(controls.tree).toContain('iframe[Payment]\n    frame "/child"');
+    expect(controls.tree).toContain(`button ${pay?.ref} "Pay"`);
+    expect(controls.find({ role: "button", name: "Pay" })?.ref).toBe(pay?.ref);
+    expect(controls.find({ role: "textbox", name: "Card number" })?.ref).toBe(card?.ref);
 
     const fill = await session.act({ op: "fill", target: card?.ref ?? "", value: "4242 4242" });
     expect(fill).toMatchObject({ ok: true, effect: "confirmed", evidence: { valueReadback: "4242 4242" } });

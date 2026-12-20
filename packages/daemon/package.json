@@ -7,7 +7,8 @@
     "belljar-daemon": "./src/main.ts"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./fdpass": "./src/fdpass.ts"
   },
   "dependencies": {
     "@belljar/bridge": "workspace:*",

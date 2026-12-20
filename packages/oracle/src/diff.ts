@@ -13,16 +13,9 @@ export type DiffCategory =
   | "display"
   | "cdp";
 
-export type EvidenceStatus = "valid" | "missing" | "invalid" | "unavailable";
+import type { EvidenceValidityEntry } from "./capture-validity.ts";
 
-export interface EvidenceValidityEntry {
-  observation: string;
-  referenceStatus: EvidenceStatus;
-  candidateStatus: EvidenceStatus;
-  code?: "missing_evidence" | "invalid_capture";
-  detail?: string;
-}
-
+export type { EvidenceStatus, EvidenceValidityEntry } from "./capture-validity.ts";
 export interface SignalDiff {
   signal: string;
   category: DiffCategory;
@@ -83,70 +76,54 @@ interface CheckSpec {
   extract: (capture: OracleCapture, isReference: boolean) => unknown;
 }
 
+function check(
+  signal: string,
+  category: DiffCategory,
+  severity: DiffSeverity,
+  extract: CheckSpec["extract"],
+  observation?: CheckSpec["observation"],
+): CheckSpec {
+  return { signal, category, severity, extract, observation };
+}
+
 const CHECK_SPECS: CheckSpec[] = [
-  {
-    signal: "tls.ja4",
-    category: "tls",
-    severity: "high",
-    observation: "tls",
-    extract: (c) => c.documentRequest?.tlsClientHello?.ja4 ?? null,
-  },
-  {
-    signal: "tls.alpnOffered",
-    category: "tls",
-    severity: "medium",
-    observation: "tls",
-    extract: (c) => c.documentRequest?.tlsClientHello?.alpnOffered ?? null,
-  },
-  {
-    signal: "tls.supportedGroups",
-    category: "tls",
-    severity: "medium",
-    observation: "tls",
-    extract: (c) => c.documentRequest?.tlsClientHello?.supportedGroups ?? null,
-  },
-  {
-    signal: "tls.signatureAlgorithms",
-    category: "tls",
-    severity: "medium",
-    observation: "tls",
-    extract: (c) => c.documentRequest?.tlsClientHello?.signatureAlgorithms ?? null,
-  },
-  {
-    signal: "http.alpnProtocol",
-    category: "http",
-    severity: "medium",
-    observation: "http",
-    extract: (c) => c.documentRequest?.alpnProtocol ?? null,
-  },
-  {
-    signal: "http.h2Settings",
-    category: "http",
-    severity: "medium",
-    observation: "http",
-    extract: (c) => c.documentRequest?.h2Settings ?? null,
-  },
-  {
-    signal: "http.document.headerOrder",
-    category: "http",
-    severity: "low",
-    observation: "http",
-    extract: (c) => c.documentRequest?.headerOrder ?? null,
-  },
-  {
-    signal: "http.document.sec-ch-ua",
-    category: "http",
-    severity: "high",
-    observation: "http",
-    extract: (c) =>
-      headerSubset(c.documentRequest?.headers, ["sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"]),
-  },
-  {
-    signal: "http.fetch.clientHints",
-    category: "http",
-    severity: "high",
-    observation: "http",
-    extract: (c) =>
+  check("tls.ja4", "tls", "high", (c) => c.documentRequest?.tlsClientHello?.ja4 ?? null, "tls"),
+  check(
+    "tls.alpnOffered",
+    "tls",
+    "medium",
+    (c) => c.documentRequest?.tlsClientHello?.alpnOffered ?? null,
+    "tls",
+  ),
+  check(
+    "tls.supportedGroups",
+    "tls",
+    "medium",
+    (c) => c.documentRequest?.tlsClientHello?.supportedGroups ?? null,
+    "tls",
+  ),
+  check(
+    "tls.signatureAlgorithms",
+    "tls",
+    "medium",
+    (c) => c.documentRequest?.tlsClientHello?.signatureAlgorithms ?? null,
+    "tls",
+  ),
+  check("http.alpnProtocol", "http", "medium", (c) => c.documentRequest?.alpnProtocol ?? null, "http"),
+  check("http.h2Settings", "http", "medium", (c) => c.documentRequest?.h2Settings ?? null, "http"),
+  check("http.document.headerOrder", "http", "low", (c) => c.documentRequest?.headerOrder ?? null, "http"),
+  check(
+    "http.document.sec-ch-ua",
+    "http",
+    "high",
+    (c) => headerSubset(c.documentRequest?.headers, ["sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"]),
+    "http",
+  ),
+  check(
+    "http.fetch.clientHints",
+    "http",
+    "high",
+    (c) =>
       headerSubset(c.fetchRequest?.headers, [
         "sec-ch-ua",
         "sec-ch-ua-platform",
@@ -157,537 +134,170 @@ const CHECK_SPECS: CheckSpec[] = [
         "sec-fetch-mode",
         "sec-fetch-dest",
       ]),
-  },
-  {
-    signal: "http.document.accept-language",
-    category: "http",
-    severity: "medium",
-    observation: "http",
-    extract: (c) => c.documentRequest?.headers["accept-language"] ?? null,
-  },
-  {
-    signal: "navigator.webdriver",
-    category: "cdp",
-    severity: "high",
-    extract: (c) => c.inPage.navigator.webdriver,
-  },
-  {
-    signal: "navigator.userAgent",
-    category: "identity",
-    severity: "high",
-    extract: (c, isReference) =>
-      isReference && c.engine === "real-chrome-headless-new"
-        ? c.inPage.navigator.userAgent.replace(/HeadlessChrome\//g, "Chrome/")
-        : c.inPage.navigator.userAgent,
-  },
-  {
-    signal: "navigator.userAgentData.brands",
-    category: "identity",
-    severity: "high",
-    extract: (c) => normalizeBrands(c.inPage.navigator.userAgentData.brands),
-  },
-  {
-    signal: "navigator.userAgentData.fullVersionList",
-    category: "identity",
-    severity: "high",
-    extract: (c) => {
-      const fvl = c.inPage.navigator.userAgentData.highEntropy?.fullVersionList;
-      return Array.isArray(fvl) ? normalizeBrands(fvl as Array<{ brand: string; version: string }>) : null;
-    },
-  },
-  {
-    signal: "navigator.userAgentData.platform",
-    category: "identity",
-    severity: "high",
-    extract: (c) => c.inPage.navigator.userAgentData.platform,
-  },
-  {
-    signal: "navigator.userAgentData.highEntropy",
-    category: "identity",
-    severity: "medium",
-    extract: (c) => {
-      const he = c.inPage.navigator.userAgentData.highEntropy;
-      if (!he) return null;
-      return {
-        architecture: he.architecture ?? null,
-        bitness: he.bitness ?? null,
-        platform: he.platform ?? null,
-        platformVersion: he.platformVersion ?? null,
-      };
-    },
-  },
-  {
-    signal: "navigator.pluginsLength",
-    category: "runtime",
-    severity: "high",
-    extract: (c) => c.inPage.navigator.pluginsLength,
-  },
-  {
-    signal: "navigator.pdfViewerEnabled",
-    category: "runtime",
-    severity: "medium",
-    extract: (c) => c.inPage.navigator.pdfViewerEnabled,
-  },
-  {
-    signal: "navigator.languages",
-    category: "identity",
-    severity: "medium",
-    extract: (c) => c.inPage.navigator.languages,
-  },
-  {
-    signal: "intl.timeZone",
-    category: "identity",
-    severity: "high",
-    extract: (c) => c.inPage.intl.timeZone,
-  },
-  {
-    signal: "graphics.webgl1Present",
-    category: "graphics",
-    severity: "high",
-    observation: "webgl",
-    extract: (c) => c.inPage.graphics.webgl1Present,
-  },
-  {
-    signal: "graphics.webgl2Present",
-    category: "graphics",
-    severity: "high",
-    observation: "webgl",
-    extract: (c) => c.inPage.graphics.webgl2Present,
-  },
-  {
-    signal: "graphics.webglUnmasked",
-    category: "graphics",
-    severity: "high",
-    observation: "webgl",
-    extract: (c) => ({
+    "http",
+  ),
+  check(
+    "http.document.accept-language",
+    "http",
+    "medium",
+    (c) => c.documentRequest?.headers["accept-language"] ?? null,
+    "http",
+  ),
+  check("navigator.webdriver", "cdp", "high", (c) => c.inPage.navigator.webdriver),
+  check("navigator.userAgent", "identity", "high", (c, isReference) =>
+    isReference && c.engine === "real-chrome-headless-new"
+      ? c.inPage.navigator.userAgent.replace(/HeadlessChrome\//g, "Chrome/")
+      : c.inPage.navigator.userAgent,
+  ),
+  check("navigator.userAgentData.brands", "identity", "high", (c) =>
+    normalizeBrands(c.inPage.navigator.userAgentData.brands),
+  ),
+  check("navigator.userAgentData.fullVersionList", "identity", "high", (c) => {
+    const fvl = c.inPage.navigator.userAgentData.highEntropy?.fullVersionList;
+    return Array.isArray(fvl) ? normalizeBrands(fvl as Array<{ brand: string; version: string }>) : null;
+  }),
+  check(
+    "navigator.userAgentData.platform",
+    "identity",
+    "high",
+    (c) => c.inPage.navigator.userAgentData.platform,
+  ),
+  check("navigator.userAgentData.highEntropy", "identity", "medium", (c) => {
+    const he = c.inPage.navigator.userAgentData.highEntropy;
+    if (!he) return null;
+    return {
+      architecture: he.architecture ?? null,
+      bitness: he.bitness ?? null,
+      platform: he.platform ?? null,
+      platformVersion: he.platformVersion ?? null,
+    };
+  }),
+  check("navigator.pluginsLength", "runtime", "high", (c) => c.inPage.navigator.pluginsLength),
+  check("navigator.pdfViewerEnabled", "runtime", "medium", (c) => c.inPage.navigator.pdfViewerEnabled),
+  check("navigator.languages", "identity", "medium", (c) => c.inPage.navigator.languages),
+  check("intl.timeZone", "identity", "high", (c) => c.inPage.intl.timeZone),
+  check("graphics.webgl1Present", "graphics", "high", (c) => c.inPage.graphics.webgl1Present, "webgl"),
+  check("graphics.webgl2Present", "graphics", "high", (c) => c.inPage.graphics.webgl2Present, "webgl"),
+  check(
+    "graphics.webglUnmasked",
+    "graphics",
+    "high",
+    (c) => ({
       vendor: c.inPage.graphics.webglUnmaskedVendor,
       renderer: c.inPage.graphics.webglUnmaskedRenderer,
     }),
-  },
-  {
-    signal: "graphics.webglRendererClass",
-    category: "graphics",
-    severity: "high",
-    observation: "webgl",
-    extract: (c) => c.inPage.graphics.webglRendererClass,
-  },
-  {
-    signal: "graphics.webglMaxTextureSize",
-    category: "graphics",
-    severity: "medium",
-    observation: "webgl",
-    extract: (c) => c.inPage.graphics.webglMaxTextureSize,
-  },
-  {
-    signal: "graphics.webgpuPresent",
-    category: "graphics",
-    severity: "medium",
-    extract: (c) => c.inPage.graphics.webgpuPresent,
-  },
-  {
-    signal: "graphics.canvasSupported",
-    category: "graphics",
-    severity: "medium",
-    extract: (c) => c.inPage.graphics.canvasSupported,
-  },
-  {
-    signal: "graphics.canvasSha256",
-    category: "graphics",
-    severity: "low",
-    extract: (c) => c.inPage.graphics.canvasSha256,
-  },
-  {
-    signal: "graphics.audioPresent",
-    category: "audio",
-    severity: "low",
-    extract: (c) => ({
-      audioContext: c.inPage.graphics.audioContext,
-      offlineAudioContext: c.inPage.graphics.offlineAudioContext,
-    }),
-  },
-  {
-    signal: "audio.sampleRate",
-    category: "audio",
-    severity: "medium",
-    extract: (c) => c.inPage.audio.sampleRate,
-  },
-  {
-    signal: "audio.maxChannelCount",
-    category: "audio",
-    severity: "low",
-    extract: (c) => c.inPage.audio.maxChannelCount,
-  },
-  {
-    signal: "audio.offlineRenderSha256",
-    category: "audio",
-    severity: "medium",
-    extract: (c) => c.inPage.audio.offlineRenderSha256,
-  },
-  {
-    signal: "fonts.distinctFamilyCount",
-    category: "fonts",
-    severity: "medium",
-    extract: (c) => c.inPage.fonts.distinctFamilyCount,
-  },
-  {
-    signal: "fonts.glyphMetrics",
-    category: "fonts",
-    severity: "low",
-    extract: (c) => c.inPage.fonts.probedFamilies,
-  },
-  {
-    signal: "fonts.emojiWidth",
-    category: "fonts",
-    severity: "low",
-    extract: (c) => c.inPage.fonts.emojiWidth,
-  },
-  {
-    signal: "fonts.metricsSha256",
-    category: "fonts",
-    severity: "medium",
-    extract: (c) => c.inPage.fonts.metricsSha256,
-  },
-  {
-    signal: "media.video.h264",
-    category: "media",
-    severity: "high",
-    extract: (c) => c.inPage.media.h264,
-  },
-  {
-    signal: "media.video.vp9",
-    category: "media",
-    severity: "medium",
-    extract: (c) => c.inPage.media.vp9,
-  },
-  {
-    signal: "media.video.av1",
-    category: "media",
-    severity: "medium",
-    extract: (c) => c.inPage.media.av1,
-  },
-  {
-    signal: "media.audio.opusWebm",
-    category: "media",
-    severity: "medium",
-    extract: (c) => c.inPage.media.opusWebm,
-  },
-  {
-    signal: "media.audio.aacMp4",
-    category: "media",
-    severity: "high",
-    extract: (c) => c.inPage.media.aacMp4,
-  },
-  {
-    signal: "capabilities.serviceWorkerRegisterNative",
-    category: "runtime",
-    severity: "high",
-    extract: (c) => c.inPage.capabilities.serviceWorkerRegisterNative,
-  },
-  {
-    signal: "capabilities.serviceWorkerUserAgent",
-    category: "identity",
-    severity: "high",
-    observation: "serviceWorkerUserAgent",
-    extract: (c, isReference) => {
+    "webgl",
+  ),
+  check(
+    "graphics.webglRendererClass",
+    "graphics",
+    "high",
+    (c) => c.inPage.graphics.webglRendererClass,
+    "webgl",
+  ),
+  check(
+    "graphics.webglMaxTextureSize",
+    "graphics",
+    "medium",
+    (c) => c.inPage.graphics.webglMaxTextureSize,
+    "webgl",
+  ),
+  check("graphics.webgpuPresent", "graphics", "medium", (c) => c.inPage.graphics.webgpuPresent),
+  check("graphics.canvasSupported", "graphics", "medium", (c) => c.inPage.graphics.canvasSupported),
+  check("graphics.canvasSha256", "graphics", "low", (c) => c.inPage.graphics.canvasSha256),
+  check("graphics.audioPresent", "audio", "low", (c) => ({
+    audioContext: c.inPage.graphics.audioContext,
+    offlineAudioContext: c.inPage.graphics.offlineAudioContext,
+  })),
+  check("audio.sampleRate", "audio", "medium", (c) => c.inPage.audio.sampleRate),
+  check("audio.maxChannelCount", "audio", "low", (c) => c.inPage.audio.maxChannelCount),
+  check("audio.offlineRenderSha256", "audio", "medium", (c) => c.inPage.audio.offlineRenderSha256),
+  check("fonts.distinctFamilyCount", "fonts", "medium", (c) => c.inPage.fonts.distinctFamilyCount),
+  check("fonts.glyphMetrics", "fonts", "low", (c) => c.inPage.fonts.probedFamilies),
+  check("fonts.emojiWidth", "fonts", "low", (c) => c.inPage.fonts.emojiWidth),
+  check("fonts.metricsSha256", "fonts", "medium", (c) => c.inPage.fonts.metricsSha256),
+  check("media.video.h264", "media", "high", (c) => c.inPage.media.h264),
+  check("media.video.vp9", "media", "medium", (c) => c.inPage.media.vp9),
+  check("media.video.av1", "media", "medium", (c) => c.inPage.media.av1),
+  check("media.audio.opusWebm", "media", "medium", (c) => c.inPage.media.opusWebm),
+  check("media.audio.aacMp4", "media", "high", (c) => c.inPage.media.aacMp4),
+  check(
+    "capabilities.serviceWorkerRegisterNative",
+    "runtime",
+    "high",
+    (c) => c.inPage.capabilities.serviceWorkerRegisterNative,
+  ),
+  check(
+    "capabilities.serviceWorkerUserAgent",
+    "identity",
+    "high",
+    (c, isReference) => {
       const ua = c.inPage.capabilities.serviceWorkerUserAgent ?? null;
       if (isReference && c.engine === "real-chrome-headless-new" && typeof ua === "string") {
         return ua.replace(/HeadlessChrome\//g, "Chrome/");
       }
       return ua;
     },
-  },
-  {
-    signal: "capabilities.notificationPermission",
-    category: "runtime",
-    severity: "medium",
-    extract: (c) => ({
-      permission: c.inPage.capabilities.notificationPermission,
-      query: c.inPage.capabilities.notificationsQueryState,
-    }),
-  },
-  {
-    signal: "capabilities.chromePresent",
-    category: "runtime",
-    severity: "medium",
-    extract: (c) => c.inPage.capabilities.chromePresent,
-  },
-  {
-    signal: "screen.viewportGeometry",
-    category: "display",
-    severity: "medium",
-    observation: "geometry",
-    extract: (c) => ({
+    "serviceWorkerUserAgent",
+  ),
+  check("capabilities.notificationPermission", "runtime", "medium", (c) => ({
+    permission: c.inPage.capabilities.notificationPermission,
+    query: c.inPage.capabilities.notificationsQueryState,
+  })),
+  check("capabilities.chromePresent", "runtime", "medium", (c) => c.inPage.capabilities.chromePresent),
+  check(
+    "screen.viewportGeometry",
+    "display",
+    "medium",
+    (c) => ({
       screen: `${c.inPage.screen.width}x${c.inPage.screen.height}`,
       inner: `${c.inPage.screen.innerWidth}x${c.inPage.screen.innerHeight}`,
       outer: `${c.inPage.screen.outerWidth}x${c.inPage.screen.outerHeight}`,
       dpr: c.inPage.screen.devicePixelRatio,
     }),
-  },
-  {
-    signal: "display.devicePixelRatio",
-    category: "display",
-    severity: "medium",
-    extract: (c) => c.inPage.screen.devicePixelRatio,
-  },
-  {
-    signal: "display.viewportOuterCoherence",
-    category: "display",
-    severity: "high",
-    observation: "geometry",
-    extract: (c) => ({
+    "geometry",
+  ),
+  check("display.devicePixelRatio", "display", "medium", (c) => c.inPage.screen.devicePixelRatio),
+  check(
+    "display.viewportOuterCoherence",
+    "display",
+    "high",
+    (c) => ({
       outerGeInner: c.inPage.display.outerGeInner,
       availLeScreen: c.inPage.display.availLeScreen,
     }),
-  },
-  {
-    signal: "display.screenHasWorkArea",
-    category: "display",
-    severity: "high",
-    observation: "screenWorkArea",
-    extract: (c) => c.inPage.display.screenHasWorkArea,
-  },
-  {
-    signal: "display.documentHasFocus",
-    category: "display",
-    severity: "high",
-    observation: "documentFocus",
-    extract: (c) => c.inPage.display.documentHasFocus,
-  },
-  {
-    signal: "display.pointerAndHover",
-    category: "display",
-    severity: "medium",
-    extract: (c) => ({
-      pointerFine: c.inPage.display.pointerFine,
-      hoverHover: c.inPage.display.hoverHover,
-    }),
-  },
-  {
-    signal: "display.colorGamut",
-    category: "display",
-    severity: "low",
-    extract: (c) => c.inPage.display.colorGamut,
-  },
-  {
-    signal: "cdp.errorStackGetterTriggered",
-    category: "cdp",
-    severity: "high",
-    extract: (c) => c.inPage.cdpProbes.errorStackGetterTriggered,
-  },
-  {
-    signal: "cdp.consoleObjectGetterTriggered",
-    category: "cdp",
-    severity: "high",
-    extract: (c) => c.inPage.cdpProbes.consoleObjectGetterTriggered,
-  },
-  {
-    signal: "cdp.leakedGlobals",
-    category: "cdp",
-    severity: "high",
-    extract: (c) => c.inPage.cdpProbes.leakedGlobals,
-  },
+    "geometry",
+  ),
+  check(
+    "display.screenHasWorkArea",
+    "display",
+    "high",
+    (c) => c.inPage.display.screenHasWorkArea,
+    "screenWorkArea",
+  ),
+  check(
+    "display.documentHasFocus",
+    "display",
+    "high",
+    (c) => c.inPage.display.documentHasFocus,
+    "documentFocus",
+  ),
+  check("display.pointerAndHover", "display", "medium", (c) => ({
+    pointerFine: c.inPage.display.pointerFine,
+    hoverHover: c.inPage.display.hoverHover,
+  })),
+  check("display.colorGamut", "display", "low", (c) => c.inPage.display.colorGamut),
+  check("cdp.errorStackGetterTriggered", "cdp", "high", (c) => c.inPage.cdpProbes.errorStackGetterTriggered),
+  check(
+    "cdp.consoleObjectGetterTriggered",
+    "cdp",
+    "high",
+    (c) => c.inPage.cdpProbes.consoleObjectGetterTriggered,
+  ),
+  check("cdp.leakedGlobals", "cdp", "high", (c) => c.inPage.cdpProbes.leakedGlobals),
 ];
 
-function isTlsValid(capture: OracleCapture): boolean {
-  const hello = capture.documentRequest?.tlsClientHello;
-  return Boolean(hello && typeof hello.ja4 === "string" && hello.ja4.length > 0);
-}
-
-function isHttpValid(capture: OracleCapture): boolean {
-  return Boolean(capture.documentRequest && capture.fetchRequest);
-}
-
-function isGeometryValid(capture: OracleCapture): boolean {
-  const s = capture.inPage.screen;
-  const d = capture.inPage.display;
-  return (
-    s.width > 0 &&
-    s.height > 0 &&
-    s.availWidth > 0 &&
-    s.availHeight > 0 &&
-    s.innerWidth > 0 &&
-    s.innerHeight > 0 &&
-    s.outerWidth > 0 &&
-    s.outerHeight > 0 &&
-    d.outerGeInner === true &&
-    d.availLeScreen === true
-  );
-}
-
-function hasWorkAreaInset(capture: OracleCapture): boolean {
-  const s = capture.inPage.screen;
-  return (
-    capture.inPage.display.screenHasWorkArea === true && (s.availHeight < s.height || s.availWidth < s.width)
-  );
-}
-
-function evaluateCaptureValidity(
-  reference: OracleCapture,
-  candidate: OracleCapture,
-): {
-  validity: EvidenceValidityEntry[];
-  validityFailures: EvidenceValidityEntry[];
-  excludedObservations: Set<string>;
-  unavailableObservations: Set<string>;
-} {
-  const validity: EvidenceValidityEntry[] = [];
-  const excludedObservations = new Set<string>();
-  const unavailableObservations = new Set<string>();
-
-  const refTls = isTlsValid(reference);
-  const candTls = isTlsValid(candidate);
-  validity.push({
-    observation: "tls",
-    referenceStatus: refTls ? "valid" : "missing",
-    candidateStatus: candTls ? "valid" : "missing",
-    ...(!refTls || !candTls
-      ? {
-          code: "missing_evidence" as const,
-          detail:
-            !refTls && !candTls
-              ? "TLS ClientHello missing on both reference and candidate"
-              : !refTls
-                ? "TLS ClientHello missing on reference"
-                : "TLS ClientHello missing on candidate",
-        }
-      : {}),
-  });
-  if (!refTls && !candTls) {
-    excludedObservations.add("tls");
-  }
-
-  const refHttp = isHttpValid(reference);
-  const candHttp = isHttpValid(candidate);
-  validity.push({
-    observation: "http",
-    referenceStatus: refHttp ? "valid" : "missing",
-    candidateStatus: candHttp ? "valid" : "missing",
-    ...(!refHttp || !candHttp
-      ? {
-          code: "missing_evidence" as const,
-          detail: "HTTP documentRequest or fetchRequest missing",
-        }
-      : {}),
-  });
-  if (!refHttp && !candHttp) {
-    excludedObservations.add("http");
-  }
-
-  const refGeom = isGeometryValid(reference);
-  const candGeom = isGeometryValid(candidate);
-  validity.push({
-    observation: "geometry",
-    referenceStatus: refGeom ? "valid" : "invalid",
-    candidateStatus: candGeom ? "valid" : "invalid",
-    ...(!refGeom || !candGeom
-      ? {
-          code: "invalid_capture" as const,
-          detail:
-            !refGeom && !candGeom
-              ? "viewport/screen geometry invalid on both reference and candidate"
-              : !refGeom
-                ? "viewport/screen geometry invalid on reference"
-                : "viewport/screen geometry invalid on candidate",
-        }
-      : {}),
-  });
-  if (!refGeom && !candGeom) {
-    excludedObservations.add("geometry");
-  }
-
-  const refSwSupported = reference.inPage.capabilities.serviceWorkerSupported;
-  const candSwSupported = candidate.inPage.capabilities.serviceWorkerSupported;
-  const refSwUa = reference.inPage.capabilities.serviceWorkerUserAgent;
-  const candSwUa = candidate.inPage.capabilities.serviceWorkerUserAgent;
-  const refSwStatus: EvidenceStatus = !refSwSupported
-    ? "unavailable"
-    : typeof refSwUa === "string" && refSwUa.length > 0
-      ? "valid"
-      : "missing";
-  const candSwStatus: EvidenceStatus = !candSwSupported
-    ? "unavailable"
-    : typeof candSwUa !== "string" || candSwUa.length === 0
-      ? "missing"
-      : candSwUa.includes("HeadlessChrome")
-        ? "invalid"
-        : "valid";
-  let swCode: "missing_evidence" | "invalid_capture" | undefined;
-  let swDetail: string | undefined;
-  if (candSwStatus === "invalid") {
-    swCode = "invalid_capture";
-    swDetail = "candidate ServiceWorkerGlobalScope reported HeadlessChrome";
-  } else if (refSwStatus === "missing" || candSwStatus === "missing") {
-    swCode = "missing_evidence";
-    swDetail = "ServiceWorkerGlobalScope userAgent missing";
-  }
-  validity.push({
-    observation: "serviceWorkerUserAgent",
-    referenceStatus: refSwStatus,
-    candidateStatus: candSwStatus,
-    ...(swCode ? { code: swCode, detail: swDetail } : {}),
-  });
-  if (refSwStatus === "missing" && candSwStatus === "missing") {
-    excludedObservations.add("serviceWorkerUserAgent");
-  } else if (refSwStatus === "unavailable" && candSwStatus === "unavailable") {
-    unavailableObservations.add("serviceWorkerUserAgent");
-  }
-
-  const refFocus = reference.inPage.display.documentHasFocus === true;
-  const candFocus = candidate.inPage.display.documentHasFocus === true;
-  validity.push({
-    observation: "documentFocus",
-    referenceStatus: refFocus ? "valid" : "invalid",
-    candidateStatus: candFocus ? "valid" : "invalid",
-    ...(!refFocus || !candFocus
-      ? {
-          code: "invalid_capture" as const,
-          detail: !candFocus
-            ? "candidate document.hasFocus() returned false"
-            : "reference document.hasFocus() returned false",
-        }
-      : {}),
-  });
-  if (!refFocus && !candFocus) {
-    excludedObservations.add("documentFocus");
-  }
-
-  const refWorkArea = hasWorkAreaInset(reference);
-  const candWorkArea = hasWorkAreaInset(candidate);
-  validity.push({
-    observation: "screenWorkArea",
-    referenceStatus: refWorkArea ? "valid" : "invalid",
-    candidateStatus: candWorkArea ? "valid" : "invalid",
-    ...(!refWorkArea || !candWorkArea
-      ? {
-          code: "invalid_capture" as const,
-          detail: !candWorkArea
-            ? "candidate screen.availHeight is not less than screen.height (noTaskbar)"
-            : "reference screen.availHeight is not less than screen.height (noTaskbar)",
-        }
-      : {}),
-  });
-  if (!refWorkArea && !candWorkArea) {
-    excludedObservations.add("screenWorkArea");
-  }
-
-  const refWebgl = reference.inPage.graphics.webgl1Present || reference.inPage.graphics.webgl2Present;
-  const candWebgl = candidate.inPage.graphics.webgl1Present || candidate.inPage.graphics.webgl2Present;
-  validity.push({
-    observation: "webgl",
-    referenceStatus: refWebgl ? "valid" : "unavailable",
-    candidateStatus: candWebgl ? "valid" : "unavailable",
-    ...(!refWebgl && !candWebgl
-      ? { detail: "WebGL unavailable on both reference and candidate (excluded from matched count)" }
-      : {}),
-  });
-  if (!refWebgl && !candWebgl) {
-    unavailableObservations.add("webgl");
-  }
-
-  const validityFailures = validity.filter((v) => v.code !== undefined);
-  return { validity, validityFailures, excludedObservations, unavailableObservations };
-}
-
+import { evaluateCaptureValidity } from "./capture-validity.ts";
 export function diffOracleCaptures(reference: OracleCapture, candidate: OracleCapture): OracleComparison {
   const diffs: SignalDiff[] = [];
   const skippedSignals: string[] = [];

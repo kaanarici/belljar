@@ -1,4 +1,5 @@
-import { resolve, sep } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, resolve, sep } from "node:path";
 import type { ControlRole } from "@belljar/contracts";
 
 export const CDP_FORBIDDEN_ERROR_CODE = -32003;
@@ -18,6 +19,7 @@ const OBSERVER_READ_ONLY_METHODS = new Set<string>([
   "Target.getTargets",
   "Target.getTargetInfo",
   "Target.getBrowserContexts",
+  "Target.setDiscoverTargets",
   "Page.getFrameTree",
   "Page.getLayoutMetrics",
   "Page.getNavigationHistory",
@@ -35,6 +37,14 @@ const OBSERVER_READ_ONLY_METHODS = new Set<string>([
   "CSS.getMatchedStylesForNode",
   "Network.getResponseBody",
   "Network.getRequestPostData",
+]);
+
+/** Owner commands that change nothing a page or destination can see; every other owner command is a write. */
+export const DRIVER_READS: ReadonlySet<string> = new Set([
+  ...OBSERVER_READ_ONLY_METHODS,
+  "Target.setAutoAttach",
+  "Target.attachToTarget",
+  "Target.detachFromTarget",
 ]);
 
 const BROWSER_SCOPE_DOMAINS = new Set<string>(["Browser", "Target"]);
@@ -76,6 +86,11 @@ const BLOCKED_METHODS = new Set<string>([
   "Target.createBrowserContext",
   "Target.disposeBrowserContext",
   "Page.addCompilationCache",
+  "Page.handleFileChooser",
+  "Input.setInterceptDrags",
+  "DOM.getFileInfo",
+  "Network.setRequestInterception",
+  "Network.continueInterceptedRequest",
 ]);
 
 const OWNER_ALLOWED_BROWSER_METHODS = new Set<string>(["Browser.getVersion", "Browser.setDownloadBehavior"]);
@@ -84,6 +99,7 @@ const OWNER_ALLOWED_TARGET_METHODS = new Set<string>([
   "Target.getTargets",
   "Target.getTargetInfo",
   "Target.getBrowserContexts",
+  "Target.setDiscoverTargets",
   "Target.attachToTarget",
   "Target.detachFromTarget",
   "Target.setAutoAttach",
@@ -110,9 +126,54 @@ const OWNER_ALLOWED_SESSION_DOMAINS = new Set<string>([
 ]);
 
 function isPathWithinDirectory(candidatePath: string, allowedDir: string): boolean {
+  if (candidatePath.includes("\0") || allowedDir.includes("\0")) return false;
   const base = resolve(allowedDir);
   const target = resolve(candidatePath);
-  return target === base || target.startsWith(`${base}${sep}`);
+  if (target !== base && !target.startsWith(`${base}${sep}`)) return false;
+  if (!existsSync(base)) return true;
+  const realBase = realpathSync(base);
+  let probe = target;
+  while (!existsSync(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) return false;
+    probe = parent;
+  }
+  const realProbe = realpathSync(probe);
+  return realProbe === realBase || realProbe.startsWith(`${realBase}${sep}`);
+}
+
+function evaluateDragEventPolicy(params: Record<string, unknown> | undefined): CdpPolicyDecision {
+  const data = params?.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return deny('CDP method "Input.dispatchDragEvent" requires a drag data object');
+  }
+  const dragData = data as Record<string, unknown>;
+  if (dragData.files !== undefined) {
+    if (!Array.isArray(dragData.files) || dragData.files.length > 0) {
+      return deny('CDP method "Input.dispatchDragEvent" cannot attach host files via data.files');
+    }
+  }
+  if (dragData.items !== undefined) {
+    if (!Array.isArray(dragData.items)) {
+      return deny('CDP method "Input.dispatchDragEvent" requires data.items to be an array');
+    }
+    for (const item of dragData.items) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        return deny('CDP method "Input.dispatchDragEvent" contains an invalid drag item');
+      }
+      const rec = item as Record<string, unknown>;
+      const baseUrl = typeof rec.baseURL === "string" ? rec.baseURL.trim() : "";
+      const mime = typeof rec.mimeType === "string" ? rec.mimeType.toLowerCase() : "";
+      const itemData = typeof rec.data === "string" ? rec.data : "";
+      if (
+        /^file:/i.test(baseUrl) ||
+        ((mime.includes("uri-list") || mime.includes("moz-url")) && /(?:^|\r?\n)\s*file:/i.test(itemData))
+      ) {
+        return deny('CDP method "Input.dispatchDragEvent" cannot reference file: URIs');
+      }
+    }
+  }
+  return { allowed: true, targetScope: "session" };
 }
 
 function isAllowedNavigationUrl(rawUrl: unknown): boolean {
@@ -157,6 +218,17 @@ export function evaluateCdpPolicy(
     );
   }
 
+  if (method === "Audits.enable" || method === "Performance.enable") {
+    if (options.allowRawRuntimeEnable) {
+      return { allowed: true, targetScope: "session" };
+    }
+    return deny(`CDP method "${method}" is disabled on this quiet CDP bridge (requires compat mode)`);
+  }
+
+  if (domain === "Extensions") {
+    return deny(`extension_confinement_unavailable: CDP method "${method}" requires confined extension mode`);
+  }
+
   if (BLOCKED_DOMAINS.has(domain) || BLOCKED_METHODS.has(method)) {
     return deny(`CDP method "${method}" is blocked by host-isolation policy`);
   }
@@ -193,6 +265,10 @@ export function evaluateCdpPolicy(
       }
     }
     return { allowed: true, targetScope: "session" };
+  }
+
+  if (method === "Input.dispatchDragEvent") {
+    return evaluateDragEventPolicy(params);
   }
 
   if (method === "Page.navigate" || method === "Target.createTarget") {
@@ -232,7 +308,7 @@ export function isObserverAllowedEvent(method: string): boolean {
 export function redactBridgeUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl, "http://127.0.0.1");
-    for (const key of ["token", "access_token", "auth", "key", "secret"]) {
+    for (const key of ["token", "ticket", "access_token", "auth", "key", "secret"]) {
       if (parsed.searchParams.has(key)) {
         parsed.searchParams.set(key, "[REDACTED]");
       }
@@ -244,6 +320,6 @@ export function redactBridgeUrl(rawUrl: string): string {
       ? parsed.toString()
       : `${parsed.pathname}${parsed.search}`;
   } catch {
-    return rawUrl.replace(/([?&](?:token|access_token|auth|key|secret)=)[^&#]*/gi, "$1[REDACTED]");
+    return rawUrl.replace(/([?&](?:token|ticket|access_token|auth|key|secret)=)[^&#]*/gi, "$1[REDACTED]");
   }
 }

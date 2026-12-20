@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+
+import type { PageSnapshot } from "@belljar/contracts";
+import type { BrowserSession } from "@belljar/sdk";
 import { assert, type TortureScenario } from "../context.ts";
 
 export const rerenderReceiptsScenario: TortureScenario = {
@@ -122,50 +125,50 @@ export const rerenderReceiptsScenario: TortureScenario = {
         );
 
         // 6. Ambiguous re-render count mismatch (1 Save Profile -> 2 Save Profile buttons) MUST refuse with ambiguous_ref
-        const snap2Save = Object.values(snap2.nodes).find(
-          (n) => n.role === "button" && n.name === "Save Profile",
-        );
-        const snap2Dup = Object.values(snap2.nodes).find(
-          (n) => n.role === "button" && n.name === "Spawn Duplicate Button",
-        );
-        if (!snap2Save || !snap2Dup) {
-          throw new Error("Expected Save Profile and Spawn Duplicate Button in snap2");
-        }
-        await session.act({ op: "click", target: snap2Dup.ref, snapshotId: snap2.snapshotId });
-        const ambiguousRefusal = await session.act({
-          op: "click",
-          target: snap2Save.ref,
-          snapshotId: snap2.snapshotId,
-        });
-        assert(
-          ambiguousRefusal.effect === "refused" && ambiguousRefusal.evidence.reason === "ambiguous_ref",
-          `Expected refused(ambiguous_ref) on count mismatch, got ${JSON.stringify(ambiguousRefusal)}`,
-        );
-
-        // 7. Completely detached node with 0 replacements MUST refuse with node_detached
-        const snap3 = await session.snapshot({ diff: false });
-        const snap3Save = Object.values(snap3.nodes).find(
-          (n) => n.role === "button" && n.name === "Save Profile",
-        );
-        const snap3Remove = Object.values(snap3.nodes).find(
-          (n) => n.role === "button" && n.name === "Remove Save Button",
-        );
-        if (!snap3Save || !snap3Remove) {
-          throw new Error("Expected Save Profile and Remove Save Button in snap3");
-        }
-        await session.act({ op: "click", target: snap3Remove.ref, snapshotId: snap3.snapshotId });
-        const detachedRefusal = await session.act({
-          op: "click",
-          target: snap3Save.ref,
-          snapshotId: snap3.snapshotId,
-        });
-        assert(
-          detachedRefusal.effect === "refused" && detachedRefusal.evidence.reason === "node_detached",
-          `Expected refused(node_detached) when node removed, got ${JSON.stringify(detachedRefusal)}`,
-        );
+        await checkMissingTargets(snap2, session);
 
         return `snapIds=1..3 rerenderSurvived=true phantom=suspected_noop stale+ambiguous+detached=refused netIdleOff=true`;
       },
     );
   },
 };
+
+async function checkMissingTargets(snap2: PageSnapshot, session: BrowserSession) {
+  const snap2Save = Object.values(snap2.nodes).find((n) => n.role === "button" && n.name === "Save Profile");
+  const snap2Dup = Object.values(snap2.nodes).find(
+    (n) => n.role === "button" && n.name === "Spawn Duplicate Button",
+  );
+  if (!snap2Save || !snap2Dup) {
+    throw new Error("Expected Save Profile and Spawn Duplicate Button in snap2");
+  }
+  await session.act({ op: "click", target: snap2Dup.ref, snapshotId: snap2.snapshotId });
+  const ambiguousRefusal = await session.act({
+    op: "click",
+    target: snap2Save.ref,
+    snapshotId: snap2.snapshotId,
+  });
+  assert(
+    ambiguousRefusal.effect === "refused" && ambiguousRefusal.evidence.reason === "ambiguous_ref",
+    `Expected refused(ambiguous_ref) on count mismatch, got ${JSON.stringify(ambiguousRefusal)}`,
+  );
+
+  // 7. Completely detached node with 0 replacements MUST refuse with node_detached
+  const snap3 = await session.snapshot({ diff: false });
+  const snap3Save = Object.values(snap3.nodes).find((n) => n.role === "button" && n.name === "Save Profile");
+  const snap3Remove = Object.values(snap3.nodes).find(
+    (n) => n.role === "button" && n.name === "Remove Save Button",
+  );
+  if (!snap3Save || !snap3Remove) {
+    throw new Error("Expected Save Profile and Remove Save Button in snap3");
+  }
+  await session.act({ op: "click", target: snap3Remove.ref, snapshotId: snap3.snapshotId });
+  const detachedRefusal = await session.act({
+    op: "click",
+    target: snap3Save.ref,
+    snapshotId: snap3.snapshotId,
+  });
+  assert(
+    detachedRefusal.effect === "refused" && detachedRefusal.evidence.reason === "node_detached",
+    `Expected refused(node_detached) when node removed, got ${JSON.stringify(detachedRefusal)}`,
+  );
+}

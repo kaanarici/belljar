@@ -1,26 +1,17 @@
 import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
-import type {
-  CapturedApiExchange,
-  EvidenceReceiptPayload,
-  NetworkReceipt,
-  PreparedReceiptEvidence,
-  ReceiptBackingFailure,
-  ReceiptNetworkEntry,
-  ReceiptVerificationResult,
-  RecordingManifest,
-  SignedEvidenceReceipt,
-  SignedRecordEntry,
-  TerminalOutcome,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
 import { BelljarError } from "@belljar/contracts";
 import { sanitizeJsonValue } from "./network-capture.ts";
 
 export class ReceiptCleanCertificationError extends BelljarError {
   readonly code = "RECEIPT_NOT_CLEAN";
-  readonly outcome: TerminalOutcome;
-  readonly backingFailures: readonly ReceiptBackingFailure[];
+  readonly outcome: Contracts.TerminalOutcome;
+  readonly backingFailures: readonly Contracts.ReceiptBackingFailure[];
 
-  constructor(outcome: TerminalOutcome, backingFailures: readonly ReceiptBackingFailure[]) {
+  constructor(
+    outcome: Contracts.TerminalOutcome,
+    backingFailures: readonly Contracts.ReceiptBackingFailure[],
+  ) {
     super(
       `Refusing clean "ok" receipt certification: honest outcome is "${outcome}" (${backingFailures.length} backing API failure(s))`,
     );
@@ -96,88 +87,63 @@ function sanitizeUrlForReceipt(rawUrl: string): string {
 
 function evaluateHonestReceiptOutcome(params: {
   documentStatus?: number;
-  networkReceipts: readonly ReceiptNetworkEntry[];
-  apiExchanges?: readonly CapturedApiExchange[];
+  networkReceipts: readonly Contracts.ReceiptNetworkEntry[];
+  apiExchanges?: readonly Contracts.CapturedApiExchange[];
   pendingApiRequests?: ReadonlyArray<{ method: string; url: string }>;
-  traceOutcome?: TerminalOutcome;
+  traceOutcome?: Contracts.TerminalOutcome;
 }): {
-  outcome: TerminalOutcome;
+  outcome: Contracts.TerminalOutcome;
   certifiedClean: boolean;
-  backingFailures: ReceiptBackingFailure[];
+  backingFailures: Contracts.ReceiptBackingFailure[];
 } {
   const seen = new Set<string>();
-  const backingCalls: Array<{
-    method: string;
-    url: string;
-    status?: number;
-    allowed: boolean;
-    blockedReason?: string;
-  }> = [];
-
-  for (const r of params.networkReceipts) {
-    if (r.resourceType !== "xhr" && r.resourceType !== "fetch") continue;
-    const key = `${r.method}|${r.url}|${r.status ?? ""}|${r.allowed}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    backingCalls.push({
-      method: r.method,
-      url: r.url,
-      ...(r.status !== undefined ? { status: r.status } : {}),
-      allowed: r.allowed,
-      ...(r.blockedReason ? { blockedReason: r.blockedReason } : {}),
-    });
-  }
-
-  for (const ex of params.apiExchanges ?? []) {
-    const cleanUrl = sanitizeUrlForReceipt(ex.url);
-    const key = `${ex.method}|${cleanUrl}|${ex.status}|true`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    backingCalls.push({
-      method: ex.method,
-      url: cleanUrl,
-      status: ex.status,
-      allowed: true,
-    });
-  }
-
-  const authFailures: ReceiptBackingFailure[] = [];
-  const rateLimitFailures: ReceiptBackingFailure[] = [];
-  const otherFailures: ReceiptBackingFailure[] = [];
+  const authFailures: Contracts.ReceiptBackingFailure[] = [];
+  const rateLimitFailures: Contracts.ReceiptBackingFailure[] = [];
+  const otherFailures: Contracts.ReceiptBackingFailure[] = [];
   let okDataCalls = 0;
 
-  for (const call of backingCalls) {
-    if (call.status === 401 || call.status === 403) {
+  function observe(
+    method: string,
+    url: string,
+    status: number | undefined,
+    allowed: boolean,
+    blockedReason?: string,
+  ) {
+    const key = `${method}|${url}|${status ?? ""}|${allowed}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const call = { method, url, ...(status !== undefined ? { status } : {}) };
+    if (status === 401 || status === 403) {
       authFailures.push({
-        method: call.method,
-        url: call.url,
-        status: call.status,
-        reason: call.status === 401 ? "backing_api_401_unauthorized" : "backing_api_403_forbidden",
+        ...call,
+        reason: status === 401 ? "backing_api_401_unauthorized" : "backing_api_403_forbidden",
       });
-    } else if (call.status === 429) {
-      rateLimitFailures.push({
-        method: call.method,
-        url: call.url,
-        status: call.status,
-        reason: "backing_api_429_rate_limited",
-      });
-    } else if (!call.allowed || (call.status !== undefined && call.status >= 400)) {
+    } else if (status === 429) {
+      rateLimitFailures.push({ ...call, reason: "backing_api_429_rate_limited" });
+    } else if (!allowed) {
       otherFailures.push({
-        method: call.method,
-        url: call.url,
-        ...(call.status !== undefined ? { status: call.status } : {}),
-        reason: !call.allowed
-          ? call.blockedReason === "response_incomplete"
+        ...call,
+        reason:
+          blockedReason === "response_incomplete"
             ? "backing_api_incomplete_response"
-            : `backing_api_blocked:${call.blockedReason ?? "failed"}`
-          : (call.status ?? 0) >= 500
-            ? `backing_api_${call.status}_server_error`
-            : `backing_api_${call.status}_client_error`,
+            : `backing_api_blocked:${blockedReason || "failed"}`,
       });
-    } else if (call.status !== undefined && call.status >= 200 && call.status < 300) {
-      okDataCalls += 1;
+    } else if (status !== undefined && status >= 400) {
+      otherFailures.push({
+        ...call,
+        reason: `backing_api_${status}_${status >= 500 ? "server" : "client"}_error`,
+      });
+    } else if (status !== undefined && status >= 200 && status < 300) {
+      okDataCalls++;
     }
   }
+
+  for (const r of params.networkReceipts) {
+    if (r.resourceType === "xhr" || r.resourceType === "fetch")
+      observe(r.method, r.url, r.status, r.allowed, r.blockedReason);
+  }
+  for (const ex of params.apiExchanges ?? [])
+    observe(ex.method, sanitizeUrlForReceipt(ex.url), ex.status, true);
 
   for (const pending of params.pendingApiRequests ?? []) {
     otherFailures.push({
@@ -189,67 +155,17 @@ function evaluateHonestReceiptOutcome(params: {
 
   const backingFailures = [...authFailures, ...rateLimitFailures, ...otherFailures];
 
-  if (authFailures.length > 0) {
-    return {
-      outcome: okDataCalls > 0 ? "source_partial" : "not_authorized",
-      certifiedClean: false,
-      backingFailures,
-    };
-  }
-
-  if (rateLimitFailures.length > 0) {
-    return {
-      outcome: okDataCalls > 0 ? "source_partial" : "source_blocked",
-      certifiedClean: false,
-      backingFailures,
-    };
-  }
-
-  if (otherFailures.length > 0) {
-    return {
-      outcome: "source_partial",
-      certifiedClean: false,
-      backingFailures,
-    };
-  }
-
-  if (params.traceOutcome && params.traceOutcome !== "ok") {
-    return {
-      outcome: params.traceOutcome,
-      certifiedClean: false,
-      backingFailures: [],
-    };
-  }
-
-  if (params.documentStatus === 401 || params.documentStatus === 403) {
-    return {
-      outcome: "not_authorized",
-      certifiedClean: false,
-      backingFailures: [],
-    };
-  }
-
-  if (params.documentStatus === 429) {
-    return {
-      outcome: "source_blocked",
-      certifiedClean: false,
-      backingFailures: [],
-    };
-  }
-
-  if (params.documentStatus !== undefined && params.documentStatus >= 400) {
-    return {
-      outcome: "source_partial",
-      certifiedClean: false,
-      backingFailures: [],
-    };
-  }
-
-  return {
-    outcome: "ok",
-    certifiedClean: true,
-    backingFailures: [],
-  };
+  const { documentStatus, traceOutcome } = params;
+  // Backing calls outrank trace and document status. Preserve the same order in the signed evidence.
+  let outcome: Contracts.TerminalOutcome = "ok";
+  if (authFailures.length) outcome = okDataCalls ? "source_partial" : "not_authorized";
+  else if (rateLimitFailures.length) outcome = okDataCalls ? "source_partial" : "source_blocked";
+  else if (otherFailures.length) outcome = "source_partial";
+  else if (traceOutcome && traceOutcome !== "ok") outcome = traceOutcome;
+  else if (documentStatus === 401 || documentStatus === 403) outcome = "not_authorized";
+  else if (documentStatus === 429) outcome = "source_blocked";
+  else if (documentStatus !== undefined && documentStatus >= 400) outcome = "source_partial";
+  return { outcome, certifiedClean: outcome === "ok", backingFailures };
 }
 
 export interface PrepareReceiptEvidenceInput {
@@ -260,12 +176,12 @@ export interface PrepareReceiptEvidenceInput {
   engineDigest: string;
   sourceUrl: string;
   documentStatus?: number;
-  traceOutcome?: TerminalOutcome;
-  networkReceipts: readonly NetworkReceipt[];
-  apiExchanges?: readonly CapturedApiExchange[];
+  traceOutcome?: Contracts.TerminalOutcome;
+  networkReceipts: readonly Contracts.NetworkReceipt[];
+  apiExchanges?: readonly Contracts.CapturedApiExchange[];
   pendingApiRequests?: ReadonlyArray<{ method: string; url: string }>;
   redactedFields?: readonly string[];
-  recording?: RecordingManifest;
+  recording?: Contracts.RecordingManifest;
 }
 
 export interface SignPreparedReceiptOptions {
@@ -285,9 +201,11 @@ export interface SignEvidenceReceiptInput extends PrepareReceiptEvidenceInput {
   requireClean?: boolean;
 }
 
-export function prepareReceiptEvidence(input: PrepareReceiptEvidenceInput): PreparedReceiptEvidence {
+export function prepareReceiptEvidence(
+  input: PrepareReceiptEvidenceInput,
+): Contracts.PreparedReceiptEvidence {
   const redactedSet = new Set<string>(input.redactedFields ?? []);
-  const summarizedNetwork: ReceiptNetworkEntry[] = input.networkReceipts.map((r) => ({
+  const summarizedNetwork: Contracts.ReceiptNetworkEntry[] = input.networkReceipts.map((r) => ({
     method: r.method,
     url: sanitizeUrlForReceipt(r.url),
     resourceType: r.resourceType,
@@ -347,15 +265,15 @@ export function prepareReceiptEvidence(input: PrepareReceiptEvidenceInput): Prep
 }
 
 export function signPreparedReceiptEvidence(
-  prepared: PreparedReceiptEvidence,
+  prepared: Contracts.PreparedReceiptEvidence,
   options: SignPreparedReceiptOptions,
-): SignedEvidenceReceipt {
+): Contracts.SignedEvidenceReceipt {
   if (options.requireClean && (!prepared.certifiedClean || prepared.outcome !== "ok")) {
     throw new ReceiptCleanCertificationError(prepared.outcome, prepared.backingFailures);
   }
 
   const redactedSet = new Set<string>([...prepared.redactedFields, ...(options.redactedFields ?? [])]);
-  const signedRecords: SignedRecordEntry[] = options.records.map((raw, idx) => {
+  const signedRecords: Contracts.SignedRecordEntry[] = options.records.map((raw, idx) => {
     const sanitized = sanitizeJsonValue(raw, redactedSet);
     const idCandidate =
       sanitized && typeof sanitized === "object" && "id" in (sanitized as Record<string, unknown>)
@@ -370,7 +288,7 @@ export function signPreparedReceiptEvidence(
 
   const recordsManifestSha256 = sha256Hex(canonicalJsonStringify(signedRecords));
 
-  const payload: EvidenceReceiptPayload = {
+  const payload: Contracts.EvidenceReceiptPayload = {
     ...prepared,
     receiptId: randomUUID(),
     issuedAt: new Date().toISOString(),
@@ -393,7 +311,7 @@ export function signPreparedReceiptEvidence(
   };
 }
 
-export function signEvidenceReceipt(input: SignEvidenceReceiptInput): SignedEvidenceReceipt {
+export function signEvidenceReceipt(input: SignEvidenceReceiptInput): Contracts.SignedEvidenceReceipt {
   const prepared = prepareReceiptEvidence(input);
   return signPreparedReceiptEvidence(prepared, {
     records: input.records,
@@ -406,9 +324,9 @@ export function signEvidenceReceipt(input: SignEvidenceReceiptInput): SignedEvid
 }
 
 export function verifyReceipt(
-  receipt: SignedEvidenceReceipt,
+  receipt: Contracts.SignedEvidenceReceipt,
   publicKeyPem: string,
-): ReceiptVerificationResult {
+): Contracts.ReceiptVerificationResult {
   const errors: string[] = [];
 
   if (receipt.algorithm !== "Ed25519") {

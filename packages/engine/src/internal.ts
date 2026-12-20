@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-export { percentile } from "./bench.ts";
-export { computeFileSha256Streaming } from "./chrome.ts";
+export { percentile, runWarmPoolBenchmark } from "./bench.ts";
+export { buildAcceptLanguages } from "./chrome.ts";
+export { buildScreenInfoArg, computeFileSha256Streaming } from "./chrome-binary.ts";
 export { getGuardedControlBridge } from "./control.ts";
 export {
   buildSnapshotExpression,
@@ -13,19 +14,58 @@ export {
 export { parseIpv4Octets, parseIpv6Bytes } from "./egress/ip.ts";
 export { hostMatchesPattern, resolveAndValidateTarget } from "./egress/target-policy.ts";
 export {
+  dispatchHumanInput,
+  type HumanInputDispatchOptions,
+  type HumanInputDispatchResult,
+} from "./human-input.ts";
+export {
+  callIsolatedModule,
+  DOM_LIB_HELPERS,
+  DOM_LIB_SYMBOL_KEY,
+  DOM_MODULE_SOURCE,
+} from "./isolated-lib.ts";
+export {
   type AcquireWindow,
   capacityFromAdmission,
-  LeaseCustody,
   type LeaseRecordBase,
   type LeaseRetirement,
   refuseAcquire,
   type SlotControlBinding,
   singleFlightTeardown,
-} from "./lease-custody.ts";
+} from "./lease-capacity.ts";
+export { LeaseCustody } from "./lease-custody.ts";
 export {
   buildDetectHandoffExpression,
   buildReadOnlyProbeExpression,
+  READ_PORTABLE_INDEXEDDB_EXPR,
   READ_PORTABLE_STORAGE_EXPR,
   type ReadOnlyDomProbe,
 } from "./read-only-probes.ts";
-export { extractRequestToken, type ScreencastFrame, ScreencastHub } from "./screencast-hub.ts";
+export {
+  extractRequestToken,
+  MAX_SCREENCAST_SUBSCRIBERS,
+  type ScreencastFrame,
+  type ScreencastFrameListener,
+  ScreencastHub,
+  type ScreencastSink,
+  ScreencastSubscriberLimitError,
+  SharedScreencast,
+} from "./screencast-hub.ts";
+export {
+  type BoundedSseOptions,
+  type BoundedSseSink,
+  createBoundedHttpSseSink,
+  createBoundedWebSseStream,
+  encodeSharedSseFrame,
+  type SharedSseFrame,
+  wrapSinkWithEnd,
+} from "./sse-sink.ts";
+export {
+  AUTOMATION,
+  type IntervalSummary,
+  type WriteInterval,
+  type Writer,
+  WriterGate,
+  type WriterKind,
+  type WriterTicket,
+} from "./writer-gate.ts";

@@ -10,6 +10,7 @@ export type ReadOnlyDomProbe =
   | { kind: "page_location" }
   | { kind: "handoff_signals"; httpStatus?: number }
   | { kind: "portable_storage" }
+  | { kind: "portable_indexeddb" }
   | { kind: "selector_exists"; selector: string; scope: RefScope }
   | { kind: "text_includes"; text: string }
   | {
@@ -21,43 +22,30 @@ export type ReadOnlyDomProbe =
     }
   | { kind: "snapshot"; options?: SnapshotOptions };
 
-export function buildDetectHandoffExpression(httpStatus?: number): string {
-  const statusLiteral = typeof httpStatus === "number" ? JSON.stringify(httpStatus) : "null";
-  return `(() => {
-  const httpStatus = ${statusLiteral};
-  const title = (document.title || "").trim();
-  const bodyText = ((document.body && document.body.innerText) || "").slice(0, 4000).toLowerCase();
-  const trimmedBodyText = bodyText.trim();
-
-  let challengeSignal = null;
-  const isDataDomeScriptSrc = (src) =>
-    /captcha-delivery\\.com|\\bdatadome\\b|(?:^|\\/)dd\\.js(?:$|\\?)/i.test(src || "");
+const CHALLENGE_MARKERS = `  let challengeSignal = null;
   const dataDomeFrameEl = document.querySelector(
     'iframe[src*="captcha-delivery.com"], iframe[src*="datadome"]',
   );
   const dataDomeMarkerEl = document.querySelector('[id*="datadome"], [class*="datadome"]');
-  let hasDataDomeScriptInterstitial = false;
-  if (!dataDomeFrameEl && trimmedBodyText.length < 500) {
+  const scriptMatches = (srcRe, txtRe) => {
     const scripts = document.scripts || [];
     for (let i = 0; i < scripts.length; i++) {
       const s = scripts[i];
-      const src = (s && (s.getAttribute("src") || s.src)) || "";
-      const txt = (s && s.textContent) || "";
-      if (
-        isDataDomeScriptSrc(src) ||
-        /captcha-delivery\\.com|window\\.dd\\s*=|\\bdatadome\\b|geo\\.captcha-delivery\\.com/i.test(txt)
-      ) {
-        hasDataDomeScriptInterstitial = true;
-        break;
-      }
+      if (srcRe.test((s && (s.getAttribute("src") || s.src)) || "") || txtRe.test((s && s.textContent) || "")) return true;
     }
-    if (!hasDataDomeScriptInterstitial && trimmedBodyText.length === 0) {
-      const htmlSnippet = ((document.documentElement && document.documentElement.innerHTML) || "").slice(0, 8000);
-      if (/captcha-delivery\\.com|\\bdatadome\\b|(?:^|["'\\/])dd\\.js(?:$|[?"'])/i.test(htmlSnippet)) {
-        hasDataDomeScriptInterstitial = true;
-      }
-    }
-  }
+    return false;
+  };
+  const htmlMatches = (re, limit) =>
+    re.test(((document.documentElement && document.documentElement.innerHTML) || "").slice(0, limit));
+  const hasDataDomeScriptInterstitial =
+    !dataDomeFrameEl &&
+    trimmedBodyText.length < 500 &&
+    (scriptMatches(
+      /captcha-delivery\\.com|\\bdatadome\\b|(?:^|\\/)dd\\.js(?:$|\\?)/i,
+      /captcha-delivery\\.com|window\\.dd\\s*=|\\bdatadome\\b|geo\\.captcha-delivery\\.com/i,
+    ) ||
+      (trimmedBodyText.length === 0 &&
+        htmlMatches(/captcha-delivery\\.com|\\bdatadome\\b|(?:^|["'\\/])dd\\.js(?:$|[?"'])/i, 8000)));
 
   const hasChallengeTitleOrHeading = (() => {
     const pat = /just a moment|attention required|checking your browser|security check|verify you are human|are you a robot|human verification|bot verification|captcha/i;
@@ -94,64 +82,37 @@ export function buildDetectHandoffExpression(httpStatus?: number): string {
       cur = cur.parentElement;
     }
     return false;
-  };
+  };`;
 
-  const explicitChallengeEl = document.querySelector('[data-belljar-challenge], #challenge-running, #challenge-form');
+const CHALLENGE_SCRIPTS = `  const explicitChallengeEl = document.querySelector('[data-belljar-challenge], #challenge-running, #challenge-form');
   const turnstileEl = document.querySelector('.cf-turnstile');
   const hcaptchaEl = document.querySelector('.h-captcha, iframe[src*="hcaptcha.com"]');
   const recaptchaEl = document.querySelector('.g-recaptcha, iframe[src*="recaptcha"]');
 
-  let hasKasadaScriptMarker = false;
-  if (httpStatus === 429 || httpStatus === 403) {
-    const scripts = document.scripts || [];
-    for (let i = 0; i < scripts.length; i++) {
-      const s = scripts[i];
-      const src = (s && (s.getAttribute("src") || s.src)) || "";
-      const txt = (s && s.textContent) || "";
-      if (
-        /(?:\\/149e9513-01fa-4fb0-aad4-566afd725d1b\\/|\\bips\\.js\\b|kpsdk)/i.test(src) ||
-        /(?:window\\.KPSDK|x-kpsdk-ct|x-kpsdk-cd|149e9513-01fa-4fb0-aad4-566afd725d1b)/i.test(txt)
-      ) {
-        hasKasadaScriptMarker = true;
-        break;
-      }
-    }
-    if (!hasKasadaScriptMarker && trimmedBodyText.length < 1500) {
-      const htmlSnippet = ((document.documentElement && document.documentElement.innerHTML) || "").slice(0, 8000);
-      if (/(?:149e9513-01fa-4fb0-aad4-566afd725d1b|\\bips\\.js\\b|window\\.KPSDK|x-kpsdk-ct|x-kpsdk-cd)/i.test(htmlSnippet)) {
-        hasKasadaScriptMarker = true;
-      }
-    }
-  }
+  const hasKasadaScriptMarker =
+    (httpStatus === 429 || httpStatus === 403) &&
+    (scriptMatches(
+      /(?:\\/149e9513-01fa-4fb0-aad4-566afd725d1b\\/|\\bips\\.js\\b|kpsdk)/i,
+      /(?:window\\.KPSDK|x-kpsdk-ct|x-kpsdk-cd|149e9513-01fa-4fb0-aad4-566afd725d1b)/i,
+    ) ||
+      (trimmedBodyText.length < 1500 &&
+        htmlMatches(/(?:149e9513-01fa-4fb0-aad4-566afd725d1b|\\bips\\.js\\b|window\\.KPSDK|x-kpsdk-ct|x-kpsdk-cd)/i, 8000)));
 
-  let hasAkamaiSilentSensorShell = false;
-  if (trimmedBodyText.length === 0 && (httpStatus === null || (httpStatus >= 200 && httpStatus < 300))) {
-    const cookieStr = (document.cookie || "");
-    if (/\\b(?:bm_sc|bm_so|_abck|ak_bmsc)=/i.test(cookieStr)) {
-      hasAkamaiSilentSensorShell = true;
-    }
-    if (!hasAkamaiSilentSensorShell) {
-      const scripts = document.scripts || [];
-      for (let i = 0; i < scripts.length; i++) {
-        const s = scripts[i];
-        const src = (s && (s.getAttribute("src") || s.src)) || "";
-        const txt = (s && s.textContent) || "";
-        if (
-          /(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr)/i.test(src) ||
-          /(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr|\\bbmak\\.)/i.test(txt)
-        ) {
-          hasAkamaiSilentSensorShell = true;
-          break;
-        }
-      }
-    }
-    if (!hasAkamaiSilentSensorShell) {
-      const htmlSnippet = ((document.documentElement && document.documentElement.innerHTML) || "").slice(0, 12000);
-      if (/(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr|\\bbmak\\.)/i.test(htmlSnippet)) {
-        hasAkamaiSilentSensorShell = true;
-      }
-    }
-  }
+  const hasAkamaiSilentSensorShell =
+    trimmedBodyText.length === 0 &&
+    (httpStatus === null || (httpStatus >= 200 && httpStatus < 300)) &&
+    (/\\b(?:bm_sc|bm_so|_abck|ak_bmsc)=/i.test(document.cookie || "") ||
+      scriptMatches(/(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr)/i, /(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr|\\bbmak\\.)/i) ||
+      htmlMatches(/(?:\\/_sec\\/|\\/akam\\/|bazadebezolkohpepadr|\\bbmak\\.)/i, 12000));`;
+/** In-page `(httpStatus) => PageHandoffSignals`; `httpStatus` is a finite number or null. */
+const DETECT_HANDOFF_FN = `(httpStatus) => {
+  const title = (document.title || "").trim();
+  const bodyText = ((document.body && document.body.innerText) || "").slice(0, 4000).toLowerCase();
+  const trimmedBodyText = bodyText.trim();
+
+${CHALLENGE_MARKERS}
+
+${CHALLENGE_SCRIPTS}
 
   if (
     (dataDomeFrameEl && (isChallengeGateWidget(dataDomeFrameEl) || trimmedBodyText.length < 1500)) ||
@@ -239,7 +200,11 @@ export function buildDetectHandoffExpression(httpStatus?: number): string {
     blockSignal,
     authSignal,
   };
-})()`;
+}`;
+
+export function buildDetectHandoffExpression(httpStatus?: number): string {
+  const statusLiteral = typeof httpStatus === "number" ? JSON.stringify(httpStatus) : "null";
+  return `(${DETECT_HANDOFF_FN})(${statusLiteral})`;
 }
 
 export const READ_PORTABLE_STORAGE_EXPR = `(() => {
@@ -262,40 +227,213 @@ export const READ_PORTABLE_STORAGE_EXPR = `(() => {
   };
 })()`;
 
-const extractValueJs = (probe: Extract<ReadOnlyDomProbe, { kind: "extract" }>): string => {
+export const READ_PORTABLE_INDEXEDDB_EXPR = `(async () => {
+  if (typeof indexedDB === "undefined" || typeof indexedDB.databases !== "function") return [];
+  const MAX_DBS = 10;
+  const MAX_STORES = 20;
+  const MAX_ENTRIES = 500;
+  const MAX_BYTES = 1024 * 1024;
+  let usedBytes = 0;
+  const isPlainKey = (val, depth = 0) => {
+    if (depth > 4) return false;
+    if (typeof val === "string") return true;
+    if (typeof val === "number") return Number.isFinite(val);
+    if (Array.isArray(val)) return val.every((item) => isPlainKey(item, depth + 1));
+    return false;
+  };
+  const isPlainJson = (val, depth = 0) => {
+    if (depth > 16) return false;
+    if (val === null) return true;
+    const t = typeof val;
+    if (t === "string" || t === "boolean") return true;
+    if (t === "number") return Number.isFinite(val);
+    if (t !== "object") return false;
+    if (Array.isArray(val)) return val.every((item) => isPlainJson(item, depth + 1));
+    const proto = Object.getPrototypeOf(val);
+    if (proto !== Object.prototype && proto !== null) return false;
+    for (const k of Object.keys(val)) {
+      if (!isPlainJson(val[k], depth + 1)) return false;
+    }
+    return true;
+  };
+  const safeClone = (val) => {
+    if (!isPlainJson(val)) return { ok: false, bytes: 0, value: undefined };
+    try {
+      const s = JSON.stringify(val);
+      if (s === undefined) return { ok: false, bytes: 0, value: undefined };
+      return { ok: true, bytes: s.length, value: JSON.parse(s) };
+    } catch {
+      return { ok: false, bytes: 0, value: undefined };
+    }
+  };
+  let infos = [];
+  try {
+    infos = await indexedDB.databases();
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const info of infos.slice(0, MAX_DBS)) {
+    if (!info || typeof info.name !== "string" || !info.name) continue;
+    if (usedBytes >= MAX_BYTES) break;
+    const db = await new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(info.name);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+        req.onblocked = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (!db) continue;
+    try {
+      const storeNames = Array.from(db.objectStoreNames).slice(0, MAX_STORES);
+      const stores = [];
+      for (const storeName of storeNames) {
+        if (usedBytes >= MAX_BYTES) break;
+        const storeData = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(storeName, "readonly");
+            const store = tx.objectStore(storeName);
+            const entries = [];
+            const keyPath = store.keyPath ?? null;
+            const autoIncrement = Boolean(store.autoIncrement);
+            const indexes = Array.from(store.indexNames || []).map((idxName) => {
+              const idx = store.index(idxName);
+              return {
+                name: idx.name,
+                keyPath: idx.keyPath,
+                unique: Boolean(idx.unique),
+                multiEntry: Boolean(idx.multiEntry),
+              };
+            });
+            const cursorReq = store.openCursor();
+            cursorReq.onsuccess = () => {
+              const cursor = cursorReq.result;
+              if (!cursor || entries.length >= MAX_ENTRIES || usedBytes >= MAX_BYTES) {
+                resolve({ name: storeName, keyPath, autoIncrement, ...(indexes.length > 0 ? { indexes } : {}), entries });
+                return;
+              }
+              if (!isPlainKey(cursor.primaryKey)) {
+                cursor.continue();
+                return;
+              }
+              const valRes = safeClone(cursor.value);
+              const keyRes = safeClone(cursor.primaryKey);
+              if (valRes.ok && keyRes.ok && usedBytes + valRes.bytes + keyRes.bytes <= MAX_BYTES) {
+                usedBytes += valRes.bytes + keyRes.bytes;
+                entries.push({ key: keyRes.value, value: valRes.value });
+              }
+              cursor.continue();
+            };
+            cursorReq.onerror = () =>
+              resolve({ name: storeName, keyPath, autoIncrement, ...(indexes.length > 0 ? { indexes } : {}), entries });
+          } catch {
+            resolve(null);
+          }
+        });
+        if (storeData) stores.push(storeData);
+      }
+      out.push({ name: db.name, version: db.version, stores });
+    } finally {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+  return out;
+})()`;
+
+/**
+ * In-page ref-probe helpers: `__belljarRefProbe(scope, compute)` resolves every selector through the pinned
+ * resolver of `scope` and fails closed on the first stale or ambiguous ref; `__belljarExtract` reads an
+ * `extract` probe (schema, selector, or the whole body text).
+ */
+const REF_PROBE_SOURCE = `const __belljarRefProbe = (scope, compute) => {
+  const pin = scope.refs === "owner" ? (scope.snapshotId ?? null) : null;
+  let refusal = null;
+  const pick = (selector) => {
+    const hit = __belljarProbeTarget(selector, scope.refs, pin);
+    if (hit.ok) return hit.el;
+    refusal = refusal || hit;
+    return null;
+  };
+  const pickAll = (selector) =>
+    selector.startsWith("@e") ? [pick(selector)].filter(Boolean) : __belljarResolveAll(selector);
+  const read = (el, attr) => (!el ? null : attr ? __pAttr(el, attr) : __pText(el).trim());
+  const value = compute(pick, pickAll, read);
+  return refusal || { ok: true, value };
+};
+const __belljarExtract = (probe, pick, pickAll, read) => {
   if (probe.schema) {
-    return `Object.fromEntries(Object.entries(${JSON.stringify(probe.schema)}).map(([key, spec]) => [
+    return Object.fromEntries(Object.entries(probe.schema).map(([key, spec]) => [
       key,
       spec.all ? pickAll(spec.selector).map((el) => read(el, spec.attr)) : read(pick(spec.selector), spec.attr),
-    ]))`;
+    ]));
   }
-  if (probe.selector) {
-    const selector = JSON.stringify(probe.selector);
-    return probe.all ? `pickAll(${selector}).map((el) => read(el))` : `read(pick(${selector}))`;
-  }
-  return `(() => {
-    const body = __belljarP.docBody.call(document);
-    return body ? __belljarP.innerText.call(body) || "" : "";
-  })()`;
+  if (probe.selector) return probe.all ? pickAll(probe.selector).map((el) => read(el)) : read(pick(probe.selector));
+  const body = __belljarP.docBody.call(document);
+  return body ? __belljarP.innerText.call(body) || "" : "";
 };
+`;
+
+/** Isolated-world module key of the read-only probe library, kept apart from the lean `"dom"` module. */
+export const PROBE_MODULE_KEY = "probe";
+
+/** Probe kinds whose in-page code reads `"dom"` helpers; the rest never need `"dom"` installed. */
+export const PROBE_KINDS_NEEDING_DOM: ReadonlySet<string> = new Set([
+  "selector_exists",
+  "text_includes",
+  "extract",
+]);
+
+/**
+ * Installer for the `"probe"` module: evaluates to a frozen `{ readOnlyProbe(probe) }` answering every
+ * `ReadOnlyDomProbe` kind. DOM helpers are read lazily off the `"dom"` module's global symbol, so handoff,
+ * storage and IndexedDB probes run without `"dom"` installed.
+ */
+export const PROBE_MODULE_SOURCE = `(() => {
+const __belljarDetectHandoff = ${DETECT_HANDOFF_FN};
+let domScope = null;
+const withDom = () => domScope || (domScope = (() => {
+  const { __belljarP, __pAttr, __pText, __belljarProbeTarget, __belljarResolveAll, __belljarTextIncludes, snapshot } =
+    globalThis[Symbol.for("belljar.isolated.dom")];
+${REF_PROBE_SOURCE}
+  return { __belljarRefProbe, __belljarExtract, __belljarTextIncludes, snapshot };
+})());
+const readOnlyProbe = (probe) => {
+  switch (probe && probe.kind) {
+    case "page_location":
+      return { url: location.href, title: document.title || "" };
+    case "handoff_signals":
+      return __belljarDetectHandoff(Number.isFinite(probe.httpStatus) ? probe.httpStatus : null);
+    case "portable_storage":
+      return ${READ_PORTABLE_STORAGE_EXPR};
+    case "portable_indexeddb":
+      return ${READ_PORTABLE_INDEXEDDB_EXPR};
+    case "selector_exists":
+      return withDom().__belljarRefProbe(probe.scope, (pick) => Boolean(pick(probe.selector)));
+    case "text_includes":
+      return withDom().__belljarTextIncludes(probe.text);
+    case "extract": {
+      const d = withDom();
+      return d.__belljarRefProbe(probe.scope, (pick, pickAll, read) => d.__belljarExtract(probe, pick, pickAll, read));
+    }
+    case "snapshot":
+      return withDom().snapshot({ options: probe.options || {}, scope: { refs: "read_only" } });
+  }
+  throw new Error("Unknown read-only probe: " + (probe && probe.kind));
+};
+return Object.freeze({ readOnlyProbe });
+})()`;
 
 /** Wraps a value expression so every selector goes through the pinned resolver of `scope`. */
 function refProbeExpression(scope: RefScope, valueJs: string): string {
-  const pin = scope.refs === "owner" ? JSON.stringify(scope.snapshotId ?? null) : "null";
   return `(() => {
     ${ISOLATED_PRISTINE_DOM_HELPERS}
-    let refusal = null;
-    const pick = (selector) => {
-      const hit = __belljarProbeTarget(selector, ${JSON.stringify(scope.refs)}, ${pin});
-      if (hit.ok) return hit.el;
-      refusal = refusal || hit;
-      return null;
-    };
-    const pickAll = (selector) =>
-      selector.startsWith("@e") ? [pick(selector)].filter(Boolean) : __belljarResolveAll(selector);
-    const read = (el, attr) => (!el ? null : attr ? __pAttr(el, attr) : __pText(el).trim());
-    const value = ${valueJs};
-    return refusal || { ok: true, value };
+    ${REF_PROBE_SOURCE}
+    return __belljarRefProbe(${JSON.stringify(scope)}, (pick, pickAll, read) => ${valueJs});
   })()`;
 }
 
@@ -307,6 +445,8 @@ export function buildReadOnlyProbeExpression(probe: ReadOnlyDomProbe): string {
       return buildDetectHandoffExpression(probe.httpStatus);
     case "portable_storage":
       return READ_PORTABLE_STORAGE_EXPR;
+    case "portable_indexeddb":
+      return READ_PORTABLE_INDEXEDDB_EXPR;
     case "selector_exists":
       return refProbeExpression(probe.scope, `Boolean(pick(${JSON.stringify(probe.selector)}))`);
     case "text_includes":
@@ -315,7 +455,10 @@ export function buildReadOnlyProbeExpression(probe: ReadOnlyDomProbe): string {
         return __belljarTextIncludes(${JSON.stringify(probe.text)});
       })()`;
     case "extract":
-      return refProbeExpression(probe.scope, extractValueJs(probe));
+      return refProbeExpression(
+        probe.scope,
+        `__belljarExtract(${JSON.stringify(probe)}, pick, pickAll, read)`,
+      );
     case "snapshot":
       return buildSnapshotExpression(probe.options ?? {}, { refs: "read_only" });
   }

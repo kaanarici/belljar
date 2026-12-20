@@ -1,16 +1,11 @@
 import { availableParallelism, totalmem } from "node:os";
-import type {
-  ChromeDisplayMode,
-  ChromeGraphicsMode,
-  HostAdmissionController,
-  HostAdmissionOptions,
-  RenderProfile,
-  UpstreamProxyConfig,
-} from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
+import type { HostReclaimAdapter } from "./host-reclaim.ts";
 import { canonicalizeJson, type SignedCohortManifest, sha256Hex } from "./manifest.ts";
 import type { FirecrackerEgressTransport, NetnsTapConfig } from "./netns-egress.ts";
 import type { PrewarmAssetsOptions } from "./prewarm.ts";
 import type { VcpuAffinityConfig, VcpuAffinityPhase } from "./vcpu-affinity.ts";
+import type { VmCgroup, VmCgroupConfig } from "./vm-cgroup.ts";
 
 export type FirecrackerBootStrategy = "cold_vm" | "warm_vm_pool" | "base_snapshot";
 
@@ -47,6 +42,8 @@ export interface VmmProcessHandle {
   readonly workDir: string;
   isAlive(): boolean;
   killAndReap(): Promise<{ exited: boolean } | undefined>;
+  /** Per-VM cgroup v2 confinement, when placement succeeded. */
+  readonly cgroup?: VmCgroup;
 }
 
 export interface SpawnVmmRequest {
@@ -156,20 +153,33 @@ export interface FirecrackerLeaseProviderOptions {
   egressTransport?: FirecrackerEgressTransport;
   /** Configuration for opt-in `egressTransport: "netns_tap"`. */
   netnsTap?: NetnsTapConfig;
-  graphicsMode?: ChromeGraphicsMode;
-  displayMode?: ChromeDisplayMode;
+  graphicsMode?: Contracts.ChromeGraphicsMode;
+  displayMode?: Contracts.ChromeDisplayMode;
   maxConcurrent?: number;
   controlTokenTtlMs?: number;
   runtimeDir?: string;
   spawnVmm?: VmmSpawner;
   vcpuAffinity?: VcpuAffinityConfig;
-  admission?: HostAdmissionController | HostAdmissionOptions;
-  upstreamProxy?: UpstreamProxyConfig;
+  admission?: Contracts.HostAdmissionController | Contracts.HostAdmissionOptions;
+  upstreamProxy?: Contracts.UpstreamProxyConfig;
   /** Directory for the shared base snapshot (default `<runtimeDir>/snapshots`, mode 0700). */
   snapshotDir?: string;
+  /** Opt-in per-VM cgroup v2 confinement for the built-in spawner (no-op when unprivileged or off Linux). */
+  vmCgroup?: VmCgroupConfig;
+  /**
+   * Single-daemon kernel `flock(2)` lock (default: on for `netns_tap`, whose 10.200.0.0/16 slots are
+   * host-global). Held in `hostLockDir` (defaults to a stable host-wide path independent of `runtimeDir`).
+   */
+  hostLock?: boolean;
+  /** Directory holding `belljar-host.lock` (default: `/run/belljar` on Linux when writable, else `<tmpdir>/belljar-host`). */
+  hostLockDir?: string;
+  /** Quiet delay before a background warm-pool refill boots VMs (default 2000 ms). */
+  warmRefillQuietMs?: number;
+  /** Injected system adapter for `reconcileOrphans()` (default: `/proc`, `ip`, `nft`). */
+  hostReclaimAdapter?: HostReclaimAdapter;
 }
 
-export function computeRenderProfileDigest(profile: RenderProfile): string {
+export function computeRenderProfileDigest(profile: Contracts.RenderProfile): string {
   return sha256Hex(
     canonicalizeJson({
       mode: profile.mode,

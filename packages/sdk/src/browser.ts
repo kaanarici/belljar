@@ -1,153 +1,55 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
+import type * as Contracts from "@belljar/contracts";
 import {
-  type BrowserControl,
-  type ControlCapability,
-  type EgressPolicy,
-  type ForkSessionOptions,
-  type HostAdmissionSnapshot,
-  type HumanizeOptions,
-  type LeaseProvider,
+  mergeSessionPersona,
   narrowEgressPolicy,
   normalizeSessionStealth,
-  type PersonaOptions,
-  type PersonaPresetName,
-  type PortableSessionState,
-  type ReadyResult,
-  type RenderProfile,
-  type ResolvedPersona,
-  type SecretHandle,
-  type SecretScopeOptions,
   SecretVaultError,
-  type SessionSpec,
-  type SessionStealthOptions,
-  type StealthOptions,
-  type UpstreamProxyConfig,
 } from "@belljar/contracts";
 import {
   type ChromeBinaryInfo,
-  isLoopbackIp,
   LocalLeaseProvider,
   type LocalLeaseProviderOptions,
-  parseTargetUrl,
-  resolvePersona,
+  resolveMergedPersona,
+  resolveUpstreamProxyWithGeo,
   SecretVault,
 } from "@belljar/engine";
-import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
+import type { LoadedProfile } from "@belljar/runtime";
+import * as BrowserOptions from "./browser-options.ts";
 import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
-import {
-  RemoteBrowserControl,
-  RemoteLeaseProvider,
-  UnsupportedRemoteOperationError,
-} from "./remote-provider.ts";
+import { allOrNothing, capture, hydrate } from "./fork-state.ts";
+import * as GraduatedReads from "./graduated-reads.ts";
+import { LocalSession } from "./local-session.ts";
+import { RemoteBrowserControl, UnsupportedRemoteOperationError } from "./remote-control.ts";
+import { RemoteLeaseProvider } from "./remote-provider.ts";
 import { BrowserSession, type SessionLineage } from "./session.ts";
-import { createLocalSessionOps, createRemoteSessionOps, type SessionOpsFacade } from "./session-ops.ts";
+import { createRemoteSessionOps, type SessionOpsFacade } from "./session-ops.ts";
 
-/** Default session lease TTL: 5 minutes (300,000 ms). */
-export const DEFAULT_SESSION_TTL_MS = 5 * 60_000;
-
-export interface OpenSessionProfileOptions {
-  store: EncryptedProfileStore;
-  profileId: string;
-  allowedOrigins?: readonly string[];
-  required?: boolean;
-}
-
-export interface OpenSessionOptions extends SessionStealthOptions {
-  /** Tenant or caller identifier. Required whenever `profile` is provided. */
-  principalId?: string;
-  capability?: ControlCapability;
-  renderProfile?: RenderProfile;
-  /**
-   * Shorthand allow-list of origins (e.g. `["https://example.com"]`) or `["*"]` to allow
-   * public HTTP/HTTPS internet origins while still blocking private, loopback, link-local,
-   * and cloud metadata (`169.254.169.254`) IPs. Omit both `allow` and `egressPolicy` for deny-all
-   * (warned once per browser; pass `allow: []` to opt in to deny-all silently).
-   */
-  allow?: readonly string[];
-  /** Skips the one-time deny-all warning when neither `allow` nor `egressPolicy` is passed. */
-  quietDenyAllWarning?: boolean;
-  egressPolicy?: EgressPolicy;
-  upstreamProxy?: UpstreamProxyConfig;
-  /** Session lease lifetime in milliseconds. Defaults to 300,000 ms (5 minutes). */
-  ttlMs?: number;
-  deadlineMs?: number;
-  reusePrincipalSlot?: boolean;
-  requestId?: string;
-  enableDownloads?: boolean;
-  /**
-   * Directories `upload` steps may read files from (symlinks resolved). The download directory, once
-   * enabled, is always allowed; with neither, every upload is refused. Local sessions only; forks inherit it.
-   */
-  uploadRoots?: readonly string[];
-  profile?: OpenSessionProfileOptions;
-}
-
-export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
-  /** Custom lease provider. */
-  provider?: LeaseProvider;
-  /** Remote daemon or FleetRouter origin (HTTPS, or literal loopback HTTP). Mutually exclusive with `provider` and local engine knobs. */
-  endpoint?: string;
-  /** API key for remote daemon or FleetRouter authentication. */
-  apiKey?: string;
-  /** Optional fetch implementation override for remote transport (standard Web Fetch API). */
-  fetch?: typeof globalThis.fetch;
-}
-
-function mergeEgressPolicy(allow?: readonly string[], base?: EgressPolicy): EgressPolicy {
-  if (!allow || allow.length === 0) {
-    return base ? { ...base } : {};
+declare module "./browser-options.ts" {
+  interface OpenSessionOptions {
+    /** Searchable metadata for remote sessions. */
+    labels?: Record<string, string>;
   }
-  const allowedOrigins = new Set<string>(base?.allowedOrigins ?? []);
-  const allowLoopbackOrigins = new Set<string>(base?.allowLoopbackOrigins ?? []);
-  let allowPublicInternet = Boolean(base?.allowPublicInternet);
-
-  for (const rawEntry of allow) {
-    const entry = rawEntry.trim();
-    if (!entry) continue;
-    if (entry === "*") {
-      allowPublicInternet = true;
-      continue;
-    }
-    const parsed = parseTargetUrl(entry);
-    if (parsed && (parsed.hostname === "localhost" || isLoopbackIp(parsed.hostname))) {
-      allowLoopbackOrigins.add(parsed.origin);
-    } else {
-      allowedOrigins.add(parsed ? parsed.origin : entry);
-    }
-  }
-
-  return {
-    ...(base ?? {}),
-    ...(allowPublicInternet ? { allowPublicInternet: true } : {}),
-    ...(allowedOrigins.size > 0 ? { allowedOrigins: [...allowedOrigins] } : {}),
-    ...(allowLoopbackOrigins.size > 0 ? { allowLoopbackOrigins: [...allowLoopbackOrigins] } : {}),
-  };
-}
-
-interface CapturedState {
-  state: PortableSessionState;
-  tabUrls: string[];
 }
 
 interface SessionOrigin {
-  capability: ControlCapability;
+  capability: Contracts.ControlCapability;
   uploadRoots?: readonly string[];
-  humanize?: boolean | HumanizeOptions;
-  persona?: ResolvedPersona;
+  humanize?: boolean | Contracts.HumanizeOptions;
+  persona?: Contracts.ResolvedPersona;
   forkMetadata?: SessionLineage["forkMetadata"];
 }
-
-const isNavigable = (url: string): boolean => /^https?:\/\//i.test(url);
 
 const browserClosed = (): SessionClosedError =>
   new SessionClosedError("pool_shutdown", "BelljarBrowser instance is closed");
 
-export class BelljarBrowser {
-  readonly provider: LeaseProvider;
+export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
+  readonly provider: Contracts.LeaseProvider;
   private readonly localProvider: LocalLeaseProvider | null;
   private readonly ownsProvider: boolean;
-  private readonly defaultRenderProfile: RenderProfile;
+  private readonly defaultRenderProfile: Contracts.RenderProfile;
+  private readonly defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
   private readonly openSessions = new Set<BrowserSession>();
   private closed = false;
   #closePromise: Promise<void> | null = null;
@@ -155,8 +57,9 @@ export class BelljarBrowser {
   readonly #secretVault: SecretVault;
   /** False when nothing on the egress path scans with `#secretVault`, so secrets must be refused. */
   readonly #secretTripwireWired: boolean;
+  #localReads: GraduatedReads.LocalGraduatedReads | undefined;
 
-  constructor(options: CreateBrowserOptions = {}) {
+  constructor(options: BrowserOptions.CreateBrowserOptions = {}) {
     this.#secretVault = options.secretVault ?? new SecretVault();
     this.#secretTripwireWired =
       options.endpoint === undefined || options.endpoint.trim().length === 0
@@ -167,6 +70,7 @@ export class BelljarBrowser {
       viewport: { width: 1280, height: 720 },
       locale: "en-US",
     };
+    this.defaultUpstreamProxy = options.upstreamProxy;
 
     const remoteEndpoint =
       typeof options.endpoint === "string" && options.endpoint.trim().length > 0
@@ -228,16 +132,13 @@ export class BelljarBrowser {
   get engineInfo(): ChromeBinaryInfo | null {
     return this.localProvider?.engineInfo ?? null;
   }
-
   get warmCount(): number {
     return this.localProvider?.warmCount ?? 0;
   }
-
   get liveTrackedPids(): number[] {
     return this.localProvider?.liveTrackedPids ?? [];
   }
-
-  getAdmissionSnapshot(): HostAdmissionSnapshot | null {
+  getAdmissionSnapshot(): Contracts.HostAdmissionSnapshot | null {
     return this.localProvider?.getAdmissionSnapshot() ?? null;
   }
 
@@ -246,7 +147,7 @@ export class BelljarBrowser {
    * Refused (`SecretVaultError`) when the tripwire cannot run: remote sessions, and custom providers unless
    * `createBrowser({ secretVault })` was passed the same vault the provider scans with.
    */
-  registerSecret(name: string, value: string, options: SecretScopeOptions): SecretHandle {
+  registerSecret(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
     if (!this.#secretTripwireWired) {
       throw new SecretVaultError(
         "tripwire_unavailable",
@@ -260,16 +161,67 @@ export class BelljarBrowser {
     return this.#secretVault.delete(name);
   }
 
-  listSecrets(): SecretHandle[] {
+  listSecrets(): Contracts.SecretHandle[] {
     return this.#secretVault.list();
   }
 
-  async warmup(count?: number, profile: RenderProfile = this.defaultRenderProfile): Promise<void> {
+  /** Remote browsers use the server's `/v1/graduated-reads`; local ones keep an in-process registry. */
+  #reads(): GraduatedReads.GraduatedReadClient {
+    if (this.provider instanceof RemoteLeaseProvider) return this.provider;
+    this.#localReads ??= new GraduatedReads.LocalGraduatedReads();
+    return this.#localReads;
+  }
+
+  registerGraduatedRead(
+    plan: Contracts.GraduatedReadPlan,
+    options?: GraduatedReads.RegisterGraduatedReadOptions,
+  ): Promise<Contracts.GraduatedReadPlanSummary> {
+    return this.#reads().registerGraduatedRead(plan, options);
+  }
+
+  listGraduatedReads(): Promise<Contracts.GraduatedReadPlanSummary[]> {
+    return this.#reads().listGraduatedReads();
+  }
+
+  /** Runs a registered plan over plain HTTP before any lease; drift resolves to `{ ok: false, quarantine: true }`. */
+  executeGraduatedRead(
+    planId: string,
+    options?: GraduatedReads.ExecuteGraduatedReadCallOptions,
+  ): Promise<Contracts.GraduatedReadExecutionResult> {
+    return this.#reads().executeGraduatedRead(planId, options);
+  }
+
+  deleteGraduatedRead(planId: string): Promise<boolean> {
+    return this.#reads().deleteGraduatedRead(planId);
+  }
+
+  async warmup(count?: number, profile: Contracts.RenderProfile = this.defaultRenderProfile): Promise<void> {
     if (!this.localProvider) return;
     await this.localProvider.warmup(profile, count);
   }
 
-  async open(options: OpenSessionOptions = {}): Promise<BrowserSession> {
+  #remote(): RemoteLeaseProvider {
+    if (this.closed) throw browserClosed();
+    if (!(this.provider instanceof RemoteLeaseProvider))
+      throw new Error("This operation requires a remote endpoint");
+    return this.provider;
+  }
+
+  readonly registerWebhook = (input: Contracts.CreateWebhook) => this.#remote().registerWebhook(input);
+  readonly listWebhooks = () => this.#remote().listWebhooks();
+  readonly deleteWebhook = (id: string) => this.#remote().deleteWebhook(id);
+  listSessions(filter?: Parameters<RemoteLeaseProvider["listSessions"]>[0]) {
+    return this.#remote().listSessions(filter);
+  }
+
+  async attachSession(leaseIdOrHandle: string): Promise<BrowserSession> {
+    const ready = await this.#remote().attachSession(leaseIdOrHandle);
+    const { principalId, deadlineMs } = ready.lease;
+    const spec = this.#spec({ principalId, deadlineMs, egressPolicy: {} });
+    return this.#adopt(ready, spec, { capability: ready.control.capability }, { attached: ready.control });
+  }
+
+  async open(options: BrowserOptions.OpenSessionOptions = {}): Promise<BrowserSession> {
     if (this.closed) {
       throw browserClosed();
     }
@@ -292,28 +244,25 @@ export class BelljarBrowser {
     }
 
     const { persona: personaInput, humanize: effectiveHumanize } = normalizeSessionStealth(options);
-    const isRemote = this.provider instanceof RemoteLeaseProvider;
+    // Remote daemons resolve the persona themselves (their host, their proxy).
+    const merged =
+      this.provider instanceof RemoteLeaseProvider
+        ? undefined
+        : await mergeSessionPersona(
+            personaInput,
+            options.renderProfile,
+            {
+              mode: options.renderProfile?.mode ?? this.defaultRenderProfile.mode,
+              upstreamProxy: options.upstreamProxy ?? this.defaultUpstreamProxy,
+            },
+            { resolveMergedPersona, resolveUpstreamProxyWithGeo },
+          );
+    const effectiveRenderProfile = merged?.renderProfile ?? options.renderProfile;
+    const resolvedPersona = merged?.persona;
 
-    let resolvedPersona: ResolvedPersona | undefined;
-    let effectiveRenderProfile: RenderProfile | undefined = options.renderProfile;
-    if (!isRemote && personaInput !== undefined) {
-      const mode = options.renderProfile?.mode ?? this.defaultRenderProfile.mode;
-      const resolved = resolvePersona(personaInput, {
-        mode,
-        ...(options.upstreamProxy ? { upstreamProxy: options.upstreamProxy } : {}),
-      });
-      effectiveRenderProfile = options.renderProfile
-        ? { ...resolved.renderProfile, ...options.renderProfile }
-        : resolved.renderProfile;
-      resolvedPersona =
-        effectiveRenderProfile === resolved.renderProfile
-          ? resolved
-          : { ...resolved, renderProfile: effectiveRenderProfile };
-    }
-
-    const spec = this.#spec({
+    const spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels"> = this.#spec({
       ...(options.principalId?.trim() ? { principalId: options.principalId.trim() } : {}),
-      egressPolicy: mergeEgressPolicy(options.allow, options.egressPolicy),
+      egressPolicy: BrowserOptions.mergeEgressPolicy(options.allow, options.egressPolicy),
       ...(effectiveRenderProfile ? { renderProfile: effectiveRenderProfile } : {}),
       explicitRenderProfile: options.renderProfile !== undefined,
       ...(personaInput !== undefined ? { persona: personaInput } : {}),
@@ -324,6 +273,11 @@ export class BelljarBrowser {
       ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options.reusePrincipalSlot !== undefined ? { reusePrincipalSlot: options.reusePrincipalSlot } : {}),
     });
+
+    if (options.labels !== undefined) {
+      this.#remote();
+      spec.labels = options.labels;
+    }
 
     // Decrypt and authenticate tenant profile BEFORE allocating a browser slot so cross-tenant
     // / tampered-AAD / expired / revoked profiles fail closed with zero Chrome launch overhead.
@@ -359,17 +313,17 @@ export class BelljarBrowser {
 
   #spec(fields: {
     principalId?: string;
-    egressPolicy: EgressPolicy;
-    renderProfile?: RenderProfile;
+    egressPolicy: Contracts.EgressPolicy;
+    renderProfile?: Contracts.RenderProfile;
     explicitRenderProfile?: boolean;
-    persona?: PersonaPresetName | PersonaOptions;
-    stealth?: boolean | StealthOptions;
-    humanize?: boolean | HumanizeOptions;
-    upstreamProxy?: UpstreamProxyConfig;
+    persona?: Contracts.PersonaPresetName | Contracts.PersonaOptions;
+    stealth?: boolean | Contracts.StealthOptions;
+    humanize?: boolean | Contracts.HumanizeOptions;
+    upstreamProxy?: Contracts.UpstreamProxyConfig;
     ttlMs?: number;
     deadlineMs?: number;
     reusePrincipalSlot?: boolean;
-  }): SessionSpec {
+  }): Contracts.SessionSpec {
     return {
       principalId: fields.principalId ?? `principal-${randomUUID().slice(0, 8)}`,
       engineDigest: this.localProvider?.engineInfo.digest ?? "external",
@@ -382,13 +336,13 @@ export class BelljarBrowser {
       ...(fields.humanize !== undefined ? { humanize: fields.humanize } : {}),
       egressPolicy: fields.egressPolicy,
       ...(fields.upstreamProxy ? { upstreamProxy: fields.upstreamProxy } : {}),
-      deadlineMs: fields.deadlineMs ?? Date.now() + (fields.ttlMs ?? DEFAULT_SESSION_TTL_MS),
+      deadlineMs: fields.deadlineMs ?? Date.now() + (fields.ttlMs ?? BrowserOptions.DEFAULT_SESSION_TTL_MS),
       ...(fields.reusePrincipalSlot !== undefined ? { reusePrincipalSlot: fields.reusePrincipalSlot } : {}),
     };
   }
 
   async #launch(
-    spec: SessionSpec,
+    spec: Contracts.SessionSpec,
     requestId: string,
     origin: SessionOrigin,
     extras: { enableDownloads?: boolean; loadedProfile?: LoadedProfile } = {},
@@ -398,7 +352,7 @@ export class BelljarBrowser {
     if (!acquired.ok) {
       throw new LeaseRefusedError(acquired);
     }
-    let ready: ReadyResult;
+    let ready: Contracts.ReadyResult;
     try {
       ready = await this.provider.ready(acquired);
     } catch (error) {
@@ -408,28 +362,33 @@ export class BelljarBrowser {
     return this.#adopt(ready, spec, origin, extras);
   }
 
-  /** Wraps a ready lease in a `BrowserSession`; ends the lease if attaching fails. */
+  /** Only a newly acquired lease is ours to retire on initialization failure. */
   async #adopt(
-    { lease, receipt, controlToken }: ReadyResult,
-    spec: SessionSpec,
+    { lease, receipt, controlToken }: Contracts.ReadyResult,
+    spec: Contracts.SessionSpec,
     origin: SessionOrigin,
-    extras: { enableDownloads?: boolean; loadedProfile?: LoadedProfile } = {},
+    extras: {
+      enableDownloads?: boolean;
+      loadedProfile?: LoadedProfile;
+      attached?: RemoteBrowserControl;
+    } = {},
   ): Promise<BrowserSession> {
-    let control: BrowserControl | undefined;
+    let control: Contracts.BrowserControl | undefined;
     let runtime: SessionOpsFacade | undefined;
     try {
-      control = await this.provider.openControl(lease, origin.capability, { token: controlToken.token });
+      control =
+        extras.attached ??
+        (await this.provider.openControl(lease, origin.capability, { token: controlToken.token }));
       runtime =
         control instanceof RemoteBrowserControl
           ? createRemoteSessionOps(control)
-          : createLocalSessionOps(
-              new RuntimeSession(control, {
-                secretVault: this.#secretVault,
-                principalId: spec.principalId,
-                ...(origin.uploadRoots ? { uploadRoots: origin.uploadRoots } : {}),
-                ...(origin.humanize !== undefined ? { humanize: origin.humanize } : {}),
-              }),
-            );
+          : new LocalSession(control, {
+              secretVault: this.#secretVault,
+              principalId: spec.principalId,
+              credentialId: controlToken.tokenId,
+              ...(origin.uploadRoots ? { uploadRoots: origin.uploadRoots } : {}),
+              ...(origin.humanize !== undefined ? { humanize: origin.humanize } : {}),
+            });
       if (extras.enableDownloads) {
         await runtime.enableDownloads();
       }
@@ -465,6 +424,7 @@ export class BelljarBrowser {
         lineage: {
           ...(origin.forkMetadata ? { forkMetadata: origin.forkMetadata } : {}),
           egressPolicy: spec.egressPolicy,
+          secretTripwire: this.#secretTripwireWired,
           fork: (parent, count, options) => this.#fork(parent, spec, nextOrigin, count, options),
         },
         onClosed: () => {
@@ -479,31 +439,25 @@ export class BelljarBrowser {
       } else if (control) {
         await control.close().catch(() => {});
       }
-      await this.provider.end(lease.leaseId, lease.generation, "engine_crash").catch(() => {});
+      if (!extras.attached)
+        await this.provider.end(lease.leaseId, lease.generation, "engine_crash").catch(() => {});
       throw error;
     }
   }
 
   async #fork(
     parent: BrowserSession,
-    parentSpec: SessionSpec,
+    parentSpec: Contracts.SessionSpec,
     { capability, uploadRoots, humanize, persona }: SessionOrigin,
     count: number,
-    options: ForkSessionOptions,
+    options: Contracts.ForkSessionOptions,
   ): Promise<BrowserSession[]> {
-    const spec = this.#spec({
-      principalId: parentSpec.principalId,
+    const { reusePrincipalSlot: _reuse, ...inherited } = parentSpec;
+    const spec: Contracts.SessionSpec = {
+      ...inherited,
       egressPolicy: narrowEgressPolicy(parentSpec.egressPolicy, options.egressPolicy),
-      renderProfile: parentSpec.renderProfile,
-      ...(parentSpec.explicitRenderProfile !== undefined
-        ? { explicitRenderProfile: parentSpec.explicitRenderProfile }
-        : {}),
-      ...(parentSpec.persona !== undefined ? { persona: parentSpec.persona } : {}),
-      ...(parentSpec.stealth !== undefined ? { stealth: parentSpec.stealth } : {}),
-      ...(parentSpec.humanize !== undefined ? { humanize: parentSpec.humanize } : {}),
-      ...(parentSpec.upstreamProxy ? { upstreamProxy: parentSpec.upstreamProxy } : {}),
-      ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
-    });
+      deadlineMs: Date.now() + (options.ttlMs ?? BrowserOptions.DEFAULT_SESSION_TTL_MS),
+    };
     const origin: SessionOrigin = {
       capability,
       ...(uploadRoots ? { uploadRoots } : {}),
@@ -511,61 +465,12 @@ export class BelljarBrowser {
       ...(persona ? { persona } : {}),
       forkMetadata: { parentLeaseId: parent.lease.leaseId, forkedAtMs: Date.now() },
     };
-    const captured = await this.#capture(parent);
-    return this.#allOrNothing(
+    const captured = await capture(parent);
+    return allOrNothing(
       Array.from({ length: count }, async () =>
-        this.#hydrate(await this.#launch(spec, randomUUID(), origin), captured),
+        hydrate(await this.#launch(spec, randomUUID(), origin), captured),
       ),
     );
-  }
-
-  async #capture(session: BrowserSession): Promise<CapturedState> {
-    const [state, tabs] = await Promise.all([session.handoff().exportState(), session.tabs()]);
-    return { state, tabUrls: tabs.filter((t) => !t.active && isNavigable(t.url)).map((t) => t.url) };
-  }
-
-  /** Replays captured cookies, storage, and tabs into a fresh session; closes it on failure. */
-  async #hydrate(session: BrowserSession, { state, tabUrls }: CapturedState): Promise<BrowserSession> {
-    try {
-      const handoff = session.handoff();
-      const hasStorage =
-        Object.keys(state.localStorage).length + Object.keys(state.sessionStorage).length > 0;
-      if (state.cookies.length > 0) {
-        await handoff.importState({ ...state, localStorage: {}, sessionStorage: {} });
-      }
-      if (isNavigable(state.url)) {
-        const documentUrl = state.url.split("#", 1)[0] ?? state.url;
-        await session.goto(documentUrl);
-        if (hasStorage) {
-          await handoff.importState({ ...state, cookies: [] });
-          // Reload so page scripts observe the restored storage on first run.
-          await session.goto(documentUrl);
-        }
-        // A fragment-only hop is same-document and never fires `load`.
-        if (documentUrl !== state.url) await session.goto(state.url, { waitUntil: "commit" });
-      }
-      if (tabUrls.length > 0) {
-        const home = (await session.tabs()).find((t) => t.active);
-        for (const url of tabUrls) await session.newTab(url);
-        if (home) await session.switchTab(home.targetId);
-      }
-      return session;
-    } catch (error) {
-      await session.close("engine_crash").catch(() => {});
-      throw error;
-    }
-  }
-
-  /** Resolves every session or closes the ones that opened and rethrows the first failure. */
-  async #allOrNothing(pending: Promise<BrowserSession>[]): Promise<BrowserSession[]> {
-    const settled = await Promise.allSettled(pending);
-    const opened = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
-    const failure = settled.find((r) => r.status === "rejected");
-    if (failure) {
-      await Promise.allSettled(opened.map((s) => s.close("client_ended")));
-      throw failure.reason;
-    }
-    return opened;
   }
 
   close(): Promise<void> {
@@ -589,6 +494,6 @@ export class BelljarBrowser {
   }
 }
 
-export function createBrowser(options?: CreateBrowserOptions): BelljarBrowser {
+export function createBrowser(options?: BrowserOptions.CreateBrowserOptions): BelljarBrowser {
   return new BelljarBrowser(options);
 }

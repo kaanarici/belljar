@@ -1,11 +1,91 @@
 // SPDX-License-Identifier: Apache-2.0
-import { HTTP_V1_ROUTES, type WireErrorBody, type WireErrorCode, WS_CLOSE_CODES } from "@belljar/contracts";
-import type { ServerWebSocket, WebSocketHandler } from "bun";
+import { debuglog } from "node:util";
+import {
+  CATALOG_VERSION_HEADER,
+  HTTP_V1_ROUTES,
+  isLoopbackHost,
+  MAX_JSON_UPLOAD_BODY_BYTES,
+  matchCdpDiscoveryPath,
+  UPLOAD_FILENAME_HEADER,
+  WIRE_LIMITS,
+  type WireErrorBody,
+  type WireErrorCode,
+} from "@belljar/contracts";
+import { wrapProxyLiveStreamResponse } from "./ws-proxy.ts";
 
 const NO_STORE_JSON = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 
-/** Base64 of the daemon's 10 MiB upload cap plus JSON envelope slack. */
-export const MAX_UPLOAD_JSON_BYTES = Math.ceil((10 * 1024 * 1024) / 3) * 4 + 4096;
+/** Default client backoff hint when the router catalog store is unavailable or draining. */
+export const DEFAULT_UNAVAILABLE_RETRY_AFTER_MS = 1_000;
+
+const MAX_ERROR_REASON_LENGTH = 128;
+
+const CATALOG_SQLITE_CODES = [
+  "SQLITE_BUSY",
+  "SQLITE_LOCKED",
+  "SQLITE_IOERR",
+  "SQLITE_CANTOPEN",
+  "SQLITE_PROTOCOL",
+  "SQLITE_ABORT",
+  "SQLITE_INTERRUPT",
+] as const;
+
+const CATALOG_EXACT_CODES = new Set([
+  "57P01",
+  "57P02",
+  "57P03",
+  "ERR_POSTGRES_CONNECTION_CLOSED",
+  "ERR_POSTGRES_CONNECTION_TIMEOUT",
+]);
+
+const CATALOG_MESSAGE_RE =
+  /database is locked|database is closed|database has closed|cannot open database|disk i\/o error|postgresql query client is closed|connection terminated|terminating connection|cannot connect now/i;
+
+function matchesCatalogError(error: unknown, depth: number): boolean {
+  if (!error || depth > 3) return false;
+  if (typeof error === "object") {
+    const record = error as { code?: unknown; errno?: unknown; cause?: unknown };
+    const code = typeof record.code === "string" ? record.code : "";
+    if (code) {
+      if (CATALOG_EXACT_CODES.has(code)) return true;
+      if (/^(08|53)[0-9A-Z]{3}$/.test(code)) return true;
+      if (CATALOG_SQLITE_CODES.some((p) => code === p || code.startsWith(`${p}_`))) return true;
+    }
+    if (record.cause !== undefined && matchesCatalogError(record.cause, depth + 1)) return true;
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return message.length > 0 && CATALOG_MESSAGE_RE.test(message);
+}
+
+/** Classifies storage/connection failures from the router's intent catalog store. */
+export function isCatalogUnavailableError(error: unknown): boolean {
+  return matchesCatalogError(error, 0);
+}
+
+/** One JSON line on stderr per unexpected 500; clients only ever receive a bounded error envelope. */
+export function logRouterUnexpectedError(req: Request | null, requestId: string, error: unknown): void {
+  let path = "";
+  if (req) {
+    try {
+      path = new URL(req.url).pathname;
+    } catch {
+      debuglog("belljar")("router: could not parse request URL for error log");
+    }
+  }
+  const err = error instanceof Error ? error : undefined;
+  process.stderr.write(
+    `${JSON.stringify({
+      ts: new Date().toISOString(),
+      level: "error",
+      requestId,
+      traceId: requestId,
+      method: req?.method ?? "",
+      path,
+      error: err ? `${err.name}: ${err.message}` : String(error),
+      ...(err?.stack ? { stack: err.stack } : {}),
+    })}\n`,
+  );
+}
 
 export function jsonResponse(
   status: number,
@@ -15,29 +95,80 @@ export function jsonResponse(
 ): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...NO_STORE_JSON, "x-request-id": requestId, ...extraHeaders },
+    headers: { ...NO_STORE_JSON, "x-request-id": requestId, "x-trace-id": requestId, ...extraHeaders },
   });
+}
+
+export interface RouterErrorOptions {
+  reason?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  traceId?: string;
 }
 
 export function makeRouterError(
   status: number,
   code: WireErrorCode,
   requestId: string,
-  options: { reason?: string; retryAfterMs?: number } = {},
+  options: RouterErrorOptions = {},
 ): Response {
+  const traceId = options.traceId ?? requestId;
+  const reason = options.reason ? options.reason.slice(0, MAX_ERROR_REASON_LENGTH) : undefined;
   const body: WireErrorBody = {
     error: {
       code,
-      ...(options.reason ? { reason: options.reason } : {}),
+      ...(reason ? { reason } : {}),
+      ...(options.retryable !== undefined ? { retryable: options.retryable } : {}),
       ...(options.retryAfterMs !== undefined ? { retryAfterMs: options.retryAfterMs } : {}),
       requestId,
+      traceId,
     },
   };
-  const headers: Record<string, string> = { ...NO_STORE_JSON, "x-request-id": requestId };
-  if (status === 429 && options.retryAfterMs !== undefined) {
+  const headers: Record<string, string> = {
+    ...NO_STORE_JSON,
+    "x-request-id": requestId,
+    "x-trace-id": traceId,
+  };
+  if ((status === 429 || status === 503) && options.retryAfterMs !== undefined) {
     headers["retry-after"] = String(Math.max(1, Math.ceil(options.retryAfterMs / 1000)));
   }
   return new Response(JSON.stringify(body), { status, headers });
+}
+
+/** Builds the single bounded JSON 503 envelope shared by `/readyz` and fleet ingress error mapping. */
+export function makeUnavailableError(
+  requestId: string,
+  options: { reason?: string; retryAfterMs?: number; extra?: Record<string, unknown> } = {},
+): Response {
+  const retryAfterMs = options.retryAfterMs ?? DEFAULT_UNAVAILABLE_RETRY_AFTER_MS;
+  const reason = (options.reason ?? "intent_store_unavailable").slice(0, MAX_ERROR_REASON_LENGTH);
+  const body = {
+    ...options.extra,
+    error: {
+      code: "service_unavailable" as const,
+      reason,
+      retryable: true,
+      retryAfterMs,
+      requestId,
+      traceId: requestId,
+    },
+  };
+  return jsonResponse(503, body, requestId, {
+    "retry-after": String(Math.max(1, Math.ceil(retryAfterMs / 1000))),
+  });
+}
+
+export function isAllowedRouterOrigin(req: Request, publicOrigin: URL): boolean {
+  const rawOrigin = req.headers.get("origin");
+  if (!rawOrigin) return true;
+  try {
+    const parsed = new URL(rawOrigin);
+    if (parsed.origin === publicOrigin.origin) return true;
+    const reqHost = req.headers.get("host");
+    return Boolean(reqHost && parsed.host === reqHost);
+  } catch {
+    return false;
+  }
 }
 
 export function extractBearer(req: Request): string | undefined {
@@ -144,21 +275,58 @@ function rewriteControlReplyForHandle(
     }
     obj.endpoint = endpoint;
   }
+  const ticketRaw = obj.ticket;
+  if (ticketRaw && typeof ticketRaw === "object" && !Array.isArray(ticketRaw)) {
+    const ticket = { ...(ticketRaw as Record<string, unknown>) };
+    if (typeof ticket.token === "string" && ticket.token.length > 0) {
+      const wsOrigin = publicOrigin.replace(/^http/i, "ws");
+      const qs = `?ticket=${encodeURIComponent(ticket.token)}`;
+      ticket.discoveryUrl = `${publicOrigin}${HTTP_V1_ROUTES.leaseCdpBase(handle)}${qs}`;
+      ticket.wsUrl = `${wsOrigin}${HTTP_V1_ROUTES.leaseCdpWs(handle)}${qs}`;
+    }
+    obj.ticket = ticket;
+  }
   return obj;
 }
 
-const FORWARDED_REQUEST_HEADERS = ["content-type", "if-match", "idempotency-key", "accept"];
+const FORWARDED_REQUEST_HEADERS = [
+  "content-type",
+  "if-match",
+  "idempotency-key",
+  "accept",
+  CATALOG_VERSION_HEADER,
+  "x-belljar-state",
+  UPLOAD_FILENAME_HEADER,
+];
 // Live-view responses keep their security/stream headers (CSP, mode); never add X-Frame-Options.
 const FORWARDED_RESPONSE_HEADERS = [
   "content-type",
   "retry-after",
+  CATALOG_VERSION_HEADER,
   "content-security-policy",
   "referrer-policy",
   "x-content-type-options",
   "x-belljar-live-view",
+  "x-belljar-recording",
   "content-disposition",
 ];
-const CDP_DISCOVERY_PATHS = new Set(["/cdp/json/version", "/cdp/json/list", "/cdp/json"]);
+
+/**
+ * After an owner reboot (new bootId) its in-memory leases and grants are gone: a 404/410, or a 401
+ * `unknown_grant` for a grant bearer, means the lease died with the old boot. Other 401s (missing or
+ * malformed credentials, bad API keys) stay authentication failures.
+ */
+async function lostWithDeadBoot(req: Request, res: Response): Promise<boolean> {
+  if (res.status === 404 || res.status === 410) return true;
+  if (res.status !== 401 || !extractBearer(req)?.startsWith("belljar_g1_")) return false;
+  try {
+    const body = (await res.clone().json()) as Partial<WireErrorBody> | null;
+    return body?.error?.reason === "unknown_grant";
+  } catch (error) {
+    debuglog("belljar")(`proxy: unreadable 401 body: ${String(error)}`);
+    return false;
+  }
+}
 
 export interface ForwardLeaseRequest {
   readonly req: Request;
@@ -179,7 +347,7 @@ export interface ForwardLeaseRequest {
 
 /**
  * Forwards one lease-scoped HTTP request pinned to the owning node, then rewrites daemon lease ids
- * and CDP websocket URLs onto the signed handle. SSE and downloads stream through unbuffered.
+ * and CDP websocket URLs onto the signed handle. All other response bodies stream through unbuffered.
  */
 export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<Response> {
   const { req, requestId, handle, subPath, owner } = params;
@@ -201,18 +369,27 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
   let body: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array> | undefined;
   const uploadCap = { over: false };
   if (req.method === "POST" && subPath === "/uploads") {
-    // Uploads carry up to 10 MiB of base64. Only grant holders may send that much, and the router
-    // streams it so the owning daemon authenticates the grant before any of it is buffered.
+    // Uploads stream up to 100 MiB raw (10 MiB legacy JSON base64). Only grant holders may send that much,
+    // and the router never buffers it, so the owning daemon authenticates the grant before writing any.
     if (!extractBearer(req)?.startsWith("belljar_g1_")) {
       await req.body?.cancel("unauthorized").catch(() => {});
       return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_or_missing_grant" });
     }
+    if (params.bootEpochChanged) {
+      // The owner rebooted, so its grants are gone: refuse before streaming the upload to a dead lease.
+      await req.body
+        ?.cancel("lease_lost")
+        .catch((error: unknown) => debuglog("belljar")(`proxy: upload cancel failed: ${String(error)}`));
+      return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
+    }
+    const json = req.headers.get("content-type")?.toLowerCase().includes("application/json");
+    const cap = json ? MAX_JSON_UPLOAD_BODY_BYTES : WIRE_LIMITS.MAX_UPLOAD_BYTES;
     const declared = Number.parseInt(req.headers.get("content-length") ?? "", 10);
-    if (Number.isFinite(declared) && declared > MAX_UPLOAD_JSON_BYTES) {
+    if (Number.isFinite(declared) && declared > cap) {
       await req.body?.cancel("payload_too_large").catch(() => {});
       return makeRouterError(413, "payload_too_large", requestId, { reason: "request_body_too_large" });
     }
-    if (req.body) body = cappedStream(req.body, MAX_UPLOAD_JSON_BYTES, uploadCap);
+    if (req.body) body = cappedStream(req.body, cap, uploadCap);
   } else if (req.method !== "GET" && req.method !== "HEAD") {
     const bodyRead = await readBodyCapped(req, params.maxBodyBytes);
     if (!bodyRead.ok) {
@@ -236,8 +413,12 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
     return makeRouterError(503, "owner_unreachable", requestId, { reason: "owner_node_unreachable" });
   }
 
-  // If node rebooted (new bootId) and lost in-memory lease (404/410), surface authoritative 410 lease_lost.
-  if (params.bootEpochChanged && (upstreamRes.status === 404 || upstreamRes.status === 410)) {
+  if (params.bootEpochChanged && (await lostWithDeadBoot(req, upstreamRes))) {
+    await upstreamRes.body
+      ?.cancel("lease_lost")
+      .catch((error: unknown) =>
+        debuglog("belljar")(`proxy: dead-boot body cancel failed: ${String(error)}`),
+      );
     return makeRouterError(410, "lease_lost", requestId, { reason: "owner_boot_lost" });
   }
 
@@ -249,264 +430,71 @@ export async function forwardLeaseRequest(params: ForwardLeaseRequest): Promise<
     if (v) respHeaders.set(h, v);
   }
 
-  if (upstreamRes.status === 204) {
-    return new Response(null, { status: 204, headers: respHeaders });
-  }
+  if (upstreamRes.status === 204) return new Response(null, { status: 204, headers: respHeaders });
 
   // Rewrite control grant endpoints to use the signed route handle rather than raw daemon leaseId.
   if (upstreamRes.ok && req.method === "POST" && subPath === "/control") {
-    const json = await upstreamRes.json();
+    let json: unknown;
+    try {
+      json = await upstreamRes.json();
+    } catch {
+      return makeRouterError(502, "action_unknown_after_dispatch", requestId, {
+        reason: "owner_control_response_lost",
+        retryable: false,
+      });
+    }
     const rewritten = rewriteControlReplyForHandle(json, handle, owner.leaseId, params.publicOrigin().origin);
     return new Response(JSON.stringify(rewritten), { status: upstreamRes.status, headers: respHeaders });
   }
 
   // Rewrite webSocketDebuggerUrl on CDP discovery to router's public origin + signed handle
-  // (accept optional trailing slash for Playwright connectOverCDP)
-  const normalizedSubPath = subPath.endsWith("/") && subPath.length > 1 ? subPath.slice(0, -1) : subPath;
-  if (upstreamRes.ok && CDP_DISCOVERY_PATHS.has(normalizedSubPath)) {
+  // using the shared discovery path normalizer.
+  const discovery = matchCdpDiscoveryPath(subPath, "/cdp");
+  if (upstreamRes.ok && discovery) {
     const pub = params.publicOrigin();
     const wsProto = pub.protocol === "https:" ? "wss:" : "ws:";
-    const publicWsUrl = `${wsProto}//${pub.host}${HTTP_V1_ROUTES.leaseCdpWs(handle)}`;
-    const json = await upstreamRes.json();
-    if (normalizedSubPath === "/cdp/json/version" && json && typeof json === "object") {
+    const rawTicket = !req.headers.get("authorization")
+      ? params.url.searchParams.get("ticket")?.trim()
+      : undefined;
+    const ticketSuffix =
+      rawTicket && isLoopbackHost(pub.hostname) && isLoopbackHost(params.url.hostname)
+        ? `?ticket=${encodeURIComponent(rawTicket)}`
+        : "";
+    const publicWsUrl = `${wsProto}//${pub.host}${HTTP_V1_ROUTES.leaseCdpWs(handle)}${ticketSuffix}`;
+    let json: unknown;
+    try {
+      json = await upstreamRes.json();
+    } catch {
+      return makeRouterError(502, "owner_unreachable", requestId, {
+        reason: "owner_response_unreadable",
+        retryable: false,
+      });
+    }
+    if (discovery === "version" && json && typeof json === "object") {
       (json as Record<string, unknown>).webSocketDebuggerUrl = publicWsUrl;
-    } else if (normalizedSubPath !== "/cdp/json/version" && Array.isArray(json)) {
+    } else if (discovery === "list" && Array.isArray(json)) {
       for (const item of json) {
-        if (item && typeof item === "object") {
+        if (item && typeof item === "object")
           (item as Record<string, unknown>).webSocketDebuggerUrl = publicWsUrl;
-        }
       }
     }
     return new Response(JSON.stringify(json), { status: upstreamRes.status, headers: respHeaders });
   }
 
-  // Stream SSE frames and file downloads through unbuffered; client disconnect cancels the upstream body.
-  const streamed = subPath === "/live/stream" || subPath.startsWith("/downloads/");
-  if (upstreamRes.ok && req.method === "GET" && streamed && upstreamRes.body) {
-    if (subPath === "/live/stream") respHeaders.set("x-accel-buffering", "no");
-    return new Response(upstreamRes.body, { status: upstreamRes.status, headers: respHeaders });
+  if (upstreamRes.ok && req.method === "GET" && subPath === "/live/stream") {
+    return wrapProxyLiveStreamResponse(upstreamRes, respHeaders);
   }
-
-  return new Response(await upstreamRes.arrayBuffer(), { status: upstreamRes.status, headers: respHeaders });
+  // Pass-through bodies keep their declared length so clients can refuse an oversized download up front.
+  const length = upstreamRes.headers.get("content-length");
+  if (length && !upstreamRes.headers.has("content-encoding")) respHeaders.set("content-length", length);
+  return new Response(upstreamRes.body, { status: upstreamRes.status, headers: respHeaders });
 }
 
-export interface RouterWsData {
-  readonly upstreamUrl: string;
-  readonly authorization: string;
-  upstream?: WebSocket;
-  connectTimer?: ReturnType<typeof setTimeout>;
-  closed: boolean;
-  pendingBytes: number;
-  readonly pendingFrames: Array<{ payload: string | Uint8Array<ArrayBuffer>; byteLength: number }>;
-}
-
-/** Upgrade payload pinning a client CDP socket to the owning node's daemon-side lease socket. */
-export function cdpUpgradeData(owner: { origin: URL; leaseId: string }, grantBearer: string): RouterWsData {
-  const proto = owner.origin.protocol === "https:" ? "wss:" : "ws:";
-  return {
-    upstreamUrl: `${proto}//${owner.origin.host}${HTTP_V1_ROUTES.leaseCdpWs(owner.leaseId)}`,
-    authorization: `Bearer ${grantBearer}`,
-    closed: false,
-    pendingBytes: 0,
-    pendingFrames: [],
-  };
-}
-
-export interface WsProxyLimits {
-  readonly maxPreOpenFrames: number;
-  readonly maxPreOpenBytes: number;
-  readonly maxWsMessageBytes: number;
-  readonly maxWsBufferedBytes: number;
-  readonly wsConnectTimeoutMs: number;
-}
-
-export interface WsProxyStats {
-  active: number;
-  total: number;
-  readonly closesByCode: Map<string, number>;
-}
-
-function wsMessageByteLength(data: unknown): number {
-  if (typeof data === "string") return Buffer.byteLength(data, "utf8");
-  if (data instanceof Uint8Array) return data.byteLength;
-  if (data instanceof ArrayBuffer) return data.byteLength;
-  return 0;
-}
-
-const isAppCloseCode = (code: number): boolean => code >= 1000 && code <= 4999;
-
-/**
- * Bidirectional CDP WebSocket relay with a bounded pre-open queue, per-message caps, and backpressure
- * teardown on both legs. Every close path funnels through one idempotent pair teardown.
- */
-export function createWsProxy(limits: WsProxyLimits): {
-  readonly handlers: WebSocketHandler<RouterWsData>;
-  readonly stats: WsProxyStats;
-} {
-  const { maxPreOpenFrames, maxPreOpenBytes, maxWsMessageBytes, maxWsBufferedBytes } = limits;
-  const stats: WsProxyStats = { active: 0, total: 0, closesByCode: new Map() };
-
-  const teardownWsPair = (clientWs: ServerWebSocket<RouterWsData>, code: number, reason: string): void => {
-    const data = clientWs.data;
-    if (data.closed) return;
-    data.closed = true;
-    stats.active = Math.max(0, stats.active - 1);
-    const validCode = isAppCloseCode(code) ? code : WS_CLOSE_CODES.BACKPRESSURE;
-    const codeKey = String(validCode);
-    stats.closesByCode.set(codeKey, (stats.closesByCode.get(codeKey) ?? 0) + 1);
-    if (data.connectTimer) {
-      clearTimeout(data.connectTimer);
-      data.connectTimer = undefined;
-    }
-    data.pendingFrames.length = 0;
-    data.pendingBytes = 0;
-    const upstream = data.upstream;
-    if (
-      upstream &&
-      (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING)
-    ) {
-      try {
-        upstream.close(validCode, reason);
-      } catch {
-        // ignore
-      }
-    }
-    try {
-      clientWs.close(validCode, reason);
-    } catch {
-      // ignore
-    }
-  };
-
-  const handlers: WebSocketHandler<RouterWsData> = {
-    maxPayloadLength: 2 * maxWsMessageBytes,
-    backpressureLimit: maxWsBufferedBytes,
-    closeOnBackpressureLimit: true,
-    open(clientWs) {
-      stats.active += 1;
-      stats.total += 1;
-      const data = clientWs.data;
-      const upstream = new WebSocket(data.upstreamUrl, {
-        headers: { authorization: data.authorization },
-      } as unknown as string[]);
-      data.upstream = upstream;
-
-      data.connectTimer = setTimeout(() => {
-        if (!data.closed && upstream.readyState !== WebSocket.OPEN) {
-          teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "upstream_connect_timeout");
-        }
-      }, limits.wsConnectTimeoutMs);
-      data.connectTimer.unref?.();
-
-      upstream.addEventListener("open", () => {
-        if (data.connectTimer) {
-          clearTimeout(data.connectTimer);
-          data.connectTimer = undefined;
-        }
-        if (data.closed) {
-          try {
-            upstream.close(1000, "client_closed");
-          } catch {
-            // ignore
-          }
-          return;
-        }
-        const queued = data.pendingFrames.splice(0, data.pendingFrames.length);
-        data.pendingBytes = 0;
-        for (const frame of queued) {
-          if (upstream.bufferedAmount + frame.byteLength > maxWsBufferedBytes) {
-            teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "upstream_backpressure");
-            return;
-          }
-          try {
-            upstream.send(frame.payload);
-          } catch {
-            teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "upstream_send_failed");
-            return;
-          }
-        }
-      });
-      upstream.addEventListener("message", (ev) => {
-        if (data.closed) return;
-        const byteLength = wsMessageByteLength(ev.data);
-        if (byteLength > maxWsMessageBytes) {
-          teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "message_too_large");
-          return;
-        }
-        if (clientWs.getBufferedAmount() + byteLength > maxWsBufferedBytes) {
-          teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "client_backpressure");
-          return;
-        }
-        try {
-          let sent: number;
-          if (typeof ev.data === "string") {
-            sent = clientWs.send(ev.data);
-          } else if (ev.data instanceof ArrayBuffer) {
-            sent = clientWs.send(new Uint8Array(ev.data));
-          } else if (ev.data instanceof Uint8Array) {
-            sent = clientWs.send(ev.data);
-          } else {
-            return;
-          }
-          if (sent === 0 || (sent === -1 && clientWs.getBufferedAmount() > maxWsBufferedBytes)) {
-            teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "client_backpressure");
-          }
-        } catch {
-          teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "client_send_failed");
-        }
-      });
-      upstream.addEventListener("close", (ev) => {
-        teardownWsPair(
-          clientWs,
-          isAppCloseCode(ev.code) ? ev.code : WS_CLOSE_CODES.LEASE_ENDED,
-          ev.reason || "upstream_closed",
-        );
-      });
-      upstream.addEventListener("error", () => {
-        teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "upstream_error");
-      });
-    },
-    message(clientWs, message) {
-      const data = clientWs.data;
-      if (data.closed) return;
-      const byteLength = wsMessageByteLength(message);
-      if (byteLength > maxWsMessageBytes) {
-        teardownWsPair(clientWs, 1009, "message_too_large");
-        return;
-      }
-      const payload: string | Uint8Array<ArrayBuffer> =
-        typeof message === "string"
-          ? message
-          : (new Uint8Array(
-              message instanceof Uint8Array
-                ? message.buffer.slice(message.byteOffset, message.byteOffset + message.byteLength)
-                : message,
-            ) as Uint8Array<ArrayBuffer>);
-
-      const upstream = data.upstream;
-      if (upstream && upstream.readyState === WebSocket.OPEN) {
-        if (upstream.bufferedAmount + byteLength > maxWsBufferedBytes) {
-          teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "upstream_backpressure");
-          return;
-        }
-        try {
-          upstream.send(payload);
-        } catch {
-          teardownWsPair(clientWs, WS_CLOSE_CODES.SHUTDOWN, "upstream_send_failed");
-        }
-        return;
-      }
-
-      if (data.pendingFrames.length >= maxPreOpenFrames || data.pendingBytes + byteLength > maxPreOpenBytes) {
-        teardownWsPair(clientWs, WS_CLOSE_CODES.BACKPRESSURE, "preopen_queue_overflow");
-        return;
-      }
-      data.pendingFrames.push({ payload, byteLength });
-      data.pendingBytes += byteLength;
-    },
-    close(clientWs, code, reason) {
-      teardownWsPair(clientWs, isAppCloseCode(code) ? code : 1000, reason || "client_closed");
-    },
-  };
-  return { handlers, stats };
-}
+export {
+  cdpUpgradeData,
+  createWsProxy,
+  type RouterWsData,
+  resolveCdpWsAuth,
+  type WsProxyLimits,
+  type WsProxyStats,
+} from "./ws-proxy.ts";

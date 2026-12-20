@@ -98,8 +98,11 @@ export class FirecrackerUdsClient {
           socketPath: this.socketPath,
           path,
           method,
+          // One request per connection: a pooled keep-alive socket to a VMM that just exited hangs or ECONNRESETs.
+          agent: false,
           headers: {
             accept: "application/json",
+            connection: "close",
             ...(serialized !== undefined
               ? {
                   "content-type": "application/json",

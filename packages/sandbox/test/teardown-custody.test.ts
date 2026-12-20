@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { IncompleteCloseError, type RenderProfile, UnconfirmedProcessExitError } from "@belljar/contracts";
 import {
   computeRenderProfileDigest,
-  createMockFirecrackerSpawner,
   FirecrackerLeaseProvider,
   GUEST_INIT_PROTOCOL,
   generateManifestSigningKeyPair,
@@ -14,6 +13,7 @@ import {
   signCohortManifest,
 } from "../src/index.ts";
 import type { CohortManifestPayload } from "../src/manifest.ts";
+import { createMockFirecrackerSpawner } from "../src/mock-vmm.ts";
 import { UnreapedVmmBootError } from "../src/provider.ts";
 
 describe("Firecracker teardown retryability, confirmed process exit, and single-flight destroy", () => {

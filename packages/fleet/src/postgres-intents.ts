@@ -1,24 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
-import {
-  type AcceptedIntentMeta,
-  type ClaimedStaleIntent,
-  type ClaimFence,
-  type CreateIntentRecord,
-  type CreateIntentStore,
-  type CreateIntentStoreOptions,
-  effectiveRetainUntilMs,
-  type IntentStoreLimits,
-  intentRecordFromRow,
-  type MarkTerminalRefusalParams,
-  normalizeIntentStoreOptions,
-  type PlacementAttempt,
-  type ReserveIntentResult,
-  retainUntilFor,
-  sanitizeAcceptedMeta,
-} from "./intent-rules.ts";
+import * as Intent from "./intent-rules.ts";
 
-export type { ClaimedStaleIntent, ClaimFence };
+const mapRow = (row: Record<string, unknown>): Intent.CreateIntentRecord =>
+  Intent.intentRecordFromRow(row, row.tenant_id, row.credential_hash ?? row.credential_id);
+
+export type { ClaimedStaleIntent, ClaimFence } from "./intent-rules.ts";
 
 export interface PostgresQueryResult<Row extends Record<string, unknown> = Record<string, unknown>> {
   readonly rows: readonly Row[];
@@ -52,7 +39,7 @@ export interface PostgresQueryClient {
   end?(): Promise<void> | void;
 }
 
-export type PostgresCreateIntentStoreOptions = CreateIntentStoreOptions;
+export type PostgresCreateIntentStoreOptions = Intent.CreateIntentStoreOptions;
 
 export class PostgresSchemaMismatchError extends Error {
   readonly code = "POSTGRES_SCHEMA_MISMATCH";
@@ -132,58 +119,24 @@ CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_retain ON fleet_create_intents (
 CREATE INDEX IF NOT EXISTS idx_pg_fleet_intents_pending_stale ON fleet_create_intents (state, updated_at_ms, claim_expires_at) WHERE state = 'pending';
 `.trim();
 
-/**
- * Builds mandatory row-incarnation and ownership/claim predicates using sequential `$N`
- * placeholders derived directly from `queryParams.push(...)`.
- *
- * - Ordinary router writes (`expectedClaim` omitted): strictly unclaimed-only
- *   (`incarnation_id = $k AND claim_owner IS NULL AND claim_token IS NULL`), never
- *   clearing or bypassing an active reconciler claim.
- * - Reconciler writes (`expectedClaim` supplied): require exact match on
- *   `(incarnation_id, claim_owner, claim_token)` (plus `claim_generation` when supplied)
- *   and atomically clear the claim upon transition.
- */
-function validateAndAppendClaimPredicate(
-  queryParams: unknown[],
-  incarnationId: string,
-  expectedClaim?: ClaimFence,
-): { ok: true; setClaimClause: string; whereClaimClause: string } | { ok: false } {
-  const trimmedInc = incarnationId.trim();
-  if (trimmedInc.length === 0) {
-    return { ok: false };
-  }
-  const incIdx = queryParams.push(trimmedInc);
-  if (!expectedClaim) {
-    return {
-      ok: true,
-      setClaimClause: "",
-      whereClaimClause: ` AND incarnation_id = $${incIdx} AND claim_owner IS NULL AND claim_token IS NULL`,
-    };
-  }
-  const owner = expectedClaim.claimOwner.trim();
-  const token = expectedClaim.claimToken.trim();
-  const claimInc = expectedClaim.incarnationId.trim();
-  if (owner.length === 0 || token.length === 0 || claimInc !== trimmedInc) {
-    return { ok: false };
-  }
-  const ownerIdx = queryParams.push(owner);
-  const tokenIdx = queryParams.push(token);
-  let whereClaimClause = ` AND incarnation_id = $${incIdx} AND claim_owner = $${ownerIdx} AND claim_token = $${tokenIdx}`;
-  if (expectedClaim.claimGeneration !== undefined) {
-    const genIdx = queryParams.push(expectedClaim.claimGeneration);
-    whereClaimClause += ` AND claim_generation = $${genIdx}`;
-  }
-  return {
-    ok: true,
-    setClaimClause:
-      ",\n           claim_owner = NULL,\n           claim_token = NULL,\n           claim_expires_at = NULL",
-    whereClaimClause,
-  };
-}
+const POSTGRES: Intent.IntentSqlDialect = {
+  principalColumn: "tenant_id",
+  credentialColumn: "credential_hash",
+  placeholder: (n) => `$${n}`,
+  json: "::jsonb",
+};
+const KEY_WHERE =
+  "FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3";
+const EXPIRED_DELETE_SQL =
+  "DELETE FROM fleet_create_intents WHERE retain_until_ms > 0 AND retain_until_ms <= $1";
+const ADVISORY_LOCK_SQL = "SELECT pg_advisory_xact_lock($1)";
+const COUNT_SQL = "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents";
 
-export class PostgresCreateIntentStore implements CreateIntentStore {
+type Queryable = Pick<PostgresQueryClient, "query">;
+
+export class PostgresCreateIntentStore implements Intent.CreateIntentStore {
   private readonly client: PostgresQueryClient;
-  private readonly limits: IntentStoreLimits;
+  private readonly limits: Intent.IntentStoreLimits;
   private closed = false;
 
   constructor(client: PostgresQueryClient, options: PostgresCreateIntentStoreOptions = {}) {
@@ -193,13 +146,12 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
       );
     }
     this.client = client;
-    this.limits = normalizeIntentStoreOptions(options);
+    this.limits = Intent.normalizeIntentStoreOptions(options);
   }
 
   async ensureSchema(): Promise<void> {
     await this.withTransaction(async (tx) => {
-      await tx.query("SELECT pg_advisory_xact_lock($1)", [POSTGRES_QUOTA_ADVISORY_LOCK_KEY]);
-
+      await tx.query(ADVISORY_LOCK_SQL, [POSTGRES_QUOTA_ADVISORY_LOCK_KEY]);
       await tx.query(POSTGRES_CREATE_INTENTS_TABLE_SQL);
 
       const colsRes = await tx.query<{ column_name: string }>(
@@ -212,13 +164,9 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
         throw new PostgresSchemaMismatchError(
           `Existing "${POSTGRES_CREATE_INTENTS_TABLE}" table has an incompatible column layout; missing required column(s): ${missingColumns.join(", ")}. ` +
             "Drain active routers and migrate or recreate the table before starting (see docs/DEPLOYMENT.md).",
-          {
-            tableName: POSTGRES_CREATE_INTENTS_TABLE,
-            missingColumns,
-          },
+          { tableName: POSTGRES_CREATE_INTENTS_TABLE, missingColumns },
         );
       }
-
       await tx.query(POSTGRES_CREATE_INTENTS_INDEXES_SQL);
     });
   }
@@ -234,25 +182,15 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
   }
 
   async count(): Promise<number> {
-    const res = await this.client.query<{ cnt: string | number }>(
-      "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents",
-    );
-    return Number(res.rows[0]?.cnt ?? 0);
+    return Number((await this.client.query<{ cnt: string | number }>(COUNT_SQL)).rows[0]?.cnt ?? 0);
   }
 
   async compact(nowMs = Date.now()): Promise<number> {
-    const res = await this.client.query(
-      "DELETE FROM fleet_create_intents WHERE retain_until_ms > 0 AND retain_until_ms <= $1",
-      [nowMs],
-    );
+    const res = await this.client.query(EXPIRED_DELETE_SQL, [nowMs]);
     return Number(res.rowCount ?? res.rows.length ?? 0);
   }
 
-  private mapRow(row: Record<string, unknown>): CreateIntentRecord {
-    return intentRecordFromRow(row, row.tenant_id, row.credential_hash ?? row.credential_id);
-  }
-
-  private async withTransaction<T>(fn: (tx: Pick<PostgresQueryClient, "query">) => Promise<T>): Promise<T> {
+  private async withTransaction<T>(fn: (tx: Queryable) => Promise<T>): Promise<T> {
     const dedicated = await this.client.connect();
     try {
       await dedicated.query("BEGIN");
@@ -267,67 +205,50 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     }
   }
 
-  private async isOverQuota(tx: Pick<PostgresQueryClient, "query">, tenantId: string): Promise<boolean> {
-    if (this.limits.maxEntries > 0) {
-      const totalRes = await tx.query<{ cnt: string | number }>(
-        "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents",
-      );
-      if (Number(totalRes.rows[0]?.cnt ?? 0) >= this.limits.maxEntries) return true;
-    }
-    if (this.limits.maxEntriesPerTenant > 0) {
-      const tenantRes = await tx.query<{ cnt: string | number }>(
-        "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents WHERE tenant_id = $1",
-        [tenantId],
-      );
-      if (Number(tenantRes.rows[0]?.cnt ?? 0) >= this.limits.maxEntriesPerTenant) return true;
-    }
-    return false;
+  private async isOverQuota(tx: Queryable, tenantId: string): Promise<boolean> {
+    const { maxEntries, maxEntriesPerTenant } = this.limits;
+    const count = async (sql: string, params?: unknown[]) =>
+      Number((await tx.query<{ cnt: string | number }>(sql, params)).rows[0]?.cnt ?? 0);
+    return (
+      (maxEntries > 0 && (await count(COUNT_SQL)) >= maxEntries) ||
+      (maxEntriesPerTenant > 0 &&
+        (await count(`${COUNT_SQL} WHERE tenant_id = $1`, [tenantId])) >= maxEntriesPerTenant)
+    );
   }
 
-  async reserveOrGet(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    bodyHash: string;
-    nowMs?: number;
-  }): Promise<ReserveIntentResult> {
+  private async getRow(tx: Queryable, key: Intent.IntentKey): Promise<Intent.CreateIntentRecord | null> {
+    const res = await tx.query(`SELECT * ${KEY_WHERE}`, [
+      key.principalId,
+      key.credentialId,
+      key.idempotencyKey,
+    ]);
+    return res.rows[0] ? mapRow(res.rows[0]) : null;
+  }
+
+  async reserveOrGet(params: Intent.ReserveIntentParams): Promise<Intent.ReserveIntentResult> {
     const now = params.nowMs ?? Date.now();
-    const retainUntilMs = retainUntilFor(this.limits, "pending", now, now);
+    const retainUntilMs = Intent.retainUntilFor(this.limits, "pending", now, now);
+    const key = [params.principalId, params.credentialId, params.idempotencyKey];
 
-    return this.withTransaction(async (tx): Promise<ReserveIntentResult> => {
-      await tx.query("SELECT pg_advisory_xact_lock($1)", [POSTGRES_QUOTA_ADVISORY_LOCK_KEY]);
-
+    return this.withTransaction(async (tx): Promise<Intent.ReserveIntentResult> => {
+      await tx.query(ADVISORY_LOCK_SQL, [POSTGRES_QUOTA_ADVISORY_LOCK_KEY]);
       for (let attempt = 0; attempt < 2; attempt++) {
-        const existingRes = await tx.query(
-          "SELECT * FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3",
-          [params.principalId, params.credentialId, params.idempotencyKey],
-        );
-        if (existingRes.rows[0]) {
-          const mapped = this.mapRow(existingRes.rows[0]);
-          if (effectiveRetainUntilMs(mapped, this.limits) <= now) {
-            await tx.query(
-              "DELETE FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3 AND retain_until_ms <= $4",
-              [params.principalId, params.credentialId, params.idempotencyKey, now],
-            );
-          } else {
-            if (mapped.bodyHash !== params.bodyHash) {
-              return { kind: "conflict" };
-            }
-            return { kind: "existing", record: mapped };
+        const existing = await this.getRow(tx, params);
+        if (existing) {
+          if (Intent.effectiveRetainUntilMs(existing, this.limits) > now) {
+            return Intent.existingIntentResult(existing, params.bodyHash);
           }
+          await tx.query(
+            "DELETE FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3 AND retain_until_ms <= $4",
+            [...key, now],
+          );
         }
 
         if (await this.isOverQuota(tx, params.principalId)) {
-          await tx.query(
-            "DELETE FROM fleet_create_intents WHERE retain_until_ms > 0 AND retain_until_ms <= $1",
-            [now],
-          );
-          if (await this.isOverQuota(tx, params.principalId)) {
-            return { kind: "quota_exceeded" };
-          }
+          await tx.query(EXPIRED_DELETE_SQL, [now]);
+          if (await this.isOverQuota(tx, params.principalId)) return { kind: "quota_exceeded" };
         }
 
-        const incarnationId = randomUUID();
         const inserted = await tx.query(
           `INSERT INTO fleet_create_intents (
              tenant_id, credential_hash, idempotency_key, incarnation_id, body_hash, state, attempt_seq,
@@ -335,361 +256,80 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
            ) VALUES ($1, $2, $3, $4, $5, 'pending', 0, '[]'::jsonb, $6, $7, $8)
            ON CONFLICT (tenant_id, credential_hash, idempotency_key) DO NOTHING
            RETURNING *`,
-          [
-            params.principalId,
-            params.credentialId,
-            params.idempotencyKey,
-            incarnationId,
-            params.bodyHash,
-            now,
-            now,
-            retainUntilMs,
-          ],
+          [...key, randomUUID(), params.bodyHash, now, now, retainUntilMs],
         );
+        if (inserted.rows[0]) return { kind: "reserved", record: mapRow(inserted.rows[0]) };
 
-        if (inserted.rows[0]) {
-          return { kind: "reserved", record: this.mapRow(inserted.rows[0]) };
-        }
-
-        const winnerRes = await tx.query(
-          "SELECT * FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3",
-          [params.principalId, params.credentialId, params.idempotencyKey],
-        );
-        if (winnerRes.rows[0]) {
-          const winner = this.mapRow(winnerRes.rows[0]);
-          if (winner.bodyHash !== params.bodyHash) {
-            return { kind: "conflict" };
-          }
-          return { kind: "existing", record: winner };
-        }
+        const winner = await this.getRow(tx, params);
+        if (winner) return Intent.existingIntentResult(winner, params.bodyHash);
       }
-
       return { kind: "conflict" };
     });
   }
 
-  async bindAttempt(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    expectedAttemptSeq: number;
-    attempt: PlacementAttempt;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<CreateIntentRecord | null> {
+  private async moveAttempt(
+    params: Intent.BindAttemptParams | Intent.AdvanceAttemptParams,
+  ): Promise<Intent.CreateIntentRecord | null> {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
+    if (!fence) return null;
     const now = params.nowMs ?? Date.now();
-    const existing = await this.get(params.principalId, params.credentialId, params.idempotencyKey);
-    if (
-      existing?.state !== "pending" ||
-      existing.attempt !== undefined ||
-      existing.attemptSeq !== params.expectedAttemptSeq ||
-      existing.incarnationId !== params.incarnationId
-    ) {
-      return null;
-    }
-
-    const tried = existing.triedNodes.includes(params.attempt.nodeId)
-      ? existing.triedNodes
-      : [...existing.triedNodes, params.attempt.nodeId];
-    const retainUntilMs = retainUntilFor(this.limits, "pending", existing.createdAtMs, now);
-
-    const queryParams: unknown[] = [
-      params.attempt.nodeId,
-      params.attempt.bootId,
-      params.attempt.attemptId,
-      JSON.stringify(tried),
+    const rec = await this.get(params.principalId, params.credentialId, params.idempotencyKey);
+    const tried = Intent.nextTriedNodes(rec, params);
+    if (!rec || !tried) return null;
+    const retainUntilMs = Intent.retainUntilFor(this.limits, "pending", rec.createdAtMs, now);
+    const { sql, values } = Intent.attemptTransitionSql(
+      POSTGRES,
+      params,
+      fence,
+      rec,
+      tried,
       now,
       retainUntilMs,
-      params.principalId,
-      params.credentialId,
-      params.idempotencyKey,
-      params.expectedAttemptSeq,
-    ];
-    const fence = validateAndAppendClaimPredicate(queryParams, params.incarnationId, params.expectedClaim);
-    if (!fence.ok) return null;
-
-    const res = await this.client.query(
-      `UPDATE fleet_create_intents
-       SET attempt_seq = attempt_seq + 1,
-           attempt_node_id = $1,
-           attempt_boot_id = $2,
-           attempt_id = $3,
-           tried_nodes_json = $4::jsonb,
-           updated_at_ms = $5,
-           retain_until_ms = $6${fence.setClaimClause}
-       WHERE tenant_id = $7
-         AND credential_hash = $8
-         AND idempotency_key = $9
-         AND state = 'pending'
-         AND attempt_id IS NULL
-         AND attempt_seq = $10${fence.whereClaimClause}
-       RETURNING *`,
-      queryParams,
     );
-    return res.rows[0] ? this.mapRow(res.rows[0]) : null;
+    const res = await this.client.query(`${sql} RETURNING *`, values);
+    return res.rows[0] ? mapRow(res.rows[0]) : null;
   }
 
-  async advanceAttemptOnRefusal(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    refusedAttemptId: string;
-    refusedNodeId: string;
-    nextAttempt: PlacementAttempt;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<CreateIntentRecord | null> {
-    const now = params.nowMs ?? Date.now();
-    const existing = await this.get(params.principalId, params.credentialId, params.idempotencyKey);
-    if (
-      existing?.state !== "pending" ||
-      existing.attempt?.attemptId !== params.refusedAttemptId ||
-      existing.incarnationId !== params.incarnationId
-    ) {
-      return null;
-    }
-    const triedSet = new Set(existing.triedNodes);
-    triedSet.add(params.refusedNodeId);
-    triedSet.add(params.nextAttempt.nodeId);
-    const tried = [...triedSet];
-    const retainUntilMs = retainUntilFor(this.limits, "pending", existing.createdAtMs, now);
-
-    const queryParams: unknown[] = [
-      params.nextAttempt.nodeId,
-      params.nextAttempt.bootId,
-      params.nextAttempt.attemptId,
-      JSON.stringify(tried),
-      now,
-      retainUntilMs,
-      params.principalId,
-      params.credentialId,
-      params.idempotencyKey,
-      params.refusedAttemptId,
-      existing.attemptSeq,
-    ];
-    const fence = validateAndAppendClaimPredicate(queryParams, params.incarnationId, params.expectedClaim);
-    if (!fence.ok) return null;
-
-    const res = await this.client.query(
-      `UPDATE fleet_create_intents
-       SET attempt_seq = attempt_seq + 1,
-           attempt_node_id = $1,
-           attempt_boot_id = $2,
-           attempt_id = $3,
-           tried_nodes_json = $4::jsonb,
-           updated_at_ms = $5,
-           retain_until_ms = $6${fence.setClaimClause}
-       WHERE tenant_id = $7
-         AND credential_hash = $8
-         AND idempotency_key = $9
-         AND state = 'pending'
-         AND attempt_id = $10
-         AND attempt_seq = $11${fence.whereClaimClause}
-       RETURNING *`,
-      queryParams,
-    );
-    return res.rows[0] ? this.mapRow(res.rows[0]) : null;
+  async bindAttempt(params: Intent.BindAttemptParams): Promise<Intent.CreateIntentRecord | null> {
+    return this.moveAttempt(params);
   }
 
-  async markAccepted(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    attemptId: string;
-    status: 201 | 202;
-    meta: AcceptedIntentMeta;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<boolean> {
-    const now = params.nowMs ?? Date.now();
-    const sanitized = sanitizeAcceptedMeta(params.meta);
-    const existing = await this.get(params.principalId, params.credentialId, params.idempotencyKey);
-    const createdAtMs = existing?.createdAtMs ?? now;
-    const retainUntilMs = retainUntilFor(this.limits, "accepted", createdAtMs, now, sanitized);
+  async advanceAttemptOnRefusal(
+    params: Intent.AdvanceAttemptParams,
+  ): Promise<Intent.CreateIntentRecord | null> {
+    return this.moveAttempt(params);
+  }
 
-    const queryParams: unknown[] = [
-      params.status,
-      JSON.stringify(sanitized),
-      now,
-      retainUntilMs,
-      params.principalId,
-      params.credentialId,
-      params.idempotencyKey,
-      params.attemptId,
-    ];
-    const fence = validateAndAppendClaimPredicate(queryParams, params.incarnationId, params.expectedClaim);
-    if (!fence.ok) return false;
-
-    const res = await this.client.query(
-      `UPDATE fleet_create_intents
-       SET state = 'accepted',
-           accepted_status = $1,
-           accepted_meta_json = $2::jsonb,
-           updated_at_ms = $3,
-           retain_until_ms = $4${fence.setClaimClause}
-       WHERE tenant_id = $5
-         AND credential_hash = $6
-         AND idempotency_key = $7
-         AND state = 'pending'
-         AND attempt_id = $8${fence.whereClaimClause}
-       RETURNING tenant_id`,
-      queryParams,
-    );
+  private async changed(stmt: { sql: string; values: Intent.SqlValue[] }): Promise<boolean> {
+    const res = await this.client.query(`${stmt.sql} RETURNING tenant_id`, stmt.values);
     return (res.rowCount ?? res.rows.length) === 1;
   }
 
-  async markTerminalRefusal(params: MarkTerminalRefusalParams): Promise<boolean> {
+  async markAccepted(params: Intent.MarkAcceptedParams): Promise<boolean> {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
+    if (!fence) return false;
     const now = params.nowMs ?? Date.now();
-    const retainUntilMs = retainUntilFor(this.limits, "refused", now, now);
-
-    if (params.attemptId !== undefined) {
-      if (params.expectedAttemptSeq !== undefined) {
-        const queryParams: unknown[] = [
-          params.reason,
-          params.retryAfterMs ?? null,
-          now,
-          retainUntilMs,
-          params.principalId,
-          params.credentialId,
-          params.idempotencyKey,
-          params.attemptId,
-          params.expectedAttemptSeq,
-        ];
-        const fence = validateAndAppendClaimPredicate(
-          queryParams,
-          params.incarnationId,
-          params.expectedClaim,
-        );
-        if (!fence.ok) return false;
-
-        const res = await this.client.query(
-          `UPDATE fleet_create_intents
-           SET state = 'refused',
-               refusal_reason = $1,
-               retry_after_ms = $2,
-               updated_at_ms = $3,
-               retain_until_ms = $4${fence.setClaimClause}
-           WHERE tenant_id = $5
-             AND credential_hash = $6
-             AND idempotency_key = $7
-             AND state = 'pending'
-             AND attempt_id = $8
-             AND attempt_seq = $9${fence.whereClaimClause}
-           RETURNING tenant_id`,
-          queryParams,
-        );
-        return (res.rowCount ?? res.rows.length) === 1;
-      }
-
-      const queryParams: unknown[] = [
-        params.reason,
-        params.retryAfterMs ?? null,
-        now,
-        retainUntilMs,
-        params.principalId,
-        params.credentialId,
-        params.idempotencyKey,
-        params.attemptId,
-      ];
-      const fence = validateAndAppendClaimPredicate(queryParams, params.incarnationId, params.expectedClaim);
-      if (!fence.ok) return false;
-
-      const res = await this.client.query(
-        `UPDATE fleet_create_intents
-         SET state = 'refused',
-             refusal_reason = $1,
-             retry_after_ms = $2,
-             updated_at_ms = $3,
-             retain_until_ms = $4${fence.setClaimClause}
-         WHERE tenant_id = $5
-           AND credential_hash = $6
-           AND idempotency_key = $7
-           AND state = 'pending'
-           AND attempt_id = $8${fence.whereClaimClause}
-         RETURNING tenant_id`,
-        queryParams,
-      );
-      return (res.rowCount ?? res.rows.length) === 1;
-    }
-
-    if (params.expectedAttemptSeq === undefined) {
-      return false;
-    }
-
-    const queryParams: unknown[] = [
-      params.reason,
-      params.retryAfterMs ?? null,
-      now,
-      retainUntilMs,
-      params.principalId,
-      params.credentialId,
-      params.idempotencyKey,
-      params.expectedAttemptSeq,
-    ];
-    const fence = validateAndAppendClaimPredicate(queryParams, params.incarnationId, params.expectedClaim);
-    if (!fence.ok) return false;
-
-    const res = await this.client.query(
-      `UPDATE fleet_create_intents
-       SET state = 'refused',
-           refusal_reason = $1,
-           retry_after_ms = $2,
-           updated_at_ms = $3,
-           retain_until_ms = $4${fence.setClaimClause}
-       WHERE tenant_id = $5
-         AND credential_hash = $6
-         AND idempotency_key = $7
-         AND state = 'pending'
-         AND attempt_id IS NULL
-         AND attempt_seq = $8${fence.whereClaimClause}
-       RETURNING tenant_id`,
-      queryParams,
-    );
-    return (res.rowCount ?? res.rows.length) === 1;
+    const meta = Intent.sanitizeAcceptedMeta(params.meta);
+    const createdAtMs = (await this.getRow(this.client, params))?.createdAtMs ?? now;
+    const retainUntilMs = Intent.retainUntilFor(this.limits, "accepted", createdAtMs, now, meta);
+    return this.changed(Intent.acceptedTransitionSql(POSTGRES, params, fence, meta, now, retainUntilMs));
   }
 
-  async markTerminalLost(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    incarnationId: string;
-    attemptId: string;
-    nowMs?: number;
-    expectedClaim?: ClaimFence;
-  }): Promise<boolean> {
+  async markTerminalRefusal(params: Intent.MarkTerminalRefusalParams): Promise<boolean> {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
+    if (!fence || (params.attemptId === undefined && params.expectedAttemptSeq === undefined)) return false;
     const now = params.nowMs ?? Date.now();
-    const existing = await this.get(params.principalId, params.credentialId, params.idempotencyKey);
-    const createdAtMs = existing?.createdAtMs ?? now;
-    const retainUntilMs = retainUntilFor(this.limits, "lost", createdAtMs, now);
+    const retainUntilMs = Intent.retainUntilFor(this.limits, "refused", now, now);
+    return this.changed(Intent.refusedTransitionSql(POSTGRES, params, fence, now, retainUntilMs));
+  }
 
-    const queryParams: unknown[] = [
-      now,
-      retainUntilMs,
-      params.principalId,
-      params.credentialId,
-      params.idempotencyKey,
-      params.attemptId,
-    ];
-    const fence = validateAndAppendClaimPredicate(queryParams, params.incarnationId, params.expectedClaim);
-    if (!fence.ok) return false;
-
-    const res = await this.client.query(
-      `UPDATE fleet_create_intents
-       SET state = 'lost',
-           updated_at_ms = $1,
-           retain_until_ms = $2${fence.setClaimClause}
-       WHERE tenant_id = $3
-         AND credential_hash = $4
-         AND idempotency_key = $5
-         AND state = 'pending'
-         AND attempt_id = $6${fence.whereClaimClause}
-       RETURNING tenant_id`,
-      queryParams,
-    );
-    return (res.rowCount ?? res.rows.length) === 1;
+  async markTerminalLost(params: Intent.MarkTerminalLostParams): Promise<boolean> {
+    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
+    if (!fence) return false;
+    const now = params.nowMs ?? Date.now();
+    const createdAtMs = (await this.getRow(this.client, params))?.createdAtMs ?? now;
+    const retainUntilMs = Intent.retainUntilFor(this.limits, "lost", createdAtMs, now);
+    return this.changed(Intent.lostTransitionSql(POSTGRES, params, fence, now, retainUntilMs));
   }
 
   /**
@@ -703,15 +343,14 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     claimTtlMs: number;
     nowMs?: number;
     limit?: number;
-  }): Promise<ClaimedStaleIntent[]> {
+  }): Promise<Intent.ClaimedStaleIntent[]> {
     const claimOwner = params.claimOwner.trim();
     if (claimOwner.length === 0) {
       throw new Error("claimStalePendingIntents requires a non-empty claimOwner");
     }
     const claimToken = randomUUID();
-    const ttlMs = Math.max(1, Math.floor(params.claimTtlMs));
     const nowMs = params.nowMs ?? Date.now();
-    const claimExpiresAt = nowMs + ttlMs;
+    const claimExpiresAt = nowMs + Math.max(1, Math.floor(params.claimTtlMs));
     const limit = Math.max(1, Math.min(500, Math.floor(params.limit ?? 50)));
     const res = await this.client.query(
       `UPDATE fleet_create_intents
@@ -733,7 +372,7 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
       [claimOwner, claimToken, claimExpiresAt, params.staleBeforeMs, nowMs, limit],
     );
     return res.rows.map((row) => ({
-      ...this.mapRow(row),
+      ...mapRow(row),
       claimOwner: String(row.claim_owner ?? claimOwner),
       claimToken: String(row.claim_token ?? claimToken),
       claimGeneration: Number(row.claim_generation ?? 1),
@@ -745,12 +384,8 @@ export class PostgresCreateIntentStore implements CreateIntentStore {
     principalId: string,
     credentialId: string,
     idempotencyKey: string,
-  ): Promise<CreateIntentRecord | null> {
-    const res = await this.client.query(
-      `SELECT * FROM fleet_create_intents WHERE tenant_id = $1 AND credential_hash = $2 AND idempotency_key = $3`,
-      [principalId, credentialId, idempotencyKey],
-    );
-    return res.rows[0] ? this.mapRow(res.rows[0]) : null;
+  ): Promise<Intent.CreateIntentRecord | null> {
+    return this.getRow(this.client, { principalId, credentialId, idempotencyKey });
   }
 
   async close(): Promise<void> {

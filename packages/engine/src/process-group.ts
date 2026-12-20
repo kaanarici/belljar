@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: Apache-2.0
+import { execFileSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
+import { debuglog } from "node:util";
+
+export interface ProcessGroupMember {
+  readonly pid: number;
+  readonly ppid: number;
+  readonly state: string;
+  readonly command: string;
+}
+
+export function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isProcessGroupAlive(pgid: number): boolean {
+  if (!Number.isInteger(pgid) || pgid <= 0) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "EPERM";
+  }
+}
+
+export function signalProcessGroup(pgid: number, signal: NodeJS.Signals = "SIGKILL"): void {
+  if (!Number.isInteger(pgid) || pgid <= 0) return;
+  try {
+    process.kill(-pgid, signal);
+  } catch (error) {
+    debuglog("belljar")(`process-group: kill(-${pgid}, ${signal}) failed: ${String(error)}`);
+    try {
+      process.kill(pgid, signal);
+    } catch (inner) {
+      debuglog("belljar")(`process-group: kill(${pgid}, ${signal}) failed: ${String(inner)}`);
+    }
+  }
+}
+
+/**
+ * Independently enumerates remaining live or zombie members of a POSIX process group.
+ * Uses `/proc/<pid>/stat` on Linux (zero external tools, detects zombies) and `ps` on macOS.
+ */
+export function inspectProcessGroup(pgid: number): ProcessGroupMember[] {
+  if (!Number.isInteger(pgid) || pgid <= 0) return [];
+  if (process.platform === "linux") {
+    const members: ProcessGroupMember[] = [];
+    let entries: string[] = [];
+    try {
+      entries = readdirSync("/proc");
+    } catch (error) {
+      debuglog("belljar")(`process-group: /proc scan failed: ${String(error)}`);
+      return members;
+    }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      let stat: string;
+      try {
+        stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      } catch (error) {
+        debuglog("belljar")(`process-group: skipped /proc/${entry}/stat: ${String(error)}`);
+        continue;
+      }
+      const open = stat.indexOf("(");
+      const close = stat.lastIndexOf(")");
+      if (open === -1 || close <= open) continue;
+      const command = stat.slice(open + 1, close);
+      const rest = stat
+        .slice(close + 2)
+        .trim()
+        .split(/\s+/);
+      const state = rest[0] ?? "?";
+      const ppid = Number.parseInt(rest[1] ?? "0", 10);
+      const pgrp = Number.parseInt(rest[2] ?? "0", 10);
+      if (pgrp === pgid) {
+        members.push({ pid: Number.parseInt(entry, 10), ppid, state, command });
+      }
+    }
+    return members;
+  }
+  if (!isProcessGroupAlive(pgid)) return [];
+  try {
+    const raw = execFileSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,comm="], {
+      encoding: "utf8",
+      timeout: 1_000,
+    });
+    const members: ProcessGroupMember[] = [];
+    for (const line of raw.split("\n")) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
+      if (!m) continue;
+      const memberPgid = Number.parseInt(m[3] ?? "0", 10);
+      if (memberPgid === pgid) {
+        members.push({
+          pid: Number.parseInt(m[1] ?? "0", 10),
+          ppid: Number.parseInt(m[2] ?? "0", 10),
+          state: m[4] ?? "?",
+          command: m[5] ?? "",
+        });
+      }
+    }
+    return members;
+  } catch (error) {
+    debuglog("belljar")(`process-group: ps inspection failed: ${String(error)}`);
+    return [];
+  }
+}

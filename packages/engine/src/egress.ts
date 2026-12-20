@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-export {
-  HostEgressBroker,
-  type HostEgressBrokerOptions,
-  MAX_RECEIPTS_PER_LEASE,
-} from "./egress/broker.ts";
+export { HostEgressBroker } from "./egress/broker.ts";
+export { MAX_RECEIPTS_PER_LEASE } from "./egress/broker-state.ts";
 export {
   isLoopbackIp,
   isPrivateOrReservedIp,
   parseIpv4Octets,
   parseIpv6Bytes,
 } from "./egress/ip.ts";
+export { parseUpstreamProxyPool } from "./egress/proxy-config.ts";
 export {
   type DomainBlockSummary,
-  type ParsedUpstreamProxyEntry,
-  type ParseUpstreamProxyPoolOptions,
-  parseUpstreamProxyPool,
   type RecordDomainBlockOptions,
   type SelectedProxyExit,
   type SelectProxyExitOptions,

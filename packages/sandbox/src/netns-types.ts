@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { EgressPolicy } from "@belljar/contracts";
-import type { DnsResolver } from "./dns-policy-proxy.ts";
+import type { DnsResolver } from "./dns-resolver.ts";
 
 export type FirecrackerEgressTransport = "vsock_connect" | "netns_tap";
 
@@ -431,18 +431,29 @@ export function allocateNetnsSlotSubnet(slot: number, mtu = DEFAULT_NETNS_MTU): 
   };
 }
 
-/** Tracks live netns slot indices so concurrent microVMs never overlap subnets or device names. */
+/**
+ * Tracks live netns slot indices so concurrent microVMs never overlap subnets or device names. Slots are
+ * handed out round-robin so a just-released slot is not reused while stale conntrack or ARP state from its
+ * last tenant may still linger.
+ */
 export class NetnsSlotAllocator {
   private readonly inUse = new Set<number>();
+  private next = 0;
 
   allocate(mtu = DEFAULT_NETNS_MTU): NetnsSubnetAllocation {
-    for (let slot = 0; slot < MAX_NETNS_SLOTS; slot++) {
+    for (let i = 0; i < MAX_NETNS_SLOTS; i++) {
+      const slot = (this.next + i) % MAX_NETNS_SLOTS;
       if (!this.inUse.has(slot)) {
         this.inUse.add(slot);
+        this.next = (slot + 1) % MAX_NETNS_SLOTS;
         return allocateNetnsSlotSubnet(slot, mtu);
       }
     }
     throw new Error(`Exhausted all ${MAX_NETNS_SLOTS} netns /30 slots`);
+  }
+
+  isInUse(slot: number): boolean {
+    return this.inUse.has(slot);
   }
 
   release(slot: number): void {

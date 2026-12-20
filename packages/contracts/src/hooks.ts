@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+
+import type { ResourceType } from "./egress-policy.ts";
 import type { HookAuditEntry, HookDecisionKinds, HookFault, HookName } from "./hook-audit.ts";
-import type { CdpCompatibilityMode, LiveViewMode } from "./http-v1.ts";
-import type {
-  ActionRefusalReason,
-  ActionStep,
-  ActionTarget,
-  ActReceipt,
-  HandoffDetection,
-  PageSnapshot,
-} from "./runtime.ts";
-import type { ControlRole, ResourceType } from "./types.ts";
+import type { CdpCompatibilityMode, LiveViewMode } from "./http-types.ts";
+import type { ActionRefusalReason, ActionStep, ActionTarget, ActReceipt, PageSnapshot } from "./runtime.ts";
+import type { HandoffDetection } from "./session-state.ts";
+import type { ControlRole } from "./types.ts";
 
 export type BeforeActionHookDecision =
   | { kind: "allow" }
