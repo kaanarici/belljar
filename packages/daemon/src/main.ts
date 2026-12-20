@@ -181,10 +181,13 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
   const cfg = parsed.config;
   if (
     cfg.ownerDir &&
-    (cfg.routerServiceTokenFile || process.env.BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN?.trim())
+    (cfg.routerServiceTokenFile ||
+      process.env.BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN?.trim() ||
+      cfg.capacityKeyFile ||
+      process.env.BELLJAR_DAEMON_CAPACITY_KEY?.trim())
   ) {
     console.error(
-      "fleet_owners_unsupported: --owner-dir cannot be combined with --router-service-token-file or a router service token",
+      "fleet_owners_unsupported: --owner-dir cannot be combined with fleet router credentials (--router-service-token-file, --capacity-key-file, or env equivalents)",
     );
     return 1;
   }

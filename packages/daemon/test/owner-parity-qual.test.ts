@@ -265,21 +265,17 @@ test("CLI stop allows the active owner to drain and exit without escalation", as
   expect(readOwnerRecords(d.dir)).toHaveLength(0);
 }, 22000);
 
-test("fleet and owner mode fail before reading the router token", async () => {
+test("fleet and owner mode fail before reading the router token or capacity key", async () => {
   using root = scratch();
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      main,
-      "--owner-dir",
-      root.dir,
-      "--router-service-token-file",
-      join(root.dir, "absent"),
-    ],
-    { env: root.env, stderr: "pipe" },
-  );
-  expect(await child.exited).toBe(1);
-  expect(await new Response(child.stderr).text()).toContain("fleet_owners_unsupported");
+  for (const [args, env] of [
+    [["--owner-dir", root.dir, "--router-service-token-file", join(root.dir, "absent")], root.env],
+    [["--owner-dir", root.dir, "--capacity-key-file", join(root.dir, "absent")], root.env],
+    [["--owner-dir", root.dir], { ...root.env, BELLJAR_DAEMON_CAPACITY_KEY: "belljar_cap_test" }],
+  ] as const) {
+    const child = Bun.spawn([process.execPath, main, ...args], { env, stderr: "pipe" });
+    expect(await child.exited).toBe(1);
+    expect(await new Response(child.stderr).text()).toContain("fleet_owners_unsupported");
+  }
 });
 
 function registry(dir: string) {
