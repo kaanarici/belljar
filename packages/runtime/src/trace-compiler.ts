@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { ActionStep, ObservedActionRequest } from "@belljar/contracts";
 import * as Trace from "./trace-format.ts";
+import { parseAndVerifyTrace } from "./trace-reader.ts";
 import {
   type CompiledStep,
   type CompiledWorkflow,
@@ -188,20 +189,28 @@ function compileEntry(entry: Trace.TraceEntry, options: CompileTraceOptions): Co
   };
 }
 
-/** Compiles a verified trace into a zero-LLM workflow of navigations, browser steps, and direct HTTP replays. */
+/** Compiles a verified trace (or an in-process `SignedTrace` returned by `rec.stop()` / `finalize()`) into a zero-LLM workflow. */
 export function compileTrace(
-  trace: Trace.VerifiedTrace,
+  trace: Trace.VerifiedTrace | Trace.SignedTrace,
   options: CompileTraceOptions = {},
 ): CompiledWorkflow {
-  const { traceId } = trace.header;
-  if (!trace.keyPinned && !options.allowUnpinnedKey)
+  // Only a `SignedTrace` produced in this process by `TraceRecorder.finalize()` may pin its own key;
+  // deserialized or forged `{ ndjson, publicKeyPem }` objects fail closed as `unpinned_trace_key`.
+  const verified =
+    "ndjson" in trace
+      ? Trace.isInProcessSignedTrace(trace)
+        ? parseAndVerifyTrace(trace.ndjson, trace.publicKeyPem)
+        : parseAndVerifyTrace(trace.ndjson)
+      : trace;
+  const { traceId } = verified.header;
+  if (!verified.keyPinned && !options.allowUnpinnedKey)
     throw compileFail(
       "unpinned_trace_key",
       `trace ${JSON.stringify(traceId)} was not verified against a pinned key; pass the signer's public key to parseAndVerifyTrace`,
     );
   const bindings = WorkflowParams.validateParamBindings(options.params);
   const optional = new Set(options.optionalSeqs ?? []);
-  const steps = trace.entries.flatMap((entry) => {
+  const steps = verified.entries.flatMap((entry) => {
     const step = compileEntry(entry, options);
     if (!step) return [];
     const marked = optional.delete(step.seq) ? WorkflowParams.markOptional(step) : step;
@@ -216,7 +225,7 @@ export function compileTrace(
     throw compileFail("empty_workflow", `trace ${JSON.stringify(traceId)} has no executable steps`);
   const workflow: CompiledWorkflow = {
     traceId,
-    traceSha256: trace.sha256,
+    traceSha256: verified.sha256,
     steps,
     params: WorkflowParams.workflowParams(steps),
     requiresBrowser: steps.some((step) => step.kind !== "http_replay"),

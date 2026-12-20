@@ -276,6 +276,7 @@ export {
   type ModelPricing,
   type ModelUsage,
   modelFromEnv,
+  modelPricingFromUsd,
   normalizeTraceStep,
   type OpenAICompatibleModelOptions,
   type PlannedStep,
@@ -319,6 +320,7 @@ export {
   TraceVerificationError,
   toWebMcpTools,
   unifiedLineDiff,
+  usdToMicroUsd,
   verifyReceipt,
   watchSession,
 } from "@belljar/runtime";

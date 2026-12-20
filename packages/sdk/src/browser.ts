@@ -244,27 +244,28 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     }
 
     const { persona: personaInput, humanize: effectiveHumanize } = normalizeSessionStealth(options);
+    const requestedRenderProfile = BrowserOptions.requestedRenderProfile(options, this.defaultRenderProfile);
     // Remote daemons resolve the persona themselves (their host, their proxy).
     const merged =
       this.provider instanceof RemoteLeaseProvider
         ? undefined
         : await mergeSessionPersona(
             personaInput,
-            options.renderProfile,
+            requestedRenderProfile,
             {
-              mode: options.renderProfile?.mode ?? this.defaultRenderProfile.mode,
+              mode: requestedRenderProfile?.mode ?? this.defaultRenderProfile.mode,
               upstreamProxy: options.upstreamProxy ?? this.defaultUpstreamProxy,
             },
             { resolveMergedPersona, resolveUpstreamProxyWithGeo },
           );
-    const effectiveRenderProfile = merged?.renderProfile ?? options.renderProfile;
+    const effectiveRenderProfile = merged?.renderProfile ?? requestedRenderProfile;
     const resolvedPersona = merged?.persona;
 
     const spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels"> = this.#spec({
       ...(options.principalId?.trim() ? { principalId: options.principalId.trim() } : {}),
       egressPolicy: BrowserOptions.mergeEgressPolicy(options.allow, options.egressPolicy),
       ...(effectiveRenderProfile ? { renderProfile: effectiveRenderProfile } : {}),
-      explicitRenderProfile: options.renderProfile !== undefined,
+      explicitRenderProfile: requestedRenderProfile !== undefined,
       ...(personaInput !== undefined ? { persona: personaInput } : {}),
       ...(options.stealth !== undefined ? { stealth: options.stealth } : {}),
       ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),

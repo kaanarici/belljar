@@ -20,6 +20,7 @@ export function makeRenderKey(
     ...(profile.screen ? { screen: profile.screen } : {}),
     ...(profile.windowPosition ? { windowPosition: profile.windowPosition } : {}),
     ...(profile.mobile ? { mobile: true } : {}),
+    ...(profile.enablePdfViewer === false ? { enablePdfViewer: false } : {}),
     ...(profile.platform
       ? {
           platformOs: profile.platform.os,

@@ -371,7 +371,7 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     // Run script strictly in the caller's own trust domain (never inside the shared daemon).
     script: (code, options) => executeSandboxedScript(ops, code, options),
     receipts: () => control.networkReceipts(),
-    egressMeteringStats: () => null,
+    egressMeteringStats: () => control.getEgressMeteringStats(),
     apiExchanges: () => {
       const stateExchanges = control.apiExchanges();
       if (stateExchanges.length === 0) return [...lastApiExchanges];

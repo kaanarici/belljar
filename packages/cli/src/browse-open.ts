@@ -63,6 +63,8 @@ export async function openSession(command: BrowseRequest) {
       ttlMs,
       egress: buildCliEgressPolicy(allowCheck.value, values["read-only"] === true ? { readOnly: true } : {}),
       ...stealthCheck.value,
+      // Downloads `application/pdf` navigations instead of opening Chrome's viewer (`browse downloads` lists them).
+      ...(values["no-pdf-viewer"] === true ? { enablePdfViewer: false } : {}),
     };
     const createPayloadHash = createHash("sha256").update(canonicalWireJson(createPayload)).digest("hex");
     const nowMs = Date.now();

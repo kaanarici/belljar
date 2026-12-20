@@ -34,6 +34,7 @@ import {
   sha256File,
   signCohortManifest,
 } from "../src/index.ts";
+import { buildGuestLaunchBindFields } from "../src/lease-binding.ts";
 import {
   type CohortManifestPayload,
   clearManifestHashCache,
@@ -822,6 +823,14 @@ int main(void) {
     assert(extract_json_string(persona_bind, "chromeTimeZone", tz, sizeof(tz)));
     assert(strcmp(tz, "Europe/Berlin") == 0);
 
+    /* Top-level disablePdfViewer extracts even after a nested renderProfile.enablePdfViewer. */
+    const char *pdf_bind =
+        "{\\"type\\":\\"BIND\\",\\"renderProfile\\":{\\"mode\\":\\"headless-new\\",\\"enablePdfViewer\\":false},\\"disablePdfViewer\\":true}";
+    bool disable_pdf = false;
+    assert(extract_json_bool(pdf_bind, "disablePdfViewer", &disable_pdf) && disable_pdf == true);
+    bool absent_pdf = false;
+    assert(!extract_json_bool(persona_bind, "disablePdfViewer", &absent_pdf) && absent_pdf == false);
+
     printf("C_PROTOCOL_TESTS_OK\\n");
     return 0;
 }
@@ -870,6 +879,9 @@ int main(void) {
       "chromeAcceptLanguages",
       "chromeTimeZone",
       "accept_languages",
+      "disablePdfViewer",
+      "prewarmed->disable_pdf_viewer != requested->disable_pdf_viewer",
+      '\\"plugins\\":{\\"always_open_pdf_externally\\":true}',
       "--webrtc-ip-handling-policy=disable_non_proxied_udp",
       "/tmp/belljar-profile/Default/Preferences",
       "ip_handling_policy",
@@ -1166,6 +1178,7 @@ int main(void) {
       expect(lastBind?.chromeLocale).toBe("de-DE");
       expect(lastBind?.chromeAcceptLanguages).toBe("de-DE,de,en-US,en");
       expect(lastBind?.chromeTimeZone).toBe("Europe/Berlin");
+      expect(lastBind?.disablePdfViewer).toBeUndefined();
       expect(lastBind?.chromeWindowPosition).toMatch(/^\d+,\d+$/);
       expect(lastBind?.chromeScreenInfo).toContain("workAreaTop=");
       expect(createdVmms[0]?.cdpMethods).toContain("Emulation.setUserAgentOverride");
@@ -1178,5 +1191,24 @@ int main(void) {
     } finally {
       await provider.close();
     }
+  });
+
+  test("enablePdfViewer: false reaches the guest BIND and splits the render-profile digest; default is unchanged", () => {
+    const manifest = signCohortManifest(
+      { ...buildManifestPayload(), chromeVersion: "159.0.8154.58" },
+      keyPair.privateKeyPem,
+    );
+    const stock = { mode: "headless-new" as const };
+    expect(buildGuestLaunchBindFields(manifest, stock)).not.toHaveProperty("disablePdfViewer");
+    expect(buildGuestLaunchBindFields(manifest, { ...stock, enablePdfViewer: true })).not.toHaveProperty(
+      "disablePdfViewer",
+    );
+    expect(buildGuestLaunchBindFields(manifest, { ...stock, enablePdfViewer: false }).disablePdfViewer).toBe(
+      true,
+    );
+
+    const stockDigest = computeRenderProfileDigest(stock);
+    expect(computeRenderProfileDigest({ ...stock, enablePdfViewer: true })).toBe(stockDigest);
+    expect(computeRenderProfileDigest({ ...stock, enablePdfViewer: false })).not.toBe(stockDigest);
   });
 });

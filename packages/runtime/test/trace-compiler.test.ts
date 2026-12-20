@@ -16,7 +16,12 @@ import { LocalLeaseProvider, SecretVault } from "@belljar/engine";
 import { replayApiEndpoint } from "../src/api-exporter.ts";
 import { generateReceiptSigningKeyPair } from "../src/receipts.ts";
 import { RuntimeSession } from "../src/session.ts";
-import { parseAndVerifyTrace, TraceRecorder, type TraceTargetDescriptor } from "../src/trace.ts";
+import {
+  parseAndVerifyTrace,
+  TraceRecorder,
+  type TraceTargetDescriptor,
+  TraceVerificationError,
+} from "../src/trace.ts";
 import {
   type CompiledWorkflowDrift,
   CompiledWorkflowDriftError,
@@ -603,6 +608,39 @@ describe("compileTrace fail-closed compilation", () => {
     url: "https://shop.test/",
     evidence: { reason: "target_not_found" },
   };
+
+  test("compiles an in-memory SignedTrace directly while failing closed on tampering or unpinned parsed traces", () => {
+    const recorder = new TraceRecorder({ principalId: "p", startUrl: "https://shop.test/" });
+    recorder.recordNavigate({ url: "https://shop.test/", finalUrl: "https://shop.test/" });
+    recorder.recordHttp({
+      method: "GET",
+      url: "https://shop.test/api/items",
+      status: 200,
+      contentType: "application/json",
+      responseBody: { items: [] },
+    });
+    const signed = recorder.finalize();
+
+    const workflow = compileTrace(signed);
+    expect(workflow.traceId).toBe(signed.traceId);
+    expect(workflow.traceSha256).toBe(signed.sha256);
+    expect(workflow.steps.map((s) => s.kind)).toEqual(["navigate", "http_replay"]);
+
+    // Unpinned parsed traces still fail closed unless explicitly opted in.
+    expect(compileCode(() => compileTrace(parseAndVerifyTrace(signed.ndjson)))).toBe("unpinned_trace_key");
+
+    // Deserialized or attacker-forged SignedTrace objects are not branded in-process and must fail closed.
+    const roundTripped = JSON.parse(JSON.stringify(signed)) as typeof signed;
+    expect(compileCode(() => compileTrace(roundTripped))).toBe("unpinned_trace_key");
+    expect(compileTrace(roundTripped, { allowUnpinnedKey: true }).traceId).toBe(signed.traceId);
+
+    // Tampered SignedTrace.ndjson still fails signature/hash verification.
+    const tampered = {
+      ...signed,
+      ndjson: signed.ndjson.replace("https://shop.test/api/items", "https://evil.test/api/items"),
+    };
+    expect(() => compileTrace(tampered)).toThrow(TraceVerificationError);
+  });
 
   test("skips refused actions by default, refuses them on request, and rejects empty workflows", () => {
     const recorder = new TraceRecorder({ principalId: "p", startUrl: "https://shop.test/" });

@@ -11,12 +11,14 @@ import {
   MICRO_USD_PER_USD,
   type ModelMessage,
   type ModelPricing,
+  modelPricingFromUsd,
   parseUsdToMicroUsd,
   replaySteps,
   type SemanticDriver,
   SemanticError,
   type SemanticPage,
   SpendingCapLedger,
+  usdToMicroUsd,
 } from "../src/index.ts";
 import { createModelMeter, estimatePromptTokens } from "../src/semantic/metered-model.ts";
 
@@ -239,6 +241,69 @@ describe("SpendingCapLedger invariants and exact integer accounting", () => {
       ),
     ).toBe(1);
     expect(calculateMicroUsd({ promptTokens: 0, completionTokens: 0 }, pricing)).toBe(0);
+  });
+
+  test("ergonomic USD helpers and maxCostUsd preserve exact integer micro-USD", () => {
+    expect(usdToMicroUsd("0.25")).toBe(250_000);
+    expect(usdToMicroUsd(0.25)).toBe(250_000);
+    expect(usdToMicroUsd(0.29)).toBe(290_000);
+    expect(usdToMicroUsd(0.000001)).toBe(1);
+    expect(usdToMicroUsd(1e-6)).toBe(1);
+    expect(usdToMicroUsd(0)).toBe(0);
+    expect(usdToMicroUsd(3)).toBe(3_000_000);
+    expect(usdToMicroUsd(15.5)).toBe(15_500_000);
+    expect(usdToMicroUsd(1_000)).toBe(1_000_000_000);
+    expect(usdToMicroUsd(0.1) + usdToMicroUsd(0.2)).toBe(usdToMicroUsd(0.3));
+
+    const badAmounts: Array<number | string> = [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -0.01,
+      "",
+      "1e5",
+      "0.1234567",
+      0.0000001,
+      1e-7,
+      1e-100,
+      1e21,
+      9_007_199_255,
+      "9007199254.740992",
+    ];
+    for (const bad of badAmounts) {
+      let caught: unknown;
+      try {
+        usdToMicroUsd(bad);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(BudgetLedgerError);
+      expect((caught as BudgetLedgerError).code).toBe("budget_invalid_amount");
+    }
+
+    expect(modelPricingFromUsd({ promptPerMillionUsd: 3, completionPerMillionUsd: 15 })).toEqual({
+      promptPerMillionMicroUsd: 3_000_000,
+      completionPerMillionMicroUsd: 15_000_000,
+    });
+    expect(modelPricingFromUsd({ promptPerMillionUsd: "0.29", completionPerMillionUsd: "1.5" })).toEqual({
+      promptPerMillionMicroUsd: 290_000,
+      completionPerMillionMicroUsd: 1_500_000,
+    });
+
+    const fromString = new SpendingCapLedger({ maxCostUsd: "0.25" });
+    expect(fromString.snapshot().capMicroUsd).toBe(250_000);
+    const fromNumber = new SpendingCapLedger({ maxCostUsd: 0.29 });
+    expect(fromNumber.snapshot().capMicroUsd).toBe(290_000);
+    expect(() => fromNumber.reserve({ key: "over", maxMicroUsd: 290_001 })).toThrow(BudgetExceededError);
+
+    let bothErr: unknown;
+    try {
+      new SpendingCapLedger({ maxMicroUsd: 1_000, maxCostUsd: 0.01 });
+    } catch (err) {
+      bothErr = err;
+    }
+    expect(bothErr).toBeInstanceOf(BudgetLedgerError);
+    expect((bothErr as BudgetLedgerError).code).toBe("budget_invalid_amount");
   });
 });
 
