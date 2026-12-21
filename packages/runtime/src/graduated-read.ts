@@ -297,16 +297,19 @@ async function runStep(
     allowedOrigins: [...allowedOrigins],
     allowLoopbackOrigins: [...allowLoopbackOrigins],
   };
-  const cookieHeader =
-    cookies && auth?.cookieOrigins.includes(step.origin)
-      ? buildGraduatedReadCookieHeader(cookies, new URL(url), nowSec)
+  const cookieHeaderForUrl =
+    cookies && auth
+      ? (target: URL) =>
+          auth.cookieOrigins.includes(target.origin)
+            ? buildGraduatedReadCookieHeader(cookies, target, nowSec)
+            : undefined
       : undefined;
   let res: Awaited<ReturnType<typeof replayApiEndpoint>>;
   try {
     const limits = { maxResponseBytes, timeoutMs, signal };
     res = await replayApiEndpoint(endpointFor(url, step), {
       egressPolicy: { ...egressPolicy, readOnly: true },
-      ...(cookieHeader ? { headers: { cookie: cookieHeader } } : {}),
+      ...(cookieHeaderForUrl ? { cookieHeaderForUrl } : {}),
       ...limits,
     });
   } catch (error) {

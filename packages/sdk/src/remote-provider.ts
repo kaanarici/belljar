@@ -142,19 +142,24 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     return this.#reads.deleteGraduatedRead(planId);
   }
 
+  registerWebhook(body: Contracts.CreateWebhook) {
+    return this.webhooks.registerWebhook(body);
+  }
+  listWebhooks() {
+    return this.webhooks.listWebhooks();
+  }
+  deleteWebhook(id: string) {
+    return this.webhooks.deleteWebhook(id);
+  }
   getHandleForLease(leaseId: string): string | undefined {
     return this.tracked.get(leaseId)?.handle;
   }
-  getResolvedStealth(
-    leaseId: string,
-  ): { persona?: Contracts.ResolvedPersona; humanize?: boolean | Contracts.HumanizeOptions } | undefined {
-    const entry = this.tracked.get(leaseId);
-    if (!entry || (entry.resolvedPersona === undefined && entry.resolvedHumanize === undefined)) {
-      return undefined;
-    }
+  getResolvedStealth(leaseId: string) {
+    const e = this.tracked.get(leaseId);
+    if (!e || (e.resolvedPersona === undefined && e.resolvedHumanize === undefined)) return undefined;
     return {
-      ...(entry.resolvedPersona ? { persona: entry.resolvedPersona } : {}),
-      ...(entry.resolvedHumanize !== undefined ? { humanize: entry.resolvedHumanize } : {}),
+      ...(e.resolvedPersona ? { persona: e.resolvedPersona } : {}),
+      ...(e.resolvedHumanize !== undefined ? { humanize: e.resolvedHumanize } : {}),
     };
   }
 
@@ -210,20 +215,14 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   ): Promise<Contracts.AcquireResult> {
     const ttlMs = Math.max(1_000, Math.floor(Math.min(spec.deadlineMs, deadlineMs) - Date.now()));
     const egress: Contracts.CreateLease["egress"] = {};
-    if (spec.egressPolicy.allowedOrigins?.length)
-      egress.allowedOrigins = [...spec.egressPolicy.allowedOrigins];
-    if (spec.egressPolicy.allowLoopbackOrigins?.length) {
-      egress.allowLoopbackOrigins = [...spec.egressPolicy.allowLoopbackOrigins];
-    }
-    if (spec.egressPolicy.allowPublicInternet) egress.allowPublicInternet = true;
-    if (spec.egressPolicy.followOffsiteRedirects !== undefined) {
-      egress.followOffsiteRedirects = spec.egressPolicy.followOffsiteRedirects;
-    }
-    if (spec.egressPolicy.stripResourceTypes?.length) {
-      egress.stripResourceTypes = [...spec.egressPolicy.stripResourceTypes];
-    }
-    if (spec.egressPolicy.maxBytes !== undefined) egress.maxBytes = spec.egressPolicy.maxBytes;
-    if (spec.egressPolicy.readOnly) egress.readOnly = true;
+    const ep = spec.egressPolicy;
+    if (ep.allowedOrigins?.length) egress.allowedOrigins = [...ep.allowedOrigins];
+    if (ep.allowLoopbackOrigins?.length) egress.allowLoopbackOrigins = [...ep.allowLoopbackOrigins];
+    if (ep.allowPublicInternet) egress.allowPublicInternet = true;
+    if (ep.followOffsiteRedirects !== undefined) egress.followOffsiteRedirects = ep.followOffsiteRedirects;
+    if (ep.stripResourceTypes?.length) egress.stripResourceTypes = [...ep.stripResourceTypes];
+    if (ep.maxBytes !== undefined) egress.maxBytes = ep.maxBytes;
+    if (ep.readOnly) egress.readOnly = true;
 
     const hasStealthPersona = spec.persona !== undefined || spec.stealth !== undefined;
     const includeRenderProfile = spec.explicitRenderProfile !== false || !hasStealthPersona;

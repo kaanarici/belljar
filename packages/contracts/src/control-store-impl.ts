@@ -1,70 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 // Memory, SQLite and Postgres control stores with optional AES-256-GCM webhook secrets at rest.
-import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, statSync } from "node:fs";
-import { dirname } from "node:path";
-import { debuglog } from "node:util";
 import type { AuditSqlClient } from "./audit-types.ts";
+import { postgresDriver, type Row, type SqlDriver, sqliteDriver } from "./control-store-drivers.ts";
 import {
   type ClaimDueDeliveriesOptions,
-  CONTROL_STORE_POSTGRES_ADVISORY_LOCK_KEY,
   type ControlStore,
   type ControlStoreConfig,
   type DeadLetterUpdate,
   deadLetterLimit,
+  type EnqueueDeliveryLimits,
   type ListDeadLettersOptions,
+  MAX_DEAD_LETTERS_PER_TENANT,
   type RescheduleDeliveryUpdate,
   rowToDelivery,
   rowToPlan,
+  type SaveGraduatedPlanResult,
   type SecretCipher,
   type StoredGraduatedPlanRecord,
   type StoredWebhookDelivery,
+  type StoredWebhookMeta,
   type StoredWebhookRecord,
   secretAad,
   secretCipher,
   toWebhookDeadLetter,
   type WebhookDeadLetter,
   type WebhookEvent,
+  type WebhookQuotaLimits,
 } from "./control-store-types.ts";
-import { readSecretFile } from "./http-security.ts";
-
-const log = debuglog("belljar");
-type Row = Record<string, unknown>;
-type All = (sql: string, args?: readonly unknown[]) => Promise<Row[]>;
 
 const DELIVERY_COLUMNS =
   "delivery_id, webhook_id, principal_id, event, lease_id, occurred_at_ms, payload_json, status, attempts, " +
   "max_attempts, next_attempt_at_ms, last_error, last_status, created_at_ms, updated_at_ms";
 const PLAN_COLUMNS =
   "principal_id, plan_id, plan_json, plan_digest, audit_every_n, hits, quarantine_reason, created_at_ms, updated_at_ms";
+const WEBHOOK_META_COLUMNS = "id, principal_id, url, events_json, created_at_ms";
 const WEBHOOK_COLUMNS = "id, principal_id, url, events_json, secret, secret_iv, created_at_ms";
-
-const schemaSql = (p: string) => [
-  `CREATE TABLE IF NOT EXISTS ${p}_webhooks (id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, url TEXT NOT NULL, ` +
-    "events_json TEXT NOT NULL, secret TEXT NOT NULL, secret_iv TEXT, created_at_ms BIGINT NOT NULL)",
-  `CREATE INDEX IF NOT EXISTS ${p}_webhooks_principal ON ${p}_webhooks (principal_id, created_at_ms)`,
-  `CREATE TABLE IF NOT EXISTS ${p}_webhook_deliveries (delivery_id TEXT PRIMARY KEY, webhook_id TEXT NOT NULL, ` +
-    "principal_id TEXT NOT NULL, event TEXT NOT NULL, lease_id TEXT NOT NULL, occurred_at_ms BIGINT NOT NULL, " +
-    "payload_json TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL, max_attempts INTEGER NOT NULL, " +
-    "next_attempt_at_ms BIGINT NOT NULL, last_error TEXT, last_status INTEGER, claim_owner TEXT, " +
-    "claim_expires_at_ms BIGINT, created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL)",
-  `CREATE INDEX IF NOT EXISTS ${p}_deliveries_due ON ${p}_webhook_deliveries (status, next_attempt_at_ms)`,
-  `CREATE INDEX IF NOT EXISTS ${p}_deliveries_tenant ON ${p}_webhook_deliveries (principal_id, status, updated_at_ms)`,
-  `CREATE INDEX IF NOT EXISTS ${p}_deliveries_webhook ON ${p}_webhook_deliveries (webhook_id)`,
-  `CREATE TABLE IF NOT EXISTS ${p}_graduated_plans (principal_id TEXT NOT NULL, plan_id TEXT NOT NULL, ` +
-    "plan_json TEXT NOT NULL, plan_digest TEXT NOT NULL, audit_every_n INTEGER NOT NULL, hits BIGINT NOT NULL, " +
-    "quarantine_reason TEXT, created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL, " +
-    "PRIMARY KEY (principal_id, plan_id))",
-];
-
-interface SqlDriver {
-  readonly ph: (n: number) => string;
-  /** Appended to the claim subquery: `FOR UPDATE SKIP LOCKED` on Postgres. */
-  readonly lockClause: string;
-  all: All;
-  tx<T>(fn: (all: All) => Promise<T>): Promise<T>;
-  close(): Promise<void>;
-}
 
 const params = (ph: (n: number) => string, from: number, count: number) =>
   Array.from({ length: count }, (_, i) => ph(from + i)).join(", ");
@@ -92,33 +62,63 @@ class SqlControlStore implements ControlStore {
     ];
   }
 
-  private rowToWebhook(r: Row): StoredWebhookRecord {
-    const [id, principalId] = [String(r.id), String(r.principal_id)];
-    const iv = typeof r.secret_iv === "string" ? r.secret_iv : undefined;
-    if (iv && !this.cipher) throw new Error("control_store_encryption_key_required");
-    if (!iv && this.cipher) throw new Error("control_store_secret_not_encrypted");
-    const secret =
-      iv && this.cipher ? this.cipher.open(String(r.secret), iv, secretAad(principalId, id)) : r.secret;
+  private rowToWebhookMeta(r: Row): StoredWebhookMeta {
     return {
-      id,
-      principalId,
+      id: String(r.id),
+      principalId: String(r.principal_id),
       url: String(r.url),
       events: JSON.parse(String(r.events_json)) as WebhookEvent[],
-      secret: String(secret),
       createdAtMs: Number(r.created_at_ms),
     };
   }
 
-  async saveWebhook(r: StoredWebhookRecord): Promise<void> {
+  private rowToWebhook(r: Row): StoredWebhookRecord {
+    const meta = this.rowToWebhookMeta(r);
+    const iv = typeof r.secret_iv === "string" ? r.secret_iv : undefined;
+    if (iv && !this.cipher) throw new Error("control_store_encryption_key_required");
+    if (!iv && this.cipher) throw new Error("control_store_secret_not_encrypted");
+    const secret =
+      iv && this.cipher
+        ? this.cipher.open(String(r.secret), iv, secretAad(meta.principalId, meta.id))
+        : r.secret;
+    return { ...meta, secret: String(secret) };
+  }
+
+  private webhookInsert(r: StoredWebhookRecord): [string, unknown[]] {
     const sealed = this.cipher?.seal(r.secret, secretAad(r.principalId, r.id)) ?? {
       secret: r.secret,
       iv: null,
     };
-    await this.db.all(
+    const sql =
       `INSERT INTO ${this.w} (${WEBHOOK_COLUMNS}) VALUES (${params(this.db.ph, 1, 7)}) ON CONFLICT (id) DO UPDATE ` +
-        "SET url = excluded.url, events_json = excluded.events_json, secret = excluded.secret, " +
-        `secret_iv = excluded.secret_iv WHERE ${this.w}.principal_id = excluded.principal_id`,
+      "SET url = excluded.url, events_json = excluded.events_json, secret = excluded.secret, " +
+      `secret_iv = excluded.secret_iv WHERE ${this.w}.principal_id = excluded.principal_id`;
+    return [
+      sql,
       [r.id, r.principalId, r.url, JSON.stringify(r.events), sealed.secret, sealed.iv, r.createdAtMs],
+    ];
+  }
+
+  async saveWebhook(r: StoredWebhookRecord): Promise<void> {
+    const [sql, args] = this.webhookInsert(r);
+    await this.db.all(sql, args);
+  }
+  async saveWebhookIfUnderQuota(r: StoredWebhookRecord, limits: WebhookQuotaLimits): Promise<boolean> {
+    const ph = this.db.ph;
+    const [sql, args] = this.webhookInsert(r);
+    return this.db.tx(
+      async (all) => {
+        const tenant = Number(
+          (await all(`SELECT COUNT(*) AS n FROM ${this.w} WHERE principal_id = ${ph(1)}`, [r.principalId]))[0]
+            ?.n ?? 0,
+        );
+        if (tenant >= limits.maxPerTenant) return false;
+        const total = Number((await all(`SELECT COUNT(*) AS n FROM ${this.w}`))[0]?.n ?? 0);
+        if (total >= limits.maxTotal) return false;
+        await all(sql, args);
+        return true;
+      },
+      { advisoryLock: true },
     );
   }
   async listWebhooks(principalId?: string): Promise<readonly StoredWebhookRecord[]> {
@@ -126,6 +126,13 @@ class SqlControlStore implements ControlStore {
     const sql = `SELECT ${WEBHOOK_COLUMNS} FROM ${this.w} ${where}ORDER BY created_at_ms, id`;
     return (await this.db.all(sql, principalId === undefined ? [] : [principalId])).map((r) =>
       this.rowToWebhook(r),
+    );
+  }
+  async listWebhookMetas(principalId?: string): Promise<readonly StoredWebhookMeta[]> {
+    const where = principalId === undefined ? "" : `WHERE principal_id = ${this.db.ph(1)} `;
+    const sql = `SELECT ${WEBHOOK_META_COLUMNS} FROM ${this.w} ${where}ORDER BY created_at_ms, id`;
+    return (await this.db.all(sql, principalId === undefined ? [] : [principalId])).map((r) =>
+      this.rowToWebhookMeta(r),
     );
   }
   async getWebhook(principalId: string, webhookId: string): Promise<StoredWebhookRecord | null> {
@@ -147,24 +154,53 @@ class SqlControlStore implements ControlStore {
     });
   }
 
-  async enqueueDelivery(j: StoredWebhookDelivery): Promise<void> {
-    await this.db.all(
-      `INSERT INTO ${this.d} (${DELIVERY_COLUMNS}) VALUES (${params(this.db.ph, 1, 15)}) ON CONFLICT (delivery_id) DO NOTHING`,
-      [
-        ...[
-          j.deliveryId,
-          j.webhookId,
-          j.principalId,
-          j.event,
-          j.leaseId,
-          j.occurredAtMs,
-          j.payloadJson,
-          j.status,
-        ],
-        ...[j.attempts, j.maxAttempts, j.nextAttemptAtMs, j.lastError ?? null, j.lastStatus ?? null],
-        ...[j.createdAtMs, j.updatedAtMs],
-      ],
-    );
+  async enqueueDelivery(j: StoredWebhookDelivery, limits?: EnqueueDeliveryLimits): Promise<boolean> {
+    const ph = this.db.ph;
+    const insertSql = `INSERT INTO ${this.d} (${DELIVERY_COLUMNS}) VALUES (${params(ph, 1, 15)}) ON CONFLICT (delivery_id) DO NOTHING`;
+    const args = [
+      j.deliveryId,
+      j.webhookId,
+      j.principalId,
+      j.event,
+      j.leaseId,
+      j.occurredAtMs,
+      j.payloadJson,
+      j.status,
+      j.attempts,
+      j.maxAttempts,
+      j.nextAttemptAtMs,
+      j.lastError ?? null,
+      j.lastStatus ?? null,
+      j.createdAtMs,
+      j.updatedAtMs,
+    ];
+    if (limits?.maxPendingPerTenant === undefined && limits?.maxPendingTotal === undefined) {
+      await this.db.all(insertSql, args);
+      return true;
+    }
+    return this.db.tx(async (all) => {
+      if ((await all(`SELECT 1 FROM ${this.d} WHERE delivery_id = ${ph(1)}`, [j.deliveryId])).length > 0)
+        return true;
+      if (limits.maxPendingPerTenant !== undefined) {
+        const n = Number(
+          (
+            await all(
+              `SELECT COUNT(*) AS n FROM ${this.d} WHERE principal_id = ${ph(1)} AND status = 'pending'`,
+              [j.principalId],
+            )
+          )[0]?.n ?? 0,
+        );
+        if (n >= limits.maxPendingPerTenant) return false;
+      }
+      if (limits.maxPendingTotal !== undefined) {
+        const n = Number(
+          (await all(`SELECT COUNT(*) AS n FROM ${this.d} WHERE status = 'pending'`))[0]?.n ?? 0,
+        );
+        if (n >= limits.maxPendingTotal) return false;
+      }
+      await all(insertSql, args);
+      return true;
+    });
   }
   async claimDueDeliveries(o: ClaimDueDeliveriesOptions): Promise<readonly StoredWebhookDelivery[]> {
     if (o.limit <= 0) return [];
@@ -181,24 +217,61 @@ class SqlControlStore implements ControlStore {
       .map(rowToDelivery)
       .sort((a, b) => a.nextAttemptAtMs - b.nextAttemptAtMs || a.createdAtMs - b.createdAtMs);
   }
-  async markDeliverySucceeded(deliveryId: string): Promise<void> {
-    await this.db.all(`DELETE FROM ${this.d} WHERE delivery_id = ${this.db.ph(1)}`, [deliveryId]);
+  async markDeliverySucceeded(deliveryId: string, claimOwner?: string): Promise<void> {
+    const ph = this.db.ph;
+    if (claimOwner !== undefined) {
+      await this.db.all(`DELETE FROM ${this.d} WHERE delivery_id = ${ph(1)} AND claim_owner = ${ph(2)}`, [
+        deliveryId,
+        claimOwner,
+      ]);
+      return;
+    }
+    await this.db.all(`DELETE FROM ${this.d} WHERE delivery_id = ${ph(1)}`, [deliveryId]);
   }
   async rescheduleDelivery(deliveryId: string, u: RescheduleDeliveryUpdate): Promise<void> {
     const ph = this.db.ph;
+    const owner = u.claimOwner !== undefined ? ` AND claim_owner = ${ph(7)}` : "";
+    const args = [
+      deliveryId,
+      u.attempts,
+      u.nextAttemptAtMs,
+      u.lastError,
+      u.lastStatus ?? null,
+      u.nowMs ?? Date.now(),
+      ...(u.claimOwner !== undefined ? [u.claimOwner] : []),
+    ];
     await this.db.all(
       `UPDATE ${this.d} SET attempts = ${ph(2)}, next_attempt_at_ms = ${ph(3)}, last_error = ${ph(4)}, ` +
-        `last_status = ${ph(5)}, updated_at_ms = ${ph(6)}, ${CLAIM_CLEAR} WHERE delivery_id = ${ph(1)} AND status = 'pending'`,
-      [deliveryId, u.attempts, u.nextAttemptAtMs, u.lastError, u.lastStatus ?? null, u.nowMs ?? Date.now()],
+        `last_status = ${ph(5)}, updated_at_ms = ${ph(6)}, ${CLAIM_CLEAR} WHERE delivery_id = ${ph(1)} AND status = 'pending'${owner}`,
+      args,
     );
   }
   async moveDeliveryToDlq(deliveryId: string, u: DeadLetterUpdate): Promise<void> {
     const ph = this.db.ph;
-    await this.db.all(
-      `UPDATE ${this.d} SET status = 'dead_letter', attempts = ${ph(2)}, last_error = ${ph(3)}, last_status = ${ph(4)}, ` +
-        `updated_at_ms = ${ph(5)}, ${CLAIM_CLEAR} WHERE delivery_id = ${ph(1)} AND status = 'pending'`,
-      [deliveryId, u.attempts, u.lastError, u.lastStatus ?? null, u.nowMs ?? Date.now()],
-    );
+    const owner = u.claimOwner !== undefined ? ` AND claim_owner = ${ph(6)}` : "";
+    const args = [
+      deliveryId,
+      u.attempts,
+      u.lastError,
+      u.lastStatus ?? null,
+      u.nowMs ?? Date.now(),
+      ...(u.claimOwner !== undefined ? [u.claimOwner] : []),
+    ];
+    await this.db.tx(async (all) => {
+      const moved = await all(
+        `UPDATE ${this.d} SET status = 'dead_letter', attempts = ${ph(2)}, last_error = ${ph(3)}, last_status = ${ph(4)}, ` +
+          `updated_at_ms = ${ph(5)}, ${CLAIM_CLEAR} WHERE delivery_id = ${ph(1)} AND status = 'pending'${owner} RETURNING principal_id`,
+        args,
+      );
+      const principalId = moved[0] ? String(moved[0].principal_id) : undefined;
+      if (!principalId) return;
+      await all(
+        `DELETE FROM ${this.d} WHERE principal_id = ${ph(1)} AND status = 'dead_letter' AND delivery_id NOT IN ` +
+          `(SELECT delivery_id FROM ${this.d} WHERE principal_id = ${ph(1)} AND status = 'dead_letter' ` +
+          `ORDER BY updated_at_ms DESC, delivery_id DESC LIMIT ${ph(2)})`,
+        [principalId, MAX_DEAD_LETTERS_PER_TENANT],
+      );
+    });
   }
   async listDeadLetters(
     principalId: string,
@@ -230,24 +303,33 @@ class SqlControlStore implements ControlStore {
     return (await this.db.all(sql, [principalId, deliveryId])).length > 0;
   }
 
-  async saveGraduatedPlan(r: StoredGraduatedPlanRecord): Promise<void> {
-    await this.db.all(
-      `INSERT INTO ${this.p} (${PLAN_COLUMNS}) VALUES (${params(this.db.ph, 1, 9)}) ON CONFLICT (principal_id, plan_id) ` +
-        "DO UPDATE SET plan_json = excluded.plan_json, plan_digest = excluded.plan_digest, audit_every_n = " +
-        "excluded.audit_every_n, hits = excluded.hits, quarantine_reason = excluded.quarantine_reason, " +
-        "updated_at_ms = excluded.updated_at_ms",
-      [
-        r.principalId,
-        r.planId,
-        r.planJson,
-        r.planDigest,
-        r.auditEveryN,
-        r.hits,
-        r.quarantineReason ?? null,
-        r.createdAtMs,
-        r.updatedAtMs,
-      ],
-    );
+  async saveGraduatedPlan(r: StoredGraduatedPlanRecord): Promise<SaveGraduatedPlanResult> {
+    const ph = this.db.ph;
+    return this.db.tx(async (all) => {
+      const inserted = await all(
+        `INSERT INTO ${this.p} (${PLAN_COLUMNS}) VALUES (${params(ph, 1, 9)}) ` +
+          `ON CONFLICT (principal_id, plan_id) DO NOTHING RETURNING ${PLAN_COLUMNS}`,
+        [
+          r.principalId,
+          r.planId,
+          r.planJson,
+          r.planDigest,
+          r.auditEveryN,
+          r.hits,
+          r.quarantineReason ?? null,
+          r.createdAtMs,
+          r.updatedAtMs,
+        ],
+      );
+      if (inserted[0]) return { inserted: true, record: rowToPlan(inserted[0]) };
+      const existing = (
+        await all(
+          `SELECT ${PLAN_COLUMNS} FROM ${this.p} WHERE principal_id = ${ph(1)} AND plan_id = ${ph(2)}`,
+          [r.principalId, r.planId],
+        )
+      )[0];
+      return { inserted: false, record: existing ? rowToPlan(existing) : r };
+    });
   }
   async listGraduatedPlans(principalId?: string): Promise<readonly StoredGraduatedPlanRecord[]> {
     const where = principalId === undefined ? "" : `WHERE principal_id = ${this.db.ph(1)} `;
@@ -285,58 +367,6 @@ class SqlControlStore implements ControlStore {
   }
 }
 
-function sqliteDriver(path: string): SqlDriver {
-  const disk = path !== ":memory:";
-  if (disk) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    closeSync(openSync(path, "a", 0o600));
-    chmodSync(path, 0o600);
-  }
-  const db = new Database(path, { create: true });
-  db.exec("PRAGMA busy_timeout = 5000");
-  if (disk) db.exec("PRAGMA journal_mode = WAL");
-  for (const sql of schemaSql("belljar")) db.exec(sql);
-  const harden = () => {
-    if (!disk) return;
-    for (const side of [`${path}-wal`, `${path}-shm`]) if (existsSync(side)) chmodSync(side, 0o600);
-  };
-  harden();
-  // One connection: every statement and transaction runs in order, never interleaved with another.
-  let queue: Promise<unknown> = Promise.resolve();
-  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = queue.then(fn, fn);
-    queue = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
-  };
-  const all: All = async (sql, args = []) => db.query(sql).all(...(args as SQLQueryBindings[])) as Row[];
-  return {
-    ph: (n) => `?${n}`,
-    lockClause: "",
-    all: (sql, args) => serial(() => all(sql, args)),
-    tx: (fn) =>
-      serial(async () => {
-        db.exec("BEGIN IMMEDIATE");
-        try {
-          const result = await fn(all);
-          db.exec("COMMIT");
-          harden();
-          return result;
-        } catch (error) {
-          try {
-            db.exec("ROLLBACK");
-          } catch (rollbackError) {
-            log(`control store sqlite: rollback failed: ${String(rollbackError)}`);
-          }
-          throw error;
-        }
-      }),
-    close: () => serial(async () => db.close()),
-  };
-}
-
 /** Process-local: the SQLite store's exact SQL on a private `:memory:` database, so semantics never drift. */
 export class MemoryControlStore extends SqlControlStore {
   constructor() {
@@ -351,57 +381,21 @@ export class SqliteControlStore extends SqlControlStore {
   }
 }
 
-function postgresDriver(client: AuditSqlClient, prefix: string): SqlDriver {
-  if (typeof client.connect !== "function") throw new TypeError("control_store_postgres_requires_connect");
-  const tx = async <T>(fn: (all: All) => Promise<T>): Promise<T> => {
-    const conn = await client.connect();
-    try {
-      await conn.query("BEGIN");
-      await conn.query("SELECT pg_advisory_xact_lock($1)", [CONTROL_STORE_POSTGRES_ADVISORY_LOCK_KEY]);
-      const result = await fn(async (sql, args) => [...(await conn.query(sql, args)).rows]);
-      await conn.query("COMMIT");
-      return result;
-    } catch (error) {
-      await conn
-        .query("ROLLBACK")
-        .catch((e: unknown) => log(`control store: postgres rollback failed: ${e}`));
-      throw error;
-    } finally {
-      await conn.release();
-    }
-  };
-  let ready: Promise<void> | undefined;
-  const init = () => {
-    ready ??= tx(async (all) => {
-      for (const sql of schemaSql(prefix)) await all(sql);
-    }).catch((error: unknown) => {
-      ready = undefined;
-      throw error;
-    });
-    return ready;
-  };
-  return {
-    ph: (n) => `$${n}`,
-    lockClause: " FOR UPDATE SKIP LOCKED",
-    all: async (sql, args) => {
-      await init();
-      return [...(await client.query(sql, args)).rows];
-    },
-    tx: async (fn) => {
-      await init();
-      return tx(fn);
-    },
-    close: async () => {
-      await (client.close ?? client.end)?.call(client);
-    },
-  };
-}
-
-/** Shared store for HA routers: schema setup and claims run under the advisory lock with `SKIP LOCKED`. */
+/** Shared store for HA routers: schema setup takes the advisory lock; delivery claims use `SKIP LOCKED`. */
 export class PostgresControlStore extends SqlControlStore {
-  constructor(options: { client: AuditSqlClient; encryptionKey?: Uint8Array; tablePrefix?: string }) {
+  constructor(options: {
+    client: AuditSqlClient;
+    encryptionKey?: Uint8Array;
+    tablePrefix?: string;
+    ownsClient?: boolean;
+  }) {
     const prefix = options.tablePrefix ?? "belljar";
-    super("postgres", postgresDriver(options.client, prefix), prefix, options.encryptionKey);
+    super(
+      "postgres",
+      postgresDriver(options.client, prefix, options.ownsClient === true),
+      prefix,
+      options.encryptionKey,
+    );
   }
 }
 
@@ -413,44 +407,5 @@ export function createControlStore(config: ControlStoreConfig): ControlStore {
       return new SqliteControlStore(config.path, config);
     case "postgres":
       return new PostgresControlStore(config);
-  }
-}
-
-/** 32 bytes as 64 hex characters or 43-44 base64 characters; anything else throws. */
-function decodeKey(raw: string): Uint8Array {
-  const text = raw.trim();
-  if (/^[0-9a-f]{64}$/i.test(text)) return Buffer.from(text, "hex");
-  if (/^[A-Za-z0-9+/_-]{43}=?$/.test(text)) return Buffer.from(text, "base64");
-  throw new Error("control store encryption key must be 32 bytes (64 hex or base64)");
-}
-
-export type ControlStoreOpenResult =
-  | { ok: true; store: ControlStore | undefined }
-  | { ok: false; error: string };
-
-/** SQLite for `--control-db <path>`, Postgres for `ctx.postgresClient`, else `undefined` (in-memory default). */
-export async function openControlStore(
-  settings: Readonly<Partial<Record<"control-db" | "control-encryption-key-file", string>>>,
-  env: Readonly<Record<string, string | undefined>>,
-  ctx: { postgresClient?: AuditSqlClient } = {},
-): Promise<ControlStoreOpenResult> {
-  const file = settings["control-encryption-key-file"];
-  const db = settings["control-db"];
-  try {
-    if (file && (statSync(file).mode & 0o077) !== 0) throw new Error(`key file "${file}" must be mode 0600`);
-    const raw = file
-      ? readSecretFile(file, { label: "Control store encryption key" })
-      : env.BELLJAR_CONTROL_ENCRYPTION_KEY;
-    const encryptionKey = raw?.trim() ? decodeKey(raw) : undefined;
-    const durable = db && db !== ":memory:";
-    if (encryptionKey && !durable && !ctx.postgresClient)
-      return { ok: false, error: "control store encryption key needs --control-db or a Postgres client" };
-    const options = encryptionKey ? { encryptionKey } : {};
-    if (durable) return { ok: true, store: new SqliteControlStore(db, options) };
-    if (ctx.postgresClient)
-      return { ok: true, store: new PostgresControlStore({ client: ctx.postgresClient, ...options }) };
-    return { ok: true, store: undefined };
-  } catch (error) {
-    return { ok: false, error: `control store: ${error instanceof Error ? error.message : String(error)}` };
   }
 }

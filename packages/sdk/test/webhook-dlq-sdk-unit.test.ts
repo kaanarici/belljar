@@ -3,7 +3,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type LeaseProvider, verifyWebhookSignature, WebhookRegistry } from "@belljar/contracts";
 import { SqliteControlStore } from "@belljar/contracts/control-store";
-import { type BelljarBrowser, createBrowser, type WebhookDeadLetter } from "../src/index.ts";
+import {
+  type BelljarBrowser,
+  createBrowser,
+  RemoteLeaseProvider,
+  type WebhookDeadLetter,
+} from "../src/index.ts";
 
 const KEYS: Record<string, string> = {
   "Bearer belljar_sk_dlq_alice_unit_1234": "alice",
@@ -124,17 +129,32 @@ describe("BelljarBrowser webhook DLQ (no Chrome)", () => {
     expect(await alice.listWebhookDlq()).toHaveLength(1);
   });
 
-  test("invalid ids and limits throw before any request", async () => {
+  test("invalid ids and limits throw before any request, and RemoteLeaseProvider keeps webhook methods", async () => {
     const before = hits.length;
-    for (const bad of ["", "../retry", "a/b", "id?x=1", "id with space"]) {
+    for (const bad of ["", "../retry", "a/b", "id?x=1", "id with space", "x".repeat(129)]) {
       const invalid = new TypeError("invalid_delivery_id");
       await expect(alice.retryWebhookDelivery(bad)).rejects.toThrow(invalid);
       await expect(alice.deleteWebhookDelivery(bad)).rejects.toThrow(invalid);
     }
     await expect(alice.listWebhookDlq({ webhookId: "a/b" })).rejects.toThrow(TypeError);
-    for (const limit of [0, -1, 1.5, Number.NaN])
+    // Dots are valid server webhook/delivery ids (P2-16).
+    expect(await alice.listWebhookDlq({ webhookId: "hook.v1" })).toEqual([]);
+    for (const limit of [0, -1, 1.5, 201, Number.NaN])
       await expect(alice.listWebhookDlq({ limit })).rejects.toThrow(new TypeError("invalid_limit"));
     expect(hits.length).toBe(before);
+
+    // P1-4: RemoteLeaseProvider preserves direct webhook forwarding methods.
+    const provider = new RemoteLeaseProvider({
+      endpoint: `http://127.0.0.1:${daemon.port}`,
+      apiKey: "belljar_sk_dlq_bob_unit_5678",
+    });
+    const created = await provider.registerWebhook({
+      url: `http://127.0.0.1:${receiver.port}/hook`,
+      events: ["lease.ended"],
+      secret: SECRET,
+    });
+    expect((await provider.listWebhooks()).map((w) => w.id)).toContain(created.webhook.id);
+    expect(await provider.deleteWebhook(created.webhook.id)).toBe(true);
   });
 
   test("a browser without a remote endpoint refuses the DLQ methods clearly", async () => {

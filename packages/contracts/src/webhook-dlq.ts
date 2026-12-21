@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Webhook retries and dead letters: the durable claim queue, the in-memory ring and `/v1/webhooks/dlq` routes.
 import { randomUUID } from "node:crypto";
+import { lookup } from "node:dns/promises";
 import { debuglog } from "node:util";
 import {
   type ControlStore,
   DEAD_LETTER_MAX_LIMIT,
   deadLetterLimit,
+  MAX_DEAD_LETTERS_PER_TENANT,
   type StoredWebhookDelivery,
   type StoredWebhookRecord,
   type WebhookDeadLetter,
@@ -14,14 +16,47 @@ import {
 
 const log = debuglog("belljar");
 /** Dead letters kept per tenant when no `ControlStore` is configured; the oldest is evicted first. */
-export const MEMORY_DEAD_LETTERS_PER_TENANT = 100;
+export const MEMORY_DEAD_LETTERS_PER_TENANT = MAX_DEAD_LETTERS_PER_TENANT;
+export const DURABLE_MAX_PENDING_PER_TENANT = 256;
+export const DURABLE_MAX_PENDING_TOTAL = 8192;
 const ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const DURABLE_SLOTS = 4;
 
+/** Races DNS `lookup` against `signal` and `timeoutMs` so a hanging resolver never pins a delivery slot. */
+export async function boundedDnsLookup(
+  host: string,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<readonly { address: string }[]> {
+  const { signal, timeoutMs = 5_000 } = options;
+  if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+  const pending = lookup(host, { all: true });
+  pending.catch((error: unknown) => log(`webhooks: dns lookup settled late for ${host}: ${String(error)}`));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    const guard = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("webhook_resolution_timeout")), timeoutMs);
+      timer.unref?.();
+      onAbort = () => reject(signal?.reason ?? new Error("aborted"));
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    return await Promise.race([pending, guard]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+const SECRET_ERRORS = new Set([
+  "control_store_secret_decrypt_failed",
+  "control_store_encryption_key_required",
+  "control_store_secret_not_encrypted",
+]);
+
 type DeliveryFailure = { retryable: boolean; lastError: string; lastStatus?: number };
 /**
- * Network errors, 408, 429 and 5xx retry; other statuses and a refused destination do not. `lastError` is a
- * stable code (`http_500`, `transport_failed`, `webhook_destination_refused`), never a URL or body.
+ * Network errors, 408, 429 and 5xx retry; other statuses, refused destinations, and unreadable secrets do not.
+ * `lastError` is a stable code (`http_500`, `transport_failed`, `webhook_destination_refused`, `secret_unreadable`).
  */
 export function classifyDeliveryFailure(error: unknown): DeliveryFailure {
   const message = error instanceof Error ? error.message : String(error);
@@ -32,6 +67,7 @@ export function classifyDeliveryFailure(error: unknown): DeliveryFailure {
     return { retryable, lastError: `http_${lastStatus}`, lastStatus };
   }
   if (message === "webhook_destination_refused") return { retryable: false, lastError: message };
+  if (SECRET_ERRORS.has(message)) return { retryable: false, lastError: "secret_unreadable" };
   const lastError = message === "webhook_resolution_failed" ? message : "transport_failed";
   return { retryable: true, lastError };
 }
@@ -103,6 +139,8 @@ export interface DurableQueueOptions {
   readonly timeoutMs: number;
   readonly pollIntervalMs: number;
   readonly claimOwner: string;
+  readonly maxPendingPerTenant?: number;
+  readonly maxPendingTotal?: number;
   /** One signed HTTP attempt; throws on failure and returns quietly once `signal` aborts. */
   readonly send: Send;
   readonly onFailure: (kind: "dropped" | "dead_letter") => void;
@@ -124,7 +162,8 @@ export class DurableWebhookQueue {
     private readonly store: ControlStore,
     private readonly o: DurableQueueOptions,
   ) {
-    this.timer = setInterval(() => this.kick(), Math.max(10, o.pollIntervalMs));
+    const pollMs = Number.isFinite(o.pollIntervalMs) ? Math.max(10, Math.trunc(o.pollIntervalMs)) : 250;
+    this.timer = setInterval(() => this.kick(), pollMs);
     this.timer.unref?.();
   }
 
@@ -142,12 +181,20 @@ export class DurableWebhookQueue {
       maxAttempts: this.o.maxAttempts,
     } as const;
     const times = { nextAttemptAtMs: occurredAtMs, createdAtMs: occurredAtMs, updatedAtMs: occurredAtMs };
+    const limits = {
+      maxPendingPerTenant: this.o.maxPendingPerTenant ?? DURABLE_MAX_PENDING_PER_TENANT,
+      maxPendingTotal: this.o.maxPendingTotal ?? DURABLE_MAX_PENDING_TOTAL,
+    };
     const work = (async () => {
-      for (const hook of await this.store.listWebhooks(principal)) {
+      for (const hook of await this.store.listWebhookMetas(principal)) {
         if (!hook.events.includes(event)) continue;
         const payload = { event, leaseId, occurredAtMs, deliveryId: randomUUID() };
         const payloadJson = JSON.stringify(payload);
-        await this.store.enqueueDelivery({ ...payload, ...base, ...times, webhookId: hook.id, payloadJson });
+        const queued = await this.store.enqueueDelivery(
+          { ...payload, ...base, ...times, webhookId: hook.id, payloadJson },
+          limits,
+        );
+        if (!queued) this.o.onFailure("dropped");
       }
     })().catch((e: unknown) => {
       this.o.onFailure("dropped");
@@ -194,23 +241,37 @@ export class DurableWebhookQueue {
 
   private async attempt(job: StoredWebhookDelivery): Promise<void> {
     const { signal } = this.shutdown;
+    const { claimOwner } = this.o;
+    let shouldDelete = false;
     try {
       const hook = await this.store.getWebhook(job.principalId, job.webhookId);
-      if (!hook) return await this.store.markDeliverySucceeded(job.deliveryId);
-      await this.o.send(hook, job, signal);
-      // Aborted on close: leave the claim to expire so the next process redelivers.
-      if (!signal.aborted) await this.store.markDeliverySucceeded(job.deliveryId);
+      if (!hook) {
+        shouldDelete = true;
+      } else {
+        await this.o.send(hook, job, signal);
+        // Aborted on close: leave the claim to expire so the next process redelivers.
+        shouldDelete = !signal.aborted;
+      }
     } catch (error) {
       if (signal.aborted) return;
       const { retryable, lastError, lastStatus } = classifyDeliveryFailure(error);
       const status = lastStatus === undefined ? {} : { lastStatus };
-      const update = { attempts: job.attempts + 1, lastError, nowMs: Date.now(), ...status };
+      const update = { attempts: job.attempts + 1, lastError, nowMs: Date.now(), claimOwner, ...status };
       if (retryable && update.attempts < job.maxAttempts) {
         const nextAttemptAtMs = update.nowMs + webhookRetryDelayMs(this.o.retryBackoffMs, update.attempts);
-        return await this.store.rescheduleDelivery(job.deliveryId, { ...update, nextAttemptAtMs });
+        await this.store.rescheduleDelivery(job.deliveryId, { ...update, nextAttemptAtMs });
+        return;
       }
       this.o.onFailure("dead_letter");
       await this.store.moveDeliveryToDlq(job.deliveryId, update);
+      return;
+    }
+    if (shouldDelete) {
+      try {
+        await this.store.markDeliverySucceeded(job.deliveryId, claimOwner);
+      } catch (error) {
+        log(`webhooks: markDeliverySucceeded failed for ${job.deliveryId}: ${String(error)}`);
+      }
     }
   }
 

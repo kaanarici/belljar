@@ -445,6 +445,38 @@ describe("durable graduated reads on the daemon", () => {
       expect((await call(origin, "GET", HTTP_V1_ROUTES.graduatedReads, KEY_A)).body.plans).toEqual([]);
     });
   });
+
+  test("peer daemons sharing a controlStore observe quarantine and deletion without restart", async () => {
+    upstreamMode = "ok";
+    const store = openStore(freshDb());
+    const daemonA = boot({ controlStore: store });
+    const daemonB = boot({ controlStore: store });
+    try {
+      const plan = publicPlan("shared_plan");
+      await registerPlan(daemonA.origin, plan);
+      expect((await execute(daemonA.origin, "shared_plan")).status).toBe(200);
+      // Re-registering the same plan on peer daemon B returns 200 preserving hits (never wipes hits).
+      const dup = await call(daemonB.origin, "POST", HTTP_V1_ROUTES.graduatedReads, KEY_A, { plan });
+      expect(dup.status).toBe(200);
+      expect(dup.body.plan).toMatchObject({ planId: "shared_plan", hits: 1 });
+      // Quarantine on B is immediately visible on A.
+      upstreamMode = "drift";
+      expect((await execute(daemonB.origin, "shared_plan")).status).toBe(409);
+      upstreamMode = "ok";
+      const blockedA = await execute(daemonA.origin, "shared_plan");
+      expect(blockedA.status).toBe(409);
+      expect(blockedA.body.error).toMatchObject({ reason: "plan_quarantined" });
+      // Deletion on B is immediately visible on A.
+      expect(
+        (await call(daemonB.origin, "DELETE", HTTP_V1_ROUTES.graduatedRead("shared_plan"), KEY_A)).status,
+      ).toBe(200);
+      expect((await execute(daemonA.origin, "shared_plan")).status).toBe(404);
+    } finally {
+      await daemonA.close();
+      await daemonB.close();
+      await store.close();
+    }
+  });
 });
 
 describe("profile-authenticated graduated reads on the daemon", () => {

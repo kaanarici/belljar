@@ -117,8 +117,10 @@ export class FleetRouter {
     if (options.controlStore) {
       this.controlStore = options.controlStore;
     } else if (options.postgresClient) {
-      // PostgresControlStore.close() closes the underlying client, which the caller owns.
-      this.controlStore = new PostgresControlStore({ client: options.postgresClient });
+      this.controlStore = new PostgresControlStore({
+        client: options.postgresClient,
+        ...(options.controlEncryptionKey ? { encryptionKey: options.controlEncryptionKey } : {}),
+      });
     }
     this.webhooks = new FleetWebhooks({
       ...options,

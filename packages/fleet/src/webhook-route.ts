@@ -100,7 +100,7 @@ export class FleetWebhooks extends WebhookRegistry {
     const actor = authenticate(extractBearer(req));
     if (!actor) return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
     const policy = this.policy?.(actor);
-    if (req.method === "POST" && !policy)
+    if (req.method === "POST" && new URL(req.url).pathname === "/v1/webhooks" && !policy)
       return makeRouterError(403, "forbidden", requestId, { reason: "webhook_egress_policy_required" });
     if (this.hasControlStore) await this.hydrate();
     return this.handle(req, actor.principalId, requestId, policy ? webhookPermits(policy) : () => false);

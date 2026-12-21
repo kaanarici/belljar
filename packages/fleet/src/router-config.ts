@@ -57,4 +57,6 @@ export interface FleetRouterOptions {
   artifactStore?: ArtifactStore;
   /** Optional durable control store for webhooks, DLQ and graduated-read plans. */
   controlStore?: ControlStore;
+  /** Optional 32-byte AES-256-GCM key forwarded when defaulting to `PostgresControlStore`. */
+  controlEncryptionKey?: Uint8Array;
 }

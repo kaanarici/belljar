@@ -17,7 +17,8 @@ type Send = <T>(path: string, method: string, body?: CreateWebhook) => Promise<{
 /** Filters for `listWebhookDlq`: one webhook's dead letters, newest first, at most `limit`. */
 export type WebhookDlqQuery = { webhookId?: string; limit?: number };
 
-const ID_RE = /^[\w-]+$/;
+const ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const MAX_DLQ_LIMIT = 200;
 const deliveryPath = (id: string) => {
   if (!ID_RE.test(id)) throw new TypeError("invalid_delivery_id");
   return `/v1/webhooks/dlq/${id}`;
@@ -47,7 +48,8 @@ export class RemoteWebhooks {
       query.set("webhookId", webhookId);
     }
     if (limit !== undefined) {
-      if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("invalid_limit");
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_DLQ_LIMIT)
+        throw new TypeError("invalid_limit");
       query.set("limit", String(limit));
     }
     const path = query.size ? `/v1/webhooks/dlq?${query}` : "/v1/webhooks/dlq";

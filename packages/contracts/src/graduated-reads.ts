@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
+import { isLoopbackHost } from "./http-security.ts";
 import {
   checkAllowedKeys,
   type DecodeResult,
@@ -188,8 +189,12 @@ const SCALAR_SHAPES = new Set(["null", "boolean", "number", "string", "unknown"]
 export const isGraduatedReadPlanId = (value: unknown): value is string =>
   typeof value === "string" && PLAN_ID.test(value);
 
+const isLoopbackOrigin = (origin: string): boolean => {
+  const parsed = URL.parse(origin);
+  return parsed !== null && isLoopbackHost(parsed.hostname);
+};
 export const graduatedReadUsesLoopback = (plan: GraduatedReadPlan): boolean =>
-  (plan.policy.allowLoopbackOrigins?.length ?? 0) > 0;
+  (plan.policy.allowLoopbackOrigins?.length ?? 0) > 0 || plan.policy.allowedOrigins.some(isLoopbackOrigin);
 
 const digestOf = (body: Omit<GraduatedReadPlan, "planDigest">) =>
   createHash("sha256").update(canonicalWireJson(body)).digest("hex");
@@ -334,14 +339,18 @@ export function decodeGraduatedReadPlan(raw: unknown): DecodeResult<GraduatedRea
   const policy = policyProblem(raw.policy);
   if (policy) return fail(policy);
   const plan = raw as unknown as GraduatedReadPlan;
-  const origins = [...plan.policy.allowedOrigins, ...(plan.policy.allowLoopbackOrigins ?? [])];
-  if (origins.length === 0) return fail("invalid_policy_origins");
   const allowSet = new Set<string>();
-  for (const origin of origins) {
+  for (const origin of plan.policy.allowedOrigins) {
     const normalized = exactHttpOrigin(origin);
-    if (!normalized) return fail("invalid_policy_origins");
+    if (!normalized || isLoopbackOrigin(normalized)) return fail("invalid_policy_origins");
     allowSet.add(normalized);
   }
+  for (const origin of plan.policy.allowLoopbackOrigins ?? []) {
+    const normalized = exactHttpOrigin(origin);
+    if (!normalized || !isLoopbackOrigin(normalized)) return fail("invalid_policy_origins");
+    allowSet.add(normalized);
+  }
+  if (allowSet.size === 0) return fail("invalid_policy_origins");
   for (const step of plan.steps) {
     if (!allowSet.has(step.origin) || !templateOriginMatches(step.urlTemplate, step.origin)) {
       return fail("invalid_step_url");

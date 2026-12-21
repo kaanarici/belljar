@@ -3,9 +3,17 @@ import { isIP } from "node:net";
 import type { GraduatedReadAuthBinding, SessionCookieState } from "@belljar/contracts";
 
 const PROFILE_ID_RE = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
-const COOKIE_CTL_RE = /[\r\n\0]/;
+const COOKIE_NAME_BAD_RE = /[\s=;]/;
 const DOMAIN_BAD_RE = /[\s/?#@\0]/;
 const MAX_COOKIE_ORIGINS = 64;
+
+function hasCookieCtl(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
 
 function normalizeHost(raw: string): string {
   return raw
@@ -39,16 +47,17 @@ function cookieMatchesPath(reqPath: string, rawPath: string): boolean {
 function isSafeCookie(cookie: SessionCookieState): boolean {
   return (
     Boolean(cookie.name) &&
-    !COOKIE_CTL_RE.test(cookie.name) &&
-    !COOKIE_CTL_RE.test(cookie.value) &&
-    !cookie.name.includes("=") &&
-    !cookie.name.includes(";")
+    !hasCookieCtl(cookie.name) &&
+    !hasCookieCtl(cookie.value) &&
+    !COOKIE_NAME_BAD_RE.test(cookie.name) &&
+    !cookie.value.includes(";")
   );
 }
 
 /**
  * Builds an RFC 6265 `Cookie` header for `url`, enforcing expiry, `Secure` on HTTPS only,
- * domain/IP boundaries, path boundaries, and CR/LF/NUL rejection.
+ * domain/IP suffix boundaries (since `SessionCookieState` has no `hostOnly` flag), path boundaries,
+ * and control/delimiter rejection.
  */
 export function buildGraduatedReadCookieHeader(
   cookies: readonly SessionCookieState[],

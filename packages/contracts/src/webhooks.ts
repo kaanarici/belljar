@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -8,13 +7,18 @@ import {
   type CreateWebhook,
   WEBHOOK_EVENTS as events,
   type RegisteredWebhook,
-  type StoredWebhookRecord,
+  type StoredWebhookMeta,
   type Webhook,
   type WebhookEvent,
   type WebhookPayload,
 } from "./control-store-types.ts";
 import { isLoopbackHost, readBoundedJson } from "./http-security.ts";
-import { DurableWebhookQueue, handleDeadLetterRoute, MemoryDeadLetters } from "./webhook-dlq.ts";
+import {
+  boundedDnsLookup,
+  DurableWebhookQueue,
+  handleDeadLetterRoute,
+  MemoryDeadLetters,
+} from "./webhook-dlq.ts";
 
 export interface WebhookOptions {
   allowLoopbackWebhooks?: boolean;
@@ -137,6 +141,7 @@ function publicAddress(address: string) {
 export async function resolveSafeWebhookTarget(
   raw: string,
   allowLoopback: boolean,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<ResolvedWebhookTarget | undefined> {
   if (raw.length > 2048 || /[\s\\#]/.test(raw)) return;
   const target = URL.parse(raw);
@@ -144,7 +149,7 @@ export async function resolveSafeWebhookTarget(
   const host = target.hostname.replace(/^\[|\]$/g, "");
   const local = allowLoopback && isLoopbackHost(host);
   if (target.protocol !== "https:" && !(local && target.protocol === "http:")) return;
-  const addresses = isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
+  const addresses = isIP(host) ? [{ address: host }] : await boundedDnsLookup(host, options);
   if (
     !addresses.length ||
     !addresses.every(({ address }) => (local ? isLoopbackHost(address) : publicAddress(address)))
@@ -246,7 +251,7 @@ const MAX_ACTIVE = 4;
 const MAX_ACTIVE_PER_TENANT = 1;
 const MAX_QUEUED_PER_TENANT = 32;
 const MAX_QUEUED = 4096;
-const unsecret = ({ principalId: _p, secret: _s, ...webhook }: StoredWebhookRecord): Webhook => webhook;
+const metaToWebhook = ({ principalId: _p, ...webhook }: StoredWebhookMeta): Webhook => webhook;
 
 /**
  * Without a `controlStore`, process-local: the registration pins an address for its lifetime, including every
@@ -287,9 +292,14 @@ export class WebhookRegistry {
           let target = cached?.url === hook.url ? cached.target : undefined;
           if (!target) {
             // Resolved lazily, so one receiver's DNS outage never blocks startup; refusal dead-letters.
-            target = await resolveSafeWebhookTarget(hook.url, options.allowLoopbackWebhooks === true).catch(
-              (cause: unknown) => Promise.reject(new Error("webhook_resolution_failed", { cause })),
-            );
+            target = await resolveSafeWebhookTarget(hook.url, options.allowLoopbackWebhooks === true, {
+              signal,
+              timeoutMs,
+            }).catch((cause: unknown) => {
+              if (signal.aborted) return undefined;
+              return Promise.reject(new Error("webhook_resolution_failed", { cause }));
+            });
+            if (signal.aborted) return;
             if (!target) throw new Error("webhook_destination_refused");
             this.targets.set(hook.id, { url: hook.url, target });
           }
@@ -307,9 +317,9 @@ export class WebhookRegistry {
     return this.queued + this.active.size + (this.durable?.outstanding ?? 0);
   }
 
-  /** Loads persisted subscriptions and resumes pending deliveries. Returns the subscription count. */
+  /** Loads persisted subscription metadata and resumes pending deliveries. Returns the subscription count. */
   async hydrate(): Promise<number> {
-    const hooks = (await this.options.controlStore?.listWebhooks()) ?? [];
+    const hooks = (await this.options.controlStore?.listWebhookMetas()) ?? [];
     for (const hook of hooks) this.known.add(hook.principalId);
     this.durable?.kick();
     return hooks.length;
@@ -357,7 +367,7 @@ export class WebhookRegistry {
     if (path !== "/v1/webhooks") return missing();
     if (req.method === "GET") {
       const live = Array.from(records?.values() ?? [], (x) => x.webhook);
-      const webhooks = store ? (await store.listWebhooks(principal)).map(unsecret) : live;
+      const webhooks = store ? (await store.listWebhookMetas(principal)).map(metaToWebhook) : live;
       return Response.json({ webhooks }, { headers });
     }
     if (req.method !== "POST") return missing();
@@ -370,14 +380,20 @@ export class WebhookRegistry {
     if (!decoded.ok) return error(400, "bad_request", decoded.reason);
     const { url, events, secret = randomBytes(32).toString("hex") } = decoded.value;
     if (permits && !permits(new URL(url))) return error(403, "forbidden", "webhook_origin_forbidden");
-    const count = async () => (store ? (await store.listWebhooks(principal)).length : (records?.size ?? 0));
-    const full = async () => this.size >= MAX_WEBHOOKS || (await count()) >= MAX_WEBHOOKS_PER_TENANT;
+    const full = async () =>
+      store
+        ? (await store.listWebhookMetas(principal)).length >= MAX_WEBHOOKS_PER_TENANT ||
+          (await store.listWebhookMetas()).length >= MAX_WEBHOOKS
+        : this.size >= MAX_WEBHOOKS || (records?.size ?? 0) >= MAX_WEBHOOKS_PER_TENANT;
     const limited = () => error(429, "capacity_refused", "webhook_limit");
     if ((await full()) || this.resolving >= 32) return limited();
     this.resolving++;
     let target: Subscription["target"] | undefined;
     try {
-      target = await resolveSafeWebhookTarget(url, this.options.allowLoopbackWebhooks === true);
+      target = await resolveSafeWebhookTarget(url, this.options.allowLoopbackWebhooks === true, {
+        signal: req.signal,
+        timeoutMs: this.options.webhookTimeoutMs ?? 5000,
+      });
     } catch {
       return error(400, "bad_request", "webhook_resolution_failed");
     } finally {
@@ -385,13 +401,18 @@ export class WebhookRegistry {
     }
     if (!target) return error(400, "bad_request", "webhook_destination_refused");
     if (this.closed || req.signal.aborted) return error(503, "service_unavailable", "webhooks_closed");
-    if (await full()) return limited();
     const webhook = { id: randomUUID(), url, events, createdAtMs: Date.now() };
     if (store) {
-      await store.saveWebhook({ ...webhook, principalId: principal, secret });
+      const saved = await store.saveWebhookIfUnderQuota(
+        { ...webhook, principalId: principal, secret },
+        { maxPerTenant: MAX_WEBHOOKS_PER_TENANT, maxTotal: MAX_WEBHOOKS },
+      );
+      if (!saved) return limited();
       this.targets.set(webhook.id, { url, target });
       this.known.add(principal);
     } else {
+      if (this.size >= MAX_WEBHOOKS || (this.tenants.get(principal)?.size ?? 0) >= MAX_WEBHOOKS_PER_TENANT)
+        return limited();
       const tenant = this.tenants.get(principal) ?? new Map<string, Subscription>();
       tenant.set(webhook.id, { webhook, secret, target, cancellation: new AbortController() });
       this.tenants.set(principal, tenant);

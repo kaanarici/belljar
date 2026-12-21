@@ -167,6 +167,34 @@ export class DaemonGraduatedReadStore {
     return this.#hydration;
   }
 
+  async #refreshTenant(tenantId: string): Promise<Map<string, PlanEntry> | undefined> {
+    const store = this.#controlStore;
+    if (!store) return this.#tenants.get(tenantId);
+    const next = new Map<string, PlanEntry>();
+    for (const row of await store.listGraduatedPlans(tenantId)) {
+      const entry = entryFromRow(row);
+      if (entry) next.set(row.planId, entry);
+    }
+    if (next.size > 0) this.#tenants.set(tenantId, next);
+    else this.#tenants.delete(tenantId);
+    return next.size > 0 ? next : undefined;
+  }
+
+  async #syncPlan(tenantId: string, planId: string): Promise<PlanEntry | undefined> {
+    const store = this.#controlStore;
+    if (!store) return this.#tenants.get(tenantId)?.get(planId);
+    const row = await store.getGraduatedPlan(tenantId, planId);
+    const entry = row ? entryFromRow(row) : null;
+    if (!entry) {
+      this.#forget(tenantId, planId);
+      return undefined;
+    }
+    const plans = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
+    plans.set(planId, entry);
+    this.#tenants.set(tenantId, plans);
+    return entry;
+  }
+
   /** Serves `/v1/graduated-reads*`; null for every other path. */
   async handle(
     req: Request,
@@ -185,7 +213,8 @@ export class DaemonGraduatedReadStore {
     const tenantId = actor.principalId;
     switch (route.op) {
       case "list": {
-        const plans = [...(this.#tenants.get(tenantId)?.values() ?? [])];
+        const current = await this.#refreshTenant(tenantId);
+        const plans = [...(current?.values() ?? [])];
         return json(200, { plans: plans.map((e) => summarizeGraduatedReadPlan(e.plan, e)) }, requestId);
       }
       case "register":
@@ -249,15 +278,18 @@ export class DaemonGraduatedReadStore {
     }
     const refused = this.#policyRefusal(plan, actor, requestId);
     if (refused) return refused;
-    const plans = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
+    const store = this.#controlStore;
+    const plans = (await this.#refreshTenant(tenantId)) ?? new Map<string, PlanEntry>();
+    const conflict = () =>
+      errorResponse(409, "graduated_read_conflict", requestId, {
+        reason: "plan_digest_conflict",
+        detail: "delete the plan before registering a requalified one",
+      });
     const existing = plans.get(plan.planId);
     if (existing) {
       if (existing.plan.planDigest === plan.planDigest)
         return json(200, { plan: summarizeGraduatedReadPlan(existing.plan, existing) }, requestId);
-      return errorResponse(409, "graduated_read_conflict", requestId, {
-        reason: "plan_digest_conflict",
-        detail: "delete the plan before registering a requalified one",
-      });
+      return conflict();
     }
     let tenantBytes = 0;
     for (const entry of plans.values()) tenantBytes += entry.bytes;
@@ -272,21 +304,26 @@ export class DaemonGraduatedReadStore {
     if (invalid)
       return errorResponse(400, "bad_request", requestId, { reason: "plan_invalid", detail: invalid });
     const entry: PlanEntry = { plan: structuredClone(plan), bytes: planBytes, hits: 0, auditEveryN };
-    // Claim the id before persisting so a concurrent register sees it.
-    plans.set(plan.planId, entry);
-    this.#tenants.set(tenantId, plans);
-    const store = this.#controlStore;
     if (store) {
       const { planId, planDigest } = plan;
       const nowMs = Date.now();
       const row = { principalId: tenantId, planId, planJson, planDigest, auditEveryN, hits: 0 };
-      try {
-        await store.saveGraduatedPlan({ ...row, createdAtMs: nowMs, updatedAtMs: nowMs });
-      } catch (error) {
-        this.#forget(tenantId, planId);
-        throw error;
+      const saved = await store.saveGraduatedPlan({ ...row, createdAtMs: nowMs, updatedAtMs: nowMs });
+      if (!saved.inserted) {
+        const kept = entryFromRow(saved.record);
+        if (kept) {
+          const fresh = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
+          fresh.set(planId, kept);
+          this.#tenants.set(tenantId, fresh);
+        }
+        if (saved.record.planDigest === planDigest && kept)
+          return json(200, { plan: summarizeGraduatedReadPlan(kept.plan, kept) }, requestId);
+        return conflict();
       }
     }
+    const fresh = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
+    fresh.set(plan.planId, entry);
+    this.#tenants.set(tenantId, fresh);
     this.#counters.registered++;
     this.#audit?.record({
       event: "graduated_read.registered",
@@ -343,7 +380,7 @@ export class DaemonGraduatedReadStore {
     requestId: string,
   ): Promise<Response> {
     const tenantId = actor.principalId;
-    const entry = this.#tenants.get(tenantId)?.get(planId);
+    const entry = await this.#syncPlan(tenantId, planId);
     if (!entry) {
       await discardBody(req, "not_found");
       return errorResponse(404, "graduated_read_not_found", requestId, { reason: "plan_not_found" });
@@ -361,8 +398,13 @@ export class DaemonGraduatedReadStore {
     if (result instanceof Response) return result;
     const store = this.#controlStore;
     if (result.ok) {
-      const persisted = store ? await store.recordGraduatedPlanHit(tenantId, planId) : 0;
-      entry.hits = persisted > 0 ? persisted : entry.hits + 1;
+      if (store) {
+        const persisted = await store.recordGraduatedPlanHit(tenantId, planId);
+        if (persisted > 0) entry.hits = persisted;
+        else this.#forget(tenantId, planId);
+      } else {
+        entry.hits += 1;
+      }
       const auditRequested = entry.auditEveryN > 0 && entry.hits % entry.auditEveryN === 0;
       this.#count(result, actor, planId);
       return json(200, { ...result, auditRequested }, requestId);

@@ -36,7 +36,7 @@ let requestsA = 0;
 let requestsB = 0;
 let lastCookieA: string | undefined;
 let lastCookieB: string | undefined;
-let serverAMode: "ok" | "401" | "redirect_b" = "ok";
+let serverAMode: "ok" | "401" | "redirect_b" | "redirect_same_origin" = "ok";
 
 beforeAll(async () => {
   srvA = http.createServer((req, res) => {
@@ -50,6 +50,10 @@ beforeAll(async () => {
     }
     if (serverAMode === "redirect_b") {
       res.writeHead(302, { location: `${originB}/api/private/landing` }).end();
+      return;
+    }
+    if (serverAMode === "redirect_same_origin" && req.url === "/public") {
+      res.writeHead(302, { location: "/api/private/orders" }).end();
       return;
     }
     res
@@ -126,6 +130,10 @@ describe("buildGraduatedReadCookieHeader", () => {
       { name: "bad\r\nname", value: "x", domain: "example.com", path: "/" },
       { name: "bad_val_nl", value: "a\nb", domain: "example.com", path: "/" },
       { name: "bad_val_nul", value: "a\0b", domain: "example.com", path: "/" },
+      { name: "bad_val_semi", value: "a; evil=1", domain: "example.com", path: "/" },
+      { name: "bad_val_c0", value: "a\x07b", domain: "example.com", path: "/" },
+      { name: "bad_val_del", value: "a\x7fb", domain: "example.com", path: "/" },
+      { name: "bad space", value: "x", domain: "example.com", path: "/" },
     ];
 
     expect(
@@ -309,6 +317,28 @@ describe("authenticated graduated-read execution", () => {
     expect(requestsB).toBe(beforeB + 1);
     expect(lastCookieB).toBeUndefined();
     expect(result.steps[0]?.data).toEqual({ ok: true, items: [{ id: 2, server: "b" }] });
+  });
+
+  test("re-evaluates path-scoped cookies on same-origin redirects", async () => {
+    serverAMode = "redirect_same_origin";
+    const qualified = qualifyGraduatedRead(
+      { traceId: "redir_path", steps: [credentialedStep(`${originA}/public`)] },
+      {
+        policy: {
+          allowedOrigins: [],
+          allowLoopbackOrigins: [originA],
+          maxRedirects: 1,
+          auth: { profileId: "acct_main", cookieOrigins: [originA] },
+        },
+        predicates: { 1: PREDICATE },
+        planId: "redir_same_origin_plan",
+      },
+    );
+    if (!qualified.ok) throw new Error(qualified.reason);
+    const result = await executeGraduatedRead(qualified.plan, { cookies: sampleCookies, nowSec: NOW_SEC });
+    if (!result.ok) throw new Error(`${result.reason}: ${result.detail}`);
+    // Second hop `/api/private/orders` gets the `/api/private` scoped cookie, not just `/`.
+    expect(lastCookieA).toBe(`scoped=${SECRET_SCOPED}; sid=${SECRET_SID}`);
   });
 
   test("quarantines plan on 401 session expiry until requalify and never leaks cookies on failure", async () => {

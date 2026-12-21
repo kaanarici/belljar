@@ -44,6 +44,20 @@ export interface StoredWebhookRecord {
   readonly secret: string;
   readonly createdAtMs: number;
 }
+/** Metadata-only view of a persisted subscription; listing never touches or decrypts secrets. */
+export type StoredWebhookMeta = Omit<StoredWebhookRecord, "secret">;
+export interface WebhookQuotaLimits {
+  readonly maxPerTenant: number;
+  readonly maxTotal: number;
+}
+export interface EnqueueDeliveryLimits {
+  readonly maxPendingPerTenant?: number;
+  readonly maxPendingTotal?: number;
+}
+export interface SaveGraduatedPlanResult {
+  readonly inserted: boolean;
+  readonly record: StoredGraduatedPlanRecord;
+}
 
 export type WebhookDeliveryStatus = "pending" | "delivered" | "dead_letter";
 
@@ -100,12 +114,14 @@ export interface RescheduleDeliveryUpdate {
   readonly lastError: string;
   readonly lastStatus?: number;
   readonly nowMs?: number;
+  readonly claimOwner?: string;
 }
 export interface DeadLetterUpdate {
   readonly attempts: number;
   readonly lastError: string;
   readonly lastStatus?: number;
   readonly nowMs?: number;
+  readonly claimOwner?: string;
 }
 export interface ListDeadLettersOptions {
   readonly webhookId?: string;
@@ -117,17 +133,21 @@ export interface ControlStore {
   readonly kind: "memory" | "sqlite" | "postgres";
   /** Upsert by `id`; a row owned by another principal is never overwritten. */
   saveWebhook(record: StoredWebhookRecord): Promise<void>;
-  /** `undefined` lists every principal (startup hydration). Ordered by `createdAtMs`. */
+  /** Atomically checks per-tenant and global caps before inserting; returns `false` when full. */
+  saveWebhookIfUnderQuota(record: StoredWebhookRecord, limits: WebhookQuotaLimits): Promise<boolean>;
+  /** `undefined` lists every principal (decrypts secrets). Ordered by `createdAtMs`. */
   listWebhooks(principalId?: string): Promise<readonly StoredWebhookRecord[]>;
+  /** Metadata-only listing without decrypting secrets; safe for startup, GET, quota checks and enqueue. */
+  listWebhookMetas(principalId?: string): Promise<readonly StoredWebhookMeta[]>;
   getWebhook(principalId: string, webhookId: string): Promise<StoredWebhookRecord | null>;
   /** Also deletes every delivery (pending or dead-lettered) of that webhook. */
   deleteWebhook(principalId: string, webhookId: string): Promise<boolean>;
 
-  /** Insert; an existing `deliveryId` is left untouched (idempotent). */
-  enqueueDelivery(job: StoredWebhookDelivery): Promise<void>;
+  /** Insert if under optional pending caps; existing `deliveryId` is idempotent. Returns `false` if capped. */
+  enqueueDelivery(job: StoredWebhookDelivery, limits?: EnqueueDeliveryLimits): Promise<boolean>;
   /** Atomically claims pending rows due at `nowMs` whose claim is absent or expired. */
   claimDueDeliveries(options: ClaimDueDeliveriesOptions): Promise<readonly StoredWebhookDelivery[]>;
-  markDeliverySucceeded(deliveryId: string): Promise<void>;
+  markDeliverySucceeded(deliveryId: string, claimOwner?: string): Promise<void>;
   rescheduleDelivery(deliveryId: string, update: RescheduleDeliveryUpdate): Promise<void>;
   moveDeliveryToDlq(deliveryId: string, update: DeadLetterUpdate): Promise<void>;
   /** Newest first, strictly scoped to `principalId`. */
@@ -139,8 +159,8 @@ export interface ControlStore {
   retryDeadLetter(principalId: string, deliveryId: string, nowMs?: number): Promise<WebhookDeadLetter | null>;
   deleteDeadLetter(principalId: string, deliveryId: string): Promise<boolean>;
 
-  /** Upsert by `(principalId, planId)`. */
-  saveGraduatedPlan(record: StoredGraduatedPlanRecord): Promise<void>;
+  /** Insert-if-absent by `(principalId, planId)`; returns `{ inserted, record }` without wiping hits/quarantine. */
+  saveGraduatedPlan(record: StoredGraduatedPlanRecord): Promise<SaveGraduatedPlanResult>;
   listGraduatedPlans(principalId?: string): Promise<readonly StoredGraduatedPlanRecord[]>;
   getGraduatedPlan(principalId: string, planId: string): Promise<StoredGraduatedPlanRecord | null>;
   deleteGraduatedPlan(principalId: string, planId: string): Promise<boolean>;
@@ -159,8 +179,11 @@ export type ControlStoreConfig =
       readonly client: AuditSqlClient;
       readonly encryptionKey?: Uint8Array;
       readonly tablePrefix?: string;
+      /** Whether `close()` closes `client` (default `false`, preserving shared pools). */
+      readonly ownsClient?: boolean;
     };
 
+export const MAX_DEAD_LETTERS_PER_TENANT = 100;
 export const DEAD_LETTER_DEFAULT_LIMIT = 50;
 export const DEAD_LETTER_MAX_LIMIT = 200;
 export const deadLetterLimit = (limit: number | undefined): number =>
@@ -227,9 +250,13 @@ export function secretCipher(key: Uint8Array | undefined): SecretCipher | undefi
       return { secret: sealed.toString("base64"), iv: iv.toString("base64") };
     },
     open(secret, iv, aad) {
+      const ivBuf = Buffer.from(iv, "base64");
       const sealed = Buffer.from(secret, "base64");
+      if (ivBuf.byteLength !== 12 || sealed.byteLength < 16) {
+        throw new Error("control_store_secret_decrypt_failed");
+      }
       try {
-        const d = createDecipheriv("aes-256-gcm", k, Buffer.from(iv, "base64")).setAAD(Buffer.from(aad));
+        const d = createDecipheriv("aes-256-gcm", k, ivBuf).setAAD(Buffer.from(aad));
         d.setAuthTag(sealed.subarray(sealed.length - 16));
         return Buffer.concat([d.update(sealed.subarray(0, sealed.length - 16)), d.final()]).toString("utf8");
       } catch (error) {

@@ -46,10 +46,12 @@ async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 8000
   }
 }
 
-/** Postgres stand-in over SQLite: `$n` placeholders, async hops, a real advisory mutex, SQL recorded. */
+/** Postgres stand-in over SQLite: `$n` placeholders, async hops, SQL & advisory-lock tracking. */
 function fakePostgres() {
   const db = new Database(":memory:");
   const statements: string[] = [];
+  const advisoryLocks: string[] = [];
+  let closed = 0;
   let holder: object | undefined;
   let waiters: Array<() => void> = [];
   const hop = () => new Promise((r) => setTimeout(r, Math.random() * 2));
@@ -76,12 +78,15 @@ function fakePostgres() {
       return {
         async query(sql, params) {
           await hop();
-          if (sql === "BEGIN") return { rows: [] };
-          if (sql.startsWith("SELECT pg_advisory_xact_lock")) {
-            expect(params).toEqual([CONTROL_STORE_POSTGRES_ADVISORY_LOCK_KEY]);
+          if (sql === "BEGIN") {
             while (holder) await new Promise<void>((r) => waiters.push(r));
             holder = me;
             db.exec("BEGIN");
+            return { rows: [] };
+          }
+          if (sql.startsWith("SELECT pg_advisory_xact_lock")) {
+            expect(params).toEqual([CONTROL_STORE_POSTGRES_ADVISORY_LOCK_KEY]);
+            advisoryLocks.push(sql);
             return { rows: [] };
           }
           if (sql === "COMMIT" || sql === "ROLLBACK") {
@@ -89,7 +94,6 @@ function fakePostgres() {
             release(me);
             return { rows: [] };
           }
-          if (holder !== me) throw new Error(`statement outside the advisory lock: ${sql.slice(0, 40)}`);
           return run(sql, params) as never;
         },
         release() {
@@ -97,8 +101,11 @@ function fakePostgres() {
         },
       };
     },
+    async close() {
+      closed++;
+    },
   };
-  return { client, statements, db };
+  return { client, statements, advisoryLocks, db, getClosed: () => closed };
 }
 
 const delivery = (id: string, over: Partial<StoredWebhookDelivery> = {}): StoredWebhookDelivery => ({
@@ -205,7 +212,8 @@ async function exerciseContract(store: ControlStore) {
     createdAtMs: 1,
     updatedAtMs: 1,
   };
-  await store.saveGraduatedPlan(plan);
+  const firstSave = await store.saveGraduatedPlan(plan);
+  expect(firstSave.inserted).toBe(true);
   expect(await store.getGraduatedPlan("bob", "plan-1")).toBeNull();
   expect(await store.recordGraduatedPlanHit("bob", "plan-1")).toBe(0);
   const hits = await Promise.all(
@@ -213,6 +221,10 @@ async function exerciseContract(store: ControlStore) {
   );
   expect(hits.sort((a, b) => a - b)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
   await store.quarantineGraduatedPlan("alice", "plan-1", "schema_drift", 50);
+  // Concurrent or duplicate save must never overwrite digest, hits or quarantine_reason.
+  const dupSave = await store.saveGraduatedPlan({ ...plan, planDigest: "b".repeat(64), hits: 0 });
+  expect(dupSave.inserted).toBe(false);
+  expect(dupSave.record).toEqual({ ...plan, hits: 20, quarantineReason: "schema_drift", updatedAtMs: 50 });
   expect(await store.getGraduatedPlan("alice", "plan-1")).toEqual({
     ...plan,
     hits: 20,
@@ -273,10 +285,13 @@ describe("ControlStore implementations", () => {
     await swapped.close();
   });
 
-  test("postgres replicas never claim the same delivery twice", async () => {
-    const { client, statements } = fakePostgres();
+  test("postgres replicas never claim the same delivery twice, skip advisory locks at runtime, and preserve shared client", async () => {
+    const pg = fakePostgres();
+    const { client, statements, advisoryLocks } = pg;
     const replicas = ["a", "b", "c"].map(() => new PostgresControlStore({ client }));
     await replicas[0]?.saveWebhook(hook("hook-1"));
+    const locksAfterInit = advisoryLocks.length;
+    expect(locksAfterInit).toBeGreaterThanOrEqual(1);
     for (let i = 0; i < 60; i++) await replicas[i % 3]?.enqueueDelivery(delivery(`d${i}`));
     const claimed: string[] = [];
     await Promise.all(
@@ -296,6 +311,8 @@ describe("ControlStore implementations", () => {
     expect(claimed.length).toBe(60);
     expect(new Set(claimed).size).toBe(60);
     expect(statements.some((sql) => sql.includes("FOR UPDATE SKIP LOCKED"))).toBe(true);
+    // Runtime claims must NOT serialize on the global schema advisory lock.
+    expect(advisoryLocks.length).toBe(locksAfterInit + 2); // at most the other 2 replicas' init()
     const expired = await replicas[1]?.claimDueDeliveries({
       nowMs: 61_000,
       limit: 100,
@@ -303,6 +320,119 @@ describe("ControlStore implementations", () => {
       claimTtlMs: 1000,
     });
     expect(expired?.length).toBe(60);
+    // Closing without ownsClient: true never closes the caller's pool.
+    await replicas[0]?.close();
+    expect(pg.getClosed()).toBe(0);
+    const owning = new PostgresControlStore({ client, ownsClient: true });
+    await owning.close();
+    expect(pg.getClosed()).toBe(1);
+  });
+
+  test("enforces atomic webhook quota, pending/DLQ caps, claimOwner fencing, and corrupt-row isolation", async () => {
+    const dir = tempDir();
+    const dbPath = join(dir, "hardening.db");
+    const store = new SqliteControlStore(dbPath, { encryptionKey: KEY });
+
+    // Atomic webhook quota under concurrency (P1-2).
+    const attempts = await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        store.saveWebhookIfUnderQuota(hook(`h-${i}`), { maxPerTenant: 3, maxTotal: 4 }),
+      ),
+    );
+    expect(attempts.filter(Boolean).length).toBe(3);
+    expect(await store.saveWebhookIfUnderQuota(hook("bob-1", "bob"), { maxPerTenant: 3, maxTotal: 4 })).toBe(
+      true,
+    );
+    expect(await store.saveWebhookIfUnderQuota(hook("bob-2", "bob"), { maxPerTenant: 3, maxTotal: 4 })).toBe(
+      false,
+    );
+
+    // Pending cap & DLQ eviction beyond 100 per tenant (P1-1).
+    expect(
+      await store.enqueueDelivery(delivery("cap-1", { webhookId: "h-0" }), { maxPendingPerTenant: 2 }),
+    ).toBe(true);
+    expect(
+      await store.enqueueDelivery(delivery("cap-2", { webhookId: "h-0" }), { maxPendingPerTenant: 2 }),
+    ).toBe(true);
+    expect(
+      await store.enqueueDelivery(delivery("cap-3", { webhookId: "h-0" }), { maxPendingPerTenant: 2 }),
+    ).toBe(false);
+    // Idempotent duplicate deliveryId stays accepted.
+    expect(
+      await store.enqueueDelivery(delivery("cap-1", { webhookId: "h-0" }), { maxPendingPerTenant: 2 }),
+    ).toBe(true);
+
+    // claimOwner fencing prevents stale Replica A from touching Replica B's reclaimed delivery (P1-5).
+    const cA = await store.claimDueDeliveries({
+      nowMs: 1000,
+      limit: 1,
+      claimOwner: "rep-A",
+      claimTtlMs: 500,
+    });
+    expect(cA[0]?.deliveryId).toBe("cap-1");
+    const cB = await store.claimDueDeliveries({
+      nowMs: 2000,
+      limit: 1,
+      claimOwner: "rep-B",
+      claimTtlMs: 5000,
+    });
+    expect(cB[0]?.deliveryId).toBe("cap-1");
+    await store.moveDeliveryToDlq("cap-1", {
+      attempts: 3,
+      lastError: "http_500",
+      nowMs: 2500,
+      claimOwner: "rep-A",
+    });
+    await store.markDeliverySucceeded("cap-1", "rep-A");
+    expect(await store.listDeadLetters("alice")).toEqual([]);
+    // Replica B still owns and can settle it cleanly.
+    await store.markDeliverySucceeded("cap-1", "rep-B");
+    await store.markDeliverySucceeded("cap-2");
+
+    // DLQ retention caps at 100 per tenant (P1-1).
+    for (let i = 0; i < 105; i++) {
+      await store.enqueueDelivery(delivery(`dlq-${String(i).padStart(3, "0")}`, { webhookId: "h-0" }));
+      await store.moveDeliveryToDlq(`dlq-${String(i).padStart(3, "0")}`, {
+        attempts: 1,
+        lastError: "http_400",
+        nowMs: 10_000 + i,
+      });
+    }
+    const kept = await store.listDeadLetters("alice", { limit: 200 });
+    expect(kept.length).toBe(100);
+    expect(kept[0]?.deliveryId).toBe("dlq-104");
+    expect(kept.at(-1)?.deliveryId).toBe("dlq-005");
+    await store.close();
+
+    // Corrupt ciphertext on one row must NOT break hydrate, GET, POST, or healthy deliveries (P1-7).
+    const raw = new Database(dbPath);
+    raw.exec("UPDATE belljar_webhooks SET secret = 'AAAA', secret_iv = 'BBBB' WHERE id = 'h-0'");
+    raw.close();
+
+    const rx = receiver();
+    const reopened = new SqliteControlStore(dbPath, { encryptionKey: KEY });
+    const reg = new WebhookRegistry({
+      allowLoopbackWebhooks: true,
+      controlStore: reopened,
+      dlqPollIntervalMs: Number.NaN, // P2-16: NaN must not spin
+    });
+    try {
+      expect(await reg.hydrate()).toBe(4);
+      const listed = await call(reg, "alice", "GET", "/v1/webhooks");
+      expect(listed.status).toBe(200);
+      const healthyId = await register(reg, rx.url, ["recording.ready"]);
+      reg.emit("alice", "recording.ready", "lease-healthy");
+      await waitFor(() => rx.hits.length === 1);
+      expect(expectSigned(rx.hits[0] as never, "recording.ready").leaseId).toBe("lease-healthy");
+      await waitFor(async () =>
+        (await deadLetters(reg, "alice", "?webhookId=h-0")).some((d) => d.lastError === "secret_unreadable"),
+      );
+      expect(healthyId).toBeTruthy();
+    } finally {
+      await reg.close();
+      await reopened.close();
+      rx.stop();
+    }
   });
 });
 
@@ -602,5 +732,30 @@ describe("graduated-read auth binding", () => {
       policy: { ...sealed.policy, auth: { profileId: "theirs", cookieOrigins: [origin] } },
     };
     expect(decodeGraduatedReadPlan(tampered)).toEqual({ ok: false, reason: "plan_digest_mismatch" });
+    // P2-15: loopback hosts inside allowedOrigins (instead of allowLoopbackOrigins) are refused.
+    const loopbackInAllowed = sealGraduatedReadPlan({
+      ...body(undefined),
+      policy: {
+        allowedOrigins: ["http://127.0.0.1:9000"],
+        maxResponseBytes: 1024,
+        timeoutMs: 1000,
+        maxRedirects: 0,
+      },
+      steps: [
+        {
+          seq: 0,
+          urlTemplate: "http://127.0.0.1:9000/user/repos",
+          origin: "http://127.0.0.1:9000",
+          expectedStatus: 200,
+          expectedSchema: { type: "unknown" },
+          predicate: { nonEmptyArrayPath: "items" },
+          paramNames: [],
+        },
+      ],
+    });
+    expect(decodeGraduatedReadPlan(loopbackInAllowed)).toEqual({
+      ok: false,
+      reason: "invalid_policy_origins",
+    });
   });
 });

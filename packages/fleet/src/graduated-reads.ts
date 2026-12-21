@@ -165,17 +165,20 @@ export class FleetGraduatedReadService {
     return next.size > 0 ? next : undefined;
   }
 
+  #forget(tenantId: string, planId: string): void {
+    const plans = this.#tenants.get(tenantId);
+    plans?.delete(planId);
+    if (plans?.size === 0) this.#tenants.delete(tenantId);
+  }
+
   async #syncPlan(tenantId: string, planId: string): Promise<PlanEntry | undefined> {
     const row = await this.#options.controlStore?.getGraduatedPlan(tenantId, planId);
-    const plans = this.#tenants.get(tenantId);
-    if (!row) {
-      plans?.delete(planId);
-      if (plans?.size === 0) this.#tenants.delete(tenantId);
+    const entry = row ? this.#toEntry(row) : null;
+    if (!entry) {
+      this.#forget(tenantId, planId);
       return undefined;
     }
-    const entry = this.#toEntry(row);
-    if (!entry) return undefined;
-    const target = plans ?? new Map<string, PlanEntry>();
+    const target = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
     target.set(planId, entry);
     this.#tenants.set(tenantId, target);
     return entry;
@@ -184,7 +187,6 @@ export class FleetGraduatedReadService {
   get counters(): Readonly<Counters> {
     return { ...this.#counters };
   }
-
   get totalPlans(): number {
     let total = 0;
     for (const plans of this.#tenants.values()) total += plans.size;
@@ -249,8 +251,7 @@ export class FleetGraduatedReadService {
         const deleted = store
           ? await store.deleteGraduatedPlan(actor.principalId, route.planId)
           : Boolean(plans?.has(route.planId));
-        plans?.delete(route.planId);
-        if (plans?.size === 0) this.#tenants.delete(actor.principalId);
+        this.#forget(actor.principalId, route.planId);
         if (!deleted) {
           return errorResponse(404, "graduated_read_not_found", requestId, { reason: "plan_not_found" });
         }
@@ -282,6 +283,13 @@ export class FleetGraduatedReadService {
     }
   }
 
+  #conflict(requestId: string): Response {
+    return errorResponse(409, "graduated_read_conflict", requestId, {
+      reason: "plan_digest_conflict",
+      detail: "delete the plan before registering a requalified one",
+    });
+  }
+
   async #register(req: Request, actor: AuthenticatedPrincipal, requestId: string): Promise<Response> {
     const tenantId = actor.principalId;
     const body = await this.#readJson(req, requestId);
@@ -301,13 +309,9 @@ export class FleetGraduatedReadService {
       new Map<string, PlanEntry>();
     const existing = plans.get(plan.planId);
     if (existing) {
-      if (existing.plan.planDigest === plan.planDigest) {
-        return jsonResponse(200, { plan: summarizeGraduatedReadPlan(existing.plan, existing) }, requestId);
-      }
-      return errorResponse(409, "graduated_read_conflict", requestId, {
-        reason: "plan_digest_conflict",
-        detail: "delete the plan before registering a requalified one",
-      });
+      return existing.plan.planDigest === plan.planDigest
+        ? jsonResponse(200, { plan: summarizeGraduatedReadPlan(existing.plan, existing) }, requestId)
+        : this.#conflict(requestId);
     }
     let tenantBytes = 0;
     for (const p of plans.values()) tenantBytes += p.bytes;
@@ -322,11 +326,23 @@ export class FleetGraduatedReadService {
     if (store) {
       const { planId, planDigest } = plan;
       const base = { principalId: tenantId, planId, planJson, planDigest, auditEveryN, hits: 0 };
-      await store.saveGraduatedPlan({ ...base, createdAtMs: nowMs, updatedAtMs: nowMs });
+      const saved = await store.saveGraduatedPlan({ ...base, createdAtMs: nowMs, updatedAtMs: nowMs });
+      if (!saved.inserted) {
+        const kept = this.#toEntry(saved.record);
+        if (kept) {
+          const fresh = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
+          fresh.set(planId, kept);
+          this.#tenants.set(tenantId, fresh);
+        }
+        return saved.record.planDigest === planDigest && kept
+          ? jsonResponse(200, { plan: summarizeGraduatedReadPlan(kept.plan, kept) }, requestId)
+          : this.#conflict(requestId);
+      }
     }
     const entry: PlanEntry = { plan: structuredClone(plan), bytes: planBytes, auditEveryN, hits: 0 };
-    plans.set(plan.planId, entry);
-    this.#tenants.set(tenantId, plans);
+    const fresh = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
+    fresh.set(plan.planId, entry);
+    this.#tenants.set(tenantId, fresh);
     this.#counters.registered++;
     this.#options.auditService?.recordAsync({
       event: "graduated_read.registered",
@@ -396,8 +412,13 @@ export class FleetGraduatedReadService {
     };
     const meta = { planDigest: entry.plan.planDigest, durationMs: result.durationMs };
     if (result.ok) {
-      const persisted = store ? await store.recordGraduatedPlanHit(actor.principalId, entry.plan.planId) : 0;
-      entry.hits = persisted > 0 ? persisted : entry.hits + 1;
+      if (store) {
+        const persisted = await store.recordGraduatedPlanHit(actor.principalId, entry.plan.planId);
+        if (persisted > 0) entry.hits = persisted;
+        else this.#forget(actor.principalId, entry.plan.planId);
+      } else {
+        entry.hits += 1;
+      }
       this.#counters.executedOk++;
       const auditRequested = entry.auditEveryN > 0 && entry.hits % entry.auditEveryN === 0;
       this.#options.auditService?.recordAsync({

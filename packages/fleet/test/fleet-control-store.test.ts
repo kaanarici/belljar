@@ -596,4 +596,73 @@ describe("FleetRouter durable control store", () => {
     await router.close();
     expect(closed).toBe(0);
   });
+
+  test("allows DLQ retry without webhookPolicy and forwards controlEncryptionKey on FleetRouter", async () => {
+    const dir = makeTempDir();
+    const store = new SqliteControlStore(join(dir, "dlq-nopolicy.sqlite"));
+    const daemon = startFakeDaemon();
+    const key = randomBytes(32);
+    let hits = 0;
+    const sink = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        hits++;
+        return new Response(null, { status: 204 });
+      },
+    });
+    // Router configured WITHOUT webhookPolicy: POST /v1/webhooks is 403, but DLQ retry must work (P2-14).
+    const router = createFleetRouterServer({
+      nodes: [{ nodeId: "node-1", origin: daemon.server.url.origin, capacityKey: "fixture" }],
+      authTokens: AUTH_TOKENS,
+      intentsDbPath: ":memory:",
+      routeSecret: ROUTE_SECRET,
+      pollIntervalMs: 60_000,
+      allowLoopbackWebhooks: true,
+      controlStore: store,
+      controlEncryptionKey: key,
+      dlqPollIntervalMs: 15,
+    });
+    try {
+      await router.router.ready();
+      const createDenied = await api(router.origin, "POST", "/v1/webhooks", KEY_A, {
+        url: sink.url.href,
+        events: ["lease.created"],
+      });
+      expect(createDenied.status).toBe(403);
+      // Seed an existing webhook and dead-letter delivery in the shared store.
+      await store.saveWebhook({
+        id: "wh-seeded",
+        principalId: "tenant-a",
+        url: sink.url.href,
+        events: ["lease.created"],
+        secret: "seeded-secret-0123456789abcdef",
+        createdAtMs: Date.now(),
+      });
+      await store.enqueueDelivery({
+        deliveryId: "dlq-retry-1",
+        webhookId: "wh-seeded",
+        principalId: "tenant-a",
+        event: "lease.created",
+        leaseId: "lease-1",
+        occurredAtMs: Date.now(),
+        payloadJson: JSON.stringify({ event: "lease.created", deliveryId: "dlq-retry-1" }),
+        status: "pending",
+        attempts: 0,
+        maxAttempts: 1,
+        nextAttemptAtMs: Date.now() + 60_000,
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+      });
+      await store.moveDeliveryToDlq("dlq-retry-1", { attempts: 1, lastError: "http_500" });
+      const retry = await api(router.origin, "POST", "/v1/webhooks/dlq/dlq-retry-1/retry", KEY_A);
+      expect(retry.status).toBe(202);
+      await waitFor(() => hits === 1);
+    } finally {
+      await router.close();
+      await store.close();
+      await daemon.server.stop(true);
+      await sink.stop(true);
+    }
+  });
 });
