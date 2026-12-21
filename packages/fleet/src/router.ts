@@ -120,7 +120,7 @@ export class FleetRouter {
           principalId: info.principalId,
           resourceId: info.webhookId,
           outcome: "ok",
-          ...(info.url ? { meta: { url: info.url } } : {}),
+          ...(info.url ? { meta: { origin: info.url } } : {}),
         });
         options.onMutation?.(event, info);
       },

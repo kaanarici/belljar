@@ -47,6 +47,8 @@ function secretSteps(request: OpRequest): string[] {
   return steps.flatMap((s) => (typeof s?.secret === "string" ? [s.secret] : []));
 }
 
+const MAX_EGRESS_SEEN_PER_LEASE = 4096;
+
 /** One per node. Every hook is fire-and-forget and never throws into the request path. */
 export class DaemonAudit {
   private readonly retiredSeen = new WeakSet<AuditedLease>();
@@ -96,6 +98,10 @@ export class DaemonAudit {
     for (const r of receipts) {
       const key = `${r.requestId}:${r.startedAtMs}`;
       if (!isPolicyBlock(r) || seen.has(key)) continue;
+      if (seen.size >= MAX_EGRESS_SEEN_PER_LEASE) {
+        const oldest = seen.values().next().value;
+        if (oldest !== undefined) seen.delete(oldest);
+      }
       seen.add(key);
       const exfil = r.blockedReason?.startsWith("exfiltration") === true;
       this.record({
@@ -152,10 +158,9 @@ export class DaemonAudit {
       },
     });
 
-  /** Chains the caller's `onMutation` and records `webhook.created` / `webhook.deleted` (origin only). */
+  /** Records `webhook.created` / `webhook.deleted` (origin only) before chaining the caller's `onMutation`. */
   webhookHook(caller?: WebhookOptions["onMutation"]): NonNullable<WebhookOptions["onMutation"]> {
     return (event, info) => {
-      caller?.(event, info);
       this.record({
         event,
         principalId: info.principalId,
@@ -163,6 +168,7 @@ export class DaemonAudit {
         outcome: "ok",
         ...(info.url ? { meta: { origin: info.url } } : {}),
       });
+      caller?.(event, info);
     };
   }
 }

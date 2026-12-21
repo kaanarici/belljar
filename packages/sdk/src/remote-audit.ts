@@ -133,28 +133,34 @@ export class RemoteAuditClient {
   private readonly origin: string;
   private readonly apiKey: string | undefined;
   private readonly adminToken: string | undefined;
+  private readonly timeoutMs: number;
   private readonly fetchImpl: typeof globalThis.fetch;
 
-  constructor(options: RemoteAuditClientOptions) {
+  constructor(options: RemoteAuditClientOptions & { readonly timeoutMs?: number }) {
     this.origin = validateRemoteEndpointUrl(options.endpoint, options.allowInsecureLoopback ?? true).origin;
     this.apiKey = options.apiKey?.trim() || undefined;
     this.adminToken = options.adminToken?.trim() || undefined;
+    this.timeoutMs =
+      options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : 30_000;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
-  private bearer(overrideToken: string | undefined, missingReason: string): string {
-    const token = overrideToken?.trim() || this.adminToken || this.apiKey;
+  private bearer(overrideToken: string | undefined, missingReason: string, adminOnly: boolean): string {
+    const token = overrideToken?.trim() || this.adminToken || (adminOnly ? undefined : this.apiKey);
     if (!token) throw new RemoteHttpError({ status: 401, code: "unauthorized", reason: missingReason });
     return token;
   }
 
   /** Lists audit events matching `query` via `GET /v1/audit` (tenant-scoped unless admin token is used). */
   async listAuditEvents(query?: AuditQuery & { adminToken?: string }): Promise<AuditQueryPage> {
-    const token = this.bearer(query?.adminToken, "missing_credential");
+    const token = this.bearer(query?.adminToken, "missing_credential", false);
     const qs = buildAuditQueryString(query);
     const res = await this.fetchImpl(`${this.origin}/v1/audit${qs}`, {
       method: "GET",
       redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs),
       headers: { authorization: `Bearer ${token}` },
     });
     if (!res.ok) throw await failure(res);
@@ -163,10 +169,11 @@ export class RemoteAuditClient {
 
   /** Exports contiguous audit events via `POST /v1/audit/export` (requires admin credential). */
   async exportAuditLogs(options?: AuditExportRequest & { adminToken?: string }): Promise<AuditExportReply> {
-    const token = this.bearer(options?.adminToken, "missing_admin_credential");
+    const token = this.bearer(options?.adminToken, "missing_admin_credential", true);
     const res = await this.fetchImpl(`${this.origin}/v1/audit/export`, {
       method: "POST",
       redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs),
       headers: {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",

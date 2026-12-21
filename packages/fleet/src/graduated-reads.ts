@@ -321,7 +321,7 @@ export class FleetGraduatedReadService {
         principalId: actor.principalId,
         ...credential,
         resourceId: entry.plan.planId,
-        outcome: "error",
+        outcome: "denied",
         reason: result.reason,
         meta: { planDigest: entry.plan.planDigest, durationMs: result.durationMs },
       });

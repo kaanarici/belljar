@@ -79,7 +79,8 @@ export type AuditEventBody = Omit<AuditEvent, "seq" | "prevHash" | "hash">;
 
 const SECRET_KEY_RE =
   /secret|password|passwd|token|cookie|authorization|api.?key|private.?key|bearer|credential|ciphertext|master.?key|passphrase/i;
-const SECRET_VALUE_RE = /belljar_(?:sk|adm|cap|svc)_|Bearer\s+\S+|Basic\s+\S+|-----BEGIN\s+[A-Z ]+-----/i;
+const SECRET_VALUE_RE =
+  /belljar_(?:sk|adm|cap|svc|g1|t1|local)_|Bearer\s+\S+|Basic\s+\S+|-----BEGIN\s+[A-Z ]+-----|:[/]{2}[^\s/@]{1,128}@/i;
 // Strip C0/C1 control characters, including CR, LF and TAB.
 const CONTROL_RE = /\p{Cc}+/gu;
 const META_KEY_RE = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -226,11 +227,18 @@ export function decodeAuditExportManifest(raw: unknown): AuditExportManifest | n
   return m as unknown as AuditExportManifest;
 }
 
-const safeNodeId = (nodeId: string) =>
-  nodeId
-    .replace(/[^A-Za-z0-9._-]/g, "_")
-    .replace(/^\.+/, "_")
-    .slice(0, 64) || "node";
+const CLEAN_NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
+
+function safeNodeId(nodeId: string): string {
+  if (CLEAN_NODE_ID_RE.test(nodeId)) return nodeId;
+  const base =
+    nodeId
+      .replace(/[^A-Za-z0-9._-]/g, "_")
+      .replace(/^\.+/, "_")
+      .slice(0, 48) || "node";
+  const suffix = createHash("sha256").update(nodeId).digest("hex").slice(0, 12);
+  return `${base}-${suffix}`;
+}
 
 function datePath(dateUtc: Date | number): string {
   const d = new Date(dateUtc);
@@ -238,36 +246,57 @@ function datePath(dateUtc: Date | number): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getUTCFullYear()}/${pad(d.getUTCMonth() + 1)}/${pad(d.getUTCDate())}`;
 }
-const exportBase = (dateUtc: Date | number, nodeId: string, fromSeq: number, toSeq: number) =>
-  `audit/${datePath(dateUtc)}/${safeNodeId(nodeId)}-${fromSeq}-${toSeq}`;
+const exportBase = (
+  dateUtc: Date | number,
+  nodeId: string,
+  fromSeq: number,
+  toSeq: number,
+  anchor?: string,
+) => {
+  const tag = anchor ? `-${anchor.slice(0, 12)}` : "";
+  return `audit/${datePath(dateUtc)}/${safeNodeId(nodeId)}-${fromSeq}-${toSeq}${tag}`;
+};
 
-export const auditExportArchiveKey = (date: Date | number, nodeId: string, fromSeq: number, toSeq: number) =>
-  `${exportBase(date, nodeId, fromSeq, toSeq)}.jsonl.gz`;
-export const auditExportManifestKey = (date: Date | number, nodeId: string, fromSeq: number, toSeq: number) =>
-  `${exportBase(date, nodeId, fromSeq, toSeq)}.manifest.json`;
+export const auditExportArchiveKey = (
+  date: Date | number,
+  nodeId: string,
+  fromSeq: number,
+  toSeq: number,
+  anchor?: string,
+) => `${exportBase(date, nodeId, fromSeq, toSeq, anchor)}.jsonl.gz`;
+export const auditExportManifestKey = (
+  date: Date | number,
+  nodeId: string,
+  fromSeq: number,
+  toSeq: number,
+  anchor?: string,
+) => `${exportBase(date, nodeId, fromSeq, toSeq, anchor)}.manifest.json`;
 export const auditWatermarkKey = (nodeId: string) => `audit/_watermark/${safeNodeId(nodeId)}.json`;
 
-const MAX_ARCHIVE_INFLATED_BYTES = 512 * 1024 * 1024;
+export const DEFAULT_MAX_ARCHIVE_INFLATED_BYTES = 64 * 1024 * 1024;
 
 export type AuditArchiveVerificationResult =
   | { ok: true; count: number; fromSeq: number; toSeq: number; events: readonly AuditEvent[] }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; index?: number; seq?: number };
 
 /** Gunzips and checks an export archive (and its manifest when given). Never throws. */
 export function verifyAuditExportArchive(
   gzipBytes: Uint8Array,
   manifest?: AuditExportManifest,
+  options: { maxInflatedBytes?: number } = {},
 ): AuditArchiveVerificationResult {
-  const fail = (reason: string) => ({ ok: false, reason }) as const;
+  const fail = (reason: string, extra?: { index?: number; seq?: number }) =>
+    ({ ok: false, reason, ...extra }) as const;
   if (manifest !== undefined) {
     if (!decodeAuditExportManifest(manifest)) return fail("invalid_manifest");
     if (gzipBytes.byteLength !== manifest.archiveBytes) return fail("archive_bytes_mismatch");
     if (createHash("sha256").update(gzipBytes).digest("hex") !== manifest.archiveSha256)
       return fail("archive_sha256_mismatch");
   }
+  const maxOutputLength = options.maxInflatedBytes ?? DEFAULT_MAX_ARCHIVE_INFLATED_BYTES;
   let text: string;
   try {
-    const inflated = gunzipSync(gzipBytes, { maxOutputLength: MAX_ARCHIVE_INFLATED_BYTES });
+    const inflated = gunzipSync(gzipBytes, { maxOutputLength });
     text = new TextDecoder("utf-8", { fatal: true }).decode(inflated);
   } catch (error) {
     return fail(`archive_unreadable:${error instanceof Error ? error.message.slice(0, 64) : "unknown"}`);
@@ -278,15 +307,25 @@ export function verifyAuditExportArchive(
     try {
       events.push(JSON.parse(lines[i] ?? "") as AuditEvent);
     } catch {
-      return fail(`invalid_json_line:${i + 1}`);
+      return fail(`invalid_json_line:${i + 1}`, { index: i });
     }
   }
   if (!events.length) return fail("empty_archive");
-  const chain = verifyAuditChain(events, {
-    requireContiguous: true,
-    ...(manifest ? { expectedFirstPrevHash: manifest.firstPrevHash } : {}),
-  });
-  if (!chain.ok) return fail(`chain_${chain.reason}:${chain.index}`);
+  let chain: AuditChainVerificationResult;
+  try {
+    chain = verifyAuditChain(events, {
+      requireContiguous: true,
+      ...(manifest ? { expectedFirstPrevHash: manifest.firstPrevHash } : {}),
+    });
+  } catch (error) {
+    return fail(`chain_error:${error instanceof Error ? error.message.slice(0, 64) : "unknown"}`);
+  }
+  if (!chain.ok) {
+    return fail(`chain_${chain.reason}:${chain.index}`, {
+      index: chain.index,
+      ...(chain.seq !== undefined ? { seq: chain.seq } : {}),
+    });
+  }
   if (manifest) {
     if (chain.count !== manifest.count) return fail("count_mismatch");
     if (chain.firstSeq !== manifest.fromSeq || chain.lastSeq !== manifest.toSeq)

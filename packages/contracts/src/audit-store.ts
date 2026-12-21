@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Append-only hash-chained audit stores (memory, SQLite, Postgres) and the access-denial audit bridge.
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { chmodSync, existsSync, mkdirSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { debuglog } from "node:util";
 import { AccessAuditLog, type AccessAuditRecord, type AccessAuditSink } from "./access-audit.ts";
@@ -222,19 +222,36 @@ const lastOf = (row: Record<string, unknown> | undefined) =>
 export class SqliteAuditStore implements AuditStore {
   readonly kind = "sqlite" as const;
   private readonly db: Database;
+  private readonly diskPath: string | undefined;
+  private sidecarsHardened = false;
   private static readonly TABLE = "audit_events";
 
   constructor(path: string) {
     const disk = path !== ":memory:";
-    const created = disk && !existsSync(path);
-    if (disk) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    this.diskPath = disk ? path : undefined;
+    if (disk) {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      closeSync(openSync(path, "a", 0o600));
+      chmodSync(path, 0o600);
+    }
     this.db = new Database(path, { create: true });
-    if (created) chmodSync(path, 0o600);
     this.db.exec("PRAGMA busy_timeout = 5000");
     if (disk) this.db.exec("PRAGMA journal_mode = WAL");
     this.db.exec(tableSql(SqliteAuditStore.TABLE));
     for (const sql of indexSql(SqliteAuditStore.TABLE)) this.db.exec(sql);
-    for (const side of [`${path}-wal`, `${path}-shm`]) if (disk && existsSync(side)) chmodSync(side, 0o600);
+    this.hardenSidecars();
+  }
+
+  private hardenSidecars(): void {
+    if (!this.diskPath) return;
+    let present = 0;
+    for (const side of [`${this.diskPath}-wal`, `${this.diskPath}-shm`]) {
+      if (existsSync(side)) {
+        chmodSync(side, 0o600);
+        present += 1;
+      }
+    }
+    if (present === 2) this.sidecarsHardened = true;
   }
 
   async append(input: AuditEventInput): Promise<AuditEvent> {
@@ -246,9 +263,14 @@ export class SqliteAuditStore implements AuditStore {
       const event = sealAuditEvent(body, prev);
       this.db.query(INSERT_SQL(t, () => "?")).run(...(params(event) as SQLQueryBindings[]));
       this.db.exec("COMMIT");
+      if (!this.sidecarsHardened) this.hardenSidecars();
       return event;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      try {
+        this.db.exec("ROLLBACK");
+      } catch (rbErr) {
+        log(`audit sqlite: rollback failed after append error: ${String(rbErr)}`);
+      }
       throw error;
     }
   }

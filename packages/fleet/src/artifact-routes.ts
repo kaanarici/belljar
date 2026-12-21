@@ -60,16 +60,16 @@ export function serveFleetWorkspaceRoute(
   const principalId = authenticate(extractBearer(req))?.principalId;
   const onAudit: Parameters<typeof ArtifactHttp.serveWorkspaceRoute>[5] = auditService
     ? (event, info) => {
-        const meta: Record<string, string | number> = {};
-        if (info.filename !== undefined) meta.filename = info.filename;
-        if (info.bytes !== undefined) meta.bytes = info.bytes;
-        if (info.deletedFiles !== undefined) meta.deletedFiles = info.deletedFiles;
         auditService.recordAsync({
           event,
           principalId: info.principalId,
-          resourceId: info.workspaceId,
+          resourceId: info.filename ? `${info.workspaceId}/${info.filename}` : info.workspaceId,
           outcome: "ok",
-          ...(Object.keys(meta).length > 0 ? { meta } : {}),
+          meta: {
+            workspaceId: info.workspaceId,
+            ...(info.bytes !== undefined ? { bytes: info.bytes } : {}),
+            ...(info.deletedFiles !== undefined ? { deletedFiles: info.deletedFiles } : {}),
+          },
         });
       }
     : undefined;

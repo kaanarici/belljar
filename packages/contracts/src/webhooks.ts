@@ -140,7 +140,9 @@ export async function resolveSafeWebhookTarget(
   raw: string,
   allowLoopback: boolean,
 ): Promise<ResolvedWebhookTarget | undefined> {
-  const target = new URL(raw);
+  if (raw.length > 2048 || /[\s\\#]/.test(raw)) return;
+  const target = URL.parse(raw);
+  if (!target || target.username || target.password) return;
   const host = target.hostname.replace(/^\[|\]$/g, "");
   const local = allowLoopback && isLoopbackHost(host);
   if (target.protocol !== "https:" && !(local && target.protocol === "http:")) return;
@@ -181,7 +183,14 @@ export async function deliverSignedWebhook(delivery: SignedWebhookDelivery): Pro
   const { target, secret, body, signal } = delivery;
   const send = delivery.fetch ?? fetch;
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt) await delay(100 * 2 ** (attempt - 1), undefined, { signal });
+    if (attempt) {
+      try {
+        await delay(100 * 2 ** (attempt - 1), undefined, { signal });
+      } catch (error) {
+        if (signal.aborted) return;
+        throw error;
+      }
+    }
     if (signal.aborted) return;
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), delivery.timeoutMs);

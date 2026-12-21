@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // FleetRouter `/v1/audit`, `/v1/audit/export`, admin drain audit wiring, and CLI audit service opening.
+import { debuglog } from "node:util";
 import {
   type AccessAuditLog,
   type ArtifactStore,
@@ -106,7 +107,9 @@ export function isAuditRoute(path: string): boolean {
   return path === HTTP_V1_ROUTES.audit || path === HTTP_V1_ROUTES.auditExport;
 }
 
-export function serveFleetAuditRoute(
+const log = debuglog("belljar");
+
+export async function serveFleetAuditRoute(
   req: Request,
   url: URL,
   audit: ResolvedRouterAudit,
@@ -117,21 +120,43 @@ export function serveFleetAuditRoute(
 ): Promise<Response> {
   if (publicOrigin && !isAllowedRouterOrigin(req, publicOrigin)) {
     audit.denyAnon("origin_not_allowed", "forbidden");
-    return Promise.resolve(
-      makeRouterError(403, "forbidden", requestId, { reason: "origin_not_allowed", retryable: false }),
-    );
+    return makeRouterError(403, "forbidden", requestId, { reason: "origin_not_allowed", retryable: false });
   }
   audit.accessLog.flush(Date.now(), false);
   const bearer = extractBearer(req);
   const isAdmin = admin.verify(bearer);
   const actor = authenticateApiKey(bearer);
-  return AuditHttp.serveAuditRoute(req, url, {
+  const response = await AuditHttp.serveAuditRoute(req, url, {
     service: audit.service,
     principalId: actor?.principalId,
     isAdmin,
     adminConfigured: admin.enabled,
     requestId,
   });
+  if (response.status === 401 || response.status === 403) {
+    const body = (await response
+      .clone()
+      .json()
+      .catch((error: unknown) => {
+        log(`fleet audit: unreadable error body (${response.status}): ${String(error)}`);
+        return undefined;
+      })) as { error?: { code?: string; reason?: string } } | undefined;
+    const code = body?.error?.code ?? (response.status === 401 ? "unauthorized" : "forbidden");
+    const reason = body?.error?.reason ?? (bearer ? "invalid_api_key" : "missing_credentials");
+    if (actor) {
+      audit.accessLog.recordAuthenticatedDenial({
+        principalId: actor.principalId,
+        ...(actor.credentialId ? { credentialId: actor.credentialId } : {}),
+        op: `${req.method} ${url.pathname}`,
+        code,
+        reason,
+        status: response.status,
+      });
+    } else {
+      audit.denyAnon(bearer ? reason : "missing_credentials", code);
+    }
+  }
+  return response;
 }
 
 export function handleAdminDrain(
@@ -167,32 +192,14 @@ export async function openRouterAuditService(
   },
 ): Promise<{ ok: true; service: AuditService } | { ok: false; error: string }> {
   const settings: AuditSettings = AuditCli.readSettings(values, env);
-  if (ctx.postgresClient && !settings["audit-db"]) {
-    const rawInterval = settings["audit-export-interval-ms"];
-    let exportIntervalMs: number | undefined;
-    if (rawInterval !== undefined) {
-      exportIntervalMs = /^\d{1,10}$/.test(rawInterval) ? Number(rawInterval) : Number.NaN;
-      if (!(exportIntervalMs >= 1000)) {
-        return { ok: false, error: "--audit-export-interval-ms must be >= 1000" };
-      }
-      if (!ctx.artifactStore) {
-        return { ok: false, error: "--audit-export-interval-ms needs an artifact store" };
-      }
-    }
-    const { "audit-export-interval-ms": _, ...siemSettings } = settings;
-    const opened = await AuditCli.openService(siemSettings, env, ctx);
-    if (!opened.ok) return opened;
-    return {
-      ok: true,
-      service: new AuditService({
-        nodeId: ctx.nodeId,
-        store: new PostgresAuditStore({ client: ctx.postgresClient }),
-        ownsStore: false,
-        ...(ctx.artifactStore ? { artifactStore: ctx.artifactStore } : {}),
-        ...(opened.service.siem ? { siem: opened.service.siem } : {}),
-        ...(exportIntervalMs !== undefined ? { exportIntervalMs } : {}),
-      }),
-    };
-  }
-  return AuditCli.openService(settings, env, ctx);
+  const pgStore =
+    ctx.postgresClient && !settings["audit-db"]
+      ? new PostgresAuditStore({ client: ctx.postgresClient })
+      : undefined;
+  return AuditCli.openService(settings, env, {
+    nodeId: ctx.nodeId,
+    ...(ctx.artifactStore ? { artifactStore: ctx.artifactStore } : {}),
+    ...(ctx.allowLoopbackWebhooks ? { allowLoopbackWebhooks: true } : {}),
+    ...(pgStore ? { store: pgStore, ownsStore: false } : {}),
+  });
 }

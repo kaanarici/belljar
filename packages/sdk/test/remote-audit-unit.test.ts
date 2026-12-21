@@ -134,6 +134,7 @@ describe("RemoteAuditClient and BelljarBrowser audit API (no Chrome)", () => {
       await expect(browser.exportAuditLogs()).rejects.toMatchObject({
         status: 401,
         code: "unauthorized",
+        reason: "missing_admin_credential",
       });
 
       const reply = await browser.exportAuditLogs({ adminToken: ADMIN_TOKEN, fromSeq: 1, maxEvents: 100 });

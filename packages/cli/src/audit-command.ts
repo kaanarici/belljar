@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // `belljar audit ls|export|verify`: query, export, or offline-verify tamper-evident audit logs.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { debuglog } from "node:util";
-import { gunzipSync } from "node:zlib";
+import { readFileSync, statSync } from "node:fs";
+import { readSecretFile } from "@belljar/contracts";
 import {
   AUDIT_EXPORT_MAX_EVENTS,
   AUDIT_QUERY_MAX_LIMIT,
@@ -31,8 +30,8 @@ import {
 } from "./args.ts";
 import { EXIT_ERROR, EXIT_OK, EXIT_UNAUTHORIZED_OR_REFUSED } from "./browse-state.ts";
 
-const log = debuglog("belljar");
-const MAX_VERIFY_INFLATED_BYTES = 512 * 1024 * 1024;
+const MAX_ARCHIVE_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_MANIFEST_FILE_BYTES = 64 * 1024;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
 
 const SPEC: CliCommandSpec = {
@@ -43,7 +42,9 @@ const SPEC: CliCommandSpec = {
   options: {
     daemon: option("<url>", "Remote daemon or router URL (or BELLJAR_DAEMON_URL)"),
     "api-key": option("<key>", "Tenant API key for ls (or BELLJAR_API_KEY)"),
+    "api-key-file": option("<file>", "0600 file containing tenant API key"),
     "admin-token": option("<token>", "Admin bearer token for ls/export (or BELLJAR_ADMIN_TOKEN)"),
+    "admin-token-file": option("<file>", "0600 file containing admin bearer token"),
     event: option("<type>", "ls: filter by audit event type"),
     lease: option("<id>", "ls: filter by lease ID"),
     principal: option("<id>", "ls: filter by principal ID"),
@@ -113,33 +114,45 @@ function formatEventsTable(events: readonly AuditEvent[]): string {
   return [fmt(header), ...rows.map(fmt)].join("\n");
 }
 
-function inspectChainFailure(bytes: Uint8Array, reason: string): { index?: number; seq?: number } {
-  const match = /^chain_[^:]+:(\d+)$/.exec(reason);
-  if (!match) return {};
-  const index = Number(match[1]);
-  try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(
-      gunzipSync(bytes, { maxOutputLength: MAX_VERIFY_INFLATED_BYTES }),
-    );
-    const line = text.split("\n").filter((l) => l.trim() !== "")[index];
-    if (line !== undefined) {
-      const seq = (JSON.parse(line) as { seq?: unknown }).seq;
-      if (typeof seq === "number" && Number.isSafeInteger(seq)) return { index, seq };
+function resolveSecret(
+  fileFlag: string | undefined,
+  rawFlag: string | undefined,
+  envVal: string | undefined,
+  label: string,
+): { ok: true; value?: string } | { ok: false; error: string } {
+  if (fileFlag) {
+    try {
+      return { ok: true, value: readSecretFile(fileFlag, { label }) };
+    } catch (error) {
+      return { ok: false, error: `${label}: ${error instanceof Error ? error.message : String(error)}` };
     }
-  } catch (error) {
-    log(`audit verify: could not inspect failed chain line ${index}: ${String(error)}`);
   }
-  return { index };
+  return { ok: true, value: rawFlag ?? envVal };
 }
 
 function resolveRemote(values: Values, env: Env, requireAdmin: boolean): RemoteAuditClient | string {
   const daemon = getTrimmedString(values.daemon) ?? getTrimmedString(env.BELLJAR_DAEMON_URL);
   if (!daemon) return "Missing --daemon (or BELLJAR_DAEMON_URL)";
-  const adminToken = getTrimmedString(values["admin-token"]) ?? getTrimmedString(env.BELLJAR_ADMIN_TOKEN);
-  const apiKey = getTrimmedString(values["api-key"]) ?? getTrimmedString(env.BELLJAR_API_KEY);
-  if (requireAdmin && !adminToken) return "Missing --admin-token (or BELLJAR_ADMIN_TOKEN)";
+  const adminRes = resolveSecret(
+    getTrimmedString(values["admin-token-file"]),
+    getTrimmedString(values["admin-token"]),
+    getTrimmedString(env.BELLJAR_ADMIN_TOKEN),
+    "Admin token",
+  );
+  if (!adminRes.ok) return adminRes.error;
+  const keyRes = resolveSecret(
+    getTrimmedString(values["api-key-file"]),
+    getTrimmedString(values["api-key"]),
+    getTrimmedString(env.BELLJAR_API_KEY),
+    "API key",
+  );
+  if (!keyRes.ok) return keyRes.error;
+  const adminToken = adminRes.value;
+  const apiKey = keyRes.value;
+  if (requireAdmin && !adminToken)
+    return "Missing --admin-token (or --admin-token-file / BELLJAR_ADMIN_TOKEN)";
   if (!adminToken && !apiKey)
-    return "Missing --admin-token or --api-key (or BELLJAR_ADMIN_TOKEN / BELLJAR_API_KEY)";
+    return "Missing --admin-token or --api-key (or --*-file / BELLJAR_ADMIN_TOKEN / BELLJAR_API_KEY)";
   return new RemoteAuditClient({
     endpoint: daemon,
     ...(requireAdmin
@@ -202,6 +215,8 @@ async function runExport(values: Values, env: Env, jsonOnly: boolean): Promise<n
 function loadManifest(path: string): AuditExportManifest | string {
   let raw: unknown;
   try {
+    if (statSync(path).size > MAX_MANIFEST_FILE_BYTES)
+      return `Manifest exceeds ${MAX_MANIFEST_FILE_BYTES} bytes: ${path}`;
     raw = JSON.parse(readFileSync(path, "utf8"));
   } catch (error) {
     return `Cannot read manifest ${path}: ${String(error)}`;
@@ -212,6 +227,14 @@ function loadManifest(path: string): AuditExportManifest | string {
 function runVerify(archivePath: string, values: Values, jsonOnly: boolean): number {
   let bytes: Uint8Array;
   try {
+    if (statSync(archivePath).size > MAX_ARCHIVE_FILE_BYTES) {
+      return emitError(
+        jsonOnly,
+        "payload_too_large",
+        `Archive exceeds ${MAX_ARCHIVE_FILE_BYTES} bytes`,
+        EXIT_ERROR,
+      );
+    }
     bytes = readFileSync(archivePath);
   } catch (error) {
     return emitError(jsonOnly, "io_error", `Cannot read ${archivePath}: ${String(error)}`, EXIT_ERROR);
@@ -229,10 +252,9 @@ function runVerify(archivePath: string, values: Values, jsonOnly: boolean): numb
     emitOutput(jsonOnly, out, msg);
     return EXIT_OK;
   }
-  const d = inspectChainFailure(bytes, result.reason);
   const meta = {
-    ...(d.index !== undefined ? { index: d.index } : {}),
-    ...(d.seq !== undefined ? { seq: d.seq } : {}),
+    ...(result.index !== undefined ? { index: result.index } : {}),
+    ...(result.seq !== undefined ? { seq: result.seq } : {}),
   };
   const detail = Object.entries({ ...meta, reason: result.reason }).map(([k, v]) => `${k}=${v}`);
   emitOutput(jsonOnly, { ok: false, reason: result.reason, ...meta }, undefined);

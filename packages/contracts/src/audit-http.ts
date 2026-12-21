@@ -46,7 +46,13 @@ type OpenResult = { ok: true; service: AuditService } | { ok: false; error: stri
 async function openService(
   settings: AuditSettings,
   env: Readonly<Record<string, string | undefined>>,
-  ctx: { nodeId: string; artifactStore?: ArtifactStore; allowLoopbackWebhooks?: boolean },
+  ctx: {
+    nodeId: string;
+    artifactStore?: ArtifactStore;
+    allowLoopbackWebhooks?: boolean;
+    store?: AuditStore;
+    ownsStore?: boolean;
+  },
 ): Promise<OpenResult> {
   const url = settings["audit-siem-url"];
   const secretFile = settings["audit-siem-secret-file"];
@@ -84,15 +90,22 @@ async function openService(
   }
   const db = settings["audit-db"];
   let store: AuditStore;
-  try {
-    store = createAuditStore(db && db !== ":memory:" ? { kind: "sqlite", path: db } : { kind: "memory" });
-  } catch (error) {
-    return { ok: false, error: `audit store: ${error instanceof Error ? error.message : String(error)}` };
+  let ownsStore = ctx.ownsStore ?? true;
+  if (ctx.store && !db) {
+    store = ctx.store;
+    ownsStore = ctx.ownsStore ?? false;
+  } else {
+    try {
+      store = createAuditStore(db && db !== ":memory:" ? { kind: "sqlite", path: db } : { kind: "memory" });
+      ownsStore = true;
+    } catch (error) {
+      return { ok: false, error: `audit store: ${error instanceof Error ? error.message : String(error)}` };
+    }
   }
   const service = new AuditService({
     nodeId: ctx.nodeId,
     store,
-    ownsStore: true,
+    ownsStore,
     ...(ctx.artifactStore ? { artifactStore: ctx.artifactStore } : {}),
     ...(siem ? { siem } : {}),
     ...(exportIntervalMs !== undefined ? { exportIntervalMs } : {}),

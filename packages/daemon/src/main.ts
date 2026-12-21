@@ -89,8 +89,10 @@ function selfDaemonCommand(): string[] {
 }
 
 /** Flags an owner needs to serve its lease exactly as this daemon would. */
-function ownerArgs(cfg: ParsedDaemonCliConfig): string[] {
+function ownerArgs(cfg: ParsedDaemonCliConfig, nodeId: string): string[] {
   return [
+    "--node-id",
+    nodeId,
     "--backend",
     "local",
     "--warm-pool",
@@ -131,10 +133,16 @@ type Announced = {
 /** Runs the agent front: sessions live in owner processes under `--owner-dir` and survive this process. */
 function startAgentForConfig(
   cfg: ParsedDaemonCliConfig,
+  nodeId: string,
   daemon: CreateDaemonOptions,
   apiKey: string,
   onExit: () => void,
 ): Promise<Announced> {
+  if (!cfg.audit["audit-db"] || cfg.audit["audit-db"] === ":memory:") {
+    console.error(
+      "belljar-daemon: --owner-dir without a file-backed --audit-db keeps owner audit events process-local; pass --audit-db <path> for unified audit queries.",
+    );
+  }
   // Owners keep an in-memory journal; inheriting the agent's would mark the agent's leases lost.
   const { BELLJAR_DAEMON_JOURNAL_DB: _journal, ...env } = process.env;
   const maxPending = Number.parseInt(env.BELLJAR_AGENT_MAX_PENDING_CONNECTIONS ?? "", 10);
@@ -144,7 +152,7 @@ function startAgentForConfig(
     port: cfg.port,
     maxOwners: cfg.maxConcurrent,
     ...(maxPending > 0 ? { maxPendingConnections: maxPending } : {}),
-    ownerCommand: [...selfDaemonCommand(), ...ownerArgs(cfg)],
+    ownerCommand: [...selfDaemonCommand(), ...ownerArgs(cfg, nodeId)],
     ownerEnv: { ...env, BELLJAR_DAEMON_API_KEY: apiKey },
     daemon,
     onExit,
@@ -332,7 +340,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
       });
     }
     const server = cfg.ownerDir
-      ? await startAgentForConfig(cfg, daemonOptions, apiKey, () => doneResolve())
+      ? await startAgentForConfig(cfg, nodeId, daemonOptions, apiKey, () => doneResolve())
       : startDaemon(daemonOptions);
     announce(cfg, server);
     await donePromise;

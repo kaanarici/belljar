@@ -425,9 +425,15 @@ describe("FleetRouter audit logs, tenant isolation, export, and SIEM (no Chrome)
         expect(serialized).not.toContain(secret);
       }
 
-      // Export: tenant key -> 401; admin key -> 201 + verifiable archive + audit.exported recorded
+      // Export: tenant key -> 401 (audited as auth.denied); admin key -> 201 + verifiable archive + audit.exported recorded
       const tenantExport = await req(HTTP_V1_ROUTES.auditExport, { method: "POST" }, KEY_A);
       expect(tenantExport.status).toBe(401);
+      await fleet.auditService.flush();
+
+      const deniedPage = (await (
+        await req(`${HTTP_V1_ROUTES.audit}?event=auth.denied`, {}, ADMIN_TOKEN)
+      ).json()) as { events: AuditEvent[] };
+      expect(deniedPage.events.length).toBeGreaterThanOrEqual(2);
 
       const exportedRes = await req(HTTP_V1_ROUTES.auditExport, { method: "POST" }, ADMIN_TOKEN);
       expect(exportedRes.status).toBe(201);
@@ -437,7 +443,7 @@ describe("FleetRouter audit logs, tenant isolation, export, and SIEM (no Chrome)
         manifest: AuditExportManifest;
       };
       expect(exported.exported).toBe(true);
-      expect(exported.count).toBe(pageAll.events.length);
+      expect(exported.count).toBeGreaterThanOrEqual(pageAll.events.length);
 
       const archiveObj = await artifactStore.get(exported.manifest.archiveKey);
       expect(archiveObj).not.toBeNull();
@@ -446,6 +452,7 @@ describe("FleetRouter audit logs, tenant isolation, export, and SIEM (no Chrome)
         exported.manifest.nodeId,
         exported.manifest.fromSeq,
         exported.manifest.toSeq,
+        exported.manifest.lastHash,
       );
       const manifestObj = await artifactStore.get(manifestKey);
       expect(manifestObj).not.toBeNull();

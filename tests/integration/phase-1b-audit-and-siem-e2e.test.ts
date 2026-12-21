@@ -389,6 +389,7 @@ describe("Phase 1B end-to-end: real Chrome audit lifecycle, BYO S3 export, SIEM 
         manifest.nodeId,
         manifest.fromSeq,
         manifest.toSeq,
+        manifest.lastHash,
       );
       const manifestObj = await artifactStore.get(manifestKey);
       expect(archiveObj).not.toBeNull();

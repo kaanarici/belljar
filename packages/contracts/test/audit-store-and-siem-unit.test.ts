@@ -16,6 +16,7 @@ import {
   type AuditSqlCheckedOutClient,
   type AuditSqlClient,
   type AuditStore,
+  auditExportArchiveKey,
   auditExportManifestKey,
   computeAuditEventHash,
   createBridgedAccessAuditLog,
@@ -24,8 +25,10 @@ import {
   exportAuditLogsToArtifactStore,
   MemoryAuditStore,
   PostgresAuditStore,
+  REDACTED,
   SiemWebhookDispatcher,
   SqliteAuditStore,
+  sanitizeAuditEventInput,
   verifyAuditChain,
   verifyAuditExportArchive,
 } from "../src/audit-index.ts";
@@ -467,8 +470,13 @@ describe("export to BYO artifact stores", () => {
         compression: "gzip",
         format: "jsonl",
       });
-      expect(manifest.archiveKey).toBe("audit/2026/12/21/node_a_b-3-7.jsonl.gz");
-      const manifestObj = await artifactStore.get(auditExportManifestKey(nowMs, "node/a b", 3, 7));
+      expect(manifest.archiveKey).toBe(auditExportArchiveKey(nowMs, "node/a b", 3, 7, manifest.lastHash));
+      expect(manifest.archiveKey).toMatch(
+        /^audit\/2026\/12\/21\/node_a_b-[0-9a-f]{12}-3-7-[0-9a-f]{12}\.jsonl\.gz$/,
+      );
+      const manifestObj = await artifactStore.get(
+        auditExportManifestKey(nowMs, "node/a b", 3, 7, manifest.lastHash),
+      );
       expect(JSON.parse(new TextDecoder().decode(manifestObj?.body))).toEqual(manifest);
       const gz = (await artifactStore.get(manifest.archiveKey))?.body ?? new Uint8Array();
       expect(verifyAuditExportArchive(gz, manifest)).toMatchObject({
@@ -493,7 +501,13 @@ describe("export to BYO artifact stores", () => {
       const lines = gunzipSync(gz).toString("utf8").trim().split("\n");
       lines[1] = (lines[1] ?? "").replace('"outcome":"ok"', '"outcome":"denied"');
       const edited = gzipSync(Buffer.from(`${lines.join("\n")}\n`));
-      expect(verifyAuditExportArchive(edited)).toMatchObject({ ok: false, reason: "chain_hash_mismatch:1" });
+      expect(verifyAuditExportArchive(edited)).toMatchObject({
+        ok: false,
+        reason: "chain_hash_mismatch:1",
+        index: 1,
+        seq: 4,
+      });
+      expect(verifyAuditExportArchive(gz, undefined, { maxInflatedBytes: 16 }).ok).toBe(false);
       expect(verifyAuditExportArchive(gzipSync(Buffer.from("{nope\n")))).toMatchObject({
         ok: false,
         reason: "invalid_json_line:1",
@@ -857,5 +871,98 @@ describe("audit hooks on shared routes", () => {
       { event: "webhook.deleted", principalId: "alice", webhookId: created.webhook.id },
     ]);
     await registry.close();
+  });
+});
+
+describe("Phase 1B review regressions (WORM, redaction, SIEM URL/shutdown)", () => {
+  test("distinct normalized nodeIds never collide and reset stores never overwrite WORM archives", async () => {
+    const k1 = auditExportArchiveKey(Date.UTC(2026, 11, 21), "node/a b", 1, 2, "a".repeat(64));
+    const k2 = auditExportArchiveKey(Date.UTC(2026, 11, 21), "node_a_b", 1, 2, "a".repeat(64));
+    expect(k1).not.toBe(k2);
+
+    const artifactStore = new MemoryArtifactStore();
+    const store1 = new MemoryAuditStore();
+    await store1.append({ event: "lease.created", nodeId: "n1", principalId: "p1", outcome: "ok" });
+    const exp1 = await exportAuditLogsToArtifactStore({
+      nodeId: "n1",
+      store: store1,
+      artifactStore,
+      nowMs: Date.UTC(2026, 11, 21),
+    });
+    // Idempotent re-export of the exact same immutable range succeeds without error.
+    const exp1Again = await exportAuditLogsToArtifactStore({
+      nodeId: "n1",
+      store: store1,
+      artifactStore,
+      nowMs: Date.UTC(2026, 11, 21),
+    });
+    expect(
+      exp1.exported && exp1Again.exported && exp1.manifest.archiveKey === exp1Again.manifest.archiveKey,
+    ).toBe(true);
+
+    // Fresh DB restarting at seq=1 produces a distinct content-anchored archive and leaves exp1 intact.
+    const store2 = new MemoryAuditStore();
+    await store2.append({ event: "admin.drain", nodeId: "n1", principalId: null, outcome: "ok" });
+    const exp2 = await exportAuditLogsToArtifactStore({
+      nodeId: "n1",
+      store: store2,
+      artifactStore,
+      nowMs: Date.UTC(2026, 11, 21),
+    });
+    expect(exp1.exported && exp2.exported).toBe(true);
+    if (exp1.exported && exp2.exported) {
+      expect(exp2.manifest.archiveKey).not.toBe(exp1.manifest.archiveKey);
+      const firstArchive = await artifactStore.get(exp1.manifest.archiveKey);
+      expect(firstArchive && verifyAuditExportArchive(firstArchive.body, exp1.manifest).ok).toBe(true);
+    }
+  });
+
+  test("redacts belljar_g1_, belljar_t1_, belljar_local_ tokens and URL userinfo", () => {
+    for (const leaked of [
+      "belljar_g1_secretgrant0123456789",
+      "belljar_t1_secretticket012345678",
+      "belljar_local_devkey0123456789ab",
+      "https://alice:s3cr3t@example.test/hook",
+    ]) {
+      const clean = sanitizeAuditEventInput({
+        event: "auth.denied",
+        nodeId: "n1",
+        principalId: "p1",
+        outcome: "denied",
+        reason: leaked,
+        meta: { detail: leaked },
+      });
+      expect(clean.reason).toBe(REDACTED);
+      expect(clean.meta?.detail).toBe(REDACTED);
+    }
+  });
+
+  test("SIEM refuses embedded URL credentials and enforces bounded close deadline on blackholed receiver", async () => {
+    const bad = new SiemWebhookDispatcher({
+      nodeId: "n1",
+      url: "http://user:pass@127.0.0.1:9999/siem",
+      secret: "0123456789abcdef",
+      allowLoopback: true,
+    });
+    expect(await bad.validate()).toBe(false);
+
+    const blackhole = new SiemWebhookDispatcher({
+      nodeId: "n1",
+      url: "http://127.0.0.1:9999/siem",
+      secret: "0123456789abcdef",
+      allowLoopback: true,
+      timeoutMs: 10_000,
+      fetch: ((_url: unknown, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        })) as typeof globalThis.fetch,
+    });
+    const store = new MemoryAuditStore();
+    const ev = await store.append({ event: "admin.drain", nodeId: "n1", principalId: null, outcome: "ok" });
+    blackhole.enqueue(ev);
+    const start = Date.now();
+    await blackhole.close(100);
+    expect(Date.now() - start).toBeLessThan(1000);
+    expect(blackhole.failedBatches).toBe(0);
   });
 });

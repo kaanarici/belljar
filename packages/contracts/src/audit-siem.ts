@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import { gzipSync } from "node:zlib";
-import type { ArtifactStore } from "./artifact-types.ts";
+import { ArtifactConflictError, type ArtifactStore } from "./artifact-types.ts";
 import { MemoryAuditStore } from "./audit-store.ts";
 import {
   type AuditEvent,
@@ -17,10 +17,32 @@ import {
   auditExportArchiveKey,
   auditExportManifestKey,
   auditWatermarkKey,
+  decodeAuditExportManifest,
 } from "./audit-types.ts";
 import { deliverSignedWebhook, type ResolvedWebhookTarget, resolveSafeWebhookTarget } from "./webhooks.ts";
 
 const log = debuglog("belljar");
+const SIEM_TARGET_TTL_MS = 5 * 60 * 1000;
+const SIEM_CLOSE_DEADLINE_MS = 5_000;
+const MAX_PENDING_WRITES = 10_000;
+
+async function putImmutable(
+  store: ArtifactStore,
+  key: string,
+  body: Uint8Array,
+  contentType: string,
+  expectedSha256: string,
+): Promise<void> {
+  try {
+    await store.put(key, body, { contentType, ifNoneMatch: "*" });
+  } catch (error) {
+    if (error instanceof ArtifactConflictError) {
+      const existing = await store.head(key);
+      if (existing?.sha256 === expectedSha256) return;
+    }
+    throw error;
+  }
+}
 
 /** Writes `<key>.jsonl.gz` and `<key>.manifest.json` for one contiguous range; no-op when the range is empty. */
 export async function exportAuditLogsToArtifactStore(options: {
@@ -36,7 +58,9 @@ export async function exportAuditLogsToArtifactStore(options: {
   if (!first || !last) return { exported: false, count: 0 };
   const nowMs = options.nowMs ?? Date.now();
   const archive = gzipSync(Buffer.from(events.map((e) => `${JSON.stringify(e)}\n`).join("")));
-  const archiveKey = auditExportArchiveKey(nowMs, options.nodeId, first.seq, last.seq);
+  const archiveSha256 = createHash("sha256").update(archive).digest("hex");
+  const archiveKey = auditExportArchiveKey(nowMs, options.nodeId, first.seq, last.seq, last.hash);
+  const manifestKey = auditExportManifestKey(nowMs, options.nodeId, first.seq, last.seq, last.hash);
   const manifest: AuditExportManifest = {
     version: 1,
     nodeId: options.nodeId,
@@ -48,18 +72,46 @@ export async function exportAuditLogsToArtifactStore(options: {
     firstHash: first.hash,
     lastHash: last.hash,
     archiveKey,
-    archiveSha256: createHash("sha256").update(archive).digest("hex"),
+    archiveSha256,
     archiveBytes: archive.byteLength,
     compression: "gzip",
     format: "jsonl",
   };
-  await options.artifactStore.put(archiveKey, archive, { contentType: "application/gzip" });
-  await options.artifactStore.put(
-    auditExportManifestKey(nowMs, options.nodeId, first.seq, last.seq),
-    Buffer.from(JSON.stringify(manifest)),
-    { contentType: "application/json" },
-  );
-  return { exported: true, count: events.length, manifest };
+  const manifestBytes = Buffer.from(JSON.stringify(manifest));
+  await putImmutable(options.artifactStore, archiveKey, archive, "application/gzip", archiveSha256);
+  let storedManifest = manifest;
+  try {
+    await options.artifactStore.put(manifestKey, manifestBytes, {
+      contentType: "application/json",
+      ifNoneMatch: "*",
+    });
+  } catch (error) {
+    if (error instanceof ArtifactConflictError) {
+      const existingObj = await options.artifactStore.get(manifestKey);
+      let existing: AuditExportManifest | null = null;
+      if (existingObj) {
+        try {
+          existing = decodeAuditExportManifest(JSON.parse(new TextDecoder().decode(existingObj.body)));
+        } catch (parseErr) {
+          log(`audit: corrupt existing manifest at ${manifestKey}: ${String(parseErr)}`);
+        }
+      }
+      if (
+        existing &&
+        existing.archiveKey === manifest.archiveKey &&
+        existing.archiveSha256 === manifest.archiveSha256 &&
+        existing.firstHash === manifest.firstHash &&
+        existing.lastHash === manifest.lastHash
+      ) {
+        storedManifest = existing;
+      } else {
+        throw error;
+      }
+    } else {
+      throw error;
+    }
+  }
+  return { exported: true, count: events.length, manifest: storedManifest };
 }
 
 export interface SiemWebhookConfig {
@@ -88,7 +140,8 @@ export class SiemWebhookDispatcher {
   private readonly flushIntervalMs: number;
   private readonly maxQueued: number;
   private readonly cancellation = new AbortController();
-  private target: Promise<ResolvedWebhookTarget | undefined> | undefined;
+  private cachedTarget: { target: ResolvedWebhookTarget; expiresAtMs: number } | undefined;
+  private resolvingTarget: Promise<ResolvedWebhookTarget | undefined> | undefined;
   private sending: Promise<void> | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private inFlight = 0;
@@ -109,15 +162,28 @@ export class SiemWebhookDispatcher {
     return this.queue.length + this.inFlight;
   }
 
+  private async resolveTarget(): Promise<ResolvedWebhookTarget | undefined> {
+    if (this.cachedTarget && Date.now() < this.cachedTarget.expiresAtMs) return this.cachedTarget.target;
+    this.resolvingTarget ??= resolveSafeWebhookTarget(this.config.url, this.config.allowLoopback === true)
+      .then((resolved) => {
+        if (resolved) this.cachedTarget = { target: resolved, expiresAtMs: Date.now() + SIEM_TARGET_TTL_MS };
+        else this.cachedTarget = undefined;
+        return resolved;
+      })
+      .catch((error: unknown) => {
+        log(`audit: siem destination resolution failed: ${error}`);
+        this.cachedTarget = undefined;
+        return undefined;
+      })
+      .finally(() => {
+        this.resolvingTarget = undefined;
+      });
+    return this.resolvingTarget;
+  }
+
   /** Resolves and pins the destination; `false` when the SSRF guard refuses it or DNS fails. */
   async validate(): Promise<boolean> {
-    this.target ??= resolveSafeWebhookTarget(this.config.url, this.config.allowLoopback === true).catch(
-      (error: unknown) => {
-        log(`audit: siem destination resolution failed: ${error}`);
-        return undefined;
-      },
-    );
-    return (await this.target) !== undefined;
+    return (await this.resolveTarget()) !== undefined;
   }
 
   enqueue(event: AuditEvent): void {
@@ -147,10 +213,29 @@ export class SiemWebhookDispatcher {
     while (this.queue.length || this.sending) await this.kick();
   }
 
-  async close(): Promise<void> {
+  async close(deadlineMs = SIEM_CLOSE_DEADLINE_MS): Promise<void> {
     this.closed = true;
-    await this.flush();
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bounded = Promise.race([
+      this.flush(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, deadlineMs));
+        timer.unref?.();
+      }),
+    ]);
+    try {
+      await bounded;
+    } finally {
+      clearTimeout(timer);
+    }
     this.cancellation.abort();
+    if (this.queue.length) {
+      this.droppedEvents += this.queue.length;
+      this.queue.length = 0;
+    }
+    await this.sending;
   }
 
   private kick(): Promise<void> {
@@ -161,7 +246,7 @@ export class SiemWebhookDispatcher {
   }
 
   private async drain(): Promise<void> {
-    while (this.queue.length) {
+    while (this.queue.length && !this.cancellation.signal.aborted) {
       const batch = this.queue.splice(0, this.batchSize);
       this.inFlight = batch.length;
       await this.send(batch);
@@ -170,13 +255,12 @@ export class SiemWebhookDispatcher {
   }
 
   private async send(events: AuditEvent[]): Promise<void> {
-    if (!(await this.validate())) {
+    const target = await this.resolveTarget();
+    if (!target) {
       this.failedBatches += 1;
       log("audit: siem destination refused by the SSRF guard");
       return;
     }
-    const target = await this.target;
-    if (!target) return;
     const batchId = randomUUID();
     const body = JSON.stringify({
       schema: "belljar.audit.v1",
@@ -196,9 +280,12 @@ export class SiemWebhookDispatcher {
         signal: this.cancellation.signal,
         ...(this.config.fetch ? { fetch: this.config.fetch } : {}),
       });
+      if (this.cancellation.signal.aborted) return;
       this.deliveredBatches += 1;
       this.deliveredEvents += events.length;
     } catch (error) {
+      if (this.cancellation.signal.aborted) return;
+      this.cachedTarget = undefined;
       this.failedBatches += 1;
       log(`audit: siem batch ${batchId} failed: ${error}`);
     }
@@ -235,6 +322,7 @@ export class AuditService {
   private tail: Promise<unknown> = Promise.resolve();
   private exportTail: Promise<unknown> = Promise.resolve();
   private readonly interval: ReturnType<typeof setInterval> | undefined;
+  private closed = false;
   writeErrors = 0;
   exportErrors = 0;
 
@@ -261,6 +349,10 @@ export class AuditService {
 
   /** Appends in call order. Never rejects: a store failure is logged, counted and resolves `null`. */
   record(input: AuditRecordInput): Promise<AuditEvent | null> {
+    if (this.closed || this.pending.size >= MAX_PENDING_WRITES) {
+      this.writeErrors += 1;
+      return Promise.resolve(null);
+    }
     const run = this.tail
       .then(() => this.store.append({ ...input, nodeId: input.nodeId ?? this.nodeId }))
       .then(
@@ -328,17 +420,24 @@ export class AuditService {
     return Number(parsed.lastSeq);
   }
 
-  /** One scheduled step: exports `(watermark, latest]` unless it holds only earlier `audit.exported` records. */
-  async scheduledExport(): Promise<AuditExportReply | undefined> {
+  /** One scheduled step: serialized on `exportTail`, exports `(watermark, latest]` unless only prior exports exist. */
+  scheduledExport(): Promise<AuditExportReply | undefined> {
+    if (!this.artifactStore || this.closed) return Promise.resolve(undefined);
+    const run = this.exportTail.then(() => this.scheduledExportOnce());
+    this.exportTail = run.catch((e: unknown) => log(`audit: scheduled export failed: ${e}`));
+    return run;
+  }
+
+  private async scheduledExportOnce(): Promise<AuditExportReply | undefined> {
     const artifactStore = this.artifactStore;
-    if (!artifactStore) return undefined;
+    if (!artifactStore || this.closed) return undefined;
     try {
       const fromSeq = (await this.readWatermark(artifactStore)) + 1;
       const peek = await this.store.exportRange({ fromSeq, maxEvents: 8 });
       if (peek.length < 8 && peek.every((e) => e.event === "audit.exported")) {
         return { exported: false, count: 0 };
       }
-      const reply = await this.exportNow({ fromSeq });
+      const reply = await this.exportOnce({ fromSeq });
       if (reply.exported) {
         const mark: Watermark = {
           version: 1,
@@ -367,7 +466,9 @@ export class AuditService {
 
   async close(): Promise<void> {
     clearInterval(this.interval);
-    await this.flush();
+    await this.exportTail;
+    this.closed = true;
+    while (this.pending.size) await Promise.all(this.pending);
     await this.siem?.close();
     if (this.ownsStore) await this.store.close();
   }
