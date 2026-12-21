@@ -2,8 +2,14 @@
 // FleetRouter `/v1/workspaces*` and post-close `/v1/leases/:handle/downloads*`, delegating to the shared
 // `@belljar/contracts` artifact HTTP & CLI handlers so files outlive both the lease and its daemon.
 import { debuglog } from "node:util";
-import { ArtifactCli, ArtifactHttp, type ArtifactStore } from "@belljar/contracts";
+import { ArtifactCli, ArtifactHttp, type ArtifactStore, HTTP_V1_ROUTES } from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
+import {
+  type ExtensionAuditHook,
+  type ExtensionDeniedHook,
+  serveExtensionRoute,
+} from "@belljar/contracts/extensions";
+import type { ResolvedRouterAudit } from "./audit-routes.ts";
 import { extractBearer, makeRouterError } from "./proxy.ts";
 
 const log = debuglog("belljar");
@@ -74,6 +80,70 @@ export function serveFleetWorkspaceRoute(
       }
     : undefined;
   return ArtifactHttp.serveWorkspaceRoute(req, path, artifactStore, principalId, requestId, onAudit);
+}
+
+/** `/v1/extensions` and `/v1/extensions/:id` for an authenticated principal over the shared store. */
+export function serveFleetExtensionRoute(
+  req: Request,
+  path: string,
+  { artifactStore }: ArtifactRouteOptions,
+  authenticate: (token: string | undefined) => { readonly principalId: string } | null,
+  requestId: string,
+  audit?: Pick<ResolvedRouterAudit, "service" | "denyAnon">,
+): Promise<Response> {
+  const actor = authenticate(extractBearer(req));
+  const auditService = audit?.service;
+  const onAudit: ExtensionAuditHook | undefined = auditService
+    ? (event, info) => {
+        auditService.recordAsync({
+          event,
+          principalId: info.principalId,
+          resourceId: info.extensionId,
+          outcome: "ok",
+          meta: {
+            extensionId: info.extensionId,
+            ...(info.bytes !== undefined ? { bytes: info.bytes } : {}),
+            ...(info.sha256 !== undefined ? { sha256: info.sha256 } : {}),
+          },
+        });
+      }
+    : undefined;
+  const onDenied: ExtensionDeniedHook | undefined = audit
+    ? (info) => {
+        if (info.status === 401) {
+          audit.denyAnon(info.reason, info.code);
+          return;
+        }
+        if (info.principalId) {
+          audit.service.recordAsync({
+            event: "extension.uploaded",
+            principalId: info.principalId,
+            ...(info.extensionId ? { resourceId: info.extensionId } : {}),
+            outcome: "denied",
+            reason: info.reason,
+          });
+        }
+      }
+    : undefined;
+  return serveExtensionRoute(req, path, artifactStore, actor?.principalId, requestId, onAudit, onDenied);
+}
+
+/** Dispatches `/v1/workspaces/*` and `/v1/extensions*` in one place; returns null for other paths. */
+export function routeFleetArtifact(
+  req: Request,
+  path: string,
+  options: ArtifactRouteOptions,
+  authenticate: (token: string | undefined) => { readonly principalId: string } | null,
+  requestId: string,
+  audit?: Pick<ResolvedRouterAudit, "service" | "denyAnon">,
+): Promise<Response> | null {
+  if (path.startsWith(`${HTTP_V1_ROUTES.workspaces}/`)) {
+    return serveFleetWorkspaceRoute(req, path, options, authenticate, requestId, audit?.service);
+  }
+  if (path === HTTP_V1_ROUTES.extensions || path.startsWith(`${HTTP_V1_ROUTES.extensions}/`)) {
+    return serveFleetExtensionRoute(req, path, options, authenticate, requestId, audit);
+  }
+  return null;
 }
 
 /** After forwarding a key-authenticated download read: a gone lease or daemon falls back to the archive. */

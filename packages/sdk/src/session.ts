@@ -26,12 +26,9 @@ import { type SearchSnapshotOptions, type SnapshotSearchMatch, searchSnapshot } 
 
 export type { SearchSnapshotOptions, SnapshotSearchMatch };
 
-/** Browser-side fork implementation bound to the session's creating `BelljarBrowser`. */
 export interface SessionLineage {
   readonly forkMetadata?: Contracts.ForkSessionMetadata;
-  /** The policy this session's lease was created with; forks may only narrow it. */
   readonly egressPolicy: Contracts.EgressPolicy;
-  /** True when the browser's egress path scans with its secret vault. */
   readonly secretTripwire?: boolean;
   fork(
     parent: BrowserSession,
@@ -45,9 +42,7 @@ export const MAX_FORK_COUNT = 16;
 export class BrowserSession {
   readonly lease: Contracts.ReadyLease;
   readonly readiness: Contracts.ReadinessReceipt;
-  /** Resolved coherent persona when opened with `persona` or `stealth`. */
   readonly persona?: Contracts.ResolvedPersona;
-  /** Default human input physics setting configured on this session. */
   readonly humanize?: boolean | Contracts.HumanizeOptions;
   readonly #actions: SessionActions;
   readonly #access: SessionAccess;
@@ -486,13 +481,17 @@ export class BrowserSession {
     if (this.retirement) return { ...this.retirement, idempotentReplay: true };
     this.#access.closedReason ??= reason;
     this.#actions.close();
-    await this.#access.close();
-    await this.#runtime.close();
+    let err: unknown;
+    const captureErr = (e: unknown) => {
+      err ??= e;
+    };
+    await this.#access.close().catch(captureErr);
+    await this.#runtime.close().catch(captureErr);
     this.retirement = await this.provider.end(this.lease.leaseId, this.lease.generation, reason);
     this.onClosed();
+    if (err !== undefined) throw err;
     return this.retirement;
   }
-
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close("completed");
   }

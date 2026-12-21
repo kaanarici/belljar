@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import { type HostAdmissionController, IncompleteCloseError } from "@belljar/contracts";
+import { ExtensionValidationError } from "@belljar/contracts/extensions";
 import {
   capacityFromAdmission,
   LeaseCustody,
@@ -248,6 +249,10 @@ export class FirecrackerLeaseProvider implements Contracts.LeaseProvider {
     requestId: string,
     deadlineMs: number,
   ): Promise<Contracts.AcquireResult> {
+    // Staged extension dirs live on the host filesystem; the microVM guest cannot load them, so refuse.
+    if (spec.stagedExtensionDirs && spec.stagedExtensionDirs.length > 0) {
+      throw new ExtensionValidationError("extensions_unsupported_on_firecracker");
+    }
     const window = this.custody.window(spec, requestId, deadlineMs, {
       closed: this.closing,
       maxConcurrent: this.maxConcurrent,

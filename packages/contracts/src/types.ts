@@ -75,6 +75,8 @@ export interface SessionSpec extends SessionStealthOptions {
   upstreamProxy?: UpstreamProxyConfig;
   deadlineMs: number;
   reusePrincipalSlot?: boolean;
+  /** Pre-validated immutable local directories of confined MV3 extensions staged for this lease (local/host-only). */
+  stagedExtensionDirs?: readonly string[];
 }
 
 export interface PendingLease {

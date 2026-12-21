@@ -19,6 +19,12 @@ import type { LoadedProfile } from "@belljar/runtime";
 import { type BrowserFetchOptions, executeBrowserFetch } from "./browser-fetch.ts";
 import * as BrowserOptions from "./browser-options.ts";
 import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
+import {
+  ExtensionLeaseRegistry,
+  prepareOpenExtensions,
+  type StagedExtensionSet,
+} from "./extension-staging.ts";
+import * as Extensions from "./extensions.ts";
 import { allOrNothing, capture, hydrate } from "./fork-state.ts";
 import * as GraduatedReads from "./graduated-reads.ts";
 import { LocalSession } from "./local-session.ts";
@@ -29,19 +35,13 @@ import { BrowserSession, type SessionLineage } from "./session.ts";
 import { createRemoteSessionOps, type SessionOpsFacade } from "./session-ops.ts";
 import type { WebhookDlqQuery } from "./webhooks.ts";
 
-declare module "./browser-options.ts" {
-  interface OpenSessionOptions {
-    /** Searchable metadata for remote sessions. */
-    labels?: Record<string, string>;
-  }
-}
-
 interface SessionOrigin {
   capability: Contracts.ControlCapability;
   uploadRoots?: readonly string[];
   humanize?: boolean | Contracts.HumanizeOptions;
   persona?: Contracts.ResolvedPersona;
   forkMetadata?: SessionLineage["forkMetadata"];
+  extensions?: StagedExtensionSet;
 }
 
 const browserClosed = (): SessionClosedError =>
@@ -59,10 +59,12 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   #closePromise: Promise<void> | null = null;
   #denyAllWarned = false;
   readonly #secretVault: SecretVault;
-  /** False when nothing on the egress path scans with `#secretVault`, so secrets must be refused. */
   readonly #secretTripwireWired: boolean;
+  readonly #extRegistry = new ExtensionLeaseRegistry();
   #localReads: GraduatedReads.LocalGraduatedReads | undefined;
   readonly #audit: RemoteAuditClient | null = null;
+  /** Confined MV3 extension uploads: the remote endpoint's, or the local `artifactStore`'s. */
+  readonly extensions: Extensions.ExtensionsClient;
 
   constructor(options: BrowserOptions.CreateBrowserOptions = {}) {
     this.#secretVault = options.secretVault ?? new SecretVault();
@@ -90,6 +92,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         ...(options.fetch ? { fetch: options.fetch } : {}),
       });
       this.provider = remote;
+      this.extensions = new Extensions.RemoteExtensionsClient(remote.baseOrigin, apiKey, remote.fetchImpl);
       this.#audit = new RemoteAuditClient({
         endpoint: remote.baseOrigin,
         apiKey,
@@ -100,6 +103,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       this.ownsProvider = true;
     } else if (options.provider) {
       this.provider = options.provider;
+      this.extensions = new Extensions.LocalExtensionsClient(options.artifactStore);
       this.localProvider = options.provider instanceof LocalLeaseProvider ? options.provider : null;
       this.ownsProvider = false;
     } else {
@@ -109,6 +113,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         secretVault: this.#secretVault,
       });
       this.provider = local;
+      this.extensions = new Extensions.LocalExtensionsClient(options.artifactStore);
       this.localProvider = local;
       this.ownsProvider = true;
     }
@@ -268,7 +273,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     const effectiveRenderProfile = merged?.renderProfile ?? requestedRenderProfile;
     const resolvedPersona = merged?.persona;
 
-    const spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels" | "workspaceId"> = this.#spec({
+    const spec: Parameters<RemoteLeaseProvider["acquire"]>[0] = this.#spec({
       ...(options.principalId?.trim() ? { principalId: options.principalId.trim() } : {}),
       egressPolicy: BrowserOptions.mergeEgressPolicy(options.allow, options.egressPolicy),
       ...(effectiveRenderProfile ? { renderProfile: effectiveRenderProfile } : {}),
@@ -301,20 +306,25 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       }
     }
 
-    return this.#launch(
-      spec,
-      options.requestId ?? randomUUID(),
-      {
-        capability: options.capability ?? "full",
-        ...(options.uploadRoots ? { uploadRoots: [...options.uploadRoots] } : {}),
-        ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
-        ...(resolvedPersona ? { persona: resolvedPersona } : {}),
-      },
-      {
-        ...(options.enableDownloads ? { enableDownloads: true } : {}),
-        ...(loadedProfile ? { loadedProfile } : {}),
-      },
-    );
+    const { staged, ...extensionFields } = await prepareOpenExtensions(options, this.extensions);
+    Object.assign(spec, extensionFields);
+    const launch = () =>
+      this.#launch(
+        spec,
+        options.requestId ?? randomUUID(),
+        {
+          capability: options.capability ?? "full",
+          ...(options.uploadRoots ? { uploadRoots: [...options.uploadRoots] } : {}),
+          ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
+          ...(resolvedPersona ? { persona: resolvedPersona } : {}),
+          ...(staged ? { extensions: staged } : {}),
+        },
+        {
+          ...(options.enableDownloads ? { enableDownloads: true } : {}),
+          ...(loadedProfile ? { loadedProfile } : {}),
+        },
+      );
+    return staged ? staged.during(launch) : launch();
   }
 
   #spec({
@@ -341,9 +351,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   ): Promise<BrowserSession> {
     if (this.closed) throw browserClosed();
     const acquired = await this.provider.acquire(spec, requestId, spec.deadlineMs);
-    if (!acquired.ok) {
-      throw new LeaseRefusedError(acquired);
-    }
+    if (!acquired.ok) throw new LeaseRefusedError(acquired);
     let ready: Contracts.ReadyResult;
     try {
       ready = await this.provider.ready(acquired);
@@ -353,8 +361,6 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     }
     return this.#adopt(ready, spec, origin, extras);
   }
-
-  /** Only a newly acquired lease is ours to retire on initialization failure. */
   async #adopt(
     { lease, receipt, controlToken }: Contracts.ReadyResult,
     spec: Contracts.SessionSpec,
@@ -367,6 +373,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   ): Promise<BrowserSession> {
     let control: Contracts.BrowserControl | undefined;
     let runtime: SessionOpsFacade | undefined;
+    let releaseExtensions: (() => void) | undefined;
     try {
       control =
         extras.attached ??
@@ -403,6 +410,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
       };
 
+      releaseExtensions = this.#extRegistry.retain(origin.extensions);
       const session = new BrowserSession({
         lease,
         readiness: receipt,
@@ -421,16 +429,15 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         },
         onClosed: () => {
           this.openSessions.delete(session);
+          releaseExtensions?.();
         },
       });
       this.openSessions.add(session);
       return session;
     } catch (error) {
-      if (runtime) {
-        await runtime.close().catch(() => {});
-      } else if (control) {
-        await control.close().catch(() => {});
-      }
+      releaseExtensions?.();
+      if (runtime) await runtime.close().catch(() => {});
+      else if (control) await control.close().catch(() => {});
       if (!extras.attached)
         await this.provider.end(lease.leaseId, lease.generation, "engine_crash").catch(() => {});
       throw error;
@@ -440,7 +447,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   async #fork(
     parent: BrowserSession,
     parentSpec: Contracts.SessionSpec,
-    { capability, uploadRoots, humanize, persona }: SessionOrigin,
+    { capability, uploadRoots, humanize, persona, extensions }: SessionOrigin,
     count: number,
     options: Contracts.ForkSessionOptions,
   ): Promise<BrowserSession[]> {
@@ -455,30 +462,29 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       ...(uploadRoots ? { uploadRoots } : {}),
       ...(humanize !== undefined ? { humanize } : {}),
       ...(persona ? { persona } : {}),
+      ...(extensions ? { extensions } : {}),
       forkMetadata: { parentLeaseId: parent.lease.leaseId, forkedAtMs: Date.now() },
     };
-    const captured = await capture(parent);
-    return allOrNothing(
-      Array.from({ length: count }, async () =>
-        hydrate(await this.#launch(spec, randomUUID(), origin), captured),
-      ),
-    );
+    const launchOne = async (captured: Awaited<ReturnType<typeof capture>>) =>
+      hydrate(await this.#launch(spec, randomUUID(), origin), captured);
+    const run = async () => {
+      const captured = await capture(parent);
+      return allOrNothing(Array.from({ length: count }, () => launchOne(captured)));
+    };
+    return extensions ? extensions.during(run) : run();
   }
-
   close(): Promise<void> {
     if (this.#closePromise) return this.#closePromise;
     this.closed = true;
     this.#closePromise = this.performClose();
     return this.#closePromise;
   }
-
   private async performClose(): Promise<void> {
     const sessions = [...this.openSessions];
     this.openSessions.clear();
     await Promise.allSettled(sessions.map((s) => s.close("pool_shutdown")));
-    if (this.ownsProvider && this.localProvider) {
-      await this.localProvider.close();
-    }
+    if (this.ownsProvider && this.localProvider) await this.localProvider.close();
+    this.#extRegistry.releaseAll();
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

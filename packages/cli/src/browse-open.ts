@@ -7,6 +7,7 @@ import {
   HTTP_V1_ROUTES,
   isValidWorkspaceId,
 } from "@belljar/contracts";
+import { isValidExtensionId, MAX_EXTENSIONS_PER_LEASE } from "@belljar/contracts/extensions";
 import { buildCliEgressPolicy, parseAllowList } from "./allow.ts";
 import { getStringList, parsePositiveIntOption } from "./args.ts";
 import type { BrowseRequest } from "./browse-args.ts";
@@ -38,6 +39,12 @@ export async function openSession(command: BrowseRequest) {
   const workspaceId = typeof values.workspace === "string" ? values.workspace.trim() : undefined;
   if (workspaceId !== undefined && !isValidWorkspaceId(workspaceId)) {
     return badRequest("--workspace must match [a-z0-9][a-z0-9._-]{0,63}");
+  }
+  const extensionIds = getStringList(values["extension-id"]).map((id) => id.trim());
+  const badExtensionId = extensionIds.find((id) => !isValidExtensionId(id));
+  if (badExtensionId !== undefined) return badRequest(`Invalid --extension-id "${badExtensionId}"`);
+  if (extensionIds.length > MAX_EXTENSIONS_PER_LEASE) {
+    return badRequest(`At most ${MAX_EXTENSIONS_PER_LEASE} --extension-id values are allowed`);
   }
 
   return Browse.withFileLock(lockPath, 15_000, async () => {
@@ -75,6 +82,7 @@ export async function openSession(command: BrowseRequest) {
       // Downloads `application/pdf` navigations instead of opening Chrome's viewer (`browse downloads` lists them).
       ...(values["no-pdf-viewer"] === true ? { enablePdfViewer: false } : {}),
       ...(workspaceId ? { workspaceId } : {}),
+      ...(extensionIds.length > 0 ? { extensionIds } : {}),
     };
     const createPayloadHash = createHash("sha256").update(canonicalWireJson(createPayload)).digest("hex");
     const nowMs = Date.now();

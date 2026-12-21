@@ -5,6 +5,7 @@ import { IncompleteCloseError, StaleGenerationError } from "@belljar/contracts";
 import { type BrowserSlot, BrowserSlots, type LocalLeaseProviderOptions } from "./browser-slots.ts";
 import type { ChromeBinaryInfo } from "./chrome-binary.ts";
 import type { PinnedProxyHostMap } from "./egress/proxy-config.ts";
+import { assertExtensionDirCount } from "./extensions.ts";
 import { capacityFromAdmission, refuseAcquire, singleFlightTeardown } from "./lease-capacity.ts";
 import { LeaseCustody } from "./lease-custody.ts";
 import { type ActiveLeaseRecord, bindSlot } from "./slot-binding.ts";
@@ -113,6 +114,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
       maxConcurrent: this.slots.maxConcurrent,
     });
     if (!window.ok) return window.refusal;
+    assertExtensionDirCount(spec.stagedExtensionDirs ?? []);
 
     const leaseId = randomUUID();
     const effectiveSpkiPins = spec.egressPolicy.spkiPins ?? this.slots.defaultSpkiPins;
@@ -190,6 +192,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
             signal: abortController.signal,
             admissionSlotId: lease.leaseId,
             spkiPins: effectiveSpkiPins,
+            enableExtensions: (record.spec.stagedExtensionDirs?.length ?? 0) > 0,
             onUnreaped: (cleanup) => {
               record.unreapedCleanup = cleanup;
             },
@@ -209,9 +212,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
             record.slotAbortController = undefined;
             record.pendingCreateSlot = undefined;
           }
-          if (!record.slot) {
-            record.slot = created;
-          }
+          if (!record.slot) record.slot = created;
           if (record.endingPromise || record.machine.state !== "allocated" || this.closing) {
             throw new Error(`Lease ${lease.leaseId} ended concurrently during slot allocation`);
           }
@@ -222,12 +223,19 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
       }
 
       slot.ownerPrincipalId = record.spec.principalId;
-      slot.reusable = Boolean(record.spec.reusePrincipalSlot);
+      // An extension-loaded Chrome process is never handed to another lease.
+      slot.reusable = Boolean(record.spec.reusePrincipalSlot) && !record.spec.stagedExtensionDirs?.length;
       record.slot = slot;
       const allocateMs = Math.round(performance.now() - allocStart);
 
       // Generation-fenced rebind gate: advances generation before binding egress authority!
-      const { generation, rebindMs, contextMs } = await bindSlot(lease, record, slot, bootMode);
+      const { generation, rebindMs, contextMs } = await bindSlot(
+        lease,
+        record,
+        slot,
+        bootMode,
+        this.slots.slotStartupTimeoutMs,
+      );
 
       if (record.endingPromise || record.machine.state !== "rebinding" || this.closing) {
         throw new Error(`Lease ${lease.leaseId} ended concurrently during readiness setup`);
@@ -300,6 +308,10 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
         userAgent: record.identity?.userAgent ?? record.slot.rawUserAgent,
         renderProfile: record.spec.renderProfile,
         ...(record.identity ? { identity: record.identity } : {}),
+        ...(record.spec.stagedExtensionDirs?.length ? { hasExtensions: true } : {}),
+        ...((options.role ?? "owner") === "owner" && record.extensionBootstrap
+          ? { takePreAttachedExtensionTargets: record.extensionBootstrap.takeCustody }
+          : {}),
         ...(this.slots.secretVault ? { secretVault: this.slots.secretVault } : {}),
         ...(this.slots.onExfilAttempt ? { onExfilAttempt: this.slots.onExfilAttempt } : {}),
       };
@@ -352,6 +364,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
     leaseId: string,
     reason: Contracts.RetirementReason,
   ): Promise<void> {
+    record.extensionBootstrap?.dispose();
     record.slotAbortController?.abort(new Error(`Lease ${leaseId} ended (${reason})`));
     record.slotAbortController = undefined;
     if (record.pendingCreateSlot) {

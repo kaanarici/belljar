@@ -1,4 +1,4 @@
-import { isValidWorkspaceId } from "./artifact-types.ts";
+import { isValidExtensionId, isValidWorkspaceId } from "./artifact-types.ts";
 import type { StrippableResourceType } from "./egress-policy.ts";
 import {
   type CreateLease,
@@ -43,6 +43,7 @@ const CREATE_LEASE_KEYS = new Set([
   "stealth",
   "humanize",
   "workspaceId",
+  "extensionIds",
 ]);
 const RENDER_PROFILE_KEYS = new Set([
   "mode",
@@ -113,21 +114,12 @@ function decodeViewport(raw: unknown): DecodeResult<Render.ViewportSpec> {
   if (!isPlainObject(raw)) return fail("invalid_viewport");
   const vpUnknown = checkAllowedKeys(raw, VIEWPORT_KEYS);
   if (vpUnknown) return fail(`viewport.${vpUnknown}`);
-  const { width, height, deviceScaleFactor } = raw;
+  const { width, height, deviceScaleFactor: dsf } = raw;
   if (!isIntIn(width, 100, 7680) || !isIntIn(height, 100, 4320)) return fail("invalid_viewport_dimensions");
-  if (
-    deviceScaleFactor !== undefined &&
-    (typeof deviceScaleFactor !== "number" ||
-      !Number.isFinite(deviceScaleFactor) ||
-      deviceScaleFactor <= 0 ||
-      deviceScaleFactor > 4)
-  ) {
+  if (dsf !== undefined && (typeof dsf !== "number" || !Number.isFinite(dsf) || dsf <= 0 || dsf > 4)) {
     return fail("invalid_deviceScaleFactor");
   }
-  return {
-    ok: true,
-    value: { width, height, ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}) },
-  };
+  return { ok: true, value: { width, height, ...(dsf !== undefined ? { deviceScaleFactor: dsf } : {}) } };
 }
 
 function decodeScreen(raw: unknown): DecodeResult<Render.ScreenSpec> {
@@ -490,6 +482,12 @@ export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
   if (raw.workspaceId !== undefined) {
     if (!isValidWorkspaceId(raw.workspaceId)) return fail("invalid_workspaceId");
     out.workspaceId = raw.workspaceId;
+  }
+  if (raw.extensionIds !== undefined) {
+    const ids = raw.extensionIds;
+    if (!Array.isArray(ids) || ids.length > 8 || !ids.every(isValidExtensionId))
+      return fail("invalid_extensionIds");
+    out.extensionIds = [...new Set(ids)];
   }
   return { ok: true, value: out };
 }

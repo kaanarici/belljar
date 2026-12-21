@@ -79,15 +79,17 @@ export interface QuietBrowserControlOptions {
   onExfilAttempt?: (event: Contracts.ExfilAttemptEvent) => void;
   /** How native JS dialogs are answered (default `dismiss`); see `JavaScriptDialogPolicy`. */
   dialogPolicy?: Contracts.JavaScriptDialogPolicy;
+  hasExtensions?: boolean;
+  takePreAttachedExtensionTargets?: () => Array<{
+    readonly sessionId: string;
+    readonly targetInfo: Record<string, unknown>;
+    readonly waitingForDebugger?: boolean;
+  }>;
 }
 
 type FetchPattern = Readonly<Record<string, unknown>>;
 
-/**
- * Lease control state. It alone writes the active tab, its main-document facts, and the open/closing/closed
- * lifecycle; helpers get those through fenced transitions, so a late callback from a background tab, a
- * superseded switch, or a `close()` racing `switchTab()` can never update the wrong tab.
- */
+/** Lease control state: owns active tab, main-document facts, and open/closing/closed lifecycle. */
 export class ControlState {
   readonly leaseId: string;
   readonly generation: number;
@@ -106,6 +108,7 @@ export class ControlState {
   readonly workerSessions = new Set<string>();
   readonly pendingChildArms = new Set<Promise<void>>();
   readonly readOnly: boolean;
+  readonly hasExtensions: boolean;
   readonly activeTabListeners = new Set<(previousSessionId: string) => void>();
   identitySeed?: TabIdentitySeed;
   readonly baseFetchPatterns: FetchPattern[] = [];
@@ -175,6 +178,7 @@ export class ControlState {
     this.egressPolicy = options.egressPolicy;
     this.stripTypes = new Set(options.egressPolicy.stripResourceTypes ?? []);
     this.readOnly = options.egressPolicy.readOnly === true;
+    this.hasExtensions = options.hasExtensions === true;
     this.readiness = options.readiness;
     this.userAgent = options.identity?.userAgent ?? options.userAgent ?? "";
     this.renderProfile = options.renderProfile;
@@ -391,11 +395,7 @@ export class ControlState {
     });
   }
 
-  /**
-   * Socket rules for `sid`: none open when read-only; while secrets are registered, only origins every
-   * secret allows. Sent only when they change, so a session with no secrets never gets a rule. Rules only
-   * hold while the Network domain is enabled, so arming enables it (and the bridge refuses to disable it).
-   */
+  /** Socket rules for `sid` (Network enabled while active); sent only on change. */
   async armSocketGuard(sid: string): Promise<void> {
     const allowed = this.readOnly ? [] : (this.secretVault?.sharedOrigins() ?? []);
     const rules = this.socketGuardActive

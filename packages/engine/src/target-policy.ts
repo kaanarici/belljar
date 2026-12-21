@@ -42,4 +42,12 @@ export const CHILD_AUTO_ATTACH = autoAttach(CHILD_TARGET_TYPES);
  */
 export const BROWSER_WORKER_TARGET_TYPES: ReadonlySet<string> = new Set(["shared_worker", "service_worker"]);
 export const BROWSER_WORKER_AUTO_ATTACH = autoAttach(BROWSER_WORKER_TARGET_TYPES);
+/** Extension leases run in a single-use Chrome; hold workers, background pages, and extension/default-context pages before JS executes. */
+export const EXTENSION_TARGET_TYPES: ReadonlySet<string> = new Set([
+  "shared_worker",
+  "service_worker",
+  "background_page",
+  "page",
+]);
+export const EXTENSION_AUTO_ATTACH = autoAttach(EXTENSION_TARGET_TYPES);
 export const WORKER_NESTED_AUTO_ATTACH = autoAttach(["worker"]);

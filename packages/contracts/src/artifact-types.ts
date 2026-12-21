@@ -123,6 +123,10 @@ export function isValidWorkspaceId(raw: unknown): raw is string {
   return typeof raw === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(raw);
 }
 
+export function isValidExtensionId(raw: unknown): raw is string {
+  return typeof raw === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(raw);
+}
+
 function workspaceBase(principalId: string, workspaceId: string): string {
   if (!isValidWorkspaceId(workspaceId)) throw new ArtifactStoreError("invalid_workspace_id");
   return `workspaces/${tenantArtifactPrefix(principalId)}/${workspaceId}`;
@@ -139,6 +143,15 @@ export const workspaceFilesPrefix = (principalId: string, workspaceId: string) =
   `${workspaceBase(principalId, workspaceId)}/files/`;
 export const workspaceFileKey = (principalId: string, workspaceId: string, filename: string) =>
   normalizeArtifactKey(`${workspaceFilesPrefix(principalId, workspaceId)}${encodeURIComponent(filename)}`);
+export const extensionsPrefix = (principalId: string) => `extensions/${tenantArtifactPrefix(principalId)}/`;
+export const extensionZipKey = (principalId: string, extensionId: string) => {
+  if (!isValidExtensionId(extensionId)) throw new ArtifactStoreError("invalid_extension_id");
+  return normalizeArtifactKey(`${extensionsPrefix(principalId)}${extensionId}.zip`);
+};
+export const extensionMetaKey = (principalId: string, extensionId: string) => {
+  if (!isValidExtensionId(extensionId)) throw new ArtifactStoreError("invalid_extension_id");
+  return normalizeArtifactKey(`${extensionsPrefix(principalId)}${extensionId}.meta.json`);
+};
 
 export function validatePutOptions(options: ArtifactPutOptions): void {
   if (options.contentType !== undefined && !/^[\x20-\x7e]{1,256}$/.test(options.contentType)) {

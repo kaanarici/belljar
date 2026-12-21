@@ -240,8 +240,8 @@ function leaseRoute(
       return router.webhooks.route(req, requestId, auth);
     if (req.method === "GET" && path === HTTP_V1_ROUTES.leases)
       return listDirectory(router, req, url, requestId, auth, fetchFn);
-    if (path.startsWith(`${HTTP_V1_ROUTES.workspaces}/`))
-      return Artifacts.serveFleetWorkspaceRoute(req, path, options, auth, requestId, audit.service);
+    const artifact = Artifacts.routeFleetArtifact(req, path, options, auth, requestId, audit);
+    if (artifact) return artifact;
     const match = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
     if (!match?.[1]) return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
     let handle: string;

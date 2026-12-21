@@ -276,6 +276,15 @@ export class DaemonJournal {
     };
   }
 
+  releasePendingCreate(params: { principalId: string; credentialId: string; idempotencyKey: string }): void {
+    this.db
+      .query(
+        `DELETE FROM create_intents
+         WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ? AND status = 'pending'`,
+      )
+      .run(params.principalId, params.credentialId, params.idempotencyKey);
+  }
+
   bindAccepted(params: {
     principalId: string;
     credentialId: string;

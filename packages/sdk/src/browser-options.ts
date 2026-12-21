@@ -48,6 +48,15 @@ export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
   profile?: OpenSessionProfileOptions;
   /** Remote only: stage this persistent workspace's files in the lease's uploads dir before it is ready. */
   workspaceId?: string;
+  /** Searchable metadata for remote sessions. */
+  labels?: Record<string, string>;
+  /**
+   * Local only: confined MV3 extensions as unpacked directory paths, `.zip` paths, or `.zip` bytes. Each is
+   * validated and staged as a private snapshot that is removed when the session (and its forks) close.
+   */
+  extensions?: readonly (string | Uint8Array)[];
+  /** Uploaded extension ids (`browser.extensions.upload`) to load; remote, or local with `artifactStore`. */
+  extensionIds?: readonly string[];
 }
 
 export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
@@ -61,9 +70,11 @@ export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
   adminToken?: string;
   /** Optional fetch implementation override for remote transport (standard Web Fetch API). */
   fetch?: typeof globalThis.fetch;
+  /** Local only: where `browser.extensions` stores uploads that `open({ extensionIds })` loads. */
+  artifactStore?: Contracts.ArtifactStore;
 }
 
-const REMOTE_FORBIDDEN_LOCAL_KNOBS: ReadonlyArray<keyof LocalLeaseProviderOptions> = [
+const REMOTE_FORBIDDEN_LOCAL_KNOBS: ReadonlyArray<keyof CreateBrowserOptions> = [
   "executablePath",
   "warmPoolSize",
   "maxConcurrent",
@@ -79,6 +90,7 @@ const REMOTE_FORBIDDEN_LOCAL_KNOBS: ReadonlyArray<keyof LocalLeaseProviderOption
   "handleSignals",
   "secretVault",
   "onExfilAttempt",
+  "artifactStore",
 ];
 
 /** The API key for `createBrowser({ endpoint })`; throws on a custom provider, local engine knobs or no key. */

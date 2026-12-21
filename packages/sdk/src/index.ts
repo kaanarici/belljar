@@ -181,6 +181,12 @@ export {
   verifyAuditChain,
   verifyAuditExportArchive,
 } from "@belljar/contracts/audit";
+export type { ExtensionRecord } from "@belljar/contracts/extensions";
+export {
+  BLOCKED_EXTENSION_PERMISSIONS,
+  ExtensionValidationError,
+  ZipError,
+} from "@belljar/contracts/extensions";
 export type {
   ProxyRouteRule,
   RemoteFetchReply,
@@ -410,6 +416,7 @@ export {
   SessionClosedError,
   type SessionClosedReason,
 } from "./errors.ts";
+export { type ExtensionsClient, LocalExtensionsClient, RemoteExtensionsClient } from "./extensions.ts";
 export {
   BUILT_IN_BLOCK_LISTS,
   BUILTIN_NAVIGATION_POLICIES,
@@ -461,11 +468,7 @@ export type {
   NetworkRequestPart,
   NetworkRequestSummary,
 } from "./network-inspection.ts";
-export {
-  RemoteArtifactsClient,
-  type StagedLeaseUpload,
-  type WorkspaceHandle,
-} from "./remote-artifacts.ts";
+export { RemoteArtifactsClient, type StagedLeaseUpload, type WorkspaceHandle } from "./remote-artifacts.ts";
 export { RemoteAuditClient, type RemoteAuditClientOptions } from "./remote-audit.ts";
 export { RemoteHttpError, UnsupportedRemoteOperationError } from "./remote-control.ts";
 export {

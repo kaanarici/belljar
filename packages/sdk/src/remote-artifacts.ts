@@ -35,7 +35,7 @@ export interface WorkspaceHandle {
   destroy(): Promise<{ deletedFiles: number }>;
 }
 
-async function failure(res: Response): Promise<RemoteHttpError> {
+export async function failure(res: Response): Promise<RemoteHttpError> {
   let wire: Partial<Contracts.WireErrorBody> | null = null;
   try {
     wire = JSON.parse(await res.text()) as Partial<Contracts.WireErrorBody>;

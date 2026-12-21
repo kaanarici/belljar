@@ -88,6 +88,8 @@ export const HTTP_V1_ROUTES = {
   workspaceFiles: (id: string) => `/v1/workspaces/${encodeURIComponent(id)}/files`,
   workspaceFile: (id: string, filename: string) =>
     `/v1/workspaces/${encodeURIComponent(id)}/files/${encodeURIComponent(filename)}`,
+  extensions: "/v1/extensions",
+  extension: (id: string) => `/v1/extensions/${encodeURIComponent(id)}`,
 } as const;
 
 export type WireErrorCode =
@@ -152,6 +154,8 @@ export interface CreateLease extends Render.SessionStealthOptions {
   egress?: CreateLeaseEgress;
   /** Persistent cross-run workspace to mount (`[a-z0-9][a-z0-9._-]{0,63}`). */
   workspaceId?: string;
+  /** Uploaded confined MV3 extension IDs to load for this session (max 8). */
+  extensionIds?: readonly string[];
 }
 
 export type ReadyWire = Omit<Types.ReadyLease, "controlTokenHash">;
