@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { ArtifactCli } from "@belljar/contracts";
+import { AuditCli } from "@belljar/contracts/audit";
 import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@belljar/sandbox";
 import { startAgent } from "./agent-front.ts";
 import { daemonUsage, type ParsedDaemonCliConfig, parseDaemonCliArgs } from "./daemon-options.ts";
@@ -100,6 +101,10 @@ function ownerArgs(cfg: ParsedDaemonCliConfig): string[] {
     ...(cfg.asyncReap ? ["--async-reap"] : []),
     ...(cfg.apiKeyFile ? ["--api-key-file", cfg.apiKeyFile] : []),
     ...artifactStoreArgs(cfg.artifactStore),
+    // Owners append to the same audit DB and SIEM; the agent front alone runs scheduled exports.
+    ...Object.entries(cfg.audit).flatMap(([flag, value]) =>
+      flag === "audit-export-interval-ms" ? [] : [`--${flag}`, value],
+    ),
   ];
 }
 
@@ -169,6 +174,21 @@ function announce(cfg: ParsedDaemonCliConfig, server: Announced): void {
       JSON.stringify({ event: "daemon_listening", ...where, backend: cfg.backend, asyncReap: cfg.asyncReap }),
     );
   }
+}
+
+/** Opens the artifact store, then the audit log that exports into it. */
+async function openStores(cfg: ParsedDaemonCliConfig) {
+  const artifacts = openArtifactStore(cfg.artifactStore);
+  if (!artifacts.ok) return artifacts;
+  const nodeId = cfg.nodeId ?? `node-${randomBytes(4).toString("hex")}`;
+  const audit = await AuditCli.openService(cfg.audit, process.env, {
+    nodeId,
+    ...(artifacts.store ? { artifactStore: artifacts.store } : {}),
+    // The operator who allows loopback egress may also point the SIEM at a local collector.
+    allowLoopbackWebhooks: cfg.allowAnyLoopback,
+  });
+  if (!audit.ok) return audit;
+  return { ok: true, nodeId, artifactStore: artifacts.store, audit: audit.service } as const;
 }
 
 export async function runDaemonMain(argv: readonly string[]): Promise<number> {
@@ -241,11 +261,12 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     }
   }
   const capacityKey = configuredCapacityKey ?? `belljar_cap_${randomBytes(24).toString("base64url")}`;
-  const artifacts = openArtifactStore(cfg.artifactStore);
-  if (!artifacts.ok) {
-    console.error(artifacts.error);
+  const stores = await openStores(cfg);
+  if (!stores.ok) {
+    console.error(stores.error);
     return 1;
   }
+  const { nodeId, artifactStore, audit } = stores;
 
   let doneResolve!: () => void;
   const donePromise = new Promise<void>((resolve) => {
@@ -253,7 +274,8 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
   });
 
   const daemonOptions: CreateDaemonOptions = {
-    ...(cfg.nodeId ? { nodeId: cfg.nodeId } : {}),
+    nodeId,
+    auditService: audit,
     hostname: cfg.host,
     port: cfg.port,
     backend: cfg.backend,
@@ -289,7 +311,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     capacityReaderKeys: [capacityKey],
     ...(adminToken ? { adminTokens: [adminToken] } : {}),
     ...(cfg.journalDbPath ? { journalDbPath: cfg.journalDbPath } : {}),
-    ...(artifacts.store ? { artifactStore: artifacts.store } : {}),
+    ...(artifactStore ? { artifactStore } : {}),
     ...(cfg.idleShutdownMs !== undefined
       ? {
           idleShutdownMs: cfg.idleShutdownMs,
@@ -300,21 +322,24 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     onSignalExit: () => doneResolve(),
   };
 
-  if (cfg.ownerSlot && cfg.ownerDir && cfg.publicOrigin) {
-    return runOwner({
-      dir: cfg.ownerDir,
-      slot: cfg.ownerSlot,
-      origin: cfg.publicOrigin,
-      daemon: daemonOptions,
-    });
+  try {
+    if (cfg.ownerSlot && cfg.ownerDir && cfg.publicOrigin) {
+      return await runOwner({
+        dir: cfg.ownerDir,
+        slot: cfg.ownerSlot,
+        origin: cfg.publicOrigin,
+        daemon: daemonOptions,
+      });
+    }
+    const server = cfg.ownerDir
+      ? await startAgentForConfig(cfg, daemonOptions, apiKey, () => doneResolve())
+      : startDaemon(daemonOptions);
+    announce(cfg, server);
+    await donePromise;
+    return 0;
+  } finally {
+    await audit.close();
   }
-
-  const server = cfg.ownerDir
-    ? await startAgentForConfig(cfg, daemonOptions, apiKey, () => doneResolve())
-    : startDaemon(daemonOptions);
-  announce(cfg, server);
-  await donePromise;
-  return 0;
 }
 
 if (import.meta.main) {

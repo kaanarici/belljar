@@ -222,12 +222,19 @@ async function serveLeaseFileReads(
   }
   if (live && filename !== undefined) {
     const file = resolveLeaseDownload(live.managed, live.runtime, filename);
+    const meta = { bytes: file.bytes };
+    manager.audit?.resource("file.downloaded", live.managed.principalId, file.filename, { leaseId, meta });
     return fileResponse(Bun.file(file.path), file, requestId);
   }
   const store = manager.artifactStore;
   if (!actor || !store || subPath === "/uploads")
     throw new DaemonHttpError(404, "not_found", "lease_not_found");
-  return serveArchivedDownloads(store, actor.principalId, leaseId, filename, requestId);
+  const archived = await serveArchivedDownloads(store, actor.principalId, leaseId, filename, requestId);
+  if (filename !== undefined && archived.ok) {
+    const meta = { bytes: Number(archived.headers.get("content-length") ?? 0) };
+    manager.audit?.resource("file.downloaded", actor.principalId, filename, { leaseId, meta });
+  }
+  return archived;
 }
 /**
  * `application/octet-stream` streams up to `MAX_UPLOAD_BYTES`, named by `?filename=` or a percent-encoded

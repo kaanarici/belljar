@@ -29,6 +29,17 @@ export interface WebhookPayload {
 export interface WebhookOptions {
   allowLoopbackWebhooks?: boolean;
   webhookTimeoutMs?: number;
+  /** Called after a registration is created or deleted (audit hook); gets the URL origin, never the secret. */
+  onMutation?: (
+    event: "webhook.created" | "webhook.deleted",
+    info: { principalId: string; webhookId: string; url?: string },
+  ) => void;
+}
+/** A validated destination: `url` dials the pinned address literal, `authority` and `serverName` keep the name. */
+export interface ResolvedWebhookTarget {
+  readonly url: string;
+  readonly authority: string;
+  readonly serverName: string;
 }
 
 function digest(body: string | Uint8Array, secret: string, t: number) {
@@ -121,7 +132,14 @@ function publicAddress(address: string) {
   );
 }
 
-async function resolveTarget(raw: string, allowLoopback: boolean) {
+/**
+ * Resolves `raw` and returns a target pinned to one validated address, or `undefined` when any resolved
+ * address is private, link-local, metadata or otherwise non-public (loopback only with `allowLoopback`).
+ */
+export async function resolveSafeWebhookTarget(
+  raw: string,
+  allowLoopback: boolean,
+): Promise<ResolvedWebhookTarget | undefined> {
   const target = new URL(raw);
   const host = target.hostname.replace(/^\[|\]$/g, "");
   const local = allowLoopback && isLoopbackHost(host);
@@ -141,41 +159,53 @@ async function resolveTarget(raw: string, allowLoopback: boolean) {
   return { url: target.href, authority, serverName: host };
 }
 
-type Subscription = RegisteredWebhook & {
-  target: NonNullable<Awaited<ReturnType<typeof resolveTarget>>>;
-  cancellation: AbortController;
-};
+type Subscription = RegisteredWebhook & { target: ResolvedWebhookTarget; cancellation: AbortController };
 type Delivery = { subscription: Subscription; payload: WebhookPayload };
 
-async function deliver({ subscription, payload }: Delivery, timeoutMs: number) {
-  const { target, secret, cancellation } = subscription;
-  const body = JSON.stringify(payload);
+export interface SignedWebhookDelivery {
+  readonly target: ResolvedWebhookTarget;
+  readonly secret: string;
+  readonly body: string;
+  readonly event: string;
+  readonly deliveryId: string;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal;
+  readonly fetch?: typeof globalThis.fetch;
+}
+
+/**
+ * POSTs a signed JSON body to the pinned address: 3 attempts with 100 ms / 200 ms backoff on network
+ * errors, 408, 429 and 5xx; other non-2xx statuses throw at once. Returns quietly when `signal` aborts.
+ */
+export async function deliverSignedWebhook(delivery: SignedWebhookDelivery): Promise<void> {
+  const { target, secret, body, signal } = delivery;
+  const send = delivery.fetch ?? fetch;
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt) await delay(100 * 2 ** (attempt - 1), undefined, { signal: cancellation.signal });
-    if (cancellation.signal.aborted) return;
+    if (attempt) await delay(100 * 2 ** (attempt - 1), undefined, { signal });
+    if (signal.aborted) return;
     const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(), timeoutMs);
+    const timer = setTimeout(() => timeout.abort(), delivery.timeoutMs);
     let response: Response;
     try {
-      response = await fetch(target.url, {
+      response = await send(target.url, {
         method: "POST",
         redirect: "error",
         proxy: false,
         keepalive: false,
         tls: { serverName: target.serverName, rejectUnauthorized: true },
-        signal: AbortSignal.any([timeout.signal, cancellation.signal]),
+        signal: AbortSignal.any([timeout.signal, signal]),
         headers: {
           host: target.authority,
           "content-type": "application/json",
-          "x-belljar-event": payload.event,
-          "x-belljar-delivery-id": payload.deliveryId,
+          "x-belljar-event": delivery.event,
+          "x-belljar-delivery-id": delivery.deliveryId,
           "x-belljar-signature-256": signWebhookPayload(body, secret),
         },
         body,
       });
       await response.body?.cancel();
     } catch (error) {
-      if (cancellation.signal.aborted) return;
+      if (signal.aborted) return;
       if (attempt === 2) throw error;
       continue;
     } finally {
@@ -183,8 +213,20 @@ async function deliver({ subscription, payload }: Delivery, timeoutMs: number) {
     }
     if (response.ok) return;
     if (attempt === 2 || (response.status < 500 && response.status !== 429 && response.status !== 408))
-      throw new Error("webhook_rejected");
+      throw new Error(`webhook_rejected:${response.status}`);
   }
+}
+
+function deliver({ subscription, payload }: Delivery, timeoutMs: number) {
+  return deliverSignedWebhook({
+    target: subscription.target,
+    secret: subscription.secret,
+    body: JSON.stringify(payload),
+    event: payload.event,
+    deliveryId: payload.deliveryId,
+    timeoutMs,
+    signal: subscription.cancellation.signal,
+  });
 }
 
 const MAX_WEBHOOKS = 4096;
@@ -241,6 +283,7 @@ export class WebhookRegistry {
       this.queued -= queue.length - kept.length;
       if (kept.length) this.queues.set(principal, kept);
       else this.queues.delete(principal);
+      this.options.onMutation?.("webhook.deleted", { principalId: principal, webhookId: entry.webhook.id });
       return new Response(null, { status: 204, headers });
     }
     if (path !== "/v1/webhooks") return missing();
@@ -263,7 +306,7 @@ export class WebhookRegistry {
     this.resolving++;
     let target: Subscription["target"] | undefined;
     try {
-      target = await resolveTarget(url, this.options.allowLoopbackWebhooks === true);
+      target = await resolveSafeWebhookTarget(url, this.options.allowLoopbackWebhooks === true);
     } catch {
       return error(400, "bad_request", "webhook_resolution_failed");
     } finally {
@@ -277,6 +320,13 @@ export class WebhookRegistry {
     tenant.set(webhook.id, { webhook, secret, target, cancellation: new AbortController() });
     this.tenants.set(principal, tenant);
     this.size++;
+    // Origin only: webhook paths and queries often carry the receiver's own secret (Slack, Teams).
+    const origin = new URL(url).origin;
+    this.options.onMutation?.("webhook.created", {
+      principalId: principal,
+      webhookId: webhook.id,
+      url: origin,
+    });
     return Response.json({ webhook, secret }, { status: 201, headers });
   }
 

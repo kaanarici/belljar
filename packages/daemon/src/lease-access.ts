@@ -159,6 +159,17 @@ export class LeaseAccess {
       const { token, expiresAtMs } = result.reply.ticket;
       this.onTicketIssued(hashScopedToken(token), expiresAtMs);
     }
+    const issued = result.status === 204 ? undefined : result.reply.grant;
+    const revoked = params.request.op === "revoke" ? params.request.grantId : undefined;
+    this.ctx.audit?.record({
+      event: issued ? "auth.grant_issued" : "auth.grant_revoked",
+      principalId: params.grant.principalId,
+      credentialId: params.grant.grantId,
+      leaseId: params.leaseId,
+      resourceId: issued?.grantId ?? revoked ?? "",
+      outcome: "ok",
+      ...(issued ? { meta: { scope: issued.scope, capability: issued.capability } } : {}),
+    });
     return result;
   }
   async dispatchOp(params: {
@@ -194,7 +205,7 @@ export class LeaseAccess {
       }
     };
 
-    return managed.opLane.dispatch({
+    const dispatched = managed.opLane.dispatch({
       runtime,
       generation,
       grantId: grant.grantId,
@@ -217,6 +228,18 @@ export class LeaseAccess {
         : {}),
       assertAuthorized,
     });
+    const audit = this.ctx.audit;
+    if (!audit) return dispatched;
+    return dispatched.then(
+      (reply) => {
+        audit.opSettled(managed, request, reply);
+        return reply;
+      },
+      (error: unknown) => {
+        audit.observeEgress(managed);
+        throw error;
+      },
+    );
   }
 
   /**
@@ -361,9 +384,15 @@ export class LeaseAccess {
     content: string | { body: ReadableStream<Uint8Array> | null; declaredBytes?: number },
   ): Promise<LeaseFiles.LeaseUploadReceipt> {
     const { managed, runtime } = this.authorizeLeaseFiles(leaseId, rawToken, "full");
-    return typeof content === "string"
-      ? LeaseFiles.writeLeaseUpload(managed, runtime, filename, content)
-      : LeaseFiles.streamLeaseUpload(managed, runtime, filename, content.body, content.declaredBytes);
+    const written =
+      typeof content === "string"
+        ? LeaseFiles.writeLeaseUpload(managed, runtime, filename, content)
+        : LeaseFiles.streamLeaseUpload(managed, runtime, filename, content.body, content.declaredBytes);
+    return written.then((receipt) => {
+      const meta = { bytes: receipt.bytes };
+      this.ctx.audit?.resource("file.uploaded", managed.principalId, receipt.filename, { leaseId, meta });
+      return receipt;
+    });
   }
 
   async saveProfile(
@@ -378,13 +407,15 @@ export class LeaseAccess {
     }
     try {
       const captured = await runtime.captureProfileData(request.allowedOrigins);
-      return await store.saveAsync({
+      const saved = await store.saveAsync({
         principalId: managed.principalId,
         profileId: request.profileId,
         data: captured.data,
         allowedOrigins: captured.allowedOrigins,
         ...(request.expectedVersion !== undefined ? { expectedVersion: request.expectedVersion } : {}),
       });
+      this.ctx.audit?.resource("profile.saved", managed.principalId, request.profileId, { leaseId });
+      return saved;
     } catch (error) {
       throw Lease.profileHttpError(error);
     }

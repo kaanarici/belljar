@@ -1,3 +1,5 @@
+import type { ArtifactStore } from "@belljar/contracts";
+import type { AuditService, AuditSqlClient } from "@belljar/contracts/audit";
 import type { CreateIntentStore, CreateIntentStoreOptions } from "./intent-rules.ts";
 import type { FleetNodeConfig } from "./placement.ts";
 import type { RouteTokenKeyring } from "./route-token.ts";
@@ -46,4 +48,10 @@ export interface FleetRouterOptions {
   /** Max stale pending intents claimed per reconciliation pass. */
   reconcileBatchSize?: number;
   fetch?: typeof globalThis.fetch;
+  /** Optional audit service; defaults to an owned `AuditService` (backed by Postgres when `postgresClient` is set). */
+  auditService?: AuditService;
+  /** Optional Postgres client backing the default `AuditService` when `auditService` is omitted. */
+  postgresClient?: AuditSqlClient;
+  /** Optional artifact store forwarded to the default `AuditService` for audit export. */
+  artifactStore?: ArtifactStore;
 }

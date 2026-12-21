@@ -1,6 +1,7 @@
 import type * as Contracts from "@belljar/contracts";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 import type { AuthenticatedApiKey } from "./actor-policy.ts";
+import type { DaemonAudit } from "./audit-wiring.ts";
 import type { DaemonAuthStore } from "./auth.ts";
 import { admissionLabels, type DaemonJournal } from "./journal.ts";
 import { LeaseAccess } from "./lease-access.ts";
@@ -35,6 +36,21 @@ class DirectoryLeaseCreator extends LeaseCreator {
   }
 }
 
+/** Records each lease's refused egress before teardown drops its control channel. */
+class AuditedLeaseReaper extends LeaseReaper {
+  constructor(
+    private readonly leaseCtx: Lease.LeaseContext,
+    options: ConstructorParameters<typeof LeaseReaper>[1],
+  ) {
+    super(leaseCtx, options);
+  }
+
+  override startTeardown(...args: Parameters<LeaseReaper["startTeardown"]>) {
+    this.leaseCtx.audit?.observeEgress(args[0]);
+    return super.startTeardown(...args);
+  }
+}
+
 export interface DaemonLeaseManagerOptions extends Contracts.WebhookOptions {
   nodeId: string;
   bootId: string;
@@ -64,6 +80,8 @@ export interface DaemonLeaseManagerOptions extends Contracts.WebhookOptions {
   /** Optional default upstream proxy used to align remote persona geo/timezone/locale. */
   defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
   onLeaseAdmitted?: (leaseId: string) => void;
+  /** Records lease, grant, file, profile, secret, egress and webhook events. */
+  audit?: DaemonAudit;
 }
 
 /**
@@ -90,11 +108,16 @@ export class DaemonLeaseManager {
     this.bootId = options.bootId;
     this.ctx = new Lease.LeaseContext(options.backend, options.auth, options.journal, options.bootId);
     this.ctx.artifactStore = options.artifactStore;
+    const { audit } = options;
+    this.ctx.audit = audit;
+    const onMutation = audit?.webhookHook(options.onMutation) ?? options.onMutation;
     this.webhooks = new DaemonWebhooks({
       allowLoopbackWebhooks: options.allowLoopbackWebhooks,
       webhookTimeoutMs: options.webhookTimeoutMs,
+      ...(onMutation ? { onMutation } : {}),
     });
     this.webhooks.bind(this.ctx, options.onLeaseAdmitted);
+    if (audit) this.auditLifecycle(audit);
     this.creator = new DirectoryLeaseCreator(
       this.ctx,
       options.profileStore,
@@ -102,7 +125,7 @@ export class DaemonLeaseManager {
       options.defaultUpstreamProxy,
     );
     this.access = new LeaseAccess(this.ctx, options.profileStore);
-    this.reaper = new LeaseReaper(this.ctx, {
+    this.reaper = new AuditedLeaseReaper(this.ctx, {
       maxConcurrentReaps: Math.max(1, Math.floor(options.maxConcurrentReaps ?? 4)),
       maxReapQueueDepth: Math.max(1, Math.floor(options.maxReapQueueDepth ?? 256)),
     });
@@ -119,6 +142,26 @@ export class DaemonLeaseManager {
       }, intervalMs);
       this.compactionTimer.unref?.();
     }
+  }
+
+  get audit(): DaemonAudit | undefined {
+    return this.ctx.audit;
+  }
+
+  /** Chains lease admission and confirmed retirement into the audit log, after the webhook hooks. */
+  private auditLifecycle(audit: DaemonAudit): void {
+    const { ctx } = this;
+    const { onAdmitted, onRetired } = ctx;
+    ctx.onAdmitted = (id) => {
+      onAdmitted?.(id);
+      const lease = ctx.leases.get(id);
+      if (lease) audit.leaseCreated(lease);
+    };
+    ctx.onRetired = (id) => {
+      const lease = ctx.leases.get(id);
+      if (lease?.state.kind === "reaped") audit.leaseRetired(lease, lease.state.receipt);
+      onRetired?.(id);
+    };
   }
 
   ownerMetadata(leaseId: string) {

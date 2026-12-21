@@ -478,6 +478,7 @@ export class LeaseCreator {
         ...(request.allowedOrigins ? { allowedOrigins: request.allowedOrigins } : {}),
       });
       if (!loaded) throw new DaemonHttpError(404, "not_found", "profile_not_found");
+      this.ctx.audit?.resource("profile.loaded", principalId, request.profileId);
       return loaded;
     } catch (error) {
       if (error instanceof DaemonHttpError) throw error;

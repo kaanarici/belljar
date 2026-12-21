@@ -3,6 +3,7 @@
 // `@belljar/contracts` artifact HTTP & CLI handlers so files outlive both the lease and its daemon.
 import { debuglog } from "node:util";
 import { ArtifactCli, ArtifactHttp, type ArtifactStore } from "@belljar/contracts";
+import type { AuditService } from "@belljar/contracts/audit";
 import { extractBearer, makeRouterError } from "./proxy.ts";
 
 const log = debuglog("belljar");
@@ -54,9 +55,25 @@ export function serveFleetWorkspaceRoute(
   { artifactStore }: ArtifactRouteOptions,
   authenticate: (token: string | undefined) => { readonly principalId: string } | null,
   requestId: string,
+  auditService?: AuditService,
 ): Promise<Response> {
   const principalId = authenticate(extractBearer(req))?.principalId;
-  return ArtifactHttp.serveWorkspaceRoute(req, path, artifactStore, principalId, requestId);
+  const onAudit: Parameters<typeof ArtifactHttp.serveWorkspaceRoute>[5] = auditService
+    ? (event, info) => {
+        const meta: Record<string, string | number> = {};
+        if (info.filename !== undefined) meta.filename = info.filename;
+        if (info.bytes !== undefined) meta.bytes = info.bytes;
+        if (info.deletedFiles !== undefined) meta.deletedFiles = info.deletedFiles;
+        auditService.recordAsync({
+          event,
+          principalId: info.principalId,
+          resourceId: info.workspaceId,
+          outcome: "ok",
+          ...(Object.keys(meta).length > 0 ? { meta } : {}),
+        });
+      }
+    : undefined;
+  return ArtifactHttp.serveWorkspaceRoute(req, path, artifactStore, principalId, requestId, onAudit);
 }
 
 /** After forwarding a key-authenticated download read: a gone lease or daemon falls back to the archive. */

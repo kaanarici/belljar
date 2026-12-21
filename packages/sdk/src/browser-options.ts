@@ -57,6 +57,8 @@ export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
   endpoint?: string;
   /** API key for remote daemon or FleetRouter authentication. */
   apiKey?: string;
+  /** Optional admin bearer token for remote admin routes such as audit log export. */
+  adminToken?: string;
   /** Optional fetch implementation override for remote transport (standard Web Fetch API). */
   fetch?: typeof globalThis.fetch;
 }

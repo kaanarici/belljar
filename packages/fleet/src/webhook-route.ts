@@ -3,7 +3,7 @@ import { isLoopbackHost, type WebhookOptions, WebhookRegistry } from "@belljar/c
 import type { AuthenticatedPrincipal, PlaceResult } from "./node-client.ts";
 import { extractBearer, makeRouterError } from "./proxy.ts";
 
-type Owner = { principal: string; handle: string; terminal: boolean };
+type Owner = { principal: string; credentialId?: string; handle: string; terminal: boolean };
 
 /** The same egress fields a daemon API key carries; webhook URLs must pass them like any other egress. */
 export interface FleetWebhookPolicy {
@@ -21,6 +21,11 @@ export interface FleetWebhookOptions extends WebhookOptions {
   readonly webhookPolicy?: (actor: AuthenticatedPrincipal) => FleetWebhookPolicy | undefined;
   /** Placement intents tracked for terminal events (default 4,096). */
   readonly maxTrackedIntents?: number;
+  /** Called on lease lifecycle transitions (audit hook), even when no webhooks are registered. */
+  readonly onLeaseEvent?: (
+    event: "lease.created" | "lease.ended" | "lease.lost",
+    info: { principalId: string; credentialId?: string; leaseId: string },
+  ) => void;
 }
 
 /** Mirrors the daemon's webhook route check. */
@@ -41,6 +46,7 @@ export class FleetWebhooks extends WebhookRegistry {
   private readonly intents = new Map<string, Owner>();
   private readonly policy: FleetWebhookOptions["webhookPolicy"];
   private readonly maxIntents: number;
+  private readonly onLeaseEvent: FleetWebhookOptions["onLeaseEvent"];
   /** Intents dropped at the cap; `evictedLive` counts those whose terminal event can no longer fire. */
   evictions = 0;
   evictedLive = 0;
@@ -49,9 +55,11 @@ export class FleetWebhooks extends WebhookRegistry {
     super({
       allowLoopbackWebhooks: options.allowLoopbackWebhooks,
       webhookTimeoutMs: options.webhookTimeoutMs,
+      onMutation: options.onMutation,
     });
     this.policy = options.webhookPolicy;
     this.maxIntents = options.maxTrackedIntents ?? 4096;
+    this.onLeaseEvent = options.onLeaseEvent;
   }
 
   isTracked(handle: string): boolean {
@@ -103,7 +111,7 @@ export class FleetWebhooks extends WebhookRegistry {
     }
     if (previous) this.owners.delete(previous.handle);
     if (this.intents.size >= this.maxIntents) this.evictOne();
-    const owner = { principal, handle, terminal: false };
+    const owner: Owner = { principal, credentialId: actor.credentialId, handle, terminal: false };
     this.intents.set(intent, owner);
     this.owners.set(handle, owner);
     if (acquired.deadlineMs <= Date.now() || (status.retirement && !status.failureCode)) {
@@ -111,6 +119,11 @@ export class FleetWebhooks extends WebhookRegistry {
       return;
     }
     this.emit(principal, "lease.created", handle);
+    this.onLeaseEvent?.("lease.created", {
+      principalId: principal,
+      credentialId: actor.credentialId,
+      leaseId: handle,
+    });
     if (status.failureCode) this.finish(owner, "lease.lost");
   }
 
@@ -118,6 +131,11 @@ export class FleetWebhooks extends WebhookRegistry {
     if (owner.terminal) return;
     owner.terminal = true;
     this.emit(owner.principal, event, owner.handle);
+    this.onLeaseEvent?.(event, {
+      principalId: owner.principal,
+      credentialId: owner.credentialId,
+      leaseId: owner.handle,
+    });
   }
 
   // Consume only the daemon's transition header. Never buffer or parse the op body.
