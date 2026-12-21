@@ -8,7 +8,8 @@
     "./audit": "./src/audit.ts",
     "./control-store": "./src/control-store.ts",
     "./extensions": "./src/extensions.ts",
-    "./proxy": "./src/proxy.ts"
+    "./proxy": "./src/proxy.ts",
+    "./stealth": "./src/stealth.ts"
   },
   "license": "Apache-2.0",
   "repository": {

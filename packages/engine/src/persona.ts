@@ -124,6 +124,8 @@ export interface ResolvePersonaContext {
   hostTimeZone?: string;
   mode?: Contracts.RenderMode;
   upstreamProxy?: Contracts.UpstreamProxyConfig;
+  /** Custom/patched Chromium engine slot supplies native cross-OS WebGL/font/WorkerNavigator coherence. */
+  nativeCrossOsPersona?: boolean;
 }
 
 /**
@@ -187,8 +189,9 @@ export function resolvePersona(
       ? { ...base.windowPosition }
       : undefined;
 
+  const nativeCrossOs = context.nativeCrossOsPersona === true;
   const warnings: string[] = [];
-  if (!hostOsMatched) {
+  if (!hostOsMatched && !nativeCrossOs) {
     warnings.push(
       `Cross-OS persona (${platformSpec.os}) running on ${hostOs} host: WebGL renderer, OS font corpus, and WorkerNavigator.platform come from the underlying browser engine unless a C++-patched Chromium is supplied via BELLJAR_CHROME_PATH.`,
     );
@@ -201,7 +204,7 @@ export function resolvePersona(
     hostOsMatched,
     expectedGpuClass: base.expectedGpuClass,
     expectedDeviceMemoryGb: base.expectedDeviceMemoryGb,
-    workerPlatformCoherent: hostOsMatched,
+    workerPlatformCoherent: hostOsMatched || nativeCrossOs,
     warnings,
   };
 

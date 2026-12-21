@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { debuglog } from "node:util";
 import type {
   ArtifactStore,
   EncryptedProfileMetadata,
@@ -7,6 +8,7 @@ import type {
   ProfileBundleData,
   SessionCookieState,
 } from "@belljar/contracts";
+import { validateStickyProfileFingerprint } from "@belljar/contracts/stealth";
 import {
   type CookieImportConflict,
   deriveOriginsForImportedCookies,
@@ -316,9 +318,14 @@ export class EncryptedProfileStore {
     if (!Array.isArray(bundle.cookies) || !Array.isArray(bundle.origins)) {
       throw new ProfileAuthError("invalid_ciphertext", context.profileId, "decrypted payload missing fields");
     }
+    const fingerprint =
+      bundle.fingerprint !== undefined ? validateStickyProfileFingerprint(bundle.fingerprint) : null;
+    if (bundle.fingerprint !== undefined && !fingerprint)
+      debuglog("belljar")(`profiles: dropped invalid sticky fingerprint on load (${context.profileId})`);
     return {
       cookies: bundle.cookies,
       origins: bundle.origins,
+      ...(fingerprint ? { fingerprint } : {}),
       savedAtMs: typeof bundle.savedAtMs === "number" ? bundle.savedAtMs : record.updatedAtMs,
     };
   }
@@ -430,26 +437,29 @@ export class EncryptedProfileStore {
       params.ttlMs !== undefined ||
       params.expiresAtMs !== undefined;
 
+    const shared = {
+      unchangedCount: merged.unchangedCount,
+      filteredOutCount: merged.filteredOutCount,
+      expiredCount: 0,
+      conflicts: merged.conflicts,
+      normalizedDomains: merged.normalizedDomains,
+    };
     if (!needsSave && existing) {
       return {
+        ...shared,
         metadata: existing.metadata,
         importedCount: 0,
-        unchangedCount: merged.unchangedCount,
-        filteredOutCount: merged.filteredOutCount,
-        expiredCount: 0,
         totalCookies: existing.data.cookies.length,
-        conflicts: merged.conflicts,
-        normalizedDomains: merged.normalizedDomains,
         updated: false,
       };
     }
-
     const metadata = this.save({
       principalId: params.principalId,
       profileId: params.profileId,
       data: {
         cookies: merged.mergedCookies,
         origins: existing?.data.origins ?? [],
+        ...(existing?.data.fingerprint ? { fingerprint: existing.data.fingerprint } : {}),
         savedAtMs: nowMs,
       },
       allowedOrigins: nextOrigins,
@@ -458,16 +468,11 @@ export class EncryptedProfileStore {
       ...(params.expiresAtMs !== undefined ? { expiresAtMs: params.expiresAtMs } : {}),
       nowMs,
     });
-
     return {
+      ...shared,
       metadata,
       importedCount: merged.importedCount,
-      unchangedCount: merged.unchangedCount,
-      filteredOutCount: merged.filteredOutCount,
-      expiredCount: 0,
       totalCookies: merged.mergedCookies.length,
-      conflicts: merged.conflicts,
-      normalizedDomains: merged.normalizedDomains,
       updated: true,
     };
   }

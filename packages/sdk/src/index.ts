@@ -181,9 +181,9 @@ export {
   verifyAuditChain,
   verifyAuditExportArchive,
 } from "@belljar/contracts/audit";
-export type { ExtensionRecord } from "@belljar/contracts/extensions";
 export {
   BLOCKED_EXTENSION_PERMISSIONS,
+  type ExtensionRecord,
   ExtensionValidationError,
   ZipError,
 } from "@belljar/contracts/extensions";
@@ -194,6 +194,21 @@ export type {
   RotateProxyReply,
   RotateProxyRequest,
 } from "@belljar/contracts/proxy";
+export {
+  type ChallengeEvent,
+  type ChallengeLifecycleStage,
+  type ChallengeLiveViewOptions,
+  type ChallengeSolveContext,
+  type ChallengeSolveResult,
+  type ChallengeSolver,
+  type EngineSlotConfig,
+  type EngineSlotInfo,
+  type HandleChallengeOptions,
+  type HandleChallengeOutcome,
+  type HandleChallengeResult,
+  redactChallengeUrl,
+  type StickyProfileFingerprint,
+} from "@belljar/contracts/stealth";
 export {
   type ChromeBinaryInfo,
   GEO_PROFILES,
@@ -403,19 +418,6 @@ export {
   SPECULATIVE_MUTATION_BLOCKED,
 } from "./branch.ts";
 export { BelljarBrowser, createBrowser } from "./browser.ts";
-export type { BrowserFetchOptions } from "./browser-fetch.ts";
-export {
-  type CreateBrowserOptions,
-  DEFAULT_SESSION_TTL_MS,
-  type OpenSessionOptions,
-  type OpenSessionProfileOptions,
-} from "./browser-options.ts";
-export {
-  type LeaseRefusal,
-  LeaseRefusedError,
-  SessionClosedError,
-  type SessionClosedReason,
-} from "./errors.ts";
 export { type ExtensionsClient, LocalExtensionsClient, RemoteExtensionsClient } from "./extensions.ts";
 export {
   BUILT_IN_BLOCK_LISTS,
@@ -451,31 +453,9 @@ export {
   selectCookiesForRequest,
 } from "./fetch.ts";
 export { CATALOG_CLIENT_VERSION, CatalogClient } from "./generated/catalog-client.ts";
-export {
-  CatalogClientV10,
-  type SnapshotV10Input,
-  type WatchV10Input,
-} from "./generated/v1_0/catalog-client.ts";
-export {
-  type ExecuteGraduatedReadCallOptions,
-  type GraduatedReadClient,
-  GraduatedReadRequestError,
-  type RegisterGraduatedReadOptions,
-} from "./graduated-reads.ts";
-export type {
-  ListNetworkRequestsOptions,
-  NetworkRequestDetail,
-  NetworkRequestPart,
-  NetworkRequestSummary,
-} from "./network-inspection.ts";
 export { RemoteArtifactsClient, type StagedLeaseUpload, type WorkspaceHandle } from "./remote-artifacts.ts";
 export { RemoteAuditClient, type RemoteAuditClientOptions } from "./remote-audit.ts";
 export { RemoteHttpError, UnsupportedRemoteOperationError } from "./remote-control.ts";
-export {
-  RemoteLeaseProvider,
-  type RemoteLeaseProviderOptions,
-  validateRemoteEndpointUrl,
-} from "./remote-provider.ts";
 export { replaySemanticSteps, semantic, semanticDriver } from "./semantic.ts";
 export {
   BrowserSession,
@@ -483,17 +463,38 @@ export {
   type SearchSnapshotOptions,
   type SnapshotSearchMatch,
 } from "./session.ts";
-export type {
-  AttachedCdpController,
-  HandoffEndpoint,
-  OpenHandoffEndpointOptions,
-  SaveSessionProfileOptions,
-} from "./session-access.ts";
-export type {
-  CdpBridgeEndpoint,
-  LiveViewEndpoint,
-  OpenCdpEndpointOptions,
-  OpenLiveViewOptions,
-} from "./session-endpoints.ts";
-export { createRemoteCatalogTransport } from "./session-ops.ts";
-export type { WebhookDlqQuery } from "./webhooks.ts";
+export {
+  type AttachedCdpController,
+  type BrowserFetchOptions,
+  CatalogClientV10,
+  type CdpBridgeEndpoint,
+  type CreateBrowserOptions,
+  createRemoteCatalogTransport,
+  DEFAULT_SESSION_TTL_MS,
+  type ExecuteGraduatedReadCallOptions,
+  type GraduatedReadClient,
+  GraduatedReadRequestError,
+  type HandoffEndpoint,
+  type LeaseRefusal,
+  LeaseRefusedError,
+  type ListNetworkRequestsOptions,
+  type LiveViewEndpoint,
+  type NetworkRequestDetail,
+  type NetworkRequestPart,
+  type NetworkRequestSummary,
+  type OpenCdpEndpointOptions,
+  type OpenHandoffEndpointOptions,
+  type OpenLiveViewOptions,
+  type OpenSessionOptions,
+  type OpenSessionProfileOptions,
+  type RegisterGraduatedReadOptions,
+  RemoteLeaseProvider,
+  type RemoteLeaseProviderOptions,
+  type SaveSessionProfileOptions,
+  SessionClosedError,
+  type SessionClosedReason,
+  type SnapshotV10Input,
+  validateRemoteEndpointUrl,
+  type WatchV10Input,
+  type WebhookDlqQuery,
+} from "./session-open.ts";

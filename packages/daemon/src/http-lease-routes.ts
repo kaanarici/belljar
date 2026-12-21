@@ -301,17 +301,22 @@ async function serveLeaseResource(
       "profileId",
       "allowedOrigins",
       "expectedVersion",
+      "includeFingerprint",
     ]);
-    const { expectedVersion } = body;
+    const { expectedVersion, includeFingerprint } = body;
     if (
       expectedVersion !== undefined &&
       (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0)
     ) {
       throw badRequest("invalid_expectedVersion");
     }
+    if (includeFingerprint !== undefined && typeof includeFingerprint !== "boolean") {
+      throw badRequest("invalid_includeFingerprint");
+    }
     const metadata = await manager.access.saveProfile(leaseId, token, {
       ...decodeProfileRequest(body.profileId, body.allowedOrigins),
       ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      ...(includeFingerprint !== undefined ? { includeFingerprint } : {}),
     });
     return makeJsonResponse(200, metadata, requestId);
   }

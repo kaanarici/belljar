@@ -14,6 +14,7 @@ import {
 import type { AuditService } from "@belljar/contracts/audit";
 import type { ControlStore } from "@belljar/contracts/control-store";
 import { parsePemCertificates } from "@belljar/contracts/proxy";
+import type { EngineSlotConfig } from "@belljar/contracts/stealth";
 import {
   LocalLeaseProvider,
   type LocalLeaseProviderOptions,
@@ -41,6 +42,8 @@ export interface CreateDaemonOptions extends WebhookOptions {
   publicOrigin?: string;
   backend?: DaemonBackendKind;
   localProviderOptions?: LocalLeaseProviderOptions;
+  /** Custom/patched Chromium for the local backend; advertised as `CapacityV1.engine`. */
+  engineSlot?: EngineSlotConfig;
   firecrackerProviderOptions?: FirecrackerLeaseProviderOptions;
   customBackend?: DaemonHostBackend;
   apiKeys: readonly DaemonApiKeyConfig[];
@@ -221,7 +224,11 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
           : resolveHostAdmission({ ...options.admission, ...fc.admission }),
     });
   } else {
-    const local = { ...(caBundlePem ? { caBundlePem } : {}), ...options.localProviderOptions };
+    const local = {
+      ...(caBundlePem ? { caBundlePem } : {}),
+      ...(options.engineSlot ? { engineSlot: options.engineSlot } : {}),
+      ...options.localProviderOptions,
+    };
     const warmPoolSize = local.warmPoolSize ?? 0;
     backend = createLocalHostBackend(nodeId, bootId, {
       ...local,

@@ -4,7 +4,18 @@ import http from "node:http";
 import type net from "node:net";
 import { release as osRelease } from "node:os";
 import { debuglog } from "node:util";
-import { type ChromeBinaryInfo, inspectChromeBinaryAsync } from "@belljar/engine";
+import {
+  type EngineSlotConfig,
+  type EngineSlotInfo,
+  isValidEngineDigest,
+  isValidEngineLabel,
+} from "@belljar/contracts/stealth";
+import {
+  buildEngineSlotInfo,
+  type ChromeBinaryInfo,
+  inspectChromeBinaryAsync,
+  verifyEngineBinaryDigest,
+} from "@belljar/engine";
 import { type BrowserSession, createBrowser, EgressRefusedError } from "@belljar/sdk";
 import { resolveRuntimeDir } from "./browse-state.ts";
 import {
@@ -55,7 +66,8 @@ export function extractUpstreamProxyError(tree: string): string | null {
 }
 
 /** The oracle fidelity suite is verified against Google Chrome; Chromium builds drift in subtle ways. */
-export function chromeFlavorWarning(executablePath: string): string | null {
+export function chromeFlavorWarning(executablePath: string, engineLabel?: string): string | null {
+  if (engineLabel && isValidEngineLabel(engineLabel.trim())) return null;
   return /chromium/i.test(executablePath) && !/google[ -]?chrome/i.test(executablePath)
     ? `${executablePath} looks like Chromium, not Google Chrome. Belljar's oracle fidelity results are verified against Google Chrome Stable; install it or set BELLJAR_CHROME_PATH.`
     : null;
@@ -154,6 +166,53 @@ async function probeDenyAllEgress(session: BrowserSession, timeoutMs: number): P
   }
 }
 
+function readDoctorEngineSlot(checks: DoctorCheck[]): EngineSlotConfig | undefined {
+  const executablePath = process.env.BELLJAR_CHROME_PATH?.trim() || undefined;
+  const expectedDigest = process.env.BELLJAR_CHROME_DIGEST?.trim() || undefined;
+  const label = process.env.BELLJAR_ENGINE_LABEL?.trim() || undefined;
+  const nativeCrossOs = process.env.BELLJAR_ENGINE_NATIVE_CROSS_OS?.trim() === "1";
+  const errors: string[] = [];
+  if (label !== undefined && !isValidEngineLabel(label)) {
+    errors.push(`Invalid BELLJAR_ENGINE_LABEL "${label}"`);
+  }
+  if (expectedDigest !== undefined && !isValidEngineDigest(expectedDigest)) {
+    errors.push(`Invalid BELLJAR_CHROME_DIGEST "${expectedDigest}" (expected sha256:<64 hex>)`);
+  }
+  if (errors.length > 0) {
+    checks.push({
+      name: "engine_slot",
+      ok: false,
+      reason: "invalid_engine_slot",
+      detail: errors.join("; "),
+      hint: "Fix BELLJAR_ENGINE_LABEL / BELLJAR_CHROME_DIGEST environment variables",
+      ms: 0,
+    });
+    return undefined;
+  }
+  if (!executablePath && !expectedDigest && !label && !nativeCrossOs) return undefined;
+  return {
+    ...(executablePath ? { executablePath } : {}),
+    ...(expectedDigest ? { expectedDigest } : {}),
+    ...(label ? { label } : {}),
+    ...(nativeCrossOs ? { capabilities: { nativeCrossOsPersona: true } } : {}),
+  };
+}
+
+function buildDoctorChromePayload(
+  chromeInfo: ChromeBinaryInfo | null,
+  engineSlot: EngineSlotConfig | undefined,
+): (ChromeBinaryInfo & { engine: EngineSlotInfo }) | null {
+  if (!chromeInfo) return null;
+  return {
+    executablePath: chromeInfo.executablePath,
+    ...(chromeInfo.productName ? { productName: chromeInfo.productName } : {}),
+    version: chromeInfo.version,
+    major: chromeInfo.major,
+    digest: chromeInfo.digest,
+    engine: buildEngineSlotInfo(chromeInfo, engineSlot),
+  };
+}
+
 function renderDoctorOutput(
   jsonOnly: boolean,
   payload: {
@@ -163,7 +222,7 @@ function renderDoctorOutput(
     arch: string;
     stateDir: string;
     managed: boolean;
-    chrome: ChromeBinaryInfo | null;
+    chrome: (ChromeBinaryInfo & { engine: EngineSlotInfo }) | null;
     coldLaunchMs: number;
     leakedPids: number[];
     checks: DoctorCheck[];
@@ -220,13 +279,15 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
     managedBlocked = !netnsCheck.ok;
   }
 
+  const engineSlot = readDoctorEngineSlot(checks);
   let chromeInfo: ChromeBinaryInfo | null = null;
   if (!managedBlocked) {
     const binaryStart = performance.now();
     try {
       const versionTimeoutMs = phaseTimeoutMs(DEFAULT_VERSION_TIMEOUT_MS, 200);
-      chromeInfo = await inspectChromeBinaryAsync(undefined, { versionTimeoutMs });
-      const flavor = chromeFlavorWarning(chromeInfo.executablePath);
+      chromeInfo = await inspectChromeBinaryAsync(engineSlot?.executablePath, { versionTimeoutMs });
+      verifyEngineBinaryDigest(chromeInfo, engineSlot?.expectedDigest);
+      const flavor = chromeFlavorWarning(chromeInfo.executablePath, engineSlot?.label);
       if (flavor) warnings.push(flavor);
       const isFullSha256 = /^sha256:[0-9a-f]{64}$/.test(chromeInfo.digest);
       checks.push({
@@ -320,15 +381,7 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
     arch: process.arch,
     stateDir,
     managed,
-    chrome: chromeInfo
-      ? {
-          executablePath: chromeInfo.executablePath,
-          ...(chromeInfo.productName ? { productName: chromeInfo.productName } : {}),
-          version: chromeInfo.version,
-          major: chromeInfo.major,
-          digest: chromeInfo.digest,
-        }
-      : null,
+    chrome: buildDoctorChromePayload(chromeInfo, engineSlot),
     coldLaunchMs,
     leakedPids,
     checks,

@@ -65,6 +65,9 @@ export function openTool(reg: McpRegistry.SessionRegistry): ToolDef {
           description:
             "Uploaded confined MV3 extension ids to load (max 8; upload with `belljar extension upload`)",
         },
+        engineLabel: str(
+          "Optional custom engine slot label ([A-Za-z0-9][A-Za-z0-9._-]{0,63}) for fleet/daemon affinity",
+        ),
         maxBytes: integer(1, undefined, "Egress byte budget for the session"),
         ttlMs: integer(
           1_000,

@@ -2,9 +2,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
-import { canonicalWireJson, mergeSessionPersona, normalizeSessionStealth } from "@belljar/contracts";
+import { canonicalWireJson } from "@belljar/contracts";
 import { ExtensionValidationError } from "@belljar/contracts/extensions";
-import { resolveMergedPersona, resolveUpstreamProxyWithGeo } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-policy.ts";
 import { definiteCapacityRefusal, sanitizeAdmissionReason } from "./admission.ts";
@@ -13,6 +12,7 @@ import { artifactStoreUnavailable, hydrateWorkspace } from "./lease-artifacts.ts
 import { cleanupStagedExtensions, hydrateForNewLease, recordExtensionsLoaded } from "./lease-extensions.ts";
 import { removeLeaseFilesDir } from "./lease-files.ts";
 import * as Lease from "./lease-model.ts";
+import { resolveLeaseRender } from "./lease-profile.ts";
 import { DaemonHttpError, LeaseOpLane } from "./ops.ts";
 export type CreateResult = { status: 201 | 202; reply: Contracts.CreateReply };
 
@@ -173,41 +173,24 @@ export class LeaseCreator {
     if (body.engineDigest && body.engineDigest !== cap.engineDigest) {
       throw new DaemonHttpError(400, "bad_request", "engine_digest_mismatch");
     }
-    const { persona: personaInput, humanize } = normalizeSessionStealth(body);
-    const microvm = cap.isolation === "microvm_single_use";
-    if (body.extensionIds?.length && microvm) {
+    if (body.engineLabel && body.engineLabel !== cap.engine?.label) {
+      throw new DaemonHttpError(400, "bad_request", "engine_label_mismatch");
+    }
+    if (body.extensionIds?.length && cap.isolation === "microvm_single_use") {
       throw new DaemonHttpError(400, "bad_request", "extensions_unsupported_on_firecracker");
     }
-    const fallbackMode = cap.renderModes.includes(this.defaultRenderProfile.mode)
-      ? this.defaultRenderProfile.mode
-      : (cap.renderModes[0] ?? "headless-new");
-    const merged = await mergeSessionPersona(
-      personaInput,
-      body.renderProfile,
-      {
-        mode: body.renderProfile?.mode ?? fallbackMode,
-        hostPlatform: microvm ? "linux" : process.platform,
-        hostArch: microvm ? "x64" : process.arch,
-        upstreamProxy: this.defaultUpstreamProxy,
-      },
-      { resolveMergedPersona, resolveUpstreamProxyWithGeo },
-    );
-    if (merged) this.hostClosedCheck();
-    const baseProfile =
-      merged?.renderProfile ??
-      (body.renderProfile
-        ? { ...this.defaultRenderProfile, ...body.renderProfile }
-        : this.defaultRenderProfile);
-    const renderProfile =
-      body.enablePdfViewer !== undefined
-        ? { ...baseProfile, enablePdfViewer: body.enablePdfViewer }
-        : baseProfile;
-    const resolvedPersona =
-      merged && body.enablePdfViewer !== undefined ? { ...merged.persona, renderProfile } : merged?.persona;
+    const loadedProfile = profile ? await this.loadProfile(actor.principalId, profile) : undefined;
+    const { renderProfile, resolvedPersona, humanize } = await resolveLeaseRender({
+      body,
+      cap,
+      ...(loadedProfile ? { loadedProfile } : {}),
+      defaultRenderProfile: this.defaultRenderProfile,
+      ...(this.defaultUpstreamProxy ? { defaultUpstreamProxy: this.defaultUpstreamProxy } : {}),
+    });
+    this.hostClosedCheck();
     if (!cap.renderModes.includes(renderProfile.mode)) {
       throw new DaemonHttpError(400, "bad_request", "render_mode_unsupported");
     }
-    const loadedProfile = profile ? await this.loadProfile(actor.principalId, profile) : undefined;
     const pending = {
       ...(loadedProfile ? { pendingProfile: loadedProfile } : {}),
       ...(body.workspaceId ? { workspaceId: body.workspaceId } : {}),
@@ -276,6 +259,7 @@ export class LeaseCreator {
       creatorKeyVersion: actor.keyVersion,
       capabilityCeiling: actor.capabilityCeiling,
       acquired: acquireResult,
+      renderProfile: prepared.renderProfile,
       ...(prepared.resolvedPersona ? { persona: prepared.resolvedPersona } : {}),
       ...(prepared.humanize !== undefined ? { humanize: prepared.humanize } : {}),
       issuedByIdempotency: new Map(),

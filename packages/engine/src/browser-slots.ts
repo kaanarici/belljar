@@ -3,15 +3,12 @@ import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { HostAdmissionController, UnconfirmedProcessExitError } from "@belljar/contracts";
+import type { EngineSlotConfig, EngineSlotInfo } from "@belljar/contracts/stealth";
 import { type CdpSendOptions, createPipeTransport, QuietCdpClient } from "./cdp.ts";
-import {
-  assertSafeChromeExtraArgs,
-  type LaunchedChrome,
-  launchChromeProcess,
-  mergeSpkiPins,
-} from "./chrome.ts";
-import { buildPersonaUserAgent, type ChromeBinaryInfo, inspectChromeBinary } from "./chrome-binary.ts";
+import { type LaunchedChrome, launchChromeProcess, mergeSpkiPins } from "./chrome.ts";
+import { buildPersonaUserAgent, type ChromeBinaryInfo } from "./chrome-binary.ts";
 import { HostEgressBroker, type SecretVault } from "./egress.ts";
+import { resolveEngineSlot, reverifyEngineBinaryDigest } from "./engine-slot.ts";
 import { extractFullBrowserVersion } from "./identity.ts";
 import { singleFlightTeardown } from "./lease-capacity.ts";
 import { tracePipe } from "./pipe-trace.ts";
@@ -53,6 +50,8 @@ export interface LocalLeaseProviderOptions {
   displayMode?: Contracts.ChromeDisplayMode;
   /** Optional non-reserved Chrome switches (validated by `assertSafeChromeExtraArgs`), e.g. for patched binaries. */
   extraChromeArgs?: readonly string[];
+  /** Custom/patched Chromium slot: path, digest pin, routing label, extra switches, capabilities. */
+  engineSlot?: EngineSlotConfig;
   controlTokenTtlMs?: number;
   slotStartupTimeoutMs?: number;
   admission?: HostAdmissionController | Contracts.HostAdmissionOptions;
@@ -79,6 +78,7 @@ type StartWarmSlotResult =
 
 export class BrowserSlots {
   readonly binaryInfo: ChromeBinaryInfo;
+  readonly engineSlotInfo: EngineSlotInfo;
   readonly warmPoolSize: number;
   readonly maxConcurrent: number;
   readonly defaultRenderProfile: Contracts.RenderProfile;
@@ -97,6 +97,7 @@ export class BrowserSlots {
   readonly principalReusableSlots = new Map<string, BrowserSlot>();
   readonly unreapedCleanups = new Set<OrphanedChromeCleanup>();
   readonly trackedPids = new Set<number>();
+  private readonly expectedDigest?: string;
   private readonly inFlightByKey = new Map<string, number>();
   private readonly inFlightTasksByKey = new Map<string, Set<Promise<void>>>();
 
@@ -107,7 +108,11 @@ export class BrowserSlots {
     readonly inFlightWarmups: Set<Promise<void>>,
     private readonly isClosing: () => boolean,
   ) {
-    this.binaryInfo = inspectChromeBinary(options.executablePath);
+    const engine = resolveEngineSlot(options);
+    this.binaryInfo = engine.binaryInfo;
+    this.engineSlotInfo = engine.engineSlotInfo;
+    this.extraChromeArgs = engine.extraChromeArgs;
+    this.expectedDigest = options.engineSlot?.expectedDigest;
     this.warmPoolSize = Math.max(0, options.warmPoolSize ?? 2);
     this.maxConcurrent = Math.max(1, options.maxConcurrent ?? 8);
     this.defaultRenderProfile = options.defaultRenderProfile ?? {
@@ -119,8 +124,6 @@ export class BrowserSlots {
     this.defaultSpkiPins = mergeSpkiPins(options.defaultSpkiPins, options.caBundlePem);
     this.graphicsMode = options.graphicsMode;
     this.displayMode = options.displayMode;
-    this.extraChromeArgs = options.extraChromeArgs ? [...options.extraChromeArgs] : [];
-    if (this.extraChromeArgs.length > 0) assertSafeChromeExtraArgs(this.extraChromeArgs);
     this.slotStartupTimeoutMs = Math.max(50, options.slotStartupTimeoutMs ?? 15_000);
     this.upstreamProxy = options.upstreamProxy;
     this.fallbackUpstreamProxies = options.fallbackUpstreamProxies;
@@ -338,14 +341,10 @@ export class BrowserSlots {
       ...(options.signal ? { signal: options.signal } : {}),
     });
 
-    if (options.signal?.aborted) {
-      throw options.signal.reason instanceof Error
-        ? options.signal.reason
-        : new Error("Slot creation aborted before launch");
-    }
-    if (startupDeadline <= Date.now()) {
-      throw new Error("Slot creation deadline already expired");
-    }
+    const abortErr = () =>
+      options.signal?.reason instanceof Error ? options.signal.reason : new Error("Slot creation aborted");
+    if (options.signal?.aborted) throw abortErr();
+    if (startupDeadline <= Date.now()) throw new Error("Slot creation deadline already expired");
 
     const broker = await HostEgressBroker.start({
       ...(this.upstreamProxy ? { upstreamProxy: this.upstreamProxy } : {}),
@@ -356,27 +355,30 @@ export class BrowserSlots {
     });
     if (options.signal?.aborted || startupDeadline <= Date.now()) {
       await broker.close();
-      throw options.signal?.aborted
-        ? options.signal.reason instanceof Error
-          ? options.signal.reason
-          : new Error("Slot creation aborted")
-        : new Error("Slot creation deadline expired");
+      throw options.signal?.aborted ? abortErr() : new Error("Slot creation deadline expired");
     }
 
     // Broker starts with NO binding (DENY ALL) so Chrome makes zero external calls while warm.
     const spkiPins = options.spkiPins && options.spkiPins.length > 0 ? [...options.spkiPins] : undefined;
-    const chrome = launchChromeProcess({
-      executablePath: this.binaryInfo.executablePath,
-      renderProfile: profile,
-      proxyPort: broker.port,
-      userAgent: buildPersonaUserAgent(this.binaryInfo.major, profile),
-      ...(this.graphicsMode ? { graphicsMode: this.graphicsMode } : {}),
-      ...(this.displayMode ? { displayMode: this.displayMode } : {}),
-      ...(spkiPins ? { spkiPins } : {}),
-      ...(this.caBundlePem ? { caBundlePem: this.caBundlePem } : {}),
-      ...(this.extraChromeArgs.length > 0 ? { extraArgs: [...this.extraChromeArgs] } : {}),
-      ...(options.enableExtensions ? { enableExtensions: true } : {}),
-    });
+    let chrome: LaunchedChrome;
+    try {
+      reverifyEngineBinaryDigest(this.binaryInfo.executablePath, this.expectedDigest);
+      chrome = launchChromeProcess({
+        executablePath: this.binaryInfo.executablePath,
+        renderProfile: profile,
+        proxyPort: broker.port,
+        userAgent: buildPersonaUserAgent(this.binaryInfo.major, profile),
+        ...(this.graphicsMode ? { graphicsMode: this.graphicsMode } : {}),
+        ...(this.displayMode ? { displayMode: this.displayMode } : {}),
+        ...(spkiPins ? { spkiPins } : {}),
+        ...(this.caBundlePem ? { caBundlePem: this.caBundlePem } : {}),
+        ...(this.extraChromeArgs.length > 0 ? { extraArgs: [...this.extraChromeArgs] } : {}),
+        ...(options.enableExtensions ? { enableExtensions: true } : {}),
+      });
+    } catch (error) {
+      await broker.close();
+      throw error;
+    }
     this.trackedPids.add(chrome.pid);
     void chrome.exited.then(() => this.trackedPids.delete(chrome.pid));
 
@@ -442,38 +444,32 @@ export class BrowserSlots {
     }
   }
 
+  private async teardownResources(target: {
+    chrome: LaunchedChrome;
+    cdp?: QuietCdpClient;
+    broker: HostEgressBroker;
+  }): Promise<number> {
+    target.broker.revoke();
+    target.cdp?.close();
+    const pid = target.chrome.pid;
+    const reapRes = await target.chrome.killAndReap();
+    if (reapRes && reapRes.exited === false) throw new UnconfirmedProcessExitError("chrome", pid);
+    await target.broker.close();
+    this.trackedPids.delete(pid);
+    return pid;
+  }
+
   destroyUnreapedChrome(entry: OrphanedChromeCleanup): Promise<number> {
     return singleFlightTeardown(entry, async () => {
-      entry.broker.revoke();
-      entry.cdp?.close();
-      const pid = entry.chrome.pid;
-      const reapRes = await entry.chrome.killAndReap();
-      if (reapRes && reapRes.exited === false) {
-        throw new UnconfirmedProcessExitError("chrome", pid);
-      }
-      await entry.broker.close();
-      this.trackedPids.delete(pid);
-      if (entry.admissionSlotId) {
-        this.admission.releaseSlot(entry.admissionSlotId);
-      }
+      const pid = await this.teardownResources(entry);
+      if (entry.admissionSlotId) this.admission.releaseSlot(entry.admissionSlotId);
       this.unreapedCleanups.delete(entry);
       return pid;
     });
   }
 
   destroySlot(slot: BrowserSlot): Promise<number> {
-    return singleFlightTeardown(slot, async () => {
-      slot.broker.revoke();
-      slot.cdp.close();
-      const pid = slot.chrome.pid;
-      const reapRes = await slot.chrome.killAndReap();
-      if (reapRes && reapRes.exited === false) {
-        throw new UnconfirmedProcessExitError("chrome", pid);
-      }
-      await slot.broker.close();
-      this.trackedPids.delete(pid);
-      return pid;
-    });
+    return singleFlightTeardown(slot, () => this.teardownResources(slot));
   }
 
   // Admission must succeed before removing a slot from either pool. Callers

@@ -102,6 +102,8 @@ export interface PersonaContext {
   hostPlatform?: NodeJS.Platform;
   hostArch?: string;
   upstreamProxy?: UpstreamProxyConfig;
+  /** True when a custom/patched Chromium engine slot provides native cross-OS WebGL/font/Worker coherence. */
+  nativeCrossOsPersona?: boolean;
 }
 
 /** Engine persona resolvers, injected so contracts keeps zero workspace dependencies. */
