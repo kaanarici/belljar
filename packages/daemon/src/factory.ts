@@ -14,7 +14,12 @@ import {
 import type { AuditService } from "@belljar/contracts/audit";
 import type { ControlStore } from "@belljar/contracts/control-store";
 import { parsePemCertificates } from "@belljar/contracts/proxy";
-import { LocalLeaseProvider, type LocalLeaseProviderOptions, type UpstreamProxyPool } from "@belljar/engine";
+import {
+  LocalLeaseProvider,
+  type LocalLeaseProviderOptions,
+  sweepStaleExtensionDirs,
+  type UpstreamProxyPool,
+} from "@belljar/engine";
 import { type EncryptedProfileStore, sweepStaleRecordingDirs } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
 import type { DaemonApiKeyConfig } from "./actor-policy.ts";
@@ -193,6 +198,7 @@ export function createFirecrackerHostBackend(
 
 export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
   sweepStaleRecordingDirs();
+  sweepStaleExtensionDirs();
   const nodeId = options.nodeId ?? `node-${randomUUID().slice(0, 8)}`;
   const bootId = options.bootId ?? `boot-${randomUUID().slice(0, 12)}`;
   const backendKind = options.backend ?? "local";

@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Confined Manifest V3 extensions: upload/list/get/delete clients and per-session local staging.
 import { randomUUID } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { debuglog } from "node:util";
 import { type ArtifactStore, HTTP_V1_ROUTES } from "@belljar/contracts";
 import {
   type ExtensionRecord,
   ExtensionValidationError,
   extensionZipKey,
+  getExtensionRecord,
   isValidExtensionId,
   type ListExtensionsReply,
-  MAX_EXTENSION_ZIP_BYTES,
   MAX_EXTENSIONS_PER_LEASE,
   serveExtensionRoute,
   validateExtensionZip,
 } from "@belljar/contracts/extensions";
 import {
   packExtensionDir,
+  readExtensionZipFile,
   type StagedExtension,
   stageExtensionSource,
   stageExtensionZipBytes,
@@ -40,14 +41,16 @@ export interface ExtensionsClient {
 /** Validated zip bytes for a source, so a blocked permission or MV2 manifest fails before the network. */
 function validatedZip(source: string | Uint8Array): Uint8Array<ArrayBuffer> {
   if (typeof source === "string") {
-    const st = statSync(source);
+    const st = lstatSync(source);
+    if (st.isSymbolicLink()) throw new ExtensionValidationError("extension_symlink_refused");
     if (st.isDirectory()) return packExtensionDir(source);
     if (!st.isFile()) throw new ExtensionValidationError("extension_source_not_file_or_directory");
-    if (st.size > MAX_EXTENSION_ZIP_BYTES) throw new ExtensionValidationError("extension_zip_too_large");
+    const bytes = readExtensionZipFile(source);
+    validateExtensionZip(bytes);
+    return bytes;
   }
-  const bytes = typeof source === "string" ? readFileSync(source) : source;
-  validateExtensionZip(bytes);
-  return new Uint8Array(bytes);
+  validateExtensionZip(source);
+  return new Uint8Array(source);
 }
 
 export function checkExtensionId(id: string): string {
@@ -130,10 +133,11 @@ export async function resolveLocalExtensionDirs(
   options: ResolveLocalExtensionDirsOptions,
 ): Promise<{ dirs: string[]; cleanup(): void }> {
   const sources = options.extensions ?? [];
-  const ids = options.extensionIds ?? [];
-  if (sources.length + ids.length > MAX_EXTENSIONS_PER_LEASE) {
+  const rawIds = options.extensionIds ?? [];
+  if (sources.length + rawIds.length > MAX_EXTENSIONS_PER_LEASE) {
     throw new ExtensionValidationError("too_many_extensions");
   }
+  const ids = [...new Set(rawIds)];
   const { artifactStore: store, principalId } = options;
   if (ids.length > 0 && !store) {
     const message = "open({ extensionIds }) on a local browser needs createBrowser({ artifactStore })";
@@ -151,10 +155,25 @@ export async function resolveLocalExtensionDirs(
   try {
     for (const source of sources) staged.push(stageExtensionSource(source));
     for (const id of ids) {
-      const zip = store ? await store.get(extensionZipKey(principalId, checkExtensionId(id))) : null;
+      const validId = checkExtensionId(id);
+      const [zip, meta] = store
+        ? await Promise.all([
+            store.get(extensionZipKey(principalId, validId)),
+            getExtensionRecord(store, principalId, validId),
+          ])
+        : [null, null];
       const message = `Extension "${id}" is not uploaded`;
       if (!zip)
         throw new RemoteHttpError({ status: 404, code: "not_found", reason: "extension_not_found", message });
+      const validated = validateExtensionZip(zip.body);
+      if (meta && meta.sha256 !== validated.sha256) {
+        throw new RemoteHttpError({
+          status: 409,
+          code: "stale_generation",
+          reason: "extension_metadata_mismatch",
+          message: `Extension "${id}" zip does not match stored metadata`,
+        });
+      }
       staged.push(stageExtensionZipBytes(zip.body));
     }
   } catch (error) {

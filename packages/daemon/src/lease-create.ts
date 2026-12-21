@@ -3,17 +3,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { canonicalWireJson, mergeSessionPersona, normalizeSessionStealth } from "@belljar/contracts";
+import { ExtensionValidationError } from "@belljar/contracts/extensions";
 import { resolveMergedPersona, resolveUpstreamProxyWithGeo } from "@belljar/engine";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-policy.ts";
 import { definiteCapacityRefusal, sanitizeAdmissionReason } from "./admission.ts";
 import type { JournalCreateRecord } from "./journal.ts";
 import { artifactStoreUnavailable, hydrateWorkspace } from "./lease-artifacts.ts";
-import {
-  cleanupStagedExtensions,
-  hydrateLeaseExtensions,
-  recordExtensionsLoaded,
-} from "./lease-extensions.ts";
+import { cleanupStagedExtensions, hydrateForNewLease, recordExtensionsLoaded } from "./lease-extensions.ts";
 import { removeLeaseFilesDir } from "./lease-files.ts";
 import * as Lease from "./lease-model.ts";
 import { DaemonHttpError, LeaseOpLane } from "./ops.ts";
@@ -165,23 +162,22 @@ export class LeaseCreator {
     profile?: Lease.LeaseProfileRequest,
   ) {
     const { ctx } = this;
-    if (body.ttlMs > actor.maxTtlMs) {
+    if (body.ttlMs > actor.maxTtlMs)
       throw new DaemonHttpError(400, "bad_request", "ttl_exceeds_policy_ceiling");
+    if ((body.workspaceId !== undefined || body.extensionIds?.length) && !ctx.artifactStore) {
+      throw artifactStoreUnavailable();
     }
-    if (body.workspaceId !== undefined && !ctx.artifactStore) throw artifactStoreUnavailable();
-
     const egressChecked = buildPolicyEnforcedEgress(body.egress, actor);
-    if (!egressChecked.ok) {
-      throw new DaemonHttpError(403, "forbidden", egressChecked.reason);
-    }
-
+    if (!egressChecked.ok) throw new DaemonHttpError(403, "forbidden", egressChecked.reason);
     const cap = ctx.backend.capacity();
     if (body.engineDigest && body.engineDigest !== cap.engineDigest) {
       throw new DaemonHttpError(400, "bad_request", "engine_digest_mismatch");
     }
-
     const { persona: personaInput, humanize } = normalizeSessionStealth(body);
     const microvm = cap.isolation === "microvm_single_use";
+    if (body.extensionIds?.length && microvm) {
+      throw new DaemonHttpError(400, "bad_request", "extensions_unsupported_on_firecracker");
+    }
     const fallbackMode = cap.renderModes.includes(this.defaultRenderProfile.mode)
       ? this.defaultRenderProfile.mode
       : (cap.renderModes[0] ?? "headless-new");
@@ -211,17 +207,13 @@ export class LeaseCreator {
     if (!cap.renderModes.includes(renderProfile.mode)) {
       throw new DaemonHttpError(400, "bad_request", "render_mode_unsupported");
     }
-
-    // Decrypt and authenticate the principal-bound profile before allocating a browser slot.
     const loadedProfile = profile ? await this.loadProfile(actor.principalId, profile) : undefined;
-    const extensions = body.extensionIds?.length
-      ? await hydrateLeaseExtensions(ctx.artifactStore, actor.principalId, body.extensionIds)
-      : undefined;
     const pending = {
       ...(loadedProfile ? { pendingProfile: loadedProfile } : {}),
       ...(body.workspaceId ? { workspaceId: body.workspaceId } : {}),
+      ...(body.extensionIds?.length ? { extensionIds: [...new Set(body.extensionIds)] } : {}),
     };
-    return { cap, egressChecked, renderProfile, resolvedPersona, humanize, pending, extensions };
+    return { cap, egressChecked, renderProfile, resolvedPersona, humanize, pending };
   }
 
   private async acquireManagedLease(
@@ -232,6 +224,7 @@ export class LeaseCreator {
       refuse: (reason: string, retryAfterMs: number) => DaemonHttpError;
     },
     prepared: Awaited<ReturnType<LeaseCreator["prepareLease"]>>,
+    stagedExtensionDirs?: readonly string[],
   ): Promise<Lease.ManagedLease> {
     const { actor, body, journalKey, refuse } = params;
     const { ctx } = this;
@@ -244,12 +237,16 @@ export class LeaseCreator {
       renderProfile: prepared.renderProfile,
       egressPolicy: prepared.egressChecked.policy,
       deadlineMs,
-      ...(prepared.extensions ? { stagedExtensionDirs: prepared.extensions.dirs } : {}),
+      ...(stagedExtensionDirs?.length ? { stagedExtensionDirs: [...stagedExtensionDirs] } : {}),
     };
     let acquireResult: Awaited<ReturnType<Contracts.HostBackend["provider"]["acquire"]>>;
     try {
       acquireResult = await ctx.backend.provider.acquire(spec, randomUUID(), deadlineMs);
     } catch (error) {
+      if (error instanceof ExtensionValidationError) {
+        if (!ctx.journalClosed) ctx.journal.releasePendingCreate(journalKey);
+        throw new DaemonHttpError(400, "bad_request", error.reason);
+      }
       const definite = definiteCapacityRefusal(error);
       if (definite) throw refuse(definite.reason, definite.retryAfterMs);
       // Ambiguous backend throw: never mark definite 429; backend may have partially allocated.
@@ -316,14 +313,14 @@ export class LeaseCreator {
         : pendingFlight);
       this.hostClosedCheck();
     }
+    const existing = ctx.journal.getCreate(actor.principalId, actor.keyId, idempotencyKey);
+    if (existing) {
+      if (existing.bodyHash !== bodyHash)
+        throw new DaemonHttpError(409, "idempotency_conflict", "create_body_mismatch");
+      return this.reconcileExistingCreate(existing, actor, waitMs, signal);
+    }
     const closedReason = ctx.admissionClosedReason();
     if (closedReason) {
-      const existing = ctx.journal.getCreate(actor.principalId, actor.keyId, idempotencyKey);
-      if (existing) {
-        if (existing.bodyHash !== bodyHash)
-          throw new DaemonHttpError(409, "idempotency_conflict", "create_body_mismatch");
-        return this.reconcileExistingCreate(existing, actor, waitMs, signal);
-      }
       this.recordRefusal(closedReason);
       throw new DaemonHttpError(429, "capacity_refused", closedReason, 1_000);
     }
@@ -332,7 +329,6 @@ export class LeaseCreator {
     let extCleanup: (() => void) | undefined;
     try {
       const prepared = await this.prepareLease(body, actor, profile);
-      extCleanup = prepared.extensions?.cleanup;
       const latePending = this.createInFlight.get(flightKey);
       if (latePending) {
         await latePending;
@@ -350,14 +346,28 @@ export class LeaseCreator {
       const refuse = this.capacityRefusal(journalKey);
       let managed: Lease.ManagedLease;
       try {
-        managed = await this.acquireManagedLease({ actor, body, journalKey, refuse }, prepared);
+        let extDirs: string[] | undefined;
+        if (body.extensionIds?.length) {
+          const releasePending = () => {
+            if (!ctx.journalClosed) ctx.journal.releasePendingCreate(journalKey);
+          };
+          const hydrated = await hydrateForNewLease({
+            store: ctx.artifactStore,
+            principalId: actor.principalId,
+            extensionIds: body.extensionIds,
+            capacity: () => ctx.backend.capacity(),
+            refuse,
+            releasePending,
+          });
+          extDirs = hydrated.dirs;
+          extCleanup = hydrated.cleanup;
+        }
+        managed = await this.acquireManagedLease({ actor, body, journalKey, refuse }, prepared, extDirs);
         if (extCleanup) {
           managed.stagedExtensionCleanup = extCleanup;
           extCleanup = undefined;
         }
         ctx.admit(managed);
-        if (body.extensionIds?.length)
-          recordExtensionsLoaded(ctx.audit, actor, managed.leaseId, body.extensionIds);
         if (!ctx.draining) this.startReadinessPump(managed);
       } finally {
         this.createInFlight.delete(flightKey);
@@ -381,23 +391,19 @@ export class LeaseCreator {
     managed.readyPromise = (async () => {
       try {
         const readyResult = await backend.provider.ready(managed.acquired);
-        // Consume the provider's native owner token immediately to openControl at capabilityCeiling,
-        // and never persist or cache the raw native token or internal ready handle.
+        if (managed.extensionIds?.length)
+          recordExtensionsLoaded(this.ctx.audit, managed, managed.leaseId, managed.extensionIds);
         const control = await backend.provider.openControl(readyResult.lease, managed.capabilityCeiling, {
           token: readyResult.controlToken.token,
           role: "owner",
         });
-
         if (Lease.isLeaseEndedOrEnding(managed)) {
           await released(control);
           return;
         }
-
         const runtime = new RuntimeSession(control, {
           ...(managed.humanize !== undefined ? { humanize: managed.humanize } : {}),
         });
-        // One lease files dir from the start: page downloads (guid-named), staged uploads, and the CDP
-        // gateway's download and file-input root all resolve to it, whoever writes first.
         await runtime
           .enableDownloads()
           .catch((error: unknown) => debuglog("belljar")(`lease: downloads not enabled: ${String(error)}`));

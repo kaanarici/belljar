@@ -151,6 +151,15 @@ describe("LocalExtensionsClient and resolveLocalExtensionDirs", () => {
     await expect(resolveLocalExtensionDirs({ extensions: nine, principalId: "p9" })).rejects.toThrow(
       "too_many_extensions",
     );
+
+    // Duplicate extensionIds are deduplicated locally (staged once, not twice)
+    const dedup = await resolveLocalExtensionDirs({
+      extensionIds: ["stored", "stored"],
+      artifactStore: store,
+      principalId: "p9",
+    });
+    expect(dedup.dirs).toHaveLength(1);
+    dedup.cleanup();
   });
 });
 
@@ -228,6 +237,29 @@ describe("browser.open extensions", () => {
     expect(failedDir).not.toBe("");
     expect(existsSync(failedDir)).toBe(false);
     await expect(browser.open({ allow: [], extensionIds: ["x"] })).rejects.toThrow("artifactStore");
+
+    // Closing a session whose control.close() throws still retires the lease and cleans staged dirs.
+    failAcquire = false;
+    const throwingProvider = {
+      ...provider,
+      openControl: async () =>
+        ({
+          leaseId: "l1",
+          generation: 1,
+          role: "owner",
+          capability: "full",
+          close: async () => {
+            throw new Error("control close boom");
+          },
+        }) as unknown,
+    } as unknown as Contracts.LeaseProvider;
+    const browser2 = createBrowser({ provider: throwingProvider });
+    const session2 = await browser2.open({ allow: [], extensions: [zipOf()] });
+    const dir2 = specs[specs.length - 1]?.stagedExtensionDirs?.[0] ?? "";
+    expect(existsSync(dir2)).toBe(true);
+    await expect(session2.close()).rejects.toThrow("control close boom");
+    expect(existsSync(dir2)).toBe(false);
+    await browser2.close();
     await browser.close();
   });
 });

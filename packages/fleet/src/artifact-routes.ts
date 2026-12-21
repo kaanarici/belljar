@@ -4,7 +4,12 @@
 import { debuglog } from "node:util";
 import { ArtifactCli, ArtifactHttp, type ArtifactStore, HTTP_V1_ROUTES } from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
-import { type ExtensionAuditHook, serveExtensionRoute } from "@belljar/contracts/extensions";
+import {
+  type ExtensionAuditHook,
+  type ExtensionDeniedHook,
+  serveExtensionRoute,
+} from "@belljar/contracts/extensions";
+import type { ResolvedRouterAudit } from "./audit-routes.ts";
 import { extractBearer, makeRouterError } from "./proxy.ts";
 
 const log = debuglog("belljar");
@@ -84,9 +89,10 @@ export function serveFleetExtensionRoute(
   { artifactStore }: ArtifactRouteOptions,
   authenticate: (token: string | undefined) => { readonly principalId: string } | null,
   requestId: string,
-  auditService?: AuditService,
+  audit?: Pick<ResolvedRouterAudit, "service" | "denyAnon">,
 ): Promise<Response> {
   const actor = authenticate(extractBearer(req));
+  const auditService = audit?.service;
   const onAudit: ExtensionAuditHook | undefined = auditService
     ? (event, info) => {
         auditService.recordAsync({
@@ -102,7 +108,24 @@ export function serveFleetExtensionRoute(
         });
       }
     : undefined;
-  return serveExtensionRoute(req, path, artifactStore, actor?.principalId, requestId, onAudit);
+  const onDenied: ExtensionDeniedHook | undefined = audit
+    ? (info) => {
+        if (info.status === 401) {
+          audit.denyAnon(info.reason, info.code);
+          return;
+        }
+        if (info.principalId) {
+          audit.service.recordAsync({
+            event: "extension.uploaded",
+            principalId: info.principalId,
+            ...(info.extensionId ? { resourceId: info.extensionId } : {}),
+            outcome: "denied",
+            reason: info.reason,
+          });
+        }
+      }
+    : undefined;
+  return serveExtensionRoute(req, path, artifactStore, actor?.principalId, requestId, onAudit, onDenied);
 }
 
 /** Dispatches `/v1/workspaces/*` and `/v1/extensions*` in one place; returns null for other paths. */
@@ -112,13 +135,13 @@ export function routeFleetArtifact(
   options: ArtifactRouteOptions,
   authenticate: (token: string | undefined) => { readonly principalId: string } | null,
   requestId: string,
-  auditService?: AuditService,
+  audit?: Pick<ResolvedRouterAudit, "service" | "denyAnon">,
 ): Promise<Response> | null {
   if (path.startsWith(`${HTTP_V1_ROUTES.workspaces}/`)) {
-    return serveFleetWorkspaceRoute(req, path, options, authenticate, requestId, auditService);
+    return serveFleetWorkspaceRoute(req, path, options, authenticate, requestId, audit?.service);
   }
   if (path === HTTP_V1_ROUTES.extensions || path.startsWith(`${HTTP_V1_ROUTES.extensions}/`)) {
-    return serveFleetExtensionRoute(req, path, options, authenticate, requestId, auditService);
+    return serveFleetExtensionRoute(req, path, options, authenticate, requestId, audit);
   }
   return null;
 }

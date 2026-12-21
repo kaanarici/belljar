@@ -11,8 +11,10 @@ import {
 import {
   type ExtensionRecord,
   ExtensionValidationError,
+  isForbiddenExtensionReason,
   type ListExtensionsReply,
   MAX_EXTENSION_ZIP_BYTES,
+  MAX_EXTENSIONS_PER_PRINCIPAL,
   validateExtensionZip,
 } from "./extension-validate.ts";
 import type { WireErrorBody, WireErrorCode } from "./http-types.ts";
@@ -31,11 +33,39 @@ export interface ExtensionAuditInfo {
 
 export type ExtensionAuditHook = (event: ExtensionAuditEvent, info: ExtensionAuditInfo) => void;
 
+export interface ExtensionDeniedInfo {
+  readonly status: number;
+  readonly code: WireErrorCode;
+  readonly reason: string;
+  readonly principalId?: string;
+  readonly extensionId?: string;
+}
+
+export type ExtensionDeniedHook = (info: ExtensionDeniedInfo) => void;
+
 const ALLOWED_UPLOAD_TYPES = new Set([
   "application/zip",
   "application/octet-stream",
   "application/x-zip-compressed",
 ]);
+
+/** Serializes concurrent PUT/DELETE writes per `(principalId, extensionId)` in-process so zip & meta stay paired. */
+const writeQueues = new Map<string, Promise<unknown>>();
+
+function serializeExtensionWrite<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const prev = writeQueues.get(key) ?? Promise.resolve();
+  const next = prev.then(run, run);
+  const cleanup = next.then(
+    () => {
+      if (writeQueues.get(key) === cleanup) writeQueues.delete(key);
+    },
+    () => {
+      if (writeQueues.get(key) === cleanup) writeQueues.delete(key);
+    },
+  );
+  writeQueues.set(key, cleanup);
+  return next;
+}
 
 function jsonResponse(status: number, payload: unknown, requestId: string): Response {
   return new Response(JSON.stringify(payload), {
@@ -119,35 +149,132 @@ export async function getExtensionRecord(
   }
 }
 
-export async function listExtensions(store: ArtifactStore, principalId: string): Promise<ExtensionRecord[]> {
+async function listExtensionIds(
+  store: ArtifactStore,
+  principalId: string,
+  limit = MAX_EXTENSIONS_PER_PRINCIPAL,
+): Promise<string[]> {
   const prefix = extensionsPrefix(principalId);
-  const records: ExtensionRecord[] = [];
+  const ids: string[] = [];
   let cursor: string | undefined;
   do {
     const page = await store.list(prefix, cursor === undefined ? {} : { cursor });
     for (const item of page.items) {
       if (!item.key.endsWith(".meta.json")) continue;
-      const id = item.key.slice(prefix.length, -".meta.json".length);
-      const rec = await getExtensionRecord(store, principalId, id);
-      if (rec) records.push(rec);
+      ids.push(item.key.slice(prefix.length, -".meta.json".length));
+      if (ids.length >= limit) return ids;
     }
     cursor = page.nextCursor;
   } while (cursor !== undefined);
+  return ids;
+}
+
+export async function listExtensions(store: ArtifactStore, principalId: string): Promise<ExtensionRecord[]> {
+  const ids = await listExtensionIds(store, principalId, MAX_EXTENSIONS_PER_PRINCIPAL);
+  const records: ExtensionRecord[] = [];
+  for (const id of ids) {
+    const rec = await getExtensionRecord(store, principalId, id);
+    if (rec) records.push(rec);
+  }
   return records.sort((a, b) => a.extensionId.localeCompare(b.extensionId));
 }
 
+/** Deletes metadata first so a partial delete never leaves a dangling entry visible to GET/LIST/leases. */
 export async function deleteExtension(
   store: ArtifactStore,
   principalId: string,
   extensionId: string,
 ): Promise<boolean> {
   if (!isValidExtensionId(extensionId)) return false;
-  const existing = await store.head(extensionMetaKey(principalId, extensionId));
-  const [delZip, delMeta] = await Promise.all([
-    store.delete(extensionZipKey(principalId, extensionId)),
-    store.delete(extensionMetaKey(principalId, extensionId)),
-  ]);
-  return Boolean(existing) || delZip || delMeta;
+  return serializeExtensionWrite(`${principalId}\0${extensionId}`, async () => {
+    const existing = await store.head(extensionMetaKey(principalId, extensionId));
+    const delMeta = await store.delete(extensionMetaKey(principalId, extensionId));
+    const delZip = await store.delete(extensionZipKey(principalId, extensionId));
+    return Boolean(existing) || delMeta || delZip;
+  });
+}
+
+async function handlePutExtension(
+  req: Request,
+  store: ArtifactStore,
+  principalId: string,
+  extensionId: string,
+  requestId: string,
+  onAudit?: ExtensionAuditHook,
+  onDenied?: ExtensionDeniedHook,
+): Promise<Response> {
+  const body = await readZipBody(req);
+  if (!body.ok) return errorResponse(body.status, body.code, body.reason, requestId);
+  let validated: ReturnType<typeof validateExtensionZip>;
+  try {
+    validated = validateExtensionZip(body.bytes);
+  } catch (error) {
+    if (error instanceof ExtensionValidationError) {
+      const forbidden = isForbiddenExtensionReason(error.reason);
+      const status = forbidden ? 403 : 400;
+      const code: WireErrorCode = forbidden ? "forbidden" : "bad_request";
+      if (forbidden) onDenied?.({ status, code, reason: error.reason, principalId, extensionId });
+      return errorResponse(status, code, error.reason, requestId);
+    }
+    if (error instanceof ZipError) {
+      const tooLarge = error.reason === "archive_too_large" || error.reason === "uncompressed_size_exceeded";
+      return errorResponse(
+        tooLarge ? 413 : 400,
+        tooLarge ? "payload_too_large" : "bad_request",
+        `invalid_zip:${error.reason}`,
+        requestId,
+      );
+    }
+    throw error;
+  }
+
+  return serializeExtensionWrite(`${principalId}\0${extensionId}`, async () => {
+    const existing = await store.head(extensionMetaKey(principalId, extensionId));
+    if (!existing) {
+      const ids = await listExtensionIds(store, principalId, MAX_EXTENSIONS_PER_PRINCIPAL);
+      if (ids.length >= MAX_EXTENSIONS_PER_PRINCIPAL) {
+        onDenied?.({
+          status: 403,
+          code: "forbidden",
+          reason: "extension_quota_exceeded",
+          principalId,
+          extensionId,
+        });
+        return errorResponse(403, "forbidden", "extension_quota_exceeded", requestId);
+      }
+    }
+    const record: ExtensionRecord = {
+      extensionId,
+      name: validated.manifest.name,
+      version: validated.manifest.version,
+      manifestVersion: 3,
+      permissions: validated.manifest.permissions,
+      optionalPermissions: validated.manifest.optionalPermissions,
+      hostPermissions: validated.manifest.hostPermissions,
+      optionalHostPermissions: validated.manifest.optionalHostPermissions,
+      bytes: validated.bytes,
+      unpackedBytes: validated.unpackedBytes,
+      fileCount: validated.fileCount,
+      sha256: validated.sha256,
+      uploadedAtMs: Date.now(),
+    };
+    // Write zip before metadata so a reader never observes a metadata entry whose zip is absent.
+    await store.put(extensionZipKey(principalId, extensionId), body.bytes, {
+      contentType: "application/zip",
+    });
+    await store.put(
+      extensionMetaKey(principalId, extensionId),
+      new TextEncoder().encode(JSON.stringify(record)),
+      { contentType: "application/json" },
+    );
+    onAudit?.("extension.uploaded", {
+      principalId,
+      extensionId,
+      bytes: record.bytes,
+      sha256: record.sha256,
+    });
+    return jsonResponse(201, record, requestId);
+  });
 }
 
 /** Handles `GET /v1/extensions` and `GET|PUT|DELETE /v1/extensions/:id`. */
@@ -158,9 +285,12 @@ export async function serveExtensionRoute(
   principalId: string | undefined,
   requestId: string,
   onAudit?: ExtensionAuditHook,
+  onDenied?: ExtensionDeniedHook,
 ): Promise<Response> {
   if (!principalId) {
     await req.body?.cancel("unauthorized").catch((e: unknown) => log("ext: cancel failed: %s", String(e)));
+    const reason = req.headers.get("authorization") ? "invalid_api_key" : "missing_credentials";
+    onDenied?.({ status: 401, code: "unauthorized", reason });
     return errorResponse(401, "unauthorized", "invalid_api_key", requestId);
   }
   if (!store) {
@@ -200,66 +330,7 @@ export async function serveExtensionRoute(
   }
 
   if (req.method === "PUT") {
-    const body = await readZipBody(req);
-    if (!body.ok) return errorResponse(body.status, body.code, body.reason, requestId);
-    let validated: ReturnType<typeof validateExtensionZip>;
-    try {
-      validated = validateExtensionZip(body.bytes);
-    } catch (error) {
-      if (error instanceof ExtensionValidationError) {
-        const forbidden =
-          error.reason.startsWith("blocked_permission:") ||
-          error.reason.startsWith("forbidden_manifest_field:") ||
-          error.reason === "unsafe_content_security_policy";
-        return errorResponse(
-          forbidden ? 403 : 400,
-          forbidden ? "forbidden" : "bad_request",
-          error.reason,
-          requestId,
-        );
-      }
-      if (error instanceof ZipError) {
-        const tooLarge =
-          error.reason === "archive_too_large" || error.reason === "uncompressed_size_exceeded";
-        return errorResponse(
-          tooLarge ? 413 : 400,
-          tooLarge ? "payload_too_large" : "bad_request",
-          `invalid_zip:${error.reason}`,
-          requestId,
-        );
-      }
-      throw error;
-    }
-    const record: ExtensionRecord = {
-      extensionId,
-      name: validated.manifest.name,
-      version: validated.manifest.version,
-      manifestVersion: 3,
-      permissions: validated.manifest.permissions,
-      optionalPermissions: validated.manifest.optionalPermissions,
-      hostPermissions: validated.manifest.hostPermissions,
-      bytes: validated.bytes,
-      unpackedBytes: validated.unpackedBytes,
-      fileCount: validated.fileCount,
-      sha256: validated.sha256,
-      uploadedAtMs: Date.now(),
-    };
-    // Write zip before metadata so a reader never observes a metadata entry whose zip is absent.
-    await store.put(extensionZipKey(principalId, extensionId), body.bytes, {
-      contentType: "application/zip",
-    });
-    await store.put(
-      extensionMetaKey(principalId, extensionId),
-      new TextEncoder().encode(JSON.stringify(record)),
-      { contentType: "application/json" },
-    );
-    onAudit?.("extension.uploaded", {
-      principalId,
-      extensionId,
-      bytes: record.bytes,
-      sha256: record.sha256,
-    });
-    return jsonResponse(201, record, requestId);
+    return handlePutExtension(req, store, principalId, extensionId, requestId, onAudit, onDenied);
   }
 
   return errorResponse(404, "not_found", "route_not_found", requestId);

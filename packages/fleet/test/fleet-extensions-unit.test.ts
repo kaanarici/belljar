@@ -16,6 +16,7 @@ import {
 } from "@belljar/contracts";
 import { AuditService } from "@belljar/contracts/audit";
 import { packZipEntries } from "@belljar/contracts/extensions";
+import { NodePlacementPool } from "../src/placement.ts";
 import { createFleetRouterServer } from "../src/router.ts";
 
 const KEY_A = "belljar_sk_fleet_ext_a_0123456789012";
@@ -175,11 +176,59 @@ describe("FleetRouter /v1/extensions routes (MemoryArtifactStore, no Chrome)", (
     expect(await del.json()).toEqual({ deleted: true });
 
     await auditService.flush();
-    const events = (await auditService.query({ principalId: "tenant-a", limit: 50 })).events.map(
-      (e) => e.event,
-    );
+    const allEvents = (await auditService.query({ principalId: "tenant-a", limit: 50 })).events;
+    const events = allEvents.map((e) => e.event);
     expect(events).toContain("extension.uploaded");
     expect(events).toContain("extension.deleted");
+    expect(allEvents.some((e) => e.event === "extension.uploaded" && e.outcome === "denied")).toBe(true);
+  });
+
+  test("placement excludes microvm_single_use nodes for extensionIds leases", async () => {
+    const now = Date.now();
+    const fcCap = {
+      nodeId: "fc-node",
+      bootId: "b-fc",
+      sampledAtMs: now,
+      state: "accepting" as const,
+      engineDigest: "sha256:test",
+      isolation: "microvm_single_use" as const,
+      renderModes: ["headless-new" as const],
+      warmSlots: 2,
+      activeSlots: 0,
+      maxActiveSlots: 8,
+      freeMemoryMiB: 8192,
+      freeCores: 8,
+      coldCost: { memoryMiB: 256, cores: 0.5 },
+      warmPromotionCost: { memoryMiB: 64, cores: 0.25 },
+    };
+    const localCap = {
+      ...fcCap,
+      nodeId: "local-node",
+      bootId: "b-local",
+      isolation: "process_single_use" as const,
+    };
+    let includeLocal = false;
+    const pool = new NodePlacementPool({
+      nodes: [
+        { nodeId: "fc-node", origin: "http://127.0.0.1:19991", capacityKey: CAP_KEY },
+        { nodeId: "local-node", origin: "http://127.0.0.1:19992", capacityKey: CAP_KEY },
+      ],
+      staleAfterMs: 60_000,
+      fetch: (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("19991")) return Response.json(fcCap);
+        if (includeLocal) return Response.json(localCap);
+        return new Response("down", { status: 503 });
+      }) as unknown as typeof globalThis.fetch,
+    });
+    await pool.pollNode("fc-node");
+    expect(pool.selectCandidate({ ttlMs: 30_000, extensionIds: ["ext-1"] }, new Set(), now)).toBeNull();
+    expect(pool.selectCandidate({ ttlMs: 30_000 }, new Set(), now)?.nodeId).toBe("fc-node");
+    includeLocal = true;
+    await pool.pollNode("local-node");
+    expect(pool.selectCandidate({ ttlMs: 30_000, extensionIds: ["ext-1"] }, new Set(), now)?.nodeId).toBe(
+      "local-node",
+    );
   });
 });
 

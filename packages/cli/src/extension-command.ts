@@ -60,6 +60,9 @@ function details(r: ExtensionRecord): string {
     `  permissions:          ${list(r.permissions)}`,
     `  optional permissions: ${list(r.optionalPermissions)}`,
     `  host permissions:     ${list(r.hostPermissions)}`,
+    ...(r.optionalHostPermissions?.length
+      ? [`  optional host perms:  ${list(r.optionalHostPermissions)}`]
+      : []),
     `  files: ${r.fileCount}  zip: ${r.bytes} B  unpacked: ${r.unpackedBytes} B`,
     `  sha256: ${r.sha256}`,
   ].join("\n");
@@ -108,7 +111,7 @@ export async function runExtensionCommand(argv: readonly string[]): Promise<numb
   const jsonOnly = argv.includes("--json");
   if (parsed.kind === "error") return emitError(jsonOnly, "bad_request", parsed.message, Browse.EXIT_ERROR);
   const [sub = "", ...args] = parsed.positionals;
-  const arity = ARITY[sub];
+  const arity = Object.hasOwn(ARITY, sub) ? ARITY[sub] : undefined;
   if (arity === undefined || args.length !== arity) {
     return emitError(
       jsonOnly,

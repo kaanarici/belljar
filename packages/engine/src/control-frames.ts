@@ -30,6 +30,7 @@ type ChildState = Pick<
   | "identity"
   | "renderProfile"
   | "readOnly"
+  | "hasExtensions"
   | "pendingChildArms"
   | "interceptsEveryRequest"
   | "fetchPatterns"
@@ -63,9 +64,9 @@ function admitChild(
     socketGuard?: boolean;
     failClosed?: boolean;
   },
-): void {
+): Promise<void> {
   ctx.childSessions.add(sid);
-  if (type === "worker" || type === "shared_worker") ctx.workerSessions.add(sid);
+  if (type === "worker" || type === "shared_worker" || type === "service_worker") ctx.workerSessions.add(sid);
   if (ctx.identity && ctx.renderProfile) {
     applyChildTargetIdentity(ctx.cdp, sid, type, ctx.identity, ctx.renderProfile);
   }
@@ -74,7 +75,7 @@ function admitChild(
     if (guard.socketGuard) arm.push(ctx.armSocketGuard(sid));
     if (type !== "worker") arm.push(ctx.cdp.send("Fetch.enable", { patterns: guard.patterns }, sid));
   }
-  if (type === "iframe") {
+  if (type === "iframe" || type === "page" || type === "background_page") {
     arm.push(
       guard?.strictFrames
         ? ctx.cdp.send("Target.setAutoAttach", TargetPolicy.CHILD_AUTO_ATTACH, sid)
@@ -99,6 +100,7 @@ function admitChild(
   void tracked.finally(() => {
     ctx.pendingChildArms.delete(tracked);
   });
+  return tracked;
 }
 
 /** Records and arms out-of-process iframes and workers under lease tabs so snapshots and acts can reach them. */
@@ -140,35 +142,96 @@ export function installChildTargets(ctx: ChildState): void {
 }
 
 /**
- * Arms the browser-level shared and service workers of this lease's context (Fetch and socket rules), then
- * releases them. A worker from another context stays paused for its own control (fail closed).
+ * Arms browser-level shared/service workers (and, on single-use extension leases, extension workers and
+ * extension/default-context pages) with Fetch and socket rules before releasing them.
  */
-export function installBrowserWorkerGuard(ctx: ChildState): void {
-  const off = ctx.cdp.on("Target.attachedToTarget", (params, parentSid) => {
-    const info = params.targetInfo as { type?: unknown; browserContextId?: unknown } | undefined;
-    const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
+export function installBrowserWorkerGuard(
+  ctx: ChildState,
+  preAttached: readonly {
+    readonly sessionId: string;
+    readonly targetInfo: Record<string, unknown>;
+    readonly waitingForDebugger?: boolean;
+  }[] = [],
+): void {
+  const allowedTypes = ctx.hasExtensions
+    ? TargetPolicy.EXTENSION_TARGET_TYPES
+    : TargetPolicy.BROWSER_WORKER_TARGET_TYPES;
+  const seenSessions = new Set<string>();
+  const handleTarget = (
+    childSid: string,
+    info: { type?: unknown; browserContextId?: unknown; url?: unknown } | undefined,
+    waitingForDebugger: boolean,
+  ): void => {
     const type = info?.type;
-    if (parentSid !== undefined || !childSid || typeof type !== "string") return;
-    if (!TargetPolicy.BROWSER_WORKER_TARGET_TYPES.has(type)) return;
-    const guard =
-      ctx.fetchPatterns.length > 0
+    if (!childSid || typeof type !== "string" || !allowedTypes.has(type)) return;
+    if (seenSessions.has(childSid)) return;
+    seenSessions.add(childSid);
+    const guard = ctx.readOnly
+      ? {
+          patterns: TargetPolicy.REQUEST_HOOK_PATTERNS,
+          strictFrames: true,
+          socketGuard: true,
+          failClosed: true,
+        }
+      : ctx.fetchPatterns.length > 0
         ? {
             patterns: ctx.fetchPatterns,
             socketGuard: ctx.interceptsEveryRequest,
             failClosed: ctx.interceptsEveryRequest,
           }
         : undefined;
-    void ctx.ensureTabContext().then(
+    const tracked: Promise<void> = ctx.ensureTabContext().then(
       (contextId) => {
-        if (info?.browserContextId === contextId) admitChild(ctx, childSid, type, guard);
+        if (type === "page") {
+          const url = typeof info?.url === "string" ? info.url : "";
+          // Lease-owned normal tabs have their own control-tabs session; only resume/detach paused auto-attach duplicates.
+          if (info?.browserContextId === contextId && !url.startsWith("chrome-extension://")) {
+            if (!waitingForDebugger || ctx.ownedSessions.has(childSid)) return;
+            return resume(ctx, childSid)
+              .finally(() => {
+                if (ctx.ownedSessions.has(childSid)) return;
+                void ctx.cdp
+                  .send("Target.detachFromTarget", { sessionId: childSid })
+                  .catch(() => debuglog("belljar")("control-frames: Duplicate page detach failed"));
+              })
+              .then(() => undefined);
+          }
+          if (ctx.ownedSessions.has(childSid)) return;
+          return admitChild(ctx, childSid, type, guard);
+        }
+        // Single-use extension Chrome processes host only one lease; spanning extension SWs live in the default context.
+        if (ctx.hasExtensions || info?.browserContextId === contextId) {
+          return admitChild(ctx, childSid, type, guard);
+        }
       },
       // Identity-only sessions must not strand a worker paused; with a vault or hooks, stay paused (fail closed).
       () => {
         if (!guard) void resume(ctx, childSid);
       },
     );
+    ctx.pendingChildArms.add(tracked);
+    void tracked.finally(() => {
+      ctx.pendingChildArms.delete(tracked);
+    });
+  };
+  const off = ctx.cdp.on("Target.attachedToTarget", (params, parentSid) => {
+    if (parentSid !== undefined) return;
+    const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
+    if (!childSid) return;
+    handleTarget(
+      childSid,
+      params.targetInfo as { type?: unknown; browserContextId?: unknown; url?: unknown } | undefined,
+      params.waitingForDebugger === true,
+    );
   });
   ctx.addUnsubscriber(off);
+  for (const entry of preAttached) {
+    handleTarget(
+      entry.sessionId,
+      entry.targetInfo as { type?: unknown; browserContextId?: unknown; url?: unknown },
+      entry.waitingForDebugger === true,
+    );
+  }
 }
 
 function frameByIndex(ctx: ChildState, frameIndex: number): FrameRecord {

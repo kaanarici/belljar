@@ -60,6 +60,8 @@ export interface ManagedLease {
   readonly workspaceId?: string;
   /** Idempotent remover for temporary unpacked MV3 extension dirs staged for this lease. */
   stagedExtensionCleanup?: () => void;
+  /** Validated extension ids mounted on this lease (audited once `ready()` succeeds). */
+  readonly extensionIds?: readonly string[];
   ownerBootstrapGrantId?: string;
   attachedSessionGrantId?: string;
   attachedCapability?: Contracts.ControlCapability;

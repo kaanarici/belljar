@@ -34,6 +34,24 @@ export class StagedExtensionSet {
   }
 }
 
+/** Tracks active session extension releasers so browser shutdown cleans up even if a session close failed. */
+export class ExtensionLeaseRegistry {
+  readonly #releasers = new Set<() => void>();
+  retain(set: StagedExtensionSet | undefined): (() => void) | undefined {
+    if (!set) return undefined;
+    const raw = set.retain();
+    const release = () => {
+      this.#releasers.delete(release);
+      raw();
+    };
+    this.#releasers.add(release);
+    return release;
+  }
+  releaseAll(): void {
+    for (const release of [...this.#releasers]) release();
+  }
+}
+
 /** `open()` lease fields: remote clients pass ids through; local ones stage sources and stored ids now. */
 export async function prepareOpenExtensions(
   options: Pick<OpenSessionOptions, "extensions" | "extensionIds">,

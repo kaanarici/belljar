@@ -190,6 +190,7 @@ function serveArtifactRoute(
       options.auth,
       requestId,
       options.manager.audit,
+      (err) => recordDaemonHttpDenial(options.auditLog, options.auth, req, url.pathname, err),
     );
   }
   return undefined;

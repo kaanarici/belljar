@@ -12,7 +12,7 @@ import { callIsolatedModule } from "./isolated-lib.ts";
 import { navigate } from "./navigation.ts";
 import type { ReadOnlyDomProbe } from "./read-only-probes.ts";
 import { SharedScreencast } from "./screencast-hub.ts";
-import { BROWSER_WORKER_AUTO_ATTACH } from "./target-policy.ts";
+import { BROWSER_WORKER_AUTO_ATTACH, EXTENSION_AUTO_ATTACH } from "./target-policy.ts";
 import { WriterGate } from "./writer-gate.ts";
 
 export interface GuardedControlBridge {
@@ -85,12 +85,14 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   /** Request-stage Fetch, socket rules and worker custody are on every session (from attach, or a late secret). */
   #secretGuardsArmed = false;
   #browserWorkerGuard = false;
+  #takePreAttachedExtensionTargets?: QuietBrowserControlOptions["takePreAttachedExtensionTargets"];
   readonly #state: ControlState;
   private get sessionId() {
     return this.#state.sessionId;
   }
   private constructor(options: QuietBrowserControlOptions) {
     this.#state = new ControlState(options);
+    this.#takePreAttachedExtensionTargets = options.takePreAttachedExtensionTargets;
     this.leaseId = this.#state.leaseId;
     this.generation = this.#state.generation;
     this.capability = this.#state.capability;
@@ -131,7 +133,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
       installFetchInterceptor(state);
       enableCalls.push(state.cdp.send("Fetch.enable", { patterns: state.fetchPatterns }, sid));
     }
-    if (state.fetchPatterns.length > 0 || (state.identity && state.renderProfile)) {
+    if (state.fetchPatterns.length > 0 || (state.identity && state.renderProfile) || state.hasExtensions) {
       enableCalls.push(this.guardBrowserWorkers());
     }
     if (state.readOnly) {
@@ -144,14 +146,20 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     await Promise.all(enableCalls);
   }
 
-  /** Owner only, once: holds the context's browser-level shared and service workers until they are armed. */
-  private guardBrowserWorkers(): Promise<unknown> {
-    if (this.role !== "owner" || this.#browserWorkerGuard) return Promise.resolve();
+  /** Owner only, once: holds the context's browser-level workers (and extension targets) until armed. */
+  private async guardBrowserWorkers(): Promise<void> {
+    if (this.role !== "owner" || this.#browserWorkerGuard) return;
     this.#browserWorkerGuard = true;
-    ControlFrames.installBrowserWorkerGuard(this.#state);
-    return this.#state.cdp
-      .send("Target.setAutoAttach", BROWSER_WORKER_AUTO_ATTACH)
+    const preAttached = this.#takePreAttachedExtensionTargets?.() ?? [];
+    this.#takePreAttachedExtensionTargets = undefined;
+    ControlFrames.installBrowserWorkerGuard(this.#state, preAttached);
+    const params = this.#state.hasExtensions ? EXTENSION_AUTO_ATTACH : BROWSER_WORKER_AUTO_ATTACH;
+    await this.#state.cdp
+      .send("Target.setAutoAttach", params)
       .catch(() => debuglog("belljar")("control: Browser worker auto-attach unavailable"));
+    if (this.#state.hasExtensions && this.#state.pendingChildArms.size > 0) {
+      await Promise.all([...this.#state.pendingChildArms]);
+    }
   }
 
   /**

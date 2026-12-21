@@ -19,7 +19,11 @@ import type { LoadedProfile } from "@belljar/runtime";
 import { type BrowserFetchOptions, executeBrowserFetch } from "./browser-fetch.ts";
 import * as BrowserOptions from "./browser-options.ts";
 import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
-import { prepareOpenExtensions, type StagedExtensionSet } from "./extension-staging.ts";
+import {
+  ExtensionLeaseRegistry,
+  prepareOpenExtensions,
+  type StagedExtensionSet,
+} from "./extension-staging.ts";
 import * as Extensions from "./extensions.ts";
 import { allOrNothing, capture, hydrate } from "./fork-state.ts";
 import * as GraduatedReads from "./graduated-reads.ts";
@@ -55,8 +59,8 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   #closePromise: Promise<void> | null = null;
   #denyAllWarned = false;
   readonly #secretVault: SecretVault;
-  /** False when nothing on the egress path scans with `#secretVault`, so secrets must be refused. */
   readonly #secretTripwireWired: boolean;
+  readonly #extRegistry = new ExtensionLeaseRegistry();
   #localReads: GraduatedReads.LocalGraduatedReads | undefined;
   readonly #audit: RemoteAuditClient | null = null;
   /** Confined MV3 extension uploads: the remote endpoint's, or the local `artifactStore`'s. */
@@ -347,9 +351,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   ): Promise<BrowserSession> {
     if (this.closed) throw browserClosed();
     const acquired = await this.provider.acquire(spec, requestId, spec.deadlineMs);
-    if (!acquired.ok) {
-      throw new LeaseRefusedError(acquired);
-    }
+    if (!acquired.ok) throw new LeaseRefusedError(acquired);
     let ready: Contracts.ReadyResult;
     try {
       ready = await this.provider.ready(acquired);
@@ -359,8 +361,6 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     }
     return this.#adopt(ready, spec, origin, extras);
   }
-
-  /** Only a newly acquired lease is ours to retire on initialization failure. */
   async #adopt(
     { lease, receipt, controlToken }: Contracts.ReadyResult,
     spec: Contracts.SessionSpec,
@@ -373,6 +373,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   ): Promise<BrowserSession> {
     let control: Contracts.BrowserControl | undefined;
     let runtime: SessionOpsFacade | undefined;
+    let releaseExtensions: (() => void) | undefined;
     try {
       control =
         extras.attached ??
@@ -409,7 +410,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
       };
 
-      const releaseExtensions = origin.extensions?.retain();
+      releaseExtensions = this.#extRegistry.retain(origin.extensions);
       const session = new BrowserSession({
         lease,
         readiness: receipt,
@@ -434,11 +435,9 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       this.openSessions.add(session);
       return session;
     } catch (error) {
-      if (runtime) {
-        await runtime.close().catch(() => {});
-      } else if (control) {
-        await control.close().catch(() => {});
-      }
+      releaseExtensions?.();
+      if (runtime) await runtime.close().catch(() => {});
+      else if (control) await control.close().catch(() => {});
       if (!extras.attached)
         await this.provider.end(lease.leaseId, lease.generation, "engine_crash").catch(() => {});
       throw error;
@@ -466,28 +465,26 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       ...(extensions ? { extensions } : {}),
       forkMetadata: { parentLeaseId: parent.lease.leaseId, forkedAtMs: Date.now() },
     };
-    const captured = await capture(parent);
-    return allOrNothing(
-      Array.from({ length: count }, async () =>
-        hydrate(await this.#launch(spec, randomUUID(), origin), captured),
-      ),
-    );
+    const launchOne = async (captured: Awaited<ReturnType<typeof capture>>) =>
+      hydrate(await this.#launch(spec, randomUUID(), origin), captured);
+    const run = async () => {
+      const captured = await capture(parent);
+      return allOrNothing(Array.from({ length: count }, () => launchOne(captured)));
+    };
+    return extensions ? extensions.during(run) : run();
   }
-
   close(): Promise<void> {
     if (this.#closePromise) return this.#closePromise;
     this.closed = true;
     this.#closePromise = this.performClose();
     return this.#closePromise;
   }
-
   private async performClose(): Promise<void> {
     const sessions = [...this.openSessions];
     this.openSessions.clear();
     await Promise.allSettled(sessions.map((s) => s.close("pool_shutdown")));
-    if (this.ownsProvider && this.localProvider) {
-      await this.localProvider.close();
-    }
+    if (this.ownsProvider && this.localProvider) await this.localProvider.close();
+    this.#extRegistry.releaseAll();
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

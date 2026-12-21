@@ -61,6 +61,7 @@ export function openTool(reg: McpRegistry.SessionRegistry): ToolDef {
         extensionIds: {
           type: "array",
           items: { type: "string" },
+          maxItems: 8,
           description:
             "Uploaded confined MV3 extension ids to load (max 8; upload with `belljar extension upload`)",
         },

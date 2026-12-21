@@ -212,9 +212,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
             record.slotAbortController = undefined;
             record.pendingCreateSlot = undefined;
           }
-          if (!record.slot) {
-            record.slot = created;
-          }
+          if (!record.slot) record.slot = created;
           if (record.endingPromise || record.machine.state !== "allocated" || this.closing) {
             throw new Error(`Lease ${lease.leaseId} ended concurrently during slot allocation`);
           }
@@ -231,7 +229,13 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
       const allocateMs = Math.round(performance.now() - allocStart);
 
       // Generation-fenced rebind gate: advances generation before binding egress authority!
-      const { generation, rebindMs, contextMs } = await bindSlot(lease, record, slot, bootMode);
+      const { generation, rebindMs, contextMs } = await bindSlot(
+        lease,
+        record,
+        slot,
+        bootMode,
+        this.slots.slotStartupTimeoutMs,
+      );
 
       if (record.endingPromise || record.machine.state !== "rebinding" || this.closing) {
         throw new Error(`Lease ${lease.leaseId} ended concurrently during readiness setup`);
@@ -304,6 +308,10 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
         userAgent: record.identity?.userAgent ?? record.slot.rawUserAgent,
         renderProfile: record.spec.renderProfile,
         ...(record.identity ? { identity: record.identity } : {}),
+        ...(record.spec.stagedExtensionDirs?.length ? { hasExtensions: true } : {}),
+        ...((options.role ?? "owner") === "owner" && record.extensionBootstrap
+          ? { takePreAttachedExtensionTargets: record.extensionBootstrap.takeCustody }
+          : {}),
         ...(this.slots.secretVault ? { secretVault: this.slots.secretVault } : {}),
         ...(this.slots.onExfilAttempt ? { onExfilAttempt: this.slots.onExfilAttempt } : {}),
       };
@@ -356,6 +364,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
     leaseId: string,
     reason: Contracts.RetirementReason,
   ): Promise<void> {
+    record.extensionBootstrap?.dispose();
     record.slotAbortController?.abort(new Error(`Lease ${leaseId} ended (${reason})`));
     record.slotAbortController = undefined;
     if (record.pendingCreateSlot) {

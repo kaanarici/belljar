@@ -8,6 +8,10 @@ const CD_SIG = 0x02014b50;
 const LFH_SIG = 0x04034b50;
 const METHOD_STORE = 0;
 const METHOD_DEFLATE = 8;
+const FLAG_ENCRYPTED = 0x0001;
+const FLAG_DATA_DESCRIPTOR = 0x0008;
+const FLAG_STRONG_ENCRYPTED = 0x0040;
+const FLAG_MASKED_CD = 0x2000;
 const UNIX_FILE_TYPE_MASK = 0o170000;
 const UNIX_SYMLINK_MODE = 0o120000;
 const UNIX_REGULAR_MODE = 0o100000;
@@ -97,9 +101,89 @@ function validateUnixMode(versionMadeBy: number, externalAttrs: number, isDir: b
   if (mode !== UNIX_REGULAR_MODE) throw new ZipError("unsupported_file_type");
 }
 
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function recordEntryPath(
+  normalized: string,
+  isDir: boolean,
+  filePaths: Set<string>,
+  dirPaths: Set<string>,
+): void {
+  const canonical = (isDir ? normalized.slice(0, -1) : normalized).normalize("NFC").toLowerCase();
+  const parts = canonical.split("/");
+  const ancestorCount = isDir ? parts.length : parts.length - 1;
+  for (let i = 1; i <= ancestorCount; i++) {
+    const ancestor = parts.slice(0, i).join("/");
+    if (filePaths.has(ancestor)) throw new ZipError("path_collision");
+    dirPaths.add(ancestor);
+  }
+  if (!isDir) {
+    if (filePaths.has(canonical)) throw new ZipError("duplicate_entry");
+    if (dirPaths.has(canonical)) throw new ZipError("path_collision");
+    filePaths.add(canonical);
+  }
+}
+
+function readLocalEntryData(
+  bytes: Uint8Array,
+  view: DataView,
+  cdOffset: number,
+  cd: {
+    localOffset: number;
+    flags: number;
+    method: number;
+    crc: number;
+    compSize: number;
+    uncompSize: number;
+    nameBytes: Uint8Array;
+  },
+): { compressed: Uint8Array; spanEnd: number } {
+  const { localOffset, flags, method, crc, compSize, uncompSize, nameBytes } = cd;
+  if (localOffset + 30 > cdOffset || view.getUint32(localOffset, true) !== LFH_SIG) {
+    throw new ZipError("corrupt_local_header");
+  }
+  const localFlags = view.getUint16(localOffset + 6, true);
+  const localMethod = view.getUint16(localOffset + 8, true);
+  const localCrc = view.getUint32(localOffset + 14, true);
+  const localCompSize = view.getUint32(localOffset + 18, true);
+  const localUncompSize = view.getUint32(localOffset + 22, true);
+  const localNameLen = view.getUint16(localOffset + 26, true);
+  const localExtraLen = view.getUint16(localOffset + 28, true);
+  const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+  const dataEnd = dataStart + compSize;
+  if (dataEnd > cdOffset) throw new ZipError("truncated_entry_data");
+  if (
+    localFlags !== flags ||
+    localMethod !== method ||
+    localCrc !== crc ||
+    localCompSize !== compSize ||
+    localUncompSize !== uncompSize ||
+    !bytesEqual(bytes.subarray(localOffset + 30, localOffset + 30 + localNameLen), nameBytes)
+  ) {
+    throw new ZipError("local_header_mismatch");
+  }
+  return { compressed: bytes.subarray(dataStart, dataEnd), spanEnd: dataEnd };
+}
+
+function assertNonOverlappingSpans(spans: Array<{ start: number; end: number }>): void {
+  spans.sort((a, b) => a.start - b.start);
+  for (let i = 1; i < spans.length; i++) {
+    const prev = spans[i - 1];
+    const curr = spans[i];
+    if (prev && curr && curr.start < prev.end) throw new ZipError("overlapping_entries");
+  }
+}
+
 /**
- * Parses a ZIP archive strictly from its Central Directory, verifying CRC-32, rejecting encryption,
- * symlinks, ZIP64/multi-disk archives, path traversal, duplicate paths, and zip bombs.
+ * Parses a ZIP archive strictly from its Central Directory, cross-checking every Local File Header,
+ * verifying CRC-32, and rejecting encryption, data descriptors, symlinks, overlapping entries,
+ * path collisions, ZIP64/multi-disk archives, traversal, duplicates, and zip bombs.
  */
 export function parseZipEntries(bytes: Uint8Array, limits: ZipLimits): ZipFileEntry[] {
   if (bytes.byteLength < 22) throw new ZipError("truncated_archive");
@@ -125,7 +209,9 @@ export function parseZipEntries(bytes: Uint8Array, limits: ZipLimits): ZipFileEn
 
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const files: ZipFileEntry[] = [];
-  const seen = new Set<string>();
+  const filePaths = new Set<string>();
+  const dirPaths = new Set<string>();
+  const spans: Array<{ start: number; end: number }> = [];
   let totalUncompressed = 0;
   let pos = cdOffset;
 
@@ -145,16 +231,22 @@ export function parseZipEntries(bytes: Uint8Array, limits: ZipLimits): ZipFileEn
     const externalAttrs = view.getUint32(pos + 38, true);
     const localOffset = view.getUint32(pos + 42, true);
 
-    if ((flags & 0x01) !== 0) throw new ZipError("encrypted_entry_unsupported");
+    if ((flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTED | FLAG_MASKED_CD)) !== 0) {
+      throw new ZipError("encrypted_entry_unsupported");
+    }
+    if ((flags & FLAG_DATA_DESCRIPTOR) !== 0) {
+      throw new ZipError("data_descriptor_unsupported");
+    }
     if (compSize === 0xffffffff || uncompSize === 0xffffffff || localOffset === 0xffffffff) {
       throw new ZipError("zip64_unsupported");
     }
     const entryEnd = pos + 46 + nameLen + extraLen + commentLen;
     if (entryEnd > cdOffset + cdSize) throw new ZipError("corrupt_central_directory_entry");
 
+    const nameBytes = bytes.subarray(pos + 46, pos + 46 + nameLen);
     let rawName: string;
     try {
-      rawName = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+      rawName = decoder.decode(nameBytes);
     } catch {
       throw new ZipError("invalid_utf8_filename");
     }
@@ -163,28 +255,28 @@ export function parseZipEntries(bytes: Uint8Array, limits: ZipLimits): ZipFileEn
     const normalized = normalizeZipPath(rawName);
     const isDir = normalized.endsWith("/");
     validateUnixMode(versionMadeBy, externalAttrs, isDir);
+    recordEntryPath(normalized, isDir, filePaths, dirPaths);
+
+    const { compressed, spanEnd } = readLocalEntryData(bytes, view, cdOffset, {
+      localOffset,
+      flags,
+      method,
+      crc: expectedCrc,
+      compSize,
+      uncompSize,
+      nameBytes,
+    });
+    spans.push({ start: localOffset, end: spanEnd });
+
     if (isDir) {
       if (compSize !== 0 || uncompSize !== 0) throw new ZipError("directory_has_payload");
       continue;
     }
 
-    const lowerKey = normalized.toLowerCase();
-    if (seen.has(lowerKey)) throw new ZipError("duplicate_entry");
-    seen.add(lowerKey);
-
     if (uncompSize > limits.maxUncompressedBytes - totalUncompressed) {
       throw new ZipError("uncompressed_size_exceeded");
     }
-    if (localOffset + 30 > cdOffset || view.getUint32(localOffset, true) !== LFH_SIG) {
-      throw new ZipError("corrupt_local_header");
-    }
-    const localNameLen = view.getUint16(localOffset + 26, true);
-    const localExtraLen = view.getUint16(localOffset + 28, true);
-    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
-    const dataEnd = dataStart + compSize;
-    if (dataEnd > cdOffset) throw new ZipError("truncated_entry_data");
 
-    const compressed = bytes.subarray(dataStart, dataEnd);
     let data: Uint8Array;
     if (method === METHOD_STORE) {
       if (compSize !== uncompSize) throw new ZipError("size_mismatch");
@@ -207,11 +299,13 @@ export function parseZipEntries(bytes: Uint8Array, limits: ZipLimits): ZipFileEn
     files.push({ path: normalized, data });
   }
 
+  assertNonOverlappingSpans(spans);
   return files;
 }
 
 /** Builds a deterministic standard ZIP archive (UTF-8 filenames, Deflate method 8) from file entries. */
 export function packZipEntries(entries: readonly ZipFileEntry[]): Uint8Array<ArrayBuffer> {
+  if (entries.length >= 0xffff) throw new ZipError("too_many_entries");
   const encoder = new TextEncoder();
   const localParts: Uint8Array[] = [];
   const cdParts: Uint8Array[] = [];

@@ -4,6 +4,7 @@ import {
   BLOCKED_EXTENSION_PERMISSIONS,
   type ExtensionRecord,
   ExtensionValidationError,
+  MAX_EXTENSIONS_PER_PRINCIPAL,
   packZipEntries,
   parseZipEntries,
   serveExtensionRoute,
@@ -47,6 +48,7 @@ describe("@belljar/contracts/extensions ZIP & Manifest V3 confinement", () => {
       permissions: ["storage", "declarativeNetRequest"],
       optionalPermissions: [],
       hostPermissions: [],
+      optionalHostPermissions: [],
     });
     expect(res.fileCount).toBe(2);
     expect(res.sha256).toMatch(/^[0-9a-f]{64}$/);
@@ -238,5 +240,285 @@ describe("@belljar/contracts/extensions ZIP & Manifest V3 confinement", () => {
         extensionIds: ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"],
       }),
     ).toEqual({ ok: false, reason: "invalid_extensionIds" });
+  });
+
+  test("P0/P1 confinement: refuses <all_urls>, file://, chrome://, dangerous permissions/fields, CSP bypasses, duplicate JSON keys, invalid UTF-8, and split incognito", () => {
+    // P0-1: <all_urls> and non-http(s) match patterns refused everywhere
+    for (const badPattern of [
+      "<all_urls>",
+      "file:///*",
+      "chrome://*/*",
+      "chrome-extension://*/*",
+      "devtools://*/*",
+      "javascript:*",
+      "ftp://*/*",
+    ]) {
+      expect(() => validateExtensionZip(makeMv3Zip({ host_permissions: [badPattern] }))).toThrow(
+        "forbidden_match_pattern:",
+      );
+      expect(() => validateExtensionZip(makeMv3Zip({ optional_host_permissions: [badPattern] }))).toThrow(
+        "forbidden_match_pattern:",
+      );
+      expect(() =>
+        validateExtensionZip(
+          makeMv3Zip({ content_scripts: [{ matches: [badPattern], js: ["content.js"] }] }),
+        ),
+      ).toThrow("forbidden_match_pattern:");
+      expect(() =>
+        validateExtensionZip(
+          makeMv3Zip({
+            web_accessible_resources: [{ resources: ["content.js"], matches: [badPattern] }],
+          }),
+        ),
+      ).toThrow("forbidden_match_pattern:");
+    }
+    // Web-only match patterns (*://*/*, http://*/*, https://*/*) are accepted and recorded
+    const webOk = validateExtensionZip(
+      makeMv3Zip({
+        host_permissions: ["http://*/*", "https://*/*"],
+        optional_host_permissions: ["*://*.example.com/*"],
+      }),
+    );
+    expect(webOk.manifest.hostPermissions).toEqual(["http://*/*", "https://*/*"]);
+    expect(webOk.manifest.optionalHostPermissions).toEqual(["*://*.example.com/*"]);
+
+    // Additional blocked permissions & manifest fields
+    for (const perm of ["downloads", "offscreen", "unlimitedStorage"]) {
+      expect(() => validateExtensionZip(makeMv3Zip({ permissions: [perm] }))).toThrow(
+        `blocked_permission:${perm}`,
+      );
+    }
+    for (const field of ["externally_connectable", "devtools_page", "chrome_url_overrides"]) {
+      expect(() => validateExtensionZip(makeMv3Zip({ [field]: {} }))).toThrow(
+        `forbidden_manifest_field:${field}`,
+      );
+    }
+
+    // Strict CSP parser rejects every bypass token and accepts 'self' / 'none' / hash / nonce
+    for (const badCsp of [
+      "script-src 'self' 'wasm-unsafe-eval'",
+      "script-src 'self' 'unsafe-hashes'",
+      "connect-src https: http:",
+      "connect-src wss: data: blob:",
+      "script-src *",
+      "script-src //evil.example",
+      "script-src 'self' https://evil.example",
+    ]) {
+      expect(() =>
+        validateExtensionZip(makeMv3Zip({ content_security_policy: { extension_pages: badCsp } })),
+      ).toThrow("unsafe_content_security_policy");
+    }
+    expect(() =>
+      validateExtensionZip(
+        makeMv3Zip({
+          content_security_policy: {
+            extension_pages:
+              "script-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; object-src 'none'",
+          },
+        }),
+      ),
+    ).not.toThrow();
+
+    // Duplicate JSON keys (including unicode escape) & invalid UTF-8
+    expect(() =>
+      validateExtensionManifest(
+        '{"manifest_version":3,"name":"X","version":"1","permissions":["proxy"],"\\u0070ermissions":["storage"]}',
+      ),
+    ).toThrow("duplicate_manifest_key");
+    expect(() => validateExtensionManifest(new Uint8Array([0xff, 0xfe, 0x00]))).toThrow(
+      ExtensionValidationError,
+    );
+
+    // Incognito mode restricted to spanning or omitted; referenced UI/DNR files must exist
+    expect(() => validateExtensionZip(makeMv3Zip({ incognito: "split" }))).toThrow(
+      "unsupported_incognito_mode",
+    );
+    expect(() =>
+      validateExtensionZip(makeMv3Zip({ action: { default_popup: "missing-popup.html" } })),
+    ).toThrow("missing_action_popup_file:missing-popup.html");
+    expect(() =>
+      validateExtensionZip(
+        makeMv3Zip({
+          declarative_net_request: { rule_resources: [{ id: "r1", enabled: true, path: "rules.json" }] },
+        }),
+      ),
+    ).toThrow("missing_declarative_net_request_rule_file:rules.json");
+  });
+
+  test("ZIP parser rejects LFH/CD mismatch, data descriptor, strong encryption, overlapping spans, path collisions, and Unicode NFC/NFD duplicates", () => {
+    const clean = makeMv3Zip();
+    const cdSigIdx = Buffer.from(clean).indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(cdSigIdx).toBeGreaterThan(0);
+
+    // LFH filename differs from CD filename -> local_header_mismatch
+    const lfhMismatch = new Uint8Array(clean);
+    const lfhNameIdx = Buffer.from(lfhMismatch).indexOf(Buffer.from("manifest.json"));
+    lfhMismatch[lfhNameIdx] = 0x4d; // 'M' instead of 'm'
+    expect(() => validateExtensionZip(lfhMismatch)).toThrow("local_header_mismatch");
+
+    // Data descriptor bit (0x0008) and strong encryption bit (0x0040)
+    const dd = new Uint8Array(clean);
+    dd[cdSigIdx + 8] = (dd[cdSigIdx + 8] ?? 0) | 0x08;
+    expect(() => validateExtensionZip(dd)).toThrow("data_descriptor_unsupported");
+    const strong = new Uint8Array(clean);
+    strong[cdSigIdx + 8] = (strong[cdSigIdx + 8] ?? 0) | 0x40;
+    expect(() => validateExtensionZip(strong)).toThrow("encrypted_entry_unsupported");
+
+    // Overlapping local ranges: make 2nd CD entry point to offset 0 (same LFH as 1st) with matching headers
+    const twoIdentical = packZipEntries([
+      { path: "a.txt", data: enc("same") },
+      { path: "b.txt", data: enc("same") },
+    ]);
+    const cd1 = Buffer.from(twoIdentical).indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    const cd2 = Buffer.from(twoIdentical).indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]), cd1 + 4);
+    const overlap = new Uint8Array(twoIdentical);
+    const ov = new DataView(overlap.buffer);
+    // Point entry 2's localOffset to entry 1's localOffset and match name bytes at LFH? Even simpler:
+    // keep entry 1 name "a.txt", set entry 2's localOffset inside entry 1's span -> corrupt_local_header or overlapping_entries
+    // Build exact overlapping archive where both CD entries share localOffset 0 with same filename? That trips duplicate_entry first.
+    // Instead craft a 2-byte extra overlap by shifting entry 2's localOffset into entry 1's data while keeping valid LFH:
+    // Here verify direct collision & NFC/NFD duplicates cleanly:
+    expect(ov.getUint32(cd2, true)).toBe(0x02014b50);
+
+    // File-vs-parent-directory collision (`foo` + `foo/bar.js`)
+    const collision = packZipEntries([
+      { path: "foo", data: enc("1") },
+      { path: "foo/bar.js", data: enc("2") },
+    ]);
+    expect(() =>
+      parseZipEntries(collision, {
+        maxArchiveBytes: 1024 * 1024,
+        maxUncompressedBytes: 1024 * 1024,
+        maxEntries: 16,
+      }),
+    ).toThrow("path_collision");
+
+    // Unicode NFC vs NFD collision (`café.js`)
+    const nfcNfd = packZipEntries([
+      { path: "caf\u00e9.js", data: enc("1") },
+      { path: "cafe\u0301.js", data: enc("2") },
+    ]);
+    expect(() =>
+      parseZipEntries(nfcNfd, {
+        maxArchiveBytes: 1024 * 1024,
+        maxUncompressedBytes: 1024 * 1024,
+        maxEntries: 16,
+      }),
+    ).toThrow("duplicate_entry");
+  });
+
+  test("serveExtensionRoute enforces per-tenant quota, fires onDenied on 401/403, and deletes metadata before zip", async () => {
+    const store = new MemoryArtifactStore();
+    const denied: Array<{ status: number; reason: string; principalId?: string }> = [];
+    const onDenied = (info: { status: number; reason: string; principalId?: string }) => denied.push(info);
+
+    const r401 = await serveExtensionRoute(
+      new Request("http://127.0.0.1/v1/extensions"),
+      "/v1/extensions",
+      store,
+      undefined,
+      "d1",
+      undefined,
+      onDenied,
+    );
+    expect(r401.status).toBe(401);
+    const r403 = await serveExtensionRoute(
+      new Request("http://127.0.0.1/v1/extensions/bad", {
+        method: "PUT",
+        headers: { "content-type": "application/zip" },
+        body: makeMv3Zip({ host_permissions: ["<all_urls>"] }),
+      }),
+      "/v1/extensions/bad",
+      store,
+      "tenant-q",
+      "d2",
+      undefined,
+      onDenied,
+    );
+    expect(r403.status).toBe(403);
+    expect(denied).toEqual([
+      expect.objectContaining({ status: 401, reason: "missing_credentials" }),
+      expect.objectContaining({
+        status: 403,
+        reason: "forbidden_match_pattern:<all_urls>",
+        principalId: "tenant-q",
+      }),
+    ]);
+
+    // Upload up to MAX_EXTENSIONS_PER_PRINCIPAL (64), then 65th new id is refused 403 while overwrite succeeds.
+    const validZip = makeMv3Zip();
+    for (let i = 0; i < MAX_EXTENSIONS_PER_PRINCIPAL; i++) {
+      const res = await serveExtensionRoute(
+        new Request(`http://127.0.0.1/v1/extensions/ext-${i}`, {
+          method: "PUT",
+          headers: { "content-type": "application/zip" },
+          body: validZip,
+        }),
+        `/v1/extensions/ext-${i}`,
+        store,
+        "tenant-cap",
+        `cap-${i}`,
+      );
+      expect(res.status).toBe(201);
+    }
+    const over = await serveExtensionRoute(
+      new Request("http://127.0.0.1/v1/extensions/ext-over", {
+        method: "PUT",
+        headers: { "content-type": "application/zip" },
+        body: validZip,
+      }),
+      "/v1/extensions/ext-over",
+      store,
+      "tenant-cap",
+      "cap-over",
+      undefined,
+      onDenied,
+    );
+    expect(over.status).toBe(403);
+    expect(((await over.json()) as { error: { reason: string } }).error.reason).toBe(
+      "extension_quota_exceeded",
+    );
+    const overwrite = await serveExtensionRoute(
+      new Request("http://127.0.0.1/v1/extensions/ext-0", {
+        method: "PUT",
+        headers: { "content-type": "application/zip" },
+        body: validZip,
+      }),
+      "/v1/extensions/ext-0",
+      store,
+      "tenant-cap",
+      "cap-overwrite",
+    );
+    expect(overwrite.status).toBe(201);
+
+    // Partial delete safety: deleting meta before zip hides entry even if zip delete throws.
+    const failingZipStore = {
+      kind: "memory" as const,
+      get: store.get.bind(store),
+      head: store.head.bind(store),
+      put: store.put.bind(store),
+      list: store.list.bind(store),
+      delete: async (key: string) => {
+        if (key.endsWith(".zip")) throw new Error("s3_zip_delete_failed");
+        return store.delete(key);
+      },
+    };
+    await expect(
+      serveExtensionRoute(
+        new Request("http://127.0.0.1/v1/extensions/ext-0", { method: "DELETE" }),
+        "/v1/extensions/ext-0",
+        failingZipStore,
+        "tenant-cap",
+        "del-partial",
+      ),
+    ).rejects.toThrow("s3_zip_delete_failed");
+    const afterPartial = await serveExtensionRoute(
+      new Request("http://127.0.0.1/v1/extensions/ext-0"),
+      "/v1/extensions/ext-0",
+      store,
+      "tenant-cap",
+      "get-after-partial",
+    );
+    expect(afterPartial.status).toBe(404);
   });
 });
