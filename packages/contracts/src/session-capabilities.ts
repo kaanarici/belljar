@@ -31,7 +31,7 @@ const FEATURE_RULES = {
   fork: "m",
   humanize: "mbt",
   requestHook: "lm",
-  secrets: "lm",
+  secrets: "mft",
 } as const;
 export type SessionFeature = keyof typeof FEATURE_RULES;
 export const SESSION_FEATURES = Object.keys(FEATURE_RULES) as readonly SessionFeature[];
@@ -67,7 +67,7 @@ export interface SessionCapabilityInput {
   readonly role: ControlRole;
   readonly capability: ControlCapability;
   readonly readOnly?: boolean;
-  /** True when the egress path scans with the browser's secret vault (built-in local provider). */
+  /** True when the egress path scans with a wired secret vault (local provider or supported daemon). */
   readonly secretTripwire?: boolean;
   /** False when a local session runs outside Bun, so `openCdpEndpoint()` has no bridge server. */
   readonly localBridgeAvailable?: boolean;
