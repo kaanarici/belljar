@@ -22,6 +22,7 @@ import { isLoopbackIp } from "@belljar/engine";
 import * as GraduatedReads from "./graduated-reads.ts";
 import { RemoteArtifactsClient } from "./remote-artifacts.ts";
 import * as RemoteControl from "./remote-control.ts";
+import { sendRemoteFetch, sendRotateProxy } from "./remote-proxy.ts";
 import { RemoteWebhooks } from "./webhooks.ts";
 
 export { RemoteBrowserControl } from "./remote-control.ts";
@@ -151,6 +152,18 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   deleteWebhook(id: string) {
     return this.webhooks.deleteWebhook(id);
   }
+  fetch(req: Contracts.RemoteFetchRequest, opts?: { signal?: AbortSignal }) {
+    return sendRemoteFetch({
+      baseOrigin: this.baseOrigin,
+      fetchImpl: this.fetchImpl,
+      apiKey: this.apiKey,
+      request: req,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    });
+  }
+  rotateProxy(p: RemoteControl.RotateProxyCall) {
+    return sendRotateProxy({ baseOrigin: this.baseOrigin, fetchImpl: this.fetchImpl, ...p });
+  }
   getHandleForLease(leaseId: string): string | undefined {
     return this.tracked.get(leaseId)?.handle;
   }
@@ -165,12 +178,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
 
   private async requestJson<T>(
     path: string,
-    init: {
-      method: string;
-      bearer: string;
-      headers?: Record<string, string>;
-      body?: unknown;
-    },
+    init: { method: string; bearer: string; headers?: Record<string, string>; body?: unknown },
     leaseContext: { leaseId: string; generation: number },
   ): Promise<{ status: number; data: T; headers: Headers }> {
     const headers: Record<string, string> = {
@@ -186,7 +194,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     });
 
     if (res.status === 204) return { status: 204, data: undefined as T, headers: res.headers };
-
     const rawText = await res.text();
     let parsed: unknown = null;
     try {
@@ -194,7 +201,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     } catch {
       parsed = null;
     }
-
     if (!res.ok) {
       throw mapWireErrorToDomain(
         leaseContext.leaseId,
@@ -204,7 +210,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
         res.headers.get("retry-after"),
       );
     }
-
     return { status: res.status, data: parsed as T, headers: res.headers };
   }
 

@@ -6,7 +6,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./audit": "./src/audit.ts",
-    "./control-store": "./src/control-store.ts"
+    "./control-store": "./src/control-store.ts",
+    "./proxy": "./src/proxy.ts"
   },
   "license": "Apache-2.0",
   "repository": {

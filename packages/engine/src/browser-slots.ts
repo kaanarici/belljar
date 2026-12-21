@@ -4,7 +4,12 @@ import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { HostAdmissionController, UnconfirmedProcessExitError } from "@belljar/contracts";
 import { type CdpSendOptions, createPipeTransport, QuietCdpClient } from "./cdp.ts";
-import { assertSafeChromeExtraArgs, type LaunchedChrome, launchChromeProcess } from "./chrome.ts";
+import {
+  assertSafeChromeExtraArgs,
+  type LaunchedChrome,
+  launchChromeProcess,
+  mergeSpkiPins,
+} from "./chrome.ts";
 import { buildPersonaUserAgent, type ChromeBinaryInfo, inspectChromeBinary } from "./chrome-binary.ts";
 import { HostEgressBroker, type SecretVault } from "./egress.ts";
 import { extractFullBrowserVersion } from "./identity.ts";
@@ -53,6 +58,8 @@ export interface LocalLeaseProviderOptions {
   admission?: HostAdmissionController | Contracts.HostAdmissionOptions;
   upstreamProxy?: Contracts.UpstreamProxyConfig;
   fallbackUpstreamProxies?: readonly Contracts.UpstreamProxyConfig[];
+  /** Corporate CA bundle trusted by the broker's HTTPS proxy dials and, via SPKI pins, by Chrome. */
+  caBundlePem?: string | readonly string[];
   secretVault?: SecretVault;
   onExfilAttempt?: (event: Contracts.ExfilAttemptEvent) => void;
   /**
@@ -83,6 +90,7 @@ export class BrowserSlots {
   readonly admission: HostAdmissionController;
   readonly upstreamProxy?: Contracts.UpstreamProxyConfig;
   readonly fallbackUpstreamProxies?: readonly Contracts.UpstreamProxyConfig[];
+  readonly caBundlePem?: string | readonly string[];
   readonly secretVault?: SecretVault;
   readonly onExfilAttempt?: (event: Contracts.ExfilAttemptEvent) => void;
   readonly shutdownAbortController = new AbortController();
@@ -107,7 +115,8 @@ export class BrowserSlots {
       viewport: { width: 1280, height: 720 },
       locale: "en-US",
     };
-    this.defaultSpkiPins = [...(options.defaultSpkiPins ?? [])];
+    this.caBundlePem = options.caBundlePem;
+    this.defaultSpkiPins = mergeSpkiPins(options.defaultSpkiPins, options.caBundlePem);
     this.graphicsMode = options.graphicsMode;
     this.displayMode = options.displayMode;
     this.extraChromeArgs = options.extraChromeArgs ? [...options.extraChromeArgs] : [];
@@ -137,6 +146,10 @@ export class BrowserSlots {
         maxConcurrentRefills: Math.max(2, this.warmPoolSize),
       });
     }
+  }
+
+  renderKeyFor(profile: Contracts.RenderProfile, spkiPins?: readonly string[]): string {
+    return makeRenderKey(profile, spkiPins, this.graphicsMode, this.displayMode, this.extraChromeArgs);
   }
 
   private warmCountForKey(key: string): number {
@@ -188,7 +201,7 @@ export class BrowserSlots {
     spkiPins: readonly string[] = this.defaultSpkiPins,
   ): Promise<void> {
     if (this.isClosing() || this.refillDisabled || count <= 0) return;
-    const key = makeRenderKey(profile, spkiPins, this.graphicsMode, this.displayMode, this.extraChromeArgs);
+    const key = this.renderKeyFor(profile, spkiPins);
     const needed = Math.max(0, count - this.warmAndInFlightForKey(key));
     let firstError: unknown;
     let hasError = false;
@@ -236,7 +249,7 @@ export class BrowserSlots {
     spkiPins: readonly string[] = this.defaultSpkiPins,
   ): void {
     if (this.isClosing() || this.refillDisabled || this.warmPoolSize <= 0) return;
-    const key = makeRenderKey(profile, spkiPins, this.graphicsMode, this.displayMode, this.extraChromeArgs);
+    const key = this.renderKeyFor(profile, spkiPins);
     const deficit = this.warmPoolSize - this.warmAndInFlightForKey(key);
     if (deficit <= 0) return;
     const availableRefillSlots = Math.max(
@@ -335,18 +348,13 @@ export class BrowserSlots {
       throw new Error("Slot creation deadline already expired");
     }
 
-    const broker = await HostEgressBroker.start(
-      this.upstreamProxy || this.fallbackUpstreamProxies?.length || this.secretVault || this.onExfilAttempt
-        ? {
-            ...(this.upstreamProxy ? { upstreamProxy: this.upstreamProxy } : {}),
-            ...(this.fallbackUpstreamProxies?.length
-              ? { fallbackUpstreamProxies: this.fallbackUpstreamProxies }
-              : {}),
-            ...(this.secretVault ? { secretVault: this.secretVault } : {}),
-            ...(this.onExfilAttempt ? { onExfilAttempt: this.onExfilAttempt } : {}),
-          }
-        : undefined,
-    );
+    const broker = await HostEgressBroker.start({
+      ...(this.upstreamProxy ? { upstreamProxy: this.upstreamProxy } : {}),
+      ...(this.fallbackUpstreamProxies ? { fallbackUpstreamProxies: this.fallbackUpstreamProxies } : {}),
+      ...(this.caBundlePem ? { caBundlePem: this.caBundlePem } : {}),
+      ...(this.secretVault ? { secretVault: this.secretVault } : {}),
+      ...(this.onExfilAttempt ? { onExfilAttempt: this.onExfilAttempt } : {}),
+    });
     if (options.signal?.aborted || startupDeadline <= Date.now()) {
       await broker.close();
       throw options.signal?.aborted
@@ -366,6 +374,7 @@ export class BrowserSlots {
       ...(this.graphicsMode ? { graphicsMode: this.graphicsMode } : {}),
       ...(this.displayMode ? { displayMode: this.displayMode } : {}),
       ...(spkiPins ? { spkiPins } : {}),
+      ...(this.caBundlePem ? { caBundlePem: this.caBundlePem } : {}),
       ...(this.extraChromeArgs.length > 0 ? { extraArgs: [...this.extraChromeArgs] } : {}),
     });
     this.trackedPids.add(chrome.pid);
@@ -388,13 +397,7 @@ export class BrowserSlots {
         broker,
         browserVersion,
         rawUserAgent: version.userAgent,
-        renderKey: makeRenderKey(
-          profile,
-          spkiPins,
-          this.graphicsMode,
-          this.displayMode,
-          this.extraChromeArgs,
-        ),
+        renderKey: this.renderKeyFor(profile, spkiPins),
         admissionSlotId: options.admissionSlotId ?? slotId,
         initialSessionId: attached.sessionId,
         initialTargetId: pageTarget.targetId,

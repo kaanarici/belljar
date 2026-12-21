@@ -214,7 +214,13 @@ export async function forwardResponse(
       return;
     }
 
-    res.writeHead(status, upstreamRes.headers);
+    // Strip `x-belljar-*` from upstream responses so a hostile origin cannot spoof broker refusals.
+    const forwardHeaders: http.OutgoingHttpHeaders = {};
+    for (const [k, v] of Object.entries(upstreamRes.headers)) {
+      if (k.toLowerCase().startsWith("x-belljar-")) continue;
+      forwardHeaders[k] = v;
+    }
+    res.writeHead(status, forwardHeaders);
     upstreamRes.on("data", (chunk: Buffer) => {
       exchange.bytesReceived += chunk.length;
       exchange.bodyBytesReceived += chunk.length;

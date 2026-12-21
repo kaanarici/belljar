@@ -11,7 +11,10 @@ import {
   type RenderProfile,
 } from "@belljar/contracts";
 import * as ChromeBinary from "./chrome-binary.ts";
+import { mergeSpkiPins, seedChromeNssDb, writeCaBundleFile } from "./chrome-ca.ts";
 import { isProcessAlive, isProcessGroupAlive } from "./process-group.ts";
+
+export { mergeSpkiPins, seedChromeNssDb, writeCaBundleFile } from "./chrome-ca.ts";
 
 export {
   inspectProcessGroup,
@@ -30,6 +33,8 @@ export interface LaunchChromeOptions {
   graphicsMode?: ChromeGraphicsMode;
   displayMode?: ChromeDisplayMode;
   spkiPins?: string[];
+  /** Corporate CA bundle: its SPKI pins join `spkiPins` and its roots are exposed via `SSL_CERT_FILE`. */
+  caBundlePem?: string | readonly string[];
   extraArgs?: string[];
 }
 
@@ -77,6 +82,8 @@ export function buildChromeEnv(
   timeZone?: string,
   locale?: string,
   platform: NodeJS.Platform = process.platform,
+  caBundlePath?: string,
+  homeOverride?: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(sourceEnv)) {
@@ -90,6 +97,8 @@ export function buildChromeEnv(
   if (locale && platform === "linux") {
     env.LANG = `${locale.replace(/-/g, "_")}.UTF-8`;
   }
+  if (caBundlePath) env.SSL_CERT_FILE = caBundlePath;
+  if (homeOverride) env.HOME = homeOverride;
   return env;
 }
 
@@ -224,8 +233,8 @@ export function buildChromeArgs(
     args.push("--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist");
   }
 
-  const spkiPins = options.spkiPins?.filter(Boolean);
-  if (spkiPins && spkiPins.length > 0) {
+  const spkiPins = mergeSpkiPins(options.spkiPins, options.caBundlePem);
+  if (spkiPins.length > 0) {
     args.push(`--ignore-certificate-errors-spki-list=${spkiPins.join(",")}`);
   } else {
     // Suppresses Chrome's 56px unsupported-flag infobar so outerHeight - innerHeight matches stock Chrome (87px).
@@ -323,9 +332,11 @@ export function createRetryableProcessReaper(
   };
 }
 
-export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrome {
-  const executablePath = ChromeBinary.detectChromeExecutable(options.executablePath);
-  const userDataDir = mkdtempSync(join(tmpdir(), "belljar-chrome-"));
+function prepareChromeLaunch(
+  executablePath: string,
+  options: LaunchChromeOptions,
+  userDataDir: string,
+): { chromeArgs: string[]; env: NodeJS.ProcessEnv } {
   seedChromeWebRtcPreferences(userDataDir, buildAcceptLanguages(options.renderProfile), {
     disablePdfViewer: options.renderProfile.enablePdfViewer === false,
   });
@@ -335,12 +346,37 @@ export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrom
       options.chromeMajorVersion ?? ChromeBinary.inspectChromeBinary(executablePath).major,
       options.renderProfile,
     );
+  const nssSeeded = options.caBundlePem ? seedChromeNssDb(userDataDir, options.caBundlePem) : false;
   const resolvedOptions: LaunchChromeOptions = {
     ...options,
     userAgent: resolvedUserAgent,
+    ...(nssSeeded ? { caBundlePem: undefined } : {}),
   };
   const chromeArgs = buildChromeArgs(resolvedOptions, userDataDir);
-  const env = buildChromeEnv(process.env, options.renderProfile.timeZone, options.renderProfile.locale);
+  const caBundlePath = options.caBundlePem ? writeCaBundleFile(userDataDir, options.caBundlePem) : undefined;
+  const { timeZone, locale } = options.renderProfile;
+  const env = buildChromeEnv(
+    process.env,
+    timeZone,
+    locale,
+    process.platform,
+    caBundlePath,
+    nssSeeded ? userDataDir : undefined,
+  );
+  return { chromeArgs, env };
+}
+
+export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrome {
+  const executablePath = ChromeBinary.detectChromeExecutable(options.executablePath);
+  const userDataDir = mkdtempSync(join(tmpdir(), "belljar-chrome-"));
+  let chromeArgs: string[];
+  let env: NodeJS.ProcessEnv;
+  try {
+    ({ chromeArgs, env } = prepareChromeLaunch(executablePath, options, userDataDir));
+  } catch (error) {
+    rmSync(userDataDir, { recursive: true, force: true });
+    throw error;
+  }
   let command = executablePath;
   let args = chromeArgs;
   if (displayModeOf(options) === "xvfb") {

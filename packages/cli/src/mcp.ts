@@ -3,6 +3,7 @@ import { createBrowser, type ModelPort, modelFromEnv, validateRemoteEndpointUrl 
 import { isLoopbackHostname, parseAllowList } from "./allow.ts";
 import * as Args from "./args.ts";
 import { parseCostBudget } from "./browse-semantic.ts";
+import { fetchTool } from "./mcp-fetch.ts";
 import { fileTools, outputRoot } from "./mcp-files.ts";
 import { inspectAndHandoffTools, openTool, pageTools, sessionListTools } from "./mcp-page-tools.ts";
 import * as McpRegistry from "./mcp-registry.ts";
@@ -50,6 +51,7 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
     ...inspectAndHandoffTools(reg, options.allowDynamicMutations === true),
     ...sessionListTools(reg),
     ...fileTools(reg, outputRoot(options.outputDir)),
+    fetchTool(reg),
     ...semanticToolsFor(reg, options),
   ];
   const toolsByName = new Map(tools.map((t) => [t.name, t]));
@@ -315,7 +317,7 @@ export async function runMcpCommand(
     ...(ceiling.length > 0 ? { allowCeiling: ceiling } : {}),
     ...(hasDefaultStealth ? { defaultStealth: stealthCheck.value } : {}),
     ...(useHttp ? {} : { onNotification: (n) => process.stdout.write(`${JSON.stringify(n)}\n`) }),
-    ...(remote ? { createBrowser: () => createBrowser(remote) } : {}),
+    ...(remote ? { isRemote: true, createBrowser: () => createBrowser(remote) } : {}),
     ...(model ? { model } : {}),
     ...Tools.opt("outputDir", setting("output-dir", env.BELLJAR_MCP_OUTPUT_DIR)),
     env,

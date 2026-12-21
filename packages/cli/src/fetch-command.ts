@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { parsePemCertificates, SUPPORTED_PROXY_PROTOCOLS } from "@belljar/contracts/proxy";
 import {
   createDefaultNavigationPolicyRegistry,
   EncryptedProfileStore,
@@ -15,6 +16,7 @@ import {
   type NavigationBlockCategory,
   type NavigationPolicy,
   type NavigationPolicyRegistry,
+  type UpstreamProxyConfig,
 } from "@belljar/sdk";
 import { parseAllowList } from "./allow.ts";
 import {
@@ -80,6 +82,8 @@ export const FETCH_COMMAND_SPEC: CliCommandSpec = {
       "32-byte profile master key file (default: $BELLJAR_PROFILE_KEY_FILE or <profile-dir>/master.key)",
     ),
     principal: option("<id>", "Profile principal id (default: $BELLJAR_DAEMON_PRINCIPAL or local-user)"),
+    proxy: option("<url>", "Upstream proxy URL (http, https, socks5, or socks5h; tier defaults to isp)"),
+    "ca-bundle": option("<path>", "PEM CA certificate bundle path for custom/intercepting TLS roots"),
     "max-bytes": option("<bytes>", "Maximum response body size in bytes (default: 2097152, max: 10485760)"),
     "timeout-ms": option("<ms>", "Request timeout in milliseconds (default: 15000)"),
     json: flag("Emit structured JSON output"),
@@ -214,8 +218,32 @@ export async function runFetchCommand(argv: readonly string[], deps: FetchComman
   const blockedPatterns = getStringList(parsed.values["block-pattern"]);
   const method = getTrimmedString(parsed.values.method);
   const profileId = getTrimmedString(parsed.values.profile);
+  const proxyRaw = getTrimmedString(parsed.values.proxy);
+  const caBundlePath = getTrimmedString(parsed.values["ca-bundle"]);
+  let upstreamProxy: UpstreamProxyConfig | undefined;
+  if (proxyRaw !== undefined) {
+    const parsedProxy = URL.parse(proxyRaw);
+    if (!parsedProxy || !SUPPORTED_PROXY_PROTOCOLS.has(parsedProxy.protocol) || !parsedProxy.hostname) {
+      return emitError(
+        jsonOnly,
+        "bad_request",
+        "Invalid --proxy URL (expected http, https, socks5, or socks5h)",
+        1,
+      );
+    }
+    upstreamProxy = { url: proxyRaw, tier: "isp" };
+  }
 
   try {
+    let caBundlePem: string | undefined;
+    if (caBundlePath !== undefined) {
+      const resolvedCaPath = resolve(caBundlePath);
+      if (!existsSync(resolvedCaPath)) {
+        return emitError(jsonOnly, "bad_request", `CA bundle file not found: ${resolvedCaPath}`, 1);
+      }
+      caBundlePem = readFileSync(resolvedCaPath, "utf8");
+      parsePemCertificates(caBundlePem);
+    }
     const registry = deps.policyRegistry ?? createDefaultNavigationPolicyRegistry();
     if (policyFile) loadPoliciesFromFile(registry, policyFile);
 
@@ -247,6 +275,8 @@ export async function runFetchCommand(argv: readonly string[], deps: FetchComman
       ...(parsed.values["read-only"] === true ? { readOnly: true } : {}),
       ...(method ? { method } : {}),
       ...(profile ? { profile } : {}),
+      ...(upstreamProxy ? { upstreamProxy } : {}),
+      ...(caBundlePem !== undefined ? { caBundlePem } : {}),
       ...(maxBytesCheck.value !== undefined ? { maxBytes: maxBytesCheck.value } : {}),
       ...(timeoutCheck.value !== undefined ? { timeoutMs: timeoutCheck.value } : {}),
       ...(deps.lookup ? { lookup: deps.lookup } : {}),

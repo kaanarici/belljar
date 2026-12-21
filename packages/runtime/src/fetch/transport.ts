@@ -164,6 +164,48 @@ export function parseSetCookieHeaders(
   return out;
 }
 
+export interface RawHttpResponse {
+  status: number;
+  rawHeaders: http.IncomingHttpHeaders;
+  body: Buffer;
+}
+
+export function collectHttpResponse(
+  req: http.ClientRequest,
+  res: http.IncomingMessage,
+  maxBytes: number,
+  safeUrl: string,
+  failReq: (e: Error) => void,
+  succeed: (r: RawHttpResponse) => void,
+): void {
+  const chunks: Buffer[] = [];
+  let received = 0;
+  const tooLarge = () => {
+    req.destroy();
+    failReq(
+      new FetchPolicyError("response_too_large", `Response exceeded ${maxBytes} bytes`, {
+        url: safeUrl,
+      }),
+    );
+  };
+  const cl = Number(res.headers["content-length"]);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    tooLarge();
+    return;
+  }
+  res.on("data", (chunk: Buffer) => {
+    received += chunk.length;
+    if (received > maxBytes) tooLarge();
+    else chunks.push(chunk);
+  });
+  res.on("error", (e) =>
+    failReq(new FetchPolicyError("fetch_failed", e.message, { url: safeUrl, cause: e })),
+  );
+  res.on("end", () => {
+    succeed({ status: res.statusCode ?? 0, rawHeaders: res.headers, body: Buffer.concat(chunks) });
+  });
+}
+
 export function pinnedHttpRequest(
   url: URL,
   pin: { ip: string; family: 4 | 6 },
@@ -172,7 +214,8 @@ export function pinnedHttpRequest(
   body: string | Uint8Array | undefined,
   maxBytes: number,
   signal: AbortSignal,
-): Promise<{ status: number; rawHeaders: http.IncomingHttpHeaders; body: Buffer }> {
+  ca?: readonly string[],
+): Promise<RawHttpResponse> {
   const safeUrl = redactUrl(url.toString());
   const secure = url.protocol === "https:";
   return new Promise((resolve, reject) => {
@@ -191,6 +234,11 @@ export function pinnedHttpRequest(
       settled = true;
       reject(e);
     };
+    const succeed = (r: RawHttpResponse) => {
+      if (settled) return;
+      settled = true;
+      resolve(r);
+    };
     const req = (secure ? https : http).request(
       url,
       {
@@ -202,37 +250,9 @@ export function pinnedHttpRequest(
             opts.all ? cb(null, [{ address: pin.ip, family: pin.family }]) : cb(null, pin.ip, pin.family),
           ),
         ...(secure && isIP(url.hostname) === 0 ? { servername: url.hostname } : {}),
+        ...(secure && ca ? { ca: [...ca] } : {}),
       },
-      (res) => {
-        const chunks: Buffer[] = [];
-        let received = 0;
-        const tooLarge = () => {
-          req.destroy();
-          failReq(
-            new FetchPolicyError("response_too_large", `Response exceeded ${maxBytes} bytes`, {
-              url: safeUrl,
-            }),
-          );
-        };
-        const cl = Number(res.headers["content-length"]);
-        if (Number.isFinite(cl) && cl > maxBytes) {
-          tooLarge();
-          return;
-        }
-        res.on("data", (chunk: Buffer) => {
-          received += chunk.length;
-          if (received > maxBytes) tooLarge();
-          else chunks.push(chunk);
-        });
-        res.on("error", (e) =>
-          failReq(new FetchPolicyError("fetch_failed", e.message, { url: safeUrl, cause: e })),
-        );
-        res.on("end", () => {
-          if (settled) return;
-          settled = true;
-          resolve({ status: res.statusCode ?? 0, rawHeaders: res.headers, body: Buffer.concat(chunks) });
-        });
-      },
+      (res) => collectHttpResponse(req, res, maxBytes, safeUrl, failReq, succeed),
     );
     const onAbort = () => {
       req.destroy();

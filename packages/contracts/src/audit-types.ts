@@ -8,6 +8,8 @@ export const AUDIT_EVENT_TYPES = [
   "lease.created",
   "lease.ended",
   "lease.lost",
+  "lease.proxy_rotated",
+  "fetch.executed",
   "auth.grant_issued",
   "auth.grant_revoked",
   "auth.denied",

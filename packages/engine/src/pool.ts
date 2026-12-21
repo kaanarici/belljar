@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { IncompleteCloseError } from "@belljar/contracts";
+import { IncompleteCloseError, StaleGenerationError } from "@belljar/contracts";
 import { type BrowserSlot, BrowserSlots, type LocalLeaseProviderOptions } from "./browser-slots.ts";
 import type { ChromeBinaryInfo } from "./chrome-binary.ts";
+import type { PinnedProxyHostMap } from "./egress/proxy-config.ts";
 import { capacityFromAdmission, refuseAcquire, singleFlightTeardown } from "./lease-capacity.ts";
 import { LeaseCustody } from "./lease-custody.ts";
 import { type ActiveLeaseRecord, bindSlot } from "./slot-binding.ts";
-import { makeRenderKey } from "./slot-setup.ts";
 
 export class LocalLeaseProvider implements Contracts.LeaseProvider {
   private readonly slots: BrowserSlots;
@@ -116,13 +116,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
 
     const leaseId = randomUUID();
     const effectiveSpkiPins = spec.egressPolicy.spkiPins ?? this.slots.defaultSpkiPins;
-    const renderKey = makeRenderKey(
-      spec.renderProfile,
-      effectiveSpkiPins,
-      this.slots.graphicsMode,
-      this.slots.displayMode,
-      this.slots.extraChromeArgs,
-    );
+    const renderKey = this.slots.renderKeyFor(spec.renderProfile, effectiveSpkiPins);
     const candidate = this.slots.availableSlot(spec, renderKey);
     const admission = candidate
       ? this.slots.admission.promoteWarmToActive(candidate.slot.admissionSlotId, leaseId)
@@ -152,13 +146,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
 
     const allocStart = performance.now();
     const effectiveSpkiPins = record.spec.egressPolicy.spkiPins ?? this.slots.defaultSpkiPins;
-    const renderKey = makeRenderKey(
-      record.spec.renderProfile,
-      effectiveSpkiPins,
-      this.slots.graphicsMode,
-      this.slots.displayMode,
-      this.slots.extraChromeArgs,
-    );
+    const renderKey = this.slots.renderKeyFor(record.spec.renderProfile, effectiveSpkiPins);
     let slot: BrowserSlot | undefined;
     let bootMode: Contracts.BootMode = "cold_spawn";
     let isolationClass: Contracts.IsolationClass = "process_single_use";
@@ -328,6 +316,27 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
       slot.broker.revoke();
       slot.cdp.close();
     }
+  }
+
+  /**
+   * Switches a live lease's upstream exit (or to direct with `null`) without revoking the lease; by default
+   * open connections close so Chrome reconnects through the new exit. Replies never carry the proxy URL.
+   */
+  rotateLeaseProxy(
+    leaseId: string,
+    generation: number,
+    nextProxy: Contracts.UpstreamProxyConfig | null,
+    options: { closeActiveConnections?: boolean; pinnedProxyHosts?: PinnedProxyHostMap } = {},
+  ): Contracts.RotateProxyReply {
+    const record = this.custody.leases.get(leaseId);
+    if (!record) throw new StaleGenerationError(leaseId, generation, -1);
+    record.machine.assertGeneration(generation);
+    record.machine.assertNotExpired();
+    const state = record.machine.state;
+    if ((state !== "ready" && state !== "leased") || !record.slot) {
+      throw new Error(`Lease ${leaseId} is in state ${state}, cannot rotate proxy`);
+    }
+    return record.slot.broker.rotateProxy(nextProxy, options);
   }
 
   end(

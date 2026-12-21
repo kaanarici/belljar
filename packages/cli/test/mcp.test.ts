@@ -119,6 +119,7 @@ describe("MCP handler protocol", () => {
         "browser_download",
         "browser_upload",
         "browser_pdf",
+        "browser_fetch",
       ]);
       const byName = new Map(tools.map((t) => [t.name, t]));
       for (const t of tools) expect(t.inputSchema.type).toBe("object");

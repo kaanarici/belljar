@@ -8,7 +8,7 @@ import { BrokerState, type HostEgressBrokerOptions } from "./broker-state.ts";
 import { handleConnectRequest } from "./connect-tunnel.ts";
 import { failProxyResponse } from "./exchange-streams.ts";
 import { handleHttpProxyRequest } from "./http-forwarding.ts";
-import { parseUpstreamProxyConfig } from "./proxy-config.ts";
+import { type PinnedProxyHostMap, parseProxyRoutes, parseUpstreamProxyConfig } from "./proxy-config.ts";
 
 const BYTES_PER_DECIMAL_GB = 1_000_000_000;
 
@@ -68,17 +68,9 @@ export class HostEgressBroker {
         `HostEgressBroker is already bound to lease ${state.binding.leaseId} (generation ${state.binding.generation}); call revoke() before re-binding to ${leaseId} (generation ${generation})`,
       );
     }
-    const activeProxy = upstreamProxyOverride
-      ? parseUpstreamProxyConfig(upstreamProxyOverride)
-      : state.defaultUpstreamProxy;
-    state.upstreamProxy = activeProxy;
-    state.fallbackProxies =
-      activeProxy?.fallbackProxies && activeProxy.fallbackProxies.length > 0
-        ? activeProxy.fallbackProxies
-        : state.defaultFallbackProxies;
-    state.tier = activeProxy?.tier ?? "direct";
-    state.egressLabel = activeProxy?.label ?? "direct";
-    state.costUsdPerGb = activeProxy?.costUsdPerGb ?? 0;
+    if (upstreamProxyOverride)
+      state.applyUpstreamProxy(parseUpstreamProxyConfig(upstreamProxyOverride), undefined, true);
+    else state.applyUpstreamProxy(state.defaultUpstreamProxy, state.defaultProxyRoutes, true);
     state.bindingEpoch += 1;
     state.binding = { leaseId, generation, epoch: state.bindingEpoch, policy };
     state.receipts.clear();
@@ -90,14 +82,58 @@ export class HostEgressBroker {
     state.strippedRequests = 0;
     state.strippedBytesEstimate = 0;
     state.proxyFailovers = 0;
+    state.proxyRotations = 0;
     state.failoverTargetLabel = undefined;
     state.failoverReasons = [];
+  }
+
+  /**
+   * Switches upstream egress mid-session without revoking the binding. By default open sockets are closed
+   * so Chrome reconnects through the new exit; pass `closeActiveConnections: false` to let them drain.
+   */
+  rotateProxy(
+    nextProxy: Contracts.UpstreamProxyConfig | null,
+    options: {
+      closeActiveConnections?: boolean;
+      proxyRoutes?: readonly Contracts.ProxyRouteRule[];
+      pinnedProxyHosts?: PinnedProxyHostMap;
+    } = {},
+  ): Contracts.RotateProxyReply {
+    const state = this.#state;
+    const parsed = nextProxy ? parseUpstreamProxyConfig(nextProxy, true, options.pinnedProxyHosts) : null;
+    const routes = options.proxyRoutes
+      ? parseProxyRoutes(options.proxyRoutes, options.pinnedProxyHosts)
+      : undefined;
+    // Preserve operator-configured default routes/fallbacks when switching to another proxy,
+    // and clear them only when explicitly rotating to direct (`null`).
+    state.applyUpstreamProxy(parsed, routes, parsed !== null);
+    state.proxyRotations += 1;
+    if (options.closeActiveConnections !== false) {
+      this.#closeConnections();
+    } else {
+      // Fresh agents for new requests; in-flight requests keep their old (non-keepalive) agent until done.
+      state.httpAgent = new http.Agent({ keepAlive: false });
+      state.httpsAgent = new https.Agent({ keepAlive: false });
+    }
+    return {
+      ok: true,
+      tier: state.tier,
+      egressLabel: state.egressLabel,
+      hasUpstreamProxy: state.upstreamProxy !== null,
+      rotationCount: state.proxyRotations,
+    };
   }
 
   revoke(): void {
     const state = this.#state;
     state.bindingEpoch += 1;
     state.binding = null;
+    this.#closeConnections();
+  }
+
+  #closeConnections(): void {
+    const state = this.#state;
+    state.closeEpoch += 1;
     for (const upstreamRes of state.activeUpstreamResponses) {
       upstreamRes.destroy();
     }
@@ -172,6 +208,7 @@ export class HostEgressBroker {
       estimatedSavedTrafficCostUsd,
       bytesByResourceType: { ...state.byteTotals },
       droppedReceipts: state.receipts.dropped,
+      ...(state.proxyRotations > 0 ? { proxyRotations: state.proxyRotations } : {}),
       ...(state.proxyFailovers > 0
         ? {
             proxyFailovers: state.proxyFailovers,

@@ -1,11 +1,19 @@
 import http from "node:http";
 import https from "node:https";
 import type net from "node:net";
+import tls from "node:tls";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { createEmptyResourceByteMap } from "@belljar/contracts";
+import { parsePemCertificates } from "@belljar/contracts/proxy";
 import { SECRET_WEBSOCKET_BLOCKED } from "./broker-streams.ts";
-import { type ParsedUpstreamProxy, parseUpstreamProxyConfig } from "./proxy-config.ts";
+import {
+  type ParsedProxyRouteRule,
+  type ParsedUpstreamProxy,
+  parseProxyRoutes,
+  parseUpstreamProxyConfig,
+} from "./proxy-config.ts";
+import { type ProxyCandidates, resolveProxyChainForHost } from "./proxy-routing.ts";
 import { BoundedRing } from "./ring.ts";
 import type { SecretVault } from "./secret-tripwire.ts";
 import { type ParsedTarget, redactHeaders, type resolveAndValidateTarget } from "./target-policy.ts";
@@ -82,10 +90,25 @@ export interface HostEgressBrokerOptions {
   upstreamProxy?: Contracts.UpstreamProxyConfig;
   fallbackUpstreamProxies?: readonly Contracts.UpstreamProxyConfig[];
   upstreamProxyCa?: string | Buffer | Array<string | Buffer>;
+  /** Per-domain routing rules; first match wins. Defaults to `upstreamProxy.routes`. */
+  proxyRoutes?: readonly Contracts.ProxyRouteRule[];
+  /** Extra PEM roots (corporate MITM CA) trusted for HTTPS upstream proxies on top of the system store. */
+  caBundlePem?: string | readonly string[];
   strippedBytesEstimateByType?: Partial<Record<Contracts.StrippableResourceType, number>>;
   /** Blocks any request that carries a vault secret to an origin outside that secret's scope. */
   secretVault?: SecretVault;
   onExfilAttempt?: (event: Contracts.ExfilAttemptEvent) => void;
+}
+
+/** System roots plus the corporate bundle (and any explicit proxy CA); without a bundle, `upstreamProxyCa` as-is. */
+function effectiveProxyCa(
+  upstreamProxyCa: HostEgressBrokerOptions["upstreamProxyCa"],
+  caBundlePem: HostEgressBrokerOptions["caBundlePem"],
+): HostEgressBrokerOptions["upstreamProxyCa"] {
+  if (caBundlePem === undefined) return upstreamProxyCa;
+  const explicit =
+    upstreamProxyCa === undefined ? [] : Array.isArray(upstreamProxyCa) ? upstreamProxyCa : [upstreamProxyCa];
+  return [...tls.rootCertificates, ...parsePemCertificates(caBundlePem), ...explicit];
 }
 
 export class BrokerState {
@@ -99,7 +122,12 @@ export class BrokerState {
   readonly defaultFallbackProxies: readonly ParsedUpstreamProxy[];
   upstreamProxy: ParsedUpstreamProxy | null;
   fallbackProxies: readonly ParsedUpstreamProxy[];
-  upstreamProxyCa?: string | Buffer | Array<string | Buffer>;
+  readonly upstreamProxyCa?: string | Buffer | Array<string | Buffer>;
+  readonly defaultProxyRoutes?: readonly ParsedProxyRouteRule[];
+  proxyRoutes: readonly ParsedProxyRouteRule[];
+  proxyRotations = 0;
+  /** Incremented whenever active connections are torn down (`revoke()` or `rotateProxy` with close). */
+  closeEpoch = 0;
   tier: Contracts.EgressTier;
   egressLabel: string;
   costUsdPerGb: number;
@@ -121,6 +149,31 @@ export class BrokerState {
   proxyFailovers = 0;
   failoverTargetLabel: string | undefined;
   failoverReasons: string[] = [];
+
+  /** Ordered dial candidates for a destination host; `null` means direct. */
+  proxyCandidatesFor(hostname: string): ProxyCandidates {
+    return resolveProxyChainForHost(hostname, this.upstreamProxy, this.proxyRoutes, this.fallbackProxies);
+  }
+
+  /** Points egress at `proxy` (or direct), taking its fallbacks and routes unless explicit routes are given. */
+  applyUpstreamProxy(
+    proxy: ParsedUpstreamProxy | null,
+    explicitRoutes?: readonly ParsedProxyRouteRule[],
+    useDefaults = false,
+  ): void {
+    this.upstreamProxy = proxy;
+    this.fallbackProxies =
+      proxy?.fallbackProxies && proxy.fallbackProxies.length > 0
+        ? proxy.fallbackProxies
+        : useDefaults
+          ? this.defaultFallbackProxies
+          : [];
+    this.proxyRoutes =
+      explicitRoutes ?? proxy?.routes ?? (useDefaults ? (this.defaultProxyRoutes ?? []) : []);
+    this.tier = proxy?.tier ?? "direct";
+    this.egressLabel = proxy?.label ?? "direct";
+    this.costUsdPerGb = proxy?.costUsdPerGb ?? 0;
+  }
 
   isBindingActive(binding: ActiveBinding): boolean {
     return (
@@ -224,15 +277,15 @@ export class BrokerState {
     this.defaultFallbackProxies = (options.fallbackUpstreamProxies ?? []).map((fb) =>
       parseUpstreamProxyConfig(fb, false),
     );
-    this.upstreamProxy = this.defaultUpstreamProxy;
-    this.fallbackProxies =
-      this.defaultUpstreamProxy?.fallbackProxies && this.defaultUpstreamProxy.fallbackProxies.length > 0
-        ? this.defaultUpstreamProxy.fallbackProxies
-        : this.defaultFallbackProxies;
-    this.upstreamProxyCa = options.upstreamProxyCa;
-    this.tier = this.upstreamProxy?.tier ?? "direct";
-    this.egressLabel = this.upstreamProxy?.label ?? "direct";
-    this.costUsdPerGb = this.upstreamProxy?.costUsdPerGb ?? 0;
+    if (options.proxyRoutes) this.defaultProxyRoutes = parseProxyRoutes(options.proxyRoutes);
+    this.upstreamProxy = null;
+    this.fallbackProxies = [];
+    this.proxyRoutes = [];
+    this.tier = "direct";
+    this.egressLabel = "direct";
+    this.costUsdPerGb = 0;
+    this.applyUpstreamProxy(this.defaultUpstreamProxy, this.defaultProxyRoutes, true);
+    this.upstreamProxyCa = effectiveProxyCa(options.upstreamProxyCa, options.caBundlePem);
     this.strippedBytesEstimateByType = {
       ...DEFAULT_STRIPPED_BYTES_ESTIMATE,
       ...options.strippedBytesEstimateByType,

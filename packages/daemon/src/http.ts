@@ -12,6 +12,7 @@ import { type DaemonAuditWiring, serveAuditRequest } from "./audit-wiring.ts";
 import { extractBearerToken } from "./auth.ts";
 import { createDaemonSockets, type DaemonWsData } from "./daemon-sockets.ts";
 import { EFFECTS_ROUTE, serveEffectRoute } from "./effect-route.ts";
+import { createRemoteFetchRoute } from "./fetch-route.ts";
 import { DaemonGraduatedReadStore } from "./graduated-reads.ts";
 import { agentOwners, serveLeaseRequest } from "./http-lease-routes.ts";
 import {
@@ -169,6 +170,8 @@ function serveWorkspaces(
 export type DaemonHttpOptions = DaemonHttpServerOptions & {
   graduatedReads?: DaemonGraduatedReadStore;
   allowLoopbackGraduatedReads?: boolean;
+  /** Lets `POST /v1/fetch` name loopback origins. Default false. */
+  allowLoopbackFetch?: boolean;
   /** Flushed (and closed when owned) after the drain on `close()`. */
   audit?: DaemonAuditWiring;
 };
@@ -228,6 +231,7 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
   const { manager, auth, auditLog } = options;
   const auditService = options.auditService ?? options.audit?.audit.service;
   reads.bindAudit(manager.audit);
+  const remoteFetch = createRemoteFetchRoute(options);
   const owners = bindDirectory(options);
 
   let inFlightRequests = 0;
@@ -273,6 +277,7 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
       }
       const graduated = await reads.handle(req, url.pathname, auth, requestId);
       if (graduated) return graduated;
+      if (url.pathname === HTTP_V1_ROUTES.fetch) return await remoteFetch(req, requestId, origin);
       if (url.pathname.startsWith(EFFECTS_ROUTE)) {
         return await serveEffectRoute(req, url.pathname, auth, manager, requestId, origin);
       }

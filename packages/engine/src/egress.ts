@@ -7,7 +7,13 @@ export {
   parseIpv4Octets,
   parseIpv6Bytes,
 } from "./egress/ip.ts";
-export { parseUpstreamProxyPool } from "./egress/proxy-config.ts";
+export {
+  type PinnedProxyAddress,
+  type PinnedProxyHostMap,
+  parseProxyRoutes,
+  parseUpstreamProxyConfig,
+  parseUpstreamProxyPool,
+} from "./egress/proxy-config.ts";
 export {
   type DomainBlockSummary,
   type RecordDomainBlockOptions,
@@ -17,6 +23,7 @@ export {
   UpstreamProxyPool,
   type UpstreamProxyPoolOptions,
 } from "./egress/proxy-pool.ts";
+export { matchesProxyDomainPattern, resolveProxyChainForHost } from "./egress/proxy-routing.ts";
 export { BoundedRing } from "./egress/ring.ts";
 export {
   decodeBase32,
@@ -26,6 +33,7 @@ export {
   SecretVault,
   TOTP_PERIOD_MS,
 } from "./egress/secret-tripwire.ts";
+export { dialSocks5, Socks5Error } from "./egress/socks5.ts";
 export {
   type EgressDecision,
   evaluateTargetPolicy,

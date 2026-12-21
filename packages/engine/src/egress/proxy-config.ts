@@ -1,19 +1,72 @@
 // SPDX-License-Identifier: Apache-2.0
 import net from "node:net";
 import { debuglog } from "node:util";
-import type { EgressTier, UpstreamProxyConfig } from "@belljar/contracts";
+import type { EgressTier, ProxyRouteRule, UpstreamProxyConfig } from "@belljar/contracts";
+import { normalizeProxyDomainPattern, PROXY_ROUTE_MAX_RULES } from "@belljar/contracts/proxy";
 import { parseIpv6Bytes } from "./ip.ts";
 
+export type UpstreamProxyProtocol = "http:" | "https:" | "socks5:" | "socks5h:";
+
+export interface PinnedProxyAddress {
+  readonly ip: string;
+  readonly family: 4 | 6;
+}
+
+export type PinnedProxyHostMap = ReadonlyMap<string, PinnedProxyAddress>;
+
+export interface ParsedProxyRouteRule {
+  readonly domainPattern: string;
+  readonly proxy: ParsedUpstreamProxy | "direct";
+}
+
 export interface ParsedUpstreamProxy {
-  readonly protocol: "http:" | "https:";
+  readonly protocol: UpstreamProxyProtocol;
   readonly hostname: string;
   readonly port: number;
+  /** Validated IP address pinned at admission/rotation time to prevent DNS-rebinding TOCTOU. */
+  readonly pinnedAddress?: PinnedProxyAddress;
+  /** HTTP(S) proxies only: `Basic` credentials for `Proxy-Authorization`. */
   readonly proxyAuthHeader?: string;
+  /** SOCKS5 proxies only: RFC 1929 username/password. */
+  readonly socksAuth?: { readonly username: string; readonly password: string };
   readonly tier: EgressTier;
   readonly costUsdPerGb: number;
   readonly label: string;
   readonly allowUpstreamHostnameResolution: boolean;
   readonly fallbackProxies?: readonly ParsedUpstreamProxy[];
+  readonly routes?: readonly ParsedProxyRouteRule[];
+}
+
+const PROXY_PROTOCOLS = new Set<string>(["http:", "https:", "socks5:", "socks5h:"]);
+const DEFAULT_PROXY_PORTS: Record<UpstreamProxyProtocol, number> = {
+  "http:": 80,
+  "https:": 443,
+  "socks5:": 1080,
+  "socks5h:": 1080,
+};
+
+function isProxyProtocol(protocol: string): protocol is UpstreamProxyProtocol {
+  return PROXY_PROTOCOLS.has(protocol);
+}
+
+/** Parses route rules once so request handling never re-parses proxy URLs. Throws on an invalid pattern. */
+export function parseProxyRoutes(
+  routes: readonly ProxyRouteRule[] | undefined,
+  pinnedProxyHosts?: PinnedProxyHostMap,
+): ParsedProxyRouteRule[] {
+  if (!routes || routes.length === 0) return [];
+  if (routes.length > PROXY_ROUTE_MAX_RULES) {
+    throw new RangeError(`proxy routes exceed maximum of ${PROXY_ROUTE_MAX_RULES} rules`);
+  }
+  return routes.map((rule) => {
+    const domainPattern = normalizeProxyDomainPattern(rule.domainPattern);
+    if (!domainPattern) throw new Error("Invalid proxy route domainPattern");
+    return {
+      domainPattern,
+      proxy:
+        rule.proxy === "direct" ? "direct" : parseUpstreamProxyConfig(rule.proxy, true, pinnedProxyHosts),
+    };
+  });
 }
 
 export const FAILOVER_CONNECT_STATUSES = new Set<number>([403, 502, 522]);
@@ -28,6 +81,7 @@ export function sanitizeEgressLabel(label: string | undefined, fallback: EgressT
 export function parseUpstreamProxyConfig(
   config: UpstreamProxyConfig,
   allowFallbacks = true,
+  pinnedProxyHosts?: PinnedProxyHostMap,
 ): ParsedUpstreamProxy {
   let parsed: URL;
   try {
@@ -35,23 +89,35 @@ export function parseUpstreamProxyConfig(
   } catch {
     throw new Error("Invalid upstreamProxy URL");
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Unsupported upstreamProxy protocol (expected http: or https:)");
+  const protocol = parsed.protocol;
+  if (!isProxyProtocol(protocol)) {
+    throw new Error("Unsupported upstreamProxy protocol (expected http:, https:, socks5: or socks5h:)");
   }
   const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
   if (!hostname) {
     throw new Error("Invalid upstreamProxy URL");
   }
-  const port = parsed.port ? Number.parseInt(parsed.port, 10) : parsed.protocol === "https:" ? 443 : 80;
+  const port = parsed.port ? Number.parseInt(parsed.port, 10) : DEFAULT_PROXY_PORTS[protocol];
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new Error("Invalid upstreamProxy port");
   }
 
+  const isSocks = protocol === "socks5:" || protocol === "socks5h:";
   let proxyAuthHeader: string | undefined;
+  let socksAuth: { username: string; password: string } | undefined;
   if (parsed.username || parsed.password) {
     const user = decodeURIComponent(parsed.username);
     const pass = decodeURIComponent(parsed.password);
-    proxyAuthHeader = `Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}`;
+    if (isSocks) {
+      if (Buffer.byteLength(user, "utf8") > 255 || Buffer.byteLength(pass, "utf8") > 255 || !user) {
+        throw new Error(
+          "Invalid upstreamProxy SOCKS5 credentials (1-255 byte username, <= 255 byte password)",
+        );
+      }
+      socksAuth = { username: user, password: pass };
+    } else {
+      proxyAuthHeader = `Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}`;
+    }
   }
 
   const costUsdPerGb =
@@ -61,19 +127,26 @@ export function parseUpstreamProxyConfig(
 
   const fallbackProxies =
     allowFallbacks && config.fallbackProxies && config.fallbackProxies.length > 0
-      ? config.fallbackProxies.map((fb) => parseUpstreamProxyConfig(fb, false))
+      ? config.fallbackProxies.map((fb) => parseUpstreamProxyConfig(fb, false, pinnedProxyHosts))
       : undefined;
 
+  const routes = allowFallbacks ? parseProxyRoutes(config.routes, pinnedProxyHosts) : [];
+  const pinnedAddress = pinnedProxyHosts?.get(hostname.toLowerCase());
+
   return {
-    protocol: parsed.protocol,
+    protocol,
     hostname,
     port,
+    ...(pinnedAddress ? { pinnedAddress } : {}),
     ...(proxyAuthHeader ? { proxyAuthHeader } : {}),
+    ...(socksAuth ? { socksAuth } : {}),
     tier: config.tier,
     costUsdPerGb,
     label: sanitizeEgressLabel(config.label, config.tier),
-    allowUpstreamHostnameResolution: Boolean(config.allowUpstreamHostnameResolution),
+    allowUpstreamHostnameResolution:
+      protocol === "socks5h:" || Boolean(config.allowUpstreamHostnameResolution),
     ...(fallbackProxies && fallbackProxies.length > 0 ? { fallbackProxies } : {}),
+    ...(routes.length > 0 ? { routes } : {}),
   };
 }
 
@@ -134,7 +207,7 @@ export function normalizeDomainKey(rawDomain: string): string | null {
 
 export function sanitizeBlockReason(reason: string): string {
   const cleaned = reason
-    .replace(/https?:\/\/[^@\s]+@[^\s]+/gi, "[REDACTED_URL]")
+    .replace(/(?:https?|socks5h?):\/\/[^@\s]+@[^\s]+/gi, "[REDACTED_URL]")
     .replace(/Basic\s+[A-Za-z0-9+/=]+/gi, "Basic [REDACTED]")
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g, "[REDACTED_IP]")
     .trim()
@@ -146,25 +219,25 @@ function parseProxyToken(rawToken: string): { url: string; vendor?: string } | n
   const trimmed = rawToken.trim();
   if (!trimmed) return null;
 
-  const leadingVendor = /^vendor=([^\s|;:=]+)[\s|;:=]+(https?:\/\/.+)$/i.exec(trimmed);
+  const leadingVendor = /^vendor=([^\s|;:=]+)[\s|;:=]+((?:https?|socks5h?):\/\/.+)$/i.exec(trimmed);
   if (leadingVendor?.[1] && leadingVendor[2]) {
     const vendor = sanitizeVendorName(leadingVendor[1]);
     return { url: leadingVendor[2].trim(), ...(vendor ? { vendor } : {}) };
   }
 
-  const shorthandVendor = /^([a-zA-Z0-9._-]+)=(https?:\/\/.+)$/.exec(trimmed);
+  const shorthandVendor = /^([a-zA-Z0-9._-]+)=((?:https?|socks5h?):\/\/.+)$/.exec(trimmed);
   if (shorthandVendor?.[1] && shorthandVendor[2] && shorthandVendor[1].toLowerCase() !== "vendor") {
     const vendor = sanitizeVendorName(shorthandVendor[1]);
     return { url: shorthandVendor[2].trim(), ...(vendor ? { vendor } : {}) };
   }
 
-  const trailingVendor = /^(https?:\/\/\S+?)[\s|;]+vendor=([^\s|;]+)$/i.exec(trimmed);
+  const trailingVendor = /^((?:https?|socks5h?):\/\/\S+?)[\s|;]+vendor=([^\s|;]+)$/i.exec(trimmed);
   if (trailingVendor?.[1] && trailingVendor[2]) {
     const vendor = sanitizeVendorName(trailingVendor[2]);
     return { url: trailingVendor[1].trim(), ...(vendor ? { vendor } : {}) };
   }
 
-  const hashVendor = /^(https?:\/\/[^#\s]+)#vendor=([^\s#&]+)$/i.exec(trimmed);
+  const hashVendor = /^((?:https?|socks5h?):\/\/[^#\s]+)#vendor=([^\s#&]+)$/i.exec(trimmed);
   if (hashVendor?.[1] && hashVendor[2]) {
     const vendor = sanitizeVendorName(hashVendor[2]);
     return { url: hashVendor[1].trim(), ...(vendor ? { vendor } : {}) };
@@ -174,7 +247,7 @@ function parseProxyToken(rawToken: string): { url: string; vendor?: string } | n
 }
 
 /**
- * Parses one or more HTTP/HTTPS upstream proxy URLs from JSON array (strings or `{ url, vendor? }` objects)
+ * Parses one or more HTTP/HTTPS/SOCKS5/SOCKS5h upstream proxy URLs from JSON array (strings or `{ url, vendor? }` objects)
  * or comma/newline-separated text with optional `vendor=<name>` tags.
  * Labels and vendor group IDs are strictly redacted so hostnames, IPs, and credentials never appear in diagnostics.
  */
@@ -233,7 +306,7 @@ export function parseUpstreamProxyPool(
     if (!clean || seen.has(clean)) continue;
     try {
       const parsed = new URL(clean);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (!isProxyProtocol(parsed.protocol)) continue;
       const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
       if (!hostname) continue;
       seen.add(clean);
@@ -253,7 +326,8 @@ export function parseUpstreamProxyPool(
         tier,
         label,
         vendor,
-        allowUpstreamHostnameResolution: options.allowUpstreamHostnameResolution ?? false,
+        allowUpstreamHostnameResolution:
+          parsed.protocol === "socks5h:" || (options.allowUpstreamHostnameResolution ?? false),
         ...(options.costUsdPerGb !== undefined ? { costUsdPerGb: options.costUsdPerGb } : {}),
       });
     } catch {
