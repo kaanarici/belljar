@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Zero-Chrome unit tests for Phase 2C SDK: sticky profile fingerprints, engineLabel forwarding, handleChallenge.
+// Zero-Chrome unit tests for Phase 2C SDK: public exports, sticky fingerprints, engineLabel, handleChallenge.
 import { describe, expect, test } from "bun:test";
 import type * as Contracts from "@belljar/contracts";
 import {
@@ -8,9 +8,21 @@ import {
   HTTP_V1_ROUTES,
   hashScopedToken,
 } from "@belljar/contracts";
-import type { ChallengeEvent } from "@belljar/contracts/stealth";
 import { EncryptedProfileStore, generateProfileMasterKey, MemoryProfileStorage } from "@belljar/runtime";
-import { BrowserSession, createBrowser } from "../src/index.ts";
+import {
+  ActionRefusalError,
+  BrowserSession,
+  type ChallengeEvent,
+  type ChallengeSolver,
+  createBrowser,
+  type EngineSlotConfig,
+  type EngineSlotInfo,
+  type HandleChallengeOptions,
+  type HandleChallengeResult,
+  redactChallengeUrl,
+  type StickyProfileFingerprint,
+} from "../src/index.ts";
+import { RemoteBrowserControl } from "../src/remote-control.ts";
 import type { SessionOpsFacade } from "../src/session-ops.ts";
 
 function fakeControl(leaseId = "lease-1"): Contracts.BrowserControl {
@@ -99,7 +111,7 @@ function fakeProvider(capturedSpecs: Contracts.SessionSpec[]) {
           generation: 1,
           bootMode: "cold_spawn",
           isolationClass: "process_single_use",
-          engineVersion: "136.0.7103.49",
+          engineVersion: "Chrome/136.0.7103.49",
           engineDigest: `sha256:${"a".repeat(64)}`,
           reboundAtMs: Date.now(),
           phases: { queueMs: 0, allocateMs: 0, rebindMs: 0, contextMs: 0, totalReadyMs: 0 },
@@ -132,8 +144,29 @@ function fakeProvider(capturedSpecs: Contracts.SessionSpec[]) {
   return provider;
 }
 
-describe("Phase 2C SDK sticky profile fingerprints", () => {
-  test("saves fingerprint by default, restores on reopen without persona/stealth, honors explicit override and includeFingerprint: false", async () => {
+describe("Phase 2C SDK public exports & sticky profile fingerprints", () => {
+  test("exports Phase 2C types and helpers from @belljar/sdk root", () => {
+    const cfg: EngineSlotConfig = { label: "custom-1" };
+    const info: EngineSlotInfo = {
+      kind: "custom_chromium",
+      productName: "Chromium",
+      version: "136.0.0.0",
+      major: 136,
+      digest: `sha256:${"a".repeat(64)}`,
+      label: cfg.label,
+    };
+    const solver: ChallengeSolver = { name: "ok", solve: async () => ({ status: "solved" }) };
+    const opts: HandleChallengeOptions = { solver };
+    const dummyRes: HandleChallengeResult | undefined = undefined;
+    const dummyFp: StickyProfileFingerprint | undefined = undefined;
+    expect(info.label).toBe("custom-1");
+    expect(opts.solver?.name).toBe("ok");
+    expect(dummyRes).toBeUndefined();
+    expect(dummyFp).toBeUndefined();
+    expect(redactChallengeUrl("https://a.test/p?secret=1")).toBe("https://a.test/p");
+  });
+
+  test("saves fingerprint, preserves it across enablePdfViewer: false, honors stealth: false and explicit overrides", async () => {
     const store = new EncryptedProfileStore({
       storage: new MemoryProfileStorage(),
       activeKeyId: "k1",
@@ -166,22 +199,36 @@ describe("Phase 2C SDK sticky profile fingerprints", () => {
     });
     await s1.close();
 
-    // Session 2: reopen WITHOUT persona/stealth -> sticky fingerprint restored!
+    // Session 2: reopen with profile + enablePdfViewer: false (MUST NOT clobber saved 1440x900 de-DE!)
     const s2 = await browser.open({
       principalId: "acct-1",
       allow: ["https://example.org"],
       profile: { store, profileId: "p1", required: true },
+      enablePdfViewer: false,
     });
     expect(specs[1]?.renderProfile.viewport).toEqual({ width: 1440, height: 900, deviceScaleFactor: 2 });
     expect(specs[1]?.renderProfile.locale).toBe("de-DE");
     expect(specs[1]?.renderProfile.timeZone).toBe("Europe/Berlin");
     expect(specs[1]?.renderProfile.hardwareConcurrency).toBe(10);
+    expect(specs[1]?.renderProfile.enablePdfViewer).toBe(false);
     expect(specs[1]?.humanize).toEqual({ speed: 1.5, seed: 42 });
     expect(s2.humanize).toEqual({ speed: 1.5, seed: 42 });
     await s2.close();
 
-    // Session 3: explicit persona overrides sticky fingerprint
+    // Session 3: stealth: false opts out of sticky fingerprint
     const s3 = await browser.open({
+      principalId: "acct-1",
+      allow: ["https://example.org"],
+      profile: { store, profileId: "p1", required: true },
+      stealth: false,
+    });
+    expect(specs[2]?.renderProfile.locale).toBe("en-US");
+    expect(specs[2]?.renderProfile.timeZone).toBeUndefined();
+    expect(specs[2]?.humanize).toBeUndefined();
+    await s3.close();
+
+    // Session 4: explicit persona overrides sticky fingerprint, and includeFingerprint: false omits it
+    const s4 = await browser.open({
       principalId: "acct-1",
       allow: ["https://example.org"],
       profile: { store, profileId: "p1", required: true },
@@ -193,20 +240,19 @@ describe("Phase 2C SDK sticky profile fingerprints", () => {
         hardwareConcurrency: 4,
       },
     });
-    expect(specs[2]?.renderProfile.locale).toBe("en-US");
-    expect(specs[2]?.renderProfile.timeZone).toBe("America/New_York");
-    expect(specs[2]?.renderProfile.viewport?.width).toBe(1280);
-    expect(specs[2]?.renderProfile.hardwareConcurrency).toBe(4);
+    expect(specs[3]?.renderProfile.locale).toBe("en-US");
+    expect(specs[3]?.renderProfile.timeZone).toBe("America/New_York");
+    expect(specs[3]?.renderProfile.viewport?.width).toBe(1280);
+    expect(specs[3]?.renderProfile.hardwareConcurrency).toBe(4);
 
-    // includeFingerprint: false omits fingerprint on save
-    await s3.saveProfile(store, {
+    await s4.saveProfile(store, {
       profileId: "p-no-fp",
       allowedOrigins: ["https://example.org"],
       includeFingerprint: false,
     });
     const noFp = store.load({ principalId: "acct-1", profileId: "p-no-fp" });
     expect(noFp?.data.fingerprint).toBeUndefined();
-    await s3.close();
+    await s4.close();
     await browser.close();
   });
 });
@@ -247,7 +293,7 @@ describe("Phase 2C SDK remote engineLabel", () => {
 });
 
 describe("Phase 2C SDK session.handleChallenge()", () => {
-  test("runs adapter solve and human handoff fallback, populating session.challengeEvents()", async () => {
+  test("runs adapter solve, rejects concurrent calls, and exercises real withHumanControl pause/resume", async () => {
     const detections: Contracts.HandoffDetection[] = [
       {
         needed: true,
@@ -265,6 +311,7 @@ describe("Phase 2C SDK session.handleChallenge()", () => {
       { needed: false, url: "https://shop.example/checkout?sid=xyz" },
     ];
     let idx = 0;
+    const handoffCalls: string[] = [];
     const events: ChallengeEvent[] = [];
     const runtime = {
       isRemote: false,
@@ -290,6 +337,9 @@ describe("Phase 2C SDK session.handleChallenge()", () => {
         capturedAtMs: Date.now(),
       }),
       screenshot: async () => new Uint8Array([9]),
+      liveFrame: async () => null,
+      startLiveStream: () => () => {},
+      dispatchHumanInput: async () => ({ ok: true }),
       handoff: () => ({
         state: "active" as const,
         events: () => [],
@@ -303,15 +353,73 @@ describe("Phase 2C SDK session.handleChallenge()", () => {
           sessionStorage: {},
         }),
         importState: async () => {},
-        pause: async () => ({ state: "paused_for_human" as const }),
-        resume: async () => ({ state: "resumed" as const }),
-        cancel: async () => ({ state: "active" as const }),
+        pause: async () => {
+          handoffCalls.push("pause");
+          return { state: "paused_for_human" as const };
+        },
+        resume: async () => {
+          handoffCalls.push("resume");
+          return { state: "resumed" as const };
+        },
+        cancel: async () => {
+          handoffCalls.push("cancel");
+          return { state: "active" as const };
+        },
       }),
       close: async () => {},
     } as unknown as SessionOpsFacade;
 
     const token = "tok-sess-challenge-1234";
     const tokenHash = hashScopedToken(token);
+    const initialMeta: Contracts.SessionMetaDelta = {
+      seq: 1,
+      latestSnapshotId: 1,
+      humanInteractionSeq: 0,
+      handoffState: "active",
+      networkEnabled: false,
+    };
+    const remoteControl = new RemoteBrowserControl({
+      leaseId: "lease-ch-1",
+      generation: 1,
+      capability: "full",
+      role: "owner",
+      handle: "lease-ch-1",
+      sessionGrant: {
+        grantId: "g1",
+        token,
+        generation: 1,
+        scope: "session",
+        capability: "full",
+        expiresAtMs: Date.now() + 60_000,
+      },
+      initialMeta,
+      provider: {
+        dispatchRemoteOp: async () => ({
+          value: {} as never,
+          meta: initialMeta,
+        }),
+        issueControlGrant: async () => ({
+          grant: {
+            grantId: "lv-1",
+            token: "lv-tok-1",
+            generation: 1,
+            scope: "live_view",
+            capability: "interact",
+            expiresAtMs: Date.now() + 60_000,
+          },
+          endpoint: {
+            scope: "live_view",
+            mode: "interactive",
+            url: "http://127.0.0.1:41234/v1/leases/lease-ch-1/live",
+            livePath: "/v1/leases/lease-ch-1/live",
+            streamPath: "/v1/leases/lease-ch-1/live/stream",
+            framePath: "/v1/leases/lease-ch-1/live/frame",
+            inputPath: "/v1/leases/lease-ch-1/live/input",
+          },
+        }),
+        revokeControlGrant: async () => {},
+      },
+    });
     const session = new BrowserSession({
       lease: attachInternalReadyToken(
         {
@@ -349,30 +457,40 @@ describe("Phase 2C SDK session.handleChallenge()", () => {
         issuedAtMs: 1,
         expiresAtMs: Date.now() + 60_000,
       },
-      control: fakeControl("lease-ch-1"),
+      control: remoteControl,
       runtime,
       provider: fakeProvider([]),
       challengeSolver: {
         name: "default-adapter",
-        solve: async () => ({ status: "solved", detail: "cleared" }),
+        solve: async () => {
+          await new Promise((r) => setTimeout(r, 20));
+          return { status: "solved", detail: "cleared" };
+        },
       },
       onChallengeEvent: (ev) => events.push(ev),
       lineage: { egressPolicy: {}, fork: async () => [] },
       onClosed: () => {},
     });
 
-    const solved = await session.handleChallenge();
+    // Concurrent handleChallenge() call fails closed with controller_busy
+    const first = session.handleChallenge();
+    await expect(session.handleChallenge()).rejects.toBeInstanceOf(ActionRefusalError);
+    const solved = await first;
     expect(solved.outcome).toBe("solved_by_adapter");
     expect(solved.resolved).toBe(true);
 
-    session.withHumanControl = async (review) =>
-      review({ url: "http://127.0.0.1:9999/live#tok", expiresAtMs: Date.now() + 60_000 });
-
+    // Real session.withHumanControl (un-stubbed!) acquires baton, pauses handoff, opens live view, resumes!
     const human = await session.handleChallenge({
       solver: { name: "fb-adapter", solve: async () => ({ status: "fallback_to_human" }) },
-      onHumanHandoff: async () => "resume",
+      onHumanHandoff: async (_det, view) => {
+        expect(view.url).toContain("http://127.0.0.1:");
+        // While human holds the baton, concurrent handleChallenge is refused with controller_busy
+        await expect(session.handleChallenge()).rejects.toBeInstanceOf(ActionRefusalError);
+        return "resume";
+      },
     });
     expect(human.outcome).toBe("resolved_by_human");
+    expect(handoffCalls).toEqual(["pause", "resume"]);
     expect(session.challengeEvents().length).toBe(events.length);
     expect(events.map((e) => e.stage)).toEqual([
       "challenge.detected",
@@ -382,6 +500,7 @@ describe("Phase 2C SDK session.handleChallenge()", () => {
       "challenge.solving_started",
       "challenge.failed",
       "challenge.handoff_required",
+      "challenge.solved",
     ]);
   });
 });

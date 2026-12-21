@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
 import type { CapacityV1 } from "@belljar/contracts";
+import { createFleetRouterServer } from "../src/index.ts";
 import { NodePlacementPool } from "../src/placement.ts";
 
 const CAP_KEY = "cap-key-engine-label-0000000000000000";
@@ -58,7 +59,7 @@ async function poolWith(caps: Array<[number, CapacityV1]>): Promise<NodePlacemen
   return pool;
 }
 
-describe("NodePlacementPool engineLabel affinity", () => {
+describe("NodePlacementPool & FleetRouter engineLabel affinity", () => {
   test("routes engineLabel leases strictly to the node advertising that label", async () => {
     const pool = await poolWith([
       capacity("stock-a", 19981),
@@ -66,6 +67,8 @@ describe("NodePlacementPool engineLabel affinity", () => {
       capacity("patched", 19983, "patched-v1"),
       capacity("other-patched", 19984, "patched-v2"),
     ]);
+    expect(pool.hasFreshNodeForEngineLabel("patched-v1")).toBe(true);
+    expect(pool.hasFreshNodeForEngineLabel("does-not-exist")).toBe(false);
     for (let i = 0; i < 25; i++) {
       expect(pool.selectCandidate({ ttlMs: 30_000, engineLabel: "patched-v1" })?.nodeId).toBe("patched");
     }
@@ -77,11 +80,40 @@ describe("NodePlacementPool engineLabel affinity", () => {
     expect(unlabeled.size).toBeGreaterThan(1);
   });
 
-  test("returns null when no node carries the requested label", async () => {
+  test("returns null when no node carries the requested label and 400 engine_label_mismatch via FleetRouter", async () => {
     const pool = await poolWith([capacity("stock-a", 19985), capacity("patched", 19986, "patched-v2")]);
     expect(pool.selectCandidate({ ttlMs: 30_000, engineLabel: "patched-v1" })).toBeNull();
     expect(
       pool.selectCandidate({ ttlMs: 30_000, engineLabel: "patched-v2" }, new Set(["patched"])),
     ).toBeNull();
+
+    const [, cap] = capacity("only-stock", 19987);
+    const router = createFleetRouterServer({
+      nodes: [{ nodeId: "only-stock", origin: "http://127.0.0.1:19987", capacityKey: CAP_KEY }],
+      keyring: { activeKid: "k1", keys: { k1: "fleet-engine-label-unit-secret-material" } },
+      intentsDbPath: ":memory:",
+      authTokens: [{ key: "belljar_sk_fleet_unit_0123456789abcd", tenantId: "t1", keyId: "k1" }],
+      nodeServiceToken: "belljar_svc_fleet_unit_0123456789abcd",
+      fetch: (async () => Response.json(cap)) as unknown as typeof globalThis.fetch,
+      pollIntervalMs: 60_000,
+    });
+    try {
+      await router.router.pool.pollAllNow();
+      const res = await fetch(`${router.origin}/v1/leases`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer belljar_sk_fleet_unit_0123456789abcd",
+          "content-type": "application/json",
+          "idempotency-key": "idem-engine-label-400",
+        },
+        body: JSON.stringify({ ttlMs: 30_000, engineLabel: "nonexistent-engine" }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({
+        error: { code: "bad_request", reason: "engine_label_mismatch" },
+      });
+    } finally {
+      await router.close();
+    }
   });
 });

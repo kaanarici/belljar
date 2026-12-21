@@ -1,20 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
 import { describeSessionCapabilities } from "@belljar/contracts";
-import type {
-  ChallengeEvent,
-  ChallengeSolver,
-  HandleChallengeOptions,
-  HandleChallengeResult,
-} from "@belljar/contracts/stealth";
-import type {
-  EncryptedProfileStore,
-  IssueReceiptOptions,
-  SessionTraceHandle,
-  SessionTraceOptions,
-  WatchEvent,
-  WatchOptions,
-} from "@belljar/runtime";
+import type * as Stealth from "@belljar/contracts/stealth";
+import type * as Runtime from "@belljar/runtime";
 import { rotateSessionProxy } from "./browser-fetch.ts";
 import * as NetworkInspection from "./network-inspection.ts";
 import {
@@ -25,8 +13,9 @@ import {
   SessionAccess,
 } from "./session-access.ts";
 import { SessionActions, type SessionHookRegistration } from "./session-actions.ts";
-import { attachStickyFingerprint, SessionChallengeHelper } from "./session-challenge.ts";
+import { SessionChallengeHelper } from "./session-challenge.ts";
 import type * as Endpoints from "./session-endpoints.ts";
+import { attachStickyFingerprint } from "./session-open.ts";
 import type { SessionHandoff, SessionOpsFacade } from "./session-ops.ts";
 import { type SearchSnapshotOptions, type SnapshotSearchMatch, searchSnapshot } from "./session-search.ts";
 
@@ -72,8 +61,8 @@ export class BrowserSession {
     persona?: Contracts.ResolvedPersona;
     humanize?: boolean | Contracts.HumanizeOptions;
     renderProfile?: Contracts.RenderProfile;
-    challengeSolver?: ChallengeSolver;
-    onChallengeEvent?: (event: ChallengeEvent) => void;
+    challengeSolver?: Stealth.ChallengeSolver;
+    onChallengeEvent?: (event: Stealth.ChallengeEvent) => void;
     profileVersion?: number;
     lineage: SessionLineage;
     onClosed: () => void;
@@ -94,7 +83,7 @@ export class BrowserSession {
       detect: () => this.detectHandoff(),
       snapshot: () => this.snapshot(),
       screenshot: async () => ({ data: await this.screenshot(), mimeType: "image/png" }),
-      evalIsolated: <T = unknown>(expression: string) => this.#control.evaluateIsolated<T>(expression),
+      evalIsolated: <T = unknown>(expr: string) => this.#evalIsolatedChecked<T>(expr),
       withHumanControl: (review, liveView) => this.withHumanControl(review, liveView),
     });
     this.#runtime = options.runtime;
@@ -300,13 +289,13 @@ export class BrowserSession {
    * Streams compact line diffs whenever the page changes, calling the same generated `watch` catalog
    * operation across local, daemon, and routed sessions without mutating owner refs or `latestSnapshotId`.
    */
-  watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void> {
+  watch(options?: Runtime.WatchOptions): AsyncGenerator<Runtime.WatchEvent, void, void> {
     this.#access.assertOpen();
     return this.#runtime.watch(options);
   }
 
   /** Starts recording goto, snapshot, act, and unauthenticated JSON GET calls into a signed `.belljartrace`. */
-  startTraceRecording(options?: SessionTraceOptions): SessionTraceHandle {
+  startTraceRecording(options?: Runtime.SessionTraceOptions): Runtime.SessionTraceHandle {
     return this.#runtime.startTraceRecording(options);
   }
 
@@ -340,14 +329,21 @@ export class BrowserSession {
     return this.#runtime.exportApiSpec();
   }
 
+  #evalIsolatedChecked<T>(expression: string): Promise<T> {
+    this.#access.assertOpen();
+    this.#access.assertAvailable();
+    return this.#control.evaluateIsolated<T>(expression);
+  }
+
   detectHandoff(): Promise<Contracts.HandoffDetection> {
     return this.#runtime.detectHandoff();
   }
-  handleChallenge(options?: HandleChallengeOptions): Promise<HandleChallengeResult> {
+  async handleChallenge(options?: Stealth.HandleChallengeOptions): Promise<Stealth.HandleChallengeResult> {
     this.#access.assertOpen();
+    this.#access.assertAvailable();
     return this.#challenge.handle(options);
   }
-  challengeEvents(): ChallengeEvent[] {
+  challengeEvents(): Stealth.ChallengeEvent[] {
     return this.#challenge.events();
   }
 
@@ -424,7 +420,7 @@ export class BrowserSession {
     return this.#runtime.exportRecordingVideo(destPath, options);
   }
 
-  issueSignedReceipt(options: IssueReceiptOptions): Promise<Contracts.SignedEvidenceReceipt> {
+  issueSignedReceipt(options: Runtime.IssueReceiptOptions): Promise<Contracts.SignedEvidenceReceipt> {
     return this.#runtime.issueSignedReceipt(options);
   }
 
@@ -433,7 +429,7 @@ export class BrowserSession {
   }
 
   async saveProfile(
-    store: EncryptedProfileStore,
+    store: Runtime.EncryptedProfileStore,
     options: SaveSessionProfileOptions,
   ): Promise<Contracts.EncryptedProfileMetadata> {
     const captured = await this.#runtime.captureProfileData(options.allowedOrigins);

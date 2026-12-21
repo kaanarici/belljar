@@ -399,7 +399,7 @@ export class LeaseAccess {
   async saveProfile(
     leaseId: string,
     rawToken: string | undefined,
-    request: Lease.LeaseProfileRequest & { expectedVersion?: number },
+    request: Lease.LeaseProfileRequest & { expectedVersion?: number; includeFingerprint?: boolean },
   ): Promise<Contracts.EncryptedProfileMetadata> {
     const { managed, runtime } = this.authorizeLeaseFiles(leaseId, rawToken, "full");
     const store = this.profileStore;
@@ -408,10 +408,14 @@ export class LeaseAccess {
     }
     try {
       const captured = await runtime.captureProfileData(request.allowedOrigins);
+      const data =
+        request.includeFingerprint === false
+          ? captured.data
+          : { ...captured.data, fingerprint: captureLeaseFingerprint(managed) };
       const saved = await store.saveAsync({
         principalId: managed.principalId,
         profileId: request.profileId,
-        data: { ...captured.data, fingerprint: captureLeaseFingerprint(managed) },
+        data,
         allowedOrigins: captured.allowedOrigins,
         ...(request.expectedVersion !== undefined ? { expectedVersion: request.expectedVersion } : {}),
       });

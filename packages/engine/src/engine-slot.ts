@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// Custom/patched Chromium engine slot: config validation, digest pinning, and advertised identity.
-import { type EngineSlotConfig, type EngineSlotInfo, isValidEngineLabel } from "@belljar/contracts/stealth";
-import { assertSafeChromeExtraArgs } from "./chrome.ts";
+// Custom/patched Chromium engine slot: config validation, startup + pre-launch digest pinning, and identity.
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import {
+  type EngineSlotConfig,
+  type EngineSlotInfo,
+  isValidEngineDigest,
+  isValidEngineLabel,
+} from "@belljar/contracts/stealth";
+import { assertSafeChromeExtraArgs } from "./chrome-args-policy.ts";
 import { type ChromeBinaryInfo, ChromeBinaryProbeError, inspectChromeBinary } from "./chrome-binary.ts";
 
-const DIGEST_RE = /^sha256:[0-9a-f]{64}$/i;
 const STOCK_PRODUCT_RE = /^Google Chrome(?:\s|$)/i;
 const STOCK_PATH_RE = /google[ -]chrome/i;
 
@@ -14,7 +20,7 @@ export function validateEngineSlotConfig(slot?: EngineSlotConfig): void {
   if (slot.label !== undefined && !isValidEngineLabel(slot.label)) {
     throw new Error(`Invalid engine slot label: ${JSON.stringify(slot.label)}`);
   }
-  if (slot.expectedDigest !== undefined && !DIGEST_RE.test(slot.expectedDigest)) {
+  if (slot.expectedDigest !== undefined && !isValidEngineDigest(slot.expectedDigest)) {
     throw new Error("Invalid engine slot expectedDigest: expected sha256:<64 hex>");
   }
   if (slot.extraArgs?.length) assertSafeChromeExtraArgs(slot.extraArgs);
@@ -31,7 +37,35 @@ export function verifyEngineBinaryDigest(binary: ChromeBinaryInfo, expectedDiges
   }
 }
 
-/** Describes the running engine for capacity advertisements and fleet routing. */
+/**
+ * Re-hashes the target executable immediately before spawning Chrome so an on-disk swap or symlink retarget
+ * after startup cannot bypass `expectedDigest`. No-op when no digest pin is configured.
+ */
+export function reverifyEngineBinaryDigest(executablePath: string, expectedDigest?: string): void {
+  if (!expectedDigest) return;
+  let actualDigest: string;
+  try {
+    const resolvedPath = realpathSync(executablePath);
+    actualDigest = `sha256:${createHash("sha256").update(readFileSync(resolvedPath)).digest("hex")}`;
+  } catch (error) {
+    throw new ChromeBinaryProbeError(
+      "chrome_missing",
+      `Failed to re-verify pinned Chrome binary at ${executablePath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (actualDigest.toLowerCase() !== expectedDigest.toLowerCase()) {
+    throw new ChromeBinaryProbeError(
+      "chrome_digest_mismatch",
+      `Chrome binary digest changed before launch at ${executablePath}: expected ${expectedDigest}, got ${actualDigest}`,
+    );
+  }
+}
+
+/**
+ * Describes the running engine for capacity advertisements and fleet routing.
+ * `kind` is advisory (`"custom_chromium"` when an explicit label, native cross-OS capability, non-Google
+ * product string, or non-Google explicit executable path is configured).
+ */
 export function buildEngineSlotInfo(binary: ChromeBinaryInfo, slot?: EngineSlotConfig): EngineSlotInfo {
   const custom =
     Boolean(slot?.label) ||

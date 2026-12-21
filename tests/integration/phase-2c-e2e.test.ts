@@ -4,11 +4,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import type net from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
   type ControlAttachReply,
   type CreateReply,
@@ -16,12 +13,11 @@ import {
   HTTP_V1_ROUTES,
   type LeaseStatus,
 } from "@belljar/contracts";
-import type { ChallengeEvent, ChallengeSolver } from "@belljar/contracts/stealth";
 import { startDaemon } from "@belljar/daemon";
 import { ChromeBinaryProbeError, inspectChromeBinary } from "@belljar/engine";
 import { createFleetRouterServer } from "@belljar/fleet";
 import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
-import { type BrowserSession, createBrowser } from "@belljar/sdk";
+import { type BrowserSession, type ChallengeEvent, type ChallengeSolver, createBrowser } from "@belljar/sdk";
 
 const KEY_A = "belljar_sk_p2c_e2e_tenant_a_0123456789";
 const CAP_KEY = "belljar_cap_p2c_e2e_0123456789012345";
@@ -52,8 +48,18 @@ async function evalPage<T>(session: BrowserSession, fn: string): Promise<T> {
   return receipt.value as T;
 }
 
+async function deleteLeaseChecked(origin: string, handle: string, generation: number): Promise<void> {
+  const res = await fetch(`${origin}${HTTP_V1_ROUTES.lease(handle)}?sync=1`, {
+    method: "DELETE",
+    headers: {
+      authorization: `Bearer ${KEY_A}`,
+      "if-match": formatGenerationEtag(generation),
+    },
+  });
+  expect([200, 204, 404, 410]).toContain(res.status);
+}
+
 describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and ChallengeSolver", () => {
-  const workDir = mkdtempSync(join(tmpdir(), "belljar-p2c-e2e-"));
   let site: http.Server;
   let siteOrigin: string;
   let daemonCustom: ReturnType<typeof startDaemon>;
@@ -155,14 +161,12 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
     await daemonCustom?.close();
     await daemonStock?.close();
     await new Promise<void>((r) => site?.close(() => r()));
-    rmSync(workDir, { recursive: true, force: true });
   });
 
   test("1. Sticky profile fingerprints persist across real Chrome sessions (Local SDK AND Remote Daemon)", async () => {
     const localStore = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
     const browser = createBrowser({ maxConcurrent: 2, warmPoolSize: 0 });
     try {
-      // Local Session 1: open with explicit DE stealth persona, save profile (including sticky fingerprint)
       const s1 = await browser.open({
         principalId: "local-p1",
         allow: [siteOrigin],
@@ -177,12 +181,13 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
       await s1.saveProfile(localStore, { profileId: "acct-1", allowedOrigins: [siteOrigin] });
       await s1.close();
 
-      // Local Session 2: reopen with ONLY profile (no stealth/persona/viewport/locale/tz args!)
+      // Reopen with ONLY profile + enablePdfViewer: false (no stealth/persona/viewport/locale/tz args!)
       const s2 = await browser.open({
         principalId: "local-p1",
         allow: [siteOrigin],
         egressPolicy: { allowLoopbackOrigins: [siteOrigin] },
         profile: { store: localStore, profileId: "acct-1", required: true },
+        enablePdfViewer: false,
       });
       await s2.goto(`${siteOrigin}/app`);
       const fp2 = await evalPage<BrowserFingerprintReadout>(s2, FINGERPRINT_EXPR);
@@ -240,23 +245,14 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
         `${daemonCustom.origin}${HTTP_V1_ROUTES.lease(reply1.handle)}/profile/save`,
         {
           method: "POST",
-          headers: {
-            authorization: `Bearer ${grant1}`,
-            "content-type": "application/json",
-          },
+          headers: { authorization: `Bearer ${grant1}`, "content-type": "application/json" },
           body: JSON.stringify({ profileId: "remote-acct-1", allowedOrigins: [siteOrigin] }),
         },
       );
       expect(saveRes.status).toBe(200);
       await rs1.close();
     } finally {
-      await fetch(`${daemonCustom.origin}${HTTP_V1_ROUTES.lease(reply1.handle)}?sync=1`, {
-        method: "DELETE",
-        headers: {
-          authorization: `Bearer ${KEY_A}`,
-          "if-match": formatGenerationEtag((reply1.status as LeaseStatus).generation),
-        },
-      }).catch(() => {});
+      await deleteLeaseChecked(daemonCustom.origin, reply1.handle, (reply1.status as LeaseStatus).generation);
     }
 
     // Reopen remote lease with ONLY profileId (zero persona/stealth/renderProfile args!)
@@ -283,18 +279,11 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
       await rs2.close();
     } finally {
       await remoteBrowser.close();
-      await fetch(`${daemonCustom.origin}${HTTP_V1_ROUTES.lease(reply2.handle)}?sync=1`, {
-        method: "DELETE",
-        headers: {
-          authorization: `Bearer ${KEY_A}`,
-          "if-match": formatGenerationEtag((reply2.status as LeaseStatus).generation),
-        },
-      }).catch(() => {});
+      await deleteLeaseChecked(daemonCustom.origin, reply2.handle, (reply2.status as LeaseStatus).generation);
     }
   }, 60_000);
 
-  test("2. Custom Chromium engine slot: digest pin fail-closed, /v1/capacity advertisement & FleetRouter engineLabel routing", async () => {
-    // Wrong expectedDigest fails closed at createBrowser() construction before launching Chrome
+  test("2. Custom Chromium engine slot: digest pin fail-closed, /v1/capacity, nativeCrossOsPersona & FleetRouter routing", async () => {
     expect(() =>
       createBrowser({
         engine: {
@@ -305,7 +294,6 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
       }),
     ).toThrow(ChromeBinaryProbeError);
 
-    // Local browser with matching custom slot advertises engineSlotInfo and enforces local engineLabel
     const localCustom = createBrowser({
       maxConcurrent: 1,
       warmPoolSize: 0,
@@ -330,7 +318,6 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
       await localCustom.close();
     }
 
-    // Daemon /v1/capacity advertises engine slot; mismatched label returns 400 directly
     const capRes = await fetch(`${daemonCustom.origin}${HTTP_V1_ROUTES.capacity}`, {
       headers: { authorization: `Bearer ${CAP_KEY}` },
     });
@@ -355,13 +342,20 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
     expect(badDirect.status).toBe(400);
     expect(await badDirect.json()).toMatchObject({ error: { reason: "engine_label_mismatch" } });
 
-    // FleetRouter routes engineLabel="custom-gold" strictly to node-p2c-custom and refuses unknown labels
+    // FleetRouter routes engineLabel="custom-gold" strictly to node-p2c-custom, honors nativeCrossOsPersona,
+    // and returns exact 400 engine_label_mismatch for unknown labels.
     const fleetBrowser = createBrowser({ endpoint: router.origin, apiKey: KEY_A });
     try {
+      const crossOsPreset = process.platform === "win32" ? "macos-desktop" : "windows-desktop";
       const s = await fleetBrowser.open({
         engineLabel: "custom-gold",
+        persona: crossOsPreset,
         egressPolicy: { allowLoopbackOrigins: [siteOrigin] },
       });
+      expect(s.persona?.coherence.workerPlatformCoherent).toBe(true);
+      expect(s.persona?.coherence.warnings.some((w) => w.includes("Cross-OS persona"))).toBe(false);
+      expect(s.renderProfile?.platform?.os).toBe(process.platform === "win32" ? "macos" : "windows");
+
       const [customCap, stockCap] = await Promise.all([
         fetch(`${daemonCustom.origin}${HTTP_V1_ROUTES.capacity}`, {
           headers: { authorization: `Bearer ${CAP_KEY}` },
@@ -378,19 +372,53 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
       );
       await s.close();
 
-      await expect(
-        fleetBrowser.open({
-          engineLabel: "does-not-exist",
-          egressPolicy: { allowLoopbackOrigins: [siteOrigin] },
-        }),
-      ).rejects.toThrow();
+      const badFleet = await fetch(`${router.origin}${HTTP_V1_ROUTES.leases}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${KEY_A}`,
+          "content-type": "application/json",
+          "idempotency-key": randomUUID(),
+        },
+        body: JSON.stringify({ ttlMs: 30_000, engineLabel: "does-not-exist" }),
+      });
+      expect(badFleet.status).toBe(400);
+      expect(await badFleet.json()).toMatchObject({
+        error: { code: "bad_request", reason: "engine_label_mismatch" },
+      });
     } finally {
       await fleetBrowser.close();
     }
   }, 60_000);
 
-  test("3. Pluggable ChallengeSolver + post-solve verification + typed events + live-view human handoff fallback (real Chrome, local synthetic fixture)", async () => {
-    // A. Remote Daemon session: honest mock adapter clears local synthetic fixture -> solved_by_adapter
+  test("3. Pluggable ChallengeSolver + post-solve verification + typed events + live-view human handoff (Local & Remote Chrome)", async () => {
+    const honestAdapter: ChallengeSolver = {
+      name: "local-mock-solver",
+      async solve(ctx) {
+        const snap = await ctx.snapshot();
+        expect(snap.url).toContain("/synthetic-challenge");
+        expect(ctx.detection.url).not.toContain("never_leak_me");
+        await ctx.evalIsolated("document.getElementById('clear-btn')?.click()");
+        return { status: "solved", detail: "cleared local fixture" };
+      },
+    };
+
+    // A. Local SDK session on real Chrome
+    const localBrowser = createBrowser({ maxConcurrent: 1, warmPoolSize: 0 });
+    try {
+      const ls = await localBrowser.open({
+        allow: [siteOrigin],
+        egressPolicy: { allowLoopbackOrigins: [siteOrigin] },
+      });
+      await ls.goto(`${siteOrigin}/synthetic-challenge?secret_token=never_leak_me`);
+      const localRes = await ls.handleChallenge({ solver: honestAdapter });
+      expect(localRes.outcome).toBe("solved_by_adapter");
+      expect(localRes.resolved).toBe(true);
+      await ls.close();
+    } finally {
+      await localBrowser.close();
+    }
+
+    // B. Remote Daemon session: honest adapter + lying adapter -> live-view interactive human click handoff
     const remoteBrowser = createBrowser({ endpoint: daemonCustom.origin, apiKey: KEY_A });
     try {
       const s = await remoteBrowser.open({
@@ -398,16 +426,6 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
       });
       await s.goto(`${siteOrigin}/synthetic-challenge?secret_token=never_leak_me`);
       const observed: ChallengeEvent[] = [];
-      const honestAdapter: ChallengeSolver = {
-        name: "local-mock-solver",
-        async solve(ctx) {
-          const snap = await ctx.snapshot();
-          expect(snap.url).toContain("/synthetic-challenge");
-          // Isolated-world DOM access shares the document with the page while keeping main-world globals isolated.
-          await ctx.evalIsolated("document.getElementById('clear-btn')?.click()");
-          return { status: "solved", detail: "cleared local fixture" };
-        },
-      };
       const res = await s.handleChallenge({
         solver: honestAdapter,
         onEvent: (ev) => observed.push(ev),
@@ -421,13 +439,12 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
         "challenge.solving_started",
         "challenge.solved",
       ]);
-      // Secret query param is redacted from every lifecycle event!
       expect(
         observed.every((e) => !e.url.includes("never_leak_me") && e.url.endsWith("/synthetic-challenge")),
       ).toBe(true);
       expect(s.challengeEvents().length).toBe(3);
 
-      // B. Reload synthetic fixture; lying adapter claims solved without clearing -> fails verification -> human handoff resolves!
+      // Reload synthetic fixture; lying adapter claims solved without clearing -> fails verification -> human click clears!
       await s.goto(`${siteOrigin}/synthetic-challenge?token=secret2`);
       const lyingAdapter: ChallengeSolver = {
         name: "lying-solver",
@@ -450,7 +467,6 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
           expect(viewToken.length).toBeGreaterThan(0);
           const check = await fetch(`${viewUrl.origin}${viewUrl.pathname}`);
           expect(check.status).toBe(200);
-          // Deliver a real interactive click through the live-view input endpoint (simulating a human clicking Verify).
           const inputUrl = `${viewUrl.origin}${viewUrl.pathname}/input`;
           const clickRes = await fetch(inputUrl, {
             method: "POST",
@@ -461,7 +477,13 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
             body: JSON.stringify({ type: "click", x: 200, y: 200 }),
           });
           expect(clickRes.status).toBe(200);
-          await new Promise((r) => setTimeout(r, 150));
+          // Poll live-view frame or title via detection after returning; wait briefly until click takes effect.
+          const deadline = Date.now() + 2_000;
+          while (Date.now() < deadline) {
+            const det = await s.detectHandoff();
+            if (!det.needed) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
           return "resume";
         },
       });
@@ -474,8 +496,10 @@ describe("Phase 2C real-Chrome E2E: sticky fingerprints, custom engine slot, and
         "challenge.solving_started",
         "challenge.failed",
         "challenge.handoff_required",
+        "challenge.solved",
       ]);
       expect(fallbackEvents[2]?.detail).toContain("challenge_persists");
+      expect(fallbackEvents[4]?.detail).toBe("resolved_by_human");
       expect(await evalPage<string>(s, "() => document.querySelector('#ready')?.textContent ?? ''")).toBe(
         "Unlocked Content",
       );

@@ -100,16 +100,12 @@ function reconcilePendingEvents(
 
   for (const event of pendingEvents) {
     if (event.seq <= pollStartSeq) {
-      if (event.kind === "accept") {
-        prePollAccepts += 1;
-      } else {
-        prePollEnds += 1;
-      }
+      if (event.kind === "accept") prePollAccepts += 1;
+      else prePollEnds += 1;
     } else {
       postPoll.push(event);
     }
   }
-
   const rebooted = prevCapacity !== undefined && prevCapacity.bootId !== nextCapacity.bootId;
   if (rebooted) {
     for (const entry of inFlight) entry.countedInPoll = false;
@@ -117,10 +113,7 @@ function reconcilePendingEvents(
   const prevActive = rebooted ? 0 : Math.max(0, prevCapacity?.activeSlots ?? 0);
   const expectedBaseActive = rebooted ? 0 : Math.max(0, prevActive + prePollAccepts - prePollEnds);
   const newActive = Math.max(0, nextCapacity.activeSlots);
-
-  if (newActive === expectedBaseActive) {
-    return postPoll;
-  }
+  if (newActive === expectedBaseActive) return postPoll;
 
   const consumeKind: PendingCapacityEvent["kind"] = newActive > expectedBaseActive ? "accept" : "end";
   let toConsume = Math.abs(newActive - expectedBaseActive);
@@ -198,17 +191,30 @@ export class NodePlacementPool {
     return this.nodes.get(nodeId)?.pendingEvents.length ?? 0;
   }
 
+  private isFreshAccepting(node: TrackedNodeState, nowMs: number): boolean {
+    return (
+      Boolean(node.capacity) &&
+      node.capacity?.state === "accepting" &&
+      nowMs - node.observedAtMs <= this.staleAfterMs
+    );
+  }
+
   hasAcceptingNode(nowMs = Date.now()): boolean {
     for (const node of this.nodes.values()) {
-      if (
-        node.capacity &&
-        node.capacity.state === "accepting" &&
-        nowMs - node.observedAtMs <= this.staleAfterMs
-      ) {
-        return true;
-      }
+      if (this.isFreshAccepting(node, nowMs)) return true;
     }
     return false;
+  }
+
+  /** Returns false only when fresh accepting nodes exist and none advertise `engine.label === label`. */
+  hasFreshNodeForEngineLabel(label: string, nowMs = Date.now()): boolean {
+    let sawFresh = false;
+    for (const node of this.nodes.values()) {
+      if (!this.isFreshAccepting(node, nowMs)) continue;
+      sawFresh = true;
+      if (node.capacity?.engine?.label === label) return true;
+    }
+    return !sawFresh;
   }
 
   startPolling(): void {
@@ -248,15 +254,11 @@ export class NodePlacementPool {
         signal: ac.signal,
       });
       if (!res.ok) {
-        if (pollStartSeq > node.lastAppliedPollSeq) {
-          this.recordTransportFailure(nodeId);
-        }
+        if (pollStartSeq > node.lastAppliedPollSeq) this.recordTransportFailure(nodeId);
         return null;
       }
       const cap = (await res.json()) as CapacityV1;
-      if (pollStartSeq <= node.lastAppliedPollSeq) {
-        return null;
-      }
+      if (pollStartSeq <= node.lastAppliedPollSeq) return null;
       const prevCapacity = node.capacity;
       node.lastAppliedPollSeq = pollStartSeq;
       node.capacity = cap;
@@ -386,10 +388,7 @@ export class NodePlacementPool {
     const requestedMode = spec.renderProfile?.mode ?? "headless-new";
 
     for (const node of this.nodes.values()) {
-      if (excludeNodeIds.has(node.nodeId)) continue;
-      if (!node.capacity) continue;
-      if (nowMs - node.observedAtMs > this.staleAfterMs) continue;
-      if (node.capacity.state !== "accepting") continue;
+      if (excludeNodeIds.has(node.nodeId) || !this.isFreshAccepting(node, nowMs) || !node.capacity) continue;
       if (spec.engineDigest && node.capacity.engineDigest !== spec.engineDigest) continue;
       if (spec.engineLabel && node.capacity.engine?.label !== spec.engineLabel) continue;
       if (spec.extensionIds?.length && node.capacity.isolation === "microvm_single_use") continue;

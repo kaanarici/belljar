@@ -4,6 +4,7 @@ import type * as Contracts from "@belljar/contracts";
 import { mergeSessionPersona, normalizeSessionStealth } from "@belljar/contracts";
 import {
   buildStickyProfileFingerprint,
+  parseEngineMajor,
   resolveStickyProfileOptions,
   type StickyProfileFingerprint,
 } from "@belljar/contracts/stealth";
@@ -16,9 +17,20 @@ export interface LeaseRenderResolution {
   readonly humanize?: boolean | Contracts.HumanizeOptions;
 }
 
+function explicitPersonaOnly(
+  body: Contracts.SessionStealthOptions,
+): Contracts.PersonaPresetName | Contracts.PersonaOptions | undefined {
+  if (body.persona !== undefined) return body.persona;
+  if (body.stealth === true) return "auto";
+  if (typeof body.stealth === "object" && body.stealth !== null && body.stealth.persona !== undefined) {
+    return body.stealth.persona;
+  }
+  return undefined;
+}
+
 /**
  * Resolves a lease's render profile, persona, and humanize. A saved sticky fingerprint wins unless the
- * caller sent an explicit persona; otherwise the persona is merged for the host (or native cross-OS engine).
+ * caller sent an explicit persona or `stealth: false`; otherwise the persona is merged for the host.
  */
 export async function resolveLeaseRender(input: {
   readonly body: Contracts.CreateLease;
@@ -32,13 +44,20 @@ export async function resolveLeaseRender(input: {
   const fallbackMode = cap.renderModes.includes(defaultRenderProfile.mode)
     ? defaultRenderProfile.mode
     : (cap.renderModes[0] ?? "headless-new");
+  const microvm = cap.isolation === "microvm_single_use";
+  const hostPlatform = microvm ? "linux" : process.platform;
+  const nativeCrossOsPersona = Boolean(cap.engine?.capabilities?.nativeCrossOsPersona);
   const sticky = resolveStickyProfileOptions(input.loadedProfile?.data.fingerprint, {
-    persona: personaInput,
+    persona: explicitPersonaOnly(body),
+    stealthDisabled: body.stealth === false,
     renderProfile: body.renderProfile,
     humanize,
     enablePdfViewer: body.enablePdfViewer,
     fallbackMode,
     supportedModes: cap.renderModes,
+    hostPlatform,
+    nativeCrossOsPersona,
+    ...(cap.engine?.major !== undefined ? { currentEngineMajor: cap.engine.major } : {}),
   });
   if (sticky.applied && sticky.renderProfile) {
     return {
@@ -47,16 +66,15 @@ export async function resolveLeaseRender(input: {
       ...(sticky.humanize !== undefined ? { humanize: sticky.humanize } : {}),
     };
   }
-  const microvm = cap.isolation === "microvm_single_use";
   const merged = await mergeSessionPersona(
     personaInput,
     body.renderProfile,
     {
       mode: body.renderProfile?.mode ?? fallbackMode,
-      hostPlatform: microvm ? "linux" : process.platform,
+      hostPlatform,
       hostArch: microvm ? "x64" : process.arch,
       upstreamProxy: input.defaultUpstreamProxy,
-      nativeCrossOsPersona: Boolean(cap.engine?.capabilities?.nativeCrossOsPersona),
+      nativeCrossOsPersona,
     },
     { resolveMergedPersona, resolveUpstreamProxyWithGeo },
   );
@@ -83,11 +101,11 @@ export function captureLeaseFingerprint(managed: {
   readonly humanize?: boolean | Contracts.HumanizeOptions;
   readonly readiness?: Contracts.ReadinessReceipt;
 }): StickyProfileFingerprint {
-  const major = Number.parseInt(managed.readiness?.engineVersion ?? "", 10);
+  const engineMajor = parseEngineMajor(managed.readiness?.engineVersion);
   return buildStickyProfileFingerprint({
     ...(managed.persona ? { persona: managed.persona } : {}),
     renderProfile: managed.renderProfile,
     ...(managed.humanize !== undefined ? { humanize: managed.humanize } : {}),
-    ...(Number.isInteger(major) ? { engineMajor: major } : {}),
+    ...(engineMajor !== undefined ? { engineMajor } : {}),
   });
 }

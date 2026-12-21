@@ -101,14 +101,46 @@ export interface HandleChallengeResult {
   readonly detail?: string;
 }
 
-/** Strips userinfo, query params, and fragments from URLs before recording challenge lifecycle events. */
+const HIGH_ENTROPY_SEGMENT_RE =
+  /^(?:eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){1,2}|[0-9a-fA-F]{24,}|(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9_-]{24,})$/;
+const EMBEDDED_URL_RE = /https?:\/\/[^\s"'<>]+/gi;
+
+function stripControlChars(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) out += value[i];
+  }
+  return out;
+}
+
+/** Strips userinfo, query params, fragments, and opaque token path segments before recording challenge events. */
 export function redactChallengeUrl(raw: string): string {
   if (!raw) return "";
   const parsed = URL.parse(raw);
   if (!parsed) return "";
   if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+    const safePath = parsed.pathname
+      .split("/")
+      .map((seg) => (HIGH_ENTROPY_SEGMENT_RE.test(seg) ? "[redacted]" : seg))
+      .join("/");
+    return `${parsed.protocol}//${parsed.host}${safePath}`;
   }
   if (parsed.protocol === "about:") return `${parsed.protocol}${parsed.pathname}`;
   return parsed.protocol;
+}
+
+/** Redacts embedded URLs, strips control characters, and bounds free-text challenge details. */
+export function redactChallengeText(text: string, maxLen = 256): string {
+  const scrubbed = stripControlChars(text).replace(EMBEDDED_URL_RE, (match) => {
+    const redacted = redactChallengeUrl(match);
+    return redacted || "[redacted-url]";
+  });
+  return scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen - 3)}...` : scrubbed;
+}
+
+/** Bounds and sanitizes a ChallengeSolver adapter name before attaching it to lifecycle events. */
+export function sanitizeChallengeSolverName(name: string): string {
+  const clean = stripControlChars(name).trim();
+  return clean.length > 128 ? clean.slice(0, 128) : clean;
 }

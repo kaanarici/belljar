@@ -137,10 +137,7 @@ function hostBackend(
   return {
     provider,
     status: (leaseId) => provider.getLeaseStatus(leaseId),
-    capacity: () =>
-      provider instanceof LocalLeaseProvider
-        ? { ...provider.getCapacity(nodeId, bootId), engine: provider.engineSlotInfo }
-        : provider.getCapacity(nodeId, bootId),
+    capacity: () => provider.getCapacity(nodeId, bootId),
     admissionSnapshot: () => provider.getAdmissionSnapshot(),
     stopRefill: () => provider.stopRefill(),
     evictRetired: (olderThanMs, maxRetained) => provider.evictRetiredLeases(olderThanMs, maxRetained),

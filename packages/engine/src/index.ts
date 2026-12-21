@@ -61,6 +61,7 @@ export {
 export {
   buildEngineSlotInfo,
   resolveEngineSlot,
+  reverifyEngineBinaryDigest,
   validateEngineSlotConfig,
   verifyEngineBinaryDigest,
 } from "./engine-slot.ts";

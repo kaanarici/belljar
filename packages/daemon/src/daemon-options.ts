@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import { ArtifactCli, type ArtifactStoreSettings } from "@belljar/contracts";
 import { AuditCli, type AuditSettings } from "@belljar/contracts/audit";
 import { ControlStoreCli, type ControlStoreSettings } from "@belljar/contracts/control-store";
-import { type EngineSlotConfig, isValidEngineLabel } from "@belljar/contracts/stealth";
+import { type EngineSlotConfig, isValidEngineDigest, isValidEngineLabel } from "@belljar/contracts/stealth";
 import { assertSafeChromeExtraArgs } from "@belljar/engine";
 import type { FirecrackerEgressTransport } from "@belljar/sandbox";
 
@@ -260,8 +260,6 @@ function parseFirecrackerArgs(
   };
 }
 
-const DIGEST_RE = /^sha256:[0-9a-f]{64}$/i;
-
 function parseEngineSlotArgs(
   str: (key: string) => string | undefined,
   chromeArgs: readonly string[],
@@ -271,7 +269,7 @@ function parseEngineSlotArgs(
   const executablePath = str("chrome-path") ?? (env.BELLJAR_CHROME_PATH?.trim() || undefined);
   const expectedDigest = str("chrome-digest") ?? (env.BELLJAR_CHROME_DIGEST?.trim() || undefined);
   const label = str("engine-label") ?? (env.BELLJAR_ENGINE_LABEL?.trim() || undefined);
-  if (expectedDigest && !DIGEST_RE.test(expectedDigest)) {
+  if (expectedDigest && !isValidEngineDigest(expectedDigest)) {
     return { ok: false, error: `Invalid --chrome-digest: ${expectedDigest} (expected sha256:<64 hex>)` };
   }
   if (label !== undefined && !isValidEngineLabel(label)) {
@@ -396,6 +394,13 @@ export function parseDaemonCliArgs(
   const nativeCrossOs = flag("engine-native-cross-os", "BELLJAR_ENGINE_NATIVE_CROSS_OS", false);
   const engine = parseEngineSlotArgs(str, chromeArgs, nativeCrossOs, env);
   if (!engine.ok) return engine;
+  if (engine.slot && backendRaw !== "local") {
+    return {
+      ok: false,
+      error:
+        "Engine slot flags (--chrome-path/--chrome-digest/--engine-label/--chrome-arg/--engine-native-cross-os) require --backend local",
+    };
+  }
   const fc = parseFirecrackerArgs(str, flag, env, warmPoolSize);
   if (!fc.ok) return fc;
   return {

@@ -22,7 +22,7 @@ import { RemoteAuditClient } from "./remote-audit.ts";
 import { RemoteBrowserControl, UnsupportedRemoteOperationError } from "./remote-control.ts";
 import { RemoteLeaseProvider } from "./remote-provider.ts";
 import { BrowserSession, type SessionLineage } from "./session.ts";
-import * as Challenge from "./session-challenge.ts";
+import * as SessionOpen from "./session-open.ts";
 import { createRemoteSessionOps, type SessionOpsFacade } from "./session-ops.ts";
 import type { WebhookDlqQuery } from "./webhooks.ts";
 
@@ -33,6 +33,7 @@ interface SessionOrigin {
   persona?: Contracts.ResolvedPersona;
   forkMetadata?: SessionLineage["forkMetadata"];
   extensions?: StagedExtensionSet;
+  explicitRenderProfile?: boolean;
   challengeSolver?: ChallengeSolver;
   onChallengeEvent?: (event: ChallengeEvent) => void;
 }
@@ -105,7 +106,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       this.ownsProvider = false;
     } else {
       const local = new LocalLeaseProvider({
-        ...Challenge.applyEngineSlotOptions(options),
+        ...SessionOpen.applyEngineSlotOptions(options),
         defaultRenderProfile: this.defaultRenderProfile,
         secretVault: this.#secretVault,
       });
@@ -131,6 +132,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   getAdmissionSnapshot(): Contracts.HostAdmissionSnapshot | null {
     return this.localProvider?.getAdmissionSnapshot() ?? null;
   }
+  /** Registers a scoped secret for `fillSecret`; requires the built-in egress exfiltration tripwire. */
   registerSecret(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
     if (!this.#secretTripwireWired) {
       throw new SecretVaultError(
@@ -238,7 +240,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
 
   async open(options: BrowserOptions.OpenSessionOptions = {}): Promise<BrowserSession> {
     if (this.closed) throw browserClosed();
-    Challenge.assertValidEngineLabel(options.engineLabel);
+    SessionOpen.assertValidEngineLabel(options.engineLabel);
     if (options.profile && (!options.principalId || options.principalId.trim().length === 0)) {
       throw new Error(
         "open({ profile }) requires an explicit principalId so encrypted profiles can be reloaded across sessions",
@@ -254,19 +256,24 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       );
     }
     const principalId = options.principalId?.trim() || `principal-${randomUUID().slice(0, 8)}`;
-    const loadedProfile = options.profile ? Challenge.loadSessionProfile(options.profile, principalId) : null;
+    const loadedProfile = options.profile
+      ? SessionOpen.loadSessionProfile(options.profile, principalId)
+      : null;
     const { persona: personaInput, humanize: rawHumanize } = normalizeSessionStealth(options);
     const requestedRenderProfile = BrowserOptions.requestedRenderProfile(options, this.defaultRenderProfile);
     // Remote daemons resolve the persona themselves (their host, their proxy).
     const localStealth = isRemote
       ? undefined
-      : await Challenge.resolveLocalOpenStealth({
+      : await SessionOpen.resolveLocalOpenStealth({
           savedFingerprint: loadedProfile?.data.fingerprint,
+          stealthOptions: options,
           personaInput,
+          explicitRenderProfile: options.renderProfile,
           requestedRenderProfile,
           humanize: rawHumanize,
           enablePdfViewer: options.enablePdfViewer,
           fallbackMode: this.defaultRenderProfile.mode,
+          supportedModes: this.localProvider?.getCapacity("local", "local").renderModes,
           upstreamProxy: options.upstreamProxy ?? this.defaultUpstreamProxy,
           requestedEngineLabel: options.engineLabel,
           localEngineSlot: this.localProvider?.engineSlotInfo,
@@ -305,6 +312,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
           ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
           ...(resolvedPersona ? { persona: resolvedPersona } : {}),
           ...(staged ? { extensions: staged } : {}),
+          ...(requestedRenderProfile !== undefined ? { explicitRenderProfile: true } : {}),
           ...(challengeSolver ? { challengeSolver } : {}),
           ...(onChallengeEvent ? { onChallengeEvent } : {}),
         },
@@ -399,6 +407,11 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
       };
 
+      const effectiveRenderProfile =
+        this.provider instanceof RemoteLeaseProvider
+          ? (remoteStealth?.persona?.renderProfile ??
+            (origin.explicitRenderProfile ? spec.renderProfile : undefined))
+          : spec.renderProfile;
       releaseExtensions = this.#extRegistry.retain(origin.extensions);
       const session = new BrowserSession({
         lease,
@@ -409,7 +422,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         provider: this.provider,
         ...(effectivePersona ? { persona: effectivePersona } : {}),
         ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
-        renderProfile: spec.renderProfile,
+        ...(effectiveRenderProfile ? { renderProfile: effectiveRenderProfile } : {}),
         ...(origin.challengeSolver ? { challengeSolver: origin.challengeSolver } : {}),
         ...(origin.onChallengeEvent ? { onChallengeEvent: origin.onChallengeEvent } : {}),
         ...(extras.loadedProfile ? { profileVersion: extras.loadedProfile.metadata.version } : {}),
@@ -439,15 +452,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   async #fork(
     parent: BrowserSession,
     parentSpec: Contracts.SessionSpec,
-    {
-      capability,
-      uploadRoots,
-      humanize,
-      persona,
-      extensions,
-      challengeSolver,
-      onChallengeEvent,
-    }: SessionOrigin,
+    parentOrigin: SessionOrigin,
     count: number,
     options: Contracts.ForkSessionOptions,
   ): Promise<BrowserSession[]> {
@@ -458,13 +463,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       deadlineMs: Date.now() + (options.ttlMs ?? BrowserOptions.DEFAULT_SESSION_TTL_MS),
     };
     const origin: SessionOrigin = {
-      capability,
-      ...(uploadRoots ? { uploadRoots } : {}),
-      ...(humanize !== undefined ? { humanize } : {}),
-      ...(persona ? { persona } : {}),
-      ...(extensions ? { extensions } : {}),
-      ...(challengeSolver ? { challengeSolver } : {}),
-      ...(onChallengeEvent ? { onChallengeEvent } : {}),
+      ...parentOrigin,
       forkMetadata: { parentLeaseId: parent.lease.leaseId, forkedAtMs: Date.now() },
     };
     const launchOne = async (captured: Awaited<ReturnType<typeof capture>>) =>
@@ -473,7 +472,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       const captured = await capture(parent);
       return allOrNothing(Array.from({ length: count }, () => launchOne(captured)));
     };
-    return extensions ? extensions.during(run) : run();
+    return parentOrigin.extensions ? parentOrigin.extensions.during(run) : run();
   }
   close(): Promise<void> {
     if (this.#closePromise) return this.#closePromise;

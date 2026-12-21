@@ -18,8 +18,9 @@ afterEach(() => {
 });
 
 describe("CLI browse open --engine-label", () => {
-  test("forwards valid engineLabel in POST /v1/leases and rejects invalid label locally", async () => {
+  test("forwards valid engineLabel in POST /v1/leases and rejects invalid label locally with exact exit code", async () => {
     const bodies: Record<string, unknown>[] = [];
+    const logs: string[] = [];
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
       bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
@@ -27,7 +28,8 @@ describe("CLI browse open --engine-label", () => {
     }) as typeof globalThis.fetch;
     const runtimeDir = mkdtempSync(join(tmpdir(), "belljar-engine-label-"));
     const { log, error } = console;
-    console.log = console.error = () => {};
+    console.log = (...args: unknown[]) => logs.push(args.join(" "));
+    console.error = (...args: unknown[]) => logs.push(args.join(" "));
     try {
       process.env.BELLJAR_RUNTIME_DIR = runtimeDir;
       process.env.BELLJAR_API_KEY = "belljar_sk_engine_label_unit_0123456789";
@@ -42,8 +44,9 @@ describe("CLI browse open --engine-label", () => {
         "--json",
       ]);
       if (typeof validReq === "number") throw new Error(`parse exit ${validReq}`);
-      expect(await openSession(validReq)).not.toBe(0);
+      expect(await openSession(validReq)).toBe(3);
 
+      logs.length = 0;
       const invalidReq = parseBrowse([
         "open",
         "https://example.org",
@@ -55,6 +58,7 @@ describe("CLI browse open --engine-label", () => {
       ]);
       if (typeof invalidReq === "number") throw new Error(`parse exit ${invalidReq}`);
       expect(await openSession(invalidReq)).toBe(1);
+      expect(logs.join("\n")).toContain("--engine-label");
     } finally {
       globalThis.fetch = origFetch;
       Object.assign(console, { log, error });
@@ -93,9 +97,10 @@ describe("MCP browser_open engineLabel", () => {
 });
 
 describe("doctor chromeFlavorWarning", () => {
-  test("suppresses warning when explicit engineLabel is set while keeping warning for unlabelled Chromium", () => {
+  test("suppresses warning only when a valid engineLabel is set while keeping warning for invalid/unlabelled Chromium", () => {
     expect(chromeFlavorWarning("/usr/bin/chromium-browser")).toContain("Chromium");
     expect(chromeFlavorWarning("/usr/bin/chromium-browser", "   ")).toContain("Chromium");
+    expect(chromeFlavorWarning("/usr/bin/chromium-browser", "bad label!")).toContain("Chromium");
     expect(chromeFlavorWarning("/usr/bin/chromium-browser", "patched-chromium-136")).toBeNull();
     expect(chromeFlavorWarning("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")).toBeNull();
   });

@@ -92,6 +92,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
       bootId,
       state,
       engineDigest: this.slots.binaryInfo.digest,
+      engine: this.slots.engineSlotInfo,
       isolation: "process_single_use",
       renderModes:
         this.slots.displayMode === "xvfb"

@@ -65,7 +65,7 @@ export function capacityFromAdmission(
   snap: Contracts.HostAdmissionSnapshot,
   fields: Pick<
     Contracts.CapacityV1,
-    "nodeId" | "bootId" | "state" | "engineDigest" | "isolation" | "renderModes" | "warmSlots"
+    "nodeId" | "bootId" | "state" | "engineDigest" | "engine" | "isolation" | "renderModes" | "warmSlots"
   > & { maxConcurrent: number },
 ): Contracts.CapacityV1 {
   const { maxConcurrent, ...rest } = fields;

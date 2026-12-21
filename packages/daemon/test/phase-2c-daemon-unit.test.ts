@@ -76,6 +76,8 @@ describe("parseDaemonCliArgs engine slot flags", () => {
     expect(bad(["--chrome-digest", "sha256:abc"])).toContain("--chrome-digest");
     expect(bad(["--chrome-arg=--no-sandbox"])).toContain("--chrome-arg");
     expect(bad(["--chrome-arg=--load-extension=/tmp/x"])).toContain("--chrome-arg");
+    expect(bad(["--backend", "firecracker", "--engine-label", "patched-v1"])).toContain("--backend local");
+    expect(bad(["--backend", "firecracker", "--chrome-digest", DIGEST])).toContain("--backend local");
   });
 });
 
@@ -121,7 +123,7 @@ function syntheticBackend(specs: SessionSpec[]) {
       async ready(pending: Record<string, unknown>) {
         return {
           lease: { ...pending, readyAtMs: Date.now() },
-          receipt: { engineVersion: ENGINE.version },
+          receipt: { engineVersion: `Chrome/${ENGINE.version}` },
           controlToken: { token: randomUUID() },
         };
       },
@@ -191,13 +193,18 @@ async function openLease(origin: string, body: Record<string, unknown>) {
   return { id: created.handle, grant };
 }
 
-async function saveProfile(origin: string, lease: { id: string; grant: string }, profileId: string) {
+async function saveProfile(
+  origin: string,
+  lease: { id: string; grant: string },
+  profileId: string,
+  extra: Record<string, unknown> = {},
+) {
   const res = await call(origin, `/v1/leases/${enc(lease.id)}/profile/save`, lease.grant, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ profileId, allowedOrigins: ["https://app.example.test"] }),
+    body: JSON.stringify({ profileId, allowedOrigins: ["https://app.example.test"], ...extra }),
   });
-  expect(res.status).toBe(200);
+  return res;
 }
 
 describe("daemon engine slot + sticky profile fingerprints (no Chrome)", () => {
@@ -249,11 +256,20 @@ describe("daemon engine slot + sticky profile fingerprints (no Chrome)", () => {
     });
     const spec1 = specs.at(-1) as SessionSpec;
     expect(spec1.renderProfile.timeZone).toBe("Europe/Berlin");
-    await saveProfile(daemon.origin, first, "acct");
+    expect((await saveProfile(daemon.origin, first, "acct")).status).toBe(200);
     const fp1 = saved.at(-1)?.fingerprint;
     expect(fp1?.renderProfile).toEqual(spec1.renderProfile);
     expect(fp1?.humanize).toEqual(humanize);
     expect(fp1?.engineMajor).toBe(136);
+
+    // includeFingerprint: false omits fingerprint; non-boolean returns 400
+    expect(
+      (await saveProfile(daemon.origin, first, "acct-no-fp", { includeFingerprint: false })).status,
+    ).toBe(200);
+    expect(saved.at(-1)?.fingerprint).toBeUndefined();
+    const badInc = await saveProfile(daemon.origin, first, "acct-bad", { includeFingerprint: "nope" });
+    expect(badInc.status).toBe(400);
+    expect(JSON.stringify(await badInc.json())).toContain("invalid_includeFingerprint");
 
     const second = await openLease(daemon.origin, { profileId: "acct" });
     const spec2 = specs.at(-1) as SessionSpec;
@@ -261,9 +277,21 @@ describe("daemon engine slot + sticky profile fingerprints (no Chrome)", () => {
       expect(spec2.renderProfile[field]).toEqual(spec1.renderProfile[field]);
     }
     expect(spec2.renderProfile).toEqual(spec1.renderProfile);
-    await saveProfile(daemon.origin, second, "acct-copy");
+    expect((await saveProfile(daemon.origin, second, "acct-copy")).status).toBe(200);
     expect(saved.at(-1)?.fingerprint?.humanize).toEqual(humanize);
     expect(saved.at(-1)?.fingerprint?.renderProfile).toEqual(spec1.renderProfile);
+
+    // stealth: { humanize: false } keeps sticky renderProfile while disabling humanize
+    const noHum = await openLease(daemon.origin, { profileId: "acct", stealth: { humanize: false } });
+    expect(specs.at(-1)?.renderProfile).toEqual(spec1.renderProfile);
+    expect((await saveProfile(daemon.origin, noHum, "acct-no-hum")).status).toBe(200);
+    expect(saved.at(-1)?.fingerprint?.humanize).toBe(false);
+
+    // stealth: false opts out of sticky fingerprint completely
+    const noStealth = await openLease(daemon.origin, { profileId: "acct", stealth: false });
+    expect(specs.at(-1)?.renderProfile.timeZone).not.toBe("Europe/Berlin");
+    expect((await saveProfile(daemon.origin, noStealth, "acct-no-stealth")).status).toBe(200);
+    expect(saved.at(-1)?.fingerprint?.humanize).toBeUndefined();
 
     await openLease(daemon.origin, { profileId: "acct", persona: { preset: "linux-desktop", geo: "US" } });
     const spec3 = specs.at(-1) as SessionSpec;

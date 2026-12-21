@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildChromeArgs } from "../src/chrome.ts";
 import {
   buildEngineSlotInfo,
   ChromeArgRejectedError,
   type ChromeBinaryInfo,
   ChromeBinaryProbeError,
+  LocalLeaseProvider,
   resolvePersona,
+  reverifyEngineBinaryDigest,
   validateEngineSlotConfig,
   verifyEngineBinaryDigest,
 } from "../src/index.ts";
@@ -50,14 +57,55 @@ describe("validateEngineSlotConfig", () => {
     }
   });
 
-  test("rejects reserved Chrome switches", () => {
-    for (const arg of ["--no-sandbox", "--load-extension=/tmp/x", "-NO-SANDBOX"]) {
+  test("rejects reserved switches and security-weakening disable-features smuggling", () => {
+    const forbidden = [
+      "--no-sandbox",
+      "--load-extension=/tmp/x",
+      "-NO-SANDBOX",
+      "--disable-blink-features=Foo",
+      "--user-agent=Fake",
+      "--lang=fr-FR",
+      "--window-size=800,600",
+      "--screen-info={1920x1080}",
+      "--profile-directory=Other",
+      "--js-flags=--expose-gc",
+      "--allow-file-access-from-files",
+      "--allow-running-insecure-content",
+      "--allow-insecure-localhost",
+      "--unsafely-treat-insecure-origin-as-secure=http://evil.test",
+      "--ignore-urlfetcher-cert-requests",
+      "--load-component-extension=/tmp/ext",
+      "--disable-site-isolation-for-policy",
+      "--ignore-ssl-errors",
+      "--disable-features",
+      "--disable-features=SitePerProcess",
+      "--DISABLE-FEATURES=Foo,IsolateOrigins",
+      "-disable-features=BlockInsecurePrivateNetworkRequests",
+      "--disable-features=WebRtcHideLocalIpsWithMdns",
+    ];
+    for (const arg of forbidden) {
       expect(() => validateEngineSlotConfig({ extraArgs: [arg] })).toThrow(ChromeArgRejectedError);
     }
   });
+
+  test("merges mixed-case and single-dash disable-features without clobbering safe defaults", () => {
+    const args = buildChromeArgs(
+      {
+        renderProfile: { mode: "headless-new" },
+        proxyPort: 9999,
+        extraArgs: ["--DISABLE-FEATURES=CustomAlpha", "-disable-features=CustomBeta"],
+      },
+      "/tmp/belljar-test-profile",
+    );
+    const disableArgs = args.filter((a) => /^--?disable-features/i.test(a));
+    expect(disableArgs).toHaveLength(1);
+    expect(disableArgs[0]).toContain("Translate");
+    expect(disableArgs[0]).toContain("CustomAlpha");
+    expect(disableArgs[0]).toContain("CustomBeta");
+  });
 });
 
-describe("verifyEngineBinaryDigest", () => {
+describe("verifyEngineBinaryDigest & pre-launch TOCTOU re-verification", () => {
   test("passes without a pin and on a case-insensitive match", () => {
     expect(() => verifyEngineBinaryDigest(stock)).not.toThrow();
     expect(() => verifyEngineBinaryDigest(stock, `SHA256:${HEX.toUpperCase()}`)).not.toThrow();
@@ -73,9 +121,43 @@ describe("verifyEngineBinaryDigest", () => {
     expect(caught).toBeInstanceOf(ChromeBinaryProbeError);
     expect((caught as ChromeBinaryProbeError).reason).toBe("chrome_digest_mismatch");
   });
+
+  test("reverifyEngineBinaryDigest fails closed when binary changes on disk after startup", () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-digest-toctou-"));
+    try {
+      const bin = join(dir, "fake-chrome");
+      writeFileSync(bin, "original-chrome-bytes");
+      const pin = `sha256:${createHash("sha256").update("original-chrome-bytes").digest("hex")}`;
+      expect(() => reverifyEngineBinaryDigest(bin, pin)).not.toThrow();
+
+      // Simulate on-disk binary replacement before launch
+      writeFileSync(bin, "tampered-chrome-bytes");
+      let caught: unknown;
+      try {
+        reverifyEngineBinaryDigest(bin, pin);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ChromeBinaryProbeError);
+      expect((caught as ChromeBinaryProbeError).reason).toBe("chrome_digest_mismatch");
+
+      // Missing binary fails closed with chrome_missing
+      rmSync(bin);
+      caught = undefined;
+      try {
+        reverifyEngineBinaryDigest(bin, pin);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ChromeBinaryProbeError);
+      expect((caught as ChromeBinaryProbeError).reason).toBe("chrome_missing");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
-describe("buildEngineSlotInfo", () => {
+describe("buildEngineSlotInfo & LocalLeaseProvider.getCapacity().engine", () => {
   test("stock Google Chrome without a slot is stock_chrome", () => {
     expect(buildEngineSlotInfo(stock)).toEqual({
       kind: "stock_chrome",
@@ -109,6 +191,21 @@ describe("buildEngineSlotInfo", () => {
     expect(buildEngineSlotInfo(stock, { capabilities: { nativeCrossOsPersona: true } }).kind).toBe(
       "custom_chromium",
     );
+  });
+
+  test("LocalLeaseProvider.getCapacity() directly emits engine without daemon bolt-on", async () => {
+    const provider = new LocalLeaseProvider({
+      warmPoolSize: 0,
+      maxConcurrent: 1,
+      engineSlot: { label: "direct-cap-slot" },
+    });
+    try {
+      const cap = provider.getCapacity("node-direct", "boot-direct");
+      expect(cap.engine).toEqual(provider.engineSlotInfo);
+      expect(cap.engine?.label).toBe("direct-cap-slot");
+    } finally {
+      await provider.close();
+    }
   });
 });
 
