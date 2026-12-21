@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
 import { describeSessionCapabilities } from "@belljar/contracts";
-import {
-  ActionRefusalError,
-  type EncryptedProfileStore,
-  type IssueReceiptOptions,
-  type SessionTraceHandle,
-  type SessionTraceOptions,
-  type WatchEvent,
-  type WatchOptions,
+import type {
+  ChallengeEvent,
+  ChallengeSolver,
+  HandleChallengeOptions,
+  HandleChallengeResult,
+} from "@belljar/contracts/stealth";
+import type {
+  EncryptedProfileStore,
+  IssueReceiptOptions,
+  SessionTraceHandle,
+  SessionTraceOptions,
+  WatchEvent,
+  WatchOptions,
 } from "@belljar/runtime";
 import { rotateSessionProxy } from "./browser-fetch.ts";
 import * as NetworkInspection from "./network-inspection.ts";
@@ -20,6 +25,7 @@ import {
   SessionAccess,
 } from "./session-access.ts";
 import { SessionActions, type SessionHookRegistration } from "./session-actions.ts";
+import { attachStickyFingerprint, SessionChallengeHelper } from "./session-challenge.ts";
 import type * as Endpoints from "./session-endpoints.ts";
 import type { SessionHandoff, SessionOpsFacade } from "./session-ops.ts";
 import { type SearchSnapshotOptions, type SnapshotSearchMatch, searchSnapshot } from "./session-search.ts";
@@ -44,8 +50,10 @@ export class BrowserSession {
   readonly readiness: Contracts.ReadinessReceipt;
   readonly persona?: Contracts.ResolvedPersona;
   readonly humanize?: boolean | Contracts.HumanizeOptions;
+  readonly renderProfile?: Contracts.RenderProfile;
   readonly #actions: SessionActions;
   readonly #access: SessionAccess;
+  readonly #challenge: SessionChallengeHelper;
   readonly #runtime: SessionOpsFacade;
   readonly #control: Contracts.BrowserControl;
   private readonly provider: Contracts.LeaseProvider;
@@ -63,6 +71,9 @@ export class BrowserSession {
     provider: Contracts.LeaseProvider;
     persona?: Contracts.ResolvedPersona;
     humanize?: boolean | Contracts.HumanizeOptions;
+    renderProfile?: Contracts.RenderProfile;
+    challengeSolver?: ChallengeSolver;
+    onChallengeEvent?: (event: ChallengeEvent) => void;
     profileVersion?: number;
     lineage: SessionLineage;
     onClosed: () => void;
@@ -71,10 +82,21 @@ export class BrowserSession {
     this.readiness = options.readiness;
     this.persona = options.persona;
     this.humanize = options.humanize;
+    this.renderProfile = options.renderProfile;
     this.#access = new SessionAccess(options, (store, settings) => this.saveProfile(store, settings));
     this.#actions = new SessionActions(options.control, options.runtime, this.#access, this, () =>
       Boolean(this.retirement),
     );
+    this.#challenge = new SessionChallengeHelper({
+      leaseId: options.lease.leaseId,
+      solver: options.challengeSolver,
+      onEvent: options.onChallengeEvent,
+      detect: () => this.detectHandoff(),
+      snapshot: () => this.snapshot(),
+      screenshot: async () => ({ data: await this.screenshot(), mimeType: "image/png" }),
+      evalIsolated: <T = unknown>(expression: string) => this.#control.evaluateIsolated<T>(expression),
+      withHumanControl: (review, liveView) => this.withHumanControl(review, liveView),
+    });
     this.#runtime = options.runtime;
     this.#control = options.control;
     this.provider = options.provider;
@@ -134,27 +156,21 @@ export class BrowserSession {
   get profileVersion(): number | undefined {
     return this._profileVersion;
   }
-
   get downloadDirectory(): string | null {
     return this.#runtime.downloadDirectory;
   }
-
   get recordingDirectory(): string | null {
     return this.#runtime.recordingDirectory;
   }
-
   get humanInteractionSeq(): number {
     return this.#runtime.humanInteractionSeq;
   }
-
   get latestSnapshotId(): number {
     return this.#runtime.latestSnapshotId;
   }
-
   get isNetworkDomainEnabled(): boolean {
     return this.#runtime.isNetworkDomainEnabled;
   }
-
   goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {
     return this.#actions.goto(url, options);
   }
@@ -297,16 +313,13 @@ export class BrowserSession {
   receipts(): Contracts.NetworkReceipt[] {
     return this.#runtime.receipts();
   }
-
   egressMeteringStats(): Contracts.EgressMeteringStats | null {
     return this.#runtime.egressMeteringStats();
   }
-
   rotateProxy(request: Contracts.RotateProxyRequest): Promise<Contracts.RotateProxyReply> {
     this.#access.assertOpen();
     return rotateSessionProxy(this.provider, this.#control, this.lease, request);
   }
-
   apiExchanges(): Contracts.CapturedApiExchange[] {
     return this.#runtime.apiExchanges();
   }
@@ -330,40 +343,24 @@ export class BrowserSession {
   detectHandoff(): Promise<Contracts.HandoffDetection> {
     return this.#runtime.detectHandoff();
   }
+  handleChallenge(options?: HandleChallengeOptions): Promise<HandleChallengeResult> {
+    this.#access.assertOpen();
+    return this.#challenge.handle(options);
+  }
+  challengeEvents(): ChallengeEvent[] {
+    return this.#challenge.events();
+  }
 
   handoff(): SessionHandoff {
-    const control = this.#runtime.handoff();
-    const assertManual = () => {
-      this.#access.assertOpen();
-      if (this.#access.baton)
-        throw new ActionRefusalError("controller_busy", "Release the active controller first");
-    };
-    const manual = async <T>(fn: () => Promise<T>): Promise<T> => {
-      assertManual();
-      return fn();
-    };
-    return {
-      get state() {
-        return control.state;
-      },
-      events: () => control.events(),
-      detect: (status) => control.detect(status),
-      exportState: () => control.exportState(),
-      importState: (state) => control.importState(state),
-      pause: (reason) => manual(() => control.pause(reason)),
-      resume: (state, options) => manual(() => control.resume(state, options)),
-      cancel: () => manual(() => control.cancel()),
-    };
+    return this.#access.wrapHandoff();
   }
 
   enableDownloads(): Promise<string | null> {
     return this.#runtime.enableDownloads();
   }
-
   waitForDownload(timeoutMs?: number): Promise<Contracts.DownloadReceipt> {
     return this.#runtime.waitForDownload(timeoutMs);
   }
-
   downloads(): Contracts.DownloadReceipt[] {
     return this.#runtime.downloads();
   }
@@ -440,10 +437,11 @@ export class BrowserSession {
     options: SaveSessionProfileOptions,
   ): Promise<Contracts.EncryptedProfileMetadata> {
     const captured = await this.#runtime.captureProfileData(options.allowedOrigins);
+    const data = attachStickyFingerprint(captured.data, this, options.includeFingerprint);
     const meta = store.save({
       principalId: this.lease.principalId,
       profileId: options.profileId,
-      data: captured.data,
+      data,
       allowedOrigins: captured.allowedOrigins,
       ...(options.expectedVersion !== undefined ? { expectedVersion: options.expectedVersion } : {}),
       ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),

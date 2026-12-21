@@ -391,6 +391,7 @@ export class NodePlacementPool {
       if (nowMs - node.observedAtMs > this.staleAfterMs) continue;
       if (node.capacity.state !== "accepting") continue;
       if (spec.engineDigest && node.capacity.engineDigest !== spec.engineDigest) continue;
+      if (spec.engineLabel && node.capacity.engine?.label !== spec.engineLabel) continue;
       if (spec.extensionIds?.length && node.capacity.isolation === "microvm_single_use") continue;
       if (!node.capacity.renderModes.includes(requestedMode)) continue;
       if (this.isPlacementBreakerOpen(node.nodeId, nowMs)) continue;

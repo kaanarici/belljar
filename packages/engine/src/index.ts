@@ -59,6 +59,12 @@ export {
   UpstreamProxyPool,
 } from "./egress.ts";
 export {
+  buildEngineSlotInfo,
+  resolveEngineSlot,
+  validateEngineSlotConfig,
+  verifyEngineBinaryDigest,
+} from "./engine-slot.ts";
+export {
   EXTENSION_TEMP_FORMAT,
   loadConfinedExtensions,
   packExtensionDir,

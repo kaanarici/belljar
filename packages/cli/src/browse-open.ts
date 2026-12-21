@@ -8,6 +8,7 @@ import {
   isValidWorkspaceId,
 } from "@belljar/contracts";
 import { isValidExtensionId, MAX_EXTENSIONS_PER_LEASE } from "@belljar/contracts/extensions";
+import { isValidEngineLabel } from "@belljar/contracts/stealth";
 import { buildCliEgressPolicy, parseAllowList } from "./allow.ts";
 import { getStringList, parsePositiveIntOption } from "./args.ts";
 import type { BrowseRequest } from "./browse-args.ts";
@@ -46,6 +47,10 @@ export async function openSession(command: BrowseRequest) {
   if (extensionIds.length > MAX_EXTENSIONS_PER_LEASE) {
     return badRequest(`At most ${MAX_EXTENSIONS_PER_LEASE} --extension-id values are allowed`);
   }
+  const engineLabel = typeof values["engine-label"] === "string" ? values["engine-label"].trim() : undefined;
+  if (engineLabel !== undefined && !isValidEngineLabel(engineLabel)) {
+    return badRequest("--engine-label must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}");
+  }
 
   return Browse.withFileLock(lockPath, 15_000, async () => {
     const existing = Browse.readSessionCursor(runtimeDir, sessionName);
@@ -83,6 +88,7 @@ export async function openSession(command: BrowseRequest) {
       ...(values["no-pdf-viewer"] === true ? { enablePdfViewer: false } : {}),
       ...(workspaceId ? { workspaceId } : {}),
       ...(extensionIds.length > 0 ? { extensionIds } : {}),
+      ...(engineLabel ? { engineLabel } : {}),
     };
     const createPayloadHash = createHash("sha256").update(canonicalWireJson(createPayload)).digest("hex");
     const nowMs = Date.now();

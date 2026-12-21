@@ -12,6 +12,7 @@ import {
   summarizeSessionCapabilities,
 } from "@belljar/contracts";
 import { isValidExtensionId, MAX_EXTENSIONS_PER_LEASE } from "@belljar/contracts/extensions";
+import { isValidEngineLabel } from "@belljar/contracts/stealth";
 import {
   type BelljarBrowser,
   type BrowserSession,
@@ -163,6 +164,16 @@ function parseExtensionIds(args: Tools.ToolArgs): string[] | undefined {
   return ids as string[];
 }
 
+function parseEngineLabel(args: Tools.ToolArgs): string | undefined {
+  const label = args.str("engineLabel");
+  if (label === undefined) return undefined;
+  const trimmed = label.trim();
+  if (!isValidEngineLabel(trimmed)) {
+    throw new Tools.ToolError(`Invalid engineLabel: ${JSON.stringify(label)}`);
+  }
+  return trimmed;
+}
+
 function parseOpenSessionOptions(
   args: Tools.ToolArgs,
   allow: ReturnType<typeof parseOpenAllow>,
@@ -189,6 +200,7 @@ function parseOpenSessionOptions(
       enableDownloads: true,
       ...Tools.opt("enablePdfViewer", args.bool("enablePdfViewer")),
       ...Tools.opt("extensionIds", parseExtensionIds(args)),
+      ...Tools.opt("engineLabel", parseEngineLabel(args)),
       egressPolicy,
       ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS,
       ...defaults,

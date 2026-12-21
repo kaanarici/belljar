@@ -74,9 +74,8 @@ function mapWireErrorToDomain(
       ? Number(retryAfterHeader) * 1000
       : undefined);
 
-  if (code === "version_unsupported" || code === "invalid_argument" || code === "unknown_op") {
+  if (code === "version_unsupported" || code === "invalid_argument" || code === "unknown_op")
     return new CatalogOpError(code, reason);
-  }
   if (code === "stale_generation") return new StaleGenerationError(leaseId, generation, -1);
   if (code === "lease_expired") return new LeaseExpiredError(leaseId, Date.now());
   if (code === "action_unknown_after_dispatch") {
@@ -87,9 +86,8 @@ function mapWireErrorToDomain(
     );
   }
   if (reason === "tab_not_found" || reason === "last_tab") return new TabError(reason);
-  if (code === "forbidden") {
+  if (code === "forbidden")
     return new ControlAuthError("capability_exceeded", leaseId, reason ?? "forbidden");
-  }
   return new RemoteControl.RemoteHttpError({
     status,
     code,
@@ -214,7 +212,8 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   }
 
   async acquire(
-    spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels" | "workspaceId" | "extensionIds">,
+    spec: Contracts.SessionSpec &
+      Pick<Contracts.CreateLease, "labels" | "workspaceId" | "extensionIds" | "engineLabel">,
     requestId: string,
     deadlineMs: number,
   ): Promise<Contracts.AcquireResult> {
@@ -236,6 +235,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
       ...(spec.workspaceId !== undefined ? { workspaceId: spec.workspaceId } : {}),
       ...(spec.extensionIds?.length ? { extensionIds: [...spec.extensionIds] } : {}),
+      ...(spec.engineLabel !== undefined ? { engineLabel: spec.engineLabel } : {}),
       ...(spec.engineDigest && spec.engineDigest !== "external" ? { engineDigest: spec.engineDigest } : {}),
       ...(includeRenderProfile ? { renderProfile: spec.renderProfile } : {}),
       ...(spec.persona !== undefined ? { persona: spec.persona } : {}),

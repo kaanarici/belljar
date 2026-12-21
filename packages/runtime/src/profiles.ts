@@ -7,6 +7,7 @@ import type {
   ProfileBundleData,
   SessionCookieState,
 } from "@belljar/contracts";
+import { validateStickyProfileFingerprint } from "@belljar/contracts/stealth";
 import {
   type CookieImportConflict,
   deriveOriginsForImportedCookies,
@@ -316,9 +317,12 @@ export class EncryptedProfileStore {
     if (!Array.isArray(bundle.cookies) || !Array.isArray(bundle.origins)) {
       throw new ProfileAuthError("invalid_ciphertext", context.profileId, "decrypted payload missing fields");
     }
+    const fingerprint =
+      bundle.fingerprint !== undefined ? validateStickyProfileFingerprint(bundle.fingerprint) : null;
     return {
       cookies: bundle.cookies,
       origins: bundle.origins,
+      ...(fingerprint ? { fingerprint } : {}),
       savedAtMs: typeof bundle.savedAtMs === "number" ? bundle.savedAtMs : record.updatedAtMs,
     };
   }

@@ -23,7 +23,8 @@ export type ChromeBinaryProbeReason =
   | "chrome_missing"
   | "chrome_version_timeout"
   | "chrome_version_failed"
-  | "chrome_corrupt";
+  | "chrome_corrupt"
+  | "chrome_digest_mismatch";
 
 export class ChromeBinaryProbeError extends Error {
   readonly reason: ChromeBinaryProbeReason;

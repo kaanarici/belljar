@@ -3,15 +3,12 @@ import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { HostAdmissionController, UnconfirmedProcessExitError } from "@belljar/contracts";
+import type { EngineSlotConfig, EngineSlotInfo } from "@belljar/contracts/stealth";
 import { type CdpSendOptions, createPipeTransport, QuietCdpClient } from "./cdp.ts";
-import {
-  assertSafeChromeExtraArgs,
-  type LaunchedChrome,
-  launchChromeProcess,
-  mergeSpkiPins,
-} from "./chrome.ts";
-import { buildPersonaUserAgent, type ChromeBinaryInfo, inspectChromeBinary } from "./chrome-binary.ts";
+import { type LaunchedChrome, launchChromeProcess, mergeSpkiPins } from "./chrome.ts";
+import { buildPersonaUserAgent, type ChromeBinaryInfo } from "./chrome-binary.ts";
 import { HostEgressBroker, type SecretVault } from "./egress.ts";
+import { resolveEngineSlot } from "./engine-slot.ts";
 import { extractFullBrowserVersion } from "./identity.ts";
 import { singleFlightTeardown } from "./lease-capacity.ts";
 import { tracePipe } from "./pipe-trace.ts";
@@ -53,6 +50,8 @@ export interface LocalLeaseProviderOptions {
   displayMode?: Contracts.ChromeDisplayMode;
   /** Optional non-reserved Chrome switches (validated by `assertSafeChromeExtraArgs`), e.g. for patched binaries. */
   extraChromeArgs?: readonly string[];
+  /** Custom/patched Chromium slot: path, digest pin, routing label, extra switches, capabilities. */
+  engineSlot?: EngineSlotConfig;
   controlTokenTtlMs?: number;
   slotStartupTimeoutMs?: number;
   admission?: HostAdmissionController | Contracts.HostAdmissionOptions;
@@ -79,6 +78,7 @@ type StartWarmSlotResult =
 
 export class BrowserSlots {
   readonly binaryInfo: ChromeBinaryInfo;
+  readonly engineSlotInfo: EngineSlotInfo;
   readonly warmPoolSize: number;
   readonly maxConcurrent: number;
   readonly defaultRenderProfile: Contracts.RenderProfile;
@@ -107,7 +107,10 @@ export class BrowserSlots {
     readonly inFlightWarmups: Set<Promise<void>>,
     private readonly isClosing: () => boolean,
   ) {
-    this.binaryInfo = inspectChromeBinary(options.executablePath);
+    const engine = resolveEngineSlot(options);
+    this.binaryInfo = engine.binaryInfo;
+    this.engineSlotInfo = engine.engineSlotInfo;
+    this.extraChromeArgs = engine.extraChromeArgs;
     this.warmPoolSize = Math.max(0, options.warmPoolSize ?? 2);
     this.maxConcurrent = Math.max(1, options.maxConcurrent ?? 8);
     this.defaultRenderProfile = options.defaultRenderProfile ?? {
@@ -119,8 +122,6 @@ export class BrowserSlots {
     this.defaultSpkiPins = mergeSpkiPins(options.defaultSpkiPins, options.caBundlePem);
     this.graphicsMode = options.graphicsMode;
     this.displayMode = options.displayMode;
-    this.extraChromeArgs = options.extraChromeArgs ? [...options.extraChromeArgs] : [];
-    if (this.extraChromeArgs.length > 0) assertSafeChromeExtraArgs(this.extraChromeArgs);
     this.slotStartupTimeoutMs = Math.max(50, options.slotStartupTimeoutMs ?? 15_000);
     this.upstreamProxy = options.upstreamProxy;
     this.fallbackUpstreamProxies = options.fallbackUpstreamProxies;

@@ -6,7 +6,7 @@ import { ActionRefusalError, type EncryptedProfileStore } from "@belljar/runtime
 import { SessionClosedError, type SessionClosedReason } from "./errors.ts";
 import { UnsupportedRemoteOperationError } from "./remote-control.ts";
 import * as Endpoints from "./session-endpoints.ts";
-import type { SessionOpsFacade } from "./session-ops.ts";
+import type { SessionHandoff, SessionOpsFacade } from "./session-ops.ts";
 
 export interface SaveSessionProfileOptions {
   profileId: string;
@@ -14,6 +14,8 @@ export interface SaveSessionProfileOptions {
   expectedVersion?: number;
   ttlMs?: number;
   expiresAtMs?: number;
+  /** Embed the session's coherent persona + render/humanize fingerprint inside the encrypted profile (default true). */
+  includeFingerprint?: boolean;
 }
 
 export interface OpenHandoffEndpointOptions {
@@ -143,6 +145,27 @@ export class SessionAccess {
     if (this.baton || this.runtime.handoff().state === "paused_for_human") {
       throw new ActionRefusalError("controller_busy", "Session control is held by another caller");
     }
+  }
+
+  wrapHandoff(): SessionHandoff {
+    const control = this.runtime.handoff();
+    const manual = async <T>(fn: () => Promise<T>): Promise<T> => {
+      this.assertOpen();
+      if (this.baton) throw new ActionRefusalError("controller_busy", "Release the active controller first");
+      return fn();
+    };
+    return {
+      get state() {
+        return control.state;
+      },
+      events: () => control.events(),
+      detect: (status) => control.detect(status),
+      exportState: () => control.exportState(),
+      importState: (state) => control.importState(state),
+      pause: (reason) => manual(() => control.pause(reason)),
+      resume: (state, options) => manual(() => control.resume(state, options)),
+      cancel: () => manual(() => control.cancel()),
+    };
   }
 
   async withHumanControl(

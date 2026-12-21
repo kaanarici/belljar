@@ -8,6 +8,7 @@ import { type EffectStore, resolveEffectsDir } from "./effect-store.ts";
 import * as LeaseFiles from "./lease-files.ts";
 import { type ControlParams, handleControl, ownedLease } from "./lease-grants.ts";
 import * as Lease from "./lease-model.ts";
+import { captureLeaseFingerprint } from "./lease-profile.ts";
 import { DaemonHttpError } from "./ops.ts";
 
 /**
@@ -410,7 +411,7 @@ export class LeaseAccess {
       const saved = await store.saveAsync({
         principalId: managed.principalId,
         profileId: request.profileId,
-        data: captured.data,
+        data: { ...captured.data, fingerprint: captureLeaseFingerprint(managed) },
         allowedOrigins: captured.allowedOrigins,
         ...(request.expectedVersion !== undefined ? { expectedVersion: request.expectedVersion } : {}),
       });

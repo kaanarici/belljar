@@ -57,6 +57,7 @@ export {
   usdToMicroUsd,
 } from "./budget/index.ts";
 export { type RuntimeCatalogContext, runtimeCatalogHandlers } from "./catalog-handlers.ts";
+export { type ChallengeRunnerOps, runChallengeHandler } from "./challenge-runner.ts";
 export {
   ActionRefusalError,
   createPointerState,
