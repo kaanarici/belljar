@@ -27,7 +27,12 @@ export {
 } from "./egress/proxy-pool.ts";
 export { matchesProxyDomainPattern, resolveProxyChainForHost } from "./egress/proxy-routing.ts";
 export { BoundedRing } from "./egress/ring.ts";
-export { type OutboundRequest, SECRET_SCAN_BODY_LIMIT, SecretVault } from "./egress/secret-tripwire.ts";
+export {
+  type OutboundRequest,
+  SECRET_SCAN_BODY_LIMIT,
+  type SecretRegistrationTx,
+  SecretVault,
+} from "./egress/secret-tripwire.ts";
 export { dialSocks5, Socks5Error } from "./egress/socks5.ts";
 export {
   type EgressDecision,

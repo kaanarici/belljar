@@ -17,23 +17,85 @@ export interface FetchHeader {
   value: string;
 }
 
-/** Exact origin, then path prefix on a segment boundary (`/api` never matches `/api-evil`), then method. */
-export function matchesBlindRule(url: URL, method: string, entry: BlindInjectionEntry): boolean {
+/** Request initiator context used to block cross-site ambient-credential injection (CSRF). */
+export interface BlindInjectionContext {
+  readonly headers?: Readonly<Record<string, string | readonly string[] | undefined>>;
+  readonly initiatorOrigin?: string | null;
+}
+
+const ENCODED_PATH_TRICK_RE = /%(?:2e|2f|5c)/i;
+
+function headerFirst(
+  headers: Readonly<Record<string, string | readonly string[] | undefined>> | undefined,
+  targetLower: string,
+): string | undefined {
+  if (!headers) return undefined;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== targetLower) continue;
+    if (Array.isArray(value)) return typeof value[0] === "string" ? value[0].trim() : undefined;
+    return typeof value === "string" ? value.trim() : undefined;
+  }
+  return undefined;
+}
+
+function parseHttpOrigin(raw: string | undefined): string | null {
+  if (!raw || raw.toLowerCase() === "null") return null;
+  const parsed = URL.parse(raw);
+  return parsed && (parsed.protocol === "http:" || parsed.protocol === "https:") ? parsed.origin : null;
+}
+
+/** Ensures blind credentials are never injected onto cross-origin/untrusted initiator requests. */
+export function isAllowedBlindInitiator(entry: BlindInjectionEntry, ctx?: BlindInjectionContext): boolean {
+  if (!ctx) return true;
+  if (ctx.initiatorOrigin !== undefined) {
+    if (ctx.initiatorOrigin === null || !entry.allowedOrigins.includes(ctx.initiatorOrigin)) return false;
+  }
+  const secFetchSite = headerFirst(ctx.headers, "sec-fetch-site")?.toLowerCase();
+  const originHeader = headerFirst(ctx.headers, "origin");
+  const refererHeader = headerFirst(ctx.headers, "referer");
+  if (originHeader !== undefined) {
+    const parsedOrigin = parseHttpOrigin(originHeader);
+    if (!parsedOrigin || !entry.allowedOrigins.includes(parsedOrigin)) return false;
+  }
+  if (refererHeader !== undefined) {
+    const parsedReferer = parseHttpOrigin(refererHeader);
+    if (!parsedReferer || !entry.allowedOrigins.includes(parsedReferer)) return false;
+  }
+  if (secFetchSite !== undefined) {
+    if (secFetchSite === "same-origin" || secFetchSite === "none") return true;
+    return originHeader !== undefined || refererHeader !== undefined;
+  }
+  return true;
+}
+
+/** Exact origin, segment-boundary path prefix (refusing encoded traversal), method, and allowed initiator. */
+export function matchesBlindRule(
+  url: URL,
+  method: string,
+  entry: BlindInjectionEntry,
+  ctx?: BlindInjectionContext,
+): boolean {
   if (!entry.allowedOrigins.includes(url.origin)) return false;
   const { pathPrefixes, methods } = entry.rule;
   if (pathPrefixes?.length) {
     const path = url.pathname;
+    if (path.includes("\\") || path.includes("//") || ENCODED_PATH_TRICK_RE.test(path)) return false;
     const hit = pathPrefixes.some(
       (prefix) => prefix === "/" || path === prefix || path.startsWith(`${prefix}/`),
     );
     if (!hit) return false;
   }
   if (methods?.length && !methods.includes(method.toUpperCase())) return false;
-  return true;
+  return isAllowedBlindInitiator(entry, ctx);
 }
 
-function matching(url: URL, method: string, entries: readonly BlindInjectionEntry[]): BlindInjectionEntry[] {
-  return entries.filter((entry) => matchesBlindRule(url, method, entry));
+function matching(
+  url: URL,
+  method: string,
+  entries: readonly BlindInjectionEntry[],
+  ctx?: BlindInjectionContext,
+): BlindInjectionEntry[] {
+  return entries.filter((entry) => matchesBlindRule(url, method, entry, ctx));
 }
 
 /** `name=value` pairs of one or more `Cookie` header values, in order. */
@@ -92,8 +154,14 @@ export function applyBlindInjectionsToHttpHeaders(
   url: URL,
   method: string,
   entries: readonly BlindInjectionEntry[],
+  ctx?: BlindInjectionContext,
 ): boolean {
-  const matches = matching(url, method, entries);
+  const matches = matching(
+    url,
+    method,
+    entries,
+    ctx ?? { headers: headers as Record<string, string | readonly string[] | undefined> },
+  );
   if (matches.length === 0) return false;
   const { headers: writes, cookies } = plan(matches);
   for (const [lower, write] of writes) {
@@ -123,8 +191,9 @@ export function applyBlindInjectionsToFetchHeaders(
   url: URL,
   method: string,
   entries: readonly BlindInjectionEntry[],
+  ctx?: BlindInjectionContext,
 ): FetchHeader[] | null {
-  const matches = matching(url, method, entries);
+  const matches = matching(url, method, entries, ctx ?? { headers: base });
   if (matches.length === 0) return null;
   const { headers: writes, cookies } = plan(matches);
   const out: FetchHeader[] = [];

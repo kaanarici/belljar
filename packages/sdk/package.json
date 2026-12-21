@@ -5,7 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./secrets": "./src/session-secrets.ts"
+    "./secrets": "./src/secrets-public.ts"
   },
   "dependencies": {
     "@belljar/bridge": "workspace:*",

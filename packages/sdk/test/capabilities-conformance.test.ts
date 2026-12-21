@@ -351,10 +351,7 @@ describe("session capabilities match real behavior (real Chrome)", () => {
       // CLI and MCP narrow the same rules to what their commands and tools invoke, never past the SDK.
       if (!declaredCaps) throw new Error("no session reported capabilities");
       for (const surface of ["cli", "mcp"] as const) {
-        const secretTripwire =
-          declaredCaps.features.secrets.supported ||
-          declaredCaps.features.secrets.reason !== "secret_tripwire_unwired";
-        const narrowed = describeSessionCapabilities({ ...declaredCaps, secretTripwire, surface });
+        const narrowed = describeSessionCapabilities({ ...declaredCaps, surface });
         const overclaimed = SESSION_FEATURES.filter((f) => narrowed.features[f].supported && !working.has(f));
         expect(`${surface}: ${overclaimed.join(",")}`).toBe(`${surface}: `);
       }

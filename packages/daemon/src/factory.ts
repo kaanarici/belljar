@@ -149,6 +149,8 @@ function hostBackend(
             getVault: (leaseId) => provider.getLeaseSecretVault(leaseId),
             register: (leaseId, generation, request, principalId) =>
               provider.registerLeaseSecret(leaseId, generation, request, principalId),
+            registerWithRestore: (leaseId, generation, request, principalId) =>
+              provider.registerLeaseSecretWithRestore(leaseId, generation, request, principalId),
             list: (leaseId, generation) => provider.listLeaseSecrets(leaseId, generation),
             delete: (leaseId, generation, name) => provider.deleteLeaseSecret(leaseId, generation, name),
             clear: (leaseId) => provider.clearLeaseSecrets(leaseId),

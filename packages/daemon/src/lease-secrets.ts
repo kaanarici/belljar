@@ -57,22 +57,23 @@ function run<T>(fn: () => T): T {
   }
 }
 
-/** Arms Fetch and socket guards before the caller is told the secret is live; rolls back if they fail. */
-async function armGuards(
-  managed: ManagedLease,
-  secrets: DaemonLeaseSecretsBackend,
-  leaseId: string,
-  generation: number,
-  name: string,
-): Promise<void> {
+/** Arms Fetch and socket guards before the caller is told the secret is live; rolls back cleanly if they fail. */
+async function armGuards(managed: ManagedLease, commit: () => void, rollback: () => void): Promise<void> {
   const control = managed.control as { ensureSecretGuardsArmed?: () => Promise<void> } | undefined;
   try {
     await control?.ensureSecretGuardsArmed?.();
+    commit();
   } catch (error) {
     debuglog("belljar")(
       `lease-secrets: guards failed to arm: ${error instanceof Error ? error.name : "error"}`,
     );
-    run(() => secrets.delete(leaseId, generation, name));
+    try {
+      rollback();
+    } catch (rollbackError) {
+      debuglog("belljar")(
+        `lease-secrets: rollback failed: ${rollbackError instanceof Error ? rollbackError.name : "error"}`,
+      );
+    }
     throw new DaemonHttpError(503, "service_unavailable", "secret_guards_unavailable", 250, {
       retryable: true,
     });
@@ -95,10 +96,22 @@ async function registerSecret(
   if (generation !== manager.generationOf(rechecked.managed)) {
     throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
   }
-  const handle: SecretHandle = run(() =>
-    secrets.register(leaseId, generation, decoded.value, managed.principalId),
+  const tx = run(() =>
+    secrets.registerWithRestore
+      ? secrets.registerWithRestore(leaseId, generation, decoded.value, managed.principalId)
+      : (() => {
+          const handle = secrets.register(leaseId, generation, decoded.value, managed.principalId);
+          return {
+            handle,
+            commit: () => {},
+            rollback: () => {
+              secrets.delete(leaseId, generation, handle.name);
+            },
+          };
+        })(),
   );
-  await armGuards(rechecked.managed, secrets, leaseId, generation, handle.name);
+  const handle: SecretHandle = tx.handle;
+  await armGuards(rechecked.managed, tx.commit, tx.rollback);
   manager.audit?.record({
     event: "secret.registered",
     principalId: managed.principalId,

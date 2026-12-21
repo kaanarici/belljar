@@ -3,10 +3,12 @@
 // RFC 6238 TOTP fills, proxy-side blind header/cookie injection, exfil blocking, audit/journal zero-plaintext,
 // and 0600 manifest + 1Password op:// reference preloading.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,6 +40,56 @@ function rfc6238Totp(key: Uint8Array, timeMs: number): string {
   return String(binary % 1_000_000).padStart(6, "0");
 }
 
+function generateLoopbackTlsCert(dir: string) {
+  const run = (args: string[]) => {
+    const res = spawnSync("openssl", args, { encoding: "utf8" });
+    if (res.status !== 0) throw new Error(`openssl failed: ${res.stderr || res.stdout}`);
+  };
+  const p = (name: string) => join(dir, name);
+  writeFileSync(p("srv.ext"), "basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\n");
+  run(["genrsa", "-out", p("ca.key"), "2048"]);
+  run([
+    "req",
+    "-x509",
+    "-new",
+    "-nodes",
+    "-key",
+    p("ca.key"),
+    "-sha256",
+    "-days",
+    "2",
+    "-subj",
+    "/CN=Belljar P3 E2E CA",
+    "-out",
+    p("ca.pem"),
+  ]);
+  run(["genrsa", "-out", p("srv.key"), "2048"]);
+  run(["req", "-new", "-key", p("srv.key"), "-subj", "/CN=127.0.0.1", "-out", p("srv.csr")]);
+  run([
+    "x509",
+    "-req",
+    "-in",
+    p("srv.csr"),
+    "-CA",
+    p("ca.pem"),
+    "-CAkey",
+    p("ca.key"),
+    "-CAcreateserial",
+    "-out",
+    p("srv.pem"),
+    "-days",
+    "2",
+    "-sha256",
+    "-extfile",
+    p("srv.ext"),
+  ]);
+  return {
+    caPem: readFileSync(p("ca.pem"), "utf8"),
+    key: readFileSync(p("srv.key"), "utf8"),
+    cert: readFileSync(p("srv.pem"), "utf8"),
+  };
+}
+
 function validTotpNow(): Set<string> {
   const now = Date.now();
   return new Set([rfc6238Totp(TOTP_KEY, now - 30_000), rfc6238Totp(TOTP_KEY, now)]);
@@ -59,7 +111,10 @@ async function startSiteFixture(label: string, otherOriginRef: () => string): Pr
         body,
       });
       if (url.pathname === "/api/me") {
-        res.writeHead(200, { "content-type": "application/json" });
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "access-control-allow-origin": "*",
+        });
         res.end(
           JSON.stringify({
             site: label,
@@ -284,11 +339,131 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
       expect(wrongOriginFill.ok).toBe(false);
       expect(wrongOriginFill.evidence?.reason).toBe("secret_origin_refused");
 
+      // Cross-origin CSRF negative test: hostile page on siteB fetches siteA/api/me -> siteA MUST NOT get blind auth!
+      siteA.requests.length = 0;
+      const csrfCheck = await sessionA.act({
+        op: "eval",
+        fn: `async () => (await fetch(${JSON.stringify(`${siteA.origin}/api/me`)})).json()`,
+      });
+      expect(csrfCheck.value).toMatchObject({ site: "SiteA", hasAuth: false, hasBlindCookie: false });
+      const csrfHit = siteA.requests.find((r) => r.path === "/api/me");
+      expect(csrfHit?.headers.authorization).toBeUndefined();
+      expect(csrfHit?.headers.cookie ?? "").not.toContain(cookieVal);
+
       await sessionA.close();
       await sessionB.close();
     } finally {
       await browser.close();
       for (const pid of pidsBefore) expect(isProcessAlive(pid)).toBe(false);
+    }
+  }, 60_000);
+
+  test("local SDK over HTTPS: CDP Fetch blind custom header + cookie, custom header scrubbing, and wss:// refusal", async () => {
+    const certs = generateLoopbackTlsCert(workDir);
+    const httpsReqs: Array<{ path: string; headers: http.IncomingHttpHeaders }> = [];
+    const customToken = "tok_https_cdp_custom_991122";
+    const httpsCookie = "https_blind_cookie_443322";
+    const tlsChain = `${certs.cert}\n${certs.caPem}`;
+    const srv = https.createServer({ key: certs.key, cert: tlsChain }, (req, res) => {
+      const url = new URL(req.url ?? "/", "https://127.0.0.1");
+      httpsReqs.push({ path: url.pathname, headers: { ...req.headers } });
+      if (url.pathname === "/api/echo") {
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "x-custom-echo": customToken,
+        });
+        res.end(
+          JSON.stringify({
+            hasCustomHeader: req.headers["x-custom-auth"] === `Token ${customToken}`,
+            hasCookie: (req.headers.cookie ?? "").includes(`https_sid=${httpsCookie}`),
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<!doctype html><html><body><h1>HTTPS Blind</h1></body></html>");
+    });
+    let wsUpgrades = 0;
+    srv.on("upgrade", (_req, socket) => {
+      wsUpgrades += 1;
+      socket.destroy();
+    });
+    srv.listen(0, "127.0.0.1");
+    await once(srv, "listening");
+    const httpsOrigin = `https://127.0.0.1:${(srv.address() as net.AddressInfo).port}`;
+
+    // Second HTTPS server to verify wss:// to an unshared origin is blocked while blind-only secrets are active.
+    const otherHttps = https.createServer({ key: certs.key, cert: tlsChain }, (_req, res) => {
+      res.writeHead(200).end("ok");
+    });
+    let otherWsUpgrades = 0;
+    otherHttps.on("upgrade", (_req, socket) => {
+      otherWsUpgrades += 1;
+      socket.destroy();
+    });
+    otherHttps.listen(0, "127.0.0.1");
+    await once(otherHttps, "listening");
+    const otherHttpsOrigin = `https://127.0.0.1:${(otherHttps.address() as net.AddressInfo).port}`;
+
+    const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 2, caBundlePem: certs.caPem });
+    const pids = new Set<number>();
+    try {
+      const session = await browser.open({
+        allow: [httpsOrigin, otherHttpsOrigin],
+        egressPolicy: { allowLoopbackOrigins: [httpsOrigin, otherHttpsOrigin] },
+      });
+      for (const pid of browser.liveTrackedPids) pids.add(pid);
+
+      await session.registerSecret("https_custom", customToken, {
+        allowedOrigins: [httpsOrigin],
+        inject: { target: { kind: "header", name: "X-Custom-Auth", prefix: "Token " } },
+      });
+      await session.registerSecret("https_cookie", httpsCookie, {
+        allowedOrigins: [httpsOrigin],
+        inject: { target: { kind: "cookie", name: "https_sid" } },
+      });
+
+      await session.goto(`${httpsOrigin}/`);
+      // Same-origin fetch over HTTPS: CDP Fetch injects both custom header and cookie.
+      const apiRes = await session.act(
+        { op: "eval", fn: 'async () => (await fetch("/api/echo")).json()' },
+        { throwOnRefusal: true },
+      );
+      expect(apiRes.value).toEqual({ hasCustomHeader: true, hasCookie: true });
+      const apiHit = httpsReqs.find((r) => r.path === "/api/echo");
+      expect(apiHit?.headers["x-custom-auth"]).toBe(`Token ${customToken}`);
+      expect(apiHit?.headers.cookie).toContain(`https_sid=${httpsCookie}`);
+
+      // Custom non-Authorization header/cookie values MUST NEVER leak into network receipts or apiExchanges!
+      const leakedDump = JSON.stringify({
+        receipts: session.receipts(),
+        exchanges: session.apiExchanges(),
+      });
+      expect(leakedDump).not.toContain(customToken);
+      expect(leakedDump).not.toContain(httpsCookie);
+
+      // wss:// to another origin is refused while blind-only secret is registered.
+      const wsAttempt = await session.act({
+        op: "eval",
+        fn: `() => new Promise((resolve) => {
+          try {
+            const ws = new WebSocket(${JSON.stringify(`${otherHttpsOrigin.replace("https:", "wss:")}/ws`)});
+            ws.onopen = () => resolve("opened");
+            ws.onerror = () => resolve("blocked");
+            ws.onclose = () => resolve("blocked");
+          } catch { resolve("blocked"); }
+        })`,
+      });
+      expect(wsAttempt.value).toBe("blocked");
+      expect(otherWsUpgrades).toBe(0);
+      expect(wsUpgrades).toBe(0);
+
+      await session.close();
+    } finally {
+      await browser.close();
+      await new Promise((r) => srv.close(r));
+      await new Promise((r) => otherHttps.close(r));
+      for (const pid of pids) expect(isProcessAlive(pid)).toBe(false);
     }
   }, 60_000);
 

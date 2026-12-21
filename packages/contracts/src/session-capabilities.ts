@@ -59,6 +59,8 @@ export interface SessionCapabilities {
   readonly capability: ControlCapability;
   /** Egress policy `readOnly`: only GET/HEAD/OPTIONS leave the browser. */
   readonly readOnly: boolean;
+  /** True when the egress path scans with a wired secret vault (preserved when narrowing by surface). */
+  readonly secretTripwire?: boolean;
   readonly features: { readonly [F in SessionFeature]: SessionFeatureSupport };
 }
 
@@ -89,8 +91,8 @@ function unavailableReason(
     if (input.role === "observer") return "observer_role";
     if (input.capability === "read") return "read_capability";
   }
-  if (remote && rule.includes("f") && input.capability !== "full") return "full_capability_required";
   if (feature === "secrets" && !input.secretTripwire) return "secret_tripwire_unwired";
+  if (remote && rule.includes("f") && input.capability !== "full") return "full_capability_required";
   return undefined;
 }
 
@@ -106,12 +108,17 @@ export function describeSessionCapabilities(input: SessionCapabilityInput): Sess
     role: input.role,
     capability: input.capability,
     readOnly: input.readOnly === true,
+    ...(input.secretTripwire !== undefined ? { secretTripwire: input.secretTripwire } : {}),
     features,
   };
 }
 
 /** Compact form for agent-facing metadata: every feature not listed in `unsupported` is supported. */
-export function summarizeSessionCapabilities({ features, ...mode }: SessionCapabilities) {
+export function summarizeSessionCapabilities({
+  features,
+  secretTripwire: _secretTripwire,
+  ...mode
+}: SessionCapabilities) {
   const unsupported = Object.fromEntries(
     Object.entries(features).flatMap(([f, s]) => (s.supported ? [] : [[f, s.reason]])),
   ) as Partial<Record<SessionFeature, SessionFeatureUnavailableReason>>;

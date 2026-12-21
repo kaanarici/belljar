@@ -86,7 +86,17 @@ function mapRemoteSecretError(error: unknown, leaseId: string, generation: numbe
   return error;
 }
 
-function createRemoteSecretBackend(control: RemoteBrowserControl): SessionSecretBackend {
+function assertSessionPrincipal(requested: string | undefined, sessionPrincipalId: string): void {
+  if (requested === undefined) return;
+  if (requested.trim() !== sessionPrincipalId) {
+    throw new SecretVaultError(
+      "invalid_secret",
+      "session secrets are bound to the session principal and cannot target another principalId",
+    );
+  }
+}
+
+function createRemoteSecretBackend(control: RemoteBrowserControl, principalId: string): SessionSecretBackend {
   const call = async <T>(
     subPath: string,
     init: { method: "GET" | "POST" | "DELETE"; body?: unknown; ifMatch?: boolean },
@@ -108,6 +118,7 @@ function createRemoteSecretBackend(control: RemoteBrowserControl): SessionSecret
   };
   return {
     register(name, value, options) {
+      assertSessionPrincipal(options.principalId, principalId);
       const body: RegisterLeaseSecretRequest = {
         name,
         value,
@@ -159,7 +170,9 @@ export function createSessionSecretBackend(params: {
   readonly secretTripwireWired: boolean;
 }): SessionSecretBackend {
   const { control, lease, localProvider, browserVault, secretTripwireWired } = params;
-  if (control instanceof RemoteBrowserControl) return createRemoteSecretBackend(control);
+  if (control instanceof RemoteBrowserControl) {
+    return createRemoteSecretBackend(control, lease.principalId);
+  }
   const principalId = lease.principalId;
   const ensureGuards = () =>
     (control as { ensureSecretGuardsArmed?: () => Promise<void> }).ensureSecretGuardsArmed?.();
@@ -180,7 +193,7 @@ export function createSessionSecretBackend(params: {
           "secret handles need the exfiltration tripwire: use the built-in local provider, or pass the provider's vault as createBrowser({ secretVault })",
         );
       }
-      const scopedPrincipal = options.principalId ?? principalId;
+      assertSessionPrincipal(options.principalId, principalId);
       const req: RegisterLeaseSecretRequest = {
         name,
         value,
@@ -190,17 +203,23 @@ export function createSessionSecretBackend(params: {
         ...(options.inject !== undefined ? { inject: options.inject } : {}),
         ...(options.allowDomFill !== undefined ? { allowDomFill: options.allowDomFill } : {}),
       };
-      const handle = localProvider
-        ? localProvider.registerLeaseSecret(lease.leaseId, lease.generation, req, scopedPrincipal)
-        : browserVault.register(name, value, { ...options, principalId: scopedPrincipal });
+      if (!localProvider) {
+        const existing = browserVault.list().find((h) => h.name === name);
+        if (existing && existing.principalId !== principalId) {
+          throw new SecretVaultError("invalid_secret", `${name} is owned by another scope`);
+        }
+      }
+      const tx = localProvider
+        ? localProvider.registerLeaseSecretWithRestore(lease.leaseId, lease.generation, req, principalId)
+        : browserVault.registerWithRestore(name, value, { ...options, principalId });
       try {
         await ensureGuards();
+        tx.commit();
       } catch (error) {
-        if (localProvider) localProvider.deleteLeaseSecret(lease.leaseId, lease.generation, handle.name);
-        else browserVault.delete(handle.name);
+        tx.rollback();
         throw error;
       }
-      return handle;
+      return tx.handle;
     },
     async list() {
       const leaseHandles = localProvider
@@ -213,9 +232,21 @@ export function createSessionSecretBackend(params: {
       if (!isValidSecretName(name)) {
         throw new SecretVaultError("invalid_secret", "name must be 1-64 chars of [A-Za-z0-9_.-]");
       }
-      return localProvider
-        ? localProvider.deleteLeaseSecret(lease.leaseId, lease.generation, name)
-        : browserVault.delete(name);
+      if (localProvider) {
+        const deleted = localProvider.deleteLeaseSecret(lease.leaseId, lease.generation, name);
+        if (!deleted && browserVault.getHandle(name, principalId)) {
+          throw new SecretVaultError(
+            "invalid_secret",
+            `${name} is registered on the browser vault; call browser.deleteSecret(${JSON.stringify(name)}) instead`,
+          );
+        }
+        return deleted;
+      }
+      const existing = browserVault.list().find((h) => h.name === name);
+      if (existing && existing.principalId !== principalId) {
+        throw new SecretVaultError("invalid_secret", `${name} is owned by another scope`);
+      }
+      return existing ? browserVault.delete(name) : false;
     },
   };
 }

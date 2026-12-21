@@ -68,6 +68,12 @@ export function openTool(reg: McpRegistry.SessionRegistry): ToolDef {
         engineLabel: str(
           "Optional custom engine slot label ([A-Za-z0-9][A-Za-z0-9._-]{0,63}) for fleet/daemon affinity",
         ),
+        secrets: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional subset of operator-preloaded secret handle names to bind to this session; defaults to secrets overlapping allow",
+        },
         maxBytes: integer(1, undefined, "Egress byte budget for the session"),
         ttlMs: integer(
           1_000,

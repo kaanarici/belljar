@@ -2,6 +2,47 @@
 import { debuglog } from "node:util";
 import type { CapturedApiExchange } from "@belljar/contracts";
 
+/** Internal per-exchange metadata kept off the public `CapturedApiExchange` wire type. */
+export interface ExchangeMeta {
+  seq: number;
+  resourceType: string;
+  startedAtMs: number;
+}
+
+export type CapturedExchangeMeta = ExchangeMeta;
+
+/** A captured exchange tagged with the CDP resource type of the request that produced it. */
+export type ObservedApiExchange = CapturedApiExchange & { resourceType: string };
+export interface ExchangeSlice {
+  readonly exchanges: CapturedApiExchange[];
+  readonly nextCursor: number;
+  readonly dropped: number;
+}
+
+/** Synchronous request lifecycle view for positive-evidence settlement (includes in-flight and failed). */
+export interface ObservedRequestOutcome {
+  readonly seq: number;
+  readonly requestId: string;
+  readonly method: string;
+  readonly url: string;
+  readonly origin: string;
+  readonly pathname: string;
+  readonly resourceType: string;
+  readonly frameId?: string;
+  readonly initiatorSig?: string;
+  readonly isAmbient: boolean;
+  readonly startedAtMs: number;
+  readonly isApiCandidate: boolean;
+  readonly isStreaming: boolean;
+  readonly isSettleIgnored: boolean;
+  readonly status?: number;
+  readonly finished: boolean;
+  readonly failed: boolean;
+  readonly canceled: boolean;
+  readonly errorText?: string;
+  readonly completedAtMs?: number;
+}
+
 export function tryParseJson(raw: string): { ok: true; value: unknown } | { ok: false } {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: false };

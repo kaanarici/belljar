@@ -132,15 +132,9 @@ export {
 } from "./session-open.ts";
 export {
   type BlindInjectionTarget,
-  type DeleteLeaseSecretReply,
   type FillSecretOptions,
   isOnePasswordRef,
-  type ListLeaseSecretsReply,
   loadSecretManifest,
-  ONEPASSWORD_DEFAULT_TIMEOUT_MS,
-  type RegisterLeaseSecretRequest,
-  type ResolveOnePasswordOptions,
-  type ResolveSecretEntriesOptions,
   resolveOnePasswordRef,
   resolveSecretEntries,
   type SecretInjectionRule,

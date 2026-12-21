@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Zero-Chrome unit tests for 1Password `op://` reference resolution and secret manifest loading.
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAX_SECRET_VALUE_BYTES, MAX_SECRETS_PER_LEASE, SecretVaultError } from "@belljar/contracts/secrets";
+import { SecretVault } from "@belljar/engine";
+import { CapturedTraffic } from "../src/captured-traffic.ts";
 import {
   isOnePasswordRef,
   loadSecretManifest,
@@ -376,8 +378,76 @@ describe("loadSecretManifest", () => {
       writeFileSync(extraKeyPath, JSON.stringify({ secrets: [], extra: 1 }), { mode: 0o600 });
       chmodSync(extraKeyPath, 0o600);
       await expectVaultError(loadSecretManifest(extraKeyPath), "invalid_secret");
+
+      // Symlink refusal (O_NOFOLLOW) prevents TOCTOU swap attacks.
+      if (process.platform !== "win32") {
+        const linkPath = join(dir, "link.json");
+        symlinkSync(validPath, linkPath);
+        await expectVaultError(loadSecretManifest(linkPath), "invalid_secret");
+      }
+
+      // Oversized manifests (> 1 MiB) are refused before JSON parsing.
+      const hugePath = join(dir, "huge.json");
+      writeFileSync(hugePath, `{"secrets":[{"pad":"${"a".repeat(1_050_000)}"}]}`, { mode: 0o600 });
+      chmodSync(hugePath, 0o600);
+      const hugeErr = await expectVaultError(loadSecretManifest(hugePath), "invalid_secret");
+      expect(hugeErr.message).toContain("exceeds");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("manifest env map stays separate from op subprocess opEnv", async () => {
+    const seenOpEnvs: Array<Readonly<Record<string, string | undefined>> | undefined> = [];
+    const entries = await resolveSecretEntries(
+      [
+        { name: "env_sec", allowedOrigins: ["https://a.example"], env: "ONLY_FOR_MANIFEST" },
+        { name: "op_sec", allowedOrigins: ["https://a.example"], valueRef: "op://Vault/Item/field" },
+      ],
+      {
+        env: { ONLY_FOR_MANIFEST: "manifest-val-123" },
+        opEnv: { PATH: "/usr/bin", OP_SERVICE_ACCOUNT_TOKEN: "ops_token" },
+        execOp: async (_args, opts) => {
+          seenOpEnvs.push(opts.env);
+          return "op-resolved-123";
+        },
+      },
+    );
+    expect(entries.map((e) => e.value)).toEqual(["manifest-val-123", "op-resolved-123"]);
+    expect(seenOpEnvs).toEqual([{ PATH: "/usr/bin", OP_SERVICE_ACCOUNT_TOKEN: "ops_token" }]);
+  });
+
+  test("CapturedTraffic scrubs vault secrets from stored exchanges and custom headers", () => {
+    const api = "https://api.example.test";
+    const vault = new SecretVault();
+    const secretVal = "custom-hdr-secret-778899";
+    vault.register("CUSTOM", secretVal, {
+      allowedOrigins: [api],
+      inject: { target: { kind: "header", name: "X-Custom-Auth", prefix: "Token " } },
+    });
+    const traffic = new CapturedTraffic({ secretVault: vault });
+    traffic.pushExchange(
+      {
+        requestId: "r1",
+        method: "GET",
+        url: `${api}/echo?v=${secretVal}`,
+        origin: api,
+        pathname: "/echo",
+        queryParams: { v: secretVal },
+        status: 200,
+        contentType: "application/json",
+        requestHeaders: { "x-custom-auth": `Token ${secretVal}` },
+        responseHeaders: { "x-echo-back": secretVal },
+        responseBody: { echoed: secretVal },
+        responseBytes: 32,
+        durationMs: 5,
+        authRequired: false,
+        capturedAtMs: Date.now(),
+      },
+      { seq: 1, resourceType: "fetch", startedAtMs: Date.now() },
+    );
+    const dumped = JSON.stringify(traffic.sliceExchanges(0));
+    expect(dumped).not.toContain(secretVal);
+    expect(dumped).toContain("[REDACTED:CUSTOM]");
   });
 });

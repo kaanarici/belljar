@@ -365,4 +365,3 @@ export {
   type WatchSnapshotSource,
   watchSession,
 } from "@belljar/runtime";
-export * from "./sdk-local-exports.ts";

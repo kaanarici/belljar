@@ -206,43 +206,31 @@ export class BrowserSession {
     return this.#actions.run(steps, options);
   }
 
-  registerSecret(
-    name: string,
-    value: string,
-    options: Contracts.RegisterSecretOptions,
-  ): Promise<Contracts.SecretHandle> {
+  readonly registerSecret = (name: string, value: string, options: Contracts.RegisterSecretOptions) => {
     this.#access.assertOpen();
     if (!this.#lineage.secrets) throw new Error("Session secret backend unavailable");
     return this.#lineage.secrets.register(name, value, options);
-  }
-  listSecrets(): Promise<Contracts.SecretHandle[]> {
+  };
+  readonly listSecrets = () => {
     this.#access.assertOpen();
-    return this.#lineage.secrets ? this.#lineage.secrets.list() : Promise.resolve([]);
-  }
-  deleteSecret(name: string): Promise<boolean> {
+    return this.#lineage.secrets?.list() ?? Promise.resolve([]);
+  };
+  readonly deleteSecret = (name: string) => {
     this.#access.assertOpen();
-    return this.#lineage.secrets ? this.#lineage.secrets.delete(name) : Promise.resolve(false);
-  }
-  fillSecret(
-    target: Contracts.ActionTarget,
-    secretName: string,
-    options?: FillSecretOptions,
-  ): Promise<Contracts.ActReceipt> {
-    return fillSessionSecret((s, o) => this.act(s, o), target, secretName, options);
-  }
-  fillTotp(
-    target: Contracts.ActionTarget,
-    secretName: string,
-    options?: FillSecretOptions,
-  ): Promise<Contracts.ActReceipt> {
-    return fillSessionTotp(
+    return this.#lineage.secrets?.delete(name) ?? Promise.resolve(false);
+  };
+  readonly fillSecret = (target: Contracts.ActionTarget, secretName: string, options?: FillSecretOptions) =>
+    fillSessionSecret((s, o) => this.act(s, o), target, secretName, options);
+  readonly fillTotp = (target: Contracts.ActionTarget, secretName: string, options?: FillSecretOptions) =>
+    fillSessionTotp(
       () => this.listSecrets(),
       (s, o) => this.act(s, o),
       target,
       secretName,
       options,
     );
-  }
+
+  /** With hooks registered, script page ops go through this session's hooked `goto`/`act`/`run`. */
   script<T = unknown>(code: string, options?: Contracts.ScriptOptions): Promise<Contracts.ScriptResult<T>> {
     return this.#actions.script<T>(code, options);
   }
@@ -284,6 +272,7 @@ export class BrowserSession {
     await this.#actions.ready();
     return this.#runtime.switchTab(targetId);
   }
+  /** Closes a tab; refuses the last one (`TabError` "last_tab"). */
   async closeTab(targetId: string): Promise<void> {
     await this.#actions.ready();
     return this.#runtime.closeTab(targetId);
@@ -381,18 +370,22 @@ export class BrowserSession {
     return this.#runtime.downloads();
   }
 
+  /** Files this session downloaded, each with bytes and SHA-256; same-name downloads stay separate. */
   async listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
     this.#access.assertOpen();
     return this.#runtime.listDownloads();
   }
+  /** One download (on-disk or unique suggested filename): its bytes, or with `destPath` the saved path. */
   async downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
     this.#access.assertOpen();
     return this.#runtime.downloadFile(filename, destPath);
   }
+  /** Stages bytes or a local file (up to 100 MiB) where `upload` steps can read it, at the receipt's `path`. */
   async uploadFile(filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt> {
     this.#access.assertOpen();
     return this.#runtime.uploadFile(filename, source);
   }
+  /** `Page.printToPDF` of the active tab, with its bytes, SHA-256 and page count. */
   async pdf(options?: Contracts.PdfOptions): Promise<Contracts.PdfResult & { data: Uint8Array }> {
     this.#access.assertOpen();
     const result = await this.#runtime.pdf(options);
@@ -415,9 +408,11 @@ export class BrowserSession {
   recordingManifest(): Contracts.RecordingManifest {
     return this.#runtime.recordingManifest();
   }
+  /** Recording manifest with per-tab spans; works on remote sessions (daemon paths are blanked). */
   recordingStatus(): Promise<Contracts.RecordingManifest> {
     return this.#runtime.recordingStatus();
   }
+  /** H.264 MP4 of one tab (`tabId`) or the whole session at `destPath`, after `stopRecording()`. */
   exportRecordingVideo(
     destPath: string,
     options?: Contracts.RecordingVideoOptions,

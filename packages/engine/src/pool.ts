@@ -357,26 +357,25 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
   }
 
   /** The lease's vault layered over the provider vault, for the runtime that fills secrets. */
-  getLeaseSecretVault(leaseId: string): SecretVaultLike | undefined {
-    return LeaseSecrets.getLeaseSecretVault(this.custody, leaseId, this.slots.secretVault);
-  }
-  registerLeaseSecret(
+  readonly getLeaseSecretVault = (leaseId: string): SecretVaultLike | undefined =>
+    LeaseSecrets.getLeaseSecretVault(this.custody, leaseId, this.slots.secretVault);
+  readonly registerLeaseSecret = (
     leaseId: string,
     generation: number,
     request: RegisterLeaseSecretRequest,
     principalId?: string,
-  ) {
-    return LeaseSecrets.registerLeaseSecret(this.custody, leaseId, generation, request, principalId);
-  }
-  listLeaseSecrets(leaseId: string, generation: number): Contracts.SecretHandle[] {
-    return LeaseSecrets.listLeaseSecrets(this.custody, leaseId, generation);
-  }
-  deleteLeaseSecret(leaseId: string, generation: number, name: string): boolean {
-    return LeaseSecrets.deleteLeaseSecret(this.custody, leaseId, generation, name);
-  }
-  clearLeaseSecrets(leaseId: string): void {
-    LeaseSecrets.clearLeaseSecrets(this.custody, leaseId);
-  }
+  ) => LeaseSecrets.registerLeaseSecret(this.custody, leaseId, generation, request, principalId);
+  readonly registerLeaseSecretWithRestore = (
+    leaseId: string,
+    generation: number,
+    request: RegisterLeaseSecretRequest,
+    principalId?: string,
+  ) => LeaseSecrets.registerLeaseSecretWithRestore(this.custody, leaseId, generation, request, principalId);
+  readonly listLeaseSecrets = (leaseId: string, generation: number) =>
+    LeaseSecrets.listLeaseSecrets(this.custody, leaseId, generation);
+  readonly deleteLeaseSecret = (leaseId: string, generation: number, name: string) =>
+    LeaseSecrets.deleteLeaseSecret(this.custody, leaseId, generation, name);
+  readonly clearLeaseSecrets = (leaseId: string) => LeaseSecrets.clearLeaseSecrets(this.custody, leaseId);
 
   end(
     leaseId: string,

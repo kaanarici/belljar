@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Lease-scoped secret wire types and strict fail-closed decoders (`@belljar/contracts/secrets`).
+
+import { isLoopbackHost } from "./http-security.ts";
 import { checkAllowedKeys, type DecodeResult, fail, isIntIn, isPlainObject } from "./http-types.ts";
 import {
   type BlindInjectionTarget,
@@ -48,10 +50,12 @@ export const HTTP_METHOD_RE = /^[A-Z]{2,16}$/;
 export const FORBIDDEN_INJECT_HEADER_RE =
   /^(?::.*|host|connection|content-length|transfer-encoding|keep-alive|upgrade|te|trailer|proxy-.*|cookie|set-cookie|origin|referer|sec-.*)$/i;
 
+const ENCODED_PATH_TRICK_RE = /%(?:2e|2f|5c)/i;
+
 function hasForbiddenHeaderChars(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
-    if ((code <= 0x1f && code !== 0x09) || code === 0x7f) return true;
+    if (code !== 0x09 && (code < 0x20 || code > 0x7e)) return true;
   }
   return false;
 }
@@ -59,7 +63,7 @@ function hasForbiddenHeaderChars(value: string): boolean {
 function hasForbiddenCookieValueChars(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f || code === 0x3b || code === 0x2c || code === 0x5c || code === 0x22) {
+    if (code < 0x21 || code > 0x7e || code === 0x3b || code === 0x2c || code === 0x5c || code === 0x22) {
       return true;
     }
   }
@@ -149,7 +153,7 @@ function normalizePathPrefix(raw: unknown): string | null {
   if (!raw.startsWith("/") || hasControlChars(raw) || raw.includes("?") || raw.includes("#")) {
     return null;
   }
-  if (raw.includes("\\")) return null;
+  if (raw.includes("\\") || raw.includes("//") || ENCODED_PATH_TRICK_RE.test(raw)) return null;
   const segments = raw.split("/");
   if (segments.some((seg) => seg === "." || seg === "..")) return null;
   return raw.length > 1 && raw.endsWith("/") ? raw.slice(0, -1) : raw;
@@ -215,9 +219,30 @@ export function validateBlindInjectValue(value: string, target: BlindInjectionTa
 
 function canonicalOrigin(raw: unknown): string | null {
   if (typeof raw !== "string" || raw.includes("*")) return null;
-  const parsed = URL.parse(raw);
+  const trimmed = raw.endsWith("/") ? raw.slice(0, -1) : raw;
+  const parsed = URL.parse(trimmed);
   if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.pathname !== "/" || parsed.search || parsed.hash) return null;
+  if (
+    parsed.origin !==
+    trimmed
+      .toLowerCase()
+      .replace(/:(80|443)$/, (m, port) =>
+        (parsed.protocol === "http:" && port === "80") || (parsed.protocol === "https:" && port === "443")
+          ? ""
+          : m,
+      )
+  ) {
+    return null;
+  }
   return parsed.origin;
+}
+
+function isInsecureBlindOrigin(origin: string): boolean {
+  const parsed = URL.parse(origin);
+  if (!parsed || parsed.protocol === "https:") return false;
+  return !isLoopbackHost(parsed.hostname);
 }
 
 /** Strict wire decoder for `POST /v1/leases/:id/secrets` and manifest validation. */
@@ -256,6 +281,7 @@ export function decodeRegisterLeaseSecretRequest(raw: unknown): DecodeResult<Reg
   let inject: SecretInjectionRule | undefined;
   if (raw.inject !== undefined) {
     if (raw.type === "totp") return fail("totp_cannot_blind_inject");
+    if (allowedOrigins.some(isInsecureBlindOrigin)) return fail("invalid_inject_insecure_origin");
     const rule = validateSecretInjectionRule(raw.inject);
     if (!rule.ok) return rule;
     const badVal = validateBlindInjectValue(raw.value, rule.value.target);

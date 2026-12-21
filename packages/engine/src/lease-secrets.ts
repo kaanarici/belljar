@@ -3,7 +3,12 @@
 import type * as Contracts from "@belljar/contracts";
 import { SecretVaultError, StaleGenerationError } from "@belljar/contracts";
 import { MAX_SECRETS_PER_LEASE, type RegisterLeaseSecretRequest } from "@belljar/contracts/secrets";
-import { composeSecretVaults, type SecretVault, type SecretVaultLike } from "./egress.ts";
+import {
+  composeSecretVaults,
+  type SecretRegistrationTx,
+  type SecretVault,
+  type SecretVaultLike,
+} from "./egress.ts";
 import type { ActiveLeaseRecord } from "./slot-binding.ts";
 
 type Custody = { readonly leases: ReadonlyMap<string, ActiveLeaseRecord> };
@@ -36,14 +41,14 @@ export function getLeaseSecretVault(
   return lease && providerVault ? composeSecretVaults(providerVault, lease) : (lease ?? providerVault);
 }
 
-/** Registers (or replaces) a lease secret, refusing a new name once the lease holds the maximum. */
-export function registerLeaseSecret(
+/** Registers (or replaces) a lease secret and returns a commit/rollback handle for async guard arming. */
+export function registerLeaseSecretWithRestore(
   custody: Custody,
   leaseId: string,
   generation: number,
   request: RegisterLeaseSecretRequest,
   principalId?: string,
-): Contracts.SecretHandle {
+): SecretRegistrationTx {
   const vault = leaseVault(custody, leaseId, generation);
   const replacing = vault.list().some((handle) => handle.name === request.name);
   if (!replacing && vault.size >= MAX_SECRETS_PER_LEASE) {
@@ -53,7 +58,20 @@ export function registerLeaseSecret(
     );
   }
   const { name, value, ...scope } = request;
-  return vault.register(name, value, { ...scope, ...(principalId ? { principalId } : {}) });
+  return vault.registerWithRestore(name, value, { ...scope, ...(principalId ? { principalId } : {}) });
+}
+
+/** Registers (or replaces) a lease secret, refusing a new name once the lease holds the maximum. */
+export function registerLeaseSecret(
+  custody: Custody,
+  leaseId: string,
+  generation: number,
+  request: RegisterLeaseSecretRequest,
+  principalId?: string,
+): Contracts.SecretHandle {
+  const tx = registerLeaseSecretWithRestore(custody, leaseId, generation, request, principalId);
+  tx.commit();
+  return tx.handle;
 }
 
 export function listLeaseSecrets(

@@ -249,9 +249,14 @@ export class BrokerState {
     headers: http.OutgoingHttpHeaders,
     url: URL,
     method: string,
+    requestHeaders?: http.IncomingHttpHeaders,
   ): void {
     const entries = this.activeVault()?.resolveBlindInjections(url.href, method, binding.principalId);
-    if (entries?.length) applyBlindInjectionsToHttpHeaders(headers, url, method, entries);
+    if (entries?.length) {
+      applyBlindInjectionsToHttpHeaders(headers, url, method, entries, {
+        headers: requestHeaders ?? (headers as Record<string, string | readonly string[] | undefined>),
+      });
+    }
   }
 
   #vault(): SecretVaultLike | undefined {

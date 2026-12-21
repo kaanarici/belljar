@@ -55,6 +55,7 @@ export {
   type OutboundRequest,
   parseTargetUrl,
   redactUrl,
+  type SecretRegistrationTx,
   SecretVault,
   type SecretVaultLike,
   type SelectedProxyExit,

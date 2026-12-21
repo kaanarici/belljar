@@ -1,10 +1,10 @@
 import { readSecretFile } from "@belljar/contracts";
+import type { RegisterLeaseSecretRequest } from "@belljar/contracts/secrets";
 import {
   createBrowser,
   loadSecretManifest,
   type ModelPort,
   modelFromEnv,
-  type RegisterLeaseSecretRequest,
   validateRemoteEndpointUrl,
 } from "@belljar/sdk";
 import { isLoopbackHostname, parseAllowList } from "./allow.ts";

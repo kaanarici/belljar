@@ -157,24 +157,15 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     return this.#localReads;
   }
 
-  registerGraduatedRead(
+  registerGraduatedRead = (
     plan: Contracts.GraduatedReadPlan,
     options?: GraduatedReads.RegisterGraduatedReadOptions,
-  ): Promise<Contracts.GraduatedReadPlanSummary> {
-    return this.#reads().registerGraduatedRead(plan, options);
-  }
-  listGraduatedReads(): Promise<Contracts.GraduatedReadPlanSummary[]> {
-    return this.#reads().listGraduatedReads();
-  }
-  executeGraduatedRead(
-    planId: string,
-    options?: GraduatedReads.ExecuteGraduatedReadCallOptions,
-  ): Promise<Contracts.GraduatedReadExecutionResult> {
-    return this.#reads().executeGraduatedRead(planId, options);
-  }
-  deleteGraduatedRead(planId: string): Promise<boolean> {
-    return this.#reads().deleteGraduatedRead(planId);
-  }
+  ) => this.#reads().registerGraduatedRead(plan, options);
+  listGraduatedReads = () => this.#reads().listGraduatedReads();
+  /** Runs a registered plan over plain HTTP before any lease; drift resolves to `{ ok: false, quarantine: true }`. */
+  executeGraduatedRead = (planId: string, options?: GraduatedReads.ExecuteGraduatedReadCallOptions) =>
+    this.#reads().executeGraduatedRead(planId, options);
+  deleteGraduatedRead = (planId: string) => this.#reads().deleteGraduatedRead(planId);
   async warmup(count?: number, profile: Contracts.RenderProfile = this.defaultRenderProfile): Promise<void> {
     if (!this.localProvider) return;
     await this.localProvider.warmup(profile, count);

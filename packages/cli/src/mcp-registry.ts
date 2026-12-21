@@ -12,6 +12,7 @@ import {
   summarizeSessionCapabilities,
 } from "@belljar/contracts";
 import { isValidExtensionId, MAX_EXTENSIONS_PER_LEASE } from "@belljar/contracts/extensions";
+import { isValidSecretName, type RegisterLeaseSecretRequest } from "@belljar/contracts/secrets";
 import { isValidEngineLabel } from "@belljar/contracts/stealth";
 import {
   type BelljarBrowser,
@@ -20,11 +21,16 @@ import {
   type EgressPolicy,
   type ModelPort,
   type PageSnapshot,
-  type RegisterLeaseSecretRequest,
   RemoteLeaseProvider,
   type WebMcpToolDescriptor,
 } from "@belljar/sdk";
-import { buildCliEgressPolicy, normalizeAllowOrigin, parseAllowList } from "./allow.ts";
+import {
+  buildCliEgressPolicy,
+  isLoopbackHostname,
+  normalizeAllowOrigin,
+  type ParsedAllowList,
+  parseAllowList,
+} from "./allow.ts";
 import * as Tools from "./mcp-tools.ts";
 import { closeActiveHandoff, type YieldHost } from "./mcp-yield.ts";
 
@@ -95,16 +101,9 @@ export function snapshotMeta(entry: SessionEntry, { url, title, snapshotId, node
   };
 }
 
-/** Only features some MCP tool can invoke read as supported (preserving wired secret tripwire state). */
-export const mcpCapabilities = (session: BrowserSession): SessionCapabilities => {
-  const caps = session.capabilities();
-  return describeSessionCapabilities({
-    ...caps,
-    secretTripwire:
-      caps.features.secrets.supported || caps.features.secrets.reason !== "secret_tripwire_unwired",
-    surface: "mcp",
-  });
-};
+/** Only features some MCP tool can invoke read as supported. */
+export const mcpCapabilities = (session: BrowserSession): SessionCapabilities =>
+  describeSessionCapabilities({ ...session.capabilities(), surface: "mcp" });
 
 export const expiresInMs = (entry: SessionEntry): number =>
   Math.max(0, entry.session.lease.deadlineMs - Date.now());
@@ -184,6 +183,61 @@ function parseEngineLabel(args: Tools.ToolArgs): string | undefined {
   return trimmed;
 }
 
+function secretMatchesAllow(secret: RegisterLeaseSecretRequest, allow: ParsedAllowList): boolean {
+  return secret.allowedOrigins.some((raw) => {
+    const origin = normalizeAllowOrigin(raw);
+    if (!origin || origin === "*") return false;
+    const parsed = URL.parse(origin);
+    const loopback = parsed ? isLoopbackHostname(parsed.hostname) : false;
+    return loopback
+      ? allow.allowLoopbackOrigins.includes(origin)
+      : allow.allowPublicInternet || allow.allowedOrigins.includes(origin);
+  });
+}
+
+function selectSessionSecrets(
+  preloaded: readonly RegisterLeaseSecretRequest[] | undefined,
+  allow: ParsedAllowList,
+  args: Tools.ToolArgs,
+): RegisterLeaseSecretRequest[] {
+  const requested = args.list("secrets");
+  if (!preloaded?.length) {
+    if (requested?.length) {
+      throw new Tools.ToolError(
+        `Unknown preloaded secret handle ${JSON.stringify(requested[0])} (server has no --secrets-file)`,
+        "unknown_secret",
+      );
+    }
+    return [];
+  }
+  if (requested === undefined) {
+    return preloaded.filter((secret) => secretMatchesAllow(secret, allow));
+  }
+  const byName = new Map(preloaded.map((secret) => [secret.name, secret] as const));
+  const selected: RegisterLeaseSecretRequest[] = [];
+  const seen = new Set<string>();
+  for (const raw of requested) {
+    const name = typeof raw === "string" ? raw : "";
+    if (!isValidSecretName(name)) {
+      throw new Tools.ToolError(`Invalid secrets entry: ${JSON.stringify(raw)}`);
+    }
+    if (seen.has(name)) continue;
+    const secret = byName.get(name);
+    if (!secret) {
+      throw new Tools.ToolError(`Unknown preloaded secret handle "${name}"`, "unknown_secret");
+    }
+    if (!secretMatchesAllow(secret, allow)) {
+      throw new Tools.ToolError(
+        `Secret handle "${name}" has no origin overlapping this session's allow-list`,
+        "secret_origin_refused",
+      );
+    }
+    seen.add(name);
+    selected.push(secret);
+  }
+  return selected;
+}
+
 function parseOpenSessionOptions(
   args: Tools.ToolArgs,
   allow: ReturnType<typeof parseOpenAllow>,
@@ -250,16 +304,15 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
     args: Tools.ToolArgs,
     allow: ReturnType<typeof parseOpenAllow>,
     { egressPolicy, openOptions }: ReturnType<typeof parseOpenSessionOptions>,
+    sessionSecrets: readonly RegisterLeaseSecretRequest[],
   ) => {
     browser ??= makeBrowser();
     const session = await browser.open(openOptions);
     try {
       if (closing) throw new Tools.ToolError("MCP server is shutting down", "shutting_down");
-      if (options.secrets?.length) {
-        for (const secret of options.secrets) {
-          const { name, value, ...scope } = secret;
-          await session.registerSecret(name, value, scope);
-        }
+      for (const secret of sessionSecrets) {
+        const { name, value, ...scope } = secret;
+        await session.registerSecret(name, value, scope);
       }
       const nav = await session.goto(url, { waitUntil: "load", timeoutMs: 30_000 });
       const snap = await session.snapshot({ diff: false, interactive: args.bool("interactive") });
@@ -331,6 +384,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
         throw new Tools.ToolError(`url must be an absolute http(s) URL: ${url}`);
       const allow = parseOpenAllow(args, options, ceiling);
       const parsed = parseOpenSessionOptions(args, allow, options.defaultStealth);
+      const sessionSecrets = selectSessionSecrets(options.secrets, allow, args);
       const now = Date.now();
       for (const [id, entry] of sessions)
         if (entry.session.lease.deadlineMs <= now)
@@ -343,7 +397,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
           `Session cap reached (${maxSessions}); close one with browser_close`,
           "session_cap_reached",
         );
-      const opening = openReserved(url, args, allow, parsed);
+      const opening = openReserved(url, args, allow, parsed, sessionSecrets);
       pendingOpens.add(opening);
       try {
         return await opening;

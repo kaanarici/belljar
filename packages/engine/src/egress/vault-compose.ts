@@ -79,12 +79,12 @@ export function composeSecretVaults(primary: SecretVaultLike, secondary: SecretV
       owner(name, principalId).resolveForOrigin(name, origin, principalId),
     getHandle: (name, principalId) =>
       secondary.getHandle(name, principalId) ?? primary.getHandle(name, principalId),
-    resolveBlindInjections: (url, method, principalId) =>
-      mergeByName(
-        primary.resolveBlindInjections(url, method, principalId),
-        secondary.resolveBlindInjections(url, method, principalId),
-        (e) => e.secretName,
-      ),
+    resolveBlindInjections: (url, method, principalId) => [
+      ...primary
+        .resolveBlindInjections(url, method, principalId)
+        .filter((entry) => !secondary.getHandle(entry.secretName, principalId)),
+      ...secondary.resolveBlindInjections(url, method, principalId),
+    ],
     inspectOutbound: (request) => secondary.inspectOutbound(request) ?? primary.inspectOutbound(request),
     unscannableBody: (url) => secondary.unscannableBody(url) ?? primary.unscannableBody(url),
     bodyScanner(url) {

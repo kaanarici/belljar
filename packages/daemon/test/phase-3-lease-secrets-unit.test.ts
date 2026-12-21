@@ -21,6 +21,7 @@ import {
 import { AuditService } from "@belljar/contracts/audit";
 import { MAX_SECRETS_PER_LEASE, type RegisterLeaseSecretRequest } from "@belljar/contracts/secrets";
 import { SecretVault } from "@belljar/engine";
+import { DaemonAudit } from "../src/audit-wiring.ts";
 import { startDaemon } from "../src/index.ts";
 
 const KEY_A = "belljar_sk_leasesecrets_tenant_a_0123456789";
@@ -32,7 +33,13 @@ const enc = encodeURIComponent;
 /** Synthetic host backend: real per-lease SecretVaults, optional secrets support, observable guard arming. */
 function syntheticBackend(withSecrets: boolean, nodeId: string) {
   const vaults = new Map<string, SecretVault>();
-  const calls = { cleared: [] as string[], getVault: 0, armed: 0, failArm: false };
+  const calls = {
+    cleared: [] as string[],
+    getVault: 0,
+    armed: 0,
+    failArm: false,
+    onArm: undefined as (() => Promise<void>) | undefined,
+  };
   const vaultOf = (leaseId: string, generation: number) => {
     if (generation !== 1) throw new StaleGenerationError(leaseId, generation, 1);
     const vault = vaults.get(leaseId);
@@ -45,13 +52,23 @@ function syntheticBackend(withSecrets: boolean, nodeId: string) {
       return vaults.get(leaseId);
     },
     register(leaseId: string, generation: number, request: RegisterLeaseSecretRequest, principalId: string) {
+      const tx = this.registerWithRestore(leaseId, generation, request, principalId);
+      tx.commit();
+      return tx.handle;
+    },
+    registerWithRestore(
+      leaseId: string,
+      generation: number,
+      request: RegisterLeaseSecretRequest,
+      principalId: string,
+    ) {
       const vault = vaultOf(leaseId, generation);
       const replacing = vault.list().some((h) => h.name === request.name);
       if (!replacing && vault.size >= MAX_SECRETS_PER_LEASE) {
         throw new SecretVaultError("secret_limit_exceeded", "full");
       }
       const { name, value, ...scope } = request;
-      return vault.register(name, value, { ...scope, principalId });
+      return vault.registerWithRestore(name, value, { ...scope, principalId });
     },
     list: (leaseId: string, generation: number) => vaultOf(leaseId, generation).list(),
     delete: (leaseId: string, generation: number, name: string) => vaultOf(leaseId, generation).delete(name),
@@ -103,6 +120,7 @@ function syntheticBackend(withSecrets: boolean, nodeId: string) {
           async close() {},
           async ensureSecretGuardsArmed() {
             calls.armed += 1;
+            if (calls.onArm) await calls.onArm();
             if (calls.failArm) throw new Error("arm failed");
           },
         };
@@ -340,14 +358,64 @@ describe("lease secrets routes (no Chrome)", () => {
     expect((await register(daemon.origin, lease, lease.full, secretBody("S0"))).status).toBe(201);
   });
 
-  test("a guard arming failure rolls the secret back; lease delete wipes the vault", async () => {
+  test("a guard arming failure rolls back cleanly without deleting prior or concurrent secrets; lease delete wipes the vault", async () => {
     const lease = await openLease(daemon.origin);
     withSecrets.calls.failArm = true;
     const failed = await register(daemon.origin, lease, lease.full, secretBody("ARM"));
     withSecrets.calls.failArm = false;
     expect([failed.status, await reason(failed)]).toEqual([503, "secret_guards_unavailable"]);
     expect(withSecrets.vaults.get(lease.id)?.size).toBe(0);
-    expect((await register(daemon.origin, lease, lease.full, secretBody("KEEP"))).status).toBe(201);
+
+    // Replacing an existing secret when guard arming fails restores the prior secret value.
+    expect(
+      (await register(daemon.origin, lease, lease.full, secretBody("KEEP", { value: "prior-value-111" })))
+        .status,
+    ).toBe(201);
+    withSecrets.calls.failArm = true;
+    const failedReplace = await register(
+      daemon.origin,
+      lease,
+      lease.full,
+      secretBody("KEEP", { value: "broken-value-222" }),
+    );
+    withSecrets.calls.failArm = false;
+    expect(failedReplace.status).toBe(503);
+    expect(
+      withSecrets.vaults.get(lease.id)?.resolveForOrigin("KEEP", "https://api.example.com", "tenant-a"),
+    ).toBe("prior-value-111");
+
+    // Concurrent race: req1 stalls and fails arming after req2 commits a newer value -> req2 survives.
+    let releaseFirstArm: (() => void) | undefined;
+    const firstArmEntered = new Promise<void>((res) => {
+      let count = 0;
+      withSecrets.calls.onArm = async () => {
+        count += 1;
+        if (count === 1) {
+          res();
+          await new Promise<void>((r) => {
+            releaseFirstArm = r;
+          });
+          throw new Error("slow arm failed");
+        }
+      };
+    });
+    const req1 = register(daemon.origin, lease, lease.full, secretBody("KEEP", { value: "stale-race-333" }));
+    await firstArmEntered;
+    const req2 = await register(
+      daemon.origin,
+      lease,
+      lease.full,
+      secretBody("KEEP", { value: "winner-race-444" }),
+    );
+    expect(req2.status).toBe(201);
+    releaseFirstArm?.();
+    const res1 = await req1;
+    withSecrets.calls.onArm = undefined;
+    expect(res1.status).toBe(503);
+    expect(
+      withSecrets.vaults.get(lease.id)?.resolveForOrigin("KEEP", "https://api.example.com", "tenant-a"),
+    ).toBe("winner-race-444");
+
     const del = await call(daemon.origin, `/v1/leases/${enc(lease.id)}?sync=1`, KEY_A, {
       method: "DELETE",
       headers: { "if-match": formatGenerationEtag(1) },
@@ -395,5 +463,47 @@ describe("lease secrets routes (no Chrome)", () => {
       if (existsSync(file)) expect(readFileSync(file).includes(Buffer.from(VALUE))).toBe(false);
     }
     expect(existsSync(journal)).toBe(true);
+  });
+
+  test("DaemonAudit.opSettled correlates per-step outcomes for multi-step run batches", async () => {
+    const batchAuditSvc = new AuditService({ nodeId: "node-batch" });
+    try {
+      const daemonAudit = new DaemonAudit(batchAuditSvc);
+      const lease = { leaseId: "l-batch", principalId: "tenant-a", credentialId: "a" };
+      daemonAudit.opSettled(
+        lease,
+        {
+          op: "run",
+          args: {
+            steps: [
+              { op: "fill", target: "#pwd", secret: "sec_ok" },
+              { op: "fill", target: "#otp", secret: "sec_refused" },
+              { op: "fill", target: "#unused", secret: "sec_never_ran" },
+            ],
+          },
+        } as never,
+        {
+          ok: true,
+          value: {
+            ok: false,
+            outcome: "action_failed",
+            steps: [
+              { ok: true, outcome: "ok" },
+              { ok: false, outcome: "action_failed", evidence: { reason: "secret_origin_refused" } },
+            ],
+          },
+        } as never,
+      );
+      await batchAuditSvc.flush();
+      const page = await batchAuditSvc.query({ event: "secret.filled", limit: 20 });
+      expect(
+        page.events.map((e) => ({ handle: e.resourceId, outcome: e.outcome, reason: e.reason })),
+      ).toEqual([
+        { handle: "sec_ok", outcome: "ok", reason: "ok" },
+        { handle: "sec_refused", outcome: "denied", reason: "secret_origin_refused" },
+      ]);
+    } finally {
+      await batchAuditSvc.close();
+    }
   });
 });

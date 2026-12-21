@@ -25,7 +25,9 @@ export type BlindInjectionTarget =
 /**
  * Scope rule for blind injection. Matching requests receive the secret outside page renderer JS:
  * plain `http://` at `HostEgressBroker`, and `https://` in the browser network process via CDP `Fetch`
- * (preserving stock Chrome TLS fingerprints) after egress/SSRF checks pass.
+ * (preserving stock Chrome TLS fingerprints) after egress/SSRF and initiator-origin checks pass.
+ * Note: "blind-only" hides values from page script, snapshots, receipts, and MCP; clients granted
+ * raw CDP or Playwright access (`rawCdp`/`playwrightMode`) can still observe browser-level Network events.
  */
 export interface SecretInjectionRule {
   readonly target: BlindInjectionTarget;

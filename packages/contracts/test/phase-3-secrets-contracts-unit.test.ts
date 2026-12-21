@@ -32,7 +32,7 @@ describe("Phase 3 secret wire contracts", () => {
     const literal = decodeRegisterLeaseSecretRequest({
       name: "app.pass_1",
       value: "s3cr3t-value",
-      allowedOrigins: ["https://app.example.com/path?x=1", "https://app.example.com"],
+      allowedOrigins: ["https://app.example.com/", "https://app.example.com"],
     });
     expect(literal).toEqual({
       ok: true,
@@ -132,6 +132,34 @@ describe("Phase 3 secret wire contracts", () => {
     expect(
       decodeRegisterLeaseSecretRequest({ name: "ok", value: "abcdef", allowedOrigins: tooManyOrigins }),
     ).toEqual({ ok: false, reason: "invalid_allowedOrigins" });
+
+    // Strict origins: refuse path, query, fragment, userinfo, and non-loopback http: on inject.
+    for (const badOrigin of [
+      "https://app.example.com/path",
+      "https://app.example.com?q=1",
+      "https://app.example.com#frag",
+      "https://user:pass@app.example.com",
+    ]) {
+      expect(
+        decodeRegisterLeaseSecretRequest({ name: "ok", value: "abcdef", allowedOrigins: [badOrigin] }),
+      ).toEqual({ ok: false, reason: "invalid_allowedOrigins" });
+    }
+    expect(
+      decodeRegisterLeaseSecretRequest({
+        name: "insecure_inject",
+        value: "tok_123456",
+        allowedOrigins: ["http://api.example.com"],
+        inject: { target: { kind: "header", name: "Authorization", prefix: "Bearer " } },
+      }),
+    ).toEqual({ ok: false, reason: "invalid_inject_insecure_origin" });
+    expect(
+      decodeRegisterLeaseSecretRequest({
+        name: "loopback_inject",
+        value: "tok_123456",
+        allowedOrigins: ["http://127.0.0.1:8080"],
+        inject: { target: { kind: "header", name: "Authorization", prefix: "Bearer " } },
+      }).ok,
+    ).toBe(true);
   });
 
   test("refuses forbidden injection headers, CRLF/NUL smuggling, bad cookies, and path traversal", () => {
@@ -161,23 +189,36 @@ describe("Phase 3 secret wire contracts", () => {
     expect(validateBlindInjectValue("tok\r\nX-Injected: 1", { kind: "header", name: "Authorization" })).toBe(
       "invalid_inject_value_chars",
     );
-    expect(validateBlindInjectValue("val; Path=/", { kind: "cookie", name: "sid" })).toBe(
-      "invalid_inject_cookie_value",
+    expect(validateBlindInjectValue("tok\u00e9", { kind: "header", name: "Authorization" })).toBe(
+      "invalid_inject_value_chars",
+    );
+    expect(validateBlindInjectValue("tok\x7f", { kind: "header", name: "Authorization" })).toBe(
+      "invalid_inject_value_chars",
+    );
+    for (const badCookie of ["val; Path=/", 'val"quote', "val,comma", "val\\slash", "val space"]) {
+      expect(validateBlindInjectValue(badCookie, { kind: "cookie", name: "sid" })).toBe(
+        "invalid_inject_cookie_value",
+      );
+    }
+    expect(validateBlindInjectValue("val\u00e9", { kind: "cookie", name: "sid" })).toBe(
+      "invalid_inject_value_chars",
     );
 
-    expect(
-      validateSecretInjectionRule({
-        target: { kind: "header", name: "X-Auth" },
-        pathPrefixes: ["/api/../admin"],
-      }),
-    ).toEqual({ ok: false, reason: "invalid_inject_pathPrefixes" });
-
-    expect(
-      validateSecretInjectionRule({
-        target: { kind: "header", name: "X-Auth" },
-        pathPrefixes: ["/api?foo=bar"],
-      }),
-    ).toEqual({ ok: false, reason: "invalid_inject_pathPrefixes" });
+    for (const badPath of [
+      "/api/../admin",
+      "/api?foo=bar",
+      "/api/%2e%2e/admin",
+      "/api/%2fadmin",
+      "/api/%5cadmin",
+      "/api//admin",
+    ]) {
+      expect(
+        validateSecretInjectionRule({
+          target: { kind: "header", name: "X-Auth" },
+          pathPrefixes: [badPath],
+        }),
+      ).toEqual({ ok: false, reason: "invalid_inject_pathPrefixes" });
+    }
 
     const tooManyPaths = Array.from({ length: MAX_INJECT_PATH_PREFIXES + 1 }, (_, i) => `/p${i}`);
     expect(
@@ -224,13 +265,30 @@ describe("Phase 3 secret wire contracts", () => {
       reason: "secret_tripwire_unwired",
     });
 
-    const mcpRemoteFull = describeSessionCapabilities({
+    const remoteUnwiredInteract = describeSessionCapabilities({
       transport: "remote",
       role: "owner",
-      capability: "full",
-      secretTripwire: true,
+      capability: "interact",
+      secretTripwire: false,
+    });
+    expect(remoteUnwiredInteract.secretTripwire).toBe(false);
+    expect(remoteUnwiredInteract.features.secrets).toEqual({
+      supported: false,
+      reason: "secret_tripwire_unwired",
+    });
+
+    const mcpRemoteFull = describeSessionCapabilities({
+      ...remoteFull,
       surface: "mcp",
     });
     expect(mcpRemoteFull.features.secrets).toEqual({ supported: true });
+    const mcpRemoteUnwired = describeSessionCapabilities({
+      ...remoteUnwiredInteract,
+      surface: "mcp",
+    });
+    expect(mcpRemoteUnwired.features.secrets).toEqual({
+      supported: false,
+      reason: "secret_tripwire_unwired",
+    });
   });
 });

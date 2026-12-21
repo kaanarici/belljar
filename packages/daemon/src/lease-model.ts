@@ -3,7 +3,7 @@ import type { CdpGateway } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
 import { sanitizeRetirementReceipt, WS_CLOSE_CODES } from "@belljar/contracts";
 import type { RegisterLeaseSecretRequest } from "@belljar/contracts/secrets";
-import type { PinnedProxyHostMap, SecretVaultLike } from "@belljar/engine";
+import type { PinnedProxyHostMap, SecretRegistrationTx, SecretVaultLike } from "@belljar/engine";
 import {
   type LoadedProfile,
   ProfileAuthError,
@@ -104,6 +104,12 @@ export interface DaemonLeaseSecretsBackend {
     request: RegisterLeaseSecretRequest,
     principalId: string,
   ): Contracts.SecretHandle;
+  registerWithRestore?(
+    leaseId: string,
+    generation: number,
+    request: RegisterLeaseSecretRequest,
+    principalId: string,
+  ): SecretRegistrationTx;
   list(leaseId: string, generation: number): Contracts.SecretHandle[];
   delete(leaseId: string, generation: number, name: string): boolean;
   clear(leaseId: string): void;

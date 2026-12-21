@@ -7,10 +7,18 @@ import type { ActReceipt, BelljarBrowser, BrowserSession, PageSnapshot, SecretHa
 import { SecretVaultError } from "@belljar/sdk";
 import { createMcpHandler, runMcpCommand } from "../src/mcp.ts";
 
-function fakeSession(handles: SecretHandle[]) {
+function fakeSession(
+  handles: SecretHandle[],
+  overrides: {
+    pressReceipt?: ActReceipt;
+    failRegisterAt?: string;
+    onClose?: () => void;
+  } = {},
+) {
   const fills: Array<{ kind: "secret" | "totp"; target: unknown; name: string; options: unknown }> = [];
   const acts: unknown[] = [];
   const registered: Array<{ name: string; value: string; options: unknown }> = [];
+  let snapshotsTaken = 0;
   const snap: PageSnapshot = {
     url: "https://app.example.test/login",
     title: "Login",
@@ -27,6 +35,7 @@ function fakeSession(handles: SecretHandle[]) {
       role: "owner" as const,
       capability: "full" as const,
       readOnly: false,
+      secretTripwire: true,
       features: {
         watch: { supported: true },
         traceRecording: { supported: false, reason: "remote_transport" as const },
@@ -49,10 +58,16 @@ function fakeSession(handles: SecretHandle[]) {
       },
     }),
     goto: async () => ({ url: snap.url, status: 200, receipt: { ok: true, outcome: "ok" } }),
-    snapshot: async () => snap,
+    snapshot: async () => {
+      snapshotsTaken += 1;
+      return snap;
+    },
     apiExchanges: () => [],
     exportApiSpec: async () => ({ endpoints: [] }),
     registerSecret: async (name: string, value: string, options: unknown) => {
+      if (overrides.failRegisterAt === name) {
+        throw new SecretVaultError("tripwire_unavailable", "simulated register failure");
+      }
       registered.push({ name, value, options });
       const handle: SecretHandle = {
         name,
@@ -79,11 +94,17 @@ function fakeSession(handles: SecretHandle[]) {
     },
     act: async (step: unknown): Promise<ActReceipt> => {
       acts.push(step);
-      return { ok: true, effect: "applied", outcome: "ok", snapshot: snap } as unknown as ActReceipt;
+      return (
+        overrides.pressReceipt ??
+        ({ ok: true, effect: "applied", outcome: "ok", snapshot: snap } as unknown as ActReceipt)
+      );
     },
-    close: async () => ({ outcome: "ok" }),
+    close: async () => {
+      overrides.onClose?.();
+      return { outcome: "ok" };
+    },
   } as unknown as BrowserSession;
-  return { session, fills, acts, registered };
+  return { session, fills, acts, registered, getSnapshotsTaken: () => snapshotsTaken };
 }
 
 describe("Phase 3 MCP handle-only secret tools (unit)", () => {
@@ -181,7 +202,7 @@ describe("Phase 3 MCP handle-only secret tools (unit)", () => {
       })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
       expect(rejectedRaw.result.isError).toBe(true);
 
-      // Handle-only fill + submit succeeds.
+      // Handle-only fill + submit succeeds and reports separate fill and submit states.
       const filled = (await handler.handle({
         jsonrpc: "2.0",
         id: 5,
@@ -192,6 +213,16 @@ describe("Phase 3 MCP handle-only secret tools (unit)", () => {
         },
       })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
       expect(filled.result.isError).toBeUndefined();
+      const fillMeta = JSON.parse(filled.result.content[0]?.text ?? "{}") as {
+        ok: boolean;
+        submitted?: boolean;
+        fill?: { ok: boolean };
+        submit?: { ok: boolean };
+      };
+      expect(fillMeta.ok).toBe(true);
+      expect(fillMeta.submitted).toBe(true);
+      expect(fillMeta.fill?.ok).toBe(true);
+      expect(fillMeta.submit?.ok).toBe(true);
       expect(fake.fills[0]).toMatchObject({ kind: "secret", target: "@e1", name: "login_pass" });
       expect(fake.acts).toEqual([{ op: "press", target: "@e1", key: "Enter" }]);
 
@@ -240,6 +271,145 @@ describe("Phase 3 MCP handle-only secret tools (unit)", () => {
       expect(await runMcpCommand(["--secrets-file", loose])).toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("browser_open filters preloaded secrets by allow overlap, honors secrets subset, and closes on register error", async () => {
+    const preloaded = [
+      { name: "site_a_pass", value: "pass-a-123456", allowedOrigins: ["https://site-a.test"] },
+      { name: "site_b_pass", value: "pass-b-123456", allowedOrigins: ["https://site-b.test"] },
+    ];
+    let closedCount = 0;
+    let lastFake: ReturnType<typeof fakeSession> | undefined;
+    let failAt: string | undefined;
+    const handler = createMcpHandler({
+      isRemote: true,
+      secrets: preloaded,
+      createBrowser: () =>
+        ({
+          open: async () => {
+            lastFake = fakeSession([], {
+              ...(failAt ? { failRegisterAt: failAt } : {}),
+              onClose: () => {
+                closedCount += 1;
+              },
+            });
+            return lastFake.session;
+          },
+          close: async () => {},
+        }) as unknown as BelljarBrowser,
+    });
+    const callTool = async (id: number, name: string, args: Record<string, unknown>) =>
+      (
+        (await handler.handle({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name, arguments: args },
+        })) as { result: { isError?: boolean; content: Array<{ text: string }> } }
+      ).result;
+    try {
+      // Default filtering: only secrets overlapping allow bind to the session.
+      const resA = await callTool(1, "browser_open", {
+        url: "https://site-a.test/login",
+        allow: ["https://site-a.test"],
+      });
+      expect(resA.isError).toBeUndefined();
+      expect(lastFake?.registered.map((r) => r.name)).toEqual(["site_a_pass"]);
+
+      // Explicit empty secrets array binds zero secrets.
+      const resNone = await callTool(2, "browser_open", {
+        url: "https://site-a.test/login",
+        allow: ["https://site-a.test"],
+        secrets: [],
+      });
+      expect(resNone.isError).toBeUndefined();
+      expect(lastFake?.registered).toEqual([]);
+
+      // Explicit out-of-scope secret handle is refused before opening any browser.
+      const resWrongOrigin = await callTool(3, "browser_open", {
+        url: "https://site-a.test/login",
+        allow: ["https://site-a.test"],
+        secrets: ["site_b_pass"],
+      });
+      expect(resWrongOrigin.isError).toBe(true);
+      expect(resWrongOrigin.content[0]?.text).toContain("secret_origin_refused");
+
+      // Unknown handle refused.
+      const resUnknown = await callTool(4, "browser_open", {
+        url: "https://site-a.test/login",
+        allow: ["https://site-a.test"],
+        secrets: ["does_not_exist"],
+      });
+      expect(resUnknown.isError).toBe(true);
+      expect(resUnknown.content[0]?.text).toContain("unknown_secret");
+
+      // Partial registration failure closes the unclaimed session cleanly.
+      failAt = "site_a_pass";
+      const closedBefore = closedCount;
+      const resFail = await callTool(5, "browser_open", {
+        url: "https://site-a.test/login",
+        allow: ["https://site-a.test"],
+      });
+      expect(resFail.isError).toBe(true);
+      expect(closedCount).toBe(closedBefore + 1);
+    } finally {
+      await handler.close();
+    }
+  });
+
+  test("submit: true treats stale_snapshot on follow-up Enter as auto-submitted with a fresh snapshot", async () => {
+    const handles: SecretHandle[] = [
+      { name: "otp", allowedOrigins: ["https://app.example.test"], type: "totp" },
+    ];
+    const fake = fakeSession(handles, {
+      pressReceipt: {
+        ok: false,
+        effect: "refused",
+        outcome: "action_failed",
+        evidence: { reason: "stale_snapshot" },
+      } as unknown as ActReceipt,
+    });
+    const handler = createMcpHandler({
+      isRemote: true,
+      createBrowser: () =>
+        ({ open: async () => fake.session, close: async () => {} }) as unknown as BelljarBrowser,
+    });
+    try {
+      const opened = (await handler.handle({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "browser_open",
+          arguments: { url: "https://app.example.test/login", allow: ["https://app.example.test"] },
+        },
+      })) as { result: { content: Array<{ text: string }> } };
+      const { sessionId } = JSON.parse(opened.result.content[0]?.text ?? "{}") as { sessionId: string };
+      const snapsBefore = fake.getSnapshotsTaken();
+      const res = (await handler.handle({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "browser_totp",
+          arguments: { sessionId, target: "@e1", secret: "otp", submit: true },
+        },
+      })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      expect(res.result.isError).toBeUndefined();
+      const meta = JSON.parse(res.result.content[0]?.text ?? "{}") as {
+        ok: boolean;
+        submitted?: boolean;
+        fill?: { ok: boolean };
+        submit?: { ok: boolean; alreadySubmitted?: boolean };
+      };
+      expect(meta.ok).toBe(true);
+      expect(meta.submitted).toBe(true);
+      expect(meta.fill?.ok).toBe(true);
+      expect(meta.submit).toMatchObject({ ok: true, alreadySubmitted: true });
+      expect(fake.getSnapshotsTaken()).toBe(snapsBefore + 1);
+    } finally {
+      await handler.close();
     }
   });
 });

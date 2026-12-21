@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Zero-dependency 1Password (`op://`) reference resolver and lease secret manifest loader.
 import { execFile } from "node:child_process";
-import { statSync } from "node:fs";
-import { readSecretFile } from "@belljar/contracts";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
 import {
   decodeRegisterLeaseSecretRequest,
   isValidSecretName,
@@ -15,6 +14,7 @@ import {
 } from "@belljar/contracts/secrets";
 
 export const ONEPASSWORD_DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_MANIFEST_BYTES = 1024 * 1024;
 
 const ONEPASSWORD_PREFIX = "op://";
 const ONEPASSWORD_MAX_REF_LENGTH = 512;
@@ -42,7 +42,10 @@ export interface ResolveOnePasswordOptions {
   readonly timeoutMs?: number;
   readonly env?: NodeJS.ProcessEnv;
   /** Injectable executor for deterministic tests; defaults to `execFile(opPath ?? "op", args, { shell: false, ... })`. */
-  readonly execOp?: (args: readonly string[], options: { readonly timeoutMs: number }) => Promise<string>;
+  readonly execOp?: (
+    args: readonly string[],
+    options: { readonly timeoutMs: number; readonly env?: NodeJS.ProcessEnv },
+  ) => Promise<string>;
 }
 
 export interface SecretManifestEntry {
@@ -61,8 +64,10 @@ export interface SecretManifestEntry {
 }
 
 export interface ResolveSecretEntriesOptions extends ResolveOnePasswordOptions {
-  /** Environment map used to resolve `env` entries (default: `process.env`). */
+  /** Environment map used to resolve manifest `env` entries (default: `process.env`). */
   readonly env?: NodeJS.ProcessEnv;
+  /** Separate environment handed to the `op` CLI subprocess (default: `process.env`, never narrowed by `env`). */
+  readonly opEnv?: NodeJS.ProcessEnv;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -138,7 +143,10 @@ export async function resolveOnePasswordRef(
   let raw: string;
   try {
     raw = options?.execOp
-      ? await options.execOp(args, { timeoutMs })
+      ? await options.execOp(args, {
+          timeoutMs,
+          ...(options.env !== undefined ? { env: options.env } : {}),
+        })
       : await execOpCli(options?.opPath ?? "op", args, timeoutMs, options?.env ?? process.env);
   } catch (error) {
     throw classifyOpError(error);
@@ -180,7 +188,15 @@ async function resolveEntrySource(
     }
     return envValue;
   }
-  return resolveOnePasswordRef(entry.valueRef as string, options);
+  const opOptions: ResolveOnePasswordOptions | undefined = options
+    ? {
+        ...(options.opPath !== undefined ? { opPath: options.opPath } : {}),
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.execOp !== undefined ? { execOp: options.execOp } : {}),
+        env: options.opEnv ?? process.env,
+      }
+    : undefined;
+  return resolveOnePasswordRef(entry.valueRef as string, opOptions);
 }
 
 /** Validates and resolves manifest secret entries from literal values, environment variables, or `op://` refs. */
@@ -222,17 +238,43 @@ export async function resolveSecretEntries(
   return resolved;
 }
 
-/** Loads a mode-0600 JSON secrets manifest (`{ secrets: [...] }`) and resolves every entry fail-closed. */
+function readPrivateManifestFd(filePath: string): string {
+  let flags = fsConstants.O_RDONLY;
+  if (typeof fsConstants.O_NOFOLLOW === "number") flags |= fsConstants.O_NOFOLLOW;
+  if (typeof fsConstants.O_NONBLOCK === "number") flags |= fsConstants.O_NONBLOCK;
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags);
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === "ELOOP") throw invalidSecret("secrets manifest must not be a symbolic link");
+    throw invalidSecret("secrets manifest could not be opened");
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw invalidSecret("secrets manifest must be a regular file");
+    if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
+      throw invalidSecret("secrets manifest must not be group- or world-accessible (chmod 0600)");
+    }
+    if (stat.size > MAX_MANIFEST_BYTES) {
+      throw invalidSecret(`secrets manifest exceeds max size (${MAX_MANIFEST_BYTES} bytes)`);
+    }
+    const buf = readFileSync(fd);
+    if (buf.byteLength > MAX_MANIFEST_BYTES) {
+      throw invalidSecret(`secrets manifest exceeds max size (${MAX_MANIFEST_BYTES} bytes)`);
+    }
+    return buf.toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Loads a mode-0600 JSON secrets manifest (`{ secrets: [...] }`) without symlink/TOCTOU gaps. */
 export async function loadSecretManifest(
   filePath: string,
   options?: ResolveSecretEntriesOptions,
 ): Promise<RegisterLeaseSecretRequest[]> {
-  const stat = statSync(filePath);
-  if (!stat.isFile()) throw invalidSecret("secrets manifest must be a regular file");
-  if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
-    throw invalidSecret("secrets manifest must not be group- or world-accessible (chmod 0600)");
-  }
-  const raw = readSecretFile(filePath, { label: "secrets manifest" });
+  const raw = readPrivateManifestFd(filePath);
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);

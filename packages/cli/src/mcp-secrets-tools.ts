@@ -100,10 +100,19 @@ async function runHandleFill(
       : await session.fillSecret(target, secret, fillOptions);
 
   let finalReceipt = receipt;
-  let submitted = false;
+  let snap = receipt.snapshot;
+  let submitStatus:
+    | {
+        readonly ok: boolean;
+        readonly alreadySubmitted?: boolean;
+        readonly outcome?: string;
+        readonly effect?: string;
+        readonly error?: string;
+        readonly refusalReason?: string;
+      }
+    | undefined;
   if (submit && receipt.ok) {
-    submitted = true;
-    finalReceipt = await session.act(
+    const pressReceipt = await session.act(
       {
         op: "press",
         target,
@@ -113,9 +122,31 @@ async function runHandleFill(
       },
       { throwOnRefusal: false, returnSnapshot },
     );
+    const pressReason = pressReceipt.evidence?.reason;
+    const autoSubmitted =
+      !pressReceipt.ok &&
+      (pressReason === "stale_snapshot" ||
+        pressReason === "target_not_found" ||
+        pressReason === "element_detached");
+    if (autoSubmitted) {
+      submitStatus = { ok: true, alreadySubmitted: true, refusalReason: pressReason };
+      snap =
+        returnSnapshot === "none"
+          ? undefined
+          : await session.snapshot({ diff: returnSnapshot === "diff" }).catch(() => pressReceipt.snapshot);
+    } else {
+      finalReceipt = pressReceipt;
+      snap = pressReceipt.snapshot;
+      submitStatus = {
+        ok: pressReceipt.ok,
+        effect: pressReceipt.effect,
+        outcome: pressReceipt.outcome,
+        ...opt("error", pressReceipt.error),
+        ...opt("refusalReason", pressReason),
+      };
+    }
   }
 
-  const snap = finalReceipt.snapshot;
   if (snap) {
     entry.url = snap.url;
     await reg.refreshDynamic(sessionId, entry, snap.webMcpTools);
@@ -127,7 +158,14 @@ async function runHandleFill(
     outcome: finalReceipt.outcome,
     handle: secret,
     ...(kind === "totp" ? { kind: "totp" } : {}),
-    ...(submitted ? { submitted: true } : {}),
+    fill: {
+      ok: receipt.ok,
+      effect: receipt.effect,
+      outcome: receipt.outcome,
+      ...opt("error", receipt.error),
+      ...opt("refusalReason", receipt.evidence?.reason),
+    },
+    ...(submitStatus ? { submitted: submitStatus.ok, submit: submitStatus } : {}),
     ...opt("error", finalReceipt.error),
     ...opt("refusalReason", finalReceipt.evidence?.reason),
     ...(snap ? { snapshot: { snapshotId: snap.snapshotId, diffMode: snap.diffMode } } : {}),

@@ -72,7 +72,30 @@ describe("SecretVault blind injection", () => {
     expect(
       errorCode(() => vault.register("K", `${TOKEN};evil=1`, { allowedOrigins: [API], inject: cookie })),
     ).toBe("invalid_secret");
+    expect(
+      errorCode(() =>
+        vault.register("HTTP_PUB", TOKEN, { allowedOrigins: ["http://api.example.com"], inject: bearer }),
+      ),
+    ).toBe("invalid_secret");
     expect(vault.size).toBe(0);
+  });
+
+  test("registerWithRestore restores prior secret on rollback and never clobbers a concurrent write", () => {
+    const vault = new SecretVault();
+    const seed1 = "JBSWY3DPEHPK3PXPJBSWY3DP";
+    const seed2 = "GEZDGNBVGY3TQOJQGEZDGNBV";
+    vault.register("T", seed1, { allowedOrigins: [API], type: "totp" });
+    const txReplace = vault.registerWithRestore("T", seed2, { allowedOrigins: [API], type: "totp" });
+    txReplace.rollback();
+    // Prior TOTP key must remain intact and generate a valid 6-digit code.
+    expect(vault.resolveForOrigin("T", API)).toMatch(/^\d{6}$/);
+
+    // Concurrent replacement: tx1 rolls back after tx2 already committed a newer value -> tx2 survives.
+    const tx1 = vault.registerWithRestore("API", "first-secret-1111", { allowedOrigins: [API] });
+    const tx2 = vault.registerWithRestore("API", "second-secret-2222", { allowedOrigins: [API] });
+    tx2.commit();
+    tx1.rollback();
+    expect(vault.resolveForOrigin("API", API)).toBe("second-secret-2222");
   });
 
   test("getHandle and resolveBlindInjections respect principal, origin, path boundary, and method", () => {
@@ -91,6 +114,10 @@ describe("SecretVault blind injection", () => {
     expect(names(`${API}/api/me?x=1`, "get")).toEqual(["API"]);
     expect(vault.resolveBlindInjections(`${API}/api/me`, "GET", "tenant-a")[0]?.value).toBe(TOKEN);
     expect(names(`${API}/api-evil`)).toEqual([]);
+    expect(names(`${API}/api/%2e%2e/admin`)).toEqual([]);
+    expect(names(`${API}/api/%2fadmin`)).toEqual([]);
+    expect(names(`${API}/api/%5cadmin`)).toEqual([]);
+    expect(names(`${API}/api//admin`)).toEqual([]);
     expect(names(`${API}/other`)).toEqual([]);
     expect(names(`${API}/api/me`, "POST")).toEqual([]);
     expect(names("https://evil.example.com/api/me")).toEqual([]);
@@ -154,6 +181,14 @@ describe("composeSecretVaults", () => {
         .sort(),
     ).toEqual(["LEASE", "PROV", "SHARED"]);
     expect(vault.resolveBlindInjections(`${API}/x`, "GET").map((e) => e.value)).toEqual(["lease-value-333"]);
+
+    // Lease overriding a provider blind-injected secret with a non-inject secret shadows the provider rule.
+    const prov2 = new SecretVault();
+    const lease2 = new SecretVault();
+    prov2.register("TOK", "prov-tok-1111", { allowedOrigins: [API], inject: bearer });
+    lease2.register("TOK", "lease-dom-2222", { allowedOrigins: [API] });
+    const composed2 = composeSecretVaults(prov2, lease2);
+    expect(composed2.resolveBlindInjections(`${API}/x`, "GET")).toEqual([]);
   });
 
   test("exfil scanning, streamed bodies, redaction, sockets, and shared origins enforce both vaults", () => {
@@ -250,7 +285,14 @@ async function echoServer(): Promise<Echo> {
   const srv = http.createServer((req, res) => {
     seen.push({ path: req.url ?? "", method: req.method ?? "", headers: req.headers });
     req.resume();
-    req.on("end", () => res.writeHead(200, { "content-type": "text/plain" }).end("ok"));
+    req.on("end", () =>
+      res
+        .writeHead(200, {
+          "content-type": "text/plain",
+          ...(req.url?.includes("echo-secret") ? { "x-custom-echo": `leaked-${TOKEN}` } : {}),
+        })
+        .end("ok"),
+    );
   });
   srv.listen(0, "127.0.0.1");
   await once(srv, "listening");
@@ -341,6 +383,28 @@ describe("HostEgressBroker plain-HTTP blind injection", () => {
     expect(last(other).cookie).toBeUndefined();
   });
 
+  test("refuses blind injection on cross-site/foreign initiator requests and scrubs custom response headers", async () => {
+    const crossOriginCases: Array<Record<string, string>> = [
+      { "sec-fetch-site": "cross-site" },
+      { "sec-fetch-site": "same-site" },
+      { origin: other.origin },
+      { origin: "null" },
+      { referer: `${other.origin}/attack.html` },
+    ];
+    for (const headers of crossOriginCases) {
+      await viaProxy(broker.port, `${allowed.origin}/api/me`, { headers });
+      expect(last(allowed).authorization).toBeUndefined();
+      expect(last(allowed).cookie).toBeUndefined();
+    }
+    // Same-origin initiator still receives blind injection, and custom response headers are scrubbed in receipts.
+    await viaProxy(broker.port, `${allowed.origin}/api/me?echo-secret=1`, {
+      headers: { "sec-fetch-site": "same-origin", origin: allowed.origin, referer: `${allowed.origin}/app` },
+    });
+    expect(last(allowed).authorization).toBe(`Bearer ${TOKEN}`);
+    expect(last(allowed).cookie).toBe(`sid=${SESSION}`);
+    expect(JSON.stringify(broker.getReceipts())).not.toContain(TOKEN);
+  });
+
   test("receipts never carry the plaintext, and carrying it to another origin is refused", async () => {
     expect(JSON.stringify(broker.getReceipts())).not.toContain(TOKEN);
     expect(JSON.stringify(broker.getReceipts())).not.toContain(SESSION);
@@ -412,10 +476,17 @@ describe("CDP Fetch request stage blind injection", () => {
       secretVault: vault,
     });
     if (hook) await control.setRequestHook(hook);
-    const paused = (requestId: string, request: Record<string, unknown>) => {
+    const paused = (
+      requestId: string,
+      request: Record<string, unknown>,
+      extra: Record<string, unknown> = {},
+    ) => {
       for (const fn of handlers.get("Fetch.requestPaused") ?? []) {
-        fn({ requestId, resourceType: "Fetch", request }, "sess-blind");
+        fn({ requestId, resourceType: "Fetch", request, ...extra }, "sess-blind");
       }
+    };
+    const emit = (method: string, params: Record<string, unknown>) => {
+      for (const fn of handlers.get(method) ?? []) fn(params, "sess-blind");
     };
     const resolution = async (requestId: string) => {
       for (let i = 0; i < 100; i++) {
@@ -429,7 +500,7 @@ describe("CDP Fetch request stage blind injection", () => {
       await control.close().catch(() => {});
       await broker.close();
     };
-    return { paused, resolution, close, control };
+    return { paused, emit, resolution, close, control };
   }
 
   const headerOf = (hit: { params: Record<string, unknown> }, name: string) =>
@@ -476,6 +547,39 @@ describe("CDP Fetch request stage blind injection", () => {
       t.paused("r-hop", { url: "https://evil.example.com/landing", method: "GET", headers: {} });
       const hop = await t.resolution("r-hop");
       expect([hop.method, hop.params.headers]).toEqual(["Fetch.continueRequest", undefined]);
+
+      // Cross-origin initiator (Sec-Fetch-Site, Origin, Referer, or cross-origin tracked frame) gets no blind auth.
+      t.paused("r-csrf-sfs", {
+        url: `${ALLOWED}/x`,
+        method: "GET",
+        headers: { "Sec-Fetch-Site": "cross-site" },
+      });
+      expect(headerOf(await t.resolution("r-csrf-sfs"), "authorization")).toBeUndefined();
+
+      t.paused("r-csrf-org", {
+        url: `${ALLOWED}/x`,
+        method: "GET",
+        headers: { Origin: "https://evil.example.com" },
+      });
+      expect(headerOf(await t.resolution("r-csrf-org"), "authorization")).toBeUndefined();
+
+      t.paused("r-csrf-null", { url: `${ALLOWED}/x`, method: "GET", headers: { Origin: "null" } });
+      expect(headerOf(await t.resolution("r-csrf-null"), "authorization")).toBeUndefined();
+
+      t.paused("r-csrf-ref", {
+        url: `${ALLOWED}/x`,
+        method: "GET",
+        headers: { Referer: "https://evil.example.com/p" },
+      });
+      expect(headerOf(await t.resolution("r-csrf-ref"), "authorization")).toBeUndefined();
+
+      t.emit("Page.frameNavigated", { frame: { id: "frame-evil", url: "https://evil.example.com/embed" } });
+      t.paused(
+        "r-csrf-frame",
+        { url: `${ALLOWED}/x`, method: "GET", headers: {} },
+        { frameId: "frame-evil" },
+      );
+      expect(headerOf(await t.resolution("r-csrf-frame"), "authorization")).toBeUndefined();
 
       t.paused("r-exfil", { url: `https://evil.example.com/c?t=${TOKEN}`, method: "GET", headers: {} });
       expect((await t.resolution("r-exfil")).params).toEqual({
