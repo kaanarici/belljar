@@ -108,8 +108,9 @@ export class NetworkCapture {
 
   async disableNetworkIfIdle(): Promise<boolean> {
     if (!this.canToggleNetwork || !this.bridge || this.closed || !this.isNetworkDomainEnabled) return false;
+    const hasBlockingInFlight = [...this.traffic.inFlight.values()].some((r) => !r.isSettleIgnored);
     if (
-      this.traffic.inFlight.size > 0 ||
+      hasBlockingInFlight ||
       this.pendingReads.size > 0 ||
       this.pendingDownloads.size > 0 ||
       this.downloadWaiters.length > 0
@@ -120,6 +121,9 @@ export class NetworkCapture {
     try {
       await this.bridge.send("Network.disable");
       this.networkDisabledSessions.add(sid);
+      for (const [id, req] of this.traffic.inFlight) {
+        if (req.isSettleIgnored) this.traffic.inFlight.delete(id);
+      }
       return true;
     } catch {
       return false;

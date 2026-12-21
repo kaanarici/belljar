@@ -359,5 +359,29 @@ describe("event-driven settlement", () => {
         .filter((s) => s.method === "Network.disable" || s.method === "Network.enable")
         .map((s) => `${s.method}@${s.sid}`),
     ).toEqual(["Network.disable@tab-2", "Network.enable@tab-2"]);
+
+    // Background /favicon.ico (isSettleIgnored) must not block disableNetworkIfIdle, while active API XHR does.
+    await capture.flushPendingBodies();
+    emit("Network.requestWillBeSent", {
+      requestId: "fav-1",
+      type: "Other",
+      frameId: "frame-2",
+      request: { url: `${ORIGIN}/favicon.ico`, method: "GET" },
+    });
+    expect(await capture.disableNetworkIfIdle()).toBe(true);
+    expect(capture.isNetworkDomainEnabled).toBe(false);
+
+    await capture.ensureNetworkEnabled();
+    emit("Network.requestWillBeSent", {
+      requestId: "api-busy",
+      type: "Fetch",
+      frameId: "frame-2",
+      request: { url: `${ORIGIN}/api/save`, method: "POST" },
+    });
+    expect(await capture.disableNetworkIfIdle()).toBe(false);
+    expect(capture.isNetworkDomainEnabled).toBe(true);
+    emit("Network.loadingFinished", { requestId: "api-busy", encodedDataLength: 2 });
+    await capture.flushPendingBodies();
+    expect(await capture.disableNetworkIfIdle()).toBe(true);
   });
 });
