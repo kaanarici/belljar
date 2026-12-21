@@ -8,6 +8,7 @@ import {
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { Server } from "bun";
+import { type DaemonAuditWiring, serveAuditRequest } from "./audit-wiring.ts";
 import { extractBearerToken } from "./auth.ts";
 import { createDaemonSockets, type DaemonWsData } from "./daemon-sockets.ts";
 import { EFFECTS_ROUTE, serveEffectRoute } from "./effect-route.ts";
@@ -74,6 +75,12 @@ async function serveNodeRequest(
       graceMs = parsed;
     }
     manager.transitionNodeState("draining");
+    manager.audit?.record({
+      event: "admin.drain",
+      principalId: null,
+      outcome: "ok",
+      ...(graceMs !== undefined ? { meta: { graceMs } } : {}),
+    });
     void manager.drain(graceMs);
     return makeJsonResponse(
       202,
@@ -155,12 +162,15 @@ function serveWorkspaces(
 ) {
   assertAllowedRequestOrigin(req, origin);
   const principalId = auth.authenticateRequestActor(req)?.principalId;
-  return serveWorkspaceRoute(req, url.pathname, manager.artifactStore, principalId, requestId);
+  const hook = manager.audit?.workspaceHook;
+  return serveWorkspaceRoute(req, url.pathname, manager.artifactStore, principalId, requestId, hook);
 }
 
 export type DaemonHttpOptions = DaemonHttpServerOptions & {
   graduatedReads?: DaemonGraduatedReadStore;
   allowLoopbackGraduatedReads?: boolean;
+  /** Flushed (and closed when owned) after the drain on `close()`. */
+  audit?: DaemonAuditWiring;
 };
 export function isRecordingExport(method: string, path: string): boolean {
   return method === "GET" && /^\/v1\/leases\/[^/]+\/live\/recording\/export$/.test(path);
@@ -196,6 +206,18 @@ function listenForExports(
   });
 }
 
+function publicWsOrigin(base: string, req: Request): string {
+  try {
+    const u = new URL(base);
+    const wsProto = u.protocol === "https:" ? "wss:" : "ws:";
+    return `${wsProto}//${u.host}`;
+  } catch {
+    const fallback = new URL(req.url);
+    const wsProto = fallback.protocol === "https:" ? "wss:" : "ws:";
+    return `${wsProto}//${fallback.host}`;
+  }
+}
+
 export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpServer {
   const hostname = options.hostname ?? "127.0.0.1";
   const reads =
@@ -203,6 +225,8 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
     new DaemonGraduatedReadStore({ allowLoopback: Boolean(options.allowLoopbackGraduatedReads) });
   const requestedPort = options.port ?? 0;
   const { manager, auth, auditLog } = options;
+  const auditService = options.auditService ?? options.audit?.audit.service;
+  reads.bindAudit(manager.audit);
   const owners = bindDirectory(options);
 
   let inFlightRequests = 0;
@@ -216,18 +240,8 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
   });
   const metrics = () => sockets.formatPrometheusMetrics() + reads.formatPrometheusMetrics();
 
-  const toPublicWsOrigin = (req: Request): string => {
-    const base = options.publicOrigin ?? `http://${hostname}:${server.port}`;
-    try {
-      const u = new URL(base);
-      const wsProto = u.protocol === "https:" ? "wss:" : "ws:";
-      return `${wsProto}//${u.host}`;
-    } catch {
-      const fallback = new URL(req.url);
-      const wsProto = fallback.protocol === "https:" ? "wss:" : "ws:";
-      return `${wsProto}//${fallback.host}`;
-    }
-  };
+  const toPublicWsOrigin = (req: Request) =>
+    publicWsOrigin(options.publicOrigin ?? `http://${hostname}:${server.port}`, req);
   server = Bun.serve<DaemonWsData>({
     ...(options.unix ? { unix: options.unix } : { hostname, port: requestedPort }),
     fetch: async (req, srv) => closeIfAsked(refusedCreate(req, options) ?? (await serve(req, srv)), options),
@@ -252,6 +266,10 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
       if (isRecordingExport(req.method, url.pathname)) srv.timeout(req, 0);
       if (/^\/v1\/webhooks(?:\/|$)/.test(url.pathname))
         return await serveWebhookRoute(req, options, requestId, origin);
+      if (url.pathname === HTTP_V1_ROUTES.audit || url.pathname === HTTP_V1_ROUTES.auditExport) {
+        assertAllowedRequestOrigin(req, origin);
+        return await serveAuditRequest(req, url, { auth, service: auditService, auditLog }, requestId);
+      }
       const graduated = await reads.handle(req, url.pathname, auth, requestId);
       if (graduated) return graduated;
       if (url.pathname.startsWith(EFFECTS_ROUTE)) {
@@ -300,6 +318,7 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
       exportListeners.delete(manager);
       exports?.stop(true);
       server.stop(true);
+      await options.audit?.close();
       return result;
     })();
     return closePromise;
@@ -333,6 +352,7 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
     origin,
     manager,
     auth,
+    ...(auditService ? { auditService } : {}),
     health() {
       lastActivityAtMs = Date.now();
       return healthResponse(manager, randomUUID());

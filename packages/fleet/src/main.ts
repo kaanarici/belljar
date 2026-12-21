@@ -1,11 +1,15 @@
 #!/usr/bin/env bun
+import { debuglog } from "node:util";
 import { openRouterArtifactStore } from "./artifact-routes.ts";
+import { openRouterAuditService } from "./audit-routes.ts";
 import { createBunPostgresQueryClient } from "./bun-postgres.ts";
 import type { CreateIntentStore } from "./intent-rules.ts";
 import { SqliteCreateIntentStore } from "./intents.ts";
 import { PostgresCreateIntentStore, type PostgresQueryClient } from "./postgres-intents.ts";
 import { createRouteKeyring } from "./route-token.ts";
 import { createFleetRouterServer, type FleetRouterServer } from "./router.ts";
+
+const log = debuglog("belljar");
 
 export interface RouterMainDeps {
   createPostgresClient?: (connectionUrl: string) => PostgresQueryClient;
@@ -55,14 +59,15 @@ export async function runRouterMain(
   const keyring = createRouteKeyring(routeSecret);
   const limits = { maxEntries: maxIntents, maxEntriesPerTenant: maxIntentsPerTenant };
   let intentStore: CreateIntentStore;
+  let pgClient: PostgresQueryClient | undefined;
   try {
     if (intentStoreKind === "postgres") {
-      const pgClient = (deps.createPostgresClient ?? createBunPostgresQueryClient)(databaseUrl);
+      pgClient = (deps.createPostgresClient ?? createBunPostgresQueryClient)(databaseUrl);
       const pgStore = new PostgresCreateIntentStore(pgClient, limits);
       try {
         await pgStore.ensureSchema();
       } catch (schemaError) {
-        await pgStore.close().catch(() => {});
+        await pgStore.close().catch((e: unknown) => log(`router: pg close failed: ${String(e)}`));
         throw schemaError;
       }
       intentStore = pgStore;
@@ -71,6 +76,18 @@ export async function runRouterMain(
     }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
+
+  const audit = await openRouterAuditService(flags.values, env, {
+    nodeId: routerId,
+    ...(artifacts.store ? { artifactStore: artifacts.store } : {}),
+    allowLoopbackWebhooks: webhooks.allowLoopbackWebhooks === true,
+    ...(pgClient ? { postgresClient: pgClient } : {}),
+  });
+  if (!audit.ok) {
+    console.error(audit.error);
+    await intentStore.close().catch((e: unknown) => log(`router: intent store close failed: ${String(e)}`));
     return 1;
   }
 
@@ -86,6 +103,7 @@ export async function runRouterMain(
     authTokens,
     allowInsecureNodeTransport,
     nodeServiceToken,
+    auditService: audit.service,
     ...(adminToken ? { adminTokens: [adminToken] } : {}),
     ...(artifacts.store ? { artifactStore: artifacts.store } : {}),
   });
@@ -101,6 +119,7 @@ export async function runRouterMain(
       nodes: nodes.map((n) => ({ nodeId: n.nodeId, origin: n.origin })),
       nodeServiceAuth: Boolean(nodeServiceToken),
       artifactStore: artifacts.store?.kind ?? null,
+      auditStore: audit.service.store.kind,
       pid: process.pid,
     }),
   );
@@ -115,7 +134,10 @@ export async function runRouterMain(
       try {
         await server.close();
       } finally {
-        await intentStore.close().catch(() => {});
+        await audit.service.close().catch((e: unknown) => log(`router: audit close failed: ${String(e)}`));
+        await intentStore
+          .close()
+          .catch((e: unknown) => log(`router: intent store close failed: ${String(e)}`));
         resolve();
       }
     };
@@ -125,7 +147,8 @@ export async function runRouterMain(
     process.once("SIGTERM", onSig);
     process.once("SIGINT", onSig);
     if (deps.onServerReady) {
-      void Promise.resolve(deps.onServerReady(server, shutdown)).catch(() => {
+      void Promise.resolve(deps.onServerReady(server, shutdown)).catch((error: unknown) => {
+        log(`router: onServerReady failed: ${String(error)}`);
         void shutdown();
       });
     }

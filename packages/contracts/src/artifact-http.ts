@@ -359,6 +359,17 @@ async function putWorkspaceFile(
   });
 }
 
+export type WorkspaceAuditHook = (
+  event: "workspace.put" | "workspace.deleted",
+  info: {
+    principalId: string;
+    workspaceId: string;
+    filename?: string;
+    bytes?: number;
+    deletedFiles?: number;
+  },
+) => void;
+
 export const ArtifactHttp = {
   fileResponse,
   listAll,
@@ -410,6 +421,7 @@ export const ArtifactHttp = {
     store: ArtifactStore | undefined,
     principalId: string | undefined,
     requestId: string,
+    onAudit?: WorkspaceAuditHook,
   ): Promise<Response> {
     return runHttp(requestId, async () => {
       const match = /^\/v1\/workspaces\/([^/]+)(\/files(?:\/([^/]+))?)?$/.exec(path);
@@ -426,6 +438,7 @@ export const ArtifactHttp = {
           for (const key of keys) await store.delete(key);
           return keys.length;
         });
+        onAudit?.("workspace.deleted", { principalId, workspaceId, deletedFiles });
         return jsonResponse(200, { ok: true, deleted: true, workspaceId, deletedFiles }, requestId);
       }
       if (match[3] === undefined) {
@@ -437,18 +450,16 @@ export const ArtifactHttp = {
       if (!isSafeBasename(filename)) throw fail(400, "bad_request", "invalid_filename");
       const key = safeWorkspaceFileKey(principalId, workspaceId, filename);
       if (req.method === "PUT") {
-        try {
-          return jsonResponse(
-            201,
-            await putWorkspaceFile(req, store, principalId, workspaceId, filename, key),
-            requestId,
-          );
-        } catch (error) {
-          await req.body
-            ?.cancel("upload_refused")
-            .catch((e: unknown) => log(`workspace: cancel failed: ${e}`));
-          throw error;
-        }
+        const entry = await putWorkspaceFile(req, store, principalId, workspaceId, filename, key).catch(
+          async (error: unknown) => {
+            await req.body
+              ?.cancel("upload_refused")
+              .catch((e: unknown) => log(`workspace: cancel failed: ${e}`));
+            throw error;
+          },
+        );
+        onAudit?.("workspace.put", { principalId, workspaceId, filename, bytes: entry.bytes });
+        return jsonResponse(201, entry, requestId);
       }
       if (req.method === "GET") {
         const object = await store.get(key);
@@ -470,6 +481,7 @@ export const ArtifactHttp = {
           if (!(await store.head(key))) throw fail(404, "not_found", "workspace_file_not_found");
           await store.delete(key);
         });
+        onAudit?.("workspace.deleted", { principalId, workspaceId, filename, deletedFiles: 1 });
         return jsonResponse(200, { ok: true, deleted: true, filename }, requestId);
       }
       throw fail(404, "not_found", "route_not_found");

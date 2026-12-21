@@ -17,6 +17,7 @@ import {
 } from "@belljar/contracts";
 import { executeGraduatedRead, GraduatedReadRegistry } from "@belljar/runtime";
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-policy.ts";
+import type { DaemonAudit } from "./audit-wiring.ts";
 import type { DaemonAuthStore } from "./auth.ts";
 import { readBoundedJson } from "./http-request.ts";
 
@@ -74,6 +75,7 @@ export class DaemonGraduatedReadStore {
   readonly #tenantPlanBytes = new Map<string, Map<string, number>>();
   readonly #inFlightByTenant = new Map<string, number>();
   readonly #counters = { registered: 0, executedOk: 0, executedQuarantined: 0, executedFailed: 0 };
+  #audit: DaemonAudit | undefined;
 
   constructor(options: DaemonGraduatedReadStoreOptions = {}) {
     this.allowLoopback = options.allowLoopback === true;
@@ -108,6 +110,11 @@ export class DaemonGraduatedReadStore {
       `belljar_daemon_graduated_reads_total{outcome="executed_failed"} ${c.executedFailed}`,
       "",
     ].join("\n");
+  }
+
+  /** Records registrations and executions on the serving daemon's audit log; the first daemon wins. */
+  bindAudit(audit: DaemonAudit | undefined): void {
+    this.#audit ??= audit;
   }
 
   /** Serves `/v1/graduated-reads*`; null for every other path. */
@@ -221,6 +228,14 @@ export class DaemonGraduatedReadStore {
     bytesMap.set(plan.planId, planBytes);
     this.#tenantPlanBytes.set(tenantId, bytesMap);
     this.#counters.registered++;
+    this.#audit?.record({
+      event: "graduated_read.registered",
+      principalId: tenantId,
+      credentialId: actor.keyId,
+      resourceId: plan.planId,
+      outcome: "ok",
+      meta: { planDigest: plan.planDigest, bytes: planBytes },
+    });
     const summary = registry.summaries().find((s) => s.planId === plan.planId);
     return json(201, { plan: summary }, requestId);
   }
@@ -237,7 +252,7 @@ export class DaemonGraduatedReadStore {
     }
     try {
       const result = await executeGraduatedRead(plan, { ...options, signal: req.signal });
-      this.#count(result);
+      this.#count(result, actor, plan.planId);
       // Stateless worker route: the caller (fleet router) owns quarantine, so every outcome is a 200.
       return json(200, result, requestId);
     } finally {
@@ -268,7 +283,7 @@ export class DaemonGraduatedReadStore {
     }
     try {
       const result = await registry.execute(planId, { ...decoded.value, signal: req.signal });
-      if (result.ok || result.reason !== "plan_quarantined") this.#count(result);
+      if (result.ok || result.reason !== "plan_quarantined") this.#count(result, actor, planId);
       if (result.ok) return json(200, result, requestId);
       const { status, code } = graduatedReadFailureStatus(result);
       return errorResponse(status, code, requestId, { reason: result.reason, detail: result.detail, result });
@@ -291,9 +306,19 @@ export class DaemonGraduatedReadStore {
     return json(200, { ok: true, deleted: true, planId }, requestId);
   }
 
-  #count(result: GraduatedReadExecutionResult): void {
+  #count(result: GraduatedReadExecutionResult, actor: AuthenticatedApiKey, planId: string): void {
     if (result.ok) this.#counters.executedOk++;
     else if (result.quarantine) this.#counters.executedQuarantined++;
     else this.#counters.executedFailed++;
+    const quarantined = !result.ok && result.quarantine;
+    this.#audit?.record({
+      event: quarantined ? "graduated_read.quarantined" : "graduated_read.executed",
+      principalId: actor.principalId,
+      credentialId: actor.keyId,
+      resourceId: planId,
+      outcome: result.ok ? "ok" : quarantined ? "denied" : "error",
+      ...(result.ok ? {} : { reason: result.reason }),
+      meta: { planDigest: result.planDigest, durationMs: result.durationMs },
+    });
   }
 }

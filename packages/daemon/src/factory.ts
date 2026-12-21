@@ -10,10 +10,12 @@ import {
   type RenderProfile,
   type WebhookOptions,
 } from "@belljar/contracts";
+import type { AuditService } from "@belljar/contracts/audit";
 import { LocalLeaseProvider, type LocalLeaseProviderOptions } from "@belljar/engine";
 import { type EncryptedProfileStore, sweepStaleRecordingDirs } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
 import type { DaemonApiKeyConfig } from "./actor-policy.ts";
+import { wireDaemonAudit } from "./audit-wiring.ts";
 import { DaemonAuthStore, type RouterServiceTokenConfig } from "./auth.ts";
 import type { DaemonGraduatedReadStore } from "./graduated-reads.ts";
 import { createDaemonHttpServer } from "./http.ts";
@@ -53,8 +55,13 @@ export interface CreateDaemonOptions extends WebhookOptions {
   artifactStore?: ArtifactStore;
   handleSignals?: boolean;
   onSignalExit?: () => void;
-  /** Optional I06 access-denial audit logger (authenticated individual records + 10 s anonymous buckets). */
+  /** I06 access-denial logger; when omitted, denials are bridged into the node's `AuditService`. */
   auditLog?: AccessAuditLog;
+  /**
+   * The node's audit log (`GET /v1/audit`, lifecycle events, SIEM). Flushed but not closed by `close()`.
+   * When omitted an in-memory one is created (with `artifactStore` for export) and closed with the server.
+   */
+  auditService?: AuditService;
   /** Pre-lease graduated-read store; one is created when omitted. */
   graduatedReads?: DaemonGraduatedReadStore;
   /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
@@ -210,6 +217,12 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     bootId,
     ...(options.journalDbPath ? { dbPath: options.journalDbPath } : {}),
   });
+  const audit = wireDaemonAudit({
+    nodeId,
+    ...(options.auditService ? { service: options.auditService } : {}),
+    ...(options.auditLog ? { auditLog: options.auditLog } : {}),
+    ...(options.artifactStore ? { artifactStore: options.artifactStore } : {}),
+  });
   const defaultUpstreamProxy =
     backendKind === "firecracker"
       ? options.firecrackerProviderOptions?.upstreamProxy
@@ -231,6 +244,8 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.profileStore ? { profileStore: options.profileStore } : {}),
     ...(options.artifactStore ? { artifactStore: options.artifactStore } : {}),
     ...(options.onLeaseAdmitted ? { onLeaseAdmitted: options.onLeaseAdmitted } : {}),
+    ...(options.onMutation ? { onMutation: options.onMutation } : {}),
+    audit: audit.audit,
   });
 
   const server = createDaemonHttpServer({
@@ -239,7 +254,9 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.publicOrigin ? { publicOrigin: options.publicOrigin } : {}),
     manager,
     auth,
-    ...(options.auditLog ? { auditLog: options.auditLog } : {}),
+    auditLog: audit.auditLog,
+    auditService: audit.audit.service,
+    audit,
     ...(options.idleShutdownMs !== undefined ? { idleShutdownMs: options.idleShutdownMs } : {}),
     ...(options.onIdleShutdown ? { onIdleShutdown: options.onIdleShutdown } : {}),
     ...(options.graduatedReads ? { graduatedReads: options.graduatedReads } : {}),

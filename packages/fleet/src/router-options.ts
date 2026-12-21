@@ -2,6 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { AuditCli } from "@belljar/contracts/audit";
 import { ROUTER_ARTIFACT_OPTIONS, ROUTER_ARTIFACT_SECRET_FLAGS } from "./artifact-routes.ts";
 import { DEFAULT_INTENTS_DB_FILENAME } from "./intents.ts";
 import type { FleetNodeConfig } from "./placement.ts";
@@ -50,6 +51,7 @@ export function routerUsage(): string {
     "  --artifact-store-s3-bucket <name>    ...or from a BYO S3/R2/MinIO bucket (env: BELLJAR_ARTIFACT_STORE_S3_BUCKET);",
     "                                       also -region, -endpoint, -prefix, -sse, -kms-key-id, -access-key-file",
     "                                       and -secret-key-file (or BELLJAR_ARTIFACT_STORE_S3_* env)",
+    ...AuditCli.USAGE,
     "  -h, --help                           Show this help text and exit",
   ].join("\n");
 }
@@ -136,6 +138,12 @@ export function readRouterFlags(argv: readonly string[]) {
     return 0;
   }
 
+  const auditSecretError = AuditCli.refuseSecretArgv(argv);
+  if (auditSecretError) {
+    console.error(auditSecretError);
+    return 1;
+  }
+
   for (const arg of argv) {
     const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
     if (FORBIDDEN_SECRET_FLAGS.has(flagName)) {
@@ -175,6 +183,7 @@ export function readRouterFlags(argv: readonly string[]) {
         "webhook-allow-loopback": { type: "boolean" },
         "insecure-node-transport": { type: "boolean" },
         ...ROUTER_ARTIFACT_OPTIONS,
+        ...AuditCli.OPTIONS,
       },
     });
     values = parsed.values;

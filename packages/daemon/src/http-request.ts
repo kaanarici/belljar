@@ -17,6 +17,7 @@ import {
   type WireErrorBody,
   type WireErrorCode,
 } from "@belljar/contracts";
+import type { AuditService } from "@belljar/contracts/audit";
 import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
 import type * as Leases from "./leases.ts";
 import { DaemonHttpError, getPreencodedJson } from "./ops.ts";
@@ -30,6 +31,8 @@ export interface DaemonHttpServerOptions {
   manager: Leases.DaemonLeaseManager;
   auth: DaemonAuthStore;
   auditLog?: AccessAuditLog;
+  /** Serves `GET /v1/audit` and `POST /v1/audit/export`; `startDaemon` always supplies one. */
+  auditService?: AuditService;
   idleShutdownMs?: number;
   onIdleShutdown?: () => void;
   /** Serve on this unix socket instead of hostname:port; `publicOrigin` then names the public front. */
@@ -50,6 +53,7 @@ export interface DaemonHttpServer {
   readonly origin: string;
   readonly manager: Leases.DaemonLeaseManager;
   readonly auth: DaemonAuthStore;
+  readonly auditService?: AuditService;
   health(): Response;
   drain(graceMs?: number): Promise<Leases.DrainResult>;
   close(): Promise<void>;

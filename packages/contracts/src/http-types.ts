@@ -61,6 +61,8 @@ export const HTTP_V1_ROUTES = {
   readyz: "/readyz",
   metrics: "/metrics",
   adminDrain: "/v1/admin/drain",
+  audit: "/v1/audit",
+  auditExport: "/v1/audit/export",
   version: "/v1/version",
   health: "/v1/health",
   capacity: "/v1/capacity",

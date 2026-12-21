@@ -2,7 +2,8 @@
 import { randomBytes } from "node:crypto";
 import { hostname as osHostname } from "node:os";
 import { debuglog } from "node:util";
-import { type CreateLease, WIRE_LIMITS } from "@belljar/contracts";
+import { type AccessAuditLog, type CreateLease, WIRE_LIMITS } from "@belljar/contracts";
+import { AuditService, PostgresAuditStore } from "@belljar/contracts/audit";
 import type { GraduatedReadTarget } from "./graduated-reads.ts";
 import { createIngressAuthenticator } from "./ingress-auth.ts";
 import type { CreateIntentStore } from "./intent-rules.ts";
@@ -67,9 +68,10 @@ export class FleetRouter {
   private readonly placement: LeasePlacement;
   private readonly handleHorizonMs: number;
   private readonly nodeIds: readonly string[];
+  readonly auditService: AuditService;
+  private readonly ownsAuditService: boolean;
   readonly webhooks: FleetWebhooks;
   constructor(options: FleetRouterOptions & FleetWebhookOptions) {
-    this.webhooks = new FleetWebhooks(options);
     assertNodeTransportSecurity(options.nodes, Boolean(options.allowInsecureNodeTransport));
 
     if (options.keyring) {
@@ -96,6 +98,43 @@ export class FleetRouter {
     }
 
     this.routerId = options.routerId?.trim() || generateDefaultRouterId();
+    if (options.auditService) {
+      this.auditService = options.auditService;
+      this.ownsAuditService = false;
+    } else {
+      const store = options.postgresClient
+        ? new PostgresAuditStore({ client: options.postgresClient })
+        : undefined;
+      this.auditService = new AuditService({
+        nodeId: this.routerId,
+        ...(store ? { store, ownsStore: false } : {}),
+        ...(options.artifactStore ? { artifactStore: options.artifactStore } : {}),
+      });
+      this.ownsAuditService = true;
+    }
+    this.webhooks = new FleetWebhooks({
+      ...options,
+      onMutation: (event, info) => {
+        this.auditService.recordAsync({
+          event,
+          principalId: info.principalId,
+          resourceId: info.webhookId,
+          outcome: "ok",
+          ...(info.url ? { meta: { origin: info.url } } : {}),
+        });
+        options.onMutation?.(event, info);
+      },
+      onLeaseEvent: (event, info) => {
+        this.auditService.recordAsync({
+          event,
+          principalId: info.principalId,
+          ...(info.credentialId ? { credentialId: info.credentialId } : {}),
+          leaseId: info.leaseId,
+          outcome: event === "lease.lost" ? "error" : "ok",
+        });
+        options.onLeaseEvent?.(event, info);
+      },
+    });
     const supportsReconcile = typeof this.intentStore.claimStalePendingIntents === "function";
     this.reconcileIntervalMs =
       options.reconcileIntervalMs !== undefined
@@ -294,6 +333,11 @@ export class FleetRouter {
   stop(): void {
     this.halt();
     void this.webhooks.close();
+    if (this.ownsAuditService) {
+      void this.auditService.close();
+    } else {
+      void this.auditService.flush();
+    }
     if (this.ownsIntentStore) {
       void this.intentStore.close();
     }
@@ -303,7 +347,15 @@ export class FleetRouter {
     this.halt();
     await this.webhooks.close();
     if (this.reconcilingPromise) {
-      await this.reconcilingPromise.catch(() => 0);
+      await this.reconcilingPromise.catch((error: unknown) => {
+        debuglog("belljar")(`router: reconciler close failed: ${String(error)}`);
+        return 0;
+      });
+    }
+    if (this.ownsAuditService) {
+      await this.auditService.close();
+    } else {
+      await this.auditService.flush();
     }
     if (this.ownsIntentStore) {
       await this.intentStore.close();
@@ -318,6 +370,8 @@ export interface FleetRouterServerOptions
 
 export interface FleetRouterServer {
   readonly router: FleetRouter;
+  readonly auditService: AuditService;
+  readonly auditLog: AccessAuditLog;
   readonly hostname: string;
   readonly port: number;
   readonly origin: string;

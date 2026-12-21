@@ -7,6 +7,7 @@ import {
   normalizeSessionStealth,
   SecretVaultError,
 } from "@belljar/contracts";
+import type * as Audit from "@belljar/contracts/audit";
 import {
   type ChromeBinaryInfo,
   LocalLeaseProvider,
@@ -20,6 +21,7 @@ import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
 import { allOrNothing, capture, hydrate } from "./fork-state.ts";
 import * as GraduatedReads from "./graduated-reads.ts";
 import { LocalSession } from "./local-session.ts";
+import { RemoteAuditClient } from "./remote-audit.ts";
 import { RemoteBrowserControl, UnsupportedRemoteOperationError } from "./remote-control.ts";
 import { RemoteLeaseProvider } from "./remote-provider.ts";
 import { BrowserSession, type SessionLineage } from "./session.ts";
@@ -57,6 +59,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   /** False when nothing on the egress path scans with `#secretVault`, so secrets must be refused. */
   readonly #secretTripwireWired: boolean;
   #localReads: GraduatedReads.LocalGraduatedReads | undefined;
+  readonly #audit: RemoteAuditClient | null = null;
 
   constructor(options: BrowserOptions.CreateBrowserOptions = {}) {
     this.#secretVault = options.secretVault ?? new SecretVault();
@@ -76,9 +79,17 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         ? options.endpoint
         : undefined;
     if (remoteEndpoint !== undefined) {
-      this.provider = new RemoteLeaseProvider({
+      const apiKey = BrowserOptions.remoteApiKey(options);
+      const remote = new RemoteLeaseProvider({
         endpoint: remoteEndpoint,
-        apiKey: BrowserOptions.remoteApiKey(options),
+        apiKey,
+        ...(options.fetch ? { fetch: options.fetch } : {}),
+      });
+      this.provider = remote;
+      this.#audit = new RemoteAuditClient({
+        endpoint: remote.baseOrigin,
+        apiKey,
+        ...(options.adminToken ? { adminToken: options.adminToken } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),
       });
       this.localProvider = null;
@@ -177,6 +188,18 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     return this.provider;
   }
 
+  #remoteAudit(): RemoteAuditClient {
+    this.#remote();
+    if (!this.#audit) throw new Error("This operation requires a remote endpoint");
+    return this.#audit;
+  }
+
+  /** Queries tamper-evident audit logs from the remote daemon or router. Remote only. */
+  readonly listAuditEvents = (query?: Audit.AuditQuery & { adminToken?: string }) =>
+    this.#remoteAudit().listAuditEvents(query);
+  /** Exports contiguous audit logs to the remote artifact store (admin token required). Remote only. */
+  readonly exportAuditLogs = (options?: Audit.AuditExportRequest & { adminToken?: string }) =>
+    this.#remoteAudit().exportAuditLogs(options);
   /** Principal-scoped files that persist across sessions; mount them with `open({ workspaceId })`. Remote only. */
   readonly workspace = (id: string) => this.#remote().artifacts.workspace(id);
   /** A lease's downloads by lease id or handle: live, or archived after `session.close()`. Remote only. */

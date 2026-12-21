@@ -16,6 +16,7 @@ import {
   type RunGraduatedReadRequest,
   summarizeGraduatedReadPlan,
 } from "@belljar/contracts";
+import type { AuditService } from "@belljar/contracts/audit";
 import type { AuthenticatedPrincipal } from "./node-client.ts";
 import { extractBearer, jsonResponse, readBodyCapped } from "./proxy.ts";
 
@@ -43,6 +44,7 @@ export interface FleetGraduatedReadServiceOptions {
   fetch: typeof globalThis.fetch;
   onTransportFailure?: (nodeId: string) => void;
   onTransportSuccess?: (nodeId: string) => void;
+  auditService?: AuditService;
 }
 
 type PlanEntry = {
@@ -150,7 +152,7 @@ export class FleetGraduatedReadService {
         return jsonResponse(200, { plans: summaries }, requestId);
       }
       case "register":
-        return this.#register(req, actor.principalId, requestId);
+        return this.#register(req, actor, requestId);
       case "execute": {
         const entry = plans?.get(route.planId);
         if (!entry) {
@@ -198,7 +200,8 @@ export class FleetGraduatedReadService {
     }
   }
 
-  async #register(req: Request, tenantId: string, requestId: string): Promise<Response> {
+  async #register(req: Request, actor: AuthenticatedPrincipal, requestId: string): Promise<Response> {
+    const tenantId = actor.principalId;
     const body = await this.#readJson(req, requestId);
     if (!body.ok) return body.response;
     const decoded = decodeRegisterGraduatedRead(body.value);
@@ -235,6 +238,14 @@ export class FleetGraduatedReadService {
     plans.set(plan.planId, entry);
     this.#tenants.set(tenantId, plans);
     this.#counters.registered++;
+    this.#options.auditService?.recordAsync({
+      event: "graduated_read.registered",
+      principalId: tenantId,
+      ...(actor.credentialId ? { credentialId: actor.credentialId } : {}),
+      resourceId: plan.planId,
+      outcome: "ok",
+      meta: { planDigest: plan.planDigest, steps: plan.steps.length },
+    });
     return jsonResponse(201, { plan: summarizeGraduatedReadPlan(entry.plan, entry) }, requestId);
   }
 
@@ -278,21 +289,53 @@ export class FleetGraduatedReadService {
       const status = dispatched.reason === "request_aborted" ? 499 : 503;
       return errorResponse(status, "service_unavailable", requestId, { reason: dispatched.reason });
     }
-    return this.#settle(entry, dispatched.result, requestId);
+    return this.#settle(entry, actor, dispatched.result, requestId);
   }
 
-  #settle(entry: PlanEntry, result: GraduatedReadExecutionResult, requestId: string): Response {
+  #settle(
+    entry: PlanEntry,
+    actor: AuthenticatedPrincipal,
+    result: GraduatedReadExecutionResult,
+    requestId: string,
+  ): Response {
+    const credential = actor.credentialId ? { credentialId: actor.credentialId } : {};
     if (result.ok) {
       entry.hits++;
       this.#counters.executedOk++;
       const auditRequested = entry.auditEveryN > 0 && entry.hits % entry.auditEveryN === 0;
+      this.#options.auditService?.recordAsync({
+        event: "graduated_read.executed",
+        principalId: actor.principalId,
+        ...credential,
+        resourceId: entry.plan.planId,
+        outcome: "ok",
+        meta: { planDigest: entry.plan.planDigest, durationMs: result.durationMs, auditRequested },
+      });
       return jsonResponse(200, { ...result, auditRequested }, requestId);
     }
     if (result.quarantine) {
       entry.quarantineReason ??= result.reason;
       this.#counters.executedQuarantined++;
+      this.#options.auditService?.recordAsync({
+        event: "graduated_read.quarantined",
+        principalId: actor.principalId,
+        ...credential,
+        resourceId: entry.plan.planId,
+        outcome: "denied",
+        reason: result.reason,
+        meta: { planDigest: entry.plan.planDigest, durationMs: result.durationMs },
+      });
     } else {
       this.#counters.executedFailed++;
+      this.#options.auditService?.recordAsync({
+        event: "graduated_read.executed",
+        principalId: actor.principalId,
+        ...credential,
+        resourceId: entry.plan.planId,
+        outcome: "error",
+        reason: result.reason,
+        meta: { planDigest: entry.plan.planDigest, durationMs: result.durationMs },
+      });
     }
     const { status, code } = graduatedReadFailureStatus(result);
     return errorResponse(status, code, requestId, { reason: result.reason, detail: result.detail, result });

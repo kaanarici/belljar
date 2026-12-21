@@ -166,6 +166,20 @@ export {
   TabError,
 } from "@belljar/contracts";
 export {
+  type AuditArchiveVerificationResult,
+  type AuditChainVerificationResult,
+  type AuditEvent,
+  type AuditEventType,
+  type AuditExportManifest,
+  type AuditExportReply,
+  type AuditExportRequest,
+  type AuditQuery,
+  type AuditQueryPage,
+  decodeAuditExportManifest,
+  verifyAuditChain,
+  verifyAuditExportArchive,
+} from "@belljar/contracts/audit";
+export {
   type ChromeBinaryInfo,
   GEO_PROFILES,
   type GeoProfileSpec,
@@ -442,6 +456,7 @@ export {
   type StagedLeaseUpload,
   type WorkspaceHandle,
 } from "./remote-artifacts.ts";
+export { RemoteAuditClient, type RemoteAuditClientOptions } from "./remote-audit.ts";
 export { RemoteHttpError, UnsupportedRemoteOperationError } from "./remote-control.ts";
 export {
   RemoteLeaseProvider,

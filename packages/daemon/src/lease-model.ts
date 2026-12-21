@@ -8,6 +8,7 @@ import {
   ProfileVersionConflictError,
   type RuntimeSession,
 } from "@belljar/runtime";
+import type { DaemonAudit } from "./audit-wiring.ts";
 import type { DaemonAuthStore, GrantEvictionReason } from "./auth.ts";
 import { admissionLabels, type DaemonJournal } from "./journal.ts";
 import { DaemonHttpError, type LeaseOpLane } from "./ops.ts";
@@ -296,6 +297,8 @@ export class LeaseContext {
   retiredEgressBytes = 0;
   /** Archives downloads at lease close and backs `workspaceId` mounts. */
   artifactStore?: Contracts.ArtifactStore;
+  /** The node's audit log; absent only when a caller builds the manager without one. */
+  audit?: DaemonAudit;
   /** Called once per admitted lease (a session owner records which lease it holds). */
   onAdmitted?: (leaseId: string) => void;
   onRetired?: (leaseId: string) => void;
