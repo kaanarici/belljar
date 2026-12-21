@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import {
   type PostgresQueryClient,
   type PostgresQueryResult,
@@ -105,6 +106,9 @@ function checkIncarnationAndClaimPredicate(
 export function createInMemoryPostgresClient(): InMemoryPostgresClient {
   const rows = new Map<string, PgIntentRow>();
   const queries: string[] = [];
+  // Real in-memory SQLite backing for belljar_{webhooks,webhook_deliveries,graduated_plans,audit_events}.
+  const auxDb = new Database(":memory:");
+  const AUX_TABLES_RE = /\bbelljar_(?:webhooks|webhook_deliveries|graduated_plans|audit_events)\b/i;
   const advisoryLocks = new Map<string, AdvisoryLockEntry>();
   let tableCreated = false;
   let tableColumns: string[] = [];
@@ -513,6 +517,12 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
       return { rows: [{ tenant_id: found.tenant_id } as unknown as Row], rowCount: 1 };
     }
 
+    if (AUX_TABLES_RE.test(normalized)) {
+      const localSql = normalized.replace(/\$(\d+)/g, "?$1").replace(/\s+FOR UPDATE SKIP LOCKED/gi, "");
+      const out = auxDb.query(localSql).all(...(params as SQLQueryBindings[])) as Row[];
+      return { rows: out, rowCount: out.length };
+    }
+
     throw new Error(`Unhandled SQL in mock Postgres client: ${normalized}`);
   };
 
@@ -572,10 +582,16 @@ export function createInMemoryPostgresClient(): InMemoryPostgresClient {
       return executeQuery<Row>(0, defaultTxState, sql, params);
     },
     async close() {
-      closed = true;
+      if (!closed) {
+        closed = true;
+        auxDb.close();
+      }
     },
     async end() {
-      closed = true;
+      if (!closed) {
+        closed = true;
+        auxDb.close();
+      }
     },
   };
 }
