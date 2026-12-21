@@ -4,6 +4,7 @@ import type * as Contracts from "@belljar/contracts";
 import { IncompleteCloseError, StaleGenerationError } from "@belljar/contracts";
 import { type BrowserSlot, BrowserSlots, type LocalLeaseProviderOptions } from "./browser-slots.ts";
 import type { ChromeBinaryInfo } from "./chrome-binary.ts";
+import type { PinnedProxyHostMap } from "./egress/proxy-config.ts";
 import { capacityFromAdmission, refuseAcquire, singleFlightTeardown } from "./lease-capacity.ts";
 import { LeaseCustody } from "./lease-custody.ts";
 import { type ActiveLeaseRecord, bindSlot } from "./slot-binding.ts";
@@ -325,7 +326,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
     leaseId: string,
     generation: number,
     nextProxy: Contracts.UpstreamProxyConfig | null,
-    options: { closeActiveConnections?: boolean } = {},
+    options: { closeActiveConnections?: boolean; pinnedProxyHosts?: PinnedProxyHostMap } = {},
   ): Contracts.RotateProxyReply {
     const record = this.custody.leases.get(leaseId);
     if (!record) throw new StaleGenerationError(leaseId, generation, -1);

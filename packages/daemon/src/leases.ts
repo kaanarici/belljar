@@ -78,37 +78,31 @@ export interface DaemonLeaseManagerOptions extends Contracts.WebhookOptions {
   profileStore?: EncryptedProfileStore;
   /** Post-close download archive and persistent workspaces (`/v1/workspaces`, `CreateLease.workspaceId`). */
   artifactStore?: Contracts.ArtifactStore;
-  /** Optional default upstream proxy used to align remote persona geo/timezone/locale. */
   defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
+  defaultFallbackUpstreamProxies?: readonly Contracts.UpstreamProxyConfig[];
   onLeaseAdmitted?: (leaseId: string) => void;
-  /** Records lease, grant, file, profile, secret, egress and webhook events. */
   audit?: DaemonAudit;
-  /** Exits for `POST /v1/leases/:id/proxy` with `poolNext: true`. */
   proxyPool?: UpstreamProxyPool;
-  /** Lets an explicit rotation name a loopback proxy host. Default false. */
   allowLoopbackProxy?: boolean;
-  /** Extra trusted roots for `POST /v1/fetch` (the local provider gets its own copy). */
+  /** Lets explicit proxy rotations enable remote DNS (`socks5h:` / `allowUpstreamHostnameResolution`). Default false. */
+  allowRemoteProxyDns?: boolean;
   caBundlePem?: string | readonly string[];
 }
 
-/**
- * Coordinates one daemon's leases: node lifecycle and capacity, and delegates admission
- * (`LeaseCreator`), grant-scoped access (`LeaseAccess`), and teardown/drain (`LeaseReaper`).
- */
 export class DaemonLeaseManager {
   readonly webhooks: DaemonWebhooks;
   readonly nodeId: string;
   readonly bootId: string;
   private readonly ctx: Lease.LeaseContext;
-  /** Idempotent admission: `POST /v1/leases`. */
   readonly creator: LeaseCreator;
-  /** Grant-scoped status, control, ops, live view, CDP gateway, files, and profiles. */
   readonly access: LeaseAccess;
   private readonly reaper: LeaseReaper;
   readonly proxyPool?: UpstreamProxyPool;
   readonly allowLoopbackProxy: boolean;
+  readonly allowRemoteProxyDns: boolean;
   readonly caBundlePem?: string | readonly string[];
   readonly defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
+  readonly defaultFallbackUpstreamProxies?: readonly Contracts.UpstreamProxyConfig[];
   private readonly drainGraceMs: number;
   private readonly asyncReap: boolean;
   private healthState: Contracts.HealthState = "accepting";
@@ -147,8 +141,10 @@ export class DaemonLeaseManager {
     });
     this.proxyPool = options.proxyPool;
     this.allowLoopbackProxy = options.allowLoopbackProxy === true;
+    this.allowRemoteProxyDns = options.allowRemoteProxyDns === true;
     this.caBundlePem = options.caBundlePem;
     this.defaultUpstreamProxy = options.defaultUpstreamProxy;
+    this.defaultFallbackUpstreamProxies = options.defaultFallbackUpstreamProxies;
     this.drainGraceMs = options.drainGraceMs ?? 30_000;
     this.asyncReap = Boolean(options.asyncReap);
     if (options.initialNodeState) {

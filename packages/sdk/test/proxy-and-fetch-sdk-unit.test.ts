@@ -275,6 +275,14 @@ describe("SDK remote proxy & fetch helpers (zero-Chrome)", () => {
     nextStatus = 503;
     nextPayload = { error: { code: "service_unavailable", reason: "no_healthy_proxy", retryable: true } };
     await expect(session.rotateProxy({ poolNext: true })).rejects.toBeInstanceOf(RemoteHttpError);
+
+    // Closed control must return a rejected promise (not a synchronous throw).
+    await control.close();
+    let caughtClosed: unknown;
+    await control.rotateProxy({ proxy: null }).catch((err) => {
+      caughtClosed = err;
+    });
+    expect(caughtClosed).toBeInstanceOf(Error);
   });
 
   test("local session.rotateProxy calls provider.rotateLeaseProxy with exact args and rejects poolNext", async () => {

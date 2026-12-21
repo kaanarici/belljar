@@ -325,10 +325,10 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
     });
   }
 
-  rotateProxy(request: Contracts.RotateProxyRequest): Promise<Contracts.RotateProxyReply> {
+  async rotateProxy(request: Contracts.RotateProxyRequest): Promise<Contracts.RotateProxyReply> {
     if (this.closed) throw new Error(`RemoteBrowserControl for lease ${this.leaseId} is closed`);
     if (!this.provider.rotateProxy) throw new UnsupportedRemoteOperationError("rotateProxy");
-    return this.provider.rotateProxy({ ...this.remoteCall(), request });
+    return await this.provider.rotateProxy({ ...this.remoteCall(), request });
   }
 
   async navigate(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {

@@ -126,6 +126,8 @@ export class BrokerState {
   readonly defaultProxyRoutes?: readonly ParsedProxyRouteRule[];
   proxyRoutes: readonly ParsedProxyRouteRule[];
   proxyRotations = 0;
+  /** Incremented whenever active connections are torn down (`revoke()` or `rotateProxy` with close). */
+  closeEpoch = 0;
   tier: Contracts.EgressTier;
   egressLabel: string;
   costUsdPerGb: number;

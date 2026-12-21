@@ -78,8 +78,14 @@ export function dialSocksTunnel(
 ) {
   const { binding, clientSocket, validation, ctx } = tunnel;
   const remote = candidate.allowUpstreamHostnameResolution;
+  const closeEpoch = state.closeEpoch;
   const onConnected = (conn: Socks5Connection) => {
     const upstream = conn.socket;
+    if (!state.isBindingActive(binding) || state.closeEpoch !== closeEpoch || clientSocket.destroyed) {
+      upstream.destroy();
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      return;
+    }
     tunnel.activeUpstream = upstream;
     state.trackSocket(upstream);
     tunnel.bytesSent += conn.bytesSent;
@@ -124,12 +130,14 @@ export function dialSocksTunnel(
     );
   };
   dialSocks5({
-    proxyHost: candidate.hostname,
+    proxyHost: candidate.pinnedAddress?.ip ?? candidate.hostname,
     proxyPort: candidate.port,
+    ...(candidate.pinnedAddress ? { proxyFamily: candidate.pinnedAddress.family } : {}),
     ...(candidate.socksAuth ? { auth: candidate.socksAuth } : {}),
     destinationHost: remote ? ctx.target.hostname : validation.ip,
     destinationPort: ctx.target.port,
     resolveRemotely: remote,
     timeoutMs: state.upstreamTimeoutMs,
+    onSocket: (sock) => state.trackSocket(sock),
   }).then(onConnected, onFailed);
 }

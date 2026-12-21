@@ -61,6 +61,7 @@ export interface FetchPageOptions extends Partial<Omit<NavigationPolicy, "name">
   readonly policyRegistry?: NavigationPolicyRegistry;
   readonly profile?: FetchProfileAuth;
   readonly upstreamProxy?: UpstreamProxyConfig;
+  readonly fallbackUpstreamProxies?: readonly UpstreamProxyConfig[];
   readonly broker?: HostEgressBroker;
   readonly useEgressBroker?: boolean;
   readonly caBundlePem?: string | readonly string[];
@@ -195,18 +196,31 @@ async function validateAndPinHop(
   return { url: parsed, pin: { ip: chosen.address, family: chosen.family === 6 ? 6 : 4 } };
 }
 
+function estimateRequestHeadBytes(
+  headers: Readonly<Record<string, string>>,
+  cookies: readonly SessionCookieState[] | undefined,
+): number {
+  let bytes = 0;
+  for (const [k, v] of Object.entries(headers)) bytes += Buffer.byteLength(k) + Buffer.byteLength(v) + 4;
+  if (cookies) {
+    for (const c of cookies) bytes += Buffer.byteLength(c.name) + Buffer.byteLength(c.value) + 4;
+  }
+  return bytes;
+}
+
 function toBrokerEgressPolicy(
   policy: ResolvedNavigationPolicy,
   maxBytes: number,
   maxRedirects: number,
   body: string | Uint8Array | undefined,
+  requestHeadBytes: number,
 ): EgressPolicy {
   const allowPublicInternet = policy.allowedOrigins.includes("*");
   const allowedOrigins = policy.allowedOrigins.filter((origin) => origin !== "*");
   const bodyBytes = typeof body === "string" ? Buffer.byteLength(body) : (body?.byteLength ?? 0);
-  // Broker meters wire bytes (TLS handshake, headers, body, and redirects) across the whole binding;
-  // add bounded per-hop framing headroom so fetchPage's response-body maxBytes check stays exact.
-  const maxTotal = (maxRedirects + 1) * (maxBytes + bodyBytes + 64 * 1024);
+  // Broker meters wire bytes (TLS handshake, request/response headers, cookies, body, and redirects)
+  // across the whole binding; include request header/cookie size + 64 KiB framing headroom per hop.
+  const maxTotal = (maxRedirects + 1) * (maxBytes + bodyBytes + requestHeadBytes + 64 * 1024);
   return {
     ...(allowPublicInternet ? { allowPublicInternet: true } : { allowPublicInternet: false, allowedOrigins }),
     ...(policy.allowLoopbackOrigins.length > 0
@@ -360,9 +374,13 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}):
     if (!options.broker && (options.upstreamProxy || options.useEgressBroker)) {
       ownedBroker = await HostEgressBroker.start({
         ...(options.upstreamProxy ? { upstreamProxy: options.upstreamProxy } : {}),
+        ...(options.fallbackUpstreamProxies
+          ? { fallbackUpstreamProxies: options.fallbackUpstreamProxies }
+          : {}),
         ...(ca ? { upstreamProxyCa: ca } : {}),
       });
-      const egressPolicy = toBrokerEgressPolicy(policy, maxBytes, maxRedirects, body);
+      const headBytes = estimateRequestHeadBytes(baseHeaders, profileAuth?.cookies);
+      const egressPolicy = toBrokerEgressPolicy(policy, maxBytes, maxRedirects, body, headBytes);
       ownedBroker.bind(`fetch-${randomUUID()}`, 1, egressPolicy);
       brokerPort = ownedBroker.port;
     }

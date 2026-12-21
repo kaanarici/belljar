@@ -87,7 +87,6 @@ export interface RouterServeOptions
   hostname?: string;
   port?: number;
   publicOrigin?: string;
-  /** Dedicated admin tokens authorizing POST /v1/admin/drain and /v1/audit/export (fail-closed when omitted). */
   adminTokens?: readonly string[];
   maxBodyBytes?: number;
   maxPreOpenFrames?: number;
@@ -96,9 +95,7 @@ export interface RouterServeOptions
   maxWsBufferedBytes?: number;
   wsConnectTimeoutMs?: number;
   fetch?: typeof globalThis.fetch;
-  /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
   allowLoopbackGraduatedReads?: boolean;
-  /** Durable store for webhooks, DLQ and graduated-read plans. */
   controlStore?: ControlStore;
 }
 
@@ -167,10 +164,7 @@ async function formatPrometheusMetrics(
   return `${lines.join("\n")}\n`;
 }
 
-/**
- * Parses POST /v1/leases after ingress auth: idempotency key, JSON media type, capped body, and the
- * optional encrypted-profile extension. Returns a ready-to-send error Response on any rejection.
- */
+/** Parses POST /v1/leases after ingress auth: idempotency key, JSON type, capped body, and optional profile. */
 async function parseCreateRequest(
   req: Request,
   url: URL,
@@ -423,13 +417,14 @@ export function serveFleetRouter(
       try {
         const url = new URL(req.url);
         path = url.pathname;
-        if (req.method === "GET" && path === HTTP_V1_ROUTES.livez) {
-          const state = router.isDraining() ? "draining" : "healthy";
-          return jsonResponse(200, { ok: true, state }, requestId);
-        }
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.livez)
+          return jsonResponse(
+            200,
+            { ok: true, state: router.isDraining() ? "draining" : "healthy" },
+            requestId,
+          );
         if (req.method === "GET" && path === HTTP_V1_ROUTES.readyz) {
-          const ok = await router.isHealthy();
-          if (ok) return jsonResponse(200, { ok: true, state: "healthy" }, requestId);
+          if (await router.isHealthy()) return jsonResponse(200, { ok: true, state: "healthy" }, requestId);
           const draining = router.isDraining();
           return makeUnavailableError(requestId, {
             reason: draining ? "host_draining" : "intent_store_unavailable",
@@ -449,10 +444,12 @@ export function serveFleetRouter(
         }
         if (req.method === "POST" && path === HTTP_V1_ROUTES.adminDrain)
           return audit.drain(req, router, requestId);
-        if (req.method === "GET" && path === HTTP_V1_ROUTES.version) {
-          const v = { version: CATALOG_VERSION, minClient: CATALOG_MIN_CLIENT_VERSION };
-          return jsonResponse(200, v, requestId);
-        }
+        if (req.method === "GET" && path === HTTP_V1_ROUTES.version)
+          return jsonResponse(
+            200,
+            { version: CATALOG_VERSION, minClient: CATALOG_MIN_CLIENT_VERSION },
+            requestId,
+          );
         if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
           const ok = await router.isHealthy();
           const state: HealthReply["state"] = router.isDraining()
@@ -464,7 +461,10 @@ export function serveFleetRouter(
         }
         const graduated = await reads.handle(req, path, authenticateApiKey, requestId);
         if (graduated) return graduated;
-        if (path === HTTP_V1_ROUTES.fetch) return await fetchRoute(req, requestId);
+        if (path === HTTP_V1_ROUTES.fetch) {
+          const origin = new URL(options.publicOrigin ?? `http://${hostname}:${srv.port ?? requestedPort}`);
+          return await fetchRoute(req, requestId, origin);
+        }
         if (req.method === "POST" && path === HTTP_V1_ROUTES.leases)
           return await handleCreateLease(req, url, requestId);
         return await routeLease(req, srv, url, requestId);

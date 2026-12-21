@@ -146,6 +146,9 @@ async function runFetch(
     ...allow,
     useEgressBroker: true,
     ...(manager.defaultUpstreamProxy ? { upstreamProxy: manager.defaultUpstreamProxy } : {}),
+    ...(manager.defaultFallbackUpstreamProxies?.length
+      ? { fallbackUpstreamProxies: manager.defaultFallbackUpstreamProxies }
+      : {}),
     ...(manager.caBundlePem ? { caBundlePem: manager.caBundlePem } : {}),
     ...(profileId !== undefined && store
       ? { profile: { store, profileId, principalId: actor.principalId } }

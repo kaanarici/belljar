@@ -80,6 +80,8 @@ export interface CreateDaemonOptions extends WebhookOptions {
   proxyPool?: UpstreamProxyPool;
   /** Lets an explicit proxy rotation name a loopback proxy host. Default false (403 `proxy_host_forbidden`). */
   allowLoopbackProxy?: boolean;
+  /** Lets explicit proxy rotations enable remote DNS (`socks5h:` / `allowUpstreamHostnameResolution`). Default false. */
+  allowRemoteProxyDns?: boolean;
   /** Corporate roots trusted by local leases and `POST /v1/fetch`; invalid PEM refuses to start. */
   caBundlePem?: string | readonly string[];
   /** Session owner and agent front wiring; see owner-process.ts and agent-front.ts. */
@@ -248,6 +250,8 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     backendKind === "firecracker"
       ? options.firecrackerProviderOptions?.upstreamProxy
       : options.localProviderOptions?.upstreamProxy;
+  const defaultFallbackUpstreamProxies =
+    backendKind === "firecracker" ? undefined : options.localProviderOptions?.fallbackUpstreamProxies;
   const manager = new DaemonLeaseManager({
     nodeId,
     bootId,
@@ -263,6 +267,7 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.dlqPollIntervalMs !== undefined ? { dlqPollIntervalMs: options.dlqPollIntervalMs } : {}),
     ...(options.defaultRenderProfile ? { defaultRenderProfile: options.defaultRenderProfile } : {}),
     ...(defaultUpstreamProxy ? { defaultUpstreamProxy } : {}),
+    ...(defaultFallbackUpstreamProxies?.length ? { defaultFallbackUpstreamProxies } : {}),
     ...(options.drainGraceMs !== undefined ? { drainGraceMs: options.drainGraceMs } : {}),
     ...(options.asyncReap !== undefined ? { asyncReap: options.asyncReap } : {}),
     ...(options.maxConcurrentReaps !== undefined ? { maxConcurrentReaps: options.maxConcurrentReaps } : {}),
@@ -273,6 +278,7 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.onMutation ? { onMutation: options.onMutation } : {}),
     ...(options.proxyPool ? { proxyPool: options.proxyPool } : {}),
     ...(options.allowLoopbackProxy ? { allowLoopbackProxy: true } : {}),
+    ...(options.allowRemoteProxyDns ? { allowRemoteProxyDns: true } : {}),
     ...(caBundlePem ? { caBundlePem } : {}),
     audit: audit.audit,
   });

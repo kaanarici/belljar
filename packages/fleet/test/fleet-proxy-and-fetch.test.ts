@@ -224,6 +224,10 @@ describe("fleet router proxy rotation and /v1/fetch", () => {
     ).toBe(401);
     const plain = await call(HTTP_V1_ROUTES.fetch, KEY_A, { method: "POST", body: "{}" });
     expect(plain.status).toBe(415);
+    const crossOrigin = await postJson(HTTP_V1_ROUTES.fetch, KEY_A, fetchReq, {
+      origin: "https://evil.example",
+    });
+    expect([crossOrigin.status, (await errorOf(crossOrigin)).reason]).toEqual([403, "origin_not_allowed"]);
   });
 
   test("POST /v1/fetch fails over from a dead daemon and serves the caller's profile cookies", async () => {

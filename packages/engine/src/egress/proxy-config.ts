@@ -7,6 +7,13 @@ import { parseIpv6Bytes } from "./ip.ts";
 
 export type UpstreamProxyProtocol = "http:" | "https:" | "socks5:" | "socks5h:";
 
+export interface PinnedProxyAddress {
+  readonly ip: string;
+  readonly family: 4 | 6;
+}
+
+export type PinnedProxyHostMap = ReadonlyMap<string, PinnedProxyAddress>;
+
 export interface ParsedProxyRouteRule {
   readonly domainPattern: string;
   readonly proxy: ParsedUpstreamProxy | "direct";
@@ -16,6 +23,8 @@ export interface ParsedUpstreamProxy {
   readonly protocol: UpstreamProxyProtocol;
   readonly hostname: string;
   readonly port: number;
+  /** Validated IP address pinned at admission/rotation time to prevent DNS-rebinding TOCTOU. */
+  readonly pinnedAddress?: PinnedProxyAddress;
   /** HTTP(S) proxies only: `Basic` credentials for `Proxy-Authorization`. */
   readonly proxyAuthHeader?: string;
   /** SOCKS5 proxies only: RFC 1929 username/password. */
@@ -41,7 +50,10 @@ function isProxyProtocol(protocol: string): protocol is UpstreamProxyProtocol {
 }
 
 /** Parses route rules once so request handling never re-parses proxy URLs. Throws on an invalid pattern. */
-export function parseProxyRoutes(routes: readonly ProxyRouteRule[] | undefined): ParsedProxyRouteRule[] {
+export function parseProxyRoutes(
+  routes: readonly ProxyRouteRule[] | undefined,
+  pinnedProxyHosts?: PinnedProxyHostMap,
+): ParsedProxyRouteRule[] {
   if (!routes || routes.length === 0) return [];
   if (routes.length > PROXY_ROUTE_MAX_RULES) {
     throw new RangeError(`proxy routes exceed maximum of ${PROXY_ROUTE_MAX_RULES} rules`);
@@ -51,7 +63,8 @@ export function parseProxyRoutes(routes: readonly ProxyRouteRule[] | undefined):
     if (!domainPattern) throw new Error("Invalid proxy route domainPattern");
     return {
       domainPattern,
-      proxy: rule.proxy === "direct" ? "direct" : parseUpstreamProxyConfig(rule.proxy),
+      proxy:
+        rule.proxy === "direct" ? "direct" : parseUpstreamProxyConfig(rule.proxy, true, pinnedProxyHosts),
     };
   });
 }
@@ -68,6 +81,7 @@ export function sanitizeEgressLabel(label: string | undefined, fallback: EgressT
 export function parseUpstreamProxyConfig(
   config: UpstreamProxyConfig,
   allowFallbacks = true,
+  pinnedProxyHosts?: PinnedProxyHostMap,
 ): ParsedUpstreamProxy {
   let parsed: URL;
   try {
@@ -113,15 +127,17 @@ export function parseUpstreamProxyConfig(
 
   const fallbackProxies =
     allowFallbacks && config.fallbackProxies && config.fallbackProxies.length > 0
-      ? config.fallbackProxies.map((fb) => parseUpstreamProxyConfig(fb, false))
+      ? config.fallbackProxies.map((fb) => parseUpstreamProxyConfig(fb, false, pinnedProxyHosts))
       : undefined;
 
-  const routes = allowFallbacks ? parseProxyRoutes(config.routes) : [];
+  const routes = allowFallbacks ? parseProxyRoutes(config.routes, pinnedProxyHosts) : [];
+  const pinnedAddress = pinnedProxyHosts?.get(hostname.toLowerCase());
 
   return {
     protocol,
     hostname,
     port,
+    ...(pinnedAddress ? { pinnedAddress } : {}),
     ...(proxyAuthHeader ? { proxyAuthHeader } : {}),
     ...(socksAuth ? { socksAuth } : {}),
     tier: config.tier,

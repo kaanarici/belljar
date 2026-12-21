@@ -149,14 +149,23 @@ export async function brokerHttpRequest(
     let settled = false;
     let tlsSocket: tls.TLSSocket | undefined;
     let agent: TunnelHttpsAgent | undefined;
-    const cleanup = () => {
+    let req: http.ClientRequest | undefined;
+    const onAbort = () => {
+      req?.destroy();
+      failReq(abortErr(safeUrl));
+    };
+    const cleanup = (destroySockets = false) => {
       signal.removeEventListener("abort", onAbort);
+      if (destroySockets) {
+        if (tlsSocket && !tlsSocket.destroyed) tlsSocket.destroy();
+        if (tunnelSocket && !tunnelSocket.destroyed) tunnelSocket.destroy();
+      }
       agent?.destroy();
     };
     const settle = (err: Error | null, res?: RawHttpResponse) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      cleanup(err !== null);
       if (err) reject(err);
       else if (res) resolve(res);
     };
@@ -168,6 +177,7 @@ export async function brokerHttpRequest(
         res.resume();
         return failReq(egressError(403, reason, safeUrl));
       }
+      if (!req) return;
       collectHttpResponse(req, res, maxBytes, safeUrl, failReq, (r) => settle(null, r));
     };
     if (secure) {
@@ -179,6 +189,7 @@ export async function brokerHttpRequest(
           ...(isIP(rawHost) === 0 ? { servername: rawHost } : {}),
           ...(ca ? { ca: [...ca] } : {}),
           rejectUnauthorized: true,
+          checkServerIdentity: (_host, cert) => tls.checkServerIdentity(rawHost, cert),
         });
         tlsSocket.once("error", (err) =>
           failReq(new FetchPolicyError("fetch_failed", err.message, { url: safeUrl, cause: err })),
@@ -187,26 +198,40 @@ export async function brokerHttpRequest(
       });
     }
     const opts = { method, headers: cleanHeaders };
-    const req = secure
-      ? https.request(
-          { ...opts, hostname: rawHost, port: Number(port), path: `${url.pathname}${url.search}`, agent },
-          onResponse,
-        )
-      : http.request(
-          { ...opts, hostname: "127.0.0.1", port: brokerPort, path: url.toString(), agent: false },
-          onResponse,
-        );
-    const onAbort = () => {
-      req.destroy();
-      tlsSocket?.destroy();
-      tunnelSocket?.destroy();
-      failReq(abortErr(safeUrl));
-    };
+    try {
+      req = secure
+        ? https.request(
+            { ...opts, hostname: rawHost, port: Number(port), path: `${url.pathname}${url.search}`, agent },
+            onResponse,
+          )
+        : http.request(
+            { ...opts, hostname: "127.0.0.1", port: brokerPort, path: url.toString(), agent: false },
+            onResponse,
+          );
+    } catch (error) {
+      failReq(
+        new FetchPolicyError("fetch_failed", error instanceof Error ? error.message : String(error), {
+          url: safeUrl,
+          cause: error,
+        }),
+      );
+      return;
+    }
     signal.addEventListener("abort", onAbort, { once: true });
-    req.on("close", cleanup);
+    req.on("close", () => cleanup(false));
     req.on("error", (e) =>
       failReq(new FetchPolicyError("fetch_failed", e.message, { url: safeUrl, retryable: true, cause: e })),
     );
-    req.end(body);
+    try {
+      req.end(body);
+    } catch (error) {
+      req.destroy();
+      failReq(
+        new FetchPolicyError("fetch_failed", error instanceof Error ? error.message : String(error), {
+          url: safeUrl,
+          cause: error,
+        }),
+      );
+    }
   });
 }

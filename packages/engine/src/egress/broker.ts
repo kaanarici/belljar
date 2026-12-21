@@ -8,7 +8,7 @@ import { BrokerState, type HostEgressBrokerOptions } from "./broker-state.ts";
 import { handleConnectRequest } from "./connect-tunnel.ts";
 import { failProxyResponse } from "./exchange-streams.ts";
 import { handleHttpProxyRequest } from "./http-forwarding.ts";
-import { parseProxyRoutes, parseUpstreamProxyConfig } from "./proxy-config.ts";
+import { type PinnedProxyHostMap, parseProxyRoutes, parseUpstreamProxyConfig } from "./proxy-config.ts";
 
 const BYTES_PER_DECIMAL_GB = 1_000_000_000;
 
@@ -93,12 +93,20 @@ export class HostEgressBroker {
    */
   rotateProxy(
     nextProxy: Contracts.UpstreamProxyConfig | null,
-    options: { closeActiveConnections?: boolean; proxyRoutes?: readonly Contracts.ProxyRouteRule[] } = {},
+    options: {
+      closeActiveConnections?: boolean;
+      proxyRoutes?: readonly Contracts.ProxyRouteRule[];
+      pinnedProxyHosts?: PinnedProxyHostMap;
+    } = {},
   ): Contracts.RotateProxyReply {
     const state = this.#state;
-    const parsed = nextProxy ? parseUpstreamProxyConfig(nextProxy) : null;
-    const routes = options.proxyRoutes ? parseProxyRoutes(options.proxyRoutes) : undefined;
-    state.applyUpstreamProxy(parsed, routes, false);
+    const parsed = nextProxy ? parseUpstreamProxyConfig(nextProxy, true, options.pinnedProxyHosts) : null;
+    const routes = options.proxyRoutes
+      ? parseProxyRoutes(options.proxyRoutes, options.pinnedProxyHosts)
+      : undefined;
+    // Preserve operator-configured default routes/fallbacks when switching to another proxy,
+    // and clear them only when explicitly rotating to direct (`null`).
+    state.applyUpstreamProxy(parsed, routes, parsed !== null);
     state.proxyRotations += 1;
     if (options.closeActiveConnections !== false) {
       this.#closeConnections();
@@ -125,6 +133,7 @@ export class HostEgressBroker {
 
   #closeConnections(): void {
     const state = this.#state;
+    state.closeEpoch += 1;
     for (const upstreamRes of state.activeUpstreamResponses) {
       upstreamRes.destroy();
     }

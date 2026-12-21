@@ -2,6 +2,7 @@
 import type { CdpGateway } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
 import { sanitizeRetirementReceipt, WS_CLOSE_CODES } from "@belljar/contracts";
+import type { PinnedProxyHostMap } from "@belljar/engine";
 import {
   type LoadedProfile,
   ProfileAuthError,
@@ -95,7 +96,7 @@ export interface DaemonHostBackend extends Contracts.HostBackend {
     leaseId: string,
     generation: number,
     nextProxy: Contracts.UpstreamProxyConfig | null,
-    options?: { closeActiveConnections?: boolean },
+    options?: { closeActiveConnections?: boolean; pinnedProxyHosts?: PinnedProxyHostMap },
   ): Contracts.RotateProxyReply;
 }
 

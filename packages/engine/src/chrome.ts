@@ -4,16 +4,17 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import tls from "node:tls";
 import {
   BelljarError,
   type ChromeDisplayMode,
   type ChromeGraphicsMode,
   type RenderProfile,
 } from "@belljar/contracts";
-import { extractSpkiPinsFromPem, parsePemCertificates } from "@belljar/contracts/proxy";
 import * as ChromeBinary from "./chrome-binary.ts";
+import { mergeSpkiPins, seedChromeNssDb, writeCaBundleFile } from "./chrome-ca.ts";
 import { isProcessAlive, isProcessGroupAlive } from "./process-group.ts";
+
+export { mergeSpkiPins, seedChromeNssDb, writeCaBundleFile } from "./chrome-ca.ts";
 
 export {
   inspectProcessGroup,
@@ -82,6 +83,7 @@ export function buildChromeEnv(
   locale?: string,
   platform: NodeJS.Platform = process.platform,
   caBundlePath?: string,
+  homeOverride?: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(sourceEnv)) {
@@ -96,25 +98,8 @@ export function buildChromeEnv(
     env.LANG = `${locale.replace(/-/g, "_")}.UTF-8`;
   }
   if (caBundlePath) env.SSL_CERT_FILE = caBundlePath;
+  if (homeOverride) env.HOME = homeOverride;
   return env;
-}
-
-/** Sorted union of explicit SPKI pins and the pins of every certificate in `caBundlePem`. */
-export function mergeSpkiPins(
-  spkiPins: readonly string[] | undefined,
-  caBundlePem: string | readonly string[] | undefined,
-): string[] {
-  const pins = new Set((spkiPins ?? []).filter(Boolean));
-  if (caBundlePem !== undefined) for (const pin of extractSpkiPinsFromPem(caBundlePem)) pins.add(pin);
-  return [...pins].sort();
-}
-
-/** Writes public roots plus the validated corporate roots so `SSL_CERT_FILE` never drops public trust. */
-export function writeCaBundleFile(userDataDir: string, caBundlePem: string | readonly string[]): string {
-  const path = join(userDataDir, "ca-bundle.pem");
-  const certs = [...tls.rootCertificates, ...parsePemCertificates(caBundlePem)];
-  writeFileSync(path, `${certs.join("\n")}\n`, { mode: 0o600 });
-  return path;
 }
 
 const SAFE_DISABLED_CHROME_FEATURES = [
@@ -347,9 +332,11 @@ export function createRetryableProcessReaper(
   };
 }
 
-export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrome {
-  const executablePath = ChromeBinary.detectChromeExecutable(options.executablePath);
-  const userDataDir = mkdtempSync(join(tmpdir(), "belljar-chrome-"));
+function prepareChromeLaunch(
+  executablePath: string,
+  options: LaunchChromeOptions,
+  userDataDir: string,
+): { chromeArgs: string[]; env: NodeJS.ProcessEnv } {
   seedChromeWebRtcPreferences(userDataDir, buildAcceptLanguages(options.renderProfile), {
     disablePdfViewer: options.renderProfile.enablePdfViewer === false,
   });
@@ -359,14 +346,37 @@ export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrom
       options.chromeMajorVersion ?? ChromeBinary.inspectChromeBinary(executablePath).major,
       options.renderProfile,
     );
+  const nssSeeded = options.caBundlePem ? seedChromeNssDb(userDataDir, options.caBundlePem) : false;
   const resolvedOptions: LaunchChromeOptions = {
     ...options,
     userAgent: resolvedUserAgent,
+    ...(nssSeeded ? { caBundlePem: undefined } : {}),
   };
   const chromeArgs = buildChromeArgs(resolvedOptions, userDataDir);
   const caBundlePath = options.caBundlePem ? writeCaBundleFile(userDataDir, options.caBundlePem) : undefined;
   const { timeZone, locale } = options.renderProfile;
-  const env = buildChromeEnv(process.env, timeZone, locale, process.platform, caBundlePath);
+  const env = buildChromeEnv(
+    process.env,
+    timeZone,
+    locale,
+    process.platform,
+    caBundlePath,
+    nssSeeded ? userDataDir : undefined,
+  );
+  return { chromeArgs, env };
+}
+
+export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrome {
+  const executablePath = ChromeBinary.detectChromeExecutable(options.executablePath);
+  const userDataDir = mkdtempSync(join(tmpdir(), "belljar-chrome-"));
+  let chromeArgs: string[];
+  let env: NodeJS.ProcessEnv;
+  try {
+    ({ chromeArgs, env } = prepareChromeLaunch(executablePath, options, userDataDir));
+  } catch (error) {
+    rmSync(userDataDir, { recursive: true, force: true });
+    throw error;
+  }
   let command = executablePath;
   let args = chromeArgs;
   if (displayModeOf(options) === "xvfb") {

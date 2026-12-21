@@ -118,7 +118,12 @@ async function startSocks5Fixture(auth: { username: string; password: string }):
   return fixture;
 }
 
-function generateCorporateCaChain(dir: string): { caPem: string; key: Buffer; chainCert: Buffer } {
+function generateCorporateCaChain(dir: string): {
+  caPem: string;
+  key: Buffer;
+  leafCert: Buffer;
+  chainCert: Buffer;
+} {
   const p = (name: string) => join(dir, name);
   const run = (args: string[]) => execFileSync("openssl", args, { stdio: "ignore" });
   run([
@@ -178,7 +183,9 @@ function generateCorporateCaChain(dir: string): { caPem: string; key: Buffer; ch
   return {
     caPem,
     key: readFileSync(p("srv.key")),
-    // Standard TLS chain: leaf + corporate root CA so Chrome's SPKI list matches the CA root.
+    // Leaf-only cert (RFC 8446 §4.4.2): proves HostEgressBroker / fetchPage / Linux NSS verify root CA strictly.
+    leafCert: Buffer.from(leafPem, "utf8"),
+    // Standard MITM chain (leaf + corporate root) for macOS SPKI-fallback verification in Chrome.
     chainCert: Buffer.from(`${leafPem}\n${caPem}`, "utf8"),
   };
 }
@@ -274,7 +281,10 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
   let proxyA: Socks5Fixture;
   let proxyB: Socks5Fixture;
   let httpsServer: https.Server;
+  let leafOnlyServer: https.Server;
   let httpsOrigin = "";
+  let httpsLocalhostOrigin = "";
+  let leafOnlyOrigin = "";
   let daemon: ReturnType<typeof startDaemon>;
   let router: FleetRouterServer;
   let apiKeyFile = "";
@@ -288,12 +298,6 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
     proxyB = await startSocks5Fixture({ username: "userb", password: socksPassB });
 
     httpsServer = https.createServer({ key: certs.key, cert: certs.chainCert }, (req, res) => {
-      if (req.url === "/authed") {
-        const authed = (req.headers.cookie ?? "").includes(`session_tok=${cookieSecret}`);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, authed, path: req.url }));
-        return;
-      }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(`<!doctype html><title>Step ${req.url}</title><h1>Reached ${req.url}</h1>`);
     });
@@ -301,6 +305,18 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
     await once(httpsServer, "listening");
     const httpsPort = (httpsServer.address() as net.AddressInfo).port;
     httpsOrigin = `https://127.0.0.1:${httpsPort}`;
+    httpsLocalhostOrigin = `https://localhost:${httpsPort}`;
+
+    // Leaf-only HTTPS server (omits root CA per RFC 8446 §4.4.2) for strict root CA verification.
+    leafOnlyServer = https.createServer({ key: certs.key, cert: certs.leafCert }, (req, res) => {
+      const authed = (req.headers.cookie ?? "").includes(`session_tok=${cookieSecret}`);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, authed, path: req.url }));
+    });
+    leafOnlyServer.listen(0, "127.0.0.1");
+    await once(leafOnlyServer, "listening");
+    const leafOnlyPort = (leafOnlyServer.address() as net.AddressInfo).port;
+    leafOnlyOrigin = `https://127.0.0.1:${leafOnlyPort}`;
 
     const artifacts = new MemoryArtifactStore();
     const profileStore = new EncryptedProfileStore({
@@ -310,7 +326,7 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
     await profileStore.saveAsync({
       principalId: "tenant-p2a",
       profileId: "corp-prof",
-      allowedOrigins: [httpsOrigin],
+      allowedOrigins: [leafOnlyOrigin],
       data: {
         cookies: [
           {
@@ -334,6 +350,7 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
       backend: "local",
       caBundlePem: certs.caPem,
       allowLoopbackProxy: true,
+      allowRemoteProxyDns: true,
       allowLoopbackFetch: true,
       profileStore,
       localProviderOptions: {
@@ -389,7 +406,14 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
   afterAll(async () => {
     await router?.close();
     await daemon?.close();
-    if (httpsServer) await new Promise<void>((resolveClose) => httpsServer.close(() => resolveClose()));
+    if (httpsServer) {
+      httpsServer.closeAllConnections?.();
+      await new Promise<void>((resolveClose) => httpsServer.close(() => resolveClose()));
+    }
+    if (leafOnlyServer) {
+      leafOnlyServer.closeAllConnections?.();
+      await new Promise<void>((resolveClose) => leafOnlyServer.close(() => resolveClose()));
+    }
     await proxyA?.close();
     await proxyB?.close();
     rmSync(workDir, { recursive: true, force: true });
@@ -399,7 +423,7 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
     const browser = createBrowser({ endpoint: router.origin, apiKey });
     const session = await browser.open({
       capability: "full",
-      egressPolicy: { allowLoopbackOrigins: [httpsOrigin] },
+      egressPolicy: { allowLoopbackOrigins: [httpsOrigin, httpsLocalhostOrigin] },
     });
     try {
       const beforeA = proxyA.connections;
@@ -434,10 +458,12 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
       expect(JSON.stringify(rot1)).not.toContain(socksPassB);
 
       const afterRot1A = proxyA.connections;
-      await session.goto(`${httpsOrigin}/step2`);
+      // Navigate to a hostname (localhost) over socks5h:// to verify ATYP 0x03 remote DNS on the wire.
+      await session.goto(`${httpsLocalhostOrigin}/step2`);
       const snap2 = await session.snapshot();
       expect(snap2.title).toBe("Step /step2");
       expect(proxyB.connections).toBeGreaterThan(beforeB);
+      expect(proxyB.requests.some((r) => r.atyp === 0x03 && r.host === "localhost")).toBe(true);
       expect(proxyA.connections).toBe(afterRot1A);
 
       const statsAfter1 = await session.egressMeteringStats();
@@ -481,10 +507,10 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
     const beforeA = proxyA.connections;
     const browser = createBrowser({ endpoint: router.origin, apiKey });
     try {
-      const fetched = await browser.fetch(`${httpsOrigin}/authed`, {
+      const fetched = await browser.fetch(`${leafOnlyOrigin}/authed`, {
         format: "json",
         profileId: "corp-prof",
-        allowLoopbackOrigins: [httpsOrigin],
+        allowLoopbackOrigins: [leafOnlyOrigin],
       });
       expect(fetched.status).toBe(200);
       expect(fetched.json).toEqual({ ok: true, authed: true, path: "/authed" });
@@ -508,10 +534,10 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
         apiKeyFile,
         "--allow-loopback-egress",
         "--allow",
-        httpsOrigin,
+        leafOnlyOrigin,
       ],
       "browser_fetch",
-      { url: `${httpsOrigin}/authed`, format: "json", profileId: "corp-prof" },
+      { url: `${leafOnlyOrigin}/authed`, format: "json", profileId: "corp-prof" },
     );
     expect(mcpResult.isError).not.toBe(true);
     expect(mcpResult.content.length).toBe(2);

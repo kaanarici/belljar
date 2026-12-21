@@ -227,14 +227,17 @@ function dialTunnel(state: BrokerState, tunnel: Tunnel, attemptIdx: number) {
   const upstream: net.Socket = candidate
     ? candidate.protocol === "https:"
       ? tls.connect({
-          host: candidate.hostname,
+          host: candidate.pinnedAddress?.ip ?? candidate.hostname,
           port: candidate.port,
+          ...(candidate.pinnedAddress ? { family: candidate.pinnedAddress.family } : {}),
           ...(net.isIP(candidate.hostname) === 0 ? { servername: candidate.hostname } : {}),
           ...(state.upstreamProxyCa ? { ca: state.upstreamProxyCa } : {}),
+          checkServerIdentity: (_host, cert) => tls.checkServerIdentity(candidate.hostname, cert),
         })
       : net.connect({
-          host: candidate.hostname,
+          host: candidate.pinnedAddress?.ip ?? candidate.hostname,
           port: candidate.port,
+          ...(candidate.pinnedAddress ? { family: candidate.pinnedAddress.family } : {}),
         })
     : net.connect({
         host: validation.ip,

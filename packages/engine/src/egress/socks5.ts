@@ -23,12 +23,15 @@ export class Socks5Error extends Error {
 export interface DialSocks5Options {
   readonly proxyHost: string;
   readonly proxyPort: number;
+  readonly proxyFamily?: 4 | 6;
   readonly auth?: { readonly username: string; readonly password: string };
   /** Host-validated IP literal (ATYP 0x01/0x04), or a hostname when `resolveRemotely` (ATYP 0x03). */
   readonly destinationHost: string;
   readonly destinationPort: number;
   readonly resolveRemotely: boolean;
   readonly timeoutMs: number;
+  /** Called synchronously after socket creation so callers can track/abort in-flight handshakes. */
+  readonly onSocket?: (socket: net.Socket) => void;
 }
 
 export interface Socks5Connection {
@@ -128,7 +131,12 @@ export function dialSocks5(options: DialSocks5Options): Promise<Socks5Connection
   }
 
   return new Promise((resolve, reject) => {
-    const socket = net.connect({ host: options.proxyHost, port: options.proxyPort });
+    const socket = net.connect({
+      host: options.proxyHost,
+      port: options.proxyPort,
+      ...(options.proxyFamily ? { family: options.proxyFamily } : {}),
+    });
+    options.onSocket?.(socket);
     let buf: Buffer = Buffer.alloc(0);
     let phase: Phase = "greeting";
     let connected = false;
@@ -177,6 +185,7 @@ export function dialSocks5(options: DialSocks5Options): Promise<Socks5Connection
       }
       if (phase === "auth") {
         if (buf.length < 2) return false;
+        if (buf[0] !== AUTH_VERSION) throw new Socks5Error("upstream_socks5_protocol_error");
         if (buf[1] !== 0x00) throw new Socks5Error("upstream_socks5_auth_failed");
         consume(2);
         phase = "connect";
@@ -197,6 +206,14 @@ export function dialSocks5(options: DialSocks5Options): Promise<Socks5Connection
     };
 
     function onData(chunk: Buffer) {
+      if (phase !== "connect" && buf.length + chunk.length > MAX_HANDSHAKE_BYTES) {
+        fail(new Socks5Error("upstream_socks5_protocol_error"));
+        return;
+      }
+      if (phase === "connect" && buf.length >= MAX_HANDSHAKE_BYTES) {
+        fail(new Socks5Error("upstream_socks5_protocol_error"));
+        return;
+      }
       buf = Buffer.concat([buf, chunk]);
       try {
         // Each step consumes one complete frame; keep going for pipelined reply bytes.

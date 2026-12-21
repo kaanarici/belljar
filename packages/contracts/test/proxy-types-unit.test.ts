@@ -53,6 +53,22 @@ describe("@belljar/contracts/proxy decoders", () => {
       expect(ok.value.fallbackProxies).toHaveLength(1);
     }
 
+    expect(decodeUpstreamProxyConfig({ url: "http://proxy.example:0", tier: "isp" })).toEqual({
+      ok: false,
+      reason: "invalid_proxy_port",
+    });
+    expect(
+      decodeUpstreamProxyConfig({ url: "socks5://bad%zz:pass@proxy.example:1080", tier: "isp" }),
+    ).toEqual({
+      ok: false,
+      reason: "invalid_proxy_credentials",
+    });
+    expect(
+      decodeUpstreamProxyConfig({
+        url: `socks5://${"u".repeat(256)}:pass@proxy.example:1080`,
+        tier: "isp",
+      }),
+    ).toEqual({ ok: false, reason: "invalid_proxy_credentials" });
     expect(decodeUpstreamProxyConfig({ url: "ftp://bad.example:21", tier: "isp" }).ok).toBe(false);
     expect(decodeUpstreamProxyConfig({ url: "socks5://ok.example:1080", tier: "invalid" }).ok).toBe(false);
     expect(
@@ -121,6 +137,21 @@ describe("@belljar/contracts/proxy decoders", () => {
     expect(decodeRemoteFetchRequest({ url: "https://example.com", headers: { "x-bad": "a\r\nb" } })).toEqual({
       ok: false,
       reason: "invalid_headers",
+    });
+    expect(
+      decodeRemoteFetchRequest({ url: "https://example.com", headers: { "x-ctrl": "a\u0001b" } }),
+    ).toEqual({ ok: false, reason: "invalid_headers" });
+    expect(decodeRemoteFetchRequest({ url: "https://example.com", headers: { "x-emoji": "hi🚀" } })).toEqual({
+      ok: false,
+      reason: "invalid_headers",
+    });
+    expect(decodeRemoteFetchRequest({ url: "https://example.com", method: "CONNECT" })).toEqual({
+      ok: false,
+      reason: "invalid_method",
+    });
+    expect(decodeRemoteFetchRequest({ url: "https://example.com", method: "TRACE" })).toEqual({
+      ok: false,
+      reason: "invalid_method",
     });
     expect(decodeRemoteFetchRequest({ url: "https://example.com", format: "xml" })).toEqual({
       ok: false,

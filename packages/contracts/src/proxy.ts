@@ -26,7 +26,40 @@ export const MAX_CA_CERTS = 64;
 export const SUPPORTED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:"]);
 
 const VALID_TIERS = new Set<string>(["direct", "isp", "residential"]);
+const VALID_FETCH_METHODS = new Set<string>(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 const VALID_FETCH_FORMATS = new Set<string>(["markdown", "text", "html", "json"]);
+
+function isValidHeaderValue(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0x09) continue;
+    if (code < 0x20 || code === 0x7f || code > 0xff) return false;
+  }
+  return true;
+}
+
+function validateProxyUrlParts(parsed: URL): string | null {
+  if (parsed.port) {
+    const port = Number.parseInt(parsed.port, 10);
+    if (!Number.isInteger(port) || port <= 0 || port > 65_535) return "invalid_proxy_port";
+  }
+  if (parsed.username || parsed.password) {
+    let user: string;
+    let pass: string;
+    try {
+      user = decodeURIComponent(parsed.username);
+      pass = decodeURIComponent(parsed.password);
+    } catch {
+      return "invalid_proxy_credentials";
+    }
+    if (parsed.protocol === "socks5:" || parsed.protocol === "socks5h:") {
+      if (!user || Buffer.byteLength(user, "utf8") > 255 || Buffer.byteLength(pass, "utf8") > 255) {
+        return "invalid_proxy_credentials";
+      }
+    }
+  }
+  return null;
+}
 const VALID_BLOCK_CATEGORIES = new Set<string>(["trackers", "social", "file_shares"]);
 const PROFILE_ID_RE = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
@@ -154,6 +187,8 @@ export function decodeUpstreamProxyConfig(
   if (!parsed || !SUPPORTED_PROXY_PROTOCOLS.has(parsed.protocol) || !parsed.hostname) {
     return fail("invalid_proxy_url");
   }
+  const urlErr = validateProxyUrlParts(parsed);
+  if (urlErr) return fail(urlErr);
   const tier = raw.tier ?? "isp";
   if (typeof tier !== "string" || !VALID_TIERS.has(tier)) return fail("invalid_proxy_tier");
   const out: UpstreamProxyConfig = { url: raw.url, tier: tier as EgressTier };
@@ -270,7 +305,10 @@ export function decodeRemoteFetchRequest(raw: unknown): DecodeResult<RemoteFetch
   if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
     return fail("invalid_url");
   }
-  if (raw.method !== undefined && (typeof raw.method !== "string" || !/^[A-Za-z]{1,16}$/.test(raw.method))) {
+  if (
+    raw.method !== undefined &&
+    (typeof raw.method !== "string" || !VALID_FETCH_METHODS.has(raw.method.toUpperCase()))
+  ) {
     return fail("invalid_method");
   }
   if (raw.format !== undefined && (typeof raw.format !== "string" || !VALID_FETCH_FORMATS.has(raw.format))) {
@@ -288,7 +326,7 @@ export function decodeRemoteFetchRequest(raw: unknown): DecodeResult<RemoteFetch
     if (entries.length > 32) return fail("too_many_headers");
     headers = {};
     for (const [k, v] of entries) {
-      if (!HEADER_NAME_RE.test(k) || typeof v !== "string" || v.length > 4096 || /[\r\n\0]/.test(v)) {
+      if (!HEADER_NAME_RE.test(k) || typeof v !== "string" || v.length > 4096 || !isValidHeaderValue(v)) {
         return fail("invalid_headers");
       }
       headers[k] = v;

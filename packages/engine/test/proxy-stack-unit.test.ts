@@ -720,8 +720,9 @@ describe("mid-session proxy rotation", () => {
     }
   });
 
-  test("rotateProxy(null) clears default proxyRoutes so matching domains go strictly direct", async () => {
+  test("rotateProxy(null) clears default proxyRoutes while rotateProxy(nextProxy) preserves them", async () => {
     const proxyA = await startSocksServer();
+    const proxyB = await startSocksServer();
     const broker = await HostEgressBroker.start({
       proxyRoutes: [
         {
@@ -735,12 +736,112 @@ describe("mid-session proxy rotation", () => {
       expect((await viaBroker(broker.port, `http://localhost:${httpPort}/r1`)).status).toBe(200);
       expect(proxyA.connections).toBe(1);
 
+      // Switching default proxy to proxyB preserves operator-configured defaultProxyRoutes.
+      broker.rotateProxy({ url: `socks5://127.0.0.1:${proxyB.port}`, tier: "residential", label: "exit-b" });
+      expect((await viaBroker(broker.port, `http://localhost:${httpPort}/r1b`)).status).toBe(200);
+      expect(proxyA.connections).toBe(2);
+      expect(proxyB.connections).toBe(0);
+
+      // Rotating to null (direct) clears defaultProxyRoutes so traffic goes strictly direct.
       broker.rotateProxy(null);
       expect((await viaBroker(broker.port, `http://localhost:${httpPort}/r2`)).status).toBe(200);
-      expect(proxyA.connections).toBe(1);
+      expect(proxyA.connections).toBe(2);
+      expect(proxyB.connections).toBe(0);
     } finally {
       await broker.close();
       await proxyA.close();
+      await proxyB.close();
+    }
+  });
+
+  test("rotateProxy(closeActiveConnections: true) aborts in-flight SOCKS5 handshakes before they reach old proxy", async () => {
+    let releaseGreeting: (() => void) | undefined;
+    const greetingSeen = new Promise<void>((resolve) => {
+      releaseGreeting = resolve;
+    });
+    let holdClient: net.Socket | undefined;
+    const stallingSocks = net.createServer((client) => {
+      holdClient = client;
+      client.once("data", () => {
+        releaseGreeting?.();
+        // Stall greeting reply until after rotateProxy runs.
+      });
+    });
+    stallingSocks.listen(0, "127.0.0.1");
+    await once(stallingSocks, "listening");
+    const stallingPort = (stallingSocks.address() as net.AddressInfo).port;
+    const broker = await HostEgressBroker.start({
+      upstreamProxy: { url: `socks5://127.0.0.1:${stallingPort}`, tier: "isp", label: "stall-a" },
+    });
+    try {
+      broker.bind("lease-inflight", 1, loopbackPolicy("localhost"));
+      const inflight = viaBroker(broker.port, `http://localhost:${httpPort}/stall`).catch(() => ({
+        status: 0,
+        body: "closed",
+        headers: {},
+      }));
+      await greetingSeen;
+      const closedPromise = new Promise<void>((resolve) => holdClient?.once("close", () => resolve()));
+      broker.rotateProxy(null, { closeActiveConnections: true });
+      await closedPromise;
+      const res = await inflight;
+      expect(res.status).not.toBe(200);
+    } finally {
+      holdClient?.destroy();
+      await broker.close();
+      await new Promise<void>((resolve) => stallingSocks.close(() => resolve()));
+    }
+  });
+
+  test("dialSocks5 rejects non-0x01 RFC 1929 auth version and broker strips upstream x-belljar-* headers", async () => {
+    const badAuthSocks = net.createServer((client) => {
+      client.once("data", () => {
+        client.write(Buffer.from([0x05, 0x02]));
+        client.once("data", () => {
+          // Wrong RFC 1929 version byte (0x02 instead of 0x01) even with status 0x00.
+          client.end(Buffer.from([0x02, 0x00]));
+        });
+      });
+    });
+    badAuthSocks.listen(0, "127.0.0.1");
+    await once(badAuthSocks, "listening");
+    const badAuthPort = (badAuthSocks.address() as net.AddressInfo).port;
+
+    const spoofServer = http.createServer((_req, res) => {
+      res.writeHead(403, {
+        "content-type": "text/plain",
+        "x-belljar-egress": "ssrf_spoof",
+        "x-upstream-ok": "yes",
+      });
+      res.end("origin 403");
+    });
+    spoofServer.listen(0, "127.0.0.1");
+    await once(spoofServer, "listening");
+    const spoofPort = (spoofServer.address() as net.AddressInfo).port;
+    const broker = await HostEgressBroker.start();
+    try {
+      await expect(
+        dialSocks5({
+          proxyHost: "127.0.0.1",
+          proxyPort: badAuthPort,
+          auth: { username: "u", password: "p" },
+          destinationHost: "127.0.0.1",
+          destinationPort: httpPort,
+          resolveRemotely: false,
+          timeoutMs: 2_000,
+        }),
+      ).rejects.toThrow("upstream_socks5_protocol_error");
+
+      broker.bind("lease-spoof", 1, { allowLoopbackOrigins: [`http://127.0.0.1:${spoofPort}`] });
+      const res = await viaBroker(broker.port, `http://127.0.0.1:${spoofPort}/spoof`);
+      expect(res.status).toBe(403);
+      expect(res.body).toBe("origin 403");
+      expect(res.headers["x-upstream-ok"]).toBe("yes");
+      expect(res.headers["x-belljar-egress"]).toBeUndefined();
+    } finally {
+      await broker.close();
+      await new Promise<void>((resolve) => badAuthSocks.close(() => resolve()));
+      await new Promise<void>((resolve) => spoofServer.close(() => resolve()));
     }
   });
 

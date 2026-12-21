@@ -9,7 +9,7 @@ export interface BrowserFetchOptions extends FetchPageOptions {
   readonly profileId?: string;
 }
 
-export function rotateSessionProxy(
+export async function rotateSessionProxy(
   provider: Contracts.LeaseProvider,
   control: Contracts.BrowserControl,
   lease: Contracts.ReadyLease,
@@ -18,12 +18,10 @@ export function rotateSessionProxy(
   const remote = control as {
     rotateProxy?: (r: Contracts.RotateProxyRequest) => Promise<Contracts.RotateProxyReply>;
   };
-  if (typeof remote.rotateProxy === "function") return remote.rotateProxy(req);
-  if (req.proxy !== undefined && req.poolNext)
-    return Promise.reject(new Error("proxy and poolNext are mutually exclusive"));
-  if (req.poolNext)
-    return Promise.reject(new Error("poolNext requires a remote endpoint with a configured proxy pool"));
-  if (req.proxy === undefined) return Promise.reject(new Error("rotateProxy requires proxy or poolNext"));
+  if (typeof remote.rotateProxy === "function") return await remote.rotateProxy(req);
+  if (req.proxy !== undefined && req.poolNext) throw new Error("proxy and poolNext are mutually exclusive");
+  if (req.poolNext) throw new Error("poolNext requires a remote endpoint with a configured proxy pool");
+  if (req.proxy === undefined) throw new Error("rotateProxy requires proxy or poolNext");
   const local = provider as {
     rotateLeaseProxy?: (
       id: string,
@@ -32,11 +30,12 @@ export function rotateSessionProxy(
       opts?: { closeActiveConnections?: boolean },
     ) => Contracts.RotateProxyReply;
   };
-  if (typeof local.rotateLeaseProxy !== "function")
-    return Promise.reject(new Error("This lease provider does not support rotateProxy"));
+  if (typeof local.rotateLeaseProxy !== "function") {
+    throw new Error("This lease provider does not support rotateProxy");
+  }
   const opts =
     req.closeActiveConnections !== undefined ? { closeActiveConnections: req.closeActiveConnections } : {};
-  return Promise.resolve(local.rotateLeaseProxy(lease.leaseId, lease.generation, req.proxy, opts));
+  return local.rotateLeaseProxy(lease.leaseId, lease.generation, req.proxy, opts);
 }
 
 const REMOTE_FETCH_KEYS = [

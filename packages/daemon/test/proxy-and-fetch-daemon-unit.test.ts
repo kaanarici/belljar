@@ -29,6 +29,7 @@ import { HostEgressBroker, UpstreamProxyPool } from "@belljar/engine";
 import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
 import { parseDaemonCliArgs, runDaemonMain, startDaemon } from "../src/index.ts";
 import { readCaBundle } from "../src/main.ts";
+import { assertPublicProxyHosts, handleLeaseProxyRotate } from "../src/proxy-route.ts";
 
 const KEY_A = "belljar_sk_proxyfetch_tenant_a_0123456789";
 const KEY_B = "belljar_sk_proxyfetch_tenant_b_0123456789";
@@ -329,6 +330,24 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
       proxy: { url: "http://proxy.belljar.invalid:3128" },
     });
     expect([unresolved.status, await reason(unresolved)]).toEqual([400, "proxy_resolution_failed"]);
+    // Remote proxy DNS (socks5h / allowUpstreamHostnameResolution) is refused unless operator opts in.
+    const remoteDns = await rotate(strict.origin, lease, lease.full, {
+      proxy: { url: "socks5h://203.0.113.10:1080" },
+    });
+    expect([remoteDns.status, await reason(remoteDns)]).toEqual([403, "remote_proxy_dns_forbidden"]);
+    const remoteDnsFlag = await rotate(strict.origin, lease, lease.full, {
+      proxy: { url: "http://203.0.113.10:3128", allowUpstreamHostnameResolution: true },
+    });
+    expect([remoteDnsFlag.status, await reason(remoteDnsFlag)]).toEqual([403, "remote_proxy_dns_forbidden"]);
+    // Malformed percent-encoding and port 0 return 400 (never 500).
+    const badCred = await rotate(strict.origin, lease, lease.full, {
+      proxy: { url: "socks5://bad%zz:pass@203.0.113.10:1080" },
+    });
+    expect(badCred.status).toBe(400);
+    const badPort = await rotate(strict.origin, lease, lease.full, {
+      proxy: { url: "http://203.0.113.10:0" },
+    });
+    expect(badPort.status).toBe(400);
     const noPool = await rotate(strict.origin, lease, lease.full, { poolNext: true });
     expect([noPool.status, await reason(noPool)]).toEqual([400, "proxy_pool_unavailable"]);
     expect(rotations).toHaveLength(0);
@@ -524,5 +543,33 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
     expect(() =>
       startDaemon({ apiKeys: API_KEYS, customBackend: {} as never, caBundlePem: "nope" }),
     ).toThrow();
+  });
+
+  test("assertPublicProxyHosts returns pinned IPs and handleLeaseProxyRotate re-checks grant after async DNS", async () => {
+    const pins = await assertPublicProxyHosts(
+      { url: "http://rebind.proxy.test:8080", tier: "isp" },
+      false,
+      async () => [{ address: "203.0.113.55", family: 4 }],
+    );
+    expect(pins.get("rebind.proxy.test")).toEqual({ ip: "203.0.113.55", family: 4 });
+
+    const lease = await openLease(strict, KEY_A);
+    const beforeCount = rotations.length;
+    const req = new Request(`${strict.origin}${HTTP_V1_ROUTES.leaseProxy(lease.id)}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${lease.full}`,
+        "if-match": formatGenerationEtag(lease.generation),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ proxy: { url: "http://mid-dns.proxy.test:8080", tier: "isp" } }),
+    });
+    await expect(
+      handleLeaseProxyRotate(req, lease.id, strict.manager, "req-recheck", async () => {
+        strict.auth.revokeLeaseGrants(lease.id);
+        return [{ address: "203.0.113.56", family: 4 }];
+      }),
+    ).rejects.toThrow();
+    expect(rotations.length).toBe(beforeCount);
   });
 });

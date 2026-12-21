@@ -31,7 +31,12 @@ export {
   inspectChromeBinaryAsync,
 } from "./chrome-binary.ts";
 export { QuietBrowserControl } from "./control.ts";
-export { type ParsedUpstreamProxyEntry, parseUpstreamProxyPool } from "./egress/proxy-config.ts";
+export {
+  type ParsedUpstreamProxyEntry,
+  type PinnedProxyAddress,
+  type PinnedProxyHostMap,
+  parseUpstreamProxyPool,
+} from "./egress/proxy-config.ts";
 export { matchesProxyDomainPattern } from "./egress/proxy-routing.ts";
 export {
   type DialSocks5Options,

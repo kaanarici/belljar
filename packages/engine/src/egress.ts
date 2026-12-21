@@ -7,7 +7,13 @@ export {
   parseIpv4Octets,
   parseIpv6Bytes,
 } from "./egress/ip.ts";
-export { parseProxyRoutes, parseUpstreamProxyConfig, parseUpstreamProxyPool } from "./egress/proxy-config.ts";
+export {
+  type PinnedProxyAddress,
+  type PinnedProxyHostMap,
+  parseProxyRoutes,
+  parseUpstreamProxyConfig,
+  parseUpstreamProxyPool,
+} from "./egress/proxy-config.ts";
 export {
   type DomainBlockSummary,
   type RecordDomainBlockOptions,

@@ -293,8 +293,9 @@ function forwardHttp(
           {
             ...common,
             agent: state.httpsAgent,
-            host: proxy.hostname,
+            host: proxy.pinnedAddress?.ip ?? proxy.hostname,
             port: proxy.port,
+            ...(proxy.pinnedAddress ? { family: proxy.pinnedAddress.family } : {}),
             ...(net.isIP(proxy.hostname) === 0 ? { servername: proxy.hostname } : {}),
             ...(state.upstreamProxyCa ? { ca: state.upstreamProxyCa } : {}),
             checkServerIdentity: (_host, cert) => tls.checkServerIdentity(proxy.hostname, cert),
@@ -302,7 +303,13 @@ function forwardHttp(
           onResponse,
         )
       : http.request(
-          { ...common, agent: state.httpAgent, host: proxy.hostname, port: proxy.port },
+          {
+            ...common,
+            agent: state.httpAgent,
+            host: proxy.pinnedAddress?.ip ?? proxy.hostname,
+            port: proxy.port,
+            ...(proxy.pinnedAddress ? { family: proxy.pinnedAddress.family } : {}),
+          },
           onResponse,
         )
     : http.request(
@@ -346,18 +353,26 @@ function forwardViaSocks(
   const { req, res, binding, ctx } = exchange;
   const path = `${parsedUrl.pathname}${parsedUrl.search}`;
   const remote = proxy.allowUpstreamHostnameResolution;
+  const closeEpoch = state.closeEpoch;
   const onConnected = (conn: Socks5Connection) => {
     const socket = conn.socket;
     state.trackSocket(socket);
-    if (!state.isBindingActive(binding) || req.destroyed || res.destroyed) {
+    if (
+      !state.isBindingActive(binding) ||
+      state.closeEpoch !== closeEpoch ||
+      req.destroyed ||
+      res.destroyed
+    ) {
       socket.destroy();
-      if (!res.destroyed && !res.headersSent) failProxyResponse(res, "lease_revoked", 403);
+      if (!res.destroyed && !res.headersSent) {
+        failProxyResponse(res, state.closeEpoch !== closeEpoch ? "proxy_rotated" : "lease_revoked", 403);
+      }
       return;
     }
     exchange.bytesSent += conn.bytesSent;
     exchange.bytesReceived += conn.bytesReceived;
-    state.recordBytes(binding, ctx.resourceType, conn.bytesReceived, "ingress");
     if (
+      !state.recordBytes(binding, ctx.resourceType, conn.bytesReceived, "ingress") ||
       !state.recordBytes(binding, ctx.resourceType, conn.bytesSent, "egress") ||
       !recordRequestHeadBytes(state, exchange, `${req.method ?? "GET"} ${path} HTTP/1.1`, forwardHeaders)
     ) {
@@ -400,13 +415,15 @@ function forwardViaSocks(
     if (!res.destroyed && !res.headersSent) failProxyResponse(res, reason, statusCode);
   };
   dialSocks5({
-    proxyHost: proxy.hostname,
+    proxyHost: proxy.pinnedAddress?.ip ?? proxy.hostname,
     proxyPort: proxy.port,
+    ...(proxy.pinnedAddress ? { proxyFamily: proxy.pinnedAddress.family } : {}),
     ...(proxy.socksAuth ? { auth: proxy.socksAuth } : {}),
     destinationHost: remote ? ctx.target.hostname : validation.ip,
     destinationPort: ctx.target.port,
     resolveRemotely: remote,
     timeoutMs: state.upstreamTimeoutMs,
+    onSocket: (sock) => state.trackSocket(sock),
   }).then(onConnected, onFailed);
 }
 

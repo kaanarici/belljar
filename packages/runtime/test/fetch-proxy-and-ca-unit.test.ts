@@ -553,4 +553,171 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
     expect((revokedErr as Error).message).toMatch(/revoked/);
     expect((revokedErr as Error).message).not.toContain("async-cookie-val");
   });
+
+  test("broker TLS verifies actual target IP (IPv6 ::1 vs 127.0.0.1 broker), handles large headers, strips spoofed egress headers, and cleans up bad headers", async () => {
+    // Generate a leaf cert whose SAN is ONLY IP:::1 (NOT 127.0.0.1) signed by the same test CA.
+    const v6Dir = mkdtempSync(join(tmpdir(), "belljar-v6-ca-"));
+    const p = (n: string) => join(v6Dir, n);
+    const run = (args: string[]) => spawnSync("openssl", args, { stdio: "ignore" });
+    let v6GoodServer: https.Server | undefined;
+    let v6WrongCertServer: https.Server | undefined;
+    let spoofHttpServer: http.Server | undefined;
+    try {
+      run([
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        p("ca.key"),
+        "-out",
+        p("ca.crt"),
+        "-days",
+        "1",
+        "-subj",
+        "/CN=Belljar V6 Test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+      ]);
+      run([
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        p("v6.key"),
+        "-out",
+        p("v6.csr"),
+        "-subj",
+        "/CN=::1",
+      ]);
+      writeFileSync(
+        p("v6.ext"),
+        "subjectAltName=IP:::1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n",
+      );
+      run([
+        "x509",
+        "-req",
+        "-in",
+        p("v6.csr"),
+        "-CA",
+        p("ca.crt"),
+        "-CAkey",
+        p("ca.key"),
+        "-CAcreateserial",
+        "-out",
+        p("v6.crt"),
+        "-days",
+        "1",
+        "-extfile",
+        p("v6.ext"),
+      ]);
+      const v6CaPem = readFileSync(p("ca.crt"), "utf8");
+      v6GoodServer = https.createServer(
+        { key: readFileSync(p("v6.key")), cert: readFileSync(p("v6.crt")) },
+        (_req, res) => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ipv6: true }));
+        },
+      );
+      v6GoodServer.listen(0, "::1");
+      await once(v6GoodServer, "listening");
+      const v6GoodOrigin = `https://[::1]:${(v6GoodServer.address() as AddressInfo).port}`;
+
+      // Server on ::1 presenting a cert valid ONLY for 127.0.0.1 (the broker's IP!) must be REJECTED.
+      v6WrongCertServer = https.createServer(
+        { key: certs.serverKey, cert: certs.serverCert },
+        (_req, res) => {
+          res.writeHead(200, { "content-type": "text/plain" });
+          res.end("wrong-cert");
+        },
+      );
+      v6WrongCertServer.listen(0, "::1");
+      await once(v6WrongCertServer, "listening");
+      const v6WrongOrigin = `https://[::1]:${(v6WrongCertServer.address() as AddressInfo).port}`;
+
+      // Valid IPv6 SAN passes through 127.0.0.1 HostEgressBroker.
+      const v6Res = await fetchPage(`${v6GoodOrigin}/ok`, {
+        allowLoopbackOrigins: [v6GoodOrigin],
+        useEgressBroker: true,
+        caBundlePem: v6CaPem,
+        format: "json",
+      });
+      expect(v6Res.status).toBe(200);
+      expect(v6Res.json).toEqual({ ipv6: true });
+
+      // Cert valid only for 127.0.0.1 (not ::1) must FAIL TLS identity check when targeting ::1 via broker.
+      await expectFetchError(
+        fetchPage(`${v6WrongOrigin}/bad`, {
+          allowLoopbackOrigins: [v6WrongOrigin],
+          useEgressBroker: true,
+          caBundlePem: certs.caPem,
+        }),
+        "fetch_failed",
+      );
+
+      // Large request headers (20 x 3.8 KiB = 76 KiB > old flat 64 KiB headroom) must not blow broker maxBytes.
+      const bigHdrServer = https.createServer(
+        { key: certs.serverKey, cert: certs.serverCert, maxHeaderSize: 128 * 1024 },
+        (_req, res) => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ bigHeadersOk: true }));
+        },
+      );
+      bigHdrServer.listen(0, "127.0.0.1");
+      await once(bigHdrServer, "listening");
+      const bigHdrOrigin = `https://127.0.0.1:${(bigHdrServer.address() as AddressInfo).port}`;
+      try {
+        const bigHeaders: Record<string, string> = {};
+        for (let i = 0; i < 20; i++) bigHeaders[`x-big-${i}`] = "a".repeat(3800);
+        const bigRes = await fetchPage(`${bigHdrOrigin}/big`, {
+          allowLoopbackOrigins: [bigHdrOrigin],
+          useEgressBroker: true,
+          caBundlePem: certs.caPem,
+          headers: bigHeaders,
+          maxBytes: 64,
+          maxRedirects: 0,
+          format: "json",
+        });
+        expect(bigRes.status).toBe(200);
+        expect(bigRes.json).toEqual({ bigHeadersOk: true });
+      } finally {
+        await new Promise<void>((r) => bigHdrServer.close(() => r()));
+      }
+
+      // Invalid header character fails cleanly as FetchPolicyError without leaking the broker tunnel.
+      await expectFetchError(
+        fetchPage(`${httpsOrigin}/secure`, {
+          allowLoopbackOrigins: [httpsOrigin],
+          useEgressBroker: true,
+          caBundlePem: certs.caPem,
+          headers: { "x-bad": "a\u0001b" },
+        }),
+        "fetch_failed",
+      );
+
+      // Hostile plain-HTTP origin returning 403 + x-belljar-egress must return HTTP 403, not ssrf_blocked.
+      spoofHttpServer = http.createServer((_req, res) => {
+        res.writeHead(403, { "content-type": "text/plain", "x-belljar-egress": "ssrf_spoof" });
+        res.end("genuine 403");
+      });
+      spoofHttpServer.listen(0, "127.0.0.1");
+      await once(spoofHttpServer, "listening");
+      const spoofOrigin = `http://127.0.0.1:${(spoofHttpServer.address() as AddressInfo).port}`;
+      const spoofRes = await fetchPage(`${spoofOrigin}/`, {
+        allowLoopbackOrigins: [spoofOrigin],
+        useEgressBroker: true,
+        format: "text",
+      });
+      expect(spoofRes.status).toBe(403);
+      expect(spoofRes.content).toBe("genuine 403");
+      expect(spoofRes.headers["x-belljar-egress"]).toBeUndefined();
+    } finally {
+      if (v6GoodServer) await new Promise<void>((r) => v6GoodServer!.close(() => r()));
+      if (v6WrongCertServer) await new Promise<void>((r) => v6WrongCertServer!.close(() => r()));
+      if (spoofHttpServer) await new Promise<void>((r) => spoofHttpServer!.close(() => r()));
+      rmSync(v6Dir, { recursive: true, force: true });
+    }
+  });
 });

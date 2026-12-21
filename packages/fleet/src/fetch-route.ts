@@ -4,12 +4,14 @@ import { debuglog } from "node:util";
 import { HTTP_V1_ROUTES } from "@belljar/contracts";
 import type { GraduatedReadTarget } from "./graduated-reads.ts";
 import type { AuthenticatedPrincipal } from "./node-client.ts";
-import { extractBearer, makeRouterError, readBodyCapped } from "./proxy.ts";
+import { extractBearer, isAllowedRouterOrigin, makeRouterError, readBodyCapped } from "./proxy.ts";
 
 const log = debuglog("belljar");
 const FAILOVER_STATUSES = new Set([500, 502, 503, 504]);
 /** Covers the daemon's 120 s fetch ceiling plus broker setup. */
 const NODE_BUDGET_MS = 125_000;
+/** Cap buffered failover error replies so a misbehaving node cannot exhaust router memory. */
+const MAX_FAILOVER_ERROR_BYTES = 64 * 1024;
 
 export interface FleetFetchRouter {
   graduatedReadTargets?(): readonly GraduatedReadTarget[];
@@ -29,13 +31,45 @@ export interface FleetFetchOptions {
 const discard = (body: ReadableStream | null, why: string) =>
   body?.cancel(why).catch((e: unknown) => log("router: fetch body cancel failed: %s", String(e)));
 
-/** Copies a daemon reply (200 or 4xx) to the caller unchanged except for hop headers. */
-async function passThrough(res: Response): Promise<Response> {
+/** Streams a daemon reply directly to the caller without unbounded buffering. */
+function passThroughHeaders(res: Response): Headers {
   const headers = new Headers({ "content-type": res.headers.get("content-type") ?? "application/json" });
   headers.set("cache-control", "no-store");
   const requestId = res.headers.get("x-request-id");
   if (requestId) headers.set("x-request-id", requestId);
-  return new Response(await res.arrayBuffer(), { status: res.status, headers });
+  return headers;
+}
+
+function streamPassThrough(res: Response): Response {
+  return new Response(res.body, { status: res.status, headers: passThroughHeaders(res) });
+}
+
+async function boundedErrorSnapshot(res: Response, requestId: string): Promise<Response> {
+  const reader = res.body?.getReader();
+  if (!reader) return new Response(null, { status: res.status, headers: passThroughHeaders(res) });
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_FAILOVER_ERROR_BYTES) {
+        await reader.cancel("too_large").catch((e: unknown) => log("router: cancel error: %s", String(e)));
+        return makeRouterError(502, "service_unavailable", requestId, { reason: "upstream_error_too_large" });
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new Response(merged, { status: res.status, headers: passThroughHeaders(res) });
 }
 
 /** GET and HEAD (the default) are safe to send again; anything unparseable is not. */
@@ -58,7 +92,8 @@ export function createFleetFetchRoute(
 ) {
   const options: FleetFetchOptions = { auth, maxBodyBytes, fetch };
   const cursor = { next: 0 };
-  return (req: Request, requestId: string) => serveFleetFetch(req, router, options, cursor, requestId);
+  return (req: Request, requestId: string, publicOrigin?: URL) =>
+    serveFleetFetch(req, router, options, cursor, requestId, publicOrigin);
 }
 
 async function serveFleetFetch(
@@ -67,10 +102,15 @@ async function serveFleetFetch(
   options: FleetFetchOptions,
   cursor: { next: number },
   requestId: string,
+  publicOrigin?: URL,
 ): Promise<Response> {
   if (req.method !== "POST") {
     await discard(req.body, "not_found");
     return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
+  }
+  if (publicOrigin && !isAllowedRouterOrigin(req, publicOrigin)) {
+    await discard(req.body, "forbidden");
+    return makeRouterError(403, "forbidden", requestId, { reason: "origin_not_allowed" });
   }
   const bearer = extractBearer(req);
   const actor = options.auth(bearer);
@@ -91,6 +131,7 @@ async function serveFleetFetch(
   const headers = { ...router.buildDaemonAuthHeaders(actor, bearer), "content-type": "application/json" };
   const replayable = isReadOnlyFetch(read.bytes);
   let lastFailure: Response | undefined;
+  let timedOut = false;
   for (let i = 0; i < targets.length; i++) {
     if (req.signal.aborted) break;
     const target = targets[(start + i) % targets.length];
@@ -107,7 +148,11 @@ async function serveFleetFetch(
       });
     } catch (error) {
       // Client aborts and slow targets are not node faults; only a refused connection is.
-      if (req.signal.aborted || timeout.aborted) break;
+      if (req.signal.aborted) break;
+      if (timeout.aborted) {
+        timedOut = true;
+        break;
+      }
       log(
         "router: fetch node %s unreachable: %s",
         target.nodeId,
@@ -118,8 +163,11 @@ async function serveFleetFetch(
     }
     router.pool.recordTransportSuccess?.(target.nodeId);
     // A failed write may already have reached its target, so only reads retry on another node.
-    if (!FAILOVER_STATUSES.has(res.status) || !replayable) return passThrough(res);
-    lastFailure = await passThrough(res);
+    if (!FAILOVER_STATUSES.has(res.status) || !replayable) return streamPassThrough(res);
+    lastFailure = await boundedErrorSnapshot(res, requestId);
+  }
+  if (timedOut) {
+    return makeRouterError(504, "service_unavailable", requestId, { reason: "fetch_node_timeout" });
   }
   // Every node failed: the last daemon answer (e.g. 502 `fetch_failed`) says more than a generic 503.
   return (
