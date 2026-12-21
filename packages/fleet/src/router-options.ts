@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { AuditCli } from "@belljar/contracts/audit";
+import { ControlStoreCli } from "@belljar/contracts/control-store";
 import { ROUTER_ARTIFACT_OPTIONS, ROUTER_ARTIFACT_SECRET_FLAGS } from "./artifact-routes.ts";
 import { DEFAULT_INTENTS_DB_FILENAME } from "./intents.ts";
 import type { FleetNodeConfig } from "./placement.ts";
@@ -52,6 +53,7 @@ export function routerUsage(): string {
     "                                       also -region, -endpoint, -prefix, -sse, -kms-key-id, -access-key-file",
     "                                       and -secret-key-file (or BELLJAR_ARTIFACT_STORE_S3_* env)",
     ...AuditCli.USAGE,
+    ...ControlStoreCli.USAGE,
     "  -h, --help                           Show this help text and exit",
   ].join("\n");
 }
@@ -144,6 +146,12 @@ export function readRouterFlags(argv: readonly string[]) {
     return 1;
   }
 
+  const controlSecretError = ControlStoreCli.refuseSecretArgv(argv);
+  if (controlSecretError) {
+    console.error(controlSecretError);
+    return 1;
+  }
+
   for (const arg of argv) {
     const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
     if (FORBIDDEN_SECRET_FLAGS.has(flagName)) {
@@ -184,6 +192,7 @@ export function readRouterFlags(argv: readonly string[]) {
         "insecure-node-transport": { type: "boolean" },
         ...ROUTER_ARTIFACT_OPTIONS,
         ...AuditCli.OPTIONS,
+        ...ControlStoreCli.OPTIONS,
       },
     });
     values = parsed.values;

@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { debuglog } from "node:util";
+import { ControlStoreCli } from "@belljar/contracts/control-store";
 import { openRouterArtifactStore } from "./artifact-routes.ts";
 import { openRouterAuditService } from "./audit-routes.ts";
 import { createBunPostgresQueryClient } from "./bun-postgres.ts";
@@ -22,6 +23,26 @@ export { routerUsage } from "./router-options.ts";
 import * as RouterOptions from "./router-options.ts";
 
 export { readSecretFromFileOrEnv } from "./router-options.ts";
+
+async function openIntentStore(
+  storage: { intentDb: string; intentStoreKind: "sqlite" | "postgres"; databaseUrl: string },
+  limits: { maxEntries?: number; maxEntriesPerTenant?: number },
+  deps: RouterMainDeps,
+): Promise<{ intentStore: CreateIntentStore; pgClient?: PostgresQueryClient }> {
+  if (storage.intentStoreKind !== "postgres") {
+    return { intentStore: new SqliteCreateIntentStore(storage.intentDb, limits) };
+  }
+  const pgClient = (deps.createPostgresClient ?? createBunPostgresQueryClient)(storage.databaseUrl);
+  const pgStore = new PostgresCreateIntentStore(pgClient, limits);
+  try {
+    await pgStore.ensureSchema();
+  } catch (schemaError) {
+    await pgStore.close().catch((e: unknown) => log(`router: pg close failed: ${String(e)}`));
+    throw schemaError;
+  }
+  return { intentStore: pgStore, pgClient };
+}
+
 export async function runRouterMain(
   argv: readonly string[],
   env: Record<string, string | undefined> = process.env,
@@ -54,26 +75,14 @@ export async function runRouterMain(
     nodes,
     allowInsecureNodeTransport,
   } = placement;
-  const { intentDb, intentStoreKind, databaseUrl } = storage;
+  const { intentStoreKind } = storage;
   const { routeSecret, authTokens, nodeServiceToken, adminToken } = credentials;
   const keyring = createRouteKeyring(routeSecret);
   const limits = { maxEntries: maxIntents, maxEntriesPerTenant: maxIntentsPerTenant };
   let intentStore: CreateIntentStore;
   let pgClient: PostgresQueryClient | undefined;
   try {
-    if (intentStoreKind === "postgres") {
-      pgClient = (deps.createPostgresClient ?? createBunPostgresQueryClient)(databaseUrl);
-      const pgStore = new PostgresCreateIntentStore(pgClient, limits);
-      try {
-        await pgStore.ensureSchema();
-      } catch (schemaError) {
-        await pgStore.close().catch((e: unknown) => log(`router: pg close failed: ${String(e)}`));
-        throw schemaError;
-      }
-      intentStore = pgStore;
-    } else {
-      intentStore = new SqliteCreateIntentStore(intentDb, limits);
-    }
+    ({ intentStore, pgClient } = await openIntentStore(storage, limits, deps));
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;
@@ -91,6 +100,18 @@ export async function runRouterMain(
     return 1;
   }
 
+  const control = await ControlStoreCli.openStore(ControlStoreCli.readSettings(flags.values, env), env, {
+    ...(pgClient ? { postgresClient: pgClient } : {}),
+  });
+  if (!control.ok) {
+    console.error(control.error);
+    await audit.service.close().catch((e: unknown) => log(`router: audit close failed: ${String(e)}`));
+    await intentStore.close().catch((e: unknown) => log(`router: intent store close failed: ${String(e)}`));
+    return 1;
+  }
+  const controlStore = control.store;
+  const ownsControlStore = Boolean(controlStore && controlStore.kind !== "postgres");
+
   const server = createFleetRouterServer({
     ...webhooks,
     hostname: host,
@@ -104,11 +125,13 @@ export async function runRouterMain(
     allowInsecureNodeTransport,
     nodeServiceToken,
     auditService: audit.service,
+    ...(controlStore ? { controlStore } : {}),
     ...(adminToken ? { adminTokens: [adminToken] } : {}),
     ...(artifacts.store ? { artifactStore: artifacts.store } : {}),
   });
 
   await server.router.pool.pollAllNow();
+  await server.router.ready();
 
   console.log(
     JSON.stringify({
@@ -120,6 +143,7 @@ export async function runRouterMain(
       nodeServiceAuth: Boolean(nodeServiceToken),
       artifactStore: artifacts.store?.kind ?? null,
       auditStore: audit.service.store.kind,
+      controlStore: controlStore?.kind ?? null,
       pid: process.pid,
     }),
   );
@@ -135,6 +159,11 @@ export async function runRouterMain(
         await server.close();
       } finally {
         await audit.service.close().catch((e: unknown) => log(`router: audit close failed: ${String(e)}`));
+        if (ownsControlStore && controlStore) {
+          await controlStore
+            .close()
+            .catch((e: unknown) => log(`router: control store close failed: ${String(e)}`));
+        }
         await intentStore
           .close()
           .catch((e: unknown) => log(`router: intent store close failed: ${String(e)}`));

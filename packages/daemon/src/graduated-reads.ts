@@ -4,6 +4,7 @@ import {
   decodeExecuteGraduatedRead,
   decodeRegisterGraduatedRead,
   decodeRunGraduatedRead,
+  type ExecuteGraduatedReadRequest,
   GRADUATED_READ_LIMITS,
   type GraduatedReadErrorCode,
   type GraduatedReadExecutionResult,
@@ -13,12 +14,15 @@ import {
   graduatedReadFailureStatus,
   graduatedReadUsesLoopback,
   matchGraduatedReadRoute,
+  summarizeGraduatedReadPlan,
   WIRE_LIMITS,
 } from "@belljar/contracts";
-import { executeGraduatedRead, GraduatedReadRegistry } from "@belljar/runtime";
+import type { ControlStore } from "@belljar/contracts/control-store";
+import { type EncryptedProfileStore, executeGraduatedRead } from "@belljar/runtime";
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-policy.ts";
 import type { DaemonAudit } from "./audit-wiring.ts";
 import type { DaemonAuthStore } from "./auth.ts";
+import { entryFromRow, loadPlanCookies, type PlanEntry, planProblem } from "./graduated-read-persistence.ts";
 import { readBoundedJson } from "./http-request.ts";
 
 const log = debuglog("belljar");
@@ -35,6 +39,10 @@ export interface DaemonGraduatedReadStoreOptions {
   maxTotalPlans?: number;
   maxTenantPlanBytes?: number;
   maxConcurrentPerTenant?: number;
+  /** Persists plans, hit counts and quarantines so they survive restarts. Not closed by the store. */
+  controlStore?: ControlStore;
+  /** Supplies cookies for plans with `policy.auth`; without it those plans fail closed. */
+  profileStore?: EncryptedProfileStore;
 }
 
 export type DaemonGraduatedReadCounters = Readonly<
@@ -61,9 +69,19 @@ function errorResponse(
   return json(status, graduatedReadErrorBody(code, requestId, options), requestId);
 }
 
+const quarantinedResult = (entry: PlanEntry): GraduatedReadFailureResult => ({
+  ok: false,
+  reason: "plan_quarantined",
+  detail: `quarantined after ${entry.quarantineReason}; requalify it`,
+  quarantine: true,
+  planDigest: entry.plan.planDigest,
+  durationMs: 0,
+});
+
 /**
  * Tenant-scoped graduated reads served before any lease route: no browser, no admission slot.
- * Another tenant's plan id answers exactly like a missing one.
+ * Another tenant's plan id answers exactly like a missing one. With a `controlStore`, plans, hits and
+ * quarantines persist; authenticated plans read cookies from the caller's own encrypted profile.
  */
 export class DaemonGraduatedReadStore {
   readonly allowLoopback: boolean;
@@ -71,11 +89,13 @@ export class DaemonGraduatedReadStore {
   readonly #maxTotal: number;
   readonly #maxTenantBytes: number;
   readonly #maxConcurrentPerTenant: number;
-  readonly #tenants = new Map<string, GraduatedReadRegistry>();
-  readonly #tenantPlanBytes = new Map<string, Map<string, number>>();
+  readonly #tenants = new Map<string, Map<string, PlanEntry>>();
   readonly #inFlightByTenant = new Map<string, number>();
   readonly #counters = { registered: 0, executedOk: 0, executedQuarantined: 0, executedFailed: 0 };
   #audit: DaemonAudit | undefined;
+  #controlStore: ControlStore | undefined;
+  #profileStore: EncryptedProfileStore | undefined;
+  #hydration: Promise<void> | undefined;
 
   constructor(options: DaemonGraduatedReadStoreOptions = {}) {
     this.allowLoopback = options.allowLoopback === true;
@@ -84,6 +104,8 @@ export class DaemonGraduatedReadStore {
     this.#maxTenantBytes = options.maxTenantPlanBytes ?? GRADUATED_READ_LIMITS.maxTenantPlanBytes;
     this.#maxConcurrentPerTenant =
       options.maxConcurrentPerTenant ?? GRADUATED_READ_LIMITS.maxConcurrentPerTenant;
+    this.#controlStore = options.controlStore;
+    this.#profileStore = options.profileStore;
   }
 
   get counters(): DaemonGraduatedReadCounters {
@@ -92,7 +114,7 @@ export class DaemonGraduatedReadStore {
 
   get totalPlans(): number {
     let total = 0;
-    for (const registry of this.#tenants.values()) total += registry.size;
+    for (const plans of this.#tenants.values()) total += plans.size;
     return total;
   }
 
@@ -117,6 +139,34 @@ export class DaemonGraduatedReadStore {
     this.#audit ??= audit;
   }
 
+  /** Binds the serving daemon's stores when the caller built this store without them; the first wins. */
+  bindStores(stores: Readonly<{ controlStore?: ControlStore; profileStore?: EncryptedProfileStore }>): void {
+    if (!this.#hydration) this.#controlStore ??= stores.controlStore;
+    this.#profileStore ??= stores.profileStore;
+  }
+
+  /** Loads persisted plans once; a failed load is retried on the next call. */
+  hydrate(): Promise<void> {
+    const store = this.#controlStore;
+    if (!store) return Promise.resolve();
+    this.#hydration ??= store.listGraduatedPlans().then(
+      (rows) => {
+        for (const row of rows) {
+          const entry = entryFromRow(row);
+          if (!entry) continue;
+          const plans = this.#tenants.get(row.principalId) ?? new Map<string, PlanEntry>();
+          plans.set(row.planId, entry);
+          this.#tenants.set(row.principalId, plans);
+        }
+      },
+      (error: unknown) => {
+        this.#hydration = undefined;
+        throw error;
+      },
+    );
+    return this.#hydration;
+  }
+
   /** Serves `/v1/graduated-reads*`; null for every other path. */
   async handle(
     req: Request,
@@ -131,10 +181,13 @@ export class DaemonGraduatedReadStore {
       await discardBody(req, "unauthorized");
       return errorResponse(401, "unauthorized", requestId, { reason: "invalid_api_key" });
     }
+    await this.hydrate();
     const tenantId = actor.principalId;
     switch (route.op) {
-      case "list":
-        return json(200, { plans: this.#tenants.get(tenantId)?.summaries() ?? [] }, requestId);
+      case "list": {
+        const plans = [...(this.#tenants.get(tenantId)?.values() ?? [])];
+        return json(200, { plans: plans.map((e) => summarizeGraduatedReadPlan(e.plan, e)) }, requestId);
+      }
       case "register":
         return this.#register(req, actor, requestId);
       case "run":
@@ -173,12 +226,6 @@ export class DaemonGraduatedReadStore {
     return null;
   }
 
-  #tenantBytes(tenantId: string): number {
-    let total = 0;
-    for (const size of this.#tenantPlanBytes.get(tenantId)?.values() ?? []) total += size;
-    return total;
-  }
-
   #acquireSlot(tenantId: string): (() => void) | null {
     const active = this.#inFlightByTenant.get(tenantId) ?? 0;
     if (active >= this.#maxConcurrentPerTenant) return null;
@@ -194,39 +241,52 @@ export class DaemonGraduatedReadStore {
     const tenantId = actor.principalId;
     const decoded = decodeRegisterGraduatedRead(await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
     if (!decoded.ok) return errorResponse(400, "bad_request", requestId, { reason: decoded.reason });
-    const { plan, auditEveryN } = decoded.value;
-    const planBytes = Buffer.byteLength(JSON.stringify(plan), "utf8");
+    const { plan, auditEveryN = 0 } = decoded.value;
+    const planJson = JSON.stringify(plan);
+    const planBytes = Buffer.byteLength(planJson, "utf8");
     if (planBytes > GRADUATED_READ_LIMITS.maxPlanBytes) {
       return errorResponse(413, "payload_too_large", requestId, { reason: "plan_too_large" });
     }
     const refused = this.#policyRefusal(plan, actor, requestId);
     if (refused) return refused;
-    const registry = this.#tenants.get(tenantId) ?? new GraduatedReadRegistry();
-    const existing = registry.summaries().find((s) => s.planId === plan.planId);
+    const plans = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
+    const existing = plans.get(plan.planId);
     if (existing) {
-      if (existing.planDigest === plan.planDigest) return json(200, { plan: existing }, requestId);
+      if (existing.plan.planDigest === plan.planDigest)
+        return json(200, { plan: summarizeGraduatedReadPlan(existing.plan, existing) }, requestId);
       return errorResponse(409, "graduated_read_conflict", requestId, {
         reason: "plan_digest_conflict",
         detail: "delete the plan before registering a requalified one",
       });
     }
+    let tenantBytes = 0;
+    for (const entry of plans.values()) tenantBytes += entry.bytes;
     if (
-      registry.size >= this.#maxPerTenant ||
+      plans.size >= this.#maxPerTenant ||
       this.totalPlans >= this.#maxTotal ||
-      this.#tenantBytes(tenantId) + planBytes > this.#maxTenantBytes
+      tenantBytes + planBytes > this.#maxTenantBytes
     ) {
       return errorResponse(429, "quota_exceeded", requestId, { reason: "graduated_read_plan_quota" });
     }
-    try {
-      registry.register(plan, auditEveryN !== undefined ? { auditEveryN } : {});
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      return errorResponse(400, "bad_request", requestId, { reason: "plan_invalid", detail });
+    const invalid = planProblem(plan, auditEveryN);
+    if (invalid)
+      return errorResponse(400, "bad_request", requestId, { reason: "plan_invalid", detail: invalid });
+    const entry: PlanEntry = { plan: structuredClone(plan), bytes: planBytes, hits: 0, auditEveryN };
+    // Claim the id before persisting so a concurrent register sees it.
+    plans.set(plan.planId, entry);
+    this.#tenants.set(tenantId, plans);
+    const store = this.#controlStore;
+    if (store) {
+      const { planId, planDigest } = plan;
+      const nowMs = Date.now();
+      const row = { principalId: tenantId, planId, planJson, planDigest, auditEveryN, hits: 0 };
+      try {
+        await store.saveGraduatedPlan({ ...row, createdAtMs: nowMs, updatedAtMs: nowMs });
+      } catch (error) {
+        this.#forget(tenantId, planId);
+        throw error;
+      }
     }
-    this.#tenants.set(tenantId, registry);
-    const bytesMap = this.#tenantPlanBytes.get(tenantId) ?? new Map<string, number>();
-    bytesMap.set(plan.planId, planBytes);
-    this.#tenantPlanBytes.set(tenantId, bytesMap);
     this.#counters.registered++;
     this.#audit?.record({
       event: "graduated_read.registered",
@@ -236,8 +296,31 @@ export class DaemonGraduatedReadStore {
       outcome: "ok",
       meta: { planDigest: plan.planDigest, bytes: planBytes },
     });
-    const summary = registry.summaries().find((s) => s.planId === plan.planId);
-    return json(201, { plan: summary }, requestId);
+    return json(201, { plan: summarizeGraduatedReadPlan(entry.plan, entry) }, requestId);
+  }
+
+  /** Loads cookies, then runs the plan inside the tenant's concurrency slot. */
+  async #runPlan(
+    req: Request,
+    actor: AuthenticatedApiKey,
+    plan: GraduatedReadPlan,
+    options: ExecuteGraduatedReadRequest,
+    requestId: string,
+  ): Promise<GraduatedReadExecutionResult | Response> {
+    const release = this.#acquireSlot(actor.principalId);
+    if (!release) {
+      return errorResponse(429, "quota_exceeded", requestId, { reason: "graduated_read_concurrency_limit" });
+    }
+    try {
+      const auth = await loadPlanCookies(plan, actor.principalId, this.#profileStore, this.#audit);
+      if ("refusal" in auth) {
+        const { status, code, reason } = auth.refusal;
+        return errorResponse(status, code, requestId, { reason });
+      }
+      return await executeGraduatedRead(plan, { ...options, ...auth, signal: req.signal });
+    } finally {
+      release();
+    }
   }
 
   async #run(req: Request, actor: AuthenticatedApiKey, requestId: string): Promise<Response> {
@@ -246,18 +329,11 @@ export class DaemonGraduatedReadStore {
     const { plan, ...options } = decoded.value;
     const refused = this.#policyRefusal(plan, actor, requestId);
     if (refused) return refused;
-    const release = this.#acquireSlot(actor.principalId);
-    if (!release) {
-      return errorResponse(429, "quota_exceeded", requestId, { reason: "graduated_read_concurrency_limit" });
-    }
-    try {
-      const result = await executeGraduatedRead(plan, { ...options, signal: req.signal });
-      this.#count(result, actor, plan.planId);
-      // Stateless worker route: the caller (fleet router) owns quarantine, so every outcome is a 200.
-      return json(200, result, requestId);
-    } finally {
-      release();
-    }
+    const result = await this.#runPlan(req, actor, plan, options, requestId);
+    if (result instanceof Response) return result;
+    this.#count(result, actor, plan.planId);
+    // Stateless worker route: the caller (fleet router) owns quarantine, so every outcome is a 200.
+    return json(200, result, requestId);
   }
 
   async #execute(
@@ -267,41 +343,51 @@ export class DaemonGraduatedReadStore {
     requestId: string,
   ): Promise<Response> {
     const tenantId = actor.principalId;
-    const registry = this.#tenants.get(tenantId);
-    if (!registry?.has(planId)) {
+    const entry = this.#tenants.get(tenantId)?.get(planId);
+    if (!entry) {
       await discardBody(req, "not_found");
       return errorResponse(404, "graduated_read_not_found", requestId, { reason: "plan_not_found" });
     }
     const decoded = decodeExecuteGraduatedRead(await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
     if (!decoded.ok) return errorResponse(400, "bad_request", requestId, { reason: decoded.reason });
-    const plan = registry.get(planId);
-    const refused = plan ? this.#policyRefusal(plan, actor, requestId) : null;
+    const refused = this.#policyRefusal(entry.plan, actor, requestId);
     if (refused) return refused;
-    const release = this.#acquireSlot(tenantId);
-    if (!release) {
-      return errorResponse(429, "quota_exceeded", requestId, { reason: "graduated_read_concurrency_limit" });
-    }
-    try {
-      const result = await registry.execute(planId, { ...decoded.value, signal: req.signal });
-      if (result.ok || result.reason !== "plan_quarantined") this.#count(result, actor, planId);
-      if (result.ok) return json(200, result, requestId);
+    if (entry.quarantineReason !== undefined) {
+      const result = quarantinedResult(entry);
       const { status, code } = graduatedReadFailureStatus(result);
       return errorResponse(status, code, requestId, { reason: result.reason, detail: result.detail, result });
-    } finally {
-      release();
     }
+    const result = await this.#runPlan(req, actor, entry.plan, decoded.value, requestId);
+    if (result instanceof Response) return result;
+    const store = this.#controlStore;
+    if (result.ok) {
+      const persisted = store ? await store.recordGraduatedPlanHit(tenantId, planId) : 0;
+      entry.hits = persisted > 0 ? persisted : entry.hits + 1;
+      const auditRequested = entry.auditEveryN > 0 && entry.hits % entry.auditEveryN === 0;
+      this.#count(result, actor, planId);
+      return json(200, { ...result, auditRequested }, requestId);
+    }
+    if (result.quarantine) {
+      entry.quarantineReason ??= result.reason;
+      // Persist before answering so the quarantine survives a restart.
+      if (store) await store.quarantineGraduatedPlan(tenantId, planId, result.reason);
+    }
+    this.#count(result, actor, planId);
+    const { status, code } = graduatedReadFailureStatus(result);
+    return errorResponse(status, code, requestId, { reason: result.reason, detail: result.detail, result });
   }
 
-  #delete(tenantId: string, planId: string, requestId: string): Response {
-    const registry = this.#tenants.get(tenantId);
-    if (!registry?.delete(planId)) {
+  #forget(tenantId: string, planId: string): boolean {
+    const plans = this.#tenants.get(tenantId);
+    const had = plans?.delete(planId) ?? false;
+    if (plans?.size === 0) this.#tenants.delete(tenantId);
+    return had;
+  }
+
+  async #delete(tenantId: string, planId: string, requestId: string): Promise<Response> {
+    const stored = (await this.#controlStore?.deleteGraduatedPlan(tenantId, planId)) ?? false;
+    if (!this.#forget(tenantId, planId) && !stored) {
       return errorResponse(404, "graduated_read_not_found", requestId, { reason: "plan_not_found" });
-    }
-    const bytesMap = this.#tenantPlanBytes.get(tenantId);
-    bytesMap?.delete(planId);
-    if (registry.size === 0) {
-      this.#tenants.delete(tenantId);
-      this.#tenantPlanBytes.delete(tenantId);
     }
     return json(200, { ok: true, deleted: true, planId }, requestId);
   }

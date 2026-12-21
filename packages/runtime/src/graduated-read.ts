@@ -11,15 +11,18 @@ import {
   type GraduatedReadPredicate,
   type GraduatedReadStep,
   type GraduatedReadStepResult,
+  type SessionCookieState,
   sealGraduatedReadPlan,
   summarizeGraduatedReadPlan,
   verifyGraduatedReadPlanDigest,
 } from "@belljar/contracts";
 import { replayApiEndpoint } from "./api-exporter.ts";
+import { buildGraduatedReadCookieHeader, normalizeGraduatedReadAuth } from "./graduated-read-cookies.ts";
 import * as Workflow from "./workflow-model.ts";
 import { bindStep, normalizeOrigin, parseUrl } from "./workflow-params.ts";
 
 export type {
+  GraduatedReadAuthBinding,
   GraduatedReadExecutionResult,
   GraduatedReadPlan,
   GraduatedReadPlanSummary,
@@ -52,6 +55,10 @@ export type ExecuteGraduatedReadOptions = Readonly<{
   /** Steps in flight at once, 1 (default) to 4. */
   concurrency?: number;
   signal?: AbortSignal;
+  /** Session cookies for authenticated plans (`plan.policy.auth`); never logged or returned. */
+  cookies?: readonly SessionCookieState[];
+  /** Current Unix timestamp in seconds for deterministic cookie expiry checks. */
+  nowSec?: number;
 }>;
 
 const MIB = 1024 * 1024;
@@ -108,7 +115,20 @@ function normalizePolicy(policy: GraduatedReadPolicy): PlanPolicy | string {
   if (typeof timeoutMs === "string") return timeoutMs;
   if (typeof maxRedirects === "string") return maxRedirects;
   if (allowedOrigins.length + allowLoopbackOrigins.length === 0) return "no allowed origins";
-  return { allowedOrigins, allowLoopbackOrigins, maxResponseBytes, timeoutMs, maxRedirects };
+  const auth = normalizeGraduatedReadAuth(
+    policy.auth,
+    new Set([...allowedOrigins, ...allowLoopbackOrigins]),
+    exactOrigins,
+  );
+  if (typeof auth === "string") return auth;
+  return {
+    allowedOrigins,
+    allowLoopbackOrigins,
+    maxResponseBytes,
+    timeoutMs,
+    maxRedirects,
+    ...(auth ? { auth } : {}),
+  };
 }
 
 /** Why the predicate cannot prove anything, else undefined. */
@@ -172,9 +192,12 @@ export function qualifyGraduatedRead(
       return refuse("browser_step", `${at} is ${step.kind}; only http_replay graduates`);
     const method: string = step.method;
     if (method !== "GET") return refuse("non_get_step", `${at} is ${method}; only GET graduates`);
-    if (step.credentialed) return refuse("credentialed_step", `${at} was recorded with session credentials`);
+    if (step.credentialed && !policy.auth)
+      return refuse("credentialed_step", `${at} was recorded with session credentials`);
     const origin = templateOrigin(step.url);
     if (!origin) return refuse("invalid_url", `${at} has no fixed http(s) origin`);
+    if (step.credentialed && !policy.auth?.cookieOrigins.includes(origin))
+      return refuse("auth_origin_not_allowed", `${at} targets ${origin}, not in policy.auth.cookieOrigins`);
     if (!allowSet(policy).has(origin))
       return refuse("origin_not_allowed", `${at} targets ${origin}, not allowlisted`);
     const predicate = options.predicates[step.seq];
@@ -259,19 +282,31 @@ function endpointFor(url: string, step: GraduatedReadStep): ExportedApiEndpoint 
   };
 }
 
-async function runStep(plan: GraduatedReadPlan, step: GraduatedReadStep, url: string, signal: AbortSignal) {
+async function runStep(
+  plan: GraduatedReadPlan,
+  step: GraduatedReadStep,
+  url: string,
+  signal: AbortSignal,
+  cookies?: readonly SessionCookieState[],
+  nowSec?: number,
+) {
   const t0 = performance.now();
-  const { allowedOrigins, allowLoopbackOrigins = [], maxResponseBytes, timeoutMs } = plan.policy;
+  const { allowedOrigins, allowLoopbackOrigins = [], maxResponseBytes, timeoutMs, auth } = plan.policy;
   // No allowPublicInternet: every hop, redirects included, must hit an allowlisted origin.
   const egressPolicy = {
     allowedOrigins: [...allowedOrigins],
     allowLoopbackOrigins: [...allowLoopbackOrigins],
   };
+  const cookieHeader =
+    cookies && auth?.cookieOrigins.includes(step.origin)
+      ? buildGraduatedReadCookieHeader(cookies, new URL(url), nowSec)
+      : undefined;
   let res: Awaited<ReturnType<typeof replayApiEndpoint>>;
   try {
     const limits = { maxResponseBytes, timeoutMs, signal };
     res = await replayApiEndpoint(endpointFor(url, step), {
       egressPolicy: { ...egressPolicy, readOnly: true },
+      ...(cookieHeader ? { headers: { cookie: cookieHeader } } : {}),
       ...limits,
     });
   } catch (error) {
@@ -309,6 +344,10 @@ export async function executeGraduatedRead(
   if (invalid) return fail(failure("plan_invalid", invalid, true));
   const concurrency = boundedInt(options.concurrency, 1, 1, MAX_CONCURRENCY, "concurrency");
   if (typeof concurrency === "string") return fail(failure("invalid_options", concurrency, false));
+  if (plan.policy.auth && options.cookies === undefined)
+    return fail(
+      failure("auth_cookies_required", `cookies required for profile ${plan.policy.auth.profileId}`, false),
+    );
   const urls = bindAll(plan, options.params ?? {});
   if (!Array.isArray(urls)) return fail(failure(urls.reason, urls.detail, false));
 
@@ -322,7 +361,7 @@ export async function executeGraduatedRead(
     for (let i = next++; i < plan.steps.length && !failed; i = next++) {
       const [step, url] = [plan.steps[i], urls[i]];
       if (!step || url === undefined) return;
-      const outcome = await runStep(plan, step, url, signal);
+      const outcome = await runStep(plan, step, url, signal, options.cookies, options.nowSec);
       if (outcome.ok) {
         steps[i] = outcome.result;
         bytesReceived += outcome.bytes;

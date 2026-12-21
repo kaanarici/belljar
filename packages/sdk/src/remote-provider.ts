@@ -100,12 +100,9 @@ function mapWireErrorToDomain(
 }
 
 export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedReads.GraduatedReadClient {
-  readonly #hooks = new RemoteWebhooks((path, method, body) =>
+  readonly webhooks = new RemoteWebhooks((path, method, body) =>
     this.requestJson(path, { method, body, bearer: this.apiKey }, { leaseId: "", generation: 0 }),
   );
-  readonly registerWebhook = (input: Contracts.CreateWebhook) => this.#hooks.registerWebhook(input);
-  readonly listWebhooks = () => this.#hooks.listWebhooks();
-  readonly deleteWebhook = (id: string) => this.#hooks.deleteWebhook(id);
   readonly baseOrigin: string;
   readonly #reads: GraduatedReads.RemoteGraduatedReads;
   private readonly apiKey: string;

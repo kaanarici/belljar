@@ -223,6 +223,7 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
   const reads =
     options.graduatedReads ??
     new DaemonGraduatedReadStore({ allowLoopback: Boolean(options.allowLoopbackGraduatedReads) });
+  reads.bindStores(options);
   const requestedPort = options.port ?? 0;
   const { manager, auth, auditLog } = options;
   const auditService = options.auditService ?? options.audit?.audit.service;

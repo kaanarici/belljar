@@ -12,6 +12,7 @@ import {
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
+import type { ControlStore } from "@belljar/contracts/control-store";
 import type { Server } from "bun";
 import * as Artifacts from "./artifact-routes.ts";
 import * as Audit from "./audit-routes.ts";
@@ -55,6 +56,7 @@ export interface FleetRouterMetricsSnapshot {
 export interface RouterCore extends DirectoryRouter {
   readonly routerId?: string;
   readonly auditService?: AuditService;
+  readonly controlStore?: ControlStore;
   readonly webhooks?: FleetWebhooks;
   isDraining(): boolean;
   setDraining(draining: boolean): void;
@@ -95,6 +97,8 @@ export interface RouterServeOptions
   fetch?: typeof globalThis.fetch;
   /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
   allowLoopbackGraduatedReads?: boolean;
+  /** Durable store for webhooks, DLQ and graduated-read plans. */
+  controlStore?: ControlStore;
 }
 
 export interface ServedRouter {
@@ -313,7 +317,11 @@ function leaseRoute(
         : null,
       bootEpochChanged,
       maxBodyBytes,
-      fetch: router.webhooks?.observeOps(handle, subPath, fetchFn) ?? fetchFn,
+      fetch:
+        router.webhooks &&
+        (subPath === "/ops" || (subPath === "/live/recording/stop" && req.method === "POST"))
+          ? router.webhooks.observeOps(handle, subPath, fetchFn)
+          : fetchFn,
       publicOrigin: pubOrigin,
     });
     if (authenticatedActor && Artifacts.isLeaseDownloadRead(req.method, subPath))
@@ -383,6 +391,7 @@ export function serveFleetRouter(
     maxWsBufferedBytes: Math.max(1024, options.maxWsBufferedBytes ?? DEFAULT_WS_MAX_BUFFERED_BYTES),
     wsConnectTimeoutMs: Math.max(250, options.wsConnectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS),
   });
+  const controlStore = options.controlStore ?? router.controlStore;
   const reads = new FleetGraduatedReadService({
     targets: () => router.graduatedReadTargets?.() ?? [],
     authHeaders: (actor, bearer) => router.buildDaemonAuthHeaders(actor, bearer),
@@ -392,7 +401,14 @@ export function serveFleetRouter(
     onTransportFailure: (nodeId) => router.pool.recordTransportFailure?.(nodeId),
     onTransportSuccess: (nodeId) => router.pool.recordTransportSuccess?.(nodeId),
     auditService: audit.service,
+    ...(controlStore ? { controlStore } : {}),
   });
+  if (controlStore) {
+    const logErr = (kind: string) => (e: unknown) =>
+      debuglog("belljar")(`router: ${kind} hydrate failed: ${e}`);
+    void reads.hydrate().catch(logErr("reads"));
+    void router.webhooks?.hydrate().catch(logErr("webhooks"));
+  }
   const routeLease = leaseRoute(router, options, authenticateApiKey, hostname, maxBodyBytes, fetchFn, audit);
   let closed = false;
   const server: Server<RouterWsData> = Bun.serve<RouterWsData>({

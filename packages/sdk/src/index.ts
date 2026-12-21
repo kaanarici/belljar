@@ -47,6 +47,7 @@ export type {
   GateHookContext,
   GateHookDecision,
   GateLiveView,
+  GraduatedReadAuthBinding,
   GraduatedReadPlanSummary,
   HandoffDetection,
   HandoffEndpointStatus,
@@ -143,6 +144,7 @@ export type {
   ViewportSpec,
   WatchCatalogInput,
   WatchCatalogResult,
+  WebhookDeadLetter,
   WebMcpJsonSchema,
   WebMcpToolDescriptor,
   WindowPositionSpec,
@@ -483,3 +485,4 @@ export type {
   OpenLiveViewOptions,
 } from "./session-endpoints.ts";
 export { createRemoteCatalogTransport } from "./session-ops.ts";
+export type { WebhookDlqQuery } from "./webhooks.ts";

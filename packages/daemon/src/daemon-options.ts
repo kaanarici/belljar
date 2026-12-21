@@ -2,6 +2,7 @@
 import { parseArgs } from "node:util";
 import { ArtifactCli, type ArtifactStoreSettings } from "@belljar/contracts";
 import { AuditCli, type AuditSettings } from "@belljar/contracts/audit";
+import { ControlStoreCli, type ControlStoreSettings } from "@belljar/contracts/control-store";
 import type { FirecrackerEgressTransport } from "@belljar/sandbox";
 
 const {
@@ -44,6 +45,8 @@ export interface ParsedDaemonCliConfig {
   artifactStore: ArtifactStoreSettings;
   /** Non-secret `--audit-*` settings; the SIEM secret is read from its file or env at startup. */
   audit: AuditSettings;
+  /** Non-secret `--control-*` settings; the encryption key is read from its file or env at startup. */
+  controlStore: ControlStoreSettings;
   firecracker?: {
     kernelPath?: string;
     rootfsPath?: string;
@@ -91,6 +94,7 @@ export function daemonUsage(): string {
     "  --async-reap                       Enable instant-revoke async background reap (env: BELLJAR_DAEMON_ASYNC_REAP=1)",
     ...ARTIFACT_STORE_USAGE,
     ...AuditCli.USAGE,
+    ...ControlStoreCli.USAGE,
     "  --fc-manifest <path>               Signed Firecracker cohort manifest (env: BELLJAR_FC_MANIFEST)",
     "  --fc-manifest-key <path>           Ed25519 public key for manifest verification (env: BELLJAR_FC_MANIFEST_KEY)",
     "  --fc-kernel <path>                 Expected kernel path in manifest (env: BELLJAR_FC_KERNEL)",
@@ -160,6 +164,7 @@ const DAEMON_OPTIONS = {
   "fc-netns-allow-ip-only-domain-policy": { type: "boolean" },
   ...ARTIFACT_STORE_OPTIONS,
   ...AuditCli.OPTIONS,
+  ...ControlStoreCli.OPTIONS,
 } as const;
 function parseFirecrackerArgs(
   str: (key: string) => string | undefined,
@@ -240,7 +245,10 @@ export function parseDaemonCliArgs(
   argv: readonly string[],
   env: Record<string, string | undefined> = process.env,
 ): { ok: true; config: ParsedDaemonCliConfig } | { ok: false; error: string } {
-  const refused = refuseArtifactSecretArgv(argv) ?? AuditCli.refuseSecretArgv(argv);
+  const refused =
+    refuseArtifactSecretArgv(argv) ??
+    AuditCli.refuseSecretArgv(argv) ??
+    ControlStoreCli.refuseSecretArgv(argv);
   if (refused) return { ok: false, error: refused };
   let values: Record<string, string | boolean | undefined>;
   try {
@@ -352,6 +360,7 @@ export function parseDaemonCliArgs(
       asyncReap,
       artifactStore: readArtifactStoreSettings(values, env),
       audit: AuditCli.readSettings(values, env),
+      controlStore: ControlStoreCli.readSettings(values, env),
       ...(backendRaw === "firecracker" ? { firecracker: fc.config } : {}),
     },
   };

@@ -29,6 +29,9 @@ export type GraduatedReadPredicate = Readonly<{
   equals?: Readonly<Record<string, string | number | boolean | null>>;
 }>;
 
+/** A saved browser profile whose cookies a plan may send, only to `cookieOrigins` (a subset of the allowlist). */
+export type GraduatedReadAuthBinding = Readonly<{ profileId: string; cookieOrigins: readonly string[] }>;
+
 export type GraduatedReadPolicy = Readonly<{
   /** Exact `http(s)://host[:port]` origins; `*`, paths and userinfo are refused. Private IPs stay blocked. */
   allowedOrigins: readonly string[];
@@ -40,13 +43,14 @@ export type GraduatedReadPolicy = Readonly<{
   timeoutMs?: number;
   /** Default 0 (redirects fail closed), at most 3. Hops stay in the allowlist; replay caps hops at 5. */
   maxRedirects?: number;
+  auth?: GraduatedReadAuthBinding;
 }>;
 
 /** A qualified plan's policy: every bound is resolved. */
 export type GraduatedReadPlanPolicy = Required<
   Pick<GraduatedReadPolicy, "maxResponseBytes" | "timeoutMs" | "maxRedirects">
 > &
-  Pick<GraduatedReadPolicy, "allowedOrigins" | "allowLoopbackOrigins">;
+  Pick<GraduatedReadPolicy, "allowedOrigins" | "allowLoopbackOrigins" | "auth">;
 
 export type GraduatedReadStep = Readonly<{
   seq: number;
@@ -111,6 +115,8 @@ export type GraduatedReadPlanSummary = Readonly<{
   hits: number;
   auditEveryN: number;
   allowedOrigins: readonly string[];
+  /** The bound profile when the plan is authenticated; cookies are never exposed. */
+  profileId?: string;
 }>;
 
 export type RegisterGraduatedReadRequest = Readonly<{ plan: GraduatedReadPlan; auditEveryN?: number }>;
@@ -173,7 +179,9 @@ const POLICY_KEYS = new Set([
   "maxResponseBytes",
   "timeoutMs",
   "maxRedirects",
+  "auth",
 ]);
+const AUTH_KEYS = new Set(["profileId", "cookieOrigins"]);
 const PREDICATE_KEYS = new Set(["requiredKeys", "nonEmptyArrayPath", "minArrayLength", "equals"]);
 const SCALAR_SHAPES = new Set(["null", "boolean", "number", "string", "unknown"]);
 
@@ -293,6 +301,18 @@ function policyProblem(raw: unknown): string | null {
   return isIntIn(raw.maxRedirects, 0, 3) ? null : "invalid_policy_maxRedirects";
 }
 
+/** Exact keys, a plan-id-shaped `profileId`, and 1..64 normalized cookie origins all inside `allowSet`. */
+function authProblem(raw: unknown, allowSet: ReadonlySet<string>): string | null {
+  if (raw === undefined) return null;
+  const bad = shapeProblem(raw, AUTH_KEYS, "policy_auth");
+  if (bad || !isPlainObject(raw)) return bad ?? "invalid_policy_auth";
+  if (!isGraduatedReadPlanId(raw.profileId)) return "invalid_policy_auth_profileId";
+  const origins = raw.cookieOrigins;
+  if (!isStrList(origins, 64, 2048) || !origins.length) return "invalid_policy_auth_origins";
+  const ok = origins.every((origin) => exactHttpOrigin(origin) === origin && allowSet.has(origin));
+  return ok ? null : "invalid_policy_auth_origins";
+}
+
 /** Strict, fail-closed plan decoder: exact keys at every level, bounded sizes, verified digest. */
 export function decodeGraduatedReadPlan(raw: unknown): DecodeResult<GraduatedReadPlan> {
   const bad = shapeProblem(raw, PLAN_KEYS, "plan");
@@ -327,6 +347,8 @@ export function decodeGraduatedReadPlan(raw: unknown): DecodeResult<GraduatedRea
       return fail("invalid_step_url");
     }
   }
+  const auth = authProblem(plan.policy.auth, allowSet);
+  if (auth) return fail(auth);
   return verifyGraduatedReadPlanDigest(plan) ? { ok: true, value: plan } : fail("plan_digest_mismatch");
 }
 
@@ -402,6 +424,7 @@ export function summarizeGraduatedReadPlan(
     hits: state.hits,
     auditEveryN: state.auditEveryN,
     allowedOrigins: [...plan.policy.allowedOrigins, ...(plan.policy.allowLoopbackOrigins ?? [])],
+    ...(plan.policy.auth ? { profileId: plan.policy.auth.profileId } : {}),
   };
 }
 

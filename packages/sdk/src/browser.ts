@@ -26,6 +26,7 @@ import { RemoteBrowserControl, UnsupportedRemoteOperationError } from "./remote-
 import { RemoteLeaseProvider } from "./remote-provider.ts";
 import { BrowserSession, type SessionLineage } from "./session.ts";
 import { createRemoteSessionOps, type SessionOpsFacade } from "./session-ops.ts";
+import type { WebhookDlqQuery } from "./webhooks.ts";
 
 declare module "./browser-options.ts" {
   interface OpenSessionOptions {
@@ -137,11 +138,9 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     }
     return this.#secretVault.register(name, value, options);
   }
-
   deleteSecret(name: string): boolean {
     return this.#secretVault.delete(name);
   }
-
   listSecrets(): Contracts.SecretHandle[] {
     return this.#secretVault.list();
   }
@@ -208,9 +207,14 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     this.#remote().artifacts.downloadLeaseArtifact(lease, filename, destPath);
   /** Files staged in a live lease's uploads dir (workspace mounts included) with the paths `upload` takes. */
   readonly listLeaseUploads = (lease: string) => this.#remote().artifacts.listLeaseUploads(lease);
-  readonly registerWebhook = (input: Contracts.CreateWebhook) => this.#remote().registerWebhook(input);
-  readonly listWebhooks = () => this.#remote().listWebhooks();
-  readonly deleteWebhook = (id: string) => this.#remote().deleteWebhook(id);
+  readonly #hooks = () => this.#remote().webhooks;
+  readonly registerWebhook = (input: Contracts.CreateWebhook) => this.#hooks().registerWebhook(input);
+  readonly listWebhooks = () => this.#hooks().listWebhooks();
+  readonly deleteWebhook = (id: string) => this.#hooks().deleteWebhook(id);
+  /** Dead-lettered webhook deliveries: list, requeue with attempts reset, or drop. Remote only. */
+  readonly listWebhookDlq = (options?: WebhookDlqQuery) => this.#hooks().listWebhookDlq(options);
+  readonly retryWebhookDelivery = (deliveryId: string) => this.#hooks().retryWebhookDelivery(deliveryId);
+  readonly deleteWebhookDelivery = (deliveryId: string) => this.#hooks().deleteWebhookDelivery(deliveryId);
   listSessions(filter?: Parameters<RemoteLeaseProvider["listSessions"]>[0]) {
     return this.#remote().listSessions(filter);
   }
@@ -223,19 +227,14 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   }
 
   async open(options: BrowserOptions.OpenSessionOptions = {}): Promise<BrowserSession> {
-    if (this.closed) {
-      throw browserClosed();
-    }
-
+    if (this.closed) throw browserClosed();
     if (options.profile && (!options.principalId || options.principalId.trim().length === 0)) {
       throw new Error(
         "open({ profile }) requires an explicit principalId so encrypted profiles can be reloaded across sessions",
       );
     }
-
-    if (options.uploadRoots && this.provider instanceof RemoteLeaseProvider) {
+    if (options.uploadRoots && this.provider instanceof RemoteLeaseProvider)
       throw new UnsupportedRemoteOperationError("open({ uploadRoots })");
-    }
     if (!this.#denyAllWarned && !options.allow && !options.egressPolicy && !options.quietDenyAllWarning) {
       this.#denyAllWarned = true;
       console.warn(

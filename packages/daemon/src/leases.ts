@@ -111,9 +111,14 @@ export class DaemonLeaseManager {
     const { audit } = options;
     this.ctx.audit = audit;
     const onMutation = audit?.webhookHook(options.onMutation) ?? options.onMutation;
+    const { allowLoopbackWebhooks, webhookTimeoutMs, controlStore, maxAttempts, retryBackoffMs } = options;
     this.webhooks = new DaemonWebhooks({
-      allowLoopbackWebhooks: options.allowLoopbackWebhooks,
-      webhookTimeoutMs: options.webhookTimeoutMs,
+      allowLoopbackWebhooks,
+      webhookTimeoutMs,
+      ...(controlStore ? { controlStore, claimOwner: options.claimOwner ?? options.nodeId } : {}),
+      ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+      ...(retryBackoffMs !== undefined ? { retryBackoffMs } : {}),
+      ...(options.dlqPollIntervalMs !== undefined ? { dlqPollIntervalMs: options.dlqPollIntervalMs } : {}),
       ...(onMutation ? { onMutation } : {}),
     });
     this.webhooks.bind(this.ctx, options.onLeaseAdmitted);
