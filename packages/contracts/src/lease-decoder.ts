@@ -15,6 +15,7 @@ import {
   WIRE_LIMITS,
 } from "./http-types.ts";
 import * as Render from "./render-profile.ts";
+import { isValidEngineLabel } from "./sticky-fingerprint.ts";
 
 const VALID_RENDER_MODES = new Set<string>(["headless-new", "headed", "xvfb"]);
 const VALID_STRIP_TYPES = new Set<string>(["image", "media", "font"]);
@@ -36,6 +37,7 @@ const CREATE_LEASE_KEYS = new Set([
   "ttlMs",
   "labels",
   "engineDigest",
+  "engineLabel",
   "renderProfile",
   "enablePdfViewer",
   "egress",
@@ -413,6 +415,10 @@ export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
   if (raw.engineDigest !== undefined) {
     if (!isNonEmptyStr(raw.engineDigest, 256)) return fail("invalid_engineDigest");
     out.engineDigest = raw.engineDigest;
+  }
+  if (raw.engineLabel !== undefined) {
+    if (!isValidEngineLabel(raw.engineLabel)) return fail("invalid_engineLabel");
+    out.engineLabel = raw.engineLabel;
   }
   if (raw.renderProfile !== undefined) {
     if (!isPlainObject(raw.renderProfile)) return fail("invalid_renderProfile");

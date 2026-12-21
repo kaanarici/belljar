@@ -9,6 +9,10 @@ export const WEBHOOK_EVENTS = [
   "lease.lost",
   "handoff.paused",
   "handoff.resumed",
+  "challenge.detected",
+  "challenge.solved",
+  "challenge.failed",
+  "challenge.handoff_required",
   "recording.ready",
 ] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
