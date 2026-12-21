@@ -310,7 +310,11 @@ async function httpsViaConnect(
     });
     const chunks: Buffer[] = [];
     secure.on("data", (c: Buffer) => chunks.push(c));
-    secure.on("end", () => resolve(Buffer.concat(chunks).toString()));
+    secure.once("end", () => {
+      secure.end();
+      socket.end();
+    });
+    secure.once("close", () => resolve(Buffer.concat(chunks).toString()));
     secure.on("error", reject);
   });
 }
@@ -486,6 +490,10 @@ describe("HostEgressBroker over SOCKS5", () => {
       expect(socks.requests[1]).toEqual({ atyp: 0x01, host: "127.0.0.1", port: httpPort });
       expect(socks.requests[2]?.port).toBe(httpsPort);
 
+      const deadline = Date.now() + 2_000;
+      while (broker.getReceipts().filter((r) => r.status === 200).length < 3 && Date.now() < deadline) {
+        await Bun.sleep(10);
+      }
       const stats = broker.getMeteringStats();
       expect(stats.tier).toBe("isp");
       expect(stats.egressBytes).toBeGreaterThan(3 * 13);
