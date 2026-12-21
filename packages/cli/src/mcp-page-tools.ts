@@ -58,6 +58,12 @@ export function openTool(reg: McpRegistry.SessionRegistry): ToolDef {
         enablePdfViewer: bool(
           "Chrome's built-in PDF viewer (default true); false downloads application/pdf pages for browser_downloads",
         ),
+        extensionIds: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Uploaded confined MV3 extension ids to load (max 8; upload with `belljar extension upload`)",
+        },
         maxBytes: integer(1, undefined, "Egress byte budget for the session"),
         ttlMs: integer(
           1_000,

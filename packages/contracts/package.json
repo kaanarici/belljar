@@ -7,6 +7,7 @@
     ".": "./src/index.ts",
     "./audit": "./src/audit.ts",
     "./control-store": "./src/control-store.ts",
+    "./extensions": "./src/extensions.ts",
     "./proxy": "./src/proxy.ts"
   },
   "license": "Apache-2.0",

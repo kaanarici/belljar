@@ -58,6 +58,8 @@ export interface ManagedLease {
   pendingProfile?: LoadedProfile;
   /** Persistent workspace whose files are staged into `uploads/` before the lease reports ready. */
   readonly workspaceId?: string;
+  /** Idempotent remover for temporary unpacked MV3 extension dirs staged for this lease. */
+  stagedExtensionCleanup?: () => void;
   ownerBootstrapGrantId?: string;
   attachedSessionGrantId?: string;
   attachedCapability?: Contracts.ControlCapability;

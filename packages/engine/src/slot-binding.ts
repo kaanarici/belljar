@@ -1,5 +1,6 @@
 import type * as Contracts from "@belljar/contracts";
 import type { BrowserSlot, OrphanedChromeCleanup } from "./browser-slots.ts";
+import { loadConfinedExtensions } from "./extensions.ts";
 import * as Identity from "./identity.ts";
 import type { LeaseRecordBase } from "./lease-capacity.ts";
 
@@ -34,7 +35,16 @@ export async function bindSlot(
   let preEnabled = false;
   let initialMainFrameId: string | undefined;
 
-  if (bootMode === "same_principal_reuse" || record.spec.reusePrincipalSlot || !slot.initialSessionId) {
+  const extensionDirs = record.spec.stagedExtensionDirs ?? [];
+  if (extensionDirs.length > 0) {
+    await loadConfinedExtensions(slot.cdp, extensionDirs);
+  }
+  if (
+    bootMode === "same_principal_reuse" ||
+    record.spec.reusePrincipalSlot ||
+    extensionDirs.length > 0 ||
+    !slot.initialSessionId
+  ) {
     const ctx = await slot.cdp.send<{ browserContextId: string }>("Target.createBrowserContext");
     browserContextId = ctx.browserContextId;
     const target = await slot.cdp.send<{ targetId: string }>("Target.createTarget", {

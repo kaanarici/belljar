@@ -59,6 +59,13 @@ export {
   UpstreamProxyPool,
 } from "./egress.ts";
 export {
+  loadConfinedExtensions,
+  packExtensionDir,
+  type StagedExtension,
+  stageExtensionSource,
+  stageExtensionZipBytes,
+} from "./extensions.ts";
+export {
   applyChildTargetIdentity,
   applyCoherentIdentity,
   buildCoherentIdentity,

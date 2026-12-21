@@ -36,6 +36,8 @@ export interface LaunchChromeOptions {
   /** Corporate CA bundle: its SPKI pins join `spkiPins` and its roots are exposed via `SSL_CERT_FILE`. */
   caBundlePem?: string | readonly string[];
   extraArgs?: string[];
+  /** Adds `--enable-unsafe-extension-debugging` so CDP `Extensions.loadUnpacked` can load confined MV3 extensions. */
+  enableExtensions?: boolean;
 }
 
 export interface LaunchedChrome {
@@ -134,6 +136,7 @@ const RESERVED_CHROME_SWITCHES: ReadonlySet<string> = new Set([
   "webrtc-ip-handling-policy",
   "force-webrtc-ip-handling-policy",
   "load-extension",
+  "enable-unsafe-extension-debugging",
   "disable-extensions-except",
   "no-sandbox",
   "disable-setuid-sandbox",
@@ -228,6 +231,7 @@ export function buildChromeArgs(
     `--proxy-server=http://127.0.0.1:${options.proxyPort}`,
     "--proxy-bypass-list=<-loopback>",
   );
+  if (options.enableExtensions === true) args.push("--enable-unsafe-extension-debugging");
 
   if (options.graphicsMode === "lavapipe") {
     args.push("--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist");

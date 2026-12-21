@@ -40,6 +40,7 @@ function usage(): string {
     "  skill                   Print the Belljar agent skill (SKILL.md)",
     "  daemon status|stop      Inspect or stop the local daemon that browse auto-starts",
     "  workspace <sub> <id>    Persistent files (ls, put, get, rm, delete) that browse open --workspace mounts",
+    "  extension <sub>         Confined MV3 extensions (ls, upload, inspect, rm) that browse open --extension-id loads",
     "  audit <sub> [options]   Query, export, or cryptographically verify tamper-evident audit logs (ls, export, verify)",
     "",
     "Self-hosting:",
@@ -385,6 +386,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDependencies =
   if (command === "fetch") return (await import("./fetch-command.ts")).runFetchCommand(rest);
   if (command === "profile") return (await import("./profile-command.ts")).runProfileCommand(rest);
   if (command === "workspace") return (await import("./workspace-command.ts")).runWorkspaceCommand(rest);
+  if (command === "extension") return (await import("./extension-command.ts")).runExtensionCommand(rest);
   if (command === "audit") return (await import("./audit-command.ts")).runAuditCommand(rest);
 
   const spec = LOCAL_COMMANDS[command];

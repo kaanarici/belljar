@@ -8,6 +8,7 @@ import {
 } from "@belljar/contracts";
 import type { RuntimeSession } from "@belljar/runtime";
 import { archiveLeaseDownloads } from "./lease-artifacts.ts";
+import { cleanupStagedExtensions } from "./lease-extensions.ts";
 import { removeLeaseFilesDir } from "./lease-files.ts";
 import * as Lease from "./lease-model.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -121,6 +122,7 @@ export class LeaseReaper {
     // remote store can never stall reap slots or keep browser processes alive indefinitely.
     await raceDeadline(archiveLeaseDownloads(this.ctx.artifactStore, managed, runtime), Date.now() + 10_000);
     removeLeaseFilesDir(managed);
+    cleanupStagedExtensions(managed);
     return runtime;
   }
 

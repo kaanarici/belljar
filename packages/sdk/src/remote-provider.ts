@@ -214,7 +214,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
   }
 
   async acquire(
-    spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels" | "workspaceId">,
+    spec: Contracts.SessionSpec & Pick<Contracts.CreateLease, "labels" | "workspaceId" | "extensionIds">,
     requestId: string,
     deadlineMs: number,
   ): Promise<Contracts.AcquireResult> {
@@ -235,6 +235,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       ttlMs,
       ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
       ...(spec.workspaceId !== undefined ? { workspaceId: spec.workspaceId } : {}),
+      ...(spec.extensionIds?.length ? { extensionIds: [...spec.extensionIds] } : {}),
       ...(spec.engineDigest && spec.engineDigest !== "external" ? { engineDigest: spec.engineDigest } : {}),
       ...(includeRenderProfile ? { renderProfile: spec.renderProfile } : {}),
       ...(spec.persona !== undefined ? { persona: spec.persona } : {}),
@@ -321,8 +322,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       statusObj?.state !== "reaped" &&
       Date.now() < lease.deadlineMs
     ) {
-      const remaining = Math.max(0, lease.deadlineMs - Date.now());
-      const waitMs = Math.min(2_000, remaining);
+      const waitMs = Math.min(2_000, Math.max(0, lease.deadlineMs - Date.now()));
       const { data } = await this.requestJson<Contracts.LeaseStatus>(
         `${HTTP_V1_ROUTES.lease(entry.handle)}?waitMs=${waitMs}&include=owner`,
         { method: "GET", bearer: this.apiKey },

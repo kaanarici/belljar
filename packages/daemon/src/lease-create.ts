@@ -9,6 +9,11 @@ import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-pol
 import { definiteCapacityRefusal, sanitizeAdmissionReason } from "./admission.ts";
 import type { JournalCreateRecord } from "./journal.ts";
 import { artifactStoreUnavailable, hydrateWorkspace } from "./lease-artifacts.ts";
+import {
+  cleanupStagedExtensions,
+  hydrateLeaseExtensions,
+  recordExtensionsLoaded,
+} from "./lease-extensions.ts";
 import { removeLeaseFilesDir } from "./lease-files.ts";
 import * as Lease from "./lease-model.ts";
 import { DaemonHttpError, LeaseOpLane } from "./ops.ts";
@@ -209,12 +214,83 @@ export class LeaseCreator {
 
     // Decrypt and authenticate the principal-bound profile before allocating a browser slot.
     const loadedProfile = profile ? await this.loadProfile(actor.principalId, profile) : undefined;
-    // Restored and mounted by the readiness pump before the lease reports ready.
+    const extensions = body.extensionIds?.length
+      ? await hydrateLeaseExtensions(ctx.artifactStore, actor.principalId, body.extensionIds)
+      : undefined;
     const pending = {
       ...(loadedProfile ? { pendingProfile: loadedProfile } : {}),
       ...(body.workspaceId ? { workspaceId: body.workspaceId } : {}),
     };
-    return { cap, egressChecked, renderProfile, resolvedPersona, humanize, pending };
+    return { cap, egressChecked, renderProfile, resolvedPersona, humanize, pending, extensions };
+  }
+
+  private async acquireManagedLease(
+    params: {
+      actor: AuthenticatedApiKey;
+      body: Contracts.CreateLease;
+      journalKey: { principalId: string; credentialId: string; idempotencyKey: string };
+      refuse: (reason: string, retryAfterMs: number) => DaemonHttpError;
+    },
+    prepared: Awaited<ReturnType<LeaseCreator["prepareLease"]>>,
+  ): Promise<Lease.ManagedLease> {
+    const { actor, body, journalKey, refuse } = params;
+    const { ctx } = this;
+    const closedReason = ctx.admissionClosedReason();
+    if (closedReason) throw refuse(closedReason, 1_000);
+    const deadlineMs = Date.now() + body.ttlMs;
+    const spec: Contracts.SessionSpec = {
+      principalId: actor.principalId,
+      engineDigest: prepared.cap.engineDigest,
+      renderProfile: prepared.renderProfile,
+      egressPolicy: prepared.egressChecked.policy,
+      deadlineMs,
+      ...(prepared.extensions ? { stagedExtensionDirs: prepared.extensions.dirs } : {}),
+    };
+    let acquireResult: Awaited<ReturnType<Contracts.HostBackend["provider"]["acquire"]>>;
+    try {
+      acquireResult = await ctx.backend.provider.acquire(spec, randomUUID(), deadlineMs);
+    } catch (error) {
+      const definite = definiteCapacityRefusal(error);
+      if (definite) throw refuse(definite.reason, definite.retryAfterMs);
+      // Ambiguous backend throw: never mark definite 429; backend may have partially allocated.
+      if (!ctx.journalClosed) ctx.journal.bindUncertain({ ...journalKey, failureCode: "acquire_uncertain" });
+      this.counters.errored += 1;
+      throw new DaemonHttpError(503, "service_unavailable", "acquire_uncertain");
+    }
+    if (!acquireResult.ok) {
+      throw refuse(
+        sanitizeAdmissionReason(acquireResult.reason),
+        Math.max(1_000, acquireResult.retryAfterMs ?? 1_000),
+      );
+    }
+    if (ctx.journalClosed) {
+      void ctx.backend.provider
+        .end(acquireResult.leaseId, acquireResult.generation, "pool_shutdown")
+        .catch(() => {});
+      this.counters.errored += 1;
+      throw new DaemonHttpError(503, "service_unavailable", "host_closed");
+    }
+    ctx.journal.bindAccepted({ ...journalKey, acquired: acquireResult });
+    this.counters.accepted += 1;
+    return {
+      leaseId: acquireResult.leaseId,
+      principalId: actor.principalId,
+      credentialId: actor.keyId,
+      creatorKeyVersion: actor.keyVersion,
+      capabilityCeiling: actor.capabilityCeiling,
+      acquired: acquireResult,
+      ...(prepared.resolvedPersona ? { persona: prepared.resolvedPersona } : {}),
+      ...(prepared.humanize !== undefined ? { humanize: prepared.humanize } : {}),
+      issuedByIdempotency: new Map(),
+      cdpGateways: new Map(),
+      cdpGatewayInFlight: new Map(),
+      liveViewFps: new Map(),
+      opLane: new LeaseOpLane(),
+      waiters: new Set(),
+      readySettled: false,
+      state: { kind: "active" },
+      ...prepared.pending,
+    };
   }
 
   async createLease(params: {
@@ -228,15 +304,11 @@ export class LeaseCreator {
     const { actor, idempotencyKey, body, profile, waitMs, signal } = params;
     const { ctx } = this;
     this.hostClosedCheck();
-
     const bodyHash = createHash("sha256")
       .update(canonicalWireJson(profile ? { ...body, profile } : body))
       .digest("hex");
     const flightKey = `${actor.principalId}|${actor.keyId}|${idempotencyKey}`;
     const journalKey = { principalId: actor.principalId, credentialId: actor.keyId, idempotencyKey };
-
-    // Always reconcile existing or in-flight idempotency reservations before rejecting new creates
-    // during drain so a same-key replay after drain() begins never gets a false 429 refusal.
     const pendingFlight = this.createInFlight.get(flightKey);
     if (pendingFlight) {
       await (ctx.draining && ctx.drainPromise
@@ -244,125 +316,56 @@ export class LeaseCreator {
         : pendingFlight);
       this.hostClosedCheck();
     }
-
     const closedReason = ctx.admissionClosedReason();
     if (closedReason) {
       const existing = ctx.journal.getCreate(actor.principalId, actor.keyId, idempotencyKey);
       if (existing) {
-        if (existing.bodyHash !== bodyHash) {
+        if (existing.bodyHash !== bodyHash)
           throw new DaemonHttpError(409, "idempotency_conflict", "create_body_mismatch");
-        }
         return this.reconcileExistingCreate(existing, actor, waitMs, signal);
       }
       this.recordRefusal(closedReason);
       throw new DaemonHttpError(429, "capacity_refused", closedReason, 1_000);
     }
-
     const inFlight = Promise.withResolvers<void>();
     this.inFlightCreates.add(inFlight.promise);
-
+    let extCleanup: (() => void) | undefined;
     try {
-      const { cap, egressChecked, renderProfile, resolvedPersona, humanize, pending } =
-        await this.prepareLease(body, actor, profile);
-
+      const prepared = await this.prepareLease(body, actor, profile);
+      extCleanup = prepared.extensions?.cleanup;
       const latePending = this.createInFlight.get(flightKey);
       if (latePending) {
         await latePending;
         this.hostClosedCheck();
       }
-
       const reservation = ctx.journal.reserveCreate({ ...journalKey, bodyHash });
-      if (reservation.kind === "conflict") {
+      if (reservation.kind === "conflict")
         throw new DaemonHttpError(409, "idempotency_conflict", "create_body_mismatch");
-      }
-      if (reservation.kind === "quota_exceeded") {
+      if (reservation.kind === "quota_exceeded")
         throw new DaemonHttpError(429, "operation_busy", "idempotency_journal_quota_exceeded", 5_000);
-      }
-      if (reservation.kind === "existing") {
+      if (reservation.kind === "existing")
         return this.reconcileExistingCreate(reservation.record, actor, waitMs, signal);
-      }
-
       const flight = Promise.withResolvers<void>();
       this.createInFlight.set(flightKey, flight.promise);
-
       const refuse = this.capacityRefusal(journalKey);
-
       let managed: Lease.ManagedLease;
       try {
-        const closedReason = ctx.admissionClosedReason();
-        if (closedReason) throw refuse(closedReason, 1_000);
-
-        const deadlineMs = Date.now() + body.ttlMs;
-        const spec: Contracts.SessionSpec = {
-          principalId: actor.principalId,
-          engineDigest: cap.engineDigest,
-          renderProfile,
-          egressPolicy: egressChecked.policy,
-          deadlineMs,
-        };
-        let acquireResult: Awaited<ReturnType<Contracts.HostBackend["provider"]["acquire"]>>;
-        try {
-          acquireResult = await ctx.backend.provider.acquire(spec, randomUUID(), deadlineMs);
-        } catch (error) {
-          const definite = definiteCapacityRefusal(error);
-          if (definite) throw refuse(definite.reason, definite.retryAfterMs);
-          // Ambiguous or unexpected backend exception: never mark as definite 429 refusal,
-          // because the backend may have partially allocated before throwing.
-          if (!ctx.journalClosed) {
-            ctx.journal.bindUncertain({ ...journalKey, failureCode: "acquire_uncertain" });
-          }
-          this.counters.errored += 1;
-          throw new DaemonHttpError(503, "service_unavailable", "acquire_uncertain");
+        managed = await this.acquireManagedLease({ actor, body, journalKey, refuse }, prepared);
+        if (extCleanup) {
+          managed.stagedExtensionCleanup = extCleanup;
+          extCleanup = undefined;
         }
-        if (!acquireResult.ok) {
-          throw refuse(
-            sanitizeAdmissionReason(acquireResult.reason),
-            Math.max(1_000, acquireResult.retryAfterMs ?? 1_000),
-          );
-        }
-
-        if (ctx.journalClosed) {
-          // acquire settled after drain() timed out and closed the journal; best-effort retire and abort cleanly.
-          void ctx.backend.provider
-            .end(acquireResult.leaseId, acquireResult.generation, "pool_shutdown")
-            .catch(() => {});
-          this.counters.errored += 1;
-          throw new DaemonHttpError(503, "service_unavailable", "host_closed");
-        }
-
-        ctx.journal.bindAccepted({ ...journalKey, acquired: acquireResult });
-        this.counters.accepted += 1;
-
-        managed = {
-          leaseId: acquireResult.leaseId,
-          principalId: actor.principalId,
-          credentialId: actor.keyId,
-          creatorKeyVersion: actor.keyVersion,
-          capabilityCeiling: actor.capabilityCeiling,
-          acquired: acquireResult,
-          ...(resolvedPersona ? { persona: resolvedPersona } : {}),
-          ...(humanize !== undefined ? { humanize } : {}),
-          issuedByIdempotency: new Map(),
-          cdpGateways: new Map(),
-          cdpGatewayInFlight: new Map(),
-          liveViewFps: new Map(),
-          opLane: new LeaseOpLane(),
-          waiters: new Set(),
-          readySettled: false,
-          state: { kind: "active" },
-          ...pending,
-        };
         ctx.admit(managed);
-        if (!ctx.draining) {
-          this.startReadinessPump(managed);
-        }
+        if (body.extensionIds?.length)
+          recordExtensionsLoaded(ctx.audit, actor, managed.leaseId, body.extensionIds);
+        if (!ctx.draining) this.startReadinessPump(managed);
       } finally {
         this.createInFlight.delete(flightKey);
         flight.resolve();
       }
-
       return await this.replyFor(managed, actor, waitMs, signal);
     } finally {
+      extCleanup?.();
       this.inFlightCreates.delete(inFlight.promise);
       inFlight.resolve();
     }
@@ -461,6 +464,7 @@ export class LeaseCreator {
           }
         }
         removeLeaseFilesDir(managed);
+        cleanupStagedExtensions(managed);
         Lease.wakeWaiters(managed);
       }
     })();

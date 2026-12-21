@@ -248,6 +248,10 @@ export class FirecrackerLeaseProvider implements Contracts.LeaseProvider {
     requestId: string,
     deadlineMs: number,
   ): Promise<Contracts.AcquireResult> {
+    // Staged extension dirs live on the host filesystem; the microVM guest cannot load them, so refuse.
+    if (spec.stagedExtensionDirs && spec.stagedExtensionDirs.length > 0) {
+      throw new Error("extensions_unsupported_on_firecracker");
+    }
     const window = this.custody.window(spec, requestId, deadlineMs, {
       closed: this.closing,
       maxConcurrent: this.maxConcurrent,

@@ -5,6 +5,7 @@ import { IncompleteCloseError, StaleGenerationError } from "@belljar/contracts";
 import { type BrowserSlot, BrowserSlots, type LocalLeaseProviderOptions } from "./browser-slots.ts";
 import type { ChromeBinaryInfo } from "./chrome-binary.ts";
 import type { PinnedProxyHostMap } from "./egress/proxy-config.ts";
+import { assertExtensionDirCount } from "./extensions.ts";
 import { capacityFromAdmission, refuseAcquire, singleFlightTeardown } from "./lease-capacity.ts";
 import { LeaseCustody } from "./lease-custody.ts";
 import { type ActiveLeaseRecord, bindSlot } from "./slot-binding.ts";
@@ -113,6 +114,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
       maxConcurrent: this.slots.maxConcurrent,
     });
     if (!window.ok) return window.refusal;
+    assertExtensionDirCount(spec.stagedExtensionDirs ?? []);
 
     const leaseId = randomUUID();
     const effectiveSpkiPins = spec.egressPolicy.spkiPins ?? this.slots.defaultSpkiPins;
@@ -190,6 +192,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
             signal: abortController.signal,
             admissionSlotId: lease.leaseId,
             spkiPins: effectiveSpkiPins,
+            enableExtensions: (record.spec.stagedExtensionDirs?.length ?? 0) > 0,
             onUnreaped: (cleanup) => {
               record.unreapedCleanup = cleanup;
             },
@@ -222,7 +225,8 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
       }
 
       slot.ownerPrincipalId = record.spec.principalId;
-      slot.reusable = Boolean(record.spec.reusePrincipalSlot);
+      // An extension-loaded Chrome process is never handed to another lease.
+      slot.reusable = Boolean(record.spec.reusePrincipalSlot) && !record.spec.stagedExtensionDirs?.length;
       record.slot = slot;
       const allocateMs = Math.round(performance.now() - allocStart);
 

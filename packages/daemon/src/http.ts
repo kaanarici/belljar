@@ -33,6 +33,7 @@ import {
 } from "./http-request.ts";
 import { serveWorkspaceRoute } from "./lease-artifacts.ts";
 import { bindDirectory, listResponse } from "./lease-directory.ts";
+import { serveDaemonExtensionRoute } from "./lease-extensions.ts";
 import type { DrainResult } from "./leases.ts";
 import { DaemonHttpError } from "./ops.ts";
 import { serveWebhookRoute } from "./webhook-route.ts";
@@ -167,6 +168,33 @@ function serveWorkspaces(
   return serveWorkspaceRoute(req, url.pathname, manager.artifactStore, principalId, requestId, hook);
 }
 
+function serveArtifactRoute(
+  req: Request,
+  url: URL,
+  options: DaemonHttpServerOptions,
+  requestId: string,
+  origin: string,
+) {
+  if (url.pathname.startsWith(`${HTTP_V1_ROUTES.workspaces}/`)) {
+    return serveWorkspaces(req, url, options, requestId, origin);
+  }
+  if (
+    url.pathname === HTTP_V1_ROUTES.extensions ||
+    url.pathname.startsWith(`${HTTP_V1_ROUTES.extensions}/`)
+  ) {
+    assertAllowedRequestOrigin(req, origin);
+    return serveDaemonExtensionRoute(
+      req,
+      url.pathname,
+      options.manager.artifactStore,
+      options.auth,
+      requestId,
+      options.manager.audit,
+    );
+  }
+  return undefined;
+}
+
 export type DaemonHttpOptions = DaemonHttpServerOptions & {
   graduatedReads?: DaemonGraduatedReadStore;
   allowLoopbackGraduatedReads?: boolean;
@@ -281,8 +309,8 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
       if (url.pathname.startsWith(EFFECTS_ROUTE)) {
         return await serveEffectRoute(req, url.pathname, auth, manager, requestId, origin);
       }
-      if (url.pathname.startsWith(`${HTTP_V1_ROUTES.workspaces}/`))
-        return await serveWorkspaces(req, url, options, requestId, origin);
+      const artifact = serveArtifactRoute(req, url, options, requestId, origin);
+      if (artifact) return await artifact;
       if (url.pathname.startsWith(`${HTTP_V1_ROUTES.leases}/`)) {
         return await serveLeaseRequest(req, srv, url, options, requestId, origin, toPublicWsOrigin);
       }

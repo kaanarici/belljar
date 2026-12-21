@@ -120,9 +120,7 @@ export class BrowserSlots {
     this.graphicsMode = options.graphicsMode;
     this.displayMode = options.displayMode;
     this.extraChromeArgs = options.extraChromeArgs ? [...options.extraChromeArgs] : [];
-    if (this.extraChromeArgs.length > 0) {
-      assertSafeChromeExtraArgs(this.extraChromeArgs);
-    }
+    if (this.extraChromeArgs.length > 0) assertSafeChromeExtraArgs(this.extraChromeArgs);
     this.slotStartupTimeoutMs = Math.max(50, options.slotStartupTimeoutMs ?? 15_000);
     this.upstreamProxy = options.upstreamProxy;
     this.fallbackUpstreamProxies = options.fallbackUpstreamProxies;
@@ -330,6 +328,7 @@ export class BrowserSlots {
       admissionSlotId?: string;
       retainAdmissionOnFailure?: boolean;
       spkiPins?: readonly string[];
+      enableExtensions?: boolean;
       onUnreaped?: (cleanup: OrphanedChromeCleanup) => void;
     } = {},
   ): Promise<BrowserSlot> {
@@ -376,11 +375,10 @@ export class BrowserSlots {
       ...(spkiPins ? { spkiPins } : {}),
       ...(this.caBundlePem ? { caBundlePem: this.caBundlePem } : {}),
       ...(this.extraChromeArgs.length > 0 ? { extraArgs: [...this.extraChromeArgs] } : {}),
+      ...(options.enableExtensions ? { enableExtensions: true } : {}),
     });
     this.trackedPids.add(chrome.pid);
-    void chrome.exited.then(() => {
-      this.trackedPids.delete(chrome.pid);
-    });
+    void chrome.exited.then(() => this.trackedPids.delete(chrome.pid));
 
     const transport = tracePipe(createPipeTransport(chrome.writePipe, chrome.readPipe));
     const cdp = new QuietCdpClient(transport);
@@ -481,6 +479,7 @@ export class BrowserSlots {
   // Admission must succeed before removing a slot from either pool. Callers
   // select and claim synchronously so that the warm index stays valid.
   availableSlot(spec: Contracts.SessionSpec, renderKey: string) {
+    if (spec.stagedExtensionDirs?.length) return; // Extension leases always get a fresh, never-reused process.
     const matches = (slot: BrowserSlot) => slot.renderKey === renderKey && !slot.cdp.isClosed;
     const principal = spec.principalId;
     const reusable = spec.reusePrincipalSlot && this.principalReusableSlots.get(principal);

@@ -11,6 +11,7 @@ import {
   type SessionStealthOptions,
   summarizeSessionCapabilities,
 } from "@belljar/contracts";
+import { isValidExtensionId, MAX_EXTENSIONS_PER_LEASE } from "@belljar/contracts/extensions";
 import {
   type BelljarBrowser,
   type BrowserSession,
@@ -151,6 +152,17 @@ function sessionLifecycle(sessions: Map<string, SessionEntry>, toolsChanged: () 
   return { closeSession, liveEntry, dropSession };
 }
 
+/** Uploaded extension ids for browser_open, refused before any browser opens when malformed or too many. */
+function parseExtensionIds(args: Tools.ToolArgs): string[] | undefined {
+  const ids = args.list("extensionIds");
+  if (ids === undefined) return undefined;
+  if (ids.length > MAX_EXTENSIONS_PER_LEASE)
+    throw new Tools.ToolError(`extensionIds allows at most ${MAX_EXTENSIONS_PER_LEASE} ids`);
+  const bad = ids.find((id) => !isValidExtensionId(id));
+  if (bad !== undefined) throw new Tools.ToolError(`Invalid extensionIds entry: ${JSON.stringify(bad)}`);
+  return ids as string[];
+}
+
 function parseOpenSessionOptions(
   args: Tools.ToolArgs,
   allow: ReturnType<typeof parseOpenAllow>,
@@ -176,6 +188,7 @@ function parseOpenSessionOptions(
       allow: [...allow.entries],
       enableDownloads: true,
       ...Tools.opt("enablePdfViewer", args.bool("enablePdfViewer")),
+      ...Tools.opt("extensionIds", parseExtensionIds(args)),
       egressPolicy,
       ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS,
       ...defaults,
@@ -214,9 +227,9 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
     url: string,
     args: Tools.ToolArgs,
     allow: ReturnType<typeof parseOpenAllow>,
+    { egressPolicy, openOptions }: ReturnType<typeof parseOpenSessionOptions>,
   ) => {
     browser ??= makeBrowser();
-    const { egressPolicy, openOptions } = parseOpenSessionOptions(args, allow, options.defaultStealth);
     const session = await browser.open(openOptions);
     try {
       if (closing) throw new Tools.ToolError("MCP server is shutting down", "shutting_down");
@@ -289,6 +302,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
       if (!target || (target.protocol !== "http:" && target.protocol !== "https:") || !target.hostname)
         throw new Tools.ToolError(`url must be an absolute http(s) URL: ${url}`);
       const allow = parseOpenAllow(args, options, ceiling);
+      const parsed = parseOpenSessionOptions(args, allow, options.defaultStealth);
       const now = Date.now();
       for (const [id, entry] of sessions)
         if (entry.session.lease.deadlineMs <= now)
@@ -301,7 +315,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
           `Session cap reached (${maxSessions}); close one with browser_close`,
           "session_cap_reached",
         );
-      const opening = openReserved(url, args, allow);
+      const opening = openReserved(url, args, allow, parsed);
       pendingOpens.add(opening);
       try {
         return await opening;

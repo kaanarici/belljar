@@ -290,6 +290,35 @@ describe("packages/sandbox FirecrackerLeaseProvider", () => {
     }
   });
 
+  test("refuses staged extension dirs fail-closed before admitting or booting a VM", async () => {
+    const manifest = signCohortManifest(buildManifestPayload(), keyPair.privateKeyPem);
+    const created: MockFirecrackerInstance[] = [];
+    const provider = new FirecrackerLeaseProvider({
+      manifest,
+      manifestPublicKeyPem: keyPair.publicKeyPem,
+      bootStrategy: "cold_vm",
+      spawnVmm: createMockFirecrackerSpawner({ chromeDigest, onVmmCreated: (inst) => created.push(inst) }),
+    });
+    try {
+      const deadline = Date.now() + 10_000;
+      const spec: SessionSpec = {
+        principalId: "tenant-ext",
+        engineDigest: chromeDigest,
+        renderProfile,
+        egressPolicy: { allowLoopbackOrigins: [targetOrigin] },
+        deadlineMs: deadline,
+        stagedExtensionDirs: ["/tmp/belljar-ext-unused"],
+      };
+      await expect(provider.acquire(spec, "req-ext-1", deadline)).rejects.toThrow(
+        "extensions_unsupported_on_firecracker",
+      );
+      expect(created.length).toBe(0);
+      expect(provider.getAdmissionSnapshot().slots.active).toBe(0);
+    } finally {
+      await provider.close();
+    }
+  });
+
   test("cold_vm and warm_vm_pool strategies work end-to-end, reject manifest mismatch, detect action_unknown_after_dispatch, and reap orphans", async () => {
     const manifest = signCohortManifest(buildManifestPayload(), keyPair.privateKeyPem);
     const createdCold: MockFirecrackerInstance[] = [];
