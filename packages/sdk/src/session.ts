@@ -10,6 +10,7 @@ import {
   type WatchEvent,
   type WatchOptions,
 } from "@belljar/runtime";
+import { rotateSessionProxy } from "./browser-fetch.ts";
 import * as NetworkInspection from "./network-inspection.ts";
 import {
   type AttachedCdpController,
@@ -304,6 +305,11 @@ export class BrowserSession {
 
   egressMeteringStats(): Contracts.EgressMeteringStats | null {
     return this.#runtime.egressMeteringStats();
+  }
+
+  rotateProxy(request: Contracts.RotateProxyRequest): Promise<Contracts.RotateProxyReply> {
+    this.#access.assertOpen();
+    return rotateSessionProxy(this.provider, this.#control, this.lease, request);
   }
 
   apiExchanges(): Contracts.CapturedApiExchange[] {

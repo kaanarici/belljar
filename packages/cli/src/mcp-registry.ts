@@ -18,6 +18,7 @@ import {
   type EgressPolicy,
   type ModelPort,
   type PageSnapshot,
+  RemoteLeaseProvider,
   type WebMcpToolDescriptor,
 } from "@belljar/sdk";
 import { buildCliEgressPolicy, normalizeAllowOrigin, parseAllowList } from "./allow.ts";
@@ -40,6 +41,8 @@ export type McpNotification = typeof TOOLS_LIST_CHANGED;
 export interface McpHandlerOptions {
   /** Browser factory, invoked lazily on the first browser_open. Defaults to local Chrome with no warm pool. */
   createBrowser?: () => BelljarBrowser;
+  /** True when the server is backed by a remote daemon or FleetRouter endpoint. */
+  isRemote?: boolean;
   maxSessions?: number;
   /** Lets browser_open allow-lists name loopback origins. Off by default. */
   allowLoopbackEgress?: boolean;
@@ -97,6 +100,10 @@ export const expiresInMs = (entry: SessionEntry): number =>
 export interface SessionRegistry {
   readonly sessions: Map<string, SessionEntry>;
   readonly ceiling: string[] | null;
+  readonly allowLoopbackEgress: boolean;
+  readonly isRemote: boolean;
+  readonly browser: BelljarBrowser | null;
+  getBrowser(): BelljarBrowser;
   liveEntry(id: string): Promise<SessionEntry>;
   withSession(
     run: (session: BrowserSession, args: Tools.ToolArgs, entry: SessionEntry) => Promise<Tools.ToolResult>,
@@ -143,6 +150,40 @@ function sessionLifecycle(sessions: Map<string, SessionEntry>, toolsChanged: () 
   };
   return { closeSession, liveEntry, dropSession };
 }
+
+function parseOpenSessionOptions(
+  args: Tools.ToolArgs,
+  allow: ReturnType<typeof parseOpenAllow>,
+  defaultStealth: SessionStealthOptions | undefined,
+) {
+  const egressPolicy: EgressPolicy = {
+    ...(args.bool("stripResources") ? { stripResourceTypes: ["image", "media", "font"] } : {}),
+    ...(args.num("maxBytes") !== undefined ? { maxBytes: args.num("maxBytes") } : {}),
+    ...(args.bool("readOnly") ? { readOnly: true } : {}),
+  };
+  const stealth = args.decode("stealth", decodeStealthInput);
+  const persona = args.decode("persona", decodePersonaInput);
+  const humanize = args.decode("humanize", decodeHumanizeInput);
+  const defaults = stealth === false ? {} : normalizeSessionStealth(defaultStealth ?? {});
+  const requested = normalizeSessionStealth({
+    ...Tools.opt("stealth", stealth),
+    ...Tools.opt("persona", persona),
+    ...Tools.opt("humanize", humanize),
+  });
+  return {
+    egressPolicy,
+    openOptions: {
+      allow: [...allow.entries],
+      enableDownloads: true,
+      ...Tools.opt("enablePdfViewer", args.bool("enablePdfViewer")),
+      egressPolicy,
+      ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS,
+      ...defaults,
+      ...requested,
+    },
+  };
+}
+
 export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: () => void): SessionRegistry {
   const maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
   const ceiling = options.allowCeiling?.length
@@ -175,30 +216,8 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
     allow: ReturnType<typeof parseOpenAllow>,
   ) => {
     browser ??= makeBrowser();
-    const egressPolicy: EgressPolicy = {
-      ...(args.bool("stripResources") ? { stripResourceTypes: ["image", "media", "font"] } : {}),
-      ...(args.num("maxBytes") !== undefined ? { maxBytes: args.num("maxBytes") } : {}),
-      ...(args.bool("readOnly") ? { readOnly: true } : {}),
-    };
-    const stealth = args.decode("stealth", decodeStealthInput);
-    const persona = args.decode("persona", decodePersonaInput);
-    const humanize = args.decode("humanize", decodeHumanizeInput);
-    const defaults = stealth === false ? {} : normalizeSessionStealth(options.defaultStealth ?? {});
-    const requestedOptions = normalizeSessionStealth({
-      ...Tools.opt("stealth", stealth),
-      ...Tools.opt("persona", persona),
-      ...Tools.opt("humanize", humanize),
-    });
-    const session = await browser.open({
-      allow: [...allow.entries],
-      // browser_downloads/browser_download read what the page downloads; browser_upload stages into it.
-      enableDownloads: true,
-      ...Tools.opt("enablePdfViewer", args.bool("enablePdfViewer")),
-      egressPolicy,
-      ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS,
-      ...defaults,
-      ...requestedOptions,
-    });
+    const { egressPolicy, openOptions } = parseOpenSessionOptions(args, allow, options.defaultStealth);
+    const session = await browser.open(openOptions);
     try {
       if (closing) throw new Tools.ToolError("MCP server is shutting down", "shutting_down");
       const nav = await session.goto(url, { waitUntil: "load", timeoutMs: 30_000 });
@@ -243,6 +262,17 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
   return {
     sessions,
     ceiling,
+    allowLoopbackEgress: options.allowLoopbackEgress === true,
+    get isRemote() {
+      return options.isRemote === true || browser?.provider instanceof RemoteLeaseProvider;
+    },
+    get browser() {
+      return browser;
+    },
+    getBrowser: () => {
+      browser ??= makeBrowser();
+      return browser;
+    },
     liveEntry,
     withSession: (run) => async (args) => {
       const entry = await liveEntry(args.need("sessionId"));

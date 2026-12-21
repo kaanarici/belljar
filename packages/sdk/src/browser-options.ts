@@ -75,6 +75,7 @@ const REMOTE_FORBIDDEN_LOCAL_KNOBS: ReadonlyArray<keyof LocalLeaseProviderOption
   "slotStartupTimeoutMs",
   "admission",
   "upstreamProxy",
+  "caBundlePem",
   "handleSignals",
   "secretVault",
   "onExfilAttempt",

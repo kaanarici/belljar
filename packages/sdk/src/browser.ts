@@ -16,6 +16,7 @@ import {
   SecretVault,
 } from "@belljar/engine";
 import type { LoadedProfile } from "@belljar/runtime";
+import { type BrowserFetchOptions, executeBrowserFetch } from "./browser-fetch.ts";
 import * as BrowserOptions from "./browser-options.ts";
 import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
 import { allOrNothing, capture, hydrate } from "./fork-state.ts";
@@ -52,6 +53,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   private readonly ownsProvider: boolean;
   private readonly defaultRenderProfile: Contracts.RenderProfile;
   private readonly defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
+  private readonly defaultCaBundlePem?: string | readonly string[];
   private readonly openSessions = new Set<BrowserSession>();
   private closed = false;
   #closePromise: Promise<void> | null = null;
@@ -74,6 +76,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
       locale: "en-US",
     };
     this.defaultUpstreamProxy = options.upstreamProxy;
+    this.defaultCaBundlePem = options.caBundlePem;
 
     const remoteEndpoint =
       typeof options.endpoint === "string" && options.endpoint.trim().length > 0
@@ -124,11 +127,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     return this.localProvider?.getAdmissionSnapshot() ?? null;
   }
 
-  /**
-   * Registers an origin-scoped secret handle for `act({ op: "fill", secret })` and outbound exfil checks.
-   * Refused (`SecretVaultError`) when the tripwire cannot run: remote sessions, and custom providers unless
-   * `createBrowser({ secretVault })` was passed the same vault the provider scans with.
-   */
+  /** Registers an origin-scoped secret handle for `act({ op: "fill", secret })` and exfil checks. */
   registerSecret(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
     if (!this.#secretTripwireWired) {
       throw new SecretVaultError(
@@ -219,6 +218,14 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     return this.#remote().listSessions(filter);
   }
 
+  /** Fetches a URL without opening Chrome; remote browsers route through `POST /v1/fetch`. */
+  fetch(url: string, options?: BrowserFetchOptions): Promise<Contracts.RemoteFetchReply> {
+    if (this.closed) return Promise.reject(browserClosed());
+    const defaults = { upstreamProxy: this.defaultUpstreamProxy, caBundlePem: this.defaultCaBundlePem };
+    const remote = this.provider instanceof RemoteLeaseProvider ? this.provider : null;
+    return executeBrowserFetch(url, defaults, remote ? (r, o) => remote.fetch(r, o) : null, options);
+  }
+
   async attachSession(leaseIdOrHandle: string): Promise<BrowserSession> {
     const ready = await this.#remote().attachSession(leaseIdOrHandle);
     const { principalId, deadlineMs } = ready.lease;
@@ -279,8 +286,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     if (options.labels !== undefined) spec.labels = options.labels;
     if (options.workspaceId !== undefined) spec.workspaceId = options.workspaceId;
 
-    // Decrypt and authenticate tenant profile BEFORE allocating a browser slot so cross-tenant
-    // / tampered-AAD / expired / revoked profiles fail closed with zero Chrome launch overhead.
+    // Decrypt and verify tenant profile before allocating a browser slot.
     let loadedProfile: LoadedProfile | null = null;
     if (options.profile) {
       loadedProfile = options.profile.store.load({
@@ -311,33 +317,19 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     );
   }
 
-  #spec(fields: {
-    principalId?: string;
+  #spec({
+    ttlMs,
+    ...fields
+  }: Partial<Contracts.SessionSpec> & {
     egressPolicy: Contracts.EgressPolicy;
-    renderProfile?: Contracts.RenderProfile;
-    explicitRenderProfile?: boolean;
-    persona?: Contracts.PersonaPresetName | Contracts.PersonaOptions;
-    stealth?: boolean | Contracts.StealthOptions;
-    humanize?: boolean | Contracts.HumanizeOptions;
-    upstreamProxy?: Contracts.UpstreamProxyConfig;
     ttlMs?: number;
-    deadlineMs?: number;
-    reusePrincipalSlot?: boolean;
   }): Contracts.SessionSpec {
     return {
+      ...fields,
       principalId: fields.principalId ?? `principal-${randomUUID().slice(0, 8)}`,
       engineDigest: this.localProvider?.engineInfo.digest ?? "external",
       renderProfile: fields.renderProfile ?? this.defaultRenderProfile,
-      ...(fields.explicitRenderProfile !== undefined
-        ? { explicitRenderProfile: fields.explicitRenderProfile }
-        : {}),
-      ...(fields.persona !== undefined ? { persona: fields.persona } : {}),
-      ...(fields.stealth !== undefined ? { stealth: fields.stealth } : {}),
-      ...(fields.humanize !== undefined ? { humanize: fields.humanize } : {}),
-      egressPolicy: fields.egressPolicy,
-      ...(fields.upstreamProxy ? { upstreamProxy: fields.upstreamProxy } : {}),
-      deadlineMs: fields.deadlineMs ?? Date.now() + (fields.ttlMs ?? BrowserOptions.DEFAULT_SESSION_TTL_MS),
-      ...(fields.reusePrincipalSlot !== undefined ? { reusePrincipalSlot: fields.reusePrincipalSlot } : {}),
+      deadlineMs: fields.deadlineMs ?? Date.now() + (ttlMs ?? BrowserOptions.DEFAULT_SESSION_TTL_MS),
     };
   }
 

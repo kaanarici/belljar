@@ -87,6 +87,9 @@ export interface IssueCall extends RemoteCall {
 export interface RevokeCall extends RemoteCall {
   grantId: string;
 }
+export interface RotateProxyCall extends RemoteCall {
+  request: Contracts.RotateProxyRequest;
+}
 const STATE_VIEW_OPS = new Set<Contracts.OpName>(["goto", "act", "run", "tabOpen", "tabSwitch", "tabClose"]);
 
 function cursorOf(view: Contracts.ControlStateView): Contracts.ControlStateCursor {
@@ -159,6 +162,7 @@ interface RemoteTransport {
   dispatchRemoteOp<K extends Contracts.OpName>(params: DispatchCall<K>): Promise<Contracts.OpReply<K>>;
   issueControlGrant(params: IssueCall): Promise<Contracts.ControlIssueReply>;
   revokeControlGrant(params: RevokeCall): Promise<void>;
+  rotateProxy?(params: RotateProxyCall): Promise<Contracts.RotateProxyReply>;
 }
 export class RemoteBrowserControl implements Contracts.BrowserControl {
   readonly leaseId: string;
@@ -319,6 +323,12 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
       ...this.remoteCall(),
       grantId,
     });
+  }
+
+  rotateProxy(request: Contracts.RotateProxyRequest): Promise<Contracts.RotateProxyReply> {
+    if (this.closed) throw new Error(`RemoteBrowserControl for lease ${this.leaseId} is closed`);
+    if (!this.provider.rotateProxy) throw new UnsupportedRemoteOperationError("rotateProxy");
+    return this.provider.rotateProxy({ ...this.remoteCall(), request });
   }
 
   async navigate(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {

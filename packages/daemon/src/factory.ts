@@ -13,7 +13,8 @@ import {
 } from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
 import type { ControlStore } from "@belljar/contracts/control-store";
-import { LocalLeaseProvider, type LocalLeaseProviderOptions } from "@belljar/engine";
+import { parsePemCertificates } from "@belljar/contracts/proxy";
+import { LocalLeaseProvider, type LocalLeaseProviderOptions, type UpstreamProxyPool } from "@belljar/engine";
 import { type EncryptedProfileStore, sweepStaleRecordingDirs } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
 import type { DaemonApiKeyConfig } from "./actor-policy.ts";
@@ -73,6 +74,14 @@ export interface CreateDaemonOptions extends WebhookOptions {
   graduatedReads?: DaemonGraduatedReadStore;
   /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
   allowLoopbackGraduatedReads?: boolean;
+  /** Lets `POST /v1/fetch` name loopback origins. Default false (403 `loopback_origin_forbidden`). */
+  allowLoopbackFetch?: boolean;
+  /** Exits for `POST /v1/leases/:id/proxy` with `poolNext: true`. */
+  proxyPool?: UpstreamProxyPool;
+  /** Lets an explicit proxy rotation name a loopback proxy host. Default false (403 `proxy_host_forbidden`). */
+  allowLoopbackProxy?: boolean;
+  /** Corporate roots trusted by local leases and `POST /v1/fetch`; invalid PEM refuses to start. */
+  caBundlePem?: string | readonly string[];
   /** Session owner and agent front wiring; see owner-process.ts and agent-front.ts. */
   unix?: string;
   closeAfterResponse?: boolean;
@@ -123,6 +132,9 @@ function hostBackend(
     stopRefill: () => provider.stopRefill(),
     evictRetired: (olderThanMs, maxRetained) => provider.evictRetiredLeases(olderThanMs, maxRetained),
     close: () => provider.close(),
+    ...(provider instanceof LocalLeaseProvider
+      ? { rotateLeaseProxy: provider.rotateLeaseProxy.bind(provider) }
+      : {}),
   };
 }
 
@@ -182,6 +194,8 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
   const nodeId = options.nodeId ?? `node-${randomUUID().slice(0, 8)}`;
   const bootId = options.bootId ?? `boot-${randomUUID().slice(0, 12)}`;
   const backendKind = options.backend ?? "local";
+  const { caBundlePem } = options;
+  if (caBundlePem !== undefined) parsePemCertificates(caBundlePem);
 
   let backend: DaemonHostBackend;
   if (options.customBackend) {
@@ -199,7 +213,7 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
           : resolveHostAdmission({ ...options.admission, ...fc.admission }),
     });
   } else {
-    const local = options.localProviderOptions ?? {};
+    const local = { ...(caBundlePem ? { caBundlePem } : {}), ...options.localProviderOptions };
     const warmPoolSize = local.warmPoolSize ?? 0;
     backend = createLocalHostBackend(nodeId, bootId, {
       ...local,
@@ -257,6 +271,9 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.artifactStore ? { artifactStore: options.artifactStore } : {}),
     ...(options.onLeaseAdmitted ? { onLeaseAdmitted: options.onLeaseAdmitted } : {}),
     ...(options.onMutation ? { onMutation: options.onMutation } : {}),
+    ...(options.proxyPool ? { proxyPool: options.proxyPool } : {}),
+    ...(options.allowLoopbackProxy ? { allowLoopbackProxy: true } : {}),
+    ...(caBundlePem ? { caBundlePem } : {}),
     audit: audit.audit,
   });
   // Registry routes and `emit()` read the store directly; hydration only resumes due deliveries early.
@@ -280,6 +297,7 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.controlStore ? { controlStore: options.controlStore } : {}),
     ...(options.profileStore ? { profileStore: options.profileStore } : {}),
     allowLoopbackGraduatedReads: options.allowLoopbackGraduatedReads === true,
+    allowLoopbackFetch: options.allowLoopbackFetch === true,
     ...(options.unix ? { unix: options.unix } : {}),
     ...(options.closeAfterResponse ? { closeAfterResponse: true } : {}),
     ...(options.isBusy ? { isBusy: options.isBusy } : {}),

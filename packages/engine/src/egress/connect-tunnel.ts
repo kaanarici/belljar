@@ -4,13 +4,7 @@ import type http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
 import { READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
-import {
-  type ActiveBinding,
-  type BrokerState,
-  type ReceiptContext,
-  receiptBase,
-  type ValidatedAddress,
-} from "./broker-state.ts";
+import type { BrokerState, ReceiptContext } from "./broker-state.ts";
 import * as BrokerStreams from "./broker-streams.ts";
 import { formatAuthorityHost } from "./ip.ts";
 import {
@@ -18,23 +12,15 @@ import {
   type ParsedUpstreamProxy,
   sanitizeUpstreamErrorReason,
 } from "./proxy-config.ts";
+import {
+  dialSocksTunnel,
+  finalizeTunnel,
+  noteFailover,
+  recordFailoverLanded,
+  type Tunnel,
+} from "./socks-tunnel.ts";
+import { isSocksProtocol } from "./socks5.ts";
 import { parseConnectAuthority, resolveAndValidateTarget } from "./target-policy.ts";
-
-interface Tunnel {
-  binding: ActiveBinding;
-  clientSocket: net.Socket;
-  head: Buffer;
-  authority: string;
-  ctx: ReceiptContext;
-  validation: ValidatedAddress;
-  proxyCandidates: readonly (ParsedUpstreamProxy | null)[];
-  triggeredFailoverReasons: string[];
-  activeUpstream: net.Socket | null;
-  bytesSent: number;
-  bytesReceived: number;
-  recorded: boolean;
-  tunnelEstablished: boolean;
-}
 
 export async function handleConnectRequest(
   state: BrokerState,
@@ -98,10 +84,7 @@ export async function handleConnectRequest(
     return;
   }
 
-  const proxy = state.upstreamProxy;
-  const proxyCandidates: readonly (ParsedUpstreamProxy | null)[] = proxy
-    ? [proxy, ...state.fallbackProxies]
-    : [null];
+  const proxyCandidates = state.proxyCandidatesFor(target.hostname);
   const tunnel: Tunnel = {
     clientSocket,
     binding,
@@ -122,28 +105,6 @@ export async function handleConnectRequest(
     if (tunnel.activeUpstream && !tunnel.activeUpstream.destroyed) tunnel.activeUpstream.destroy();
   });
   dialTunnel(state, tunnel, 0);
-}
-
-function finalizeTunnel(
-  state: BrokerState,
-  tunnel: Tunnel,
-  status: number,
-  allowed = true,
-  blockedReason?: string,
-) {
-  const { binding, ctx, bytesSent, bytesReceived } = tunnel;
-  if (tunnel.recorded) return;
-  tunnel.recorded = true;
-  if (!state.isBindingActive(binding)) return;
-  state.pushReceipt(binding, {
-    ...receiptBase(binding, ctx),
-    status,
-    allowed,
-    ...(blockedReason ? { blockedReason } : {}),
-    bytesSent,
-    bytesReceived,
-    responseHeaders: {},
-  });
 }
 
 function relayTunnel(
@@ -254,6 +215,13 @@ function dialTunnel(state: BrokerState, tunnel: Tunnel, attemptIdx: number) {
     return;
   }
   const candidate = tunnel.proxyCandidates[attemptIdx] ?? null;
+  if (candidate && isSocksProtocol(candidate.protocol)) {
+    dialSocksTunnel(state, tunnel, attemptIdx, candidate, {
+      relay: (upstream, initial) => relayTunnel(state, tunnel, upstream, initial),
+      failOver: (reason) => failOver(state, tunnel, attemptIdx, reason),
+    });
+    return;
+  }
   const attempt = { failingOver: false };
 
   const upstream: net.Socket = candidate
@@ -412,17 +380,8 @@ function negotiateTunnel(
           !clientSocket.destroyed
         ) {
           attempt.failingOver = true;
-          tunnel.triggeredFailoverReasons.push(reason);
-          state.proxyFailovers += 1;
-          if (!state.failoverReasons.includes(reason)) {
-            state.failoverReasons.push(reason);
-          }
-          const nextCandidate = tunnel.proxyCandidates[attemptIdx + 1];
-          if (nextCandidate?.label) {
-            state.failoverTargetLabel = nextCandidate.label;
-          }
           upstream.destroy();
-          dialTunnel(state, tunnel, attemptIdx + 1);
+          failOver(state, tunnel, attemptIdx, reason);
           return;
         }
         finalizeTunnel(state, tunnel, 502, false, reason);
@@ -435,17 +394,15 @@ function negotiateTunnel(
         return;
       }
 
-      if (attemptIdx > 0) {
-        state.failoverTargetLabel = candidate.label;
-        for (const r of tunnel.triggeredFailoverReasons) {
-          if (!state.failoverReasons.includes(r)) {
-            state.failoverReasons.push(r);
-          }
-        }
-      }
+      if (attemptIdx > 0) recordFailoverLanded(state, tunnel, candidate);
       const leftover = handshakeBuf.subarray(headerEnd + 4);
       relayTunnel(state, tunnel, upstream, leftover.length > 0 ? leftover : undefined);
     };
     upstream.on("data", onHandshakeData);
   });
+}
+
+function failOver(state: BrokerState, tunnel: Tunnel, attemptIdx: number, reason: string) {
+  noteFailover(state, tunnel, attemptIdx, reason);
+  dialTunnel(state, tunnel, attemptIdx + 1);
 }

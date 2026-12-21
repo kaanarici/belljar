@@ -90,6 +90,13 @@ export interface DaemonMetricsSnapshot {
 /** A host backend that may expose its admission controller so capacity can report real host sizing. */
 export interface DaemonHostBackend extends Contracts.HostBackend {
   admissionSnapshot?(): Contracts.HostAdmissionSnapshot;
+  /** Swaps a live lease's upstream exit (`null` resets to direct); absent on backends that cannot rotate. */
+  rotateLeaseProxy?(
+    leaseId: string,
+    generation: number,
+    nextProxy: Contracts.UpstreamProxyConfig | null,
+    options?: { closeActiveConnections?: boolean },
+  ): Contracts.RotateProxyReply;
 }
 
 /** Host sizing behind admission: physical RAM/cores and the ceilings left after the reserve. */

@@ -319,6 +319,13 @@ export {
   type PdfOptions,
   type PdfResult,
 } from "./pdf-types.ts";
+export type {
+  ProxyRouteRule,
+  RemoteFetchReply,
+  RemoteFetchRequest,
+  RotateProxyReply,
+  RotateProxyRequest,
+} from "./proxy.ts";
 export {
   type ChromeDisplayMode,
   type ChromeGraphicsMode,

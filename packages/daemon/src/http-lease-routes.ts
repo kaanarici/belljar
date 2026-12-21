@@ -36,6 +36,7 @@ import { listLeaseDownloads, resolveLeaseDownload } from "./lease-files.ts";
 import type { DaemonLeaseManager } from "./leases.ts";
 import { handleLiveRoute } from "./live-route.ts";
 import { DaemonHttpError } from "./ops.ts";
+import { handleLeaseProxyRotate } from "./proxy-route.ts";
 
 interface AgentOwners {
   readonly active: number;
@@ -313,6 +314,10 @@ async function serveLeaseResource(
       ...(expectedVersion !== undefined ? { expectedVersion } : {}),
     });
     return makeJsonResponse(200, metadata, requestId);
+  }
+
+  if (req.method === "POST" && subPath === "/proxy") {
+    return await handleLeaseProxyRotate(req, leaseId, manager, requestId);
   }
 
   // 9. Embeddable live view: page, SSE frames, single frame, interactive input

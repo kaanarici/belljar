@@ -1,4 +1,5 @@
 import type * as Contracts from "@belljar/contracts";
+import type { UpstreamProxyPool } from "@belljar/engine";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 import type { AuthenticatedApiKey } from "./actor-policy.ts";
 import type { DaemonAudit } from "./audit-wiring.ts";
@@ -82,6 +83,12 @@ export interface DaemonLeaseManagerOptions extends Contracts.WebhookOptions {
   onLeaseAdmitted?: (leaseId: string) => void;
   /** Records lease, grant, file, profile, secret, egress and webhook events. */
   audit?: DaemonAudit;
+  /** Exits for `POST /v1/leases/:id/proxy` with `poolNext: true`. */
+  proxyPool?: UpstreamProxyPool;
+  /** Lets an explicit rotation name a loopback proxy host. Default false. */
+  allowLoopbackProxy?: boolean;
+  /** Extra trusted roots for `POST /v1/fetch` (the local provider gets its own copy). */
+  caBundlePem?: string | readonly string[];
 }
 
 /**
@@ -98,6 +105,10 @@ export class DaemonLeaseManager {
   /** Grant-scoped status, control, ops, live view, CDP gateway, files, and profiles. */
   readonly access: LeaseAccess;
   private readonly reaper: LeaseReaper;
+  readonly proxyPool?: UpstreamProxyPool;
+  readonly allowLoopbackProxy: boolean;
+  readonly caBundlePem?: string | readonly string[];
+  readonly defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
   private readonly drainGraceMs: number;
   private readonly asyncReap: boolean;
   private healthState: Contracts.HealthState = "accepting";
@@ -134,6 +145,10 @@ export class DaemonLeaseManager {
       maxConcurrentReaps: Math.max(1, Math.floor(options.maxConcurrentReaps ?? 4)),
       maxReapQueueDepth: Math.max(1, Math.floor(options.maxReapQueueDepth ?? 256)),
     });
+    this.proxyPool = options.proxyPool;
+    this.allowLoopbackProxy = options.allowLoopbackProxy === true;
+    this.caBundlePem = options.caBundlePem;
+    this.defaultUpstreamProxy = options.defaultUpstreamProxy;
     this.drainGraceMs = options.drainGraceMs ?? 30_000;
     this.asyncReap = Boolean(options.asyncReap);
     if (options.initialNodeState) {
@@ -151,6 +166,14 @@ export class DaemonLeaseManager {
 
   get audit(): DaemonAudit | undefined {
     return this.ctx.audit;
+  }
+
+  get backend(): Lease.DaemonHostBackend {
+    return this.ctx.backend;
+  }
+
+  generationOf(managed: Lease.ManagedLease): number {
+    return this.ctx.generationOf(managed);
   }
 
   /** Chains lease admission and confirmed retirement into the audit log, after the webhook hooks. */

@@ -16,6 +16,7 @@ import type { ControlStore } from "@belljar/contracts/control-store";
 import type { Server } from "bun";
 import * as Artifacts from "./artifact-routes.ts";
 import * as Audit from "./audit-routes.ts";
+import { createFleetFetchRoute } from "./fetch-route.ts";
 import { FleetGraduatedReadService } from "./graduated-reads.ts";
 import { createAdminAuthenticator, type IngressAuthOptions } from "./ingress-auth.ts";
 import { type DirectoryRouter, listDirectory } from "./lease-directory.ts";
@@ -409,6 +410,7 @@ export function serveFleetRouter(
     void reads.hydrate().catch(logErr("reads"));
     void router.webhooks?.hydrate().catch(logErr("webhooks"));
   }
+  const fetchRoute = createFleetFetchRoute(router, authenticateApiKey, maxBodyBytes, fetchFn);
   const routeLease = leaseRoute(router, options, authenticateApiKey, hostname, maxBodyBytes, fetchFn, audit);
   let closed = false;
   const server: Server<RouterWsData> = Bun.serve<RouterWsData>({
@@ -462,6 +464,7 @@ export function serveFleetRouter(
         }
         const graduated = await reads.handle(req, path, authenticateApiKey, requestId);
         if (graduated) return graduated;
+        if (path === HTTP_V1_ROUTES.fetch) return await fetchRoute(req, requestId);
         if (req.method === "POST" && path === HTTP_V1_ROUTES.leases)
           return await handleCreateLease(req, url, requestId);
         return await routeLease(req, srv, url, requestId);

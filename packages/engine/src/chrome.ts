@@ -4,12 +4,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import tls from "node:tls";
 import {
   BelljarError,
   type ChromeDisplayMode,
   type ChromeGraphicsMode,
   type RenderProfile,
 } from "@belljar/contracts";
+import { extractSpkiPinsFromPem, parsePemCertificates } from "@belljar/contracts/proxy";
 import * as ChromeBinary from "./chrome-binary.ts";
 import { isProcessAlive, isProcessGroupAlive } from "./process-group.ts";
 
@@ -30,6 +32,8 @@ export interface LaunchChromeOptions {
   graphicsMode?: ChromeGraphicsMode;
   displayMode?: ChromeDisplayMode;
   spkiPins?: string[];
+  /** Corporate CA bundle: its SPKI pins join `spkiPins` and its roots are exposed via `SSL_CERT_FILE`. */
+  caBundlePem?: string | readonly string[];
   extraArgs?: string[];
 }
 
@@ -77,6 +81,7 @@ export function buildChromeEnv(
   timeZone?: string,
   locale?: string,
   platform: NodeJS.Platform = process.platform,
+  caBundlePath?: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(sourceEnv)) {
@@ -90,7 +95,26 @@ export function buildChromeEnv(
   if (locale && platform === "linux") {
     env.LANG = `${locale.replace(/-/g, "_")}.UTF-8`;
   }
+  if (caBundlePath) env.SSL_CERT_FILE = caBundlePath;
   return env;
+}
+
+/** Sorted union of explicit SPKI pins and the pins of every certificate in `caBundlePem`. */
+export function mergeSpkiPins(
+  spkiPins: readonly string[] | undefined,
+  caBundlePem: string | readonly string[] | undefined,
+): string[] {
+  const pins = new Set((spkiPins ?? []).filter(Boolean));
+  if (caBundlePem !== undefined) for (const pin of extractSpkiPinsFromPem(caBundlePem)) pins.add(pin);
+  return [...pins].sort();
+}
+
+/** Writes public roots plus the validated corporate roots so `SSL_CERT_FILE` never drops public trust. */
+export function writeCaBundleFile(userDataDir: string, caBundlePem: string | readonly string[]): string {
+  const path = join(userDataDir, "ca-bundle.pem");
+  const certs = [...tls.rootCertificates, ...parsePemCertificates(caBundlePem)];
+  writeFileSync(path, `${certs.join("\n")}\n`, { mode: 0o600 });
+  return path;
 }
 
 const SAFE_DISABLED_CHROME_FEATURES = [
@@ -224,8 +248,8 @@ export function buildChromeArgs(
     args.push("--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist");
   }
 
-  const spkiPins = options.spkiPins?.filter(Boolean);
-  if (spkiPins && spkiPins.length > 0) {
+  const spkiPins = mergeSpkiPins(options.spkiPins, options.caBundlePem);
+  if (spkiPins.length > 0) {
     args.push(`--ignore-certificate-errors-spki-list=${spkiPins.join(",")}`);
   } else {
     // Suppresses Chrome's 56px unsupported-flag infobar so outerHeight - innerHeight matches stock Chrome (87px).
@@ -340,7 +364,9 @@ export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrom
     userAgent: resolvedUserAgent,
   };
   const chromeArgs = buildChromeArgs(resolvedOptions, userDataDir);
-  const env = buildChromeEnv(process.env, options.renderProfile.timeZone, options.renderProfile.locale);
+  const caBundlePath = options.caBundlePem ? writeCaBundleFile(userDataDir, options.caBundlePem) : undefined;
+  const { timeZone, locale } = options.renderProfile;
+  const env = buildChromeEnv(process.env, timeZone, locale, process.platform, caBundlePath);
   let command = executablePath;
   let args = chromeArgs;
   if (displayModeOf(options) === "xvfb") {

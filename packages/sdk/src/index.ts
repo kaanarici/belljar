@@ -181,6 +181,13 @@ export {
   verifyAuditChain,
   verifyAuditExportArchive,
 } from "@belljar/contracts/audit";
+export type {
+  ProxyRouteRule,
+  RemoteFetchReply,
+  RemoteFetchRequest,
+  RotateProxyReply,
+  RotateProxyRequest,
+} from "@belljar/contracts/proxy";
 export {
   type ChromeBinaryInfo,
   GEO_PROFILES,
@@ -390,6 +397,7 @@ export {
   SPECULATIVE_MUTATION_BLOCKED,
 } from "./branch.ts";
 export { BelljarBrowser, createBrowser } from "./browser.ts";
+export type { BrowserFetchOptions } from "./browser-fetch.ts";
 export {
   type CreateBrowserOptions,
   DEFAULT_SESSION_TTL_MS,

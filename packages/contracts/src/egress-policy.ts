@@ -17,6 +17,13 @@ export type ResourceType =
 
 export type EgressTier = "direct" | "isp" | "residential";
 
+/** Per-domain upstream proxy routing rule (`domainPattern`: exact host, `*.example.com`, or `*`). */
+export interface ProxyRouteRule {
+  readonly domainPattern: string;
+  /** Upstream proxy to use for matching destinations, or `"direct"` to bypass the default upstream proxy. */
+  readonly proxy: UpstreamProxyConfig | "direct";
+}
+
 export interface UpstreamProxyConfig {
   url: string;
   tier: EgressTier;
@@ -38,6 +45,8 @@ export interface UpstreamProxyConfig {
   allowUpstreamHostnameResolution?: boolean;
   /** Optional ordered fallback upstream proxies used automatically when the primary proxy refuses CONNECT (403/522/502). */
   fallbackProxies?: readonly UpstreamProxyConfig[];
+  /** Optional ordered per-domain routing rules; first match wins, falling back to this proxy. */
+  routes?: readonly ProxyRouteRule[];
 }
 
 export interface EgressMeteringStats {
@@ -61,6 +70,8 @@ export interface EgressMeteringStats {
   failoverReasons?: readonly string[];
   /** Number of oldest network receipts evicted after hitting the per-lease ring buffer cap. */
   droppedReceipts?: number;
+  /** Number of mid-session upstream proxy rotations performed on this lease. */
+  proxyRotations?: number;
 }
 
 export interface EgressPolicy {

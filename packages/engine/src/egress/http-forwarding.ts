@@ -23,9 +23,10 @@ import {
   type HttpExchange,
 } from "./exchange-streams.ts";
 import { formatAuthorityHost } from "./ip.ts";
-import { sanitizeUpstreamErrorReason } from "./proxy-config.ts";
+import { type ParsedUpstreamProxy, sanitizeUpstreamErrorReason } from "./proxy-config.ts";
 import type { BodyScanner } from "./secret-tripwire.ts";
 import { SECRET_SCAN_BODY_LIMIT } from "./secret-tripwire.ts";
+import { dialSocks5, isSocksProtocol, type Socks5Connection, Socks5Error } from "./socks5.ts";
 import * as TargetPolicy from "./target-policy.ts";
 
 function refuseHttpRequest(
@@ -233,6 +234,13 @@ function recordRequestHeadBytes(
   return false;
 }
 
+interface ForwardBodyArgs {
+  readonly scanner: BodyScanner | null;
+  readonly prefixChunks: Buffer[];
+  readonly bodyPrefix: BrokerStreams.BodyPrefix | null;
+  readonly refuseExfil: (event: Contracts.ExfilAttemptEvent) => void;
+}
+
 function forwardHttp(
   state: BrokerState,
   exchange: HttpExchange,
@@ -243,9 +251,8 @@ function forwardHttp(
   bodyPrefix: BrokerStreams.BodyPrefix | null,
   refuseExfil: (event: Contracts.ExfilAttemptEvent) => void,
 ) {
-  const { req, res, binding, rawUrl, ctx } = exchange;
-  const { target } = ctx;
-
+  const { req } = exchange;
+  const body: ForwardBodyArgs = { scanner, prefixChunks, bodyPrefix, refuseExfil };
   const forwardHeaders: http.OutgoingHttpHeaders = {};
   for (const [k, v] of Object.entries(req.headers)) {
     const lower = k.toLowerCase();
@@ -254,75 +261,164 @@ function forwardHttp(
   }
   forwardHeaders.host = parsedUrl.host;
 
-  const proxy = state.upstreamProxy;
+  // Plain-HTTP forwarding has no failover: the first candidate for this host carries the request.
+  const proxy = state.proxyCandidatesFor(exchange.ctx.target.hostname)[0] ?? null;
+  if (proxy && isSocksProtocol(proxy.protocol)) {
+    forwardViaSocks(state, exchange, parsedUrl, validation, proxy, forwardHeaders, body);
+    return;
+  }
   if (proxy?.proxyAuthHeader) {
     forwardHeaders["proxy-authorization"] = proxy.proxyAuthHeader;
   }
-
-  const onUpstreamResponse = (upstreamRes: http.IncomingMessage) => {
-    void forwardResponse(state, exchange, upstreamReq, upstreamRes);
-  };
-
-  const upstreamHttpPath =
-    proxy && !proxy.allowUpstreamHostnameResolution
-      ? (() => {
-          const defaultPort = parsedUrl.protocol === "https:" ? 443 : 80;
-          const pinnedHost = formatAuthorityHost(validation.ip);
-          const pinnedAuthority = target.port === defaultPort ? pinnedHost : `${pinnedHost}:${target.port}`;
-          return `${parsedUrl.protocol}//${pinnedAuthority}${parsedUrl.pathname}${parsedUrl.search}`;
-        })()
-      : rawUrl;
-
-  const wirePath = proxy ? upstreamHttpPath : `${parsedUrl.pathname}${parsedUrl.search}`;
+  const wirePath = proxy
+    ? upstreamProxyPath(exchange.rawUrl, parsedUrl, validation, proxy)
+    : `${parsedUrl.pathname}${parsedUrl.search}`;
   if (
     !recordRequestHeadBytes(state, exchange, `${req.method ?? "GET"} ${wirePath} HTTP/1.1`, forwardHeaders)
   ) {
     return;
   }
-
+  const common = {
+    method: req.method ?? "GET",
+    path: wirePath,
+    headers: forwardHeaders,
+    timeout: state.upstreamTimeoutMs,
+  };
+  const onResponse = (upstreamRes: http.IncomingMessage) => {
+    void forwardResponse(state, exchange, upstreamReq, upstreamRes);
+  };
   const upstreamReq = proxy
     ? proxy.protocol === "https:"
       ? https.request(
           {
+            ...common,
             agent: state.httpsAgent,
             host: proxy.hostname,
             port: proxy.port,
             ...(net.isIP(proxy.hostname) === 0 ? { servername: proxy.hostname } : {}),
             ...(state.upstreamProxyCa ? { ca: state.upstreamProxyCa } : {}),
             checkServerIdentity: (_host, cert) => tls.checkServerIdentity(proxy.hostname, cert),
-            method: req.method ?? "GET",
-            path: upstreamHttpPath,
-            headers: forwardHeaders,
-            timeout: state.upstreamTimeoutMs,
           },
-          onUpstreamResponse,
+          onResponse,
         )
       : http.request(
-          {
-            agent: state.httpAgent,
-            host: proxy.hostname,
-            port: proxy.port,
-            method: req.method ?? "GET",
-            path: upstreamHttpPath,
-            headers: forwardHeaders,
-            timeout: state.upstreamTimeoutMs,
-          },
-          onUpstreamResponse,
+          { ...common, agent: state.httpAgent, host: proxy.hostname, port: proxy.port },
+          onResponse,
         )
     : http.request(
         {
+          ...common,
           agent: state.httpAgent,
           host: validation.ip,
-          port: target.port,
+          port: exchange.ctx.target.port,
           family: validation.family,
-          method: req.method ?? "GET",
-          path: `${parsedUrl.pathname}${parsedUrl.search}`,
-          headers: forwardHeaders,
-          timeout: state.upstreamTimeoutMs,
         },
-        onUpstreamResponse,
+        onResponse,
       );
+  superviseUpstream(state, exchange, upstreamReq, proxy !== null, body);
+}
 
+/** Absolute-form request target for an HTTP(S) proxy, pinned to the validated IP unless hostname resolution is opted in. */
+function upstreamProxyPath(
+  rawUrl: string,
+  parsedUrl: URL,
+  validation: ValidatedAddress,
+  proxy: ParsedUpstreamProxy,
+): string {
+  if (proxy.allowUpstreamHostnameResolution) return rawUrl;
+  const defaultPort = parsedUrl.protocol === "https:" ? 443 : 80;
+  const pinnedHost = formatAuthorityHost(validation.ip);
+  const port = Number.parseInt(parsedUrl.port || String(defaultPort), 10);
+  const pinnedAuthority = port === defaultPort ? pinnedHost : `${pinnedHost}:${port}`;
+  return `${parsedUrl.protocol}//${pinnedAuthority}${parsedUrl.pathname}${parsedUrl.search}`;
+}
+
+/** Dials the SOCKS5 proxy, meters the handshake, then sends an origin-form HTTP/1.1 request over that socket. */
+function forwardViaSocks(
+  state: BrokerState,
+  exchange: HttpExchange,
+  parsedUrl: URL,
+  validation: ValidatedAddress,
+  proxy: ParsedUpstreamProxy,
+  forwardHeaders: http.OutgoingHttpHeaders,
+  body: ForwardBodyArgs,
+) {
+  const { req, res, binding, ctx } = exchange;
+  const path = `${parsedUrl.pathname}${parsedUrl.search}`;
+  const remote = proxy.allowUpstreamHostnameResolution;
+  const onConnected = (conn: Socks5Connection) => {
+    const socket = conn.socket;
+    state.trackSocket(socket);
+    if (!state.isBindingActive(binding) || req.destroyed || res.destroyed) {
+      socket.destroy();
+      if (!res.destroyed && !res.headersSent) failProxyResponse(res, "lease_revoked", 403);
+      return;
+    }
+    exchange.bytesSent += conn.bytesSent;
+    exchange.bytesReceived += conn.bytesReceived;
+    state.recordBytes(binding, ctx.resourceType, conn.bytesReceived, "ingress");
+    if (
+      !state.recordBytes(binding, ctx.resourceType, conn.bytesSent, "egress") ||
+      !recordRequestHeadBytes(state, exchange, `${req.method ?? "GET"} ${path} HTTP/1.1`, forwardHeaders)
+    ) {
+      socket.destroy();
+      abortProxyResponse(req, res);
+      return;
+    }
+    if (conn.initialBytes.length > 0) socket.unshift(conn.initialBytes);
+    const upstreamReq = http.request(
+      {
+        createConnection: () => socket,
+        method: req.method ?? "GET",
+        path,
+        headers: forwardHeaders,
+        timeout: state.upstreamTimeoutMs,
+      },
+      (upstreamRes) => {
+        void forwardResponse(state, exchange, upstreamReq, upstreamRes);
+      },
+    );
+    upstreamReq.once("close", () => socket.destroy());
+    // dialSocks5 hands the socket over paused; Bun's client never resumes a pre-paused createConnection socket.
+    socket.resume();
+    superviseUpstream(state, exchange, upstreamReq, true, body);
+  };
+  const onFailed = (err: unknown) => {
+    const reason = err instanceof Socks5Error ? err.code : "upstream_socks5_protocol_error";
+    const statusCode = reason === "upstream_socks5_timeout" ? 504 : 502;
+    if (state.isBindingActive(binding)) {
+      state.pushReceipt(binding, {
+        ...receiptBase(binding, ctx),
+        status: statusCode,
+        allowed: false,
+        blockedReason: reason,
+        bytesSent: exchange.bytesSent,
+        bytesReceived: exchange.bytesReceived,
+        responseHeaders: {},
+      });
+    }
+    if (!res.destroyed && !res.headersSent) failProxyResponse(res, reason, statusCode);
+  };
+  dialSocks5({
+    proxyHost: proxy.hostname,
+    proxyPort: proxy.port,
+    ...(proxy.socksAuth ? { auth: proxy.socksAuth } : {}),
+    destinationHost: remote ? ctx.target.hostname : validation.ip,
+    destinationPort: ctx.target.port,
+    resolveRemotely: remote,
+    timeoutMs: state.upstreamTimeoutMs,
+  }).then(onConnected, onFailed);
+}
+
+/** Tracks the upstream request for revoke, enforces the timeout, tears down on client abort, and forwards the body. */
+function superviseUpstream(
+  state: BrokerState,
+  exchange: HttpExchange,
+  upstreamReq: http.ClientRequest,
+  viaProxy: boolean,
+  body: ForwardBodyArgs,
+) {
+  const { req, res, binding, ctx } = exchange;
   state.activeUpstreamReqs.add(upstreamReq);
   const untrackUpstream = () => {
     if (exchange.upstreamClosed) return;
@@ -348,10 +444,10 @@ function forwardHttp(
 
   upstreamReq.on("error", (err) => {
     untrackUpstream();
-    const sanitizedReason = sanitizeUpstreamErrorReason(err, proxy !== null);
+    const sanitizedReason = sanitizeUpstreamErrorReason(err, viaProxy);
     const statusCode =
       sanitizedReason === "upstream_timeout" || sanitizedReason === "upstream_proxy_timeout" ? 504 : 502;
-    if (state.isBindingActive(binding) && proxy !== null) {
+    if (state.isBindingActive(binding) && viaProxy) {
       state.pushReceipt(binding, {
         ...receiptBase(binding, ctx),
         status: statusCode,
@@ -364,12 +460,20 @@ function forwardHttp(
     }
     if (res.destroyed || res.headersSent) return;
     // A direct upstream that drops the connection surfaces to Chrome as the same network error plain Chrome sees.
-    if (proxy === null && isConnectionDrop(err)) {
+    if (!viaProxy && isConnectionDrop(err)) {
       abortProxyResponse(req, res);
       return;
     }
     failProxyResponse(res, sanitizedReason, statusCode);
   });
 
-  forwardBody(state, exchange, upstreamReq, scanner, prefixChunks, bodyPrefix, refuseExfil);
+  forwardBody(
+    state,
+    exchange,
+    upstreamReq,
+    body.scanner,
+    body.prefixChunks,
+    body.bodyPrefix,
+    body.refuseExfil,
+  );
 }

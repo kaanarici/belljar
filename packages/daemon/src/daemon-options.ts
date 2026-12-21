@@ -36,6 +36,8 @@ export interface ParsedDaemonCliConfig {
   warmPoolSize: number;
   allowAnyLoopback: boolean;
   asyncReap: boolean;
+  /** PEM file of extra trusted roots for local leases and `POST /v1/fetch`. */
+  caBundlePath?: string;
   /** Run each local session in its own owner process under this private directory (survives agent restarts). */
   ownerDir?: string;
   /** Internal: run as the owner process for this slot. */
@@ -92,6 +94,7 @@ export function daemonUsage(): string {
     "  --allow-loopback-egress            Allow direct API key leases to request loopback egress origins",
     "                                     (default: disabled; env: BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS=1)",
     "  --async-reap                       Enable instant-revoke async background reap (env: BELLJAR_DAEMON_ASYNC_REAP=1)",
+    "  --ca-bundle <path>                 PEM roots trusted by local leases and /v1/fetch (env: BELLJAR_CA_BUNDLE)",
     ...ARTIFACT_STORE_USAGE,
     ...AuditCli.USAGE,
     ...ControlStoreCli.USAGE,
@@ -148,6 +151,7 @@ const DAEMON_OPTIONS = {
   "warm-pool": { type: "string" },
   "allow-loopback-egress": { type: "boolean" },
   "async-reap": { type: "boolean" },
+  "ca-bundle": { type: "string" },
   "fc-kernel": { type: "string" },
   "fc-rootfs": { type: "string" },
   "fc-manifest": { type: "string" },
@@ -331,6 +335,7 @@ export function parseDaemonCliArgs(
   // Never auto-enable loopback egress on 127.0.0.1 (a reverse proxy or fleet router commonly fronts a loopback daemon).
   const allowAnyLoopback = flag("allow-loopback-egress", "BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS", false);
   const asyncReap = flag("async-reap", "BELLJAR_DAEMON_ASYNC_REAP", false);
+  const caBundlePath = str("ca-bundle") ?? (env.BELLJAR_CA_BUNDLE?.trim() || undefined);
 
   const fc = parseFirecrackerArgs(str, flag, env, warmPoolSize);
   if (!fc.ok) return fc;
@@ -358,6 +363,7 @@ export function parseDaemonCliArgs(
       warmPoolSize,
       allowAnyLoopback,
       asyncReap,
+      ...(caBundlePath ? { caBundlePath } : {}),
       artifactStore: readArtifactStoreSettings(values, env),
       audit: AuditCli.readSettings(values, env),
       controlStore: ControlStoreCli.readSettings(values, env),

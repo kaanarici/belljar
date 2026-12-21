@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
+import { randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import type { SessionCookieState } from "@belljar/contracts";
-import { isLoopbackIp, isPrivateOrReservedIp, redactUrl } from "@belljar/engine";
+import tls from "node:tls";
+import type {
+  EgressMeteringStats,
+  EgressPolicy,
+  SessionCookieState,
+  UpstreamProxyConfig,
+} from "@belljar/contracts";
+import { parsePemCertificates } from "@belljar/contracts/proxy";
+import { HostEgressBroker, isLoopbackIp, isPrivateOrReservedIp, redactUrl } from "@belljar/engine";
 import { parseIpv6Bytes } from "@belljar/engine/internal";
 import type { EncryptedProfileStore } from "../profiles.ts";
+import { brokerHttpRequest } from "./broker-transport.ts";
 import {
   canonicalOrigin,
   evaluateNavigationPolicy,
@@ -51,6 +60,10 @@ export interface FetchPageOptions extends Partial<Omit<NavigationPolicy, "name">
   readonly policy?: string | NavigationPolicy;
   readonly policyRegistry?: NavigationPolicyRegistry;
   readonly profile?: FetchProfileAuth;
+  readonly upstreamProxy?: UpstreamProxyConfig;
+  readonly broker?: HostEgressBroker;
+  readonly useEgressBroker?: boolean;
+  readonly caBundlePem?: string | readonly string[];
   readonly maxBytes?: number;
   readonly maxRedirects?: number;
   readonly timeoutMs?: number;
@@ -73,6 +86,7 @@ export interface FetchPageResult {
   readonly redirectCount: number;
   readonly policyName?: string;
   readonly headers: Readonly<Record<string, string>>;
+  readonly egressMeteringStats?: EgressMeteringStats;
 }
 
 const VALID_FORMATS = new Set<string>(["markdown", "text", "html", "json"]);
@@ -181,10 +195,48 @@ async function validateAndPinHop(
   return { url: parsed, pin: { ip: chosen.address, family: chosen.family === 6 ? 6 : 4 } };
 }
 
-function loadProfileAuth(profile: FetchProfileAuth | undefined) {
+function toBrokerEgressPolicy(
+  policy: ResolvedNavigationPolicy,
+  maxBytes: number,
+  maxRedirects: number,
+  body: string | Uint8Array | undefined,
+): EgressPolicy {
+  const allowPublicInternet = policy.allowedOrigins.includes("*");
+  const allowedOrigins = policy.allowedOrigins.filter((origin) => origin !== "*");
+  const bodyBytes = typeof body === "string" ? Buffer.byteLength(body) : (body?.byteLength ?? 0);
+  // Broker meters wire bytes (TLS handshake, headers, body, and redirects) across the whole binding;
+  // add bounded per-hop framing headroom so fetchPage's response-body maxBytes check stays exact.
+  const maxTotal = (maxRedirects + 1) * (maxBytes + bodyBytes + 64 * 1024);
+  return {
+    ...(allowPublicInternet ? { allowPublicInternet: true } : { allowPublicInternet: false, allowedOrigins }),
+    ...(policy.allowLoopbackOrigins.length > 0
+      ? { allowLoopbackOrigins: [...policy.allowLoopbackOrigins] }
+      : {}),
+    ...(policy.readOnly ? { readOnly: true } : {}),
+    followOffsiteRedirects: true,
+    maxBytes: maxTotal,
+  };
+}
+
+function parseCaBundle(caBundlePem: string | readonly string[] | undefined): string[] | undefined {
+  if (caBundlePem === undefined) return undefined;
+  let customCerts: string[];
+  try {
+    customCerts = parsePemCertificates(caBundlePem);
+  } catch (e) {
+    throw new FetchPolicyError(
+      "fetch_failed",
+      `Invalid caBundlePem: ${e instanceof Error ? e.message : String(e)}`,
+      { detail: "invalid_ca_bundle", cause: e },
+    );
+  }
+  return [...tls.rootCertificates, ...customCerts];
+}
+
+async function loadProfileAuth(profile: FetchProfileAuth | undefined) {
   if (!profile) return undefined;
   const principalId = profile.principalId ?? "local-user";
-  const loaded = profile.store.load({
+  const loaded = await profile.store.loadAsync({
     principalId,
     profileId: profile.profileId,
     ...(profile.nowMs !== undefined ? { nowMs: profile.nowMs } : {}),
@@ -239,7 +291,7 @@ function applyHopCookies(
   hopHeaders: Record<string, string>,
   hopUrl: URL,
   hopOrigin: string,
-  profileAuth: ReturnType<typeof loadProfileAuth>,
+  profileAuth: Awaited<ReturnType<typeof loadProfileAuth>>,
   jarForOrigin: readonly SessionCookieState[],
   nowMs: number,
 ): void {
@@ -281,7 +333,11 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}):
       url: redactUrl(rawUrl),
     });
   }
-  const profileAuth = loadProfileAuth(options.profile);
+  const ca = parseCaBundle(options.caBundlePem);
+  if (options.broker && options.broker.port <= 0) {
+    throw new FetchPolicyError("fetch_failed", "Provided HostEgressBroker is not listening");
+  }
+  const profileAuth = await loadProfileAuth(options.profile);
   const baseHeaders: Record<string, string> = { ...(options.headers ?? {}) };
   dropHdrs(baseHeaders, (k) => k === "host");
   if (!Object.keys(baseHeaders).some((k) => k.toLowerCase() === "accept-encoding")) {
@@ -298,74 +354,103 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}):
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   const lookupFn: FetchDnsLookup = options.lookup ?? ((h, opts) => dnsLookup(h, opts));
 
-  for (let hop = 0; ; hop++) {
-    const { url: hopUrl, pin } = await validateAndPinHop(currentUrlStr, policy, hop > 0, lookupFn);
-    const hopOrigin = canonicalOrigin(hopUrl);
-    const hopHeaders: Record<string, string> = { ...baseHeaders };
-    const nowMs = profileAuth?.nowMs ?? Date.now();
-    applyHopCookies(hopHeaders, hopUrl, hopOrigin, profileAuth, redirectCookies.get(hopOrigin) ?? [], nowMs);
-    const res = await pinnedHttpRequest(hopUrl, pin, method, hopHeaders, body, maxBytes, signal);
-    const location = firstHdr(res.rawHeaders.location);
-    if (res.status >= 300 && res.status < 400 && location) {
-      if (hop >= maxRedirects) {
-        throw new FetchPolicyError("redirect_blocked", `Exceeded maximum of ${maxRedirects} redirects`, {
-          url: redactUrl(hopUrl.toString()),
-          detail: "max_redirects_exceeded",
-        });
-      }
-      const next = URL.parse(location, hopUrl);
-      if (!next) {
-        throw new FetchPolicyError("redirect_blocked", "Invalid redirect Location header", {
-          url: redactUrl(hopUrl.toString()),
-          detail: "invalid_redirect_location",
-        });
-      }
-      storeOriginCookies(
-        redirectCookies,
-        hopOrigin,
-        parseSetCookieHeaders(res.rawHeaders["set-cookie"], hopUrl, nowMs),
-      );
-      // Fetch spec: 303 turns any method but GET and HEAD into a bodiless GET; 301/302 only do so for POST.
-      const seeOther = res.status === 303 && method !== "GET" && method !== "HEAD";
-      if (seeOther || ((res.status === 301 || res.status === 302) && method === "POST")) {
-        method = "GET";
-        body = undefined;
-        dropHdrs(baseHeaders, (k) => BODY_HEADERS.has(k));
-      }
-      if (canonicalOrigin(next) !== hopOrigin) {
-        const kept = (k: string) => CROSS_ORIGIN_SAFE.has(k) || (body !== undefined && BODY_HEADERS.has(k));
-        dropHdrs(baseHeaders, (k) => !kept(k));
-      }
-      currentUrlStr = next.toString();
-      redirectCount += 1;
-      continue;
+  let ownedBroker: HostEgressBroker | undefined;
+  let brokerPort: number | undefined = options.broker?.port;
+  try {
+    if (!options.broker && (options.upstreamProxy || options.useEgressBroker)) {
+      ownedBroker = await HostEgressBroker.start({
+        ...(options.upstreamProxy ? { upstreamProxy: options.upstreamProxy } : {}),
+        ...(ca ? { upstreamProxyCa: ca } : {}),
+      });
+      const egressPolicy = toBrokerEgressPolicy(policy, maxBytes, maxRedirects, body);
+      ownedBroker.bind(`fetch-${randomUUID()}`, 1, egressPolicy);
+      brokerPort = ownedBroker.port;
     }
-    const finalUrl = hopUrl.toString();
-    const contentType = firstHdr(res.rawHeaders["content-type"]);
-    const out = decodeAndFormatBody(
-      res.body,
-      firstHdr(res.rawHeaders["content-encoding"]),
-      contentType,
-      format,
-      maxBytes,
-      redactUrl(finalUrl),
-      res.status,
-    );
-    return {
-      url: rawUrl,
-      finalUrl,
-      status: res.status,
-      contentType,
-      format,
-      content: out.content,
-      ...(out.title !== undefined ? { title: out.title } : {}),
-      ...(out.json !== undefined ? { json: out.json } : {}),
-      bytes: out.bytes,
-      truncated: false,
-      durationMs: Math.max(0, Math.round(performance.now() - started)),
-      redirectCount,
-      ...(policyName ? { policyName } : {}),
-      headers: redactResponseHeaders(res.rawHeaders),
-    };
+    const meterBroker = options.broker ?? ownedBroker;
+
+    for (let hop = 0; ; hop++) {
+      const { url: hopUrl, pin } = await validateAndPinHop(currentUrlStr, policy, hop > 0, lookupFn);
+      const hopOrigin = canonicalOrigin(hopUrl);
+      const hopHeaders: Record<string, string> = { ...baseHeaders };
+      const nowMs = profileAuth?.nowMs ?? Date.now();
+      applyHopCookies(
+        hopHeaders,
+        hopUrl,
+        hopOrigin,
+        profileAuth,
+        redirectCookies.get(hopOrigin) ?? [],
+        nowMs,
+      );
+      const res =
+        brokerPort !== undefined
+          ? await brokerHttpRequest(brokerPort, hopUrl, method, hopHeaders, body, maxBytes, signal, ca)
+          : await pinnedHttpRequest(hopUrl, pin, method, hopHeaders, body, maxBytes, signal, ca);
+      const location = firstHdr(res.rawHeaders.location);
+      if (res.status >= 300 && res.status < 400 && location) {
+        if (hop >= maxRedirects) {
+          throw new FetchPolicyError("redirect_blocked", `Exceeded maximum of ${maxRedirects} redirects`, {
+            url: redactUrl(hopUrl.toString()),
+            detail: "max_redirects_exceeded",
+          });
+        }
+        const next = URL.parse(location, hopUrl);
+        if (!next) {
+          throw new FetchPolicyError("redirect_blocked", "Invalid redirect Location header", {
+            url: redactUrl(hopUrl.toString()),
+            detail: "invalid_redirect_location",
+          });
+        }
+        storeOriginCookies(
+          redirectCookies,
+          hopOrigin,
+          parseSetCookieHeaders(res.rawHeaders["set-cookie"], hopUrl, nowMs),
+        );
+        // Fetch spec: 303 turns any method but GET and HEAD into a bodiless GET; 301/302 only do so for POST.
+        const seeOther = res.status === 303 && method !== "GET" && method !== "HEAD";
+        if (seeOther || ((res.status === 301 || res.status === 302) && method === "POST")) {
+          method = "GET";
+          body = undefined;
+          dropHdrs(baseHeaders, (k) => BODY_HEADERS.has(k));
+        }
+        if (canonicalOrigin(next) !== hopOrigin) {
+          const kept = (k: string) => CROSS_ORIGIN_SAFE.has(k) || (body !== undefined && BODY_HEADERS.has(k));
+          dropHdrs(baseHeaders, (k) => !kept(k));
+        }
+        currentUrlStr = next.toString();
+        redirectCount += 1;
+        continue;
+      }
+      const finalUrl = hopUrl.toString();
+      const contentType = firstHdr(res.rawHeaders["content-type"]);
+      const out = decodeAndFormatBody(
+        res.body,
+        firstHdr(res.rawHeaders["content-encoding"]),
+        contentType,
+        format,
+        maxBytes,
+        redactUrl(finalUrl),
+        res.status,
+      );
+      const egressMeteringStats = meterBroker?.getMeteringStats();
+      return {
+        url: rawUrl,
+        finalUrl,
+        status: res.status,
+        contentType,
+        format,
+        content: out.content,
+        ...(out.title !== undefined ? { title: out.title } : {}),
+        ...(out.json !== undefined ? { json: out.json } : {}),
+        bytes: out.bytes,
+        truncated: false,
+        durationMs: Math.max(0, Math.round(performance.now() - started)),
+        redirectCount,
+        ...(policyName ? { policyName } : {}),
+        headers: redactResponseHeaders(res.rawHeaders),
+        ...(egressMeteringStats ? { egressMeteringStats } : {}),
+      };
+    }
+  } finally {
+    if (ownedBroker) await ownedBroker.close();
   }
 }

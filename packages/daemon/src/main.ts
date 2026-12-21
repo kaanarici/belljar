@@ -6,6 +6,7 @@ import { basename, dirname } from "node:path";
 import { ArtifactCli } from "@belljar/contracts";
 import { AuditCli } from "@belljar/contracts/audit";
 import { ControlStoreCli } from "@belljar/contracts/control-store";
+import { parsePemCertificates } from "@belljar/contracts/proxy";
 import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@belljar/sandbox";
 import { startAgent } from "./agent-front.ts";
 import { daemonUsage, type ParsedDaemonCliConfig, parseDaemonCliArgs } from "./daemon-options.ts";
@@ -102,6 +103,7 @@ function ownerArgs(cfg: ParsedDaemonCliConfig, nodeId: string): string[] {
     "1",
     ...(cfg.allowAnyLoopback ? ["--allow-loopback-egress"] : []),
     ...(cfg.asyncReap ? ["--async-reap"] : []),
+    ...(cfg.caBundlePath ? ["--ca-bundle", cfg.caBundlePath] : []),
     ...(cfg.apiKeyFile ? ["--api-key-file", cfg.apiKeyFile] : []),
     ...artifactStoreArgs(cfg.artifactStore),
     // Owners append to the same audit DB and SIEM; the agent front alone runs scheduled exports.
@@ -111,6 +113,37 @@ function ownerArgs(cfg: ParsedDaemonCliConfig, nodeId: string): string[] {
     // Owners share the durable webhook, DLQ and graduated-read store; the key stays in its file or env.
     ...Object.entries(cfg.controlStore).flatMap(([flag, value]) => [`--${flag}`, value]),
   ];
+}
+
+/** Reads and validates the `--ca-bundle` PEM file; any missing or invalid bundle refuses to start. */
+export function readCaBundle(
+  path: string | undefined,
+): { ok: true; pem?: string } | { ok: false; error: string } {
+  if (!path) return { ok: true };
+  try {
+    const pem = readFileSync(path, "utf8");
+    parsePemCertificates(pem);
+    return { ok: true, pem };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `Invalid --ca-bundle: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+/** The signed Firecracker cohort and the `--ca-bundle` PEM; any bad file refuses to start. */
+function readStartupFiles(
+  cfg: ParsedDaemonCliConfig,
+):
+  | { ok: true; firecrackerProviderOptions?: FirecrackerLeaseProviderOptions; caBundlePem?: string }
+  | { ok: false; error: string } {
+  const ca = readCaBundle(cfg.caBundlePath);
+  if (!ca.ok) return ca;
+  const caBundlePem = ca.pem ? { caBundlePem: ca.pem } : {};
+  if (cfg.backend !== "firecracker") return { ok: true, ...caBundlePem };
+  const fc = loadFirecrackerProviderOptionsFromConfig(cfg);
+  return fc.ok ? { ok: true, firecrackerProviderOptions: fc.options, ...caBundlePem } : fc;
 }
 
 export function readSecretFromFileOrEnv(
@@ -238,15 +271,12 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     return 1;
   }
 
-  let firecrackerProviderOptions: FirecrackerLeaseProviderOptions | undefined;
-  if (cfg.backend === "firecracker") {
-    const fcLoaded = loadFirecrackerProviderOptionsFromConfig(cfg);
-    if (!fcLoaded.ok) {
-      console.error(fcLoaded.error);
-      return 1;
-    }
-    firecrackerProviderOptions = fcLoaded.options;
+  const files = readStartupFiles(cfg);
+  if (!files.ok) {
+    console.error(files.error);
+    return 1;
   }
+  const { firecrackerProviderOptions, caBundlePem } = files;
 
   let configuredApiKey: string | undefined;
   let configuredCapacityKey: string | undefined;
@@ -307,6 +337,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     },
     ...(firecrackerProviderOptions ? { firecrackerProviderOptions } : {}),
     ...(cfg.asyncReap ? { asyncReap: true } : {}),
+    ...(caBundlePem ? { caBundlePem } : {}),
     apiKeys: [
       {
         keyId: "default",
