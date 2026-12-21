@@ -108,6 +108,7 @@ export {
 export {
   type ExecuteGraduatedReadOptions,
   executeGraduatedRead,
+  type GraduatedReadAuthBinding,
   type GraduatedReadExecutionResult,
   type GraduatedReadPlan,
   type GraduatedReadPolicy,
@@ -121,6 +122,7 @@ export {
   qualifyGraduatedRead,
   verifyGraduatedReadPlanDigest,
 } from "./graduated-read.ts";
+export { buildGraduatedReadCookieHeader, normalizeGraduatedReadAuth } from "./graduated-read-cookies.ts";
 export { HandoffController } from "./handoff.ts";
 export { type LiveViewToken, LiveViewTokenStore } from "./live-tokens.ts";
 export {

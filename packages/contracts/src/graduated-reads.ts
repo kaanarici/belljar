@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
+import { isLoopbackHost } from "./http-security.ts";
 import {
   checkAllowedKeys,
   type DecodeResult,
@@ -29,6 +30,9 @@ export type GraduatedReadPredicate = Readonly<{
   equals?: Readonly<Record<string, string | number | boolean | null>>;
 }>;
 
+/** A saved browser profile whose cookies a plan may send, only to `cookieOrigins` (a subset of the allowlist). */
+export type GraduatedReadAuthBinding = Readonly<{ profileId: string; cookieOrigins: readonly string[] }>;
+
 export type GraduatedReadPolicy = Readonly<{
   /** Exact `http(s)://host[:port]` origins; `*`, paths and userinfo are refused. Private IPs stay blocked. */
   allowedOrigins: readonly string[];
@@ -40,13 +44,14 @@ export type GraduatedReadPolicy = Readonly<{
   timeoutMs?: number;
   /** Default 0 (redirects fail closed), at most 3. Hops stay in the allowlist; replay caps hops at 5. */
   maxRedirects?: number;
+  auth?: GraduatedReadAuthBinding;
 }>;
 
 /** A qualified plan's policy: every bound is resolved. */
 export type GraduatedReadPlanPolicy = Required<
   Pick<GraduatedReadPolicy, "maxResponseBytes" | "timeoutMs" | "maxRedirects">
 > &
-  Pick<GraduatedReadPolicy, "allowedOrigins" | "allowLoopbackOrigins">;
+  Pick<GraduatedReadPolicy, "allowedOrigins" | "allowLoopbackOrigins" | "auth">;
 
 export type GraduatedReadStep = Readonly<{
   seq: number;
@@ -111,6 +116,8 @@ export type GraduatedReadPlanSummary = Readonly<{
   hits: number;
   auditEveryN: number;
   allowedOrigins: readonly string[];
+  /** The bound profile when the plan is authenticated; cookies are never exposed. */
+  profileId?: string;
 }>;
 
 export type RegisterGraduatedReadRequest = Readonly<{ plan: GraduatedReadPlan; auditEveryN?: number }>;
@@ -173,15 +180,21 @@ const POLICY_KEYS = new Set([
   "maxResponseBytes",
   "timeoutMs",
   "maxRedirects",
+  "auth",
 ]);
+const AUTH_KEYS = new Set(["profileId", "cookieOrigins"]);
 const PREDICATE_KEYS = new Set(["requiredKeys", "nonEmptyArrayPath", "minArrayLength", "equals"]);
 const SCALAR_SHAPES = new Set(["null", "boolean", "number", "string", "unknown"]);
 
 export const isGraduatedReadPlanId = (value: unknown): value is string =>
   typeof value === "string" && PLAN_ID.test(value);
 
+const isLoopbackOrigin = (origin: string): boolean => {
+  const parsed = URL.parse(origin);
+  return parsed !== null && isLoopbackHost(parsed.hostname);
+};
 export const graduatedReadUsesLoopback = (plan: GraduatedReadPlan): boolean =>
-  (plan.policy.allowLoopbackOrigins?.length ?? 0) > 0;
+  (plan.policy.allowLoopbackOrigins?.length ?? 0) > 0 || plan.policy.allowedOrigins.some(isLoopbackOrigin);
 
 const digestOf = (body: Omit<GraduatedReadPlan, "planDigest">) =>
   createHash("sha256").update(canonicalWireJson(body)).digest("hex");
@@ -293,6 +306,18 @@ function policyProblem(raw: unknown): string | null {
   return isIntIn(raw.maxRedirects, 0, 3) ? null : "invalid_policy_maxRedirects";
 }
 
+/** Exact keys, a plan-id-shaped `profileId`, and 1..64 normalized cookie origins all inside `allowSet`. */
+function authProblem(raw: unknown, allowSet: ReadonlySet<string>): string | null {
+  if (raw === undefined) return null;
+  const bad = shapeProblem(raw, AUTH_KEYS, "policy_auth");
+  if (bad || !isPlainObject(raw)) return bad ?? "invalid_policy_auth";
+  if (!isGraduatedReadPlanId(raw.profileId)) return "invalid_policy_auth_profileId";
+  const origins = raw.cookieOrigins;
+  if (!isStrList(origins, 64, 2048) || !origins.length) return "invalid_policy_auth_origins";
+  const ok = origins.every((origin) => exactHttpOrigin(origin) === origin && allowSet.has(origin));
+  return ok ? null : "invalid_policy_auth_origins";
+}
+
 /** Strict, fail-closed plan decoder: exact keys at every level, bounded sizes, verified digest. */
 export function decodeGraduatedReadPlan(raw: unknown): DecodeResult<GraduatedReadPlan> {
   const bad = shapeProblem(raw, PLAN_KEYS, "plan");
@@ -314,19 +339,25 @@ export function decodeGraduatedReadPlan(raw: unknown): DecodeResult<GraduatedRea
   const policy = policyProblem(raw.policy);
   if (policy) return fail(policy);
   const plan = raw as unknown as GraduatedReadPlan;
-  const origins = [...plan.policy.allowedOrigins, ...(plan.policy.allowLoopbackOrigins ?? [])];
-  if (origins.length === 0) return fail("invalid_policy_origins");
   const allowSet = new Set<string>();
-  for (const origin of origins) {
+  for (const origin of plan.policy.allowedOrigins) {
     const normalized = exactHttpOrigin(origin);
-    if (!normalized) return fail("invalid_policy_origins");
+    if (!normalized || isLoopbackOrigin(normalized)) return fail("invalid_policy_origins");
     allowSet.add(normalized);
   }
+  for (const origin of plan.policy.allowLoopbackOrigins ?? []) {
+    const normalized = exactHttpOrigin(origin);
+    if (!normalized || !isLoopbackOrigin(normalized)) return fail("invalid_policy_origins");
+    allowSet.add(normalized);
+  }
+  if (allowSet.size === 0) return fail("invalid_policy_origins");
   for (const step of plan.steps) {
     if (!allowSet.has(step.origin) || !templateOriginMatches(step.urlTemplate, step.origin)) {
       return fail("invalid_step_url");
     }
   }
+  const auth = authProblem(plan.policy.auth, allowSet);
+  if (auth) return fail(auth);
   return verifyGraduatedReadPlanDigest(plan) ? { ok: true, value: plan } : fail("plan_digest_mismatch");
 }
 
@@ -402,6 +433,7 @@ export function summarizeGraduatedReadPlan(
     hits: state.hits,
     auditEveryN: state.auditEveryN,
     allowedOrigins: [...plan.policy.allowedOrigins, ...(plan.policy.allowLoopbackOrigins ?? [])],
+    ...(plan.policy.auth ? { profileId: plan.policy.auth.profileId } : {}),
   };
 }
 

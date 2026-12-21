@@ -385,7 +385,7 @@ export async function runOwner(params: {
   // The agent owns subscriptions. Preserve the manager's replay filtering and failure classification.
   server.manager.webhooks.emit = (_principal, event, leaseId) => {
     if (event === "lease.lost") record.lost = true;
-    if (event === "handoff.paused" || event === "handoff.resumed")
+    if (event === "handoff.paused" || event === "handoff.resumed" || event === "recording.ready")
       for (const bell of bells) bell.send({ t: "handoff", event, leaseId });
   };
 

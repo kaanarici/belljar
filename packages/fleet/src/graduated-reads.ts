@@ -2,6 +2,7 @@
 import { debuglog } from "node:util";
 import {
   decodeExecuteGraduatedRead,
+  decodeGraduatedReadPlan,
   decodeRegisterGraduatedRead,
   GRADUATED_READ_LIMITS,
   type GraduatedReadErrorCode,
@@ -17,6 +18,7 @@ import {
   summarizeGraduatedReadPlan,
 } from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
+import type { ControlStore, StoredGraduatedPlanRecord } from "@belljar/contracts/control-store";
 import type { AuthenticatedPrincipal } from "./node-client.ts";
 import { extractBearer, jsonResponse, readBodyCapped } from "./proxy.ts";
 
@@ -45,6 +47,7 @@ export interface FleetGraduatedReadServiceOptions {
   onTransportFailure?: (nodeId: string) => void;
   onTransportSuccess?: (nodeId: string) => void;
   auditService?: AuditService;
+  controlStore?: ControlStore;
 }
 
 type PlanEntry = {
@@ -97,15 +100,93 @@ export class FleetGraduatedReadService {
     refusedQuarantined: 0,
   };
   #cursor = 0;
+  #hydration?: Promise<void>;
 
   constructor(options: FleetGraduatedReadServiceOptions) {
     this.#options = options;
   }
 
+  /** Loads persisted plans into memory once; retries on a subsequent call if loading fails. */
+  hydrate(): Promise<void> {
+    const store = this.#options.controlStore;
+    if (!store) return Promise.resolve();
+    this.#hydration ??= store
+      .listGraduatedPlans()
+      .then((rows) => {
+        for (const row of rows) {
+          const entry = this.#toEntry(row);
+          if (!entry) continue;
+          const plans = this.#tenants.get(row.principalId) ?? new Map<string, PlanEntry>();
+          plans.set(row.planId, entry);
+          this.#tenants.set(row.principalId, plans);
+        }
+      })
+      .catch((error: unknown) => {
+        this.#hydration = undefined;
+        throw error;
+      });
+    return this.#hydration;
+  }
+
+  #toEntry(row: StoredGraduatedPlanRecord): PlanEntry | null {
+    try {
+      const decoded = decodeGraduatedReadPlan(JSON.parse(row.planJson));
+      const mismatch = decoded.ok
+        ? decoded.value.planId !== row.planId || decoded.value.planDigest !== row.planDigest
+        : false;
+      if (!decoded.ok || mismatch) {
+        const why = decoded.ok ? "metadata_mismatch" : decoded.reason;
+        log("graduated-reads: skipping corrupt stored plan %s: %s", row.planId, why);
+        return null;
+      }
+      return {
+        plan: decoded.value,
+        bytes: Buffer.byteLength(row.planJson, "utf8"),
+        auditEveryN: row.auditEveryN,
+        hits: row.hits,
+        ...(row.quarantineReason !== undefined ? { quarantineReason: row.quarantineReason } : {}),
+      };
+    } catch (error) {
+      log("graduated-reads: skipping corrupt stored plan %s: %s", row.planId, String(error));
+      return null;
+    }
+  }
+
+  async #refreshTenant(tenantId: string): Promise<Map<string, PlanEntry> | undefined> {
+    const store = this.#options.controlStore;
+    if (!store) return this.#tenants.get(tenantId);
+    const next = new Map<string, PlanEntry>();
+    for (const row of await store.listGraduatedPlans(tenantId)) {
+      const entry = this.#toEntry(row);
+      if (entry) next.set(row.planId, entry);
+    }
+    if (next.size > 0) this.#tenants.set(tenantId, next);
+    else this.#tenants.delete(tenantId);
+    return next.size > 0 ? next : undefined;
+  }
+
+  #forget(tenantId: string, planId: string): void {
+    const plans = this.#tenants.get(tenantId);
+    plans?.delete(planId);
+    if (plans?.size === 0) this.#tenants.delete(tenantId);
+  }
+
+  async #syncPlan(tenantId: string, planId: string): Promise<PlanEntry | undefined> {
+    const row = await this.#options.controlStore?.getGraduatedPlan(tenantId, planId);
+    const entry = row ? this.#toEntry(row) : null;
+    if (!entry) {
+      this.#forget(tenantId, planId);
+      return undefined;
+    }
+    const target = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
+    target.set(planId, entry);
+    this.#tenants.set(tenantId, target);
+    return entry;
+  }
+
   get counters(): Readonly<Counters> {
     return { ...this.#counters };
   }
-
   get totalPlans(): number {
     let total = 0;
     for (const plans of this.#tenants.values()) total += plans.size;
@@ -145,28 +226,37 @@ export class FleetGraduatedReadService {
       await discardBody(req, "unauthorized");
       return errorResponse(401, "unauthorized", requestId, { reason: "invalid_api_key" });
     }
+    const store = this.#options.controlStore;
+    if (store) await this.hydrate();
     const plans = this.#tenants.get(actor.principalId);
     switch (route.op) {
       case "list": {
-        const summaries = [...(plans?.values() ?? [])].map((e) => summarizeGraduatedReadPlan(e.plan, e));
+        const current = store ? await this.#refreshTenant(actor.principalId) : plans;
+        const summaries = [...(current?.values() ?? [])].map((e) => summarizeGraduatedReadPlan(e.plan, e));
         return jsonResponse(200, { plans: summaries }, requestId);
       }
       case "register":
         return this.#register(req, actor, requestId);
       case "execute": {
-        const entry = plans?.get(route.planId);
+        const entry = store
+          ? await this.#syncPlan(actor.principalId, route.planId)
+          : plans?.get(route.planId);
         if (!entry) {
           await discardBody(req, "not_found");
           return errorResponse(404, "graduated_read_not_found", requestId, { reason: "plan_not_found" });
         }
         return this.#execute(req, actor, bearer, entry, requestId);
       }
-      case "delete":
-        if (!plans?.delete(route.planId)) {
+      case "delete": {
+        const deleted = store
+          ? await store.deleteGraduatedPlan(actor.principalId, route.planId)
+          : Boolean(plans?.has(route.planId));
+        this.#forget(actor.principalId, route.planId);
+        if (!deleted) {
           return errorResponse(404, "graduated_read_not_found", requestId, { reason: "plan_not_found" });
         }
-        if (plans.size === 0) this.#tenants.delete(actor.principalId);
         return jsonResponse(200, { ok: true, deleted: true, planId: route.planId }, requestId);
+      }
       case "invalid_plan_id":
         return errorResponse(400, "bad_request", requestId, { reason: "invalid_planId" });
       default:
@@ -175,29 +265,29 @@ export class FleetGraduatedReadService {
   }
 
   async #readJson(req: Request, requestId: string): Promise<ParsedBody> {
+    const fail = (status: number, code: GraduatedReadErrorCode, reason: string): ParsedBody => ({
+      ok: false,
+      response: errorResponse(status, code, requestId, { reason }),
+    });
     const ct = req.headers.get("content-type") ?? "";
     if (!ct.toLowerCase().includes("application/json")) {
       await discardBody(req, "unsupported_media_type");
-      const response = errorResponse(415, "unsupported_media_type", requestId, {
-        reason: "expected_application_json",
-      });
-      return { ok: false, response };
+      return fail(415, "unsupported_media_type", "expected_application_json");
     }
     const read = await readBodyCapped(req, this.#options.maxBodyBytes);
-    if (!read.ok) {
-      return {
-        ok: false,
-        response: errorResponse(413, "payload_too_large", requestId, { reason: read.reason }),
-      };
-    }
+    if (!read.ok) return fail(413, "payload_too_large", read.reason);
     try {
       return { ok: true, value: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(read.bytes)) };
     } catch {
-      return {
-        ok: false,
-        response: errorResponse(400, "bad_request", requestId, { reason: "invalid_json" }),
-      };
+      return fail(400, "bad_request", "invalid_json");
     }
+  }
+
+  #conflict(requestId: string): Response {
+    return errorResponse(409, "graduated_read_conflict", requestId, {
+      reason: "plan_digest_conflict",
+      detail: "delete the plan before registering a requalified one",
+    });
   }
 
   async #register(req: Request, actor: AuthenticatedPrincipal, requestId: string): Promise<Response> {
@@ -207,23 +297,21 @@ export class FleetGraduatedReadService {
     const decoded = decodeRegisterGraduatedRead(body.value);
     if (!decoded.ok) return errorResponse(400, "bad_request", requestId, { reason: decoded.reason });
     const { plan, auditEveryN = 0 } = decoded.value;
-    const planBytes = Buffer.byteLength(JSON.stringify(plan), "utf8");
-    if (planBytes > GRADUATED_READ_LIMITS.maxPlanBytes) {
+    const planJson = JSON.stringify(plan);
+    const planBytes = Buffer.byteLength(planJson, "utf8");
+    if (planBytes > GRADUATED_READ_LIMITS.maxPlanBytes)
       return errorResponse(413, "payload_too_large", requestId, { reason: "plan_too_large" });
-    }
-    if (!this.#options.allowLoopback && graduatedReadUsesLoopback(plan)) {
+    if (!this.#options.allowLoopback && graduatedReadUsesLoopback(plan))
       return errorResponse(403, "forbidden", requestId, { reason: "loopback_origin_forbidden" });
-    }
-    const plans = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
+    const store = this.#options.controlStore;
+    const plans =
+      (store ? await this.#refreshTenant(tenantId) : this.#tenants.get(tenantId)) ??
+      new Map<string, PlanEntry>();
     const existing = plans.get(plan.planId);
     if (existing) {
-      if (existing.plan.planDigest === plan.planDigest) {
-        return jsonResponse(200, { plan: summarizeGraduatedReadPlan(existing.plan, existing) }, requestId);
-      }
-      return errorResponse(409, "graduated_read_conflict", requestId, {
-        reason: "plan_digest_conflict",
-        detail: "delete the plan before registering a requalified one",
-      });
+      return existing.plan.planDigest === plan.planDigest
+        ? jsonResponse(200, { plan: summarizeGraduatedReadPlan(existing.plan, existing) }, requestId)
+        : this.#conflict(requestId);
     }
     let tenantBytes = 0;
     for (const p of plans.values()) tenantBytes += p.bytes;
@@ -234,9 +322,27 @@ export class FleetGraduatedReadService {
     ) {
       return errorResponse(429, "quota_exceeded", requestId, { reason: "graduated_read_plan_quota" });
     }
+    const nowMs = Date.now();
+    if (store) {
+      const { planId, planDigest } = plan;
+      const base = { principalId: tenantId, planId, planJson, planDigest, auditEveryN, hits: 0 };
+      const saved = await store.saveGraduatedPlan({ ...base, createdAtMs: nowMs, updatedAtMs: nowMs });
+      if (!saved.inserted) {
+        const kept = this.#toEntry(saved.record);
+        if (kept) {
+          const fresh = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
+          fresh.set(planId, kept);
+          this.#tenants.set(tenantId, fresh);
+        }
+        return saved.record.planDigest === planDigest && kept
+          ? jsonResponse(200, { plan: summarizeGraduatedReadPlan(kept.plan, kept) }, requestId)
+          : this.#conflict(requestId);
+      }
+    }
     const entry: PlanEntry = { plan: structuredClone(plan), bytes: planBytes, auditEveryN, hits: 0 };
-    plans.set(plan.planId, entry);
-    this.#tenants.set(tenantId, plans);
+    const fresh = this.#tenants.get(tenantId) ?? new Map<string, PlanEntry>();
+    fresh.set(plan.planId, entry);
+    this.#tenants.set(tenantId, fresh);
     this.#counters.registered++;
     this.#options.auditService?.recordAsync({
       event: "graduated_read.registered",
@@ -292,51 +398,51 @@ export class FleetGraduatedReadService {
     return this.#settle(entry, actor, dispatched.result, requestId);
   }
 
-  #settle(
+  async #settle(
     entry: PlanEntry,
     actor: AuthenticatedPrincipal,
     result: GraduatedReadExecutionResult,
     requestId: string,
-  ): Response {
-    const credential = actor.credentialId ? { credentialId: actor.credentialId } : {};
+  ): Promise<Response> {
+    const store = this.#options.controlStore;
+    const base = {
+      principalId: actor.principalId,
+      ...(actor.credentialId ? { credentialId: actor.credentialId } : {}),
+      resourceId: entry.plan.planId,
+    };
+    const meta = { planDigest: entry.plan.planDigest, durationMs: result.durationMs };
     if (result.ok) {
-      entry.hits++;
+      if (store) {
+        const persisted = await store.recordGraduatedPlanHit(actor.principalId, entry.plan.planId);
+        if (persisted > 0) entry.hits = persisted;
+        else this.#forget(actor.principalId, entry.plan.planId);
+      } else {
+        entry.hits += 1;
+      }
       this.#counters.executedOk++;
       const auditRequested = entry.auditEveryN > 0 && entry.hits % entry.auditEveryN === 0;
       this.#options.auditService?.recordAsync({
+        ...base,
         event: "graduated_read.executed",
-        principalId: actor.principalId,
-        ...credential,
-        resourceId: entry.plan.planId,
         outcome: "ok",
-        meta: { planDigest: entry.plan.planDigest, durationMs: result.durationMs, auditRequested },
+        meta: { ...meta, auditRequested },
       });
       return jsonResponse(200, { ...result, auditRequested }, requestId);
     }
     if (result.quarantine) {
       entry.quarantineReason ??= result.reason;
+      if (store) await store.quarantineGraduatedPlan(actor.principalId, entry.plan.planId, result.reason);
       this.#counters.executedQuarantined++;
-      this.#options.auditService?.recordAsync({
-        event: "graduated_read.quarantined",
-        principalId: actor.principalId,
-        ...credential,
-        resourceId: entry.plan.planId,
-        outcome: "denied",
-        reason: result.reason,
-        meta: { planDigest: entry.plan.planDigest, durationMs: result.durationMs },
-      });
     } else {
       this.#counters.executedFailed++;
-      this.#options.auditService?.recordAsync({
-        event: "graduated_read.executed",
-        principalId: actor.principalId,
-        ...credential,
-        resourceId: entry.plan.planId,
-        outcome: "error",
-        reason: result.reason,
-        meta: { planDigest: entry.plan.planDigest, durationMs: result.durationMs },
-      });
     }
+    this.#options.auditService?.recordAsync({
+      ...base,
+      event: result.quarantine ? "graduated_read.quarantined" : "graduated_read.executed",
+      outcome: result.quarantine ? "denied" : "error",
+      reason: result.reason,
+      meta,
+    });
     const { status, code } = graduatedReadFailureStatus(result);
     return errorResponse(status, code, requestId, { reason: result.reason, detail: result.detail, result });
   }

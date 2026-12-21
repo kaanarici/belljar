@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { basename, dirname } from "node:path";
 import { ArtifactCli } from "@belljar/contracts";
 import { AuditCli } from "@belljar/contracts/audit";
+import { ControlStoreCli } from "@belljar/contracts/control-store";
 import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@belljar/sandbox";
 import { startAgent } from "./agent-front.ts";
 import { daemonUsage, type ParsedDaemonCliConfig, parseDaemonCliArgs } from "./daemon-options.ts";
@@ -107,6 +108,8 @@ function ownerArgs(cfg: ParsedDaemonCliConfig, nodeId: string): string[] {
     ...Object.entries(cfg.audit).flatMap(([flag, value]) =>
       flag === "audit-export-interval-ms" ? [] : [`--${flag}`, value],
     ),
+    // Owners share the durable webhook, DLQ and graduated-read store; the key stays in its file or env.
+    ...Object.entries(cfg.controlStore).flatMap(([flag, value]) => [`--${flag}`, value]),
   ];
 }
 
@@ -184,7 +187,7 @@ function announce(cfg: ParsedDaemonCliConfig, server: Announced): void {
   }
 }
 
-/** Opens the artifact store, then the audit log that exports into it. */
+/** Opens the artifact store, the audit log that exports into it, then the control store. */
 async function openStores(cfg: ParsedDaemonCliConfig) {
   const artifacts = openArtifactStore(cfg.artifactStore);
   if (!artifacts.ok) return artifacts;
@@ -196,7 +199,24 @@ async function openStores(cfg: ParsedDaemonCliConfig) {
     allowLoopbackWebhooks: cfg.allowAnyLoopback,
   });
   if (!audit.ok) return audit;
-  return { ok: true, nodeId, artifactStore: artifacts.store, audit: audit.service } as const;
+  const control = await ControlStoreCli.openStore(cfg.controlStore, process.env);
+  if (!control.ok) {
+    await audit.service.close();
+    return control;
+  }
+  const { store: controlStore } = control;
+  return { ok: true, nodeId, artifactStore: artifacts.store, audit: audit.service, controlStore } as const;
+}
+
+/** Session owners cannot serve a fleet router: router and capacity credentials are refused with `--owner-dir`. */
+function ownersWithFleetCredentials(cfg: ParsedDaemonCliConfig): boolean {
+  const env = process.env;
+  const fleet =
+    cfg.routerServiceTokenFile ||
+    env.BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN?.trim() ||
+    cfg.capacityKeyFile ||
+    env.BELLJAR_DAEMON_CAPACITY_KEY?.trim();
+  return Boolean(cfg.ownerDir && fleet);
 }
 
 export async function runDaemonMain(argv: readonly string[]): Promise<number> {
@@ -211,13 +231,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     return 1;
   }
   const cfg = parsed.config;
-  if (
-    cfg.ownerDir &&
-    (cfg.routerServiceTokenFile ||
-      process.env.BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN?.trim() ||
-      cfg.capacityKeyFile ||
-      process.env.BELLJAR_DAEMON_CAPACITY_KEY?.trim())
-  ) {
+  if (ownersWithFleetCredentials(cfg)) {
     console.error(
       "fleet_owners_unsupported: --owner-dir cannot be combined with fleet router credentials (--router-service-token-file, --capacity-key-file, or env equivalents)",
     );
@@ -274,7 +288,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     console.error(stores.error);
     return 1;
   }
-  const { nodeId, artifactStore, audit } = stores;
+  const { nodeId, artifactStore, audit, controlStore } = stores;
 
   let doneResolve!: () => void;
   const donePromise = new Promise<void>((resolve) => {
@@ -320,6 +334,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     ...(adminToken ? { adminTokens: [adminToken] } : {}),
     ...(cfg.journalDbPath ? { journalDbPath: cfg.journalDbPath } : {}),
     ...(artifactStore ? { artifactStore } : {}),
+    ...(controlStore ? { controlStore } : {}),
     ...(cfg.idleShutdownMs !== undefined
       ? {
           idleShutdownMs: cfg.idleShutdownMs,
@@ -347,6 +362,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     return 0;
   } finally {
     await audit.close();
+    await controlStore?.close();
   }
 }
 

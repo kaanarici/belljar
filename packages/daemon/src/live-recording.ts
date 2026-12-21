@@ -153,17 +153,22 @@ export async function handleRecordingRoute(
     throw new DaemonHttpError(405, "bad_request", "method_not_allowed");
   }
   const need = route.startsWith("POST ") ? "full" : "read";
-  const { runtime } = manager.access.authorizeLeaseFiles(leaseId, extractBearerToken(req), need);
+  const { managed, runtime } = manager.access.authorizeLeaseFiles(leaseId, extractBearerToken(req), need);
   if (route === "GET /export") return exportVideo(req, leaseId, manager, runtime, requestId);
+  let manifest: Contracts.RecordingManifest;
   try {
-    const manifest =
+    manifest =
       route === "POST /start"
         ? await runtime.startRecording(decodeStartOptions(await readBoundedJson(req, START_BODY_MAX_BYTES)))
         : route === "POST /stop"
           ? await runtime.stopRecording()
           : runtime.recordingManifest();
-    return makeJsonResponse(200, publicManifest(manifest), requestId);
   } catch (error) {
     throw httpError(error);
   }
+  // An empty recording has nothing to export. The header lets a fleet router forward the event too.
+  const ready = route === "POST /stop" && manifest.frameCount > 0;
+  if (ready) manager.webhooks.emit(managed.principalId, "recording.ready", leaseId);
+  const headers: Record<string, string> = ready ? { "x-belljar-recording-event": "recording.ready" } : {};
+  return makeJsonResponse(200, publicManifest(manifest), requestId, headers);
 }

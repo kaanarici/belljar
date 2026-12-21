@@ -29,6 +29,7 @@ import type { DaemonWebhooks } from "./webhooks.ts";
 
 const OWNER_BOOT_MS = 15_000;
 const HELLO_MS = 2_000;
+const BELL_EVENTS = new Set(["handoff.paused", "handoff.resumed", "recording.ready"]);
 
 export type Debug = (event: string, extra?: Record<string, unknown>) => void;
 
@@ -141,11 +142,9 @@ export class OwnerRegistry {
   all(): Owner[] {
     return [...this.owners.values()];
   }
-
   gone(leaseId: string): Tombstone["reason"] | undefined {
     return this.goneLeases.get(leaseId)?.reason;
   }
-
   hasReceipt(leaseId: string): boolean {
     return Boolean(this.goneLeases.get(leaseId)?.retirement);
   }
@@ -157,29 +156,23 @@ export class OwnerRegistry {
       throw new DaemonHttpError(404, "not_found", "lease_not_found");
     return record.retirement;
   }
-
   async recover(): Promise<void> {
     if (this.unreachable.size) await this.scan();
   }
-
   leaseUnavailable(leaseId: string): boolean {
     for (const rec of this.unreachable.values()) if (rec.leaseId === leaseId) return true;
     return false;
   }
-
   keyUnavailable(key: string): boolean {
     for (const rec of this.unreachable.values()) if (rec.createKey === key) return true;
     return false;
   }
-
   keyOwner(key: string): Owner | undefined {
     return this.byKey.get(key);
   }
-
   keyEnded(key: string): boolean {
     return Boolean(this.endedKeys.get(key));
   }
-
   keyPending(key: string): boolean {
     return this.pendingKeys.has(key);
   }
@@ -327,9 +320,14 @@ export class OwnerRegistry {
             msg.t === "handoff" &&
             rec.principalId &&
             rec.leaseId &&
-            (msg.event === "handoff.paused" || msg.event === "handoff.resumed")
+            typeof msg.event === "string" &&
+            BELL_EVENTS.has(msg.event)
           ) {
-            this.webhooks?.emit(rec.principalId, msg.event, rec.leaseId);
+            this.webhooks?.emit(
+              rec.principalId,
+              msg.event as "handoff.paused" | "handoff.resumed" | "recording.ready",
+              rec.leaseId,
+            );
           }
         }
       },

@@ -1,5 +1,6 @@
 import type { ArtifactStore } from "@belljar/contracts";
 import type { AuditService, AuditSqlClient } from "@belljar/contracts/audit";
+import type { ControlStore } from "@belljar/contracts/control-store";
 import type { CreateIntentStore, CreateIntentStoreOptions } from "./intent-rules.ts";
 import type { FleetNodeConfig } from "./placement.ts";
 import type { RouteTokenKeyring } from "./route-token.ts";
@@ -54,4 +55,8 @@ export interface FleetRouterOptions {
   postgresClient?: AuditSqlClient;
   /** Optional artifact store forwarded to the default `AuditService` for audit export. */
   artifactStore?: ArtifactStore;
+  /** Optional durable control store for webhooks, DLQ and graduated-read plans. */
+  controlStore?: ControlStore;
+  /** Optional 32-byte AES-256-GCM key forwarded when defaulting to `PostgresControlStore`. */
+  controlEncryptionKey?: Uint8Array;
 }

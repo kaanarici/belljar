@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isLoopbackHost, type WebhookOptions, WebhookRegistry } from "@belljar/contracts";
+import { debuglog } from "node:util";
+import { isLoopbackHost, type WebhookEvent, type WebhookOptions, WebhookRegistry } from "@belljar/contracts";
 import type { AuthenticatedPrincipal, PlaceResult } from "./node-client.ts";
 import { extractBearer, makeRouterError } from "./proxy.ts";
 
@@ -47,6 +48,8 @@ export class FleetWebhooks extends WebhookRegistry {
   private readonly policy: FleetWebhookOptions["webhookPolicy"];
   private readonly maxIntents: number;
   private readonly onLeaseEvent: FleetWebhookOptions["onLeaseEvent"];
+  private readonly hasControlStore: boolean;
+  private hydration?: Promise<number>;
   /** Intents dropped at the cap; `evictedLive` counts those whose terminal event can no longer fire. */
   evictions = 0;
   evictedLive = 0;
@@ -56,17 +59,40 @@ export class FleetWebhooks extends WebhookRegistry {
       allowLoopbackWebhooks: options.allowLoopbackWebhooks,
       webhookTimeoutMs: options.webhookTimeoutMs,
       onMutation: options.onMutation,
+      controlStore: options.controlStore,
+      dlqPollIntervalMs: options.dlqPollIntervalMs,
+      maxAttempts: options.maxAttempts,
+      retryBackoffMs: options.retryBackoffMs,
+      claimOwner: options.claimOwner,
     });
     this.policy = options.webhookPolicy;
     this.maxIntents = options.maxTrackedIntents ?? 4096;
     this.onLeaseEvent = options.onLeaseEvent;
+    this.hasControlStore = options.controlStore !== undefined;
+  }
+
+  override hydrate(): Promise<number> {
+    this.hydration ??= super.hydrate().catch((error: unknown) => {
+      this.hydration = undefined;
+      throw error;
+    });
+    return this.hydration;
+  }
+
+  override emit(principal: string, event: WebhookEvent, leaseId: string): void {
+    if (this.hasControlStore && !this.hydration) {
+      void this.hydrate().catch((error: unknown) => {
+        debuglog("belljar")(`webhooks: lazy hydrate failed: ${String(error)}`);
+      });
+    }
+    super.emit(principal, event, leaseId);
   }
 
   isTracked(handle: string): boolean {
     return this.owners.has(handle);
   }
 
-  route(
+  async route(
     req: Request,
     requestId: string,
     authenticate: (token: string | undefined) => AuthenticatedPrincipal | null,
@@ -74,8 +100,9 @@ export class FleetWebhooks extends WebhookRegistry {
     const actor = authenticate(extractBearer(req));
     if (!actor) return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
     const policy = this.policy?.(actor);
-    if (req.method === "POST" && !policy)
+    if (req.method === "POST" && new URL(req.url).pathname === "/v1/webhooks" && !policy)
       return makeRouterError(403, "forbidden", requestId, { reason: "webhook_egress_policy_required" });
+    if (this.hasControlStore) await this.hydrate();
     return this.handle(req, actor.principalId, requestId, policy ? webhookPermits(policy) : () => false);
   }
 
@@ -138,15 +165,25 @@ export class FleetWebhooks extends WebhookRegistry {
     });
   }
 
-  // Consume only the daemon's transition header. Never buffer or parse the op body.
+  observeResponse(principal: string, handle: string, response: Response): void {
+    if (response.ok && response.headers.get("x-belljar-recording-event") === "recording.ready") {
+      this.emit(principal, "recording.ready", handle);
+    }
+  }
+
+  // Consume only the daemon's transition headers. Never buffer or parse the response body.
   observeOps(handle: string, path: string, send: typeof fetch): typeof fetch {
     const owner = this.owners.get(handle);
-    if (!owner || owner.terminal || path !== "/ops") return send;
+    if (!owner || owner.terminal || (path !== "/ops" && path !== "/live/recording/stop")) return send;
     return (async (input: RequestInfo | URL, init?: RequestInit) => {
       const response = await send(input, init);
-      const event = response.headers.get("x-belljar-handoff-event");
-      if (response.ok && (event === "handoff.paused" || event === "handoff.resumed"))
-        this.emit(owner.principal, event, handle);
+      if (path === "/ops") {
+        const event = response.headers.get("x-belljar-handoff-event");
+        if (response.ok && (event === "handoff.paused" || event === "handoff.resumed"))
+          this.emit(owner.principal, event, handle);
+      } else {
+        this.observeResponse(owner.principal, handle, response);
+      }
       return response;
     }) as typeof fetch;
   }

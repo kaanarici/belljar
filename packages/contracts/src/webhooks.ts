@@ -1,31 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
+import {
+  type ControlStore,
+  type CreateWebhook,
+  WEBHOOK_EVENTS as events,
+  type RegisteredWebhook,
+  type StoredWebhookMeta,
+  type Webhook,
+  type WebhookEvent,
+  type WebhookPayload,
+} from "./control-store-types.ts";
 import { isLoopbackHost, readBoundedJson } from "./http-security.ts";
+import {
+  boundedDnsLookup,
+  DurableWebhookQueue,
+  handleDeadLetterRoute,
+  MemoryDeadLetters,
+} from "./webhook-dlq.ts";
 
-const events = ["lease.created", "lease.ended", "lease.lost", "handoff.paused", "handoff.resumed"] as const;
-export type WebhookEvent = (typeof events)[number];
-export interface CreateWebhook {
-  url: string;
-  events: readonly WebhookEvent[];
-  secret?: string;
-}
-export interface Webhook extends Omit<CreateWebhook, "secret"> {
-  id: string;
-  createdAtMs: number;
-}
-export interface RegisteredWebhook {
-  webhook: Webhook;
-  secret: string;
-}
-export interface WebhookPayload {
-  event: WebhookEvent;
-  deliveryId: string;
-  occurredAtMs: number;
-  leaseId: string;
-}
 export interface WebhookOptions {
   allowLoopbackWebhooks?: boolean;
   webhookTimeoutMs?: number;
@@ -34,6 +28,14 @@ export interface WebhookOptions {
     event: "webhook.created" | "webhook.deleted",
     info: { principalId: string; webhookId: string; url?: string },
   ) => void;
+  /** Persist subscriptions and deliveries; deliveries survive restarts and are claimed once across replicas. */
+  controlStore?: ControlStore;
+  /** Durable tuning: due-retry poll (250 ms), attempts before the DLQ (3), first retry delay, doubling (1 s). */
+  dlqPollIntervalMs?: number;
+  maxAttempts?: number;
+  retryBackoffMs?: number;
+  /** Replica identity recorded on claims (default a random UUID). */
+  claimOwner?: string;
 }
 /** A validated destination: `url` dials the pinned address literal, `authority` and `serverName` keep the name. */
 export interface ResolvedWebhookTarget {
@@ -139,6 +141,7 @@ function publicAddress(address: string) {
 export async function resolveSafeWebhookTarget(
   raw: string,
   allowLoopback: boolean,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<ResolvedWebhookTarget | undefined> {
   if (raw.length > 2048 || /[\s\\#]/.test(raw)) return;
   const target = URL.parse(raw);
@@ -146,7 +149,7 @@ export async function resolveSafeWebhookTarget(
   const host = target.hostname.replace(/^\[|\]$/g, "");
   const local = allowLoopback && isLoopbackHost(host);
   if (target.protocol !== "https:" && !(local && target.protocol === "http:")) return;
-  const addresses = isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
+  const addresses = isIP(host) ? [{ address: host }] : await boundedDnsLookup(host, options);
   if (
     !addresses.length ||
     !addresses.every(({ address }) => (local ? isLoopbackHost(address) : publicAddress(address)))
@@ -173,16 +176,20 @@ export interface SignedWebhookDelivery {
   readonly timeoutMs: number;
   readonly signal: AbortSignal;
   readonly fetch?: typeof globalThis.fetch;
+  /** HTTP attempts before throwing (default 3). */
+  readonly attempts?: number;
 }
 
 /**
- * POSTs a signed JSON body to the pinned address: 3 attempts with 100 ms / 200 ms backoff on network
- * errors, 408, 429 and 5xx; other non-2xx statuses throw at once. Returns quietly when `signal` aborts.
+ * POSTs a signed JSON body to the pinned address: `attempts` (default 3) tries with 100 ms, 200 ms, ...
+ * backoff on network errors, 408, 429 and 5xx; other non-2xx statuses throw at once. Returns quietly when
+ * `signal` aborts.
  */
 export async function deliverSignedWebhook(delivery: SignedWebhookDelivery): Promise<void> {
   const { target, secret, body, signal } = delivery;
   const send = delivery.fetch ?? fetch;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const last = Math.max(1, delivery.attempts ?? 3) - 1;
+  for (let attempt = 0; attempt <= last; attempt++) {
     if (attempt) {
       try {
         await delay(100 * 2 ** (attempt - 1), undefined, { signal });
@@ -215,13 +222,13 @@ export async function deliverSignedWebhook(delivery: SignedWebhookDelivery): Pro
       await response.body?.cancel();
     } catch (error) {
       if (signal.aborted) return;
-      if (attempt === 2) throw error;
+      if (attempt === last) throw error;
       continue;
     } finally {
       clearTimeout(timer);
     }
     if (response.ok) return;
-    if (attempt === 2 || (response.status < 500 && response.status !== 429 && response.status !== 408))
+    if (attempt === last || (response.status < 500 && response.status !== 429 && response.status !== 408))
       throw new Error(`webhook_rejected:${response.status}`);
   }
 }
@@ -244,10 +251,12 @@ const MAX_ACTIVE = 4;
 const MAX_ACTIVE_PER_TENANT = 1;
 const MAX_QUEUED_PER_TENANT = 32;
 const MAX_QUEUED = 4096;
+const metaToWebhook = ({ principalId: _p, ...webhook }: StoredWebhookMeta): Webhook => webhook;
 
 /**
- * Process-local. The registration pins an address for its lifetime, including every retry.
- * Deliveries queue per tenant and are pumped round-robin, so one slow tenant holds at most one slot.
+ * Without a `controlStore`, process-local: the registration pins an address for its lifetime, including every
+ * retry, and deliveries queue per tenant, pumped round-robin so one slow tenant holds at most one slot.
+ * With one, subscriptions and deliveries persist (see `DurableWebhookQueue`); call `hydrate()` at startup.
  */
 export class WebhookRegistry {
   private readonly tenants = new Map<string, Map<string, Subscription>>();
@@ -259,17 +268,69 @@ export class WebhookRegistry {
   private closed = false;
   private size = 0;
   private resolving = 0;
+  private readonly memoryDlq = new MemoryDeadLetters<Delivery>();
+  private readonly durable: DurableWebhookQueue | undefined;
+  private readonly known = new Set<string>();
+  private readonly targets = new Map<string, { url: string; target: ResolvedWebhookTarget }>();
   dropped = 0;
   failed = 0;
 
-  constructor(private readonly options: WebhookOptions = {}) {}
+  constructor(private readonly options: WebhookOptions = {}) {
+    const store = options.controlStore;
+    const timeoutMs = options.webhookTimeoutMs ?? 5000;
+    this.durable =
+      store &&
+      new DurableWebhookQueue(store, {
+        maxAttempts: Math.max(1, options.maxAttempts ?? 3),
+        retryBackoffMs: options.retryBackoffMs ?? 1000,
+        timeoutMs,
+        pollIntervalMs: options.dlqPollIntervalMs ?? 250,
+        claimOwner: options.claimOwner ?? randomUUID(),
+        onFailure: (kind) => (kind === "dropped" ? this.dropped++ : this.failed++),
+        send: async (hook, { deliveryId, event, payloadJson: body }, signal) => {
+          const cached = this.targets.get(hook.id);
+          let target = cached?.url === hook.url ? cached.target : undefined;
+          if (!target) {
+            // Resolved lazily, so one receiver's DNS outage never blocks startup; refusal dead-letters.
+            target = await resolveSafeWebhookTarget(hook.url, options.allowLoopbackWebhooks === true, {
+              signal,
+              timeoutMs,
+            }).catch((cause: unknown) => {
+              if (signal.aborted) return undefined;
+              return Promise.reject(new Error("webhook_resolution_failed", { cause }));
+            });
+            if (signal.aborted) return;
+            if (!target) throw new Error("webhook_destination_refused");
+            this.targets.set(hook.id, { url: hook.url, target });
+          }
+          const delivery = { target, secret: hook.secret, body, event, deliveryId, timeoutMs, signal };
+          await deliverSignedWebhook({ ...delivery, attempts: 1 });
+        },
+      });
+  }
 
   protected subscribed(principal: string) {
-    return this.tenants.has(principal);
+    return this.tenants.has(principal) || this.known.has(principal);
   }
 
   get outstanding() {
-    return this.queued + this.active.size;
+    return this.queued + this.active.size + (this.durable?.outstanding ?? 0);
+  }
+
+  /** Loads persisted subscription metadata and resumes pending deliveries. Returns the subscription count. */
+  async hydrate(): Promise<number> {
+    const hooks = (await this.options.controlStore?.listWebhookMetas()) ?? [];
+    for (const hook of hooks) this.known.add(hook.principalId);
+    this.durable?.kick();
+    return hooks.length;
+  }
+
+  private requeue(principal: string, job: Delivery) {
+    if (job.subscription.cancellation.signal.aborted || this.closed) return false;
+    this.queues.set(principal, [...(this.queues.get(principal) ?? []), job]);
+    this.queued++;
+    this.pump();
+    return true;
   }
 
   async handle(req: Request, principal: string, requestId: string, permits?: (url: URL) => boolean) {
@@ -277,27 +338,38 @@ export class WebhookRegistry {
     const headers = { "cache-control": "no-store", "x-request-id": requestId };
     const error = (status: number, code: string, reason: string) =>
       Response.json({ error: { code, reason, requestId } }, { status, headers });
+    const ops = this.durable?.deadLetterOps() ?? this.memoryDlq.ops((p, job) => this.requeue(p, job));
+    const dlq = await handleDeadLetterRoute(req, principal, headers, error, ops);
+    if (dlq) return dlq;
     const missing = () => error(404, "not_found", "webhook_not_found");
     const records = this.tenants.get(principal);
+    const store = this.options.controlStore;
     if (req.method === "DELETE") {
       const id = /^\/v1\/webhooks\/([^/]+)$/.exec(path)?.[1];
       const entry = id && records?.get(id);
-      if (!entry || !records) return missing();
-      records.delete(entry.webhook.id);
-      if (!records.size) this.tenants.delete(principal);
-      this.size--;
-      entry.cancellation.abort();
-      const queue = this.queues.get(principal) ?? [];
-      const kept = queue.filter((job) => job.subscription !== entry);
-      this.queued -= queue.length - kept.length;
-      if (kept.length) this.queues.set(principal, kept);
-      else this.queues.delete(principal);
-      this.options.onMutation?.("webhook.deleted", { principalId: principal, webhookId: entry.webhook.id });
+      if (!id || !(entry || (store && (await store.deleteWebhook(principal, id))))) return missing();
+      this.targets.delete(id);
+      if (entry && records) {
+        records.delete(id);
+        if (!records.size) this.tenants.delete(principal);
+        this.size--;
+        entry.cancellation.abort();
+        const queue = this.queues.get(principal) ?? [];
+        const kept = queue.filter((job) => job.subscription !== entry);
+        this.queued -= queue.length - kept.length;
+        if (kept.length) this.queues.set(principal, kept);
+        else this.queues.delete(principal);
+        this.memoryDlq.drop((e) => e.job.subscription === entry);
+      }
+      this.options.onMutation?.("webhook.deleted", { principalId: principal, webhookId: id });
       return new Response(null, { status: 204, headers });
     }
     if (path !== "/v1/webhooks") return missing();
-    if (req.method === "GET")
-      return Response.json({ webhooks: Array.from(records?.values() ?? [], (x) => x.webhook) }, { headers });
+    if (req.method === "GET") {
+      const live = Array.from(records?.values() ?? [], (x) => x.webhook);
+      const webhooks = store ? (await store.listWebhookMetas(principal)).map(metaToWebhook) : live;
+      return Response.json({ webhooks }, { headers });
+    }
     if (req.method !== "POST") return missing();
     if (req.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json")
       return error(415, "unsupported_media_type", "expected_application_json");
@@ -308,14 +380,20 @@ export class WebhookRegistry {
     if (!decoded.ok) return error(400, "bad_request", decoded.reason);
     const { url, events, secret = randomBytes(32).toString("hex") } = decoded.value;
     if (permits && !permits(new URL(url))) return error(403, "forbidden", "webhook_origin_forbidden");
-    const full = () =>
-      this.size >= MAX_WEBHOOKS || (this.tenants.get(principal)?.size ?? 0) >= MAX_WEBHOOKS_PER_TENANT;
+    const full = async () =>
+      store
+        ? (await store.listWebhookMetas(principal)).length >= MAX_WEBHOOKS_PER_TENANT ||
+          (await store.listWebhookMetas()).length >= MAX_WEBHOOKS
+        : this.size >= MAX_WEBHOOKS || (records?.size ?? 0) >= MAX_WEBHOOKS_PER_TENANT;
     const limited = () => error(429, "capacity_refused", "webhook_limit");
-    if (full() || this.resolving >= 32) return limited();
+    if ((await full()) || this.resolving >= 32) return limited();
     this.resolving++;
     let target: Subscription["target"] | undefined;
     try {
-      target = await resolveSafeWebhookTarget(url, this.options.allowLoopbackWebhooks === true);
+      target = await resolveSafeWebhookTarget(url, this.options.allowLoopbackWebhooks === true, {
+        signal: req.signal,
+        timeoutMs: this.options.webhookTimeoutMs ?? 5000,
+      });
     } catch {
       return error(400, "bad_request", "webhook_resolution_failed");
     } finally {
@@ -323,23 +401,31 @@ export class WebhookRegistry {
     }
     if (!target) return error(400, "bad_request", "webhook_destination_refused");
     if (this.closed || req.signal.aborted) return error(503, "service_unavailable", "webhooks_closed");
-    if (full()) return limited();
     const webhook = { id: randomUUID(), url, events, createdAtMs: Date.now() };
-    const tenant = this.tenants.get(principal) ?? new Map<string, Subscription>();
-    tenant.set(webhook.id, { webhook, secret, target, cancellation: new AbortController() });
-    this.tenants.set(principal, tenant);
-    this.size++;
+    if (store) {
+      const saved = await store.saveWebhookIfUnderQuota(
+        { ...webhook, principalId: principal, secret },
+        { maxPerTenant: MAX_WEBHOOKS_PER_TENANT, maxTotal: MAX_WEBHOOKS },
+      );
+      if (!saved) return limited();
+      this.targets.set(webhook.id, { url, target });
+      this.known.add(principal);
+    } else {
+      if (this.size >= MAX_WEBHOOKS || (this.tenants.get(principal)?.size ?? 0) >= MAX_WEBHOOKS_PER_TENANT)
+        return limited();
+      const tenant = this.tenants.get(principal) ?? new Map<string, Subscription>();
+      tenant.set(webhook.id, { webhook, secret, target, cancellation: new AbortController() });
+      this.tenants.set(principal, tenant);
+      this.size++;
+    }
     // Origin only: webhook paths and queries often carry the receiver's own secret (Slack, Teams).
-    const origin = new URL(url).origin;
-    this.options.onMutation?.("webhook.created", {
-      principalId: principal,
-      webhookId: webhook.id,
-      url: origin,
-    });
+    const info = { principalId: principal, webhookId: webhook.id, url: new URL(url).origin };
+    this.options.onMutation?.("webhook.created", info);
     return Response.json({ webhook, secret }, { status: 201, headers });
   }
 
   emit(principal: string, event: WebhookEvent, leaseId: string) {
+    if (this.durable) return this.closed ? undefined : this.durable.enqueue(principal, event, leaseId);
     const records = this.tenants.get(principal);
     if (!records) return;
     const occurredAtMs = Date.now();
@@ -379,8 +465,10 @@ export class WebhookRegistry {
       this.activeByTenant.set(principal, (this.activeByTenant.get(principal) ?? 0) + 1);
       const task = Promise.resolve()
         .then(() => deliver(job, this.options.webhookTimeoutMs ?? 5000))
-        .catch(() => {
-          if (!job.subscription.cancellation.signal.aborted) this.failed++;
+        .catch((error: unknown) => {
+          if (job.subscription.cancellation.signal.aborted) return;
+          this.failed++;
+          this.memoryDlq.fail(principal, job.subscription.webhook.id, job.payload, error, job);
         })
         .finally(() => {
           const left = (this.activeByTenant.get(principal) ?? 1) - 1;
@@ -400,7 +488,9 @@ export class WebhookRegistry {
     for (const records of this.tenants.values())
       for (const entry of records.values()) entry.cancellation.abort();
     this.tenants.clear();
+    this.memoryDlq.drop(() => true);
     this.size = 0;
+    await this.durable?.close();
     await Promise.all(this.active);
   }
 }

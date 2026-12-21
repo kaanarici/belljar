@@ -4,6 +4,7 @@ import { hostname as osHostname } from "node:os";
 import { debuglog } from "node:util";
 import { type AccessAuditLog, type CreateLease, WIRE_LIMITS } from "@belljar/contracts";
 import { AuditService, PostgresAuditStore } from "@belljar/contracts/audit";
+import { type ControlStore, PostgresControlStore } from "@belljar/contracts/control-store";
 import type { GraduatedReadTarget } from "./graduated-reads.ts";
 import { createIngressAuthenticator } from "./ingress-auth.ts";
 import type { CreateIntentStore } from "./intent-rules.ts";
@@ -70,6 +71,7 @@ export class FleetRouter {
   private readonly nodeIds: readonly string[];
   readonly auditService: AuditService;
   private readonly ownsAuditService: boolean;
+  readonly controlStore?: ControlStore;
   readonly webhooks: FleetWebhooks;
   constructor(options: FleetRouterOptions & FleetWebhookOptions) {
     assertNodeTransportSecurity(options.nodes, Boolean(options.allowInsecureNodeTransport));
@@ -112,8 +114,18 @@ export class FleetRouter {
       });
       this.ownsAuditService = true;
     }
+    if (options.controlStore) {
+      this.controlStore = options.controlStore;
+    } else if (options.postgresClient) {
+      this.controlStore = new PostgresControlStore({
+        client: options.postgresClient,
+        ...(options.controlEncryptionKey ? { encryptionKey: options.controlEncryptionKey } : {}),
+      });
+    }
     this.webhooks = new FleetWebhooks({
       ...options,
+      ...(this.controlStore ? { controlStore: this.controlStore } : {}),
+      claimOwner: options.claimOwner ?? this.routerId,
       onMutation: (event, info) => {
         this.auditService.recordAsync({
           event,
@@ -177,6 +189,15 @@ export class FleetRouter {
     if (this.closed) return;
     this.pool.startPolling();
     this.startReconciler();
+    if (this.controlStore) {
+      void this.webhooks.hydrate().catch((error: unknown) => {
+        debuglog("belljar")(`router: webhook hydrate failed: ${String(error)}`);
+      });
+    }
+  }
+
+  async ready(): Promise<void> {
+    if (this.controlStore) await this.webhooks.hydrate();
   }
 
   private startReconciler(): void {

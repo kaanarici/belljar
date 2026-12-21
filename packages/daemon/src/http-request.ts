@@ -18,6 +18,8 @@ import {
   type WireErrorCode,
 } from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
+import type { ControlStore } from "@belljar/contracts/control-store";
+import type { EncryptedProfileStore } from "@belljar/runtime";
 import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
 import type * as Leases from "./leases.ts";
 import { DaemonHttpError, getPreencodedJson } from "./ops.ts";
@@ -43,6 +45,10 @@ export interface DaemonHttpServerOptions {
   isBusy?: () => boolean;
   /** The agent front hands creates to session owners; its own server must never launch a browser. */
   refuseCreates?: boolean;
+  /** Durable graduated-read plans (webhooks get it through the lease manager). Never closed here. */
+  controlStore?: ControlStore;
+  /** Cookies for authenticated graduated reads; the same store backs lease profiles. */
+  profileStore?: EncryptedProfileStore;
 }
 
 export interface DaemonHttpServer {

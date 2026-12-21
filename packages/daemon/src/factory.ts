@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { accessSync, constants as fsConstants } from "node:fs";
 import { availableParallelism, totalmem } from "node:os";
+import { debuglog } from "node:util";
 import {
   type AccessAuditLog,
   type ArtifactStore,
@@ -11,6 +12,7 @@ import {
   type WebhookOptions,
 } from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
+import type { ControlStore } from "@belljar/contracts/control-store";
 import { LocalLeaseProvider, type LocalLeaseProviderOptions } from "@belljar/engine";
 import { type EncryptedProfileStore, sweepStaleRecordingDirs } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
@@ -62,6 +64,11 @@ export interface CreateDaemonOptions extends WebhookOptions {
    * When omitted an in-memory one is created (with `artifactStore` for export) and closed with the server.
    */
   auditService?: AuditService;
+  /**
+   * Durable webhooks, delivery queue and DLQ, and graduated-read plans (hits, quarantine). The caller owns
+   * it: `close()` stops using it but never closes it.
+   */
+  controlStore?: ControlStore;
   /** Pre-lease graduated-read store; one is created when omitted. */
   graduatedReads?: DaemonGraduatedReadStore;
   /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
@@ -235,6 +242,11 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     journal,
     allowLoopbackWebhooks: options.allowLoopbackWebhooks,
     webhookTimeoutMs: options.webhookTimeoutMs,
+    ...(options.controlStore ? { controlStore: options.controlStore } : {}),
+    ...(options.claimOwner ? { claimOwner: options.claimOwner } : {}),
+    ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
+    ...(options.retryBackoffMs !== undefined ? { retryBackoffMs: options.retryBackoffMs } : {}),
+    ...(options.dlqPollIntervalMs !== undefined ? { dlqPollIntervalMs: options.dlqPollIntervalMs } : {}),
     ...(options.defaultRenderProfile ? { defaultRenderProfile: options.defaultRenderProfile } : {}),
     ...(defaultUpstreamProxy ? { defaultUpstreamProxy } : {}),
     ...(options.drainGraceMs !== undefined ? { drainGraceMs: options.drainGraceMs } : {}),
@@ -247,6 +259,11 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.onMutation ? { onMutation: options.onMutation } : {}),
     audit: audit.audit,
   });
+  // Registry routes and `emit()` read the store directly; hydration only resumes due deliveries early.
+  if (options.controlStore)
+    void manager.webhooks
+      .hydrate()
+      .catch((error: unknown) => debuglog("belljar")("webhooks: hydrate failed: %s", String(error)));
 
   const server = createDaemonHttpServer({
     ...(options.hostname ? { hostname: options.hostname } : {}),
@@ -260,6 +277,8 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.idleShutdownMs !== undefined ? { idleShutdownMs: options.idleShutdownMs } : {}),
     ...(options.onIdleShutdown ? { onIdleShutdown: options.onIdleShutdown } : {}),
     ...(options.graduatedReads ? { graduatedReads: options.graduatedReads } : {}),
+    ...(options.controlStore ? { controlStore: options.controlStore } : {}),
+    ...(options.profileStore ? { profileStore: options.profileStore } : {}),
     allowLoopbackGraduatedReads: options.allowLoopbackGraduatedReads === true,
     ...(options.unix ? { unix: options.unix } : {}),
     ...(options.closeAfterResponse ? { closeAfterResponse: true } : {}),

@@ -90,6 +90,14 @@ export {
   readInternalReadyToken,
 } from "./control-auth.ts";
 export type {
+  CreateWebhook,
+  RegisteredWebhook,
+  Webhook,
+  WebhookDeadLetter,
+  WebhookEvent,
+  WebhookPayload,
+} from "./control-store-types.ts";
+export type {
   JavaScriptDialogDecision,
   JavaScriptDialogEvent,
   JavaScriptDialogInfo,
@@ -162,6 +170,7 @@ export {
   decodeRunGraduatedRead,
   type ExecuteGraduatedReadRequest,
   GRADUATED_READ_LIMITS,
+  type GraduatedReadAuthBinding,
   type GraduatedReadDeleteReply,
   type GraduatedReadErrorBody,
   type GraduatedReadErrorCode,
@@ -476,14 +485,9 @@ export {
   UnconfirmedProcessExitError,
 } from "./types.ts";
 export {
-  type CreateWebhook,
   decodeCreateWebhook,
-  type RegisteredWebhook,
   signWebhookPayload,
   verifyWebhookSignature,
-  type Webhook,
-  type WebhookEvent,
   type WebhookOptions,
-  type WebhookPayload,
   WebhookRegistry,
 } from "./webhooks.ts";

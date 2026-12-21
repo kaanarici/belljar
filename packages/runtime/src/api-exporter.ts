@@ -263,6 +263,8 @@ export interface ReplayApiOptions {
   timeoutMs?: number;
   /** Aborts the replay; it rejects with the signal's reason. */
   signal?: AbortSignal;
+  /** Re-computes the `Cookie` header for each hop (including same-origin redirects). */
+  cookieHeaderForUrl?: (url: URL) => string | undefined;
 }
 
 const DEFAULT_REPLAY_EGRESS: Contracts.EgressPolicy = { allowPublicInternet: true };
@@ -427,6 +429,11 @@ export async function replayApiEndpoint<T = unknown>(
     const validation = await resolveAndValidateTarget(target, policy, false);
     if (!validation.allowed) throw new EgressRefusedError(redactUrl(url.toString()), validation.reason);
     signal.throwIfAborted();
+    if (options.cookieHeaderForUrl) {
+      deleteHeader(headers, (k) => k === "cookie");
+      const cookie = options.cookieHeaderForUrl(url);
+      if (cookie) headers.cookie = cookie;
+    }
     res = await pinnedRequest(url, validation, method, headers, body, maxBytes, signal);
     const location = res.headers.location;
     if (res.status < 300 || res.status >= 400 || !location) break;
