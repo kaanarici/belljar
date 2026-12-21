@@ -159,9 +159,9 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
   },
   secrets: async (s, fx) => {
     const name = `pw_${s.lease.leaseId.slice(0, 8)}`;
-    fx.browser.registerSecret(name, "s3cret-value", { allowedOrigins: [fx.origin] });
+    await s.registerSecret(name, "s3cret-value", { allowedOrigins: [fx.origin] });
     await s.goto(`${fx.origin}/`);
-    return s.act({ op: "fill", target: "#name", secret: name }, { throwOnRefusal: true });
+    return s.fillSecret("#name", name, { throwOnRefusal: true });
   },
 };
 
@@ -351,7 +351,10 @@ describe("session capabilities match real behavior (real Chrome)", () => {
       // CLI and MCP narrow the same rules to what their commands and tools invoke, never past the SDK.
       if (!declaredCaps) throw new Error("no session reported capabilities");
       for (const surface of ["cli", "mcp"] as const) {
-        const narrowed = describeSessionCapabilities({ ...declaredCaps, surface });
+        const secretTripwire =
+          declaredCaps.features.secrets.supported ||
+          declaredCaps.features.secrets.reason !== "secret_tripwire_unwired";
+        const narrowed = describeSessionCapabilities({ ...declaredCaps, secretTripwire, surface });
         const overclaimed = SESSION_FEATURES.filter((f) => narrowed.features[f].supported && !working.has(f));
         expect(`${surface}: ${overclaimed.join(",")}`).toBe(`${surface}: `);
       }

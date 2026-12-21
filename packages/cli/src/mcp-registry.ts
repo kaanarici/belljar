@@ -20,6 +20,7 @@ import {
   type EgressPolicy,
   type ModelPort,
   type PageSnapshot,
+  type RegisterLeaseSecretRequest,
   RemoteLeaseProvider,
   type WebMcpToolDescriptor,
 } from "@belljar/sdk";
@@ -61,6 +62,8 @@ export interface McpHandlerOptions {
   defaultStealth?: SessionStealthOptions;
   /** Operator model for the browser_nl_* tools; they are not listed without one. */
   model?: ModelPort;
+  /** Operator-preloaded secrets registered onto each opened session before initial navigation. */
+  secrets?: readonly RegisterLeaseSecretRequest[];
   /** Receives server-initiated notifications (`notifications/tools/list_changed`). */
   onNotification?: (notification: McpNotification) => void;
 }
@@ -92,9 +95,16 @@ export function snapshotMeta(entry: SessionEntry, { url, title, snapshotId, node
   };
 }
 
-/** Only features some MCP tool can invoke read as supported (no `secrets`, raw CDP, ...). */
-export const mcpCapabilities = (session: BrowserSession): SessionCapabilities =>
-  describeSessionCapabilities({ ...session.capabilities(), surface: "mcp" });
+/** Only features some MCP tool can invoke read as supported (preserving wired secret tripwire state). */
+export const mcpCapabilities = (session: BrowserSession): SessionCapabilities => {
+  const caps = session.capabilities();
+  return describeSessionCapabilities({
+    ...caps,
+    secretTripwire:
+      caps.features.secrets.supported || caps.features.secrets.reason !== "secret_tripwire_unwired",
+    surface: "mcp",
+  });
+};
 
 export const expiresInMs = (entry: SessionEntry): number =>
   Math.max(0, entry.session.lease.deadlineMs - Date.now());
@@ -245,6 +255,12 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
     const session = await browser.open(openOptions);
     try {
       if (closing) throw new Tools.ToolError("MCP server is shutting down", "shutting_down");
+      if (options.secrets?.length) {
+        for (const secret of options.secrets) {
+          const { name, value, ...scope } = secret;
+          await session.registerSecret(name, value, scope);
+        }
+      }
       const nav = await session.goto(url, { waitUntil: "load", timeoutMs: 30_000 });
       const snap = await session.snapshot({ diff: false, interactive: args.bool("interactive") });
       if (closing) throw new Tools.ToolError("MCP server is shutting down", "shutting_down");

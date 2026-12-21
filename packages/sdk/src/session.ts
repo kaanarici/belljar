@@ -18,13 +18,20 @@ import type * as Endpoints from "./session-endpoints.ts";
 import { attachStickyFingerprint } from "./session-open.ts";
 import type { SessionHandoff, SessionOpsFacade } from "./session-ops.ts";
 import { type SearchSnapshotOptions, type SnapshotSearchMatch, searchSnapshot } from "./session-search.ts";
+import {
+  type FillSecretOptions,
+  fillSessionSecret,
+  fillSessionTotp,
+  type SessionSecretBackend,
+} from "./session-secrets.ts";
 
-export type { SearchSnapshotOptions, SnapshotSearchMatch };
+export type { FillSecretOptions, SearchSnapshotOptions, SnapshotSearchMatch };
 
 export interface SessionLineage {
   readonly forkMetadata?: Contracts.ForkSessionMetadata;
   readonly egressPolicy: Contracts.EgressPolicy;
   readonly secretTripwire?: boolean;
+  readonly secrets?: SessionSecretBackend;
   fork(
     parent: BrowserSession,
     count: number,
@@ -199,7 +206,43 @@ export class BrowserSession {
     return this.#actions.run(steps, options);
   }
 
-  /** With hooks registered, script page ops go through this session's hooked `goto`/`act`/`run`. */
+  registerSecret(
+    name: string,
+    value: string,
+    options: Contracts.RegisterSecretOptions,
+  ): Promise<Contracts.SecretHandle> {
+    this.#access.assertOpen();
+    if (!this.#lineage.secrets) throw new Error("Session secret backend unavailable");
+    return this.#lineage.secrets.register(name, value, options);
+  }
+  listSecrets(): Promise<Contracts.SecretHandle[]> {
+    this.#access.assertOpen();
+    return this.#lineage.secrets ? this.#lineage.secrets.list() : Promise.resolve([]);
+  }
+  deleteSecret(name: string): Promise<boolean> {
+    this.#access.assertOpen();
+    return this.#lineage.secrets ? this.#lineage.secrets.delete(name) : Promise.resolve(false);
+  }
+  fillSecret(
+    target: Contracts.ActionTarget,
+    secretName: string,
+    options?: FillSecretOptions,
+  ): Promise<Contracts.ActReceipt> {
+    return fillSessionSecret((s, o) => this.act(s, o), target, secretName, options);
+  }
+  fillTotp(
+    target: Contracts.ActionTarget,
+    secretName: string,
+    options?: FillSecretOptions,
+  ): Promise<Contracts.ActReceipt> {
+    return fillSessionTotp(
+      () => this.listSecrets(),
+      (s, o) => this.act(s, o),
+      target,
+      secretName,
+      options,
+    );
+  }
   script<T = unknown>(code: string, options?: Contracts.ScriptOptions): Promise<Contracts.ScriptResult<T>> {
     return this.#actions.script<T>(code, options);
   }
@@ -209,61 +252,38 @@ export class BrowserSession {
     this.#access.assertOpen();
     return this.#runtime.snapshot(options);
   }
-
-  /** Native JS dialogs (alert/confirm/prompt/beforeunload) auto-answered so far, oldest first. */
   async dialogs(): Promise<Contracts.JavaScriptDialogEvent[]> {
     this.#access.assertOpen();
     return this.#runtime.dialogs();
   }
-
-  /**
-   * How future dialogs are answered: `dismiss` (default), `accept`, a fixed `{ accept, promptText, once }`
-   * decision, or (local sessions only) a handler.
-   */
   async setDialogPolicy(
     policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
   ): Promise<void> {
     this.#access.assertOpen();
     await this.#runtime.setDialogPolicy(policy);
   }
-
-  /** Generation of an unspent one-shot dialog accept (`{ accept: true, once: true }`), or `null` when none is armed. */
   armedOneShotDialogGen(): number | null {
     return this.#runtime.armedOneShotDialogGen();
   }
-
-  /**
-   * Reverts the one-shot accept armed as `gen` to dismiss if it is still unspent, e.g. when a caller rejects
-   * an action before running it. A persistent or newer policy is never touched.
-   */
   expireOneShotDialog(gen: number): Promise<void> {
     this.#access.assertOpen();
     return this.#runtime.expireOneShotDialog(gen);
   }
-
-  /** The `Cookie` header the browser would send to `url` (httpOnly included). Local only. */
   cookieHeader(url: string): Promise<string | undefined> {
     return this.#runtime.cookieHeader(url);
   }
-
-  /** Page tabs in this lease; exactly one is `active` (the target every other call acts on). */
   async tabs(): Promise<Contracts.TabInfo[]> {
     this.#access.assertOpen();
     return this.#runtime.tabs();
   }
-
-  /** Opens and activates a tab; `url` is egress-enforced (throws `EgressRefusedError`, tab not kept). */
   async newTab(url?: string): Promise<Contracts.TabInfo> {
     await this.#actions.ready();
     return this.#runtime.openTab(url);
   }
-
   async switchTab(targetId: string): Promise<Contracts.TabInfo> {
     await this.#actions.ready();
     return this.#runtime.switchTab(targetId);
   }
-
-  /** Closes a tab; refuses the last one (`TabError` "last_tab"). */
   async closeTab(targetId: string): Promise<void> {
     await this.#actions.ready();
     return this.#runtime.closeTab(targetId);
@@ -361,31 +381,23 @@ export class BrowserSession {
     return this.#runtime.downloads();
   }
 
-  /** Files this session downloaded, each with bytes and SHA-256; same-name downloads stay separate. */
   async listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
     this.#access.assertOpen();
     return this.#runtime.listDownloads();
   }
-
-  /** One download (on-disk or unique suggested filename): its bytes, or with `destPath` the saved path. */
   async downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
     this.#access.assertOpen();
     return this.#runtime.downloadFile(filename, destPath);
   }
-
-  /** Stages bytes or a local file (up to 100 MiB) where `upload` steps can read it, at the receipt's `path`. */
   async uploadFile(filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt> {
     this.#access.assertOpen();
     return this.#runtime.uploadFile(filename, source);
   }
-
-  /** `Page.printToPDF` of the active tab, with its bytes, SHA-256 and page count. */
   async pdf(options?: Contracts.PdfOptions): Promise<Contracts.PdfResult & { data: Uint8Array }> {
     this.#access.assertOpen();
     const result = await this.#runtime.pdf(options);
     return { ...result, data: new Uint8Array(Buffer.from(result.dataBase64, "base64")) };
   }
-
   async screenshot(): Promise<Uint8Array> {
     this.#access.assertOpen();
     return this.#runtime.screenshot();
@@ -394,36 +406,27 @@ export class BrowserSession {
   startRecording(options?: Contracts.ScreencastRecordingOptions): Promise<Contracts.RecordingManifest> {
     return this.#runtime.startRecording(options);
   }
-
   stopRecording(): Promise<Contracts.RecordingManifest> {
     return this.#runtime.stopRecording();
   }
-
   exportRecording(destDir: string): Contracts.RecordingManifest {
     return this.#runtime.exportRecording(destDir);
   }
-
   recordingManifest(): Contracts.RecordingManifest {
     return this.#runtime.recordingManifest();
   }
-
-  /** Recording manifest with per-tab spans; works on remote sessions (daemon paths are blanked). */
   recordingStatus(): Promise<Contracts.RecordingManifest> {
     return this.#runtime.recordingStatus();
   }
-
-  /** H.264 MP4 of one tab (`tabId`) or the whole session at `destPath`, after `stopRecording()`. */
   exportRecordingVideo(
     destPath: string,
     options?: Contracts.RecordingVideoOptions,
   ): Promise<Contracts.RecordingVideoExport> {
     return this.#runtime.exportRecordingVideo(destPath, options);
   }
-
   issueSignedReceipt(options: Runtime.IssueReceiptOptions): Promise<Contracts.SignedEvidenceReceipt> {
     return this.#runtime.issueSignedReceipt(options);
   }
-
   flightTrace(): Contracts.FlightTrace {
     return this.#runtime.flightTrace();
   }

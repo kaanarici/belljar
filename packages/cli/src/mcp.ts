@@ -1,5 +1,12 @@
 import { readSecretFile } from "@belljar/contracts";
-import { createBrowser, type ModelPort, modelFromEnv, validateRemoteEndpointUrl } from "@belljar/sdk";
+import {
+  createBrowser,
+  loadSecretManifest,
+  type ModelPort,
+  modelFromEnv,
+  type RegisterLeaseSecretRequest,
+  validateRemoteEndpointUrl,
+} from "@belljar/sdk";
 import { isLoopbackHostname, parseAllowList } from "./allow.ts";
 import * as Args from "./args.ts";
 import { parseCostBudget } from "./browse-semantic.ts";
@@ -7,6 +14,7 @@ import { fetchTool } from "./mcp-fetch.ts";
 import { fileTools, outputRoot } from "./mcp-files.ts";
 import { inspectAndHandoffTools, openTool, pageTools, sessionListTools } from "./mcp-page-tools.ts";
 import * as McpRegistry from "./mcp-registry.ts";
+import { secretTools } from "./mcp-secrets-tools.ts";
 import { type CancellableToolDef, semanticTools } from "./mcp-semantic.ts";
 import * as Tools from "./mcp-tools.ts";
 import * as McpTransport from "./mcp-transport.ts";
@@ -51,6 +59,7 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
     ...inspectAndHandoffTools(reg, options.allowDynamicMutations === true),
     ...sessionListTools(reg),
     ...fileTools(reg, outputRoot(options.outputDir)),
+    ...secretTools(reg),
     fetchTool(reg),
     ...semanticToolsFor(reg, options),
   ];
@@ -183,6 +192,10 @@ export const MCP_COMMAND: Args.CliCommandSpec = {
     ),
     endpoint: option("<url>", "Remote daemon or router instead of local Chrome (or BELLJAR_ENDPOINT)"),
     "api-key-file": option("<path>", "API key for --endpoint (or BELLJAR_API_KEY_FILE / BELLJAR_API_KEY)"),
+    "secrets-file": option(
+      "<path>",
+      "0600 JSON secret manifest (op://, env, literal) preloaded onto opened sessions (or BELLJAR_MCP_SECRETS_FILE)",
+    ),
     "max-sessions": option("<n>", `Concurrent session cap (default: ${McpRegistry.DEFAULT_MAX_SESSIONS})`),
     "output-dir": option(
       "<dir>",
@@ -221,6 +234,7 @@ export const mcpClientConfig = (forwardArgs: readonly string[]): Record<string, 
 const ARGV_SECRET_FLAGS = new Map([
   ["--auth-token", "--auth-token-file or BELLJAR_MCP_AUTH_TOKEN_FILE"],
   ["--api-key", "--api-key-file or BELLJAR_API_KEY_FILE"],
+  ["--secret", "--secrets-file or BELLJAR_MCP_SECRETS_FILE"],
 ]);
 
 export async function runMcpCommand(
@@ -279,6 +293,7 @@ export async function runMcpCommand(
   let endpoint: string | undefined;
   let apiKey: string | null = null;
   let model: ModelPort | null;
+  let secrets: RegisterLeaseSecretRequest[] | undefined;
   try {
     model = modelFromEnv(env, {
       ...Tools.opt("url", setting("model-url", undefined)),
@@ -297,6 +312,10 @@ export async function runMcpCommand(
       apiKey = readSecret("API key", setting("api-key-file", env.BELLJAR_API_KEY_FILE), env.BELLJAR_API_KEY);
       if (apiKey === null)
         throw new Error("--endpoint requires --api-key-file, BELLJAR_API_KEY_FILE, or BELLJAR_API_KEY");
+    }
+    const secretsFile = setting("secrets-file", env.BELLJAR_MCP_SECRETS_FILE);
+    if (secretsFile !== undefined) {
+      secrets = await loadSecretManifest(secretsFile, { env });
     }
   } catch (error) {
     return reject(Tools.errorMessage(error));
@@ -319,6 +338,7 @@ export async function runMcpCommand(
     ...(useHttp ? {} : { onNotification: (n) => process.stdout.write(`${JSON.stringify(n)}\n`) }),
     ...(remote ? { isRemote: true, createBrowser: () => createBrowser(remote) } : {}),
     ...(model ? { model } : {}),
+    ...(secrets?.length ? { secrets } : {}),
     ...Tools.opt("outputDir", setting("output-dir", env.BELLJAR_MCP_OUTPUT_DIR)),
     env,
   });

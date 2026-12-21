@@ -119,16 +119,25 @@ export class DaemonAudit {
   /** After an op settles: secret fills (by handle name) and any newly refused egress. */
   opSettled(lease: AuditedLease | undefined, request: OpRequest, reply: OpReply | undefined): void {
     if (!lease) return;
-    const value = reply?.value as { ok?: unknown; outcome?: unknown } | undefined;
+    const value = reply?.value as
+      | { ok?: unknown; outcome?: unknown; evidence?: { reason?: unknown } }
+      | undefined;
     for (const handleName of secretSteps(request)) {
-      const refused = value?.outcome === "secret_origin_refused";
+      const refused =
+        value?.outcome === "secret_origin_refused" || value?.evidence?.reason === "secret_origin_refused";
+      const reason =
+        typeof value?.evidence?.reason === "string"
+          ? value.evidence.reason
+          : typeof value?.outcome === "string"
+            ? value.outcome
+            : undefined;
       this.record({
         event: "secret.filled",
         principalId: lease.principalId,
         leaseId: lease.leaseId,
         resourceId: handleName,
         outcome: refused ? "denied" : value?.ok === true ? "ok" : "error",
-        ...(typeof value?.outcome === "string" ? { reason: value.outcome } : {}),
+        ...(reason ? { reason } : {}),
         meta: { handleName, op: request.op },
       });
     }

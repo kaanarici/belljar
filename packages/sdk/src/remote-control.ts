@@ -169,6 +169,7 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
   readonly generation: number;
   readonly capability: Contracts.ControlCapability;
   readonly role: Contracts.ControlRole;
+  readonly secretsSupported: boolean;
   readonly handle: string;
   readonly sessionGrant: Contracts.GrantWire;
   private readonly provider: RemoteTransport;
@@ -191,12 +192,14 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
     handle: string;
     sessionGrant: Contracts.GrantWire;
     initialMeta: Contracts.SessionMetaDelta;
+    secretsSupported?: boolean;
     provider: RemoteTransport;
   }) {
     this.leaseId = params.leaseId;
     this.generation = params.generation;
     this.capability = params.capability;
     this.role = params.role;
+    this.secretsSupported = params.secretsSupported === true;
     this.handle = params.handle;
     this.sessionGrant = params.sessionGrant;
     this.latestMeta = params.initialMeta;
@@ -284,7 +287,12 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
   /** `/v1/leases/{handle}{subPath}` on the lease's daemon with the session grant; non-2xx throws `RemoteHttpError`. */
   async leaseRequest(
     subPath: string,
-    init: { operation: string; method: "GET" | "POST"; headers?: Record<string, string>; body?: BodyInit },
+    init: {
+      operation: string;
+      method: "GET" | "POST" | "DELETE";
+      headers?: Record<string, string>;
+      body?: BodyInit;
+    },
   ): Promise<Response> {
     const origin = this.provider.baseOrigin;
     if (!origin) throw new UnsupportedRemoteOperationError(init.operation);
