@@ -108,6 +108,8 @@ export class LeaseReaper {
     Lease.closeCdpGateways(managed, WS_CLOSE_CODES.LEASE_ENDED, "lease_ended");
     managed.opLane.close();
     managed.runtime?.removeLiveViewers();
+    // Secrets go before the fence: nothing may fill or inject them once teardown has begun.
+    this.ctx.backend.leaseSecrets?.clear(managed.leaseId);
 
     // Await kernel-level egress fence confirmation (if async) BEFORE clearing managed.runtime
     // so any seal failure preserves the runtime handle in custody for subsequent retries!

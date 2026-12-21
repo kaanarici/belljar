@@ -6,6 +6,7 @@ import {
   ControlAuthError,
   EgressRefusedError,
   LeaseExpiredError,
+  SecretVaultError,
   StaleGenerationError,
   TabError,
 } from "@belljar/contracts";
@@ -90,6 +91,10 @@ export function mapRuntimeErrorToHttp(error: unknown): DaemonHttpError {
     return error.reason === "tab_not_found"
       ? new DaemonHttpError(404, "not_found", error.reason)
       : new DaemonHttpError(409, "bad_request", error.reason);
+  }
+  if (error instanceof SecretVaultError) {
+    // The code only: vault messages name the secret, and nothing about its value may reach the wire.
+    return new DaemonHttpError(400, "bad_request", error.code);
   }
   if (error instanceof ActionRefusalError) {
     return new DaemonHttpError(409, "bad_request", `action_refused:${error.reason}`);

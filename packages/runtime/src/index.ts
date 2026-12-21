@@ -179,6 +179,16 @@ export { sweepStaleRecordingDirs } from "./recording-temp.ts";
 export { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 export { executeSandboxedScript } from "./script.ts";
 export {
+  isOnePasswordRef,
+  loadSecretManifest,
+  ONEPASSWORD_DEFAULT_TIMEOUT_MS,
+  type ResolveOnePasswordOptions,
+  type ResolveSecretEntriesOptions,
+  resolveOnePasswordRef,
+  resolveSecretEntries,
+  type SecretManifestEntry,
+} from "./secret-loader.ts";
+export {
   createOpenAICompatibleModel,
   type ModelCompletionResult,
   type ModelMessage,

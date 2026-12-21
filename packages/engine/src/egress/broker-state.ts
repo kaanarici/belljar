@@ -6,6 +6,7 @@ import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { createEmptyResourceByteMap } from "@belljar/contracts";
 import { parsePemCertificates } from "@belljar/contracts/proxy";
+import { applyBlindInjectionsToHttpHeaders } from "./blind-injection.ts";
 import { SECRET_WEBSOCKET_BLOCKED } from "./broker-streams.ts";
 import {
   type ParsedProxyRouteRule,
@@ -17,6 +18,7 @@ import { type ProxyCandidates, resolveProxyChainForHost } from "./proxy-routing.
 import { BoundedRing } from "./ring.ts";
 import type { SecretVault } from "./secret-tripwire.ts";
 import { type ParsedTarget, redactHeaders, type resolveAndValidateTarget } from "./target-policy.ts";
+import { composeSecretVaults, type SecretVaultLike } from "./vault-compose.ts";
 
 const DEFAULT_STRIPPED_BYTES_ESTIMATE: Record<Contracts.StrippableResourceType, number> = {
   image: 85_000,
@@ -34,6 +36,10 @@ export interface ActiveBinding {
   readonly generation: number;
   readonly epoch: number;
   readonly policy: Contracts.EgressPolicy;
+  /** The lease's own secrets; dropped with the binding on `revoke()`. */
+  readonly secretVault?: SecretVaultLike;
+  /** Principal the lease runs for: principal-scoped blind injections only match it. */
+  readonly principalId?: string;
 }
 
 export interface ReceiptContext {
@@ -227,13 +233,31 @@ export class BrokerState {
     for (const listener of this.receiptListeners) listener(receipt);
   }
 
-  /** Active vault, or `undefined` when there is nothing to scan for. */
-  activeVault(): SecretVault | undefined {
-    return this.#secretVault && this.#secretVault.size > 0 ? this.#secretVault : undefined;
+  /** Provider and lease vaults together, or `undefined` when there is nothing to scan for. */
+  activeVault(): SecretVaultLike | undefined {
+    const vault = this.#vault();
+    return vault && vault.size > 0 ? vault : undefined;
   }
 
   scrub(text: string): string {
-    return this.#secretVault ? this.#secretVault.redact(text) : text;
+    return this.#vault()?.redact(text) ?? text;
+  }
+
+  /** Places matching blind-injected secrets on an outbound plain-HTTP header set (never on receipts). */
+  injectBlindSecrets(
+    binding: ActiveBinding,
+    headers: http.OutgoingHttpHeaders,
+    url: URL,
+    method: string,
+  ): void {
+    const entries = this.activeVault()?.resolveBlindInjections(url.href, method, binding.principalId);
+    if (entries?.length) applyBlindInjectionsToHttpHeaders(headers, url, method, entries);
+  }
+
+  #vault(): SecretVaultLike | undefined {
+    const provider = this.#secretVault;
+    const lease = this.binding?.secretVault;
+    return provider && lease ? composeSecretVaults(provider, lease) : (lease ?? provider);
   }
 
   scrubHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {

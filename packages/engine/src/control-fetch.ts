@@ -4,13 +4,16 @@ import { READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/con
 import { CdpConnectionClosedError } from "./cdp.ts";
 import { mapCdpResourceType, pushRefusal } from "./control-network.ts";
 import type { ControlState } from "./control-state.ts";
-import { parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
+import {
+  applyBlindInjectionsToFetchHeaders,
+  type FetchHeader,
+  fetchHeadersToRecord,
+} from "./egress/blind-injection.ts";
+import { type ParsedTarget, parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
 
 /** Headers a request hook may never set: routing, proxy credentials, and framing. */
 const HOOK_FORBIDDEN_HEADER =
   /^(?::.*|host|connection|content-length|transfer-encoding|keep-alive|upgrade|te|trailer|proxy-.*)$/i;
-
-type FetchHeader = { name: string; value: string };
 
 /** The Fetch gate reads policy and writes only receipts and the active tab's blocked-redirect fact. */
 type FetchState = Pick<
@@ -32,6 +35,7 @@ type FetchState = Pick<
   | "recordBlockedNavRedirect"
   | "leaseId"
   | "generation"
+  | "principalId"
   | "cdpReceipts"
   | "addUnsubscriber"
 >;
@@ -104,20 +108,41 @@ async function handleRequestStage(
     refuse("asset_stripped");
     return;
   }
-  const hook = ctx.requestHook;
-  if (!hook || !parsed) {
+  if (!parsed) {
     resolvePaused(ctx, sid, requestId, "Fetch.continueRequest");
     return;
   }
-  const validation = await resolveAndValidateTarget(parsed, ctx.egressPolicy, parsed.protocol === "https:");
-  if (!validation.allowed) {
-    refuse(validation.reason);
-    return;
+  let validated = false;
+  let hookHeaders: FetchHeader[] | undefined;
+  const hook = ctx.requestHook;
+  if (hook) {
+    const validation = await resolveAndValidateTarget(parsed, ctx.egressPolicy, parsed.protocol === "https:");
+    if (!validation.allowed) {
+      refuse(validation.reason);
+      return;
+    }
+    validated = true;
+    const outcome = await runRequestHook(ctx, sid, requestId, req, resourceType, hook, refuse);
+    if (!outcome) return;
+    hookHeaders = outcome.headers;
   }
+  await continueWithBlindSecrets(ctx, sid, requestId, req, parsed, { hookHeaders, validated, refuse });
+}
+
+/** Runs the hook on the page's own headers; returns how to continue, or null once it resolved the request. */
+async function runRequestHook(
+  ctx: FetchState,
+  sid: string,
+  requestId: string,
+  req: PausedRequest | undefined,
+  resourceType: Contracts.ResourceType,
+  hook: Contracts.RequestHookHandler,
+  refuse: (blockedReason: string) => void,
+): Promise<{ headers?: FetchHeader[] } | null> {
   let decision: Contracts.RequestHookDecision;
   try {
     decision = await hook({
-      url: rawUrl,
+      url: req?.url ?? "",
       method: req?.method ?? "GET",
       resourceType,
       headers: { ...req?.headers },
@@ -125,23 +150,19 @@ async function handleRequestStage(
   } catch {
     decision = { kind: "block", reason: "hook_error" };
   }
-  if (ctx.closed) return;
+  if (ctx.closed) return null;
   switch (decision.kind) {
     case "continue":
-      resolvePaused(ctx, sid, requestId, "Fetch.continueRequest");
-      return;
+      return {};
+    case "setHeaders":
+      return { headers: mergeHookHeaders(req?.headers ?? {}, decision.headers ?? {}) };
     case "block":
       refuse(decision.reason ? `hook_blocked: ${decision.reason}` : "hook_blocked");
-      return;
-    case "setHeaders":
-      resolvePaused(ctx, sid, requestId, "Fetch.continueRequest", {
-        headers: mergeHookHeaders(req?.headers ?? {}, decision.headers ?? {}),
-      });
-      return;
+      return null;
     case "fulfill": {
       if (!Number.isInteger(decision.status) || decision.status < 100 || decision.status > 599) {
         refuse("hook_invalid_fulfill_status");
-        return;
+        return null;
       }
       const responseHeaders = Object.entries(decision.headers ?? {})
         .filter(([name]) => !HOOK_FORBIDDEN_HEADER.test(name))
@@ -157,11 +178,52 @@ async function handleRequestStage(
         responseHeaders,
         body: body.toString("base64"),
       });
-      return;
+      return null;
     }
     default:
       refuse("hook_invalid_decision");
+      return null;
   }
+}
+
+/**
+ * Continues a request, placing matching blind-injected secrets on `https://` only (plain `http://` is
+ * injected by the broker, so Chrome never holds those). Egress/SSRF policy is checked before any secret
+ * is attached, and the hook above never sees one.
+ */
+async function continueWithBlindSecrets(
+  ctx: FetchState,
+  sid: string,
+  requestId: string,
+  req: PausedRequest | undefined,
+  parsed: ParsedTarget,
+  opts: { hookHeaders?: FetchHeader[]; validated: boolean; refuse: (blockedReason: string) => void },
+): Promise<void> {
+  const rawUrl = req?.url ?? "";
+  const method = req?.method ?? "GET";
+  const entries =
+    parsed.protocol === "https:"
+      ? (ctx.secretVault?.resolveBlindInjections(rawUrl, method, ctx.principalId) ?? [])
+      : [];
+  const injected =
+    entries.length > 0
+      ? applyBlindInjectionsToFetchHeaders(
+          opts.hookHeaders ? fetchHeadersToRecord(opts.hookHeaders) : { ...req?.headers },
+          new URL(rawUrl),
+          method,
+          entries,
+        )
+      : null;
+  if (injected && !opts.validated) {
+    const validation = await resolveAndValidateTarget(parsed, ctx.egressPolicy, true);
+    if (ctx.closed) return;
+    if (!validation.allowed) {
+      opts.refuse(validation.reason);
+      return;
+    }
+  }
+  const headers = injected ?? opts.hookHeaders;
+  resolvePaused(ctx, sid, requestId, "Fetch.continueRequest", headers ? { headers } : {});
 }
 
 /**

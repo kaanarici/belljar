@@ -385,8 +385,11 @@ export class LeaseCreator {
           await released(control);
           return;
         }
+        const secretVault = this.ctx.backend.leaseSecrets?.getVault(managed.leaseId);
         const runtime = new RuntimeSession(control, {
           ...(managed.humanize !== undefined ? { humanize: managed.humanize } : {}),
+          ...(secretVault ? { secretVault } : {}),
+          principalId: managed.principalId,
         });
         await runtime
           .enableDownloads()

@@ -143,7 +143,17 @@ function hostBackend(
     evictRetired: (olderThanMs, maxRetained) => provider.evictRetiredLeases(olderThanMs, maxRetained),
     close: () => provider.close(),
     ...(provider instanceof LocalLeaseProvider
-      ? { rotateLeaseProxy: provider.rotateLeaseProxy.bind(provider) }
+      ? {
+          rotateLeaseProxy: provider.rotateLeaseProxy.bind(provider),
+          leaseSecrets: {
+            getVault: (leaseId) => provider.getLeaseSecretVault(leaseId),
+            register: (leaseId, generation, request, principalId) =>
+              provider.registerLeaseSecret(leaseId, generation, request, principalId),
+            list: (leaseId, generation) => provider.listLeaseSecrets(leaseId, generation),
+            delete: (leaseId, generation, name) => provider.deleteLeaseSecret(leaseId, generation, name),
+            clear: (leaseId) => provider.clearLeaseSecrets(leaseId),
+          },
+        }
       : {}),
   };
 }

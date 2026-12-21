@@ -260,6 +260,7 @@ function forwardHttp(
     forwardHeaders[k] = v;
   }
   forwardHeaders.host = parsedUrl.host;
+  state.injectBlindSecrets(exchange.binding, forwardHeaders, parsedUrl, req.method ?? "GET");
 
   // Plain-HTTP forwarding has no failover: the first candidate for this host carries the request.
   const proxy = state.proxyCandidatesFor(exchange.ctx.target.hostname)[0] ?? null;
