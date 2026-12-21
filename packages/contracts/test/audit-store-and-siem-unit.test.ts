@@ -31,7 +31,7 @@ import {
   sanitizeAuditEventInput,
   verifyAuditChain,
   verifyAuditExportArchive,
-} from "../src/audit-index.ts";
+} from "../src/audit.ts";
 import {
   ArtifactHttp,
   type ArtifactStore,

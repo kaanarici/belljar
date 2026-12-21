@@ -5,7 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./audit": "./src/audit-index.ts"
+    "./audit": "./src/audit.ts"
   },
   "license": "Apache-2.0",
   "repository": {
