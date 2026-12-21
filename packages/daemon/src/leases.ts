@@ -59,6 +59,8 @@ export interface DaemonLeaseManagerOptions extends Contracts.WebhookOptions {
   maxReapQueueDepth?: number;
   /** Encrypted principal-bound profile store backing `profileId` on create and `/profile/save`. */
   profileStore?: EncryptedProfileStore;
+  /** Post-close download archive and persistent workspaces (`/v1/workspaces`, `CreateLease.workspaceId`). */
+  artifactStore?: Contracts.ArtifactStore;
   /** Optional default upstream proxy used to align remote persona geo/timezone/locale. */
   defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
   onLeaseAdmitted?: (leaseId: string) => void;
@@ -87,6 +89,7 @@ export class DaemonLeaseManager {
     this.nodeId = options.nodeId;
     this.bootId = options.bootId;
     this.ctx = new Lease.LeaseContext(options.backend, options.auth, options.journal, options.bootId);
+    this.ctx.artifactStore = options.artifactStore;
     this.webhooks = new DaemonWebhooks({
       allowLoopbackWebhooks: options.allowLoopbackWebhooks,
       webhookTimeoutMs: options.webhookTimeoutMs,
@@ -260,6 +263,10 @@ export class DaemonLeaseManager {
   /** Called only after confirmed provider teardown and journal retirement. */
   onLeaseRetired(callback: (leaseId: string) => void): void {
     this.webhooks.onRetired = callback;
+  }
+
+  get artifactStore(): Contracts.ArtifactStore | undefined {
+    return this.ctx.artifactStore;
   }
 
   activeLeaseCount(): number {

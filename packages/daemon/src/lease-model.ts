@@ -54,6 +54,8 @@ export interface ManagedLease {
   downloadDir?: string;
   /** Decrypted profile restored into the runtime before the lease reports ready. */
   pendingProfile?: LoadedProfile;
+  /** Persistent workspace whose files are staged into `uploads/` before the lease reports ready. */
+  readonly workspaceId?: string;
   ownerBootstrapGrantId?: string;
   attachedSessionGrantId?: string;
   attachedCapability?: Contracts.ControlCapability;
@@ -292,6 +294,8 @@ export class LeaseContext {
   journalClosed = false;
   drainPromise: Promise<DrainResult> | null = null;
   retiredEgressBytes = 0;
+  /** Archives downloads at lease close and backs `workspaceId` mounts. */
+  artifactStore?: Contracts.ArtifactStore;
   /** Called once per admitted lease (a session owner records which lease it holds). */
   onAdmitted?: (leaseId: string) => void;
   onRetired?: (leaseId: string) => void;

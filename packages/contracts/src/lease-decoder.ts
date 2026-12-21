@@ -1,3 +1,4 @@
+import { isValidWorkspaceId } from "./artifact-types.ts";
 import type { StrippableResourceType } from "./egress-policy.ts";
 import {
   type CreateLease,
@@ -41,6 +42,7 @@ const CREATE_LEASE_KEYS = new Set([
   "persona",
   "stealth",
   "humanize",
+  "workspaceId",
 ]);
 const RENDER_PROFILE_KEYS = new Set([
   "mode",
@@ -484,6 +486,10 @@ export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
     const eg = decodeCreateLeaseEgress(raw.egress);
     if (!eg.ok) return eg;
     out.egress = eg.value;
+  }
+  if (raw.workspaceId !== undefined) {
+    if (!isValidWorkspaceId(raw.workspaceId)) return fail("invalid_workspaceId");
+    out.workspaceId = raw.workspaceId;
   }
   return { ok: true, value: out };
 }

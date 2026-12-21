@@ -16,6 +16,37 @@ export {
   type HostAdmissionOptions,
   type HostAdmissionSnapshot,
 } from "./admission.ts";
+export { ArtifactCli, ArtifactHttp, type ArtifactStoreSettings } from "./artifact-http.ts";
+export {
+  type ArtifactStoreConfig,
+  createArtifactStore,
+  LocalArtifactStore,
+  MemoryArtifactStore,
+} from "./artifact-store.ts";
+export {
+  type ArchivedDownloadsIndex,
+  type ArchivedLeaseDownload,
+  ArtifactConflictError,
+  type ArtifactConflictReason,
+  type ArtifactListOptions,
+  type ArtifactListResult,
+  type ArtifactMeta,
+  type ArtifactObject,
+  type ArtifactPutOptions,
+  type ArtifactStore,
+  ArtifactStoreError,
+  isValidWorkspaceId,
+  type ListWorkspaceFilesReply,
+  leaseDownloadFileKey,
+  leaseDownloadIndexKey,
+  normalizeArtifactKey,
+  normalizeArtifactPrefix,
+  profileArtifactKey,
+  tenantArtifactPrefix,
+  type WorkspaceFileEntry,
+  workspaceFileKey,
+  workspaceFilesPrefix,
+} from "./artifact-types.ts";
 export {
   CATALOG_ERRORS,
   CATALOG_MIN_CLIENT_VERSION,
@@ -337,6 +368,17 @@ export {
   type SnapshotOptions,
   type StepReceipt,
 } from "./runtime.ts";
+export { S3ArtifactStore, type S3ArtifactStoreOptions } from "./s3-artifact-store.ts";
+export {
+  parseS3ListObjectsV2Xml,
+  type S3ListedObject,
+  type S3ListPage,
+  type S3Method,
+  type S3SignParams,
+  type S3SigV4Credentials,
+  sha256Hex,
+  signS3Request,
+} from "./s3-sigv4.ts";
 export { generateScopedTokenSecret, hashScopedToken, safeTokenHashEqual } from "./scoped-token.ts";
 export {
   type ExfilAttemptEvent,

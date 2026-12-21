@@ -39,6 +39,7 @@ function usage(): string {
     "  view <trace>            Render a .belljartrace or receipts JSON as a static HTML timeline",
     "  skill                   Print the Belljar agent skill (SKILL.md)",
     "  daemon status|stop      Inspect or stop the local daemon that browse auto-starts",
+    "  workspace <sub> <id>    Persistent files (ls, put, get, rm, delete) that browse open --workspace mounts",
     "",
     "Self-hosting:",
     "  daemon [options]        Run the single-host lease daemon",
@@ -382,6 +383,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDependencies =
   if (command === "mcp") return runMcpCommand(rest);
   if (command === "fetch") return (await import("./fetch-command.ts")).runFetchCommand(rest);
   if (command === "profile") return (await import("./profile-command.ts")).runProfileCommand(rest);
+  if (command === "workspace") return (await import("./workspace-command.ts")).runWorkspaceCommand(rest);
 
   const spec = LOCAL_COMMANDS[command];
   if (!spec) {

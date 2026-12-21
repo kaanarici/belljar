@@ -46,6 +46,8 @@ export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
    */
   uploadRoots?: readonly string[];
   profile?: OpenSessionProfileOptions;
+  /** Remote only: stage this persistent workspace's files in the lease's uploads dir before it is ready. */
+  workspaceId?: string;
 }
 
 export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
@@ -57,6 +59,39 @@ export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
   apiKey?: string;
   /** Optional fetch implementation override for remote transport (standard Web Fetch API). */
   fetch?: typeof globalThis.fetch;
+}
+
+const REMOTE_FORBIDDEN_LOCAL_KNOBS: ReadonlyArray<keyof LocalLeaseProviderOptions> = [
+  "executablePath",
+  "warmPoolSize",
+  "maxConcurrent",
+  "defaultSpkiPins",
+  "graphicsMode",
+  "displayMode",
+  "extraChromeArgs",
+  "controlTokenTtlMs",
+  "slotStartupTimeoutMs",
+  "admission",
+  "upstreamProxy",
+  "handleSignals",
+  "secretVault",
+  "onExfilAttempt",
+];
+
+/** The API key for `createBrowser({ endpoint })`; throws on a custom provider, local engine knobs or no key. */
+export function remoteApiKey(options: CreateBrowserOptions): string {
+  if (options.provider) {
+    throw new Error("createBrowser({ endpoint }) cannot be combined with a custom provider");
+  }
+  for (const knob of REMOTE_FORBIDDEN_LOCAL_KNOBS) {
+    if (options[knob] !== undefined) {
+      throw new Error(`createBrowser({ endpoint }) cannot be combined with local engine option "${knob}"`);
+    }
+  }
+  if (!options.apiKey || options.apiKey.trim().length === 0) {
+    throw new Error("createBrowser({ endpoint }) requires apiKey");
+  }
+  return options.apiKey;
 }
 
 /**

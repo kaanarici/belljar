@@ -2,6 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { ROUTER_ARTIFACT_OPTIONS, ROUTER_ARTIFACT_SECRET_FLAGS } from "./artifact-routes.ts";
 import { DEFAULT_INTENTS_DB_FILENAME } from "./intents.ts";
 import type { FleetNodeConfig } from "./placement.ts";
 import { MIN_ROUTE_SECRET_BYTES } from "./route-token.ts";
@@ -14,6 +15,7 @@ const FORBIDDEN_SECRET_FLAGS = new Set([
   "--node-service-token",
   "--admin-token",
   "--database-url",
+  ...ROUTER_ARTIFACT_SECRET_FLAGS,
 ]);
 export function routerUsage(): string {
   return [
@@ -43,6 +45,11 @@ export function routerUsage(): string {
     "  --insecure-node-transport            Allow plaintext http:// to non-loopback nodes",
     "  --webhook-allow-hosts <csv>          Exact HTTPS hosts[:port] for all tenants (env: BELLJAR_FLEET_WEBHOOK_ALLOW_HOSTS)",
     "  --webhook-allow-loopback             Permit loopback webhooks for all tenants (env: BELLJAR_FLEET_WEBHOOK_ALLOW_LOOPBACK)",
+    "  --artifact-store-dir <dir>           Serve workspaces and post-close downloads from a local dir shared",
+    "                                       with the daemons (env: BELLJAR_ARTIFACT_STORE_DIR)",
+    "  --artifact-store-s3-bucket <name>    ...or from a BYO S3/R2/MinIO bucket (env: BELLJAR_ARTIFACT_STORE_S3_BUCKET);",
+    "                                       also -region, -endpoint, -prefix, -sse, -kms-key-id, -access-key-file",
+    "                                       and -secret-key-file (or BELLJAR_ARTIFACT_STORE_S3_* env)",
     "  -h, --help                           Show this help text and exit",
   ].join("\n");
 }
@@ -134,7 +141,7 @@ export function readRouterFlags(argv: readonly string[]) {
     if (FORBIDDEN_SECRET_FLAGS.has(flagName)) {
       console.error(
         `Refusing secret on CLI argv (${flagName} is visible via ps). ` +
-          `Use ${flagName}-file or the corresponding BELLJAR_FLEET_* environment variable instead.`,
+          `Use ${flagName}-file or the corresponding BELLJAR_FLEET_* / BELLJAR_ARTIFACT_STORE_* environment variable instead.`,
       );
       return 1;
     }
@@ -167,6 +174,7 @@ export function readRouterFlags(argv: readonly string[]) {
         "webhook-allow-hosts": { type: "string" },
         "webhook-allow-loopback": { type: "boolean" },
         "insecure-node-transport": { type: "boolean" },
+        ...ROUTER_ARTIFACT_OPTIONS,
       },
     });
     values = parsed.values;

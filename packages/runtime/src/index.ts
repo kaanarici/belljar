@@ -132,6 +132,17 @@ export {
   renderLiveViewPage,
 } from "./live-view.ts";
 export {
+  ArtifactProfileStorage,
+  type AsyncProfileStorage,
+  deleteProfileAsync,
+  getProfileMetadataAsync,
+  loadProfileAsync,
+  type ProfileRecordCodec,
+  revokeProfileAsync,
+  type StoredProfileEnvelope,
+  saveProfileAsync,
+} from "./profile-artifact-storage.ts";
+export {
   FileProfileStorage,
   MemoryProfileStorage,
   ProfileAuthError,

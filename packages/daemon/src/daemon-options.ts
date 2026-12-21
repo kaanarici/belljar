@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 import { parseArgs } from "node:util";
+import { ArtifactCli, type ArtifactStoreSettings } from "@belljar/contracts";
 import type { FirecrackerEgressTransport } from "@belljar/sandbox";
+
+const {
+  OPTIONS: ARTIFACT_STORE_OPTIONS,
+  USAGE: ARTIFACT_STORE_USAGE,
+  readSettings: readArtifactStoreSettings,
+  refuseSecretArgv: refuseArtifactSecretArgv,
+} = ArtifactCli;
 
 function parseBoolEnv(env: Record<string, string | undefined>, name: string, fallback: boolean): boolean {
   const raw = env[name]?.trim().toLowerCase();
@@ -31,6 +39,8 @@ export interface ParsedDaemonCliConfig {
   /** Internal: run as the owner process for this slot. */
   ownerSlot?: string;
   publicOrigin?: string;
+  /** Non-secret `--artifact-store-*` settings; credentials are read from files/env at startup. */
+  artifactStore: ArtifactStoreSettings;
   firecracker?: {
     kernelPath?: string;
     rootfsPath?: string;
@@ -76,6 +86,7 @@ export function daemonUsage(): string {
     "  --allow-loopback-egress            Allow direct API key leases to request loopback egress origins",
     "                                     (default: disabled; env: BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS=1)",
     "  --async-reap                       Enable instant-revoke async background reap (env: BELLJAR_DAEMON_ASYNC_REAP=1)",
+    ...ARTIFACT_STORE_USAGE,
     "  --fc-manifest <path>               Signed Firecracker cohort manifest (env: BELLJAR_FC_MANIFEST)",
     "  --fc-manifest-key <path>           Ed25519 public key for manifest verification (env: BELLJAR_FC_MANIFEST_KEY)",
     "  --fc-kernel <path>                 Expected kernel path in manifest (env: BELLJAR_FC_KERNEL)",
@@ -143,6 +154,7 @@ const DAEMON_OPTIONS = {
   "fc-warm-chrome": { type: "boolean" },
   "fc-egress-transport": { type: "string" },
   "fc-netns-allow-ip-only-domain-policy": { type: "boolean" },
+  ...ARTIFACT_STORE_OPTIONS,
 } as const;
 function parseFirecrackerArgs(
   str: (key: string) => string | undefined,
@@ -223,6 +235,8 @@ export function parseDaemonCliArgs(
   argv: readonly string[],
   env: Record<string, string | undefined> = process.env,
 ): { ok: true; config: ParsedDaemonCliConfig } | { ok: false; error: string } {
+  const refused = refuseArtifactSecretArgv(argv);
+  if (refused) return { ok: false, error: refused };
   let values: Record<string, string | boolean | undefined>;
   try {
     const parsed = parseArgs({
@@ -331,6 +345,7 @@ export function parseDaemonCliArgs(
       warmPoolSize,
       allowAnyLoopback,
       asyncReap,
+      artifactStore: readArtifactStoreSettings(values, env),
       ...(backendRaw === "firecracker" ? { firecracker: fc.config } : {}),
     },
   };

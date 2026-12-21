@@ -29,6 +29,7 @@ import {
   refusedCreate,
   splitCreateProfile,
 } from "./http-request.ts";
+import { serveWorkspaceRoute } from "./lease-artifacts.ts";
 import { bindDirectory, listResponse } from "./lease-directory.ts";
 import type { DrainResult } from "./leases.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -145,6 +146,18 @@ async function serveNodeRequest(
   return makeErrorResponse(404, "not_found", requestId, { reason: "route_not_found" });
 }
 
+function serveWorkspaces(
+  req: Request,
+  url: URL,
+  { manager, auth }: DaemonHttpServerOptions,
+  requestId: string,
+  origin: string,
+) {
+  assertAllowedRequestOrigin(req, origin);
+  const principalId = auth.authenticateRequestActor(req)?.principalId;
+  return serveWorkspaceRoute(req, url.pathname, manager.artifactStore, principalId, requestId);
+}
+
 export type DaemonHttpOptions = DaemonHttpServerOptions & {
   graduatedReads?: DaemonGraduatedReadStore;
   allowLoopbackGraduatedReads?: boolean;
@@ -244,6 +257,8 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
       if (url.pathname.startsWith(EFFECTS_ROUTE)) {
         return await serveEffectRoute(req, url.pathname, auth, manager, requestId, origin);
       }
+      if (url.pathname.startsWith(`${HTTP_V1_ROUTES.workspaces}/`))
+        return await serveWorkspaces(req, url, options, requestId, origin);
       if (url.pathname.startsWith(`${HTTP_V1_ROUTES.leases}/`)) {
         return await serveLeaseRequest(req, srv, url, options, requestId, origin, toPublicWsOrigin);
       }

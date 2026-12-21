@@ -7,6 +7,7 @@ import {
   WS_CLOSE_CODES,
 } from "@belljar/contracts";
 import type { RuntimeSession } from "@belljar/runtime";
+import { archiveLeaseDownloads } from "./lease-artifacts.ts";
 import { removeLeaseFilesDir } from "./lease-files.ts";
 import * as Lease from "./lease-model.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -115,6 +116,10 @@ export class LeaseReaper {
     this.ctx.retiredEgressBytes += Lease.sumLeaseEgressBytes(managed.control);
     managed.runtime = undefined;
     managed.control = undefined;
+    // Fenced, so nothing new lands: copy completed downloads out before the files dir goes.
+    // Archive completed downloads into the configured ArtifactStore within a bounded deadline so a degraded
+    // remote store can never stall reap slots or keep browser processes alive indefinitely.
+    await raceDeadline(archiveLeaseDownloads(this.ctx.artifactStore, managed, runtime), Date.now() + 10_000);
     removeLeaseFilesDir(managed);
     return runtime;
   }

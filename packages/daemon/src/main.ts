@@ -3,11 +3,14 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
+import { ArtifactCli } from "@belljar/contracts";
 import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@belljar/sandbox";
 import { startAgent } from "./agent-front.ts";
 import { daemonUsage, type ParsedDaemonCliConfig, parseDaemonCliArgs } from "./daemon-options.ts";
 import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
 import { runOwner } from "./owner-process.ts";
+
+const { toArgv: artifactStoreArgs, open: openArtifactStore } = ArtifactCli;
 
 export { daemonUsage, type ParsedDaemonCliConfig, parseDaemonCliArgs };
 
@@ -96,6 +99,7 @@ function ownerArgs(cfg: ParsedDaemonCliConfig): string[] {
     ...(cfg.allowAnyLoopback ? ["--allow-loopback-egress"] : []),
     ...(cfg.asyncReap ? ["--async-reap"] : []),
     ...(cfg.apiKeyFile ? ["--api-key-file", cfg.apiKeyFile] : []),
+    ...artifactStoreArgs(cfg.artifactStore),
   ];
 }
 
@@ -237,6 +241,11 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     }
   }
   const capacityKey = configuredCapacityKey ?? `belljar_cap_${randomBytes(24).toString("base64url")}`;
+  const artifacts = openArtifactStore(cfg.artifactStore);
+  if (!artifacts.ok) {
+    console.error(artifacts.error);
+    return 1;
+  }
 
   let doneResolve!: () => void;
   const donePromise = new Promise<void>((resolve) => {
@@ -280,6 +289,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     capacityReaderKeys: [capacityKey],
     ...(adminToken ? { adminTokens: [adminToken] } : {}),
     ...(cfg.journalDbPath ? { journalDbPath: cfg.journalDbPath } : {}),
+    ...(artifacts.store ? { artifactStore: artifacts.store } : {}),
     ...(cfg.idleShutdownMs !== undefined
       ? {
           idleShutdownMs: cfg.idleShutdownMs,

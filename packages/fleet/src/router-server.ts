@@ -13,6 +13,7 @@ import {
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { Server } from "bun";
+import * as Artifacts from "./artifact-routes.ts";
 import { FleetGraduatedReadService } from "./graduated-reads.ts";
 import { createAdminAuthenticator, type IngressAuthOptions } from "./ingress-auth.ts";
 import { type DirectoryRouter, listDirectory } from "./lease-directory.ts";
@@ -73,7 +74,7 @@ export interface RouterCore extends DirectoryRouter {
   close(): Promise<void>;
 }
 
-export interface RouterServeOptions extends IngressAuthOptions {
+export interface RouterServeOptions extends IngressAuthOptions, Artifacts.ArtifactRouteOptions {
   hostname?: string;
   port?: number;
   publicOrigin?: string;
@@ -242,6 +243,8 @@ function leaseRoute(
       return router.webhooks.route(req, requestId, authenticateApiKey);
     if (req.method === "GET" && path === HTTP_V1_ROUTES.leases)
       return listDirectory(router, req, url, requestId, authenticateApiKey, fetchFn);
+    if (path.startsWith(`${HTTP_V1_ROUTES.workspaces}/`))
+      return Artifacts.serveFleetWorkspaceRoute(req, path, options, authenticateApiKey, requestId);
     const match = path.match(/^\/v1\/leases\/([^/]+)(\/.*)?$/);
     if (!match?.[1]) return makeRouterError(404, "not_found", requestId, { reason: "route_not_found" });
     let handle: string;
@@ -270,7 +273,7 @@ function leaseRoute(
         auditDeny("invalid_api_key", "unauthorized");
         return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
       }
-    } else if (subPath === "" && req.method === "GET") {
+    } else if (req.method === "GET" && /^(\/downloads(\/[^/]+)?|\/uploads)?$/.test(subPath)) {
       rawClientBearer = extractBearer(req);
       if (!rawClientBearer) {
         auditDeny("missing_credentials", "unauthorized");
@@ -315,6 +318,8 @@ function leaseRoute(
       fetch: router.webhooks?.observeOps(handle, subPath, fetchFn) ?? fetchFn,
       publicOrigin: pubOrigin,
     });
+    if (authenticatedActor && Artifacts.isLeaseDownloadRead(req.method, subPath))
+      return Artifacts.archivedFallback(response, options, authenticatedActor, routed, subPath, requestId);
     const deleted = req.method === "DELETE" && subPath === "";
     router.webhooks?.observed(handle, response, deleted, authenticatedActor, bootEpochChanged);
     if (deleted && response.ok) router.pool.recordEndedLease?.(routed.nodeId);
@@ -337,7 +342,6 @@ function handleIngressError(req: Request, path: string, requestId: string, error
     retryable: false,
   });
 }
-
 function createLeaseHandler(
   router: RouterCore,
   authenticateApiKey: (rawToken: string | undefined) => AuthenticatedPrincipal | null,
@@ -437,12 +441,10 @@ export function serveFleetRouter(
         }
 
         if (req.method === "POST" && path === HTTP_V1_ROUTES.adminDrain) {
-          if (!admin.enabled) {
+          if (!admin.enabled)
             return makeRouterError(403, "forbidden", requestId, { reason: "admin_drain_disabled" });
-          }
-          if (!admin.verify(extractBearer(req))) {
+          if (!admin.verify(extractBearer(req)))
             return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_admin_credential" });
-          }
           router.setDraining(true);
           return jsonResponse(202, { ok: true, state: "draining" }, requestId);
         }
@@ -453,9 +455,8 @@ export function serveFleetRouter(
         }
         if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
           const ok = await router.isHealthy();
-          const body: HealthReply = {
-            state: router.isDraining() ? "draining" : ok ? "accepting" : "unhealthy",
-          };
+          const state = router.isDraining() ? "draining" : ok ? "accepting" : "unhealthy";
+          const body: HealthReply = { state };
           return jsonResponse(ok ? 200 : 503, body, requestId);
         }
 
