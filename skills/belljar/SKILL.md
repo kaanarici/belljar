@@ -115,7 +115,7 @@ const decision = await session.withHumanControl(async ({ url, expiresAtMs }) =>
 if (decision === "resume") await session.snapshot();
 ```
 
-Only continue on `"resume"`. Stop the agent loop and close the session on cancellation, expiry or error. Cleanup returns the session to active only if the person sent no input; after any input it stays paused until a reviewed resume. Failed viewer revocation keeps it paused. `belljar browse handoff` only pauses; it does not open a viewer. `belljar browse resume` takes control back and prints a fresh snapshot: refs from before the handoff are stale. If a driver or person wrote and left without returning control, add `--reviewed` after you checked the page. `belljar browse stop` stops every writer at once, even while handed off. A watch view does not pause automation.
+Only continue on `"resume"`. After cancellation, expiry or an error the session stays paused and every action is refused with `controller_busy`: call `withHumanControl()` again, or close the session. Never resume it yourself. `belljar browse handoff` only pauses; it does not open a viewer. `belljar browse resume` takes control back and prints a fresh snapshot: refs from before the handoff are stale. If a driver or person wrote and left without returning control, add `--reviewed` after you checked the page. `belljar browse stop` stops every writer at once, even while handed off. A watch view does not pause automation.
 
 One writer at a time: SDK actions, a raw CDP owner socket and interactive live input share one writer turn. A driver or person who writes holds control until they return it or the session takes it back; the others get `controller_busy`, and an action carrying an older turn gets `stale_turn`.
 
@@ -137,7 +137,7 @@ Replay matches by role and name and fails closed when the page drifts. Inspect a
 { "mcpServers": { "belljar": { "command": "bun", "args": ["/abs/path/to/belljar/packages/cli/src/cli.ts", "mcp"] } } }
 ```
 
-Tools: `browser_open` (pass `allow`, optional `readOnly`), `browser_snapshot`, `browser_act`, `browser_dialog` (one-shot accept by default, `persist: true` to keep accepting, dismiss, or list handled dialogs), `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_yield` (human review), `browser_call` (discovered tools), `browser_sessions`, `browser_capabilities`, `browser_close`.
+Tools: `browser_open` (pass `allow`, optional `readOnly`), `browser_snapshot`, `browser_act`, `browser_dialog` (one-shot accept by default, `persist: true` to keep accepting, dismiss, or list handled dialogs), `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_yield` (human review: give the person `viewerUrl`; `resume` answers `waiting_for_person` until they press Return control there), `browser_call` (discovered tools), `browser_sessions`, `browser_capabilities`, `browser_close`.
 
 ## Playwright escape hatch
 

@@ -490,7 +490,7 @@ describe("Phase 2C SDK session.handleChallenge()", () => {
       },
     });
     expect(human.outcome).toBe("resolved_by_human");
-    expect(handoffCalls).toEqual(["pause", "resume"]);
+    expect(handoffCalls).toEqual(["pause", "pause", "resume"]);
     expect(session.challengeEvents().length).toBe(events.length);
     expect(events.map((e) => e.stage)).toEqual([
       "challenge.detected",

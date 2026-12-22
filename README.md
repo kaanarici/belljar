@@ -136,7 +136,11 @@ const decision = await session.withHumanControl(async ({ url, expiresAtMs }) =>
 if (decision === "resume") await session.snapshot();
 ```
 
-Belljar pauses agent input before sharing the view and revokes it before resuming. Only continue on an explicit `"resume"`. On cancellation, expiry or a review error the agent stays locked out: every action is refused with `controller_busy`. Call `withHumanControl()` again to continue, with whatever the person had typed still on the page, or close the session. A raw `openLiveView()` does not pause the agent.
+Belljar pauses agent input before sharing the view and revokes it before resuming. Only continue on an explicit `"resume"`. On cancellation, expiry or a review error the session stays paused on the server: every action is refused with `controller_busy`. Call `withHumanControl()` again to continue, with whatever the person had typed still on the page, or close the session.
+
+Give each reviewer their own link: people who share one share its control. This holds a model to the person's answer. It does not hold your own code: your callback speaks for the person, `handoff().resume(undefined, { reviewed: true })` overrides them, and code with the session's credentials can copy its login into a new session. Give a model actions or MCP tools, not the session itself.
+
+Over MCP there is no app in between, so the person decides on the page: `browser_yield` returns a link, and `resume` works only after they press **Return control** (**Resume** on a local session). A raw `openLiveView()` does not pause the agent.
 
 For a manual pause only, use `bun run belljar browse handoff`, then `bun run belljar browse resume`. Neither command creates a viewer. `resume` prints a fresh snapshot, needs `--reviewed` when a driver or person wrote without returning control, and `browse stop` halts every writer at once. SDK actions, raw CDP owners and interactive live input share one writer turn, so only one of them can act at a time.
 

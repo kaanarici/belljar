@@ -38,12 +38,6 @@ export interface HandoffEndpoint extends HandoffServer {
   readonly viewerUrl?: string;
 }
 
-const notApproved = () =>
-  new ActionRefusalError(
-    "controller_busy",
-    "The last review ended without approval: review again, or resume with { reviewed: true }",
-  );
-
 /** `attach()` result plus what a Playwright/Puppeteer client needs to connect. */
 export interface AttachedCdpController extends Contracts.AttachedController {
   readonly compatibility: Contracts.CdpCompatibilityMode;
@@ -170,19 +164,14 @@ export class SessionAccess {
       detect: (status) => control.detect(status),
       exportState: () => control.exportState(),
       importState: (state) => control.importState(state),
-      pause: (reason) => manual(() => control.pause(reason)),
+      pause: (reason, options) => manual(() => control.pause(reason, options)),
       resume: (state, options) =>
         manual(async () => {
-          if (this.#undecidedReview && options?.reviewed !== true) throw notApproved();
           const result = await control.resume(state, options);
           this.#undecidedReview = false;
           return result;
         }),
-      cancel: () =>
-        manual(async () => {
-          if (this.#undecidedReview) throw notApproved();
-          return control.cancel();
-        }),
+      cancel: () => manual(() => control.cancel()),
     };
   }
 
@@ -207,6 +196,7 @@ export class SessionAccess {
       await handoff.pause();
       paused = true;
       const view = await this.endpoints.openLiveView({ ...options, mode: "interactive" });
+      await handoff.pause("manual", { review: true });
       shown = true;
       const cancelled = Promise.withResolvers<"cancel">();
       const cancel = async () => cancelled.resolve("cancel");
@@ -243,8 +233,11 @@ export class SessionAccess {
 
   async openLiveView(options: Endpoints.OpenLiveViewOptions = {}): Promise<Endpoints.LiveViewEndpoint> {
     this.assertOpen();
-    if (options.mode === "interactive" && this.baton)
-      throw new ActionRefusalError("controller_busy", "An exclusive controller is attached");
+    if (options.mode === "interactive" && (this.baton || this.#undecidedReview))
+      throw new ActionRefusalError(
+        "controller_busy",
+        "A controller or an undecided review holds this session",
+      );
     return this.endpoints.openLiveView(options);
   }
 
@@ -257,7 +250,8 @@ export class SessionAccess {
     }
 
     this.assertOpen();
-    this.assertAvailable();
+    const undecided = this.#undecidedReview;
+    if (this.baton || !undecided) this.assertAvailable();
     const reason: Contracts.HandoffReason = options.reason ?? "manual";
     const handoff = this.runtime.handoff();
     const holder = {};
@@ -297,8 +291,9 @@ export class SessionAccess {
           return { profileSaved: true, profileMetadata };
         },
       });
+      await handoff.pause(reason, { review: true });
     } catch (error) {
-      if (paused && !this.closedReason)
+      if (paused && !undecided && !this.closedReason)
         await handoff
           .cancel()
           .catch(() => debuglog("belljar")("session-access: Handoff cancellation failed"));
@@ -310,8 +305,8 @@ export class SessionAccess {
       .waitForResolution()
       .then(async (result) => {
         if (!this.closedReason) {
-          if (result.status === "resumed") await handoff.resume();
-          else await handoff.cancel();
+          this.#undecidedReview = result.status !== "resumed";
+          if (result.status === "resumed") await handoff.resume(undefined, { reviewed: true });
         }
         return result;
       })

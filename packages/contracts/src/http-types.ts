@@ -392,7 +392,7 @@ export interface OpMap {
   exportApiSpec: Rpc<Record<string, never>, SessionState.ExportedApiSpec>;
   prepareReceipt: Rpc<ReceiptPrepareOptions, PreparedReceiptEvidence>;
   handoffDetect: Rpc<Record<string, never>, SessionState.HandoffDetection>;
-  handoffPause: Rpc<{ reason?: SessionState.HandoffReason }, HandoffPauseResult>;
+  handoffPause: Rpc<{ reason?: SessionState.HandoffReason; review?: boolean }, HandoffPauseResult>;
   handoffResume: Rpc<
     { updatedState?: SessionState.PortableSessionState; reviewed?: boolean },
     HandoffResumeResult

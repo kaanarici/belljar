@@ -237,7 +237,7 @@ function isStateCursor(value: unknown): boolean {
 }
 const OP_ALLOWED_ARGS: Partial<Record<OpName, ReadonlySet<string>>> = {
   prepareReceipt: new Set(["includeRecording", "settleTimeoutMs"]),
-  handoffPause: new Set(["reason"]),
+  handoffPause: new Set(["reason", "review"]),
   handoffResume: new Set(["updatedState", "reviewed"]),
   handoffImport: new Set(["state"]),
   controlEvaluateIsolated: new Set(["expression"]),
@@ -327,12 +327,10 @@ export function decodeOpRequest(
       if (Object.keys(args).length > 0) return fail(`unknown_field:${Object.keys(args)[0]}`);
       break;
     case "handoffPause":
-      if (
-        args.reason !== undefined &&
-        (typeof args.reason !== "string" || !LeaseDecoder.VALID_HANDOFF_REASONS.has(args.reason))
-      ) {
+      if (typeof args.reason === "string" && !LeaseDecoder.VALID_HANDOFF_REASONS.has(args.reason))
         return fail("invalid_handoff_reason");
-      }
+      if (args.reason !== undefined && typeof args.reason !== "string") return fail("invalid_handoff_reason");
+      if (args.review !== undefined && typeof args.review !== "boolean") return fail("invalid_review");
       break;
     case "handoffImport":
       if (!isPlainObject(args.state)) return fail("invalid_handoff_state");

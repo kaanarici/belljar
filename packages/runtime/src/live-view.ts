@@ -131,6 +131,14 @@ export interface LiveViewServer {
   close(): Promise<void>;
 }
 
+const json = (res: http.ServerResponse, status: number, body: unknown): void => {
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(JSON.stringify(body));
+};
+
+const deny = (res: http.ServerResponse, reason: string): void =>
+  json(res, 401, { error: "unauthorized", reason });
+
 function viewerAuthorization(
   options: LiveViewServerOptions,
   handle: NonNullable<ReturnType<typeof getGuardedControlBridge>>,
@@ -150,6 +158,58 @@ function viewerAuthorization(
 
   return authorize;
 }
+/** One input, or the person's return of control, from an interactive viewer. */
+async function handlePersonPost(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  options: LiveViewServerOptions,
+  handle: NonNullable<ReturnType<typeof getGuardedControlBridge>>,
+  isReturn: boolean,
+  authorize: () => ReturnType<LiveViewTokenStore["verify"]>,
+): Promise<void> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).byteLength;
+    if (size > LIVE_INPUT_MAX_BYTES) {
+      json(res, 413, { error: "payload_too_large" });
+      return;
+    }
+    chunks.push(chunk as Buffer);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    raw = null;
+  }
+  const recheck = authorize();
+  if (!recheck.ok) {
+    deny(res, recheck.reason);
+    return;
+  }
+  if (isReturn) {
+    try {
+      return json(res, 200, { ok: true, interval: handle.writers.returnControl(recheck.record.tokenId) });
+    } catch (error) {
+      if (!(error instanceof ActionRefusalError)) throw error;
+      return json(res, 409, { error: "return_failed", reason: error.reason });
+    }
+  }
+  const decoded = decodeLiveViewInput(raw);
+  if (!decoded.ok) {
+    json(res, 400, { error: "bad_request", reason: decoded.reason });
+    return;
+  }
+  const sent = await dispatchHumanInput(options.control, decoded.value, {
+    id: recheck.record.tokenId,
+    turn: liveInputTurn(raw),
+  }).catch((error: unknown) => (error instanceof ActionRefusalError ? error.reason : "input_failed"));
+  if (typeof sent === "string") return json(res, 409, { error: "input_failed", reason: sent });
+  json(res, 200, { ok: true, turn: sent.turn, humanInteractionSeq: options.onHumanInput?.() ?? 0 });
+  return;
+}
+
 function createViewerServer(
   options: LiveViewServerOptions,
   handle: NonNullable<ReturnType<typeof getGuardedControlBridge>>,
@@ -161,27 +221,31 @@ function createViewerServer(
     streamPath,
     framePath,
     inputPath,
-  }: Record<"pagePath" | "streamPath" | "framePath" | "inputPath", string>,
+    returnPath,
+  }: Record<"pagePath" | "streamPath" | "framePath" | "inputPath" | "returnPath", string>,
 ) {
   const { screencast } = handle;
   const minFrameIntervalMs = options.fps ? Math.round(1000 / options.fps) : 0;
-  const json = (res: http.ServerResponse, status: number, body: unknown): void => {
-    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
-    res.end(JSON.stringify(body));
-  };
-  const deny = (res: http.ServerResponse, reason: string): void =>
-    json(res, 401, { error: "unauthorized", reason });
   const authorize = viewerAuthorization(options, handle, tokenStore, isClosed);
   return http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     const path = parsedUrl.pathname;
-    if (path !== pagePath && path !== streamPath && path !== framePath && path !== inputPath) {
+    if (
+      path !== pagePath &&
+      path !== streamPath &&
+      path !== framePath &&
+      path !== inputPath &&
+      path !== returnPath
+    ) {
       json(res, 404, { error: "not_found" });
       return;
     }
-    const isInput = req.method === "POST" && path === inputPath;
+    const isInput = req.method === "POST" && (path === inputPath || path === returnPath);
     if (req.method !== "GET" && !isInput) {
-      res.writeHead(405, { "content-type": "application/json", allow: path === inputPath ? "POST" : "GET" });
+      res.writeHead(405, {
+        "content-type": "application/json",
+        allow: path === inputPath || path === returnPath ? "POST" : "GET",
+      });
       res.end(JSON.stringify({ error: "method_not_allowed" }));
       return;
     }
@@ -204,39 +268,9 @@ function createViewerServer(
         json(res, 403, { error: "forbidden", reason: "live_view_watch_only" });
         return;
       }
-      const chunks: Buffer[] = [];
-      let size = 0;
-      for await (const chunk of req) {
-        size += (chunk as Buffer).byteLength;
-        if (size > LIVE_INPUT_MAX_BYTES) {
-          json(res, 413, { error: "payload_too_large" });
-          return;
-        }
-        chunks.push(chunk as Buffer);
-      }
-      let raw: unknown;
-      try {
-        raw = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      } catch {
-        raw = null;
-      }
-      const decoded = decodeLiveViewInput(raw);
-      if (!decoded.ok) {
-        json(res, 400, { error: "bad_request", reason: decoded.reason });
-        return;
-      }
-      const recheck = authorize(rawToken);
-      if (!recheck.ok) {
-        deny(res, recheck.reason);
-        return;
-      }
-      const sent = await dispatchHumanInput(options.control, decoded.value, {
-        id: recheck.record.tokenId,
-        turn: liveInputTurn(raw),
-      }).catch((error: unknown) => (error instanceof ActionRefusalError ? error.reason : "input_failed"));
-      if (typeof sent === "string") return json(res, 409, { error: "input_failed", reason: sent });
-      json(res, 200, { ok: true, turn: sent.turn, humanInteractionSeq: options.onHumanInput?.() ?? 0 });
-      return;
+      return await handlePersonPost(req, res, options, handle, path === returnPath, () =>
+        authorize(rawToken),
+      );
     }
 
     if (path === framePath) {
@@ -273,7 +307,15 @@ function createViewerServer(
     });
     res.write(": connected\n\n");
     let viewer: LiveViewerHandle | undefined;
-    req.on("close", () => viewer?.remove());
+    const { tokenId, mode } = verified.record;
+    // As on a server: an interactive viewer's stream is that person's channel, and losing it leaves their writes held.
+    const dropChannel =
+      mode === "interactive" ? handle.writers.addChannel(tokenId, () => res.destroy()) : undefined;
+    req.on("close", () => {
+      viewer?.remove();
+      dropChannel?.();
+      if (dropChannel) handle.writers.release(tokenId);
+    });
     try {
       viewer = await joinLiveView(
         screencast,
@@ -304,8 +346,9 @@ export async function createLiveViewServer(options: LiveViewServerOptions): Prom
   const streamPath = `${pagePath}/stream`;
   const framePath = `${pagePath}/frame`;
   const inputPath = `${pagePath}/input`;
+  const returnPath = `${pagePath}/return`;
 
-  const paths = { pagePath, streamPath, framePath, inputPath };
+  const paths = { pagePath, streamPath, framePath, inputPath, returnPath };
   const server = createViewerServer(options, handle, tokenStore, viewers, () => closed, paths);
 
   server.on("upgrade", (_req, socket) => {

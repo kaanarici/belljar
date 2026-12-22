@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect } from "bun:test";
-import { describeSessionCapabilities } from "@belljar/contracts";
+import { ActionRefusalError, describeSessionCapabilities } from "@belljar/contracts";
 import { type BelljarBrowser, UnsupportedRemoteOperationError } from "@belljar/sdk";
 import { createMcpHandler } from "../src/mcp.ts";
 export const TREE = 'page "Fake"\n  button @e1 "Say \\"hi\\""\n  textbox @e2 "Email"';
@@ -32,6 +32,8 @@ export interface FakeControl {
   failOpen?: boolean;
   liveViewGate?: Promise<void>;
   liveViewCloseFails?: boolean;
+  /** Set by the fake once a page is shown: the person presses Return control (or Resume) on it. */
+  personReturns?: () => void;
 }
 type FakeOptions = {
   forms?: boolean;
@@ -182,24 +184,36 @@ export function harness(options: Parameters<typeof createMcpHandler>[0] = {}, fa
 
 function handoffTools(log: FakeLog, opts: FakeOptions, ctl: FakeControl, index: number) {
   let handoffState: "active" | "paused_for_human" = "active";
+  // As in the real writer gate: a shown page is the person's to give back.
+  let undecided = false;
+  const giveBack = () => {
+    if (undecided) throw new ActionRefusalError("controller_busy", "not_approved");
+    handoffState = "active";
+  };
   return {
     handoff: () => ({
       get state() {
         return handoffState;
       },
-      pause: async (reason = "manual") => {
-        log.handoffCalls.push(`pause:${reason}`);
+      pause: async (reason = "manual", options: { review?: boolean } = {}) => {
+        log.handoffCalls.push(options.review ? `review:${reason}` : `pause:${reason}`);
         handoffState = "paused_for_human";
+        if (options.review) {
+          undecided = true;
+          ctl.personReturns = () => {
+            undecided = false;
+          };
+        }
         return { state: handoffState };
       },
       resume: async () => {
         log.handoffCalls.push("resume");
-        handoffState = "active";
+        giveBack();
         return { state: "resumed" };
       },
       cancel: async () => {
         log.handoffCalls.push("cancel");
-        handoffState = "active";
+        giveBack();
         return { state: handoffState };
       },
     }),
@@ -210,6 +224,13 @@ function handoffTools(log: FakeLog, opts: FakeOptions, ctl: FakeControl, index: 
       handoffState = "paused_for_human";
       let closed = false;
       let status: "paused" | "resumed" | "cancelled" | "expired" = "paused";
+      undecided = true;
+      ctl.personReturns = () => {
+        undecided = false;
+        closed = true;
+        status = "resumed";
+        handoffState = "active";
+      };
       const baseUrl = `http://127.0.0.1:410${index}`;
       return {
         handoffId: `h_${index}`,
