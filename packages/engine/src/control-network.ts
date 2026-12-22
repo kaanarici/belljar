@@ -90,6 +90,7 @@ type NetworkState = Pick<
   ControlState,
   | "cdp"
   | "ownedSessions"
+  | "blankPopups"
   | "egressPolicy"
   | "inFlight"
   | "inFlightOverflow"
@@ -216,7 +217,9 @@ export function installNetworkListeners(ctx: NetworkState): void {
     };
   ctx.addUnsubscriber(
     ctx.cdp.on("Page.frameNavigated", (params, sid) => {
-      const frame = params.frame as { id?: string; parentId?: string } | undefined;
+      const frame = params.frame as { id?: string; parentId?: string; url?: string } | undefined;
+      // Only a load is reported here, whatever a script does to the address.
+      if (sid && frame && !frame.parentId && !frame.url?.startsWith("about:")) ctx.blankPopups.delete(sid);
       const at = ctx.ticket();
       if (frame?.id && !frame.parentId && sid === at.sessionId) ctx.setMainFrame(frame.id, at);
     }),

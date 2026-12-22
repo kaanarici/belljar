@@ -1,7 +1,7 @@
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { ActionRefusalError, EgressRefusedError, TabError } from "@belljar/contracts";
-import { resume } from "./control-frames.ts";
+import { type NewTab, resume } from "./control-frames.ts";
 import { pushRefusal } from "./control-network.ts";
 import type { CdpTargetInfo, ControlState, TabIdentitySeed } from "./control-state.ts";
 import { redactUrl } from "./egress.ts";
@@ -220,11 +220,11 @@ function prepareTab(
 export async function adoptOpenedTab(
   ctx: ControlState,
   sid: string,
-  targetId: string,
+  { targetId, byPage }: NewTab,
   waiting: boolean,
 ): Promise<void> {
   ctx.adoptTab(targetId, sid);
-  if (!ctx.earlierClosed) ctx.earlyTabs.add(targetId);
+  if (byPage && !ctx.earlierClosed) ctx.blankPopups.set(sid, targetId);
   const { rules, look } = prepareTab(ctx, sid, waiting);
   const looks = look.catch((error: unknown) => {
     debuglog("belljar")(`control-tabs: New tab keeps part of Chrome's own look: ${String(error)}`);
@@ -245,20 +245,24 @@ export async function adoptOpenedTab(
 }
 
 /**
- * Closes popups from before the guard that are still on their first, blank page. Those send through their opener's
- * connection, which cannot be put under the browser's own rules any more, and the opener's end when it closes.
+ * Closes popups from before the guard that have not been seen to load a page of their own, whatever their address says.
+ * Until they do, they send through their opener's connection, which cannot be put under the browser's own rules any
+ * more, and the opener's end when it closes.
  */
 export async function closeEarlierPopups(ctx: ControlState): Promise<void> {
-  if (ctx.earlyTabs.size === 0) return;
-  const { targetInfos } = await ctx.cdp.send<{ targetInfos: CdpTargetInfo[] }>("Target.getTargets");
-  for (const { targetId, openerId, url } of targetInfos) {
-    if (!ctx.earlyTabs.has(targetId) || !openerId || !/^(?:about:|$)/.test(url)) continue;
-    noteClosed(ctx, targetId, url);
-    // Leaves alone one that has just closed itself.
-    await closeTarget(ctx, targetId, openerId).catch((error: unknown) => {
-      if (ctx.tabSessions.has(targetId)) throw error;
-    });
+  for (const [sid, targetId] of ctx.blankPopups) {
+    if (!ctx.isOpen(sid)) continue;
+    noteClosed(ctx, targetId, "");
+    try {
+      // The session goes on in an empty tab when this is all that is left of it.
+      if ((await listTabs(ctx)).every((tab) => tab.targetId === targetId)) await openTab(ctx);
+      await closeTarget(ctx, targetId);
+    } catch (error) {
+      // One that has just closed itself needs nothing.
+      if (ctx.isOpen(sid)) throw error;
+    }
   }
+  ctx.blankPopups.clear();
 }
 
 function noteClosed(ctx: ControlState, targetId: string, url: string): void {

@@ -112,8 +112,10 @@ export class ControlState {
   readonly tabSessions = new Map<string, string>();
   /** Whether requests are guarded and nothing that began before that is left outside the rules. */
   earlierClosed = false;
-  /** Tabs that opened before that. */
-  readonly earlyTabs = new Set<string>();
+  /** Tabs opened by a page before that which have loaded no page of their own yet, by session. */
+  readonly blankPopups = new Map<string, string>();
+  /** The active tab's session once it is gone. */
+  #activeEnded: string | undefined;
   /** Tabs being put under this lease's rules, by target id; settles once each has everything a tab gets. */
   readonly openingTabs = new Map<string, Promise<unknown>>();
   readonly ownedSessions = new Set<string>();
@@ -315,7 +317,10 @@ export class ControlState {
 
   /** Forgets a detached tab or child session. The active tab's session is never dropped. */
   detachSession(sessionId: string): void {
-    if (sessionId === this.#sessionId) return;
+    if (sessionId === this.#sessionId) {
+      this.#activeEnded = sessionId;
+      return;
+    }
     for (const [targetId, sid] of this.tabSessions) if (sid === sessionId) this.tabSessions.delete(targetId);
     for (const set of [this.ownedSessions, this.childSessions, this.workerSessions, this.networkEnabled]) {
       set.delete(sessionId);
@@ -323,6 +328,12 @@ export class ControlState {
     for (const [key, frame] of this.frames)
       if (key === sessionId || frame.sessionId === sessionId) this.frames.delete(key);
     this.socketRules.delete(sessionId);
+    this.blankPopups.delete(sessionId);
+  }
+
+  /** Whether `sessionId` is a tab's and the tab is still there. */
+  isOpen(sessionId: string): boolean {
+    return this.ownedSessions.has(sessionId) && this.#activeEnded !== sessionId;
   }
 
   /** Clears the active tab's last document and blocked redirect, and pins the navigation to this tab. */

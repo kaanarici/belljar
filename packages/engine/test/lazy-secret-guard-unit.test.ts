@@ -28,6 +28,7 @@ async function fakeControl(
   const workers = new Map<string, string>();
   /** Tabs a page opened, by target id, with their address. */
   const popups = new Map<string, string>();
+  let openerGone = false;
   const closed = new Set<string>();
   const reply = (msg: Sent): Record<string, unknown> | undefined => {
     switch (msg.method) {
@@ -41,7 +42,7 @@ async function fakeControl(
           targetId,
           type: "page",
           url,
-          openerId: "main",
+          ...(openerGone ? {} : { openerId: "main" }),
         }));
         const targets = [
           ...list,
@@ -117,6 +118,9 @@ async function fakeControl(
     sent,
     workers,
     popups,
+    openerLeft: () => {
+      openerGone = true;
+    },
     of,
     hold: (method: string) => holding.add(method),
     ignore: (sessionId: string) => ignored.add(sessionId),
@@ -537,23 +541,94 @@ describe("a tab that a page opens", () => {
     expect(t.socketRules().map((m) => m.sessionId)).toContain("popup-session");
   });
 
-  test("a late guard closes a popup still on its first, blank page, and no other", async () => {
+  test("a late guard closes a popup that has loaded no page of its own, whatever its address says, and no other", async () => {
     const vault = new SecretVault();
     const t = await fakeControl({ vault, stripResourceTypes: ["image"] });
-    t.popups.set("blank", "about:blank").set("loaded", "https://login.example.org/popup");
-    for (const id of ["blank", "loaded"]) t.emit("Target.attachedToTarget", tab(id));
-    await flush();
+    const navigated = (id: string, url: string) =>
+      t.emit("Page.frameNavigated", { frame: { id, url } }, `${id}-session`);
+    // The first has written its own address with history.replaceState, which Chrome does not report as a load.
+    for (const id of ["disguised", "blank", "loaded", "returned"]) {
+      t.popups.set(id, id === "blank" ? "about:blank" : `https://login.example.org/${id}`);
+      t.emit("Target.attachedToTarget", tab(id));
+      await flush();
+      navigated(id, "about:blank");
+    }
+    navigated("loaded", "https://login.example.org/loaded");
+    navigated("returned", "https://login.example.org/returned");
+    navigated("returned", "about:blank");
+    // Chrome no longer says who opened them once that page is gone.
+    t.openerLeft();
     vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
     await t.control.ensureSecretGuardsArmed();
-    expect(t.of("Target.closeTarget").map((m) => m.params?.targetId)).toEqual(["blank"]);
-    expect(t.control.networkReceipts().map((r) => r.blockedReason)).toEqual(["new_tab_closed"]);
+    const closed = () => t.of("Target.closeTarget").map((m) => m.params?.targetId);
+    expect(closed()).toEqual(["disguised", "blank"]);
+    expect(t.control.networkReceipts().map((r) => r.blockedReason)).toEqual([
+      "new_tab_closed",
+      "new_tab_closed",
+    ]);
     // One that opens from now on sends through a connection under the browser's rules.
     t.popups.set("later", "about:blank");
     t.emit("Target.attachedToTarget", tab("later"));
     await flush();
     vault.register("SECOND", "correct-horse", SECRET_OPTIONS);
     await t.control.ensureSecretGuardsArmed();
-    expect(t.of("Target.closeTarget")).toHaveLength(1);
+    expect(closed()).toHaveLength(2);
+  });
+
+  test("a late guard holds though the active tab has closed itself", async () => {
+    const vault = new SecretVault();
+    const t = await fakeControl({ vault });
+    t.fail("Fetch.enable", SID);
+    t.emit("Target.detachedFromTarget", { sessionId: SID });
+    vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
+    await t.control.ensureSecretGuardsArmed();
+  });
+
+  test("a filter decides once on a dedicated worker's request, to which Chrome gives no id", async () => {
+    const t = await fakeControl({});
+    const asked: string[] = [];
+    await t.control.setRequestHook(async (request) => {
+      asked.push(new URL(request.url).pathname);
+      return request.url.endsWith("/marked")
+        ? { kind: "setHeaders", headers: { "x-mark": "1" } }
+        : { kind: "continue" };
+    });
+    let n = 0;
+    const paused = async (
+      path: string,
+      sessionId?: string,
+      body = "a",
+      headers: Record<string, string> = {},
+    ) => {
+      const request = {
+        url: `https://1.1.1.1${path}`,
+        method: "POST",
+        headers,
+        hasPostData: true,
+        postData: body,
+      };
+      t.emit(
+        "Fetch.requestPaused",
+        { requestId: `r${n++}`, frameId: "main", resourceType: "XHR", request },
+        sessionId,
+      );
+      await flush();
+    };
+    await paused("/work", SID);
+    await paused("/work");
+    expect(asked).toEqual(["/work"]);
+    // One answer is for one request, and only for one that is the same in all that was known.
+    await paused("/work");
+    expect(asked).toEqual(["/work", "/work"]);
+    await paused("/work", SID);
+    await paused("/work", undefined, "b");
+    await paused("/work", undefined, "a", { "x-d": "other" });
+    expect(asked).toHaveLength(5);
+    // It goes on as the filter changed it.
+    asked.length = 0;
+    await paused("/marked", SID, "a", { Accept: "*/*" });
+    await paused("/marked", undefined, "a", { accept: "*/*", "X-Mark": "1" });
+    expect(asked).toEqual(["/marked"]);
   });
 
   test("what a closing tab had not been allowed to send is checked on the browser's own session", async () => {

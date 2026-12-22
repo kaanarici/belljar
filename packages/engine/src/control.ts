@@ -178,7 +178,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     this.#takePreAttachedExtensionTargets = undefined;
     ControlFrames.installBrowserGuard(
       this.#state,
-      (sid, targetId, waiting) => adoptOpenedTab(this.#state, sid, targetId, waiting),
+      (sid, tab, waiting) => adoptOpenedTab(this.#state, sid, tab, waiting),
       preAttached,
     );
     const params = this.#state.hasExtensions ? EXTENSION_AUTO_ATTACH : BROWSER_AUTO_ATTACH;
@@ -241,7 +241,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   /** A tab may close itself at any moment, which is no failure to guard it. */
   private unlessClosed(sid: string): (error: unknown) => void {
     return (error) => {
-      if (this.#state.ownedSessions.has(sid)) throw error;
+      if (this.#state.isOpen(sid)) throw error;
     };
   }
 

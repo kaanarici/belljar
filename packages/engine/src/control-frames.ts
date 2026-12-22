@@ -54,8 +54,14 @@ type ChildState = Pick<
 >;
 
 type TargetInfo =
-  | { type?: unknown; targetId?: unknown; browserContextId?: unknown; url?: unknown }
+  | { type?: unknown; targetId?: unknown; browserContextId?: unknown; url?: unknown; openerId?: unknown }
   | undefined;
+
+export interface NewTab {
+  readonly targetId: string;
+  /** Opened by a page. Chrome says so only while that page is there. */
+  readonly byPage: boolean;
+}
 
 export const resume = (ctx: Pick<ControlState, "cdp">, sid: string) =>
   ctx.cdp
@@ -237,7 +243,7 @@ export function installChildTargets(ctx: ChildState): void {
  */
 export function installBrowserGuard(
   ctx: ControlState,
-  adoptTab: (sessionId: string, targetId: string, waiting: boolean) => Promise<void>,
+  adoptTab: (sessionId: string, tab: NewTab, waiting: boolean) => Promise<void>,
   preAttached: readonly {
     readonly sessionId: string;
     readonly targetInfo: Record<string, unknown>;
@@ -274,7 +280,8 @@ export function installBrowserGuard(
           if (ctx.ownedSessions.has(childSid)) return;
           const targetId = String(info?.targetId);
           if (info?.browserContextId === contextId) {
-            if (!ctx.tabSessions.has(targetId)) return adoptTab(childSid, targetId, waitingForDebugger);
+            if (!ctx.tabSessions.has(targetId))
+              return adoptTab(childSid, { targetId, byPage: Boolean(info?.openerId) }, waitingForDebugger);
           } else if (ctx.hasExtensions) return admitChild(ctx, childSid, type, start, guard);
           // This tab has a session already, or is another lease's.
           return (waitingForDebugger ? resume(ctx, childSid) : Promise.resolve())

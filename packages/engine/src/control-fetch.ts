@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
@@ -56,6 +57,66 @@ type FetchState = Pick<
 
 /** Past this the oldest are forgotten, and only checked twice. */
 const MAX_CHECKED = 4_096;
+/** An allowed request goes on to the browser's own session at once. */
+const ALLOWED_MS = 5_000;
+
+/**
+ * The requests let through on their own tab or frame, which the browser's own session need not ask about again. Chrome
+ * gives those of dedicated workers, and those a page makes as it is left, no id. They are known by all that was known
+ * when they were allowed: whatever matches in all of that would have had the same answer. Each answer counts once.
+ */
+class AllowedRequests {
+  readonly #ids = new Set<string>();
+  readonly #unnamed = new Map<string, number[]>();
+
+  add(networkId: string | undefined, content: () => string): void {
+    if (networkId) {
+      this.#ids.add(networkId);
+      const [oldest] = this.#ids;
+      if (this.#ids.size > MAX_CHECKED && oldest) this.#ids.delete(oldest);
+      return;
+    }
+    const key = content();
+    const until = this.#unnamed.get(key) ?? [];
+    this.#unnamed.delete(key);
+    this.#unnamed.set(key, [...until, Date.now() + ALLOWED_MS]);
+    const now = Date.now();
+    for (const [old, times] of this.#unnamed) {
+      if (this.#unnamed.size <= MAX_CHECKED && (times.at(-1) ?? 0) > now) break;
+      this.#unnamed.delete(old);
+    }
+  }
+
+  take(networkId: string | undefined, content: () => string): boolean {
+    if (networkId) return this.#ids.has(networkId);
+    const key = content();
+    const until = (this.#unnamed.get(key) ?? []).filter((time) => time > Date.now());
+    const allowed = until.shift() !== undefined;
+    if (until.length > 0) this.#unnamed.set(key, until);
+    else this.#unnamed.delete(key);
+    return allowed;
+  }
+
+  forget(networkId: string): void {
+    this.#ids.delete(networkId);
+  }
+}
+
+/** Everything Chrome says about a request that an answer can depend on. Hashed, since it may hold a secret. */
+function contentOf(
+  frameId: string | undefined,
+  req: PausedRequest | undefined,
+  headers?: FetchHeader[],
+): string {
+  const sent = headers ?? Object.entries(req?.headers ?? {}).map(([name, value]) => ({ name, value }));
+  const hash = createHash("sha256");
+  const lines = sent
+    .map(({ name, value }) => [name.toLowerCase(), value])
+    .sort(([a = ""], [b = ""]) => (a < b ? -1 : 1));
+  hash.update(JSON.stringify([frameId, req?.method, req?.url, lines, req?.hasPostData, req?.postData]));
+  for (const { bytes } of req?.postDataEntries ?? []) hash.update(`|${bytes}`);
+  return hash.digest("base64");
+}
 
 interface PausedRequest {
   url?: string;
@@ -83,7 +144,7 @@ interface Pause {
   /** The tab, frame or worker it is from. */
   readonly sid: string;
   /** Called when it may leave. Until then it counts as unseen: Chrome lets it go when its tab closes. */
-  readonly pass?: () => void;
+  readonly pass?: (headers?: FetchHeader[]) => void;
 }
 
 async function handleRequestStage(
@@ -362,7 +423,7 @@ function resolvePaused(
   params: Record<string, unknown> = {},
 ): void {
   if (session === undefined) ctx.pausedOnBrowser.delete(requestId);
-  if (method === "Fetch.continueRequest") pass?.();
+  if (method === "Fetch.continueRequest") pass?.(params.headers as FetchHeader[] | undefined);
   void ctx.cdp.send(method, { requestId, ...params }, session).catch((error: unknown) => {
     if (error instanceof CdpConnectionClosedError || method === "Fetch.failRequest") return;
     return ctx.cdp
@@ -409,8 +470,7 @@ export function installFetchInterceptor(ctx: FetchState): void {
   const blockOffsiteHttpsRedirects = !ctx.egressPolicy.followOffsiteRedirects;
   const frameOrigins = new Map<string, string>();
   const sent = new SentHeaders();
-  /** Network ids of the requests that paused on their own tab or frame and may leave. */
-  const checked = new Set<string>();
+  const allowed = new AllowedRequests();
   if (ctx.secretVault)
     ctx.addUnsubscriber(
       ctx.cdp.on("Network.requestWillBeSent", (params, sid) => {
@@ -424,7 +484,7 @@ export function installFetchInterceptor(ctx: FetchState): void {
     ctx.addUnsubscriber(
       ctx.cdp.on(ended, ({ requestId }) => {
         sent.drop(String(requestId));
-        checked.delete(String(requestId));
+        allowed.forget(String(requestId));
       }),
     );
   ctx.addUnsubscriber(
@@ -461,9 +521,10 @@ export function installFetchInterceptor(ctx: FetchState): void {
     // there is from a shared or service worker, or from a tab that has closed. That can be another tab's request:
     // until a popup loads a page of its own, it sends through its opener and pauses there.
     const worker = session === undefined ? ctx.heldWorkers.get(frameId ?? "") : undefined;
+    const req = params.request as PausedRequest | undefined;
     if (session === undefined) {
       if (ctx.role !== "owner") return;
-      if (!worker && (!ctx.guardsRequests || (networkId && checked.has(networkId)))) {
+      if (!worker && (!ctx.guardsRequests || allowed.take(networkId, () => contentOf(frameId, req)))) {
         passOn(ctx, requestId, params);
         return;
       }
@@ -471,17 +532,13 @@ export function installFetchInterceptor(ctx: FetchState): void {
     } else {
       if (!ctx.ownedSessions.has(session) && !ctx.childSessions.has(session)) return;
       // A redirect keeps the id, and is another request to allow.
-      if (requesting && networkId) checked.delete(networkId);
+      if (requesting && networkId) allowed.forget(networkId);
     }
     const sid = session ?? worker?.sessionId ?? ctx.tabSessions.get(frameId ?? "") ?? ctx.sessionId;
-    const pass = () => {
-      if (session === undefined || !networkId) return;
-      checked.add(networkId);
-      const [oldest] = checked;
-      if (checked.size > MAX_CHECKED && oldest) checked.delete(oldest);
+    const pass = (headers?: FetchHeader[]) => {
+      if (session !== undefined) allowed.add(networkId, () => contentOf(frameId, req, headers));
     };
     const at = { requestId, session, sid, pass };
-    const req = params.request as PausedRequest | undefined;
     const resourceType = mapCdpResourceType(params.resourceType);
     if (typeof params.responseErrorReason === "string") {
       resolvePaused(ctx, at, "Fetch.failRequest", { errorReason: params.responseErrorReason });

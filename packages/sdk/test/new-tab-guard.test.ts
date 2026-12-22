@@ -8,7 +8,7 @@ import https from "node:https";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type BrowserSession, createBrowser } from "../src/index.ts";
+import { type BelljarBrowser, type BrowserSession, createBrowser } from "../src/index.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "belljar-tabs-"));
 const [key, cert] = [join(dir, "key"), join(dir, "cert")];
@@ -72,7 +72,10 @@ afterAll(() => {
 
 type Mode = "secret" | "read-only" | "filter" | "no guard";
 
-async function withSession(mode: Mode, use: (session: BrowserSession) => Promise<void>): Promise<void> {
+async function withSession(
+  mode: Mode,
+  use: (session: BrowserSession, browser: BelljarBrowser) => Promise<void>,
+): Promise<void> {
   const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(cert, "utf8") });
   try {
     if (mode === "secret") browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
@@ -83,7 +86,7 @@ async function withSession(mode: Mode, use: (session: BrowserSession) => Promise
       await session.whenHooksReady();
     }
     await session.goto(`${home}/`);
-    await use(session);
+    await use(session, browser);
   } finally {
     await browser.close();
   }
@@ -142,6 +145,58 @@ describe.each(["secret", "read-only", "filter"] as const)("in a session with a %
     });
   }, 60_000);
 });
+
+describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
+  test("closes a blank popup that gave itself an address and outlived its opener, and nothing more leaves it", async () => {
+    await withSession("no guard", async (session, browser) => {
+      // Written to first: only a page with an address of its own may change it.
+      const code = `setInterval(() => { ${send("disguised")} }, 30);`;
+      await click(
+        session,
+        `const w = window.open(""); w.document.open(); w.document.write("<title>popup</title>"); w.document.close();
+        w.eval(${js(code)}); w.history.replaceState(null, "", "/child");`,
+      );
+      const [opener, popup] = [...(await session.tabs())].sort((a, b) => Number(b.active) - Number(a.active));
+      expect(popup?.url).toBe(`${home}/child`);
+      await session.switchTab(popup?.targetId ?? "");
+      await session.closeTab(opener?.targetId ?? "");
+      if (guard === "secret") {
+        browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
+        await session.act({ op: "eval", fn: "() => 1" });
+      } else {
+        session.use({ onRequest: (ctx) => (ctx.url.includes("/steal") ? ctx.block("mine") : undefined) });
+        await session.whenHooksReady();
+      }
+      // A request that was on its way may still land. So may a socket, up to a second later: Chrome queues them.
+      await Bun.sleep(50);
+      arrived.length = 0;
+      await Bun.sleep(300);
+      expect(arrived.filter((what) => !what.startsWith("socket"))).toEqual([]);
+      expect(session.receipts().map((r) => r.blockedReason)).toContain("new_tab_closed");
+      expect(await session.tabs()).toHaveLength(1);
+    });
+  }, 60_000);
+});
+
+test("a filter runs once for each request, those of dedicated workers included", async () => {
+  await withSession("no guard", async (session) => {
+    const asked: string[] = [];
+    // Not Chrome's own for the page's icon.
+    session.use({
+      onRequest: ({ url }) => {
+        if (url.startsWith(other)) asked.push(new URL(url).pathname);
+      },
+    });
+    await session.whenHooksReady();
+    const worker = `fetch("${other}/get", { mode: "no-cors" }); fetch("${other}/post", { method: "POST", mode: "no-cors", body: "x" });
+      importScripts("${other}/script");`;
+    const start = `new Worker(URL.createObjectURL(new Blob([${js(worker)}]))); fetch("${other}/page", { mode: "no-cors" });`;
+    await session.act({ op: "eval", fn: `() => { ${start} }` });
+    await until(async () => asked.length >= 4);
+    await Bun.sleep(300);
+    expect(asked.sort()).toEqual(["/get", "/page", "/post", "/script"]);
+  });
+}, 60_000);
 
 describe.each(["no guard", "secret", "read-only", "filter"] as const)("with %s", (mode) => {
   test("a sign-in popup reports back to the page that opened it and closes", async () => {
