@@ -916,6 +916,8 @@ int main(void) {
       "ip_handling_policy",
       "--no-first-run",
       "--no-default-browser-check",
+      "--disable-features=HttpsUpgrades,HttpsFirstBalancedMode",
+      "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedMode",
       "--disable-background-networking",
       "--disable-component-update",
       "--disable-sync",

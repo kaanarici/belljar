@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { ChromeDisplayMode, ChromeGraphicsMode, RenderProfile } from "@belljar/contracts";
@@ -16,7 +17,7 @@ import { createSessionDir, sweepOrphanedSessionDirsOnce } from "./session-dirs.t
 export { assertSafeChromeExtraArgs, ChromeArgRejectedError };
 
 import { mergeSpkiPins, seedChromeNssDb, writeCaBundleFile } from "./chrome-ca.ts";
-import { isProcessAlive, isProcessGroupAlive } from "./process-group.ts";
+import { inspectProcessGroup, isProcessAlive, isProcessGroupAlive } from "./process-group.ts";
 
 export { mergeSpkiPins, seedChromeNssDb, writeCaBundleFile } from "./chrome-ca.ts";
 
@@ -113,6 +114,9 @@ const SAFE_DISABLED_CHROME_FEATURES = [
   "OptimizationHints",
   "MediaRouter",
   "DialMediaRouteProvider",
+  // Together these two make Chrome try https first for http:// pages, which leaves the allowed origin.
+  "HttpsUpgrades",
+  "HttpsFirstBalancedMode",
 ] as const;
 
 const displayModeOf = (options: LaunchChromeOptions) =>
@@ -244,6 +248,31 @@ export function seedChromeWebRtcPreferences(
 
 /** A killed Chrome is gone in milliseconds, but a busy host has taken over 1.5 s. The wait ends when it exits. */
 const EXIT_LIMIT_MS = 10_000;
+
+/** How long to keep removing a closed Chrome's profile before telling the user it is still there. */
+const PROFILE_REMOVAL_LIMIT_MS = 5_000;
+
+/** Zombies cannot write. macOS always reaps orphans; on Linux a container may have nothing that does. */
+function groupCanWrite(pgid: number): boolean {
+  if (!isProcessGroupAlive(pgid)) return false;
+  return process.platform !== "linux" || inspectProcessGroup(pgid).some((member) => member.state !== "Z");
+}
+
+/** Chrome's helpers die a moment after it and write until then, so a profile is gone only once they are. */
+async function removeProfile(userDataDir: string, pgid: number): Promise<void> {
+  const deadline = performance.now() + PROFILE_REMOVAL_LIMIT_MS;
+  let failure: unknown;
+  while (true) {
+    const settled = !groupCanWrite(pgid);
+    failure = await rm(userDataDir, { recursive: true, force: true }).catch((error: unknown) => error);
+    if (settled && !existsSync(userDataDir)) return;
+    if (performance.now() > deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  process.emitWarning(
+    `Belljar could not remove a closed session's Chrome profile, which may hold its cookies. Delete ${userDataDir} yourself. ${failure ?? "A Chrome process is still writing to it."}`,
+  );
+}
 
 export function createRetryableProcessReaper(
   attemptReap: () => Promise<{ exited: boolean }>,
@@ -411,11 +440,7 @@ export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrom
       // ignore
     }
 
-    try {
-      rmSync(userDataDir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
+    await removeProfile(userDataDir, pid);
     return { exited: true };
   });
 
