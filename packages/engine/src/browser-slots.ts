@@ -6,7 +6,8 @@ import { HostAdmissionController, UnconfirmedProcessExitError } from "@belljar/c
 import type { EngineSlotConfig, EngineSlotInfo } from "@belljar/contracts/stealth";
 import { type CdpSendOptions, createPipeTransport, QuietCdpClient } from "./cdp.ts";
 import { type LaunchedChrome, launchChromeProcess, mergeSpkiPins } from "./chrome.ts";
-import { buildPersonaUserAgent, type ChromeBinaryInfo } from "./chrome-binary.ts";
+import type { ChromeBinaryInfo } from "./chrome-binary.ts";
+import { buildPersonaUserAgent } from "./chrome-identity-args.ts";
 import { HostEgressBroker, type SecretVault } from "./egress.ts";
 import { resolveEngineSlot, reverifyEngineBinaryDigest } from "./engine-slot.ts";
 import { extractFullBrowserVersion } from "./identity.ts";

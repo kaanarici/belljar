@@ -307,9 +307,11 @@ describe("doctor CLI", () => {
       );
       expect(spawnSync("test", ["-e", marker]).status).not.toBe(0);
 
-      // Hanging --version must finish within 3s.
+      // A hanging --version ends with the caller's time budget. Without one, doctor waits as long as a
+      // launch would, so a slow Chrome is never reported as hung.
       const hangRes = runCliProc(["doctor", "--json"], {
         HOME: home,
+        BELLJAR_DOCTOR_TIMEOUT_MS: "1500",
         BELLJAR_RUNTIME_DIR: join(home, "run"),
         BELLJAR_CHROME_PATH: hang,
       });
