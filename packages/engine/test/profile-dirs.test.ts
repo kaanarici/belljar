@@ -65,3 +65,32 @@ ${hold ? "await Bun.sleep(60_000);" : "await Bun.sleep(500); await p.close();"}`
   await run(false).exited;
   expect(profiles()).toEqual([]);
 }, 60_000);
+
+// Like two containers with one hostname and a shared temp directory: the other side cannot see our pid.
+test.skipIf(process.platform !== "linux")(
+  "a separate process namespace never removes a live profile",
+  async () => {
+    const live = createProfileDir(root);
+    const code = `const { sweepOrphanedProfiles } = await import(${JSON.stringify(join(import.meta.dir, "../src/profile-dirs.ts"))});
+let seen = true; try { process.kill(${process.pid}, 0); } catch { seen = false; }
+console.log(JSON.stringify({ seen, removed: await sweepOrphanedProfiles(${JSON.stringify(root)}) }));`;
+    const other = Bun.spawn(
+      [
+        "unshare",
+        "--user",
+        "--map-current-user",
+        "--pid",
+        "--fork",
+        "--mount-proc",
+        process.execPath,
+        "-e",
+        code,
+      ],
+      { stdout: "pipe", stderr: "inherit" },
+    );
+    const out = await new Response(other.stdout).text();
+    expect(await other.exited).toBe(0);
+    expect(JSON.parse(out)).toEqual({ seen: false, removed: 0 });
+    expect(existsSync(live)).toBe(true);
+  },
+);

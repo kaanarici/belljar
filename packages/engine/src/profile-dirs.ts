@@ -2,7 +2,7 @@
 // Chrome profile directories. Each name carries the host and process that own it, so a later process can
 // remove the ones a crash left behind: they hold cookies and about 10 MB each.
 import { createHash } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readlinkSync } from "node:fs";
 import { lstat, readdir, rm } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,8 +10,14 @@ import { debuglog } from "node:util";
 import { isProcessAlive } from "./process-group.ts";
 
 const PREFIX = "belljar-profile-";
-/** Containers can share a temp directory but not process ids, so a pid only means something on its host. */
-const HOST = createHash("sha256").update(hostname()).digest("hex").slice(0, 8);
+/**
+ * A pid only means something where it was issued. Containers can share a temp directory and even a hostname
+ * (`--network host`) while numbering processes separately, so on Linux the pid namespace is part of the name.
+ */
+function processSpace(): string {
+  return process.platform === "linux" ? readlinkSync("/proc/self/ns/pid") : "";
+}
+const HOST = createHash("sha256").update(`${hostname()}\0${processSpace()}`).digest("hex").slice(0, 8);
 const OWNED = new RegExp(`^${PREFIX}${HOST}-(\\d+)-[A-Za-z0-9]{6}$`);
 
 export function createProfileDir(root = tmpdir()): string {
