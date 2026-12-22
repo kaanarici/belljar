@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"os"
@@ -187,6 +188,11 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// Go asks again by itself when a kept connection dies, so its last error may not be about the first try.
+	var isSent atomic.Bool
+	reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
+		WroteHeaderField: func(string, []string) { isSent.Store(true) },
+	})
 
 	var bodyReader io.Reader
 	contentType := "application/json"
@@ -226,6 +232,7 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 			Retryable: true,
 			Reason:    err.Error(),
 			Cause:     err,
+			isUnsent:  !isSent.Load(),
 		}
 	}
 	defer resp.Body.Close()

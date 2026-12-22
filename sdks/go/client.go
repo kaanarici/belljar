@@ -377,15 +377,10 @@ func (b *Belljar) Close() error {
 			shouldStop = *b.stopDaemonOnClose
 		}
 		if shouldStop && b.resolved.IsLocal {
-			_, stopErr := StopLocalDaemon(context.Background(), LocalDaemonOptions{
+			_, _ = StopLocalDaemon(context.Background(), LocalDaemonOptions{
 				BinaryPath: b.resolved.BinaryPath,
 				RuntimeDir: b.resolved.RuntimeDir,
 			})
-			if stopErr == nil {
-				// They went with their daemon.
-				b.sessions.drop()
-				err = nil
-			}
 			if b.resolved.done != nil {
 				select {
 				case <-b.resolved.done:

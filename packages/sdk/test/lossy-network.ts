@@ -10,8 +10,11 @@ export interface Asked {
   readonly key?: string;
   readonly body: string;
 }
-/** `request`: the server never hears of it. `reply`: the server did it, and nobody is told. */
-export type Loss = "request" | "reply" | undefined;
+/**
+ * `request`: the server never hears of it. `reply`: the server did it, and nobody is told. `crash`: that, and
+ * nobody listens there any more.
+ */
+export type Loss = "request" | "reply" | "crash" | undefined;
 
 export class LossyNetwork {
   readonly asked: Asked[] = [];
@@ -43,6 +46,7 @@ export class LossyNetwork {
       // The server went away before it answered.
       if (!answer) return void req.socket.destroy();
       const reply = Buffer.from(await answer.arrayBuffer());
+      if (loss === "crash") return void this.down();
       if (loss === "reply") return void req.socket.destroy();
       res.writeHead(answer.status, Object.fromEntries(answer.headers)).end(reply);
     });

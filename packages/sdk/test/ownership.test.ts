@@ -16,7 +16,7 @@ import {
   EncryptedProfileStore,
   type OpenSessionOptions,
 } from "../src/index.ts";
-import { type Asked, LossyNetwork } from "./lossy-network.ts";
+import { type Asked, type Loss, LossyNetwork } from "./lossy-network.ts";
 
 type Word = "open" | "open-briefly" | "act" | "act-cancelled" | "end" | "end-cancelled" | "close";
 interface Said {
@@ -111,7 +111,7 @@ async function setUp(connect: (endpoint: string) => Client) {
     network,
     tell: client.tell,
     /** Loses the first `times` of these. */
-    lose(what: "request" | "reply", route: string, times = 1) {
+    lose(what: NonNullable<Loss>, route: string, times = 1) {
       let left = times;
       network.lose = (asked: Asked) => (asked.route === route && left-- > 0 ? what : undefined);
     },
@@ -182,6 +182,24 @@ describe.each([
     expect(said.error).toContain([...it.daemon.browsers.leases.keys()][0] as string);
     expect(it.daemon.browsers.active).toBe(1);
     await it.network.up();
+    expect((await it.tell("close")).ok).toBe(true);
+    expect(it.daemon.browsers.active).toBe(0);
+  }, 60_000);
+
+  test("a server that goes away in the middle of it may have done it", async () => {
+    await using it = await setUp(connect);
+    await it.tell("open");
+    it.lose("crash", ACT);
+    // The client's own second try is refused, which says nothing about the first.
+    expect(await it.tell("act")).toMatchObject({ code: "action_unknown_after_dispatch" });
+    await it.network.up();
+    it.lose("crash", CREATE);
+    const opening = it.tell("open");
+    await until(() => it.daemon.browsers.active === 2);
+    await Bun.sleep(300);
+    await it.network.up();
+    expect((await opening).ok).toBe(true);
+    expect(it.daemon.browsers.calls.acquire).toBe(2);
     expect((await it.tell("close")).ok).toBe(true);
     expect(it.daemon.browsers.active).toBe(0);
   }, 60_000);

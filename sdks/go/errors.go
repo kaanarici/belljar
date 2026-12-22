@@ -14,6 +14,8 @@ type HTTPError struct {
 	Message      string
 	// Cause is why nothing came back, such as context.Canceled.
 	Cause error
+	// Not a byte of it was written, on any connection.
+	isUnsent bool
 }
 
 func (e *HTTPError) Unwrap() error {

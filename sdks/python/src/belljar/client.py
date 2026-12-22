@@ -589,11 +589,9 @@ class Belljar:
                     binary_path=self._resolved.binary_path,
                     pid=self._resolved.daemon_pid,
                 )
-                # They went with their daemon.
-                self._held.clear()
             self._resolved = None
             self._http = None
-        if errors and self._held:
+        if errors:
             raise SessionsLeftOpenError([held.lease_id for held in self._held], errors) from errors[0]
 
 

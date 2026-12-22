@@ -4,16 +4,13 @@ package belljar
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -29,12 +26,7 @@ const (
 // isUnanswered says whether the server may have done what it was asked: it was sent, and nothing came back.
 func isUnanswered(err error) bool {
 	var httpErr *HTTPError
-	if !errors.As(err, &httpErr) || httpErr.Status != 0 {
-		return false
-	}
-	var dns *net.DNSError
-	var cert *tls.CertificateVerificationError
-	return !errors.Is(err, syscall.ECONNREFUSED) && !errors.As(err, &dns) && !errors.As(err, &cert)
+	return errors.As(err, &httpErr) && httpErr.Status == 0 && !httpErr.isUnsent
 }
 
 // isUnclear says whether err settles nothing. A gateway's 502 and 504 say that it asked and was not answered.
@@ -98,12 +90,6 @@ func (h *holder) letGo(one *heldSession) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.held, one)
-}
-
-func (h *holder) drop() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.held = nil
 }
 
 type heldSession struct {
