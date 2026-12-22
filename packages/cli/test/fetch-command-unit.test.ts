@@ -7,24 +7,7 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import {
-  BUILT_IN_BLOCK_LISTS,
-  BUILTIN_NAVIGATION_POLICIES,
-  createDefaultNavigationPolicyRegistry,
-  decodeHtmlEntities,
-  EncryptedProfileStore,
-  evaluateNavigationPolicy,
-  extractHtmlDocument,
-  FetchPolicyError,
-  FileProfileStorage,
-  fetchPage,
-  generateProfileMasterKey,
-  hostMatchesDomain,
-  htmlToMarkdown,
-  htmlToText,
-  NavigationPolicyRegistry,
-  selectCookiesForRequest,
-} from "@belljar/sdk";
+import { EncryptedProfileStore, FileProfileStorage, generateProfileMasterKey } from "@belljar/sdk";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
 
@@ -94,21 +77,7 @@ describe("CLI belljar fetch command", () => {
     if (scratchDir) rmSync(scratchDir, { recursive: true, force: true });
   });
 
-  test("belljar --help advertises fetch, belljar fetch --help prints options, and @belljar/sdk exports all fetch APIs", async () => {
-    expect(typeof fetchPage).toBe("function");
-    expect(typeof FetchPolicyError).toBe("function");
-    expect(typeof NavigationPolicyRegistry).toBe("function");
-    expect(typeof createDefaultNavigationPolicyRegistry).toBe("function");
-    expect(typeof evaluateNavigationPolicy).toBe("function");
-    expect(typeof hostMatchesDomain).toBe("function");
-    expect(typeof htmlToMarkdown).toBe("function");
-    expect(typeof htmlToText).toBe("function");
-    expect(typeof extractHtmlDocument).toBe("function");
-    expect(typeof decodeHtmlEntities).toBe("function");
-    expect(typeof selectCookiesForRequest).toBe("function");
-    expect(BUILT_IN_BLOCK_LISTS.social.length).toBeGreaterThan(0);
-    expect(BUILTIN_NAVIGATION_POLICIES.length).toBeGreaterThan(0);
-
+  test("the help names fetch and its options", async () => {
     const mainHelp = await runBelljarCli(["--help"]);
     expect(mainHelp.status).toBe(0);
     expect(mainHelp.stdout).toContain("fetch <url> --allow <o>");

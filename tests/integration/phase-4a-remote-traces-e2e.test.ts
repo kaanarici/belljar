@@ -15,19 +15,18 @@ import {
   runTraceCommand,
   writeTimelineHtmlFromText,
 } from "@belljar/cli";
-import { createArtifactStore } from "@belljar/contracts";
+import { localArtifacts, MAX_TRACES_PER_LEASE } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
-import { createFleetRouterServer } from "@belljar/fleet";
+import { startRouter } from "@belljar/fleet";
 import {
   compileTrace,
   createBrowser,
   createHermeticReplayer,
   parseAndVerifyTrace,
   RemoteHttpError,
-  type RemoteLeaseProvider,
   runCompiledWorkflow,
+  TraceRefusedError,
 } from "@belljar/sdk";
-import { MAX_TRACES_PER_LEASE, TraceRefusedError } from "@belljar/sdk/traces";
 
 interface AppFixture {
   readonly server: http.Server;
@@ -111,13 +110,13 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
   let workDir = "";
   let artifactDir = "";
   let daemon: ReturnType<typeof startDaemon>;
-  let router: ReturnType<typeof createFleetRouterServer>;
+  let router: ReturnType<typeof startRouter>;
   const apiKeyA = "belljar_sk_p4a_tenant_a_0123456789abcdef";
   const apiKeyB = "belljar_sk_p4a_tenant_b_0123456789abcdef";
   const adminToken = "belljar_adm_p4a_e2e_0123456789abcdef";
   const serviceToken = "belljar_svc_p4a_e2e_0123456789abcdef";
   const capKey = "belljar_cap_p4a_e2e_0123456789abcdef";
-  const keyring = { activeKid: "k1", keys: { k1: "phase4a-e2e-signing-key-32bytes-minimum!" } };
+  const _keyring = { activeKid: "k1", keys: { k1: "phase4a-e2e-signing-key-32bytes-minimum!" } };
   let apiKeyFileA = "";
 
   beforeAll(async () => {
@@ -125,15 +124,14 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
     artifactDir = join(workDir, "artifacts");
     apiKeyFileA = join(workDir, "tenant-a.key");
     writeFileSync(apiKeyFileA, `${apiKeyA}\n`, { mode: 0o600 });
-    const sharedStore = createArtifactStore({ kind: "local", rootDir: artifactDir });
+    const artifacts = localArtifacts(artifactDir);
 
     app = await startAppFixture();
     daemon = startDaemon({
       nodeId: "p4a-node-1",
-      bootId: "boot-p4a-1",
       hostname: "127.0.0.1",
       port: 0,
-      artifactStore: sharedStore,
+      artifacts,
       apiKeys: [
         {
           keyId: "k-a",
@@ -152,30 +150,26 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
           allowAnyLoopback: true,
         },
       ],
-      routerServiceTokens: [
-        { tokenId: "router", token: serviceToken, capabilityCeiling: "full", allowAnyLoopback: true },
-      ],
+      routerServiceTokens: [{ token: serviceToken, capabilityCeiling: "full", allowAnyLoopback: true }],
       capacityReaderKeys: [capKey],
       adminTokens: [adminToken],
-      localProviderOptions: { warmPoolSize: 0, maxConcurrent: 4 },
+      local: { warmPoolSize: 0, maxConcurrent: 4 },
     });
 
-    router = createFleetRouterServer({
-      hostname: "127.0.0.1",
-      port: 0,
-      intentsDbPath: ":memory:",
-      artifactStore: sharedStore,
-      keyring,
-      nodeServiceToken: serviceToken,
-      nodes: [{ nodeId: "p4a-node-1", origin: daemon.origin, capacityKey: capKey }],
-      authTokens: [
-        { keyId: "k-a", tenantId: "tenant-a", key: apiKeyA },
-        { keyId: "k-b", tenantId: "tenant-b", key: apiKeyB },
+    router = startRouter({
+      nodes: [{ nodeId: "p4a-node-1", origin: daemon.origin }],
+      apiKeys: [
+        { key: apiKeyA, principalId: "tenant-a", keyId: "k-a" },
+        { key: apiKeyB, principalId: "tenant-b", keyId: "k-b" },
       ],
+      artifacts,
+      capacityKey: capKey,
+      nodeServiceToken: serviceToken,
       adminTokens: [adminToken],
-      pollIntervalMs: 50,
+      routeSecret: "a route secret of more than 32 bytes",
+      intentsDb: ":memory:",
     });
-    await router.router.pool.pollAllNow();
+    await router.ready;
   }, 30_000);
 
   afterAll(async () => {
@@ -217,7 +211,7 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
       expect(liveList.traces[0]?.archived).toBe(true);
 
       const leaseId = session.lease.leaseId;
-      const routerHandle = (browserA.provider as RemoteLeaseProvider).getHandleForLease(leaseId) ?? leaseId;
+      const [{ handle: routerHandle = "" } = {}] = await browserA.listSessions();
       await session.close("completed");
 
       // Post-close download through FleetRouter -> LocalArtifactStore archive.

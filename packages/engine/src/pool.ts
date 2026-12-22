@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { IncompleteCloseError, SecretVaultError, StaleGenerationError } from "@belljar/contracts";
+import {
+  ExtensionValidationError,
+  IncompleteCloseError,
+  MAX_EXTENSIONS_PER_LEASE,
+  SecretVaultError,
+  StaleGenerationError,
+} from "@belljar/contracts";
 import { type BrowserSlot, BrowserSlots, type LocalLeaseProviderOptions } from "./browser-slots.ts";
 import type { ChromeBinaryInfo } from "./chrome-binary.ts";
 import type { PinnedProxyHostMap } from "./egress/proxy-config.ts";
 import type { SecretVault } from "./egress.ts";
-import { assertExtensionDirCount } from "./extensions.ts";
 import { capacityFromAdmission, refuseAcquire, singleFlightTeardown } from "./lease-capacity.ts";
 import { LeaseCustody } from "./lease-custody.ts";
 import { type ActiveLeaseRecord, bindSlot } from "./slot-binding.ts";
@@ -114,7 +119,8 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
       maxConcurrent: this.slots.maxConcurrent,
     });
     if (!window.ok) return window.refusal;
-    assertExtensionDirCount(spec.stagedExtensionDirs ?? []);
+    if ((spec.stagedExtensionDirs?.length ?? 0) > MAX_EXTENSIONS_PER_LEASE)
+      throw new ExtensionValidationError("too_many_extensions");
 
     const leaseId = randomUUID();
     const effectiveSpkiPins = spec.egressPolicy.spkiPins ?? this.slots.defaultSpkiPins;

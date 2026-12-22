@@ -1,473 +1,415 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { narrowEgressPolicy, SecretVaultError } from "@belljar/contracts";
-import type * as Audit from "@belljar/contracts/audit";
-import { type ChromeBinaryInfo, LocalLeaseProvider, SecretVault } from "@belljar/engine";
-import { type LoadedProfile, resolveSessionRender } from "@belljar/runtime";
-import { type BrowserFetchOptions, executeBrowserFetch } from "./browser-fetch.ts";
-import * as BrowserOptions from "./browser-options.ts";
-import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
 import {
-  ExtensionLeaseRegistry,
-  prepareOpenExtensions,
-  type StagedExtensionSet,
-} from "./extension-staging.ts";
-import * as Extensions from "./extensions.ts";
+  ExtensionValidationError,
+  MAX_EXTENSIONS_PER_LEASE,
+  narrowEgressPolicy,
+  SecretVaultError,
+} from "@belljar/contracts";
+import {
+  type ChromeBinaryInfo,
+  LocalLeaseProvider,
+  readExtension,
+  SecretVault,
+  type StagedExtension,
+  stageExtension,
+} from "@belljar/engine";
+import { type FetchPageOptions, fetchPage, type LoadedProfile, resolveSessionRender } from "@belljar/runtime";
+import type { SessionBackend } from "./backend.ts";
+import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
 import { allOrNothing, capture, hydrate } from "./fork-state.ts";
-import * as GraduatedReads from "./graduated-reads.ts";
+import {
+  type ExecuteGraduatedReadCallOptions,
+  type GraduatedReadsClient,
+  localGraduatedReads,
+} from "./graduated-reads.ts";
 import { LocalSession } from "./local-session.ts";
-import { RemoteAuditClient } from "./remote-audit.ts";
-import { RemoteBrowserControl, UnsupportedRemoteOperationError } from "./remote-control.ts";
-import { RemoteLeaseProvider } from "./remote-provider.ts";
-import { BrowserSession, type SessionLineage } from "./session.ts";
-import * as SessionOpen from "./session-open.ts";
-import { createRemoteSessionOps, type SessionOpsFacade } from "./session-ops.ts";
-import { createSessionSecretBackend } from "./session-secrets.ts";
-import type { WebhookDlqQuery } from "./webhooks.ts";
+import {
+  assertRemoteOptions,
+  type CreateBrowserOptions,
+  DEFAULT_SESSION_TTL_MS,
+  mergeEgressPolicy,
+  type OpenSessionOptions,
+  type SessionSpec,
+} from "./open-options.ts";
+import {
+  type AuditEventsQuery,
+  type ExtensionsClient,
+  listAuditEvents,
+  RemoteBrowsers,
+  type WebhookDlqQuery,
+} from "./remote.ts";
+import type { DownloadTraceOptions, WorkspaceHandle } from "./remote-files.ts";
+import { RemoteHttpError, UnsupportedRemoteOperationError } from "./remote-http.ts";
+import { BrowserSession } from "./session.ts";
 
-interface SessionOrigin {
-  capability: Contracts.ControlCapability;
-  uploadRoots?: readonly string[];
-  humanize?: boolean | Contracts.HumanizeOptions;
-  persona?: Contracts.ResolvedPersona;
-  forkMetadata?: SessionLineage["forkMetadata"];
-  extensions?: StagedExtensionSet;
-  explicitRenderProfile?: boolean;
+const DEFAULT_RENDER: Contracts.RenderProfile = {
+  mode: "headless-new",
+  viewport: { width: 1280, height: 720 },
+  locale: "en-US",
+};
+const DEFAULT_RETRY_MS = 250;
+
+export interface BrowserFetchOptions extends FetchPageOptions {
+  /** Public addresses as well as `allowedOrigins`. */
+  readonly allowPublicInternet?: boolean;
+  /** Remote only: a saved profile whose cookies are sent. */
+  readonly profileId?: string;
 }
+/** What a server decides, or cannot be sent to it. */
+const LOCAL_FETCH_ONLY = [
+  "profile",
+  "policy",
+  "policyRegistry",
+  "upstreamProxy",
+  "caBundlePem",
+  "broker",
+  "lookup",
+] as const satisfies readonly (keyof BrowserFetchOptions)[];
 
-const browserClosed = (): SessionClosedError =>
-  new SessionClosedError("pool_shutdown", "BelljarBrowser instance is closed");
+export class BelljarBrowser {
+  readonly #options: CreateBrowserOptions;
+  readonly #local?: LocalLeaseProvider;
+  readonly #remote?: RemoteBrowsers;
+  readonly #vault: SecretVault;
+  readonly #sessions = new Set<BrowserSession>();
+  #localReads?: GraduatedReadsClient;
+  #closing?: Promise<void>;
+  #hasWarned = false;
 
-export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
-  readonly provider: Contracts.LeaseProvider;
-  private readonly localProvider: LocalLeaseProvider | null;
-  private readonly ownsProvider: boolean;
-  private readonly defaultRenderProfile: Contracts.RenderProfile;
-  readonly #callerRenderProfile?: Contracts.RenderProfile;
-  private readonly defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
-  private readonly defaultCaBundlePem?: string | readonly string[];
-  private readonly openSessions = new Set<BrowserSession>();
-  private closed = false;
-  #closePromise: Promise<void> | null = null;
-  #denyAllWarned = false;
-  readonly #secretVault: SecretVault;
-  readonly #secretTripwireWired: boolean;
-  readonly #extRegistry = new ExtensionLeaseRegistry();
-  #localReads: GraduatedReads.LocalGraduatedReads | undefined;
-  readonly #audit: RemoteAuditClient | null = null;
-  /** Confined MV3 extension uploads: the remote endpoint's, or the local `artifactStore`'s. */
-  readonly extensions: Extensions.ExtensionsClient;
-
-  constructor(options: BrowserOptions.CreateBrowserOptions = {}) {
-    this.#secretVault = options.secretVault ?? new SecretVault();
-    this.#secretTripwireWired =
-      options.endpoint === undefined || options.endpoint.trim().length === 0
-        ? !options.provider || options.secretVault !== undefined
-        : false;
-    this.#callerRenderProfile = options.defaultRenderProfile;
-    this.defaultRenderProfile = options.defaultRenderProfile ?? {
-      mode: "headless-new",
-      viewport: { width: 1280, height: 720 },
-      locale: "en-US",
-    };
-    this.defaultUpstreamProxy = options.upstreamProxy;
-    this.defaultCaBundlePem = options.caBundlePem;
-
-    const remoteEndpoint =
-      typeof options.endpoint === "string" && options.endpoint.trim().length > 0
-        ? options.endpoint
-        : undefined;
-    if (remoteEndpoint !== undefined) {
-      const apiKey = BrowserOptions.remoteApiKey(options);
-      const remote = new RemoteLeaseProvider({
-        endpoint: remoteEndpoint,
-        apiKey,
-        ...(options.fetch ? { fetch: options.fetch } : {}),
-      });
-      this.provider = remote;
-      this.extensions = new Extensions.RemoteExtensionsClient(remote.baseOrigin, apiKey, remote.fetchImpl);
-      this.#audit = new RemoteAuditClient({
-        endpoint: remote.baseOrigin,
-        apiKey,
-        ...(options.adminToken ? { adminToken: options.adminToken } : {}),
-        ...(options.fetch ? { fetch: options.fetch } : {}),
-      });
-      this.localProvider = null;
-      this.ownsProvider = true;
-    } else if (options.provider) {
-      this.provider = options.provider;
-      this.extensions = new Extensions.LocalExtensionsClient(options.artifactStore);
-      this.localProvider = options.provider instanceof LocalLeaseProvider ? options.provider : null;
-      this.ownsProvider = false;
+  constructor(options: CreateBrowserOptions = {}) {
+    this.#options = options;
+    this.#vault = options.secretVault ?? new SecretVault();
+    const { endpoint, apiKey, fetch } = options;
+    if (endpoint?.trim()) {
+      assertRemoteOptions(options);
+      this.#remote = new RemoteBrowsers({ endpoint, apiKey, fetch });
     } else {
-      const local = new LocalLeaseProvider({
-        ...options,
-        defaultRenderProfile: this.defaultRenderProfile,
-        secretVault: this.#secretVault,
-      });
-      this.provider = local;
-      this.extensions = new Extensions.LocalExtensionsClient(options.artifactStore);
-      this.localProvider = local;
-      this.ownsProvider = true;
+      const defaultRenderProfile = options.defaultRenderProfile ?? DEFAULT_RENDER;
+      this.#local = new LocalLeaseProvider({ ...options, defaultRenderProfile, secretVault: this.#vault });
     }
+  }
+
+  #assertOpen(): void {
+    if (this.#closing) throw new SessionClosedError("pool_shutdown", "BelljarBrowser instance is closed");
+  }
+  get #server(): RemoteBrowsers {
+    this.#assertOpen();
+    if (!this.#remote) throw new Error("This operation requires a remote endpoint");
+    return this.#remote;
   }
 
   get engineInfo(): ChromeBinaryInfo | null {
-    return this.localProvider?.engineInfo ?? null;
-  }
-  get warmCount(): number {
-    return this.localProvider?.warmCount ?? 0;
+    return this.#local?.engineInfo ?? null;
   }
   get liveTrackedPids(): number[] {
-    return this.localProvider?.liveTrackedPids ?? [];
+    return this.#local?.liveTrackedPids ?? [];
   }
   getAdmissionSnapshot(): Contracts.HostAdmissionSnapshot | null {
-    return this.localProvider?.getAdmissionSnapshot() ?? null;
+    return this.#local?.getAdmissionSnapshot() ?? null;
   }
-  /** Registers a scoped secret for `fillSecret`; requires the built-in egress exfiltration tripwire. */
+  /** Starts browsers ahead of time. */
+  async warmup(count?: number, profile = this.#options.defaultRenderProfile ?? DEFAULT_RENDER) {
+    await this.#local?.warmup(profile, count);
+  }
+
+  /** For `fillSecret` and `secret` steps in every session. On a daemon, register it on the session instead. */
   registerSecret(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
-    if (!this.#secretTripwireWired) {
-      throw new SecretVaultError(
-        "tripwire_unavailable",
-        "secret handles need the exfiltration tripwire: use the built-in local provider, or pass the provider's vault as createBrowser({ secretVault })",
-      );
-    }
-    return this.#secretVault.register(name, value, options);
+    if (this.#remote)
+      throw new SecretVaultError("tripwire_unavailable", "on a daemon, use session.registerSecret() instead");
+    return this.#vault.register(name, value, options);
   }
   deleteSecret(name: string): boolean {
-    return this.#secretVault.delete(name);
+    return this.#vault.delete(name);
   }
   listSecrets(): Contracts.SecretHandle[] {
-    return this.#secretVault.list();
+    return this.#vault.list();
   }
 
-  /** Remote browsers use the server's `/v1/graduated-reads`; local ones keep an in-process registry. */
-  #reads(): GraduatedReads.GraduatedReadClient {
-    if (this.provider instanceof RemoteLeaseProvider) return this.provider;
-    this.#localReads ??= new GraduatedReads.LocalGraduatedReads();
-    return this.#localReads;
-  }
+  // Sessions
 
-  registerGraduatedRead = (
-    plan: Contracts.GraduatedReadPlan,
-    options?: GraduatedReads.RegisterGraduatedReadOptions,
-  ) => this.#reads().registerGraduatedRead(plan, options);
-  listGraduatedReads = () => this.#reads().listGraduatedReads();
-  /** Runs a registered plan over plain HTTP before any lease; drift resolves to `{ ok: false, quarantine: true }`. */
-  executeGraduatedRead = (planId: string, options?: GraduatedReads.ExecuteGraduatedReadCallOptions) =>
-    this.#reads().executeGraduatedRead(planId, options);
-  deleteGraduatedRead = (planId: string) => this.#reads().deleteGraduatedRead(planId);
-  async warmup(count?: number, profile: Contracts.RenderProfile = this.defaultRenderProfile): Promise<void> {
-    if (!this.localProvider) return;
-    await this.localProvider.warmup(profile, count);
-  }
-  #remote(): RemoteLeaseProvider {
-    if (this.closed) throw browserClosed();
-    if (!(this.provider instanceof RemoteLeaseProvider))
-      throw new Error("This operation requires a remote endpoint");
-    return this.provider;
-  }
-  #remoteAudit(): RemoteAuditClient {
-    this.#remote();
-    if (!this.#audit) throw new Error("This operation requires a remote endpoint");
-    return this.#audit;
-  }
-
-  /** Queries tamper-evident audit logs from the remote daemon or router. Remote only. */
-  readonly listAuditEvents = (query?: Audit.AuditQuery & { adminToken?: string }) =>
-    this.#remoteAudit().listAuditEvents(query);
-  /** Exports contiguous audit logs to the remote artifact store (admin token required). Remote only. */
-  readonly exportAuditLogs = (options?: Audit.AuditExportRequest & { adminToken?: string }) =>
-    this.#remoteAudit().exportAuditLogs(options);
-  /** Principal-scoped files that persist across sessions; mount them with `open({ workspaceId })`. Remote only. */
-  readonly workspace = (id: string) => this.#remote().artifacts.workspace(id);
-  /** A lease's downloads by lease id or handle: live, or archived after `session.close()`. Remote only. */
-  readonly listLeaseDownloads = (lease: string) => this.#remote().artifacts.listLeaseDownloads(lease);
-  readonly downloadLeaseArtifact = (lease: string, filename: string, destPath?: string) =>
-    this.#remote().artifacts.downloadLeaseArtifact(lease, filename, destPath);
-  /** Files staged in a live lease's uploads dir (workspace mounts included) with the paths `upload` takes. */
-  readonly listLeaseUploads = (lease: string) => this.#remote().artifacts.listLeaseUploads(lease);
-  readonly listLeaseTraces = (lease: string) => this.#remote().artifacts.listLeaseTraces(lease);
-  readonly downloadLeaseTrace = (
-    lease: string,
-    traceId: string,
-    destPath?: string,
-    options?: { readonly publicKeyPem?: string },
-  ) => this.#remote().artifacts.downloadLeaseTrace(lease, traceId, destPath, options);
-  readonly #hooks = () => this.#remote().webhooks;
-  readonly registerWebhook = (input: Contracts.CreateWebhook) => this.#hooks().registerWebhook(input);
-  readonly listWebhooks = () => this.#hooks().listWebhooks();
-  readonly deleteWebhook = (id: string) => this.#hooks().deleteWebhook(id);
-  /** Dead-lettered webhook deliveries: list, requeue with attempts reset, or drop. Remote only. */
-  readonly listWebhookDlq = (options?: WebhookDlqQuery) => this.#hooks().listWebhookDlq(options);
-  readonly retryWebhookDelivery = (deliveryId: string) => this.#hooks().retryWebhookDelivery(deliveryId);
-  readonly deleteWebhookDelivery = (deliveryId: string) => this.#hooks().deleteWebhookDelivery(deliveryId);
-  listSessions(filter?: Parameters<RemoteLeaseProvider["listSessions"]>[0]) {
-    return this.#remote().listSessions(filter);
-  }
-
-  /** Fetches a URL without opening Chrome; remote browsers route through `POST /v1/fetch`. */
-  fetch(url: string, options?: BrowserFetchOptions): Promise<Contracts.RemoteFetchReply> {
-    if (this.closed) return Promise.reject(browserClosed());
-    const defaults = { upstreamProxy: this.defaultUpstreamProxy, caBundlePem: this.defaultCaBundlePem };
-    const remote = this.provider instanceof RemoteLeaseProvider ? this.provider : null;
-    return executeBrowserFetch(url, defaults, remote ? (r, o) => remote.fetch(r, o) : null, options);
-  }
-
-  async attachSession(leaseIdOrHandle: string): Promise<BrowserSession> {
-    const ready = await this.#remote().attachSession(leaseIdOrHandle);
-    const { principalId, deadlineMs } = ready.lease;
-    const spec = this.#spec({ principalId, deadlineMs, egressPolicy: {} });
-    return this.#adopt(ready, spec, { capability: ready.control.capability }, { attached: ready.control });
-  }
-
-  async open(options: BrowserOptions.OpenSessionOptions = {}): Promise<BrowserSession> {
-    if (this.closed) throw browserClosed();
-    if (options.profile && (!options.principalId || options.principalId.trim().length === 0)) {
+  async open(options: OpenSessionOptions = {}): Promise<BrowserSession> {
+    this.#assertOpen();
+    const { profile, allow, egressPolicy, ttlMs = DEFAULT_SESSION_TTL_MS, ...rest } = options;
+    if (profile && !options.principalId?.trim())
       throw new Error(
         "open({ profile }) requires an explicit principalId so encrypted profiles can be reloaded across sessions",
       );
-    }
-    const isRemote = this.provider instanceof RemoteLeaseProvider;
-    if (options.uploadRoots && isRemote) throw new UnsupportedRemoteOperationError("open({ uploadRoots })");
-    if (!this.#denyAllWarned && !options.allow && !options.egressPolicy && !options.quietDenyAllWarning) {
-      this.#denyAllWarned = true;
-      SessionOpen.warnDenyAll();
+    if (options.uploadRoots && this.#remote)
+      throw new UnsupportedRemoteOperationError("open({ uploadRoots })");
+    if (options.extensions?.length && this.#remote)
+      throw new ExtensionValidationError(
+        "local_extensions_unsupported_remote: upload with browser.extensions.upload(id, source), then open({ extensionIds })",
+      );
+    if (options.labels || options.workspaceId || options.extensionIds?.length) void this.#server;
+    if (!this.#hasWarned && !allow && !egressPolicy && !options.quietDenyAllWarning) {
+      this.#hasWarned = true;
+      console.warn(
+        '[belljar] open() has no allow-list; goto() will be refused. Pass allow: ["https://site"] or ["*"] ' +
+          "(or allow: [] to keep deny-all and silence this warning).",
+      );
     }
     const principalId = options.principalId?.trim() || `principal-${randomUUID().slice(0, 8)}`;
-    const loadedProfile = options.profile
-      ? SessionOpen.loadSessionProfile(options.profile, principalId)
-      : null;
-    // A persona brings its own geometry, so only a session without one takes the caller's default.
-    const wantsPersona = options.persona !== undefined || Boolean(options.stealth);
-    const renderProfile = options.renderProfile ?? (wantsPersona ? undefined : this.#callerRenderProfile);
-    // A daemon resolves the persona itself: its host, its proxy.
-    const render = isRemote
-      ? undefined
-      : await resolveSessionRender(options, {
-          defaults: this.defaultRenderProfile,
-          modes: this.localProvider?.getCapacity("local", "local").renderModes,
-          upstreamProxy: options.upstreamProxy ?? this.defaultUpstreamProxy,
-        });
-    const humanize = render ? render.humanize : options.humanize;
-    const spec: Parameters<RemoteLeaseProvider["acquire"]>[0] = this.#spec({
-      principalId,
-      egressPolicy: BrowserOptions.mergeEgressPolicy(options.allow, options.egressPolicy),
-      renderProfile: render?.renderProfile ?? renderProfile,
-      ...(options.persona !== undefined ? { persona: options.persona } : {}),
-      ...(options.stealth !== undefined ? { stealth: options.stealth } : {}),
-      ...(humanize !== undefined ? { humanize } : {}),
-      ...(options.upstreamProxy ? { upstreamProxy: options.upstreamProxy } : {}),
-      ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
-      ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
-      ...(options.reusePrincipalSlot !== undefined ? { reusePrincipalSlot: options.reusePrincipalSlot } : {}),
-    });
-    spec.explicitRenderProfile = renderProfile !== undefined;
-    if (options.enablePdfViewer !== undefined) spec.enablePdfViewer = options.enablePdfViewer;
-    if (options.labels !== undefined || options.workspaceId !== undefined) this.#remote();
-    if (options.labels !== undefined) spec.labels = options.labels;
-    if (options.workspaceId !== undefined) spec.workspaceId = options.workspaceId;
-    const { staged, ...extensionFields } = await prepareOpenExtensions(options, this.extensions);
-    Object.assign(spec, extensionFields);
-    const launch = () =>
-      this.#launch(
-        spec,
-        options.requestId ?? randomUUID(),
-        {
-          capability: options.capability ?? "full",
-          ...(options.uploadRoots ? { uploadRoots: [...options.uploadRoots] } : {}),
-          ...(humanize !== undefined ? { humanize } : {}),
-          ...(render?.persona ? { persona: render.persona } : {}),
-          ...(staged ? { extensions: staged } : {}),
-          ...(renderProfile !== undefined ? { explicitRenderProfile: true } : {}),
-        },
-        {
-          ...(options.enableDownloads ? { enableDownloads: true } : {}),
-          ...(loadedProfile ? { loadedProfile } : {}),
-          wait: { waitMs: options.waitMs ?? 0, fixedDeadline: options.deadlineMs !== undefined },
-        },
-      );
-    return staged ? staged.during(launch) : launch();
-  }
-
-  #spec({
-    ttlMs,
-    ...fields
-  }: Partial<Contracts.SessionSpec> & {
-    egressPolicy: Contracts.EgressPolicy;
-    ttlMs?: number;
-  }): Contracts.SessionSpec {
-    return {
-      ...fields,
-      principalId: fields.principalId ?? `principal-${randomUUID().slice(0, 8)}`,
-      engineDigest: this.localProvider?.engineInfo.digest ?? "external",
-      renderProfile: fields.renderProfile ?? this.defaultRenderProfile,
-      deadlineMs: fields.deadlineMs ?? Date.now() + (ttlMs ?? BrowserOptions.DEFAULT_SESSION_TTL_MS),
-    };
-  }
-
-  async #launch(
-    spec: Contracts.SessionSpec,
-    requestId: string,
-    origin: SessionOrigin,
-    extras: SessionOpen.LaunchExtras = {},
-  ): Promise<BrowserSession> {
-    if (this.closed) throw browserClosed();
-    const closed = () => this.closed;
-    const acquired = await SessionOpen.acquireWhenFree(this.provider, spec, requestId, extras.wait, closed);
-    if (!acquired.ok) throw new LeaseRefusedError(acquired);
-    let ready: Contracts.ReadyResult;
-    try {
-      if (this.closed) throw browserClosed(); // Ends the lease below instead of handing it out.
-      ready = await this.provider.ready(acquired);
-    } catch (error) {
-      const reason = this.closed ? "pool_shutdown" : "engine_crash";
-      await this.provider.end(acquired.leaseId, acquired.generation, reason).catch(() => {});
-      throw error;
+    let loaded: LoadedProfile | undefined;
+    if (profile) {
+      const { store, profileId, allowedOrigins, required } = profile;
+      loaded = store.load({ principalId, profileId, allowedOrigins }) ?? undefined;
+      if (required && !loaded)
+        throw new Error(`Required encrypted profile "${profileId}" not found for principal "${principalId}"`);
     }
-    return this.#adopt(ready, spec, origin, extras);
+    return this.#launch({
+      ...rest,
+      principalId,
+      egressPolicy: mergeEgressPolicy(allow, egressPolicy),
+      deadlineMs: options.deadlineMs ?? Date.now() + ttlMs,
+      isDeadlineFixed: options.deadlineMs !== undefined,
+      // A persona brings its own geometry, so only a session without one takes the caller's default.
+      renderProfile:
+        options.renderProfile ??
+        (options.persona === undefined && !options.stealth ? this.#options.defaultRenderProfile : undefined),
+      profile: loaded,
+    });
   }
-  async #adopt(
-    { lease, receipt, controlToken }: Contracts.ReadyResult,
-    spec: Contracts.SessionSpec,
-    origin: SessionOrigin,
-    extras: {
-      enableDownloads?: boolean;
-      loadedProfile?: LoadedProfile;
-      attached?: RemoteBrowserControl;
-    } = {},
+
+  /** Asks again while every browser is busy, for up to `waitMs`. The session's time starts once it has one. */
+  async #launch(
+    { waitMs = 0, requestId = randomUUID(), ...spec }: SessionSpec,
+    forkMetadata?: Contracts.ForkSessionMetadata,
   ): Promise<BrowserSession> {
-    let control: Contracts.BrowserControl | undefined;
-    let runtime: SessionOpsFacade | undefined;
-    let releaseExtensions: (() => void) | undefined;
+    const lifetimeMs = spec.deadlineMs - Date.now();
+    const giveUpAtMs = Date.now() + waitMs;
+    for (let attempt = 0; ; attempt++) {
+      this.#assertOpen();
+      const deadlineMs = attempt && !spec.isDeadlineFixed ? Date.now() + lifetimeMs : spec.deadlineMs;
+      try {
+        // A refusal is remembered under its id, so each attempt needs its own.
+        const id = attempt ? `${requestId}-${attempt}` : requestId;
+        const on = await (this.#remote ?? { open: this.#openLocal }).open({ ...spec, deadlineMs }, id);
+        return this.#adopt(on, spec, forkMetadata);
+      } catch (error) {
+        const refusal =
+          error instanceof RemoteHttpError && error.code === "capacity_refused"
+            ? new LeaseRefusedError(error.reason ?? error.code, error.retryAfterMs)
+            : error;
+        const leftMs = giveUpAtMs - Date.now();
+        if (!(refusal instanceof LeaseRefusedError) || leftMs <= 0 || this.#closing) throw refusal;
+        // Spread out, or everyone who waits comes back at the same moment for the one free browser.
+        const pauseMs = (refusal.retryAfterMs ?? DEFAULT_RETRY_MS) * (0.5 + Math.random());
+        await new Promise((resolve) => setTimeout(resolve, Math.min(leftMs, pauseMs)));
+      }
+    }
+  }
+
+  readonly #openLocal = async (spec: SessionSpec, requestId: string): Promise<LocalSession> => {
+    const provider = this.#local as LocalLeaseProvider;
+    const { extensions = [], principalId, egressPolicy, deadlineMs, upstreamProxy, profile } = spec;
+    if (extensions.length > MAX_EXTENSIONS_PER_LEASE)
+      throw new ExtensionValidationError("too_many_extensions");
+    const render =
+      spec.render ??
+      (await resolveSessionRender(spec, {
+        defaults: this.#options.defaultRenderProfile ?? DEFAULT_RENDER,
+        modes: provider.getCapacity("local", "local").renderModes,
+        upstreamProxy: upstreamProxy ?? this.#options.upstreamProxy,
+      }));
+    const staged: StagedExtension[] = [];
+    const cleanup = () => {
+      for (const extension of staged.splice(0)) extension.cleanup();
+    };
+    let acquired: Contracts.AcquireResult | undefined;
     try {
-      control =
-        extras.attached ??
-        (await this.provider.openControl(lease, origin.capability, { token: controlToken.token }));
-      runtime =
-        control instanceof RemoteBrowserControl
-          ? createRemoteSessionOps(control)
-          : new LocalSession(control, {
-              secretVault: this.localProvider?.getLeaseSecretVault(lease.leaseId) ?? this.#secretVault,
-              principalId: spec.principalId,
-              ...(origin.uploadRoots ? { uploadRoots: origin.uploadRoots } : {}),
-              ...(origin.humanize !== undefined ? { humanize: origin.humanize } : {}),
-            });
-      if (extras.enableDownloads) {
-        await runtime.enableDownloads();
-      }
-      if (extras.loadedProfile) {
-        await runtime.restoreProfileData(
-          extras.loadedProfile.data,
-          extras.loadedProfile.metadata.allowedOrigins,
-        );
-      }
-
-      const remoteStealth =
-        this.provider instanceof RemoteLeaseProvider
-          ? this.provider.getResolvedStealth(lease.leaseId)
-          : undefined;
-      const effectivePersona = remoteStealth?.persona ?? origin.persona;
-      const effectiveHumanize = remoteStealth?.humanize ?? origin.humanize;
-      const nextOrigin: SessionOrigin = {
-        ...origin,
-        ...(effectivePersona ? { persona: effectivePersona } : {}),
-        ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
+      for (const source of extensions) staged.push(stageExtension(source));
+      const lease: Contracts.SessionSpec = {
+        principalId,
+        egressPolicy,
+        deadlineMs,
+        upstreamProxy,
+        engineDigest: provider.engineInfo.digest,
+        renderProfile: render.renderProfile,
+        stagedExtensionDirs: staged.map(({ dir }) => dir),
       };
-
-      const effectiveRenderProfile =
-        this.provider instanceof RemoteLeaseProvider
-          ? (remoteStealth?.persona?.renderProfile ??
-            (origin.explicitRenderProfile ? spec.renderProfile : undefined))
-          : spec.renderProfile;
-      releaseExtensions = this.#extRegistry.retain(origin.extensions);
-      const session = new BrowserSession({
-        lease,
-        readiness: receipt,
-        controlToken,
-        control,
-        runtime,
-        provider: this.provider,
-        ...(effectivePersona ? { persona: effectivePersona } : {}),
-        ...(effectiveHumanize !== undefined ? { humanize: effectiveHumanize } : {}),
-        ...(effectiveRenderProfile ? { renderProfile: effectiveRenderProfile } : {}),
-        ...(extras.loadedProfile ? { profileVersion: extras.loadedProfile.metadata.version } : {}),
-        lineage: {
-          ...(origin.forkMetadata ? { forkMetadata: origin.forkMetadata } : {}),
-          egressPolicy: spec.egressPolicy,
-          secretTripwire:
-            control instanceof RemoteBrowserControl ? control.secretsSupported : this.#secretTripwireWired,
-          secrets: createSessionSecretBackend({
-            control,
-            lease,
-            localProvider: this.localProvider,
-            browserVault: this.#secretVault,
-            secretTripwireWired: this.#secretTripwireWired,
-          }),
-          fork: (parent, count, options) => this.#fork(parent, spec, nextOrigin, count, options),
-        },
-        onClosed: () => {
-          this.openSessions.delete(session);
-          releaseExtensions?.();
-        },
+      acquired = await provider.acquire(lease, requestId, deadlineMs);
+      if (!acquired.ok) throw new LeaseRefusedError(acquired.reason, acquired.retryAfterMs);
+      const ready = await provider.ready(acquired);
+      const { token } = ready.controlToken;
+      const control = await provider.openControl(ready.lease, spec.capability ?? "full", { token });
+      const { uploadRoots } = spec;
+      const session = new LocalSession({
+        ...{ provider, browserVault: this.#vault, ready, control, render, uploadRoots, cleanup },
       });
-      this.openSessions.add(session);
+      if (spec.enableDownloads) await session.enableDownloads();
+      if (profile) await session.restoreProfileData(profile.data, profile.metadata.allowedOrigins);
       return session;
     } catch (error) {
-      releaseExtensions?.();
-      if (runtime) await runtime.close().catch(() => {});
-      else if (control) await control.close().catch(() => {});
-      if (!extras.attached)
-        await this.provider.end(lease.leaseId, lease.generation, "engine_crash").catch(() => {});
+      if (acquired?.ok) {
+        const reason = this.#closing ? "pool_shutdown" : "engine_crash";
+        await provider.end(acquired.leaseId, acquired.generation, reason).catch(() => {});
+      }
+      cleanup();
       throw error;
     }
+  };
+
+  async #adopt(
+    on: SessionBackend,
+    spec: SessionSpec,
+    forkMetadata?: Contracts.ForkSessionMetadata,
+  ): Promise<BrowserSession> {
+    const session = new BrowserSession(on, {
+      egressPolicy: spec.egressPolicy,
+      forkMetadata,
+      profileVersion: spec.profile?.metadata.version,
+      fork: (parent, count, options) => this.#fork(parent, spec, count, options),
+      onClosed: (closed) => void this.#sessions.delete(closed),
+    });
+    this.#sessions.add(session);
+    // Closed while it was opening: end it instead of handing it out.
+    if (this.#closing) await session.close("pool_shutdown");
+    this.#assertOpen();
+    return session;
   }
 
   async #fork(
     parent: BrowserSession,
-    parentSpec: Contracts.SessionSpec,
-    parentOrigin: SessionOrigin,
+    { profile: _, requestId: _once, waitMs: _wait, ...spec }: SessionSpec,
     count: number,
-    options: Contracts.ForkSessionOptions,
+    { egressPolicy, ttlMs = DEFAULT_SESSION_TTL_MS }: Contracts.ForkSessionOptions,
   ): Promise<BrowserSession[]> {
-    const { reusePrincipalSlot: _reuse, ...inherited } = parentSpec;
-    const spec: Contracts.SessionSpec = {
-      ...inherited,
-      egressPolicy: narrowEgressPolicy(parentSpec.egressPolicy, options.egressPolicy),
-      deadlineMs: Date.now() + (options.ttlMs ?? BrowserOptions.DEFAULT_SESSION_TTL_MS),
+    const { renderProfile, persona, humanize } = parent;
+    const forked: SessionSpec = {
+      ...spec,
+      extensions: spec.extensions?.map(readExtension),
+      egressPolicy: narrowEgressPolicy(spec.egressPolicy, egressPolicy),
+      deadlineMs: Date.now() + ttlMs,
+      render: renderProfile && { renderProfile, persona, humanize },
     };
-    const origin: SessionOrigin = {
-      ...parentOrigin,
-      forkMetadata: { parentLeaseId: parent.lease.leaseId, forkedAtMs: Date.now() },
-    };
-    const launchOne = async (captured: Awaited<ReturnType<typeof capture>>) =>
-      hydrate(await this.#launch(spec, randomUUID(), origin), captured);
-    const run = async () => {
-      const captured = await capture(parent);
-      return allOrNothing(Array.from({ length: count }, () => launchOne(captured)));
-    };
-    return parentOrigin.extensions ? parentOrigin.extensions.during(run) : run();
-  }
-  close(): Promise<void> {
-    if (this.#closePromise) return this.#closePromise;
-    this.closed = true;
-    this.#closePromise = this.performClose();
-    return this.#closePromise;
-  }
-  private async performClose(): Promise<void> {
-    const sessions = [...this.openSessions];
-    this.openSessions.clear();
-    await Promise.allSettled(sessions.map((s) => s.close("pool_shutdown")));
-    if (this.ownsProvider && this.localProvider) await this.localProvider.close();
-    this.#extRegistry.releaseAll();
+    const captured = await capture(parent);
+    const metadata = { parentLeaseId: parent.lease.leaseId, forkedAtMs: Date.now() };
+    const launch = async () => hydrate(await this.#launch(forked, metadata), captured);
+    return allOrNothing(Array.from({ length: count }, launch));
   }
 
+  /** A session that is already open on the server, by lease id or handle. */
+  async attachSession(leaseIdOrHandle: string): Promise<BrowserSession> {
+    const session = await this.#server.attach(leaseIdOrHandle);
+    const { principalId, deadlineMs } = session.lease;
+    return this.#adopt(session, { principalId, deadlineMs, egressPolicy: {} });
+  }
+  async listSessions(filter?: {
+    labels?: Record<string, string>;
+    label?: string;
+  }): Promise<Contracts.LeaseSummaryV1[]> {
+    return this.#server.list(filter);
+  }
+
+  // Without a browser
+
+  /** Reads a URL over plain HTTP. On a server, its own network and proxy do it. */
+  async fetch(url: string, options: BrowserFetchOptions = {}): Promise<Contracts.RemoteFetchReply> {
+    this.#assertOpen();
+    if (!this.#remote) {
+      const { allowPublicInternet, profileId, allowedOrigins = [], ...rest } = options;
+      if (profileId) throw new Error("profileId requires a remote endpoint or local options.profile");
+      const { upstreamProxy, caBundlePem } = this.#options;
+      const origins = allowPublicInternet ? [...allowedOrigins, "*"] : allowedOrigins;
+      return fetchPage(url, { upstreamProxy, caBundlePem, ...rest, allowedOrigins: origins });
+    }
+    const { signal, ...request } = options;
+    const refused = LOCAL_FETCH_ONLY.find((option) => options[option] !== undefined);
+    if (refused) throw new Error(`Remote fetch does not take "${refused}": the server has its own`);
+    if (request.body instanceof Uint8Array) throw new Error("Remote fetch takes a body as text");
+    return this.#remote.fetch({ url, ...request } as Contracts.RemoteFetchRequest, signal);
+  }
+
+  /** Plans qualified from a trace, run again over plain HTTP: on the server, or here for a local browser. */
+  get #reads(): GraduatedReadsClient {
+    if (this.#remote) return this.#remote.graduatedReads;
+    this.#localReads ??= localGraduatedReads();
+    return this.#localReads;
+  }
+  registerGraduatedRead(
+    plan: Contracts.GraduatedReadPlan,
+    options?: { auditEveryN?: number },
+  ): Promise<Contracts.GraduatedReadPlanSummary> {
+    return this.#reads.register(plan, options);
+  }
+  listGraduatedReads(): Promise<Contracts.GraduatedReadPlanSummary[]> {
+    return this.#reads.list();
+  }
+  executeGraduatedRead(
+    planId: string,
+    options?: ExecuteGraduatedReadCallOptions,
+  ): Promise<Contracts.GraduatedReadExecutionResult> {
+    return this.#reads.execute(planId, options);
+  }
+  deleteGraduatedRead(planId: string): Promise<boolean> {
+    return this.#reads.delete(planId);
+  }
+
+  // What a server keeps
+
+  get extensions(): ExtensionsClient {
+    return this.#server.extensions;
+  }
+  workspace(id: string): WorkspaceHandle {
+    return this.#server.workspace(id);
+  }
+  async listLeaseDownloads(lease: string): Promise<Contracts.LeaseDownloadEntry[]> {
+    return this.#server.files(lease).downloads();
+  }
+  async downloadLeaseArtifact(lease: string, filename: string, destPath?: string) {
+    return this.#server.files(lease).download(filename, destPath);
+  }
+  async listLeaseUploads(lease: string) {
+    return this.#server.files(lease).uploads();
+  }
+  async listLeaseTraces(lease: string): Promise<Contracts.ListLeaseTracesReply> {
+    return this.#server.files(lease).traces();
+  }
+  async downloadLeaseTrace(
+    lease: string,
+    traceId: string,
+    destPath?: string,
+    options?: DownloadTraceOptions,
+  ) {
+    return this.#server.files(lease).trace(traceId, destPath, options);
+  }
+  async registerWebhook(webhook: Contracts.CreateWebhook): Promise<Contracts.RegisteredWebhook> {
+    return this.#server.webhooks.register(webhook);
+  }
+  async listWebhooks(): Promise<Contracts.Webhook[]> {
+    return this.#server.webhooks.list();
+  }
+  async deleteWebhook(id: string): Promise<boolean> {
+    return this.#server.webhooks.delete(id);
+  }
+  /** Events that could not be delivered, newest first. */
+  async listWebhookDlq(query?: WebhookDlqQuery): Promise<Contracts.WebhookDeadLetter[]> {
+    return this.#server.webhooks.undelivered(query);
+  }
+  async retryWebhookDelivery(deliveryId: string): Promise<Contracts.WebhookDeadLetter> {
+    return this.#server.webhooks.retry(deliveryId);
+  }
+  async deleteWebhookDelivery(deliveryId: string): Promise<boolean> {
+    return this.#server.webhooks.drop(deliveryId);
+  }
+  async listAuditEvents(query?: AuditEventsQuery): Promise<Contracts.AuditQueryPage> {
+    return listAuditEvents(this.#server.server, query);
+  }
+
+  close(): Promise<void> {
+    this.#closing ??= (async () => {
+      await Promise.allSettled([...this.#sessions].map((session) => session.close("pool_shutdown")));
+      await this.#local?.close();
+    })();
+    return this.#closing;
+  }
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
 }
 
-export function createBrowser(options?: BrowserOptions.CreateBrowserOptions): BelljarBrowser {
+export function createBrowser(options?: CreateBrowserOptions): BelljarBrowser {
   return new BelljarBrowser(options);
 }

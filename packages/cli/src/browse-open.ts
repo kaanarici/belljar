@@ -5,9 +5,9 @@ import {
   canonicalWireJson,
   formatGenerationEtag,
   HTTP_V1_ROUTES,
-  isValidWorkspaceId,
+  isValidId,
+  MAX_EXTENSIONS_PER_LEASE,
 } from "@belljar/contracts";
-import { isValidExtensionId, MAX_EXTENSIONS_PER_LEASE } from "@belljar/contracts/extensions";
 import { buildCliEgressPolicy, parseAllowList } from "./allow.ts";
 import { getStringList, parsePositiveIntOption } from "./args.ts";
 import type { BrowseRequest } from "./browse-args.ts";
@@ -37,11 +37,11 @@ export async function openSession(command: BrowseRequest) {
   const stealthCheck = parseSessionStealthFlags(values);
   if (!stealthCheck.ok) return badRequest(stealthCheck.error);
   const workspaceId = typeof values.workspace === "string" ? values.workspace.trim() : undefined;
-  if (workspaceId !== undefined && !isValidWorkspaceId(workspaceId)) {
+  if (workspaceId !== undefined && !isValidId(workspaceId)) {
     return badRequest("--workspace must match [a-z0-9][a-z0-9._-]{0,63}");
   }
   const extensionIds = getStringList(values["extension-id"]).map((id) => id.trim());
-  const badExtensionId = extensionIds.find((id) => !isValidExtensionId(id));
+  const badExtensionId = extensionIds.find((id) => !isValidId(id));
   if (badExtensionId !== undefined) return badRequest(`Invalid --extension-id "${badExtensionId}"`);
   if (extensionIds.length > MAX_EXTENSIONS_PER_LEASE) {
     return badRequest(`At most ${MAX_EXTENSIONS_PER_LEASE} --extension-id values are allowed`);

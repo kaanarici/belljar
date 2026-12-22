@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemon } from "@belljar/daemon";
-import { createFleetRouterServer } from "@belljar/fleet";
+import { startRouter } from "@belljar/fleet";
 import { createBrowser } from "@belljar/sdk";
 
 describe("Caller-side sandboxed session.script() & speculative inline returnSnapshot diff push", () => {
   let siteServer: ReturnType<typeof Bun.serve>;
   let siteOrigin = "";
   let daemon: ReturnType<typeof startDaemon>;
-  let router: ReturnType<typeof createFleetRouterServer>;
+  let router: ReturnType<typeof startRouter>;
   let workDir = "";
   const apiKey = "belljar_sk_script_diff";
   const capKey = "belljar_cap_script_diff";
@@ -75,7 +74,7 @@ describe("Caller-side sandboxed session.script() & speculative inline returnSnap
       nodeId: "node-script-diff",
       hostname: "127.0.0.1",
       port: 0,
-      localProviderOptions: { warmPoolSize: 0, maxConcurrent: 4 },
+      local: { warmPoolSize: 0, maxConcurrent: 4 },
       apiKeys: [
         {
           keyId: "k-script-diff",
@@ -89,15 +88,14 @@ describe("Caller-side sandboxed session.script() & speculative inline returnSnap
       capacityReaderKeys: [capKey],
     });
 
-    router = createFleetRouterServer({
-      hostname: "127.0.0.1",
-      port: 0,
-      routeSecret: randomBytes(32).toString("hex"),
-      intentsDbPath: join(workDir, "intents.sqlite"),
-      nodes: [{ nodeId: "node-script-diff", origin: daemon.origin, capacityKey: capKey }],
-      apiKeyPrincipals: [{ key: apiKey, principalId: "tenant-script-diff", keyId: "k-script-diff" }],
+    router = startRouter({
+      nodes: [{ nodeId: "node-script-diff", origin: daemon.origin }],
+      apiKeys: [{ key: apiKey, principalId: "tenant-script-diff", keyId: "k-script-diff" }],
+      capacityKey: capKey,
+      routeSecret: "a route secret of more than 32 bytes",
+      intentsDb: ":memory:",
     });
-    await router.router.pool.pollAllNow();
+    await router.ready;
   });
 
   afterAll(async () => {

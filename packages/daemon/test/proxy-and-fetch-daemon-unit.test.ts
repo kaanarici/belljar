@@ -18,18 +18,17 @@ import {
   formatGenerationEtag,
   HTTP_V1_ROUTES,
   type LeaseStatus,
-  MemoryArtifactStore,
+  localArtifacts,
   type RemoteFetchReply,
   type RotateProxyReply,
   StaleGenerationError,
   type UpstreamProxyConfig,
 } from "@belljar/contracts";
-import { AuditService } from "@belljar/contracts/audit";
 import { HostEgressBroker } from "@belljar/engine";
 import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
-import { parseDaemonCliArgs, runDaemonMain, startDaemon } from "../src/index.ts";
-import { readCaBundle } from "../src/main.ts";
-import { assertPublicProxyHosts, handleLeaseProxyRotate } from "../src/proxy-route.ts";
+import { parseDaemonOptions, runDaemonMain, startDaemon } from "../src/index.ts";
+import { artifactProfiles } from "../src/profiles.ts";
+import { checkedProxyHosts } from "../src/proxies.ts";
 
 const KEY_A = "belljar_sk_proxyfetch_tenant_a_0123456789";
 const KEY_B = "belljar_sk_proxyfetch_tenant_b_0123456789";
@@ -208,28 +207,29 @@ async function openLease(daemon: ReturnType<typeof startDaemon>, key: string) {
   });
   expect(attach.status).toBe(200);
   const full = ((await attach.json()) as ControlAttachReply).grant.token;
-  const read = daemon.auth.issueGrant({
-    leaseId: created.handle,
-    generation: status.generation,
-    principalId: "tenant-a",
-    scope: "session",
-    capability: "read",
-    expiresAtMs: Date.now() + 60_000,
-    creatorKeyId: "a",
-    creatorKeyVersion: 1,
-  }).token;
+  const { grants } = daemon.manager;
+  const { token: read } = grants.toWire(
+    grants.issue({
+      leaseId: created.handle,
+      generation: status.generation,
+      principalId: "tenant-a",
+      scope: "session",
+      capability: "read",
+      expiresAtMs: Date.now() + 60_000,
+    }),
+  );
   return { id: created.handle, generation: status.generation, full, read };
 }
 
 describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => {
   const dir = mkdtempSync(join(tmpdir(), "belljar-daemon-pf-"));
   const certs = generateTestCaAndLeaf(dir);
-  const artifacts = new MemoryArtifactStore();
-  const profileStore = new EncryptedProfileStore({
-    masterKey: generateProfileMasterKey(),
-    artifactStore: artifacts,
+  const artifacts = localArtifacts(join(dir, "artifacts"));
+  const encryptionKey = generateProfileMasterKey();
+  const profiles = new EncryptedProfileStore({
+    masterKey: encryptionKey,
+    storage: artifactProfiles(artifacts),
   });
-  const service = new AuditService({ nodeId: "node-pf" });
   const rotations: (UpstreamProxyConfig | null)[] = [];
   const proxy = startConnectProxy();
   const servers: { close(): Promise<void> }[] = [];
@@ -258,20 +258,21 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
     targetOrigin = `https://127.0.0.1:${(target.address() as AddressInfo).port}`;
     proxyUrl = `http://${PROXY_USER}:${PROXY_PASS}@127.0.0.1:${(proxy.server.address() as AddressInfo).port}`;
     broker = await HostEgressBroker.start();
-    const base = { hostname: "127.0.0.1", port: 0, apiKeys: API_KEYS, auditService: service };
+    const base = { hostname: "127.0.0.1", port: 0, apiKeys: API_KEYS };
     const backend = () => syntheticBackend(broker, rotations) as never;
-    strict = startDaemon({ ...base, customBackend: backend() });
-    open = startDaemon({ ...base, customBackend: backend(), allowLoopbackProxy: true });
+    strict = startDaemon({ ...base, backend: backend() });
+    open = startDaemon({ ...base, backend: backend(), allowLoopbackProxy: true });
     fetcher = startDaemon({
       ...base,
-      customBackend: backend(),
-      profileStore,
+      backend: backend(),
+      artifacts,
+      encryptionKey,
       allowLoopbackFetch: true,
       caBundlePem: certs.caPem,
-      localProviderOptions: { upstreamProxy: { url: proxyUrl, tier: "isp", label: "corp-isp" } },
+      local: { upstreamProxy: { url: proxyUrl, tier: "isp", label: "corp-isp" } },
     });
-    noLoopback = startDaemon({ ...base, customBackend: backend(), caBundlePem: certs.caPem });
-    noCa = startDaemon({ ...base, customBackend: backend(), allowLoopbackFetch: true });
+    noLoopback = startDaemon({ ...base, backend: backend(), caBundlePem: certs.caPem });
+    noCa = startDaemon({ ...base, backend: backend(), allowLoopbackFetch: true });
     servers.push(strict, open, fetcher, noLoopback, noCa);
   });
 
@@ -282,7 +283,6 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
       srv.closeAllConnections?.();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
-    await service.close();
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -305,7 +305,7 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
     expect(await reason(stale)).toBe("generation_mismatch");
     const empty = await rotate(strict.origin, lease, lease.full, {});
     expect(empty.status).toBe(400);
-    expect(await reason(empty)).toBe("proxy_required");
+    expect(await reason(empty)).toBe("invalid_proxy");
     const forbidden = [
       { url: "http://169.254.169.254:80" },
       { url: "http://10.0.0.5:3128" },
@@ -379,8 +379,7 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
     ).json()) as RotateProxyReply;
     expect(direct).toMatchObject({ ok: true, tier: "direct", hasUpstreamProxy: false });
 
-    await service.flush();
-    const { events } = await service.query({ event: "lease.proxy_rotated", limit: 1000 });
+    const { events } = await open.audit.query({ event: "lease.proxy_rotated", limit: 500 });
     const mine = events.filter((e) => e.leaseId === lease.id);
     expect(mine).toHaveLength(3);
     expect(mine[0]?.meta).toEqual({
@@ -412,7 +411,7 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
     expect(textBody.status).toBe(415);
     expect((await fetchBody({ url: "ftp://x" })).status).toBe(400);
     const cases: [Record<string, unknown>, string | undefined, string, string][] = [
-      [{ url: page }, KEY_A, fetcher.origin, "origin_not_allowed"],
+      [{ url: "https://docs.python.org/3/" }, KEY_A, fetcher.origin, "origin_not_allowed"],
       [
         { url: page, allowPublicInternet: true },
         KEY_CLOSED,
@@ -470,18 +469,21 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
     expect([untrusted.status, await reason(untrusted)]).toEqual([502, "fetch_failed"]);
   });
 
-  test("POST /v1/fetch injects the caller's own profile cookies; foreign is 404 and revoked is 403", async () => {
+  test("POST /v1/fetch injects the caller's own profile cookies; foreign is 404 and expired is 403", async () => {
     const savedAtMs = Date.now();
     const cookie = { name: "sid", value: COOKIE_VALUE, domain: "127.0.0.1", path: "/", httpOnly: true };
-    for (const profileId of ["corp", "gone"]) {
-      await profileStore.saveAsync({
+    for (const [profileId, ttlMs] of [
+      ["corp", 60_000],
+      ["gone", -1],
+    ] as const) {
+      await profiles.saveAsync({
         principalId: "tenant-a",
         profileId,
         allowedOrigins: [targetOrigin],
         data: { cookies: [cookie], origins: [], savedAtMs },
+        ttlMs,
       });
     }
-    await profileStore.revokeAsync("tenant-a", "gone");
     const base = { url: `${targetOrigin}/page`, allowLoopbackOrigins: [targetOrigin] };
     delete seen.cookie;
     const ok = await fetchBody({ ...base, profileId: "corp" });
@@ -494,18 +496,18 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
     expect([missing.status, foreign.status]).toEqual([404, 404]);
     expect(lastCookie()).toBeUndefined();
     const revoked = await fetchBody({ ...base, profileId: "gone" });
-    expect([revoked.status, await reason(revoked)]).toEqual([403, "profile_profile_revoked"]);
+    expect([revoked.status, await reason(revoked)]).toEqual([403, "profile_profile_expired"]);
     const noStore = await fetchBody({ ...base, profileId: "corp" }, KEY_A, noCa.origin);
     expect([noStore.status, await reason(noStore)]).toEqual([400, "profile_store_unavailable"]);
 
-    await service.flush();
-    const { events } = await service.query({ event: "fetch.executed", limit: 1000 });
+    const { audit } = fetcher;
+    const { events } = await audit.query({ event: "fetch.executed", limit: 500 });
     const outcomes = new Set(events.map((e) => e.outcome));
-    expect(outcomes).toEqual(new Set(["ok", "denied", "error"]));
+    expect(outcomes).toEqual(new Set(["ok", "denied"]));
     const okEvent = events.find((e) => e.outcome === "ok" && e.principalId === "tenant-a");
     expect(okEvent).toMatchObject({ credentialId: "a", meta: { status: 200, format: expect.any(String) } });
     expect(okEvent?.meta?.bytes).toBeGreaterThan(0);
-    const text = JSON.stringify((await service.query({ limit: 1000 })).events);
+    const text = JSON.stringify((await audit.query({ limit: 500 })).events);
     for (const secret of [COOKIE_VALUE, PROXY_PASS, PROXY_USER]) expect(text).not.toContain(secret);
   });
 
@@ -514,45 +516,43 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
     writeFileSync(good, certs.caPem);
     const bad = join(dir, "bad.pem");
     writeFileSync(bad, "-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n");
-    const flag = parseDaemonCliArgs(["--ca-bundle", good], {});
-    expect(flag.ok && flag.config.caBundlePath).toBe(good);
-    const env = parseDaemonCliArgs([], { BELLJAR_CA_BUNDLE: good });
-    expect(env.ok && env.config.caBundlePath).toBe(good);
-    expect(readCaBundle(good)).toEqual({ ok: true, pem: certs.caPem });
-    expect(readCaBundle(bad).ok).toBe(false);
-    expect(readCaBundle(join(dir, "missing.pem")).ok).toBe(false);
+    expect(parseDaemonOptions(["--ca-bundle", good], {})["ca-bundle"]).toBe(good);
+    expect(parseDaemonOptions([], { BELLJAR_CA_BUNDLE: good })["ca-bundle"]).toBe(good);
     expect(await runDaemonMain(["--ca-bundle", bad, "--port", "0"])).toBe(1);
     expect(await runDaemonMain(["--ca-bundle", join(dir, "missing.pem"), "--port", "0"])).toBe(1);
-    expect(() =>
-      startDaemon({ apiKeys: API_KEYS, customBackend: {} as never, caBundlePem: "nope" }),
-    ).toThrow();
+    expect(() => startDaemon({ apiKeys: API_KEYS, backend: {} as never, caBundlePem: "nope" })).toThrow();
   });
 
-  test("assertPublicProxyHosts returns pinned IPs and handleLeaseProxyRotate re-checks grant after async DNS", async () => {
-    const pins = await assertPublicProxyHosts(
-      { url: "http://rebind.proxy.test:8080", tier: "isp" },
-      false,
-      async () => [{ address: "203.0.113.55", family: 4 }],
+  test("the address that was checked is the one that is dialed", async () => {
+    const pins = (url: string) => checkedProxyHosts({ url, tier: "isp" }, {});
+    expect((await pins("http://one.one.one.one.example.invalid:80").catch(String)) as unknown).toContain(
+      "proxy_resolution_failed",
     );
-    expect(pins.get("rebind.proxy.test")).toEqual({ ip: "203.0.113.55", family: 4 });
-
-    const lease = await openLease(strict, KEY_A);
-    const beforeCount = rotations.length;
-    const req = new Request(`${strict.origin}${HTTP_V1_ROUTES.leaseProxy(lease.id)}`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${lease.full}`,
-        "if-match": formatGenerationEtag(lease.generation),
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ proxy: { url: "http://mid-dns.proxy.test:8080", tier: "isp" } }),
+    expect((await pins("http://203.0.113.55:8080")).get("203.0.113.55")).toEqual({
+      ip: "203.0.113.55",
+      family: 4,
     });
-    await expect(
-      handleLeaseProxyRotate(req, lease.id, strict.manager, "req-recheck", async () => {
-        strict.auth.revokeLeaseGrants(lease.id);
-        return [{ address: "203.0.113.56", family: 4 }];
-      }),
-    ).rejects.toThrow();
-    expect(rotations.length).toBe(beforeCount);
+    expect((await pins("http://localhost:8080").catch(String)) as unknown).toContain("proxy_host_forbidden");
+  });
+
+  test("a token revoked while the body arrives changes nothing", async () => {
+    const lease = await openLease(strict, KEY_A);
+    const before = rotations.length;
+    const body = new ReadableStream({
+      async start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"proxy":'));
+        await Bun.sleep(30);
+        strict.manager.grants.revokeAll(lease.id);
+        controller.enqueue(new TextEncoder().encode('{"url":"http://203.0.113.10:3128"}}'));
+        controller.close();
+      },
+    });
+    const refused = await call(strict.origin, HTTP_V1_ROUTES.leaseProxy(lease.id), lease.full, {
+      method: "POST",
+      headers: { "content-type": "application/json", "if-match": formatGenerationEtag(lease.generation) },
+      body,
+    });
+    expect([refused.status, await reason(refused)]).toEqual([403, "grant_revoked"]);
+    expect(rotations.length).toBe(before);
   });
 });

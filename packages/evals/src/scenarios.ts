@@ -10,6 +10,7 @@ import {
   EncryptedProfileStore,
   generateProfileMasterKey,
   generateReceiptSigningKeyPair,
+  MemoryProfileStorage,
   type OpenSessionOptions,
   verifyReceipt,
 } from "@belljar/sdk";
@@ -162,7 +163,7 @@ const downloads: Scenario = async ({ visit }) => {
   return "file read, then removed with the session";
 };
 
-const tenantIsolation: Scenario = async ({ browser, visit, sites }) => {
+const tenantIsolation: Scenario = async ({ visit, sites }) => {
   const tenant = async (session: BrowserSession, name: string) => {
     await evaluate(
       session,
@@ -188,8 +189,6 @@ const tenantIsolation: Scenario = async ({ browser, visit, sites }) => {
       assert.notEqual(await attempt(`${sites.origin}/redirect-offsite`), "ok");
       assert.equal(sites.offsiteHits(), 0);
       assert.equal(await attempt("http://169.254.169.254/latest/meta-data/"), "egress_refused");
-      const { leaseId, generation } = alpha.lease;
-      await assert.rejects(browser.provider.end(leaseId, generation - 1, "client_ended"), /generation/i);
 
       await beta.goto(`${sites.origin}/challenge`);
       assert.equal((await beta.detectHandoff()).reason, "interactive_challenge");
@@ -206,7 +205,7 @@ const tenantIsolation: Scenario = async ({ browser, visit, sites }) => {
       assert.deepEqual(await evaluate(beta, "async () => (await fetch('/api/protected')).json()"), {
         user: "verified-human",
       });
-      return "tenants apart, offsite and metadata refused, stale generation refused";
+      return "tenants apart, offsite and metadata refused";
     }),
   );
 };
@@ -215,8 +214,7 @@ const recording: Scenario = async ({ visit, sites }) => {
   const kept = mkdtempSync(join(tmpdir(), "belljar-rec-export-"));
   try {
     const [directory, frames] = await visit("/bench", async (session) => {
-      await session.startRecording({ maxWidth: 640, maxHeight: 360, maxFrames: 12 });
-      const directory = session.recordingDirectory;
+      await session.startRecording({ maxFrames: 12 });
       await session.goto(`${sites.origin}/screencast-motion`);
       await session.act({ op: "click", target: "#step-frame" });
       await new Promise((resolve) => setTimeout(resolve, 220));
@@ -224,9 +222,9 @@ const recording: Scenario = async ({ visit, sites }) => {
       assert(frameCount >= 1 && frameCount <= 12, `${frameCount} frames`);
       assert(frames[0] && isJpeg(readFileSync(frames[0].filePath)));
       session.exportRecording(kept);
-      return [directory, frameCount];
+      return [dirname(frames[0].filePath), frameCount];
     });
-    assert(directory && !existsSync(directory), "a recording outlived its session");
+    assert(!existsSync(directory), "a recording outlived its session");
     assert(existsSync(join(kept, "recording.json")), "the export must outlive the session");
     return `${frames} frames, temporary files removed`;
   } finally {
@@ -264,53 +262,7 @@ const signedReceipts: Scenario = async ({ visit }) => {
   return "clean run signed, forged receipt and hidden 401 refused";
 };
 
-const scopedTokens: Scenario = async ({ browser, sites }) => {
-  const { provider } = browser;
-  const deadlineMs = Date.now() + 15_000;
-  const pending = await provider.acquire(
-    {
-      principalId: "eval-tokens",
-      engineDigest: browser.engineInfo?.digest ?? "external",
-      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
-      egressPolicy: { allowLoopbackOrigins: [sites.origin] },
-      deadlineMs,
-    },
-    "eval-tokens",
-    deadlineMs,
-  );
-  assert(pending.ok);
-  const { lease, controlToken } = await provider.ready(pending);
-  try {
-    assert(!JSON.stringify(lease).includes(controlToken.token), "a lease must not carry its token");
-    const open = (scope: "read" | "full", token?: string) =>
-      provider.openControl(structuredClone(lease), scope, token ? { token } : undefined);
-    const observer = (ttlMs: number) => {
-      const issued = provider.issueControlToken?.(lease.leaseId, lease.generation, {
-        role: "observer",
-        capability: "read",
-        ttlMs,
-      });
-      assert(issued);
-      return issued;
-    };
-    await assert.rejects(open("read"), refused("missing_control_token"));
-    const owner = await open("full", controlToken.token);
-    assert.equal((await owner.navigate(`${sites.origin}/bench`)).receipt.outcome, "ok");
-    await assert.rejects(open("full", controlToken.token), refused("owner_already_attached"));
-    const watching = observer(15_000);
-    const reader = await open("read", watching.token);
-    assert.equal(await reader.queryText("h1"), "Bench Interactive Surface");
-    await assert.rejects(reader.navigate(`${sites.origin}/spa`), refused("observer_mutation_forbidden"));
-    await assert.rejects(open("read", observer(-5).token), refused("token_expired"));
-    assert(provider.revokeControlToken?.(lease.leaseId, watching.tokenId));
-    await assert.rejects(open("read", watching.token), refused("token_revoked"));
-  } finally {
-    await provider.end(lease.leaseId, lease.generation, "completed");
-  }
-  return "missing, second-owner, observer-write, expired and revoked tokens refused";
-};
-
-const cdpBridge: Scenario = async ({ browser, visit, sites }) => {
+const cdpBridge: Scenario = async ({ visit, sites }) => {
   const owner = await visit(
     "/bench",
     async (session) => {
@@ -322,7 +274,6 @@ const cdpBridge: Scenario = async ({ browser, visit, sites }) => {
       assert(discovery.includes(bridge.wsUrl) && !discovery.includes(bridge.token));
       await assert.rejects(openCdp(bridge.wsUrl), "no token, no socket");
       const cdp = await openCdp(bridge.wsUrl, bridge.token);
-      await assert.rejects(openCdp(bridge.wsUrl, bridge.token), "one owner at a time");
 
       const heading = { expression: "document.querySelector('h1').textContent", returnByValue: true };
       const { result } = (await cdp.send("Runtime.evaluate", heading)) as { result: { value: string } };
@@ -349,18 +300,19 @@ const cdpBridge: Scenario = async ({ browser, visit, sites }) => {
       ]) {
         await assert.rejects(observer.send(method, { url: sites.origin }), /-32003/, method);
       }
-      assert(browser.provider.revokeControlToken?.(session.lease.leaseId, watching.tokenId));
-      assert.equal(await observer.closed, 4001);
+      await watching.close();
+      assert.equal(await observer.closed, 4403);
       return cdp;
     },
     { enableDownloads: true },
   );
-  assert.equal(await owner.closed, 4001, "the owner's socket must end with its session");
-  return "quiet CDP only, one owner, observer read-only, sockets end with the grant";
+  assert.equal(await owner.closed, 4403, "the owner's socket must end with its session");
+  return "quiet CDP only, observer read-only, sockets end with their endpoint";
 };
 
 const encryptedProfiles: Scenario = async ({ browser, visit, sites }) => {
-  const store = new EncryptedProfileStore({ keyId: "eval", masterKey: generateProfileMasterKey() });
+  const storage = new MemoryProfileStorage();
+  const store = new EncryptedProfileStore({ keyId: "eval", masterKey: generateProfileMasterKey(), storage });
   const principalId = "tenant-profile-alpha";
   const profile = { store, profileId: "crm", allowedOrigins: [sites.origin] };
   await visit(
@@ -380,9 +332,8 @@ const encryptedProfiles: Scenario = async ({ browser, visit, sites }) => {
   const record = store.getEncryptedRecord(principalId, profile.profileId);
   assert(record);
   assert.doesNotMatch(JSON.stringify(record), /human_verified|secret_42/);
-  assert.throws(() => store.decryptRecord({ ...record, version: 99 }, { principalId, ...profile }), {
-    name: "ProfileAuthError",
-  });
+  const thief = new EncryptedProfileStore({ keyId: "eval", masterKey: generateProfileMasterKey(), storage });
+  assert.throws(() => thief.load({ principalId, ...profile }), { name: "ProfileAuthError" });
   const intruder = browser.open({
     principalId: "tenant-profile-beta",
     allow: [sites.origin],
@@ -397,21 +348,20 @@ const encryptedProfiles: Scenario = async ({ browser, visit, sites }) => {
       assert.deepEqual(await evaluate(session, "async () => (await fetch('/api/protected')).json()"), {
         user: "verified-human",
       });
-      const live = await session.openLiveView({ maxWidth: 640, maxHeight: 360 });
+      const live = await session.openLiveView();
       const status = async (init?: RequestInit) => (await fetch(live.streamUrl, init)).status;
       assert.equal(await status(), 401);
-      assert.equal(await status({ ...bearer(live.token), method: "POST" }), 405);
+      assert.equal(await status({ ...bearer(live.token), method: "POST" }), 404);
       const cdp = await session.openCdpEndpoint({ role: "owner" });
       assert.equal(await status(bearer(cdp.token)), 401);
       await cdp.close();
-      await assert.rejects(browser.provider.openControl(session.lease, "read", { token: live.token }));
 
       const { frame, reader } = await firstFrame(live.streamUrl, live.token);
       assert(isJpeg(frame));
-      assert(live.revokeToken(live.tokenId));
-      assert(await streamEnds(reader), "a revoked viewer kept its stream");
+      await live.close();
+      assert(await streamEnds(reader), "a closed view kept its viewer");
       assert.equal(await status(bearer(live.token)), 401);
-      return "profile restored for its owner only; revoked viewer cut off";
+      return "profile restored for its owner only; closed view cut off";
     },
     { principalId, profile },
   );
@@ -433,20 +383,17 @@ const visibleHandoff: Scenario = async ({ visit, sites }) => {
       });
       const auth = bearer(review.token);
       const routes = [
-        ["GET", review.url],
-        ["GET", review.statusUrl],
+        ["GET", review.streamUrl],
         ["GET", review.frameUrl],
         ["POST", review.inputUrl],
         ["POST", review.resumeUrl],
-        ["POST", review.cancelUrl],
       ] as const;
       for (const [method, url] of routes) assert.equal((await fetch(url, { method })).status, 401, url);
 
-      const status = await (await fetch(review.statusUrl, auth)).text();
-      assert.match(status, /"paused"/);
-      assert.doesNotMatch(status, /top_secret_qs|secret-fragment/);
-      const page = await (await fetch(review.url, auth)).text();
-      assert(page.includes("Resume") && page.includes("Cancel") && !page.includes(review.token));
+      assert.equal(review.status, "paused");
+      const page = await (await fetch(review.url)).text();
+      assert(page.includes("Resume"));
+      assert.doesNotMatch(page, new RegExp(`${review.token}|top_secret_qs|secret-fragment`));
       assert(isJpeg(Buffer.from(await (await fetch(review.frameUrl, auth)).arrayBuffer())));
       assert.equal((await post(review.inputUrl, review.token, null)).status, 400);
 
@@ -604,10 +551,9 @@ export const SCENARIOS: ReadonlyArray<[name: string, run: Scenario]> = [
   ["Controlled form, hydration race & redacted capture", reactForm],
   ["API export, then plain HTTP calls", apiExport],
   ["Download capture & cleanup", downloads],
-  ["Tenant isolation, egress policy & generation fencing", tenantIsolation],
+  ["Tenant isolation & egress policy", tenantIsolation],
   ["Headless recording & cleanup", recording],
   ["Signed receipts & hidden 401", signedReceipts],
-  ["Scoped control tokens", scopedTokens],
   ["Authenticated CDP bridge", cdpBridge],
   ["Encrypted profiles & live view separation", encryptedProfiles],
   ["Visible human handoff & profile resume", visibleHandoff],

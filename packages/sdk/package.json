@@ -4,8 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./traces": "./src/traces-public.ts"
+    ".": "./src/index.ts"
   },
   "dependencies": {
     "@belljar/bridge": "workspace:*",

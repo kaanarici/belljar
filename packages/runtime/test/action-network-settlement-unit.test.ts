@@ -1,11 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { BrowserControl } from "@belljar/contracts";
 import type { CdpSessionBridge } from "../src/cdp-bridge.ts";
-import {
-  awaitExpectation,
-  collectObservedRequests,
-  findServerRejection,
-} from "../src/executor/expectations.ts";
+import { collectObservedRequests, findServerRejection } from "../src/executor/expectations.ts";
 import { NetworkCapture } from "../src/network-capture.ts";
 
 const ORIGIN = "https://shop.test";
@@ -205,30 +200,6 @@ describe("event-driven settlement", () => {
     const { ok, at } = await waiting;
     expect(ok).toBe(true);
     expect(at - doneAt).toBeLessThan(15);
-  });
-
-  test("awaitExpectation resolves on the network event instead of the next 25 ms poll", async () => {
-    const { capture, start, respond, finish } = harness({ save: '{"id":1}' });
-    const mark = capture.markActionStart(ORIGIN);
-    const control = {} as BrowserControl;
-    const pending = awaitExpectation(
-      control,
-      { request: { method: "POST", path: "/api/save" } },
-      () => observedSince(capture, mark.seq),
-      Date.now() + 2_000,
-      (listener) => capture.onNetworkUpdate(listener),
-    ).then((verdict) => ({ verdict, at: performance.now() }));
-    await sleep(4);
-    start("save", "/api/save", "Fetch", "POST");
-    respond("save", 201);
-    finish("save");
-    const sentAt = performance.now();
-    const { verdict, at } = await pending;
-    expect(verdict).toEqual({
-      kind: "matched",
-      requestMatched: { method: "POST", url: `${ORIGIN}/api/save`, status: 201 },
-    });
-    expect(at - sentAt).toBeLessThan(12);
   });
 
   test("external-writer traffic and same-doc nav never poison ambient keys, and per-tab state stays isolated", async () => {

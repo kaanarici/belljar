@@ -390,24 +390,20 @@ describe("ControlState fences tab state by session and epoch", () => {
 
   test("close() during switchTab() never activates the new tab", async () => {
     const t = await fakeTabs();
-    await t.bridge.screencast.addFrameListener(() => {});
     t.hold("Target.attachToTarget");
-    t.hold("Page.stopScreencast");
     const switching = t.control.switchTab("B").then(
       () => "switched",
       (error: Error) => error.message,
     );
     await t.waitHeld("Target.attachToTarget");
-    // close() is now in progress, waiting on the screencast stop, when the switch's attach lands.
+    // The switch's attach lands once the control has closed.
     const closing = t.control.close();
-    await t.waitHeld("Page.stopScreencast");
     await t.release("Target.attachToTarget");
     expect(await switching).toMatch(/closed/);
     expect(t.bridge.sessionId).toBe("sess-A");
     expect(t.tabChanges).toEqual([]);
     expect(t.activations()).toEqual([]);
 
-    await t.release("Page.stopScreencast");
     await closing;
     expect(t.control.isClosed).toBe(true);
   });

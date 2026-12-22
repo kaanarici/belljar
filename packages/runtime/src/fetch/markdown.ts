@@ -243,5 +243,3 @@ export function extractHtmlDocument(html: string): ExtractedHtmlDocument {
   const [markdown, text] = [normalizeWs(renderNode(tree, false, 0)), normalizeWs(renderNode(tree, true, 0))];
   return { ...(title ? { title } : {}), markdown, text };
 }
-export const htmlToMarkdown = (html: string): string => extractHtmlDocument(html).markdown;
-export const htmlToText = (html: string): string => extractHtmlDocument(html).text;

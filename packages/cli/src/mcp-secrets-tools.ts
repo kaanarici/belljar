@@ -92,10 +92,13 @@ async function runHandleFill(
     ...opt("snapshotId", snapshotId),
     ...opt("timeoutMs", timeoutMs),
   };
-  const receipt: ActReceipt =
-    kind === "totp"
-      ? await session.fillTotp(target, secret, fillOptions)
-      : await session.fillSecret(target, secret, fillOptions);
+  const known = kind === "totp" && (await session.listSecrets()).find(({ name }) => name === secret);
+  if (kind === "totp" && !(known && known.type === "totp"))
+    throw new ToolError(
+      `"${secret}" is not a registered TOTP secret`,
+      known ? "invalid_secret" : "unknown_secret",
+    );
+  const receipt: ActReceipt = await session.fillSecret(target, secret, fillOptions);
 
   let finalReceipt = receipt;
   let snap = receipt.snapshot;

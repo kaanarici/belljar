@@ -7,9 +7,7 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LocalLeaseProvider } from "@belljar/engine";
-import { getGuardedControlBridge } from "@belljar/engine/internal";
-import { createCdpBridgeServer } from "../src/index.ts";
+import { connect, withLease } from "./driver.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "belljar-fence-"));
 const tracePath = join(scratch, "cdp-trace.log");
@@ -44,77 +42,29 @@ const framesSince = (mark: number) =>
     .slice(mark)
     .filter((l) => !CUSTODY.test(l));
 
-type Handle = NonNullable<ReturnType<typeof getGuardedControlBridge>>;
+type Handle = Parameters<Parameters<typeof withLease>[0]>[0]["handle"];
 type Fence = "stop" | "revoke";
 
 async function withDriver(
   run: (ctx: {
     handle: Handle;
-    send: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    send: Awaited<ReturnType<typeof connect>>["ask"];
     closed: Promise<number>;
   }) => Promise<void>,
 ): Promise<void> {
   writeFileSync(tracePath, "");
-  const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
-  try {
-    const deadline = Date.now() + 60_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "fence",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 800, height: 600 } },
-        egressPolicy: { allowLoopbackOrigins: [origin] },
-        deadlineMs: deadline,
-      },
-      "fence",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease refused");
-    const { lease, controlToken } = await provider.ready(pending);
-    const control = await provider.openControl(lease, "full", { token: controlToken.token });
-    const handle = getGuardedControlBridge(control);
-    if (!handle) throw new Error("no guarded bridge");
-    // Caches the lease's browser context: the worker guard's lookup then sends nothing, so it cannot be
-    // mistaken for the first frame of a fenced tab switch.
-    await handle.listTabs();
-    const bridge = await createCdpBridgeServer({
-      control,
-      leaseId: lease.leaseId,
-      generation: lease.generation,
-      role: "owner",
-      tokenHash: controlToken.tokenHash,
-    });
-    const ws = new WebSocket(bridge.wsUrl, {
-      headers: { Authorization: `Bearer ${controlToken.token}` },
-    } as unknown as string[]);
-    await new Promise((resolve) => {
-      ws.onopen = resolve;
-    });
-    const closed = new Promise<number>((resolve) => {
-      ws.onclose = (e) => resolve(e.code);
-    });
-    let nextId = 1;
-    const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
-    ws.onmessage = (e) => {
-      const msg = JSON.parse(String(e.data)) as Record<string, unknown>;
-      if (typeof msg.id === "number") waiters.get(msg.id)?.(msg);
-    };
-    const send = (method: string, params?: Record<string, unknown>) =>
-      new Promise<Record<string, unknown>>((resolve) => {
-        const id = nextId++;
-        waiters.set(id, resolve);
-        ws.send(JSON.stringify({ id, method, ...(params ? { params } : {}) }));
-      });
-    try {
-      await run({ handle, send, closed });
-    } finally {
-      ws.close();
-      await bridge.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
-    }
-  } finally {
-    await provider.close();
-  }
+  await withLease(
+    async ({ handle, endpoint }) => {
+      // Finds the lease's browser context first, so that looking it up is not taken for the first frame of a
+      // fenced command.
+      await handle.listTabs();
+      const { wsUrl, token } = await endpoint("owner");
+      const driver = await connect(wsUrl, token);
+      await run({ handle, send: driver.ask, closed: driver.closed });
+      driver.close();
+    },
+    [origin],
+  );
 }
 
 /** Fences the driver at its current interval; returns the trace length at the moment the fence returned. */
@@ -159,7 +109,8 @@ for (const how of ["stop", "revoke"] as const) {
       await Bun.sleep(1500);
       expect(mark).toBeGreaterThanOrEqual(0);
       expect(framesSince(mark)).toEqual([]);
-      expect(refused).toEqual(["Target.getTargetInfo:controller_busy", "Page.navigate:controller_busy"]);
+      // The first refused step ends the command: it never gets as far as the navigation.
+      expect(refused).toEqual(["Target.getTargetInfo:controller_busy"]);
       expect(buys).toBe(0);
     });
   }, 90_000);

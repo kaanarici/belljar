@@ -1,392 +1,322 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { randomUUID } from "node:crypto";
-import { decodeCreateLease, HTTP_V1_ROUTES, PROTOCOL_VERSION, WIRE_LIMITS } from "@belljar/contracts";
-import type { Server } from "bun";
-import { type DaemonAuditWiring, serveAuditRequest } from "./audit-wiring.ts";
-import { extractBearerToken } from "./auth.ts";
-import { createDaemonSockets, type DaemonWsData } from "./daemon-sockets.ts";
-import { EFFECTS_ROUTE, serveEffectRoute } from "./effect-route.ts";
-import { createRemoteFetchRoute } from "./fetch-route.ts";
-import { DaemonGraduatedReadStore } from "./graduated-reads.ts";
-import { agentOwners, serveLeaseRequest } from "./http-lease-routes.ts";
+import { debuglog } from "node:util";
+import { cdpSockets, type SocketData } from "@belljar/bridge";
 import {
-  assertAllowedRequestOrigin,
+  type AuditLog,
+  assertSameOrigin,
   badRequest,
-  closeIfAsked,
-  type DaemonHttpServer,
-  type DaemonHttpServerOptions,
-  healthResponse,
-  logUnexpectedError,
-  makeErrorResponse,
-  makeJsonResponse,
-  parseBoundedWaitMs,
-  readBoundedJson,
-  recordDaemonHttpDenial,
-  refusedCreate,
-  splitCreateProfile,
-} from "./http-request.ts";
-import { serveWorkspaceRoute } from "./lease-artifacts.ts";
-import { bindDirectory, listResponse } from "./lease-directory.ts";
-import { serveDaemonExtensionRoute } from "./lease-extensions.ts";
-import type { DrainResult } from "./leases.ts";
-import { DaemonHttpError } from "./ops.ts";
-import { serveWebhookRoute } from "./webhook-route.ts";
+  decodeCreateLease,
+  decodeLabelFilters,
+  decodeSegment,
+  type GraduatedReads,
+  HTTP_V1_ROUTES,
+  HttpError,
+  isLoopbackHost,
+  jsonReply,
+  metricsReply,
+  PROTOCOL_VERSION,
+  ROUTER_PRINCIPAL_HEADER,
+  replyToError,
+  serveArtifacts,
+  WIRE_LIMITS,
+} from "@belljar/contracts";
+import type { Server } from "bun";
+import { type Actor, actorOf, forbidden, holdsToken, requireActor, unauthorized } from "./auth.ts";
+import { serveEffects } from "./effects.ts";
+import type { DrainResult, LeaseManager } from "./leases.ts";
+import { toHttpError } from "./ops.ts";
+import type { Owners } from "./owners.ts";
+import { fetchRoute, graduatedReadRoute, type ReadOptions } from "./reads.ts";
+import { parseWait, type RouteOptions, readBody, serveLease } from "./routes.ts";
 
-async function serveNodeRequest(
-  req: Request,
-  url: URL,
-  { manager, auth }: DaemonHttpServerOptions,
+export interface HttpOptions extends Omit<RouteOptions, "origin">, ReadOptions {
+  readonly reads: GraduatedReads;
+  readonly hostname?: string;
+  readonly port?: number;
+  /** Listen on this Unix socket instead. */
+  readonly unix?: string;
+  readonly publicOrigin?: string;
+  /** Exit after this long without a session or a request. */
+  readonly idleShutdownMs?: number;
+  readonly onIdleShutdown?: () => void;
+  /** Set when sessions run in processes of their own. */
+  readonly owners?: Owners;
+  readonly onClosed: () => Promise<void>;
+}
+
+export interface DaemonServer {
+  readonly nodeId: string;
+  readonly bootId: string;
+  readonly hostname: string;
+  readonly port: number;
+  readonly origin: string;
+  readonly manager: LeaseManager;
+  readonly audit: AuditLog;
+  drain(graceMs?: number): Promise<DrainResult>;
+  close(): Promise<void>;
+}
+
+function metrics(
+  manager: LeaseManager,
+  sockets: ReturnType<typeof cdpSockets>["stats"],
+  elsewhere: number,
   requestId: string,
-  formatPrometheusMetrics: () => string,
-) {
-  const path = url.pathname;
-  if (req.method === "GET" && path === HTTP_V1_ROUTES.livez) {
-    return makeJsonResponse(200, { ok: true, state: manager.getNodeState() }, requestId);
-  }
-  if (req.method === "GET" && path === HTTP_V1_ROUTES.readyz) {
-    const nodeState = manager.getNodeState();
-    const ready = nodeState === "healthy";
-    return makeJsonResponse(ready ? 200 : 503, { ok: ready, state: nodeState }, requestId);
-  }
-  if (req.method === "GET" && path === HTTP_V1_ROUTES.metrics) {
-    return new Response(formatPrometheusMetrics(), {
-      status: 200,
-      headers: {
-        "content-type": "text/plain; version=0.0.4; charset=utf-8",
-        "cache-control": "no-store",
-        "x-request-id": requestId,
-      },
-    });
-  }
-  if (req.method === "POST" && path === HTTP_V1_ROUTES.adminDrain) {
-    if (!auth.hasAdminTokens()) throw new DaemonHttpError(403, "forbidden", "admin_drain_disabled");
-    if (!auth.authenticateAdmin(extractBearerToken(req))) {
-      throw new DaemonHttpError(401, "unauthorized", "invalid_admin_credential");
-    }
-    const graceRaw = url.searchParams.get("graceMs");
-    let graceMs: number | undefined;
-    if (graceRaw !== null && graceRaw !== "") {
-      const parsed = Number.parseInt(graceRaw, 10);
-      if (!Number.isFinite(parsed) || parsed < 0) throw badRequest("invalid_graceMs");
-      graceMs = parsed;
-    }
-    manager.transitionNodeState("draining");
-    manager.audit?.record({
-      event: "admin.drain",
-      principalId: null,
-      outcome: "ok",
-      ...(graceMs !== undefined ? { meta: { graceMs } } : {}),
-    });
-    void manager.drain(graceMs);
-    return makeJsonResponse(
-      202,
-      {
-        ok: true,
-        state: manager.getNodeState(),
-        activeLeases: agentOwners.get(manager)?.active ?? manager.activeLeaseCount(),
-        outstandingWork: manager.outstandingWorkCount(),
-      },
-      requestId,
-    );
-  }
-  if (req.method === "GET" && path === HTTP_V1_ROUTES.version) {
-    return makeJsonResponse(200, PROTOCOL_VERSION, requestId);
-  }
-  if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
-    return healthResponse(manager, requestId);
-  }
-  if (req.method === "GET" && path === HTTP_V1_ROUTES.capacity) {
-    if (!auth.authenticateCapacityReader(extractBearerToken(req))) {
-      throw new DaemonHttpError(401, "unauthorized", "invalid_capacity_credential");
-    }
-    if (manager.getHealthState() === "starting") {
-      return makeErrorResponse(503, "service_unavailable", requestId, { reason: "sampler_uninitialized" });
-    }
-    const capacity = manager.getCapacity();
-    const owners = agentOwners.get(manager);
-    return makeJsonResponse(
-      200,
-      owners ? { ...capacity, activeSlots: owners.active, maxActiveSlots: owners.maxOwners } : capacity,
-      requestId,
-    );
-  }
-
-  if (req.method === "POST" && path === HTTP_V1_ROUTES.leases) {
-    const actor = auth.authenticateRequestActor(req);
-    if (!actor) throw new DaemonHttpError(401, "unauthorized", "invalid_api_key");
-    const idempotencyKey = req.headers.get("idempotency-key")?.trim();
-    if (!idempotencyKey || idempotencyKey.length > 256) {
-      return makeErrorResponse(400, "bad_request", requestId, { reason: "missing_idempotency_key" });
-    }
-    const waitMs = parseBoundedWaitMs(
-      url.searchParams.get("waitMs"),
-      WIRE_LIMITS.DEFAULT_CREATE_WAIT_MS,
-      WIRE_LIMITS.MAX_CREATE_WAIT_MS,
-    );
-    const { rest, profile } = splitCreateProfile(
-      await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES),
-    );
-    const decoded = decodeCreateLease(rest);
-    if (!decoded.ok) {
-      return makeErrorResponse(400, "bad_request", requestId, { reason: decoded.reason });
-    }
-    const result = await manager.creator.createLease({
-      actor,
-      idempotencyKey,
-      body: decoded.value,
-      ...(profile ? { profile } : {}),
-      waitMs,
-      signal: req.signal,
-    });
-    return makeJsonResponse(result.status, result.reply, requestId, {
-      location: HTTP_V1_ROUTES.lease(result.reply.handle),
-    });
-  }
-  return makeErrorResponse(404, "not_found", requestId, { reason: "route_not_found" });
-}
-
-function serveWorkspaces(
-  req: Request,
-  url: URL,
-  { manager, auth }: DaemonHttpServerOptions,
-  requestId: string,
-  origin: string,
-) {
-  assertAllowedRequestOrigin(req, origin);
-  const principalId = auth.authenticateRequestActor(req)?.principalId;
-  const hook = manager.audit?.workspaceHook;
-  return serveWorkspaceRoute(req, url.pathname, manager.artifactStore, principalId, requestId, hook);
-}
-
-function serveArtifactRoute(
-  req: Request,
-  url: URL,
-  options: DaemonHttpServerOptions,
-  requestId: string,
-  origin: string,
-) {
-  if (url.pathname.startsWith(`${HTTP_V1_ROUTES.workspaces}/`)) {
-    return serveWorkspaces(req, url, options, requestId, origin);
-  }
-  if (
-    url.pathname === HTTP_V1_ROUTES.extensions ||
-    url.pathname.startsWith(`${HTTP_V1_ROUTES.extensions}/`)
-  ) {
-    assertAllowedRequestOrigin(req, origin);
-    return serveDaemonExtensionRoute(
-      req,
-      url.pathname,
-      options.manager.artifactStore,
-      options.auth,
-      requestId,
-      options.manager.audit,
-      (err) => recordDaemonHttpDenial(options.auditLog, options.auth, req, url.pathname, err),
-    );
-  }
-  return undefined;
-}
-
-export type DaemonHttpOptions = DaemonHttpServerOptions & {
-  graduatedReads?: DaemonGraduatedReadStore;
-  allowLoopbackGraduatedReads?: boolean;
-  /** Lets `POST /v1/fetch` name loopback origins. Default false. */
-  allowLoopbackFetch?: boolean;
-  /** Flushed (and closed when owned) after the drain on `close()`. */
-  audit?: DaemonAuditWiring;
-};
-export function isRecordingExport(method: string, path: string): boolean {
-  return method === "GET" && /^\/v1\/leases\/[^/]+\/live\/recording\/export$/.test(path);
-}
-
-// Bun 1.4.4 ignores per-request timeout overrides on Unix sockets. Use the same handler
-// on a lazy export-only listener so the standard idle limit still protects other routes.
-const exportListeners = new WeakMap<DaemonHttpServerOptions["manager"], () => string>();
-export function recordingSocket(server: DaemonHttpServer): string {
-  const listen = exportListeners.get(server.manager);
-  if (!listen) throw new Error("owner_export_unavailable");
-  return listen();
-}
-
-function listenForExports(
-  path: string,
-  serve: (req: Request, srv: Server<DaemonWsData>) => Promise<Response | undefined>,
-) {
-  // Bun's UnixServeOptions omits idleTimeout even though the Unix listener honors it.
-  const bind = { unix: path, idleTimeout: 0 } satisfies Bun.Serve.UnixServeOptions<DaemonWsData> & {
-    idleTimeout: number;
+): Response {
+  const { active, creates, refusals, nodeState } = manager;
+  const ending = active.filter((lease) => lease.isOver);
+  const failed = ending.filter((lease) => lease.hasFailedToEnd).length;
+  const states = ["healthy", "not_ready", "draining", "shutting_down"];
+  const leases = {
+    active: active.length - ending.length + elsewhere,
+    reaping: ending.length - failed,
+    reap_failed: failed,
   };
-  return Bun.serve<DaemonWsData>({
-    ...(bind as Bun.Serve.UnixServeOptions<DaemonWsData>),
+  const by = (label: string, counts: Iterable<[string | number, number]>) =>
+    [...counts].map(([key, count]) => [`${label}="${key}"`, count] as const);
+  return metricsReply(
+    "belljar_daemon",
+    [
+      [
+        "node_state",
+        "gauge",
+        "Lifecycle state of this daemon (1 = current).",
+        by(
+          "state",
+          states.map((state) => [state, Number(state === nodeState)]),
+        ),
+      ],
+      ["leases", "gauge", "Sessions by state.", by("state", Object.entries(leases))],
+      ["outstanding_work", "gauge", "Sessions being created or ended.", manager.outstanding],
+      [
+        "lease_creates_total",
+        "counter",
+        "Create requests by outcome.",
+        by("outcome", Object.entries(creates)),
+      ],
+      ["admission_refusals_total", "counter", "Refused creates by reason.", by("reason", refusals)],
+      ["egress_bytes_total", "counter", "Bytes sessions have loaded.", manager.egressBytes],
+      ["ws_connections_active", "gauge", "Open CDP WebSockets.", sockets.active],
+      ["ws_connections_total", "counter", "CDP WebSockets opened.", sockets.total],
+      ["ws_closes_total", "counter", "CDP WebSockets closed, by code.", by("code", sockets.closes)],
+    ],
+    requestId,
+  );
+}
+
+export function serveDaemon(options: HttpOptions): DaemonServer {
+  const { manager, credentials, owners, hostname = "127.0.0.1" } = options;
+  const { audit, webhooks, nodeId, bootId, artifacts } = manager.options;
+  let lastActivityAtMs = Date.now();
+  let busy = 0;
+  const touch = () => {
+    lastActivityAtMs = Date.now();
+  };
+  const { websocket, stats } = cdpSockets(touch);
+  if (owners)
+    owners.onLost = (leaseId) => {
+      for (const { principalId } of credentials.apiKeys)
+        manager
+          .reportLost(leaseId, principalId)
+          .catch((error: unknown) => debuglog("belljar")(`lost session: ${error}`));
+    };
+  const fetchPage = fetchRoute(options);
+  const graduatedReads = graduatedReadRoute(options.reads, options);
+
+  /** Where a caller may have its webhooks sent. Receivers on this machine need the operator's leave besides. */
+  const permitsWebhook = (actor: Actor) => (url: URL) => {
+    const isLocal = isLoopbackHost(url.hostname);
+    const listed = isLocal ? actor.allowLoopbackOrigins : actor.allowedOrigins;
+    return (
+      (isLocal && actor.allowAnyLoopback) ||
+      (listed?.includes(url.origin) ?? actor.allowPublicInternet !== false)
+    );
+  };
+
+  async function create(req: Request, url: URL, requestId: string): Promise<Response> {
+    const actor = requireActor(req, credentials);
+    const key = req.headers.get("idempotency-key")?.trim();
+    if (!key || key.length > 256) throw badRequest("missing_idempotency_key");
+    const waitMs = parseWait(url, WIRE_LIMITS.DEFAULT_CREATE_WAIT_MS, WIRE_LIMITS.MAX_CREATE_WAIT_MS);
+    if (owners && manager.nodeState === "healthy") {
+      const { principalId, keyId } = actor;
+      const isKnown = async () =>
+        (await manager.options.journal.find({ principalId, keyId, idempotencyKey: key })) !== undefined;
+      const created = await owners.create(req.clone() as Request, url, actor, key, isKnown);
+      if (created) return created;
+    }
+    const asked = await readBody(req, decodeCreateLease);
+    const { status, reply } = await manager.create(actor, key, asked, { waitMs, signal: req.signal });
+    return jsonReply(status, reply, requestId, { location: HTTP_V1_ROUTES.lease(reply.handle) });
+  }
+
+  function drainOverHttp(req: Request, url: URL, requestId: string): Response {
+    if (!credentials.adminTokens?.length) throw forbidden("admin_drain_disabled");
+    if (!holdsToken(req, credentials.adminTokens)) throw unauthorized("invalid_admin_credential");
+    const raw = url.searchParams.get("graceMs");
+    if (raw && !/^\d+$/.test(raw)) throw badRequest("invalid_graceMs");
+    const graceMs = raw ? Number(raw) : undefined;
+    audit.record({ event: "admin.drain", principalId: null, outcome: "ok", meta: { graceMs } });
+    void endAll(graceMs);
+    const { nodeState: state, active, outstanding: outstandingWork } = manager;
+    return jsonReply(202, { ok: true, state, activeLeases: active.length, outstandingWork }, requestId);
+  }
+
+  async function leases(req: Request, url: URL, requestId: string): Promise<Response> {
+    const { principalId } = requireActor(req, credentials);
+    const filters = decodeLabelFilters(url.searchParams);
+    if (!filters.ok) throw badRequest(filters.reason);
+    const all = owners ? await owners.list(url.search) : manager.list(principalId);
+    const found = all.filter(({ labels }) => filters.value.every(([key, value]) => labels[key] === value));
+    // A router checks that the list is of the daemon and tenant it asked for.
+    return jsonReply(200, { leases: found }, requestId, {
+      "x-belljar-boot-id": bootId,
+      [ROUTER_PRINCIPAL_HEADER]: encodeURIComponent(principalId),
+    });
+  }
+
+  async function route(
+    req: Request,
+    url: URL,
+    server: Server<SocketData>,
+    requestId: string,
+  ): Promise<Response | undefined> {
+    const { pathname: path } = url;
+    const under = (prefix: string) => path === prefix || path.startsWith(`${prefix}/`);
+    const { nodeState: state } = manager;
+    if (path.startsWith("/v1/")) assertSameOrigin(req, origin);
+    switch (`${req.method} ${path}`) {
+      case "GET /livez":
+        return jsonReply(200, { ok: true, state }, requestId);
+      case "GET /readyz":
+        return jsonReply(state === "healthy" ? 200 : 503, { ok: state === "healthy", state }, requestId);
+      case "GET /metrics":
+        return metrics(manager, owners?.relay.stats ?? stats, owners?.active ?? 0, requestId);
+      case "GET /v1/version":
+        return jsonReply(200, PROTOCOL_VERSION, requestId);
+      case "GET /v1/health": {
+        const health = state === "healthy" ? "accepting" : state === "draining" ? state : "unhealthy";
+        return jsonReply(state === "healthy" ? 200 : 503, { state: health }, requestId);
+      }
+      case "GET /v1/capacity":
+        if (!holdsToken(req, credentials.capacityReaderKeys))
+          throw unauthorized("invalid_capacity_credential");
+        return jsonReply(200, manager.capacity(), requestId);
+      case "POST /v1/admin/drain":
+        return drainOverHttp(req, url, requestId);
+      case "POST /v1/leases":
+        return create(req, url, requestId);
+      case "GET /v1/leases":
+        return leases(req, url, requestId);
+      case "POST /v1/fetch":
+        return fetchPage(req, requireActor(req, credentials), requestId);
+      case "GET /v1/audit": {
+        const { principalId } = actorOf(req, credentials) ?? {};
+        return audit.serve(
+          req,
+          { principalId, isAdmin: holdsToken(req, credentials.adminTokens) },
+          requestId,
+        );
+      }
+    }
+    if (path.startsWith("/v1/leases/")) {
+      const leaseId = decodeSegment(path.split("/")[3] ?? "", "invalid_lease_id");
+      const answer = owners ? await owners.serve(req, url, leaseId, origin, server as never) : false;
+      return answer === false ? serveLease(req, url, server, requestId, { ...options, origin }) : answer;
+    }
+    if (path.startsWith("/v1/effects/")) return serveEffects(req, credentials, requestId);
+    if (under("/v1/graduated-reads")) return graduatedReads(req, requireActor(req, credentials), requestId);
+    if (under("/v1/webhooks")) {
+      const actor = requireActor(req, credentials);
+      return webhooks.serve(req, actor.principalId, requestId, permitsWebhook(actor));
+    }
+    if (under("/v1/workspaces") || under("/v1/extensions")) {
+      const { principalId } = requireActor(req, credentials);
+      const served = serveArtifacts(req, { store: artifacts, principalId, requestId, audit });
+      if (served) return served;
+    }
+    throw new HttpError(404, "not_found", "route_not_found");
+  }
+
+  function recordDenial(req: Request, path: string, { status, code, reason = code, extra }: HttpError): void {
+    const isForeign = extra.principalId !== undefined && (status === 404 || status === 410);
+    if (status !== 401 && status !== 403 && !isForeign) return;
+    const actor = extra.principalId ? undefined : actorOf(req, credentials);
+    const principalId = extra.principalId ?? actor?.principalId;
+    if (!principalId) return;
+    const credentialId = extra.credentialId ?? actor?.keyId;
+    audit.record({
+      event: "auth.denied",
+      principalId,
+      credentialId,
+      outcome: "denied",
+      reason,
+      meta: { op: path, code, status },
+    });
+  }
+
+  const { unix } = options;
+  const server = Bun.serve<SocketData>({
+    ...(unix ? { unix } : { hostname, port: options.port ?? 0 }),
+    websocket: (owners?.relay.websocket as typeof websocket | undefined) ?? websocket,
     async fetch(req, srv) {
-      if (!isRecordingExport(req.method, new URL(req.url).pathname))
-        return new Response(null, { status: 404 });
-      const response = await serve(req, srv);
-      if (!response) throw new Error("missing_recording_response");
-      response.headers.set("connection", "close");
-      return response;
+      const requestId = randomUUID();
+      const url = new URL(req.url);
+      busy += 1;
+      touch();
+      // An export says nothing while it encodes, for longer than an idle connection may live.
+      if (url.pathname.endsWith("/live/recording/export")) srv.timeout(req, 0);
+      try {
+        return await route(req, url, srv, requestId);
+      } catch (error) {
+        const refusal = toHttpError(error);
+        recordDenial(req, url.pathname, refusal);
+        return replyToError(refusal.reason === "operation_failed" ? error : refusal, req, requestId);
+      } finally {
+        busy -= 1;
+        touch();
+      }
     },
   });
-}
+  const port = server.port ?? 0;
+  const origin = options.publicOrigin ?? `http://${hostname}:${port}`;
 
-function publicWsOrigin(base: string, req: Request): string {
-  try {
-    const u = new URL(base);
-    const wsProto = u.protocol === "https:" ? "wss:" : "ws:";
-    return `${wsProto}//${u.host}`;
-  } catch {
-    const fallback = new URL(req.url);
-    const wsProto = fallback.protocol === "https:" ? "wss:" : "ws:";
-    return `${wsProto}//${fallback.host}`;
-  }
-}
+  const { idleShutdownMs } = options;
+  const idle =
+    idleShutdownMs &&
+    setInterval(
+      () => {
+        const isBusy = busy > 0 || manager.active.length > 0 || manager.outstanding > 0 || owners?.active;
+        if (isBusy || Date.now() - lastActivityAtMs < idleShutdownMs) return;
+        void drain(0).then(options.onIdleShutdown);
+      },
+      Math.min(1_000, Math.max(100, idleShutdownMs / 4)),
+    );
+  if (idle) idle.unref();
 
-export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpServer {
-  const hostname = options.hostname ?? "127.0.0.1";
-  const reads =
-    options.graduatedReads ??
-    new DaemonGraduatedReadStore({ allowLoopback: Boolean(options.allowLoopbackGraduatedReads) });
-  reads.bindStores(options);
-  const requestedPort = options.port ?? 0;
-  const { manager, auth, auditLog } = options;
-  const auditService = options.auditService ?? options.audit?.audit.service;
-  reads.bindAudit(manager.audit);
-  const remoteFetch = createRemoteFetchRoute(options);
-  const owners = bindDirectory(options);
-
-  let inFlightRequests = 0;
-  let lastActivityAtMs = Date.now();
-  let idleTimer: ReturnType<typeof setInterval> | undefined;
-  let serverClosed = false;
-  let server: Server<DaemonWsData>;
-
-  const sockets = createDaemonSockets(manager, () => {
-    lastActivityAtMs = Date.now();
-  });
-  const metrics = () => sockets.formatPrometheusMetrics() + reads.formatPrometheusMetrics();
-
-  const toPublicWsOrigin = (req: Request) =>
-    publicWsOrigin(options.publicOrigin ?? `http://${hostname}:${server.port}`, req);
-  server = Bun.serve<DaemonWsData>({
-    ...(options.unix ? { unix: options.unix } : { hostname, port: requestedPort }),
-    fetch: async (req, srv) => closeIfAsked(refusedCreate(req, options) ?? (await serve(req, srv)), options),
-    websocket: sockets.websocket,
-  });
-
-  let exports: Server<DaemonWsData> | undefined;
-  if (options.unix && !options.refuseCreates) {
-    const path = `${options.unix}.e`;
-    exportListeners.set(manager, () => {
-      exports ??= listenForExports(path, serve);
-      return path;
-    });
-  }
-
-  async function serve(req: Request, srv: Server<DaemonWsData>): Promise<Response | undefined> {
-    const requestId = randomUUID();
-    inFlightRequests += 1;
-    lastActivityAtMs = Date.now();
-    try {
-      const url = new URL(req.url);
-      if (isRecordingExport(req.method, url.pathname)) srv.timeout(req, 0);
-      if (/^\/v1\/webhooks(?:\/|$)/.test(url.pathname))
-        return await serveWebhookRoute(req, options, requestId, origin);
-      if (url.pathname === HTTP_V1_ROUTES.audit || url.pathname === HTTP_V1_ROUTES.auditExport) {
-        assertAllowedRequestOrigin(req, origin);
-        return await serveAuditRequest(req, url, { auth, service: auditService, auditLog }, requestId);
-      }
-      const graduated = await reads.handle(req, url.pathname, auth, requestId);
-      if (graduated) return graduated;
-      if (url.pathname === HTTP_V1_ROUTES.fetch) return await remoteFetch(req, requestId, origin);
-      if (url.pathname.startsWith(EFFECTS_ROUTE)) {
-        return await serveEffectRoute(req, url.pathname, auth, manager, requestId, origin);
-      }
-      const artifact = serveArtifactRoute(req, url, options, requestId, origin);
-      if (artifact) return await artifact;
-      if (url.pathname.startsWith(`${HTTP_V1_ROUTES.leases}/`)) {
-        return await serveLeaseRequest(req, srv, url, options, requestId, origin, toPublicWsOrigin);
-      }
-      if (req.method === "GET" && url.pathname === HTTP_V1_ROUTES.leases) {
-        assertAllowedRequestOrigin(req, origin);
-        return await listResponse(options, req, url, requestId, owners);
-      }
-      return await serveNodeRequest(req, url, options, requestId, metrics);
-    } catch (error) {
-      if (error instanceof DaemonHttpError) {
-        recordDaemonHttpDenial(auditLog, auth, req, new URL(req.url).pathname, error);
-        return makeErrorResponse(error.status, error.code, requestId, {
-          ...(error.reason ? { reason: error.reason } : {}),
-          ...(error.retryable !== undefined ? { retryable: error.retryable } : {}),
-          ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
-        });
-      }
-      logUnexpectedError(req, requestId, error);
-      return makeErrorResponse(500, "internal_error", requestId, { reason: "unexpected_error" });
-    } finally {
-      inFlightRequests = Math.max(0, inFlightRequests - 1);
-      lastActivityAtMs = Date.now();
-    }
-  }
-
-  const boundPort = server.port ?? requestedPort;
-  const origin = options.publicOrigin ?? `http://${hostname}:${boundPort}`;
-
-  let closePromise: Promise<DrainResult> | null = null;
-  const closeAll = (graceMs = 0): Promise<DrainResult> => {
-    if (closePromise) return closePromise;
-    serverClosed = true;
-    if (idleTimer) {
-      clearInterval(idleTimer);
-      idleTimer = undefined;
-    }
-    closePromise = (async () => {
-      const result = await manager.drain(graceMs);
-      exportListeners.delete(manager);
-      exports?.stop(true);
+  /** Sessions in other processes end at once: nobody would be left to end them later. */
+  const endAll = async (graceMs?: number) => (await Promise.all([manager.drain(graceMs), owners?.end()]))[0];
+  let drained: Promise<DrainResult> | undefined;
+  const drain = (graceMs?: number): Promise<DrainResult> => {
+    drained ??= (async () => {
+      if (idle) clearInterval(idle);
+      const result = await endAll(graceMs);
       server.stop(true);
-      await options.audit?.close();
+      await options.onClosed();
       return result;
     })();
-    return closePromise;
+    return drained;
   };
-
-  if (options.idleShutdownMs !== undefined && options.idleShutdownMs > 0) {
-    const idleCutoff = options.idleShutdownMs;
-    const pollMs = Math.min(1_000, Math.max(100, Math.floor(idleCutoff / 4)));
-    idleTimer = setInterval(() => {
-      if (
-        !serverClosed &&
-        inFlightRequests === 0 &&
-        manager.activeLeaseCount() === 0 &&
-        !options.isBusy?.() &&
-        manager.pendingReapCount() === 0 &&
-        Date.now() - lastActivityAtMs >= idleCutoff
-      ) {
-        void closeAll(0).finally(() => {
-          options.onIdleShutdown?.();
-        });
-      }
-    }, pollMs);
-    idleTimer.unref?.();
-  }
-
   return {
-    nodeId: manager.nodeId,
-    bootId: manager.bootId,
+    nodeId,
+    bootId,
     hostname,
-    port: boundPort,
+    port,
     origin,
     manager,
-    auth,
-    ...(auditService ? { auditService } : {}),
-    health() {
-      lastActivityAtMs = Date.now();
-      return healthResponse(manager, randomUUID());
-    },
-    drain(graceMs?: number): Promise<DrainResult> {
-      return closeAll(graceMs);
-    },
-    async close(): Promise<void> {
-      await closeAll(0);
-    },
+    audit,
+    drain,
+    close: async () => void (await drain(0)),
   };
 }

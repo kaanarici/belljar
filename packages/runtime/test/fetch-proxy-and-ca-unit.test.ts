@@ -8,7 +8,6 @@ import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MemoryArtifactStore } from "@belljar/contracts";
 import { HostEgressBroker } from "@belljar/engine";
 import {
   EncryptedProfileStore,
@@ -476,13 +475,9 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
     );
   });
 
-  test("loadAsync injects cookies from ArtifactStore-backed EncryptedProfileStore only on allowedOrigins", async () => {
+  test("a saved login's cookies go only to its own origins", async () => {
     const nowMs = Date.now();
-    const artifactStore = new MemoryArtifactStore();
-    const store = new EncryptedProfileStore({
-      masterKey: generateProfileMasterKey(),
-      artifactStore,
-    });
+    const store = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
     await store.saveAsync({
       principalId: "tenant-s3",
       profileId: "corp-profile",
@@ -539,7 +534,7 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
       "fetch_failed",
     );
 
-    await store.revokeAsync("tenant-s3", "corp-profile", nowMs + 1);
+    store.revoke("tenant-s3", "corp-profile", nowMs + 1);
     let revokedErr: unknown;
     try {
       await fetchPage(`${originA}/echo`, {

@@ -197,3 +197,45 @@ export function computeMyersLineDiff(
     text: [`# diff snap=${snapshotId} base=${baseSnapshotId}`, ...out].join("\n"),
   };
 }
+
+/** Zero-context unified diff (`@@ -a,b +c,d @@` hunks) between two rendered trees. */
+export function unifiedLineDiff(
+  prev: string,
+  curr: string,
+): { diff: string; addedLines: number; removedLines: number } {
+  const out: string[] = [];
+  let added = 0;
+  let removed = 0;
+  let oldLine = 1;
+  let newLine = 1;
+  let hunk: { oldStart: number; newStart: number; lines: string[]; del: number; ins: number } | null = null;
+  const flush = () => {
+    if (!hunk) return;
+    const oldStart = hunk.del === 0 ? hunk.oldStart - 1 : hunk.oldStart;
+    const newStart = hunk.ins === 0 ? hunk.newStart - 1 : hunk.newStart;
+    out.push(`@@ -${oldStart},${hunk.del} +${newStart},${hunk.ins} @@`, ...hunk.lines);
+    hunk = null;
+  };
+  for (const op of lineDiffOps(prev.split("\n"), curr.split("\n"))) {
+    if (op.type === "equal") {
+      flush();
+      oldLine++;
+      newLine++;
+      continue;
+    }
+    hunk ??= { oldStart: oldLine, newStart: newLine, lines: [], del: 0, ins: 0 };
+    if (op.type === "delete") {
+      hunk.lines.push(`-${op.line}`);
+      hunk.del++;
+      removed++;
+      oldLine++;
+    } else {
+      hunk.lines.push(`+${op.line}`);
+      hunk.ins++;
+      added++;
+      newLine++;
+    }
+  }
+  flush();
+  return { diff: out.join("\n"), addedLines: added, removedLines: removed };
+}

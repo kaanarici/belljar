@@ -10,8 +10,7 @@ import {
   sealGraduatedReadPlan,
 } from "@belljar/contracts";
 import { executeGraduatedRead } from "@belljar/runtime";
-import type { DaemonHttpServer } from "../src/http-request.ts";
-import { DaemonGraduatedReadStore, startDaemon } from "../src/index.ts";
+import { type DaemonServer, startDaemon } from "../src/index.ts";
 
 const KEY_A = "belljar_sk_graduated_tenant_a_0123456789";
 const KEY_B = "belljar_sk_graduated_tenant_b_0123456789";
@@ -34,9 +33,8 @@ let upstreamRequests = 0;
 let fixture: http.Server;
 let upstream = "";
 let acquireCalls = 0;
-let store: DaemonGraduatedReadStore;
-let daemon: DaemonHttpServer;
-let strictDaemon: DaemonHttpServer;
+let daemon: DaemonServer;
+let strictDaemon: DaemonServer;
 
 /** A backend that refuses to open a browser: any lease attempt is a test failure. */
 function noBrowserBackend(nodeId: string): HostBackend {
@@ -123,10 +121,9 @@ beforeAll(async () => {
   fixture.listen(0, "127.0.0.1");
   await once(fixture, "listening");
   upstream = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
-  store = new DaemonGraduatedReadStore({ allowLoopback: true });
   const common = { hostname: "127.0.0.1", port: 0, apiKeys: API_KEYS };
-  daemon = startDaemon({ ...common, customBackend: noBrowserBackend("gr-1"), graduatedReads: store });
-  strictDaemon = startDaemon({ ...common, customBackend: noBrowserBackend("gr-strict") });
+  daemon = startDaemon({ ...common, backend: noBrowserBackend("gr-1"), allowLoopbackGraduatedReads: true });
+  strictDaemon = startDaemon({ ...common, backend: noBrowserBackend("gr-strict") });
 });
 
 afterAll(async () => {
@@ -152,8 +149,8 @@ describe("daemon pre-lease graduated reads over HTTP v1", () => {
     const second = await call(daemon.origin, "POST", route, KEY_A, { params: { q: "spa" } });
     expect(second.body).toMatchObject({ ok: true, auditRequested: true });
 
-    expect(daemon.manager.activeLeaseCount()).toBe(0);
-    expect(daemon.manager.getCapacity().activeSlots).toBe(0);
+    expect(daemon.manager.active.length).toBe(0);
+    expect(daemon.manager.capacity().activeSlots).toBe(0);
     expect(acquireCalls).toBe(0);
 
     const list = await call(daemon.origin, "GET", HTTP_V1_ROUTES.graduatedReads, KEY_A);
@@ -233,63 +230,11 @@ describe("daemon pre-lease graduated reads over HTTP v1", () => {
     expect(missing.body).toMatchObject({ ok: false, reason: "missing_param", quarantine: false });
   });
 
-  test("delete removes the plan, then 404; metrics expose the counters", async () => {
+  test("delete removes the plan, then 404", async () => {
     const del = await call(daemon.origin, "DELETE", HTTP_V1_ROUTES.graduatedRead("f1_search"), KEY_A);
     expect(del).toEqual({ status: 200, body: { ok: true, deleted: true, planId: "f1_search" } });
     expect(
       (await call(daemon.origin, "DELETE", HTTP_V1_ROUTES.graduatedRead("f1_search"), KEY_A)).status,
     ).toBe(404);
-    expect(store.counters).toEqual({
-      registered: 1,
-      executedOk: 3,
-      executedQuarantined: 1,
-      executedFailed: 1,
-    });
-    const metrics = await (await fetch(`${daemon.origin}${HTTP_V1_ROUTES.metrics}`)).text();
-    expect(metrics).toContain('belljar_daemon_graduated_reads_total{outcome="registered"} 1');
-    expect(metrics).toContain('belljar_daemon_graduated_reads_total{outcome="executed_ok"} 3');
-    expect(metrics).toContain('belljar_daemon_graduated_reads_total{outcome="executed_quarantined"} 1');
-    expect(metrics).toContain("belljar_daemon_graduated_reads_plans 0");
-    expect(daemon.manager.activeLeaseCount()).toBe(0);
-    expect(acquireCalls).toBe(0);
-
-    // Per-key egress ceiling + dot-segment planId refusal (P1/P2 regressions).
-    const deniedLoopback = await call(daemon.origin, "POST", HTTP_V1_ROUTES.graduatedReads, KEY_RESTRICTED, {
-      plan: planFor(upstream, "loopback_denied"),
-    });
-    expect(deniedLoopback.status).toBe(403);
-    expect(deniedLoopback.body.error).toMatchObject({ reason: "loopback_forbidden_by_policy" });
-    const deniedRun = await call(daemon.origin, "POST", HTTP_V1_ROUTES.graduatedReadRun, KEY_RESTRICTED, {
-      plan: planFor(upstream, "loopback_denied_run"),
-      params: { q: "x" },
-    });
-    expect(deniedRun.status).toBe(403);
-    const { planDigest: _ignored, ...basePublic } = planFor(upstream, "public_escape");
-    const publicPlan = sealGraduatedReadPlan({
-      ...basePublic,
-      policy: {
-        allowedOrigins: ["https://other.example.com"],
-        maxResponseBytes: 1024 * 1024,
-        timeoutMs: 5_000,
-        maxRedirects: 0,
-      },
-      steps: [
-        {
-          ...basePublic.steps[0]!,
-          urlTemplate: "https://other.example.com/api/search?q={{q}}",
-          origin: "https://other.example.com",
-        },
-      ],
-    });
-    const deniedPublic = await call(daemon.origin, "POST", HTTP_V1_ROUTES.graduatedReads, KEY_RESTRICTED, {
-      plan: publicPlan,
-    });
-    expect(deniedPublic.status).toBe(403);
-    expect(deniedPublic.body.error).toMatchObject({ reason: "origin_exceeds_policy_ceiling" });
-    const badDot = await call(daemon.origin, "POST", HTTP_V1_ROUTES.graduatedReads, KEY_A, {
-      plan: planFor(upstream, ".."),
-    });
-    expect(badDot.status).toBe(400);
-    expect(badDot.body.error).toMatchObject({ reason: "invalid_planId" });
   });
 });

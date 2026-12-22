@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isIP } from "node:net";
-import { isLoopbackIp, isPrivateOrReservedIp } from "@belljar/engine";
-import { parseIpv6Bytes } from "@belljar/engine/internal";
+
+import { isIpLiteral, isLoopbackIp, isPrivateOrReservedIp } from "@belljar/contracts";
 
 export const NAVIGATION_BLOCK_CATEGORIES = ["trackers", "social", "file_shares"] as const;
 export type NavigationBlockCategory = (typeof NAVIGATION_BLOCK_CATEGORIES)[number];
@@ -69,8 +68,7 @@ export const normalizeHostname = (raw: string): string =>
 export const isLoopbackHostOrIp = (host: string): boolean =>
   host === "localhost" || host.endsWith(".localhost") || isLoopbackIp(host);
 
-export const isPrivateIpLiteral = (host: string): boolean =>
-  (isIP(host) !== 0 || parseIpv6Bytes(host) !== null) && isPrivateOrReservedIp(host);
+export const isPrivateIpLiteral = (host: string): boolean => isIpLiteral(host) && isPrivateOrReservedIp(host);
 
 export function canonicalOrigin(url: URL): string {
   const host = normalizeHostname(url.hostname);

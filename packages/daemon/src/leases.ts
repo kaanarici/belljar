@@ -1,490 +1,644 @@
+// SPDX-License-Identifier: Apache-2.0
+// Every session this daemon runs, from the request that creates it to the confirmed end of its browser.
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
-import type { EncryptedProfileStore } from "@belljar/runtime";
-import type { AuthenticatedApiKey } from "./actor-policy.ts";
-import type { DaemonAudit } from "./audit-wiring.ts";
-import type { DaemonAuthStore } from "./auth.ts";
-import { admissionLabels, type DaemonJournal } from "./journal.ts";
-import { LeaseAccess } from "./lease-access.ts";
-import { LeaseCreator } from "./lease-create.ts";
-import * as Lease from "./lease-model.ts";
-import { LeaseReaper, raceDeadline } from "./lease-reaper.ts";
-import { DaemonHttpError } from "./ops.ts";
-import { DaemonWebhooks } from "./webhooks.ts";
+import {
+  type ArtifactStore,
+  type AuditLog,
+  badRequest,
+  canonicalWireJson,
+  HttpError,
+  inTurn,
+  sanitizeRetirementReceipt,
+  settlesWithin,
+  sha256Hex,
+  type Webhooks,
+  WIRE_LIMITS,
+  WS_CLOSE_CODES,
+} from "@belljar/contracts";
+import type { SecretVault } from "@belljar/engine";
+import { type EncryptedProfileStore, RuntimeSession, resolveSessionRender } from "@belljar/runtime";
+import { auditEgress } from "./audit.ts";
+import { type Actor, egressFor } from "./auth.ts";
+import { archiveLease, mountWorkspace, stageExtensions } from "./files.ts";
+import { type Grant, Grants } from "./grants.ts";
+import type { CreateKey, Journal, JournalRecord } from "./journal.ts";
+import { type Ending, egressBytes, Lease, type RunningLease } from "./lease.ts";
+import { loadProfile } from "./profiles.ts";
 
-export {
-  isSafeBasename,
-  type LeaseDownloadEntry,
-  type LeaseUploadReceipt,
-  MAX_LEASE_UPLOAD_FILES,
-  MAX_LEASE_UPLOAD_TOTAL_BYTES,
-  MAX_UPLOAD_BYTES,
-} from "./lease-files.ts";
-export type {
-  DaemonCapacity,
-  DaemonHostBackend,
-  DaemonHostCapacity,
-  DaemonMetricsSnapshot,
-  DrainResult,
-  LeaseProfileRequest,
-  ManagedLeaseReapState,
-} from "./lease-model.ts";
+const log = debuglog("belljar");
+/** How long an ended lease stays in memory; the journal knows it for longer. */
+const KEEP_ENDED_MS = 15 * 60_000;
+/** A slow artifact store may not keep a browser alive longer than this. */
+const ARCHIVE_MS = 10_000;
 
-class DirectoryLeaseCreator extends LeaseCreator {
-  override createLease(params: Parameters<LeaseCreator["createLease"]>[0]) {
-    const labels = params.body.labels;
-    return admissionLabels.run(labels && { ...labels }, () => super.createLease(params));
-  }
+/** What runs the browsers: local Chrome or Firecracker. */
+export interface DaemonBackend extends Contracts.HostBackend {
+  admissionSnapshot?(): Contracts.HostAdmissionSnapshot;
+  rotateLeaseProxy?(
+    leaseId: string,
+    generation: number,
+    proxy: Contracts.UpstreamProxyConfig | null,
+    options?: {
+      closeActiveConnections?: boolean;
+      pinnedProxyHosts?: ReadonlyMap<string, { ip: string; family: 4 | 6 }>;
+    },
+  ): Contracts.RotateProxyReply;
+  /** The lease's secrets; only backends that can stop them from leaking have any. */
+  getLeaseSecretVault?(leaseId: string): SecretVault | undefined;
 }
 
-/** Records each lease's refused egress before teardown drops its control channel. */
-class AuditedLeaseReaper extends LeaseReaper {
-  constructor(
-    private readonly leaseCtx: Lease.LeaseContext,
-    options: ConstructorParameters<typeof LeaseReaper>[1],
-  ) {
-    super(leaseCtx, options);
-  }
-
-  override startTeardown(...args: Parameters<LeaseReaper["startTeardown"]>) {
-    this.leaseCtx.audit?.observeEgress(args[0]);
-    return super.startTeardown(...args);
-  }
-}
-
-export interface DaemonLeaseManagerOptions extends Contracts.WebhookOptions {
-  nodeId: string;
-  bootId: string;
-  backend: Lease.DaemonHostBackend;
-  auth: DaemonAuthStore;
-  journal: DaemonJournal;
-  defaultRenderProfile?: Contracts.RenderProfile;
-  drainGraceMs?: number;
-  compactionIntervalMs?: number;
-  initialNodeState?: Contracts.NodeLifecycleState;
-  /**
-   * When true, DELETE /v1/leases/:id synchronously revokes auth, gateways, op lane, and egress
-   * binding, marks the lease `reaping`, returns 200 { ok: true, reaping: true } in <2ms, and
-   * finishes VM/Chrome teardown on a bounded background reaper queue while keeping admission slots
-   * held. The lease is only marked retired in the journal after `provider.end()` succeeds.
-   * Callers may pass `?sync=1` to force synchronous confirmed-reap semantics.
-   */
-  asyncReap?: boolean;
-  /** Maximum concurrent background reap tasks when asyncReap is enabled (default: 4). */
-  maxConcurrentReaps?: number;
-  /** Hard cap on pending entries waiting in the background reap queue (default: 256). */
-  maxReapQueueDepth?: number;
-  /** Encrypted principal-bound profile store backing `profileId` on create and `/profile/save`. */
-  profileStore?: EncryptedProfileStore;
-  /** Post-close download archive and persistent workspaces (`/v1/workspaces`, `CreateLease.workspaceId`). */
-  artifactStore?: Contracts.ArtifactStore;
-  defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
-  defaultFallbackUpstreamProxies?: readonly Contracts.UpstreamProxyConfig[];
-  onLeaseAdmitted?: (leaseId: string) => void;
-  audit?: DaemonAudit;
-  allowLoopbackProxy?: boolean;
-  /** Lets explicit proxy rotations enable remote DNS (`socks5h:` / `allowUpstreamHostnameResolution`). Default false. */
-  allowRemoteProxyDns?: boolean;
-  caBundlePem?: string | readonly string[];
-}
-
-export class DaemonLeaseManager {
-  readonly webhooks: DaemonWebhooks;
+export interface LeaseManagerOptions {
   readonly nodeId: string;
   readonly bootId: string;
-  private readonly ctx: Lease.LeaseContext;
-  readonly creator: LeaseCreator;
-  readonly access: LeaseAccess;
-  private readonly reaper: LeaseReaper;
-  readonly allowLoopbackProxy: boolean;
-  readonly allowRemoteProxyDns: boolean;
-  readonly caBundlePem?: string | readonly string[];
-  readonly defaultUpstreamProxy?: Contracts.UpstreamProxyConfig;
-  readonly defaultFallbackUpstreamProxies?: readonly Contracts.UpstreamProxyConfig[];
-  private readonly drainGraceMs: number;
-  private readonly asyncReap: boolean;
-  private healthState: Contracts.HealthState = "accepting";
-  private compactionTimer?: ReturnType<typeof setInterval>;
+  readonly backend: DaemonBackend;
+  readonly journal: Journal;
+  readonly audit: AuditLog;
+  readonly webhooks: Webhooks;
+  readonly artifacts?: ArtifactStore;
+  readonly profiles?: EncryptedProfileStore;
+  readonly upstreamProxy?: Contracts.UpstreamProxyConfig;
+  /** `DELETE` answers once the lease is cut off, and its browser is taken down behind it. */
+  readonly asyncReap?: boolean;
+}
 
-  constructor(options: DaemonLeaseManagerOptions) {
-    this.nodeId = options.nodeId;
-    this.bootId = options.bootId;
-    this.ctx = new Lease.LeaseContext(options.backend, options.auth, options.journal, options.bootId);
-    this.ctx.artifactStore = options.artifactStore;
-    const { audit } = options;
-    this.ctx.audit = audit;
-    const onMutation = audit?.webhookHook(options.onMutation) ?? options.onMutation;
-    const { allowLoopbackWebhooks, webhookTimeoutMs, controlStore, maxAttempts, retryBackoffMs } = options;
-    this.webhooks = new DaemonWebhooks({
-      allowLoopbackWebhooks,
-      webhookTimeoutMs,
-      ...(controlStore ? { controlStore, claimOwner: options.claimOwner ?? options.nodeId } : {}),
-      ...(maxAttempts !== undefined ? { maxAttempts } : {}),
-      ...(retryBackoffMs !== undefined ? { retryBackoffMs } : {}),
-      ...(options.dlqPollIntervalMs !== undefined ? { dlqPollIntervalMs: options.dlqPollIntervalMs } : {}),
-      ...(onMutation ? { onMutation } : {}),
-    });
-    this.webhooks.bind(this.ctx, options.onLeaseAdmitted);
-    if (audit) this.auditLifecycle(audit);
-    this.creator = new DirectoryLeaseCreator(
-      this.ctx,
-      options.profileStore,
-      options.defaultRenderProfile,
-      options.defaultUpstreamProxy,
+export interface DrainResult {
+  readonly ok: boolean;
+  readonly timedOut: boolean;
+  readonly unreapedCount: number;
+}
+
+/** `principalId` when a tenant asked for a session that is not theirs, which the audit log should show. */
+const notFound = (principalId?: string) =>
+  new HttpError(404, "not_found", "lease_not_found", undefined, { retryable: false, principalId });
+const lost = () => new HttpError(410, "lease_lost", "owner_boot_lost");
+export const staleGeneration = () => new HttpError(409, "stale_generation", "generation_mismatch");
+
+const isConfirmed = (receipt: Contracts.RetirementReceipt) =>
+  (receipt.ok as boolean) !== false && !receipt.reaping;
+
+/** A provider's words for "no", as one of the reasons callers know. */
+const refusalReason = (raw = "") =>
+  /host_memory_ceiling|host_cpu_ceiling|refill_cap_reached|warm_slot_not_found/.exec(raw)?.[0] ??
+  (/draining|provider_closed/.test(raw) ? "host_draining" : "max_active_slots_reached");
+
+export class LeaseManager {
+  readonly leases = new Map<string, Lease>();
+  readonly grants = new Grants((grant) => this.#closeGrant(grant));
+  readonly creates = { accepted: 0, replayed: 0, refused: 0, error: 0 };
+  readonly refusals = new Map<string, number>();
+  nodeState: Contracts.NodeLifecycleState = "healthy";
+  readonly #keys = new WeakMap<Lease, CreateKey>();
+  readonly #work = new Set<Promise<unknown>>();
+  readonly #draining = Promise.withResolvers<void>();
+  readonly #sweeps: ReturnType<typeof setInterval>[];
+  #drained?: Promise<DrainResult>;
+  #isClosed = false;
+  #endedEgressBytes = 0;
+
+  constructor(readonly options: LeaseManagerOptions) {
+    this.#sweeps = [
+      setInterval(() => this.#endWhatIsGone(), 1_000),
+      setInterval(() => {
+        this.grants.sweep();
+        options.backend.evictRetired?.();
+        options.journal.sweep().catch((error: unknown) => log(`journal: sweep failed: ${error}`));
+      }, 60_000),
+    ];
+    for (const sweep of this.#sweeps) sweep.unref();
+  }
+
+  get active(): Lease[] {
+    return [...this.leases.values()].filter((lease) => !lease.retirement);
+  }
+  /** Creates and ends under way. */
+  get outstanding(): number {
+    return this.#work.size;
+  }
+  get egressBytes(): number {
+    return this.active.reduce(
+      (total, lease) => total + egressBytes(lease.running?.control),
+      this.#endedEgressBytes,
     );
-    this.access = new LeaseAccess(this.ctx, options.profileStore);
-    this.reaper = new AuditedLeaseReaper(this.ctx, {
-      maxConcurrentReaps: Math.max(1, Math.floor(options.maxConcurrentReaps ?? 4)),
-      maxReapQueueDepth: Math.max(1, Math.floor(options.maxReapQueueDepth ?? 256)),
-    });
-    this.allowLoopbackProxy = options.allowLoopbackProxy === true;
-    this.allowRemoteProxyDns = options.allowRemoteProxyDns === true;
-    this.caBundlePem = options.caBundlePem;
-    this.defaultUpstreamProxy = options.defaultUpstreamProxy;
-    this.defaultFallbackUpstreamProxies = options.defaultFallbackUpstreamProxies;
-    this.drainGraceMs = options.drainGraceMs ?? 30_000;
-    this.asyncReap = Boolean(options.asyncReap);
-    if (options.initialNodeState) {
-      this.transitionNodeState(options.initialNodeState);
-    }
-
-    const intervalMs = options.compactionIntervalMs ?? 60_000;
-    if (intervalMs > 0) {
-      this.compactionTimer = setInterval(() => {
-        this.compact();
-      }, intervalMs);
-      this.compactionTimer.unref?.();
-    }
   }
 
-  get audit(): DaemonAudit | undefined {
-    return this.ctx.audit;
+  generationOf(lease: Lease): number {
+    const known = this.options.backend.status(lease.leaseId)?.generation;
+    return known ?? lease.running?.lease.generation ?? lease.acquired.generation;
+  }
+  vaultOf(lease: Lease): SecretVault | undefined {
+    return this.options.backend.getLeaseSecretVault?.(lease.leaseId);
   }
 
-  get backend(): Lease.DaemonHostBackend {
-    return this.ctx.backend;
+  #track<T>(work: Promise<T>): Promise<T> {
+    const done = () => void this.#work.delete(work);
+    this.#work.add(work);
+    work.then(done, done);
+    return work;
   }
 
-  generationOf(managed: Lease.ManagedLease): number {
-    return this.ctx.generationOf(managed);
-  }
-
-  /** Chains lease admission and confirmed retirement into the audit log, after the webhook hooks. */
-  private auditLifecycle(audit: DaemonAudit): void {
-    const { ctx } = this;
-    const { onAdmitted, onRetired } = ctx;
-    ctx.onAdmitted = (id) => {
-      onAdmitted?.(id);
-      const lease = ctx.leases.get(id);
-      if (lease) audit.leaseCreated(lease);
-    };
-    ctx.onRetired = (id) => {
-      const lease = ctx.leases.get(id);
-      if (lease?.state.kind === "reaped") audit.leaseRetired(lease, lease.state.receipt);
-      onRetired?.(id);
-    };
-  }
-
-  ownerMetadata(leaseId: string) {
-    const managed = this.ctx.leases.get(leaseId);
-    if (!managed) throw new Error("unknown_owner_lease");
-    return { principalId: managed.principalId, labels: managed.labels ?? {} };
-  }
-
-  listLeases(principalId: string): Contracts.LeaseSummaryV1[] {
-    const leases: Contracts.LeaseSummaryV1[] = [];
-    const now = Date.now();
-    for (const managed of this.ctx.leases.values()) {
-      if (
-        managed.principalId !== principalId ||
-        Lease.isLeaseEndedOrEnding(managed) ||
-        managed.failureCode ||
-        managed.acquired.deadlineMs <= now
-      )
-        continue;
-      const status = this.ctx.buildLeaseStatus(managed);
-      if (status.state === "revoked" || status.state === "reaped") continue;
-      leases.push({
-        leaseId: managed.leaseId,
-        handle: managed.leaseId,
-        state: status.ready ? "active" : "starting",
-        createdAtMs: managed.acquired.acquiredAtMs,
-        expiresAtMs: managed.acquired.deadlineMs,
-        labels: { ...managed.labels },
-        generation: status.generation,
-      });
-    }
-    return leases;
-  }
-
-  getNodeState(): Contracts.NodeLifecycleState {
-    return this.ctx.nodeState;
-  }
-
-  /**
-   * Transitions the E2B-style 4-state node lifecycle (`healthy | not_ready | draining | shutting_down`).
-   * `shutting_down` is terminal and cannot transition back to any other state.
-   */
-  transitionNodeState(next: Contracts.NodeLifecycleState): boolean {
-    const { ctx } = this;
-    if (ctx.nodeState === "shutting_down" && next !== "shutting_down") {
-      return false;
-    }
-    ctx.nodeState = next;
-    if (next === "healthy") {
-      ctx.draining = false;
-      this.healthState = "accepting";
-    } else if (next === "not_ready") {
-      this.healthState = "unhealthy";
-    } else {
-      ctx.draining = true;
-      this.healthState = next === "draining" ? "draining" : "unhealthy";
-      ctx.backend.stopRefill();
-    }
-    return true;
-  }
-
-  getHealthState(): Contracts.HealthState {
-    return this.healthState;
-  }
-
-  setHealthState(state: Contracts.HealthState): void {
-    const { ctx } = this;
-    if (ctx.nodeState === "shutting_down") {
-      return;
-    }
-    this.healthState = state;
-    if (state === "accepting") {
-      ctx.nodeState = "healthy";
-      ctx.draining = false;
-    } else if (state === "draining") {
-      ctx.nodeState = "draining";
-      ctx.draining = true;
-    } else {
-      ctx.nodeState = "not_ready";
-    }
-  }
-
-  outstandingWorkCount(): number {
-    return this.creator.inFlightCount + this.reaper.pendingCount;
-  }
-
-  private countLeases(match: (managed: Lease.ManagedLease) => boolean): number {
-    let count = 0;
-    for (const managed of this.ctx.leases.values()) {
-      if (match(managed)) count += 1;
-    }
-    return count;
-  }
-
-  getMetricsSnapshot(): Lease.DaemonMetricsSnapshot {
-    let liveEgressBytes = 0;
-    for (const managed of this.ctx.leases.values()) {
-      if (managed.state.kind === "active") liveEgressBytes += Lease.sumLeaseEgressBytes(managed.control);
-    }
-    const { counters } = this.creator;
+  capacity(): Contracts.CapacityV1 & { host?: object } {
+    const { backend, nodeId, bootId } = this.options;
+    const capacity = backend.capacity();
+    const host = backend.admissionSnapshot?.().config;
+    const { nodeState, active } = this;
     return {
-      nodeState: this.ctx.nodeState,
-      activeLeases: this.countLeases((m) => m.state.kind === "active"),
-      reapingLeases: this.countLeases((m) => m.state.kind === "reaping"),
-      reapFailedLeases: this.countLeases((m) => m.state.kind === "reap_failed"),
-      outstandingWork: this.outstandingWorkCount(),
-      createsAccepted: counters.accepted,
-      createsReplayed: counters.replayed,
-      createsRefused: counters.refused,
-      createsErrored: counters.errored,
-      admissionRefusalsByReason: Object.fromEntries(counters.refusalsByReason),
-      egressBytesTotal: this.ctx.retiredEgressBytes + liveEgressBytes,
-    };
-  }
-
-  getCapacity(): Lease.DaemonCapacity {
-    const { backend, nodeState } = this.ctx;
-    const cap = backend.capacity();
-    const admission = backend.admissionSnapshot?.().config;
-    return {
-      ...cap,
-      ...(admission
-        ? {
-            host: {
-              memoryMiB: admission.hostMemoryMiB,
-              physicalCores: admission.hostPhysicalCores,
-              usableMemoryMiB: Math.floor(admission.usableMemoryMiB),
-              usableCores: Number(admission.usableCores.toFixed(2)),
-            },
-          }
-        : {}),
-      nodeId: this.nodeId,
-      bootId: this.bootId,
+      ...capacity,
+      host: host && {
+        memoryMiB: host.hostMemoryMiB,
+        physicalCores: host.hostPhysicalCores,
+        usableMemoryMiB: Math.floor(host.usableMemoryMiB),
+        usableCores: Number(host.usableCores.toFixed(2)),
+      },
+      nodeId,
+      bootId,
       lifecycleState: nodeState,
-      outstandingWork: this.outstandingWorkCount(),
-      activeSlots: Math.max(cap.activeSlots, this.activeLeaseCount()),
-      reapingSlots: this.reapingLeaseCount(),
-      state: nodeState === "healthy" ? cap.state : nodeState === "draining" ? "draining" : "unhealthy",
+      outstandingWork: this.outstanding,
+      activeSlots: Math.max(capacity.activeSlots, active.length),
+      reapingSlots: active.filter((lease) => lease.isOver).length,
+      state: nodeState === "healthy" ? capacity.state : nodeState === "draining" ? "draining" : "unhealthy",
     };
   }
 
-  /** Called only after confirmed provider teardown and journal retirement. */
-  onLeaseRetired(callback: (leaseId: string) => void): void {
-    this.webhooks.onRetired = callback;
-  }
+  // Creating
 
-  get artifactStore(): Contracts.ArtifactStore | undefined {
-    return this.ctx.artifactStore;
-  }
-
-  activeLeaseCount(): number {
-    return this.countLeases((m) => m.state.kind !== "reaped");
-  }
-
-  reapingLeaseCount(): number {
-    return this.countLeases((m) => m.state.kind === "reaping" || m.state.kind === "reap_failed");
-  }
-
-  pendingReapCount(): number {
-    return this.reaper.pendingCount;
-  }
-
-  compact(): void {
-    const { ctx } = this;
-    ctx.auth.compactExpired();
-    if (!ctx.journalClosed) {
-      ctx.journal.compact();
-    }
-    const now = Date.now();
-    for (const [leaseId, managed] of ctx.leases) {
-      this.webhooks.observeProvider(ctx, managed);
-      if (managed.state.kind === "reaped" && now - managed.state.receipt.reapedAtMs > 15 * 60_000) {
-        ctx.leases.delete(leaseId);
-      }
-    }
-    ctx.backend.evictRetired?.();
-  }
-
-  async deleteLease(params: {
-    leaseId: string;
-    generation: number;
-    actor: AuthenticatedApiKey;
-    reason: Contracts.RetirementReason;
-    sync?: boolean;
-  }): Promise<Contracts.RetirementReceipt> {
-    const { leaseId, generation, actor, reason, sync } = params;
-    const managed = this.ctx.leases.get(leaseId);
-    if (!managed) {
-      const rec = this.ctx.journal.getLeaseRecord(leaseId);
-      if (!rec || rec.principalId !== actor.principalId) {
-        throw new DaemonHttpError(404, "not_found", "lease_not_found");
-      }
-      if (rec.state === "retired" && rec.retirement) {
-        if (rec.retirement.generation !== generation) {
-          throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
-        }
-        return { ...rec.retirement, idempotentReplay: true };
-      }
-      throw new DaemonHttpError(410, "lease_lost", "owner_boot_lost");
-    }
-
-    if (managed.principalId !== actor.principalId) {
-      throw new DaemonHttpError(404, "not_found", "lease_not_found");
-    }
-
-    const state = managed.state;
-    if (state.kind === "reaped") {
-      if (state.receipt.generation !== generation) {
-        throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
-      }
-      return { ...state.receipt, idempotentReplay: true };
-    }
-
-    if (generation !== this.ctx.generationOf(managed)) {
-      throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
-    }
-
-    const teardown = Lease.teardownOf(state);
-    if (teardown) {
-      if (!sync && state.kind === "reaping" && state.provisional) {
-        return { ...state.provisional, idempotentReplay: true };
-      }
-      const receipt = await (sync ? teardown.confirmed : teardown.started);
-      return { ...receipt, idempotentReplay: true };
-    }
-
-    const background = this.asyncReap && !sync;
-    if (background && this.reaper.isFull()) {
-      throw new DaemonHttpError(503, "service_unavailable", "reap_queue_full", 250);
-    }
-    return this.reaper.startTeardown(managed, generation, reason, background).started;
-  }
-
-  async drain(graceMs = this.drainGraceMs): Promise<Lease.DrainResult> {
-    if (this.ctx.drainPromise) return this.ctx.drainPromise;
-    this.transitionNodeState("draining");
-    this.ctx.drainPromise = this.performDrain(graceMs);
-    return this.ctx.drainPromise;
-  }
-
-  private async performDrain(graceMs: number): Promise<Lease.DrainResult> {
-    const { ctx } = this;
-    if (this.compactionTimer) {
-      clearInterval(this.compactionTimer);
-      this.compactionTimer = undefined;
-    }
-
-    // Wake any readiness waiters so in-flight createLease calls settle immediately
-    for (const managed of ctx.leases.values()) {
-      Lease.wakeWaiters(managed);
-    }
-
-    const startMs = Date.now();
-    const clampedGraceMs = Math.max(0, Math.floor(graceMs));
-    // Enforce ONE explicit overall deadline across create join, voluntary drain, force-reap,
-    // pending reaps, and backend.close(). For graceMs === 0 (immediate shutdown / daemon.close()),
-    // skip voluntary waiting and apply a bounded 2s escalation ceiling for force cleanup so a
-    // stuck provider.end() or backend.close() can never hang indefinitely.
-    const overallCutoff = clampedGraceMs === 0 ? startMs + 2_000 : startMs + clampedGraceMs;
-    const voluntaryCutoff =
-      clampedGraceMs === 0 ? startMs : startMs + Math.max(1, Math.floor(clampedGraceMs * 0.5));
-    const liveActive = () => this.countLeases((m) => m.state.kind === "active");
-    let timedOut = false;
-
-    // 1. Join in-flight create reservations within deadline
-    while (this.creator.inFlightCount > 0) {
-      const createCutoff = liveActive() > 0 ? voluntaryCutoff : overallCutoff;
-      const step = await raceDeadline(this.creator.inFlightSettled(), createCutoff);
-      if (step.timedOut) {
-        timedOut = true;
-        break;
-      }
-    }
-
-    // 2. Wait voluntarily for active leases up to voluntaryCutoff
-    while (liveActive() > 0 && Date.now() < voluntaryCutoff) {
-      await new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, Math.min(25, Math.max(1, voluntaryCutoff - Date.now())));
-        t.unref?.();
-      });
-    }
-
-    // 3. Force-retire all active & reap_failed leases, then 4. join remaining background reaps
-    if (await this.reaper.forceRetireAll(overallCutoff)) timedOut = true;
-    if (await this.reaper.joinPending(overallCutoff)) timedOut = true;
-
-    // 5. Close backend within overallCutoff
-    const backendClosePromise = Promise.resolve().then(() => ctx.backend.close());
-    backendClosePromise.catch(() => {});
-    const closeStep = await raceDeadline(backendClosePromise, overallCutoff);
-    if (closeStep.timedOut) {
-      timedOut = true;
-    }
-
-    await this.webhooks.close();
-    ctx.journalClosed = true;
-    ctx.journal.close();
-    this.transitionNodeState("shutting_down");
-
-    const unreapedCount = Math.max(
-      this.countLeases((m) => m.state.kind !== "reaped"),
-      this.reaper.pendingCount,
+  /** The lease an idempotency key stands for, started now or earlier. */
+  async create(
+    actor: Actor,
+    idempotencyKey: string,
+    asked: Contracts.CreateLease,
+    { waitMs, signal }: { waitMs: number; signal?: AbortSignal },
+  ): Promise<{ status: 201 | 202; reply: Contracts.CreateReply }> {
+    if (this.#isClosed) throw new HttpError(503, "service_unavailable", "host_closed");
+    const key = { principalId: actor.principalId, keyId: actor.keyId, idempotencyKey };
+    const bodyHash = sha256Hex(canonicalWireJson(asked));
+    const found = await this.#track(
+      inTurn(`create ${JSON.stringify(key)}`, async () => {
+        const known = await this.options.journal.find(key);
+        if (!known) return this.#start(actor, key, bodyHash, asked);
+        if (known.bodyHash !== bodyHash)
+          throw new HttpError(409, "idempotency_conflict", "create_body_mismatch");
+        const { refused, acquired, failureCode = "create_in_progress" } = known;
+        if (refused) throw new HttpError(429, "capacity_refused", refused.reason, refused.retryAfterMs);
+        if (known.isLost) throw lost();
+        if (!acquired) throw new HttpError(503, "service_unavailable", failureCode);
+        this.creates.replayed += 1;
+        return this.leases.get(acquired.leaseId) ?? { ...known, acquired };
+      }),
     );
+    const { acquired } = found;
+    if (found instanceof Lease) await this.#settled(found, waitMs, signal);
+    const status = found instanceof Lease ? this.status(found, actor) : endedStatus(acquired.leaseId, found);
+    const reply = { handle: acquired.leaseId, bootId: this.options.bootId, acquired, status };
+    return { status: status.ready || !(found instanceof Lease) ? 201 : 202, reply };
+  }
+
+  async #settled(lease: Lease, waitMs: number, signal?: AbortSignal): Promise<void> {
+    if (waitMs <= 0) return;
+    const gone =
+      signal && new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    await settlesWithin(
+      Promise.race([lease.settled.promise, this.#draining.promise, ...(gone ? [gone] : [])]),
+      waitMs,
+    );
+  }
+
+  #refused(reason: string, retryAfterMs = 1_000): HttpError {
+    this.creates.refused += 1;
+    this.refusals.set(reason, (this.refusals.get(reason) ?? 0) + 1);
+    return new HttpError(429, "capacity_refused", reason, retryAfterMs);
+  }
+
+  async #start(actor: Actor, key: CreateKey, bodyHash: string, asked: Contracts.CreateLease): Promise<Lease> {
+    const { backend, journal, artifacts, profiles, upstreamProxy, audit, webhooks } = this.options;
+    const { principalId } = actor;
+    if (this.nodeState !== "healthy") throw this.#refused("host_draining");
+    // Everything that can be refused before a browser is asked for, so the same key may be used again.
+    const { ttlMs, workspaceId, extensionIds = [], profileId } = asked;
+    if (ttlMs > (actor.maxTtlMs ?? WIRE_LIMITS.MAX_TTL_MS)) throw badRequest("ttl_exceeds_policy_ceiling");
+    if ((workspaceId || extensionIds.length) && !artifacts) throw badRequest("artifact_store_unavailable");
+    const egressPolicy = egressFor(asked.egress ?? {}, actor);
+    const { engineDigest, renderModes, isolation } = backend.capacity();
+    if (asked.engineDigest && asked.engineDigest !== engineDigest) throw badRequest("engine_digest_mismatch");
+    const isMicrovm = isolation === "microvm_single_use";
+    if (extensionIds.length && isMicrovm) throw badRequest("extensions_unsupported_on_firecracker");
+    const profile = profileId
+      ? await loadProfile(profiles, audit, principalId, profileId, asked.profileAllowedOrigins)
+      : undefined;
+    const render = await resolveSessionRender(asked, {
+      defaults: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
+      modes: renderModes,
+      upstreamProxy,
+      ...(isMicrovm ? { platform: "linux", arch: "x64" } : {}),
+    });
+    if (!renderModes.includes(render.renderProfile.mode)) throw badRequest("render_mode_unsupported");
+    const extensions = artifacts ? await stageExtensions(artifacts, principalId, extensionIds) : [];
+    const discard = () => {
+      for (const extension of extensions) extension.cleanup();
+    };
+    try {
+      await journal.reserve(key, bodyHash);
+      const deadlineMs = Date.now() + ttlMs;
+      const spec: Contracts.SessionSpec = {
+        principalId,
+        engineDigest,
+        renderProfile: render.renderProfile,
+        egressPolicy,
+        deadlineMs,
+        stagedExtensionDirs: extensions.map(({ dir }) => dir),
+      };
+      const acquired = await backend.provider
+        .acquire(spec, randomUUID(), deadlineMs)
+        .catch(async (error: unknown) => {
+          // A browser may have started: this is not a refusal, and the key must not start another.
+          log(`lease: acquire failed: ${error}`);
+          await journal.settle(key, { failureCode: "acquire_uncertain" });
+          this.creates.error += 1;
+          throw new HttpError(503, "service_unavailable", "acquire_uncertain");
+        });
+      if (!acquired.ok) {
+        const refused = {
+          reason: refusalReason(acquired.reason),
+          retryAfterMs: Math.max(1_000, acquired.retryAfterMs ?? 0),
+        };
+        await journal.settle(key, { refused });
+        throw this.#refused(refused.reason, refused.retryAfterMs);
+      }
+      if (this.#isClosed) {
+        await backend.provider.end(acquired.leaseId, acquired.generation, "pool_shutdown");
+        throw new HttpError(503, "service_unavailable", "host_closed");
+      }
+      await journal.settle(key, { acquired });
+      const lease = new Lease(actor, acquired, asked, render, extensions);
+      this.leases.set(lease.leaseId, lease);
+      this.#keys.set(lease, key);
+      this.creates.accepted += 1;
+      const { leaseId, keyId } = lease;
+      audit.record({ event: "lease.created", principalId, credentialId: keyId, leaseId, outcome: "ok" });
+      webhooks.emit(principalId, "lease.created", leaseId);
+      lease.starting = this.#run(lease, profile);
+      return lease;
+    } catch (error) {
+      discard();
+      throw error;
+    }
+  }
+
+  async #run(lease: Lease, profile: Awaited<ReturnType<typeof loadProfile>> | undefined): Promise<void> {
+    const { provider } = this.options.backend;
+    const { principalId, keyId, leaseId, asked, render } = lease;
+    let control: Contracts.BrowserControl | undefined;
+    let runtime: RuntimeSession | undefined;
+    const discard = async () => {
+      for (const opened of [runtime, control])
+        await opened?.close().catch((error: unknown) => log(`lease: close failed: ${error}`));
+    };
+    try {
+      const ready = await provider.ready(lease.acquired);
+      if (lease.extensions.length) {
+        const meta = { count: lease.extensions.length, extensionIds: asked.extensionIds?.join(",") };
+        this.options.audit.record({
+          event: "extension.loaded",
+          principalId,
+          credentialId: keyId,
+          leaseId,
+          outcome: "ok",
+          meta,
+        });
+      }
+      control = await provider.openControl(ready.lease, lease.capability, {
+        token: ready.controlToken.token,
+        role: "owner",
+      });
+      runtime = new RuntimeSession(control, {
+        humanize: render.humanize,
+        secretVault: this.vaultOf(lease),
+        principalId,
+      });
+      await runtime
+        .enableDownloads()
+        .catch((error: unknown) => log(`lease: downloads not enabled: ${error}`));
+      if (profile) await runtime.restoreProfileData(profile.data, profile.metadata.allowedOrigins);
+      if (asked.workspaceId && this.options.artifacts)
+        await mountWorkspace(this.options.artifacts, principalId, asked.workspaceId, runtime);
+      if (lease.isOver) {
+        await discard();
+        return;
+      }
+      lease.owner = this.grants.issue({
+        leaseId,
+        generation: ready.lease.generation,
+        principalId,
+        scope: "owner_bootstrap",
+        capability: lease.capability,
+        expiresAtMs: lease.acquired.deadlineMs,
+      });
+      lease.running = { lease: ready.lease, receipt: ready.receipt, control, runtime };
+    } catch (error) {
+      log(`lease: ${leaseId} did not start: ${error}`);
+      await discard();
+      if (lease.isOver) return;
+      lease.failureCode = /expired/i.test(String(error)) ? "lease_expired" : "readiness_failed";
+      lease.starting = undefined;
+      await this.end(lease, "engine_crash").catch((e: unknown) => log(`lease: cleanup failed: ${e}`));
+    } finally {
+      lease.settled.resolve();
+    }
+  }
+
+  // Looking
+
+  status(lease: Lease, owner?: Actor): Contracts.LeaseStatus {
+    const { running, retirement, session } = lease;
+    const backend = this.options.backend.status(lease.leaseId)?.state;
+    const isUp = backend === "ready" || backend === "leased";
+    const state = retirement
+      ? "reaped"
+      : lease.isOver
+        ? "revoked"
+        : running
+          ? (backend ?? "ready")
+          : isUp
+            ? "rebinding"
+            : (backend ?? (lease.failureCode ? "reaped" : lease.acquired.state));
+    const { controlTokenHash: _hash, ...ready } = running?.lease ?? ({} as Contracts.ReadyLease);
+    const isOwner = owner?.keyId === lease.keyId && running && !lease.isOver;
+    const grant = isOwner ? this.grants.live(lease.owner?.grantId) : undefined;
+    return {
+      labels: lease.asked.labels,
+      leaseId: lease.leaseId,
+      generation: this.generationOf(lease),
+      state,
+      deadlineMs: lease.acquired.deadlineMs,
+      ready:
+        running && !lease.isOver
+          ? {
+              lease: { ...ready, state: state === "leased" ? "leased" : "ready" },
+              receipt: running.receipt,
+              persona: lease.render.persona,
+              humanize: lease.render.humanize,
+            }
+          : undefined,
+      owner: grant && this.grants.toWire(grant),
+      attachedCapability: grant && session?.capability,
+      retirement,
+      failureCode: lease.failureCode ?? (lease.hasFailedToEnd ? "reap_failed" : undefined),
+    };
+  }
+
+  list(principalId: string): Contracts.LeaseSummaryV1[] {
+    return [...this.leases.values()]
+      .filter((lease) => lease.principalId === principalId && !lease.isOver && !lease.failureCode)
+      .filter((lease) => lease.acquired.deadlineMs > Date.now())
+      .map((lease) => ({
+        leaseId: lease.leaseId,
+        handle: lease.leaseId,
+        state: lease.running ? "active" : "starting",
+        createdAtMs: lease.acquired.acquiredAtMs,
+        expiresAtMs: lease.acquired.deadlineMs,
+        labels: { ...lease.asked.labels },
+        generation: this.generationOf(lease),
+      }));
+  }
+
+  /** The caller's lease, or how it ended. Someone else's looks like none at all. */
+  async #find(leaseId: string, principalId: string): Promise<Lease | JournalRecord> {
+    const lease = this.leases.get(leaseId);
+    if (lease?.principalId === principalId) return lease;
+    const record = lease ? undefined : await this.options.journal.byLease(leaseId, principalId);
+    if (!record) throw notFound(lease && principalId);
+    if (!record.retirement) throw lost();
+    return record;
+  }
+
+  async statusOf(
+    leaseId: string,
+    who: { principalId: string; owner?: Actor },
+    waitMs: number,
+    signal?: AbortSignal,
+  ): Promise<Contracts.LeaseStatus> {
+    const found = await this.#find(leaseId, who.principalId);
+    if (!(found instanceof Lease)) return endedStatus(leaseId, found);
+    await this.#settled(found, waitMs, signal);
+    return this.status(found, who.owner);
+  }
+
+  /** The lease a token opens. */
+  open(
+    token: string | undefined,
+    leaseId: string,
+    scopes: readonly Contracts.GrantScope[],
+    needsFull = false,
+  ) {
+    const grant = this.grants.verify(token, leaseId, scopes);
+    return { grant, ...this.running(leaseId, grant, needsFull) };
+  }
+
+  running(leaseId: string, grant: Grant, needsFull = false): RunningLease & { managed: Lease } {
+    const who = { retryable: false, principalId: grant.principalId, credentialId: grant.grantId };
+    const managed = this.leases.get(leaseId);
+    if (!managed) throw notFound();
+    if (managed.isOver) throw new HttpError(410, "lease_expired", "lease_ended", undefined, who);
+    if (!managed.running) throw new HttpError(409, "lease_not_ready", "lease_still_starting");
+    if (needsFull && grant.capability !== "full")
+      throw new HttpError(403, "forbidden", "capability_requires_full", undefined, who);
+    return { managed, ...managed.running };
+  }
+
+  // Ending
+
+  #closeGrant({ leaseId, grantId, scope, ended }: Grant): void {
+    const lease = this.leases.get(leaseId);
+    if (scope === "live_view") lease?.running?.runtime.writers.revoke(grantId);
+    const code = ended === "expired" ? WS_CLOSE_CODES.LEASE_ENDED : WS_CLOSE_CODES.SCOPE_OR_REVOKED;
+    void lease?.gateways.get(grantId)?.then(
+      (gateway) => gateway.close(code, `grant_${ended}`),
+      () => {},
+    );
+    lease?.gateways.delete(grantId);
+  }
+
+  /** Leases whose time is up, or whose browser died on its own. */
+  #endWhatIsGone(): void {
+    for (const lease of this.leases.values()) {
+      if (lease.isOver) continue;
+      const known = this.options.backend.status(lease.leaseId);
+      const isExpired = Date.now() > lease.acquired.deadlineMs;
+      if (!isExpired && known?.state !== "reaped") continue;
+      const reason = known?.retirement?.reason ?? (isExpired ? "deadline_expired" : "engine_crash");
+      this.end(lease, reason).catch((error: unknown) => log(`lease: ${lease.leaseId} did not end: ${error}`));
+    }
+  }
+
+  /** Ends a lease, once however often it is asked for. Without `isSync` it answers as soon as it is cut off. */
+  async end(
+    lease: Lease,
+    reason: Contracts.RetirementReason,
+    isSync = true,
+  ): Promise<Contracts.RetirementReceipt> {
+    if (lease.retirement) return { ...lease.retirement, idempotentReplay: true };
+    const isReplay = lease.ending !== undefined;
+    lease.ending ??= this.#startEnding(lease, reason);
+    const { fenced, confirmed } = lease.ending;
+    const receipt = await (isSync ? confirmed : Promise.race([fenced, confirmed]));
+    return isReplay ? { ...receipt, idempotentReplay: true } : receipt;
+  }
+
+  #startEnding(lease: Lease, reason: Contracts.RetirementReason): Ending {
+    const { provider } = this.options.backend;
+    const { leaseId, running } = lease;
+    const generation = this.generationOf(lease);
+    lease.hasFailedToEnd = false;
+    auditEgress(this.options.audit, lease);
+    const isDraining = this.#drained !== undefined;
+    const [code, why] = isDraining
+      ? ([WS_CLOSE_CODES.SHUTDOWN, "host_draining"] as const)
+      : ([WS_CLOSE_CODES.LEASE_ENDED, "lease_ended"] as const);
+    for (const gateway of lease.gateways.values())
+      void gateway.then(
+        (open) => open.close(code, why),
+        () => {},
+      );
+    lease.gateways.clear();
+    this.grants.revokeAll(leaseId);
+    lease.ops.close();
+    const vault = this.vaultOf(lease);
+    vault?.seal();
+    const fence = async (): Promise<Contracts.RetirementReceipt> => {
+      await provider.revokeLease?.(leaseId, generation);
+      this.#endedEgressBytes += egressBytes(running?.control);
+      lease.running = undefined;
+      const now = Date.now();
+      return {
+        ok: true,
+        reaping: true,
+        leaseId,
+        generation,
+        reason,
+        outcome: OUTCOMES[reason] ?? "ok",
+        revokedAtMs: now,
+        reapedAtMs: now,
+        idempotentReplay: false,
+      };
+    };
+    const takeDown = async (): Promise<Contracts.RetirementReceipt> => {
+      const { artifacts } = this.options;
+      if (running && artifacts)
+        await settlesWithin(archiveLease(artifacts, lease, running.runtime), ARCHIVE_MS);
+      vault?.clear();
+      for (const extension of lease.extensions) extension.cleanup();
+      await running?.runtime.close().catch((error: unknown) => log(`lease: session close failed: ${error}`));
+      const receipt = await provider.end(leaseId, generation, reason);
+      if (!isConfirmed(receipt)) throw new Error("the browser did not confirm its end");
+      await lease.starting;
+      return this.#retire(lease, receipt);
+    };
+    const fenced = fence();
+    const confirmed = this.#track(
+      fenced.then(takeDown).catch((error: unknown) => {
+        log(`lease: ${leaseId} did not end: ${error}`);
+        lease.ending = undefined;
+        lease.hasFailedToEnd = true;
+        throw new HttpError(503, "service_unavailable", "reap_failed");
+      }),
+    );
+    // Nobody may be waiting for a background end.
+    for (const work of [fenced, confirmed]) work.catch(() => {});
+    return { fenced, confirmed };
+  }
+
+  async #retire(lease: Lease, receipt: Contracts.RetirementReceipt): Promise<Contracts.RetirementReceipt> {
+    const { principalId, keyId, leaseId, failureCode, acquired } = lease;
+    const { journal, audit, webhooks } = this.options;
+    const retirement: Contracts.RetirementReceipt = { ...sanitizeRetirementReceipt(receipt), reaping: false };
+    lease.retirement = retirement;
+    const isLost = failureCode !== undefined || receipt.reason === "engine_crash";
+    const event = isLost ? "lease.lost" : "lease.ended";
+    const reason = failureCode ?? receipt.reason;
+    audit.record({
+      event,
+      principalId,
+      credentialId: keyId,
+      leaseId,
+      outcome: isLost ? "error" : "ok",
+      reason,
+    });
+    webhooks.emit(principalId, event, leaseId);
+    setTimeout(() => this.leases.delete(leaseId), KEEP_ENDED_MS).unref();
+    const key = this.#keys.get(lease);
+    if (key) await journal.settle(key, { acquired, retirement, failureCode });
+    return retirement;
+  }
+
+  /** The process that had the session is gone. Nobody else can say what became of it. */
+  async reportLost(leaseId: string, principalId: string): Promise<void> {
+    const { journal, audit, webhooks } = this.options;
+    if (!(await journal.byLease(leaseId, principalId))?.isLost) return;
+    const reason = "owner_boot_lost";
+    audit.record({ event: "lease.lost", principalId, leaseId, outcome: "error", reason });
+    webhooks.emit(principalId, "lease.lost", leaseId);
+  }
+
+  async remove(
+    leaseId: string,
+    generation: number,
+    actor: Actor,
+    reason: Contracts.RetirementReason,
+    isSync: boolean,
+  ): Promise<Contracts.RetirementReceipt> {
+    const found = await this.#find(leaseId, actor.principalId);
+    const known =
+      found.retirement?.generation ?? (found instanceof Lease ? this.generationOf(found) : undefined);
+    if (known !== generation) throw staleGeneration();
+    if (!(found instanceof Lease))
+      return { ...(found.retirement as Contracts.RetirementReceipt), idempotentReplay: true };
+    return this.end(found, reason, isSync || !this.options.asyncReap);
+  }
+
+  /** Takes no more creates, gives sessions half of `graceMs` to finish, then ends what is left. */
+  drain(graceMs = 30_000): Promise<DrainResult> {
+    this.#drained ??= this.#drain(Math.max(0, graceMs));
+    return this.#drained;
+  }
+
+  async #drain(graceMs: number): Promise<DrainResult> {
+    this.nodeState = "draining";
+    this.options.backend.stopRefill();
+    this.#draining.resolve();
+    // Even with no grace, taking browsers down gets two seconds.
+    const cutoff = Date.now() + (graceMs || 2_000);
+    const patience = Date.now() + graceMs / 2;
+    const inTime = (work: Promise<unknown>) => settlesWithin(work, cutoff - Date.now());
+    const areCreatesDone = await inTime(Promise.allSettled([...this.#work]));
+    while (this.active.some((lease) => !lease.isOver) && Date.now() < patience) await delay(25);
+    const areEnded = await inTime(
+      Promise.allSettled(this.active.map((lease) => this.end(lease, "pool_shutdown"))),
+    );
+    const isBackendClosed = await inTime(this.options.backend.close());
+    this.#isClosed = true;
+    for (const sweep of this.#sweeps) clearInterval(sweep);
+    this.nodeState = "shutting_down";
+    const unreapedCount = this.active.length;
+    const timedOut = !(areCreatesDone && areEnded && isBackendClosed);
     return { ok: !timedOut && unreapedCount === 0, timedOut, unreapedCount };
   }
 }
+
+const OUTCOMES: Partial<Record<Contracts.RetirementReason, Contracts.TerminalOutcome>> = {
+  deadline_expired: "lease_expired",
+  egress_violation: "egress_refused",
+};
+
+const endedStatus = (
+  leaseId: string,
+  { retirement, acquired, failureCode }: JournalRecord,
+): Contracts.LeaseStatus => ({
+  leaseId,
+  generation: retirement?.generation ?? acquired?.generation ?? 0,
+  state: "reaped",
+  deadlineMs: acquired?.deadlineMs ?? 0,
+  retirement,
+  failureCode,
+});

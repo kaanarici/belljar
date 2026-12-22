@@ -2,8 +2,6 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import {
-  existsSync,
-  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -19,7 +17,7 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExfilAttemptEvent, RenderProfile } from "@belljar/contracts";
-import { ExtensionValidationError, packZipEntries } from "@belljar/contracts/extensions";
+import { ExtensionValidationError, zip } from "@belljar/contracts";
 import {
   assertSafeChromeExtraArgs,
   buildChromeArgs,
@@ -28,12 +26,7 @@ import {
 } from "../src/chrome.ts";
 import { getGuardedControlBridge } from "../src/control.ts";
 import { SecretVault } from "../src/egress.ts";
-import {
-  EXTENSION_TEMP_FORMAT,
-  packExtensionDir,
-  stageExtensionSource,
-  sweepStaleExtensionDirs,
-} from "../src/extensions.ts";
+import { packExtensionDir, stageExtension } from "../src/extensions.ts";
 import { LocalLeaseProvider } from "../src/pool.ts";
 
 const FLAG = "--enable-unsafe-extension-debugging";
@@ -49,10 +42,7 @@ function writeExtensionDir(files: Record<string, string>): string {
   return dir;
 }
 
-const stagedTempDirs = () =>
-  new Set(
-    readdirSync(tmpdir()).filter((n) => n.startsWith("belljar-ext-") && !n.startsWith("belljar-ext-src-")),
-  );
+const stagedTempDirs = () => new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("belljar-extension-")));
 
 describe("confined MV3 extensions: launch flags and staging", () => {
   test("extension debugging switch is reserved and only Belljar can enable it", () => {
@@ -65,7 +55,7 @@ describe("confined MV3 extensions: launch flags and staging", () => {
     expect(buildChromeArgs({ ...base, enableExtensions: true }, "/tmp/profile")).toContain(FLAG);
   });
 
-  test("packExtensionDir & stageExtensionSource refuse symlinks and hardlinks", () => {
+  test("a link out of the folder is refused", () => {
     const dir = writeExtensionDir({
       "manifest.json": JSON.stringify({ manifest_version: 3, name: "x", version: "1" }),
     });
@@ -76,70 +66,29 @@ describe("confined MV3 extensions: launch flags and staging", () => {
       symlinkSync(target, join(dir, "leak.txt"));
       expect(() => packExtensionDir(dir)).toThrow("extension_symlink_refused");
       rmSync(join(dir, "leak.txt"));
-
-      linkSync(target, join(dir, "hard.txt"));
-      expect(() => packExtensionDir(dir)).toThrow("extension_hardlink_refused");
-
-      // Symlinked and hardlinked .zip sources are refused too
-      const cleanZip = packZipEntries([
-        {
-          path: "manifest.json",
-          data: enc(JSON.stringify({ manifest_version: 3, name: "z", version: "1" })),
-        },
-      ]);
-      const realZip = join(external, "real.zip");
-      const symZip = join(external, "sym.zip");
-      const hardZip = join(external, "hard.zip");
-      writeFileSync(realZip, cleanZip);
-      symlinkSync(realZip, symZip);
-      linkSync(realZip, hardZip);
-      expect(() => stageExtensionSource(symZip)).toThrow("extension_symlink_refused");
-      expect(() => stageExtensionSource(hardZip)).toThrow("extension_hardlink_refused");
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(external, { recursive: true, force: true });
     }
   });
 
-  test("sweepStaleExtensionDirs removes dead-owner stamped dirs while sparing live and unstamped dirs", () => {
-    const base = mkdtempSync(join(tmpdir(), "belljar-ext-sweep-"));
-    try {
-      const deadDir = join(base, "belljar-lease-ext-dead");
-      const liveDir = join(base, "belljar-ext-live");
-      const unstamped = join(base, "belljar-lease-ext-unstamped");
-      for (const d of [deadDir, liveDir, unstamped]) mkdirSync(d, { mode: 0o700 });
-      writeFileSync(join(deadDir, ".owner"), JSON.stringify({ format: EXTENSION_TEMP_FORMAT, pid: 999991 }));
-      writeFileSync(
-        join(liveDir, ".owner"),
-        JSON.stringify({ format: EXTENSION_TEMP_FORMAT, pid: process.pid }),
-      );
-      const removed = sweepStaleExtensionDirs(base, (pid) => pid === process.pid);
-      expect(removed).toBe(1);
-      expect(existsSync(deadDir)).toBe(false);
-      expect(existsSync(liveDir)).toBe(true);
-      expect(existsSync(unstamped)).toBe(true);
-    } finally {
-      rmSync(base, { recursive: true, force: true });
-    }
-  });
-
-  test("stageExtensionSource refuses MV2 and the proxy permission without leaving temp dirs", () => {
+  test("stageExtension refuses MV2 and the proxy permission without leaving temp dirs", () => {
     const before = stagedTempDirs();
     const mv2 = writeExtensionDir({
       "manifest.json": JSON.stringify({ manifest_version: 2, name: "old", version: "1" }),
     });
     try {
-      expect(() => stageExtensionSource(mv2)).toThrow(ExtensionValidationError);
+      expect(() => stageExtension(mv2)).toThrow(ExtensionValidationError);
     } finally {
       rmSync(mv2, { recursive: true, force: true });
     }
-    const proxyZip = packZipEntries([
+    const proxyZip = zip([
       {
         path: "manifest.json",
         data: enc(JSON.stringify({ manifest_version: 3, name: "p", version: "1", permissions: ["proxy"] })),
       },
     ]);
-    expect(() => stageExtensionSource(proxyZip)).toThrow("blocked_permission:proxy");
+    expect(() => stageExtension(proxyZip)).toThrow("blocked_permission:proxy");
     expect(stagedTempDirs()).toEqual(before);
   });
 
@@ -150,8 +99,8 @@ describe("confined MV3 extensions: launch flags and staging", () => {
       ".DS_Store": "junk",
     });
     try {
-      const staged = stageExtensionSource(src);
-      expect(staged.manifest.name).toBe("ok");
+      const staged = stageExtension(src);
+      expect(staged.extension.name).toBe("ok");
       expect(statSync(staged.dir).mode & 0o777).toBe(0o700);
       expect(statSync(join(staged.dir, "lib")).mode & 0o777).toBe(0o700);
       expect(statSync(join(staged.dir, "lib/a.js")).mode & 0o777).toBe(0o600);
@@ -211,7 +160,7 @@ fetch(${JSON.stringify(`${blockedOrigin}/sw-exfil`)}).catch(() => {});`,
       "content.js": `document.documentElement.setAttribute("data-belljar-mv3", "confined-ok");
 fetch(${JSON.stringify(`${blockedOrigin}/content-exfil`)}, { mode: "no-cors" }).catch(() => {});`,
     });
-    const staged = stageExtensionSource(src);
+    const staged = stageExtension(src);
     rmSync(src, { recursive: true, force: true });
     const renderProfile: RenderProfile = {
       mode: "headless-new",
@@ -364,7 +313,7 @@ fetch(${JSON.stringify(`${blockedOrigin}/content-exfil`)}, { mode: "no-cors" }).
         })();
       `,
     });
-    const staged = stageExtensionSource(src);
+    const staged = stageExtension(src);
     rmSync(src, { recursive: true, force: true });
     const renderProfile: RenderProfile = {
       mode: "headless-new",

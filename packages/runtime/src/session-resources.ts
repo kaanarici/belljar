@@ -4,22 +4,20 @@ import type * as Contracts from "@belljar/contracts";
 import {
   AUTOMATION,
   getGuardedControlBridge,
-  type ScreencastFrame,
-  type SharedScreencast,
+  type Screencast,
+  sendHumanInput,
   WriterGate,
 } from "@belljar/engine/internal";
 import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
 import * as Handoff from "./handoff.ts";
-import { dispatchHumanInput, joinLiveView, type LiveViewerHandle, removeLiveViewers } from "./live-view.ts";
 import { NetworkCapture } from "./network-capture.ts";
 import { redactVaultValue } from "./network-redaction.ts";
 import { normalizeAllowedOrigins } from "./profiles.ts";
 import { prepareReceiptEvidence, signPreparedReceiptEvidence } from "./receipts.ts";
-import { HeadlessScreencastRecorder, type RecordingVideoExportOptions } from "./recorder.ts";
+import { Recorder, type RecordingVideoExportOptions } from "./recorder.ts";
 import * as SessionFiles from "./session-files.ts";
 
 type GuardedControlBridge = NonNullable<ReturnType<typeof getGuardedControlBridge>>;
-type ScreencastSink = Parameters<SharedScreencast["addSink"]>[0];
 
 export interface IssueReceiptOptions {
   records: readonly unknown[];
@@ -39,11 +37,9 @@ export abstract class SessionResources {
   protected readonly handoffCtrl: Handoff.HandoffController;
   /** The lease's one write authority (shared with drivers and live input on the same control). */
   readonly writers: WriterGate;
-  private readonly recorder: HeadlessScreencastRecorder;
+  private readonly recorder: Recorder;
   private readonly unsubscribeControlClose: () => void;
   private readonly profileCleanups: Array<() => void> = [];
-  private readonly screencast: SharedScreencast | null;
-  private readonly liveViewers = new Set<LiveViewerHandle>();
   protected _humanInteractionSeq = 0;
   protected lastUrl = "";
   protected lastStatus?: number;
@@ -62,13 +58,11 @@ export abstract class SessionResources {
       ...(secretVault ? { secretVault } : {}),
     });
     this.handoffCtrl = new Handoff.HandoffController(control, this.bridge, this.writers);
-    this.screencast = getGuardedControlBridge(control)?.screencast ?? null;
-    this.recorder = new HeadlessScreencastRecorder(this.screencast, control.leaseId, control.generation);
+    this.recorder = new Recorder(() => this.screencast, control);
     this.unsubscribeControlClose = this.bridge
       ? this.bridge.onControlClose(() => {
           this.closed = true;
-          removeLiveViewers(this.liveViewers);
-          this.recorder.cleanupSync();
+          this.recorder.close();
           this.capture.close();
         })
       : () => {};
@@ -82,18 +76,12 @@ export abstract class SessionResources {
     return this.capture.isNetworkDomainEnabled;
   }
 
-  recordHumanInteraction(seq?: number): number {
-    this._humanInteractionSeq =
-      seq !== undefined ? Math.max(this._humanInteractionSeq + 1, seq) : this._humanInteractionSeq + 1;
-    return this._humanInteractionSeq;
-  }
-
   get downloadDirectory(): string | null {
     return this.capture.downloads.dir;
   }
 
   get recordingDirectory(): string | null {
-    return this.recorder.tempDirectory;
+    return this.recorder.dir;
   }
 
   /** Single-flight: concurrent callers share one download directory. */
@@ -118,41 +106,19 @@ export abstract class SessionResources {
     return handle;
   }
 
-  /**
-   * Forwards one live-view input as the person `writerId` (a live-view grant): it claims or continues that
-   * person's interval, carries the turn they saw, and stops between CDP commands once they are fenced.
-   */
+  /** The pictures every live view and recording of this session shares. */
+  get screencast(): Screencast {
+    return this.tabBridge().screencast;
+  }
+
+  /** What `person`, a live view, does on the page: it takes a turn as theirs, or is refused. */
   async dispatchHumanInput(
     event: Contracts.HandoffInputEvent,
-    writer: { id: string; turn?: number },
+    person: { id: string; turn?: number },
   ): Promise<{ humanInteractionSeq: number; turn: number }> {
-    const { turn } = await dispatchHumanInput(this.control, event, writer);
-    return { humanInteractionSeq: this.recordHumanInteraction(), turn };
-  }
-
-  /** Joins the control's one shared screencast; refuses past `MAX_LIVE_VIEWERS` (`LiveViewerLimitError`). */
-  async addLiveViewer(
-    sink: ScreencastSink,
-    options: { ttlMs: number; tokenId: string; minFrameIntervalMs?: number },
-  ): Promise<LiveViewerHandle> {
-    if (this.closed) throw new Error("Runtime session is closed");
-    const { ttlMs, ...meta } = options;
-    return joinLiveView(this.tabBridge().screencast, this.liveViewers, sink, ttlMs, meta);
-  }
-
-  /** Live-view viewers attached and whether the CDP screencast is running for them. */
-  get liveViewStatus(): { viewers: number; streaming: boolean } {
-    return { viewers: this.liveViewers.size, streaming: this.screencast?.streaming ?? false };
-  }
-
-  async liveFrame(): Promise<ScreencastFrame | null> {
-    if (this.closed) throw new Error("Runtime session is closed");
-    return this.tabBridge().screencast.frame();
-  }
-
-  removeLiveViewers(tokenId?: string): void {
-    if (tokenId === undefined) removeLiveViewers(this.liveViewers);
-    else this.screencast?.removeViewersMatching((meta) => meta.tokenId === tokenId);
+    const { turn } = await sendHumanInput(this.tabBridge(), event, person);
+    this._humanInteractionSeq += 1;
+    return { humanInteractionSeq: this._humanInteractionSeq, turn };
   }
 
   /** The `Cookie` header the browser would send to `url` (httpOnly included), for credentialed replay. */
@@ -305,12 +271,25 @@ export abstract class SessionResources {
     return SessionFiles.readDownload(this.capture.downloads, filename, destPath);
   }
 
-  /** Stages a file (bytes or a local path) where `upload` steps may read it, up to `MAX_UPLOAD_BYTES`. */
-  async uploadFile(filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt> {
+  /** Where a downloaded file is on this machine. */
+  resolveDownload(filename: string): Contracts.ResolvedDownload {
+    return SessionFiles.resolveDownload(this.capture.downloads, filename);
+  }
+
+  /** Stages a file (bytes, a stream or a local path) where `upload` steps may read it. */
+  async uploadFile(
+    filename: string,
+    source: SessionFiles.UploadSource,
+    maxBytes?: number,
+  ): Promise<Contracts.LeaseUploadReceipt> {
     this.bridge?.assertMutation("uploadFile");
     const root = await this.enableDownloads();
-    if (!root) throw new Error("uploadFile needs a CDP-backed session");
-    return SessionFiles.stageUpload(root, filename, source);
+    if (!root) throw new Error("the session is closed");
+    return SessionFiles.stageUpload(root, filename, source, maxBytes);
+  }
+
+  listUploads(): ReturnType<typeof SessionFiles.listUploads> {
+    return SessionFiles.listUploads(this.downloadDirectory);
   }
 
   /** `Page.printToPDF` of the active tab: `%PDF-` checked, page-counted, bounded by `MAX_PDF_BYTES`. */
@@ -326,7 +305,7 @@ export abstract class SessionResources {
     return this.recorder.start(options);
   }
 
-  stopRecording(): Promise<Contracts.RecordingManifest> {
+  async stopRecording(): Promise<Contracts.RecordingManifest> {
     return this.recorder.stop();
   }
 
@@ -433,8 +412,7 @@ export abstract class SessionResources {
     this.closed = true;
     this.unsubscribeControlClose();
     for (const cleanup of this.profileCleanups.splice(0)) cleanup();
-    removeLiveViewers(this.liveViewers);
-    await this.recorder.close();
+    this.recorder.close();
     this.capture.close();
     await this.control.close();
   }

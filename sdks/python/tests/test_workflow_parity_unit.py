@@ -330,19 +330,20 @@ class WorkflowParityUnitTest(unittest.TestCase):
         blob_sha = hashlib.sha256(raw_blob).hexdigest()
 
         def handle(req: http.server.BaseHTTPRequestHandler) -> None:
-            if req.command == "POST" and req.path == "/v1/leases/lease-1/uploads":
-                body = req._parsed_body  # type: ignore[attr-defined]
-                if body["filename"] == "../bad":
+            if req.command == "POST" and req.path.startswith("/v1/leases/lease-1/uploads?filename="):
+                filename = urllib.parse.unquote(req.path.split("=", 1)[1])
+                if filename == "../bad":
                     _send_json(req, 400, {"error": {"code": "bad_request", "reason": "invalid_filename"}})
                     return
-                decoded = base64.b64decode(body["contentBase64"], validate=True)
+                self.assertEqual(req.headers["content-type"], "application/octet-stream")
+                decoded = req._parsed_body  # type: ignore[attr-defined]
                 _send_json(
                     req,
                     201,
                     {
                         "uploadId": "up-1",
-                        "filename": body["filename"],
-                        "path": f"/tmp/lease/uploads/{body['filename']}",
+                        "filename": filename,
+                        "path": f"/tmp/lease/uploads/{filename}",
                         "bytes": len(decoded),
                         "sha256": hashlib.sha256(decoded).hexdigest(),
                     },

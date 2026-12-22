@@ -49,26 +49,18 @@ export {
   generateTotp,
   HostEgressBroker,
   isCredentialHeader,
-  isLoopbackIp,
-  isPrivateOrReservedIp,
   type OutboundRequest,
   parseTargetUrl,
   redactUrl,
   SecretVault,
 } from "./egress.ts";
 export {
-  EXTENSION_TEMP_FORMAT,
-  loadConfinedExtensions,
   packExtensionDir,
-  readExtensionZipFile,
+  readExtension,
   type StagedExtension,
-  stageExtensionSource,
-  stageExtensionZipBytes,
-  sweepStaleExtensionDirs,
-  writeStampedExtensionTree,
+  stageExtension,
 } from "./extensions.ts";
 export {
-  applyChildTargetIdentity,
   applyCoherentIdentity,
   buildCoherentIdentity,
   type CoherentIdentity,

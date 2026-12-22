@@ -7,7 +7,7 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createFleetRouterServer } from "@belljar/fleet";
+import { startRouter } from "@belljar/fleet";
 import {
   type BelljarBrowser,
   type BrowserSession,
@@ -121,7 +121,7 @@ async function readFirstFrame(streamUrl: string, token: string) {
   if (!res.body) throw new Error("stream has no body");
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let buf = "";
-  const mode = res.headers.get("x-belljar-live-view");
+  const mode = res.headers.get("live-view-mode");
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     const { value, done } = await reader.read();
@@ -295,7 +295,7 @@ describe("multi-tab sessions and embeddable live view (local + FleetRouter -> da
       });
       expect(clicked.status).toBe(200);
       expect(session.humanInteractionSeq).toBeGreaterThan(seqBefore);
-      expect((await session.searchSnapshot("count=1")).matchedLines).toBeGreaterThan(0);
+      expect((await session.snapshot({ search: "count=1" })).searchMatch?.matchedLines).toBeGreaterThan(0);
 
       await live.close();
       expect(await streamEnds(first.reader, 100)).toBe(false);
@@ -313,14 +313,14 @@ describe("multi-tab sessions and embeddable live view (local + FleetRouter -> da
   }, 60_000);
 
   test("remote: tabs + live view through FleetRouter -> daemon, revocation, and zero leaked Chrome PIDs", async () => {
-    const router = createFleetRouterServer({
-      nodes: [{ nodeId: "live-node", origin: daemon.origin, capacityKey: CAP_KEY }],
-      keyring: { activeKid: "rk1", keys: { rk1: "live-tabs-hmac-signing-secret-material-v1" } },
-      intentsDbPath: ":memory:",
-      authTokens: [{ key: API_KEY, tenantId: "live-tabs", keyId: "default" }],
-      pollIntervalMs: 60_000,
+    const router = startRouter({
+      nodes: [{ nodeId: "live-node", origin: daemon.origin }],
+      apiKeys: [{ key: API_KEY, principalId: "live-tabs", keyId: "default" }],
+      capacityKey: CAP_KEY,
+      routeSecret: "a route secret of more than 32 bytes",
+      intentsDb: ":memory:",
     });
-    await router.router.pool.pollAllNow();
+    await router.ready;
     const browser = createBrowser({ endpoint: router.origin, apiKey: API_KEY });
     const viewers = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
@@ -330,7 +330,7 @@ describe("multi-tab sessions and embeddable live view (local + FleetRouter -> da
 
       // Watch: router-origin, iframe-embeddable viewer; JPEG frames over SSE; input refused.
       const watch = await session.openLiveView({ mode: "watch", ttlMs: 30_000, fps: 10 });
-      expect(watch.url).toStartWith(`${router.origin}/v1/leases/v1.rk1.`);
+      expect(watch.url).toStartWith(`${router.origin}/v1/leases/`);
       expect(watch.url).toContain("/live#token=");
       expect(watch.streamUrl.startsWith(router.origin)).toBe(true);
       const page = await fetch(watch.url.split("#")[0] ?? "");
@@ -378,7 +378,7 @@ describe("multi-tab sessions and embeddable live view (local + FleetRouter -> da
       expect(clicked.status).toBe(200);
       const { humanInteractionSeq } = (await clicked.json()) as { humanInteractionSeq: number };
       expect(humanInteractionSeq).toBeGreaterThan(seqBefore);
-      expect((await session.searchSnapshot("count=1")).matchedLines).toBeGreaterThan(0);
+      expect((await session.snapshot({ search: "count=1" })).searchMatch?.matchedLines).toBeGreaterThan(0);
       expect(session.humanInteractionSeq).toBe(humanInteractionSeq);
 
       // live.close() revokes immediately: open stream is cut, new requests are refused.

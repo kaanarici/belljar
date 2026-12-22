@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-export { type CreateDaemonOptions, startDaemon } from "./factory.ts";
-export {
-  type DaemonGraduatedReadCounters,
-  DaemonGraduatedReadStore,
-  type DaemonGraduatedReadStoreOptions,
-} from "./graduated-reads.ts";
-export type { LeaseDownloadEntry, LeaseUploadReceipt } from "./leases.ts";
-export { parseDaemonCliArgs, runDaemonMain } from "./main.ts";
+export type { DaemonApiKey, DaemonCredentials, RouterServiceToken } from "./auth.ts";
+export { type DaemonOptions, startDaemon } from "./factory.ts";
+export type { DaemonServer } from "./http.ts";
+export type { DaemonBackend, DrainResult } from "./leases.ts";
+export { runDaemonMain } from "./main.ts";
+export { parseDaemonOptions } from "./options.ts";

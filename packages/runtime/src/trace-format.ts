@@ -3,7 +3,6 @@ import { BelljarError } from "@belljar/contracts";
 import { isCredentialHeader } from "@belljar/engine";
 
 export const TRACE_FORMAT = "belljar-trace/v1";
-export const TRACE_FILE_EXTENSION = ".belljartrace";
 export const TRACE_HTTP_BODY_LIMIT = 64 * 1024;
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
@@ -76,7 +75,6 @@ export type TraceEntry =
 export type TraceSnapshotEntry = Extract<TraceEntry, { kind: "snapshot" }>;
 export type TraceActionEntry = Extract<TraceEntry, { kind: "action" }>;
 export type TraceHttpEntry = Extract<TraceEntry, { kind: "http" }>;
-export type TraceGapEntry = Extract<TraceEntry, { kind: "gap" }>;
 
 export interface TraceSignature {
   readonly kind: "signature";

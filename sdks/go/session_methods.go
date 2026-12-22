@@ -203,12 +203,9 @@ func (s *BrowserSession) DownloadWithLimit(ctx context.Context, filename string,
 }
 
 func (s *BrowserSession) Upload(ctx context.Context, filename string, data []byte) (UploadReceipt, error) {
-	encoded := base64.StdEncoding.EncodeToString(data)
-	_, respData, _, err := s.Transport.RequestLeaseJSON(ctx, http.MethodPost, "/uploads", RequestOptions{
-		Body: map[string]any{
-			"filename":      filename,
-			"contentBase64": encoded,
-		},
+	path := "/uploads?filename=" + url.QueryEscape(filename)
+	_, respData, _, err := s.Transport.RequestLeaseJSON(ctx, http.MethodPost, path, RequestOptions{
+		Body:    data,
 		Timeout: 60 * time.Second,
 	}, false)
 	if err != nil {

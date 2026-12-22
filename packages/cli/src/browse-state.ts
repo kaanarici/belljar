@@ -402,7 +402,7 @@ export async function resolveOrStartBrowseEndpoint(options: {
     options.explicitEndpoint?.trim() || process.env.BELLJAR_ENDPOINT?.trim() || undefined;
 
   if (remoteEndpoint) {
-    const parsed = validateRemoteEndpointUrl(remoteEndpoint, true);
+    const parsed = validateRemoteEndpointUrl(remoteEndpoint);
     const apiKey = options.apiKey?.trim() || process.env.BELLJAR_API_KEY?.trim();
     if (!apiKey) {
       throw new Error(

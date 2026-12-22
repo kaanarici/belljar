@@ -264,12 +264,10 @@ class BrowserSession:
         return raw
 
     def upload(self, filename: str, content: bytes | bytearray | memoryview) -> UploadReceipt:
-        raw_bytes = bytes(content)
-        encoded = base64.b64encode(raw_bytes).decode("ascii")
         _, data, _ = self.transport.request_lease_json(
             "POST",
-            "/uploads",
-            body={"filename": filename, "contentBase64": encoded},
+            f"/uploads?filename={urllib.parse.quote(filename, safe='')}",
+            body=bytes(content),
             timeout=60.0,
         )
         if not isinstance(data, dict):

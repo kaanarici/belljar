@@ -204,24 +204,9 @@ export type HandoffInputEvent =
       action: "back" | "forward" | "reload";
     };
 
-export interface HandoffStatusSnapshot {
-  handoffId: string;
-  leaseId: string;
-  status: HandoffEndpointStatus;
-  reason: HandoffReason;
-  redactedUrl: string;
-  expiresAtMs: number;
-  humanInteractionSeq: number;
-  viewport: { width: number; height: number };
-  profileSaveAvailable: boolean;
-}
-
 export interface HandoffResolution {
-  handoffId: string;
-  leaseId: string;
   status: Exclude<HandoffEndpointStatus, "paused">;
   reason: HandoffReason;
-  redactedUrl: string;
   resolvedAtMs: number;
   profileSaved: boolean;
   profileMetadata?: EncryptedProfileMetadata;
@@ -240,10 +225,6 @@ export interface DownloadReceipt {
 }
 
 export interface ScreencastRecordingOptions {
-  quality?: number;
-  maxWidth?: number;
-  maxHeight?: number;
-  everyNthFrame?: number;
   maxFrames?: number;
   maxBytes?: number;
 }
@@ -404,16 +385,4 @@ export interface EncryptedProfileRecord extends EncryptedProfileMetadata {
   readonly iv: string;
   readonly authTag: string;
   readonly ciphertext: string;
-}
-
-export interface ScopedLiveViewToken {
-  readonly tokenId: string;
-  readonly leaseId: string;
-  readonly generation: number;
-  readonly principalId: string;
-  readonly scope: "live_view_read_only";
-  readonly token: string;
-  readonly tokenHash: string;
-  readonly issuedAtMs: number;
-  readonly expiresAtMs: number;
 }

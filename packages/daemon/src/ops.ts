@@ -1,22 +1,110 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createHash } from "node:crypto";
+// Runs a session's operations: those that change the page one at a time, and a repeated key only once.
+import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
-import { canonicalWireJson, WIRE_LIMITS } from "@belljar/contracts";
-import { AUTOMATION } from "@belljar/engine/internal";
-import type { RuntimeSession } from "@belljar/runtime";
-import { type DurableActParams, runDurableAct } from "./effect-gate.ts";
 import {
-  attachPreencodedJson,
-  DaemonHttpError,
-  getPreencodedJson,
-  mapRuntimeErrorToHttp,
-} from "./op-errors.ts";
-import { jsonBytes, StateViewMemo, sameCursor } from "./state-view.ts";
+  ActionUnknownAfterDispatchError,
+  CatalogOpError,
+  ControlAuthError,
+  canonicalWireJson,
+  EgressRefusedError,
+  HttpError,
+  LeaseExpiredError,
+  SecretVaultError,
+  StaleGenerationError,
+  sha256Hex,
+  TabError,
+  TraceRefusedError,
+  WIRE_LIMITS,
+} from "@belljar/contracts";
+import { CdpConnectionClosedError } from "@belljar/engine";
+import { AUTOMATION } from "@belljar/engine/internal";
+import { ActionRefusalError, type RuntimeSession } from "@belljar/runtime";
+import { exceeds } from "./auth.ts";
+import { evidenceSince } from "./evidence.ts";
+import type { Grant } from "./grants.ts";
 
-export { buildBoundedStateView } from "./state-view.ts";
-export { attachPreencodedJson, DaemonHttpError, getPreencodedJson, mapRuntimeErrorToHttp };
+const log = (error: unknown) => debuglog("belljar")("ops: %s", String(error));
 
-const READ_ALLOWED_OPS = new Set<Contracts.OpName>([
+export const leaseOver = () => new HttpError(410, "lease_expired", "lease_ended");
+
+/** The HTTP answer to what a session threw. Its words may hold page contents, so only known reasons are sent. */
+export function toHttpError(error: unknown): HttpError {
+  if (error instanceof HttpError) return error;
+  if (error instanceof CatalogOpError || error instanceof TraceRefusedError) {
+    const retryable = error instanceof CatalogOpError && error.retryable;
+    return new HttpError(error.status, error.code, error.reason, undefined, { retryable });
+  }
+  if (error instanceof StaleGenerationError)
+    return new HttpError(409, "stale_generation", "generation_mismatch");
+  if (error instanceof LeaseExpiredError)
+    return new HttpError(410, "lease_expired", "lease_deadline_expired");
+  if (error instanceof CdpConnectionClosedError)
+    return new HttpError(410, "lease_expired", "cdp_connection_closed");
+  if (error instanceof ControlAuthError) return new HttpError(403, "forbidden", error.reason);
+  if (error instanceof ActionUnknownAfterDispatchError)
+    return new HttpError(503, "action_unknown_after_dispatch", "action_outcome_uncertain");
+  if (error instanceof EgressRefusedError) return new HttpError(403, "egress_refused", error.reason);
+  if (error instanceof TabError)
+    return error.reason === "tab_not_found"
+      ? new HttpError(404, "not_found", error.reason)
+      : new HttpError(409, "bad_request", error.reason);
+  if (error instanceof SecretVaultError)
+    return error.code === "secret_limit_exceeded"
+      ? new HttpError(429, "operation_busy", error.code, undefined, { retryable: false })
+      : new HttpError(400, "bad_request", error.code);
+  if (error instanceof ActionRefusalError)
+    return new HttpError(409, "bad_request", `action_refused:${error.reason}`);
+  return new HttpError(500, "internal_error", "operation_failed");
+}
+
+type Ops = {
+  readonly [K in Contracts.OpName]: (
+    runtime: RuntimeSession,
+    args: Contracts.OpMap[K]["args"],
+    request: { idempotencyKey?: string; since?: Contracts.EvidenceCursor },
+  ) => unknown;
+};
+const OPS: Ops = {
+  snapshot: (runtime, args) => runtime.snapshot(args),
+  watch: (runtime, args) => runtime.watchPoll(args),
+  goto: (runtime, { url, options }) => runtime.goto(url, options),
+  act: (runtime, { step, options }, { idempotencyKey }) => runtime.act(step, { idempotencyKey, ...options }),
+  run: (runtime, { steps, options }, { idempotencyKey }) =>
+    runtime.run(steps, { idempotencyKey, ...options }),
+  exportApiSpec: async (runtime) => {
+    const { version, generatedAt, sourceUrl, endpoints, redactedFields } = await runtime.exportApiSpec();
+    return { version, generatedAt, sourceUrl, endpoints, redactedFields };
+  },
+  prepareReceipt: (runtime, args) => runtime.prepareReceiptEvidence(args),
+  handoffDetect: (runtime) => runtime.detectHandoff(),
+  handoffPause: (runtime, { reason, review }) => runtime.handoff().pause(reason, { review }),
+  handoffResume: (runtime, args) => runtime.takeBack(args),
+  handoffStop: (runtime) => ({ turn: runtime.writers.stop().turn, state: runtime.handoff().state }),
+  handoffCancel: (runtime) => runtime.handoff().cancel(),
+  handoffExport: (runtime) => runtime.handoff().exportState(),
+  handoffImport: (runtime, { state }) => runtime.handoff().importState(state),
+  controlEvaluateIsolated: async (runtime, { expression }) => {
+    using _turn = runtime.writers.enter(AUTOMATION);
+    return await runtime.control.evaluateIsolated(expression);
+  },
+  controlWaitForSelector: ({ control }, { selector, timeoutMs }) =>
+    control.waitForSelector(selector, timeoutMs),
+  controlQueryText: ({ control }, { selector }) => control.queryText(selector),
+  controlScreenshot: async ({ control }) => ({
+    base64: Buffer.from(await control.screenshot()).toString("base64"),
+  }),
+  controlPdf: (runtime, args) => runtime.pdf(args),
+  controlTrace: (runtime, _args, { since }) => evidenceSince(runtime, since, MAX_TRACE_BYTES),
+  tabList: (runtime) => runtime.tabs(),
+  tabOpen: (runtime, { url }) => runtime.openTab(url),
+  tabSwitch: (runtime, { targetId }) => runtime.switchTab(targetId),
+  tabClose: (runtime, { targetId }) => runtime.closeTab(targetId),
+  dialogs: (runtime) => runtime.dialogs(),
+  setDialogPolicy: (runtime, { policy }) => runtime.setDialogPolicy(policy),
+};
+
+const READS: ReadonlySet<Contracts.OpName> = new Set([
   "snapshot",
   "watch",
   "exportApiSpec",
@@ -30,12 +118,8 @@ const READ_ALLOWED_OPS = new Set<Contracts.OpName>([
   "controlTrace",
   "tabList",
 ]);
-
-const FULL_ONLY_OPS = new Set<Contracts.OpName>(["controlEvaluateIsolated"]);
-
-export type DurableOp = Pick<DurableActParams, "store" | "project" | "run" | "writer">;
-
-const STATEFUL_SERIALIZED_OPS = new Set<Contracts.OpName>([
+/** These wait for each other. Reads and a reviewer's stop do not. */
+const ONE_AT_A_TIME: ReadonlySet<Contracts.OpName> = new Set([
   "goto",
   "snapshot",
   "act",
@@ -49,409 +133,164 @@ const STATEFUL_SERIALIZED_OPS = new Set<Contracts.OpName>([
   "tabSwitch",
   "tabClose",
 ]);
+/** Their replies carry what happened on the network meanwhile. */
+const WITH_EVIDENCE: ReadonlySet<Contracts.OpName> = new Set([
+  "goto",
+  "act",
+  "run",
+  "tabOpen",
+  "tabSwitch",
+  "tabClose",
+]);
+const MAX_INLINE_BYTES = 2 * 1024 * 1024;
+const MAX_TRACE_BYTES = 6 * 1024 * 1024;
+const MAX_KEPT_BYTES = 16 * 1024 * 1024;
 
-const STATE_VIEW_OPS = new Set<Contracts.OpName>(["goto", "act", "run", "tabOpen", "tabSwitch", "tabClose"]);
-const INLINE_STATE_VIEW_BYTES = 2 * 1024 * 1024;
-const TRACE_STATE_VIEW_BYTES = 6 * 1024 * 1024;
-
-interface CachedOpEntry {
-  argsHash: string;
-  byteSize: number;
-  promise?: Promise<Contracts.OpReply>;
-  completed?: Contracts.OpReply;
-  completedAtMs?: number;
+function needs({ op, args }: Contracts.OpRequest): Contracts.ControlCapability {
+  const steps = op === "act" ? [args.step] : op === "run" ? args.steps : [];
+  if (op === "controlEvaluateIsolated" || steps.some((step) => step.op === "eval")) return "full";
+  return READS.has(op) ? "read" : "interact";
 }
 
-export interface LeaseOpLaneOptions {
-  maxQueued?: number;
-  maxCacheBytes?: number;
-  maxOutputBytes?: number;
+/** A reply with the JSON it is sent as, so a repeated request costs no second encoding. */
+export interface OpAnswer {
+  readonly reply: Contracts.OpReply;
+  readonly json: string;
 }
 
-export class LeaseOpLane {
-  private active = false;
-  private readonly queue: Array<() => void> = [];
-  private readonly cache = new Map<string, CachedOpEntry>();
-  private cacheBytes = 0;
-  private metaSeq = 0;
-  private closed = false;
-  private readonly stateMemo = new StateViewMemo();
-  private readonly maxQueued: number;
-  private readonly maxCacheBytes: number;
-  private readonly maxOutputBytes: number;
+export interface OpCall {
+  readonly runtime: RuntimeSession;
+  readonly grant: Grant;
+  readonly request: Contracts.OpRequest;
+  readonly idempotencyKey?: string;
+  /** Runs instead of the operation itself; its own records decide about repeats. */
+  readonly durable?: () => Promise<unknown>;
+  /** Throws once the caller may no longer use the session. */
+  readonly recheck: () => void;
+}
 
-  constructor(options: LeaseOpLaneOptions = {}) {
-    this.maxQueued = options.maxQueued ?? WIRE_LIMITS.MAX_QUEUED_OPS_PER_LEASE;
-    this.maxCacheBytes = options.maxCacheBytes ?? 16 * 1024 * 1024;
-    this.maxOutputBytes = options.maxOutputBytes ?? WIRE_LIMITS.MAX_JSON_OUTPUT_BYTES;
+export class OpLane {
+  readonly #kept = new Map<string, { args: string; answer: Promise<OpAnswer>; bytes: number }>();
+  #waiting = 0;
+  #tail: Promise<unknown> = Promise.resolve();
+  #seq = 0;
+  #isClosed = false;
+
+  close(): void {
+    this.#isClosed = true;
+    this.#kept.clear();
   }
 
-  buildMetaDelta(runtime: RuntimeSession): Contracts.SessionMetaDelta {
-    this.metaSeq += 1;
+  meta(runtime: RuntimeSession): Contracts.SessionMetaDelta {
+    const { writers } = runtime;
     const handoff = runtime.handoff();
     const events = handoff.events();
+    this.#seq += 1;
     return {
-      seq: this.metaSeq,
+      seq: this.#seq,
       latestSnapshotId: runtime.latestSnapshotId,
       humanInteractionSeq: runtime.humanInteractionSeq,
       handoffState: handoff.state,
-      turn: runtime.writers.turn,
-      ...(runtime.writers.interval ? { writer: runtime.writers.interval.writer.kind } : {}),
+      turn: writers.turn,
+      writer: writers.interval?.writer.kind,
       networkEnabled: runtime.isNetworkDomainEnabled,
-      ...(events.length > 0 ? { recentHandoffEvents: events.slice(-16) } : {}),
+      recentHandoffEvents: events.length ? events.slice(-16) : undefined,
     };
   }
 
-  close(): void {
-    this.closed = true;
-    this.cache.clear();
-    this.stateMemo.clear();
-    this.cacheBytes = 0;
-    const waiters = this.queue.splice(0, this.queue.length);
-    for (const wake of waiters) {
-      wake();
-    }
-  }
-
-  private async runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.closed) {
-      throw new DaemonHttpError(410, "lease_expired", "lease_closed");
-    }
-    if (this.active) {
-      if (this.queue.length >= this.maxQueued) {
-        throw new DaemonHttpError(429, "operation_busy", "lease_op_queue_full", 250);
-      }
-      await new Promise<void>((resolve) => {
-        this.queue.push(resolve);
-      });
-    }
-    if (this.closed) {
-      throw new DaemonHttpError(410, "lease_expired", "lease_closed");
-    }
-    this.active = true;
+  async #inLine<T>(work: () => Promise<T>): Promise<T> {
+    if (this.#waiting > WIRE_LIMITS.MAX_QUEUED_OPS_PER_LEASE)
+      throw new HttpError(429, "operation_busy", "lease_op_queue_full", 250);
+    this.#waiting += 1;
+    const turn = this.#tail.then(() => {
+      if (this.#isClosed) throw leaseOver();
+      return work();
+    });
+    this.#tail = turn.catch(log);
     try {
-      return await fn();
+      return await turn;
     } finally {
-      this.active = false;
-      if (this.closed) {
-        const remaining = this.queue.splice(0, this.queue.length);
-        for (const wake of remaining) {
-          wake();
-        }
-      } else {
-        const next = this.queue.shift();
-        if (next) next();
-      }
+      this.#waiting -= 1;
     }
   }
 
-  private evictCacheToFit(neededBytes: number): void {
-    if (neededBytes > this.maxCacheBytes) return;
-    for (const [key, entry] of this.cache) {
-      if (this.cacheBytes + neededBytes <= this.maxCacheBytes) break;
-      if (entry.completed) {
-        this.cache.delete(key);
-        this.cacheBytes = Math.max(0, this.cacheBytes - entry.byteSize);
-      }
-    }
-  }
-
-  private async invoke(
-    runtime: RuntimeSession,
-    request: Contracts.OpRequest,
-    meta: { idempotencyKey?: string; durable?: DurableOp; assertAuthorized: () => void },
-  ): Promise<unknown> {
-    const { idempotencyKey } = meta;
-    switch (request.op) {
-      case "snapshot":
-        return await runtime.snapshot(request.args);
-      case "watch":
-        return await runtime.watchPoll(request.args);
-      case "goto": {
-        return await runtime.goto(request.args.url, request.args.options);
-      }
-      case "act": {
-        if (meta.durable && idempotencyKey) {
-          return await runDurableAct({
-            ...meta.durable,
-            key: idempotencyKey,
-            step: request.args.step,
-            options: request.args.options,
-            runtime,
-            assertAuthorized: meta.assertAuthorized,
-          });
-        }
-        const opts = request.args.options ? { ...request.args.options } : undefined;
-        if (idempotencyKey && opts && !opts.idempotencyKey) {
-          opts.idempotencyKey = idempotencyKey;
-        }
-        return await runtime.act(
-          request.args.step,
-          opts ?? (idempotencyKey ? { idempotencyKey } : undefined),
-        );
-      }
-      case "run": {
-        const opts = request.args.options ? { ...request.args.options } : undefined;
-        if (idempotencyKey && opts && !opts.idempotencyKey) {
-          opts.idempotencyKey = idempotencyKey;
-        }
-        return await runtime.run(
-          request.args.steps,
-          opts ?? (idempotencyKey ? { idempotencyKey } : undefined),
-        );
-      }
-      case "exportApiSpec": {
-        const spec = await runtime.exportApiSpec();
-        return {
-          version: spec.version,
-          generatedAt: spec.generatedAt,
-          sourceUrl: spec.sourceUrl,
-          endpoints: spec.endpoints,
-          redactedFields: spec.redactedFields,
-        };
-      }
-      case "prepareReceipt": {
-        return await runtime.prepareReceiptEvidence(request.args);
-      }
-      case "handoffDetect": {
-        return await runtime.detectHandoff();
-      }
-      case "handoffPause": {
-        const { reason, review } = request.args;
-        return await runtime.handoff().pause(reason, review === undefined ? {} : { review });
-      }
-      case "handoffResume":
-        return await runtime.takeBack(request.args);
-      case "handoffStop":
-        return { turn: runtime.writers.stop().turn, state: runtime.handoff().state };
-      case "handoffCancel": {
-        return await runtime.handoff().cancel();
-      }
-      case "handoffExport": {
-        return await runtime.handoff().exportState();
-      }
-      case "handoffImport": {
-        await runtime.handoff().importState(request.args.state);
-        return null;
-      }
-      case "controlEvaluateIsolated": {
-        using _w = runtime.writers.enter(AUTOMATION);
-        return await runtime.control.evaluateIsolated(request.args.expression);
-      }
-      case "controlWaitForSelector": {
-        return await runtime.control.waitForSelector(request.args.selector, request.args.timeoutMs);
-      }
-      case "controlQueryText": {
-        return await runtime.control.queryText(request.args.selector);
-      }
-      case "controlScreenshot": {
-        const bytes = await runtime.control.screenshot();
-        return { base64: Buffer.from(bytes).toString("base64") };
-      }
-      case "controlPdf":
-        return await runtime.pdf(request.args);
-      case "controlTrace": {
-        const budget = Math.min(TRACE_STATE_VIEW_BYTES, this.maxOutputBytes - 64 * 1024);
-        return this.stateMemo.view(runtime, budget);
-      }
-      case "tabList": {
-        return await runtime.tabs();
-      }
-      case "tabOpen": {
-        return await runtime.openTab(request.args.url);
-      }
-      case "tabSwitch": {
-        return await runtime.switchTab(request.args.targetId);
-      }
-      case "tabClose": {
-        await runtime.closeTab(request.args.targetId);
-        return null;
-      }
-      case "dialogs":
-        return runtime.dialogs();
-      case "setDialogPolicy":
-        await runtime.setDialogPolicy(request.args.policy);
-        return null;
-    }
-  }
-
-  /**
-   * Inlines post-op evidence (a tail delta when the caller sent a cursor), encoding it once and splicing
-   * it into `baseJson`; the final wire JSON is attached for `makeJsonResponse`.
-   */
-  private attachState(
-    reply: Contracts.OpReply,
-    runtime: RuntimeSession,
-    request: Contracts.OpRequest,
-    baseJson = JSON.stringify(reply),
-    baseBytes = Buffer.byteLength(baseJson, "utf8"),
-    omitState = false,
-  ): Contracts.OpReply {
-    const budget = Math.min(INLINE_STATE_VIEW_BYTES, this.maxOutputBytes - baseBytes - 14);
-    if (
-      omitState ||
-      !STATE_VIEW_OPS.has(request.op) ||
-      budget <= 0 ||
-      typeof runtime.control.flightTrace !== "function" ||
-      typeof runtime.control.networkReceipts !== "function"
-    ) {
-      return attachPreencodedJson(reply, baseJson, baseBytes);
-    }
-    const state = request.stateCursor
-      ? this.stateMemo.delta(runtime, request.stateCursor, budget)
-      : { kind: "full" as const, stateView: this.stateMemo.view(runtime, budget) };
-    const stateJson = JSON.stringify(state.kind === "delta" ? state.stateDelta : state.stateView);
-    const stateBytes = Buffer.byteLength(stateJson, "utf8");
-    if (stateBytes > budget) return attachPreencodedJson(reply, baseJson, baseBytes);
-    if (state.kind === "delta") reply.stateDelta = state.stateDelta;
-    else reply.stateView = state.stateView;
-    // ASCII key prefix, so its string length is its UTF-8 length; the replaced `}` is re-appended.
-    const prefix = state.kind === "delta" ? ',"stateDelta":' : ',"stateView":';
-    const json = `${baseJson.slice(0, -1)}${prefix}${stateJson}}`;
-    return attachPreencodedJson(reply, json, baseBytes + prefix.length + stateBytes);
-  }
-
-  /** A cached delta is only valid for the cursor it was built against; other replays get fresh state. */
-  private forReplay(
-    reply: Contracts.OpReply,
-    runtime: RuntimeSession,
-    request: Contracts.OpRequest,
-  ): Contracts.OpReply {
-    if (!reply.stateDelta || sameCursor(reply.stateDelta.base, request.stateCursor)) return reply;
-    return this.attachState({ value: reply.value, meta: reply.meta }, runtime, request);
-  }
-
-  async dispatch(params: {
-    runtime: RuntimeSession;
-    generation: number;
-    grantId: string;
-    principalId?: string;
-    capability: Contracts.ControlCapability;
-    request: Contracts.OpRequest;
-    idempotencyKey?: string;
-    omitState?: boolean;
-    /** A keyed `act` on this run stream is decided by its durable records, never by this cache. */
-    durable?: DurableOp;
-    assertAuthorized: () => void;
-  }): Promise<Contracts.OpReply> {
-    const {
-      runtime,
-      generation,
-      grantId,
-      principalId,
-      capability,
-      request,
-      idempotencyKey,
-      omitState,
-      assertAuthorized,
-    } = params;
-    const durable = request.op === "act" && idempotencyKey ? params.durable : undefined;
-
-    assertAuthorized();
-
-    const denied = (reason: string): never => {
-      throw new DaemonHttpError(403, "forbidden", reason, undefined, {
-        retryable: false,
-        ...(principalId ? { principalId } : {}),
-        credentialId: grantId,
-      });
-    };
-    if (capability === "read" && !READ_ALLOWED_OPS.has(request.op)) denied("capability_read_only");
-    if (capability !== "full" && FULL_ONLY_OPS.has(request.op)) denied("capability_requires_full");
-    if (request.op === "act" && capability !== "full" && request.args.step.op === "eval") {
-      denied("capability_requires_full");
-    }
-    if (
-      request.op === "run" &&
-      capability !== "full" &&
-      request.args.steps.some((step) => step.op === "eval")
-    ) {
-      denied("capability_requires_full");
-    }
-
-    const cacheKey =
-      idempotencyKey && !durable ? `${generation}:${grantId}:${request.op}:${idempotencyKey}` : null;
-    const argsHash = cacheKey
-      ? createHash("sha256").update(canonicalWireJson(request.args)).digest("hex")
-      : "";
-
-    if (cacheKey) {
-      const existing = this.cache.get(cacheKey);
-      if (existing) {
-        if (existing.argsHash !== argsHash) {
-          throw new DaemonHttpError(409, "idempotency_conflict", "op_args_mismatch");
-        }
-        if (existing.completed) {
-          assertAuthorized();
-          return this.forReplay(existing.completed, runtime, request);
-        }
-        if (existing.promise) {
-          const result = await existing.promise;
-          assertAuthorized();
-          return this.forReplay(result, runtime, request);
-        }
-      }
-    }
-
-    const execute = async (): Promise<Contracts.OpReply> => {
-      assertAuthorized();
-      let value: unknown;
-      try {
-        value = await this.invoke(runtime, request, {
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-          ...(durable ? { durable } : {}),
-          assertAuthorized,
-        });
-      } catch (error) {
-        const mapped = mapRuntimeErrorToHttp(error);
-        if (mapped.status === 500) assertAuthorized();
-        throw mapped;
-      }
-
-      assertAuthorized();
-      const reply: Contracts.OpReply = {
-        value: value as Contracts.OpReply["value"],
-        meta: this.buildMetaDelta(runtime),
-      };
-
-      const baseJson = JSON.stringify(reply);
-      const baseBytes = Buffer.byteLength(baseJson, "utf8");
-      if (baseBytes > this.maxOutputBytes) {
-        throw new DaemonHttpError(413, "payload_too_large", "operation_result_exceeds_limit");
-      }
-      return this.attachState(reply, runtime, request, baseJson, baseBytes, omitState === true);
-    };
-
-    // Like `handoffStop`, a reviewer's no must not wait behind the action it is meant to stop.
-    const saysNo = request.op === "handoffPause" && request.args.review === false;
-    const runOp = (): Promise<Contracts.OpReply> =>
-      STATEFUL_SERIALIZED_OPS.has(request.op) && !saysNo ? this.runSerialized(execute) : execute();
-
-    if (!cacheKey) {
-      return runOp();
-    }
-
-    const promise = runOp();
-    const entry: CachedOpEntry = { argsHash, byteSize: 0, promise };
-    this.cache.set(cacheKey, entry);
-
+  async #answer({ runtime, request, idempotencyKey, durable, recheck }: OpCall): Promise<OpAnswer> {
+    recheck();
+    let value: unknown;
     try {
-      const reply = await promise;
-      const byteSize = getPreencodedJson(reply)?.byteLength ?? jsonBytes(reply);
-      entry.promise = undefined;
-      if (byteSize <= this.maxCacheBytes) {
-        this.evictCacheToFit(byteSize);
-        entry.completed = reply;
-        entry.byteSize = byteSize;
-        entry.completedAtMs = Date.now();
-        this.cacheBytes += byteSize;
-      } else {
-        this.cache.delete(cacheKey);
-      }
-      return reply;
+      const run = OPS[request.op] as Ops[Contracts.OpName];
+      value = await (durable?.() ??
+        run(runtime, request.args as never, { idempotencyKey, since: request.since }));
     } catch (error) {
-      this.cache.delete(cacheKey);
+      const refusal = toHttpError(error);
+      // A session that is being ended fails in ways of its own: say that it ended instead.
+      if (refusal.status === 500) recheck();
+      throw refusal;
+    }
+    recheck();
+    const reply = { value: value ?? null, meta: this.meta(runtime) } as Contracts.OpReply;
+    const json = JSON.stringify(reply);
+    const room = WIRE_LIMITS.MAX_JSON_OUTPUT_BYTES - Buffer.byteLength(json);
+    if (room < 0) throw new HttpError(413, "payload_too_large", "operation_result_exceeds_limit");
+    if (!request.since || !WITH_EVIDENCE.has(request.op)) return { reply, json };
+    const evidence = evidenceSince(runtime, request.since, Math.min(MAX_INLINE_BYTES, room - 16));
+    return {
+      reply: { ...reply, evidence },
+      json: `${json.slice(0, -1)},"evidence":${JSON.stringify(evidence)}}`,
+    };
+  }
+
+  async dispatch(call: OpCall): Promise<OpAnswer> {
+    const { grant, request, idempotencyKey, durable } = call;
+    call.recheck();
+    const least = needs(request);
+    if (exceeds(least, grant.capability)) {
+      const who = { retryable: false, principalId: grant.principalId, credentialId: grant.grantId };
+      const reason = least === "full" ? "capability_requires_full" : "capability_read_only";
+      throw new HttpError(
+        403,
+        "forbidden",
+        grant.capability === "read" ? "capability_read_only" : reason,
+        undefined,
+        who,
+      );
+    }
+    // A reviewer's no must not wait behind the action it is meant to stop.
+    const isNo = request.op === "handoffPause" && request.args.review === false;
+    const run = () =>
+      ONE_AT_A_TIME.has(request.op) && !isNo ? this.#inLine(() => this.#answer(call)) : this.#answer(call);
+    if (!idempotencyKey || durable) return run();
+
+    const key = JSON.stringify([grant.grantId, request.op, idempotencyKey]);
+    const args = sha256Hex(canonicalWireJson(request.args));
+    const known = this.#kept.get(key);
+    if (known) {
+      if (known.args !== args) throw new HttpError(409, "idempotency_conflict", "op_args_mismatch");
+      const answer = await known.answer;
+      call.recheck();
+      return answer;
+    }
+    const entry = { args, answer: run(), bytes: 0 };
+    this.#kept.set(key, entry);
+    try {
+      const answer = await entry.answer;
+      entry.bytes = answer.json.length;
+      this.#trim();
+      return answer;
+    } catch (error) {
+      this.#kept.delete(key);
       throw error;
+    }
+  }
+
+  /** Forgets the oldest finished replies once they take too much memory. */
+  #trim(): void {
+    let total = [...this.#kept.values()].reduce((sum, { bytes }) => sum + bytes, 0);
+    for (const [key, { bytes }] of this.#kept) {
+      if (total <= MAX_KEPT_BYTES) return;
+      if (!bytes) continue;
+      this.#kept.delete(key);
+      total -= bytes;
     }
   }
 }

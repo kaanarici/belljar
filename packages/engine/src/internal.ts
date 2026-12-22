@@ -11,13 +11,8 @@ export {
   type RefProbeResult,
   type RefScope,
 } from "./dom-snapshot.ts";
-export { parseIpv4Octets, parseIpv6Bytes } from "./egress/ip.ts";
 export { hostMatchesPattern, resolveAndValidateTarget } from "./egress/target-policy.ts";
-export {
-  dispatchHumanInput,
-  type HumanInputDispatchOptions,
-  type HumanInputDispatchResult,
-} from "./human-input.ts";
+export { sendHumanInput } from "./human-input.ts";
 export {
   callIsolatedModule,
   DOM_LIB_HELPERS,
@@ -42,25 +37,12 @@ export {
   type ReadOnlyDomProbe,
 } from "./read-only-probes.ts";
 export {
-  extractRequestToken,
-  MAX_SCREENCAST_SUBSCRIBERS,
+  type Screencast,
   type ScreencastFrame,
-  type ScreencastFrameListener,
-  ScreencastHub,
-  type ScreencastSink,
-  ScreencastSubscriberLimitError,
-  SharedScreencast,
-} from "./screencast-hub.ts";
+  type ScreencastWatcher,
+  TooManyWatchersError,
+} from "./screencast.ts";
 export { createSessionDir, sweepOrphanedSessionDirsOnce } from "./session-dirs.ts";
-export {
-  type BoundedSseOptions,
-  type BoundedSseSink,
-  createBoundedHttpSseSink,
-  createBoundedWebSseStream,
-  encodeSharedSseFrame,
-  type SharedSseFrame,
-  wrapSinkWithEnd,
-} from "./sse-sink.ts";
 export {
   AUTOMATION,
   type IntervalSummary,

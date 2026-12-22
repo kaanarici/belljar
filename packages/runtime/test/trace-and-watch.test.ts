@@ -1,25 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
-import { once } from "node:events";
-import http from "node:http";
-import type net from "node:net";
 import {
   attachSnapshotHelpers,
   type PageSnapshot,
   type SnapshotNode,
   type SnapshotOptions,
 } from "@belljar/contracts";
-import { LocalLeaseProvider, SecretVault } from "@belljar/engine";
+import { SecretVault } from "@belljar/engine";
 import { generateReceiptSigningKeyPair } from "../src/receipts.ts";
-import { RuntimeSession } from "../src/session.ts";
 import {
   applySnapshotTokenBudget,
   computeMyersLineDiff,
   estimateTokens,
-  formatSnapshotTree,
   projectSnapshotQuery,
   SnapshotTracker,
 } from "../src/snapshot.ts";
+import { unifiedLineDiff } from "../src/snapshot-diff.ts";
 import {
   createHermeticReplayer,
   HermeticReplayMissError,
@@ -28,7 +24,6 @@ import {
   TraceRecorder,
   TraceVerificationError,
 } from "../src/trace.ts";
-import { unifiedLineDiff, type WatchEvent, watchSession } from "../src/watch.ts";
 
 function makeSnapshot(lines: string[]): PageSnapshot {
   const nodes: Record<string, SnapshotNode> = {};
@@ -150,7 +145,6 @@ describe("applySnapshotTokenBudget", () => {
     expect(snapshot).not.toBe(snap);
     expect(snapshot.tree).toBe(snap.tree);
     expect(budget).toMatchObject({ truncated: false, droppedNodes: 0 });
-    expect(formatSnapshotTree(snap, 64)).toContain("truncated to ~64 tokens");
     for (const bad of [31, 0, -5, 64.5, Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(() => applySnapshotTokenBudget(snap, bad)).toThrow(RangeError);
     }
@@ -229,133 +223,6 @@ describe("unifiedLineDiff", () => {
       removedLines: 1,
     });
   });
-});
-
-describe("watchSession", () => {
-  function fakeSource(trees: string[]) {
-    let calls = 0;
-    return {
-      get calls() {
-        return calls;
-      },
-      async snapshot() {
-        const tree = trees[Math.min(calls, trees.length - 1)] ?? "";
-        calls++;
-        return makeSnapshot(tree.split("\n"));
-      },
-    };
-  }
-
-  test("stops polling immediately on abort and on consumer break", async () => {
-    const source = fakeSource(['page "x" (https://shop.test/)']);
-    const ac = new AbortController();
-    const events: WatchEvent[] = [];
-    const started = performance.now();
-    for await (const ev of watchSession(source, { pollIntervalMs: 30_000, signal: ac.signal })) {
-      events.push(ev);
-      setTimeout(() => ac.abort(), 20);
-    }
-    expect(performance.now() - started).toBeLessThan(1_000);
-    expect(events.map((e) => e.kind)).toEqual(["initial"]);
-
-    const breaker = fakeSource(['page "x" (https://shop.test/)']);
-    for await (const _ of watchSession(breaker, { pollIntervalMs: 10 })) break;
-    await Bun.sleep(80);
-    expect(breaker.calls).toBe(1);
-  });
-
-  test("ends at maxEvents and when the source closes", async () => {
-    const source = fakeSource(["a", "b", "c", "d"]);
-    const kinds: string[] = [];
-    for await (const ev of watchSession(source, { pollIntervalMs: 10, debounceMs: 0, maxEvents: 3 }))
-      kinds.push(ev.kind);
-    expect(kinds).toEqual(["initial", "diff", "diff"]);
-
-    let closed = false;
-    const closing = { ...fakeSource(["a", "b"]), isClosed: () => closed };
-    const seen: string[] = [];
-    for await (const ev of watchSession(closing, { pollIntervalMs: 10 })) {
-      seen.push(ev.kind);
-      closed = true;
-    }
-    expect(seen).toEqual(["initial"]);
-  });
-
-  test("pushes initial then an exact diff from a real headless Chrome page, then stays silent", async () => {
-    const srv = http.createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html><html><head><title>Watch</title></head><body><main>
-        <h1>Inbox</h1>
-        <button type="button">Refresh</button>
-        <ul aria-label="messages"><li><a href="/m/1">First message</a></li></ul>
-        <script>
-          setTimeout(() => {
-            const li = document.createElement("li");
-            li.innerHTML = '<a href="/m/2">Second message</a>';
-            document.querySelector("ul").appendChild(li);
-          }, 700);
-        </script>
-      </main></body></html>`);
-    });
-    srv.listen(0, "127.0.0.1");
-    await once(srv, "listening");
-    const origin = `http://127.0.0.1:${(srv.address() as net.AddressInfo).port}`;
-    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
-    try {
-      const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "watch-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-watch",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const session = new RuntimeSession(
-        await provider.openControl(lease, "full", { token: controlToken.token }),
-      );
-      try {
-        await session.goto(`${origin}/`, { waitUntil: "load" });
-        const ac = new AbortController();
-        const events: WatchEvent[] = [];
-        for await (const ev of watchSession(session, {
-          pollIntervalMs: 100,
-          debounceMs: 100,
-          signal: ac.signal,
-        })) {
-          events.push(ev);
-          if (ev.kind === "diff") setTimeout(() => ac.abort(), 1_200);
-        }
-
-        expect(events.map((e) => e.kind)).toEqual(["initial", "diff"]);
-        const [initial, diff] = events;
-        if (initial?.kind !== "initial" || diff?.kind !== "diff") throw new Error("unexpected event order");
-        expect(initial.tree).toContain('"First message"');
-        expect(initial.tree).not.toContain("Second message");
-        expect(diff.urlChanged).toBe(false);
-        expect(diff.addedLines).toBe(1);
-        expect(diff.removedLines).toBe(0);
-        const added = diff.diff.split("\n").filter((l) => l.startsWith("+"));
-        expect(added).toHaveLength(1);
-        expect(added[0]).toMatch(/^\+\s+link @e\d+ "Second message"/);
-        expect(diff.snapshotId).toBeGreaterThan(initial.snapshotId);
-        expect(diff.estimatedTokens).toBe(estimateTokens(diff.diff));
-      } finally {
-        await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
-      }
-    } finally {
-      await provider.close();
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
-    }
-    expect(provider.liveTrackedPids).toEqual([]);
-  }, 30_000);
 });
 
 describe("signed .belljartrace", () => {

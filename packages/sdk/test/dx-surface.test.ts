@@ -2,7 +2,6 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
-import type { LeaseProvider } from "@belljar/contracts";
 import {
   type BelljarBrowser,
   BelljarError,
@@ -11,20 +10,16 @@ import {
   SessionClosedError,
 } from "../src/index.ts";
 
-const refusingProvider = (): LeaseProvider =>
-  ({
-    acquire: async () => ({
-      ok: false,
-      outcome: "capacity_refused",
-      requestId: "r1",
-      reason: "pool_full",
-      retryAfterMs: 750,
-    }),
-  }) as unknown as LeaseProvider;
+/** A client of a server without a free browser. */
+const refused = () => {
+  const error = { code: "capacity_refused", reason: "pool_full", retryAfterMs: 750 };
+  const fetch = async () => Response.json({ error }, { status: 429 });
+  return createBrowser({ endpoint: "http://127.0.0.1:1", apiKey: "k", fetch: fetch as never });
+};
 
 describe("typed errors and deny-all warning (no Chrome)", () => {
   test("a refused lease throws LeaseRefusedError with outcome, reason, and retryAfterMs", async () => {
-    const browser = createBrowser({ provider: refusingProvider() });
+    const browser = refused();
     const error = await browser.open({ allow: ["*"] }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(LeaseRefusedError);
     expect(error).toBeInstanceOf(BelljarError);
@@ -42,13 +37,13 @@ describe("typed errors and deny-all warning (no Chrome)", () => {
   test("open() without an allow-list warns once per browser; allow: [] and quietDenyAllWarning stay silent", async () => {
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const noisy = createBrowser({ provider: refusingProvider() });
+      const noisy = refused();
       await noisy.open().catch(() => {});
       await noisy.open().catch(() => {});
       expect(warn).toHaveBeenCalledTimes(1);
       expect(String(warn.mock.calls[0]?.[0])).toContain("open() has no allow-list; goto() will be refused");
 
-      const quiet = createBrowser({ provider: refusingProvider() });
+      const quiet = refused();
       await quiet.open({ allow: [] }).catch(() => {});
       await quiet.open({ quietDenyAllWarning: true }).catch(() => {});
       expect(warn).toHaveBeenCalledTimes(1);
@@ -136,9 +131,9 @@ describe("SDK session surface (real Chrome)", () => {
     await pw.release();
 
     const endpoint = await session.openCdpEndpoint({ compatibility: "playwright" });
-    expect(endpoint.tokenHash).toBeString();
-    expect(endpoint.activeConnections).toBe(0);
+    expect(endpoint.isClosed).toBe(false);
     await endpoint.close();
+    expect(endpoint.isClosed).toBe(true);
   });
 
   test("dialogs(), setDialogPolicy(), and cookieHeader() are exposed on the session", async () => {

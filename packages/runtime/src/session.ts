@@ -3,6 +3,7 @@ import type * as Contracts from "@belljar/contracts";
 import { attachSnapshotHelpers, CatalogOpError, streamWatch, toDialogPolicy } from "@belljar/contracts";
 import { AUTOMATION, buildSnapshotExpression, type WriterTicket } from "@belljar/engine/internal";
 import { exportApiSpec } from "./api-exporter.ts";
+import type { ExchangeSlice } from "./captured-traffic-utils.ts";
 import { redactSecrets } from "./executor/batch.ts";
 import type { FusedSnapshotSlot } from "./executor/target.ts";
 import * as Executor from "./executor.ts";
@@ -14,7 +15,6 @@ import { returnSnapshotOptions, throwIfAborted, withOptionsExpect } from "./sess
 import { type SessionTraceHandle, type SessionTraceOptions, SessionTracer } from "./session-tracing.ts";
 import { captureSnapshot, describeSource, SnapshotTracker, scanSnapshot } from "./snapshot.ts";
 import { assertSnapshotBudget } from "./snapshot-budget.ts";
-import type { WatchEvent, WatchOptions } from "./watch.ts";
 import { SessionWatchJournal } from "./watch-journal.ts";
 
 type Durable = Pick<Executor.ExecutorContext, "beforeEffect">;
@@ -35,14 +35,13 @@ export class RuntimeSession extends SessionResources {
   private readonly idempotencyLedger = new Executor.IdempotencyLedger();
   private readonly principalId?: string;
   private readonly uploadRoots: readonly string[];
-  private readonly humanize?: boolean | Contracts.HumanizeOptions;
+  readonly humanize?: boolean | Contracts.HumanizeOptions;
   private readonly pointerState = Executor.createPointerState();
   private latestSnapshot?: Contracts.PageSnapshot;
   readonly tracer = new SessionTracer(this.capture);
   private turnTail: Promise<void> = Promise.resolve();
   private turnActive = false;
-  #dialogPolicyGen = 0;
-  #oneShotDialogGen: number | null = null;
+  #hasOneShotDialog = false;
 
   constructor(control: Contracts.BrowserControl, options: RuntimeSessionOptions = {}) {
     super(control, options.secretVault);
@@ -133,7 +132,7 @@ export class RuntimeSession extends SessionResources {
       try {
         return await fn();
       } finally {
-        this.#disarmOneShotDialog(this.#oneShotDialogGen);
+        this.#forgetOneShotDialog();
       }
     });
   }
@@ -281,27 +280,18 @@ export class RuntimeSession extends SessionResources {
     return this.withTurn(async () => {
       if (!this.control.setDialogPolicy) throw new Error("Dialog policy needs a CDP-backed browser control");
       this.control.setDialogPolicy(toDialogPolicy(policy));
-      const gen = ++this.#dialogPolicyGen;
-      this.#oneShotDialogGen =
-        typeof policy === "object" && policy.accept && policy.once === true ? gen : null;
+      this.#hasOneShotDialog = typeof policy === "object" && policy.accept && policy.once === true;
     });
   }
 
-  /** `setDialogPolicy` generation of the unspent one-shot dialog accept, or `null` when none is armed. */
-  armedOneShotDialogGen(): number | null {
-    return this.#oneShotDialogGen;
+  /** Forgets an "accept the next dialog" that no action has used up. */
+  async dropOneShotDialog(): Promise<void> {
+    if (this.#hasOneShotDialog) await this.withTurn(async () => this.#forgetOneShotDialog());
   }
 
-  /** Dismisses again if one-shot `gen` is still unspent (an action denied before it ran); never a newer policy. */
-  expireOneShotDialog(gen: number): Promise<void> {
-    if (this.#oneShotDialogGen !== gen) return Promise.resolve();
-    return this.withTurn(async () => this.#disarmOneShotDialog(gen));
-  }
-
-  #disarmOneShotDialog(gen: number | null): void {
-    if (gen === null || this.#oneShotDialogGen !== gen) return;
-    this.#oneShotDialogGen = null;
-    this.control.setDialogPolicy?.("dismiss");
+  #forgetOneShotDialog(): void {
+    if (this.#hasOneShotDialog) this.control.setDialogPolicy?.("dismiss");
+    this.#hasOneShotDialog = false;
   }
 
   /** Attaches dialogs answered after `before` so an action never swallows or misattributes one. */
@@ -359,7 +349,7 @@ export class RuntimeSession extends SessionResources {
   }
 
   /** Streams compact line diffs via the read-only watch journal without mutating owner snapshot state. */
-  watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void> {
+  watch(options?: Contracts.WatchOptions): AsyncGenerator<Contracts.WatchEvent, void, void> {
     return streamWatch((args) => this.watchPoll(args), options);
   }
 
@@ -492,6 +482,11 @@ export class RuntimeSession extends SessionResources {
       ...options,
       capability: this.control.capability,
     });
+  }
+
+  /** API exchanges after a cursor, and where the next look starts. */
+  apiExchangesSince(cursor: number): ExchangeSlice {
+    return this.capture.getApiExchangesSince(cursor);
   }
 
   apiExchanges(): Contracts.CapturedApiExchange[] {

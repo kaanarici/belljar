@@ -15,9 +15,6 @@
     "verbatimModuleSyntax": true,
     "paths": {
       "@belljar/contracts": ["./packages/contracts/src/index.ts"],
-      "@belljar/contracts/audit": ["./packages/contracts/src/audit.ts"],
-      "@belljar/contracts/control-store": ["./packages/contracts/src/control-store.ts"],
-      "@belljar/contracts/extensions": ["./packages/contracts/src/extensions.ts"],
       "@belljar/oracle": ["./packages/oracle/src/index.ts"],
       "@belljar/engine": ["./packages/engine/src/index.ts"],
       "@belljar/engine/internal": ["./packages/engine/src/internal.ts"],
@@ -26,10 +23,8 @@
       "@belljar/sandbox/testing": ["./packages/sandbox/src/mock-vmm.ts"],
       "@belljar/runtime": ["./packages/runtime/src/index.ts"],
       "@belljar/daemon": ["./packages/daemon/src/index.ts"],
-      "@belljar/daemon/fdpass": ["./packages/daemon/src/fdpass.ts"],
       "@belljar/fleet": ["./packages/fleet/src/index.ts"],
       "@belljar/sdk": ["./packages/sdk/src/index.ts"],
-      "@belljar/sdk/traces": ["./packages/sdk/src/traces-public.ts"],
       "@belljar/evals": ["./packages/evals/src/index.ts"],
       "@belljar/cli": ["./packages/cli/src/index.ts"]
     }

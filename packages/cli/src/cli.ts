@@ -42,7 +42,7 @@ function usage(): string {
     "  daemon status|stop      Inspect or stop the local daemon that browse auto-starts",
     "  workspace <sub> <id>    Persistent files (ls, put, get, rm, delete) that browse open --workspace mounts",
     "  extension <sub>         Confined MV3 extensions (ls, upload, inspect, rm) that browse open --extension-id loads",
-    "  audit <sub> [options]   Query, export, or cryptographically verify tamper-evident audit logs (ls, export, verify)",
+    "  audit ls                Who did what on a daemon or router",
     "",
     "Self-hosting:",
     "  daemon [options]        Run the single-host lease daemon",
@@ -315,9 +315,8 @@ export async function runCli(argv: readonly string[], deps: RunCliDependencies =
   }
   if (command === "mcp") return runMcpCommand(rest);
   if (command === "fetch") return (await import("./fetch-command.ts")).runFetchCommand(rest);
-  if (command === "workspace") return (await import("./workspace-command.ts")).runWorkspaceCommand(rest);
-  if (command === "extension") return (await import("./extension-command.ts")).runExtensionCommand(rest);
-  if (command === "audit") return (await import("./audit-command.ts")).runAuditCommand(rest);
+  if (command === "workspace" || command === "extension" || command === "audit")
+    return (await import("./server-commands.ts")).runServerCommand(command, rest);
   if (command === "trace") return runTraceCommand(rest);
 
   const spec = LOCAL_COMMANDS[command];

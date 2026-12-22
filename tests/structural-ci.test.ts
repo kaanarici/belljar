@@ -21,7 +21,7 @@ describe("single-owner CDP primitives", () => {
   });
   test("screencast call inside the hub passes", () => {
     const src = `await this.send("Page.stopScreencast");`;
-    expect(findPrimitiveOwnerViolations("packages/engine/src/screencast-hub.ts", src)).toEqual([]);
+    expect(findPrimitiveOwnerViolations("packages/engine/src/screencast.ts", src)).toEqual([]);
   });
   test("human input outside owners fails, including via a const alias", () => {
     expect(

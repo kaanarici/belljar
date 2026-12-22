@@ -29,7 +29,6 @@ const PROCESS_EXIT_ALLOWLIST = new Set([
 const RUNTIME_ENABLE_ALLOWLIST = new Set([
   "packages/engine/src/cdp.ts",
   "packages/bridge/src/policy.ts",
-  "packages/bridge/src/cdp-gateway.ts",
   "packages/evals/src/scenarios.ts",
 ]);
 const CLI_ENTRY = "packages/cli/src/cli.ts";

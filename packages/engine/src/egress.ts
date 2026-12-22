@@ -3,12 +3,6 @@
 export { HostEgressBroker } from "./egress/broker.ts";
 export { MAX_RECEIPTS_PER_LEASE } from "./egress/broker-state.ts";
 export {
-  isLoopbackIp,
-  isPrivateOrReservedIp,
-  parseIpv4Octets,
-  parseIpv6Bytes,
-} from "./egress/ip.ts";
-export {
   type PinnedProxyAddress,
   type PinnedProxyHostMap,
   parseProxyRoutes,

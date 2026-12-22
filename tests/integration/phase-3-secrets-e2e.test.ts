@@ -14,8 +14,8 @@ import { join } from "node:path";
 import { createMcpHandler } from "@belljar/cli";
 import { startDaemon } from "@belljar/daemon";
 import { isProcessAlive } from "@belljar/engine";
-import { createFleetRouterServer } from "@belljar/fleet";
-import { createBrowser, loadSecretManifest, SecretVaultError } from "@belljar/sdk";
+import { startRouter } from "@belljar/fleet";
+import { createBrowser, loadSecretManifest } from "@belljar/sdk";
 
 interface SiteFixture {
   readonly server: http.Server;
@@ -179,15 +179,11 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, FleetRouter & MCP", 
   let siteB: SiteFixture;
   let workDir = "";
   let daemon: ReturnType<typeof startDaemon>;
-  let router: ReturnType<typeof createFleetRouterServer>;
+  let router: ReturnType<typeof startRouter>;
   const apiKey = "belljar_sk_phase3_e2e_0123456789abcdef";
   const adminToken = "belljar_adm_phase3_e2e_0123456789abcdef";
   const serviceToken = "belljar_svc_phase3_e2e_0123456789abcdef";
   const capKey = "belljar_cap_phase3_e2e_0123456789abcdef";
-  const keyring = {
-    activeKid: "k1",
-    keys: { k1: "phase3-e2e-signing-key-32bytes-minimum!!" },
-  };
   let journalPath = "";
   let siteBOrigin = "";
 
@@ -200,10 +196,9 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, FleetRouter & MCP", 
 
     daemon = startDaemon({
       nodeId: "p3-node-1",
-      bootId: "boot-p3-1",
       hostname: "127.0.0.1",
       port: 0,
-      journalDbPath: journalPath,
+      journalDb: journalPath,
       apiKeys: [
         {
           keyId: "k-p3",
@@ -214,26 +209,22 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, FleetRouter & MCP", 
           allowAnyLoopback: true,
         },
       ],
-      routerServiceTokens: [
-        { tokenId: "router", token: serviceToken, capabilityCeiling: "full", allowAnyLoopback: true },
-      ],
+      routerServiceTokens: [{ token: serviceToken, capabilityCeiling: "full", allowAnyLoopback: true }],
       capacityReaderKeys: [capKey],
       adminTokens: [adminToken],
-      localProviderOptions: { warmPoolSize: 0, maxConcurrent: 4 },
+      local: { warmPoolSize: 0, maxConcurrent: 4 },
     });
 
-    router = createFleetRouterServer({
-      hostname: "127.0.0.1",
-      port: 0,
-      intentsDbPath: ":memory:",
-      keyring,
+    router = startRouter({
+      nodes: [{ nodeId: "p3-node-1", origin: daemon.origin }],
+      apiKeys: [{ key: apiKey, principalId: "tenant-p3", keyId: "k-p3" }],
+      capacityKey: capKey,
       nodeServiceToken: serviceToken,
-      nodes: [{ nodeId: "p3-node-1", origin: daemon.origin, capacityKey: capKey }],
-      authTokens: [{ keyId: "k-p3", tenantId: "tenant-p3", key: apiKey }],
       adminTokens: [adminToken],
-      pollIntervalMs: 50,
+      routeSecret: "a route secret of more than 32 bytes",
+      intentsDb: ":memory:",
     });
-    await router.router.pool.pollAllNow();
+    await router.ready;
   }, 30_000);
 
   afterAll(async () => {
@@ -274,12 +265,10 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, FleetRouter & MCP", 
       siteA.submissions.length = 0;
       siteB.requests.length = 0;
       await sessionA.goto(`${siteA.origin}/`);
-      // fillTotp refuses a literal handle before touching Chrome.
-      await expect(sessionA.fillTotp("#otp", "app_pass")).rejects.toBeInstanceOf(SecretVaultError);
 
       // Fill literal password + RFC 6238 TOTP and submit.
       const r1 = await sessionA.fillSecret("#pwd", "app_pass", { throwOnRefusal: true });
-      const r2 = await sessionA.fillTotp("#otp", "app_totp", { throwOnRefusal: true });
+      const r2 = await sessionA.fillSecret("#otp", "app_totp", { throwOnRefusal: true });
       expect(r1.ok && r2.ok).toBe(true);
       await sessionA.act({ op: "click", target: "#submitBtn" }, { throwOnRefusal: true });
       expect(siteA.submissions).toHaveLength(1);
@@ -401,7 +390,7 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, FleetRouter & MCP", 
 
       await session.goto(`${siteA.origin}/`);
       await session.fillSecret("#pwd", "fleet_pass", { throwOnRefusal: true });
-      await session.fillTotp("#otp", "fleet_totp", { throwOnRefusal: true });
+      await session.fillSecret("#otp", "fleet_totp", { throwOnRefusal: true });
       await session.act({ op: "click", target: "#submitBtn" }, { throwOnRefusal: true });
       expect(siteA.submissions).toHaveLength(1);
       expect(siteA.submissions[0]?.password).toBe(passwordVal);

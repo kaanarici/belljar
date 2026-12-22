@@ -14,8 +14,6 @@ import {
   fetchPage,
   generateProfileMasterKey,
   hostMatchesDomain,
-  htmlToMarkdown,
-  htmlToText,
   NavigationPolicyRegistry,
   selectCookiesForRequest,
 } from "../src/index.ts";
@@ -204,8 +202,6 @@ describe("HTML to Markdown and plain text extractor", () => {
     ]) {
       expect(doc.markdown).toContain(s);
     }
-    expect(htmlToMarkdown(html)).toBe(doc.markdown);
-    expect(htmlToText(html)).toBe(doc.text);
     expect(doc.text).toContain("Welcome & Overview");
     expect(doc.text).toContain("Full Guide");
     expect(doc.text).not.toContain("[Full Guide](");

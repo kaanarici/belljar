@@ -1,5 +1,5 @@
 import net from "node:net";
-import { isLoopbackIp, isPrivateOrReservedIp } from "@belljar/engine";
+import { isLoopbackIp, isPrivateOrReservedIp } from "@belljar/contracts";
 import { underlayPeerPortMatches } from "./host-filter.ts";
 import * as Netns from "./netns-types.ts";
 

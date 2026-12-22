@@ -53,10 +53,6 @@ jobs:
       - name: Release tarball packaging smoke
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          if ! command -v cc >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq gcc
-          fi
           bun test tests/release-pack.test.ts
 
   linux-chrome:
@@ -119,6 +115,10 @@ jobs:
           bun run doctor
           bun run oracle -- --strict
           bun run eval
+
+      - name: Customer jobs from a clean install
+        if: matrix.shard == 2
+        run: CONC=3 bun run jobs
 
       - name: Test suite, shard ${{ matrix.shard }} of 4
         run: bun test packages/ tests/ --shard=${{ matrix.shard }}/4

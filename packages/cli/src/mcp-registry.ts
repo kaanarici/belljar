@@ -6,14 +6,15 @@ import {
   decodePersonaInput,
   decodeStealthInput,
   describeSessionCapabilities,
+  isValidId,
   isValidSecretName,
+  MAX_EXTENSIONS_PER_LEASE,
   normalizeSessionStealth,
   type RegisterLeaseSecretRequest,
   type SessionCapabilities,
   type SessionStealthOptions,
   summarizeSessionCapabilities,
 } from "@belljar/contracts";
-import { isValidExtensionId, MAX_EXTENSIONS_PER_LEASE } from "@belljar/contracts/extensions";
 import {
   type BelljarBrowser,
   type BrowserSession,
@@ -21,7 +22,6 @@ import {
   type EgressPolicy,
   type ModelPort,
   type PageSnapshot,
-  RemoteLeaseProvider,
   type WebMcpToolDescriptor,
 } from "@belljar/sdk";
 import {
@@ -32,7 +32,7 @@ import {
   parseAllowList,
 } from "./allow.ts";
 import * as Tools from "./mcp-tools.ts";
-import { closeActiveHandoff, type YieldHost } from "./mcp-yield.ts";
+import { closeReview, type YieldHost } from "./mcp-yield.ts";
 
 export const DEFAULT_MAX_SESSIONS = 8;
 export const MAX_TTL_MS = 60 * 60_000;
@@ -88,6 +88,8 @@ export interface McpHandler {
 interface SessionEntry extends Tools.DynamicToolHost, YieldHost {
   readonly session: BrowserSession;
   readonly createdAtMs: number;
+  /** The next dialog, and only that one, will be accepted. */
+  hasOneShotDialog?: boolean;
 }
 
 export function snapshotMeta(entry: SessionEntry, { url, title, snapshotId, nodes }: PageSnapshot) {
@@ -148,7 +150,7 @@ function sessionLifecycle(sessions: Map<string, SessionEntry>, toolsChanged: () 
   };
   const closeSession = async (id: string, entry: SessionEntry) => {
     dropSession(id, entry);
-    await closeActiveHandoff(entry);
+    await closeReview(entry);
     return entry.session.close("completed");
   };
   const liveEntry = async (id: string): Promise<SessionEntry> => {
@@ -172,7 +174,7 @@ function parseExtensionIds(args: Tools.ToolArgs): string[] | undefined {
   if (ids === undefined) return undefined;
   if (ids.length > MAX_EXTENSIONS_PER_LEASE)
     throw new Tools.ToolError(`extensionIds allows at most ${MAX_EXTENSIONS_PER_LEASE} ids`);
-  const bad = ids.find((id) => !isValidExtensionId(id));
+  const bad = ids.find((id) => !isValidId(String(id)));
   if (bad !== undefined) throw new Tools.ToolError(`Invalid extensionIds entry: ${JSON.stringify(bad)}`);
   return ids as string[];
 }
@@ -243,14 +245,12 @@ function parseOpenSessionOptions(
     ...(args.bool("readOnly") ? { readOnly: true } : {}),
   };
   const stealth = args.decode("stealth", decodeStealthInput);
-  const persona = args.decode("persona", decodePersonaInput);
-  const humanize = args.decode("humanize", decodeHumanizeInput);
-  const defaults = stealth === false ? {} : normalizeSessionStealth(defaultStealth ?? {});
-  const requested = normalizeSessionStealth({
-    ...Tools.opt("stealth", stealth),
-    ...Tools.opt("persona", persona),
-    ...Tools.opt("humanize", humanize),
+  const asked = normalizeSessionStealth({
+    stealth,
+    persona: args.decode("persona", decodePersonaInput),
+    humanize: args.decode("humanize", decodeHumanizeInput),
   });
+  const usual = normalizeSessionStealth((stealth !== false && defaultStealth) || {});
   return {
     egressPolicy,
     openOptions: {
@@ -260,8 +260,8 @@ function parseOpenSessionOptions(
       ...Tools.opt("extensionIds", parseExtensionIds(args)),
       egressPolicy,
       ttlMs: args.num("ttlMs") ?? DEFAULT_MCP_TTL_MS,
-      ...defaults,
-      ...requested,
+      persona: asked.persona ?? usual.persona,
+      humanize: asked.humanize ?? usual.humanize,
     },
   };
 }
@@ -350,9 +350,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
     sessions,
     ceiling,
     allowLoopbackEgress: options.allowLoopbackEgress === true,
-    get isRemote() {
-      return options.isRemote === true || browser?.provider instanceof RemoteLeaseProvider;
-    },
+    isRemote: options.isRemote === true,
     get browser() {
       return browser;
     },
@@ -404,7 +402,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
         const entries = [...sessions.values()];
         sessions.clear();
         await Promise.allSettled(
-          entries.map((e) => closeActiveHandoff(e).then(() => e.session.close("pool_shutdown"))),
+          entries.map((e) => closeReview(e).then(() => e.session.close("pool_shutdown"))),
         );
         await browser?.close();
       })();

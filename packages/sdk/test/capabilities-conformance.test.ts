@@ -9,7 +9,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import { describeSessionCapabilities } from "@belljar/contracts";
-import { LocalLeaseProvider } from "@belljar/engine";
 import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
 import {
   type BelljarBrowser,
@@ -149,10 +148,10 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
     await s.goto(`${fx.origin}/`);
     return s.act({ op: "click", target: "#go" }, { humanize: { speed: 4 }, throwOnRefusal: true });
   },
-  requestHook: async (s) => {
+  requestHook: async (s, fx) => {
     const off = s.use({ onRequest: () => undefined });
     try {
-      await s.whenHooksReady();
+      await s.goto(`${fx.origin}/`);
     } finally {
       off();
     }
@@ -165,31 +164,6 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
   },
 };
 
-/**
- * Local provider whose sessions get a restricted control (`observer` role or `read` capability). The lease is
- * first driven to the fixture by its owner control, so the restricted session starts on a page with cookies.
- */
-function restrictedProvider(origin: string, role: Contracts.ControlRole): Contracts.LeaseProvider {
-  const local = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 4 });
-  return {
-    acquire: (...a) => local.acquire(...a),
-    ready: (...a) => local.ready(...a),
-    end: (...a) => local.end(...a),
-    issueControlToken: (...a) => local.issueControlToken(...a),
-    revokeControlToken: (...a) => local.revokeControlToken(...a),
-    async openControl(lease, capability, options) {
-      // Only the session's own control is restricted; endpoint controls (explicit role) pass through.
-      if (options?.role) return local.openControl(lease, capability, options);
-      const owner = await local.openControl(lease, "full", options);
-      await owner.navigate(`${origin}/`);
-      await owner.close();
-      const token = local.issueControlToken(lease.leaseId, lease.generation, { role, capability: "read" });
-      return local.openControl(lease, "read", { token: token.token, role });
-    },
-    close: () => local.close(),
-  } as Contracts.LeaseProvider & { close(): Promise<void> };
-}
-
 describe("session capabilities match real behavior (real Chrome)", () => {
   let server: http.Server;
   let origin = "";
@@ -197,7 +171,6 @@ describe("session capabilities match real behavior (real Chrome)", () => {
   let daemon: SpawnedDaemon;
   const apiKey = "belljar_sk_capabilities_conformance_0123456789";
   const browsers: BelljarBrowser[] = [];
-  const providers: Array<{ close(): Promise<void> }> = [];
 
   beforeAll(async () => {
     workDir = mkdtempSync(join(tmpdir(), "belljar-caps-"));
@@ -223,7 +196,6 @@ describe("session capabilities match real behavior (real Chrome)", () => {
 
   afterAll(async () => {
     await Promise.allSettled(browsers.map((b) => b.close()));
-    await Promise.allSettled(providers.map((p) => p.close()));
     await daemon?.stop();
     await new Promise((r) => server.close(r));
     rmSync(workDir, { recursive: true, force: true });
@@ -240,6 +212,7 @@ describe("session capabilities match real behavior (real Chrome)", () => {
     browser: () => BelljarBrowser;
     open?: Parameters<BelljarBrowser["open"]>[0];
     expectMode: Partial<Contracts.SessionCapabilities>;
+    untested?: SessionFeature[];
   }> = [
     {
       name: "local owner",
@@ -259,31 +232,12 @@ describe("session capabilities match real behavior (real Chrome)", () => {
       expectMode: { transport: "local", role: "owner", capability: "interact" },
     },
     {
-      name: "local custom provider without a shared secret vault",
-      browser: () => {
-        const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 4 });
-        providers.push(provider);
-        return createBrowser({ provider });
-      },
-      expectMode: { transport: "local", role: "owner", capability: "full" },
-    },
-    {
       name: "local read capability",
-      browser: () => {
-        const provider = restrictedProvider(origin, "owner");
-        providers.push(provider as unknown as { close(): Promise<void> });
-        return createBrowser({ provider });
-      },
+      browser: () => createBrowser({ warmPoolSize: 0, maxConcurrent: 4 }),
+      open: { capability: "read" },
       expectMode: { transport: "local", role: "owner", capability: "read" },
-    },
-    {
-      name: "local observer",
-      browser: () => {
-        const provider = restrictedProvider(origin, "observer");
-        providers.push(provider as unknown as { close(): Promise<void> });
-        return createBrowser({ provider });
-      },
-      expectMode: { transport: "local", role: "observer", capability: "read" },
+      // It saves the login of a page, which this session cannot open.
+      untested: ["profiles"],
     },
     {
       name: "remote owner",
@@ -318,6 +272,7 @@ describe("session capabilities match real behavior (real Chrome)", () => {
       const working = new Set<SessionFeature>();
       let declaredCaps: Contracts.SessionCapabilities | undefined;
       for (const feature of SESSION_FEATURES) {
+        if (mode.untested?.includes(feature)) continue;
         const root = uploadRoot();
         fx.uploadFile = join(root, "note.txt");
         const remote = mode.expectMode.transport === "remote";

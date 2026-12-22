@@ -3,7 +3,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type * as Contracts from "@belljar/contracts";
 import {
   formatGenerationEtag,
   isValidTraceId,
@@ -13,12 +12,11 @@ import {
   type StopLeaseTraceReply,
   TRACE_V1_ROUTES,
 } from "@belljar/contracts";
-import { TraceVerificationError } from "@belljar/sdk";
-import { verifyDownloadedTraceResponse } from "@belljar/sdk/traces";
+import { RemoteFiles, RemoteHttpError, RemoteServer, TraceVerificationError } from "@belljar/sdk";
 import { getTrimmedString } from "./args.ts";
 import type { BrowseRequest } from "./browse-args.ts";
 import type { BrowseSessionCursor } from "./browse-state.ts";
-import { parseJson, type WireFailure, wireExit, wireRequest } from "./browse-wire.ts";
+import { type WireFailure, wireExit, wireRequest } from "./browse-wire.ts";
 
 const USAGE =
   "trace start [--id <traceId>] [--credentialed-gets] | stop [--out <path>] | status | list | download <traceId> [--out <path>]";
@@ -38,37 +36,20 @@ function formatList(reply: ListLeaseTracesReply): string {
   return lines.length > 0 ? lines.join("\n") : "No traces recorded.";
 }
 
-async function fetchAndSaveTrace(
-  url: string,
-  bearer: string,
-  expected: { traceId: string; expectedSha256?: string; responsePublicKeyPem?: string },
-  explicitOutPath?: string,
-): Promise<{ ok: true; path: string; bytes: number; sha256: string; publicKeyPem: string } | WireFailure> {
-  let res: Response;
+/** Saves a trace whose signature holds, in a folder of its own unless told where. */
+async function saveTrace(
+  files: RemoteFiles,
+  traceId: string,
+  outPath: string | undefined,
+  signer?: Pick<LeaseTraceSummary, "publicKeyPem">,
+) {
+  const dir = outPath === undefined ? mkdtempSync(join(tmpdir(), "belljar-trace-")) : undefined;
+  const path = outPath ?? join(dir ?? "", `${traceId}.belljartrace`);
   try {
-    res = await fetch(url, { headers: { authorization: `Bearer ${bearer}` }, redirect: "error" });
-  } catch (err) {
-    return {
-      ok: false,
-      status: 503,
-      error: null,
-      message: err instanceof Error ? err.message : "network_error",
-    };
-  }
-  if (!res.ok) {
-    const error = (parseJson(await res.text()) ?? null) as Contracts.WireErrorBody | null;
-    const message = error?.error ? `${error.error.code}: ${error.error.reason ?? ""}` : `HTTP ${res.status}`;
-    return { ok: false, status: res.status, error, message };
-  }
-  const createdTempDir =
-    explicitOutPath === undefined ? mkdtempSync(join(tmpdir(), "belljar-trace-")) : undefined;
-  const path = explicitOutPath ?? join(createdTempDir as string, `${expected.traceId}.belljartrace`);
-  try {
-    const { downloaded } = await verifyDownloadedTraceResponse(res, expected, path);
-    const { bytes, sha256, publicKeyPem } = downloaded;
-    return { ok: true, path, bytes, sha256, publicKeyPem };
+    const { bytes, sha256, publicKeyPem } = await files.trace(traceId, path, signer);
+    return { path, bytes, sha256, publicKeyPem };
   } catch (error) {
-    if (createdTempDir) rmSync(createdTempDir, { recursive: true, force: true });
+    if (dir) rmSync(dir, { recursive: true, force: true });
     throw error;
   }
 }
@@ -85,7 +66,15 @@ export async function runBrowseTraceCommand(
   const failed = (res: WireFailure) =>
     fail(res.error?.error.reason ?? res.error?.error.code ?? "op_failed", res.message, wireExit(res));
   const listPath = `${endpoint}${TRACE_V1_ROUTES.leaseTraces(cursor.handle)}`;
-  const fileUrl = (traceId: string) => `${endpoint}${TRACE_V1_ROUTES.leaseTrace(cursor.handle, traceId)}`;
+  const files = new RemoteFiles(new RemoteServer({ endpoint }), cursor.handle, { token: bearer });
+  const unsaved = (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!(error instanceof RemoteHttpError))
+      return fail(error instanceof TraceVerificationError ? error.code : "trace_verify_failed", message);
+    const { status, code, reason } = error;
+    const exit = wireExit({ ok: false, status, error: { error: { code, requestId: "" } }, message });
+    return fail(reason ?? code, message, exit);
+  };
 
   if (action === "start") {
     if (arg !== undefined) return badRequest(`Usage: belljar browse ${USAGE}`);
@@ -119,21 +108,10 @@ export async function runBrowseTraceCommand(
       );
     }
     try {
-      const saved = await fetchAndSaveTrace(
-        fileUrl(res.data.traceId),
-        bearer,
-        {
-          traceId: res.data.traceId,
-          expectedSha256: res.data.sha256,
-          responsePublicKeyPem: res.data.publicKeyPem,
-        },
-        outPath,
-      );
-      if (!saved.ok) return failed(saved);
+      const saved = await saveTrace(files, res.data.traceId, outPath, res.data);
       return success({ trace: { ...res.data, path: saved.path } }, saved.path);
     } catch (error) {
-      const code = error instanceof TraceVerificationError ? error.code : "trace_verify_failed";
-      return fail(code, error instanceof Error ? error.message : String(error));
+      return unsaved(error);
     }
   }
 
@@ -148,23 +126,10 @@ export async function runBrowseTraceCommand(
     if (!arg || !isValidTraceId(arg)) return badRequest(`Usage: belljar browse ${USAGE}`);
     const outPath = getTrimmedString(values.out);
     try {
-      const saved = await fetchAndSaveTrace(fileUrl(arg), bearer, { traceId: arg }, outPath);
-      if (!saved.ok) return failed(saved);
-      return success(
-        {
-          trace: {
-            traceId: arg,
-            sha256: saved.sha256,
-            bytes: saved.bytes,
-            publicKeyPem: saved.publicKeyPem,
-            path: saved.path,
-          },
-        },
-        saved.path,
-      );
+      const saved = await saveTrace(files, arg, outPath);
+      return success({ trace: { traceId: arg, ...saved } }, saved.path);
     } catch (error) {
-      const code = error instanceof TraceVerificationError ? error.code : "trace_verify_failed";
-      return fail(code, error instanceof Error ? error.message : String(error));
+      return unsaved(error);
     }
   }
 

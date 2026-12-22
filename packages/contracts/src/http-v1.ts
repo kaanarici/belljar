@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
   type ControlRequest,
-  type ControlStateCursor,
+  type EvidenceCursor,
   type OpMap,
   type OpName,
   type OpRequest,
@@ -103,8 +103,9 @@ export function wireJsonReplacer(_key: string, value: unknown): unknown {
 const expectation = object<{ request?: ActionRequestExpectation }>(
   {
     request: (raw) => {
-      if (!isPlainObject(raw) || !(raw.path === undefined || typeof raw.path === "string")) return undefined;
-      const { pathPattern, pathFlags } = raw;
+      if (!isPlainObject(raw)) return undefined;
+      const { path, pathPattern, pathFlags } = raw;
+      if (path !== undefined && typeof path !== "string") refuse("invalid_expect_path");
       if (pathPattern === undefined && pathFlags === undefined) return raw;
       const pattern = { pathPattern: String(pathPattern), pathFlags: String(pathFlags ?? "") };
       if (typeof pathPattern !== "string" || !expectationPathRegExp(pattern))
@@ -178,18 +179,15 @@ const OP_ARGS: { readonly [K in OpName]: Check<OpMap[K]["args"]> } = {
 };
 
 const count = int(0, Number.MAX_SAFE_INTEGER);
-const stateCursor = object<ControlStateCursor>(
-  { actions: count, networkReceipts: count, flightNetwork: count, apiExchanges: count },
-  { required: ["actions", "networkReceipts", "flightNetwork", "apiExchanges"] },
+const since = object<EvidenceCursor>(
+  { actions: count, network: count, exchanges: count },
+  { required: "all" },
 );
-const opRequest = object<{ op: OpName; args: object; stateCursor?: ControlStateCursor }>(
+const opRequest = object<{ op: OpName; args: object; since?: EvidenceCursor }>(
   {
     op: (raw) => (Object.hasOwn(OP_ARGS, String(raw)) ? (raw as OpName) : refuse("unknown_op")),
     args: (raw) => record(raw) ?? refuse("args_must_be_object"),
-    stateCursor: (raw) => {
-      const cursor = decode(stateCursor, raw);
-      return cursor.ok ? cursor.value : undefined;
-    },
+    since,
   },
   { required: ["op", "args"] },
 );

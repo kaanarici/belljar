@@ -3,15 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import http from "node:http";
 import type net from "node:net";
-import { LocalLeaseProvider } from "@belljar/engine";
-import {
-  createBrowser,
-  type ExfilAttemptEvent,
-  parseAndVerifyTrace,
-  SecretVault,
-  SecretVaultError,
-  TraceRecorder,
-} from "../src/index.ts";
+import { createBrowser, type ExfilAttemptEvent, parseAndVerifyTrace } from "../src/index.ts";
 
 let appServer!: http.Server;
 let attackerServer!: http.Server;
@@ -169,17 +161,13 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
       expect(events).toEqual(["initial", "diff"]);
       expect(session.latestSnapshotId).toBe(snapIdBeforeWatch);
 
-      // Redacted TraceRecorder never leaks secret value in signed trace.
-      const recorder = new TraceRecorder({
-        principalId: session.lease.principalId,
-        startUrl: `${appOrigin}/?leak=${secretValue}`,
-        redact: (text) => text.replaceAll(secretValue, "[REDACTED:prod_pw]"),
-      });
-      recorder.recordAction({ op: "fill", target: "@e1", secret: "prod_pw" }, fillReceipt);
-      const signed = recorder.finalize();
+      // What the session records about it is redacted too.
+      const recording = session.startTraceRecording();
+      await session.act({ op: "fill", target: "#pw", secret: "prod_pw" });
+      const signed = await recording.stop();
+      expect(signed.ndjson).toContain("prod_pw");
       expect(signed.ndjson).not.toContain(secretValue);
-      const verified = parseAndVerifyTrace(signed.ndjson, signed.publicKeyPem);
-      expect(verified.keyPinned).toBe(true);
+      expect(parseAndVerifyTrace(signed.ndjson, signed.publicKeyPem).keyPinned).toBe(true);
 
       await session.close();
     } finally {
@@ -322,41 +310,4 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
       await browser.close();
     }
   }, 60_000);
-
-  test("registerSecret fails closed when no tripwire scans with this browser's vault", async () => {
-    const codeOf = (fn: () => unknown): string => {
-      try {
-        fn();
-      } catch (error) {
-        if (error instanceof SecretVaultError) return error.code;
-        throw error;
-      }
-      return "no_error";
-    };
-    const scope = { allowedOrigins: ["https://app.example.com"] };
-
-    const custom = createBrowser({ provider: new LocalLeaseProvider({ warmPoolSize: 0 }) });
-    expect(codeOf(() => custom.registerSecret("k", "custom-provider-secret", scope))).toBe(
-      "tripwire_unavailable",
-    );
-    await custom.close();
-
-    const remote = createBrowser({ endpoint: "http://127.0.0.1:9", apiKey: "test" });
-    expect(codeOf(() => remote.registerSecret("k", "remote-mode-secret", scope))).toBe(
-      "tripwire_unavailable",
-    );
-    await remote.close();
-    expect(() =>
-      createBrowser({ endpoint: "http://127.0.0.1:9", apiKey: "test", secretVault: new SecretVault() }),
-    ).toThrow(/secretVault/);
-
-    const vault = new SecretVault();
-    const wired = createBrowser({
-      provider: new LocalLeaseProvider({ warmPoolSize: 0, secretVault: vault }),
-      secretVault: vault,
-    });
-    expect(codeOf(() => wired.registerSecret("k", "wired-provider-secret", scope))).toBe("no_error");
-    expect(vault.size).toBe(1);
-    await wired.close();
-  });
 });

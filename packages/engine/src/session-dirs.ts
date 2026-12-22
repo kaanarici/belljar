@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Temporary directories that hold a session's data: Chrome's profile with its cookies, uploads, downloads, video
-// exports. Each name carries the host and process that own it, so a later process can remove what a crash left.
+// Temporary directories that hold a session's data: Chrome's profile with its cookies, uploads, downloads,
+// recordings. Each name carries the host and process that own it, so a later process can remove what a crash left.
 import { createHash } from "node:crypto";
 import { mkdtempSync, readlinkSync } from "node:fs";
 import { lstat, readdir, rm } from "node:fs/promises";
@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { debuglog } from "node:util";
 import { isProcessAlive } from "./process-group.ts";
 
-const KINDS = ["profile", "files", "downloads", "export"] as const;
+const KINDS = ["profile", "downloads", "export", "extension", "recording"] as const;
 export type SessionDirKind = (typeof KINDS)[number];
 /**
  * A pid only means something where it was issued. Containers can share a temp directory and even a hostname

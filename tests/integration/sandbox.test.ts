@@ -6,7 +6,7 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createCdpBridgeServer } from "@belljar/bridge";
+import { CdpGateway, serveCdp } from "@belljar/bridge";
 import type { RenderProfile } from "@belljar/contracts";
 import { QuietBrowserControl } from "@belljar/engine";
 import {
@@ -165,15 +165,11 @@ describe("sandbox + bridge integration", () => {
       const quietObs = obsControl as QuietBrowserControl;
       expect(quietObs.tokenHash).toBe(obsToken.tokenHash);
 
-      const obsBridge = await createCdpBridgeServer({
-        control: obsControl,
-        leaseId: lease.leaseId,
-        generation: lease.generation,
-        role: "observer",
-        tokenHash: obsToken.tokenHash,
-      });
-
-      const obsWs = new WebSocket(`${obsBridge.wsUrl}?token=${encodeURIComponent(obsToken.token)}`);
+      const gateway = await CdpGateway.open({ control: obsControl, role: "observer", writerId: "observer" });
+      const endpoint = serveCdp(gateway, lease.leaseId);
+      const obsWs = new WebSocket(endpoint.wsUrl, {
+        headers: { authorization: `Bearer ${endpoint.token}` },
+      } as unknown as string[]);
       await new Promise<void>((resolve, reject) => {
         obsWs.addEventListener("open", () => resolve(), { once: true });
         obsWs.addEventListener("error", () => reject(new Error("Sandbox observer WS failed")), {
@@ -190,8 +186,9 @@ describe("sandbox + bridge integration", () => {
       expect(provider.revokeControlToken(lease.leaseId, obsToken.tokenHash)).toBe(true);
       expect(quietObs.isClosed).toBe(true);
       const closeInfo = await closedPromise;
-      expect(closeInfo.code).toBe(4001);
-      expect(obsBridge.isClosed).toBe(true);
+      expect(closeInfo.code).toBe(4410);
+      expect(gateway.isClosed).toBe(true);
+      endpoint.stop();
 
       await provider.end(lease.leaseId, lease.generation, "completed");
       expect(provider.liveTrackedPids).toEqual([]);

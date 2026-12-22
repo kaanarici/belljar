@@ -1,16 +1,7 @@
 #!/usr/bin/env bun
 // SPDX-License-Identifier: Apache-2.0
 import { execFileSync } from "node:child_process";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 
 const rootDir = join(import.meta.dir, "..");
@@ -117,8 +108,6 @@ if (!buildResult.success) {
   process.exit(1);
 }
 
-copyFileSync(join(rootDir, "packages/bridge/src/handoff-ui.html"), join(distDir, "handoff-ui.html"));
-
 execFileSync(process.execPath, ["x", "tsc", "-p", join(rootDir, "tsconfig.build.json")], {
   cwd: rootDir,
   stdio: "inherit",
@@ -150,4 +139,4 @@ if (!existsSync(join(distDir, "index.js")) || !existsSync(join(distDir, "index.d
   process.exit(1);
 }
 
-console.log(`Built packages/sdk/dist (ESM + ${dtsFiles.length} self-contained .d.ts + handoff-ui.html)`);
+console.log(`Built packages/sdk/dist (ESM + ${dtsFiles.length} self-contained .d.ts)`);

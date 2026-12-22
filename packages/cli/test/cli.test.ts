@@ -6,10 +6,9 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { parseDaemonCliArgs } from "@belljar/daemon";
+import { parseDaemonOptions } from "@belljar/daemon";
 import { isProcessAlive } from "@belljar/engine";
 import type { LiveOptions, LiveReport } from "@belljar/evals";
-import { runRouterMain } from "@belljar/fleet";
 import { runCli } from "../src/cli.ts";
 
 test("bench-live passes its flags to the live run", async () => {
@@ -816,152 +815,39 @@ describe("CLI --help, strict flag validation, and honest navigation errors", () 
     expect(await runCli(["router", "--port", "8780x", "--nodes", "http://127.0.0.1:8790"])).toBe(1);
   });
 
-  test("parseDaemonCliArgs enforces strict int parsing (B6) and wires --fc-egress-transport (D1)", () => {
-    expect(parseDaemonCliArgs(["--backend", "firecracker", "--fc-warm-pool", "foo"], {}).ok).toBe(false);
-    expect(parseDaemonCliArgs(["--backend", "firecracker", "--fc-warm-pool", "2x"], {}).ok).toBe(false);
-    expect(parseDaemonCliArgs(["--backend", "firecracker", "--fc-vcpu", "2abc"], {}).ok).toBe(false);
-    expect(parseDaemonCliArgs(["--backend", "firecracker", "--fc-mem-mib", "2048abc"], {}).ok).toBe(false);
-    expect(parseDaemonCliArgs(["--allow-loopback"], {}).ok).toBe(false);
-
-    const netnsCli = parseDaemonCliArgs(
-      [
-        "--backend",
-        "firecracker",
-        "--fc-egress-transport",
-        "netns_tap",
-        "--fc-netns-allow-ip-only-domain-policy",
-      ],
-      {},
-    );
-    expect(netnsCli.ok).toBe(true);
-    if (netnsCli.ok) {
-      expect(netnsCli.config.firecracker?.egressTransport).toBe("netns_tap");
-      expect(netnsCli.config.firecracker?.netnsAllowIpOnlyDomainPolicy).toBe(true);
-    }
-
-    const netnsEnv = parseDaemonCliArgs([], {
+  test("server options are strict, and a secret file wins over the environment", () => {
+    const parse = (args: string[], env = {}) => parseDaemonOptions(args, env);
+    for (const args of [
+      ["--fc-warm-pool", "foo"],
+      ["--fc-warm-pool", "2x"],
+      ["--fc-vcpu", "2abc"],
+      ["--fc-mem-mib", "2048abc"],
+      ["--fc-egress-transport", "raw_tun"],
+      ["--allow-loopback"],
+    ])
+      expect(() => parse(["--backend", "firecracker", ...args])).toThrow();
+    const env = {
       BELLJAR_DAEMON_BACKEND: "firecracker",
       BELLJAR_FC_EGRESS_TRANSPORT: "netns_tap",
       BELLJAR_FC_NETNS_ALLOW_IP_ONLY_DOMAIN_POLICY: "1",
-    });
-    expect(netnsEnv.ok).toBe(true);
-    if (netnsEnv.ok) {
-      expect(netnsEnv.config.firecracker?.egressTransport).toBe("netns_tap");
-      expect(netnsEnv.config.firecracker?.netnsAllowIpOnlyDomainPolicy).toBe(true);
-    }
-
-    const vsockCli = parseDaemonCliArgs(
-      ["--backend", "firecracker", "--fc-egress-transport", "vsock_connect"],
-      {},
-    );
-    expect(vsockCli.ok).toBe(true);
-    if (vsockCli.ok) {
-      expect(vsockCli.config.firecracker?.egressTransport).toBe("vsock_connect");
-      expect(vsockCli.config.firecracker?.netnsAllowIpOnlyDomainPolicy).toBeUndefined();
-    }
-
-    const invalidTransport = parseDaemonCliArgs(
-      ["--backend", "firecracker", "--fc-egress-transport", "raw_tun"],
-      {},
-    );
-    expect(invalidTransport.ok).toBe(false);
-  });
-
-  test("daemon and router share secret precedence: secret file wins over env var (B5)", async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), "belljar-b5-precedence-"));
-    const daemonKeyFile = join(tmpDir, "daemon.key");
-    const daemonLocatorFile = join(tmpDir, "daemon.locator.json");
-    const routerKeysFile = join(tmpDir, "router.keys");
-    const fileSecret = "belljar_sk_from_secret_file_wins_123";
-    const staleEnvSecret = "belljar_sk_stale_env_should_lose_456";
-    writeFileSync(daemonKeyFile, `${fileSecret}\n`, { mode: 0o600 });
-    writeFileSync(routerKeysFile, `tenant-file:k1:${fileSecret}\n`, { mode: 0o600 });
-
-    const cliEntry = resolve(import.meta.dir, "../src/cli.ts");
-    const daemonChild = spawn(
-      process.execPath,
-      [
-        cliEntry,
-        "daemon",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "0",
-        "--api-key-file",
-        daemonKeyFile,
-        "--locator-file",
-        daemonLocatorFile,
-        "--idle-shutdown-ms",
-        "15000",
-      ],
-      {
-        env: {
-          ...process.env,
-          BELLJAR_DAEMON_API_KEY: staleEnvSecret,
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-
+    };
+    const flags = ["--backend", "firecracker", "--fc-egress-transport", "netns_tap"];
+    for (const config of [parse([], env), parse([...flags, "--fc-netns-allow-ip-only-domain-policy"])])
+      expect(config).toMatchObject({
+        "fc-egress-transport": "netns_tap",
+        "fc-netns-allow-ip-only-domain-policy": true,
+      });
+    const dir = mkdtempSync(join(tmpdir(), "belljar-secret-file-"));
+    const file = join(dir, "key");
     try {
-      const waitDeadline = Date.now() + 8_000;
-      while (Date.now() < waitDeadline && !existsSync(daemonLocatorFile)) {
-        await new Promise((r) => setTimeout(r, 40));
-      }
-      expect(existsSync(daemonLocatorFile)).toBe(true);
-      const locator = JSON.parse(readFileSync(daemonLocatorFile, "utf8")) as { url: string };
-
-      const daemonEnvRes = await fetch(`${locator.url}/v1/leases/nonexistent`, {
-        headers: { authorization: `Bearer ${staleEnvSecret}` },
-      });
-      expect(daemonEnvRes.status).toBe(401);
-
-      const daemonFileRes = await fetch(`${locator.url}/v1/leases/nonexistent`, {
-        headers: { authorization: `Bearer ${fileSecret}` },
-      });
-      expect(daemonFileRes.status).toBe(404);
-
-      const routerExitCode = await runRouterMain(
-        [
-          "--host",
-          "127.0.0.1",
-          "--port",
-          "0",
-          "--nodes",
-          `n1=${locator.url}`,
-          "--api-keys-file",
-          routerKeysFile,
-          "--allow-ephemeral-intents",
-          "--allow-ephemeral-secret",
-        ],
-        {
-          BELLJAR_FLEET_API_KEYS: `tenant-env:k1:${staleEnvSecret}`,
-        },
-        {
-          onServerReady: async (server, shutdown) => {
-            try {
-              const routerEnvRes = await fetch(`${server.origin}/v1/leases/nonexistent`, {
-                headers: { authorization: `Bearer ${staleEnvSecret}` },
-              });
-              expect(routerEnvRes.status).toBe(401);
-
-              const routerFileRes = await fetch(`${server.origin}/v1/leases/nonexistent`, {
-                headers: { authorization: `Bearer ${fileSecret}` },
-              });
-              expect(routerFileRes.status).not.toBe(401);
-            } finally {
-              await shutdown();
-            }
-          },
-        },
-      );
-      expect(routerExitCode).toBe(0);
+      writeFileSync(file, "from-file\n", { mode: 0o600 });
+      const config = parse(["--api-key-file", file], { BELLJAR_DAEMON_API_KEY: "from-env" });
+      expect(config["api-key"]).toBe("from-file");
+      expect(parse([], { BELLJAR_DAEMON_API_KEY: "from-env" })["api-key"]).toBe("from-env");
     } finally {
-      daemonChild.kill("SIGTERM");
-      await once(daemonChild, "exit").catch(() => {});
-      rmSync(tmpDir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
     }
-  }, 20_000);
+  });
 
   test("open reports ok: false and exits non-zero when navigation hits connection refused", async () => {
     // Bind and immediately close a loopback server to obtain a guaranteed closed ephemeral port

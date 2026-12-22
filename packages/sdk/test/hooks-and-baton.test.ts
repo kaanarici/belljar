@@ -61,10 +61,10 @@ describe("onGate deadline", () => {
   test("onGate gets its own budget beyond the 30s validating-hook cap", async () => {
     const bus = new HookBus();
     bus.use(slowEnd(60), { timeoutMs: 10 });
-    expect(await gate(bus)).toBe("end");
+    expect(await gate(bus)).toBe(true);
     const tight = new HookBus();
     tight.use(slowEnd(60), { gateTimeoutMs: 10 });
-    expect(await gate(tight)).toBe("continue");
+    expect(await gate(tight)).toBe(false);
   });
 });
 

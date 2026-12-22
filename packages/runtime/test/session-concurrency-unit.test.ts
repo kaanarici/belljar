@@ -326,30 +326,19 @@ describe("one-shot dialog expiry", () => {
     return { session: new RuntimeSession(control), policies, release: () => gate.resolve() };
   }
 
-  test("expires only the armed generation, never a persistent or newer queued policy", async () => {
+  test("forgets an unused one, never a lasting policy or one that was set since", async () => {
     const { session, policies, release } = dialogSession();
     try {
-      await session.setDialogPolicy({ accept: true, once: true });
-      const first = session.armedOneShotDialogGen();
-      expect(first).not.toBeNull();
       await session.setDialogPolicy({ accept: true });
-      expect(session.armedOneShotDialogGen()).toBeNull();
-      await session.expireOneShotDialog(first as number);
+      await session.dropOneShotDialog();
       expect(policies).not.toContain("dismiss");
 
-      await session.setDialogPolicy({ accept: true, once: true });
-      const armed = session.armedOneShotDialogGen() as number;
-      const busy = session.goto("https://slow.test/");
-      const newer = session.setDialogPolicy({ accept: true, once: true });
-      const expired = session.expireOneShotDialog(armed);
+      const slow = session.goto("https://slow.test/");
+      const once = session.setDialogPolicy({ accept: true, once: true });
       release();
-      await Promise.all([busy, newer, expired]);
-      const latest = session.armedOneShotDialogGen();
-      expect(latest).toBeGreaterThan(armed);
+      await Promise.all([slow, once]);
       expect(policies).not.toContain("dismiss");
-
-      await session.expireOneShotDialog(latest as number);
-      expect(session.armedOneShotDialogGen()).toBeNull();
+      await session.dropOneShotDialog();
       expect(policies.at(-1)).toBe("dismiss");
     } finally {
       await session.close();

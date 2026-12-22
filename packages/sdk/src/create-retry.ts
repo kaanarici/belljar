@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { RemoteHttpError } from "./remote-control.ts";
+import { RemoteHttpError } from "./remote-http.ts";
 
 const FIRST_PAUSE_MS = 250;
 const MAX_PAUSE_MS = 2_000;

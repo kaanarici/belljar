@@ -188,7 +188,11 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 	defer cancel()
 
 	var bodyReader io.Reader
-	if opts.Body != nil {
+	contentType := "application/json"
+	if raw, isFile := opts.Body.([]byte); isFile {
+		contentType = "application/octet-stream"
+		bodyReader = bytes.NewReader(raw)
+	} else if opts.Body != nil {
 		raw, err := json.Marshal(opts.Body)
 		if err != nil {
 			return 0, nil, nil, err
@@ -203,7 +207,7 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 		req.Header.Set("Authorization", "Bearer "+opts.Bearer)
 	}
 	if opts.Body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 	}
 	for k, v := range opts.Headers {
 		req.Header.Set(k, v)

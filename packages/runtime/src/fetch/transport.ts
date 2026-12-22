@@ -3,9 +3,8 @@ import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
-import { BelljarError, type SessionCookieState } from "@belljar/contracts";
+import { BelljarError, isIpLiteral, type SessionCookieState } from "@belljar/contracts";
 import { redactUrl } from "@belljar/engine";
-import { parseIpv6Bytes } from "@belljar/engine/internal";
 import { extractHtmlDocument } from "./markdown.ts";
 import { normalizeHostname } from "./policies.ts";
 
@@ -68,7 +67,7 @@ export function redactResponseHeaders(raw: http.IncomingHttpHeaders): Record<str
 function cookieMatchesHost(reqHost: string, domain: string): boolean {
   const raw = domain.trim().toLowerCase().replace(/\.+$/, "");
   if (!raw || raw.includes("..")) return false;
-  if (isIP(reqHost) !== 0 || parseIpv6Bytes(reqHost) !== null) return raw.replace(/^\./, "") === reqHost;
+  if (isIpLiteral(reqHost)) return raw.replace(/^\./, "") === reqHost;
   if (!raw.startsWith(".")) return reqHost === raw;
   const base = raw.slice(1);
   return Boolean(base) && (reqHost === base || reqHost.endsWith(`.${base}`));

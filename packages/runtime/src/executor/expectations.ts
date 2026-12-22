@@ -269,39 +269,3 @@ export async function pageExpectationHolds(
   const page = await readExpectationPage(control, expect.textContains);
   return page.url !== "" && evaluateExpectation(expect, [], page).kind === "matched";
 }
-
-/** Sleep up to `maxMs`, waking early on the first `onUpdate` notification. */
-function nextWake(maxMs: number, onUpdate?: (listener: () => void) => () => void): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const wake = () => {
-      clearTimeout(timer);
-      off?.();
-      resolve();
-    };
-    const timer = setTimeout(wake, maxMs);
-    const off = onUpdate?.(wake);
-  });
-}
-
-/**
- * Re-check until the expectation is matched or rejected, or `deadlineMs` passes. A network-only
- * expectation wakes on each `onUpdate` event; the 25 ms timer stays as the page-read cadence and as
- * a fallback for broker receipts that arrive without a capture event.
- */
-export async function awaitExpectation(
-  control: Contracts.BrowserControl,
-  expect: Expectation,
-  observe: () => ObservedRequest[],
-  deadlineMs: number,
-  onUpdate?: (listener: () => void) => () => void,
-): Promise<ExpectationVerdict> {
-  const needsPage = expect.urlContains !== undefined || expect.textContains !== undefined;
-  for (;;) {
-    const page = needsPage
-      ? await readExpectationPage(control, expect.textContains)
-      : { url: "", hasText: true };
-    const verdict = evaluateExpectation(expect, observe(), page);
-    if (verdict.kind !== "unmet" || Date.now() >= deadlineMs) return verdict;
-    await nextWake(Math.max(0, Math.min(25, deadlineMs - Date.now())), needsPage ? undefined : onUpdate);
-  }
-}

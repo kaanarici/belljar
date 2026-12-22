@@ -55,7 +55,6 @@ describe("doctor phase timeout budgeting (Chrome-free)", () => {
         BELLJAR_RUNTIME_DIR: runDir,
         BELLJAR_CHROME_PATH: script,
       };
-      delete baseEnv.BELLJAR_FDPASS_LIB;
       delete baseEnv.BELLJAR_DOCTOR_TIMEOUT_MS;
 
       const defaultRun = spawnSync(process.execPath, [CLI_ENTRY, "doctor", "--json"], {

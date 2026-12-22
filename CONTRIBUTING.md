@@ -28,7 +28,7 @@ bun run check:static   # type-check, lint, package boundaries, docs (no Chrome n
 bun run check          # check:static plus all tests (several tests launch your local Chrome)
 ```
 
-`bun run check:ci` is the full local suite. It adds the SDK build, `doctor` (Chrome cold launch and deny-all egress), the 55-signal self-check (`oracle --strict`; 50 signals on GPU-less Linux) and the 16-scenario torture eval. All of them need Chrome.
+`bun run check:ci` is the full local suite. It adds the SDK build, the customer jobs (`bun run jobs`: what the README and docs promise, done by scripts in [tests/jobs](tests/jobs) from the packed tarballs alone), `doctor` (Chrome cold launch and deny-all egress), the 55-signal self-check (`oracle --strict`; 50 signals on GPU-less Linux) and the 15-scenario torture eval. All of them need Chrome.
 
 If you change Linux sandbox or deploy scripts, also run on Linux:
 

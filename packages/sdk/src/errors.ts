@@ -1,25 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 import { BelljarError, type RetirementReason } from "@belljar/contracts";
 
-export interface LeaseRefusal {
-  readonly outcome: "capacity_refused";
-  readonly reason: string;
-  readonly retryAfterMs?: number;
-}
-
-/** The provider refused a lease (`browser.open()`/`fork()`); `retryAfterMs` hints when to retry. */
+/** Every browser is busy. `retryAfterMs` says when to ask again. */
 export class LeaseRefusedError extends BelljarError {
   readonly code = "lease_refused";
-  readonly outcome: LeaseRefusal["outcome"];
-  readonly reason: string;
-  readonly retryAfterMs?: number;
+  readonly outcome = "capacity_refused";
 
-  constructor(refusal: LeaseRefusal) {
-    super(`Browser lease refused (${refusal.outcome}): ${refusal.reason}`, { retryable: true });
+  constructor(
+    readonly reason: string,
+    readonly retryAfterMs?: number,
+  ) {
+    super(`Browser lease refused (capacity_refused): ${reason}`, { retryable: true });
     this.name = "LeaseRefusedError";
-    this.outcome = refusal.outcome;
-    this.reason = refusal.reason;
-    if (refusal.retryAfterMs !== undefined) this.retryAfterMs = refusal.retryAfterMs;
   }
 }
 

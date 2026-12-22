@@ -78,17 +78,6 @@ export const list =
     return out;
   };
 
-/** An object used as a map: every key matches `key`, every value `item`. */
-export const dict =
-  <T>(item: Check<T>, max: number, key = /^/): Check<Record<string, T>> =>
-  (raw) => {
-    if (!isPlainObject(raw)) return undefined;
-    const entries = Object.entries(raw);
-    const fits = ([name, value]: [string, unknown]) =>
-      name !== "__proto__" && key.test(name) && item(value) !== undefined;
-    return entries.length <= max && entries.every(fits) ? (raw as Record<string, T>) : undefined;
-  };
-
 type Fields<T> = { readonly [K in keyof T]-?: Check<Exclude<T[K], undefined>> };
 
 interface ObjectOptions<T> {
@@ -123,3 +112,14 @@ export function object<T extends object>(
     return out as T;
   };
 }
+
+/** An object used as a map: every key matches `key`, every value `item`. */
+export const dict =
+  <T>(item: Check<T>, max: number, key = /^/): Check<Record<string, T>> =>
+  (raw) => {
+    if (!isPlainObject(raw)) return undefined;
+    const entries = Object.entries(raw);
+    const fits = ([name, value]: [string, unknown]) =>
+      name !== "__proto__" && key.test(name) && item(value) !== undefined;
+    return entries.length <= max && entries.every(fits) ? (raw as Record<string, T>) : undefined;
+  };

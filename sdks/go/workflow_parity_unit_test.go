@@ -333,23 +333,22 @@ func TestFilesUploadListDownloadBinaryAndErrors(t *testing.T) {
 		}
 		uri := r.URL.RequestURI()
 		switch {
-		case r.Method == http.MethodPost && uri == "/v1/leases/lease-1/uploads":
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			if body["filename"] == "../bad" {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/leases/lease-1/uploads":
+			filename := r.URL.Query().Get("filename")
+			if filename == "../bad" {
 				writeJSON(w, 400, map[string]any{"error": map[string]any{"code": "bad_request", "reason": "invalid_filename"}})
 				return
 			}
-			decoded, err := base64.StdEncoding.DecodeString(body["contentBase64"])
-			if err != nil {
-				writeJSON(w, 400, map[string]any{"error": map[string]any{"code": "bad_request", "reason": "invalid_base64"}})
+			decoded, err := io.ReadAll(r.Body)
+			if err != nil || r.Header.Get("Content-Type") != "application/octet-stream" {
+				writeJSON(w, 400, map[string]any{"error": map[string]any{"code": "bad_request", "reason": "invalid_body"}})
 				return
 			}
 			dSum := sha256.Sum256(decoded)
 			writeJSON(w, 201, map[string]any{
 				"uploadId": "up-1",
-				"filename": body["filename"],
-				"path":     "/tmp/lease/uploads/" + body["filename"],
+				"filename": filename,
+				"path":     "/tmp/lease/uploads/" + filename,
 				"bytes":    len(decoded),
 				"sha256":   hex.EncodeToString(dSum[:]),
 			})

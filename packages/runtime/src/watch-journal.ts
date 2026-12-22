@@ -9,7 +9,7 @@ import type {
 } from "@belljar/contracts";
 import { SnapshotTracker } from "./snapshot.ts";
 import { applySnapshotTokenBudget, assertSnapshotBudget, estimateTokens } from "./snapshot-budget.ts";
-import { unifiedLineDiff } from "./watch.ts";
+import { unifiedLineDiff } from "./snapshot-diff.ts";
 
 const MAX_WATCH_STREAMS = 8;
 const MAX_EVICTED_KEYS = 256;

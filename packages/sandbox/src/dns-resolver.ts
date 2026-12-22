@@ -3,8 +3,8 @@ import { randomBytes } from "node:crypto";
 import { resolve4, resolve6 } from "node:dns/promises";
 import net from "node:net";
 import { debuglog } from "node:util";
-import type { EgressPolicy } from "@belljar/contracts";
-import { hostMatchesPattern, parseIpv4Octets, parseIpv6Bytes } from "@belljar/engine/internal";
+import { type EgressPolicy, ipBytes } from "@belljar/contracts";
+import { hostMatchesPattern } from "@belljar/engine/internal";
 import * as Dns from "./dns-packet.ts";
 
 export interface DnsPolicyDecision {
@@ -112,16 +112,10 @@ function canonicalIpKey(rawAddr: string): string {
     .trim()
     .toLowerCase()
     .replace(/^\[|\]$/g, "");
-  const v4 = parseIpv4Octets(trimmed);
-  if (v4) return v4.join(".");
-  const v6 = parseIpv6Bytes(trimmed);
-  if (v6) {
-    if (v6.slice(0, 10).every((b) => b === 0) && v6[10] === 0xff && v6[11] === 0xff) {
-      return `${v6[12]}.${v6[13]}.${v6[14]}.${v6[15]}`;
-    }
-    return Buffer.from(v6).toString("hex");
-  }
-  return trimmed;
+  const ip = Buffer.from(ipBytes(trimmed) ?? []);
+  if (!ip.byteLength) return trimmed;
+  const isMapped = ip.toString("hex", 0, 12) === "00000000000000000000ffff";
+  return ip.byteLength === 4 || isMapped ? ip.subarray(-4).join(".") : ip.toString("hex");
 }
 
 export type ValidatedUpstreamDnsResponse =

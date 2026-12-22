@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect } from "bun:test";
 import { ActionRefusalError, describeSessionCapabilities } from "@belljar/contracts";
-import { type BelljarBrowser, UnsupportedRemoteOperationError } from "@belljar/sdk";
+import type { BelljarBrowser } from "@belljar/sdk";
 import { createMcpHandler } from "../src/mcp.ts";
 export const TREE = 'page "Fake"\n  button @e1 "Say \\"hi\\""\n  textbox @e2 "Email"';
 export const DIFF_TREE = '+ status "done"';
@@ -20,7 +20,6 @@ interface FakeLog {
   runs: Array<{ session: number; steps: unknown[]; options?: Record<string, unknown> }>;
   tabCalls: string[];
   handoffCalls: string[];
-  endpointClosures: number;
   liveViewClosures: number;
 }
 
@@ -82,7 +81,10 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
             await ctl.gotoGate;
             return { url, status: 200, receipt: { outcome: "ok" } };
           },
-          snapshot: async () => ({
+          snapshot: async ({ search }: { search?: string } = {}) => ({
+            ...(search && {
+              searchMatch: { matchText: 'button @e1 "Say \\"hi\\""', totalLines: 3, matchedLines: 1 },
+            }),
             snapshotId: 1,
             url: "https://a.test/",
             title: "Fake",
@@ -91,13 +93,6 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
             tree: TREE,
             webMcpTools: webMcpTools(),
           }),
-          searchSnapshot: async () => ({
-            matchText: 'button @e1 "Say \\"hi\\""',
-            totalLines: 3,
-            matchedLines: 1,
-          }),
-          armedOneShotDialogGen: () => null,
-          expireOneShotDialog: async () => {},
           run: async (steps: Array<{ op: string }>, options?: Record<string, unknown>) => {
             log.runs.push({ session: index, steps, ...(options ? { options } : {}) });
             return {
@@ -161,7 +156,6 @@ export function harness(options: Parameters<typeof createMcpHandler>[0] = {}, fa
     runs: [],
     tabCalls: [],
     handoffCalls: [],
-    endpointClosures: 0,
     liveViewClosures: 0,
   };
   const handler = createMcpHandler({ createBrowser: fakeBrowser(log, fake), ...options });
@@ -182,7 +176,7 @@ export function harness(options: Parameters<typeof createMcpHandler>[0] = {}, fa
   return { log, handler, rpc, call, meta, err, tools };
 }
 
-function handoffTools(log: FakeLog, opts: FakeOptions, ctl: FakeControl, index: number) {
+function handoffTools(log: FakeLog, _opts: FakeOptions, ctl: FakeControl, index: number) {
   let handoffState: "active" | "paused_for_human" = "active";
   // As in the real writer gate: a shown page is the person's to give back.
   let undecided = false;
@@ -217,42 +211,6 @@ function handoffTools(log: FakeLog, opts: FakeOptions, ctl: FakeControl, index: 
         return { state: handoffState };
       },
     }),
-    openHandoffEndpoint: async (ho: { reason?: string; ttlMs?: number; includeViewerUrl?: boolean } = {}) => {
-      if (opts.remote) throw new UnsupportedRemoteOperationError("openHandoffEndpoint");
-      const reason = ho.reason ?? "manual";
-      log.handoffCalls.push(`endpoint:${reason}`);
-      handoffState = "paused_for_human";
-      let closed = false;
-      let status: "paused" | "resumed" | "cancelled" | "expired" = "paused";
-      undecided = true;
-      ctl.personReturns = () => {
-        undecided = false;
-        closed = true;
-        status = "resumed";
-        handoffState = "active";
-      };
-      const baseUrl = `http://127.0.0.1:410${index}`;
-      return {
-        handoffId: `h_${index}`,
-        reason,
-        url: baseUrl,
-        ...(ho.includeViewerUrl ? { viewerUrl: `${baseUrl}/view#token=tok_${index}` } : {}),
-        expiresAtMs: Date.now() + (ho.ttlMs ?? 60_000),
-        get status() {
-          return status;
-        },
-        get isClosed() {
-          return closed;
-        },
-        activeViewers: 0,
-        close: async () => {
-          if (closed) return;
-          closed = true;
-          status = "cancelled";
-          log.endpointClosures += 1;
-        },
-      };
-    },
     openLiveView: async (lv: { mode?: string; ttlMs?: number } = {}) => {
       log.handoffCalls.push(`live_view:${lv.mode ?? "watch"}`);
       await ctl.liveViewGate;

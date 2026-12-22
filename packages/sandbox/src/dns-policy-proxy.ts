@@ -1,6 +1,5 @@
 import net from "node:net";
-import type { EgressPolicy } from "@belljar/contracts";
-import { isLoopbackIp, isPrivateOrReservedIp } from "@belljar/engine";
+import { type EgressPolicy, isLoopbackIp, isPrivateOrReservedIp } from "@belljar/contracts";
 import {
   DNS_CLASS_IN,
   DNS_QTYPE,

@@ -1,346 +1,317 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import type {
-  ArtifactStore,
-  EncryptedProfileMetadata,
-  EncryptedProfileRecord,
-  ProfileBundleData,
-} from "@belljar/contracts";
-import {
-  ArtifactProfileStorage,
-  type AsyncProfileStorage,
-  buildProfileAad,
-  buildRevokedProfileRecord,
-  deleteProfileAsync,
-  extractProfileMetadata,
-  getProfileMetadataAsync,
-  type LoadedProfile,
-  type LoadProfileParams,
-  loadProfileAsync,
-  normalizeAllowedOrigins,
-  type ProfileRecordCodec,
-  revokeProfileAsync,
-  type SaveProfileParams,
-  saveProfileAsync,
-} from "./profile-artifact-storage.ts";
-import {
-  MemoryProfileStorage,
-  ProfileAuthError,
-  type ProfileStorage,
-  ProfileVersionConflictError,
-} from "./profile-storage.ts";
+// Saved cookies and storage, sealed for one principal and one list of origins.
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { linkSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { EncryptedProfileMetadata, EncryptedProfileRecord, ProfileBundleData } from "@belljar/contracts";
+import { BelljarError } from "@belljar/contracts";
 
-export {
-  ArtifactProfileStorage,
-  type AsyncProfileStorage,
-  buildProfileAad,
-  type LoadedProfile,
-  type LoadProfileParams,
-  normalizeAllowedOrigins,
-  type SaveProfileParams,
-  type StoredProfileEnvelope,
-} from "./profile-artifact-storage.ts";
+export type ProfileAuthErrorReason =
+  | "invalid_key"
+  | "unknown_key_id"
+  | "aad_or_tag_mismatch"
+  | "tenant_mismatch"
+  | "profile_expired"
+  | "profile_revoked"
+  | "invalid_ciphertext";
 
-export {
-  FileProfileStorage,
-  type FileProfileStorageOptions,
-  MemoryProfileStorage,
-  ProfileAuthError,
-  type ProfileAuthErrorReason,
-  type ProfileStorage,
-  ProfileVersionConflictError,
-} from "./profile-storage.ts";
-
-export function generateProfileMasterKey(): Uint8Array {
-  return new Uint8Array(randomBytes(32));
+export class ProfileAuthError extends BelljarError {
+  readonly code = "PROFILE_AUTH_FAILED";
+  constructor(
+    readonly reason: ProfileAuthErrorReason,
+    readonly profileId: string,
+    detail = "",
+  ) {
+    super(`Encrypted profile auth failed (${reason}) for profile ${profileId}${detail && `: ${detail}`}`);
+    this.name = "ProfileAuthError";
+  }
 }
 
-/**
- * Storage key for one principal's profile. Principals get disjoint namespaces, so two tenants can
- * both own `"default"` and nothing about one tenant's ids is observable to another. The AAD still
- * binds `principalId`, so a record copied across namespaces fails authentication.
- */
-export function profileStorageKey(principalId: string, profileId: string): string {
-  const ns = createHash("sha256").update(principalId, "utf8").digest("hex").slice(0, 32);
-  return `${ns}:${profileId}`;
+export class ProfileVersionConflictError extends BelljarError {
+  readonly code = "PROFILE_VERSION_CONFLICT";
+  constructor(
+    readonly principalId: string,
+    readonly profileId: string,
+    readonly expectedVersion: number,
+    readonly actualVersion: number,
+  ) {
+    super(
+      `Profile version conflict for ${principalId}/${profileId}: expected version ${expectedVersion}, actual version ${actualVersion}`,
+    );
+    this.name = "ProfileVersionConflictError";
+  }
 }
+
+export interface SaveProfileParams {
+  principalId: string;
+  profileId: string;
+  data: ProfileBundleData;
+  allowedOrigins: readonly string[];
+  /** 0 for a profile that must not exist yet. */
+  expectedVersion?: number;
+  ttlMs?: number;
+  expiresAtMs?: number;
+  nowMs?: number;
+}
+export interface LoadProfileParams {
+  principalId: string;
+  profileId: string;
+  /** Must be the origins it was saved for. */
+  allowedOrigins?: readonly string[];
+  nowMs?: number;
+}
+export interface LoadedProfile {
+  metadata: EncryptedProfileMetadata;
+  data: ProfileBundleData;
+}
+
+export interface ProfileStorage {
+  get(key: string): EncryptedProfileRecord | null;
+  /** Replaces version `expectedVersion`, or throws `ProfileVersionConflictError` when that is not the latest. */
+  put(key: string, record: EncryptedProfileRecord, expectedVersion?: number): void;
+  delete(key: string): boolean;
+}
+export type AsyncProfileStorage = {
+  [K in keyof ProfileStorage]: (
+    ...args: Parameters<ProfileStorage[K]>
+  ) => Promise<ReturnType<ProfileStorage[K]>>;
+};
+
+export function assertLatest(
+  record: EncryptedProfileRecord,
+  expected: number | undefined,
+  actual: number,
+): void {
+  if (expected !== undefined && expected !== actual)
+    throw new ProfileVersionConflictError(record.principalId, record.profileId, expected, actual);
+}
+
+export class MemoryProfileStorage implements ProfileStorage {
+  readonly #records = new Map<string, EncryptedProfileRecord>();
+
+  get = (key: string): EncryptedProfileRecord | null => structuredClone(this.#records.get(key)) ?? null;
+  put(key: string, record: EncryptedProfileRecord, expectedVersion?: number): void {
+    assertLatest(record, expectedVersion, this.#records.get(key)?.version ?? 0);
+    this.#records.set(key, structuredClone(record));
+  }
+  delete = (key: string): boolean => this.#records.delete(key);
+}
+
+/** One folder per profile, one file per version. A version is written once, so of two writers one loses. */
+export class FileProfileStorage implements ProfileStorage {
+  constructor(readonly directory: string) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+  }
+
+  #folder = (key: string) => join(this.directory, encodeURIComponent(key));
+  #versions(key: string): number[] {
+    try {
+      const names = readdirSync(this.#folder(key));
+      return names
+        .map((name) => Number.parseInt(name, 10))
+        .filter((version) => version > 0)
+        .sort((a, b) => b - a);
+    } catch {
+      return [];
+    }
+  }
+
+  get(key: string): EncryptedProfileRecord | null {
+    const [latest] = this.#versions(key);
+    return latest === undefined
+      ? null
+      : JSON.parse(readFileSync(join(this.#folder(key), `${latest}.json`), "utf8"));
+  }
+
+  put(key: string, record: EncryptedProfileRecord, expectedVersion?: number): void {
+    const folder = this.#folder(key);
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    assertLatest(record, expectedVersion, this.#versions(key)[0] ?? 0);
+    const [draft, path] = [join(folder, `.${randomUUID()}`), join(folder, `${record.version}.json`)];
+    try {
+      writeFileSync(draft, JSON.stringify(record), { mode: 0o600 });
+      linkSync(draft, path);
+    } catch (error) {
+      if ((error as { code?: string }).code !== "EEXIST") throw error;
+      assertLatest(record, record.version - 1, this.#versions(key)[0] ?? 0);
+    } finally {
+      rmSync(draft, { force: true });
+    }
+    const [latest = 0, ...older] = this.#versions(key);
+    if (latest > record.version) {
+      rmSync(path, { force: true });
+      assertLatest(record, record.version - 1, latest);
+    }
+    for (const version of older) rmSync(join(folder, `${version}.json`), { force: true });
+  }
+
+  delete(key: string): boolean {
+    const isThere = this.#versions(key).length > 0;
+    rmSync(this.#folder(key), { recursive: true, force: true });
+    return isThere;
+  }
+}
+
+export const generateProfileMasterKey = (): Uint8Array => new Uint8Array(randomBytes(32));
+
+/** Each principal has its own names, so nobody can see or guess at another's profiles. */
+export const profileStorageKey = (principalId: string, profileId: string): string =>
+  `${createHash("sha256").update(principalId).digest("hex").slice(0, 32)}:${profileId}`;
+
+export function normalizeAllowedOrigins(origins: readonly string[]): string[] {
+  const named = origins.map((origin) => origin.trim()).filter(Boolean);
+  return [...new Set(named.map((origin) => URL.parse(origin)?.origin ?? origin))].sort();
+}
+
+const toMetadata = ({ iv: _iv, authTag: _tag, ciphertext: _data, ...metadata }: EncryptedProfileRecord) =>
+  metadata satisfies EncryptedProfileMetadata;
+
+const aadOf = ({
+  principalId,
+  profileId,
+  version,
+  allowedOrigins,
+}: Pick<EncryptedProfileRecord, "principalId" | "profileId" | "version"> & {
+  allowedOrigins: readonly string[];
+}) =>
+  Buffer.from([principalId, profileId, version, normalizeAllowedOrigins(allowedOrigins).join(",")].join("|"));
 
 export interface EncryptedProfileStoreOptions {
+  /** 32 bytes. */
+  masterKey?: Uint8Array;
   keyId?: string;
-  masterKey?: Uint8Array | Buffer;
-  keys?: Record<string, Uint8Array | Buffer>;
+  /** Keys that older profiles may still be sealed with. */
+  keys?: Record<string, Uint8Array>;
   activeKeyId?: string;
-  storage?: ProfileStorage;
-  artifactStore?: ArtifactStore;
-  asyncStorage?: AsyncProfileStorage;
-}
-
-function toKeyBuffer(raw: Uint8Array | Buffer, keyId: string): Buffer {
-  const buf = Buffer.from(raw);
-  if (buf.byteLength !== 32) {
-    throw new ProfileAuthError("invalid_key", keyId, `AES-256-GCM key "${keyId}" must be exactly 32 bytes`);
-  }
-  return buf;
+  /** Default: in memory. */
+  storage?: ProfileStorage | AsyncProfileStorage;
 }
 
 export class EncryptedProfileStore {
-  private readonly keys = new Map<string, Buffer>();
-  private activeKeyId: string;
-  private readonly storage: ProfileStorage | undefined;
-  private readonly asyncStorage: AsyncProfileStorage | undefined;
+  readonly #keys = new Map<string, Buffer>();
+  readonly #storage: ProfileStorage | AsyncProfileStorage;
+  #activeKeyId = "";
 
-  constructor(options: EncryptedProfileStoreOptions) {
-    if (options.artifactStore && options.asyncStorage) {
-      throw new Error("EncryptedProfileStore cannot combine both artifactStore and asyncStorage");
-    }
-    if ((options.artifactStore || options.asyncStorage) && options.storage) {
-      throw new Error("EncryptedProfileStore cannot combine sync storage with artifactStore/asyncStorage");
-    }
-    this.asyncStorage =
-      options.asyncStorage ??
-      (options.artifactStore ? new ArtifactProfileStorage(options.artifactStore) : undefined);
-    this.storage = this.asyncStorage ? undefined : (options.storage ?? new MemoryProfileStorage());
-    if (options.keys) {
-      for (const [id, key] of Object.entries(options.keys)) {
-        this.keys.set(id, toKeyBuffer(key, id));
-      }
-    }
-    if (options.masterKey) {
-      const id = options.keyId ?? options.activeKeyId ?? "default";
-      this.keys.set(id, toKeyBuffer(options.masterKey, id));
-      this.activeKeyId = options.activeKeyId ?? id;
-    } else if (options.activeKeyId && this.keys.has(options.activeKeyId)) {
-      this.activeKeyId = options.activeKeyId;
-    } else {
-      const firstKeyId = this.keys.keys().next().value;
-      if (!firstKeyId) {
-        throw new ProfileAuthError("invalid_key", "store", "at least one 32-byte master key is required");
-      }
-      this.activeKeyId = firstKeyId;
-    }
+  constructor({
+    masterKey,
+    keyId = "default",
+    keys = {},
+    activeKeyId,
+    storage,
+  }: EncryptedProfileStoreOptions) {
+    this.#storage = storage ?? new MemoryProfileStorage();
+    for (const [id, key] of Object.entries(keys)) this.rotateKey(id, key);
+    if (masterKey) this.rotateKey(keyId, masterKey);
+    this.#activeKeyId = activeKeyId ?? this.#activeKeyId;
+    if (!this.#keys.has(this.#activeKeyId))
+      throw new ProfileAuthError("invalid_key", "store", "at least one 32-byte master key is required");
   }
 
-  private requireSyncStorage(): ProfileStorage {
-    if (!this.storage) {
-      throw new Error(
-        "EncryptedProfileStore backed by an async ArtifactStore requires async methods (saveAsync/loadAsync/revokeAsync/deleteAsync)",
-      );
-    }
-    return this.storage;
+  rotateKey(keyId: string, masterKey: Uint8Array): void {
+    if (masterKey.byteLength !== 32)
+      throw new ProfileAuthError("invalid_key", keyId, `AES-256-GCM key "${keyId}" must be exactly 32 bytes`);
+    this.#keys.set(keyId, Buffer.from(masterKey));
+    this.#activeKeyId = keyId;
   }
 
-  private asyncCodec(): ProfileRecordCodec {
-    return {
-      encryptRecord: (params, existing) => this.encryptRecord(params, existing),
-      decryptRecord: (record, context) => this.decryptRecord(record, context),
-    };
-  }
-
-  private encryptRecord(
-    params: SaveProfileParams,
-    existing: EncryptedProfileRecord | null,
-  ): { readonly record: EncryptedProfileRecord; readonly currentVersion: number } {
-    const now = params.nowMs ?? Date.now();
-    if (existing) {
-      if (existing.principalId !== params.principalId) {
-        throw new ProfileAuthError(
-          "tenant_mismatch",
-          params.profileId,
-          "profile is owned by a different principal",
-        );
-      }
-      if (existing.revokedAtMs !== undefined) {
-        throw new ProfileAuthError("profile_revoked", params.profileId, "cannot overwrite a revoked profile");
-      }
-    }
-    const currentVersion = existing ? existing.version : 0;
-    if (params.expectedVersion !== undefined && params.expectedVersion !== currentVersion) {
-      throw new ProfileVersionConflictError(
-        params.principalId,
-        params.profileId,
-        params.expectedVersion,
-        currentVersion,
-      );
-    }
-    const nextVersion = currentVersion + 1;
-    const allowedOrigins = normalizeAllowedOrigins(params.allowedOrigins);
-    const key = this.keys.get(this.activeKeyId);
-    if (!key) {
-      throw new ProfileAuthError("unknown_key_id", params.profileId, `unknown keyId "${this.activeKeyId}"`);
-    }
+  #seal(params: SaveProfileParams, existing: EncryptedProfileRecord | null): EncryptedProfileRecord {
+    const { principalId, profileId, nowMs = Date.now(), ttlMs, expectedVersion } = params;
+    if (existing?.revokedAtMs !== undefined)
+      throw new ProfileAuthError("profile_revoked", profileId, "cannot overwrite a revoked profile");
+    const version = (existing?.version ?? 0) + 1;
+    const keyId = this.#activeKeyId;
+    const metadata = {
+      principalId,
+      profileId,
+      version,
+      keyId,
+      algorithm: "aes-256-gcm",
+      allowedOrigins: normalizeAllowedOrigins(params.allowedOrigins),
+      createdAtMs: existing?.createdAtMs ?? nowMs,
+      updatedAtMs: nowMs,
+      expiresAtMs: params.expiresAtMs ?? (ttlMs === undefined ? undefined : nowMs + ttlMs),
+    } as const;
     const iv = randomBytes(12);
-    const aad = buildProfileAad(params.principalId, params.profileId, nextVersion, allowedOrigins);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(aad);
-    const ciphertext = Buffer.concat([
-      cipher.update(Buffer.from(JSON.stringify(params.data), "utf8")),
-      cipher.final(),
-    ]);
-    const authTag = cipher.getAuthTag();
-    const expiresAtMs = params.expiresAtMs ?? (params.ttlMs !== undefined ? now + params.ttlMs : undefined);
-    return {
-      currentVersion,
-      record: {
-        principalId: params.principalId,
-        profileId: params.profileId,
-        version: nextVersion,
-        keyId: this.activeKeyId,
-        algorithm: "aes-256-gcm",
-        allowedOrigins,
-        iv: iv.toString("base64"),
-        authTag: authTag.toString("base64"),
-        ciphertext: ciphertext.toString("base64"),
-        createdAtMs: existing?.createdAtMs ?? now,
-        updatedAtMs: now,
-        ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
-      },
+    const cipher = createCipheriv("aes-256-gcm", this.#keys.get(keyId) as Buffer, iv).setAAD(aadOf(metadata));
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(params.data)), cipher.final()]);
+    const record = {
+      ...metadata,
+      iv: iv.toString("base64"),
+      authTag: cipher.getAuthTag().toString("base64"),
+      ciphertext: ciphertext.toString("base64"),
     };
+    assertLatest(record, expectedVersion, version - 1);
+    return record;
   }
 
-  rotateKey(keyId: string, masterKey: Uint8Array | Buffer): void {
-    this.keys.set(keyId, toKeyBuffer(masterKey, keyId));
-    this.activeKeyId = keyId;
+  #open(record: EncryptedProfileRecord | null, params: LoadProfileParams): LoadedProfile | null {
+    if (!record) return null;
+    const { principalId, profileId, allowedOrigins = record.allowedOrigins, nowMs = Date.now() } = params;
+    const refuse = (reason: ProfileAuthErrorReason) => new ProfileAuthError(reason, profileId);
+    if (record.revokedAtMs !== undefined) throw refuse("profile_revoked");
+    if (record.expiresAtMs !== undefined && nowMs > record.expiresAtMs) throw refuse("profile_expired");
+    const key = this.#keys.get(record.keyId);
+    if (!key) throw refuse("unknown_key_id");
+    try {
+      // Sealed to the principal, id, version and origins: a record moved or edited does not open.
+      const aad = aadOf({ principalId, profileId, version: record.version, allowedOrigins });
+      const cipher = createDecipheriv("aes-256-gcm", key, Buffer.from(record.iv, "base64"));
+      cipher.setAAD(aad).setAuthTag(Buffer.from(record.authTag, "base64"));
+      const plain = Buffer.concat([cipher.update(Buffer.from(record.ciphertext, "base64")), cipher.final()]);
+      return { metadata: toMetadata(record), data: JSON.parse(plain.toString()) };
+    } catch {
+      throw refuse("aad_or_tag_mismatch");
+    }
+  }
+
+  get #local(): ProfileStorage {
+    return this.#storage as ProfileStorage;
   }
 
   save(params: SaveProfileParams): EncryptedProfileMetadata {
-    const storage = this.requireSyncStorage();
-    const storageKey = profileStorageKey(params.principalId, params.profileId);
-    const { record, currentVersion } = this.encryptRecord(params, storage.get(storageKey));
-    storage.put(storageKey, record, params.expectedVersion ?? currentVersion);
-    return extractProfileMetadata(record);
+    const key = profileStorageKey(params.principalId, params.profileId);
+    const record = this.#seal(params, this.#local.get(key));
+    this.#local.put(key, record, record.version - 1);
+    return toMetadata(record);
+  }
+  async saveAsync(params: SaveProfileParams): Promise<EncryptedProfileMetadata> {
+    const key = profileStorageKey(params.principalId, params.profileId);
+    const record = this.#seal(params, await this.#storage.get(key));
+    await this.#storage.put(key, record, record.version - 1);
+    return toMetadata(record);
   }
 
-  decryptRecord(record: EncryptedProfileRecord, context: LoadProfileParams): ProfileBundleData {
-    const now = context.nowMs ?? Date.now();
-    if (record.revokedAtMs !== undefined) {
-      throw new ProfileAuthError("profile_revoked", context.profileId, "profile was revoked");
-    }
-    if (record.expiresAtMs !== undefined && now > record.expiresAtMs) {
-      throw new ProfileAuthError("profile_expired", context.profileId, "profile TTL expired");
-    }
-    const key = this.keys.get(record.keyId);
-    if (!key) {
-      throw new ProfileAuthError("unknown_key_id", context.profileId, `unknown keyId "${record.keyId}"`);
-    }
-    const iv = Buffer.from(record.iv, "base64");
-    const authTag = Buffer.from(record.authTag, "base64");
-    const ciphertext = Buffer.from(record.ciphertext, "base64");
-    if (iv.byteLength !== 12 || authTag.byteLength !== 16 || ciphertext.byteLength === 0) {
-      throw new ProfileAuthError("invalid_ciphertext", context.profileId, "malformed AES-256-GCM envelope");
-    }
-    const aad = buildProfileAad(
-      context.principalId,
-      context.profileId,
-      record.version,
-      context.allowedOrigins ?? record.allowedOrigins,
-    );
-    let plaintext: string;
-    try {
-      const decipher = createDecipheriv("aes-256-gcm", key, iv);
-      decipher.setAAD(aad);
-      decipher.setAuthTag(authTag);
-      plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
-    } catch {
-      throw new ProfileAuthError(
-        "aad_or_tag_mismatch",
-        context.profileId,
-        "AES-256-GCM authentication failed (wrong principal, origin, version, key, or tampered ciphertext)",
-      );
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(plaintext);
-    } catch {
-      throw new ProfileAuthError(
-        "invalid_ciphertext",
-        context.profileId,
-        "decrypted payload is not valid JSON",
-      );
-    }
-    const bundle = parsed as Partial<ProfileBundleData>;
-    if (!Array.isArray(bundle.cookies) || !Array.isArray(bundle.origins)) {
-      throw new ProfileAuthError("invalid_ciphertext", context.profileId, "decrypted payload missing fields");
-    }
-    return {
-      cookies: bundle.cookies,
-      origins: bundle.origins,
-      savedAtMs: typeof bundle.savedAtMs === "number" ? bundle.savedAtMs : record.updatedAtMs,
-    };
-  }
+  /** Null for no such profile, and for another principal's. */
+  load = (params: LoadProfileParams): LoadedProfile | null =>
+    this.#open(this.getEncryptedRecord(params.principalId, params.profileId), params);
+  loadAsync = async (params: LoadProfileParams): Promise<LoadedProfile | null> =>
+    this.#open(await this.#storage.get(profileStorageKey(params.principalId, params.profileId)), params);
 
-  load(params: LoadProfileParams): LoadedProfile | null {
-    const storage = this.requireSyncStorage();
-    const record = storage.get(profileStorageKey(params.principalId, params.profileId));
-    if (!record) return null;
-    return { metadata: extractProfileMetadata(record), data: this.decryptRecord(record, params) };
-  }
-
-  getEncryptedRecord(principalId: string, profileId: string): EncryptedProfileRecord | null {
-    const storage = this.requireSyncStorage();
-    const record = storage.get(profileStorageKey(principalId, profileId));
-    if (!record) return null;
-    return { ...record, allowedOrigins: [...record.allowedOrigins] };
-  }
-
+  getEncryptedRecord = (principalId: string, profileId: string): EncryptedProfileRecord | null =>
+    this.#local.get(profileStorageKey(principalId, profileId));
   getMetadata(principalId: string, profileId: string): EncryptedProfileMetadata | null {
-    const storage = this.requireSyncStorage();
-    const record = storage.get(profileStorageKey(principalId, profileId));
-    if (!record || record.principalId !== principalId) return null;
-    return extractProfileMetadata(record);
+    const record = this.getEncryptedRecord(principalId, profileId);
+    return record && toMetadata(record);
   }
 
+  /** Wipes the contents and keeps the name taken. */
   revoke(principalId: string, profileId: string, nowMs = Date.now()): boolean {
-    const storage = this.requireSyncStorage();
-    const key = profileStorageKey(principalId, profileId);
-    const record = storage.get(key);
+    const record = this.getEncryptedRecord(principalId, profileId);
     if (!record) return false;
-    if (record.principalId !== principalId) {
-      throw new ProfileAuthError("tenant_mismatch", profileId, "cannot revoke another principal's profile");
-    }
-    storage.put(key, buildRevokedProfileRecord(record, nowMs), record.version);
+    const { version, revokedAtMs = nowMs } = record;
+    const wiped = {
+      ...record,
+      version: version + 1,
+      iv: "",
+      authTag: "",
+      ciphertext: "",
+      revokedAtMs,
+      updatedAtMs: nowMs,
+    };
+    this.#local.put(profileStorageKey(principalId, profileId), wiped, version);
     return true;
   }
 
-  delete(principalId: string, profileId: string): boolean {
-    const storage = this.requireSyncStorage();
-    const key = profileStorageKey(principalId, profileId);
-    const record = storage.get(key);
-    if (!record) return false;
-    if (record.principalId !== principalId) {
-      throw new ProfileAuthError("tenant_mismatch", profileId, "cannot delete another principal's profile");
-    }
-    return storage.delete(key);
-  }
-
-  async saveAsync(params: SaveProfileParams): Promise<EncryptedProfileMetadata> {
-    if (!this.asyncStorage) return this.save(params);
-    return saveProfileAsync(this.asyncStorage, this.asyncCodec(), params);
-  }
-
-  async loadAsync(params: LoadProfileParams): Promise<LoadedProfile | null> {
-    if (!this.asyncStorage) return this.load(params);
-    return loadProfileAsync(this.asyncStorage, this.asyncCodec(), params);
-  }
-
-  async getMetadataAsync(principalId: string, profileId: string): Promise<EncryptedProfileMetadata | null> {
-    if (!this.asyncStorage) return this.getMetadata(principalId, profileId);
-    return getProfileMetadataAsync(this.asyncStorage, principalId, profileId);
-  }
-
-  async revokeAsync(
-    principalId: string,
-    profileId: string,
-    nowMs = Date.now(),
-  ): Promise<EncryptedProfileMetadata | null> {
-    if (!this.asyncStorage) {
-      const revoked = this.revoke(principalId, profileId, nowMs);
-      return revoked ? this.getMetadata(principalId, profileId) : null;
-    }
-    return revokeProfileAsync(this.asyncStorage, principalId, profileId, nowMs);
-  }
-
-  async deleteAsync(principalId: string, profileId: string): Promise<boolean> {
-    if (!this.asyncStorage) return this.delete(principalId, profileId);
-    return deleteProfileAsync(this.asyncStorage, principalId, profileId);
-  }
+  delete = (principalId: string, profileId: string): boolean =>
+    this.#local.delete(profileStorageKey(principalId, profileId));
 }

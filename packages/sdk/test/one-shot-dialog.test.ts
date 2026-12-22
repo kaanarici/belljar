@@ -70,7 +70,6 @@ describe("one-shot dialog consent never outlives a denied action (real Chrome)",
     for (const deny of denials) {
       await session.setDialogPolicy({ accept: true, once: true });
       await deny();
-      expect(session.armedOneShotDialogGen()).toBeNull();
       expect(await deleteAnswer(session)).toEqual(["dismissed"]);
     }
 
@@ -86,7 +85,6 @@ describe("one-shot dialog consent never outlives a denied action (real Chrome)",
     await session.setDialogPolicy({ accept: true, once: true });
     gate.resolve();
     expect((await denied).evidence.reason).toBe("hook_denied");
-    expect(session.armedOneShotDialogGen()).not.toBeNull();
     expect(await deleteAnswer(session)).toEqual(["accepted"]);
     expect(await deleteAnswer(session)).toEqual(["dismissed"]);
     // Only the two accepted confirms may ever reach the server.
@@ -102,7 +100,6 @@ describe("one-shot dialog consent never outlives a denied action (real Chrome)",
     expect((await session.act({ op: "click", target: "#d" })).evidence.reason).toBe("controller_busy");
     await session.setDialogPolicy({ accept: true, once: true });
     expect((await session.run([{ op: "click", target: "#d" }])).evidence?.reason).toBe("controller_busy");
-    expect(session.armedOneShotDialogGen()).toBeNull();
     await controller.release();
     const before = deletes;
     expect(await deleteAnswer(session)).toEqual(["dismissed"]);

@@ -42,7 +42,6 @@ interface SpawnedHost {
 interface SpawnedRouter {
   port: number;
   origin: string;
-  adminPort: number;
   pid: number;
   proc: Bun.Subprocess;
 }
@@ -207,7 +206,6 @@ export class BelljarBaselineAdapter implements ArchAdapter {
           // Reap any orphaned Chrome processes left behind by SIGKILLing the daemon before restarting.
           for (const bpid of targetHost.lastKnownBrowserPids) killPidBestEffort(bpid);
           await this.respawnHostOnExistingProxy(targetHost);
-          await this.pollRouterNow();
         },
       };
     },
@@ -223,19 +221,6 @@ export class BelljarBaselineAdapter implements ArchAdapter {
       return {
         downtimeMs,
         detail: `Restarted FleetRouter on port ${port} with shared SQLite intents & route keyring`,
-      };
-    },
-
-    setDbUnavailable: async (unavailable) => {
-      if (!this.router) throw new Error("Router not running");
-      const res = await fetch(`http://127.0.0.1:${this.router.adminPort}/admin/db-fault`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ unavailable }),
-      });
-      if (!res.ok) throw new Error(`db-fault toggle failed: ${res.status}`);
-      return {
-        mechanism: "Router-process fault proxy injecting SQLITE_BUSY on SqliteCreateIntentStore calls",
       };
     },
 
@@ -324,9 +309,6 @@ export class BelljarBaselineAdapter implements ArchAdapter {
       const target = (hostId ? this.hosts.get(hostId) : undefined) ?? [...this.hosts.values()][0];
       if (!target) throw new Error("No host available for network partition");
       target.proxy.setMode(mode as ProxyFaultMode);
-      if (mode === "pass") {
-        await this.pollRouterNow();
-      }
       return {
         mechanism: `TcpFaultProxy(${target.nodeId}) mode=${mode}`,
         hostId: target.nodeId,
@@ -473,13 +455,14 @@ export class BelljarBaselineAdapter implements ArchAdapter {
 
       uploadFile: async (filename: string, content: Uint8Array): Promise<UploadedFileReceipt> => {
         const curOrigin = this.router?.origin ?? routerOrigin;
-        const res = await this.trackedFetch(`${curOrigin}/v1/leases/${enc(handle)}/uploads`, {
+        const path = `/v1/leases/${enc(handle)}/uploads?filename=${enc(filename)}`;
+        const res = await this.trackedFetch(`${curOrigin}${path}`, {
           method: "POST",
           headers: {
             authorization: `Bearer ${sessionToken}`,
-            "content-type": "application/json",
+            "content-type": "application/octet-stream",
           },
-          body: JSON.stringify({ filename, contentBase64: Buffer.from(content).toString("base64") }),
+          body: new Uint8Array(content),
         });
         if (!res.ok) throw new Error(`uploadFile failed (${res.status}): ${await res.text()}`);
         const json = (await res.json()) as { path: string; bytes: number; sha256?: string };
@@ -636,18 +619,6 @@ export class BelljarBaselineAdapter implements ArchAdapter {
     return all;
   }
 
-  private async pollRouterNow(): Promise<void> {
-    if (!this.router) return;
-    try {
-      await fetch(`http://127.0.0.1:${this.router.adminPort}/admin/poll-now`, {
-        method: "POST",
-        signal: AbortSignal.timeout(2_500),
-      });
-    } catch {
-      // ignore
-    }
-  }
-
   private async spawnHostProcess(
     nodeId: string,
     port: number,
@@ -742,7 +713,6 @@ export class BelljarBaselineAdapter implements ArchAdapter {
     for (const host of this.hosts.values()) {
       await this.respawnHostOnExistingProxy(host);
     }
-    await this.pollRouterNow();
   }
 
   private async spawnRouter(port: number): Promise<void> {
@@ -770,17 +740,14 @@ export class BelljarBaselineAdapter implements ArchAdapter {
       },
     });
 
-    const ready = await readFirstJsonLine<{
-      port: number;
-      origin: string;
-      adminPort: number;
-      pid: number;
-    }>(proc, "fleet-router");
+    const ready = await readFirstJsonLine<{ port: number; origin: string; pid: number }>(
+      proc,
+      "fleet-router",
+    );
 
     this.router = {
       port: ready.port,
       origin: ready.origin,
-      adminPort: ready.adminPort,
       pid: ready.pid,
       proc,
     };

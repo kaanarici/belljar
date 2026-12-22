@@ -19,10 +19,12 @@ BELLJAR_DAEMON_API_KEY=dev-secret bun packages/cli/src/cli.ts daemon --host 127.
 # SDK: createBrowser({ endpoint: "http://127.0.0.1:8790", apiKey: "dev-secret" })
 ```
 
+Saving a login as an encrypted profile needs `--control-encryption-key-file <file>` on the daemon: 32 random bytes, hex or base64. Add an artifact store to keep profiles after a restart.
+
 ### Single router (SQLite, WireGuard, Caddy TLS)
 
 - One `FleetRouter` on one host, with its create-intent ledger in a local SQLite file (mode `0600`).
-- `SqliteCreateIntentStore` takes an exclusive lock (`PRAGMA locking_mode = EXCLUSIVE` + `BEGIN EXCLUSIVE`) at startup and fails with `SqliteSingleWriterLockError` if a second router opens the same file. The kernel releases the lock when the process dies, so a crash leaves no stale lock file. Never put the SQLite WAL files on NFS or EFS.
+- The router takes an exclusive lock on that file (`PRAGMA locking_mode = EXCLUSIVE`) at startup, and a second router on the same file stops with a message that says so. The kernel releases the lock when the process dies, so a crash leaves no stale lock file. Never put the SQLite WAL files on NFS or EFS.
 - One `belljar-daemon` per browser host (bare metal or VM), reached over `https://` or a WireGuard mesh. The router refuses plaintext non-loopback `http://` node URLs unless you pass `--insecure-node-transport`.
 - Caddy (or a cloud load balancer) terminates public TLS in front of the router. With Caddy, set `stream_close_delay 5m` on `reverse_proxy` so config reloads don't cut active CDP WebSockets.
 - Client API keys stay on the router. Configure `--node-service-token-file` on the router and `--router-service-token-file` on every daemon. The router checks client keys at the edge, then calls daemons with its service token plus an HMAC-SHA256-signed `X-Belljar-Principal` header that each daemon verifies in constant time.
@@ -41,14 +43,11 @@ bun packages/cli/src/cli.ts router --host 127.0.0.1 --port 8780 \
 ### HA (Postgres)
 
 - Two or three stateless `FleetRouter` replicas share one PostgreSQL database (`--intent-store postgres` plus `--database-url-file` or `BELLJAR_FLEET_DATABASE_URL_FILE`). The adapter uses Bun's built-in `Bun.sql`, so there is no npm dependency.
-- `PostgresCreateIntentStore` runs `BEGIN`, `pg_advisory_xact_lock`, the quota check and `INSERT ... ON CONFLICT (tenant_id, credential_hash, idempotency_key) DO NOTHING` on one reserved connection (`Bun.SQL.reserve()` or `pg.Pool.connect()`).
-- On boot, before it listens, the router creates its intent table if missing. If an existing table lacks required columns it fails with `PostgresSchemaMismatchError` instead of starting against the wrong schema.
-- Writes are fenced against stale owners:
-  - Every row gets a fresh `incarnation_id` on insert, so deleting and recreating the same idempotency key can't be overwritten by a writer from the earlier row.
-  - A reconciler that takes over a row records `claim_owner`, a fresh `claim_token` and a higher `claim_generation`.
-  - Normal router writes only touch rows with no active claim. Reconciler writes must match `incarnation_id`, `claim_owner` and `claim_token`.
+- Every replica may take a create. The quota check and the `INSERT` for a new idempotency key run in one transaction behind an advisory lock, so of two routers one gets to place it and the other answers with the same lease.
+- On boot the router creates its tables if they are missing. Until the database answers, `/readyz` is `503`.
+- Every change to an intent names the version it was read at. A replica that was slow, or an intent that was deleted and made again, therefore cannot overwrite newer state.
 - Each replica runs a reconciler (every `--reconcile-interval-ms`, default `15000`). It claims stale `pending` intents under its `--router-id` and closes them: `refused` if no lease was bound, `lost` if one was (the daemon's lease deadline cleans those up).
-- All replicas need the same route signing keyring (`--route-secret-file` or `BELLJAR_FLEET_ROUTE_SECRET`) and the same node list. The store keeps non-secret `AcceptedIntentMeta` only, never `owner.token`.
+- All replicas need the same route signing keyring (`--route-secret-file` or `BELLJAR_FLEET_ROUTE_SECRET`) and the same node list. The store never holds an `owner.token`.
 
 ```bash
 bun packages/cli/src/cli.ts router --host 0.0.0.0 --port 8780 \
@@ -64,7 +63,7 @@ bun packages/cli/src/cli.ts router --host 0.0.0.0 --port 8780 \
 
 #### Intent quotas
 
-`POST /v1/leases` requires an `Idempotency-Key`, and every create stores an intent that is kept for at least 24 hours (`IDEMPOTENCY_TTL_MS`). The caps therefore limit creates per rolling day. When a cap is hit, the router answers `429 operation_busy`.
+`POST /v1/leases` requires an `Idempotency-Key`, and every create stores an intent that is kept for at least 24 hours. The caps therefore limit creates per rolling day. When a cap is hit, the router answers `429 operation_busy`.
 
 - `--max-intents-per-tenant` / `BELLJAR_FLEET_MAX_INTENTS_PER_TENANT`: default `10000` per tenant.
 - `--max-intents` / `BELLJAR_FLEET_MAX_INTENTS`: default `100000` across the fleet.
@@ -101,8 +100,8 @@ A router is not ready until one of its daemons has answered (`no_node_reached`),
 
 `bun run pack:release` builds `dist-release/` (gitignored) with two tarballs and `SHA256SUMS.txt`. Each staged `package.json` carries `belljarCommit` (the git commit SHA, suffixed `-dirty` for an uncommitted tree) and `SHA256SUMS.txt` starts with a `# belljar <version> commit <sha>` comment, so every build names its source. Packing the same commit twice gives identical bytes.
 
-- `belljar-sdk-<version>.tgz`: `@belljar/sdk`, bundled ESM, self-contained `.d.ts` and `handoff-ui.html`. Runs on Node 24+ and Bun 1.4.4+.
-- `belljar-cli-<version>.tgz`: the `belljar` bin with a bundled CLI, daemon, `skills/belljar/SKILL.md` and `native/fdpass.c`. Runs on Bun 1.4.4+. On first use, `belljar doctor` and session owners compile `native/fdpass.c` with `cc` (or `zig cc`) into a per-user cache under the temp dir. The cache is reused only when this user owns it and nobody else can write to it; otherwise each process builds a private copy.
+- `belljar-sdk-<version>.tgz`: `@belljar/sdk`, bundled ESM and self-contained `.d.ts`. Runs on Node 24+ and Bun 1.4.4+.
+- `belljar-cli-<version>.tgz`: the `belljar` bin with a bundled CLI, daemon and `skills/belljar/SKILL.md`. Runs on Bun 1.4.4+.
 
 Both have zero npm dependencies, so `bun add ./belljar-*.tgz` or `npm install ./belljar-*.tgz` works offline. Remove them with `bun remove belljar @belljar/sdk` after `belljar daemon stop`.
 
@@ -117,8 +116,8 @@ Both have zero npm dependencies, so `bun add ./belljar-*.tgz` or `npm install ./
 
 The deploy pack runs Bun 1.4.4 on the TypeScript sources. No compiled binaries are published.
 
-- `deploy/Dockerfile`: multi-stage `oven/bun:1.4.4-slim` build and `debian:bookworm-slim` runtime, non-root `belljar` user, `/readyz` healthcheck on `BELLJAR_DAEMON_PORT`. The builder stage compiles the `libfdpass` helper (named by a hash of `fdpass.c`, not verified against a digest) so the runtime image stays compiler-free. It installs Google Chrome Stable from Google's APT repository **when you build the image**, on amd64 and arm64. Don't publish images that contain Google Chrome ([THIRD_PARTY.md](../THIRD_PARTY.md)). Set `BELLJAR_DAEMON_API_KEY` (or `BELLJAR_DAEMON_API_KEY_FILE`) and run with `--init --shm-size=1g --cap-add=SYS_ADMIN` (or a Chrome seccomp profile) so Chromium's namespace sandbox runs without `--no-sandbox`.
-- **Crash-surviving session owners (opt-in, single-host only):** Pass `--owner-dir <dir>` (or `BELLJAR_SESSION_OWNERS=1` for `belljar browse`) to isolate each lease in its own owner process so active tabs and cookies survive a daemon front restart. Like Docker's `live-restore`, Browserbase's `keepAlive`, and Browserless's `processKeepAlive`, this is opt-in by default and is refused in fleet mode (`fleet_owners_unsupported`). The front answers `503` (`front_connections_full`) to new connections once 256 accepted connections are still waiting for a request head; set `BELLJAR_AGENT_MAX_PENDING_CONNECTIONS` to change that cap.
+- `deploy/Dockerfile`: multi-stage `oven/bun:1.4.4-slim` build and `debian:bookworm-slim` runtime, non-root `belljar` user, `/readyz` healthcheck on `BELLJAR_DAEMON_PORT`. It installs Google Chrome Stable from Google's APT repository **when you build the image**, on amd64 and arm64. Don't publish images that contain Google Chrome ([THIRD_PARTY.md](../THIRD_PARTY.md)). Set `BELLJAR_DAEMON_API_KEY` (or `BELLJAR_DAEMON_API_KEY_FILE`) and run with `--init --shm-size=1g --cap-add=SYS_ADMIN` (or a Chrome seccomp profile) so Chromium's namespace sandbox runs without `--no-sandbox`.
+- **Crash-surviving session owners (opt-in, single-host only):** Pass `--owner-dir <dir>` (or `BELLJAR_SESSION_OWNERS=1` for `belljar browse`) to isolate each lease in its own owner process so active tabs and cookies survive a daemon front restart. Like Docker's `live-restore`, Browserbase's `keepAlive`, and Browserless's `processKeepAlive`, this is opt-in by default and is refused in fleet mode (`fleet_owners_unsupported`). Clients whose connection goes with the front, such as an open CDP socket or live view, have to connect again.
 - `deploy/systemd/belljar-daemon.service`: hardened systemd unit for `belljar-daemon` reading `0600` credential files from `/etc/belljar/`.
 - `deploy/systemd/belljar-router.service`: hardened systemd unit for `belljar-router` reading `0600` credential files and its SQLite intent file.
 - `deploy/install.sh`: single-command Ubuntu 24.04 systemd bootstrap creating `/etc/belljar` (`0700`), `/var/lib/belljar` (`0700`), generating `0600` secret files, and enabling the units.
@@ -206,7 +205,7 @@ Raw secret flags (`--route-secret`, `--api-keys`, `--capacity-key`, `--node-serv
 | `--intent-store`            | `BELLJAR_FLEET_INTENT_STORE`                                                 | `sqlite` (or `postgres` if DB URL set without `--intents-db`) | Intent ledger backend: `sqlite` (single-router) or `postgres` (multi-router HA via native `Bun.sql`)      |
 | `--intents-db`              | `BELLJAR_FLEET_INTENTS_DB`                                                   | required for `sqlite`                                         | Path to single-writer SQLite file (e.g. `/var/lib/belljar/intents.sqlite`)                                |
 | `--database-url-file`       | `BELLJAR_FLEET_DATABASE_URL_FILE` / `BELLJAR_FLEET_DATABASE_URL`             | required for `postgres`                                       | PostgreSQL connection URI (`postgres://...` / `postgresql://...`) loaded from `0600` file or env          |
-| `--router-id`               | `BELLJAR_FLEET_ROUTER_ID`                                                    | `<hostname>:<pid>:<hex>`                                      | Unique replica identifier used as stale-pending reconciler `claimOwner`                                   |
+| `--router-id`               | `BELLJAR_FLEET_ROUTER_ID`                                                    | `<hostname>:<pid>:<hex>`                                      | Name of this replica in the audit log                                                                     |
 | `--reconcile-interval-ms`   | `BELLJAR_FLEET_RECONCILE_INTERVAL_MS`                                        | `15000` (postgres) / `0` (sqlite)                             | Periodic stale-pending reconciler interval in ms (`0` disables periodic reconciliation)                   |
 | `--route-secret-file`       | `BELLJAR_FLEET_ROUTE_SECRET_FILE` / `BELLJAR_FLEET_ROUTE_SECRET`             | required                                                      | HMAC route signing secret (>= 32 bytes)                                                                   |
 | `--api-keys-file`           | `BELLJAR_FLEET_API_KEYS_FILE` / `BELLJAR_FLEET_API_KEYS`                     | required                                                      | Client ingress API keys (`tenantId:keyId:rawKey`, comma/newline separated)                                |

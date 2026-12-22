@@ -1,8 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
-// Per-domain upstream proxy routing: first matching rule wins, otherwise the default proxy chain.
-import net from "node:net";
-import { normalizeProxyDomainPattern } from "@belljar/contracts";
-import { parseIpv6Bytes } from "./ip.ts";
+import { isIpLiteral, normalizeProxyDomainPattern } from "@belljar/contracts";
 import type { ParsedProxyRouteRule, ParsedUpstreamProxy } from "./proxy-config.ts";
 
 export type ProxyCandidates = readonly (ParsedUpstreamProxy | null)[];
@@ -13,10 +9,6 @@ function normalizeHost(hostname: string): string {
     .toLowerCase()
     .replace(/^\[|\]$/g, "")
     .replace(/\.+$/, "");
-}
-
-function isIpLiteral(host: string): boolean {
-  return net.isIP(host) !== 0 || parseIpv6Bytes(host) !== null;
 }
 
 /**

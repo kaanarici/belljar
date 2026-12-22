@@ -11,11 +11,11 @@ import { dispatchGuardedCdp, type GuardedCdpSendOptions, subscribeGuardedEvents 
 import { callIsolatedModule } from "./isolated-lib.ts";
 import { navigate } from "./navigation.ts";
 import type { ReadOnlyDomProbe } from "./read-only-probes.ts";
-import { SharedScreencast } from "./screencast-hub.ts";
+import { type ActiveTab, Screencast } from "./screencast.ts";
 import { BROWSER_WORKER_AUTO_ATTACH, EXTENSION_AUTO_ATTACH } from "./target-policy.ts";
 import { WriterGate } from "./writer-gate.ts";
 
-export interface GuardedControlBridge {
+export interface GuardedControlBridge extends ActiveTab {
   /** CDP session of the lease's active tab; follows `switchTab`/`openTab`. */
   readonly sessionId: string;
   readonly deadlineMs: number;
@@ -26,26 +26,12 @@ export interface GuardedControlBridge {
   assertControlMutation: (verb: string) => void;
   onClose: (listener: () => void) => () => void;
   /** Fires after the active tab (and therefore `sessionId`) changes. */
-  onActiveTabChange: (listener: (previousSessionId: string) => void) => () => void;
   listTabs: () => Promise<Contracts.TabInfo[]>;
   openTab: (url?: string) => Promise<Contracts.TabInfo>;
   switchTab: (targetId: string) => Promise<Contracts.TabInfo>;
   closeTab: (targetId: string) => Promise<void>;
   /** `Page.printToPDF` of the active tab, bounded by `MAX_PDF_BYTES`; a read, so any role may print. */
   printPdf: (options?: Contracts.PdfOptions) => Promise<Contracts.PdfResult>;
-  dispatchGuardedCdp: <T extends Record<string, unknown> = Record<string, unknown>>(
-    method: string,
-    params?: Record<string, unknown>,
-    options?: GuardedCdpSendOptions,
-  ) => Promise<T>;
-  subscribeGuardedEvents: (
-    handler: (method: string, params: Record<string, unknown>, sessionId?: string) => void,
-    options?: {
-      method?: string;
-      sessionOnly?: boolean;
-      onInactive?: () => void;
-    },
-  ) => () => void;
   runReadOnlyProbe: <T = unknown>(probe: ReadOnlyDomProbe) => Promise<T>;
   /**
    * Calls `op(args)` on a module installed once per isolated world (`frameId` defaults to the main frame).
@@ -60,7 +46,7 @@ export interface GuardedControlBridge {
   ) => Promise<T>;
   getLastMainDocumentStatus: () => number | undefined;
   getLastMainDocumentHeaders: () => Record<string, string> | undefined;
-  readonly screencast: SharedScreencast;
+  readonly screencast: Screencast;
   /** The lease's single write authority, shared by SDK automation, raw drivers and live human input. */
   readonly writers: WriterGate;
 }
@@ -78,7 +64,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   readonly role: Contracts.ControlRole;
   readonly tokenId?: string;
   readonly tokenHash?: string;
-  #screencast?: SharedScreencast;
+  #screencast?: Screencast;
   readonly #writers = new WriterGate();
   /** Broker receipts evicted before this control attached; they never reached `cdpReceipts`. */
   #brokerDroppedBeforeAttach = 0;
@@ -368,8 +354,8 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
       ) => this.callIsolatedModule<T>(moduleKey, moduleSource, op, args, frameId),
       getLastMainDocumentStatus: () => this.getLastMainDocumentStatus(),
       getLastMainDocumentHeaders: () => this.getLastMainDocumentHeaders(),
-      get screencast(): SharedScreencast {
-        self.#screencast ??= new SharedScreencast(this);
+      get screencast(): Screencast {
+        self.#screencast ??= new Screencast(this);
         return self.#screencast;
       },
       writers: this.#writers,
@@ -490,7 +476,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
 
   async close(): Promise<void> {
     if (!this.#state.beginClose()) return;
-    await this.#screencast?.close().catch(() => debuglog("belljar")("control: Screencast close failed"));
+    this.#screencast?.close();
     this.#state.finishClose();
   }
 }

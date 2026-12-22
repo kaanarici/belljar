@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isValidExtensionId, isValidWorkspaceId } from "./artifact-types.ts";
 import { type CreateLease, type CreateLeaseEgress, WIRE_LIMITS } from "./http-types.ts";
 import { humanize, persona, renderProfile, stealth } from "./render-profile.ts";
 import {
@@ -16,6 +15,7 @@ import {
   refuse,
   text,
 } from "./shape.ts";
+import { isValidId } from "./traces.ts";
 
 export const originList = list(text(2048), 256);
 /** A positive amount, rounded down. */
@@ -57,9 +57,11 @@ const createLease = object<CreateLease>(
     stealth,
     humanize,
     egress,
-    workspaceId: (raw) => (isValidWorkspaceId(raw) ? raw : undefined),
+    profileId: text(128, /^[\w.-]+$/),
+    profileAllowedOrigins: list(text(2048), 64),
+    workspaceId: (raw) => (isValidId(raw) ? raw : undefined),
     extensionIds: map(
-      list((raw) => (isValidExtensionId(raw) ? raw : undefined), 8),
+      list((raw) => (isValidId(raw) ? raw : undefined), 8),
       (ids) => [...new Set(ids)],
     ),
   },

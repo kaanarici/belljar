@@ -16,13 +16,9 @@ import {
   classifyLaunchFailure,
   type DoctorCheck,
   inspectLiveSandbox,
-  type ProbeOwnerStateOptions,
   preflightSandbox,
-  probeFdHandoff,
   probeManagedNetnsHelper,
-  probeOwnerState,
   probeStateDir,
-  usesSessionOwners,
   verifyProcessGroupReap,
 } from "./doctor-probes.ts";
 
@@ -37,34 +33,6 @@ export interface DoctorOptions {
 const DEFAULT_LAUNCH_TIMEOUT_MS = 5_000;
 const DEFAULT_EGRESS_TIMEOUT_MS = 1_500;
 const DEFAULT_REAP_TIMEOUT_MS = 600;
-
-/**
- * Owner records with dead PIDs fail doctor. Stale tombstones alone only warn: they are compacted by an
- * owner-mode scan, so a host that left owner mode would otherwise fail doctor forever.
- */
-export function ownerStateCheck(
-  stateDir: string,
-  warnings: string[],
-  options?: ProbeOwnerStateOptions,
-): DoctorCheck {
-  const check = probeOwnerState(stateDir, options);
-  if (check.ok || check.reason !== "stale_owner_tombstones") return check;
-  if (check.hint) warnings.push(`owner_state: ${check.hint}`);
-  return { name: check.name, ok: true, detail: check.detail, ms: check.ms };
-}
-
-/** Without session owners nothing uses the helper, so a host that cannot build it is still healthy. */
-async function fdHandoffCheck(stateDir: string, warnings: string[]): Promise<DoctorCheck> {
-  const check = await probeFdHandoff();
-  if (check.ok || usesSessionOwners(stateDir)) return check;
-  if (check.hint) warnings.push(`Optional: ${check.hint}`);
-  return {
-    name: check.name,
-    ok: true,
-    detail: "unavailable, not needed (session owners are off)",
-    ms: check.ms,
-  };
-}
 
 export function extractUpstreamProxyError(tree: string): string | null {
   const match = tree.match(/upstream_error:\s*[^\n]+/i);
@@ -89,8 +57,8 @@ function resolveExplicitDoctorBudgetMs(explicit?: number): number | undefined {
 
 /**
  * Computes a single doctor phase timeout. Without an explicit total budget, each phase gets its
- * own bounded default so one-time cold work (compiling libfdpass.so, hashing a 250 MiB Chrome
- * binary on cold disk) cannot starve cold_launch down to 500ms. When timeoutMs or
+ * own bounded default so one-time cold work (hashing a 250 MiB Chrome binary on cold disk) cannot
+ * starve cold_launch down to 500ms. When timeoutMs or
  * BELLJAR_DOCTOR_TIMEOUT_MS is set, the remaining total budget bounds each phase down to its floor.
  */
 export function resolveDoctorPhaseTimeoutMs(
@@ -267,8 +235,6 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
   const warnings: string[] = [];
   const stateDir = resolveRuntimeDir();
   checks.push(probeStateDir(stateDir));
-  checks.push(ownerStateCheck(stateDir, warnings));
-  checks.push(await fdHandoffCheck(stateDir, warnings));
 
   let managedBlocked = false;
   if (managed) {

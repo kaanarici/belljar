@@ -7,14 +7,8 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  encodeTracePubKeyHeader,
-  sha256Hex,
-  TRACE_CONTENT_TYPE,
-  TRACE_PUBKEY_HEADER,
-  TRACE_SHA256_HEADER,
-} from "@belljar/contracts";
-import { TraceRecorder } from "@belljar/sdk";
+import { sha256Hex, TRACE_CONTENT_TYPE, TRACE_PUBKEY_HEADER, TRACE_SHA256_HEADER } from "@belljar/contracts";
+import { TraceRecorder } from "../../runtime/test/trace-fixture.ts";
 import type { BrowseRequest } from "../src/browse-args.ts";
 import type { BrowseSessionCursor } from "../src/browse-state.ts";
 import { runBrowseTraceCommand } from "../src/browse-trace.ts";
@@ -131,7 +125,7 @@ describe("Phase 4A CLI `browse trace` unit", () => {
           .writeHead(200, {
             "content-type": TRACE_CONTENT_TYPE,
             [TRACE_SHA256_HEADER]: served.fileSha,
-            [TRACE_PUBKEY_HEADER]: encodeTracePubKeyHeader(served.signed.publicKeyPem),
+            [TRACE_PUBKEY_HEADER]: Buffer.from(served.signed.publicKeyPem).toString("base64url"),
           })
           .end(body);
         return;
@@ -226,7 +220,7 @@ describe("Phase 4A CLI `browse trace` unit", () => {
     const swappedOut = join(workDir, "swapped.belljartrace");
     const swappedStop = await run(["stop"], { out: swappedOut });
     swapped = undefined;
-    expect([swappedStop.code, swappedStop.outcome.code]).toEqual([1, "hash_mismatch"]);
+    expect([swappedStop.code, swappedStop.outcome.code]).toEqual([1, "signature_invalid"]);
     expect(existsSync(swappedOut)).toBe(false);
     tamperDownload = true;
 

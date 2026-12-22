@@ -31,13 +31,6 @@ export type RequestHookDecision =
   | { kind: "setHeaders"; headers: Record<string, string> }
   | ({ kind: "fulfill" } & FulfillRequestInit);
 
-export type HookDecision =
-  | BeforeActionHookDecision
-  | AfterActionHookDecision
-  | RefusalHookDecision
-  | GateHookDecision
-  | RequestHookDecision;
-
 export type { HookAuditEntry, HookDecisionKinds, HookFault, HookName };
 
 /** Returning nothing means the hook's neutral decision (allow / ok / giveUp / continue). */

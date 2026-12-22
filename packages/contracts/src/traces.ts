@@ -1,24 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// Wire types, strict request decoders, route builders, and archived-trace HTTP serving for `.belljartrace`.
-import {
-  type ArchivedLeaseTrace,
-  type ArchivedTracesIndex,
-  type ArtifactStore,
-  isValidTraceId,
-  leaseTraceFileKey,
-  leaseTraceIndexKey,
-} from "./artifact-types.ts";
+// Trace recordings on the wire: limits, refusals, requests and replies.
 import { BelljarError } from "./errors.ts";
-import type { WireErrorBody, WireErrorCode } from "./http-types.ts";
+import type { WireErrorCode } from "./http-types.ts";
 import { bool, type DecodeResult, decode, object, refuse } from "./shape.ts";
 
-export {
-  type ArchivedLeaseTrace,
-  type ArchivedTracesIndex,
-  isValidTraceId,
-  leaseTraceFileKey,
-  leaseTraceIndexKey,
-};
+/** Ids customers choose for workspaces and extensions. */
+export const isValidId = (raw: unknown): raw is string =>
+  typeof raw === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(raw);
+export const isValidTraceId = (raw: unknown): raw is string =>
+  typeof raw === "string" && /^(?!(?:start|stop)$)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw);
 
 /**
  * Recording limits, the same for local, daemon, and routed sessions. A session keeps every finished
@@ -131,118 +121,12 @@ const startTrace = object<StartLeaseTraceRequest>({
 export const decodeStartLeaseTraceRequest = (raw: unknown): DecodeResult<StartLeaseTraceRequest> =>
   decode(startTrace, raw ?? {}, "invalid_trace_start_request");
 
-/** Encodes a PEM public key as a single-line ASCII base64url HTTP header value. */
-export function encodeTracePubKeyHeader(pem: string): string {
-  return Buffer.from(pem, "utf8").toString("base64url");
-}
-
-/** Decodes a base64url `x-belljar-trace-pubkey` HTTP header back into a PEM public key, or `null` if invalid. */
-export function decodeTracePubKeyHeader(raw: string | null | undefined): string | null {
-  if (!raw || !/^[A-Za-z0-9_-]{16,4096}$/.test(raw.trim())) return null;
-  try {
-    const decoded = Buffer.from(raw.trim(), "base64url").toString("utf8");
-    return decoded.includes("-----BEGIN PUBLIC KEY-----") && decoded.includes("-----END PUBLIC KEY-----")
-      ? decoded
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Builds a standardized `.belljartrace` download response with digest and public key headers. */
-export function traceFileResponse(
-  body: BodyInit,
-  meta: {
-    readonly traceId: string;
-    readonly bytes: number;
-    readonly sha256: string;
-    readonly publicKeyPem: string;
-  },
-  requestId: string,
-): Response {
-  return new Response(body, {
-    status: 200,
-    headers: {
-      "content-type": TRACE_CONTENT_TYPE,
-      "content-disposition": `attachment; filename*=UTF-8''${enc(`${meta.traceId}.belljartrace`)}`,
-      "content-length": String(meta.bytes),
-      etag: `"${meta.sha256.replace(/"/g, "")}"`,
-      [TRACE_SHA256_HEADER]: meta.sha256,
-      [TRACE_PUBKEY_HEADER]: encodeTracePubKeyHeader(meta.publicKeyPem),
-      "x-content-type-options": "nosniff",
-      "cache-control": "no-store",
-      "x-request-id": requestId,
-    },
-  });
-}
-
-function traceJson(status: number, payload: unknown, requestId: string): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "x-request-id": requestId,
-      "cache-control": "no-store",
-    },
-  });
-}
-
-function traceError(status: number, code: WireErrorCode, reason: string, requestId: string): Response {
-  const body: WireErrorBody = { error: { code, reason, requestId } };
-  return traceJson(status, body, requestId);
-}
-
-/** Serves post-close archived traces (listing or one `.belljartrace` file), strictly scoped to `principalId`. */
-export async function serveArchivedTraces(
-  store: ArtifactStore,
-  principalId: string,
-  leaseId: string,
-  traceId: string | undefined,
-  requestId: string,
-): Promise<Response> {
-  const found = await store.get(leaseTraceIndexKey(principalId, leaseId));
-  let index: Partial<ArchivedTracesIndex> | undefined;
-  if (found) {
-    try {
-      index = JSON.parse(new TextDecoder().decode(found.body)) as Partial<ArchivedTracesIndex>;
-    } catch {
-      return traceError(500, "internal_error", "corrupt_traces_index", requestId);
-    }
-  }
-  if (index?.leaseId !== leaseId || !Array.isArray(index.traces)) {
-    return traceError(404, "not_found", "lease_not_found", requestId);
-  }
-  const traces: LeaseTraceSummary[] = index.traces.map((t) => ({
-    traceId: t.traceId,
-    sha256: t.sha256,
-    bytes: t.bytes,
-    entryCount: t.entryCount,
-    publicKeyPem: t.publicKeyPem,
-    droppedExchanges: t.droppedExchanges,
-    droppedEntries: t.droppedEntries,
-    startedAtMs: t.startedAtMs,
-    stoppedAtMs: t.stoppedAtMs,
-    archived: true,
-  }));
-  if (traceId === undefined) {
-    const reply: ListLeaseTracesReply = { traces, archived: true };
-    return traceJson(200, reply, requestId);
-  }
-  if (!isValidTraceId(traceId)) {
-    return traceError(400, "bad_request", "invalid_trace_id", requestId);
-  }
-  const entry = traces.find((t) => t.traceId === traceId);
-  if (!entry) return traceError(404, "not_found", "trace_not_found", requestId);
-  const object = await store.get(leaseTraceFileKey(principalId, leaseId, traceId));
-  if (!object) return traceError(404, "not_found", "trace_not_found", requestId);
-  return traceFileResponse(
-    object.body as Uint8Array<ArrayBuffer>,
-    {
-      traceId: entry.traceId,
-      bytes: object.body.byteLength,
-      sha256: entry.sha256,
-      publicKeyPem: entry.publicKeyPem,
-    },
-    requestId,
-  );
-}
+/** The digest and the public key travel in headers, the key as base64url. */
+export const traceReplyHeaders = ({
+  sha256,
+  publicKeyPem,
+}: Pick<LeaseTraceSummary, "sha256" | "publicKeyPem">) => ({
+  "content-type": TRACE_CONTENT_TYPE,
+  [TRACE_SHA256_HEADER]: sha256,
+  [TRACE_PUBKEY_HEADER]: Buffer.from(publicKeyPem).toString("base64url"),
+});

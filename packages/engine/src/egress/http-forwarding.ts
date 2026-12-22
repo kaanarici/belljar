@@ -5,7 +5,7 @@ import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
 import type * as Contracts from "@belljar/contracts";
-import { READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
+import { formatAuthorityHost, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
 import {
   type ActiveBinding,
   type BrokerState,
@@ -22,7 +22,6 @@ import {
   forwardResponse,
   type HttpExchange,
 } from "./exchange-streams.ts";
-import { formatAuthorityHost } from "./ip.ts";
 import { type ParsedUpstreamProxy, sanitizeUpstreamErrorReason } from "./proxy-config.ts";
 import { type BodyScanner, SECRET_SCAN_BODY_LIMIT } from "./secret-vault.ts";
 import { dialSocks5, isSocksProtocol, type Socks5Connection, Socks5Error } from "./socks5.ts";

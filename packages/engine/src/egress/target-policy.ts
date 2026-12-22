@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { lookup as dnsLookup } from "node:dns/promises";
-import net from "node:net";
 import type { EgressPolicy } from "@belljar/contracts";
-import { formatAuthorityHost, isLoopbackIp, isPrivateOrReservedIp, parseIpv6Bytes } from "./ip.ts";
+import {
+  formatAuthorityHost,
+  ipBytes,
+  isIpLiteral,
+  isLoopbackIp,
+  isPrivateOrReservedIp,
+} from "@belljar/contracts";
 
 const CREDENTIAL_HEADER =
   /^(?:cookie|set-cookie)$|(?:token|secret|key|session|password|passwd|credential|auth(?!ors?(?![a-z]))|csrf|xsrf|jwt|bearer|signature)/i;
@@ -162,8 +168,7 @@ export function evaluateTargetPolicy(
     return { allowed: true, loopbackAuthorized: true };
   }
 
-  const isIpLiteral = net.isIP(target.hostname) !== 0 || parseIpv6Bytes(target.hostname) !== null;
-  if (isIpLiteral && isPrivateOrReservedIp(target.hostname) && !policy.allowPrivateIps) {
+  if (isIpLiteral(target.hostname) && isPrivateOrReservedIp(target.hostname) && !policy.allowPrivateIps) {
     return { allowed: false, reason: "ssrf_private_ip_blocked" };
   }
 
@@ -193,11 +198,9 @@ export async function resolveAndValidateTarget(
   }
 
   let addresses: Array<{ address: string; family: number }>;
-  const ipKind = net.isIP(target.hostname);
-  if (ipKind !== 0) {
-    addresses = [{ address: target.hostname, family: ipKind }];
-  } else if (parseIpv6Bytes(target.hostname) !== null) {
-    addresses = [{ address: target.hostname, family: 6 }];
+  const literal = ipBytes(target.hostname);
+  if (literal) {
+    addresses = [{ address: target.hostname, family: literal.byteLength === 4 ? 4 : 6 }];
   } else {
     try {
       addresses = await dnsLookup(target.hostname, { all: true, verbatim: true });

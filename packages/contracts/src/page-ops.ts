@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// The two page-reading operations. One field table gives every client its types, checks, flags and tools.
-import type { SnapshotOptions } from "./runtime.ts";
 import { bool, type Check, int, object, text } from "./shape.ts";
 
 export interface PageOpField {
@@ -185,13 +182,7 @@ export interface WatchCatalogResult {
   readonly resetReason?: WatchResetReason;
 }
 
-/** `AbortSignal` cannot cross the wire. */
-export function toWireSnapshotOptions(options: SnapshotOptions = {}): Omit<SnapshotOptions, "signal"> {
-  const { signal: _signal, ...rest } = options;
-  return rest;
-}
-
-export interface WatchStreamOptions {
+export interface WatchOptions {
   readonly query?: string;
   readonly budgetTokens?: number;
   readonly debounceMs?: number;
@@ -204,11 +195,17 @@ export interface WatchStreamOptions {
 /** Yields page changes by polling `watch` from the last cursor until `maxEvents` or `signal`. */
 export async function* streamWatch(
   watch: (args: WatchCatalogInput) => Promise<WatchCatalogResult>,
-  { signal, maxEvents = Number.POSITIVE_INFINITY, ...options }: WatchStreamOptions = {},
+  {
+    signal,
+    maxEvents = Number.POSITIVE_INFINITY,
+    pollIntervalMs = 100,
+    debounceMs = 50,
+    ...options
+  }: WatchOptions = {},
 ): AsyncGenerator<WatchEvent, void, void> {
-  const args = { pollIntervalMs: 100, debounceMs: 50, ...options };
+  const args = { ...options, pollIntervalMs, debounceMs };
   // Short waits: a waiting poll holds the session's operation slot.
-  const waitMs = Math.min(2_000, Math.max(200, args.pollIntervalMs * 2));
+  const waitMs = Math.min(2_000, Math.max(200, pollIntervalMs * 2));
   const aborted = Promise.withResolvers<undefined>();
   const stop = () => aborted.resolve(undefined);
   signal?.addEventListener("abort", stop, { once: true });

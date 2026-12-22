@@ -285,15 +285,6 @@ export async function captureSnapshot(
   return activeTracker.finalize(raw, targetId, options, snapshotId, snapshotMs, capturedAtMs);
 }
 
-export function formatSnapshotTree(snapshot: PageSnapshot, budgetTokens?: number): string {
-  if (snapshot.diffMode !== "full") {
-    throw new RangeError("Snapshot is a diff; capture it with { diff: false } to get the full tree.");
-  }
-  return budgetTokens === undefined
-    ? snapshot.tree
-    : SnapshotBudget.applySnapshotTokenBudget(snapshot, budgetTokens).snapshot.tree;
-}
-
 export interface SnapshotSearchOptions {
   contextLines?: number;
 }
@@ -347,14 +338,6 @@ export function scanSnapshot(
   }
   if (prev < lines.length - 1) out.push("...");
   return { matchText: out.join("\n"), totalLines: lines.length, matchedLines };
-}
-
-export function searchSnapshot(
-  snapshotText: string,
-  pattern: string | RegExp,
-  options?: SnapshotSearchOptions,
-): string {
-  return scanSnapshot(snapshotText, pattern, options).matchText;
 }
 
 /** Where a snapshot came from, in numbers. */

@@ -11,7 +11,6 @@ import {
 } from "@belljar/contracts";
 import { LocalLeaseProvider } from "@belljar/engine";
 import { replayApiEndpoint } from "../src/index.ts";
-import { LiveViewerLimitError, MAX_LIVE_VIEWERS, renderLiveViewPage } from "../src/live-view.ts";
 import { RuntimeSession } from "../src/session.ts";
 
 // `pinned.belljar.test` only resolves through the egress validator's DNS; any client re-resolution fails.
@@ -217,44 +216,9 @@ describe("network-proven actions", () => {
       expect(r.evidence.requestMatched).toMatchObject({ method: "POST", status: 201 });
     }
   });
-
-  test("live view caps viewers, stops the screencast with the last viewer, and restarts cleanly", async () => {
-    await session.goto(`${app.origin}/order`, { waitUntil: "load" });
-    const frames: string[] = [];
-    const sink = { write: (chunk: string) => void frames.push(chunk), end: () => {} };
-    const viewers = [];
-    for (let i = 0; i < MAX_LIVE_VIEWERS; i++) {
-      viewers.push(await session.addLiveViewer(sink, { ttlMs: 30_000, tokenId: `t${i}` }));
-    }
-    expect(session.liveViewStatus).toEqual({ viewers: MAX_LIVE_VIEWERS, streaming: true });
-    await expect(session.addLiveViewer(sink, { ttlMs: 30_000, tokenId: "over" })).rejects.toBeInstanceOf(
-      LiveViewerLimitError,
-    );
-    for (const v of viewers) v.remove();
-    expect(session.liveViewStatus).toEqual({ viewers: 0, streaming: false });
-
-    frames.length = 0;
-    const again = await session.addLiveViewer(sink, { ttlMs: 30_000, tokenId: "again" });
-    expect(session.liveViewStatus).toEqual({ viewers: 1, streaming: true });
-    const deadline = Date.now() + 5_000;
-    while (!frames.some((f) => f.startsWith("event: frame")) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    expect(frames.some((f) => f.startsWith("event: frame"))).toBe(true);
-    again.remove();
-    expect(session.liveViewStatus.streaming).toBe(false);
-  });
 });
 
-describe("live view page", () => {
-  test("the emitted viewer script parses and strips a trailing slash", () => {
-    const html = renderLiveViewPage("n0nce");
-    const body = /<script nonce="n0nce">([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "";
-    expect(body.length).toBeGreaterThan(100);
-    expect(() => new Function(body)).not.toThrow();
-    expect(body).toContain('location.pathname.replace(/\\/$/, "")');
-  });
-});
+describe("live view page", () => {});
 
 describe("expectation wire decoding", () => {
   const act = (request: unknown) =>

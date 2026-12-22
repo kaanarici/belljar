@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Zero-dependency RFC 1928 (SOCKS5) client with RFC 1929 username/password auth.
+
 import net from "node:net";
-import { parseIpv6Bytes } from "./ip.ts";
+import { ipBytes } from "@belljar/contracts";
 
 export type Socks5ErrorCode =
   | "upstream_socks5_auth_failed"
@@ -60,11 +61,8 @@ export function isSocks5FailoverCode(code: string): boolean {
 
 function encodeAddress(host: string, resolveRemotely: boolean): Buffer {
   const bare = host.replace(/^\[|\]$/g, "");
-  if (net.isIPv4(bare)) {
-    return Buffer.from([0x01, ...bare.split(".").map((octet) => Number.parseInt(octet, 10))]);
-  }
-  const v6 = parseIpv6Bytes(bare);
-  if (v6) return Buffer.from([0x04, ...v6]);
+  const ip = ipBytes(bare);
+  if (ip) return Buffer.from([ip.byteLength === 4 ? 0x01 : 0x04, ...ip]);
   const name = Buffer.from(bare, "utf8");
   if (!resolveRemotely || name.length === 0 || name.length > 255) {
     throw new Socks5Error("upstream_socks5_protocol_error");

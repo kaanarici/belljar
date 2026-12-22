@@ -75,16 +75,16 @@ export interface EgressMeteringStats {
 }
 
 export interface EgressPolicy {
-  allowedOrigins?: string[];
+  allowedOrigins?: readonly string[];
   allowedHosts?: string[];
   /**
    * Allow any public HTTP/HTTPS origin while STILL strictly blocking private, loopback,
    * link-local, and cloud metadata (`169.254.169.254`) IP ranges before and after DNS resolution.
    */
   allowPublicInternet?: boolean;
-  allowLoopbackOrigins?: string[];
+  allowLoopbackOrigins?: readonly string[];
   allowPrivateIps?: boolean;
-  spkiPins?: string[];
+  spkiPins?: readonly string[];
   stripResourceTypes?: StrippableResourceType[];
   maxBytes?: number;
   followOffsiteRedirects?: boolean;

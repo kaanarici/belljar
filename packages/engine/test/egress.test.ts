@@ -7,17 +7,15 @@ import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ipBytes, isLoopbackIp, isPrivateOrReservedIp } from "@belljar/contracts";
 import type { QuietCdpClient } from "../src/cdp.ts";
 import { QuietBrowserControl } from "../src/control.ts";
 import {
   BoundedRing,
   evaluateTargetPolicy,
   HostEgressBroker,
-  isLoopbackIp,
-  isPrivateOrReservedIp,
   MAX_RECEIPTS_PER_LEASE,
   parseConnectAuthority,
-  parseIpv6Bytes,
   parseTargetUrl,
   redactHeaders,
   redactUrl,
@@ -668,7 +666,7 @@ describe("HostEgressBroker", () => {
 
   test("normalizes full 16-byte IPv6 literals across all IPv4-embedding prefixes and blocks expanded/redirect/CONNECT SSRF under allowPublicInternet", async () => {
     // 1. Unit assertions across expanded, compressed, leading-zero, dotted-tail, and all embedding prefixes
-    expect(parseIpv6Bytes("0:0:0:0:0:ffff:7f00:1")).not.toBeNull();
+    expect(ipBytes("0:0:0:0:0:ffff:7f00:1")).toBeDefined();
     expect(isLoopbackIp("0:0:0:0:0:ffff:7f00:1")).toBe(true);
     expect(isLoopbackIp("0:0:0:0:0:ffff:127.0.0.1")).toBe(true);
     expect(isLoopbackIp("0000:0000:0000:0000:0000:0000:0000:0001")).toBe(true);
@@ -689,6 +687,7 @@ describe("HostEgressBroker", () => {
       "64:ff9b:1::93.184.216.34",
       "2002:7f00:0001::1",
       "2002:a9fe:a9fe::1",
+      "2002:5db8:d822::1", // 6to4 leads to a relay, whatever it embeds
       "2002:0a00:0001::1",
       "2001:0000:4136:e378:8000:63bf:80ff:fffe", // Teredo client = ~80ff:fffe = 127.0.0.1
       "2001:0000:0a00:0001:8000:63bf:a247:27dd", // Teredo server = 10.0.0.1
@@ -706,7 +705,6 @@ describe("HostEgressBroker", () => {
       "2606:2800:220:1:248:1893:25c8:1946",
       "0:0:0:0:0:ffff:5db8:d822", // ::ffff:93.184.216.34
       "64:ff9b::93.184.216.34",
-      "2002:5db8:d822::1",
     ];
     for (const addr of mustAllowPublic) {
       expect(isPrivateOrReservedIp(addr)).toBe(false);

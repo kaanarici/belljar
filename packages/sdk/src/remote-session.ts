@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: Apache-2.0
+// A session whose browser runs on a daemon.
+import { randomUUID } from "node:crypto";
+import { debuglog } from "node:util";
+import type * as Contracts from "@belljar/contracts";
+import {
+  attachSnapshotHelpers,
+  createEmptyResourceByteMap,
+  EgressRefusedError,
+  HTTP_V1_ROUTES,
+  isPlainObject,
+  saveAtomically,
+  streamWatch,
+} from "@belljar/contracts";
+import type * as Runtime from "@belljar/runtime";
+import { RecordingExportError, signPreparedReceiptEvidence, toWebMcpTools } from "@belljar/runtime";
+import type * as Backend from "./backend.ts";
+import { type DownloadTraceOptions, RemoteFiles } from "./remote-files.ts";
+import {
+  RemoteHttpError,
+  type RemoteRequest,
+  type RemoteServer,
+  UnsupportedRemoteOperationError,
+} from "./remote-http.ts";
+
+/** As many as a daemon keeps. */
+const MAX_KEPT = 2_000;
+/** A connection that dies may get a request sent twice. These must not happen twice. */
+const ONCE: ReadonlySet<Contracts.OpName> = new Set([
+  "goto",
+  "snapshot",
+  "act",
+  "run",
+  "tabOpen",
+  "tabSwitch",
+  "tabClose",
+  "setDialogPolicy",
+  "handoffPause",
+  "handoffResume",
+  "handoffCancel",
+  "handoffImport",
+]);
+
+const refused = (operation: string) => async (): Promise<never> => {
+  throw new UnsupportedRemoteOperationError(operation);
+};
+
+/** Without what cannot be sent. */
+function wireOptions<T extends { signal?: AbortSignal }>({ signal: _, ...rest }: T = {} as T) {
+  return Object.keys(rest).length ? rest : undefined;
+}
+
+type Issue = Extract<Contracts.ControlRequest, { op: "issue" }>;
+type LiveScope = { scope: "live_view" };
+
+export interface RemoteSessionState {
+  readonly handle: string;
+  readonly ready: NonNullable<Contracts.LeaseStatus["ready"]>;
+  readonly attached: Contracts.ControlAttachReply;
+  /** The caller's own, when the daemon did not choose one. */
+  readonly renderProfile?: Contracts.RenderProfile;
+}
+
+export class RemoteSession implements Backend.SessionBackend {
+  readonly isRemote = true;
+  readonly downloadDirectory = null;
+  readonly handle: string;
+  readonly lease: Contracts.ReadyWire;
+  readonly readiness: Contracts.ReadinessReceipt;
+  readonly persona?: Contracts.ResolvedPersona;
+  readonly humanize?: boolean | Contracts.HumanizeOptions;
+  readonly renderProfile?: Contracts.RenderProfile;
+  readonly capability: Contracts.ControlCapability;
+  readonly secrets?: Backend.SessionSecrets;
+  readonly #files: RemoteFiles;
+  readonly #access: Required<Pick<RemoteRequest, "token" | "lease">>;
+  #meta: Contracts.SessionMetaDelta;
+  #evidence: Contracts.SessionEvidence = {
+    next: { actions: 0, network: 0, exchanges: 0 },
+    actions: [],
+    network: [],
+    exchanges: [],
+    bytesByResourceType: createEmptyResourceByteMap(),
+    terminalOutcome: "ok",
+  };
+  /** A trace recording being started: what runs before it is on would be missing from it. */
+  #starting?: Promise<unknown>;
+  #hasOneShotDialog = false;
+
+  constructor(
+    private readonly server: RemoteServer,
+    { handle, ready, attached, renderProfile }: RemoteSessionState,
+  ) {
+    const { grant, meta, secretsSupported } = attached;
+    this.handle = handle;
+    this.lease = ready.lease;
+    this.readiness = ready.receipt;
+    this.persona = ready.persona;
+    this.humanize = ready.humanize;
+    this.renderProfile = ready.persona?.renderProfile ?? renderProfile;
+    this.capability = grant.capability;
+    this.#meta = meta;
+    this.#access = {
+      token: grant.token,
+      lease: { leaseId: ready.lease.leaseId, generation: grant.generation },
+    };
+    this.#files = new RemoteFiles(server, handle, this.#access);
+    if (secretsSupported) this.secrets = this.#secrets();
+  }
+
+  #send(rest: string, request?: RemoteRequest): Promise<Response> {
+    return this.server.send(`${HTTP_V1_ROUTES.lease(this.handle)}${rest}`, { ...this.#access, ...request });
+  }
+  async #json<T>(rest: string, request?: RemoteRequest): Promise<T> {
+    return (await (await this.#send(rest, request)).json()) as T;
+  }
+
+  async #call<K extends Contracts.OpName>(
+    op: K,
+    args: Contracts.OpMap[K]["args"],
+    idempotencyKey: string | undefined = ONCE.has(op) ? randomUUID() : undefined,
+  ): Promise<Contracts.OpMap[K]["result"]> {
+    const starting = this.#starting;
+    try {
+      await starting;
+    } finally {
+      if (this.#starting === starting) this.#starting = undefined;
+    }
+    const { value, meta, evidence } = await this.#json<Contracts.OpReply<K>>("/ops", {
+      method: "POST",
+      headers: idempotencyKey ? { "idempotency-key": idempotencyKey } : {},
+      json: { op, args, since: this.#evidence.next },
+    });
+    if (meta.seq >= this.#meta.seq) this.#meta = meta;
+    if (evidence) this.#learn(evidence);
+    return value;
+  }
+
+  /** Adds what is new. Two operations at once are answered in either order and may tell the same. */
+  #learn(told: Contracts.SessionEvidence): void {
+    const known = this.#evidence;
+    const merged = <K extends "actions" | "network" | "exchanges">(list: K) => {
+      const isKnown = known.next[list] - (told.next[list] - told[list].length);
+      return [...known[list], ...told[list].slice(Math.max(0, isKnown))].slice(-MAX_KEPT);
+    };
+    const isNewer = told.next.actions >= known.next.actions && told.next.network >= known.next.network;
+    this.#evidence = {
+      ...(isNewer ? told : known),
+      next: {
+        actions: Math.max(known.next.actions, told.next.actions),
+        network: Math.max(known.next.network, told.next.network),
+        exchanges: Math.max(known.next.exchanges, told.next.exchanges),
+      },
+      actions: merged("actions") as Contracts.ActionReceipt[],
+      network: merged("network") as Contracts.NetworkReceipt[],
+      exchanges: merged("exchanges") as Contracts.CapturedApiExchange[],
+    };
+  }
+
+  // The page
+
+  goto = (url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> =>
+    this.#call("goto", { url, options: wireOptions(options) });
+  async snapshot(
+    options: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput = {},
+  ): Promise<Contracts.PageSnapshot> {
+    return attachSnapshotHelpers(await this.#call("snapshot", wireOptions(options) ?? {}));
+  }
+  watchPoll = (options: Contracts.WatchCatalogInput = {}): Promise<Contracts.WatchCatalogResult> =>
+    this.#call("watch", options);
+  watch = (options?: Contracts.WatchOptions): AsyncGenerator<Contracts.WatchEvent, void, void> =>
+    streamWatch(this.watchPoll, options);
+  async act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
+    this.#hasOneShotDialog = false;
+    const receipt = await this.#call("act", { step, options: wireOptions(options) }, options?.idempotencyKey);
+    if (receipt.snapshot) receipt.snapshot = attachSnapshotHelpers(receipt.snapshot);
+    return receipt;
+  }
+  async run(
+    steps: readonly Contracts.ActionStep[],
+    options?: Contracts.BatchRunOptions,
+  ): Promise<Contracts.BatchActionReceipt> {
+    this.#hasOneShotDialog = false;
+    const receipt = await this.#call(
+      "run",
+      { steps, options: wireOptions(options) },
+      options?.idempotencyKey,
+    );
+    if (receipt.snapshot) receipt.snapshot = attachSnapshotHelpers(receipt.snapshot);
+    return receipt;
+  }
+  async screenshot(): Promise<Uint8Array> {
+    return new Uint8Array(Buffer.from((await this.#call("controlScreenshot", {})).base64, "base64"));
+  }
+  pdf = (options: Contracts.PdfOptions = {}): Promise<Contracts.PdfResult> =>
+    this.#call("controlPdf", options);
+
+  dialogs = (): Promise<Contracts.JavaScriptDialogEvent[]> => this.#call("dialogs", {});
+  async setDialogPolicy(
+    policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
+  ): Promise<void> {
+    if (typeof policy === "function") throw new UnsupportedRemoteOperationError("setDialogPolicy(handler)");
+    await this.#call("setDialogPolicy", { policy });
+    this.#hasOneShotDialog = isPlainObject(policy) && policy.accept === true && policy.once === true;
+  }
+  async dropOneShotDialog(): Promise<void> {
+    if (this.#hasOneShotDialog) await this.setDialogPolicy("dismiss");
+  }
+
+  tabs = (): Promise<Contracts.TabInfo[]> => this.#call("tabList", {});
+  async openTab(url?: string): Promise<Contracts.TabInfo> {
+    try {
+      return await this.#call("tabOpen", { url });
+    } catch (error) {
+      if (!url || !(error instanceof RemoteHttpError) || error.code !== "egress_refused") throw error;
+      throw new EgressRefusedError(url, error.reason ?? "origin_not_allowed");
+    }
+  }
+  switchTab = (targetId: string): Promise<Contracts.TabInfo> => this.#call("tabSwitch", { targetId });
+  async closeTab(targetId: string): Promise<void> {
+    await this.#call("tabClose", { targetId });
+  }
+
+  // What happened
+
+  receipts = (): Contracts.NetworkReceipt[] => [...this.#evidence.network];
+  apiExchanges = (): Contracts.CapturedApiExchange[] => [...this.#evidence.exchanges];
+  egressMeteringStats = (): Contracts.EgressMeteringStats | null => {
+    const { egressMeteringStats } = this.#evidence;
+    return egressMeteringStats ? structuredClone(egressMeteringStats) : null;
+  };
+  async exportApiSpec(): Promise<Contracts.ExportedApiSpec> {
+    const spec = await this.#call("exportApiSpec", {});
+    return { ...spec, toWebMcpTools: () => toWebMcpTools(spec) };
+  }
+  /** Signed here: neither the key nor the caller's records are sent. */
+  async issueSignedReceipt({
+    includeRecording,
+    settleTimeoutMs,
+    ...signing
+  }: Runtime.IssueReceiptOptions): Promise<Contracts.SignedEvidenceReceipt> {
+    const evidence = await this.#call("prepareReceipt", { includeRecording, settleTimeoutMs });
+    return signPreparedReceiptEvidence(evidence, signing);
+  }
+
+  get latestSnapshotId(): number {
+    return this.#meta.latestSnapshotId;
+  }
+
+  // People
+
+  get humanInteractionSeq(): number {
+    return this.#meta.humanInteractionSeq;
+  }
+  detectHandoff = (): Promise<Contracts.HandoffDetection> => this.#call("handoffDetect", {});
+  handoff(): Backend.SessionHandoff {
+    const state = () => this.#meta.handoffState;
+    return {
+      get state() {
+        return state();
+      },
+      events: () => [...(this.#meta.recentHandoffEvents ?? [])],
+      detect: this.detectHandoff,
+      exportState: () => this.#call("handoffExport", {}),
+      importState: async (state) => {
+        await this.#call("handoffImport", { state });
+      },
+      pause: (reason = "manual", { review } = {}) => this.#call("handoffPause", { reason, review }),
+      resume: (updatedState, { reviewed } = {}) => this.#call("handoffResume", { updatedState, reviewed }),
+      cancel: () => this.#call("handoffCancel", {}),
+    };
+  }
+
+  /** A token for something that lasts, and how to take it back. */
+  async #issue<R extends Issue>(request: R) {
+    const { grant, endpoint } = await this.#json<Contracts.ControlIssueReply>("/control", {
+      method: "POST",
+      headers: { "idempotency-key": randomUUID() },
+      json: request,
+    });
+    let isClosed = false;
+    return {
+      grant,
+      endpoint: endpoint as R extends LiveScope
+        ? Extract<Contracts.ControlEndpoint, LiveScope>
+        : Exclude<Contracts.ControlEndpoint, LiveScope>,
+      isClosed: () => isClosed,
+      close: async () => {
+        const json: Contracts.ControlRequest = { op: "revoke", grantId: grant.grantId };
+        if (!isClosed) await this.#send("/control", { method: "POST", json });
+        isClosed = true;
+      },
+    };
+  }
+
+  async openCdpEndpoint({
+    role = "owner",
+    ttlMs,
+    compatibility = "quiet",
+  }: Backend.OpenCdpEndpointOptions): Promise<Backend.CdpBridgeEndpoint> {
+    const { grant, endpoint, isClosed, close } = await this.#issue(
+      role === "owner"
+        ? { op: "issue", scope: "cdp_owner", ttlMs, compatibility }
+        : { op: "issue", scope: "cdp_observer", ttlMs },
+    );
+    const wsUrl = `${this.server.origin.replace(/^http/, "ws")}${endpoint.wsPath}`;
+    return {
+      role,
+      compatibility,
+      httpUrl: `${this.server.origin}${endpoint.discoveryPath}`,
+      wsUrl,
+      wsEndpoint: wsUrl,
+      headers: { Authorization: `Bearer ${grant.token}` },
+      token: grant.token,
+      expiresAtMs: grant.expiresAtMs,
+      get isClosed() {
+        return isClosed();
+      },
+      close,
+    };
+  }
+
+  async openLiveView({
+    mode = "watch",
+    ttlMs,
+    fps,
+  }: Backend.OpenLiveViewOptions): Promise<Backend.LiveViewEndpoint> {
+    const { grant, endpoint, isClosed, close } = await this.#issue({
+      op: "issue",
+      scope: "live_view",
+      mode,
+      ttlMs,
+      fps,
+    });
+    const { origin } = new URL(endpoint.url);
+    return {
+      mode,
+      url: `${endpoint.url}#token=${encodeURIComponent(grant.token)}`,
+      streamUrl: `${origin}${endpoint.streamPath}`,
+      frameUrl: `${origin}${endpoint.framePath}`,
+      inputUrl: `${origin}${endpoint.inputPath}`,
+      token: grant.token,
+      expiresAtMs: grant.expiresAtMs,
+      get isClosed() {
+        return isClosed();
+      },
+      close,
+    };
+  }
+
+  // Files
+
+  enableDownloads = async (): Promise<null> => null;
+  downloads = (): Contracts.DownloadReceipt[] => [];
+  listDownloads = (): Promise<Contracts.LeaseDownloadEntry[]> => this.#files.downloads();
+  downloadFile = (filename: string, destPath?: string): Promise<Contracts.DownloadedFile> =>
+    this.#files.download(filename, destPath);
+  uploadFile = (filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt> =>
+    this.#files.upload(filename, source);
+
+  // Recordings
+
+  listTraces = (): Promise<Contracts.ListLeaseTracesReply> => this.#files.traces();
+  downloadTrace = (traceId: string, destPath?: string, options?: DownloadTraceOptions) =>
+    this.#files.trace(traceId, destPath, options);
+
+  /** The daemon records and signs. */
+  startTraceRecording({ redact, ...options }: Runtime.SessionTraceOptions = {}): Runtime.SessionTraceHandle {
+    if (redact)
+      throw new Error("A redact callback works only on local recordings: the daemon redacts secrets");
+    const starting = this.#json<Contracts.StartLeaseTraceReply>("/traces/start", {
+      method: "POST",
+      json: options,
+    });
+    let started = { traceId: options.traceId ?? "", startedAtMs: Date.now(), droppedExchanges: 0 };
+    const ready = starting.then((reply) => {
+      started = { ...started, ...reply };
+    });
+    // Whoever waits for it is told: the next operation, `ready` and `stop`.
+    ready.catch((error: unknown) => debuglog("belljar")("trace: %s", String(error)));
+    this.#starting = ready;
+    return {
+      get traceId() {
+        return started.traceId;
+      },
+      get startedAtMs() {
+        return started.startedAtMs;
+      },
+      get droppedExchanges() {
+        return started.droppedExchanges;
+      },
+      ready,
+      stop: async (privateKeyPem) => {
+        if (privateKeyPem)
+          throw new Error("The daemon signs remote recordings: do not send it a private key");
+        await ready;
+        const stopped = await this.#json<Contracts.StopLeaseTraceReply>("/traces/stop", { method: "POST" });
+        const { traceId, droppedExchanges, droppedEntries, publicKeyPem } = stopped;
+        started = { ...started, traceId, droppedExchanges };
+        const { ndjson, bodySha256, entryCount } = await this.#files.trace(traceId, undefined, {
+          publicKeyPem,
+        });
+        return {
+          ndjson,
+          traceId,
+          entryCount,
+          sha256: bodySha256,
+          publicKeyPem,
+          droppedExchanges: droppedExchanges || undefined,
+          droppedEntries: droppedEntries || undefined,
+        };
+      },
+    };
+  }
+
+  #recording = (action: "" | "/start" | "/stop", options?: object): Promise<Contracts.RecordingManifest> =>
+    this.#json(`/live/recording${action}`, action ? { method: "POST", json: options ?? {} } : {});
+  startRecording = (options?: Contracts.ScreencastRecordingOptions) => this.#recording("/start", options);
+  stopRecording = () => this.#recording("/stop");
+  recordingStatus = () => this.#recording("");
+  async exportRecordingVideo(
+    destPath: string,
+    { tabId }: Contracts.RecordingVideoOptions = {},
+  ): Promise<Contracts.RecordingVideoExport> {
+    const query = tabId ? `?tab=${encodeURIComponent(tabId)}` : "";
+    const { headers, body } = await this.#send(`/live/recording/export${query}`);
+    const about = headers.get("x-belljar-recording");
+    if (!about || !body || headers.get("content-type") !== "video/mp4") {
+      await body?.cancel();
+      throw new RecordingExportError("recording_export_invalid", "The answer is not a recording");
+    }
+    const video: Contracts.RecordingVideoExport = JSON.parse(about);
+    const { bytes } = await saveAtomically(destPath, body, Number.POSITIVE_INFINITY);
+    return { ...video, path: destPath, bytes };
+  }
+
+  // The rest
+
+  #secrets(): Backend.SessionSecrets {
+    return {
+      register: (name, value, { principalId: _, ...scope }) =>
+        this.#json("/secrets", { method: "POST", json: { ...scope, name, value } }),
+      list: async () => [...(await this.#json<Contracts.ListLeaseSecretsReply>("/secrets")).secrets],
+      delete: async (name) => {
+        const path = `/secrets/${encodeURIComponent(name)}`;
+        return (await this.#json<Contracts.DeleteLeaseSecretReply>(path, { method: "DELETE" })).deleted;
+      },
+    };
+  }
+  rotateProxy = (request: Contracts.RotateProxyRequest): Promise<Contracts.RotateProxyReply> =>
+    this.#json("/proxy", { method: "POST", json: request });
+  setRequestHook = refused("setRequestHook");
+  cookieHeader = refused("cookieHeader");
+  waitForDownload = refused("waitForDownload");
+  captureProfileData = refused("captureProfileData");
+  exportRecording(): never {
+    throw new UnsupportedRemoteOperationError("exportRecording");
+  }
+
+  /** By the API key: a session's own grant may not end it. */
+  end(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
+    const isOurs = reason === "deadline_expired" || reason === "egress_violation";
+    const query = `?reason=${isOurs ? "client_ended" : reason}`;
+    return this.#json(query, { method: "DELETE", token: undefined });
+  }
+}

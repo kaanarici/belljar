@@ -81,7 +81,7 @@ describe("enablePdfViewer toggle (real Chrome)", () => {
       nodeId: "node-pdf-viewer",
       hostname: "127.0.0.1",
       port: 0,
-      localProviderOptions: { warmPoolSize: 0, maxConcurrent: 1 },
+      local: { warmPoolSize: 0, maxConcurrent: 1 },
       apiKeys: [
         {
           keyId: "k-pdf-viewer",

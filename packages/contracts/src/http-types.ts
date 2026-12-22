@@ -41,7 +41,7 @@ export const WIRE_LIMITS = {
   SCRIPT_MAX_RESULT_BYTES: 256 * 1024,
   /** One streamed `application/octet-stream` upload (daemon, FleetRouter, SDK, CLI and MCP). */
   MAX_UPLOAD_BYTES: 100 * 1024 * 1024,
-  /** One legacy JSON `{ filename, contentBase64 }` upload, before base64. */
+  /** One JSON `{ filename, contentBase64 }` upload, before base64. */
   MAX_JSON_UPLOAD_BYTES: 10 * 1024 * 1024,
   /** Per-lease upload quota so one full-capability holder cannot fill the host disk. */
   MAX_LEASE_UPLOAD_TOTAL_BYTES: 250 * 1024 * 1024,
@@ -62,7 +62,6 @@ export const HTTP_V1_ROUTES = {
   metrics: "/metrics",
   adminDrain: "/v1/admin/drain",
   audit: "/v1/audit",
-  auditExport: "/v1/audit/export",
   version: "/v1/version",
   health: "/v1/health",
   capacity: "/v1/capacity",
@@ -128,7 +127,13 @@ export type WireErrorCode =
   | "unsupported_remote_operation"
   | "egress_refused"
   | "internal_error"
-  | "service_unavailable";
+  | "service_unavailable"
+  | "quota_exceeded"
+  | "fetch_failed"
+  | "graduated_read_not_found"
+  | "graduated_read_conflict"
+  | "graduated_read_quarantined"
+  | "graduated_read_upstream_failed";
 
 export interface WireErrorBody {
   error: {
@@ -137,21 +142,19 @@ export interface WireErrorBody {
     retryable?: boolean;
     retryAfterMs?: number;
     requestId: string;
-    traceId?: string;
   };
 }
 
 export type CreateLeaseEgress = Pick<
   EgressPolicy,
   | "allowedOrigins"
+  | "allowLoopbackOrigins"
   | "allowPublicInternet"
   | "followOffsiteRedirects"
   | "stripResourceTypes"
   | "maxBytes"
   | "readOnly"
-> & {
-  allowLoopbackOrigins?: string[];
-};
+>;
 
 export interface CreateLease extends Render.SessionStealthOptions {
   labels?: Record<string, string>;
@@ -161,6 +164,10 @@ export interface CreateLease extends Render.SessionStealthOptions {
   /** Chrome's built-in PDF viewer (default true). False downloads direct PDF navigations while keeping the daemon's default render profile. */
   enablePdfViewer?: boolean;
   egress?: CreateLeaseEgress;
+  /** One of the caller's saved profiles; its cookies and storage are there before the first page. */
+  profileId?: string;
+  /** Must be the origins the profile was saved for. */
+  profileAllowedOrigins?: string[];
   /** Persistent cross-run workspace to mount (`[a-z0-9][a-z0-9._-]{0,63}`). */
   workspaceId?: string;
   /** Uploaded confined MV3 extension IDs to load for this session (max 8). */
@@ -349,35 +356,24 @@ export interface HandoffResumeResult {
 
 export type SnapshotWire = Runtime.SnapshotCatalogResult;
 
-export interface ControlStateView {
-  networkReceipts: Types.NetworkReceipt[];
-  bytesByResourceType: Record<ResourceType, number>;
-  egressMeteringStats?: EgressMeteringStats;
-  lastMainDocumentStatus?: number;
-  flightTrace: Types.FlightTrace;
-  apiExchanges?: SessionState.CapturedApiExchange[];
-  truncated?: boolean;
-}
-
-/** Evidence list lengths a client already holds; lets the daemon reply with only the new tail. */
-export interface ControlStateCursor {
+/** How many entries of each list a client has seen. */
+export interface EvidenceCursor {
   actions: number;
-  networkReceipts: number;
-  flightNetwork: number;
-  apiExchanges: number;
+  network: number;
+  exchanges: number;
 }
 
-/** Evidence appended since `base`; clients splice it onto a view whose lengths equal `base`. */
-export interface ControlStateDelta {
-  base: ControlStateCursor;
+/** What a session did since a cursor. Each list ends at `next`, so a client can tell what it already has. */
+export interface SessionEvidence {
+  next: EvidenceCursor;
   actions: Types.ActionReceipt[];
-  networkReceipts: Types.NetworkReceipt[];
-  flightNetwork: Types.NetworkReceipt[];
-  apiExchanges?: SessionState.CapturedApiExchange[];
+  network: Types.NetworkReceipt[];
+  exchanges: SessionState.CapturedApiExchange[];
   bytesByResourceType: Record<ResourceType, number>;
   egressMeteringStats?: EgressMeteringStats;
   lastMainDocumentStatus?: number;
   terminalOutcome: Types.TerminalOutcome;
+  /** There was too much to send, so the oldest entries were left out. */
   truncated?: boolean;
 }
 
@@ -410,7 +406,7 @@ export interface OpMap {
   controlQueryText: Rpc<{ selector: string }, string | null>;
   controlScreenshot: Rpc<Record<string, never>, { base64: string }>;
   controlPdf: Rpc<PdfOptions, PdfResult>;
-  controlTrace: Rpc<Record<string, never>, ControlStateView>;
+  controlTrace: Rpc<Record<string, never>, SessionEvidence>;
   tabList: Rpc<Record<string, never>, TabInfo[]>;
   tabOpen: Rpc<{ url?: string }, TabInfo>;
   tabSwitch: Rpc<{ targetId: string }, TabInfo>;
@@ -422,14 +418,14 @@ export interface OpMap {
 export type OpName = keyof OpMap;
 
 export type OpRequest<K extends OpName = OpName> = {
-  [P in K]: { op: P; args: OpMap[P]["args"]; stateCursor?: ControlStateCursor };
+  /** With `since`, the reply says what happened from there on. */
+  [P in K]: { op: P; args: OpMap[P]["args"]; since?: EvidenceCursor };
 }[K];
 
 export interface OpReply<K extends OpName = OpName> {
   value: OpMap[K]["result"];
   meta: SessionMetaDelta;
-  stateView?: ControlStateView;
-  stateDelta?: ControlStateDelta;
+  evidence?: SessionEvidence;
 }
 
 export type NodeLifecycleState = "healthy" | "not_ready" | "draining" | "shutting_down";
@@ -462,10 +458,4 @@ export interface HostBackend {
   stopRefill(): void;
   evictRetired?(olderThanMs?: number, maxRetained?: number): number;
   close(): Promise<void>;
-}
-
-export type HealthState = "starting" | "accepting" | "draining" | "unhealthy";
-
-export interface HealthReply {
-  state: HealthState;
 }

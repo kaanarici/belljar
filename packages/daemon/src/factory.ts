@@ -1,344 +1,193 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { randomUUID } from "node:crypto";
-import { accessSync, constants as fsConstants } from "node:fs";
-import { availableParallelism, totalmem } from "node:os";
+import { accessSync, constants } from "node:fs";
 import { debuglog } from "node:util";
 import {
-  type AccessAuditLog,
   type ArtifactStore,
+  AUDIT_TABLES,
+  AuditLog,
+  closeDb,
+  type Db,
+  GraduatedReads,
   HostAdmissionController,
   type HostAdmissionOptions,
+  openDb,
   parsePemCertificates,
-  type RenderProfile,
-  type WebhookOptions,
+  READ_TABLES,
+  SqlReads,
+  WEBHOOK_TABLES,
+  Webhooks,
 } from "@belljar/contracts";
-import type { AuditService } from "@belljar/contracts/audit";
-import type { ControlStore } from "@belljar/contracts/control-store";
-import { LocalLeaseProvider, type LocalLeaseProviderOptions, sweepStaleExtensionDirs } from "@belljar/engine";
+import { LocalLeaseProvider, type LocalLeaseProviderOptions } from "@belljar/engine";
 import { sweepOrphanedSessionDirsOnce } from "@belljar/engine/internal";
-import { type EncryptedProfileStore, sweepStaleRecordingDirs } from "@belljar/runtime";
+import { EncryptedProfileStore } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
-import type { DaemonApiKeyConfig } from "./actor-policy.ts";
-import { wireDaemonAudit } from "./audit-wiring.ts";
-import { DaemonAuthStore, type RouterServiceTokenConfig } from "./auth.ts";
-import type { DaemonGraduatedReadStore } from "./graduated-reads.ts";
-import { createDaemonHttpServer } from "./http.ts";
-import type { DaemonHttpServer } from "./http-request.ts";
-import { DaemonJournal } from "./journal.ts";
-import { type DaemonHostBackend, DaemonLeaseManager } from "./leases.ts";
+import type { DaemonCredentials } from "./auth.ts";
+import { type DaemonServer, type HttpOptions, serveDaemon } from "./http.ts";
+import { JOURNAL_TABLES, Journal } from "./journal.ts";
+import { type DaemonBackend, LeaseManager } from "./leases.ts";
+import { hostSize } from "./options.ts";
+import { artifactProfiles } from "./profiles.ts";
 
-export type DaemonBackendKind = "local" | "firecracker";
+const log = (error: unknown) => debuglog("belljar")("daemon: %s", String(error));
 
-export interface CreateDaemonOptions extends WebhookOptions {
-  nodeId?: string;
-  bootId?: string;
-  hostname?: string;
-  port?: number;
-  publicOrigin?: string;
-  backend?: DaemonBackendKind;
-  localProviderOptions?: LocalLeaseProviderOptions;
-  firecrackerProviderOptions?: FirecrackerLeaseProviderOptions;
-  customBackend?: DaemonHostBackend;
-  apiKeys: readonly DaemonApiKeyConfig[];
-  routerServiceTokens?: readonly (string | RouterServiceTokenConfig)[];
-  capacityReaderKeys?: readonly string[];
-  adminTokens?: readonly string[];
-  journalDbPath?: string;
-  defaultRenderProfile?: RenderProfile;
-  drainGraceMs?: number;
-  idleShutdownMs?: number;
-  onIdleShutdown?: () => void;
-  asyncReap?: boolean;
-  maxConcurrentReaps?: number;
-  maxReapQueueDepth?: number;
-  /** Overrides host admission sizing; unset fields fall back to env, then the real host (`os.totalmem()`, `os.availableParallelism()`). */
-  admission?: HostAdmissionOptions;
-  /** Enables `profileId` on create and `POST /v1/leases/:id/profile/save`, bound to each lease's principal. */
-  profileStore?: EncryptedProfileStore;
-  /** Archives downloads at lease close and serves `/v1/workspaces` and `CreateLease.workspaceId`. */
-  artifactStore?: ArtifactStore;
-  handleSignals?: boolean;
-  onSignalExit?: () => void;
-  /** I06 access-denial logger; when omitted, denials are bridged into the node's `AuditService`. */
-  auditLog?: AccessAuditLog;
-  /**
-   * The node's audit log (`GET /v1/audit`, lifecycle events, SIEM). Flushed but not closed by `close()`.
-   * When omitted an in-memory one is created (with `artifactStore` for export) and closed with the server.
-   */
-  auditService?: AuditService;
-  /**
-   * Durable webhooks, delivery queue and DLQ, and graduated-read plans (hits, quarantine). The caller owns
-   * it: `close()` stops using it but never closes it.
-   */
-  controlStore?: ControlStore;
-  /** Pre-lease graduated-read store; one is created when omitted. */
-  graduatedReads?: DaemonGraduatedReadStore;
-  /** Lets graduated-read plans name loopback origins. Default false (403 `loopback_origin_forbidden`). */
-  allowLoopbackGraduatedReads?: boolean;
-  /** Lets `POST /v1/fetch` name loopback origins. Default false (403 `loopback_origin_forbidden`). */
-  allowLoopbackFetch?: boolean;
-  /** Lets an explicit proxy rotation name a loopback proxy host. Default false (403 `proxy_host_forbidden`). */
-  allowLoopbackProxy?: boolean;
-  /** Lets explicit proxy rotations enable remote DNS (`socks5h:` / `allowUpstreamHostnameResolution`). Default false. */
-  allowRemoteProxyDns?: boolean;
-  /** Corporate roots trusted by local leases and `POST /v1/fetch`; invalid PEM refuses to start. */
-  caBundlePem?: string | readonly string[];
-  /** Session owner and agent front wiring; see owner-process.ts and agent-front.ts. */
-  unix?: string;
-  closeAfterResponse?: boolean;
-  isBusy?: () => boolean;
-  refuseCreates?: boolean;
-  onLeaseAdmitted?: (leaseId: string) => void;
+export interface DaemonOptions
+  extends DaemonCredentials,
+    Pick<
+      HttpOptions,
+      | "hostname"
+      | "port"
+      | "unix"
+      | "publicOrigin"
+      | "idleShutdownMs"
+      | "onIdleShutdown"
+      | "owners"
+      | "allowLoopbackProxy"
+      | "allowRemoteProxyDns"
+      | "allowLoopbackFetch"
+      | "allowLoopbackGraduatedReads"
+      | "caBundlePem"
+    > {
+  readonly nodeId?: string;
+  /** What runs the browsers. Default: local Chrome. */
+  readonly backend?: DaemonBackend;
+  readonly local?: LocalLeaseProviderOptions;
+  readonly firecracker?: FirecrackerLeaseProviderOptions;
+  readonly admission?: HostAdmissionOptions;
+  /** SQLite files; in memory when left out. */
+  readonly journalDb?: string;
+  readonly auditDb?: string;
+  readonly controlDb?: string;
+  readonly artifacts?: ArtifactStore;
+  /** 32 bytes. Seals webhook secrets, and lets tenants save profiles. */
+  readonly encryptionKey?: Uint8Array;
+  readonly allowLoopbackWebhooks?: boolean;
+  readonly webhookTimeoutMs?: number;
+  readonly asyncReap?: boolean;
 }
 
-const MIB = 1024 * 1024;
-
-function positiveEnvNumber(raw: string | undefined): number | undefined {
-  const value = Number(raw?.trim());
-  return raw?.trim() && Number.isFinite(value) && value > 0 ? value : undefined;
-}
-
-/**
- * Host sizing for admission: explicit options win, then `BELLJAR_DAEMON_HOST_MEMORY_MIB` /
- * `BELLJAR_DAEMON_HOST_CORES`, then the real host. Never a fictional 64 GiB default.
- */
-export function resolveHostAdmission(
-  explicit: HostAdmissionOptions = {},
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): HostAdmissionOptions & { hostMemoryMiB: number; hostPhysicalCores: number } {
-  return {
-    ...explicit,
-    hostMemoryMiB:
-      explicit.hostMemoryMiB ??
-      positiveEnvNumber(env.BELLJAR_DAEMON_HOST_MEMORY_MIB) ??
-      Math.floor(totalmem() / MIB),
-    hostPhysicalCores:
-      explicit.hostPhysicalCores ??
-      positiveEnvNumber(env.BELLJAR_DAEMON_HOST_CORES) ??
-      Math.max(1, availableParallelism()),
-  };
-}
-
-/** Adapts either engine provider to the daemon's backend view. */
-function hostBackend(
+const asBackend = (
   provider: LocalLeaseProvider | FirecrackerLeaseProvider,
   nodeId: string,
   bootId: string,
-): DaemonHostBackend {
-  return {
-    provider,
-    status: (leaseId) => provider.getLeaseStatus(leaseId),
-    capacity: () => provider.getCapacity(nodeId, bootId),
-    admissionSnapshot: () => provider.getAdmissionSnapshot(),
-    stopRefill: () => provider.stopRefill(),
-    evictRetired: (olderThanMs, maxRetained) => provider.evictRetiredLeases(olderThanMs, maxRetained),
-    close: () => provider.close(),
-    ...(provider instanceof LocalLeaseProvider
-      ? {
-          rotateLeaseProxy: provider.rotateLeaseProxy.bind(provider),
-          getLeaseSecretVault: provider.getLeaseSecretVault.bind(provider),
-          leaseVault: provider.leaseVault.bind(provider),
-        }
-      : {}),
-  };
-}
+): DaemonBackend => ({
+  provider,
+  status: (leaseId) => provider.getLeaseStatus(leaseId),
+  capacity: () => provider.getCapacity(nodeId, bootId),
+  admissionSnapshot: () => provider.getAdmissionSnapshot(),
+  stopRefill: () => provider.stopRefill(),
+  evictRetired: () => provider.evictRetiredLeases(),
+  close: () => provider.close(),
+  ...(provider instanceof LocalLeaseProvider
+    ? {
+        rotateLeaseProxy: provider.rotateLeaseProxy.bind(provider),
+        getLeaseSecretVault: provider.getLeaseSecretVault.bind(provider),
+      }
+    : {}),
+});
 
-export function createLocalHostBackend(
-  nodeId: string,
-  bootId: string,
-  options: LocalLeaseProviderOptions = {},
-): DaemonHostBackend {
-  const provider = new LocalLeaseProvider({
-    ...options,
-    handleSignals: false,
-  });
-  return hostBackend(provider, nodeId, bootId);
-}
+const admissionFor = (...options: (HostAdmissionOptions | HostAdmissionController | undefined)[]) =>
+  options.find((given) => given instanceof HostAdmissionController) ?? Object.assign(hostSize(), ...options);
 
-export function createFirecrackerHostBackend(
-  nodeId: string,
-  bootId: string,
-  options: FirecrackerLeaseProviderOptions,
-): DaemonHostBackend {
+/** Never falls back to plain processes: whoever asked for virtual machines counts on them. */
+function firecrackerProvider(options: FirecrackerLeaseProviderOptions, admission?: HostAdmissionOptions) {
   if (!options.spawnVmm) {
-    if (process.platform !== "linux" || process.arch !== "x64") {
+    if (process.platform !== "linux" || process.arch !== "x64")
       throw new Error(
-        `Firecracker backend requires Linux x86_64 with /dev/kvm (current: ${process.platform} ${process.arch}); refusing fallback to local process backend`,
+        `Firecracker backend requires Linux x86_64 with /dev/kvm (current: ${process.platform} ${process.arch})`,
       );
-    }
-    try {
-      accessSync("/dev/kvm", fsConstants.R_OK | fsConstants.W_OK);
-    } catch {
-      throw new Error(
-        "Firecracker backend requires accessible /dev/kvm (read/write); refusing fallback to local process backend",
-      );
-    }
+    accessSync("/dev/kvm", constants.R_OK | constants.W_OK);
   }
-  const effectiveBootStrategy = options.bootStrategy ?? "cold_vm";
-  const effectiveWarmPoolSize = Math.max(
-    0,
-    options.warmVmPoolSize ?? (effectiveBootStrategy === "warm_vm_pool" ? 2 : 0),
-  );
+  const warm = Math.max(0, options.warmVmPoolSize ?? (options.bootStrategy === "warm_vm_pool" ? 2 : 0));
   const provider = new FirecrackerLeaseProvider({
+    autoRefill: warm > 0,
     ...options,
-    autoRefill: options.autoRefill ?? (effectiveBootStrategy !== "cold_vm" && effectiveWarmPoolSize > 0),
+    admission: admissionFor(admission, options.admission),
   });
   provider.verifyCohort();
-
-  if (effectiveWarmPoolSize > 0) {
-    void provider.warmup(effectiveWarmPoolSize).catch(() => {});
-  } else if (options.prewarmPageCache) {
-    void provider.ensurePageCachePrewarmed().catch(() => {});
-  }
-
-  return hostBackend(provider, nodeId, bootId);
+  const ahead =
+    warm > 0 ? provider.warmup(warm) : options.prewarmPageCache && provider.ensurePageCachePrewarmed();
+  if (ahead) ahead.catch(log);
+  return provider;
 }
 
-export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
-  sweepStaleRecordingDirs();
+function localProvider({ local = {}, admission, caBundlePem }: DaemonOptions) {
+  const { warmPoolSize = 0 } = local;
+  const refills = warmPoolSize > 2 ? { maxConcurrentRefills: warmPoolSize } : {};
+  return new LocalLeaseProvider({
+    caBundlePem,
+    ...local,
+    admission: admissionFor(refills, admission, local.admission),
+    handleSignals: false,
+  });
+}
+
+/** `ready` settles once the databases are open; until then only what needs none of them is answered. */
+export function startDaemon(options: DaemonOptions): DaemonServer & { readonly ready: Promise<void> } {
   sweepOrphanedSessionDirsOnce();
-  sweepStaleExtensionDirs();
-  const nodeId = options.nodeId ?? `node-${randomUUID().slice(0, 8)}`;
-  const bootId = options.bootId ?? `boot-${randomUUID().slice(0, 12)}`;
-  const backendKind = options.backend ?? "local";
-  const { caBundlePem } = options;
-  if (caBundlePem !== undefined) parsePemCertificates(caBundlePem);
+  const {
+    nodeId = `node-${randomUUID().slice(0, 8)}`,
+    firecracker,
+    local,
+    artifacts,
+    encryptionKey,
+  } = options;
+  const bootId = `boot-${randomUUID().slice(0, 12)}`;
+  if (options.caBundlePem) parsePemCertificates(options.caBundlePem);
+  const backend =
+    options.backend ??
+    asBackend(
+      firecracker ? firecrackerProvider(firecracker, options.admission) : localProvider(options),
+      nodeId,
+      bootId,
+    );
 
-  let backend: DaemonHostBackend;
-  if (options.customBackend) {
-    backend = options.customBackend;
-  } else if (backendKind === "firecracker") {
-    const fc = options.firecrackerProviderOptions;
-    if (!fc) {
-      throw new Error("firecracker backend requires firecrackerProviderOptions");
-    }
-    backend = createFirecrackerHostBackend(nodeId, bootId, {
-      ...fc,
-      admission:
-        fc.admission instanceof HostAdmissionController
-          ? fc.admission
-          : resolveHostAdmission({ ...options.admission, ...fc.admission }),
-    });
-  } else {
-    const local = {
-      ...(caBundlePem ? { caBundlePem } : {}),
-      ...options.localProviderOptions,
-    };
-    const warmPoolSize = local.warmPoolSize ?? 0;
-    backend = createLocalHostBackend(nodeId, bootId, {
-      ...local,
-      admission:
-        local.admission instanceof HostAdmissionController
-          ? local.admission
-          : resolveHostAdmission({
-              ...(warmPoolSize > 2 ? { maxConcurrentRefills: warmPoolSize } : {}),
-              ...options.admission,
-              ...local.admission,
-            }),
-    });
-  }
-
-  const auth = new DaemonAuthStore({
-    apiKeys: options.apiKeys,
-    ...(options.routerServiceTokens ? { routerServiceTokens: options.routerServiceTokens } : {}),
-    ...(options.capacityReaderKeys ? { capacityReaderKeys: options.capacityReaderKeys } : {}),
-    ...(options.adminTokens ? { adminTokens: options.adminTokens } : {}),
+  const databases: Promise<Db>[] = [];
+  const open = (location = ":memory:", tables: readonly string[] = []) => {
+    const db = openDb(location, tables);
+    // Whoever needs it is told; a daemon nobody asks anything of must not die of it.
+    db.catch(log);
+    databases.push(db);
+    return db;
+  };
+  const audit = new AuditLog(open(options.auditDb, AUDIT_TABLES), nodeId);
+  const control = open(options.controlDb, [...WEBHOOK_TABLES, ...READ_TABLES]);
+  const webhooks = new Webhooks(control, {
+    allowLoopback: options.allowLoopbackWebhooks,
+    timeoutMs: options.webhookTimeoutMs,
+    encryptionKey,
+    audit,
   });
-  const journal = new DaemonJournal({
-    bootId,
-    ...(options.journalDbPath ? { dbPath: options.journalDbPath } : {}),
-  });
-  const audit = wireDaemonAudit({
-    nodeId,
-    ...(options.auditService ? { service: options.auditService } : {}),
-    ...(options.auditLog ? { auditLog: options.auditLog } : {}),
-    ...(options.artifactStore ? { artifactStore: options.artifactStore } : {}),
-  });
-  const defaultUpstreamProxy =
-    backendKind === "firecracker"
-      ? options.firecrackerProviderOptions?.upstreamProxy
-      : options.localProviderOptions?.upstreamProxy;
-  const defaultFallbackUpstreamProxies =
-    backendKind === "firecracker" ? undefined : options.localProviderOptions?.fallbackUpstreamProxies;
-  const manager = new DaemonLeaseManager({
+  const storage = artifacts && artifactProfiles(artifacts);
+  const profiles = encryptionKey && new EncryptedProfileStore({ masterKey: encryptionKey, storage });
+  const upstreamProxy = (firecracker ?? local)?.upstreamProxy;
+  const manager = new LeaseManager({
     nodeId,
     bootId,
     backend,
-    auth,
-    journal,
-    allowLoopbackWebhooks: options.allowLoopbackWebhooks,
-    webhookTimeoutMs: options.webhookTimeoutMs,
-    ...(options.controlStore ? { controlStore: options.controlStore } : {}),
-    ...(options.claimOwner ? { claimOwner: options.claimOwner } : {}),
-    ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
-    ...(options.retryBackoffMs !== undefined ? { retryBackoffMs: options.retryBackoffMs } : {}),
-    ...(options.dlqPollIntervalMs !== undefined ? { dlqPollIntervalMs: options.dlqPollIntervalMs } : {}),
-    ...(options.defaultRenderProfile ? { defaultRenderProfile: options.defaultRenderProfile } : {}),
-    ...(defaultUpstreamProxy ? { defaultUpstreamProxy } : {}),
-    ...(defaultFallbackUpstreamProxies?.length ? { defaultFallbackUpstreamProxies } : {}),
-    ...(options.drainGraceMs !== undefined ? { drainGraceMs: options.drainGraceMs } : {}),
-    ...(options.asyncReap !== undefined ? { asyncReap: options.asyncReap } : {}),
-    ...(options.maxConcurrentReaps !== undefined ? { maxConcurrentReaps: options.maxConcurrentReaps } : {}),
-    ...(options.maxReapQueueDepth !== undefined ? { maxReapQueueDepth: options.maxReapQueueDepth } : {}),
-    ...(options.profileStore ? { profileStore: options.profileStore } : {}),
-    ...(options.artifactStore ? { artifactStore: options.artifactStore } : {}),
-    ...(options.onLeaseAdmitted ? { onLeaseAdmitted: options.onLeaseAdmitted } : {}),
-    ...(options.onMutation ? { onMutation: options.onMutation } : {}),
-    ...(options.allowLoopbackProxy ? { allowLoopbackProxy: true } : {}),
-    ...(options.allowRemoteProxyDns ? { allowRemoteProxyDns: true } : {}),
-    ...(caBundlePem ? { caBundlePem } : {}),
-    audit: audit.audit,
-  });
-  // Registry routes and `emit()` read the store directly; hydration only resumes due deliveries early.
-  if (options.controlStore)
-    void manager.webhooks
-      .hydrate()
-      .catch((error: unknown) => debuglog("belljar")("webhooks: hydrate failed: %s", String(error)));
-
-  const server = createDaemonHttpServer({
-    ...(options.hostname ? { hostname: options.hostname } : {}),
-    ...(options.port !== undefined ? { port: options.port } : {}),
-    ...(options.publicOrigin ? { publicOrigin: options.publicOrigin } : {}),
-    manager,
-    auth,
-    auditLog: audit.auditLog,
-    auditService: audit.audit.service,
+    journal: new Journal(open(options.journalDb, JOURNAL_TABLES), bootId),
     audit,
-    ...(options.idleShutdownMs !== undefined ? { idleShutdownMs: options.idleShutdownMs } : {}),
-    ...(options.onIdleShutdown ? { onIdleShutdown: options.onIdleShutdown } : {}),
-    ...(options.graduatedReads ? { graduatedReads: options.graduatedReads } : {}),
-    ...(options.controlStore ? { controlStore: options.controlStore } : {}),
-    ...(options.profileStore ? { profileStore: options.profileStore } : {}),
-    allowLoopbackGraduatedReads: options.allowLoopbackGraduatedReads === true,
-    allowLoopbackFetch: options.allowLoopbackFetch === true,
-    ...(options.unix ? { unix: options.unix } : {}),
-    ...(options.closeAfterResponse ? { closeAfterResponse: true } : {}),
-    ...(options.isBusy ? { isBusy: options.isBusy } : {}),
-    ...(options.refuseCreates ? { refuseCreates: true } : {}),
+    webhooks,
+    artifacts,
+    profiles,
+    upstreamProxy,
+    asyncReap: options.asyncReap,
   });
-
-  if (options.handleSignals) {
-    const onSig = () => {
-      void server.drain(options.drainGraceMs ?? 30_000).then(
-        (result) => {
-          if (options.onSignalExit) {
-            options.onSignalExit();
-          } else {
-            process.exit(result.ok ? 0 : 1);
-          }
-        },
-        () => {
-          if (options.onSignalExit) {
-            options.onSignalExit();
-          } else {
-            process.exit(1);
-          }
-        },
-      );
-    };
-    process.once("SIGTERM", onSig);
-    process.once("SIGINT", onSig);
-  }
-
-  return server;
+  const server = serveDaemon({
+    ...options,
+    credentials: options,
+    manager,
+    audit,
+    reads: new GraduatedReads(new SqlReads(control)),
+    profiles,
+    upstreamProxy,
+    fallbackUpstreamProxies: local?.fallbackUpstreamProxies,
+    async onClosed() {
+      await webhooks.close();
+      await audit.flush();
+      for (const db of databases) await db.then(closeDb).catch(log);
+    },
+  });
+  return { ...server, ready: Promise.all(databases).then(() => {}) };
 }

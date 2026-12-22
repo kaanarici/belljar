@@ -7,7 +7,6 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
-  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -23,7 +22,6 @@ import {
   isProcessGroupAlive,
   type ProcessGroupMember,
 } from "@belljar/engine";
-import { LOCAL_DAEMON_SPEC } from "./local-daemon-gen.ts";
 
 export interface DoctorCheck {
   name: string;
@@ -36,7 +34,6 @@ export interface DoctorCheck {
 
 const DEFAULT_NETNS_HELPER_SOCKET = "/run/belljar/netns-helper.sock";
 const STATE_PROBE_BYTES = 4_096;
-const OWNER_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
 const SANDBOX_DISABLE_FLAGS = [
   "--no-sandbox",
   "--disable-setuid-sandbox",
@@ -54,100 +51,6 @@ function passCheck(name: string, detail: string, t0: number): DoctorCheck {
 
 function failCheck(name: string, reason: string, detail: string, hint: string, t0: number): DoctorCheck {
   return { name, ok: false, reason, detail, hint, ms: elapsedMs(t0) };
-}
-
-function readJsonField(path: string, label: string, field: string): unknown {
-  try {
-    return (JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>)[field];
-  } catch (error) {
-    debuglog("belljar")(`doctor: unreadable ${label}: ${String(error)}`);
-    return undefined;
-  }
-}
-
-export interface ProbeOwnerStateOptions {
-  nowMs?: number;
-  tombstoneTtlMs?: number;
-  isPidAlive?: (pid: number) => boolean;
-}
-
-/** Read-only check of `<stateDir>/o` for orphaned owner records (dead PID / corrupt JSON) or expired tombstones. */
-export function probeOwnerState(stateDir: string, options: ProbeOwnerStateOptions = {}): DoctorCheck {
-  const t0 = performance.now();
-  const ownerDir = join(stateDir, LOCAL_DAEMON_SPEC.ownerDir);
-  if (!existsSync(ownerDir)) return passCheck("owner_state", `${ownerDir} absent (owner mode inactive)`, t0);
-  let entries: string[];
-  try {
-    entries = readdirSync(ownerDir).sort();
-  } catch (error) {
-    const err = error as NodeJS.ErrnoException;
-    return failCheck(
-      "owner_state",
-      "owner_dir_unreadable",
-      `Could not inspect ${ownerDir} (${err.code ?? err.message})`,
-      `Verify permissions on ${ownerDir} or set BELLJAR_RUNTIME_DIR to a readable runtime directory`,
-      t0,
-    );
-  }
-  const nowMs = options.nowMs ?? Date.now();
-  const tombstoneTtlMs = options.tombstoneTtlMs ?? OWNER_TOMBSTONE_TTL_MS;
-  const checkAlive = options.isPidAlive ?? isProcessAlive;
-  let liveOwners = 0;
-  let orphanedOwners = 0;
-  let freshTombstones = 0;
-  let staleTombstones = 0;
-
-  for (const name of entries) {
-    if (name === "agent.json") continue;
-    const fullPath = join(ownerDir, name);
-    if (name.endsWith(".json")) {
-      const pid = readJsonField(fullPath, `owner record ${name}`, "pid");
-      if (typeof pid === "number" && Number.isInteger(pid) && pid > 0 && checkAlive(pid)) liveOwners += 1;
-      else orphanedOwners += 1;
-    } else if (name.endsWith(".tomb")) {
-      const atMs = readJsonField(fullPath, `owner tombstone ${name}`, "atMs");
-      if (typeof atMs === "number" && Number.isFinite(atMs) && nowMs - atMs <= tombstoneTtlMs)
-        freshTombstones += 1;
-      else staleTombstones += 1;
-    }
-  }
-
-  const detail = `${ownerDir}: ${liveOwners} live owner(s), ${orphanedOwners} orphaned, ${freshTombstones} active tombstone(s), ${staleTombstones} stale`;
-  if (orphanedOwners > 0 || staleTombstones > 0) {
-    return failCheck(
-      "owner_state",
-      orphanedOwners > 0 ? "orphaned_owner_records" : "stale_owner_tombstones",
-      detail,
-      `Run "belljar daemon stop" or restart the local daemon to reap orphaned owner files and compact expired tombstones under ${ownerDir}`,
-      t0,
-    );
-  }
-  return passCheck("owner_state", detail, t0);
-}
-
-/** Session owners are opt-in: this host uses them when asked to, or when it already has owner records. */
-export function usesSessionOwners(stateDir: string): boolean {
-  return (
-    process.env[LOCAL_DAEMON_SPEC.envSessionOwners] === "1" ||
-    existsSync(join(stateDir, LOCAL_DAEMON_SPEC.ownerDir))
-  );
-}
-
-export async function probeFdHandoff(): Promise<DoctorCheck> {
-  const t0 = performance.now();
-  try {
-    const { verifyFdHandoff } = await import("@belljar/daemon/fdpass");
-    const { libPath } = await verifyFdHandoff();
-    return passCheck("fd_handoff", `SCM_RIGHTS pass and Bun fd adoption via ${libPath}`, t0);
-  } catch (error) {
-    return failCheck(
-      "fd_handoff",
-      "fd_helper_unavailable",
-      error instanceof Error ? error.message : String(error),
-      "Session owners need a small native helper. Install a C compiler to build it (Debian/Ubuntu: apt install gcc libc6-dev; macOS: xcode-select --install)",
-      t0,
-    );
-  }
 }
 
 export function probeStateDir(stateDir: string): DoctorCheck {

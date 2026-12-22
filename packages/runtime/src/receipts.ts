@@ -193,14 +193,6 @@ export interface SignPreparedReceiptOptions {
   requireClean?: boolean;
 }
 
-export interface SignEvidenceReceiptInput extends PrepareReceiptEvidenceInput {
-  manifestDigest?: string;
-  records: readonly unknown[];
-  privateKeyPem: string;
-  keyId?: string;
-  requireClean?: boolean;
-}
-
 export function prepareReceiptEvidence(
   input: PrepareReceiptEvidenceInput,
 ): Contracts.PreparedReceiptEvidence {
@@ -309,18 +301,6 @@ export function signPreparedReceiptEvidence(
     algorithm: "Ed25519",
     signature,
   };
-}
-
-export function signEvidenceReceipt(input: SignEvidenceReceiptInput): Contracts.SignedEvidenceReceipt {
-  const prepared = prepareReceiptEvidence(input);
-  return signPreparedReceiptEvidence(prepared, {
-    records: input.records,
-    privateKeyPem: input.privateKeyPem,
-    ...(input.keyId ? { keyId: input.keyId } : {}),
-    ...(input.manifestDigest ? { manifestDigest: input.manifestDigest } : {}),
-    ...(input.redactedFields ? { redactedFields: input.redactedFields } : {}),
-    ...(input.requireClean !== undefined ? { requireClean: input.requireClean } : {}),
-  });
 }
 
 export function verifyReceipt(

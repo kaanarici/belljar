@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
-import { isLoopbackHost } from "./http-security.ts";
-import { HTTP_V1_ROUTES, type WireErrorCode } from "./http-types.ts";
+import type { Db } from "./db.ts";
+import { badRequest, errorReply, HttpError, jsonReply, readJson } from "./http-server.ts";
+import { HTTP_V1_ROUTES, WIRE_LIMITS, type WireErrorCode } from "./http-types.ts";
+import { isLoopbackHost } from "./ip.ts";
 import { canonicalWireJson } from "./router-assertion.ts";
 import { exactHttpOrigin } from "./secrets.ts";
 import {
   type Check,
+  type DecodeResult,
   decode,
   dict,
   int,
@@ -38,6 +41,7 @@ export type GraduatedReadPredicate = Readonly<{
 /** A saved browser profile whose cookies a plan may send, only to `cookieOrigins` (a subset of the allowlist). */
 export type GraduatedReadAuthBinding = Readonly<{ profileId: string; cookieOrigins: readonly string[] }>;
 
+/** Where a plan may read, and how much it may take. */
 export type GraduatedReadPolicy = Readonly<{
   /** Exact `http(s)://host[:port]` origins; `*`, paths and userinfo are refused. Private IPs stay blocked. */
   allowedOrigins: readonly string[];
@@ -133,21 +137,6 @@ export type ExecuteGraduatedReadRequest = Readonly<{
 export type RunGraduatedReadRequest = ExecuteGraduatedReadRequest & Readonly<{ plan: GraduatedReadPlan }>;
 export type GraduatedReadListReply = Readonly<{ plans: readonly GraduatedReadPlanSummary[] }>;
 export type GraduatedReadRegisterReply = Readonly<{ plan: GraduatedReadPlanSummary }>;
-export type GraduatedReadDeleteReply = Readonly<{ ok: true; deleted: true; planId: string }>;
-
-export type GraduatedReadErrorCode =
-  | WireErrorCode
-  | "graduated_read_not_found"
-  | "graduated_read_quarantined"
-  | "graduated_read_conflict"
-  | "graduated_read_upstream_failed"
-  | "quota_exceeded";
-
-/** Standard Belljar error shape; execute failures also carry the structured `result`. */
-export type GraduatedReadErrorBody = {
-  error: { code: GraduatedReadErrorCode; reason?: string; detail?: string; requestId: string };
-  result?: GraduatedReadFailureResult;
-};
 
 export const GRADUATED_READ_LIMITS = {
   maxConcurrency: 4,
@@ -156,17 +145,15 @@ export const GRADUATED_READ_LIMITS = {
   maxParamLength: 512,
   maxSteps: 32,
   maxPlansPerTenant: 64,
-  maxTotalPlans: 1024,
   maxPlanBytes: 64 * 1024,
-  maxTenantPlanBytes: 512 * 1024,
   maxConcurrentPerTenant: 16,
-  maxTotalExecutionBytes: 8 * 1024 * 1024,
 } as const;
 
 const MIB = 1024 * 1024;
 const PARAM_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const DOT_PATH = /^[^.\s]+(?:\.[^.\s]+)*$/;
 const planId = text(128, /^(?!\.{1,2}$)[A-Za-z0-9._-]+$/);
+const isPlanId = (raw: string) => planId(raw) !== undefined;
 
 const isLoopbackOrigin = (origin: string) => isLoopbackHost(new URL(origin).hostname);
 export const graduatedReadOrigins = ({ allowedOrigins, allowLoopbackOrigins = [] }: GraduatedReadPolicy) => [
@@ -190,7 +177,7 @@ export const sealGraduatedReadPlan = (body: Omit<GraduatedReadPlan, "planDigest"
 export const verifyGraduatedReadPlanDigest = (plan: GraduatedReadPlan): boolean =>
   plan.planDigest === digestOf(plan);
 
-/** The template's origin, or undefined when a placeholder, userinfo or backslash touches the authority. */
+/** Undefined when a placeholder, userinfo or backslash could move it. */
 export function templateOrigin(template: string): string | undefined {
   const authority = template.split("//", 2)[1]?.split(/[/?#]/, 1)[0] ?? "";
   const url = /[{}@\\]/.test(authority) ? null : URL.parse(template);
@@ -260,7 +247,6 @@ const policy = map(
     return { maxResponseBytes: 2 * MIB, timeoutMs: 10_000, maxRedirects: 0, ...raw };
   },
 );
-export const decodeGraduatedReadPredicate = (raw: unknown) => decode(predicate, raw, "invalid_predicate");
 export const decodeGraduatedReadPolicy = (raw: unknown) => decode(policy, raw, "invalid_policy");
 
 const plan = map(
@@ -345,44 +331,210 @@ export function summarizeGraduatedReadPlan(
   };
 }
 
-/** HTTP status and code for a failed execution: 403 egress, 409 quarantine, 502 upstream, else 400. */
-export function graduatedReadFailureStatus(result: GraduatedReadFailureResult): {
-  status: 400 | 403 | 409 | 502;
-  code: GraduatedReadErrorCode;
-} {
-  if (result.reason === "egress_refused") return { status: 403, code: "egress_refused" };
-  if (result.quarantine) return { status: 409, code: "graduated_read_quarantined" };
-  if (result.reason === "timeout" || result.reason === "transport_failed")
-    return { status: 502, code: "graduated_read_upstream_failed" };
-  return { status: 400, code: "bad_request" };
+export interface StoredRead {
+  readonly plan: GraduatedReadPlan;
+  readonly auditEveryN: number;
+  readonly hits: number;
+  readonly quarantineReason?: string;
 }
 
-export const graduatedReadErrorBody = (
-  code: GraduatedReadErrorCode,
-  requestId: string,
-  {
-    reason,
-    detail,
-    result,
-  }: Readonly<{ reason?: string; detail?: string; result?: GraduatedReadFailureResult }> = {},
-): GraduatedReadErrorBody => ({ error: { code, reason, detail, requestId }, result });
+/** Where registered plans live: SQL on servers, a map in the SDK's own process. */
+export interface ReadStore {
+  /** One tenant's plans, or only `planId`, oldest first. */
+  list(principalId: string, planId?: string): Promise<StoredRead[]>;
+  /** False when the id is taken. */
+  add(principalId: string, read: StoredRead): Promise<boolean>;
+  remove(principalId: string, planId: string): Promise<boolean>;
+  /** Counts a good run; the new total. */
+  hit(principalId: string, planId: string): Promise<number>;
+  quarantine(principalId: string, planId: string, reason: string): Promise<void>;
+}
 
-export type GraduatedReadRoute =
-  | Readonly<{ op: "list" | "register" | "run" | "unmatched" }>
-  | Readonly<{ op: "execute" | "delete"; planId: string }>
-  | Readonly<{ op: "invalid_plan_id" }>;
+export const READ_TABLES = [
+  `CREATE TABLE IF NOT EXISTS belljar_reads (principal_id TEXT NOT NULL, plan_id TEXT NOT NULL, plan TEXT NOT NULL,
+    audit_every_n INTEGER NOT NULL, hits INTEGER NOT NULL, quarantine_reason TEXT,
+    created_at_ms DOUBLE PRECISION NOT NULL, PRIMARY KEY (principal_id, plan_id))`,
+];
 
-/** Matches `/v1/graduated-reads*`; null for any other path. */
-export function matchGraduatedReadRoute(method: string, path: string): GraduatedReadRoute | null {
-  const prefix = HTTP_V1_ROUTES.graduatedReads;
-  if (path === prefix)
-    return { op: method === "GET" ? "list" : method === "POST" ? "register" : "unmatched" };
-  if (!path.startsWith(`${prefix}/`)) return null;
-  const [rawId = "", action, ...rest] = path.slice(prefix.length + 1).split("/");
-  if (rest.length > 0) return { op: "unmatched" };
-  if (rawId === "run" && action === undefined && method === "POST") return { op: "run" };
-  if (planId(rawId) === undefined) return { op: "invalid_plan_id" };
-  if (action === "execute" && method === "POST") return { op: "execute", planId: rawId };
-  if (action === undefined && method === "DELETE") return { op: "delete", planId: rawId };
-  return { op: "unmatched" };
+export class SqlReads implements ReadStore {
+  constructor(private readonly db: Promise<Db>) {}
+
+  async list(principalId: string, planId?: string): Promise<StoredRead[]> {
+    const db = await this.db;
+    const rows = await db`SELECT * FROM belljar_reads WHERE principal_id = ${principalId}
+      ${planId === undefined ? db`` : db`AND plan_id = ${planId}`} ORDER BY created_at_ms, plan_id`;
+    return rows.map(
+      (row: {
+        plan: string;
+        audit_every_n: number;
+        hits: number;
+        quarantine_reason: string | null;
+      }): StoredRead => ({
+        plan: JSON.parse(row.plan),
+        auditEveryN: row.audit_every_n,
+        hits: row.hits,
+        quarantineReason: row.quarantine_reason ?? undefined,
+      }),
+    );
+  }
+  async add(principalId: string, { plan, auditEveryN, hits }: StoredRead): Promise<boolean> {
+    const db = await this.db;
+    const row = {
+      principal_id: principalId,
+      plan_id: plan.planId,
+      plan: JSON.stringify(plan),
+      audit_every_n: auditEveryN,
+      hits,
+      created_at_ms: Date.now(),
+    };
+    return (await db`INSERT INTO belljar_reads ${db(row)} ON CONFLICT DO NOTHING`).count > 0;
+  }
+  async remove(principalId: string, planId: string): Promise<boolean> {
+    const db = await this.db;
+    const { count } =
+      await db`DELETE FROM belljar_reads WHERE principal_id = ${principalId} AND plan_id = ${planId}`;
+    return count > 0;
+  }
+  async hit(principalId: string, planId: string): Promise<number> {
+    const db = await this.db;
+    const [row] = await db`UPDATE belljar_reads SET hits = hits + 1
+      WHERE principal_id = ${principalId} AND plan_id = ${planId} RETURNING hits`;
+    return row?.hits ?? 0;
+  }
+  async quarantine(principalId: string, planId: string, reason: string): Promise<void> {
+    const db = await this.db;
+    await db`UPDATE belljar_reads SET quarantine_reason = ${reason}
+      WHERE principal_id = ${principalId} AND plan_id = ${planId}`;
+  }
+}
+
+export class MemoryReads implements ReadStore {
+  readonly #reads = new Map<string, StoredRead>();
+
+  async list(_principalId: string, planId?: string): Promise<StoredRead[]> {
+    return [...this.#reads.values()].filter((read) => planId === undefined || read.plan.planId === planId);
+  }
+  async add(_principalId: string, read: StoredRead): Promise<boolean> {
+    if (this.#reads.has(read.plan.planId)) return false;
+    this.#reads.set(read.plan.planId, read);
+    return true;
+  }
+  remove = async (_principalId: string, planId: string): Promise<boolean> => this.#reads.delete(planId);
+  async hit(_principalId: string, planId: string): Promise<number> {
+    return this.#change(planId, ({ hits }) => ({ hits: hits + 1 }))?.hits ?? 0;
+  }
+  async quarantine(_principalId: string, planId: string, quarantineReason: string): Promise<void> {
+    this.#change(planId, () => ({ quarantineReason }));
+  }
+  #change(planId: string, change: (read: StoredRead) => Partial<StoredRead>): StoredRead | undefined {
+    const read = this.#reads.get(planId);
+    const changed = read && { ...read, ...change(read) };
+    if (changed) this.#reads.set(planId, changed);
+    return changed;
+  }
+}
+
+type RunPlan = (request: RunGraduatedReadRequest) => Promise<GraduatedReadExecutionResult>;
+const failureStatus = ({ reason, quarantine }: GraduatedReadFailureResult): [number, WireErrorCode] => {
+  if (reason === "egress_refused") return [403, "egress_refused"];
+  if (quarantine) return [409, "graduated_read_quarantined"];
+  if (reason === "timeout" || reason === "transport_failed") return [502, "graduated_read_upstream_failed"];
+  return [400, "bad_request"];
+};
+
+/** Registered plans, whoever runs them: a plan that drifts is quarantined until it is deleted and requalified. */
+export class GraduatedReads {
+  constructor(private readonly store: ReadStore) {}
+
+  async list(principalId: string): Promise<GraduatedReadPlanSummary[]> {
+    return (await this.store.list(principalId)).map((read) => summarizeGraduatedReadPlan(read.plan, read));
+  }
+
+  /** Registering the same plan again changes nothing; another plan under its id is a conflict. */
+  async register(
+    principalId: string,
+    { plan, auditEveryN = 0 }: RegisterGraduatedReadRequest,
+  ): Promise<{ summary: GraduatedReadPlanSummary; isNew: boolean }> {
+    const { maxPlanBytes, maxPlansPerTenant } = GRADUATED_READ_LIMITS;
+    if (Buffer.byteLength(JSON.stringify(plan)) > maxPlanBytes)
+      throw new HttpError(413, "payload_too_large", "plan_too_large");
+    const read = { plan, auditEveryN, hits: 0 };
+    const stored = await this.store.list(principalId);
+    const isTaken = stored.some((other) => other.plan.planId === plan.planId);
+    if (!isTaken && stored.length >= maxPlansPerTenant)
+      throw new HttpError(429, "quota_exceeded", "graduated_read_plan_quota");
+    const isNew = !isTaken && (await this.store.add(principalId, read));
+    const [kept = read] = isNew ? [] : await this.store.list(principalId, plan.planId);
+    if (kept.plan.planDigest !== plan.planDigest)
+      throw new HttpError(409, "graduated_read_conflict", "plan_digest_conflict");
+    return { summary: summarizeGraduatedReadPlan(plan, kept), isNew };
+  }
+
+  async execute(
+    principalId: string,
+    planId: string,
+    request: ExecuteGraduatedReadRequest,
+    run: RunPlan,
+  ): Promise<GraduatedReadExecutionResult> {
+    const [read] = await this.store.list(principalId, planId);
+    if (!read) throw new HttpError(404, "graduated_read_not_found", "plan_not_found");
+    const { plan, auditEveryN, quarantineReason } = read;
+    if (quarantineReason !== undefined) {
+      const detail = `quarantined after ${quarantineReason}; requalify it`;
+      const refused = { ok: false, reason: "plan_quarantined", detail, quarantine: true } as const;
+      return { ...refused, planDigest: plan.planDigest, durationMs: 0 };
+    }
+    const result = await run({ ...request, plan });
+    if (!result.ok) {
+      if (result.quarantine) await this.store.quarantine(principalId, planId, result.reason);
+      return result;
+    }
+    const hits = await this.store.hit(principalId, planId);
+    return { ...result, auditRequested: auditEveryN > 0 && hits % auditEveryN === 0 };
+  }
+
+  delete = (principalId: string, planId: string): Promise<boolean> => this.store.remove(principalId, planId);
+
+  /** `/v1/graduated-reads`. `run` runs a plan on this server's terms; `permits` throws when it may not. */
+  async serve(
+    req: Request,
+    principalId: string,
+    requestId: string,
+    { run, permits }: { run: RunPlan; permits: (plan: GraduatedReadPlan) => void },
+  ): Promise<Response> {
+    const path = new URL(req.url).pathname;
+    const [, planId = "", action] = /^\/v1\/graduated-reads(?:\/([^/]+)(\/execute)?)?$/.exec(path) ?? [];
+    const body = async <T>(check: (raw: unknown) => DecodeResult<T>): Promise<T> => {
+      const decoded = check(await readJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
+      if (!decoded.ok) throw badRequest(decoded.reason);
+      return decoded.value;
+    };
+    if (req.method === "GET" && path === HTTP_V1_ROUTES.graduatedReads)
+      return jsonReply(200, { plans: await this.list(principalId) }, requestId);
+    if (req.method === "POST" && path === HTTP_V1_ROUTES.graduatedReads) {
+      const request = await body(decodeRegisterGraduatedRead);
+      permits(request.plan);
+      const { summary, isNew } = await this.register(principalId, request);
+      return jsonReply(isNew ? 201 : 200, { plan: summary }, requestId);
+    }
+    // For routers, which keep the plans themselves: every outcome is an answer.
+    if (req.method === "POST" && path === HTTP_V1_ROUTES.graduatedReadRun) {
+      const request = await body(decodeRunGraduatedRead);
+      permits(request.plan);
+      return jsonReply(200, await run(request), requestId);
+    }
+    if (planId && !isPlanId(planId)) throw badRequest("invalid_planId");
+    if (req.method === "POST" && action) {
+      const result = await this.execute(principalId, planId, await body(decodeExecuteGraduatedRead), run);
+      if (result.ok) return jsonReply(200, result, requestId);
+      const error = new HttpError(...failureStatus(result), result.reason);
+      return errorReply(error, requestId, { result });
+    }
+    if (req.method === "DELETE" && planId && !action) {
+      if (!(await this.delete(principalId, planId)))
+        throw new HttpError(404, "graduated_read_not_found", "plan_not_found");
+      return jsonReply(200, { ok: true, deleted: true, planId }, requestId);
+    }
+    throw new HttpError(404, "not_found", "route_not_found");
+  }
 }

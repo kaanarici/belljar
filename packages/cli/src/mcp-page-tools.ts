@@ -115,10 +115,15 @@ const observationTools = (reg: McpRegistry.SessionRegistry): ToolDef[] => [
     const search = args.str("search");
     const snapshotOptions = { maxNodes: args.num("maxNodes"), interactive: args.bool("interactive") };
     if (search !== undefined) {
-      const contextLines = args.num("contextLines");
-      const { matchText, ...meta } = await session.searchSnapshot(search, { contextLines, snapshotOptions });
+      const { snapshotId, searchMatch } = await session.snapshot({
+        ...snapshotOptions,
+        diff: false,
+        search,
+        contextLines: args.num("contextLines"),
+      });
+      const { matchText, ...meta } = searchMatch ?? { matchText: "" };
       await reg.refreshDynamic(args.need("sessionId"), entry);
-      return treeResult({ ...meta, expiresInMs: McpRegistry.expiresInMs(entry) }, matchText);
+      return treeResult({ snapshotId, ...meta, expiresInMs: McpRegistry.expiresInMs(entry) }, matchText);
     }
     const snap = await session.snapshot({ ...snapshotOptions, diff: args.bool("diffOnly") === true });
     entry.url = snap.url;
@@ -247,24 +252,20 @@ export function pageTools(reg: McpRegistry.SessionRegistry, allowEval: boolean):
   ];
 }
 
-/**
- * A `browser_act` that fails before its steps run (bad arguments, failed navigation) must not leave the
- * session's one-shot dialog accept armed for a later, unrelated step. Persistent or newer policies stay.
- */
+/** An "accept the next dialog" is for this call, also when it fails before its first step. */
 function expiringOneShotOnError(reg: McpRegistry.SessionRegistry, run: ToolDef["run"]): ToolDef["run"] {
   return async (args) => {
-    const id = args.str("sessionId");
-    const session = id === undefined ? undefined : reg.sessions.get(id)?.session;
-    const armed = session?.armedOneShotDialogGen() ?? null;
+    const entry = reg.sessions.get(args.str("sessionId") ?? "");
     try {
       return await run(args);
     } catch (error) {
-      if (session && armed !== null) {
-        await session
-          .expireOneShotDialog(armed)
+      if (entry?.hasOneShotDialog)
+        await entry.session
+          .setDialogPolicy("dismiss")
           .catch((cause) => debuglog("belljar")("mcp: one-shot dialog expiry failed: %O", cause));
-      }
       throw error;
+    } finally {
+      if (entry) entry.hasOneShotDialog = false;
     }
   };
 }
@@ -284,7 +285,7 @@ function dialogTool(reg: McpRegistry.SessionRegistry): ToolDef {
       "action",
     ),
     annotations: { title: "Handle dialogs", destructiveHint: false, openWorldHint: false },
-    run: reg.withSession(async (session, args) => {
+    run: reg.withSession(async (session, args, entry) => {
       const action = args.need("action");
       const promptText = args.str("promptText");
       const persist = args.bool("persist") === true;
@@ -297,6 +298,7 @@ function dialogTool(reg: McpRegistry.SessionRegistry): ToolDef {
           ...opt("promptText", promptText),
           ...(persist ? {} : { once: true }),
         });
+      if (action !== "list") entry.hasOneShotDialog = action === "accept" && !persist;
       return textResult({ action, dialogs: await session.dialogs() });
     }),
   };
@@ -377,12 +379,7 @@ export function inspectAndHandoffTools(
       }),
       annotations: { title: "Human handoff", destructiveHint: false, openWorldHint: false },
       run: withSession((_session, args, entry) =>
-        runBrowserYield(
-          args.need("sessionId"),
-          entry,
-          { action: args.str("action") ?? "start", reason: args.str("reason"), ttlMs: args.num("ttlMs") },
-          () => McpRegistry.expiresInMs(entry),
-        ),
+        runBrowserYield(entry, args, () => McpRegistry.expiresInMs(entry)),
       ),
     },
     {

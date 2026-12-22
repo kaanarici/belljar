@@ -13,12 +13,8 @@ import {
 import { type FileHandle, open } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { debuglog } from "node:util";
-import { WIRE_LIMITS } from "./http-types.ts";
 import type { LeaseDownloadEntry } from "./pdf-types.ts";
 import type { DownloadReceipt } from "./session-state.ts";
-
-/** Base64 of the legacy JSON upload cap plus JSON envelope slack. */
-export const MAX_JSON_UPLOAD_BODY_BYTES = Math.ceil(WIRE_LIMITS.MAX_JSON_UPLOAD_BYTES / 3) * 4 + 4096;
 
 /** Header naming a streamed upload when the `filename` query parameter is absent. */
 export const UPLOAD_FILENAME_HEADER = "x-belljar-filename";

@@ -1,61 +1,166 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { isIP } from "node:net";
+// Webhooks: tenants register URLs for lease events. Signed deliveries wait in SQL until they arrive, and
+// stay there as dead letters when they cannot.
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createHmac,
+  randomBytes,
+  randomUUID,
+} from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
+import { debuglog } from "node:util";
+import type { AuditLog } from "./audit.ts";
+import { type Db, exclusively } from "./db.ts";
+import { constantTimeEqualUtf8 } from "./http-security.ts";
+import { badRequest, HttpError, jsonReply, readJson } from "./http-server.ts";
 import {
-  type ControlStore,
-  type CreateWebhook,
-  WEBHOOK_EVENTS as events,
-  type RegisteredWebhook,
-  type StoredWebhookMeta,
-  type Webhook,
-  type WebhookEvent,
-  type WebhookPayload,
-} from "./control-store-types.ts";
-import { isLoopbackHost, readBoundedJson } from "./http-security.ts";
-import {
-  boundedDnsLookup,
-  DurableWebhookQueue,
-  handleDeadLetterRoute,
-  MemoryDeadLetters,
-  webhookDeliveryId,
-} from "./webhook-dlq.ts";
+  formatAuthorityHost,
+  isIpLiteral,
+  isLoopbackHost,
+  isLoopbackIp,
+  isPrivateOrReservedIp,
+} from "./ip.ts";
+import { decode, int, list, map, object, oneOf, text } from "./shape.ts";
+import { inTurn } from "./turns.ts";
 
-export interface WebhookOptions {
-  allowLoopbackWebhooks?: boolean;
-  webhookTimeoutMs?: number;
-  /** Called after a registration is created or deleted (audit hook); gets the URL origin, never the secret. */
-  onMutation?: (
-    event: "webhook.created" | "webhook.deleted",
-    info: { principalId: string; webhookId: string; url?: string },
-  ) => void;
-  /** Persist subscriptions and deliveries; deliveries survive restarts and are claimed once across replicas. */
-  controlStore?: ControlStore;
-  /** Durable tuning: due-retry poll (250 ms), attempts before the DLQ (3), first retry delay, doubling (1 s). */
-  dlqPollIntervalMs?: number;
-  maxAttempts?: number;
-  retryBackoffMs?: number;
-  /** Replica identity recorded on claims (default a random UUID). */
-  claimOwner?: string;
+export const WEBHOOK_EVENTS = [
+  "lease.created",
+  "lease.ended",
+  "lease.lost",
+  "handoff.paused",
+  "handoff.resumed",
+  "recording.ready",
+] as const;
+export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
+
+export interface CreateWebhook {
+  url: string;
+  events: readonly WebhookEvent[];
+  /** 16 to 256 characters; made up when left out. */
+  secret?: string;
 }
-/** A validated destination: `url` dials the pinned address literal, `authority` and `serverName` keep the name. */
-export interface ResolvedWebhookTarget {
-  readonly url: string;
-  readonly authority: string;
-  readonly serverName: string;
+export interface Webhook extends Omit<CreateWebhook, "secret"> {
+  id: string;
+  createdAtMs: number;
+}
+export interface RegisteredWebhook {
+  webhook: Webhook;
+  secret: string;
+}
+/** The signed body. Deliveries can repeat: deduplicate on `deliveryId`. */
+export interface WebhookPayload {
+  event: WebhookEvent;
+  deliveryId: string;
+  occurredAtMs: number;
+  leaseId: string;
+}
+export interface WebhookDeadLetter extends WebhookPayload {
+  webhookId: string;
+  status: "pending" | "dead_letter";
+  attempts: number;
+  maxAttempts: number;
+  lastError?: string;
+  lastStatus?: number;
+  updatedAtMs: number;
 }
 
-function digest(body: string | Uint8Array, secret: string, t: number) {
-  return createHmac("sha256", secret).update(`${t}.`).update(body).digest();
+const MAX_WEBHOOKS_PER_TENANT = 16;
+const MAX_WEBHOOKS = 4096;
+const MAX_PENDING_PER_TENANT = 256;
+const MAX_DEAD_LETTERS_PER_TENANT = 100;
+const MAX_ATTEMPTS = 3;
+const FIRST_RETRY_MS = 500;
+const CONCURRENT_TENANTS = 16;
+/** A crashed server's deliveries are free for another one after this long without an attempt. */
+const CLAIM_MS = 30_000;
+const SWEEP_MS = 5_000;
+
+export const WEBHOOK_TABLES = [
+  `CREATE TABLE IF NOT EXISTS belljar_webhooks (id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, url TEXT NOT NULL,
+    events TEXT NOT NULL, secret TEXT NOT NULL, created_at_ms DOUBLE PRECISION NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS belljar_deliveries (id TEXT PRIMARY KEY, webhook_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL, event TEXT NOT NULL, lease_id TEXT NOT NULL, status TEXT NOT NULL,
+    attempts INTEGER NOT NULL, last_error TEXT, last_status INTEGER, claimed_until_ms DOUBLE PRECISION NOT NULL,
+    created_at_ms DOUBLE PRECISION NOT NULL, updated_at_ms DOUBLE PRECISION NOT NULL)`,
+  "CREATE INDEX IF NOT EXISTS belljar_deliveries_waiting ON belljar_deliveries (status, claimed_until_ms)",
+];
+
+interface WebhookRow {
+  id: string;
+  principal_id: string;
+  url: string;
+  events: string;
+  secret: string;
+  created_at_ms: number;
+}
+interface DeliveryRow {
+  id: string;
+  webhook_id: string;
+  principal_id: string;
+  event: WebhookEvent;
+  lease_id: string;
+  status: WebhookDeadLetter["status"];
+  attempts: number;
+  last_error: string | null;
+  last_status: number | null;
+  created_at_ms: number;
+  updated_at_ms: number;
 }
 
-export function signWebhookPayload(
+const toWebhook = ({ id, url, events, created_at_ms }: WebhookRow): Webhook => ({
+  id,
+  url,
+  events: events.split(",") as WebhookEvent[],
+  createdAtMs: created_at_ms,
+});
+const toPayload = ({ id, event, lease_id, created_at_ms }: DeliveryRow): WebhookPayload => ({
+  event,
+  leaseId: lease_id,
+  occurredAtMs: created_at_ms,
+  deliveryId: id,
+});
+const toDeadLetter = (row: DeliveryRow): WebhookDeadLetter => ({
+  ...toPayload(row),
+  webhookId: row.webhook_id,
+  status: row.status,
+  attempts: row.attempts,
+  maxAttempts: MAX_ATTEMPTS,
+  lastError: row.last_error ?? undefined,
+  lastStatus: row.last_status ?? undefined,
+  updatedAtMs: row.updated_at_ms,
+});
+
+const createWebhook = object<CreateWebhook>(
+  {
+    url: map(text(2048, /^https?:\/\/[^\s\\#]+$/i), (raw) => {
+      const url = URL.parse(raw);
+      return url && !url.username && !url.password ? raw : undefined;
+    }),
+    events: map(list(oneOf(...WEBHOOK_EVENTS), WEBHOOK_EVENTS.length, 1), (events) => [...new Set(events)]),
+    secret: map(text(1024), (secret) => {
+      const { length } = [...secret];
+      return secret.isWellFormed() && length >= 16 && length <= 256 ? secret : undefined;
+    }),
+  },
+  { required: ["url", "events"] },
+);
+const deadLetterQuery = object<{ webhookId?: string; limit?: number }>({
+  webhookId: text(128, /^[A-Za-z0-9._-]+$/),
+  limit: map(text(3, /^\d+$/), (digits) => int(1, 200)(Number(digits))),
+});
+
+const signature = (body: string | Uint8Array, secret: string, t: number) =>
+  createHmac("sha256", secret).update(`${t}.`).update(body).digest("hex");
+
+export const signWebhookPayload = (
   rawBody: string | Uint8Array,
   secret: string,
   t = Math.floor(Date.now() / 1000),
-): string {
-  return `t=${t},v1=${digest(rawBody, secret, t).toString("hex")}`;
-}
+): string => `t=${t},v1=${signature(rawBody, secret, t)}`;
 
 /** Verify the unmodified request bytes before parsing JSON. Deduplicate by the signed deliveryId. */
 export function verifyWebhookSignature(
@@ -64,437 +169,368 @@ export function verifyWebhookSignature(
   secret: string,
   { maxSkewSec = 300 }: { maxSkewSec?: number } = {},
 ): boolean {
-  const match = /^t=(0|[1-9]\d{0,11}),v1=([0-9a-f]{64})$/.exec(signatureHeader ?? "");
-  if (!match?.[2] || !Number.isFinite(maxSkewSec)) return false;
-  const t = Number(match[1]);
-  return (
-    Math.abs(Math.floor(Date.now() / 1000) - t) <= maxSkewSec &&
-    timingSafeEqual(digest(rawBody, secret, t), Buffer.from(match[2], "hex"))
-  );
+  const [, t, sent] = /^t=(\d{1,12}),v1=([0-9a-f]{64})$/.exec(signatureHeader ?? "") ?? [];
+  if (!t || !sent) return false;
+  const isRecent = Math.abs(Math.floor(Date.now() / 1000) - Number(t)) <= maxSkewSec;
+  return isRecent && constantTimeEqualUtf8(sent, signature(rawBody, secret, Number(t)));
 }
 
-export function decodeCreateWebhook(
-  input: unknown,
-): { ok: true; value: CreateWebhook } | { ok: false; reason: string } {
-  const bad = { ok: false, reason: "invalid_webhook" } as const;
-  if (
-    !input ||
-    typeof input !== "object" ||
-    Array.isArray(input) ||
-    Object.keys(input).some((k) => !["url", "events", "secret"].includes(k))
-  )
-    return bad;
-  const { url, events: requested, secret } = input as Record<string, unknown>;
-  if (typeof url !== "string" || url.length > 2048 || !/^https?:\/\//i.test(url) || /[\s\\#]/.test(url))
-    return bad;
-  const parsed = URL.parse(url);
-  if (!parsed || parsed.username || parsed.password) return bad;
-  if (
-    !Array.isArray(requested) ||
-    !requested.length ||
-    requested.length > events.length ||
-    new Set(requested).size !== requested.length ||
-    !requested.every((x) => events.includes(x))
-  )
-    return bad;
-  if (
-    secret !== undefined &&
-    (typeof secret !== "string" ||
-      !secret.isWellFormed() ||
-      [...secret].length < 16 ||
-      [...secret].length > 256)
-  )
-    return bad;
-  return { ok: true, value: { url, events: [...requested], secret } };
+/** DNS that gives up with `signal`. */
+const addressesOf = (host: string, signal: AbortSignal) =>
+  new Promise<string[]>((resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    lookup(host, { all: true }).then((found) => resolve(found.map(({ address }) => address)), reject);
+  });
+
+/**
+ * Where to connect for `raw`, or undefined when any address behind it is not public. The result names the
+ * address itself, so DNS cannot point the connection somewhere else afterwards.
+ */
+async function resolveTarget(raw: string, allowLoopback: boolean, signal: AbortSignal) {
+  const url = new URL(raw);
+  const { host: authority, hostname } = url;
+  const host = hostname.replace(/^\[|\]$/g, "");
+  const isLocal = allowLoopback && isLoopbackHost(host);
+  if (url.protocol !== "https:" && !isLocal) return undefined;
+  const found = isIpLiteral(host) ? [host] : await addressesOf(host, signal);
+  const isAllowed = (ip: string) => (isLocal ? isLoopbackIp(ip) : !isPrivateOrReservedIp(ip));
+  const address = found.find(isIPv4) ?? found[0];
+  if (!address || !found.every(isAllowed)) return undefined;
+  url.hostname = formatAuthorityHost(address);
+  return { url: url.href, authority, serverName: host };
 }
 
-// Only global unicast. Deny transition ranges (including mapped IPv4, NAT64 and 6to4),
-// documentation, benchmarking, shared space and cloud infrastructure addresses.
-function publicAddress(address: string) {
-  if (isIP(address) === 6) {
-    const ip = new URL(`http://[${address}]`).hostname.slice(1, -1);
-    return (
-      /^[23][0-9a-f]{3}:/.test(ip) &&
-      !/^(2001:(:|[0-9a-f]{1,2}:|1[0-9a-f]{2}:|db8:)|2002:|3ff[0-9a-f]:)/.test(ip)
-    );
+export interface WebhookOptions {
+  /** Receivers on this machine, over plain HTTP too. */
+  readonly allowLoopback?: boolean;
+  readonly timeoutMs?: number;
+  /** 32 bytes that encrypt signing secrets at rest. */
+  readonly encryptionKey?: Uint8Array;
+  readonly audit?: AuditLog;
+}
+type Failure = { error: string; status?: number; isFinal?: boolean };
+
+export class Webhooks {
+  /** Events lost because a tenant had too many deliveries waiting. */
+  dropped = 0;
+  /** Deliveries given up on. */
+  failed = 0;
+  readonly #stop = new AbortController();
+  readonly #work = new Set<Promise<void>>();
+  /** Each tenant gets one delivery at a time, so a slow receiver holds up only its own. */
+  readonly #busy = new Set<string>();
+  readonly #sweep: ReturnType<typeof setInterval>;
+  #claims: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly db: Promise<Db>,
+    private readonly options: WebhookOptions = {},
+  ) {
+    this.#sweep = setInterval(() => this.#deliverWaiting(), SWEEP_MS);
+    this.#sweep.unref();
+    this.#deliverWaiting();
   }
-  if (isIP(address) !== 4) return false;
-  const [a = 0, b = 0, c = 0] = address.split(".").map(Number);
-  return !(
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    a >= 224 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && (b === 0 || b === 168 || (b === 88 && c === 99))) ||
-    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
-    (a === 203 && b === 0 && c === 113) ||
-    address === "168.63.129.16"
-  );
-}
 
-/**
- * Resolves `raw` and returns a target pinned to one validated address, or `undefined` when any resolved
- * address is private, link-local, metadata or otherwise non-public (loopback only with `allowLoopback`).
- */
-export async function resolveSafeWebhookTarget(
-  raw: string,
-  allowLoopback: boolean,
-  options?: { signal?: AbortSignal; timeoutMs?: number },
-): Promise<ResolvedWebhookTarget | undefined> {
-  if (raw.length > 2048 || /[\s\\#]/.test(raw)) return;
-  const target = URL.parse(raw);
-  if (!target || target.username || target.password) return;
-  const host = target.hostname.replace(/^\[|\]$/g, "");
-  const local = allowLoopback && isLoopbackHost(host);
-  if (target.protocol !== "https:" && !(local && target.protocol === "http:")) return;
-  const addresses = isIP(host) ? [{ address: host }] : await boundedDnsLookup(host, options);
-  if (
-    !addresses.length ||
-    !addresses.every(({ address }) => (local ? isLoopbackHost(address) : publicAddress(address)))
-  )
-    return;
-  const address = addresses.find((row) => isIP(row.address) === 4)?.address ?? addresses[0]?.address;
-  if (!address) return;
-  // Dial exactly the validated literal. Never pass a DNS name back to the transport.
-  const authority = target.host;
-  target.hostname = isIP(address) === 6 ? `[${address}]` : address;
-  if (isIP(target.hostname.replace(/^\[|\]$/g, "")) === 0) return;
-  return { url: target.href, authority, serverName: host };
-}
+  /** Work that would be lost, or repeated, if the process ended now. */
+  get outstanding(): number {
+    return this.#work.size;
+  }
 
-type Subscription = RegisteredWebhook & { target: ResolvedWebhookTarget; cancellation: AbortController };
-type Delivery = { subscription: Subscription; payload: WebhookPayload };
+  #timeout(signal = this.#stop.signal): AbortSignal {
+    return AbortSignal.any([signal, AbortSignal.timeout(this.options.timeoutMs ?? 5_000)]);
+  }
 
-export interface SignedWebhookDelivery {
-  readonly target: ResolvedWebhookTarget;
-  readonly secret: string;
-  readonly body: string;
-  readonly event: string;
-  readonly deliveryId: string;
-  readonly timeoutMs: number;
-  readonly signal: AbortSignal;
-  readonly fetch?: typeof globalThis.fetch;
-  /** HTTP attempts before throwing (default 3). */
-  readonly attempts?: number;
-}
+  #track(what: string, work: Promise<void>): void {
+    const tracked = work
+      .catch((error: unknown) => debuglog("belljar")(`webhooks: ${what} failed: ${error}`))
+      .finally(() => {
+        this.#work.delete(tracked);
+        this.#deliverWaiting();
+      });
+    this.#work.add(tracked);
+  }
 
-/**
- * POSTs a signed JSON body to the pinned address: `attempts` (default 3) tries with 100 ms, 200 ms, ...
- * backoff on network errors, 408, 429 and 5xx; other non-2xx statuses throw at once. Returns quietly when
- * `signal` aborts.
- */
-export async function deliverSignedWebhook(delivery: SignedWebhookDelivery): Promise<void> {
-  const { target, secret, body, signal } = delivery;
-  const send = delivery.fetch ?? fetch;
-  const last = Math.max(1, delivery.attempts ?? 3) - 1;
-  for (let attempt = 0; attempt <= last; attempt++) {
-    if (attempt) {
-      try {
-        await delay(100 * 2 ** (attempt - 1), undefined, { signal });
-      } catch (error) {
-        if (signal.aborted) return;
-        throw error;
-      }
+  /** Queues `event` for every subscription. Replicas that see the same event pass the same `eventId`. */
+  emit(principalId: string, event: WebhookEvent, leaseId: string, eventId: string = randomUUID()): void {
+    if (!this.#stop.signal.aborted)
+      this.#track(
+        "queueing",
+        inTurn(`webhooks ${principalId}`, () => this.#queue(principalId, event, leaseId, eventId)),
+      );
+  }
+
+  async #queue(principalId: string, event: WebhookEvent, leaseId: string, eventId: string): Promise<void> {
+    const now = Date.now();
+    const db = await this.db;
+    const hooks: WebhookRow[] = await db`SELECT * FROM belljar_webhooks WHERE principal_id = ${principalId}`;
+    const wanted = hooks.filter((hook) => toWebhook(hook).events.includes(event));
+    if (!wanted.length) return;
+    const [waiting] = await db`SELECT COUNT(*) AS n FROM belljar_deliveries
+      WHERE principal_id = ${principalId} AND status = 'pending'`;
+    const kept = wanted.slice(0, Math.max(0, MAX_PENDING_PER_TENANT - Number(waiting.n)));
+    this.dropped += wanted.length - kept.length;
+    for (const hook of kept) {
+      const row = {
+        id: createHash("sha256").update(`${hook.id}\0${eventId}`).digest("hex").slice(0, 32),
+        webhook_id: hook.id,
+        principal_id: principalId,
+        event,
+        lease_id: leaseId,
+        status: "pending",
+        attempts: 0,
+        claimed_until_ms: 0,
+        created_at_ms: now,
+        updated_at_ms: now,
+      };
+      await db`INSERT INTO belljar_deliveries ${db(row)} ON CONFLICT (id) DO NOTHING`;
     }
-    if (signal.aborted) return;
-    const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(), delivery.timeoutMs);
-    let response: Response;
+  }
+
+  #deliverWaiting(): void {
+    this.#claims = this.#claims
+      .then(async () => {
+        while (!this.#stop.signal.aborted && this.#busy.size < CONCURRENT_TENANTS) {
+          const delivery = await this.#claim();
+          if (!delivery) return;
+          this.#busy.add(delivery.principal_id);
+          const free = () => this.#busy.delete(delivery.principal_id);
+          this.#track("delivery", this.#deliver(delivery).finally(free));
+        }
+      })
+      .catch((error: unknown) => debuglog("belljar")(`webhooks: could not read the queue: ${error}`));
+  }
+
+  async #claim(): Promise<DeliveryRow | undefined> {
+    const now = Date.now();
+    const db = await this.db;
+    // The outer condition is checked again on the locked row, so two servers never claim the same one.
+    const [row] = await db`UPDATE belljar_deliveries SET claimed_until_ms = ${now + CLAIM_MS}
+      WHERE status = 'pending' AND claimed_until_ms <= ${now} AND id = (SELECT id FROM belljar_deliveries
+        WHERE status = 'pending' AND claimed_until_ms <= ${now} AND principal_id NOT IN ${db(["", ...this.#busy])}
+        ORDER BY created_at_ms, id LIMIT 1)
+      RETURNING *`;
+    return row;
+  }
+
+  async #deliver(delivery: DeliveryRow): Promise<void> {
+    const { id, principal_id: principalId, webhook_id: webhookId } = delivery;
+    const db = await this.db;
+    for (let attempts = delivery.attempts + 1; ; attempts++) {
+      const [hook]: WebhookRow[] = await db`SELECT * FROM belljar_webhooks WHERE id = ${webhookId}`;
+      const failure = hook && (await this.#post(hook, delivery));
+      // Left claimed: whoever runs next sends it again once the claim runs out.
+      if (this.#stop.signal.aborted) return;
+      if (!failure) {
+        await db`DELETE FROM belljar_deliveries WHERE id = ${id}`;
+        return;
+      }
+      const isOver = failure.isFinal || attempts >= MAX_ATTEMPTS;
+      const now = Date.now();
+      await db`UPDATE belljar_deliveries SET status = ${isOver ? "dead_letter" : "pending"}, attempts = ${attempts},
+        last_error = ${failure.error}, last_status = ${failure.status ?? null},
+        claimed_until_ms = ${isOver ? 0 : now + CLAIM_MS}, updated_at_ms = ${now} WHERE id = ${id}`;
+      if (isOver) {
+        this.failed++;
+        await db`DELETE FROM belljar_deliveries WHERE principal_id = ${principalId} AND status = 'dead_letter'
+          AND id NOT IN (SELECT id FROM belljar_deliveries WHERE principal_id = ${principalId}
+            AND status = 'dead_letter' ORDER BY updated_at_ms DESC, id LIMIT ${MAX_DEAD_LETTERS_PER_TENANT})`;
+        return;
+      }
+      await delay(FIRST_RETRY_MS * 2 ** (attempts - 1), undefined, { signal: this.#stop.signal });
+    }
+  }
+
+  /** One signed attempt; undefined when the receiver took it. */
+  async #post(hook: WebhookRow, delivery: DeliveryRow): Promise<Failure | undefined> {
+    const signal = this.#timeout();
+    let secret: string;
     try {
-      response = await send(target.url, {
+      secret = this.#unseal(hook);
+    } catch {
+      return { error: "secret_unreadable", isFinal: true };
+    }
+    let target: Awaited<ReturnType<typeof resolveTarget>>;
+    try {
+      target = await resolveTarget(hook.url, this.options.allowLoopback === true, signal);
+    } catch {
+      return { error: "webhook_resolution_failed" };
+    }
+    if (!target) return { error: "webhook_destination_refused", isFinal: true };
+    const body = JSON.stringify(toPayload(delivery));
+    try {
+      const {
+        ok,
+        status,
+        body: reply,
+      } = await fetch(target.url, {
         method: "POST",
         redirect: "error",
         proxy: false,
         keepalive: false,
         tls: { serverName: target.serverName, rejectUnauthorized: true },
-        signal: AbortSignal.any([timeout.signal, signal]),
+        signal,
         headers: {
           host: target.authority,
           "content-type": "application/json",
           "x-belljar-event": delivery.event,
-          "x-belljar-delivery-id": delivery.deliveryId,
+          "x-belljar-delivery-id": delivery.id,
           "x-belljar-signature-256": signWebhookPayload(body, secret),
         },
         body,
-      });
-      await response.body?.cancel();
-    } catch (error) {
-      if (signal.aborted) return;
-      if (attempt === last) throw error;
-      continue;
-    } finally {
-      clearTimeout(timer);
+      } as RequestInit);
+      await reply?.cancel();
+      const mayPass = status >= 500 || status === 408 || status === 429;
+      return ok ? undefined : { error: `http_${status}`, status, isFinal: !mayPass };
+    } catch {
+      return { error: "transport_failed" };
     }
-    if (response.ok) return;
-    if (attempt === last || (response.status < 500 && response.status !== 429 && response.status !== 408))
-      throw new Error(`webhook_rejected:${response.status}`);
-  }
-}
-
-function deliver({ subscription, payload }: Delivery, timeoutMs: number) {
-  return deliverSignedWebhook({
-    target: subscription.target,
-    secret: subscription.secret,
-    body: JSON.stringify(payload),
-    event: payload.event,
-    deliveryId: payload.deliveryId,
-    timeoutMs,
-    signal: subscription.cancellation.signal,
-  });
-}
-
-const MAX_WEBHOOKS = 4096;
-const MAX_WEBHOOKS_PER_TENANT = 16;
-const MAX_ACTIVE = 4;
-const MAX_ACTIVE_PER_TENANT = 1;
-const MAX_QUEUED_PER_TENANT = 32;
-const MAX_QUEUED = 4096;
-const metaToWebhook = ({ principalId: _p, ...webhook }: StoredWebhookMeta): Webhook => webhook;
-
-/**
- * Without a `controlStore`, process-local: the registration pins an address for its lifetime, including every
- * retry, and deliveries queue per tenant, pumped round-robin so one slow tenant holds at most one slot.
- * With one, subscriptions and deliveries persist (see `DurableWebhookQueue`); call `hydrate()` at startup.
- */
-export class WebhookRegistry {
-  private readonly tenants = new Map<string, Map<string, Subscription>>();
-  /** Insertion order is the round-robin order; a tenant moves to the back after each dispatch. */
-  private readonly queues = new Map<string, Delivery[]>();
-  private readonly activeByTenant = new Map<string, number>();
-  private queued = 0;
-  private readonly active = new Set<Promise<void>>();
-  private closed = false;
-  private size = 0;
-  private resolving = 0;
-  private readonly memoryDlq = new MemoryDeadLetters<Delivery>();
-  private readonly durable: DurableWebhookQueue | undefined;
-  private readonly known = new Set<string>();
-  private readonly targets = new Map<string, { url: string; target: ResolvedWebhookTarget }>();
-  dropped = 0;
-  failed = 0;
-
-  constructor(private readonly options: WebhookOptions = {}) {
-    const store = options.controlStore;
-    const timeoutMs = options.webhookTimeoutMs ?? 5000;
-    this.durable =
-      store &&
-      new DurableWebhookQueue(store, {
-        maxAttempts: Math.max(1, options.maxAttempts ?? 3),
-        retryBackoffMs: options.retryBackoffMs ?? 1000,
-        timeoutMs,
-        pollIntervalMs: options.dlqPollIntervalMs ?? 250,
-        claimOwner: options.claimOwner ?? randomUUID(),
-        onFailure: (kind) => (kind === "dropped" ? this.dropped++ : this.failed++),
-        send: async (hook, { deliveryId, event, payloadJson: body }, signal) => {
-          const cached = this.targets.get(hook.id);
-          let target = cached?.url === hook.url ? cached.target : undefined;
-          if (!target) {
-            // Resolved lazily, so one receiver's DNS outage never blocks startup; refusal dead-letters.
-            target = await resolveSafeWebhookTarget(hook.url, options.allowLoopbackWebhooks === true, {
-              signal,
-              timeoutMs,
-            }).catch((cause: unknown) => {
-              if (signal.aborted) return undefined;
-              return Promise.reject(new Error("webhook_resolution_failed", { cause }));
-            });
-            if (signal.aborted) return;
-            if (!target) throw new Error("webhook_destination_refused");
-            this.targets.set(hook.id, { url: hook.url, target });
-          }
-          const delivery = { target, secret: hook.secret, body, event, deliveryId, timeoutMs, signal };
-          await deliverSignedWebhook({ ...delivery, attempts: 1 });
-        },
-      });
   }
 
-  protected subscribed(principal: string) {
-    return this.tenants.has(principal) || this.known.has(principal);
+  #seal(secret: string, id: string): string {
+    const key = this.options.encryptionKey;
+    if (!key) return `plain:${secret}`;
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv).setAAD(Buffer.from(id));
+    const sealed = [iv, cipher.update(secret, "utf8"), cipher.final(), cipher.getAuthTag()];
+    return `sealed:${Buffer.concat(sealed).toString("base64")}`;
   }
 
-  get outstanding() {
-    return this.queued + this.active.size + (this.durable?.outstanding ?? 0);
+  #unseal({ id, secret }: WebhookRow): string {
+    if (secret.startsWith("plain:")) return secret.slice("plain:".length);
+    const sealed = Buffer.from(secret.slice("sealed:".length), "base64");
+    const key = this.options.encryptionKey ?? Buffer.alloc(32);
+    const cipher = createDecipheriv("aes-256-gcm", key, sealed.subarray(0, 12)).setAAD(Buffer.from(id));
+    cipher.setAuthTag(sealed.subarray(-16));
+    return Buffer.concat([cipher.update(sealed.subarray(12, -16)), cipher.final()]).toString();
   }
 
-  /** Loads persisted subscription metadata and resumes pending deliveries. Returns the subscription count. */
-  async hydrate(): Promise<number> {
-    const hooks = (await this.options.controlStore?.listWebhookMetas()) ?? [];
-    for (const hook of hooks) this.known.add(hook.principalId);
-    this.durable?.kick();
-    return hooks.length;
+  async list(principalId: string): Promise<Webhook[]> {
+    const db = await this.db;
+    const rows: WebhookRow[] = await db`SELECT * FROM belljar_webhooks WHERE principal_id = ${principalId}
+      ORDER BY created_at_ms, id`;
+    return rows.map(toWebhook);
   }
 
-  private requeue(principal: string, job: Delivery) {
-    if (job.subscription.cancellation.signal.aborted || this.closed) return false;
-    this.queues.set(principal, [...(this.queues.get(principal) ?? []), job]);
-    this.queued++;
-    this.pump();
+  async #register(
+    req: Request,
+    principalId: string,
+    permits: (url: URL) => boolean,
+  ): Promise<RegisteredWebhook> {
+    const asked = decode(createWebhook, await readJson(req, 8_192));
+    if (!asked.ok) throw badRequest(asked.reason);
+    const { url, events, secret = randomBytes(32).toString("hex") } = asked.value;
+    const { origin } = new URL(url);
+    if (!permits(new URL(url))) throw new HttpError(403, "forbidden", "webhook_origin_forbidden");
+    const target = await resolveTarget(
+      url,
+      this.options.allowLoopback === true,
+      this.#timeout(req.signal),
+    ).catch(() => {
+      throw badRequest("webhook_resolution_failed");
+    });
+    if (!target) throw badRequest("webhook_destination_refused");
+    const webhook: Webhook = { id: randomUUID(), url, events, createdAtMs: Date.now() };
+    const isSaved = await exclusively(await this.db, async (tx) => {
+      const [count] = await tx`SELECT COUNT(*) AS everyone,
+        SUM(CASE WHEN principal_id = ${principalId} THEN 1 ELSE 0 END) AS mine FROM belljar_webhooks`;
+      if (Number(count.everyone) >= MAX_WEBHOOKS || Number(count.mine) >= MAX_WEBHOOKS_PER_TENANT)
+        return false;
+      const row = {
+        id: webhook.id,
+        principal_id: principalId,
+        url,
+        events: events.join(","),
+        secret: this.#seal(secret, webhook.id),
+        created_at_ms: webhook.createdAtMs,
+      };
+      await tx`INSERT INTO belljar_webhooks ${tx(row)}`;
+      return true;
+    });
+    if (!isSaved) throw new HttpError(429, "capacity_refused", "webhook_limit");
+    // The origin only: paths and queries often carry the receiver's own secret.
+    const change = { principalId, resourceId: webhook.id, outcome: "ok" } as const;
+    this.options.audit?.record({ event: "webhook.created", ...change, meta: { origin } });
+    return { webhook, secret };
+  }
+
+  async #remove(principalId: string, id: string): Promise<boolean> {
+    const db = await this.db;
+    const { count } =
+      await db`DELETE FROM belljar_webhooks WHERE principal_id = ${principalId} AND id = ${id}`;
+    if (!count) return false;
+    await db`DELETE FROM belljar_deliveries WHERE webhook_id = ${id}`;
+    this.options.audit?.record({ event: "webhook.deleted", principalId, resourceId: id, outcome: "ok" });
     return true;
   }
 
-  async handle(req: Request, principal: string, requestId: string, permits?: (url: URL) => boolean) {
-    const path = new URL(req.url).pathname;
-    const headers = { "cache-control": "no-store", "x-request-id": requestId };
-    const error = (status: number, code: string, reason: string) =>
-      Response.json({ error: { code, reason, requestId } }, { status, headers });
-    const ops = this.durable?.deadLetterOps() ?? this.memoryDlq.ops((p, job) => this.requeue(p, job));
-    const dlq = await handleDeadLetterRoute(req, principal, headers, error, ops);
-    if (dlq) return dlq;
-    const missing = () => error(404, "not_found", "webhook_not_found");
-    const records = this.tenants.get(principal);
-    const store = this.options.controlStore;
-    if (req.method === "DELETE") {
-      const id = /^\/v1\/webhooks\/([^/]+)$/.exec(path)?.[1];
-      const entry = id && records?.get(id);
-      if (!id || !(entry || (store && (await store.deleteWebhook(principal, id))))) return missing();
-      this.targets.delete(id);
-      if (entry && records) {
-        records.delete(id);
-        if (!records.size) this.tenants.delete(principal);
-        this.size--;
-        entry.cancellation.abort();
-        const queue = this.queues.get(principal) ?? [];
-        const kept = queue.filter((job) => job.subscription !== entry);
-        this.queued -= queue.length - kept.length;
-        if (kept.length) this.queues.set(principal, kept);
-        else this.queues.delete(principal);
-        this.memoryDlq.drop((e) => e.job.subscription === entry);
-      }
-      this.options.onMutation?.("webhook.deleted", { principalId: principal, webhookId: id });
-      return new Response(null, { status: 204, headers });
-    }
-    if (path !== "/v1/webhooks") return missing();
-    if (req.method === "GET") {
-      const live = Array.from(records?.values() ?? [], (x) => x.webhook);
-      const webhooks = store ? (await store.listWebhookMetas(principal)).map(metaToWebhook) : live;
-      return Response.json({ webhooks }, { headers });
-    }
-    if (req.method !== "POST") return missing();
-    if (req.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json")
-      return error(415, "unsupported_media_type", "expected_application_json");
-    const input = await readBoundedJson(req, 8192);
-    if (!input.ok)
-      return error(input.reason === "payload_too_large" ? 413 : 400, "bad_request", input.reason);
-    const decoded = decodeCreateWebhook(input.value);
-    if (!decoded.ok) return error(400, "bad_request", decoded.reason);
-    const { url, events, secret = randomBytes(32).toString("hex") } = decoded.value;
-    if (permits && !permits(new URL(url))) return error(403, "forbidden", "webhook_origin_forbidden");
-    const full = async () =>
-      store
-        ? (await store.listWebhookMetas(principal)).length >= MAX_WEBHOOKS_PER_TENANT ||
-          (await store.listWebhookMetas()).length >= MAX_WEBHOOKS
-        : this.size >= MAX_WEBHOOKS || (records?.size ?? 0) >= MAX_WEBHOOKS_PER_TENANT;
-    const limited = () => error(429, "capacity_refused", "webhook_limit");
-    if ((await full()) || this.resolving >= 32) return limited();
-    this.resolving++;
-    let target: Subscription["target"] | undefined;
-    try {
-      target = await resolveSafeWebhookTarget(url, this.options.allowLoopbackWebhooks === true, {
-        signal: req.signal,
-        timeoutMs: this.options.webhookTimeoutMs ?? 5000,
-      });
-    } catch {
-      return error(400, "bad_request", "webhook_resolution_failed");
-    } finally {
-      this.resolving--;
-    }
-    if (!target) return error(400, "bad_request", "webhook_destination_refused");
-    if (this.closed || req.signal.aborted) return error(503, "service_unavailable", "webhooks_closed");
-    const webhook = { id: randomUUID(), url, events, createdAtMs: Date.now() };
-    if (store) {
-      const saved = await store.saveWebhookIfUnderQuota(
-        { ...webhook, principalId: principal, secret },
-        { maxPerTenant: MAX_WEBHOOKS_PER_TENANT, maxTotal: MAX_WEBHOOKS },
-      );
-      if (!saved) return limited();
-      this.targets.set(webhook.id, { url, target });
-      this.known.add(principal);
-    } else {
-      if (this.size >= MAX_WEBHOOKS || (this.tenants.get(principal)?.size ?? 0) >= MAX_WEBHOOKS_PER_TENANT)
-        return limited();
-      const tenant = this.tenants.get(principal) ?? new Map<string, Subscription>();
-      tenant.set(webhook.id, { webhook, secret, target, cancellation: new AbortController() });
-      this.tenants.set(principal, tenant);
-      this.size++;
-    }
-    // Origin only: webhook paths and queries often carry the receiver's own secret (Slack, Teams).
-    const info = { principalId: principal, webhookId: webhook.id, url: new URL(url).origin };
-    this.options.onMutation?.("webhook.created", info);
-    return Response.json({ webhook, secret }, { status: 201, headers });
+  async #deadLetters(principalId: string, params: URLSearchParams): Promise<WebhookDeadLetter[]> {
+    const asked = decode(deadLetterQuery, Object.fromEntries(params));
+    if (!asked.ok) throw badRequest(asked.reason);
+    const { webhookId, limit = 50 } = asked.value;
+    const db = await this.db;
+    const rows: DeliveryRow[] = await db`SELECT * FROM belljar_deliveries
+      WHERE principal_id = ${principalId} AND status = 'dead_letter'
+      ${webhookId === undefined ? db`` : db`AND webhook_id = ${webhookId}`}
+      ORDER BY updated_at_ms DESC, id LIMIT ${limit}`;
+    return rows.map(toDeadLetter);
   }
 
-  /** Pass `eventId` when another replica may report the same event; it fixes the `deliveryId`. */
-  emit(principal: string, event: WebhookEvent, leaseId: string, eventId?: string) {
-    if (this.durable)
-      return this.closed ? undefined : this.durable.enqueue(principal, event, leaseId, eventId);
-    const records = this.tenants.get(principal);
-    if (!records) return;
-    const occurredAtMs = Date.now();
-    for (const subscription of records.values()) {
-      if (!subscription.webhook.events.includes(event)) continue;
-      const queue = this.queues.get(principal) ?? [];
-      if (queue.length >= MAX_QUEUED_PER_TENANT || this.queued >= MAX_QUEUED) {
-        this.dropped++;
-        continue;
-      }
-      const deliveryId = webhookDeliveryId(subscription.webhook.id, eventId);
-      queue.push({ subscription, payload: { event, leaseId, occurredAtMs, deliveryId } });
-      this.queues.set(principal, queue);
-      this.queued++;
-    }
-    this.pump();
+  async #retry(principalId: string, id: string): Promise<WebhookDeadLetter | undefined> {
+    const db = await this.db;
+    const [row]: DeliveryRow[] = await db`UPDATE belljar_deliveries SET status = 'pending', attempts = 0,
+      updated_at_ms = ${Date.now()} WHERE principal_id = ${principalId} AND id = ${id} AND status = 'dead_letter'
+      RETURNING *`;
+    this.#deliverWaiting();
+    return row && toDeadLetter(row);
   }
 
-  /** The first tenant in round-robin order with queued work and a free per-tenant slot. */
-  private nextJob(): { principal: string; job: Delivery } | undefined {
-    for (const [principal, queue] of this.queues) {
-      if ((this.activeByTenant.get(principal) ?? 0) >= MAX_ACTIVE_PER_TENANT) continue;
-      const job = queue.shift();
-      this.queues.delete(principal);
-      if (!job) continue;
-      if (queue.length) this.queues.set(principal, queue);
-      this.queued--;
-      return { principal, job };
-    }
-    return undefined;
+  async #drop(principalId: string, id: string): Promise<boolean> {
+    const db = await this.db;
+    const { count } = await db`DELETE FROM belljar_deliveries
+      WHERE principal_id = ${principalId} AND id = ${id} AND status = 'dead_letter'`;
+    return count > 0;
   }
 
-  private pump() {
-    while (this.active.size < MAX_ACTIVE) {
-      const next = this.nextJob();
-      if (!next) return;
-      const { principal, job } = next;
-      this.activeByTenant.set(principal, (this.activeByTenant.get(principal) ?? 0) + 1);
-      const task = Promise.resolve()
-        .then(() => deliver(job, this.options.webhookTimeoutMs ?? 5000))
-        .catch((error: unknown) => {
-          if (job.subscription.cancellation.signal.aborted) return;
-          this.failed++;
-          this.memoryDlq.fail(principal, job.subscription.webhook.id, job.payload, error, job);
-        })
-        .finally(() => {
-          const left = (this.activeByTenant.get(principal) ?? 1) - 1;
-          if (left > 0) this.activeByTenant.set(principal, left);
-          else this.activeByTenant.delete(principal);
-          this.active.delete(task);
-          this.pump();
-        });
-      this.active.add(task);
+  /** `/v1/webhooks` and `/v1/webhooks/dlq`; another tenant's ids look missing. */
+  async serve(
+    req: Request,
+    principalId: string,
+    requestId: string,
+    permits: (url: URL) => boolean,
+  ): Promise<Response> {
+    const { pathname, searchParams } = new URL(req.url);
+    const [, hook, letter, retry] =
+      /^\/v1\/webhooks(?:\/(?!dlq)([^/]+)|\/dlq(?:\/([^/]+)(\/retry)?)?)?$/.exec(pathname) ?? [];
+    const isDlq = pathname.startsWith("/v1/webhooks/dlq");
+    const reply = (status: number, payload: unknown) => jsonReply(status, payload, requestId);
+    if (!hook && !isDlq && req.method === "GET")
+      return reply(200, { webhooks: await this.list(principalId) });
+    if (!hook && !isDlq && req.method === "POST")
+      return reply(201, await this.#register(req, principalId, permits));
+    if (isDlq && !letter && req.method === "GET")
+      return reply(200, { deliveries: await this.#deadLetters(principalId, searchParams) });
+    if (letter && retry && req.method === "POST") {
+      const delivery = await this.#retry(principalId, letter);
+      if (delivery) return reply(202, { ok: true, delivery });
     }
+    const isDeleted =
+      req.method === "DELETE" &&
+      (hook
+        ? await this.#remove(principalId, hook)
+        : letter && !retry && (await this.#drop(principalId, letter)));
+    if (!isDeleted)
+      throw new HttpError(404, "not_found", isDlq ? "webhook_delivery_not_found" : "webhook_not_found");
+    return new Response(null, {
+      status: 204,
+      headers: { "cache-control": "no-store", "x-request-id": requestId },
+    });
   }
 
-  async close() {
-    this.closed = true;
-    this.queues.clear();
-    this.queued = 0;
-    for (const records of this.tenants.values())
-      for (const entry of records.values()) entry.cancellation.abort();
-    this.tenants.clear();
-    this.memoryDlq.drop(() => true);
-    this.size = 0;
-    await this.durable?.close();
-    await Promise.all(this.active);
+  /** Stops sending. What is still queued is sent by whoever opens the database next. */
+  async close(): Promise<void> {
+    clearInterval(this.#sweep);
+    this.#stop.abort();
+    await this.#claims;
+    await Promise.all(this.#work);
   }
 }

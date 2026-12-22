@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { isIP } from "node:net";
 import tls from "node:tls";
-import type {
-  EgressMeteringStats,
-  EgressPolicy,
-  SessionCookieState,
-  UpstreamProxyConfig,
+import {
+  type EgressMeteringStats,
+  type EgressPolicy,
+  ipBytes,
+  isLoopbackIp,
+  isPrivateOrReservedIp,
+  parsePemCertificates,
+  type SessionCookieState,
+  type UpstreamProxyConfig,
 } from "@belljar/contracts";
-import { parsePemCertificates } from "@belljar/contracts";
-import { HostEgressBroker, isLoopbackIp, isPrivateOrReservedIp, redactUrl } from "@belljar/engine";
-import { parseIpv6Bytes } from "@belljar/engine/internal";
+import { HostEgressBroker, redactUrl } from "@belljar/engine";
 import type { EncryptedProfileStore } from "../profiles.ts";
 import { brokerHttpRequest } from "./broker-transport.ts";
 import {
@@ -166,10 +167,9 @@ async function validateAndPinHop(
   }
   const host = normalizeHostname(parsed.hostname);
   const loopbackOk = policy.allowLoopbackOrigins.includes(canonicalOrigin(parsed));
-  const ipKind = isIP(host);
+  const literal = ipBytes(host);
   let addrs: ReadonlyArray<{ address: string; family: number }>;
-  if (ipKind !== 0) addrs = [{ address: host, family: ipKind }];
-  else if (parseIpv6Bytes(host) !== null) addrs = [{ address: host, family: 6 }];
+  if (literal) addrs = [{ address: host, family: literal.byteLength === 4 ? 4 : 6 }];
   else {
     try {
       addrs = await lookupFn(host, { all: true, verbatim: true });

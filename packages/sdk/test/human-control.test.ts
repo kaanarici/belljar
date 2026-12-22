@@ -1,136 +1,96 @@
-import { expect, test } from "bun:test";
-import { RemoteBrowserControl, RemoteLeaseProvider } from "../src/remote-provider.ts";
-import { BrowserSession } from "../src/session.ts";
-import { createRemoteSessionOps } from "../src/session-ops.ts";
+// SPDX-License-Identifier: Apache-2.0
+// Who may act while a person or a driver holds the session, also when the network fails at the worst moment.
+import { afterAll, expect, test } from "bun:test";
+import { Daemon } from "../../daemon/test/harness.ts";
+import { connect, refuse } from "./connect.ts";
 
-function reviewFixture(options: { ttlMs?: number; refuseClose?: boolean; refuseOpen?: boolean } = {}) {
-  const calls: string[] = [];
-  const meta = {
-    seq: 0,
-    handoffState: "active",
-    latestSnapshotId: 0,
-    humanInteractionSeq: 0,
-    networkEnabled: false,
-  } as const;
-  const provider = new RemoteLeaseProvider({
-    endpoint: "http://127.0.0.1:1234",
-    apiKey: "fixture",
-    fetch: (async (_url: string, init: RequestInit) => {
-      const { op, mode, scope } = JSON.parse(String(init.body));
-      calls.push(op);
-      if (op === "issue" && options.refuseOpen) return new Response(null, { status: 503 });
-      if (op === "issue")
-        return Response.json({
-          endpoint: { scope, mode, url: "http://127.0.0.1:1234/view", discoveryPath: "/cdp", wsPath: "/ws" },
-          grant: { grantId: "view", token: "fixture", expiresAtMs: Date.now() + (options.ttlMs ?? 5000) },
-        });
-      if (op === "revoke") return new Response(null, { status: options.refuseClose ? 503 : 204 });
-      if (op !== "handoffPause" && op !== "handoffResume" && op !== "handoffCancel") {
-        throw new Error(`Unexpected ${op}`);
-      }
-      const paused = op === "handoffPause";
-      return Response.json({
-        value: { state: paused ? "paused_for_human" : op === "handoffCancel" ? "active" : "resumed" },
-        meta: { ...meta, seq: calls.length, handoffState: paused ? "paused_for_human" : "active" },
-      });
-    }) as typeof fetch,
-  });
-  const lease = { leaseId: "fixture", generation: 1 };
-  const control = new RemoteBrowserControl({
-    ...lease,
-    role: "owner",
-    capability: "full",
-    handle: "fixture",
-    provider,
-    initialMeta: meta,
-    sessionGrant: {
-      grantId: "test",
-      token: "fixture",
-      generation: 1,
-      scope: "session",
-      capability: "full",
-      expiresAtMs: Date.now() + 60000,
-    },
-  });
-  const session = new BrowserSession({
-    lease,
-    control,
-    provider,
-    runtime: createRemoteSessionOps(control),
-  } as unknown as ConstructorParameters<typeof BrowserSession>[0]);
-  return { session, calls };
+const daemon = new Daemon();
+afterAll(() => daemon.server.close());
+
+/** A session on the daemon, and what it asked in order. Asks named in `failing` get a 503. */
+async function setup() {
+  const failing = new Set<string>();
+  const { browser, asked } = connect(daemon, ({ body }, send) =>
+    failing.has(JSON.parse(body || "{}").op) ? refuse(503, "service_unavailable") : send(),
+  );
+  const session = await browser.open({ allow: [] });
+  asked.length = 0;
+  const ops = () => asked.map(({ body }) => JSON.parse(body).op);
+  const act = async () => (await session.act({ op: "press", key: "Enter" })).evidence.reason;
+  return { session, failing, ops, act };
 }
+const busy = { reason: "controller_busy" };
 
-test("remote controller release stays exclusive until revocation succeeds", async () => {
-  const options = { refuseClose: true };
-  const { session, calls } = reviewFixture(options);
+test("a driver keeps everyone out until the server has cut it off", async () => {
+  const { session, failing, ops, act } = await setup();
   const controller = await session.attach();
+  failing.add("revoke");
   await expect(controller.release()).rejects.toThrow();
   expect(controller.released).toBe(false);
-  await expect(session.handoff().pause()).rejects.toMatchObject({ reason: "controller_busy" });
-  options.refuseClose = false;
+  expect(await act()).toBe("controller_busy");
+  await expect(session.handoff().pause()).rejects.toMatchObject(busy);
+  failing.clear();
   await Promise.all([controller.release(), controller.release()]);
   expect(controller.released).toBe(true);
   await session.handoff().pause();
-  expect(calls).toEqual(["issue", "revoke", "revoke", "handoffPause"]);
+  expect([ops()[0], ops().at(-1)]).toEqual(["issue", "handoffPause"]);
 });
 
-test("remote review pauses before sharing and closes before resuming", async () => {
-  const { session, calls } = reviewFixture();
+test("a review pauses before the link exists and ends the link before the agent goes on", async () => {
+  const { session, ops, act } = await setup();
   const handoff = session.handoff();
-  expect(
-    await session.withHumanControl(async ({ url }) => {
-      expect(url).toContain("/view#");
-      expect(handoff.state).toBe("paused_for_human");
-      expect((await session.act({ op: "click", target: "@e1" })).evidence.reason).toBe("controller_busy");
-      await expect(handoff.resume()).rejects.toMatchObject({ reason: "controller_busy" });
-      await expect(session.attach()).rejects.toMatchObject({ reason: "controller_busy" });
-      return "resume";
-    }),
-  ).toBe("resume");
-  expect(calls).toEqual(["handoffPause", "issue", "handoffPause", "revoke", "handoffResume"]);
+  const answer = await session.withHumanControl(async ({ url }) => {
+    expect(url).toContain("#token=");
+    expect(handoff.state).toBe("paused_for_human");
+    expect(await act()).toBe("controller_busy");
+    await expect(handoff.resume()).rejects.toMatchObject(busy);
+    await expect(session.attach()).rejects.toMatchObject(busy);
+    await expect(session.withHumanControl(async () => "resume")).rejects.toMatchObject(busy);
+    return "resume";
+  });
+  expect(answer).toBe("resume");
+  expect(ops()).toEqual(["handoffPause", "issue", "handoffPause", "revoke", "handoffResume"]);
   expect(handoff.state).toBe("active");
 });
 
-test("cancel, timeout and review errors keep the agent locked out until a person approves", async () => {
-  for (const scenario of ["cancel", "timeout", "error", "revoke"]) {
-    const { session, calls } = reviewFixture({
-      ttlMs: scenario === "timeout" ? 15 : 5000,
-      refuseClose: scenario === "revoke",
-    });
-    const result = session.withHumanControl(async () => {
-      if (scenario === "error") throw new Error("Review failed");
-      if (scenario === "timeout") return new Promise<never>(() => {});
-      return scenario === "cancel" ? "cancel" : "resume";
-    });
-    if (scenario === "error" || scenario === "revoke") await expect(result).rejects.toThrow();
-    else expect(await result).toBe("cancel");
-    // The server hears the no before the link closes; in "revoke" the person approved.
-    const no = scenario === "revoke" ? [] : ["handoffPause"];
-    expect(calls).toEqual(["handoffPause", "issue", "handoffPause", ...no, "revoke"]);
+for (const ending of ["no", "timeout", "error", "link that cannot be cut"] as const)
+  test(`after a ${ending} the agent stays locked out until a person approves`, async () => {
+    const { session, failing, act } = await setup();
+    const review = session.withHumanControl(
+      async () => {
+        if (ending === "error") throw new Error("review tool broke");
+        if (ending === "timeout") return new Promise<never>(() => {});
+        if (ending === "link that cannot be cut") failing.add("revoke");
+        return ending === "no" ? "cancel" : "resume";
+      },
+      { ttlMs: ending === "timeout" ? 1_000 : 30_000 },
+    );
+    if (ending === "no" || ending === "timeout") expect(await review).toBe("cancel");
+    else await expect(review).rejects.toThrow();
     expect(session.handoff().state).toBe("paused_for_human");
+    expect(await act()).toBe("controller_busy");
+    failing.clear();
     const again = session.withHumanControl(async () => "resume");
-    if (scenario === "revoke") {
-      // The first viewer may still be connected, so nobody else is let in.
-      await expect(again).rejects.toMatchObject({ reason: "controller_busy" });
-      continue;
+    if (ending === "link that cannot be cut") {
+      // The first person may still be looking, so nobody else is let in.
+      await expect(again).rejects.toMatchObject(busy);
+      return;
     }
     expect(await again).toBe("resume");
     expect(session.handoff().state).toBe("active");
-  }
-});
+  });
 
-test("a view that never opened gives control back, but not past an earlier undecided review", async () => {
-  const options: { refuseOpen?: boolean } = { refuseOpen: true };
-  const { session } = reviewFixture(options);
+test("a link that never opened gives control back, but not past an earlier no", async () => {
+  const { session, failing } = await setup();
+  failing.add("issue");
   await expect(session.withHumanControl(async () => "resume")).rejects.toThrow();
   expect(session.handoff().state).toBe("active");
-  options.refuseOpen = false;
+  failing.clear();
   expect(await session.withHumanControl(async () => "cancel")).toBe("cancel");
-  options.refuseOpen = true;
+  failing.add("issue");
   await expect(session.withHumanControl(async () => "resume")).rejects.toThrow();
   expect(session.handoff().state).toBe("paused_for_human");
-  options.refuseOpen = false;
+  failing.clear();
   expect(await session.withHumanControl(async () => "resume")).toBe("resume");
   expect(session.handoff().state).toBe("active");
 });

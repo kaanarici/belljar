@@ -4,8 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { type HostAdmissionController, IncompleteCloseError } from "@belljar/contracts";
-import { ExtensionValidationError } from "@belljar/contracts/extensions";
+import {
+  ExtensionValidationError,
+  type HostAdmissionController,
+  IncompleteCloseError,
+} from "@belljar/contracts";
 import {
   capacityFromAdmission,
   LeaseCustody,

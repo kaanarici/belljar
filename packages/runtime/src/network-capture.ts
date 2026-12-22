@@ -226,10 +226,10 @@ export class NetworkCapture {
   }
 
   async enableDownloads(): Promise<string | null> {
-    if (this.closed || !this.bridge) return null;
+    if (this.closed) return null;
     this.downloads.dir ??= createSessionDir("downloads");
     const { dir } = this.downloads;
-    if (this.downloadsEnabled) return dir;
+    if (this.downloadsEnabled || !this.bridge) return dir;
     await this.bridge.sendBrowser("Browser.setDownloadBehavior", {
       behavior: "allowAndName",
       downloadPath: dir,

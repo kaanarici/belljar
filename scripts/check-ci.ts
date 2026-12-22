@@ -10,6 +10,7 @@ export async function runChecks(run: (args: string[]) => Promise<number>): Promi
     "check:sdks",
     "build",
     "test",
+    "jobs",
     "doctor",
     "oracle",
     "eval",

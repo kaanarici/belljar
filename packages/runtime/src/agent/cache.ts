@@ -262,6 +262,6 @@ export class ActionCache {
       version: CACHE_FORMAT_VERSION,
       entries: [...this.map.values()],
     };
-    writeAtomicPrivateFile(this.filePath, `${JSON.stringify(payload, null, 2)}\n`, 0o600);
+    writeAtomicPrivateFile(this.filePath, `${JSON.stringify(payload, null, 2)}\n`);
   }
 }

@@ -14,20 +14,15 @@ import {
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  encodeTracePubKeyHeader,
-  sha256Hex,
-  TRACE_PUBKEY_HEADER,
-  TRACE_SHA256_HEADER,
-} from "@belljar/contracts";
+import { sha256Hex, TRACE_PUBKEY_HEADER, TRACE_SHA256_HEADER } from "@belljar/contracts";
 import {
   type BelljarBrowser,
   type BrowserSession,
   generateReceiptSigningKeyPair,
   type PageSnapshot,
   type SessionTraceHandle,
-  TraceRecorder,
 } from "@belljar/sdk";
+import { TraceRecorder } from "../../runtime/test/trace-fixture.ts";
 import { createMcpHandler } from "../src/mcp.ts";
 import { replayTraceHermetic, resolveViewTraceSource, runTraceCommand } from "../src/trace-command.ts";
 import { writeTimelineHtmlFromText } from "../src/view.ts";
@@ -726,7 +721,7 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
           .writeHead(200, {
             "content-type": "application/x-ndjson; charset=utf-8",
             [TRACE_SHA256_HEADER]: fileSha,
-            [TRACE_PUBKEY_HEADER]: encodeTracePubKeyHeader(signed.publicKeyPem),
+            [TRACE_PUBKEY_HEADER]: Buffer.from(signed.publicKeyPem).toString("base64url"),
           })
           .end(body);
         return;
@@ -750,7 +745,7 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
       tamper = true;
       await expect(
         resolveViewTraceSource(`lh-1:${signed.traceId}`, { endpoint, apiKeyFile: keyFile }),
-      ).rejects.toThrow(/sha256 mismatch/i);
+      ).rejects.toThrow(/hash_mismatch/);
     } finally {
       server.close();
       rmSync(dir, { recursive: true, force: true });

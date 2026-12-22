@@ -95,7 +95,7 @@ await session.act({ op: "fill", target: "@e7", secret: "app_pw" });
 await session.act({ op: "fill", target: "@e9", secret: "app_totp" });
 ```
 
-The value is resolved only on its allowed origins, redacted from receipts, snapshots and traces, and requests carrying it (or common encodings of it) to any other origin are blocked. Secrets work with the built-in local provider; remote sessions refuse them.
+The value is resolved only on its allowed origins, redacted from receipts, snapshots and traces, and requests carrying it (or common encodings of it) to any other origin are blocked. On a remote session, register them on the session instead: `await session.registerSecret(name, value, { allowedOrigins })`.
 
 ## Native dialogs, uploads, cookies
 

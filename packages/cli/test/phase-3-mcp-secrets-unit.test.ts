@@ -246,7 +246,7 @@ describe("Phase 3 MCP handle-only secret tools (unit)", () => {
         },
       })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
       expect(okTotp.result.isError).toBeUndefined();
-      expect(fake.fills[1]).toMatchObject({ kind: "totp", target: "@e1", name: "mfa_totp" });
+      expect(fake.fills[1]).toMatchObject({ target: "@e1", name: "mfa_totp" });
     } finally {
       await handler.close();
     }

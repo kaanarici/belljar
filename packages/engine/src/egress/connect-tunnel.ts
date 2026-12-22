@@ -3,10 +3,9 @@ import { randomUUID } from "node:crypto";
 import type http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
-import { READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
+import { formatAuthorityHost, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
 import type { BrokerState, ReceiptContext } from "./broker-state.ts";
 import * as BrokerStreams from "./broker-streams.ts";
-import { formatAuthorityHost } from "./ip.ts";
 import {
   FAILOVER_CONNECT_STATUSES,
   type ParsedUpstreamProxy,

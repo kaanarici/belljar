@@ -24,6 +24,7 @@ type Client = ReturnType<typeof environment>;
 
 function environment(f: Fixtures) {
   const apiKeys = ["first", "second"].map((principalId) => ({
+    keyId: principalId,
     principalId,
     key: randomUUID(),
     allowLoopbackOrigins: [f.a, f.partner, f.receiver],
@@ -31,13 +32,9 @@ function environment(f: Fixtures) {
   }));
   const store = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
   const daemon = startDaemon({
-    hostname: "127.0.0.1",
-    port: 0,
     apiKeys,
-    profileStore: store,
     allowLoopbackWebhooks: true,
-    handleSignals: false,
-    localProviderOptions: { warmPoolSize: 0, maxConcurrent: 3 },
+    local: { warmPoolSize: 0, maxConcurrent: 3 },
   });
   const clients: BelljarBrowser[] = [];
   function client(index = 0) {

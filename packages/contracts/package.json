@@ -4,10 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./audit": "./src/audit.ts",
-    "./control-store": "./src/control-store.ts",
-    "./extensions": "./src/extensions.ts"
+    ".": "./src/index.ts"
   },
   "license": "Apache-2.0",
   "repository": {

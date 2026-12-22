@@ -29,10 +29,9 @@ test("after stop, /live/return is refused and only resume --reviewed continues",
   const apiKey = "belljar_sk_stop_return_http_123456";
   const daemon = startDaemon({
     nodeId: "node-stop",
-    bootId: "boot-stop",
     hostname: "127.0.0.1",
     port: 0,
-    customBackend: {
+    backend: {
       provider,
       status: (id: string) => provider.getLeaseStatus(id),
       capacity: () => provider.getCapacity("node-stop", "boot-stop"),

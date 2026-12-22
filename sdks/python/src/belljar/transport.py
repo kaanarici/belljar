@@ -177,7 +177,10 @@ class HttpClient:
         if bearer is not None:
             req_headers["authorization"] = f"Bearer {bearer}"
         data: bytes | None = None
-        if body is not None:
+        if isinstance(body, bytes):
+            req_headers["content-type"] = "application/octet-stream"
+            data = body
+        elif body is not None:
             req_headers["content-type"] = "application/json"
             data = json.dumps(body, separators=(",", ":")).encode("utf-8")
         if headers:

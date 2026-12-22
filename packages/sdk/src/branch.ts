@@ -2,9 +2,6 @@
 import { type ForkSessionOptions, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
 import { type BrowserSession, MAX_FORK_COUNT } from "./session.ts";
 
-/** `blockedReason` on receipts for writes a speculative branch's read-only egress refused. */
-export const SPECULATIVE_MUTATION_BLOCKED = READ_ONLY_EGRESS_BLOCKED;
-
 export interface BranchContext {
   readonly index: number;
   /** Aborted on timeout, on the caller's `signal`, or when the branch loses a race. */

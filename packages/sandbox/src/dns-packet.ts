@@ -1,4 +1,4 @@
-import { parseIpv4Octets, parseIpv6Bytes } from "@belljar/engine/internal";
+import { ipBytes } from "@belljar/contracts";
 
 export const DNS_RCODE = {
   NOERROR: 0,
@@ -274,15 +274,9 @@ export function encodeDnsResponse(
   const encodedAnswers: Uint8Array[] = [];
   if (effectiveRcode === options.rcode) {
     for (const ans of options.answers ?? []) {
-      let rdata: Uint8Array | null = null;
-      if (ans.type === DNS_QTYPE.A) {
-        const octets = parseIpv4Octets(ans.address);
-        rdata = octets ? Uint8Array.from(octets) : null;
-      } else if (ans.type === DNS_QTYPE.AAAA) {
-        rdata = parseIpv6Bytes(ans.address);
-      } else if (ans.type === DNS_QTYPE.CNAME) {
-        rdata = encodeDnsNameOrNull(ans.address);
-      }
+      const ip = ipBytes(ans.address);
+      const isRightSize = ip?.byteLength === (ans.type === DNS_QTYPE.A ? 4 : 16);
+      const rdata = ans.type === DNS_QTYPE.CNAME ? encodeDnsNameOrNull(ans.address) : isRightSize && ip;
       if (!rdata) continue;
 
       // Use compression pointer 0xC00C when answer name matches QNAME at offset 12.
