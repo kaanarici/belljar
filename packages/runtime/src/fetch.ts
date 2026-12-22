@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Reading a page without a browser: `belljar fetch`, `browser.fetch()`, `POST /v1/fetch` and `browser_fetch`.
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
-import { BelljarError, type EgressMeteringStats, type RemoteFetchFormat } from "@belljar/contracts";
+import {
+  BelljarError,
+  type EgressMeteringStats,
+  type RemoteFetchFormat,
+  type RemoteFetchReply,
+} from "@belljar/contracts";
 import { type EgressOptions, EgressStop, redactHeaders, redactUrl } from "@belljar/engine";
 import { extractHtmlDocument } from "./markdown.ts";
 import type { EncryptedProfileStore } from "./profiles.ts";
@@ -58,22 +63,7 @@ export interface FetchPageOptions extends EgressOptions {
   readonly signal?: AbortSignal;
 }
 
-export interface FetchPageResult {
-  readonly url: string;
-  readonly finalUrl: string;
-  readonly status: number;
-  readonly contentType: string;
-  readonly format: FetchOutputFormat;
-  readonly content: string;
-  readonly title?: string;
-  readonly json?: unknown;
-  readonly bytes: number;
-  readonly truncated: boolean;
-  readonly durationMs: number;
-  readonly redirectCount: number;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly egressMeteringStats: EgressMeteringStats;
-}
+export type FetchPageResult = RemoteFetchReply & { readonly egressMeteringStats: EgressMeteringStats };
 
 const CODES: ReadonlyArray<readonly [RegExp, FetchPolicyErrorCode]> = [
   [/^dns_/, "fetch_failed"],
