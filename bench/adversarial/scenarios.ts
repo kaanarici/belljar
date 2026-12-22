@@ -4,7 +4,12 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type CreateReply, formatGenerationEtag, type RegisteredWebhook } from "@belljar/contracts";
+import {
+  type CreateReply,
+  formatGenerationEtag,
+  localArtifacts,
+  type RegisteredWebhook,
+} from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
 import {
   type BelljarBrowser,
@@ -16,6 +21,7 @@ import {
   generateProfileMasterKey,
   type PageSnapshot,
 } from "@belljar/sdk";
+import { artifactProfiles } from "../../packages/daemon/src/profiles.ts";
 import { type Fixtures, fixtures } from "./fixtures.ts";
 import { agent, video } from "./media-agent.ts";
 
@@ -30,9 +36,14 @@ function environment(f: Fixtures) {
     allowLoopbackOrigins: [f.a, f.partner, f.receiver],
     allowPublicInternet: false,
   }));
-  const store = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
+  const masterKey = generateProfileMasterKey();
+  const artifacts = localArtifacts(join(tmpdir(), "artifacts"));
+  // The daemon finds in its artifact store what the same key sealed elsewhere.
+  const store = new EncryptedProfileStore({ masterKey, storage: artifactProfiles(artifacts) });
   const daemon = startDaemon({
     apiKeys,
+    artifacts,
+    encryptionKey: masterKey,
     allowLoopbackWebhooks: true,
     local: { warmPoolSize: 0, maxConcurrent: 3 },
   });
