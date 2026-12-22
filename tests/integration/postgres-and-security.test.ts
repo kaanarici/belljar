@@ -552,6 +552,7 @@ describe("Fleet + Daemon security, service auth, and operability integration", (
         expect(body.error.reason).toBe("admin_drain_disabled");
       }
       // Both services remain healthy and NOT draining
+      await router.router.pool.pollAllNow();
       expect((await fetch(`${daemon.origin}${HTTP_V1_ROUTES.readyz}`)).status).toBe(200);
       expect((await fetch(`${router.origin}${HTTP_V1_ROUTES.readyz}`)).status).toBe(200);
     } finally {

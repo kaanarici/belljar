@@ -23,6 +23,8 @@ async function firstLine(
 }
 
 test("helper passes and Bun adopts an fd in-process", async () => {
+  // The first load may compile the helper; the limit is on passing a socket, not on the C compiler.
+  await loadFdPass();
   expect((await verifyFdHandoff()).ms).toBeLessThan(1_000);
 });
 
