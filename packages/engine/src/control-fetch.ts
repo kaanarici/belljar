@@ -9,7 +9,13 @@ import {
   type FetchHeader,
   fetchHeadersToRecord,
 } from "./egress/blind-injection.ts";
-import { type ParsedTarget, parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
+import {
+  type ParsedTarget,
+  parseTargetUrl,
+  resolveAndValidateTarget,
+  type SecretVaultLike,
+} from "./egress.ts";
+import { SentHeaders } from "./sent-headers.ts";
 
 /** Headers a request hook may never set: routing, proxy credentials, and framing. */
 const HOOK_FORBIDDEN_HEADER =
@@ -68,8 +74,10 @@ async function handleRequestStage(
   networkId: string | undefined,
   frameId: string | undefined,
   frameOrigins: ReadonlyMap<string, string>,
+  sent: SentHeaders,
 ): Promise<void> {
   const rawUrl = req?.url ?? "";
+  let requestHeaders = req?.headers;
   const parsed = rawUrl ? parseTargetUrl(rawUrl) : null;
   const refuse = (blockedReason: string, errorReason = "BlockedByClient"): void => {
     pushRefusal(ctx, {
@@ -78,17 +86,30 @@ async function handleRequestStage(
       url: rawUrl,
       resourceType,
       blockedReason,
-      requestHeaders: req?.headers,
+      requestHeaders,
     });
     resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason });
   };
   // Secrets can be registered after a page loads: refresh this session's socket rules before it proceeds.
   if (ctx.socketGuardActive) await ctx.armSocketGuard(sid);
-  const exfil = await inspectPausedRequest(ctx, sid, req, networkId);
+  const vault = ctx.secretVault;
+  let exfil: Contracts.ExfilAttemptEvent | null = null;
+  if (req && vault?.guards(rawUrl)) {
+    if (parsed?.protocol === "https:") {
+      let exact = networkId ? sent.take(networkId, rawUrl) : undefined;
+      const hidden = exact ? null : vault.hiddenCopy(rawUrl, req.headers ?? {});
+      if (hidden && networkId) exact = await sent.wait(networkId, rawUrl);
+      if (hidden && !exact) exfil = hidden;
+      requestHeaders = { ...req.headers, ...exact };
+    }
+    exfil ??= await inspectPausedRequest(ctx, sid, vault, { ...req, headers: requestHeaders }, networkId);
+  }
   if (ctx.closed) return;
   if (exfil) {
     refuse(
-      exfil.encoding === "unscannable" ? "exfiltration_unscannable_body" : "exfiltration_blocked",
+      exfil.encoding === "unscannable"
+        ? `exfiltration_unscannable_${exfil.location}`
+        : "exfiltration_blocked",
       "AccessDenied",
     );
     try {
@@ -264,17 +285,16 @@ async function continueWithBlindSecrets(
 }
 
 /**
- * Scans a paused request (URL, headers, and the whole body) for out-of-scope vault secrets. A body that
+ * Scans a paused request (URL, `req.headers`, and the whole body) for out-of-scope vault secrets. A body that
  * cannot be read in full (a file- or blob-backed entry, or a failed `getRequestPostData`) fails closed.
  */
 async function inspectPausedRequest(
   ctx: FetchState,
   sid: string,
-  req: PausedRequest | undefined,
+  vault: SecretVaultLike,
+  req: PausedRequest,
   networkId: string | undefined,
 ): Promise<Contracts.ExfilAttemptEvent | null> {
-  const vault = ctx.secretVault;
-  if (!vault || vault.size === 0 || !req?.url) return null;
   const headersOnly = (): Contracts.ExfilAttemptEvent | null =>
     vault.inspectOutbound({ url: req.url ?? "", ...(req.headers ? { headers: req.headers } : {}) }) ??
     vault.unscannableBody(req.url ?? "");
@@ -301,8 +321,8 @@ async function inspectPausedRequest(
     if (typeof fetched?.postData !== "string") return headersOnly();
     body = fetched.base64Encoded ? Buffer.from(fetched.postData, "base64") : fetched.postData;
   }
-  return vault.inspectOutbound({
-    url: req.url,
+  return vault.inspectInTurns({
+    url: req.url ?? "",
     ...(req.headers ? { headers: req.headers } : {}),
     ...(body !== undefined ? { body } : {}),
   });
@@ -349,10 +369,26 @@ export function installFetchInterceptor(ctx: FetchState): void {
   ctx.fetchInterceptorInstalled = true;
   const blockOffsiteHttpsRedirects = !ctx.egressPolicy.followOffsiteRedirects;
   const frameOrigins = new Map<string, string>();
+  const sent = new SentHeaders();
+  if (ctx.secretVault)
+    ctx.addUnsubscriber(
+      ctx.cdp.on("Network.requestWillBeSent", (params, sid) => {
+        if (sid === undefined || (!ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid))) return;
+        const { url } = (params.request ?? {}) as { url?: unknown };
+        if (typeof url === "string" && url.startsWith("https:") && ctx.secretVault?.guards(url))
+          sent.add(sid, params);
+      }),
+    );
+  for (const ended of ["Network.loadingFinished", "Network.loadingFailed"])
+    ctx.addUnsubscriber(ctx.cdp.on(ended, ({ requestId }) => sent.drop(String(requestId))));
+  ctx.addUnsubscriber(
+    ctx.cdp.on("Target.detachedFromTarget", ({ sessionId }) => sent.leave(String(sessionId))),
+  );
   const offNav = ctx.cdp.on("Page.frameNavigated", (params, sid) => {
     if (sid === undefined || (!ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid))) return;
-    const frame = params.frame as { id?: unknown; url?: unknown } | undefined;
+    const frame = params.frame as { id?: unknown; parentId?: unknown; url?: unknown } | undefined;
     if (typeof frame?.id !== "string" || typeof frame.url !== "string") return;
+    if (frame.parentId === undefined) sent.leave(sid);
     const parsed = URL.parse(frame.url);
     const key = `${sid}::${frame.id}`;
     if (parsed && (parsed.protocol === "http:" || parsed.protocol === "https:")) {
@@ -382,11 +418,19 @@ export function installFetchInterceptor(ctx: FetchState): void {
     if (typeof params.responseStatusCode !== "number") {
       const networkId = typeof params.networkId === "string" ? params.networkId : undefined;
       const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
-      handleRequestStage(ctx, sid, requestId, req, resourceType, networkId, frameId, frameOrigins).catch(
-        () => {
-          resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
-        },
-      );
+      handleRequestStage(
+        ctx,
+        sid,
+        requestId,
+        req,
+        resourceType,
+        networkId,
+        frameId,
+        frameOrigins,
+        sent,
+      ).catch(() => {
+        resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
+      });
       return;
     }
     const blocked = blockOffsiteHttpsRedirects ? offsiteRedirect(params, req?.url ?? "") : null;

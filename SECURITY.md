@@ -27,14 +27,40 @@ We won't pursue legal action against good-faith research that stays within this 
 - **Cross-session isolation and CDP bridge containment**: reaching another session's targets, downloads or storage, bypassing CDP method restrictions, or leaking host environment secrets into browser processes or receipts.
 - **Encrypted profiles**: bypassing the `EncryptedProfileStore` AES-256-GCM AAD binding (`principalId`, `profileId`, `version`, `allowedOrigins`), cross-tenant decryption, version-check bypass, or plaintext on disk.
 - **Redaction**: auth headers, cookies, tokens, OAuth query parameters or URL fragments appearing unredacted in receipts, snapshots, signed receipts, or handoff pages.
-- **Secret tripwire**: a registered secret, or its URL-encoded, double-URL-encoded, base64 or base64url form, reaching an origin it isn't scoped to without being blocked.
+- **Secret tripwire**: a [copy of a registered secret](#which-copies-of-a-secret-are-blocked) reaching an origin it isn't scoped to without being blocked.
 
 ### Out of scope
 
-- Secrets that leave in a form the tripwire doesn't claim to detect (encrypted, compressed, split across requests, or otherwise transformed by page script). The tripwire is defense in depth; the egress allow-list is the containment.
+- Secrets that leave in a form the tripwire [doesn't claim to detect](#which-copies-of-a-secret-are-blocked). The tripwire is defense in depth; the egress allow-list is the containment.
 - Isolation between sessions on the local Chrome backend. Local sessions are separate processes on one host, not a multi-tenant boundary; use Firecracker for that.
 - Google Chrome, V8 or Blink vulnerabilities (report them to the Chrome security team).
 - Linux kernel, KVM or Firecracker VMM vulnerabilities (report them upstream).
 - Sites blocking or challenging Belljar sessions (403/429, CAPTCHAs, bot checks). Belljar does not solve or bypass challenges.
+
+### Which copies of a secret are blocked
+
+A request to an origin the secret isn't scoped to is refused when Belljar finds a copy of the secret in its URL, a header or its body. TOTP seeds and recently filled TOTP codes count as secrets. A copy is anything these steps can produce, in this order:
+
+1. **Text.** The secret itself, or the secret as written by `encodeURIComponent`, `encodeURI`, `escape`, `URLSearchParams`, a form, a URL's path, query or fragment, or `JSON.stringify`. The bytes may be UTF-8, windows-1252 (including the `&#1087;` a form writes for a letter that charset lacks) or, from `btoa`, Latin-1. It may also be `JSON.stringify` text in a URL's path. Line breaks may be CR LF, LF or removed, tabs may be removed with them, and spaces at the ends, beside line breaks or repeated in the middle may be gone, as long as six characters are left.
+2. **At most one re-encoding of that text.** Base64 or base64url, with or without padding, alone or inside longer encoded text such as `user:password`; or hex in either case.
+3. **Escapes.** All of it escaped by any of the writers in step 1, any number of times over. Or any of its characters as a percent-escape (`%2B`, `%u002B`) or a JSON string escape (`\/`, `\u002B`), and the characters of that escape escaped once more. What stands before or after the copy makes no difference.
+
+The same search replaces copies by `[REDACTED:<name>]` in receipts, events and traces. In a receipt of a request Chrome reported, a header value that may hold part of a secret is left out altogether. A request is also refused when its body can't be read, or when a header holds what looks like the rest of a copy and Chrome doesn't say what was there.
+
+Backslashes don't count when looking for a copy, since JSON adds and removes them. So text that has the secret with more backslashes than it should is also blocked.
+
+Not covered:
+
+- **Single characters escaped more than twice over,** or twice on top of `escape`. Most are still found, but not all. No ordinary writer does this.
+- **JSON inside JSON in a URL's path.** The path turns backslashes into slashes, which are looked for only as one round of JSON writes them.
+- **A copy stretched over more than 64 KB,** or over more than 16 times its secret's length if that is more. It may be missed where the body arrives in pieces.
+- **A header sent over `https` that Chrome hasn't reported in full.** Chrome's first report leaves out each header byte that isn't valid UTF-8, with up to three characters after it. The full report normally comes within milliseconds. It never comes for a request made as its page is left, and a page can push it out by sending about a megabyte of long addresses at once. Belljar then refuses a header that still shows at least four characters of what would be left of a copy. So a script that puts such a byte in front can still get these secrets out whole: any of six characters, TOTP codes included; some of seven to nine that begin with digits or the letters `a` to `f`; some that hold `%` or `\`; and, at any length, some whose accented letters are sent as single bytes.
+- **The request's method.** A script can make one up, and it isn't searched.
+- **A shared worker's first requests over `https`.** Belljar has Chrome pause a worker's requests before the worker runs, but now and then Chrome only starts to once the worker's script has begun. Those first requests go out unsearched. The egress allow-list still holds.
+- **A secret in a URL's path that holds `/../` or `/./`.** The browser resolves those, and drops part of the secret, before it sends the address.
+- **Short secrets with repeated spaces.** `ab    c` shown on a page reads `ab c`, which is too short to look for: it would match ordinary text.
+- **Any other change by page script:** a secret that is encrypted, compressed, hashed, reversed, changed in case (a hostname is always lowercased), cut into pieces, encoded twice (base64 of base64), or written in another charset, alphabet or notation (UTF-16, base32, line-wrapped base64, HTML entities other than a form's).
+
+A script that sets out to disguise a secret can always do so. Only fill a secret on a page you trust with it, and keep the egress allow-list short.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#threat-model-summary) for the data-lifetime table and the threat model.

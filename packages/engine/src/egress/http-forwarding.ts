@@ -25,7 +25,7 @@ import {
 import { formatAuthorityHost } from "./ip.ts";
 import { type ParsedUpstreamProxy, sanitizeUpstreamErrorReason } from "./proxy-config.ts";
 import type { BodyScanner } from "./secret-tripwire.ts";
-import { SECRET_SCAN_BODY_LIMIT } from "./secret-tripwire.ts";
+import { pushInTurns, SECRET_SCAN_BODY_LIMIT } from "./secret-tripwire.ts";
 import { dialSocks5, isSocksProtocol, type Socks5Connection, Socks5Error } from "./socks5.ts";
 import * as TargetPolicy from "./target-policy.ts";
 
@@ -161,21 +161,24 @@ export async function handleHttpProxyRequest(
   const bodyPrefix = scanner ? await BrokerStreams.readBodyPrefix(req, SECRET_SCAN_BODY_LIMIT) : null;
   const prefixChunks: Buffer[] = [];
   if (scanner && bodyPrefix) {
-    if (bodyPrefix.aborted || !state.isBindingActive(binding) || res.destroyed) {
+    const over = (): boolean => {
+      if (!bodyPrefix.aborted && state.isBindingActive(binding) && !res.destroyed) return false;
       if (!res.destroyed && !res.headersSent) {
         res.writeHead(403, { "content-type": "text/plain" });
         res.end("egress_refused: lease_revoked");
       }
-      return;
-    }
+      return true;
+    };
     for (const chunk of bodyPrefix.chunks) {
-      const scanned = scanner.push(chunk);
+      if (over()) return;
+      const scanned = await pushInTurns(scanner, chunk);
       if (scanned.exfil) {
         refuseExfil(scanned.exfil);
         return;
       }
       prefixChunks.push(scanned.forward);
     }
+    if (over()) return;
     if (bodyPrefix.ended) prefixChunks.push(scanner.end());
   }
 

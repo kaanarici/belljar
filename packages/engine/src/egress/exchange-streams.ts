@@ -8,7 +8,7 @@ import {
   receiptBase,
 } from "./broker-state.ts";
 import type { BodyPrefix } from "./broker-streams.ts";
-import type { BodyScanner } from "./secret-tripwire.ts";
+import { type BodyScanner, pushInTurns } from "./secret-tripwire.ts";
 import { leavesSite, parseTargetUrl, resolveAndValidateTarget } from "./target-policy.ts";
 
 export interface HttpExchange {
@@ -85,10 +85,19 @@ export function forwardBody(
     upstreamReq.end();
     return;
   }
-  req.on("data", (chunk: Buffer) => {
-    const scanned = scanner.push(chunk);
+  const drained = (): Promise<void> =>
+    new Promise((resolve) => {
+      const done = (): void => {
+        upstreamReq.off("drain", done).off("close", done);
+        resolve();
+      };
+      upstreamReq.on("drain", done).on("close", done);
+    });
+  const forward = async (chunk: Buffer): Promise<void> => {
+    if (upstreamReq.destroyed) return;
+    const scanned = await pushInTurns(scanner, chunk);
+    if (upstreamReq.destroyed) return;
     if (scanned.exfil) {
-      req.pause();
       upstreamReq.destroy();
       refuseExfil(scanned.exfil);
       if (!res.writableEnded) {
@@ -98,15 +107,24 @@ export function forwardBody(
       return;
     }
     if (scanned.forward.length === 0 || !countEgress(scanned.forward)) return;
-    if (!upstreamReq.write(scanned.forward)) {
-      req.pause();
-      upstreamReq.once("drain", () => req.resume());
-    }
+    if (!upstreamReq.write(scanned.forward)) await drained();
+  };
+  // One at a time and in order. A paused request may still report another chunk, or its end.
+  let work = Promise.resolve();
+  const next = (step: () => Promise<void> | void): void => {
+    work = work.then(step).catch((error: Error) => void upstreamReq.destroy(error));
+  };
+  req.on("data", (chunk: Buffer) => {
+    req.pause();
+    next(() => forward(chunk).finally(() => req.resume()));
   });
   req.once("end", () => {
-    const rest = scanner.end();
-    if (rest.length > 0 && !countEgress(rest)) return;
-    upstreamReq.end(rest);
+    next(() => {
+      if (upstreamReq.destroyed) return;
+      const rest = scanner.end();
+      if (rest.length > 0 && !countEgress(rest)) return;
+      upstreamReq.end(rest);
+    });
   });
   req.resume();
 }

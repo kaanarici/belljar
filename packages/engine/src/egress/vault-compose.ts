@@ -14,7 +14,11 @@ export interface SecretVaultLike extends Contracts.SecretResolver {
   getHandle(name: string, principalId?: string): Contracts.SecretHandle | undefined;
   resolveBlindInjections(url: string, method: string, principalId?: string): BlindInjectionEntry[];
   inspectOutbound(request: OutboundRequest): Contracts.ExfilAttemptEvent | null;
+  inspectInTurns(request: OutboundRequest): Promise<Contracts.ExfilAttemptEvent | null>;
   unscannableBody(url: string): Contracts.ExfilAttemptEvent | null;
+  guards(url: string): boolean;
+  hiddenCopy(url: string, headers: Readonly<Record<string, string>>): Contracts.ExfilAttemptEvent | null;
+  showsPart(name: string, value: string): boolean;
   bodyScanner(url: string): BodyScanner | null;
   allowsWebSocket(url: string): boolean;
   sharedOrigins(): string[];
@@ -65,6 +69,10 @@ function mergeByName<T>(primary: readonly T[], secondary: readonly T[], nameOf: 
 export function composeSecretVaults(primary: SecretVaultLike, secondary: SecretVaultLike): SecretVaultLike {
   const owner = (name: string, principalId?: string): SecretVaultLike =>
     secondary.getHandle(name, principalId) ? secondary : primary;
+  const redact = (text: string) => primary.redact(secondary.redact(text));
+  /** Each vault redacts only its own secrets from the events it makes. */
+  const clean = (event: Contracts.ExfilAttemptEvent | null) =>
+    event && { ...event, url: redact(event.url), targetOrigin: redact(event.targetOrigin) };
   return {
     get size() {
       return primary.size + secondary.size;
@@ -85,12 +93,28 @@ export function composeSecretVaults(primary: SecretVaultLike, secondary: SecretV
         .filter((entry) => !secondary.getHandle(entry.secretName, principalId)),
       ...secondary.resolveBlindInjections(url, method, principalId),
     ],
-    inspectOutbound: (request) => secondary.inspectOutbound(request) ?? primary.inspectOutbound(request),
-    unscannableBody: (url) => secondary.unscannableBody(url) ?? primary.unscannableBody(url),
+    inspectOutbound: (request) =>
+      clean(secondary.inspectOutbound(request) ?? primary.inspectOutbound(request)),
+    inspectInTurns: async (request) =>
+      clean((await secondary.inspectInTurns(request)) ?? (await primary.inspectInTurns(request))),
+    unscannableBody: (url) => clean(secondary.unscannableBody(url) ?? primary.unscannableBody(url)),
+    guards: (url) => secondary.guards(url) || primary.guards(url),
+    hiddenCopy: (url, headers) =>
+      clean(secondary.hiddenCopy(url, headers) ?? primary.hiddenCopy(url, headers)),
+    showsPart: (name, value) => secondary.showsPart(name, value) || primary.showsPart(name, value),
     bodyScanner(url) {
       const a = primary.bodyScanner(url);
       const b = secondary.bodyScanner(url);
-      return a && b ? composeScanners(a, b) : (a ?? b);
+      const scanner = a && b ? composeScanners(a, b) : (a ?? b);
+      return (
+        scanner && {
+          push(chunk) {
+            const { forward, exfil } = scanner.push(chunk);
+            return { forward, exfil: clean(exfil) };
+          },
+          end: () => scanner.end(),
+        }
+      );
     },
     allowsWebSocket: (url) => primary.allowsWebSocket(url) && secondary.allowsWebSocket(url),
     sharedOrigins() {
@@ -99,7 +123,7 @@ export function composeSecretVaults(primary: SecretVaultLike, secondary: SecretV
       const lease = new Set(secondary.sharedOrigins());
       return primary.sharedOrigins().filter((origin) => lease.has(origin));
     },
-    redact: (text) => primary.redact(secondary.redact(text)),
+    redact,
     list: () => mergeByName(primary.list(), secondary.list(), (h) => h.name),
   };
 }
