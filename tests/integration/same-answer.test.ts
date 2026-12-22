@@ -18,6 +18,7 @@ const paragraphs = (n: number) =>
 
 let received: { name: string; sha256: string }[] = [];
 let keys: string[] = [];
+let deleted = 0;
 const site = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -67,6 +68,16 @@ const site = Bun.serve({
           "Alert",
           `<button onclick="alert('Saved')">Save</button><a href="#" onclick="event.stopPropagation(); alert('Kept'); return false">Keep</a>`,
         );
+      case "/ask":
+        return html(
+          "Ask",
+          `<button id="confirm" onclick="if (confirm('Delete account?')) fetch('/del')">Delete</button>
+           <button id="prompt" onclick="if (prompt('Name?')) fetch('/del')">Name</button>
+           <button id="told" onclick="if (confirm('Delete?')) fetch('/del'); else alert('Cancelled')">Told</button>`,
+        );
+      case "/del":
+        deleted++;
+        return new Response("ok");
       case "/ticking":
         // The button does nothing; the page raises its own dialogs the whole time.
         return html(
@@ -202,7 +213,9 @@ with browser.open(allow=["${origin}"]) as session:
         print(len(common["tree"]) <= 100_000, common["truncated"])`);
     expect(ran.err).toBe("");
     const lines = ran.out.trim().split("\n");
-    expect(lines[0]).toMatch(/^True True 3000 \.\.\. \(answer cut at 500 tokens: \d+ of 3000 matching lines/);
+    expect(lines[0]).toMatch(
+      /^True True 3000 \.\.\. \(answer cut at 500 tokens: \d+ of 3000 matches; raise budgetTokens/,
+    );
     expect(lines.slice(1)).toEqual(["True None", "True True", "True True"]);
   }, 60_000);
 
@@ -212,7 +225,7 @@ with browser.open(allow=["${origin}"]) as session:
     const found = await call("browser_snapshot", { sessionId, search: "link number" });
     expect(found.data).toMatchObject({ matchedLines: 9_000, truncated: true });
     expect(found.page.length).toBeLessThanOrEqual(100_000);
-    expect(found.page).toContain("of 9000 matching lines");
+    expect(found.page).toContain("of 9000 matches; search for something rarer");
     const session = await clients.sdk("server").open({ allow: [origin] });
     await session.goto(`${origin}/links`);
     for (const pattern of ["link", /link number/]) {
@@ -327,6 +340,32 @@ describe("dialogs", () => {
     expect(pressed.data).toMatchObject({ ok: true });
   }, 60_000);
 
+  test("a question answered no is not a success, and saying yes works as the guide says", async () => {
+    deleted = 0;
+    const browse = clients.cli("ask");
+    const call = clients.mcp();
+    await browse("open", `${origin}/ask`);
+    const { sessionId } = (await call("browser_open", { url: `${origin}/ask`, allow: [origin] })).data;
+    for (const target of ["#confirm", "#prompt", "#told"]) {
+      const clicked = await browse("click", target);
+      expect(clicked.code).toBe(1);
+      expect(clicked.err).toContain("dismissed");
+      const acted = await call("browser_act", { sessionId, steps: [{ op: "click", target }] });
+      expect(acted.data.ok).toBe(false);
+      expect(acted.text).not.toContain('"confirmed"');
+    }
+    expect(deleted).toBe(0);
+
+    await browse("dialog", "accept");
+    expect(await browse("click", "#confirm")).toMatchObject({ code: 0 });
+    await call("browser_dialog", { sessionId, action: "accept" });
+    const accepted = await call("browser_act", { sessionId, steps: [{ op: "click", target: "#confirm" }] });
+    expect(accepted.data.ok).toBe(true);
+    await until(() => deleted === 2);
+    expect(deleted).toBe(2);
+    await browse("close");
+  }, 60_000);
+
   test("a dialog the page was raising anyway confirms nothing", async () => {
     for (const path of ["/ticking", "/ticking?stop"]) {
       const session = await clients.sdk("local").open({ allow: [origin] });
@@ -357,12 +396,12 @@ test("keys real keyboards have are pressed", async () => {
   keys = [];
   const session = await clients.sdk("local").open({ allow: [origin] });
   await session.goto(`${origin}/keys`);
-  for (const key of ["ContextMenu", "F13", "NumpadEnter", "Numpad5"])
+  for (const key of ["ContextMenu", "F13", "NumpadEnter", "Numpad5", "Esc", "Return", "Del"])
     expect((await session.act({ op: "press", key, target: "input" })).evidence.reason).not.toBe(
       "unknown_key",
     );
-  await until(() => keys.length === 4);
-  expect(keys.toSorted()).toEqual(["5", "ContextMenu", "Enter", "F13"]);
+  await until(() => keys.length === 7);
+  expect(keys.toSorted()).toEqual(["5", "ContextMenu", "Delete", "Enter", "Enter", "Escape", "F13"]);
 }, 60_000);
 
 test("a key that does not exist is refused before anything is pressed", async () => {
@@ -372,6 +411,7 @@ test("a key that does not exist is refused before anything is pressed", async ()
   const refused = await browse("press", "Banana", "input");
   expect(refused.code).not.toBe(0);
   expect(refused.err).toContain('Unknown key "Banana"');
+  expect((await browse("press", "Ctrl+A", "input")).err).toContain("use fill");
   expect(await browse("press", "ArrowDown", "input")).toMatchObject({ code: 0 });
   await browse("close");
   const python = await clients.python(`

@@ -54,7 +54,7 @@ export class ReviewTooLongError extends BelljarError {
 
   constructor(maxSessionMs: number, leftMs: number) {
     super(
-      `This review does not fit: a session lasts at most ${maxSessionMs / 60_000} minutes and this one can go on for ${Math.max(0, Math.floor(leftMs / 1000))} s more. Ask for less time or open a new session.`,
+      `This review does not fit: a review can keep a session for at most ${maxSessionMs / 60_000} minutes and this one can go on for ${Math.max(0, Math.floor(leftMs / 1000))} s more. Ask for less time or open a new session.`,
     );
     this.name = "ReviewTooLongError";
   }
@@ -115,13 +115,14 @@ export class LeaseStateMachine {
 
   /**
    * Keeps the lease until `untilMs` for a person's review; never shortens it. Refuses when that would make
-   * the lease outlive `maxTtlMs` from its start.
+   * the lease outlive `maxTtlMs` from its start (`MAX_REVIEWED_SESSION_MS` when no lower limit is set).
    */
   extendForReview(untilMs: number, maxTtlMs: number): number {
     this.assertNotExpired();
-    const latest = this.createdAtMs + maxTtlMs + WIRE_LIMITS.REVIEW_START_GRACE_MS;
+    const most = maxTtlMs < WIRE_LIMITS.MAX_TTL_MS ? maxTtlMs : WIRE_LIMITS.MAX_REVIEWED_SESSION_MS;
+    const latest = this.createdAtMs + most;
     if (untilMs > this._deadlineMs) {
-      if (untilMs > latest) throw new ReviewTooLongError(maxTtlMs, latest - Date.now());
+      if (untilMs > latest) throw new ReviewTooLongError(most, latest - Date.now());
       this._deadlineMs = untilMs;
     }
     return this._deadlineMs;

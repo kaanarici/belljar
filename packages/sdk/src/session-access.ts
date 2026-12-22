@@ -20,7 +20,7 @@ export interface SaveSessionProfileOptions {
 
 export interface OpenHandoffEndpointOptions {
   reason?: Contracts.HandoffReason;
-  /** How long the person has (default 5 minutes). The session stays alive for all of it, up to 30 minutes in total. */
+  /** How long the person has (default 5 minutes). The session stays alive for all of it, up to 31 minutes in total. */
   ttlMs?: number;
   profileStore?: EncryptedProfileStore;
   profileId?: string;

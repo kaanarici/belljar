@@ -176,8 +176,8 @@ export interface ActionEvidence {
   domMutated?: boolean;
   focusChanged?: boolean;
   requestMatched?: ObservedActionRequest;
-  /** The input itself raised a native dialog; the receipt's `dialogs` says which. */
-  dialogRaised?: boolean;
+  /** The input's own handlers raised an `alert`; the receipt's `dialogs` has its text. */
+  alertRaised?: boolean;
   serverRejected?: ObservedActionRequest;
   expectMiss?: {
     expected: string;

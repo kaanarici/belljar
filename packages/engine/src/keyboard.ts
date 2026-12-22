@@ -81,6 +81,8 @@ for (const [name, text, keyCode] of [
 }
 NAMED_KEYS.NumpadEnter = { ...(NAMED_KEYS.Enter as KeyDescriptor), code: "NumpadEnter" };
 
+const KEY_ALIASES = { Esc: "Escape", Return: "Enter", Del: "Delete" } as const;
+
 const US_QWERTY_CHARS: Record<string, KeyDescriptor> = {};
 
 function printable(key: string, code: string, keyCode: number, unmodifiedText = key): KeyDescriptor {
@@ -111,7 +113,8 @@ for (const [plain, shifted, code, keyCode] of [
 
 /** Refuses a name no keyboard has (`unknown_key`), so a typo is never reported as pressed. */
 export function resolveKeyDescriptor(rawKey: string): KeyDescriptor {
-  if (Object.hasOwn(NAMED_KEYS, rawKey)) return NAMED_KEYS[rawKey] as KeyDescriptor;
+  const name = Object.hasOwn(KEY_ALIASES, rawKey) ? KEY_ALIASES[rawKey as keyof typeof KEY_ALIASES] : rawKey;
+  if (Object.hasOwn(NAMED_KEYS, name)) return NAMED_KEYS[name] as KeyDescriptor;
 
   const mapped = US_QWERTY_CHARS[rawKey];
   if (mapped) return mapped;
@@ -137,6 +140,11 @@ export function resolveKeyDescriptor(rawKey: string): KeyDescriptor {
     };
   }
 
+  if (/^(ctrl|control|cmd|command|meta|alt|option|shift)\s*[+-]/i.test(rawKey))
+    throw new ActionRefusalError(
+      "unknown_key",
+      `${JSON.stringify(rawKey)} is a key combination, and press sends one key. To replace or clear a field use fill; for anything else use the page's own button or menu`,
+    );
   throw new ActionRefusalError(
     "unknown_key",
     `Unknown key ${JSON.stringify(rawKey)}: use one character, or a name such as Enter, Tab, Escape, Backspace, ArrowDown, PageDown, Home or F5`,

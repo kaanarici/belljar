@@ -67,16 +67,20 @@ function knownNoopOutcome(ctx: UnannotatedCtx, post: Settle.PostActionReadback):
 }
 
 /**
- * A dialog raised by this action's own handlers. Only its tab counts: that tab runs one thing at a time, so
- * while the handlers run nothing else in it can raise one (Chrome lets no cross-origin frame raise any). The
- * handlers must still run after the answer was sent: a dialog that was due opens as they finish.
+ * Whether this action's own handlers told the user something with an `alert`. A `confirm` or `prompt` asks
+ * instead: answering it, above all with the default "no", does not show that the click did anything, and it
+ * makes an alert beside it ("Cancelled") no proof either.
+ *
+ * Only the action's tab counts: that tab runs one thing at a time, so while the handlers run nothing else in it
+ * can raise a dialog (Chrome lets no cross-origin frame raise any). The handlers must still run after the answer
+ * was sent: a dialog that was due opens as they finish.
  */
-function raisedDialog({ window }: UnannotatedCtx, post: Settle.PostActionReadback): boolean {
+function raisedAlert({ window }: UnannotatedCtx, post: Settle.PostActionReadback): boolean {
   if (window.tab === undefined) return false;
-  const dialogs = window.control.dialogEvents?.(window.tab) ?? [];
-  return (post.inputWindows ?? []).some(([start, end]) =>
-    dialogs.some((d) => d.openedAtMs >= start && d.timestampMs < end),
+  const raised = (window.control.dialogEvents?.(window.tab) ?? []).filter((d) =>
+    (post.inputWindows ?? []).some(([start, end]) => d.openedAtMs >= start && d.timestampMs < end),
   );
+  return raised.length > 0 && raised.every((d) => d.type === "alert");
 }
 
 async function isKnownNoopAfterWindow(
@@ -127,8 +131,8 @@ async function finalizeUnannotatedTerminal(
     ...(fused?.expression ? { snapshotExpression: fused.expression } : {}),
     t0,
   });
-  const dialogRaised = raisedDialog(ctx, post);
-  if (!hasPossibleHandler && !dialogRaised) return knownNoopOutcome(ctx, post);
+  const alertRaised = raisedAlert(ctx, post);
+  if (!hasPossibleHandler && !alertRaised) return knownNoopOutcome(ctx, post);
 
   const finalNet = inspectNetwork(window, preOrigin, causalScope);
   if (finalNet.failed.length > 0 && !navTracker?.detected) {
@@ -164,14 +168,14 @@ async function finalizeUnannotatedTerminal(
     urlChanged: causalUrlChanged,
   });
   const positive =
-    dialogRaised ||
+    alertRaised ||
     causalUrlChanged ||
     checkedFlipped ||
     valueChanged ||
     Boolean(post.persistentDomChanged) ||
     (focusChanged && (step.op === "press" || pre.targetEditable));
   if (positive) {
-    const shown = dialogRaised ? { ...evidence, dialogRaised } : evidence;
+    const shown = alertRaised ? { ...evidence, alertRaised } : evidence;
     return finalizeResult("confirmed", shown, post, result, fused, {
       settleEnabled,
       expectationPresent: false,

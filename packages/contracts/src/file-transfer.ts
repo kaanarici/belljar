@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, randomUUID } from "node:crypto";
 import {
-  constants,
-  copyFileSync,
   createReadStream,
   linkSync,
   lstatSync,
@@ -99,14 +97,17 @@ async function writeFully(file: FileHandle, chunk: Uint8Array): Promise<void> {
   }
 }
 
-/** Puts a finished file at `destPath`, failing with `EEXIST` instead of replacing one that is there. */
+/** Moves a finished file to `destPath` on the same drive, failing with `EEXIST` instead of replacing one that is there. */
 export function placeWithoutReplacing(source: string, destPath: string): void {
   try {
     linkSync(source, destPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
-    // exFAT and some network drives have no hard links.
-    copyFileSync(source, destPath, constants.COPYFILE_EXCL);
+    // exFAT and some network drives have no hard links. A file created between this check and the rename would
+    // be replaced; copying instead could leave half a file under the final name.
+    if (lstatSync(destPath, { throwIfNoEntry: false }))
+      throw Object.assign(new Error(`EEXIST: file already exists, '${destPath}'`), { code: "EEXIST" });
+    renameSync(source, destPath);
   }
 }
 

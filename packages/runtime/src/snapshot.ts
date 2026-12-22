@@ -361,7 +361,7 @@ function snapshotLineMatcher(pattern: string | RegExp): (line: string) => boolea
 
 /**
  * Keeps matching lines, ±contextLines around them, and every indentation ancestor; `...` marks gaps. An
- * answer that does not fit its budget keeps the first matches and says how many there are.
+ * answer that does not fit its budget keeps matches before their surroundings and says how many it shows.
  */
 export function scanSnapshot(
   snapshotText: string,
@@ -390,23 +390,41 @@ export function scanSnapshot(
   if (matchedLines === 0)
     return { matchText: notice ?? "", totalLines, matchedLines, truncated: notice !== undefined };
 
+  // Room for a gap marker and the line breaks.
+  const cost = (i: number) => (lines[i]?.length ?? 0) + 5;
   const cutNotice = (shown: number) =>
-    `... (answer cut at ${budget} tokens: ${shown} of ${matchedLines} matching lines; search for something rarer)`;
-  const order = [...keep].sort((a, b) => a - b);
-  const whole = order.reduce((sum, i) => sum + (lines[i]?.length ?? 0) + 5, notice?.length ?? 0);
+    `... (answer cut at ${budget} tokens: ${shown} of ${matchedLines} matches; ${
+      budget < MAX_SEARCH_ANSWER_TOKENS
+        ? `raise budgetTokens, up to ${MAX_SEARCH_ANSWER_TOKENS}`
+        : "search for something rarer"
+    })`;
+  let shown = matchedLines;
+  const whole = [...keep].reduce((sum, i) => sum + cost(i), notice?.length ?? 0);
   const fits = whole <= budget * 4;
-  let left = fits ? whole : budget * 4 - cutNotice(matchedLines).length - (notice ? notice.length + 1 : 0);
-  let shown = 0;
+  if (!fits) {
+    let left = budget * 4 - cutNotice(matchedLines).length - (notice ? notice.length + 1 : 0);
+    const take = (from: Iterable<number>) => {
+      const taken: number[] = [];
+      for (const i of from) {
+        if (cost(i) > left) continue;
+        left -= cost(i);
+        taken.push(i);
+      }
+      return taken;
+    };
+    // Matches first; what surrounds them only fills the room that is left.
+    const found = take(matched);
+    shown = found.length;
+    const around = shown > 0 ? take([...keep].filter((i) => !matched.has(i))) : [];
+    keep.clear();
+    for (const i of [...found, ...around]) keep.add(i);
+  }
+
   const out: string[] = [];
   let prev = -1;
-  for (const i of order) {
-    const line = lines[i] ?? "";
-    // Room for a gap marker and the line breaks.
-    left -= line.length + 5;
-    if (left < 0) break;
+  for (const i of [...keep].sort((a, b) => a - b)) {
     if (i > prev + 1) out.push("...");
-    out.push(line);
-    if (matched.has(i)) shown++;
+    out.push(lines[i] ?? "");
     prev = i;
   }
   if (!fits) out.push(cutNotice(shown));

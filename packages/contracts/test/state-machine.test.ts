@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   ControlAuthError,
   ControlTokenStore,
@@ -316,4 +318,34 @@ describe("ControlTokenStore", () => {
     }
     expect(reason).toBe("token_revoked");
   });
+});
+
+test("a review never outlasts an operator's session limit, and the refusal names the real maximum", () => {
+  const minute = 60_000;
+  const open = () => {
+    const nowMs = Date.now();
+    const machine = new LeaseStateMachine({
+      leaseId: "l",
+      principalId: "p",
+      deadlineMs: nowMs + minute,
+      nowMs,
+    });
+    return { nowMs, machine };
+  };
+  const limited = open();
+  expect(limited.machine.extendForReview(limited.nowMs + 10 * minute, 10 * minute)).toBe(
+    limited.nowMs + 10 * minute,
+  );
+  expect(() => limited.machine.extendForReview(limited.nowMs + 10 * minute + 1, 10 * minute)).toThrow(
+    "at most 10 minutes",
+  );
+  const usual = open();
+  expect(usual.machine.extendForReview(usual.nowMs + 31 * minute, 30 * minute)).toBe(
+    usual.nowMs + 31 * minute,
+  );
+  expect(() => usual.machine.extendForReview(usual.nowMs + 31 * minute + 1, 30 * minute)).toThrow(
+    "at most 31 minutes",
+  );
+  const readme = readFileSync(join(import.meta.dir, "../../../README.md"), "utf8");
+  expect(readme).toContain("up to 31 minutes from when it opened, or a lower limit");
 });

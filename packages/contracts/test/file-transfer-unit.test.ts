@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,6 +88,10 @@ test.if(process.platform === "darwin")(
     try {
       const dest = join(mount, "report.csv");
       await saveAtomically(dest, chunks("mine"), 1024, { exclusive: true });
+      // A file over half the drive: there is only ever one copy of it, finished before it gets its name.
+      const large = join(mount, "large.bin");
+      await saveAtomically(large, new Uint8Array(4.5 * 1024 * 1024), 8 * 1024 * 1024, { exclusive: true });
+      expect(statSync(large).size).toBe(4.5 * 1024 * 1024);
       const again = saveAtomically(dest, chunks("other"), 1024, { exclusive: true });
       await expect(again).rejects.toMatchObject({ code: "EEXIST" });
       expect(readFileSync(dest, "utf8")).toBe("mine");

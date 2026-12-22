@@ -300,7 +300,7 @@ export interface LeaseProvider {
   revokeControlToken?(leaseId: string, tokenIdOrHash: string): boolean;
   /**
    * Keeps the lease alive until `untilMs` so a person's review is not cut off; returns the lease's deadline.
-   * Throws `ReviewTooLongError` when the lease would last longer than `maxTtlMs` (30 minutes) in total.
+   * Throws `ReviewTooLongError` when the lease would last longer than `maxTtlMs`, or 31 minutes, in total.
    */
   extendForReview?(leaseId: string, generation: number, untilMs: number, maxTtlMs?: number): number;
   /**

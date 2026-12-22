@@ -77,7 +77,7 @@ for (const where of ["local", "server"] as const) {
       },
       { ttlMs: 32 * 60_000 },
     );
-    await expect(tooLong).rejects.toThrow(/30 minutes and this one can go on for \d+ s more/);
+    await expect(tooLong).rejects.toThrow(/31 minutes and this one can go on for \d+ s more/);
     expect(shown).toBe(false);
     expect((await session.act({ op: "press", key: "Tab" })).evidence.reason).not.toBe("controller_busy");
 
@@ -106,7 +106,7 @@ test("MCP: the link browser_yield returns outlives the session's own time", asyn
   await call("browser_act", { sessionId, steps: [{ op: "click", target: "input" }] });
   const refused = await call("browser_yield", { sessionId, action: "start", ttlMs: 32 * 60_000 });
   expect(refused.isError).toBe(true);
-  expect(refused.text).toContain("30 minutes");
+  expect(refused.text).toContain("31 minutes");
   const { viewerUrl } = (await call("browser_yield", { sessionId, action: "start", ttlMs: REVIEW_MS })).data;
   await Bun.sleep(SESSION_MS + 1_000);
   expect(await person(viewerUrl, "input", { type: "type", text: "over mcp" })).toBe(200);
