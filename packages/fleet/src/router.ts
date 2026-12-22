@@ -126,6 +126,7 @@ export class FleetRouter {
       ...options,
       ...(this.controlStore ? { controlStore: this.controlStore } : {}),
       claimOwner: options.claimOwner ?? this.routerId,
+      findLeaseOwner: (lease) => this.intentStore.findLeaseOwner?.(lease) ?? Promise.resolve(null),
       onMutation: (event, info) => {
         this.auditService.recordAsync({
           event,
@@ -138,6 +139,7 @@ export class FleetRouter {
       },
       onLeaseEvent: (event, info) => {
         this.auditService.recordAsync({
+          id: info.eventId,
           event,
           principalId: info.principalId,
           ...(info.credentialId ? { credentialId: info.credentialId } : {}),

@@ -18,6 +18,7 @@ import {
   DurableWebhookQueue,
   handleDeadLetterRoute,
   MemoryDeadLetters,
+  webhookDeliveryId,
 } from "./webhook-dlq.ts";
 
 export interface WebhookOptions {
@@ -424,8 +425,10 @@ export class WebhookRegistry {
     return Response.json({ webhook, secret }, { status: 201, headers });
   }
 
-  emit(principal: string, event: WebhookEvent, leaseId: string) {
-    if (this.durable) return this.closed ? undefined : this.durable.enqueue(principal, event, leaseId);
+  /** Pass `eventId` when another replica may report the same event; it fixes the `deliveryId`. */
+  emit(principal: string, event: WebhookEvent, leaseId: string, eventId?: string) {
+    if (this.durable)
+      return this.closed ? undefined : this.durable.enqueue(principal, event, leaseId, eventId);
     const records = this.tenants.get(principal);
     if (!records) return;
     const occurredAtMs = Date.now();
@@ -436,7 +439,8 @@ export class WebhookRegistry {
         this.dropped++;
         continue;
       }
-      queue.push({ subscription, payload: { event, leaseId, occurredAtMs, deliveryId: randomUUID() } });
+      const deliveryId = webhookDeliveryId(subscription.webhook.id, eventId);
+      queue.push({ subscription, payload: { event, leaseId, occurredAtMs, deliveryId } });
       this.queues.set(principal, queue);
       this.queued++;
     }

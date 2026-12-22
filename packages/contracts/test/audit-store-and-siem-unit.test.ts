@@ -205,6 +205,25 @@ describe("zero-secret redaction", () => {
   });
 });
 
+test("an id already in the store is recorded once and the chain stays valid, on every backend", async () => {
+  for (const store of [
+    new MemoryAuditStore(),
+    new SqliteAuditStore(":memory:"),
+    new PostgresAuditStore({ client: fakePostgres().client }),
+  ]) {
+    const first = await store.append(ev({ id: "lease-1-created", nodeId: "router-a" }));
+    expect(await store.append(ev({ id: "lease-1-created", nodeId: "router-b" }))).toEqual(first);
+    await store.append(ev({ id: "lease-2-created" }));
+    const { events } = await store.query({});
+    expect(events.map((e) => [e.seq, e.id, e.nodeId])).toEqual([
+      [1, "lease-1-created", "router-a"],
+      [2, "lease-2-created", "node-a"],
+    ]);
+    expect(verifyAuditChain(events).ok).toBe(true);
+    await store.close();
+  }
+});
+
 async function exerciseQueries(store: AuditStore) {
   await fill(store, 9, (i) => ({
     principalId: i % 3 === 0 ? null : i % 3 === 1 ? "alice" : "bob",

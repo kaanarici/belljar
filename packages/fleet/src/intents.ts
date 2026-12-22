@@ -346,6 +346,15 @@ export class SqliteCreateIntentStore implements Intent.CreateIntentStore {
     return this.getSync(principalId, credentialId, idempotencyKey);
   }
 
+  async findLeaseOwner({ nodeId, bootId, leaseId }: Intent.PlacedLease) {
+    const rows = this.db
+      .query(
+        "SELECT * FROM fleet_create_intents WHERE attempt_boot_id = ? AND attempt_node_id = ? AND accepted_meta_json LIKE ?",
+      )
+      .all(bootId, nodeId, `%${leaseId}%`) as Record<string, unknown>[];
+    return rows.map(mapRow).find((r) => r.acceptedMeta?.daemonLeaseId === leaseId) ?? null;
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
