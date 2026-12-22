@@ -20,9 +20,9 @@ const resumes = () =>
     existsSync(join(root, path)),
   );
 
-async function start() {
+async function start(...args: string[]) {
   const env = { ...process.env, TMPDIR: root, BELLJAR_DAEMON_API_KEY: apiKey };
-  const child = Bun.spawn([process.execPath, cli, "daemon", "--host", "127.0.0.1", "--port", "0"], {
+  const child = Bun.spawn([process.execPath, cli, "daemon", "--host", "127.0.0.1", "--port", "0", ...args], {
     env,
     stdout: "pipe",
     stderr: "ignore",
@@ -52,6 +52,35 @@ test("an uploaded file and the browser's profile are gone after a crash and a re
     for (let i = 0; i < 100 && (resumes().length > 0 || owned().length > 0); i++) await Bun.sleep(50);
     expect(resumes()).toEqual([]);
     expect(owned()).toEqual([]);
+  } finally {
+    next.child.kill("SIGTERM");
+    await next.child.exited;
+  }
+}, 60_000);
+
+// Session owners outlive the daemon on purpose, so its restart must not mistake their files for leftovers.
+test("a session that survives a daemon crash keeps its uploaded file", async () => {
+  const owners = ["--owner-dir", join(root, "owners")];
+  const crashed = await start(...owners);
+  const browser = createBrowser({ endpoint: crashed.url, apiKey });
+  const session = await browser.open({ allow: [] });
+  await session.uploadFile("resume.pdf", Buffer.from("%PDF synthetic resume"));
+  const before = resumes();
+  expect(before).toHaveLength(1);
+  crashed.child.kill("SIGKILL");
+  await crashed.child.exited;
+
+  const next = await start(...owners);
+  try {
+    // Past the first repeat of the sweep.
+    await Bun.sleep(1_500);
+    expect(resumes()).toEqual(before);
+    const again = createBrowser({ endpoint: next.url, apiKey });
+    expect((await again.listLeaseUploads(session.lease.leaseId)).map((file) => file.filename)).toEqual([
+      "resume.pdf",
+    ]);
+    const survivor = await again.attachSession(session.lease.leaseId);
+    await survivor.close();
   } finally {
     next.child.kill("SIGTERM");
     await next.child.exited;
