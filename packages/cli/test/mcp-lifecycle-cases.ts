@@ -6,8 +6,9 @@ import type net from "node:net";
 import { type FakeControl, harness } from "./mcp-harness.ts";
 
 describe("MCP browser_yield (fake browser)", () => {
-  test("browser_yield supports local start/status/resume/cancel and cleans up endpoints on close", async () => {
-    const h = harness();
+  test("browser_yield gives control back only after the person returns it, and cleans up endpoints", async () => {
+    const ctl: FakeControl = {};
+    const h = harness({}, { ctl });
     try {
       expect(h.handler.toolNames).toEqual(expect.arrayContaining(["browser_yield", "browser_call"]));
       const sessionId = String(
@@ -46,30 +47,38 @@ describe("MCP browser_yield (fake browser)", () => {
         reason: "interactive_challenge",
       });
 
+      // Asking early leaves the person's page open.
+      expect(h.meta(await h.call("browser_yield", { sessionId, action: "resume" }))).toMatchObject({
+        sessionId,
+        status: "waiting_for_person",
+        state: "paused_for_human",
+        viewerUrl: "http://127.0.0.1:4101/view#token=tok_1",
+      });
+      expect(h.log.endpointClosures).toBe(0);
+      ctl.personReturns?.();
       expect(h.meta(await h.call("browser_yield", { sessionId, action: "resume" }))).toMatchObject({
         sessionId,
         status: "resumed",
         state: "active",
       });
-      expect(h.log.endpointClosures).toBe(1);
       expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
         state: "active",
         active: false,
       });
 
-      // Start again and cancel cleanly.
+      // Cancelling closes the page but is no approval.
       h.meta(await h.call("browser_yield", { sessionId, action: "start", reason: "auth_required" }));
       expect(h.meta(await h.call("browser_yield", { sessionId, action: "cancel" }))).toMatchObject({
         sessionId,
         status: "cancelled",
-        state: "active",
+        state: "paused_for_human",
       });
-      expect(h.log.endpointClosures).toBe(2);
+      expect(h.log.endpointClosures).toBe(1);
 
       // Active endpoint is cleaned up on browser_close.
       h.meta(await h.call("browser_yield", { sessionId, action: "start" }));
       h.meta(await h.call("browser_close", { sessionId }));
-      expect(h.log.endpointClosures).toBe(3);
+      expect(h.log.endpointClosures).toBe(2);
 
       // Active endpoint is cleaned up on handler.close().
       const s2 = String(
@@ -79,7 +88,7 @@ describe("MCP browser_yield (fake browser)", () => {
     } finally {
       await h.handler.close();
     }
-    expect(h.log.endpointClosures).toBe(4);
+    expect(h.log.endpointClosures).toBe(3);
     expect(h.log.handoffCalls).toEqual([
       "endpoint:interactive_challenge",
       "resume",
@@ -91,7 +100,8 @@ describe("MCP browser_yield (fake browser)", () => {
   });
 
   test("browser_yield falls back to pause + interactive openLiveView on remote sessions", async () => {
-    const h = harness({}, { remote: true });
+    const ctl: FakeControl = {};
+    const h = harness({}, { remote: true, ctl });
     try {
       const sessionId = String(
         h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
@@ -114,6 +124,13 @@ describe("MCP browser_yield (fake browser)", () => {
         endpointStatus: "paused",
       });
       expect(h.meta(await h.call("browser_yield", { sessionId, action: "resume" }))).toMatchObject({
+        status: "waiting_for_person",
+        state: "paused_for_human",
+        viewerUrl: "https://remote.test/live/1#token=lv_1",
+      });
+      expect(h.log.liveViewClosures).toBe(0);
+      ctl.personReturns?.();
+      expect(h.meta(await h.call("browser_yield", { sessionId, action: "resume" }))).toMatchObject({
         status: "resumed",
         state: "active",
       });
@@ -122,15 +139,18 @@ describe("MCP browser_yield (fake browser)", () => {
       h.meta(await h.call("browser_yield", { sessionId, reason: "security_block" }));
       expect(h.meta(await h.call("browser_yield", { sessionId, action: "cancel" }))).toMatchObject({
         status: "cancelled",
-        state: "active",
+        state: "paused_for_human",
       });
       expect(h.log.liveViewClosures).toBe(2);
       expect(h.log.handoffCalls).toEqual([
         "pause:auth_required",
         "live_view:interactive",
+        "review:auth_required",
+        "resume",
         "resume",
         "pause:security_block",
         "live_view:interactive",
+        "review:security_block",
         "cancel",
       ]);
     } finally {
@@ -275,7 +295,7 @@ describe("MCP lifecycle races and stable tool identity (fake browser)", () => {
     }
   });
 
-  test("an expired remote viewer cancels the handoff out of paused_for_human (status check and timer)", async () => {
+  test("an expired remote viewer is revoked and leaves the session paused (status check and timer)", async () => {
     const ctl: FakeControl = {};
     const h = harness({}, { remote: true, ctl });
     try {
@@ -296,22 +316,21 @@ describe("MCP lifecycle races and stable tool identity (fake browser)", () => {
         expect(h.log.handoffCalls).not.toContain("cancel");
         ctl.liveViewCloseFails = false;
         expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
-          state: "active",
+          state: "paused_for_human",
           active: false,
         });
       } finally {
         setSystemTime();
       }
       expect(h.log.liveViewClosures).toBe(1);
-      expect(h.log.handoffCalls.filter((c) => c === "cancel")).toHaveLength(1);
 
-      // Timer path: nobody polls; the expiry timer revokes and cancels on its own.
+      // Timer path: nobody polls; the expiry timer revokes the viewer on its own.
       h.meta(await h.call("browser_yield", { sessionId, ttlMs: 1_000 }));
       await Bun.sleep(1_150);
       expect(h.log.liveViewClosures).toBe(2);
-      expect(h.log.handoffCalls.filter((c) => c === "cancel")).toHaveLength(2);
+      expect(h.log.handoffCalls).not.toContain("cancel");
       expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
-        state: "active",
+        state: "paused_for_human",
         active: false,
       });
     } finally {
