@@ -64,7 +64,13 @@ export interface ExportedApiEndpoint {
   authRequired: boolean;
   statusCodes: number[];
   sampleCount: number;
+  /** Headers to replay with: standard ones, plus short constant ones the page's own code sent. */
   replayHeaders: Record<string, string>;
+  /**
+   * Names of headers the page sent that are left out because the value was a credential, looked like one,
+   * or changed between calls. A replay that is refused probably needs one of these. Absent when none.
+   */
+  omittedHeaders?: string[];
 }
 
 export interface ExportedApiSpec {

@@ -1,5 +1,6 @@
 import type { ActionEffect, ActionStep, ObservedActionRequest } from "@belljar/contracts";
 import { BelljarError } from "@belljar/contracts";
+import { isCredentialHeader } from "@belljar/engine";
 
 export const TRACE_FORMAT = "belljar-trace/v1";
 export const TRACE_FILE_EXTENSION = ".belljartrace";
@@ -134,17 +135,13 @@ export class TraceVerificationError extends BelljarError {
   }
 }
 
-/** Same credential-header rule the egress broker redacts with (token/secret/key/session-like names). */
-const CREDENTIAL_HEADER =
-  /^(?:authorization|proxy-authorization|cookie|set-cookie)$|(?:token|secret|api[-_]?key|key|session|password|passwd|credential)/i;
-
 export function stripSecretHeaders(
   headers: Readonly<Record<string, string>> | undefined,
 ): Record<string, string> | undefined {
   if (!headers) return undefined;
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(headers)) {
-    if (!CREDENTIAL_HEADER.test(key)) out[key.toLowerCase()] = value;
+    if (!isCredentialHeader(key)) out[key.toLowerCase()] = value;
   }
   return out;
 }

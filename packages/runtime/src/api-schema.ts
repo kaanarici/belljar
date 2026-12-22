@@ -104,14 +104,31 @@ export function templatizePathname(pathname: string): { template: string; params
   return { template: templated.join("/") || "/", params };
 }
 
-export function buildSafeReplayHeaders(headers: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(headers)) {
-    const lower = key.toLowerCase();
-    if (!SAFE_REPLAY_HEADERS.has(lower)) continue;
-    if (value === "[REDACTED]") continue;
-    out[lower] = value;
+/** Added by the browser, not the page, so a replay does not need them. */
+const BROWSER_HEADER =
+  /^(?:sec-.+|:.+|user-agent|accept-encoding|referer|origin|host|connection|content-length|priority|dnt|cache-control|pragma|upgrade-insecure-requests|if-.+|range)$/;
+/** A run long and mixed enough to be a key, token, or id rather than a setting. */
+const OPAQUE_VALUE = /(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{16,}/;
+
+/** Splits what the page sent across one endpoint's captured calls into safe replay headers and omitted names. */
+export function splitReplayHeaders(samples: readonly Readonly<Record<string, string>>[]): {
+  replayHeaders: Record<string, string>;
+  omittedHeaders?: string[];
+} {
+  const values = new Map<string, Set<string>>();
+  for (const [name, value] of samples.flatMap((headers) => Object.entries(headers))) {
+    const key = name.toLowerCase();
+    if (!BROWSER_HEADER.test(key)) values.set(key, (values.get(key) ?? new Set()).add(value));
   }
-  if (!out.accept) out.accept = "application/json";
-  return out;
+  const replayHeaders: Record<string, string> = {};
+  const omitted: string[] = [];
+  for (const [key, seen] of values) {
+    const [value = ""] = seen;
+    const constant =
+      seen.size === 1 && value.length <= 64 && !value.includes("[REDACTED") && !UUID_RE.test(value);
+    if (SAFE_REPLAY_HEADERS.has(key) || (constant && !OPAQUE_VALUE.test(value))) replayHeaders[key] = value;
+    else omitted.push(key);
+  }
+  replayHeaders.accept ||= "application/json";
+  return { replayHeaders, ...(omitted.length > 0 ? { omittedHeaders: omitted.sort() } : {}) };
 }
