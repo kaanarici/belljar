@@ -134,11 +134,14 @@ function whyNot(
 ): Ending {
   const isTunnel = /TUNNEL_CONNECTION_FAILED|PROXY_CONNECTION_FAILED/.test(errorText);
   // Chrome talks to servers of its own too, so only what concerned this page counts.
-  const reason = receipts.findLast(
-    ({ blockedReason, origin: from, status }) =>
-      blockedReason && !blockedReason.startsWith("net::") && (from === origin || status === 413),
-  )?.blockedReason;
+  const { blockedReason: reason, status = 0 } =
+    receipts.findLast(
+      ({ blockedReason, origin: from, status }) =>
+        blockedReason && !blockedReason.startsWith("net::") && (from === origin || status === 413),
+    ) ?? {};
   if (reason?.startsWith("upstream_proxy_")) return failed(`upstream_proxy_failed: ${reason} (${errorText})`);
+  // A site that hung up or could not be reached was not refused by anybody.
+  if (status >= 500) return { outcome: "source_blocked", detail: errorText };
   if (reason) return refused(reason);
   if (hasUpstreamProxy && isTunnel) return failed(`upstream_proxy_failed (${errorText})`);
   if (errorText.includes("ERR_BLOCKED_BY_CLIENT")) return refused(errorText);

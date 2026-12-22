@@ -103,6 +103,20 @@ describe("a page that did not load", () => {
     expect(why).toContain("upstream_proxy_failed");
   });
 
+  test("a site that hangs up or cannot be reached is no refusal", async () => {
+    const RESET = "net::ERR_CONNECTION_RESET";
+    for (const [reason, status] of [
+      ["socket hang up", 502],
+      ["upstream_timeout", 504],
+    ] as const)
+      expect(await fail(`${SITE}/page`, RESET, [seen(`${SITE}/page`, reason, status)])).toEqual([
+        "source_blocked",
+        RESET,
+      ]);
+    const refused = seen(SECURE, "connect ECONNREFUSED", 502);
+    expect(await fail(`${SECURE}/page`, NO_TUNNEL, [refused])).toEqual(["source_blocked", NO_TUNNEL]);
+  });
+
   test("a page that sends itself elsewhere while it loads is refused, unless that is allowed", async () => {
     const goTo = async (policy: EgressPolicy) => {
       const chrome = new FakeChrome({ "Page.navigate": { frameId: "f-1" } });
