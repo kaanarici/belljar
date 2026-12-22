@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { createBrowser } from "../src/browser.ts";
 import { settleCreate } from "../src/create-retry.ts";
 import { RemoteHttpError } from "../src/remote-control.ts";
 import { RemoteLeaseProvider } from "../src/remote-provider.ts";
@@ -51,6 +52,66 @@ test("a clear answer is never retried", async () => {
   const lost = provider([unknown, () => refused("lease_lost", 410)]);
   await expect(lost.acquire()).rejects.toMatchObject({ code: "lease_lost" });
   expect(lost.sent).toHaveLength(2);
+});
+
+test("an answer that is not an HTTP error class still ends it, and a dropped connection does not", async () => {
+  const invalid = provider([
+    unknown,
+    () => refused("invalid_argument", 400),
+    () => refused("unauthorized", 401),
+  ]);
+  await expect(invalid.acquire()).rejects.toMatchObject({ code: "invalid_argument" });
+  expect(invalid.sent).toHaveLength(2);
+  const dropped = provider([
+    unknown,
+    () => {
+      throw Object.assign(new Error("reset"), { code: "ECONNRESET" });
+    },
+    () => refused("lease_lost", 410),
+  ]);
+  await expect(dropped.acquire()).rejects.toMatchObject({ code: "lease_lost" });
+  expect(dropped.sent).toHaveLength(3);
+});
+
+test("a hung request does not outlast the time limit", async () => {
+  const started = performance.now();
+  let calls = 0;
+  const pending = settleCreate(async (signal) => {
+    if (++calls === 1) throw new RemoteHttpError({ status: 503, code: "placement_unknown" });
+    return new Promise<never>((_, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  }, 500);
+  await expect(pending).rejects.toMatchObject({ code: "placement_unknown" });
+  expect(performance.now() - started).toBeLessThan(1_200);
+});
+
+test("closing the browser while a create is unsettled ends the lease it made and hands out nothing", async () => {
+  const calls: string[] = [];
+  const entered = Promise.withResolvers<void>();
+  const browser = createBrowser({
+    endpoint: "http://127.0.0.1:1",
+    apiKey: "k",
+    fetch: (async (url: string, init: RequestInit) => {
+      calls.push(`${init.method} ${new URL(url).pathname}`);
+      if (init.method === "DELETE") return Response.json({});
+      if (calls.length === 1) {
+        entered.resolve();
+        return unknown();
+      }
+      const acquired = { ok: true, leaseId: "stray", generation: 1, deadlineMs: Date.now() + 60_000 };
+      return Response.json({ handle: "stray-handle", acquired, status: { generation: 1 } }, { status: 201 });
+    }) as unknown as typeof fetch,
+  });
+  const opening = browser.open({ allow: [] });
+  const outcome = opening.then(
+    () => "opened",
+    (error: Error) => error.name,
+  );
+  await entered.promise;
+  await browser.close();
+  expect(await outcome).toBe("SessionClosedError");
+  expect(calls).toEqual(["POST /v1/leases", "POST /v1/leases", "DELETE /v1/leases/stray-handle"]);
 });
 
 test("it gives up on time and says the outcome is unknown", async () => {
