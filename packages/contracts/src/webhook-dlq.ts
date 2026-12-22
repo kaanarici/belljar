@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Webhook retries and dead letters: the durable claim queue, the in-memory ring and `/v1/webhooks/dlq` routes.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { debuglog } from "node:util";
 import {
@@ -75,6 +75,12 @@ export function classifyDeliveryFailure(error: unknown): DeliveryFailure {
 /** Backoff after the `attempts`th failure: `baseMs`, `2 * baseMs`, ... capped at 5 minutes. */
 export const webhookRetryDelayMs = (baseMs: number, attempts: number): number =>
   Math.min(300_000, baseMs * 2 ** Math.max(0, attempts - 1));
+
+/** Replicas reporting the same `eventId` produce the same id per webhook, so receivers can drop repeats. */
+export const webhookDeliveryId = (webhookId: string, eventId: string | undefined): string =>
+  eventId === undefined
+    ? randomUUID()
+    : createHash("sha256").update(`${webhookId}\0${eventId}`).digest("hex").slice(0, 32);
 
 type ListOptions = { webhookId?: string; limit?: number };
 export interface DeadLetterOps {
@@ -171,7 +177,7 @@ export class DurableWebhookQueue {
     return this.pending.size;
   }
 
-  enqueue(principal: string, event: WebhookEvent, leaseId: string): void {
+  enqueue(principal: string, event: WebhookEvent, leaseId: string, eventId?: string): void {
     if (this.shutdown.signal.aborted) return;
     const occurredAtMs = Date.now();
     const base = {
@@ -188,7 +194,7 @@ export class DurableWebhookQueue {
     const work = (async () => {
       for (const hook of await this.store.listWebhookMetas(principal)) {
         if (!hook.events.includes(event)) continue;
-        const payload = { event, leaseId, occurredAtMs, deliveryId: randomUUID() };
+        const payload = { event, leaseId, occurredAtMs, deliveryId: webhookDeliveryId(hook.id, eventId) };
         const payloadJson = JSON.stringify(payload);
         const queued = await this.store.enqueueDelivery(
           { ...payload, ...base, ...times, webhookId: hook.id, payloadJson },

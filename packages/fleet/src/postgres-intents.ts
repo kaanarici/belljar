@@ -132,12 +132,16 @@ const EXPIRED_DELETE_SQL =
 const ADVISORY_LOCK_SQL = "SELECT pg_advisory_xact_lock($1)";
 const COUNT_SQL = "SELECT COUNT(*)::bigint AS cnt FROM fleet_create_intents";
 
+/** A frozen or partitioned database keeps its sockets open, so the health query needs its own bound. */
+const HEALTH_TIMEOUT_MS = 3_000;
+
 type Queryable = Pick<PostgresQueryClient, "query">;
 
 export class PostgresCreateIntentStore implements Intent.CreateIntentStore {
   private readonly client: PostgresQueryClient;
   private readonly limits: Intent.IntentStoreLimits;
   private closed = false;
+  private healthCheck?: Promise<boolean>;
 
   constructor(client: PostgresQueryClient, options: PostgresCreateIntentStoreOptions = {}) {
     if (typeof client.connect !== "function") {
@@ -171,13 +175,28 @@ export class PostgresCreateIntentStore implements Intent.CreateIntentStore {
     });
   }
 
-  async isHealthy(): Promise<boolean> {
-    if (this.closed) return false;
+  /** Every create asks, so callers share one check; a frozen database then holds one query, not one per create. */
+  isHealthy(): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
+    this.healthCheck ??= this.checkHealth().finally(() => {
+      this.healthCheck = undefined;
+    });
+    return this.healthCheck;
+  }
+
+  private async checkHealth(): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), HEALTH_TIMEOUT_MS);
+    });
+    const answered = this.client.query("SELECT 1 AS ok").then(
+      () => true,
+      () => false,
+    );
     try {
-      await this.client.query("SELECT 1 AS ok");
-      return true;
-    } catch {
-      return false;
+      return await Promise.race([answered, timedOut]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 

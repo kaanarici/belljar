@@ -7,6 +7,7 @@ import {
   WIRE_LIMITS,
   type WireErrorCode,
 } from "@belljar/contracts";
+import { isCatalogUnavailableError } from "./catalog-errors.ts";
 import type {
   AcceptedIntentMeta,
   CreateIntentRecord,
@@ -20,7 +21,7 @@ import {
   type PlaceResult,
 } from "./node-client.ts";
 import type { NodePlacementPool } from "./placement.ts";
-import { DEFAULT_UNAVAILABLE_RETRY_AFTER_MS, isCatalogUnavailableError } from "./proxy.ts";
+import { DEFAULT_UNAVAILABLE_RETRY_AFTER_MS } from "./proxy.ts";
 import { activeRouteKeyId, type RouteTokenKeyring, signRouteHandle } from "./route-token.ts";
 import type { FleetRouterOptions } from "./router-config.ts";
 import type { FleetRouterMetricsSnapshot } from "./router-server.ts";

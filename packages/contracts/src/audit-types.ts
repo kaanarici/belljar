@@ -57,6 +57,7 @@ export interface AuditEventInput {
   principalId: string | null;
   outcome: AuditEventOutcome;
   tsMs?: number;
+  /** Caller-chosen identity: appending an `id` already in the store returns the stored event unchanged. */
   id?: string;
   credentialId?: string;
   leaseId?: string;

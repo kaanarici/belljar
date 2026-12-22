@@ -8,6 +8,10 @@ import {
   type WebhookPayload,
   WebhookRegistry,
 } from "@belljar/contracts";
+import { AuditService } from "@belljar/contracts/audit";
+import { MemoryControlStore } from "@belljar/contracts/control-store";
+import { SqliteCreateIntentStore } from "../src/intents.ts";
+import { PostgresCreateIntentStore } from "../src/postgres-intents.ts";
 import { createFleetRouterServer } from "../src/router.ts";
 import { FleetWebhooks } from "../src/webhook-route.ts";
 
@@ -320,4 +324,100 @@ test("R6 P2-7: intent eviction drops terminal entries first and counts evictions
   expect(hooks.evictedLive).toBe(1);
   expect(hooks.isTracked("h-live-1")).toBe(false);
   expect(hooks.isTracked("h-live-5")).toBe(true);
+});
+
+test("two routers sharing their stores report one created and one terminal event per lease", async () => {
+  const key = randomUUID();
+  const node = nodeFixture();
+  const hits: WebhookPayload[] = [];
+  const sink = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      hits.push((await req.json()) as WebhookPayload);
+      return new Response(null, { status: 204 });
+    },
+  });
+  const intentStore = new SqliteCreateIntentStore(":memory:");
+  const auditService = new AuditService({ nodeId: "shared" });
+  const controlStore = new MemoryControlStore();
+  const shared = {
+    nodes: [{ nodeId: "node", origin: node.server.url.origin, capacityKey: "fixture" }],
+    authTokens: [{ key, principalId: "owner" }],
+    intentStore,
+    auditService,
+    controlStore,
+    routeSecret: randomUUID(),
+    allowLoopbackWebhooks: true,
+    dlqPollIntervalMs: 10,
+    webhookPolicy: () => ({ allowPublicInternet: false, allowAnyLoopback: true }),
+  };
+  const [a, b] = [createFleetRouterServer(shared), createFleetRouterServer(shared)];
+  const call = (origin: string, path: string, method: string, body?: unknown) =>
+    fetch(`${origin}/v1/${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${key}`,
+        "idempotency-key": "same",
+        "content-type": "application/json",
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  try {
+    await Promise.all([a, b].map((r) => r.router.pool.pollAllNow()));
+    const events = ["lease.created", "lease.ended", "lease.lost"];
+    expect((await call(a.origin, "webhooks", "POST", { url: sink.url.href, events })).status).toBe(201);
+    const replies = await Promise.all(
+      [a, b, a, b].map(
+        async (r) =>
+          (await (await call(r.origin, "leases", "POST", { ttlMs: 60_000 })).json()) as CreateReply,
+      ),
+    );
+    const handle = replies[0]?.handle ?? "";
+    expect(new Set(replies.map((r) => r.handle))).toEqual(new Set([handle]));
+
+    // A replica that never placed the lease still reports its end.
+    const c = createFleetRouterServer(shared);
+    await c.router.pool.pollAllNow();
+    for (const r of [c, a, b, c])
+      expect((await call(r.origin, `leases/${handle}`, "DELETE")).status).toBe(200);
+    const deadline = Date.now() + 2_000;
+    const idle = () => [a, b, c].every((r) => r.router.webhooks.outstanding === 0);
+    while ((new Set(hits.map((h) => h.event)).size < 2 || !idle()) && Date.now() < deadline)
+      await Bun.sleep(5);
+    await auditService.flush();
+    const audit = (await auditService.query({ principalId: "owner" })).events;
+    const lease = audit.filter((e) => e.event.startsWith("lease."));
+    expect(lease.map((e) => [e.event, e.leaseId])).toEqual([
+      ["lease.created", replies[0]?.acquired.leaseId],
+      ["lease.ended", replies[0]?.acquired.leaseId],
+    ]);
+    const distinct = new Map(hits.map((h) => [h.deliveryId, h.event]));
+    expect([...distinct.values()].sort()).toEqual(["lease.created", "lease.ended"]);
+    await c.close();
+  } finally {
+    await Promise.all([a.close(), b.close()]);
+    await auditService.close();
+    await controlStore.close();
+    await intentStore.close();
+    await node.server.stop(true);
+    await sink.stop(true);
+  }
+});
+
+test("a database that accepts queries but never answers reads as unhealthy and holds one query", async () => {
+  let queries = 0;
+  const never = () => {
+    queries++;
+    return new Promise<never>(() => {});
+  };
+  const store = new PostgresCreateIntentStore({ query: never, connect: never });
+  const started = performance.now();
+  const answers = await Promise.all(Array.from({ length: 200 }, () => store.isHealthy()));
+  expect(answers.some(Boolean)).toBe(false);
+  expect(performance.now() - started).toBeLessThan(4_500);
+  expect(queries).toBe(1);
+  // The abandoned check must not be reused, or a recovered database would stay unhealthy.
+  void store.isHealthy();
+  expect(queries).toBe(2);
 });

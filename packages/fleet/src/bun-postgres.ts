@@ -6,12 +6,15 @@ import type {
   PostgresQueryResult,
 } from "./postgres-intents.ts";
 
+/** Bun's own default is 30 s, which would hold every create that long while the database is down. */
+export const POSTGRES_CONNECT_TIMEOUT_SECONDS = 3;
+
 export interface BunPostgresQueryClientOptions {
   /** Maximum pooled connections (forwarded to `Bun.SQL`). */
   max?: number;
   /** Maximum idle connection lifetime in seconds (forwarded to `Bun.SQL`). */
   idleTimeout?: number;
-  /** Maximum connection establishment timeout in seconds (forwarded to `Bun.SQL`). */
+  /** Connection establishment timeout in seconds (default `POSTGRES_CONNECT_TIMEOUT_SECONDS`). */
   connectionTimeout?: number;
   /** Maximum connection lifetime in seconds (forwarded to `Bun.SQL`). */
   maxLifetime?: number;
@@ -178,7 +181,7 @@ export function createBunPostgresQueryClient(
     adapter: "postgres",
     ...(options.max !== undefined ? { max: options.max } : {}),
     ...(options.idleTimeout !== undefined ? { idleTimeout: options.idleTimeout } : {}),
-    ...(options.connectionTimeout !== undefined ? { connectionTimeout: options.connectionTimeout } : {}),
+    connectionTimeout: options.connectionTimeout ?? POSTGRES_CONNECT_TIMEOUT_SECONDS,
     ...(options.maxLifetime !== undefined ? { maxLifetime: options.maxLifetime } : {}),
     ...(options.tls !== undefined ? { tls: options.tls } : {}),
   };

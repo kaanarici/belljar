@@ -138,6 +138,7 @@ export class FleetRouter {
       },
       onLeaseEvent: (event, info) => {
         this.auditService.recordAsync({
+          id: info.eventId,
           event,
           principalId: info.principalId,
           ...(info.credentialId ? { credentialId: info.credentialId } : {}),

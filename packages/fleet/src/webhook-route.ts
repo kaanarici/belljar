@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
+import { createHash } from "node:crypto";
 import { debuglog } from "node:util";
 import { isLoopbackHost, type WebhookEvent, type WebhookOptions, WebhookRegistry } from "@belljar/contracts";
 import type { AuthenticatedPrincipal, PlaceResult } from "./node-client.ts";
 import { extractBearer, makeRouterError } from "./proxy.ts";
 
-type Owner = { principal: string; credentialId?: string; handle: string; terminal: boolean };
+type Owner = { principal: string; credentialId?: string; handle: string; leaseId: string; terminal: boolean };
+
+/**
+ * One identity per lease transition, whichever replica reports it. `ended` and `lost` share one, so a
+ * lease has a single terminal event: the first reported.
+ */
+const leaseEventId = (kind: "created" | "terminal", { principal, leaseId }: Owner) =>
+  createHash("sha256")
+    .update(JSON.stringify([kind, principal, leaseId]))
+    .digest("hex")
+    .slice(0, 32);
 
 /** The same egress fields a daemon API key carries; webhook URLs must pass them like any other egress. */
 export interface FleetWebhookPolicy {
@@ -25,7 +36,7 @@ export interface FleetWebhookOptions extends WebhookOptions {
   /** Called on lease lifecycle transitions (audit hook), even when no webhooks are registered. */
   readonly onLeaseEvent?: (
     event: "lease.created" | "lease.ended" | "lease.lost",
-    info: { principalId: string; credentialId?: string; leaseId: string },
+    info: { eventId: string; principalId: string; credentialId?: string; leaseId: string },
   ) => void;
 }
 
@@ -41,7 +52,10 @@ export function webhookPermits(policy: FleetWebhookPolicy) {
   };
 }
 
-/** Observe only this router's placements. A handle by itself does not authenticate the caller. */
+/**
+ * Lease events seen by this router. Replicas share no memory: each event carries a stable id and the
+ * shared stores drop repeats. A handle by itself does not authenticate the caller.
+ */
 export class FleetWebhooks extends WebhookRegistry {
   private readonly owners = new Map<string, Owner>();
   private readonly intents = new Map<string, Owner>();
@@ -79,13 +93,13 @@ export class FleetWebhooks extends WebhookRegistry {
     return this.hydration;
   }
 
-  override emit(principal: string, event: WebhookEvent, leaseId: string): void {
+  override emit(principal: string, event: WebhookEvent, leaseId: string, eventId?: string): void {
     if (this.hasControlStore && !this.hydration) {
       void this.hydrate().catch((error: unknown) => {
         debuglog("belljar")(`webhooks: lazy hydrate failed: ${String(error)}`);
       });
     }
-    super.emit(principal, event, leaseId);
+    super.emit(principal, event, leaseId, eventId);
   }
 
   isTracked(handle: string): boolean {
@@ -137,32 +151,39 @@ export class FleetWebhooks extends WebhookRegistry {
       return;
     }
     if (previous) this.owners.delete(previous.handle);
-    if (this.intents.size >= this.maxIntents) this.evictOne();
-    const owner: Owner = { principal, credentialId: actor.credentialId, handle, terminal: false };
-    this.intents.set(intent, owner);
-    this.owners.set(handle, owner);
+    const owner = this.track(intent, actor, handle, acquired.leaseId);
     if (acquired.deadlineMs <= Date.now() || (status.retirement && !status.failureCode)) {
       owner.terminal = true;
       return;
     }
-    this.emit(principal, "lease.created", handle);
-    this.onLeaseEvent?.("lease.created", {
-      principalId: principal,
-      credentialId: actor.credentialId,
-      leaseId: handle,
-    });
+    this.report(owner, "lease.created");
     if (status.failureCode) this.finish(owner, "lease.lost");
+  }
+
+  private track(intent: string, actor: AuthenticatedPrincipal, handle: string, leaseId: string): Owner {
+    if (this.intents.size >= this.maxIntents) this.evictOne();
+    const { principalId: principal, credentialId } = actor;
+    const owner: Owner = { principal, credentialId, handle, leaseId, terminal: false };
+    this.intents.set(intent, owner);
+    this.owners.set(handle, owner);
+    return owner;
+  }
+
+  private report(owner: Owner, event: "lease.created" | "lease.ended" | "lease.lost") {
+    const eventId = leaseEventId(event === "lease.created" ? "created" : "terminal", owner);
+    this.emit(owner.principal, event, owner.handle, eventId);
+    this.onLeaseEvent?.(event, {
+      eventId,
+      principalId: owner.principal,
+      credentialId: owner.credentialId,
+      leaseId: owner.leaseId,
+    });
   }
 
   private finish(owner: Owner, event: "lease.ended" | "lease.lost") {
     if (owner.terminal) return;
     owner.terminal = true;
-    this.emit(owner.principal, event, owner.handle);
-    this.onLeaseEvent?.(event, {
-      principalId: owner.principal,
-      credentialId: owner.credentialId,
-      leaseId: owner.handle,
-    });
+    this.report(owner, event);
   }
 
   observeResponse(principal: string, handle: string, response: Response): void {
@@ -194,8 +215,15 @@ export class FleetWebhooks extends WebhookRegistry {
     deleted: boolean,
     actor: AuthenticatedPrincipal | null,
     bootChanged: boolean,
+    { leaseId }: { readonly leaseId: string },
   ) {
-    const owner = this.owners.get(handle);
+    // Another replica, or this one before a restart, may have placed the lease. A 200 DELETE is the
+    // daemon confirming that this actor owned it.
+    const owner =
+      this.owners.get(handle) ??
+      (deleted && response.ok && actor
+        ? this.track(JSON.stringify([handle]), actor, handle, leaseId)
+        : undefined);
     if (!owner || owner.terminal || (actor && owner.principal !== actor.principalId)) return;
     if (deleted && response.ok) this.finish(owner, "lease.ended");
     // Grant expiry also returns 410. Only API-key status/delete or confirmed boot loss

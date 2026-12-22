@@ -107,7 +107,10 @@ export class MemoryAuditStore implements AuditStore {
   }
 
   async append(input: AuditEventInput): Promise<AuditEvent> {
-    const event = sealAuditEvent(sanitizeAuditEventInput(input), this.last.seq ? this.last : null);
+    const body = sanitizeAuditEventInput(input);
+    const known = input.id === undefined ? undefined : this.events.find((e) => e.id === body.id);
+    if (known) return known;
+    const event = sealAuditEvent(body, this.last.seq ? this.last : null);
     this.events.push(event);
     this.last = { seq: event.seq, hash: event.hash };
     while (this.events.length > this.maxEvents) this.events.shift();
@@ -144,6 +147,7 @@ const tableSql = (t: string) =>
 const indexSql = (t: string) => [
   `CREATE INDEX IF NOT EXISTS ${t}_principal_seq ON ${t} (principal_id, seq)`,
   `CREATE INDEX IF NOT EXISTS ${t}_ts ON ${t} (ts_ms)`,
+  `CREATE INDEX IF NOT EXISTS ${t}_id ON ${t} (id)`,
 ];
 
 const params = (e: AuditEvent): unknown[] => [
@@ -215,6 +219,8 @@ function exportScan(table: string, r: AuditExportRequest, ph: (n: number) => str
 const LATEST_SQL = (t: string) => `SELECT seq, hash FROM ${t} ORDER BY seq DESC LIMIT 1`;
 const INSERT_SQL = (t: string, ph: (n: number) => string) =>
   `INSERT INTO ${t} (${COLUMNS}) VALUES (${Array.from({ length: 14 }, (_, i) => ph(i + 1)).join(", ")})`;
+const BY_ID_SQL = (t: string, ph: (n: number) => string) =>
+  `SELECT ${COLUMNS} FROM ${t} WHERE id = ${ph(1)} LIMIT 1`;
 const lastOf = (row: Record<string, unknown> | undefined) =>
   row ? { seq: Number(row.seq), hash: String(row.hash) } : null;
 
@@ -259,6 +265,17 @@ export class SqliteAuditStore implements AuditStore {
     const t = SqliteAuditStore.TABLE;
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const known =
+        input.id === undefined
+          ? undefined
+          : this.all(
+              BY_ID_SQL(t, () => "?"),
+              [body.id],
+            )[0];
+      if (known) {
+        this.db.exec("COMMIT");
+        return known;
+      }
       const prev = lastOf(this.db.query(LATEST_SQL(t)).get() as Record<string, unknown> | undefined);
       const event = sealAuditEvent(body, prev);
       this.db.query(INSERT_SQL(t, () => "?")).run(...(params(event) as SQLQueryBindings[]));
@@ -353,6 +370,9 @@ export class PostgresAuditStore implements AuditStore {
     const body = sanitizeAuditEventInput(input);
     await this.init();
     return this.transaction(async (tx) => {
+      const known =
+        input.id === undefined ? undefined : (await tx.query(BY_ID_SQL(this.table, pg), [body.id])).rows[0];
+      if (known) return rowToEvent(known);
       const prev = lastOf((await tx.query(LATEST_SQL(this.table))).rows[0]);
       const event = sealAuditEvent(body, prev);
       await tx.query(INSERT_SQL(this.table, pg), params(event));
