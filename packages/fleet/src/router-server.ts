@@ -66,6 +66,7 @@ export interface RouterCore extends DirectoryRouter {
   readonly intentStore: { count(): Promise<number> };
   readonly pool: {
     getNodeCapacity(nodeId: string): { readonly bootId: string } | undefined;
+    readonly reachedNode?: boolean;
     recordEndedLease?(nodeId: string): void;
     recordTransportFailure?(nodeId: string): void;
     recordTransportSuccess?(nodeId: string): void;
@@ -427,10 +428,9 @@ export function serveFleetRouter(
         if (req.method === "GET" && path === HTTP_V1_ROUTES.readyz) {
           if (await router.isHealthy()) return jsonResponse(200, { ok: true, state: "healthy" }, requestId);
           const draining = router.isDraining();
-          return makeUnavailableError(requestId, {
-            reason: draining ? "host_draining" : "intent_store_unavailable",
-            extra: { ok: false, state: draining ? "draining" : "not_ready" },
-          });
+          const cause = router.pool.reachedNode === false ? "no_node_reached" : "intent_store_unavailable";
+          const extra = { ok: false, state: draining ? "draining" : "not_ready" };
+          return makeUnavailableError(requestId, { reason: draining ? "host_draining" : cause, extra });
         }
         if (req.method === "GET" && path === HTTP_V1_ROUTES.metrics) {
           return new Response(await formatPrometheusMetrics(router, ws.stats, reads), {

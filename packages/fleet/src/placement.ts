@@ -139,6 +139,8 @@ function reconcilePendingEvents(
 
 export class NodePlacementPool {
   private readonly nodes = new Map<string, TrackedNodeState>();
+  /** Some node has answered since this router started. Never goes back: a later outage is not unreadiness. */
+  reachedNode = false;
   private readonly pollIntervalMs: number;
   private readonly staleAfterMs: number;
   private readonly probeTimeoutMs: number;
@@ -262,6 +264,7 @@ export class NodePlacementPool {
       const prevCapacity = node.capacity;
       node.lastAppliedPollSeq = pollStartSeq;
       node.capacity = cap;
+      this.reachedNode = true;
       node.observedAtMs = Date.now();
       node.pendingEvents = reconcilePendingEvents(
         node.pendingEvents,

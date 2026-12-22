@@ -283,7 +283,7 @@ export class FleetRouter {
   }
 
   async isHealthy(): Promise<boolean> {
-    if (this.placement.draining) return false;
+    if (this.placement.draining || !this.pool.reachedNode) return false;
     try {
       return await this.intentStore.isHealthy();
     } catch (error) {
