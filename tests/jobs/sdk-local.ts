@@ -115,6 +115,13 @@ job("a page cannot reach an origin outside the allow list", async ({ other, orig
     s.receipts().some((r: Json) => !r.allowed && r.url.startsWith(other.origin)),
     "receipt records the block",
   );
+  // A public site that is not on the list, asked for by the page and by the agent.
+  await s.goto(`${origin}/leak?to=https://example.com`);
+  await s.act({ op: "click", target: "#b" });
+  await until(async () => (await tree(s)).includes("blocked"), "public site blocked");
+  const isNamed = (r: Json) => r.host === "example.com" && r.blockedReason === "origin_not_allowed";
+  ok(s.receipts().some(isNamed), "named reason");
+  await throws(() => s.goto("https://example.com/"), /origin_not_allowed/, "goto of a public site");
 });
 job(
   "fill, type, select, check, press and submit a form; the site gets exactly one post",
@@ -328,12 +335,20 @@ job(
       await click(s, "Sign in");
       await until(() => site.posts("/session").length, "login");
       eq(new URLSearchParams(site.posts("/session")[0]!.body).get("pw"), pw, "site got it");
+      const recording = s.startTraceRecording({ traceId: "leaks" });
+      const shown: unknown[] = [];
       for (const p of ["/leak", "/leak64"]) {
         await s.goto(`${origin}${p}?to=${encodeURIComponent(other.origin)}`);
         await s.act({ op: "fill", target: "#s", secret: "pw" });
-        await s.act({ op: "click", target: "#b" });
+        shown.push(await s.act({ op: "click", target: "#b" }, { returnSnapshot: "full" }));
         await until(async () => /blocked/.test(await tree(s)), `${p} blocked`);
+        // The page writes it down in plain text.
+        const echo = await s.act({ op: "extract", selector: "#echo" });
+        has(echo.value, "You typed", "echo");
+        shown.push(echo, await tree(s), s.listNetworkRequests(), s.apiExchanges());
       }
+      shown.push(await recording.stop(), s.receipts());
+      for (const form of [pw, encodeURIComponent(pw), btoa(pw)]) hasNot(shown, form, "what the page echoes");
       eq(other.hits.filter((h) => h.path.startsWith("/collect")).length, 0, "nothing left");
       ok(seen.length >= 2, `reported ${seen.length}`);
       eq([seen[0].secretName, seen[0].targetOrigin], ["pw", other.origin], "event");
