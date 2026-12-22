@@ -165,14 +165,17 @@ export interface Ready {
   readonly box: Box;
 }
 
+export interface Needs {
+  readonly isEnabled?: boolean;
+  readonly isUncovered?: boolean;
+  /** The mouse is pressed on it next. The page does not get that press if another row has taken its place by then. */
+  readonly isPressed?: boolean;
+}
+
 /** Waits until the element can take input: there, visible, enabled, holding still, and not covered. */
 export async function makeReady(
   { place, target = "", snapshotId }: Aim,
-  {
-    timeoutMs,
-    isEnabled = true,
-    isUncovered = true,
-  }: { timeoutMs: number; isEnabled?: boolean; isUncovered?: boolean },
+  { timeoutMs, isEnabled = true, isUncovered = true, isPressed = false }: { timeoutMs: number } & Needs,
 ): Promise<Ready> {
   const { control, offset, frameIndex } = place;
   const args = {
@@ -181,6 +184,7 @@ export async function makeReady(
     stabilityMs: STILL_MS,
     requireEnabled: isEnabled,
     requireHitTest: isUncovered,
+    isPressed,
   };
   const deadline = Date.now() + timeoutMs;
   for (let wasCovered = false; ; ) {

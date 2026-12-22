@@ -9,7 +9,7 @@ import type { QuietBrowserControl } from "@belljar/engine";
 import { pause } from "../waiting.ts";
 import { type Box, Hand, type Pace, type Pointer, type Send } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
-import { type Aim, type Before, makeReady, type Ready } from "./place.ts";
+import { type Aim, type Before, makeReady, type Needs, type Ready } from "./place.ts";
 import type { Sent } from "./settlement.ts";
 
 const DEFAULT_TIMEOUT_MS = 3_000;
@@ -59,7 +59,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     await on.guard();
     return { before, rerenderSurvived: false, box: aim.point ?? { x: 0, y: 0 } };
   };
-  const ready = async (needs: { isEnabled?: boolean; isUncovered?: boolean } = {}): Promise<Ready> => {
+  const ready = async (needs: Needs = {}): Promise<Ready> => {
     if (aim.point) return observe();
     if (target === undefined)
       throw new ActionRefusalError("target_not_found", `${step.op} step missing valid target`);
@@ -69,6 +69,13 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     });
     return found;
   };
+  /** Without `humanize` the press lands in the middle, where the page expects it. */
+  const click = () =>
+    hand.click(
+      hand.isHumanPointing
+        ? ({ x, y }) => place.call("aimPress", { x: x - place.offset.x, y: y - place.offset.y })
+        : undefined,
+    );
   const gone = () => new ActionRefusalError("node_detached", `${step.op} target disappeared: ${target}`);
 
   switch (step.op) {
@@ -80,7 +87,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       return found;
     }
     case "click": {
-      const { box, before, rerenderSurvived } = await ready();
+      const { box, before, rerenderSurvived } = await ready({ isPressed: true });
       await hand.point(box);
       // Someone who expects something waits for that anyway.
       const mayAct =
@@ -89,7 +96,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       const { isHeard: heard, frameId } = isAsked ? await isHeard(control, "click", box) : {};
       await hand.dwell(26, 88);
       on.begin();
-      await hand.click();
+      await click();
       const sent = { before, rerenderSurvived, isUnheard: heard === false, frameId, point: box };
       return { ...sent, endedAtMs: Date.now() };
     }
@@ -107,16 +114,17 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
         secret === undefined
           ? ((step.op === "fill" ? step.value : step.text) ?? "")
           : await reveal(on, secret);
-      const { box, before, rerenderSurvived } = await ready();
-      const sent = { before, rerenderSurvived, text };
       // Chrome gives keys to whatever has the focus, and the page around a frame can take that away from it. So
       // there a secret is written by our own code in the frame and never travels as keys.
       const isTyped = secret === undefined || place.frameIndex === undefined;
+      const isPressed = isTyped && hand.isHumanPointing;
+      const { box, before, rerenderSurvived } = await ready({ isPressed });
+      const sent = { before, rerenderSurvived, text };
       on.begin();
-      if (isTyped && hand.isHumanPointing) {
+      if (isPressed) {
         await hand.point(box);
         await hand.dwell(26, 88);
-        await hand.click();
+        await click();
       }
       if (step.op === "type") {
         await call("focus", { caretToEnd: true });

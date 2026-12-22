@@ -202,14 +202,16 @@ export class Hand {
     if (pace?.pointer) await pause(Math.max(10, between(pace.rng, minMs, maxMs) / pace.speed));
   }
 
-  /** Clicks where the pointer is. */
-  async click(): Promise<void> {
-    this.check();
+  /** Clicks where the pointer is. `announce` hears where that is before the page does. */
+  async click(announce?: (at: Point) => Promise<unknown>): Promise<void> {
     const { x, y } = this.pointer.at ?? { x: 0, y: 0 };
-    const at = { x: Math.round(x), y: Math.round(y), button: "left", clickCount: 1 };
-    await this.#mouse("mousePressed", { ...at, buttons: 1, force: 0.5 });
+    const at = { x: Math.round(x), y: Math.round(y) };
+    await announce?.(at);
+    this.check();
+    const press = { ...at, button: "left", clickCount: 1 };
+    await this.#mouse("mousePressed", { ...press, buttons: 1, force: 0.5 });
     await this.dwell(44, 118);
-    await this.#mouse("mouseReleased", { ...at, force: 0 });
+    await this.#mouse("mouseReleased", { ...press, force: 0 });
   }
 
   /** Turns the wheel over a box, or wherever the pointer is. */

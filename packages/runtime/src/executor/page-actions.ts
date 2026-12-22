@@ -149,6 +149,94 @@ const collectAmbientResources = (layout) => {
 };
 `;
 
+/**
+ * Keeps our own press from the page once its target has lost its place: a list can move, or be drawn again, between
+ * the check of the target and the press, which would then land on whatever is there now. Only on proof. Either the
+ * target's row has another place in its list and the press lands on a control of another entry that leads elsewhere,
+ * or the row now shows something else while another row shows what it said.
+ */
+const PRESS_GUARD = `
+  const PRESS_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
+  const guardPress = (entry, rect) => {
+    const NEAR = 10;
+    // The rows around a row, each as the set of its texts, field values and image addresses.
+    const readRows = (row) => {
+      const rows = [row];
+      for (let n = row.previousElementSibling, i = 0; n && i < NEAR; i++, n = n.previousElementSibling) rows.unshift(n);
+      const at = rows.length - 1;
+      for (let n = row.nextElementSibling, i = 0; n && i < NEAR; i++, n = n.nextElementSibling) rows.push(n);
+      const texts = rows.map((one) => {
+        const found = __pRowTextNodes(one, []).map((node) => __pNodeValue(node).trim());
+        for (const img of one.querySelectorAll("img")) found.push(__pAttr(img, "src") || "");
+        for (const field of one.querySelectorAll("input:not([type=password]),textarea")) found.push(__pVal(field));
+        return new Set(found.filter(Boolean));
+      });
+      return { own: texts[at], others: texts.filter((_, i) => i !== at) };
+    };
+    const row = __pRowContainer(entry.el);
+    const before = row ? readRows(row) : { own: new Set(), others: [] };
+    const unique = [...before.own].filter((text) => !before.others.some((other) => other.has(text)));
+    // A number or a time may well move on to the next row, so it proves nothing.
+    const showsAnotherRow = () => {
+      if (unique.length === 0 || !__pConnected(row)) return false;
+      const now = readRows(row);
+      return (
+        !unique.some((text) => now.own.has(text)) &&
+        unique.some((text) => /\\p{L}{2}/u.test(text) && now.others.some((other) => other.has(text)))
+      );
+    };
+
+    let aimedAt = { x: rect.cx, y: rect.cy };
+    const isOurs = (ev) => {
+      let { clientX: x, clientY: y } = ev;
+      if (ev.currentTarget !== window) {
+        // In a frame, which may have moved since.
+        const box = __belljarViewportRect(entry);
+        x += box.cx - box.localCx;
+        y += box.cy - box.localCy;
+      }
+      return Math.abs(x - aimedAt.x) < 2 && Math.abs(y - aimedAt.y) < 2;
+    };
+    const list = row?.parentNode;
+    const placeOf = (el) => Array.prototype.indexOf.call(list.children, el);
+    const place = list ? placeOf(row) : -1;
+    const landsInAnotherRow = (ev) => {
+      if (!list || row.parentNode !== list || placeOf(row) === place) return false;
+      const path = ev.composedPath();
+      const at = path.findIndex((node) => node.parentNode === list);
+      if (at < 0 || path[at] === row) return false;
+      const control = path.slice(0, at + 1).find((n) => n.nodeType === 1 && __pIsInteractive(n, __pInferRole(n)));
+      const address = entry.el.closest("a[href]")?.href;
+      return Boolean(control) && (!address || control.closest("a[href]")?.href !== address);
+    };
+
+    let state = "armed";
+    let heldBack = "";
+    return {
+      aim: (x, y) => { aimedAt = { x, y }; },
+      heldBack: () => heldBack,
+      handle: (ev) => {
+        if (!ev.isTrusted || !isOurs(ev)) return;
+        if (ev.type === "pointerdown") {
+          if (state !== "armed") return;
+          state = "down";
+          if (landsInAnotherRow(ev)) heldBack = "another row is in its place";
+        } else if (state !== "down") {
+          return;
+        } else if (ev.type === "click") {
+          state = "done";
+        }
+        if (!heldBack && (ev.type === "pointerdown" || ev.type === "click") && showsAnotherRow()) {
+          heldBack = "its place now shows another row";
+        }
+        if (!heldBack) return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      },
+    };
+  };
+`;
+
 // Mutations from before the input until the state is read, apart from those the page makes by itself.
 const OBSERVER = `
   const cleanupActionObs = (obsState) => {
@@ -157,7 +245,7 @@ const OBSERVER = `
     try { if (obsState.cleanupTurn) obsState.cleanupTurn(); } catch {}
   };
 
-  const observeAction = (el, target, expectedSnapshotId) => {
+  const observeAction = (el, target, expectedSnapshotId, press) => {
     const layout = ensureLayoutState();
     cleanupActionObs(globalThis.__belljarActionObs);
 
@@ -181,6 +269,7 @@ const OBSERVER = `
       urlChangedInInputTurn: false,
       invalidEventFired: false,
       submitEventFired: false,
+      press,
     };
 
     const processRecords = (records, forceInputTurn) => {
@@ -304,7 +393,11 @@ const OBSERVER = `
         try { et.addEventListener(TURN_EVENTS[j], onInputEvent, true); } catch {}
       }
     }
+    // On the window, before every listener the page has further in.
+    const pressViews = press ? eventTargets.map((doc) => doc.defaultView).filter(Boolean) : [];
+    for (const view of pressViews) for (const type of PRESS_EVENTS) view.addEventListener(type, press.handle, true);
     obsState.cleanupTurn = () => {
+      for (const view of pressViews) for (const type of PRESS_EVENTS) view.removeEventListener(type, press.handle, true);
       if (obsState.turnTimer !== null) {
         try { clearTimeout(obsState.turnTimer); } catch {}
         obsState.turnTimer = null;
@@ -499,9 +592,9 @@ const HIT_TEST = `
       let py = r2.localCy;
       for (let fi = entry.frameChain.length - 1; fi >= 0; fi--) {
         const frameEl = entry.frameChain[fi];
-        const fr = __pRect(frameEl);
-        px += fr.left;
-        py += fr.top;
+        const { x, y } = __pFrameOrigin(frameEl);
+        px += x;
+        py += y;
         const frameDoc = __pOwnerDoc(frameEl) || document;
         const frameHit = drillHit(frameDoc, px, py);
         if (frameHit && !isSameOrDescendant(frameEl, frameHit)) {
@@ -555,14 +648,14 @@ export const ACTIONS: PageModule = {
   source: `(() => {
   const {
     __belljarP, __pTag, __pId, __pAttr, __pConnected, __pText, __pShadow, __pOwnerDoc, __pRootNode, __pRect,
-    __pIframeDoc, __pVal, __pChecked, __pDisabled, __pStrictlyVisible, __pInferRole, __belljarViewportRect,
-    __belljarResolvePinned, snapshot,
+    __pIframeDoc, __pVal, __pChecked, __pDisabled, __pStrictlyVisible, __pInferRole, __pIsInteractive, __pNodeValue,
+    __pRowTextNodes, __pRowContainer, __pFrameOrigin, __belljarViewportRect, __belljarResolvePinned, snapshot,
   } = globalThis[Symbol.for("belljar.isolated.dom")];
-  ${ACTIVE_ELEMENT}${LAYOUT_STATE}${OBSERVER}${HIT_TEST}
+  ${ACTIVE_ELEMENT}${LAYOUT_STATE}${PRESS_GUARD}${OBSERVER}${HIT_TEST}
   return Object.freeze({
   // Finds the target, waits until it holds still and can be hit, and starts watching what the input does.
   target: async (a) => {
-    const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs } = a;
+    const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs, isPressed } = a;
     const layout = ensureLayoutState();
     const resolved = __belljarResolvePinned(target, expectedSnapshotId);
     if (!resolved.ok) {
@@ -647,7 +740,8 @@ export const ACTIONS: PageModule = {
 
     const ambientResourcePaths = collectAmbientResources(layout);
     const ambientNavSeen = layout.ambientNavCount > 0;
-    const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId);
+    const press = isPressed ? guardPress(entry, r2) : null;
+    const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId, press);
     const targetRole = __pInferRole(el);
     const targetType = tag === "input" ? (__pAttr(el, "type") || "text").toLowerCase() : "";
     const targetIsCheckboxLike =
@@ -700,6 +794,8 @@ export const ACTIONS: PageModule = {
       pre,
     };
   },
+  // Says where in the window of this page the press will land.
+  aimPress: ({ x, y }) => { globalThis.__belljarActionObs?.press?.aim(x, y); },
   // Starts watching for a step that names no target.
   observe: () => {
     const layout = ensureLayoutState();
@@ -794,6 +890,7 @@ export const ACTIONS: PageModule = {
       urlChangedInInputTurn,
       invalidEventFired,
       submitEventFired,
+      heldBack: obsState?.press?.heldBack() || undefined,
       domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
       observerPresent: Boolean(obsState),
     };
@@ -1006,9 +1103,9 @@ export const ACTIONS: PageModule = {
       if (!hit || (hitTag !== "IFRAME" && hitTag !== "FRAME")) return false;
       const inner = __pIframeDoc(hit);
       if (!inner) return true;
-      const r = __pRect(hit);
-      px -= r.left;
-      py -= r.top;
+      const { x, y } = __pFrameOrigin(hit);
+      px -= x;
+      py -= y;
       doc = inner;
     }
     return false;

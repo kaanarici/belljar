@@ -10,7 +10,7 @@ import { pause, until } from "../waiting.ts";
 import { describeExpectation, findExpected, observed } from "./expectations.ts";
 import type { Point } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
-import type { Before, Place } from "./place.ts";
+import { type Before, describeTarget, type Place } from "./place.ts";
 
 const DEFAULT_MAX_MS = 2_000;
 /** A page that will react to a click has begun to by then. */
@@ -36,6 +36,8 @@ interface After {
   readonly urlChangedInInputTurn?: boolean;
   readonly invalidEventFired?: boolean;
   readonly submitEventFired?: boolean;
+  /** Why the page never got the press. */
+  readonly heldBack?: string;
   readonly domDigest: string;
   readonly observerPresent: boolean;
   readonly snapshot?: { readonly raw: RawSnapshotResult; readonly ms: number };
@@ -219,6 +221,7 @@ export class Settlement {
   readonly #deadline: number;
   readonly #isPatient: boolean;
   readonly #signals: readonly ((listener: () => void) => () => void)[];
+  #heldBack?: string;
 
   constructor(private readonly on: SettlementOptions) {
     this.#maxMs = on.run.settleMaxMs ?? DEFAULT_MAX_MS;
@@ -228,6 +231,16 @@ export class Settlement {
   }
 
   async settle(): Promise<StepResult> {
+    const { step } = this.on;
+    const result = await this.#judge();
+    if (step.op !== "click" || !this.#heldBack) return result;
+    // Not a refusal: a listener on the window may have heard the press before it was kept from the rest of the page.
+    const reason = `Click on ${describeTarget(step)} was held back: ${this.#heldBack}`;
+    const outcome = "action_unknown_after_dispatch";
+    return { effect: "unverifiable", evidence: { reason }, outcome, failure: reason, page: result.page };
+  }
+
+  #judge(): Promise<StepResult> {
     const { step } = this.on;
     if ("expect" in step && step.expect) return this.#settleExpected(step.expect);
     return step.op === "click" || step.op === "press" ? this.#settleActivation() : this.#settleChange();
@@ -302,6 +315,7 @@ export class Settlement {
     try {
       const after = await Promise.race([read, gone.then(() => undefined)]);
       if (after?.snapshot && slot) slot.taken = after.snapshot;
+      this.#heldBack ??= after?.heldBack;
       return after ?? (await this.#readNew());
     } catch (error) {
       if (departure.isGone || isReplaced(error)) return this.#readNew();
