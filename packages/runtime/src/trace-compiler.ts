@@ -128,13 +128,16 @@ function compileHttp(entry: Trace.TraceHttpEntry): CompiledStep | undefined {
     Trace.scrubTraceUrl(entry.url) === entry.url &&
     !REDACTION_MARK.test(entry.url);
   if (!ok || entry.responseBody === undefined) return undefined;
+  const expectedSchema = inferJsonShape(entry.responseBody);
+  // A property name was redacted, so the live response can never match the recorded shape.
+  if (REDACTION_MARK.test(JSON.stringify(expectedSchema))) return undefined;
   return {
     kind: "http_replay",
     seq: entry.seq,
     method: "GET",
     url: entry.url,
     expectedStatus: entry.status,
-    expectedSchema: inferJsonShape(entry.responseBody),
+    expectedSchema,
     ...(entry.credentialed ? { credentialed: true as const } : {}),
   };
 }
@@ -207,6 +210,12 @@ export function compileTrace(
     throw compileFail(
       "unpinned_trace_key",
       `trace ${JSON.stringify(traceId)} was not verified against a pinned key; pass the signer's public key to parseAndVerifyTrace`,
+    );
+  const cut = verified.entries.find((entry) => entry.kind === "gap" && entry.reason === "size_limit");
+  if (cut?.kind === "gap")
+    throw compileFail(
+      "incomplete_trace",
+      `trace ${JSON.stringify(traceId)} reached its size limit and is missing its last ${cut.dropped} entries`,
     );
   const bindings = WorkflowParams.validateParamBindings(options.params);
   const optional = new Set(options.optionalSeqs ?? []);

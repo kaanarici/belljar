@@ -11,6 +11,7 @@ import {
   type WireErrorBody,
   type WireErrorCode,
 } from "@belljar/contracts";
+import { TRACE_PUBKEY_HEADER, TRACE_SHA256_HEADER } from "@belljar/contracts/traces";
 import { wrapProxyLiveStreamResponse } from "./ws-proxy.ts";
 
 const NO_STORE_JSON = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -190,9 +191,7 @@ export async function readBodyCapped(
       return { ok: false, status: 413, reason: "request_body_too_large" };
     }
   }
-  if (!req.body) {
-    return { ok: true, bytes: new Uint8Array(new ArrayBuffer(0)) };
-  }
+  if (!req.body) return { ok: true, bytes: new Uint8Array(new ArrayBuffer(0)) };
   const reader = req.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -248,19 +247,13 @@ function rewriteControlReplyForHandle(
   daemonLeaseId: string,
   publicOrigin: string,
 ): unknown {
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-    return raw;
-  }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const obj = { ...(raw as Record<string, unknown>) };
-  if (obj.leaseId === daemonLeaseId) {
-    obj.leaseId = handle;
-  }
+  if (obj.leaseId === daemonLeaseId) obj.leaseId = handle;
   const endpointRaw = obj.endpoint;
   if (endpointRaw && typeof endpointRaw === "object" && !Array.isArray(endpointRaw)) {
     const endpoint = { ...(endpointRaw as Record<string, unknown>) };
-    if (endpoint.leaseId === daemonLeaseId) {
-      endpoint.leaseId = handle;
-    }
+    if (endpoint.leaseId === daemonLeaseId) endpoint.leaseId = handle;
     const scope = endpoint.scope;
     if (scope === "cdp_owner" || scope === "cdp_observer") {
       endpoint.cdpBasePath = HTTP_V1_ROUTES.leaseCdpBase(handle);
@@ -309,6 +302,9 @@ const FORWARDED_RESPONSE_HEADERS = [
   "x-belljar-live-view",
   "x-belljar-recording",
   "content-disposition",
+  "etag",
+  TRACE_SHA256_HEADER,
+  TRACE_PUBKEY_HEADER,
 ];
 
 /**

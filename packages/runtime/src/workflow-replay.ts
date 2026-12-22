@@ -219,6 +219,20 @@ export async function runCompiledWorkflow(
   const params = options.params ?? {};
   // Every placeholder is checked before the first step runs, so a missing param never leaves a half-run workflow.
   const bound = workflow.steps.map((step) => bindStep(step, params));
+  if (options.forbidSecrets) {
+    for (const [stepIndex, step] of bound.entries()) {
+      if (step.kind === "browser_action" && "secret" in step.step && step.step.secret !== undefined) {
+        throw new Workflow.CompiledWorkflowDriftError({
+          kind: "action_refused",
+          stepIndex,
+          step,
+          retryable: false,
+          reason: "secret_replay_forbidden",
+          detail: `step ${stepIndex} (${step.step.op}) references secret ${JSON.stringify(step.step.secret)}; secret replay is forbidden`,
+        });
+      }
+    }
+  }
   const started = performance.now();
   const results: Workflow.CompiledStepResult[] = [];
   let httpReplayCount = 0;
