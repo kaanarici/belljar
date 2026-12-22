@@ -35,8 +35,9 @@ afterAll(() => {
 
 const traceLines = () => readFileSync(tracePath, "utf8").split("\n").filter(Boolean);
 // Chrome starts some child targets paused; the engine's auto-attach custody (identity, guards, resume) answers
-// Chrome's own events, not any writer's command, so it may run after the fence.
-const CUSTODY = /"method":"(Runtime\.runIfWaitingForDebugger|Emulation\.setUserAgentOverride|Fetch\.enable)"/;
+// Chrome's own events, not any writer's command, so it may run after the fence. It lets a new tab run and leaves it.
+const CUSTODY =
+  /"method":"(Runtime\.runIfWaitingForDebugger|Target\.detachFromTarget|Emulation\.setUserAgentOverride|Fetch\.enable)"/;
 const framesSince = (mark: number) =>
   traceLines()
     .slice(mark)

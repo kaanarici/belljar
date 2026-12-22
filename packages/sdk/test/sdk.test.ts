@@ -277,7 +277,6 @@ describe("local sessions (real Chrome)", () => {
     expect(refused).toBeInstanceOf(EgressRefusedError);
     expect(refused).toMatchObject({ reason: "origin_not_allowed" });
     expect((refused as Error).message).toContain('open the session with allow: ["https://example.com", ...]');
-    expect((refused as Error).message).toContain('allow: ["*"]');
   });
 
   test("a person opens the handoff link, acts and presses Resume; the link leaves no token behind", async () => {

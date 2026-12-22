@@ -260,14 +260,12 @@ describe("agent primitives on real Chrome", () => {
 
     await session.goto(`${origin}/form`);
     // No snapshot since navigating.
-    const cancel = { op: "click", target: { role: "button", name: "Cancel" }, timeoutMs: 100 } as const;
-    const missing = await session.act(cancel);
-    expect(missing).toMatchObject({
-      ok: false,
-      target: 'button "Cancel"',
-      evidence: { reason: "target_not_found" },
-    });
-    expect(missing.error).toStartWith('There is no button "Cancel" on the page; there is button "Save"');
+    const named = (name: string) =>
+      ({ op: "click", target: { role: "button", name }, timeoutMs: 100 }) as const;
+    expect(await session.act(named("Cancel"))).toMatchObject({ ok: true, target: 'button "Cancel"' });
+    const missing = await session.act(named("Discard"));
+    expect(missing).toMatchObject({ ok: false, evidence: { reason: "target_not_found" } });
+    expect(missing.error).toStartWith('There is no button "Discard" on the page; there is button "');
     await session.act({ op: "click", target: { role: "button", name: "save" } });
     expect(await outText()).toBe("save");
     await session.act({ op: "click", target: { role: "button", name: "Save d" } });

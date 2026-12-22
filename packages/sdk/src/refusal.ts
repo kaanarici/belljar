@@ -46,15 +46,17 @@ export function assertArrived(
   result: Contracts.NavigateResult,
   { throwOnRefusal = true }: Options = {},
 ): Contracts.NavigateResult {
-  const { outcome, refusalReason: reason = "origin_not_allowed", detail = outcome } = result.receipt;
+  const { outcome, refusalReason: reason = "origin_not_allowed", detail } = result.receipt;
   if (!throwOnRefusal) return result;
   if (outcome === "egress_refused") {
     const more = { receipt: result.receipt, advice: adviceFor({ reason, url }, SAY) };
     throw new EgressRefusedError(url, reason, detail, more);
   }
-  // Chrome gives up on the page when the answer is a file to download.
-  const isThere = outcome === "ok" || result.status !== undefined || detail.includes("ERR_ABORTED");
+  // The proxy writes a page of its own when it finds no server, and says why. When the answer is a file to download,
+  // Chrome gives up on the page.
+  const isPage = result.status !== undefined && !detail;
+  const isThere = outcome === "ok" || isPage || detail?.includes("ERR_ABORTED");
   if (isThere || outcome === "action_unknown_after_dispatch") return result;
   const { receipt } = result;
-  throw new ActionRefusalError("navigation_failed", `${url} did not load: ${detail}`, { receipt });
+  throw new ActionRefusalError("navigation_failed", `${url} did not load: ${detail ?? outcome}`, { receipt });
 }

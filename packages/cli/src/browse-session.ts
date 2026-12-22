@@ -65,8 +65,7 @@ export function assertArrived(url: string, { receipt }: Contracts.NavigateResult
   const { outcome, detail, refusalReason: reason = outcome } = receipt;
   if (outcome === "egress_refused")
     throw refusal({ reason, detail: detail ?? `${url} was refused`, url }, IN_BROWSE);
-  if (outcome !== "ok")
-    throw new CliError("navigation_failed", detail ?? `Navigation to ${url} failed (${outcome})`);
+  if (outcome !== "ok") throw new CliError("navigation_failed", `${url} did not load: ${detail ?? outcome}`);
 }
 
 export function savedSession(name: string, saved: SavedSessions): SavedSession {

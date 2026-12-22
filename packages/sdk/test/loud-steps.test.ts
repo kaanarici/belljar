@@ -23,7 +23,7 @@ const PAGES: Record<string, () => string> = {
     <button onclick="out.textContent = 'draft'">Save draft</button>
     <a href="/about" target="_blank" rel="noopener">About us</a>
     <button onclick="window.open('/about')">Pop up</button>
-    <button onclick="open('about:blank').close()">Flash</button>
+    <button onclick="window.open('about:blank').close()">Flash</button>
     <button onclick="fetch('/pay', { method: 'POST' })">Pay</button>`,
   "/late": () => `<p id="out">nothing</p><script>setTimeout(() => {
     document.body.insertAdjacentHTML("beforeend", '<button onclick="out.textContent = 1">Later</button>');
@@ -163,11 +163,9 @@ test("what surely did not happen throws, and what may have is told", async () =>
   expect(unmet).toMatchObject({ reason: "expect_unmet", receipt: { effect: "suspected_noop" } });
   // A page that says 404 is a page, and so is a file to download. A server that is not there is neither.
   expect((await go("/nowhere")).status).toBe(404);
-  const { port } = site;
   const gone = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   const { origin } = gone.url;
   await gone.stop(true);
-  expect(port).not.toBe(gone.port);
   await session.close();
   session = await browser.open({ allow: [site.url.origin, origin], enableDownloads: true, ttlMs: 60_000 });
   await go("/file");

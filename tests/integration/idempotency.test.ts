@@ -130,7 +130,7 @@ describe("Idempotent act() and run() execution", () => {
             { op: "fill", target: "#amount", value: "500" },
             { op: "click", target: "#pay-btn" },
           ],
-          { idempotencyKey: "batch-submit-1", settle: false },
+          { idempotencyKey: "batch-submit-1", settle: false, throwOnRefusal: false },
         );
         expect(conflictBatch.outcome).toBe("action_failed");
         expect(conflictBatch.effect).toBe("refused");

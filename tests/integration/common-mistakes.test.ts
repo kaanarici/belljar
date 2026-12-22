@@ -42,15 +42,20 @@ interface Told {
   readonly effect?: string;
   readonly openedUrl?: string;
 }
-type Answers = Record<Mistake | "elsewhere" | "tolerated", Told>;
+type Answers = Record<Mistake | "elsewhere" | "gone" | "tolerated", Told>;
 
 let site: ReturnType<typeof Bun.serve>;
 let other: ReturnType<typeof Bun.serve>;
 let daemon: ReturnType<typeof startDaemon>;
 let tmp: string;
+/** Where no server is any more. */
+let gone: string;
 const sent: string[] = [];
 
-beforeAll(() => {
+beforeAll(async () => {
+  const stopped = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  gone = stopped.url.origin;
+  await stopped.stop(true);
   tmp = mkdtempSync(join(tmpdir(), "bj-mistakes-"));
   const html = (body: string) => new Response(body, { headers: { "content-type": "text/html" } });
   other = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => html("<h1>other</h1>") });
@@ -96,6 +101,7 @@ const env = () => {
     BELLJAR_API_KEY: KEY,
     BELLJAR_RUNTIME_DIR: join(tmp, "run"),
     SITE: site.url.origin,
+    GONE: gone,
     OTHER: `${other.url.origin}/x`,
     STEPS: JSON.stringify(STEPS),
   };
@@ -131,6 +137,7 @@ function check(
     ["word", "target_not_found", ["Nothing on the page matches the CSS selector Send", say.name]],
     ["blocked", "ssrf_private_ip_blocked", ["not in this session's allow list", say.allow]],
     ["elsewhere", "ssrf_private_ip_blocked", ["not in this session's allow list", say.allow]],
+    ["gone", "navigation_failed", [`${gone} did not load`]],
     ["field", "invalid_step", ['eval has no field "expression"; it takes "fn"']],
     ["paused", "controller_busy", [say.takeBack]],
   ];
@@ -147,7 +154,7 @@ function check(
 
 async function inTypeScript(browser: BelljarBrowser): Promise<Answers> {
   await using _browser = browser;
-  await using session = await browser.open({ allow: [site.url.origin], ttlMs: 60_000 });
+  await using session = await browser.open({ allow: [site.url.origin, gone], ttlMs: 60_000 });
   const told: Partial<Answers> = {};
   const tell = async (
     name: keyof Answers,
@@ -168,6 +175,7 @@ async function inTypeScript(browser: BelljarBrowser): Promise<Answers> {
   }
   await session.handoff().resume();
   await tell("elsewhere", async () => void (await session.goto(`${other.url.origin}/x`)) as never);
+  await tell("gone", async () => void (await session.goto(gone)) as never);
   await tell("tolerated", () => session.act(STEPS.missing, { throwOnRefusal: false }));
   return told as Answers;
 }
@@ -187,7 +195,11 @@ test("TypeScript, with a browser of its own", async () => {
 }, 60_000);
 
 test("TypeScript, on a server", async () => {
-  const told = await inTypeScript(createBrowser({ endpoint: daemon.origin, apiKey: KEY }));
+  const browser = createBrowser({ endpoint: daemon.origin, apiKey: KEY });
+  // It would open logged out, and nobody would know.
+  const profile = { store: {} as never, profileId: "acct" };
+  await expect(browser.open({ principalId: "p", profile })).rejects.toThrow("open({ profile })");
+  const told = await inTypeScript(browser);
   check(told, TYPESCRIPT);
   expect(told.tolerated).toEqual({ effect: "refused" });
 }, 60_000);
@@ -204,13 +216,14 @@ def tell(name, work):
     except ActionRefusalError as error:
         assert isinstance(error, EgressRefusedError) == (name in ("blocked", "elsewhere")), (name, error)
         told[name] = {"error": str(error), "reason": error.reason, "hasReceipt": bool(error.receipt)}
-with create_browser() as browser, browser.open(allow=[os.environ["SITE"]]) as session:
+with create_browser() as browser, browser.open(allow=[os.environ["SITE"], os.environ["GONE"]]) as session:
     for name, step in json.loads(os.environ["STEPS"]).items():
         session.goto(os.environ["SITE"])
         if name == "paused": session.pause_handoff()
         tell(name, lambda: session.act(step))
     session.resume_handoff()
     tell("elsewhere", lambda: session.goto(os.environ["OTHER"]))
+    tell("gone", lambda: session.goto(os.environ["GONE"]))
     tell("tolerated", lambda: session.act(json.loads(os.environ["STEPS"])["missing"], options={"throwOnRefusal": False}))
 print(json.dumps(told))
 `;
@@ -252,7 +265,7 @@ func main() {
 	ctx, site := context.Background(), os.Getenv("SITE")
 	browser := belljar.CreateBrowser(belljar.Options{})
 	defer browser.Close()
-	session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{site}})
+	session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{site, os.Getenv("GONE")}})
 	must(err)
 	defer session.Close(ctx, "")
 	told := map[string]map[string]any{}
@@ -286,6 +299,8 @@ func main() {
 	}
 	_, err = session.Goto(ctx, os.Getenv("OTHER"), nil)
 	tell("elsewhere", nil, err)
+	_, err = session.Goto(ctx, os.Getenv("GONE"), nil)
+	tell("gone", nil, err)
 	receipt, err := session.Act(ctx, steps["missing"], map[string]any{"throwOnRefusal": false})
 	tell("tolerated", receipt, err)
 	out, err := json.Marshal(told)
@@ -324,7 +339,7 @@ const browse = (...args: string[]) => run([process.execPath, CLI, "browse", ...a
 
 test("the command line", async () => {
   const { origin } = site.url;
-  const open = await browse("open", origin);
+  const open = await browse("open", origin, "--allow", origin, "--allow", gone);
   expect([open.err, open.code]).toEqual(["", 0]);
   try {
     // Straight after opening, without a snapshot, by what the page calls them.
@@ -360,6 +375,7 @@ test("the command line", async () => {
     }
     await browse("resume");
     await tell("elsewhere", "goto", `${other.url.origin}/x`);
+    await tell("gone", "goto", gone);
     check(told as Answers, {
       name: '--name "Send"',
       look: '"belljar browse snapshot" shows',
@@ -426,10 +442,13 @@ test("MCP", async () => {
     }
     // Over MCP only the person can end the pause, so the rest is up to a new session.
     await call("browser_close", { sessionId });
-    const elsewhere = await call("browser_open", { url: `${other.url.origin}/x`, allow: [site.url.origin] });
-    expect(elsewhere.isError).toBe(true);
-    const { code: reason, message: error } = elsewhere.said.error;
-    check({ ...told, elsewhere: { error, reason } } as Answers, {
+    const opening = async (url: string, allow: string) => {
+      const { isError, said } = await call("browser_open", { url, allow: [allow] });
+      expect(isError).toBe(true);
+      return { error: said.error.message, reason: said.error.code };
+    };
+    const elsewhere = await opening(`${other.url.origin}/x`, site.url.origin);
+    check({ ...told, elsewhere, gone: await opening(gone, gone) } as Answers, {
       name: '"target": { "name": "Send" }',
       look: "browser_snapshot shows",
       allow: `browser_open with "${other.url.origin}" in "allow"`,

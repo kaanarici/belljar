@@ -96,15 +96,17 @@ func checkDone(receipt, step map[string]any) error {
 func checkArrived(result map[string]any, rawURL string) error {
 	receipt, _ := result["receipt"].(map[string]any)
 	outcome := textOf(receipt["outcome"])
-	detail := textOf(receipt["detail"], outcome)
+	detail := textOf(receipt["detail"])
 	if outcome == "egress_refused" {
 		reason := textOf(receipt["refusalReason"], "origin_not_allowed")
 		return &ActionRefusalError{Reason: reason, Detail: detail, Receipt: receipt, advice: adviceFor(reason, detail, nil, rawURL)}
 	}
-	// Chrome gives up on the page when the answer is a file to download.
-	isThere := outcome == "ok" || result["status"] != nil || strings.Contains(detail, "ERR_ABORTED")
+	// The proxy writes a page of its own when it finds no server, and says why. When the answer is a file to
+	// download, Chrome gives up on the page.
+	isPage := result["status"] != nil && detail == ""
+	isThere := outcome == "ok" || isPage || strings.Contains(detail, "ERR_ABORTED")
 	if isThere || outcome == "action_unknown_after_dispatch" {
 		return nil
 	}
-	return &ActionRefusalError{Reason: "navigation_failed", Detail: rawURL + " did not load: " + detail, Receipt: receipt}
+	return &ActionRefusalError{Reason: "navigation_failed", Detail: rawURL + " did not load: " + textOf(detail, outcome), Receipt: receipt}
 }

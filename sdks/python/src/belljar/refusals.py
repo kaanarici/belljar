@@ -73,11 +73,13 @@ def assert_done(receipt: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]
 def assert_arrived(result: dict[str, Any], url: str) -> dict[str, Any]:
     """The same for ``goto``. A page that says 404 or 403 is a page."""
     receipt = result.get("receipt") or {}
-    outcome, detail = receipt.get("outcome"), receipt.get("detail") or str(receipt.get("outcome"))
+    outcome, detail = receipt.get("outcome"), receipt.get("detail") or ""
     if outcome == "egress_refused":
         raise EgressRefusedError(receipt.get("refusalReason") or "origin_not_allowed", detail, receipt, url=url)
-    # Chrome gives up on the page when the answer is a file to download.
-    is_there = outcome == "ok" or result.get("status") is not None or "ERR_ABORTED" in detail
+    # The proxy writes a page of its own when it finds no server, and says why. When the answer is a file to
+    # download, Chrome gives up on the page.
+    is_page = result.get("status") is not None and not detail
+    is_there = outcome == "ok" or is_page or "ERR_ABORTED" in detail
     if is_there or outcome == "action_unknown_after_dispatch":
         return result
-    raise ActionRefusalError("navigation_failed", f"{url} did not load: {detail}", receipt)
+    raise ActionRefusalError("navigation_failed", f"{url} did not load: {detail or outcome}", receipt)

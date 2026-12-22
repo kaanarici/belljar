@@ -133,6 +133,7 @@ export class BelljarBrowser {
       );
     if (options.uploadRoots && this.#remote)
       throw new UnsupportedRemoteOperationError("open({ uploadRoots })");
+    if (profile && this.#remote) throw new UnsupportedRemoteOperationError("open({ profile })");
     if (options.extensions?.length && this.#remote)
       throw new ExtensionValidationError(
         "local_extensions_unsupported_remote: upload with browser.extensions.upload(id, source), then open({ extensionIds })",
