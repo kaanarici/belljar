@@ -375,6 +375,22 @@ describe("doctor CLI", () => {
         expect.objectContaining({ name: "fd_handoff", ok: false, reason: "fd_helper_unavailable" }),
       );
 
+      // Chrome starts, stays sandboxed and refuses blocked sites, yet cannot load a page: not healthy.
+      const cannotBrowse = join(dir, "cannot-browse.sh");
+      const realChrome = inspectChromeBinary().executablePath;
+      writeFileSync(cannotBrowse, `#!/bin/sh\nexec "${realChrome}" "$@" --proxy-server=127.0.0.1:9\n`, {
+        mode: 0o755,
+      });
+      const offline = runCliProc(["doctor", "--json"], {
+        HOME: home,
+        BELLJAR_RUNTIME_DIR: join(home, "run"),
+        BELLJAR_CHROME_PATH: cannotBrowse,
+      });
+      expect(offline.status, offline.stdout).toBe(1);
+      expect(
+        (JSON.parse(offline.stdout).checks as { name: string; ok: boolean }[]).filter((c) => !c.ok),
+      ).toEqual([expect.objectContaining({ name: "allowed_page", reason: "allowed_page_failed" })]);
+
       // Healthy doctor (JSON and human).
       const healthyJson = runCliProc(["doctor", "--json"], {
         HOME: home,
@@ -396,6 +412,7 @@ describe("doctor CLI", () => {
         "cold_launch",
         "sandbox",
         "deny_all_egress",
+        "allowed_page",
         "process_reap",
       ]);
 

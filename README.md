@@ -30,7 +30,7 @@ It runs in-process, or behind a router on your own servers. Linux x86_64 with of
 
 ## Quickstart
 
-You need Bun 1.4.4+ and Google Chrome. On Linux, install [Google Chrome](https://www.google.com/chrome/) for your distribution. Run `bun run doctor` after installation: it launches Chrome and checks isolation, egress and cleanup. Set `BELLJAR_CHROME_PATH` if you installed the binary outside the usual locations.
+You need Bun 1.4.4+ and Google Chrome. On Linux, install [Google Chrome](https://www.google.com/chrome/) for your distribution. Run `bun run doctor` after installation: it launches Chrome, opens a page, and checks isolation, blocked sites and cleanup. Set `BELLJAR_CHROME_PATH` if you installed the binary outside the usual locations.
 
 ```bash
 git clone https://github.com/kaanarici/belljar.git && cd belljar

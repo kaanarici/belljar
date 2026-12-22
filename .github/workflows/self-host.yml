@@ -10,6 +10,10 @@ on:
       - "scripts/self-host/**"
       - ".github/workflows/self-host.yml"
 
+# Pull requests can come from anyone: nothing here needs more than reading the code.
+permissions:
+  contents: read
+
 concurrency:
   group: self-host-${{ github.ref }}
   cancel-in-progress: true
