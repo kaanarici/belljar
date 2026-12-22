@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // MCP tools that read or write files: in one folder of the operator's, and never over a file that is there already.
 // So no page can have a file of this machine changed, or sent to it.
-import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { MAX_TRACE_BYTES, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
+import { downloadName, MAX_TRACE_BYTES, moveToFree, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
 import { compileTrace, parseAndVerifyTrace, runCompiledWorkflow } from "@belljar/sdk";
 import { CliError } from "./command.ts";
 import type { McpSessions } from "./mcp-sessions.ts";
@@ -74,11 +74,11 @@ export class OutputDir {
     const exists = () => new CliError("out_path_exists", "outPath already exists");
     if (lstatSync(path, { throwIfNoEntry: false })) throw exists();
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    // Finished elsewhere first: a link fails where a file is, instead of replacing it.
+    // Finished elsewhere first, so that nobody finds half a file.
     const stage = mkdtempSync(join(real, ".stage-"));
     try {
       await write(join(stage, "file"));
-      linkSync(join(stage, "file"), path);
+      moveToFree(join(stage, "file"), path);
       return path;
     } catch (error) {
       throw (error as NodeJS.ErrnoException).code === "EEXIST" ? exists() : error;
@@ -98,7 +98,7 @@ export class OutputDir {
 }
 
 const OUT = text(
-  "New file inside the server's output dir (absolute or relative to it; never overwritten); default: a fresh subdir",
+  "New file inside the server's output dir (absolute or relative to it; never overwritten); default: the file's own name in a fresh subdir",
 );
 
 export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
@@ -118,7 +118,8 @@ export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
     hints: adding("Save download"),
     async run({ session }, { filename: wanted, outPath }) {
       let about = {};
-      const path = await dir.save(outPath, wanted, async (draft) => {
+      const name = outPath ?? downloadName(await session.listDownloads(), wanted);
+      const path = await dir.save(outPath, name, async (draft) => {
         const { filename, bytes, sha256 } = await session.downloadFile(wanted, draft);
         about = { filename, bytes, sha256 };
       });

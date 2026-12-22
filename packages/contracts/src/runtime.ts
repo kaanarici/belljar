@@ -58,6 +58,7 @@ export interface SnapshotCatalogResult {
   snapshotMs: number;
   capturedAtMs: number;
   cursor?: number;
+  /** Something of the page is left out, because of `maxNodes` or `budgetTokens`. */
   truncated?: boolean;
   searchMatch?: SnapshotSearchMatchWire;
   provenance?: SnapshotProvenanceSummary;
@@ -67,6 +68,8 @@ export interface SnapshotSearchMatchWire {
   readonly matchText: string;
   readonly totalLines: number;
   readonly matchedLines: number;
+  /** The page goes on after what was read, or not every match fits. The last line says which. */
+  readonly truncated: boolean;
 }
 
 export interface SnapshotProvenanceSummary {
@@ -82,6 +85,7 @@ export interface PageSnapshot extends SnapshotCatalogResult {
 }
 
 export interface SnapshotOptions {
+  /** 500 unless there is a `query`, which reads up to 10,000. */
   maxNodes?: number;
   maxTextLength?: number;
   includeText?: boolean;
@@ -116,6 +120,8 @@ export type ActionRefusalReason =
   | "idempotency_conflict"
   | "idempotency_ledger_full"
   | "unsupported_op"
+  /** A `press` of a key that no keyboard has. */
+  | "unknown_key"
   | "expect_unmet"
   | "server_rejected"
   | "hook_denied"
@@ -179,6 +185,8 @@ export interface ActionEvidence {
   domMutated?: boolean;
   focusChanged?: boolean;
   requestMatched?: ObservedActionRequest;
+  /** The page answered the input with an `alert`. Its text is among the receipt's `dialogs`. */
+  alertRaised?: boolean;
   serverRejected?: ObservedActionRequest;
   expectMiss?: {
     expected: string;

@@ -341,13 +341,13 @@ export class LeaseManager {
   list(principalId: string): Contracts.LeaseSummaryV1[] {
     return [...this.leases.values()]
       .filter((lease) => lease.principalId === principalId && !lease.isOver && !lease.failureCode)
-      .filter((lease) => lease.acquired.deadlineMs > Date.now())
+      .filter((lease) => lease.browser.spec.deadlineMs > Date.now())
       .map((lease) => ({
         leaseId: lease.leaseId,
         handle: lease.leaseId,
         state: lease.running ? "active" : "starting",
         createdAtMs: lease.acquired.acquiredAtMs,
-        expiresAtMs: lease.acquired.deadlineMs,
+        expiresAtMs: lease.browser.spec.deadlineMs,
         labels: { ...lease.asked.labels },
         generation: lease.browser.generation,
       }));

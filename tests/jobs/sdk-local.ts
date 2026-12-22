@@ -812,17 +812,19 @@ job("read-only egress lets reads out and stops writes", async ({ site, origin })
   ok(site.hits.length > 0, "reads went out");
   eq(s.capabilities().readOnly, true, "readOnly reported");
 });
-job("offsite redirects are refused unless allowed", async ({ other, origin }) => {
-  await using x = await open(origin);
-  const n = other.hits.length;
-  const r = await x.session.goto(`${origin}/redirect?to=${encodeURIComponent(`${other.origin}/about`)}`);
-  eq(r.status, 403, "blocked");
-  ok(r.receipt.outcome !== "ok", "outcome");
-  eq(other.hits.length, n, "not reached");
-  await using y = await open(origin, {
-    egressPolicy: { followOffsiteRedirects: true, allowLoopbackOrigins: [other.origin] },
-  });
-  await y.session.goto(`${origin}/redirect?to=${encodeURIComponent(`${other.origin}/about`)}`);
+job("a redirect goes where the session may go, and nowhere else", async ({ other, origin }) => {
+  const elsewhere = `${origin}/redirect?to=${encodeURIComponent(`${other.origin}/about`)}`;
+  const isAllowed = { allowLoopbackOrigins: [other.origin] };
+  for (const egressPolicy of [{}, { ...isAllowed, followOffsiteRedirects: false }]) {
+    await using x = await open(origin, { egressPolicy });
+    const n = other.hits.length;
+    await throws(() => x.session.goto(elsewhere), /redirect/, "refused");
+    const r = await x.session.goto(elsewhere, { throwOnRefusal: false });
+    eq(r.receipt.outcome, "egress_refused", "outcome");
+    eq(other.hits.length, n, "not reached");
+  }
+  await using y = await open(origin, { egressPolicy: isAllowed });
+  await y.session.goto(elsewhere);
   has((await y.session.snapshot()).url, other.origin, "followed when allowed");
 });
 job("fetch without Chrome: markdown, ssrf guard", async ({ origin }) => {

@@ -135,7 +135,7 @@ export const FORM_TOOL_DISCOVERY = `  const extractFormWebMcpTool = (formEl) => 
   };`;
 
 export const FRAME_TRAVERSAL = `      if (tagUpper === "IFRAME" || tagUpper === "FRAME") {
-        visited++;
+        if (!take()) return;
         const frameLabel = __pClean(
           __pAttr(el, "title") || __pAttr(el, "name") || __pId(el) || __pAttr(el, "src") || "frame",
           MAX_TEXT,
@@ -146,12 +146,9 @@ export const FRAME_TRAVERSAL = `      if (tagUpper === "IFRAME" || tagUpper === 
         if (body) {
           const fr = __pRect(el);
           const bodyHidden = __pHiddenFrom(body);
-          if (INCLUDE_TEXT && !bodyHidden && visited < MAX_NODES) {
+          if (INCLUDE_TEXT && !bodyHidden) {
             const own = directText(body);
-            if (own) {
-              visited++;
-              lines.push("  ".repeat(Math.min(depth + 1, 10)) + 'text "' + own + '"');
-            }
+            if (own && take()) lines.push("  ".repeat(Math.min(depth + 1, 10)) + 'text "' + own + '"');
           }
           walk(
             body,
@@ -190,7 +187,7 @@ export const INTERACTIVE_REF = `      if (interactive) {
         if (hidden) continue;
         const box = __pRect(el);
         if (!(box.width > 0 && box.height > 0)) continue;
-        visited++;
+        if (!take()) return;
         const prevMeta = el[SLOT.refSymbol];
         let ref = "";
         if (

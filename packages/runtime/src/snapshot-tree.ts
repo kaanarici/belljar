@@ -22,7 +22,7 @@ export function treeLayout(lines: readonly string[]) {
 }
 
 /** These lines and all they are inside of. */
-function withAncestors(lines: readonly string[], wanted: readonly number[]): Set<number> {
+export function withAncestors(lines: readonly string[], wanted: readonly number[]): Set<number> {
   const { parentOf } = treeLayout(lines);
   const kept = new Set<number>();
   for (let at of wanted) for (; at >= 0 && !kept.has(at); at = parentOf[at] ?? -1) kept.add(at);
@@ -65,36 +65,4 @@ export function projectSnapshotQuery(view: View, query: string) {
     wanted.push(i, ...inner);
   }
   return only(view, wanted);
-}
-
-const MAX_PATTERN_LENGTH = 500;
-const MAX_CONTEXT_LINES = 20;
-
-function lineMatcher(pattern: string | RegExp): (line: string) => boolean {
-  const source = typeof pattern === "string" ? pattern.trim() : pattern.source;
-  if (!source || source === "(?:)") throw new RangeError("Snapshot search pattern must not be empty.");
-  if (source.length > MAX_PATTERN_LENGTH)
-    throw new RangeError(`Snapshot search pattern exceeds ${MAX_PATTERN_LENGTH} characters.`);
-  if (typeof pattern !== "string") return (line) => line.search(pattern) >= 0;
-  return (line) => line.toLowerCase().includes(pattern.toLowerCase());
-}
-
-/** The lines that match, some around them, and all they are inside of. `...` stands for what is left out. */
-export function scanSnapshot(
-  tree: string,
-  pattern: string | RegExp,
-  { contextLines = 3 }: { contextLines?: number } = {},
-) {
-  const isMatch = lineMatcher(pattern);
-  const lines = tree.split("\n");
-  const context = Math.min(MAX_CONTEXT_LINES, Math.max(0, Math.floor(contextLines)));
-  const found = lines.flatMap((line, i) => (isMatch(line) ? i : []));
-  const near = found.flatMap((at) => Array.from({ length: 2 * context + 1 }, (_, i) => at - context + i));
-  const kept = withAncestors(lines, near);
-  const shown = lines.flatMap((line, i) => (kept.has(i) ? line : !i || kept.has(i - 1) ? "..." : []));
-  return {
-    matchText: found.length ? shown.join("\n") : "",
-    totalLines: lines.length,
-    matchedLines: found.length,
-  };
 }

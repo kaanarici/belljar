@@ -77,7 +77,7 @@ export const isQuery = (target: ActionTarget): target is ActionQueryTarget =>
 /** The one element of the last snapshot that fits a role and a name. Several, or none, are refused. */
 export function findByName(
   query: ActionQueryTarget,
-  page: Pick<PageSnapshot, "nodes" | "snapshotId"> | undefined,
+  page: Pick<PageSnapshot, "nodes" | "snapshotId" | "truncated"> | undefined,
 ): { ref: string; snapshotId: number } {
   const { role, name, exact } = query;
   if (role === undefined && name === undefined)
@@ -90,7 +90,12 @@ export function findByName(
   const named = fitting.length > 1 && name !== undefined ? findAll({ role, name, exact: true }) : [];
   const [found, ...others] = named.length === 1 ? named : fitting;
   const [where, what] = [`snapshot ${page.snapshotId}`, describeQuery(query)];
-  if (!found) throw new ActionRefusalError("target_not_found", `no node in ${where} matches ${what}`);
+  if (!found) {
+    const more = page.truncated
+      ? "; that snapshot was cut, so take one with a query or a larger maxNodes"
+      : "";
+    throw new ActionRefusalError("target_not_found", `no node in ${where} matches ${what}${more}`);
+  }
   if (others.length) {
     const refs = [found, ...others].slice(0, MAX_NAMED).map(({ ref }) => ref);
     const detail = `${others.length + 1} nodes in ${where} match ${what}: ${refs.join(", ")}`;

@@ -70,6 +70,17 @@ if (how === "auction") {
   const show = jobs((i) => "<img width=160 height=20 src='data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 id=%22" + i + "%22/>'>", at(0));
   l.addEventListener("mousemove", () => show(at(1)), { once: true });
 }
+if (how === "clocks") {
+  const at = (n) => [0, 1, 2, 3].map((i) => "00:3" + (i + n));
+  const show = jobs(() => "<i></i>", at(0));
+  l.addEventListener("mousemove", () => show(at(1)), { once: true });
+}
+if (how === "trash") {
+  l.innerHTML = "<li><button style='width:600px;height:36px'>Empty trash</button></li><li><input aria-label='Note for Bob'></li>";
+  l.querySelector("button").onclick = () => say("emptied");
+  l.querySelector("input").oninput = (e) => say("Bob=" + e.target.value);
+  l.addEventListener("mousemove", () => add("New mail", true), { once: true });
+}
 if (how === "swapped") follow.onmouseenter = () => {
   const b = Object.assign(document.createElement("button"), { textContent: "Unfollow", onclick: () => say("Unfollow") });
   b.style.cssText = follow.style.cssText;
@@ -122,6 +133,7 @@ if (how === "fields") {
   l.addEventListener("mousemove", () => { l.children[1].children[1].textContent = "Queued"; l.children[2].children[1].textContent = "Running"; }, { once: true });
 }
 if (how === "framed") document.body.innerHTML = '<iframe src="/reuse" width=700 height=400 style="border:7px solid;padding:10px"></iframe>';
+if (how === "bordered") document.body.innerHTML = '<iframe src="/still" width=700 height=400 style="border:60px solid;padding:30px"></iframe>';
 if (how === "shift") l.addEventListener("mousemove", () => add("New mail", true), { once: true });
 if (how === "offline") setInterval(() => fetch("http://127.0.0.1:9/").catch(() => {}), 20);
 if (how === "offline") l.addEventListener("mousemove", redraw, { once: true });
@@ -201,6 +213,7 @@ for (const humanize of [false, true]) {
 
     for (const [page, what, logged] of [
       ["still", "nothing moves", "Bob invoice 1043"],
+      ["bordered", "it is in a frame with a thick border", "Bob invoice 1043"],
       ["hover", "hovering swaps the row's date for an action", "Bob invoice 1043"],
       ["ticking", "a clock ticks in the row", "Bob invoice 1043"],
       ["ages", "every row's age moves on by one", "Bob invoice 1043"],
@@ -265,6 +278,7 @@ for (const humanize of [false, true]) {
       ["cancelling", "the press itself changes the statuses"],
       ["auction", "countdowns tick in rows named by a picture"],
       ["fields", "two statuses trade places in rows named by a field"],
+      ["clocks", "countdowns tick in rows that have nothing else"],
     ] as const) {
       test(`goes through when ${what}`, async () => {
         await open(page);
@@ -287,6 +301,15 @@ for (const humanize of [false, true]) {
         expect(clicked.filter((entry) => !entry.startsWith("Bob invoice 1043="))).toEqual([]);
       });
     }
+
+    test("filling a field presses no button that took its place", async () => {
+      await open("trash");
+      const target = await refFor("", /textbox (@e\d+) "Note for Bob"/);
+      await session.act({ op: "fill", target, value: "hey" }, { humanize });
+      await Bun.sleep(50);
+      expect(clicked.at(-1)).toBe("Bob=hey");
+      expect(clicked.filter((entry) => !entry.startsWith("Bob="))).toEqual([]);
+    });
 
     for (const [page, name] of [
       ["countdown", "Following"],

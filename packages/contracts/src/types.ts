@@ -141,8 +141,12 @@ export interface RetirementReceipt {
   trace?: FlightTrace;
 }
 
+/** How long a page gets to load, whoever asks for it. */
+export const NAVIGATION_TIMEOUT_MS = 30_000;
+
 export interface NavigateOptions {
   waitUntil?: "commit" | "domcontentloaded" | "load";
+  /** 30 s unless given. A page that takes longer is `action_unknown_after_dispatch`, not an error. */
   timeoutMs?: number;
   /**
    * When true (default in SDK `session.goto`), throws `EgressRefusedError` if the navigation is

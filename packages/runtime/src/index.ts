@@ -19,6 +19,7 @@ export * from "./session.ts";
 export * from "./session-render.ts";
 export * from "./snapshot.ts";
 export * from "./snapshot-budget.ts";
+export * from "./snapshot-search.ts";
 export * from "./trace.ts";
 export * from "./watch-journal.ts";
 export * from "./workflow.ts";

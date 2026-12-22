@@ -48,8 +48,9 @@ const HELP = [
   "  open <url> [--allow <o>...] [--ttl-ms MS] [--replace] [--read-only] [--stealth] [--persona P] [--geo G] [--humanize|--no-humanize] [--no-pdf-viewer]",
   "      [--workspace ID]               Stage a persistent workspace's files where upload steps can read them",
   "      [--extension-id ID]...         Load an uploaded confined MV3 extension (repeatable, max 8; see belljar extension)",
-  "  goto <url>                         Navigate the open session",
-  "  snapshot [--diff] [--query TEXT] [--interactive] [--max-nodes N] [--read-only]  Show bounded page tree",
+  "  goto <url>                         Navigate the open session (a page gets 30 s to load)",
+  "  snapshot [--diff] [--query TEXT] [--search TEXT] [--interactive] [--max-nodes N] [--read-only]  Show the page tree",
+  "      Reads 500 nodes and says so when the page goes on; --query, --search and --max-nodes read up to 10000",
   "  watch [--after N] [--limit N] [--wait-ms MS] [--query TEXT] [--interactive]     Read changed events from cursor",
   "  click <target>                     Click an @eN ref or CSS selector",
   "  hover <target>                     Hover a target",
@@ -71,7 +72,7 @@ const HELP = [
   "  screenshot [--out <path>]          Save a PNG (default: a temp file) and print its path",
   "  pdf [--out <path>] [--landscape] [--background]  Print the page to PDF; prints path, pages and sha256",
   "  downloads                          List downloaded files with bytes and sha256",
-  "  download <filename> [--out <path>] Save one download (on-disk or unique suggested name)",
+  "  download <filename> [--out <path>] Save one download under its own name (to a temp folder, --out folder or file); never overwrites",
   "  upload <localPath> [--name <file>] Stream a file (up to 100 MiB) to the lease; prints its remote path",
   "  tabs [list | new [url] | switch <targetId> | close <targetId>]",
   "  recording start [--max-frames N] | stop | status   Screencast recording of every tab the session shows",
@@ -267,7 +268,7 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
   },
   snapshot: reading("snapshot", snapshotInput, async (session, args) => {
     const { value: snapshot } = await session.call("snapshot", args);
-    return { payload: { snapshot }, text: snapshot.searchMatch?.matchText ?? snapshot.tree };
+    return { payload: { snapshot }, text: snapshot.tree };
   }),
   watch: reading("watch", watchInput, async (session, args) => {
     const { value: watch } = await session.call("watch", args);

@@ -178,7 +178,7 @@ const PRESS_GUARD = `
     const unique = [...before.own].filter((text) => !before.others.some((other) => other.has(text)));
     // A number or a time may well move on to the next row, so it proves nothing.
     const showsAnotherRow = () => {
-      if (unique.length === 0 || !__pConnected(row)) return false;
+      if (!unique.length) return false;
       const now = readRows(row);
       return (
         !unique.some((text) => now.own.has(text)) &&
@@ -269,6 +269,7 @@ const OBSERVER = `
       urlChangedInInputTurn: false,
       invalidEventFired: false,
       submitEventFired: false,
+      inputSpans: [],
       press,
     };
 
@@ -346,11 +347,25 @@ const OBSERVER = `
       "submit",
       "invalid",
     ];
+    // When the page's handlers of each input event ran. A page does one thing at a time and a dialog stops it, so a
+    // dialog within such a span was theirs. Every node on the way of the event notes the end once the page's own
+    // listeners there are done, so that it counts even if one of them stops the event.
+    const endMarks = [];
+    const noteSpan = (ev) => {
+      const span = [Date.now(), Date.now()];
+      obsState.inputSpans.push(span);
+      const mark = (seen) => { if (seen === ev) span[1] = Date.now(); };
+      for (const node of ev.composedPath()) {
+        node.addEventListener(ev.type, mark);
+        endMarks.push([node, ev.type, mark]);
+      }
+    };
     const onInputEvent = (ev) => {
       if (!ev) return;
       if (ev.type === "submit") obsState.submitEventFired = true;
       if (!ev.isTrusted) return;
       if (ev.type === "invalid") obsState.invalidEventFired = true;
+      noteSpan(ev);
       if (!obsState.inInputTurn) {
         obsState.urlBeforeInput = typeof location !== "undefined" ? location.href : obsState.urlBeforeInput;
       }
@@ -397,6 +412,7 @@ const OBSERVER = `
     const pressViews = press ? eventTargets.map((doc) => doc.defaultView).filter(Boolean) : [];
     for (const view of pressViews) for (const type of PRESS_EVENTS) view.addEventListener(type, press.handle, true);
     obsState.cleanupTurn = () => {
+      for (const [node, type, mark] of endMarks.splice(0)) node.removeEventListener(type, mark);
       for (const view of pressViews) for (const type of PRESS_EVENTS) view.removeEventListener(type, press.handle, true);
       if (obsState.turnTimer !== null) {
         try { clearTimeout(obsState.turnTimer); } catch {}
@@ -891,6 +907,7 @@ export const ACTIONS: PageModule = {
       invalidEventFired,
       submitEventFired,
       heldBack: obsState?.press?.heldBack() || undefined,
+      inputSpans: obsState?.inputSpans,
       domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
       observerPresent: Boolean(obsState),
     };

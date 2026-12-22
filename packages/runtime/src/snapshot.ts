@@ -2,14 +2,24 @@
 // What a page looks like to a model: its elements as lines of text, or what changed since it last looked.
 import {
   attachSnapshotHelpers,
+  defined,
   ignored,
+  MAX_SEARCH_TOKENS,
+  MAX_SNAPSHOT_NODES,
   type PageSnapshot,
+  SNAPSHOT_NODES,
   type SnapshotOptions,
   type SnapshotProvenanceSummary,
 } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import type { CrossOriginFramePlaceholder, RawSnapshotResult, RefScope } from "@belljar/engine/internal";
-import { assertSnapshotBudget, estimateTokens, trimTree } from "./snapshot-budget.ts";
+import {
+  assertSnapshotBudget,
+  cutNotice,
+  estimateTokens,
+  LEAST_TOKENS,
+  trimTree,
+} from "./snapshot-budget.ts";
 import { snapshotDiff } from "./snapshot-diff.ts";
 import { interactiveTree, projectSnapshotQuery, REF_SLOT } from "./snapshot-tree.ts";
 
@@ -19,11 +29,19 @@ export function parseFrameRef(ref: string): { frameIndex: number; ref: string } 
   return frame ? { frameIndex: Number(frame), ref: `@${inner}` } : undefined;
 }
 
-const MAX_NODES = 500;
 const LEAST_NODES_IN_FRAME = 50;
 const MAX_FRAME_NESTING = 3;
 /** So close must a frame be to its `<iframe>` to be taken for the one in it. */
 const SAME_PLACE_PX = 4;
+
+type Limited = SnapshotOptions & { readonly maxNodes: number };
+/** Whoever asks for something is told about the whole page, and so the answer gets a limit instead. */
+export function withLimits(options: SnapshotOptions): Limited {
+  const isAsking = Boolean(options.query?.trim());
+  const { maxNodes, budgetTokens = isAsking && maxNodes === undefined ? MAX_SEARCH_TOKENS : undefined } =
+    options;
+  return { ...options, maxNodes: maxNodes ?? (isAsking ? MAX_SNAPSHOT_NODES : SNAPSHOT_NODES), budgetTokens };
+}
 
 type Frame = Awaited<ReturnType<QuietBrowserControl["targets"]["listFrames"]>>[number];
 
@@ -80,7 +98,7 @@ function embed(
 async function withFrames(
   control: QuietBrowserControl,
   page: RawSnapshotResult,
-  options: SnapshotOptions,
+  options: Limited,
   scope: RefScope,
 ): Promise<RawSnapshotResult> {
   if (!page.crossOriginFrames?.length) return page;
@@ -89,7 +107,7 @@ async function withFrames(
     const { crossOriginFrames: places = [], ...whole } = doc;
     if (level > MAX_FRAME_NESTING) return doc;
     const children = frames.filter(({ parentFrameIndex }) => parentFrameIndex === index);
-    const maxNodes = Math.max(LEAST_NODES_IN_FRAME, (options.maxNodes ?? MAX_NODES) - doc.nodeCount);
+    const maxNodes = Math.max(LEAST_NODES_IN_FRAME, options.maxNodes - doc.nodeCount);
     const inner = new Map<number, RawSnapshotResult>();
     const read = async ([place, frameIndex]: [CrossOriginFramePlaceholder, number]) => {
       const frame = await control
@@ -103,6 +121,7 @@ async function withFrames(
       whole.nodes = { ...whole.nodes, ...frame.nodes };
       whole.nodeCount += frame.nodeCount;
       whole.interactiveCount += frame.interactiveCount;
+      whole.truncated ||= frame.truncated;
     }
     return whole;
   };
@@ -135,13 +154,14 @@ export class SnapshotTracker {
     const query = options.query?.trim().toLowerCase() ?? "";
     const found = query ? projectSnapshotQuery(raw, query) : raw;
     const view = options.interactive ? interactiveTree(found) : found;
+    const { maxNodes = SNAPSHOT_NODES, maxTextLength, includeText, interactive = false } = options;
+    const notice = raw.truncated ? cutNotice(maxNodes) : "";
     // Before the difference is taken, so that it is one to what the caller has seen.
-    const { lines, nodes } =
-      budgetTokens === undefined ? view : trimTree(view.lines, view.nodes, budgetTokens);
-    const { maxNodes, maxTextLength, includeText, interactive = false } = options;
+    const room = budgetTokens && Math.max(LEAST_TOKENS, budgetTokens - estimateTokens(notice));
+    const { lines, nodes, kept } = trimTree(view.lines, view.nodes, room);
     const kind = JSON.stringify([
       targetId,
-      maxNodes ?? MAX_NODES,
+      maxNodes,
       maxTextLength ?? 120,
       includeText ?? !interactive,
       interactive,
@@ -157,30 +177,33 @@ export class SnapshotTracker {
         ? snapshotDiff(before.lines, lines, snapshotId, before.snapshotId)
         : undefined;
     const isShorter = diff !== undefined && diff.length < whole.length;
-    const tree = isShorter ? diff : whole;
+    const tree = [isShorter ? diff : whole, notice || []].flat().join("\n");
     const estimatedTokens = estimateTokens(tree);
-    return attachSnapshotHelpers({
-      snapshotId,
-      url: raw.url,
-      title: raw.title,
-      tree,
-      nodes,
-      nodeCount: raw.nodeCount,
-      interactiveCount: raw.interactiveCount,
-      diffMode: isShorter ? "diff" : "full",
-      estimatedTokens,
-      savedTokens: Math.max(0, estimateTokens(raw.lines.join("\n")) - estimatedTokens),
-      webMcpTools: raw.webMcpTools ?? [],
-      snapshotMs,
-      capturedAtMs,
-    });
+    return attachSnapshotHelpers(
+      defined({
+        snapshotId,
+        url: raw.url,
+        title: raw.title,
+        tree,
+        nodes,
+        nodeCount: raw.nodeCount,
+        interactiveCount: raw.interactiveCount,
+        diffMode: isShorter ? "diff" : "full",
+        estimatedTokens,
+        savedTokens: Math.max(0, estimateTokens(raw.lines.join("\n")) - estimatedTokens),
+        webMcpTools: raw.webMcpTools ?? [],
+        snapshotMs,
+        capturedAtMs,
+        truncated: notice || kept < view.lines.length ? true : undefined,
+      }),
+    );
   }
 }
 
 /** Walks the page and its frames. `isReadOnly` leaves the refs that actions resolve against alone. */
 export async function captureSnapshot(
   control: QuietBrowserControl,
-  { signal: _, ...options }: SnapshotOptions,
+  { signal: _, ...wanted }: SnapshotOptions,
   tracker: SnapshotTracker,
   {
     isReadOnly = control.capability === "read",
@@ -191,6 +214,7 @@ export async function captureSnapshot(
     taken?: { readonly raw: RawSnapshotResult; readonly ms: number };
   } = {},
 ): Promise<PageSnapshot> {
+  const options = withLimits(wanted);
   if (options.budgetTokens !== undefined) assertSnapshotBudget(options.budgetTokens);
   const start = performance.now();
   const capturedAtMs = Date.now();

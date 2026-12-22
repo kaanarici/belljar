@@ -184,6 +184,13 @@ describe("US QWERTY keyboard synthesis fidelity", () => {
         (e) => e.target === "greeting" && e.type === "keydown" && e.key === "Shift",
       ).length;
       expect(greetingShiftCount).toBe(2); // Only 'H' and '!' are shifted in "Hello! café"
+
+      // A key nobody has does not even move the focus.
+      const focused = () => control.evaluateIsolated<string>("document.activeElement?.id ?? ''");
+      expect(await focused()).toBe("greeting");
+      const refused = await runtime.act({ op: "press", key: "Banana", target: "#email" });
+      expect(refused).toMatchObject({ effect: "refused", evidence: { reason: "unknown_key" } });
+      expect(await focused()).toBe("greeting");
     } finally {
       await provider.close();
     }

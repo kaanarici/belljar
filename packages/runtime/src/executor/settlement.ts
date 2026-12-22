@@ -38,6 +38,8 @@ interface After {
   readonly submitEventFired?: boolean;
   /** Why the page never got the press. */
   readonly heldBack?: string;
+  /** From when to when the page's own handlers of the input ran. */
+  readonly inputSpans?: readonly (readonly [start: number, end: number])[];
   readonly domDigest: string;
   readonly observerPresent: boolean;
   readonly snapshot?: { readonly raw: RawSnapshotResult; readonly ms: number };
@@ -203,6 +205,8 @@ const READ_NEW = `(() => {
 
 export interface SettlementOptions {
   readonly control: QuietBrowserControl;
+  /** The tab the input went to. Another one may be in front by now. */
+  readonly tab: string;
   readonly traffic: Traffic;
   readonly departure: Departure;
   readonly place: Place;
@@ -381,6 +385,20 @@ export class Settlement {
     return isNew && !isOwnDoing && (after.urlChangedInInputTurn || targetIsAnchorLink) === true;
   }
 
+  /**
+   * The page answered the input with an `alert`. A `confirm` or a `prompt` only asks: the answer, above all the usual
+   * no, does not show that anything was done, and neither does an alert that comes with one ("Cancelled").
+   */
+  #hasAlerted({ inputSpans = [] }: After): boolean {
+    const { control, tab } = this.on;
+    const raised = control.dialogs
+      .answeredOn(tab)
+      .filter(({ openedAtMs, timestampMs }) =>
+        inputSpans.some(([start, end]) => openedAtMs >= start && timestampMs < end),
+      );
+    return raised.length > 0 && raised.every(({ type }) => type === "alert");
+  }
+
   // Answering
 
   #result(
@@ -487,8 +505,9 @@ export class Settlement {
     if (answered)
       return this.#result("confirmed", after, { domMutated: true, requestMatched: observed(answered) });
     const urlChanged = this.#isTaken(after);
-    if (urlChanged || after.persistentDomChanged || this.#isTargetChanged(after))
-      return this.#result("confirmed", after, { urlChanged });
+    const alertRaised = this.#hasAlerted(after) || undefined;
+    if (alertRaised || urlChanged || after.persistentDomChanged || this.#isTargetChanged(after))
+      return this.#result("confirmed", after, { urlChanged, alertRaised });
     if (await this.#isUnheard(after)) return this.#nothing(after);
     const detail = `${step.op} invoked handler(s) or native activation without observable causal confirmation`;
     return this.#unknown("unconfirmed_handler_activity", detail, after);

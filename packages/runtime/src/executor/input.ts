@@ -4,7 +4,7 @@ import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import { ActionRefusalError, ignored, SecretVaultError } from "@belljar/contracts";
-import type { QuietBrowserControl } from "@belljar/engine";
+import { type QuietBrowserControl, resolveKeyDescriptor } from "@belljar/engine";
 
 import { pause } from "../waiting.ts";
 import { type Box, Hand, type Pace, type Pointer, type Send } from "./hand.ts";
@@ -101,6 +101,8 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       return { ...sent, endedAtMs: Date.now() };
     }
     case "press": {
+      // Refused before the page notices anything.
+      resolveKeyDescriptor(step.key);
       const { before, rerenderSurvived } =
         target === undefined ? await observe() : await ready({ isUncovered: false });
       if (target !== undefined) await call("focus");

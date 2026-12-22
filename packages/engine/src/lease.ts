@@ -2,7 +2,7 @@
 // A browser on loan, from the place found for it on the host to the confirmed end of its process.
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { ignored, LeaseExpiredError } from "@belljar/contracts";
+import { ignored, LeaseExpiredError, ReviewTooLongError, WIRE_LIMITS } from "@belljar/contracts";
 
 import { QuietBrowserControl } from "./control.ts";
 import type { HostEgressBroker, SecretVault } from "./egress.ts";
@@ -17,7 +17,7 @@ export interface LeaseSpec {
   readonly renderProfile: Contracts.RenderProfile;
   readonly egressPolicy: Contracts.EgressPolicy;
   readonly upstreamProxy?: Contracts.UpstreamProxyConfig;
-  readonly deadlineMs: number;
+  deadlineMs: number;
   /** What its session may do (default: everything). */
   readonly capability?: Contracts.ControlCapability;
   /** Folders of extensions that were checked and copied for this lease alone. */
@@ -75,11 +75,12 @@ export class BrowserLease<M extends Machine = Machine> {
   onExpire: () => Promise<unknown> = () => this.end("deadline_expired");
   readonly #gone = Promise.withResolvers<Contracts.RetirementReceipt>();
   #control?: QuietBrowserControl;
+  #lease?: Contracts.ReadyLease;
   #reason?: Contracts.RetirementReason;
   #cutAtMs?: number;
   #ending?: Promise<Contracts.RetirementReceipt>;
   #failures = 0;
-  #timer: ReturnType<typeof setTimeout>;
+  #timer?: ReturnType<typeof setTimeout>;
 
   constructor(
     readonly spec: LeaseSpec,
@@ -90,10 +91,33 @@ export class BrowserLease<M extends Machine = Machine> {
     private readonly onExfilAttempt?: ControlOptions["onExfilAttempt"],
   ) {
     this.gone = this.#gone.promise;
-    const expire = () => void this.onExpire().catch(ignored("lease: deadline"));
-    this.#timer = setTimeout(expire, Math.max(1, spec.deadlineMs - Date.now()));
+    this.#expireLater();
     this.ready = this.#start();
     this.ready.catch(ignored("lease: start"));
+  }
+
+  #expireLater(): void {
+    clearTimeout(this.#timer);
+    const expire = () => void this.onExpire().catch(ignored("lease: deadline"));
+    this.#timer = setTimeout(expire, Math.max(1, this.spec.deadlineMs - Date.now()));
+  }
+
+  /**
+   * Keeps it until `untilMs`, so that a person's review is not cut off. Throws when it would then last longer than
+   * `maxTtlMs`, or than any session may because of a review.
+   */
+  extendForReview(untilMs: number, maxTtlMs: number = WIRE_LIMITS.MAX_TTL_MS): void {
+    this.assertActive();
+    if (!Number.isFinite(untilMs) || untilMs <= Date.now())
+      throw new RangeError("ttlMs must be a positive finite number");
+    if (untilMs <= this.spec.deadlineMs) return;
+    const { MAX_TTL_MS, MAX_REVIEWED_SESSION_MS } = WIRE_LIMITS;
+    const most = maxTtlMs < MAX_TTL_MS ? maxTtlMs : MAX_REVIEWED_SESSION_MS;
+    const latest = this.acquiredAtMs + most;
+    if (untilMs > latest) throw new ReviewTooLongError(most, latest - Date.now());
+    for (const known of [this.spec, this.#control?.options, this.#lease])
+      if (known) known.deadlineMs = untilMs;
+    this.#expireLater();
   }
 
   /** Throws once the lease is over. */
@@ -150,6 +174,7 @@ export class BrowserLease<M extends Machine = Machine> {
       this.assertActive();
       const times = { acquiredAtMs, readyAtMs, deadlineMs };
       const lease = { leaseId, requestId, principalId, generation, state: "leased", ...times } as const;
+      this.#lease = lease;
       return { lease, receipt, control };
     } catch (error) {
       // Whoever ended it meanwhile may have missed the control.

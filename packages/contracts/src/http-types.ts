@@ -31,6 +31,10 @@ export const WIRE_LIMITS = {
   MAX_GET_WAIT_MS: 2_000,
   MIN_TTL_MS: 1_000,
   MAX_TTL_MS: 30 * 60_000,
+  /** How long a person gets for a review. */
+  DEFAULT_REVIEW_MS: 5 * 60_000,
+  /** A session a review keeps alive may last this long, so that one of `MAX_TTL_MS` fits into a new session. */
+  MAX_REVIEWED_SESSION_MS: 31 * 60_000,
   DEFAULT_DEDUP_HORIZON_MS: 24 * 60 * 60_000,
   /** One streamed `application/octet-stream` upload (daemon, FleetRouter, SDK, CLI and MCP). */
   MAX_UPLOAD_BYTES: 100 * 1024 * 1024,
@@ -132,6 +136,8 @@ export interface WireErrorBody {
   error: {
     code: WireErrorCode;
     reason?: string;
+    /** The same in words, when there is more to say. */
+    message?: string;
     retryable?: boolean;
     retryAfterMs?: number;
     requestId: string;

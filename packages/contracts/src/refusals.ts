@@ -70,6 +70,19 @@ export class LeaseExpiredError extends BelljarError {
   }
 }
 
+/** A person was to have more time than the session may last. */
+export class ReviewTooLongError extends BelljarError {
+  readonly code = "REVIEW_TOO_LONG";
+  readonly reason = "review_exceeds_session_limit";
+  constructor(maxSessionMs: number, leftMs: number) {
+    const [minutes, seconds] = [maxSessionMs / 60_000, Math.max(0, Math.floor(leftMs / 1000))];
+    super(
+      `This review does not fit: a review can keep a session for at most ${minutes} minutes and this one can go on for ${seconds} s more. Ask for less time or open a new session.`,
+    );
+    this.name = "ReviewTooLongError";
+  }
+}
+
 /** The caller looked at the lease before something about it changed. */
 export class StaleGenerationError extends BelljarError {
   readonly code = "STALE_GENERATION";

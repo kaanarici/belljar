@@ -8,6 +8,7 @@ import {
   ControlAuthError,
   defined,
   SecretVaultError,
+  WIRE_LIMITS,
   WS_CLOSE_CODES,
 } from "@belljar/contracts";
 import type { LocalLeaseProvider, SecretVault } from "@belljar/engine";
@@ -161,10 +162,12 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
 
   async openLiveView({
     mode = "watch",
-    ttlMs = DEFAULT_VIEW_MS,
+    ttlMs = mode === "watch" ? DEFAULT_VIEW_MS : WIRE_LIMITS.DEFAULT_REVIEW_MS,
     ...options
   }: Parameters<Backend.SessionBackend["openLiveView"]>[0]): Promise<Backend.LiveViewEndpoint> {
-    const expiresAtMs = Math.min(this.lease.deadlineMs, Date.now() + ttlMs);
+    const untilMs = Date.now() + ttlMs;
+    if (mode === "interactive") this.own.browser.extendForReview(untilMs);
+    const expiresAtMs = Math.min(this.lease.deadlineMs, untilMs);
     const { url, token, close } = await this.#live.open({ ...options, mode, expiresAtMs });
     let isClosed = false;
     return {

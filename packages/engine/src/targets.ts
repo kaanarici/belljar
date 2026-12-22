@@ -59,7 +59,7 @@ export interface ControlOptions {
   readonly principalId: string;
   readonly generation: number;
   readonly capability: Contracts.ControlCapability;
-  readonly deadlineMs: number;
+  deadlineMs: number;
   readonly cdp: QuietCdpClient;
   /** The first tab. */
   readonly sessionId: string;

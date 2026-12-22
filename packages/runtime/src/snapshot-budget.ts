@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Makes a snapshot fit into what a model may read.
-import { attachSnapshotHelpers, type PageSnapshot } from "@belljar/contracts";
+import { attachSnapshotHelpers, MAX_SNAPSHOT_NODES, type PageSnapshot } from "@belljar/contracts";
 import { lineRef, nodesOn, treeLayout } from "./snapshot-tree.ts";
 
-const CHARS_PER_TOKEN = 4;
-const LEAST_TOKENS = 32;
+export const CHARS_PER_TOKEN = 4;
+export const LEAST_TOKENS = 32;
 
 export const estimateTokens = (text: string): number => Math.ceil(text.length / CHARS_PER_TOKEN);
+
+const CUT = "... (page cut at ";
+/** The last line of a tree that ends before its page does. */
+export const cutNotice = (maxNodes: number): string =>
+  maxNodes < MAX_SNAPSHOT_NODES
+    ? `${CUT}${maxNodes} nodes; search it, or raise maxNodes up to ${MAX_SNAPSHOT_NODES})`
+    : `${CUT}${maxNodes} nodes, the most one snapshot reads)`;
+export const isCutNotice = (line = ""): boolean => line.startsWith(CUT);
 
 const LANDMARK =
   /^\s*(?:[-+~] )?(?:h[1-6]|main|navigation|banner|contentinfo|form|search|region|complementary|article|dialog|alertdialog|table|list|iframe|shadow)(?:[[\s]|$)/;
@@ -22,7 +30,12 @@ export function assertSnapshotBudget(budgetTokens: number): void {
  * Leaves out lines until the rest fits: first what is neither a landmark nor has a ref, the deepest before the
  * others, and then from the end. Refs stay what they are.
  */
-export function trimTree(lines: readonly string[], nodes: PageSnapshot["nodes"], budgetTokens: number) {
+export function trimTree(
+  lines: readonly string[],
+  nodes: PageSnapshot["nodes"],
+  budgetTokens: number | undefined,
+) {
+  if (budgetTokens === undefined) return { lines, nodes, kept: lines.length };
   assertSnapshotBudget(budgetTokens);
   const most = budgetTokens * CHARS_PER_TOKEN;
   let chars = lines.join("\n").length;

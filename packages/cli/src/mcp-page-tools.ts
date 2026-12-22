@@ -26,6 +26,7 @@ import {
 import { policyFor } from "./allow.ts";
 import { CliError } from "./command.ts";
 import {
+  aboutNavigation,
   aboutPage,
   assertWebUrl,
   DEFAULT_TTL_MS,
@@ -53,7 +54,6 @@ import {
   whole,
 } from "./mcp-tool.ts";
 
-const NAVIGATION = { waitUntil: "load", timeoutMs: 30_000 } as const;
 const HUMANIZE = "(boolean or { speed?, seed?, pointer?, keyboard?, scroll? })";
 
 function decoded<T>(name: string, decode: (raw: unknown) => DecodeResult<T>, raw: unknown): T | undefined {
@@ -150,15 +150,14 @@ const actTool = (sessions: McpSessions, allowEval: boolean): Tool =>
         const steps = (raw as unknown[]).map((step, i) => parseStep(step, i, allowEval));
         if (!steps.length && gotoUrl === undefined) throw invalid("Provide steps and/or gotoUrl");
         const how = decoded("humanize", decodeHumanizeInput, humanize);
-        const went = gotoUrl === undefined ? undefined : await session.goto(gotoUrl, NAVIGATION);
-        const { url, status, receipt } = went ?? {};
-        const navigation = receipt && { url, outcome: receipt.outcome, status };
+        const went = gotoUrl === undefined ? undefined : await session.goto(gotoUrl);
+        const navigation = went && { url: went.url, ...aboutNavigation(went) };
         const run = steps.length
           ? await session.run(steps, { returnSnapshot: "diff", throwOnRefusal: false, humanize: how })
           : undefined;
         const page = run ? run.snapshot : await session.snapshot({ diff: true });
         on.url = run?.url ?? on.url;
-        const about = run ? compactRun(run) : { ok: receipt?.outcome === "ok" };
+        const about = run ? compactRun(run) : { ok: navigation?.outcome === "ok" };
         const snapshot = page && { snapshotId: page.snapshotId, diffMode: page.diffMode };
         return await on.show({ ...about, navigation, snapshot }, page);
       } catch (error) {

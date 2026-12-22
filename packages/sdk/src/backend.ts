@@ -32,6 +32,10 @@ export interface CdpBridgeEndpoint {
 export interface OpenLiveViewOptions {
   /** `watch` (default) shows the page. `interactive` also passes on clicks, scrolling and keys. */
   mode?: Contracts.LiveViewMode;
+  /**
+   * How long the link works. An `interactive` one gets 5 minutes unless this says otherwise and keeps the session alive
+   * for as long, up to 31 minutes from when that opened. A longer one is refused.
+   */
   ttlMs?: number;
   /** The most pictures a second a viewer gets. */
   fps?: number;

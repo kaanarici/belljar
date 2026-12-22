@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // `browse` commands that save something: downloads, pictures, recordings and traces.
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { MAX_TRACE_BYTES, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
+import { downloadName, MAX_TRACE_BYTES, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
 import type { OpenSession, SessionVerb } from "./browse-session.ts";
-import { type Answer, badRequest, type Flags, flag, option } from "./command.ts";
+import { type Answer, badRequest, CliError, type Flags, flag, option } from "./command.ts";
 
 const filePart = (name: string) => name.replace(/[^\w.-]/g, "_").slice(0, 64);
+const freshFolder = (kind: string) => mkdtempSync(join(tmpdir(), `belljar-${kind}-`));
 /** Where `--out` says, or a private folder of its own. */
 const placeFor = (flags: Flags, kind: string, filename: string) =>
-  flags.text("out") ?? join(mkdtempSync(join(tmpdir(), `belljar-${kind}-`)), filename);
+  flags.text("out") ?? join(freshFolder(kind), filename);
 const noneOr = (lines: readonly string[], none: string) => lines.join("\n") || none;
 
 async function record(session: OpenSession, [action]: readonly string[], flags: Flags): Promise<Answer> {
@@ -98,11 +99,17 @@ export const FILE_VERBS: Readonly<Record<string, SessionVerb>> = {
     takes: [1, 1],
     options: { out: option() },
     async run({ files }, [filename = ""], flags) {
-      const { bytes, sha256, path } = await files.download(
-        filename,
-        placeFor(flags, "download", basename(filename)),
-      );
-      return { payload: { download: { filename, path, bytes, sha256 } }, text: path };
+      let path = flags.text("out") ?? freshFolder("download");
+      if (statSync(path, { throwIfNoEntry: false })?.isDirectory())
+        path = join(path, basename(downloadName(await files.downloads(), filename)));
+      const exists = () => new CliError("file_exists", `${path} already exists; choose another --out`);
+      if (existsSync(path)) throw exists();
+      try {
+        const { bytes, sha256 } = await files.download(filename, path, { isNew: true });
+        return { payload: { download: { filename, path, bytes, sha256 } }, text: path };
+      } catch (error) {
+        throw (error as NodeJS.ErrnoException).code === "EEXIST" ? exists() : error;
+      }
     },
   },
   upload: {

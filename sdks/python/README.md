@@ -46,10 +46,11 @@ with create_browser(endpoint="http://127.0.0.1:8787", api_key="...") as browser:
         profile=ProfileOptions(profile_id="acct", allowed_origins=["https://example.com"]),
     ) as session:
         session.goto("https://example.com")
-        receipt = session.upload("hello.txt", b"hello")
+        receipt = session.upload("hello.txt", b"hello")  # or an open binary file, up to 100 MiB
         downloads = session.list_downloads()
         if downloads:
             raw = session.download(downloads[0].filename)
+            session.download_to(downloads[0].filename, "report.bin")  # streams; never replaces a file
         session.save_profile("acct", allowed_origins=["https://example.com"])
 
         live = session.create_live_view_grant(mode="watch", ttl_ms=30_000)
@@ -61,3 +62,5 @@ with create_browser(endpoint="http://127.0.0.1:8787", api_key="...") as browser:
         session.pause_handoff(reason="manual")
         session.resume_handoff(reviewed=True)
 ```
+
+`goto()` raises `EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. A session lasts 5 minutes unless you pass `ttl_ms` (at most 30 minutes). An interactive live view link keeps the session alive for its own `ttl_ms`.

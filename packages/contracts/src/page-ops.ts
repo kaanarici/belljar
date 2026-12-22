@@ -10,11 +10,17 @@ export interface PageOpField {
   readonly mcp?: boolean;
 }
 
+/** What one snapshot reads of a page. A `query` or a `search` reads as far as anything may. */
+export const SNAPSHOT_NODES = 500;
+export const MAX_SNAPSHOT_NODES = 10_000;
+/** The longest answer to a `query` or a `search`. */
+export const MAX_SEARCH_TOKENS = 25_000;
+
 const SNAPSHOT_FIELDS = {
   maxNodes: {
     type: "integer",
     min: 1,
-    max: 10_000,
+    max: MAX_SNAPSHOT_NODES,
     mcp: true,
     description: "Maximum DOM nodes to collect",
   },

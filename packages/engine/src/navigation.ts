@@ -3,15 +3,22 @@
 // whichever tab comes to the front meanwhile.
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { defined, formatEgressRefusedMessage, ignored, messageOf } from "@belljar/contracts";
+import {
+  defined,
+  formatEgressRefusedMessage,
+  ignored,
+  messageOf,
+  NAVIGATION_TIMEOUT_MS,
+} from "@belljar/contracts";
 import type { QuietCdpClient } from "./cdp.ts";
 import { leavesSite, parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
 import type { RequestLog } from "./request-log.ts";
 import type { ControlOptions, Targets } from "./targets.ts";
 import type { Worlds } from "./worlds.ts";
 
-const DEFAULT_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 500;
+/** More for the site than for the page, so that the proxy never answers before a late site does. */
+const SITE_GRACE_MS = 5_000;
 const DONE = { load: "Page.loadEventFired", domcontentloaded: "Page.domContentEventFired" } as const;
 
 interface Browser {
@@ -34,10 +41,7 @@ const refusedAt = (origin: string, asked: string, reason: string): Ending =>
   );
 const failed = (detail: string): Ending => ({ outcome: "action_failed", detail });
 /** It may have arrived anyway. */
-const unknown = (what: string, error: unknown): Ending => ({
-  outcome: "action_unknown_after_dispatch",
-  detail: `${what}: ${messageOf(error)}`,
-});
+const unknown = (detail: string): Ending => ({ outcome: "action_unknown_after_dispatch", detail });
 
 export async function navigate(
   browser: Browser,
@@ -69,7 +73,7 @@ export async function navigate(
 async function go(
   browser: Browser,
   url: string,
-  { signal, timeoutMs = DEFAULT_TIMEOUT_MS, waitUntil = "load" }: Contracts.NavigateOptions,
+  { signal, timeoutMs, waitUntil = "load" }: Contracts.NavigateOptions,
 ): Promise<Ending> {
   const { cdp, targets, worlds, log } = browser;
   const { egressPolicy, broker, deadlineMs } = browser.options;
@@ -87,7 +91,8 @@ async function go(
 
   tab.status = tab.refusedRedirect = tab.loadingFrom = undefined;
   const cursor = log.receipts.total;
-  const left = Math.min(timeoutMs, Math.max(1, deadlineMs - Date.now()));
+  const left = Math.min(timeoutMs ?? NAVIGATION_TIMEOUT_MS, Math.max(1, deadlineMs - Date.now()));
+  if (timeoutMs !== undefined) broker.waitForSites(left + SITE_GRACE_MS);
   const over = new AbortController();
   const limits = { timeoutMs: left, signal: AbortSignal.any([over.signal, ...(signal ? [signal] : [])]) };
   const isDone =
@@ -137,9 +142,13 @@ async function go(
     if (signal?.aborted) {
       const address = { sessionId: tab.sessionId, timeoutMs: STOP_TIMEOUT_MS };
       await cdp.send("Page.stopLoading", undefined, address).catch(ignored("navigation: stop"));
-      return unknown("navigation_aborted", error);
+      return unknown(`navigation_aborted: ${messageOf(error)}`);
     }
-    if (!hasStarted || browser.isClosed) return unknown("control_broken_after_dispatch", error);
+    if (!browser.isClosed && /timed out/.test(messageOf(error))) {
+      const how = hasStarted ? " (the page opened but did not finish loading)" : "";
+      return unknown(`navigation timed out after ${Math.round(left / 100) / 10} s${how}`);
+    }
+    if (!hasStarted || browser.isClosed) return unknown(`control_broken_after_dispatch: ${messageOf(error)}`);
     throw error;
   } finally {
     over.abort();

@@ -27,6 +27,7 @@ export interface RemoteRefusal {
   readonly status: number;
   readonly code: WireErrorCode;
   readonly reason?: string;
+  readonly message?: string;
   readonly retryAfterMs?: number;
   readonly requestId?: string;
   /** What the server found out before it refused, if anything. */
@@ -44,7 +45,7 @@ export class RemoteHttpError extends BelljarError implements RemoteRefusal {
 
   constructor({ retryable, ...refusal }: RemoteRefusal & { readonly retryable?: boolean }) {
     const { status, code, reason, retryAfterMs, requestId, result } = refusal;
-    super(`${code}${reason ? `: ${reason}` : ""} (HTTP ${status})`, { retryable });
+    super(refusal.message ?? `${code}${reason ? `: ${reason}` : ""} (HTTP ${status})`, { retryable });
     this.name = "RemoteHttpError";
     this.status = status;
     this.code = code;

@@ -2,6 +2,7 @@
 // One Chrome process: its switches, its environment, its profile folder, and how it is killed.
 import { spawn } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
@@ -206,7 +207,8 @@ export function launchChrome(options: ChromeOptions): LaunchedChrome {
     for (;;) {
       const isQuiet = !canWrite(pid ?? 0);
       try {
-        removeProfile();
+        // Hundreds of files: other sessions go on meanwhile.
+        await rm(userDataDir, { recursive: true, force: true });
         if (isQuiet) return;
       } catch (error) {
         why = error;

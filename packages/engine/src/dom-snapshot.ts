@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { ActionRefusalReason, SnapshotNode, WebMcpToolDescriptor } from "@belljar/contracts";
+import {
+  type ActionRefusalReason,
+  SNAPSHOT_NODES,
+  type SnapshotNode,
+  type WebMcpToolDescriptor,
+} from "@belljar/contracts";
 import { DOM_PRIMITIVES } from "./dom-primitives.ts";
 import { DOM_TARGETS } from "./dom-targets.ts";
 import * as SnapshotTraversal from "./snapshot-traversal.ts";
@@ -35,6 +40,8 @@ export interface RawSnapshotResult {
   lines: string[];
   nodes: Record<string, SnapshotNode>;
   nodeCount: number;
+  /** The page goes on after the last node that was allowed. */
+  truncated?: boolean;
   interactiveCount: number;
   webMcpTools?: WebMcpToolDescriptor[];
   /** Cross-origin `<iframe>` placeholders (`[cross-origin]` lines) a caller may fill from the frame's own target. */
@@ -63,7 +70,7 @@ export const SNAPSHOT_SOURCE = `const __belljarSnapshot = ({ options, scope }) =
   const SLOT = __belljarSnapshotSlot(scope.refs);
   // Read-only snapshots number themselves in-page; owner snapshots carry the session tracker's id.
   const SNAPSHOT_ID = scope.refs === "owner" ? (scope.snapshotId ?? 1) : (globalThis[SLOT.key]?.snapshotId ?? 0) + 1;
-  const MAX_NODES = opts.maxNodes ?? 500;
+  const MAX_NODES = opts.maxNodes ?? ${SNAPSHOT_NODES};
   const MAX_TEXT = opts.maxTextLength ?? 120;
   const MAX_PROSE = opts.maxTextLength ?? 500;
   const INCLUDE_TEXT = opts.includeText ?? !opts.interactive;
@@ -132,6 +139,13 @@ export const SNAPSHOT_SOURCE = `const __belljarSnapshot = ({ options, scope }) =
     : 0;
   let interactiveCount = 0;
   let visited = 0;
+  let truncated = false;
+  // Counts a node. Past the limit it only notes that there is one, which ends the walk.
+  const take = () => {
+    if (visited < MAX_NODES) visited++;
+    else truncated = true;
+    return !truncated;
+  };
 
 ${SnapshotTraversal.ELEMENT_GEOMETRY_AND_TEXT}
 ${SnapshotTraversal.FORM_TOOL_DISCOVERY}
@@ -142,9 +156,9 @@ ${SnapshotTraversal.FORM_TOOL_DISCOVERY}
 
   // hiddenAbove: an ancestor in this document (through shadow hosts) is hidden, aria-hidden or transparent.
   const walk = (root, depth, shadowDepth, framePath, frameChain, offsetX, offsetY, hiddenAbove) => {
-    if (!root || visited >= MAX_NODES) return;
+    if (!root || truncated) return;
     const children = __pChildren(root);
-    for (let i = 0; i < children.length && visited < MAX_NODES; i++) {
+    for (let i = 0; i < children.length && !truncated; i++) {
       const el = children[i];
       if (!el) continue;
       const tagUpper = String(__pTag(el) || "").toUpperCase();
@@ -170,11 +184,11 @@ ${SnapshotTraversal.INTERACTIVE_REF}
       if (SHOW_HEADINGS && __BELLJAR_HEADING_TAGS.has(tagUpper)) {
         const text = __pClean(__pText(el), MAX_TEXT);
         if (text) {
-          visited++;
+          if (!take()) return;
           lines.push(indent + tagUpper.toLowerCase() + ' "' + text + '"');
         }
       } else if (sr) {
-        visited++;
+        if (!take()) return;
         lines.push(indent + "shadow[" + tagUpper.toLowerCase() + "]");
         walk(sr, depth + 1, shadowDepth + 1, framePath, frameChain, offsetX, offsetY, hidden);
         childDepth = depth + 1;
@@ -182,14 +196,14 @@ ${SnapshotTraversal.INTERACTIVE_REF}
         const label = __pClean(__pAttr(el, "aria-label") || __pId(el) || "", MAX_TEXT);
         const ownText = INCLUDE_TEXT ? directText(el) : "";
         if (label || ownText) {
-          visited++;
+          if (!take()) return;
           lines.push(indent + role + (label ? "[" + label + "]" : "") + (ownText ? ' "' + ownText + '"' : ""));
           childDepth = depth + 1;
         }
       } else if (INCLUDE_TEXT) {
         const ownText = directText(el);
         if (ownText) {
-          visited++;
+          if (!take()) return;
           lines.push(indent + 'text "' + ownText + '"');
         }
       }
@@ -204,12 +218,9 @@ ${SnapshotTraversal.INTERACTIVE_REF}
   const docEl = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
   const start = body || docEl;
   const startHidden = Boolean(start) && __pHiddenFrom(start);
-  if (INCLUDE_TEXT && start && !startHidden && visited < MAX_NODES) {
+  if (INCLUDE_TEXT && start && !startHidden) {
     const own = directText(start);
-    if (own) {
-      visited++;
-      lines.push('  text "' + own + '"');
-    }
+    if (own && take()) lines.push('  text "' + own + '"');
   }
   walk(start, 1, 0, [], [], 0, 0, startHidden);
 
@@ -237,6 +248,7 @@ ${SnapshotTraversal.MODEL_CONTEXT_TOOLS}
     lines,
     nodes,
     nodeCount: visited,
+    ...(truncated ? { truncated } : {}),
     interactiveCount,
     webMcpTools,
     ...(crossOriginFrames.length > 0 ? { crossOriginFrames } : {}),

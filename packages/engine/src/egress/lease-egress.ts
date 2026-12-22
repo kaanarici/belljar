@@ -130,7 +130,7 @@ export class Egress {
   readonly #fallbacks: readonly UpstreamProxy[];
   readonly #ca?: string[];
   /** How long a connection may take, or stay silent. */
-  protected readonly timeoutMs: number;
+  protected timeoutMs = DEFAULT_TIMEOUT_MS;
   #receipts = new Ring<Contracts.NetworkReceipt>(MAX_RECEIPTS_PER_LEASE);
   readonly #listeners = new Set<(receipt: Contracts.NetworkReceipt) => void>();
   readonly #sockets = new Set<net.Socket>();
@@ -141,12 +141,11 @@ export class Egress {
   #cuts = 0;
 
   constructor(private readonly options: EgressOptions = {}) {
-    const { upstreamProxy, fallbackUpstreamProxies = [], caBundlePem, upstreamTimeoutMs } = options;
+    const { upstreamProxy, fallbackUpstreamProxies = [], caBundlePem } = options;
     this.#defaultProxy = upstreamProxy && parseProxy(upstreamProxy);
     this.#proxy = this.#defaultProxy;
     this.#fallbacks = fallbackUpstreamProxies.map((proxy) => parseProxy(proxy));
     this.#ca = caBundlePem ? [...tls.rootCertificates, ...parsePemCertificates(caBundlePem)] : undefined;
-    this.timeoutMs = upstreamTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
   // The lease
@@ -168,6 +167,14 @@ export class Egress {
     this.#binding = { leaseId, generation, policy, vault };
     this.#receipts = new Ring(MAX_RECEIPTS_PER_LEASE);
     this.#usage = newUsage();
+    this.timeoutMs = this.options.upstreamTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+
+  /** Gives sites at least this long until the lease ends, on open connections too. */
+  waitForSites(ms: number): void {
+    if (ms <= this.timeoutMs) return;
+    this.timeoutMs = ms;
+    for (const socket of this.#sockets) if (socket.timeout) socket.setTimeout(ms);
   }
 
   revoke(): void {

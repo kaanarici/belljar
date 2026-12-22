@@ -7,6 +7,7 @@ import {
   type EgressPolicy,
   type HandoffReason,
   ignored,
+  type NavigateResult,
   normalizeSessionStealth,
   type RegisterLeaseSecretRequest,
   type RetirementReceipt,
@@ -39,7 +40,6 @@ import {
 export const DEFAULT_MAX_SESSIONS = 8;
 export const DEFAULT_TTL_MS = 5 * 60_000;
 export const MAX_TTL_MS = 60 * 60_000;
-const PAGE_LIMIT_MS = 30_000;
 
 export interface SessionLimits {
   /** Opens the browsers (default: local Chrome). Called when the first is wanted. */
@@ -302,7 +302,7 @@ export class McpSessions {
     });
     try {
       for (const { name, value, ...scope } of secrets) await session.registerSecret(name, value, scope);
-      const { status } = await session.goto(url, { waitUntil: "load", timeoutMs: PAGE_LIMIT_MS });
+      const navigation = aboutNavigation(await session.goto(url));
       const page = await session.snapshot({ diff: false, interactive });
       const policy = { ...policyFor(allow), ...egressPolicy };
       const opened = new McpSession(session, policy, allowDynamicMutations, this.onToolsChange);
@@ -310,8 +310,9 @@ export class McpSessions {
       const { id, preset, geo } = session.persona ?? {};
       const about = {
         sessionId,
+        ok: navigation.outcome === "ok",
+        ...navigation,
         ...aboutPage(page),
-        status,
         persona: id && { id, preset, geo },
         capabilities: summarizeSessionCapabilities(capabilities),
       };
@@ -343,9 +344,16 @@ export class McpSessions {
   }
 }
 
-export const aboutPage = ({ url, title, snapshotId, nodes }: PageSnapshot) => ({
+export const aboutPage = ({ url, title, snapshotId, nodes, truncated }: PageSnapshot) => ({
   url,
   title,
   snapshotId,
   refCount: Object.keys(nodes).length,
+  truncated,
+});
+/** How it ended, and why when the page did not load. */
+export const aboutNavigation = ({ receipt: { outcome, detail }, status }: NavigateResult) => ({
+  outcome,
+  detail,
+  status,
 });

@@ -8,6 +8,7 @@ import {
   canonicalWireJson,
   defined,
   ignored,
+  MAX_SNAPSHOT_NODES,
   sha256Hex,
   streamWatch,
   toDialogPolicy,
@@ -38,8 +39,9 @@ import { prepareReceiptEvidence, type ReceiptSigning, signPreparedReceiptEvidenc
 import { Recorder, type RecordingVideoExportOptions } from "./recorder.ts";
 import { redactSecrets } from "./redaction.ts";
 import * as SessionFiles from "./session-files.ts";
-import { captureSnapshot, describeSource, SnapshotTracker } from "./snapshot.ts";
-import { scanSnapshot } from "./snapshot-tree.ts";
+import { captureSnapshot, describeSource, SnapshotTracker, withLimits } from "./snapshot.ts";
+import { scanSnapshot } from "./snapshot-search.ts";
+import { nodesOn } from "./snapshot-tree.ts";
 import {
   type FinishedTrace,
   type SessionTraceHandle,
@@ -281,12 +283,25 @@ export class RuntimeSession {
   ): Promise<Contracts.PageSnapshot> {
     return this.#inTurn(async () => {
       const { search, contextLines, includeProvenance, diffOnly, diff = diffOnly, ...rest } = options;
-      const page = await this.#look({ ...rest, diff: search === undefined && diff });
+      const { maxNodes = MAX_SNAPSHOT_NODES, budgetTokens } = rest;
+      const isSearch = search !== undefined;
+      // A search is for the whole page. Only its answer has to be short.
+      const page = await this.#look(
+        isSearch ? { ...rest, diff: false, maxNodes, budgetTokens: undefined } : { ...rest, diff },
+      );
+      const searchMatch = isSearch
+        ? scanSnapshot(page.tree, search, { contextLines, budgetTokens })
+        : undefined;
+      const { matchText: tree = page.tree } = searchMatch ?? {};
       return attachSnapshotHelpers(
         defined({
           ...page,
+          // A long page may be more than a reply can hold.
+          tree,
+          nodes: isSearch ? nodesOn(tree.split("\n"), page.nodes) : page.nodes,
+          truncated: page.truncated || searchMatch?.truncated || undefined,
           cursor: this.watchCursor(),
-          searchMatch: search === undefined ? undefined : scanSnapshot(page.tree, search, { contextLines }),
+          searchMatch,
           provenance: includeProvenance ? describeSource(page) : undefined,
         }),
       );
@@ -491,7 +506,7 @@ export class RuntimeSession {
     if (!wantsSnapshot(options) || this.control.capability === "read") return undefined;
     const snapshotId = this.#snapshots.latestSnapshotId + 1;
     const scope = { refs: "owner", snapshotId } as const;
-    return { snapshotId, wanted: { options: snapshotOptions(options), scope } };
+    return { snapshotId, wanted: { options: withLimits(snapshotOptions(options)), scope } };
   }
 
   async #lookAfter(

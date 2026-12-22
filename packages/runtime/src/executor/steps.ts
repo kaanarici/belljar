@@ -206,6 +206,7 @@ async function perform(
   }
 
   const departure = new Departure(control);
+  const { sessionId: tab } = control;
   let place = new Place(control);
   let downloadsBefore = 0;
   const begin = () => {
@@ -248,6 +249,7 @@ async function perform(
     const isInPage = place.frameIndex === undefined;
     const settlement = new Settlement({
       control,
+      tab,
       traffic,
       departure,
       place,

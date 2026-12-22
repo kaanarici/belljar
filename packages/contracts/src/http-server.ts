@@ -5,6 +5,8 @@ import { OP_ERRORS } from "./op-error.ts";
 
 interface HttpErrorExtra {
   readonly retryable?: boolean;
+  /** Says more than the reason. */
+  readonly message?: string;
   /** Who was refused, for the audit log. */
   readonly principalId?: string;
   readonly credentialId?: string;
@@ -49,7 +51,8 @@ export function errorReply(
 ): Response {
   const known: Readonly<Record<string, { retryable: boolean } | undefined>> = OP_ERRORS;
   const retryable = extra.retryable ?? known[code]?.retryable;
-  const body: WireErrorBody = { error: { code, reason, retryable, retryAfterMs, requestId } };
+  const { message } = extra;
+  const body: WireErrorBody = { error: { code, reason, message, retryable, retryAfterMs, requestId } };
   const headers: Record<string, string> = {};
   if (retryAfterMs !== undefined) headers["retry-after"] = `${Math.max(1, Math.ceil(retryAfterMs / 1000))}`;
   return jsonReply(status, { ...beside, ...body }, requestId, headers);
