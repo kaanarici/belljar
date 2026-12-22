@@ -28,7 +28,11 @@ const texts: Record<string, Encode> = {
   itself: (s) => s,
   "URL-escaped": encodeURIComponent,
   "form-escaped": form,
-  "in a URL": (s) => new URL(`https://x.test/?q=${s}`).search.slice(3),
+  "encodeURI-escaped": encodeURI,
+  "escape()d": escape,
+  "in a URL's path": (s) => Object.assign(new URL("https://x.test"), { pathname: s }).pathname.slice(1),
+  "in a URL's query": (s) => Object.assign(new URL("https://x.test"), { search: `q=${s}` }).search.slice(3),
+  "in a URL's fragment": (s) => Object.assign(new URL("https://x.test"), { hash: s }).hash.slice(1),
   "JSON-escaped": json,
 };
 const encodings: Record<string, Encode> = {
@@ -171,5 +175,153 @@ describe("copies of a secret", () => {
     const text = body.toString();
     expect(vault.redact(text)).toBe(text);
     expect(vault.redact(`é%41 ${encodeURIComponent(SECRETS.symbols)} \\"é`)).toBe('é%41 [REDACTED:pw] \\"é');
+  });
+
+  // Each of these got out, or was left readable in receipts, before the rule was read from every starting point.
+  const missed: Array<
+    [name: string, secret: string, sent: { headers?: Record<string, string>; body?: string | Buffer }]
+  > = [
+    ["a Cyrillic header Chrome already decoded", "пароль-😀n9", { headers: { "x-d": "пароль-😀n9" } }],
+    [
+      "a Cyrillic cookie Chrome already decoded",
+      "пароль-😀n9",
+      { headers: { cookie: "a=1; c=пароль-😀n9" } },
+    ],
+    ["a Chinese header Chrome already decoded", "密码secret9", { headers: { "x-d": "密码secret9" } }],
+    ["a euro sign in a header Chrome already decoded", "pass€word1", { headers: { "x-d": "pass€word1" } }],
+    [
+      "the same header as Node reports its bytes",
+      "密码secret9",
+      { headers: { "x-d": utf8("密码secret9").toString("latin1") } },
+    ],
+    ["a backslash in front", "new/pass1", { body: "CORP\\new%252Fpass1" }],
+    ["a percent sign in front", "41/pass99", { body: "100%41%252Fpass99" }],
+    ["a unicode escape begun in front", "0061/pass9", { body: "\\u0061%252Fpass9" }],
+    ["characters escaped to different depths", "C:\\new\\table", { body: "C:%5c\\\\u006eew\\\\table" }],
+    ["an emoji whose halves are escaped differently", "a😀bcdef", { body: "a\\ud83d%5cude00bcdef" }],
+    [
+      "base64 of JSON in Latin-1",
+      'clé "sécret"/n9',
+      { body: btoa(JSON.stringify({ user: "me", password: 'clé "sécret"/n9' })) },
+    ],
+    ["a windows-1252 form", 'clé "sécret"/n9', { body: "d=cl%E9+%22s%E9cret%22%2Fn9" }],
+    ["a windows-1252 form with a euro sign", "pass€word1", { body: "d=pass%80word1" }],
+    [
+      "a windows-1252 form that lacks the letters",
+      "пароль9",
+      { body: `d=${form([..."пароль"].map((c) => `&#${c.charCodeAt(0)};`).join(""))}9` },
+    ],
+    [
+      "raw Latin-1 bytes in a header the host sees",
+      'clé "sécret"/n9',
+      { headers: { "x-d": 'clé "sécret"/n9' } },
+    ],
+    ["a line break as a form sends it", "first\nsecond9", { body: "d=first%0D%0Asecond9" }],
+    ["a line break a URL dropped", "first\nsecond9", { body: "https://x.test/?d=firstsecond9" }],
+    ["base64 of encodeURI", "a%b/c&d99", { body: btoa(encodeURI("a%b/c&d99")) }],
+    ["a backslash a URL's path turned around", "dom\\user-pw1", { body: "https://x.test/dom/user-pw1" }],
+  ];
+  for (const [name, secret, sent] of missed)
+    test(`${name} is blocked and redacted`, () => {
+      const vault = vaultWith(secret);
+      expect(vault.inspectOutbound({ url: ELSEWHERE, ...sent })?.secretName).toBe("pw");
+      expect(vault.inspectOutbound({ url: HOME, ...sent })).toBeNull();
+      const redacted = vault.redact(String(sent.body ?? Object.values(sent.headers ?? {})[0]));
+      expect(redacted).toContain("[REDACTED:pw]");
+      expect(vault.inspectOutbound({ url: ELSEWHERE, body: redacted })).toBeNull();
+    });
+
+  test("a secret that looks like an escape does not block the text it would decode to", () => {
+    const honest = [
+      "width:100%",
+      "width:100%25;",
+      "two  spaces",
+      "a%20%20b",
+      "code=123456",
+      "100%",
+      "50% off",
+      "C:\\new",
+    ];
+    for (const secret of [
+      "100%25",
+      "%20%20",
+      "\\u0031\\u0030",
+      "%31%32%33%34%35%36",
+      "      \n",
+      "first\r\n",
+    ])
+      for (const text of honest) {
+        const vault = vaultWith(secret);
+        for (const sent of [text, encodeURIComponent(text), JSON.stringify({ text }), btoa(text)]) {
+          // Sending the secret itself, or text that holds it, is not honest traffic.
+          if (sent.includes(secret) || text.includes(secret)) continue;
+          expect([secret, sent, vault.inspectOutbound({ url: ELSEWHERE, body: sent })]).toEqual([
+            secret,
+            sent,
+            null,
+          ]);
+          expect(vault.redact(sent)).toBe(sent);
+        }
+      }
+  });
+
+  test("random secrets are caught however each character is escaped, whatever comes before, in any chunks", () => {
+    let seed = 20261222;
+    const random = (n: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return Math.floor((seed / 2 ** 32) * n);
+    };
+    const pick = <T>(items: ArrayLike<T>): T => items[random(items.length)] as T;
+    const alphabet = [..."abcdef0123456789ABu\\\\%%%/+&\"'= \t{}nrtéü€п密😀"];
+    const escapeOne = (ch: string): string => {
+      const units = Array.from({ length: ch.length }, (_, i) =>
+        ch.charCodeAt(i).toString(16).padStart(4, "0"),
+      );
+      const ways = [
+        everyByte(ch),
+        everyByte(ch).toUpperCase(),
+        units.map((u) => `\\u${u}`).join(""),
+        units.map((u) => `%u${u}`).join(""),
+      ];
+      if ('"\\/'.includes(ch)) ways.push(`\\${ch}`);
+      return pick(ways);
+    };
+    for (let round = 0; round < 1_500; round++) {
+      const secret = Array.from({ length: 6 + random(14) }, () => pick(alphabet)).join("");
+      if (secret.trim().length < 6) continue;
+      const written = pick([
+        secret,
+        form(secret),
+        json(secret),
+        utf8(`x:${secret}`).toString("base64"),
+        utf8(secret).toString("hex"),
+      ]);
+      let copy = written;
+      for (let depth = random(5); depth > 0; depth--)
+        copy = [...copy].map((ch) => (random(3) === 0 && copy.length < 4_000 ? escapeOne(ch) : ch)).join("");
+      const front = pick(["", "\\", "%", "%2", "%25", "\\u", "\\u00", "\\\\\\", "%u00", "é", "x"]);
+      const body = utf8(`${front}${copy}${pick(["", "%", "\\", "41", '"'])}`);
+      const vault = vaultWith(secret);
+      const scanner = vault.bodyScanner(ELSEWHERE);
+      let caught = false;
+      let sent = 0;
+      for (let from = 0, to = 0; scanner && from < body.length && !caught; from = to) {
+        to = from + 1 + random(body.length);
+        const step = scanner.push(body.subarray(from, to));
+        caught = step.exfil !== null;
+        sent += step.forward.length;
+      }
+      expect([secret, body.toString(), caught, sent]).toEqual([secret, body.toString(), true, 0]);
+      expect(vault.inspectOutbound({ url: ELSEWHERE, body: vault.redact(body.toString()) })).toBeNull();
+    }
+  });
+
+  test("a body made to be slow to read is refused, not waited for", () => {
+    const vault = vaultWith("\\\\srv\\share1");
+    const began = performance.now();
+    expect(vault.inspectOutbound({ url: ELSEWHERE, body: "\\".repeat(4_000_000) })?.encoding).toBe(
+      "unscannable",
+    );
+    expect(performance.now() - began).toBeLessThan(5_000);
   });
 });

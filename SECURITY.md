@@ -39,14 +39,19 @@ We won't pursue legal action against good-faith research that stays within this 
 
 ### Which copies of a secret are blocked
 
-A request to an origin the secret isn't scoped to is refused when its URL, a header or its body contains a copy of the secret. TOTP seeds and recently filled TOTP codes count as secrets. A copy is anything these three steps can produce, in this order:
+A request to an origin the secret isn't scoped to is refused when Belljar finds a copy of the secret in its URL, a header or its body. TOTP seeds and recently filled TOTP codes count as secrets. A copy is anything these steps can produce, in this order:
 
-1. **Text.** The secret itself, or the way it is written inside a URL, a form (`+` for a space) or a JSON string. Characters may be UTF-8 or, where they fit, Latin-1.
+1. **Text.** The secret itself, or the secret as written by `encodeURIComponent`, `encodeURI`, `escape`, `URLSearchParams`, a form, a URL's path, query or fragment, or `JSON.stringify`. The bytes may be UTF-8, windows-1252 (including the `&#1087;` a form writes for a letter that charset lacks) or, from `btoa`, Latin-1. Line breaks may be CR LF, LF or removed, and spaces at the ends or repeated in the middle may be gone, as long as six characters are left.
 2. **At most one re-encoding of that text.** Base64 or base64url, with or without padding, alone or inside longer encoded text such as `user:password`; or hex in either case.
-3. **Up to four rounds of escaping.** Percent-escapes (`%2B`, `%252B`, `%u002B`) and JSON string escapes (`\/`, `\u002B`), mixed in any order, on any of the characters.
+3. **Escapes.** Any character may be a percent-escape (`%2B`, `%u002B`) or a JSON string escape (`\/`, `\u002B`), and the characters of that escape may be escaped again, up to four deep. Each character is read on its own, whatever comes before it.
 
-The same copies are replaced by `[REDACTED:<name>]` in receipts, events and traces.
+The same search replaces copies by `[REDACTED:<name>]` in receipts, events and traces. A request that can't be searched is refused too: its body can't be read, or it is escaped so heavily that reading it takes too long.
 
-Not covered: a secret that page script encrypts, compresses, hashes, reverses, changes the case of (a hostname is always lowercased), cuts into pieces, encodes twice (base64 of base64), or writes in another alphabet or notation (base32, HTML entities, line-wrapped base64). A script that sets out to disguise a secret can always do so. Only fill a secret on a page you trust with it, and keep the egress allow-list short.
+Not covered:
+
+- **Over https, a header that isn't valid UTF-8.** Belljar reads https headers from Chrome, and Chrome leaves out the invalid bytes and some of the characters after them. What is left may no longer match, so a secret in such a header can get out and can show in part in a receipt. Over plain http the host reads the real bytes, and this gap doesn't exist.
+- **Any other change by page script:** a secret that is encrypted, compressed, hashed, reversed, changed in case (a hostname is always lowercased), cut into pieces, encoded twice (base64 of base64), or written in another charset, alphabet or notation (UTF-16, base32, line-wrapped base64, HTML entities other than a form's).
+
+A script that sets out to disguise a secret can always do so. Only fill a secret on a page you trust with it, and keep the egress allow-list short.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#threat-model-summary) for the data-lifetime table and the threat model.

@@ -8,14 +8,7 @@ import {
   validateSecretInjectionRule,
 } from "@belljar/contracts/secrets";
 import { type BlindInjectionEntry, matchesBlindRule } from "./blind-injection.ts";
-import {
-  buildNeedles,
-  copyEncoding,
-  type Layer,
-  type Needle,
-  originalOffset,
-  unescapeLayers,
-} from "./secret-needles.ts";
+import { type Escapes, readEscapes, SecretMatcher, settledLength, stringCharsets } from "./secret-needles.ts";
 import { decodeBase32, generateTotp, TOTP_PERIOD_MS } from "./totp.ts";
 
 const DEFAULT_MIN_LENGTH = 6;
@@ -27,8 +20,6 @@ export interface SecretRegistrationTx {
   rollback(): void;
 }
 export const SECRET_SCAN_BODY_LIMIT = 256 * 1024;
-/** Held back on top of the longest needle, so an escape cut off by a chunk boundary stays whole. */
-const ESCAPE_SLACK = 64;
 const TRUNCATED_PREFIX_MIN = 6;
 const EMPTY = Buffer.alloc(0);
 const TOTP_MIN_KEY_BYTES = 10;
@@ -41,7 +32,7 @@ export interface OutboundRequest {
   readonly body?: string | Uint8Array;
 }
 
-/** Streaming body scan for one request, bounded to one chunk plus the longest escaped needle. */
+/** Streaming body scan for one request, bounded to one chunk plus the longest escaped secret. */
 export interface BodyScanner {
   /** Scans `chunk` with the held-back tail; returns the bytes now safe to forward, or the hit. */
   push(chunk: Uint8Array): { readonly forward: Buffer; readonly exfil: Contracts.ExfilAttemptEvent | null };
@@ -52,15 +43,15 @@ export interface BodyScanner {
 interface StoredSecret {
   readonly handle: Contracts.SecretHandle;
   readonly value: string;
-  readonly needles: readonly Needle[];
+  readonly matcher: SecretMatcher;
   /** The value as a snapshot renders it (whitespace collapsed), for truncated-prefix redaction. */
   readonly rendered: string;
   /** TOTP key bytes; `value` is then the base32 seed, which is guarded like a literal secret. */
   readonly totpKey?: Buffer;
-  /** TOTP codes handed out, newest last, with their encoded needles and the time each leaves the tripwire. */
+  /** TOTP codes handed out, newest last, and the time each leaves the tripwire. */
   readonly issued: Array<{
     readonly code: string;
-    readonly needles: readonly Needle[];
+    readonly matcher: SecretMatcher;
     readonly tripwireUntilMs: number;
   }>;
 }
@@ -123,11 +114,6 @@ function validateInjection(
 export class SecretVault implements Contracts.SecretResolver {
   readonly #secrets = new Map<string, StoredSecret>();
   readonly #registerListeners = new Set<() => void>();
-  #redactionOrder: ReadonlyArray<{
-    readonly text: string;
-    readonly bytes: Buffer;
-    readonly replacement: string;
-  }> = [];
   #sealed = false;
 
   register(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
@@ -187,20 +173,19 @@ export class SecretVault implements Contracts.SecretResolver {
       ...(inject && options.allowDomFill !== true ? { blindOnly: true } : {}),
     });
     const rendered = value.replace(/\s+/g, " ").trim();
-    const needles = totpKey
-      ? buildNeedles(value, value.replace(/[\s=-]/g, "").toUpperCase())
-      : buildNeedles(value);
+    const matcher = totpKey
+      ? new SecretMatcher(value, value.replace(/[\s=-]/g, "").toUpperCase())
+      : new SecretMatcher(value);
     const prior = this.#secrets.get(name);
     const next: StoredSecret = {
       handle,
       value,
-      needles,
+      matcher,
       rendered,
       ...(totpKey ? { totpKey } : {}),
       issued: [],
     };
     this.#secrets.set(name, next);
-    this.#rebuildRedaction();
     for (const listener of [...this.#registerListeners]) {
       try {
         listener();
@@ -223,7 +208,6 @@ export class SecretVault implements Contracts.SecretResolver {
         next.totpKey?.fill(0);
         if (prior) this.#secrets.set(name, prior);
         else this.#secrets.delete(name);
-        this.#rebuildRedaction();
       },
     };
   }
@@ -267,9 +251,8 @@ export class SecretVault implements Contracts.SecretResolver {
     const tripwireUntilMs = (Math.floor(now / TOTP_PERIOD_MS) + TOTP_TRIPWIRE_WINDOWS) * TOTP_PERIOD_MS;
     const existing = secret.issued.findIndex((i) => i.code === code);
     if (existing !== -1) secret.issued.splice(existing, 1);
-    secret.issued.push({ code, needles: buildNeedles(code), tripwireUntilMs });
+    secret.issued.push({ code, matcher: new SecretMatcher(code), tripwireUntilMs });
     if (secret.issued.length > TOTP_REDACTION_KEEP) secret.issued.shift();
-    this.#rebuildRedaction();
     return code;
   }
 
@@ -298,21 +281,23 @@ export class SecretVault implements Contracts.SecretResolver {
   inspectOutbound(request: OutboundRequest): Contracts.ExfilAttemptEvent | null {
     const exposed = this.#exposedTo(httpOrigin(request.url) ?? "");
     if (exposed.length === 0) return null;
-    const inUrl = this.#scan(exposed, unescapeLayers(Buffer.from(request.url)), request.url, "url");
+    const inUrl = this.#scanString(exposed, request.url, request.url, "url");
     if (inUrl) return inUrl;
     for (const [key, value] of Object.entries(request.headers ?? {})) {
       if (value === undefined) continue;
-      // Header values are byte strings: one character per byte on the wire.
-      const line = Buffer.from(`${key}: ${typeof value === "string" ? value : value.join(", ")}`, "latin1");
-      const inHeader = this.#scan(exposed, unescapeLayers(line), request.url, "header");
+      const line = `${key}: ${typeof value === "string" ? value : value.join(", ")}`;
+      const inHeader = this.#scanString(exposed, line, request.url, "header");
       if (inHeader) return inHeader;
     }
-    if (request.body === undefined) return null;
-    const body = typeof request.body === "string" ? Buffer.from(request.body) : request.body;
-    const scanner = this.bodyScanner(request.url);
-    for (let from = 0; scanner && from < body.length; from += SECRET_SCAN_BODY_LIMIT) {
-      const { exfil } = scanner.push(body.subarray(from, from + SECRET_SCAN_BODY_LIMIT));
-      if (exfil) return exfil;
+    const { body = EMPTY } = request;
+    const readings =
+      typeof body === "string" ? stringCharsets(body).map((c) => Buffer.from(body, c)) : [body];
+    for (const bytes of readings) {
+      const scanner = this.bodyScanner(request.url);
+      for (let from = 0; scanner && from < bytes.length; from += SECRET_SCAN_BODY_LIMIT) {
+        const { exfil } = scanner.push(bytes.subarray(from, from + SECRET_SCAN_BODY_LIMIT));
+        if (exfil) return exfil;
+      }
     }
     return null;
   }
@@ -336,26 +321,24 @@ export class SecretVault implements Contracts.SecretResolver {
   }
 
   /**
-   * Streaming scanner for a body bound to `url`, or `null` when no secret is exposed there. Holds back as
-   * many unescaped bytes as the longest needle, so neither a whole secret nor a prefix of one is forwarded.
+   * Streaming scanner for a body bound to `url`, or `null` when no secret is exposed there. Holds back
+   * whatever could still become a copy, so neither a whole secret nor a prefix of one is forwarded.
    */
   bodyScanner(url: string): BodyScanner | null {
     const exposed = this.#exposedTo(httpOrigin(url) ?? "");
     if (exposed.length === 0) return null;
-    const keep =
-      Math.max(...exposed.flatMap((s) => this.#tripwireNeedles(s).map((n) => n.bytes.length))) + ESCAPE_SLACK;
+    const longest = Math.max(...exposed.flatMap((s) => this.#tripwireMatchers(s).map((m) => m.longest)));
     let tail: Buffer = EMPTY;
     return {
       push: (chunk) => {
         const window = tail.length > 0 ? Buffer.concat([tail, chunk]) : Buffer.from(chunk);
-        const layers = unescapeLayers(window);
-        const exfil = this.#scan(exposed, layers, url, "body");
+        const escapes = readEscapes(window);
+        const exfil = this.#scan(exposed, window, escapes, url, "body");
         if (exfil) {
           tail = EMPTY;
           return { forward: EMPTY, exfil };
         }
-        const deepest = layers.at(-1) as Layer;
-        const cut = originalOffset(deepest, Math.max(0, deepest.bytes.length - keep));
+        const cut = settledLength(window, escapes, longest);
         tail = Buffer.from(window.subarray(cut));
         return { forward: window.subarray(0, cut), exfil: null };
       },
@@ -382,10 +365,7 @@ export class SecretVault implements Contracts.SecretResolver {
 
   redact(text: string): string {
     let out = text;
-    for (const { text: needle, replacement } of this.#redactionOrder) {
-      if (out.includes(needle)) out = out.split(needle).join(replacement);
-    }
-    if (out.includes("%") || out.includes("\\")) out = this.#redactEscaped(out);
+    for (const charset of stringCharsets(text)) out = this.#redactCopies(out, charset);
     return out.includes("…") ? this.#redactTruncated(out) : out;
   }
 
@@ -399,9 +379,7 @@ export class SecretVault implements Contracts.SecretResolver {
 
   delete(name: string): boolean {
     this.#secrets.get(name)?.totpKey?.fill(0);
-    const deleted = this.#secrets.delete(name);
-    if (deleted) this.#rebuildRedaction();
-    return deleted;
+    return this.#secrets.delete(name);
   }
 
   /** Disables further fill/inject/register while keeping redaction and outbound tripwires active for teardown. */
@@ -414,42 +392,44 @@ export class SecretVault implements Contracts.SecretResolver {
     this.#sealed = true;
     for (const secret of this.#secrets.values()) secret.totpKey?.fill(0);
     this.#secrets.clear();
-    this.#redactionOrder = [];
   }
 
-  /** Static needles plus any TOTP code still inside its tripwire window. */
-  #tripwireNeedles(secret: StoredSecret): readonly Needle[] {
-    if (secret.issued.length === 0) return secret.needles;
+  /** The secret plus any TOTP code still inside its tripwire window. */
+  #tripwireMatchers(secret: StoredSecret): readonly SecretMatcher[] {
     const now = Date.now();
-    const live = secret.issued.filter((i) => i.tripwireUntilMs > now).flatMap((i) => i.needles);
-    return live.length === 0 ? secret.needles : [...secret.needles, ...live];
+    return [secret.matcher, ...secret.issued.filter((i) => i.tripwireUntilMs > now).map((i) => i.matcher)];
   }
 
   #exposedTo(targetOrigin: string): StoredSecret[] {
     return [...this.#secrets.values()].filter((s) => !s.handle.allowedOrigins.includes(targetOrigin));
   }
 
-  /** First copy of an exposed secret in any of `layers`, or `null`. */
-  #scan(
+  #scanString(
     exposed: readonly StoredSecret[],
-    layers: readonly Layer[],
+    text: string,
     url: string,
     location: Contracts.ExfilAttemptEvent["location"],
   ): Contracts.ExfilAttemptEvent | null {
-    const original = (layers[0] as Layer).bytes;
-    for (const [rounds, layer] of layers.entries()) {
-      for (const secret of exposed) {
-        for (const needle of this.#tripwireNeedles(secret)) {
-          const start = layer.bytes.indexOf(needle.bytes);
-          if (start === -1) continue;
-          const copy = original.subarray(
-            originalOffset(layer, start),
-            originalOffset(layer, start + needle.bytes.length),
-          );
-          return this.#event(secret, copyEncoding(needle, rounds, copy), url, location);
-        }
-      }
+    for (const charset of stringCharsets(text)) {
+      const bytes = Buffer.from(text, charset);
+      const exfil = this.#scan(exposed, bytes, readEscapes(bytes), url, location);
+      if (exfil) return exfil;
     }
+    return null;
+  }
+
+  /** First copy of an exposed secret in `bytes`, or `null`. */
+  #scan(
+    exposed: readonly StoredSecret[],
+    bytes: Buffer,
+    escapes: Escapes,
+    url: string,
+    location: Contracts.ExfilAttemptEvent["location"],
+  ): Contracts.ExfilAttemptEvent | null {
+    for (const secret of exposed)
+      for (const matcher of this.#tripwireMatchers(secret))
+        for (const { encoding } of matcher.copies(bytes, escapes))
+          return this.#event(secret, encoding, url, location);
     return null;
   }
 
@@ -469,30 +449,24 @@ export class SecretVault implements Contracts.SecretResolver {
     };
   }
 
-  /** Redacts copies that only show once escapes are undone, replacing them as they were written. */
-  #redactEscaped(text: string): string {
-    const layers = unescapeLayers(Buffer.from(text));
-    const original = (layers[0] as Layer).bytes;
-    const hits: Array<{ start: number; end: number; replacement: string }> = [];
-    for (const layer of layers.slice(1)) {
-      for (const { bytes, replacement } of this.#redactionOrder) {
-        for (let i = layer.bytes.indexOf(bytes); i !== -1; i = layer.bytes.indexOf(bytes, i + bytes.length))
-          hits.push({
-            start: originalOffset(layer, i),
-            end: originalOffset(layer, i + bytes.length),
-            replacement,
-          });
-      }
-    }
+  /** Replaces every copy the tripwire would block, for every secret and every TOTP code handed out. */
+  #redactCopies(text: string, charset: "utf8" | "latin1"): string {
+    const bytes = Buffer.from(text, charset);
+    const escapes = readEscapes(bytes);
+    const hits: Array<{ start: number; end: number; name: string }> = [];
+    for (const { handle, matcher, issued } of this.#secrets.values())
+      for (const each of [matcher, ...issued.map((i) => i.matcher)])
+        for (const { start, end } of each.copies(bytes, escapes))
+          hits.push({ start, end, name: handle.name });
     if (hits.length === 0) return text;
     hits.sort((a, b) => a.start - b.start || b.end - a.end);
     let out = "";
     let from = 0;
-    for (const { start, end, replacement } of hits) {
-      if (start >= from) out += original.toString("utf8", from, start) + replacement;
+    for (const { start, end, name } of hits) {
+      if (start >= from) out += `${bytes.toString(charset, from, start)}[REDACTED:${name}]`;
       from = Math.max(from, end);
     }
-    return out + original.toString("utf8", from);
+    return out + bytes.toString(charset, from);
   }
 
   /** Redacts `<secret prefix>…`, which is how a snapshot renders a value longer than its text limit. */
@@ -518,22 +492,5 @@ export class SecretVault implements Contracts.SecretResolver {
       from = i + 1;
     }
     return out + text.slice(from);
-  }
-
-  #rebuildRedaction(): void {
-    this.#redactionOrder = [...this.#secrets.values()]
-      .flatMap((s) =>
-        [
-          ...s.needles.map((n) => n.bytes),
-          ...s.issued.flatMap((i) => i.needles.map((n) => n.bytes)),
-          Buffer.from(s.rendered),
-        ].map((bytes) => ({
-          text: bytes.toString(),
-          bytes,
-          replacement: `[REDACTED:${s.handle.name}]`,
-        })),
-      )
-      .filter((n) => n.bytes.length > 0)
-      .sort((a, b) => b.text.length - a.text.length);
   }
 }
