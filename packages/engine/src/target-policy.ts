@@ -3,6 +3,8 @@ export const REQUEST_HOOK_PATTERNS = [
   { urlPattern: "http://*", requestStage: "Request" },
   { urlPattern: "https://*", requestStage: "Request" },
 ] as const;
+/** Keeps a session's Fetch enabled without pausing anything. */
+export const NO_REQUESTS = [{ urlPattern: "belljar-none:" }] as const;
 /**
  * Fetch never pauses WebSocket handshakes or frames, and Chrome (158) ignores both
  * `Network.setBlockedURLs` for WebSockets and a CSP added by `Fetch.continueResponse`. Per-URL offline
@@ -51,3 +53,4 @@ export const EXTENSION_TARGET_TYPES: ReadonlySet<string> = new Set([
 ]);
 export const EXTENSION_AUTO_ATTACH = autoAttach(EXTENSION_TARGET_TYPES);
 export const WORKER_NESTED_AUTO_ATTACH = autoAttach(["worker"]);
+export const NO_AUTO_ATTACH = { autoAttach: false, waitForDebuggerOnStart: false, flatten: true } as const;

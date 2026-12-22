@@ -85,6 +85,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   /** Request-stage Fetch, socket rules and worker custody are on every session (from attach, or a late secret). */
   #secretGuardsArmed = false;
   #browserWorkerGuard = false;
+  #earlierWorkersClosed = false;
   #takePreAttachedExtensionTargets?: QuietBrowserControlOptions["takePreAttachedExtensionTargets"];
   readonly #state: ControlState;
   private get sessionId() {
@@ -146,9 +147,20 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     await Promise.all(enableCalls);
   }
 
-  /** Owner only, once: holds the context's browser-level workers (and extension targets) until armed. */
+  /**
+   * Owner only: holds the context's browser-level workers (and extension targets) until armed. While requests are
+   * guarded it resolves once no such worker is left that began before the browser's own Fetch was on.
+   */
   private async guardBrowserWorkers(): Promise<void> {
-    if (this.role !== "owner" || this.#browserWorkerGuard) return;
+    if (this.role !== "owner") return;
+    await this.#state.armWorkerFetch();
+    if (!this.#browserWorkerGuard) await this.attachBrowserWorkers();
+    if (!this.#state.guardsRequests || this.#earlierWorkersClosed) return;
+    await ControlFrames.closeEarlierWorkers(this.#state);
+    this.#earlierWorkersClosed = true;
+  }
+
+  private async attachBrowserWorkers(): Promise<void> {
     this.#browserWorkerGuard = true;
     const preAttached = this.#takePreAttachedExtensionTargets?.() ?? [];
     this.#takePreAttachedExtensionTargets = undefined;
@@ -191,7 +203,9 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     const arm = (sid: string) =>
       Promise.all([
         state.ensureNetworkEnabled(sid).then(() => state.armSocketGuard(sid)),
-        firstArm ? state.cdp.send("Fetch.enable", { patterns }, sid) : undefined,
+        firstArm && !state.heldSessions.has(sid)
+          ? state.cdp.send("Fetch.enable", { patterns }, sid)
+          : undefined,
       ]);
     // A child (OOPIF or worker) can detach mid-arm or not speak Fetch; only tab sessions must arm.
     const child = (sid: string) =>
@@ -243,10 +257,12 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
         : state.cdp.send("Fetch.disable", undefined, sid);
     await Promise.all([
       ...[...state.ownedSessions].map(toggleFetch),
-      ...[...state.childSessions].map((sid) =>
-        toggleFetch(sid).catch(() => debuglog("belljar")("control: Child Fetch toggle failed")),
-      ),
-      patterns.length > 0 ? this.guardBrowserWorkers() : undefined,
+      ...[...state.childSessions]
+        .filter((sid) => !state.heldSessions.has(sid))
+        .map((sid) =>
+          toggleFetch(sid).catch(() => debuglog("belljar")("control: Child Fetch toggle failed")),
+        ),
+      patterns.length > 0 || this.#browserWorkerGuard ? this.guardBrowserWorkers() : undefined,
     ]);
   }
 
@@ -498,6 +514,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   async close(): Promise<void> {
     if (!this.#state.beginClose()) return;
     await this.#screencast?.close().catch(() => debuglog("belljar")("control: Screencast close failed"));
+    await this.#state.releaseWorkerFetch();
     this.#state.finishClose();
   }
 }

@@ -218,6 +218,7 @@ type AnyEventHandler = (method: string, params: Record<string, unknown>, session
 
 interface PendingCall {
   method: string;
+  sessionId?: string | undefined;
   resolve: (result: Record<string, unknown>) => void;
   reject: (error: Error) => void;
   cleanup: () => void;
@@ -268,8 +269,19 @@ export class QuietCdpClient {
       if (frame?.id && !frame.parentId) this.clearIsolatedWorlds(msg.sessionId, frame.id);
     }
     const params = msg.params ?? {};
+    if (msg.method === "Target.detachedFromTarget") this.failCallsTo(String(params.sessionId));
     for (const handler of this.listeners.get(msg.method) ?? []) handler(params, msg.sessionId);
     for (const handler of this.anyListeners) handler(msg.method, params, msg.sessionId);
+  }
+
+  /** Chrome never answers what was sent to a session that has ended. */
+  private failCallsTo(sessionId: string): void {
+    for (const [id, call] of this.pending) {
+      if (call.sessionId !== sessionId) continue;
+      this.pending.delete(id);
+      call.cleanup();
+      call.reject(new Error(`CDP ${call.method} was not answered: its session ended`));
+    }
   }
 
   private handleClose(): void {
@@ -352,6 +364,7 @@ export class QuietCdpClient {
       }
       this.pending.set(id, {
         method,
+        sessionId,
         resolve: resolve as (result: Record<string, unknown>) => void,
         reject,
         cleanup,
