@@ -60,9 +60,14 @@ jobs:
           bun test tests/release-pack.test.ts
 
   linux-chrome:
-    name: Linux x86_64 Chrome doctor, oracle, eval & tests
+    name: Linux x86_64 Chrome tests (${{ matrix.shard }} of 4)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      # One shard's failure must not hide another's.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       NO_PROXY: 127.0.0.1,localhost
     steps:
@@ -109,10 +114,20 @@ jobs:
         run: bun run build
 
       - name: Doctor, strict Chrome oracle & Tier-1 evals
+        if: matrix.shard == 1
         run: |
           bun run doctor
           bun run oracle -- --strict
           bun run eval
 
-      - name: Full test suite
-        run: bun test packages/ tests/
+      - name: Test suite, shard ${{ matrix.shard }} of 4
+        run: bun test packages/ tests/ --shard=${{ matrix.shard }}/4
+
+  # The one check to require: a shard that failed, was cancelled, or never ran fails it too.
+  linux-chrome-all:
+    name: Linux x86_64 Chrome doctor, oracle, eval & tests
+    needs: linux-chrome
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.linux-chrome.result }}" = success
