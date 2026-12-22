@@ -37,7 +37,7 @@ function formatList(reply: ListLeaseTracesReply): string {
   }
   for (const t of reply.traces) {
     lines.push(
-      `${t.traceId}  entries=${t.entryCount}  bytes=${t.bytes}  sha256=${t.sha256.slice(0, 12)}  archived=${t.archived}`,
+      `${t.traceId}  entries=${t.entryCount}  bytes=${t.bytes}  sha256=${t.sha256.slice(0, 12)}  archived=${t.archived}${t.droppedEntries > 0 ? `  incomplete=${t.droppedEntries}` : ""}`,
     );
   }
   return lines.length > 0 ? lines.join("\n") : "No traces recorded.";

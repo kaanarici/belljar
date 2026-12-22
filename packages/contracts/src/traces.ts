@@ -8,6 +8,7 @@ import {
   leaseTraceFileKey,
   leaseTraceIndexKey,
 } from "./artifact-types.ts";
+import { BelljarError } from "./errors.ts";
 import type { WireErrorBody, WireErrorCode } from "./http-types.ts";
 
 export {
@@ -18,8 +19,54 @@ export {
   leaseTraceIndexKey,
 };
 
+/**
+ * Recording limits, the same for local, daemon, and routed sessions. A session keeps every finished
+ * recording until it closes and never evicts one: `startTraceRecording` refuses before recording when the
+ * session has no room. A recording that reaches `MAX_TRACE_BYTES` stops growing and ends with a signed
+ * `size_limit` gap, so `stop()` always returns what was recorded.
+ */
 export const MAX_TRACES_PER_LEASE = 16;
 export const MAX_TRACE_BYTES = 16 * 1024 * 1024;
+export const MAX_LEASE_TRACE_BYTES = 64 * 1024 * 1024;
+
+const TRACE_REFUSALS = {
+  trace_already_active: {
+    status: 409,
+    code: "operation_busy",
+    message: "A trace recording is already active on this session",
+  },
+  trace_already_exists: {
+    status: 409,
+    code: "bad_request",
+    message: "This session already has a recording with that traceId",
+  },
+  trace_limit_exceeded: {
+    status: 429,
+    code: "operation_busy",
+    message: `This session is full (${MAX_TRACES_PER_LEASE} recordings or ${MAX_LEASE_TRACE_BYTES / 2 ** 20} MiB). Save its recordings and open a new session`,
+  },
+} as const satisfies Record<string, { status: number; code: WireErrorCode; message: string }>;
+
+export type TraceRefusalReason = keyof typeof TRACE_REFUSALS;
+
+/** A recording was refused before it started. Local and remote sessions throw the same `reason`. */
+export class TraceRefusedError extends BelljarError {
+  readonly code: WireErrorCode;
+  readonly status: number;
+  readonly reason: TraceRefusalReason;
+  constructor(reason: TraceRefusalReason, options?: ErrorOptions) {
+    const { status, code, message } = TRACE_REFUSALS[reason];
+    super(`${reason}: ${message}`, options);
+    this.name = "TraceRefusedError";
+    this.code = code;
+    this.status = status;
+    this.reason = reason;
+  }
+}
+
+export const isTraceRefusal = (reason: string | undefined): reason is TraceRefusalReason =>
+  reason !== undefined && Object.hasOwn(TRACE_REFUSALS, reason);
+
 export const TRACE_CONTENT_TYPE = "application/x-ndjson; charset=utf-8";
 export const TRACE_SHA256_HEADER = "x-belljar-trace-sha256";
 export const TRACE_PUBKEY_HEADER = "x-belljar-trace-pubkey";
@@ -52,6 +99,8 @@ export interface LeaseTraceSummary {
   readonly entryCount: number;
   readonly publicKeyPem: string;
   readonly droppedExchanges: number;
+  /** Entries left out after the recording reached `MAX_TRACE_BYTES`; above 0 the recording is incomplete. */
+  readonly droppedEntries: number;
   readonly startedAtMs: number;
   readonly stoppedAtMs: number;
   readonly archived: boolean;
@@ -197,6 +246,7 @@ export async function serveArchivedTraces(
     entryCount: t.entryCount,
     publicKeyPem: t.publicKeyPem,
     droppedExchanges: t.droppedExchanges,
+    droppedEntries: t.droppedEntries,
     startedAtMs: t.startedAtMs,
     stoppedAtMs: t.stoppedAtMs,
     archived: true,

@@ -120,6 +120,7 @@ async function runTraceAction(session: BrowserSession, args: ToolArgs, outRoot: 
       bytes: bytes.byteLength,
       publicKeyPem: signed.publicKeyPem,
       ...opt("droppedExchanges", signed.droppedExchanges),
+      ...opt("droppedEntries", signed.droppedEntries),
       path,
     });
   }

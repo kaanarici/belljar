@@ -81,6 +81,7 @@ describe("Phase 4A CLI `browse trace` unit", () => {
             entryCount: fixture.signed.entryCount,
             publicKeyPem: fixture.signed.publicKeyPem,
             droppedExchanges: 0,
+            droppedEntries: 0,
             startedAtMs: 1_000,
             stoppedAtMs: 2_000,
             archived: true,
@@ -97,6 +98,7 @@ describe("Phase 4A CLI `browse trace` unit", () => {
                     traceId: "bt-1",
                     startedAtMs: 1_000,
                     droppedExchanges: 0,
+                    droppedEntries: 0,
                     recordCredentialedGets: false,
                   },
                 }
@@ -109,6 +111,7 @@ describe("Phase 4A CLI `browse trace` unit", () => {
                 entryCount: fixture.signed.entryCount,
                 publicKeyPem: fixture.signed.publicKeyPem,
                 droppedExchanges: 0,
+                droppedEntries: 0,
                 startedAtMs: 1_000,
                 stoppedAtMs: 2_000,
                 archived: true,

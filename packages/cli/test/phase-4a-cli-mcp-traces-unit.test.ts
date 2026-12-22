@@ -178,6 +178,7 @@ function fakeTraceSession(
               traceId: signed.traceId,
               startedAtMs: 1_700_000_000_000,
               droppedExchanges: 0,
+              droppedEntries: 0,
               recordCredentialedGets: false,
             },
           }
@@ -190,6 +191,7 @@ function fakeTraceSession(
           entryCount: signed.entryCount,
           publicKeyPem: signed.publicKeyPem,
           droppedExchanges: 0,
+          droppedEntries: 0,
           startedAtMs: 1_700_000_000_000,
           stoppedAtMs: 1_700_000_001_000,
           archived: false,
@@ -702,6 +704,7 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
                 entryCount: signed.entryCount,
                 publicKeyPem: signed.publicKeyPem,
                 droppedExchanges: 0,
+                droppedEntries: 0,
                 startedAtMs: 100,
                 stoppedAtMs: 200,
                 archived: true,

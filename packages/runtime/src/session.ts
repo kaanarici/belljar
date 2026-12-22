@@ -38,7 +38,7 @@ export class RuntimeSession extends SessionResources {
   private readonly humanize?: boolean | Contracts.HumanizeOptions;
   private readonly pointerState = Executor.createPointerState();
   private latestSnapshot?: Contracts.PageSnapshot;
-  private readonly tracer = new SessionTracer(this.capture);
+  readonly tracer = new SessionTracer(this.capture);
   private turnTail: Promise<void> = Promise.resolve();
   private turnActive = false;
   #dialogPolicyGen = 0;

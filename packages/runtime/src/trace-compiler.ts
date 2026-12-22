@@ -208,6 +208,12 @@ export function compileTrace(
       "unpinned_trace_key",
       `trace ${JSON.stringify(traceId)} was not verified against a pinned key; pass the signer's public key to parseAndVerifyTrace`,
     );
+  const cut = verified.entries.find((entry) => entry.kind === "gap" && entry.reason === "size_limit");
+  if (cut?.kind === "gap")
+    throw compileFail(
+      "incomplete_trace",
+      `trace ${JSON.stringify(traceId)} reached its size limit and is missing its last ${cut.dropped} entries`,
+    );
   const bindings = WorkflowParams.validateParamBindings(options.params);
   const optional = new Set(options.optionalSeqs ?? []);
   const steps = verified.entries.flatMap((entry) => {

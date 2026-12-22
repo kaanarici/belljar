@@ -31,6 +31,7 @@
       "@belljar/daemon/fdpass": ["./packages/daemon/src/fdpass.ts"],
       "@belljar/fleet": ["./packages/fleet/src/index.ts"],
       "@belljar/sdk": ["./packages/sdk/src/index.ts"],
+      "@belljar/sdk/traces": ["./packages/sdk/src/traces-public.ts"],
       "@belljar/evals": ["./packages/evals/src/index.ts"],
       "@belljar/evals/ruler": ["./packages/evals/src/ruler/index.ts"],
       "@belljar/cli": ["./packages/cli/src/index.ts"]

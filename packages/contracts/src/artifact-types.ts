@@ -94,6 +94,7 @@ export interface ArchivedLeaseTrace {
   readonly entryCount: number;
   readonly publicKeyPem: string;
   readonly droppedExchanges: number;
+  readonly droppedEntries: number;
   readonly startedAtMs: number;
   readonly stoppedAtMs: number;
   readonly archivedAtMs: number;

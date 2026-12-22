@@ -179,6 +179,7 @@ export type TraceCompileErrorCode =
   | "unsupported_step"
   | "redacted_value"
   | "empty_workflow"
+  | "incomplete_trace"
   | "unpinned_trace_key"
   | "ungrounded_ref"
   | "invalid_function_name"

@@ -27,6 +27,7 @@ import {
   type RemoteLeaseProvider,
   runCompiledWorkflow,
 } from "@belljar/sdk";
+import { MAX_TRACES_PER_LEASE, TraceRefusedError } from "@belljar/sdk/traces";
 
 interface AppFixture {
   readonly server: http.Server;
@@ -454,5 +455,48 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
     } finally {
       await handler.close();
     }
+  }, 60_000);
+
+  test("local and routed sessions keep every recording, then refuse the next one the same way", async () => {
+    const outcomes = [];
+    for (const target of [{}, { endpoint: router.origin, apiKey: apiKeyA }]) {
+      const browser = createBrowser(target);
+      try {
+        const session = await browser.open({
+          allow: [app.origin],
+          egressPolicy: { allowLoopbackOrigins: [app.origin] },
+        });
+        await session.goto(`${app.origin}/`);
+        const record = async (traceId: string) => {
+          const rec = session.startTraceRecording({ traceId });
+          await session.snapshot();
+          return await rec.stop();
+        };
+        const refusal = (traceId: string) =>
+          record(traceId).then(
+            () => "recorded",
+            (error: unknown) => (error instanceof TraceRefusedError ? error.reason : String(error)),
+          );
+        const first = await record("rec-1");
+        const reused = await refusal("rec-1");
+        for (let i = 2; i <= MAX_TRACES_PER_LEASE; i++) await record(`rec-${i}`);
+        const full = await refusal("one-too-many");
+        const listed = await session.listTraces();
+        expect((await session.downloadTrace("rec-1")).ndjson).toBe(first.ndjson);
+        // A refused recording leaves the session usable.
+        expect((await session.snapshot()).url).toBe(`${app.origin}/`);
+        outcomes.push({ reused, full, active: listed.active, kept: listed.traces.map((t) => t.traceId) });
+        await session.close("completed");
+      } finally {
+        await browser.close();
+      }
+    }
+    expect(outcomes[0]).toEqual({
+      reused: "trace_already_exists",
+      full: "trace_limit_exceeded",
+      active: undefined,
+      kept: Array.from({ length: MAX_TRACES_PER_LEASE }, (_, i) => `rec-${i + 1}`),
+    });
+    expect(outcomes[1]).toEqual(outcomes[0]);
   }, 60_000);
 });

@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
+import { createHash } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
+import {
+  type LeaseTraceSummary,
+  MAX_LEASE_TRACE_BYTES,
+  MAX_TRACE_BYTES,
+  MAX_TRACES_PER_LEASE,
+  TraceRefusedError,
+} from "@belljar/contracts/traces";
 import type { NetworkCapture } from "./network-capture.ts";
 import { TraceRecorder } from "./trace.ts";
 import type { SignedTrace } from "./trace-format.ts";
@@ -42,6 +50,25 @@ function isReplayableExchange(exchange: Contracts.CapturedApiExchange, credentia
   );
 }
 
+function finishedTrace(signed: SignedTrace, startedAtMs: number): FinishedTrace {
+  const file = new TextEncoder().encode(signed.ndjson);
+  return {
+    file,
+    summary: {
+      traceId: signed.traceId,
+      sha256: createHash("sha256").update(file).digest("hex"),
+      bytes: file.byteLength,
+      entryCount: signed.entryCount,
+      publicKeyPem: signed.publicKeyPem,
+      droppedExchanges: signed.droppedExchanges ?? 0,
+      droppedEntries: signed.droppedEntries ?? 0,
+      startedAtMs,
+      stoppedAtMs: Date.now(),
+      archived: false,
+    },
+  };
+}
+
 type Tracing = {
   recorder: TraceRecorder;
   startedAtMs: number;
@@ -51,9 +78,19 @@ type Tracing = {
   stop: (privateKeyPem?: string) => Promise<SignedTrace>;
 };
 
-/** The session's one active trace recording, if any. */
+/** A finished recording and the exact `.belljartrace` bytes its summary describes. */
+export interface FinishedTrace {
+  readonly summary: LeaseTraceSummary;
+  readonly file: Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * Owns a session's one active recording and its finished ones, for local sessions and the daemon alike.
+ * Finished recordings are never evicted; `start` refuses instead (see `MAX_TRACES_PER_LEASE`).
+ */
 export class SessionTracer {
   #tracing?: Tracing;
+  #finished: FinishedTrace[] = [];
   constructor(private readonly capture: NetworkCapture) {}
 
   get recorder(): TraceRecorder | undefined {
@@ -71,6 +108,18 @@ export class SessionTracer {
     };
   }
 
+  get finished(): readonly FinishedTrace[] {
+    return this.#finished;
+  }
+
+  find(traceId: string): FinishedTrace | undefined {
+    return this.#finished.find((t) => t.summary.traceId === traceId);
+  }
+
+  releaseFinished(): void {
+    this.#finished = [];
+  }
+
   stopActive(privateKeyPem?: string): Promise<SignedTrace | null> {
     return this.#tracing ? this.#tracing.stop(privateKeyPem) : Promise.resolve(null);
   }
@@ -84,7 +133,7 @@ export class SessionTracer {
       withTurn: <T>(fn: () => Promise<T>) => Promise<T>;
     },
   ): SessionTraceHandle {
-    if (this.#tracing) throw new Error("A trace recording is already active on this session");
+    this.#assertCanStart(options.traceId);
     const { vault } = base;
     const extra = options.redact;
     const startedAtMs = Date.now();
@@ -103,7 +152,9 @@ export class SessionTracer {
         await this.capture.waitForInFlightApiRequests(2_000);
         this.flush();
         this.#tracing = undefined;
-        return recorder.finalize(privateKeyPem);
+        const signed = recorder.finalize(privateKeyPem);
+        this.#finished.push(finishedTrace(signed, startedAtMs));
+        return signed;
       });
     const tracing: Tracing = {
       recorder,
@@ -123,6 +174,14 @@ export class SessionTracer {
       },
       stop,
     };
+  }
+
+  #assertCanStart(traceId: string | undefined): void {
+    if (this.#tracing) throw new TraceRefusedError("trace_already_active");
+    if (traceId !== undefined && this.find(traceId)) throw new TraceRefusedError("trace_already_exists");
+    const heldBytes = this.#finished.reduce((sum, t) => sum + t.file.byteLength, 0);
+    if (this.#finished.length >= MAX_TRACES_PER_LEASE || heldBytes + MAX_TRACE_BYTES > MAX_LEASE_TRACE_BYTES)
+      throw new TraceRefusedError("trace_limit_exceeded");
   }
 
   /** Records exchanges captured since the last call, after the step that caused them. */

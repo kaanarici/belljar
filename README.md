@@ -181,6 +181,12 @@ await workflow.run({ session, egressPolicy: { allowedOrigins: ["https://example.
 
 Replay matches targets by role and name and fails closed when the page drifts. Read-only JSON GETs in the trace graduate to direct HTTP replay. `workflow.toTypeScript()` emits the same steps as code. When loading a `.belljartrace` file from disk, pass your pinned Ed25519 public key to `parseAndVerifyTrace(ndjson, publicKeyPem)` before compiling.
 
+Recording works the same on local, daemon, and routed sessions:
+
+- A session keeps up to 16 finished recordings, 64 MiB in total, and never drops one to make room. When it is full, the next recording is refused before it starts with `TraceRefusedError` (`reason: "trace_limit_exceeded"`). Reusing a `traceId` is refused too.
+- A recording stops growing at 16 MiB. `stop()` still returns it, signed, with `droppedEntries` set, and `compileTrace` refuses it as `incomplete_trace`.
+- `listTraces()` and `downloadTrace()` work until the session closes. After that, only a daemon with an artifact store still has the recordings, and the lease owner's API key reads them. Save local recordings before closing.
+
 ### Hooks, exclusive control, live view
 
 ```ts

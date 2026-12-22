@@ -7,23 +7,18 @@ import {
   decodeStartLeaseTraceRequest,
   isValidTraceId,
   type ListLeaseTracesReply,
-  MAX_TRACES_PER_LEASE,
   type StartLeaseTraceReply,
+  type StartLeaseTraceRequest,
   serveArchivedTraces,
   traceFileResponse,
 } from "@belljar/contracts/traces";
+import type { RuntimeSession } from "@belljar/runtime";
 import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
 import { badRequest, makeJsonResponse, readBoundedJson, requireIfMatchGeneration } from "./http-request.ts";
 import type { ManagedLease } from "./lease-model.ts";
-import {
-  archiveLeaseTraces,
-  existingTraceCustody,
-  stopActiveLeaseTrace,
-  toStoredLeaseTrace,
-  traceCustodyOf,
-} from "./lease-trace-store.ts";
+import { archiveLeaseTraces, leaseTraceSummary, stopActiveLeaseTrace } from "./lease-trace-store.ts";
 import type { DaemonLeaseManager } from "./leases.ts";
-import { DaemonHttpError } from "./ops.ts";
+import { DaemonHttpError, mapRuntimeErrorToHttp } from "./ops.ts";
 
 const TRACES_PATH = "/traces";
 const stale = () => new DaemonHttpError(409, "stale_generation", "generation_mismatch");
@@ -44,16 +39,32 @@ function recordTrace(
   managed: ManagedLease,
   event: "trace.started" | "trace.stopped",
   traceId: string,
-  extra: { outcome?: "error"; reason?: string; meta?: Record<string, string | number | boolean> },
+  meta: Record<string, string | number | boolean>,
 ) {
   const { principalId, credentialId, leaseId } = managed;
-  const base = { event, principalId, credentialId, leaseId, resourceId: traceId, outcome: "ok" as const };
-  manager.audit?.record({ ...base, ...extra });
+  manager.audit?.record({
+    event,
+    principalId,
+    credentialId,
+    leaseId,
+    resourceId: traceId,
+    outcome: "ok",
+    meta,
+  });
 }
 
 async function readStartBody(req: Request): Promise<unknown> {
   if (req.body === null || req.headers.get("content-length") === "0") return undefined;
   return await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES);
+}
+
+/** The session decides whether it has room; its refusal keeps the same status and reason on the wire. */
+function startRecording(runtime: RuntimeSession, options: StartLeaseTraceRequest) {
+  try {
+    return runtime.startTraceRecording(options);
+  } catch (error) {
+    throw mapRuntimeErrorToHttp(error);
+  }
 }
 
 async function startTrace(req: Request, leaseId: string, manager: DaemonLeaseManager, requestId: string) {
@@ -64,24 +75,9 @@ async function startTrace(req: Request, leaseId: string, manager: DaemonLeaseMan
   const { managed, runtime } = manager.access.authorizeLeaseFiles(leaseId, bearer, "full");
   if (generation !== manager.generationOf(managed)) throw stale();
   if (!managed.runtime) throw new DaemonHttpError(409, "lease_not_ready", "lease_not_ready");
-  const c = traceCustodyOf(managed);
-  if (c.closed) throw new DaemonHttpError(410, "lease_expired", "lease_ended");
-  if (c.inFlightStop !== null || runtime.activeTraceRecording()) {
-    throw new DaemonHttpError(409, "operation_busy", "trace_already_active", undefined, { retryable: false });
-  }
-  if (c.traces.length >= MAX_TRACES_PER_LEASE) {
-    throw new DaemonHttpError(429, "operation_busy", "trace_limit_exceeded", undefined, { retryable: false });
-  }
-  const wanted = decoded.value.traceId;
-  if (
-    wanted !== undefined &&
-    (c.pendingTraceId === wanted || c.traces.some((t) => t.summary.traceId === wanted))
-  ) {
-    throw new DaemonHttpError(409, "bad_request", "trace_already_exists");
-  }
-  const handle = runtime.startTraceRecording(decoded.value);
+  const handle = startRecording(runtime, decoded.value);
   const recordCredentialedGets = decoded.value.recordCredentialedGets === true;
-  recordTrace(manager, managed, "trace.started", handle.traceId, { meta: { recordCredentialedGets } });
+  recordTrace(manager, managed, "trace.started", handle.traceId, { recordCredentialedGets });
   const reply: StartLeaseTraceReply = {
     traceId: handle.traceId,
     active: true,
@@ -93,42 +89,19 @@ async function startTrace(req: Request, leaseId: string, manager: DaemonLeaseMan
 
 async function stopTrace(req: Request, leaseId: string, manager: DaemonLeaseManager, requestId: string) {
   const { managed, runtime } = authorizeWrite(req, leaseId, manager);
-  const c = traceCustodyOf(managed);
-  const active = runtime.activeTraceRecording();
-  if (c.inFlightStop !== null || !active) throw notActive();
-  const gate = Promise.withResolvers<void>();
-  c.inFlightStop = gate.promise;
-  c.pendingTraceId = active.traceId;
-  try {
-    const stopped = await stopActiveLeaseTrace(runtime);
-    if (!stopped) throw notActive();
-    const entry = toStoredLeaseTrace(stopped.signed, stopped.startedAtMs);
-    const traceId = stopped.signed.traceId;
-    if (!entry) {
-      recordTrace(manager, managed, "trace.stopped", traceId, {
-        outcome: "error",
-        reason: "trace_too_large",
-      });
-      throw new DaemonHttpError(413, "payload_too_large", "trace_too_large");
-    }
-    c.traces.push(entry);
-    const store = manager.artifactStore;
-    if (store) await archiveLeaseTraces(store, managed, c, [entry]);
-    const { summary } = entry;
-    recordTrace(manager, managed, "trace.stopped", traceId, {
-      meta: {
-        bytes: summary.bytes,
-        entryCount: summary.entryCount,
-        droppedExchanges: summary.droppedExchanges,
-        archived: summary.archived,
-      },
-    });
-    return makeJsonResponse(200, summary, requestId);
-  } finally {
-    c.pendingTraceId = null;
-    if (c.inFlightStop === gate.promise) c.inFlightStop = null;
-    gate.resolve();
-  }
+  const trace = await stopActiveLeaseTrace(runtime);
+  if (!trace) throw notActive();
+  const store = manager.artifactStore;
+  if (store) await archiveLeaseTraces(store, managed, [trace]);
+  const summary = leaseTraceSummary(managed, trace);
+  recordTrace(manager, managed, "trace.stopped", summary.traceId, {
+    bytes: summary.bytes,
+    entryCount: summary.entryCount,
+    droppedExchanges: summary.droppedExchanges,
+    droppedEntries: summary.droppedEntries,
+    archived: summary.archived,
+  });
+  return makeJsonResponse(200, summary, requestId);
 }
 
 function decodeTraceId(subPath: string): string | undefined {
@@ -174,19 +147,19 @@ async function readTraces(
       meta: { bytes },
     });
   if (live) {
-    const traces = existingTraceCustody(live.managed)?.traces ?? [];
+    const { managed, runtime } = live;
     if (traceId === undefined) {
-      const active = live.runtime.activeTraceRecording();
+      const active = runtime.activeTraceRecording();
       const reply: ListLeaseTracesReply = {
         ...(active ? { active } : {}),
-        traces: traces.map((t) => t.summary),
+        traces: runtime.tracer.finished.map((t) => leaseTraceSummary(managed, t)),
       };
       return makeJsonResponse(200, reply, requestId);
     }
-    const entry = traces.find((t) => t.summary.traceId === traceId);
+    const entry = runtime.tracer.find(traceId);
     if (!entry) throw new DaemonHttpError(404, "not_found", "trace_not_found");
-    downloaded(live.managed.principalId, actor?.keyId ?? live.managed.credentialId, entry.summary.bytes);
-    return traceFileResponse(entry.ndjson as Uint8Array<ArrayBuffer>, entry.summary, requestId);
+    downloaded(managed.principalId, actor?.keyId ?? managed.credentialId, entry.summary.bytes);
+    return traceFileResponse(entry.file, entry.summary, requestId);
   }
   const store = manager.artifactStore;
   if (!actor || !store) throw new DaemonHttpError(404, "not_found", "lease_not_found");

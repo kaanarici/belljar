@@ -67,7 +67,8 @@ export type TraceEntry =
     })
   | (Stamped & {
       readonly kind: "gap";
-      readonly reason: "http_ring_overrun";
+      /** `size_limit` closes a recording that reached `MAX_TRACE_BYTES`; everything after it is missing. */
+      readonly reason: "http_ring_overrun" | "size_limit";
       readonly dropped: number;
     });
 
@@ -93,6 +94,8 @@ export interface SignedTrace {
   readonly publicKeyPem: string;
   /** Number of captured HTTP exchanges dropped before trace flush when the capture ring overran (omitted when 0). */
   readonly droppedExchanges?: number;
+  /** Entries left out after the recording reached its size limit (omitted when 0). */
+  readonly droppedEntries?: number;
 }
 
 /** In-process brand set populated only by `TraceRecorder.finalize()`; JSON-deserialized objects are never members. */

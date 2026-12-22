@@ -80,6 +80,7 @@ describe("Phase 4A trace wire contracts", () => {
           entryCount: 1,
           publicKeyPem: pem,
           droppedExchanges: 0,
+          droppedEntries: 0,
           startedAtMs: 1000,
           stoppedAtMs: 2000,
           archivedAtMs: 2001,

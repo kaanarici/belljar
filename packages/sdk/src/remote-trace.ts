@@ -12,6 +12,7 @@ import {
 } from "@belljar/contracts";
 import {
   decodeTracePubKeyHeader,
+  isTraceRefusal,
   isValidTraceId,
   type ListLeaseTracesReply,
   MAX_TRACE_BYTES,
@@ -20,6 +21,7 @@ import {
   type StopLeaseTraceReply,
   TRACE_PUBKEY_HEADER,
   TRACE_SHA256_HEADER,
+  TraceRefusedError,
 } from "@belljar/contracts/traces";
 import {
   parseAndVerifyTrace,
@@ -71,6 +73,7 @@ function canonicalEd25519Pem(pem: string, label: string): string {
 
 function mapTraceError(control: RemoteBrowserControl, error: unknown): unknown {
   if (!(error instanceof RemoteHttpError)) return error;
+  if (isTraceRefusal(error.reason)) return new TraceRefusedError(error.reason, { cause: error });
   if (error.status === 403 || error.code === "forbidden")
     return new ControlAuthError("capability_exceeded", control.leaseId, error.reason ?? "forbidden");
   if (error.status === 409 && (error.code === "stale_generation" || error.reason === "stale_generation"))
@@ -279,6 +282,7 @@ export function startRemoteTraceRecording(
           sha256: verified.sha256,
           publicKeyPem: verified.publicKeyPem,
           ...(stopReply.droppedExchanges > 0 ? { droppedExchanges: stopReply.droppedExchanges } : {}),
+          ...(stopReply.droppedEntries > 0 ? { droppedEntries: stopReply.droppedEntries } : {}),
         };
       } finally {
         stopInFlight = false;
