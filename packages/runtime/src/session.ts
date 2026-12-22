@@ -37,7 +37,8 @@ import { prepareReceiptEvidence, type ReceiptSigning, signPreparedReceiptEvidenc
 import { Recorder, type RecordingVideoExportOptions } from "./recorder.ts";
 import { redactSecrets } from "./redaction.ts";
 import * as SessionFiles from "./session-files.ts";
-import { captureSnapshot, describeSource, SnapshotTracker, scanSnapshot } from "./snapshot.ts";
+import { captureSnapshot, describeSource, SnapshotTracker } from "./snapshot.ts";
+import { scanSnapshot } from "./snapshot-tree.ts";
 import {
   type FinishedTrace,
   type SessionTraceHandle,

@@ -5,14 +5,10 @@ import {
   type SnapshotNode,
   type SnapshotOptions,
 } from "@belljar/contracts";
-import {
-  applySnapshotTokenBudget,
-  computeMyersLineDiff,
-  estimateTokens,
-  projectSnapshotQuery,
-  SnapshotTracker,
-} from "../src/snapshot.ts";
-import { unifiedLineDiff } from "../src/snapshot-diff.ts";
+import { SnapshotTracker } from "../src/snapshot.ts";
+import { applySnapshotTokenBudget, estimateTokens } from "../src/snapshot-budget.ts";
+import { snapshotDiff, unifiedLineDiff } from "../src/snapshot-diff.ts";
+import { projectSnapshotQuery } from "../src/snapshot-tree.ts";
 
 function makeSnapshot(lines: string[]): PageSnapshot {
   const nodes: Record<string, SnapshotNode> = {};
@@ -68,11 +64,11 @@ describe("snapshot ref identity", () => {
       "@e2": { ref: "@e2", role: "button", tag: "button", name: "Remove" },
       "@f1e3": { ref: "@f1e3", role: "button", tag: "button", name: "Buy @e2" },
     };
-    expect(projectSnapshotQuery(lines, nodes, "Remove").lines).toEqual([lines[0], lines[3]]);
-    expect(Object.keys(projectSnapshotQuery(lines, nodes, "Buy").nodes)).toEqual(["@f1e3"]);
-    const diff = computeMyersLineDiff(['  text "Sale @e2"'], [lines[3]], 2, 1);
-    expect(diff.text).toContain('-   text "Sale @e2"');
-    expect(diff.text).toContain('+   button @e2 "Remove"');
+    expect(projectSnapshotQuery({ lines, nodes }, "Remove").lines).toEqual([lines[0], lines[3]]);
+    expect(Object.keys(projectSnapshotQuery({ lines, nodes }, "Buy").nodes)).toEqual(["@f1e3"]);
+    const diff = snapshotDiff(['  text "Sale @e2"'], [lines[3]], 2, 1);
+    expect(diff).toContain('-   text "Sale @e2"');
+    expect(diff).toContain('+   button @e2 "Remove"');
   });
 
   test("a kept label cannot bring back an omitted control", () => {

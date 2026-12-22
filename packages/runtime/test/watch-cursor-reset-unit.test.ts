@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { attachSnapshotHelpers, type PageSnapshot, streamWatch } from "@belljar/contracts";
 import { SessionWatchJournal } from "../src/watch-journal.ts";
 
@@ -41,10 +41,19 @@ function makeFakeSource() {
   };
 }
 
+/** As many other watches as a session keeps. */
+async function watchOthers(journal: SessionWatchJournal): Promise<void> {
+  for (let i = 1; i <= 8; i++) await journal.poll({ query: `other-${i}`, after: 0, debounceMs: 0 });
+}
+
+afterEach(() => {
+  setSystemTime();
+});
+
 describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
   test("signals explicit reset with fresh initial snapshot after LRU stream eviction (R2 F7)", async () => {
     const fake = makeFakeSource();
-    const journal = new SessionWatchJournal(fake.source, { maxStreams: 8 });
+    const journal = new SessionWatchJournal(fake.source);
 
     // Advance stream "alpha" to cursor 6.
     let cursor = 0;
@@ -58,9 +67,7 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
     expect(cursor).toBe(6);
 
     // Poll 8 other distinct queries to evict "alpha" from the 8-stream LRU.
-    for (let i = 1; i <= 8; i++) {
-      await journal.poll({ query: `evictor-${i}`, after: 0, debounceMs: 0 });
-    }
+    await watchOthers(journal);
 
     // Mutate page and poll "alpha" with stale cursor 6.
     fake.setPage(7);
@@ -86,12 +93,11 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
 
   test("signals stream_evicted even when old cursor equals 1 and matches recreated seq", async () => {
     const fake = makeFakeSource();
-    const journal = new SessionWatchJournal(fake.source, { maxStreams: 2 });
+    const journal = new SessionWatchJournal(fake.source);
 
     const first = await journal.poll({ query: "target", after: 0, debounceMs: 0 });
     expect(first.cursor).toBe(1);
-    await journal.poll({ query: "other-1", after: 0, debounceMs: 0 });
-    await journal.poll({ query: "other-2", after: 0, debounceMs: 0 });
+    await watchOthers(journal);
 
     fake.setPage(2);
     const resetReply = await journal.poll({ query: "target", after: 1, debounceMs: 0 });
@@ -109,18 +115,15 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
 
   test("bounds retained event bytes and signals cursor_out_of_range for fallen-behind readers", async () => {
     const fake = makeFakeSource();
-    const journal = new SessionWatchJournal(fake.source, {
-      maxStreamRetainedBytes: 4 * 1024,
-      maxRetainedEvents: 64,
-    });
+    const journal = new SessionWatchJournal(fake.source);
 
     const p1 = await journal.poll({ after: 0, debounceMs: 0 });
     expect(p1.cursor).toBe(1);
 
-    // Emit several ~2 KiB diffs so byte pruning drops early events.
+    // Several differences of ~200 KiB, more than are kept.
     let latestCursor = p1.cursor;
     for (let v = 2; v <= 6; v++) {
-      fake.setPage(v, "http://127.0.0.1/page", `line-${v} ${"x".repeat(2200)}`);
+      fake.setPage(v, "http://127.0.0.1/page", `line-${v} ${"x".repeat(100_000)}`);
       const r = await journal.poll({ after: latestCursor, debounceMs: 0 });
       latestCursor = r.cursor;
     }
@@ -141,14 +144,14 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
 
   test("bounds retained event age without resetting caught-up readers", async () => {
     const fake = makeFakeSource();
-    const journal = new SessionWatchJournal(fake.source, { maxEventAgeMs: 100 });
+    const journal = new SessionWatchJournal(fake.source);
 
     const p1 = await journal.poll({ after: 0, debounceMs: 0 });
     fake.setPage(2);
     const p2 = await journal.poll({ after: p1.cursor, debounceMs: 0 });
     expect(p2.cursor).toBe(2);
 
-    await Bun.sleep(130);
+    setSystemTime(new Date(Date.now() + 61_000));
 
     // Caught-up reader at cursor 2 stays healthy (no spurious reset).
     const caughtUp = await journal.poll({ after: 2, debounceMs: 0 });
@@ -162,9 +165,24 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
     expect(behind.cursor).toBe(2);
   });
 
+  test("a watch that starts long after an earlier one still begins with the page as it is", async () => {
+    const fake = makeFakeSource();
+    const journal = new SessionWatchJournal(fake.source);
+    const start = { after: 0, debounceMs: 0 };
+    await journal.poll(start);
+    setSystemTime(new Date(Date.now() + 61_000));
+
+    const again = await journal.poll(start);
+    expect(again.events.map(({ kind, seq }) => [kind, seq])).toEqual([["initial", 1]]);
+    expect(again.reset).toBeUndefined();
+    fake.setPage(2);
+    const next = await journal.poll({ after: again.cursor, debounceMs: 0 });
+    expect(next.events.map(({ kind, seq }) => [kind, seq])).toEqual([["diff", 2]]);
+  });
+
   test("streamWatch lowers its cursor on reset and keeps delivering diffs", async () => {
     const fake = makeFakeSource();
-    const journal = new SessionWatchJournal(fake.source, { maxStreams: 2 });
+    const journal = new SessionWatchJournal(fake.source);
     const seen: Array<{ kind: string; seq: number }> = [];
 
     const stream = streamWatch((args) => journal.poll(args), {
@@ -189,9 +207,7 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
     seen.push({ kind: e3.value!.kind, seq: e3.value!.seq });
     expect(seen.map((s) => s.seq)).toEqual([1, 2, 3]);
 
-    // Evict "main" via 2 other streams.
-    await journal.poll({ query: "evict-a", after: 0, debounceMs: 0 });
-    await journal.poll({ query: "evict-b", after: 0, debounceMs: 0 });
+    await watchOthers(journal);
     fake.setPage(4);
 
     // Event 4: the reset delivers a fresh initial (seq 4) instead of stalling at cursor 3.
@@ -208,13 +224,13 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
 
   test("a second reader recreating an evicted stream never makes another reader's old cursor look valid", async () => {
     const fake = makeFakeSource();
-    const journal = new SessionWatchJournal(fake.source, { maxStreams: 8 });
+    const journal = new SessionWatchJournal(fake.source);
     let a = 0;
     for (let v = 1; v <= 6; v++) {
       fake.setPage(v);
       a = (await journal.poll({ query: "alpha", after: a, debounceMs: 0 })).cursor;
     }
-    for (let i = 1; i <= 8; i++) await journal.poll({ query: `evictor-${i}`, after: 0, debounceMs: 0 });
+    await watchOthers(journal);
 
     // Reader B starts fresh and drives the recreated stream well past reader A's cursor.
     let b = 0;

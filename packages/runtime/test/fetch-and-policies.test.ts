@@ -56,6 +56,9 @@ describe("HTML to Markdown and plain text extractor", () => {
       "A & B <tag> \"q\" 's' A B &lt;",
     );
     expect(decodeHtmlEntities("foo&nbsp;bar")).toBe("foo bar");
+    // Names that every JavaScript object answers to are names like any other on a page.
+    expect(decodeHtmlEntities("a &constructor; b")).toBe("a &constructor; b");
+    expect(extractHtmlDocument("<p>a <constructor>b</constructor></p>").text).toBe("a b");
 
     const html = [
       "<!doctype html><html><head><title>Belljar &amp; Fetch Docs</title>",

@@ -1,144 +1,103 @@
 // SPDX-License-Identifier: Apache-2.0
-import {
-  attachSnapshotHelpers,
-  type PageSnapshot,
-  type SnapshotNode,
-  type SnapshotOptions,
-} from "@belljar/contracts";
-import { lineRef, treeLayout, visibleNodes } from "./snapshot-tree.ts";
+// Makes a snapshot fit into what a model may read.
+import { attachSnapshotHelpers, type PageSnapshot } from "@belljar/contracts";
+import { lineRef, nodesOn, treeLayout } from "./snapshot-tree.ts";
 
-export function estimateTokens(text: string): number {
-  if (!text) return 0;
-  return Math.ceil(text.length / 4);
-}
+const CHARS_PER_TOKEN = 4;
+const LEAST_TOKENS = 32;
 
-export interface SnapshotBudgetReport {
-  readonly requestedTokens: number;
-  readonly estimatedTokens: number;
-  readonly truncated: boolean;
-  readonly keptNodes: number;
-  readonly droppedNodes: number;
-}
+export const estimateTokens = (text: string): number => Math.ceil(text.length / CHARS_PER_TOKEN);
 
-export interface BudgetedSnapshotOptions extends SnapshotOptions {
-  /** Trim the rendered tree to roughly this many tokens (integer >= 32). */
-  budgetTokens?: number;
-}
-
-const STRUCTURAL_HEAD_RE =
-  /^(?:h[1-6]|main|navigation|banner|contentinfo|form|search|region|complementary|article|dialog|alertdialog|table|list|iframe|shadow)(?:\[|$)/;
-const LINE_HEAD_RE = /^\s*(?:[-+~] )?(\S+)/;
-/** Upper bound for one `  ... (N nodes omitted)` marker line, newline included. */
-const OMITTED_MARKER_CHARS = 32;
+const LANDMARK =
+  /^\s*(?:[-+~] )?(?:h[1-6]|main|navigation|banner|contentinfo|form|search|region|complementary|article|dialog|alertdialog|table|list|iframe|shadow)(?:[[\s]|$)/;
+/** At most this long is a line `  ... (N nodes omitted)`, with its end. */
+const GAP_CHARS = 32;
 
 export function assertSnapshotBudget(budgetTokens: number): void {
-  if (!Number.isSafeInteger(budgetTokens) || budgetTokens < 32) {
-    throw new RangeError(`budgetTokens must be an integer >= 32 (got ${budgetTokens}).`);
-  }
+  if (!Number.isSafeInteger(budgetTokens) || budgetTokens < LEAST_TOKENS)
+    throw new RangeError(`budgetTokens must be an integer >= ${LEAST_TOKENS} (got ${budgetTokens}).`);
 }
 
-/** Trims a snapshot tree to a token budget without renumbering refs; never mutates the input. */
+/**
+ * Leaves out lines until the rest fits: first what is neither a landmark nor has a ref, the deepest before the
+ * others, and then from the end. Refs stay what they are.
+ */
+export function trimTree(lines: readonly string[], nodes: PageSnapshot["nodes"], budgetTokens: number) {
+  assertSnapshotBudget(budgetTokens);
+  const most = budgetTokens * CHARS_PER_TOKEN;
+  let chars = lines.join("\n").length;
+  if (chars <= most) return { lines, nodes, kept: lines.length };
+
+  const { depths, parentOf } = treeLayout(lines);
+  const children = new Map<number, number>();
+  for (const parent of parentOf) children.set(parent, (children.get(parent) ?? 0) + 1);
+  const dropped = new Set<number>();
+  let gaps = 0;
+  chars += 1;
+  const isOver = (more = 0) => chars + gaps * GAP_CHARS + more > most;
+  const size = (at: number) => (lines[at]?.length ?? 0) + 1;
+
+  const isNeeded = (line: string) => {
+    const ref = lineRef(line);
+    return ref ? nodes[ref] : LANDMARK.test(line);
+  };
+  const others = lines.flatMap((line, i) => (i && !isNeeded(line) ? i : []));
+  for (const i of others.sort((a, b) => (depths[b] ?? 0) - (depths[a] ?? 0) || b - a)) {
+    if (!isOver()) break;
+    if (children.get(i)) continue;
+    gaps += 1 - Number(dropped.has(i - 1)) - Number(dropped.has(i + 1));
+    chars -= size(i);
+    dropped.add(i);
+    const parent = parentOf[i] ?? -1;
+    children.set(parent, (children.get(parent) ?? 0) - 1);
+  }
+  // Whatever is inside an element comes after it, so nothing that stays loses what it is inside of.
+  const footer = `... (truncated to ~${budgetTokens} tokens)`;
+  let end = lines.length;
+  if (isOver())
+    while (end > 1 && isOver(footer.length + 1)) {
+      end--;
+      if (!dropped.has(end)) chars -= size(end);
+      else if (!dropped.has(end - 1)) gaps--;
+    }
+
+  const shown: string[] = [];
+  let [kept, omitted] = [0, 0];
+  const endGap = () => {
+    if (omitted) shown.push(`  ... (${omitted} nodes omitted)`);
+    omitted = 0;
+  };
+  for (const [i, line] of lines.slice(0, end).entries()) {
+    if (dropped.has(i)) omitted++;
+    else {
+      endGap();
+      shown.push(line);
+      kept++;
+    }
+  }
+  endGap();
+  if (end < lines.length) shown.push(footer);
+  return { lines: shown, nodes: nodesOn(shown, nodes), kept };
+}
+
+/** The same snapshot with a tree of at most about this many tokens, and what was left out. */
 export function applySnapshotTokenBudget(
-  snapshot: PageSnapshot,
+  { find: _, findAll: __, ...page }: PageSnapshot,
   budgetTokens: number,
-): { snapshot: PageSnapshot; budget: SnapshotBudgetReport } {
-  const { find: _find, findAll: _findAll, ...base } = snapshot;
-  const trimmed = budgetSnapshotTree(snapshot.tree, snapshot.nodes, budgetTokens);
-  const total = snapshot.tree.split("\n").length;
-  const estimatedTokens = estimateTokens(trimmed.tree);
+) {
+  const lines = page.tree.split("\n");
+  const { lines: shown, nodes, kept } = trimTree(lines, page.nodes, budgetTokens);
+  const tree = shown.join("\n");
+  const estimatedTokens = estimateTokens(tree);
+  const savedTokens = page.savedTokens + Math.max(0, page.estimatedTokens - estimatedTokens);
   return {
-    snapshot: attachSnapshotHelpers({
-      ...base,
-      tree: trimmed.tree,
-      nodes: trimmed.nodes,
-      ...(trimmed.kept < total
-        ? {
-            estimatedTokens,
-            savedTokens: base.savedTokens + Math.max(0, base.estimatedTokens - estimatedTokens),
-          }
-        : {}),
-    }),
+    snapshot: attachSnapshotHelpers({ ...page, tree, nodes, estimatedTokens, savedTokens }),
     budget: {
       requestedTokens: budgetTokens,
       estimatedTokens,
-      truncated: trimmed.kept < total,
-      keptNodes: trimmed.kept,
-      droppedNodes: total - trimmed.kept,
+      truncated: kept < lines.length,
+      keptNodes: kept,
+      droppedNodes: lines.length - kept,
     },
   };
-}
-
-export function budgetSnapshotTree(
-  tree: string,
-  sourceNodes: Readonly<Record<string, SnapshotNode>>,
-  budgetTokens: number,
-): { tree: string; nodes: Record<string, SnapshotNode>; kept: number } {
-  assertSnapshotBudget(budgetTokens);
-  const lines = tree.split("\n");
-  const budgetChars = budgetTokens * 4;
-  if (tree.length <= budgetChars) return { tree, nodes: { ...sourceNodes }, kept: lines.length };
-
-  const { depths, parentOf } = treeLayout(lines);
-  const keptChildren = new Int32Array(lines.length);
-  for (const p of parentOf) if (p >= 0) keptChildren[p] = (keptChildren[p] ?? 0) + 1;
-
-  const dropped = new Uint8Array(lines.length);
-  let chars = tree.length + 1;
-  let runs = 0;
-  const cost = () => chars + runs * OMITTED_MARKER_CHARS;
-  const drop = (i: number) => {
-    dropped[i] = 1;
-    chars -= (lines[i]?.length ?? 0) + 1;
-    runs += 1 - (dropped[i - 1] ?? 0) - (dropped[i + 1] ?? 0);
-    const p = parentOf[i] ?? -1;
-    if (p >= 0) keptChildren[p] = (keptChildren[p] ?? 0) - 1;
-  };
-
-  const isProtected = (i: number): boolean => {
-    if (i === 0) return true;
-    const line = lines[i] ?? "";
-    const ref = lineRef(line);
-    return ref ? !!sourceNodes[ref] : STRUCTURAL_HEAD_RE.test(LINE_HEAD_RE.exec(line)?.[1] ?? "");
-  };
-  const candidates = lines
-    .map((_, i) => i)
-    .filter((i) => !isProtected(i))
-    .sort((a, b) => (depths[b] ?? 0) - (depths[a] ?? 0) || b - a);
-  for (const i of candidates) {
-    if (cost() <= budgetChars) break;
-    if ((keptChildren[i] ?? 0) === 0) drop(i);
-  }
-
-  const footer = `... (truncated to ~${budgetTokens} tokens)`;
-  let cut = lines.length;
-  if (cost() > budgetChars) {
-    // Children always follow their parent, so cutting from the bottom never orphans a kept line.
-    while (cut > 1 && cost() + footer.length + 1 > budgetChars) {
-      cut--;
-      if (dropped[cut]) {
-        runs -= dropped[cut - 1] ? 0 : 1;
-      } else {
-        chars -= (lines[cut]?.length ?? 0) + 1;
-      }
-      dropped[cut] = 1;
-    }
-  }
-
-  const out: string[] = [];
-  let kept = 0;
-  let omitted = 0;
-  for (let i = 0; i < cut; i++) {
-    const line = lines[i] ?? "";
-    if (dropped[i]) {
-      omitted++;
-      continue;
-    }
-    if (omitted > 0) out.push(`  ... (${omitted} nodes omitted)`);
-    omitted = 0;
-    out.push(line);
-    kept++;
-  }
-  if (omitted > 0) out.push(`  ... (${omitted} nodes omitted)`);
-  if (cut < lines.length) out.push(footer);
-  return { tree: out.join("\n"), nodes: visibleNodes(out, sourceNodes), kept };
 }

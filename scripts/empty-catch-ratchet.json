@@ -2,7 +2,6 @@
   "counts": {
     "packages/daemon/src/leases.ts": 1,
     "packages/engine/src/persona.ts": 1,
-    "packages/runtime/src/script.ts": 1,
     "packages/sdk/src/branch.ts": 2,
     "packages/sdk/src/browser.ts": 1
   }

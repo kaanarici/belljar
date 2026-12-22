@@ -27,12 +27,10 @@ import {
 import { prepareReceiptEvidence, signPreparedReceiptEvidence } from "../src/receipts.ts";
 import { shownHeaders, withoutCredentials } from "../src/redaction.ts";
 import { RuntimeSession } from "../src/session.ts";
-import {
-  computeMyersLineDiff,
-  estimateTokens,
-  projectSnapshotQuery,
-  SnapshotTracker,
-} from "../src/snapshot.ts";
+import { SnapshotTracker } from "../src/snapshot.ts";
+import { estimateTokens } from "../src/snapshot-budget.ts";
+import { snapshotDiff } from "../src/snapshot-diff.ts";
+import { projectSnapshotQuery } from "../src/snapshot-tree.ts";
 
 type Evidence = Parameters<typeof prepareReceiptEvidence>[0];
 type Signing = Parameters<typeof signPreparedReceiptEvidence>[1];
@@ -418,7 +416,7 @@ describe("packages/runtime pure primitives", () => {
     expect(provider.liveTrackedPids).toEqual([]);
   });
 
-  test("computeMyersLineDiff, projectSnapshotQuery, and SnapshotTracker produce exact +/-/~ diffs with auto-fallback and honest token accounting", () => {
+  test("snapshotDiff, projectSnapshotQuery, and SnapshotTracker produce exact +/-/~ diffs with auto-fallback and honest token accounting", () => {
     const baseLines = [
       'page "Dashboard" (https://app.test/)',
       "  main[workspace]",
@@ -432,12 +430,10 @@ describe("packages/runtime pure primitives", () => {
     nextLines.push('    text "Alert: deploy complete"');
     nextLines.splice(10, 1);
 
-    const diff = computeMyersLineDiff(baseLines, nextLines, 2, 1);
-    expect(diff.changed).toBe(true);
-    expect(diff.text).not.toBeNull();
-    expect(diff.text!).toContain('~     textbox @e1 "Search" [val="alpha"]');
-    expect(diff.text!).toContain('+     text "Alert: deploy complete"');
-    expect(diff.text!).toContain('-     text "Node 6: healthy"');
+    const diff = snapshotDiff(baseLines, nextLines, 2, 1);
+    expect(diff).toContain('~     textbox @e1 "Search" [val="alpha"]');
+    expect(diff).toContain('+     text "Alert: deploy complete"');
+    expect(diff).toContain('-     text "Node 6: healthy"');
 
     const tracker = new SnapshotTracker();
     const raw1 = {
@@ -500,7 +496,7 @@ describe("packages/runtime pure primitives", () => {
     expect(snapReset.savedTokens).toBe(0);
 
     // Query projection preserves ancestors + bounded descendants and filters nodes
-    const projected = projectSnapshotQuery(baseLines, raw1.nodes, "Refresh");
+    const projected = projectSnapshotQuery(raw1, "Refresh");
     expect(projected.lines[0]).toContain('page "Dashboard"');
     expect(projected.lines.some((l) => l.includes("main[workspace]"))).toBe(true);
     expect(projected.lines.some((l) => l.includes('button @e2 "Refresh"'))).toBe(true);

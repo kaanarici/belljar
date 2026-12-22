@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { scanSnapshot } from "../src/snapshot.ts";
+import { scanSnapshot } from "../src/snapshot-tree.ts";
 
 const searchSnapshot = (...args: Parameters<typeof scanSnapshot>) => scanSnapshot(...args).matchText;
 
