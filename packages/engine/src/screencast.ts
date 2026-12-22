@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pictures of the tab a session is on. All its live views and recordings share one CDP screencast, which runs
 // only while somebody watches.
-import { ignored } from "@belljar/contracts";
+import { CatalogOpError, ignored } from "@belljar/contracts";
 import type { CdpAddress, Targets } from "./targets.ts";
 
 const PICTURE = { format: "jpeg", quality: 65 } as const;
@@ -72,7 +72,7 @@ export class Screencast {
   }
 
   #send<T extends object>(method: string, params: object, sessionId: string): Promise<T> {
-    return this.browser.send<T>(method, params, { sessionId });
+    return this.browser.send<T>(method, params, { sessionId, isForPerson: true });
   }
 
   #onFilm({ sessionId, data, metadata }: Readonly<Record<string, unknown>>): void {
@@ -146,6 +146,20 @@ export class Screencast {
     if (!this.#latest) this.#capture().catch(ignore);
     else if (this.#latest.index <= seen) watcher.onFrame(this.#latest);
     return leave;
+  }
+
+  /** A picture for a recording, which others may see: undefined while a registered secret can be read in it. */
+  async cleanFrame(): Promise<ScreencastFrame | undefined> {
+    const { sessionId, targets } = this.browser;
+    const { data } = await this.browser
+      .send<{ data?: string }>("Page.captureScreenshot", PICTURE, { sessionId })
+      .catch((error: unknown) => {
+        if (error instanceof CatalogOpError) return { data: undefined };
+        throw error;
+      });
+    if (data === undefined || sessionId !== this.browser.sessionId) return undefined;
+    const about = { index: this.#count, capturedAtMs: Date.now(), ...this.#size };
+    return { ...about, mimeType: "image/jpeg", data, tabId: targets.get(sessionId)?.id };
   }
 
   /** What the page looks like now. */
