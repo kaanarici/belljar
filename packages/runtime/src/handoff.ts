@@ -301,13 +301,17 @@ export class HandoffController {
     }
   }
 
-  /** With `review`, someone has been shown the page: only their return, or a reviewed resume, ends the pause. */
+  /**
+   * `review: true`: someone has been shown the page, so only their return, or a reviewed resume, ends the pause.
+   * `review: false`: that review ended without approval; nobody writes until the next one.
+   */
   async pause(
     reason: Contracts.HandoffReason = "manual",
     options: { review?: boolean } = {},
   ): Promise<{ state: Contracts.HandoffState }> {
     const before = this.state;
-    this.writers.pause();
+    if (options.review === false) this.writers.declineReview();
+    else this.writers.pause();
     if (options.review) this.writers.requireReview();
     if (before !== "paused_for_human")
       this._events.push({ state: "paused_for_human", reason, atMs: Date.now() });

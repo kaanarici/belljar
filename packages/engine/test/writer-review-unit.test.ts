@@ -66,6 +66,17 @@ test("a second reviewer may approve what the first left without touching the pag
   write(gate, AUTOMATION);
 });
 
+test("a reviewer whose connection dropped after typing can still return control", () => {
+  const gate = underReview();
+  const drop = gate.addChannel(first.id, () => {});
+  write(gate, first);
+  drop();
+  gate.release(first.id);
+  expect(gate.returnControl(first.id)).toEqual({ writer: "human", writes: 1, outcome: "returned" });
+  gate.takeBack();
+  write(gate, AUTOMATION);
+});
+
 test("outside a review nothing changed: a held interval is not another person's to take, and stop outranks a return", () => {
   const plain = new WriterGate();
   write(plain, first);
@@ -79,3 +90,62 @@ test("outside a review nothing changed: a held interval is not another person's 
   expect(() => stopped.returnControl(first.id)).toThrow(busy);
   expect(() => stopped.takeBack()).toThrow(busy);
 });
+
+test("a no outranks a return, and nobody writes or approves until the next review", () => {
+  const gate = underReview();
+  write(gate, first);
+  gate.returnControl(first.id);
+  gate.declineReview();
+  for (const attempt of [
+    () => gate.takeBack(),
+    () => gate.cancelPause(),
+    () => gate.enter(second),
+    () => gate.enter(driver),
+    () => gate.returnControl(second.id),
+  ])
+    expect(attempt).toThrow(busy);
+
+  gate.requireReview();
+  write(gate, second);
+  expect(gate.returnControl(second.id)).toEqual({ writer: "human", writes: 2, outcome: "returned" });
+  gate.takeBack();
+  write(gate, AUTOMATION);
+});
+
+test("a no stops input already in flight, and a later review does not revive it", () => {
+  const gate = underReview();
+  let closed = 0;
+  gate.addChannel(first.id, () => closed++);
+  using ticket = gate.enter(first);
+  ticket.wrote();
+  expect(ticket.live()).toBe(true);
+  gate.declineReview();
+  expect(ticket.live()).toBe(false);
+  expect(closed).toBe(1);
+  gate.requireReview();
+  expect(ticket.live()).toBe(false);
+  expect(() => gate.enter(first)).toThrow(busy);
+});
+
+for (const writer of [AUTOMATION, driver]) {
+  test(`a no stops a ${writer.kind} that went ahead on the person's return, mid-write, and a new review reopens`, () => {
+    const gate = underReview();
+    gate.returnControl(first.id);
+    gate.takeBack();
+    const ticket = gate.enter(writer);
+    ticket.wrote();
+    gate.declineReview();
+    expect(ticket.live()).toBe(false);
+    ticket[Symbol.dispose]();
+    for (const attempt of [() => gate.takeBack(), () => gate.enter(AUTOMATION), () => gate.enter(driver)])
+      expect(attempt).toThrow(busy);
+
+    gate.pause();
+    gate.requireReview();
+    expect(ticket.live()).toBe(false);
+    write(gate, second);
+    gate.returnControl(second.id);
+    gate.takeBack();
+    write(gate, AUTOMATION);
+  });
+}

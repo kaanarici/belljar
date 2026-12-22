@@ -193,3 +193,67 @@ for (const where of ["local", "server"] as const) {
     }
   }, 60_000);
 }
+
+test("server: after a no, neither a second client nor the person's earlier return lets the form through", async () => {
+  submissions = [];
+  const { origin } = site.url;
+  const app = createBrowser({ endpoint: daemon.origin, apiKey });
+  const other = createBrowser({ endpoint: daemon.origin, apiKey });
+  const busy = { reason: "controller_busy" };
+  try {
+    const session = await app.open({ allow: [origin], egressPolicy: { allowLoopbackOrigins: [origin] } });
+    await session.goto(`${origin}/`);
+    await session.act({ op: "click", target: "input" }, { throwOnRefusal: true });
+    let late: Promise<unknown> | undefined;
+    let answeredAt = 0;
+    for (const presses of [false, true]) {
+      const decision = await session.withHumanControl(async ({ url }) => {
+        const person = await openReviewLink(url);
+        expect(await person.send({ type: "type", text: presses ? "b" : "a" })).toBe(200);
+        if (presses) {
+          await pressReturnControl(url);
+          // Another client goes ahead on the person's return before the app has answered.
+          const ahead = await other.attachSession(session.lease.leaseId);
+          await ahead.handoff().resume();
+          // Still busy when the no arrives.
+          late = ahead
+            .act({ op: "waitFor", selector: "#never", timeoutMs: 5_000 })
+            .then(() => ahead.act({ op: "click", target: "button" }))
+            .catch((error: unknown) => error);
+          await Bun.sleep(200);
+        }
+        person.leave();
+        answeredAt = performance.now();
+        return "cancel";
+      });
+      expect(decision).toBe("cancel");
+      expect(performance.now() - answeredAt).toBeLessThan(3_000);
+      const second = await other.attachSession(session.lease.leaseId);
+      await expect(session.handoff().resume()).rejects.toMatchObject(busy);
+      await expect(second.handoff().resume()).rejects.toMatchObject(busy);
+      const view = await second.openLiveView({ mode: "interactive" });
+      const link = await openReviewLink(view.url);
+      expect(await link.send({ type: "key", key: "Enter" })).toBe(409);
+      link.leave();
+      await view.close();
+    }
+    expect(late).toBeDefined();
+    await late;
+    await Bun.sleep(300);
+    expect(submissions).toEqual([]);
+
+    const approved = await session.withHumanControl(async ({ url }) => {
+      const person = await openReviewLink(url);
+      expect(await person.send({ type: "type", text: "c" })).toBe(200);
+      person.leave();
+      return "resume";
+    });
+    expect(approved).toBe("resume");
+    await session.act({ op: "click", target: "button" }, { throwOnRefusal: true });
+    for (let i = 0; i < 100 && submissions.length === 0; i++) await Bun.sleep(20);
+    expect(submissions).toEqual(["abc"]);
+  } finally {
+    await other.close();
+    await app.close();
+  }
+}, 60_000);
