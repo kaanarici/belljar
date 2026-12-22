@@ -21,9 +21,10 @@ export interface SecretRegistrationTx {
   rollback(): void;
 }
 export const SECRET_SCAN_BODY_LIMIT = 256 * 1024;
-/** What is scanned of a body before anything else gets a turn; a few milliseconds of work. */
-const SCAN_STEP = 64 * 1024;
-/** A copy may take this many times its secret's length, or `SCAN_STEP` if that is more. No more is held back. */
+/** What is scanned of a body before anything else gets a turn; at most a few milliseconds of work. */
+const SCAN_STEP = 16 * 1024;
+/** A copy may take this many bytes, or this many times its secret's length. No more than that is held back. */
+const MAX_COPY = 64 * 1024;
 const MAX_STRETCH = 16;
 const TRUNCATED_PREFIX_MIN = 6;
 const EMPTY = Buffer.alloc(0);
@@ -386,7 +387,7 @@ export class SecretVault implements Contracts.SecretResolver {
     const exposed = this.#exposedTo(httpOrigin(url) ?? "");
     if (exposed.size === 0) return null;
     const longest = Math.max(...[...exposed].map((secret) => secret.value.length));
-    const mostHeld = Math.max(SCAN_STEP, longest * MAX_STRETCH);
+    const mostHeld = Math.max(MAX_COPY, longest * MAX_STRETCH);
     let tail: Buffer = EMPTY;
     let exfil: Contracts.ExfilAttemptEvent | null = null;
     return {
