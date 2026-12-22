@@ -26,7 +26,6 @@ import {
 import type { RuntimeSession } from "@belljar/runtime";
 import { type DaemonCredentials, requireActor } from "./auth.ts";
 
-export const EFFECT_RUN_HEADER = "x-belljar-effect-run";
 const EFFECT_TABLES = [
   `CREATE TABLE IF NOT EXISTS belljar_effects (principal_id TEXT NOT NULL, run TEXT NOT NULL, step_key TEXT NOT NULL,
     seq INTEGER NOT NULL, arg TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL, owner INTEGER NOT NULL,
@@ -183,7 +182,7 @@ export function actOnce(
   const id = JSON.stringify(at);
   const same = running.get(id);
   if (same && same.arg !== arg) throw conflict("effect_key_reused_with_changed_inputs");
-  if (same) return same.receipt;
+  if (same) return same.receipt.then((receipt) => ({ ...receipt, idempotentReplay: true }));
   const receipt = act(at, step, options, arg, runtime, recheck).finally(() => running.delete(id));
   running.set(id, { arg, receipt });
   return receipt;

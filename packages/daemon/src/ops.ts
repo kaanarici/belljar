@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Runs a session's operations: those that change the page one at a time, and a repeated key only once.
+// Runs a session's operations: those that change the page one at a time, and a repeated key only once. For
+// actions the session itself keeps track of keys, or the log of durable actions does, and says what is a repeat.
 import type * as Contracts from "@belljar/contracts";
 import {
   ActionRefusalError,
@@ -143,6 +144,7 @@ const WITH_EVIDENCE: ReadonlySet<Contracts.OpName> = new Set([
   "tabSwitch",
   "tabClose",
 ]);
+const KNOWS_ITS_KEYS: ReadonlySet<Contracts.OpName> = new Set(["act", "run"]);
 const MAX_INLINE_BYTES = 2 * 1024 * 1024;
 const MAX_TRACE_BYTES = 6 * 1024 * 1024;
 const MAX_KEPT_BYTES = 16 * 1024 * 1024;
@@ -241,7 +243,7 @@ export class OpLane {
   }
 
   async dispatch(call: OpCall): Promise<OpAnswer> {
-    const { grant, request, idempotencyKey, durable } = call;
+    const { grant, request, idempotencyKey } = call;
     call.recheck();
     const least = needs(request);
     if (exceeds(least, grant.capability)) {
@@ -259,7 +261,7 @@ export class OpLane {
     const isNo = request.op === "handoffPause" && request.args.review === false;
     const run = () =>
       ONE_AT_A_TIME.has(request.op) && !isNo ? this.#inLine(() => this.#answer(call)) : this.#answer(call);
-    if (!idempotencyKey || durable) return run();
+    if (!idempotencyKey || KNOWS_ITS_KEYS.has(request.op)) return run();
 
     const key = JSON.stringify([grant.grantId, request.op, idempotencyKey]);
     const args = sha256Hex(canonicalWireJson(request.args));
