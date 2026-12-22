@@ -60,6 +60,8 @@ export class WriterGate {
    * `declined`: it ended in a no. Nobody writes until a new review starts or the session says `reviewed`.
    */
   #review: "none" | "open" | "approved" | "declined" = "none";
+  /** Tickets issued before a no never come back to life. */
+  #declines = 0;
   #interval: WriteInterval | null = null;
   #op: { writer: Writer; depth: number } | null = null;
   readonly #fenced = new Set<string>();
@@ -139,9 +141,11 @@ export class WriterGate {
     else this.#op = { writer, depth: 1 };
     const turn = this.#turn;
     const interval = this.#interval;
+    const declines = this.#declines;
     let released = false;
     const live = () =>
       !this.#stopped &&
+      this.#declines === declines &&
       !this.#fenced.has(writer.id) &&
       (writer.kind === "automation" ? this.#interval === null : this.#interval === interval);
     this.#emit();
@@ -182,14 +186,20 @@ export class WriterGate {
   }
 
   /**
-   * The review ended without approval. This outranks a return the person already gave, even one somebody has
-   * resumed on, and revokes the person's link: input it still has in flight stops before the wire.
+   * The review ended without approval. Unlike `pause` this waits for nobody: it outranks a return the person
+   * already gave and whoever went ahead on it. Input still in flight stops before the wire, for good.
    */
   declineReview(): void {
-    if (!this.#paused) throw busy("Only a paused session can be declined");
     this.#review = "declined";
+    this.#paused = true;
+    this.#declines += 1;
+    this.#turn += 1;
+    const writer = this.#interval?.writer;
+    if (writer) this.fence(writer.id);
+    // A person's writes stay counted for the next reviewer; a driver must not keep that reviewer out.
+    if (writer?.kind === "driver") this.#interval = null;
     this.#emit();
-    if (this.#interval?.writer.kind === "human") this.revoke(this.#interval.writer.id);
+    if (writer) this.#closeChannels(writer.id);
   }
 
   /** The person hands control back, whether or not they touched the page. */
@@ -199,7 +209,9 @@ export class WriterGate {
     if (this.#stopped || this.#fenced.has(writerId)) return this.finish(writerId);
     const iv = this.#interval;
     const person: Writer = { kind: "human", id: writerId };
-    if (iv && this.#takesOver(iv, person))
+    // Approving needs no live picture: a link that dropped after typing may still answer.
+    const dropped = iv?.writer.id === writerId && iv.state === "held";
+    if (iv && (dropped || this.#takesOver(iv, person)))
       this.#interval = { writer: person, writes: iv.writes, state: "open" };
     const summary: IntervalSummary = this.#interval
       ? this.finish(writerId)

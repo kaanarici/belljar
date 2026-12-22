@@ -465,8 +465,10 @@ export class LeaseOpLane {
       return this.attachState(reply, runtime, request, baseJson, baseBytes, omitState === true);
     };
 
+    // Like `handoffStop`, a reviewer's no must not wait behind the action it is meant to stop.
+    const saysNo = request.op === "handoffPause" && request.args.review === false;
     const runOp = (): Promise<Contracts.OpReply> =>
-      STATEFUL_SERIALIZED_OPS.has(request.op) ? this.runSerialized(execute) : execute();
+      STATEFUL_SERIALIZED_OPS.has(request.op) && !saysNo ? this.runSerialized(execute) : execute();
 
     if (!cacheKey) {
       return runOp();

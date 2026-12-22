@@ -204,6 +204,8 @@ test("server: after a no, neither a second client nor the person's earlier retur
     const session = await app.open({ allow: [origin], egressPolicy: { allowLoopbackOrigins: [origin] } });
     await session.goto(`${origin}/`);
     await session.act({ op: "click", target: "input" }, { throwOnRefusal: true });
+    let late: Promise<unknown> | undefined;
+    let answeredAt = 0;
     for (const presses of [false, true]) {
       const decision = await session.withHumanControl(async ({ url }) => {
         const person = await openReviewLink(url);
@@ -211,12 +213,21 @@ test("server: after a no, neither a second client nor the person's earlier retur
         if (presses) {
           await pressReturnControl(url);
           // Another client goes ahead on the person's return before the app has answered.
-          await (await other.attachSession(session.lease.leaseId)).handoff().resume();
+          const ahead = await other.attachSession(session.lease.leaseId);
+          await ahead.handoff().resume();
+          // Still busy when the no arrives.
+          late = ahead
+            .act({ op: "waitFor", selector: "#never", timeoutMs: 5_000 })
+            .then(() => ahead.act({ op: "click", target: "button" }))
+            .catch((error: unknown) => error);
+          await Bun.sleep(200);
         }
         person.leave();
+        answeredAt = performance.now();
         return "cancel";
       });
       expect(decision).toBe("cancel");
+      expect(performance.now() - answeredAt).toBeLessThan(3_000);
       const second = await other.attachSession(session.lease.leaseId);
       await expect(session.handoff().resume()).rejects.toMatchObject(busy);
       await expect(second.handoff().resume()).rejects.toMatchObject(busy);
@@ -226,6 +237,8 @@ test("server: after a no, neither a second client nor the person's earlier retur
       link.leave();
       await view.close();
     }
+    expect(late).toBeDefined();
+    await late;
     await Bun.sleep(300);
     expect(submissions).toEqual([]);
 
