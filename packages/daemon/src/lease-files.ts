@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   FileTooLargeError,
@@ -13,6 +12,7 @@ import {
   WIRE_LIMITS,
   writePrivateFile,
 } from "@belljar/contracts";
+import { createSessionDir } from "@belljar/engine/internal";
 import type { RuntimeSession } from "@belljar/runtime";
 import { DaemonHttpError } from "./ops.ts";
 
@@ -33,7 +33,7 @@ const tooLarge = (reason: string) => new DaemonHttpError(413, "payload_too_large
 
 /** Lazily creates the lease's isolated 0700 files directory (removed when the lease is revoked). */
 export function leaseFilesDir(holder: LeaseFilesHolder): string {
-  holder.downloadDir ??= mkdtempSync(join(tmpdir(), "belljar-lease-dl-"));
+  holder.downloadDir ??= createSessionDir("files");
   return holder.downloadDir;
 }
 

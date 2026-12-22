@@ -52,6 +52,7 @@ export {
   ScreencastSubscriberLimitError,
   SharedScreencast,
 } from "./screencast-hub.ts";
+export { createSessionDir, sweepOrphanedSessionDirsOnce } from "./session-dirs.ts";
 export {
   type BoundedSseOptions,
   type BoundedSseSink,

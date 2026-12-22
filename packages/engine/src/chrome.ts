@@ -11,7 +11,7 @@ import {
 } from "./chrome-args-policy.ts";
 import * as ChromeBinary from "./chrome-binary.ts";
 import { buildPersonaUserAgent, buildScreenInfoArg } from "./chrome-identity-args.ts";
-import { createProfileDir, sweepOrphanedProfilesOnce } from "./profile-dirs.ts";
+import { createSessionDir, sweepOrphanedSessionDirsOnce } from "./session-dirs.ts";
 
 export { assertSafeChromeExtraArgs, ChromeArgRejectedError };
 
@@ -307,8 +307,8 @@ function prepareChromeLaunch(
 
 export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrome {
   const executablePath = ChromeBinary.detectChromeExecutable(options.executablePath);
-  sweepOrphanedProfilesOnce();
-  const userDataDir = createProfileDir();
+  sweepOrphanedSessionDirsOnce();
+  const userDataDir = createSessionDir("profile");
   let chromeArgs: string[];
   let env: NodeJS.ProcessEnv;
   try {

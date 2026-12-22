@@ -52,9 +52,9 @@ COPY --from=builder /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=builder /usr/local/lib/belljar/libfdpass.so /usr/local/lib/belljar/libfdpass.so
 
 RUN useradd --system --create-home --home-dir /var/lib/belljar --shell /usr/sbin/nologin belljar \
-    && mkdir -p /etc/belljar /var/lib/belljar \
-    && chown -R belljar:belljar /etc/belljar /var/lib/belljar \
-    && chmod 0700 /etc/belljar /var/lib/belljar
+    && mkdir -p /etc/belljar /var/lib/belljar /var/tmp/belljar \
+    && chown -R belljar:belljar /etc/belljar /var/lib/belljar /var/tmp/belljar \
+    && chmod 0700 /etc/belljar /var/lib/belljar /var/tmp/belljar
 
 WORKDIR /app
 COPY --from=builder --chown=belljar:belljar /app/package.json /app/bun.lock /app/tsconfig.json ./
@@ -79,7 +79,8 @@ USER belljar
 #     (or BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS=1) on multi-tenant hosts.
 ENV BELLJAR_DAEMON_HOST=0.0.0.0 \
     BELLJAR_DAEMON_PORT=8790 \
-    BELLJAR_FDPASS_LIB=/usr/local/lib/belljar/libfdpass.so
+    BELLJAR_FDPASS_LIB=/usr/local/lib/belljar/libfdpass.so \
+    TMPDIR=/var/tmp/belljar
 
 EXPOSE 8790 8780
 
@@ -87,5 +88,8 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
   CMD curl -fsS "http://127.0.0.1:${BELLJAR_DAEMON_PORT}/readyz" || exit 1
 
 # packages/daemon/src/main.ts reads BELLJAR_DAEMON_HOST and BELLJAR_DAEMON_PORT directly from ENV.
-ENTRYPOINT ["/usr/local/bin/bun"]
+# A restarted container numbers its processes afresh, so Belljar cannot tell which session files a crash left.
+# This directory belongs to one container and nothing from its last run is alive: empty it. Never share it,
+# and leave TMPDIR alone: a crash's session files in any other directory stay there.
+ENTRYPOINT ["/bin/sh", "-c", "rm -rf /var/tmp/belljar/belljar-* /var/tmp/belljar/.org.chromium.* && exec /usr/local/bin/bun \"$@\"", "belljar"]
 CMD ["packages/daemon/src/main.ts"]
