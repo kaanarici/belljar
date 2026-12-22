@@ -70,6 +70,12 @@ bun packages/cli/src/cli.ts router --host 0.0.0.0 --port 8780 \
 - `--max-intents` / `BELLJAR_FLEET_MAX_INTENTS`: default `100000` across the fleet.
 - `0` means unlimited. Size both to your expected daily sessions.
 
+When PostgreSQL stops, freezes or refuses connections, routers answer creates and `/readyz` with a retryable `503` within about 3 seconds. Existing leases keep working, because route handles need no database. Routers reconnect without a restart, and retrying a create with the same `Idempotency-Key` returns the original lease.
+
+Each lease has one `lease.created` and at most one terminal event (`lease.ended` or `lease.lost`) in the audit log, whichever replica reports it. Webhooks are at least once: replicas can send the same event again with the same `deliveryId`, so receivers must deduplicate on it.
+
+`BELLJAR_TEST_POSTGRES16=1 bun test tests/integration/postgres16-two-routers.test.ts` checks this with two router processes, two daemons with Chrome and a disposable PostgreSQL 16 container.
+
 On Postgres, every create takes one fleet-wide advisory lock and counts rows under it. That is fine at the default caps; measure before raising them by orders of magnitude.
 
 ## Health and admin endpoints

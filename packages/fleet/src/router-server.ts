@@ -16,6 +16,7 @@ import type { ControlStore } from "@belljar/contracts/control-store";
 import type { Server } from "bun";
 import * as Artifacts from "./artifact-routes.ts";
 import * as Audit from "./audit-routes.ts";
+import { isCatalogUnavailableError } from "./catalog-errors.ts";
 import { createFleetFetchRoute } from "./fetch-route.ts";
 import { FleetGraduatedReadService } from "./graduated-reads.ts";
 import { createAdminAuthenticator, type IngressAuthOptions } from "./ingress-auth.ts";
@@ -27,7 +28,6 @@ import {
   extractBearer,
   forwardLeaseRequest,
   isAllowedRouterOrigin,
-  isCatalogUnavailableError,
   jsonResponse,
   logRouterUnexpectedError,
   makeRouterError,
@@ -323,7 +323,7 @@ function leaseRoute(
     if (authenticatedActor && Artifacts.isLeaseArchivedRead(req.method, subPath))
       return Artifacts.archivedFallback(response, arc, authenticatedActor, routed, subPath, requestId);
     const deleted = req.method === "DELETE" && subPath === "";
-    router.webhooks?.observed(handle, response, deleted, authenticatedActor, bootEpochChanged);
+    router.webhooks?.observed(handle, response, deleted, authenticatedActor, bootEpochChanged, routed);
     if (deleted && response.ok) router.pool.recordEndedLease?.(routed.nodeId);
     return response;
   };
