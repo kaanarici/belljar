@@ -387,8 +387,8 @@ describe("the router itself", () => {
     ]);
     expect((await fleet.ask("/v1/admin/drain", "POST", { token: "admin-token" })).status).toBe(202);
     expect(refusal(await fleet.create())).toEqual([429, "capacity_refused", "host_draining"]);
-    const { status, body } = await fleet.ask("/readyz");
-    expect([status, body.ok, body.state]).toEqual([503, false, "draining"]);
+    const ready = await fleet.ask("/readyz");
+    expect([ready.status, ready.body.ok, ready.body.state]).toEqual([503, false, "draining"]);
     expect((await fleet.ask("/v1/health")).body).toEqual({ state: "draining" });
     expect((await fleet.ask(session.at)).status).toBe(200);
     const { body } = await fleet.ask("/metrics");
