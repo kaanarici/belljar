@@ -198,22 +198,6 @@ async function execute(
   }
 
   const gate: { state: GateState; failure?: unknown } = { state: "not_reached" };
-  /** Records that a prepared step never reached the page, so it can be sent again without settling by hand. */
-  const abort = async (reason: string) => {
-    try {
-      await stream.append(
-        p.writer,
-        (steps) => {
-          if (steps.get(key)?.state !== "pending") throw new EffectStoreError("invalid_transition", key);
-          return { kind: "aborted_before_dispatch", ref: { key } };
-        },
-        { reason: reason.slice(0, 300) },
-      );
-      gate.state = "aborted";
-    } catch {
-      gate.state = "abort_uncertain";
-    }
-  };
   const beforeEffect = async ({
     checkInterference,
     recheckTarget,
@@ -248,7 +232,19 @@ async function execute(
       checkInterference();
       await recheckTarget?.();
     } catch (error) {
-      await abort(error instanceof Error ? error.message : String(error));
+      try {
+        await stream.append(
+          p.writer,
+          (steps) => {
+            if (steps.get(key)?.state !== "pending") throw new EffectStoreError("invalid_transition", key);
+            return { kind: "aborted_before_dispatch", ref: { key } };
+          },
+          { reason: error instanceof Error ? error.message.slice(0, 300) : String(error) },
+        );
+        gate.state = "aborted";
+      } catch {
+        gate.state = "abort_uncertain";
+      }
       throw error;
     }
     failpoint("after_prepare");
@@ -264,9 +260,6 @@ async function execute(
     throw error;
   }
 
-  if (gate.state === "prepared" && receipt.effect === "refused" && receipt.evidence.notSent) {
-    await abort(receipt.error ?? "the page never received the input");
-  }
   switch (gate.state) {
     case "not_reached":
       if (receipt.effect !== "refused")

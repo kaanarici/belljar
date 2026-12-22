@@ -127,71 +127,52 @@ export const RESET_PAGE_AMBIENT_EXPRESSION = `(() => {
  * Judges our own mouse press inside the page, at the moment the page receives it: a list can move between the
  * target check and the press, and the press would land on whatever sits there now.
  *
- * - Only our press is judged, by where it lands. Anyone else's passes.
- * - It is withheld when something else is under the pointer, or when there is proof that a list redrawn in place
- *   put another row there. A row that merely looks different (hover actions, prices, clocks) is still that row.
- * - Once the page has received the press, only the final click can still be withheld.
+ * Only our press is judged, by where it lands. It is kept from the page on proof alone: the target's box is no
+ * longer under the pointer, or a list redrawn in place now shows this row's own text in another row. Anything
+ * less, such as hover effects, clocks, renamed or replaced buttons, passes.
  */
 const PRESS_GUARD = `
   const guardPress = (entry, rect, target, report) => {
     const NEAR = 10;
-    const describe = (el) => __pInferRole(el) + " " + __pLabelFor(el, 120);
-    const textsOf = (root) => new Set(__pRowTextNodes(root, []).map((n) => __pNodeValue(n).trim()).filter(Boolean));
-    const label = describe(entry.el);
-    /** The rows around el, each as its set of texts, and which of them holds el. */
-    const rowsAround = (el) => {
-      const row = __pRowContainer(el);
-      if (!row) return null;
+    /** The rows around one row, each as the set of its texts and image addresses. */
+    const readRows = (row) => {
       const rows = [row];
       for (let n = row.previousElementSibling, i = 0; n && i < NEAR; i++, n = n.previousElementSibling) rows.unshift(n);
       const at = rows.length - 1;
       for (let n = row.nextElementSibling, i = 0; n && i < NEAR; i++, n = n.nextElementSibling) rows.push(n);
-      return { at, texts: rows.map(textsOf) };
+      const texts = rows.map((one) => {
+        const found = __pRowTextNodes(one, []).map((node) => __pNodeValue(node).trim());
+        for (const img of one.querySelectorAll("img")) found.push(__pAttr(img, "src") || "");
+        return new Set(found.filter(Boolean));
+      });
+      return { own: texts[at], others: texts.filter((_, i) => i !== at) };
     };
-    /** What only this row says. Texts without digits name it; numbers and times just as often change in place. */
-    const namesOf = (texts, at) => {
-      const own = texts[at] ? [...texts[at]].filter((t) => texts.every((other, i) => i === at || !other.has(t))) : [];
-      const names = own.filter((t) => !/[0-9]/.test(t));
-      return names.length > 0 ? names : own;
-    };
-    const before = rowsAround(entry.el);
-    const names = before ? namesOf(before.texts, before.at) : [];
-    const neighbours = before ? [before.at - 1, before.at + 1].map((at) => namesOf(before.texts, at)) : [];
-    /** Every name left this row, and either shows up in another one or left together with a neighbour's. */
-    const anotherRow = (el) => {
-      if (names.length === 0) return false;
-      const now = rowsAround(el);
-      if (!now || names.some((t) => now.texts[now.at].has(t))) return false;
-      const shown = (list) => list.some((t) => now.texts.some((texts) => texts.has(t)));
-      return shown(names) || neighbours.some((list) => list.length > 0 && !shown(list));
+    const row = __pRowContainer(entry.el);
+    const before = row ? readRows(row) : null;
+    const unique = before ? [...before.own].filter((t) => !before.others.some((other) => other.has(t))) : [];
+    /** Nothing that was only in this row is left in it, and some of it, not a bare number or time, is in another. */
+    const showsAnotherRow = () => {
+      if (unique.length === 0 || !__pConnected(row)) return false;
+      const now = readRows(row);
+      return (
+        !unique.some((t) => now.own.has(t)) &&
+        unique.some((t) => /\\p{L}{2}/u.test(t) && now.others.some((other) => other.has(t)))
+      );
     };
 
     let point = { x: rect.cx, y: rect.cy };
     const inset = { x: rect.cx - rect.localCx, y: rect.cy - rect.localCy };
     const isOurs = (ev) => {
-      const inTop = ev.currentTarget === window;
-      const x = inTop ? point.x : point.x - inset.x;
-      const y = inTop ? point.y : point.y - inset.y;
+      const { x, y } = ev.currentTarget === window ? point : { x: point.x - inset.x, y: point.y - inset.y };
       return Math.abs(ev.clientX - x) < 2 && Math.abs(ev.clientY - y) < 2;
     };
-    const lost = (ev) => {
-      const stale = (detail) => ({ reason: "stale_snapshot", detail: "Target " + target + " " + detail });
-      let el = entry.el;
-      if (!__pConnected(el)) {
-        // Redrawn: the same button counts when it is what the press lands on.
-        el = ev.composedPath().find((n) => n.nodeType === 1 && describe(n) === label);
-        if (!el) return stale("left the page before the press");
-      } else {
-        if (ev.currentTarget.document !== (__pOwnerDoc(el) || document)) return stale("moved before the press");
-        const hit = checkHit(entry, { localCx: ev.clientX, localCy: ev.clientY });
-        if (hit) return { reason: hit.reason, detail: hit.detail };
-      }
-      return anotherRow(el) ? stale("now belongs to another row") : null;
+    const isUnderPointer = () => {
+      const box = __belljarViewportRect(entry);
+      return Math.abs(point.x - box.cx) <= box.width / 2 + 1 && Math.abs(point.y - box.cy) <= box.height / 2 + 1;
     };
 
     let state = "armed";
-    let withheld = null;
-    let interrupted = null;
+    let kept = null;
     return {
       events: ["pointerdown", "mousedown", "pointerup", "mouseup", "click"],
       aim: (x, y) => { point = { x, y }; },
@@ -200,24 +181,20 @@ const PRESS_GUARD = `
         if (ev.type === "pointerdown") {
           if (state !== "armed") return;
           state = "down";
-          withheld = lost(ev);
-          if (withheld) withheld.inTop = ev.currentTarget === window;
+          if (__pConnected(entry.el) && !isUnderPointer()) kept = "it moved away from the pointer";
         } else if (state !== "down") {
           return;
         } else if (ev.type === "click") {
           state = "done";
-          if (!withheld && __pConnected(entry.el) && anotherRow(entry.el)) {
-            interrupted = { detail: "Target " + target + " became another row while it was pressed" };
-          }
         }
-        if (!withheld && !interrupted) return;
+        if (!kept && (ev.type === "pointerdown" || ev.type === "click") && showsAnotherRow()) {
+          kept = "its place now shows another row";
+        }
+        if (!kept) return;
         ev.preventDefault();
         ev.stopImmediatePropagation();
       },
-      verdict: () => ({
-        ...(report && withheld ? { pressWithheld: withheld } : {}),
-        ...(report && interrupted ? { pressInterrupted: interrupted } : {}),
-      }),
+      verdict: () => (report && kept ? { pressKept: "Click on " + target + " was held back: " + kept } : {}),
     };
   };
 `;

@@ -76,14 +76,10 @@ function shop(req: http.IncomingMessage, res: http.ServerResponse): void {
       ? ""
       : `fetch('/api/order?id=${id}${fail}', { method: 'POST' }).then((r) => { if (r.ok || ${url.searchParams.get("optimistic") === "1"}) setTimeout(() => {
           document.getElementById('s').textContent = 'Order confirmed ${id}'; }, ${delay}); })`;
-  const moves =
-    url.searchParams.get("moves") === "1"
-      ? `<script>addEventListener("mousemove", () => { document.body.style.paddingTop = "300px"; }, { once: true });</script>`
-      : "";
   const pre = url.searchParams.get("pre") === "1" ? `Order confirmed ${id}` : "";
   res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
   res.end(`<!doctype html><html><body><p id="s">${pre}</p>
-    <button id="buy" onclick="${action}">Buy</button>${thirdPartyNoise}${moves}</body></html>`);
+    <button id="buy" onclick="${action}">Buy</button>${thirdPartyNoise}</body></html>`);
 }
 
 const writer = { writer: "test", inc: 1 };
@@ -310,16 +306,6 @@ describe("durable keyed act on the real executor", () => {
       }),
     );
     expect(revoked).toBe("forbidden:revoked");
-    expect(posts.get(id) ?? 0).toBe(0);
-    expect(stepOnDisk(o)?.state).toBe("aborted");
-    expect(await outcome(act(o, id))).toBe("ok:confirmed");
-    expect(orders.get(id)).toBe(1);
-  });
-
-  test("a click withheld because its button moved is recorded as not sent, and the same key can try again", async () => {
-    const o = { principal: "p", run: "r-moved", key: "k" };
-    const id = await openOrder(o, "&moves=1");
-    expect(await outcome(act(o, id))).toBe("ok:refused");
     expect(posts.get(id) ?? 0).toBe(0);
     expect(stepOnDisk(o)?.state).toBe("aborted");
     expect(await outcome(act(o, id))).toBe("ok:confirmed");

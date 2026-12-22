@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { ActionRefusalError, type ActionRefusalReason, type BrowserControl } from "@belljar/contracts";
+import type { BrowserControl } from "@belljar/contracts";
 import type { RawSnapshotResult } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import { type SettleArgs, settledPageExpression } from "./action-dom.ts";
@@ -27,27 +27,19 @@ export interface PostActionReadback {
   settledMs: number;
 }
 
-/** What the page guard did with our mouse press, if anything. */
 interface PressVerdict {
-  pressWithheld?: { reason: ActionRefusalReason; detail: string; inTop: boolean };
-  pressInterrupted?: { detail: string };
+  /** Why the page guard held back our press, or its final click. */
+  pressKept?: string;
 }
 
-/** The whole press was kept from its target, which was gone. Only a listener on the window itself may have seen it. */
-export class PressWithheldError extends ActionRefusalError {
-  readonly inTop: boolean;
-  constructor({ reason, detail, inTop }: NonNullable<PressVerdict["pressWithheld"]>) {
-    super(reason, detail);
-    this.inTop = inTop;
-  }
-}
+/**
+ * The page guard held back the click because its target was gone. Never reported as "refused": a listener on the
+ * window may have run first, and the press itself may have arrived, so nobody may take it for safe to repeat.
+ */
+export class PressKeptError extends Error {}
 
-/** The page received the press but not the click, because the row became another one in between. */
-export class PressInterruptedError extends Error {}
-
-function assertPressed({ pressWithheld, pressInterrupted }: PressVerdict): void {
-  if (pressWithheld) throw new PressWithheldError(pressWithheld);
-  if (pressInterrupted) throw new PressInterruptedError(pressInterrupted.detail);
+function assertPressed({ pressKept }: PressVerdict): void {
+  if (pressKept) throw new PressKeptError(pressKept);
 }
 
 export interface CrossDocNavTracker {

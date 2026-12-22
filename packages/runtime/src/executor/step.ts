@@ -13,14 +13,8 @@ import {
   type StepResult,
 } from "./effects.ts";
 import type { ResolvedHumanizeConfig } from "./humanize.ts";
-import { windowMayHearPressFirst } from "./listener-probe.ts";
 import { executeExtract, executeHistory, executeWaitFor, refScopeFor, runReadOnlyProbe } from "./page-ops.ts";
-import {
-  createCrossDocNavTracker,
-  disconnectActionObserver,
-  PressInterruptedError,
-  PressWithheldError,
-} from "./settle.ts";
+import { createCrossDocNavTracker, disconnectActionObserver, PressKeptError } from "./settle.ts";
 import * as Target from "./target.ts";
 
 export function isTransportBreakError(error: unknown, bridge: CdpSessionBridge | null): boolean {
@@ -194,7 +188,7 @@ export async function executeStep(
       ok: false,
       outcome: "action_failed",
       effect: "refused",
-      evidence: { reason: error.reason, ...(error instanceof PressWithheldError ? { notSent: true } : {}) },
+      evidence: { reason: error.reason },
       error: error.message,
     };
   };
@@ -280,17 +274,13 @@ export async function executeStep(
   } catch (error) {
     if (error instanceof ControlAuthError) throw error;
     await disconnectActionObserver(ctl);
-    const withheld = error instanceof PressWithheldError ? error : undefined;
-    // "Refused" promises that nothing was sent, so it needs proof that no page listener ran before the guard.
-    const heard = withheld ? !withheld.inTop || (await windowMayHearPressFirst(bridge)) : false;
-    if (error instanceof Target.ActionRefusalError && !heard) return refuse(error);
+    if (error instanceof Target.ActionRefusalError) return refuse(error);
     const msg = error instanceof Error ? error.message : String(error);
     // Navigation may report uncertainty in a receipt even when the channel is still open.
     const transportLost = attempt.dispatched && isTransportBreakError(error, bridge);
     const unknown =
       transportLost ||
-      heard ||
-      error instanceof PressInterruptedError ||
+      error instanceof PressKeptError ||
       progress.outcome === "action_unknown_after_dispatch";
     return {
       ...base(),

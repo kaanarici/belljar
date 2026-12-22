@@ -7,11 +7,11 @@ import { getGuardedControlBridge } from "@belljar/engine/internal";
 import { RuntimeSession } from "../src/index.ts";
 
 const PAGE = `<!doctype html><title>Inbox</title>
-<style>body{margin:20px;font:16px sans-serif}li{list-style:none;height:40px}span,time{display:inline-block;width:160px}</style>
+<style>body{margin:20px;font:16px sans-serif}li{list-style:none;height:40px}span,time{display:inline-block;width:220px}</style>
 <ul id=l></ul><button id=follow style="position:fixed;left:600px;top:300px">Following</button>
 <input aria-label=Note style="position:fixed;left:600px;top:400px"><script>
 const how = location.pathname.slice(1), l = document.getElementById("l"), follow = document.getElementById("follow");
-let rows = ["Ada lunch", "Bob invoice", "Cy parcel", "Dee offsite"];
+let rows = ["Ada lunch", "Bob invoice 1043", "Cy parcel", "Dee offsite"];
 const say = (what) => fetch("/log", { method: "POST", body: what });
 const add = (name, first) => {
   const li = document.createElement("li");
@@ -37,7 +37,11 @@ const add = (name, first) => {
 rows.forEach((name) => add(name));
 const redraw = () => {
   rows = ["New mail", ...rows].slice(0, 4);
-  rows.forEach((name, i) => (l.children[i].firstChild.textContent = name));
+  rows.forEach((name, i) => {
+    const [who, time] = l.children[i].children;
+    who.textContent = name;
+    time.textContent = "10:4" + (i + 8);
+  });
 };
 follow.onmouseenter = () => { follow.textContent = "Unfollow"; };
 follow.onclick = () => say(follow.textContent);
@@ -45,13 +49,39 @@ if (how === "reuse") l.addEventListener("mousemove", redraw, { once: true });
 if (how === "ages") l.addEventListener("mousemove", () => {
   [...l.children].forEach((li, i) => (li.children[1].textContent = i + 1 + "m ago"));
 }, { once: true });
-if (how === "next-page") l.addEventListener("mousemove", () => {
-  ["Eve", "Fay", "Gus", "Hal"].forEach((name, i) => (l.children[i].firstChild.textContent = name));
-}, { once: true });
 if (how === "countdown") { let n = 29; setInterval(() => { follow.textContent = "Refresh (" + --n + "s)"; }, 50); }
 if (how === "late-name") follow.onmouseenter = () => setTimeout(() => { follow.textContent = "Unfollow"; }, 80);
-if (how === "early") addEventListener("pointerdown", () => say("heard early"), true);
+if (how === "early") addEventListener("pointerdown", () => say("heard early"), { capture: true, once: true });
 if (how === "early" || how === "field") l.addEventListener("mousemove", () => add("New mail", true), { once: true });
+const jobs = (first, texts) => {
+  l.innerHTML = texts.map((text, i) => "<li>" + first(i) + " <time>" + text + "</time> <button>Go</button></li>").join("");
+  [...l.children].forEach((li, i) => (li.lastChild.onclick = () => say("go " + i)));
+  return (next) => [...l.children].forEach((li, i) => (li.children[1].textContent = next[i]));
+};
+if (how === "statuses") {
+  const show = jobs((i) => "<span>Build #104" + i + "</span>", ["New", "Running", "Queued", "Waiting"]);
+  l.addEventListener("mousemove", () => show(["Running", "Done", "Running", "Queued"]), { once: true });
+}
+if (how === "cancelling") {
+  const show = jobs((i) => "<span>Build #104" + i + "</span>", ["New", "Running", "Queued", "Waiting"]);
+  l.addEventListener("pointerdown", () => show(["New", "Cancelling", "Running", "Queued"]));
+}
+if (how === "auction") {
+  const at = (n) => [0, 1, 2, 3].map((i) => "00:3" + (i + n));
+  const show = jobs((i) => "<img width=160 height=20 src='data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 id=%22" + i + "%22/>'>", at(0));
+  l.addEventListener("mousemove", () => show(at(1)), { once: true });
+}
+if (how === "swapped") follow.onmouseenter = () => {
+  const b = Object.assign(document.createElement("button"), { textContent: "Unfollow", onclick: () => say("Unfollow") });
+  b.style.cssText = follow.style.cssText;
+  follow.replaceWith(b);
+};
+if (how === "covered") {
+  document.body.insertAdjacentHTML("beforeend", "<div id=card style='position:fixed;left:580px;top:280px;width:200px;height:80px'></div>");
+  card.append(follow); follow.style.cssText = "position:absolute;left:20px;top:20px"; follow.onclick = null;
+  card.onclick = () => say("card");
+  card.onmouseenter = () => card.insertAdjacentHTML("beforeend", "<div style='position:absolute;inset:0'>Quick look</div>");
+}
 if (how === "framed") document.body.innerHTML = '<iframe src="/reuse" width=700 height=400 style="border:7px solid;padding:10px"></iframe>';
 if (how === "shift") l.addEventListener("mousemove", () => add("New mail", true), { once: true });
 if (how === "offline") setInterval(() => fetch("http://127.0.0.1:9/").catch(() => {}), 20);
@@ -106,7 +136,7 @@ async function refFor(after: string, node: RegExp): Promise<string> {
   return ref;
 }
 async function deleteBob(humanize: boolean | HumanizeOptions) {
-  const target = await refFor("Bob invoice", /button (@e\d+) "Delete"/);
+  const target = await refFor("Bob invoice 1043", /button (@e\d+) "Delete"/);
   const receipt = await session.act({ op: "click", target }, { humanize });
   await Bun.sleep(50);
   return receipt;
@@ -122,14 +152,14 @@ async function personClicks(x: number, y: number) {
 const SLOW = { speed: 0.5, keyboard: false };
 const startFarAway = () => session.act({ op: "hover", target: { x: 1200, y: 700 } }, { humanize: true });
 
-const WITHHELD = { ok: false, effect: "refused", evidence: { notSent: true } };
+/** Held back, and never called refused: a caller could take that for safe to repeat. */
+const WITHHELD = { ok: false, outcome: "action_unknown_after_dispatch", effect: "unverifiable" };
 
 for (const humanize of [false, true]) {
   describe(humanize ? "human-like click" : "direct click", () => {
     for (const [page, what] of [
       ["reuse", "the rows are redrawn in place"],
       ["shift", "a new row pushes the others down"],
-      ["next-page", "the list shows its next page"],
       ["offline", "the rows are redrawn while other requests fail"],
     ] as const) {
       test(`sends nothing when ${what} under the pointer`, async () => {
@@ -140,25 +170,25 @@ for (const humanize of [false, true]) {
     }
 
     for (const [page, what, logged] of [
-      ["still", "nothing moves", "Bob invoice"],
-      ["hover", "hovering swaps the row's date for an action", "Bob invoice"],
-      ["ticking", "a clock ticks in the row", "Bob invoice"],
-      ["ages", "every row's age moves on by one", "Bob invoice"],
-      ["rebuilt", "hovering rebuilds the row with an action for its date", "Bob invoice"],
+      ["still", "nothing moves", "Bob invoice 1043"],
+      ["hover", "hovering swaps the row's date for an action", "Bob invoice 1043"],
+      ["ticking", "a clock ticks in the row", "Bob invoice 1043"],
+      ["ages", "every row's age moves on by one", "Bob invoice 1043"],
+      ["rebuilt", "hovering rebuilds the row with an action for its date", "Bob invoice 1043"],
       ["saving", "the row's name changes after the press", "Saving your changes"],
-      ["reacts", "the page relabels the row on press", "Bob invoice (deleting)"],
-      ["stepper", "the button acts on press and the row then updates", "add Bob invoice"],
+      ["reacts", "the page relabels the row on press", "Bob invoice 1043 (deleting)"],
+      ["stepper", "the button acts on press and the row then updates", "add Bob invoice 1043"],
     ] as const) {
       test(`goes through once when ${what}`, async () => {
         await open(page);
-        const target = await refFor("Bob invoice", /button (@e\d+) "Delete"/).catch(() => "");
+        const target = await refFor("Bob invoice 1043", /button (@e\d+) "Delete"/).catch(() => "");
         expect(target).not.toBe("");
         // A row with a clock never matches its snapshot exactly, so name the button by its place there.
         const step = { op: "click", target: page === "ticking" ? "li:nth-child(2) button" : target } as const;
         expect(await session.act(step, { humanize })).toMatchObject({ ok: true, effect: "confirmed" });
         await Bun.sleep(50);
         // A direct click is over before the page renames anything.
-        expect(clicked).toEqual([page === "saving" && !humanize ? "Bob invoice" : logged]);
+        expect(clicked).toEqual([page === "saving" && !humanize ? "Bob invoice 1043" : logged]);
       });
     }
 
@@ -175,21 +205,38 @@ for (const humanize of [false, true]) {
       expect(clicked).toEqual([]);
     });
 
+    for (const [page, what] of [
+      ["statuses", "statuses move along a list of numbered builds"],
+      ["cancelling", "the press itself changes the statuses"],
+      ["auction", "countdowns tick in rows named by a picture"],
+    ] as const) {
+      test(`goes through when ${what}`, async () => {
+        await open(page);
+        const { tree } = await session.snapshot({ diff: false });
+        const target = [...tree.matchAll(/button (@e\d+) "Go"/g)][1]?.[1] ?? "";
+        expect((await session.act({ op: "click", target }, { humanize })).effect).toBe("confirmed");
+        await Bun.sleep(50);
+        expect(clicked).toEqual(["go 1"]);
+      });
+    }
+
     for (const op of ["fill", "type"] as const) {
       test(`${op} lands once in its own field when a new row pushes it down`, async () => {
         await open("field");
-        const target = await refFor("", /textbox (@e\d+) "Note for Bob invoice"/);
+        const target = await refFor("", /textbox (@e\d+) "Note for Bob invoice 1043"/);
         const step = op === "fill" ? { op, target, value: "hey" } : { op, target, text: "hey" };
         expect((await session.act(step, { humanize })).effect).not.toBe("refused");
         await Bun.sleep(50);
-        expect(clicked.at(-1)).toBe("Bob invoice=hey");
-        expect(clicked.filter((entry) => !entry.startsWith("Bob invoice="))).toEqual([]);
+        expect(clicked.at(-1)).toBe("Bob invoice 1043=hey");
+        expect(clicked.filter((entry) => !entry.startsWith("Bob invoice 1043="))).toEqual([]);
       });
     }
 
     for (const [page, name] of [
       ["countdown", "Following"],
       ["late-name", "Following"],
+      ["swapped", "Following"],
+      ["covered", "Following"],
     ] as const) {
       test(`goes through on a button that keeps its place (${page})`, async () => {
         await open(page);
@@ -229,7 +276,7 @@ test("a person's click while the agent's mouse travels reaches the page, and the
     if (page === "still") {
       // The person just caused the same request, so the receipt may say it cannot tell whose it was.
       expect(receipt.effect).not.toBe("refused");
-      expect(clicked.sort()).toEqual(["Bob invoice", "Unfollow"]);
+      expect(clicked.sort()).toEqual(["Bob invoice 1043", "Unfollow"]);
     } else {
       expect(receipt).toMatchObject(WITHHELD);
       expect(clicked).toEqual(["Unfollow"]);
