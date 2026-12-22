@@ -50,7 +50,6 @@ export {
   ProfileAuthError,
   ProfileVersionConflictError,
   parseAndVerifyTrace,
-  parseUsdToMicroUsd,
   qualifyGraduatedRead,
   ReceiptCleanCertificationError,
   RecordingExportError,
@@ -65,7 +64,6 @@ export {
   TraceVerificationError,
   verifyReceipt,
 } from "@belljar/runtime";
-export { agentDriver, createAgent, runAgentTask } from "./agent.ts";
 export type * from "./backend.ts";
 export {
   type BranchContext,
@@ -87,6 +85,13 @@ export type {
 } from "./custody.ts";
 export { SessionClosedError, type SessionClosedReason } from "./errors.ts";
 export type { ExecuteGraduatedReadCallOptions } from "./graduated-reads.ts";
+export {
+  agentDriver,
+  createAgent,
+  replaySemanticSteps,
+  runAgentTask,
+  semantic,
+} from "./model.ts";
 export type * from "./network-inspection.ts";
 export type { CreateBrowserOptions, OpenSessionOptions, OpenSessionProfileOptions } from "./open-options.ts";
 export {
@@ -111,5 +116,4 @@ export {
   validateRemoteEndpointUrl,
 } from "./remote-http.ts";
 export { RemoteSession, type RemoteSessionState } from "./remote-session.ts";
-export { replaySemanticSteps, semantic, semanticDriver } from "./semantic.ts";
 export { BrowserSession, type FillSecretOptions } from "./session.ts";

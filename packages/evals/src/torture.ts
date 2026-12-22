@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isProcessAlive } from "@belljar/contracts";
+import { isProcessAlive, messageOf } from "@belljar/contracts";
 
 import { type BelljarBrowser, createBrowser } from "@belljar/sdk";
 import { startEvalSites } from "./fixtures.ts";
@@ -21,8 +21,6 @@ export interface TortureReport {
     detail: string;
   }>;
 }
-
-export const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** Every browser process the run started that is still alive after `browser.close()`. */
 export async function closeAndFindLeaks(
@@ -55,7 +53,7 @@ export async function runTorture(): Promise<TortureReport> {
       const began = performance.now();
       const result = await run({ browser, sites, visit }).then(
         (detail) => ({ passed: true, detail }),
-        (error) => ({ passed: false, detail: message(error) }),
+        (error) => ({ passed: false, detail: messageOf(error) }),
       );
       scenarios.push({ id: index + 1, name, durationMs: Math.round(performance.now() - began), ...result });
     }

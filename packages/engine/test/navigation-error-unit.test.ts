@@ -131,17 +131,10 @@ describe("a page that did not load", () => {
     const page = `${SITE}/page`;
     const wrote = (reason?: string, status = 502, origin = page) =>
       fail(page, "", [seen(origin, reason, status)], { status });
-    expect(await wrote("connect ECONNREFUSED")).toEqual([
+    expect(await wrote("connect ECONNREFUSED")).toEqual(["source_blocked", "connect ECONNREFUSED"]);
+    expect(await wrote("offsite_redirect_blocked", 403)).toEqual([
       "source_blocked",
-      "upstream_error: connect ECONNREFUSED",
-    ]);
-    expect(await wrote("upstream_proxy_auth_failed")).toEqual([
-      "action_failed",
-      "upstream_proxy_failed: upstream_proxy_auth_failed (upstream_error)",
-    ]);
-    expect(await wrote("ssrf_private_ip_blocked", 403)).toEqual([
-      "egress_refused",
-      "ssrf_private_ip_blocked",
+      "offsite_redirect_blocked",
     ]);
     // A site may well answer so itself, while something else fails.
     expect(await wrote(undefined)).toEqual(["ok", undefined]);

@@ -2,7 +2,7 @@
 // `browse do`, `observe`, `extract` and `task`: a model picks the steps, and the daemon takes them.
 import { appendFileSync, readFileSync } from "node:fs";
 import type * as Contracts from "@belljar/contracts";
-import { isValidSecretName } from "@belljar/contracts";
+import { isValidSecretName, messageOf } from "@belljar/contracts";
 import {
   ActionCache,
   type AgentDriver,
@@ -21,10 +21,9 @@ import {
   type Answer,
   badRequest,
   CliError,
-  EXIT_ERROR,
+  exitCodeOf,
   type Flags,
   flag,
-  messageOf,
   option,
   repeated,
 } from "./command.ts";
@@ -138,17 +137,15 @@ async function runTask(session: OpenSession, goal: string, flags: Flags): Promis
   }).start(goal, { schema: schemaFrom(flags) });
   const interrupt = () => task.stop("interrupted");
   process.once("SIGINT", interrupt).once("SIGTERM", interrupt);
-  const result = await task.result.finally(() => process.off("SIGINT", interrupt).off("SIGTERM", interrupt));
-  appendTranscript(flags, result.transcript);
-  const { status, output, summary, judge, steps, turns, metrics, cacheHits, error } = result;
-  const payload = { status, output, summary, judge, steps, turns, metrics, cacheHits, error };
-  if (status !== "completed")
-    throw new CliError(
-      error?.code ?? status,
-      error?.message ?? `Agent task ended with status ${status}`,
-      EXIT_ERROR,
-      { session: session.name, ...payload },
-    );
+  const { transcript, ...payload } = await task.result.finally(() =>
+    process.off("SIGINT", interrupt).off("SIGTERM", interrupt),
+  );
+  appendTranscript(flags, transcript);
+  const { status, output, summary, steps, metrics, cacheHits, error } = payload;
+  if (status !== "completed") {
+    const { code = status, message = `Agent task ended with status ${status}` } = error ?? {};
+    throw new CliError(code, message, exitCodeOf({ code }), { session: session.name, ...payload });
+  }
   const counts = `(steps=${steps.length}, calls=${metrics.calls}, cacheHits=${cacheHits})`;
   const text = output === undefined ? summary || `${status} ${counts}` : JSON.stringify(output, null, 2);
   return { payload, text };

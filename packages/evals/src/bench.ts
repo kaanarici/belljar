@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { release } from "node:os";
 import type { ActionStep } from "@belljar/contracts";
+import { messageOf } from "@belljar/contracts";
 import { hasStrictFailures } from "@belljar/oracle";
 import { type BelljarBrowser, createBrowser } from "@belljar/sdk";
 import { startEvalSites } from "./fixtures.ts";
 import { runOracle } from "./oracle.ts";
-import { closeAndFindLeaks, message, runTorture } from "./torture.ts";
+import { closeAndFindLeaks, runTorture } from "./torture.ts";
 
 export interface Attempt {
   suite: string;
@@ -79,7 +81,7 @@ export async function measure(
       phases[phase] = round(now - last);
       last = now;
     };
-    const error = await run(mark, attempt).then(() => undefined, message);
+    const error = await run(mark, attempt).then(() => undefined, messageOf);
     attempts.push({
       suite,
       attempt,

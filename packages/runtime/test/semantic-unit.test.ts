@@ -302,8 +302,7 @@ describe("OpenAI-compatible model adapter", () => {
       baseUrl: `http://127.0.0.1:${server.port}/v1`,
       model: "fixture",
     });
-    expect(await model.complete([{ role: "user", content: "hi" }])).toBe('{"op":"click","ref":"@e3"}');
-    expect(await model.completeWithUsage?.([{ role: "user", content: "hi" }])).toEqual({
+    expect(await model.complete([{ role: "user", content: "hi" }])).toEqual({
       content: '{"op":"click","ref":"@e3"}',
       usage: { promptTokens: 42, completionTokens: 8, totalTokens: 50 },
     });

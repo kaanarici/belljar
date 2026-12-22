@@ -77,7 +77,7 @@ export const isQuery = (target: ActionTarget): target is ActionQueryTarget =>
 /** The one element of the last snapshot that fits a role and a name. Several, or none, are refused. */
 export function findByName(
   query: ActionQueryTarget,
-  page: PageSnapshot | undefined,
+  page: Pick<PageSnapshot, "nodes" | "snapshotId"> | undefined,
 ): { ref: string; snapshotId: number } {
   const { role, name, exact } = query;
   if (role === undefined && name === undefined)

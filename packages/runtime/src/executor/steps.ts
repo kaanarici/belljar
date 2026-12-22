@@ -8,6 +8,7 @@ import {
   ControlAuthError,
   ignored,
   LeaseExpiredError,
+  messageOf,
 } from "@belljar/contracts";
 import { CdpConnectionClosedError, type QuietBrowserControl } from "@belljar/engine";
 import { PAGE_READS, type RefProbeResult, type RefScope } from "@belljar/engine/internal";
@@ -334,7 +335,7 @@ async function runStep(
     return receiptOf(await perform(step, attempt, isLast, options, run, check));
   } catch (error) {
     if (error instanceof ControlAuthError) throw error;
-    const failure = error instanceof Error ? error.message : String(error);
+    const failure = messageOf(error);
     if (error instanceof ActionRefusalError) {
       if (options.throwOnRefusal) throw error;
       return receiptOf({ effect: "refused", evidence: { reason: error.reason }, failure });

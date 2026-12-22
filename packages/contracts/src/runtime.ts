@@ -404,7 +404,7 @@ export interface BatchActionReceipt extends ActionReceipt {
   dialogs?: JavaScriptDialogEvent[];
 }
 
-export function attachSnapshotHelpers<T extends Omit<PageSnapshot, "find" | "findAll">>(
+export function attachSnapshotHelpers<T extends Pick<PageSnapshot, "nodes"> & Partial<PageSnapshot>>(
   base: T,
 ): T & Pick<PageSnapshot, "find" | "findAll"> {
   if (!base || typeof base !== "object" || !base.nodes || typeof base.nodes !== "object")

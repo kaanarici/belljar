@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { release } from "node:os";
 import { join } from "node:path";
-import { ignored } from "@belljar/contracts";
+import { ignored, messageOf } from "@belljar/contracts";
 import {
   type ChromeBinaryInfo,
   ChromeBinaryProbeError,
@@ -17,7 +17,7 @@ import {
 } from "@belljar/engine";
 
 import { type BelljarBrowser, type BrowserSession, createBrowser, EgressRefusedError } from "@belljar/sdk";
-import { type Command, EXIT_ERROR, EXIT_OK, flag, messageOf } from "./command.ts";
+import { type Command, EXIT_ERROR, EXIT_OK, flag } from "./command.ts";
 import { runtimeDir } from "./local-daemon.ts";
 import { until } from "./lock.ts";
 

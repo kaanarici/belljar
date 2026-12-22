@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Why something was not done, or why nobody can say whether it was.
+
 import { BelljarError } from "./errors.ts";
+import { messageOf } from "./process.ts";
 import type { ActionRefusalReason } from "./runtime.ts";
 
 /** The session may only read, or not do this much. */
@@ -97,7 +99,7 @@ export class UnconfirmedProcessExitError extends BelljarError {
 export class IncompleteCloseError extends BelljarError {
   readonly code = "INCOMPLETE_CLOSE";
   constructor(readonly causes: readonly unknown[]) {
-    const why = causes.map((cause) => (cause instanceof Error ? cause.message : String(cause))).join("; ");
+    const why = causes.map(messageOf).join("; ");
     super(`close() failed to confirm teardown of ${causes.length} browser(s): ${why}`);
     this.name = "IncompleteCloseError";
   }

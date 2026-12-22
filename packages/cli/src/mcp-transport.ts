@@ -3,9 +3,9 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { constantTimeEqualUtf8, isPlainObject } from "@belljar/contracts";
+import { constantTimeEqualUtf8, isPlainObject, messageOf } from "@belljar/contracts";
 import { isLoopbackName } from "./allow.ts";
-import { messageOf } from "./command.ts";
+
 import type { McpServer, Reply } from "./mcp-server.ts";
 
 const MAX_BODY_BYTES = 1024 * 1024;

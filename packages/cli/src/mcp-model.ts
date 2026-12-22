@@ -119,20 +119,9 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
           judge: judge ? createModelJudge(model) : undefined,
         }).start(goal, { schema, signal });
         for (const next of followUps) task.enqueueFollowUp(next);
-        const result = await task.result;
-        const { status, output, summary, judge: verdict, metrics, cacheHits, error } = result;
+        const { transcript: _, ...result } = await task.result;
         const turns = result.turns.map((turn) => ({ ...turn, steps: shown(turn) }));
-        return answer({
-          status,
-          output,
-          summary,
-          judge: verdict,
-          metrics,
-          steps: shown(result),
-          turns,
-          cacheHits,
-          error,
-        });
+        return answer({ ...result, steps: shown(result), turns });
       },
     }),
   ];

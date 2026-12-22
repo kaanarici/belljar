@@ -113,6 +113,18 @@ describe("a task", () => {
     expect(calls).toBe(0);
   });
 
+  test("on a session that is over ends like any other command", async () => {
+    await using browse = await shop();
+    const answers = browse.relay.instead;
+    browse.relay.instead = (request) =>
+      request.body.op === "snapshot"
+        ? Response.json({ error: { code: "lease_expired" } }, { status: 410 })
+        : answers(request);
+    expect(await browse.json(["task", "Click", ...MODEL], FREE)).toMatchObject({
+      ...{ exit: 2, ok: false, status: "failed", code: "lease_expired" },
+    });
+  });
+
   test("a judge does not believe ends with an error, and `view` shows what it was", async () => {
     await using browse = await shop();
     const [transcript, html] = [join(browse.dir, "task.jsonl"), join(browse.dir, "out.html")];

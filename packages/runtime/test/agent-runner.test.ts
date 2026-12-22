@@ -18,7 +18,7 @@ import {
   type SemanticPage,
   SpendingCapLedger,
 } from "../src/index.ts";
-import { estimatePromptTokens } from "../src/semantic/metered-model.ts";
+import { estimatePromptTokens } from "../src/model/meter.ts";
 
 const PROXY_KEYS = [
   "HTTP_PROXY",
@@ -182,9 +182,7 @@ function createShopApp(initial?: {
   const driver: AgentDriver = {
     snapshot: async () => buildPage(),
     detectHandoff: async () =>
-      handoffNeeded
-        ? { needed: true, kind: "cloudflare_challenge", reason: "interactive_challenge" }
-        : { needed: false },
+      handoffNeeded ? { needed: true, reason: "interactive_challenge" } : { needed: false },
     act: async (step) => {
       acted.push(step);
       const urlBefore = buildPage().url;
@@ -850,17 +848,11 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     expect(secApp.acted).toHaveLength(2);
     expect(fixture.requests.length).toBe(beforeSecReplay);
 
-    // Direct cache guard rejects raw secret markers and eval ops.
-    expect(() =>
-      secretCache.record(cacheKeyFromUrl("https://shop.example/search", "bad")!, [
-        { op: "fill", target: "@e1", value: "{{secret:api_tok}}" },
-      ]),
-    ).toThrow(SemanticError);
-    expect(() =>
-      secretCache.record(cacheKeyFromUrl("https://shop.example/search", "bad2")!, [
-        { op: "eval", fn: "() => 1" },
-      ]),
-    ).toThrow(SemanticError);
+    // What would leak a secret, or is no input, is not kept.
+    const bad = cacheKeyFromUrl("https://shop.example/search", "bad")!;
+    expect(secretCache.record(bad, [{ op: "fill", target: "#t", value: "{{secret:api_tok}}" }])).toBe(false);
+    expect(new ActionCache().record(bad, [{ op: "eval", fn: "() => 1" }])).toBe(false);
+    expect(secretCache.lookup(bad)).toBeUndefined();
   });
 });
 
@@ -868,10 +860,10 @@ describe("R6 P2-14 action cache safety", () => {
   const key = () => cacheKeyFromUrl("https://shop.example/search", "sign in")!;
   test("bare snapshot refs are never cached, even in memory or with literal opt-in", () => {
     for (const cache of [new ActionCache(), new ActionCache({ allowLiteralValues: true })]) {
-      expect(cache.record(key(), [{ op: "click", target: "@e7" }])).toBeUndefined();
+      expect(cache.record(key(), [{ op: "click", target: "@e7" }])).toBe(false);
       expect(
         cache.record(key(), [{ op: "click", target: { ref: "@e7", role: "button", tag: "button" } }]),
-      ).toBeUndefined();
+      ).toBe(false);
       expect(cache.size).toBe(0);
       expect(cache.skipped).toBe(2);
     }
@@ -887,14 +879,14 @@ describe("R6 P2-14 action cache safety", () => {
         { op: "click", target: { role: "button", name: "Sign in", exact: true } },
       ];
       const safe = new ActionCache({ filePath: file });
-      expect(safe.record(key(), steps)).toBeUndefined();
+      expect(safe.record(key(), steps)).toBe(false);
       safe.record(cacheKeyFromUrl("https://shop.example/search", "open menu")!, [steps[2]!]);
       const onDisk = readFileSync(file, "utf8");
       expect(onDisk).not.toContain("kaan@example.com");
       expect(onDisk).not.toContain("hunter2");
       expect(safe.size).toBe(1);
       // Memory-only caches keep literals: nothing reaches disk.
-      expect(new ActionCache().record(key(), steps)).toBeDefined();
+      expect(new ActionCache().record(key(), steps)).toBe(true);
       // Opt-in persists them, and a default cache loading that file drops the literal entry.
       new ActionCache({ filePath: file, allowLiteralValues: true }).record(key(), steps);
       expect(readFileSync(file, "utf8")).toContain("hunter2");

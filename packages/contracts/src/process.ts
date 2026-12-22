@@ -2,6 +2,8 @@
 // This process and others.
 import { debuglog } from "node:util";
 
+export const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
 /** For something whose failure changes nothing: it is written to the debug log. */
 export const ignored =
   (what: string) =>

@@ -9,6 +9,7 @@ import {
   HTTP_V1_ROUTES,
   ignored,
   isProcessAlive,
+  messageOf,
   readSecretFile,
   selfCommand,
   writeAtomicPrivateFile,
@@ -24,7 +25,6 @@ import {
   EXIT_REFUSED,
   type Flags,
   flag,
-  messageOf,
   option,
 } from "./command.ts";
 import { readIfThere, until, withLock } from "./lock.ts";

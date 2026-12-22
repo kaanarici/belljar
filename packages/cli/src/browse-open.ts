@@ -2,7 +2,13 @@
 // `browse open`: asks for a browser, goes to a page with it, and keeps it for the next commands.
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { canonicalWireJson, formatGenerationEtag, HTTP_V1_ROUTES, sha256Hex } from "@belljar/contracts";
+import {
+  canonicalWireJson,
+  formatGenerationEtag,
+  HTTP_V1_ROUTES,
+  messageOf,
+  sha256Hex,
+} from "@belljar/contracts";
 import { RemoteHttpError, RemoteServer } from "@belljar/sdk";
 import { parseAllow, policyFor } from "./allow.ts";
 import { assertArrived, closeSession, endSession, OpenSession, refusalOf } from "./browse-session.ts";
@@ -13,7 +19,6 @@ import {
   EXIT_UNKNOWN,
   type Flags,
   flag,
-  messageOf,
   option,
   repeated,
 } from "./command.ts";

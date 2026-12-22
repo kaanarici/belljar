@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // What all commands have in common: their flags, their help, their answer, and the code they end with.
 import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
-import { BelljarError } from "@belljar/contracts";
+import { BelljarError, messageOf } from "@belljar/contracts";
 
 export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
@@ -24,9 +24,9 @@ export class CliError extends Error {
   }
 }
 export const badRequest = (message: string) => new CliError("bad_request", message);
-export const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-function exitCodeOf({ code, status = 0 }: { code: string; status?: number }): number {
+/** What a script gets to see of an error of the daemon. */
+export function exitCodeOf({ code, status = 0 }: { code: string; status?: number }): number {
   if (["action_unknown_after_dispatch", "placement_unknown"].includes(code)) return EXIT_UNKNOWN;
   if (status === 410 || ["stale_generation", "lease_expired", "lease_lost"].includes(code)) return EXIT_STALE;
   const isRefused = ["capacity_refused", "EXTENSION_REJECTED", "INVALID_ZIP"].includes(code);

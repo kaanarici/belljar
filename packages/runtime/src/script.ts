@@ -2,6 +2,7 @@
 import { Worker } from "node:worker_threads";
 import {
   type ControlCapability,
+  messageOf,
   type ScriptErrorCode,
   type ScriptResult,
   WIRE_LIMITS,
@@ -185,7 +186,7 @@ function createRpcQueue(
         }
       } catch (err: unknown) {
         if (stopping()) return;
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = messageOf(err);
         const rawCode =
           err && typeof err === "object" && "code" in err && typeof err.code === "string"
             ? err.code
@@ -350,7 +351,7 @@ export async function executeSandboxedScript<T = unknown>(
         },
       });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      const msg = messageOf(error);
       const rawCode =
         error && typeof error === "object" && "code" in error && typeof error.code === "string"
           ? error.code
@@ -426,7 +427,7 @@ function watchWorker<T>(
           "script_completed",
         );
       } catch (err) {
-        const errText = err instanceof Error ? err.message : String(err);
+        const errText = messageOf(err);
         finish(() => makeFailure("runtime_error", errText), errText);
       }
     }
@@ -434,7 +435,7 @@ function watchWorker<T>(
 
   worker.on("error", (err: Error & { code?: string }) => {
     if (stopping()) return;
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = messageOf(err);
     const code = typeof err?.code === "string" ? err.code : undefined;
     finish(() => makeFailure(classifyScriptError(msg, code), msg), msg);
   });

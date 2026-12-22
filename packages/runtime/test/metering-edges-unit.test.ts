@@ -8,7 +8,7 @@ import {
   SemanticError,
   SpendingCapLedger,
 } from "../src/index.ts";
-import { createModelMeter, estimatePromptTokens } from "../src/semantic/metered-model.ts";
+import { estimatePromptTokens, ModelMeter } from "../src/model/meter.ts";
 
 const request: ModelMessage[] = [{ role: "user", content: "summarize the page" }];
 const est = estimatePromptTokens(request);
@@ -41,12 +41,8 @@ for (const [label, ceiling, admitted] of [
   test(`prompt-only pricing with a per-call ceiling ${label} than the prompt cost`, async () => {
     const { seen, model } = provider();
     const ledger = new SpendingCapLedger({ maxMicroUsd: 1_000 });
-    const meter = createModelMeter(
-      "prompt",
-      { ledger, pricing: promptOnly, reserveMaxMicroUsd: ceiling },
-      undefined,
-    );
-    const result = await meter.invoke(model, request).catch((e: unknown) => e);
+    const meter = new ModelMeter({ ledger, pricing: promptOnly, reserveMaxMicroUsd: ceiling });
+    const result = await meter.ask(model, request).catch((e: unknown) => e);
     if (admitted) {
       expect(result).toMatchObject({ reply: "ok", costMicroUsd: est });
       expect(seen.requests).toBe(1);
@@ -61,8 +57,8 @@ for (const [label, ceiling, admitted] of [
   test(`prompt-only pricing with a remaining cap ${label} than the prompt cost`, async () => {
     const { seen, model } = provider();
     const ledger = new SpendingCapLedger({ maxMicroUsd: ceiling });
-    const meter = createModelMeter("prompt", { ledger, pricing: promptOnly }, undefined);
-    const result = await meter.invoke(model, request).catch((e: unknown) => e);
+    const meter = new ModelMeter({ ledger, pricing: promptOnly });
+    const result = await meter.ask(model, request).catch((e: unknown) => e);
     expect(result instanceof BudgetExceededError).toBe(!admitted);
     expect(seen.requests).toBe(admitted ? 1 : 0);
     const { spentMicroUsd, capMicroUsd } = ledger.snapshot();
@@ -90,9 +86,9 @@ test("an abort after dispatch whose reason carries a connect code still settles 
     fetch: fetchImpl,
   });
   const ledger = new SpendingCapLedger({ maxMicroUsd: 1_000_000 });
-  const meter = createModelMeter("abort", { ledger, pricing, reserveMaxMicroUsd: 50_000 }, undefined);
+  const meter = new ModelMeter({ ledger, pricing, reserveMaxMicroUsd: 50_000 });
   const ac = new AbortController();
-  const call = meter.invoke(model, request, ac.signal).catch((e: unknown) => e);
+  const call = meter.ask(model, request, { signal: ac.signal }).catch((e: unknown) => e);
   await received.promise;
   ac.abort(connectError());
   const error = await call;
@@ -111,8 +107,8 @@ test("a true connect refusal without any abort is still unbilled", async () => {
     fetch: fetchImpl,
   });
   const ledger = new SpendingCapLedger({ maxMicroUsd: 1_000_000 });
-  const meter = createModelMeter("refused", { ledger, pricing, reserveMaxMicroUsd: 50_000 }, undefined);
-  const error = await meter.invoke(model, request).catch((e: unknown) => e);
+  const meter = new ModelMeter({ ledger, pricing, reserveMaxMicroUsd: 50_000 });
+  const error = await meter.ask(model, request).catch((e: unknown) => e);
   expect((error as SemanticError).code).toBe("model_unavailable");
   expect((error as SemanticError).billing).toBeUndefined();
   expect(ledger.snapshot()).toMatchObject({ spentMicroUsd: 0, reservedMicroUsd: 0 });

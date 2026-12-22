@@ -3,7 +3,7 @@
 // whichever tab comes to the front meanwhile.
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { formatEgressRefusedMessage, ignored } from "@belljar/contracts";
+import { formatEgressRefusedMessage, ignored, messageOf } from "@belljar/contracts";
 import type { QuietCdpClient } from "./cdp.ts";
 import { parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
 import type { RequestLog } from "./request-log.ts";
@@ -31,7 +31,7 @@ const failed = (detail: string): Ending => ({ outcome: "action_failed", detail }
 /** It may have arrived anyway. */
 const unknown = (what: string, error: unknown): Ending => ({
   outcome: "action_unknown_after_dispatch",
-  detail: `${what}: ${error instanceof Error ? error.message : String(error)}`,
+  detail: `${what}: ${messageOf(error)}`,
 });
 
 export async function navigate(
@@ -117,12 +117,15 @@ async function go(
       return { finalUrl, outcome: "source_blocked", detail };
     }
     const httpStatus = tab.status;
-    const { items } = log.receipts.since(cursor);
-    // Not the site's own answer, but the proxy's about a site it could not reach.
-    if (items.some((one) => one.blockedReason && one.origin === origin && one.status === httpStatus))
-      return { ...whyNot("upstream_error", origin, items, broker.hasUpstreamProxy), finalUrl, httpStatus };
-    const isBlocked = httpStatus === 403 || httpStatus === 429;
-    return { finalUrl, httpStatus, outcome: isBlocked ? "source_blocked" : "ok" };
+    // The proxy writes the page itself when it did not let the request out, or found nobody there.
+    const { blockedReason } =
+      log.receipts
+        .since(cursor)
+        .items.findLast((one) => one.blockedReason && one.origin === origin && one.status === httpStatus) ??
+      {};
+    const isBlocked = blockedReason !== undefined || httpStatus === 403 || httpStatus === 429;
+    const outcome = isBlocked ? "source_blocked" : "ok";
+    return { finalUrl, httpStatus, outcome, detail: blockedReason };
   } catch (error) {
     if (tab.refusedRedirect) return refused(tab.refusedRedirect);
     if (signal?.aborted) {

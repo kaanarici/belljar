@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // `belljar open`: one page in a browser that is gone afterwards.
+import { messageOf } from "@belljar/contracts";
 import { createBrowser, EgressRefusedError } from "@belljar/sdk";
 import { parseAllow } from "./allow.ts";
-import { CliError, type Command, EXIT_ERROR, flag, messageOf, option, repeated } from "./command.ts";
+import { CliError, type Command, EXIT_ERROR, flag, option, repeated } from "./command.ts";
 import { looksFrom, STEALTH_OPTIONS } from "./looks.ts";
 
 const DEFAULT_TIMEOUT_MS = 15_000;

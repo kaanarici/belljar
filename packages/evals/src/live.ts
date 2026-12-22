@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import type { HandoffDetection, SnapshotNode } from "@belljar/contracts";
+import { messageOf } from "@belljar/contracts";
 import { type BelljarBrowser, type BrowserSession, createBrowser } from "@belljar/sdk";
-import { closeAndFindLeaks, message } from "./torture.ts";
+import { closeAndFindLeaks } from "./torture.ts";
 
 export type LiveCohort = "direct" | "isp" | "residential";
 
@@ -75,7 +77,7 @@ export function classifyVisit({ error, httpStatus = 0, title, text, handoff }: V
 
 /** Proxy URLs and exit addresses never reach a report. */
 export const redactLiveError = (error: unknown) =>
-  message(error)
+  messageOf(error)
     .replace(/\w+:\/\/[^@\s]+@\S+/g, "[proxy]")
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, "[ip]")
     .slice(0, 240);

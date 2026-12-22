@@ -7,6 +7,7 @@ import {
   formatGenerationEtag,
   HTTP_V1_ROUTES,
   isProcessAlive,
+  messageOf,
   sha256Hex,
 } from "@belljar/contracts";
 
@@ -25,7 +26,6 @@ import {
   EXIT_UNKNOWN,
   endOf,
   type Flags,
-  messageOf,
   type Options,
 } from "./command.ts";
 import { LocalDaemon, remoteServer } from "./local-daemon.ts";
