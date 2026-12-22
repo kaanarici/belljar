@@ -57,11 +57,13 @@ export interface PageSnapshot {
   snapshotMs: number;
   capturedAtMs: number;
   cursor?: number;
+  /** The page or token limit left part of the page out. */
   truncated?: boolean;
   searchMatch?: {
     readonly matchText: string;
     readonly totalLines: number;
     readonly matchedLines: number;
+    readonly truncated: boolean;
   };
   provenance?: {
     readonly origin: string;
@@ -74,6 +76,7 @@ export interface PageSnapshot {
 }
 
 export interface SnapshotOptions {
+  /** Nodes to read: 500 by default, up to 10,000. With `query` the default is 10,000. */
   maxNodes?: number;
   maxTextLength?: number;
   includeText?: boolean;
@@ -108,6 +111,8 @@ export type ActionRefusalReason =
   | "idempotency_conflict"
   | "idempotency_ledger_full"
   | "unsupported_op"
+  /** A `press` named a key no keyboard has; nothing was pressed. */
+  | "unknown_key"
   | "expect_unmet"
   | "server_rejected"
   | "hook_denied"
@@ -171,6 +176,8 @@ export interface ActionEvidence {
   domMutated?: boolean;
   focusChanged?: boolean;
   requestMatched?: ObservedActionRequest;
+  /** The input itself raised a native dialog; the receipt's `dialogs` says which. */
+  dialogRaised?: boolean;
   serverRejected?: ObservedActionRequest;
   expectMiss?: {
     expected: string;

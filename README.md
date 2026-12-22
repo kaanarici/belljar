@@ -80,7 +80,10 @@ console.log(receipt.effect);
 
 - `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses.
 - `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which you can pass as an action `target`.
+- One snapshot reads 500 nodes. When the page goes on, the snapshot has `truncated: true` and its last line says so. `browse snapshot --search "text"`, `session.searchSnapshot("text")` and MCP `search` look through up to 10,000 nodes.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
+- `goto()` waits up to 30 s for a page on every client; `timeoutMs` changes that. A page that takes longer returns the outcome `action_unknown_after_dispatch` with "navigation timed out after 30 s", so check `receipt.outcome`. A site the session may not reach throws.
+- A session closes itself after 5 minutes. Ask for up to 30 with `ttlMs`, `--ttl-ms`, `ttl_ms` in Python or `TTLMs` in Go.
 - To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
 - On Node 24+, install the SDK tarball, or run `bun run build` and import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
 
@@ -111,6 +114,82 @@ console.log(result.status);
 
 `qwen2.5:7b` finished every trial of a click and a three-step form on a 4-core server without a GPU, in 15 to 42 s each. A 3B model managed single clicks only. A finished run is the model's claim, not proof. Check the destination yourself when the outcome matters.
 
+### One step in plain language
+
+For a single step instead of a whole task, `observe` suggests steps without running them, `do` runs one, and `extract` returns data that matches your JSON schema. They use the same model:
+
+```bash
+export BELLJAR_MODEL_URL=http://localhost:11434/v1 BELLJAR_MODEL=qwen2.5:7b
+bun run belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
+bun run belljar browse observe "the link to the next page"
+bun run belljar browse do "open the next page"
+echo '{"type":"object","properties":{"titles":{"type":"array","items":{"type":"string"}}},"required":["titles"]}' > titles.json
+bun run belljar browse extract "the titles of the first three stories" --schema titles.json
+bun run belljar browse close
+```
+
+From the SDK, save this as `plain.ts` inside the clone and run `bun plain.ts`:
+
+```ts
+import { createBrowser, createOpenAICompatibleModel, semantic } from "@belljar/sdk";
+
+const model = createOpenAICompatibleModel({ baseUrl: "http://localhost:11434/v1", model: "qwen2.5:7b" });
+await using browser = createBrowser();
+await using session = await browser.open({ allow: ["https://news.ycombinator.com"] });
+await session.goto("https://news.ycombinator.com");
+
+const page = semantic(session, model);
+const { receipt } = await page.act("open the next page");
+console.log(receipt.effect);
+const { titles } = await page.extract<{ titles: string[] }>("the titles of the first three stories", {
+  type: "object",
+  properties: { titles: { type: "array", items: { type: "string" } } },
+  required: ["titles"],
+});
+console.log(titles);
+```
+
+The model only proposes a step or data. Belljar checks it against the page and the schema, and refuses what does not fit. It cannot tell whether a title is the right one.
+
+### Stay signed in
+
+A profile keeps a site's cookies and storage, encrypted with your key, so the next session starts signed in. Save this as `signed-in.ts` inside the clone and run `bun signed-in.ts` twice. The first run prints a link where you sign in; the second needs nothing:
+
+```ts
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  createBrowser,
+  EncryptedProfileStore,
+  FileProfileStorage,
+  generateProfileMasterKey,
+} from "@belljar/sdk";
+
+const site = "https://news.ycombinator.com";
+const keyFile = "belljar-profile.key"; // whoever has this file can open the saved login
+if (!existsSync(keyFile)) writeFileSync(keyFile, generateProfileMasterKey(), { mode: 0o600 });
+const store = new EncryptedProfileStore({
+  masterKey: readFileSync(keyFile),
+  storage: new FileProfileStorage("belljar-profiles"),
+});
+const profile = { store, profileId: "me", allowedOrigins: [site] };
+
+await using browser = createBrowser();
+await using session = await browser.open({ allow: [site], principalId: "me", profile });
+if (session.profileVersion === undefined) {
+  await session.goto(`${site}/login`);
+  await session.withHumanControl(async ({ url }) => {
+    console.log(`Sign in at ${url} then press Enter here`);
+    for await (const _ of console) break;
+    return "resume";
+  });
+  await session.saveProfile(store, profile);
+}
+await session.goto(site);
+console.log((await session.snapshot()).tree);
+```
+
+Cookies and storage are saved only for `allowedOrigins`, and a profile opens only for the `principalId` that saved it. When the site signs you out, delete `belljar-profiles` and run it again.
+
 ### What each client can do
 
 | Workflow                           | TypeScript SDK | CLI        | MCP | Python and Go |
@@ -135,6 +214,8 @@ const decision = await session.withHumanControl(async ({ url, expiresAtMs }) =>
 );
 if (decision === "resume") await session.snapshot();
 ```
+
+The person has 5 minutes unless you pass `{ ttlMs }`. The session stays alive for all of it, even when it was opened for less, up to 30 minutes from when it opened. A review that does not fit is refused before the link is made. The same holds for `openLiveView({ mode: "interactive" })`, MCP `browser_yield`, and interactive links from Python and Go.
 
 Belljar pauses agent input before sharing the view and revokes it before resuming. Only continue on an explicit `"resume"`. On cancellation, expiry or a review error the session stays paused on the server: every action is refused with `controller_busy`. Call `withHumanControl()` again to continue, with whatever the person had typed still on the page, or close the session.
 

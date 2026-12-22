@@ -99,7 +99,7 @@ export class ControlState {
   readonly tokenId?: string;
   readonly tokenHash?: string;
   readonly principalId: string;
-  readonly deadlineMs: number;
+  deadlineMs: number;
   readonly cdp: QuietCdpClient;
   /** Every tab session this control attached, keyed by targetId; all keep Fetch/Network custody. */
   readonly tabSessions = new Map<string, string>();

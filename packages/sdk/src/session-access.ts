@@ -20,6 +20,7 @@ export interface SaveSessionProfileOptions {
 
 export interface OpenHandoffEndpointOptions {
   reason?: Contracts.HandoffReason;
+  /** How long the person has (default 5 minutes). The session stays alive for all of it, up to 30 minutes in total. */
   ttlMs?: number;
   profileStore?: EncryptedProfileStore;
   profileId?: string;
@@ -270,6 +271,7 @@ export class SessionAccess {
     let server: HandoffServer;
     let paused = false;
     try {
+      const ttlMs = this.endpoints.extendForReview(options.ttlMs);
       await handoff.pause(reason);
       paused = true;
       server = await createHandoffServer({
@@ -278,7 +280,7 @@ export class SessionAccess {
         generation: this.lease.generation,
         reason,
         profileSaveAvailable: Boolean(options.profileStore && options.profileId),
-        ttlMs: options.ttlMs,
+        ttlMs,
         quality: options.quality,
         maxWidth: options.maxWidth,
         maxHeight: options.maxHeight,

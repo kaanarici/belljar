@@ -16,7 +16,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 from ._generated import (
     CATALOG_ERRORS,
@@ -59,6 +59,31 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
             retryable=False,
             reason=f"redirect_to_{newurl}",
         )
+
+
+class _EarlyReply:
+    """Reads the server's answer when it refuses an upload before all of it was sent."""
+
+    def request(self, *args: Any, **kwargs: Any) -> None:
+        try:
+            super().request(*args, **kwargs)  # type: ignore[misc]
+        except (BrokenPipeError, ConnectionResetError):
+            if self.sock is None:  # type: ignore[attr-defined]
+                raise
+
+
+class _EarlyReplyHandler:
+    def do_open(self, http_class: Any, req: Any, **kwargs: Any) -> Any:
+        connection = type("Connection", (_EarlyReply, http_class), {})
+        return super().do_open(connection, req, **kwargs)  # type: ignore[misc]
+
+
+class _HTTPHandler(_EarlyReplyHandler, urllib.request.HTTPHandler):
+    pass
+
+
+class _HTTPSHandler(_EarlyReplyHandler, urllib.request.HTTPSHandler):
+    pass
 
 
 def is_loopback_host(host: str) -> bool:
@@ -151,7 +176,7 @@ def _raise_http_error(status: int, raw_body: bytes, retry_after_header: str | No
     )
 
 
-DEFAULT_MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
 
 class HttpClient:
@@ -159,7 +184,7 @@ class HttpClient:
         self.origin, self.is_loopback = validate_endpoint_url(
             endpoint, allow_insecure_loopback=allow_insecure_loopback
         )
-        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler(), _HTTPHandler(), _HTTPSHandler()]
         if self.is_loopback:
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
@@ -184,12 +209,16 @@ class HttpClient:
             data = json.dumps(body, separators=(",", ":")).encode("utf-8")
         if headers:
             req_headers.update(headers)
-        req = urllib.request.Request(f"{self.origin}{path}", data=data, headers=req_headers, method=method)
+        with self._open(method, path, data, req_headers, timeout) as res:
+            return res.status, _read_bounded(res, max_bytes=max_bytes), res.headers
+
+    def _open(
+        self, method: str, path: str, data: bytes | BinaryIO | None, headers: dict[str, str], timeout: float
+    ) -> Any:
+        """The open response; any failure or non-2xx reply is raised as ``BelljarHttpError``."""
+        req = urllib.request.Request(f"{self.origin}{path}", data=data, headers=headers, method=method)
         try:
-            with self._opener.open(req, timeout=timeout) as res:
-                status = res.status
-                raw = _read_bounded(res, max_bytes=max_bytes)
-                return status, raw, res.headers
+            return self._opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
             try:
                 raw = _read_bounded(exc)
@@ -206,6 +235,30 @@ class HttpClient:
                 retryable=True,
                 reason=str(exc.reason),
             ) from None
+
+    def download(self, path: str, out: BinaryIO, *, bearer: str) -> None:
+        with self._open("GET", path, None, {"authorization": f"Bearer {bearer}"}, 60.0) as res:
+            expected = res.headers.get("content-length")
+            received = 0
+            while chunk := res.read(1024 * 1024):
+                out.write(chunk)
+                received += len(chunk)
+            if expected is not None and received != int(expected):
+                raise BelljarHttpError(
+                    status=0,
+                    code="network_error",
+                    retryable=True,
+                    reason=f"download stopped after {received} of {expected} bytes",
+                )
+
+    def upload(self, path: str, source: BinaryIO, size: int, *, bearer: str) -> Any:
+        headers = {
+            "authorization": f"Bearer {bearer}",
+            "content-type": "application/octet-stream",
+            "content-length": str(size),
+        }
+        with self._open("POST", path, source, headers, 60.0) as res:
+            return json.loads(_read_bounded(res).decode("utf-8"))
 
     def request_json(
         self,
@@ -562,7 +615,7 @@ class HttpSessionTransport:
         bearer: str | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 60.0,
-        max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+        max_bytes: int = MAX_RESPONSE_BYTES,
     ) -> tuple[int, bytes, Any]:
         self._ensure_open()
         return self._http.request_bytes(
@@ -573,6 +626,14 @@ class HttpSessionTransport:
             timeout=timeout,
             max_bytes=max_bytes,
         )
+
+    def stream_lease_download(self, sub_path: str, out: BinaryIO) -> None:
+        self._ensure_open()
+        self._http.download(self._lease_path(sub_path), out, bearer=self._grant_token)
+
+    def stream_lease_upload(self, sub_path: str, source: BinaryIO, size: int) -> Any:
+        self._ensure_open()
+        return self._http.upload(self._lease_path(sub_path), source, size, bearer=self._grant_token)
 
     def control(
         self,

@@ -57,7 +57,7 @@ export interface StoredGrantRecord {
   readonly principalId: string;
   readonly scope: Contracts.GrantScope;
   readonly capability: Contracts.ControlCapability;
-  readonly expiresAtMs: number;
+  expiresAtMs: number;
   readonly creatorKeyId: string;
   readonly creatorKeyVersion: number;
   readonly compatibility?: Contracts.CdpCompatibilityMode;

@@ -36,6 +36,15 @@ export function isSafeBasename(name: string): boolean {
   );
 }
 
+/**
+ * What to call a saved download: the name the page gave it, or the on-disk id when that name is missing or
+ * could leave the folder it is saved in.
+ */
+export function downloadSaveName(downloads: readonly LeaseDownloadEntry[], filename: string): string {
+  const suggested = downloads.find((entry) => entry.filename === filename)?.suggestedFilename;
+  return suggested && isSafeBasename(suggested) ? suggested : filename;
+}
+
 /** A streamed body passed `limit` bytes; the partial file is already gone. */
 export class FileTooLargeError extends Error {
   readonly code = "payload_too_large" as const;

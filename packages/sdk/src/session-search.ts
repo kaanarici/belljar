@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
+import { MAX_SNAPSHOT_NODES } from "@belljar/contracts";
 import { formatSnapshotTree, scanSnapshot } from "@belljar/runtime";
 
 export interface SearchSnapshotOptions {
@@ -13,6 +14,8 @@ export interface SnapshotSearchMatch {
   matchText: string;
   totalLines: number;
   matchedLines: number;
+  /** The page went on past the node limit, so a missing match may still be on it. */
+  truncated: boolean;
 }
 
 type Snapshotter = (
@@ -39,6 +42,8 @@ export async function searchSnapshot(
       ...scanSnapshot(formatSnapshotTree(snapshot), pattern, context),
     };
   }
-  const snapshot = options.snapshot ?? (await snapshotOf({ diff: false, ...options.snapshotOptions }));
+  const snapshot =
+    options.snapshot ??
+    (await snapshotOf({ diff: false, maxNodes: MAX_SNAPSHOT_NODES, ...options.snapshotOptions }));
   return { snapshotId: snapshot.snapshotId, ...scanSnapshot(formatSnapshotTree(snapshot), pattern, context) };
 }

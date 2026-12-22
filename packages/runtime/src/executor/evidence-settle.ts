@@ -66,6 +66,17 @@ function knownNoopOutcome(ctx: UnannotatedCtx, post: Settle.PostActionReadback):
   );
 }
 
+/**
+ * A dialog raised by the input's own handlers; one the page was going to raise anyway falls outside them.
+ * The handlers must still run after the answer was sent: a dialog that was due opens as they finish.
+ */
+function raisedDialog({ window }: UnannotatedCtx, post: Settle.PostActionReadback): boolean {
+  const dialogs = window.control.dialogEvents?.() ?? [];
+  return (post.inputWindows ?? []).some(([start, end]) =>
+    dialogs.some((d) => d.openedAtMs >= start && d.timestampMs < end),
+  );
+}
+
 async function isKnownNoopAfterWindow(
   ctx: UnannotatedCtx,
   post: Settle.PostActionReadback,
@@ -114,7 +125,8 @@ async function finalizeUnannotatedTerminal(
     ...(fused?.expression ? { snapshotExpression: fused.expression } : {}),
     t0,
   });
-  if (!hasPossibleHandler) return knownNoopOutcome(ctx, post);
+  const dialogRaised = raisedDialog(ctx, post);
+  if (!hasPossibleHandler && !dialogRaised) return knownNoopOutcome(ctx, post);
 
   const finalNet = inspectNetwork(window, preOrigin, causalScope);
   if (finalNet.failed.length > 0 && !navTracker?.detected) {
@@ -150,13 +162,15 @@ async function finalizeUnannotatedTerminal(
     urlChanged: causalUrlChanged,
   });
   const positive =
+    dialogRaised ||
     causalUrlChanged ||
     checkedFlipped ||
     valueChanged ||
     Boolean(post.persistentDomChanged) ||
     (focusChanged && (step.op === "press" || pre.targetEditable));
   if (positive) {
-    return finalizeResult("confirmed", evidence, post, result, fused, {
+    const shown = dialogRaised ? { ...evidence, dialogRaised } : evidence;
+    return finalizeResult("confirmed", shown, post, result, fused, {
       settleEnabled,
       expectationPresent: false,
       t0,

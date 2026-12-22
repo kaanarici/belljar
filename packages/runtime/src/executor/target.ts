@@ -251,7 +251,9 @@ export function resolveQueryTarget(
   if (!only) {
     throw new ActionRefusalError(
       "target_not_found",
-      `no node in snapshot ${snapshot.snapshotId} matches ${describeTarget(query)}`,
+      `no node in snapshot ${snapshot.snapshotId} matches ${describeTarget(query)}${
+        snapshot.truncated ? "; that snapshot was cut, so take one with a query or a larger maxNodes" : ""
+      }`,
     );
   }
   if (chosen.length > 1) {

@@ -10,7 +10,8 @@ import (
 	"strings"
 )
 
-const DefaultMaxDownloadBytes = 64 * 1024 * 1024
+// MaxUploadBytes is the largest file one upload may send.
+const MaxUploadBytes = 100 * 1024 * 1024
 
 func detectImageFormat(data []byte) (string, string) {
 	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}

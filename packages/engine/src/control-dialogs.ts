@@ -44,6 +44,7 @@ export function installDialogHandler(ctx: DialogState): void {
 }
 
 async function answerDialog(ctx: DialogState, sid: string, params: Record<string, unknown>): Promise<void> {
+  const openedAtMs = Date.now();
   const rawType = String(params.type ?? "alert");
   const type: Contracts.JavaScriptDialogType = DIALOG_TYPES.has(rawType)
     ? (rawType as Contracts.JavaScriptDialogType)
@@ -76,6 +77,8 @@ async function answerDialog(ctx: DialogState, sid: string, params: Record<string
   if (ctx.closed) return;
   const promptText =
     decision.accept && type === "prompt" ? (decision.promptText ?? info.defaultPrompt ?? "") : undefined;
+  // Before the answer leaves: the page only runs on after it arrives.
+  const timestampMs = Date.now();
   try {
     await ctx.cdp.send(
       "Page.handleJavaScriptDialog",
@@ -88,7 +91,8 @@ async function answerDialog(ctx: DialogState, sid: string, params: Record<string
   ctx.dialogEvents.push({
     ...info,
     handledAction: decision.accept ? "accepted" : "dismissed",
-    timestampMs: Date.now(),
+    openedAtMs,
+    timestampMs,
   });
   if (ctx.dialogEvents.length > MAX_DIALOG_EVENTS) ctx.dialogEvents.shift();
 }

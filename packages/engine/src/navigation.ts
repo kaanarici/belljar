@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
-import { formatEgressRefusedMessage } from "@belljar/contracts";
+import { DEFAULT_NAVIGATION_TIMEOUT_MS, formatEgressRefusedMessage } from "@belljar/contracts";
 import type { ControlState, TabTicket } from "./control-state.ts";
 import { parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
 
@@ -37,6 +37,7 @@ interface NavigationAttempt {
 }
 
 const aborted = () => Object.assign(new Error("navigation_aborted"), { code: "aborted" });
+const isTimeout = (error: unknown) => /timed out/i.test(message(error));
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 export async function navigate(
@@ -65,7 +66,10 @@ export async function navigate(
   if (!ctx.isCurrent(startTab))
     return recordNavFailure(ctx, attempt, "action_failed", "tab_switched_before_dispatch");
 
-  const timeoutMs = Math.min(options.timeoutMs ?? 15_000, Math.max(1, ctx.deadlineMs - Date.now()));
+  const timeoutMs = Math.min(
+    options.timeoutMs ?? DEFAULT_NAVIGATION_TIMEOUT_MS,
+    Math.max(1, ctx.deadlineMs - Date.now()),
+  );
   const waitUntil = options.waitUntil ?? "load";
   const eventName =
     waitUntil === "domcontentloaded"
@@ -96,6 +100,14 @@ export async function navigate(
       .catch(() => debuglog("belljar")("navigation: Could not stop loading"));
   };
 
+  const timedOut = (note = "") =>
+    recordNavFailure(
+      ctx,
+      attempt,
+      "action_unknown_after_dispatch",
+      `navigation timed out after ${Math.round(timeoutMs / 100) / 10} s${note}`,
+    );
+
   let nav: { frameId: string; errorText?: string };
   try {
     nav = await ctx.cdp.send<{ frameId: string; errorText?: string }>(
@@ -107,6 +119,7 @@ export async function navigate(
   } catch (error) {
     settle();
     if (options.signal?.aborted) await stopLoading();
+    else if (!ctx.cdp.isClosed && isTimeout(error)) return timedOut();
     const detail = options.signal?.aborted ? "navigation_aborted" : "control_broken_after_dispatch";
     return recordNavFailure(ctx, attempt, "action_unknown_after_dispatch", `${detail}: ${message(error)}`);
   }
@@ -133,6 +146,7 @@ export async function navigate(
       const detail = `control_broken_after_dispatch: ${message(error)}`;
       return recordNavFailure(ctx, attempt, "action_unknown_after_dispatch", detail);
     }
+    if (isTimeout(error)) return timedOut(" (the page opened but did not finish loading)");
     throw error;
   } finally {
     options.signal?.removeEventListener("abort", onExternalAbort);

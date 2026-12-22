@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { ActionRefusalError } from "@belljar/contracts";
 
 /** CDP `Input.dispatchKeyEvent` modifier bit for Shift (Alt=1, Ctrl=2, Meta=4, Shift=8). */
 export const CDP_MODIFIER_SHIFT = 8;
@@ -78,9 +79,9 @@ for (const [plain, shifted, code, keyCode] of [
   US_QWERTY_CHARS[shifted] = printable(shifted, code, keyCode, plain);
 }
 
+/** Refuses a name no keyboard has (`unknown_key`), so a typo is never reported as pressed. */
 export function resolveKeyDescriptor(rawKey: string): KeyDescriptor {
-  const named = NAMED_KEYS[rawKey];
-  if (named) return named;
+  if (Object.hasOwn(NAMED_KEYS, rawKey)) return NAMED_KEYS[rawKey] as KeyDescriptor;
 
   const mapped = US_QWERTY_CHARS[rawKey];
   if (mapped) return mapped;
@@ -106,5 +107,8 @@ export function resolveKeyDescriptor(rawKey: string): KeyDescriptor {
     };
   }
 
-  return { key: rawKey, code: rawKey, keyCode: 0, shift: false };
+  throw new ActionRefusalError(
+    "unknown_key",
+    `Unknown key ${JSON.stringify(rawKey)}: use one character, or a name such as Enter, Tab, Escape, Backspace, ArrowDown, PageDown, Home or F5`,
+  );
 }

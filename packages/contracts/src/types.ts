@@ -206,8 +206,12 @@ export interface RetirementReceipt {
   trace?: FlightTrace;
 }
 
+/** How long every client waits for a page to load unless told otherwise. */
+export const DEFAULT_NAVIGATION_TIMEOUT_MS = 30_000;
+
 export interface NavigateOptions {
   waitUntil?: "commit" | "domcontentloaded" | "load";
+  /** Default 30 s. A page that takes longer returns `action_unknown_after_dispatch`, not an error. */
   timeoutMs?: number;
   /**
    * When true (default in SDK `session.goto`), throws `EgressRefusedError` if the navigation is
@@ -294,6 +298,11 @@ export interface LeaseProvider {
     options: IssueControlTokenOptions,
   ): ScopedControlToken;
   revokeControlToken?(leaseId: string, tokenIdOrHash: string): boolean;
+  /**
+   * Keeps the lease alive until `untilMs` so a person's review is not cut off; returns the lease's deadline.
+   * Throws `ReviewTooLongError` when the lease would last longer than `maxTtlMs` (30 minutes) in total.
+   */
+  extendForReview?(leaseId: string, generation: number, untilMs: number, maxTtlMs?: number): number;
   /**
    * Revokes lease tokens, control handles, and egress broker/kernel gate binding
    * without releasing the admission slot or waiting for VM/process reap.

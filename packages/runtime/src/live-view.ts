@@ -205,7 +205,8 @@ async function handlePersonPost(
     id: recheck.record.tokenId,
     turn: liveInputTurn(raw),
   }).catch((error: unknown) => (error instanceof ActionRefusalError ? error.reason : "input_failed"));
-  if (typeof sent === "string") return json(res, 409, { error: "input_failed", reason: sent });
+  if (typeof sent === "string")
+    return json(res, sent === "unknown_key" ? 400 : 409, { error: "input_failed", reason: sent });
   json(res, 200, { ok: true, turn: sent.turn, humanInteractionSeq: options.onHumanInput?.() ?? 0 });
   return;
 }
@@ -383,12 +384,13 @@ export async function createLiveViewServer(options: LiveViewServerOptions): Prom
   unsubscribeControlClose = handle.onClose(() => {
     void closeInternal();
   });
-  deadlineTimer = setTimeout(
-    () => {
-      void closeInternal();
-    },
-    Math.max(1, options.lease.deadlineMs - Date.now()),
-  );
+  // A review can extend the lease while the viewer is open, so read the deadline again when it comes.
+  const armDeadline = () => {
+    const leftMs = options.lease.deadlineMs - Date.now();
+    if (leftMs <= 0) void closeInternal();
+    else deadlineTimer = setTimeout(armDeadline, leftMs);
+  };
+  armDeadline();
 
   return {
     leaseId: options.lease.leaseId,

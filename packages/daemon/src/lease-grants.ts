@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { canonicalWireJson, HTTP_V1_ROUTES, isLoopbackHost } from "@belljar/contracts";
+import {
+  canonicalWireJson,
+  HTTP_V1_ROUTES,
+  isLoopbackHost,
+  ReviewTooLongError,
+  WIRE_LIMITS,
+} from "@belljar/contracts";
 import { capabilityExceeds, minCapability, type StoredGrantRecord } from "./actor-policy.ts";
 import * as Lease from "./lease-model.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -68,6 +74,29 @@ function buildLoopbackTicket(
     discoveryUrl: `${publicOrigin}${HTTP_V1_ROUTES.leaseCdpBase(leaseId)}${qs}`,
     wsUrl: `${wsOrigin}${HTTP_V1_ROUTES.leaseCdpWs(leaseId)}${qs}`,
   };
+}
+
+/** Keeps the lease alive for the whole review; refuses one that would outlast the longest session. */
+function extendForReview(ctx: Lease.LeaseContext, managed: Lease.ManagedLease, untilMs: number): void {
+  const { acquired, leaseId, maxTtlMs, readyLease } = managed;
+  const before = acquired.deadlineMs;
+  if (untilMs <= before) return;
+  let deadlineMs: number | undefined;
+  try {
+    deadlineMs = ctx.backend.provider.extendForReview?.(
+      leaseId,
+      ctx.generationOf(managed),
+      untilMs,
+      maxTtlMs,
+    );
+  } catch (error) {
+    if (error instanceof ReviewTooLongError) throw new DaemonHttpError(400, "bad_request", error.reason);
+    throw error;
+  }
+  if (deadlineMs === undefined) return;
+  acquired.deadlineMs = deadlineMs;
+  if (readyLease) readyLease.deadlineMs = deadlineMs;
+  ctx.auth.extendLeaseGrants(leaseId, before, deadlineMs);
 }
 
 const failedOnce = new Set<string>();
@@ -152,8 +181,10 @@ function handleIssue(
 
   const now = Date.now();
   Lease.pruneExpiredLeaseGrants(managed, auth, now);
+  const ttlMs = request.ttlMs ?? (liveMode === "interactive" ? WIRE_LIMITS.DEFAULT_REVIEW_MS : undefined);
+  if (liveMode === "interactive" && ttlMs) extendForReview(ctx, managed, now + ttlMs);
   const maxExpiry = Math.min(managed.acquired.deadlineMs, grant.expiresAtMs);
-  const expiresAtMs = request.ttlMs ? Math.min(maxExpiry, now + request.ttlMs) : maxExpiry;
+  const expiresAtMs = ttlMs ? Math.min(maxExpiry, now + ttlMs) : maxExpiry;
   const issuedCapability: Contracts.ControlCapability =
     request.scope === "cdp_observer" || liveMode === "watch"
       ? "read"

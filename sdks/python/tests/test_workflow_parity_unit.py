@@ -7,9 +7,12 @@ import hashlib
 import http.server
 import io
 import json
+import os
+import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 from collections.abc import Callable
 from typing import Any
 
@@ -330,19 +333,19 @@ class WorkflowParityUnitTest(unittest.TestCase):
         blob_sha = hashlib.sha256(raw_blob).hexdigest()
 
         def handle(req: http.server.BaseHTTPRequestHandler) -> None:
-            if req.command == "POST" and req.path == "/v1/leases/lease-1/uploads":
-                body = req._parsed_body  # type: ignore[attr-defined]
-                if body["filename"] == "../bad":
+            if req.command == "POST" and req.path.startswith("/v1/leases/lease-1/uploads?"):
+                filename = urllib.parse.parse_qs(urllib.parse.urlsplit(req.path).query)["filename"][0]
+                if filename == "../bad":
                     _send_json(req, 400, {"error": {"code": "bad_request", "reason": "invalid_filename"}})
                     return
-                decoded = base64.b64decode(body["contentBase64"], validate=True)
+                decoded = req._parsed_body  # type: ignore[attr-defined]
                 _send_json(
                     req,
                     201,
                     {
                         "uploadId": "up-1",
-                        "filename": body["filename"],
-                        "path": f"/tmp/lease/uploads/{body['filename']}",
+                        "filename": filename,
+                        "path": f"/tmp/lease/uploads/{filename}",
                         "bytes": len(decoded),
                         "sha256": hashlib.sha256(decoded).hexdigest(),
                     },
@@ -406,10 +409,13 @@ class WorkflowParityUnitTest(unittest.TestCase):
             got = sess.download("report final.bin")
             self.assertEqual(got, raw_blob)
 
-            with self.assertRaises(BelljarHttpError) as too_big:
-                sess.download("report final.bin", max_bytes=16)
-            self.assertEqual(too_big.exception.status, 413)
-            self.assertEqual(too_big.exception.code, "payload_too_large")
+            with tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "report.bin")
+                sess.download_to("report final.bin", path)
+                with open(path, "rb") as saved:
+                    self.assertEqual(saved.read(), raw_blob)
+                with self.assertRaises(FileExistsError):
+                    sess.download_to("report final.bin", path)
 
             with self.assertRaises(BelljarHttpError) as bad_dl:
                 sess.download("a/b")

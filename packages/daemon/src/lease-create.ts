@@ -258,6 +258,7 @@ export class LeaseCreator {
       credentialId: actor.keyId,
       creatorKeyVersion: actor.keyVersion,
       capabilityCeiling: actor.capabilityCeiling,
+      maxTtlMs: actor.maxTtlMs,
       acquired: acquireResult,
       renderProfile: prepared.renderProfile,
       ...(prepared.resolvedPersona ? { persona: prepared.resolvedPersona } : {}),

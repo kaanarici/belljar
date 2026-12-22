@@ -3,11 +3,13 @@
 package belljar
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -187,29 +189,70 @@ func (s *BrowserSession) ListDownloads(ctx context.Context) ([]DownloadEntry, er
 	return envelope.Downloads, nil
 }
 
+// Download returns the whole file; DownloadTo streams a large one.
 func (s *BrowserSession) Download(ctx context.Context, filename string) ([]byte, error) {
-	return s.DownloadWithLimit(ctx, filename, DefaultMaxDownloadBytes)
-}
-
-func (s *BrowserSession) DownloadWithLimit(ctx context.Context, filename string, maxBytes int) ([]byte, error) {
-	_, raw, _, err := s.Transport.RequestLeaseBytes(ctx, http.MethodGet, "/downloads/"+url.PathEscape(filename), RequestOptions{
-		Timeout:  60 * time.Second,
-		MaxBytes: maxBytes,
-	})
-	if err != nil {
+	var out bytes.Buffer
+	if err := s.DownloadTo(ctx, filename, &out); err != nil {
 		return nil, err
 	}
-	return raw, nil
+	return out.Bytes(), nil
 }
 
-func (s *BrowserSession) Upload(ctx context.Context, filename string, data []byte) (UploadReceipt, error) {
-	encoded := base64.StdEncoding.EncodeToString(data)
-	_, respData, _, err := s.Transport.RequestLeaseJSON(ctx, http.MethodPost, "/uploads", RequestOptions{
-		Body: map[string]any{
-			"filename":      filename,
-			"contentBase64": encoded,
-		},
-		Timeout: 60 * time.Second,
+// DownloadTo streams a download into out. It lasts as long as ctx allows.
+func (s *BrowserSession) DownloadTo(ctx context.Context, filename string, out io.Writer) error {
+	_, _, _, err := s.Transport.RequestLeaseBytes(ctx, http.MethodGet, "/downloads/"+url.PathEscape(filename), RequestOptions{
+		Timeout: noTimeout,
+		Out:     out,
+	})
+	return err
+}
+
+type uploadLimit struct {
+	io.Reader
+	filename string
+	sent     int64
+}
+
+func (u *uploadLimit) Read(p []byte) (int, error) {
+	n, err := u.Reader.Read(p)
+	u.sent += int64(n)
+	if u.sent > MaxUploadBytes {
+		return 0, uploadTooLarge(u.filename, "more than 100 MiB")
+	}
+	return n, err
+}
+
+func uploadTooLarge(filename, size string) error {
+	return &HTTPError{
+		Status: http.StatusRequestEntityTooLarge,
+		Code:   "payload_too_large",
+		Reason: fmt.Sprintf("%s is %s (limit %d)", filename, size, MaxUploadBytes),
+	}
+}
+
+// Upload streams up to 100 MiB from content (an open file, or bytes.NewReader for data in memory) and lasts
+// as long as ctx allows.
+func (s *BrowserSession) Upload(ctx context.Context, filename string, content io.Reader) (UploadReceipt, error) {
+	size := int64(-1)
+	if seeker, ok := content.(io.Seeker); ok {
+		if start, err := seeker.Seek(0, io.SeekCurrent); err == nil {
+			end, err := seeker.Seek(0, io.SeekEnd)
+			if err != nil {
+				return UploadReceipt{}, err
+			}
+			if _, err := seeker.Seek(start, io.SeekStart); err != nil {
+				return UploadReceipt{}, err
+			}
+			size = end - start
+		}
+	}
+	if size > MaxUploadBytes {
+		return UploadReceipt{}, uploadTooLarge(filename, fmt.Sprintf("%d bytes", size))
+	}
+	_, respData, _, err := s.Transport.RequestLeaseJSON(ctx, http.MethodPost, "/uploads?filename="+url.QueryEscape(filename), RequestOptions{
+		Stream:     &uploadLimit{Reader: content, filename: filename},
+		StreamSize: size,
+		Timeout:    noTimeout,
 	}, false)
 	if err != nil {
 		return UploadReceipt{}, err

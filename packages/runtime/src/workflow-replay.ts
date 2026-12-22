@@ -12,7 +12,7 @@ const ABORT: Workflow.DriftDecision = { action: "abort" };
 const PRE_DISPATCH_REFUSALS = new Set(
   (
     "stale_snapshot ambiguous_ref node_detached target_not_found target_disabled target_invisible " +
-    "target_unstable target_occluded human_activity_yield unsupported_op hook_denied controller_busy " +
+    "target_unstable target_occluded human_activity_yield unsupported_op unknown_key hook_denied controller_busy " +
     "secret_origin_refused upload_path_refused"
   ).split(" "),
 );
