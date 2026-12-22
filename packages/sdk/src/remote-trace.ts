@@ -5,24 +5,22 @@ import { debuglog } from "node:util";
 import {
   CatalogOpError,
   ControlAuthError,
-  LeaseExpiredError,
-  StaleGenerationError,
-  saveAtomically,
-  sha256Hex,
-} from "@belljar/contracts";
-import {
   decodeTracePubKeyHeader,
   isTraceRefusal,
   isValidTraceId,
+  LeaseExpiredError,
   type ListLeaseTracesReply,
   MAX_TRACE_BYTES,
+  StaleGenerationError,
   type StartLeaseTraceReply,
   type StartLeaseTraceRequest,
   type StopLeaseTraceReply,
+  saveAtomically,
+  sha256Hex,
   TRACE_PUBKEY_HEADER,
   TRACE_SHA256_HEADER,
   TraceRefusedError,
-} from "@belljar/contracts/traces";
+} from "@belljar/contracts";
 import {
   parseAndVerifyTrace,
   type SessionTraceHandle,

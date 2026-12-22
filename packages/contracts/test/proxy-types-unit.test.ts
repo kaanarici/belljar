@@ -99,7 +99,7 @@ describe("@belljar/contracts/proxy decoders", () => {
 
   test("a rotate request names its next proxy, or null for direct", () => {
     expect(decodeRotateProxyRequest({ proxy: null })).toEqual({ ok: true, value: { proxy: null } });
-    expect(decodeRotateProxyRequest({})).toEqual({ ok: false, reason: "proxy_required" });
+    expect(decodeRotateProxyRequest({})).toEqual({ ok: false, reason: "invalid_proxy" });
     expect(decodeRotateProxyRequest({ proxy: null, extra: 1 })).toEqual({
       ok: false,
       reason: "unknown_field:extra",

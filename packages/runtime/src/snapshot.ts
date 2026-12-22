@@ -3,9 +3,9 @@ import {
   attachSnapshotHelpers,
   type BrowserControl,
   type PageSnapshot,
-  type SnapshotCatalogResult,
   type SnapshotNode,
   type SnapshotOptions,
+  type SnapshotProvenanceSummary,
 } from "@belljar/contracts";
 import {
   buildSnapshotExpression,
@@ -357,22 +357,13 @@ export function searchSnapshot(
   return scanSnapshot(snapshotText, pattern, options).matchText;
 }
 
-/** The catalog wire form of a snapshot (also returned when control comes back from a handoff). */
-export function toSnapshotWire(snap: PageSnapshot, cursor: number): SnapshotCatalogResult {
+/** Where a snapshot came from, in numbers. */
+export function describeSource({ url, nodes }: PageSnapshot): SnapshotProvenanceSummary {
+  const list = Object.values(nodes);
   return {
-    snapshotId: snap.snapshotId,
-    url: snap.url,
-    title: snap.title,
-    tree: snap.tree,
-    nodes: snap.nodes,
-    nodeCount: snap.nodeCount,
-    interactiveCount: snap.interactiveCount,
-    diffMode: snap.diffMode,
-    estimatedTokens: snap.estimatedTokens,
-    savedTokens: snap.savedTokens,
-    webMcpTools: snap.webMcpTools,
-    snapshotMs: snap.snapshotMs,
-    capturedAtMs: snap.capturedAtMs,
-    cursor,
+    origin: URL.parse(url)?.origin ?? "",
+    frameCount: new Set(list.flatMap(({ framePath }) => framePath?.join("/") || [])).size,
+    linkCount: list.filter((node) => node.href).length,
+    refCount: list.length,
   };
 }

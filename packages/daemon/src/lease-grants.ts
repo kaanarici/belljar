@@ -245,7 +245,7 @@ export async function handleControl(ctx: Lease.LeaseContext, params: ControlPara
         reply: {
           grant: replayed,
           meta: managed.opLane.buildMetaDelta(managed.runtime),
-          secretsSupported: Boolean(ctx.backend.leaseSecrets),
+          secretsSupported: Boolean(ctx.backend.leaseVault),
         },
       };
     }
@@ -267,7 +267,7 @@ export async function handleControl(ctx: Lease.LeaseContext, params: ControlPara
       reply: {
         grant: sessionGrant,
         meta: managed.opLane.buildMetaDelta(managed.runtime),
-        secretsSupported: Boolean(ctx.backend.leaseSecrets),
+        secretsSupported: Boolean(ctx.backend.leaseVault),
       },
     };
   }

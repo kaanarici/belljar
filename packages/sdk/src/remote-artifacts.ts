@@ -6,12 +6,14 @@ import type * as Contracts from "@belljar/contracts";
 import {
   HTTP_V1_ROUTES,
   isSafeBasename,
+  isValidTraceId,
   isValidWorkspaceId,
+  type ListLeaseTracesReply,
   saveAtomically,
   sha256Hex,
+  TRACE_V1_ROUTES,
   WIRE_LIMITS,
 } from "@belljar/contracts";
-import { isValidTraceId, type ListLeaseTracesReply, TRACE_V1_ROUTES } from "@belljar/contracts/traces";
 import { RemoteHttpError } from "./remote-control.ts";
 import {
   type DownloadedLeaseTrace,

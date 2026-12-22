@@ -6,13 +6,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  AccessAuditLog,
-  type AccessAuditRecord,
-  CATALOG_VERSION,
-  CATALOG_VERSION_HEADER,
-  formatGenerationEtag,
-} from "@belljar/contracts";
+import { AccessAuditLog, type AccessAuditRecord, formatGenerationEtag } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
 import { createFleetRouterServer } from "@belljar/fleet";
 import { createBrowser } from "@belljar/sdk";
@@ -220,7 +214,6 @@ describe("I06 access_matrix & I09 changed_page: daemon + FleetRouter + real Chro
             authorization: `Bearer ${readGrant.token}`,
             "content-type": "application/json",
             "if-match": formatGenerationEtag(sA.lease.generation),
-            [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
           },
           body: JSON.stringify({ op: "goto", args: { url: `${mainSite.origin}/after-nav` } }),
         });
@@ -232,7 +225,6 @@ describe("I06 access_matrix & I09 changed_page: daemon + FleetRouter + real Chro
             authorization: `Bearer ${readGrant.token}`,
             "content-type": "application/json",
             "if-match": formatGenerationEtag(sA.lease.generation),
-            [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
           },
           body: JSON.stringify({ op: "snapshot", args: { interactive: true } }),
         });
@@ -244,7 +236,6 @@ describe("I06 access_matrix & I09 changed_page: daemon + FleetRouter + real Chro
             authorization: `Bearer ${readGrant.token}`,
             "content-type": "application/json",
             "if-match": formatGenerationEtag(sA.lease.generation),
-            [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
           },
           body: JSON.stringify({ op: "watch", args: { after: 0, waitMs: 0 } }),
         });
@@ -258,7 +249,6 @@ describe("I06 access_matrix & I09 changed_page: daemon + FleetRouter + real Chro
             authorization: `Bearer ${readGrant.token}`,
             "content-type": "application/json",
             "if-match": formatGenerationEtag(sA.lease.generation),
-            [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
           },
           body: JSON.stringify({ op: "snapshot", args: {} }),
         });
@@ -281,7 +271,6 @@ describe("I06 access_matrix & I09 changed_page: daemon + FleetRouter + real Chro
             authorization: `Bearer ${expiredGrant.token}`,
             "content-type": "application/json",
             "if-match": formatGenerationEtag(sA.lease.generation),
-            [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
           },
           body: JSON.stringify({ op: "snapshot", args: {} }),
         });
@@ -301,7 +290,6 @@ describe("I06 access_matrix & I09 changed_page: daemon + FleetRouter + real Chro
             origin: "https://evil.example",
             "content-type": "application/json",
             "if-match": formatGenerationEtag(sA.lease.generation),
-            [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
           },
           body: JSON.stringify({ op: "snapshot", args: {} }),
         });
@@ -316,7 +304,6 @@ describe("I06 access_matrix & I09 changed_page: daemon + FleetRouter + real Chro
               origin: "https://evil.example",
               "content-type": "application/json",
               "if-match": formatGenerationEtag(sRouterA.lease.generation),
-              [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
             },
             body: JSON.stringify({ op: "snapshot", args: {} }),
           },

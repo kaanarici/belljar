@@ -11,6 +11,7 @@ import {
   type GraduatedReadPredicate,
   type GraduatedReadStep,
   type GraduatedReadStepResult,
+  isPlainObject,
   type SessionCookieState,
   sealGraduatedReadPlan,
   summarizeGraduatedReadPlan,
@@ -152,7 +153,7 @@ function resolvePath(value: unknown, path: string): unknown {
   let at = value;
   for (const seg of path.split(".")) {
     if (Array.isArray(at) && /^\d+$/.test(seg) && Number(seg) < at.length) at = at[Number(seg)];
-    else if (Workflow.isRecord(at) && Object.hasOwn(at, seg)) at = at[seg];
+    else if (isPlainObject(at) && Object.hasOwn(at, seg)) at = at[seg];
     else return MISSING;
   }
   return at;
@@ -161,7 +162,7 @@ function resolvePath(value: unknown, path: string): unknown {
 /** Why `body` fails the predicate, or undefined. */
 function predicateDrift(p: GraduatedReadPredicate, body: unknown): string | undefined {
   for (const key of p.requiredKeys ?? [])
-    if (!Workflow.isRecord(body) || !Object.hasOwn(body, key) || body[key] === undefined)
+    if (!isPlainObject(body) || !Object.hasOwn(body, key) || body[key] === undefined)
       return `missing key ${key}`;
   if (p.nonEmptyArrayPath !== undefined) {
     const items = resolvePath(body, p.nonEmptyArrayPath);

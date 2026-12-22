@@ -2,8 +2,7 @@
 // Static MCP tools for `.belljartrace` recording, download, and fail-closed deterministic replay.
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { saveAtomically, sha256Hex } from "@belljar/contracts";
-import { isValidTraceId, MAX_TRACE_BYTES } from "@belljar/contracts/traces";
+import { isValidTraceId, MAX_TRACE_BYTES, saveAtomically, sha256Hex } from "@belljar/contracts";
 import {
   type BrowserSession,
   compileTrace,

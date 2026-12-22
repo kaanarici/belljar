@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { isPlainObject } from "@belljar/contracts";
 import {
   type ActionStep,
   type BatchActionReceipt,
@@ -69,13 +70,11 @@ export class ToolError extends Error {
   }
 }
 
-export const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
 export const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 /** Stable machine code for an error: ToolError codes, then egress refusal reasons, then `code` fields. */
 export function errorCode(e: unknown): string {
   if (e instanceof ToolError) return e.code;
-  if (isRecord(e) || e instanceof Error) {
+  if (isPlainObject(e) || e instanceof Error) {
     const { reason, code } = e as { reason?: unknown; code?: unknown };
     if (typeof reason === "string" && reason !== "") return reason;
     if (typeof code === "string" && code !== "") return code.toLowerCase();
@@ -127,6 +126,10 @@ export class ToolArgs {
   get(key: string): unknown {
     return this.raw[key];
   }
+  without(key: string): Record<string, unknown> {
+    const { [key]: _, ...rest } = this.raw;
+    return rest;
+  }
 }
 
 function checkSingleType(path: string, type: JsonSchemaType, schema: JsonSchema, v: unknown): string | null {
@@ -137,7 +140,7 @@ function checkSingleType(path: string, type: JsonSchemaType, schema: JsonSchema,
       : null;
   }
   if (type === "boolean") return typeof v === "boolean" ? null : `${path} must be a boolean`;
-  if (type === "object") return isRecord(v) ? null : `${path} must be an object`;
+  if (type === "object") return isPlainObject(v) ? null : `${path} must be an object`;
   if (type === "array") {
     if (!Array.isArray(v)) return `${path} must be an array`;
     if (schema.minItems !== undefined && v.length < schema.minItems)
@@ -165,7 +168,7 @@ function checkValue(path: string, schema: JsonSchema, v: unknown): string | null
 
 export function validateArgs(schema: JsonSchema, raw: unknown): ToolArgs {
   const args = raw === undefined ? {} : raw;
-  if (!isRecord(args)) throw new ToolError("arguments must be an object");
+  if (!isPlainObject(args)) throw new ToolError("arguments must be an object");
   const props = schema.properties ?? {};
   for (const key of Object.keys(args)) if (!(key in props)) throw new ToolError(`Unknown argument "${key}"`);
   for (const key of schema.required ?? [])

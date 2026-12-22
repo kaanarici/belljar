@@ -26,7 +26,6 @@ import (
 	"time"
 
 	belljar "github.com/kaanarici/belljar/sdks/go"
-	"github.com/kaanarici/belljar/sdks/go/v1_0"
 )
 
 func sha256File(path string) string {
@@ -185,56 +184,7 @@ func probeNegotiation(ctx context.Context, browser *belljar.Belljar, origin stri
 		panic(fmt.Sprintf("goto /form failed: %v", err))
 	}
 
-	snapV10, err := session.CatalogV10.Snapshot(ctx, v1_0.SnapshotCatalogInput{Interactive: belljar.Ptr(true)})
-	if err != nil {
-		panic(fmt.Sprintf("v1.0 snapshot failed: %v", err))
-	}
-	w0V10, err := session.CatalogV10.Watch(ctx, v1_0.WatchCatalogInput{After: belljar.Ptr(0), WaitMs: belljar.Ptr(0)})
-	if err != nil {
-		panic(fmt.Sprintf("v1.0 watch failed: %v", err))
-	}
-	treeV10, _ := snapV10["tree"].(string)
-	eventsV10, _ := w0V10["events"].([]any)
-	out["v10SnapshotOk"] = treeV10 != ""
-	out["v10WatchOk"] = len(eventsV10) > 0
-
-	unsupported := make(map[string]int)
-	for _, badVer := range []string{"0.9", "1.2", "2.0", ""} {
-		_, err := session.Transport.CallOp(ctx, "snapshot", map[string]any{}, &belljar.CallOpOptions{
-			CatalogVersion: belljar.Ptr(badVer),
-		})
-		if err == nil {
-			unsupported[badVer] = 200
-			continue
-		}
-		var catErr *belljar.CatalogOpError
-		if !errors.As(err, &catErr) {
-			panic(fmt.Sprintf("expected CatalogOpError for version %q, got %T: %v", badVer, err, err))
-		}
-		if catErr.Code != "version_unsupported" || catErr.Retryable {
-			panic(fmt.Sprintf("bad error for version %q: code=%s retryable=%v", badVer, catErr.Code, catErr.Retryable))
-		}
-		unsupported[badVer] = catErr.Status
-	}
-	out["unsupportedStatuses"] = unsupported
-
-	_, err = session.Transport.CallOp(ctx, "snapshot", map[string]any{"includeProvenance": true}, &belljar.CallOpOptions{
-		CatalogVersion: belljar.Ptr("1.0"),
-	})
-	if err == nil {
-		out["v11FieldUnderV10Status"] = 200
-	} else {
-		var catErr *belljar.CatalogOpError
-		if !errors.As(err, &catErr) {
-			panic(fmt.Sprintf("expected CatalogOpError for includeProvenance under 1.0, got %v", err))
-		}
-		out["v11FieldUnderV10Status"] = catErr.Status
-		out["v11FieldUnderV10Code"] = catErr.Code
-	}
-
-	_, err = session.Transport.CallOp(ctx, "watch", map[string]any{"cursor": 0}, &belljar.CallOpOptions{
-		CatalogVersion: belljar.Ptr("1.1"),
-	})
+	_, err = session.Transport.CallOp(ctx, "watch", map[string]any{"cursor": 0}, nil)
 	if err == nil {
 		out["unknownFieldStatus"] = 200
 	} else {
@@ -569,7 +519,6 @@ func main() {
 
 	report := map[string]any{
 		"moduleVersion":         modVersion,
-		"catalogVersion":        belljar.CatalogClientVersion,
 		"pinnedBinaryPath":      resolvedBin,
 		"pinnedBinarySha256":    binSha,
 		"localDaemonPidStopped": localDaemonPID,

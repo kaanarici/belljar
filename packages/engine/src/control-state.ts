@@ -3,7 +3,7 @@ import type * as Contracts from "@belljar/contracts";
 import { ControlAuthError, createEmptyResourceByteMap, TabError } from "@belljar/contracts";
 import { CdpProtocolError, type QuietCdpClient } from "./cdp.ts";
 import { MAX_RECEIPTS_PER_LEASE } from "./egress/broker-state.ts";
-import { type SecretVaultLike, scrubHeaderValues } from "./egress/vault-compose.ts";
+import { type SecretVault, scrubHeaderValues } from "./egress/secret-vault.ts";
 import { BoundedRing, type HostEgressBroker, redactHeaders } from "./egress.ts";
 import type { CoherentIdentity } from "./identity.ts";
 import * as TargetPolicy from "./target-policy.ts";
@@ -76,7 +76,7 @@ export interface QuietBrowserControlOptions {
   identity?: CoherentIdentity;
   assertActive: () => void;
   /** Fails any request that carries a vault secret to an origin outside that secret's scope. */
-  secretVault?: SecretVaultLike;
+  secretVault?: SecretVault;
   onExfilAttempt?: (event: Contracts.ExfilAttemptEvent) => void;
   /** How native JS dialogs are answered (default `dismiss`); see `JavaScriptDialogPolicy`. */
   dialogPolicy?: Contracts.JavaScriptDialogPolicy;
@@ -123,7 +123,7 @@ export class ControlState {
   readonly renderProfile?: Contracts.RenderProfile;
   readonly identity?: CoherentIdentity;
   readonly assertActive: () => void;
-  readonly secretVault?: SecretVaultLike;
+  readonly secretVault?: SecretVault;
   /** Socket rule set (JSON) last sent per CDP session, and its send, so unchanged rules are not resent. */
   readonly socketRules = new Map<string, { readonly key: string; readonly armed: Promise<void> }>();
   /** Sessions whose Network domain is on. Chrome holds a repeat `Network.enable` while a request is paused. */

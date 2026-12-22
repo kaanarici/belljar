@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { EgressTier, ProxyRouteRule, UpstreamProxyConfig } from "@belljar/contracts";
-import { normalizeProxyDomainPattern, PROXY_ROUTE_MAX_RULES } from "@belljar/contracts/proxy";
+import { normalizeProxyDomainPattern, PROXY_ROUTE_MAX_RULES } from "@belljar/contracts";
 
 export type UpstreamProxyProtocol = "http:" | "https:" | "socks5:" | "socks5h:";
 

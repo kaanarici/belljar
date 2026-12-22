@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // `POST /v1/fetch`: one policy-bound, no-browser page fetch through a per-request `HostEgressBroker`.
 import { debuglog } from "node:util";
-import { type RemoteFetchReply, type RemoteFetchRequest, WIRE_LIMITS } from "@belljar/contracts";
-import { decodeRemoteFetchRequest } from "@belljar/contracts/proxy";
+import {
+  decodeRemoteFetchRequest,
+  type RemoteFetchReply,
+  type RemoteFetchRequest,
+  WIRE_LIMITS,
+} from "@belljar/contracts";
 import {
   type EncryptedProfileStore,
   type FetchPageOptions,

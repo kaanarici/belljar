@@ -1,8 +1,8 @@
-import type { SnapshotCatalogResult, WatchCatalogResult } from "./catalog.ts";
+// SPDX-License-Identifier: Apache-2.0
 import type { JavaScriptDialogEvent, JavaScriptDialogWirePolicy } from "./dialogs.ts";
 import type { EgressMeteringStats, EgressPolicy, ResourceType } from "./egress-policy.ts";
 import { BelljarError } from "./errors.ts";
-import type { SnapshotCatalogInput, WatchCatalogInput } from "./generated/catalog-types.ts";
+import type { SnapshotCatalogInput, WatchCatalogInput, WatchCatalogResult } from "./page-ops.ts";
 import { MAX_PDF_BYTES, type PdfOptions, type PdfResult } from "./pdf-types.ts";
 import type * as Render from "./render-profile.ts";
 import type * as Runtime from "./runtime.ts";
@@ -93,7 +93,14 @@ export const HTTP_V1_ROUTES = {
     `/v1/workspaces/${encodeURIComponent(id)}/files/${encodeURIComponent(filename)}`,
   extensions: "/v1/extensions",
   extension: (id: string) => `/v1/extensions/${encodeURIComponent(id)}`,
+  graduatedReads: "/v1/graduated-reads",
+  graduatedReadRun: "/v1/graduated-reads/run",
+  graduatedRead: (planId: string) => `/v1/graduated-reads/${encodeURIComponent(planId)}`,
+  graduatedReadExecute: (planId: string) => `/v1/graduated-reads/${encodeURIComponent(planId)}/execute`,
 } as const;
+
+/** What `GET /v1/version` answers. */
+export const PROTOCOL_VERSION = { version: "1.1", minClient: "1.0" } as const;
 
 export type WireErrorCode =
   | "unauthenticated"
@@ -103,7 +110,6 @@ export type WireErrorCode =
   | "unknown_op"
   | "bad_request"
   | "invalid_argument"
-  | "version_unsupported"
   | "unsupported_media_type"
   | "payload_too_large"
   | "precondition_required"
@@ -341,7 +347,7 @@ export interface HandoffResumeResult {
   snapshot?: SnapshotWire;
 }
 
-export type SnapshotWire = SnapshotCatalogResult;
+export type SnapshotWire = Runtime.SnapshotCatalogResult;
 
 export interface ControlStateView {
   networkReceipts: Types.NetworkReceipt[];
@@ -379,7 +385,7 @@ export type Rpc<Args, Result> = { args: Args; result: Result };
 
 export interface OpMap {
   goto: Rpc<{ url: string; options?: Types.NavigateOptions }, Types.NavigateResult>;
-  snapshot: Rpc<SnapshotCatalogInput, SnapshotCatalogResult>;
+  snapshot: Rpc<SnapshotCatalogInput, Runtime.SnapshotCatalogResult>;
   watch: Rpc<WatchCatalogInput, WatchCatalogResult>;
   act: Rpc<{ step: Runtime.ActionStep; options?: Runtime.ActOptions }, Runtime.ActReceipt>;
   run: Rpc<
@@ -462,29 +468,4 @@ export type HealthState = "starting" | "accepting" | "draining" | "unhealthy";
 
 export interface HealthReply {
   state: HealthState;
-}
-
-export type DecodeResult<T> = { ok: true; value: T } | { ok: false; reason: string };
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-export function checkAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): string | null {
-  const unknown = Object.keys(obj).find((key) => !allowed.has(key));
-  return unknown === undefined ? null : `unknown_field:${unknown}`;
-}
-
-export const fail = (reason: string): DecodeResult<never> => ({ ok: false, reason });
-export const isIntIn = (v: unknown, min: number, max: number): v is number =>
-  typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
-export const isNumIn = (v: unknown, min: number, max: number): v is number =>
-  typeof v === "number" && Number.isFinite(v) && v >= min && v <= max;
-export const isNonEmptyStr = (v: unknown, max: number): v is string =>
-  typeof v === "string" && v.length > 0 && v.length <= max;
-export const isPrintableAscii = (value: unknown, maxLen: number): value is string =>
-  typeof value === "string" && value.length <= maxLen && /^[\x20-\x7e]*$/.test(value);
-
-export function isStringArray(v: unknown, maxLen = 256): v is string[] {
-  return Array.isArray(v) && v.length <= maxLen && v.every((item) => isNonEmptyStr(item, 2048));
 }

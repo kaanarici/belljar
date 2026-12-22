@@ -8,7 +8,7 @@ import {
   receiptBase,
 } from "./broker-state.ts";
 import type { BodyPrefix } from "./broker-streams.ts";
-import type { BodyScanner } from "./secret-tripwire.ts";
+import type { BodyScanner } from "./secret-vault.ts";
 import { parseTargetUrl, resolveAndValidateTarget } from "./target-policy.ts";
 
 export interface HttpExchange {

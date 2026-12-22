@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# GENERATED from packages/contracts/src/catalog.ts. Do not edit.
+# Names and types of the page operations in packages/contracts/src/page-ops.ts.
 from __future__ import annotations
 
 from typing import Any, Literal, Protocol, TypedDict
 
-GENERATED_CATALOG_VERSION: str = "1.1"
-GENERATED_CATALOG_MIN_CLIENT: str = "1.0"
-CATALOG_VERSION_HEADER: str = "x-belljar-catalog-version"
 STATE_HEADER: str = "x-belljar-state"
 STATE_HEADER_NONE: str = "none"
 MAX_RESPONSE_BYTES: int = 8388608
@@ -21,7 +18,6 @@ CATALOG_ERRORS: dict[str, tuple[int, bool]] = {
     "not_found": (404, False),
     "unknown_op": (404, False),
     "invalid_argument": (400, False),
-    "version_unsupported": (426, False),
     "stale_generation": (409, False),
     "lease_not_ready": (409, True),
     "lease_expired": (410, False),
@@ -92,6 +88,4 @@ class CatalogTransport(Protocol):
         self,
         op: str,
         args: dict[str, Any],
-        *,
-        client_version: str | None = None,
     ) -> dict[str, Any]: ...

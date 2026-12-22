@@ -46,8 +46,6 @@ export {
   type Socks5ErrorCode,
 } from "./egress/socks5.ts";
 export {
-  type BlindInjectionEntry,
-  composeSecretVaults,
   generateTotp,
   HostEgressBroker,
   isCredentialHeader,
@@ -56,9 +54,7 @@ export {
   type OutboundRequest,
   parseTargetUrl,
   redactUrl,
-  type SecretRegistrationTx,
   SecretVault,
-  type SecretVaultLike,
 } from "./egress.ts";
 export {
   EXTENSION_TEMP_FORMAT,

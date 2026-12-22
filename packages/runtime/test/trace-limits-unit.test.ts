@@ -5,7 +5,7 @@ import {
   MAX_TRACE_BYTES,
   MAX_TRACES_PER_LEASE,
   TraceRefusedError,
-} from "@belljar/contracts/traces";
+} from "@belljar/contracts";
 import type { NetworkCapture } from "../src/network-capture.ts";
 import { SessionTracer } from "../src/session-tracing.ts";
 import { parseAndVerifyTrace, TraceRecorder } from "../src/trace.ts";

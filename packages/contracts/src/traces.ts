@@ -10,6 +10,7 @@ import {
 } from "./artifact-types.ts";
 import { BelljarError } from "./errors.ts";
 import type { WireErrorBody, WireErrorCode } from "./http-types.ts";
+import { bool, type DecodeResult, decode, object, refuse } from "./shape.ts";
 
 export {
   type ArchivedLeaseTrace,
@@ -121,42 +122,14 @@ export interface ListLeaseTracesReply {
   readonly archived?: boolean;
 }
 
-export type TraceDecodeResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly reason: string };
+const startTrace = object<StartLeaseTraceRequest>({
+  traceId: (raw) => (isValidTraceId(raw) ? raw : refuse("invalid_trace_id")),
+  recordCredentialedGets: bool,
+});
 
-const START_KEYS = new Set(["traceId", "recordCredentialedGets"]);
-
-/** Strict decoder for `POST /v1/leases/:id/traces/start`; never accepts signing keys or callbacks. */
-export function decodeStartLeaseTraceRequest(raw: unknown): TraceDecodeResult<StartLeaseTraceRequest> {
-  if (raw === undefined || raw === null) return { ok: true, value: {} };
-  if (typeof raw !== "object" || Array.isArray(raw)) {
-    return { ok: false, reason: "invalid_trace_start_request" };
-  }
-  const obj = raw as Record<string, unknown>;
-  for (const key of Object.keys(obj)) {
-    if (!START_KEYS.has(key)) return { ok: false, reason: `unknown_field:${key}` };
-  }
-  let traceId: string | undefined;
-  if (obj.traceId !== undefined) {
-    if (!isValidTraceId(obj.traceId)) return { ok: false, reason: "invalid_trace_id" };
-    traceId = obj.traceId;
-  }
-  let recordCredentialedGets: boolean | undefined;
-  if (obj.recordCredentialedGets !== undefined) {
-    if (typeof obj.recordCredentialedGets !== "boolean") {
-      return { ok: false, reason: "invalid_recordCredentialedGets" };
-    }
-    recordCredentialedGets = obj.recordCredentialedGets;
-  }
-  return {
-    ok: true,
-    value: {
-      ...(traceId !== undefined ? { traceId } : {}),
-      ...(recordCredentialedGets !== undefined ? { recordCredentialedGets } : {}),
-    },
-  };
-}
+/** `POST /v1/leases/:id/traces/start`; an empty body starts a trace with defaults. */
+export const decodeStartLeaseTraceRequest = (raw: unknown): DecodeResult<StartLeaseTraceRequest> =>
+  decode(startTrace, raw ?? {}, "invalid_trace_start_request");
 
 /** Encodes a PEM public key as a single-line ASCII base64url HTTP header value. */
 export function encodeTracePubKeyHeader(pem: string): string {

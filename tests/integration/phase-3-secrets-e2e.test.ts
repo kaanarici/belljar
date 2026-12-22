@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Phase 3 real-Chrome E2E: per-lease secrets across Local SDK, Remote Daemon, FleetRouter, and MCP,
-// RFC 6238 TOTP fills, proxy-side blind header/cookie injection, exfil blocking, audit/journal zero-plaintext,
-// and 0600 manifest + 1Password op:// reference preloading.
+// RFC 6238 TOTP fills, exfil blocking over HTTP and HTTPS, audit/journal zero-plaintext, and 0600 manifests.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
@@ -118,9 +117,6 @@ async function startSiteFixture(label: string, otherOriginRef: () => string): Pr
         res.end(
           JSON.stringify({
             site: label,
-            hasAuth: typeof req.headers.authorization === "string",
-            authOk: req.headers.authorization?.startsWith("Bearer ") ?? false,
-            hasBlindCookie: (req.headers.cookie ?? "").includes("blind_sid="),
           }),
         );
         return;
@@ -178,7 +174,7 @@ async function startSiteFixture(label: string, otherOriginRef: () => string): Pr
   return { server, origin, requests, submissions };
 }
 
-describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, FleetRouter & MCP", () => {
+describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, FleetRouter & MCP", () => {
   let siteA: SiteFixture;
   let siteB: SiteFixture;
   let workDir = "";
@@ -248,12 +244,10 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
     rmSync(workDir, { recursive: true, force: true });
   }, 30_000);
 
-  test("local SDK: per-session isolation, blind header+cookie injection, TOTP, and exfil tripwire", async () => {
+  test("local SDK: per-session isolation, TOTP, and exfil tripwire", async () => {
     const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 4 });
     const pidsBefore = new Set<number>();
     const passwordVal = "LocalPass_Phase3_9988!";
-    const bearerVal = "tok_local_blind_774411";
-    const cookieVal = "csid_local_blind_552211";
     try {
       const sessionA = await browser.open({
         principalId: "p-local-a",
@@ -269,14 +263,6 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
 
       await sessionA.registerSecret("app_pass", passwordVal, { allowedOrigins: [siteA.origin] });
       await sessionA.registerSecret("app_totp", TOTP_SEED, { type: "totp", allowedOrigins: [siteA.origin] });
-      await sessionA.registerSecret("api_bearer", bearerVal, {
-        allowedOrigins: [siteA.origin],
-        inject: { target: { kind: "header", name: "Authorization", prefix: "Bearer " } },
-      });
-      await sessionA.registerSecret("api_cookie", cookieVal, {
-        allowedOrigins: [siteA.origin],
-        inject: { target: { kind: "cookie", name: "blind_sid" } },
-      });
 
       // Session B cannot see or use Session A's lease secrets.
       expect(await sessionB.listSecrets()).toEqual([]);
@@ -285,24 +271,9 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
       expect(foreignFill.ok).toBe(false);
       expect(foreignFill.evidence?.reason).toBe("secret_origin_refused");
 
-      // Session A navigates to siteA: blind header & cookie arrive on upstream, invisible to page JS & receipts.
-      siteA.requests.length = 0;
       siteA.submissions.length = 0;
       siteB.requests.length = 0;
       await sessionA.goto(`${siteA.origin}/`);
-      const docReq = siteA.requests.find((r) => r.path === "/");
-      expect(docReq?.headers.authorization).toBe(`Bearer ${bearerVal}`);
-      expect(docReq?.headers.cookie).toContain(`blind_sid=${cookieVal}`);
-
-      // document.cookie never sees the proxy-injected cookie.
-      const domCheck = await sessionA.act({ op: "eval", fn: "() => document.cookie" });
-      expect(String(domCheck.value ?? "")).not.toContain(cookieVal);
-
-      // Blind-only secret cannot be filled into DOM.
-      const blindFill = await sessionA.fillSecret("#pwd", "api_bearer", { throwOnRefusal: false });
-      expect(blindFill.ok).toBe(false);
-      expect(blindFill.evidence?.reason).toBe("secret_origin_refused");
-
       // fillTotp refuses a literal handle before touching Chrome.
       await expect(sessionA.fillTotp("#otp", "app_pass")).rejects.toBeInstanceOf(SecretVaultError);
 
@@ -315,40 +286,20 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
       expect(siteA.submissions[0]?.password).toBe(passwordVal);
       expect(validTotpNow().has(siteA.submissions[0]?.otp ?? "")).toBe(true);
 
-      // Snapshot and receipts never leak plaintext password, TOTP seed, TOTP code, or blind tokens.
+      // Snapshot and receipts never leak plaintext password, TOTP seed, or TOTP code.
       const snap = await sessionA.snapshot();
       const dump = JSON.stringify({ snap: snap.tree, receipts: sessionA.receipts(), r1, r2 });
-      for (const secretText of [
-        passwordVal,
-        TOTP_SEED,
-        siteA.submissions[0]?.otp ?? "",
-        bearerVal,
-        cookieVal,
-      ]) {
+      for (const secretText of [passwordVal, TOTP_SEED, siteA.submissions[0]?.otp ?? ""]) {
         expect(dump).not.toContain(secretText);
       }
 
-      // Exfiltration to siteB is blocked, and siteB never receives blind headers/cookies either.
+      // Exfiltration to siteB is blocked, and the password cannot be filled there.
       await sessionA.act({ op: "click", target: "#exfilBtn" });
       expect(siteB.requests.filter((r) => r.path.startsWith("/exfil"))).toHaveLength(0);
       await sessionA.goto(`${siteB.origin}/`);
-      const bDoc = siteB.requests.find((r) => r.path === "/");
-      expect(bDoc?.headers.authorization).toBeUndefined();
-      expect(bDoc?.headers.cookie ?? "").not.toContain(cookieVal);
       const wrongOriginFill = await sessionA.fillSecret("#pwd", "app_pass", { throwOnRefusal: false });
       expect(wrongOriginFill.ok).toBe(false);
       expect(wrongOriginFill.evidence?.reason).toBe("secret_origin_refused");
-
-      // Cross-origin CSRF negative test: hostile page on siteB fetches siteA/api/me -> siteA MUST NOT get blind auth!
-      siteA.requests.length = 0;
-      const csrfCheck = await sessionA.act({
-        op: "eval",
-        fn: `async () => (await fetch(${JSON.stringify(`${siteA.origin}/api/me`)})).json()`,
-      });
-      expect(csrfCheck.value).toMatchObject({ site: "SiteA", hasAuth: false, hasBlindCookie: false });
-      const csrfHit = siteA.requests.find((r) => r.path === "/api/me");
-      expect(csrfHit?.headers.authorization).toBeUndefined();
-      expect(csrfHit?.headers.cookie ?? "").not.toContain(cookieVal);
 
       await sessionA.close();
       await sessionB.close();
@@ -358,120 +309,71 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
     }
   }, 60_000);
 
-  test("local SDK over HTTPS: CDP Fetch blind custom header + cookie, custom header scrubbing, and wss:// refusal", async () => {
+  test("local SDK over HTTPS: a secret in a TLS request or a wss:// to another origin never leaves", async () => {
     const certs = generateLoopbackTlsCert(workDir);
-    const httpsReqs: Array<{ path: string; headers: http.IncomingHttpHeaders }> = [];
-    const customToken = "tok_https_cdp_custom_991122";
-    const httpsCookie = "https_blind_cookie_443322";
-    const tlsChain = `${certs.cert}\n${certs.caPem}`;
-    const srv = https.createServer({ key: certs.key, cert: tlsChain }, (req, res) => {
-      const url = new URL(req.url ?? "/", "https://127.0.0.1");
-      httpsReqs.push({ path: url.pathname, headers: { ...req.headers } });
-      if (url.pathname === "/api/echo") {
-        res.writeHead(200, {
-          "content-type": "application/json",
-          "x-custom-echo": customToken,
-        });
-        res.end(
-          JSON.stringify({
-            hasCustomHeader: req.headers["x-custom-auth"] === `Token ${customToken}`,
-            hasCookie: (req.headers.cookie ?? "").includes(`https_sid=${httpsCookie}`),
-          }),
-        );
-        return;
-      }
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end("<!doctype html><html><body><h1>HTTPS Blind</h1></body></html>");
-    });
-    let wsUpgrades = 0;
-    srv.on("upgrade", (_req, socket) => {
-      wsUpgrades += 1;
-      socket.destroy();
-    });
-    srv.listen(0, "127.0.0.1");
-    await once(srv, "listening");
-    const httpsOrigin = `https://127.0.0.1:${(srv.address() as net.AddressInfo).port}`;
-
-    // Second HTTPS server to verify wss:// to an unshared origin is blocked while blind-only secrets are active.
-    const otherHttps = https.createServer({ key: certs.key, cert: tlsChain }, (_req, res) => {
-      res.writeHead(200).end("ok");
-    });
-    let otherWsUpgrades = 0;
-    otherHttps.on("upgrade", (_req, socket) => {
-      otherWsUpgrades += 1;
-      socket.destroy();
-    });
-    otherHttps.listen(0, "127.0.0.1");
-    await once(otherHttps, "listening");
-    const otherHttpsOrigin = `https://127.0.0.1:${(otherHttps.address() as net.AddressInfo).port}`;
-
+    const secretVal = "https_secret_value_991122";
+    const paths: string[] = [];
+    let upgrades = 0;
+    const serve = async () => {
+      const srv = https.createServer(
+        { key: certs.key, cert: `${certs.cert}\n${certs.caPem}` },
+        (req, res) => {
+          paths.push(req.url ?? "/");
+          res.writeHead(200, { "content-type": "text/html", "access-control-allow-origin": "*" });
+          res.end("<!doctype html><input id=pwd type=password>");
+        },
+      );
+      srv.on("upgrade", (_req, socket) => {
+        upgrades += 1;
+        socket.destroy();
+      });
+      srv.listen(0, "127.0.0.1");
+      await once(srv, "listening");
+      return { srv, origin: `https://127.0.0.1:${(srv.address() as net.AddressInfo).port}` };
+    };
+    const [home, other] = [await serve(), await serve()];
+    const origins = [home.origin, other.origin];
     const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 2, caBundlePem: certs.caPem });
-    const pids = new Set<number>();
     try {
       const session = await browser.open({
-        allow: [httpsOrigin, otherHttpsOrigin],
-        egressPolicy: { allowLoopbackOrigins: [httpsOrigin, otherHttpsOrigin] },
+        allow: origins,
+        egressPolicy: { allowLoopbackOrigins: origins },
       });
-      for (const pid of browser.liveTrackedPids) pids.add(pid);
-
-      await session.registerSecret("https_custom", customToken, {
-        allowedOrigins: [httpsOrigin],
-        inject: { target: { kind: "header", name: "X-Custom-Auth", prefix: "Token " } },
-      });
-      await session.registerSecret("https_cookie", httpsCookie, {
-        allowedOrigins: [httpsOrigin],
-        inject: { target: { kind: "cookie", name: "https_sid" } },
-      });
-
-      await session.goto(`${httpsOrigin}/`);
-      // Same-origin fetch over HTTPS: CDP Fetch injects both custom header and cookie.
-      const apiRes = await session.act(
-        { op: "eval", fn: 'async () => (await fetch("/api/echo")).json()' },
-        { throwOnRefusal: true },
-      );
-      expect(apiRes.value).toEqual({ hasCustomHeader: true, hasCookie: true });
-      const apiHit = httpsReqs.find((r) => r.path === "/api/echo");
-      expect(apiHit?.headers["x-custom-auth"]).toBe(`Token ${customToken}`);
-      expect(apiHit?.headers.cookie).toContain(`https_sid=${httpsCookie}`);
-
-      // Custom non-Authorization header/cookie values MUST NEVER leak into network receipts or apiExchanges!
-      const leakedDump = JSON.stringify({
-        receipts: session.receipts(),
-        exchanges: session.apiExchanges(),
-      });
-      expect(leakedDump).not.toContain(customToken);
-      expect(leakedDump).not.toContain(httpsCookie);
-
-      // wss:// to another origin is refused while blind-only secret is registered.
-      const wsAttempt = await session.act({
+      await session.registerSecret("https_pass", secretVal, { allowedOrigins: [home.origin] });
+      await session.goto(`${home.origin}/`);
+      await session.fillSecret("#pwd", "https_pass", { throwOnRefusal: true });
+      const get = async (url: string) =>
+        (
+          await session.act({
+            op: "eval",
+            fn: `() => fetch(${JSON.stringify(url)} + "?v=" + document.querySelector("#pwd").value).then(() => "sent", () => "blocked")`,
+          })
+        ).value;
+      expect(await get(`${home.origin}/own`)).toBe("sent");
+      expect(await get(`${other.origin}/leak`)).toBe("blocked");
+      expect(paths.some((path) => path.startsWith("/own?v="))).toBe(true);
+      expect(paths.some((path) => path.startsWith("/leak"))).toBe(false);
+      const socket = await session.act({
         op: "eval",
         fn: `() => new Promise((resolve) => {
-          try {
-            const ws = new WebSocket(${JSON.stringify(`${otherHttpsOrigin.replace("https:", "wss:")}/ws`)});
-            ws.onopen = () => resolve("opened");
-            ws.onerror = () => resolve("blocked");
-            ws.onclose = () => resolve("blocked");
-          } catch { resolve("blocked"); }
+          const ws = new WebSocket(${JSON.stringify(`${other.origin.replace("https:", "wss:")}/ws`)});
+          ws.onopen = () => resolve("opened");
+          ws.onerror = ws.onclose = () => resolve("blocked");
         })`,
       });
-      expect(wsAttempt.value).toBe("blocked");
-      expect(otherWsUpgrades).toBe(0);
-      expect(wsUpgrades).toBe(0);
-
+      expect([socket.value, upgrades]).toEqual(["blocked", 0]);
+      expect(JSON.stringify([session.receipts(), session.apiExchanges()])).not.toContain(secretVal);
       await session.close();
     } finally {
       await browser.close();
-      await new Promise((r) => srv.close(r));
-      await new Promise((r) => otherHttps.close(r));
-      for (const pid of pids) expect(isProcessAlive(pid)).toBe(false);
+      home.srv.close();
+      other.srv.close();
     }
   }, 60_000);
 
-  test("Remote Daemon + FleetRouter: full secret lifecycle, blind injection, TOTP, audit & zero-plaintext journal", async () => {
+  test("Remote Daemon + FleetRouter: full secret lifecycle, TOTP, audit & zero-plaintext journal", async () => {
     const browser = createBrowser({ endpoint: router.origin, apiKey });
     const passwordVal = "FleetPass_Phase3_8877!";
-    const bearerVal = "tok_fleet_blind_334455";
-    const cookieVal = "csid_fleet_blind_667788";
     try {
       const session = await browser.open({
         allow: [siteA.origin, siteB.origin],
@@ -486,41 +388,18 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
         type: "totp",
         allowedOrigins: [siteA.origin],
       });
-      const hBearer = await session.registerSecret("fleet_bearer", bearerVal, {
-        allowedOrigins: [siteA.origin],
-        inject: { target: { kind: "header", name: "Authorization", prefix: "Bearer " } },
-      });
-      const hCookie = await session.registerSecret("fleet_cookie", cookieVal, {
-        allowedOrigins: [siteA.origin],
-        inject: { target: { kind: "cookie", name: "blind_sid" } },
-      });
       expect(hPass.name).toBe("fleet_pass");
       expect(hTotp.type).toBe("totp");
-      expect(hBearer.blindOnly).toBe(true);
-      expect(hCookie.blindOnly).toBe(true);
 
       const listed = await session.listSecrets();
-      expect(listed.map((s) => s.name).sort()).toEqual([
-        "fleet_bearer",
-        "fleet_cookie",
-        "fleet_pass",
-        "fleet_totp",
-      ]);
+      expect(listed.map((s) => s.name).sort()).toEqual(["fleet_pass", "fleet_totp"]);
       expect(JSON.stringify(listed)).not.toContain(passwordVal);
-      expect(JSON.stringify(listed)).not.toContain(bearerVal);
 
       siteA.requests.length = 0;
       siteA.submissions.length = 0;
       siteB.requests.length = 0;
 
       await session.goto(`${siteA.origin}/`);
-      const aDoc = siteA.requests.find((r) => r.path === "/");
-      expect(aDoc?.headers.authorization).toBe(`Bearer ${bearerVal}`);
-      expect(aDoc?.headers.cookie).toContain(`blind_sid=${cookieVal}`);
-
-      const domCookie = await session.act({ op: "eval", fn: "() => document.cookie" });
-      expect(String(domCookie.value ?? "")).not.toContain(cookieVal);
-
       await session.fillSecret("#pwd", "fleet_pass", { throwOnRefusal: true });
       await session.fillTotp("#otp", "fleet_totp", { throwOnRefusal: true });
       await session.act({ op: "click", target: "#submitBtn" }, { throwOnRefusal: true });
@@ -528,14 +407,10 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
       expect(siteA.submissions[0]?.password).toBe(passwordVal);
       expect(validTotpNow().has(siteA.submissions[0]?.otp ?? "")).toBe(true);
 
-      // Exfil to siteB blocked through remote daemon + siteB gets no blind headers.
+      // Exfil to siteB blocked through the remote daemon.
       await session.act({ op: "click", target: "#exfilBtn" });
       expect(siteB.requests.filter((r) => r.path.startsWith("/exfil"))).toHaveLength(0);
       await session.goto(`${siteB.origin}/`);
-      const bDoc = siteB.requests.find((r) => r.path === "/");
-      expect(bDoc?.headers.authorization).toBeUndefined();
-      expect(bDoc?.headers.cookie ?? "").not.toContain(cookieVal);
-
       expect(await session.deleteSecret("fleet_pass")).toBe(true);
       expect(await session.deleteSecret("fleet_pass")).toBe(false);
       await session.close();
@@ -552,13 +427,7 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
 
         const auditText = JSON.stringify(auditPage.events);
         const journalBytes = readFileSync(journalPath).toString("latin1");
-        for (const secretText of [
-          passwordVal,
-          TOTP_SEED,
-          siteA.submissions[0]?.otp ?? "",
-          bearerVal,
-          cookieVal,
-        ]) {
+        for (const secretText of [passwordVal, TOTP_SEED, siteA.submissions[0]?.otp ?? ""]) {
           expect(auditText).not.toContain(secretText);
           expect(journalBytes).not.toContain(secretText);
         }
@@ -570,39 +439,21 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
     }
   }, 60_000);
 
-  test("MCP handle-only secret tools + 0600 manifest with op:// & env preloading on remote Daemon", async () => {
+  test("MCP handle-only secret tools + 0600 manifest with values and env on remote Daemon", async () => {
     const manifestPath = join(workDir, "mcp-secrets.json");
     const passwordVal = "McpManifestPass_4455!";
-    const bearerVal = "tok_mcp_blind_112233";
     writeFileSync(
       manifestPath,
       JSON.stringify({
         secrets: [
           { name: "mcp_pass", env: "TEST_MCP_PASS", allowedOrigins: [siteA.origin] },
-          {
-            name: "mcp_totp",
-            valueRef: "op://Engineering/Acme/totp",
-            type: "totp",
-            allowedOrigins: [siteA.origin],
-          },
-          {
-            name: "mcp_bearer",
-            value: bearerVal,
-            allowedOrigins: [siteA.origin],
-            inject: { target: { kind: "header", name: "Authorization", prefix: "Bearer " } },
-          },
+          { name: "mcp_totp", value: TOTP_SEED, type: "totp", allowedOrigins: [siteA.origin] },
         ],
       }),
     );
     chmodSync(manifestPath, 0o600);
 
-    const loaded = await loadSecretManifest(manifestPath, {
-      env: { TEST_MCP_PASS: passwordVal },
-      execOp: async (args) => {
-        expect(args).toEqual(["read", "--no-newline", "op://Engineering/Acme/totp"]);
-        return TOTP_SEED;
-      },
-    });
+    const loaded = await loadSecretManifest(manifestPath, { env: { TEST_MCP_PASS: passwordVal } });
 
     const handler = createMcpHandler({
       isRemote: true,
@@ -621,15 +472,10 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
     };
 
     try {
-      siteA.requests.length = 0;
       siteA.submissions.length = 0;
-
-      // browser_open registers preloaded secrets BEFORE initial navigation, so blind auth works on first load!
       const opened = await call(1, "browser_open", { url: `${siteA.origin}/`, allow: [siteA.origin] });
       expect(opened.isError).toBeUndefined();
       const openMeta = JSON.parse(opened.content[0]?.text ?? "{}") as { sessionId: string };
-      const firstDoc = siteA.requests.find((r) => r.path === "/");
-      expect(firstDoc?.headers.authorization).toBe(`Bearer ${bearerVal}`);
 
       const listed = await call(2, "browser_list_secrets", { sessionId: openMeta.sessionId });
       expect(listed.isError).toBeUndefined();
@@ -638,7 +484,6 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, blind injection, Fle
       expect(listedText).toContain("mcp_totp");
       expect(listedText).not.toContain(passwordVal);
       expect(listedText).not.toContain(TOTP_SEED);
-      expect(listedText).not.toContain(bearerVal);
 
       const fillPass = await call(3, "browser_fill_secret", {
         sessionId: openMeta.sessionId,

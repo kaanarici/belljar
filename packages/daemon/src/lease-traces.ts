@@ -2,7 +2,6 @@
 // `/v1/leases/:id/traces*`: start, stop, list, and download signed `.belljartrace` recordings. The daemon
 // signs with an ephemeral key it generates; clients never send key material. Finalized traces are archived
 // into the ArtifactStore (scoped to the lease's principal) so the owner's API key can read them after close.
-import { WIRE_LIMITS } from "@belljar/contracts";
 import {
   decodeStartLeaseTraceRequest,
   isValidTraceId,
@@ -11,7 +10,8 @@ import {
   type StartLeaseTraceRequest,
   serveArchivedTraces,
   traceFileResponse,
-} from "@belljar/contracts/traces";
+  WIRE_LIMITS,
+} from "@belljar/contracts";
 import type { RuntimeSession } from "@belljar/runtime";
 import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
 import { badRequest, makeJsonResponse, readBoundedJson, requireIfMatchGeneration } from "./http-request.ts";

@@ -178,14 +178,11 @@ export class LeaseAccess {
     rawToken: string;
     request: Contracts.OpRequest;
     idempotencyKey?: string;
-    clientVersion?: string;
     omitState?: boolean;
-    auditLog?: Contracts.AccessAuditLog;
     /** Run stream named by `x-belljar-effect-run`; with an idempotency key it makes `act` durable. */
     effectRun?: string;
   }): Promise<Contracts.OpReply> {
-    const { leaseId, generation, rawToken, request, idempotencyKey, clientVersion, omitState, auditLog } =
-      params;
+    const { leaseId, generation, rawToken, request, idempotencyKey, omitState } = params;
     if (params.effectRun !== undefined && (params.effectRun.length > 96 || !idempotencyKey)) {
       throw new DaemonHttpError(400, "invalid_argument", "effect_run_requires_idempotency_key");
     }
@@ -213,9 +210,7 @@ export class LeaseAccess {
       capability: grant.capability,
       request,
       ...(idempotencyKey ? { idempotencyKey } : {}),
-      ...(clientVersion !== undefined ? { clientVersion } : {}),
       ...(omitState ? { omitState: true } : {}),
-      ...(auditLog ? { auditLog } : {}),
       ...(params.effectRun
         ? {
             durable: {

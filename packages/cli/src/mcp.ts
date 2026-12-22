@@ -1,5 +1,5 @@
-import { readSecretFile } from "@belljar/contracts";
-import type { RegisterLeaseSecretRequest } from "@belljar/contracts/secrets";
+import type { RegisterLeaseSecretRequest } from "@belljar/contracts";
+import { isPlainObject, readSecretFile } from "@belljar/contracts";
 import {
   createBrowser,
   loadSecretManifest,
@@ -91,14 +91,14 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
   };
 
   const handleOne = async (msg: unknown, scope: string): Promise<McpRegistry.JsonRpcResponse | null> => {
-    if (!Tools.isRecord(msg) || msg.jsonrpc !== "2.0")
+    if (!isPlainObject(msg) || msg.jsonrpc !== "2.0")
       return McpTransport.rpcError(null, -32600, "Invalid Request");
     const hasId = "id" in msg;
     const id: McpRegistry.JsonRpcId =
       typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null;
     if (typeof msg.method !== "string")
       return "result" in msg || "error" in msg ? null : McpTransport.rpcError(id, -32600, "Invalid Request");
-    const params = Tools.isRecord(msg.params) ? msg.params : {};
+    const params = isPlainObject(msg.params) ? msg.params : {};
     if (!hasId) {
       const key = msg.method === "notifications/cancelled" ? requestKey(scope, params.requestId) : undefined;
       if (key !== undefined) inflight.get(key)?.abort(String(params.reason ?? "cancelled_by_client"));

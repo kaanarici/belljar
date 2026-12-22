@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { createHash, createPublicKey, verify } from "node:crypto";
 import type { ActionStep } from "@belljar/contracts";
-import { BelljarError } from "@belljar/contracts";
+import { BelljarError, isPlainObject } from "@belljar/contracts";
 import { redactUrl } from "@belljar/engine";
 import { canonicalJsonStringify } from "./receipts.ts";
 import * as Trace from "./trace-format.ts";
@@ -55,17 +56,14 @@ const SHAPES: Readonly<Record<string, { req: FieldSpec; opt?: FieldSpec }>> = {
   },
 };
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
 function fieldOk(value: unknown, type: FieldType): boolean {
   switch (type) {
     case "number":
       return typeof value === "number" && Number.isFinite(value);
     case "object":
-      return isRecord(value);
+      return isPlainObject(value);
     case "headers":
-      return isRecord(value) && Object.values(value).every((v) => typeof v === "string");
+      return isPlainObject(value) && Object.values(value).every((v) => typeof v === "string");
     case "json":
       return true;
     default:
@@ -82,7 +80,7 @@ function parseLine(line: string, index: number): Record<string, unknown> & { kin
   } catch {
     throw fail("not JSON");
   }
-  if (!isRecord(value) || typeof value.kind !== "string") throw fail("missing kind");
+  if (!isPlainObject(value) || typeof value.kind !== "string") throw fail("missing kind");
   if (canonicalJsonStringify(value) !== line) throw fail("not canonical JSON");
   const shape = SHAPES[value.kind];
   if (!shape) throw fail(`unknown kind ${value.kind}`);
@@ -114,15 +112,15 @@ function isEntry(v: Record<string, unknown>): v is Record<string, unknown> & Tra
     return (
       ACTION_EFFECTS.has(v.effect) &&
       (target === undefined ||
-        (isRecord(target) &&
+        (isPlainObject(target) &&
           typeof target.role === "string" &&
           Object.keys(target).every(
             (key) => key === "role" || (key === "name" && typeof target.name === "string"),
           ))) &&
-      isRecord(v.step) &&
+      isPlainObject(v.step) &&
       typeof v.step.op === "string" &&
       (req === undefined ||
-        (isRecord(req) &&
+        (isPlainObject(req) &&
           typeof req.method === "string" &&
           typeof req.url === "string" &&
           typeof req.status === "number"))

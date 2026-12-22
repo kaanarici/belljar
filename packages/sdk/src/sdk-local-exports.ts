@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Curated re-exports of local SDK modules.
+
+export { loadSecretManifest, type SecretManifestEntry } from "@belljar/runtime";
 export {
   ActionCache,
   type ActionCacheDriftPolicy,
@@ -84,7 +86,6 @@ export {
   resolveNavigationPolicy,
   selectCookiesForRequest,
 } from "./fetch.ts";
-export { CATALOG_CLIENT_VERSION, CatalogClient } from "./generated/catalog-client.ts";
 export { RemoteArtifactsClient, type StagedLeaseUpload, type WorkspaceHandle } from "./remote-artifacts.ts";
 export { RemoteAuditClient, type RemoteAuditClientOptions } from "./remote-audit.ts";
 export { RemoteHttpError, UnsupportedRemoteOperationError } from "./remote-control.ts";
@@ -98,10 +99,8 @@ export {
 export {
   type AttachedCdpController,
   type BrowserFetchOptions,
-  CatalogClientV10,
   type CdpBridgeEndpoint,
   type CreateBrowserOptions,
-  createRemoteCatalogTransport,
   DEFAULT_SESSION_TTL_MS,
   type ExecuteGraduatedReadCallOptions,
   type GraduatedReadClient,
@@ -125,18 +124,7 @@ export {
   type SaveSessionProfileOptions,
   SessionClosedError,
   type SessionClosedReason,
-  type SnapshotV10Input,
   validateRemoteEndpointUrl,
-  type WatchV10Input,
   type WebhookDlqQuery,
 } from "./session-open.ts";
-export {
-  type BlindInjectionTarget,
-  type FillSecretOptions,
-  isOnePasswordRef,
-  loadSecretManifest,
-  resolveOnePasswordRef,
-  resolveSecretEntries,
-  type SecretInjectionRule,
-  type SecretManifestEntry,
-} from "./session-secrets.ts";
+export type { FillSecretOptions } from "./session-secrets.ts";

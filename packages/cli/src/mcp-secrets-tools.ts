@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Handle-only MCP secret tools: list handle metadata, fill secret handles, and fill RFC 6238 TOTP codes.
 // Plaintext values are never accepted as tool arguments and never returned in tool output.
-import { isValidSecretName } from "@belljar/contracts/secrets";
+import { isValidSecretName } from "@belljar/contracts";
 import type {
   ActReceipt,
   BrowserSession,
@@ -31,8 +31,6 @@ function formatHandle(handle: SecretHandle) {
     name: handle.name,
     allowedOrigins: [...handle.allowedOrigins],
     ...(handle.type ? { type: handle.type } : {}),
-    ...(handle.blindOnly ? { blindOnly: true } : {}),
-    ...(handle.inject ? { inject: handle.inject } : {}),
   };
 }
 
@@ -180,7 +178,7 @@ export function secretTools(reg: McpRegistry.SessionRegistry): ToolDef[] {
     {
       name: "browser_list_secrets",
       description:
-        "List secret handles available to this session (names, allowed origins, TOTP/blind-inject metadata). Never returns secret values.",
+        "List secret handles available to this session (names, allowed origins, whether it makes TOTP codes). Never returns secret values.",
       inputSchema: sessionSchema(),
       annotations: readOnly("List session secret handles"),
       run: reg.withSession(async (session: BrowserSession, _args, entry) => {
@@ -194,7 +192,7 @@ export function secretTools(reg: McpRegistry.SessionRegistry): ToolDef[] {
     {
       name: "browser_fill_secret",
       description:
-        "Fill a registered secret into a form input by handle name only (never pass raw passwords or tokens). Refused off allowed origins or for blind-only tokens.",
+        "Fill a registered secret into a form input by handle name only (never pass raw passwords or tokens). Refused off allowed origins.",
       inputSchema: fillInputSchema(
         "Registered secret handle name from browser_list_secrets (never a raw value)",
       ),

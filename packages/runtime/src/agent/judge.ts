@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import type { ActReceipt } from "@belljar/contracts";
+import { isPlainObject } from "@belljar/contracts";
 import { type ModelMessage, type ModelPort, type ModelUsage, SemanticError } from "../semantic/model.ts";
 import { parseReplyObject, renderPage, type SemanticPage } from "../semantic/plan.ts";
 
@@ -51,9 +53,6 @@ const JUDGE_SYSTEM_PROMPT = [
   'Use "needs_human" when a challenge, login wall, or manual review blocks verification.',
 ].join(" ");
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
 /** Redacts non-secret fill/type valueReadback before receipts reach transcripts or judge prompts. */
 export function redactActReceipt(receipt: ActReceipt): ActReceipt {
   if ((receipt.op !== "fill" && receipt.op !== "type") || receipt.evidence.valueReadback === undefined) {
@@ -99,7 +98,7 @@ export function buildJudgeMessages(
 /** Validates a judge verdict object strictly; refuses unknown keys, invalid verdicts, or empty reasons. */
 export function validateJudgeVerdict(raw: unknown): JudgeVerdict {
   const bad = (why: string) => new SemanticError("model_output_invalid", `judge verdict refused: ${why}`);
-  if (!isRecord(raw)) throw bad("verdict must be one JSON object");
+  if (!isPlainObject(raw)) throw bad("verdict must be one JSON object");
   for (const key of Object.keys(raw)) {
     if (!ALLOWED_VERDICT_KEYS.has(key)) throw bad(`unexpected field "${key}"`);
   }

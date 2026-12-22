@@ -7,13 +7,12 @@ import type * as Contracts from "@belljar/contracts";
 import {
   canonicalWireJson,
   describeSessionCapabilities,
-  parseCatalogCliInput,
   SESSION_FEATURES,
   summarizeSessionCapabilities,
 } from "@belljar/contracts";
 import { getTrimmedString } from "./args.ts";
 import { runAgentCommand } from "./browse-agent.ts";
-import { type BrowseRequest, browseUsage, parseBrowse } from "./browse-args.ts";
+import { type BrowseRequest, browseUsage, parseBrowse, snapshotFlags, watchFlags } from "./browse-args.ts";
 import { recoverLocalBrowseEndpoint, retireCursor } from "./browse-daemon.ts";
 import { type DurableFlags, parseDurableFlags, runEffectCommand } from "./browse-effect.ts";
 import { FILE_SUBCOMMANDS, runFilesCommand } from "./browse-files.ts";
@@ -168,7 +167,7 @@ async function useSession(command: BrowseRequest) {
     );
   }
   if (sub === "snapshot") {
-    const parsed = parseCatalogCliInput("snapshot", values);
+    const parsed = snapshotFlags(values);
     if (!parsed.ok) return badRequest(parsed.reason);
     const res = await runOp("snapshot", parsed.value, false);
     if (!res.ok) return res.exitCode;
@@ -176,7 +175,7 @@ async function useSession(command: BrowseRequest) {
     return success({ snapshot: res.reply.value }, text);
   }
   if (sub === "watch") {
-    const parsed = parseCatalogCliInput("watch", values);
+    const parsed = watchFlags(values);
     if (!parsed.ok) return badRequest(parsed.reason);
     const res = await runOp("watch", parsed.value, false);
     if (!res.ok) return res.exitCode;

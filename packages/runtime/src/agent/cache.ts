@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { existsSync, readFileSync } from "node:fs";
-import { type ActionStep, writeAtomicPrivateFile } from "@belljar/contracts";
+import { type ActionStep, isPlainObject, writeAtomicPrivateFile } from "@belljar/contracts";
 import { SemanticError } from "../semantic/model.ts";
 
 export type ActionCacheDriftPolicy = "fail" | "replan";
@@ -92,9 +93,6 @@ export function formatActionCacheKey(key: ActionCacheKey): string {
   return normalizeKey(key).encoded;
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
 function validateTextOrSecret(
   op: "fill" | "type",
   literalKey: "value" | "text",
@@ -114,7 +112,7 @@ function validateTextOrSecret(
 }
 
 function validateCachedStep(raw: unknown): ActionStep {
-  if (!isRecord(raw) || typeof raw.op !== "string" || !CACHEABLE_OPS.has(raw.op)) {
+  if (!isPlainObject(raw) || typeof raw.op !== "string" || !CACHEABLE_OPS.has(raw.op)) {
     throw new SemanticError("invalid_instruction", "action cache accepts only verified interactive steps");
   }
   if (raw.op === "fill") validateTextOrSecret("fill", "value", raw);
@@ -128,7 +126,7 @@ function uncacheableReason(steps: readonly ActionStep[], refuseLiterals: boolean
     const target = "target" in step ? step.target : undefined;
     // Refs are renumbered on every snapshot, so a later replay could click a different element.
     if (typeof target === "string" && SNAPSHOT_REF_RE.test(target)) return "snapshot_ref_target";
-    if (isRecord(target) && "ref" in target) return "snapshot_ref_target";
+    if (isPlainObject(target) && "ref" in target) return "snapshot_ref_target";
     if (refuseLiterals && ((step.op === "fill" && "value" in step) || (step.op === "type" && "text" in step)))
       return "literal_value";
   }
@@ -226,11 +224,11 @@ export class ActionCache {
         `corrupt action cache file ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    if (!isRecord(parsed) || parsed.version !== CACHE_FORMAT_VERSION || !Array.isArray(parsed.entries)) {
+    if (!isPlainObject(parsed) || parsed.version !== CACHE_FORMAT_VERSION || !Array.isArray(parsed.entries)) {
       throw new SemanticError("invalid_schema", `unsupported action cache format in ${filePath}`);
     }
     for (const item of parsed.entries) {
-      if (!isRecord(item) || !Array.isArray(item.steps) || item.steps.length === 0) continue;
+      if (!isPlainObject(item) || !Array.isArray(item.steps) || item.steps.length === 0) continue;
       if (
         typeof item.origin !== "string" ||
         typeof item.pathname !== "string" ||

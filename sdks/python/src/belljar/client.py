@@ -11,7 +11,6 @@ from collections.abc import Iterator, Sequence
 from typing import Any, Literal
 
 from ._generated import CatalogClient
-from ._generated.v1_0 import CatalogClientV10
 from .errors import BelljarHttpError
 from .transport import (
     DEFAULT_MAX_DOWNLOAD_BYTES,
@@ -136,7 +135,6 @@ class BrowserSession:
         self.generation = generation
         self.transport = transport
         self.catalog = CatalogClient(transport)
-        self.catalog_v10 = CatalogClientV10(transport)
         self._closed = False
 
     def __enter__(self) -> BrowserSession:

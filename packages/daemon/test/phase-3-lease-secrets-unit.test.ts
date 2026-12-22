@@ -14,12 +14,11 @@ import {
   type CreateReply,
   formatGenerationEtag,
   type LeaseStatus,
+  MAX_SECRETS_PER_LEASE,
   type SecretHandle,
-  SecretVaultError,
   StaleGenerationError,
 } from "@belljar/contracts";
 import { AuditService } from "@belljar/contracts/audit";
-import { MAX_SECRETS_PER_LEASE, type RegisterLeaseSecretRequest } from "@belljar/contracts/secrets";
 import { SecretVault } from "@belljar/engine";
 import { DaemonAudit } from "../src/audit-wiring.ts";
 import { startDaemon } from "../src/index.ts";
@@ -34,47 +33,16 @@ const enc = encodeURIComponent;
 function syntheticBackend(withSecrets: boolean, nodeId: string) {
   const vaults = new Map<string, SecretVault>();
   const calls = {
-    cleared: [] as string[],
-    getVault: 0,
     armed: 0,
     failArm: false,
     onArm: undefined as (() => Promise<void>) | undefined,
   };
-  const vaultOf = (leaseId: string, generation: number) => {
-    if (generation !== 1) throw new StaleGenerationError(leaseId, generation, 1);
-    const vault = vaults.get(leaseId);
-    if (!vault) throw new SecretVaultError("tripwire_unavailable", "no lease vault");
-    return vault;
-  };
   const leaseSecrets = {
-    getVault: (leaseId: string) => {
-      calls.getVault += 1;
-      return vaults.get(leaseId);
-    },
-    register(leaseId: string, generation: number, request: RegisterLeaseSecretRequest, principalId: string) {
-      const tx = this.registerWithRestore(leaseId, generation, request, principalId);
-      tx.commit();
-      return tx.handle;
-    },
-    registerWithRestore(
-      leaseId: string,
-      generation: number,
-      request: RegisterLeaseSecretRequest,
-      principalId: string,
-    ) {
-      const vault = vaultOf(leaseId, generation);
-      const replacing = vault.list().some((h) => h.name === request.name);
-      if (!replacing && vault.size >= MAX_SECRETS_PER_LEASE) {
-        throw new SecretVaultError("secret_limit_exceeded", "full");
-      }
-      const { name, value, ...scope } = request;
-      return vault.registerWithRestore(name, value, { ...scope, principalId });
-    },
-    list: (leaseId: string, generation: number) => vaultOf(leaseId, generation).list(),
-    delete: (leaseId: string, generation: number, name: string) => vaultOf(leaseId, generation).delete(name),
-    clear(leaseId: string) {
-      calls.cleared.push(leaseId);
-      vaults.get(leaseId)?.clear();
+    getLeaseSecretVault: (leaseId: string) => vaults.get(leaseId),
+    leaseVault(leaseId: string, generation: number) {
+      const vault = vaults.get(leaseId);
+      if (!vault || generation !== 1) throw new StaleGenerationError(leaseId, generation, 1);
+      return vault;
     },
   };
   const now = () => Date.now();
@@ -98,11 +66,11 @@ function syntheticBackend(withSecrets: boolean, nodeId: string) {
     status: () => undefined,
     stopRefill() {},
     async close() {},
-    ...(withSecrets ? { leaseSecrets } : {}),
+    ...(withSecrets ? leaseSecrets : {}),
     provider: {
       async acquire(spec: { principalId: string }, requestId: string, deadlineMs: number) {
         const leaseId = randomUUID();
-        vaults.set(leaseId, new SecretVault());
+        vaults.set(leaseId, new SecretVault(undefined, MAX_SECRETS_PER_LEASE));
         const lease = { leaseId, requestId, principalId: spec.principalId, acquiredAtMs: now() };
         return { ok: true, ...lease, deadlineMs, generation: 1, state: "pending" };
       },
@@ -281,26 +249,12 @@ describe("lease secrets routes (no Chrome)", () => {
     const interact = grant(lease, "interact");
     const foreign = grant(lease, "full", "tenant-b");
     const armedBefore = withSecrets.calls.armed;
-    const created = await register(
-      daemon.origin,
-      lease,
-      lease.full,
-      secretBody("API", {
-        inject: {
-          target: { kind: "header", name: "Authorization", prefix: "Bearer " },
-        },
-      }),
-    );
+    const created = await register(daemon.origin, lease, lease.full, secretBody("API"));
     expect(created.status).toBe(201);
     const text = await created.text();
     expect(text).not.toContain(VALUE);
-    expect(JSON.parse(text) as SecretHandle).toMatchObject({
-      name: "API",
-      blindOnly: true,
-      principalId: "tenant-a",
-    });
+    expect(JSON.parse(text)).toMatchObject({ name: "API", principalId: "tenant-a" });
     expect(withSecrets.calls.armed).toBe(armedBefore + 1);
-    expect(withSecrets.calls.getVault).toBeGreaterThan(0);
 
     expect((await register(daemon.origin, lease, read, secretBody("X"))).status).toBe(403);
     expect((await register(daemon.origin, lease, interact, secretBody("X"))).status).toBe(403);
@@ -339,8 +293,7 @@ describe("lease secrets routes (no Chrome)", () => {
       [secretBody("bad name"), "invalid_secret_name"],
       [secretBody("X", { allowedOrigins: ["https://*.example.com"] }), "invalid_allowedOrigins"],
       [secretBody("X", { extra: 1 }), ""],
-      [secretBody("X", { type: "totp", inject: { target: { kind: "cookie", name: "sid" } } }), ""],
-      [secretBody("X", { inject: { target: { kind: "header", name: "Host" } } }), "forbidden_inject_header"],
+      [secretBody("X", { type: "hotp" }), "invalid_type"],
       [secretBody("X", { value: "abc" }), "invalid_secret"],
     ];
     for (const [body, why] of bad) {
@@ -421,7 +374,6 @@ describe("lease secrets routes (no Chrome)", () => {
       headers: { "if-match": formatGenerationEtag(1) },
     });
     expect(del.status).toBe(200);
-    expect(withSecrets.calls.cleared).toContain(lease.id);
     expect(withSecrets.vaults.get(lease.id)?.size).toBe(0);
   });
 
@@ -456,7 +408,7 @@ describe("lease secrets routes (no Chrome)", () => {
     await audit.flush();
     const registered = await audit.query({ event: "secret.registered", limit: 1000 });
     const removed = await audit.query({ event: "secret.deleted", limit: 1000 });
-    expect(registered.events.some((e) => e.resourceId === "API" && e.meta?.blindOnly === true)).toBe(true);
+    expect(registered.events.some((e) => e.resourceId === "API" && e.meta?.type === "literal")).toBe(true);
     expect(removed.events.some((e) => e.resourceId === "API")).toBe(true);
     expect(JSON.stringify([registered, removed])).not.toContain(VALUE);
     for (const file of [journal, `${journal}-wal`]) {

@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
 import { isLoopbackHost } from "./http-security.ts";
-import {
-  checkAllowedKeys,
-  type DecodeResult,
-  fail,
-  isIntIn,
-  isNonEmptyStr,
-  isPlainObject,
-  type WireErrorCode,
-} from "./http-types.ts";
-import { HTTP_V1_ROUTES } from "./http-v1.ts";
+import { HTTP_V1_ROUTES, type WireErrorCode } from "./http-types.ts";
 import { canonicalWireJson } from "./router-assertion.ts";
+import { exactHttpOrigin } from "./secrets.ts";
+import {
+  type Check,
+  decode,
+  dict,
+  int,
+  isPlainObject,
+  list,
+  map,
+  object,
+  oneOf,
+  refuse,
+  text,
+} from "./shape.ts";
 
 /** Structurally identical to the runtime's `JsonShapeDescriptor`. */
 export type GraduatedReadJsonShape =
@@ -158,282 +163,185 @@ export const GRADUATED_READ_LIMITS = {
   maxTotalExecutionBytes: 8 * 1024 * 1024,
 } as const;
 
-const PLAN_ID = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
-const PARAM_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-const HEX_DIGEST = /^[0-9a-f]{64}$/;
-const POLLUTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const MAX_SHAPE_DEPTH = 32;
 const MIB = 1024 * 1024;
-const PLAN_KEYS = new Set(["version", "planId", "traceId", "planDigest", "steps", "policy", "createdAtIso"]);
-const STEP_KEYS = new Set([
-  "seq",
-  "urlTemplate",
-  "origin",
-  "expectedStatus",
-  "expectedSchema",
-  "predicate",
-  "paramNames",
-]);
-const POLICY_KEYS = new Set([
-  "allowedOrigins",
-  "allowLoopbackOrigins",
-  "maxResponseBytes",
-  "timeoutMs",
-  "maxRedirects",
-  "auth",
-]);
-const AUTH_KEYS = new Set(["profileId", "cookieOrigins"]);
-const PREDICATE_KEYS = new Set(["requiredKeys", "nonEmptyArrayPath", "minArrayLength", "equals"]);
-const SCALAR_SHAPES = new Set(["null", "boolean", "number", "string", "unknown"]);
+const PARAM_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const DOT_PATH = /^[^.\s]+(?:\.[^.\s]+)*$/;
+const planId = text(128, /^(?!\.{1,2}$)[A-Za-z0-9._-]+$/);
 
-export const isGraduatedReadPlanId = (value: unknown): value is string =>
-  typeof value === "string" && PLAN_ID.test(value);
-
-const isLoopbackOrigin = (origin: string): boolean => {
-  const parsed = URL.parse(origin);
-  return parsed !== null && isLoopbackHost(parsed.hostname);
-};
+const isLoopbackOrigin = (origin: string) => isLoopbackHost(new URL(origin).hostname);
+export const graduatedReadOrigins = ({ allowedOrigins, allowLoopbackOrigins = [] }: GraduatedReadPolicy) => [
+  ...allowedOrigins,
+  ...allowLoopbackOrigins,
+];
 export const graduatedReadUsesLoopback = (plan: GraduatedReadPlan): boolean =>
-  (plan.policy.allowLoopbackOrigins?.length ?? 0) > 0 || plan.policy.allowedOrigins.some(isLoopbackOrigin);
+  graduatedReadOrigins(plan.policy).some(isLoopbackOrigin);
 
-const digestOf = (body: Omit<GraduatedReadPlan, "planDigest">) =>
+const digestOf = ({
+  planDigest: _,
+  ...body
+}: Omit<GraduatedReadPlan, "planDigest"> & { planDigest?: string }) =>
   createHash("sha256").update(canonicalWireJson(body)).digest("hex");
 
 /** Adds `planDigest` over the canonical JSON of every other field. */
-export function sealGraduatedReadPlan(body: Omit<GraduatedReadPlan, "planDigest">): GraduatedReadPlan {
-  return { ...body, planDigest: digestOf(body) };
-}
+export const sealGraduatedReadPlan = (body: Omit<GraduatedReadPlan, "planDigest">): GraduatedReadPlan => ({
+  ...body,
+  planDigest: digestOf(body),
+});
+export const verifyGraduatedReadPlanDigest = (plan: GraduatedReadPlan): boolean =>
+  plan.planDigest === digestOf(plan);
 
-export function verifyGraduatedReadPlanDigest(plan: GraduatedReadPlan): boolean {
-  const { planDigest, ...body } = plan;
-  return typeof planDigest === "string" && planDigest === digestOf(body);
-}
-
-/** Null when `raw` is a plain object with only `allowed`, none of them prototype-polluting. */
-function shapeProblem(raw: unknown, allowed: ReadonlySet<string>, name: string): string | null {
-  if (!isPlainObject(raw)) return `invalid_${name}`;
-  if (Object.keys(raw).some((key) => POLLUTING_KEYS.has(key))) return "forbidden_key";
-  return checkAllowedKeys(raw, allowed);
-}
-
-const cleanKeys = (raw: Record<string, unknown>) => !Object.keys(raw).some((key) => POLLUTING_KEYS.has(key));
-const isStrList = (v: unknown, maxItems: number, maxLen: number): v is string[] =>
-  Array.isArray(v) && v.length <= maxItems && v.every((item) => isNonEmptyStr(item, maxLen));
-const isPrimitive = (v: unknown) =>
-  v === null || typeof v === "string" || typeof v === "boolean" || Number.isFinite(v);
-
-function jsonShapeOk(raw: unknown, depth: number): boolean {
-  if (depth > MAX_SHAPE_DEPTH || !isPlainObject(raw) || !cleanKeys(raw)) return false;
-  const keys = Object.keys(raw).sort().join(",");
-  if (typeof raw.type === "string" && SCALAR_SHAPES.has(raw.type)) return keys === "type";
-  if (raw.type === "array") return keys === "items,type" && jsonShapeOk(raw.items, depth + 1);
-  if (raw.type !== "object" || keys !== "properties,type") return false;
-  const props = raw.properties;
-  if (!isPlainObject(props) || !cleanKeys(props)) return false;
-  return Object.values(props).every((child) => jsonShapeOk(child, depth + 1));
-}
-
-function exactHttpOrigin(raw: string): string | null {
-  if (raw.includes("*")) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-  if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
-    return null;
-  }
-  return parsed.origin;
-}
-
-function templateOriginMatches(template: string, expectedOrigin: string): boolean {
+/** The template's origin, or undefined when a placeholder, userinfo or backslash touches the authority. */
+export function templateOrigin(template: string): string | undefined {
   const authority = template.split("//", 2)[1]?.split(/[/?#]/, 1)[0] ?? "";
-  if (/[{}@\\]/.test(authority)) return false;
-  try {
-    const parsed = new URL(template.replace(/\{\{[A-Za-z_][A-Za-z0-9_]{0,63}\}\}/g, "x"));
-    return (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.origin === expectedOrigin;
-  } catch {
-    return false;
-  }
+  const url = /[{}@\\]/.test(authority) ? null : URL.parse(template);
+  return url && /^https?:$/.test(url.protocol) ? url.origin : undefined;
 }
 
-function predicateProblem(raw: unknown): string | null {
-  const bad = shapeProblem(raw, PREDICATE_KEYS, "predicate");
-  if (bad || !isPlainObject(raw)) return bad ?? "invalid_predicate";
-  const keys = raw.requiredKeys;
-  if (keys !== undefined && !isStrList(keys, 64, 256)) return "invalid_predicate";
-  if (raw.nonEmptyArrayPath !== undefined && !isNonEmptyStr(raw.nonEmptyArrayPath, 512))
-    return "invalid_predicate";
-  if (raw.minArrayLength !== undefined) {
-    if (raw.nonEmptyArrayPath === undefined || !isIntIn(raw.minArrayLength, 1, 1_000_000)) {
-      return "invalid_predicate";
-    }
-  }
-  const eq = raw.equals;
-  if (eq !== undefined) {
-    if (!isPlainObject(eq) || Object.keys(eq).length > 64) return "invalid_predicate";
-    if (!cleanKeys(eq) || !Object.values(eq).every(isPrimitive)) return "invalid_predicate";
-  }
-  const hasKey = Array.isArray(keys) && keys.length > 0;
-  const hasArr = raw.nonEmptyArrayPath !== undefined;
-  const hasEq = eq !== undefined && Object.keys(eq).length > 0;
-  return hasKey || hasArr || hasEq ? null : "invalid_predicate";
-}
-
-function stepProblem(raw: unknown): string | null {
-  const bad = shapeProblem(raw, STEP_KEYS, "step");
-  if (bad || !isPlainObject(raw)) return bad ?? "invalid_step";
-  if (!isIntIn(raw.seq, 0, Number.MAX_SAFE_INTEGER)) return "invalid_step_seq";
-  if (!isNonEmptyStr(raw.urlTemplate, 8192) || !isNonEmptyStr(raw.origin, 2048)) return "invalid_step_url";
-  if (!isIntIn(raw.expectedStatus, 100, 599)) return "invalid_step_status";
-  if (!jsonShapeOk(raw.expectedSchema, 0)) return "invalid_step_schema";
-  const names = raw.paramNames;
-  if (!isStrList(names, GRADUATED_READ_LIMITS.maxParams, 64) || !names.every((n) => PARAM_NAME.test(n)))
-    return "invalid_step_params";
-  return predicateProblem(raw.predicate);
-}
-
-function policyProblem(raw: unknown): string | null {
-  const bad = shapeProblem(raw, POLICY_KEYS, "policy");
-  if (bad || !isPlainObject(raw)) return bad ?? "invalid_policy";
-  if (!isStrList(raw.allowedOrigins, 64, 2048)) return "invalid_policy_origins";
-  if (raw.allowLoopbackOrigins !== undefined && !isStrList(raw.allowLoopbackOrigins, 64, 2048))
-    return "invalid_policy_origins";
-  if (!isIntIn(raw.maxResponseBytes, 1, 8 * MIB)) return "invalid_policy_maxResponseBytes";
-  if (!isIntIn(raw.timeoutMs, 1, 30_000)) return "invalid_policy_timeoutMs";
-  return isIntIn(raw.maxRedirects, 0, 3) ? null : "invalid_policy_maxRedirects";
-}
-
-/** Exact keys, a plan-id-shaped `profileId`, and 1..64 normalized cookie origins all inside `allowSet`. */
-function authProblem(raw: unknown, allowSet: ReadonlySet<string>): string | null {
-  if (raw === undefined) return null;
-  const bad = shapeProblem(raw, AUTH_KEYS, "policy_auth");
-  if (bad || !isPlainObject(raw)) return bad ?? "invalid_policy_auth";
-  if (!isGraduatedReadPlanId(raw.profileId)) return "invalid_policy_auth_profileId";
-  const origins = raw.cookieOrigins;
-  if (!isStrList(origins, 64, 2048) || !origins.length) return "invalid_policy_auth_origins";
-  const ok = origins.every((origin) => exactHttpOrigin(origin) === origin && allowSet.has(origin));
-  return ok ? null : "invalid_policy_auth_origins";
-}
-
-/** Strict, fail-closed plan decoder: exact keys at every level, bounded sizes, verified digest. */
-export function decodeGraduatedReadPlan(raw: unknown): DecodeResult<GraduatedReadPlan> {
-  const bad = shapeProblem(raw, PLAN_KEYS, "plan");
-  if (bad || !isPlainObject(raw)) return fail(bad ?? "invalid_plan");
-  if (raw.version !== 1) return fail("unsupported_plan_version");
-  if (!isGraduatedReadPlanId(raw.planId)) return fail("invalid_planId");
-  if (!isNonEmptyStr(raw.traceId, 256)) return fail("invalid_traceId");
-  if (!isNonEmptyStr(raw.createdAtIso, 64)) return fail("invalid_createdAtIso");
-  if (raw.planDigest === undefined) return fail("missing_planDigest");
-  if (typeof raw.planDigest !== "string" || !HEX_DIGEST.test(raw.planDigest))
-    return fail("invalid_planDigest");
-  const steps = raw.steps;
-  if (!Array.isArray(steps) || steps.length === 0 || steps.length > GRADUATED_READ_LIMITS.maxSteps)
-    return fail("invalid_steps");
-  for (const step of steps) {
-    const problem = stepProblem(step);
-    if (problem) return fail(problem);
-  }
-  const policy = policyProblem(raw.policy);
-  if (policy) return fail(policy);
-  const plan = raw as unknown as GraduatedReadPlan;
-  const allowSet = new Set<string>();
-  for (const origin of plan.policy.allowedOrigins) {
-    const normalized = exactHttpOrigin(origin);
-    if (!normalized || isLoopbackOrigin(normalized)) return fail("invalid_policy_origins");
-    allowSet.add(normalized);
-  }
-  for (const origin of plan.policy.allowLoopbackOrigins ?? []) {
-    const normalized = exactHttpOrigin(origin);
-    if (!normalized || !isLoopbackOrigin(normalized)) return fail("invalid_policy_origins");
-    allowSet.add(normalized);
-  }
-  if (allowSet.size === 0) return fail("invalid_policy_origins");
-  for (const step of plan.steps) {
-    if (!allowSet.has(step.origin) || !templateOriginMatches(step.urlTemplate, step.origin)) {
-      return fail("invalid_step_url");
-    }
-  }
-  const auth = authProblem(plan.policy.auth, allowSet);
-  if (auth) return fail(auth);
-  return verifyGraduatedReadPlanDigest(plan) ? { ok: true, value: plan } : fail("plan_digest_mismatch");
-}
-
-function paramsProblem(raw: unknown): string | null {
-  if (raw === undefined) return null;
-  if (!isPlainObject(raw)) return "invalid_params";
-  const entries = Object.entries(raw);
-  if (entries.length > GRADUATED_READ_LIMITS.maxParams) return "too_many_params";
-  if (!cleanKeys(raw)) return "forbidden_key";
-  const ok = entries.every(
-    ([key, value]) =>
-      PARAM_NAME.test(key) &&
-      typeof value === "string" &&
-      value.length <= GRADUATED_READ_LIMITS.maxParamLength,
-  );
-  return ok ? null : "invalid_params";
-}
-
-function executeOptions(raw: Record<string, unknown>): DecodeResult<ExecuteGraduatedReadRequest> {
-  const problem = paramsProblem(raw.params);
-  if (problem) return fail(problem);
-  const { concurrency, params } = raw;
-  if (concurrency !== undefined && !isIntIn(concurrency, 1, GRADUATED_READ_LIMITS.maxConcurrency))
-    return fail("invalid_concurrency");
-  return {
-    ok: true,
-    value: {
-      ...(params !== undefined ? { params: params as Record<string, string> } : {}),
-      ...(concurrency !== undefined ? { concurrency } : {}),
-    },
+const jsonShape =
+  (depth: number): Check<GraduatedReadJsonShape> =>
+  (raw) => {
+    if (depth > 32 || !isPlainObject(raw)) return undefined;
+    const { type, ...rest } = raw;
+    const child = jsonShape(depth + 1);
+    const nested =
+      type === "array"
+        ? object({ items: child }, { required: "all" })(rest)
+        : type === "object"
+          ? object({ properties: dict(child, Number.MAX_VALUE) }, { required: "all" })(rest)
+          : oneOf("null", "boolean", "number", "string", "unknown")(type) && object({})(rest);
+    return nested && (raw as GraduatedReadJsonShape);
   };
-}
 
-export function decodeRegisterGraduatedRead(raw: unknown): DecodeResult<RegisterGraduatedReadRequest> {
-  const bad = shapeProblem(raw, new Set(["plan", "auditEveryN"]), "body");
-  if (bad || !isPlainObject(raw)) return fail(bad ?? "body_must_be_object");
-  const { auditEveryN } = raw;
-  if (auditEveryN !== undefined && !isIntIn(auditEveryN, 0, GRADUATED_READ_LIMITS.maxAuditEveryN))
-    return fail("invalid_auditEveryN");
-  const plan = decodeGraduatedReadPlan(raw.plan);
-  if (!plan.ok) return plan;
-  return { ok: true, value: { plan: plan.value, ...(auditEveryN !== undefined ? { auditEveryN } : {}) } };
-}
+const primitive: Check<string | number | boolean | null> = (raw) =>
+  raw === null || typeof raw === "string" || typeof raw === "boolean" || typeof raw === "number"
+    ? raw
+    : undefined;
+const predicate = map(
+  object<GraduatedReadPredicate>(
+    {
+      requiredKeys: list(text(256), 64),
+      nonEmptyArrayPath: text(512, DOT_PATH),
+      minArrayLength: int(1, 1_000_000),
+      equals: dict(primitive, 64, DOT_PATH),
+    },
+    { name: "predicate" },
+  ),
+  (checks) => {
+    const { requiredKeys = [], nonEmptyArrayPath, minArrayLength, equals = {} } = checks;
+    if (minArrayLength !== undefined && !nonEmptyArrayPath) return undefined;
+    return requiredKeys.length || nonEmptyArrayPath || Object.keys(equals).length ? checks : undefined;
+  },
+);
 
-export function decodeExecuteGraduatedRead(raw: unknown): DecodeResult<ExecuteGraduatedReadRequest> {
-  const bad = shapeProblem(raw, new Set(["params", "concurrency"]), "body");
-  if (bad || !isPlainObject(raw)) return fail(bad ?? "body_must_be_object");
-  return executeOptions(raw);
-}
+const origins = map(list(map(text(2048), exactHttpOrigin), 64), (all) => [...new Set(all)]);
+const policy = map(
+  object<GraduatedReadPolicy>(
+    {
+      allowedOrigins: origins,
+      allowLoopbackOrigins: origins,
+      maxResponseBytes: int(1, 8 * MIB),
+      timeoutMs: int(1, 30_000),
+      maxRedirects: int(0, 3),
+      auth: object<GraduatedReadAuthBinding>(
+        { profileId: planId, cookieOrigins: origins },
+        { name: "policy_auth", required: "all" },
+      ),
+    },
+    { name: "policy", required: ["allowedOrigins"] },
+  ),
+  (raw): GraduatedReadPlanPolicy => {
+    const allowed = graduatedReadOrigins(raw);
+    const misplaced =
+      raw.allowedOrigins.some(isLoopbackOrigin) || !(raw.allowLoopbackOrigins ?? []).every(isLoopbackOrigin);
+    if (!allowed.length || misplaced) refuse("invalid_policy_origins");
+    const cookieOrigins = raw.auth?.cookieOrigins;
+    if (cookieOrigins && !(cookieOrigins.length && cookieOrigins.every((origin) => allowed.includes(origin))))
+      refuse("invalid_policy_auth_origins");
+    return { maxResponseBytes: 2 * MIB, timeoutMs: 10_000, maxRedirects: 0, ...raw };
+  },
+);
+export const decodeGraduatedReadPredicate = (raw: unknown) => decode(predicate, raw, "invalid_predicate");
+export const decodeGraduatedReadPolicy = (raw: unknown) => decode(policy, raw, "invalid_policy");
 
-export function decodeRunGraduatedRead(raw: unknown): DecodeResult<RunGraduatedReadRequest> {
-  const bad = shapeProblem(raw, new Set(["plan", "params", "concurrency"]), "body");
-  if (bad || !isPlainObject(raw)) return fail(bad ?? "body_must_be_object");
-  const options = executeOptions(raw);
-  if (!options.ok) return options;
-  const plan = decodeGraduatedReadPlan(raw.plan);
-  if (!plan.ok) return plan;
-  return { ok: true, value: { ...options.value, plan: plan.value } };
-}
+const plan = map(
+  object<GraduatedReadPlan>(
+    {
+      version: (raw) => (raw === 1 ? raw : refuse("unsupported_plan_version")),
+      planId,
+      traceId: text(256),
+      planDigest: text(64, /^[0-9a-f]{64}$/),
+      steps: list(
+        object<GraduatedReadStep>(
+          {
+            seq: int(0, Number.MAX_SAFE_INTEGER),
+            urlTemplate: text(8192),
+            origin: text(2048),
+            expectedStatus: int(100, 599),
+            expectedSchema: jsonShape(0),
+            predicate,
+            paramNames: list(text(64, PARAM_NAME), GRADUATED_READ_LIMITS.maxParams),
+          },
+          { name: "step", required: "all" },
+        ),
+        GRADUATED_READ_LIMITS.maxSteps,
+        1,
+      ),
+      policy,
+      createdAtIso: text(64),
+    },
+    { required: "all" },
+  ),
+  (sealed) => {
+    const allowed = graduatedReadOrigins(sealed.policy);
+    const fits = ({ origin, urlTemplate }: GraduatedReadStep) =>
+      allowed.includes(origin) && templateOrigin(urlTemplate) === origin;
+    if (!sealed.steps.every(fits)) refuse("invalid_step_url");
+    return verifyGraduatedReadPlanDigest(sealed) ? sealed : refuse("plan_digest_mismatch");
+  },
+);
+/** Fail-closed: exact keys at every level, bounded sizes, every step inside the allowlist, a matching digest. */
+export const decodeGraduatedReadPlan = (raw: unknown) => decode(plan, raw, "invalid_plan");
+
+const call = {
+  params: dict(
+    text(GRADUATED_READ_LIMITS.maxParamLength, undefined, 0),
+    GRADUATED_READ_LIMITS.maxParams,
+    PARAM_NAME,
+  ),
+  concurrency: int(1, GRADUATED_READ_LIMITS.maxConcurrency),
+};
+export const decodeExecuteGraduatedRead = (raw: unknown) =>
+  decode(object<ExecuteGraduatedReadRequest>(call), raw);
+export const decodeRunGraduatedRead = (raw: unknown) =>
+  decode(object<RunGraduatedReadRequest>({ ...call, plan }, { required: ["plan"] }), raw);
+export const decodeRegisterGraduatedRead = (raw: unknown) =>
+  decode(
+    object<RegisterGraduatedReadRequest>(
+      { plan, auditEveryN: int(0, GRADUATED_READ_LIMITS.maxAuditEveryN) },
+      { required: ["plan"] },
+    ),
+    raw,
+  );
 
 export function summarizeGraduatedReadPlan(
-  plan: GraduatedReadPlan,
-  state: Readonly<{ hits: number; auditEveryN: number; quarantineReason?: string | undefined }>,
+  { planId, planDigest, traceId, createdAtIso, policy }: GraduatedReadPlan,
+  {
+    hits,
+    auditEveryN,
+    quarantineReason,
+  }: Readonly<{ hits: number; auditEveryN: number; quarantineReason?: string }>,
 ): GraduatedReadPlanSummary {
-  const { planId, planDigest, traceId, createdAtIso } = plan;
   return {
     planId,
     planDigest,
     traceId,
     createdAtIso,
-    quarantined: state.quarantineReason !== undefined,
-    ...(state.quarantineReason !== undefined ? { quarantineReason: state.quarantineReason } : {}),
-    hits: state.hits,
-    auditEveryN: state.auditEveryN,
-    allowedOrigins: [...plan.policy.allowedOrigins, ...(plan.policy.allowLoopbackOrigins ?? [])],
-    ...(plan.policy.auth ? { profileId: plan.policy.auth.profileId } : {}),
+    quarantined: quarantineReason !== undefined,
+    quarantineReason,
+    hits,
+    auditEveryN,
+    allowedOrigins: graduatedReadOrigins(policy),
+    profileId: policy.auth?.profileId,
   };
 }
 
@@ -449,22 +357,15 @@ export function graduatedReadFailureStatus(result: GraduatedReadFailureResult): 
   return { status: 400, code: "bad_request" };
 }
 
-export function graduatedReadErrorBody(
+export const graduatedReadErrorBody = (
   code: GraduatedReadErrorCode,
   requestId: string,
-  options: Readonly<{ reason?: string; detail?: string; result?: GraduatedReadFailureResult }> = {},
-): GraduatedReadErrorBody {
-  const { reason, detail, result } = options;
-  return {
-    error: {
-      code,
-      ...(reason !== undefined ? { reason } : {}),
-      ...(detail !== undefined ? { detail } : {}),
-      requestId,
-    },
-    ...(result ? { result } : {}),
-  };
-}
+  {
+    reason,
+    detail,
+    result,
+  }: Readonly<{ reason?: string; detail?: string; result?: GraduatedReadFailureResult }> = {},
+): GraduatedReadErrorBody => ({ error: { code, reason, detail, requestId }, result });
 
 export type GraduatedReadRoute =
   | Readonly<{ op: "list" | "register" | "run" | "unmatched" }>
@@ -480,14 +381,8 @@ export function matchGraduatedReadRoute(method: string, path: string): Graduated
   const [rawId = "", action, ...rest] = path.slice(prefix.length + 1).split("/");
   if (rest.length > 0) return { op: "unmatched" };
   if (rawId === "run" && action === undefined && method === "POST") return { op: "run" };
-  let planId: string;
-  try {
-    planId = decodeURIComponent(rawId);
-  } catch {
-    return { op: "invalid_plan_id" };
-  }
-  if (!isGraduatedReadPlanId(planId)) return { op: "invalid_plan_id" };
-  if (action === "execute" && method === "POST") return { op: "execute", planId };
-  if (action === undefined && method === "DELETE") return { op: "delete", planId };
+  if (planId(rawId) === undefined) return { op: "invalid_plan_id" };
+  if (action === "execute" && method === "POST") return { op: "execute", planId: rawId };
+  if (action === undefined && method === "DELETE") return { op: "delete", planId: rawId };
   return { op: "unmatched" };
 }

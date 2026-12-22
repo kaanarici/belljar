@@ -56,7 +56,6 @@ export {
   type SpendingCapOptions,
   usdToMicroUsd,
 } from "./budget/index.ts";
-export { type RuntimeCatalogContext, runtimeCatalogHandlers } from "./catalog-handlers.ts";
 export {
   ActionRefusalError,
   createPointerState,
@@ -177,16 +176,7 @@ export {
 export { sweepStaleRecordingDirs } from "./recording-temp.ts";
 export { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 export { executeSandboxedScript } from "./script.ts";
-export {
-  isOnePasswordRef,
-  loadSecretManifest,
-  ONEPASSWORD_DEFAULT_TIMEOUT_MS,
-  type ResolveOnePasswordOptions,
-  type ResolveSecretEntriesOptions,
-  resolveOnePasswordRef,
-  resolveSecretEntries,
-  type SecretManifestEntry,
-} from "./secret-loader.ts";
+export { loadSecretManifest, type SecretManifestEntry } from "./secret-loader.ts";
 export {
   createOpenAICompatibleModel,
   type ModelCompletionResult,

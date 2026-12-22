@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import type { ActionStep, ObservedActionRequest } from "@belljar/contracts";
+import { isPlainObject } from "@belljar/contracts";
 import * as Trace from "./trace-format.ts";
 import { parseAndVerifyTrace } from "./trace-reader.ts";
 import {
@@ -9,7 +11,6 @@ import {
   compileFail,
   type ExpectedActionRequest,
   inferJsonShape,
-  isRecord,
 } from "./workflow-model.ts";
 import * as WorkflowParams from "./workflow-params.ts";
 import { POSITIONAL_REF, runCompiledWorkflow } from "./workflow-replay.ts";
@@ -53,7 +54,7 @@ const STEP_FIELDS = new Map<string, readonly string[]>([
 function isTargetValue(value: unknown): boolean {
   return (
     typeof value === "string" ||
-    (isRecord(value) &&
+    (isPlainObject(value) &&
       ((typeof value.x === "number" && typeof value.y === "number") ||
         typeof value.role === "string" ||
         typeof value.name === "string"))
@@ -61,7 +62,7 @@ function isTargetValue(value: unknown): boolean {
 }
 
 function isActionStep(value: unknown): value is ActionStep {
-  if (!isRecord(value) || typeof value.op !== "string") return false;
+  if (!isPlainObject(value) || typeof value.op !== "string") return false;
   const fields = STEP_FIELDS.get(value.op);
   if (!fields?.every((f) => (f === "target" ? isTargetValue(value[f]) : typeof value[f] === "string")))
     return false;
@@ -90,10 +91,10 @@ function compileActionStep(entry: Trace.TraceActionEntry): ActionStep {
   }
 
   const expectation = step.expect;
-  const request = isRecord(expectation) ? expectation.request : undefined;
+  const request = isPlainObject(expectation) ? expectation.request : undefined;
   const pattern =
-    isRecord(request) && typeof request.path === "string" ? REGEX_LITERAL.exec(request.path) : null;
-  if (isRecord(expectation) && isRecord(request) && pattern) {
+    isPlainObject(request) && typeof request.path === "string" ? REGEX_LITERAL.exec(request.path) : null;
+  if (isPlainObject(expectation) && isPlainObject(request) && pattern) {
     const { path: _path, ...rest } = request;
     step.expect = {
       ...expectation,

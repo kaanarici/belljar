@@ -1,16 +1,13 @@
 import { debuglog } from "node:util";
 import {
   type AccessAuditLog,
-  CATALOG_ERRORS,
-  CATALOG_MIN_CLIENT_VERSION,
-  CATALOG_VERSION,
-  CATALOG_VERSION_HEADER,
   classifyAnonDenialReason,
   decodeOpRequest,
   type HealthReply,
   HTTP_V1_ROUTES,
-  isCatalogOpName,
-  negotiateCatalogVersion,
+  isPageOp,
+  isPlainObject,
+  OP_ERRORS,
   type OpRequest,
   parseIfMatchGeneration,
   readBoundedJson as readBoundedJsonResult,
@@ -120,8 +117,8 @@ export function makeErrorResponse(
   requestId: string,
   options: { reason?: string; retryAfterMs?: number; retryable?: boolean; authenticated?: boolean } = {},
 ): Response {
-  const catalogMeta = (CATALOG_ERRORS as Readonly<Record<string, { retryable: boolean }>>)[code];
-  const retryable = options.retryable ?? catalogMeta?.retryable;
+  const known: Readonly<Record<string, { retryable: boolean } | undefined>> = OP_ERRORS;
+  const retryable = options.retryable ?? known[code]?.retryable;
   const body: WireErrorBody = {
     error: {
       code,
@@ -158,33 +155,12 @@ export function assertAllowedRequestOrigin(req: Request, serverOrigin: string): 
   throw new DaemonHttpError(403, "forbidden", "origin_not_allowed", undefined, { retryable: false });
 }
 
-/** Decodes `/ops` body and negotiates `x-belljar-catalog-version` for catalog operations. */
-export function decodeOpsBodyWithVersion(
-  req: Request,
-  rawBody: unknown,
-): { request: OpRequest; negotiatedVersion?: string } {
-  const rawOp =
-    typeof rawBody === "object" && rawBody !== null && !Array.isArray(rawBody)
-      ? (rawBody as { op?: unknown }).op
-      : undefined;
-  let clientVersion: string = CATALOG_VERSION;
-  let negotiatedVersion: string | undefined;
-  if (typeof rawOp === "string" && isCatalogOpName(rawOp)) {
-    const header = req.headers.get(CATALOG_VERSION_HEADER);
-    const effective = header === null && rawOp === "snapshot" ? CATALOG_MIN_CLIENT_VERSION : (header ?? "");
-    const ver = negotiateCatalogVersion(effective, CATALOG_MIN_CLIENT_VERSION, CATALOG_VERSION);
-    if (!ver.ok) {
-      throw new DaemonHttpError(426, "version_unsupported", ver.reason, undefined, { retryable: false });
-    }
-    clientVersion = ver.version;
-    negotiatedVersion = ver.version;
-  }
-  const decoded = decodeOpRequest(rawBody, clientVersion);
-  if (!decoded.ok) {
-    const code = typeof rawOp === "string" && isCatalogOpName(rawOp) ? "invalid_argument" : "bad_request";
-    throw new DaemonHttpError(400, code, decoded.reason, undefined, { retryable: false });
-  }
-  return { request: decoded.value, ...(negotiatedVersion ? { negotiatedVersion } : {}) };
+/** Page reads name a bad argument as `invalid_argument`, every other operation as `bad_request`. */
+export function decodeOpsBody(raw: unknown): OpRequest {
+  const decoded = decodeOpRequest(raw);
+  if (decoded.ok) return decoded.value;
+  const code = isPlainObject(raw) && isPageOp(raw.op) ? "invalid_argument" : "bad_request";
+  throw new DaemonHttpError(400, code, decoded.reason, undefined, { retryable: false });
 }
 
 /** Records HTTP-level access denials into the dual-lane I06 audit log (authenticated vs anonymous). */
@@ -196,12 +172,7 @@ export function recordDaemonHttpDenial(
   err: DaemonHttpError,
 ): void {
   if (!auditLog) return;
-  const isAccessDenial =
-    err.status === 401 ||
-    err.status === 403 ||
-    err.status === 404 ||
-    err.status === 410 ||
-    err.status === 426;
+  const isAccessDenial = err.status === 401 || err.status === 403 || err.status === 404 || err.status === 410;
   if (!isAccessDenial) return;
   let principalId = err.principalId;
   let credentialId = err.credentialId;
@@ -275,9 +246,6 @@ export function parseBoundedWaitMs(raw: string | null, defaultMs: number, maxMs:
 const PROFILE_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const MAX_PROFILE_ORIGINS = 64;
 
-const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
 export function badRequest(reason: string): DaemonHttpError {
   return new DaemonHttpError(400, "bad_request", reason);
 }
@@ -328,14 +296,14 @@ export function decodeProfileRequest(
 
 /** Splits the optional `profileId`/`profileAllowedOrigins` extension off a create body before the wire decoder. */
 export function splitCreateProfile(raw: unknown): { rest: unknown; profile?: Leases.LeaseProfileRequest } {
-  if (!isPlainRecord(raw) || (!("profileId" in raw) && !("profileAllowedOrigins" in raw)))
+  if (!isPlainObject(raw) || (!("profileId" in raw) && !("profileAllowedOrigins" in raw)))
     return { rest: raw };
   const { profileId, profileAllowedOrigins, ...rest } = raw;
   return { rest, profile: decodeProfileRequest(profileId, profileAllowedOrigins) };
 }
 
 export function decodeStrictBody(raw: unknown, allowed: readonly string[]): Record<string, unknown> {
-  if (!isPlainRecord(raw)) throw badRequest("body_must_be_object");
+  if (!isPlainObject(raw)) throw badRequest("body_must_be_object");
   const unknown = Object.keys(raw).find((k) => !allowed.includes(k));
   if (unknown) throw badRequest(`unknown_field_${unknown}`);
   return raw;

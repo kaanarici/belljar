@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# GENERATED from packages/contracts/src/catalog.ts. Do not edit.
-from .catalog_client import CATALOG_CLIENT_VERSION, CatalogClient
+from .catalog_client import CatalogClient
 from .catalog_types import (
     CATALOG_ERRORS,
     CATALOG_OP_FIELDS,
     CATALOG_OP_NAMES,
-    CATALOG_VERSION_HEADER,
-    GENERATED_CATALOG_MIN_CLIENT,
-    GENERATED_CATALOG_VERSION,
     MAX_RESPONSE_BYTES,
     STATE_HEADER,
     STATE_HEADER_NONE,
@@ -38,11 +34,9 @@ from .local_daemon import (
 )
 
 __all__ = [
-    "CATALOG_CLIENT_VERSION",
     "CATALOG_ERRORS",
     "CATALOG_OP_FIELDS",
     "CATALOG_OP_NAMES",
-    "CATALOG_VERSION_HEADER",
     "DAEMON_DEFAULT_IDLE_SHUTDOWN_MS",
     "DAEMON_HEALTH_PATH",
     "DAEMON_JOURNAL_FILE",
@@ -60,8 +54,6 @@ __all__ = [
     "ENV_IDLE_SHUTDOWN_MS",
     "ENV_RUNTIME_DIR",
     "ENV_XDG_RUNTIME_DIR",
-    "GENERATED_CATALOG_MIN_CLIENT",
-    "GENERATED_CATALOG_VERSION",
     "MAX_RESPONSE_BYTES",
     "STATE_HEADER",
     "STATE_HEADER_NONE",

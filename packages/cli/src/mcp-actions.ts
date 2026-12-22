@@ -1,13 +1,6 @@
+import { isPlainObject } from "@belljar/contracts";
 import type { ActionStep, NetworkRequestPart } from "@belljar/sdk";
-import {
-  isRecord,
-  type JsonSchema,
-  objectSchema,
-  opt,
-  str,
-  type ToolAnnotations,
-  ToolError,
-} from "./mcp-tools.ts";
+import { type JsonSchema, objectSchema, opt, str, type ToolAnnotations, ToolError } from "./mcp-tools.ts";
 
 const waitModes = ["commit", "domcontentloaded", "load"] as const;
 const step = (doc: string, ...fields: string[]) => ({ fields, doc });
@@ -41,7 +34,7 @@ const isStepOp = (v: unknown): v is ActionStep["op"] => typeof v === "string" &&
 
 export function parseStep(raw: unknown, index: number, allowEval: boolean): ActionStep {
   const where = `steps[${index}]`;
-  if (!isRecord(raw)) throw new ToolError(`${where} must be an object`);
+  if (!isPlainObject(raw)) throw new ToolError(`${where} must be an object`);
   const op = raw.op;
   if (!isStepOp(op)) throw new ToolError(`${where}.op must be one of ${Object.keys(STEP_OPS).join(", ")}`);
   if (op === "eval" && !allowEval)

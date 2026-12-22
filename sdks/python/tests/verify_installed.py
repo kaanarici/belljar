@@ -99,31 +99,8 @@ def probe_negotiation(browser: belljar.Belljar, *, origin: str) -> dict[str, Any
     with browser.open(allow=[origin], ttl_ms=60_000) as session:
         session.goto(f"{origin}/form")
 
-        snap_v10 = session.catalog_v10.snapshot(interactive=True)
-        w0_v10 = session.catalog_v10.watch(after=0, wait_ms=0)
-        out["v10SnapshotOk"] = bool(snap_v10.get("tree"))
-        out["v10WatchOk"] = bool(w0_v10.get("events"))
-
-        unsupported_statuses: dict[str, int] = {}
-        for bad_ver in ("0.9", "1.2", "2.0", ""):
-            try:
-                session.transport.call_op("snapshot", {}, catalog_version=bad_ver)
-                unsupported_statuses[bad_ver] = 200
-            except CatalogOpError as exc:
-                unsupported_statuses[bad_ver] = exc.status
-                if exc.code != "version_unsupported" or exc.retryable is not False:
-                    raise AssertionError(f"Bad error for version {bad_ver!r}: {exc.code} {exc.retryable}")
-        out["unsupportedStatuses"] = unsupported_statuses
-
         try:
-            session.transport.call_op("snapshot", {"includeProvenance": True}, catalog_version="1.0")
-            out["v11FieldUnderV10Status"] = 200
-        except CatalogOpError as exc:
-            out["v11FieldUnderV10Status"] = exc.status
-            out["v11FieldUnderV10Code"] = exc.code
-
-        try:
-            session.transport.call_op("watch", {"cursor": 0}, catalog_version="1.1")
+            session.transport.call_op("watch", {"cursor": 0})
             out["unknownFieldStatus"] = 200
         except CatalogOpError as exc:
             out["unknownFieldStatus"] = exc.status
@@ -329,7 +306,6 @@ def main() -> int:
     results: dict[str, Any] = {
         "importedFrom": str(pkg_file),
         "pythonExecutable": sys.executable,
-        "catalogVersion": belljar.CATALOG_CLIENT_VERSION,
         "pinnedBinaryPath": str(resolved_bin),
         "pinnedBinarySha256": bin_sha256,
         "tiers": {},

@@ -1,6 +1,4 @@
 import {
-  CATALOG_VERSION,
-  CATALOG_VERSION_HEADER,
   formatGenerationEtag,
   HTTP_V1_ROUTES,
   type OpMap,
@@ -100,7 +98,6 @@ export function requestOp<K extends OpName>(
     headers: {
       "if-match": formatGenerationEtag(generation),
       "idempotency-key": key,
-      [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
       "x-belljar-state": "none",
       ...(effectRun ? { "x-belljar-effect-run": effectRun, connection: "close" } : {}),
     },

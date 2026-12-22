@@ -109,11 +109,8 @@ export class LeaseReaper {
     Lease.closeCdpGateways(managed, WS_CLOSE_CODES.LEASE_ENDED, "lease_ended");
     managed.opLane.close();
     managed.runtime?.removeLiveViewers();
-    // Disable fill/inject/register before the fence while keeping vault redaction active until trace
-    // archival finishes; then wipe secrets unconditionally.
-    const secrets = this.ctx.backend.leaseSecrets;
-    if (secrets?.seal) secrets.seal(managed.leaseId);
-    else if (!managed.runtime?.activeTraceRecording()) secrets?.clear(managed.leaseId);
+    // No more filling or registering; redaction goes on until the traces are archived and the lease ends.
+    this.ctx.backend.getLeaseSecretVault?.(managed.leaseId)?.seal();
 
     // Await kernel-level egress fence confirmation (if async) BEFORE clearing managed.runtime
     // so any seal failure preserves the runtime handle in custody for subsequent retries!
@@ -137,7 +134,7 @@ export class LeaseReaper {
         Date.now() + 10_000,
       );
     } finally {
-      secrets?.clear(managed.leaseId);
+      this.ctx.backend.getLeaseSecretVault?.(managed.leaseId)?.clear();
     }
     removeLeaseFilesDir(managed);
     cleanupStagedExtensions(managed);

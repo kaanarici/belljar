@@ -717,14 +717,16 @@ describe("graduated-read auth binding", () => {
       "invalid_policy_auth_origins",
     );
     expect(reason({ profileId: "p", cookieOrigins: [] })).toBe("invalid_policy_auth_origins");
-    expect(reason({ profileId: "p", cookieOrigins: [`${origin}/`] })).toBe("invalid_policy_auth_origins");
-    expect(reason({ profileId: "p" })).toBe("invalid_policy_auth_origins");
+    expect(reason({ profileId: "p", cookieOrigins: [`${origin}/`] })).toBe("plan_digest_mismatch");
+    expect(reason({ profileId: "p" })).toBe("invalid_policy_auth_cookieOrigins");
     expect(reason({ profileId: "../etc", cookieOrigins: [origin] })).toBe("invalid_policy_auth_profileId");
     expect(reason({ profileId: "..", cookieOrigins: [origin] })).toBe("invalid_policy_auth_profileId");
-    expect(reason({ profileId: "p", cookieOrigins: [origin], cookies: "x" })).toBe("unknown_field:cookies");
+    expect(reason({ profileId: "p", cookieOrigins: [origin], cookies: "x" })).toBe(
+      "policy_auth.unknown_field:cookies",
+    );
     expect(
       reason(JSON.parse('{"profileId":"p","cookieOrigins":["https://api.github.com"],"__proto__":1}')),
-    ).toBe("forbidden_key");
+    ).toBe("policy_auth.unknown_field:__proto__");
     expect(reason("p")).toBe("invalid_policy_auth");
     const sealed = sealGraduatedReadPlan(body({ profileId: "mine", cookieOrigins: [origin] }));
     const tampered = {

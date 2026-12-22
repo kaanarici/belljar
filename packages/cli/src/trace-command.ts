@@ -2,8 +2,7 @@
 // `belljar trace compile|replay` and remote `belljar view` trace fetching with fail-closed key pinning.
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { readSecretFile } from "@belljar/contracts";
-import { isValidTraceId, MAX_TRACE_BYTES } from "@belljar/contracts/traces";
+import { isValidTraceId, MAX_TRACE_BYTES, readSecretFile } from "@belljar/contracts";
 import {
   type CompiledStep,
   type CompiledStepResult,

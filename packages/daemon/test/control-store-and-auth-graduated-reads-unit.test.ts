@@ -5,8 +5,6 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  CATALOG_VERSION,
-  CATALOG_VERSION_HEADER,
   type CreateReply,
   createEmptyResourceByteMap,
   formatGenerationEtag,
@@ -150,7 +148,6 @@ async function call(origin: string, method: string, path: string, key: string, b
       "content-type": "application/json",
       "idempotency-key": randomUUID(),
       "if-match": formatGenerationEtag(1),
-      [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });

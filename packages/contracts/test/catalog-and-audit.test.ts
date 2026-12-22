@@ -4,178 +4,30 @@ import {
   AccessAuditLog,
   type AccessAuditRecord,
   ANON_DENIAL_BUCKET_MS,
-  CATALOG_CLI_SPECS,
-  CATALOG_MCP_TOOLS,
-  CATALOG_MIN_CLIENT_VERSION,
-  CATALOG_VERSION,
-  CatalogDispatcher,
   CatalogOpError,
-  catalogRightsForControl,
   classifyAnonDenialReason,
   decodeOpRequest,
-  negotiateCatalogVersion,
-  parseCatalogCliInput,
-  validateCatalogOpInput,
 } from "../src/index.ts";
 
-describe("generated operation catalog: version negotiation, validation, and dispatch", () => {
-  test("negotiates 1.0..1.1 and rejects unsupported versions with version_unsupported (426)", () => {
-    expect(negotiateCatalogVersion("1.0")).toEqual({ ok: true, version: "1.0" });
-    expect(negotiateCatalogVersion("1.1")).toEqual({ ok: true, version: "1.1" });
-    for (const bad of ["", "0.9", "1.2", "2.0", "1", "v1.1", "abc"]) {
-      const res = negotiateCatalogVersion(bad);
-      expect(res.ok).toBe(false);
-      if (!res.ok) expect(res.code).toBe("version_unsupported");
-    }
-    expect(CATALOG_MIN_CLIENT_VERSION).toBe("1.0");
-    expect(CATALOG_VERSION).toBe("1.1");
+describe("page reads: one field table for HTTP, CLI and MCP", () => {
+  const bad = (op: string, args: object) => decodeOpRequest({ op, args });
+
+  test("accepts listed fields inside their bounds and names what it refuses", () => {
+    expect(bad("snapshot", { maxNodes: 2500, interactive: true, includeProvenance: true }).ok).toBe(true);
+    expect(bad("watch", { after: 0, limit: 20, waitMs: 500, interactive: true }).ok).toBe(true);
+    expect(bad("snapshot", { bogus: 1 })).toEqual({ ok: false, reason: "unknown_field:bogus" });
+    expect(bad("snapshot", { maxNodes: 99_999 })).toEqual({ ok: false, reason: "invalid_maxNodes" });
+    expect(bad("snapshot", { maxNodes: "5" })).toEqual({ ok: false, reason: "invalid_maxNodes" });
+    expect(bad("watch", { after: -1 })).toEqual({ ok: false, reason: "invalid_after" });
+    expect(bad("watch", { cursor: 0 })).toEqual({ ok: false, reason: "unknown_field:cursor" });
   });
 
-  test("enforces per-field since versions and rejects unknown fields", () => {
-    expect(validateCatalogOpInput("snapshot", { diff: false, includeProvenance: true }, "1.1").ok).toBe(true);
-    const n1Snap = validateCatalogOpInput("snapshot", { diff: false, includeProvenance: true }, "1.0");
-    expect(n1Snap).toEqual({
-      ok: false,
-      code: "invalid_argument",
-      reason: "unknown_field:snapshot.includeProvenance",
+  test("CatalogOpError carries the HTTP status and whether a retry may help", () => {
+    expect(new CatalogOpError("invalid_argument", "invalid_after")).toMatchObject({
+      status: 400,
+      retryable: false,
     });
-
-    expect(validateCatalogOpInput("watch", { after: 0, limit: 10, interactive: true }, "1.1").ok).toBe(true);
-    const n1Watch = validateCatalogOpInput("watch", { after: 0, interactive: true }, "1.0");
-    expect(n1Watch).toEqual({
-      ok: false,
-      code: "invalid_argument",
-      reason: "unknown_field:watch.interactive",
-    });
-
-    expect(validateCatalogOpInput("snapshot", { bogus: 1 }, "1.1")).toEqual({
-      ok: false,
-      code: "invalid_argument",
-      reason: "unknown_field:snapshot.bogus",
-    });
-    expect(validateCatalogOpInput("watch", { after: -1 }, "1.1")).toEqual({
-      ok: false,
-      code: "invalid_argument",
-      reason: "watch.after_below_min",
-    });
-  });
-
-  test("decodeOpRequest delegates snapshot and watch to generated validators", () => {
-    expect(decodeOpRequest({ op: "snapshot", args: { maxNodes: 2500, interactive: true } }).ok).toBe(true);
-    expect(decodeOpRequest({ op: "watch", args: { after: 0, limit: 20, waitMs: 500 } }).ok).toBe(true);
-    expect(decodeOpRequest({ op: "watch", args: { cursor: 0 } })).toEqual({
-      ok: false,
-      reason: "unknown_field:watch.cursor",
-    });
-    expect(decodeOpRequest({ op: "snapshot", args: { maxNodes: 99_999 } })).toEqual({
-      ok: false,
-      reason: "snapshot.maxNodes_above_max",
-    });
-  });
-
-  test("CLI flag parser and MCP tool table are generated from the same catalog", () => {
-    expect(Object.keys(CATALOG_CLI_SPECS).sort()).toEqual(["snapshot", "watch"]);
-    expect(CATALOG_MCP_TOOLS.map((t) => t.name)).toEqual(["browser_snapshot", "browser_watch"]);
-    expect(parseCatalogCliInput("watch", { after: "5", "wait-ms": "250", interactive: true })).toEqual({
-      ok: true,
-      value: { after: 5, waitMs: 250, interactive: true },
-    });
-    expect(parseCatalogCliInput("watch", { after: "abc" })).toEqual({
-      ok: false,
-      reason: "invalid_flag:--after_must_be_integer",
-    });
-  });
-
-  test("CatalogDispatcher enforces version -> auth -> rights -> schema and audits denials", async () => {
-    const records: AccessAuditRecord[] = [];
-    const auditLog = new AccessAuditLog({ nodeId: "unit-node", sink: (r) => records.push(r) });
-    const dispatcher = new CatalogDispatcher<{ id: string }>({
-      snapshot: async () => ({
-        snapshotId: 1,
-        url: "https://a.test/",
-        title: "A",
-        tree: 'page "A"',
-        nodes: {},
-        nodeCount: 1,
-        interactiveCount: 0,
-        diffMode: "full",
-        estimatedTokens: 3,
-        savedTokens: 0,
-        webMcpTools: [],
-        snapshotMs: 1,
-        capturedAtMs: 1,
-        cursor: 0,
-      }),
-      watch: async () => ({ cursor: 1, events: [], hasMore: false, truncated: false, droppedBefore: 0 }),
-    });
-
-    await expect(
-      dispatcher.invoke(
-        { id: "s1" },
-        {
-          op: "snapshot",
-          args: {},
-          clientVersion: "2.0",
-          auth: { authenticated: true, principalId: "p1", rights: ["session:read"] },
-          auditLog,
-        },
-      ),
-    ).rejects.toMatchObject({ code: "version_unsupported", status: 426, retryable: false });
-
-    await expect(
-      dispatcher.invoke(
-        { id: "s1" },
-        {
-          op: "watch",
-          args: {},
-          clientVersion: "1.1",
-          auth: { authenticated: false, rights: [] },
-          auditLog,
-        },
-      ),
-    ).rejects.toMatchObject({ code: "unauthenticated", status: 401, retryable: false });
-
-    await expect(
-      dispatcher.invoke(
-        { id: "s1" },
-        {
-          op: "snapshot",
-          args: {},
-          clientVersion: "1.1",
-          auth: { authenticated: true, principalId: "p1", credentialId: "k1", rights: [] },
-          auditLog,
-        },
-      ),
-    ).rejects.toMatchObject({ code: "forbidden", status: 403, retryable: false });
-
-    expect(catalogRightsForControl("observer", "read")).toEqual(["session:read"]);
-    expect(catalogRightsForControl("owner", "full")).toEqual([
-      "session:read",
-      "session:write",
-      "session:control",
-    ]);
-
-    const ok = await dispatcher.invoke(
-      { id: "s1" },
-      {
-        op: "watch",
-        args: { after: 0 },
-        clientVersion: "1.1",
-        auth: { authenticated: true, principalId: "p1", rights: ["session:read"] },
-        auditLog,
-      },
-    );
-    expect(ok.negotiatedVersion).toBe("1.1");
-    expect(ok.value.cursor).toBe(1);
-    expect(records.filter((r) => r.kind === "auth_deny")).toHaveLength(2);
-    auditLog.flush(Date.now() + ANON_DENIAL_BUCKET_MS, true);
-    expect(records.filter((r) => r.kind === "anon_deny_bucket")).toHaveLength(1);
-  });
-
-  test("CatalogOpError exposes stable HTTP status and retryable metadata", () => {
-    const err = new CatalogOpError("version_unsupported", "client_2.0");
-    expect(err.status).toBe(426);
-    expect(err.retryable).toBe(false);
+    expect(new CatalogOpError("operation_busy")).toMatchObject({ status: 429, retryable: true });
   });
 });
 

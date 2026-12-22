@@ -16,17 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from belljar import (
-    CATALOG_CLIENT_VERSION,
     CATALOG_ERRORS,
     CATALOG_OP_FIELDS,
     CATALOG_OP_NAMES,
-    CATALOG_VERSION_HEADER,
-    GENERATED_CATALOG_MIN_CLIENT,
-    GENERATED_CATALOG_VERSION,
     BelljarHttpError,
     BrowserSession,
     CatalogClient,
-    CatalogClientV10,
     CatalogOpError,
     create_browser,
     stop_local_daemon,
@@ -53,40 +48,33 @@ from belljar.transport import (
 class RecordingTransport:
     def __init__(self, reply: dict[str, Any] | None = None) -> None:
         self.transport_kind = "remote"
-        self.calls: list[tuple[str, dict[str, Any], str | None]] = []
+        self.calls: list[tuple[str, dict[str, Any]]] = []
         self.reply = reply or {}
 
     def invoke(
         self,
         op: str,
         args: dict[str, Any],
-        *,
-        client_version: str | None = None,
     ) -> dict[str, Any]:
-        self.calls.append((op, dict(args), client_version))
+        self.calls.append((op, dict(args)))
         return dict(self.reply)
 
 
 class CatalogUnitTest(unittest.TestCase):
     def test_generated_metadata(self) -> None:
-        self.assertEqual(GENERATED_CATALOG_VERSION, "1.1")
-        self.assertEqual(GENERATED_CATALOG_MIN_CLIENT, "1.0")
-        self.assertEqual(CATALOG_CLIENT_VERSION, "1.1")
-        self.assertEqual(CATALOG_VERSION_HEADER, "x-belljar-catalog-version")
         self.assertEqual(STATE_HEADER, "x-belljar-state")
         self.assertEqual(STATE_HEADER_NONE, "none")
         self.assertEqual(CATALOG_OP_NAMES, ("snapshot", "watch"))
-        self.assertIn("version_unsupported", CATALOG_ERRORS)
-        self.assertEqual(CATALOG_ERRORS["version_unsupported"], (426, False))
+        self.assertEqual(CATALOG_ERRORS["operation_busy"], (429, True))
 
-    def test_v11_client_serializes_wire_keys_and_omits_none(self) -> None:
+    def test_client_serializes_wire_keys_and_omits_none(self) -> None:
         transport = RecordingTransport({"tree": "root"})
         client = CatalogClient(transport)
         res = client.snapshot(max_nodes=50, include_provenance=True, interactive=False, query=None)
         self.assertEqual(res, {"tree": "root"})
         self.assertEqual(
             transport.calls,
-            [("snapshot", {"maxNodes": 50, "includeProvenance": True, "interactive": False}, "1.1")],
+            [("snapshot", {"maxNodes": 50, "includeProvenance": True, "interactive": False})],
         )
 
         transport.calls.clear()
@@ -97,24 +85,9 @@ class CatalogUnitTest(unittest.TestCase):
                 (
                     "watch",
                     {"after": 3, "waitMs": 1500, "pollIntervalMs": 25, "debounceMs": 0, "interactive": True},
-                    "1.1",
                 )
             ],
         )
-
-    def test_v10_client_excludes_v11_fields(self) -> None:
-        transport = RecordingTransport()
-        client_v10 = CatalogClientV10(transport)
-        snap_params = set(inspect.signature(client_v10.snapshot).parameters)
-        watch_params = set(inspect.signature(client_v10.watch).parameters)
-        self.assertNotIn("include_provenance", snap_params)
-        self.assertNotIn("interactive", watch_params)
-
-        client_v10.snapshot(interactive=True)
-        self.assertEqual(transport.calls, [("snapshot", {"interactive": True}, "1.0")])
-
-        with self.assertRaises(TypeError):
-            client_v10.snapshot(include_provenance=True)  # type: ignore[call-arg]
 
     def test_unknown_kwarg_rejected(self) -> None:
         client = CatalogClient(RecordingTransport())
@@ -142,8 +115,8 @@ class CatalogUnitTest(unittest.TestCase):
         self.assertEqual(
             transport.calls,
             [
-                ("snapshot", {"maxNodes": 10, "includeProvenance": True}, "1.1"),
-                ("watch", {"after": 0, "interactive": True}, "1.1"),
+                ("snapshot", {"maxNodes": 10, "includeProvenance": True}),
+                ("watch", {"after": 0, "interactive": True}),
             ],
         )
         with self.assertRaises(TypeError):
@@ -153,12 +126,12 @@ class CatalogUnitTest(unittest.TestCase):
 
     def test_error_mapping_and_non_json_http_errors(self) -> None:
         body = json.dumps(
-            {"error": {"code": "version_unsupported", "reason": "bad_ver", "retryable": False}}
+            {"error": {"code": "invalid_argument", "reason": "bad_ver", "retryable": False}}
         ).encode("utf-8")
         with self.assertRaises(CatalogOpError) as ctx:
             _raise_http_error(426, body, None)
         self.assertEqual(ctx.exception.status, 426)
-        self.assertEqual(ctx.exception.code, "version_unsupported")
+        self.assertEqual(ctx.exception.code, "invalid_argument")
         self.assertFalse(ctx.exception.retryable)
         self.assertEqual(ctx.exception.reason, "bad_ver")
 

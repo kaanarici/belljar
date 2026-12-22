@@ -384,7 +384,7 @@ export class LeaseCreator {
           await released(control);
           return;
         }
-        const secretVault = this.ctx.backend.leaseSecrets?.getVault(managed.leaseId);
+        const secretVault = this.ctx.backend.getLeaseSecretVault?.(managed.leaseId);
         const runtime = new RuntimeSession(control, {
           ...(managed.humanize !== undefined ? { humanize: managed.humanize } : {}),
           ...(secretVault ? { secretVault } : {}),

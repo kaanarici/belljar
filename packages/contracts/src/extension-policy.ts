@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pure policy primitives for confined MV3 manifests: unique-key JSON check, match patterns, and CSP validation.
+
 import { BelljarError } from "./errors.ts";
+import { isPlainObject } from "./shape.ts";
 
 /** Permissions that could bypass HostEgressBroker, Quiet CDP, host disk/process isolation, or WebRTC rules. */
 export const BLOCKED_EXTENSION_PERMISSIONS: ReadonlySet<string> = new Set([
@@ -74,10 +76,6 @@ export function hasControlChar(s: string): boolean {
     if (code < 0x20 || code === 0x7f) return true;
   }
   return false;
-}
-
-export function isPlainRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /** Strict single-pass JSON scanner rejecting duplicate keys inside any object (including unicode escapes). */
@@ -214,7 +212,7 @@ function isAllowedCspSource(token: string): boolean {
 
 export function validateCsp(raw: unknown): void {
   if (raw === undefined) return;
-  if (!isPlainRecord(raw)) throw new ExtensionValidationError("invalid_content_security_policy");
+  if (!isPlainObject(raw)) throw new ExtensionValidationError("invalid_content_security_policy");
   for (const [k, v] of Object.entries(raw)) {
     if (
       POLLUTING_MANIFEST_KEYS.has(k) ||

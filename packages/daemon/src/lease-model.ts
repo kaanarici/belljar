@@ -2,8 +2,7 @@
 import type { CdpGateway } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
 import { sanitizeRetirementReceipt, WS_CLOSE_CODES } from "@belljar/contracts";
-import type { RegisterLeaseSecretRequest } from "@belljar/contracts/secrets";
-import type { PinnedProxyHostMap, SecretRegistrationTx, SecretVaultLike } from "@belljar/engine";
+import type { PinnedProxyHostMap, SecretVault } from "@belljar/engine";
 import {
   type LoadedProfile,
   ProfileAuthError,
@@ -93,28 +92,6 @@ export interface DaemonMetricsSnapshot {
   readonly egressBytesTotal: number;
 }
 
-/** Per-lease secret vault custody; absent on backends whose egress path has no tripwire (fails closed). */
-export interface DaemonLeaseSecretsBackend {
-  getVault(leaseId: string): SecretVaultLike | undefined;
-  register(
-    leaseId: string,
-    generation: number,
-    request: RegisterLeaseSecretRequest,
-    principalId: string,
-  ): Contracts.SecretHandle;
-  registerWithRestore?(
-    leaseId: string,
-    generation: number,
-    request: RegisterLeaseSecretRequest,
-    principalId: string,
-  ): SecretRegistrationTx;
-  list(leaseId: string, generation: number): Contracts.SecretHandle[];
-  delete(leaseId: string, generation: number, name: string): boolean;
-  /** Disables fill/inject/register synchronously before revoke while keeping redaction active for trace archival. */
-  seal?(leaseId: string): void;
-  clear(leaseId: string): void;
-}
-
 /** A host backend that may expose its admission controller so capacity can report real host sizing. */
 export interface DaemonHostBackend extends Contracts.HostBackend {
   admissionSnapshot?(): Contracts.HostAdmissionSnapshot;
@@ -125,7 +102,10 @@ export interface DaemonHostBackend extends Contracts.HostBackend {
     nextProxy: Contracts.UpstreamProxyConfig | null,
     options?: { closeActiveConnections?: boolean; pinnedProxyHosts?: PinnedProxyHostMap },
   ): Contracts.RotateProxyReply;
-  leaseSecrets?: DaemonLeaseSecretsBackend;
+  /** A lease's secrets; absent on backends whose egress path has no tripwire, so none can be registered. */
+  getLeaseSecretVault?(leaseId: string): SecretVault | undefined;
+  /** The same vault for changing it: throws unless the lease is live at `generation`. */
+  leaseVault?(leaseId: string, generation: number): SecretVault;
 }
 
 /** Host sizing behind admission: physical RAM/cores and the ceilings left after the reserve. */

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { MAX_TRACE_BYTES } from "@belljar/contracts/traces";
+import { MAX_TRACE_BYTES } from "@belljar/contracts";
 import { redactUrl } from "@belljar/engine";
 import { mapStrings } from "./executor/batch.ts";
 import { canonicalJsonStringify } from "./receipts.ts";

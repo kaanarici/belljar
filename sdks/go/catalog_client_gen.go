@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Code generated from packages/contracts/src/catalog.ts (v1.1). DO NOT EDIT.
 
 package belljar
 
 import "context"
-
-const CatalogClientVersion = "1.1"
 
 type CatalogClient struct {
 	transport CatalogTransport
@@ -56,7 +53,7 @@ func (c *CatalogClient) Snapshot(ctx context.Context, in SnapshotCatalogInput) (
 	if in.IncludeProvenance != nil {
 		args["includeProvenance"] = *in.IncludeProvenance
 	}
-	return c.transport.Invoke(ctx, "snapshot", args, CatalogClientVersion)
+	return c.transport.Invoke(ctx, "snapshot", args)
 }
 
 func (c *CatalogClient) Watch(ctx context.Context, in WatchCatalogInput) (map[string]any, error) {
@@ -85,5 +82,5 @@ func (c *CatalogClient) Watch(ctx context.Context, in WatchCatalogInput) (map[st
 	if in.Interactive != nil {
 		args["interactive"] = *in.Interactive
 	}
-	return c.transport.Invoke(ctx, "watch", args, CatalogClientVersion)
+	return c.transport.Invoke(ctx, "watch", args)
 }

@@ -73,9 +73,6 @@ function fakeSession(
         name,
         allowedOrigins: (options as { allowedOrigins: string[] }).allowedOrigins,
         ...((options as { type?: "totp" }).type === "totp" ? { type: "totp" as const } : {}),
-        ...((options as { inject?: SecretHandle["inject"] }).inject
-          ? { inject: (options as { inject?: SecretHandle["inject"] }).inject, blindOnly: true }
-          : {}),
       };
       handles.push(handle);
       return handle;
@@ -127,9 +124,8 @@ describe("Phase 3 MCP handle-only secret tools (unit)", () => {
         },
         {
           name: "api_bearer",
-          value: "tok_blind_999888",
+          value: "tok_bearer_999888",
           allowedOrigins: ["https://app.example.test"],
-          inject: { target: { kind: "header", name: "Authorization", prefix: "Bearer " } },
         },
       ],
       createBrowser: () =>
@@ -180,10 +176,10 @@ describe("Phase 3 MCP handle-only secret tools (unit)", () => {
       const secretsText = secretsReply.result.content[0]?.text ?? "";
       expect(secretsText).not.toContain("Sup3rS3cretPassword!");
       expect(secretsText).not.toContain("JBSWY3DPEHPK3PXP");
-      expect(secretsText).not.toContain("tok_blind_999888");
+      expect(secretsText).not.toContain("tok_bearer_999888");
       const secretsPayload = JSON.parse(secretsText) as { secrets: SecretHandle[] };
       expect(secretsPayload.secrets.map((s) => s.name)).toEqual(["login_pass", "mfa_totp", "api_bearer"]);
-      expect(secretsPayload.secrets[2]?.blindOnly).toBe(true);
+      expect(secretsPayload.secrets[1]?.type).toBe("totp");
 
       // Passing raw `value` is rejected by strict additionalProperties: false schema.
       const rejectedRaw = (await handler.handle({

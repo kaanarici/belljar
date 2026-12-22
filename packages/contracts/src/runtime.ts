@@ -42,7 +42,8 @@ export interface SnapshotNodeQuery {
   caseSensitive?: boolean;
 }
 
-export interface PageSnapshot {
+/** What a snapshot says on every surface; the SDK adds `find` and `findAll`. */
+export interface SnapshotCatalogResult {
   snapshotId: number;
   url: string;
   title: string;
@@ -58,17 +59,24 @@ export interface PageSnapshot {
   capturedAtMs: number;
   cursor?: number;
   truncated?: boolean;
-  searchMatch?: {
-    readonly matchText: string;
-    readonly totalLines: number;
-    readonly matchedLines: number;
-  };
-  provenance?: {
-    readonly origin: string;
-    readonly frameCount: number;
-    readonly linkCount: number;
-    readonly refCount: number;
-  };
+  searchMatch?: SnapshotSearchMatchWire;
+  provenance?: SnapshotProvenanceSummary;
+}
+
+export interface SnapshotSearchMatchWire {
+  readonly matchText: string;
+  readonly totalLines: number;
+  readonly matchedLines: number;
+}
+
+export interface SnapshotProvenanceSummary {
+  readonly origin: string;
+  readonly frameCount: number;
+  readonly linkCount: number;
+  readonly refCount: number;
+}
+
+export interface PageSnapshot extends SnapshotCatalogResult {
   find(query: SnapshotNodeQuery): SnapshotNode | undefined;
   findAll(query: SnapshotNodeQuery): SnapshotNode[];
 }

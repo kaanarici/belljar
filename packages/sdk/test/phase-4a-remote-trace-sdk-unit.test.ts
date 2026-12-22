@@ -8,14 +8,17 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { ControlAuthError, LeaseExpiredError, StaleGenerationError, sha256Hex } from "@belljar/contracts";
 import {
+  ControlAuthError,
   encodeTracePubKeyHeader,
+  LeaseExpiredError,
+  StaleGenerationError,
+  sha256Hex,
   TRACE_CONTENT_TYPE,
   TRACE_PUBKEY_HEADER,
   TRACE_SHA256_HEADER,
   traceFileResponse,
-} from "@belljar/contracts/traces";
+} from "@belljar/contracts";
 import {
   compileTrace,
   parseAndVerifyTrace,

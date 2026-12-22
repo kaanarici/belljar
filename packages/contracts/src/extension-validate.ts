@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Confined Manifest V3 Chrome extension manifest validator and archive validator.
+
 import {
   assertUniqueJsonKeys,
   BLOCKED_EXTENSION_PERMISSIONS,
@@ -7,12 +8,12 @@ import {
   ExtensionValidationError,
   hasControlChar,
   isForbiddenExtensionReason,
-  isPlainRecord,
   POLLUTING_MANIFEST_KEYS,
   readMatchPatternList,
   validateCsp,
 } from "./extension-policy.ts";
 import { sha256Hex } from "./s3-sigv4.ts";
+import { isPlainObject } from "./shape.ts";
 import { normalizeZipPath, parseZipEntries, type ZipFileEntry } from "./zip.ts";
 
 export {
@@ -106,7 +107,7 @@ function validateContentScripts(raw: unknown, fileSet?: ReadonlySet<string>): vo
   if (raw === undefined) return;
   if (!Array.isArray(raw) || raw.length > 64) throw new ExtensionValidationError("invalid_content_scripts");
   for (const cs of raw) {
-    if (!isPlainRecord(cs)) throw new ExtensionValidationError("invalid_content_scripts");
+    if (!isPlainObject(cs)) throw new ExtensionValidationError("invalid_content_scripts");
     readMatchPatternList(cs.matches, "content_scripts_matches", true);
     readMatchPatternList(cs.exclude_matches, "content_scripts_exclude_matches", false);
     if (cs.world !== undefined && cs.world !== "ISOLATED" && cs.world !== "MAIN") {
@@ -132,7 +133,7 @@ function validateWebAccessibleResources(raw: unknown): void {
     throw new ExtensionValidationError("invalid_web_accessible_resources");
   }
   for (const entry of raw) {
-    if (!isPlainRecord(entry)) throw new ExtensionValidationError("invalid_web_accessible_resources");
+    if (!isPlainObject(entry)) throw new ExtensionValidationError("invalid_web_accessible_resources");
     if (entry.matches !== undefined) {
       readMatchPatternList(entry.matches, "web_accessible_resources_matches", false);
     }
@@ -151,7 +152,7 @@ function validateWebAccessibleResources(raw: unknown): void {
 
 function validateReferencedFiles(manifest: Record<string, unknown>, fileSet: ReadonlySet<string>): void {
   if (manifest.background !== undefined) {
-    if (!isPlainRecord(manifest.background)) throw new ExtensionValidationError("invalid_background");
+    if (!isPlainObject(manifest.background)) throw new ExtensionValidationError("invalid_background");
     if ("scripts" in manifest.background || "page" in manifest.background) {
       throw new ExtensionValidationError("mv2_background_unsupported");
     }
@@ -163,7 +164,7 @@ function validateReferencedFiles(manifest: Record<string, unknown>, fileSet: Rea
     }
   }
   if (manifest.action !== undefined) {
-    if (!isPlainRecord(manifest.action)) throw new ExtensionValidationError("invalid_action");
+    if (!isPlainObject(manifest.action)) throw new ExtensionValidationError("invalid_action");
     if (manifest.action.default_popup !== undefined) {
       if (typeof manifest.action.default_popup !== "string" || !manifest.action.default_popup) {
         throw new ExtensionValidationError("invalid_action");
@@ -178,19 +179,19 @@ function validateReferencedFiles(manifest: Record<string, unknown>, fileSet: Rea
     assertFileExists(manifest.options_page, fileSet, "options_page");
   }
   if (manifest.options_ui !== undefined) {
-    if (!isPlainRecord(manifest.options_ui) || typeof manifest.options_ui.page !== "string") {
+    if (!isPlainObject(manifest.options_ui) || typeof manifest.options_ui.page !== "string") {
       throw new ExtensionValidationError("invalid_options_ui");
     }
     assertFileExists(manifest.options_ui.page, fileSet, "options_ui");
   }
   if (manifest.side_panel !== undefined) {
-    if (!isPlainRecord(manifest.side_panel) || typeof manifest.side_panel.default_path !== "string") {
+    if (!isPlainObject(manifest.side_panel) || typeof manifest.side_panel.default_path !== "string") {
       throw new ExtensionValidationError("invalid_side_panel");
     }
     assertFileExists(manifest.side_panel.default_path, fileSet, "side_panel");
   }
   if (manifest.declarative_net_request !== undefined) {
-    if (!isPlainRecord(manifest.declarative_net_request)) {
+    if (!isPlainObject(manifest.declarative_net_request)) {
       throw new ExtensionValidationError("invalid_declarative_net_request");
     }
     const resources = manifest.declarative_net_request.rule_resources;
@@ -198,14 +199,14 @@ function validateReferencedFiles(manifest: Record<string, unknown>, fileSet: Rea
       throw new ExtensionValidationError("invalid_declarative_net_request");
     }
     for (const rule of resources) {
-      if (!isPlainRecord(rule) || typeof rule.path !== "string" || !rule.path) {
+      if (!isPlainObject(rule) || typeof rule.path !== "string" || !rule.path) {
         throw new ExtensionValidationError("invalid_declarative_net_request");
       }
       assertFileExists(rule.path, fileSet, "declarative_net_request_rule");
     }
   }
   if (manifest.icons !== undefined) {
-    if (!isPlainRecord(manifest.icons)) throw new ExtensionValidationError("invalid_icons");
+    if (!isPlainObject(manifest.icons)) throw new ExtensionValidationError("invalid_icons");
     for (const iconPath of Object.values(manifest.icons)) {
       if (typeof iconPath !== "string" || !iconPath) throw new ExtensionValidationError("invalid_icons");
       assertFileExists(iconPath, fileSet, "icon");
@@ -241,7 +242,7 @@ export function validateExtensionManifest(
   } catch {
     throw new ExtensionValidationError("invalid_manifest_json");
   }
-  if (!isPlainRecord(parsed)) throw new ExtensionValidationError("invalid_manifest_json");
+  if (!isPlainObject(parsed)) throw new ExtensionValidationError("invalid_manifest_json");
   for (const key of Object.keys(parsed)) {
     if (POLLUTING_MANIFEST_KEYS.has(key)) throw new ExtensionValidationError("forbidden_manifest_key");
     if (BLOCKED_MANIFEST_FIELDS.has(key)) {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Per-domain upstream proxy routing: first matching rule wins, otherwise the default proxy chain.
 import net from "node:net";
-import { normalizeProxyDomainPattern } from "@belljar/contracts/proxy";
+import { normalizeProxyDomainPattern } from "@belljar/contracts";
 import { parseIpv6Bytes } from "./ip.ts";
 import type { ParsedProxyRouteRule, ParsedUpstreamProxy } from "./proxy-config.ts";
 

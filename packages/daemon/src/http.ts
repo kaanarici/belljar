@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
-import {
-  CATALOG_MIN_CLIENT_VERSION,
-  CATALOG_VERSION,
-  decodeCreateLease,
-  HTTP_V1_ROUTES,
-  WIRE_LIMITS,
-} from "@belljar/contracts";
+import { decodeCreateLease, HTTP_V1_ROUTES, PROTOCOL_VERSION, WIRE_LIMITS } from "@belljar/contracts";
 import type { Server } from "bun";
 import { type DaemonAuditWiring, serveAuditRequest } from "./audit-wiring.ts";
 import { extractBearerToken } from "./auth.ts";
@@ -96,11 +90,7 @@ async function serveNodeRequest(
     );
   }
   if (req.method === "GET" && path === HTTP_V1_ROUTES.version) {
-    return makeJsonResponse(
-      200,
-      { version: CATALOG_VERSION, minClient: CATALOG_MIN_CLIENT_VERSION },
-      requestId,
-    );
+    return makeJsonResponse(200, PROTOCOL_VERSION, requestId);
   }
   if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
     return healthResponse(manager, requestId);

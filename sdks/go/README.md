@@ -1,6 +1,6 @@
 # Belljar Go SDK
 
-Go client for Belljar sessions, covering the unified operation catalog (`snapshot` and `watch`), navigation, actions, tabs, screenshots, human handoff, downloads and uploads, encrypted profiles, live view grants, and CDP endpoint grants.
+Go client for Belljar sessions, covering snapshots, watching page changes, navigation, actions, tabs, screenshots, human handoff, downloads and uploads, encrypted profiles, live view grants, and CDP endpoint grants.
 Zero third-party runtime dependencies (Go 1.22+ standard library only).
 
 ## Install

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { isPlainObject } from "@belljar/contracts";
 
 export type TimelineKind = "navigate" | "action" | "snapshot" | "http" | "note" | "tab" | "judge" | "goal";
 
@@ -31,11 +33,10 @@ export interface Timeline {
 }
 
 export type Rec = Record<string, unknown>;
-export const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
 export const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
 export const num = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
-const records = (v: unknown): Rec[] => (Array.isArray(v) ? v.filter(isRec) : []);
+const records = (v: unknown): Rec[] => (Array.isArray(v) ? v.filter(isPlainObject) : []);
 const detail = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
 const lines = (...values: unknown[]) => values.map(detail).filter(Boolean).join("\n");
 
@@ -53,8 +54,8 @@ function usage(metrics: Rec, timeline: Timeline) {
 }
 
 function receiptEvent(label: string, entry: Rec): TimelineEvent {
-  const receipt = isRec(entry.receipt) ? entry.receipt : entry;
-  const step = isRec(entry.step) ? entry.step : {};
+  const receipt = isPlainObject(entry.receipt) ? entry.receipt : entry;
+  const step = isPlainObject(entry.step) ? entry.step : {};
   const op = str(receipt.op) ?? str(step.op);
   const status = str(receipt.effect) ?? str(receipt.outcome);
   const ok =
@@ -105,13 +106,14 @@ function transcriptEvent(entry: Rec): TimelineEvent {
         : (str(entry.kind) ?? "model"));
   const label = `Turn ${turn + 1} · Iteration ${stepIndex + 1} · ${source}`;
   const base = { turn, stepIndex, label, url: str(entry.url) };
-  if (entry.kind === "judge" && isRec(entry.verdict)) return { ...verdictEvent(entry.verdict), ...base };
-  if (isRec(entry.receipt)) return { ...receiptEvent(label, entry), turn, stepIndex };
+  if (entry.kind === "judge" && isPlainObject(entry.verdict))
+    return { ...verdictEvent(entry.verdict), ...base };
+  if (isPlainObject(entry.receipt)) return { ...receiptEvent(label, entry), turn, stepIndex };
   return {
     ...base,
     kind: entry.kind === "judge" ? "judge" : "note",
     ok: !entry.error && entry.kind === "plan",
-    status: isRec(entry.error) ? str(entry.error.code) : undefined,
+    status: isPlainObject(entry.error) ? str(entry.error.code) : undefined,
     detail: lines(entry.model, entry.usage, entry.summary, entry.output, entry.error),
   };
 }
@@ -123,7 +125,7 @@ function taskEvents(task: Rec, timeline: Timeline) {
   const turns = records(task.turns);
   const transcript = records(task.transcript);
   const hits = num(task.cacheHits) ?? 0;
-  const verdict = isRec(task.judge) ? str(task.judge.verdict) : undefined;
+  const verdict = isPlainObject(task.judge) ? str(task.judge.verdict) : undefined;
   if (turns.length)
     cards.push([
       `${Math.round((100 * hits) / turns.length)}%`,
@@ -141,12 +143,12 @@ function taskEvents(task: Rec, timeline: Timeline) {
       label: i ? `Follow-up ${i}: ${goal}` : `Goal: ${goal}`,
       status: str(turn.status),
       ok: turn.status === "completed",
-      detail: lines(turn.summary, turn.output, isRec(turn.error) ? turn.error.message : turn.error),
+      detail: lines(turn.summary, turn.output, isPlainObject(turn.error) ? turn.error.message : turn.error),
     });
     const iterations = entries.length ? entries : records(turn.steps);
     for (const entry of iterations) events.push(transcriptEvent(entry));
     const judge = turn.judge ?? (i === turns.length - 1 ? task.judge : undefined);
-    if (isRec(judge) && !entries.some((e) => e.kind === "judge" && isRec(e.verdict)))
+    if (isPlainObject(judge) && !entries.some((e) => e.kind === "judge" && isPlainObject(e.verdict)))
       events.push(verdictEvent(judge));
   }
   if (task.error && !turns.at(-1)?.error)
@@ -215,13 +217,13 @@ function recordingEvents(manifest: Rec, timeline: Timeline) {
 }
 
 export function collectArtifact(value: Rec, timeline: Timeline): boolean {
-  const manifest = isRec(value.recording) ? value.recording : value;
+  const manifest = isPlainObject(value.recording) ? value.recording : value;
   if (Array.isArray(manifest.frames) && typeof manifest.recordingId === "string") {
     recordingEvents(manifest, timeline);
     return true;
   }
   const { events } = timeline;
-  if (isRec(value.metrics)) usage(value.metrics, timeline);
+  if (isPlainObject(value.metrics)) usage(value.metrics, timeline);
   if (str(value.session)) timeline.meta.push(["session", String(value.session)]);
   if (Array.isArray(value.turns) && Array.isArray(value.steps)) {
     taskEvents(value, timeline);
@@ -239,17 +241,17 @@ export function collectArtifact(value: Rec, timeline: Timeline): boolean {
     if (!value.receipts.length)
       events.push({ kind: "note", label: "replay", ok: value.ok !== false, detail: detail(value.error) });
   } else if (
-    isRec(value.receipt) ||
+    isPlainObject(value.receipt) ||
     value.kind === "act" ||
     value.kind === "replay" ||
-    (str(value.actionId) && str(value.op) && isRec(value.evidence))
+    (str(value.actionId) && str(value.op) && isPlainObject(value.evidence))
   ) {
     events.push(receiptEvent(value.kind === "replay" ? "replay" : "act", value));
   } else if (
     value.kind === "observe" ||
     Array.isArray(value.candidates) ||
     value.kind === "extract" ||
-    ("data" in value && isRec(value.metrics))
+    ("data" in value && isPlainObject(value.metrics))
   ) {
     const observe = value.kind === "observe" || Array.isArray(value.candidates);
     events.push({

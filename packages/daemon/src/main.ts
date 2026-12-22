@@ -3,10 +3,9 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
-import { ArtifactCli } from "@belljar/contracts";
+import { ArtifactCli, parsePemCertificates } from "@belljar/contracts";
 import { AuditCli } from "@belljar/contracts/audit";
 import { ControlStoreCli } from "@belljar/contracts/control-store";
-import { parsePemCertificates } from "@belljar/contracts/proxy";
 import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@belljar/sandbox";
 import { startAgent } from "./agent-front.ts";
 import { daemonUsage, type ParsedDaemonCliConfig, parseDaemonCliArgs } from "./daemon-options.ts";

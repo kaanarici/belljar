@@ -1,4 +1,5 @@
 import type * as Contracts from "@belljar/contracts";
+import { MAX_SECRETS_PER_LEASE } from "@belljar/contracts";
 import type { BrowserSlot, OrphanedChromeCleanup } from "./browser-slots.ts";
 import type { CdpSendOptions } from "./cdp.ts";
 import { SecretVault } from "./egress.ts";
@@ -32,7 +33,7 @@ export interface ActiveLeaseRecord extends LeaseRecordBase {
   slotAbortController?: AbortController;
   pendingCreateSlot?: Promise<void>;
   extensionBootstrap?: ExtensionTargetBootstrap;
-  /** Lease-scoped secrets, layered over the provider vault and wiped when the lease ends. */
+  /** The lease's secrets, on top of the browser's; wiped when the lease ends. */
   secretVault?: SecretVault;
 }
 
@@ -41,7 +42,8 @@ export async function bindSlot(
   record: ActiveLeaseRecord,
   slot: BrowserSlot,
   bootMode: Contracts.BootMode,
-  startupTimeoutMs = 30_000,
+  startupTimeoutMs: number,
+  browserVault: SecretVault | undefined,
 ) {
   const bindAbort = new AbortController();
   record.slotAbortController = bindAbort;
@@ -50,7 +52,7 @@ export async function bindSlot(
     signal: bindAbort.signal,
   };
   try {
-    return await bindSlotInner(lease, record, slot, bootMode, sendOptions);
+    return await bindSlotInner(lease, record, slot, bootMode, browserVault, sendOptions);
   } finally {
     if (record.slotAbortController === bindAbort) record.slotAbortController = undefined;
   }
@@ -61,18 +63,18 @@ async function bindSlotInner(
   record: ActiveLeaseRecord,
   slot: BrowserSlot,
   bootMode: Contracts.BootMode,
-  sendOptions?: CdpSendOptions,
+  browserVault: SecretVault | undefined,
+  sendOptions: CdpSendOptions,
 ) {
   const rebindStart = performance.now();
   const generation = record.machine.transition("rebinding", lease.generation);
-  record.secretVault ??= new SecretVault();
+  record.secretVault ??= new SecretVault(browserVault, MAX_SECRETS_PER_LEASE);
   slot.broker.bind(
     lease.leaseId,
     generation,
     record.spec.egressPolicy,
     record.spec.upstreamProxy,
     record.secretVault,
-    record.spec.principalId,
   );
   const rebindMs = Math.round(performance.now() - rebindStart);
 

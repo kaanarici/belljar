@@ -1,50 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-// Per-session secret registration, listing, deletion, and ergonomic fill/TOTP helpers (local + remote + fleet).
+// Secrets of one session: registering, listing and deleting them here or on a daemon, and filling by name.
 import type * as Contracts from "@belljar/contracts";
 import {
   ControlAuthError,
+  type DeleteLeaseSecretReply,
   formatGenerationEtag,
+  isValidSecretName,
   LeaseExpiredError,
+  type ListLeaseSecretsReply,
+  type RegisterLeaseSecretRequest,
   SecretVaultError,
   type SecretVaultErrorCode,
   StaleGenerationError,
 } from "@belljar/contracts";
-import {
-  type BlindInjectionTarget,
-  type DeleteLeaseSecretReply,
-  isValidSecretName,
-  type ListLeaseSecretsReply,
-  type RegisterLeaseSecretRequest,
-  type SecretInjectionRule,
-} from "@belljar/contracts/secrets";
 import type { LocalLeaseProvider, SecretVault } from "@belljar/engine";
-import {
-  isOnePasswordRef,
-  loadSecretManifest,
-  ONEPASSWORD_DEFAULT_TIMEOUT_MS,
-  type ResolveOnePasswordOptions,
-  type ResolveSecretEntriesOptions,
-  resolveOnePasswordRef,
-  resolveSecretEntries,
-  type SecretManifestEntry,
-} from "@belljar/runtime";
 import { RemoteBrowserControl, RemoteHttpError } from "./remote-control.ts";
-
-export {
-  type BlindInjectionTarget,
-  type DeleteLeaseSecretReply,
-  isOnePasswordRef,
-  type ListLeaseSecretsReply,
-  loadSecretManifest,
-  ONEPASSWORD_DEFAULT_TIMEOUT_MS,
-  type RegisterLeaseSecretRequest,
-  type ResolveOnePasswordOptions,
-  type ResolveSecretEntriesOptions,
-  resolveOnePasswordRef,
-  resolveSecretEntries,
-  type SecretInjectionRule,
-  type SecretManifestEntry,
-};
 
 export interface FillSecretOptions extends Contracts.ActOptions {
   readonly snapshotId?: number;
@@ -65,101 +35,101 @@ export interface SessionSecretBackend {
   delete(name: string): Promise<boolean>;
 }
 
-const VAULT_CODES = new Set<string>([
+const invalid = (detail: string) => new SecretVaultError("invalid_secret", detail);
+
+const VAULT_CODES: readonly string[] = [
   "unknown_secret",
   "origin_not_allowed",
   "invalid_secret",
-  "blind_only_secret",
   "secret_limit_exceeded",
   "tripwire_unavailable",
-]);
+] satisfies SecretVaultErrorCode[];
 
-function mapRemoteSecretError(error: unknown, leaseId: string, generation: number): unknown {
+/** The daemon answers with codes; callers get the same error types as from a local session. */
+function toSecretError(error: unknown, { leaseId, generation }: RemoteBrowserControl): unknown {
   if (!(error instanceof RemoteHttpError)) return error;
-  if (error.code === "stale_generation") return new StaleGenerationError(leaseId, generation, -1);
-  if (error.code === "lease_expired") return new LeaseExpiredError(leaseId, Date.now());
-  if (error.code === "forbidden")
-    return new ControlAuthError("capability_exceeded", leaseId, error.reason ?? "forbidden");
-  if (error.reason && VAULT_CODES.has(error.reason)) {
-    return new SecretVaultError(error.reason as SecretVaultErrorCode, error.reason);
+  const { code, reason } = error;
+  if (code === "stale_generation") return new StaleGenerationError(leaseId, generation, -1);
+  if (code === "lease_expired") return new LeaseExpiredError(leaseId, Date.now());
+  if (code === "forbidden") return new ControlAuthError("capability_exceeded", leaseId, reason ?? code);
+  if (reason && VAULT_CODES.includes(reason)) {
+    return new SecretVaultError(reason as SecretVaultErrorCode, reason);
   }
   return error;
 }
 
-function assertSessionPrincipal(requested: string | undefined, sessionPrincipalId: string): void {
-  if (requested === undefined) return;
-  if (requested.trim() !== sessionPrincipalId) {
-    throw new SecretVaultError(
-      "invalid_secret",
-      "session secrets are bound to the session principal and cannot target another principalId",
-    );
-  }
-}
-
-function createRemoteSecretBackend(control: RemoteBrowserControl, principalId: string): SessionSecretBackend {
-  const call = async <T>(
-    subPath: string,
-    init: { method: "GET" | "POST" | "DELETE"; body?: unknown; ifMatch?: boolean },
-  ): Promise<T> => {
+function remoteSecrets(control: RemoteBrowserControl): SessionSecretBackend {
+  const call = async <T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> => {
     try {
-      const headers: Record<string, string> = {};
-      if (init.ifMatch) headers["if-match"] = formatGenerationEtag(control.generation);
-      if (init.body !== undefined) headers["content-type"] = "application/json";
-      const res = await control.leaseRequest(subPath, {
+      const res = await control.leaseRequest(`/secrets${path}`, {
         operation: "secrets",
-        method: init.method,
-        headers,
-        ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+        method,
+        headers: {
+          ...(method === "GET" ? {} : { "if-match": formatGenerationEtag(control.generation) }),
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
       });
       return (await res.json()) as T;
     } catch (error) {
-      throw mapRemoteSecretError(error, control.leaseId, control.generation);
+      throw toSecretError(error, control);
     }
   };
   return {
-    register(name, value, options) {
-      assertSessionPrincipal(options.principalId, principalId);
-      const body: RegisterLeaseSecretRequest = {
-        name,
-        value,
-        allowedOrigins: [...options.allowedOrigins],
-        ...(options.minLength !== undefined ? { minLength: options.minLength } : {}),
-        ...(options.type !== undefined ? { type: options.type } : {}),
-        ...(options.inject !== undefined ? { inject: options.inject } : {}),
-        ...(options.allowDomFill !== undefined ? { allowDomFill: options.allowDomFill } : {}),
-      };
-      return call<Contracts.SecretHandle>("/secrets", { method: "POST", body, ifMatch: true });
+    register(name, value, { principalId: _own, ...scope }) {
+      const request: RegisterLeaseSecretRequest = { ...scope, name, value };
+      return call("POST", "", request);
     },
-    async list() {
-      const reply = await call<ListLeaseSecretsReply>("/secrets", { method: "GET" });
-      return [...reply.secrets];
-    },
-    async delete(name) {
-      if (!isValidSecretName(name)) {
-        throw new SecretVaultError("invalid_secret", "name must be 1-64 chars of [A-Za-z0-9_.-]");
-      }
-      const reply = await call<DeleteLeaseSecretReply>(`/secrets/${encodeURIComponent(name)}`, {
-        method: "DELETE",
-        ifMatch: true,
-      });
-      return reply.deleted;
-    },
+    list: async () => [...(await call<ListLeaseSecretsReply>("GET", "")).secrets],
+    delete: async (name) =>
+      (await call<DeleteLeaseSecretReply>("DELETE", `/${encodeURIComponent(name)}`)).deleted,
   };
 }
 
-function mergeHandles(
-  browserHandles: readonly Contracts.SecretHandle[],
-  leaseHandles: readonly Contracts.SecretHandle[],
-  principalId: string,
-): Contracts.SecretHandle[] {
-  const byName = new Map<string, Contracts.SecretHandle>();
-  for (const h of browserHandles) {
-    if (h.principalId === undefined || h.principalId === principalId) byName.set(h.name, h);
-  }
-  for (const h of leaseHandles) {
-    if (h.principalId === undefined || h.principalId === principalId) byName.set(h.name, h);
-  }
-  return [...byName.values()];
+function localSecrets(
+  control: Contracts.BrowserControl,
+  lease: Contracts.ReadyLease,
+  localProvider: LocalLeaseProvider | null,
+  browserVault: SecretVault,
+): SessionSecretBackend {
+  const { leaseId, principalId } = lease;
+  const assertMayChange = (): void => {
+    if (control.role === "observer") {
+      throw new ControlAuthError("observer_mutation_forbidden", leaseId, "observer cannot change secrets");
+    }
+    if (control.capability === "read") {
+      throw new ControlAuthError("capability_exceeded", leaseId, "read capability cannot change secrets");
+    }
+  };
+  const isVisible = (handle: Contracts.SecretHandle) =>
+    handle.principalId === undefined || handle.principalId === principalId;
+  /** The lease's own vault, or a caller-supplied one shared with other sessions. */
+  const vault = () => localProvider?.leaseVault(leaseId, lease.generation) ?? browserVault;
+  const assertNotShared = (name: string): void => {
+    const existing = localProvider ? undefined : browserVault.list().find((handle) => handle.name === name);
+    if (existing && existing.principalId !== principalId) throw invalid(`${name} is owned by another scope`);
+  };
+  return {
+    async register(name, value, options) {
+      assertMayChange();
+      assertNotShared(name);
+      const guards = control as { ensureSecretGuardsArmed?: () => Promise<void> };
+      return vault().registerArmed(name, value, { ...options, principalId }, () =>
+        guards.ensureSecretGuardsArmed?.(),
+      );
+    },
+    list: async () => vault().list().filter(isVisible),
+    async delete(name) {
+      assertMayChange();
+      assertNotShared(name);
+      const deleted = vault().delete(name);
+      if (!deleted && localProvider && browserVault.getHandle(name, principalId)) {
+        const call = `browser.deleteSecret(${JSON.stringify(name)})`;
+        throw invalid(`${name} is registered on the browser vault; call ${call} instead`);
+      }
+      return deleted;
+    },
+  };
 }
 
 export function createSessionSecretBackend(params: {
@@ -169,84 +139,28 @@ export function createSessionSecretBackend(params: {
   readonly browserVault: SecretVault;
   readonly secretTripwireWired: boolean;
 }): SessionSecretBackend {
-  const { control, lease, localProvider, browserVault, secretTripwireWired } = params;
-  if (control instanceof RemoteBrowserControl) {
-    return createRemoteSecretBackend(control, lease.principalId);
-  }
-  const principalId = lease.principalId;
-  const ensureGuards = () =>
-    (control as { ensureSecretGuardsArmed?: () => Promise<void> }).ensureSecretGuardsArmed?.();
-  const assertLocalMutate = (op: string): void => {
-    if (control.role === "observer") {
-      throw new ControlAuthError("observer_mutation_forbidden", lease.leaseId, `observer cannot ${op}`);
-    }
-    if (control.capability === "read") {
-      throw new ControlAuthError("capability_exceeded", lease.leaseId, `read capability cannot ${op}`);
-    }
-  };
+  const { control, lease } = params;
+  const isRemote = control instanceof RemoteBrowserControl;
+  const backend = isRemote
+    ? remoteSecrets(control)
+    : localSecrets(control, lease, params.localProvider, params.browserVault);
   return {
+    list: backend.list,
     async register(name, value, options) {
-      assertLocalMutate("registerSecret");
-      if (!secretTripwireWired) {
+      if (!isRemote && !params.secretTripwireWired) {
         throw new SecretVaultError(
           "tripwire_unavailable",
           "secret handles need the exfiltration tripwire: use the built-in local provider, or pass the provider's vault as createBrowser({ secretVault })",
         );
       }
-      assertSessionPrincipal(options.principalId, principalId);
-      const req: RegisterLeaseSecretRequest = {
-        name,
-        value,
-        allowedOrigins: [...options.allowedOrigins],
-        ...(options.minLength !== undefined ? { minLength: options.minLength } : {}),
-        ...(options.type !== undefined ? { type: options.type } : {}),
-        ...(options.inject !== undefined ? { inject: options.inject } : {}),
-        ...(options.allowDomFill !== undefined ? { allowDomFill: options.allowDomFill } : {}),
-      };
-      if (!localProvider) {
-        const existing = browserVault.list().find((h) => h.name === name);
-        if (existing && existing.principalId !== principalId) {
-          throw new SecretVaultError("invalid_secret", `${name} is owned by another scope`);
-        }
+      if (options.principalId !== undefined && options.principalId.trim() !== lease.principalId) {
+        throw invalid("session secrets belong to the session's principal and cannot target another one");
       }
-      const tx = localProvider
-        ? localProvider.registerLeaseSecretWithRestore(lease.leaseId, lease.generation, req, principalId)
-        : browserVault.registerWithRestore(name, value, { ...options, principalId });
-      try {
-        await ensureGuards();
-        tx.commit();
-      } catch (error) {
-        tx.rollback();
-        throw error;
-      }
-      return tx.handle;
-    },
-    async list() {
-      const leaseHandles = localProvider
-        ? localProvider.listLeaseSecrets(lease.leaseId, lease.generation)
-        : [];
-      return mergeHandles(browserVault.list(), leaseHandles, principalId);
+      return backend.register(name, value, options);
     },
     async delete(name) {
-      assertLocalMutate("deleteSecret");
-      if (!isValidSecretName(name)) {
-        throw new SecretVaultError("invalid_secret", "name must be 1-64 chars of [A-Za-z0-9_.-]");
-      }
-      if (localProvider) {
-        const deleted = localProvider.deleteLeaseSecret(lease.leaseId, lease.generation, name);
-        if (!deleted && browserVault.getHandle(name, principalId)) {
-          throw new SecretVaultError(
-            "invalid_secret",
-            `${name} is registered on the browser vault; call browser.deleteSecret(${JSON.stringify(name)}) instead`,
-          );
-        }
-        return deleted;
-      }
-      const existing = browserVault.list().find((h) => h.name === name);
-      if (existing && existing.principalId !== principalId) {
-        throw new SecretVaultError("invalid_secret", `${name} is owned by another scope`);
-      }
-      return existing ? browserVault.delete(name) : false;
+      if (!isValidSecretName(name)) throw invalid("name must be 1-64 chars of [A-Za-z0-9_.-]");
+      return backend.delete(name);
     },
   };
 }
@@ -254,39 +168,22 @@ export function createSessionSecretBackend(params: {
 export function fillSessionSecret(
   act: (step: Contracts.ActionStep, options?: Contracts.ActOptions) => Promise<Contracts.ActReceipt>,
   target: Contracts.ActionTarget,
-  secretName: string,
-  options: FillSecretOptions = {},
+  secret: string,
+  { snapshotId, timeoutMs, mode, delayMs, ...options }: FillSecretOptions = {},
 ): Promise<Contracts.ActReceipt> {
-  const { snapshotId, timeoutMs, mode, delayMs, ...actOptions } = options;
-  const common = {
-    ...(snapshotId !== undefined ? { snapshotId } : {}),
-    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-  };
-  const step: Contracts.ActionStep =
-    mode === "type"
-      ? {
-          op: "type",
-          target,
-          secret: secretName,
-          ...(delayMs !== undefined ? { delayMs } : {}),
-          ...common,
-        }
-      : { op: "fill", target, secret: secretName, ...common };
-  return act(step, actOptions);
+  const step = { target, secret, snapshotId, timeoutMs };
+  return act(mode === "type" ? { op: "type", delayMs, ...step } : { op: "fill", ...step }, options);
 }
 
 export async function fillSessionTotp(
   list: () => Promise<Contracts.SecretHandle[]>,
-  act: (step: Contracts.ActionStep, options?: Contracts.ActOptions) => Promise<Contracts.ActReceipt>,
+  act: Parameters<typeof fillSessionSecret>[0],
   target: Contracts.ActionTarget,
-  secretName: string,
-  options: FillSecretOptions = {},
+  secret: string,
+  options?: FillSecretOptions,
 ): Promise<Contracts.ActReceipt> {
-  const handles = await list();
-  const handle = handles.find((h) => h.name === secretName);
-  if (!handle) throw new SecretVaultError("unknown_secret", `no secret named ${secretName}`);
-  if (handle.type !== "totp") {
-    throw new SecretVaultError("invalid_secret", `${secretName} is not a TOTP secret`);
-  }
-  return fillSessionSecret(act, target, secretName, options);
+  const handle = (await list()).find((entry) => entry.name === secret);
+  if (!handle) throw new SecretVaultError("unknown_secret", `no secret named ${secret}`);
+  if (handle.type !== "totp") throw invalid(`${secret} is not a TOTP secret`);
+  return fillSessionSecret(act, target, secret, options);
 }

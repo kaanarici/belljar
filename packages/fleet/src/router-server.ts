@@ -3,12 +3,11 @@ import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import {
   type AccessAuditLog,
-  CATALOG_MIN_CLIENT_VERSION,
-  CATALOG_VERSION,
   type CreateLease,
   decodeCreateLease,
   type HealthReply,
   HTTP_V1_ROUTES,
+  PROTOCOL_VERSION,
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
@@ -446,11 +445,7 @@ export function serveFleetRouter(
         if (req.method === "POST" && path === HTTP_V1_ROUTES.adminDrain)
           return audit.drain(req, router, requestId);
         if (req.method === "GET" && path === HTTP_V1_ROUTES.version)
-          return jsonResponse(
-            200,
-            { version: CATALOG_VERSION, minClient: CATALOG_MIN_CLIENT_VERSION },
-            requestId,
-          );
+          return jsonResponse(200, PROTOCOL_VERSION, requestId);
         if (req.method === "GET" && path === HTTP_V1_ROUTES.health) {
           const ok = await router.isHealthy();
           const state: HealthReply["state"] = router.isDraining()

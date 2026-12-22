@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { isPlainObject } from "@belljar/contracts";
 import { SemanticError } from "./model.ts";
 
 /**
@@ -46,14 +47,11 @@ const KEYWORDS = new Set([
 ]);
 const MAX_DEPTH = 16;
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
 /** Refuses schemas with keywords the validator would silently ignore. */
 export function checkExtractSchema(raw: unknown, path = "$", depth = 0): ExtractSchema {
   const bad = (why: string) => new SemanticError("invalid_schema", `schema ${path}: ${why}`);
   if (depth > MAX_DEPTH) throw bad(`nested deeper than ${MAX_DEPTH}`);
-  if (!isRecord(raw)) throw bad("must be an object");
+  if (!isPlainObject(raw)) throw bad("must be an object");
   for (const key of Object.keys(raw)) if (!KEYWORDS.has(key)) throw bad(`unsupported keyword "${key}"`);
   const types = Array.isArray(raw.type) ? raw.type : [raw.type];
   if (types.length === 0 || !types.every((t) => typeof t === "string" && TYPES.has(t)))
@@ -61,7 +59,7 @@ export function checkExtractSchema(raw: unknown, path = "$", depth = 0): Extract
   if (raw.format !== undefined && raw.format !== "uri" && raw.format !== "uri-reference")
     throw bad('format must be "uri" or "uri-reference"');
   if (raw.properties !== undefined) {
-    if (!isRecord(raw.properties)) throw bad("properties must be an object");
+    if (!isPlainObject(raw.properties)) throw bad("properties must be an object");
     for (const [k, v] of Object.entries(raw.properties)) checkExtractSchema(v, `${path}.${k}`, depth + 1);
   }
   if (raw.items !== undefined) checkExtractSchema(raw.items, `${path}[]`, depth + 1);
@@ -131,7 +129,7 @@ export function validateExtracted(
 function matchesType(type: ExtractSchemaType, v: unknown): boolean {
   switch (type) {
     case "object":
-      return isRecord(v);
+      return isPlainObject(v);
     case "array":
       return Array.isArray(v);
     case "string":

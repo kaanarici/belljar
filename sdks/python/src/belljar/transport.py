@@ -20,7 +20,6 @@ from typing import Any, Literal
 
 from ._generated import (
     CATALOG_ERRORS,
-    CATALOG_VERSION_HEADER,
     DAEMON_DEFAULT_IDLE_SHUTDOWN_MS,
     DAEMON_HEALTH_PATH,
     DAEMON_JOURNAL_FILE,
@@ -36,7 +35,6 @@ from ._generated import (
     ENV_IDLE_SHUTDOWN_MS,
     ENV_RUNTIME_DIR,
     ENV_XDG_RUNTIME_DIR,
-    GENERATED_CATALOG_VERSION,
     MAX_RESPONSE_BYTES,
     STATE_HEADER,
     STATE_HEADER_NONE,
@@ -486,7 +484,6 @@ class HttpSessionTransport:
         args: dict[str, Any],
         *,
         idempotency_key: str | None = None,
-        catalog_version: str | None = None,
         timeout: float = 35.0,
     ) -> tuple[Any, dict[str, Any]]:
         self._ensure_open()
@@ -496,8 +493,6 @@ class HttpSessionTransport:
         }
         if idempotency_key is not None:
             headers["idempotency-key"] = idempotency_key
-        if catalog_version is not None:
-            headers[CATALOG_VERSION_HEADER] = catalog_version
         _, data, _ = self._http.request_json(
             "POST",
             self._lease_path("/ops"),
@@ -516,14 +511,12 @@ class HttpSessionTransport:
         args: dict[str, Any],
         *,
         idempotency_key: str | None = None,
-        catalog_version: str | None = None,
         timeout: float = 35.0,
     ) -> Any:
         value, _ = self.call_op_envelope(
             op,
             args,
             idempotency_key=idempotency_key,
-            catalog_version=catalog_version,
             timeout=timeout,
         )
         return value
@@ -594,8 +587,6 @@ class HttpSessionTransport:
         self,
         op: str,
         args: dict[str, Any],
-        *,
-        client_version: str | None = None,
     ) -> dict[str, Any]:
         wait_ms = args.get("waitMs", 0)
         timeout = max(35.0, (float(wait_ms) / 1000.0) + 15.0) if isinstance(wait_ms, (int, float)) else 35.0
@@ -604,6 +595,5 @@ class HttpSessionTransport:
             op,
             args,
             idempotency_key=idem,
-            catalog_version=client_version or GENERATED_CATALOG_VERSION,
             timeout=timeout,
         )

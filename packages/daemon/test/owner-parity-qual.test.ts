@@ -5,8 +5,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  CATALOG_VERSION,
-  CATALOG_VERSION_HEADER,
   formatGenerationEtag,
   type RegisteredWebhook,
   verifyWebhookSignature,
@@ -118,7 +116,6 @@ async function run(mode: "single" | "owners" | "cli") {
         signal: AbortSignal.timeout(8000),
         headers: {
           authorization: `Bearer ${token}`,
-          [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
           "idempotency-key": idem,
           ...(generation ? { "if-match": formatGenerationEtag(generation) } : {}),
           "content-type": "application/json",

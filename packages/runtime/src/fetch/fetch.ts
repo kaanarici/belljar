@@ -9,7 +9,7 @@ import type {
   SessionCookieState,
   UpstreamProxyConfig,
 } from "@belljar/contracts";
-import { parsePemCertificates } from "@belljar/contracts/proxy";
+import { parsePemCertificates } from "@belljar/contracts";
 import { HostEgressBroker, isLoopbackIp, isPrivateOrReservedIp, redactUrl } from "@belljar/engine";
 import { parseIpv6Bytes } from "@belljar/engine/internal";
 import type { EncryptedProfileStore } from "../profiles.ts";

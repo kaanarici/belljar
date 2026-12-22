@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
+import { isPlainObject } from "@belljar/contracts";
 import { isLoopbackHostname } from "./allow.ts";
 import type { JsonRpcId, JsonRpcResponse, McpHandler } from "./mcp-registry.ts";
-import { errorMessage, isRecord } from "./mcp-tools.ts";
+import { errorMessage } from "./mcp-tools.ts";
 
 const MAX_HTTP_BODY_BYTES = 1024 * 1024;
 export const DEFAULT_HTTP_PORT = 8795;
@@ -172,20 +174,20 @@ export async function serveHttp(
     const session = id ? sessions.get(id) : undefined;
     if (id && !session) return httpError(res, 404, "Unknown MCP session");
     const msg = parsed.value;
-    const initializing = isRecord(msg) && msg.method === "initialize";
+    const initializing = isPlainObject(msg) && msg.method === "initialize";
     if (initializing) {
       if (
         id ||
         msg.jsonrpc !== "2.0" ||
         !(typeof msg.id === "string" || typeof msg.id === "number") ||
-        (msg.params !== undefined && !isRecord(msg.params))
+        (msg.params !== undefined && !isPlainObject(msg.params))
       )
         return sendJson(res, 400, rpcError(null, -32600, "Invalid initialize request"));
-    } else if (Array.isArray(msg) && msg.some((m) => isRecord(m) && m.method === "initialize")) {
+    } else if (Array.isArray(msg) && msg.some((m) => isPlainObject(m) && m.method === "initialize")) {
       return httpError(res, 400, "Initialize must be a single request");
     } else if (
       !id &&
-      !(isRecord(msg) && (msg.method === "ping" || msg.method === "notifications/initialized"))
+      !(isPlainObject(msg) && (msg.method === "ping" || msg.method === "notifications/initialized"))
     ) {
       return httpError(res, 400, "Missing Mcp-Session-Id");
     }

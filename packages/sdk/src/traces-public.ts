@@ -8,12 +8,12 @@ export type {
   StartLeaseTraceRequest,
   StopLeaseTraceReply,
   TraceRefusalReason,
-} from "@belljar/contracts/traces";
+} from "@belljar/contracts";
 export {
   MAX_LEASE_TRACE_BYTES,
   MAX_TRACE_BYTES,
   MAX_TRACES_PER_LEASE,
   TraceRefusedError,
-} from "@belljar/contracts/traces";
+} from "@belljar/contracts";
 export type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-trace.ts";
 export { verifyDownloadedTraceResponse } from "./remote-trace.ts";

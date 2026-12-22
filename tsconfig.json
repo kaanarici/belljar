@@ -18,7 +18,6 @@
       "@belljar/contracts/audit": ["./packages/contracts/src/audit.ts"],
       "@belljar/contracts/control-store": ["./packages/contracts/src/control-store.ts"],
       "@belljar/contracts/extensions": ["./packages/contracts/src/extensions.ts"],
-      "@belljar/contracts/proxy": ["./packages/contracts/src/proxy.ts"],
       "@belljar/oracle": ["./packages/oracle/src/index.ts"],
       "@belljar/engine": ["./packages/engine/src/index.ts"],
       "@belljar/engine/internal": ["./packages/engine/src/internal.ts"],

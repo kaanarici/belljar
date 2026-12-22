@@ -25,11 +25,11 @@ describe("dialog wire policy", () => {
       const r = decodeOpRequest({ op: "setDialogPolicy", args });
       return r.ok ? "ok" : r.reason;
     };
-    expect(reason({ policy: "maybe" })).toBe("invalid_dialog_policy");
-    expect(reason({ policy: { accept: "yes" } })).toBe("invalid_dialog_policy");
-    expect(reason({ policy: { accept: true, extra: 1 } })).toBe("invalid_dialog_policy");
-    expect(reason({ policy: { accept: true, once: "yes" } })).toBe("invalid_dialog_policy");
-    expect(reason({ policy: { accept: true, promptText: 7 } })).toBe("invalid_dialog_prompt_text");
+    expect(reason({ policy: "maybe" })).toBe("invalid_policy");
+    expect(reason({ policy: { accept: "yes" } })).toBe("invalid_dialog_accept");
+    expect(reason({ policy: { accept: true, extra: 1 } })).toBe("dialog.unknown_field:extra");
+    expect(reason({ policy: { accept: true, once: "yes" } })).toBe("invalid_dialog_once");
+    expect(reason({ policy: { accept: true, promptText: 7 } })).toBe("invalid_dialog_promptText");
     expect(reason({ policy: "accept", other: 1 })).toContain("other");
   });
 

@@ -14,8 +14,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-
-	"github.com/kaanarici/belljar/sdks/go/v1_0"
 )
 
 func Ptr[T any](v T) *T {
@@ -78,7 +76,6 @@ type BrowserSession struct {
 	Generation int
 	Transport  *HTTPSessionTransport
 	Catalog    *CatalogClient
-	CatalogV10 *v1_0.CatalogClient
 	closed     atomic.Bool
 }
 
@@ -398,7 +395,6 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 		Generation: grantGen,
 		Transport:  transport,
 		Catalog:    NewCatalogClient(transport),
-		CatalogV10: v1_0.NewCatalogClient(transport),
 	}, nil
 }
 

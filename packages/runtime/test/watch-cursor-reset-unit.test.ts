@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
-import { attachSnapshotHelpers, type PageSnapshot, streamWatchCatalog } from "@belljar/contracts";
+import { attachSnapshotHelpers, type PageSnapshot, streamWatch } from "@belljar/contracts";
 import { SessionWatchJournal } from "../src/watch-journal.ts";
 
 function makeFakeSource() {
@@ -162,12 +162,12 @@ describe("SessionWatchJournal cursor eviction reset & bounded history", () => {
     expect(behind.cursor).toBe(2);
   });
 
-  test("streamWatchCatalog lowers its cursor on reset and keeps delivering diffs", async () => {
+  test("streamWatch lowers its cursor on reset and keeps delivering diffs", async () => {
     const fake = makeFakeSource();
     const journal = new SessionWatchJournal(fake.source, { maxStreams: 2 });
     const seen: Array<{ kind: string; seq: number }> = [];
 
-    const stream = streamWatchCatalog((args) => journal.poll(args), {
+    const stream = streamWatch((args) => journal.poll(args), {
       query: "main",
       maxEvents: 5,
       pollIntervalMs: 10,

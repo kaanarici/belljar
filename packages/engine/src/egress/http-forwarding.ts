@@ -24,8 +24,7 @@ import {
 } from "./exchange-streams.ts";
 import { formatAuthorityHost } from "./ip.ts";
 import { type ParsedUpstreamProxy, sanitizeUpstreamErrorReason } from "./proxy-config.ts";
-import type { BodyScanner } from "./secret-tripwire.ts";
-import { SECRET_SCAN_BODY_LIMIT } from "./secret-tripwire.ts";
+import { type BodyScanner, SECRET_SCAN_BODY_LIMIT } from "./secret-vault.ts";
 import { dialSocks5, isSocksProtocol, type Socks5Connection, Socks5Error } from "./socks5.ts";
 import * as TargetPolicy from "./target-policy.ts";
 
@@ -260,7 +259,6 @@ function forwardHttp(
     forwardHeaders[k] = v;
   }
   forwardHeaders.host = parsedUrl.host;
-  state.injectBlindSecrets(exchange.binding, forwardHeaders, parsedUrl, req.method ?? "GET", req.headers);
 
   // Plain-HTTP forwarding has no failover: the first candidate for this host carries the request.
   const proxy = state.proxyCandidatesFor(exchange.ctx.target.hostname)[0] ?? null;

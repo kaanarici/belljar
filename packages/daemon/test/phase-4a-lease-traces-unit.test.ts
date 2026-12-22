@@ -6,22 +6,20 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   type ControlAttachReply,
   type CreateReply,
+  decodeTracePubKeyHeader,
   formatGenerationEtag,
   type LeaseStatus,
-  MemoryArtifactStore,
-  StaleGenerationError,
-} from "@belljar/contracts";
-import { AuditService } from "@belljar/contracts/audit";
-import {
-  decodeTracePubKeyHeader,
   type LeaseTraceSummary,
   type ListLeaseTracesReply,
   MAX_TRACES_PER_LEASE,
+  MemoryArtifactStore,
   TRACE_V1_ROUTES as R,
+  StaleGenerationError,
   type StartLeaseTraceReply,
   TRACE_PUBKEY_HEADER,
   TRACE_SHA256_HEADER,
-} from "@belljar/contracts/traces";
+} from "@belljar/contracts";
+import { AuditService } from "@belljar/contracts/audit";
 import { SecretVault } from "@belljar/engine";
 import { parseAndVerifyTrace } from "@belljar/runtime";
 import { startDaemon } from "../src/index.ts";
@@ -60,7 +58,7 @@ function syntheticBackend(hooks?: {
     delete: (leaseId: string, generation: number, name: string) => vaultOf(leaseId, generation).delete(name),
     seal: (leaseId: string) => {
       hooks?.onSeal?.(leaseId);
-      vaults.get(leaseId)?.sealForTeardown();
+      vaults.get(leaseId)?.seal();
     },
     clear: (leaseId: string) => {
       hooks?.onClear?.(leaseId);

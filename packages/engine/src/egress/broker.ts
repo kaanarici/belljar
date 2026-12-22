@@ -9,7 +9,7 @@ import { handleConnectRequest } from "./connect-tunnel.ts";
 import { failProxyResponse } from "./exchange-streams.ts";
 import { handleHttpProxyRequest } from "./http-forwarding.ts";
 import { type PinnedProxyHostMap, parseProxyRoutes, parseUpstreamProxyConfig } from "./proxy-config.ts";
-import type { SecretVaultLike } from "./vault-compose.ts";
+import type { SecretVault } from "./secret-vault.ts";
 
 const BYTES_PER_DECIMAL_GB = 1_000_000_000;
 
@@ -62,8 +62,7 @@ export class HostEgressBroker {
     generation: number,
     policy: Contracts.EgressPolicy,
     upstreamProxyOverride?: Contracts.UpstreamProxyConfig,
-    leaseSecretVault?: SecretVaultLike,
-    principalId?: string,
+    secretVault?: SecretVault,
   ): void {
     const state = this.#state;
     if (state.binding !== null) {
@@ -80,8 +79,7 @@ export class HostEgressBroker {
       generation,
       epoch: state.bindingEpoch,
       policy,
-      ...(leaseSecretVault ? { secretVault: leaseSecretVault } : {}),
-      ...(principalId ? { principalId } : {}),
+      secretVault,
     };
     state.receipts.clear();
     state.byteTotals = createEmptyResourceByteMap();

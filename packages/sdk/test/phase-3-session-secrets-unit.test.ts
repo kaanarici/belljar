@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Zero-Chrome unit tests for @belljar/sdk session secrets, public entrypoint hygiene, and CapturedTraffic redaction.
 import { describe, expect, test } from "bun:test";
 import type * as Contracts from "@belljar/contracts";
 import { SecretVaultError } from "@belljar/contracts";
 import { SecretVault } from "@belljar/engine";
-import * as SecretsPublic from "../src/secrets-public.ts";
 import { createSessionSecretBackend, fillSessionTotp } from "../src/session-secrets.ts";
 
 const API = "https://api.example.test";
 
-describe("Phase 3 SDK session-secrets & public entrypoint (zero Chrome)", () => {
-  test("@belljar/sdk/secrets public entrypoint does not expose internal factory helpers", () => {
-    expect("createSessionSecretBackend" in SecretsPublic).toBe(false);
-    expect("fillSessionSecret" in SecretsPublic).toBe(false);
-    expect(typeof SecretsPublic.isOnePasswordRef).toBe("function");
-    expect(typeof SecretsPublic.loadSecretManifest).toBe("function");
-    expect(typeof SecretsPublic.resolveSecretEntries).toBe("function");
-  });
-
+describe("SDK session secrets (zero Chrome)", () => {
   test("fillSessionTotp validates handle existence and type: totp before calling act", async () => {
     const acts: Contracts.ActionStep[] = [];
     const handles: Contracts.SecretHandle[] = [
@@ -89,10 +79,10 @@ describe("Phase 3 SDK session-secrets & public entrypoint (zero Chrome)", () => 
     expect(browserVault.resolveForOrigin("mine", API, "tenant-a")).toBe("mine-v1-111111");
 
     // Built-in localProvider: deleteSecret on a browserVault-only secret throws clear guidance instead of false.
-    const fakeLocal = {
-      deleteLeaseSecret: () => false,
-      listLeaseSecrets: () => [],
-    } as unknown as Parameters<typeof createSessionSecretBackend>[0]["localProvider"];
+    const leaseVault = new SecretVault(browserVault);
+    const fakeLocal = { leaseVault: () => leaseVault } as unknown as Parameters<
+      typeof createSessionSecretBackend
+    >[0]["localProvider"];
     const builtIn = createSessionSecretBackend({
       control,
       lease,

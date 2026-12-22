@@ -14,8 +14,12 @@ import {
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sha256Hex } from "@belljar/contracts";
-import { encodeTracePubKeyHeader, TRACE_PUBKEY_HEADER, TRACE_SHA256_HEADER } from "@belljar/contracts/traces";
+import {
+  encodeTracePubKeyHeader,
+  sha256Hex,
+  TRACE_PUBKEY_HEADER,
+  TRACE_SHA256_HEADER,
+} from "@belljar/contracts";
 import {
   type BelljarBrowser,
   type BrowserSession,

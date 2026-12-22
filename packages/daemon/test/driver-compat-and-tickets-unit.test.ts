@@ -45,7 +45,7 @@ describe("Slice 06: discovery normalizer, control decoder, loopback tickets, and
       decodeControlRequest({ op: "issue", scope: "cdp_observer", extensions: ["stagehand-v4"] }),
     ).toEqual({
       ok: false,
-      reason: "extensions_requires_cdp_owner",
+      reason: "unknown_field:extensions",
     });
     expect(decodeControlRequest({ op: "issue", scope: "cdp_owner", extensions: [] })).toEqual({
       ok: false,
@@ -61,7 +61,7 @@ describe("Slice 06: discovery normalizer, control decoder, loopback tickets, and
     });
     expect(decodeControlRequest({ op: "issue", scope: "live_view", ticketTtlMs: 5_000 })).toEqual({
       ok: false,
-      reason: "ticket_requires_cdp_scope",
+      reason: "unknown_field:ticketTtlMs",
     });
     expect(decodeControlRequest({ op: "issue", scope: "cdp_owner", ticketTtlMs: 120_000 })).toEqual({
       ok: false,

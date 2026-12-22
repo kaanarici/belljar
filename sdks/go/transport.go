@@ -574,7 +574,6 @@ func StopLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (CLIDaemonSto
 
 type CallOpOptions struct {
 	IdempotencyKey string
-	CatalogVersion *string
 	Timeout        time.Duration
 }
 
@@ -635,9 +634,6 @@ func (t *HTTPSessionTransport) CallOpEnvelope(ctx context.Context, op string, ar
 	if opts != nil {
 		if opts.IdempotencyKey != "" {
 			headers["Idempotency-Key"] = opts.IdempotencyKey
-		}
-		if opts.CatalogVersion != nil {
-			headers[CatalogVersionHeader] = *opts.CatalogVersion
 		}
 		if opts.Timeout > 0 {
 			timeout = opts.Timeout
@@ -716,7 +712,7 @@ func (t *HTTPSessionTransport) Control(ctx context.Context, body map[string]any,
 	}, true)
 }
 
-func (t *HTTPSessionTransport) Invoke(ctx context.Context, op string, args map[string]any, clientVersion string) (map[string]any, error) {
+func (t *HTTPSessionTransport) Invoke(ctx context.Context, op string, args map[string]any) (map[string]any, error) {
 	timeout := 35 * time.Second
 	if rawWait, ok := args["waitMs"]; ok {
 		var waitMs float64
@@ -733,17 +729,12 @@ func (t *HTTPSessionTransport) Invoke(ctx context.Context, op string, args map[s
 			timeout = candidate
 		}
 	}
-	ver := clientVersion
-	if ver == "" {
-		ver = GeneratedCatalogVersion
-	}
 	idem := ""
 	if op == "snapshot" {
 		idem = newUUID()
 	}
 	return t.CallOp(ctx, op, args, &CallOpOptions{
 		IdempotencyKey: idem,
-		CatalogVersion: &ver,
 		Timeout:        timeout,
 	})
 }

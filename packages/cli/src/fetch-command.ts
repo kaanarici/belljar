@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { parsePemCertificates, SUPPORTED_PROXY_PROTOCOLS } from "@belljar/contracts/proxy";
+import { decodeUpstreamProxyConfig, parsePemCertificates } from "@belljar/contracts";
 import {
   createDefaultNavigationPolicyRegistry,
   EncryptedProfileStore,
@@ -222,8 +222,8 @@ export async function runFetchCommand(argv: readonly string[], deps: FetchComman
   const caBundlePath = getTrimmedString(parsed.values["ca-bundle"]);
   let upstreamProxy: UpstreamProxyConfig | undefined;
   if (proxyRaw !== undefined) {
-    const parsedProxy = URL.parse(proxyRaw);
-    if (!parsedProxy || !SUPPORTED_PROXY_PROTOCOLS.has(parsedProxy.protocol) || !parsedProxy.hostname) {
+    const proxy = decodeUpstreamProxyConfig({ url: proxyRaw });
+    if (!proxy.ok) {
       return emitError(
         jsonOnly,
         "bad_request",
@@ -231,7 +231,7 @@ export async function runFetchCommand(argv: readonly string[], deps: FetchComman
         1,
       );
     }
-    upstreamProxy = { url: proxyRaw, tier: "isp" };
+    upstreamProxy = proxy.value;
   }
 
   try {

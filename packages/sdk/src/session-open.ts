@@ -16,11 +16,6 @@ export {
   type SessionClosedReason,
 } from "./errors.ts";
 export {
-  CatalogClientV10,
-  type SnapshotV10Input,
-  type WatchV10Input,
-} from "./generated/v1_0/catalog-client.ts";
-export {
   type ExecuteGraduatedReadCallOptions,
   type GraduatedReadClient,
   GraduatedReadRequestError,
@@ -49,7 +44,6 @@ export type {
   OpenCdpEndpointOptions,
   OpenLiveViewOptions,
 } from "./session-endpoints.ts";
-export { createRemoteCatalogTransport } from "./session-ops.ts";
 export type { WebhookDlqQuery } from "./webhooks.ts";
 
 export function loadSessionProfile(

@@ -8,12 +8,12 @@ import {
   type ArtifactStore,
   HostAdmissionController,
   type HostAdmissionOptions,
+  parsePemCertificates,
   type RenderProfile,
   type WebhookOptions,
 } from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
 import type { ControlStore } from "@belljar/contracts/control-store";
-import { parsePemCertificates } from "@belljar/contracts/proxy";
 import { LocalLeaseProvider, type LocalLeaseProviderOptions, sweepStaleExtensionDirs } from "@belljar/engine";
 import { sweepOrphanedSessionDirsOnce } from "@belljar/engine/internal";
 import { type EncryptedProfileStore, sweepStaleRecordingDirs } from "@belljar/runtime";
@@ -136,17 +136,8 @@ function hostBackend(
     ...(provider instanceof LocalLeaseProvider
       ? {
           rotateLeaseProxy: provider.rotateLeaseProxy.bind(provider),
-          leaseSecrets: {
-            getVault: (leaseId) => provider.getLeaseSecretVault(leaseId),
-            register: (leaseId, generation, request, principalId) =>
-              provider.registerLeaseSecret(leaseId, generation, request, principalId),
-            registerWithRestore: (leaseId, generation, request, principalId) =>
-              provider.registerLeaseSecretWithRestore(leaseId, generation, request, principalId),
-            list: (leaseId, generation) => provider.listLeaseSecrets(leaseId, generation),
-            delete: (leaseId, generation, name) => provider.deleteLeaseSecret(leaseId, generation, name),
-            seal: (leaseId) => provider.sealLeaseSecrets(leaseId),
-            clear: (leaseId) => provider.clearLeaseSecrets(leaseId),
-          },
+          getLeaseSecretVault: provider.getLeaseSecretVault.bind(provider),
+          leaseVault: provider.leaseVault.bind(provider),
         }
       : {}),
   };

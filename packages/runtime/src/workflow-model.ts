@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import type * as Contracts from "@belljar/contracts";
-import { BelljarError } from "@belljar/contracts";
+import { BelljarError, isPlainObject } from "@belljar/contracts";
 import type { JsonValue, TraceTargetDescriptor } from "./trace-format.ts";
 
 /** Structural schema of a recorded JSON body. Extra object keys are allowed; missing keys and kind changes are drift. */
@@ -233,8 +234,6 @@ function kindOf(value: unknown): ValueKind {
   return t === "boolean" || t === "number" || t === "string" || t === "object" ? t : "other";
 }
 
-export const isRecord = (value: unknown): value is Record<string, unknown> => kindOf(value) === "object";
-
 export function inferJsonShape(value: JsonValue, depth = 0): JsonShapeDescriptor {
   if (depth >= MAX_SHAPE_DEPTH) return UNKNOWN_SHAPE;
   // A recorded null says nothing about the field's real type (`next: null` becomes a cursor later).
@@ -277,7 +276,7 @@ export function diffJsonShape(shape: JsonShapeDescriptor, value: unknown, path =
       if (!Array.isArray(v)) diffs.push(`${at}: expected array, got ${actual}`);
       else for (const [i, item] of v.entries()) walk(s.items, item, `${at}[${i}]`);
     } else if (s.type === "object") {
-      if (!isRecord(v)) diffs.push(`${at}: expected object, got ${actual}`);
+      if (!isPlainObject(v)) diffs.push(`${at}: expected object, got ${actual}`);
       else
         for (const [key, child] of Object.entries(s.properties)) {
           if (Object.hasOwn(v, key)) walk(child, v[key], `${at}.${key}`);

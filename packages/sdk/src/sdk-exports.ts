@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Consolidated explicit re-exports for internal SDK modules so `index.ts` stays concise and curated.
 export type { CdpBridgeAuditEvent, HandoffAuditEvent } from "@belljar/bridge";
+export type {
+  ProxyRouteRule,
+  RemoteFetchReply,
+  RemoteFetchRequest,
+  RotateProxyReply,
+  RotateProxyRequest,
+} from "@belljar/contracts";
 export {
   type ActionEffect,
   type ActionEvidence,
@@ -24,15 +31,8 @@ export {
   BelljarError,
   type BootMode,
   type BrowserControl,
-  CATALOG_MIN_CLIENT_VERSION,
-  CATALOG_VERSION,
-  CATALOG_VERSION_HEADER,
   type CapturedApiExchange,
-  type CatalogInputMap,
   CatalogOpError,
-  type CatalogOpName,
-  type CatalogOutputMap,
-  type CatalogTransport,
   type CdpCompatibilityMode,
   ControlAuthError,
   type ControlCapability,
@@ -185,13 +185,6 @@ export {
   ExtensionValidationError,
   ZipError,
 } from "@belljar/contracts/extensions";
-export type {
-  ProxyRouteRule,
-  RemoteFetchReply,
-  RemoteFetchRequest,
-  RotateProxyReply,
-  RotateProxyRequest,
-} from "@belljar/contracts/proxy";
 export {
   type ChromeBinaryInfo,
   GEO_PROFILES,

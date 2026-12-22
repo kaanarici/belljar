@@ -9,8 +9,8 @@ import {
   SecretVaultError,
   StaleGenerationError,
   TabError,
+  TraceRefusedError,
 } from "@belljar/contracts";
-import { TraceRefusedError } from "@belljar/contracts/traces";
 import { CdpConnectionClosedError } from "@belljar/engine";
 import { ActionRefusalError } from "@belljar/runtime";
 

@@ -7,10 +7,7 @@
     ".": "./src/index.ts",
     "./audit": "./src/audit.ts",
     "./control-store": "./src/control-store.ts",
-    "./extensions": "./src/extensions.ts",
-    "./proxy": "./src/proxy.ts",
-    "./secrets": "./src/secrets-wire.ts",
-    "./traces": "./src/traces.ts"
+    "./extensions": "./src/extensions.ts"
   },
   "license": "Apache-2.0",
   "repository": {

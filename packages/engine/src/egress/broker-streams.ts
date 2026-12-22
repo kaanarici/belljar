@@ -1,7 +1,7 @@
 import type http from "node:http";
 import type net from "node:net";
 import { type ExfilAttemptEvent, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
-import type { SecretVaultLike } from "./vault-compose.ts";
+import type { SecretVault } from "./secret-vault.ts";
 export interface BodyPrefix {
   readonly chunks: Buffer[];
   readonly ended: boolean;
@@ -72,7 +72,7 @@ export function gatePlaintextTunnel(
 
 /** Scans a plaintext request tunnelled to `authority` (e.g. a `ws://` handshake) for out-of-scope secrets. */
 export function inspectTunnelledRequest(
-  vault: SecretVaultLike,
+  vault: SecretVault,
   authority: string,
   bytes: Buffer,
 ): ExfilAttemptEvent | null {

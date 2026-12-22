@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
-import { attachSnapshotHelpers, streamWatchCatalog, toDialogPolicy } from "@belljar/contracts";
+import { attachSnapshotHelpers, CatalogOpError, streamWatch, toDialogPolicy } from "@belljar/contracts";
 import { AUTOMATION, buildSnapshotExpression, type WriterTicket } from "@belljar/engine/internal";
 import { exportApiSpec } from "./api-exporter.ts";
 import { redactSecrets } from "./executor/batch.ts";
@@ -12,7 +12,7 @@ import { executeSandboxedScript } from "./script.ts";
 import { SessionResources } from "./session-resources.ts";
 import { returnSnapshotOptions, throwIfAborted, withOptionsExpect } from "./session-steps.ts";
 import { type SessionTraceHandle, type SessionTraceOptions, SessionTracer } from "./session-tracing.ts";
-import { captureSnapshot, SnapshotTracker, toSnapshotWire } from "./snapshot.ts";
+import { captureSnapshot, describeSource, SnapshotTracker, scanSnapshot } from "./snapshot.ts";
 import { assertSnapshotBudget } from "./snapshot-budget.ts";
 import type { WatchEvent, WatchOptions } from "./watch.ts";
 import { SessionWatchJournal } from "./watch-journal.ts";
@@ -99,7 +99,8 @@ export class RuntimeSession extends SessionResources {
 
   /** FIFO turn: starts synchronously when idle so the writer claim runs before any microtask yields. */
   private withTurn<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.closed) return Promise.reject(new Error("Runtime session is closed"));
+    const ended = () => Promise.reject(new CatalogOpError("lease_expired", "lease_ended"));
+    if (this.closed) return ended();
     const done = Promise.withResolvers<void>();
     const prev = this.turnTail;
     this.turnTail = done.promise;
@@ -110,7 +111,7 @@ export class RuntimeSession extends SessionResources {
     const run = (): Promise<T> => {
       if (this.closed) {
         release();
-        return Promise.reject(new Error("Runtime session is closed"));
+        return ended();
       }
       try {
         return fn().finally(release);
@@ -156,7 +157,7 @@ export class RuntimeSession extends SessionResources {
         await this.followActiveTab();
         await this.syncTabAmbientState();
         const snapshot = await this.takeSnapshot(options.snapshot);
-        return { ...resumed, snapshot: toSnapshotWire(snapshot, this.watchCursor()) };
+        return { ...resumed, snapshot: { ...snapshot, cursor: this.watchCursor() } };
       } catch {
         // Control is back either way; burning an id still makes every pre-handoff ref stale.
         this.snapshotTracker.nextSnapshotId();
@@ -238,8 +239,19 @@ export class RuntimeSession extends SessionResources {
     return tab;
   }
 
-  snapshot(options?: Contracts.SnapshotOptions): Promise<Contracts.PageSnapshot> {
-    return this.withTurn(() => this.takeSnapshot(options));
+  snapshot(
+    options: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput = {},
+  ): Promise<Contracts.PageSnapshot> {
+    return this.withTurn(async () => {
+      const { search, contextLines, includeProvenance, diffOnly, diff = diffOnly, ...rest } = options;
+      const snap = await this.takeSnapshot({ ...rest, diff: search === undefined && diff });
+      return attachSnapshotHelpers({
+        ...snap,
+        cursor: this.watchCursor(),
+        searchMatch: search === undefined ? undefined : scanSnapshot(snap.tree, search, { contextLines }),
+        provenance: includeProvenance ? describeSource(snap) : undefined,
+      });
+    });
   }
 
   private async takeSnapshot(options?: Contracts.SnapshotOptions): Promise<Contracts.PageSnapshot> {
@@ -341,14 +353,14 @@ export class RuntimeSession extends SessionResources {
     return this.watchJournal.currentCursor(args);
   }
 
-  /** Cursor-based bounded watch poll backing the generated `watch` catalog operation. */
+  /** Page changes since a cursor. */
   watchPoll(args?: Contracts.WatchCatalogInput): Promise<Contracts.WatchCatalogResult> {
     return this.watchJournal.poll(args);
   }
 
   /** Streams compact line diffs via the read-only watch journal without mutating owner snapshot state. */
   watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void> {
-    return streamWatchCatalog((args) => this.watchJournal.poll(args), options);
+    return streamWatch((args) => this.watchPoll(args), options);
   }
 
   /** `durable.beforeEffect` runs right before the step's first mutating input (see `ExecutorContext`). */

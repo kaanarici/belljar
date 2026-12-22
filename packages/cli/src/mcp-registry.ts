@@ -6,13 +6,14 @@ import {
   decodePersonaInput,
   decodeStealthInput,
   describeSessionCapabilities,
+  isValidSecretName,
   normalizeSessionStealth,
+  type RegisterLeaseSecretRequest,
   type SessionCapabilities,
   type SessionStealthOptions,
   summarizeSessionCapabilities,
 } from "@belljar/contracts";
 import { isValidExtensionId, MAX_EXTENSIONS_PER_LEASE } from "@belljar/contracts/extensions";
-import { isValidSecretName, type RegisterLeaseSecretRequest } from "@belljar/contracts/secrets";
 import {
   type BelljarBrowser,
   type BrowserSession,
@@ -107,6 +108,12 @@ export const mcpCapabilities = (session: BrowserSession): SessionCapabilities =>
 export const expiresInMs = (entry: SessionEntry): number =>
   Math.max(0, entry.session.lease.deadlineMs - Date.now());
 
+export type SessionRun = (
+  session: BrowserSession,
+  args: Tools.ToolArgs,
+  entry: SessionEntry,
+) => Promise<Tools.ToolResult>;
+
 export interface SessionRegistry {
   readonly sessions: Map<string, SessionEntry>;
   readonly ceiling: string[] | null;
@@ -115,9 +122,7 @@ export interface SessionRegistry {
   readonly browser: BelljarBrowser | null;
   getBrowser(): BelljarBrowser;
   liveEntry(id: string): Promise<SessionEntry>;
-  withSession(
-    run: (session: BrowserSession, args: Tools.ToolArgs, entry: SessionEntry) => Promise<Tools.ToolResult>,
-  ): Tools.ToolDef["run"];
+  withSession(run: SessionRun): Tools.ToolDef["run"];
   refreshDynamic(id: string, entry: SessionEntry, webTools?: readonly WebMcpToolDescriptor[]): Promise<void>;
   openSession(args: Tools.ToolArgs): Promise<Tools.ToolResult>;
   closeSession(id: string, entry: SessionEntry): Promise<{ outcome: string }>;

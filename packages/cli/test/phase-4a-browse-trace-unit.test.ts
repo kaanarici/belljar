@@ -7,13 +7,13 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sha256Hex } from "@belljar/contracts";
 import {
   encodeTracePubKeyHeader,
+  sha256Hex,
   TRACE_CONTENT_TYPE,
   TRACE_PUBKEY_HEADER,
   TRACE_SHA256_HEADER,
-} from "@belljar/contracts/traces";
+} from "@belljar/contracts";
 import { TraceRecorder } from "@belljar/sdk";
 import type { BrowseRequest } from "../src/browse-args.ts";
 import type { BrowseSessionCursor } from "../src/browse-state.ts";

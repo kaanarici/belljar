@@ -8,9 +8,6 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  CATALOG_VERSION,
-  CATALOG_VERSION_HEADER,
-  CatalogOpError,
   formatGenerationEtag,
   type SnapshotCatalogResult,
   type WatchCatalogResult,
@@ -560,16 +557,11 @@ describe("I01 catalog_matrix: installed TS SDK, CLI binary, and MCP across local
     expect(normalizeTree(changedRouted.tsTree)).toBe(normalizeTree(changedLocal.tsTree));
   }, 180_000);
 
-  test("N-1 (1.0) client interoperability, version negotiation (426), unknown-field rejection (400), and GET /v1/version", async () => {
+  test("unknown-field rejection (400) and GET /v1/version", async () => {
     for (const baseUrl of [daemon1.origin, router.origin]) {
       const verRes = await fetch(`${baseUrl}/v1/version`);
       expect(verRes.status).toBe(200);
-      const verBody = (await verRes.json()) as {
-        version: string;
-        minClient: string;
-      };
-      expect(verBody.version).toBe(CATALOG_VERSION);
-      expect(verBody.minClient).toBe("1.0");
+      expect(await verRes.json()).toEqual({ version: "1.1", minClient: "1.0" });
     }
 
     await router.router.pool.pollAllNow();
@@ -615,72 +607,28 @@ describe("I01 catalog_matrix: installed TS SDK, CLI binary, and MCP across local
     expect(attachRes.status).toBe(200);
     const ctrlGrant = ((await attachRes.json()) as { grant: { token: string } }).grant;
     try {
-      const postOp = async (
-        versionHeader: string,
-        op: string,
-        args: Record<string, unknown>,
-      ): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const postOp = async (op: string, args: Record<string, unknown>) => {
         const res = await fetch(`${router.origin}/v1/leases/${encodeURIComponent(created.handle)}/ops`, {
           method: "POST",
           headers: {
             authorization: `Bearer ${ctrlGrant.token}`,
             "content-type": "application/json",
             "if-match": formatGenerationEtag(status.generation),
-            [CATALOG_VERSION_HEADER]: versionHeader,
           },
           body: JSON.stringify({ op, args }),
         });
         return { status: res.status, body: (await res.json()) as Record<string, unknown> };
       };
-      const gotoRes = await postOp("1.1", "goto", {
-        url: `${fixture.origin}/form`,
-        options: { waitUntil: "load" },
-      });
-      expect(gotoRes.status).toBe(200);
-
-      // N-1 (1.0) valid call succeeds
-      const v10Ok = await postOp("1.0", "snapshot", { interactive: true });
-      expect(v10Ok.status).toBe(200);
-
-      // N-1 (1.0) rejects 1.1-only field with 400 invalid_argument + retryable=false
-      const v10NewField = await postOp("1.0", "snapshot", { includeProvenance: true });
-      expect(v10NewField.status).toBe(400);
-      expect((v10NewField.body.error as { code: string; retryable?: boolean }).code).toBe("invalid_argument");
-      expect((v10NewField.body.error as { retryable?: boolean }).retryable).toBe(false);
-
-      // Unsupported versions fail with 426 version_unsupported + retryable=false
-      for (const badVer of ["0.9", "1.2", "2.0", ""]) {
-        const bad = await postOp(badVer, "watch", { after: 0 });
-        expect(bad.status).toBe(426);
-        expect((bad.body.error as { code: string; retryable?: boolean }).code).toBe("version_unsupported");
-        expect((bad.body.error as { retryable?: boolean }).retryable).toBe(false);
-      }
-
-      // Unknown field fails with 400 invalid_argument
-      const unknownField = await postOp("1.1", "watch", { cursor: 0 });
+      const url = `${fixture.origin}/form`;
+      expect((await postOp("goto", { url, options: { waitUntil: "load" } })).status).toBe(200);
+      expect((await postOp("snapshot", { interactive: true, includeProvenance: true })).status).toBe(200);
+      const unknownField = await postOp("watch", { cursor: 0 });
       expect(unknownField.status).toBe(400);
-      expect((unknownField.body.error as { code: string }).code).toBe("invalid_argument");
-
-      // Built N-1 CatalogClientV10 works against live daemon via router
-      const v10Client = new builtSdk.CatalogClientV10({
-        transportKind: "remote",
-        invoke: async <K extends "snapshot" | "watch">(
-          op: K,
-          args: unknown,
-          options?: { clientVersion?: string },
-        ) => {
-          const out = await postOp(options?.clientVersion ?? "1.0", op, args as Record<string, unknown>);
-          if (out.status >= 400) {
-            const err = out.body.error as { code: string; reason?: string };
-            throw new CatalogOpError(err.code as never, err.reason ?? err.code);
-          }
-          return (out.body as { value: unknown }).value as never;
-        },
+      expect(unknownField.body.error).toMatchObject({
+        code: "invalid_argument",
+        reason: "unknown_field:cursor",
+        retryable: false,
       });
-      const v10Snap = await v10Client.snapshot({ interactive: true, diff: false });
-      expect(v10Snap.tree).toContain("Increment");
-      const v10Watch = await v10Client.watch({ after: 0, waitMs: 0 });
-      expect(v10Watch.events[0]?.kind).toBe("initial");
     } finally {
       await fetch(`${router.origin}/v1/leases/${encodeURIComponent(created.handle)}`, {
         method: "DELETE",
@@ -723,7 +671,6 @@ describe("I01 catalog_matrix: installed TS SDK, CLI binary, and MCP across local
               authorization: `Bearer ${ctrlGrant.token}`,
               "content-type": "application/json",
               "if-match": formatGenerationEtag(session.lease.generation),
-              [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
               ...extraHeaders,
             },
             body: JSON.stringify({ op, args }),

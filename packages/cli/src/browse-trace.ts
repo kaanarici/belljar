@@ -4,15 +4,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { formatGenerationEtag } from "@belljar/contracts";
 import {
+  formatGenerationEtag,
   isValidTraceId,
   type LeaseTraceSummary,
   type ListLeaseTracesReply,
   type StartLeaseTraceReply,
   type StopLeaseTraceReply,
   TRACE_V1_ROUTES,
-} from "@belljar/contracts/traces";
+} from "@belljar/contracts";
 import { TraceVerificationError } from "@belljar/sdk";
 import { verifyDownloadedTraceResponse } from "@belljar/sdk/traces";
 import { getTrimmedString } from "./args.ts";

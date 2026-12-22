@@ -78,7 +78,6 @@ export interface DispatchCall<K extends Contracts.OpName> extends RemoteCall {
   args: Contracts.OpMap[K]["args"];
   idempotencyKey?: string;
   stateCursor?: Contracts.ControlStateCursor;
-  catalogVersion?: string;
 }
 export interface IssueCall extends RemoteCall {
   request: Extract<Contracts.ControlRequest, { op: "issue" }>;
@@ -231,7 +230,6 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
     op: K,
     args: Contracts.OpMap[K]["args"],
     idempotencyKey?: string,
-    catalogVersion?: string,
   ): Promise<Contracts.OpReply<K>> {
     if (this.closed) throw new Error(`RemoteBrowserControl for lease ${this.leaseId} is closed`);
     const pending = this.pendingTraceStart;
@@ -258,7 +256,6 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
         args,
         ...(idempotencyKey ? { idempotencyKey } : {}),
         ...(cursor ? { stateCursor: cursor } : {}),
-        ...(catalogVersion ? { catalogVersion } : {}),
       });
     let reply: Contracts.OpReply<K>;
     try {

@@ -175,10 +175,10 @@ describe("RuntimeSession serial op queue", () => {
     expect(firstRes.status).toBe("fulfilled");
     expect(secondRes.status).toBe("rejected");
     expect((secondRes as PromiseRejectedResult).reason).toMatchObject({
-      message: "Runtime session is closed",
+      code: "lease_expired",
     });
     expect(navigated).toEqual(["https://first.test/"]);
-    await expect(session.goto("https://third.test/")).rejects.toThrow("Runtime session is closed");
+    await expect(session.goto("https://third.test/")).rejects.toThrow("lease_ended");
     expect(navigated).toEqual(["https://first.test/"]);
   });
 });

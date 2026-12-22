@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# GENERATED from scripts/catalog-gen-daemon.ts (CLI browse-state.ts protocol). Do not edit.
 from __future__ import annotations
 
 import json

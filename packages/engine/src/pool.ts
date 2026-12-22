@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { IncompleteCloseError } from "@belljar/contracts";
-import type { RegisterLeaseSecretRequest } from "@belljar/contracts/secrets";
+import { IncompleteCloseError, SecretVaultError, StaleGenerationError } from "@belljar/contracts";
 import { type BrowserSlot, BrowserSlots, type LocalLeaseProviderOptions } from "./browser-slots.ts";
 import type { ChromeBinaryInfo } from "./chrome-binary.ts";
 import type { PinnedProxyHostMap } from "./egress/proxy-config.ts";
-import { composeSecretVaults, type SecretVaultLike } from "./egress.ts";
+import type { SecretVault } from "./egress.ts";
 import { assertExtensionDirCount } from "./extensions.ts";
 import { capacityFromAdmission, refuseAcquire, singleFlightTeardown } from "./lease-capacity.ts";
 import { LeaseCustody } from "./lease-custody.ts";
-import * as LeaseSecrets from "./lease-secrets.ts";
 import { type ActiveLeaseRecord, bindSlot } from "./slot-binding.ts";
 import { destroyIdleSlots } from "./slot-teardown.ts";
 
@@ -237,6 +235,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
         slot,
         bootMode,
         this.slots.slotStartupTimeoutMs,
+        this.slots.secretVault,
       );
 
       if (record.endingPromise || record.machine.state !== "rebinding" || this.closing) {
@@ -301,11 +300,6 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
       if (!record.slot || !record.sessionId) {
         throw new Error(`Lease ${lease.leaseId} has no attached browser slot`);
       }
-      const provider = this.slots.secretVault;
-      const vault =
-        record.secretVault && provider
-          ? composeSecretVaults(provider, record.secretVault)
-          : (record.secretVault ?? provider);
       return {
         cdp: record.slot.cdp,
         sessionId: record.sessionId,
@@ -319,8 +313,8 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
         ...((options.role ?? "owner") === "owner" && record.extensionBootstrap
           ? { takePreAttachedExtensionTargets: record.extensionBootstrap.takeCustody }
           : {}),
-        ...(vault ? { secretVault: vault } : {}),
-        ...(this.slots.onExfilAttempt ? { onExfilAttempt: this.slots.onExfilAttempt } : {}),
+        secretVault: record.secretVault,
+        onExfilAttempt: this.slots.onExfilAttempt,
       };
     });
   }
@@ -348,32 +342,32 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
     nextProxy: Contracts.UpstreamProxyConfig | null,
     options: { closeActiveConnections?: boolean; pinnedProxyHosts?: PinnedProxyHostMap } = {},
   ): Contracts.RotateProxyReply {
-    const { slot } = LeaseSecrets.liveLeaseRecord(this.custody, leaseId, generation);
+    const { slot } = this.liveRecord(leaseId, generation);
     if (!slot) throw new Error(`Lease ${leaseId} has no browser slot, cannot rotate proxy`);
     return slot.broker.rotateProxy(nextProxy, options);
   }
 
-  /** The lease's vault layered over the provider vault, for the runtime that fills secrets. */
-  readonly getLeaseSecretVault = (leaseId: string): SecretVaultLike | undefined =>
-    LeaseSecrets.getLeaseSecretVault(this.custody, leaseId, this.slots.secretVault);
-  readonly registerLeaseSecret = (
-    leaseId: string,
-    generation: number,
-    request: RegisterLeaseSecretRequest,
-    principalId?: string,
-  ) => LeaseSecrets.registerLeaseSecret(this.custody, leaseId, generation, request, principalId);
-  readonly registerLeaseSecretWithRestore = (
-    leaseId: string,
-    generation: number,
-    request: RegisterLeaseSecretRequest,
-    principalId?: string,
-  ) => LeaseSecrets.registerLeaseSecretWithRestore(this.custody, leaseId, generation, request, principalId);
-  readonly listLeaseSecrets = (leaseId: string, generation: number) =>
-    LeaseSecrets.listLeaseSecrets(this.custody, leaseId, generation);
-  readonly deleteLeaseSecret = (leaseId: string, generation: number, name: string) =>
-    LeaseSecrets.deleteLeaseSecret(this.custody, leaseId, generation, name);
-  readonly sealLeaseSecrets = (leaseId: string) => LeaseSecrets.sealLeaseSecrets(this.custody, leaseId);
-  readonly clearLeaseSecrets = (leaseId: string) => LeaseSecrets.clearLeaseSecrets(this.custody, leaseId);
+  /** The secrets a session of this lease can fill: the lease's own on top of the browser's. */
+  getLeaseSecretVault(leaseId: string): SecretVault | undefined {
+    return this.custody.leases.get(leaseId)?.secretVault ?? this.slots.secretVault;
+  }
+
+  /** The same vault for changing it: only while the lease is live at `generation`. */
+  leaseVault(leaseId: string, generation: number): SecretVault {
+    const { secretVault } = this.liveRecord(leaseId, generation);
+    if (secretVault) return secretVault;
+    throw new SecretVaultError("tripwire_unavailable", `lease ${leaseId} has no bound egress vault`);
+  }
+
+  private liveRecord(leaseId: string, generation: number): ActiveLeaseRecord {
+    const record = this.custody.leases.get(leaseId);
+    if (!record) throw new StaleGenerationError(leaseId, generation, -1);
+    record.machine.assertGeneration(generation);
+    record.machine.assertNotExpired();
+    const { state } = record.machine;
+    if (state !== "ready" && state !== "leased") throw new Error(`Lease ${leaseId} is in state ${state}`);
+    return record;
+  }
 
   end(
     leaseId: string,

@@ -1,8 +1,9 @@
 import { debuglog } from "node:util";
 import {
-  CATALOG_MCP_TOOLS,
-  type CatalogMcpToolSpec,
   decodeHumanizeInput,
+  PAGE_OPS,
+  type PageOp,
+  type PageOpField,
   PERSONA_PRESET_NAMES,
   summarizeSessionCapabilities,
 } from "@belljar/contracts";
@@ -23,7 +24,6 @@ import {
   callSiteTool,
   compactRun,
   dynamicSummary,
-  type JsonSchema,
   objectSchema,
   opt,
   str,
@@ -95,87 +95,46 @@ export function openTool(reg: McpRegistry.SessionRegistry): ToolDef {
   };
 }
 
-function toMcpJsonSchema(spec: CatalogMcpToolSpec["inputSchema"]): JsonSchema {
-  const properties: Record<string, JsonSchema> = {};
-  for (const [k, prop] of Object.entries(spec.properties)) {
-    properties[k] = {
-      type: prop.type,
-      description: prop.description,
-      ...(prop.enum ? { enum: [...prop.enum] } : {}),
-      ...(prop.minimum !== undefined ? { minimum: prop.minimum } : {}),
-      ...(prop.maximum !== undefined ? { maximum: prop.maximum } : {}),
-    };
-  }
+/** A page read as a tool; its arguments come from the same field table as the HTTP and CLI forms. */
+function pageReadTool(reg: McpRegistry.SessionRegistry, op: PageOp, run: McpRegistry.SessionRun): ToolDef {
+  const { title, description, fields } = PAGE_OPS[op];
+  const offered = Object.entries<PageOpField>(fields).filter(([, field]) => field.mcp);
+  const schemaOf = ({ type, min, max, description }: PageOpField) =>
+    type === "integer" ? integer(min ?? 0, max, description) : { type, description };
   return {
-    type: "object",
-    properties,
-    required: [...spec.required],
-    additionalProperties: false,
+    name: `browser_${op}`,
+    description,
+    inputSchema: sessionSchema(Object.fromEntries(offered.map(([name, field]) => [name, schemaOf(field)]))),
+    annotations: readOnly(title),
+    run: reg.withSession(run),
   };
 }
 
-function catalogObservationTools(reg: McpRegistry.SessionRegistry): ToolDef[] {
-  const { withSession, refreshDynamic } = reg;
-  return CATALOG_MCP_TOOLS.map((spec): ToolDef => {
-    const inputSchema = toMcpJsonSchema(spec.inputSchema);
-    const annotations = readOnly(spec.title);
-    if (spec.op === "snapshot") {
-      return {
-        name: spec.name,
-        description: spec.description,
-        inputSchema,
-        annotations,
-        run: withSession(async (session, args, entry) => {
-          const search = args.str("search");
-          const snapshotOptions = {
-            ...opt("maxNodes", args.num("maxNodes")),
-            ...opt("interactive", args.bool("interactive")),
-          };
-          if (search !== undefined) {
-            const found = await session.searchSnapshot(search, {
-              ...opt("contextLines", args.num("contextLines")),
-              snapshotOptions,
-            });
-            await refreshDynamic(args.need("sessionId"), entry);
-            const { matchText, ...meta } = found;
-            return treeResult({ ...meta, expiresInMs: McpRegistry.expiresInMs(entry) }, matchText);
-          }
-          const snap = await session.snapshot({
-            ...snapshotOptions,
-            diff: args.bool("diffOnly") === true,
-          });
-          entry.url = snap.url;
-          await refreshDynamic(args.need("sessionId"), entry, snap.webMcpTools);
-          return treeResult({ ...McpRegistry.snapshotMeta(entry, snap), diffMode: snap.diffMode }, snap.tree);
-        }),
-      };
+const observationTools = (reg: McpRegistry.SessionRegistry): ToolDef[] => [
+  pageReadTool(reg, "snapshot", async (session, args, entry) => {
+    const search = args.str("search");
+    const snapshotOptions = { maxNodes: args.num("maxNodes"), interactive: args.bool("interactive") };
+    if (search !== undefined) {
+      const contextLines = args.num("contextLines");
+      const { matchText, ...meta } = await session.searchSnapshot(search, { contextLines, snapshotOptions });
+      await reg.refreshDynamic(args.need("sessionId"), entry);
+      return treeResult({ ...meta, expiresInMs: McpRegistry.expiresInMs(entry) }, matchText);
     }
-    return {
-      name: spec.name,
-      description: spec.description,
-      inputSchema,
-      annotations,
-      run: withSession(async (session, args, entry) => {
-        const result = await session.watchPoll({
-          ...opt("after", args.num("after")),
-          ...opt("limit", args.num("limit")),
-          ...opt("waitMs", args.num("waitMs")),
-          ...opt("pollIntervalMs", args.num("pollIntervalMs")),
-          ...opt("debounceMs", args.num("debounceMs")),
-          ...opt("query", args.str("query")),
-          ...opt("budgetTokens", args.num("budgetTokens")),
-          ...opt("interactive", args.bool("interactive")),
-        });
-        return textResult({ ...result, expiresInMs: McpRegistry.expiresInMs(entry) });
-      }),
-    };
-  });
-}
+    const snap = await session.snapshot({ ...snapshotOptions, diff: args.bool("diffOnly") === true });
+    entry.url = snap.url;
+    await reg.refreshDynamic(args.need("sessionId"), entry, snap.webMcpTools);
+    return treeResult({ ...McpRegistry.snapshotMeta(entry, snap), diffMode: snap.diffMode }, snap.tree);
+  }),
+  pageReadTool(reg, "watch", async (session, args, entry) => {
+    const result = await session.watchPoll(args.without("sessionId"));
+    return textResult({ ...result, expiresInMs: McpRegistry.expiresInMs(entry) });
+  }),
+];
 
 export function pageTools(reg: McpRegistry.SessionRegistry, allowEval: boolean): ToolDef[] {
   const { withSession, refreshDynamic } = reg;
   return [
-    ...catalogObservationTools(reg),
+    ...observationTools(reg),
     {
       name: "browser_act",
       description:

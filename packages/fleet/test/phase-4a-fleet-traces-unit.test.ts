@@ -4,21 +4,19 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import {
-  MemoryArtifactStore,
-  ROUTER_PRINCIPAL_HEADER,
-  verifyRouterPrincipalAssertion,
-} from "@belljar/contracts";
-import {
   type ArchivedTracesIndex,
   decodeTracePubKeyHeader,
   encodeTracePubKeyHeader,
   leaseTraceFileKey,
   leaseTraceIndexKey,
+  MemoryArtifactStore,
+  ROUTER_PRINCIPAL_HEADER,
   TRACE_CONTENT_TYPE,
   TRACE_PUBKEY_HEADER,
   TRACE_SHA256_HEADER,
   traceFileResponse,
-} from "@belljar/contracts/traces";
+  verifyRouterPrincipalAssertion,
+} from "@belljar/contracts";
 import {
   isLeaseArchivedRead,
   isLeaseTraceRead,

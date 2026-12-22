@@ -351,7 +351,6 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
           : new LocalSession(control, {
               secretVault: this.localProvider?.getLeaseSecretVault(lease.leaseId) ?? this.#secretVault,
               principalId: spec.principalId,
-              credentialId: controlToken.tokenId,
               ...(origin.uploadRoots ? { uploadRoots: origin.uploadRoots } : {}),
               ...(origin.humanize !== undefined ? { humanize: origin.humanize } : {}),
             });

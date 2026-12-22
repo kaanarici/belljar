@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# GENERATED from packages/contracts/src/catalog.ts (v1.1). Do not edit.
 from __future__ import annotations
 
 from typing import Any
 
 from .catalog_types import CatalogTransport
-
-CATALOG_CLIENT_VERSION: str = "1.1"
 
 
 class CatalogClient:
@@ -57,7 +54,7 @@ class CatalogClient:
             args["contextLines"] = context_lines
         if include_provenance is not None:
             args["includeProvenance"] = include_provenance
-        return self._transport.invoke("snapshot", args, client_version=CATALOG_CLIENT_VERSION)
+        return self._transport.invoke("snapshot", args)
 
     def watch(
         self,
@@ -88,4 +85,4 @@ class CatalogClient:
             args["budgetTokens"] = budget_tokens
         if interactive is not None:
             args["interactive"] = interactive
-        return self._transport.invoke("watch", args, client_version=CATALOG_CLIENT_VERSION)
+        return self._transport.invoke("watch", args)

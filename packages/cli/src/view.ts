@@ -8,9 +8,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { isPlainObject } from "@belljar/contracts";
 import {
   collectArtifact,
-  isRec,
   num,
   type Rec,
   str,
@@ -38,7 +38,7 @@ function screenshotUri(rec: Rec): string | undefined {
 
 function targetText(v: unknown): string | undefined {
   if (typeof v === "string") return v;
-  if (!isRec(v)) return undefined;
+  if (!isPlainObject(v)) return undefined;
   if (typeof v.ref === "string") return v.ref;
   if (typeof v.x === "number" && typeof v.y === "number") return `(${v.x}, ${v.y})`;
   const role = str(v.role);
@@ -74,9 +74,9 @@ function toEvent(rec: Rec): TimelineEvent | null {
         ...(str(rec.tree) ? { detail: str(rec.tree) } : {}),
       };
     case "action": {
-      const step = isRec(rec.step) ? rec.step : {};
+      const step = isPlainObject(rec.step) ? rec.step : {};
       const effect = str(rec.effect);
-      const desc = isRec(rec.targetDescriptor) ? targetText(rec.targetDescriptor) : undefined;
+      const desc = isPlainObject(rec.targetDescriptor) ? targetText(rec.targetDescriptor) : undefined;
       const tgt = targetText(step.target);
       return {
         ...base("action", str(step.op) ?? "action"),
@@ -135,7 +135,7 @@ function collect(value: unknown, timeline: Timeline): void {
     for (const v of value) collect(v, timeline);
     return;
   }
-  if (!isRec(value)) return;
+  if (!isPlainObject(value)) return;
   if (collectArtifact(value, timeline)) return;
   if (value.kind === "header") {
     for (const k of ["traceId", "principalId", "startUrl", "format"]) {
@@ -143,7 +143,7 @@ function collect(value: unknown, timeline: Timeline): void {
     }
     return;
   }
-  if (isRec(value.trace)) {
+  if (isPlainObject(value.trace)) {
     for (const k of ["leaseId", "reason", "outcome"]) if (str(value[k])) meta.push([k, String(value[k])]);
     collect(value.trace, timeline);
     return;
@@ -158,7 +158,7 @@ function collect(value: unknown, timeline: Timeline): void {
   if (Array.isArray(value.steps)) {
     for (const k of ["outcome", "url", "title"]) if (str(value[k])) meta.push([k, String(value[k])]);
     collect(value.steps, timeline);
-    if (isRec(value.snapshot) && str(value.snapshot.tree))
+    if (isPlainObject(value.snapshot) && str(value.snapshot.tree))
       collect({ ...value.snapshot, kind: "snapshot" }, timeline);
     return;
   }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import type { ActionStep, ActionTarget, SnapshotNode } from "@belljar/contracts";
+import { isPlainObject } from "@belljar/contracts";
 import { type ModelMessage, SemanticError } from "./model.ts";
 
 /** The slice of a snapshot the model sees. Belljar already redacts vault secrets in it. */
@@ -104,7 +106,7 @@ export function parseReplyObject(reply: string): Record<string, unknown> {
   } catch {
     throw invalid(`reply is not JSON: ${JSON.stringify(reply.slice(0, 120))}`);
   }
-  if (!isRecord(parsed)) throw invalid("reply must be one JSON object");
+  if (!isPlainObject(parsed)) throw invalid("reply must be one JSON object");
   return parsed;
 }
 
@@ -123,7 +125,7 @@ export function throwIfRefusal(obj: Record<string, unknown>): void {
 
 /** Validates one proposed step against the page and turns it into a typed, replayable ActionStep. */
 export function planStep(raw: unknown, page: SemanticPage, allowDescription = false): PlannedStep {
-  if (!isRecord(raw)) throw invalid("step must be an object");
+  if (!isPlainObject(raw)) throw invalid("step must be an object");
   const op = raw.op;
   if (typeof op !== "string" || !(ACT_OPS as readonly string[]).includes(op))
     throw invalid(`op must be one of ${ACT_OPS.join(", ")}`);
@@ -256,7 +258,7 @@ function resolveTargetNodeOnPage(target: ActionTarget, page: SemanticPage): Snap
   if (typeof target === "string") {
     return Object.hasOwn(page.nodes, target) ? page.nodes[target] : undefined;
   }
-  if (!isRecord(target)) return undefined;
+  if (!isPlainObject(target)) return undefined;
   if (typeof target.ref === "string") {
     // Always re-resolve against the live snapshot, never trust caller/transcript node fields.
     return Object.hasOwn(page.nodes, target.ref) ? page.nodes[target.ref] : undefined;
@@ -281,7 +283,7 @@ function resolveTargetNodeOnPage(target: ActionTarget, page: SemanticPage): Snap
 
 function describeTarget(target: ActionTarget): string {
   if (typeof target === "string") return target;
-  if (isRecord(target) && typeof target.ref === "string") return target.ref;
+  if (isPlainObject(target) && typeof target.ref === "string") return target.ref;
   return JSON.stringify(target);
 }
 
@@ -327,8 +329,6 @@ function secretName(value: string): string | undefined {
 const norm = (s: string | undefined): string => (s ?? "").trim().replace(/\s+/g, " ").toLowerCase();
 const withDescription = (d: string | undefined) => (d === undefined ? {} : { description: d });
 const invalid = (why: string) => new SemanticError("model_output_invalid", `model output refused: ${why}`);
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
 
 function onlyKeys(obj: Record<string, unknown>, allowed: readonly string[]): void {
   for (const key of Object.keys(obj)) if (!allowed.includes(key)) throw invalid(`unexpected field "${key}"`);

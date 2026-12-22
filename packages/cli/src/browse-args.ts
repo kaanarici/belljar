@@ -1,6 +1,22 @@
 import { readFileSync } from "node:fs";
-import { catalogCliOptionMap } from "@belljar/contracts";
-import { type CliOptionSpecMap, emitError, emitOutput, getTrimmedString, parseCommandArgs } from "./args.ts";
+import {
+  decode,
+  PAGE_OPS,
+  type PageOp,
+  type PageOpField,
+  type SnapshotCatalogInput,
+  snapshotInput,
+  type WatchCatalogInput,
+  watchInput,
+} from "@belljar/contracts";
+import {
+  type CliOptionSpecMap,
+  emitError,
+  emitOutput,
+  getTrimmedString,
+  type ParsedCliArgs,
+  parseCommandArgs,
+} from "./args.ts";
 import { listSessions } from "./browse-daemon.ts";
 import { EXIT_ERROR, EXIT_OK, resolveRuntimeDir, sessionCursorPaths } from "./browse-state.ts";
 import { HUMANIZE_ACTION_CLI_OPTIONS, STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
@@ -95,6 +111,33 @@ const MODEL_CLI_OPTIONS = {
 const ALLOW_SECRET_CLI_OPTIONS = {
   "allow-secret": { ...stringFlag, multiple: true },
 };
+
+/** The flags of a page read come from its field table: `maxNodes` is `--max-nodes`. */
+const pageFields = (op: PageOp): [name: string, flag: string, field: PageOpField][] =>
+  Object.entries(PAGE_OPS[op].fields).map(([name, field]) => [
+    name,
+    name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`),
+    field,
+  ]);
+const pageCommand = (op: PageOp) =>
+  command(
+    false,
+    Object.fromEntries(
+      pageFields(op).map(([, name, { type }]) => [name, type === "boolean" ? booleanFlag : stringFlag]),
+    ),
+  );
+const typedFlags = (op: PageOp, values: ParsedCliArgs["values"]): Record<string, unknown> =>
+  Object.fromEntries(
+    pageFields(op).map(([name, flag, { type }]) => {
+      const value = values[flag];
+      return [name, type === "integer" && value !== undefined ? Number(value) : value];
+    }),
+  );
+export const snapshotFlags = (values: ParsedCliArgs["values"]) =>
+  decode<SnapshotCatalogInput>(snapshotInput, typedFlags("snapshot", values));
+export const watchFlags = (values: ParsedCliArgs["values"]) =>
+  decode<WatchCatalogInput>(watchInput, typedFlags("watch", values));
+
 const BROWSE_SUBCOMMAND_SPECS = {
   open: command(true, {
     allow: { ...stringFlag, multiple: true },
@@ -106,8 +149,8 @@ const BROWSE_SUBCOMMAND_SPECS = {
     "extension-id": { ...stringFlag, multiple: true },
     ...STEALTH_SESSION_CLI_OPTIONS,
   }),
-  snapshot: command(false, catalogCliOptionMap("snapshot")),
-  watch: command(false, catalogCliOptionMap("watch")),
+  snapshot: pageCommand("snapshot"),
+  watch: pageCommand("watch"),
   goto: positional,
   click: durable,
   hover: action,

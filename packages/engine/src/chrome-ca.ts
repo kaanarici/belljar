@@ -5,7 +5,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import tls from "node:tls";
 import { debuglog } from "node:util";
-import { extractSpkiPinsFromPem, parsePemCertificates } from "@belljar/contracts/proxy";
+import { extractSpkiPinsFromPem, parsePemCertificates } from "@belljar/contracts";
 
 const log = debuglog("belljar");
 

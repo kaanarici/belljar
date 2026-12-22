@@ -2,14 +2,19 @@
 // FleetRouter `/v1/workspaces*` and post-close `/v1/leases/:handle/{downloads,traces}*`, delegating to the
 // shared `@belljar/contracts` artifact HTTP & CLI handlers so files outlive both the lease and its daemon.
 import { debuglog } from "node:util";
-import { ArtifactCli, ArtifactHttp, type ArtifactStore, HTTP_V1_ROUTES } from "@belljar/contracts";
+import {
+  ArtifactCli,
+  ArtifactHttp,
+  type ArtifactStore,
+  HTTP_V1_ROUTES,
+  serveArchivedTraces,
+} from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
 import {
   type ExtensionAuditHook,
   type ExtensionDeniedHook,
   serveExtensionRoute,
 } from "@belljar/contracts/extensions";
-import { serveArchivedTraces } from "@belljar/contracts/traces";
 import type { ResolvedRouterAudit } from "./audit-routes.ts";
 import { extractBearer, makeRouterError } from "./proxy.ts";
 

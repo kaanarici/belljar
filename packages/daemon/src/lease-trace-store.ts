@@ -10,7 +10,7 @@ import {
   leaseTraceFileKey,
   leaseTraceIndexKey,
   TRACE_CONTENT_TYPE,
-} from "@belljar/contracts/traces";
+} from "@belljar/contracts";
 import type { FinishedTrace, RuntimeSession } from "@belljar/runtime";
 import type { ManagedLease } from "./lease-model.ts";
 

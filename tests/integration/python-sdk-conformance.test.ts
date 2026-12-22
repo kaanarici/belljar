@@ -22,7 +22,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { CATALOG_VERSION } from "@belljar/contracts";
+import { PROTOCOL_VERSION } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
 import { createFleetRouterServer } from "@belljar/fleet";
 import type { BelljarBrowser } from "@belljar/sdk";
@@ -397,10 +397,6 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
           changed: { tree: string; watchDiff: string; provenance?: { linkCount: number } };
           negotiation?: {
             version: { version: string; minClient: string };
-            v10SnapshotOk: boolean;
-            v10WatchOk: boolean;
-            unsupportedStatuses: Record<string, number>;
-            v11FieldUnderV10Status: number;
             unknownFieldStatus: number;
           };
         }
@@ -408,7 +404,6 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
     };
 
     expect(report.importedFrom.startsWith(realpathSync(join(workDir, "venv")))).toBe(true);
-    expect(report.catalogVersion).toBe(CATALOG_VERSION);
     expect(report.pinnedBinaryPath).toBe(realpathSync(installedBin));
     expect(report.pinnedBinarySha256).toBe(pinnedBinarySha256);
     expect(report.localDaemonPidStopped).toBeGreaterThan(0);
@@ -443,12 +438,7 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
 
       if (tier === "daemon" || tier === "routed") {
         expect(t!.negotiation).toBeDefined();
-        expect(t!.negotiation!.version.version).toBe(CATALOG_VERSION);
-        expect(t!.negotiation!.version.minClient).toBe("1.0");
-        expect(t!.negotiation!.v10SnapshotOk).toBe(true);
-        expect(t!.negotiation!.v10WatchOk).toBe(true);
-        expect(t!.negotiation!.unsupportedStatuses).toEqual({ "0.9": 426, "1.2": 426, "2.0": 426, "": 426 });
-        expect(t!.negotiation!.v11FieldUnderV10Status).toBe(400);
+        expect(t!.negotiation!.version).toEqual(PROTOCOL_VERSION);
         expect(t!.negotiation!.unknownFieldStatus).toBe(400);
       }
     }

@@ -2,7 +2,6 @@
 
 import { debuglog } from "node:util";
 import {
-  CATALOG_VERSION_HEADER,
   decodeControlRequest,
   decodeRetirementReason,
   MAX_JSON_UPLOAD_BODY_BYTES,
@@ -20,7 +19,7 @@ import {
   badRequest,
   type DaemonHttpServerOptions,
   decodeLeaseIdSegment,
-  decodeOpsBodyWithVersion,
+  decodeOpsBody,
   decodeProfileRequest,
   decodeStrictBody,
   makeErrorResponse,
@@ -52,7 +51,7 @@ export async function serveLeaseRequest(
   req: Request,
   srv: Server<DaemonWsData>,
   url: URL,
-  { manager, auth, auditLog }: DaemonHttpServerOptions,
+  { manager, auth }: DaemonHttpServerOptions,
   requestId: string,
   origin: string,
   toPublicWsOrigin: WsOrigin,
@@ -157,8 +156,7 @@ export async function serveLeaseRequest(
     const token = requireBearer(req);
     const grant = manager.access.verifyGrant(token, leaseId, ["session"]);
     const generation = requireIfMatchGeneration(req);
-    const rawBody = await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES);
-    const { request, negotiatedVersion } = decodeOpsBodyWithVersion(req, rawBody);
+    const request = decodeOpsBody(await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
     const idempotencyKey = req.headers.get("idempotency-key")?.trim() || undefined;
     const omitState = req.headers.get("x-belljar-state") === "none";
     const effectRun = req.headers.get(EFFECT_RUN_HEADER)?.trim() || undefined;
@@ -168,13 +166,10 @@ export async function serveLeaseRequest(
       rawToken: token,
       request,
       ...(idempotencyKey ? { idempotencyKey } : {}),
-      ...(negotiatedVersion ? { clientVersion: negotiatedVersion } : {}),
       ...(omitState ? { omitState: true } : {}),
-      ...(auditLog ? { auditLog } : {}),
       ...(effectRun ? { effectRun } : {}),
     });
     return makeJsonResponse(200, reply, requestId, {
-      ...(negotiatedVersion ? { [CATALOG_VERSION_HEADER]: negotiatedVersion } : {}),
       ...manager.webhooks.handoff(grant.principalId, leaseId, request.op, reply),
     });
   }

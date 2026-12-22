@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { debuglog } from "node:util";
+import type {
+  RemoteFetchReply,
+  RemoteFetchRequest,
+  RotateProxyReply,
+  RotateProxyRequest,
+} from "@belljar/contracts";
 import {
   formatGenerationEtag,
   HTTP_V1_ROUTES,
@@ -8,12 +14,6 @@ import {
   type WireErrorBody,
   wireJsonReplacer,
 } from "@belljar/contracts";
-import type {
-  RemoteFetchReply,
-  RemoteFetchRequest,
-  RotateProxyReply,
-  RotateProxyRequest,
-} from "@belljar/contracts/proxy";
 import { RemoteHttpError } from "./remote-control.ts";
 
 const log = debuglog("belljar");

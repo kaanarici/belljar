@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
-import { decodeCreateLease } from "../src/http-v1.ts";
+import { decodeCreateLease } from "../src/index.ts";
 
 describe("enablePdfViewer decoding (top-level CreateLease and renderProfile)", () => {
   test("keeps an explicit boolean and leaves it absent when omitted", () => {

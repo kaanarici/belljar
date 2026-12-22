@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import {
-  type AccessAuditLog,
-  CATALOG_VERSION,
-  CatalogDispatcher,
-  canonicalWireJson,
-  catalogRightsForControl,
-  isCatalogOpName,
-  WIRE_LIMITS,
-} from "@belljar/contracts";
+import { canonicalWireJson, WIRE_LIMITS } from "@belljar/contracts";
 import { AUTOMATION } from "@belljar/engine/internal";
-import { type RuntimeSession, runtimeCatalogHandlers } from "@belljar/runtime";
+import type { RuntimeSession } from "@belljar/runtime";
 import { type DurableActParams, runDurableAct } from "./effect-gate.ts";
 import {
   attachPreencodedJson,
@@ -23,8 +15,6 @@ import { jsonBytes, StateViewMemo, sameCursor } from "./state-view.ts";
 
 export { buildBoundedStateView } from "./state-view.ts";
 export { attachPreencodedJson, DaemonHttpError, getPreencodedJson, mapRuntimeErrorToHttp };
-
-const runtimeCatalogDispatcher = new CatalogDispatcher(runtimeCatalogHandlers);
 
 const READ_ALLOWED_OPS = new Set<Contracts.OpName>([
   "snapshot",
@@ -169,37 +159,14 @@ export class LeaseOpLane {
   private async invoke(
     runtime: RuntimeSession,
     request: Contracts.OpRequest,
-    meta: {
-      idempotencyKey?: string;
-      clientVersion?: string;
-      principalId?: string;
-      grantId: string;
-      capability: Contracts.ControlCapability;
-      auditLog?: AccessAuditLog;
-      durable?: DurableOp;
-      assertAuthorized: () => void;
-    },
+    meta: { idempotencyKey?: string; durable?: DurableOp; assertAuthorized: () => void },
   ): Promise<unknown> {
-    if (isCatalogOpName(request.op)) {
-      const dispatched = await runtimeCatalogDispatcher.invoke(
-        { runtime },
-        {
-          op: request.op,
-          args: request.args,
-          clientVersion: meta.clientVersion ?? CATALOG_VERSION,
-          auth: {
-            authenticated: true,
-            ...(meta.principalId ? { principalId: meta.principalId } : {}),
-            credentialId: meta.grantId,
-            rights: catalogRightsForControl("owner", meta.capability),
-          },
-          ...(meta.auditLog ? { auditLog: meta.auditLog } : {}),
-        },
-      );
-      return dispatched.value;
-    }
     const { idempotencyKey } = meta;
     switch (request.op) {
+      case "snapshot":
+        return await runtime.snapshot(request.args);
+      case "watch":
+        return await runtime.watchPoll(request.args);
       case "goto": {
         return await runtime.goto(request.args.url, request.args.options);
       }
@@ -323,7 +290,6 @@ export class LeaseOpLane {
     const budget = Math.min(INLINE_STATE_VIEW_BYTES, this.maxOutputBytes - baseBytes - 14);
     if (
       omitState ||
-      isCatalogOpName(request.op) ||
       !STATE_VIEW_OPS.has(request.op) ||
       budget <= 0 ||
       typeof runtime.control.flightTrace !== "function" ||
@@ -363,9 +329,7 @@ export class LeaseOpLane {
     capability: Contracts.ControlCapability;
     request: Contracts.OpRequest;
     idempotencyKey?: string;
-    clientVersion?: string;
     omitState?: boolean;
-    auditLog?: AccessAuditLog;
     /** A keyed `act` on this run stream is decided by its durable records, never by this cache. */
     durable?: DurableOp;
     assertAuthorized: () => void;
@@ -378,9 +342,7 @@ export class LeaseOpLane {
       capability,
       request,
       idempotencyKey,
-      clientVersion,
       omitState,
-      auditLog,
       assertAuthorized,
     } = params;
     const durable = request.op === "act" && idempotencyKey ? params.durable : undefined;
@@ -437,11 +399,6 @@ export class LeaseOpLane {
       try {
         value = await this.invoke(runtime, request, {
           ...(idempotencyKey ? { idempotencyKey } : {}),
-          ...(clientVersion !== undefined ? { clientVersion } : {}),
-          ...(principalId ? { principalId } : {}),
-          grantId,
-          capability,
-          ...(auditLog ? { auditLog } : {}),
           ...(durable ? { durable } : {}),
           assertAuthorized,
         });

@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// Code generated from packages/contracts/src/catalog.ts. DO NOT EDIT.
+// Names and types of the page operations in packages/contracts/src/page-ops.ts.
 
 package belljar
 
 import "context"
 
 const (
-	GeneratedCatalogVersion   = "1.1"
-	GeneratedCatalogMinClient = "1.0"
-	CatalogVersionHeader      = "x-belljar-catalog-version"
-	StateHeader               = "x-belljar-state"
-	StateHeaderNone           = "none"
-	MaxResponseBytes          = 8388608
+	StateHeader      = "x-belljar-state"
+	StateHeaderNone  = "none"
+	MaxResponseBytes = 8388608
 )
 
 var CatalogOpNames = []string{"snapshot", "watch"}
@@ -22,19 +19,18 @@ type CatalogErrorSpec struct {
 }
 
 var CatalogErrors = map[string]CatalogErrorSpec{
-	"unauthenticated":     {Status: 401, Retryable: false},
-	"unauthorized":        {Status: 401, Retryable: false},
-	"forbidden":           {Status: 403, Retryable: false},
-	"not_found":           {Status: 404, Retryable: false},
-	"unknown_op":          {Status: 404, Retryable: false},
-	"invalid_argument":    {Status: 400, Retryable: false},
-	"version_unsupported": {Status: 426, Retryable: false},
-	"stale_generation":    {Status: 409, Retryable: false},
-	"lease_not_ready":     {Status: 409, Retryable: true},
-	"lease_expired":       {Status: 410, Retryable: false},
-	"operation_busy":      {Status: 429, Retryable: true},
-	"payload_too_large":   {Status: 413, Retryable: false},
-	"internal_error":      {Status: 500, Retryable: true},
+	"unauthenticated":   {Status: 401, Retryable: false},
+	"unauthorized":      {Status: 401, Retryable: false},
+	"forbidden":         {Status: 403, Retryable: false},
+	"not_found":         {Status: 404, Retryable: false},
+	"unknown_op":        {Status: 404, Retryable: false},
+	"invalid_argument":  {Status: 400, Retryable: false},
+	"stale_generation":  {Status: 409, Retryable: false},
+	"lease_not_ready":   {Status: 409, Retryable: true},
+	"lease_expired":     {Status: 410, Retryable: false},
+	"operation_busy":    {Status: 429, Retryable: true},
+	"payload_too_large": {Status: 413, Retryable: false},
+	"internal_error":    {Status: 500, Retryable: true},
 }
 
 var CatalogOpFields = map[string]map[string]string{
@@ -94,5 +90,5 @@ type WatchCatalogInput struct {
 
 type CatalogTransport interface {
 	TransportKind() string
-	Invoke(ctx context.Context, op string, args map[string]any, clientVersion string) (map[string]any, error)
+	Invoke(ctx context.Context, op string, args map[string]any) (map[string]any, error)
 }

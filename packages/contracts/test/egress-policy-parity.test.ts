@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
-import { type CreateLeaseEgress, decodeCreateLease } from "../src/http-v1.ts";
+import { type CreateLeaseEgress, decodeCreateLease } from "../src/index.ts";
 import { type EgressPolicy, narrowEgressPolicy } from "../src/types.ts";
 
 // Compile-time barrier: every key added to EgressPolicy MUST be explicitly classified

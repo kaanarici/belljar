@@ -1303,9 +1303,10 @@ describe("HostEgressBroker", () => {
     await once(refusingProxy, "listening");
     const proxyPort = (refusingProxy.address() as net.AddressInfo).port;
 
-    const exits = ["u1:s1", "u2:s2"].map((user) => ({
+    const exits = ["u1:s1", "u2:s2"].map((user, i) => ({
       url: `http://${user}@127.0.0.1:${proxyPort}`,
       tier: "isp" as const,
+      label: `isp-exit-${i}`,
     }));
     const defaultBroker = await HostEgressBroker.start({
       upstreamProxy: {

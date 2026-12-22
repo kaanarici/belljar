@@ -4,12 +4,12 @@ import { READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/con
 import { CdpConnectionClosedError } from "./cdp.ts";
 import { mapCdpResourceType, pushRefusal } from "./control-network.ts";
 import type { ControlState } from "./control-state.ts";
-import {
-  applyBlindInjectionsToFetchHeaders,
-  type FetchHeader,
-  fetchHeadersToRecord,
-} from "./egress/blind-injection.ts";
-import { type ParsedTarget, parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
+import { parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
+
+interface FetchHeader {
+  name: string;
+  value: string;
+}
 
 /** Headers a request hook may never set: routing, proxy credentials, and framing. */
 const HOOK_FORBIDDEN_HEADER =
@@ -35,8 +35,6 @@ type FetchState = Pick<
   | "recordBlockedNavRedirect"
   | "leaseId"
   | "generation"
-  | "principalId"
-  | "frames"
   | "cdpReceipts"
   | "addUnsubscriber"
 >;
@@ -66,8 +64,6 @@ async function handleRequestStage(
   req: PausedRequest | undefined,
   resourceType: Contracts.ResourceType,
   networkId: string | undefined,
-  frameId: string | undefined,
-  frameOrigins: ReadonlyMap<string, string>,
 ): Promise<void> {
   const rawUrl = req?.url ?? "";
   const parsed = rawUrl ? parseTargetUrl(rawUrl) : null;
@@ -115,28 +111,18 @@ async function handleRequestStage(
     resolvePaused(ctx, sid, requestId, "Fetch.continueRequest");
     return;
   }
-  let validated = false;
-  let hookHeaders: FetchHeader[] | undefined;
   const hook = ctx.requestHook;
-  if (hook) {
-    const validation = await resolveAndValidateTarget(parsed, ctx.egressPolicy, parsed.protocol === "https:");
-    if (!validation.allowed) {
-      refuse(validation.reason);
-      return;
-    }
-    validated = true;
-    const outcome = await runRequestHook(ctx, sid, requestId, req, resourceType, hook, refuse);
-    if (!outcome) return;
-    hookHeaders = outcome.headers;
+  if (!hook) {
+    resolvePaused(ctx, sid, requestId, "Fetch.continueRequest");
+    return;
   }
-  await continueWithBlindSecrets(ctx, sid, requestId, req, parsed, {
-    hookHeaders,
-    validated,
-    refuse,
-    frameId,
-    resourceType,
-    frameOrigins,
-  });
+  const validation = await resolveAndValidateTarget(parsed, ctx.egressPolicy, parsed.protocol === "https:");
+  if (!validation.allowed) {
+    refuse(validation.reason);
+    return;
+  }
+  const outcome = await runRequestHook(ctx, sid, requestId, req, resourceType, hook, refuse);
+  if (outcome) resolvePaused(ctx, sid, requestId, "Fetch.continueRequest", { ...outcome });
 }
 
 /** Runs the hook on the page's own headers; returns how to continue, or null once it resolved the request. */
@@ -194,73 +180,6 @@ async function runRequestHook(
       refuse("hook_invalid_decision");
       return null;
   }
-}
-
-/**
- * Continues a request, placing matching blind-injected secrets on `https://` only (plain `http://` is
- * injected by the broker, so Chrome never holds those). Egress/SSRF policy is checked before any secret
- * is attached, and the hook above never sees one.
- */
-function frameInitiatorOrigin(
-  ctx: FetchState,
-  sid: string,
-  frameId: string | undefined,
-  frameOrigins: ReadonlyMap<string, string>,
-): string | undefined {
-  if (!frameId) return undefined;
-  const tracked = frameOrigins.get(`${sid}::${frameId}`);
-  if (tracked) return tracked;
-  const frame = ctx.frames?.get(sid) ?? ctx.frames?.get(`${sid}::${frameId}`);
-  if (!frame?.url) return undefined;
-  const parsed = URL.parse(frame.url);
-  return parsed && (parsed.protocol === "http:" || parsed.protocol === "https:") ? parsed.origin : undefined;
-}
-
-async function continueWithBlindSecrets(
-  ctx: FetchState,
-  sid: string,
-  requestId: string,
-  req: PausedRequest | undefined,
-  parsed: ParsedTarget,
-  opts: {
-    hookHeaders?: FetchHeader[];
-    validated: boolean;
-    refuse: (blockedReason: string) => void;
-    frameId?: string;
-    resourceType: Contracts.ResourceType;
-    frameOrigins: ReadonlyMap<string, string>;
-  },
-): Promise<void> {
-  const rawUrl = req?.url ?? "";
-  const method = req?.method ?? "GET";
-  const entries =
-    parsed.protocol === "https:"
-      ? (ctx.secretVault?.resolveBlindInjections(rawUrl, method, ctx.principalId) ?? [])
-      : [];
-  const initiatorOrigin =
-    opts.resourceType === "document"
-      ? undefined
-      : frameInitiatorOrigin(ctx, sid, opts.frameId, opts.frameOrigins);
-  const injected =
-    entries.length > 0
-      ? applyBlindInjectionsToFetchHeaders(
-          opts.hookHeaders ? fetchHeadersToRecord(opts.hookHeaders) : { ...req?.headers },
-          new URL(rawUrl),
-          method,
-          entries,
-          { headers: req?.headers, ...(initiatorOrigin ? { initiatorOrigin } : {}) },
-        )
-      : null;
-  if (injected && !opts.validated) {
-    const validation = await resolveAndValidateTarget(parsed, ctx.egressPolicy, true);
-    if (ctx.closed) return;
-    if (!validation.allowed) {
-      opts.refuse(validation.reason);
-      return;
-    }
-  }
-  const headers = injected ?? opts.hookHeaders;
-  resolvePaused(ctx, sid, requestId, "Fetch.continueRequest", headers ? { headers } : {});
 }
 
 /**
@@ -348,27 +267,6 @@ export function installFetchInterceptor(ctx: FetchState): void {
   if (ctx.fetchInterceptorInstalled) return;
   ctx.fetchInterceptorInstalled = true;
   const blockOffsiteHttpsRedirects = !ctx.egressPolicy.followOffsiteRedirects;
-  const frameOrigins = new Map<string, string>();
-  const offNav = ctx.cdp.on("Page.frameNavigated", (params, sid) => {
-    if (sid === undefined || (!ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid))) return;
-    const frame = params.frame as { id?: unknown; url?: unknown } | undefined;
-    if (typeof frame?.id !== "string" || typeof frame.url !== "string") return;
-    const parsed = URL.parse(frame.url);
-    const key = `${sid}::${frame.id}`;
-    if (parsed && (parsed.protocol === "http:" || parsed.protocol === "https:")) {
-      if (frameOrigins.size >= 512 && !frameOrigins.has(key)) {
-        const oldest = frameOrigins.keys().next().value;
-        if (oldest !== undefined) frameOrigins.delete(oldest);
-      }
-      frameOrigins.set(key, parsed.origin);
-    } else {
-      frameOrigins.delete(key);
-    }
-  });
-  const offDetach = ctx.cdp.on("Page.frameDetached", (params, sid) => {
-    if (sid === undefined || typeof params.frameId !== "string") return;
-    frameOrigins.delete(`${sid}::${params.frameId}`);
-  });
   const off = ctx.cdp.on("Fetch.requestPaused", (params, sid) => {
     if (sid === undefined || (!ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid))) return;
     const requestId = typeof params.requestId === "string" ? params.requestId : "";
@@ -381,11 +279,8 @@ export function installFetchInterceptor(ctx: FetchState): void {
     }
     if (typeof params.responseStatusCode !== "number") {
       const networkId = typeof params.networkId === "string" ? params.networkId : undefined;
-      const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
-      handleRequestStage(ctx, sid, requestId, req, resourceType, networkId, frameId, frameOrigins).catch(
-        () => {
-          resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
-        },
+      handleRequestStage(ctx, sid, requestId, req, resourceType, networkId).catch(() =>
+        resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" }),
       );
       return;
     }
@@ -407,7 +302,5 @@ export function installFetchInterceptor(ctx: FetchState): void {
     });
     resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
   });
-  ctx.addUnsubscriber(offNav);
-  ctx.addUnsubscriber(offDetach);
   ctx.addUnsubscriber(off);
 }

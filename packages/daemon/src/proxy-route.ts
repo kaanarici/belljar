@@ -3,13 +3,13 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import {
+  decodeRotateProxyRequest,
   LeaseExpiredError,
   type RotateProxyReply,
   StaleGenerationError,
   type UpstreamProxyConfig,
   WIRE_LIMITS,
 } from "@belljar/contracts";
-import { decodeRotateProxyRequest } from "@belljar/contracts/proxy";
 import {
   isLoopbackIp,
   isPrivateOrReservedIp,

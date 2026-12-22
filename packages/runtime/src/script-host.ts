@@ -1,5 +1,5 @@
 import type * as Contracts from "@belljar/contracts";
-import { WIRE_LIMITS } from "@belljar/contracts";
+import { isPlainObject, WIRE_LIMITS } from "@belljar/contracts";
 
 export interface ScriptRuntimeTarget {
   goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult>;
@@ -18,16 +18,13 @@ export interface ExecuteSandboxedScriptOptions extends Contracts.ScriptOptions {
   assertAuthorized?: () => void;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 function scrollStep(spec: unknown) {
   let step: Extract<Contracts.ActionStep, { op: "scroll" }>;
   if (typeof spec === "number") {
     step = { op: "scroll", deltaY: spec };
   } else if (typeof spec === "string") {
     step = { op: "scroll", target: spec, deltaY: 400 };
-  } else if (isPlainRecord(spec)) {
+  } else if (isPlainObject(spec)) {
     step = {
       op: "scroll",
       ...(spec.target !== undefined ? { target: spec.target as string } : {}),
@@ -151,7 +148,7 @@ export async function dispatchHostOp(host: ScriptHost, method: string, args: unk
   const { runtime, checkNotAborted, chargeOps, assertStepAllowed, capability, scriptAbortController, sleep } =
     host;
   checkNotAborted();
-  const obj = isPlainRecord(args) ? args : {};
+  const obj = isPlainObject(args) ? args : {};
   const opSignal = scriptAbortController.signal;
 
   function requireInput() {
@@ -160,7 +157,7 @@ export async function dispatchHostOp(host: ScriptHost, method: string, args: unk
     }
   }
   const actionOptions = (): Contracts.ActOptions => ({
-    ...(isPlainRecord(obj.options) ? obj.options : {}),
+    ...(isPlainObject(obj.options) ? obj.options : {}),
     signal: opSignal,
   });
   switch (method) {
@@ -169,12 +166,12 @@ export async function dispatchHostOp(host: ScriptHost, method: string, args: unk
       const url = typeof obj.url === "string" ? obj.url : "";
       if (!url) throw new Error("page.goto requires a non-empty url string");
       chargeOps(1);
-      const navOpts = isPlainRecord(obj.options) ? (obj.options as Contracts.NavigateOptions) : undefined;
+      const navOpts = isPlainObject(obj.options) ? (obj.options as Contracts.NavigateOptions) : undefined;
       return runtime.goto(url, { ...(navOpts ?? {}), signal: opSignal });
     }
     case "snapshot": {
       chargeOps(1);
-      const snapOpts = isPlainRecord(args) ? (args as Contracts.SnapshotOptions) : undefined;
+      const snapOpts = isPlainObject(args) ? (args as Contracts.SnapshotOptions) : undefined;
       return runtime.snapshot({ ...(snapOpts ?? {}), signal: opSignal });
     }
     case "act": {
@@ -196,7 +193,7 @@ export async function dispatchHostOp(host: ScriptHost, method: string, args: unk
         assertStepAllowed(step);
       }
       chargeOps(steps.length);
-      const runOpts = isPlainRecord(obj.options) ? (obj.options as Contracts.BatchRunOptions) : undefined;
+      const runOpts = isPlainObject(obj.options) ? (obj.options as Contracts.BatchRunOptions) : undefined;
       return runtime.run(steps, { ...(runOpts ?? {}), signal: opSignal });
     }
     case "click":
@@ -230,11 +227,11 @@ export async function dispatchHostOp(host: ScriptHost, method: string, args: unk
       let step: Extract<Contracts.ActionStep, { op: "extract" }>;
       if (typeof spec === "string") {
         step = { op: "extract", selector: spec };
-      } else if (isPlainRecord(spec)) {
+      } else if (isPlainObject(spec)) {
         step = {
           op: "extract",
           ...(typeof spec.selector === "string" ? { selector: spec.selector } : {}),
-          ...(isPlainRecord(spec.schema)
+          ...(isPlainObject(spec.schema)
             ? { schema: spec.schema as Record<string, Contracts.ExtractFieldSpec> }
             : {}),
           ...(typeof spec.all === "boolean" ? { all: spec.all } : {}),

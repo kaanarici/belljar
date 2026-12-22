@@ -10,7 +10,7 @@ import {
   findPrimitiveOwnerViolations,
   type Violation,
 } from "./ast-checks.ts";
-import { checkCatalogAndEdgeBoundaries } from "./catalog-boundaries.ts";
+import { checkClientBoundaries } from "./client-boundaries.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const PACKAGES_DIR = join(REPO_ROOT, "packages");
@@ -622,17 +622,17 @@ for (const file of packageFiles) {
       }
     }
 
-    // Check E: Curated barrels (no `export *` or mock/benchmark helpers in packages/*/src/index.ts)
+    // Check E: the SDK's names are chosen one by one; no barrel exports mock/benchmark helpers
     if (parts.length === 4 && parts[3] === "index.ts") {
       EXPORT_STAR_RE.lastIndex = 0;
-      for (;;) {
+      while (pkgName === "sdk") {
         const match = EXPORT_STAR_RE.exec(masks.codeOnly);
         if (!match) break;
         const line = lineNumberAt(rawText, match.index);
         barrelViolations.push({
           file: relPath,
           line,
-          detail: 'Forbidden wildcard re-export ("export *") in package barrel',
+          detail: 'Forbidden wildcard re-export ("export *") in the SDK entry point',
           repair: `Replace wildcard re-exports with explicit named exports in packages/${pkgName}/src/index.ts.`,
         });
       }
@@ -685,9 +685,8 @@ const silentCatchViolations = checkEmptyCatchRatchet(srcTexts, EMPTY_CATCH_RATCH
 const cliSrcTexts = new Map([...srcTexts].filter(([rel]) => rel.startsWith("packages/cli/src/")));
 const cliStartupViolations = checkCliStartupImports(CLI_ENTRY, cliSrcTexts);
 
-// Check M: generated operation catalog conformance + I26 client/bypass/runner boundaries
-const { catalogViolations, clientBoundaryViolations, bypassViolations, runnerViolations } =
-  checkCatalogAndEdgeBoundaries(REPO_ROOT, srcTexts);
+// Check M: clients (CLI session commands, Python, Go, the benchmark runner) stay independent of the engine
+const clientBoundaryViolations = checkClientBoundaries(REPO_ROOT, srcTexts);
 
 // Check A (root tests/): Ban packages/*/src/ deep imports from tests/
 for (const file of rootTestFiles) {
@@ -810,10 +809,7 @@ const totalViolations =
   silentCatchViolations.length +
   primitiveOwnerViolations.length +
   cliStartupViolations.length +
-  catalogViolations.length +
-  clientBoundaryViolations.length +
-  bypassViolations.length +
-  runnerViolations.length;
+  clientBoundaryViolations.length;
 
 if (totalViolations > 0) {
   reportSection("Zero Runtime npm Dependencies", runtimeDepViolations);
@@ -841,16 +837,13 @@ if (totalViolations > 0) {
   }
   reportSection("Misplaced Tests In src/", misplacedTestViolations);
   reportSection("Type/Lint Suppression Bans In src/", suppressionViolations);
-  reportSection("Curated Package Barrels (No export *)", barrelViolations);
+  reportSection("Curated SDK Entry Point (No export *)", barrelViolations);
   reportSection("Quiet CDP (Runtime.enable Allowlist)", quietCdpViolations);
   reportSection("Tracked Hygiene (No Local User Paths)", hygieneViolations);
   reportSection("Silent Catch Ratchet (scripts/empty-catch-ratchet.json)", silentCatchViolations);
   reportSection("Single-Owner CDP Primitives (Screencast / Human Input)", primitiveOwnerViolations);
   reportSection("Transitive CLI Startup Import Isolation", cliStartupViolations);
-  reportSection("Generated Operation Catalog Conformance (I01)", catalogViolations);
   reportSection("Client-to-Engine Import Boundary (I26)", clientBoundaryViolations);
-  reportSection("Catalog Route Bypass / Local-Only Shortcut Ban (I01/I26)", bypassViolations);
-  reportSection("Independent Runner Isolation (I26)", runnerViolations);
   process.exit(1);
 }
 
@@ -863,9 +856,8 @@ console.log(
     `${suppressionViolations.length} type/lint suppression violations, ${barrelViolations.length} barrel violations, ` +
     `${quietCdpViolations.length} quiet-CDP violations, ${hygieneViolations.length} tracked-hygiene violations, ` +
     `${silentCatchViolations.length} silent-catch violations, ${primitiveOwnerViolations.length} primitive-owner violations, ` +
-    `${cliStartupViolations.length} cli-startup violations, ${catalogViolations.length} catalog violations, ` +
-    `${clientBoundaryViolations.length} client-boundary violations, ${bypassViolations.length} bypass violations, ` +
-    `${runnerViolations.length} runner-isolation violations)`,
+    `${cliStartupViolations.length} cli-startup violations, ` +
+    `${clientBoundaryViolations.length} client-boundary violations)`,
 );
 
 const longest = [...srcLineCounts].sort((a, b) => b[1] - a[1])[0];

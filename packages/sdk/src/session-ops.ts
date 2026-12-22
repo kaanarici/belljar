@@ -8,16 +8,10 @@ import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import {
   attachSnapshotHelpers,
-  CATALOG_VERSION,
-  type CatalogInputMap,
-  type CatalogOpName,
-  type CatalogOutputMap,
-  type CatalogTransport,
   EgressRefusedError,
-  streamWatchCatalog,
+  streamWatch,
   toWireSnapshotOptions,
 } from "@belljar/contracts";
-import type { ListLeaseTracesReply } from "@belljar/contracts/traces";
 import {
   ActionRefusalError,
   executeSandboxedScript,
@@ -32,7 +26,6 @@ import {
   type WatchEvent,
   type WatchOptions,
 } from "@belljar/runtime";
-import { CatalogClient } from "./generated/catalog-client.ts";
 import {
   type RemoteBrowserControl,
   RemoteHttpError,
@@ -75,7 +68,7 @@ export interface SessionOpsFacade {
   cookieHeader(url: string): Promise<string | undefined>;
   watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void>;
   startTraceRecording(options?: SessionTraceOptions): SessionTraceHandle;
-  listTraces(): Promise<ListLeaseTracesReply>;
+  listTraces(): Promise<Contracts.ListLeaseTracesReply>;
   downloadTrace(
     traceId: string,
     destPath?: string,
@@ -288,27 +281,7 @@ const throws = (op: string) => (): never => {
 };
 const rejects = (op: string) => () => Promise.reject(new UnsupportedRemoteOperationError(op));
 
-export function createRemoteCatalogTransport(control: RemoteBrowserControl): CatalogTransport {
-  return {
-    transportKind: "remote",
-    async invoke<K extends CatalogOpName>(
-      op: K,
-      args: CatalogInputMap[K],
-      options?: { clientVersion?: string },
-    ): Promise<CatalogOutputMap[K]> {
-      const reply = await control.callOp(
-        op,
-        args,
-        op === "snapshot" ? randomUUID() : undefined,
-        options?.clientVersion ?? CATALOG_VERSION,
-      );
-      return reply.value as CatalogOutputMap[K];
-    },
-  };
-}
-
 export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOpsFacade {
-  const catalog = new CatalogClient(createRemoteCatalogTransport(control));
   const handoff = remoteHandoff(control);
   let lastApiExchanges: Contracts.CapturedApiExchange[] = [];
   // The daemon spends a one-shot accept when an act/run reaches it; this mirrors which one is still unspent.
@@ -337,11 +310,11 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       return control.navigate(url, wireOptions);
     },
     async snapshot(options = {}) {
-      const result = await catalog.snapshot(toWireSnapshotOptions(options));
-      return attachSnapshotHelpers(result);
+      const reply = await control.callOp("snapshot", toWireSnapshotOptions(options), randomUUID());
+      return attachSnapshotHelpers(reply.value);
     },
-    watchPoll(options = {}) {
-      return catalog.watch(options);
+    async watchPoll(options = {}) {
+      return (await control.callOp("watch", options)).value;
     },
     async dialogs() {
       return (await control.callOp("dialogs", {})).value;
@@ -362,9 +335,7 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
       await control.callOp("setDialogPolicy", { policy: "dismiss" }, randomUUID());
     },
     cookieHeader: rejects("cookieHeader"),
-    watch(options) {
-      return streamWatchCatalog((args) => catalog.watch(args), options);
-    },
+    watch: (options) => streamWatch(ops.watchPoll, options),
     startTraceRecording: (options) => startRemoteTraceRecording(control, options),
     listTraces: () => listRemoteLeaseTraces(control),
     downloadTrace: (traceId, destPath, options) =>

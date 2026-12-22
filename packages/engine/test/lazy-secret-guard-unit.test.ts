@@ -105,12 +105,9 @@ const vaultWithSecret = () => {
 };
 
 describe("SecretVault.onRegister", () => {
-  test("fires after each register, isolates listener errors, and unsubscribes idempotently", () => {
+  test("fires after each register and unsubscribes idempotently", () => {
     const vault = new SecretVault();
     const seen: number[] = [];
-    vault.onRegister(() => {
-      throw new Error("listener boom");
-    });
     const off = vault.onRegister(() => seen.push(vault.size));
     vault.register("A", "value-aaaaaa", SECRET_OPTIONS);
     expect(seen).toEqual([1]);

@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 import { debuglog } from "node:util";
 import {
-  CATALOG_VERSION_HEADER,
   HTTP_V1_ROUTES,
   isLoopbackHost,
   MAX_JSON_UPLOAD_BODY_BYTES,
   matchCdpDiscoveryPath,
+  TRACE_PUBKEY_HEADER,
+  TRACE_SHA256_HEADER,
   UPLOAD_FILENAME_HEADER,
   WIRE_LIMITS,
   type WireErrorBody,
   type WireErrorCode,
 } from "@belljar/contracts";
-import { TRACE_PUBKEY_HEADER, TRACE_SHA256_HEADER } from "@belljar/contracts/traces";
 import { wrapProxyLiveStreamResponse } from "./ws-proxy.ts";
 
 const NO_STORE_JSON = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -245,7 +245,6 @@ const FORWARDED_REQUEST_HEADERS = [
   "if-match",
   "idempotency-key",
   "accept",
-  CATALOG_VERSION_HEADER,
   "x-belljar-state",
   UPLOAD_FILENAME_HEADER,
 ];
@@ -253,7 +252,6 @@ const FORWARDED_REQUEST_HEADERS = [
 const FORWARDED_RESPONSE_HEADERS = [
   "content-type",
   "retry-after",
-  CATALOG_VERSION_HEADER,
   "content-security-policy",
   "referrer-policy",
   "x-content-type-options",

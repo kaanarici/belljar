@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// Code generated from scripts/catalog-gen-daemon.ts (CLI browse-state.ts protocol). DO NOT EDIT.
 
 package belljar
 

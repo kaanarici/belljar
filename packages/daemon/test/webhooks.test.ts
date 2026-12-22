@@ -2,8 +2,6 @@
 import { expect, test } from "bun:test";
 import { createHmac, randomUUID } from "node:crypto";
 import {
-  CATALOG_VERSION,
-  CATALOG_VERSION_HEADER,
   type CreateReply,
   createEmptyResourceByteMap,
   formatGenerationEtag,
@@ -143,7 +141,6 @@ function call(
       "content-type": "application/json",
       "idempotency-key": idem,
       "if-match": formatGenerationEtag(1),
-      [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
