@@ -139,7 +139,7 @@ jobs:
             const text =
               (await control.evaluate?.("document.body.innerText").catch(() => undefined)) ??
               (await control.queryText?.("body").catch((e: Error) => e.message));
-            return { status: nav.status, outcome: nav.receipt?.outcome, text: String(text).slice(0, 80), ms };
+            return { status: nav.status, outcome: nav.receipt?.outcome, detail: nav.receipt?.detail, url: nav.finalUrl, text: String(text).replace(/\s+/g, " ").slice(0, 200), ms };
           };
           const pss = () =>
             sh(
@@ -229,7 +229,8 @@ jobs:
               });
               try {
                 const one = await open(provider, { allowPublicInternet: true });
-                const page = await textOf(one.control, "https://www.wikipedia.org/");
+                const page = [];
+                for (const url of ["https://www.wikipedia.org/", "http://neverssl.com/", "https://news.ycombinator.com/", "https://www.wikipedia.org/"]) page.push(await textOf(one.control, url));
                 const refused = await textOf(one.control, "http://169.254.169.254/latest");
                 const other = await textOf(one.control, `http://10.0.2.2/`);
                 const during = left();
@@ -256,7 +257,10 @@ jobs:
           site.stop(true);
           process.exit(0);
           SCRIPT
-          for version in old new old new; do
-            repo=$PWD; [ $version = old ] && repo="$RUNNER_TEMP/today"
-            sudo env "PATH=$PATH" "KVM_IMAGE=$RUNNER_TEMP/image" timeout 300 bun "$RUNNER_TEMP/compare.ts" "$repo" $version || true
+          repo=$PWD
+          for i in 1 2 3 4 5 6; do
+            sudo env "PATH=$PATH" "KVM_IMAGE=$RUNNER_TEMP/image" timeout 300 bun "$RUNNER_TEMP/compare.ts" "$repo" new card || true
+          done
+          for i in 1 2 3 4; do
+            sudo env "PATH=$PATH" "KVM_IMAGE=$RUNNER_TEMP/image" timeout 300 bun "$RUNNER_TEMP/compare.ts" "$RUNNER_TEMP/today" old card || true
           done

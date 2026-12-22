@@ -110,11 +110,12 @@ test.if(image !== "")(
     await using provider = machines({ egressTransport: "netns_tap", netnsTap: { upstreamDns } });
     const lease = provider.acquire(spec({ egressPolicy: { allowPublicInternet: true } }));
     const { control } = await lease.ready;
-    await control.navigate("http://site.test/");
+    const { receipt } = await control.navigate("http://site.test/");
+    expect(receipt).toMatchObject({ outcome: "ok", url: "http://site.test/" });
     expect(await control.queryText("body")).toBe("site for 1.2.3.1");
     for (const url of ["http://inside.test/", "http://10.201.0.1/", "http://169.254.169.254/"]) {
-      const { finalUrl, receipt } = await control.navigate(url, { timeoutMs: 5_000 });
-      expect([url, finalUrl.startsWith("chrome-error:") || receipt.outcome !== "ok"]).toEqual([url, true]);
+      const { receipt } = await control.navigate(url, { timeoutMs: 5_000 });
+      expect([url, receipt.outcome]).not.toEqual([url, "ok"]);
     }
     await lease.end("completed");
     expect(await left()).toEqual([]);
