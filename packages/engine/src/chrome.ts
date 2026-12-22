@@ -242,6 +242,9 @@ export function seedChromeWebRtcPreferences(
   });
 }
 
+/** A killed Chrome is gone in milliseconds, but a busy host has taken over 1.5 s. The wait ends when it exits. */
+const EXIT_LIMIT_MS = 10_000;
+
 export function createRetryableProcessReaper(
   attemptReap: () => Promise<{ exited: boolean }>,
 ): () => Promise<{ exited: boolean }> {
@@ -389,7 +392,7 @@ export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrom
         await Promise.race([
           exited,
           new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, 1_500);
+            timer = setTimeout(resolve, EXIT_LIMIT_MS);
             timer.unref?.();
           }),
         ]);
