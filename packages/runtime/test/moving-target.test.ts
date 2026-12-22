@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pages that move or change while a click is on its way. The website's own log decides what was clicked.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { BrowserControl } from "@belljar/contracts";
+import type { BrowserControl, HumanizeOptions } from "@belljar/contracts";
 import { LocalLeaseProvider } from "@belljar/engine";
 import { getGuardedControlBridge } from "@belljar/engine/internal";
 import { RuntimeSession } from "../src/index.ts";
@@ -86,7 +86,7 @@ async function refFor(after: string, node: RegExp): Promise<string> {
   if (!ref) throw new Error(`no ${node} after "${after}" in:\n${tree}`);
   return ref;
 }
-async function deleteBob(humanize: boolean) {
+async function deleteBob(humanize: boolean | HumanizeOptions) {
   const target = await refFor("Bob invoice", /button (@e\d+) "Delete"/);
   const receipt = await session.act({ op: "click", target }, { humanize });
   await Bun.sleep(50);
@@ -98,6 +98,9 @@ async function personClicks(x: number, y: number) {
   for (const type of ["mousePressed", "mouseReleased"])
     await send?.("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
 }
+
+/** Slow enough that a click 130 ms in always lands while the agent's mouse is still travelling. */
+const SLOW = { speed: 0.5, keyboard: false };
 
 const WITHHELD = { ok: false, effect: "refused", evidence: { notSent: true } };
 
@@ -157,7 +160,7 @@ test("a person's click while the agent's mouse travels reaches the page, and the
   for (const page of ["still", "reuse"]) {
     clicked = [];
     await open(page);
-    const [receipt] = await Promise.all([deleteBob(true), Bun.sleep(130).then(() => personClicks(620, 310))]);
+    const [receipt] = await Promise.all([deleteBob(SLOW), Bun.sleep(130).then(() => personClicks(620, 310))]);
     if (page === "still") {
       expect(receipt).toMatchObject({ effect: "confirmed" });
       expect(clicked.sort()).toEqual(["Bob invoice", "Unfollow"]);
@@ -166,14 +169,14 @@ test("a person's click while the agent's mouse travels reaches the page, and the
       expect(clicked).toEqual(["Unfollow"]);
     }
   }
-});
+}, 20_000);
 
 test("a person's click while the agent fills a field reaches the page", async () => {
   await open("still");
   const target = await refFor("", /textbox (@e\d+) "Note"/);
-  const fill = session.act({ op: "fill", target, value: "hello there" }, { humanize: true });
+  const fill = session.act({ op: "fill", target, value: "hello there" }, { humanize: SLOW });
   await Bun.sleep(130);
   await personClicks(620, 310);
   await fill;
   expect(clicked).toEqual(["Unfollow"]);
-});
+}, 20_000);
