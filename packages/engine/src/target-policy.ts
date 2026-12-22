@@ -39,11 +39,13 @@ export const CHILD_TARGET_TYPES: ReadonlySet<string> = new Set([
 ]);
 export const CHILD_AUTO_ATTACH = autoAttach(CHILD_TARGET_TYPES);
 /**
- * Shared and service workers are not children of a page target, so only a browser-level auto-attach holds
- * them before their first request. Filtered to those two types: pages and frames keep their own sessions.
+ * Shared and service workers, and the tabs a page opens, are not children of a page target, so only a browser-level
+ * auto-attach holds them before their first request. It has to name pages: with one that leaves them out, Chrome
+ * never returns from a `window.open` that keeps its opener.
  */
 export const BROWSER_WORKER_TARGET_TYPES: ReadonlySet<string> = new Set(["shared_worker", "service_worker"]);
-export const BROWSER_WORKER_AUTO_ATTACH = autoAttach(BROWSER_WORKER_TARGET_TYPES);
+export const BROWSER_TARGET_TYPES: ReadonlySet<string> = new Set([...BROWSER_WORKER_TARGET_TYPES, "page"]);
+export const BROWSER_AUTO_ATTACH = autoAttach(BROWSER_TARGET_TYPES);
 /** Extension leases run in a single-use Chrome; hold workers, background pages, and extension/default-context pages before JS executes. */
 export const EXTENSION_TARGET_TYPES: ReadonlySet<string> = new Set([
   "shared_worker",

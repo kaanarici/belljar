@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tabs that a page opens, over https in real Chrome: under the page's rules from their first request, and still useful.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import https from "node:https";
+import type net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type BelljarBrowser, type BrowserSession, createBrowser } from "../src/index.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "belljar-tabs-"));
+const [key, cert] = [join(dir, "key"), join(dir, "cert")];
+const SECRET = "Tr0ub4dor&3";
+const js = JSON.stringify;
+const arrived: string[] = [];
+const servers: https.Server[] = [];
+let home = "";
+let other = "";
+
+/** Sends the secret from wherever it runs, as a request and through a socket. */
+const send = (from: string) =>
+  `fetch("${other}/steal-${from}", { method: "POST", mode: "no-cors", keepalive: true, body: "p=${encodeURIComponent(SECRET)}" }).catch(() => {});
+   try { new WebSocket("${other.replace("https", "wss")}/${from}"); } catch {}`;
+const script = (code: string) => `<script>${code.replaceAll("</", "<\\/")}</script>`;
+const pages: Record<string, () => string> = {
+  "/": () =>
+    `<title>home</title><button id="open">open</button><a id="link" href="/child" target="_blank">link</a>
+     ${script('onmessage = (event) => { document.title = "got " + event.data; };')}`,
+  "/child": () =>
+    `<title>child</title>${script(`${send("tab")} new Worker(URL.createObjectURL(new Blob([${js(send("worker"))}])));`)}
+     <iframe src="/frame"></iframe><iframe src="${other}/frame"></iframe>`,
+  "/frame": () => script(send("frame")),
+  "/brief": () =>
+    script(`${send("brief")} addEventListener("pagehide", () => { ${send("leaving")} }); close();`),
+  "/login": () => script(`setTimeout(() => { location = "${home}/callback"; }, 30);`),
+  "/callback": () => script('opener.postMessage("token", "*"); close();'),
+};
+
+async function serve(): Promise<string> {
+  const server = https.createServer({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => {
+    req.resume();
+    const path = req.url ?? "/";
+    if (path.startsWith("/steal")) arrived.push(path);
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(`<!doctype html>${pages[path]?.() ?? "ok"}`);
+  });
+  server.on("upgrade", (req, socket) => {
+    arrived.push(`socket ${req.url}`);
+    socket.destroy();
+  });
+  servers.push(server.listen(0, "127.0.0.1"));
+  await once(server, "listening");
+  return `https://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+}
+
+beforeAll(async () => {
+  const subject = ["-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"];
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", key, "-out", cert, ...subject],
+    { stdio: "ignore" },
+  );
+  home = await serve();
+  other = await serve();
+});
+afterAll(() => {
+  for (const server of servers) server.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+type Mode = "secret" | "read-only" | "filter" | "no guard";
+
+async function withSession(
+  mode: Mode,
+  use: (session: BrowserSession, browser: BelljarBrowser) => Promise<void>,
+): Promise<void> {
+  const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(cert, "utf8") });
+  try {
+    if (mode === "secret") browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
+    const readOnly = mode === "read-only" ? { egressPolicy: { readOnly: true } } : {};
+    const session = await browser.open({ allow: [home, other], ...readOnly });
+    if (mode === "filter") {
+      session.use({ onRequest: (ctx) => (ctx.url.includes("/steal") ? ctx.block("mine") : undefined) });
+      await session.whenHooksReady();
+    }
+    await session.goto(`${home}/`);
+    await use(session, browser);
+  } finally {
+    await browser.close();
+  }
+}
+
+/** Makes the page run `code` on a click, clicks, and fails if the click does not come back. */
+async function click(session: BrowserSession, code: string): Promise<void> {
+  const onclick = `() => { document.querySelector("#open").onclick = () => { ${code} }; }`;
+  await session.act({ op: "eval", fn: onclick });
+  const back = session.act({ op: "click", target: "#open" }).then(() => "returned");
+  expect(await Promise.race([back, Bun.sleep(5_000).then(() => "still waiting")])).toBe("returned");
+}
+
+async function until(done: () => Promise<boolean>): Promise<void> {
+  for (let i = 0; i < 100 && !(await done()); i++) await Bun.sleep(50);
+}
+const titles = async (session: BrowserSession) => (await session.tabs()).map((tab) => tab.title).sort();
+const inBlank = (code: string) => `window.open("").eval(${js(code)});`;
+
+const ways: Array<[name: string, code: () => string]> = [
+  ["window.open", () => 'window.open("/child");'],
+  ["noopener", () => 'window.open("/child", "_blank", "noopener");'],
+  ["a blank popup that the page writes to", () => inBlank(send("blank"))],
+  ["one that closes itself at once", () => 'window.open("/brief", "_blank", "noopener");'],
+];
+
+describe.each(["secret", "read-only", "filter"] as const)("in a session with a %s", (mode) => {
+  // A filter sees requests, not sockets.
+  const escaped = () => arrived.filter((what) => mode !== "filter" || !what.startsWith("socket"));
+
+  test.each(ways)(
+    "nothing leaves unchecked by %s",
+    async (_name, code) => {
+      await withSession(mode, async (session) => {
+        arrived.length = 0;
+        await click(session, code());
+        const refused = () => session.receipts().filter((r) => !r.allowed && r.url.includes("/steal"));
+        await until(async () => refused().length > 0);
+        await Bun.sleep(200);
+        expect(refused().length).toBeGreaterThan(0);
+        expect(escaped()).toEqual([]);
+      });
+    },
+    60_000,
+  );
+
+  test("a blank popup stays under the rules when its opener closes", async () => {
+    await withSession(mode, async (session) => {
+      arrived.length = 0;
+      await click(session, inBlank(`setInterval(() => { ${send("later")} }, 30);`));
+      const [first, popup] = [...(await session.tabs())].sort((a, b) => Number(b.active) - Number(a.active));
+      await session.switchTab(popup?.targetId ?? "");
+      await session.closeTab(first?.targetId ?? "");
+      await Bun.sleep(300);
+      expect(escaped()).toEqual([]);
+    });
+  }, 60_000);
+});
+
+describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
+  test("closes a blank popup that gave itself an address and outlived its opener, and nothing more leaves it", async () => {
+    await withSession("no guard", async (session, browser) => {
+      // Written to first: only a page with an address of its own may change it.
+      const code = `setInterval(() => { ${send("disguised")} }, 30);`;
+      await click(
+        session,
+        `const w = window.open(""); w.document.open(); w.document.write("<title>popup</title>"); w.document.close();
+        w.eval(${js(code)}); w.history.replaceState(null, "", "/child");`,
+      );
+      const [opener, popup] = [...(await session.tabs())].sort((a, b) => Number(b.active) - Number(a.active));
+      expect(popup?.url).toBe(`${home}/child`);
+      await session.switchTab(popup?.targetId ?? "");
+      await session.closeTab(opener?.targetId ?? "");
+      if (guard === "secret") {
+        browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
+        await session.act({ op: "eval", fn: "() => 1" });
+      } else {
+        session.use({ onRequest: (ctx) => (ctx.url.includes("/steal") ? ctx.block("mine") : undefined) });
+        await session.whenHooksReady();
+      }
+      // A request that was on its way may still land. So may a socket, up to a second later: Chrome queues them.
+      await Bun.sleep(50);
+      arrived.length = 0;
+      await Bun.sleep(300);
+      expect(arrived.filter((what) => !what.startsWith("socket"))).toEqual([]);
+      expect(session.receipts().map((r) => r.blockedReason)).toContain("new_tab_closed");
+      expect(await session.tabs()).toHaveLength(1);
+    });
+  }, 60_000);
+});
+
+test("a filter runs once for each request, those of dedicated workers included", async () => {
+  await withSession("no guard", async (session) => {
+    const asked: string[] = [];
+    // Not Chrome's own for the page's icon.
+    session.use({
+      onRequest: (ctx) => {
+        if (!ctx.url.startsWith(other)) return undefined;
+        asked.push(new URL(ctx.url).pathname);
+        // Chrome sends it without the spaces around it.
+        return ctx.setHeaders({ "x-mark": " a  b " });
+      },
+    });
+    await session.whenHooksReady();
+    const worker = `fetch("${other}/get", { mode: "no-cors" }); fetch("${other}/post", { method: "POST", mode: "no-cors", body: "x" });
+      importScripts("${other}/script");`;
+    const start = `new Worker(URL.createObjectURL(new Blob([${js(worker)}]))); fetch("${other}/page", { mode: "no-cors" });`;
+    await session.act({ op: "eval", fn: `() => { ${start} }` });
+    await until(async () => asked.length >= 4);
+    await Bun.sleep(300);
+    expect(asked.sort()).toEqual(["/get", "/page", "/post", "/script"]);
+  });
+}, 60_000);
+
+describe.each(["no guard", "secret", "read-only", "filter"] as const)("with %s", (mode) => {
+  test("a sign-in popup reports back to the page that opened it and closes", async () => {
+    await withSession(mode, async (session) => {
+      await click(session, `window.open("${other}/login", "login", "width=400,height=500");`);
+      await until(async () => (await titles(session)).join() === "got token");
+      expect(await titles(session)).toEqual(["got token"]);
+    });
+  }, 60_000);
+
+  test("a link opens in a new tab", async () => {
+    await withSession(mode, async (session) => {
+      await session.act({ op: "click", target: "#link" });
+      await until(async () => (await titles(session)).includes("child"));
+      expect(await titles(session)).toEqual(["child", "home"]);
+    });
+  }, 60_000);
+});

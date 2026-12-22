@@ -54,10 +54,16 @@ type ChildState = Pick<
 >;
 
 type TargetInfo =
-  | { type?: unknown; targetId?: unknown; browserContextId?: unknown; url?: unknown }
+  | { type?: unknown; targetId?: unknown; browserContextId?: unknown; url?: unknown; openerId?: unknown }
   | undefined;
 
-const resume = (ctx: ChildState, sid: string) =>
+export interface NewTab {
+  readonly targetId: string;
+  /** Opened by a page. Chrome says so only while that page is there. */
+  readonly byPage: boolean;
+}
+
+export const resume = (ctx: Pick<ControlState, "cdp">, sid: string) =>
   ctx.cdp
     .send("Runtime.runIfWaitingForDebugger", undefined, sid)
     .catch(() => debuglog("belljar")("control-frames: Child resume failed"));
@@ -233,10 +239,11 @@ export function installChildTargets(ctx: ChildState): void {
 
 /**
  * Arms browser-level shared/service workers (and, on single-use extension leases, extension workers and
- * extension/default-context pages) with Fetch and socket rules before releasing them.
+ * default-context pages) with Fetch and socket rules before releasing them. The lease's own new tabs go to `adoptTab`.
  */
-export function installBrowserWorkerGuard(
-  ctx: ChildState,
+export function installBrowserGuard(
+  ctx: ControlState,
+  adoptTab: (sessionId: string, tab: NewTab, waiting: boolean) => Promise<void>,
   preAttached: readonly {
     readonly sessionId: string;
     readonly targetInfo: Record<string, unknown>;
@@ -245,7 +252,7 @@ export function installBrowserWorkerGuard(
 ): void {
   const allowedTypes = ctx.hasExtensions
     ? TargetPolicy.EXTENSION_TARGET_TYPES
-    : TargetPolicy.BROWSER_WORKER_TARGET_TYPES;
+    : TargetPolicy.BROWSER_TARGET_TYPES;
   const seenSessions = new Set<string>();
   const handleTarget = (childSid: string, info: TargetInfo, waitingForDebugger: boolean): void => {
     const type = info?.type;
@@ -270,21 +277,19 @@ export function installBrowserWorkerGuard(
     const tracked: Promise<void> = ctx.ensureTabContext().then(
       (contextId) => {
         if (type === "page") {
-          const url = typeof info?.url === "string" ? info.url : "";
-          // Lease-owned normal tabs have their own control-tabs session; only resume/detach paused auto-attach duplicates.
-          if (info?.browserContextId === contextId && !url.startsWith("chrome-extension://")) {
-            if (!waitingForDebugger || ctx.ownedSessions.has(childSid)) return;
-            return resume(ctx, childSid)
-              .finally(() => {
-                if (ctx.ownedSessions.has(childSid)) return;
-                void ctx.cdp
-                  .send("Target.detachFromTarget", { sessionId: childSid })
-                  .catch(() => debuglog("belljar")("control-frames: Duplicate page detach failed"));
-              })
-              .then(() => undefined);
-          }
           if (ctx.ownedSessions.has(childSid)) return;
-          return admitChild(ctx, childSid, type, start, guard);
+          const targetId = String(info?.targetId);
+          if (info?.browserContextId === contextId) {
+            if (!ctx.tabSessions.has(targetId))
+              return adoptTab(childSid, { targetId, byPage: Boolean(info?.openerId) }, waitingForDebugger);
+          } else if (ctx.hasExtensions) return admitChild(ctx, childSid, type, start, guard);
+          // This tab has a session already, or is another lease's.
+          return (waitingForDebugger ? resume(ctx, childSid) : Promise.resolve())
+            .then(() => ctx.cdp.send("Target.detachFromTarget", { sessionId: childSid }))
+            .then(
+              () => {},
+              () => debuglog("belljar")("control-frames: Duplicate page detach failed"),
+            );
         }
         // Single-use extension Chrome processes host only one lease; spanning extension SWs live in the default context.
         if (ctx.hasExtensions || info?.browserContextId === contextId) {
@@ -297,8 +302,13 @@ export function installBrowserWorkerGuard(
       },
     );
     ctx.pendingChildArms.add(tracked);
+    // Noted at once, so that whoever opened this tab finds it.
+    const opening =
+      type === "page" && !ctx.tabSessions.has(String(info?.targetId)) ? String(info?.targetId) : "";
+    if (opening) ctx.openingTabs.set(opening, tracked);
     void tracked.finally(() => {
       ctx.pendingChildArms.delete(tracked);
+      if (ctx.openingTabs.get(opening) === tracked) ctx.openingTabs.delete(opening);
     });
   };
   const off = ctx.cdp.on("Target.attachedToTarget", (params, parentSid) => {

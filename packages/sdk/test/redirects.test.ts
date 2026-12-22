@@ -157,6 +157,49 @@ describe.each([
     });
   }, 60_000);
 
+  test.each(["no guard", "secret"])(
+    "is followed by a popup and by a link's new tab as by the page, with %s",
+    async (guard) => {
+      const [from, to] = ends();
+      const open = async (session: BrowserSession, path: string) => {
+        if (guard === "secret") await session.registerSecret("pw", SECRET, { allowedOrigins: [from] });
+        await session.goto(`${from}/page`);
+        const [popup, link] = ["popup", "link"].map((way) =>
+          JSON.stringify(via(from, `${to}/${path}-${way}`)),
+        );
+        await evaluate(
+          session,
+          `() => {
+            document.body.innerHTML = '<button id="popup">popup</button> <a id="link" target="_blank">link</a>';
+            document.querySelector("#popup").onclick = () => { window.open(${popup}); };
+            document.querySelector("#link").href = ${link};
+          }`,
+        );
+        for (const target of ["#popup", "#link"]) await session.act({ op: "click", target });
+      };
+      await within({ allow: [from, to] }, async (session) => {
+        await open(session, "landed");
+        const urls = async () => (await session.tabs()).map((tab) => tab.url).sort();
+        const both = [`${from}/page`, `${to}/landed-link`, `${to}/landed-popup`].sort();
+        for (let i = 0; i < 100 && (await urls()).join() !== both.join(); i++) await Bun.sleep(50);
+        expect(await urls()).toEqual(both);
+      });
+      await within({ allow: [from] }, async (session) => {
+        await open(session, "unlisted");
+        // Over http the first site's answer is refused, over https the request to the second.
+        const reason = `${fromScheme === "http" ? "redirect_" : ""}ssrf_private_ip_blocked`;
+        const refused = () =>
+          session.receipts().filter((r) => r.blockedReason === reason && !r.url.endsWith("/favicon.ico"));
+        for (let i = 0; i < 100 && refused().length < 2; i++) await Bun.sleep(50);
+        // Both asked the first site, and neither got to the second.
+        expect(at(`${from}/go`)).toHaveLength(2);
+        expect(refused()).toHaveLength(2);
+        expect(at(to)).toEqual([]);
+      });
+    },
+    60_000,
+  );
+
   test("stays read-only", async () => {
     const [from, to] = ends();
     await within({ allow: [from, to], readOnly: true }, async (session) => {

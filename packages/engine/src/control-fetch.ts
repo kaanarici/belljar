@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
@@ -28,7 +29,9 @@ type FetchState = Pick<
   | "ownedSessions"
   | "childSessions"
   | "heldWorkers"
-  | "heldSessions"
+  | "tabSessions"
+  | "sessionId"
+  | "guardsRequests"
   | "pausedOnBrowser"
   | "interceptsEveryRequest"
   | "role"
@@ -52,13 +55,96 @@ type FetchState = Pick<
   | "addUnsubscriber"
 >;
 
-interface PausedRequest {
-  url?: string;
-  method?: string;
-  headers?: Record<string, string>;
-  postData?: string;
-  hasPostData?: boolean;
-  postDataEntries?: Array<{ bytes?: string }>;
+/** Past this the oldest are forgotten, and only checked twice. */
+const MAX_CHECKED = 4_096;
+/** An allowed request goes on to the browser's own session at once. */
+const ALLOWED_MS = 5_000;
+
+/** All that the checks are given of a paused request, unless Chrome gave it an id by which to look up more. */
+interface Asked {
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Record<string, string>;
+  readonly postData?: string | undefined;
+  readonly hasPostData?: boolean | undefined;
+  readonly postDataEntries?: ReadonlyArray<{ bytes?: string }> | undefined;
+  readonly resourceType: Contracts.ResourceType;
+  readonly frameId?: string | undefined;
+}
+
+function askedOf(params: Record<string, unknown>): Asked {
+  const request = (params.request ?? {}) as Partial<Asked>;
+  const { url = "", method = "GET", headers = {}, postData, hasPostData, postDataEntries } = request;
+  return {
+    url,
+    method,
+    headers,
+    postData,
+    hasPostData,
+    postDataEntries,
+    resourceType: mapCdpResourceType(params.resourceType),
+    frameId: typeof params.frameId === "string" ? params.frameId : undefined,
+  };
+}
+
+/** The same for two requests only when all of `Asked` is. Hashed, since it may hold a secret. */
+function keyOf(asked: Asked): string {
+  const headers = Object.entries(asked.headers)
+    .map(([name, value]) => [name.toLowerCase(), value])
+    .sort(([a = ""], [b = ""]) => (a < b ? -1 : 1));
+  return createHash("sha256")
+    .update(JSON.stringify({ ...asked, headers }))
+    .digest("base64");
+}
+
+/**
+ * The requests let through on their own tab or frame, which the browser's own session need not ask about again. Chrome
+ * gives those of dedicated workers, and those a page makes as it is left, no id. They are known by all of `Asked`, as
+ * they went on: whatever matches in that would have had the same answer. Each answer is for one request.
+ */
+class AllowedRequests {
+  readonly #ids = new Set<string>();
+  readonly #unnamed = new Map<string, number[]>();
+
+  /** Returns how to take it back, for a request that had ended before it could go on. */
+  add(networkId: string | undefined, asked: Asked): () => void {
+    if (networkId) {
+      this.#ids.add(networkId);
+      const [oldest] = this.#ids;
+      if (this.#ids.size > MAX_CHECKED && oldest) this.#ids.delete(oldest);
+      return () => this.forget(networkId);
+    }
+    const now = Date.now();
+    const key = keyOf(asked);
+    const until = this.#unnamed.get(key) ?? [];
+    this.#unnamed.delete(key);
+    this.#unnamed.set(key, [...until, now + ALLOWED_MS]);
+    for (const [old, times] of this.#unnamed) {
+      if (this.#unnamed.size <= MAX_CHECKED && (times.at(-1) ?? 0) > now) break;
+      this.#unnamed.delete(old);
+    }
+    return () => void this.#takeUnnamed(key);
+  }
+
+  has(networkId: string | undefined): boolean {
+    return networkId !== undefined && this.#ids.has(networkId);
+  }
+
+  take(networkId: string | undefined, asked: Asked): boolean {
+    return networkId ? this.has(networkId) : this.#takeUnnamed(keyOf(asked));
+  }
+
+  forget(networkId: string): void {
+    this.#ids.delete(networkId);
+  }
+
+  #takeUnnamed(key: string): boolean {
+    const until = (this.#unnamed.get(key) ?? []).filter((time) => time > Date.now());
+    const allowed = until.shift() !== undefined;
+    if (until.length > 0) this.#unnamed.set(key, until);
+    else this.#unnamed.delete(key);
+    return allowed;
+  }
 }
 
 function mergeHookHeaders(base: Record<string, string>, extra: Record<string, string>): FetchHeader[] {
@@ -70,31 +156,43 @@ function mergeHookHeaders(base: Record<string, string>, extra: Record<string, st
   return [...merged.values()];
 }
 
+/** One paused request and where to answer it. */
+interface Pause {
+  readonly requestId: string;
+  readonly networkId?: string | undefined;
+  /** Absent when it paused on the browser's own session. */
+  readonly session?: string | undefined;
+  /** The tab, frame or worker it is from. */
+  readonly sid: string;
+  /**
+   * Called when it may leave; returns how to take that back. Until then it counts as unseen: Chrome lets it go when its
+   * tab closes.
+   */
+  readonly pass?: ((headers?: FetchHeader[]) => () => void) | undefined;
+}
+
 async function handleRequestStage(
   ctx: FetchState,
-  sid: string,
-  requestId: string,
-  req: PausedRequest | undefined,
-  resourceType: Contracts.ResourceType,
-  networkId: string | undefined,
-  frameId: string | undefined,
+  at: Pause,
+  asked: Asked,
   frameOrigins: ReadonlyMap<string, string>,
   sent: SentHeaders,
   worker: HeldWorker | undefined,
 ): Promise<void> {
-  const rawUrl = req?.url ?? "";
-  let requestHeaders = req?.headers;
+  const { requestId, networkId, sid } = at;
+  const { url: rawUrl, method, resourceType } = asked;
+  let requestHeaders = asked.headers;
   const parsed = rawUrl ? parseTargetUrl(rawUrl) : null;
   const refuse = (blockedReason: string, errorReason = "BlockedByClient"): void => {
     pushRefusal(ctx, {
       requestId,
-      method: req?.method,
+      method,
       url: rawUrl,
       resourceType,
       blockedReason,
       requestHeaders,
     });
-    resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason });
+    resolvePaused(ctx, at, "Fetch.failRequest", { errorReason });
   };
   // Its script never loads, so the page is told that registering it failed and goes on without it.
   if (worker?.script === rawUrl && ctx.interceptsEveryRequest) {
@@ -102,18 +200,19 @@ async function handleRequestStage(
     return;
   }
   // Secrets can be registered after a page loads: refresh this session's socket rules before it proceeds.
-  if (ctx.socketGuardActive && (!worker || ctx.childSessions.has(sid))) await ctx.armSocketGuard(sid);
+  if (ctx.socketGuardActive && (ctx.ownedSessions.has(sid) || ctx.childSessions.has(sid)))
+    await ctx.armSocketGuard(sid);
   const vault = ctx.secretVault;
   let exfil: Contracts.ExfilAttemptEvent | null = null;
-  if (req && vault?.guards(rawUrl)) {
+  if (vault?.guards(rawUrl)) {
     if (parsed?.protocol === "https:") {
       let exact = networkId ? sent.take(networkId, rawUrl) : undefined;
-      const hidden = exact ? null : vault.hiddenCopy(rawUrl, req.headers ?? {});
+      const hidden = exact ? null : vault.hiddenCopy(rawUrl, asked.headers);
       if (hidden && networkId) exact = await sent.wait(networkId, rawUrl);
       if (hidden && !exact) exfil = hidden;
-      requestHeaders = { ...req.headers, ...exact };
+      requestHeaders = { ...asked.headers, ...exact };
     }
-    exfil ??= await inspectPausedRequest(ctx, sid, vault, { ...req, headers: requestHeaders }, networkId);
+    exfil ??= await inspectPausedRequest(ctx, sid, vault, { ...asked, headers: requestHeaders }, networkId);
   }
   if (ctx.closed) return;
   if (exfil) {
@@ -132,7 +231,7 @@ async function handleRequestStage(
     }
     return;
   }
-  if (ctx.readOnly && !READ_ONLY_EGRESS_METHODS.has((req?.method ?? "GET").toUpperCase())) {
+  if (ctx.readOnly && !READ_ONLY_EGRESS_METHODS.has(method.toUpperCase())) {
     refuse(READ_ONLY_EGRESS_BLOCKED, "AccessDenied");
     return;
   }
@@ -144,7 +243,7 @@ async function handleRequestStage(
     return;
   }
   if (!parsed) {
-    resolvePaused(ctx, sid, requestId, "Fetch.continueRequest");
+    resolvePaused(ctx, at, "Fetch.continueRequest");
     return;
   }
   let validated = false;
@@ -157,38 +256,24 @@ async function handleRequestStage(
       return;
     }
     validated = true;
-    const outcome = await runRequestHook(ctx, sid, requestId, req, resourceType, hook, refuse);
+    const outcome = await runRequestHook(ctx, at, asked, hook, refuse);
     if (!outcome) return;
     hookHeaders = outcome.headers;
   }
-  await continueWithBlindSecrets(ctx, sid, requestId, req, parsed, {
-    hookHeaders,
-    validated,
-    refuse,
-    frameId,
-    resourceType,
-    frameOrigins,
-  });
+  await continueWithBlindSecrets(ctx, at, asked, parsed, { hookHeaders, validated, refuse, frameOrigins });
 }
 
 /** Runs the hook on the page's own headers; returns how to continue, or null once it resolved the request. */
 async function runRequestHook(
   ctx: FetchState,
-  sid: string,
-  requestId: string,
-  req: PausedRequest | undefined,
-  resourceType: Contracts.ResourceType,
+  at: Pause,
+  { url, method, headers, resourceType }: Asked,
   hook: Contracts.RequestHookHandler,
   refuse: (blockedReason: string) => void,
 ): Promise<{ headers?: FetchHeader[] } | null> {
   let decision: Contracts.RequestHookDecision;
   try {
-    decision = await hook({
-      url: req?.url ?? "",
-      method: req?.method ?? "GET",
-      resourceType,
-      headers: { ...req?.headers },
-    });
+    decision = await hook({ url, method, resourceType, headers: { ...headers } });
   } catch {
     decision = { kind: "block", reason: "hook_error" };
   }
@@ -197,7 +282,7 @@ async function runRequestHook(
     case "continue":
       return {};
     case "setHeaders":
-      return { headers: mergeHookHeaders(req?.headers ?? {}, decision.headers ?? {}) };
+      return { headers: mergeHookHeaders(headers, decision.headers ?? {}) };
     case "block":
       refuse(decision.reason ? `hook_blocked: ${decision.reason}` : "hook_blocked");
       return null;
@@ -215,7 +300,7 @@ async function runRequestHook(
           : decision.body instanceof Uint8Array
             ? Buffer.from(decision.body)
             : Buffer.alloc(0);
-      resolvePaused(ctx, sid, requestId, "Fetch.fulfillRequest", {
+      resolvePaused(ctx, at, "Fetch.fulfillRequest", {
         responseCode: decision.status,
         responseHeaders,
         body: body.toString("base64"),
@@ -250,37 +335,33 @@ function frameInitiatorOrigin(
 
 async function continueWithBlindSecrets(
   ctx: FetchState,
-  sid: string,
-  requestId: string,
-  req: PausedRequest | undefined,
+  at: Pause,
+  asked: Asked,
   parsed: ParsedTarget,
   opts: {
     hookHeaders?: FetchHeader[];
     validated: boolean;
     refuse: (blockedReason: string) => void;
-    frameId?: string;
-    resourceType: Contracts.ResourceType;
     frameOrigins: ReadonlyMap<string, string>;
   },
 ): Promise<void> {
-  const rawUrl = req?.url ?? "";
-  const method = req?.method ?? "GET";
+  const { url: rawUrl, method } = asked;
   const entries =
     parsed.protocol === "https:"
       ? (ctx.secretVault?.resolveBlindInjections(rawUrl, method, ctx.principalId) ?? [])
       : [];
   const initiatorOrigin =
-    opts.resourceType === "document"
+    asked.resourceType === "document"
       ? undefined
-      : frameInitiatorOrigin(ctx, sid, opts.frameId, opts.frameOrigins);
+      : frameInitiatorOrigin(ctx, at.sid, asked.frameId, opts.frameOrigins);
   const injected =
     entries.length > 0
       ? applyBlindInjectionsToFetchHeaders(
-          opts.hookHeaders ? fetchHeadersToRecord(opts.hookHeaders) : { ...req?.headers },
+          opts.hookHeaders ? fetchHeadersToRecord(opts.hookHeaders) : { ...asked.headers },
           new URL(rawUrl),
           method,
           entries,
-          { headers: req?.headers, ...(initiatorOrigin ? { initiatorOrigin } : {}) },
+          { headers: asked.headers, ...(initiatorOrigin ? { initiatorOrigin } : {}) },
         )
       : null;
   if (injected && !opts.validated) {
@@ -291,32 +372,35 @@ async function continueWithBlindSecrets(
       return;
     }
   }
-  const headers = injected ?? opts.hookHeaders;
-  resolvePaused(ctx, sid, requestId, "Fetch.continueRequest", headers ? { headers } : {});
+  // As Chrome sends them, so that they are the same when it reports them again.
+  const headers = (injected ?? opts.hookHeaders)?.map(({ name, value }) => ({
+    name,
+    value: value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, ""),
+  }));
+  resolvePaused(ctx, at, "Fetch.continueRequest", headers ? { headers } : {});
 }
 
 /**
- * Scans a paused request (URL, `req.headers`, and the whole body) for out-of-scope vault secrets. A body that
+ * Scans a paused request (URL, `asked.headers`, and the whole body) for out-of-scope vault secrets. A body that
  * cannot be read in full (a file- or blob-backed entry, or a failed `getRequestPostData`) fails closed.
  */
 async function inspectPausedRequest(
   ctx: FetchState,
   sid: string,
   vault: SecretVaultLike,
-  req: PausedRequest,
+  asked: Asked,
   networkId: string | undefined,
 ): Promise<Contracts.ExfilAttemptEvent | null> {
   const headersOnly = (): Contracts.ExfilAttemptEvent | null =>
-    vault.inspectOutbound({ url: req.url ?? "", ...(req.headers ? { headers: req.headers } : {}) }) ??
-    vault.unscannableBody(req.url ?? "");
-  const entries = req.postDataEntries ?? [];
+    vault.inspectOutbound({ url: asked.url, headers: asked.headers }) ?? vault.unscannableBody(asked.url);
+  const entries = asked.postDataEntries ?? [];
   // An entry without inline bytes is file- or blob-backed: its contents never reach this scan.
   if (entries.some((e) => typeof e.bytes !== "string")) return headersOnly();
   let body: string | Uint8Array | undefined =
     entries.length > 0
       ? Buffer.concat(entries.map((e) => Buffer.from(e.bytes ?? "", "base64")))
-      : req.postData;
-  if (body === undefined && req.hasPostData) {
+      : asked.postData;
+  if (body === undefined && asked.hasPostData) {
     const fetched = networkId
       ? await ctx.cdp
           .send<{ postData?: string; base64Encoded?: boolean }>(
@@ -333,8 +417,8 @@ async function inspectPausedRequest(
     body = fetched.base64Encoded ? Buffer.from(fetched.postData, "base64") : fetched.postData;
   }
   return vault.inspectInTurns({
-    url: req.url ?? "",
-    ...(req.headers ? { headers: req.headers } : {}),
+    url: asked.url,
+    headers: asked.headers,
     ...(body !== undefined ? { body } : {}),
   });
 }
@@ -342,14 +426,16 @@ async function inspectPausedRequest(
 /** Resolves a paused request; if Chrome rejects the command, fail it rather than leave it hung. */
 function resolvePaused(
   ctx: FetchState,
-  sid: string | undefined,
-  requestId: string,
+  { requestId, session, pass }: Pick<Pause, "requestId" | "session" | "pass">,
   method: "Fetch.continueRequest" | "Fetch.continueResponse" | "Fetch.fulfillRequest" | "Fetch.failRequest",
   params: Record<string, unknown> = {},
 ): void {
-  const session = sid === undefined || ctx.heldSessions.has(sid) ? undefined : sid;
-  ctx.pausedOnBrowser.delete(requestId);
+  if (session === undefined) ctx.pausedOnBrowser.delete(requestId);
+  const takeBack =
+    method === "Fetch.continueRequest" ? pass?.(params.headers as FetchHeader[] | undefined) : undefined;
   void ctx.cdp.send(method, { requestId, ...params }, session).catch((error: unknown) => {
+    // Chrome has no other word that a request without an id was aborted: it no longer knows the pause.
+    takeBack?.();
     if (error instanceof CdpConnectionClosedError || method === "Fetch.failRequest") return;
     return ctx.cdp
       .send("Fetch.failRequest", { requestId, errorReason: "Failed" }, session)
@@ -360,12 +446,11 @@ function resolvePaused(
 /** Lets a request go on as it was when it paused on the browser's own session. */
 function passOn(ctx: FetchState, requestId: string, params: Record<string, unknown>): void {
   const { responseErrorReason: errorReason, responseStatusCode } = params;
-  if (errorReason) resolvePaused(ctx, undefined, requestId, "Fetch.failRequest", { errorReason });
+  if (errorReason) resolvePaused(ctx, { requestId }, "Fetch.failRequest", { errorReason });
   else
     resolvePaused(
       ctx,
-      undefined,
-      requestId,
+      { requestId },
       responseStatusCode === undefined ? "Fetch.continueRequest" : "Fetch.continueResponse",
     );
 }
@@ -396,6 +481,7 @@ export function installFetchInterceptor(ctx: FetchState): void {
   const blockOffsiteHttpsRedirects = ctx.egressPolicy.followOffsiteRedirects === false;
   const frameOrigins = new Map<string, string>();
   const sent = new SentHeaders();
+  const allowed = new AllowedRequests();
   if (ctx.secretVault)
     ctx.addUnsubscriber(
       ctx.cdp.on("Network.requestWillBeSent", (params, sid) => {
@@ -406,7 +492,12 @@ export function installFetchInterceptor(ctx: FetchState): void {
       }),
     );
   for (const ended of ["Network.loadingFinished", "Network.loadingFailed"])
-    ctx.addUnsubscriber(ctx.cdp.on(ended, ({ requestId }) => sent.drop(String(requestId))));
+    ctx.addUnsubscriber(
+      ctx.cdp.on(ended, ({ requestId }) => {
+        sent.drop(String(requestId));
+        allowed.forget(String(requestId));
+      }),
+    );
   ctx.addUnsubscriber(
     ctx.cdp.on("Target.detachedFromTarget", ({ sessionId }) => sent.leave(String(sessionId))),
   );
@@ -434,57 +525,63 @@ export function installFetchInterceptor(ctx: FetchState): void {
   const off = ctx.cdp.on("Fetch.requestPaused", (params, session) => {
     const requestId = typeof params.requestId === "string" ? params.requestId : "";
     if (!requestId) return;
-    // The browser's own session reports every request. Other than these workers', each pauses on its page's too.
-    const worker = session === undefined ? ctx.heldWorkers.get(String(params.frameId)) : undefined;
-    if (session === undefined && !worker) {
-      if (ctx.role === "owner") passOn(ctx, requestId, params);
+    const networkId = typeof params.networkId === "string" ? params.networkId : undefined;
+    const asked = askedOf(params);
+    const { frameId, resourceType } = asked;
+    const failed = typeof params.responseErrorReason === "string";
+    const requesting = !failed && typeof params.responseStatusCode !== "number";
+    // The browser's own session reports every request, after the tab or frame it is from. What was not let through
+    // there is from a shared or service worker, or from a tab that has closed. That can be another tab's request:
+    // until a popup loads a page of its own, it sends through its opener and pauses there.
+    const worker = session === undefined ? ctx.heldWorkers.get(frameId ?? "") : undefined;
+    if (session === undefined) {
+      if (ctx.role !== "owner") return;
+      // Only a request uses up an answer. Its response pauses here too when redirects are checked.
+      const seen = () => (requesting ? allowed.take(networkId, asked) : allowed.has(networkId));
+      if (!worker && (!ctx.guardsRequests || seen())) {
+        passOn(ctx, requestId, params);
+        return;
+      }
+      ctx.pausedOnBrowser.add(requestId);
+    } else {
+      if (!ctx.ownedSessions.has(session) && !ctx.childSessions.has(session)) return;
+      // A redirect keeps the id, and is another request to allow.
+      if (requesting && networkId) allowed.forget(networkId);
+    }
+    const sid = session ?? worker?.sessionId ?? ctx.tabSessions.get(frameId ?? "") ?? ctx.sessionId;
+    const pass =
+      session === undefined
+        ? undefined
+        : (headers?: FetchHeader[]) =>
+            allowed.add(networkId, headers ? { ...asked, headers: fetchHeadersToRecord(headers) } : asked);
+    const at = { requestId, networkId, session, sid, pass };
+    if (failed) {
+      resolvePaused(ctx, at, "Fetch.failRequest", { errorReason: params.responseErrorReason });
       return;
     }
-    if (worker) ctx.pausedOnBrowser.add(requestId);
-    const sid = session ?? (worker as HeldWorker).sessionId;
-    if (!worker && !ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid)) return;
-    const req = params.request as PausedRequest | undefined;
-    const resourceType = mapCdpResourceType(params.resourceType);
-    if (typeof params.responseErrorReason === "string") {
-      resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: params.responseErrorReason });
-      return;
-    }
-    if (typeof params.responseStatusCode !== "number") {
-      const networkId = typeof params.networkId === "string" ? params.networkId : undefined;
-      const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
-      handleRequestStage(
-        ctx,
-        sid,
-        requestId,
-        req,
-        resourceType,
-        networkId,
-        frameId,
-        frameOrigins,
-        sent,
-        worker,
-      ).catch(() => {
-        resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
+    if (requesting) {
+      handleRequestStage(ctx, at, asked, frameOrigins, sent, worker).catch(() => {
+        resolvePaused(ctx, at, "Fetch.failRequest", { errorReason: "BlockedByClient" });
       });
       return;
     }
-    const blocked = blockOffsiteHttpsRedirects ? offsiteRedirect(params, req?.url ?? "") : null;
+    const blocked = blockOffsiteHttpsRedirects ? offsiteRedirect(params, asked.url) : null;
     if (!blocked) {
-      resolvePaused(ctx, sid, requestId, "Fetch.continueResponse");
+      resolvePaused(ctx, at, "Fetch.continueResponse");
       return;
     }
     if (resourceType === "document") ctx.recordBlockedNavRedirect(sid, blocked.reason);
     pushRefusal(ctx, {
       requestId,
-      method: req?.method,
-      url: req?.url ?? "",
+      method: asked.method,
+      url: asked.url,
       resourceType,
       status: 403,
       blockedReason: blocked.reason,
-      requestHeaders: req?.headers,
+      requestHeaders: asked.headers,
       responseHeaders: blocked.headers,
     });
-    resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
+    resolvePaused(ctx, at, "Fetch.failRequest", { errorReason: "BlockedByClient" });
   });
   ctx.addUnsubscriber(offNav);
   ctx.addUnsubscriber(offDetach);
