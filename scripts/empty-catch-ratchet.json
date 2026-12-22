@@ -1,8 +1,5 @@
 {
   "counts": {
-    "packages/cli/src/browse-state.ts": 8,
-    "packages/cli/src/mcp-tools.ts": 1,
-    "packages/cli/src/mcp-yield.ts": 1,
     "packages/daemon/src/leases.ts": 1,
     "packages/engine/src/persona.ts": 1,
     "packages/runtime/src/script.ts": 1,

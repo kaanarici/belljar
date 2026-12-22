@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createEmptyResourceByteMap } from "@belljar/contracts";
 import { createBrowser, type RemoteFetchReply } from "@belljar/sdk";
-import { createMcpHandler } from "../src/mcp.ts";
+import { createMcpHandler } from "../src/mcp-server.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
 
@@ -392,6 +392,7 @@ describe("CLI fetch --proxy/--ca-bundle and MCP browser_fetch (zero-Chrome)", ()
           url: "https://api.example.test/doc",
           format: "markdown",
           allowedOrigins: ["https://api.example.test"],
+          allowLoopbackOrigins: [],
           readOnly: true,
           profileId: "corp-id",
           maxBytes: 2048,

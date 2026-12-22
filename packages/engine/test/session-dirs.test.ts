@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { isProcessAlive } from "../src/process-group.ts";
+import { isProcessAlive } from "@belljar/contracts";
+
 import { createSessionDir, sweepOrphanedSessionDirs } from "../src/session-dirs.ts";
 
 let root = "";

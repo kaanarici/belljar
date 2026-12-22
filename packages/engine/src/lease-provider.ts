@@ -6,10 +6,11 @@ import {
   HostAdmission,
   type HostAdmissionOptions,
   IncompleteCloseError,
+  ignored,
   LeaseRefusedError,
   type Place,
 } from "@belljar/contracts";
-import { ignored } from "./cdp.ts";
+
 import type { SecretVault } from "./egress.ts";
 import { BrowserLease, type LeaseSpec, type Machine } from "./lease.ts";
 import type { ControlOptions } from "./targets.ts";

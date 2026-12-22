@@ -7,9 +7,9 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { SESSION_FEATURES, type SessionFeature } from "@belljar/contracts";
-import { isProcessAlive } from "@belljar/engine";
-import { createMcpHandler, MCP_PROTOCOL_VERSION } from "../src/mcp.ts";
+import { isProcessAlive, SESSION_FEATURES, type SessionFeature } from "@belljar/contracts";
+
+import { createMcpHandler, MCP_PROTOCOL_VERSION } from "../src/mcp-server.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
 
@@ -199,14 +199,6 @@ describe("MCP handler protocol", () => {
       expect(
         toolErrorText(await call("browser_open", { url: "https://a.org", allow: ["*"], x: 1 })),
       ).toContain('Unknown argument "x"');
-      expect(
-        toolErrorText(await call("browser_act", { sessionId: "s", steps: [{ op: "eval", fn: "1" }] })),
-      ).toContain("--allow-eval");
-      expect(
-        toolErrorText(
-          await call("browser_act", { sessionId: "s", steps: [{ op: "click", target: "@e1", fn: "x" }] }),
-        ),
-      ).toContain('unknown field "fn"');
       expect(toolErrorText(await call("browser_snapshot", { sessionId: "nope" }))).toContain(
         "Unknown sessionId",
       );

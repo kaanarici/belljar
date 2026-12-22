@@ -344,7 +344,7 @@ export function compileTrace(
   if (!keyPinned && !allowUnpinnedKey)
     throw fail(
       "unpinned_trace_key",
-      "was not verified against a pinned key; pass the signer's public key to parseAndVerifyTrace",
+      "was not verified against a pinned key: pass the signer's public key, or allow an unpinned one",
     );
   const cut = entries.find((entry) => entry.kind === "gap" && entry.reason === "size_limit");
   if (cut?.kind === "gap")

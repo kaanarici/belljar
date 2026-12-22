@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, describeSessionCapabilities, EgressRefusedError } from "@belljar/contracts";
+import {
+  ActionRefusalError,
+  describeSessionCapabilities,
+  EgressRefusedError,
+  ignored,
+} from "@belljar/contracts";
 import type * as Runtime from "@belljar/runtime";
 import { executeSandboxedScript, refusedActReceipt, refusedBatchReceipt } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
@@ -17,7 +21,7 @@ import * as NetworkInspection from "./network-inspection.ts";
 import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-files.ts";
 import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
-const log = (error: unknown) => debuglog("belljar")("session: %s", String(error));
+const log = ignored("session");
 export const MAX_FORK_COUNT = 16;
 
 export interface FillSecretOptions extends Contracts.ActOptions {

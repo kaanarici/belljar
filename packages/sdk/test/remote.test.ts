@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -6,7 +7,8 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isProcessAlive } from "@belljar/engine";
+import { isProcessAlive } from "@belljar/contracts";
+
 import {
   type BrowserSession,
   createBrowser,

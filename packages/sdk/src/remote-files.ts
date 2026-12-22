@@ -14,7 +14,7 @@ import {
   sha256Hex,
   WIRE_LIMITS,
 } from "@belljar/contracts";
-import { parseAndVerifyTrace, TraceVerificationError } from "@belljar/runtime";
+import { parseAndVerifyTrace, RecordingExportError, TraceVerificationError } from "@belljar/runtime";
 import { exists, type RemoteRequest, type RemoteServer } from "./remote-http.ts";
 
 /** A file waiting in a session; `path` is what `act({ op: "upload", files })` takes. */
@@ -150,6 +150,24 @@ export class RemoteFiles {
     const file = await readCapped(await this.server.send(path, this.access), MAX_TRACE_BYTES);
     if (!file) throw new CatalogOpError("payload_too_large", "trace_too_large");
     return openTraceFile(file, traceId, destPath, options);
+  }
+
+  /** The recording that was stopped last, as an MP4 of one tab or of the whole session. */
+  async recordingVideo(
+    destPath: string,
+    { tabId }: Contracts.RecordingVideoOptions = {},
+  ): Promise<Contracts.RecordingVideoExport> {
+    const query = tabId ? `?tab=${encodeURIComponent(tabId)}` : "";
+    const path = this.#path(`/live/recording/export${query}`);
+    const { headers, body } = await this.server.send(path, this.access);
+    const about = headers.get("x-belljar-recording");
+    if (!about || !body || headers.get("content-type") !== "video/mp4") {
+      await body?.cancel();
+      throw new RecordingExportError("recording_export_invalid", "The answer is not a recording");
+    }
+    const video: Contracts.RecordingVideoExport = JSON.parse(about);
+    const { bytes } = await saveAtomically(destPath, body, Number.POSITIVE_INFINITY);
+    return { ...video, path: destPath, bytes };
   }
 }
 

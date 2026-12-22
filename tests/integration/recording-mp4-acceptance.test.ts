@@ -308,13 +308,11 @@ describe("multi-tab recording exports playable MP4 per tab (daemon + SDK remote 
         origin,
       ]);
       expect(opened.status, JSON.stringify(opened.json)).toBe(0);
-      const cursor = JSON.parse(readFileSync(join(runtimeDir, "sessions", "rec.json"), "utf8")) as {
-        handle: string;
-      };
-      const bearer = readFileSync(join(runtimeDir, "sessions", "rec.bearer"), "utf8").trim();
-      const base = `${daemon.origin}/v1/leases/${encodeURIComponent(cursor.handle)}/live/recording`;
+      const { session } = JSON.parse(readFileSync(join(runtimeDir, "sessions", "rec.json"), "utf8"));
+      const base = `${daemon.origin}/v1/leases/${encodeURIComponent(session.handle)}/live/recording`;
+      const headers = { authorization: `Bearer ${session.token}` };
       const guard = async (query = "") => {
-        const res = await fetch(`${base}/export${query}`, { headers: { authorization: `Bearer ${bearer}` } });
+        const res = await fetch(`${base}/export${query}`, { headers });
         const body = (await res.json()) as { error: { reason: string } };
         return [res.status, body.error.reason];
       };

@@ -2,8 +2,8 @@
 // The lease's tabs, and the frames and workers inside them: each is a CDP session of its own. None runs a line of
 // the page's code before it has the browser's identity and pauses the requests somebody has to look at.
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, inTurn, TabError } from "@belljar/contracts";
-import { type CdpSendOptions, ignored, type Params, type QuietCdpClient } from "./cdp.ts";
+import { ActionRefusalError, ignored, inTurn, TabError } from "@belljar/contracts";
+import type { CdpSendOptions, Params, QuietCdpClient } from "./cdp.ts";
 import { type HostEgressBroker, redactUrl, type SecretVault } from "./egress.ts";
 import { applyIdentity, type CoherentIdentity } from "./identity.ts";
 

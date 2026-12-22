@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whether anything on the page listens for an input. Asked quietly: the page's own world is neither run nor touched.
+import { ignored } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
-import { ignored } from "@belljar/engine/internal";
+
 import type { Point } from "./hand.ts";
 
 const POINTER = [

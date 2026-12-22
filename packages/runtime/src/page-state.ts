@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // What a site keeps in the browser about its visitor: cookies, storage and databases, to take along and bring back.
 import type * as Contracts from "@belljar/contracts";
-import { settlesWithin } from "@belljar/contracts";
+import { ignored, settlesWithin } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
-import { ignored, PAGE_FACTS } from "@belljar/engine/internal";
+import { PAGE_FACTS } from "@belljar/engine/internal";
 import { normalizeAllowedOrigins } from "./profiles.ts";
 
 const COOKIES_MS = 5_000;

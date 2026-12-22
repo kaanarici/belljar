@@ -2,8 +2,8 @@
 // A browser on loan, from the place found for it on the host to the confirmed end of its process.
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { LeaseExpiredError } from "@belljar/contracts";
-import { ignored } from "./cdp.ts";
+import { ignored, LeaseExpiredError } from "@belljar/contracts";
+
 import { QuietBrowserControl } from "./control.ts";
 import type { HostEgressBroker, SecretVault } from "./egress.ts";
 import type { ControlOptions } from "./targets.ts";

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // Runs a session's operations: those that change the page one at a time, and a repeated key only once.
-import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import {
   ActionRefusalError,
@@ -10,6 +9,7 @@ import {
   canonicalWireJson,
   EgressRefusedError,
   HttpError,
+  ignored,
   LeaseExpiredError,
   SecretVaultError,
   StaleGenerationError,
@@ -25,7 +25,7 @@ import { exceeds } from "./auth.ts";
 import { evidenceSince } from "./evidence.ts";
 import type { Grant } from "./grants.ts";
 
-const log = (error: unknown) => debuglog("belljar")("ops: %s", String(error));
+const log = ignored("ops");
 
 export const leaseOver = () => new HttpError(410, "lease_expired", "lease_ended");
 

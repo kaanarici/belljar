@@ -1,233 +1,159 @@
 // SPDX-License-Identifier: Apache-2.0
-
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+// How MCP clients reach the server: lines on stdin and stdout, or HTTP on this machine.
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
-import { isPlainObject } from "@belljar/contracts";
-import { isLoopbackHostname } from "./allow.ts";
-import type { JsonRpcId, JsonRpcResponse, McpHandler } from "./mcp-registry.ts";
-import { errorMessage } from "./mcp-tools.ts";
+import { constantTimeEqualUtf8, isPlainObject } from "@belljar/contracts";
+import { isLoopbackName } from "./allow.ts";
+import { messageOf } from "./command.ts";
+import type { McpServer, Reply } from "./mcp-server.ts";
 
-const MAX_HTTP_BODY_BYTES = 1024 * 1024;
-export const DEFAULT_HTTP_PORT = 8795;
+const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_CLIENTS = 1_024;
+const IDLE_MS = 30 * 60_000;
+const CLIENT_ID = /^[\x21-\x7e]{1,128}$/;
 
-export type JsonRpcErrorShape = { code: number; message: string };
-export const rpcResult = (id: JsonRpcId, result: unknown): JsonRpcResponse => ({
+export const log = (line: string) => void process.stderr.write(`[belljar mcp] ${line}\n`);
+const refusal = (code: number, message: string): Reply => ({
   jsonrpc: "2.0",
-  id,
-  result,
-});
-export const rpcError = (id: JsonRpcId, code: number, message: string): JsonRpcResponse => ({
-  jsonrpc: "2.0",
-  id,
+  id: null,
   error: { code, message },
 });
-const parseJson = (text: string): { ok: true; value: unknown } | { ok: false } => {
+
+function parse(json: string): { readonly message: unknown } | undefined {
   try {
-    return { ok: true, value: JSON.parse(text) };
+    return { message: JSON.parse(json) };
   } catch {
-    return { ok: false };
+    return undefined;
   }
-};
-export const log = (line: string): void => {
-  process.stderr.write(`[belljar mcp] ${line}\n`);
-};
+}
 
-export async function serveStdio(handler: McpHandler, stop: Promise<void>): Promise<void> {
-  // stdout carries JSON-RPC only; route stray console output to stderr.
+export async function serveStdio(server: McpServer, stop: Promise<void>): Promise<void> {
+  // Whatever else is printed would break the protocol.
   console.log = console.info = console.debug = console.error;
-  const rl = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
-  const inflight = new Set<Promise<void>>();
-  rl.on("line", (line) => {
-    if (line.trim() === "") return;
-    const parsed = parseJson(line);
-    const task = (
-      parsed.ok ? handler.handle(parsed.value) : Promise.resolve(rpcError(null, -32700, "Parse error"))
-    )
-      .then((reply) => {
-        if (reply !== null) process.stdout.write(`${JSON.stringify(reply)}\n`);
-      })
-      .catch((error: unknown) => log(`request failed: ${errorMessage(error)}`))
-      .finally(() => inflight.delete(task));
-    inflight.add(task);
+  const lines = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
+  const running = new Set<Promise<void>>();
+  const answer = async (line: string) => {
+    const parsed = parse(line);
+    const reply = parsed ? await server.handle(parsed.message) : refusal(-32700, "Parse error");
+    if (reply) process.stdout.write(`${JSON.stringify(reply)}\n`);
+  };
+  lines.on("line", (line) => {
+    if (!line.trim()) return;
+    const work = answer(line)
+      .catch((error: unknown) => log(`request failed: ${messageOf(error)}`))
+      .finally(() => running.delete(work));
+    running.add(work);
   });
-  await Promise.race([once(rl, "close"), stop]);
-  rl.close();
-  await Promise.allSettled([...inflight]);
+  await Promise.race([once(lines, "close"), stop]);
+  lines.close();
+  await Promise.all(running);
 }
 
-type HttpServeOptions = {
-  host: string;
-  port: number;
-  token: string | null;
-  allowedHosts: readonly string[];
-  onListening?: (port: number) => void;
-};
-function sameToken(header: string | undefined, token: string): boolean {
-  const presented = header?.startsWith("Bearer ") ? header.slice(7).trim() : "";
-  const hash = (v: string) => createHash("sha256").update(v).digest();
-  return timingSafeEqual(hash(presented), hash(token)) && presented.length > 0;
+export interface HttpOptions {
+  readonly host: string;
+  readonly port: number;
+  readonly token: string | null;
+  /** Names it may be called by, besides `host` and those of this machine. */
+  readonly allowedHosts: readonly string[];
+  readonly onListening?: (port: number) => void;
 }
 
-const stripBrackets = (host: string): string => host.replace(/^\[|\]$/g, "").toLowerCase();
-const urlHostname = (raw: string): string | null => {
-  const host = URL.parse(raw)?.hostname;
-  return host ? stripBrackets(host) : null;
-};
-
-const SESSION_ID_RE = /^[\x21-\x7e]{1,128}$/;
-const MAX_HTTP_SESSIONS = 1024;
-const IDLE_MS = 30 * 60_000;
-
-function httpSessions(handler: McpHandler) {
-  const sessions = new Map<string, { active: number; lastUsed: number }>();
-  function close(id: string) {
-    if (sessions.delete(id)) handler.closeScope(id);
-  }
-  function get(id: string) {
-    const session = sessions.get(id);
-    if (session && !session.active && Date.now() - session.lastUsed >= IDLE_MS) {
-      close(id);
-      return undefined;
-    }
-    return session;
-  }
-  function issue(id: string) {
-    if (sessions.size >= MAX_HTTP_SESSIONS) {
-      for (const key of sessions.keys()) get(key);
-      if (sessions.size >= MAX_HTTP_SESSIONS) return false;
-    }
-    sessions.set(id, { active: 0, lastUsed: Date.now() });
-    return true;
-  }
-  return { get, issue, close, clear: () => sessions.clear() };
-}
-
-async function readBody(req: IncomingMessage): Promise<string | null> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-    size += buf.length;
-    if (size > MAX_HTTP_BODY_BYTES) return null;
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}
-
-function sendJson(
-  res: ServerResponse,
-  status: number,
-  body: unknown,
-  extra: Record<string, string> = {},
-): void {
-  res.writeHead(status, { "content-type": "application/json", ...extra });
-  res.end(JSON.stringify(body));
-}
-
+/** Clients are told apart by an id each gets with its first request, so none can cancel another's work. */
 export async function serveHttp(
-  handler: McpHandler,
-  opts: HttpServeOptions,
+  server: McpServer,
+  { host, port, token, allowedHosts, onListening }: HttpOptions,
   stop: Promise<void>,
 ): Promise<void> {
-  const sessions = httpSessions(handler);
-  let closing = false;
-  const allowed = new Set([opts.host, ...opts.allowedHosts].map(stripBrackets));
-  const hostAllowed = (h: string | null): boolean => h !== null && (isLoopbackHostname(h) || allowed.has(h));
-  const httpError = (
-    res: ServerResponse,
-    status: number,
-    message: string,
-    extra: Record<string, string> = {},
-  ) => sendJson(res, status, rpcError(null, -32000, message), extra);
+  const clients = new Map<string, { active: number; lastUsedMs: number }>();
+  const bare = (name: string) => name.replace(/^\[|\]$/g, "").toLowerCase();
+  const names = new Set([host, ...allowedHosts].map(bare));
+  /** A page that has its own name lead here must not get in. */
+  const isKnown = (url: string) => {
+    const { hostname = "" } = URL.parse(url) ?? {};
+    return hostname !== "" && (isLoopbackName(hostname) || names.has(bare(hostname)));
+  };
+  const forget = (id: string) => {
+    if (clients.delete(id)) server.forget(id);
+  };
+  const clientOf = (id: string) => {
+    const client = clients.get(id);
+    const isIdle = client && !client.active && Date.now() - client.lastUsedMs >= IDLE_MS;
+    if (isIdle) forget(id);
+    return isIdle ? undefined : client;
+  };
+  const refuse = (status: number, message: string, headers: Record<string, string> = {}, code = -32000) =>
+    Response.json(refusal(code, message), { status, headers });
 
-  const onRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    if (URL.parse(req.url ?? "/", "http://localhost")?.pathname !== "/mcp")
-      return httpError(res, 404, "Not found");
-    if (!hostAllowed(urlHostname(`http://${req.headers.host ?? ""}`)))
-      return httpError(res, 403, "Host not allowed");
-    if (req.headers.origin !== undefined && !hostAllowed(urlHostname(req.headers.origin)))
-      return httpError(res, 403, "Origin not allowed");
-    if (opts.token !== null && !sameToken(req.headers.authorization, opts.token))
-      return httpError(res, 401, "Unauthorized", { "www-authenticate": "Bearer" });
-    if (req.method !== "POST" && req.method !== "DELETE")
-      return httpError(res, 405, "Only POST and DELETE are supported", { allow: "POST, DELETE" });
-    const id = req.headers["mcp-session-id"];
-    if (id !== undefined && (typeof id !== "string" || !SESSION_ID_RE.test(id)))
-      return httpError(res, 400, "Invalid Mcp-Session-Id");
-    if (req.method === "DELETE") {
-      if (!id) return httpError(res, 400, "Missing Mcp-Session-Id");
-      if (!sessions.get(id)) return httpError(res, 404, "Unknown MCP session");
-      sessions.close(id);
-      res.writeHead(204).end();
-      return;
+  const answer = async (req: Request): Promise<Response> => {
+    const { headers, method } = req;
+    const origin = headers.get("origin");
+    if (new URL(req.url).pathname !== "/mcp") return refuse(404, "Not found");
+    if (!isKnown(`http://${headers.get("host")}`)) return refuse(403, "Host not allowed");
+    if (origin !== null && !isKnown(origin)) return refuse(403, "Origin not allowed");
+    if (token !== null && !constantTimeEqualUtf8(headers.get("authorization") ?? "", `Bearer ${token}`))
+      return refuse(401, "Unauthorized", { "www-authenticate": "Bearer" });
+    if (method !== "POST" && method !== "DELETE")
+      return refuse(405, "Only POST and DELETE are supported", { allow: "POST, DELETE" });
+    const given = headers.get("mcp-session-id");
+    if (given !== null && !CLIENT_ID.test(given)) return refuse(400, "Invalid Mcp-Session-Id");
+    if (method === "DELETE") {
+      if (given === null) return refuse(400, "Missing Mcp-Session-Id");
+      if (!clientOf(given)) return refuse(404, "Unknown MCP session");
+      forget(given);
+      return new Response(null, { status: 204 });
     }
-    if (Number(req.headers["content-length"] ?? 0) > MAX_HTTP_BODY_BYTES)
-      return httpError(res, 413, "Request body exceeds 1 MiB", { connection: "close" });
-    const body = await readBody(req);
-    if (body === null) return httpError(res, 413, "Request body exceeds 1 MiB", { connection: "close" });
-    const parsed = parseJson(body);
-    if (!parsed.ok) return sendJson(res, 400, rpcError(null, -32700, "Parse error"));
-    // Validate after reading the body: DELETE may have run while this POST was streaming.
-    if (closing) return httpError(res, 503, "Server shutting down");
-    const session = id ? sessions.get(id) : undefined;
-    if (id && !session) return httpError(res, 404, "Unknown MCP session");
-    const msg = parsed.value;
-    const initializing = isPlainObject(msg) && msg.method === "initialize";
-    if (initializing) {
-      if (
-        id ||
-        msg.jsonrpc !== "2.0" ||
-        !(typeof msg.id === "string" || typeof msg.id === "number") ||
-        (msg.params !== undefined && !isPlainObject(msg.params))
-      )
-        return sendJson(res, 400, rpcError(null, -32600, "Invalid initialize request"));
-    } else if (Array.isArray(msg) && msg.some((m) => isPlainObject(m) && m.method === "initialize")) {
-      return httpError(res, 400, "Initialize must be a single request");
-    } else if (
-      !id &&
-      !(isPlainObject(msg) && (msg.method === "ping" || msg.method === "notifications/initialized"))
-    ) {
-      return httpError(res, 400, "Missing Mcp-Session-Id");
-    }
-    const scope = id ?? randomUUID();
-    if (session) session.active++;
+    const parsed = parse(await req.text());
+    if (!parsed) return refuse(400, "Parse error", {}, -32700);
+    const { message } = parsed;
+    // Only now: the client may have left while its request was still arriving.
+    const client = given === null ? undefined : clientOf(given);
+    if (given !== null && !client) return refuse(404, "Unknown MCP session");
+    const methodOf = (one: unknown) => (isPlainObject(one) ? one.method : undefined);
+    const isFirst = methodOf(message) === "initialize";
+    if (Array.isArray(message) && message.some((one) => methodOf(one) === "initialize"))
+      return refuse(400, "Initialize must be a single request");
+    if (isFirst && client) return refuse(400, "Invalid initialize request", {}, -32600);
+    if (!client && !["initialize", "ping", "notifications/initialized"].includes(String(methodOf(message))))
+      return refuse(400, "Missing Mcp-Session-Id");
+    const id = given ?? randomUUID();
+    if (client) client.active++;
     try {
-      const reply = await handler.handle(msg, scope);
-      if (closing) return;
-      if (initializing && reply && !Array.isArray(reply) && "result" in reply && reply.id === msg.id) {
-        if (!sessions.issue(scope)) return httpError(res, 503, "MCP session limit reached");
-        res.setHeader("Mcp-Session-Id", scope);
+      const reply = await server.handle(message, id);
+      const issued: Record<string, string> = {};
+      if (isFirst) {
+        if (!reply || Array.isArray(reply) || "error" in reply) return Response.json(reply, { status: 400 });
+        if (clients.size >= MAX_CLIENTS) for (const known of clients.keys()) clientOf(known);
+        if (clients.size >= MAX_CLIENTS) return refuse(503, "MCP session limit reached");
+        clients.set(id, { active: 0, lastUsedMs: Date.now() });
+        issued["mcp-session-id"] = id;
       }
-      if (reply === null) res.writeHead(202).end();
-      else sendJson(res, 200, reply, { "mcp-tools-revision": String(handler.toolsRevision) });
+      if (!reply) return new Response(null, { status: 202 });
+      return Response.json(reply, {
+        headers: { ...issued, "mcp-tools-revision": `${server.toolsRevision}` },
+      });
     } finally {
-      if (session) {
-        session.active--;
-        session.lastUsed = Date.now();
+      if (client) {
+        client.active--;
+        client.lastUsedMs = Date.now();
       }
     }
   };
 
-  const server = createServer((req, res) => {
-    onRequest(req, res).catch((error: unknown) => {
-      log(`HTTP request failed: ${errorMessage(error)}`);
-      if (!res.headersSent) httpError(res, 500, "Internal error");
-      else res.end();
-    });
+  const listener = Bun.serve({
+    hostname: host,
+    port,
+    maxRequestBodySize: MAX_BODY_BYTES,
+    // A tool may take as long as it wants.
+    idleTimeout: 0,
+    fetch: answer,
+    error(error) {
+      log(`HTTP request failed: ${messageOf(error)}`);
+      return refuse(500, "Internal error");
+    },
   });
-  server.listen(opts.port, opts.host);
-  await Promise.race([once(server, "listening"), once(server, "error").then(([e]) => Promise.reject(e))]);
-  const address = server.address();
-  const port = typeof address === "object" && address ? address.port : opts.port;
-  const shownHost = opts.host.includes(":") ? `[${opts.host}]` : opts.host;
-  log(`listening on http://${shownHost}:${port}/mcp${opts.token ? " (bearer auth required)" : ""}`);
-  opts.onListening?.(port);
+  log(`listening on ${listener.url.origin}/mcp${token ? " (bearer auth required)" : ""}`);
+  onListening?.(listener.port ?? port);
   await stop;
-  closing = true;
-  sessions.clear();
-  const closed = new Promise<void>((done) => server.close(() => done()));
-  server.closeAllConnections();
-  await Promise.all([closed, handler.close()]);
+  await Promise.all([listener.stop(true), server.close()]);
 }

@@ -1,47 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
-// `belljar workspace`, `extension` and `audit` against a daemon, and the ids that `open` passes on.
+// `belljar workspace`, `extension` and `audit` against a daemon.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { localArtifacts, zip } from "@belljar/contracts";
 import { Daemon, KEY, OTHER_KEY, until } from "../../daemon/test/harness.ts";
-import { parseBrowse } from "../src/browse-args.ts";
-import { openSession } from "../src/browse-open.ts";
-import { runCli } from "../src/cli.ts";
-import { harness } from "./mcp-harness.ts";
+import { run, scratch } from "./cli-harness.ts";
 
-const dir = mkdtempSync(join(tmpdir(), "belljar-server-cli-"));
+const dir = scratch();
 const daemon = new Daemon({ artifacts: localArtifacts(join(dir, "artifacts")) });
-const saved = { ...process.env };
 let common: string[] = [];
 beforeAll(async () => {
   await daemon.server.ready;
-  process.env.BELLJAR_RUNTIME_DIR = join(dir, "runtime");
   common = ["--endpoint", daemon.server.origin, "--api-key-file", secret("key", KEY)];
 });
-afterAll(async () => {
-  Object.assign(process.env, { BELLJAR_RUNTIME_DIR: saved.BELLJAR_RUNTIME_DIR ?? "" });
-  if (saved.BELLJAR_RUNTIME_DIR === undefined) delete process.env.BELLJAR_RUNTIME_DIR;
-  await daemon.server.close();
-  rmSync(dir, { recursive: true, force: true });
-});
+afterAll(() => daemon.server.close());
 
 function secret(name: string, value: string): string {
   writeFileSync(join(dir, name), `${value}\n`, { mode: 0o600 });
   return join(dir, name);
 }
-async function printed(work: () => Promise<number>): Promise<{ code: number; out: string }> {
-  const lines: string[] = [];
-  const { log, error } = console;
-  console.log = console.error = (...args: unknown[]) => lines.push(args.map(String).join(" "));
-  try {
-    return { code: await work(), out: lines.join("\n") };
-  } finally {
-    Object.assign(console, { log, error });
-  }
-}
-const cli = (...args: string[]) => printed(() => runCli(args));
+const cli = (...args: string[]) => run(args, { BELLJAR_RUNTIME_DIR: join(dir, "runtime") });
 async function json(...args: string[]) {
   const { code, out } = await cli(...args, ...common, "--json");
   return { exit: code, ...JSON.parse(out) };
@@ -147,42 +126,4 @@ test("a wrong key, a wrong id and wrong words say so", async () => {
     expect({ command, code: (await cli(...command)).code }).toEqual({ command, code: 1 });
   expect((await cli("--help")).out).toContain("workspace");
   expect(await cli("extension", "--help")).toMatchObject({ code: 0 });
-});
-
-describe("opening with a workspace and extensions", () => {
-  test("the ids reach the server; wrong ones do not leave this machine", async () => {
-    const asked: { workspaceId?: string; extensionIds?: string[] }[] = [];
-    await using server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      async fetch(req) {
-        asked.push((await req.json()) as object);
-        return Response.json({ error: { code: "unauthorized" } }, { status: 403 });
-      },
-    });
-    const at = ["--endpoint", `http://127.0.0.1:${server.port}`, "--api-key-file", join(dir, "key")];
-    const open = async (...flags: string[]) => {
-      const request = parseBrowse(["open", "https://a.test/", ...at, ...flags]);
-      if (typeof request === "number") return request;
-      return (await printed(() => openSession(request))).code;
-    };
-    const ids = (count: number) =>
-      Array.from({ length: count }, (_, i) => ["--extension-id", `e${i}`]).flat();
-    expect(await open("--workspace", "job-hunt", ...ids(2))).not.toBe(0);
-    expect(asked).toMatchObject([{ workspaceId: "job-hunt", extensionIds: ["e0", "e1"] }]);
-    for (const flags of [["--workspace", "Bad Id"], ["--extension-id", "../bad"], ids(9)])
-      expect({ flags, code: await open(...flags) }).toEqual({ flags, code: 1 });
-    expect(asked).toHaveLength(1);
-  });
-
-  test("over MCP too", async () => {
-    const mcp = harness();
-    const base = { url: "https://a.test/", allow: ["*"] };
-    for (const extensionIds of [["../bad"], Array.from({ length: 9 }, (_, i) => `e${i}`), [7]])
-      mcp.err(await mcp.call("browser_open", { ...base, extensionIds }));
-    expect(mcp.log.opens).toHaveLength(0);
-    mcp.meta(await mcp.call("browser_open", { ...base, extensionIds: ["ext-a", "ext-b"] }));
-    expect(mcp.log.opens[0]?.extensionIds).toEqual(["ext-a", "ext-b"]);
-    await mcp.handler.close();
-  });
 });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
-import { settlesWithin } from "@belljar/contracts";
-import { ignored, type QuietCdpClient } from "./cdp.ts";
+import { ignored, settlesWithin } from "@belljar/contracts";
+import type { QuietCdpClient } from "./cdp.ts";
 import { Ring, redactUrl } from "./egress.ts";
 import type { Targets } from "./targets.ts";
 

@@ -2,8 +2,8 @@
 // The browser of one lease, as its session holds it. Every command goes through here: refused if the session may
 // only look, and held back while pages still have to be told about a new secret.
 import type * as Contracts from "@belljar/contracts";
-import { ControlAuthError, EgressRefusedError } from "@belljar/contracts";
-import { ignored, type Params, type QuietCdpClient } from "./cdp.ts";
+import { ControlAuthError, EgressRefusedError, ignored } from "@belljar/contracts";
+import type { Params, QuietCdpClient } from "./cdp.ts";
 import { Dialogs } from "./dialogs.ts";
 import type { RawSnapshotResult, RefScope } from "./dom-snapshot.ts";
 import { navigate } from "./navigation.ts";

@@ -1,4 +1,3 @@
-import { debuglog } from "node:util";
 import type { SocketData } from "@belljar/bridge";
 import {
   badRequest,
@@ -15,6 +14,7 @@ import {
   fileReply,
   HTTP_V1_ROUTES,
   HttpError,
+  ignored,
   int,
   isLoopbackHost,
   isPageOp,
@@ -46,7 +46,7 @@ import { leaseOver } from "./ops.ts";
 import { profileRefusal } from "./profiles.ts";
 import { checkedProxyHosts } from "./proxies.ts";
 
-const log = (error: unknown) => debuglog("belljar")("routes: %s", String(error));
+const log = ignored("routes");
 
 export interface RouteOptions {
   readonly manager: LeaseManager;

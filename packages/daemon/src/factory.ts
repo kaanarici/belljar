@@ -2,7 +2,6 @@
 
 import { randomUUID } from "node:crypto";
 import { accessSync, constants } from "node:fs";
-import { debuglog } from "node:util";
 import {
   type ArtifactStore,
   AUDIT_TABLES,
@@ -11,6 +10,7 @@ import {
   type Db,
   GraduatedReads,
   type HostAdmissionOptions,
+  ignored,
   openDb,
   parsePemCertificates,
   READ_TABLES,
@@ -29,7 +29,7 @@ import { type DaemonBackend, LeaseManager } from "./leases.ts";
 import { hostSize } from "./options.ts";
 import { artifactProfiles } from "./profiles.ts";
 
-const log = (error: unknown) => debuglog("belljar")("daemon: %s", String(error));
+const log = ignored("daemon");
 
 export interface DaemonOptions
   extends DaemonCredentials,

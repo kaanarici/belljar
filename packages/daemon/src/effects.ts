@@ -15,6 +15,7 @@ import {
   decode,
   exclusively,
   HttpError,
+  isProcessAlive,
   jsonReply,
   object,
   openDb,
@@ -69,16 +70,8 @@ const conflict = (reason: string) => new HttpError(409, "idempotency_conflict", 
 const held = (reason: string) => new HttpError(409, "action_unknown_after_dispatch", reason);
 const refused = (reason: string) => new HttpError(400, "invalid_argument", reason);
 
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as { code?: string }).code !== "ESRCH";
-  }
-}
 const isRunning = ({ state, owner, busy_until_ms }: Row) =>
-  state === "pending" && busy_until_ms > Date.now() && isAlive(owner);
+  state === "pending" && busy_until_ms > Date.now() && isProcessAlive(owner);
 
 const toStep = ({ step_key: key, arg, state, seq, detail }: Row) => ({
   key,

@@ -4,8 +4,8 @@
 import dns from "node:dns/promises";
 import { existsSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type EgressPolicy, inTurn } from "@belljar/contracts";
-import { ignored, parseTargetUrl } from "@belljar/engine/internal";
+import { type EgressPolicy, ignored, inTurn } from "@belljar/contracts";
+import { parseTargetUrl } from "@belljar/engine/internal";
 import { DnsPolicyProxy, type DnsResolver } from "./dns.ts";
 import {
   allowRules,

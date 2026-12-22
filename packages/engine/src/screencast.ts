@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pictures of the tab a session is on. All its live views and recordings share one CDP screencast, which runs
 // only while somebody watches.
-import { debuglog } from "node:util";
+import { ignored } from "@belljar/contracts";
 import type { CdpAddress, Targets } from "./targets.ts";
 
 const PICTURE = { format: "jpeg", quality: 65 } as const;
@@ -9,7 +9,7 @@ const FILM = { ...PICTURE, maxWidth: 1280, maxHeight: 720, everyNthFrame: 1 } as
 /** A page that has been still this long gets a sharp picture. */
 const SETTLED_MS = 150;
 const MAX_WATCHERS = 16;
-const ignore = (error: unknown) => debuglog("belljar")("screencast: %s", String(error));
+const ignore = ignored("screencast");
 
 export interface ScreencastFrame {
   readonly index: number;

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // A daemon or a router: its sessions, and what it keeps between them.
-import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import {
   checkExtension,
   decodeLabels,
   HTTP_V1_ROUTES,
+  ignored,
   LeaseExpiredError,
   MAX_EXTENSIONS_PER_LEASE,
 } from "@belljar/contracts";
@@ -17,7 +17,7 @@ import { idSegment, RemoteFiles, WorkspaceHandle } from "./remote-files.ts";
 import { exists, RemoteHttpError, RemoteServer, type RemoteServerOptions } from "./remote-http.ts";
 import { RemoteSession } from "./remote-session.ts";
 
-const log = (error: unknown) => debuglog("belljar")("remote: %s", String(error));
+const log = ignored("remote");
 
 /** Ended sessions whose files can still be asked for by lease id. */
 const MAX_REMEMBERED = 256;

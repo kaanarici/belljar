@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Temporary directories that hold a session's data: Chrome's profile with its cookies, uploads, downloads,
 // recordings. Each name carries the host and process that own it, so a later process can remove what a crash left.
+
 import { createHash } from "node:crypto";
 import { mkdtempSync, readlinkSync } from "node:fs";
 import { lstat, readdir, rm } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { debuglog } from "node:util";
-import { isProcessAlive } from "./process-group.ts";
+import { isProcessAlive } from "@belljar/contracts";
 
 const KINDS = ["profile", "downloads", "export", "extension", "recording", "vm"] as const;
 export type SessionDirKind = (typeof KINDS)[number];

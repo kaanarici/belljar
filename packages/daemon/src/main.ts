@@ -8,8 +8,10 @@ import {
   OptionError,
   openArtifacts,
   parsePemCertificates,
+  selfCommand,
   writeAtomicPrivateFile,
 } from "@belljar/contracts";
+
 import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@belljar/sandbox";
 import { type DaemonOptions, startDaemon } from "./factory.ts";
 import { type DaemonConfig, daemonUsage, parseDaemonOptions } from "./options.ts";
@@ -109,7 +111,7 @@ function daemonOptions(config: DaemonConfig): DaemonOptions {
 }
 
 /** Sessions in processes of their own, each a daemon with this one's options and room for one session. */
-async function startOwners(argv: readonly string[], config: DaemonConfig, options: DaemonOptions) {
+async function startOwners(config: DaemonConfig, options: DaemonOptions) {
   const dir = config["owner-dir"];
   const apiKey = options.apiKeys[0]?.key;
   if (!dir || !apiKey) return {};
@@ -132,15 +134,11 @@ async function startOwners(argv: readonly string[], config: DaemonConfig, option
     "audit-db": shared.auditDb,
     "control-db": shared.controlDb,
   };
-  const [, script = "", ...command] = process.argv.slice(0, process.argv.length - argv.length);
   const owners = new Owners({
     dir,
     command: [
-      process.execPath,
-      // Inside a compiled program the script is part of the executable.
-      ...(script.startsWith("/$bunfs/") ? [] : [script]),
-      ...command,
-      ...argv,
+      ...selfCommand(),
+      ...process.argv.slice(2),
       ...Object.entries({ ...own, ...databases }).map(([name, value]) => `--${name}=${value}`),
     ],
     env: { ...process.env, BELLJAR_DAEMON_API_KEY: apiKey },
@@ -161,7 +159,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     const config = parseDaemonOptions(argv);
     const { "idle-shutdown-ms": idleShutdownMs, "locator-file": locator } = config;
     const options = daemonOptions(config);
-    const owned = await startOwners(argv, config, options);
+    const owned = await startOwners(config, options);
     const daemon = startDaemon({ ...options, ...owned, idleShutdownMs, onIdleShutdown: done.resolve });
     await daemon.ready;
     for (const signal of ["SIGTERM", "SIGINT"] as const)

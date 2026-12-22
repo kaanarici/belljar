@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // A Chrome process and a proxy of its own. Until it is lent out, that proxy lets nothing through.
 import type * as Contracts from "@belljar/contracts";
-import { UnconfirmedProcessExitError } from "@belljar/contracts";
-import { type CdpSendOptions, createPipeTransport, ignored, QuietCdpClient } from "./cdp.ts";
+import { ignored, UnconfirmedProcessExitError } from "@belljar/contracts";
+import { type CdpSendOptions, createPipeTransport, QuietCdpClient } from "./cdp.ts";
 import { type LaunchedChrome, launchChrome } from "./chrome.ts";
 import { inspectChromeBinary } from "./chrome-binary.ts";
 import { HostEgressBroker } from "./egress.ts";

@@ -7,20 +7,8 @@ import type { Violation } from "./ast-checks.ts";
 const SPECIFIER_RE =
   /(?:(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;
 
-const CLI_CLIENT_ONLY_FILES = new Set([
-  "packages/cli/src/browse.ts",
-  "packages/cli/src/browse-args.ts",
-  "packages/cli/src/browse-wire.ts",
-  "packages/cli/src/browse-open.ts",
-  "packages/cli/src/mcp.ts",
-  "packages/cli/src/mcp-actions.ts",
-  "packages/cli/src/mcp-page-tools.ts",
-  "packages/cli/src/mcp-registry.ts",
-  "packages/cli/src/mcp-tools.ts",
-  "packages/cli/src/mcp-transport.ts",
-  "packages/cli/src/mcp-yield.ts",
-]);
-
+/** What works on a session has to reach it as any client does. */
+const CLI_CLIENT_FILE = /^packages\/cli\/src\/(?:browse|mcp)(?:-[\w-]+)?\.ts$/;
 const CLI_CLIENT_ALLOWED_WS = new Set(["contracts", "sdk"]);
 
 function lineNumberAt(text: string, index: number): number {
@@ -163,7 +151,7 @@ function checkGoSdkBoundaries(repoRoot: string, clientBoundaryViolations: Violat
 export function checkClientBoundaries(repoRoot: string, srcTexts: ReadonlyMap<string, string>): Violation[] {
   const violations: Violation[] = [];
   for (const [relPath, text] of srcTexts) {
-    if (CLI_CLIENT_ONLY_FILES.has(relPath)) {
+    if (CLI_CLIENT_FILE.test(relPath)) {
       checkSpecifiers(relPath, text, CLI_CLIENT_ALLOWED_WS, "CLI client command", violations);
     }
   }

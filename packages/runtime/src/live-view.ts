@@ -7,13 +7,13 @@ import http from "node:http";
 import type net from "node:net";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { debuglog } from "node:util";
 import {
   ActionRefusalError,
   badRequest,
   constantTimeEqualUtf8,
   decodeLiveViewInput,
   HttpError,
+  ignored,
   jsonReply,
   type LiveViewMode,
   liveInputTurn,
@@ -25,7 +25,7 @@ import { type ScreencastFrame, TooManyWatchersError } from "@belljar/engine/inte
 import { renderLiveViewPage } from "./live-view-page.ts";
 import type { RuntimeSession } from "./session.ts";
 
-const log = (error: unknown) => debuglog("belljar")("live view: %s", String(error));
+const log = ignored("live view");
 
 const HEARTBEAT_MS = 5_000;
 const MAX_INPUT_BYTES = 16 * 1024;

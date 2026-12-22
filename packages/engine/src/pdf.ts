@@ -4,11 +4,12 @@ import {
   CatalogOpError,
   countPdfPages,
   decodePdfOptions,
+  ignored,
   isPdf,
   sha256Hex,
   WIRE_LIMITS,
 } from "@belljar/contracts";
-import { ignored, type QuietCdpClient } from "./cdp.ts";
+import type { QuietCdpClient } from "./cdp.ts";
 
 const CHUNK_BYTES = 1024 * 1024;
 

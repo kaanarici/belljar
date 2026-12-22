@@ -2,9 +2,9 @@
 // Finds out what an input really did, from what the server answered, where the tab went and what the page shows.
 // What the page does by itself counts for nothing, and when nobody can tell, the answer is that nobody can tell.
 import type * as Contracts from "@belljar/contracts";
-import { READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
+import { ignored, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
-import { ignored, type RawSnapshotResult, type RefScope } from "@belljar/engine/internal";
+import type { RawSnapshotResult, RefScope } from "@belljar/engine/internal";
 import type { Call, Traffic } from "../traffic.ts";
 import { pause, until } from "../waiting.ts";
 import { describeExpectation, findExpected, observed } from "./expectations.ts";

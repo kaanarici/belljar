@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-export { ignored } from "./cdp.ts";
 export { buildAcceptLanguages } from "./chrome.ts";
 export { buildScreenInfoArg } from "./chrome-identity-args.ts";
 export type {

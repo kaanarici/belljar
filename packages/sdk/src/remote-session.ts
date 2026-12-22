@@ -9,11 +9,10 @@ import {
   EgressRefusedError,
   HTTP_V1_ROUTES,
   isPlainObject,
-  saveAtomically,
   streamWatch,
 } from "@belljar/contracts";
 import type * as Runtime from "@belljar/runtime";
-import { RecordingExportError, signedTrace, signPreparedReceiptEvidence } from "@belljar/runtime";
+import { signedTrace, signPreparedReceiptEvidence } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
 import { type DownloadTraceOptions, RemoteFiles } from "./remote-files.ts";
 import {
@@ -401,21 +400,10 @@ export class RemoteSession implements Backend.SessionBackend {
   startRecording = (options?: Contracts.ScreencastRecordingOptions) => this.#recording("/start", options);
   stopRecording = () => this.#recording("/stop");
   recordingStatus = () => this.#recording("");
-  async exportRecordingVideo(
+  exportRecordingVideo = (
     destPath: string,
-    { tabId }: Contracts.RecordingVideoOptions = {},
-  ): Promise<Contracts.RecordingVideoExport> {
-    const query = tabId ? `?tab=${encodeURIComponent(tabId)}` : "";
-    const { headers, body } = await this.#send(`/live/recording/export${query}`);
-    const about = headers.get("x-belljar-recording");
-    if (!about || !body || headers.get("content-type") !== "video/mp4") {
-      await body?.cancel();
-      throw new RecordingExportError("recording_export_invalid", "The answer is not a recording");
-    }
-    const video: Contracts.RecordingVideoExport = JSON.parse(about);
-    const { bytes } = await saveAtomically(destPath, body, Number.POSITIVE_INFINITY);
-    return { ...video, path: destPath, bytes };
-  }
+    options?: Contracts.RecordingVideoOptions,
+  ): Promise<Contracts.RecordingVideoExport> => this.#files.recordingVideo(destPath, options);
 
   // The rest
 

@@ -2,7 +2,6 @@
 import { expect, test } from "bun:test";
 import { describeSessionCapabilities } from "@belljar/contracts";
 import { type ActionStep, type BelljarBrowser, createOpenAICompatibleModel } from "@belljar/sdk";
-import { withUnsetProxy } from "./agent-cli-fixture.ts";
 import { harness, type Reply } from "./mcp-harness.ts";
 
 function agentFixture() {
@@ -222,20 +221,18 @@ async function checkPrices({ state, agentBrowser, model, queued }: ReturnType<ty
   }
 }
 test("browser_agent_run is listed ONLY when a model is configured, bounds maxSteps, runs tasks/cache/handoff", async () => {
-  await withUnsetProxy(async () => {
-    const noModel = harness();
-    try {
-      expect((await noModel.tools()).map((t) => t.name)).not.toContain("browser_agent_run");
-    } finally {
-      await noModel.handler.close();
-    }
+  const noModel = harness();
+  try {
+    expect((await noModel.tools()).map((t) => t.name)).not.toContain("browser_agent_run");
+  } finally {
+    await noModel.handler.close();
+  }
 
-    const fixture = agentFixture();
-    try {
-      await checkAgent(fixture);
-      await checkPrices(fixture);
-    } finally {
-      fixture.server.stop(true);
-    }
-  });
+  const fixture = agentFixture();
+  try {
+    await checkAgent(fixture);
+    await checkPrices(fixture);
+  } finally {
+    fixture.server.stop(true);
+  }
 });

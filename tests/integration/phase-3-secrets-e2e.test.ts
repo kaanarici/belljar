@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Phase 3 real-Chrome E2E: per-lease secrets across Local SDK, Remote Daemon, FleetRouter, and MCP,
 // RFC 6238 TOTP fills, exfil blocking over HTTP and HTTPS, audit/journal zero-plaintext, and 0600 manifests.
+
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
@@ -12,8 +13,9 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMcpHandler } from "@belljar/cli";
+import { isProcessAlive } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
-import { isProcessAlive } from "@belljar/engine";
+
 import { startRouter } from "@belljar/fleet";
 import { createBrowser, loadSecretManifest } from "@belljar/sdk";
 

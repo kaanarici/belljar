@@ -3,8 +3,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { UnconfirmedProcessExitError } from "@belljar/contracts";
-import { isProcessAlive, type LeaseSpec, resolvePersona } from "@belljar/engine";
+import { isProcessAlive, UnconfirmedProcessExitError } from "@belljar/contracts";
+import { type LeaseSpec, resolvePersona } from "@belljar/engine";
 import {
   FirecrackerLeaseProvider,
   type FirecrackerLeaseProviderOptions,

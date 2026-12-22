@@ -1,48 +1,59 @@
 // SPDX-License-Identifier: Apache-2.0
 // `belljar workspace`, `belljar extension` and `belljar audit`: what a daemon or router keeps between sessions.
-import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import type { AuditEventsQuery } from "@belljar/sdk";
+import { readSecretFile } from "@belljar/contracts";
+import { type AuditEventsQuery, type ExtensionRecord, listAuditEvents, RemoteBrowsers } from "@belljar/sdk";
 import {
-  CatalogOpError,
-  type ExtensionRecord,
-  ExtensionValidationError,
-  listAuditEvents,
-  RemoteBrowsers,
-  RemoteHttpError,
-  ZipError,
-} from "@belljar/sdk";
-import * as Args from "./args.ts";
-import * as Browse from "./browse-state.ts";
+  type Answer,
+  badRequest,
+  CliError,
+  type Command,
+  type Flags,
+  flag,
+  type Options,
+  option,
+} from "./command.ts";
+import { SERVER_OPTIONS, serverFor } from "./local-daemon.ts";
 
-type Values = Args.ParsedCliArgs["values"];
-interface Answer {
-  readonly payload: object;
-  readonly text: string;
-}
 interface Subcommand {
   readonly args: number;
-  run(server: RemoteBrowsers, args: readonly string[], values: Values): Promise<Answer>;
+  run(server: RemoteBrowsers, args: readonly string[], flags: Flags): Promise<Answer>;
 }
-interface ServerCommand {
-  readonly usage: string;
-  readonly summary: string;
-  readonly options?: Args.CliOptionSpecMap;
-  readonly subcommands: Readonly<Record<string, Subcommand>>;
-}
-class NotFound extends Error {}
+const notFound = (what: string) => new CliError("not_found", `${what} not found`);
 
 const size = (bytes: number) =>
   bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MiB` : `${bytes} B`;
 
-const workspace: ServerCommand = {
+/** The first argument says what to do. */
+function serverCommand({
+  subcommands,
+  options,
+  ...about
+}: Pick<Command, "usage" | "summary"> & {
+  readonly options?: Options;
+  readonly subcommands: Readonly<Record<string, Subcommand>>;
+}): Command {
+  return {
+    ...about,
+    takes: [1, 3],
+    options: { ...SERVER_OPTIONS, ...options, json: flag("Emit JSON output") },
+    async run([action = "", ...args], flags) {
+      const subcommand = Object.hasOwn(subcommands, action) ? subcommands[action] : undefined;
+      if (subcommand?.args !== args.length) throw badRequest(`Usage: belljar ${about.usage}`);
+      const { payload, text } = await subcommand.run(new RemoteBrowsers(await serverFor(flags)), args, flags);
+      return { payload: { ok: true, ...(payload as object) }, text };
+    },
+  };
+}
+
+export const WORKSPACE = serverCommand({
   usage: "workspace <ls|put|get|rm|delete> <id> [args] [options]",
   summary:
     "Manage persistent workspace files on a daemon or router with an artifact store. " +
     "ls <id> | put <id> <localPath> [--name N] | get <id> <filename> [--out P] | rm <id> <filename> | delete <id>",
   options: {
-    name: Args.option("<filename>", "put: name to store the file under (default: the local file's name)"),
-    out: Args.option("<path>", "get: write the file here instead of the current directory"),
+    name: option("<filename>", "put: name to store the file under (default: the local file's name)"),
+    out: option("<path>", "get: write the file here instead of the current directory"),
   },
   subcommands: {
     ls: {
@@ -58,16 +69,16 @@ const workspace: ServerCommand = {
     },
     put: {
       args: 2,
-      async run(server, [id = "", path = ""], { name }) {
-        const file = await server.workspace(id).put(Args.getTrimmedString(name) ?? basename(path), path);
+      async run(server, [id = "", path = ""], flags) {
+        const file = await server.workspace(id).put(flags.text("name") ?? basename(path), path);
         const text = `${id}/${file.filename}  ${size(file.bytes)}  sha256=${file.sha256}`;
         return { payload: { workspaceId: id, file }, text };
       },
     },
     get: {
       args: 2,
-      async run(server, [id = "", filename = ""], { out }) {
-        const path = Args.getTrimmedString(out) ?? basename(filename);
+      async run(server, [id = "", filename = ""], flags) {
+        const path = flags.text("out") ?? basename(filename);
         const file = await server.workspace(id).get(filename, path);
         const text = `${path}  ${size(file.bytes)}  sha256=${file.sha256}`;
         return { payload: { workspaceId: id, file }, text };
@@ -76,7 +87,7 @@ const workspace: ServerCommand = {
     rm: {
       args: 2,
       async run(server, [id = "", filename = ""]) {
-        if (!(await server.workspace(id).delete(filename))) throw new NotFound(`${id}/${filename} not found`);
+        if (!(await server.workspace(id).delete(filename))) throw notFound(`${id}/${filename}`);
         return { payload: { workspaceId: id, deleted: true, filename }, text: `Deleted ${id}/${filename}` };
       },
     },
@@ -91,13 +102,13 @@ const workspace: ServerCommand = {
       },
     },
   },
-};
+});
 
 const summaryOf = (record: ExtensionRecord) =>
   `${record.extensionId}\t${record.name}\tv${record.version}\t${record.bytes} B\tsha256=${record.sha256}`;
 const listed = (items: readonly string[]) => items.join(", ") || "(none)";
 
-const extension: ServerCommand = {
+export const EXTENSION = serverCommand({
   usage: "extension <ls|upload|inspect|rm> [args] [options]",
   summary:
     "Manage confined Manifest V3 Chrome extensions on a daemon or router with an artifact store. " +
@@ -121,7 +132,7 @@ const extension: ServerCommand = {
       args: 1,
       async run({ extensions }, [id = ""]) {
         const extension = await extensions.get(id);
-        if (!extension) throw new NotFound(`Extension ${id} not found`);
+        if (!extension) throw notFound(`Extension ${id}`);
         const text = [
           `${id}: ${extension.name} v${extension.version} (MV${extension.manifestVersion})`,
           `  permissions:          ${listed(extension.permissions)}`,
@@ -137,54 +148,52 @@ const extension: ServerCommand = {
     rm: {
       args: 1,
       async run({ extensions }, [id = ""]) {
-        if (!(await extensions.delete(id))) throw new NotFound(`Extension ${id} not found`);
+        if (!(await extensions.delete(id))) throw notFound(`Extension ${id}`);
         return { payload: { deleted: true, extensionId: id }, text: `Deleted extension ${id}` };
       },
     },
   },
-};
+});
 
 /** Milliseconds since 1970, or a date as people write it. */
-function moment(name: string, value: string | undefined): number | undefined {
+function momentFrom(flags: Flags, name: string): number | undefined {
+  const value = flags.text(name);
   if (value === undefined) return undefined;
   const ms = /^\d+$/.test(value) ? Number(value) : Date.parse(value);
   if (Number.isSafeInteger(ms)) return ms;
-  throw new Error(`Invalid --${name}: "${value}" (expected epoch ms or ISO-8601)`);
+  throw badRequest(`Invalid --${name}: "${value}" (expected epoch ms or ISO-8601)`);
 }
 
-const audit: ServerCommand = {
+export const AUDIT = serverCommand({
   usage: "audit ls [options]",
   summary: "Query a daemon's or router's audit log, newest events first.",
   options: {
-    "admin-token-file": Args.option("<file>", "Admin token: every tenant's events (or BELLJAR_ADMIN_TOKEN)"),
-    event: Args.option("<type>", "Only events of this type, such as lease.created"),
-    lease: Args.option("<id>", "Only events of this lease"),
-    principal: Args.option("<id>", "Only events of this principal"),
-    since: Args.option("<ms|iso>", "Only events from then on"),
-    until: Args.option("<ms|iso>", "Only events before then"),
-    limit: Args.option("<n>", "How many"),
-    cursor: Args.option("<c>", "Go on from a page's next cursor"),
+    "admin-token-file": option("<file>", "Admin token: every tenant's events (or BELLJAR_ADMIN_TOKEN)"),
+    event: option("<type>", "Only events of this type, such as lease.created"),
+    lease: option("<id>", "Only events of this lease"),
+    principal: option("<id>", "Only events of this principal"),
+    since: option("<ms|iso>", "Only events from then on"),
+    until: option("<ms|iso>", "Only events before then"),
+    limit: option("<n>", "How many"),
+    cursor: option("<c>", "Go on from a page's next cursor"),
   },
   subcommands: {
     ls: {
       args: 0,
-      async run({ server }, _args, values) {
-        const text = (name: string) => Args.getTrimmedString(values[name]);
-        const adminFile = text("admin-token-file");
-        const limit = text("limit");
-        const query: AuditEventsQuery = {
+      async run({ server }, _args, flags) {
+        const adminFile = flags.text("admin-token-file");
+        const { events, nextCursor } = await listAuditEvents(server, {
           adminToken: adminFile
-            ? readFileSync(adminFile, "utf8").trim()
+            ? readSecretFile(adminFile, { label: "Admin token" }).trim()
             : process.env.BELLJAR_ADMIN_TOKEN?.trim() || undefined,
-          event: text("event") as AuditEventsQuery["event"],
-          leaseId: text("lease"),
-          principalId: text("principal"),
-          sinceMs: moment("since", text("since")),
-          untilMs: moment("until", text("until")),
-          limit: limit === undefined ? undefined : Number(limit),
-          cursor: text("cursor"),
-        };
-        const { events, nextCursor } = await listAuditEvents(server, query);
+          event: flags.text("event") as AuditEventsQuery["event"],
+          leaseId: flags.text("lease"),
+          principalId: flags.text("principal"),
+          sinceMs: momentFrom(flags, "since"),
+          untilMs: momentFrom(flags, "until"),
+          limit: flags.whole("limit"),
+          cursor: flags.text("cursor"),
+        });
         const rows = events.map(({ tsMs, event, outcome, principalId, leaseId, reason }) =>
           [new Date(tsMs).toISOString(), event, outcome, principalId, leaseId, reason]
             .map((cell) => cell ?? "-")
@@ -195,67 +204,4 @@ const audit: ServerCommand = {
       },
     },
   },
-};
-
-const COMMANDS = { workspace, extension, audit };
-export type ServerCommandName = keyof typeof COMMANDS;
-
-export async function runServerCommand(name: ServerCommandName, argv: readonly string[]): Promise<number> {
-  const { usage: usageLine, summary, options, subcommands }: ServerCommand = COMMANDS[name];
-  const allOptions = {
-    endpoint: Args.option(
-      "<url>",
-      "Remote daemon or router (or BELLJAR_ENDPOINT; default: the local daemon)",
-    ),
-    "api-key-file": Args.option(
-      "<path>",
-      "API key for --endpoint (or BELLJAR_API_KEY_FILE / BELLJAR_API_KEY)",
-    ),
-    ...options,
-    json: Args.flag("Emit JSON output"),
-  };
-  const usage = Args.formatCommandUsage({
-    name,
-    usageLine,
-    summary,
-    options: allOptions,
-    allowPositionals: true,
-  });
-  const parsed = Args.parseCommandArgs(argv, allOptions, true, usage);
-  if (parsed.kind === "help") {
-    console.log(usage);
-    return Browse.EXIT_OK;
-  }
-  const isJson = argv.includes("--json");
-  const fail = (code: string, message: string, exit = Browse.EXIT_ERROR) =>
-    Args.emitError(isJson, code, message, exit);
-  if (parsed.kind === "error") return fail("bad_request", parsed.message);
-  const [sub = "", ...args] = parsed.positionals;
-  const command = Object.hasOwn(subcommands, sub) ? subcommands[sub] : undefined;
-  if (command?.args !== args.length) return fail("bad_request", `Usage: belljar ${usageLine}\n\n${usage}`);
-  try {
-    const keyFile =
-      Args.getTrimmedString(parsed.values["api-key-file"]) ?? process.env.BELLJAR_API_KEY_FILE?.trim();
-    const { endpoint, apiKey } = await Browse.resolveOrStartBrowseEndpoint({
-      explicitEndpoint: Args.getTrimmedString(parsed.values.endpoint),
-      apiKey: keyFile ? readFileSync(keyFile, "utf8").trim() : undefined,
-    });
-    const server = new RemoteBrowsers({ endpoint, apiKey });
-    const { payload, text } = await command.run(server, args, parsed.values);
-    Args.emitOutput(isJson, { ok: true, ...payload }, text);
-    return Browse.EXIT_OK;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (error instanceof NotFound) return fail("not_found", message);
-    if (error instanceof ExtensionValidationError || error instanceof ZipError)
-      return fail(error.reason, message, Browse.EXIT_UNAUTHORIZED_OR_REFUSED);
-    if (!(error instanceof RemoteHttpError || error instanceof CatalogOpError))
-      return fail(`${name}_failed`, message);
-    const isRefused = error.status === 401 || error.status === 403;
-    return fail(
-      error.reason ?? error.code,
-      message,
-      isRefused ? Browse.EXIT_UNAUTHORIZED_OR_REFUSED : Browse.EXIT_ERROR,
-    );
-  }
-}
+});

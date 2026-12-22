@@ -62,15 +62,6 @@ export const TRACE_CONTENT_TYPE = "application/x-ndjson; charset=utf-8";
 export const TRACE_SHA256_HEADER = "x-belljar-trace-sha256";
 export const TRACE_PUBKEY_HEADER = "x-belljar-trace-pubkey";
 
-const enc = encodeURIComponent;
-
-export const TRACE_V1_ROUTES = {
-  leaseTraces: (leaseId: string) => `/v1/leases/${enc(leaseId)}/traces`,
-  leaseTraceStart: (leaseId: string) => `/v1/leases/${enc(leaseId)}/traces/start`,
-  leaseTraceStop: (leaseId: string) => `/v1/leases/${enc(leaseId)}/traces/stop`,
-  leaseTrace: (leaseId: string, traceId: string) => `/v1/leases/${enc(leaseId)}/traces/${enc(traceId)}`,
-} as const;
-
 export interface StartLeaseTraceRequest {
   readonly traceId?: string;
   readonly recordCredentialedGets?: boolean;

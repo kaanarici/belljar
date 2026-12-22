@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Reads images into the memory of the host, so that the first machine does not wait for the disk.
+
 import { execFile } from "node:child_process";
 import { createReadStream, existsSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { ignored } from "@belljar/engine/internal";
+import { ignored } from "@belljar/contracts";
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 

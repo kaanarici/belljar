@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
   attachSnapshotHelpers,
+  ignored,
   type PageSnapshot,
   type SnapshotNode,
   type SnapshotOptions,
   type SnapshotProvenanceSummary,
 } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
-import {
-  type CrossOriginFramePlaceholder,
-  ignored,
-  type RawSnapshotResult,
-  type RefScope,
-} from "@belljar/engine/internal";
+import type { CrossOriginFramePlaceholder, RawSnapshotResult, RefScope } from "@belljar/engine/internal";
 import * as SnapshotBudget from "./snapshot-budget.ts";
 import { computeMyersLineDiff } from "./snapshot-diff.ts";
 import { interactiveTree, keepBranch, projectSnapshotQuery, REF_SLOT, treeLayout } from "./snapshot-tree.ts";

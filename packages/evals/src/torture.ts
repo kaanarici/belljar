@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isProcessAlive } from "@belljar/engine";
+import { isProcessAlive } from "@belljar/contracts";
+
 import { type BelljarBrowser, createBrowser } from "@belljar/sdk";
 import { startEvalSites } from "./fixtures.ts";
 import { SCENARIOS, type TortureContext } from "./scenarios.ts";

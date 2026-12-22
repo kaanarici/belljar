@@ -105,6 +105,7 @@ export {
 } from "./remote-files.ts";
 export {
   RemoteHttpError,
+  type RemoteRequest,
   RemoteServer,
   UnsupportedRemoteOperationError,
   validateRemoteEndpointUrl,

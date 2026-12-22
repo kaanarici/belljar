@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Mouse and keyboard, sent to Chrome as real input. With `humanize` they move and type the way a person does.
+
 import type { HumanizeOptions } from "@belljar/contracts";
+import { ignored } from "@belljar/contracts";
 import { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "@belljar/engine";
-import { ignored } from "@belljar/engine/internal";
+
 import { pause } from "../waiting.ts";
 
 export interface Point {

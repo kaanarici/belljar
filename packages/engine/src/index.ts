@@ -63,7 +63,6 @@ export {
 export { GEO_PROFILES, type GeoProfileSpec } from "./persona-catalog.ts";
 export {
   inspectProcessGroup,
-  isProcessAlive,
   isProcessGroupAlive,
   type ProcessGroupMember,
   signalProcessGroup,

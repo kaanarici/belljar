@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { isProcessAlive } from "@belljar/engine";
+import { isProcessAlive } from "@belljar/contracts";
+
 import { createBrowser, resolvePersona } from "../src/index.ts";
 
 describe("SDK stealth, persona, and humanize surface (real Chrome)", () => {

@@ -7,14 +7,16 @@ import type { Readable, Writable } from "node:stream";
 import {
   type ChromeDisplayMode,
   type ChromeGraphicsMode,
+  ignored,
+  isProcessAlive,
   type RenderProfile,
   settlesWithin,
 } from "@belljar/contracts";
-import { ignored } from "./cdp.ts";
+
 import { parseDisableFeaturesSwitch } from "./chrome-args-policy.ts";
 import { seedChromeNssDb, writeCaBundleFile } from "./chrome-ca.ts";
 import { buildPersonaUserAgent, buildScreenInfoArg } from "./chrome-identity-args.ts";
-import { isProcessAlive, signalProcessGroup } from "./process-group.ts";
+import { signalProcessGroup } from "./process-group.ts";
 import { createSessionDir, sweepOrphanedSessionDirsOnce } from "./session-dirs.ts";
 
 /** A killed Chrome is gone in milliseconds, but a busy host has taken over 1.5 s. */

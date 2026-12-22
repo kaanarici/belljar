@@ -1,254 +1,138 @@
 // SPDX-License-Identifier: Apache-2.0
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import type { LiveCohort, runLive } from "@belljar/evals";
-import EMBEDDED_SKILL_TEXT from "../../../skills/belljar/SKILL.md" with { type: "text" };
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import type { runLive } from "@belljar/evals";
+import SKILL from "../../../skills/belljar/SKILL.md" with { type: "text" };
+import { runBrowse } from "./browse.ts";
 import {
-  type CliCommandSpec,
+  type Answer,
+  type Command,
+  EXIT_ERROR,
+  EXIT_OK,
+  type Flags,
   flag,
-  formatCommandUsage,
-  getTrimmedString,
+  helpOf,
   option,
-  type ParsedCliArgs,
-  parseCommandArgs,
-} from "./args.ts";
-import { runBrowseCommand } from "./browse.ts";
-import { runLocalDaemonCommand } from "./browse-daemon.ts";
-import { runDoctor } from "./doctor.ts";
-import { runMcpCommand } from "./mcp.ts";
-import { parseIntFlag, runOpenCommand } from "./open-command.ts";
-import { STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
-import { resolveViewTraceSource, runTraceCommand } from "./trace-command.ts";
-import { writeTimelineHtmlFromText } from "./view.ts";
+  runCommand,
+} from "./command.ts";
+import { DOCTOR } from "./doctor.ts";
+import { LOCAL_DAEMON } from "./local-daemon.ts";
+import { MCP } from "./mcp.ts";
+import { OPEN } from "./open-command.ts";
+import { TRACE } from "./trace-command.ts";
+import { VIEW } from "./view.ts";
 
-export { chromeFlavorWarning } from "./doctor.ts";
+const HELP = [
+  "belljar <command> [options]",
+  "",
+  "Commands:",
+  "  doctor                  Check Chrome, cold launch, deny-all egress, and process reaping",
+  "  fetch <url> --allow <o> Fetch a URL to Markdown, text, HTML, or JSON without Chrome",
+  "  open <url> --allow <o>  Open a URL in a single-use browser and print its snapshot",
+  "  browse <subcommand>     Stateful session: open, goto, snapshot, click, fill, act, tabs, handoff, resume, close",
+  "  mcp [--allow <o>]       Serve browser tools over MCP (stdio, or loopback HTTP with --http)",
+  "  view <trace>            Render a .belljartrace, receipts JSON, or remote leaseHandle[:traceId] as HTML",
+  "  trace <sub> <file>      Compile or deterministically replay a signed .belljartrace (compile, replay)",
+  "  skill                   Print the Belljar agent skill (SKILL.md)",
+  "  daemon status|stop      Inspect or stop the local daemon that browse auto-starts",
+  "  workspace <sub> <id>    Persistent files (ls, put, get, rm, delete) that browse open --workspace mounts",
+  "  extension <sub>         Confined MV3 extensions (ls, upload, inspect, rm) that browse open --extension-id loads",
+  "  audit ls                Who did what on a daemon or router",
+  "",
+  "Self-hosting:",
+  "  daemon [options]        Run the single-host lease daemon",
+  "  router [options]        Run the multi-node FleetRouter",
+  "",
+  "Maintainer benchmarks:",
+  "  oracle                  Golden Reference Oracle fidelity suite",
+  "  eval                    Tier-1 determinism and torture suite",
+  "  bench                   Latency and reliability benchmark",
+  "  bench-live              Live public-web diagnostic panel",
+  "",
+  'Run "belljar <command> --help" for options.',
+].join("\n");
 
-/** The agent skill shipped at the repo root; `mkdir -p .agents/skills/belljar && belljar skill > .agents/skills/belljar/SKILL.md` installs it. */
-export const SKILL_PATH = resolve(import.meta.dir, "../../../skills/belljar/SKILL.md");
-
-function usage(): string {
-  return [
-    "belljar <command> [options]",
-    "",
-    "Commands:",
-    "  doctor                  Check Chrome, cold launch, deny-all egress, and process reaping",
-    "  fetch <url> --allow <o> Fetch a URL to Markdown, text, HTML, or JSON without Chrome",
-    "  open <url> --allow <o>  Open a URL in a single-use browser and print its snapshot",
-    "  browse <subcommand>     Stateful session: open, goto, snapshot, click, fill, act, tabs, handoff, resume, close",
-    "  mcp [--allow <o>]       Serve browser tools over MCP (stdio, or loopback HTTP with --http)",
-    "  view <trace>            Render a .belljartrace, receipts JSON, or remote leaseHandle[:traceId] as HTML",
-    "  trace <sub> <file>      Compile or deterministically replay a signed .belljartrace (compile, replay)",
-    "  skill                   Print the Belljar agent skill (SKILL.md)",
-    "  daemon status|stop      Inspect or stop the local daemon that browse auto-starts",
-    "  workspace <sub> <id>    Persistent files (ls, put, get, rm, delete) that browse open --workspace mounts",
-    "  extension <sub>         Confined MV3 extensions (ls, upload, inspect, rm) that browse open --extension-id loads",
-    "  audit ls                Who did what on a daemon or router",
-    "",
-    "Self-hosting:",
-    "  daemon [options]        Run the single-host lease daemon",
-    "  router [options]        Run the multi-node FleetRouter",
-    "",
-    "Maintainer benchmarks:",
-    "  oracle                  Golden Reference Oracle fidelity suite",
-    "  eval                    Tier-1 determinism and torture suite",
-    "  bench                   Latency and reliability benchmark",
-    "  bench-live              Live public-web diagnostic panel",
-    "",
-    'Run "belljar <command> --help" for options.',
-  ].join("\n");
-}
-
-export function readSkill(path?: string): { ok: true; text: string } | { ok: false; error: string } {
-  if (path === undefined) {
-    if (EMBEDDED_SKILL_TEXT.length === 0) {
-      return {
-        ok: false,
-        error: "Embedded Belljar skill (skills/belljar/SKILL.md) is missing or empty.",
-      };
-    }
-    return { ok: true, text: EMBEDDED_SKILL_TEXT };
-  }
-  if (!existsSync(path)) {
-    return {
-      ok: false,
-      error: `Belljar skill not found at ${path}. Run this from a Belljar checkout that includes skills/belljar/SKILL.md.`,
-    };
-  }
-  return { ok: true, text: readFileSync(path, "utf8") };
+export interface RunCliDependencies {
+  readonly runLive?: typeof runLive;
 }
 
 const REPORT_OPTIONS = {
   json: flag("Emit JSON report"),
   out: option("<path>", "Write JSON report to file"),
 };
-
-function printReport(parsed: ParsedCliArgs, report: unknown, markdown: string): void {
-  const json = JSON.stringify(report, null, 2);
-  const out = getTrimmedString(parsed.values.out);
+function reported(flags: Flags, report: unknown, text: string, hasPassed: boolean): Answer {
+  const out = flags.text("out");
   if (out) {
     mkdirSync(dirname(out), { recursive: true });
-    writeFileSync(out, `${json}\n`);
+    writeFileSync(out, `${JSON.stringify(report, null, 2)}\n`);
   }
-  console.log(parsed.values.json === true ? json : markdown);
+  return { payload: report, text, exitCode: hasPassed ? EXIT_OK : EXIT_ERROR };
 }
 
-export interface RunCliDependencies {
-  runLive?: typeof runLive;
-}
-
-interface RunnableCliCommand extends CliCommandSpec {
-  readonly run: (parsed: ParsedCliArgs, usageText: string, deps: RunCliDependencies) => Promise<number>;
-}
-
-const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
-  doctor: {
-    name: "doctor",
-    usageLine: "doctor [options]",
-    summary: "Verify Chrome binary, cold launch, deny-all egress, and zero leaked processes.",
-    allowPositionals: false,
-    options: {
-      json: flag("Emit JSON diagnostics"),
-      managed: flag("Require the managed Linux netns helper before launching Chrome"),
-    },
-    run: (parsed) =>
-      runDoctor({ jsonOnly: parsed.values.json === true, managed: parsed.values.managed === true }),
-  },
-  open: {
-    name: "open",
-    usageLine: "open <url> --allow <origin> [options]",
-    summary: "Open a URL in a single-use browser and print its accessibility snapshot.",
-    allowPositionals: true,
-    options: {
-      allow: {
-        type: "string",
-        multiple: true,
-        valueName: "<origin>",
-        help: "Allowed egress origin (repeatable; use '*' for public internet)",
-      },
-      "timeout-ms": option("<ms>", "Navigation timeout in milliseconds (default: 15000)"),
-      ...STEALTH_SESSION_CLI_OPTIONS,
-      json: flag("Emit JSON output"),
-    },
-    run: (parsed, usageText) => runOpenCommand(parsed, usageText),
-  },
-  view: {
-    name: "view",
-    usageLine: "view <trace.belljartrace|receipts.json|leaseHandle[:traceId]> [options]",
-    summary:
-      "Render a .belljartrace NDJSON file, receipts JSON export, or verified remote lease trace as a self-contained HTML timeline.",
-    allowPositionals: true,
-    options: {
-      out: option("<path>", "Write HTML here (default: a temp .html file)"),
-      endpoint: option("<url>", "Remote daemon or router URL (or BELLJAR_ENDPOINT)"),
-      "api-key-file": option("<path>", "API key file for --endpoint (or BELLJAR_API_KEY_FILE)"),
-    },
-    run: async (parsed, usageText) => {
-      const [input, ...extra] = parsed.positionals;
-      if (!input || extra.length > 0) {
-        console.error(`Expected exactly one input file or lease handle.\n\n${usageText}`);
-        return 1;
-      }
-      try {
-        const source = await resolveViewTraceSource(input, {
-          endpoint: getTrimmedString(parsed.values.endpoint),
-          apiKeyFile: getTrimmedString(parsed.values["api-key-file"]),
-        });
-        console.log(
-          writeTimelineHtmlFromText(source.ndjson, source.label, getTrimmedString(parsed.values.out)),
-        );
-        return 0;
-      } catch (error) {
-        console.error(error instanceof Error ? error.message : String(error));
-        return 1;
-      }
-    },
-  },
-  skill: {
-    name: "skill",
-    usageLine: "skill",
+/** What starts quickly is here; the rest is loaded when it is asked for. */
+const COMMANDS: Readonly<Record<string, (deps: RunCliDependencies) => Command | Promise<Command>>> = {
+  doctor: () => DOCTOR,
+  open: () => OPEN,
+  mcp: () => MCP,
+  view: () => VIEW,
+  trace: () => TRACE,
+  fetch: async () => (await import("./fetch-command.ts")).FETCH,
+  workspace: async () => (await import("./server-commands.ts")).WORKSPACE,
+  extension: async () => (await import("./server-commands.ts")).EXTENSION,
+  audit: async () => (await import("./server-commands.ts")).AUDIT,
+  skill: () => ({
+    usage: "skill",
     summary:
       "Print the Belljar agent skill. Install it with: mkdir -p .agents/skills/belljar && belljar skill > .agents/skills/belljar/SKILL.md",
-    allowPositionals: false,
-    options: {},
-    run: async () => {
-      const skill = readSkill();
-      if (!skill.ok) {
-        console.error(skill.error);
-        return 1;
-      }
-      process.stdout.write(skill.text);
-      return 0;
-    },
-  },
-  oracle: {
-    name: "oracle",
-    usageLine: "oracle [options]",
+    run: async () => ({ text: SKILL.replace(/\n$/, "") }),
+  }),
+  oracle: () => ({
+    usage: "oracle [options]",
     summary: "Run the Golden Reference Oracle fidelity suite against stock Chrome.",
-    allowPositionals: false,
     options: {
       strict: flag("Exit non-zero on fidelity diffs or leaked PIDs"),
       "golden-mode": option("<headless-new|headed>", "Reference Chrome mode (default: headless-new)"),
       ...REPORT_OPTIONS,
     },
-    run: async (parsed) => {
-      const mode = getTrimmedString(parsed.values["golden-mode"]) ?? "headless-new";
-      if (mode !== "headless-new" && mode !== "headed") {
-        console.error(`Invalid --golden-mode: "${mode}" (expected headless-new|headed)`);
-        return 1;
-      }
+    async run(_args, flags) {
+      const mode = flags.oneOf("golden-mode", ["headless-new", "headed"]);
       const { runOracle } = await import("@belljar/evals");
       const { formatOracleMarkdown, hasStrictFailures } = await import("@belljar/oracle");
       const report = await runOracle(mode);
-      printReport(parsed, report, formatOracleMarkdown(report));
-      if (parsed.values.strict !== true || (!hasStrictFailures(report) && report.leakedPids.length === 0))
-        return 0;
-      console.error("STRICT ORACLE FAILURE: fidelity diffs or leaked PIDs detected.");
-      return 1;
+      const isExact = !hasStrictFailures(report) && !report.leakedPids.length;
+      const hasPassed = isExact || !flags.on("strict");
+      if (!hasPassed) console.error("STRICT ORACLE FAILURE: fidelity diffs or leaked PIDs detected.");
+      return reported(flags, report, formatOracleMarkdown(report), hasPassed);
     },
-  },
-  eval: {
-    name: "eval",
-    usageLine: "eval [options]",
+  }),
+  eval: () => ({
+    usage: "eval [options]",
     summary: "Run the Tier-1 determinism and browser torture evaluation suite.",
-    allowPositionals: false,
     options: REPORT_OPTIONS,
-    run: async (parsed) => {
+    async run(_args, flags) {
       const { formatTortureMarkdown, runTorture } = await import("@belljar/evals");
       const report = await runTorture();
-      printReport(parsed, report, formatTortureMarkdown(report));
-      return report.allPassed ? 0 : 1;
+      return reported(flags, report, formatTortureMarkdown(report), report.allPassed);
     },
-  },
-  bench: {
-    name: "bench",
-    usageLine: "bench [options]",
+  }),
+  bench: () => ({
+    usage: "bench [options]",
     summary: "Run the full Belljar latency and reliability benchmark suite.",
-    allowPositionals: false,
     options: {
       iterations: option("<n>", "Benchmark iterations (default: 5)"),
       baseline: option("<path>", "Compare against an earlier --out report"),
       ...REPORT_OPTIONS,
     },
-    run: async (parsed) => {
-      const iterations = parseIntFlag(parsed, "iterations");
-      if (!iterations.ok) {
-        console.error(iterations.error);
-        return 1;
-      }
+    async run(_args, flags) {
+      const [iterations, baselinePath] = [flags.whole("iterations"), flags.text("baseline")];
       const { formatBenchMarkdown, runBenchmark } = await import("@belljar/evals");
-      const report = await runBenchmark({
-        iterations: iterations.value,
-        baselinePath: getTrimmedString(parsed.values.baseline),
-      });
-      printReport(parsed, report, formatBenchMarkdown(report));
-      return report.passed ? 0 : 1;
+      const report = await runBenchmark({ iterations, baselinePath });
+      return reported(flags, report, formatBenchMarkdown(report), report.passed);
     },
-  },
-  "bench-live": {
-    name: "bench-live",
-    usageLine: "bench-live [options]",
+  }),
+  "bench-live": (deps) => ({
+    usage: "bench-live [options]",
     summary: "Run the live public-web diagnostic panel.",
-    allowPositionals: false,
     options: {
       cohort: option("<direct|isp|residential>", "Egress cohort (default: direct)"),
       sites: option("<n>", "Limit number of sites tested"),
@@ -257,88 +141,43 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
       "timeout-ms": option("<ms>", "Per-site navigation timeout in ms"),
       ...REPORT_OPTIONS,
     },
-    run: async (parsed, _usageText, deps) => {
-      const cohort = getTrimmedString(parsed.values.cohort) ?? "direct";
-      const sites = parseIntFlag(parsed, "sites");
-      const timeout = parseIntFlag(parsed, "timeout-ms");
-      const error =
-        cohort !== "direct" && cohort !== "isp" && cohort !== "residential"
-          ? `Invalid --cohort: "${cohort}" (expected direct|isp|residential)`
-          : !sites.ok
-            ? sites.error
-            : !timeout.ok
-              ? timeout.error
-              : undefined;
-      if (error || !sites.ok || !timeout.ok) {
-        console.error(error);
-        return 1;
-      }
+    async run(_args, flags) {
+      const options = {
+        cohort: flags.oneOf("cohort", ["direct", "isp", "residential"]),
+        maxSites: flags.whole("sites"),
+        timeoutMs: flags.whole("timeout-ms"),
+        compareAssetStrip: !flags.on("no-strip-compare"),
+        includeFlows: flags.on("flows"),
+      };
       const { formatLiveMarkdown, runLive } = await import("@belljar/evals");
-      const report = await (deps.runLive ?? runLive)({
-        cohort: cohort as LiveCohort,
-        maxSites: sites.value,
-        timeoutMs: timeout.value,
-        compareAssetStrip: parsed.values["no-strip-compare"] !== true,
-        includeFlows: parsed.values.flows === true,
-      });
-      printReport(parsed, report, formatLiveMarkdown(report));
-      return report.leakedPids.length > 0 ? 1 : 0;
+      const report = await (deps.runLive ?? runLive)(options);
+      return reported(flags, report, formatLiveMarkdown(report), !report.leakedPids.length);
     },
-  },
+  }),
 };
 
-export async function runCli(argv: readonly string[], deps: RunCliDependencies = {}): Promise<number> {
-  const [command, ...rest] = argv;
-  if (!command || command === "-h" || command === "--help") {
-    console.log(usage());
-    return 0;
+export async function runCli(
+  [name = "help", ...argv]: readonly string[],
+  deps: RunCliDependencies = {},
+): Promise<number> {
+  if (name === "help" && argv.length) return runCli([argv[0] ?? "", "--help"], deps);
+  if (["help", "-h", "--help"].includes(name)) {
+    console.log(HELP);
+    return EXIT_OK;
   }
-
-  if (command === "help") {
-    const [target] = rest;
-    if (!target) {
-      console.log(usage());
-      return 0;
-    }
-    return runCli([target, "--help"], deps);
-  }
-
-  if (command === "browse") return runBrowseCommand(rest);
-  if (command === "daemon") {
-    if (rest[0] === "status" || rest[0] === "stop") return runLocalDaemonCommand(rest);
-    const { runDaemonMain } = await import("@belljar/daemon");
-    return runDaemonMain(rest);
-  }
-  if (command === "router") {
-    const { runRouterMain } = await import("@belljar/fleet");
-    return runRouterMain(rest);
-  }
-  if (command === "mcp") return runMcpCommand(rest);
-  if (command === "fetch") return (await import("./fetch-command.ts")).runFetchCommand(rest);
-  if (command === "workspace" || command === "extension" || command === "audit")
-    return (await import("./server-commands.ts")).runServerCommand(command, rest);
-  if (command === "trace") return runTraceCommand(rest);
-
-  const spec = LOCAL_COMMANDS[command];
-  if (!spec) {
-    console.error(`Unknown command: ${command}\n\n${usage()}`);
-    return 1;
-  }
-
-  const usageText = formatCommandUsage(spec);
-  const parsed = parseCommandArgs(rest, spec.options, spec.allowPositionals, usageText);
-  if (parsed.kind === "help") {
-    console.log(usageText);
-    return 0;
-  }
-  if (parsed.kind === "error") {
-    console.error(parsed.message);
-    return 1;
-  }
-  return spec.run(parsed, usageText, deps);
+  if (name === "browse") return runBrowse(argv);
+  if (name === "router") return (await import("@belljar/fleet")).runRouterMain(argv);
+  const isLocal = name === "daemon" && ["status", "stop"].includes(argv[0] ?? "");
+  if (name === "daemon" && !isLocal) return (await import("@belljar/daemon")).runDaemonMain(argv);
+  const command = isLocal ? LOCAL_DAEMON : Object.hasOwn(COMMANDS, name) && (await COMMANDS[name]?.(deps));
+  if (command) return runCommand(command, argv, helpOf(command));
+  console.error(`Unknown command: ${name}\n\n${HELP}`);
+  return EXIT_ERROR;
 }
 
 if (import.meta.main) {
-  const code = await runCli(process.argv.slice(2));
-  process.exit(code);
+  // The proxy of the shell is for other machines, not for a daemon on this one.
+  const { NO_PROXY = "", no_proxy = NO_PROXY } = process.env;
+  process.env.no_proxy = process.env.NO_PROXY = `127.0.0.1,localhost,${no_proxy}`;
+  process.exit(await runCli(process.argv.slice(2)));
 }

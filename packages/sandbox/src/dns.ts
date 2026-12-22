@@ -2,8 +2,8 @@
 // The name server of a machine with a network card. It answers only for names its lease may reach, and has the
 // firewall opened for an address before it says it.
 import dns from "node:dns/promises";
-import { type EgressPolicy, ipBytes, isPrivateOrReservedIp } from "@belljar/contracts";
-import { evaluateTargetPolicy, ignored, parseTargetUrl } from "@belljar/engine/internal";
+import { type EgressPolicy, ignored, ipBytes, isPrivateOrReservedIp } from "@belljar/contracts";
+import { evaluateTargetPolicy, parseTargetUrl } from "@belljar/engine/internal";
 
 const HEAD_BYTES = 12;
 const [A, IN] = [1, 1];

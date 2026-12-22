@@ -6,10 +6,11 @@ import {
   ActionRefusalError,
   ActionUnknownAfterDispatchError,
   ControlAuthError,
+  ignored,
   LeaseExpiredError,
 } from "@belljar/contracts";
 import { CdpConnectionClosedError, type QuietBrowserControl } from "@belljar/engine";
-import { ignored, PAGE_READS, type RefProbeResult, type RefScope } from "@belljar/engine/internal";
+import { PAGE_READS, type RefProbeResult, type RefScope } from "@belljar/engine/internal";
 import { detectHandoff } from "../handoff-detection.ts";
 import { redactSecrets } from "../redaction.ts";
 import type { Traffic } from "../traffic.ts";

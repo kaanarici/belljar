@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // The Chrome DevTools Protocol, spoken quietly: nothing a page could notice is ever switched on.
 import type { Readable, Writable } from "node:stream";
-import { debuglog } from "node:util";
 import { BelljarError } from "@belljar/contracts";
 import { assertBoundWriterLive } from "./writer-gate.ts";
 
@@ -265,9 +264,3 @@ export class QuietCdpClient {
     this.#onClosed();
   }
 }
-
-/** For something whose failure changes nothing: it is written to the debug log. */
-export const ignored =
-  (what: string) =>
-  (error: unknown): undefined =>
-    void debuglog("belljar")("%s: %s", what, String(error));

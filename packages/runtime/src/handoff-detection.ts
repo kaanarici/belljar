@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whether a page needs a person: a challenge, a block or a login.
+
 import type { HandoffDetection, HandoffKind } from "@belljar/contracts";
+import { ignored } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
-import { ignored, PAGE_FACTS } from "@belljar/engine/internal";
+import { PAGE_FACTS } from "@belljar/engine/internal";
 
 interface Signals {
   readonly url: string;

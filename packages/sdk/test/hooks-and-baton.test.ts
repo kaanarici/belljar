@@ -3,7 +3,8 @@ import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
 import type { GateHookContext, GateHookDecision } from "@belljar/contracts";
-import { isProcessAlive, QuietBrowserControl } from "@belljar/engine";
+import { isProcessAlive } from "@belljar/contracts";
+import { QuietBrowserControl } from "@belljar/engine";
 import { HookBus } from "../src/hooks.ts";
 import { ActionRefusalError, type BelljarBrowser, type BrowserSession, createBrowser } from "../src/index.ts";
 

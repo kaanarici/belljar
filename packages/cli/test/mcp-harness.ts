@@ -2,7 +2,7 @@
 import { expect } from "bun:test";
 import { ActionRefusalError, describeSessionCapabilities } from "@belljar/contracts";
 import type { BelljarBrowser } from "@belljar/sdk";
-import { createMcpHandler } from "../src/mcp.ts";
+import { createMcpHandler } from "../src/mcp-server.ts";
 export const TREE = 'page "Fake"\n  button @e1 "Say \\"hi\\""\n  textbox @e2 "Email"';
 export const DIFF_TREE = '+ status "done"';
 

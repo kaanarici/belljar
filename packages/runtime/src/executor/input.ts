@@ -3,9 +3,9 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, SecretVaultError } from "@belljar/contracts";
+import { ActionRefusalError, ignored, SecretVaultError } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
-import { ignored } from "@belljar/engine/internal";
+
 import { pause } from "../waiting.ts";
 import { type Box, Hand, type Pace, type Pointer, type Send } from "./hand.ts";
 import { isHeard } from "./listeners.ts";

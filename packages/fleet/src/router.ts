@@ -3,7 +3,6 @@
 // everything about a session on to the daemon that has it.
 
 import { randomUUID } from "node:crypto";
-import { debuglog } from "node:util";
 import {
   type ArtifactStore,
   AUDIT_TABLES,
@@ -25,6 +24,7 @@ import {
   graduatedReadUsesLoopback,
   HTTP_V1_ROUTES,
   HttpError,
+  ignored,
   isLoopbackHost,
   jsonReply,
   type LeaseSummaryV1,
@@ -56,7 +56,7 @@ import { INTENT_TABLES, Intents } from "./intents.ts";
 import { type Node, type NodeConfig, Nodes } from "./nodes.ts";
 import { leaseLost, Placement } from "./placement.ts";
 
-const log = (error: unknown) => debuglog("belljar")("router: %s", String(error));
+const log = ignored("router");
 
 export interface RouterApiKey {
   readonly key: string;

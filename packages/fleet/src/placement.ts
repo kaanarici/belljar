@@ -3,13 +3,13 @@
 // said yes is asked again under the same key until it says which.
 
 import { randomUUID } from "node:crypto";
-import { debuglog } from "node:util";
 import {
   type CreateLease,
   type CreateReply,
   canonicalWireJson,
   HTTP_V1_ROUTES,
   HttpError,
+  ignored,
   inTurn,
   type LeaseStatus,
   sha256Hex,
@@ -18,7 +18,7 @@ import {
 import type { Intent, IntentKey, Intents } from "./intents.ts";
 import type { Node, Nodes } from "./nodes.ts";
 
-const log = (error: unknown) => debuglog("belljar")("placement: %s", String(error));
+const log = ignored("placement");
 
 const MAX_NODES = 3;
 const ANSWER_MS = 10_000;

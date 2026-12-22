@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Who the browser says it is, told the same way by headers, scripts, frames and workers.
+
 import { execFileSync } from "node:child_process";
 import type { RenderProfile } from "@belljar/contracts";
-import { ignored, type QuietCdpClient } from "./cdp.ts";
+import { ignored } from "@belljar/contracts";
+import type { QuietCdpClient } from "./cdp.ts";
 import { buildPersonaUserAgent } from "./chrome-identity-args.ts";
 
 export interface BrandVersion {

@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Lending a session to someone else, a driver or a person, and getting it back.
-import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError } from "@belljar/contracts";
+import { ActionRefusalError, ignored } from "@belljar/contracts";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
 import { SessionClosedError, type SessionClosedReason } from "./errors.ts";
 import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
-const log = (error: unknown) => debuglog("belljar")("custody: %s", String(error));
+const log = ignored("custody");
 const busy = (detail: string) => new ActionRefusalError("controller_busy", detail);
 
 /** What a Playwright or Puppeteer client connects with, until `release()`. */

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Raw CDP for drivers such as Playwright. Each command passes the policy and the lease's one writer, and all a
 // driver sees of the browser is this lease's own pages.
-import { debuglog } from "node:util";
 import {
   ActionRefusalError,
   type ControlRole,
+  ignored,
   record,
   TabError,
   WIRE_LIMITS,
@@ -14,7 +14,7 @@ import { CdpProtocolError, type QuietBrowserControl } from "@belljar/engine";
 import type { Writer } from "@belljar/engine/internal";
 import { CommandRefused, isObserverEvent, type Params, READS, vetCommand } from "./policy.ts";
 
-const log = (error: unknown) => debuglog("belljar")("cdp gateway: %s", String(error));
+const log = ignored("cdp gateway");
 const REFUSED = -32003;
 const FAILED = -32000;
 const FRAME_TOO_LARGE = { code: WS_CLOSE_CODES.BACKPRESSURE, reason: "frame_too_large" };

@@ -2,8 +2,8 @@
 // Looks at requests before they leave the browser: for secrets on their way to the wrong place, writes from a
 // read-only session, things nobody wants loaded, and whatever the session's own hook decides.
 import type * as Contracts from "@belljar/contracts";
-import { READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
-import { ignored, type QuietCdpClient } from "./cdp.ts";
+import { ignored, READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
+import type { QuietCdpClient } from "./cdp.ts";
 import { parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
 import { type RequestLog, resourceTypeOf, type SentRequest } from "./request-log.ts";
 import type { ControlOptions, Rules, Target, Targets } from "./targets.ts";

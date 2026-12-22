@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // What the page in front asks the network for: which requests are still open, which ones the current step may have
 // caused, and the API answers worth keeping.
+
 import type { CapturedApiExchange, SecretResolver } from "@belljar/contracts";
+import { ignored } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
-import { ignored, type PageRequest, Ring } from "@belljar/engine/internal";
+import { type PageRequest, Ring } from "@belljar/engine/internal";
 import { Downloads } from "./downloads.ts";
 import { redactSecrets, shownHeaders, shownUrl, withoutCredentials } from "./redaction.ts";
 import { until } from "./waiting.ts";

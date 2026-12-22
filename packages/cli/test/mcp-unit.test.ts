@@ -20,7 +20,6 @@ import { harness, type Reply } from "./mcp-harness.ts";
 import "./mcp-tool-cases.ts";
 import "./mcp-lifecycle-cases.ts";
 import "./mcp-agent-cases.ts";
-import "./browse-agent-cases.ts";
 
 /** A fake browser with downloads and PDF; `race` names a path the fake fills just before returning. */
 function fileBrowser(race: { path?: string }): () => BelljarBrowser {

@@ -3,8 +3,8 @@
 // whichever tab comes to the front meanwhile.
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { formatEgressRefusedMessage } from "@belljar/contracts";
-import { ignored, type QuietCdpClient } from "./cdp.ts";
+import { formatEgressRefusedMessage, ignored } from "@belljar/contracts";
+import type { QuietCdpClient } from "./cdp.ts";
 import { parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
 import type { RequestLog } from "./request-log.ts";
 import type { ControlOptions, Targets } from "./targets.ts";
@@ -116,8 +116,13 @@ async function go(
       const detail = ["browser error page", why?.blockedReason].filter(Boolean).join(": ");
       return { finalUrl, outcome: "source_blocked", detail };
     }
-    const isBlocked = tab.status === 403 || tab.status === 429;
-    return { finalUrl, httpStatus: tab.status, outcome: isBlocked ? "source_blocked" : "ok" };
+    const httpStatus = tab.status;
+    const { items } = log.receipts.since(cursor);
+    // Not the site's own answer, but the proxy's about a site it could not reach.
+    if (items.some((one) => one.blockedReason && one.origin === origin && one.status === httpStatus))
+      return { ...whyNot("upstream_error", origin, items, broker.hasUpstreamProxy), finalUrl, httpStatus };
+    const isBlocked = httpStatus === 403 || httpStatus === 429;
+    return { finalUrl, httpStatus, outcome: isBlocked ? "source_blocked" : "ok" };
   } catch (error) {
     if (tab.refusedRedirect) return refused(tab.refusedRedirect);
     if (signal?.aborted) {
@@ -148,7 +153,7 @@ function whyNot(
     ) ?? {};
   if (reason?.startsWith("upstream_proxy_")) return failed(`upstream_proxy_failed: ${reason} (${errorText})`);
   // A site that hung up or could not be reached was not refused by anybody.
-  if (status >= 500) return { outcome: "source_blocked", detail: errorText };
+  if (status >= 500) return { outcome: "source_blocked", detail: `${errorText}: ${reason}` };
   if (reason) return refused(reason);
   if (hasUpstreamProxy && isTunnel) return failed(`upstream_proxy_failed (${errorText})`);
   if (errorText.includes("ERR_BLOCKED_BY_CLIENT")) return refused(errorText);

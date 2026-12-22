@@ -5,14 +5,15 @@ import { spawn } from "node:child_process";
 import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { debuglog } from "node:util";
 import {
   type CreateReply,
   decodeCreateLease,
   formatGenerationEtag,
   HTTP_V1_ROUTES,
   HttpError,
+  ignored,
   inTurn,
+  isProcessAlive,
   type LeaseSummaryV1,
   type ListLeasesReplyV1,
   type RelayData,
@@ -26,7 +27,7 @@ import { readBody } from "./routes.ts";
 
 const START_MS = 20_000;
 const ANSWER_MS = 2_000;
-const log = (error: unknown) => debuglog("belljar")("owners: %s", String(error));
+const log = ignored("owners");
 
 interface Owner {
   readonly slot: string;
@@ -53,14 +54,6 @@ function privateDir(dir: string): void {
   const { mode, uid } = lstatSync(dir);
   if (!lstatSync(dir).isDirectory() || uid !== process.getuid?.() || mode & 0o077)
     throw new Error(`--owner-dir ${dir} must be a folder that only its owner can use`);
-}
-
-function isRunning(pid: number): boolean {
-  try {
-    return process.kill(pid, 0);
-  } catch {
-    return false;
-  }
 }
 
 export class Owners {
@@ -94,7 +87,7 @@ export class Owners {
 
   /** When it did not answer: one that is only busy stays. */
   #check(owner: Owner): void {
-    if (this.#owners.get(owner.slot) !== owner || isRunning(owner.pid)) return;
+    if (this.#owners.get(owner.slot) !== owner || isProcessAlive(owner.pid)) return;
     this.#forget(owner);
     if (owner.leaseId && !owner.isOver) this.onLost(owner.leaseId);
   }
@@ -109,7 +102,7 @@ export class Owners {
   }
   #isStarted(slot: string): boolean {
     try {
-      return isRunning(JSON.parse(readFileSync(this.#path(slot, "json"), "utf8")).pid);
+      return isProcessAlive(JSON.parse(readFileSync(this.#path(slot, "json"), "utf8")).pid);
     } catch (error) {
       log(error);
       return false;
@@ -234,7 +227,7 @@ export class Owners {
             });
         } catch (error) {
           log(error);
-          if (isRunning(owner.pid)) process.kill(owner.pid, "SIGTERM");
+          if (isProcessAlive(owner.pid)) process.kill(owner.pid, "SIGTERM");
         }
         this.#forget(owner);
       }),

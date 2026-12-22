@@ -6,6 +6,7 @@ import {
   attachSnapshotHelpers,
   CatalogOpError,
   canonicalWireJson,
+  ignored,
   sha256Hex,
   streamWatch,
   toDialogPolicy,
@@ -13,7 +14,6 @@ import {
 import type { QuietBrowserControl } from "@belljar/engine";
 import {
   AUTOMATION,
-  ignored,
   type Screencast,
   sendHumanInput,
   type WriterGate,

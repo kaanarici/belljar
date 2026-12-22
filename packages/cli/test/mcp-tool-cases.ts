@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { DEFAULT_MCP_TTL_MS } from "../src/mcp.ts";
+import { DEFAULT_TTL_MS as DEFAULT_MCP_TTL_MS } from "../src/mcp-sessions.ts";
 import { DIFF_TREE, harness, TREE } from "./mcp-harness.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
@@ -35,10 +35,34 @@ describe("MCP step ops (fake browser)", () => {
       expect(await bad({ op: "hover", target: "@e1", files: ["/x"] })).toContain('unknown field "files"');
       expect(await bad({ op: "back", target: "@e1" })).toContain('unknown field "target"');
       expect(await bad({ op: "hover" })).toContain("target is required");
+      expect(await bad({ op: "click", target: "@e1", fn: "x" })).toContain('unknown field "fn"');
+      expect(await bad({ op: "eval", fn: "1" })).toContain("--allow-eval");
+      expect(await bad({ op: "dance" })).toContain("op must be one of");
       expect(h.log.runs).toHaveLength(1);
     } finally {
       await h.handler.close();
     }
+  });
+
+  test("a session is opened with what the call says, and nothing it does not", async () => {
+    const h = harness();
+    const open = { url: "https://a.test/", allow: ["*"] };
+    const nine = Array.from({ length: 9 }, (_, i) => `e${i}`);
+    for (const extensionIds of [nine, [7], "e1"])
+      expect(h.err(await h.call("browser_open", { ...open, extensionIds })).code).toBe("invalid_arguments");
+    expect(h.log.opens).toHaveLength(0);
+    const asked = { enablePdfViewer: false, extensionIds: ["ext-a", "ext-b"], ttlMs: 60_000 };
+    h.meta(await h.call("browser_open", { ...open, ...asked, readOnly: true, stripResources: true }));
+    h.meta(await h.call("browser_open", open));
+    expect(h.log.opens).toMatchObject([
+      {
+        ...{ allow: ["*"], enableDownloads: true, ...asked },
+        egressPolicy: { readOnly: true, stripResourceTypes: ["image", "media", "font"] },
+      },
+      { enableDownloads: true },
+    ]);
+    expect(h.log.opens[1]?.enablePdfViewer).toBeUndefined();
+    await h.handler.close();
   });
 
   test("step schema documents every op and hides eval unless --allow-eval", async () => {

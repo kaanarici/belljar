@@ -8,13 +8,14 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { RenderProfile } from "@belljar/contracts";
+import { isProcessAlive } from "@belljar/contracts";
 import { type CdpTransport, QuietCdpClient, QuietCdpViolationError } from "../src/cdp.ts";
 import { buildChromeArgs } from "../src/chrome.ts";
 import { buildCleanChromeUserAgent } from "../src/chrome-identity-args.ts";
 import { generateChromeBrandList } from "../src/identity.ts";
 import { LocalLeaseProvider } from "../src/local-provider.ts";
 import { PAGE_FACTS } from "../src/page-reads.ts";
-import { isProcessAlive } from "../src/process-group.ts";
+
 import { FakeChrome, until } from "./fake-chrome.ts";
 
 describe("Quiet CDP & Identity invariants", () => {

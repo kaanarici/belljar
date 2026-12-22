@@ -17,13 +17,12 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExfilAttemptEvent, RenderProfile } from "@belljar/contracts";
-import { ExtensionValidationError, zip } from "@belljar/contracts";
+import { ExtensionValidationError, isProcessAlive, zip } from "@belljar/contracts";
 import { buildChromeArgs, type ChromeOptions } from "../src/chrome.ts";
 import { assertSafeChromeExtraArgs, ChromeArgRejectedError } from "../src/chrome-args-policy.ts";
 import { SecretVault } from "../src/egress.ts";
 import { packExtensionDir, stageExtension } from "../src/extensions.ts";
 import { LocalLeaseProvider } from "../src/local-provider.ts";
-import { isProcessAlive } from "../src/process-group.ts";
 
 const FLAG = "--enable-unsafe-extension-debugging";
 const base: ChromeOptions = {

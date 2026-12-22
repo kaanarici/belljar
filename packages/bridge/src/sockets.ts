@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // CDP WebSockets. Commands start as fast as the client reads their answers, never as fast as it sends them.
-import { debuglog } from "node:util";
-import { BoundedSocket, record, WIRE_LIMITS } from "@belljar/contracts";
+import { BoundedSocket, ignored, record, WIRE_LIMITS } from "@belljar/contracts";
 import type { WebSocketHandler } from "bun";
 import type { CdpGateway } from "./gateway.ts";
 
-const log = (error: unknown) => debuglog("belljar")("cdp socket: %s", String(error));
+const log = ignored("cdp socket");
 
 export interface SocketData {
   readonly gateway: CdpGateway;

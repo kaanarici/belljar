@@ -29,12 +29,17 @@ const seen = (url: string, blockedReason?: string, status = blockedReason ? 403 
 });
 const BACKGROUND = seen("https://accounts.google.com/x", "origin_not_allowed");
 
-/** Goes to `url`; meanwhile the proxy sees `receipts`, and Chrome gives up with `errorText`. */
+interface Meanwhile {
+  readonly redirectsTo?: string;
+  readonly hasProxy?: boolean;
+  readonly status?: number;
+}
+/** Goes to `url`; meanwhile the proxy sees `receipts`, and Chrome gives up with `errorText`, or shows a page. */
 async function fail(
   url: string,
   errorText: string,
   receipts: NetworkReceipt[],
-  { redirectsTo, hasProxy, ...policy }: { redirectsTo?: string; hasProxy?: boolean } & EgressPolicy = {},
+  { redirectsTo, hasProxy, status, ...policy }: Meanwhile & EgressPolicy = {},
 ) {
   let tell: (receipt: NetworkReceipt) => void = () => {};
   const chrome: FakeChrome = new FakeChrome({
@@ -43,6 +48,7 @@ async function fail(
       page.start();
       if (redirectsTo) chrome.request("doc", redirectsTo, { type: "Document" }).start();
       receipts.forEach(tell);
+      if (status) chrome.request("doc", url, { type: "Document", status }).answer();
       return { frameId: "f-1", errorText };
     },
   });
@@ -55,7 +61,8 @@ async function fail(
   };
   const egressPolicy = { allowLoopbackOrigins: [SITE, SECURE], ...policy };
   const control = await chrome.control({ broker: broker as never, egressPolicy });
-  const { receipt } = await control.navigate(url);
+  chrome.page = () => url;
+  const { receipt } = await control.navigate(url, { waitUntil: "commit" });
   await control.close();
   return [receipt.outcome, receipt.refusalReason ?? receipt.detail];
 }
@@ -111,10 +118,34 @@ describe("a page that did not load", () => {
     ] as const)
       expect(await fail(`${SITE}/page`, RESET, [seen(`${SITE}/page`, reason, status)])).toEqual([
         "source_blocked",
-        RESET,
+        `${RESET}: ${reason}`,
       ]);
     const refused = seen(SECURE, "connect ECONNREFUSED", 502);
-    expect(await fail(`${SECURE}/page`, NO_TUNNEL, [refused])).toEqual(["source_blocked", NO_TUNNEL]);
+    expect(await fail(`${SECURE}/page`, NO_TUNNEL, [refused])).toEqual([
+      "source_blocked",
+      `${NO_TUNNEL}: connect ECONNREFUSED`,
+    ]);
+  });
+
+  test("a page that the proxy wrote itself is not the site's", async () => {
+    const page = `${SITE}/page`;
+    const wrote = (reason?: string, status = 502, origin = page) =>
+      fail(page, "", [seen(origin, reason, status)], { status });
+    expect(await wrote("connect ECONNREFUSED")).toEqual([
+      "source_blocked",
+      "upstream_error: connect ECONNREFUSED",
+    ]);
+    expect(await wrote("upstream_proxy_auth_failed")).toEqual([
+      "action_failed",
+      "upstream_proxy_failed: upstream_proxy_auth_failed (upstream_error)",
+    ]);
+    expect(await wrote("ssrf_private_ip_blocked", 403)).toEqual([
+      "egress_refused",
+      "ssrf_private_ip_blocked",
+    ]);
+    // A site may well answer so itself, while something else fails.
+    expect(await wrote(undefined)).toEqual(["ok", undefined]);
+    expect(await wrote("connect ECONNREFUSED", 502, "https://ads.test/x")).toEqual(["ok", undefined]);
   });
 
   test("a page that sends itself elsewhere while it loads is refused, unless that is allowed", async () => {

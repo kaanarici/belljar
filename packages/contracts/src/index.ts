@@ -22,6 +22,7 @@ export * from "./lease-decoder.ts";
 export * from "./op-error.ts";
 export * from "./page-ops.ts";
 export * from "./pdf-types.ts";
+export * from "./process.ts";
 export * from "./proxy.ts";
 export * from "./refusals.ts";
 export * from "./relay.ts";

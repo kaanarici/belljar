@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { expect, spyOn, test } from "bun:test";
 import { existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isProcessAlive } from "@belljar/contracts";
 import { launchChrome } from "../src/chrome.ts";
 import { inspectChromeBinary } from "../src/chrome-binary.ts";
-import { isProcessAlive } from "../src/process-group.ts";
 
 test("a Chrome that takes two seconds to die is still confirmed gone", async () => {
   const profiles = () => readdirSync(tmpdir()).filter((name) => name.startsWith("belljar-profile-"));
