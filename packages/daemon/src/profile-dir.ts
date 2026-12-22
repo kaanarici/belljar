@@ -80,8 +80,8 @@ function readKey(keyFile: string): Uint8Array | null {
       }
       const key = parseKey(readFileSync(keyFile));
       if (key) return key;
-      const age = Date.now() - statSync(keyFile).mtimeMs;
-      if (age < 0 || age > KEY_WRITE_MS)
+      // Either way: the file's time is finer than the clock's, so a new one can seem to be from just ahead.
+      if (Math.abs(Date.now() - statSync(keyFile).mtimeMs) > KEY_WRITE_MS)
         throw new ProfileStoreError(
           "key_damaged",
           `Invalid profile master key file ${keyFile}: expected 32 raw bytes, 64 hex chars, or 32-byte base64. Restore it from a copy.`,
