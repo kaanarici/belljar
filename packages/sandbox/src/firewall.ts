@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // The kernel's rules for one machine with a network card, in the language of `nft`. Private addresses are never
 // reachable, others only once the name server has allowed them, and all of it only while the machine has a lease.
+// It has an IPv4 address only, and no rule lets anything else pass.
 import type { Slot } from "./slots.ts";
 import type { TunnelServer } from "./tunnel.ts";
 
-const PRIVATE_V4 = [
+const PRIVATE = [
   "0.0.0.0/8",
   "10.0.0.0/8",
   "100.64.0.0/10",
@@ -17,31 +18,14 @@ const PRIVATE_V4 = [
   "224.0.0.0/4",
   "240.0.0.0/4",
 ].join(", ");
-const PRIVATE_V6 = [
-  "::1",
-  "::/128",
-  "::ffff:0:0/96",
-  "fc00::/7",
-  "fe80::/10",
-  "fec0::/10",
-  "ff00::/8",
-  "64:ff9b::/96",
-  "64:ff9b:1::/48",
-  "2002::/16",
-  "2001::/32",
-].join(", ");
 
 /** Inside the machine's network namespace. `out` leads on from there: to the host, or into a tunnel. */
 export const machineRules = (
   { machineTable, tap, inner, guestIp, gatewayIp, hostIp }: Slot,
   out: string,
 ) => `table inet ${machineTable} {
-  set allowed_v4 {
+  set allowed {
     type ipv4_addr
-    flags timeout
-  }
-  set allowed_v6 {
-    type ipv6_addr
     flags timeout
   }
 
@@ -73,12 +57,9 @@ export const machineRules = (
     iifname "${tap}" oifname "${inner}" ip saddr ${guestIp} ip daddr ${hostIp} tcp dport 53 accept
     udp dport { 53, 853 } drop
     tcp dport { 53, 853 } drop
-    ip daddr { ${PRIVATE_V4} } counter drop
-    ip6 daddr { ${PRIVATE_V6} } counter drop
-    iifname "${tap}" oifname "${out}" ip saddr ${guestIp} ip daddr @allowed_v4 tcp dport { 80, 443 } accept
-    iifname "${tap}" oifname "${out}" ip saddr ${guestIp} ip daddr @allowed_v4 udp dport 443 accept
-    iifname "${tap}" oifname "${out}" ip6 daddr @allowed_v6 tcp dport { 80, 443 } accept
-    iifname "${tap}" oifname "${out}" ip6 daddr @allowed_v6 udp dport 443 accept
+    ip daddr { ${PRIVATE} } counter drop
+    iifname "${tap}" oifname "${out}" ip saddr ${guestIp} ip daddr @allowed tcp dport { 80, 443 } accept
+    iifname "${tap}" oifname "${out}" ip saddr ${guestIp} ip daddr @allowed udp dport 443 accept
   }
 
   chain postrouting {
@@ -117,8 +98,7 @@ export function hostRules({ hostTable, outer, innerIp, hostIp }: Slot, server?: 
     ${
       server
         ? accepted
-        : `iifname "${outer}" ip daddr { ${PRIVATE_V4} } drop
-    iifname "${outer}" ip6 daddr { ${PRIVATE_V6} } drop
+        : `iifname "${outer}" ip daddr { ${PRIVATE} } drop
     ${from} accept`
     }
     ${to} ${server ? `ip saddr ${server.ip} ` : ""}ct state established,related accept
@@ -169,20 +149,11 @@ export function markedRules(filter: string, { netns }: Slot): string[] {
 }
 
 /** Lets these addresses through for a while. */
-export function allowRules({ machineTable }: Slot, addresses: readonly string[], ttlSeconds: number): string {
-  const [v4, v6] = [false, true].map((isV6) => addresses.filter((address) => address.includes(":") === isV6));
-  return Object.entries({ allowed_v4: v4, allowed_v6: v6 })
-    .filter(([, some]) => some?.length)
-    .map(([set, some = []]) => {
-      const elements = some.map((address) => `${address} timeout ${ttlSeconds}s`).join(", ");
-      return `add element inet ${machineTable} ${set} { ${elements} }\n`;
-    })
-    .join("");
-}
+export const allowRules = ({ machineTable }: Slot, addresses: readonly string[], ttlSeconds: number) =>
+  `add element inet ${machineTable} allowed { ${addresses.map((one) => `${one} timeout ${ttlSeconds}s`).join(", ")} }\n`;
 
 export const openRules = ({ machineTable }: Slot) => `flush chain inet ${machineTable} seal_gate\n`;
 export const shutRules = ({ machineTable }: Slot) => `flush chain inet ${machineTable} seal_gate
 add rule inet ${machineTable} seal_gate counter drop
-flush set inet ${machineTable} allowed_v4
-flush set inet ${machineTable} allowed_v6
+flush set inet ${machineTable} allowed
 `;

@@ -110,13 +110,14 @@ test.if(image !== "")(
     await using provider = machines({ egressTransport: "netns_tap", netnsTap: { upstreamDns } });
     const lease = provider.acquire(spec({ egressPolicy: { allowPublicInternet: true } }));
     const { control } = await lease.ready;
-    const { receipt } = await control.navigate("http://site.test/");
-    expect(receipt).toMatchObject({ outcome: "ok", url: "http://site.test/" });
-    expect(await control.queryText("body")).toBe("site for 1.2.3.1");
-    for (const url of ["http://inside.test/", "http://10.201.0.1/", "http://169.254.169.254/"]) {
-      const { receipt } = await control.navigate(url, { timeoutMs: 5_000 });
-      expect([url, receipt.outcome]).not.toEqual([url, "ok"]);
-    }
+    // Asked from inside: this host knows no `site.test`, and `navigate` looks a name up here first.
+    const ask = (url: string) =>
+      control.evaluateIsolated<string>(
+        `fetch("${url}", { signal: AbortSignal.timeout(3000) }).then((it) => it.text(), () => "failed")`,
+      );
+    expect(await ask("http://site.test/")).toBe("site for 1.2.3.1");
+    for (const url of ["http://inside.test/", "http://10.201.0.1/", "http://169.254.169.254/"])
+      expect([url, await ask(url)]).toEqual([url, "failed"]);
     await lease.end("completed");
     expect(await left()).toEqual([]);
   },

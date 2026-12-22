@@ -118,15 +118,20 @@ describe("a page that did not load", () => {
   });
 
   test("a page that sends itself elsewhere while it loads is refused, unless that is allowed", async () => {
-    const goTo = async (policy: EgressPolicy) => {
+    const goTo = async (from: string, to: string, policy: EgressPolicy = {}) => {
       const chrome = new FakeChrome({ "Page.navigate": { frameId: "f-1" } });
-      chrome.page = () => `${SECURE}/landing`;
-      const egressPolicy = { allowLoopbackOrigins: [SITE, SECURE], ...policy };
+      chrome.page = () => to;
+      const egressPolicy = { allowLoopbackOrigins: [SITE, SECURE, "http://127.0.0.1"], ...policy };
       const control = await chrome.control({ egressPolicy });
-      const { receipt } = await control.navigate(SITE, { waitUntil: "commit" });
+      const { receipt } = await control.navigate(from, { waitUntil: "commit" });
       return receipt.refusalReason ?? receipt.outcome;
     };
-    expect(await goTo({})).toBe("offsite_redirect_blocked");
-    expect(await goTo({ followOffsiteRedirects: true })).toBe("ok");
+    expect(await goTo(SITE, `${SECURE}/landing`)).toBe("offsite_redirect_blocked");
+    expect(await goTo(SITE, `${SECURE}/landing`, { followOffsiteRedirects: true })).toBe("ok");
+    // Chrome tries HTTPS first by itself. That is still the site that was asked for.
+    expect(await goTo("http://127.0.0.1", "https://127.0.0.1/")).toBe("ok");
+    expect(await goTo(SECURE, SECURE.replace("https", "http"))).toBe("offsite_redirect_blocked");
+    // It also shows pages of its own, for example instead of a site without HTTPS.
+    expect(await goTo(SITE, "chrome-error://chromewebdata/")).toBe("source_blocked");
   });
 });

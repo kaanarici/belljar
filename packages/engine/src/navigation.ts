@@ -107,8 +107,15 @@ async function go(
     if (tab.refusedRedirect) return refused(tab.refusedRedirect);
     const finalUrl = await worlds.evaluate<string>(tab, "location.href");
     const { origin } = parseTargetUrl(finalUrl) ?? asked;
-    if (!egressPolicy.followOffsiteRedirects && origin !== asked.origin)
+    // Chrome itself goes to the HTTPS side of a site first.
+    const own = [asked.origin, asked.origin.replace(/^http:/, "https:")];
+    if (!egressPolicy.followOffsiteRedirects && !own.includes(origin))
       return refused("offsite_redirect_blocked");
+    if (finalUrl.startsWith("chrome-error:")) {
+      const why = log.receipts.since(cursor).items.findLast(({ blockedReason }) => blockedReason);
+      const detail = ["browser error page", why?.blockedReason].filter(Boolean).join(": ");
+      return { finalUrl, outcome: "source_blocked", detail };
+    }
     const isBlocked = tab.status === 403 || tab.status === 429;
     return { finalUrl, httpStatus: tab.status, outcome: isBlocked ? "source_blocked" : "ok" };
   } catch (error) {

@@ -6,14 +6,14 @@ import { type EgressPolicy, ipBytes, isPrivateOrReservedIp } from "@belljar/cont
 import { evaluateTargetPolicy, ignored, parseTargetUrl } from "@belljar/engine/internal";
 
 const HEAD_BYTES = 12;
-const [A, AAAA, IN] = [1, 28, 1];
+const [A, IN] = [1, 1];
 const [OK, MALFORMED, FAILED, NO_SUCH_NAME, NOT_IMPLEMENTED, REFUSED] = [0, 1, 2, 3, 4, 5];
 const MIN_TTL_S = 30;
 const MAX_TTL_S = 300;
 const NAME = /^(?:[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?(?:\.(?!$)|$))+$/;
 const NOT_PUBLIC = /(?:^|\.)(?:localhost|local|internal|localdomain|home\.arpa|\d+|0x[0-9a-f]*)$/;
 
-export type DnsResolver = Pick<typeof dns, "resolve4" | "resolve6">;
+export type DnsResolver = Pick<typeof dns, "resolve4">;
 
 interface Question {
   readonly name: string;
@@ -58,7 +58,7 @@ function reply(
     const record = Buffer.alloc(12);
     // The name is the one in the question.
     record.writeUInt16BE(0xc000 | HEAD_BYTES, 0);
-    record.writeUInt16BE(address.length === 4 ? A : AAAA, 2);
+    record.writeUInt16BE(A, 2);
     record.writeUInt16BE(IN, 4);
     record.writeUInt32BE(ttl, 6);
     record.writeUInt16BE(address.length, 10);
@@ -122,12 +122,11 @@ export class DnsPolicyProxy {
     const { policy } = this;
     if (query.readUInt16BE(2) & 0x7800) return reply(query, NOT_IMPLEMENTED, end);
     if (!policy || classCode !== IN || !isAllowed(name, policy)) return reply(query, REFUSED, end);
-    // There is nothing else to know about it. Chrome asks for more, and goes on without.
-    if (type !== A && type !== AAAA) return reply(query, OK, end);
+    // There is nothing else to know about it. The machine has no IPv6, and Chrome goes on without the rest.
+    if (type !== A) return reply(query, OK, end);
     const { resolver = dns, allow } = this.options;
     try {
-      const withTtl = { ttl: true } as const;
-      const found = await (type === A ? resolver.resolve4(name, withTtl) : resolver.resolve6(name, withTtl));
+      const found = await resolver.resolve4(name, { ttl: true });
       if (!found.length) return reply(query, OK, end);
       const usable = found.filter(({ address }) => !isPrivateOrReservedIp(address));
       if (!usable.length || !this.policy) return reply(query, REFUSED, end);

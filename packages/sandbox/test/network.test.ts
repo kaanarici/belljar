@@ -59,28 +59,26 @@ function read(answer: Buffer | undefined, asked: Buffer) {
   return addresses;
 }
 
-const RECORDS: Record<string, { 4?: string[]; 6?: string[]; code?: string }> = {
-  "public.example.com": { 4: ["93.184.216.34"], 6: ["2606:2800:220:1:248:1893:25c8:1946"] },
-  "example.com": { 4: ["93.184.216.34"] },
-  "mixed.example.com": { 4: ["127.0.0.1", "169.254.169.254", "1.1.1.1"] },
-  "loopback.example.com": { 4: ["127.0.0.1"] },
-  "metadata.example.com": { 4: ["169.254.169.254"] },
-  "inside.example.com": { 4: ["10.0.0.1"], 6: ["fc00::1"] },
-  "nat64.example.com": { 6: ["64:ff9b::a9fe:a9fe"] },
-  "empty.example.com": { code: "ENODATA" },
-  "missing.example.com": { code: "ENOTFOUND" },
-  "broken.example.com": { code: "ESERVFAIL" },
-  "other.org": { 4: ["1.0.0.1"] },
+/** Addresses, or how looking the name up fails. */
+const RECORDS: Record<string, string[] | string> = {
+  "public.example.com": ["93.184.216.34"],
+  "example.com": ["93.184.216.34"],
+  "mixed.example.com": ["127.0.0.1", "169.254.169.254", "1.1.1.1"],
+  "loopback.example.com": ["127.0.0.1"],
+  "metadata.example.com": ["169.254.169.254"],
+  "inside.example.com": ["10.0.0.1"],
+  "empty.example.com": "ENODATA",
+  "missing.example.com": "ENOTFOUND",
+  "broken.example.com": "ESERVFAIL",
+  "other.org": ["1.0.0.1"],
 };
-const look = (family: 4 | 6, ttl: number) => async (name: string) => {
-  const { [family]: addresses = [], code } = RECORDS[name] ?? { code: "ENOTFOUND" };
-  if (code) throw Object.assign(new Error(name), { code });
-  return addresses.map((address) => ({ address, ttl }));
+const look = (ttl: number) => async (name: string) => {
+  const found = RECORDS[name] ?? "ENOTFOUND";
+  if (typeof found === "string") throw Object.assign(new Error(name), { code: found });
+  return found.map((address) => ({ address, ttl }));
 };
 const resolver = (ttl = 90) =>
-  ({ resolve4: look(4, ttl), resolve6: look(6, ttl) }) as unknown as NonNullable<
-    DnsPolicyProxyOptions["resolver"]
-  >;
+  ({ resolve4: look(ttl) }) as unknown as NonNullable<DnsPolicyProxyOptions["resolver"]>;
 
 function names(policy?: EgressPolicy, options: Partial<DnsPolicyProxyOptions> = {}) {
   const allowed: string[] = [];
@@ -151,14 +149,8 @@ describe("names", () => {
 
   test("that lead to a private address lead nowhere", async () => {
     const { ask, allowed } = names(open);
-    for (const [name, type] of [
-      ["loopback.example.com", A],
-      ["metadata.example.com", A],
-      ["inside.example.com", A],
-      ["inside.example.com", AAAA],
-      ["nat64.example.com", AAAA],
-    ] as const)
-      expect([name, await ask(name, type)]).toEqual([name, "refused"]);
+    for (const name of ["loopback.example.com", "metadata.example.com", "inside.example.com"])
+      expect([name, await ask(name)]).toEqual([name, "refused"]);
     expect(allowed).toEqual([]);
     expect(await ask("mixed.example.com")).toEqual(["1.1.1.1 90s"]);
     expect(allowed).toEqual(["1.1.1.1"]);
@@ -174,8 +166,6 @@ describe("names", () => {
     expect(await ask("public.example.com")).toEqual(["93.184.216.34 90s"]);
     steps.push("told");
     expect(steps).toEqual(["allowed 93.184.216.34 for 90s", "told"]);
-    const v6 = "2606280002200001024818932" + "5c81946";
-    expect(await ask("public.example.com", AAAA)).toEqual([`${v6} 90s`]);
     const failing = names(open, { allow: () => Promise.reject(new Error("nft")) });
     expect(await failing.ask("public.example.com")).toBe("failed");
   });
@@ -196,6 +186,8 @@ describe("names", () => {
     expect(await ask("missing.example.com")).toBe("no such name");
     expect(await ask("empty.example.com")).toBe("ok");
     expect(await ask("broken.example.com")).toBe("failed");
+    // The machine has no use for them.
+    expect(await ask("example.com", AAAA)).toBe("ok");
     expect(await ask("example.com", HTTPS)).toBe("ok");
     expect(await ask("example.com", A, { classCode: 3 })).toBe("refused");
     expect(await ask("example.com", A, { flags: 0x2000 })).toBe("not implemented");
@@ -228,7 +220,7 @@ describe("names", () => {
         ...resolver(),
         resolve4: (async (name: string) => {
           await gates[0].promise;
-          return look(4, 90)(name);
+          return look(90)(name);
         }) as never,
       },
     });

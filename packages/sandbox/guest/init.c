@@ -476,7 +476,13 @@ static bool configure_netns_tap_eth0(const char *guest_ip, const char *gw_ip, in
         return false;
     }
 
-    /* 4. Bring eth0 UP */
+    /* 4. Bring eth0 UP, without IPv6: nothing outside has such an address for it, and Chrome drops what it is
+     *    loading when the kernel gives it one of its own a second or two later (ERR_NETWORK_CHANGED). */
+    int ipv6_off = open("/proc/sys/net/ipv6/conf/eth0/disable_ipv6", O_WRONLY | O_CLOEXEC);
+    if (ipv6_off >= 0) {
+        if (write(ipv6_off, "1", 1) != 1) fprintf(stderr, "belljar-init: IPv6 stays on: errno=%d\n", errno);
+        close(ipv6_off);
+    }
     memset(&ifr, 0, sizeof(ifr));
     copy_cstr(ifr.ifr_name, sizeof(ifr.ifr_name), "eth0");
     if (ioctl(fd, SIOCGIFFLAGS, &ifr) != 0) {
