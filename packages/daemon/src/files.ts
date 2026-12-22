@@ -113,7 +113,7 @@ export async function archiveLease(
 ): Promise<void> {
   const attempt = (what: string, work: Promise<unknown>) =>
     work.catch((error: unknown) => log(`archive: ${lease.leaseId}: ${what} was not kept: ${error}`));
-  await attempt("the running trace", runtime.tracer.stopActive());
+  if (runtime.tracer.active) await attempt("the running trace", runtime.stopTraceRecording());
   for (const trace of runtime.tracer.finished) await attempt("a trace", archiveTrace(store, lease, trace));
   const prefix = artifactKeys.archive(lease.principalId, lease.leaseId, "downloads");
   let room = MAX_LEASE_UPLOAD_TOTAL_BYTES;

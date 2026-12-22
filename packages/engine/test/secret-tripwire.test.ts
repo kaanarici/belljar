@@ -240,11 +240,9 @@ describe("HostEgressBroker exfiltration tripwire", () => {
   beforeAll(async () => {
     allowed = await upstream();
     evil = await upstream();
-    broker = await HostEgressBroker.start({
-      secretVault: vaultFor(allowed.origin),
-      onExfilAttempt: (event) => events.push(event),
-    });
-    broker.bind("lease-secret", 1, { allowLoopbackOrigins: [allowed.origin, evil.origin] });
+    broker = await HostEgressBroker.start({ onExfilAttempt: (event) => events.push(event) });
+    const policy = { allowLoopbackOrigins: [allowed.origin, evil.origin] };
+    broker.bind("lease-secret", 1, policy, undefined, vaultFor(allowed.origin));
   });
 
   afterAll(async () => {

@@ -19,7 +19,6 @@ function formatFetchResult(result: RemoteFetchReply): ToolResult {
     truncated: result.truncated,
     durationMs: result.durationMs,
     redirectCount: result.redirectCount,
-    ...opt("policyName", result.policyName),
     ...opt("egressMeteringStats", result.egressMeteringStats),
     contentChars: result.content.length,
   };
@@ -108,7 +107,6 @@ export function fetchTool(reg: McpRegistry.SessionRegistry): ToolDef {
       }
       const allowedOrigins = [...allow.allowedOrigins, ...(allow.allowPublicInternet ? ["*"] : [])];
       const result = await fetchPage(url, {
-        useEgressBroker: true,
         format,
         ...(allowedOrigins.length > 0 ? { allowedOrigins } : {}),
         ...(allow.allowLoopbackOrigins.length > 0

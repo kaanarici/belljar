@@ -348,7 +348,6 @@ export class BrowserSlots {
       ...(this.upstreamProxy ? { upstreamProxy: this.upstreamProxy } : {}),
       ...(this.fallbackUpstreamProxies ? { fallbackUpstreamProxies: this.fallbackUpstreamProxies } : {}),
       ...(this.caBundlePem ? { caBundlePem: this.caBundlePem } : {}),
-      ...(this.secretVault ? { secretVault: this.secretVault } : {}),
       ...(this.onExfilAttempt ? { onExfilAttempt: this.onExfilAttempt } : {}),
     });
     if (options.signal?.aborted || startupDeadline <= Date.now()) {

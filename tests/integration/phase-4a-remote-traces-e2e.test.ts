@@ -21,7 +21,6 @@ import { startRouter } from "@belljar/fleet";
 import {
   compileTrace,
   createBrowser,
-  createHermeticReplayer,
   parseAndVerifyTrace,
   RemoteHttpError,
   runCompiledWorkflow,
@@ -225,7 +224,6 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
       expect(downloaded.ndjson).toBe(signed.ndjson);
       expect(downloaded.publicKeyPem).toBe(signed.publicKeyPem);
       expect(downloaded.keyPinned).toBe(false);
-      expect(downloaded.bodySha256).toBe(signed.sha256);
       if (process.platform !== "win32") expect(statSync(savedPath).mode & 0o777).toBe(0o600);
       writeFileSync(pubKeyPath, downloaded.publicKeyPem, { mode: 0o600 });
 
@@ -245,15 +243,7 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
       // Compile & hermetic replay (zero network hits!).
       const verified = parseAndVerifyTrace(downloaded.ndjson, downloaded.publicKeyPem);
       const compiled = compileTrace(verified);
-      const hitsBeforeHermetic = app.apiHits;
-      const hermetic = createHermeticReplayer(verified);
-      const httpSteps = compiled.steps.filter((s) => s.kind === "http_replay");
-      expect(httpSteps.length).toBeGreaterThanOrEqual(1);
-      for (const step of httpSteps) {
-        const res = hermetic.fetchRecorded(step.method, step.url);
-        expect(res.status).toBe(200);
-      }
-      expect(app.apiHits).toBe(hitsBeforeHermetic);
+      expect(compiled.steps.some(({ kind }) => kind === "http_replay")).toBe(true);
 
       // Live compiled replay on a fresh remote session (for non-secret steps, without secret auth).
       const replayTraceRec = await browserA.open({
@@ -277,7 +267,7 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
         await replayTraceRec.close("completed");
       }
 
-      // CLI `trace compile` refuses unpinned by default, succeeds with `--public-key`, and `replay --hermetic` passes.
+      // CLI `trace compile` refuses unpinned by default, succeeds with `--public-key`.
       const compiledTsOut = join(workDir, "compiled-workflow.ts");
       expect(await runTraceCommand(["compile", savedPath, "--out", compiledTsOut, "--json"])).toBe(1);
       expect(
@@ -292,9 +282,6 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
         ]),
       ).toBe(0);
       expect(readFileSync(compiledTsOut, "utf8")).toContain("export function runCompiledTrace");
-      expect(
-        await runTraceCommand(["replay", savedPath, "--public-key", pubKeyPath, "--hermetic", "--json"]),
-      ).toBe(0);
 
       // Remote `belljar view` source resolver fetches & verifies archived trace; omitting outPath stays under NAME_MAX.
       const viewSource = await resolveViewTraceSource(`${routerHandle}:order-flow-1`, {
@@ -409,38 +396,19 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
       const unpinnedReply = await call(55, "browser_trace_replay", {
         sessionId,
         traceId: autoTraceId,
-        mode: "hermetic",
       });
       expect(unpinnedReply.isError).toBe(true);
       expect(unpinnedReply.content[0]?.text).toContain("unpinned_trace_key");
-
-      // Deterministic zero-LLM hermetic replay by traceId with pinned publicKeyPath.
-      const hitsBefore = app.apiHits;
-      const hermeticReply = await call(6, "browser_trace_replay", {
-        sessionId,
-        traceId: autoTraceId,
-        publicKeyPath: "mcp-trace-1.pub.pem",
-        mode: "hermetic",
-      });
-      expect(hermeticReply.isError).toBeUndefined();
-      expect(JSON.parse(hermeticReply.content[0]?.text ?? "{}")).toMatchObject({
-        ok: true,
-        mode: "hermetic",
-        traceId: autoTraceId,
-      });
-      expect(app.apiHits).toBe(hitsBefore);
 
       // Compiled replay on live Chrome session by traceId with pinned publicKeyPath.
       const compiledReply = await call(7, "browser_trace_replay", {
         sessionId,
         traceId: autoTraceId,
         publicKeyPath: "mcp-trace-1.pub.pem",
-        mode: "compiled",
       });
       expect(compiledReply.isError).toBeUndefined();
       expect(JSON.parse(compiledReply.content[0]?.text ?? "{}")).toMatchObject({
         ok: true,
-        mode: "compiled",
         traceId: autoTraceId,
       });
 

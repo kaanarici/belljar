@@ -6,13 +6,14 @@ import { HTTP_V1_ROUTES, WIRE_LIMITS, type WireErrorCode } from "./http-types.ts
 import { isLoopbackHost } from "./ip.ts";
 import { canonicalWireJson } from "./router-assertion.ts";
 import { exactHttpOrigin } from "./secrets.ts";
+import type { JsonSchemaSummary } from "./session-state.ts";
 import {
+  bool,
   type Check,
   type DecodeResult,
   decode,
   dict,
   int,
-  isPlainObject,
   list,
   map,
   object,
@@ -20,12 +21,6 @@ import {
   refuse,
   text,
 } from "./shape.ts";
-
-/** Structurally identical to the runtime's `JsonShapeDescriptor`. */
-export type GraduatedReadJsonShape =
-  | { readonly type: "null" | "boolean" | "number" | "string" | "unknown" }
-  | { readonly type: "array"; readonly items: GraduatedReadJsonShape }
-  | { readonly type: "object"; readonly properties: Readonly<Record<string, GraduatedReadJsonShape>> };
 
 /** Checks on the parsed JSON body; at least one is required, since a 200 alone proves nothing. */
 export type GraduatedReadPredicate = Readonly<{
@@ -67,7 +62,7 @@ export type GraduatedReadStep = Readonly<{
   urlTemplate: string;
   origin: string;
   expectedStatus: number;
-  expectedSchema: GraduatedReadJsonShape;
+  expectedSchema: JsonSchemaSummary;
   predicate: GraduatedReadPredicate;
   paramNames: readonly string[];
 }>;
@@ -184,19 +179,19 @@ export function templateOrigin(template: string): string | undefined {
   return url && /^https?:$/.test(url.protocol) ? url.origin : undefined;
 }
 
-const jsonShape =
-  (depth: number): Check<GraduatedReadJsonShape> =>
+const jsonSchema =
+  (depth: number): Check<JsonSchemaSummary> =>
   (raw) => {
-    if (depth > 32 || !isPlainObject(raw)) return undefined;
-    const { type, ...rest } = raw;
-    const child = jsonShape(depth + 1);
-    const nested =
-      type === "array"
-        ? object({ items: child }, { required: "all" })(rest)
-        : type === "object"
-          ? object({ properties: dict(child, Number.MAX_VALUE) }, { required: "all" })(rest)
-          : oneOf("null", "boolean", "number", "string", "unknown")(type) && object({})(rest);
-    return nested && (raw as GraduatedReadJsonShape);
+    if (depth > 32) return undefined;
+    const child = jsonSchema(depth + 1);
+    const fields = {
+      type: oneOf("object", "array", "string", "number", "boolean", "null", "mixed"),
+      properties: dict(child, Number.MAX_VALUE),
+      required: list(text(Number.MAX_VALUE, undefined, 0), Number.MAX_VALUE),
+      items: child,
+      nullable: bool,
+    };
+    return object<JsonSchemaSummary>(fields, { name: "step_schema", required: ["type"] })(raw);
   };
 
 const primitive: Check<string | number | boolean | null> = (raw) =>
@@ -263,7 +258,7 @@ const plan = map(
             urlTemplate: text(8192),
             origin: text(2048),
             expectedStatus: int(100, 599),
-            expectedSchema: jsonShape(0),
+            expectedSchema: jsonSchema(0),
             predicate,
             paramNames: list(text(64, PARAM_NAME), GRADUATED_READ_LIMITS.maxParams),
           },

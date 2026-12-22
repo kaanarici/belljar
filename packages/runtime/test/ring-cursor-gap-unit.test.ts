@@ -4,8 +4,7 @@ import * as Contracts from "@belljar/contracts";
 import type { CdpSessionBridge } from "../src/cdp-bridge.ts";
 import { executeBatch } from "../src/executor.ts";
 import { NetworkCapture } from "../src/network-capture.ts";
-import { SessionTracer } from "../src/session-tracing.ts";
-import { parseAndVerifyTrace } from "../src/trace.ts";
+import { parseAndVerifyTrace, SessionTracer } from "../src/trace.ts";
 
 const ORIGIN = "https://ring.test";
 type Handler = (params: Record<string, unknown>) => void;
@@ -243,30 +242,19 @@ describe("ring-cursor overrun gap detection (batch & session-tracing)", () => {
     const { capture, emitExchange } = makeBridgeAndCapture(bodies, { maxExchanges: 3 });
 
     const tracer = new SessionTracer(capture);
-    const handle = tracer.start(
-      { traceId: "overrun-trace" },
-      {
-        principalId: "p1",
-        startUrl: ORIGIN,
-        withTurn: (fn) => fn(),
-      },
-    );
+    tracer.start({ traceId: "overrun-trace" }, { principalId: "p1", startUrl: ORIGIN });
 
     // Emit 7 exchanges before flush in a capacity-3 ring -> 4 fall off the ring.
     for (let i = 1; i <= 7; i++) emitExchange(`r${i}`, `/api/item/${i}`);
     await capture.flushPendingBodies();
 
-    const firstFlush = tracer.flush();
-    expect(firstFlush).toEqual({ recorded: 3, dropped: 4 });
-    expect(handle.droppedExchanges).toBe(4);
-
-    // Repeated flush with no new traffic must NOT duplicate retained exchanges or re-emit the gap.
-    const secondFlush = tracer.flush();
-    expect(secondFlush).toEqual({ recorded: 0, dropped: 0 });
-
-    const signed = await handle.stop();
-    expect(signed.droppedExchanges).toBe(4);
-    const verified = parseAndVerifyTrace(signed.ndjson, signed.publicKeyPem);
+    tracer.flush();
+    expect(tracer.active?.droppedExchanges).toBe(4);
+    // A second look with no new traffic must not repeat what was recorded, or the gap.
+    tracer.flush();
+    const { file, summary } = await tracer.stop();
+    expect(summary.droppedExchanges).toBe(4);
+    const verified = parseAndVerifyTrace(new TextDecoder().decode(file), summary.publicKeyPem);
     const gaps = verified.entries.filter((e) => e.kind === "gap");
     const httpUrls = verified.entries.filter((e) => e.kind === "http").map((e) => e.url);
     expect(gaps).toHaveLength(1);
@@ -280,20 +268,17 @@ describe("ring-cursor overrun gap detection (batch & session-tracing)", () => {
       { maxExchangeBytes: 64 },
     );
     const tracer = new SessionTracer(capture);
-    const handle = tracer.start(
-      { traceId: "empty-overrun-trace" },
-      { principalId: "p1", startUrl: ORIGIN, withTurn: (fn) => fn() },
-    );
+    tracer.start({ traceId: "empty-overrun-trace" }, { principalId: "p1", startUrl: ORIGIN });
 
     emitExchange("b1", "/api/b1");
     emitExchange("b2", "/api/b2");
     await capture.flushPendingBodies();
 
-    expect(tracer.flush()).toEqual({ recorded: 0, dropped: 2 });
-    expect(tracer.flush()).toEqual({ recorded: 0, dropped: 0 });
-    const signed = await handle.stop();
-    expect(signed.droppedExchanges).toBe(2);
-    const verified = parseAndVerifyTrace(signed.ndjson, signed.publicKeyPem);
+    tracer.flush();
+    tracer.flush();
+    const { file, summary } = await tracer.stop();
+    expect(summary.droppedExchanges).toBe(2);
+    const verified = parseAndVerifyTrace(new TextDecoder().decode(file), summary.publicKeyPem);
     expect(verified.entries.filter((e) => e.kind === "gap")).toEqual([
       expect.objectContaining({ kind: "gap", reason: "http_ring_overrun", dropped: 2 }),
     ]);

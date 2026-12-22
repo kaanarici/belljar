@@ -2,22 +2,39 @@
 import type * as Contracts from "@belljar/contracts";
 import { attachSnapshotHelpers, CatalogOpError, streamWatch, toDialogPolicy } from "@belljar/contracts";
 import { AUTOMATION, buildSnapshotExpression, type WriterTicket } from "@belljar/engine/internal";
-import { exportApiSpec } from "./api-exporter.ts";
+import { exportApiSpec } from "./api-spec.ts";
 import type { ExchangeSlice } from "./captured-traffic-utils.ts";
-import { redactSecrets } from "./executor/batch.ts";
+import { redactSecrets, withExpect } from "./executor/batch.ts";
 import type { FusedSnapshotSlot } from "./executor/target.ts";
 import * as Executor from "./executor.ts";
 import { claimAutomation, trackExternalWriterAmbientReset, trackOpenedTabs } from "./handback.ts";
 import { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
 import { executeSandboxedScript } from "./script.ts";
 import { SessionResources } from "./session-resources.ts";
-import { returnSnapshotOptions, throwIfAborted, withOptionsExpect } from "./session-steps.ts";
-import { type SessionTraceHandle, type SessionTraceOptions, SessionTracer } from "./session-tracing.ts";
 import { captureSnapshot, describeSource, SnapshotTracker, scanSnapshot } from "./snapshot.ts";
 import { assertSnapshotBudget } from "./snapshot-budget.ts";
+import {
+  type FinishedTrace,
+  type SessionTraceHandle,
+  type SessionTraceOptions,
+  SessionTracer,
+  signedTrace,
+} from "./trace.ts";
 import { SessionWatchJournal } from "./watch-journal.ts";
 
 type Durable = Pick<Executor.ExecutorContext, "beforeEffect">;
+
+function throwIfAborted(signal: AbortSignal | undefined, message: string): void {
+  if (signal?.aborted) throw Object.assign(new Error(message), { code: "aborted" });
+}
+
+const returnSnapshotOptions = ({
+  returnSnapshotOptions: options,
+  returnSnapshot,
+}: Contracts.ActOptions | Contracts.BatchRunOptions): Contracts.SnapshotOptions => ({
+  ...options,
+  diff: returnSnapshot === "diff",
+});
 
 export interface RuntimeSessionOptions {
   secretVault?: Contracts.SecretResolver;
@@ -54,6 +71,12 @@ export class RuntimeSession extends SessionResources {
     return this.snapshotTracker.latestSnapshotId;
   }
 
+  /** The last snapshot, while its refs still hold. */
+  private get currentSnapshot(): Contracts.PageSnapshot | undefined {
+    const isCurrent = this.latestSnapshot?.snapshotId === this.snapshotTracker.latestSnapshotId;
+    return isCurrent ? this.latestSnapshot : undefined;
+  }
+
   private createExecutorContext(fusedSnapshot?: FusedSnapshotSlot, durable?: Durable, ticket?: WriterTicket) {
     return {
       ...durable,
@@ -65,10 +88,7 @@ export class RuntimeSession extends SessionResources {
         this.snapshotTracker.resetBaselines();
       },
       idempotencyLedger: this.idempotencyLedger,
-      getLatestSnapshot: () =>
-        this.latestSnapshot?.snapshotId === this.snapshotTracker.latestSnapshotId
-          ? this.latestSnapshot
-          : undefined,
+      getLatestSnapshot: () => this.currentSnapshot,
       uploadRoots: [...this.uploadRoots, ...(this.capture.downloads.dir ? [this.capture.downloads.dir] : [])],
       ...(this.secretVault ? { secretVault: this.secretVault } : {}),
       ...(this.principalId !== undefined ? { principalId: this.principalId } : {}),
@@ -80,20 +100,25 @@ export class RuntimeSession extends SessionResources {
   /** Records goto, snapshot, act, and anonymous JSON GETs into a signed `.belljartrace`. */
   startTraceRecording(options: SessionTraceOptions = {}): SessionTraceHandle {
     if (this.closed) throw new Error("Runtime session is closed");
-    return this.tracer.start(options, {
+    const { traceId, startedAtMs } = this.tracer.start(options, {
       principalId: this.principalId ?? this.control.flightTrace().principalId,
       startUrl: this.lastUrl || "about:blank",
-      ...(this.secretVault ? { vault: this.secretVault } : {}),
-      withTurn: (fn) => this.withTurn(fn),
+      vault: this.secretVault,
+      page: this.currentSnapshot,
     });
+    return {
+      traceId,
+      startedAtMs,
+      stop: async (privateKeyPem) => {
+        const { file, summary } = await this.stopTraceRecording(privateKeyPem, traceId);
+        return signedTrace(new TextDecoder().decode(file), summary);
+      },
+    };
   }
 
-  activeTraceRecording() {
-    return this.tracer.active;
-  }
-
-  stopActiveTraceRecording(privateKeyPem?: string) {
-    return this.tracer.stopActive(privateKeyPem);
+  /** After the actions that were asked for before it. */
+  stopTraceRecording(privateKeyPem?: string, traceId?: string): Promise<FinishedTrace> {
+    return this.withTurn(() => this.tracer.stop(privateKeyPem, traceId));
   }
 
   /** FIFO turn: starts synchronously when idle so the writer claim runs before any microtask yields. */
@@ -193,7 +218,7 @@ export class RuntimeSession extends SessionResources {
       this.lastStatus = res.status;
       this.snapshotTracker.resetBaselines();
       if (!options?.signal?.aborted) await this.capture.flushPendingBodies(200);
-      this.tracer.recorder?.recordNavigate({ url, finalUrl: res.finalUrl, status: res.status });
+      this.tracer.navigated(url, res.finalUrl, res.status);
       return res;
     });
   }
@@ -318,7 +343,7 @@ export class RuntimeSession extends SessionResources {
   private recordedSnapshot(snap: Contracts.PageSnapshot): Contracts.PageSnapshot {
     const redacted = this.redactSnapshot(snap);
     this.latestSnapshot = redacted;
-    this.tracer.recorder?.recordSnapshot(redacted);
+    this.tracer.saw(redacted);
     return redacted;
   }
 
@@ -378,7 +403,7 @@ export class RuntimeSession extends SessionResources {
       if (receipt.url) this.lastUrl = receipt.url;
       const liveStatus = this.control.getLastMainDocumentStatus?.();
       if (liveStatus !== undefined) this.lastStatus = liveStatus;
-      this.tracer.recorder?.recordAction(withOptionsExpect(step, options?.expect), receipt);
+      this.tracer.acted(withExpect(step, options?.expect), receipt);
       const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
       if (snap) receipt.snapshot = snap;
       return this.withDialogs(receipt, dialogsBefore);
@@ -401,16 +426,15 @@ export class RuntimeSession extends SessionResources {
       this.tracer.flush();
       const fused = this.fusedSnapshotSlot(options);
       const dialogsBefore = this.dialogs();
-      const onBatchStep = this.tracer.batchStepHook(
-        () => this.lastUrl,
-        (u) => {
-          this.lastUrl = u;
-        },
-      );
-      const ctx = this.createExecutorContext(fused, undefined, ticket);
+      const onBatchStep = (step: Contracts.ActionStep, done: Contracts.StepReceipt) => {
+        this.lastUrl = done.url || this.lastUrl;
+        const { effect = done.ok ? "confirmed" : "refused", evidence = {} } = done;
+        this.tracer.acted(step, { effect, evidence, url: this.lastUrl });
+        this.tracer.flush();
+      };
       const receipt = await Executor.executeBatch(this.control, this.bridge, this.capture, steps, options, {
-        ...ctx,
-        ...(onBatchStep ? { onBatchStep } : {}),
+        ...this.createExecutorContext(fused, undefined, ticket),
+        onBatchStep: this.tracer.active && onBatchStep,
       });
       if (receipt.url) this.lastUrl = receipt.url;
       const liveStatus = this.control.getLastMainDocumentStatus?.();

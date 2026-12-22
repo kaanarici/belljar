@@ -60,12 +60,9 @@ export interface BrowserFetchOptions extends FetchPageOptions {
 /** What a server decides, or cannot be sent to it. */
 const LOCAL_FETCH_ONLY = [
   "profile",
-  "policy",
-  "policyRegistry",
   "upstreamProxy",
+  "fallbackUpstreamProxies",
   "caBundlePem",
-  "broker",
-  "lookup",
 ] as const satisfies readonly (keyof BrowserFetchOptions)[];
 
 export class BelljarBrowser {

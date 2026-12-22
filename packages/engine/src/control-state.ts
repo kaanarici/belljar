@@ -2,9 +2,14 @@ import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { ControlAuthError, createEmptyResourceByteMap, TabError } from "@belljar/contracts";
 import { CdpProtocolError, type QuietCdpClient } from "./cdp.ts";
-import { MAX_RECEIPTS_PER_LEASE } from "./egress/broker-state.ts";
-import { type SecretVault, scrubHeaderValues } from "./egress/secret-vault.ts";
-import { BoundedRing, type HostEgressBroker, redactHeaders } from "./egress.ts";
+import {
+  BoundedRing,
+  type HostEgressBroker,
+  MAX_RECEIPTS_PER_LEASE,
+  redactHeaders,
+  type SecretVault,
+  scrubHeaderValues,
+} from "./egress.ts";
 import type { CoherentIdentity } from "./identity.ts";
 import * as TargetPolicy from "./target-policy.ts";
 

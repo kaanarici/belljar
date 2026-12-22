@@ -4,18 +4,12 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { decodeUpstreamProxyConfig, parsePemCertificates } from "@belljar/contracts";
 import {
-  createDefaultNavigationPolicyRegistry,
   EncryptedProfileStore,
-  type FetchDnsLookup,
   type FetchOutputFormat,
   type FetchPageOptions,
   FetchPolicyError,
   FileProfileStorage,
   fetchPage,
-  NAVIGATION_BLOCK_CATEGORIES,
-  type NavigationBlockCategory,
-  type NavigationPolicy,
-  type NavigationPolicyRegistry,
   type UpstreamProxyConfig,
 } from "@belljar/sdk";
 import { parseAllowList } from "./allow.ts";
@@ -34,13 +28,12 @@ import {
 
 const PROFILE_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const VALID_FORMATS = new Set<string>(["markdown", "text", "html", "json"]);
-const VALID_CATEGORIES = new Set<string>(NAVIGATION_BLOCK_CATEGORIES);
 
 export const FETCH_COMMAND_SPEC: CliCommandSpec = {
   name: "fetch",
   usageLine: "fetch <url> --allow <origin> [options]",
   summary:
-    "Fetch a URL directly to Markdown, plain text, HTML, or JSON without launching Chrome, enforcing SSRF guards and navigation policies.",
+    "Fetch a URL directly to Markdown, plain text, HTML, or JSON without launching Chrome, reaching only what --allow names.",
   allowPositionals: true,
   options: {
     allow: {
@@ -50,26 +43,6 @@ export const FETCH_COMMAND_SPEC: CliCommandSpec = {
       help: "Allowed egress origin (repeatable; use '*' for public internet)",
     },
     format: option("<markdown|text|html|json>", "Output format (default: markdown)"),
-    policy: option("<name>", "Named navigation policy (e.g. corp-safe, strict-read-only, no-social)"),
-    "policy-file": option("<path>", "Optional JSON file containing custom NavigationPolicy definition(s)"),
-    "block-host": {
-      type: "string",
-      multiple: true,
-      valueName: "<host>",
-      help: "Blocked host/domain with dot-boundary matching (repeatable)",
-    },
-    "block-pattern": {
-      type: "string",
-      multiple: true,
-      valueName: "<pattern>",
-      help: "Blocked URL or path wildcard pattern (repeatable)",
-    },
-    "block-category": {
-      type: "string",
-      multiple: true,
-      valueName: "<trackers|social|file_shares>",
-      help: "Built-in category block list to apply (repeatable)",
-    },
     "read-only": flag("Refuse non-GET/HEAD HTTP methods"),
     method: option("<METHOD>", "HTTP method (default: GET)"),
     profile: option("<id>", "Encrypted profile id for authenticated cookie injection"),
@@ -89,11 +62,6 @@ export const FETCH_COMMAND_SPEC: CliCommandSpec = {
     json: flag("Emit structured JSON output"),
   },
 };
-
-export interface FetchCommandDeps {
-  readonly policyRegistry?: NavigationPolicyRegistry;
-  readonly lookup?: FetchDnsLookup;
-}
 
 function resolveProfileDir(explicit: string | undefined): string {
   const configured = explicit ?? process.env.BELLJAR_PROFILE_DIR?.trim();
@@ -122,20 +90,6 @@ function parseMasterKey(raw: Buffer, keyFilePath: string): Uint8Array {
   );
 }
 
-function loadPoliciesFromFile(registry: NavigationPolicyRegistry, filePath: string): void {
-  const resolvedPath = resolve(filePath);
-  const raw = JSON.parse(readFileSync(resolvedPath, "utf8")) as unknown;
-  const entries = Array.isArray(raw) ? raw : [raw];
-  for (const entry of entries) {
-    if (!entry || typeof entry !== "object" || typeof (entry as { name?: unknown }).name !== "string") {
-      throw new Error(
-        `Invalid NavigationPolicy entry in ${resolvedPath}: expected object with string "name"`,
-      );
-    }
-    registry.register(entry as NavigationPolicy);
-  }
-}
-
 function loadCliProfileStore(profileIdRaw: string, storeDir: string, keyFile: string): EncryptedProfileStore {
   if (!PROFILE_ID_RE.test(profileIdRaw) || profileIdRaw === "." || profileIdRaw === "..") {
     throw new FetchPolicyError("fetch_failed", `Invalid --profile id "${profileIdRaw}"`);
@@ -158,7 +112,7 @@ function errorCodeFor(error: unknown): string {
   return "fetch_failed";
 }
 
-export async function runFetchCommand(argv: readonly string[], deps: FetchCommandDeps = {}): Promise<number> {
+export async function runFetchCommand(argv: readonly string[]): Promise<number> {
   const usageText = formatCommandUsage(FETCH_COMMAND_SPEC);
   const parsed = parseCommandArgs(argv, FETCH_COMMAND_SPEC.options, true, usageText);
   if (parsed.kind === "help") {
@@ -192,30 +146,11 @@ export async function runFetchCommand(argv: readonly string[], deps: FetchComman
       1,
     );
   }
-  const categoriesRaw = getStringList(parsed.values["block-category"]);
-  const categories: NavigationBlockCategory[] = [];
-  for (const cat of categoriesRaw) {
-    const norm = cat.trim();
-    if (!VALID_CATEGORIES.has(norm)) {
-      return emitError(
-        jsonOnly,
-        "bad_request",
-        `Invalid --block-category "${cat}" (expected trackers|social|file_shares)`,
-        1,
-      );
-    }
-    categories.push(norm as NavigationBlockCategory);
-  }
-
   const maxBytesCheck = parsePositiveIntOption("--max-bytes", getTrimmedString(parsed.values["max-bytes"]));
   if (!maxBytesCheck.ok) return emitError(jsonOnly, "bad_request", maxBytesCheck.error, 1);
   const timeoutCheck = parsePositiveIntOption("--timeout-ms", getTrimmedString(parsed.values["timeout-ms"]));
   if (!timeoutCheck.ok) return emitError(jsonOnly, "bad_request", timeoutCheck.error, 1);
 
-  const policyName = getTrimmedString(parsed.values.policy);
-  const policyFile = getTrimmedString(parsed.values["policy-file"]);
-  const blockedHosts = getStringList(parsed.values["block-host"]);
-  const blockedPatterns = getStringList(parsed.values["block-pattern"]);
   const method = getTrimmedString(parsed.values.method);
   const profileId = getTrimmedString(parsed.values.profile);
   const proxyRaw = getTrimmedString(parsed.values.proxy);
@@ -244,9 +179,6 @@ export async function runFetchCommand(argv: readonly string[], deps: FetchComman
       caBundlePem = readFileSync(resolvedCaPath, "utf8");
       parsePemCertificates(caBundlePem);
     }
-    const registry = deps.policyRegistry ?? createDefaultNavigationPolicyRegistry();
-    if (policyFile) loadPoliciesFromFile(registry, policyFile);
-
     const allowedOrigins = [
       ...allowCheck.value.allowedOrigins,
       ...(allowCheck.value.allowPublicInternet ? ["*"] : []),
@@ -268,10 +200,6 @@ export async function runFetchCommand(argv: readonly string[], deps: FetchComman
       ...(allowCheck.value.allowLoopbackOrigins.length > 0
         ? { allowLoopbackOrigins: allowCheck.value.allowLoopbackOrigins }
         : {}),
-      ...(policyName ? { policy: policyName, policyRegistry: registry } : {}),
-      ...(blockedHosts.length > 0 ? { blockedHosts } : {}),
-      ...(blockedPatterns.length > 0 ? { blockedPatterns } : {}),
-      ...(categories.length > 0 ? { categories } : {}),
       ...(parsed.values["read-only"] === true ? { readOnly: true } : {}),
       ...(method ? { method } : {}),
       ...(profile ? { profile } : {}),
@@ -279,7 +207,6 @@ export async function runFetchCommand(argv: readonly string[], deps: FetchComman
       ...(caBundlePem !== undefined ? { caBundlePem } : {}),
       ...(maxBytesCheck.value !== undefined ? { maxBytes: maxBytesCheck.value } : {}),
       ...(timeoutCheck.value !== undefined ? { timeoutMs: timeoutCheck.value } : {}),
-      ...(deps.lookup ? { lookup: deps.lookup } : {}),
     });
 
     emitOutput(jsonOnly, { ok: true, ...result }, result.content);

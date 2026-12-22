@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from "bun:test";
 import type { CapturedApiExchange } from "@belljar/contracts";
-import { exportApiSpec } from "../src/api-exporter.ts";
+import { exportApiSpec } from "../src/api-spec.ts";
 import { redactRecordHeaders } from "../src/network-redaction.ts";
 
 test("a header whose name says it authenticates is redacted at capture, however plain its value", () => {

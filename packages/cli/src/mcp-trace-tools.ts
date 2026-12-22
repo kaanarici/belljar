@@ -14,10 +14,8 @@ import { bool, enumStr, sessionSchema } from "./mcp-actions.ts";
 import { type OutputRoot, outputPath, rethrowExists } from "./mcp-files.ts";
 import type * as McpRegistry from "./mcp-registry.ts";
 import { opt, str, type ToolArgs, type ToolDef, ToolError, textResult } from "./mcp-tools.ts";
-import { replayTraceHermetic } from "./trace-command.ts";
 
 const TRACE_ACTIONS = ["start", "stop", "list", "download"] as const;
-const REPLAY_MODES = ["compiled", "hermetic"] as const;
 const MAX_PUBLIC_KEY_BYTES = 64 * 1024;
 const activeTraces = new WeakMap<BrowserSession, SessionTraceHandle>();
 
@@ -114,7 +112,6 @@ async function runTraceAction(session: BrowserSession, args: ToolArgs, outRoot: 
       ok: true,
       traceId: signed.traceId,
       sha256: sha256Hex(bytes),
-      bodySha256: signed.sha256,
       entryCount: signed.entryCount,
       bytes: bytes.byteLength,
       publicKeyPem: signed.publicKeyPem,
@@ -134,7 +131,6 @@ async function runTraceAction(session: BrowserSession, args: ToolArgs, outRoot: 
       ok: true,
       traceId: dl.traceId,
       sha256: dl.sha256,
-      bodySha256: dl.bodySha256,
       bytes: dl.bytes,
       publicKeyPem: dl.publicKeyPem,
       keyPinned: dl.keyPinned,
@@ -210,7 +206,6 @@ export function traceTools(reg: McpRegistry.SessionRegistry, root: () => OutputR
         tracePath: str("Path to a .belljartrace file inside the MCP output dir"),
         publicKeyPath: str("Path to a pinned Ed25519 public key PEM inside the MCP output dir"),
         allowUnpinned: bool("Allow tracePath verified only against its embedded key (default: false)"),
-        mode: enumStr(REPLAY_MODES, 'Replay mode: "compiled" (default) or "hermetic" (no browser/network)'),
         params: { type: "object", description: "Optional string parameter map for compiled workflow steps" },
       }),
       annotations: {
@@ -221,16 +216,9 @@ export function traceTools(reg: McpRegistry.SessionRegistry, root: () => OutputR
         openWorldHint: true,
       },
       run: reg.withSession(async (session, args, entry) => {
-        const mode = args.str("mode") ?? "compiled";
         const params = parseParams(args);
-        if (mode === "hermetic" && params && Object.keys(params).length > 0) {
-          throw new ToolError("params are not supported in hermetic replay mode", "invalid_argument");
-        }
         const { verified, allowUnpinned } = await resolveVerifiedTrace(session, args, root());
         const compiled = compileTrace(verified, { allowUnpinnedKey: !verified.keyPinned && allowUnpinned });
-        if (mode === "hermetic") {
-          return textResult({ ...replayTraceHermetic(verified, compiled.steps), mode: "hermetic" });
-        }
         for (const step of compiled.steps) {
           if (step.kind === "browser_action" && "secret" in step.step && step.step.secret !== undefined) {
             throw new ToolError(
@@ -245,7 +233,7 @@ export function traceTools(reg: McpRegistry.SessionRegistry, root: () => OutputR
           forbidSecrets: true,
           ...(params ? { params } : {}),
         });
-        return textResult({ ...result, mode: "compiled" });
+        return textResult(result);
       }),
     },
   ];

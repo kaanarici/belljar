@@ -1,13 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
 import {
   attachSnapshotHelpers,
   type PageSnapshot,
   type SnapshotNode,
   type SnapshotOptions,
 } from "@belljar/contracts";
-import { SecretVault } from "@belljar/engine";
-import { generateReceiptSigningKeyPair } from "../src/receipts.ts";
 import {
   applySnapshotTokenBudget,
   computeMyersLineDiff,
@@ -16,14 +13,6 @@ import {
   SnapshotTracker,
 } from "../src/snapshot.ts";
 import { unifiedLineDiff } from "../src/snapshot-diff.ts";
-import {
-  createHermeticReplayer,
-  HermeticReplayMissError,
-  parseAndVerifyTrace,
-  scrubTraceUrl,
-  TraceRecorder,
-  TraceVerificationError,
-} from "../src/trace.ts";
 
 function makeSnapshot(lines: string[]): PageSnapshot {
   const nodes: Record<string, SnapshotNode> = {};
@@ -222,208 +211,5 @@ describe("unifiedLineDiff", () => {
       addedLines: 2,
       removedLines: 1,
     });
-  });
-});
-
-describe("signed .belljartrace", () => {
-  const keys = generateReceiptSigningKeyPair();
-  let clock = 1_000;
-  const now = () => clock++;
-
-  function recordTrace() {
-    const recorder = new TraceRecorder({
-      principalId: "p1",
-      startUrl: "https://shop.test/",
-      traceId: "t-1",
-      now,
-    });
-    recorder.recordNavigate({ url: "https://shop.test/", finalUrl: "https://shop.test/", status: 200 });
-    recorder.recordSnapshot({
-      url: "https://shop.test/",
-      snapshotId: 1,
-      tree: 'page "Shop"\n  button @e1 "Buy"',
-      estimatedTokens: 8,
-    });
-    recorder.recordAction(
-      {
-        op: "click",
-        target: { ref: "@e1", role: "button", tag: "button", rect: { x: 1, y: 2, width: 3, height: 4 } },
-        expect: { request: { path: /\/api\/cart/ } },
-      },
-      {
-        effect: "confirmed",
-        url: "https://shop.test/cart",
-        evidence: { requestMatched: { method: "POST", url: "https://shop.test/api/cart", status: 200 } },
-      },
-    );
-    recorder.recordHttp({
-      method: "post",
-      url: "https://shop.test/api/cart",
-      status: 200,
-      contentType: "application/json",
-      requestHeaders: {
-        Authorization: "Bearer s3cret",
-        Cookie: "sid=abc",
-        "X-Api-Key": "k",
-        Accept: "application/json",
-      },
-      responseHeaders: { "Set-Cookie": "sid=def", "content-type": "application/json" },
-      responseBody: { items: [{ sku: "A1", qty: 1 }] },
-    });
-    return recorder.finalize(keys.privateKeyPem);
-  }
-
-  test("verifies, strips auth headers, and bounds bodies", () => {
-    const signed = recordTrace();
-    expect(signed.ndjson).not.toMatch(/s3cret|sid=|"k"|authorization|cookie|x-api-key/i);
-    const trace = parseAndVerifyTrace(signed.ndjson, keys.publicKeyPem);
-    expect(trace.keyPinned).toBe(true);
-    expect(trace.header).toMatchObject({ format: "belljar-trace/v1", traceId: "t-1", principalId: "p1" });
-    expect(trace.entries.map((e) => e.kind)).toEqual(["navigate", "snapshot", "action", "http"]);
-    expect(trace.entries.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
-    const httpEntry = trace.entries[3];
-    expect(httpEntry?.kind === "http" && httpEntry.requestHeaders).toEqual({ accept: "application/json" });
-    expect(parseAndVerifyTrace(signed.ndjson).keyPinned).toBe(false);
-
-    const big = new TraceRecorder({ principalId: "p", startUrl: "https://shop.test/" });
-    big.recordHttp({
-      method: "GET",
-      url: "https://shop.test/big",
-      status: 200,
-      responseBody: "x".repeat(70_000),
-    });
-    const [bigEntry] = parseAndVerifyTrace(big.finalize().ndjson).entries;
-    expect(bigEntry?.kind === "http" && bigEntry.responseBodyTruncated).toBe(true);
-    expect(
-      bigEntry?.kind === "http" && typeof bigEntry.responseBody === "string" && bigEntry.responseBody.length,
-    ).toBe(65_536);
-  });
-
-  test("redacts with a SecretResolver, engine header rules, and URL credential params; pins Ed25519 keys", () => {
-    const secret = "Tr0ub4dor&3>x";
-    const vault = new SecretVault();
-    vault.register("pw", secret, { allowedOrigins: ["https://shop.test"] });
-    const recorder = new TraceRecorder({ principalId: "p", startUrl: "https://shop.test/", redact: vault });
-    recorder.recordSnapshot({
-      url: "https://shop.test/",
-      snapshotId: 1,
-      tree: `textbox @e1 val="${encodeURIComponent(secret)}" | ${Buffer.from(secret).toString("base64url")}`,
-      estimatedTokens: 1,
-    });
-    recorder.recordHttp({
-      method: "GET",
-      url: "https://shop.test/api?access_token=tok123&q=1",
-      status: 200,
-      requestHeaders: { "X-Goog-Api-Key": "g-key", "X-Amz-Security-Token": "amz", Accept: "*/*" },
-    });
-    const signed = recorder.finalize(keys.privateKeyPem);
-    expect(signed.ndjson).not.toContain(encodeURIComponent(secret));
-    expect(signed.ndjson).not.toContain(Buffer.from(secret).toString("base64url"));
-    expect(signed.ndjson).not.toMatch(/g-key|amz|tok123/);
-    const trace = parseAndVerifyTrace(signed.ndjson, keys.publicKeyPem);
-    const http = trace.entries[1];
-    expect(http?.kind === "http" && http.requestHeaders).toEqual({ accept: "*/*" });
-    expect(
-      createHermeticReplayer(trace).fetchRecorded("GET", "https://shop.test/api?access_token=tok123&q=1")
-        .status,
-    ).toBe(200);
-
-    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({
-      type: "spki",
-      format: "pem",
-    });
-    expect(() => parseAndVerifyTrace(signed.ndjson, rsa.toString())).toThrow(TraceVerificationError);
-  });
-
-  test("fails closed on any single-byte tamper, a foreign key, or a missing footer", () => {
-    const { ndjson } = recordTrace();
-    const codes = new Set<string>();
-    for (let i = 0; i < ndjson.length; i++) {
-      const tampered = `${ndjson.slice(0, i)}${String.fromCharCode(ndjson.charCodeAt(i) ^ 1)}${ndjson.slice(i + 1)}`;
-      let error: unknown;
-      try {
-        parseAndVerifyTrace(tampered, keys.publicKeyPem);
-      } catch (e) {
-        error = e;
-      }
-      if (!(error instanceof TraceVerificationError)) throw new Error(`tamper at byte ${i} was accepted`);
-      codes.add(error.code);
-    }
-    expect(codes).toContain("hash_mismatch");
-    expect(codes).toContain("signature_invalid");
-    expect(codes).toContain("invalid_format");
-
-    const other = generateReceiptSigningKeyPair();
-    expect(() => parseAndVerifyTrace(ndjson, other.publicKeyPem)).toThrow(TraceVerificationError);
-    const unsigned = ndjson.split("\n").slice(0, -2).join("\n");
-    try {
-      parseAndVerifyTrace(`${unsigned}\n`);
-      throw new Error("unsigned trace accepted");
-    } catch (e) {
-      expect(e instanceof TraceVerificationError && e.code).toBe("missing_signature");
-    }
-  });
-
-  test("records target role and name from snapshot nodes and refs, and forgets refs on navigation", () => {
-    const recorder = new TraceRecorder({ principalId: "p", startUrl: "https://shop.test/", now });
-    const confirmed = { effect: "confirmed" as const, url: "https://shop.test/", evidence: {} };
-    recorder.recordSnapshot({
-      url: "https://shop.test/",
-      snapshotId: 1,
-      tree: 'button @e1 "Buy"\nlink @e2',
-      estimatedTokens: 4,
-      nodes: {
-        "@e1": { ref: "@e1", role: "button", tag: "button", name: "Buy" },
-        "@e2": { ref: "@e2", role: "link", tag: "a" },
-      },
-    });
-    recorder.recordAction({ op: "click", target: "@e1" }, confirmed);
-    recorder.recordAction({ op: "click", target: { ref: "@e2", role: "link", tag: "a" } }, confirmed);
-    recorder.recordAction({ op: "click", target: "@e1" }, confirmed, {
-      targetDescriptor: { role: "button", name: "Override" },
-    });
-    recorder.recordNavigate({ url: "https://shop.test/next", finalUrl: "https://shop.test/next" });
-    recorder.recordAction({ op: "click", target: "@e1" }, confirmed);
-    const actions = parseAndVerifyTrace(recorder.finalize(keys.privateKeyPem).ndjson, keys.publicKeyPem)
-      .entries.filter((e) => e.kind === "action")
-      .map((e) => (e.kind === "action" ? (e.targetDescriptor ?? null) : null));
-    expect(actions).toEqual([
-      { role: "button", name: "Buy" },
-      { role: "link" },
-      { role: "button", name: "Override" },
-      null,
-    ]);
-  });
-
-  test("scrubTraceUrl redacts or strips credential params, fragments and userinfo, and leaves clean URLs untouched", () => {
-    const raw = "https://u:p@shop.test/cb?code=C1&page=2&X-Amz-Signature=S1&apikey=K1#id_token=T1&tab=a";
-    expect(scrubTraceUrl(raw)).toBe(
-      "https://shop.test/cb?code=%5BREDACTED%5D&page=2&X-Amz-Signature=%5BREDACTED%5D&apikey=%5BREDACTED%5D#id_token=%5BREDACTED%5D&tab=a",
-    );
-    expect(scrubTraceUrl(raw, "strip")).toBe("https://shop.test/cb?page=2#tab=a");
-    for (const clean of ["https://shop.test/a?q=1&b=%20", "https://shop.test/#/route", "not a url"]) {
-      expect(scrubTraceUrl(clean)).toBe(clean);
-    }
-  });
-
-  test("hermetic replay serves recorded exchanges offline and fails closed on drift and unrecorded URLs", () => {
-    const replay = createHermeticReplayer(parseAndVerifyTrace(recordTrace().ndjson, keys.publicKeyPem));
-
-    expect(replay.nextSnapshot("https://shop.test/").tree).toContain("@e1");
-    expect(() => replay.nextSnapshot()).toThrow(HermeticReplayMissError);
-
-    const drift = replay.replayAction({ op: "click", target: "@e2" });
-    expect(drift.ok).toBe(false);
-    const step = { op: "click" as const, target: "@e1", expect: { request: { path: /\/api\/cart/ } } };
-    const ok = replay.replayAction(step);
-    expect(ok.ok && ok.entry.effect).toBe("confirmed");
-    expect(ok.ok && ok.entry.requestMatched?.url).toBe("https://shop.test/api/cart");
-    expect(replay.replayAction(step).ok).toBe(false);
-
-    const exchange = replay.fetchRecorded("POST", "https://shop.test/api/cart");
-    expect(exchange.responseBody).toEqual({ items: [{ sku: "A1", qty: 1 }] });
-    expect(replay.fetchRecorded("post", "https://shop.test/api/cart").status).toBe(200);
-    expect(() => replay.fetchRecorded("GET", "https://shop.test/api/cart")).toThrow(HermeticReplayMissError);
-    expect(() => replay.fetchRecorded("POST", "https://evil.test/exfil")).toThrow(HermeticReplayMissError);
   });
 });

@@ -57,9 +57,6 @@ export interface RemoteFetchRequest {
   readonly allowedOrigins?: readonly string[];
   readonly allowLoopbackOrigins?: readonly string[];
   readonly allowPublicInternet?: boolean;
-  readonly blockedHosts?: readonly string[];
-  readonly blockedPatterns?: readonly string[];
-  readonly categories?: readonly ("trackers" | "social" | "file_shares")[];
   readonly readOnly?: boolean;
   readonly profileId?: string;
   readonly maxBytes?: number;
@@ -80,7 +77,6 @@ export interface RemoteFetchReply {
   readonly truncated: boolean;
   readonly durationMs: number;
   readonly redirectCount: number;
-  readonly policyName?: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly egressMeteringStats?: EgressMeteringStats;
 }
@@ -184,9 +180,6 @@ const remoteFetch = object<RemoteFetchRequest>(
     allowedOrigins: originList,
     allowLoopbackOrigins: originList,
     allowPublicInternet: bool,
-    blockedHosts: originList,
-    blockedPatterns: originList,
-    categories: list(oneOf("trackers", "social", "file_shares"), 3),
     readOnly: bool,
     profileId: text(128, /^(?!\.{1,2}$)[A-Za-z0-9._-]+$/),
     maxBytes: int(1, 10 * 1024 * 1024),

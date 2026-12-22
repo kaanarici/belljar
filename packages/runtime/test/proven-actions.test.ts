@@ -1,5 +1,5 @@
-import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
-import * as dns from "node:dns/promises";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import dns from "node:dns/promises";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
@@ -14,13 +14,7 @@ import { replayApiEndpoint } from "../src/index.ts";
 import { RuntimeSession } from "../src/session.ts";
 
 // `pinned.belljar.test` only resolves through the egress validator's DNS; any client re-resolution fails.
-const realLookup = dns.lookup;
 const PINNED_HOST = "pinned.belljar.test";
-mock.module("node:dns/promises", () => ({
-  ...dns,
-  lookup: (host: string, options: { all: true }) =>
-    host === PINNED_HOST ? Promise.resolve([{ address: "127.0.0.1", family: 4 }]) : realLookup(host, options),
-}));
 
 async function listen(handler: http.RequestListener): Promise<{ srv: http.Server; origin: string }> {
   const srv = http.createServer(handler);
@@ -279,8 +273,8 @@ describe("replayApiEndpoint egress", () => {
       expect(ok.url).toBe(`${origin}/final`);
 
       for (const [path, reason] of [
-        ["/meta", "ssrf_private_ip_blocked"],
-        ["/off", "ssrf_private_ip_blocked"],
+        ["/meta", "redirect_ssrf_private_ip_blocked"],
+        ["/off", "redirect_ssrf_private_ip_blocked"],
       ] as const) {
         const err = await replayApiEndpoint(endpoint(`${origin}${path}`), { egressPolicy }).catch(
           (e: unknown) => e,
@@ -338,6 +332,7 @@ describe("replayApiEndpoint egress", () => {
     });
     const port = new URL(origin).port;
     const url = `http://${PINNED_HOST}:${port}/api`;
+    const lookup = spyOn(dns, "lookup").mockResolvedValue([{ address: "127.0.0.1", family: 4 }] as never);
     try {
       const refused = await replayApiEndpoint(endpoint(url)).catch((e: unknown) => e);
       expect((refused as EgressRefusedError).reason).toBe("ssrf_private_ip_blocked");
@@ -346,7 +341,9 @@ describe("replayApiEndpoint egress", () => {
       });
       expect(ok.body.pinned).toBe(true);
       expect(host).toBe(`${PINNED_HOST}:${port}`);
+      expect(lookup).toHaveBeenCalledTimes(2);
     } finally {
+      lookup.mockRestore();
       await new Promise<void>((r) => srv.close(() => r()));
     }
   });

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, spyOn, test } from "bun:test";
-import * as dns from "node:dns/promises";
+import dns from "node:dns/promises";
 import { type CdpTransport, QuietCdpClient } from "../src/cdp.ts";
 import { getGuardedControlBridge, QuietBrowserControl } from "../src/control.ts";
 

@@ -339,7 +339,8 @@ export async function executeAction(
   return buildActReceiptFromBatch(batch, step, options);
 }
 
-function withExpect(
+/** The step as it runs: an `expect` of the options fills in where the step takes one and has none. */
+export function withExpect(
   step: Contracts.ActionStep,
   expect: Contracts.ActOptions["expect"],
 ): Contracts.ActionStep {

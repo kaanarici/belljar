@@ -295,9 +295,8 @@ const traces: Record<"start" | "stop" | "read", Route> = {
   async stop(call) {
     const { managed, runtime } = openToChange(call);
     const { artifacts, audit } = call.manager.options;
-    const signed = await runtime.tracer.stopActive();
-    const trace = signed && runtime.tracer.find(signed.traceId);
-    if (!trace) throw new HttpError(404, "not_found", "trace_not_active");
+    if (!runtime.tracer.active) throw new HttpError(404, "not_found", "trace_not_active");
+    const trace = await runtime.stopTraceRecording();
     if (artifacts) await archiveTrace(artifacts, managed, trace).catch(log);
     const summary = traceSummary(managed, trace);
     const { principalId, leaseId, keyId: credentialId } = managed;
@@ -322,7 +321,7 @@ const traces: Record<"start" | "stop" | "read", Route> = {
     const { managed, runtime } = live;
     if (!name) {
       const finished = runtime.tracer.finished.map((trace) => traceSummary(managed, trace));
-      return jsonReply(200, { active: runtime.activeTraceRecording(), traces: finished }, requestId);
+      return jsonReply(200, { active: runtime.tracer.active, traces: finished }, requestId);
     }
     const trace = runtime.tracer.find(name);
     if (!trace) throw new HttpError(404, "not_found", "trace_not_found");

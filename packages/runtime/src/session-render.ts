@@ -4,7 +4,7 @@ import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { normalizeSessionStealth } from "@belljar/contracts";
 import { inferGeoFromUpstreamProxy, normalizeGeoCode, resolvePersona } from "@belljar/engine";
-import { fetchPage } from "./fetch/index.ts";
+import { fetchPage } from "./fetch.ts";
 
 const GEO_PROBE_URL = "https://ipinfo.io/json";
 const GEO_CACHE_MS = 5 * 60_000;

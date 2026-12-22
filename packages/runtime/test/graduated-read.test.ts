@@ -8,13 +8,10 @@ import {
   verifyGraduatedReadPlanDigest,
 } from "@belljar/contracts";
 import { executeGraduatedRead, qualifyGraduatedRead } from "../src/graduated-read.ts";
-import { generateReceiptSigningKeyPair } from "../src/receipts.ts";
-import { parseAndVerifyTrace, TraceRecorder } from "../src/trace.ts";
-import { compileTrace } from "../src/trace-compiler.ts";
-import type { CompiledStep } from "../src/workflow-model.ts";
+import { type CompiledStep, compileTrace } from "../src/workflow.ts";
+import { handmade } from "./trace-fixture.ts";
 
 type Mode = "ok" | "500" | "404" | "missing_key" | "empty_rows" | "not_ok" | "redirect" | "text";
-const keys = generateReceiptSigningKeyPair();
 const PREDICATE = { requiredKeys: ["ok", "rows"], nonEmptyArrayPath: "rows", equals: { ok: true } } as const;
 let srv: http.Server;
 let origin: string;
@@ -55,21 +52,16 @@ beforeEach(() => {
 
 const policy = (): GraduatedReadPolicy => ({ allowedOrigins: [], allowLoopbackOrigins: [origin] });
 
-function searchWorkflow() {
-  const recorder = new TraceRecorder({ principalId: "p", startUrl: `${origin}/` });
-  recorder.recordHttp({
-    method: "GET",
-    url: `${origin}/api/f1/search?q=monaco`,
-    status: 200,
-    contentType: "application/json",
+async function searchWorkflow() {
+  const recording = handmade();
+  recording.asked(`${origin}/api/f1/search?q=monaco`, {
     responseBody: { ok: true, rows: [{ driver: "Verstappen", q: "monaco" }], query: "monaco" },
   });
-  const trace = parseAndVerifyTrace(recorder.finalize(keys.privateKeyPem).ndjson, keys.publicKeyPem);
-  return compileTrace(trace, { params: { q: "monaco" } });
+  return compileTrace(await recording.sign(), { params: { q: "monaco" } });
 }
 
-function qualifiedPlan(): GraduatedReadPlan {
-  const workflow = searchWorkflow();
+async function qualifiedPlan(): Promise<GraduatedReadPlan> {
+  const workflow = await searchWorkflow();
   const seq = workflow.steps[0]?.seq ?? 0;
   const predicates = { [seq]: PREDICATE };
   const result = qualifyGraduatedRead(workflow, { policy: policy(), predicates, planId: "f1_search" });
@@ -84,7 +76,7 @@ const replayStep = (url: string, extra: Partial<Extract<CompiledStep, { kind: "h
     method: "GET",
     url,
     expectedStatus: 200,
-    expectedSchema: { type: "unknown" },
+    expectedSchema: { type: "mixed" },
     ...extra,
   }) as CompiledStep;
 
@@ -94,8 +86,8 @@ function refusal(steps: CompiledStep[], p: GraduatedReadPolicy = policy(), predi
 }
 
 describe("qualifyGraduatedRead", () => {
-  test("qualifies an anonymous GET JSON workflow with a stable digest", () => {
-    const plan = qualifiedPlan();
+  test("qualifies an anonymous GET JSON workflow with a stable digest", async () => {
+    const plan = await qualifiedPlan();
     expect(plan.steps).toHaveLength(1);
     expect(plan.steps[0]?.paramNames).toEqual(["q"]);
     expect(plan.steps[0]?.urlTemplate).toBe(`${origin}/api/f1/search?q={{q}}`);
@@ -148,7 +140,7 @@ describe("qualifyGraduatedRead", () => {
 
 describe("executeGraduatedRead", () => {
   test("runs the plan over HTTP with no browser and checks every predicate", async () => {
-    const plan = qualifiedPlan();
+    const plan = await qualifiedPlan();
     await executeGraduatedRead(plan, { params: { q: "warmup" } });
     const t0 = performance.now();
     const result = await executeGraduatedRead(plan, { params: { q: "silverstone gp" } });
@@ -181,7 +173,7 @@ describe("executeGraduatedRead", () => {
   });
 
   test("refuses a tampered plan before any request", async () => {
-    const plan = qualifiedPlan();
+    const plan = await qualifiedPlan();
     const before = requests;
     const widened = { ...plan, policy: { ...plan.policy, allowedOrigins: ["https://evil.test"] } };
     const tampered = await executeGraduatedRead(widened, { params: { q: "x" } });
@@ -190,7 +182,7 @@ describe("executeGraduatedRead", () => {
   });
 
   test("refuses injected, missing and unknown params before any request", async () => {
-    const plan = qualifiedPlan();
+    const plan = await qualifiedPlan();
     const before = requests;
     for (const [params, reason] of [
       [{ q: "x@evil.test" }, "param_rejected"],
@@ -213,16 +205,16 @@ describe("executeGraduatedRead", () => {
     ["missing_key", "schema_drift"],
     ["empty_rows", "predicate_drift"],
     ["not_ok", "predicate_drift"],
-    ["text", "json_parse_failed"],
-    ["redirect", "redirect_refused"],
+    ["text", "schema_drift"],
+    ["redirect", "egress_refused"],
   ] as const)("server drift %s quarantines with %s", async (drift, reason) => {
     mode = drift;
-    const result = await executeGraduatedRead(qualifiedPlan(), { params: { q: "monaco" } });
+    const result = await executeGraduatedRead(await qualifiedPlan(), { params: { q: "monaco" } });
     expect(result).toMatchObject({ ok: false, quarantine: true, reason });
   });
 
   test("predicates alone catch drift the recorded schema allows", async () => {
-    const workflow = searchWorkflow();
+    const workflow = await searchWorkflow();
     const seq = workflow.steps[0]?.seq ?? 0;
     const strict = { nonEmptyArrayPath: "rows", minArrayLength: 2 };
     const result = qualifyGraduatedRead(workflow, { policy: policy(), predicates: { [seq]: strict } });

@@ -44,7 +44,7 @@ afterAll(async () => {
 function planOf(planId: string): GraduatedReadPlan {
   const expectedSchema = {
     type: "object",
-    properties: { ok: { type: "boolean" }, rows: { type: "array", items: { type: "unknown" } } },
+    properties: { ok: { type: "boolean" }, rows: { type: "array", items: { type: "mixed" } } },
   } as const;
   const url = `${upstream}/standings?season={{season}}`;
   const step = {

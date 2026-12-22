@@ -207,7 +207,6 @@ describe("what a session saw", () => {
     const trace = session.startTraceRecording({ traceId: "mine" });
     await Promise.all([session.dialogs(), session.dialogs()]);
     expect(asked.map(({ route }) => route.split("/").at(-1))).toEqual(["start", "ops", "ops"]);
-    expect(() => session.startTraceRecording({ redact: (text) => text })).toThrow("local recordings");
     const { privateKeyPem } = generateReceiptSigningKeyPair();
     await expect(trace.stop(privateKeyPem)).rejects.toThrow("do not send it a private key");
     expect(asked.map(({ body }) => body).join()).not.toContain("PRIVATE KEY");
@@ -340,7 +339,7 @@ test("what only a local browser can do says so before anything is sent", async (
     code: "unsupported_remote_operation",
   });
   expect(() => browser.registerSecret("a", "b", { allowedOrigins: ["https://a.example"] })).toThrow(
-    "not supported on remote",
+    "session.registerSecret",
   );
   await expect(browser.fetch("https://a.example", { caBundlePem: "x" })).rejects.toThrow("caBundlePem");
   expect(asked).toEqual([]);

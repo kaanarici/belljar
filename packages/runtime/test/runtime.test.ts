@@ -20,7 +20,7 @@ import {
   QuietCdpClient,
 } from "@belljar/engine";
 import { getGuardedControlBridge } from "@belljar/engine/internal";
-import { exportApiSpec, inferJsonSchema, templatizePathname } from "../src/api-exporter.ts";
+import { exportApiSpec, templatizePathname } from "../src/api-spec.ts";
 import { extractCdpBridge } from "../src/cdp-bridge.ts";
 import { isTransportBreakError } from "../src/executor.ts";
 import * as runtimeExports from "../src/index.ts";
@@ -28,7 +28,6 @@ import {
   generateReceiptSigningKeyPair,
   ReceiptCleanCertificationError,
   replayApiEndpoint,
-  toWebMcpTools,
   verifyReceipt,
 } from "../src/index.ts";
 import { redactRecordHeaders, sanitizeJsonValue } from "../src/network-capture.ts";
@@ -132,7 +131,6 @@ describe("packages/runtime pure primitives", () => {
     expect(ep.authRequired).toBe(true);
     expect(ep.replayHeaders.authorization).toBeUndefined();
     expect(ep.responseSchema.properties?.tag?.nullable).toBe(true);
-    expect(inferJsonSchema([1, 2, 3])).toEqual({ type: "array", items: { type: "number" } });
     expect(estimateTokens("12345678")).toBe(2);
   });
 
@@ -576,51 +574,6 @@ describe("packages/runtime pure primitives", () => {
     expect(projected.lines.some((l) => l.includes('button @e2 "Refresh"'))).toBe(true);
     expect(projected.lines.some((l) => l.includes("Node 15"))).toBe(false);
     expect(Object.keys(projected.nodes)).toEqual(["@e2"]);
-  });
-
-  test("ExportedApiSpec.toWebMcpTools() projects endpoints to unified WebMCP schemas without polluting JSON output", () => {
-    const spec = exportApiSpec(
-      [
-        {
-          requestId: "w1",
-          method: "POST",
-          url: "https://api.belljar.test/v1/orders/42?dryRun=true",
-          origin: "https://api.belljar.test",
-          pathname: "/v1/orders/42",
-          queryParams: { dryRun: "true" },
-          status: 201,
-          contentType: "application/json",
-          requestHeaders: { accept: "application/json", authorization: "[REDACTED]" },
-          responseHeaders: { "content-type": "application/json" },
-          requestBody: { sku: "pro-1", quantity: 3 },
-          responseBody: { ok: true },
-          responseBytes: 11,
-          durationMs: 5,
-          authRequired: true,
-          capturedAtMs: Date.now(),
-        },
-      ],
-      "https://api.belljar.test/",
-    );
-
-    expect(typeof spec.toWebMcpTools).toBe("function");
-    const viaMethod = spec.toWebMcpTools!();
-    const viaStandalone = toWebMcpTools(spec);
-    expect(viaMethod).toEqual(viaStandalone);
-    expect(viaMethod.length).toBe(1);
-    const tool = viaMethod[0]!;
-    expect(tool.name).toBe("post_v1_orders_by_order_id");
-    expect(tool.source).toBe("exported_api");
-    expect(tool.readOnlyHint).toBe(false);
-    expect(tool.inputSchema.properties?.orderId?.type).toBe("string");
-    expect(tool.inputSchema.properties?.dryRun?.type).toBe("string");
-    expect(tool.inputSchema.properties?.sku?.type).toBe("string");
-    expect(tool.inputSchema.properties?.quantity?.type).toBe("number");
-    expect(tool.inputSchema.required).toEqual(["orderId", "quantity", "sku"]);
-    // Non-enumerable method never alters JSON serialization
-    expect(Object.keys(JSON.parse(JSON.stringify(spec)) as Record<string, unknown>)).not.toContain(
-      "toWebMcpTools",
-    );
   });
 
   test("isolated-world pristine getters resist hostile main-world prototype tampering and leave zero main-world Symbol leaks", async () => {

@@ -35,8 +35,6 @@ export interface DownloadedLeaseTrace {
   readonly ndjson: string;
   /** Of the whole file, as `sha256sum` prints it. */
   readonly sha256: string;
-  /** Of what was signed: the file without its last line. */
-  readonly bodySha256: string;
   readonly publicKeyPem: string;
   /** Checked against the caller's own key, not only the one in the file. */
   readonly keyPinned: boolean;
@@ -87,15 +85,14 @@ export async function openTraceFile(
   { publicKeyPem }: DownloadTraceOptions = {},
 ): Promise<DownloadedLeaseTrace> {
   const ndjson = new TextDecoder().decode(file);
-  const { header, entries, sha256: bodySha256, ...signer } = parseAndVerifyTrace(ndjson, publicKeyPem);
+  const { header, entries, sha256, ...signer } = parseAndVerifyTrace(ndjson, publicKeyPem);
   if (header.traceId !== traceId)
     throw new TraceVerificationError("invalid_format", `asked for ${traceId}, got ${header.traceId}`);
   if (destPath) await saveAtomically(destPath, file, MAX_TRACE_BYTES);
   return {
     traceId,
     ndjson,
-    sha256: sha256Hex(file),
-    bodySha256,
+    sha256,
     publicKeyPem: signer.publicKeyPem,
     keyPinned: signer.keyPinned,
     bytes: file.byteLength,

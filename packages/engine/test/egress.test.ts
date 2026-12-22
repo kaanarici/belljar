@@ -624,7 +624,7 @@ describe("HostEgressBroker", () => {
           tier: "residential",
         },
       }),
-    ).rejects.toThrow(/^Unsupported upstreamProxy protocol|^Invalid upstreamProxy URL/);
+    ).rejects.toThrow(/^Invalid upstreamProxy: invalid_proxy_url$/);
   });
 
   test("allowPublicInternet and allowedOrigins:['*'] permit public origins while strictly blocking private/loopback/metadata SSRF IPs", async () => {
@@ -976,7 +976,7 @@ describe("HostEgressBroker", () => {
             url: `https://127.0.0.1:${tlsProxyPort}`,
             tier: "isp",
           },
-          upstreamProxyCa: cert,
+          caBundlePem: String(cert),
         });
         try {
           tlsBroker.bind("lease-tls-proxy", 1, loopbackPolicy);
@@ -1566,14 +1566,12 @@ describe("HostEgressBroker", () => {
       hostname: "example.com",
       port: 443,
       origin: "https://example.com",
-      hostPort: "example.com:443",
     });
     expect(parseConnectAuthority("[::1]:8443")).toEqual({
       protocol: "https:",
       hostname: "::1",
       port: 8443,
       origin: "https://[::1]:8443",
-      hostPort: "[::1]:8443",
     });
     expect(parseConnectAuthority("example.com:443abc")).toBeNull();
     expect(parseConnectAuthority("[::1]443")).toBeNull();

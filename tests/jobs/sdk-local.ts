@@ -812,7 +812,8 @@ job("discovered JSON API becomes a spec", async ({ origin }) => {
   const e = spec.endpoints.find((q: Json) => q.urlTemplate.includes("/api/items"));
   ok(e, "endpoint");
   eq(e!.method, "GET", "GET");
-  ok((spec.toWebMcpTools?.() ?? []).length > 0, "tools");
+  const again = await B.replayApiEndpoint(e!, { egressPolicy: { allowLoopbackOrigins: [origin] } });
+  has(again.body, "Lamp", "the same call without the page");
 });
 job("detectHandoff spots a challenge and not a normal page", async ({ origin }) => {
   await using x = await open(origin);

@@ -8,18 +8,20 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256Hex, TRACE_CONTENT_TYPE, TRACE_PUBKEY_HEADER, TRACE_SHA256_HEADER } from "@belljar/contracts";
-import { TraceRecorder } from "../../runtime/test/trace-fixture.ts";
+import { handmade } from "../../runtime/test/trace-fixture.ts";
 import type { BrowseRequest } from "../src/browse-args.ts";
 import type { BrowseSessionCursor } from "../src/browse-state.ts";
 import { runBrowseTraceCommand } from "../src/browse-trace.ts";
 
-function makeTrace(traceId: string) {
-  const rec = new TraceRecorder({ traceId, principalId: "p1", startUrl: "https://browse.test/" });
-  rec.recordNavigate({ url: "https://browse.test/", finalUrl: "https://browse.test/", status: 200 });
-  const signed = rec.finalize();
+async function makeTrace(traceId: string) {
+  const recording = handmade({ traceId, startUrl: "https://browse.test/" });
+  recording.went("https://browse.test/");
+  const signed = await recording.sign();
   const bytes = Buffer.from(signed.ndjson, "utf8");
   return { signed, bytes, fileSha: sha256Hex(bytes) };
 }
+
+const fixture = await makeTrace("bt-1");
 
 describe("Phase 4A CLI `browse trace` unit", () => {
   let server: http.Server;
@@ -27,8 +29,7 @@ describe("Phase 4A CLI `browse trace` unit", () => {
   let workDir = "";
   let active = false;
   let tamperDownload = false;
-  const fixture = makeTrace("bt-1");
-  let swapped: ReturnType<typeof makeTrace> | undefined;
+  let swapped: Awaited<ReturnType<typeof makeTrace>> | undefined;
 
   const cursor: BrowseSessionCursor = {
     sessionName: "default",
@@ -211,12 +212,12 @@ describe("Phase 4A CLI `browse trace` unit", () => {
     const badOut = join(workDir, "never-written.belljartrace");
     const badDl = await run(["download", "bt-1"], { out: badOut });
     expect(badDl.code).toBe(1);
-    expect(badDl.outcome.code).toBe("hash_mismatch");
+    expect(badDl.outcome.code).toBe("signature_invalid");
     expect(existsSync(badOut)).toBe(false);
 
     // Another recording, validly signed with its own key and matching headers, is not the one just stopped.
     tamperDownload = false;
-    swapped = makeTrace("bt-1");
+    swapped = await makeTrace("bt-1");
     const swappedOut = join(workDir, "swapped.belljartrace");
     const swappedStop = await run(["stop"], { out: swappedOut });
     swapped = undefined;

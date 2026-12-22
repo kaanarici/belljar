@@ -18,10 +18,9 @@ import {
   sealGraduatedReadPlan,
   templateOrigin,
 } from "@belljar/contracts";
-import { replayApiEndpoint } from "./api-exporter.ts";
-import { selectCookiesForRequest } from "./fetch/transport.ts";
-import { type CompiledWorkflow, diffJsonShape } from "./workflow-model.ts";
-import { bindStep, workflowParams } from "./workflow-params.ts";
+import { EgressStop } from "@belljar/engine";
+import { cookieHeaderFor } from "./request.ts";
+import { bindParams, type CompiledWorkflow, paramNames as namesIn, replayGet } from "./workflow.ts";
 
 export type GraduatedReadQualificationResult =
   | Readonly<{ ok: true; plan: GraduatedReadPlan }>
@@ -53,7 +52,7 @@ export function qualifyGraduatedRead(
       return refuse("credentialed_step", `${at} sent cookies: policy.auth has to name ${origin}`);
     const predicate = predicates[seq];
     if (!predicate) return refuse("missing_predicate", `${at} has no check for its answer`);
-    const paramNames = workflowParams([step]);
+    const paramNames = namesIn([step]);
     steps.push({ seq, urlTemplate, origin, expectedStatus, expectedSchema, predicate, paramNames });
   }
   const createdAtIso = new Date().toISOString();
@@ -118,8 +117,7 @@ function failureOf(error: unknown): GraduatedReadFailure {
     ({ ok: false, reason, detail, quarantine, status }) as const;
   if (error instanceof ReadFailure) return fail(error.reason, error.isDrift, error.status);
   if (error instanceof EgressRefusedError) return fail("egress_refused", true);
-  if (error instanceof SyntaxError) return fail("json_parse_failed", true);
-  if (/exceeded \d+ (bytes|redirects)/.test(detail)) return fail("response_limit", true);
+  if (error instanceof EgressStop && error.status === 413) return fail("response_limit", true);
   return fail(name === "TimeoutError" ? "timeout" : "transport_failed", false);
 }
 
@@ -133,44 +131,42 @@ function urlsOf({ steps }: GraduatedReadPlan, params: Readonly<Record<string, st
     if (value === undefined) throw refuse("missing_param", name);
     if (/[/\\?#@\p{Cc}]|^\.\.?$/u.test(value)) throw refuse("param_rejected", name);
   }
-  return steps.map(({ seq, urlTemplate: url, expectedStatus, expectedSchema }) => {
-    const step = { kind: "http_replay", method: "GET", seq, url, expectedStatus, expectedSchema } as const;
-    return (bindStep(step, params) as typeof step).url;
-  });
+  return steps.map(({ urlTemplate: url }) => bindParams({ url }, params).url);
 }
 
 async function runStep(
   { policy }: GraduatedReadPlan,
-  { seq, origin, expectedStatus, expectedSchema, predicate }: GraduatedReadStep,
+  { seq, expectedStatus, expectedSchema, predicate }: GraduatedReadStep,
   url: string,
   { signal, cookies = [] }: ExecuteGraduatedReadOptions,
 ): Promise<GraduatedReadStepResult> {
   const { allowedOrigins, allowLoopbackOrigins, maxResponseBytes, maxRedirects, timeoutMs, auth } = policy;
-  const endpoint = {
-    ...{ id: `graduated_${seq}`, method: "GET", origin, urlTemplate: url, sampleUrl: url, sampleCount: 1 },
-    ...{ pathParams: [], queryParams: {}, statusCodes: [expectedStatus], authRequired: false },
-    ...{ contentType: "application/json", replayHeaders: { accept: "application/json" } },
-    responseSchema: { type: "mixed" },
-  } as const;
-  const { status, body, headers, durationMs, ...reply } = await replayApiEndpoint(endpoint, {
-    // Every hop, redirects included, has to be allowed.
-    egressPolicy: { allowedOrigins, allowLoopbackOrigins, readOnly: true },
-    cookieHeaderForUrl: (target) =>
-      auth?.cookieOrigins.includes(target.origin) ? selectCookiesForRequest(cookies, target) : undefined,
-    maxResponseBytes,
-    timeoutMs,
-    signal,
-  });
-  const fail = (reason: string, detail: string) => new ReadFailure(reason, detail, true, status);
-  if (status !== expectedStatus) throw fail("status_drift", `answered ${status}, not ${expectedStatus}`);
-  if (maxRedirects === 0 && reply.url !== new URL(url).href)
-    throw fail("redirect_refused", `went to ${reply.url}`);
-  if (!headers["content-type"]?.includes("json")) throw fail("json_parse_failed", "the answer is not JSON");
-  const [change] = diffJsonShape(expectedSchema, body);
-  if (change) throw fail("schema_drift", change);
+  const startedAtMs = performance.now();
+  const { status, body } = await replayGet(
+    { url, expectedStatus, expectedSchema },
+    {
+      // Every hop, redirects included, has to be allowed.
+      policy: { allowedOrigins, allowLoopbackOrigins, readOnly: true },
+      cookiesFor: (target) =>
+        auth?.cookieOrigins.includes(target.origin) ? cookieHeaderFor(cookies, target) : undefined,
+      ...{ maxBytes: maxResponseBytes, maxRedirects, timeoutMs, signal },
+    },
+    (change) =>
+      change.kind === "http_status_drift"
+        ? new ReadFailure(
+            "status_drift",
+            `answered ${change.actualStatus}, not ${expectedStatus}`,
+            true,
+            change.actualStatus,
+          )
+        : new ReadFailure(
+            "schema_drift",
+            change.kind === "schema_drift" ? (change.diffs[0] ?? "") : change.kind,
+          ),
+  );
   const drift = driftOf(predicate, body);
-  if (drift) throw fail("predicate_drift", drift);
-  return { seq, url, status, durationMs, data: body };
+  if (drift) throw new ReadFailure("predicate_drift", drift, true, status);
+  return { seq, url, status, durationMs: Math.round(performance.now() - startedAtMs), data: body };
 }
 
 /** Runs a plan without a browser. Anything that is not as it was fails the whole run. */

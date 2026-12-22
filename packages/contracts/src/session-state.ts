@@ -15,7 +15,7 @@ export interface WebMcpToolDescriptor {
   name: string;
   description: string;
   inputSchema: WebMcpJsonSchema;
-  source: "declarative_form" | "model_context" | "exported_api";
+  source: "declarative_form" | "model_context";
   formRef?: string;
   action?: string;
   method?: string;
@@ -78,7 +78,6 @@ export interface ExportedApiSpec {
   sourceUrl: string;
   endpoints: ExportedApiEndpoint[];
   redactedFields: string[];
-  toWebMcpTools?: () => WebMcpToolDescriptor[];
 }
 
 export type HandoffReason = "interactive_challenge" | "auth_required" | "security_block" | "manual";

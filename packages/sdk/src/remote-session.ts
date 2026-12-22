@@ -13,7 +13,7 @@ import {
   streamWatch,
 } from "@belljar/contracts";
 import type * as Runtime from "@belljar/runtime";
-import { RecordingExportError, signPreparedReceiptEvidence, toWebMcpTools } from "@belljar/runtime";
+import { RecordingExportError, signedTrace, signPreparedReceiptEvidence } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
 import { type DownloadTraceOptions, RemoteFiles } from "./remote-files.ts";
 import {
@@ -230,8 +230,7 @@ export class RemoteSession implements Backend.SessionBackend {
     return egressMeteringStats ? structuredClone(egressMeteringStats) : null;
   };
   async exportApiSpec(): Promise<Contracts.ExportedApiSpec> {
-    const spec = await this.#call("exportApiSpec", {});
-    return { ...spec, toWebMcpTools: () => toWebMcpTools(spec) };
+    return this.#call("exportApiSpec", {});
   }
   /** Signed here: neither the key nor the caller's records are sent. */
   async issueSignedReceipt({
@@ -365,16 +364,14 @@ export class RemoteSession implements Backend.SessionBackend {
     this.#files.trace(traceId, destPath, options);
 
   /** The daemon records and signs. */
-  startTraceRecording({ redact, ...options }: Runtime.SessionTraceOptions = {}): Runtime.SessionTraceHandle {
-    if (redact)
-      throw new Error("A redact callback works only on local recordings: the daemon redacts secrets");
+  startTraceRecording(options: Runtime.SessionTraceOptions = {}): Runtime.SessionTraceHandle {
+    let started = { traceId: options.traceId ?? "", startedAtMs: Date.now() };
     const starting = this.#json<Contracts.StartLeaseTraceReply>("/traces/start", {
       method: "POST",
       json: options,
     });
-    let started = { traceId: options.traceId ?? "", startedAtMs: Date.now(), droppedExchanges: 0 };
     const ready = starting.then((reply) => {
-      started = { ...started, ...reply };
+      started = reply;
     });
     // Whoever waits for it is told: the next operation, `ready` and `stop`.
     ready.catch((error: unknown) => debuglog("belljar")("trace: %s", String(error)));
@@ -386,29 +383,15 @@ export class RemoteSession implements Backend.SessionBackend {
       get startedAtMs() {
         return started.startedAtMs;
       },
-      get droppedExchanges() {
-        return started.droppedExchanges;
-      },
       ready,
       stop: async (privateKeyPem) => {
         if (privateKeyPem)
           throw new Error("The daemon signs remote recordings: do not send it a private key");
         await ready;
-        const stopped = await this.#json<Contracts.StopLeaseTraceReply>("/traces/stop", { method: "POST" });
-        const { traceId, droppedExchanges, droppedEntries, publicKeyPem } = stopped;
-        started = { ...started, traceId, droppedExchanges };
-        const { ndjson, bodySha256, entryCount } = await this.#files.trace(traceId, undefined, {
-          publicKeyPem,
-        });
-        return {
-          ndjson,
-          traceId,
-          entryCount,
-          sha256: bodySha256,
-          publicKeyPem,
-          droppedExchanges: droppedExchanges || undefined,
-          droppedEntries: droppedEntries || undefined,
-        };
+        const summary = await this.#json<Contracts.StopLeaseTraceReply>("/traces/stop", { method: "POST" });
+        const { traceId, publicKeyPem } = summary;
+        const { ndjson } = await this.#files.trace(traceId, undefined, { publicKeyPem });
+        return signedTrace(ndjson, summary);
       },
     };
   }

@@ -165,10 +165,9 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
         expect(batch.steps.length).toBe(5);
         expect(batch.steps[4]?.value).toBe("wrench:3:2");
 
-        // 5. exportApiSpec() with toWebMcpTools() rehydration
+        // 5. exportApiSpec()
         const apiSpec = await session.exportApiSpec();
         expect(apiSpec.endpoints.some((e) => e.sampleUrl.includes("/api/catalog"))).toBe(true);
-        expect(typeof apiSpec.toWebMcpTools).toBe("function");
 
         // 6. Client-side Ed25519 receipt signing: privateKeyPem and caller records NEVER cross the wire!
         const { publicKeyPem, privateKeyPem } = generateReceiptSigningKeyPair();

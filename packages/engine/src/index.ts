@@ -33,24 +33,18 @@ export {
   type ChromeScreenInfoOptions,
 } from "./chrome-identity-args.ts";
 export { QuietBrowserControl } from "./control.ts";
-export type {
-  PinnedProxyAddress,
-  PinnedProxyHostMap,
-} from "./egress/proxy-config.ts";
-export { matchesProxyDomainPattern } from "./egress/proxy-routing.ts";
 export {
-  type DialSocks5Options,
-  dialSocks5,
-  type Socks5Connection,
-  Socks5Error,
-  type Socks5ErrorCode,
-} from "./egress/socks5.ts";
-export {
+  Egress,
+  type EgressOptions,
+  type EgressReply,
+  EgressStop,
   generateTotp,
   HostEgressBroker,
   isCredentialHeader,
   type OutboundRequest,
+  type PinnedProxyHostMap,
   parseTargetUrl,
+  redactHeaders,
   redactUrl,
   SecretVault,
 } from "./egress.ts";

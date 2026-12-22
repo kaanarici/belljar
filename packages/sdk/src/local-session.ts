@@ -85,7 +85,7 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
 
   async listTraces(): Promise<Contracts.ListLeaseTracesReply> {
     return {
-      active: this.activeTraceRecording(),
+      active: this.tracer.active,
       traces: this.tracer.finished.map(({ summary }) => summary),
     };
   }

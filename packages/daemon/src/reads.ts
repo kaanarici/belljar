@@ -60,7 +60,6 @@ function perTenant(reason: string) {
 const FETCH_ERRORS: Readonly<Record<FetchPolicyErrorCode, [number, WireErrorCode]>> = {
   origin_not_allowed: [403, "forbidden"],
   ssrf_blocked: [403, "forbidden"],
-  policy_blocked: [403, "forbidden"],
   read_only_blocked: [403, "forbidden"],
   redirect_blocked: [403, "forbidden"],
   invalid_url: [400, "bad_request"],
@@ -108,7 +107,6 @@ export function fetchRoute(options: ReadOptions) {
           ...rest,
           allowedOrigins: [...(policy.allowPublicInternet ? ["*"] : []), ...(policy.allowedOrigins ?? [])],
           allowLoopbackOrigins: policy.allowLoopbackOrigins ?? [],
-          useEgressBroker: true,
           upstreamProxy: options.upstreamProxy,
           fallbackUpstreamProxies: options.fallbackUpstreamProxies,
           caBundlePem: options.caBundlePem,

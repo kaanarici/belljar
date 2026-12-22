@@ -1,237 +1,125 @@
 // SPDX-License-Identifier: Apache-2.0
-
-import { lookup as dnsLookup } from "node:dns/promises";
+// Which addresses a lease may reach, and what of a request may be shown to anyone.
+import dns from "node:dns/promises";
 import type { EgressPolicy } from "@belljar/contracts";
-import {
-  formatAuthorityHost,
-  ipBytes,
-  isIpLiteral,
-  isLoopbackIp,
-  isPrivateOrReservedIp,
-} from "@belljar/contracts";
+import { ipBytes, isLoopbackIp, isPrivateOrReservedIp } from "@belljar/contracts";
 
 const CREDENTIAL_HEADER =
   /^(?:cookie|set-cookie)$|(?:token|secret|key|session|password|passwd|credential|auth(?!ors?(?![a-z]))|csrf|xsrf|jwt|bearer|signature)/i;
+const CREDENTIAL_PARAM =
+  /(?:token|secret|api[-_]?key|password|passwd|session|credential)|^(?:key|auth|sig|signature|cookie|code|state|id_token|access_token|refresh_token|client_secret)$/i;
+const URL_HEADER = /^(?:location|referer|referrer)$/;
 
 /** The one rule for which header values never leave Belljar: receipts, captured requests, exports, recordings. */
 export const isCredentialHeader = (name: string): boolean => CREDENTIAL_HEADER.test(name);
 
-const URL_BEARING_HEADER_NAMES = new Set(["location", "referer", "referrer"]);
-
-const REDACTED_QUERY_PARAM_PATTERN =
-  /(?:token|secret|api[-_]?key|password|passwd|session|credential)|^(?:key|auth|sig|signature|cookie|code|state|id_token|access_token|refresh_token|client_secret)$/i;
-
 export function redactHeaders(
-  headers: Record<string, string | string[] | undefined>,
+  headers: Readonly<Record<string, string | readonly string[] | undefined>>,
 ): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [rawKey, rawValue] of Object.entries(headers)) {
-    if (rawValue === undefined) continue;
-    const key = rawKey.toLowerCase();
-    if (isCredentialHeader(key)) {
-      out[key] = "[REDACTED]";
-      continue;
-    }
-    if (URL_BEARING_HEADER_NAMES.has(key)) {
-      out[key] = Array.isArray(rawValue) ? rawValue.map((v) => redactUrl(v)).join(", ") : redactUrl(rawValue);
-      continue;
-    }
-    out[key] = Array.isArray(rawValue) ? rawValue.join(", ") : rawValue;
-  }
-  return out;
+  const shown = Object.entries(headers).flatMap(([rawName, value]) => {
+    if (value === undefined) return [];
+    const name = rawName.toLowerCase();
+    if (isCredentialHeader(name)) return [[name, "[REDACTED]"]];
+    const values = typeof value === "string" ? [value] : value;
+    return [[name, (URL_HEADER.test(name) ? values.map(redactUrl) : values).join(", ")]];
+  });
+  return Object.fromEntries(shown);
 }
 
-export function redactUrl(rawUrl: string): string {
-  const formatRedacted = (parsed: URL, relative: boolean): string => {
-    if (parsed.username || parsed.password) {
-      parsed.username = "";
-      parsed.password = "";
-    }
-    const redactedHash = parsed.hash.length > 1 ? "#REDACTED" : "";
-    const prefix = relative ? parsed.pathname : `${parsed.origin}${parsed.pathname}`;
-    if (parsed.searchParams.size === 0) {
-      return `${prefix}${redactedHash}`;
-    }
-    const sanitized = new URLSearchParams();
-    for (const [k, v] of parsed.searchParams.entries()) {
-      if (REDACTED_QUERY_PARAM_PATTERN.test(k)) {
-        sanitized.append(k, "[REDACTED]");
-      } else {
-        sanitized.append(k, v);
-      }
-    }
-    const qs = sanitized.toString();
-    return `${prefix}${qs ? `?${qs}` : ""}${redactedHash}`;
-  };
-
-  try {
-    return formatRedacted(new URL(rawUrl), false);
-  } catch {
-    try {
-      return formatRedacted(new URL(rawUrl, "http://belljar.invalid"), true);
-    } catch {
-      return rawUrl;
-    }
-  }
+/** The URL without its user, its fragment, and the values of parameters that carry credentials. */
+export function redactUrl(raw: string): string {
+  const absolute = URL.parse(raw);
+  const url = absolute ?? URL.parse(raw, "http://belljar.invalid");
+  if (!url) return raw;
+  const query = new URLSearchParams();
+  for (const [name, value] of url.searchParams)
+    query.append(name, CREDENTIAL_PARAM.test(name) ? "[REDACTED]" : value);
+  const path = `${absolute ? url.origin : ""}${url.pathname}`;
+  return `${path}${query.size ? `?${query}` : ""}${url.hash.length > 1 ? "#REDACTED" : ""}`;
 }
 
 export interface ParsedTarget {
-  protocol: "http:" | "https:";
-  hostname: string;
-  port: number;
-  origin: string;
-  hostPort: string;
+  readonly protocol: "http:" | "https:";
+  readonly hostname: string;
+  readonly port: number;
+  readonly origin: string;
 }
 
-export function parseTargetUrl(rawUrl: string): ParsedTarget | null {
-  try {
-    const url = new URL(rawUrl);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-    const port = url.port ? Number.parseInt(url.port, 10) : url.protocol === "https:" ? 443 : 80;
-    const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    return {
-      protocol: url.protocol,
-      hostname,
-      port,
-      origin: url.origin.toLowerCase(),
-      hostPort: `${hostname}:${port}`,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function parseConnectAuthority(authority: string): ParsedTarget | null {
-  const trimmed = authority.trim();
-  let hostname: string;
-  let portStr: string;
-  if (trimmed.startsWith("[")) {
-    const closeIdx = trimmed.indexOf("]");
-    if (closeIdx === -1 || trimmed[closeIdx + 1] !== ":") return null;
-    hostname = trimmed.slice(1, closeIdx).toLowerCase();
-    portStr = trimmed.slice(closeIdx + 2);
-  } else {
-    const colonIdx = trimmed.lastIndexOf(":");
-    if (colonIdx === -1) return null;
-    hostname = trimmed.slice(0, colonIdx).toLowerCase();
-    portStr = trimmed.slice(colonIdx + 1);
-  }
-  if (!/^[1-9]\d{0,4}$/.test(portStr)) return null;
-  const port = Number.parseInt(portStr, 10);
-  if (!hostname || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
-  const hostForOrigin = formatAuthorityHost(hostname);
-  const origin = port === 443 ? `https://${hostForOrigin}` : `https://${hostForOrigin}:${port}`;
+export function parseTargetUrl(raw: string): ParsedTarget | null {
+  const url = URL.parse(raw);
+  if (url?.protocol !== "http:" && url?.protocol !== "https:") return null;
+  const { protocol, port, origin } = url;
   return {
-    protocol: "https:",
-    hostname,
-    port,
-    origin,
-    hostPort: `${hostForOrigin}:${port}`,
+    protocol,
+    hostname: url.hostname.replace(/^\[|\]$/g, "").toLowerCase(),
+    port: Number(port) || (protocol === "https:" ? 443 : 80),
+    origin: origin.toLowerCase(),
   };
 }
 
-export function hostMatchesPattern(hostname: string, pattern: string): boolean {
-  const norm = pattern.trim().toLowerCase();
-  if (!norm) return false;
-  if (norm === "*") return hostname.length > 0;
-  if (norm.startsWith("*.")) {
-    const suffix = norm.slice(2);
-    return hostname === suffix || hostname.endsWith(`.${suffix}`);
-  }
-  return hostname === norm;
-}
+/** `host:port`, the port spelled out. */
+export const parseConnectAuthority = (authority: string): ParsedTarget | null =>
+  /^(?:\[[^\]]+\]|[^:[\]/?#@\\]+):[1-9]\d{0,4}$/.test(authority.trim())
+    ? parseTargetUrl(`https://${authority.trim()}`)
+    : null;
 
-function originMatchesTarget(allowedOrigin: string, target: ParsedTarget, isConnect: boolean): boolean {
-  const parsed = parseTargetUrl(allowedOrigin);
-  if (!parsed) return false;
-  if (isConnect) {
-    return parsed.hostname === target.hostname && parsed.port === target.port;
-  }
-  return parsed.origin === target.origin;
+export function hostMatchesPattern(hostname: string, rawPattern: string): boolean {
+  const pattern = rawPattern.trim().toLowerCase();
+  if (!pattern || !hostname) return false;
+  if (!pattern.startsWith("*.")) return pattern === "*" || hostname === pattern;
+  return `.${hostname}`.endsWith(pattern.slice(1));
 }
 
 export interface EgressDecision {
-  allowed: boolean;
-  reason?: string;
-  loopbackAuthorized?: boolean;
+  readonly allowed: boolean;
+  readonly reason?: string;
+  /** The policy names this very origin as loopback, so it may only be loopback. */
+  readonly isLoopback?: boolean;
 }
 
+/** What the policy says about a destination as written. A CONNECT does not say its protocol. */
 export function evaluateTargetPolicy(
   target: ParsedTarget,
   policy: EgressPolicy,
   isConnect: boolean,
 ): EgressDecision {
-  const loopbackAuthorized = (policy.allowLoopbackOrigins ?? []).some((o) =>
-    originMatchesTarget(o, target, isConnect),
-  );
-  if (loopbackAuthorized) {
-    return { allowed: true, loopbackAuthorized: true };
-  }
-
-  if (isIpLiteral(target.hostname) && isPrivateOrReservedIp(target.hostname) && !policy.allowPrivateIps) {
+  const isTarget = (entry: string) => {
+    const origin = parseTargetUrl(entry);
+    if (!isConnect) return origin?.origin === target.origin;
+    return origin?.hostname === target.hostname && origin.port === target.port;
+  };
+  const { allowedOrigins = [], allowedHosts = [], allowLoopbackOrigins = [] } = policy;
+  if (allowLoopbackOrigins.some(isTarget)) return { allowed: true, isLoopback: true };
+  if (!policy.allowPrivateIps && ipBytes(target.hostname) && isPrivateOrReservedIp(target.hostname))
     return { allowed: false, reason: "ssrf_private_ip_blocked" };
-  }
-
-  if (policy.allowPublicInternet) {
-    return { allowed: true, loopbackAuthorized: false };
-  }
-
-  const matchesOrigin = (policy.allowedOrigins ?? []).some(
-    (o) => o.trim() === "*" || originMatchesTarget(o, target, isConnect),
-  );
-  const matchesHost = (policy.allowedHosts ?? []).some((h) => hostMatchesPattern(target.hostname, h));
-
-  if (!matchesOrigin && !matchesHost) {
-    return { allowed: false, reason: "origin_not_allowed" };
-  }
-  return { allowed: true, loopbackAuthorized: false };
+  const isListed =
+    policy.allowPublicInternet ||
+    allowedOrigins.some((entry) => entry.trim() === "*" || isTarget(entry)) ||
+    allowedHosts.some((pattern) => hostMatchesPattern(target.hostname, pattern));
+  return isListed ? { allowed: true } : { allowed: false, reason: "origin_not_allowed" };
 }
 
+export type CheckedAddress = { readonly allowed: true; readonly ip: string; readonly family: 4 | 6 };
+
+/** Looks the destination up and checks every address it has; the one returned is the one to dial. */
 export async function resolveAndValidateTarget(
   target: ParsedTarget,
   policy: EgressPolicy,
   isConnect: boolean,
-): Promise<{ allowed: true; ip: string; family: 4 | 6 } | { allowed: false; reason: string }> {
-  const decision = evaluateTargetPolicy(target, policy, isConnect);
-  if (!decision.allowed) {
-    return { allowed: false, reason: decision.reason ?? "origin_not_allowed" };
-  }
-
-  let addresses: Array<{ address: string; family: number }>;
+): Promise<CheckedAddress | { readonly allowed: false; readonly reason: string }> {
+  const refuse = (reason: string) => ({ allowed: false as const, reason });
+  const { allowed, reason, isLoopback } = evaluateTargetPolicy(target, policy, isConnect);
+  if (!allowed) return refuse(reason ?? "origin_not_allowed");
   const literal = ipBytes(target.hostname);
-  if (literal) {
-    addresses = [{ address: target.hostname, family: literal.byteLength === 4 ? 4 : 6 }];
-  } else {
-    try {
-      addresses = await dnsLookup(target.hostname, { all: true, verbatim: true });
-    } catch {
-      return { allowed: false, reason: "dns_resolution_failed" };
-    }
+  const addresses = literal
+    ? [{ address: target.hostname, family: literal.length === 4 ? 4 : 6 }]
+    : await dns.lookup(target.hostname, { all: true, verbatim: true }).catch(() => []);
+  const [first] = addresses;
+  if (!first) return refuse("dns_resolution_failed");
+  for (const { address } of addresses) {
+    if (isLoopback && !isLoopbackIp(address)) return refuse("ssrf_non_loopback_resolved");
+    if (!isLoopback && !policy.allowPrivateIps && isPrivateOrReservedIp(address))
+      return refuse("ssrf_private_ip_blocked");
   }
-
-  if (addresses.length === 0) {
-    return { allowed: false, reason: "dns_resolution_empty" };
-  }
-
-  for (const entry of addresses) {
-    if (decision.loopbackAuthorized) {
-      if (!isLoopbackIp(entry.address)) {
-        return { allowed: false, reason: "ssrf_non_loopback_resolved" };
-      }
-      continue;
-    }
-    if (!policy.allowPrivateIps && isPrivateOrReservedIp(entry.address)) {
-      return { allowed: false, reason: "ssrf_private_ip_blocked" };
-    }
-  }
-
-  const chosen = addresses[0];
-  if (!chosen) {
-    return { allowed: false, reason: "dns_resolution_failed" };
-  }
-  return {
-    allowed: true,
-    ip: chosen.address,
-    family: chosen.family === 6 ? 6 : 4,
-  };
+  return { allowed: true, ip: first.address, family: first.family === 6 ? 6 : 4 };
 }

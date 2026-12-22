@@ -21,40 +21,32 @@ import {
   generateReceiptSigningKeyPair,
   type PageSnapshot,
   type SessionTraceHandle,
+  type SignedTrace,
 } from "@belljar/sdk";
-import { TraceRecorder } from "../../runtime/test/trace-fixture.ts";
+import { handmade } from "../../runtime/test/trace-fixture.ts";
 import { createMcpHandler } from "../src/mcp.ts";
-import { replayTraceHermetic, resolveViewTraceSource, runTraceCommand } from "../src/trace-command.ts";
+import { resolveViewTraceSource, runTraceCommand } from "../src/trace-command.ts";
 import { writeTimelineHtmlFromText } from "../src/view.ts";
 
-function buildSignedHttpTrace(traceId = "trace-phase4a-1") {
+const ITEMS = { items: [{ id: 1, name: "widget" }] };
+
+async function buildSignedHttpTrace(traceId = "trace-phase4a-1", origin = "https://api.example.test") {
   const keys = generateReceiptSigningKeyPair();
-  const recorder = new TraceRecorder({
-    traceId,
-    principalId: "principal-test",
-    startUrl: "https://api.example.test/",
-  });
-  recorder.recordHttp({
-    method: "GET",
-    url: "https://api.example.test/v1/items",
-    status: 200,
-    contentType: "application/json",
-    responseBody: { items: [{ id: 1, name: "widget" }] },
-  });
-  const signed = recorder.finalize(keys.privateKeyPem);
-  return { signed, keys };
+  const recording = handmade({ traceId, startUrl: `${origin}/` });
+  recording.asked(`${origin}/v1/items`, { responseBody: ITEMS });
+  return { signed: await recording.sign(keys.privateKeyPem), keys };
 }
 
-function buildSignedBrowserTrace(traceId = "trace-browser-1", url = "https://app.example.test/home") {
+async function buildSignedBrowserTrace(
+  traceId = "trace-browser-1",
+  url = "https://app.example.test/home",
+  record?: (recording: ReturnType<typeof handmade>) => void,
+) {
   const keys = generateReceiptSigningKeyPair();
-  const recorder = new TraceRecorder({
-    traceId,
-    principalId: "principal-test",
-    startUrl: url,
-  });
-  recorder.recordNavigate({ url, finalUrl: url, status: 200 });
-  const signed = recorder.finalize(keys.privateKeyPem);
-  return { signed, keys };
+  const recording = handmade({ traceId, startUrl: url });
+  recording.went(url);
+  record?.(recording);
+  return { signed: await recording.sign(keys.privateKeyPem), keys };
 }
 
 async function captureConsole<T>(fn: () => Promise<T>) {
@@ -80,7 +72,7 @@ async function captureConsole<T>(fn: () => Promise<T>) {
 }
 
 function fakeTraceSession(
-  signed: ReturnType<typeof buildSignedBrowserTrace>["signed"],
+  signed: SignedTrace,
   opts: {
     startDelayMs?: number;
     startFail?: Error;
@@ -160,8 +152,6 @@ function fakeTraceSession(
           return resolvedId;
         },
         startedAtMs: 1_700_000_000_000,
-        droppedExchanges: 0,
-        recorder: undefined,
         ready,
         stop: async () => {
           await ready;
@@ -205,7 +195,6 @@ function fakeTraceSession(
         traceId: signed.traceId,
         ndjson: signed.ndjson,
         sha256: fileSha,
-        bodySha256: signed.sha256,
         publicKeyPem: signed.publicKeyPem,
         keyPinned: dlOpts?.publicKeyPem !== undefined,
         bytes: bytes.byteLength,
@@ -221,7 +210,7 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
   test("belljar trace compile refuses unpinned by default and emits TypeScript with --public-key or --allow-unpinned", async () => {
     const dir = mkdtempSync(join(tmpdir(), "belljar-trace-cli-"));
     try {
-      const { signed, keys } = buildSignedHttpTrace();
+      const { signed, keys } = await buildSignedHttpTrace();
       const traceFile = join(dir, "sample.belljartrace");
       const keyFile = join(dir, "signer.pub.pem");
       const outTs = join(dir, "workflow.ts");
@@ -272,42 +261,43 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
     }
   });
 
-  test("belljar trace replay --hermetic replays offline and rejects tampered NDJSON", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "belljar-trace-hermetic-"));
+  test("belljar trace replay runs a recording, and refuses one that was changed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-trace-replay-"));
+    const site = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json(ITEMS) });
     try {
-      const { signed, keys } = buildSignedHttpTrace("trace-hermetic-1");
-      const traceFile = join(dir, "ok.belljartrace");
-      const tamperedFile = join(dir, "tampered.belljartrace");
-      const keyFile = join(dir, "signer.pub.pem");
-      writeFileSync(traceFile, signed.ndjson, "utf8");
-      writeFileSync(tamperedFile, signed.ndjson.replace("widget", "gadget"), "utf8");
-      writeFileSync(keyFile, keys.publicKeyPem, "utf8");
+      const origin = `http://127.0.0.1:${site.port}`;
+      const { signed, keys } = await buildSignedHttpTrace("trace-replay-1", origin);
+      const [traceFile, changedFile, keyFile] = ["ok", "changed", "key"].map((name) => join(dir, name));
+      writeFileSync(traceFile as string, signed.ndjson);
+      writeFileSync(changedFile as string, signed.ndjson.replace("widget", "gadget"));
+      writeFileSync(keyFile as string, keys.publicKeyPem);
+      const allow = [
+        "--public-key",
+        keyFile as string,
+        "--allow",
+        origin,
+        "--allow-loopback-egress",
+        "--json",
+      ];
+      const replay = (file = "") => captureConsole(() => runTraceCommand(["replay", file, ...allow]));
 
-      const okRun = await captureConsole(() =>
-        runTraceCommand(["replay", traceFile, "--public-key", keyFile, "--hermetic", "--json"]),
-      );
-      expect(okRun.result).toBe(0);
-      expect(JSON.parse(okRun.stdout)).toMatchObject({
-        ok: true,
-        mode: "hermetic",
-        traceId: "trace-hermetic-1",
-        httpReplayCount: 1,
-        stepsExecuted: 1,
+      const done = await replay(traceFile);
+      expect(done.result).toBe(0);
+      expect(JSON.parse(done.stdout)).toMatchObject({
+        ...{ ok: true, traceId: "trace-replay-1", keyPinned: true, httpReplayCount: 1, stepsExecuted: 1 },
       });
-
-      const badRun = await captureConsole(() =>
-        runTraceCommand(["replay", tamperedFile, "--public-key", keyFile, "--hermetic", "--json"]),
-      );
-      expect(badRun.result).toBe(1);
-      expect(JSON.parse(badRun.stdout)).toMatchObject({ ok: false, code: "hash_mismatch" });
+      const changed = await replay(changedFile);
+      expect(changed.result).toBe(1);
+      expect(JSON.parse(changed.stdout)).toMatchObject({ ok: false, code: "signature_invalid" });
     } finally {
+      site.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
   test("MCP browser_trace and browser_trace_replay enforce outRoot confinement, 0600 mode, and pinning", async () => {
     const outDir = mkdtempSync(join(tmpdir(), "belljar-mcp-trace-"));
-    const { signed, keys } = buildSignedBrowserTrace("trace-mcp-1");
+    const { signed, keys } = await buildSignedBrowserTrace("trace-mcp-1");
     const fake = fakeTraceSession(signed);
     const handler = createMcpHandler({
       isRemote: true,
@@ -371,13 +361,11 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
         ok: boolean;
         traceId: string;
         sha256: string;
-        bodySha256: string;
         path: string;
       };
       expect(stopMeta.ok).toBe(true);
       expect(stopMeta.traceId).toBe("trace-mcp-1");
       expect(stopMeta.sha256).toBe(sha256Hex(Buffer.from(signed.ndjson, "utf8")));
-      expect(stopMeta.bodySha256).toBe(signed.sha256);
       expect(statSync(stopMeta.path).mode & 0o777).toBe(0o600);
 
       const listed = await callTool(5, "browser_trace", { sessionId, action: "list" });
@@ -416,7 +404,6 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
       const unpinnedReplay = await callTool(7, "browser_trace_replay", {
         sessionId,
         tracePath: "saved.belljartrace",
-        mode: "hermetic",
       });
       expect(unpinnedReplay.isError).toBe(true);
       expect(unpinnedReplay.content[0]?.text).toContain("unpinned_trace_key");
@@ -424,7 +411,6 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
       const unpinnedTraceIdReplay = await callTool(71, "browser_trace_replay", {
         sessionId,
         traceId: "trace-mcp-1",
-        mode: "compiled",
       });
       expect(unpinnedTraceIdReplay.isError).toBe(true);
       expect(unpinnedTraceIdReplay.content[0]?.text).toContain("unpinned_trace_key");
@@ -434,35 +420,11 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
         sessionId,
         tracePath: "../secret.belljartrace",
         allowUnpinned: true,
-        mode: "hermetic",
       });
       expect(traversalReplay.isError).toBe(true);
       expect(traversalReplay.content[0]?.text).toContain("out_path_outside_root");
 
-      // Pinned hermetic replay succeeds; params in hermetic mode are rejected.
       writeFileSync(join(outDir, "pub.pem"), keys.publicKeyPem, { mode: 0o600 });
-      const hermeticParamsErr = await callTool(81, "browser_trace_replay", {
-        sessionId,
-        tracePath: "saved.belljartrace",
-        publicKeyPath: "pub.pem",
-        mode: "hermetic",
-        params: { q: "x" },
-      });
-      expect(hermeticParamsErr.isError).toBe(true);
-      expect(hermeticParamsErr.content[0]?.text).toContain("invalid_argument");
-
-      const hermeticReplay = await callTool(9, "browser_trace_replay", {
-        sessionId,
-        tracePath: "saved.belljartrace",
-        publicKeyPath: "pub.pem",
-        mode: "hermetic",
-      });
-      expect(hermeticReplay.isError).toBeUndefined();
-      expect(JSON.parse(hermeticReplay.content[0]?.text ?? "{}")).toMatchObject({
-        ok: true,
-        mode: "hermetic",
-        traceId: "trace-mcp-1",
-      });
 
       // Compiled replay by traceId with pinned publicKeyPath drives session.goto.
       const gotosBefore = fake.getGotoCalls();
@@ -470,12 +432,10 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
         sessionId,
         traceId: "trace-mcp-1",
         publicKeyPath: "pub.pem",
-        mode: "compiled",
       });
       expect(compiledReplay.isError).toBeUndefined();
       expect(JSON.parse(compiledReplay.content[0]?.text ?? "{}")).toMatchObject({
         ok: true,
-        mode: "compiled",
         traceId: "trace-mcp-1",
         browserStepCount: 1,
       });
@@ -488,22 +448,10 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
 
   test("MCP browser_trace_replay refuses traces containing secret steps before executing any action", async () => {
     const outDir = mkdtempSync(join(tmpdir(), "belljar-mcp-secret-trace-"));
-    const keys = generateReceiptSigningKeyPair();
-    const rec = new TraceRecorder({
-      traceId: "trace-with-secret",
-      principalId: "p1",
-      startUrl: "https://app.example.test/login",
-    });
-    rec.recordNavigate({
-      url: "https://app.example.test/login",
-      finalUrl: "https://app.example.test/login",
-      status: 200,
-    });
-    rec.recordAction(
-      { op: "fill", target: "#pwd", secret: "api_key" },
-      { effect: "confirmed", url: "https://app.example.test/login", evidence: {} },
+    const login = "https://app.example.test/login";
+    const { signed, keys } = await buildSignedBrowserTrace("trace-with-secret", login, (recording) =>
+      recording.did({ op: "fill", target: "#pwd", secret: "api_key" }, { url: login }),
     );
-    const signed = rec.finalize(keys.privateKeyPem);
     writeFileSync(join(outDir, "secret.belljartrace"), signed.ndjson, { mode: 0o600 });
     writeFileSync(join(outDir, "pub.pem"), keys.publicKeyPem, { mode: 0o600 });
 
@@ -535,7 +483,6 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
         sessionId,
         tracePath: "secret.belljartrace",
         publicKeyPath: "pub.pem",
-        mode: "compiled",
       });
       expect(refused.isError).toBe(true);
       expect(refused.content[0]?.text).toContain("secret_replay_forbidden");
@@ -549,7 +496,7 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
 
   test("MCP browser_trace(start) fails immediately on rejected remote start without poisoning activeTraces", async () => {
     const outDir = mkdtempSync(join(tmpdir(), "belljar-mcp-start-err-"));
-    const { signed } = buildSignedBrowserTrace("trace-err-1");
+    const { signed } = await buildSignedBrowserTrace("trace-err-1");
     let failNext = true;
     const fake = fakeTraceSession(signed, { startDelayMs: 10 });
     const origStart = fake.session.startTraceRecording.bind(fake.session);
@@ -597,53 +544,14 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
     }
   });
 
-  test("replayTraceHermetic handles snapshotId, refused actions, and redacted secret fills, and view bounds long labels", () => {
-    const keys = generateReceiptSigningKeyPair();
-    const rec = new TraceRecorder({
-      traceId: "trace-complex-hermetic",
-      principalId: "p1",
-      startUrl: "https://app.example.test/",
-    });
-    rec.recordSnapshot({
-      url: "https://app.example.test/",
-      snapshotId: 7,
-      tree: 'textbox "Token" @e1\nbutton "Submit" @e2',
-      estimatedTokens: 20,
-      nodes: {
-        "@e1": { ref: "@e1", role: "textbox", name: "Token" } as never,
-        "@e2": { ref: "@e2", role: "button", name: "Submit" } as never,
-      },
-    });
-    // Refused action (dropped by compileTrace)
-    rec.recordAction(
-      { op: "click", target: "@e2", snapshotId: 7 },
-      { effect: "refused", url: "https://app.example.test/", evidence: { reason: "target_disabled" } },
-    );
-    // Redacted secret fill with snapshotId (rewritten to `secret: "API_TOK"`, snapshotId stripped)
-    rec.recordAction(
-      { op: "fill", target: "@e1", value: "[REDACTED:API_TOK]", snapshotId: 7 },
-      { effect: "confirmed", url: "https://app.example.test/", evidence: {} },
-    );
-    // Confirmed click with snapshotId
-    rec.recordAction(
-      { op: "click", target: "@e2", snapshotId: 7 },
-      { effect: "confirmed", url: "https://app.example.test/done", evidence: {} },
-    );
-    const signed = rec.finalize(keys.privateKeyPem);
-    const { compileTrace, parseAndVerifyTrace } = require("@belljar/sdk") as typeof import("@belljar/sdk");
-    const verified = parseAndVerifyTrace(signed.ndjson, keys.publicKeyPem);
-    const compiled = compileTrace(verified);
-    const res = replayTraceHermetic(verified, compiled.steps);
-    expect(res.ok).toBe(true);
-    expect(res.stepsExecuted).toBe(2);
-    expect(() => replayTraceHermetic(verified, compiled.steps, { a: "b" })).toThrow(/hermetic/i);
-
+  test("a view of a recording with a long name still fits a file name", async () => {
+    const { signed } = await buildSignedHttpTrace("trace-long-label");
     // Long routerHandle:traceId label without outPath must stay under POSIX NAME_MAX (255).
-    const longLabel = `${"bjr1.".padEnd(240, "x")}:trace-complex-hermetic.belljartrace`;
+    const longLabel = `${"bjr1.".padEnd(240, "x")}:trace-long-label.belljartrace`;
     const htmlPath = writeTimelineHtmlFromText(signed.ndjson, longLabel);
     try {
       expect(existsSync(htmlPath)).toBe(true);
-      expect(readFileSync(htmlPath, "utf8")).toContain("trace-complex-hermetic");
+      expect(readFileSync(htmlPath, "utf8")).toContain("trace-long-label");
     } finally {
       rmSync(join(htmlPath, ".."), { recursive: true, force: true });
     }
@@ -664,7 +572,7 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
         }),
       ).rejects.toThrow(/Invalid remote trace target/);
 
-      const { signed } = buildSignedHttpTrace("trace-dir-key");
+      const { signed } = await buildSignedHttpTrace("trace-dir-key");
       const traceFile = join(dir, "t.belljartrace");
       writeFileSync(traceFile, signed.ndjson, "utf8");
       const badKey = await captureConsole(() =>
@@ -677,7 +585,7 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
   });
 
   test("resolveViewTraceSource fetches and verifies a remote trace from a loopback stub", async () => {
-    const { signed } = buildSignedHttpTrace("trace-view-1");
+    const { signed } = await buildSignedHttpTrace("trace-view-1");
     let tamper = false;
     const dir = mkdtempSync(join(tmpdir(), "belljar-view-remote-"));
     const keyFile = join(dir, "api.key");
@@ -745,7 +653,7 @@ describe("Phase 4A CLI & MCP traces (zero-Chrome)", () => {
       tamper = true;
       await expect(
         resolveViewTraceSource(`lh-1:${signed.traceId}`, { endpoint, apiKeyFile: keyFile }),
-      ).rejects.toThrow(/hash_mismatch/);
+      ).rejects.toThrow(/signature_invalid/);
     } finally {
       server.close();
       rmSync(dir, { recursive: true, force: true });

@@ -10,7 +10,7 @@ import {
 } from "@belljar/contracts";
 import { type BrowserSlot, BrowserSlots, type LocalLeaseProviderOptions } from "./browser-slots.ts";
 import type { ChromeBinaryInfo } from "./chrome-binary.ts";
-import type { PinnedProxyHostMap } from "./egress/proxy-config.ts";
+import type { PinnedProxyHostMap } from "./egress/proxy.ts";
 import type { SecretVault } from "./egress.ts";
 import { capacityFromAdmission, refuseAcquire, singleFlightTeardown } from "./lease-capacity.ts";
 import { LeaseCustody } from "./lease-custody.ts";

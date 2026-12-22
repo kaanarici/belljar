@@ -515,8 +515,10 @@ const webMcpAndYield: Scenario = ({ visit }) =>
       "region",
       "canary",
     ]);
-    const exported = (await session.exportApiSpec()).toWebMcpTools?.() ?? [];
-    assert(exported.some((t) => t.action?.includes("/api/deployments/{deploymentId}") && t.readOnlyHint));
+    const { endpoints } = await session.exportApiSpec();
+    assert(
+      endpoints.some((e) => e.method === "GET" && e.urlTemplate.endsWith("/api/deployments/{deploymentId}")),
+    );
 
     const click = { op: "click", target: "#handoff-target-btn" } as const;
     const move = { type: "move", x: 120, y: 120 };
