@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { SecretResolver } from "@belljar/contracts";
-import { redactUrl } from "@belljar/engine";
+import { isCredentialHeader, redactUrl } from "@belljar/engine";
 
-const SECRET_HEADER_PATTERN =
-  /^(?:authorization|proxy-authorization|cookie|set-cookie)$|(?:token|secret|api[-_]?key|key|session|password|passwd|credential)/i;
 const URL_BEARING_HEADER_NAMES = new Set(["location", "referer", "referrer"]);
 const SECRET_FIELD_PATTERN =
   /(?:password|passwd|secret|token|api[-_]?key|authorization|cookie|credential|session|ssn|credit[-_]?card)|^(?:key|auth|sig|signature|code|state)$/i;
@@ -30,7 +28,7 @@ export function redactRecordHeaders(headers: Record<string, string | undefined>)
     if (AUTH_HEADER_NAMES.has(key)) {
       hasAuthHeader = true;
     }
-    if (SECRET_HEADER_PATTERN.test(key)) {
+    if (isCredentialHeader(key)) {
       out[key] = "[REDACTED]";
       redacted.push(`header:${key}`);
       continue;
