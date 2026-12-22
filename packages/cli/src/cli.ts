@@ -19,7 +19,8 @@ import { runDoctor } from "./doctor.ts";
 import { runMcpCommand } from "./mcp.ts";
 import { parseIntFlag, runOpenCommand } from "./open-command.ts";
 import { STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
-import { writeTimelineHtml } from "./view.ts";
+import { resolveViewTraceSource, runTraceCommand } from "./trace-command.ts";
+import { writeTimelineHtmlFromText } from "./view.ts";
 
 export { chromeFlavorWarning } from "./doctor.ts";
 
@@ -36,7 +37,8 @@ function usage(): string {
     "  open <url> --allow <o>  Open a URL in a single-use browser and print its snapshot",
     "  browse <subcommand>     Stateful session: open, goto, snapshot, click, fill, act, tabs, handoff, resume, close",
     "  mcp [--allow <o>]       Serve browser tools over MCP (stdio, or loopback HTTP with --http)",
-    "  view <trace>            Render a .belljartrace or receipts JSON as a static HTML timeline",
+    "  view <trace>            Render a .belljartrace, receipts JSON, or remote leaseHandle[:traceId] as HTML",
+    "  trace <sub> <file>      Compile or deterministically replay a signed .belljartrace (compile, replay)",
     "  skill                   Print the Belljar agent skill (SKILL.md)",
     "  daemon status|stop      Inspect or stop the local daemon that browse auto-starts",
     "  workspace <sub> <id>    Persistent files (ls, put, get, rm, delete) that browse open --workspace mounts",
@@ -123,21 +125,29 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
   },
   view: {
     name: "view",
-    usageLine: "view <trace.belljartrace|receipts.json> [--out <path>]",
+    usageLine: "view <trace.belljartrace|receipts.json|leaseHandle[:traceId]> [options]",
     summary:
-      "Render a .belljartrace NDJSON file or a flight-trace / receipts JSON export as a self-contained HTML timeline.",
+      "Render a .belljartrace NDJSON file, receipts JSON export, or verified remote lease trace as a self-contained HTML timeline.",
     allowPositionals: true,
     options: {
       out: option("<path>", "Write HTML here (default: a temp .html file)"),
+      endpoint: option("<url>", "Remote daemon or router URL (or BELLJAR_ENDPOINT)"),
+      "api-key-file": option("<path>", "API key file for --endpoint (or BELLJAR_API_KEY_FILE)"),
     },
     run: async (parsed, usageText) => {
       const [input, ...extra] = parsed.positionals;
       if (!input || extra.length > 0) {
-        console.error(`Expected exactly one input file.\n\n${usageText}`);
+        console.error(`Expected exactly one input file or lease handle.\n\n${usageText}`);
         return 1;
       }
       try {
-        console.log(writeTimelineHtml(input, getTrimmedString(parsed.values.out)));
+        const source = await resolveViewTraceSource(input, {
+          endpoint: getTrimmedString(parsed.values.endpoint),
+          apiKeyFile: getTrimmedString(parsed.values["api-key-file"]),
+        });
+        console.log(
+          writeTimelineHtmlFromText(source.ndjson, source.label, getTrimmedString(parsed.values.out)),
+        );
         return 0;
       } catch (error) {
         console.error(error instanceof Error ? error.message : String(error));
@@ -388,6 +398,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDependencies =
   if (command === "workspace") return (await import("./workspace-command.ts")).runWorkspaceCommand(rest);
   if (command === "extension") return (await import("./extension-command.ts")).runExtensionCommand(rest);
   if (command === "audit") return (await import("./audit-command.ts")).runAuditCommand(rest);
+  if (command === "trace") return runTraceCommand(rest);
 
   const spec = LOCAL_COMMANDS[command];
   if (!spec) {

@@ -34,6 +34,7 @@ import {
 import { fileResponse, listStagedUploads, serveArchivedDownloads } from "./lease-artifacts.ts";
 import { listLeaseDownloads, resolveLeaseDownload } from "./lease-files.ts";
 import { handleLeaseSecretsRoute } from "./lease-secrets.ts";
+import { handleLeaseTracesRoute } from "./lease-traces.ts";
 import type { DaemonLeaseManager } from "./leases.ts";
 import { handleLiveRoute } from "./live-route.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -181,6 +182,10 @@ export async function serveLeaseRequest(
   if (req.method === "GET" && /^\/(downloads(\/[^/]+)?|uploads)$/.test(subPath)) {
     return serveLeaseFileReads(req, manager, auth, leaseId, subPath, requestId);
   }
+
+  // Traces sit beside the file reads so an API key still reads them once the lease is gone.
+  const traces = await handleLeaseTracesRoute(req, subPath, leaseId, manager, requestId, auth);
+  if (traces) return traces;
 
   return serveLeaseResource(req, srv, url, leaseId, subPath, origin, manager, requestId, toPublicWsOrigin);
 }

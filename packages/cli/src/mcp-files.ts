@@ -13,7 +13,7 @@ const outPathSchema = str(
   "New file inside the server's output dir (absolute or relative to it; never overwritten); default: a fresh subdir",
 );
 
-type OutputRoot = { configuredRoot: string; canonicalRoot: string };
+export type OutputRoot = { configuredRoot: string; canonicalRoot: string };
 
 /** The one directory MCP may write into: `--output-dir`, else a private temp dir made on first use. */
 export function outputRoot(configured: string | undefined): () => OutputRoot {
@@ -31,7 +31,7 @@ const inside = (root: string, path: string) => path === root || path.startsWith(
 const escapes = () => new ToolError("outPath must stay inside the MCP output dir", "out_path_outside_root");
 
 /** Resolves `raw` strictly inside `root`: no `..` segments, no symlinked parent, no existing file. */
-function outputPath(
+export function outputPath(
   { configuredRoot, canonicalRoot: root }: OutputRoot,
   raw: string | undefined,
   fallbackName: string,

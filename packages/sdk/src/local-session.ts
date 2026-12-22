@@ -12,6 +12,7 @@ import {
   streamWatchCatalog,
   toWireSnapshotOptions,
 } from "@belljar/contracts";
+import type { ListLeaseTracesReply } from "@belljar/contracts/traces";
 import {
   RuntimeSession,
   type RuntimeSessionOptions,
@@ -20,6 +21,7 @@ import {
   type WatchOptions,
 } from "@belljar/runtime";
 import { CatalogClient } from "./generated/catalog-client.ts";
+import type { DownloadedLeaseTrace } from "./remote-trace.ts";
 import type { SessionOpsFacade } from "./session-ops.ts";
 
 const localCatalogDispatcher = new CatalogDispatcher(runtimeCatalogHandlers);
@@ -97,5 +99,16 @@ export class LocalSession extends RuntimeSession implements SessionOpsFacade {
 
   override watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void> {
     return streamWatchCatalog((args) => this.#catalog.watch(args), options);
+  }
+
+  async listTraces(): Promise<ListLeaseTracesReply> {
+    const active = this.activeTraceRecording();
+    return { ...(active ? { active } : {}), traces: [] };
+  }
+
+  async downloadTrace(_traceId: string, _destPath?: string): Promise<DownloadedLeaseTrace> {
+    throw new Error(
+      "downloadTrace is only supported on remote sessions; local traces are returned by handle.stop()",
+    );
   }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// FleetRouter `/v1/workspaces*` and post-close `/v1/leases/:handle/downloads*`, delegating to the shared
-// `@belljar/contracts` artifact HTTP & CLI handlers so files outlive both the lease and its daemon.
+// FleetRouter `/v1/workspaces*` and post-close `/v1/leases/:handle/{downloads,traces}*`, delegating to the
+// shared `@belljar/contracts` artifact HTTP & CLI handlers so files outlive both the lease and its daemon.
 import { debuglog } from "node:util";
 import { ArtifactCli, ArtifactHttp, type ArtifactStore, HTTP_V1_ROUTES } from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
@@ -9,6 +9,7 @@ import {
   type ExtensionDeniedHook,
   serveExtensionRoute,
 } from "@belljar/contracts/extensions";
+import { serveArchivedTraces } from "@belljar/contracts/traces";
 import type { ResolvedRouterAudit } from "./audit-routes.ts";
 import { extractBearer, makeRouterError } from "./proxy.ts";
 
@@ -34,6 +35,16 @@ export function isLeaseDownloadRead(method: string, subPath: string): boolean {
   return method === "GET" && /^\/downloads(\/[^/]+)?$/.test(subPath);
 }
 
+/** `GET /traces` or `GET /traces/:traceId` under a lease. */
+export function isLeaseTraceRead(method: string, subPath: string): boolean {
+  return method === "GET" && /^\/traces(\/[^/]+)?$/.test(subPath);
+}
+
+/** `GET /downloads*` or `GET /traces*` under a lease (eligible for post-close archive fallback). */
+export function isLeaseArchivedRead(method: string, subPath: string): boolean {
+  return isLeaseDownloadRead(method, subPath) || isLeaseTraceRead(method, subPath);
+}
+
 /** Downloads the owning daemon archived when the lease closed; other principals get 404. */
 export function serveArchivedLeaseDownloads(
   store: ArtifactStore,
@@ -52,6 +63,39 @@ export function serveArchivedLeaseDownloads(
     return Promise.resolve(makeRouterError(400, "bad_request", requestId, { reason: "invalid_filename" }));
   }
   return ArtifactHttp.serveArchivedDownloads(store, principalId, leaseId, filename, requestId);
+}
+
+/** Traces the owning daemon archived when the lease closed; other principals get 404. */
+export function serveArchivedLeaseTraces(
+  store: ArtifactStore,
+  principalId: string,
+  leaseId: string,
+  subPath: string,
+  requestId: string,
+): Promise<Response> {
+  if (subPath === "/traces") {
+    return serveArchivedTraces(store, principalId, leaseId, undefined, requestId);
+  }
+  let traceId: string;
+  try {
+    traceId = decodeURIComponent(subPath.slice("/traces/".length));
+  } catch {
+    return Promise.resolve(makeRouterError(400, "bad_request", requestId, { reason: "invalid_trace_id" }));
+  }
+  return serveArchivedTraces(store, principalId, leaseId, traceId, requestId);
+}
+
+/** Dispatches post-close archived lease downloads or traces to the shared artifact store. */
+export function serveArchivedLeaseArtifact(
+  store: ArtifactStore,
+  principalId: string,
+  leaseId: string,
+  subPath: string,
+  requestId: string,
+): Promise<Response> {
+  return isLeaseTraceRead("GET", subPath)
+    ? serveArchivedLeaseTraces(store, principalId, leaseId, subPath, requestId)
+    : serveArchivedLeaseDownloads(store, principalId, leaseId, subPath, requestId);
 }
 
 /** `/v1/workspaces/:id`, `/files` and `/files/:filename` for an authenticated principal. */
@@ -146,7 +190,7 @@ export function routeFleetArtifact(
   return null;
 }
 
-/** After forwarding a key-authenticated download read: a gone lease or daemon falls back to the archive. */
+/** After forwarding a key-authenticated download or trace read: a gone lease or daemon falls back to the archive. */
 export async function archivedFallback(
   forwarded: Response,
   { artifactStore }: ArtifactRouteOptions,
@@ -161,9 +205,9 @@ export async function archivedFallback(
       const body = (await forwarded.clone().json()) as { error?: { reason?: string } } | null;
       if (body?.error?.reason && body.error.reason !== "lease_not_found") return forwarded;
     } catch (error) {
-      log(`downloads: unreadable 404 body: ${String(error)}`);
+      log(`artifacts: unreadable 404 body: ${String(error)}`);
     }
   }
-  await forwarded.body?.cancel("archived").catch((e: unknown) => log(`downloads: cancel failed: ${e}`));
-  return serveArchivedLeaseDownloads(artifactStore, actor.principalId, routed.leaseId, subPath, requestId);
+  await forwarded.body?.cancel("archived").catch((e: unknown) => log(`artifacts: cancel failed: ${e}`));
+  return serveArchivedLeaseArtifact(artifactStore, actor.principalId, routed.leaseId, subPath, requestId);
 }

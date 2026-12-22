@@ -307,6 +307,14 @@ export class BrowserSession {
   startTraceRecording(options?: Runtime.SessionTraceOptions): Runtime.SessionTraceHandle {
     return this.#runtime.startTraceRecording(options);
   }
+  listTraces() {
+    this.#access.assertOpen();
+    return this.#runtime.listTraces();
+  }
+  downloadTrace(traceId: string, destPath?: string) {
+    this.#access.assertOpen();
+    return this.#runtime.downloadTrace(traceId, destPath);
+  }
 
   receipts(): Contracts.NetworkReceipt[] {
     return this.#runtime.receipts();

@@ -141,6 +141,26 @@ export class SessionTracer {
     return { recorded, dropped };
   }
 
+  /** Records each executed step of a `run()` batch (used by SDK `run()` and MCP `browser_act`). */
+  recordBatch(
+    steps: readonly Contracts.ActionStep[],
+    receipt: Pick<Contracts.BatchActionReceipt, "steps" | "url">,
+    fallbackUrl: string,
+  ): void {
+    const recorder = this.#tracing?.recorder;
+    if (!recorder) return;
+    for (let i = 0; i < receipt.steps.length; i++) {
+      const step = steps[i];
+      const stepReceipt = receipt.steps[i];
+      if (!step || !stepReceipt) continue;
+      recorder.recordAction(step, {
+        effect: stepReceipt.effect ?? (stepReceipt.ok ? "confirmed" : "refused"),
+        url: receipt.url ?? fallbackUrl,
+        evidence: stepReceipt.evidence ?? {},
+      });
+    }
+  }
+
   assertOff(op: string): void {
     if (this.#tracing) throw new Error(`${op}() is not recorded into traces; stop the trace recording first`);
   }

@@ -17,6 +17,7 @@ import {
   streamWatchCatalog,
   toWireSnapshotOptions,
 } from "@belljar/contracts";
+import type { ListLeaseTracesReply } from "@belljar/contracts/traces";
 import {
   ActionRefusalError,
   executeSandboxedScript,
@@ -38,6 +39,12 @@ import {
   UnsupportedRemoteOperationError,
 } from "./remote-control.ts";
 import { downloadRemoteFile, listRemoteDownloads, uploadRemoteFile } from "./remote-files.ts";
+import {
+  type DownloadedLeaseTrace,
+  downloadRemoteLeaseTrace,
+  listRemoteLeaseTraces,
+  startRemoteTraceRecording,
+} from "./remote-trace.ts";
 
 export type SessionHandoff = Pick<
   HandoffController,
@@ -67,6 +74,8 @@ export interface SessionOpsFacade {
   cookieHeader(url: string): Promise<string | undefined>;
   watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void>;
   startTraceRecording(options?: SessionTraceOptions): SessionTraceHandle;
+  listTraces(): Promise<ListLeaseTracesReply>;
+  downloadTrace(traceId: string, destPath?: string): Promise<DownloadedLeaseTrace>;
   tabs(): Promise<Contracts.TabInfo[]>;
   openTab(url?: string): Promise<Contracts.TabInfo>;
   switchTab(targetId: string): Promise<Contracts.TabInfo>;
@@ -338,7 +347,9 @@ export function createRemoteSessionOps(control: RemoteBrowserControl): SessionOp
     watch(options) {
       return streamWatchCatalog((args) => catalog.watch(args), options);
     },
-    startTraceRecording: throws("startTraceRecording"),
+    startTraceRecording: (options) => startRemoteTraceRecording(control, options),
+    listTraces: () => listRemoteLeaseTraces(control),
+    downloadTrace: (traceId, destPath) => downloadRemoteLeaseTrace(control, traceId, destPath),
     async tabs() {
       return (await control.callOp("tabList", {})).value;
     },

@@ -11,6 +11,7 @@ import { archiveLeaseDownloads } from "./lease-artifacts.ts";
 import { cleanupStagedExtensions } from "./lease-extensions.ts";
 import { removeLeaseFilesDir } from "./lease-files.ts";
 import * as Lease from "./lease-model.ts";
+import { finalizeAndArchiveLeaseTraces } from "./lease-trace-store.ts";
 import { DaemonHttpError } from "./ops.ts";
 
 export interface LeaseReaperLimits {
@@ -122,7 +123,15 @@ export class LeaseReaper {
     // Fenced, so nothing new lands: copy completed downloads out before the files dir goes.
     // Archive completed downloads into the configured ArtifactStore within a bounded deadline so a degraded
     // remote store can never stall reap slots or keep browser processes alive indefinitely.
-    await raceDeadline(archiveLeaseDownloads(this.ctx.artifactStore, managed, runtime), Date.now() + 10_000);
+    // An active trace is stopped and signed here too: runtime.close() only runs later, in finishReap.
+    const store = this.ctx.artifactStore;
+    await raceDeadline(
+      Promise.all([
+        archiveLeaseDownloads(store, managed, runtime),
+        finalizeAndArchiveLeaseTraces(store, managed, runtime),
+      ]),
+      Date.now() + 10_000,
+    );
     removeLeaseFilesDir(managed);
     cleanupStagedExtensions(managed);
     return runtime;

@@ -397,9 +397,9 @@ export class RuntimeSession extends SessionResources {
         return refusedBatchReceipt(this.control, claim.refusal.reason, claim.refusal.message);
       }
       using ticket = claim.ticket;
-      this.tracer.assertOff("run");
       throwIfAborted(options?.signal, "batch_aborted");
       await this.syncTabAmbientState();
+      this.tracer.flush();
       const fused = this.fusedSnapshotSlot(options);
       const dialogsBefore = this.dialogs();
       const receipt = await Executor.executeBatch(
@@ -414,6 +414,7 @@ export class RuntimeSession extends SessionResources {
       const liveStatus = this.control.getLastMainDocumentStatus?.();
       if (liveStatus !== undefined) this.lastStatus = liveStatus;
       else if (receipt.httpStatus !== undefined) this.lastStatus = receipt.httpStatus;
+      this.tracer.recordBatch(steps, receipt, this.lastUrl);
       const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
       if (snap) receipt.snapshot = snap;
       return this.withDialogs(receipt, dialogsBefore);

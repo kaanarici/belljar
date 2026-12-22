@@ -15,7 +15,7 @@ import {
   TRACE_PUBKEY_HEADER,
   TRACE_SHA256_HEADER,
   TRACE_V1_ROUTES,
-} from "../src/traces-wire.ts";
+} from "../src/traces.ts";
 
 describe("Phase 4A trace wire contracts", () => {
   test("route builders, traceId validation, and audit event types", () => {

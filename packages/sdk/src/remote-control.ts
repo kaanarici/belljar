@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { createEmptyResourceByteMap } from "@belljar/contracts";
+import { createEmptyResourceByteMap, formatGenerationEtag } from "@belljar/contracts";
 
 export class RemoteHttpError extends Error {
   readonly status: number;
@@ -182,6 +182,7 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
   private cursorSupported = true;
   private lastActionReceipt: Contracts.ActionReceipt | null = null;
   private lastNavigateStatus: number | undefined;
+  private pendingTraceStart: Promise<unknown> | null = null;
   private closed = false;
 
   constructor(params: {
@@ -222,6 +223,10 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
       bearerToken: this.sessionGrant.token,
     };
   }
+  setPendingTraceStart(promise: Promise<unknown>): void {
+    this.pendingTraceStart = promise;
+  }
+
   async callOp<K extends Contracts.OpName>(
     op: K,
     args: Contracts.OpMap[K]["args"],
@@ -229,6 +234,14 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
     catalogVersion?: string,
   ): Promise<Contracts.OpReply<K>> {
     if (this.closed) throw new Error(`RemoteBrowserControl for lease ${this.leaseId} is closed`);
+    const pending = this.pendingTraceStart;
+    if (pending) {
+      try {
+        await pending;
+      } finally {
+        if (this.pendingTraceStart === pending) this.pendingTraceStart = null;
+      }
+    }
     const cached = this.cachedStateView;
     const stateCursor =
       STATE_VIEW_OPS.has(op) && cached && !cached.truncated && this.cursorTrusted && this.cursorSupported
@@ -312,6 +325,21 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
       operation: "recording",
       method,
       ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+    });
+  }
+
+  traceRequest(
+    subPath: string,
+    init: { method: "GET" | "POST"; body?: unknown; ifMatch?: boolean },
+  ): Promise<Response> {
+    const headers: Record<string, string> = {};
+    if (init.body !== undefined) headers["content-type"] = "application/json";
+    if (init.ifMatch) headers["if-match"] = formatGenerationEtag(this.generation);
+    return this.leaseRequest(`/traces${subPath}`, {
+      operation: "trace",
+      method: init.method,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
     });
   }
 

@@ -273,6 +273,29 @@ describe("trace recording", () => {
     expect(navEvents).toHaveLength(1);
     expect(navEvents[0]?.finalUrl).toBe("https://in-flight.test/");
   });
+
+  test("run() batch steps are recorded into an active trace", async () => {
+    const session = new RuntimeSession(fakeControl(), { principalId: "p1" });
+    const trace = session.startTraceRecording();
+    await session.run(
+      [
+        { op: "click", target: "#a", timeoutMs: 1 },
+        { op: "click", target: "#b", timeoutMs: 1 },
+      ],
+      { settle: false, stopOnError: false },
+    );
+    const signed = await trace.stop();
+    const steps = signed.ndjson
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.kind === "action")
+      .map((entry) => entry.step);
+    expect(steps).toEqual([
+      { op: "click", target: "#a", timeoutMs: 1 },
+      { op: "click", target: "#b", timeoutMs: 1 },
+    ]);
+  });
 });
 
 describe("one-shot dialog expiry", () => {
