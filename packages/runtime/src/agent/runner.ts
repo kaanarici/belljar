@@ -11,6 +11,7 @@ import {
   type SemanticPage,
   throwIfRefusal,
 } from "../semantic/plan.ts";
+import { agentReply, type ReplySchema } from "../semantic/reply-schema.ts";
 import { type ExtractSchema, validateExtracted } from "../semantic/schema.ts";
 import type { SemanticDriver } from "../semantic/session.ts";
 import {
@@ -90,6 +91,7 @@ export type MeteredModelCall = (
   model: ModelPort,
   request: readonly ModelMessage[],
   signal?: AbortSignal,
+  replySchema?: ReplySchema,
 ) => Promise<{ reply: string; usage?: ModelUsage; costMicroUsd?: number }>;
 
 export interface TurnRunContext {
@@ -123,7 +125,18 @@ interface TurnWork {
   readonly receipts: ActReceipt[];
   readonly verified: ActionStep[];
   cacheHits: number;
+  /** Unusable replies in a row. */
+  refusedReplies: number;
 }
+
+/** A model that keeps replying in the wrong format will not recover; one slip often does. */
+const MAX_REFUSED_REPLIES = 2;
+/** Fixed words: a refused reply can quote the page, and page text must never read as the caller's. */
+const ASK_AGAIN: ModelMessage = {
+  role: "user",
+  content:
+    "Your last reply was not used. It must be exactly one JSON object in one of the listed formats, using a ref from this page's elements.",
+};
 
 const codeOf = (e: unknown) =>
   e instanceof SemanticError || e instanceof BudgetExceededError || e instanceof BudgetLedgerError
@@ -278,10 +291,11 @@ async function runModelStep(
 ): Promise<AgentTurnResult | null> {
   const idx = w.steps.length;
   const request = ctx.buildMessages(w.goal, page, iter, w.schema, w.steps);
+  if (w.refusedReplies > 0) request.push(ASK_AGAIN);
   const base = { model: ctx.model.id, snapshotId: page.snapshotId, url: page.url, request };
   let meta: Partial<AgentTranscriptEntry> = {};
   try {
-    const inv = await ctx.callModel(ctx.model, request, ctx.signal);
+    const inv = await ctx.callModel(ctx.model, request, ctx.signal, agentReply(page, w.schema));
     meta = { reply: inv.reply, ...opt("usage", inv.usage), ...opt("costMicroUsd", inv.costMicroUsd) };
     const parsed = parseReply(inv.reply);
     if (parsed.kind === "blocked") {
@@ -310,6 +324,7 @@ async function runModelStep(
       log(ctx, w, idx, "stop", { ...base, ...meta, error });
       return finish(w, "stopped", { error });
     }
+    w.refusedReplies = 0;
     const { step, ref } = planned;
     const receipt = await ctx.driver.act(step);
     if (receipt.effect === "refused" && receipt.evidence.reason === "ambiguous_ref") {
@@ -325,6 +340,10 @@ async function runModelStep(
     const error = stopped ? errObj("stopped", ctx.getStopReason()) : errObj(codeOf(e), msgOf(e));
     const isBudget = !stopped && e instanceof BudgetExceededError;
     log(ctx, w, idx, stopped ? "stop" : isBudget ? "budget" : "plan", { ...base, ...meta, error });
+    if (!stopped && error.code === "model_output_invalid" && w.refusedReplies < MAX_REFUSED_REPLIES) {
+      w.refusedReplies++;
+      return null;
+    }
     return finish(w, stopped ? "stopped" : isBudget ? "budget_exceeded" : "failed", { error });
   }
 }
@@ -344,6 +363,7 @@ export async function executeAgentTurn(
     receipts: [],
     verified: [],
     cacheHits: 0,
+    refusedReplies: 0,
   };
   const pre = await checkGuard(ctx, w, 0);
   if (pre) return pre;

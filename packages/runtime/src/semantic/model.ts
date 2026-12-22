@@ -51,6 +51,8 @@ export interface ModelCompletionResult {
 export interface ModelCallOptions {
   /** Completion-token ceiling sent on the wire as `max_tokens`; cost caps rely on the port honoring it. */
   readonly maxTokens?: number;
+  /** JSON schema the reply must match, for servers with structured output. */
+  readonly replySchema?: Readonly<Record<string, unknown>>;
 }
 
 export interface ModelPort {
@@ -80,12 +82,12 @@ export interface OpenAICompatibleModelOptions {
   readonly model: string;
   /** Sent as a bearer token. Plain http is refused with a key unless the host is loopback. */
   readonly apiKey?: string;
-  /** Per-call deadline (default 60 s). */
+  /** Per-call deadline (default 180 s: a local model may first have to load). */
   readonly timeoutMs?: number;
   readonly fetch?: typeof fetch;
 }
 
-const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_TIMEOUT_MS = 180_000;
 
 /** Any server that speaks OpenAI-style `/chat/completions` (Ollama, vLLM, LM Studio, llama.cpp, hosted). */
 export function createOpenAICompatibleModel(options: OpenAICompatibleModelOptions): ModelPort {
@@ -96,6 +98,7 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
   const endpoint = `${base.href.replace(/\/$/, "")}/chat/completions`;
   const doFetch = options.fetch ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  let structured = true;
   const completeWithUsage = async (
     messages: readonly ModelMessage[],
     signal?: AbortSignal,
@@ -111,6 +114,7 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
       );
     const deadline = AbortSignal.timeout(timeoutMs);
     const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const replySchema = structured ? callOptions?.replySchema : undefined;
     let res: Response;
     try {
       res = await doFetch(endpoint, {
@@ -125,6 +129,14 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
           messages,
           temperature: 0,
           ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+          ...(replySchema
+            ? {
+                response_format: {
+                  type: "json_schema",
+                  json_schema: { name: "reply", strict: true, schema: replySchema },
+                },
+              }
+            : {}),
         }),
         signal: combined,
       });
@@ -135,13 +147,20 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
       const billing = !combined.aborted && neverSent(error) ? undefined : {};
       throw new SemanticError(
         "model_unavailable",
-        `model ${endpoint} unreachable: ${describe(error)}`,
+        deadline.aborted && !signal?.aborted
+          ? `model ${options.model} did not answer within ${timeoutMs / 1_000} s: use a smaller or faster model, or raise BELLJAR_MODEL_TIMEOUT_MS (timeoutMs in the SDK)`
+          : `model ${endpoint} unreachable: ${describe(error)}`,
         [],
         billing,
       );
     }
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
+      // Some servers reject a schema, or parts of one, before generating. Ask those in words only.
+      if (replySchema && res.status === 400) {
+        structured = false;
+        return completeWithUsage(messages, signal, callOptions);
+      }
       throw new SemanticError(
         "model_unavailable",
         `model ${endpoint} answered ${res.status}: ${detail.slice(0, 200)}`,
@@ -178,7 +197,7 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
 
 /**
  * The operator's model from `BELLJAR_MODEL_URL` + `BELLJAR_MODEL` (key from `BELLJAR_MODEL_API_KEY_FILE`
- * or `BELLJAR_MODEL_API_KEY`). Returns null when no URL is set; flags passed in `overrides` win.
+ * or `BELLJAR_MODEL_API_KEY`, deadline from `BELLJAR_MODEL_TIMEOUT_MS`). Returns null when no URL is set; flags passed in `overrides` win.
  */
 export function modelFromEnv(
   env: Readonly<Record<string, string | undefined>>,
@@ -191,7 +210,16 @@ export function modelFromEnv(
     throw new SemanticError("model_not_configured", "set BELLJAR_MODEL (or --model) with the model URL");
   const keyFile = env.BELLJAR_MODEL_API_KEY_FILE?.trim();
   const apiKey = keyFile ? readFileSync(keyFile, "utf8").trim() : env.BELLJAR_MODEL_API_KEY?.trim();
-  return createOpenAICompatibleModel({ baseUrl, model, ...(apiKey ? { apiKey } : {}) });
+  const rawTimeout = env.BELLJAR_MODEL_TIMEOUT_MS?.trim();
+  const timeoutMs = rawTimeout ? Number(rawTimeout) : undefined;
+  if (timeoutMs !== undefined && !(Number.isSafeInteger(timeoutMs) && timeoutMs > 0))
+    throw new SemanticError("model_not_configured", "BELLJAR_MODEL_TIMEOUT_MS must be a positive integer");
+  return createOpenAICompatibleModel({
+    baseUrl,
+    model,
+    ...(apiKey ? { apiKey } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  });
 }
 
 function parseBaseUrl(raw: string): URL {

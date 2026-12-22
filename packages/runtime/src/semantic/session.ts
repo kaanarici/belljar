@@ -14,6 +14,7 @@ import {
   type SemanticPage,
   throwIfRefusal,
 } from "./plan.ts";
+import { actReply, extractReply, observeReply, type ReplySchema } from "./reply-schema.ts";
 import { checkExtractSchema, type ExtractSchema, validateExtracted } from "./schema.ts";
 
 /** What natural-language calls need from a session: Belljar's own snapshot and typed act. */
@@ -107,6 +108,7 @@ export function createSemanticSession(
       reply: Record<string, unknown>,
       page: SemanticPage,
     ) => Promise<Partial<SemanticTranscriptEntry> & { out: T }>,
+    replySchema: (page: SemanticPage) => ReplySchema,
     schema?: unknown,
   ): Promise<T> {
     if (!instruction.trim()) throw new SemanticError("invalid_instruction", "instruction is empty");
@@ -117,7 +119,7 @@ export function createSemanticSession(
     let usage: ModelUsage | undefined;
     let costMicroUsd: number | undefined;
     try {
-      const invoked = await meter.invoke(model, request);
+      const invoked = await meter.invoke(model, request, undefined, [], replySchema(page));
       reply = invoked.reply;
       usage = invoked.usage;
       costMicroUsd = invoked.costMicroUsd;
@@ -151,26 +153,36 @@ export function createSemanticSession(
     recordedSteps: () =>
       transcript.flatMap((e) => (e.kind === "act" && e.step && e.receipt?.ok ? [e.step] : [])),
     act: (instruction, actOptions) =>
-      ask("act", instruction, async (reply, page) => {
-        const planned = planStep(reply, page);
-        assertSecretAuthorized(planned, page, actOptions?.authorizeSecrets);
-        const receipt = await driver.act(planned.step);
-        if (receipt.effect === "refused" && receipt.evidence.reason === "ambiguous_ref")
-          throw new SemanticError("ambiguous_target", receipt.error ?? "executor found several matches");
-        return { step: planned.step, receipt, out: { ref: planned.ref, step: planned.step, receipt } };
-      }),
+      ask(
+        "act",
+        instruction,
+        async (reply, page) => {
+          const planned = planStep(reply, page);
+          assertSecretAuthorized(planned, page, actOptions?.authorizeSecrets);
+          const receipt = await driver.act(planned.step);
+          if (receipt.effect === "refused" && receipt.evidence.reason === "ambiguous_ref")
+            throw new SemanticError("ambiguous_target", receipt.error ?? "executor found several matches");
+          return { step: planned.step, receipt, out: { ref: planned.ref, step: planned.step, receipt } };
+        },
+        actReply,
+      ),
     observe: (instruction) =>
-      ask("observe", instruction, async (reply, page) => {
-        if (!Array.isArray(reply.candidates) || Object.keys(reply).length !== 1)
-          throw new SemanticError(
-            "model_output_invalid",
-            'model output refused: expected {"candidates":[...]}',
-          );
-        const candidates = reply.candidates.map((c) => planStep(c, page, true));
-        if (candidates.length === 0)
-          throw new SemanticError("target_not_found", "model found no matching element");
-        return { candidates, out: candidates };
-      }),
+      ask(
+        "observe",
+        instruction,
+        async (reply, page) => {
+          if (!Array.isArray(reply.candidates) || Object.keys(reply).length !== 1)
+            throw new SemanticError(
+              "model_output_invalid",
+              'model output refused: expected {"candidates":[...]}',
+            );
+          const candidates = reply.candidates.map((c) => planStep(c, page, true));
+          if (candidates.length === 0)
+            throw new SemanticError("target_not_found", "model found no matching element");
+          return { candidates, out: candidates };
+        },
+        observeReply,
+      ),
     extract: async <T>(instruction: string, rawSchema: unknown) => {
       const schema: ExtractSchema = checkExtractSchema(rawSchema);
       return ask<T>(
@@ -190,6 +202,7 @@ export function createSemanticSession(
             );
           return { data: reply.data, out: reply.data as T };
         },
+        () => extractReply(schema),
         schema,
       );
     },

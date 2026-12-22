@@ -31,7 +31,7 @@ export function browseUsage(): string {
     '  extract "<instruction>" --schema F Data that strictly matches the JSON schema in file F',
     "  replay <transcript.jsonl>          Rerun recorded do steps with no model calls",
     '  task "<goal>" [--schema F] [--max-steps N] [--cache F] [--on-drift fail|replan] [--judge]  Run bounded agent task',
-    "    Model flags: --model-url URL --model NAME (or BELLJAR_MODEL_URL, BELLJAR_MODEL, BELLJAR_MODEL_API_KEY_FILE);",
+    "    Model flags: --model-url URL --model NAME (or BELLJAR_MODEL_URL, BELLJAR_MODEL, BELLJAR_MODEL_API_KEY_FILE, BELLJAR_MODEL_TIMEOUT_MS);",
     "    --transcript F appends each model request, reply and receipt as JSON lines. No model is ever implied.",
     "    Budget & secret flags: --max-tokens N, --max-cost-usd X (do/observe/extract); --allow-secret NAME (do/replay, bound to current origin).",
     "  screenshot [--out <path>]          Save a PNG (default: a temp file) and print its path",
