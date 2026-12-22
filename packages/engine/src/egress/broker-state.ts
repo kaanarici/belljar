@@ -123,7 +123,9 @@ export class BrokerState {
   readonly activeUpstreamResponses = new Set<http.IncomingMessage>();
   httpAgent = new http.Agent({ keepAlive: false });
   httpsAgent = new https.Agent({ keepAlive: false });
-  readonly upstreamTimeoutMs: number;
+  /** Raised for one lease by `waitForSite`; every new lease starts from the default. */
+  upstreamTimeoutMs: number;
+  readonly defaultUpstreamTimeoutMs: number;
   readonly defaultUpstreamProxy: ParsedUpstreamProxy | null;
   readonly defaultFallbackProxies: readonly ParsedUpstreamProxy[];
   upstreamProxy: ParsedUpstreamProxy | null;
@@ -299,7 +301,8 @@ export class BrokerState {
     }
   }
   constructor(options: HostEgressBrokerOptions) {
-    this.upstreamTimeoutMs = Math.max(50, options.upstreamTimeoutMs ?? 30_000);
+    this.defaultUpstreamTimeoutMs = Math.max(50, options.upstreamTimeoutMs ?? 30_000);
+    this.upstreamTimeoutMs = this.defaultUpstreamTimeoutMs;
     this.defaultUpstreamProxy = options.upstreamProxy
       ? parseUpstreamProxyConfig(options.upstreamProxy)
       : null;

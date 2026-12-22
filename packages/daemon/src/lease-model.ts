@@ -47,6 +47,8 @@ export interface ManagedLease {
   readonly credentialId: string;
   readonly creatorKeyVersion: number;
   readonly capabilityCeiling: Contracts.ControlCapability;
+  /** The longest this lease may last, however often a review extends it. */
+  readonly maxTtlMs: number;
   readonly acquired: Contracts.PendingLease;
   readonly persona?: Contracts.ResolvedPersona;
   /** Resolved render profile the lease launched with (captured into sticky profile fingerprints). */

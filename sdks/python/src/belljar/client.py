@@ -3,18 +3,19 @@ from __future__ import annotations
 
 import base64
 import binascii
+import io
 import os
 import time
 import urllib.parse
 import uuid
 from collections.abc import Iterator, Sequence
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 from ._generated import CatalogClient
 from ._generated.v1_0 import CatalogClientV10
-from .errors import BelljarHttpError
+from .errors import BelljarHttpError, EgressRefusedError
 from .transport import (
-    DEFAULT_MAX_DOWNLOAD_BYTES,
+    MAX_UPLOAD_BYTES,
     HttpClient,
     HttpSessionTransport,
     ResolvedEndpoint,
@@ -118,6 +119,11 @@ def _ws_origin_from_http(http_origin: str) -> str:
     return f"{ws_scheme}://{parsed.netloc}"
 
 
+def _reply_timeout(options: dict[str, Any] | None) -> float:
+    """Outlast the server's own limit, so its answer arrives instead of a client timeout."""
+    return max(35.0, float((options or {}).get("timeoutMs", 0)) / 1000 + 15.0)
+
+
 class BrowserSession:
     def __init__(
         self,
@@ -145,17 +151,37 @@ class BrowserSession:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def goto(self, url: str, *, options: dict[str, Any] | None = None) -> dict[str, Any]:
+    def goto(
+        self,
+        url: str,
+        *,
+        options: dict[str, Any] | None = None,
+        raise_on_refusal: bool = True,
+    ) -> dict[str, Any]:
+        """Open ``url`` and wait up to 30 s for it (``options={"timeoutMs": ...}`` changes that).
+
+        Raises ``EgressRefusedError`` when the session may not reach the site; pass
+        ``raise_on_refusal=False`` to read ``result["receipt"]["outcome"]`` instead.
+        """
         args: dict[str, Any] = {"url": url}
         if options:
             args["options"] = options
-        return self.transport.call_op("goto", args, idempotency_key=str(uuid.uuid4()))
+        result = self.transport.call_op(
+            "goto", args, idempotency_key=str(uuid.uuid4()), timeout=_reply_timeout(options)
+        )
+        receipt = result["receipt"]
+        if raise_on_refusal and receipt["outcome"] == "egress_refused":
+            reason = receipt.get("refusalReason", "origin_not_allowed")
+            raise EgressRefusedError(url, reason, receipt.get("detail"), result)
+        return result
 
     def act(self, step: dict[str, Any], *, options: dict[str, Any] | None = None) -> dict[str, Any]:
         args: dict[str, Any] = {"step": step}
         if options:
             args["options"] = options
-        return self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()))
+        return self.transport.call_op(
+            "act", args, idempotency_key=str(uuid.uuid4()), timeout=_reply_timeout(step)
+        )
 
     def snapshot(self, **kwargs: Any) -> dict[str, Any]:
         return self.catalog.snapshot(**kwargs)
@@ -255,24 +281,39 @@ class BrowserSession:
             return []
         return [DownloadEntry.from_wire(item) for item in raw_list if isinstance(item, dict)]
 
-    def download(self, filename: str, *, max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES) -> bytes:
-        encoded_name = urllib.parse.quote(filename, safe="")
-        _, raw, _ = self.transport.request_lease_bytes(
-            "GET",
-            f"/downloads/{encoded_name}",
-            timeout=60.0,
-            max_bytes=max_bytes,
-        )
-        return raw
+    def download(self, filename: str) -> bytes:
+        """The whole file in memory; ``download_to`` streams a large one to disk."""
+        out = io.BytesIO()
+        self._stream_download(filename, out)
+        return out.getvalue()
 
-    def upload(self, filename: str, content: bytes | bytearray | memoryview) -> UploadReceipt:
-        raw_bytes = bytes(content)
-        encoded = base64.b64encode(raw_bytes).decode("ascii")
-        _, data, _ = self.transport.request_lease_json(
-            "POST",
-            "/uploads",
-            body={"filename": filename, "contentBase64": encoded},
-            timeout=60.0,
+    def download_to(self, filename: str, path: str | os.PathLike[str]) -> None:
+        """Stream a download into a new file at ``path``; an existing file is never replaced."""
+        with open(path, "xb") as out:
+            try:
+                self._stream_download(filename, out)
+            except BaseException:
+                os.unlink(path)
+                raise
+
+    def _stream_download(self, filename: str, out: BinaryIO) -> None:
+        encoded_name = urllib.parse.quote(filename, safe="")
+        self.transport.stream_lease_download(f"/downloads/{encoded_name}", out)
+
+    def upload(self, filename: str, content: bytes | bytearray | memoryview | BinaryIO) -> UploadReceipt:
+        """Send bytes, or an open binary file without loading it, up to 100 MiB."""
+        source: BinaryIO = content if hasattr(content, "read") else io.BytesIO(content)  # type: ignore[assignment]
+        start = source.tell()
+        size = source.seek(0, os.SEEK_END) - start
+        source.seek(start)
+        if size > MAX_UPLOAD_BYTES:
+            raise BelljarHttpError(
+                status=413,
+                code="payload_too_large",
+                reason=f"{filename} is {size} bytes (limit {MAX_UPLOAD_BYTES})",
+            )
+        data = self.transport.stream_lease_upload(
+            f"/uploads?filename={urllib.parse.quote(filename, safe='')}", source, size
         )
         if not isinstance(data, dict):
             raise ValueError(f"Unexpected upload reply: {data!r}")
@@ -518,7 +559,7 @@ class Belljar:
         *,
         allow: Sequence[str] | None = None,
         egress: dict[str, Any] | None = None,
-        ttl_ms: int = 60_000,
+        ttl_ms: int = 300_000,
         capability: Literal["read", "interact", "full"] = "full",
         ready_timeout_s: float = 30.0,
         profile: str | ProfileOptions | dict[str, Any] | None = None,

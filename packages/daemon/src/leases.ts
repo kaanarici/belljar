@@ -89,6 +89,9 @@ export interface DaemonLeaseManagerOptions extends Contracts.WebhookOptions {
   caBundlePem?: string | readonly string[];
 }
 
+/** The pause before trying again to end an expired session that would not end. */
+const EXPIRY_RETRY_MS = 1_000;
+
 export class DaemonLeaseManager {
   readonly webhooks: DaemonWebhooks;
   readonly nodeId: string;
@@ -128,6 +131,7 @@ export class DaemonLeaseManager {
     });
     this.webhooks.bind(this.ctx, options.onLeaseAdmitted);
     if (audit) this.auditLifecycle(audit);
+    this.endExpired();
     this.creator = new DirectoryLeaseCreator(
       this.ctx,
       options.profileStore,
@@ -170,6 +174,43 @@ export class DaemonLeaseManager {
 
   generationOf(managed: Lease.ManagedLease): number {
     return this.ctx.generationOf(managed);
+  }
+
+  /**
+   * Ends each session when its time is up, as if its client had. The provider stops the browser then by itself, but
+   * nothing above it hears of that: not the journal, the webhooks, nor the agent that keeps a place for the session.
+   */
+  private endExpired(): void {
+    const { ctx } = this;
+    const { onAdmitted, onRetired } = ctx;
+    const timers = new Map<string, ReturnType<typeof setTimeout>>();
+    const wait = (id: string, ms: number): void => {
+      const timer = setTimeout(end, Math.min(ms, 2 ** 31 - 1), id);
+      timer.unref();
+      timers.set(id, timer);
+    };
+    const end = (id: string): void => {
+      const lease = ctx.leases.get(id);
+      if (!lease || lease.state.kind === "reaped" || ctx.drainPromise) return;
+      const left = lease.acquired.deadlineMs - Date.now();
+      if (left > 0) {
+        wait(id, left);
+        return;
+      }
+      const ending =
+        Lease.teardownOf(lease.state) ??
+        this.reaper.startTeardown(lease, ctx.generationOf(lease), "deadline_expired", false);
+      ending.confirmed.catch(() => wait(id, EXPIRY_RETRY_MS));
+    };
+    ctx.onAdmitted = (id) => {
+      onAdmitted?.(id);
+      end(id);
+    };
+    ctx.onRetired = (id) => {
+      clearTimeout(timers.get(id));
+      timers.delete(id);
+      onRetired?.(id);
+    };
   }
 
   /** Chains lease admission and confirmed retirement into the audit log, after the webhook hooks. */

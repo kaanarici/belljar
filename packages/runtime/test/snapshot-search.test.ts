@@ -72,6 +72,21 @@ describe("searchSnapshot", () => {
     expect(scanSnapshot(TREE, "add", { contextLines: 0 })).toMatchObject({ totalLines: 14, matchedLines: 3 });
   });
 
+  test("a small budget keeps the matching line before what surrounds it, or asks for more", () => {
+    const rows = Array.from({ length: 40 }, (_, i) => `  text "Row ${i} ${"padding ".repeat(6)}"`);
+    const page = ['page "Rows" (https://shop.test/)', ...rows, '  text "The needle"', ...rows].join("\n");
+    const small = scanSnapshot(page, "needle", { budgetTokens: 60, contextLines: 20 });
+    expect(small.matchText).toContain("The needle");
+    expect(small.matchText.length).toBeLessThanOrEqual(240);
+    expect(small).toMatchObject({ matchedLines: 1, truncated: true });
+    const none = scanSnapshot(`page "x" (https://x.test/)\n  text "needle ${"y".repeat(400)}"`, "needle", {
+      budgetTokens: 60,
+    });
+    expect(none.matchText).toBe(
+      "... (answer cut at 60 tokens: 0 of 1 matches; raise budgetTokens, up to 25000)",
+    );
+  });
+
   test("matches literals case-insensitively and honours regex flags", () => {
     expect(searchSnapshot(TREE, "CART", { contextLines: 0 })).toContain('link @e2 "Cart"');
     expect(searchSnapshot(TREE, /CART/, { contextLines: 0 })).toBe("");

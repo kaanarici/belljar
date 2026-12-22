@@ -103,7 +103,7 @@ if err != nil {
 defer session.Close(ctx, "client_ended")
 
 _, _ = session.Goto(ctx, site[0], nil) // already signed in
-_, _ = session.Upload(ctx, "hello.txt", []byte("hello"))
+_, _ = session.Upload(ctx, "hello.txt", strings.NewReader("hello")) // or an open *os.File, up to 100 MiB
 live, _ := session.CreateLiveViewGrant(ctx, belljar.LiveViewGrantOptions{Mode: "watch", TTLMs: 30_000})
 _, _ = session.FetchLiveFrame(ctx, live.Token)
 cdp, _ := session.CreateCdpGrant(ctx, belljar.CdpGrantOptions{Scope: "cdp_owner", TTLMs: 30_000})
@@ -111,3 +111,5 @@ fmt.Println(cdp.DiscoveryURL, cdp.WSURL)
 _, _ = session.PauseHandoff(ctx, "manual")
 _, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
 ```
+
+`Goto` returns an `*EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. `DownloadTo` streams a download into any `io.Writer`. A session lasts 5 minutes unless you set `TTLMs` (at most 30 minutes). An interactive live view link keeps the session alive for its own `TTLMs`.

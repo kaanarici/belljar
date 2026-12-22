@@ -99,7 +99,7 @@ export class ControlState {
   readonly tokenId?: string;
   readonly tokenHash?: string;
   readonly principalId: string;
-  readonly deadlineMs: number;
+  deadlineMs: number;
   readonly cdp: QuietCdpClient;
   /** Every tab session this control attached, keyed by targetId; all keep Fetch/Network custody. */
   readonly tabSessions = new Map<string, string>();
@@ -130,7 +130,7 @@ export class ControlState {
   readonly networkEnabled = new Set<string>();
   readonly onExfilAttempt?: (event: Contracts.ExfilAttemptEvent) => void;
   dialogPolicy: Contracts.JavaScriptDialogPolicy;
-  readonly dialogEvents: Contracts.JavaScriptDialogEvent[] = [];
+  readonly dialogEvents: (Contracts.JavaScriptDialogEvent & { tab: string })[] = [];
   /** Cross-origin frames: OOPIFs keyed by CDP session id, in-process frames by `sessionId::frameId`. */
   readonly frames = new Map<string, FrameRecord>();
   nextFrameIndex = 1;

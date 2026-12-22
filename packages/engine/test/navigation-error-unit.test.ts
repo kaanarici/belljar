@@ -34,6 +34,7 @@ function makeNavigationState(params: {
     } as unknown as NavigationState["broker"],
     leaseId: "lease-nav-unit",
     generation: 1,
+    lastMainDocumentHeaders: undefined,
     lastMainDocumentStatus: undefined,
     ensureOpen: () => {},
     assertMutationAllowed: () => {},

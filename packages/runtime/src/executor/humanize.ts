@@ -325,14 +325,16 @@ export async function humanizedClick(
   target: MouseTargetBox,
   config: ResolvedHumanizeConfig,
   checkInterference?: () => void,
+  beforePress?: (x: number, y: number) => Promise<void>,
 ): Promise<void> {
   const pos = await humanizedMoveMouse(bridge, pointer, target, config, checkInterference);
   const preClickDwell = Math.max(10, Math.round(randRange(config.rng, 26, 88) / config.speed));
   await sleep(preClickDwell);
-  checkInterference?.();
 
   const x = Math.round(pos.x);
   const y = Math.round(pos.y);
+  await beforePress?.(x, y);
+  checkInterference?.();
   await bridge.send("Input.dispatchMouseEvent", {
     type: "mousePressed",
     x,

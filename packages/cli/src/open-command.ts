@@ -1,3 +1,4 @@
+import { DEFAULT_NAVIGATION_TIMEOUT_MS } from "@belljar/contracts";
 import { createBrowser, EgressRefusedError } from "@belljar/sdk";
 import { parseAllowList } from "./allow.ts";
 import { emitError, getStringList, type ParsedCliArgs, parsePositiveIntOption } from "./args.ts";
@@ -20,7 +21,7 @@ export async function runOpenCommand(parsed: ParsedCliArgs, usageText: string): 
   const allow = allowCheck.value.entries;
   const timeoutCheck = parseIntFlag(parsed, "timeout-ms");
   if (!timeoutCheck.ok) return emitError(jsonOnly, "bad_request", timeoutCheck.error, 1);
-  const timeoutMs = timeoutCheck.value ?? 15_000;
+  const timeoutMs = timeoutCheck.value ?? DEFAULT_NAVIGATION_TIMEOUT_MS;
   const stealthCheck = parseSessionStealthFlags(parsed.values);
   if (!stealthCheck.ok) return emitError(jsonOnly, "bad_request", stealthCheck.error, 1);
 

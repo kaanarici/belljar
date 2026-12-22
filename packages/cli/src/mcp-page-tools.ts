@@ -203,14 +203,8 @@ export function pageTools(reg: McpRegistry.SessionRegistry, allowEval: boolean):
         const sessionId = args.need("sessionId");
         const entry = await reg.liveEntry(sessionId);
         const { session } = entry;
-        const nav = gotoUrl
-          ? await session.goto(gotoUrl, { waitUntil: "load", timeoutMs: 30_000 })
-          : undefined;
-        const navSummary = nav && {
-          url: nav.url,
-          outcome: nav.receipt.outcome,
-          ...opt("status", nav.status),
-        };
+        const nav = gotoUrl ? await session.goto(gotoUrl) : undefined;
+        const navSummary = nav && { url: nav.url, ...McpRegistry.navigationOutcome(nav) };
         if (steps.length === 0) {
           const snap = await session.snapshot({ diff: true });
           entry.url = snap.url;

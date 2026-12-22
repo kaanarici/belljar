@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-import type {
-  CatalogHandlers,
-  SnapshotCatalogInput,
-  SnapshotCatalogResult,
-  SnapshotOptions,
-  SnapshotProvenanceSummary,
-  WatchCatalogInput,
-  WatchCatalogResult,
+import {
+  type CatalogHandlers,
+  MAX_SNAPSHOT_NODES,
+  type SnapshotCatalogInput,
+  type SnapshotCatalogResult,
+  type SnapshotOptions,
+  type SnapshotProvenanceSummary,
+  type WatchCatalogInput,
+  type WatchCatalogResult,
 } from "@belljar/contracts";
 import type { RuntimeSession } from "./session.ts";
 import { scanSnapshot, toSnapshotWire } from "./snapshot.ts";
+import { visibleNodes } from "./snapshot-tree.ts";
 
 export interface RuntimeCatalogContext {
   readonly runtime: RuntimeSession;
@@ -44,16 +46,19 @@ function buildProvenance(snap: {
 }
 
 function toSnapshotOptions(args: SnapshotCatalogInput, signal?: AbortSignal): SnapshotOptions {
-  const diff = args.search !== undefined ? false : (args.diff ?? args.diffOnly);
+  const searching = args.search !== undefined;
+  const diff = searching ? false : (args.diff ?? args.diffOnly);
+  const maxNodes = args.maxNodes ?? (searching ? MAX_SNAPSHOT_NODES : undefined);
   return {
-    ...(args.maxNodes !== undefined ? { maxNodes: args.maxNodes } : {}),
+    ...(maxNodes !== undefined ? { maxNodes } : {}),
     ...(args.maxTextLength !== undefined ? { maxTextLength: args.maxTextLength } : {}),
     ...(args.includeText !== undefined ? { includeText: args.includeText } : {}),
     ...(args.interactive !== undefined ? { interactive: args.interactive } : {}),
     ...(diff !== undefined ? { diff } : {}),
     ...(args.query !== undefined ? { query: args.query } : {}),
     ...(args.resetDiff !== undefined ? { resetDiff: args.resetDiff } : {}),
-    ...(args.budgetTokens !== undefined ? { budgetTokens: args.budgetTokens } : {}),
+    // A search looks through the whole page; its budget limits the answer instead.
+    ...(args.budgetTokens !== undefined && !searching ? { budgetTokens: args.budgetTokens } : {}),
     ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
     ...(signal ? { signal } : {}),
   };
@@ -73,12 +78,21 @@ export const runtimeCatalogHandlers = {
       args.search !== undefined
         ? scanSnapshot(snap.tree, args.search, {
             ...(args.contextLines !== undefined ? { contextLines: args.contextLines } : {}),
+            ...(args.budgetTokens !== undefined ? { budgetTokens: args.budgetTokens } : {}),
           })
         : undefined;
     const provenance = args.includeProvenance === true ? buildProvenance(snap) : undefined;
     return {
       ...toSnapshotWire(snap, ctx.runtime.watchCursor()),
-      ...(searchMatch ? { searchMatch } : {}),
+      // Only the matching part travels: a whole long page can exceed the reply limit.
+      ...(searchMatch
+        ? {
+            searchMatch,
+            ...(searchMatch.truncated ? { truncated: true } : {}),
+            tree: searchMatch.matchText,
+            nodes: visibleNodes(searchMatch.matchText.split("\n"), snap.nodes),
+          }
+        : {}),
       ...(provenance ? { provenance } : {}),
     };
   },

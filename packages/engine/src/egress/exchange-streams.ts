@@ -9,7 +9,7 @@ import {
 } from "./broker-state.ts";
 import type { BodyPrefix } from "./broker-streams.ts";
 import type { BodyScanner } from "./secret-tripwire.ts";
-import { parseTargetUrl, resolveAndValidateTarget } from "./target-policy.ts";
+import { leavesSite, parseTargetUrl, resolveAndValidateTarget } from "./target-policy.ts";
 
 export interface HttpExchange {
   req: http.IncomingMessage;
@@ -173,7 +173,7 @@ export async function forwardResponse(
       let blockReason: string | null = null;
       if (!redirectTarget) {
         blockReason = "offsite_redirect_invalid";
-      } else if (!binding.policy.followOffsiteRedirects && redirectTarget.origin !== target.origin) {
+      } else if (!binding.policy.followOffsiteRedirects && leavesSite(target, redirectTarget)) {
         blockReason = "offsite_redirect_blocked";
       } else {
         const redirectCheck = await resolveAndValidateTarget(redirectTarget, binding.policy, false);

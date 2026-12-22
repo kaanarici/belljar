@@ -178,13 +178,17 @@ async function handleHandoffRead(
       if (!reauth()) return;
       const snapshotMs = Math.max(1, Math.round(performance.now() - startedPerf));
       state.snapshotSeq += 1;
-      const snapshot = HandoffHttp.sanitizeHandoffSnapshot(raw, {
-        handoffId,
-        leaseId,
-        snapshotId: state.snapshotSeq,
-        snapshotMs,
-        capturedAtMs,
-      });
+      const snapshot = HandoffHttp.sanitizeHandoffSnapshot(
+        raw,
+        {
+          handoffId,
+          leaseId,
+          snapshotId: state.snapshotSeq,
+          snapshotMs,
+          capturedAtMs,
+        },
+        parsedQuery.options.maxNodes,
+      );
       state.lastRedactedUrl = snapshot.redactedUrl;
       emitAudit({ type: "snapshot_captured", path: snapshotPath });
       HandoffHttp.writeJson(res, 200, snapshot);
