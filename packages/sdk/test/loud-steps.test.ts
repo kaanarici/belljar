@@ -161,6 +161,16 @@ test("what surely did not happen throws, and what may have is told", async () =>
     ),
   );
   expect(unmet).toMatchObject({ reason: "expect_unmet", receipt: { effect: "suspected_noop" } });
+  expect(unmet.message).toContain("The step was sent, so look before you repeat it");
+  // Steps that the caller called off did not happen either.
+  await go("/late");
+  const steps = [
+    { op: "waitFor", selector: "button" },
+    { op: "click", target: "button" },
+  ] as const;
+  const aborted = await refusal(session.run(steps, { signal: AbortSignal.timeout(100) }));
+  expect(aborted.message).toContain("action_aborted");
+  expect(await read()).toBe("nothing");
   // A page that says 404 is a page, and so is a file to download. A server that is not there is neither.
   expect((await go("/nowhere")).status).toBe(404);
   const gone = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });

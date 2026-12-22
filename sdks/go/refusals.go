@@ -45,6 +45,8 @@ func adviceFor(reason, detail string, target any, rawURL string) string {
 		return "Give its whole name or its role, or a ref. " + look
 	case "stale_snapshot", "node_detached":
 		return "A ref is good until the page changes. " + look
+	case "expect_unmet":
+		return "The step was sent, so look before you repeat it. " + look
 	case "controller_busy":
 		if detail != "Session is paused for handoff" {
 			return ""

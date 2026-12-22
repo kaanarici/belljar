@@ -93,6 +93,8 @@ export function adviceFor(
     case "stale_snapshot":
     case "node_detached":
       return `A ref is good until the page changes. ${say.look}`;
+    case "expect_unmet":
+      return `The step was sent, so look before you repeat it. ${say.look}`;
     case "controller_busy":
       return detail === PAUSED ? say.takeBack : undefined;
     case "origin_not_allowed":
@@ -109,7 +111,8 @@ export function hasFailed({
   effect,
   steps,
 }: Pick<StepReceipt, "ok" | "outcome" | "effect"> & { readonly steps?: readonly StepReceipt[] }): boolean {
-  if (steps?.length) return steps.some((step) => hasFailed(step));
+  // The last ones may be missing, when the caller has called them off.
+  if (steps?.length) return outcome === "action_failed" || steps.some((step) => hasFailed(step));
   return !ok && (effect === "refused" || outcome !== "action_unknown_after_dispatch");
 }
 

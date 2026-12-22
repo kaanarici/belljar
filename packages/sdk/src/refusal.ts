@@ -32,12 +32,12 @@ export function assertDone<R extends Contracts.ActReceipt | Contracts.BatchActio
   const { target, url } = Object(step) as { target?: unknown; url?: string };
   const why = error ?? ("detail" in receipt ? receipt.detail : undefined) ?? `The step failed (${outcome})`;
   const detail = failed && steps.length > 1 ? `steps[${failed.index}] (${failed.op}): ${why}` : why;
-  const { reason = "navigation_failed" } = evidence;
+  const { reason = outcome ?? "action_failed" } = evidence;
   // A click goes to an address that only the page knows, and the receipt.
   const blocked = url ?? failed?.url ?? receipt.url;
   const more = { receipt, advice: adviceFor({ reason, detail: why, target, url: blocked }, SAY) };
   if (outcome === "egress_refused") throw new EgressRefusedError(blocked, reason, detail, more);
-  throw new ActionRefusalError(reason as Contracts.ActionRefusalReason, detail, more);
+  throw new ActionRefusalError(reason, detail, more);
 }
 
 /** The same for `goto`. A page that says 404 or 403 is a page. */
