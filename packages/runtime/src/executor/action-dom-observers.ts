@@ -127,9 +127,9 @@ export const RESET_PAGE_AMBIENT_EXPRESSION = `(() => {
  * Judges our own mouse press inside the page, at the moment the page receives it: a list can move between the
  * target check and the press, and the press would land on whatever sits there now.
  *
- * Only our press is judged, by where it lands. It is kept from the page on proof alone: the target has left the
- * pointer and another row of the same list is there, or a list redrawn in place now shows this row's own text in
- * another row. Anything less passes: hover effects, menus and layers over the target, clocks, replaced buttons.
+ * Only our press is judged, by where it lands. It is kept from the page on proof alone: the target's row has a new
+ * place in its list and the press lands on one of the others, or a list redrawn in place now shows this row's own
+ * text in another row. Anything less passes. Things that slide, flip or cover on hover keep their place.
  */
 const PRESS_GUARD = `
   const guardPress = (entry, rect, target, report) => {
@@ -172,14 +172,13 @@ const PRESS_GUARD = `
       }
       return Math.abs(x - point.x) < 2 && Math.abs(y - point.y) < 2;
     };
+    const placeOf = (el) => Array.prototype.indexOf.call(el.parentNode.children, el);
+    const list = row?.parentNode;
+    const place = list ? placeOf(row) : -1;
     const landsInAnotherRow = (ev) => {
-      if (!row || !__pConnected(entry.el)) return false;
-      const box = __belljarViewportRect(entry);
-      const isThere =
-        box.width === 0 ||
-        box.height === 0 ||
-        (Math.abs(point.x - box.cx) <= box.width / 2 + 1 && Math.abs(point.y - box.cy) <= box.height / 2 + 1);
-      return !isThere && ev.composedPath().some((n) => n !== row && n.nodeType === 1 && n.parentNode === row.parentNode);
+      if (!list || row.parentNode !== list || placeOf(row) === place) return false;
+      const path = ev.composedPath();
+      return !path.includes(row) && path.some((n) => n.parentNode === list);
     };
 
     let state = "armed";
