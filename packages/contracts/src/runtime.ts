@@ -170,6 +170,8 @@ export interface ActionEvidence {
   urlChanged?: boolean;
   domMutated?: boolean;
   focusChanged?: boolean;
+  /** Set on a refusal decided after dispatch: the page never received the input, so trying again is safe. */
+  notSent?: true;
   requestMatched?: ObservedActionRequest;
   serverRejected?: ObservedActionRequest;
   expectMiss?: {

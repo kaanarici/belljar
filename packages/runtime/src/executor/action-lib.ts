@@ -3,6 +3,7 @@ import type * as Contracts from "@belljar/contracts";
 import { isolatedModuleCaller } from "../cdp-bridge.ts";
 import {
   ACTION_PRELUDE,
+  AIM_PRESS_OP,
   DISCONNECT_OBSERVER_OP,
   opExpression,
   POST_NAV_OP,
@@ -207,6 +208,7 @@ const FRAME_HIT_OP = `(a) => {
 
 const ACTION_OPS = {
   target: TARGET_OP,
+  aimPress: AIM_PRESS_OP,
   settle: SETTLE_OP,
   waitPredicate: WAIT_PREDICATE_OP,
   preObserver: PRE_OBSERVER_OP,

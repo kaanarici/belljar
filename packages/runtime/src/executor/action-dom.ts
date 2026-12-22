@@ -184,8 +184,8 @@ export interface TargetOptions {
   requireHitTest: boolean;
   expectedSnapshotId?: number;
   stabilityMs?: number;
-  /** Guard the coming mouse press: "refuse" reports a press that lost its target, "skip" only withholds it. */
-  press?: "refuse" | "skip";
+  /** A mouse press on the target follows; keep it from the page if the target is gone by then. */
+  press?: boolean;
 }
 
 export function targetArgs(target: string, options: TargetOptions) {
@@ -195,7 +195,7 @@ export function targetArgs(target: string, options: TargetOptions) {
     requireEnabled: options.requireEnabled,
     requireHitTest: options.requireHitTest,
     stabilityMs: options.stabilityMs ?? 32,
-    ...(options.press ? { press: options.press } : {}),
+    press: options.press ?? false,
   };
 }
 
@@ -285,7 +285,7 @@ export const TARGET_OP = `async (a) => {
 
     const ambientResourcePaths = collectAmbientResources(layout);
     const ambientNavSeen = layout.ambientNavCount > 0;
-    const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId, a.press ? entry : null, a.press === "refuse");
+    const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId, a.press ? { entry, rect: r2 } : null);
     const targetRole = __pInferRole(el);
     const targetType = tag === "input" ? (__pAttr(el, "type") || "text").toLowerCase() : "";
     const targetIsCheckboxLike =
@@ -422,7 +422,7 @@ export const SETTLE_OP = `async (a) => {
       urlChangedInInputTurn,
       invalidEventFired,
       submitEventFired,
-      ...(obsState?.pressRefusal ? { pressRefusal: obsState.pressRefusal } : {}),
+      ...pressVerdict(obsState),
       domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
       observerPresent: Boolean(obsState),
     };
@@ -468,7 +468,11 @@ export const POST_NAV_OP = `() => ({
     domDigest: __belljarDomDigest(null),
   })`;
 
+/** Tells the guard where the press will land, in top-level viewport coordinates. */
+export const AIM_PRESS_OP = `(a) => { globalThis.__belljarActionObs?.press?.aim(a.x, a.y); }`;
+
 export const DISCONNECT_OBSERVER_OP = `() => {
+    const verdict = pressVerdict(globalThis.__belljarActionObs);
     try {
       cleanupActionObs(globalThis.__belljarActionObs);
       globalThis.__belljarActionObs = null;
@@ -476,4 +480,5 @@ export const DISCONNECT_OBSERVER_OP = `() => {
       layout.actionActive = false;
       layout.idleSinceTime = typeof performance !== "undefined" ? performance.now() : 0;
     } catch {}
+    return verdict;
   }`;

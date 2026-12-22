@@ -22,11 +22,26 @@ export interface PostActionReadback {
   urlChangedInInputTurn?: boolean;
   invalidEventFired?: boolean;
   submitEventFired?: boolean;
-  /** The press was kept from the page because its target had moved or changed. */
-  pressRefusal?: { reason: ActionRefusalReason; detail: string };
   domDigest: string;
   observerPresent: boolean;
   settledMs: number;
+}
+
+/** What the page guard did with our mouse press, if anything. */
+interface PressVerdict {
+  pressWithheld?: { reason: ActionRefusalReason; detail: string };
+  pressInterrupted?: { reason: ActionRefusalReason; detail: string };
+}
+
+/** The whole press was kept from the page because its target was gone: nothing was sent. */
+export class PressWithheldError extends ActionRefusalError {}
+
+/** The page received the press but not the click, because the row became another one in between. */
+export class PressInterruptedError extends Error {}
+
+function assertPressed({ pressWithheld, pressInterrupted }: PressVerdict): void {
+  if (pressWithheld) throw new PressWithheldError(pressWithheld.reason, pressWithheld.detail);
+  if (pressInterrupted) throw new PressInterruptedError(pressInterrupted.detail);
 }
 
 export interface CrossDocNavTracker {
@@ -46,6 +61,15 @@ export interface CrossDocNavTracker {
 
 export async function disconnectActionObserver(control: BrowserControl): Promise<void> {
   await callAction(control, "disconnectObserver").catch(() => {});
+}
+
+/** Ends an action's observation without reading the page. Throws like `readPostActionState`. */
+export async function endObservation(control: BrowserControl): Promise<void> {
+  // A page that navigated away took its observer along, so there is no verdict to read.
+  const verdict = await callAction<PressVerdict>(control, "disconnectObserver").catch(
+    (): PressVerdict => ({}),
+  );
+  assertPressed(verdict);
 }
 
 export async function startGlobalPreObserver(control: BrowserControl): Promise<PreActionState> {
@@ -336,12 +360,12 @@ export async function readPostNavigationState(
   };
 }
 
-/** Immediate post-action state readback. Throws when the page guard withheld the press, so nothing was clicked. */
+/** Immediate post-action state readback. Throws when the page guard kept the press, or its click, from the page. */
 export async function readPostActionState(
   ...args: Parameters<typeof readPageState>
 ): Promise<PostActionReadback> {
   const post = await readPageState(...args);
-  if (post.pressRefusal) throw new ActionRefusalError(post.pressRefusal.reason, post.pressRefusal.detail);
+  assertPressed(post);
   return post;
 }
 
@@ -356,7 +380,7 @@ async function readPageState(
     snapshotExpression?: string;
     t0?: number;
   } = {},
-): Promise<PostActionReadback> {
+): Promise<PostActionReadback & PressVerdict> {
   const t0 = options.t0 ?? performance.now();
   const navTracker = options.navTracker;
   const deadline = options.deadline ?? Date.now() + 2_000;

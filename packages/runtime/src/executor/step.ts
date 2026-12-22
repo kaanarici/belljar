@@ -14,7 +14,12 @@ import {
 } from "./effects.ts";
 import type { ResolvedHumanizeConfig } from "./humanize.ts";
 import { executeExtract, executeHistory, executeWaitFor, refScopeFor, runReadOnlyProbe } from "./page-ops.ts";
-import { createCrossDocNavTracker, disconnectActionObserver } from "./settle.ts";
+import {
+  createCrossDocNavTracker,
+  disconnectActionObserver,
+  PressInterruptedError,
+  PressWithheldError,
+} from "./settle.ts";
 import * as Target from "./target.ts";
 
 export function isTransportBreakError(error: unknown, bridge: CdpSessionBridge | null): boolean {
@@ -188,7 +193,7 @@ export async function executeStep(
       ok: false,
       outcome: "action_failed",
       effect: "refused",
-      evidence: { reason: error.reason },
+      evidence: { reason: error.reason, ...(error instanceof PressWithheldError ? { notSent: true } : {}) },
       error: error.message,
     };
   };
@@ -278,7 +283,10 @@ export async function executeStep(
     const msg = error instanceof Error ? error.message : String(error);
     // Navigation may report uncertainty in a receipt even when the channel is still open.
     const transportLost = attempt.dispatched && isTransportBreakError(error, bridge);
-    const unknown = transportLost || progress.outcome === "action_unknown_after_dispatch";
+    const unknown =
+      transportLost ||
+      error instanceof PressInterruptedError ||
+      progress.outcome === "action_unknown_after_dispatch";
     return {
       ...base(),
       ok: false,

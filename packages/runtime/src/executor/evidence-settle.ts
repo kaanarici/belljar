@@ -298,7 +298,7 @@ async function settleClickOrPressUnannotated(ctx: UnannotatedCtx): Promise<Posit
   for (;;) {
     const net = inspectNetwork(window, preOrigin, causalScope);
     if (net.failed.length > 0 && !navTracker?.detected) {
-      await Settle.disconnectActionObserver(ctl);
+      await Settle.endObservation(ctl);
       return uncertainOutcome(
         "lost_reply",
         formatLostDetail(net.failed),
@@ -359,7 +359,7 @@ async function settleClickOrPressUnannotated(ctx: UnannotatedCtx): Promise<Posit
     const now = Date.now();
     if (!settleEnabled || !hasEventStream || (!hasActiveWork && now >= noopDeadline) || now >= deadline) {
       if (now >= deadline && net.inFlight.length > 0) {
-        await Settle.disconnectActionObserver(ctl);
+        await Settle.endObservation(ctl);
         return uncertainOutcome(
           "in_flight_timeout",
           `${net.inFlight.length} destination request(s) still in flight after ${settleMaxMs}ms`,
@@ -433,7 +433,7 @@ export async function settleWithPositiveEvidence(
     while (Date.now() < deadline) {
       const net = inspectNetwork(window, preOrigin, causalScope);
       if (net.failed.length > 0 && !navTracker?.detected) {
-        await Settle.disconnectActionObserver(ctl);
+        await Settle.endObservation(ctl);
         return uncertainOutcome(
           "lost_reply",
           formatLostDetail(net.failed),
@@ -450,7 +450,7 @@ export async function settleWithPositiveEvidence(
   }
   const net = inspectNetwork(window, preOrigin, causalScope);
   if (net.failed.length > 0 && !navTracker?.detected) {
-    await Settle.disconnectActionObserver(ctl);
+    await Settle.endObservation(ctl);
     return uncertainOutcome(
       "lost_reply",
       formatLostDetail(net.failed),
@@ -462,7 +462,7 @@ export async function settleWithPositiveEvidence(
     );
   }
   if (net.sameOriginInFlight.length > 0 && Date.now() >= deadline) {
-    await Settle.disconnectActionObserver(ctl);
+    await Settle.endObservation(ctl);
     return uncertainOutcome(
       "in_flight_timeout",
       `${net.sameOriginInFlight.length} destination request(s) still in flight after ${settleMaxMs}ms`,
