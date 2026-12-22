@@ -402,19 +402,21 @@ export class RuntimeSession extends SessionResources {
       this.tracer.flush();
       const fused = this.fusedSnapshotSlot(options);
       const dialogsBefore = this.dialogs();
-      const receipt = await Executor.executeBatch(
-        this.control,
-        this.bridge,
-        this.capture,
-        steps,
-        options,
-        this.createExecutorContext(fused, undefined, ticket),
+      const onBatchStep = this.tracer.batchStepHook(
+        () => this.lastUrl,
+        (u) => {
+          this.lastUrl = u;
+        },
       );
+      const ctx = this.createExecutorContext(fused, undefined, ticket);
+      const receipt = await Executor.executeBatch(this.control, this.bridge, this.capture, steps, options, {
+        ...ctx,
+        ...(onBatchStep ? { onBatchStep } : {}),
+      });
       if (receipt.url) this.lastUrl = receipt.url;
       const liveStatus = this.control.getLastMainDocumentStatus?.();
       if (liveStatus !== undefined) this.lastStatus = liveStatus;
       else if (receipt.httpStatus !== undefined) this.lastStatus = receipt.httpStatus;
-      this.tracer.recordBatch(steps, receipt, this.lastUrl);
       const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
       if (snap) receipt.snapshot = snap;
       return this.withDialogs(receipt, dialogsBefore);

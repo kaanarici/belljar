@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { createEmptyResourceByteMap, formatGenerationEtag } from "@belljar/contracts";
+import { BelljarError, createEmptyResourceByteMap, formatGenerationEtag } from "@belljar/contracts";
 
 export class RemoteHttpError extends Error {
   readonly status: number;
@@ -238,6 +238,10 @@ export class RemoteBrowserControl implements Contracts.BrowserControl {
     if (pending) {
       try {
         await pending;
+      } catch (error) {
+        if (error instanceof BelljarError) throw error;
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new Error(`Trace recording failed to start before ${op}(): ${msg}`, { cause: error });
       } finally {
         if (this.pendingTraceStart === pending) this.pendingTraceStart = null;
       }

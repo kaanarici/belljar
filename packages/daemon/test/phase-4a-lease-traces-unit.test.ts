@@ -36,7 +36,12 @@ const SECRET = "tr4ce-Secret-Value-77";
 const enc = encodeURIComponent;
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
-function syntheticBackend() {
+function syntheticBackend(hooks?: {
+  onSeal?: (leaseId: string) => void;
+  onClear?: (leaseId: string) => void;
+  onRevoke?: (leaseId: string) => void;
+  onNavigate?: (leaseId: string, url: string) => Promise<void> | void;
+}) {
   const vaults = new Map<string, SecretVault>();
   const now = () => Date.now();
   const vaultOf = (leaseId: string, generation: number) => {
@@ -53,7 +58,14 @@ function syntheticBackend() {
     },
     list: (leaseId: string, generation: number) => vaultOf(leaseId, generation).list(),
     delete: (leaseId: string, generation: number, name: string) => vaultOf(leaseId, generation).delete(name),
-    clear: (leaseId: string) => vaults.get(leaseId)?.clear(),
+    seal: (leaseId: string) => {
+      hooks?.onSeal?.(leaseId);
+      vaults.get(leaseId)?.sealForTeardown();
+    },
+    clear: (leaseId: string) => {
+      hooks?.onClear?.(leaseId);
+      vaults.get(leaseId)?.clear();
+    },
   };
   return {
     capacity: () => ({
@@ -97,6 +109,7 @@ function syntheticBackend() {
           role: "owner",
           capability: "full",
           async navigate(url: string) {
+            await hooks?.onNavigate?.(leaseId, url);
             return { url, finalUrl: url, status: 200, navMs: 1, receipt: { outcome: "success" } };
           },
           getLastMainDocumentStatus: () => 200,
@@ -106,6 +119,9 @@ function syntheticBackend() {
           async ensureSecretGuardsArmed() {},
           async close() {},
         };
+      },
+      async revokeLease(leaseId: string) {
+        hooks?.onRevoke?.(leaseId);
       },
       async end(leaseId: string, generation: number, reason: string) {
         const t = now();
@@ -158,6 +174,8 @@ async function openLease(origin: string) {
 describe("lease traces routes (no Chrome)", () => {
   const audit = new AuditService({ nodeId: "node-traces" });
   const store = new MemoryArtifactStore();
+  const lifecycleEvents: Array<{ leaseId: string; kind: string }> = [];
+  let navGate: { leaseId: string; promise: Promise<void> } | null = null;
   let daemon: ReturnType<typeof startDaemon>;
   let origin = "";
 
@@ -167,7 +185,14 @@ describe("lease traces routes (no Chrome)", () => {
       bootId: `boot-traces-${randomUUID()}`,
       hostname: "127.0.0.1",
       port: 0,
-      customBackend: syntheticBackend() as never,
+      customBackend: syntheticBackend({
+        onSeal: (leaseId) => lifecycleEvents.push({ leaseId, kind: "seal" }),
+        onRevoke: (leaseId) => lifecycleEvents.push({ leaseId, kind: "revoke" }),
+        onClear: (leaseId) => lifecycleEvents.push({ leaseId, kind: "clear" }),
+        onNavigate: async (leaseId) => {
+          if (navGate && navGate.leaseId === leaseId) await navGate.promise;
+        },
+      }) as never,
       apiKeys: [
         { keyId: "a", key: KEY_A, principalId: "tenant-a" },
         { keyId: "b", key: KEY_B, principalId: "tenant-b" },
@@ -287,6 +312,8 @@ describe("lease traces routes (no Chrome)", () => {
       { privateKeyPem: "-----BEGIN PRIVATE KEY-----" },
       { extra: 1 },
       { traceId: "../x" },
+      { traceId: "start" },
+      { traceId: "stop" },
     ]) {
       expect((await start(lease.id, lease.full, body)).status).toBe(400);
     }
@@ -335,6 +362,78 @@ describe("lease traces routes (no Chrome)", () => {
     for (const path of [R.leaseTraces(lease.id), R.leaseTrace(lease.id, "at-close")]) {
       expect((await call(origin, path, KEY_B)).status).toBe(404);
     }
-    expect((await call(origin, R.leaseTraces(lease.id), lease.full)).status).toBeGreaterThan(399);
+    expect((await call(origin, R.leaseTraces(lease.id), lease.full)).status).toBe(403);
+  });
+
+  test("teardown seals secrets before revoke, redacts in-flight trace entries, then clears vault", async () => {
+    const lease = await openLease(origin);
+    const reg = await call(origin, `/v1/leases/${enc(lease.id)}/secrets`, lease.full, {
+      method: "POST",
+      headers: { ...ifMatch(), ...json },
+      body: JSON.stringify({ name: "PIN", value: SECRET, allowedOrigins: ["https://vault.test"] }),
+    });
+    expect(reg.status).toBe(201);
+    expect((await start(lease.id, lease.full, { traceId: "teardown-secret" })).status).toBe(201);
+
+    const gate = Promise.withResolvers<void>();
+    navGate = { leaseId: lease.id, promise: gate.promise };
+    const inFlightNav = goto(lease.id, lease.full, `https://vault.test/done?echo=${SECRET}`);
+    await Bun.sleep(15);
+
+    const delPromise = call(origin, `/v1/leases/${enc(lease.id)}?sync=1`, KEY_A, {
+      method: "DELETE",
+      headers: ifMatch(),
+    });
+    await Bun.sleep(25);
+    gate.resolve();
+    navGate = null;
+    await inFlightNav.catch(() => {});
+    const del = await delPromise;
+    expect(del.status).toBe(200);
+
+    const order = lifecycleEvents.filter((e) => e.leaseId === lease.id).map((e) => e.kind);
+    expect(order).toEqual(["seal", "revoke", "clear"]);
+
+    const file = await call(origin, R.leaseTrace(lease.id, "teardown-secret"), KEY_A);
+    expect(file.status).toBe(200);
+    const ndjson = await file.text();
+    expect(ndjson).toContain("vault.test/done");
+    expect(ndjson).toContain("[REDACTED:PIN]");
+    expect(ndjson).not.toContain(SECRET);
+  });
+
+  test("concurrent POST /traces/start and DELETE ?sync=1 serialize cleanly with an in-flight POST /traces/stop", async () => {
+    const lease = await openLease(origin);
+    expect((await start(lease.id, lease.full, { traceId: "race-1" })).status).toBe(201);
+
+    const gate = Promise.withResolvers<void>();
+    navGate = { leaseId: lease.id, promise: gate.promise };
+    const inFlightNav = goto(lease.id, lease.full, "https://race.test/step");
+    await Bun.sleep(15);
+
+    // stopTrace blocks on runtime.withTurn behind inFlightNav; concurrent start must fail 409,
+    // and DELETE ?sync=1 must wait for stop + archival before returning 200.
+    const stopPromise = stop(lease.id, lease.full);
+    await Bun.sleep(15);
+    const racingStart = await start(lease.id, lease.full, { traceId: "race-1" });
+    expect(racingStart.status).toBe(409);
+    expect(await reason(racingStart)).toBe("trace_already_active");
+
+    const delPromise = call(origin, `/v1/leases/${enc(lease.id)}?sync=1`, KEY_A, {
+      method: "DELETE",
+      headers: ifMatch(),
+    });
+    await Bun.sleep(15);
+    gate.resolve();
+    navGate = null;
+
+    const [, stopRes, delRes] = await Promise.all([inFlightNav, stopPromise, delPromise]);
+    expect(stopRes.status).toBe(200);
+    expect(delRes.status).toBe(200);
+
+    // Immediately after DELETE ?sync=1 returns, the archived trace must be readable.
+    const archived = await call(origin, R.leaseTrace(lease.id, "race-1"), KEY_A);
+    expect(archived.status).toBe(200);
+    expect(await archived.text()).toContain("race.test/step");
   });
 });

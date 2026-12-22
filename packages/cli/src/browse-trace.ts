@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // `belljar browse trace start|stop|status|list|download` mirroring `browse-recording.ts`.
-import { mkdtempSync } from "node:fs";
+import { createPublicKey } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
@@ -42,11 +43,26 @@ function formatList(reply: ListLeaseTracesReply): string {
   return lines.length > 0 ? lines.join("\n") : "No traces recorded.";
 }
 
+function canonicalEd25519Pem(pem: string, label: string): string {
+  try {
+    const key = createPublicKey(pem);
+    if (key.asymmetricKeyType !== "ed25519") {
+      throw new Error(`expected Ed25519 key, got ${key.asymmetricKeyType}`);
+    }
+    return key.export({ type: "spki", format: "pem" }).toString();
+  } catch (error) {
+    throw new TraceVerificationError(
+      "signature_invalid",
+      `invalid ${label}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 async function fetchAndSaveTrace(
   url: string,
   bearer: string,
   expected: { traceId: string; sha256?: string; publicKeyPem?: string },
-  outPath: string,
+  explicitOutPath?: string,
 ): Promise<{ ok: true; path: string; bytes: number; sha256: string; publicKeyPem: string } | WireFailure> {
   let res: Response;
   try {
@@ -80,18 +96,35 @@ async function fetchAndSaveTrace(
   if (actualSha !== expectedSha) {
     throw new TraceVerificationError("hash_mismatch", "downloaded trace bytes sha256 mismatch");
   }
-  const pinnedKey = expected.publicKeyPem ?? headerKey;
-  if (!pinnedKey) throw new TraceVerificationError("missing_signature", "missing trace public key header");
+  if (!headerKey && !expected.publicKeyPem) {
+    throw new TraceVerificationError("missing_signature", "missing trace public key header");
+  }
   const ndjson = new TextDecoder().decode(rawBytes);
-  const verified = parseAndVerifyTrace(ndjson, pinnedKey);
-  if (expected.publicKeyPem && headerKey) parseAndVerifyTrace(ndjson, headerKey);
+  const verified = parseAndVerifyTrace(ndjson);
+  if (headerKey && canonicalEd25519Pem(headerKey, "trace public key header") !== verified.publicKeyPem) {
+    throw new TraceVerificationError("signature_invalid", "trace public key header differs from signed key");
+  }
+  if (
+    expected.publicKeyPem &&
+    canonicalEd25519Pem(expected.publicKeyPem, "stop metadata public key") !== verified.publicKeyPem
+  ) {
+    throw new TraceVerificationError("signature_invalid", "trace public key differs from stop metadata");
+  }
   if (verified.header.traceId !== expected.traceId) {
     throw new TraceVerificationError(
       "invalid_format",
       `traceId mismatch: expected ${expected.traceId}, got ${verified.header.traceId}`,
     );
   }
-  await saveAtomically(outPath, rawBytes, MAX_TRACE_BYTES);
+  const createdTempDir =
+    explicitOutPath === undefined ? mkdtempSync(join(tmpdir(), "belljar-trace-")) : undefined;
+  const outPath = explicitOutPath ?? join(createdTempDir as string, `${expected.traceId}.belljartrace`);
+  try {
+    await saveAtomically(outPath, rawBytes, MAX_TRACE_BYTES);
+  } catch (error) {
+    if (createdTempDir) rmSync(createdTempDir, { recursive: true, force: true });
+    throw error;
+  }
   return {
     ok: true,
     path: outPath,
@@ -165,9 +198,7 @@ export async function runBrowseTraceCommand(
 
   if (action === "download") {
     if (!arg || !isValidTraceId(arg)) return badRequest(`Usage: belljar browse ${USAGE}`);
-    const outPath =
-      getTrimmedString(values.out) ??
-      join(mkdtempSync(join(tmpdir(), "belljar-trace-")), `${arg}.belljartrace`);
+    const outPath = getTrimmedString(values.out);
     try {
       const saved = await fetchAndSaveTrace(fileUrl(arg), bearer, { traceId: arg }, outPath);
       if (!saved.ok) return failed(saved);

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Static MCP tools for `.belljartrace` recording, download, and fail-closed deterministic replay.
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { saveAtomically } from "@belljar/contracts";
+import { saveAtomically, sha256Hex } from "@belljar/contracts";
 import { isValidTraceId, MAX_TRACE_BYTES } from "@belljar/contracts/traces";
 import {
   type BrowserSession,
@@ -12,7 +12,7 @@ import {
   type SessionTraceHandle,
 } from "@belljar/sdk";
 import { bool, enumStr, sessionSchema } from "./mcp-actions.ts";
-import { type OutputRoot, outputPath } from "./mcp-files.ts";
+import { type OutputRoot, outputPath, rethrowExists } from "./mcp-files.ts";
 import type * as McpRegistry from "./mcp-registry.ts";
 import { opt, str, type ToolArgs, type ToolDef, ToolError, textResult } from "./mcp-tools.ts";
 import { replayTraceHermetic } from "./trace-command.ts";
@@ -92,6 +92,7 @@ async function runTraceAction(session: BrowserSession, args: ToolArgs, outRoot: 
       ...opt("traceId", traceId),
       ...opt("recordCredentialedGets", args.bool("recordCredentialedGets")),
     });
+    if (handle.ready) await handle.ready;
     activeTraces.set(session, handle);
     return textResult({ ok: true, active: true, traceId: handle.traceId, startedAtMs: handle.startedAtMs });
   }
@@ -99,22 +100,22 @@ async function runTraceAction(session: BrowserSession, args: ToolArgs, outRoot: 
     const handle = activeTraces.get(session);
     if (!handle) throw new ToolError("No active trace recording on this session", "no_active_trace");
     const outArg = args.str("out");
-    if (outArg !== undefined && existsSync(assertConfinedTarget(outRoot, outArg, "out"))) {
-      throw new ToolError("outPath already exists", "out_path_exists");
-    }
+    const prevalidatedPath =
+      outArg !== undefined ? outputPath(outRoot, outArg, "trace.belljartrace") : undefined;
     let signed: Awaited<ReturnType<SessionTraceHandle["stop"]>>;
     try {
       signed = await handle.stop();
     } finally {
       activeTraces.delete(session);
     }
-    const path = outputPath(outRoot, outArg, `${signed.traceId}.belljartrace`);
+    const path = prevalidatedPath ?? outputPath(outRoot, undefined, `${signed.traceId}.belljartrace`);
     const bytes = Buffer.from(signed.ndjson, "utf8");
-    await saveAtomically(path, bytes, MAX_TRACE_BYTES, { exclusive: true });
+    await saveAtomically(path, bytes, MAX_TRACE_BYTES, { exclusive: true }).catch(rethrowExists);
     return textResult({
       ok: true,
       traceId: signed.traceId,
-      sha256: signed.sha256,
+      sha256: sha256Hex(bytes),
+      bodySha256: signed.sha256,
       entryCount: signed.entryCount,
       bytes: bytes.byteLength,
       publicKeyPem: signed.publicKeyPem,
@@ -126,14 +127,18 @@ async function runTraceAction(session: BrowserSession, args: ToolArgs, outRoot: 
   if (action === "download") {
     const traceId = assertTraceId(args.need("traceId"));
     const path = outputPath(outRoot, args.str("out"), `${traceId}.belljartrace`);
-    const dl = await session.downloadTrace(traceId, path);
+    const dl = await session.downloadTrace(traceId);
+    const bytes = Buffer.from(dl.ndjson, "utf8");
+    await saveAtomically(path, bytes, MAX_TRACE_BYTES, { exclusive: true }).catch(rethrowExists);
     return textResult({
       ok: true,
       traceId: dl.traceId,
       sha256: dl.sha256,
+      bodySha256: dl.bodySha256,
       bytes: dl.bytes,
       publicKeyPem: dl.publicKeyPem,
-      path: dl.path ?? path,
+      keyPinned: dl.keyPinned,
+      path,
     });
   }
   throw new ToolError(`action must be one of ${TRACE_ACTIONS.join(", ")}`);
@@ -151,15 +156,22 @@ async function resolveVerifiedTrace(session: BrowserSession, args: ToolArgs, out
     publicKeyPath !== undefined
       ? readConfinedFile(outRoot, publicKeyPath, MAX_PUBLIC_KEY_BYTES, "publicKeyPath")
       : undefined;
-  if (traceId !== undefined) {
-    const dl = await session.downloadTrace(assertTraceId(traceId));
-    return { verified: parseAndVerifyTrace(dl.ndjson, pubKeyPem ?? dl.publicKeyPem), allowUnpinned };
-  }
   if (pubKeyPem === undefined && !allowUnpinned) {
-    throw new ToolError("tracePath requires publicKeyPath or allowUnpinned: true", "unpinned_trace_key");
+    throw new ToolError(
+      "Replaying a trace requires publicKeyPath or explicit allowUnpinned: true",
+      "unpinned_trace_key",
+    );
   }
   if (pubKeyPem !== undefined && allowUnpinned) {
     throw new ToolError("Pass either publicKeyPath or allowUnpinned: true", "unpinned_trace_key");
+  }
+  if (traceId !== undefined) {
+    const dl = await session.downloadTrace(
+      assertTraceId(traceId),
+      undefined,
+      pubKeyPem !== undefined ? { publicKeyPem: pubKeyPem } : undefined,
+    );
+    return { verified: parseAndVerifyTrace(dl.ndjson, pubKeyPem), allowUnpinned };
   }
   const ndjson = readConfinedFile(outRoot, tracePath as string, MAX_TRACE_BYTES, "tracePath");
   return { verified: parseAndVerifyTrace(ndjson, pubKeyPem), allowUnpinned };
@@ -211,14 +223,26 @@ export function traceTools(reg: McpRegistry.SessionRegistry, root: () => OutputR
       run: reg.withSession(async (session, args, entry) => {
         const mode = args.str("mode") ?? "compiled";
         const params = parseParams(args);
+        if (mode === "hermetic" && params && Object.keys(params).length > 0) {
+          throw new ToolError("params are not supported in hermetic replay mode", "invalid_argument");
+        }
         const { verified, allowUnpinned } = await resolveVerifiedTrace(session, args, root());
         const compiled = compileTrace(verified, { allowUnpinnedKey: !verified.keyPinned && allowUnpinned });
         if (mode === "hermetic") {
           return textResult({ ...replayTraceHermetic(verified, compiled.steps), mode: "hermetic" });
         }
+        for (const step of compiled.steps) {
+          if (step.kind === "browser_action" && "secret" in step.step && step.step.secret !== undefined) {
+            throw new ToolError(
+              `Trace step seq ${step.seq} (${step.step.op}) references secret ${JSON.stringify(step.step.secret)}; browser_trace_replay never authorizes secrets`,
+              "secret_replay_forbidden",
+            );
+          }
+        }
         const result = await runCompiledWorkflow(compiled, {
           session,
           egressPolicy: entry.policy,
+          forbidSecrets: true,
           ...(params ? { params } : {}),
         });
         return textResult({ ...result, mode: "compiled" });

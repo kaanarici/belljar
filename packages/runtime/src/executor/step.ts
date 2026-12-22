@@ -89,6 +89,7 @@ async function performStep(
         value: { url: nav.finalUrl, status: nav.status, navMs: nav.navMs },
         effect: "confirmed",
         evidence: { urlChanged: nav.finalUrl !== beforeUrl },
+        ...(nav.finalUrl ? { settledMeta: { url: nav.finalUrl, title: "" } } : {}),
       };
     }
     case "back":
@@ -100,6 +101,7 @@ async function performStep(
         value: { url: res.url },
         effect: "confirmed",
         evidence: { urlChanged: res.url !== res.fromUrl },
+        ...(res.url ? { settledMeta: { url: res.url, title: "" } } : {}),
       };
     }
     case "waitFor":
@@ -255,6 +257,7 @@ export async function executeStep(
     const result = await performStep(step, attempt, targeting, progress);
     progress.settledMeta = result.settledMeta;
     const { settledMs, outcome, effect, evidence, value, expectFailure, rerenderSurvived } = result;
+    const stepUrl = result.settledMeta?.url || undefined;
     const failed = Boolean(expectFailure) || (outcome !== undefined && outcome !== "ok");
     return {
       ...base(),
@@ -263,6 +266,7 @@ export async function executeStep(
       outcome: outcome ?? (expectFailure ? "action_failed" : "ok"),
       effect,
       evidence,
+      ...(stepUrl ? { url: stepUrl } : {}),
       ...(rerenderSurvived ? { rerenderSurvived: true } : {}),
       ...(value !== undefined ? { value } : {}),
       ...(expectFailure ? { error: expectFailure } : {}),

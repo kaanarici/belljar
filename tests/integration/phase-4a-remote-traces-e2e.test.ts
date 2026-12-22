@@ -23,6 +23,7 @@ import {
   createBrowser,
   createHermeticReplayer,
   parseAndVerifyTrace,
+  RemoteHttpError,
   type RemoteLeaseProvider,
   runCompiledWorkflow,
 } from "@belljar/sdk";
@@ -208,6 +209,7 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
       expect(signed.traceId).toBe("order-flow-1");
       expect(signed.ndjson).not.toContain(secretPin);
       expect(signed.ndjson).toContain("/api/catalog");
+      expect(app.submissions.some((s) => s.note === "first-order" && s.secret === secretPin)).toBe(true);
 
       const liveList = await session.listTraces();
       expect(liveList.traces.map((t) => t.traceId)).toEqual(["order-flow-1"]);
@@ -227,12 +229,23 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
       const downloaded = await browserA.downloadLeaseTrace(leaseId, "order-flow-1", savedPath);
       expect(downloaded.ndjson).toBe(signed.ndjson);
       expect(downloaded.publicKeyPem).toBe(signed.publicKeyPem);
+      expect(downloaded.keyPinned).toBe(false);
+      expect(downloaded.bodySha256).toBe(signed.sha256);
       if (process.platform !== "win32") expect(statSync(savedPath).mode & 0o777).toBe(0o600);
       writeFileSync(pubKeyPath, downloaded.publicKeyPem, { mode: 0o600 });
 
-      // Cross-tenant isolation: Tenant B cannot list or download Tenant A's archived trace.
-      await expect(browserB.listLeaseTraces(routerHandle)).rejects.toThrow();
-      await expect(browserB.downloadLeaseTrace(routerHandle, "order-flow-1")).rejects.toThrow();
+      const downloadedPinned = await browserA.downloadLeaseTrace(leaseId, "order-flow-1", undefined, {
+        publicKeyPem: signed.publicKeyPem,
+      });
+      expect(downloadedPinned.keyPinned).toBe(true);
+
+      // Cross-tenant isolation: Tenant B gets exact HTTP 404 on archived trace list and download.
+      const listErrB = await browserB.listLeaseTraces(routerHandle).catch((e: unknown) => e);
+      expect(listErrB).toBeInstanceOf(RemoteHttpError);
+      expect((listErrB as RemoteHttpError).status).toBe(404);
+      const dlErrB = await browserB.downloadLeaseTrace(routerHandle, "order-flow-1").catch((e: unknown) => e);
+      expect(dlErrB).toBeInstanceOf(RemoteHttpError);
+      expect((dlErrB as RemoteHttpError).status).toBe(404);
 
       // Compile & hermetic replay (zero network hits!).
       const verified = parseAndVerifyTrace(downloaded.ndjson, downloaded.publicKeyPem);
@@ -288,20 +301,20 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
         await runTraceCommand(["replay", savedPath, "--public-key", pubKeyPath, "--hermetic", "--json"]),
       ).toBe(0);
 
-      // Remote `belljar view` source resolver fetches & verifies archived trace, then writes clean HTML.
+      // Remote `belljar view` source resolver fetches & verifies archived trace; omitting outPath stays under NAME_MAX.
       const viewSource = await resolveViewTraceSource(`${routerHandle}:order-flow-1`, {
         endpoint: router.origin,
         apiKeyFile: apiKeyFileA,
       });
       expect(viewSource.ndjson).toBe(signed.ndjson);
-      const htmlPath = writeTimelineHtmlFromText(
-        viewSource.ndjson,
-        viewSource.label,
-        join(workDir, "view.html"),
-      );
-      const html = readFileSync(htmlPath, "utf8");
-      expect(html).toContain("order-flow-1");
-      expect(html).not.toContain(secretPin);
+      const autoHtmlPath = writeTimelineHtmlFromText(viewSource.ndjson, viewSource.label);
+      try {
+        const html = readFileSync(autoHtmlPath, "utf8");
+        expect(html).toContain("order-flow-1");
+        expect(html).not.toContain(secretPin);
+      } finally {
+        rmSync(join(autoHtmlPath, ".."), { recursive: true, force: true });
+      }
     } finally {
       await browserA.close();
       await browserB.close();
@@ -354,12 +367,16 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
       expect(opened.isError).toBeUndefined();
       const { sessionId } = JSON.parse(opened.content[0]?.text ?? "{}") as { sessionId: string };
 
+      // Start without explicit traceId: MCP awaits daemon confirmation and returns a real traceId.
       const started = await call(2, "browser_trace", {
         sessionId,
         action: "start",
-        traceId: "mcp-trace-1",
       });
       expect(started.isError).toBeUndefined();
+      const startMeta = JSON.parse(started.content[0]?.text ?? "{}") as { traceId: string; active: boolean };
+      expect(startMeta.active).toBe(true);
+      expect(startMeta.traceId.length).toBeGreaterThan(0);
+      const autoTraceId = startMeta.traceId;
 
       const clicked = await call(3, "browser_act", {
         sessionId,
@@ -377,36 +394,60 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
         traceId: string;
         path: string;
         sha256: string;
+        publicKeyPem: string;
       };
-      expect(stopMeta.traceId).toBe("mcp-trace-1");
+      expect(stopMeta.traceId).toBe(autoTraceId);
       expect(existsSync(stopMeta.path)).toBe(true);
+      writeFileSync(join(mcpOutDir, "mcp-trace-1.pub.pem"), stopMeta.publicKeyPem, { mode: 0o600 });
 
-      // Path traversal out of outputDir must be refused.
+      // Path traversal out of outputDir must be refused with out_path_outside_root.
       const badPath = await call(5, "browser_trace", {
         sessionId,
         action: "download",
-        traceId: "mcp-trace-1",
+        traceId: autoTraceId,
         out: "../../escape.belljartrace",
       });
       expect(badPath.isError).toBe(true);
+      expect(badPath.content[0]?.text).toContain("out_path_outside_root");
 
-      // Deterministic zero-LLM hermetic replay by traceId (uses server-verified pubkey!).
+      // Unpinned traceId replay fails closed even on the same session!
+      const unpinnedReply = await call(55, "browser_trace_replay", {
+        sessionId,
+        traceId: autoTraceId,
+        mode: "hermetic",
+      });
+      expect(unpinnedReply.isError).toBe(true);
+      expect(unpinnedReply.content[0]?.text).toContain("unpinned_trace_key");
+
+      // Deterministic zero-LLM hermetic replay by traceId with pinned publicKeyPath.
       const hitsBefore = app.apiHits;
       const hermeticReply = await call(6, "browser_trace_replay", {
         sessionId,
-        traceId: "mcp-trace-1",
+        traceId: autoTraceId,
+        publicKeyPath: "mcp-trace-1.pub.pem",
         mode: "hermetic",
       });
       expect(hermeticReply.isError).toBeUndefined();
+      expect(JSON.parse(hermeticReply.content[0]?.text ?? "{}")).toMatchObject({
+        ok: true,
+        mode: "hermetic",
+        traceId: autoTraceId,
+      });
       expect(app.apiHits).toBe(hitsBefore);
 
-      // Compiled replay on live Chrome session by traceId.
+      // Compiled replay on live Chrome session by traceId with pinned publicKeyPath.
       const compiledReply = await call(7, "browser_trace_replay", {
         sessionId,
-        traceId: "mcp-trace-1",
+        traceId: autoTraceId,
+        publicKeyPath: "mcp-trace-1.pub.pem",
         mode: "compiled",
       });
       expect(compiledReply.isError).toBeUndefined();
+      expect(JSON.parse(compiledReply.content[0]?.text ?? "{}")).toMatchObject({
+        ok: true,
+        mode: "compiled",
+        traceId: autoTraceId,
+      });
 
       const closed = await call(8, "browser_close", { sessionId });
       expect(closed.isError).toBeUndefined();

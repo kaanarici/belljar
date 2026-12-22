@@ -18,6 +18,8 @@ const log = debuglog("belljar");
 export interface ArtifactRouteOptions {
   /** The store daemons archive into: serves `/v1/workspaces` and downloads after the lease or daemon is gone. */
   artifactStore?: ArtifactStore;
+  /** Optional audit service for post-close archived trace download events. */
+  auditService?: AuditService;
 }
 
 export const ROUTER_ARTIFACT_OPTIONS = ArtifactCli.OPTIONS;
@@ -66,12 +68,13 @@ export function serveArchivedLeaseDownloads(
 }
 
 /** Traces the owning daemon archived when the lease closed; other principals get 404. */
-export function serveArchivedLeaseTraces(
+export async function serveArchivedLeaseTraces(
   store: ArtifactStore,
   principalId: string,
   leaseId: string,
   subPath: string,
   requestId: string,
+  auditService?: AuditService,
 ): Promise<Response> {
   if (subPath === "/traces") {
     return serveArchivedTraces(store, principalId, leaseId, undefined, requestId);
@@ -80,9 +83,20 @@ export function serveArchivedLeaseTraces(
   try {
     traceId = decodeURIComponent(subPath.slice("/traces/".length));
   } catch {
-    return Promise.resolve(makeRouterError(400, "bad_request", requestId, { reason: "invalid_trace_id" }));
+    return makeRouterError(400, "bad_request", requestId, { reason: "invalid_trace_id" });
   }
-  return serveArchivedTraces(store, principalId, leaseId, traceId, requestId);
+  const res = await serveArchivedTraces(store, principalId, leaseId, traceId, requestId);
+  if (res.ok && auditService) {
+    auditService.recordAsync({
+      event: "trace.downloaded",
+      principalId,
+      leaseId,
+      resourceId: traceId,
+      outcome: "ok",
+      meta: { bytes: Number(res.headers.get("content-length") ?? 0), archived: true },
+    });
+  }
+  return res;
 }
 
 /** Dispatches post-close archived lease downloads or traces to the shared artifact store. */
@@ -92,9 +106,10 @@ export function serveArchivedLeaseArtifact(
   leaseId: string,
   subPath: string,
   requestId: string,
+  auditService?: AuditService,
 ): Promise<Response> {
   return isLeaseTraceRead("GET", subPath)
-    ? serveArchivedLeaseTraces(store, principalId, leaseId, subPath, requestId)
+    ? serveArchivedLeaseTraces(store, principalId, leaseId, subPath, requestId, auditService)
     : serveArchivedLeaseDownloads(store, principalId, leaseId, subPath, requestId);
 }
 
@@ -193,7 +208,7 @@ export function routeFleetArtifact(
 /** After forwarding a key-authenticated download or trace read: a gone lease or daemon falls back to the archive. */
 export async function archivedFallback(
   forwarded: Response,
-  { artifactStore }: ArtifactRouteOptions,
+  { artifactStore, auditService }: ArtifactRouteOptions,
   actor: { readonly principalId: string },
   routed: { readonly leaseId: string },
   subPath: string,
@@ -209,5 +224,12 @@ export async function archivedFallback(
     }
   }
   await forwarded.body?.cancel("archived").catch((e: unknown) => log(`artifacts: cancel failed: ${e}`));
-  return serveArchivedLeaseArtifact(artifactStore, actor.principalId, routed.leaseId, subPath, requestId);
+  return serveArchivedLeaseArtifact(
+    artifactStore,
+    actor.principalId,
+    routed.leaseId,
+    subPath,
+    requestId,
+    auditService,
+  );
 }

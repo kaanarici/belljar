@@ -23,6 +23,7 @@ import {
   TraceRecorder,
   TraceVerificationError,
 } from "@belljar/runtime";
+import { LocalSession } from "../src/local-session.ts";
 import { RemoteArtifactsClient } from "../src/remote-artifacts.ts";
 import { RemoteBrowserControl, RemoteHttpError } from "../src/remote-control.ts";
 import {
@@ -270,7 +271,8 @@ describe("Phase 4A SDK remote trace recording & post-close artifacts (unit)", ()
     });
     const ops = createRemoteSessionOps(control);
     const rec = ops.startTraceRecording({ traceId: "trace-order-1" });
-    expect(() => rec.recorder).toThrow(/Remote TraceRecorder/);
+    expect(rec.recorder).toBeUndefined();
+    expect(rec.ready).toBeDefined();
 
     await Promise.all([ops.goto("https://example.test/start"), control.callOp("snapshot", {})]);
     expect(eventLog[0]).toBe("trace_start:trace-order-1");
@@ -375,8 +377,15 @@ describe("Phase 4A SDK remote trace recording & post-close artifacts (unit)", ()
     const destLive = join(workDir, "live.belljartrace");
     const dlLive: DownloadedLeaseTrace = await downloadRemoteLeaseTrace(control, "trace-art-1", destLive);
     expect(dlLive.sha256).toBe(good.fileSha256);
+    expect(dlLive.bodySha256).toBe(good.signed.sha256);
+    expect(dlLive.keyPinned).toBe(false);
     expect(readFileSync(destLive, "utf8")).toBe(good.signed.ndjson);
     expect(statSync(destLive).mode & 0o777).toBe(0o600);
+
+    const dlPinned = await downloadRemoteLeaseTrace(control, "trace-art-1", undefined, {
+      publicKeyPem: good.signed.publicKeyPem,
+    });
+    expect(dlPinned.keyPinned).toBe(true);
 
     const artifacts = new RemoteArtifactsClient(origin, "belljar_sk_test", fetch, {
       getHandleForLease: () => undefined,
@@ -389,10 +398,34 @@ describe("Phase 4A SDK remote trace recording & post-close artifacts (unit)", ()
     const destPost = join(workDir, "post.belljartrace");
     const dlPost = await artifacts.downloadLeaseTrace("lease-ended", "trace-art-1", destPost);
     expect(dlPost.path).toBe(destPost);
+    expect(dlPost.keyPinned).toBe(false);
     expect(statSync(destPost).mode & 0o777).toBe(0o600);
     await expect(artifacts.downloadLeaseTrace("lease-ended", "../bad")).rejects.toBeInstanceOf(
       RemoteHttpError,
     );
+
+    // Forged trace signed by an attacker's key with matching attacker headers:
+    // header-only download reports keyPinned: false (compileTrace fails closed), and pinned key rejects it!
+    const forged = buildRealTrace("trace-art-1");
+    fileOverride = () =>
+      traceFileResponse(
+        forged.rawBytes as Uint8Array<ArrayBuffer>,
+        {
+          traceId: "trace-art-1",
+          bytes: forged.rawBytes.byteLength,
+          sha256: forged.fileSha256,
+          publicKeyPem: forged.signed.publicKeyPem,
+        },
+        "req-forged",
+      );
+    const dlUnpinned = await artifacts.downloadLeaseTrace("lease-ended", "trace-art-1");
+    expect(dlUnpinned.keyPinned).toBe(false);
+    expect(() => compileTrace(parseAndVerifyTrace(dlUnpinned.ndjson))).toThrow(TraceCompileError);
+    await expect(
+      artifacts.downloadLeaseTrace("lease-ended", "trace-art-1", undefined, {
+        publicKeyPem: good.signed.publicKeyPem,
+      }),
+    ).rejects.toBeInstanceOf(TraceVerificationError);
 
     // Missing pubkey header fails closed and does NOT write destPath.
     const destBad = join(workDir, "bad.belljartrace");
@@ -408,5 +441,79 @@ describe("Phase 4A SDK remote trace recording & post-close artifacts (unit)", ()
       TraceVerificationError,
     );
     expect(existsSync(destBad)).toBe(false);
+  });
+
+  test("concurrent stop() calls and mismatched stop traceId fail closed", async () => {
+    reset();
+    startDelayMs = 30;
+    const good = buildRealTrace("trace-conc-1");
+    traces.set("trace-conc-1", good);
+    const control = makeControl(origin, "h-conc");
+    const rec = startRemoteTraceRecording(control, { traceId: "trace-conc-1" });
+    const first = rec.stop();
+    await expect(rec.stop()).rejects.toThrow(/stop already in progress/i);
+    const signed = await first;
+    expect(signed.traceId).toBe("trace-conc-1");
+
+    // Another full grant stopped trace A and started trace B; A's handle must refuse B.
+    reset();
+    const other = buildRealTrace("trace-other-2");
+    traces.set("trace-other-2", other);
+    stopOverride = () => ({
+      traceId: "trace-other-2",
+      sha256: other.fileSha256,
+      bytes: other.rawBytes.byteLength,
+      entryCount: other.signed.entryCount,
+      publicKeyPem: other.signed.publicKeyPem,
+      droppedExchanges: 0,
+      startedAtMs: 1,
+      stoppedAtMs: 2,
+      archived: false,
+    });
+    const recMismatch = startRemoteTraceRecording(control, { traceId: "trace-expected-1" });
+    await expect(recMismatch.stop()).rejects.toBeInstanceOf(TraceVerificationError);
+  });
+
+  test("LocalSession supports listTraces() and downloadTrace() parity for stopped traces", async () => {
+    const fakeCtrl = {
+      leaseId: "local-l1",
+      generation: 1,
+      role: "owner",
+      capability: "full",
+      async navigate(url: string) {
+        return { url, finalUrl: url, status: 200, navMs: 1, receipt: { ok: true, outcome: "ok" } };
+      },
+      getLastMainDocumentStatus: () => 200,
+      networkReceipts: () => [],
+      bytesByResourceType: () => ({}),
+      flightTrace: () => ({
+        leaseId: "local-l1",
+        generation: 1,
+        principalId: "local",
+        startedAtMs: 0,
+        actions: [],
+      }),
+      async close() {},
+    } as unknown as Contracts.BrowserControl;
+    const local = new LocalSession(fakeCtrl, { principalId: "local" });
+    const rec = local.startTraceRecording({ traceId: "local-t1" });
+    await local.goto("https://local.test/");
+    expect((await local.listTraces()).active?.traceId).toBe("local-t1");
+    const signed = await rec.stop();
+    const listed = await local.listTraces();
+    expect(listed.active).toBeUndefined();
+    expect(listed.traces.map((t) => t.traceId)).toEqual(["local-t1"]);
+
+    const dest = join(workDir, "local-t1.belljartrace");
+    const dl = await local.downloadTrace("local-t1", dest);
+    expect(dl.ndjson).toBe(signed.ndjson);
+    expect(dl.bodySha256).toBe(signed.sha256);
+    expect(dl.keyPinned).toBe(false);
+    expect(statSync(dest).mode & 0o777).toBe(0o600);
+
+    const dlPinned = await local.downloadTrace("local-t1", undefined, { publicKeyPem: signed.publicKeyPem });
+    expect(dlPinned.keyPinned).toBe(true);
+    await expect(local.downloadTrace("missing")).rejects.toThrow(/trace_not_found/);
+    await local.close();
   });
 });

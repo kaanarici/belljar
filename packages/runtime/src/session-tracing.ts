@@ -13,7 +13,10 @@ export interface SessionTraceOptions {
 export interface SessionTraceHandle {
   readonly traceId: string;
   readonly startedAtMs: number;
-  readonly recorder: TraceRecorder;
+  /** Local in-process `TraceRecorder`; `undefined` on remote daemon recordings. */
+  readonly recorder?: TraceRecorder;
+  /** Resolves once a remote daemon has confirmed `POST /traces/start` (undefined for synchronous local handles). */
+  readonly ready?: Promise<void>;
   /** Number of HTTP exchanges evicted past the trace cursor before flush. */
   readonly droppedExchanges: number;
   /** Ends recording, captures settled read-only JSON GETs, and signs (ephemeral key when none is given). */
@@ -141,7 +144,41 @@ export class SessionTracer {
     return { recorded, dropped };
   }
 
-  /** Records each executed step of a `run()` batch (used by SDK `run()` and MCP `browser_act`). */
+  /** Records one executed step of a `run()` batch using its own captured URL (never a later step's URL). */
+  recordBatchStep(
+    step: Contracts.ActionStep,
+    stepReceipt: Pick<Contracts.StepReceipt, "ok" | "effect" | "evidence" | "url">,
+    fallbackUrl: string,
+  ): void {
+    const recorder = this.#tracing?.recorder;
+    if (!recorder) return;
+    const url = stepReceipt.url && stepReceipt.url.length > 0 ? stepReceipt.url : fallbackUrl;
+    recorder.recordAction(step, {
+      effect: stepReceipt.effect ?? (stepReceipt.ok ? "confirmed" : "refused"),
+      url,
+      evidence: stepReceipt.evidence ?? {},
+    });
+  }
+
+  /** Returns a per-step hook for `executeBatch` while tracing is active, else `undefined`. */
+  batchStepHook(
+    getUrl: () => string,
+    setUrl: (url: string) => void,
+  ):
+    | ((
+        step: Contracts.ActionStep,
+        stepReceipt: Pick<Contracts.StepReceipt, "ok" | "effect" | "evidence" | "url">,
+      ) => void)
+    | undefined {
+    if (!this.#tracing) return undefined;
+    return (step, stepReceipt) => {
+      if (stepReceipt.url) setUrl(stepReceipt.url);
+      this.recordBatchStep(step, stepReceipt, getUrl());
+      this.flush();
+    };
+  }
+
+  /** Records each executed step of a `run()` batch when per-step callbacks were not used. */
   recordBatch(
     steps: readonly Contracts.ActionStep[],
     receipt: Pick<Contracts.BatchActionReceipt, "steps" | "url">,
@@ -149,15 +186,20 @@ export class SessionTracer {
   ): void {
     const recorder = this.#tracing?.recorder;
     if (!recorder) return;
+    const lastIndex = receipt.steps.length - 1;
     for (let i = 0; i < receipt.steps.length; i++) {
       const step = steps[i];
       const stepReceipt = receipt.steps[i];
       if (!step || !stepReceipt) continue;
-      recorder.recordAction(step, {
-        effect: stepReceipt.effect ?? (stepReceipt.ok ? "confirmed" : "refused"),
-        url: receipt.url ?? fallbackUrl,
-        evidence: stepReceipt.evidence ?? {},
-      });
+      const stepUrl =
+        stepReceipt.url && stepReceipt.url.length > 0
+          ? stepReceipt.url
+          : i === lastIndex && receipt.url && receipt.url.length > 0
+            ? receipt.url
+            : i === lastIndex
+              ? fallbackUrl
+              : "";
+      this.recordBatchStep(step, { ...stepReceipt, url: stepUrl }, "");
     }
   }
 

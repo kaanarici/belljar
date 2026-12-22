@@ -311,9 +311,9 @@ export class BrowserSession {
     this.#access.assertOpen();
     return this.#runtime.listTraces();
   }
-  downloadTrace(traceId: string, destPath?: string) {
+  downloadTrace(traceId: string, destPath?: string, options?: { readonly publicKeyPem?: string }) {
     this.#access.assertOpen();
-    return this.#runtime.downloadTrace(traceId, destPath);
+    return this.#runtime.downloadTrace(traceId, destPath, options);
   }
 
   receipts(): Contracts.NetworkReceipt[] {

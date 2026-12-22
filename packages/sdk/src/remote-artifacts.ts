@@ -13,7 +13,11 @@ import {
 } from "@belljar/contracts";
 import { isValidTraceId, type ListLeaseTracesReply, TRACE_V1_ROUTES } from "@belljar/contracts/traces";
 import { RemoteHttpError } from "./remote-control.ts";
-import { type DownloadedLeaseTrace, verifyDownloadedTraceResponse } from "./remote-trace.ts";
+import {
+  type DownloadedLeaseTrace,
+  type DownloadTraceOptions,
+  verifyDownloadedTraceResponse,
+} from "./remote-trace.ts";
 
 const log = debuglog("belljar");
 
@@ -188,15 +192,25 @@ export class RemoteArtifactsClient {
     return this.json<ListLeaseTracesReply>(TRACE_V1_ROUTES.leaseTraces(this.handleFor(leaseIdOrHandle)));
   }
 
-  /** One signed `.belljartrace` (live or archived), verified against digest and Ed25519 pubkey headers. */
+  /** One `.belljartrace` (live or archived), checked against transport headers and optional out-of-band `publicKeyPem`. */
   async downloadLeaseTrace(
     leaseIdOrHandle: string,
     traceId: string,
     destPath?: string,
+    options?: DownloadTraceOptions,
   ): Promise<DownloadedLeaseTrace> {
     if (!isValidTraceId(traceId)) throw badArgument("invalid_trace_id");
     const res = await this.send(TRACE_V1_ROUTES.leaseTrace(this.handleFor(leaseIdOrHandle), traceId));
-    return (await verifyDownloadedTraceResponse(res, { traceId }, destPath)).downloaded;
+    return (
+      await verifyDownloadedTraceResponse(
+        res,
+        {
+          traceId,
+          ...(options?.publicKeyPem !== undefined ? { pinnedPublicKeyPem: options.publicKeyPem } : {}),
+        },
+        destPath,
+      )
+    ).downloaded;
   }
 
   workspace(id: string): WorkspaceHandle {

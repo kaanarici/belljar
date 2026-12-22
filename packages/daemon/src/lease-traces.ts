@@ -65,14 +65,18 @@ async function startTrace(req: Request, leaseId: string, manager: DaemonLeaseMan
   if (generation !== manager.generationOf(managed)) throw stale();
   if (!managed.runtime) throw new DaemonHttpError(409, "lease_not_ready", "lease_not_ready");
   const c = traceCustodyOf(managed);
-  if (runtime.activeTraceRecording()) {
+  if (c.closed) throw new DaemonHttpError(410, "lease_expired", "lease_ended");
+  if (c.inFlightStop !== null || runtime.activeTraceRecording()) {
     throw new DaemonHttpError(409, "operation_busy", "trace_already_active", undefined, { retryable: false });
   }
   if (c.traces.length >= MAX_TRACES_PER_LEASE) {
     throw new DaemonHttpError(429, "operation_busy", "trace_limit_exceeded", undefined, { retryable: false });
   }
   const wanted = decoded.value.traceId;
-  if (wanted !== undefined && c.traces.some((t) => t.summary.traceId === wanted)) {
+  if (
+    wanted !== undefined &&
+    (c.pendingTraceId === wanted || c.traces.some((t) => t.summary.traceId === wanted))
+  ) {
     throw new DaemonHttpError(409, "bad_request", "trace_already_exists");
   }
   const handle = runtime.startTraceRecording(decoded.value);
@@ -89,29 +93,42 @@ async function startTrace(req: Request, leaseId: string, manager: DaemonLeaseMan
 
 async function stopTrace(req: Request, leaseId: string, manager: DaemonLeaseManager, requestId: string) {
   const { managed, runtime } = authorizeWrite(req, leaseId, manager);
-  if (!runtime.activeTraceRecording()) throw notActive();
-  const stopped = await stopActiveLeaseTrace(runtime);
-  if (!stopped) throw notActive();
-  const entry = toStoredLeaseTrace(stopped.signed, stopped.startedAtMs);
-  const traceId = stopped.signed.traceId;
-  if (!entry) {
-    recordTrace(manager, managed, "trace.stopped", traceId, { outcome: "error", reason: "trace_too_large" });
-    throw new DaemonHttpError(413, "payload_too_large", "trace_too_large");
-  }
   const c = traceCustodyOf(managed);
-  if (!c.closed) c.traces.push(entry);
-  const store = manager.artifactStore;
-  if (store) await archiveLeaseTraces(store, managed, c, [entry]);
-  const { summary } = entry;
-  recordTrace(manager, managed, "trace.stopped", traceId, {
-    meta: {
-      bytes: summary.bytes,
-      entryCount: summary.entryCount,
-      droppedExchanges: summary.droppedExchanges,
-      archived: summary.archived,
-    },
-  });
-  return makeJsonResponse(200, summary, requestId);
+  const active = runtime.activeTraceRecording();
+  if (c.inFlightStop !== null || !active) throw notActive();
+  const gate = Promise.withResolvers<void>();
+  c.inFlightStop = gate.promise;
+  c.pendingTraceId = active.traceId;
+  try {
+    const stopped = await stopActiveLeaseTrace(runtime);
+    if (!stopped) throw notActive();
+    const entry = toStoredLeaseTrace(stopped.signed, stopped.startedAtMs);
+    const traceId = stopped.signed.traceId;
+    if (!entry) {
+      recordTrace(manager, managed, "trace.stopped", traceId, {
+        outcome: "error",
+        reason: "trace_too_large",
+      });
+      throw new DaemonHttpError(413, "payload_too_large", "trace_too_large");
+    }
+    c.traces.push(entry);
+    const store = manager.artifactStore;
+    if (store) await archiveLeaseTraces(store, managed, c, [entry]);
+    const { summary } = entry;
+    recordTrace(manager, managed, "trace.stopped", traceId, {
+      meta: {
+        bytes: summary.bytes,
+        entryCount: summary.entryCount,
+        droppedExchanges: summary.droppedExchanges,
+        archived: summary.archived,
+      },
+    });
+    return makeJsonResponse(200, summary, requestId);
+  } finally {
+    c.pendingTraceId = null;
+    if (c.inFlightStop === gate.promise) c.inFlightStop = null;
+    gate.resolve();
+  }
 }
 
 function decodeTraceId(subPath: string): string | undefined {

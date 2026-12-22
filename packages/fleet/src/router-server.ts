@@ -227,6 +227,7 @@ function leaseRoute(
   fetchFn: typeof globalThis.fetch,
   audit: Audit.ResolvedRouterAudit,
 ) {
+  const arc = { artifactStore: options.artifactStore, auditService: audit.service };
   return async (req: Request, srv: Server<RouterWsData>, url: URL, requestId: string) => {
     const path = url.pathname;
     const pubOrigin = () =>
@@ -320,7 +321,7 @@ function leaseRoute(
       publicOrigin: pubOrigin,
     });
     if (authenticatedActor && Artifacts.isLeaseArchivedRead(req.method, subPath))
-      return Artifacts.archivedFallback(response, options, authenticatedActor, routed, subPath, requestId);
+      return Artifacts.archivedFallback(response, arc, authenticatedActor, routed, subPath, requestId);
     const deleted = req.method === "DELETE" && subPath === "";
     router.webhooks?.observed(handle, response, deleted, authenticatedActor, bootEpochChanged);
     if (deleted && response.ok) router.pool.recordEndedLease?.(routed.nodeId);

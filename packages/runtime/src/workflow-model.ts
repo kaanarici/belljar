@@ -132,6 +132,8 @@ export interface RunCompiledWorkflowOptions {
   readonly includeSessionCookies?: boolean;
   /** Exact origins (`https://app.example.com`) whose replays may carry session cookies. */
   readonly cookieOrigins?: readonly string[];
+  /** When true, fail closed before executing step 0 if any browser step references a `secret` handle. */
+  readonly forbidSecrets?: boolean;
 }
 
 export interface CompiledWorkflowResult {

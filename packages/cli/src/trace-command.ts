@@ -16,6 +16,7 @@ import {
   HermeticReplayMissError,
   parseAndVerifyTrace,
   runCompiledWorkflow,
+  scrubTraceUrl,
   TraceCompileError,
   TraceVerificationError,
   type VerifiedTrace,
@@ -84,16 +85,64 @@ export async function readBoundedResponseBytes(res: Response, limit: number): Pr
   return data.subarray(0, bytes);
 }
 
-function readTraceFile(filePath: string): string {
+const MAX_PUBLIC_KEY_BYTES = 64 * 1024;
+const EXACT_REDACTION = /^\[REDACTED:([^\]]+)\]$/;
+const REGEX_LITERAL = /^\/(.+)\/([dgimsuvy]*)$/;
+
+function readBoundedTextFile(filePath: string, maxBytes: number, label: string): string {
   const st = statSync(filePath);
-  if (!st.isFile() || st.size > MAX_TRACE_BYTES) {
-    throw new Error(`Invalid or oversized trace file (max ${MAX_TRACE_BYTES} bytes): ${filePath}`);
+  if (!st.isFile() || st.size > maxBytes) {
+    throw new Error(`Invalid or oversized ${label} (max ${maxBytes} bytes): ${filePath}`);
   }
-  const ndjson = readFileSync(filePath, "utf8");
-  if (Buffer.byteLength(ndjson, "utf8") > MAX_TRACE_BYTES) {
-    throw new Error(`Trace file exceeds MAX_TRACE_BYTES: ${filePath}`);
+  const text = readFileSync(filePath, "utf8");
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw new Error(`${label} exceeds ${maxBytes} bytes: ${filePath}`);
   }
-  return ndjson;
+  return text;
+}
+
+function readTraceFile(filePath: string): string {
+  return readBoundedTextFile(filePath, MAX_TRACE_BYTES, "trace file");
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+function normalizeRecordedStepForCompiled(
+  rawStep: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const step: Record<string, unknown> = Object.fromEntries(
+    Object.entries(rawStep).filter(([key]) => key !== "snapshotId"),
+  );
+  if (step.op === "goto" && typeof step.url === "string") step.url = scrubTraceUrl(step.url, "strip");
+  const literal = step.op === "fill" ? "value" : step.op === "type" ? "text" : undefined;
+  const vaulted = literal === undefined ? undefined : EXACT_REDACTION.exec(String(step[literal]))?.[1];
+  if (literal !== undefined && vaulted !== undefined) {
+    delete step[literal];
+    step.secret = vaulted;
+  }
+  const exp = step.expect;
+  if (exp && typeof exp === "object" && !Array.isArray(exp)) {
+    const req = (exp as Record<string, unknown>).request;
+    if (req && typeof req === "object" && !Array.isArray(req)) {
+      const pathVal = (req as Record<string, unknown>).path;
+      const pattern = typeof pathVal === "string" ? REGEX_LITERAL.exec(pathVal) : null;
+      if (pattern) {
+        const { path: _path, ...rest } = req as Record<string, unknown>;
+        step.expect = {
+          ...(exp as Record<string, unknown>),
+          request: { ...rest, pathPattern: pattern[1] ?? "", pathFlags: pattern[2] ?? "" },
+        };
+      }
+    }
+  }
+  return step;
 }
 
 function parseParams(rawList: readonly string[]): Record<string, string> {
@@ -129,7 +178,10 @@ function verifyPinned(ndjson: string, publicKeyPath: string | undefined, allowUn
       "refusing unpinned trace: pass --public-key <pem-file> or explicit --allow-unpinned",
     );
   }
-  const pem = publicKeyPath !== undefined ? readFileSync(publicKeyPath, "utf8") : undefined;
+  const pem =
+    publicKeyPath !== undefined
+      ? readBoundedTextFile(publicKeyPath, MAX_PUBLIC_KEY_BYTES, "public key file")
+      : undefined;
   return parseAndVerifyTrace(ndjson, pem);
 }
 
@@ -137,9 +189,16 @@ function verifyPinned(ndjson: string, publicKeyPath: string | undefined, allowUn
 export function replayTraceHermetic(
   verified: VerifiedTrace,
   steps: readonly CompiledStep[],
+  params?: Readonly<Record<string, string>>,
 ): CompiledWorkflowResult {
+  if (params && Object.keys(params).length > 0) {
+    throw new TraceCompileError("unsupported_step", "params are not supported in hermetic replay mode");
+  }
   const started = performance.now();
   const replayer = createHermeticReplayer(verified);
+  const actionsBySeq = new Map(
+    verified.entries.filter((entry) => entry.kind === "action").map((entry) => [entry.seq, entry] as const),
+  );
   const results: CompiledStepResult[] = [];
   let httpReplayCount = 0;
   let browserStepCount = 0;
@@ -174,9 +233,12 @@ export function replayTraceHermetic(
       results.push({ kind: "navigate", seq: step.seq, finalUrl: step.expectedFinalUrl ?? step.url });
     } else {
       browserStepCount++;
-      const out = replayer.replayAction(step.step);
-      if (!out.ok) {
-        const detail = `expected ${JSON.stringify(out.drift.expected)}, got ${JSON.stringify(out.drift.actual)}`;
+      const entry = actionsBySeq.get(step.seq);
+      const expectedStep =
+        entry && entry.effect !== "refused" ? normalizeRecordedStepForCompiled(entry.step) : null;
+      const actualStep = JSON.parse(JSON.stringify(step.step)) as Record<string, unknown>;
+      if (!entry || !expectedStep || canonicalJson(expectedStep) !== canonicalJson(actualStep)) {
+        const detail = `expected ${JSON.stringify(expectedStep)}, got ${JSON.stringify(actualStep)}`;
         throw new CompiledWorkflowDriftError({
           kind: "action_refused",
           stepIndex,
@@ -189,8 +251,8 @@ export function replayTraceHermetic(
       results.push({
         kind: "browser_action",
         seq: step.seq,
-        effect: out.entry.effect,
-        url: out.entry.urlAfter,
+        effect: entry.effect,
+        url: entry.urlAfter,
       });
     }
   }
@@ -253,7 +315,7 @@ async function runReplay(parsed: ParsedCliArgs, filePath: string, jsonOnly: bool
     return EXIT_OK;
   };
   if (parsed.values.hermetic === true) {
-    const res = replayTraceHermetic(verified, compiled.steps);
+    const res = replayTraceHermetic(verified, compiled.steps, params);
     return done(res, "hermetic", `Replayed ${res.stepsExecuted} step(s) hermetically (${res.traceId})`);
   }
   const allowCheck = parseAllowList(getStringList(parsed.values.allow), {
@@ -268,14 +330,19 @@ async function runReplay(parsed: ParsedCliArgs, filePath: string, jsonOnly: bool
   const kf = getTrimmedString(parsed.values["api-key-file"]);
   const remote = resolveRemoteAuth(ep, kf, env);
   if (!compiled.requiresBrowser) {
-    const res = await runCompiledWorkflow(compiled, { egressPolicy, params });
+    const res = await runCompiledWorkflow(compiled, { egressPolicy, params, forbidSecrets: true });
     return done(res, "compiled", `Replayed ${res.stepsExecuted} HTTP step(s) (${res.traceId})`);
   }
   const browser = createBrowser(remote ?? { warmPoolSize: 0, maxConcurrent: 1 });
   try {
     const session = await browser.open({ allow: [...allowCheck.value.entries], egressPolicy });
     try {
-      const res = await runCompiledWorkflow(compiled, { session, egressPolicy, params });
+      const res = await runCompiledWorkflow(compiled, {
+        session,
+        egressPolicy,
+        params,
+        forbidSecrets: true,
+      });
       return done(res, "compiled", `Replayed ${res.stepsExecuted} step(s) (${res.traceId})`);
     } finally {
       await session.close("completed");
@@ -316,16 +383,27 @@ export async function runTraceCommand(argv: readonly string[], env: Env = proces
   }
 }
 
+function looksLikeLocalPath(target: string): boolean {
+  return /[\\/]/.test(target) || /^[A-Za-z]:/.test(target) || target.startsWith(".");
+}
+
 /** Resolves `belljar view <file | leaseHandle[:traceId]>`, verifying remote traces on download. */
 export async function resolveViewTraceSource(
   target: string,
   options: { endpoint?: string; apiKeyFile?: string; env?: Env } = {},
 ): Promise<{ ndjson: string; label: string }> {
-  if (existsSync(target)) return { ndjson: readFileSync(target, "utf8"), label: target };
+  const explicitRemote = options.endpoint !== undefined;
+  if (!explicitRemote && existsSync(target)) {
+    return { ndjson: readBoundedTextFile(target, MAX_TRACE_BYTES, "trace file"), label: target };
+  }
+  if (looksLikeLocalPath(target)) {
+    throw new Error(explicitRemote ? `Invalid remote trace target: ${target}` : `File not found: ${target}`);
+  }
   const remote = resolveRemoteAuth(options.endpoint, options.apiKeyFile, options.env ?? process.env);
   if (!remote) {
     throw new Error(`File not found: ${target} (pass --endpoint or BELLJAR_ENDPOINT for remote traces)`);
   }
+  if (target.startsWith(":")) throw new Error(`Invalid remote trace target: "${target}"`);
   const sep = target.lastIndexOf(":");
   const leaseHandle = sep > 0 ? target.slice(0, sep) : target;
   const reqId = sep > 0 ? target.slice(sep + 1) : undefined;

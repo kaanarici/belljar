@@ -171,7 +171,20 @@ export async function executeBatchCore(
       break;
     }
     const receipt = await executeStep(env, progress, step, index, index === steps.length - 1);
+    if (!receipt.url && (steps.length > 1 || ctx.onBatchStep !== undefined)) {
+      const loc = await runReadOnlyProbe<{ url: string; title: string }>(control, bridge, {
+        kind: "page_location",
+      }).catch(() => ({ url: "", title: "" }));
+      if (loc.url) {
+        receipt.url = loc.url;
+        progress.settledMeta ??= loc;
+      }
+    }
     stepReceipts.push(receipt);
+    if (ctx.onBatchStep) {
+      await capture.flushPendingBodies(100);
+      await ctx.onBatchStep(step, redactSecrets(receipt, ctx.secretVault), index);
+    }
     if (receipt.ok) {
       if (receipt.op === "extract") {
         extracted ??= {};

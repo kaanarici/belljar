@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
@@ -55,11 +55,15 @@ export function outputPath(
   if (!inside(root, realpathSync(ancestor))) throw escapes();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   if (!inside(root, realpathSync(dirname(path)))) throw escapes();
-  if (existsSync(path)) throw new ToolError("outPath already exists", "out_path_exists");
+  const existing = lstatSync(path, { throwIfNoEntry: false });
+  if (existing) {
+    if (existing.isSymbolicLink()) throw escapes();
+    throw new ToolError("outPath already exists", "out_path_exists");
+  }
   return path;
 }
 
-const rethrowExists = (error: unknown): never => {
+export const rethrowExists = (error: unknown): never => {
   if ((error as NodeJS.ErrnoException).code === "EEXIST")
     throw new ToolError("outPath already exists", "out_path_exists");
   throw error;

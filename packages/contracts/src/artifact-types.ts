@@ -144,7 +144,12 @@ export function isValidExtensionId(raw: unknown): raw is string {
 }
 
 export function isValidTraceId(raw: unknown): raw is string {
-  return typeof raw === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw);
+  return (
+    typeof raw === "string" &&
+    raw !== "start" &&
+    raw !== "stop" &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw)
+  );
 }
 
 function workspaceBase(principalId: string, workspaceId: string): string {

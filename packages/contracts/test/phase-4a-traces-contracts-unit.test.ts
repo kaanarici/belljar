@@ -27,6 +27,8 @@ describe("Phase 4A trace wire contracts", () => {
     expect(isValidTraceId("../escape")).toBe(false);
     expect(isValidTraceId("-dash")).toBe(false);
     expect(isValidTraceId("")).toBe(false);
+    expect(isValidTraceId("start")).toBe(false);
+    expect(isValidTraceId("stop")).toBe(false);
     expect(isAuditEventType("trace.started")).toBe(true);
     expect(isAuditEventType("trace.stopped")).toBe(true);
     expect(isAuditEventType("trace.downloaded")).toBe(true);

@@ -274,26 +274,45 @@ describe("trace recording", () => {
     expect(navEvents[0]?.finalUrl).toBe("https://in-flight.test/");
   });
 
-  test("run() batch steps are recorded into an active trace", async () => {
-    const session = new RuntimeSession(fakeControl(), { principalId: "p1" });
+  test("run() records per-step URLs for multi-step batches so compiled replay preserves intermediate URLs", async () => {
+    let currentUrl = "https://shop.test/start";
+    const control = fakeControl();
+    control.navigate = async (url: string) => {
+      currentUrl = url;
+      return {
+        url,
+        finalUrl: url,
+        status: 200,
+        navMs: 1,
+        receipt: { ok: true, outcome: "ok", startedAtMs: 0, finishedAtMs: 1 },
+      } as never;
+    };
+    const origEval = control.evaluateIsolated;
+    control.evaluateIsolated = async <T>(expr: string): Promise<T> => {
+      if (expr.includes("location.href")) return { url: currentUrl, title: "Test" } as T;
+      return origEval.call(control, expr) as Promise<T>;
+    };
+    const session = new RuntimeSession(control, { principalId: "p1" });
     const trace = session.startTraceRecording();
-    await session.run(
+    const batch = await session.run(
       [
-        { op: "click", target: "#a", timeoutMs: 1 },
-        { op: "click", target: "#b", timeoutMs: 1 },
+        { op: "goto", url: "https://shop.test/step-a" },
+        { op: "goto", url: "https://shop.test/step-b" },
       ],
-      { settle: false, stopOnError: false },
+      { settle: false },
     );
+    expect(batch.ok).toBe(true);
+    expect(batch.steps.map((s) => s.url)).toEqual(["https://shop.test/step-a", "https://shop.test/step-b"]);
     const signed = await trace.stop();
-    const steps = signed.ndjson
+    const actions = signed.ndjson
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line))
-      .filter((entry) => entry.kind === "action")
-      .map((entry) => entry.step);
-    expect(steps).toEqual([
-      { op: "click", target: "#a", timeoutMs: 1 },
-      { op: "click", target: "#b", timeoutMs: 1 },
+      .filter((entry) => entry.kind === "action");
+    expect(actions.map((a) => a.urlAfter)).toEqual(["https://shop.test/step-a", "https://shop.test/step-b"]);
+    expect(actions.map((a) => a.step)).toEqual([
+      { op: "goto", url: "https://shop.test/step-a" },
+      { op: "goto", url: "https://shop.test/step-b" },
     ]);
   });
 });

@@ -507,4 +507,21 @@ describe("Phase 4A FleetRouter trace forwarding and post-close archive fallback 
       });
     }
   });
+
+  test("archived trace downloads emit trace.downloaded audit events on the router", async () => {
+    const id = handle("node-dead", "lease-dead");
+    const res = await reqRouter(`/v1/leases/${id}/traces/${TRACE_ID}`, KEY_A);
+    expect(res.status).toBe(200);
+    await router.auditService.flush();
+    const events = await router.auditService.query({ leaseId: "lease-dead", limit: 50 });
+    const match = events.events.find((e) => e.event === "trace.downloaded" && e.resourceId === TRACE_ID);
+    expect(match).toMatchObject({
+      event: "trace.downloaded",
+      principalId: "tenant-a",
+      leaseId: "lease-dead",
+      resourceId: TRACE_ID,
+      outcome: "ok",
+      meta: { bytes: TRACE_BYTES.byteLength, archived: true },
+    });
+  });
 });

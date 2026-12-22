@@ -412,7 +412,11 @@ ${rows}
  */
 export function writeTimelineHtmlFromText(text: string, source: string, outPath?: string): string {
   const timeline = parseTimeline(text, source);
-  const name = `${basename(source).replace(/[^\w.-]+/g, "_")}.html`;
+  const stem =
+    basename(source)
+      .replace(/[^\w.-]+/g, "_")
+      .slice(-120) || "trace";
+  const name = `${stem}.html`;
   const target = outPath ?? join(mkdtempSync(join(tmpdir(), "belljar-view-")), name);
   mkdirSync(dirname(target), { recursive: true });
   writeFileSync(target, renderTimelineHtml(timeline), { encoding: "utf8", mode: 0o600 });

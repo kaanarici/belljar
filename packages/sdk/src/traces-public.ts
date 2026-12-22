@@ -8,4 +8,4 @@ export type {
   StartLeaseTraceRequest,
   StopLeaseTraceReply,
 } from "@belljar/contracts/traces";
-export type { DownloadedLeaseTrace } from "./remote-trace.ts";
+export type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-trace.ts";

@@ -25,10 +25,12 @@ export interface StoredLeaseTrace {
   archivedAtMs?: number;
 }
 
-/** Finalized traces plus a per-lease archive chain so index read-merge-writes never interleave. */
+/** Finalized traces plus a per-lease archive chain and stop serialization so transitions never race. */
 export interface TraceCustody {
   traces: StoredLeaseTrace[];
   archiveTail: Promise<void>;
+  inFlightStop: Promise<void> | null;
+  pendingTraceId: string | null;
   closed: boolean;
 }
 
@@ -39,7 +41,13 @@ const custody = new WeakMap<ManagedLease, TraceCustody>();
 export function traceCustodyOf(managed: ManagedLease): TraceCustody {
   let c = custody.get(managed);
   if (!c) {
-    c = { traces: [], archiveTail: Promise.resolve(), closed: false };
+    c = {
+      traces: [],
+      archiveTail: Promise.resolve(),
+      inFlightStop: null,
+      pendingTraceId: null,
+      closed: false,
+    };
     custody.set(managed, c);
   }
   return c;
@@ -148,20 +156,25 @@ export async function finalizeAndArchiveLeaseTraces(
   runtime: RuntimeSession | undefined,
 ): Promise<number> {
   const c = traceCustodyOf(managed);
+  c.closed = true;
   try {
+    if (c.inFlightStop) await c.inFlightStop;
     const stopped = runtime ? await stopActiveLeaseTrace(runtime) : null;
     if (stopped) {
       const entry = toStoredLeaseTrace(stopped.signed, stopped.startedAtMs);
       if (entry) c.traces.push(entry);
       else log(`lease-traces: dropping ${stopped.signed.traceId} over ${MAX_TRACE_BYTES} bytes`);
     }
-    if (store) await archiveLeaseTraces(store, managed, c, c.traces);
-    return c.traces.filter((t) => t.archivedAtMs !== undefined).length;
+    const snapshot = [...c.traces];
+    if (store) {
+      await archiveLeaseTraces(store, managed, c, snapshot);
+      await c.archiveTail;
+    }
+    return snapshot.filter((t) => t.archivedAtMs !== undefined).length;
   } catch (error) {
     log(`lease-traces: finalizing traces for ${managed.leaseId} failed: ${String(error)}`);
     return 0;
   } finally {
-    c.closed = true;
     c.traces = [];
   }
 }

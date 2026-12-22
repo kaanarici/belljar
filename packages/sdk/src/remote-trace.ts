@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Remote `.belljartrace` recording, listing, download, and fail-closed SHA-256 + Ed25519 verification.
+// Remote `.belljartrace` recording, listing, download, transport integrity, and optional pinned-key verification.
+import { createPublicKey } from "node:crypto";
 import { debuglog } from "node:util";
 import {
   CatalogOpError,
@@ -33,14 +34,39 @@ import { type RemoteBrowserControl, RemoteHttpError } from "./remote-control.ts"
 const enc = encodeURIComponent;
 const log = debuglog("belljar");
 
-/** A verified `.belljartrace` downloaded from a live or archived remote lease. */
+/** Optional out-of-band key pinning when downloading a trace (`keyPinned` is true only when `publicKeyPem` is given). */
+export interface DownloadTraceOptions {
+  readonly publicKeyPem?: string;
+}
+
+/** A `.belljartrace` downloaded from a local, live remote, or archived lease. */
 export interface DownloadedLeaseTrace {
   readonly traceId: string;
   readonly ndjson: string;
+  /** SHA-256 of the full `.belljartrace` file bytes (matches `ETag`, `x-belljar-trace-sha256`, and `sha256sum`). */
   readonly sha256: string;
+  /** SHA-256 of the signed pre-signature NDJSON body (matches `SignedTrace.sha256` and `compileTrace().traceSha256`). */
+  readonly bodySha256: string;
   readonly publicKeyPem: string;
+  /** True only when verified against an out-of-band caller-supplied `publicKeyPem`; false for header-only checks. */
+  readonly keyPinned: boolean;
   readonly bytes: number;
   readonly path?: string;
+}
+
+function canonicalEd25519Pem(pem: string, label: string): string {
+  try {
+    const key = createPublicKey(pem);
+    if (key.asymmetricKeyType !== "ed25519") {
+      throw new Error(`expected Ed25519 key, got ${key.asymmetricKeyType}`);
+    }
+    return key.export({ type: "spki", format: "pem" }).toString();
+  } catch (error) {
+    throw new TraceVerificationError(
+      "signature_invalid",
+      `invalid ${label}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
 function mapTraceError(control: RemoteBrowserControl, error: unknown): unknown {
@@ -85,10 +111,19 @@ async function readBoundedBytes(res: Response, limit: number): Promise<Uint8Arra
   return data.subarray(0, bytes);
 }
 
-/** Verifies a `.belljartrace` response against SHA-256 + Ed25519 headers, then optionally saves it at 0600. */
+/**
+ * Verifies transport SHA-256, header key consistency, and the embedded Ed25519 signature.
+ * `keyPinned` is `true` only when the caller supplies `pinnedPublicKeyPem` out-of-band;
+ * response headers alone prove transport consistency, not signer identity.
+ */
 export async function verifyDownloadedTraceResponse(
   res: Response,
-  expected: { traceId: string; expectedSha256?: string; expectedPublicKeyPem?: string },
+  expected: {
+    traceId: string;
+    expectedSha256?: string;
+    responsePublicKeyPem?: string;
+    pinnedPublicKeyPem?: string;
+  },
   destPath?: string,
 ): Promise<{ downloaded: DownloadedLeaseTrace; verified: VerifiedTrace }> {
   const rawBytes = await readBoundedBytes(res, MAX_TRACE_BYTES);
@@ -104,11 +139,26 @@ export async function verifyDownloadedTraceResponse(
   const actualSha256 = sha256Hex(rawBytes);
   if (actualSha256 !== expectedSha256)
     throw new TraceVerificationError("hash_mismatch", "downloaded trace bytes sha256 mismatch");
-  const pinnedPubKey = expected.expectedPublicKeyPem ?? headerPubKey;
-  if (!pinnedPubKey) throw new TraceVerificationError("missing_signature", "missing trace public key header");
+  if (!headerPubKey && !expected.responsePublicKeyPem && !expected.pinnedPublicKeyPem) {
+    throw new TraceVerificationError("missing_signature", "missing trace public key header");
+  }
   const ndjson = new TextDecoder().decode(rawBytes);
-  const verified = parseAndVerifyTrace(ndjson, pinnedPubKey);
-  if (expected.expectedPublicKeyPem && headerPubKey) parseAndVerifyTrace(ndjson, headerPubKey);
+  const verified = parseAndVerifyTrace(ndjson, expected.pinnedPublicKeyPem);
+  if (
+    headerPubKey &&
+    canonicalEd25519Pem(headerPubKey, "trace public key header") !== verified.publicKeyPem
+  ) {
+    throw new TraceVerificationError(
+      "signature_invalid",
+      "trace public key header differs from signed trace key",
+    );
+  }
+  if (
+    expected.responsePublicKeyPem &&
+    canonicalEd25519Pem(expected.responsePublicKeyPem, "stop metadata public key") !== verified.publicKeyPem
+  ) {
+    throw new TraceVerificationError("signature_invalid", "trace public key differs from stop metadata");
+  }
   if (verified.header.traceId !== expected.traceId)
     throw new TraceVerificationError(
       "invalid_format",
@@ -121,7 +171,9 @@ export async function verifyDownloadedTraceResponse(
       traceId: verified.header.traceId,
       ndjson,
       sha256: actualSha256,
+      bodySha256: verified.sha256,
       publicKeyPem: verified.publicKeyPem,
+      keyPinned: verified.keyPinned,
       bytes: rawBytes.byteLength,
       ...(destPath !== undefined ? { path: destPath } : {}),
     },
@@ -145,23 +197,32 @@ export function startRemoteTraceRecording(
       : {}),
   };
   let traceId = options.traceId ?? "";
+  let startedTraceId: string | undefined;
   let startedAtMs = Date.now();
   let droppedExchanges = 0;
   let stopped = false;
+  let stopInFlight = false;
+  let startError: unknown;
   const startPromise = control
     .traceRequest("/start", { method: "POST", body, ifMatch: true })
     .then(async (res) => {
       const reply = (await res.json()) as StartLeaseTraceReply;
+      startedTraceId = reply.traceId;
       traceId = reply.traceId;
       startedAtMs = reply.startedAtMs;
       return reply;
     })
     .catch((error: unknown) => {
-      throw mapTraceError(control, error);
+      const mapped = mapTraceError(control, error);
+      startError = mapped;
+      traceId = "";
+      throw mapped;
     });
-  // Keep delayed stop() callers from tripping unhandledRejection; stop() and callOp() still rethrow.
+  // Keep delayed stop() callers from tripping unhandledRejection; stop(), ready, and callOp() still rethrow.
   startPromise.catch((error: unknown) => log(`remote-trace: start deferred error: ${String(error)}`));
   control.setPendingTraceStart(startPromise);
+  const ready = startPromise.then(() => undefined);
+  ready.catch((error: unknown) => log(`remote-trace: ready deferred error: ${String(error)}`));
   return {
     get traceId() {
       return traceId;
@@ -172,44 +233,56 @@ export function startRemoteTraceRecording(
     get droppedExchanges() {
       return droppedExchanges;
     },
-    get recorder(): never {
-      throw new Error("Remote TraceRecorder lives on the daemon; call stop() to fetch the SignedTrace");
-    },
+    recorder: undefined,
+    ready,
     async stop(privateKeyPem?: string): Promise<SignedTrace> {
       if (privateKeyPem !== undefined)
         throw new Error(
           "Remote trace recordings are signed server-side; do not pass privateKeyPem over the network",
         );
       if (stopped) throw new Error("Trace recording already stopped");
-      await startPromise;
-      stopped = true;
-      let stopReply: StopLeaseTraceReply;
-      let fileRes: Response;
+      if (stopInFlight) throw new Error("Trace recording stop already in progress");
+      if (startError !== undefined) throw startError;
+      stopInFlight = true;
       try {
-        stopReply = (await (
-          await control.traceRequest("/stop", { method: "POST", ifMatch: true })
-        ).json()) as StopLeaseTraceReply;
-        if (!isValidTraceId(stopReply.traceId))
-          throw new TraceVerificationError("invalid_format", "daemon returned invalid traceId");
-        traceId = stopReply.traceId;
-        droppedExchanges = stopReply.droppedExchanges;
-        fileRes = await control.traceRequest(`/${enc(stopReply.traceId)}`, { method: "GET" });
-      } catch (error) {
-        throw mapTraceError(control, error);
+        await startPromise;
+        let stopReply: StopLeaseTraceReply;
+        let fileRes: Response;
+        try {
+          stopReply = (await (
+            await control.traceRequest("/stop", { method: "POST", ifMatch: true })
+          ).json()) as StopLeaseTraceReply;
+          stopped = true;
+          if (!isValidTraceId(stopReply.traceId))
+            throw new TraceVerificationError("invalid_format", "daemon returned invalid traceId");
+          if (startedTraceId !== undefined && stopReply.traceId !== startedTraceId) {
+            throw new TraceVerificationError(
+              "invalid_format",
+              `stopped traceId mismatch: expected ${startedTraceId}, got ${stopReply.traceId}`,
+            );
+          }
+          traceId = stopReply.traceId;
+          droppedExchanges = stopReply.droppedExchanges;
+          fileRes = await control.traceRequest(`/${enc(stopReply.traceId)}`, { method: "GET" });
+        } catch (error) {
+          throw mapTraceError(control, error);
+        }
+        const { downloaded, verified } = await verifyDownloadedTraceResponse(fileRes, {
+          traceId: stopReply.traceId,
+          expectedSha256: stopReply.sha256,
+          responsePublicKeyPem: stopReply.publicKeyPem,
+        });
+        return {
+          ndjson: downloaded.ndjson,
+          traceId: verified.header.traceId,
+          entryCount: verified.entries.length + 1,
+          sha256: verified.sha256,
+          publicKeyPem: verified.publicKeyPem,
+          ...(stopReply.droppedExchanges > 0 ? { droppedExchanges: stopReply.droppedExchanges } : {}),
+        };
+      } finally {
+        stopInFlight = false;
       }
-      const { downloaded, verified } = await verifyDownloadedTraceResponse(fileRes, {
-        traceId: stopReply.traceId,
-        expectedSha256: stopReply.sha256,
-        expectedPublicKeyPem: stopReply.publicKeyPem,
-      });
-      return {
-        ndjson: downloaded.ndjson,
-        traceId: verified.header.traceId,
-        entryCount: verified.entries.length + 1,
-        sha256: verified.sha256,
-        publicKeyPem: verified.publicKeyPem,
-        ...(stopReply.droppedExchanges > 0 ? { droppedExchanges: stopReply.droppedExchanges } : {}),
-      };
     },
   };
 }
@@ -226,11 +299,21 @@ export async function downloadRemoteLeaseTrace(
   control: RemoteBrowserControl,
   traceId: string,
   destPath?: string,
+  options?: DownloadTraceOptions,
 ): Promise<DownloadedLeaseTrace> {
   if (!isValidTraceId(traceId)) throw new CatalogOpError("invalid_argument", "invalid_trace_id");
   try {
     const res = await control.traceRequest(`/${enc(traceId)}`, { method: "GET" });
-    return (await verifyDownloadedTraceResponse(res, { traceId }, destPath)).downloaded;
+    return (
+      await verifyDownloadedTraceResponse(
+        res,
+        {
+          traceId,
+          ...(options?.publicKeyPem !== undefined ? { pinnedPublicKeyPem: options.publicKeyPem } : {}),
+        },
+        destPath,
+      )
+    ).downloaded;
   } catch (error) {
     throw mapTraceError(control, error);
   }

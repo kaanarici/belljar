@@ -112,6 +112,8 @@ export interface DaemonLeaseSecretsBackend {
   ): SecretRegistrationTx;
   list(leaseId: string, generation: number): Contracts.SecretHandle[];
   delete(leaseId: string, generation: number, name: string): boolean;
+  /** Disables fill/inject/register synchronously before revoke while keeping redaction active for trace archival. */
+  seal?(leaseId: string): void;
   clear(leaseId: string): void;
 }
 

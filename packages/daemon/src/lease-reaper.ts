@@ -109,8 +109,11 @@ export class LeaseReaper {
     Lease.closeCdpGateways(managed, WS_CLOSE_CODES.LEASE_ENDED, "lease_ended");
     managed.opLane.close();
     managed.runtime?.removeLiveViewers();
-    // Secrets go before the fence: nothing may fill or inject them once teardown has begun.
-    this.ctx.backend.leaseSecrets?.clear(managed.leaseId);
+    // Disable fill/inject/register before the fence while keeping vault redaction active until trace
+    // archival finishes; then wipe secrets unconditionally.
+    const secrets = this.ctx.backend.leaseSecrets;
+    if (secrets?.seal) secrets.seal(managed.leaseId);
+    else if (!managed.runtime?.activeTraceRecording()) secrets?.clear(managed.leaseId);
 
     // Await kernel-level egress fence confirmation (if async) BEFORE clearing managed.runtime
     // so any seal failure preserves the runtime handle in custody for subsequent retries!
@@ -125,13 +128,17 @@ export class LeaseReaper {
     // remote store can never stall reap slots or keep browser processes alive indefinitely.
     // An active trace is stopped and signed here too: runtime.close() only runs later, in finishReap.
     const store = this.ctx.artifactStore;
-    await raceDeadline(
-      Promise.all([
-        archiveLeaseDownloads(store, managed, runtime),
-        finalizeAndArchiveLeaseTraces(store, managed, runtime),
-      ]),
-      Date.now() + 10_000,
-    );
+    try {
+      await raceDeadline(
+        Promise.all([
+          archiveLeaseDownloads(store, managed, runtime),
+          finalizeAndArchiveLeaseTraces(store, managed, runtime),
+        ]),
+        Date.now() + 10_000,
+      );
+    } finally {
+      secrets?.clear(managed.leaseId);
+    }
     removeLeaseFilesDir(managed);
     cleanupStagedExtensions(managed);
     return runtime;

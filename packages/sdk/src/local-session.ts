@@ -5,23 +5,35 @@ import {
   CATALOG_VERSION,
   CatalogDispatcher,
   type CatalogInputMap,
+  CatalogOpError,
   type CatalogOpName,
   type CatalogOutputMap,
   type CatalogTransport,
   catalogRightsForControl,
+  saveAtomically,
+  sha256Hex,
   streamWatchCatalog,
   toWireSnapshotOptions,
 } from "@belljar/contracts";
-import type { ListLeaseTracesReply } from "@belljar/contracts/traces";
 import {
+  isValidTraceId,
+  type LeaseTraceSummary,
+  type ListLeaseTracesReply,
+  MAX_TRACE_BYTES,
+  MAX_TRACES_PER_LEASE,
+} from "@belljar/contracts/traces";
+import {
+  parseAndVerifyTrace,
   RuntimeSession,
   type RuntimeSessionOptions,
   runtimeCatalogHandlers,
+  type SessionTraceHandle,
+  type SessionTraceOptions,
   type WatchEvent,
   type WatchOptions,
 } from "@belljar/runtime";
 import { CatalogClient } from "./generated/catalog-client.ts";
-import type { DownloadedLeaseTrace } from "./remote-trace.ts";
+import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-trace.ts";
 import type { SessionOpsFacade } from "./session-ops.ts";
 
 const localCatalogDispatcher = new CatalogDispatcher(runtimeCatalogHandlers);
@@ -34,6 +46,7 @@ export class LocalSession extends RuntimeSession implements SessionOpsFacade {
   readonly isRemote = false;
   readonly #catalog: CatalogClient;
   readonly #catalogTransport: CatalogTransport;
+  readonly #traces: Array<{ summary: LeaseTraceSummary; ndjson: string; bodySha256: string }> = [];
   #pendingSignal: AbortSignal | undefined;
 
   constructor(
@@ -101,14 +114,80 @@ export class LocalSession extends RuntimeSession implements SessionOpsFacade {
     return streamWatchCatalog((args) => this.#catalog.watch(args), options);
   }
 
-  async listTraces(): Promise<ListLeaseTracesReply> {
-    const active = this.activeTraceRecording();
-    return { ...(active ? { active } : {}), traces: [] };
+  override startTraceRecording(options?: SessionTraceOptions): SessionTraceHandle {
+    const handle = super.startTraceRecording(options);
+    return {
+      get traceId() {
+        return handle.traceId;
+      },
+      get startedAtMs() {
+        return handle.startedAtMs;
+      },
+      get recorder() {
+        return handle.recorder;
+      },
+      get droppedExchanges() {
+        return handle.droppedExchanges;
+      },
+      stop: async (privateKeyPem?: string) => {
+        const signed = await handle.stop(privateKeyPem);
+        const bytes = new TextEncoder().encode(signed.ndjson);
+        if (bytes.byteLength <= MAX_TRACE_BYTES) {
+          const entry = {
+            ndjson: signed.ndjson,
+            bodySha256: signed.sha256,
+            summary: {
+              traceId: signed.traceId,
+              sha256: sha256Hex(bytes),
+              bytes: bytes.byteLength,
+              entryCount: signed.entryCount,
+              publicKeyPem: signed.publicKeyPem,
+              droppedExchanges: signed.droppedExchanges ?? 0,
+              startedAtMs: handle.startedAtMs,
+              stoppedAtMs: Date.now(),
+              archived: false,
+            },
+          };
+          const idx = this.#traces.findIndex((t) => t.summary.traceId === signed.traceId);
+          if (idx >= 0) this.#traces.splice(idx, 1);
+          this.#traces.push(entry);
+          while (this.#traces.length > MAX_TRACES_PER_LEASE) this.#traces.shift();
+        }
+        return signed;
+      },
+    };
   }
 
-  async downloadTrace(_traceId: string, _destPath?: string): Promise<DownloadedLeaseTrace> {
-    throw new Error(
-      "downloadTrace is only supported on remote sessions; local traces are returned by handle.stop()",
-    );
+  async listTraces(): Promise<ListLeaseTracesReply> {
+    const active = this.activeTraceRecording();
+    return { ...(active ? { active } : {}), traces: this.#traces.map((t) => t.summary) };
+  }
+
+  async downloadTrace(
+    traceId: string,
+    destPath?: string,
+    options?: DownloadTraceOptions,
+  ): Promise<DownloadedLeaseTrace> {
+    if (!isValidTraceId(traceId)) throw new CatalogOpError("invalid_argument", "invalid_trace_id");
+    const found = this.#traces.find((t) => t.summary.traceId === traceId);
+    if (!found) throw new CatalogOpError("not_found", "trace_not_found");
+    const verified = parseAndVerifyTrace(found.ndjson, options?.publicKeyPem);
+    const bytes = new TextEncoder().encode(found.ndjson);
+    if (destPath !== undefined) await saveAtomically(destPath, bytes, MAX_TRACE_BYTES);
+    return {
+      traceId: verified.header.traceId,
+      ndjson: found.ndjson,
+      sha256: found.summary.sha256,
+      bodySha256: found.bodySha256,
+      publicKeyPem: verified.publicKeyPem,
+      keyPinned: verified.keyPinned,
+      bytes: bytes.byteLength,
+      ...(destPath !== undefined ? { path: destPath } : {}),
+    };
+  }
+
+  override async close(): Promise<void> {
+    this.#traces.length = 0;
+    await super.close();
   }
 }
