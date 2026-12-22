@@ -15,7 +15,7 @@ import {
 
 import { parseDisableFeaturesSwitch } from "./chrome-args-policy.ts";
 import { seedChromeNssDb, writeCaBundleFile } from "./chrome-ca.ts";
-import { buildPersonaUserAgent, buildScreenInfoArg } from "./chrome-identity-args.ts";
+import { buildPersonaUserAgent, buildScreenInfoArg } from "./persona.ts";
 import { signalProcessGroup } from "./process-group.ts";
 import { createSessionDir, sweepOrphanedSessionDirsOnce } from "./session-dirs.ts";
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// The keys of a US keyboard, as Chrome wants to hear about them.
 
-/** CDP `Input.dispatchKeyEvent` modifier bit for Shift (Alt=1, Ctrl=2, Meta=4, Shift=8). */
+/** Chrome's bit for Shift among the modifiers. */
 export const CDP_MODIFIER_SHIFT = 8;
 
 export interface KeyDescriptor {
@@ -10,57 +11,57 @@ export interface KeyDescriptor {
   shift: boolean;
   text?: string;
   unmodifiedText?: string;
-  /** True for non-US-QWERTY printable text (e.g. non-ASCII) that should be sent via Input.insertText. */
+  /** No key has it, so it goes in as text. */
   insertTextOnly?: boolean;
 }
 
-const NAMED_KEYS: Record<string, KeyDescriptor> = {
-  Enter: { key: "Enter", code: "Enter", keyCode: 13, shift: false, text: "\r", unmodifiedText: "\r" },
-  Tab: { key: "Tab", code: "Tab", keyCode: 9, shift: false },
-  Escape: { key: "Escape", code: "Escape", keyCode: 27, shift: false },
-  Backspace: { key: "Backspace", code: "Backspace", keyCode: 8, shift: false },
-  Delete: { key: "Delete", code: "Delete", keyCode: 46, shift: false },
-  Insert: { key: "Insert", code: "Insert", keyCode: 45, shift: false },
-  Space: { key: " ", code: "Space", keyCode: 32, shift: false, text: " ", unmodifiedText: " " },
-  " ": { key: " ", code: "Space", keyCode: 32, shift: false, text: " ", unmodifiedText: " " },
-  ArrowUp: { key: "ArrowUp", code: "ArrowUp", keyCode: 38, shift: false },
-  ArrowDown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40, shift: false },
-  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37, shift: false },
-  ArrowRight: { key: "ArrowRight", code: "ArrowRight", keyCode: 39, shift: false },
-  Home: { key: "Home", code: "Home", keyCode: 36, shift: false },
-  End: { key: "End", code: "End", keyCode: 35, shift: false },
-  PageUp: { key: "PageUp", code: "PageUp", keyCode: 33, shift: false },
-  PageDown: { key: "PageDown", code: "PageDown", keyCode: 34, shift: false },
-  Shift: { key: "Shift", code: "ShiftLeft", keyCode: 16, shift: true },
-  ShiftLeft: { key: "Shift", code: "ShiftLeft", keyCode: 16, shift: true },
-  ShiftRight: { key: "Shift", code: "ShiftRight", keyCode: 16, shift: true },
-  Control: { key: "Control", code: "ControlLeft", keyCode: 17, shift: false },
-  ControlLeft: { key: "Control", code: "ControlLeft", keyCode: 17, shift: false },
-  ControlRight: { key: "Control", code: "ControlRight", keyCode: 17, shift: false },
-  Alt: { key: "Alt", code: "AltLeft", keyCode: 18, shift: false },
-  AltLeft: { key: "Alt", code: "AltLeft", keyCode: 18, shift: false },
-  AltRight: { key: "Alt", code: "AltRight", keyCode: 18, shift: false },
-  Meta: { key: "Meta", code: "MetaLeft", keyCode: 91, shift: false },
-  MetaLeft: { key: "Meta", code: "MetaLeft", keyCode: 91, shift: false },
-  MetaRight: { key: "Meta", code: "MetaRight", keyCode: 92, shift: false },
-  CapsLock: { key: "CapsLock", code: "CapsLock", keyCode: 20, shift: false },
-};
-for (let n = 1; n <= 12; n++) {
-  const key = `F${n}`;
-  NAMED_KEYS[key] = { key, code: key, keyCode: 111 + n, shift: false };
+const KEYS = new Map<string, KeyDescriptor>();
+const named = (name: string, keyCode: number, key = name, code = name, text?: string) =>
+  KEYS.set(name, { key, code, keyCode, shift: key === "Shift", text, unmodifiedText: text });
+const printable = (key: string, code: string, keyCode: number, plain = key) =>
+  KEYS.set(key, { key, code, keyCode, shift: key !== plain, text: key, unmodifiedText: plain });
+
+for (const [name, keyCode] of Object.entries({
+  Backspace: 8,
+  Tab: 9,
+  CapsLock: 20,
+  Escape: 27,
+  PageUp: 33,
+  PageDown: 34,
+  End: 35,
+  Home: 36,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  Insert: 45,
+  Delete: 46,
+}))
+  named(name, keyCode);
+named("Enter", 13, "Enter", "Enter", "\r");
+named("Space", 32, " ", "Space", " ");
+printable(" ", "Space", 32);
+for (let n = 1; n <= 12; n++) named(`F${n}`, 111 + n);
+for (const [key, left, right] of [
+  ["Shift", 16, 16],
+  ["Control", 17, 17],
+  ["Alt", 18, 18],
+  ["Meta", 91, 92],
+] as const) {
+  named(key, left, key, `${key}Left`);
+  named(`${key}Left`, left, key);
+  named(`${key}Right`, right, key);
 }
 
-const US_QWERTY_CHARS: Record<string, KeyDescriptor> = {};
-
-function printable(key: string, code: string, keyCode: number, unmodifiedText = key): KeyDescriptor {
-  return { key, code, keyCode, shift: key !== unmodifiedText, text: key, unmodifiedText };
+for (const [n, shifted] of [...")!@#$%^&*("].entries()) {
+  printable(String(n), `Digit${n}`, 48 + n);
+  printable(shifted, `Digit${n}`, 48 + n, String(n));
 }
-
-for (const [n, key] of [...")!@#$%^&*("].entries()) {
-  US_QWERTY_CHARS[key] = printable(key, `Digit${n}`, 48 + n, String(n));
+for (let keyCode = 65; keyCode <= 90; keyCode++) {
+  const upper = String.fromCharCode(keyCode);
+  printable(upper, `Key${upper}`, keyCode, upper.toLowerCase());
+  printable(upper.toLowerCase(), `Key${upper}`, keyCode);
 }
-
-// Each physical punctuation key has an unshifted and a shifted character.
 for (const [plain, shifted, code, keyCode] of [
   ["`", "~", "Backquote", 192],
   ["-", "_", "Minus", 189],
@@ -74,37 +75,14 @@ for (const [plain, shifted, code, keyCode] of [
   [".", ">", "Period", 190],
   ["/", "?", "Slash", 191],
 ] as const) {
-  US_QWERTY_CHARS[plain] = printable(plain, code, keyCode);
-  US_QWERTY_CHARS[shifted] = printable(shifted, code, keyCode, plain);
+  printable(plain, code, keyCode);
+  printable(shifted, code, keyCode, plain);
 }
 
-export function resolveKeyDescriptor(rawKey: string): KeyDescriptor {
-  const named = NAMED_KEYS[rawKey];
-  if (named) return named;
-
-  const mapped = US_QWERTY_CHARS[rawKey];
-  if (mapped) return mapped;
-
-  if (rawKey.length === 1) {
-    const codePoint = rawKey.charCodeAt(0);
-    if ((codePoint >= 97 && codePoint <= 122) || (codePoint >= 65 && codePoint <= 90)) {
-      const upper = rawKey.toUpperCase();
-      return printable(rawKey, `Key${upper}`, upper.charCodeAt(0), rawKey.toLowerCase());
-    }
-    if (codePoint >= 48 && codePoint <= 57) return printable(rawKey, `Digit${rawKey}`, codePoint);
-  }
-
-  // Non-US-QWERTY characters and single astral code points use Input.insertText.
-  if (rawKey.length === 1 || [...rawKey].length === 1) {
-    return {
-      key: rawKey,
-      code: "",
-      keyCode: 0,
-      shift: false,
-      text: rawKey,
-      insertTextOnly: true,
-    };
-  }
-
-  return { key: rawKey, code: rawKey, keyCode: 0, shift: false };
+export function resolveKeyDescriptor(name: string): KeyDescriptor {
+  const known = KEYS.get(name);
+  if (known) return known;
+  const isCharacter = [...name].length === 1;
+  const unknown = { key: name, code: isCharacter ? "" : name, keyCode: 0, shift: false };
+  return isCharacter ? { ...unknown, text: name, insertTextOnly: true } : unknown;
 }

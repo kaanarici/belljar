@@ -4,8 +4,8 @@ import { existsSync } from "node:fs";
 import type { RenderProfile } from "@belljar/contracts";
 import { buildChromeArgs } from "../src/chrome.ts";
 import {
-  buildChromeScreenInfoArg,
   buildPersonaUserAgent,
+  buildScreenInfoArg,
   extractFullBrowserVersion,
   inferGeoFromUpstreamProxy,
   inspectChromeBinary,
@@ -83,16 +83,15 @@ describe("Stealth persona resolution & Chrome arg coherence (unit)", () => {
     expect(mobile.renderProfile.locale).toBe("ja-JP");
   });
 
-  test("buildChromeScreenInfoArg scales logical dimensions to physical pixels when DPR != 1 and preserves default format", () => {
+  test("buildScreenInfoArg scales logical dimensions to physical pixels when DPR != 1 and preserves default format", () => {
     // Default signature must remain byte-stable for golden oracle parity.
-    expect(buildChromeScreenInfoArg(1440, 900, 25)).toBe(
+    expect(buildScreenInfoArg({})).toBe(
       "--screen-info={1440x900 workAreaLeft=0 workAreaTop=25 workAreaRight=0 workAreaBottom=0}",
     );
 
-    const retina = buildChromeScreenInfoArg(1440, 900, 25, {
-      devicePixelRatio: 2,
-      workAreaBottom: 40,
-      colorDepth: 30,
+    const retina = buildScreenInfoArg({
+      viewport: { width: 1280, height: 720, deviceScaleFactor: 2 },
+      screen: { width: 1440, height: 900, workAreaBottom: 40, colorDepth: 30 },
     });
     expect(retina).toBe(
       "--screen-info={2880x1800 workAreaLeft=0 workAreaTop=50 workAreaRight=0 workAreaBottom=80 devicePixelRatio=2 colorDepth=30}",

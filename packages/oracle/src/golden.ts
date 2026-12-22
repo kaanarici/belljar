@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildChromeScreenInfoArg, inspectChromeBinary, signalProcessGroup } from "@belljar/engine";
+import { buildScreenInfoArg, inspectChromeBinary, signalProcessGroup } from "@belljar/engine";
 import type { OracleCapture, OracleServer } from "./server.ts";
 
 export type GoldenMode = "headless-new" | "headed";
@@ -36,7 +36,7 @@ async function captureReference(server: OracleServer, mode: GoldenMode): Promise
   const binary = inspectChromeBinary();
   const userDataDir = mkdtempSync(join(tmpdir(), "belljar-oracle-golden-"));
   const args = [
-    ...(mode === "headless-new" ? ["--headless=new", buildChromeScreenInfoArg(1440, 900)] : []),
+    ...(mode === "headless-new" ? ["--headless=new", buildScreenInfoArg({})] : []),
     `--user-data-dir=${userDataDir}`,
     `--ignore-certificate-errors-spki-list=${server.pin}`,
     "--no-first-run",

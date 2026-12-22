@@ -11,10 +11,10 @@ import type { RenderProfile } from "@belljar/contracts";
 import { isProcessAlive } from "@belljar/contracts";
 import { type CdpTransport, QuietCdpClient, QuietCdpViolationError } from "../src/cdp.ts";
 import { buildChromeArgs } from "../src/chrome.ts";
-import { buildCleanChromeUserAgent } from "../src/chrome-identity-args.ts";
 import { generateChromeBrandList } from "../src/identity.ts";
 import { LocalLeaseProvider } from "../src/local-provider.ts";
 import { PAGE_FACTS } from "../src/page-reads.ts";
+import { buildPersonaUserAgent } from "../src/persona.ts";
 
 import { FakeChrome, until } from "./fake-chrome.ts";
 
@@ -289,7 +289,7 @@ exec sleep 60
       "--screen-info={1440x900 workAreaLeft=0 workAreaTop=25 workAreaRight=0 workAreaBottom=0}",
     );
     const uaFlag = defaultArgs.find((arg) => arg.startsWith("--user-agent="));
-    expect(uaFlag).toBe(`--user-agent=${buildCleanChromeUserAgent(158)}`);
+    expect(uaFlag).toBe(`--user-agent=${buildPersonaUserAgent(158)}`);
     expect(uaFlag).not.toContain("HeadlessChrome");
 
     const mergedExtraArgs = buildChromeArgs(

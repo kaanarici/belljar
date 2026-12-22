@@ -14,12 +14,6 @@ export {
   DEFAULT_CHROME_VERSION_TIMEOUT_MS,
   inspectChromeBinary,
 } from "./chrome-binary.ts";
-export {
-  buildChromeScreenInfoArg,
-  buildCleanChromeUserAgent,
-  buildPersonaUserAgent,
-  type ChromeScreenInfoOptions,
-} from "./chrome-identity-args.ts";
 export { QuietBrowserControl } from "./control.ts";
 export {
   Egress,
@@ -54,13 +48,13 @@ export { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "./keyboard.ts";
 export { BrowserLease, type LeaseSpec } from "./lease.ts";
 export { LocalLeaseProvider, type LocalLeaseProviderOptions } from "./local-provider.ts";
 export {
+  buildPersonaUserAgent,
+  buildScreenInfoArg,
+  GEO_PROFILES,
   inferGeoFromUpstreamProxy,
   normalizeGeoCode,
-  type ProxyGeoHint,
-  type ResolvePersonaContext,
   resolvePersona,
 } from "./persona.ts";
-export { GEO_PROFILES, type GeoProfileSpec } from "./persona-catalog.ts";
 export {
   inspectProcessGroup,
   isProcessGroupAlive,

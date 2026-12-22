@@ -17,16 +17,11 @@ import {
   type BrowserLease,
   buildCoherentIdentity,
   buildPersonaUserAgent,
+  buildScreenInfoArg,
   HostEgressBroker,
   QuietCdpClient,
 } from "@belljar/engine";
-import {
-  type Bound,
-  buildAcceptLanguages,
-  buildScreenInfoArg,
-  type Kind,
-  type Machine,
-} from "@belljar/engine/internal";
+import { type Bound, buildAcceptLanguages, type Kind, type Machine } from "@belljar/engine/internal";
 import { FirecrackerApi, type Frozen, vmmCommand } from "./firecracker.ts";
 import { EgressBridge, Guest, type GuestLaunch } from "./guest.ts";
 import { type Running, run, start } from "./host.ts";
@@ -107,7 +102,7 @@ interface Up {
 }
 
 const userAgentFor = (chromeVersion = "", profile?: RenderProfile) =>
-  buildPersonaUserAgent(Number.parseInt(chromeVersion, 10), profile, "linux");
+  buildPersonaUserAgent(Number.parseInt(chromeVersion, 10) || 140, profile, "linux");
 
 /** What the guest starts its Chrome with, where a lease wants something else than the guest does by itself. */
 function launchFor(profile: RenderProfile, chromeVersion?: string): GuestLaunch {

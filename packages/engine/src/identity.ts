@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import type { RenderProfile } from "@belljar/contracts";
 import { ignored } from "@belljar/contracts";
 import type { QuietCdpClient } from "./cdp.ts";
-import { buildPersonaUserAgent } from "./chrome-identity-args.ts";
+import { buildPersonaUserAgent, PLATFORMS, systemOf } from "./persona.ts";
 
 export interface BrandVersion {
   brand: string;
@@ -65,12 +65,7 @@ export function generateChromeBrandList(majorVersion: number, fullVersion?: stri
   return brands.map((_, place) => brands[order.indexOf(place)] as BrandVersion);
 }
 
-const HOSTS = {
-  darwin: { os: "macos", name: "macOS" },
-  win32: { os: "windows", name: "Windows" },
-  linux: { os: "linux", name: "Linux" },
-} as const;
-const host = HOSTS[process.platform as keyof typeof HOSTS] ?? HOSTS.linux;
+const host = PLATFORMS[systemOf(process.platform)];
 
 let hostVersion: string | undefined;
 /** macOS as `15.6.1`, Windows 11 as Chrome names it, and nothing on Linux. */
@@ -124,7 +119,7 @@ export function buildCoherentIdentity(
         architecture: persona.architecture,
       }
     : (machine ?? {
-        platform: host.name,
+        platform: host.uaPlatform,
         platformVersion: hostPlatformVersion(),
         architecture: process.arch === "arm64" ? "arm" : "x86",
       });

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 export { buildAcceptLanguages } from "./chrome.ts";
-export { buildScreenInfoArg } from "./chrome-identity-args.ts";
 export type {
   CrossOriginFramePlaceholder,
   RawSnapshotResult,
