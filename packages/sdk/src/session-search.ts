@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
+import { MAX_SNAPSHOT_NODES } from "@belljar/contracts";
 import { formatSnapshotTree, scanSnapshot } from "@belljar/runtime";
 
 export interface SearchSnapshotOptions {
@@ -13,6 +14,8 @@ export interface SnapshotSearchMatch {
   matchText: string;
   totalLines: number;
   matchedLines: number;
+  /** The page went on past the node limit, or not every match fits the answer; the last line says which. */
+  truncated: boolean;
 }
 
 type Snapshotter = (
@@ -25,20 +28,34 @@ export async function searchSnapshot(
   pattern: string | RegExp,
   options: SearchSnapshotOptions = {},
 ): Promise<SnapshotSearchMatch> {
+  const { budgetTokens, ...snapshotOptions } = options.snapshotOptions ?? {};
+  const answer = budgetTokens !== undefined ? { budgetTokens } : {};
   const context = options.contextLines !== undefined ? { contextLines: options.contextLines } : {};
   if (!options.snapshot && typeof pattern === "string") {
     const snapshot = await snapshotOf({
       diff: false,
-      ...options.snapshotOptions,
+      ...snapshotOptions,
+      ...answer,
       search: pattern,
       ...context,
     });
     if (snapshot.searchMatch) return { snapshotId: snapshot.snapshotId, ...snapshot.searchMatch };
     return {
       snapshotId: snapshot.snapshotId,
-      ...scanSnapshot(formatSnapshotTree(snapshot), pattern, context),
+      ...scanSnapshot(formatSnapshotTree(snapshot), pattern, { ...context, ...answer }),
     };
   }
-  const snapshot = options.snapshot ?? (await snapshotOf({ diff: false, ...options.snapshotOptions }));
-  return { snapshotId: snapshot.snapshotId, ...scanSnapshot(formatSnapshotTree(snapshot), pattern, context) };
+  const snapshot =
+    options.snapshot ??
+    (await snapshotOf({ diff: false, maxNodes: MAX_SNAPSHOT_NODES, ...snapshotOptions }).catch(
+      (error: { code?: string }) => {
+        // A server cannot send a page this heavy whole; the usual view says where it was cut.
+        if (error.code !== "payload_too_large") throw error;
+        return snapshotOf({ diff: false, ...snapshotOptions });
+      },
+    ));
+  return {
+    snapshotId: snapshot.snapshotId,
+    ...scanSnapshot(formatSnapshotTree(snapshot), pattern, { ...context, ...answer }),
+  };
 }

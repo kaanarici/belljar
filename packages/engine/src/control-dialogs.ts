@@ -44,6 +44,7 @@ export function installDialogHandler(ctx: DialogState): void {
 }
 
 async function answerDialog(ctx: DialogState, sid: string, params: Record<string, unknown>): Promise<void> {
+  const openedAtMs = Date.now();
   const rawType = String(params.type ?? "alert");
   const type: Contracts.JavaScriptDialogType = DIALOG_TYPES.has(rawType)
     ? (rawType as Contracts.JavaScriptDialogType)
@@ -76,6 +77,8 @@ async function answerDialog(ctx: DialogState, sid: string, params: Record<string
   if (ctx.closed) return;
   const promptText =
     decision.accept && type === "prompt" ? (decision.promptText ?? info.defaultPrompt ?? "") : undefined;
+  // Before the answer leaves: the page only runs on after it arrives.
+  const timestampMs = Date.now();
   try {
     await ctx.cdp.send(
       "Page.handleJavaScriptDialog",
@@ -86,15 +89,18 @@ async function answerDialog(ctx: DialogState, sid: string, params: Record<string
     return; // already answered (another client, or the page navigated away)
   }
   ctx.dialogEvents.push({
+    tab: sid,
     ...info,
     handledAction: decision.accept ? "accepted" : "dismissed",
-    timestampMs: Date.now(),
+    openedAtMs,
+    timestampMs,
   });
   if (ctx.dialogEvents.length > MAX_DIALOG_EVENTS) ctx.dialogEvents.shift();
 }
 
-export function dialogEvents(ctx: DialogState): Contracts.JavaScriptDialogEvent[] {
-  return ctx.dialogEvents.map((e) => ({ ...e }));
+/** Dialogs of every tab, or of the one tab whose CDP session is `tab`. */
+export function dialogEvents(ctx: DialogState, tab?: string): Contracts.JavaScriptDialogEvent[] {
+  return ctx.dialogEvents.filter((e) => tab === undefined || e.tab === tab).map(({ tab: _tab, ...e }) => e);
 }
 
 export function setDialogPolicy(ctx: DialogState, policy: Contracts.JavaScriptDialogPolicy): void {

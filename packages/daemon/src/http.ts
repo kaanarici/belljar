@@ -325,6 +325,7 @@ export function createDaemonHttpServer(options: DaemonHttpOptions): DaemonHttpSe
         recordDaemonHttpDenial(auditLog, auth, req, new URL(req.url).pathname, error);
         return makeErrorResponse(error.status, error.code, requestId, {
           ...(error.reason ? { reason: error.reason } : {}),
+          ...(error.wireMessage ? { message: error.wireMessage } : {}),
           ...(error.retryable !== undefined ? { retryable: error.retryable } : {}),
           ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
         });

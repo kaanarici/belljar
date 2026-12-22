@@ -26,6 +26,17 @@ class BelljarHttpError(Exception):
         self.request_id = request_id
 
 
+class EgressRefusedError(BelljarHttpError):
+    """The session's allow-list refused a navigation. ``result`` is the navigation result."""
+
+    def __init__(self, url: str, reason: str, detail: str | None, result: dict[str, object]) -> None:
+        super().__init__(status=403, code="egress_refused", reason=reason)
+        # No website answered 403, so the text leaves the status out.
+        self.args = (detail or f"Navigation to {url} refused: {reason}",)
+        self.url = url
+        self.result = result
+
+
 class CatalogOpError(BelljarHttpError):
     def __init__(
         self,

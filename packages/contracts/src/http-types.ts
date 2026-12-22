@@ -32,6 +32,13 @@ export const WIRE_LIMITS = {
   MAX_GET_WAIT_MS: 2_000,
   MIN_TTL_MS: 1_000,
   MAX_TTL_MS: 30 * 60_000,
+  /** How long a person has to review a page unless told otherwise. */
+  DEFAULT_REVIEW_MS: 5 * 60_000,
+  /**
+   * How long reviews may keep a session: a minute past `MAX_TTL_MS`, so a review of that length fits a session
+   * that just opened. An operator's lower session limit holds for reviews too, exactly.
+   */
+  MAX_REVIEWED_SESSION_MS: 31 * 60_000,
   DEFAULT_DEDUP_HORIZON_MS: 24 * 60 * 60_000,
   SCRIPT_MAX_CODE_BYTES: 256 * 1024,
   SCRIPT_DEFAULT_TIMEOUT_MS: 15_000,
@@ -129,6 +136,8 @@ export interface WireErrorBody {
   error: {
     code: WireErrorCode;
     reason?: string;
+    /** The same in words, when there is more to say. */
+    message?: string;
     retryable?: boolean;
     retryAfterMs?: number;
     requestId: string;

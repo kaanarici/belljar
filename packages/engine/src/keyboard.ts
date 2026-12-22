@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { ActionRefusalError } from "@belljar/contracts";
 
 /** CDP `Input.dispatchKeyEvent` modifier bit for Shift (Alt=1, Ctrl=2, Meta=4, Shift=8). */
 export const CDP_MODIFIER_SHIFT = 8;
@@ -45,10 +46,42 @@ const NAMED_KEYS: Record<string, KeyDescriptor> = {
   MetaRight: { key: "Meta", code: "MetaRight", keyCode: 92, shift: false },
   CapsLock: { key: "CapsLock", code: "CapsLock", keyCode: 20, shift: false },
 };
-for (let n = 1; n <= 12; n++) {
+for (let n = 1; n <= 24; n++) {
   const key = `F${n}`;
   NAMED_KEYS[key] = { key, code: key, keyCode: 111 + n, shift: false };
 }
+
+for (const [name, keyCode] of [
+  ["Pause", 19],
+  ["PrintScreen", 44],
+  ["ContextMenu", 93],
+  ["NumLock", 144],
+  ["ScrollLock", 145],
+  ["BrowserBack", 166],
+  ["BrowserForward", 167],
+  ["AudioVolumeMute", 173],
+  ["AudioVolumeDown", 174],
+  ["AudioVolumeUp", 175],
+  ["MediaTrackNext", 176],
+  ["MediaTrackPrevious", 177],
+  ["MediaStop", 178],
+  ["MediaPlayPause", 179],
+] as const) {
+  NAMED_KEYS[name] = { key: name, code: name, keyCode, shift: false };
+}
+for (const [name, text, keyCode] of [
+  ...Array.from({ length: 10 }, (_, n) => [`Numpad${n}`, String(n), 96 + n] as const),
+  ["NumpadMultiply", "*", 106],
+  ["NumpadAdd", "+", 107],
+  ["NumpadSubtract", "-", 109],
+  ["NumpadDecimal", ".", 110],
+  ["NumpadDivide", "/", 111],
+] as const) {
+  NAMED_KEYS[name] = { key: text, code: name, keyCode, shift: false, text, unmodifiedText: text };
+}
+NAMED_KEYS.NumpadEnter = { ...(NAMED_KEYS.Enter as KeyDescriptor), code: "NumpadEnter" };
+
+const KEY_ALIASES = { Esc: "Escape", Return: "Enter", Del: "Delete" } as const;
 
 const US_QWERTY_CHARS: Record<string, KeyDescriptor> = {};
 
@@ -78,9 +111,10 @@ for (const [plain, shifted, code, keyCode] of [
   US_QWERTY_CHARS[shifted] = printable(shifted, code, keyCode, plain);
 }
 
+/** Refuses a name no keyboard has (`unknown_key`), so a typo is never reported as pressed. */
 export function resolveKeyDescriptor(rawKey: string): KeyDescriptor {
-  const named = NAMED_KEYS[rawKey];
-  if (named) return named;
+  const name = Object.hasOwn(KEY_ALIASES, rawKey) ? KEY_ALIASES[rawKey as keyof typeof KEY_ALIASES] : rawKey;
+  if (Object.hasOwn(NAMED_KEYS, name)) return NAMED_KEYS[name] as KeyDescriptor;
 
   const mapped = US_QWERTY_CHARS[rawKey];
   if (mapped) return mapped;
@@ -106,5 +140,13 @@ export function resolveKeyDescriptor(rawKey: string): KeyDescriptor {
     };
   }
 
-  return { key: rawKey, code: rawKey, keyCode: 0, shift: false };
+  if (/^(ctrl|control|cmd|command|meta|alt|option|shift)\s*[+-]/i.test(rawKey))
+    throw new ActionRefusalError(
+      "unknown_key",
+      `${JSON.stringify(rawKey)} is a key combination, and press sends one key. To replace or clear a field use fill; for anything else use the page's own button or menu`,
+    );
+  throw new ActionRefusalError(
+    "unknown_key",
+    `Unknown key ${JSON.stringify(rawKey)}: use one character, or a name such as Enter, Tab, Escape, Backspace, ArrowDown, PageDown, Home or F5`,
+  );
 }

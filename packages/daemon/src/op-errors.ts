@@ -50,6 +50,8 @@ export class DaemonHttpError extends Error {
     reason?: string,
     retryAfterMs?: number,
     extra?: { retryable?: boolean; principalId?: string; credentialId?: string },
+    /** Sent to the caller in place of `code: reason`. */
+    readonly wireMessage?: string,
   ) {
     super(reason ? `${code}: ${reason}` : code);
     this.name = "DaemonHttpError";

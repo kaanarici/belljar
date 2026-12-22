@@ -3,6 +3,7 @@ import { debuglog } from "node:util";
 // SPDX-License-Identifier: Apache-2.0
 import { type CdpBridgeAuditEvent, type CdpBridgeServer, createCdpBridgeServer } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
+import { WIRE_LIMITS } from "@belljar/contracts";
 import { getGuardedControlBridge } from "@belljar/engine/internal";
 import { createLiveViewServer, type LiveViewServer, LiveViewTokenStore } from "@belljar/runtime";
 import { RemoteBrowserControl } from "./remote-control.ts";
@@ -49,6 +50,10 @@ export interface CdpBridgeEndpoint {
 export interface OpenLiveViewOptions {
   /** `watch` (default) streams frames only; `interactive` also forwards clicks, scroll, and keys. */
   mode?: Contracts.LiveViewMode;
+  /**
+   * How long the link works. An `interactive` link defaults to 5 minutes and keeps the session alive for all
+   * of it, or is refused when the session would pass 31 minutes in total. A `watch` link never extends it.
+   */
   ttlMs?: number;
   /** Per-viewer frame cap. */
   fps?: number;
@@ -281,6 +286,17 @@ export class SessionEndpoints {
     return this.liveViewTokenStore.revokeToken(this.lease.leaseId, tokenIdOrHash);
   }
 
+  /** Keeps a local session alive for a review of `ttlMs`, or refuses it before anyone is shown the page. */
+  extendForReview(ttlMs: number = WIRE_LIMITS.DEFAULT_REVIEW_MS): number {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new RangeError("ttlMs must be a positive finite number");
+    const { leaseId, generation } = this.lease;
+    const deadlineMs = this.provider.extendForReview?.(leaseId, generation, Date.now() + ttlMs);
+    if (deadlineMs !== undefined) this.lease.deadlineMs = deadlineMs;
+    else if (Date.now() + ttlMs > this.lease.deadlineMs)
+      throw new RangeError("This browser provider cannot keep the session alive for the whole review");
+    return ttlMs;
+  }
+
   async openLiveView(options: OpenLiveViewOptions): Promise<LiveViewEndpoint> {
     const mode: Contracts.LiveViewMode = options.mode ?? "watch";
     if (this.control instanceof RemoteBrowserControl) {
@@ -293,6 +309,8 @@ export class SessionEndpoints {
         ...(options.fps !== undefined ? { fps: options.fps } : {}),
       });
       const { endpoint, grant } = issued;
+      // The server kept the session alive for the review.
+      this.lease.deadlineMs = Math.max(this.lease.deadlineMs, grant.expiresAtMs);
       if (endpoint.scope !== "live_view") {
         throw new Error("Unexpected endpoint scope returned for live-view grant");
       }
@@ -323,6 +341,7 @@ export class SessionEndpoints {
       };
     }
 
+    const ttlMs = mode === "interactive" ? this.extendForReview(options.ttlMs) : options.ttlMs;
     if (!this.liveViewServer || this.liveViewServer.isClosed) {
       this.liveViewServer = await createLiveViewServer({
         control: this.control,
@@ -337,7 +356,7 @@ export class SessionEndpoints {
       });
     }
     const server = this.liveViewServer;
-    const token = server.issueToken(options.ttlMs, mode);
+    const token = server.issueToken(ttlMs, mode);
     let revoked = false;
     const revoke = (tokenIdOrHash: string = token.tokenId): boolean => {
       const ok = server.revokeToken(tokenIdOrHash);

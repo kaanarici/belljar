@@ -12,7 +12,7 @@ import { executeSandboxedScript } from "./script.ts";
 import { SessionResources } from "./session-resources.ts";
 import { returnSnapshotOptions, throwIfAborted, withOptionsExpect } from "./session-steps.ts";
 import { type SessionTraceHandle, type SessionTraceOptions, SessionTracer } from "./session-tracing.ts";
-import { captureSnapshot, SnapshotTracker, toSnapshotWire } from "./snapshot.ts";
+import { captureSnapshot, SnapshotTracker, snapshotNodeLimit, toSnapshotWire } from "./snapshot.ts";
 import { assertSnapshotBudget } from "./snapshot-budget.ts";
 import type { WatchEvent, WatchOptions } from "./watch.ts";
 import { SessionWatchJournal } from "./watch-journal.ts";
@@ -435,7 +435,13 @@ export class RuntimeSession extends SessionResources {
       }
     }
     const snapshotId = this.snapshotTracker.latestSnapshotId + 1;
-    return { snapshotId, expression: buildSnapshotExpression(snapOptions, { refs: "owner", snapshotId }) };
+    return {
+      snapshotId,
+      expression: buildSnapshotExpression(
+        { ...snapOptions, maxNodes: snapshotNodeLimit(snapOptions) },
+        { refs: "owner", snapshotId },
+      ),
+    };
   }
 
   private async returnedSnapshot(

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-import { mkdtempSync, openAsBlob, statSync } from "node:fs";
+import { existsSync, mkdtempSync, openAsBlob, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { isSafeBasename, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
+import { downloadSaveName, isSafeBasename, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
 import { getTrimmedString } from "./args.ts";
 import type { BrowseRequest } from "./browse-args.ts";
 import type { BrowseSessionCursor } from "./browse-state.ts";
@@ -76,11 +76,28 @@ export async function runFilesCommand(
     if (!name || pos.length > 1)
       return badRequest("Usage: belljar browse download <filename> [--out <path>]");
     if (!isSafeBasename(name)) return badRequest(`Invalid filename: ${JSON.stringify(name)}`);
+    const intoFolder = outPath === undefined || statSync(outPath, { throwIfNoEntry: false })?.isDirectory();
+    let path = outPath ?? mkdtempSync(join(tmpdir(), "belljar-download-"));
+    if (intoFolder) {
+      const listed = await wireRequest<{ downloads: Contracts.LeaseDownloadEntry[] }>(`${base}/downloads`, {
+        method: "GET",
+        bearer,
+      });
+      if (!listed.ok) return failed(listed);
+      path = join(path, downloadSaveName(listed.data.downloads, name));
+    }
+    const exists = () => fail("file_exists", `${path} already exists; choose another --out`);
+    if (existsSync(path)) return exists();
     const res = await send(`${base}/downloads/${encodeURIComponent(name)}`, bearer);
     if (!(res instanceof Response)) return failed(res);
-    const path = outPath ?? join(mkdtempSync(join(tmpdir(), "belljar-download-")), name);
-    const written = await saveAtomically(path, res.body ?? new Uint8Array(0), Number.POSITIVE_INFINITY);
-    return success({ download: { filename: name, path, ...written } }, path);
+    try {
+      const body = res.body ?? new Uint8Array(0);
+      const written = await saveAtomically(path, body, Number.POSITIVE_INFINITY, { exclusive: true });
+      return success({ download: { filename: name, path, ...written } }, path);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") return exists();
+      throw err;
+    }
   }
 
   if (sub === "upload") {

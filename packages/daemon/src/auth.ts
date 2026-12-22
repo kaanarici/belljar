@@ -217,7 +217,7 @@ export class DaemonAuthStore {
     const compatPart = meta.compatibility ? `|${meta.compatibility}` : "";
     const mac = createHmac("sha256", this.bootSecret)
       .update(
-        `belljar-daemon-grant-v1|${meta.grantId}|${meta.leaseId}|${meta.generation}|${meta.principalId}|${meta.scope}|${meta.capability}|${meta.expiresAtMs}|${meta.creatorKeyId}|${meta.creatorKeyVersion}${compatPart}`,
+        `belljar-daemon-grant-v1|${meta.grantId}|${meta.leaseId}|${meta.generation}|${meta.principalId}|${meta.scope}|${meta.capability}|${meta.creatorKeyId}|${meta.creatorKeyVersion}${compatPart}`,
       )
       .digest("base64url");
     return `belljar_g1_${meta.grantId}_${mac}`;
@@ -265,6 +265,15 @@ export class DaemonAuthStore {
     }
     set.add(grantId);
     return this.toGrantWire(record, token);
+  }
+
+  /** Session and owner grants that end with their lease follow it to its new deadline. */
+  extendLeaseGrants(leaseId: string, fromMs: number, toMs: number): void {
+    for (const id of this.grantsByLease.get(leaseId) ?? []) {
+      const rec = this.grantsById.get(id);
+      if (rec && rec.expiresAtMs === fromMs && (rec.scope === "session" || rec.scope === "owner_bootstrap"))
+        rec.expiresAtMs = toMs;
+    }
   }
 
   /**
