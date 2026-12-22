@@ -78,6 +78,7 @@ describe("session capability rules", () => {
     expect(supported(local)).toEqual([...SESSION_FEATURES]);
     const exposed: SessionFeature[] = [
       "watch",
+      "traceRecording",
       "downloads",
       "uploads",
       "pdf",
@@ -105,6 +106,7 @@ describe("session capability rules", () => {
     const cli = describeSessionCapabilities({ transport: "remote", ...owner, surface: "cli" });
     expect(supported(cli)).toEqual([
       "watch",
+      "traceRecording",
       "screencastRecording",
       "downloads",
       "uploads",
