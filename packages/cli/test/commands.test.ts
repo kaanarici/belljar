@@ -332,7 +332,7 @@ describe("belljar browse verbs (real Chrome)", () => {
         capabilities: {
           transport: "remote",
           role: "owner",
-          unsupported: { traceRecording: "not_exposed_on_surface", rawCdp: "not_exposed_on_surface" },
+          unsupported: { rawCdp: "not_exposed_on_surface" },
         },
       });
       // browse advertises only what a subcommand can invoke: watch, recording, downloads/download, upload, pdf,
@@ -340,6 +340,7 @@ describe("belljar browse verbs (real Chrome)", () => {
       const caps = (await ok(["browse", "capabilities"])).capabilities as SessionCapabilities;
       expect(SESSION_FEATURES.filter((f) => caps.features[f].supported)).toEqual([
         "watch",
+        "traceRecording",
         "screencastRecording",
         "downloads",
         "uploads",

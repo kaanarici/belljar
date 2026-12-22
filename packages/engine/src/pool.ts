@@ -375,6 +375,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
     LeaseSecrets.listLeaseSecrets(this.custody, leaseId, generation);
   readonly deleteLeaseSecret = (leaseId: string, generation: number, name: string) =>
     LeaseSecrets.deleteLeaseSecret(this.custody, leaseId, generation, name);
+  readonly sealLeaseSecrets = (leaseId: string) => LeaseSecrets.sealLeaseSecrets(this.custody, leaseId);
   readonly clearLeaseSecrets = (leaseId: string) => LeaseSecrets.clearLeaseSecrets(this.custody, leaseId);
 
   end(

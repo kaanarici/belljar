@@ -86,6 +86,23 @@ export interface ArchivedDownloadsIndex {
   readonly leaseId: string;
   readonly downloads: readonly ArchivedLeaseDownload[];
 }
+/** A finalized `.belljartrace` archived to the artifact store so it outlives the lease. */
+export interface ArchivedLeaseTrace {
+  readonly traceId: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly entryCount: number;
+  readonly publicKeyPem: string;
+  readonly droppedExchanges: number;
+  readonly droppedEntries: number;
+  readonly startedAtMs: number;
+  readonly stoppedAtMs: number;
+  readonly archivedAtMs: number;
+}
+export interface ArchivedTracesIndex {
+  readonly leaseId: string;
+  readonly traces: readonly ArchivedLeaseTrace[];
+}
 
 export const RESERVED_SUFFIXES = [".belljar-meta.json", ".belljar-lock", ".belljar-tmp"] as const;
 const MAX_KEY_LENGTH = 512;
@@ -127,6 +144,15 @@ export function isValidExtensionId(raw: unknown): raw is string {
   return typeof raw === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(raw);
 }
 
+export function isValidTraceId(raw: unknown): raw is string {
+  return (
+    typeof raw === "string" &&
+    raw !== "start" &&
+    raw !== "stop" &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw)
+  );
+}
+
 function workspaceBase(principalId: string, workspaceId: string): string {
   if (!isValidWorkspaceId(workspaceId)) throw new ArtifactStoreError("invalid_workspace_id");
   return `workspaces/${tenantArtifactPrefix(principalId)}/${workspaceId}`;
@@ -139,6 +165,12 @@ export const leaseDownloadIndexKey = (principalId: string, leaseId: string) =>
   normalizeArtifactKey(`${leaseBase(principalId, leaseId)}/downloads-index.json`);
 export const leaseDownloadFileKey = (principalId: string, leaseId: string, filename: string) =>
   normalizeArtifactKey(`${leaseBase(principalId, leaseId)}/downloads/${encodeURIComponent(filename)}`);
+export const leaseTraceIndexKey = (principalId: string, leaseId: string) =>
+  normalizeArtifactKey(`${leaseBase(principalId, leaseId)}/traces-index.json`);
+export const leaseTraceFileKey = (principalId: string, leaseId: string, traceId: string) => {
+  if (!isValidTraceId(traceId)) throw new ArtifactStoreError("invalid_trace_id");
+  return normalizeArtifactKey(`${leaseBase(principalId, leaseId)}/traces/${traceId}.belljartrace`);
+};
 export const workspaceFilesPrefix = (principalId: string, workspaceId: string) =>
   `${workspaceBase(principalId, workspaceId)}/files/`;
 export const workspaceFileKey = (principalId: string, workspaceId: string, filename: string) =>

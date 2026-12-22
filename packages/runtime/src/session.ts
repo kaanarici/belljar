@@ -38,7 +38,7 @@ export class RuntimeSession extends SessionResources {
   private readonly humanize?: boolean | Contracts.HumanizeOptions;
   private readonly pointerState = Executor.createPointerState();
   private latestSnapshot?: Contracts.PageSnapshot;
-  private readonly tracer = new SessionTracer(this.capture);
+  readonly tracer = new SessionTracer(this.capture);
   private turnTail: Promise<void> = Promise.resolve();
   private turnActive = false;
   #dialogPolicyGen = 0;
@@ -90,6 +90,14 @@ export class RuntimeSession extends SessionResources {
       ...(this.secretVault ? { vault: this.secretVault } : {}),
       withTurn: (fn) => this.withTurn(fn),
     });
+  }
+
+  activeTraceRecording() {
+    return this.tracer.active;
+  }
+
+  stopActiveTraceRecording(privateKeyPem?: string) {
+    return this.tracer.stopActive(privateKeyPem);
   }
 
   /** FIFO turn: starts synchronously when idle so the writer claim runs before any microtask yields. */
@@ -389,19 +397,22 @@ export class RuntimeSession extends SessionResources {
         return refusedBatchReceipt(this.control, claim.refusal.reason, claim.refusal.message);
       }
       using ticket = claim.ticket;
-      this.tracer.assertOff("run");
       throwIfAborted(options?.signal, "batch_aborted");
       await this.syncTabAmbientState();
+      this.tracer.flush();
       const fused = this.fusedSnapshotSlot(options);
       const dialogsBefore = this.dialogs();
-      const receipt = await Executor.executeBatch(
-        this.control,
-        this.bridge,
-        this.capture,
-        steps,
-        options,
-        this.createExecutorContext(fused, undefined, ticket),
+      const onBatchStep = this.tracer.batchStepHook(
+        () => this.lastUrl,
+        (u) => {
+          this.lastUrl = u;
+        },
       );
+      const ctx = this.createExecutorContext(fused, undefined, ticket);
+      const receipt = await Executor.executeBatch(this.control, this.bridge, this.capture, steps, options, {
+        ...ctx,
+        ...(onBatchStep ? { onBatchStep } : {}),
+      });
       if (receipt.url) this.lastUrl = receipt.url;
       const liveStatus = this.control.getLastMainDocumentStatus?.();
       if (liveStatus !== undefined) this.lastStatus = liveStatus;

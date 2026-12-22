@@ -130,7 +130,7 @@ function isEntry(v: Record<string, unknown>): v is Record<string, unknown> & Tra
   }
   if (v.kind === "gap") {
     return (
-      v.reason === "http_ring_overrun" &&
+      (v.reason === "http_ring_overrun" || v.reason === "size_limit") &&
       typeof v.dropped === "number" &&
       Number.isSafeInteger(v.dropped) &&
       v.dropped > 0

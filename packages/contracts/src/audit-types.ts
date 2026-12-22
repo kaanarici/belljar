@@ -36,6 +36,9 @@ export const AUDIT_EVENT_TYPES = [
   "graduated_read.registered",
   "graduated_read.executed",
   "graduated_read.quarantined",
+  "trace.started",
+  "trace.stopped",
+  "trace.downloaded",
   "audit.exported",
 ] as const;
 export type AuditEventType = (typeof AUDIT_EVENT_TYPES)[number];

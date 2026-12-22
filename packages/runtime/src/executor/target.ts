@@ -34,6 +34,12 @@ export interface ExecutorContext {
    * A durable caller prepares here and rechecks authority and target; a throw means nothing was sent.
    */
   beforeEffect?: (guard: EffectGuard) => Promise<void>;
+  /** Optional per-step hook fired after each batch step completes (with redacted receipt and captured URL). */
+  onBatchStep?: (
+    step: Contracts.ActionStep,
+    receipt: Contracts.StepReceipt,
+    index: number,
+  ) => Promise<void> | void;
 }
 
 export interface EffectGuard {

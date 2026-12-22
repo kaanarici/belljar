@@ -16,6 +16,7 @@ const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
 /** The only session features an MCP tool (or tool argument) can invoke, and how. */
 const MCP_FEATURE_TOOLS: Partial<Record<SessionFeature, [tool: string, argument?: string]>> = {
   watch: ["browser_watch"],
+  traceRecording: ["browser_trace"],
   downloads: ["browser_downloads"],
   uploads: ["browser_upload", "contentBase64"],
   pdf: ["browser_pdf"],
@@ -68,7 +69,7 @@ function toolErrorText(reply: RpcReply | null): string {
 }
 
 describe("MCP handler protocol", () => {
-  test("initialize, ping, tools/list expose 19 annotated tools; notifications get no reply", async () => {
+  test("initialize, ping, tools/list expose 21 annotated tools; notifications get no reply", async () => {
     const handler = createMcpHandler();
     try {
       const init = (await handler.handle({
@@ -120,6 +121,8 @@ describe("MCP handler protocol", () => {
         "browser_download",
         "browser_upload",
         "browser_pdf",
+        "browser_trace",
+        "browser_trace_replay",
         "browser_list_secrets",
         "browser_fill_secret",
         "browser_totp",

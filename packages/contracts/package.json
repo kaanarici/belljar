@@ -10,7 +10,8 @@
     "./extensions": "./src/extensions.ts",
     "./proxy": "./src/proxy.ts",
     "./secrets": "./src/secrets-wire.ts",
-    "./stealth": "./src/stealth.ts"
+    "./stealth": "./src/stealth.ts",
+    "./traces": "./src/traces.ts"
   },
   "license": "Apache-2.0",
   "repository": {

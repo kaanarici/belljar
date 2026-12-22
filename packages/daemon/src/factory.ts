@@ -153,6 +153,7 @@ function hostBackend(
               provider.registerLeaseSecretWithRestore(leaseId, generation, request, principalId),
             list: (leaseId, generation) => provider.listLeaseSecrets(leaseId, generation),
             delete: (leaseId, generation, name) => provider.deleteLeaseSecret(leaseId, generation, name),
+            seal: (leaseId) => provider.sealLeaseSecrets(leaseId),
             clear: (leaseId) => provider.clearLeaseSecrets(leaseId),
           },
         }

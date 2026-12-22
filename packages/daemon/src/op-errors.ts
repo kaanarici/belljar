@@ -10,6 +10,7 @@ import {
   StaleGenerationError,
   TabError,
 } from "@belljar/contracts";
+import { TraceRefusedError } from "@belljar/contracts/traces";
 import { CdpConnectionClosedError } from "@belljar/engine";
 import { ActionRefusalError } from "@belljar/runtime";
 
@@ -68,6 +69,9 @@ export function mapRuntimeErrorToHttp(error: unknown): DaemonHttpError {
     return new DaemonHttpError(error.status, error.code, error.reason, undefined, {
       retryable: error.retryable,
     });
+  }
+  if (error instanceof TraceRefusedError) {
+    return new DaemonHttpError(error.status, error.code, error.reason, undefined, { retryable: false });
   }
   if (error instanceof StaleGenerationError) {
     return new DaemonHttpError(409, "stale_generation", "generation_mismatch");
