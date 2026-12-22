@@ -101,6 +101,8 @@ jobs:
           fi
           python3 -m pip install --quiet setuptools wheel
           google-chrome-stable --version
+          # The first read of its 300 MB from a runner's cold disk can take longer than a test waits for a browser.
+          cat "$(dirname "$(readlink -f "$(command -v google-chrome-stable)")")/chrome" > /dev/null
           ffmpeg -version | head -n 1
 
       - name: Install dependencies
