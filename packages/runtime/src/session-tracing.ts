@@ -11,11 +11,20 @@ export interface SessionTraceOptions {
 }
 
 export interface SessionTraceHandle {
+  readonly traceId: string;
+  readonly startedAtMs: number;
   readonly recorder: TraceRecorder;
   /** Number of HTTP exchanges evicted past the trace cursor before flush. */
   readonly droppedExchanges: number;
   /** Ends recording, captures settled read-only JSON GETs, and signs (ephemeral key when none is given). */
   stop(privateKeyPem?: string): Promise<SignedTrace>;
+}
+
+export interface ActiveSessionTraceInfo {
+  readonly traceId: string;
+  readonly startedAtMs: number;
+  readonly droppedExchanges: number;
+  readonly recordCredentialedGets: boolean;
 }
 
 /**
@@ -32,9 +41,11 @@ function isReplayableExchange(exchange: Contracts.CapturedApiExchange, credentia
 
 type Tracing = {
   recorder: TraceRecorder;
+  startedAtMs: number;
   exchangeCursor: number;
   droppedExchanges: number;
   credentialed: boolean;
+  stop: (privateKeyPem?: string) => Promise<SignedTrace>;
 };
 
 /** The session's one active trace recording, if any. */
@@ -44,6 +55,21 @@ export class SessionTracer {
 
   get recorder(): TraceRecorder | undefined {
     return this.#tracing?.recorder;
+  }
+
+  get active(): ActiveSessionTraceInfo | undefined {
+    const t = this.#tracing;
+    if (!t) return undefined;
+    return {
+      traceId: t.recorder.header.traceId,
+      startedAtMs: t.startedAtMs,
+      droppedExchanges: t.droppedExchanges,
+      recordCredentialedGets: t.credentialed,
+    };
+  }
+
+  stopActive(privateKeyPem?: string): Promise<SignedTrace | null> {
+    return this.#tracing ? this.#tracing.stop(privateKeyPem) : Promise.resolve(null);
   }
 
   start(
@@ -58,6 +84,7 @@ export class SessionTracer {
     if (this.#tracing) throw new Error("A trace recording is already active on this session");
     const { vault } = base;
     const extra = options.redact;
+    const startedAtMs = Date.now();
     const recorder = new TraceRecorder({
       principalId: base.principalId,
       startUrl: base.startUrl,
@@ -67,26 +94,31 @@ export class SessionTracer {
         return extra ? extra(vaulted) : vaulted;
       },
     });
+    const stop = (privateKeyPem?: string): Promise<SignedTrace> =>
+      base.withTurn(async () => {
+        if (this.#tracing !== tracing) throw new Error("Trace recording already stopped");
+        await this.capture.waitForInFlightApiRequests(2_000);
+        this.flush();
+        this.#tracing = undefined;
+        return recorder.finalize(privateKeyPem);
+      });
     const tracing: Tracing = {
       recorder,
+      startedAtMs,
       exchangeCursor: this.capture.getExchangeCount(),
       droppedExchanges: 0,
       credentialed: options.recordCredentialedGets === true,
+      stop,
     };
     this.#tracing = tracing;
     return {
+      traceId: recorder.header.traceId,
+      startedAtMs,
       recorder,
       get droppedExchanges(): number {
         return tracing.droppedExchanges;
       },
-      stop: (privateKeyPem) =>
-        base.withTurn(async () => {
-          if (this.#tracing !== tracing) throw new Error("Trace recording already stopped");
-          await this.capture.waitForInFlightApiRequests(2_000);
-          this.flush();
-          this.#tracing = undefined;
-          return recorder.finalize(privateKeyPem);
-        }),
+      stop,
     };
   }
 

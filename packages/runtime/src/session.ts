@@ -92,6 +92,14 @@ export class RuntimeSession extends SessionResources {
     });
   }
 
+  activeTraceRecording() {
+    return this.tracer.active;
+  }
+
+  stopActiveTraceRecording(privateKeyPem?: string) {
+    return this.tracer.stopActive(privateKeyPem);
+  }
+
   /** FIFO turn: starts synchronously when idle so the writer claim runs before any microtask yields. */
   private withTurn<T>(fn: () => Promise<T>): Promise<T> {
     if (this.closed) return Promise.reject(new Error("Runtime session is closed"));

@@ -11,7 +11,7 @@ import type { ControlCapability, ControlRole } from "./types.ts";
  */
 const FEATURE_RULES = {
   watch: "bt",
-  traceRecording: "l",
+  traceRecording: "btf",
   // The daemon serves status and export to any grant, but start/stop wipe or cut a recording: full only.
   screencastRecording: "bf",
   // Listing and fetching need a mutating owner (the daemon refuses observer grants); uploads write files.
