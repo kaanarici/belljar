@@ -285,7 +285,10 @@ export async function execute(name: Scenario, metrics: Metrics) {
       if (name === "auth_fetch") return await auth(env, f, metrics);
       if (name === "webhooks") return await webhooks(env, f, metrics);
       if (name === "directory") return await directory(env, f, metrics);
-      const session = await env.client().open({ allow: name === "spa" ? [f.a, f.partner] : [f.a] });
+      const session = await env.client().open({
+        allow: name === "spa" ? [f.a, f.partner] : [f.a],
+        egressPolicy: { followOffsiteRedirects: false },
+      });
       await { spa, video, agent }[name](session, f, metrics);
     } finally {
       f.release();

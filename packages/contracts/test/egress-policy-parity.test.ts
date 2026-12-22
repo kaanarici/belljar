@@ -59,4 +59,20 @@ describe("narrowEgressPolicy", () => {
     expect(narrowEgressPolicy({ readOnly: true }).readOnly).toBe(true);
     expect(narrowEgressPolicy({ allowPublicInternet: true }, { readOnly: true }).readOnly).toBe(true);
   });
+
+  test("a parent that refuses off-site redirects keeps refusing them; any other parent may be narrowed to it", () => {
+    const strict: EgressPolicy = { allowPublicInternet: true, followOffsiteRedirects: false };
+    expect(narrowEgressPolicy(strict, { maxBytes: 10 }).followOffsiteRedirects).toBe(false);
+    expect(narrowEgressPolicy(strict).followOffsiteRedirects).toBe(false);
+    expect(() => narrowEgressPolicy(strict, { followOffsiteRedirects: true })).toThrow(
+      /followOffsiteRedirects/,
+    );
+    for (const parent of [{}, { followOffsiteRedirects: true }]) {
+      expect(narrowEgressPolicy(parent, { followOffsiteRedirects: true }).followOffsiteRedirects).toBe(true);
+      expect(narrowEgressPolicy(parent, { followOffsiteRedirects: false }).followOffsiteRedirects).toBe(
+        false,
+      );
+      expect(narrowEgressPolicy(parent, {}).followOffsiteRedirects).toBeUndefined();
+    }
+  });
 });

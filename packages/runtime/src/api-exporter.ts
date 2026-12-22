@@ -5,8 +5,9 @@ import { isIP } from "node:net";
 import type * as Contracts from "@belljar/contracts";
 import { EgressRefusedError } from "@belljar/contracts";
 import { parseTargetUrl, redactUrl } from "@belljar/engine";
-import { resolveAndValidateTarget } from "@belljar/engine/internal";
+import { leavesSite, resolveAndValidateTarget } from "@belljar/engine/internal";
 import { inferJsonSchema, mergeSchemas, splitReplayHeaders, templatizePathname } from "./api-schema.ts";
+import { crossesOrigins } from "./fetch/transport.ts";
 
 export { inferJsonSchema, templatizePathname } from "./api-schema.ts";
 
@@ -272,7 +273,6 @@ const DEFAULT_REPLAY_EGRESS: Contracts.EgressPolicy = { allowPublicInternet: tru
 const DEFAULT_REPLAY_MAX_BYTES = 4 * 1024 * 1024;
 const DEFAULT_REPLAY_TIMEOUT_MS = 30_000;
 const MAX_REPLAY_REDIRECTS = 5;
-const CROSS_ORIGIN_STRIPPED_HEADERS = new Set(["authorization", "cookie", "proxy-authorization"]);
 
 export interface ReplayApiResult<T = unknown> {
   url: string;
@@ -440,12 +440,15 @@ export async function replayApiEndpoint<T = unknown>(
     if (res.status < 300 || res.status >= 400 || !location) break;
     if (hop >= MAX_REPLAY_REDIRECTS) throw new Error(`replay exceeded ${MAX_REPLAY_REDIRECTS} redirects`);
     const next = new URL(location, url);
-    if (next.origin !== url.origin) deleteHeader(headers, (k) => CROSS_ORIGIN_STRIPPED_HEADERS.has(k));
+    const nextTarget = parseTargetUrl(next.toString());
+    if (policy.followOffsiteRedirects === false && nextTarget && leavesSite(target, nextTarget))
+      throw new EgressRefusedError(redactUrl(url.toString()), "offsite_redirect_blocked");
     if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
       method = "GET";
       body = undefined;
       deleteHeader(headers, (k) => k === "content-type");
     }
+    if (next.origin !== url.origin) deleteHeader(headers, (k) => !crossesOrigins(k, body !== undefined));
     url = next;
   }
   const text = res.body.toString("utf8");

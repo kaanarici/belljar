@@ -87,6 +87,10 @@ export interface EgressPolicy {
   spkiPins?: string[];
   stripResourceTypes?: StrippableResourceType[];
   maxBytes?: number;
+  /**
+   * A redirect to another origin is followed when the policy lets the session's own requests go there (the default).
+   * `false` refuses every such redirect, except from a site's http address to its own https one.
+   */
   followOffsiteRedirects?: boolean;
   /**
    * Refuse every request whose method is not GET, HEAD or OPTIONS, and every WebSocket upgrade.
@@ -111,7 +115,10 @@ export function narrowEgressPolicy(parent: EgressPolicy, requested?: EgressPolic
     [
       ["allowPublicInternet", !requested.allowPublicInternet || Boolean(parent.allowPublicInternet)],
       ["allowPrivateIps", !requested.allowPrivateIps || Boolean(parent.allowPrivateIps)],
-      ["followOffsiteRedirects", !requested.followOffsiteRedirects || Boolean(parent.followOffsiteRedirects)],
+      [
+        "followOffsiteRedirects",
+        parent.followOffsiteRedirects !== false || requested.followOffsiteRedirects !== true,
+      ],
       ["readOnly", !parent.readOnly || requested.readOnly !== false],
       [
         "allowedOrigins",
@@ -139,6 +146,7 @@ export function narrowEgressPolicy(parent: EgressPolicy, requested?: EgressPolic
   const spkiPins = requested.spkiPins?.length ? requested.spkiPins : parent.spkiPins;
   return structuredClone({
     ...requested,
+    ...(parent.followOffsiteRedirects === false ? { followOffsiteRedirects: false } : {}),
     ...(parent.readOnly || requested.readOnly ? { readOnly: true } : {}),
     ...(maxBytes !== undefined ? { maxBytes } : {}),
     ...(strip.size > 0 ? { stripResourceTypes: [...strip] } : {}),

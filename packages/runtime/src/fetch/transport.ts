@@ -9,6 +9,12 @@ import { parseIpv6Bytes } from "@belljar/engine/internal";
 import { extractHtmlDocument } from "./markdown.ts";
 import { normalizeHostname } from "./policies.ts";
 
+const CROSS_ORIGIN_SAFE = new Set(["accept", "accept-language", "accept-encoding", "user-agent"]);
+export const BODY_HEADERS: ReadonlySet<string> = new Set(["content-type", "content-length"]);
+/** Whether a caller's header may follow a redirect to another origin; any other may carry a credential. */
+export const crossesOrigins = (lowerName: string, hasBody: boolean): boolean =>
+  CROSS_ORIGIN_SAFE.has(lowerName) || (hasBody && BODY_HEADERS.has(lowerName));
+
 export type FetchPolicyErrorCode =
   | "origin_not_allowed"
   | "policy_blocked"

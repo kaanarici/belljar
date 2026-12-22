@@ -174,6 +174,7 @@ export class ControlState {
   #lastMainDocumentStatus?: number;
   #lastMainDocumentHeaders?: Record<string, string>;
   #blockedNavRedirectReason?: string;
+  readonly #redirectedTo = new Set<string>();
   #lastTerminalOutcome: Contracts.TerminalOutcome = "ok";
   #closing = false;
   #closed = false;
@@ -213,7 +214,7 @@ export class ControlState {
       const resourceType = type.charAt(0).toUpperCase() + type.slice(1);
       this.baseFetchPatterns.push({ resourceType, requestStage: "Request" });
     }
-    if (!options.egressPolicy.followOffsiteRedirects) {
+    if (options.egressPolicy.followOffsiteRedirects === false) {
       this.baseFetchPatterns.push({ urlPattern: "https://*", requestStage: "Response" });
     }
     this.refreshFetchPatterns();
@@ -323,6 +324,7 @@ export class ControlState {
   beginNavigation(): TabTicket {
     this.#lastMainDocumentStatus = undefined;
     this.#blockedNavRedirectReason = undefined;
+    this.#redirectedTo.clear();
     return this.ticket();
   }
 
@@ -348,6 +350,16 @@ export class ControlState {
     if (sessionId !== this.#sessionId) return false;
     this.#blockedNavRedirectReason = reason;
     return true;
+  }
+
+  /** Notes where a document on the active tab was redirected. Chrome follows 20 redirects at most. */
+  recordNavRedirect(sessionId: string, origin: string): void {
+    if (sessionId === this.#sessionId && this.#redirectedTo.size < 20) this.#redirectedTo.add(origin);
+  }
+
+  /** The origins documents were redirected to since this navigation began. */
+  redirectedTo(at: TabTicket): ReadonlySet<string> {
+    return this.isCurrent(at) ? this.#redirectedTo : new Set();
   }
 
   blockedRedirectFor(at: TabTicket): string | undefined {

@@ -98,6 +98,7 @@ type NetworkState = Pick<
   | "setMainFrame"
   | "recordMainDocument"
   | "recordBlockedNavRedirect"
+  | "recordNavRedirect"
   | "detachSession"
   | "leaseId"
   | "generation"
@@ -116,7 +117,8 @@ function trackRequest(ctx: NetworkState, params: Record<string, unknown>, sid: s
   const parsed = parseTargetUrl(req.url);
   const resourceType = mapCdpResourceType(params.type);
   const redirectFrom = (params.redirectResponse as { url?: string } | undefined)?.url;
-  if (!ctx.egressPolicy.followOffsiteRedirects && redirectFrom) {
+  if (redirectFrom && parsed && resourceType === "document") ctx.recordNavRedirect(sid, parsed.origin);
+  if (ctx.egressPolicy.followOffsiteRedirects === false && redirectFrom) {
     const fromParsed = parseTargetUrl(redirectFrom);
     if (fromParsed && parsed && leavesSite(fromParsed, parsed)) {
       if (resourceType === "document" && ctx.recordBlockedNavRedirect(sid, "offsite_redirect_blocked")) {
