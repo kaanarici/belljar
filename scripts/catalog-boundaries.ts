@@ -122,7 +122,7 @@ function checkPythonSdkBoundaries(
         repair: "Call generated CatalogClient.snapshot() / CatalogClient.watch() instead.",
       });
     }
-    const forbidden = /^\s*(?:from|import)\s+(?:packages|probes)\b/m.exec(text);
+    const forbidden = /^\s*(?:from|import)\s+packages\b/m.exec(text);
     if (forbidden) {
       clientBoundaryViolations.push({
         file: rel,
@@ -186,7 +186,7 @@ function checkGoSdkBoundaries(
         repair: "Call generated CatalogClient.Snapshot() / CatalogClient.Watch() instead.",
       });
     }
-    const forbidden = /"[^"]*(?:\/packages\/|\/probes\/)[^"]*"/.exec(text);
+    const forbidden = /"[^"]*\/packages\/[^"]*"/.exec(text);
     if (forbidden) {
       clientBoundaryViolations.push({
         file: rel,

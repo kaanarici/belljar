@@ -47,6 +47,10 @@ gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o /tmp/bell
 4. **Keep failures in benchmarks.** Never drop failed or timed-out runs from denominators or percentiles.
 5. **No secrets on argv or disk.** Router and daemon secrets come from `0600` files or environment variables. Intent stores keep non-secret metadata only, never `owner.token`.
 
+## Size
+
+There is no line limit. Split a file when it does two jobs, not because it is long, and never move or reformat code to make a number look smaller. `check:boundaries` prints the total. If it is higher than on main, say why in the pull request.
+
 ## Release decisions
 
 Use the [release review](docs/RELEASE.md) after a major change. The automated suite runs all stages and returns failure if any stage fails. Keep its full output alongside independent product, engineering and architecture evidence.

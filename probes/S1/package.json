@@ -1,8 +1,0 @@
-{
-  "name": "s1-bun-fd-handoff",
-  "type": "module",
-  "private": true,
-  "dependencies": {
-    "playwright-core": "^1.66.0"
-  }
-}

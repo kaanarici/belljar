@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "p10-compat-probe",
+      "name": "belljar-driver-bench",
       "dependencies": {
         "@browserbasehq/stagehand": "4.5.0",
         "playwright-core": "1.66.0",

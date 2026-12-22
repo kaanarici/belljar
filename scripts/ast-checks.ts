@@ -25,22 +25,10 @@ export interface RatchetSpec {
   growRepair: string;
 }
 
-export interface FileSizeRatchet {
-  maxNewFileLines: number;
-  overrides: Record<string, number>;
-}
-
-export interface FunctionRatchet {
-  maxFunctionLines: number;
-  overrides: Record<string, number>;
-}
-
 export interface EmptyCatchRatchet {
   counts: Record<string, number>;
 }
 
-export const FILE_SIZE_RATCHET_PATH = "scripts/file-size-ratchet.json";
-export const FUNCTION_RATCHET_PATH = "scripts/function-ratchet.json";
 export const EMPTY_CATCH_RATCHET_PATH = "scripts/empty-catch-ratchet.json";
 
 export const SINGLE_OWNER_PRIMITIVES: ReadonlyArray<{
@@ -138,122 +126,6 @@ export function checkExactRatchet(
     }
   }
   return out;
-}
-
-export function checkFileSizeRatchet(
-  lineCounts: ReadonlyMap<string, number>,
-  ratchet: FileSizeRatchet,
-): Violation[] {
-  const measured = new Map<string, Measurement>();
-  for (const [file, value] of lineCounts) measured.set(file, { file, line: 1, value });
-  return checkExactRatchet(
-    {
-      ratchetPath: FILE_SIZE_RATCHET_PATH,
-      floor: ratchet.maxNewFileLines,
-      unit: "lines",
-      growRepair: `Split cohesive responsibilities into smaller modules (<= ${ratchet.maxNewFileLines} lines) instead of growing oversized files.`,
-    },
-    measured,
-    ratchet.overrides,
-  );
-}
-
-// --- Function-body line-count ratchet ---------------------------------------------------------
-
-type FunctionLike =
-  | ts.FunctionDeclaration
-  | ts.MethodDeclaration
-  | ts.FunctionExpression
-  | ts.ArrowFunction
-  | ts.ConstructorDeclaration;
-
-function isFunctionLike(node: ts.Node): node is FunctionLike {
-  return (
-    ts.isFunctionDeclaration(node) ||
-    ts.isMethodDeclaration(node) ||
-    ts.isFunctionExpression(node) ||
-    ts.isArrowFunction(node) ||
-    ts.isConstructorDeclaration(node)
-  );
-}
-
-function propertyNameText(name: ts.PropertyName, sf: ts.SourceFile): string {
-  return ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isPrivateIdentifier(name)
-    ? name.text
-    : name.getText(sf);
-}
-
-function functionName(node: FunctionLike, sf: ts.SourceFile): string {
-  if (ts.isConstructorDeclaration(node)) return "constructor";
-  if (node.name) return propertyNameText(node.name, sf);
-  const parent = node.parent;
-  if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) return parent.name.text;
-  if ((ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent)) && parent.initializer === node) {
-    return propertyNameText(parent.name, sf);
-  }
-  if (ts.isBinaryExpression(parent) && parent.right === node) return parent.left.getText(sf);
-  if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression !== node) {
-    return `<${parent.expression.getText(sf)} callback>`;
-  }
-  return "<anonymous>";
-}
-
-function enclosingChain(node: ts.Node, sf: ts.SourceFile): string[] {
-  const chain: string[] = [];
-  for (let p = node.parent; p && !ts.isSourceFile(p); p = p.parent) {
-    if ((ts.isClassDeclaration(p) || ts.isClassExpression(p)) && p.name) chain.unshift(p.name.text);
-    else if (isFunctionLike(p)) chain.unshift(functionName(p, sf));
-  }
-  return chain;
-}
-
-export interface FunctionSpan {
-  key: string;
-  line: number;
-  lines: number;
-}
-
-/** Every function-like node with a stable key `relPath::Enclosing.chain::name` (duplicates get `#n`). */
-export function measureFunctions(relPath: string, text: string): FunctionSpan[] {
-  const sf = parseSource(relPath, text);
-  const spans: FunctionSpan[] = [];
-  const seen = new Map<string, number>();
-  walk(sf, (node) => {
-    if (!isFunctionLike(node)) return;
-    const chain = enclosingChain(node, sf);
-    const base = [relPath, ...(chain.length > 0 ? [chain.join(".")] : []), functionName(node, sf)].join("::");
-    const n = (seen.get(base) ?? 0) + 1;
-    seen.set(base, n);
-    const startLine = lineOf(sf, node.getStart(sf));
-    spans.push({
-      key: n === 1 ? base : `${base}#${n}`,
-      line: startLine,
-      lines: lineOf(sf, node.getEnd()) - startLine + 1,
-    });
-  });
-  return spans;
-}
-
-export function checkFunctionRatchet(
-  files: ReadonlyMap<string, string>,
-  ratchet: FunctionRatchet,
-): Violation[] {
-  const measured = new Map<string, Measurement>();
-  for (const [file, text] of files) {
-    for (const span of measureFunctions(file, text)) {
-      measured.set(span.key, { file, line: span.line, value: span.lines });
-    }
-  }
-  return checkExactRatchet(
-    {
-      ratchetPath: FUNCTION_RATCHET_PATH,
-      floor: ratchet.maxFunctionLines,
-      unit: "lines",
-      growRepair: `Extract named helpers so the function body stays <= ${ratchet.maxFunctionLines} lines.`,
-    },
-    measured,
-    ratchet.overrides,
-  );
 }
 
 // --- Silent error swallowing ------------------------------------------------------------------
