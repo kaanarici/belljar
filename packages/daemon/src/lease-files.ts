@@ -59,11 +59,7 @@ export function listLeaseDownloads(
   holder: LeaseFilesHolder,
   runtime: RuntimeSession,
 ): Promise<LeaseDownloadEntry[]> {
-  return listDownloadFiles(
-    downloadDirs(holder, runtime),
-    runtime.downloads(),
-    runtime.unfinishedDownloadNames(),
-  );
+  return listDownloadFiles(downloadDirs(holder, runtime), runtime.downloads());
 }
 
 /** Resolves a downloaded file (by on-disk or unique suggested filename) strictly inside the lease's directories. */
@@ -72,12 +68,7 @@ export function resolveLeaseDownload(
   runtime: RuntimeSession,
   filename: string,
 ): { path: string; bytes: number; filename: string } {
-  const found = resolveDownloadFile(
-    downloadDirs(holder, runtime),
-    runtime.downloads(),
-    runtime.unfinishedDownloadNames(),
-    filename,
-  );
+  const found = resolveDownloadFile(downloadDirs(holder, runtime), runtime.downloads(), filename);
   if (found.ok) return found;
   if (found.reason === "invalid_filename") throw new DaemonHttpError(400, "bad_request", found.reason);
   if (found.reason === "download_ambiguous") throw new DaemonHttpError(409, "bad_request", found.reason);

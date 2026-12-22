@@ -295,11 +295,6 @@ export abstract class SessionResources {
     return this.capture.downloads.receipts();
   }
 
-  /** Suggested names of downloads Chrome is still writing. */
-  unfinishedDownloadNames(): ReadonlySet<string> {
-    return this.capture.downloads.unfinishedNames();
-  }
-
   /** Files in the download directory, each with its SHA-256; same-name downloads stay separate entries. */
   listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
     return SessionFiles.listDownloads(this.capture.downloads);

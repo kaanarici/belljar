@@ -228,21 +228,14 @@ export class NetworkCapture {
 
   async enableDownloads(): Promise<string | null> {
     if (this.closed || !this.bridge) return null;
-    if (this.downloadsEnabled && this.downloads.dir) return this.downloads.dir;
-
-    const dir = mkdtempSync(join(tmpdir(), "belljar-dl-"));
-    this.downloads.dir = dir;
-    try {
-      await this.bridge.sendBrowser("Browser.setDownloadBehavior", {
-        behavior: "allowAndName",
-        downloadPath: dir,
-        eventsEnabled: true,
-      });
-    } catch {
-      await this.bridge
-        .send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: dir })
-        .catch(() => {});
-    }
+    this.downloads.dir ??= mkdtempSync(join(tmpdir(), "belljar-dl-"));
+    const { dir } = this.downloads;
+    if (this.downloadsEnabled) return dir;
+    await this.bridge.sendBrowser("Browser.setDownloadBehavior", {
+      behavior: "allowAndName",
+      downloadPath: dir,
+      eventsEnabled: true,
+    });
     this.downloadsEnabled = true;
     return dir;
   }

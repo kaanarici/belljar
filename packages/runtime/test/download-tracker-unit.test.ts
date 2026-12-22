@@ -3,7 +3,6 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { listDownloadFiles } from "@belljar/contracts";
 import { DownloadTracker } from "../src/network-downloads.ts";
 import { listDownloads, readDownload } from "../src/session-files.ts";
 
@@ -45,20 +44,9 @@ test("a guid file is not listed before its start is announced, nor after it is c
   expect(await listDownloads(tracker)).toEqual([]);
 });
 
-test("a file saved under its suggested name is listed only after it finishes", async () => {
-  writeFileSync(join(dir, "report.pdf"), "half");
-  expect(await listDownloads(tracker)).toEqual([]);
-  await expect(readDownload(tracker, "report.pdf")).rejects.toThrow("download_not_found");
-  writeFileSync(join(dir, "report.pdf"), "whole");
-  tracker.onProgress({ guid, state: "completed" });
-  expect(await listDownloads(tracker)).toMatchObject([{ filename: "report.pdf", bytes: 5 }]);
-});
-
-test("a repeated start does not hide a finished download", async () => {
-  writeFileSync(join(dir, "report.pdf"), "whole");
+test("a repeated start does not reopen a finished download", () => {
   tracker.onProgress({ guid, state: "completed" });
   tracker.onBegin({ guid, suggestedFilename: "report.pdf" });
-  expect(await listDownloads(tracker)).toHaveLength(1);
   expect(tracker.isBusy).toBe(false);
 });
 
@@ -75,16 +63,4 @@ test("a finished download resolves every waiter, a closed tracker rejects them",
   const pending = other.wait(1_000);
   other.close();
   await expect(pending).rejects.toThrow("closed while waiting");
-});
-
-test("a download that starts while an earlier directory is hashed stays out of the listing", async () => {
-  const second = mkdtempSync(join(tmpdir(), "download-tracker-second-"));
-  try {
-    writeFileSync(join(dir, "first.csv"), "a,b");
-    const listing = listDownloadFiles([dir, second], [], new Set());
-    writeFileSync(join(second, "started-later"), "");
-    expect((await listing).map((d) => d.filename)).toEqual(["first.csv"]);
-  } finally {
-    rmSync(second, { recursive: true, force: true });
-  }
 });
