@@ -35,6 +35,7 @@ export {
   singleFlightTeardown,
 } from "./lease-capacity.ts";
 export { LeaseCustody } from "./lease-custody.ts";
+export { bindLeaseUse, LeaseUse, leaseUse } from "./lease-use.ts";
 export {
   buildDetectHandoffExpression,
   buildReadOnlyProbeExpression,

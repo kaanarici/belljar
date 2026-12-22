@@ -2,12 +2,14 @@
 import type * as Contracts from "@belljar/contracts";
 import type { QuietBrowserControl } from "./control.ts";
 import type { QuietBrowserControlOptions } from "./control-state.ts";
+import type { LeaseUse } from "./lease-use.ts";
 
 /** Lease bookkeeping shared by every provider; slot custody fields live on the provider's extension. */
 export interface LeaseRecordBase {
   readonly spec: Contracts.SessionSpec;
   readonly requestId: string;
   readonly machine: Contracts.LeaseStateMachine;
+  readonly use: LeaseUse;
   readiness?: Contracts.ReadinessReceipt;
   ownerControl?: QuietBrowserControl;
   ownerAttaching: boolean;

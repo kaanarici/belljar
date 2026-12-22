@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { WIRE_LIMITS } from "../src/http-types.ts";
 import {
   ControlAuthError,
   ControlTokenStore,
@@ -340,12 +341,11 @@ test("a review never outlasts an operator's session limit, and the refusal names
     "at most 10 minutes",
   );
   const usual = open();
-  expect(usual.machine.extendForReview(usual.nowMs + 31 * minute, 30 * minute)).toBe(
-    usual.nowMs + 31 * minute,
-  );
-  expect(() => usual.machine.extendForReview(usual.nowMs + 31 * minute + 1, 30 * minute)).toThrow(
-    "at most 31 minutes",
+  const most = WIRE_LIMITS.MAX_TTL_MS + minute;
+  expect(usual.machine.extendForReview(usual.nowMs + most, WIRE_LIMITS.MAX_TTL_MS)).toBe(usual.nowMs + most);
+  expect(() => usual.machine.extendForReview(usual.nowMs + most + 1, WIRE_LIMITS.MAX_TTL_MS)).toThrow(
+    "at most 24 hours and 1 minute",
   );
   const readme = readFileSync(join(import.meta.dir, "../../../README.md"), "utf8");
-  expect(readme).toContain("up to 31 minutes from when it opened, or a lower limit");
+  expect(readme).toContain("up to 24 hours from when it opened, or a lower limit");
 });

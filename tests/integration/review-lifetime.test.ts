@@ -27,6 +27,7 @@ afterAll(async () => {
 
 const SESSION_MS = 4_000;
 const REVIEW_MS = 12_000;
+const DAY = 24 * 60 * 60_000;
 
 /** Sends what the review page sends when the person types, or presses its return button. */
 async function person(link: string, path: string, body: object) {
@@ -75,9 +76,9 @@ for (const where of ["local", "server"] as const) {
         shown = true;
         return "resume";
       },
-      { ttlMs: 32 * 60_000 },
+      { ttlMs: DAY + 2 * 60_000 },
     );
-    await expect(tooLong).rejects.toThrow(/31 minutes and this one can go on for \d+ s more/);
+    await expect(tooLong).rejects.toThrow(/24 hours and 1 minute and this one can go on for \d+ s more/);
     expect(shown).toBe(false);
     expect((await session.act({ op: "press", key: "Tab" })).evidence.reason).not.toBe("controller_busy");
 
@@ -94,7 +95,7 @@ test("a review as long as a session may last fits a new session", async () => {
   for (const where of ["local", "server"] as const) {
     const session = await clients.sdk(where).open({ allow: [origin] });
     await session.goto(origin);
-    expect(await session.withHumanControl(async () => "resume", { ttlMs: 30 * 60_000 })).toBe("resume");
+    expect(await session.withHumanControl(async () => "resume", { ttlMs: DAY })).toBe("resume");
   }
 }, 60_000);
 
@@ -104,9 +105,9 @@ test("MCP: the link browser_yield returns outlives the session's own time", asyn
   const opened = await call("browser_open", { url: origin, allow: [origin], ttlMs: SESSION_MS });
   const { sessionId } = opened.data;
   await call("browser_act", { sessionId, steps: [{ op: "click", target: "input" }] });
-  const refused = await call("browser_yield", { sessionId, action: "start", ttlMs: 32 * 60_000 });
+  const refused = await call("browser_yield", { sessionId, action: "start", ttlMs: DAY + 1 });
   expect(refused.isError).toBe(true);
-  expect(refused.text).toContain("31 minutes");
+  expect(refused.text).toContain(`<= ${DAY}`);
   const { viewerUrl } = (await call("browser_yield", { sessionId, action: "start", ttlMs: REVIEW_MS })).data;
   await Bun.sleep(SESSION_MS + 1_000);
   expect(await person(viewerUrl, "input", { type: "type", text: "over mcp" })).toBe(200);
@@ -127,7 +128,7 @@ with browser.open(allow=["${origin}"], ttl_ms=${SESSION_MS}) as session:
     time.sleep(${SESSION_MS / 1000 + 1})
     print(session.snapshot()["title"])
     try:
-        session.create_live_view_grant(mode="interactive", ttl_ms=${32 * 60_000})
+        session.create_live_view_grant(mode="interactive", ttl_ms=${DAY + 2 * 60_000})
     except belljar.BelljarHttpError as error:
         print(error.reason, "s more" in str(error))`);
   expect(ran).toMatchObject({ code: 0, out: "Apply\nreview_exceeds_session_limit True\n" });

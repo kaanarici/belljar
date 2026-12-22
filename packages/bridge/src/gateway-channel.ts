@@ -304,6 +304,7 @@ export function socketChannel<S extends GatewayProtocol.CdpGatewaySocket>(
     if (conn.closed) return;
     conn.closed = true;
     channel.connections.delete(conn.socket);
+    conn.dropUse();
     releaseWriter(conn);
     try {
       conn.socket.close(code, reason);

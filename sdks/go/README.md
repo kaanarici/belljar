@@ -112,4 +112,4 @@ _, _ = session.PauseHandoff(ctx, "manual")
 _, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
 ```
 
-`Goto` returns an `*EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. `DownloadTo` streams a download into any `io.Writer`. A session lasts 5 minutes unless you set `TTLMs` (at most 30 minutes). An interactive live view link keeps the session alive for its own `TTLMs`.
+`Goto` returns an `*EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. `DownloadTo` streams a download into any `io.Writer`. A session lasts 5 minutes unless you set `TTLMs` (at most 24 hours; it ends sooner after 30 minutes without use). An interactive live view link keeps the session alive for its own `TTLMs`.

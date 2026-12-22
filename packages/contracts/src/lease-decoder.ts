@@ -19,6 +19,7 @@ import {
   decodeRenderProfile,
   decodeStealthInput,
 } from "./render-profile-decoder.ts";
+import { sessionTooLong } from "./state-machine.ts";
 import { isValidEngineLabel } from "./sticky-fingerprint.ts";
 
 export { decodeHumanizeInput, decodePersonaInput, decodeRenderProfile, decodeStealthInput };
@@ -133,7 +134,8 @@ export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
   if (!isPlainObject(raw)) return fail("body_must_be_object");
   const unknownKey = checkAllowedKeys(raw, CREATE_LEASE_KEYS);
   if (unknownKey) return fail(unknownKey);
-  if (!isNumIn(raw.ttlMs, WIRE_LIMITS.MIN_TTL_MS, WIRE_LIMITS.MAX_TTL_MS)) return fail("invalid_ttlMs");
+  if (!isNumIn(raw.ttlMs, WIRE_LIMITS.MIN_TTL_MS, WIRE_LIMITS.MAX_TTL_MS))
+    return fail("invalid_ttlMs", typeof raw.ttlMs === "number" ? sessionTooLong(raw.ttlMs) : undefined);
 
   const out: CreateLease = { ttlMs: Math.floor(raw.ttlMs) };
   if (raw.labels !== undefined) {

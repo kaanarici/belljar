@@ -61,6 +61,7 @@ export type RetirementReason =
   | "completed"
   | "client_ended"
   | "deadline_expired"
+  | "idle_expired"
   | "egress_violation"
   | "engine_crash"
   | "pool_shutdown";
@@ -300,9 +301,14 @@ export interface LeaseProvider {
   revokeControlToken?(leaseId: string, tokenIdOrHash: string): boolean;
   /**
    * Keeps the lease alive until `untilMs` so a person's review is not cut off; returns the lease's deadline.
-   * Throws `ReviewTooLongError` when the lease would last longer than `maxTtlMs`, or 31 minutes, in total.
+   * Throws `ReviewTooLongError` when the lease would last longer than `maxTtlMs`, or `MAX_REVIEWED_SESSION_MS`, in total.
    */
   extendForReview?(leaseId: string, generation: number, untilMs: number, maxTtlMs?: number): number;
+  /**
+   * When the lease ends if nobody uses it from now on, and why: its deadline, or `SESSION_IDLE_MS` without use.
+   * The past once it has ended. Use moves it later, so ask again when the time comes.
+   */
+  endsAt?(leaseId: string): { atMs: number; reason: RetirementReason } | undefined;
   /**
    * Revokes lease tokens, control handles, and egress broker/kernel gate binding
    * without releasing the admission slot or waiting for VM/process reap.

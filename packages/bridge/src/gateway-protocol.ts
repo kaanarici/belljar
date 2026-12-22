@@ -46,6 +46,8 @@ export interface ConnectionState<S extends CdpGatewaySocket> {
   /** Writer turn the socket observed when it connected; its first write claims only that turn. */
   turn: number;
   dropChannel?: () => void;
+  /** Ends the use of the lease this socket stands for. */
+  readonly dropUse: () => void;
 }
 
 export interface IncomingCdpRequest {

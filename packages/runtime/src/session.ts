@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
 import { attachSnapshotHelpers, streamWatchCatalog, toDialogPolicy } from "@belljar/contracts";
-import { AUTOMATION, buildSnapshotExpression, type WriterTicket } from "@belljar/engine/internal";
+import { AUTOMATION, buildSnapshotExpression, leaseUse, type WriterTicket } from "@belljar/engine/internal";
 import { exportApiSpec } from "./api-exporter.ts";
 import { redactSecrets } from "./executor/batch.ts";
 import type { FusedSnapshotSlot } from "./executor/target.ts";
@@ -103,7 +103,9 @@ export class RuntimeSession extends SessionResources {
     const done = Promise.withResolvers<void>();
     const prev = this.turnTail;
     this.turnTail = done.promise;
+    const dropUse = leaseUse(this.control).hold();
     const release = () => {
+      dropUse();
       if (this.turnTail === done.promise) this.turnActive = false;
       done.resolve();
     };
@@ -343,6 +345,7 @@ export class RuntimeSession extends SessionResources {
 
   /** Cursor-based bounded watch poll backing the generated `watch` catalog operation. */
   watchPoll(args?: Contracts.WatchCatalogInput): Promise<Contracts.WatchCatalogResult> {
+    leaseUse(this.control).touch();
     return this.watchJournal.poll(args);
   }
 

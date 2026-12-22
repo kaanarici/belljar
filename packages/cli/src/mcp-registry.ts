@@ -6,8 +6,12 @@ import {
   decodePersonaInput,
   decodeStealthInput,
   describeSessionCapabilities,
+  expiryMessage,
+  LeaseExpiredError,
+  type LeaseProvider,
   type NavigateResult,
   normalizeSessionStealth,
+  type ReadyLease,
   type SessionCapabilities,
   type SessionStealthOptions,
   summarizeSessionCapabilities,
@@ -36,7 +40,6 @@ import * as Tools from "./mcp-tools.ts";
 import { closeActiveHandoff, type YieldHost } from "./mcp-yield.ts";
 
 export const DEFAULT_MAX_SESSIONS = 8;
-export const MAX_TTL_MS = 60 * 60_000;
 /** Matches the SDK and `belljar browse` lease default. */
 export const DEFAULT_MCP_TTL_MS = 5 * 60_000;
 export const TOOLS_LIST_CHANGED = { jsonrpc: "2.0", method: "notifications/tools/list_changed" } as const;
@@ -132,6 +135,8 @@ export interface SessionRegistry {
     run: (session: BrowserSession, args: Tools.ToolArgs, entry: SessionEntry) => Promise<Tools.ToolResult>,
   ): Tools.ToolDef["run"];
   refreshDynamic(id: string, entry: SessionEntry, webTools?: readonly WebMcpToolDescriptor[]): Promise<void>;
+  /** Forgets sessions that have ended. */
+  sweep(): Promise<void>;
   openSession(args: Tools.ToolArgs): Promise<Tools.ToolResult>;
   closeSession(id: string, entry: SessionEntry): Promise<{ outcome: string }>;
   readonly isClosing: boolean;
@@ -150,7 +155,11 @@ function parseOpenAllow(args: Tools.ToolArgs, options: McpHandlerOptions, ceilin
   if (!allowCheck.ok) throw new Tools.ToolError(allowCheck.message, allowCheck.code);
   return allowCheck.value;
 }
-function sessionLifecycle(sessions: Map<string, SessionEntry>, toolsChanged: () => void) {
+function sessionLifecycle(
+  sessions: Map<string, SessionEntry>,
+  toolsChanged: () => void,
+  provider: () => LeaseProvider | undefined,
+) {
   const dropSession = (id: string, entry: SessionEntry): void => {
     if (sessions.delete(id) && entry.dynamic.length > 0) toolsChanged();
   };
@@ -163,15 +172,37 @@ function sessionLifecycle(sessions: Map<string, SessionEntry>, toolsChanged: () 
     const entry = sessions.get(id);
     if (!entry)
       throw new Tools.ToolError(`Unknown sessionId "${id}" (see browser_sessions)`, "unknown_session");
-    if (entry.session.lease.deadlineMs <= Date.now()) {
-      await closeSession(id, entry).catch(() =>
-        debuglog("belljar")("mcp-registry: Could not retire expired session"),
-      );
-      throw new Tools.ToolError(`Session "${id}" expired; open a new one`, "session_expired");
-    }
+    const { leaseId, deadlineMs } = entry.session.lease;
+    const due = provider()?.endsAt?.(leaseId) ?? { atMs: deadlineMs, reason: "deadline_expired" };
+    if (due.atMs <= Date.now()) return expired(id, entry, due.reason);
     return entry;
   };
-  return { closeSession, liveEntry, dropSession };
+  /** Lets go of a session that has ended, so it no longer counts, and says why it did. */
+  const expired = async (id: string, entry: SessionEntry, reason: string | undefined): Promise<never> => {
+    await closeSession(id, entry).catch(() =>
+      debuglog("belljar")("mcp-registry: Could not retire expired session"),
+    );
+    const why = expiryMessage(reason) ?? "Open a new one.";
+    throw new Tools.ToolError(`Session "${id}" expired. ${why}`, "session_expired");
+  };
+  /** Drops the sessions that ended while nobody called; asking a server about one does not count as use. */
+  const sweep = async (): Promise<void> => {
+    const from = provider();
+    const ended = async ({ leaseId, deadlineMs }: ReadyLease) =>
+      deadlineMs <= Date.now() ||
+      (from instanceof RemoteLeaseProvider
+        ? from.hasEnded(leaseId)
+        : (from?.endsAt?.(leaseId)?.atMs ?? Number.POSITIVE_INFINITY) <= Date.now());
+    await Promise.all(
+      [...sessions].map(async ([id, entry]) => {
+        if (await ended(entry.session.lease))
+          await closeSession(id, entry).catch(() =>
+            debuglog("belljar")("mcp-registry: Could not sweep expired session"),
+          );
+      }),
+    );
+  };
+  return { closeSession, liveEntry, dropSession, expired, sweep };
 }
 
 /** Uploaded extension ids for browser_open, refused before any browser opens when malformed or too many. */
@@ -298,7 +329,11 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
   let browser: BelljarBrowser | null = null;
   let closing: Promise<void> | null = null;
 
-  const { closeSession, liveEntry, dropSession } = sessionLifecycle(sessions, toolsChanged);
+  const { closeSession, liveEntry, dropSession, expired, sweep } = sessionLifecycle(
+    sessions,
+    toolsChanged,
+    () => browser?.provider,
+  );
   const refreshDynamic = (id: string, entry: SessionEntry, webTools?: readonly WebMcpToolDescriptor[]) =>
     Tools.refreshDynamicTools(
       id,
@@ -382,9 +417,16 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
     },
     liveEntry,
     withSession: (run) => async (args) => {
-      const entry = await liveEntry(args.need("sessionId"));
-      return run(entry.session, args, entry);
+      const id = args.need("sessionId");
+      const entry = await liveEntry(id);
+      try {
+        return await run(entry.session, args, entry);
+      } catch (error) {
+        if (error instanceof LeaseExpiredError) return expired(id, entry, error.reason);
+        throw error;
+      }
     },
+    sweep,
     refreshDynamic,
     closeSession,
     get isClosing() {
@@ -398,12 +440,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
       const allow = parseOpenAllow(args, options, ceiling);
       const parsed = parseOpenSessionOptions(args, allow, options.defaultStealth);
       const sessionSecrets = selectSessionSecrets(options.secrets, allow, args);
-      const now = Date.now();
-      for (const [id, entry] of sessions)
-        if (entry.session.lease.deadlineMs <= now)
-          await closeSession(id, entry).catch(() =>
-            debuglog("belljar")("mcp-registry: Could not sweep expired session"),
-          );
+      await sweep();
       // Checked and reserved with no await in between, so concurrent opens cannot both pass the cap.
       if (sessions.size + pendingOpens.size >= maxSessions)
         throw new Tools.ToolError(

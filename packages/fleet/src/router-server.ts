@@ -209,7 +209,7 @@ async function parseCreateRequest(
     }
   }
   const decoded = decodeCreateLease(rawBody);
-  if (!decoded.ok) return makeRouterError(400, "bad_request", requestId, { reason: decoded.reason });
+  if (!decoded.ok) return makeRouterError(400, "bad_request", requestId, decoded);
   const waitRaw = url.searchParams.get("waitMs");
   const waitMs =
     waitRaw !== null && waitRaw !== "" && Number.isFinite(Number.parseInt(waitRaw, 10))

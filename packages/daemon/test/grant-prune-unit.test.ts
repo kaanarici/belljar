@@ -65,6 +65,7 @@ function createTestLeaseHarness() {
     creatorKeyVersion: 1,
     capabilityCeiling: "full",
     maxTtlMs: 30 * 60_000,
+    reviews: new Map(),
     acquired: {
       ok: true,
       leaseId: "lease-1",

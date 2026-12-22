@@ -52,7 +52,7 @@ export interface OpenLiveViewOptions {
   mode?: Contracts.LiveViewMode;
   /**
    * How long the link works. An `interactive` link defaults to 5 minutes and keeps the session alive for all
-   * of it, or is refused when the session would pass 31 minutes in total. A `watch` link never extends it.
+   * of it, or is refused when the session would pass its limit of 24 hours. A `watch` link never extends it.
    */
   ttlMs?: number;
   /** Per-viewer frame cap. */

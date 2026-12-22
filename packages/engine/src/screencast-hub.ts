@@ -350,6 +350,8 @@ export interface SharedScreencastOptions
   extends Omit<ScreencastHubOptions, "handle" | "onInactive" | "onViewportResize"> {
   /** Cap on SSE sinks plus frame listeners (default `MAX_SCREENCAST_SUBSCRIBERS`). */
   maxSubscribers?: number;
+  /** Called when a person starts watching; what it returns, when they stop. A recording is not a viewer. */
+  onViewer?: () => () => void;
 }
 
 type ViewerSlot = { pending?: ScreencastViewerMeta; cancelled: boolean };
@@ -393,7 +395,9 @@ export class SharedScreencast {
     const { tokenId, tokenHash } = opts ?? {};
     const slot: ViewerSlot = { pending: { tokenId, tokenHash }, cancelled: false };
     const { hub, release } = await this.#subscribe(this.#sinks, slot);
+    const left = this.#options.onViewer?.();
     const end = () => {
+      left?.();
       release();
       sink.end();
     };

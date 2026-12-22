@@ -13,6 +13,7 @@ import {
 import { QuietBrowserControl } from "./control.ts";
 import * as LeaseCapacity from "./lease-capacity.ts";
 import { evictRetired, leaseStatus } from "./lease-status.ts";
+import { bindLeaseUse, LeaseUse } from "./lease-use.ts";
 
 export type { LeaseRecordBase } from "./lease-capacity.ts";
 
@@ -89,6 +90,7 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
         deadlineMs: window.deadlineMs,
         nowMs: window.nowMs,
       }),
+      use: new LeaseUse(),
       ownerAttaching: false,
       observerControls: new Set(),
     };
@@ -112,15 +114,34 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
     };
   }
 
+  /** Looks again when the lease could end at the soonest; whatever used it since has moved that time. */
   private armDeadline(leaseId: string, record: R): void {
     clearTimeout(record.deadlineTimer);
     record.deadlineTimer = setTimeout(
       () => {
         record.deadlineTimer = undefined;
-        void this.expire(leaseId, record);
+        const { atMs, reason } = this.dueOf(record);
+        if (atMs > Date.now()) this.armDeadline(leaseId, record);
+        else void this.expire(leaseId, record, reason);
       },
-      Math.max(1, record.machine.deadlineMs - Date.now()),
+      Math.max(1, this.dueOf(record).atMs - Date.now()),
     );
+  }
+
+  private dueOf(record: R): { atMs: number; reason: Contracts.RetirementReason } {
+    const { deadlineMs } = record.machine;
+    const idleAtMs = record.use.endsAtMs();
+    return idleAtMs < deadlineMs
+      ? { atMs: idleAtMs, reason: "idle_expired" }
+      : { atMs: deadlineMs, reason: "deadline_expired" };
+  }
+
+  /** See `LeaseProvider.endsAt`. */
+  endsAt(leaseId: string): { atMs: number; reason: Contracts.RetirementReason } | undefined {
+    const record = this.leases.get(leaseId);
+    if (!record) return undefined;
+    const { endedBy } = record.use;
+    return endedBy ? { atMs: 0, reason: endedBy } : this.dueOf(record);
   }
 
   /** See `LeaseProvider.extendForReview`: moves the timer, the tokens and every attached control together. */
@@ -311,6 +332,8 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
       });
       if (record.endingPromise || record.machine.state !== "leased") throw notLeased();
       this.tokens.assertActiveRecord(verified);
+      bindLeaseUse(control, record.use);
+      record.use.touch();
     } catch (error) {
       if (isOwner) record.ownerAttaching = false;
       await control?.close();
@@ -357,7 +380,7 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
       return { ...(await (retry?.attempt ?? record.endingPromise)), idempotentReplay: true };
     }
     const run =
-      reason === "deadline_expired"
+      reason === "deadline_expired" || reason === "idle_expired"
         ? this.performEndUntilReaped(leaseId, record, generation, reason)
         : this.performEnd(leaseId, record, generation, reason);
     const ending: Promise<Contracts.RetirementReceipt> = run.catch((error: unknown) => {
@@ -395,10 +418,10 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
   }
 
   /** Retires an expired lease; if it joined a client `end()` that failed, it takes over the teardown. */
-  private async expire(leaseId: string, record: R): Promise<void> {
+  private async expire(leaseId: string, record: R, reason: Contracts.RetirementReason): Promise<void> {
     while (!this.closing && record.machine.state !== "reaped" && this.leases.get(leaseId) === record) {
       try {
-        await this.end(leaseId, record.machine.generation, "deadline_expired");
+        await this.end(leaseId, record.machine.generation, reason);
         return;
       } catch {
         // A joined client end() failed; loop to start a retrying deadline teardown.
@@ -466,6 +489,7 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
     generation: number,
     reason: Contracts.RetirementReason,
   ): Promise<Contracts.RetirementReceipt> {
+    record.use.endedBy = reason;
     this.fenceAuthority(leaseId, record, generation);
     await this.retirement.fence(record, leaseId, reason);
 
@@ -483,7 +507,7 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
     this.activeCount = Math.max(0, this.activeCount - 1);
 
     const outcome: Contracts.TerminalOutcome =
-      reason === "deadline_expired"
+      reason === "deadline_expired" || reason === "idle_expired"
         ? "lease_expired"
         : reason === "egress_violation"
           ? "egress_refused"

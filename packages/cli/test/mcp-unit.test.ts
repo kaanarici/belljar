@@ -458,7 +458,10 @@ test("HTTP idle expiry leaves a running request reachable for cancellation", asy
     const idle = await server.init();
     const active = await server.init();
     const run = await server.run(active);
-    setSystemTime(new Date(Date.now() + 31 * 60_000));
+    // Waiting for a person's review can take as long as a session: the client's own is still there after it.
+    setSystemTime(new Date(Date.now() + 23 * 60 * 60_000));
+    expect((await server.request(ping, idle)).status).toBe(200);
+    setSystemTime(new Date(Date.now() + 25 * 60 * 60_000));
     expect((await server.request(ping, idle)).status).toBe(404);
     expect((await server.request(cancel, active)).status).toBe(202);
     expect(await run.result).toMatchObject({ status: "stopped" });

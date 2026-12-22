@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { HTTP_V1_ROUTES, hashScopedToken, matchCdpDiscoveryPath } from "@belljar/contracts";
+import { expiryMessage, HTTP_V1_ROUTES, hashScopedToken, matchCdpDiscoveryPath } from "@belljar/contracts";
 import { extractBearerToken } from "./auth.ts";
 import { LOCK_EX, LOCK_NB, libc } from "./effect-disk.ts";
 import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
@@ -113,12 +113,14 @@ const STATUS_TEXT: Record<number, string> = {
 async function writeError(
   sock: FrontSocket,
   status: number,
-  code: "payload_too_large" | "capacity_refused" | "lease_lost" | "service_unavailable",
+  code: "payload_too_large" | "capacity_refused" | "lease_expired" | "lease_lost" | "service_unavailable",
   reason: string,
   retryAfterMs?: number,
+  message?: string,
 ): Promise<void> {
   const res = makeErrorResponse(status, code, randomUUID(), {
     reason,
+    ...(message ? { message } : {}),
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
   });
   return writeResponse(sock, res);
@@ -301,6 +303,9 @@ class Front {
       return writeError(s, 503, "service_unavailable", "owner_unreachable", 1000);
     const gone = this.owners.gone(leaseId);
     if (replay && gone === "ended" && this.owners.hasReceipt(leaseId)) return this.relayLocal(s);
+    const ended = this.owners.endReason(leaseId);
+    const message = expiryMessage(ended);
+    if (message) return writeError(s, 410, "lease_expired", ended ?? "lease_ended", undefined, message);
     if (gone) return writeError(s, 410, "lease_lost", gone === "lost" ? "owner_lost" : "lease_ended");
     return this.relayLocal(s);
   }

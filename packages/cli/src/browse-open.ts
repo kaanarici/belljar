@@ -6,13 +6,15 @@ import {
   formatGenerationEtag,
   HTTP_V1_ROUTES,
   isValidWorkspaceId,
+  sessionTooLong,
+  WIRE_LIMITS,
 } from "@belljar/contracts";
 import { isValidExtensionId, MAX_EXTENSIONS_PER_LEASE } from "@belljar/contracts/extensions";
 import { isValidEngineLabel } from "@belljar/contracts/stealth";
 import { buildCliEgressPolicy, parseAllowList } from "./allow.ts";
 import { getStringList, parsePositiveIntOption } from "./args.ts";
 import type { BrowseRequest } from "./browse-args.ts";
-import { retireCursor } from "./browse-daemon.ts";
+import { retireCursor, sessionEnd } from "./browse-daemon.ts";
 import * as Browse from "./browse-state.ts";
 import { requestOp, type WireFailure, wireExit, wireRequest } from "./browse-wire.ts";
 import { parseSessionStealthFlags } from "./stealth-flags.ts";
@@ -35,6 +37,8 @@ export async function openSession(command: BrowseRequest) {
   );
   if (!ttlCheck.ok) return badRequest(ttlCheck.error);
   const ttlMs = ttlCheck.value ?? 5 * 60_000;
+  const tooLong = sessionTooLong(ttlMs);
+  if (tooLong) return badRequest(`--ttl-ms: ${tooLong}`);
   const stealthCheck = parseSessionStealthFlags(values);
   if (!stealthCheck.ok) return badRequest(stealthCheck.error);
   const workspaceId = typeof values.workspace === "string" ? values.workspace.trim() : undefined;
@@ -54,7 +58,7 @@ export async function openSession(command: BrowseRequest) {
 
   return Browse.withFileLock(lockPath, 15_000, async () => {
     const existing = Browse.readSessionCursor(runtimeDir, sessionName);
-    if (existing && existing.cursor.deadlineMs > Date.now()) {
+    if (existing && !(await sessionEnd(runtimeDir, existing))) {
       if (values.replace !== true) {
         return fail(
           "session_already_open",
@@ -99,7 +103,7 @@ export async function openSession(command: BrowseRequest) {
       existingPending.endpoint === ep.endpoint &&
       existingPending.targetUrl === targetUrl &&
       (!existingPending.payloadHash || existingPending.payloadHash === createPayloadHash) &&
-      nowMs - existingPending.createdAt < pendingTtlMs;
+      nowMs - existingPending.createdAt < Math.min(pendingTtlMs, WIRE_LIMITS.SESSION_IDLE_MS);
 
     const pending = {
       idempotencyKey: canReusePending ? existingPending.idempotencyKey : randomUUID(),

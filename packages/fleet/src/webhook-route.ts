@@ -6,7 +6,14 @@ import type { CreateIntentStore, PlacedLease } from "./intent-rules.ts";
 import type { AuthenticatedPrincipal, PlaceResult } from "./node-client.ts";
 import { extractBearer, makeRouterError } from "./proxy.ts";
 
-type Owner = { principal: string; credentialId?: string; handle: string; leaseId: string; terminal: boolean };
+type Owner = {
+  intent: string;
+  principal: string;
+  credentialId?: string;
+  handle: string;
+  leaseId: string;
+  terminal: boolean;
+};
 
 /**
  * One identity per lease transition, whichever replica reports it. `ended` and `lost` share one, so a
@@ -127,7 +134,17 @@ export class FleetWebhooks extends WebhookRegistry {
     return this.handle(req, actor.principalId, requestId, policy ? webhookPermits(policy) : () => false);
   }
 
-  /** Terminal intents go first; a live one is evicted only when every tracked intent is live. */
+  /** The owner behind `handle`, moved to the back of the eviction order: a day-long session stays tracked in use. */
+  private ownerOf(handle: string): Owner | undefined {
+    const owner = this.owners.get(handle);
+    if (owner && this.intents.get(owner.intent) === owner) {
+      this.intents.delete(owner.intent);
+      this.intents.set(owner.intent, owner);
+    }
+    return owner;
+  }
+
+  /** Terminal intents go first; a live one, the longest unused, only when every tracked intent is live. */
   private evictOne() {
     let victim: [string, Owner] | undefined;
     for (const entry of this.intents)
@@ -170,7 +187,7 @@ export class FleetWebhooks extends WebhookRegistry {
   private track(intent: string, actor: AuthenticatedPrincipal, handle: string, leaseId: string): Owner {
     if (this.intents.size >= this.maxIntents) this.evictOne();
     const { principalId: principal, credentialId } = actor;
-    const owner: Owner = { principal, credentialId, handle, leaseId, terminal: false };
+    const owner: Owner = { intent, principal, credentialId, handle, leaseId, terminal: false };
     this.intents.set(intent, owner);
     this.owners.set(handle, owner);
     return owner;
@@ -201,7 +218,7 @@ export class FleetWebhooks extends WebhookRegistry {
 
   // Consume only the daemon's transition headers. Never buffer or parse the response body.
   observeOps(handle: string, path: string, send: typeof fetch): typeof fetch {
-    const owner = this.owners.get(handle);
+    const owner = this.ownerOf(handle);
     if (!owner || owner.terminal || (path !== "/ops" && path !== "/live/recording/stop")) return send;
     return (async (input: RequestInfo | URL, init?: RequestInit) => {
       const response = await send(input, init);
@@ -227,7 +244,7 @@ export class FleetWebhooks extends WebhookRegistry {
     // Another replica, or this one before a restart, may have placed the lease. A 200 DELETE is the
     // daemon confirming that this actor owned it.
     const owner =
-      this.owners.get(handle) ??
+      this.ownerOf(handle) ??
       (deleted && response.ok && actor
         ? this.track(JSON.stringify([handle]), actor, handle, lease.leaseId)
         : undefined);

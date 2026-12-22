@@ -75,6 +75,8 @@ export interface ManagedLease {
   readonly issuedByIdempotency: Map<string, { argsHash: string; reply: Contracts.ControlIssueReply }>;
   readonly cdpGateways: Map<string, CdpGateway>;
   readonly cdpGatewayInFlight: Map<string, Promise<CdpGateway>>;
+  /** Interactive links still open, by grant: each counts as use until it expires or is revoked. */
+  readonly reviews: Map<string, () => void>;
   /** Per live-view grant frame cap (fps); absent means uncapped. */
   readonly liveViewFps: Map<string, number>;
   readonly opLane: LeaseOpLane;
@@ -168,7 +170,7 @@ export function provisionalReceipt(
     generation,
     reason,
     outcome:
-      reason === "deadline_expired"
+      reason === "deadline_expired" || reason === "idle_expired"
         ? "lease_expired"
         : reason === "egress_violation"
           ? "egress_refused"
@@ -296,6 +298,8 @@ export function evictLeaseGrant(
   const closeReason = reason === "expired" ? "grant_expired" : "grant_revoked";
   managed.runtime?.removeLiveViewers(grantId);
   managed.liveViewFps.delete(grantId);
+  managed.reviews.get(grantId)?.();
+  managed.reviews.delete(grantId);
   const gw = managed.cdpGateways.get(grantId);
   if (gw) {
     managed.cdpGateways.delete(grantId);
@@ -339,6 +343,7 @@ export function pruneExpiredLeaseGrants(
     }
   };
   for (const grantId of managed.liveViewFps.keys()) inspect(grantId);
+  for (const grantId of managed.reviews.keys()) inspect(grantId);
   for (const grantId of managed.cdpGateways.keys()) inspect(grantId);
   for (const grantId of managed.cdpGatewayInFlight.keys()) inspect(grantId);
   for (const [idemKey, entry] of managed.issuedByIdempotency) {

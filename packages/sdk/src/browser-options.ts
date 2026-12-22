@@ -1,10 +1,17 @@
 import * as Contracts from "@belljar/contracts";
+import { sessionTooLong } from "@belljar/contracts";
 import type { ChallengeEvent, ChallengeSolver, EngineSlotConfig } from "@belljar/contracts/stealth";
 import { isLoopbackIp, type LocalLeaseProviderOptions, parseTargetUrl } from "@belljar/engine";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 
 /** Default session lease TTL: 5 minutes (300,000 ms). */
 export const DEFAULT_SESSION_TTL_MS = 5 * 60_000;
+
+/** The one limit every server holds too, checked before anything starts. */
+export function assertSessionTime(ttlMs: number): void {
+  const problem = sessionTooLong(ttlMs);
+  if (problem) throw new RangeError(problem);
+}
 
 export interface OpenSessionProfileOptions {
   store: EncryptedProfileStore;
@@ -35,7 +42,10 @@ export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
   quietDenyAllWarning?: boolean;
   egressPolicy?: Contracts.EgressPolicy;
   upstreamProxy?: Contracts.UpstreamProxyConfig;
-  /** Session lease lifetime in milliseconds. Defaults to 300,000 ms (5 minutes). */
+  /**
+   * How long the session may last: 5 minutes by default, at most 24 hours. It ends sooner when nobody has used it
+   * for 30 minutes. A call, an attached driver, someone watching a live view and an open review count as use.
+   */
   ttlMs?: number;
   /**
    * How long to keep asking for a browser when every one is busy. The session's `ttlMs` starts once it has one.

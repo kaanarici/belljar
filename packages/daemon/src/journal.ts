@@ -414,7 +414,13 @@ export class DaemonJournal {
 
   compact(nowMs = Date.now()): number {
     const cutoff = nowMs - this.dedupHorizonMs;
-    const res1 = this.db.query(`DELETE FROM create_intents WHERE created_at_ms < ?`).run(cutoff);
+    // A session can last as long as the horizon: until it has ended, its create key must keep naming it.
+    const res1 = this.db
+      .query(
+        `DELETE FROM create_intents WHERE created_at_ms < ? AND NOT EXISTS (
+           SELECT 1 FROM lease_index l WHERE l.lease_id = create_intents.lease_id AND l.state = 'active')`,
+      )
+      .run(cutoff);
     const res2 = this.db
       .query(`DELETE FROM lease_index WHERE state != 'active' AND updated_at_ms < ?`)
       .run(cutoff);

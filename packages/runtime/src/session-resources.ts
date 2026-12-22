@@ -4,6 +4,7 @@ import type * as Contracts from "@belljar/contracts";
 import {
   AUTOMATION,
   getGuardedControlBridge,
+  leaseUse,
   type ScreencastFrame,
   type SharedScreencast,
   WriterGate,
@@ -293,8 +294,13 @@ export abstract class SessionResources {
   }
 
   async waitForDownload(timeoutMs = 10_000): Promise<Contracts.DownloadReceipt> {
-    await this.enableDownloads();
-    return this.capture.downloads.wait(timeoutMs);
+    const dropUse = leaseUse(this.control).hold();
+    try {
+      await this.enableDownloads();
+      return await this.capture.downloads.wait(timeoutMs);
+    } finally {
+      dropUse();
+    }
   }
 
   downloads(): Contracts.DownloadReceipt[] {

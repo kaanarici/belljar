@@ -3,8 +3,10 @@ import {
   CATALOG_MCP_TOOLS,
   type CatalogMcpToolSpec,
   decodeHumanizeInput,
+  durationText,
   PERSONA_PRESET_NAMES,
   summarizeSessionCapabilities,
+  WIRE_LIMITS,
 } from "@belljar/contracts";
 import {
   bool,
@@ -77,8 +79,8 @@ export function openTool(reg: McpRegistry.SessionRegistry): ToolDef {
         maxBytes: integer(1, undefined, "Egress byte budget for the session"),
         ttlMs: integer(
           1_000,
-          McpRegistry.MAX_TTL_MS,
-          `Session lifetime (default ${McpRegistry.DEFAULT_MCP_TTL_MS})`,
+          WIRE_LIMITS.MAX_TTL_MS,
+          `Session lifetime in ms (default ${McpRegistry.DEFAULT_MCP_TTL_MS}). It ends sooner after ${durationText(WIRE_LIMITS.SESSION_IDLE_MS)} without use`,
         ),
         stealth: toggle(
           "Enable host-coherent persona ('auto') plus humanized input physics (true, false, or { persona, humanize })",
@@ -411,7 +413,7 @@ export function inspectAndHandoffTools(
       inputSchema: sessionSchema({
         action: enumStr(["start", "status", "resume", "cancel"], 'Handoff action (default: "start")'),
         reason: enumStr(HANDOFF_REASONS, 'Pause reason for start (default: "manual")'),
-        ttlMs: integer(1_000, McpRegistry.MAX_TTL_MS, "Viewer URL lifetime in ms"),
+        ttlMs: integer(1_000, WIRE_LIMITS.MAX_TTL_MS, "Viewer URL lifetime in ms"),
       }),
       annotations: { title: "Human handoff", destructiveHint: false, openWorldHint: false },
       run: withSession((_session, args, entry) =>
@@ -455,8 +457,9 @@ export function sessionListTools(reg: McpRegistry.SessionRegistry): ToolDef[] {
       description: "List active browser sessions with the features each one cannot use.",
       inputSchema: objectSchema({}),
       annotations: readOnly("List sessions"),
-      run: async () =>
-        textResult(
+      run: async () => {
+        await reg.sweep();
+        return textResult(
           [...reg.sessions].map(([sessionId, entry]) => ({
             sessionId,
             url: entry.url,
@@ -464,7 +467,8 @@ export function sessionListTools(reg: McpRegistry.SessionRegistry): ToolDef[] {
             expiresInMs: McpRegistry.expiresInMs(entry),
             capabilities: summarizeSessionCapabilities(McpRegistry.mcpCapabilities(entry.session)),
           })),
-        ),
+        );
+      },
     },
     {
       name: "browser_capabilities",

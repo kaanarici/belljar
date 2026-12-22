@@ -77,7 +77,7 @@ export async function sendRotateProxy(p: SendRotateProxyParams): Promise<RotateP
     const code = body?.error?.code;
     const leaseId = p.leaseId ?? p.handle;
     if (code === "stale_generation") throw new StaleGenerationError(leaseId, p.generation, -1);
-    if (code === "lease_expired") throw new LeaseExpiredError(leaseId, Date.now());
+    if (code === "lease_expired") throw new LeaseExpiredError(leaseId, Date.now(), body?.error?.reason);
     throw toHttpError(res, body);
   }
   return (await res.json()) as RotateProxyReply;

@@ -25,6 +25,7 @@ export type PlaceResult =
       status: 400 | 401 | 403 | 409 | 410 | 429 | 503;
       code: WireErrorCode;
       reason?: string;
+      message?: string;
       retryable?: boolean;
       retryAfterMs?: number;
     };
@@ -70,6 +71,7 @@ export function mapClientError(status: number, body: WireErrorBody | null): Plac
     status: mappedStatus,
     code: body?.error?.code ?? "bad_request",
     ...(body?.error?.reason ? { reason: body.error.reason } : {}),
+    ...(body?.error?.message ? { message: body.error.message } : {}),
   };
 }
 

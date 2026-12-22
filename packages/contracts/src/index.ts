@@ -469,10 +469,13 @@ export type {
   WriterKind,
 } from "./session-state.ts";
 export {
+  durationText,
+  expiryMessage,
   LeaseExpiredError,
   LeaseStateMachine,
   ReviewTooLongError,
   StaleGenerationError,
+  sessionTooLong,
 } from "./state-machine.ts";
 export {
   type AcquireResult,

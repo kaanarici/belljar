@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { durationText, WIRE_LIMITS } from "@belljar/contracts";
 
 export const RECORDING_EXPORT_ERROR_CODES = [
   "recording_not_enabled",
@@ -51,8 +52,8 @@ export interface EncodeRecordingVideoInput {
 }
 
 const FPS = 25;
-/** Longer spans are refused up front: an encode must finish well inside one request. */
-export const MAX_EXPORT_DURATION_MS = 30 * 60 * 1000;
+/** A recording can span its whole session. The encode's time follows the number of frames, which is capped. */
+export const MAX_EXPORT_DURATION_MS = WIRE_LIMITS.MAX_REVIEWED_SESSION_MS;
 const quote = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;
 
 /** Pixel size from a JPEG's start-of-frame marker, or undefined when the bytes are not a JPEG. */
@@ -136,7 +137,7 @@ export async function encodeRecordingVideo(
   if (spanMs > MAX_EXPORT_DURATION_MS) {
     throw new RecordingExportError(
       "recording_too_long",
-      `The span is ${Math.round(spanMs / 1000)} s; exports are limited to ${MAX_EXPORT_DURATION_MS / 60_000} min`,
+      `The span is ${Math.round(spanMs / 1000)} s; exports are limited to ${durationText(MAX_EXPORT_DURATION_MS)}`,
     );
   }
   let width = 2;

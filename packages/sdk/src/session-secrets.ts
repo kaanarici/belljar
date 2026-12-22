@@ -77,7 +77,7 @@ const VAULT_CODES = new Set<string>([
 function mapRemoteSecretError(error: unknown, leaseId: string, generation: number): unknown {
   if (!(error instanceof RemoteHttpError)) return error;
   if (error.code === "stale_generation") return new StaleGenerationError(leaseId, generation, -1);
-  if (error.code === "lease_expired") return new LeaseExpiredError(leaseId, Date.now());
+  if (error.code === "lease_expired") return new LeaseExpiredError(leaseId, Date.now(), error.reason);
   if (error.code === "forbidden")
     return new ControlAuthError("capability_exceeded", leaseId, error.reason ?? "forbidden");
   if (error.reason && VAULT_CODES.has(error.reason)) {
