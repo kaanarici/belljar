@@ -161,6 +161,8 @@ export class Hand {
     private readonly pace: Pace | null,
     /** Throws when somebody else took over. Asked before everything a page could notice. */
     private readonly check: () => void,
+    /** Each key is looked at before it goes, so it waits for the one before it. */
+    private readonly isCareful = false,
   ) {}
 
   get isHumanTyping(): boolean {
@@ -207,9 +209,13 @@ export class Hand {
     this.check();
     const { x, y } = this.pointer.at ?? { x: 0, y: 0 };
     const at = { x: Math.round(x), y: Math.round(y), button: "left", clickCount: 1 };
-    await this.#mouse("mousePressed", { ...at, buttons: 1, force: 0.5 });
-    await this.dwell(44, 118);
-    await this.#mouse("mouseReleased", { ...at, force: 0 });
+    const pressed = this.#mouse("mousePressed", { ...at, buttons: 1, force: 0.5 });
+    if (this.isHumanPointing) {
+      await pressed;
+      await this.dwell(44, 118);
+    }
+    // Chrome takes input in the order it was sent.
+    await Promise.all([pressed, this.#mouse("mouseReleased", { ...at, force: 0 })]);
   }
 
   /** Turns the wheel over a box, or wherever the pointer is. */
@@ -250,9 +256,15 @@ export class Hand {
       await wait(plan?.shiftLeadMs);
     }
     try {
-      await send(text ? "keyDown" : "rawKeyDown", { ...pressed, ...(text ? { text, unmodifiedText } : {}) });
-      await wait(plan?.holdMs);
-      await send("keyUp", pressed);
+      const down = send(text ? "keyDown" : "rawKeyDown", {
+        ...pressed,
+        ...(text ? { text, unmodifiedText } : {}),
+      });
+      if (plan || this.isCareful) {
+        await down;
+        await wait(plan?.holdMs);
+      }
+      await Promise.all([down, send("keyUp", pressed)]);
     } finally {
       if (takesShift) {
         await wait(plan?.shiftTrailMs);

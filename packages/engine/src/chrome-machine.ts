@@ -40,7 +40,8 @@ export interface ChromeKind extends Kind {
 interface Up {
   readonly cdp: QuietCdpClient;
   readonly sessionId: string;
-  readonly mainFrameId: string;
+  /** Its first page answers. The lease's own commands can be on their way before that. */
+  readonly page: Promise<{ readonly mainFrameId: string }>;
   readonly userAgent: string;
   readonly engineVersion: string;
   readonly engineDigest: string;
@@ -103,37 +104,33 @@ export class ChromeMachine implements Machine {
     const cdp = new QuietCdpClient(tracePipe(createPipeTransport(chrome.writePipe, chrome.readPipe)));
     this.#cdp = cdp;
     try {
-      const { product, userAgent } = await cdp.send<{ product: string; userAgent: string }>(
-        "Browser.getVersion",
-        undefined,
-        limits(),
-      );
       type Target = { targetId: string; type: string };
-      const { targetInfos } = await cdp.send<{ targetInfos: Target[] }>(
-        "Target.getTargets",
-        undefined,
-        limits(),
-      );
+      // Chrome answers nothing before its first page is there.
+      const [{ product, userAgent }, { targetInfos }] = await Promise.all([
+        cdp.send<{ product: string; userAgent: string }>("Browser.getVersion", undefined, limits()),
+        cdp.send<{ targetInfos: Target[] }>("Target.getTargets", undefined, limits()),
+      ]);
       const blank = { url: "about:blank" };
-      const page =
+      const first =
         targetInfos.find(({ type }) => type === "page") ??
         (await cdp.send<Target>("Target.createTarget", blank, limits()));
-      const params = { targetId: page.targetId, flatten: true };
+      const params = { targetId: first.targetId, flatten: true };
       const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", params, limits());
       // Its renderer is warm before anybody waits for it.
-      const [{ frameTree }] = await Promise.all([
+      const page = Promise.all([
         cdp.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree", undefined, {
           ...limits(),
           sessionId,
         }),
         cdp.send("Page.enable", undefined, { ...limits(), sessionId }),
         cdp.send("Network.enable", { maxPostDataSize: 0 }, { ...limits(), sessionId }),
-      ]);
+      ]).then(([{ frameTree }]) => ({ mainFrameId: frameTree.frame.id }));
+      page.catch(ignored("chrome: first page"));
       const engineVersion = extractFullBrowserVersion(product) || version;
       return {
         cdp,
         sessionId,
-        mainFrameId: frameTree.frame.id,
+        page,
         userAgent,
         engineVersion,
         engineDigest: digest,
@@ -147,7 +144,7 @@ export class ChromeMachine implements Machine {
 
   async bind({ leaseId, generation, spec, vault }: BrowserLease): Promise<Bound> {
     const { renderProfile, egressPolicy, upstreamProxy, stagedExtensionDirs = [] } = spec;
-    const { cdp, userAgent, mainFrameId, ...tab } = await this.up;
+    const { cdp, userAgent, page, ...tab } = await this.up;
     const broker = this.#broker as HostEgressBroker;
     broker.bind(leaseId, generation, egressPolicy, upstreamProxy, vault);
     const apart = stagedExtensionDirs.length
@@ -158,11 +155,14 @@ export class ChromeMachine implements Machine {
       broker,
       ...tab,
       preEnabled: !apart,
-      ...(apart ?? { initialMainFrameId: mainFrameId }),
+      ...apart,
     };
     const identity = buildCoherentIdentity(bound.engineVersion, userAgent, renderProfile);
-    await applyIdentity(cdp, { sessionId: bound.sessionId, type: "page" }, identity, renderProfile);
-    return { ...bound, identity };
+    const [{ mainFrameId }] = await Promise.all([
+      page,
+      applyIdentity(cdp, { sessionId: bound.sessionId, type: "page" }, identity, renderProfile),
+    ]);
+    return { ...bound, identity, initialMainFrameId: apart ? undefined : mainFrameId };
   }
 
   /** Extensions work outside the lease's pages, which get a context of their own to be told apart by. */

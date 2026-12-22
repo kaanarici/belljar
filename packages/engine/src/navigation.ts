@@ -80,7 +80,7 @@ async function go(
   if (!checked.allowed) return refused(checked.reason);
   if (browser.isClosed) return failed("control_closed_before_dispatch");
 
-  tab.status = tab.refusedRedirect = tab.loadingFrom = undefined;
+  tab.status = tab.refusedRedirect = tab.loadingFrom = tab.address = undefined;
   const cursor = log.receipts.total;
   const left = Math.min(timeoutMs, Math.max(1, deadlineMs - Date.now()));
   const over = new AbortController();
@@ -88,6 +88,10 @@ async function go(
   const isDone =
     waitUntil === "commit" ? undefined : cdp.waitForEvent(DONE[waitUntil], tab.sessionId, limits);
   isDone?.catch(ignored("navigation: load"));
+  // The next look at the page finds its world there already.
+  const offArrival = cdp.on("Page.frameNavigated", ({ frame }, sessionId) => {
+    if (sessionId === tab.sessionId && !(frame as { parentId?: string }).parentId) worlds.prepare(tab);
+  });
   let hasStarted = false;
   try {
     const address = { sessionId: tab.sessionId, timeoutMs: left, signal };
@@ -105,7 +109,7 @@ async function go(
     }
     await isDone;
     if (tab.refusedRedirect) return refused(tab.refusedRedirect);
-    const finalUrl = await worlds.evaluate<string>(tab, "location.href");
+    const finalUrl = tab.address ?? (await worlds.evaluate<string>(tab, "location.href"));
     const { origin } = parseTargetUrl(finalUrl) ?? asked;
     // Chrome itself goes to the HTTPS side of a site first.
     const own = [asked.origin, asked.origin.replace(/^http:/, "https:")];
@@ -136,6 +140,7 @@ async function go(
     if (!hasStarted || browser.isClosed) return unknown("control_broken_after_dispatch", error);
     throw error;
   } finally {
+    offArrival();
     over.abort();
   }
 }

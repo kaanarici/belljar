@@ -8,7 +8,7 @@ import { parseAndVerifyTrace, SessionTracer } from "../src/trace.ts";
 import { Traffic } from "../src/traffic.ts";
 
 const ORIGIN = "https://shop.test";
-type Limits = { exchanges?: number; bytes?: number };
+type Limits = { exchanges?: number; bytes?: number; lingerMs?: number };
 
 /** A page whose answers are `bodies`, by request id. `"{}"` for the others. */
 function chromeWith(bodies: Record<string, string> = {}): FakeChrome {
@@ -19,10 +19,13 @@ function chromeWith(bodies: Record<string, string> = {}): FakeChrome {
     }),
   });
 }
-async function watching(bodies?: Record<string, string>, { exchanges = 500, bytes = 1e6 }: Limits = {}) {
+async function watching(
+  bodies?: Record<string, string>,
+  { exchanges = 500, bytes = 1e6, lingerMs = 0 }: Limits = {},
+) {
   const chrome = chromeWith(bodies);
   const control = await chrome.control();
-  const traffic = new Traffic(control, undefined, { exchanges, bytes });
+  const traffic = new Traffic(control, undefined, { exchanges, bytes, lingerMs });
   await traffic.watch();
   const ask = (id: string, path: string, more?: Parameters<FakeChrome["request"]>[2]) =>
     chrome.request(id, `${ORIGIN}${path}`, more);
@@ -196,14 +199,16 @@ test("Chrome stops reporting requests between actions, except while the page sti
   const stateOf = (sessionId: string) => states().findLast((asked) => asked.sessionId === sessionId)?.method;
   const save = ask("save", "/api/save", { method: "POST" });
   save.start();
-  await traffic.rest();
+  traffic.rest();
+  await Bun.sleep(5);
   expect(stateOf("sess-A")).toBe("Network.enable");
   save.answer();
   save.finish();
   await traffic.settleReads();
   // An icon may take as long as it wants.
   ask("icon", "/favicon.ico", { type: "Other" }).start();
-  await traffic.rest();
+  traffic.rest();
+  await Bun.sleep(5);
   expect(stateOf("sess-A")).toBe("Network.disable");
   expect(control.targets.active.network).toBeFalsy();
   await traffic.watch();

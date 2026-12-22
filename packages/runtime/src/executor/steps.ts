@@ -58,6 +58,8 @@ export interface EffectGuard {
 export interface RunContext {
   readonly control: QuietBrowserControl;
   readonly traffic: Traffic;
+  /** Chrome reports requests once this has settled. */
+  readonly isWatching?: Promise<void>;
   readonly pointer: Pointer;
   readonly vault?: Contracts.SecretResolver;
   readonly principalId?: string;
@@ -188,6 +190,7 @@ async function perform(
       "stale_snapshot",
       `Snapshot ${snapshotId} is stale (current is ${run.latestSnapshotId})`,
     );
+  if (KINDS[step.op] !== "input") await run.isWatching;
   switch (step.op) {
     case "goto":
       attempt.isSent = true;
@@ -208,7 +211,9 @@ async function perform(
   const departure = new Departure(control);
   let place = new Place(control);
   let downloadsBefore = 0;
-  const begin = () => {
+  const begin = async () => {
+    // Asked for before anything else of the step, so this is known by now.
+    await run.isWatching;
     attempt.isSent = step.op !== "hover" && step.op !== "scroll" && step.op !== "eval";
     traffic.beginStep();
     departure.reset();
@@ -227,7 +232,7 @@ async function perform(
     let sent: Sent;
     if (step.op === "eval") {
       const before = await place.call<Before>("observe").catch(ignored("steps: eval"));
-      begin();
+      await begin();
       const value = await runScript(step.fn, run);
       if (!before) return { value, effect: "unverifiable", evidence: {} };
       sent = { before, value, isUnheard: true };
@@ -356,7 +361,7 @@ export async function runSteps(
   const { control, traffic } = run;
   const startedAtMs = Date.now();
   const start = performance.now();
-  await traffic.watch();
+  const isWatching = traffic.watch();
   const [receiptsFrom, exchangesFrom] = [control.log.receipts.total, traffic.cursor];
   const done: Contracts.StepReceipt[] = [];
   const extracted: Record<string, unknown> = {};
@@ -370,7 +375,10 @@ export async function runSteps(
       detail = "action_aborted";
       break;
     }
-    const { receipt, page: seen } = await runStep(step, index, index === steps.length - 1, options, run);
+    const { receipt, page: seen } = await runStep(step, index, index === steps.length - 1, options, {
+      ...run,
+      isWatching,
+    });
     page = seen;
     if (!receipt.url && (steps.length > 1 || run.onStep)) {
       page ??= await control.location().catch(ignored("steps: location"));
@@ -392,7 +400,7 @@ export async function runSteps(
     if (isUnknown || options.stopOnError !== false) break;
   }
   await traffic.settleReads(300);
-  if (options.settle !== false && steps.some(({ op }) => KINDS[op] === "input")) await traffic.rest();
+  if (options.settle !== false && steps.some(({ op }) => KINDS[op] === "input")) traffic.rest();
 
   page ??= await control.location().catch(ignored("steps: location"));
   const { url = "", title = "" } = page ?? {};
