@@ -55,7 +55,7 @@ interface JobResult {
 }
 
 let sequence = 0;
-async function runJob(phase: string, onOpen?: () => void | Promise<void>): Promise<JobResult> {
+async function runJob(phase: string, waitMs = 0, onOpen?: () => Promise<void>): Promise<JobResult> {
   const job = `${phase}-${++sequence}`;
   const started = performance.now();
   const since = () => Math.round(performance.now() - started);
@@ -65,6 +65,7 @@ async function runJob(phase: string, onOpen?: () => void | Promise<void>): Promi
     const session = await browser.open({
       allow: [origin],
       ttlMs: JOB_TIMEOUT_MS,
+      waitMs,
     });
     openMs = since();
     try {
@@ -151,7 +152,7 @@ function summarize(phase: string, results: JobResult[], extra: Record<string, un
   };
 }
 
-async function load(concurrency: number, total: number) {
+async function load(concurrency: number, total: number, waitMs = 0) {
   await runJob("warmup");
   const idleMiB = daemonMiB();
   let peakMiB = 0;
@@ -163,13 +164,13 @@ async function load(concurrency: number, total: number) {
   let left = total;
   await Promise.all(
     Array.from({ length: concurrency }, async () => {
-      while (left-- > 0) results.push(await runJob(`load${concurrency}`));
+      while (left-- > 0) results.push(await runJob(`load${concurrency}`, waitMs));
     }),
   );
   const seconds = (performance.now() - started) / 1_000;
   clearInterval(sampler);
   await Bun.sleep(2_000);
-  return summarize(`${concurrency} at once`, results, {
+  return summarize(`${concurrency} at once${waitMs > 0 ? ", waiting" : ""}`, results, {
     jobsPerMinute: Math.round((results.filter((r) => r.ok).length / seconds) * 60),
     idleMiB,
     peakMiB,
@@ -184,7 +185,7 @@ async function killMidWork(unit: "belljar-router" | "belljar-daemon", port: numb
   const allOpen = Promise.withResolvers<void>();
   const killed = Promise.withResolvers<void>();
   const running = Array.from({ length: jobs }, () =>
-    runJob(unit, async () => {
+    runJob(unit, 0, async () => {
       if (++open === jobs) allOpen.resolve();
       await killed.promise;
     }),
@@ -205,12 +206,13 @@ async function killMidWork(unit: "belljar-router" | "belljar-daemon", port: numb
 }
 
 const report = [];
-for (const [concurrency, total] of [
-  [1, 10],
-  [5, 25],
-  [20, 40],
+for (const [concurrency, total, waitMs] of [
+  [1, 10, 0],
+  [5, 25, 0],
+  [20, 40, 0],
+  [20, 40, 60_000],
 ] as const)
-  report.push(await load(concurrency, total));
+  report.push(await load(concurrency, total, waitMs));
 report.push(await killMidWork("belljar-router", 8780));
 report.push(await killMidWork("belljar-daemon", 8790));
 site.stop(true);
