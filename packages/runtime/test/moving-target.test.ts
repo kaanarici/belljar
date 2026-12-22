@@ -82,6 +82,26 @@ if (how === "covered") {
   card.onclick = () => say("card");
   card.onmouseenter = () => card.insertAdjacentHTML("beforeend", "<div style='position:absolute;inset:0'>Quick look</div>");
 }
+if (how === "css-swap") {
+  document.head.insertAdjacentHTML("beforeend", "<style>#swap a+a,#swap:hover a{display:none}#swap:hover a+a{display:inline}</style>");
+  document.body.insertAdjacentHTML("beforeend", "<div id=swap style='position:fixed;left:600px;top:200px'><a href='#a'>Shoe $40</a><a href='#b'>View shoe</a></div>");
+  swap.onclick = () => say("shoe");
+}
+if (how === "stretched" || how === "sliding") {
+  document.head.insertAdjacentHTML("beforeend", "<style>.card{position:relative;width:200px;height:120px}.card h3{margin:0;padding-top:80px;transition:padding .3s}.card:hover h3{padding-top:5px}.card a::after{content:'';position:absolute;inset:0}</style>");
+  document.body.insertAdjacentHTML("beforeend", "<div style='position:fixed;left:600px;top:0'><div class=card>" + (how === "stretched" ? "<h3><a href='#c'>Trip to Rome</a></h3>" : "<h3><b role=link tabindex=0>Trip to Rome</b></h3>") + "</div></div>");
+  document.querySelector(".card").onclick = () => say("Rome");
+}
+if (how === "fields") {
+  l.innerHTML = ["Ada", "Bob", "Cy", "Dee"].map((name, i) => "<li><input value=" + name + "> <time>" + ["New", "Running", "Queued", "Waiting"][i] + "</time> <button>Go</button></li>").join("");
+  [...l.children].forEach((li, i) => (li.lastChild.onclick = () => say("go " + i)));
+  l.addEventListener("mousemove", () => { l.children[1].children[1].textContent = "Queued"; l.children[2].children[1].textContent = "Running"; }, { once: true });
+}
+if (how === "pushed-frame") {
+  document.body.innerHTML = '<div id=bar></div><iframe src="/still" width=700 height=400 style="border:0"></iframe>';
+  addEventListener("mousemove", () => { bar.style.height = "40px"; }, { once: true });
+  setTimeout(() => document.querySelector("iframe").contentWindow.addEventListener("mousemove", () => { bar.style.height = "40px"; }, { once: true }), 80);
+}
 if (how === "framed") document.body.innerHTML = '<iframe src="/reuse" width=700 height=400 style="border:7px solid;padding:10px"></iframe>';
 if (how === "shift") l.addEventListener("mousemove", () => add("New mail", true), { once: true });
 if (how === "offline") setInterval(() => fetch("http://127.0.0.1:9/").catch(() => {}), 20);
@@ -198,17 +218,36 @@ for (const humanize of [false, true]) {
       expect(clicked).toEqual(["heard early"]);
     });
 
-    test("nothing is clicked when rows are redrawn inside a frame with a border", async () => {
-      await open("framed");
-      await Bun.sleep(150);
-      expect((await deleteBob(humanize)).ok).toBe(false);
-      expect(clicked).toEqual([]);
-    });
+    for (const [page, what] of [
+      ["framed", "rows are redrawn inside a frame with a border"],
+      ["pushed-frame", "a banner pushes the whole frame down"],
+    ] as const) {
+      test(`nothing is clicked when ${what}`, async () => {
+        await open(page);
+        await Bun.sleep(150);
+        expect((await deleteBob(humanize)).ok).toBe(false);
+        expect(clicked).toEqual([]);
+      });
+    }
+
+    for (const [page, node, logged] of [
+      ["css-swap", /link (@e\d+) "Shoe \$40"/, "shoe"],
+      ["stretched", /link (@e\d+) "Trip to Rome"/, "Rome"],
+      ["sliding", /link (@e\d+) "Trip to Rome"/, "Rome"],
+    ] as const) {
+      test(`goes through on a card that changes on hover (${page})`, async () => {
+        await open(page);
+        await session.act({ op: "click", target: await refFor("", node) }, { humanize });
+        await Bun.sleep(50);
+        expect(clicked).toEqual([logged]);
+      });
+    }
 
     for (const [page, what] of [
       ["statuses", "statuses move along a list of numbered builds"],
       ["cancelling", "the press itself changes the statuses"],
       ["auction", "countdowns tick in rows named by a picture"],
+      ["fields", "two statuses trade places in rows named by a field"],
     ] as const) {
       test(`goes through when ${what}`, async () => {
         await open(page);

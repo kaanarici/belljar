@@ -127,14 +127,14 @@ export const RESET_PAGE_AMBIENT_EXPRESSION = `(() => {
  * Judges our own mouse press inside the page, at the moment the page receives it: a list can move between the
  * target check and the press, and the press would land on whatever sits there now.
  *
- * Only our press is judged, by where it lands. It is kept from the page on proof alone: the target's box is no
- * longer under the pointer, or a list redrawn in place now shows this row's own text in another row. Anything
- * less, such as hover effects, clocks, renamed or replaced buttons, passes.
+ * Only our press is judged, by where it lands. It is kept from the page on proof alone: the target is still
+ * shown but another control or row is under the pointer, or a list redrawn in place now shows this row's own
+ * text in another row. Anything less, such as hover effects, clocks, renamed or replaced buttons, passes.
  */
 const PRESS_GUARD = `
   const guardPress = (entry, rect, target, report) => {
     const NEAR = 10;
-    /** The rows around one row, each as the set of its texts and image addresses. */
+    /** The rows around one row, each as the set of its texts, field values and image addresses. */
     const readRows = (row) => {
       const rows = [row];
       for (let n = row.previousElementSibling, i = 0; n && i < NEAR; i++, n = n.previousElementSibling) rows.unshift(n);
@@ -143,6 +143,7 @@ const PRESS_GUARD = `
       const texts = rows.map((one) => {
         const found = __pRowTextNodes(one, []).map((node) => __pNodeValue(node).trim());
         for (const img of one.querySelectorAll("img")) found.push(__pAttr(img, "src") || "");
+        for (const field of one.querySelectorAll("input:not([type=password]),textarea")) found.push(__pVal(field));
         return new Set(found.filter(Boolean));
       });
       return { own: texts[at], others: texts.filter((_, i) => i !== at) };
@@ -161,14 +162,26 @@ const PRESS_GUARD = `
     };
 
     let point = { x: rect.cx, y: rect.cy };
-    const inset = { x: rect.cx - rect.localCx, y: rect.cy - rect.localCy };
     const isOurs = (ev) => {
-      const { x, y } = ev.currentTarget === window ? point : { x: point.x - inset.x, y: point.y - inset.y };
-      return Math.abs(ev.clientX - x) < 2 && Math.abs(ev.clientY - y) < 2;
+      let { clientX: x, clientY: y } = ev;
+      if (ev.currentTarget !== window) {
+        // Inside a frame, which may itself have moved since.
+        const box = __belljarViewportRect(entry);
+        x += box.cx - box.localCx;
+        y += box.cy - box.localCy;
+      }
+      return Math.abs(x - point.x) < 2 && Math.abs(y - point.y) < 2;
     };
-    const isUnderPointer = () => {
-      const box = __belljarViewportRect(entry);
-      return Math.abs(point.x - box.cx) <= box.width / 2 + 1 && Math.abs(point.y - box.cy) <= box.height / 2 + 1;
+    const landsElsewhere = (ev) => {
+      const { width, height } = __belljarViewportRect(entry);
+      const path = ev.composedPath().filter((n) => n.nodeType === 1);
+      if (!__pConnected(entry.el) || width === 0 || height === 0 || path.includes(entry.el)) return false;
+      const inTarget = (n) => entry.el.contains(n) || n.contains(entry.el);
+      const control = path.find((n) => __pIsInteractive(n, __pInferRole(n)));
+      // A label acts for its own field.
+      if (control && !inTarget(control) && !path.some((n) => n.control === entry.el)) return true;
+      const other = path.length > 0 ? __pRowContainer(path[0]) : null;
+      return Boolean(row && other && other !== row && !inTarget(other));
     };
 
     let state = "armed";
@@ -181,7 +194,7 @@ const PRESS_GUARD = `
         if (ev.type === "pointerdown") {
           if (state !== "armed") return;
           state = "down";
-          if (__pConnected(entry.el) && !isUnderPointer()) kept = "it moved away from the pointer";
+          if (landsElsewhere(ev)) kept = "something else is in its place";
         } else if (state !== "down") {
           return;
         } else if (ev.type === "click") {
