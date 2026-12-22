@@ -1,0 +1,61 @@
+# A fresh Ubuntu server, set up only from the published instructions, then measured from the outside.
+# Not part of default CI: run it by hand, or change the files it covers.
+name: Self-host check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "deploy/**"
+      - "scripts/self-host/**"
+      - ".github/workflows/self-host.yml"
+
+concurrency:
+  group: self-host-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-host:
+    name: Install, load and recovery on a fresh server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install Bun where services can reach it
+        run: sudo install -m 0755 "$(command -v bun)" /usr/local/bin/bun
+
+      - name: Follow docs/DEPLOYMENT.md
+        run: |
+          google-chrome-stable --version
+          time sudo BELLJAR_BUN_BIN=/usr/local/bin/bun bash deploy/install.sh
+          for port in 8790 8780; do
+            timeout 30 sh -c "until curl -fsS http://127.0.0.1:$port/readyz; do sleep 0.2; done" || {
+              sudo journalctl -u belljar-daemon -u belljar-router -n 60 --no-pager; exit 1; }
+          done
+
+      - name: Install the packaged SDK in a separate project
+        run: |
+          bun install --frozen-lockfile
+          bun run pack:release
+          mkdir ~/app && cp scripts/self-host/check.ts dist-release/belljar-sdk-*.tgz ~/app/
+          cd ~/app && bun add ./belljar-sdk-*.tgz
+
+      - name: Load and recovery
+        run: |
+          # The check's receiving site is on this host; production installs leave loopback closed.
+          echo BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS=1 | sudo tee -a /etc/belljar/daemon.env >/dev/null
+          sudo systemctl restart belljar-daemon
+          timeout 30 sh -c "until curl -fsS http://127.0.0.1:8790/readyz; do sleep 0.2; done"
+          BELLJAR_API_KEY="$(sudo cut -d: -f3 /etc/belljar/fleet-api-keys.txt)"
+          echo "::add-mask::$BELLJAR_API_KEY"
+          export BELLJAR_API_KEY
+          cd ~/app && bun check.ts --out report.json
+          { echo '```json'; cat report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Service logs
+        if: always()
+        run: sudo journalctl -u belljar-daemon -u belljar-router -n 120 --no-pager -o cat

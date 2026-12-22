@@ -113,15 +113,15 @@ A finished run is the model's claim, not proof. Check the destination yourself w
 
 ### What each client can do
 
-| Workflow | TypeScript SDK | CLI | MCP | Python and Go |
-| --- | --- | --- | --- | --- |
-| Open, read, act, tabs, screenshots | yes | yes | yes | yes |
-| Upload and download files | yes | yes | yes | yes |
-| Pause for a person, live view | yes | pause only | yes | yes |
-| Fill registered secrets | yes | no | yes | no |
-| Record a run and download it | yes | yes | yes | no |
-| Tasks with your model | yes | yes | yes | no |
-| Persistent workspaces | yes | yes | no | no |
+| Workflow                           | TypeScript SDK | CLI        | MCP | Python and Go |
+| ---------------------------------- | -------------- | ---------- | --- | ------------- |
+| Open, read, act, tabs, screenshots | yes            | yes        | yes | yes           |
+| Upload and download files          | yes            | yes        | yes | yes           |
+| Pause for a person, live view      | yes            | pause only | yes | yes           |
+| Fill registered secrets            | yes            | no         | yes | no            |
+| Record a run and download it       | yes            | yes        | yes | no            |
+| Tasks with your model              | yes            | yes        | yes | no            |
+| Persistent workspaces              | yes            | yes        | no  | no            |
 
 `session.capabilities()` reports what the current session supports.
 
