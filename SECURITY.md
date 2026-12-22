@@ -45,7 +45,7 @@ A request to an origin the secret isn't scoped to is refused when Belljar finds 
 2. **At most one re-encoding of that text.** Base64 or base64url, with or without padding, alone or inside longer encoded text such as `user:password`; or hex in either case.
 3. **Escapes.** All of it escaped by any of the writers in step 1, any number of times over. Or any of its characters as a percent-escape (`%2B`, `%u002B`) or a JSON string escape (`\/`, `\u002B`), and the characters of that escape escaped once more. What stands before or after the copy makes no difference.
 
-The same search replaces copies by `[REDACTED:<name>]` in receipts, events and traces. A request is also refused when its body can't be read, or when a header holds what looks like the rest of a copy and Chrome doesn't say what was there.
+The same search replaces copies by `[REDACTED:<name>]` in receipts, events and traces. In a receipt of a request Chrome reported, a header value that may hold part of a secret is left out altogether. A request is also refused when its body can't be read, or when a header holds what looks like the rest of a copy and Chrome doesn't say what was there.
 
 Backslashes don't count when looking for a copy, since JSON adds and removes them. So text that has the secret with more backslashes than it should is also blocked.
 
@@ -54,7 +54,9 @@ Not covered:
 - **Single characters escaped more than twice over,** or twice on top of `escape`. Most are still found, but not all. No ordinary writer does this.
 - **JSON inside JSON in a URL's path.** The path turns backslashes into slashes, which are looked for only as one round of JSON writes them.
 - **A copy stretched over more than 64 KB,** or over more than 16 times its secret's length if that is more. It may be missed where the body arrives in pieces.
-- **A few bytes of a header sent over `https` as its page is left,** or before Chrome has reported it in full. Chrome's first report drops header bytes that aren't valid UTF-8, and up to three characters after each. A copy is missed if fewer than four of its characters are left, so a secret of six or seven characters can get out behind such a byte.
+- **A header sent over `https` that Chrome hasn't reported in full.** Chrome's first report leaves out each header byte that isn't valid UTF-8, with up to three characters after it. The full report normally comes within milliseconds. It never comes for a request made as its page is left, and a page can push it out by sending about a megabyte of long addresses at once. Belljar then refuses a header that still shows at least four characters of what would be left of a copy. So a script that puts such a byte in front can still get these secrets out whole: any of six characters, TOTP codes included; some of seven to nine that begin with digits or the letters `a` to `f`; some that hold `%` or `\`; and, at any length, some whose accented letters are sent as single bytes.
+- **The request's method.** A script can make one up, and it isn't searched.
+- **A shared worker's first requests over `https`.** Belljar has Chrome pause a worker's requests before the worker runs, but now and then Chrome only starts to once the worker's script has begun. Those first requests go out unsearched. The egress allow-list still holds.
 - **A secret in a URL's path that holds `/../` or `/./`.** The browser resolves those, and drops part of the secret, before it sends the address.
 - **Short secrets with repeated spaces.** `ab    c` shown on a page reads `ab c`, which is too short to look for: it would match ordinary text.
 - **Any other change by page script:** a secret that is encrypted, compressed, hashed, reversed, changed in case (a hostname is always lowercased), cut into pieces, encoded twice (base64 of base64), or written in another charset, alphabet or notation (UTF-16, base32, line-wrapped base64, HTML entities other than a form's).

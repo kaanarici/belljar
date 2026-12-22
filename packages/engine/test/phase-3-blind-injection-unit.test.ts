@@ -153,6 +153,21 @@ describe("SecretVault blind injection", () => {
 });
 
 describe("composeSecretVaults", () => {
+  test("an event about one vault's secret does not show the other's", () => {
+    const [one, two] = [new SecretVault(), new SecretVault()];
+    one.register("one", "correcthorse", { allowedOrigins: ["https://app.example.com"] });
+    two.register("two", "batterystaple", { allowedOrigins: ["https://app.example.com"] });
+    const both = composeSecretVaults(one, two);
+    const url = "https://correcthorse.evil.test/?p=batterystaple";
+    const seen = [both.inspectOutbound({ url }), both.unscannableBody(url)];
+    const body = both.bodyScanner(url)?.push(Buffer.from("batterystaple")).exfil;
+    for (const event of [...seen, body])
+      expect([event?.url, event?.targetOrigin]).toEqual([
+        "https://[REDACTED:one].evil.test/?p=[REDACTED:two]",
+        "https://[REDACTED:one].evil.test",
+      ]);
+  });
+
   const OTHER = "https://other.example.com";
   const build = () => {
     const provider = new SecretVault();

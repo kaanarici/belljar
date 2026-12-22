@@ -402,9 +402,15 @@ function reported(bytes: Buffer, lost: number): Buffer {
 export function* remainsOf<Owner>(owner: Owner, values: readonly string[]): Generator<Needle<Owner>> {
   for (const { bytes, encoding } of written(values))
     for (let lost = 0; lost < 4; lost++) {
-      const { bytes: left, length } = undoEscapes(reported(bytes, lost));
-      if (length >= MIN_REMAINS)
-        yield { owner, encoding, shortest: 0, bytes: left.subarray(0, Math.min(length, PREFIX)) };
+      const undone = undoEscapes(reported(bytes, lost));
+      let end = undone.length;
+      for (const at of openEnds(undone)) end = at;
+      // An escape begun before the dropped bytes may have taken the first digits.
+      for (let from = 0; end - from >= MIN_REMAINS && from <= 4; from++) {
+        const needle = undone.bytes.subarray(from, Math.min(end, from + PREFIX));
+        yield { owner, encoding, shortest: 0, bytes: needle };
+        if (!isHex(undone.bytes[from])) break;
+      }
     }
 }
 

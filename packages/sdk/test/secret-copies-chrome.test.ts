@@ -139,6 +139,16 @@ const leaks: Array<[name: string, secret: keyof typeof secrets, script: string]>
     })()`,
   ],
 ];
+/** A whole copy in hex, right behind a byte that Chrome drops together with the three after it. */
+const behind = (front: string) => js(`${front}\u00f0${Buffer.from(secrets.slash).toString("hex")}`);
+leaks.push([
+  "a header whose exact bytes a flood of long addresses pushed out",
+  "slash",
+  `Promise.all([
+    fetch(to, { headers: { accept: ${behind("%")} } }),
+    ...Array.from({ length: 14 }, (_, i) => fetch(to.replace("other", "flood") + "?" + i + "x".repeat(100_000))),
+  ])`,
+]);
 const honest: string[] = [
   post(js("width:100%")),
   submit("two  spaces, 100 %", "utf-8"),
@@ -162,6 +172,8 @@ const parting: Array<[script: string, arrives: boolean]> = [
   ['fetch(to, { keepalive: true, headers: { "x-d": "\\u00e9t\\u00e9" } })', true],
   [`navigator.sendBeacon(to, ${js(secrets.slash)})`, false],
   [`fetch(to, { keepalive: true, headers: { accept: ${js("\u00e9new/pass1")} } })`, false],
+  [`fetch(to, { keepalive: true, headers: { accept: ${behind("%")} } })`, false],
+  [`fetch(to, { keepalive: true, headers: { "x-d": ${behind("\\u")} } })`, false],
 ];
 
 /** Two of these are the site a secret belongs to and another one that is allowed. */
@@ -180,6 +192,8 @@ function pages(scheme: string) {
         "access-control-allow-origin": req.headers.origin ?? "*",
         "access-control-allow-headers": "x-d, content-type",
         "access-control-allow-credentials": "true",
+        // A site that repeats what it was sent, behind a byte that Chrome drops with the two after it.
+        "x-echo": `\u00e9${secrets.slash}`,
       });
       res.end("<!doctype html><title>page</title>");
     });
@@ -260,6 +274,9 @@ describe.each(["http", "https"])("a page's requests to another allowed site over
             arrives ? 0 : 1,
           ]);
         }
+      const shown = JSON.stringify([session.receipts(), session.flightTrace(), events]);
+      expect(shown).toContain('"x-echo"');
+      expect(shown.match(/.{30}pass1/)).toBeNull();
     } finally {
       await browser.close();
       home.server.close();

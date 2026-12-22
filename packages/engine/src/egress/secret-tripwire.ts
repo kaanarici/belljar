@@ -53,6 +53,21 @@ export interface BodyScanner {
   end(): Buffer;
 }
 
+/** `scanner.push` for a chunk of any size: everything else has a turn before each step. */
+export async function pushInTurns(
+  scanner: BodyScanner,
+  chunk: Uint8Array,
+): Promise<ReturnType<BodyScanner["push"]>> {
+  const forward: Buffer[] = [];
+  for (let from = 0; from < chunk.length; from += SCAN_STEP) {
+    await turn();
+    const scanned = scanner.push(chunk.subarray(from, from + SCAN_STEP));
+    if (scanned.exfil) return scanned;
+    forward.push(scanned.forward);
+  }
+  return { forward: Buffer.concat(forward), exfil: null };
+}
+
 interface StoredSecret {
   readonly handle: Contracts.SecretHandle;
   readonly value: string;
@@ -73,7 +88,7 @@ interface Guarded {
 }
 
 /** Headers a page cannot write, or only as text that Chrome reports whole. */
-const WRITTEN_BY_CHROME = /^(?:sec-.*|user-agent|origin|referer|cookie|host)$/i;
+const WRITTEN_BY_CHROME = /^(?:sec-.*|user-agent|origin|referer|cookie|host|date)$/i;
 
 function counted(exposed: ReadonlySet<StoredSecret>): (owner: Guarded) => boolean {
   const now = Date.now();
@@ -371,12 +386,27 @@ export class SecretVault implements Contracts.SecretResolver {
     const exposed = this.#exposedTo(httpOrigin(url) ?? "");
     if (exposed.size === 0) return null;
     for (const [name, value] of Object.entries(headers)) {
-      if (WRITTEN_BY_CHROME.test(name)) continue;
-      this.#remains ??= new SecretMatcher(this.#guarded(remainsOf));
-      const [copy] = this.#remains.find(Buffer.from(value), counted(exposed), true).copies;
-      if (copy) return this.#event(copy.owner.secret, "unscannable", url, "header");
+      const secret = this.#partIn(name, value, counted(exposed));
+      if (secret) return this.#event(secret, "unscannable", url, "header");
     }
     return null;
+  }
+
+  /** Whether a header, as Chrome reports it, holds what may be left of any secret. */
+  showsPart(name: string, value: string): boolean {
+    return this.#partIn(name, value, () => true) !== undefined;
+  }
+
+  #partIn(name: string, value: string, counts: (owner: Guarded) => boolean): StoredSecret | undefined {
+    if (WRITTEN_BY_CHROME.test(name)) return undefined;
+    this.#remains ??= new SecretMatcher(this.#guarded(remainsOf));
+    // An escape begun before the bytes Chrome drops takes the next digits for its own, so look without its start too:
+    // without any escape, and without those of four digits, which leave others in the copy to be undone.
+    for (const text of new Set([value, value.replace(/[%\\]/g, ""), value.replace(/[%\\]u/g, "")])) {
+      const [copy] = this.#remains.find(Buffer.from(text), counts, true).copies;
+      if (copy) return copy.owner.secret;
+    }
+    return undefined;
   }
 
   /**
@@ -506,7 +536,7 @@ export class SecretVault implements Contracts.SecretResolver {
   ): Contracts.ExfilAttemptEvent {
     return {
       secretName: secret.handle.name,
-      targetOrigin: httpOrigin(url) ?? "",
+      targetOrigin: this.redact(httpOrigin(url) ?? ""),
       url: this.redact(url),
       location,
       encoding,

@@ -33,10 +33,19 @@ export function pushCdpReceipt(
     return;
   }
   const scrub = (headers: Record<string, string>): Record<string, string> =>
-    Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, vault.redact(v)]));
+    Object.fromEntries(
+      Object.entries(headers).map(([name, value]) => {
+        const shown = vault.redact(value);
+        // Chrome drops bytes from some headers it reports, so a value may hold part of a secret that is no copy of it.
+        return [name, vault.showsPart(name, shown) ? "[REDACTED]" : shown];
+      }),
+    );
   ctx.cdpReceipts.push({
     ...receipt,
+    method: vault.redact(receipt.method),
     url: vault.redact(receipt.url),
+    origin: vault.redact(receipt.origin),
+    host: vault.redact(receipt.host),
     requestHeaders: scrub(receipt.requestHeaders),
     responseHeaders: scrub(receipt.responseHeaders),
   });

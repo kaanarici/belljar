@@ -231,8 +231,15 @@ export class BrokerState {
 
   pushReceipt(binding: ActiveBinding, receipt: Contracts.NetworkReceipt): void {
     if (!this.isBindingActive(binding)) return;
-    this.receipts.push(receipt);
-    for (const listener of this.receiptListeners) listener(receipt);
+    const { method, origin, host } = receipt;
+    const shown = {
+      ...receipt,
+      method: this.scrub(method),
+      origin: this.scrub(origin),
+      host: this.scrub(host),
+    };
+    this.receipts.push(shown);
+    for (const listener of this.receiptListeners) listener(shown);
   }
 
   /** Provider and lease vaults together, or `undefined` when there is nothing to scan for. */

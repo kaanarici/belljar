@@ -174,6 +174,22 @@ describe("copies of a secret", () => {
     expect(suspect('clé "sécret"/n9', 'clset"/n9')).toBe("header");
     expect(suspect("été2024", "2024")).toBe("header");
     expect(suspect("new/pass1", btoa("new/pass1").slice(3))).toBe("header");
+    // An escape begun in front takes the digits that follow for its own, and one at the end those after it.
+    for (const front of ["%", "%2", "%u", "%u00", "%%%", "\\u", "\\u004", "%5cu"])
+      for (const secret of ["41ab99zz-q", "deadbeef01", "new/pass1x", "x!pa55-%25"])
+        for (const written of [
+          utf8(secret).toString("hex"),
+          secret,
+          encodeURIComponent(secret),
+          everyUnit(secret),
+        ])
+          for (const lost of [1, 2, 3])
+            expect([front, written, lost, suspect(secret, `${front}${written.slice(lost)}41`)]).toEqual([
+              front,
+              written,
+              lost,
+              "header",
+            ]);
     // Ordinary headers, those Chrome writes, and requests to the secret's own site.
     expect(suspect("new/pass1", "application/json, pass1")).toBeUndefined();
     expect(suspect("Safari/537", "Mozilla/5.0 Safari/537.36", "User-Agent")).toBeUndefined();
