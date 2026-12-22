@@ -71,6 +71,8 @@ export class SessionAccess {
   /** Set as soon as closing starts (or an `onGate` hook ends the session), so later calls fail fast. */
   closedReason: SessionClosedReason | null = null;
   baton: object | null = null;
+  /** A person saw the page and has not approved it: only another review, or an explicit resume, ends the pause. */
+  #undecidedReview = false;
   readonly #controllers = new Set<() => Promise<void>>();
 
   /**
@@ -168,23 +170,28 @@ export class SessionAccess {
     };
   }
 
+  /**
+   * Shares the page with a person and returns control only on their explicit "resume". Cancel, expiry and
+   * errors leave the agent paused, so nothing it had planned can still be sent; review again to continue.
+   */
   async withHumanControl(
     review: (view: Pick<Endpoints.LiveViewEndpoint, "url" | "expiresAtMs">) => Promise<"resume" | "cancel">,
     options: Omit<Endpoints.OpenLiveViewOptions, "mode"> = {},
   ): Promise<"resume" | "cancel"> {
     this.assertOpen();
-    this.assertAvailable();
+    const undecided = this.#undecidedReview;
+    if (this.baton || !undecided) this.assertAvailable();
     const holder = {};
     this.baton = holder;
+    this.#undecidedReview = false;
     const handoff = this.runtime.handoff();
     let paused = false;
-    let resumed = false;
-    let safeToCancel = true;
+    let shown = false;
     try {
       await handoff.pause();
       paused = true;
       const view = await this.endpoints.openLiveView({ ...options, mode: "interactive" });
-      safeToCancel = false;
+      shown = true;
       const cancelled = Promise.withResolvers<"cancel">();
       const cancel = async () => cancelled.resolve("cancel");
       this.#controllers.add(cancel);
@@ -200,15 +207,17 @@ export class SessionAccess {
         clearTimeout(timer);
         this.#controllers.delete(cancel);
         await view.close();
-        safeToCancel = true;
+        this.#undecidedReview = true;
       }
       if (this.closedReason || Date.now() >= view.expiresAtMs) return "cancel";
       // The reviewer's "resume" is the explicit outcome of the person's interval.
       await handoff.resume(undefined, { reviewed: true });
-      resumed = true;
+      this.#undecidedReview = false;
       return "resume";
     } finally {
-      if (paused && !resumed && safeToCancel && !this.closedReason)
+      // Nobody saw the page, so the pause can be undone, unless an earlier review is still undecided.
+      if (!shown) this.#undecidedReview = undecided;
+      if (paused && !shown && !undecided && !this.closedReason)
         await handoff
           .cancel()
           .catch(() => debuglog("belljar")("session-access: Handoff cancellation failed"));
