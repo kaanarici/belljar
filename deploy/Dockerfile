@@ -89,6 +89,7 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
 
 # packages/daemon/src/main.ts reads BELLJAR_DAEMON_HOST and BELLJAR_DAEMON_PORT directly from ENV.
 # A restarted container numbers its processes afresh, so Belljar cannot tell which session files a crash left.
-# This directory belongs to one container and nothing from its last run is alive: empty it. Never share it.
+# This directory belongs to one container and nothing from its last run is alive: empty it. Never share it,
+# and leave TMPDIR alone: a crash's session files in any other directory stay there.
 ENTRYPOINT ["/bin/sh", "-c", "rm -rf /var/tmp/belljar/belljar-* /var/tmp/belljar/.org.chromium.* && exec /usr/local/bin/bun \"$@\"", "belljar"]
 CMD ["packages/daemon/src/main.ts"]

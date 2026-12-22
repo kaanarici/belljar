@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -83,8 +83,18 @@ ${hold ? "await Bun.sleep(60_000);" : "await Bun.sleep(500); await p.close();"}`
   expect(profiles()).toEqual([]);
 }, 60_000);
 
-test("a process of another user counts as alive", () => {
-  expect(isProcessAlive(1)).toBe(true);
+test("a process we may not signal counts as alive, a missing one does not", () => {
+  const refusal = (code: string) => () => {
+    throw Object.assign(new Error(code), { code });
+  };
+  const kill = spyOn(process, "kill").mockImplementation(refusal("EPERM"));
+  try {
+    expect(isProcessAlive(4321)).toBe(true);
+    kill.mockImplementation(refusal("ESRCH"));
+    expect(isProcessAlive(4321)).toBe(false);
+  } finally {
+    kill.mockRestore();
+  }
 });
 
 test("a directory that comes back after a sweep that found nothing is still removed", async () => {
