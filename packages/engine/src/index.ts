@@ -18,18 +18,20 @@ export {
   signalProcessGroup,
 } from "./chrome.ts";
 export {
-  buildChromeScreenInfoArg,
-  buildCleanChromeUserAgent,
-  buildPersonaUserAgent,
   type ChromeBinaryInfo,
   ChromeBinaryProbeError,
   type ChromeBinaryProbeReason,
-  type ChromeScreenInfoOptions,
   DEFAULT_CHROME_VERSION_TIMEOUT_MS,
   type InspectChromeBinaryOptions,
   inspectChromeBinary,
   inspectChromeBinaryAsync,
 } from "./chrome-binary.ts";
+export {
+  buildChromeScreenInfoArg,
+  buildCleanChromeUserAgent,
+  buildPersonaUserAgent,
+  type ChromeScreenInfoOptions,
+} from "./chrome-identity-args.ts";
 export { QuietBrowserControl } from "./control.ts";
 export {
   type ParsedUpstreamProxyEntry,

@@ -26,7 +26,8 @@ import {
 } from "@belljar/contracts";
 import { type CdpTransport, QuietCdpClient, QuietCdpViolationError } from "../src/cdp.ts";
 import { buildChromeArgs, createRetryableProcessReaper, isProcessAlive } from "../src/chrome.ts";
-import { buildCleanChromeUserAgent, inspectChromeBinary } from "../src/chrome-binary.ts";
+import { inspectChromeBinary } from "../src/chrome-binary.ts";
+import { buildCleanChromeUserAgent } from "../src/chrome-identity-args.ts";
 import { QuietBrowserControl } from "../src/control.ts";
 import { HostEgressBroker } from "../src/egress.ts";
 import { generateChromeBrandList } from "../src/identity.ts";
