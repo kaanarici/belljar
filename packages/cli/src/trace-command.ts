@@ -59,32 +59,6 @@ const TRACE_COMMAND_SPEC: CliCommandSpec = {
 
 type Env = Readonly<Record<string, string | undefined>>;
 
-/** Streams a Response body with a hard byte cap, cancelling early if exceeded. */
-export async function readBoundedResponseBytes(res: Response, limit: number): Promise<Uint8Array> {
-  const declared = Number(res.headers.get("content-length") ?? Number.NaN);
-  if (declared > limit) {
-    await res.body?.cancel().catch((err: unknown) => console.debug(`trace: cancel failed: ${String(err)}`));
-    throw new Error(`trace_too_large: content-length ${declared} exceeds ${limit}`);
-  }
-  let data = new Uint8Array(Number.isSafeInteger(declared) && declared >= 0 ? declared : 64 * 1024);
-  let bytes = 0;
-  for await (const chunk of res.body ?? []) {
-    const end = bytes + chunk.byteLength;
-    if (end > limit) {
-      await res.body?.cancel().catch((err: unknown) => console.debug(`trace: cancel failed: ${String(err)}`));
-      throw new Error(`trace_too_large: response exceeds ${limit} bytes`);
-    }
-    if (end > data.byteLength) {
-      const grown = new Uint8Array(Math.min(limit, Math.max(end, data.byteLength * 2)));
-      grown.set(data.subarray(0, bytes));
-      data = grown;
-    }
-    data.set(chunk, bytes);
-    bytes = end;
-  }
-  return data.subarray(0, bytes);
-}
-
 const MAX_PUBLIC_KEY_BYTES = 64 * 1024;
 const EXACT_REDACTION = /^\[REDACTED:([^\]]+)\]$/;
 const REGEX_LITERAL = /^\/(.+)\/([dgimsuvy]*)$/;

@@ -16,3 +16,4 @@ export {
   TraceRefusedError,
 } from "@belljar/contracts/traces";
 export type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-trace.ts";
+export { verifyDownloadedTraceResponse } from "./remote-trace.ts";
