@@ -2,6 +2,28 @@
 import { expect, test } from "bun:test";
 import type { CapturedApiExchange } from "@belljar/contracts";
 import { exportApiSpec } from "../src/api-exporter.ts";
+import { redactRecordHeaders } from "../src/network-redaction.ts";
+
+test("a header whose name says it authenticates is redacted at capture, however plain its value", () => {
+  const names = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-authorization",
+    "x-auth",
+    "X-Csrf",
+    "x-xsrf",
+    "x-user-jwt",
+    "x-signature",
+    "x-authentication-id",
+  ];
+  const { headers } = redactRecordHeaders(Object.fromEntries(names.map((n) => [n, "secretword"])));
+  expect(JSON.stringify(headers)).not.toContain("secretword");
+  const [endpoint] = exportApiSpec([call(headers)], "https://shop.test/").endpoints;
+  expect(endpoint?.omittedHeaders).toEqual(names.map((n) => n.toLowerCase()).sort());
+  const plain = { "x-author": "Ada", "x-authors": "Ada, Bo", "x-author-id": "7", "x-storefront": "web" };
+  expect(redactRecordHeaders(plain).headers).toEqual(plain);
+});
 
 const call = (requestHeaders: Record<string, string>): CapturedApiExchange => ({
   requestId: "r",
