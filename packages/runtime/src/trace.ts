@@ -29,7 +29,7 @@ import {
   TraceRefusedError,
 } from "@belljar/contracts";
 import { isCredentialHeader, redactUrl } from "@belljar/engine";
-import { findByName, isQuery, refOf } from "./executor/place.ts";
+import { refOf } from "./executor/place.ts";
 import { mapStrings } from "./redaction.ts";
 import type { Traffic } from "./traffic.ts";
 
@@ -231,12 +231,7 @@ function boundBody(body: unknown) {
 /** The element a step acted on, from the page as it was last seen. */
 function targetNode(target: ActionTarget | undefined, page?: PageSnapshot): SnapshotNode | undefined {
   if (typeof target === "object" && "tag" in target) return target;
-  try {
-    const ref = target && (isQuery(target) ? findByName(target, page).ref : refOf(target));
-    return page?.nodes?.[ref ?? ""];
-  } catch {
-    return undefined;
-  }
+  return page?.nodes?.[(target && refOf(target)) ?? ""];
 }
 
 /** One recording while it runs. */
@@ -328,6 +323,7 @@ export interface FinishedTrace {
 export class SessionTracer {
   #running?: Recording;
   #finished: FinishedTrace[] = [];
+  #found?: SnapshotNode;
 
   constructor(private readonly traffic: Pick<Traffic, "cursor" | "exchangesSince" | "settleCalls">) {}
 
@@ -387,10 +383,16 @@ export class SessionTracer {
     this.#running?.add({ kind: "snapshot", url, snapshotId, tree, estimatedTokens });
   }
 
+  /** The control the step that comes next has named. */
+  found(node: SnapshotNode): void {
+    this.#found = node;
+  }
+
   acted(step: ActionStep, { effect, url, evidence }: Pick<ActReceipt, "effect" | "url" | "evidence">): void {
     if (!this.#running) return;
     const target = "target" in step ? step.target : undefined;
-    const node = targetNode(target, this.#running.page);
+    const node = this.#found ?? targetNode(target, this.#running.page);
+    this.#found = undefined;
     const asJson = (key: string, value: unknown) => {
       if (key === "target") return refOf(value as ActionTarget) ?? value;
       return value instanceof RegExp ? String(value) : value;

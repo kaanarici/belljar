@@ -29,13 +29,13 @@ func main() {
 	browser := belljar.CreateBrowser(belljar.Options{})
 	defer browser.Close()
 
-	session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{"https://example.com"}})
+	session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{"https://news.ycombinator.com"}})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer session.Close(ctx, "client_ended")
 
-	if _, err := session.Goto(ctx, "https://example.com", nil); err != nil {
+	if _, err := session.Goto(ctx, "https://news.ycombinator.com", nil); err != nil {
 		log.Fatal(err)
 	}
 	snap, err := session.Snapshot(ctx, belljar.SnapshotCatalogInput{IncludeProvenance: belljar.Ptr(true)})
@@ -44,8 +44,14 @@ func main() {
 	}
 	fmt.Println(snap["tree"])
 
+	// A step names its target as the page does. The error says when it was refused or failed.
+	more := map[string]any{"op": "click", "target": map[string]any{"role": "link", "name": "More"}}
+	if _, err := session.Act(ctx, more, nil); err != nil {
+		log.Fatal(err)
+	}
+
 	// Tabs and screenshots
-	tab2, err := session.OpenTab(ctx, "https://example.com/about")
+	tab2, err := session.OpenTab(ctx, "https://news.ycombinator.com/newest")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -63,6 +69,8 @@ func main() {
 	fmt.Println(initial["cursor"], len(initial["events"].([]any)))
 }
 ```
+
+`Goto` and `Act` return an `*ActionRefusalError` for a step that was refused or failed, beside the receipt. Its text says what to do next, and `Reason` is a code such as `target_not_found` or `origin_not_allowed`. A step that may have worked is no error: its receipt has the `effect` `unverifiable` or `suspected_noop`. A loop that hands every receipt to a model passes `map[string]any{"throwOnRefusal": false}`. A click that opens a tab names it in `receipt["openedTab"]`.
 
 For an explicit daemon or routed fleet endpoint (with profiles, files, handoff, live view, and CDP grants):
 

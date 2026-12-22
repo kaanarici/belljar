@@ -6,7 +6,6 @@ import * as B from "@belljar/sdk";
 import {
   click,
   daemon,
-  doIt,
   eq,
   has,
   hasNot,
@@ -83,12 +82,13 @@ job(
     eq(up.bytes, 9, "bytes");
     const rec = s.startTraceRecording({ traceId: "application" });
     await s.goto(`${origin}/upload`);
-    await s.act({ op: "upload", target: "input[type=file]", files: [up.path] }, { throwOnRefusal: true });
+    await s.act({ op: "upload", target: "input[type=file]", files: [up.path] });
     await click(s, "Upload it");
     await until(() => site.posts("/uploaded").length, "post");
     has(site.posts("/uploaded")[0]!.body, "my resume");
     eq(
-      (await s.act({ op: "upload", target: "body", files: ["/etc/hosts"] })).effect,
+      (await s.act({ op: "upload", target: "body", files: ["/etc/hosts"] }, { throwOnRefusal: false }))
+        .effect,
       "refused",
       "outside refused",
     );
@@ -135,7 +135,7 @@ job(
     has(await s.listSecrets(), "db_pw");
     hasNot(await s.listSecrets(), pw);
     await s.goto(`${origin}/login`);
-    const r = await doIt(s, { op: "fill", target: { name: "Password" }, secret: "db_pw" });
+    const r = await s.act({ op: "fill", target: { name: "Password" }, secret: "db_pw" });
     hasNot(r, pw);
     hasNot(await s.snapshot({ diff: false }), pw);
     await click(s, "Sign in");
@@ -253,7 +253,7 @@ job("remote: workspaces persist across sessions", async ({ origin, tmp, site }) 
   const s = await b.open({ allow: [origin], workspaceId: "team-a" });
   const [f] = await b.listLeaseUploads(s.lease.leaseId);
   await s.goto(`${origin}/upload`);
-  await s.act({ op: "upload", target: "input[type=file]", files: [f!.path] }, { throwOnRefusal: true });
+  await s.act({ op: "upload", target: "input[type=file]", files: [f!.path] });
   await click(s, "Upload it");
   await until(() => site.posts("/uploaded").length, "post");
   has(site.posts("/uploaded")[0]!.body, "from workspace");

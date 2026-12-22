@@ -92,12 +92,14 @@ describe("local sessions (real Chrome)", () => {
     await using browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
     const session = await browser.open({ allow: [origin] });
     await session.goto(`${origin}/`, { waitUntil: "load" });
-    const failed = await session.run([{ op: "click", target: "#nonexistent-btn", timeoutMs: 80 }]);
+    const failed = await session.run([{ op: "click", target: "#nonexistent-btn", timeoutMs: 80 }], {
+      throwOnRefusal: false,
+    });
     expect(failed).toMatchObject({ ok: false, outcome: "action_failed", steps: [{ ok: false }] });
     const { tempDir } = await session.startRecording({ maxFrames: 4 });
     expect(existsSync(tempDir)).toBe(true);
     for (const pid of browser.liveTrackedPids) process.kill(pid, "SIGKILL");
-    const { receipt } = await session.goto(`${origin}/`);
+    const { receipt } = await session.goto(`${origin}/`, { throwOnRefusal: false });
     // Unknown, unless its end was noticed before anything was sent.
     expect(["action_unknown_after_dispatch", "action_failed"]).toContain(receipt.outcome);
     await session.close();
@@ -274,7 +276,7 @@ describe("local sessions (real Chrome)", () => {
     const refused = await session.goto("https://example.com").catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(EgressRefusedError);
     expect(refused).toMatchObject({ reason: "origin_not_allowed" });
-    expect((refused as Error).message).toContain('open({ allow: ["https://example.com"] })');
+    expect((refused as Error).message).toContain('open the session with allow: ["https://example.com", ...]');
     expect((refused as Error).message).toContain('allow: ["*"]');
   });
 

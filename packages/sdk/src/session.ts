@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
-import {
-  ActionRefusalError,
-  describeSessionCapabilities,
-  EgressRefusedError,
-  ignored,
-} from "@belljar/contracts";
+import { ActionRefusalError, describeSessionCapabilities, ignored } from "@belljar/contracts";
 import type * as Runtime from "@belljar/runtime";
 import { executeSandboxedScript, refusedActReceipt, refusedBatchReceipt } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
@@ -18,6 +13,7 @@ import {
 } from "./custody.ts";
 import { HookBus, refusalHookReason, withTarget } from "./hooks.ts";
 import * as NetworkInspection from "./network-inspection.ts";
+import { assertArrived, assertDone } from "./refusal.ts";
 import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-files.ts";
 import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
@@ -44,16 +40,6 @@ export interface SessionOrigin {
     options: Contracts.ForkSessionOptions,
   ): Promise<BrowserSession[]>;
   onClosed(session: BrowserSession): void;
-}
-
-function throwIfRefused<R extends { effect?: string; evidence?: { reason?: string } }>(
-  receipt: R,
-  detail: string | undefined,
-  isWanted = false,
-): R {
-  if (!isWanted || receipt.effect !== "refused") return receipt;
-  const reason = (receipt.evidence?.reason ?? "target_not_found") as Contracts.ActionRefusalReason;
-  throw new ActionRefusalError(reason, detail ?? `Action refused (${reason})`);
 }
 
 export class BrowserSession {
@@ -206,20 +192,23 @@ export class BrowserSession {
     if (step.op !== "goto")
       throw new ActionRefusalError("hook_denied", "beforeAction may only replace goto with another goto");
     const result = await on.goto(step.url, options);
-    const { outcome, refusalReason, detail } = result.receipt;
-    if (outcome !== "egress_refused") await this.#gate(undefined, undefined, audit);
-    else if (options?.throwOnRefusal !== false)
-      throw new EgressRefusedError(step.url, refusalReason ?? "origin_not_allowed", detail);
-    return result;
+    if (result.receipt.outcome !== "egress_refused") await this.#gate(undefined, undefined, audit);
+    return assertArrived(step.url, result, options);
   }
 
+  /** Takes one step. Throws when it was refused or failed; the error has the receipt. */
   async act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
     const receipt = await this.#acting(async () =>
       this.#custody.isHeld
-        ? refusedActReceipt(this.lease, step, "controller_busy", "an exclusive controller is attached")
-        : this.#act(step, { ...options, throwOnRefusal: false }),
+        ? refusedActReceipt(
+            this.lease,
+            step,
+            "controller_busy",
+            "An exclusive controller is attached; its release() gives control back",
+          )
+        : this.#act(step, { ...options }),
     );
-    return throwIfRefused(receipt, receipt.error, options?.throwOnRefusal);
+    return assertDone(receipt, [step], options);
   }
 
   /** An "accept the next dialog" from before ends with this action, even if it never got as far as the page. */
@@ -272,17 +261,21 @@ export class BrowserSession {
     return receipt;
   }
 
-  /** Several steps under one receipt. A `beforeAction` hook that denies one denies them all. */
+  /** Several steps under one receipt. Stops and throws at the first that was refused or failed. A `beforeAction` hook that denies one denies them all. */
   async run(
     steps: readonly Contracts.ActionStep[],
     options?: Contracts.BatchRunOptions,
   ): Promise<Contracts.BatchActionReceipt> {
     const receipt = await this.#acting(async () =>
       this.#custody.isHeld
-        ? refusedBatchReceipt(this.lease, "controller_busy", "an exclusive controller is attached")
-        : this.#run(steps, { ...options, throwOnRefusal: false }),
+        ? refusedBatchReceipt(
+            this.lease,
+            "controller_busy",
+            "An exclusive controller is attached; its release() gives control back",
+          )
+        : this.#run(steps, { ...options }),
     );
-    return throwIfRefused(receipt, receipt.detail, options?.throwOnRefusal);
+    return assertDone(receipt, steps, options);
   }
 
   async #run(
@@ -312,8 +305,7 @@ export class BrowserSession {
   ): Promise<Contracts.ScriptResult<T>> {
     await this.#ready();
     const page = {
-      goto: (url: string, given?: Contracts.NavigateOptions) =>
-        this.goto(url, { ...given, throwOnRefusal: false }),
+      goto: this.goto.bind(this),
       snapshot: this.snapshot.bind(this),
       act: this.act.bind(this),
       run: this.run.bind(this),

@@ -2,7 +2,7 @@
 // The one place a lease decides who may write: SDK automation, a raw CDP driver or a person in a live view.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { debuglog } from "node:util";
-import { ActionRefusalError, type IntervalSummary, type WriterKind } from "@belljar/contracts";
+import { ActionRefusalError, type IntervalSummary, PAUSED, type WriterKind } from "@belljar/contracts";
 
 export type { IntervalSummary, WriterKind };
 export interface Writer {
@@ -124,7 +124,7 @@ export class WriterGate {
       throw busy(`A ${this.#op.writer.kind} write is in flight`);
     if (!iv) {
       if (writer.kind === "automation") {
-        if (this.#paused) throw busy("Session is paused for handoff");
+        if (this.#paused) throw busy(PAUSED);
       } else if (writer.kind === "driver" && this.#paused) {
         throw busy("Session is paused for a person");
       }

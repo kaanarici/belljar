@@ -74,7 +74,7 @@ describe("Idempotent act() and run() execution", () => {
         // 3. Re-sending same idempotencyKey with a DIFFERENT payload refuses deterministically!
         const conflictAct = await session.act(
           { op: "fill", target: "#amount", value: "999" },
-          { idempotencyKey: "pay-click-1", settle: false },
+          { idempotencyKey: "pay-click-1", settle: false, throwOnRefusal: false },
         );
         expect(conflictAct.ok).toBe(false);
         expect(conflictAct.outcome).toBe("action_failed");

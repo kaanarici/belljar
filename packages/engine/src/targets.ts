@@ -112,7 +112,8 @@ export const holdNew = (...types: string[]) => ({
 });
 /** They belong to no tab, so only the browser itself can hold them. */
 const SHARED_WORKERS = ["shared_worker", "service_worker"];
-export const HOLD_SHARED_WORKERS = holdNew(...SHARED_WORKERS);
+/** Without `page`, a `window.open()` never returns, and its page hangs with it. */
+export const HOLD_SHARED_WORKERS = holdNew(...SHARED_WORKERS, "page");
 /** With an extension, also its background and its pages. */
 export const HOLD_EXTENSIONS = holdNew(...SHARED_WORKERS, "background_page", "page");
 const INSIDE_A_PAGE = holdNew("iframe", "worker", ...SHARED_WORKERS);
@@ -133,6 +134,7 @@ export class Targets {
   readonly #all = new Map<string, Target>();
   readonly #frames = new Map<string, Frame>();
   readonly #tabListeners = new Set<() => void>();
+  readonly #openListeners = new Set<(tab: { targetId: string; openerId?: string }) => void>();
   /** Targets that are being told the rules. */
   readonly #admissions = new Set<Promise<unknown>>();
   #frameCount = 0;
@@ -177,6 +179,12 @@ export class Targets {
   onSwitch(listener: () => void): () => void {
     this.#tabListeners.add(listener);
     return () => this.#tabListeners.delete(listener);
+  }
+
+  /** Calls back when a page opens a tab. The tab stays behind the one in front. */
+  onOpen(listener: (tab: { targetId: string; openerId?: string }) => void): () => void {
+    this.#openListeners.add(listener);
+    return () => this.#openListeners.delete(listener);
   }
 
   #send<T extends object = Params>(target: Target, method: string, params?: object): Promise<T> {
@@ -294,6 +302,7 @@ export class Targets {
     // One of our own tabs: `switchTab` attaches those itself, so let it run and leave.
     if (target.type === "page" && isOurs && !info.url.startsWith("chrome-extension://")) {
       if (!isWaiting) return;
+      for (const listener of this.#openListeners) listener(info);
       await this.#resume(target);
       const { sessionId } = target;
       return void (await this.cdp
@@ -365,7 +374,7 @@ export class Targets {
 
   #describe({ targetId, url, title, openerId }: TargetInfo): Contracts.TabInfo {
     const active = targetId === this.active.id;
-    return defined({ targetId, url: redactUrl(url), title, active, openerId });
+    return defined({ targetId, url: url && redactUrl(url), title, active, openerId });
   }
 
   async list(): Promise<Contracts.TabInfo[]> {

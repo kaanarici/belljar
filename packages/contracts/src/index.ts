@@ -34,6 +34,8 @@ export * from "./server-options.ts";
 export * from "./session-capabilities.ts";
 export * from "./session-state.ts";
 export * from "./shape.ts";
+export * from "./snapshot-find.ts";
+export * from "./step-fields.ts";
 export * from "./traces.ts";
 export * from "./turns.ts";
 export * from "./types.ts";

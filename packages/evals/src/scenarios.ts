@@ -52,6 +52,9 @@ const evaluate = async (session: BrowserSession, fn: string) => (await session.a
 const refused = (reason: string) => (error: { reason?: string; code?: string }) =>
   error.reason === reason || error.code === reason;
 
+/** For steps that are to be refused: their receipts say why. */
+const quietly = { throwOnRefusal: false } as const;
+
 const shadowDom: Scenario = ({ visit }) =>
   visit("/shadow", async (session) => {
     const page = await session.snapshot();
@@ -445,7 +448,10 @@ const rerenderReceipts: Scenario = ({ visit }) =>
   visit("/rerender-reliability", async (session) => {
     let page = await session.snapshot();
     const click = (name: string, role = "button") =>
-      session.act({ op: "click", target: find(page, named(role, name)).ref, snapshotId: page.snapshotId });
+      session.act(
+        { op: "click", target: find(page, named(role, name)).ref, snapshotId: page.snapshotId },
+        quietly,
+      );
     const first = page;
 
     // The required field is empty, so the browser blocks the submit and nothing may be claimed.
@@ -465,7 +471,7 @@ const rerenderReceipts: Scenario = ({ visit }) =>
 
     page = await session.snapshot({ diff: false });
     const target = find(first, named("button", "Save Profile")).ref;
-    const stale = await session.act({ op: "click", target, snapshotId: first.snapshotId });
+    const stale = await session.act({ op: "click", target, snapshotId: first.snapshotId }, quietly);
     assert.equal(stale.evidence.reason, "stale_snapshot");
     await click("Spawn Duplicate Button");
     assert.equal((await click("Save Profile")).evidence.reason, "ambiguous_ref");
@@ -479,11 +485,10 @@ const diffAndOcclusion: Scenario = ({ visit }) =>
   visit("/diff-and-overlay", async (session) => {
     const full = await session.snapshot();
     const click = (name: string) =>
-      session.act({
-        op: "click",
-        target: find(full, named("button", name)).ref,
-        snapshotId: full.snapshotId,
-      });
+      session.act(
+        { op: "click", target: find(full, named("button", name)).ref, snapshotId: full.snapshotId },
+        quietly,
+      );
     assert.equal((await click("Upgrade Plan")).evidence.reason, "target_occluded");
     assert.equal(await text(session, "#upgrade-status"), "idle");
     assert.equal((await click("Accept Cookies")).effect, "confirmed");
@@ -522,12 +527,13 @@ const webMcpAndYield: Scenario = ({ visit }) =>
 
     const click = { op: "click", target: "#handoff-target-btn" } as const;
     const move = { type: "move", x: 120, y: 120 };
-    const reasonOf = async (options = {}) => (await session.act(click, options)).evidence.reason;
+    const reasonOf = async (options = {}) =>
+      (await session.act(click, { ...options, ...quietly })).evidence.reason;
     await session.act({ op: "click", target: "#handoff-arm-btn" });
     const live = await session.openLiveView({ mode: "interactive" });
     try {
       // While the agent acts, the person waits; once the person has touched the page, the agent waits.
-      const acting = session.act({ ...click, timeoutMs: 120 });
+      const acting = session.act({ ...click, timeoutMs: 120 }, quietly);
       await new Promise((resolve) => setTimeout(resolve, 25));
       assert.equal((await post(live.inputUrl, live.token, move)).status, 409);
       assert.equal((await acting).evidence.reason, "target_disabled");

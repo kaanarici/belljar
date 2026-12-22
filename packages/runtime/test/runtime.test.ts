@@ -1200,7 +1200,7 @@ describe("packages/runtime pure primitives", () => {
           { op: "fill", target: inputRejectRef!, value: "rejected-val" },
           { snapshotId: rebindSnap.snapshotId },
         );
-        expect(rejectFill.effect).toBe("suspected_noop");
+        expect(rejectFill).toMatchObject({ ok: false, effect: "refused", outcome: "action_failed" });
         expect(rejectFill.evidence.valueReadback).toBe("");
 
         // 4B. Strict same-frame negative control: removing main-doc input MUST NOT bind to iframe's same-name combobox!

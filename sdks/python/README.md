@@ -17,13 +17,16 @@ For local sessions, make sure the compiled `belljar` binary is on `PATH` (or pas
 from belljar import ProfileOptions, create_browser
 
 with create_browser() as browser:
-    with browser.open(allow=["https://example.com"]) as session:
-        session.goto("https://example.com")
+    with browser.open(allow=["https://news.ycombinator.com"]) as session:
+        session.goto("https://news.ycombinator.com")
         snap = session.snapshot(include_provenance=True)
         print(snap["tree"])
 
+        # A step names its target as the page does. It raises when it was refused or failed.
+        session.act({"op": "click", "target": {"role": "link", "name": "More"}})
+
         # Tabs and screenshots
-        tab2 = session.open_tab("https://example.com/about")
+        tab2 = session.open_tab("https://news.ycombinator.com/newest")
         print(len(session.list_tabs()))
         shot = session.screenshot()
         print(shot.format, shot.bytes, shot.sha256)
@@ -34,6 +37,8 @@ with create_browser() as browser:
         initial = session.watch_poll(after=0, wait_ms=0)
         print(initial["cursor"], len(initial["events"]))
 ```
+
+`goto()` and `act()` raise `ActionRefusalError`, or its subclass `EgressRefusedError` for a site the session may not reach. The message says what to do next, `error.reason` is a code and `error.receipt` is the receipt. A step that may have worked does not raise: its receipt has the `effect` `unverifiable` or `suspected_noop`. A loop that hands every receipt to a model passes `options={"throwOnRefusal": False}`. A click that opens a tab names it: `session.switch_tab(receipt["openedTab"]["targetId"])`.
 
 For an explicit daemon or routed fleet endpoint (with profiles, files, handoff, live view, and CDP grants):
 

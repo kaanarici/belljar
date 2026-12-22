@@ -3,6 +3,7 @@
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
 import {
+  type AdviceWords,
   canonicalWireJson,
   formatGenerationEtag,
   HTTP_V1_ROUTES,
@@ -21,12 +22,13 @@ import {
 import {
   type Answer,
   CliError,
-  EXIT_REFUSED,
   EXIT_STALE,
   EXIT_UNKNOWN,
   endOf,
+  FLAGS,
   type Flags,
   type Options,
+  refusal,
 } from "./command.ts";
 import { LocalDaemon, remoteServer } from "./local-daemon.ts";
 import type { SavedSession, SavedSessions } from "./saved-sessions.ts";
@@ -51,23 +53,37 @@ export interface Durable {
 export const refusalOf = (error: RemoteHttpError) =>
   new CliError(error.code, error.message, endOf(error, error.code).exitCode);
 
+/** A session that is open keeps its allow list, so another site needs another session. */
+export const IN_BROWSE: AdviceWords = {
+  ...FLAGS,
+  allow: (origin) =>
+    `Allow it when you open a session: belljar browse open <url> --allow ${origin} --replace (with an --allow for each other site)`,
+};
+
 /** Throws unless the page came. */
 export function assertArrived(url: string, { receipt }: Contracts.NavigateResult): void {
-  const { outcome, detail } = receipt;
-  if (outcome === "egress_refused") {
-    const why = detail ?? `Navigation to ${url} refused by egress policy`;
-    throw new CliError(outcome, why, EXIT_REFUSED);
-  }
+  const { outcome, detail, refusalReason: reason = outcome } = receipt;
+  if (outcome === "egress_refused")
+    throw refusal({ reason, detail: detail ?? `${url} was refused`, url }, IN_BROWSE);
   if (outcome !== "ok")
     throw new CliError("navigation_failed", detail ?? `Navigation to ${url} failed (${outcome})`);
 }
 
 export function savedSession(name: string, saved: SavedSessions): SavedSession {
-  const { session } = saved.read(name);
+  const { session, isLost } = saved.read(name);
   if (session) return session;
+  if (isLost) throw lostWithServer(name);
   const hint = `Run "belljar browse open <url>" first.`;
   throw new CliError("no_active_session", `No active session "${name}". ${hint}`, EXIT_STALE);
 }
+
+/** Its browser belonged to a server that is not there any more. */
+const lostWithServer = (name: string) =>
+  new CliError(
+    "session_lost",
+    `Session "${name}" ended because its server stopped. Open a new one with "belljar browse open <url>".`,
+    EXIT_STALE,
+  );
 
 export class OpenSession {
   readonly server: RemoteServer;
@@ -133,8 +149,10 @@ export class OpenSession {
           ? new CliError("action_unknown_after_dispatch", messageOf(error), EXIT_UNKNOWN)
           : new CliError("op_failed", messageOf(error));
       const { code, status } = error;
-      if (status === 410 || code === "lease_expired" || code === "lease_lost") saved.forget(name);
-      throw refusalOf(error);
+      // Another server than the one it was opened on does not know it.
+      const isLost = [401, 404].includes(status) && state.isLocal && this.server.origin !== state.endpoint;
+      if (isLost || status === 410 || code === "lease_expired" || code === "lease_lost") saved.forget(name);
+      throw isLost ? lostWithServer(name) : refusalOf(error);
     }
   }
 
@@ -150,8 +168,11 @@ export class OpenSession {
       expectedHumanInteractionSeq: humanInteractionSeq,
       expectedTurn: turn,
     };
-    const given = { ...since, throwOnRefusal: false, ...options };
-    const { value } = await this.call("act", { step, options: given }, { isChange: true, durable });
+    const { value } = await this.call(
+      "act",
+      { step, options: { ...since, ...options } },
+      { isChange: true, durable },
+    );
     // What was typed is not repeated.
     return redactActReceipt(value);
   }

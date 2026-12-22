@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from ._generated import CatalogClient
 from .errors import BelljarHttpError
+from .refusals import ActionRefusalError, assert_arrived, assert_done
 from .transport import (
     DEFAULT_MAX_DOWNLOAD_BYTES,
     HttpClient,
@@ -117,6 +118,10 @@ def _ws_origin_from_http(http_origin: str) -> str:
     return f"{ws_scheme}://{parsed.netloc}"
 
 
+def _throws(options: dict[str, Any] | None) -> bool:
+    return (options or {}).get("throwOnRefusal", True) is not False
+
+
 class BrowserSession:
     def __init__(
         self,
@@ -144,16 +149,30 @@ class BrowserSession:
         self.close()
 
     def goto(self, url: str, *, options: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Goes to a page. Raises when it did not load, or when the session may not reach it."""
         args: dict[str, Any] = {"url": url}
         if options:
             args["options"] = options
-        return self.transport.call_op("goto", args, idempotency_key=str(uuid.uuid4()))
+        try:
+            result = self.transport.call_op("goto", args, idempotency_key=str(uuid.uuid4()))
+        except BelljarHttpError as exc:
+            kind, _, reason = (exc.reason or "").partition(":")
+            if kind != "action_refused":
+                raise
+            raise ActionRefusalError(reason, f"{url} was not opened ({reason})", {}) from exc
+        return assert_arrived(result, url) if _throws(options) else result
 
     def act(self, step: dict[str, Any], *, options: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Takes one step, such as ``{"op": "click", "target": {"role": "button", "name": "Send"}}``.
+
+        Raises ``ActionRefusalError`` when it was refused or failed. A step that may have worked returns a receipt
+        that says so. A loop that hands every receipt to a model passes ``options={"throwOnRefusal": False}``.
+        """
         args: dict[str, Any] = {"step": step}
         if options:
             args["options"] = options
-        return self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()))
+        receipt = self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()))
+        return assert_done(receipt, step) if _throws(options) else receipt
 
     def snapshot(self, **kwargs: Any) -> dict[str, Any]:
         return self.catalog.snapshot(**kwargs)
