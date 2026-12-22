@@ -310,7 +310,7 @@ export class BrowserSession {
     code: string,
     options?: Contracts.ScriptOptions,
   ): Promise<Contracts.ScriptResult<T>> {
-    const { capability } = await this.#ready();
+    await this.#ready();
     const page = {
       goto: (url: string, given?: Contracts.NavigateOptions) =>
         this.goto(url, { ...given, throwOnRefusal: false }),
@@ -319,7 +319,7 @@ export class BrowserSession {
       run: this.run.bind(this),
       detectHandoff: () => this.detectHandoff(),
     };
-    return executeSandboxedScript<T>(page, code, { ...options, capability });
+    return executeSandboxedScript<T>(page, code, options);
   }
 
   async snapshot(

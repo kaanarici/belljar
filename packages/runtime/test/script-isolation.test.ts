@@ -8,9 +8,9 @@ import type {
   NavigateOptions,
   NavigateResult,
 } from "@belljar/contracts";
-import { executeSandboxedScript, type ScriptRuntimeTarget } from "../src/script.ts";
+import { executeSandboxedScript, type ScriptPage } from "../src/script.ts";
 
-function makeBaseRuntime(overrides: Partial<ScriptRuntimeTarget> = {}): ScriptRuntimeTarget {
+function makeBaseRuntime(overrides: Partial<ScriptPage> = {}): ScriptPage {
   return {
     goto: async () => {
       throw new Error("unexpected goto");

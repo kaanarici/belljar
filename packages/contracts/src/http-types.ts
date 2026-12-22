@@ -32,13 +32,6 @@ export const WIRE_LIMITS = {
   MIN_TTL_MS: 1_000,
   MAX_TTL_MS: 30 * 60_000,
   DEFAULT_DEDUP_HORIZON_MS: 24 * 60 * 60_000,
-  SCRIPT_MAX_CODE_BYTES: 256 * 1024,
-  SCRIPT_DEFAULT_TIMEOUT_MS: 15_000,
-  SCRIPT_MAX_TIMEOUT_MS: 30_000,
-  SCRIPT_DEFAULT_MAX_OPS: 50,
-  SCRIPT_MAX_OPS: 100,
-  SCRIPT_MAX_LOGS: 100,
-  SCRIPT_MAX_RESULT_BYTES: 256 * 1024,
   /** One streamed `application/octet-stream` upload (daemon, FleetRouter, SDK, CLI and MCP). */
   MAX_UPLOAD_BYTES: 100 * 1024 * 1024,
   /** One JSON `{ filename, contentBase64 }` upload, before base64. */

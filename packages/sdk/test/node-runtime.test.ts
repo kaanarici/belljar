@@ -25,6 +25,20 @@ try {
   out.local = { transport: s.capabilities().transport, rawCdp, playwrightMode, liveView };
   out.localOpen = await s.openCdpEndpoint().then(() => "opened", (e) => e.message);
   out.localLive = await s.openLiveView().then((v) => v.close().then(() => "opened"), (e) => e.message);
+  const script = async (code, options) => {
+    const { ok, value, errorCode } = await s.script(code, options);
+    return ok ? value : errorCode;
+  };
+  out.scripts = [
+    await script("return (await page.snapshot()).tree.length > 0"),
+    await script("return process.env"),
+    await script('return this.constructor.constructor("return process")()'),
+    await script('return page.goto.constructor.constructor("return process")()'),
+    await script('return (await import("node:fs")).readdirSync("/")'),
+    await script('return (await import/**/("node:fs")).readdirSync("/")'),
+    await script("while (true) {}", { timeoutMs: 100 }),
+    await script("await page.sleep(1); while (true) {}", { timeoutMs: 100 }),
+  ];
   await s.close();
 } finally {
   await local.close();
@@ -81,6 +95,8 @@ describe.skipIf(nodeMajor < 24)("Node.js 24 host (built SDK, real Chrome)", () =
     });
     expect(out.localOpen).toContain("openCdpEndpoint() needs the Bun runtime");
     expect(out.localLive).toBe("opened");
+    const refused = "sandbox_violation";
+    expect(out.scripts).toEqual([true, ...Array(5).fill(refused), "timeout", "timeout"]);
     expect(out.remote).toEqual({
       transport: "remote",
       rawCdp: { supported: true },

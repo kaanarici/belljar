@@ -36,7 +36,6 @@ import { captureProfile, restoreProfile } from "./page-state.ts";
 import { prepareReceiptEvidence, type ReceiptSigning, signPreparedReceiptEvidence } from "./receipts.ts";
 import { Recorder, type RecordingVideoExportOptions } from "./recorder.ts";
 import { redactSecrets } from "./redaction.ts";
-import { executeSandboxedScript } from "./script.ts";
 import * as SessionFiles from "./session-files.ts";
 import { captureSnapshot, describeSource, SnapshotTracker, scanSnapshot } from "./snapshot.ts";
 import {
@@ -507,10 +506,6 @@ export class RuntimeSession {
     const taken = isNext ? slot.taken : undefined;
     const page = taken && (await this.#look(wanted, taken).catch(ignored("session: snapshot")));
     return page ?? (await this.#look(wanted).catch(ignored("session: snapshot")));
-  }
-
-  script<T = unknown>(code: string, options?: Contracts.ScriptOptions): Promise<Contracts.ScriptResult<T>> {
-    return executeSandboxedScript<T>(this, code, { ...options, capability: this.control.capability });
   }
 
   // Recording what happens
