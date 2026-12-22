@@ -208,7 +208,11 @@ test("server: after a no, neither a second client nor the person's earlier retur
       const decision = await session.withHumanControl(async ({ url }) => {
         const person = await openReviewLink(url);
         expect(await person.send({ type: "type", text: presses ? "b" : "a" })).toBe(200);
-        if (presses) await pressReturnControl(url);
+        if (presses) {
+          await pressReturnControl(url);
+          // Another client goes ahead on the person's return before the app has answered.
+          await (await other.attachSession(session.lease.leaseId)).handoff().resume();
+        }
         person.leave();
         return "cancel";
       });

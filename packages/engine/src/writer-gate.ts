@@ -181,11 +181,15 @@ export class WriterGate {
     this.#emit();
   }
 
-  /** The review ended without approval. This outranks a return the person already gave. */
+  /**
+   * The review ended without approval. This outranks a return the person already gave, even one somebody has
+   * resumed on, and revokes the person's link: input it still has in flight stops before the wire.
+   */
   declineReview(): void {
-    if (this.#review === "none") return;
+    if (!this.#paused) throw busy("Only a paused session can be declined");
     this.#review = "declined";
     this.#emit();
+    if (this.#interval?.writer.kind === "human") this.revoke(this.#interval.writer.id);
   }
 
   /** The person hands control back, whether or not they touched the page. */

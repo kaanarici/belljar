@@ -101,10 +101,28 @@ test("a no outranks a return, and nobody writes or approves until the next revie
   write(gate, AUTOMATION);
 });
 
-test("declining without a review changes nothing", () => {
-  const gate = new WriterGate();
-  gate.pause();
+test("a no stops input already in flight, and a later review does not revive it", () => {
+  const gate = underReview();
+  let closed = 0;
+  gate.addChannel(first.id, () => closed++);
+  using ticket = gate.enter(first);
+  ticket.wrote();
+  expect(ticket.live()).toBe(true);
   gate.declineReview();
+  expect(ticket.live()).toBe(false);
+  expect(closed).toBe(1);
+  gate.requireReview();
+  expect(ticket.live()).toBe(false);
+  expect(() => gate.enter(first)).toThrow(busy);
+});
+
+test("a no locks the session even when someone resumed on the person's return first", () => {
+  const gate = underReview();
+  gate.returnControl(first.id);
   gate.takeBack();
   write(gate, AUTOMATION);
+  gate.pause();
+  gate.declineReview();
+  expect(() => gate.takeBack()).toThrow(busy);
+  expect(() => gate.enter(AUTOMATION)).toThrow(busy);
 });
