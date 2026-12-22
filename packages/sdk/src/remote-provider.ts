@@ -19,6 +19,7 @@ import {
   wireJsonReplacer,
 } from "@belljar/contracts";
 import { isLoopbackIp } from "@belljar/engine";
+import { settleCreate } from "./create-retry.ts";
 import * as GraduatedReads from "./graduated-reads.ts";
 import { RemoteArtifactsClient } from "./remote-artifacts.ts";
 import * as RemoteControl from "./remote-control.ts";
@@ -58,6 +59,9 @@ export function validateRemoteEndpointUrl(rawEndpoint: string, allowInsecureLoop
     `Remote endpoint must use HTTPS for non-loopback origins (received ${parsed.protocol}//${parsed.host})`,
   );
 }
+
+/** For requests that are not about one lease. */
+const NO_LEASE = { leaseId: "", generation: 0 };
 
 function mapWireErrorToDomain(
   leaseId: string,
@@ -100,7 +104,7 @@ function mapWireErrorToDomain(
 
 export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedReads.GraduatedReadClient {
   readonly webhooks = new RemoteWebhooks((path, method, body) =>
-    this.requestJson(path, { method, body, bearer: this.apiKey }, { leaseId: "", generation: 0 }),
+    this.requestJson(path, { method, body, bearer: this.apiKey }, NO_LEASE),
   );
   readonly baseOrigin: string;
   readonly #reads: GraduatedReads.RemoteGraduatedReads;
@@ -178,6 +182,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     path: string,
     init: { method: string; bearer: string; headers?: Record<string, string>; body?: unknown },
     leaseContext: { leaseId: string; generation: number },
+    signal?: AbortSignal,
   ): Promise<{ status: number; data: T; headers: Headers }> {
     const headers: Record<string, string> = {
       authorization: `Bearer ${init.bearer}`,
@@ -189,8 +194,8 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       headers,
       redirect: "error",
       ...(init.body !== undefined ? { body: JSON.stringify(init.body, wireJsonReplacer) } : {}),
+      ...(signal ? { signal } : {}),
     });
-
     if (res.status === 204) return { status: 204, data: undefined as T, headers: res.headers };
     const rawText = await res.text();
     let parsed: unknown = null;
@@ -245,15 +250,11 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     };
 
     try {
-      const { data } = await this.requestJson<Contracts.CreateReply>(
-        `${HTTP_V1_ROUTES.leases}?waitMs=1000`,
-        {
-          method: "POST",
-          bearer: this.apiKey,
-          headers: { "idempotency-key": requestId },
-          body: payload,
-        },
-        { leaseId: "", generation: 0 },
+      const headers = { "idempotency-key": requestId };
+      const create = { method: "POST", bearer: this.apiKey, headers, body: payload };
+      const path = `${HTTP_V1_ROUTES.leases}?waitMs=1000`;
+      const { data } = await settleCreate((signal) =>
+        this.requestJson<Contracts.CreateReply>(path, create, NO_LEASE, signal),
       );
 
       this.tracked.set(data.acquired.leaseId, {
@@ -287,7 +288,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     const { data } = await this.requestJson<Contracts.ListLeasesReplyV1>(
       path,
       { method: "GET", bearer: this.apiKey },
-      { leaseId: "", generation: 0 },
+      NO_LEASE,
     );
     return data.leases;
   }

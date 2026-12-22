@@ -343,9 +343,11 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     if (!acquired.ok) throw new LeaseRefusedError(acquired);
     let ready: Contracts.ReadyResult;
     try {
+      if (this.closed) throw browserClosed(); // Ends the lease below instead of handing it out.
       ready = await this.provider.ready(acquired);
     } catch (error) {
-      await this.provider.end(acquired.leaseId, acquired.generation, "engine_crash").catch(() => {});
+      const reason = this.closed ? "pool_shutdown" : "engine_crash";
+      await this.provider.end(acquired.leaseId, acquired.generation, reason).catch(() => {});
       throw error;
     }
     return this.#adopt(ready, spec, origin, extras);
