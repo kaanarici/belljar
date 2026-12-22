@@ -369,7 +369,7 @@ describe("the router itself", () => {
     expect(refusal(await create())).toEqual([429, "capacity_refused", "no_eligible_nodes"]);
     const back = new Daemon({ port, ...daemonOptions });
     await router.nodes.poll();
-    expect((await at("/readyz")).status).toBe(200);
+    expect((await at("/readyz")).body).toEqual({ ok: true, state: "healthy" });
     expect((await create()).status).toBeLessThan(300);
     await back.server.close();
     await router.nodes.poll();
@@ -387,7 +387,8 @@ describe("the router itself", () => {
     ]);
     expect((await fleet.ask("/v1/admin/drain", "POST", { token: "admin-token" })).status).toBe(202);
     expect(refusal(await fleet.create())).toEqual([429, "capacity_refused", "host_draining"]);
-    expect((await fleet.ask("/readyz")).status).toBe(503);
+    const { status, body } = await fleet.ask("/readyz");
+    expect([status, body.ok, body.state]).toEqual([503, false, "draining"]);
     expect((await fleet.ask("/v1/health")).body).toEqual({ state: "draining" });
     expect((await fleet.ask(session.at)).status).toBe(200);
     const { body } = await fleet.ask("/metrics");

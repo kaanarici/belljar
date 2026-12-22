@@ -405,9 +405,10 @@ export function startRouter(options: RouterOptions): RouterServer {
         return jsonReply(200, { ok: true }, requestId);
       case "GET /readyz": {
         const reason = await whyNotReady();
+        const state = isDraining ? "draining" : reason ? "not_ready" : "healthy";
         return reason
-          ? errorReply(unavailable(reason), requestId, { ok: false })
-          : jsonReply(200, { ok: true }, requestId);
+          ? errorReply(unavailable(reason), requestId, { ok: false, state })
+          : jsonReply(200, { ok: true, state }, requestId);
       }
       case "GET /v1/health": {
         const reason = await whyNotReady();
