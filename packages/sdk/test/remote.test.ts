@@ -7,7 +7,7 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isProcessAlive } from "@belljar/contracts";
+import { formatGenerationEtag, isProcessAlive } from "@belljar/contracts";
 import { Daemon } from "../../daemon/test/harness.ts";
 import {
   type BrowserSession,
@@ -228,8 +228,7 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
     await using server = new Daemon({ backend: undefined, local, encryptionKey: new Uint8Array(32).fill(7) });
     const { browser } = connect(server);
     try {
-      const saver = await server.open({ egress: { allowLoopbackOrigins: [origin] } });
-      const session = await browser.attachSession(saver.leaseId);
+      const session = await browser.open({ allow: [origin] });
       await session.goto(`${origin}/login`);
       const click = { op: "click", target: "button" } as const;
       const clicks = async () => (await session.tabs())[0]?.title;
@@ -237,7 +236,15 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
       await expect(cancelled).rejects.toMatchObject({ code: "aborted", message: "action_aborted" });
       expect((await session.act(click)).ok).toBe(true);
       expect(await clicks()).toBe("1");
-      const saved = await saver.ask("/profile/save", "POST", { body: { profileId: "work" } });
+      const at = `/v1/leases/${session.lease.leaseId}`;
+      const { owner } = (await server.ask(`${at}?include=owner`)).body;
+      const attach = { op: "attach", capability: "full" };
+      const headers = { "if-match": formatGenerationEtag(session.lease.generation) };
+      const { grant } = (
+        await server.ask(`${at}/control`, "POST", { token: owner.token, headers, body: attach })
+      ).body;
+      const body = { profileId: "work" };
+      const saved = await server.ask(`${at}/profile/save`, "POST", { token: grant.token, headers, body });
       expect(saved.status).toBe(200);
       await session.close();
       const next = await browser.open({ allow: [origin], profile: { profileId: "work" } });
