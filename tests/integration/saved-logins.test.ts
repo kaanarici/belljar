@@ -30,7 +30,7 @@ const site = Bun.serve({
     cookies.push(cookie);
     const headers = { "content-type": "text/html" };
     return new Response("<h1>Account</h1>", {
-      headers: cookie ? headers : { ...headers, "set-cookie": "login=ada; Max-Age=3600; HttpOnly" },
+      headers: cookie ? headers : { ...headers, "set-cookie": "login=ada-lovelace; Max-Age=3600; HttpOnly" },
     });
   },
 });
@@ -112,19 +112,19 @@ test("the Python README example saves a login that later sessions and restarted 
     // Starting a server writes nothing: the folder and its key appear with the first saved login.
     expect(existsSync(profiles)).toBe(false);
     await run(["python3", "-c", example("python", "python", server.url)]);
-    expect(cookies).toEqual(["", "login=ada"]);
+    expect(cookies).toEqual(["", "login=ada-lovelace"]);
   }
   const files = readdirSync(profiles);
   expect(files).toContain("master.key");
   expect(statSync(profiles).mode & 0o777).toBe(0o700);
   for (const file of files) {
     expect([file, statSync(join(profiles, file)).mode & 0o777]).toEqual([file, 0o600]);
-    expect(readFileSync(join(profiles, file), "utf8")).not.toContain("ada");
+    expect(readFileSync(join(profiles, file), "utf8")).not.toContain("ada-lovelace");
   }
   // Another server on the same host, whose sessions run in helpers that each open the folder themselves.
   await using server = await start(["--owner-dir", join(root, "o")]);
   await run(["python3", "-c", reopen(server.url)]);
-  expect(cookies.at(-1)).toBe("login=ada");
+  expect(cookies.at(-1)).toBe("login=ada-lovelace");
 }, 90_000);
 
 test("the Go README example saves and reopens a login", async () => {
@@ -135,7 +135,7 @@ test("the Go README example saves and reopens a login", async () => {
     `package main\n\nimport (\n\t"context"\n\t"fmt"\n\t"log"\n\n\t"github.com/kaanarici/belljar/sdks/go"\n)\n\nfunc main() {\nctx := context.Background()\n${example("go", "go", server.url)}}\n`,
   );
   await run(["go", "run", "."], join(root, "go"));
-  expect(cookies).toEqual(["", "login=ada"]);
+  expect(cookies).toEqual(["", "login=ada-lovelace"]);
 }, 90_000);
 
 test("a server that also takes a router keeps logins, and nodes that share a folder share them", async () => {
@@ -145,7 +145,7 @@ test("a server that also takes a router keeps logins, and nodes that share a fol
   await run(["python3", "-c", example("python", "python", one.url)]);
   await using two = await start(shared, router);
   await run(["python3", "-c", reopen(two.url)]);
-  expect(cookies.at(-1)).toBe("login=ada");
+  expect(cookies.at(-1)).toBe("login=ada-lovelace");
 }, 90_000);
 
 test("a key or a lock that is not right is named to the caller and the operator, and costs nothing saved", async () => {
