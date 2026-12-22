@@ -4,8 +4,11 @@ import net from "node:net";
 import type { EgressPolicy } from "@belljar/contracts";
 import { formatAuthorityHost, isLoopbackIp, isPrivateOrReservedIp, parseIpv6Bytes } from "./ip.ts";
 
-const REDACTED_HEADER_PATTERN =
-  /^(?:authorization|proxy-authorization|cookie|set-cookie)$|(?:token|secret|api[-_]?key|key|session|password|passwd|credential)/i;
+const CREDENTIAL_HEADER =
+  /^(?:cookie|set-cookie)$|(?:token|secret|key|session|password|passwd|credential|auth(?!ors?(?![a-z]))|csrf|xsrf|jwt|bearer|signature)/i;
+
+/** The one rule for which header values never leave Belljar: receipts, captured requests, exports, recordings. */
+export const isCredentialHeader = (name: string): boolean => CREDENTIAL_HEADER.test(name);
 
 const URL_BEARING_HEADER_NAMES = new Set(["location", "referer", "referrer"]);
 
@@ -19,7 +22,7 @@ export function redactHeaders(
   for (const [rawKey, rawValue] of Object.entries(headers)) {
     if (rawValue === undefined) continue;
     const key = rawKey.toLowerCase();
-    if (REDACTED_HEADER_PATTERN.test(key)) {
+    if (isCredentialHeader(key)) {
       out[key] = "[REDACTED]";
       continue;
     }

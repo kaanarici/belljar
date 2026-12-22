@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { ChromeDisplayMode, ChromeGraphicsMode, RenderProfile } from "@belljar/contracts";
@@ -12,6 +11,7 @@ import {
 } from "./chrome-args-policy.ts";
 import * as ChromeBinary from "./chrome-binary.ts";
 import { buildPersonaUserAgent, buildScreenInfoArg } from "./chrome-identity-args.ts";
+import { createProfileDir, sweepOrphanedProfilesOnce } from "./profile-dirs.ts";
 
 export { assertSafeChromeExtraArgs, ChromeArgRejectedError };
 
@@ -304,7 +304,8 @@ function prepareChromeLaunch(
 
 export function launchChromeProcess(options: LaunchChromeOptions): LaunchedChrome {
   const executablePath = ChromeBinary.detectChromeExecutable(options.executablePath);
-  const userDataDir = mkdtempSync(join(tmpdir(), "belljar-chrome-"));
+  sweepOrphanedProfilesOnce();
+  const userDataDir = createProfileDir();
   let chromeArgs: string[];
   let env: NodeJS.ProcessEnv;
   try {

@@ -38,6 +38,7 @@ export {
   type EgressDecision,
   evaluateTargetPolicy,
   hostMatchesPattern,
+  isCredentialHeader,
   type ParsedTarget,
   parseConnectAuthority,
   parseTargetUrl,
