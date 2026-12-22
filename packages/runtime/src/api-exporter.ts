@@ -6,7 +6,7 @@ import type * as Contracts from "@belljar/contracts";
 import { EgressRefusedError } from "@belljar/contracts";
 import { parseTargetUrl, redactUrl } from "@belljar/engine";
 import { resolveAndValidateTarget } from "@belljar/engine/internal";
-import { buildSafeReplayHeaders, inferJsonSchema, mergeSchemas, templatizePathname } from "./api-schema.ts";
+import { inferJsonSchema, mergeSchemas, splitReplayHeaders, templatizePathname } from "./api-schema.ts";
 
 export { inferJsonSchema, templatizePathname } from "./api-schema.ts";
 
@@ -30,7 +30,7 @@ export function exportApiSpec(
       authRequired: boolean;
       statusCodes: Set<number>;
       sampleCount: number;
-      replayHeaders: Record<string, string>;
+      requestHeaders: Record<string, string>[];
     }
   >();
 
@@ -59,10 +59,11 @@ export function exportApiSpec(
         authRequired: ex.authRequired,
         statusCodes: new Set([ex.status]),
         sampleCount: 1,
-        replayHeaders: buildSafeReplayHeaders(ex.requestHeaders),
+        requestHeaders: [ex.requestHeaders],
       });
     } else {
       existing.sampleCount += 1;
+      existing.requestHeaders.push(ex.requestHeaders);
       existing.statusCodes.add(ex.status);
       existing.authRequired = existing.authRequired || ex.authRequired;
       existing.responseSchema = mergeSchemas(existing.responseSchema, respSchema);
@@ -94,7 +95,7 @@ export function exportApiSpec(
       authRequired: g.authRequired,
       statusCodes: [...g.statusCodes].sort((a, b) => a - b),
       sampleCount: g.sampleCount,
-      replayHeaders: g.replayHeaders,
+      ...splitReplayHeaders(g.requestHeaders),
     });
   }
 
