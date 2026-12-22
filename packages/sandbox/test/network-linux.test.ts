@@ -170,12 +170,15 @@ test.if(isRoot)(
     writeFileSync(file, rules);
     await sh(`nft -f ${file}`);
     try {
-      const before = await sh("nft list table ip filter");
+      // What passes on this host meanwhile is counted, too.
+      const own = async () =>
+        (await sh("nft list table ip filter")).replace(/counter packets \d+ bytes \d+/g, "counter");
+      const before = await own();
       const { card, get } = await machine();
       await card.open({ allowPublicInternet: true });
       expect(await get("http://site.test/")).toStartWith("site for");
       await card.close();
-      expect(await sh("nft list table ip filter")).toBe(before);
+      expect(await own()).toBe(before);
     } finally {
       await sh("nft delete table ip filter");
     }
