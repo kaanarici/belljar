@@ -58,13 +58,19 @@ function percentEscape(bytes: Buffer, keep: RegExp): string {
 
 /** `value`, and what is left of it once a form, an input, a header, a URL or a page's text has tidied it. */
 function tidied(value: string): string[] {
-  const lines = [
+  // Repeated spaces collapsed, with and without those beside a line break, while the line breaks stay.
+  const spaced = [
     value,
-    value.replace(/\r\n?|\n/g, "\r\n"),
-    value.replace(/\r\n?|\n/g, "\n"),
-    value.replace(/[\r\n]/g, ""),
-    value.replace(/[\t\r\n]/g, ""),
+    value.replace(/[^\S\r\n]+/g, " "),
+    value.replace(/[^\S\r\n]+/g, " ").replace(/ ?([\r\n]+) ?/g, "$1"),
   ];
+  const lines = spaced.flatMap((text) => [
+    text,
+    text.replace(/\r\n?|\n/g, "\r\n"),
+    text.replace(/\r\n?|\n/g, "\n"),
+    text.replace(/[\r\n]/g, ""),
+    text.replace(/[\t\r\n]/g, ""),
+  ]);
   const variants = lines.flatMap((text) => [text, text.trim(), text.replace(/\s+/g, " ").trim()]);
   const shortest = Math.min(MIN_VARIANT_LENGTH, value.length);
   return [value, ...variants.filter((variant) => variant.length >= shortest)];
@@ -97,9 +103,11 @@ function written(values: readonly string[]): Written[] {
     add(escape(text), "url_encoded");
     for (const bytes of charsets(text))
       for (const keep of URL_WRITERS) add(percentEscape(bytes, keep).replaceAll(" ", "+"), "url_encoded");
-    const path = text.replaceAll("\\", "/");
-    for (const bytes of charsets(path)) add(percentEscape(bytes, PATH_WRITER), "url_encoded");
-    add(path, "url_encoded");
+    for (const inPath of [text, JSON.stringify(text).slice(1, -1)]) {
+      const path = inPath.replaceAll("\\", "/");
+      for (const bytes of charsets(path)) add(percentEscape(bytes, PATH_WRITER), "url_encoded");
+      add(path, "url_encoded");
+    }
     // A form's `+` may stand among characters it did not escape.
     add(text.replaceAll(" ", "+"), "url_encoded");
   }
@@ -241,6 +249,59 @@ function undoEscapes(text: Uint8Array): Unescaped {
 const CONTROL_LETTERS = new Map([..."\b\t\n\f\r"].map((ch, i) => [ch.charCodeAt(0), "btnfr".charCodeAt(i)]));
 const SAME = Uint8Array.from({ length: 256 }, (_, byte) => CONTROL_LETTERS.get(byte) ?? byte);
 
+/** Two odd multipliers, new in each process, so nobody can prepare text that only seems to be the same. */
+const [A = 1, B = 1] = crypto.getRandomValues(new Uint32Array(2)).map((n) => n | 1);
+
+/** A stretch of bytes as two numbers, to compare it in one step however long it is. */
+interface Digest {
+  readonly a: number;
+  readonly b: number;
+  /** The multipliers to the power of its length. */
+  readonly shiftA: number;
+  readonly shiftB: number;
+}
+
+function power(base: number, exponent: number): number {
+  let out = 1;
+  for (let square = base, left = exponent; left > 0; left >>= 1, square = Math.imul(square, square))
+    if (left & 1) out = Math.imul(out, square);
+  return out;
+}
+
+/** The digest of every start of a text, and from them of any stretch of it. */
+class Digests {
+  readonly #a: Int32Array;
+  readonly #b: Int32Array;
+
+  constructor(bytes: Uint8Array, length: number) {
+    this.#a = new Int32Array(length + 1);
+    this.#b = new Int32Array(length + 1);
+    for (let i = 0; i < length; i++) {
+      const byte = (SAME[bytes[i] as number] as number) + 1;
+      this.#a[i + 1] = Math.imul(this.#a[i] as number, A) + byte;
+      this.#b[i + 1] = Math.imul(this.#b[i] as number, B) + byte;
+    }
+  }
+
+  #less(sums: Int32Array, from: number, to: number, shift: number): number {
+    return ((sums[to] as number) - Math.imul(sums[from] as number, shift)) | 0;
+  }
+
+  of(from: number, to: number): Digest {
+    const [shiftA, shiftB] = [power(A, to - from), power(B, to - from)];
+    return {
+      a: this.#less(this.#a, from, to, shiftA),
+      b: this.#less(this.#b, from, to, shiftB),
+      shiftA,
+      shiftB,
+    };
+  }
+
+  isAt(from: number, to: number, { a, b, shiftA, shiftB }: Digest): boolean {
+    return this.#less(this.#a, from, to, shiftA) === a && this.#less(this.#b, from, to, shiftB) === b;
+  }
+}
+
 /** One unescaped way to write a secret. */
 interface Needle<Owner> {
   readonly owner: Owner;
@@ -248,6 +309,8 @@ interface Needle<Owner> {
   readonly encoding: Contracts.ExfilEncoding;
   /** A copy takes at least this many bytes of text. Less is only what the secret would read as if it were an escape. */
   readonly shortest: number;
+  /** Of what follows the first `PREFIX` bytes. */
+  readonly rest?: Digest;
   /**
    * Hex digits this way to write it starts with, left out of `bytes`: with a `%` or `\u` in front they were taken for
    * that escape's last digits, and are found in the character it named.
@@ -264,7 +327,8 @@ interface Needle<Owner> {
 
 const LAST_DIGITS = [0, 0xf, 0xff, 0xfff, 0xffff];
 
-function* needlesFor<Owner>(owner: Owner, values: readonly string[]): Generator<Needle<Owner>> {
+/** The ways to write a secret, unescaped as the text they are looked for in. */
+export function* copiesOf<Owner>(owner: Owner, values: readonly string[]): Generator<Needle<Owner>> {
   for (const { bytes: text, encoding } of written(values)) {
     const undone = undoEscapes(text);
     const { length } = undone;
@@ -272,7 +336,20 @@ function* needlesFor<Owner>(owner: Owner, values: readonly string[]): Generator<
     const plain = Buffer.from(bytes).toString("latin1");
     // Backslashes at the very end leave nothing behind to find.
     const shortest = undone.start?.[length] ?? text.length;
-    const starts: Array<Pick<Needle<Owner>, "bytes" | "before">> = [{ bytes }];
+    const digests = new Digests(bytes, length);
+    const needle = (
+      from: number,
+      to: number,
+      extra: Pick<Needle<Owner>, "before" | "after">,
+    ): Needle<Owner> => ({
+      owner,
+      encoding,
+      shortest,
+      bytes: bytes.subarray(from, to),
+      ...(to - from > PREFIX ? { rest: digests.of(from + PREFIX, to) } : {}),
+      ...extra,
+    });
+    const starts: Array<{ from: number; before?: Needle<Owner>["before"] }> = [{ from: 0 }];
     // The `5` of a `%25`, or all of it, may have become a `%` that took the next digits too.
     for (const [, taken = ""] of [/^()/, /^(5)/, /^((?:25)+)/, /^(5(?:25)+)/].map(
       (re) => re.exec(plain) ?? [],
@@ -280,12 +357,12 @@ function* needlesFor<Owner>(owner: Owner, values: readonly string[]): Generator<
       for (let digits = 1; digits <= 4 && isHex(bytes[taken.length + digits - 1]); digits++) {
         const end = taken.length + digits;
         starts.push({
-          bytes: bytes.slice(end),
+          from: end,
           before: { digits, value: Number.parseInt(plain.slice(taken.length, end), 16) },
         });
       }
     const unit = /^u([0-9a-f]{4})/i.exec(plain)?.[1];
-    if (unit) starts.push({ bytes: bytes.slice(5), before: { digits: 4, value: Number.parseInt(unit, 16) } });
+    if (unit) starts.push({ from: 5, before: { digits: 4, value: Number.parseInt(unit, 16) } });
     // What comes next may finish an escape the secret ends in the start of.
     const cuts = [...openEnds(undone)].map((at) => {
       const digit = bytes[at] === PERCENT && isHex(bytes[at + 1]) ? HEX[bytes[at + 1] as number] : undefined;
@@ -293,16 +370,56 @@ function* needlesFor<Owner>(owner: Owner, values: readonly string[]): Generator<
       const digits = plain.slice(at).replace(/^%?u?/, "").length;
       return { left: length - at, after: { digit, missing: Math.max(1, wanted - digits) } };
     });
-    for (const start of starts) {
-      const needle = { owner, encoding, shortest, ...start };
-      yield needle;
-      for (const { left, after } of cuts) yield { ...needle, bytes: start.bytes.slice(0, -left), after };
+    for (const { from, ...start } of starts) {
+      yield needle(from, length, start);
+      for (const { left, after } of cuts)
+        if (length - left > from) yield needle(from, length - left, { ...start, after });
     }
   }
 }
 
-/** Needles are looked for by their first bytes; the rest is compared where those are found. */
+/** Shorter ones are in too much ordinary text. */
+const MIN_REMAINS = 4;
+
+/**
+ * What Chrome leaves of `bytes` when it reports the headers of a paused request. It takes each byte that starts a
+ * UTF-8 character together with as many as that character should have, and drops them all if they are not one. `lost`
+ * bytes went to a character that began before these.
+ */
+function reported(bytes: Buffer, lost: number): Buffer {
+  const left: Buffer[] = [];
+  for (let i = lost; i < bytes.length; ) {
+    const lead = bytes[i] as number;
+    const size = lead < 0xc0 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : lead < 0xf8 ? 4 : 1;
+    const taken = bytes.subarray(i, i + size);
+    if (Buffer.from(taken.toString()).equals(taken)) left.push(taken);
+    i += size;
+  }
+  return Buffer.concat(left);
+}
+
+/** The beginnings of what Chrome would report of each copy of a secret that stands among bytes it drops. */
+export function* remainsOf<Owner>(owner: Owner, values: readonly string[]): Generator<Needle<Owner>> {
+  for (const { bytes, encoding } of written(values))
+    for (let lost = 0; lost < 4; lost++) {
+      const { bytes: left, length } = undoEscapes(reported(bytes, lost));
+      if (length >= MIN_REMAINS)
+        yield { owner, encoding, shortest: 0, bytes: left.subarray(0, Math.min(length, PREFIX)) };
+    }
+}
+
+/** Needles are looked for by their first bytes; the digest of the rest is compared where those are found. */
 const PREFIX = 16;
+
+/** One text being searched. */
+interface Search extends Unescaped {
+  /** From here on, what comes next may still change what is there. */
+  readonly open: number;
+  /** Made when a needle longer than `PREFIX` first needs them. */
+  digests?: Digests;
+  /** Bytes that may still be compared one by one, where the text ends inside what may be a copy. */
+  patience: number;
+}
 
 /** The number of the character that ends just before `at`. */
 function valueBefore({ bytes }: Unescaped, at: number): number {
@@ -318,7 +435,7 @@ function valueBefore({ bytes }: Unescaped, at: number): number {
 export interface Copy<Owner> {
   readonly owner: Owner;
   readonly start: number;
-  readonly end: number;
+  end: number;
   readonly encoding: Contracts.ExfilEncoding;
 }
 
@@ -340,19 +457,18 @@ export class SecretMatcher<Owner> {
   /** By state, the needles whose first bytes end here. */
   readonly #ends: Array<ReadonlyArray<Needle<Owner>>> = [[]];
 
-  constructor(secrets: Iterable<readonly [owner: Owner, values: readonly string[]]>) {
+  constructor(needles: Iterable<Needle<Owner>>) {
     const known = new Map<Owner, Map<string, Needle<Owner>>>();
-    for (const [owner, values] of secrets)
-      for (const needle of needlesFor(owner, values)) {
-        if (needle.bytes.length === 0) continue;
-        const mine = known.get(owner) ?? new Map<string, Needle<Owner>>();
-        known.set(owner, mine);
-        const { before, after } = needle;
-        const key = `${before?.digits}:${before?.value}:${after && String(after.digit)}:${Buffer.from(needle.bytes).toString("latin1")}`;
-        const same = mine.get(key);
-        if (!same || needle.shortest < same.shortest)
-          mine.set(key, same ? { ...same, shortest: needle.shortest } : needle);
-      }
+    for (const needle of needles) {
+      if (needle.bytes.length === 0) continue;
+      const { owner, before, after, rest } = needle;
+      const mine = known.get(owner) ?? new Map<string, Needle<Owner>>();
+      known.set(owner, mine);
+      const key = `${before?.digits}:${before?.value}:${after && String(after.digit)}:${needle.bytes.length}:${rest?.a}:${rest?.b}:${needle.bytes.subarray(0, PREFIX)}`;
+      const same = mine.get(key);
+      if (!same || needle.shortest < same.shortest)
+        mine.set(key, same ? { ...same, shortest: needle.shortest } : needle);
+    }
     for (const mine of known.values()) this.#needles.push(...mine.values());
     const prefix = (needle: Needle<Owner>) =>
       needle.bytes.subarray(0, PREFIX).map((byte) => SAME[byte] as number);
@@ -400,15 +516,15 @@ export class SecretMatcher<Owner> {
     this.#ends = ends;
   }
 
-  /** Every copy in `text` of a secret whose owner `counts`. */
+  /** Every copy in `text` of a secret whose owner `counts`. Those of one secret that overlap count as one. */
   find(text: Uint8Array, counts: (owner: Owner) => boolean, onlyFirst = false): Found<Owner> {
-    const plain = undoEscapes(text);
-    const { bytes, length } = plain;
+    const undone = undoEscapes(text);
+    const { bytes, length } = undone;
     const copies: Array<Copy<Owner>> = [];
-    const from = (at: number): number => plain.start?.[at] ?? at;
-    /** From here on, what comes next may still change what is there. */
+    const latest = new Map<Owner, Copy<Owner>>();
     let open = length;
-    for (const at of openEnds(plain)) open = at;
+    for (const at of openEnds(undone)) open = at;
+    const plain: Search = { ...undone, open, patience: length };
     const next = this.#next;
     const column = this.#column;
     const columns = this.#columns;
@@ -424,41 +540,48 @@ export class SecretMatcher<Owner> {
       if (ends.length === 0) continue;
       for (const needle of ends) {
         const first = at + 1 - Math.min(PREFIX, needle.bytes.length);
-        if (!counts(needle.owner)) continue;
-        const found = check(plain, needle, first, open);
+        const { owner } = needle;
+        if (!counts(owner)) continue;
+        const found = check(plain, needle, first);
         if (found === "unfinished") unfinished = Math.min(unfinished, Math.max(0, first - 1));
         else if (found) {
-          const { owner } = needle;
-          copies.push({
-            owner,
-            ...found,
-            encoding: copyEncoding(needle.encoding, text.subarray(found.start, found.end)),
-          });
+          const last = latest.get(owner);
+          if (last && found.start >= last.start && found.start < last.end) {
+            last.end = Math.max(last.end, found.end);
+            continue;
+          }
+          const encoding = copyEncoding(needle.encoding, text.subarray(found.start, found.end));
+          const copy = { owner, ...found, encoding };
+          copies.push(copy);
+          latest.set(owner, copy);
           if (onlyFirst) return { copies, settled: 0 };
         }
       }
     }
     if (open >= length) settledState = state;
     // One more, in case it named the first digits of a copy.
-    const held = Math.max(0, Math.min(open, length) - (this.#depth[settledState] as number) - 1);
-    return { copies, settled: from(Math.min(held, unfinished)) };
+    const held = Math.min(unfinished, Math.max(0, open - (this.#depth[settledState] as number) - 1));
+    return { copies, settled: undone.start?.[held] ?? held };
   }
 }
 
 /** Where `needle` stands in the text, if it is all there from `first` on. */
 function check<Owner>(
-  plain: Unescaped,
+  plain: Search,
   needle: Needle<Owner>,
   first: number,
-  open: number,
 ): { start: number; end: number } | "unfinished" | null {
-  const { bytes, length, start, marks } = plain;
-  const { before, after } = needle;
+  const { bytes, length, start, marks, open } = plain;
+  const { before, after, rest } = needle;
   const end = first + needle.bytes.length;
-  for (let i = PREFIX; i < needle.bytes.length; i++) {
-    if (first + i >= length) return "unfinished";
-    if (SAME[bytes[first + i] as number] !== SAME[needle.bytes[i] as number])
-      return first + i >= open ? "unfinished" : null;
+  if (rest) {
+    plain.digests ??= new Digests(bytes, length);
+    if (end > length || !plain.digests.isAt(first + PREFIX, end, rest)) {
+      if (end <= open) return null;
+      for (let i = first + PREFIX; i < open && plain.patience > 0; i++, plain.patience--)
+        if (SAME[bytes[i] as number] !== SAME[needle.bytes[i - first] as number]) return null;
+      return "unfinished";
+    }
   }
   const from = (at: number): number => start?.[at] ?? at;
   let begin = first;

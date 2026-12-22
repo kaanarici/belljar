@@ -41,17 +41,20 @@ We won't pursue legal action against good-faith research that stays within this 
 
 A request to an origin the secret isn't scoped to is refused when Belljar finds a copy of the secret in its URL, a header or its body. TOTP seeds and recently filled TOTP codes count as secrets. A copy is anything these steps can produce, in this order:
 
-1. **Text.** The secret itself, or the secret as written by `encodeURIComponent`, `encodeURI`, `escape`, `URLSearchParams`, a form, a URL's path, query or fragment, or `JSON.stringify`. The bytes may be UTF-8, windows-1252 (including the `&#1087;` a form writes for a letter that charset lacks) or, from `btoa`, Latin-1. Line breaks may be CR LF, LF or removed, tabs may be removed with them, and spaces at the ends or repeated in the middle may be gone, as long as six characters are left.
+1. **Text.** The secret itself, or the secret as written by `encodeURIComponent`, `encodeURI`, `escape`, `URLSearchParams`, a form, a URL's path, query or fragment, or `JSON.stringify`. The bytes may be UTF-8, windows-1252 (including the `&#1087;` a form writes for a letter that charset lacks) or, from `btoa`, Latin-1. It may also be `JSON.stringify` text in a URL's path. Line breaks may be CR LF, LF or removed, tabs may be removed with them, and spaces at the ends, beside line breaks or repeated in the middle may be gone, as long as six characters are left.
 2. **At most one re-encoding of that text.** Base64 or base64url, with or without padding, alone or inside longer encoded text such as `user:password`; or hex in either case.
 3. **Escapes.** All of it escaped by any of the writers in step 1, any number of times over. Or any of its characters as a percent-escape (`%2B`, `%u002B`) or a JSON string escape (`\/`, `\u002B`), and the characters of that escape escaped once more. What stands before or after the copy makes no difference.
 
-The same search replaces copies by `[REDACTED:<name>]` in receipts, events and traces. A request that can't be searched is refused too: its body or its exact headers can't be read, or more than a megabyte of it is the start of an escape that never ends.
+The same search replaces copies by `[REDACTED:<name>]` in receipts, events and traces. A request is also refused when its body can't be read, or when a header holds what looks like the rest of a copy and Chrome doesn't say what was there.
 
 Backslashes don't count when looking for a copy, since JSON adds and removes them. So text that has the secret with more backslashes than it should is also blocked.
 
 Not covered:
 
-- **Single characters escaped more than twice over.** Most are still found, but not all. No ordinary writer does this.
+- **Single characters escaped more than twice over,** or twice on top of `escape`. Most are still found, but not all. No ordinary writer does this.
+- **JSON inside JSON in a URL's path.** The path turns backslashes into slashes, which are looked for only as one round of JSON writes them.
+- **A copy stretched over more than 64 KB,** or over more than 16 times its secret's length if that is more. It may be missed where the body arrives in pieces.
+- **A few bytes of a header sent over `https` as its page is left,** or before Chrome has reported it in full. Chrome's first report drops header bytes that aren't valid UTF-8, and up to three characters after each. A copy is missed if fewer than four of its characters are left, so a secret of six or seven characters can get out behind such a byte.
 - **A secret in a URL's path that holds `/../` or `/./`.** The browser resolves those, and drops part of the secret, before it sends the address.
 - **Short secrets with repeated spaces.** `ab    c` shown on a page reads `ab c`, which is too short to look for: it would match ordinary text.
 - **Any other change by page script:** a secret that is encrypted, compressed, hashed, reversed, changed in case (a hostname is always lowercased), cut into pieces, encoded twice (base64 of base64), or written in another charset, alphabet or notation (UTF-16, base32, line-wrapped base64, HTML entities other than a form's).

@@ -16,6 +16,8 @@ export interface SecretVaultLike extends Contracts.SecretResolver {
   inspectOutbound(request: OutboundRequest): Contracts.ExfilAttemptEvent | null;
   inspectInTurns(request: OutboundRequest): Promise<Contracts.ExfilAttemptEvent | null>;
   unscannableBody(url: string): Contracts.ExfilAttemptEvent | null;
+  guards(url: string): boolean;
+  hiddenCopy(url: string, headers: Readonly<Record<string, string>>): Contracts.ExfilAttemptEvent | null;
   bodyScanner(url: string): BodyScanner | null;
   allowsWebSocket(url: string): boolean;
   sharedOrigins(): string[];
@@ -90,6 +92,8 @@ export function composeSecretVaults(primary: SecretVaultLike, secondary: SecretV
     inspectInTurns: async (request) =>
       (await secondary.inspectInTurns(request)) ?? (await primary.inspectInTurns(request)),
     unscannableBody: (url) => secondary.unscannableBody(url) ?? primary.unscannableBody(url),
+    guards: (url) => secondary.guards(url) || primary.guards(url),
+    hiddenCopy: (url, headers) => secondary.hiddenCopy(url, headers) ?? primary.hiddenCopy(url, headers),
     bodyScanner(url) {
       const a = primary.bodyScanner(url);
       const b = secondary.bodyScanner(url);

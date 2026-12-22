@@ -94,13 +94,13 @@ async function handleRequestStage(
   if (ctx.socketGuardActive) await ctx.armSocketGuard(sid);
   const vault = ctx.secretVault;
   let exfil: Contracts.ExfilAttemptEvent | null = null;
-  // Null when every secret may go to this address.
-  const unscannable = req && vault && vault.size > 0 ? vault.unscannableBody(rawUrl) : null;
-  if (req && vault && unscannable) {
-    if (parsed?.protocol === "https:" && Object.keys(req.headers ?? {}).length > 0) {
-      const exact = await sent.take(networkId, rawUrl);
-      if (exact) requestHeaders = { ...req.headers, ...exact };
-      else exfil = { ...unscannable, location: "header" };
+  if (req && vault?.guards(rawUrl)) {
+    if (parsed?.protocol === "https:") {
+      let exact = networkId ? sent.take(networkId, rawUrl) : undefined;
+      const hidden = exact ? null : vault.hiddenCopy(rawUrl, req.headers ?? {});
+      if (hidden && networkId) exact = await sent.wait(networkId, rawUrl);
+      if (hidden && !exact) exfil = hidden;
+      requestHeaders = { ...req.headers, ...exact };
     }
     exfil ??= await inspectPausedRequest(ctx, sid, vault, { ...req, headers: requestHeaders }, networkId);
   }
@@ -373,13 +373,22 @@ export function installFetchInterceptor(ctx: FetchState): void {
   if (ctx.secretVault)
     ctx.addUnsubscriber(
       ctx.cdp.on("Network.requestWillBeSent", (params, sid) => {
-        if (sid !== undefined && (ctx.ownedSessions.has(sid) || ctx.childSessions.has(sid))) sent.add(params);
+        if (sid === undefined || (!ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid))) return;
+        const { url } = (params.request ?? {}) as { url?: unknown };
+        if (typeof url === "string" && url.startsWith("https:") && ctx.secretVault?.guards(url))
+          sent.add(sid, params);
       }),
     );
+  for (const ended of ["Network.loadingFinished", "Network.loadingFailed"])
+    ctx.addUnsubscriber(ctx.cdp.on(ended, ({ requestId }) => sent.drop(String(requestId))));
+  ctx.addUnsubscriber(
+    ctx.cdp.on("Target.detachedFromTarget", ({ sessionId }) => sent.leave(String(sessionId))),
+  );
   const offNav = ctx.cdp.on("Page.frameNavigated", (params, sid) => {
     if (sid === undefined || (!ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid))) return;
-    const frame = params.frame as { id?: unknown; url?: unknown } | undefined;
+    const frame = params.frame as { id?: unknown; parentId?: unknown; url?: unknown } | undefined;
     if (typeof frame?.id !== "string" || typeof frame.url !== "string") return;
+    if (frame.parentId === undefined) sent.leave(sid);
     const parsed = URL.parse(frame.url);
     const key = `${sid}::${frame.id}`;
     if (parsed && (parsed.protocol === "http:" || parsed.protocol === "https:")) {

@@ -144,6 +144,42 @@ describe("copies of a secret", () => {
     }
   });
 
+  test("a long secret that repeats itself is found in any chunks, and near misses are not", () => {
+    const secret = `${"0".repeat(3_000)}1${"0".repeat(1_000)}`;
+    const vault = vaultWith(secret);
+    const near = Buffer.from(`${"0".repeat(2_999)}1`.repeat(30));
+    expect(vault.inspectOutbound({ url: ELSEWHERE, body: near })).toBeNull();
+    for (const size of [50, 999, 4_096]) {
+      const body = Buffer.concat([near, Buffer.from(`x${"0".repeat(5_000)}1${"0".repeat(1_000)}`)]);
+      const scanner = vault.bodyScanner(ELSEWHERE);
+      let sent = 0;
+      let caught = false;
+      for (let i = 0; i < body.length && !caught; i += size) {
+        const step = scanner?.push(body.subarray(i, i + size));
+        sent += step?.forward.length ?? 0;
+        caught = step?.exfil != null;
+      }
+      // The copy itself starts 2,000 zeros after the `x`.
+      expect([size, caught, sent <= near.length + 2_001]).toEqual([size, true, true]);
+    }
+    expect(vault.redact(`<${secret}>${"0".repeat(500)}`)).toBe(`<[REDACTED:pw]>${"0".repeat(500)}`);
+  });
+
+  test("a header is suspect only when it holds what Chrome's report leaves of a copy", () => {
+    const suspect = (secret: string, value: string, name = "x-d") =>
+      vaultWith(secret).hiddenCopy(ELSEWHERE, { [name]: value })?.location;
+    // Chrome drops a byte that begins a character, and as many after it as that character should have.
+    expect(suspect("new/pass1", "w/pass1")).toBe("header");
+    expect(suspect("new/pass1", `v2 ${encodeURIComponent("new/pass1").slice(3)}`)).toBe("header");
+    expect(suspect('clé "sécret"/n9', 'clset"/n9')).toBe("header");
+    expect(suspect("été2024", "2024")).toBe("header");
+    expect(suspect("new/pass1", btoa("new/pass1").slice(3))).toBe("header");
+    // Ordinary headers, those Chrome writes, and requests to the secret's own site.
+    expect(suspect("new/pass1", "application/json, pass1")).toBeUndefined();
+    expect(suspect("Safari/537", "Mozilla/5.0 Safari/537.36", "User-Agent")).toBeUndefined();
+    expect(vaultWith("new/pass1").hiddenCopy(HOME, { "x-d": "w/pass1" })).toBeNull();
+  });
+
   test("a copy fed one byte at a time is caught", () => {
     const secret = SECRETS.symbols;
     const body = Buffer.from(`${"p".repeat(500)}${encodeURIComponent(form(btoa(secret)))}`);
@@ -236,6 +272,14 @@ describe("copies of a secret", () => {
       { body: "d=two%20gapshere8" },
     ],
     ["a backslash a URL's path turned around", "dom\\user-pw1", { body: "https://x.test/dom/user-pw1" }],
+    ["JSON in a URL's path", 'pa"ss-w0rd', { body: 'https://x.test/{"p":"pa/%22ss-w0rd/%22}' }],
+    [
+      "JSON with a line break in a URL's path",
+      "first\nsecond9",
+      { body: "https://x.test/%22first/nsecond9%22" },
+    ],
+    ["spaces a page collapsed while the line break stayed", "two  gaps\nhere8", { body: "two gaps\nhere8" }],
+    ["the same with a space beside the line break", "two  gaps \nhere8", { body: "two gaps\r\nhere8" }],
   ];
   for (const [name, secret, sent] of missed)
     test(`${name} is blocked and redacted`, () => {
@@ -378,7 +422,15 @@ describe("copies of a secret", () => {
       "\\\\srv\\shar",
       '\\\\\\"',
       "srvshare",
+      "0",
+      "ab",
+      `${"0".repeat(4_000)}1${"0".repeat(500)}2`,
     ];
+    // Text that repeats their start could be the beginning of one at every byte.
+    for (const [i, long] of [`${"0".repeat(4_096)}1`, `${"ab".repeat(500)}c`].entries())
+      vault.register(`long${i}`, long, { allowedOrigins: [HOME] });
+    // Of this one every byte of a text of zeros begins a whole copy, to be redacted.
+    vault.register("zeros", "0".repeat(1_024), { allowedOrigins: [HOME, ELSEWHERE] });
     for (const part of parts) {
       const text = part.repeat(Math.ceil(1_000_000 / part.length));
       const began = performance.now();
@@ -389,14 +441,22 @@ describe("copies of a secret", () => {
     }
   });
 
-  test("a body of escapes that never end is refused instead of kept", () => {
+  test("a body of escapes that never end is sent, and little of it is held back", () => {
     const vault = vaultWith("Tr0ub4dor&3>x");
-    for (const part of ["%", "%4", "\\", "\\u0"])
-      expect(vault.inspectOutbound({ url: ELSEWHERE, body: part.repeat(4_000_000) })?.encoding).toBe(
-        "unscannable",
-      );
-    // As long as they do end, a body may hold a great many.
-    expect(vault.inspectOutbound({ url: ELSEWHERE, body: `${"%".repeat(300_000)}.` })).toBeNull();
+    for (const part of ["%", "%4", "\\", "\\u0"]) {
+      const scanner = vault.bodyScanner(ELSEWHERE);
+      const chunk = Buffer.from(part.repeat(20_000));
+      let sent = 0;
+      for (let i = 1; i <= 50; i++) {
+        const { forward, exfil } = scanner?.push(chunk) ?? { forward: chunk, exfil: "none" };
+        sent += forward.length;
+        expect([part, exfil, i * chunk.length - sent <= 65_536]).toEqual([part, null, true]);
+      }
+      expect(sent + (scanner?.end().length ?? 0)).toBe(50 * chunk.length);
+      // A copy after all of it is still found.
+      const body = `${part.repeat(200_000)} Tr0ub4dor%263%3Ex`;
+      expect(vault.inspectOutbound({ url: ELSEWHERE, body })?.secretName).toBe("pw");
+    }
   });
 
   test("a secret that looks like an escape is not seen where other digits follow", () => {

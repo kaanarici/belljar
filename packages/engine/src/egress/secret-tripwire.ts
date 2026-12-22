@@ -9,7 +9,7 @@ import {
   validateSecretInjectionRule,
 } from "@belljar/contracts/secrets";
 import { type BlindInjectionEntry, matchesBlindRule } from "./blind-injection.ts";
-import { SecretMatcher, stringCharsets } from "./secret-needles.ts";
+import { copiesOf, remainsOf, SecretMatcher, stringCharsets } from "./secret-needles.ts";
 import { decodeBase32, generateTotp, TOTP_PERIOD_MS } from "./totp.ts";
 
 const DEFAULT_MIN_LENGTH = 6;
@@ -23,11 +23,8 @@ export interface SecretRegistrationTx {
 export const SECRET_SCAN_BODY_LIMIT = 256 * 1024;
 /** What is scanned of a body before anything else gets a turn; a few milliseconds of work. */
 const SCAN_STEP = 64 * 1024;
-/**
- * A request is refused once more than this, and more than all it has sent, was held back and read again. Only a body
- * of escapes that never end gets there: until one does, nothing before it can be forwarded.
- */
-const MAX_REREAD = 1024 * 1024;
+/** A copy may take this many times its secret's length, or `SCAN_STEP` if that is more. No more is held back. */
+const MAX_STRETCH = 16;
 const TRUNCATED_PREFIX_MIN = 6;
 const EMPTY = Buffer.alloc(0);
 const TOTP_MIN_KEY_BYTES = 10;
@@ -72,6 +69,14 @@ interface StoredSecret {
 interface Guarded {
   readonly secret: StoredSecret;
   readonly untilMs: number;
+}
+
+/** Headers a page cannot write, or only as text that Chrome reports whole. */
+const WRITTEN_BY_CHROME = /^(?:sec-.*|user-agent|origin|referer|cookie|host)$/i;
+
+function counted(exposed: ReadonlySet<StoredSecret>): (owner: Guarded) => boolean {
+  const now = Date.now();
+  return ({ secret, untilMs }) => exposed.has(secret) && untilMs > now;
 }
 
 function canonicalOrigin(raw: string): string | null {
@@ -135,6 +140,8 @@ export class SecretVault implements Contracts.SecretResolver {
   #sealed = false;
   /** Finds every secret at once; built when first needed after a change. */
   #matcher: SecretMatcher<Guarded> | undefined;
+  /** Finds what Chrome's report of a header leaves of a copy it does not show whole. */
+  #remains: SecretMatcher<Guarded> | undefined;
 
   register(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
     const tx = this.registerWithRestore(name, value, options);
@@ -203,7 +210,7 @@ export class SecretVault implements Contracts.SecretResolver {
       issued: [],
     };
     this.#secrets.set(name, next);
-    this.#matcher = undefined;
+    this.#changed();
     for (const listener of [...this.#registerListeners]) {
       try {
         listener();
@@ -226,7 +233,7 @@ export class SecretVault implements Contracts.SecretResolver {
         next.totpKey?.fill(0);
         if (prior) this.#secrets.set(name, prior);
         else this.#secrets.delete(name);
-        this.#matcher = undefined;
+        this.#changed();
       },
     };
   }
@@ -272,7 +279,7 @@ export class SecretVault implements Contracts.SecretResolver {
     if (existing !== -1) secret.issued.splice(existing, 1);
     secret.issued.push({ code, tripwireUntilMs });
     if (secret.issued.length > TOTP_REDACTION_KEEP) secret.issued.shift();
-    this.#matcher = undefined;
+    this.#changed();
     return code;
   }
 
@@ -350,37 +357,52 @@ export class SecretVault implements Contracts.SecretResolver {
     return first ? this.#event(first, "unscannable", url, "body") : null;
   }
 
+  /** Whether any secret must not go to `url`. */
+  guards(url: string): boolean {
+    return this.#exposedTo(httpOrigin(url) ?? "").size > 0;
+  }
+
+  /**
+   * The refusal for a request to `url` whose `headers`, as Chrome reports them when it pauses one, may leave a copy
+   * out: `null` when nothing in them is what would be left of one.
+   */
+  hiddenCopy(url: string, headers: Readonly<Record<string, string>>): Contracts.ExfilAttemptEvent | null {
+    const exposed = this.#exposedTo(httpOrigin(url) ?? "");
+    if (exposed.size === 0) return null;
+    for (const [name, value] of Object.entries(headers)) {
+      if (WRITTEN_BY_CHROME.test(name)) continue;
+      this.#remains ??= new SecretMatcher(this.#guarded(remainsOf));
+      const [copy] = this.#remains.find(Buffer.from(value), counted(exposed), true).copies;
+      if (copy) return this.#event(copy.owner.secret, "unscannable", url, "header");
+    }
+    return null;
+  }
+
   /**
    * Streaming scanner for a body bound to `url`, or `null` when no secret is exposed there. Holds back
    * whatever could still become a copy, so neither a whole secret nor a prefix of one is forwarded.
    */
   bodyScanner(url: string): BodyScanner | null {
     const exposed = this.#exposedTo(httpOrigin(url) ?? "");
-    const [first] = exposed;
-    if (!first) return null;
+    if (exposed.size === 0) return null;
+    const longest = Math.max(...[...exposed].map((secret) => secret.value.length));
+    const mostHeld = Math.max(SCAN_STEP, longest * MAX_STRETCH);
     let tail: Buffer = EMPTY;
-    let sent = 0;
-    let reread = 0;
     let exfil: Contracts.ExfilAttemptEvent | null = null;
     return {
       push: (chunk) => {
         if (exfil) return { forward: EMPTY, exfil };
-        sent += chunk.length;
-        reread += tail.length;
         const window = tail.length > 0 ? Buffer.concat([tail, chunk]) : Buffer.from(chunk);
         const { copies, settled } = this.#matches(window, exposed, true);
         const [copy] = copies;
-        exfil = copy
-          ? this.#event(copy.owner.secret, copy.encoding, url, "body")
-          : reread > MAX_REREAD && reread > sent
-            ? this.#event(first, "unscannable", url, "body")
-            : null;
+        exfil = copy ? this.#event(copy.owner.secret, copy.encoding, url, "body") : null;
         if (exfil) {
           tail = EMPTY;
           return { forward: EMPTY, exfil };
         }
-        tail = Buffer.from(window.subarray(settled));
-        return { forward: window.subarray(0, settled), exfil: null };
+        const forwarded = Math.max(settled, window.length - mostHeld);
+        tail = Buffer.from(window.subarray(forwarded));
+        return { forward: window.subarray(0, forwarded), exfil: null };
       },
       end: () => {
         const rest = tail;
@@ -420,7 +442,7 @@ export class SecretVault implements Contracts.SecretResolver {
 
   delete(name: string): boolean {
     this.#secrets.get(name)?.totpKey?.fill(0);
-    this.#matcher = undefined;
+    this.#changed();
     return this.#secrets.delete(name);
   }
 
@@ -434,7 +456,7 @@ export class SecretVault implements Contracts.SecretResolver {
     this.#sealed = true;
     for (const secret of this.#secrets.values()) secret.totpKey?.fill(0);
     this.#secrets.clear();
-    this.#matcher = undefined;
+    this.#changed();
   }
 
   #exposedTo(targetOrigin: string): Set<StoredSecret> {
@@ -445,20 +467,21 @@ export class SecretVault implements Contracts.SecretResolver {
 
   /** Copies in `bytes` of the `exposed` secrets, or of every secret and every TOTP code handed out. */
   #matches(bytes: Uint8Array, exposed?: ReadonlySet<StoredSecret>, onlyFirst = false) {
-    this.#matcher ??= new SecretMatcher(
-      [...this.#secrets.values()].flatMap(
-        (secret): Array<readonly [Guarded, readonly string[]]> => [
-          [{ secret, untilMs: Number.POSITIVE_INFINITY }, secret.guarded],
-          ...secret.issued.map((i) => [{ secret, untilMs: i.tripwireUntilMs }, [i.code]] as const),
-        ],
-      ),
-    );
-    const now = Date.now();
-    return this.#matcher.find(
-      bytes,
-      (o) => !exposed || (exposed.has(o.secret) && o.untilMs > now),
-      onlyFirst,
-    );
+    this.#matcher ??= new SecretMatcher(this.#guarded(copiesOf));
+    return this.#matcher.find(bytes, exposed ? counted(exposed) : () => true, onlyFirst);
+  }
+
+  *#guarded(needles: typeof copiesOf<Guarded>): ReturnType<typeof copiesOf<Guarded>> {
+    for (const secret of this.#secrets.values()) {
+      yield* needles({ secret, untilMs: Number.POSITIVE_INFINITY }, secret.guarded);
+      for (const { code, tripwireUntilMs } of secret.issued)
+        yield* needles({ secret, untilMs: tripwireUntilMs }, [code]);
+    }
+  }
+
+  #changed(): void {
+    this.#matcher = undefined;
+    this.#remains = undefined;
   }
 
   #scanString(
