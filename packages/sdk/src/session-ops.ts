@@ -126,8 +126,16 @@ export interface SessionOpsFacade {
 }
 
 function remoteHandoff(control: RemoteBrowserControl): SessionHandoff {
-  const value = async <K extends Contracts.OpName>(op: K, args: Contracts.OpMap[K]["args"], key?: string) =>
-    (await control.callOp(op, args, key)).value;
+  const value = async <K extends Contracts.OpName>(op: K, args: Contracts.OpMap[K]["args"], key?: string) => {
+    try {
+      return (await control.callOp(op, args, key)).value;
+    } catch (error) {
+      // The same refusal a local session throws.
+      if (error instanceof RemoteHttpError && error.reason === "action_refused:controller_busy")
+        throw new ActionRefusalError("controller_busy", "Someone else holds control of this session");
+      throw error;
+    }
+  };
   return {
     get state() {
       return control.meta.handoffState;
@@ -138,7 +146,8 @@ function remoteHandoff(control: RemoteBrowserControl): SessionHandoff {
     importState: async (state) => {
       await value("handoffImport", { state }, randomUUID());
     },
-    pause: (reason = "manual") => value("handoffPause", { reason }, randomUUID()),
+    pause: (reason = "manual", options) =>
+      value("handoffPause", { reason, ...(options?.review ? { review: true } : {}) }, randomUUID()),
     resume: (updatedState, options) =>
       value(
         "handoffResume",

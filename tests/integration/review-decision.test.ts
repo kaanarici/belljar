@@ -4,6 +4,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createMcpHandler } from "@belljar/cli";
 import { startDaemon } from "@belljar/daemon";
 import { type BrowserSession, createBrowser } from "@belljar/sdk";
 
@@ -66,6 +67,82 @@ async function agentTriesToSend(session: BrowserSession): Promise<string[]> {
   return reasons;
 }
 
+/** Someone with the review link open: a live connection, and input sent the way the page sends it. */
+async function openReviewLink(link: string) {
+  const url = new URL(link);
+  const base = `${url.origin}${url.pathname.replace(/\/$/, "")}`;
+  const authorization = `Bearer ${new URLSearchParams(url.hash.slice(1)).get("token")}`;
+  const leave = new AbortController();
+  const stream = await fetch(`${base}/stream`, { headers: { authorization }, signal: leave.signal });
+  expect(stream.status).toBe(200);
+  const send = async (event: object) =>
+    (
+      await fetch(`${base}/input`, {
+        method: "POST",
+        headers: { authorization, "content-type": "application/json" },
+        body: JSON.stringify(event),
+      })
+    ).status;
+  return { send, leave: () => leave.abort() };
+}
+
+/** What the page's Return control button sends. Belljar's own browser cannot play the person: it hides `x-belljar-*` headers. */
+async function pressReturnControl(link: string) {
+  const url = new URL(link);
+  expect(await (await fetch(link)).text()).toContain(">Return control</button>");
+  const authorization = `Bearer ${new URLSearchParams(url.hash.slice(1)).get("token")}`;
+  const res = await fetch(`${url.origin}${url.pathname.replace(/\/$/, "")}/return`, {
+    method: "POST",
+    headers: { authorization, "content-type": "application/json" },
+    body: "{}",
+  });
+  expect(res.status).toBe(200);
+}
+
+test("a model on MCP cannot approve its own review; the person's press on the page can", async () => {
+  submissions = [];
+  const { origin } = site.url;
+  const handler = createMcpHandler({
+    isRemote: true,
+    allowLoopbackEgress: true,
+    outputDir: dir,
+    createBrowser: () => createBrowser({ endpoint: daemon.origin, apiKey }),
+  });
+  let id = 0;
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const params = { name, arguments: args };
+    const { result } = (await handler.handle({ jsonrpc: "2.0", id: ++id, method: "tools/call", params })) as {
+      result: { isError?: boolean; content: { text: string }[] };
+    };
+    const text = result.content[0]?.text ?? "";
+    return { isError: result.isError === true, text, data: text.startsWith("{") ? JSON.parse(text) : {} };
+  };
+  try {
+    const { sessionId } = (await call("browser_open", { url: `${origin}/`, allow: [origin] })).data;
+    const click = () => call("browser_act", { sessionId, steps: [{ op: "click", target: "button" }] });
+    const { viewerUrl } = (await call("browser_yield", { sessionId, action: "start" })).data;
+    for (const action of ["resume", "cancel", "resume"]) {
+      const asked = (await call("browser_yield", { sessionId, action })).data;
+      expect(asked.state).toBe("paused_for_human");
+      expect(asked.hint).toContain("has not returned control");
+      if (action === "resume") expect(asked.status).toBe("waiting_for_person");
+      expect((await click()).text).toContain("controller_busy");
+    }
+    expect(viewerUrl).toBeString();
+    const again = (await call("browser_yield", { sessionId, action: "start" })).data;
+    await pressReturnControl(again.viewerUrl);
+    expect((await call("browser_yield", { sessionId, action: "resume" })).data).toMatchObject({
+      status: "resumed",
+    });
+    expect(submissions).toEqual([]);
+    await click();
+    for (let i = 0; i < 100 && submissions.length === 0; i++) await Bun.sleep(20);
+    expect(submissions).toEqual([""]);
+  } finally {
+    await handler.close();
+  }
+}, 60_000);
+
 for (const where of ["local", "server"] as const) {
   test(`${where}: cancel, a failed review and expiry all hold until a person approves`, async () => {
     submissions = [];
@@ -97,11 +174,20 @@ for (const where of ["local", "server"] as const) {
       expect(await agentTriesToSend(session)).toEqual(Array(4).fill("controller_busy"));
       expect(submissions).toEqual([]);
 
-      // The page is still where the agent left it, so approval continues the same work.
-      expect(await session.withHumanControl(async () => "resume")).toBe("resume");
+      // One person types and leaves; the next continues on the same page, then approves.
+      const typed = async (text: string, decision: "cancel" | "resume") =>
+        await session.withHumanControl(async ({ url }) => {
+          const person = await openReviewLink(url);
+          expect(await person.send({ type: "type", text })).toBe(200);
+          person.leave();
+          return decision;
+        });
+      expect(await typed(" one", "cancel")).toBe("cancel");
+      await expect(session.openLiveView({ mode: "interactive" })).rejects.toMatchObject(busy);
+      expect(await typed(" two", "resume")).toBe("resume");
       await session.act({ op: "click", target: "button" }, { throwOnRefusal: true });
       for (let i = 0; i < 100 && submissions.length === 0; i++) await Bun.sleep(20);
-      expect(submissions).toEqual(["draft"]);
+      expect(submissions).toEqual(["draft one two"]);
     } finally {
       await browser.close();
     }

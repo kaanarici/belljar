@@ -413,7 +413,7 @@ export function inspectAndHandoffTools(
     {
       name: "browser_yield",
       description:
-        "Pause automation for human-in-the-loop gate resolution (CAPTCHA, login, 2FA, payment) and return a viewer URL, or inspect status, resume, or cancel an active handoff.",
+        "Pause automation for human-in-the-loop gate resolution (CAPTCHA, login, 2FA, payment) and return a viewer URL for the person. resume works only after they press Return control (or Resume) on that page; until then it answers waiting_for_person and the session stays paused, also after cancel.",
       inputSchema: sessionSchema({
         action: enumStr(["start", "status", "resume", "cancel"], 'Handoff action (default: "start")'),
         reason: enumStr(HANDOFF_REASONS, 'Pause reason for start (default: "manual")'),
