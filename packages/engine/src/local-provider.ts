@@ -21,12 +21,11 @@ export interface LocalLeaseProviderOptions extends ChromeMachineOptions {
   maxConcurrent?: number;
   defaultRenderProfile?: Contracts.RenderProfile;
   defaultSpkiPins?: readonly string[];
-  /** What the host has room for. Without it only `maxConcurrent` counts. */
-  admission?: Contracts.HostAdmissionOptions;
+  /** Has the machine decide how many there can be (`{}` will do). Without it only `maxConcurrent` counts. */
+  admission?: Contracts.HostAdmissionOptions | false;
   secretVault?: SecretVault;
 }
 
-const NO_LIMIT = { hostMemoryMiB: Number.POSITIVE_INFINITY, hostPhysicalCores: Number.POSITIVE_INFINITY };
 const DEFAULT_PROFILE: Contracts.RenderProfile = {
   mode: "headless-new",
   viewport: { width: 1280, height: 720 },
@@ -37,8 +36,7 @@ export class LocalLeaseProvider extends LeaseProvider<ChromeKind, ChromeMachine>
   protected override readonly onExfilAttempt?: LocalLeaseProviderOptions["onExfilAttempt"];
 
   constructor(private readonly options: LocalLeaseProviderOptions = {}) {
-    const { warmPoolSize = 2, maxConcurrent } = options;
-    const admission = options.admission ?? { ...NO_LIMIT, maxConcurrentRefills: Math.max(2, warmPoolSize) };
+    const { warmPoolSize = 2, maxConcurrent, admission } = options;
     super({ admission, maxConcurrent, warmPoolSize });
     assertSafeChromeExtraArgs(options.extraChromeArgs ?? []);
     inspectChromeBinary(options.executablePath);
@@ -100,8 +98,8 @@ export class LocalLeaseProvider extends LeaseProvider<ChromeKind, ChromeMachine>
     const kind = this.#kind(renderProfile, egressPolicy.spkiPins);
     return stagedExtensionDirs.length ? { ...kind, key: undefined, hasExtensions: true } : kind;
   }
-  protected start(kind: ChromeKind, isWarm: boolean, onGone: () => void): ChromeMachine {
-    return new ChromeMachine(this.options, kind, isWarm, onGone);
+  protected start(...how: [ChromeKind, boolean, () => void, Promise<void>]): ChromeMachine {
+    return new ChromeMachine(this.options, ...how);
   }
 
   /** Has browsers ready before anybody asks for one. */

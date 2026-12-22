@@ -9,6 +9,7 @@ import {
   type EgressPolicy,
   ignored,
   type RenderProfile,
+  takeTurn,
   UnconfirmedProcessExitError,
   type UpstreamProxyConfig,
 } from "@belljar/contracts";
@@ -134,7 +135,7 @@ export class MicroVm implements Machine {
   #wayOut?: WayOut;
   #vmm?: Running;
   #guest?: Guest;
-  #isCalledOff = false;
+  readonly #calledOff = new AbortController();
   #ending?: Promise<number | undefined>;
 
   constructor(
@@ -142,6 +143,7 @@ export class MicroVm implements Machine {
     private readonly kind: VmKind,
     readonly isWarm: boolean,
     private readonly onGone: () => void,
+    private readonly turn: Promise<void>,
   ) {
     this.#dir = join(blueprint.dir, this.#id);
     this.#isCopy = blueprint.options.bootStrategy === "base_snapshot" && !kind.isTemplate;
@@ -159,6 +161,7 @@ export class MicroVm implements Machine {
   async #start(): Promise<Up> {
     const { options, image, slots } = this.blueprint;
     const { firecrackerBinaryPath = "firecracker", upstreamProxy, host = { run, start } } = options;
+    await takeTurn(this.turn, this.#calledOff.signal);
     const imageDigest = this.blueprint.verify();
     const base = this.#isCopy ? await this.blueprint.base() : undefined;
     const broker = await HostEgressBroker.start({ upstreamProxy });
@@ -182,7 +185,7 @@ export class MicroVm implements Machine {
     const vmm = await spawn(request);
     this.#vmm = vmm;
     const deadline = Date.now() + BOOT_LIMIT_MS;
-    const isWanted = () => !this.#isCalledOff && vmm.isAlive() && Date.now() < deadline;
+    const isWanted = () => !this.#calledOff.signal.aborted && vmm.isAlive() && Date.now() < deadline;
     const api = new FirecrackerApi(request.apiSocketPath);
     await api.listens(isWanted);
     const version = await api.version();
@@ -292,7 +295,7 @@ export class MicroVm implements Machine {
     return this.#ending;
   }
   async #end(): Promise<number | undefined> {
-    this.#isCalledOff = true;
+    this.#calledOff.abort(new Error("the machine is being taken down"));
     // Whatever could not be shut has nobody left to use it soon.
     await this.cut().catch(ignored("microvm: cut"));
     // After that nothing more is started.

@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import { cdpSockets, type SocketData } from "@belljar/bridge";
 import {
+  ADMISSION_REFUSALS,
   type AuditLog,
   assertSameOrigin,
   badRequest,
@@ -65,7 +66,7 @@ export interface DaemonServer {
 function metrics(
   manager: LeaseManager,
   sockets: ReturnType<typeof cdpSockets>["stats"],
-  elsewhere: number,
+  owners: Owners | undefined,
   requestId: string,
 ): Response {
   const { active, creates, refusals, nodeState } = manager;
@@ -73,10 +74,13 @@ function metrics(
   const failed = ending.filter((lease) => lease.hasFailedToEnd).length;
   const states = ["healthy", "not_ready", "draining", "shutting_down"];
   const leases = {
-    active: active.length - ending.length + elsewhere,
+    active: active.length - ending.length + (owners?.active ?? 0),
     reaping: ending.length - failed,
     reap_failed: failed,
   };
+  const { activeSlots, warmSlots, startingSlots, maxActiveSlots, refusing, memory, cpuPressure } =
+    owners?.capacity() ?? manager.capacity();
+  const slots = { active: activeSlots, warm: warmSlots, starting: startingSlots, most: maxActiveSlots };
   const by = (label: string, counts: Iterable<[string | number, number]>) =>
     [...counts].map(([key, count]) => [`${label}="${key}"`, count] as const);
   return metricsReply(
@@ -100,6 +104,32 @@ function metrics(
         by("outcome", Object.entries(creates)),
       ],
       ["admission_refusals_total", "counter", "Refused creates by reason.", by("reason", refusals)],
+      [
+        "refusing",
+        "gauge",
+        "Why the next create would be refused (1 = now).",
+        by(
+          "reason",
+          ADMISSION_REFUSALS.map((reason) => [reason, Number(reason === refusing)]),
+        ),
+      ],
+      [
+        "slots",
+        "gauge",
+        "Browsers by use, and the most there is room for now.",
+        by("use", Object.entries(slots)),
+      ],
+      [
+        "memory_mib",
+        "gauge",
+        "What admission knows of the memory: a session needs perSession of available less reserve and growth.",
+        by(
+          "part",
+          Object.entries(memory ?? {}).map(([name, value]) => [name.replace("MiB", ""), value]),
+        ),
+      ],
+      ["cpu_pressure", "gauge", "Part of the time in which work waited for a processor.", cpuPressure ?? 0],
+      ["evictions_total", "counter", "Sessions ended because memory ran out.", manager.evicted],
       ["egress_bytes_total", "counter", "Bytes sessions have loaded.", manager.egressBytes],
       ["ws_connections_active", "gauge", "Open CDP WebSockets.", sockets.active],
       ["ws_connections_total", "counter", "CDP WebSockets opened.", sockets.total],
@@ -201,7 +231,7 @@ export function serveDaemon(options: HttpOptions): DaemonServer {
       case "GET /readyz":
         return jsonReply(state === "healthy" ? 200 : 503, { ok: state === "healthy", state }, requestId);
       case "GET /metrics":
-        return metrics(manager, owners?.relay.stats ?? stats, owners?.active ?? 0, requestId);
+        return metrics(manager, owners?.relay.stats ?? stats, owners, requestId);
       case "GET /v1/version":
         return jsonReply(200, PROTOCOL_VERSION, requestId);
       case "GET /v1/health": {

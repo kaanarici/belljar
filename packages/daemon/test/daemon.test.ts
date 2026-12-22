@@ -13,7 +13,7 @@ import {
 } from "@belljar/contracts";
 import { NetnsPolicyIncompatibleError } from "@belljar/sandbox";
 import { parseDaemonOptions } from "../src/index.ts";
-import { Daemon, KEY, OTHER_KEY, refusal, until } from "./harness.ts";
+import { Daemon, FakeBrowsers, KEY, OTHER_KEY, refusal, until } from "./harness.ts";
 
 const hold = () => Promise.withResolvers<void>();
 
@@ -122,6 +122,52 @@ describe("creating", () => {
     // Only what is over makes room: a running session is still what its key stands for.
     expect((await daemon.create("first")).body.handle).toBe(first.handle);
   }, 60_000);
+
+  test("memory that runs out refuses the next session, and ends the largest only when it has to", async () => {
+    let availableMiB = 3_500;
+    const used = new Map([[1, 900]]);
+    const host = {
+      read: () => ({ cores: 8, memoryMiB: 10_000, availableMiB, cpuPressure: 0.25 }),
+      memoryOf: (pids: readonly number[]) => new Map(pids.map((pid) => [pid, used.get(pid) ?? 300])),
+    };
+    await using daemon = new Daemon({
+      backend: new FakeBrowsers({ maxConcurrent: undefined, admission: { host } }),
+    });
+    const large = await daemon.open();
+    const small = await daemon.open();
+    const capacity = async () => (await daemon.ask("/v1/capacity", "GET", { token: "capacity-key" })).body;
+    await until(async () => (await capacity()).refusing === undefined);
+
+    availableMiB = 3_300;
+    await until(async () => (await capacity()).refusing === "host_memory_ceiling");
+    const full = await daemon.create();
+    expect(refusal(full)).toEqual([429, "capacity_refused", "host_memory_ceiling"]);
+    expect(Number(full.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(await capacity()).toMatchObject({
+      activeSlots: 2,
+      maxActiveSlots: 2,
+      memory: { totalMiB: 10_000, availableMiB: 3_300, reserveMiB: 1_000 },
+      cpuPressure: 0.25,
+    });
+    const { body: metrics } = await daemon.ask("/metrics", "GET", { token: "" });
+    expect(metrics).toContain('belljar_daemon_refusing{reason="host_memory_ceiling"} 1');
+    expect(metrics).toContain('belljar_daemon_memory_mib{part="available"} 3300');
+    expect(metrics).toContain("belljar_daemon_evictions_total 0");
+    // Nobody inside notices.
+    const look = (session: typeof large) => session.op("controlQueryText", { selector: "h1" });
+    for (const session of [large, small]) expect((await look(session)).status).toBe(200);
+
+    availableMiB = 300;
+    await until(async () => (await large.status()).body.retirement !== undefined);
+    availableMiB = 8_000;
+    expect(refusal(await look(large))).toEqual([410, "lease_expired", "host_memory_exhausted"]);
+    expect((await large.status()).body.failureCode).toBe("host_memory_exhausted");
+    expect((await look(small)).status).toBe(200);
+    expect((await daemon.ask("/metrics", "GET", { token: "" })).body).toContain(
+      "belljar_daemon_evictions_total 1",
+    );
+    await until(async () => (await daemon.create()).status === 201);
+  });
 
   test("a browser that could not even be asked for leaves the key free", async () => {
     await using daemon = new Daemon();
@@ -687,7 +733,6 @@ describe("options", () => {
       host: "127.0.0.1",
       port: 8790,
       backend: "local",
-      "max-concurrent": 8,
       "fc-vcpu": 2,
     });
     expect(parse([])["allow-loopback-egress"]).toBeUndefined();

@@ -159,7 +159,7 @@ describe("its end", () => {
     expect(existsSync(vm?.request.workDir ?? "")).toBe(true);
     // It has no way out any more, though it lives.
     await expect(vm?.fetch(site.url.href)).rejects.toThrow();
-    expect(() => provider.acquire(spec())).toThrow("max_concurrent_reached");
+    expect(() => provider.acquire(spec())).toThrow("max_active_slots_reached");
     expect((await lease.end("completed")).reapedPid).toBe(vm?.pid);
     expect(existsSync(vm?.request.workDir ?? "")).toBe(false);
   });
@@ -230,6 +230,15 @@ describe("machines that wait", () => {
 
 describe("copies of one frozen machine", () => {
   const copies = { bootStrategy: "base_snapshot", warmChrome: true, warmVmPoolSize: 2 } as const;
+
+  test("come up however many wait for the machine they are copies of", async () => {
+    const { provider } = provide({}, { ...copies, warmVmPoolSize: 0, maxConcurrent: 64, admission: false });
+    await using _ = provider;
+    // More than may start at once, so that they hold every turn there is.
+    const leases = Array.from({ length: 40 }, () => provider.acquire(spec()));
+    await Promise.all(leases.map(({ ready }) => ready));
+    expect(provider.capacity()).toMatchObject({ activeSlots: 40, startingSlots: 0 });
+  });
 
   test("each start their own Chrome, with random numbers of their own", async () => {
     const { vms, provider } = provide({}, copies);
@@ -319,18 +328,24 @@ describe("a provider", () => {
     expect([vms.length, provider.capacity().activeSlots]).toEqual([0, 0]);
   });
 
-  test("counts what machines were given, and what those that wait were measured to use", async () => {
-    const admission = { hostMemoryMiB: 10_000, ramReserveFraction: 0, hostPhysicalCores: 64 };
+  test("counts all that machines were given, as they may come to need it", async () => {
+    const host = {
+      read: () => ({ cores: 8, memoryMiB: 10_000, availableMiB: 10_000, cpuPressure: 0 }),
+      memoryOf: (pids: readonly number[]) => new Map(pids.map((pid) => [pid, 500])),
+    };
+    const admission = { host };
     const { provider } = provide(
       {},
       { memSizeMib: 2_048, bootStrategy: "warm_vm_pool", warmVmPoolSize: 1, admission },
     );
     await using _ = provider;
     await provider.warmup();
-    expect(provider.capacity().freeMemoryMiB).toBe(10_000 - 625);
+    const growthMiB = () => provider.capacity().memory?.growthMiB;
+    expect(growthMiB()).toBe(2_048);
     provider.stopRefill();
     await provider.acquire(spec()).ready;
-    expect(provider.capacity().freeMemoryMiB).toBe(10_000 - 2_048);
+    expect(growthMiB()).toBe(2_048);
+    expect(provider.capacity().memory?.perSessionMiB).toBe(2_048);
   });
 });
 

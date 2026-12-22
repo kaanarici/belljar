@@ -1,33 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
-// How many browsers the host has room for.
-import { availableParallelism, totalmem } from "node:os";
+// How many browsers the host has room for, and when each may start.
+import { availableParallelism } from "node:os";
+import { type Host, type HostReading, PRESSURE_MS, ThisHost } from "./host.ts";
+import type { AdmissionRefusal, CapacityV1 } from "./http-types.ts";
+import { ignored } from "./process.ts";
 
 export interface HostAdmissionOptions {
-  /** The host's RAM (default: what it has). */
-  hostMemoryMiB?: number;
-  /** The host's CPU cores (default: what it has). */
-  hostPhysicalCores?: number;
-  /** The part of the RAM kept for the system, its page cache and bursts (default: 0.2). */
-  ramReserveFraction?: number;
-  /** The part of the CPU kept for the host itself (default: 0.3). */
-  cpuReserveFraction?: number;
-  /** Browsers that may start ahead of demand at the same time (default: 2). */
-  maxConcurrentRefills?: number;
-  /** What a browser in use is counted with (default: 1229 MiB and 0.45 cores). */
-  perLeaseActiveMemoryMiB?: number;
-  perLeaseActiveCores?: number;
-  /** What a browser that starts or waits ahead of demand is counted with (default: 461 MiB and 0.01 cores). */
-  perLeaseWarmMemoryMiB?: number;
-  perLeaseWarmCores?: number;
-  /** Browsers in use at most, however much room there is. */
-  maxActiveSlots?: number;
+  /** Memory that all sessions may use together (default: what the machine or its container has). */
+  maxMemoryMiB?: number;
+  /** What every session is sure to come to need (default: what sessions here turn out to use). */
+  sessionMemoryMiB?: number;
+  /** Tells about the machine (default: this one). */
+  host?: Host;
 }
 
-export type AdmissionRefusal =
-  | "host_memory_ceiling"
-  | "host_cpu_ceiling"
-  | "refill_cap_reached"
-  | "max_active_slots_reached";
+export interface Refusal {
+  readonly reason: AdmissionRefusal;
+  /** When there may be room again, going by how long starts and sessions take here. */
+  readonly retryAfterMs: number;
+}
 
 /** `starting` and `warm` browsers are there ahead of demand. */
 type Use = "active" | "warm" | "starting";
@@ -35,107 +26,331 @@ type Use = "active" | "warm" | "starting";
 /** Room for one browser. */
 export interface Place {
   readonly use: Use;
-  /** Changes what it is used for, or says why the host cannot bear that. */
-  turn(use: Use): AdmissionRefusal | undefined;
+  /** Settles when it is its turn to start. */
+  readonly turn: Promise<void>;
+  /** How long it waited for that, or has so far, and about how long it still has to. */
+  queuedMs(): number;
+  startsInMs(): number;
+  /** The process whose memory, with that of all it started, is counted here. */
+  pid?: () => number | undefined;
+  /** Ends it, for when the machine runs out of memory. */
+  evict?: () => Promise<unknown>;
+  /** It has started, or failed to: the next one may. */
+  started(): void;
+  /** Lends out one that waited, or says why not. */
+  lend(): Refusal | undefined;
+  /** It waits for whoever comes. */
+  wait(): void;
   release(): void;
 }
 
-/** Sums of fractions are a hair off. */
-const EPSILON = 1e-9;
+interface Counted extends Place {
+  use: Use;
+  readonly enteredAtMs: number;
+  startingAtMs?: number;
+  isUp: boolean;
+  upAtMs: number;
+  usedMiB: number;
+  peakMiB: number;
+  go(): void;
+}
+
+/** A light page takes about this much. Nobody is expected to need less. */
+const LIGHT_SESSION_MIB = 256;
+/** A heavy one takes this much within seconds. */
+const HEAVY_SESSION_MIB = 1_200;
+/** Once it has been up for this long, a session has shown its size. */
+const SETTLED_MS = 5_000;
+const MIN_RESERVE_MIB = 512;
+/** Above this, sessions wait for a processor so often that one more slows down all of them. */
+const MAX_CPU_PRESSURE = 0.5;
+/** So many are let in, or one for each core where that is more, however busy the processors are. */
+const SURE_SESSIONS = 8;
+/** How many ended sessions are remembered. */
+const PAST = 20;
+const SAMPLE_MS = 250;
+/** One that has to go gets this long before the next one has to, too. */
+const EVICTION_MS = 5_000;
+
+const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0);
+const mean = (values: readonly number[]) => (values.length ? sum(values) / values.length : 0);
+
+const isSettled = ({ isUp, upAtMs }: Counted) => isUp && Date.now() - upAtMs >= SETTLED_MS;
 
 export class HostAdmission {
-  readonly #limits: Required<HostAdmissionOptions>;
-  readonly #places = new Set<Place>();
+  private readonly options: HostAdmissionOptions;
+  readonly #places = new Set<Counted>();
+  readonly #past: { peakMiB: number; lifeMs: number }[] = [];
+  readonly #startsAtOnce = Math.max(2, Math.floor(availableParallelism() / 2));
+  readonly #host?: Host;
+  #startMs = 1_000;
+  #reading?: HostReading & { readonly atMs: number };
+  readonly #dueAtMs = { machine: 0, sessions: 0 };
+  #lossMiBPerS = 0;
+  #watch?: ReturnType<typeof setInterval>;
+  #evicted?: Counted;
+  #evictedAtMs = 0;
 
-  constructor(options: HostAdmissionOptions = {}) {
-    this.#limits = {
-      hostMemoryMiB: Math.floor(totalmem() / 2 ** 20),
-      hostPhysicalCores: availableParallelism(),
-      ramReserveFraction: 0.2,
-      cpuReserveFraction: 0.3,
-      perLeaseActiveMemoryMiB: 1_229,
-      perLeaseActiveCores: 0.45,
-      maxConcurrentRefills: 2,
-      perLeaseWarmMemoryMiB: 461,
-      perLeaseWarmCores: 0.01,
-      maxActiveSlots: Number.POSITIVE_INFINITY,
-      ...options,
-    };
-    for (const [name, value] of Object.entries(this.#limits))
-      if (!(value >= 0)) throw new RangeError(`admission.${name} must be a number from 0`);
+  /** With `false` the machine is not looked at, and only `maxSessions` counts. */
+  constructor(
+    limits: HostAdmissionOptions | false,
+    private readonly maxSessions = limits ? Number.POSITIVE_INFINITY : 8,
+  ) {
+    this.options = limits || {};
+    if (limits) this.#host = limits.host ?? new ThisHost();
+    const { options } = this;
+    for (const name of ["maxMemoryMiB", "sessionMemoryMiB"] as const) {
+      const value = options[name];
+      if (value !== undefined && !(value > 0)) throw new RangeError(`admission.${name} must be above 0`);
+    }
   }
 
   #count(use: Use): number {
     return [...this.#places].filter((place) => place.use === use).length;
   }
-  #cost(use: Use | undefined): [memoryMiB: number, cores: number] {
-    const { perLeaseActiveMemoryMiB, perLeaseActiveCores, perLeaseWarmMemoryMiB, perLeaseWarmCores } =
-      this.#limits;
-    if (!use) return [0, 0];
-    return use === "active"
-      ? [perLeaseActiveMemoryMiB, perLeaseActiveCores]
-      : [perLeaseWarmMemoryMiB, perLeaseWarmCores];
+
+  // Measuring
+
+  /** What the machine says now, and what each session uses, which takes longer to find out. */
+  #sample(): HostReading | undefined {
+    const host = this.#host;
+    if (!host) return undefined;
+    this.#every("sessions", () => {
+      const places = new Map([...this.#places].map((place) => [place.pid?.() ?? 0, place]));
+      places.delete(0);
+      for (const [pid, usedMiB] of host.memoryOf([...places.keys()])) {
+        const place = places.get(pid);
+        if (!place) continue;
+        place.usedMiB = usedMiB;
+        place.peakMiB = Math.max(place.peakMiB, usedMiB);
+      }
+    });
+    this.#every("machine", () => {
+      const reading = { ...host.read(), atMs: Date.now() };
+      const { availableMiB, atMs } = this.#reading ?? reading;
+      this.#lossMiBPerS = (1_000 * (availableMiB - reading.availableMiB)) / Math.max(1, reading.atMs - atMs);
+      this.#reading = reading;
+    });
+    return this.#reading;
   }
-  #usable(): [memoryMiB: number, cores: number] {
-    const { hostMemoryMiB, hostPhysicalCores, ramReserveFraction, cpuReserveFraction } = this.#limits;
-    return [hostMemoryMiB * (1 - ramReserveFraction), hostPhysicalCores * (1 - cpuReserveFraction)];
-  }
-  #free(): [memoryMiB: number, cores: number] {
-    const [memory, cores] = this.#usable();
-    const costs = [...this.#places].map(({ use }) => this.#cost(use));
-    return [
-      costs.reduce((left, [cost]) => left - cost, memory),
-      costs.reduce((left, [, cost]) => left - cost, cores),
-    ];
+  /** Less often where it takes long. When it fails, what was known before still counts. */
+  #every(what: "machine" | "sessions", look: () => void): void {
+    if (Date.now() < this.#dueAtMs[what]) return;
+    const startedAt = performance.now();
+    try {
+      look();
+    } catch (error) {
+      ignored(`admission: ${what}`)(error);
+    }
+    this.#dueAtMs[what] = Date.now() + Math.max(SAMPLE_MS, 50 * (performance.now() - startedAt));
   }
 
-  #refusal(use: Use, before?: Use): AdmissionRefusal | undefined {
-    const { maxActiveSlots, maxConcurrentRefills } = this.#limits;
-    if (use === "active" && this.#count(use) >= maxActiveSlots) return "max_active_slots_reached";
-    if (use === "starting" && this.#count(use) >= maxConcurrentRefills) return "refill_cap_reached";
-    const [memory, cores] = this.#cost(use);
-    const [memoryBefore, coresBefore] = this.#cost(before);
-    const [freeMemory, freeCores] = this.#free();
-    if (memory - memoryBefore > freeMemory + EPSILON) return "host_memory_ceiling";
-    if (cores - coresBefore > freeCores + EPSILON) return "host_cpu_ceiling";
+  /**
+   * What new sessions are expected to come to use, one after the other: what nine out of ten here stay below. Each
+   * that has shown its size vouches for one new one. The others may be heavy, as far as anybody knows.
+   */
+  #expectedMiB(): (index: number) => number {
+    const { sessionMemoryMiB } = this.options;
+    if (sessionMemoryMiB) return () => sessionMemoryMiB;
+    const known = [...this.#past, ...[...this.#places].filter(isSettled)].map(({ peakMiB }) => peakMiB);
+    const usual = known.sort((a, b) => a - b)[Math.floor(known.length * 0.9)] ?? 0;
+    return (index) => Math.max(index < known.length ? LIGHT_SESSION_MIB : HEAVY_SESSION_MIB, usual);
+  }
+
+  #memory(reading: HostReading) {
+    const { maxMemoryMiB = Number.POSITIVE_INFINITY } = this.options;
+    const totalMiB = Math.min(reading.memoryMiB, maxMemoryMiB);
+    const places = [...this.#places];
+    const sessionsMiB = sum(places.map(({ usedMiB }) => usedMiB));
+    const availableMiB = Math.min(reading.availableMiB, maxMemoryMiB - sessionsMiB);
+    const expectedMiB = this.#expectedMiB();
+    const isNew = (place: Counted) => this.options.sessionMemoryMiB || !isSettled(place);
+    const fresh = places.filter(isNew);
+    // One that has shown its size will need as much again as it did before.
+    const growthMiB = sum([
+      ...fresh.map(({ usedMiB }, index) => Math.max(0, expectedMiB(index) - usedMiB)),
+      ...places.filter((place) => !isNew(place)).map(({ peakMiB, usedMiB }) => peakMiB - usedMiB),
+    ]);
+    const perSessionMiB = expectedMiB(fresh.length);
+    const reserveMiB = Math.max(MIN_RESERVE_MIB, totalMiB / 10);
+    return { totalMiB, availableMiB, reserveMiB, sessionsMiB, growthMiB, perSessionMiB };
+  }
+
+  /** How long until another session ends, if those here last as long as the last ones did. */
+  #untilOneEndsMs(): number {
+    const lifeMs = mean(this.#past.map((past) => past.lifeMs));
+    return Math.round(Math.max(1_000, Math.min(lifeMs / Math.max(1, this.#places.size), 10_000)));
+  }
+
+  /** How long a browser has to wait for its turn, when it comes after these. */
+  #startWaitMs(before: readonly Counted[]): number {
+    const ahead = before.filter((place) => !place.isUp && place.use === "active").length;
+    return Math.round(Math.floor(ahead / this.#startsAtOnce) * this.#startMs);
+  }
+
+  #refusal(use: Use): Refusal | undefined {
+    const because = (reason: AdmissionRefusal, retryAfterMs = this.#untilOneEndsMs()) => ({
+      reason,
+      retryAfterMs,
+    });
+    if (use === "active" && this.#count("active") >= this.maxSessions)
+      return because("max_active_slots_reached");
+    const reading = this.#sample();
+    // Nobody can say that there is room.
+    if (this.#host && !reading) return because("host_memory_ceiling");
+    // The first ones are always let in: something else may keep the machine busy.
+    if (reading && use === "active" && this.#places.size >= Math.max(SURE_SESSIONS, reading.cores)) {
+      if (reading.cpuPressure > MAX_CPU_PRESSURE) return because("host_cpu_ceiling");
+      // How busy the last ones keep the processors has to show first.
+      const ages = [...this.#places].map(({ enteredAtMs }) => Date.now() - enteredAtMs);
+      const last = ages.sort((a, b) => a - b)[this.#startsAtOnce - 1] ?? PRESSURE_MS;
+      if (last < PRESSURE_MS) return because("too_many_starting", PRESSURE_MS - last);
+    }
+    if (reading) {
+      const { availableMiB, reserveMiB, growthMiB, perSessionMiB } = this.#memory(reading);
+      if (availableMiB - reserveMiB - growthMiB < perSessionMiB) return because("host_memory_ceiling");
+    }
     return undefined;
   }
 
-  /** A place for a browser, or why there is none. */
-  enter(use: Use): Place | AdmissionRefusal {
+  // Places
+
+  /** A place for a browser, or why there is none. One that others need to start does not wait for its turn. */
+  enter(use: "active" | "starting", isNeededToStart = false): Place | Refusal {
     const refusal = this.#refusal(use);
     if (refusal) return refusal;
-    const place = {
+    const place = this.#add(use);
+    if (isNeededToStart) this.#start(place);
+    return place;
+  }
+  /** A place for one that runs already. */
+  adopt(): Place {
+    return this.#add("active", true);
+  }
+
+  #add(use: Use, isUp = false): Counted {
+    const { promise: turn, resolve: go } = Promise.withResolvers<void>();
+    const place: Counted = {
       use,
-      turn: (next: Use) => {
-        const refusal = this.#refusal(next, place.use);
-        if (!refusal) place.use = next;
-        return refusal;
+      turn,
+      go,
+      enteredAtMs: Date.now(),
+      isUp,
+      upAtMs: Date.now(),
+      usedMiB: 0,
+      peakMiB: 0,
+      queuedMs: () => (place.startingAtMs ?? Date.now()) - place.enteredAtMs,
+      startsInMs: () => {
+        const places = [...this.#places];
+        return place.startingAtMs ? 0 : this.#startWaitMs(places.slice(0, places.indexOf(place)));
       },
-      release: () => void this.#places.delete(place),
+      started: () => {
+        if (place.isUp) return;
+        place.isUp = true;
+        place.upAtMs = Date.now();
+        if (place.startingAtMs) this.#startMs += (Date.now() - place.startingAtMs - this.#startMs) / 4;
+        this.#startNext();
+      },
+      lend: () => {
+        if (this.#count("active") >= this.maxSessions)
+          return { reason: "max_active_slots_reached", retryAfterMs: this.#untilOneEndsMs() };
+        place.use = "active";
+        return undefined;
+      },
+      wait: () => {
+        place.use = "warm";
+      },
+      release: () => {
+        if (!this.#places.delete(place)) return;
+        if (this.#evicted === place) {
+          // What it used is free again, which nobody has seen yet.
+          this.#dueAtMs.machine = 0;
+          this.#evicted = undefined;
+        }
+        if (place.peakMiB) {
+          this.#past.push({ peakMiB: place.peakMiB, lifeMs: Date.now() - place.enteredAtMs });
+          this.#past.splice(0, this.#past.length - PAST);
+        }
+        if (!this.#places.size) clearInterval(this.#watch);
+        this.#startNext();
+      },
     };
+    if (!this.#places.size && this.#host) this.#watch = setInterval(() => this.#relieve(), SAMPLE_MS).unref();
     this.#places.add(place);
+    this.#startNext();
     return place;
   }
 
-  /** What is used and what is left. */
-  capacity() {
-    const { hostMemoryMiB, hostPhysicalCores, maxActiveSlots } = this.#limits;
-    const [usableMemoryMiB, usableCores] = this.#usable();
-    const [freeMemoryMiB, freeCores] = this.#free();
-    const rounded = (value: number) => Number(Math.max(0, value).toFixed(2));
+  /** Those somebody waits for go first. */
+  #startNext(): void {
+    const starting = [...this.#places].filter(({ isUp }) => !isUp);
+    const waiting = starting.filter((place) => !place.startingAtMs);
+    const free = this.#startsAtOnce - (starting.length - waiting.length);
+    const isWanted = ({ use }: Counted) => Number(use === "active");
+    for (const place of waiting.sort((a, b) => isWanted(b) - isWanted(a)).slice(0, Math.max(0, free)))
+      this.#start(place);
+  }
+  #start(place: Counted): void {
+    place.startingAtMs ??= Date.now();
+    place.go();
+  }
+
+  /**
+   * Ends the largest one when half of the reserve is used up, or when a very large one would leave nothing in a
+   * second, before the kernel ends whatever it likes: a session may grow to any size after it was let in.
+   */
+  #relieve(): void {
+    const reading = this.#sample();
+    if (!reading || (this.#evicted && Date.now() - this.#evictedAtMs < EVICTION_MS)) return;
+    const { availableMiB, reserveMiB } = this.#memory(reading);
+    const isShort = availableMiB < reserveMiB / 2;
+    // Whatever has grown beyond a heavy page may go on until nothing is left, which can take less than a second.
+    if (!isShort && availableMiB > this.#lossMiBPerS) return;
+    this.#dueAtMs.sessions = 0;
+    this.#sample();
+    const [largest] = [...this.#places]
+      .filter((place) => place !== this.#evicted)
+      .sort((a, b) => b.usedMiB - a.usedMiB);
+    if (!largest || (!isShort && largest.usedMiB < HEAVY_SESSION_MIB)) return;
+    this.#evictedAtMs = Date.now();
+    this.#evicted = largest;
+    largest.evict?.().catch(ignored("admission: eviction"));
+  }
+
+  /** What is used, what is left, and why there is no more. */
+  capacity(): Pick<
+    CapacityV1,
+    | "activeSlots"
+    | "warmSlots"
+    | "startingSlots"
+    | "maxActiveSlots"
+    | "refusing"
+    | "retryAfterMs"
+    | "memory"
+    | "cpuPressure"
+  > {
+    const maxSessions = Math.min(this.maxSessions, Number.MAX_SAFE_INTEGER);
+    const { reason, retryAfterMs } = this.#refusal("active") ?? {};
+    const reading = this.#sample();
+    const memory = reading && this.#memory(reading);
+    const [activeSlots, warmSlots] = [this.#count("active"), this.#count("warm")];
+    const more = memory
+      ? (memory.availableMiB - memory.reserveMiB - memory.growthMiB) / memory.perSessionMiB
+      : maxSessions;
+    const room = reason ? 0 : Math.floor(more);
     return {
-      activeSlots: this.#count("active"),
-      maxActiveSlots,
-      warmSlots: this.#count("warm"),
-      freeMemoryMiB: Math.floor(Math.max(0, freeMemoryMiB)),
-      freeCores: rounded(freeCores),
-      host: {
-        memoryMiB: hostMemoryMiB,
-        physicalCores: hostPhysicalCores,
-        usableMemoryMiB: Math.floor(usableMemoryMiB),
-        usableCores: rounded(usableCores),
-      },
+      activeSlots,
+      warmSlots,
+      startingSlots: [...this.#places].filter(({ isUp }) => !isUp).length,
+      maxActiveSlots: Math.min(maxSessions, activeSlots + warmSlots + room),
+      refusing: reason,
+      retryAfterMs,
+      memory:
+        memory &&
+        (Object.fromEntries(
+          Object.entries(memory).map(([name, value]) => [name, Math.round(value)]),
+        ) as typeof memory),
+      cpuPressure: reading && Number(reading.cpuPressure.toFixed(3)),
     };
   }
 }

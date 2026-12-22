@@ -69,16 +69,13 @@ const notFound = (principalId?: string) =>
 const lost = () => new HttpError(410, "lease_lost", "owner_boot_lost");
 export const staleGeneration = () => new HttpError(409, "stale_generation", "generation_mismatch");
 
-/** A provider's words for "no", as one of the reasons callers know. */
-const refusalReason = (raw: string) =>
-  /host_memory_ceiling|host_cpu_ceiling/.exec(raw)?.[0] ??
-  (raw === "provider_closed" ? "host_draining" : "max_active_slots_reached");
-
 export class LeaseManager {
   readonly leases = new Map<string, Lease>();
   readonly grants = new Grants((grant) => this.#closeGrant(grant));
   readonly creates = { accepted: 0, replayed: 0, refused: 0, error: 0 };
   readonly refusals = new Map<string, number>();
+  /** Sessions that had to go because the machine ran out of memory. */
+  evicted = 0;
   nodeState: Contracts.NodeLifecycleState = "healthy";
   readonly #keys = new WeakMap<Lease, CreateKey>();
   readonly #work = new Set<Promise<unknown>>();
@@ -221,6 +218,11 @@ export class LeaseManager {
       this.leases.set(leaseId, lease);
       this.#keys.set(lease, key);
       browser.onExpire = () => this.end(lease, "deadline_expired");
+      browser.onEvict = () => {
+        this.evicted += 1;
+        lease.failureCode ??= "host_memory_exhausted";
+        return this.end(lease, "engine_crash");
+      };
       lease.starting = this.#run(lease, profile);
       lease.retiring = browser.gone.then(async (receipt) => {
         await lease.starting;
@@ -254,8 +256,8 @@ export class LeaseManager {
       return backend.acquire(spec);
     } catch (error) {
       if (error instanceof LeaseRefusedError) {
-        const { reason, retryAfterMs = 0 } = error;
-        const refused = { reason: refusalReason(reason), retryAfterMs: Math.max(1_000, retryAfterMs) };
+        const reason = error.reason === "provider_closed" ? "host_draining" : error.reason;
+        const refused = { reason, retryAfterMs: Math.max(1_000, error.retryAfterMs ?? 0) };
         await journal.refuse(key, bodyHash, refused);
         throw this.#refused(refused.reason, refused.retryAfterMs);
       }
@@ -324,6 +326,7 @@ export class LeaseManager {
       labels: lease.asked.labels,
       leaseId: lease.leaseId,
       generation: browser.generation,
+      startsInMs: lease.isOver || running ? undefined : browser.place.startsInMs() || undefined,
       state: retirement ? "reaped" : lease.isOver ? "revoked" : running ? "leased" : starting,
       deadlineMs: browser.spec.deadlineMs,
       ready: running && {
@@ -391,7 +394,8 @@ export class LeaseManager {
     const who = { retryable: false, principalId: grant.principalId, credentialId: grant.grantId };
     const managed = this.leases.get(leaseId);
     if (!managed) throw notFound();
-    if (managed.isOver) throw new HttpError(410, "lease_expired", "lease_ended", undefined, who);
+    if (managed.isOver)
+      throw new HttpError(410, "lease_expired", managed.failureCode ?? "lease_ended", undefined, who);
     if (!managed.running) throw new HttpError(409, "lease_not_ready", "lease_still_starting");
     if (needsFull && grant.capability !== "full")
       throw new HttpError(403, "forbidden", "capability_requires_full", undefined, who);
@@ -441,7 +445,7 @@ export class LeaseManager {
         () => {},
       );
     lease.gateways.clear();
-    this.grants.revokeAll(leaseId);
+    this.grants.revokeAll(leaseId, lease.failureCode);
     lease.ops.close();
     vault?.seal();
     const fence = async (): Promise<Contracts.RetirementReceipt> => {

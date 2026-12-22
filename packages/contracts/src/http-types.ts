@@ -239,6 +239,8 @@ export interface LeaseStatus {
   owner?: GrantWire;
   retirement?: Types.RetirementReceipt;
   failureCode?: string;
+  /** While its browser waits for its turn to start: how long that may take. */
+  startsInMs?: number;
 }
 
 export interface CreateReply {
@@ -433,6 +435,15 @@ export interface LeaseEnd {
 
 export type NodeLifecycleState = "healthy" | "not_ready" | "draining" | "shutting_down";
 
+/** Why a daemon has no room for one more session. */
+export const ADMISSION_REFUSALS = [
+  "host_memory_ceiling",
+  "host_cpu_ceiling",
+  "too_many_starting",
+  "max_active_slots_reached",
+] as const;
+export type AdmissionRefusal = (typeof ADMISSION_REFUSALS)[number];
+
 export interface CapacityV1 {
   nodeId: string;
   bootId: string;
@@ -446,9 +457,25 @@ export interface CapacityV1 {
   warmSlots: number;
   activeSlots: number;
   reapingSlots?: number;
+  /** Browsers that are being started, or wait for their turn to. */
+  startingSlots: number;
+  /** The set limit, or how many there would be if as many came as there is room for now. */
   maxActiveSlots: number;
-  freeMemoryMiB: number;
-  freeCores: number;
-  /** The machine itself, and how much of it browsers may use. */
-  host: { memoryMiB: number; physicalCores: number; usableMemoryMiB: number; usableCores: number };
+  /** Why the next session would be refused, and when to ask again. Absent while there is room. */
+  refusing?: AdmissionRefusal;
+  retryAfterMs?: number;
+  /** In MiB. The next session needs `perSession` out of `available` less `reserve` and `growth`. */
+  memory?: {
+    totalMiB: number;
+    availableMiB: number;
+    /** Kept free for the system, and for sessions that grow. */
+    reserveMiB: number;
+    /** What sessions use, and what they are expected to come to use besides. */
+    sessionsMiB: number;
+    growthMiB: number;
+    /** What one session here is expected to use. */
+    perSessionMiB: number;
+  };
+  /** The part of the time in which work waited for a processor. */
+  cpuPressure?: number;
 }

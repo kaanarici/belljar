@@ -12,6 +12,15 @@ export function inTurn<T>(key: unknown, work: () => Promise<T>): Promise<T> {
   return turn;
 }
 
+/** Waits for `turn`, or throws as soon as `signal` says that nobody wants it any more. */
+export async function takeTurn(turn: Promise<unknown>, signal: AbortSignal): Promise<void> {
+  const { promise: off, resolve } = Promise.withResolvers<unknown>();
+  signal.addEventListener("abort", resolve, { once: true });
+  await Promise.race([turn, off]);
+  signal.removeEventListener("abort", resolve);
+  signal.throwIfAborted();
+}
+
 /** Whether `work` settled before `ms` passed. Its failure is not reported here. */
 export async function settlesWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
   const late = Promise.withResolvers<false>();

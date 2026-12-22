@@ -107,7 +107,7 @@ Source of truth: [packages/engine/src/lease.ts](../packages/engine/src/lease.ts)
 | `allocated` | `acquire()`: a browser that waited, or room on the host for a new one    | `rebinding`, `revoked` | no room -> `capacity_refused` (with `retryAfterMs`); the browser does not start; deadline passes      |
 | `rebinding` | egress policy, secrets and identity bound to the browser (generation +1) | `leased`, `revoked`    | the browser is not what it should be; deadline passes                                                 |
 | `leased`    | readiness receipt issued, session attached                               | `revoked`              | stale generation, revoked grant, deadline                                                             |
-| `revoked`   | `end()`, deadline, failed start, shutdown                                | `reaped`               | the process does not exit: the lease keeps its place on the host, and it is tried again until it does |
+| `revoked`   | `end()`, deadline, failed start, shutdown, host out of memory            | `reaped`               | the process does not exit: the lease keeps its place on the host, and it is tried again until it does |
 | `reaped`    | process/VM confirmed gone, temp dirs removed                             | terminal               | n/a. `end()` is idempotent on a matching generation. Leaked PIDs fail tests, oracle, and bench.       |
 
 ## Daemon node lifecycle
