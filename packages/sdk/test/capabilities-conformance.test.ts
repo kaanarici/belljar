@@ -159,9 +159,9 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
   },
   secrets: async (s, fx) => {
     const name = `pw_${s.lease.leaseId.slice(0, 8)}`;
-    fx.browser.registerSecret(name, "s3cret-value", { allowedOrigins: [fx.origin] });
+    await s.registerSecret(name, "s3cret-value", { allowedOrigins: [fx.origin] });
     await s.goto(`${fx.origin}/`);
-    return s.act({ op: "fill", target: "#name", secret: name }, { throwOnRefusal: true });
+    return s.fillSecret("#name", name, { throwOnRefusal: true });
   },
 };
 

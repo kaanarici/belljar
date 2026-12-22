@@ -39,12 +39,17 @@ const isPolicyBlock = (r: NetworkReceipt) =>
   r.blockedReason !== "network_error" &&
   !r.blockedReason.startsWith("net::");
 
-/** Secret names a request fills; names are handles, never values. */
-function secretSteps(request: OpRequest): string[] {
+/** Secret handle names paired with their step index in `act` or `run`. */
+function secretSteps(request: OpRequest): Array<{ index: number; handleName: string }> {
   type SecretStep = { secret?: unknown };
   const args = request.args as { step?: SecretStep; steps?: readonly SecretStep[] } | undefined;
   const steps = request.op === "act" ? [args?.step] : request.op === "run" ? (args?.steps ?? []) : [];
-  return steps.flatMap((s) => (typeof s?.secret === "string" ? [s.secret] : []));
+  const out: Array<{ index: number; handleName: string }> = [];
+  for (let index = 0; index < steps.length; index++) {
+    const s = steps[index];
+    if (typeof s?.secret === "string") out.push({ index, handleName: s.secret });
+  }
+  return out;
 }
 
 const MAX_EGRESS_SEEN_PER_LEASE = 4096;
@@ -119,16 +124,27 @@ export class DaemonAudit {
   /** After an op settles: secret fills (by handle name) and any newly refused egress. */
   opSettled(lease: AuditedLease | undefined, request: OpRequest, reply: OpReply | undefined): void {
     if (!lease) return;
-    const value = reply?.value as { ok?: unknown; outcome?: unknown } | undefined;
-    for (const handleName of secretSteps(request)) {
-      const refused = value?.outcome === "secret_origin_refused";
+    type StepOutcome = { ok?: unknown; outcome?: unknown; evidence?: { reason?: unknown } };
+    const value = reply?.value as (StepOutcome & { steps?: readonly StepOutcome[] }) | undefined;
+    for (const { index, handleName } of secretSteps(request)) {
+      if (request.op === "run" && Array.isArray(value?.steps) && index >= value.steps.length) continue;
+      const stepValue = request.op === "run" && Array.isArray(value?.steps) ? value.steps[index] : value;
+      const refused =
+        stepValue?.outcome === "secret_origin_refused" ||
+        stepValue?.evidence?.reason === "secret_origin_refused";
+      const reason =
+        typeof stepValue?.evidence?.reason === "string"
+          ? stepValue.evidence.reason
+          : typeof stepValue?.outcome === "string"
+            ? stepValue.outcome
+            : undefined;
       this.record({
         event: "secret.filled",
         principalId: lease.principalId,
         leaseId: lease.leaseId,
         resourceId: handleName,
-        outcome: refused ? "denied" : value?.ok === true ? "ok" : "error",
-        ...(typeof value?.outcome === "string" ? { reason: value.outcome } : {}),
+        outcome: refused ? "denied" : stepValue?.ok === true ? "ok" : "error",
+        ...(reason ? { reason } : {}),
         meta: { handleName, op: request.op },
       });
     }

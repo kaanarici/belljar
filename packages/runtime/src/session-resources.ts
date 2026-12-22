@@ -12,6 +12,7 @@ import { type CdpSessionBridge, extractCdpBridge } from "./cdp-bridge.ts";
 import * as Handoff from "./handoff.ts";
 import { dispatchHumanInput, joinLiveView, type LiveViewerHandle, removeLiveViewers } from "./live-view.ts";
 import { NetworkCapture } from "./network-capture.ts";
+import { redactVaultValue } from "./network-redaction.ts";
 import { normalizeAllowedOrigins } from "./profiles.ts";
 import { prepareReceiptEvidence, signPreparedReceiptEvidence } from "./receipts.ts";
 import { HeadlessScreencastRecorder, type RecordingVideoExportOptions } from "./recorder.ts";
@@ -34,6 +35,7 @@ export abstract class SessionResources {
   readonly control: Contracts.BrowserControl;
   protected readonly bridge: CdpSessionBridge | null;
   protected readonly capture: NetworkCapture;
+  protected readonly secretVault?: Contracts.SecretResolver;
   protected readonly handoffCtrl: Handoff.HandoffController;
   /** The lease's one write authority (shared with drivers and live input on the same control). */
   readonly writers: WriterGate;
@@ -48,14 +50,16 @@ export abstract class SessionResources {
   protected closed = false;
   #downloadsReady?: Promise<string | null>;
 
-  constructor(control: Contracts.BrowserControl) {
+  constructor(control: Contracts.BrowserControl, secretVault?: Contracts.SecretResolver) {
     this.control = control;
+    this.secretVault = secretVault;
     this.bridge = extractCdpBridge(control);
     const allowNetworkToggle = control.role !== "observer" && control.capability !== "read";
     this.writers = getGuardedControlBridge(control)?.writers ?? new WriterGate();
     this.capture = new NetworkCapture(this.bridge, {
       allowNetworkToggle,
       isExternalWriterActive: () => this.writers.paused,
+      ...(secretVault ? { secretVault } : {}),
     });
     this.handoffCtrl = new Handoff.HandoffController(control, this.bridge, this.writers);
     this.screencast = getGuardedControlBridge(control)?.screencast ?? null;
@@ -393,9 +397,14 @@ export abstract class SessionResources {
       sourceUrl,
       ...(docStatus !== undefined ? { documentStatus: docStatus } : {}),
       traceOutcome: trace.terminalOutcome,
-      networkReceipts: [...this.control.networkReceipts(), ...unfinishedResponded],
-      apiExchanges: this.capture.getApiExchanges(),
-      ...(pendingApiRequests.length > 0 ? { pendingApiRequests } : {}),
+      networkReceipts: redactVaultValue(
+        [...this.control.networkReceipts(), ...unfinishedResponded],
+        this.secretVault,
+      ),
+      apiExchanges: redactVaultValue(this.capture.getApiExchanges(), this.secretVault),
+      ...(pendingApiRequests.length > 0
+        ? { pendingApiRequests: redactVaultValue(pendingApiRequests, this.secretVault) }
+        : {}),
       redactedFields: this.capture.getRedactedFields(),
       ...(rec?.recordingId ? { recording: rec } : {}),
     });

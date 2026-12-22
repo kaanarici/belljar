@@ -46,6 +46,8 @@ export {
   type Socks5ErrorCode,
 } from "./egress/socks5.ts";
 export {
+  type BlindInjectionEntry,
+  composeSecretVaults,
   generateTotp,
   HostEgressBroker,
   isLoopbackIp,
@@ -53,7 +55,9 @@ export {
   type OutboundRequest,
   parseTargetUrl,
   redactUrl,
+  type SecretRegistrationTx,
   SecretVault,
+  type SecretVaultLike,
   type SelectedProxyExit,
   type UpstreamProxyExitHealth,
   UpstreamProxyPool,

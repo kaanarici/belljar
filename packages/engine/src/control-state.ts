@@ -3,7 +3,8 @@ import type * as Contracts from "@belljar/contracts";
 import { ControlAuthError, createEmptyResourceByteMap, TabError } from "@belljar/contracts";
 import { CdpProtocolError, type QuietCdpClient } from "./cdp.ts";
 import { MAX_RECEIPTS_PER_LEASE } from "./egress/broker-state.ts";
-import { BoundedRing, type HostEgressBroker, redactHeaders, type SecretVault } from "./egress.ts";
+import { type SecretVaultLike, scrubHeaderValues } from "./egress/vault-compose.ts";
+import { BoundedRing, type HostEgressBroker, redactHeaders } from "./egress.ts";
 import type { CoherentIdentity } from "./identity.ts";
 import * as TargetPolicy from "./target-policy.ts";
 
@@ -75,7 +76,7 @@ export interface QuietBrowserControlOptions {
   identity?: CoherentIdentity;
   assertActive: () => void;
   /** Fails any request that carries a vault secret to an origin outside that secret's scope. */
-  secretVault?: SecretVault;
+  secretVault?: SecretVaultLike;
   onExfilAttempt?: (event: Contracts.ExfilAttemptEvent) => void;
   /** How native JS dialogs are answered (default `dismiss`); see `JavaScriptDialogPolicy`. */
   dialogPolicy?: Contracts.JavaScriptDialogPolicy;
@@ -122,7 +123,7 @@ export class ControlState {
   readonly renderProfile?: Contracts.RenderProfile;
   readonly identity?: CoherentIdentity;
   readonly assertActive: () => void;
-  readonly secretVault?: SecretVault;
+  readonly secretVault?: SecretVaultLike;
   /** Socket rule set (JSON) last sent per CDP session, and its send, so unchanged rules are not resent. */
   readonly socketRules = new Map<string, { readonly key: string; readonly armed: Promise<void> }>();
   /** Sessions whose Network domain is on. Chrome holds a repeat `Network.enable` while a request is paused. */
@@ -240,7 +241,6 @@ export class ControlState {
   ticket(): TabTicket {
     return { sessionId: this.#sessionId, epoch: this.#epoch };
   }
-
   isCurrent(ticket: TabTicket): boolean {
     return ticket.epoch === this.#epoch && ticket.sessionId === this.#sessionId;
   }
@@ -319,7 +319,7 @@ export class ControlState {
     if (sessionId !== this.#sessionId || (this.#mainFrameId && frameId && frameId !== this.#mainFrameId))
       return;
     this.#lastMainDocumentStatus = status;
-    this.#lastMainDocumentHeaders = redactHeaders(headers);
+    this.#lastMainDocumentHeaders = scrubHeaderValues(redactHeaders(headers), this.secretVault);
   }
 
   /** Records a refused document redirect on the active tab; returns false for any other session. */

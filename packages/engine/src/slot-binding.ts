@@ -1,6 +1,7 @@
 import type * as Contracts from "@belljar/contracts";
 import type { BrowserSlot, OrphanedChromeCleanup } from "./browser-slots.ts";
 import type { CdpSendOptions } from "./cdp.ts";
+import { SecretVault } from "./egress.ts";
 import { loadConfinedExtensions } from "./extensions.ts";
 import * as Identity from "./identity.ts";
 import type { LeaseRecordBase } from "./lease-capacity.ts";
@@ -31,6 +32,8 @@ export interface ActiveLeaseRecord extends LeaseRecordBase {
   slotAbortController?: AbortController;
   pendingCreateSlot?: Promise<void>;
   extensionBootstrap?: ExtensionTargetBootstrap;
+  /** Lease-scoped secrets, layered over the provider vault and wiped when the lease ends. */
+  secretVault?: SecretVault;
 }
 
 export async function bindSlot(
@@ -62,7 +65,15 @@ async function bindSlotInner(
 ) {
   const rebindStart = performance.now();
   const generation = record.machine.transition("rebinding", lease.generation);
-  slot.broker.bind(lease.leaseId, generation, record.spec.egressPolicy, record.spec.upstreamProxy);
+  record.secretVault ??= new SecretVault();
+  slot.broker.bind(
+    lease.leaseId,
+    generation,
+    record.spec.egressPolicy,
+    record.spec.upstreamProxy,
+    record.secretVault,
+    record.spec.principalId,
+  );
   const rebindMs = Math.round(performance.now() - rebindStart);
 
   const contextStart = performance.now();

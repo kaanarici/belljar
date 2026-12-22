@@ -24,6 +24,7 @@ import { RemoteLeaseProvider } from "./remote-provider.ts";
 import { BrowserSession, type SessionLineage } from "./session.ts";
 import * as SessionOpen from "./session-open.ts";
 import { createRemoteSessionOps, type SessionOpsFacade } from "./session-ops.ts";
+import { createSessionSecretBackend } from "./session-secrets.ts";
 import type { WebhookDlqQuery } from "./webhooks.ts";
 
 interface SessionOrigin {
@@ -156,41 +157,25 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     return this.#localReads;
   }
 
-  registerGraduatedRead(
+  registerGraduatedRead = (
     plan: Contracts.GraduatedReadPlan,
     options?: GraduatedReads.RegisterGraduatedReadOptions,
-  ): Promise<Contracts.GraduatedReadPlanSummary> {
-    return this.#reads().registerGraduatedRead(plan, options);
-  }
-
-  listGraduatedReads(): Promise<Contracts.GraduatedReadPlanSummary[]> {
-    return this.#reads().listGraduatedReads();
-  }
-
+  ) => this.#reads().registerGraduatedRead(plan, options);
+  listGraduatedReads = () => this.#reads().listGraduatedReads();
   /** Runs a registered plan over plain HTTP before any lease; drift resolves to `{ ok: false, quarantine: true }`. */
-  executeGraduatedRead(
-    planId: string,
-    options?: GraduatedReads.ExecuteGraduatedReadCallOptions,
-  ): Promise<Contracts.GraduatedReadExecutionResult> {
-    return this.#reads().executeGraduatedRead(planId, options);
-  }
-
-  deleteGraduatedRead(planId: string): Promise<boolean> {
-    return this.#reads().deleteGraduatedRead(planId);
-  }
-
+  executeGraduatedRead = (planId: string, options?: GraduatedReads.ExecuteGraduatedReadCallOptions) =>
+    this.#reads().executeGraduatedRead(planId, options);
+  deleteGraduatedRead = (planId: string) => this.#reads().deleteGraduatedRead(planId);
   async warmup(count?: number, profile: Contracts.RenderProfile = this.defaultRenderProfile): Promise<void> {
     if (!this.localProvider) return;
     await this.localProvider.warmup(profile, count);
   }
-
   #remote(): RemoteLeaseProvider {
     if (this.closed) throw browserClosed();
     if (!(this.provider instanceof RemoteLeaseProvider))
       throw new Error("This operation requires a remote endpoint");
     return this.provider;
   }
-
   #remoteAudit(): RemoteAuditClient {
     this.#remote();
     if (!this.#audit) throw new Error("This operation requires a remote endpoint");
@@ -379,7 +364,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         control instanceof RemoteBrowserControl
           ? createRemoteSessionOps(control)
           : new LocalSession(control, {
-              secretVault: this.#secretVault,
+              secretVault: this.localProvider?.getLeaseSecretVault(lease.leaseId) ?? this.#secretVault,
               principalId: spec.principalId,
               credentialId: controlToken.tokenId,
               ...(origin.uploadRoots ? { uploadRoots: origin.uploadRoots } : {}),
@@ -429,7 +414,15 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         lineage: {
           ...(origin.forkMetadata ? { forkMetadata: origin.forkMetadata } : {}),
           egressPolicy: spec.egressPolicy,
-          secretTripwire: this.#secretTripwireWired,
+          secretTripwire:
+            control instanceof RemoteBrowserControl ? control.secretsSupported : this.#secretTripwireWired,
+          secrets: createSessionSecretBackend({
+            control,
+            lease,
+            localProvider: this.localProvider,
+            browserVault: this.#secretVault,
+            secretTripwireWired: this.#secretTripwireWired,
+          }),
           fork: (parent, count, options) => this.#fork(parent, spec, nextOrigin, count, options),
         },
         onClosed: () => {

@@ -33,7 +33,6 @@ export class RuntimeSession extends SessionResources {
     isClosed: () => this.closed,
   });
   private readonly idempotencyLedger = new Executor.IdempotencyLedger();
-  private readonly secretVault?: Contracts.SecretResolver;
   private readonly principalId?: string;
   private readonly uploadRoots: readonly string[];
   private readonly humanize?: boolean | Contracts.HumanizeOptions;
@@ -46,8 +45,7 @@ export class RuntimeSession extends SessionResources {
   #oneShotDialogGen: number | null = null;
 
   constructor(control: Contracts.BrowserControl, options: RuntimeSessionOptions = {}) {
-    super(control);
-    this.secretVault = options.secretVault;
+    super(control, options.secretVault);
     this.principalId = options.principalId;
     this.uploadRoots = [...(options.uploadRoots ?? [])];
     this.humanize = options.humanize;

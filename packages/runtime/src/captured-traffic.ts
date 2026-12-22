@@ -1,16 +1,34 @@
 import { debuglog } from "node:util";
-import type { CapturedApiExchange } from "@belljar/contracts";
+import type { CapturedApiExchange, SecretResolver } from "@belljar/contracts";
 import {
   boundExchangeToByteLimit,
+  type CapturedExchangeMeta,
+  type ExchangeMeta,
+  type ExchangeSlice,
   estimateExchangeBytes,
   initiatorSignatureOf,
   normalizeLimit,
+  type ObservedApiExchange,
+  type ObservedRequestOutcome,
   tryParseJson,
 } from "./captured-traffic-utils.ts";
 import type { CdpSessionBridge } from "./cdp-bridge.ts";
-import { redactRecordHeaders, sanitizeJsonValue, sanitizeUrlAndQuery } from "./network-redaction.ts";
+import {
+  redactRecordHeaders,
+  redactVaultText,
+  redactVaultValue,
+  sanitizeJsonValue,
+  sanitizeUrlAndQuery,
+} from "./network-redaction.ts";
 
-export { estimateExchangeBytes };
+export {
+  type CapturedExchangeMeta,
+  type ExchangeMeta,
+  type ExchangeSlice,
+  estimateExchangeBytes,
+  type ObservedApiExchange,
+  type ObservedRequestOutcome,
+};
 
 export const DEFAULT_MAX_CAPTURED_EXCHANGES = 500;
 export const DEFAULT_MAX_CAPTURED_EXCHANGE_BYTES = 16 * 1024 * 1024;
@@ -35,52 +53,12 @@ const PASSIVE_RESOURCE_TYPES = new Set([
   "preflight",
 ]);
 
-/** Internal per-exchange metadata kept off the public `CapturedApiExchange` wire type. */
-export interface ExchangeMeta {
-  seq: number;
-  resourceType: string;
-  startedAtMs: number;
-}
-
-export type CapturedExchangeMeta = ExchangeMeta;
-
-/** A captured exchange tagged with the CDP resource type of the request that produced it. */
-export type ObservedApiExchange = CapturedApiExchange & { resourceType: string };
-export interface ExchangeSlice {
-  readonly exchanges: CapturedApiExchange[];
-  readonly nextCursor: number;
-  readonly dropped: number;
-}
-
-/** Synchronous request lifecycle view for positive-evidence settlement (includes in-flight and failed). */
-export interface ObservedRequestOutcome {
-  readonly seq: number;
-  readonly requestId: string;
-  readonly method: string;
-  readonly url: string;
-  readonly origin: string;
-  readonly pathname: string;
-  readonly resourceType: string;
-  readonly frameId?: string;
-  readonly initiatorSig?: string;
-  readonly isAmbient: boolean;
-  readonly startedAtMs: number;
-  readonly isApiCandidate: boolean;
-  readonly isStreaming: boolean;
-  readonly isSettleIgnored: boolean;
-  readonly status?: number;
-  readonly finished: boolean;
-  readonly failed: boolean;
-  readonly canceled: boolean;
-  readonly errorText?: string;
-  readonly completedAtMs?: number;
-}
-
 export interface CapturedTrafficOptions {
   readonly maxExchanges?: number;
   readonly maxExchangeBytes?: number;
   /** True while a driver or person owns/pauses the lease; traffic then is not idle background polling. */
   readonly isExternalWriterActive?: () => boolean;
+  readonly secretVault?: SecretResolver;
 }
 
 export interface TrackedPendingRequest {
@@ -127,6 +105,7 @@ export class CapturedTraffic {
   private readonly maxExchanges: number;
   private readonly maxExchangeBytes: number;
   private readonly isExternalWriterActive?: () => boolean;
+  private readonly secretVault?: SecretResolver;
   private readonly exchangeSizes: number[] = [];
   private totalBytes = 0;
   private evictedCount = 0;
@@ -140,6 +119,7 @@ export class CapturedTraffic {
     this.maxExchanges = normalizeLimit(options.maxExchanges, DEFAULT_MAX_CAPTURED_EXCHANGES);
     this.maxExchangeBytes = normalizeLimit(options.maxExchangeBytes, DEFAULT_MAX_CAPTURED_EXCHANGE_BYTES);
     this.isExternalWriterActive = options.isExternalWriterActive;
+    this.secretVault = options.secretVault;
   }
 
   get isActionActive(): boolean {
@@ -184,7 +164,10 @@ export class CapturedTraffic {
   }
 
   pushExchange(exchange: CapturedApiExchange, meta: CapturedExchangeMeta): void {
-    const bounded = boundExchangeToByteLimit(exchange, this.maxExchangeBytes);
+    const bounded = boundExchangeToByteLimit(
+      redactVaultValue(exchange, this.secretVault),
+      this.maxExchangeBytes,
+    );
     if (!bounded) {
       this.evictedCount += this.exchanges.length + 1;
       this.exchanges.length = 0;
@@ -227,16 +210,26 @@ export class CapturedTraffic {
     const total = this.totalCapturedCount;
     if (cursor < this.evictedCount || cursor > total) {
       const dropped = cursor < this.evictedCount ? this.evictedCount - cursor : cursor - total;
-      return { exchanges: this.exchanges.slice(), nextCursor: total, dropped };
+      return {
+        exchanges: redactVaultValue(this.exchanges.slice(), this.secretVault),
+        nextCursor: total,
+        dropped,
+      };
     }
-    return { exchanges: this.exchanges.slice(cursor - this.evictedCount), nextCursor: total, dropped: 0 };
+    return {
+      exchanges: redactVaultValue(this.exchanges.slice(cursor - this.evictedCount), this.secretVault),
+      nextCursor: total,
+      dropped: 0,
+    };
   }
 
   observedSince(sinceSeq: number): ObservedApiExchange[] {
     const out: ObservedApiExchange[] = [];
     for (const exchange of this.exchanges) {
       const meta = this.exchangeMeta.get(exchange);
-      if (meta && meta.seq > sinceSeq) out.push({ ...exchange, resourceType: meta.resourceType });
+      if (meta && meta.seq > sinceSeq) {
+        out.push(redactVaultValue({ ...exchange, resourceType: meta.resourceType }, this.secretVault));
+      }
     }
     return out;
   }
@@ -247,7 +240,10 @@ export class CapturedTraffic {
     canceled: boolean,
     errorText?: string,
   ): void {
-    const { url } = sanitizeUrlAndQuery(tracked.rawUrl, this.redactedFields);
+    const url = redactVaultText(
+      sanitizeUrlAndQuery(tracked.rawUrl, this.redactedFields).url,
+      this.secretVault,
+    );
     const isAmbient =
       tracked.isAmbient || Boolean(tracked.ambientKey && this.ambientKeys.has(tracked.ambientKey));
     this.outcomes.push({
@@ -269,7 +265,7 @@ export class CapturedTraffic {
       finished: !failed,
       failed,
       canceled,
-      ...(errorText ? { errorText } : {}),
+      ...(errorText ? { errorText: redactVaultText(errorText, this.secretVault) } : {}),
       completedAtMs: Date.now(),
     });
     if (this.outcomes.length > 256) {
@@ -285,12 +281,13 @@ export class CapturedTraffic {
           ? `${rec.frameId ?? ""}\0${rec.method}\0${rec.origin}\0${rec.pathname}\0${rec.initiatorSig}`
           : undefined;
         const promotedAmbient = !rec.isAmbient && Boolean(key && this.ambientKeys.has(key));
-        out.push(promotedAmbient ? { ...rec, isAmbient: true } : rec);
+        const item = promotedAmbient ? { ...rec, isAmbient: true } : rec;
+        out.push(redactVaultValue(item, this.secretVault));
       }
     }
     for (const req of this.inFlight.values()) {
       if (req.seq <= sinceSeq) continue;
-      const { url } = sanitizeUrlAndQuery(req.rawUrl, this.redactedFields);
+      const url = redactVaultText(sanitizeUrlAndQuery(req.rawUrl, this.redactedFields).url, this.secretVault);
       const isAmbient = req.isAmbient || Boolean(req.ambientKey && this.ambientKeys.has(req.ambientKey));
       out.push({
         seq: req.seq,
@@ -341,8 +338,6 @@ export class CapturedTraffic {
         parsedOrigin = parsed.origin;
         parsedPath = parsed.pathname;
       } catch {
-        // ignore invalid URL
-
         debuglog("belljar")("captured-traffic: Could not parse request path");
       }
 
@@ -428,8 +423,6 @@ export class CapturedTraffic {
           : resBody.body;
       }
     } catch {
-      // Body may be unavailable for empty 204/304 or redirected responses.
-
       debuglog("belljar")("captured-traffic: Response body unavailable");
     }
 
@@ -441,8 +434,6 @@ export class CapturedTraffic {
         });
         rawRequestBody = postRes.postData;
       } catch {
-        // ignore
-
         debuglog("belljar")("captured-traffic: Request body unavailable");
       }
     }

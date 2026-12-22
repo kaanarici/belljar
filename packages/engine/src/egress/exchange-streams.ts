@@ -9,7 +9,7 @@ import {
 } from "./broker-state.ts";
 import type { BodyPrefix } from "./broker-streams.ts";
 import type { BodyScanner } from "./secret-tripwire.ts";
-import { parseTargetUrl, redactHeaders, resolveAndValidateTarget } from "./target-policy.ts";
+import { parseTargetUrl, resolveAndValidateTarget } from "./target-policy.ts";
 
 export interface HttpExchange {
   req: http.IncomingMessage;
@@ -139,7 +139,7 @@ export async function forwardResponse(
       return;
     }
     const status = upstreamRes.statusCode ?? 502;
-    const redactedResHeaders = redactHeaders(upstreamRes.headers);
+    const redactedResHeaders = state.scrubHeaders(upstreamRes.headers);
     const resHeadBytes = estimateHttpHeadBytes(
       `HTTP/${upstreamRes.httpVersion || "1.1"} ${status} ${upstreamRes.statusMessage || ""}`,
       upstreamRes.headers,

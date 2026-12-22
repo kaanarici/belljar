@@ -15,6 +15,8 @@ export const AUDIT_EVENT_TYPES = [
   "auth.denied",
   "auth.anon_denied_bucket",
   "egress.blocked",
+  "secret.registered",
+  "secret.deleted",
   "secret.filled",
   "secret.exfil_blocked",
   "profile.saved",

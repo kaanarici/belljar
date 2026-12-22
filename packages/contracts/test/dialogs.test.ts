@@ -85,6 +85,7 @@ describe("session capability rules", () => {
       "handoff",
       "tabs",
       "humanize",
+      "secrets",
     ];
     const mcp = describeSessionCapabilities({
       transport: "local",
@@ -93,7 +94,14 @@ describe("session capability rules", () => {
       surface: "mcp",
     });
     expect(supported(mcp)).toEqual(exposed);
-    expect(mcp.features.secrets).toEqual({ supported: false, reason: "not_exposed_on_surface" });
+    expect(mcp.features.secrets).toEqual({ supported: true });
+    const mcpUnwired = describeSessionCapabilities({
+      transport: "local",
+      ...owner,
+      secretTripwire: false,
+      surface: "mcp",
+    });
+    expect(mcpUnwired.features.secrets).toEqual({ supported: false, reason: "secret_tripwire_unwired" });
     const cli = describeSessionCapabilities({ transport: "remote", ...owner, surface: "cli" });
     expect(supported(cli)).toEqual([
       "watch",
@@ -106,6 +114,7 @@ describe("session capability rules", () => {
       "tabs",
       "humanize",
     ]);
+    expect(cli.features.secrets).toEqual({ supported: false, reason: "not_exposed_on_surface" });
     expect(cli.features.rawCdp).toEqual({ supported: false, reason: "not_exposed_on_surface" });
     expect(
       describeSessionCapabilities({ transport: "remote", role: "owner", capability: "read", surface: "cli" })

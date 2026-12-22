@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./secrets": "./src/secrets-public.ts"
   },
   "dependencies": {
     "@belljar/bridge": "workspace:*",

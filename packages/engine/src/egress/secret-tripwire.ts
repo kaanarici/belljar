@@ -1,54 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createHmac } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
-import { SecretVaultError } from "@belljar/contracts";
+import { isLoopbackHost, SecretVaultError } from "@belljar/contracts";
+import {
+  type SecretInjectionRule,
+  validateBlindInjectValue,
+  validateSecretInjectionRule,
+} from "@belljar/contracts/secrets";
+import { type BlindInjectionEntry, matchesBlindRule } from "./blind-injection.ts";
+import { buildNeedles, type Needle } from "./secret-needles.ts";
+import { decodeBase32, generateTotp, TOTP_PERIOD_MS } from "./totp.ts";
 
 const DEFAULT_MIN_LENGTH = 6;
 const SECRET_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
-/** Bytes the broker buffers (and scans) before dialing; the rest of a body is scanned as it streams. */
+/** Registration handle returned by `registerWithRestore` for safe commit or rollback. */
+export interface SecretRegistrationTx {
+  readonly handle: Contracts.SecretHandle;
+  commit(): void;
+  rollback(): void;
+}
 export const SECRET_SCAN_BODY_LIMIT = 256 * 1024;
-/** Shortest secret prefix redacted when a renderer truncated the value with `…`. */
 const TRUNCATED_PREFIX_MIN = 6;
 const EMPTY = Buffer.alloc(0);
-const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-/** RFC 6238 defaults that every mainstream authenticator uses. */
-export const TOTP_PERIOD_MS = 30_000;
-const TOTP_DIGITS = 6;
-/** A seed under 80 bits is too weak to be a real TOTP key (RFC 4226 asks for 128, recommends 160). */
 const TOTP_MIN_KEY_BYTES = 10;
-/** Issued codes stay on the tripwire for their own window plus one (clock skew), then only redaction keeps them. */
 const TOTP_TRIPWIRE_WINDOWS = 2;
 const TOTP_REDACTION_KEEP = 16;
-
-/** Decodes an RFC 4648 base32 string (case-insensitive; spaces, dashes, and `=` padding ignored). */
-export function decodeBase32(input: string): Buffer {
-  const clean = input.replace(/[\s=-]/g, "").toUpperCase();
-  const out: number[] = [];
-  let bits = 0;
-  let acc = 0;
-  for (const ch of clean) {
-    const v = BASE32_ALPHABET.indexOf(ch);
-    if (v === -1) throw new SecretVaultError("invalid_secret", "TOTP seed is not valid base32");
-    acc = (acc << 5) | v;
-    bits += 5;
-    if (bits >= 8) {
-      bits -= 8;
-      out.push((acc >>> bits) & 0xff);
-    }
-  }
-  return Buffer.from(out);
-}
-
-/** RFC 6238 TOTP (HMAC-SHA1, 30s period, 6 digits) for `key` at `timeMs`. */
-export function generateTotp(key: Uint8Array, timeMs: number = Date.now()): string {
-  const counter = Buffer.alloc(8);
-  counter.writeBigUInt64BE(BigInt(Math.floor(timeMs / TOTP_PERIOD_MS)));
-  const mac = createHmac("sha1", key).update(counter).digest();
-  const offset = (mac[mac.length - 1] ?? 0) & 0x0f;
-  const binary = mac.readUInt32BE(offset) & 0x7fffffff;
-  return String(binary % 10 ** TOTP_DIGITS).padStart(TOTP_DIGITS, "0");
-}
 
 export interface OutboundRequest {
   readonly url: string;
@@ -62,12 +38,6 @@ export interface BodyScanner {
   push(chunk: Uint8Array): { readonly forward: Buffer; readonly exfil: Contracts.ExfilAttemptEvent | null };
   /** Releases the held-back tail once the body has ended cleanly. */
   end(): Buffer;
-}
-
-interface Needle {
-  readonly text: string;
-  readonly bytes: Buffer;
-  readonly encoding: Contracts.ExfilEncoding;
 }
 
 interface StoredSecret {
@@ -99,36 +69,6 @@ function httpOrigin(raw: string): string | null {
   }
 }
 
-function lowerHex(text: string): string {
-  return text.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
-}
-
-/** Percent-encodes non-printable/non-ASCII bytes and `reserved`, as a browser serializes a URL part. */
-function percentEncode(value: string, reserved: string): string {
-  let out = "";
-  for (const byte of Buffer.from(value, "utf8")) {
-    const ch = String.fromCharCode(byte);
-    out +=
-      byte < 0x21 || byte > 0x7e || reserved.includes(ch)
-        ? `%${byte.toString(16).toUpperCase().padStart(2, "0")}`
-        : ch;
-  }
-  return out;
-}
-
-/**
- * Base64 of the secret at each of the three byte alignments it can take inside a larger encoded blob
- * (e.g. `Basic base64(user:secret)`), keeping only the characters derived from secret bytes alone.
- */
-function base64Windows(bytes: Buffer, encoding: "base64" | "base64url"): string[] {
-  const windows: string[] = [];
-  for (let pad = 0; pad < 3; pad++) {
-    const encoded = Buffer.concat([Buffer.alloc(pad), bytes]).toString(encoding);
-    windows.push(encoded.slice(Math.ceil((pad * 8) / 6), Math.floor(((pad + bytes.length) * 8) / 6)));
-  }
-  return windows;
-}
-
 /** `ws:`/`wss:` URLs compare against their `http:`/`https:` origin. */
 function websocketHttpOrigin(raw: string): string | null {
   try {
@@ -141,39 +81,53 @@ function websocketHttpOrigin(raw: string): string | null {
   }
 }
 
-function buildNeedles(value: string): Needle[] {
-  const needles: Needle[] = [];
-  const add = (text: string, encoding: Contracts.ExfilEncoding): void => {
-    if (text.length > 0 && !needles.some((n) => n.text === text))
-      needles.push({ text, bytes: Buffer.from(text, "utf8"), encoding });
-  };
-  add(value, "raw");
-  const once = encodeURIComponent(value);
-  add(once, "url_encoded");
-  add(lowerHex(once), "url_encoded");
-  add(new URLSearchParams({ v: value }).toString().slice(2), "url_encoded");
-  // WHATWG URL path and special-scheme query serializations: what Chrome actually puts on the wire.
-  add(percentEncode(value, '"#<>?`{}'), "url_encoded");
-  add(percentEncode(value, `"#<>'`), "url_encoded");
-  const twice = encodeURIComponent(once);
-  add(twice, "double_url_encoded");
-  add(lowerHex(twice), "double_url_encoded");
-  const bytes = Buffer.from(value, "utf8");
-  for (const window of base64Windows(bytes, "base64")) add(window, "base64");
-  for (const window of base64Windows(bytes, "base64url")) add(window, "base64url");
-  return needles;
+function visibleTo(secret: StoredSecret, principalId: string | undefined): boolean {
+  return secret.handle.principalId === undefined || secret.handle.principalId === principalId;
 }
 
-/**
- * Holds secrets by name, hands plaintext only to pages on allowed origins, and flags outbound requests
- * that carry a secret (raw or commonly encoded) to any other origin. Defense in depth, not taint tracking.
- */
+function validateInjection(
+  name: string,
+  type: Contracts.SecretType,
+  value: string,
+  inject: SecretInjectionRule,
+  allowedOrigins: readonly string[],
+): SecretInjectionRule {
+  if (type === "totp")
+    throw new SecretVaultError("invalid_secret", "TOTP secrets cannot use blind injection");
+  for (const origin of allowedOrigins) {
+    const parsed = URL.parse(origin);
+    if (parsed?.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
+      throw new SecretVaultError(
+        "invalid_secret",
+        `${name} blind injection requires https for non-loopback origins`,
+      );
+    }
+  }
+  const rule = validateSecretInjectionRule(inject);
+  if (!rule.ok)
+    throw new SecretVaultError("invalid_secret", `${name} has an invalid inject rule: ${rule.reason}`);
+  const bad = validateBlindInjectValue(value, rule.value.target);
+  if (bad) throw new SecretVaultError("invalid_secret", `${name} value cannot be blind-injected: ${bad}`);
+  return rule.value;
+}
+
 export class SecretVault implements Contracts.SecretResolver {
   readonly #secrets = new Map<string, StoredSecret>();
   readonly #registerListeners = new Set<() => void>();
   #redactionOrder: ReadonlyArray<{ readonly text: string; readonly replacement: string }> = [];
 
   register(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
+    const tx = this.registerWithRestore(name, value, options);
+    tx.commit();
+    return tx.handle;
+  }
+
+  /** Registers `name` and returns a commit/rollback handle that restores any prior entry safely on failure. */
+  registerWithRestore(
+    name: string,
+    value: string,
+    options: Contracts.SecretScopeOptions,
+  ): SecretRegistrationTx {
     if (!SECRET_NAME.test(name)) {
       throw new SecretVaultError("invalid_secret", "name must be 1-64 chars of [A-Za-z0-9_.-]");
     }
@@ -200,6 +154,9 @@ export class SecretVault implements Contracts.SecretResolver {
       }
       if (!allowedOrigins.includes(origin)) allowedOrigins.push(origin);
     }
+    const inject = options.inject
+      ? validateInjection(name, type, value, options.inject, allowedOrigins)
+      : undefined;
     const principalId = options.principalId?.trim();
     if (options.principalId !== undefined && !principalId) {
       throw new SecretVaultError("invalid_secret", `${name} has an empty principalId`);
@@ -209,24 +166,27 @@ export class SecretVault implements Contracts.SecretResolver {
       allowedOrigins: Object.freeze(allowedOrigins),
       ...(principalId ? { principalId } : {}),
       ...(totpKey ? { type: "totp" as const } : {}),
+      ...(inject ? { inject } : {}),
+      ...(inject && options.allowDomFill !== true ? { blindOnly: true } : {}),
     });
     const rendered = value.replace(/\s+/g, " ").trim();
     const needles = buildNeedles(value);
     if (totpKey) {
-      // Authenticator apps show seeds grouped and lowercased; guard the canonical form too.
       const canonical = value.replace(/[\s=-]/g, "").toUpperCase();
       for (const extra of buildNeedles(canonical)) {
         if (!needles.some((n) => n.text === extra.text)) needles.push(extra);
       }
     }
-    this.#secrets.set(name, {
+    const prior = this.#secrets.get(name);
+    const next: StoredSecret = {
       handle,
       value,
       needles,
       rendered,
       ...(totpKey ? { totpKey } : {}),
       issued: [],
-    });
+    };
+    this.#secrets.set(name, next);
     this.#rebuildRedaction();
     for (const listener of [...this.#registerListeners]) {
       try {
@@ -235,7 +195,24 @@ export class SecretVault implements Contracts.SecretResolver {
         debuglog("belljar")(`secret-tripwire: register listener failed: ${String(error)}`);
       }
     }
-    return handle;
+    let settled = false;
+    return {
+      handle,
+      commit: () => {
+        if (settled) return;
+        settled = true;
+        prior?.totpKey?.fill(0);
+      },
+      rollback: () => {
+        if (settled) return;
+        settled = true;
+        if (this.#secrets.get(name) !== next) return;
+        next.totpKey?.fill(0);
+        if (prior) this.#secrets.set(name, prior);
+        else this.#secrets.delete(name);
+        this.#rebuildRedaction();
+      },
+    };
   }
 
   /** Runs `listener` synchronously after every successful `register`; returns an idempotent unsubscribe. */
@@ -247,11 +224,22 @@ export class SecretVault implements Contracts.SecretResolver {
     };
   }
 
+  /** Metadata for `name`; a secret scoped to another principal is indistinguishable from a missing one. */
+  getHandle(name: string, principalId?: string): Contracts.SecretHandle | undefined {
+    const secret = this.#secrets.get(name);
+    return secret && visibleTo(secret, principalId) ? secret.handle : undefined;
+  }
+
   resolveForOrigin(name: string, currentOrigin: string, principalId?: string): string {
     const secret = this.#secrets.get(name);
-    // A secret scoped to another principal is indistinguishable from a missing one.
-    if (!secret || (secret.handle.principalId !== undefined && secret.handle.principalId !== principalId)) {
+    if (!secret || !visibleTo(secret, principalId)) {
       throw new SecretVaultError("unknown_secret", `no secret named ${name}`);
+    }
+    if (secret.handle.blindOnly === true) {
+      throw new SecretVaultError(
+        "blind_only_secret",
+        `${name} is blind-inject only and cannot be filled into page DOM`,
+      );
     }
     const origin = httpOrigin(currentOrigin);
     if (origin === null || !secret.handle.allowedOrigins.includes(origin)) {
@@ -267,6 +255,26 @@ export class SecretVault implements Contracts.SecretResolver {
     if (secret.issued.length > TOTP_REDACTION_KEEP) secret.issued.shift();
     this.#rebuildRedaction();
     return code;
+  }
+
+  /** Blind injections whose origin, path, and method match `url`/`method`, for `principalId`'s session. */
+  resolveBlindInjections(url: string, method: string, principalId?: string): BlindInjectionEntry[] {
+    const parsed = URL.parse(url);
+    if (!parsed) return [];
+    const out: BlindInjectionEntry[] = [];
+    for (const secret of this.#secrets.values()) {
+      const { handle } = secret;
+      if (!handle.inject || !visibleTo(secret, principalId)) continue;
+      const entry: BlindInjectionEntry = {
+        secretName: handle.name,
+        value: secret.value,
+        rule: handle.inject,
+        allowedOrigins: handle.allowedOrigins,
+        ...(handle.principalId ? { principalId: handle.principalId } : {}),
+      };
+      if (matchesBlindRule(parsed, method, entry)) out.push(entry);
+    }
+    return out;
   }
 
   /** First secret found (URL, headers, then the whole body) in a request bound outside its scope, or `null`. */
@@ -367,12 +375,14 @@ export class SecretVault implements Contracts.SecretResolver {
   }
 
   delete(name: string): boolean {
+    this.#secrets.get(name)?.totpKey?.fill(0);
     const deleted = this.#secrets.delete(name);
     if (deleted) this.#rebuildRedaction();
     return deleted;
   }
 
   clear(): void {
+    for (const secret of this.#secrets.values()) secret.totpKey?.fill(0);
     this.#secrets.clear();
     this.#redactionOrder = [];
   }

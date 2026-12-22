@@ -242,7 +242,11 @@ export async function handleControl(ctx: Lease.LeaseContext, params: ControlPara
       }
       return {
         status: 200,
-        reply: { grant: replayed, meta: managed.opLane.buildMetaDelta(managed.runtime) },
+        reply: {
+          grant: replayed,
+          meta: managed.opLane.buildMetaDelta(managed.runtime),
+          secretsSupported: Boolean(ctx.backend.leaseSecrets),
+        },
       };
     }
 
@@ -260,7 +264,11 @@ export async function handleControl(ctx: Lease.LeaseContext, params: ControlPara
     managed.attachedCapability = request.capability;
     return {
       status: 200,
-      reply: { grant: sessionGrant, meta: managed.opLane.buildMetaDelta(managed.runtime) },
+      reply: {
+        grant: sessionGrant,
+        meta: managed.opLane.buildMetaDelta(managed.runtime),
+        secretsSupported: Boolean(ctx.backend.leaseSecrets),
+      },
     };
   }
 

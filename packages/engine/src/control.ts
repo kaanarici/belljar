@@ -212,6 +212,11 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     return !this.#secretGuardsArmed && state.interceptsEveryRequest ? this.armSecretGuards() : null;
   }
 
+  /** Resolves once Fetch and socket guards hold for every secret registered so far. */
+  ensureSecretGuardsArmed(): Promise<void> {
+    return this.secretGuardsReady() ?? Promise.resolve();
+  }
+
   private afterSecretGuards<T>(run: () => Promise<T>): Promise<T> {
     const ready = this.secretGuardsReady();
     return ready ? ready.then(run) : run();

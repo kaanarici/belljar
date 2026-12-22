@@ -369,7 +369,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     if (statusObj.ready.humanize !== undefined) entry.resolvedHumanize = statusObj.ready.humanize;
     return { lease: readyLease, receipt: statusObj.ready.receipt, controlToken };
   }
-
   async openControl(
     lease: Contracts.ReadyLease,
     capability: Contracts.ControlCapability,
@@ -381,7 +380,6 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     if (!bearer) {
       throw new ControlAuthError("missing_control_token", lease.leaseId, "missing owner bootstrap token");
     }
-
     const { data } = await this.requestJson<Contracts.ControlAttachReply>(
       HTTP_V1_ROUTES.leaseControl(entry.handle),
       {
@@ -401,6 +399,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       handle: entry.handle,
       sessionGrant: data.grant,
       initialMeta: data.meta,
+      secretsSupported: data.secretsSupported === true,
       provider: this,
     });
   }
@@ -457,7 +456,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
         headers: { "if-match": formatGenerationEtag(params.generation) },
         body: { op: "revoke", grantId: params.grantId } satisfies Contracts.ControlRequest,
       },
-      { leaseId: params.leaseId, generation: params.generation },
+      params,
     );
   }
 

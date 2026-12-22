@@ -2,7 +2,8 @@
 import type { CdpGateway } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
 import { sanitizeRetirementReceipt, WS_CLOSE_CODES } from "@belljar/contracts";
-import type { PinnedProxyHostMap } from "@belljar/engine";
+import type { RegisterLeaseSecretRequest } from "@belljar/contracts/secrets";
+import type { PinnedProxyHostMap, SecretRegistrationTx, SecretVaultLike } from "@belljar/engine";
 import {
   type LoadedProfile,
   ProfileAuthError,
@@ -94,6 +95,26 @@ export interface DaemonMetricsSnapshot {
   readonly egressBytesTotal: number;
 }
 
+/** Per-lease secret vault custody; absent on backends whose egress path has no tripwire (fails closed). */
+export interface DaemonLeaseSecretsBackend {
+  getVault(leaseId: string): SecretVaultLike | undefined;
+  register(
+    leaseId: string,
+    generation: number,
+    request: RegisterLeaseSecretRequest,
+    principalId: string,
+  ): Contracts.SecretHandle;
+  registerWithRestore?(
+    leaseId: string,
+    generation: number,
+    request: RegisterLeaseSecretRequest,
+    principalId: string,
+  ): SecretRegistrationTx;
+  list(leaseId: string, generation: number): Contracts.SecretHandle[];
+  delete(leaseId: string, generation: number, name: string): boolean;
+  clear(leaseId: string): void;
+}
+
 /** A host backend that may expose its admission controller so capacity can report real host sizing. */
 export interface DaemonHostBackend extends Contracts.HostBackend {
   admissionSnapshot?(): Contracts.HostAdmissionSnapshot;
@@ -104,6 +125,7 @@ export interface DaemonHostBackend extends Contracts.HostBackend {
     nextProxy: Contracts.UpstreamProxyConfig | null,
     options?: { closeActiveConnections?: boolean; pinnedProxyHosts?: PinnedProxyHostMap },
   ): Contracts.RotateProxyReply;
+  leaseSecrets?: DaemonLeaseSecretsBackend;
 }
 
 /** Host sizing behind admission: physical RAM/cores and the ceilings left after the reserve. */

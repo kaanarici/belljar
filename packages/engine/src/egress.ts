@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+
+export type { BlindInjectionEntry } from "./egress/blind-injection.ts";
 export { HostEgressBroker } from "./egress/broker.ts";
 export { MAX_RECEIPTS_PER_LEASE } from "./egress/broker-state.ts";
 export {
@@ -26,12 +28,10 @@ export {
 export { matchesProxyDomainPattern, resolveProxyChainForHost } from "./egress/proxy-routing.ts";
 export { BoundedRing } from "./egress/ring.ts";
 export {
-  decodeBase32,
-  generateTotp,
   type OutboundRequest,
   SECRET_SCAN_BODY_LIMIT,
+  type SecretRegistrationTx,
   SecretVault,
-  TOTP_PERIOD_MS,
 } from "./egress/secret-tripwire.ts";
 export { dialSocks5, Socks5Error } from "./egress/socks5.ts";
 export {
@@ -45,3 +45,5 @@ export {
   redactUrl,
   resolveAndValidateTarget,
 } from "./egress/target-policy.ts";
+export { decodeBase32, generateTotp, TOTP_PERIOD_MS } from "./egress/totp.ts";
+export { composeSecretVaults, type SecretVaultLike, scrubHeaderValues } from "./egress/vault-compose.ts";

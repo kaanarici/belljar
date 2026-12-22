@@ -33,6 +33,7 @@ import {
 } from "./http-request.ts";
 import { fileResponse, listStagedUploads, serveArchivedDownloads } from "./lease-artifacts.ts";
 import { listLeaseDownloads, resolveLeaseDownload } from "./lease-files.ts";
+import { handleLeaseSecretsRoute } from "./lease-secrets.ts";
 import type { DaemonLeaseManager } from "./leases.ts";
 import { handleLiveRoute } from "./live-route.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -320,6 +321,9 @@ async function serveLeaseResource(
     });
     return makeJsonResponse(200, metadata, requestId);
   }
+
+  const secrets = await handleLeaseSecretsRoute(req, subPath, leaseId, manager, requestId);
+  if (secrets) return secrets;
 
   if (req.method === "POST" && subPath === "/proxy") {
     return await handleLeaseProxyRotate(req, leaseId, manager, requestId);

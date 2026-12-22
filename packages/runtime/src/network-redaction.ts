@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import type { SecretResolver } from "@belljar/contracts";
 import { redactUrl } from "@belljar/engine";
 
 const SECRET_HEADER_PATTERN =
@@ -105,4 +106,22 @@ export function sanitizeUrlAndQuery(
   } catch {
     return { url: rawUrl, origin: "", pathname: "/", queryParams: {} };
   }
+}
+
+export function redactVaultText(text: string, vault: SecretResolver | undefined): string {
+  return vault && vault.size > 0 ? vault.redact(text) : text;
+}
+
+/** Deep-redacts strings inside captured network data when the vault holds active secrets. */
+export function redactVaultValue<T>(value: T, vault: SecretResolver | undefined): T {
+  if (!vault || vault.size === 0) return value;
+  const walk = (v: unknown): unknown => {
+    if (typeof v === "string") return vault.redact(v);
+    if (Array.isArray(v)) return v.map(walk);
+    if (v !== null && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
+      return Object.fromEntries(Object.entries(v).map(([k, item]) => [k, walk(item)]));
+    }
+    return v;
+  };
+  return walk(value) as T;
 }

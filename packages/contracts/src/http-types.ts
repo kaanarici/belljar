@@ -73,6 +73,9 @@ export const HTTP_V1_ROUTES = {
   leaseControl: (id: string) => `/v1/leases/${encodeURIComponent(id)}/control`,
   leaseOps: (id: string) => `/v1/leases/${encodeURIComponent(id)}/ops`,
   leaseProxy: (id: string) => `/v1/leases/${encodeURIComponent(id)}/proxy`,
+  leaseSecrets: (id: string) => `/v1/leases/${encodeURIComponent(id)}/secrets`,
+  leaseSecret: (id: string, name: string) =>
+    `/v1/leases/${encodeURIComponent(id)}/secrets/${encodeURIComponent(name)}`,
   leaseCdpBase: (id: string) => `/v1/leases/${encodeURIComponent(id)}/cdp`,
   leaseCdpVersion: (id: string) => `/v1/leases/${encodeURIComponent(id)}/cdp/json/version`,
   leaseCdpList: (id: string) => `/v1/leases/${encodeURIComponent(id)}/cdp/json/list`,
@@ -296,6 +299,8 @@ export type ControlEndpoint =
 export interface ControlAttachReply {
   grant: GrantWire;
   meta: SessionMetaDelta;
+  /** True when the hosting backend wires a per-lease secret vault + exfiltration tripwire. */
+  secretsSupported?: boolean;
 }
 
 export interface ControlIssueReply {

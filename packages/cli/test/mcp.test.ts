@@ -23,6 +23,7 @@ const MCP_FEATURE_TOOLS: Partial<Record<SessionFeature, [tool: string, argument?
   handoff: ["browser_yield"],
   tabs: ["browser_tabs"],
   humanize: ["browser_act", "humanize"],
+  secrets: ["browser_fill_secret"],
 };
 const MCP_TOOL_FEATURES = Object.keys(MCP_FEATURE_TOOLS);
 
@@ -119,6 +120,9 @@ describe("MCP handler protocol", () => {
         "browser_download",
         "browser_upload",
         "browser_pdf",
+        "browser_list_secrets",
+        "browser_fill_secret",
+        "browser_totp",
         "browser_fetch",
       ]);
       const byName = new Map(tools.map((t) => [t.name, t]));
@@ -965,7 +969,7 @@ describe("MCP dialogs and read-only egress (real Chrome)", () => {
         readOnly: false,
         features: {
           dialogs: { supported: true },
-          secrets: { supported: false, reason: "not_exposed_on_surface" },
+          secrets: { supported: true },
         },
       });
       expect((await act(sessionId, "#w", "posted 200")).dialogs).toBeUndefined();

@@ -18,6 +18,13 @@ const REQUIRED_SDK_EXPORTS = [
   "EngineSlotConfig",
   "EngineSlotInfo",
   "StickyProfileFingerprint",
+  "BlindInjectionTarget",
+  "SecretInjectionRule",
+  "FillSecretOptions",
+  "SecretManifestEntry",
+  "resolveOnePasswordRef",
+  "loadSecretManifest",
+  "resolveSecretEntries",
 ] as const;
 
 if (existsSync(SDK_INDEX_DTS)) {
