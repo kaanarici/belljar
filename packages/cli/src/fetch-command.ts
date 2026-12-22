@@ -2,15 +2,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parsePemCertificates, SUPPORTED_PROXY_PROTOCOLS } from "@belljar/contracts/proxy";
-import { openProfileKey, type ProfileDir, resolveProfileDir } from "@belljar/daemon/profile-dir";
+import { LoginFolder, type ProfileDir, resolveProfileDir } from "@belljar/daemon/profile-dir";
 import {
   createDefaultNavigationPolicyRegistry,
-  EncryptedProfileStore,
+  type EncryptedProfileStore,
   type FetchDnsLookup,
   type FetchOutputFormat,
   type FetchPageOptions,
   FetchPolicyError,
-  FileProfileStorage,
   fetchPage,
   NAVIGATION_BLOCK_CATEGORIES,
   type NavigationBlockCategory,
@@ -116,10 +115,7 @@ function loadCliProfileStore(profileIdRaw: string, profiles: ProfileDir): Encryp
   if (!existsSync(profiles.keyFile)) {
     throw new FetchPolicyError("fetch_failed", `Profile master key file not found: ${profiles.keyFile}`);
   }
-  return new EncryptedProfileStore({
-    masterKey: openProfileKey(profiles).key,
-    storage: new FileProfileStorage(profiles.dir),
-  });
+  return new LoginFolder(profiles).store();
 }
 
 function errorCodeFor(error: unknown): string {

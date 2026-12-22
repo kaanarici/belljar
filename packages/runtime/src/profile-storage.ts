@@ -4,6 +4,7 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  fsyncSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -65,6 +66,7 @@ export class ProfileVersionConflictError extends BelljarError {
 }
 
 export type ProfileStoreErrorReason =
+  | "folder_missing"
   | "key_missing"
   | "key_damaged"
   | "key_wrong"
@@ -188,6 +190,13 @@ export interface FileProfileStorageOptions {
   lockTimeoutMs?: number;
   /** When a lock is taken over whose holder cannot be checked: it is unreadable, or from another host. */
   staleLockMs?: number;
+  /** Refuse instead of creating the directory: someone chose it, so if it is not there, something is wrong. */
+  mustExist?: boolean;
+  /**
+   * Throws unless `login`, which is or will be in `path`, can be opened. Asked about every login read, and about
+   * every one written once it is on disk but before it takes the place of an earlier one.
+   */
+  confirm?: (login: EncryptedProfileRecord, path: string) => void;
 }
 
 interface LockSnapshot {
@@ -219,11 +228,15 @@ export class FileProfileStorage implements ProfileStorage {
   readonly directory: string;
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
+  private readonly mustExist: boolean;
+  private readonly confirm: FileProfileStorageOptions["confirm"];
 
   constructor(directory: string, options: FileProfileStorageOptions = {}) {
     this.directory = directory;
     this.lockTimeoutMs = Math.max(20, options.lockTimeoutMs ?? 5_000);
     this.staleLockMs = Math.max(50, options.staleLockMs ?? 15_000);
+    this.mustExist = options.mustExist === true;
+    this.confirm = options.confirm;
   }
 
   private filePathForKey(key: string): string {
@@ -339,7 +352,8 @@ export class FileProfileStorage implements ProfileStorage {
 
   /** Waits for `key`'s lock, yielding the pause before each new try. */
   private *acquire(key: string): Generator<number, () => void> {
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    if (this.mustExist) this.assertThere();
+    else mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const lockPath = `${this.filePathForKey(key)}.lock`;
     const lockToken = randomBytes(16).toString("hex");
     const deadline = Date.now() + this.lockTimeoutMs;
@@ -392,8 +406,17 @@ export class FileProfileStorage implements ProfileStorage {
     }
   }
 
-  /** Null only when nothing is saved under `key`. One that cannot be read must not pass for missing. */
+  private assertThere(): void {
+    if (!existsSync(this.directory))
+      throw new ProfileStoreError(
+        "folder_missing",
+        `${this.directory} is not there. If it holds logins, its disk is not mounted. If it is new, create it first.`,
+      );
+  }
+
+  /** Null only when nothing is saved under `key`. One that cannot be read or opened must not pass for missing. */
   get(key: string): EncryptedProfileRecord | null {
+    if (this.mustExist) this.assertThere();
     const path = this.filePathForKey(key);
     const record = readRecord(path);
     if (record === "damaged")
@@ -401,11 +424,13 @@ export class FileProfileStorage implements ProfileStorage {
         "login_damaged",
         `${path} is damaged; restore it, or remove it to start over`,
       );
+    if (record && record.revokedAtMs === undefined) this.confirm?.(record, path);
     return record;
   }
 
   /** Every saved login, null for a damaged one. */
   *all(): Generator<EncryptedProfileRecord | null, void> {
+    if (this.mustExist) this.assertThere();
     if (!existsSync(this.directory)) return;
     for (const name of onDisk(this.directory, () => readdirSync(this.directory))) {
       if (name.startsWith(".") || !name.endsWith(".json")) continue;
@@ -428,9 +453,14 @@ export class FileProfileStorage implements ProfileStorage {
     const tempPath = join(this.directory, `.tmp-${process.pid}-${randomBytes(8).toString("hex")}.json`);
     let renamed = false;
     try {
-      writeFileSync(tempPath, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+      writeThrough(tempPath, `${JSON.stringify(record, null, 2)}\n`);
+      const kept = readRecord(tempPath);
+      if (!kept || kept === "damaged")
+        throw new ProfileStoreError("storage_failed", `${tempPath} does not read back as it was written`);
+      if (kept.revokedAtMs === undefined) this.confirm?.(kept, targetPath);
       renameSync(tempPath, targetPath);
       renamed = true;
+      settleRename(this.directory);
     } finally {
       if (!renamed) unlinkQuiet(tempPath);
     }
@@ -452,6 +482,31 @@ export class FileProfileStorage implements ProfileStorage {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw error;
     }
+  }
+}
+
+/** Writes a new file (`0600`) and waits until the disk has it. */
+export function writeThrough(path: string, text: string): void {
+  const fd = openSync(path, "wx", 0o600);
+  try {
+    writeFileSync(fd, text, "utf8");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Waits until the disk has a rename in `directory` too, so that not even a power cut undoes it. */
+function settleRename(directory: string): void {
+  try {
+    const fd = openSync(directory, "r");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    debuglog("belljar")(`profile-storage: ${directory} cannot be synced: ${String(error)}`);
   }
 }
 

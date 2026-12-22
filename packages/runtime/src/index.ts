@@ -154,6 +154,7 @@ export {
   ProfileStoreError,
   type ProfileStoreErrorReason,
   ProfileVersionConflictError,
+  writeThrough,
 } from "./profile-storage.ts";
 export {
   asyncFileStorage,

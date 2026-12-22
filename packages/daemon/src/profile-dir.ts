@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Where a host keeps its saved logins and the key that encrypts them. The daemon, `belljar profile import` and
-// `belljar fetch --profile` all resolve it here, so a login saved by one opens in the others.
+// `belljar fetch --profile` all go through `LoginFolder`, which holds them to one rule:
+//
+// A login is only called saved when a server started at that moment, with the same settings, would open it. Every
+// save and every open uses the key and the folder as they are on disk right then; nothing is remembered.
 import { randomBytes } from "node:crypto";
 import {
   constants,
   copyFileSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
-  writeFileSync,
+  statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -24,11 +28,17 @@ import {
   onDisk,
   ProfileAuthError,
   ProfileStoreError,
+  writeThrough,
 } from "@belljar/runtime";
 
 export interface ProfileDir {
   readonly dir: string;
   readonly keyFile: string;
+  /**
+   * Which of the two someone chose. Those are never created: when one is missing, its disk is probably not mounted,
+   * and what is saved in its place would be out of sight as soon as it is.
+   */
+  readonly chosen: { readonly dir: boolean; readonly keyFile: boolean };
 }
 
 /** Explicit values, else `BELLJAR_PROFILE_DIR` and `BELLJAR_PROFILE_KEY_FILE`, else `~/.belljar/profiles`. */
@@ -36,11 +46,15 @@ export function resolveProfileDir(
   explicit: { dir?: string | undefined; keyFile?: string | undefined } = {},
   env: Record<string, string | undefined> = process.env,
 ): ProfileDir {
-  const chosen = explicit.dir ?? env.BELLJAR_PROFILE_DIR?.trim();
   const home = env.BELLJAR_HOME?.trim() || join(homedir(), ".belljar");
-  const dir = resolve(chosen || join(home, "profiles"));
-  const keyFile = explicit.keyFile ?? env.BELLJAR_PROFILE_KEY_FILE?.trim();
-  return { dir, keyFile: keyFile ? resolve(keyFile) : join(dir, "master.key") };
+  const chosenDir = explicit.dir || env.BELLJAR_PROFILE_DIR?.trim();
+  const chosenKey = explicit.keyFile || env.BELLJAR_PROFILE_KEY_FILE?.trim();
+  const dir = resolve(chosenDir || join(home, "profiles"));
+  return {
+    dir,
+    keyFile: resolve(chosenKey || join(dir, "master.key")),
+    chosen: { dir: Boolean(chosenDir), keyFile: Boolean(chosenKey) },
+  };
 }
 
 /** A key file holds 32 raw bytes, 64 hex characters, or 32 bytes of base64. */
@@ -53,24 +67,36 @@ function parseKey(raw: Buffer): Uint8Array | null {
   return b64.byteLength === 32 && isBase64 ? new Uint8Array(b64) : null;
 }
 
+/** Where a disk has no links, a new key is there a moment before it is whole. */
+const KEY_WRITE_MS = 1_000;
+
 /** Null when there is no key file. */
 function readKey(keyFile: string): Uint8Array | null {
-  if (!existsSync(keyFile)) return null;
-  const key = parseKey(onDisk(keyFile, () => readFileSync(keyFile)));
-  if (key) return key;
-  throw new ProfileStoreError(
-    "key_damaged",
-    `Invalid profile master key file ${keyFile}: expected 32 raw bytes, 64 hex chars, or 32-byte base64. Restore it from a copy.`,
-  );
+  return onDisk(keyFile, () => {
+    while (true) {
+      if (!existsSync(keyFile)) {
+        if (!lstatSync(keyFile, { throwIfNoEntry: false })) return null;
+        throw new ProfileStoreError("key_missing", `${keyFile} is a link to a file that is not there`);
+      }
+      const key = parseKey(readFileSync(keyFile));
+      if (key) return key;
+      const age = Date.now() - statSync(keyFile).mtimeMs;
+      if (age < 0 || age > KEY_WRITE_MS)
+        throw new ProfileStoreError(
+          "key_damaged",
+          `Invalid profile master key file ${keyFile}: expected 32 raw bytes, 64 hex chars, or 32-byte base64. Restore it from a copy.`,
+        );
+      Bun.sleepSync(20);
+    }
+  });
 }
 
 /** Writes a new key (`0600`), or returns false when another process got there first. Never replaces one. */
 function createKey(keyFile: string): boolean {
-  const text = `${Buffer.from(generateProfileMasterKey()).toString("hex")}\n`;
   mkdirSync(dirname(keyFile), { recursive: true, mode: 0o700 });
   const draft = `${keyFile}.${process.pid}.${randomBytes(6).toString("hex")}`;
   try {
-    writeFileSync(draft, text, { mode: 0o600 });
+    writeThrough(draft, `${Buffer.from(generateProfileMasterKey()).toString("hex")}\n`);
     try {
       // A link appears whole or not at all.
       linkSync(draft, keyFile);
@@ -108,38 +134,90 @@ function opens(key: Uint8Array, login: EncryptedProfileRecord): boolean {
   }
 }
 
-/**
- * The key for the logins in `profiles`, created only when there are none. With logins there, a missing key means
- * its disk is not mounted or it was moved, and a key that opens none of them is the wrong one: going on with
- * another key would split the folder, or replace a login nobody could get back.
- */
-export function openProfileKey(profiles: ProfileDir): { key: Uint8Array; created: boolean } {
-  const { dir, keyFile } = profiles;
-  const logins = new FileProfileStorage(dir).all();
-  // Looked for before the key: a login is only written once its key is, so one seen here has a key by now.
-  let login = logins.next();
-  const key = readKey(keyFile);
-  if (!key) {
-    if (!login.done)
-      throw new ProfileStoreError("key_missing", `${dir} holds logins, but their key is not in ${keyFile}`);
-    const created = onDisk(keyFile, () => createKey(keyFile));
-    return { key: readKey(keyFile) as Uint8Array, created };
-  }
-  let unopened = 0;
-  for (; !login.done; login = logins.next()) {
-    if (!login.value || login.value.revokedAtMs !== undefined) continue;
-    if (opens(key, login.value)) return { key, created: false };
-    unopened++;
-  }
-  if (unopened > 0)
-    throw new ProfileStoreError("key_wrong", `none of the logins in ${dir} opens with the key in ${keyFile}`);
-  return { key, created: false };
-}
+/** The folder of saved logins and its key, read from disk each time. See the rule at the top of this file. */
+export class LoginFolder {
+  readonly #profiles: ProfileDir;
+  readonly #files: FileProfileStorage;
+  #createdKey = false;
 
-/** The store in `profiles`, for a server. Nothing is written, not even the key, until a login is saved. */
-export function openProfileStore(profiles: ProfileDir): EncryptedProfileStore {
-  return new EncryptedProfileStore({
-    masterKey: () => openProfileKey(profiles).key,
-    asyncStorage: asyncFileStorage(new FileProfileStorage(profiles.dir)),
-  });
+  constructor(profiles: ProfileDir) {
+    this.#profiles = profiles;
+    this.#files = new FileProfileStorage(profiles.dir, {
+      mustExist: profiles.chosen.dir,
+      confirm: (login, path) => this.#confirm(login, path),
+    });
+  }
+
+  /** Whether a save here made a new key. */
+  get createdKey(): boolean {
+    return this.#createdKey;
+  }
+
+  /** The store for a program that does one thing and ends. Nothing is written until a login is saved. */
+  store(): EncryptedProfileStore {
+    return new EncryptedProfileStore({ masterKey: () => this.#key(), storage: this.#files });
+  }
+
+  /** The same for a server, which goes on answering while another process holds a login's lock. */
+  serverStore(): EncryptedProfileStore {
+    return new EncryptedProfileStore({
+      masterKey: () => this.#key(),
+      asyncStorage: asyncFileStorage(this.#files),
+    });
+  }
+
+  /** The key as it is now, or a new one for a folder that holds nothing. */
+  #key(): Uint8Array {
+    const { keyFile, dir, chosen } = this.#profiles;
+    // Looked for before the key: a login is only written once its key is, so one seen here has a key by now.
+    const [first] = this.#files.all();
+    const key = readKey(keyFile);
+    if (key) {
+      const { opened, logins } = this.#tryKey(key);
+      if (logins && !opened) throw this.#wrongKey();
+      return key;
+    }
+    if (first !== undefined)
+      throw new ProfileStoreError("key_missing", `${dir} holds logins, but their key is not in ${keyFile}`);
+    if (chosen.keyFile)
+      throw new ProfileStoreError(
+        "key_missing",
+        `${keyFile} is not there. Mount its disk, or make a new key: (umask 077; openssl rand -hex 32 > ${keyFile})`,
+      );
+    if (onDisk(keyFile, () => createKey(keyFile))) this.#createdKey = true;
+    return this.#key();
+  }
+
+  /** Whether `key` opens any login in the folder, and whether there is one it should open. */
+  #tryKey(key: Uint8Array): { opened: boolean; logins: boolean } {
+    let logins = false;
+    for (const login of this.#files.all()) {
+      if (login?.revokedAtMs !== undefined) continue;
+      if (login && opens(key, login)) return { opened: true, logins: true };
+      logins = true;
+    }
+    return { opened: false, logins };
+  }
+
+  #wrongKey(): ProfileStoreError {
+    const { dir, keyFile } = this.#profiles;
+    return new ProfileStoreError(
+      "key_wrong",
+      `none of the logins in ${dir} opens with the key in ${keyFile}: it is not their key, or they are damaged`,
+    );
+  }
+
+  /** Throws unless a server started now would open `login`. */
+  #confirm(login: EncryptedProfileRecord, path: string): void {
+    const { dir, keyFile } = this.#profiles;
+    const key = readKey(keyFile);
+    if (!key)
+      throw new ProfileStoreError("key_missing", `${dir} holds logins, but their key is not in ${keyFile}`);
+    if (opens(key, login)) return;
+    if (!this.#tryKey(key).opened) throw this.#wrongKey();
+    throw new ProfileStoreError(
+      "login_damaged",
+      `${path} does not open with the key in ${keyFile}, though others do; restore it, or remove it to start over`,
+    );
+  }
 }

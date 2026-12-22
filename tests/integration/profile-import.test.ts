@@ -347,6 +347,25 @@ describe("profile import end-to-end into remote signed-in session", () => {
       ]);
       const beforeTree = hashDirectoryTree(chromeV1);
 
+      // A folder and a key that someone names must be there already.
+      const missing = await captureCliJson([
+        "profile",
+        "import",
+        "--from-chrome",
+        chromeV1,
+        "--domain",
+        "localhost",
+        "--store-dir",
+        storeDir,
+        "--key-file",
+        keyFile,
+        "--chrome-path",
+        chromePath,
+        "--json",
+      ]);
+      expect([missing.code, missing.json.code]).toEqual([1, "folder_missing"]);
+      mkdirSync(storeDir);
+      writeFileSync(keyFile, `${"5a".repeat(32)}\n`, { mode: 0o600 });
       const first = await captureCliJson([
         "profile",
         "import",

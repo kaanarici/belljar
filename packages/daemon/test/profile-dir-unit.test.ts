@@ -15,15 +15,27 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HOST_ID } from "@belljar/engine";
 import { generateProfileMasterKey } from "@belljar/runtime";
-import { openProfileKey, openProfileStore, type ProfileDir } from "../src/profile-dir.ts";
+import { LoginFolder, type ProfileDir } from "../src/profile-dir.ts";
 
 // exFAT and some network folders refuse links.
 let noLinks = false;
 let linksRefused = 0;
-const { linkSync } = fs;
+/** Called after each file is written through. */
+let onWritten: ((path: string) => void) | undefined;
+const opened = new Map<number, string>();
+const { closeSync, linkSync, openSync } = fs;
 mock.module("node:fs", () => ({
   ...fs,
   default: fs,
+  openSync: (path: string, ...rest: [fs.OpenMode, fs.Mode?]) => {
+    const fd = openSync(path, ...rest);
+    opened.set(fd, String(path));
+    return fd;
+  },
+  closeSync: (fd: number) => {
+    closeSync(fd);
+    onWritten?.(opened.get(fd) ?? "");
+  },
   linkSync: (from: string, to: string) => {
     if (!noLinks) return linkSync(from, to);
     linksRefused++;
@@ -38,17 +50,22 @@ let root = "";
 let profiles: ProfileDir;
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "belljar-profile-dir-"));
-  profiles = { dir: join(root, "logins"), keyFile: join(root, "key-disk/master.key") };
+  profiles = {
+    dir: join(root, "logins"),
+    keyFile: join(root, "key-disk/master.key"),
+    chosen: { dir: false, keyFile: false },
+  };
 });
 afterEach(() => {
   noLinks = false;
+  onWritten = undefined;
   rmSync(root, { recursive: true, force: true });
 });
 
 const ORIGINS = ["https://a.test"];
 /** Each call is a server that has just started, so nothing is remembered from the last one. */
 const save = (profileId: string, value: string, extra: { ttlMs?: number } = {}) =>
-  openProfileStore(profiles).saveAsync({
+  new LoginFolder(profiles).serverStore().saveAsync({
     principalId: "me",
     profileId,
     allowedOrigins: ORIGINS,
@@ -60,8 +77,8 @@ const save = (profileId: string, value: string, extra: { ttlMs?: number } = {}) 
     ...extra,
   });
 const load = async (profileId: string) =>
-  (await openProfileStore(profiles).loadAsync({ principalId: "me", profileId }))?.data.cookies[0]?.value ??
-  null;
+  (await new LoginFolder(profiles).serverStore().loadAsync({ principalId: "me", profileId }))?.data.cookies[0]
+    ?.value ?? null;
 const reasonOf = (work: Promise<unknown>) =>
   work.then(
     (value) => `worked: ${JSON.stringify(value)}`,
@@ -110,8 +127,8 @@ describe("the key", () => {
   );
 
   test("servers that save their first logins at the same moment all use one key, and none is refused", async () => {
-    const script = `import { openProfileStore } from ${JSON.stringify(join(import.meta.dir, "../src/profile-dir.ts"))};
-      await openProfileStore(${JSON.stringify(profiles)}).saveAsync({
+    const script = `import { LoginFolder } from ${JSON.stringify(join(import.meta.dir, "../src/profile-dir.ts"))};
+      await new LoginFolder(${JSON.stringify(profiles)}).serverStore().saveAsync({
         principalId: "me", profileId: "from-" + process.pid, allowedOrigins: [],
         data: { cookies: [], origins: [], savedAtMs: 1 },
       });`;
@@ -125,7 +142,7 @@ describe("the key", () => {
       expect(failures.join("")).toBe("");
       expect(loginFiles()).toHaveLength(6);
       for (const { pid } of servers) {
-        const login = await openProfileStore(profiles).loadAsync({
+        const login = await new LoginFolder(profiles).serverStore().loadAsync({
           principalId: "me",
           profileId: `from-${pid}`,
         });
@@ -149,7 +166,7 @@ describe("the key", () => {
     expect(readdirSync(join(root, "key-disk"))).toEqual(["master.key"]);
     expect(await load("acct")).toBe("ada");
     const key = readFileSync(profiles.keyFile, "utf8");
-    expect(openProfileKey(profiles).created).toBe(false);
+    await save("other", "bob");
     expect(readFileSync(profiles.keyFile, "utf8")).toBe(key);
   });
 
@@ -161,6 +178,101 @@ describe("the key", () => {
       message: expect.stringContaining(profiles.keyFile),
     });
     chmodSync(join(root, "key-disk"), 0o700);
+  });
+});
+
+describe("while a server runs", () => {
+  /** One server, which has saved a login already. */
+  const running = async () => {
+    const store = new LoginFolder(profiles).serverStore();
+    const data = { cookies: [], origins: [], savedAtMs: 1 };
+    const keep = (profileId: string) =>
+      reasonOf(
+        store.saveAsync({ principalId: "me", profileId, allowedOrigins: ORIGINS, data }).then(() => "saved"),
+      );
+    expect(await keep("first")).toBe('worked: "saved"');
+    return { keep, open: (profileId: string) => reasonOf(store.loadAsync({ principalId: "me", profileId })) };
+  };
+
+  test("a key that goes missing, breaks or changes stops every save and every open from then on", async () => {
+    const server = await running();
+    const key = readFileSync(profiles.keyFile);
+    const before = contents();
+    for (const [change, reason] of [
+      [() => rmSync(profiles.keyFile), "key_missing"],
+      [() => writeFileSync(profiles.keyFile, newKey()), "key_wrong"],
+      [() => writeFileSync(profiles.keyFile, "broken"), "key_damaged"],
+    ] as const) {
+      change();
+      for (const id of ["first", "second"]) expect([reason, await server.keep(id)]).toEqual([reason, reason]);
+      expect(await server.open("first")).toBe(reason);
+      expect(contents()).toEqual(before);
+    }
+    writeFileSync(profiles.keyFile, key);
+    expect(await server.keep("second")).toBe('worked: "saved"');
+    expect(await server.open("first")).toStartWith("worked");
+  });
+
+  test("a chosen folder that goes missing is not made again, and its logins are not called unknown", async () => {
+    fs.mkdirSync(profiles.dir);
+    profiles = { ...profiles, chosen: { dir: true, keyFile: false } };
+    const server = await running();
+    rmSync(profiles.dir, { recursive: true });
+    expect(await server.keep("second")).toBe("folder_missing");
+    expect(await server.open("first")).toBe("folder_missing");
+    expect(existsSync(profiles.dir)).toBe(false);
+  });
+
+  test("a login is checked as it lies on the disk before it replaces an earlier one", async () => {
+    const server = await running();
+    const before = contents();
+    let swapped = false;
+    // The key changes in the moment between encrypting the login and putting it in place.
+    onWritten = (path) => {
+      if (swapped || !path.includes(".tmp-")) return;
+      swapped = true;
+      writeFileSync(profiles.keyFile, newKey());
+    };
+    expect(await server.keep("first")).toBe("key_wrong");
+    expect(swapped).toBe(true);
+    expect(contents()).toEqual(before);
+    expect(readdirSync(profiles.dir).filter((name) => name.startsWith(".tmp-"))).toEqual([]);
+  });
+});
+
+describe("a key someone chose", () => {
+  test("is never made for them: a missing one is probably on a disk that is not there", async () => {
+    profiles = { ...profiles, chosen: { dir: false, keyFile: true } };
+    await expect(save("acct", "ada")).rejects.toMatchObject({
+      reason: "key_missing",
+      message: expect.stringContaining("openssl rand -hex 32"),
+    });
+    expect(existsSync(profiles.keyFile)).toBe(false);
+    fs.mkdirSync(join(root, "key-disk"));
+    writeFileSync(profiles.keyFile, newKey());
+    await save("acct", "ada");
+    expect(await load("acct")).toBe("ada");
+  });
+
+  test("that is a link to nothing is called missing", async () => {
+    fs.mkdirSync(join(root, "key-disk"));
+    fs.symlinkSync(join(root, "gone"), profiles.keyFile);
+    expect(await reasonOf(save("acct", "ada"))).toBe("key_missing");
+    expect(existsSync(join(root, "gone"))).toBe(false);
+  });
+
+  test("and is still being written is waited for", async () => {
+    fs.mkdirSync(join(root, "key-disk"));
+    const script = `const fs = require("node:fs"); const [file, key] = process.argv.slice(1);
+      const fd = fs.openSync(file, "wx", 0o600); console.log("begun"); setTimeout(() => fs.writeSync(fd, key), 200);`;
+    const writer = Bun.spawn([process.execPath, "-e", script, profiles.keyFile, newKey()], {
+      stdout: "pipe",
+    });
+    await writer.stdout.getReader().read();
+    expect(readFileSync(profiles.keyFile, "utf8")).toBe("");
+    await save("acct", "ada");
+    await writer.exited;
+    expect(await load("acct")).toBe("ada");
   });
 });
 
@@ -193,6 +305,30 @@ describe("a login's file", () => {
     expect(readFileSync(file, "utf8")).toBe(changed);
     await save("other", "bea");
     expect(await load("other")).toBe("bea");
+  });
+
+  test("that no longer opens is reported when it is opened too, unless only the caller's origins are wrong", async () => {
+    await save("acct", "ada");
+    const file = join(profiles.dir, loginFiles()[0] as string);
+    await save("other", "bob");
+    const elsewhere = { principalId: "me", profileId: "acct", allowedOrigins: ["https://b.test"] };
+    expect(await reasonOf(new LoginFolder(profiles).serverStore().loadAsync(elsewhere))).toBe(
+      "aad_or_tag_mismatch",
+    );
+    const record = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...record, authTag: Buffer.alloc(16).toString("base64") }));
+    await expect(load("acct")).rejects.toMatchObject({
+      reason: "login_damaged",
+      message: expect.stringContaining(file),
+    });
+  });
+
+  test("that is the only one and damaged leaves no way to tell a wrong key, so nothing is saved", async () => {
+    await save("acct", "ada");
+    writeFileSync(join(profiles.dir, loginFiles()[0] as string), "{");
+    writeFileSync(profiles.keyFile, newKey());
+    expect(await reasonOf(save("other", "bob"))).toBe("key_wrong");
+    expect(loginFiles()).toHaveLength(1);
   });
 
   test("that has expired can be saved again", async () => {

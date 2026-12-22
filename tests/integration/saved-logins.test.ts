@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Saved logins on a server someone starts themselves, by running the README examples as they are printed.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -132,7 +133,7 @@ test("the Go README example saves and reopens a login", async () => {
   await using server = await start([], { BELLJAR_HOME: join(root, "go-home") });
   writeFileSync(
     goExample,
-    `package main\n\nimport (\n\t"context"\n\t"fmt"\n\t"log"\n\n\t"github.com/kaanarici/belljar/sdks/go"\n)\n\nfunc main() {\nctx := context.Background()\n${example("go", "go", server.url)}}\n`,
+    `package main\n\nimport (\n\t"context"\n\t"fmt"\n\t"log"\n\t"strings"\n\n\t"github.com/kaanarici/belljar/sdks/go"\n)\n\nfunc main() {\nctx := context.Background()\n${example("go", "go", server.url)}}\n`,
   );
   await run(["go", "run", "."], join(root, "go"));
   expect(cookies).toEqual(["", "login=ada-lovelace"]);
@@ -140,6 +141,7 @@ test("the Go README example saves and reopens a login", async () => {
 
 test("a server that also takes a router keeps logins, and nodes that share a folder share them", async () => {
   const shared = ["--profile-dir", join(root, "shared")];
+  mkdirSync(join(root, "shared"));
   const router = { BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN: "router-token-0123456789" };
   await using one = await start(shared, router);
   await run(["python3", "-c", example("python", "python", one.url)]);
@@ -148,34 +150,137 @@ test("a server that also takes a router keeps logins, and nodes that share a fol
   expect(cookies.at(-1)).toBe("login=ada-lovelace");
 }, 90_000);
 
+/** Runs `step` in a new session; `done`, or the reason a login was refused. */
+async function visit(url: string, options: string, step: string, done: string): Promise<string> {
+  const script = `
+from belljar import ProfileOptions, create_browser
+from belljar.errors import BelljarHttpError
+SITE = "${site.url.origin}"
+try:
+    with create_browser(endpoint="${url}", api_key="dev-secret") as browser:
+        with browser.open(allow=[SITE]${options}) as session:
+            session.goto(SITE)
+            ${step}
+    print("${done}")
+except BelljarHttpError as error:
+    print(str(error).split("profile_")[1].split(" ")[0])
+`;
+  const env = { ...process.env, PYTHONPATH: join(repo, "sdks/python/src") };
+  const child = Bun.spawn(["python3", "-c", script], { env, stdout: "pipe", stderr: "inherit" });
+  return (await new Response(child.stdout).text()).trim();
+}
+const save = (url: string, id: string) =>
+  visit(url, "", `session.save_profile("${id}", allowed_origins=[SITE])`, "saved");
+const open = (url: string, id: string) =>
+  visit(url, `, profile=ProfileOptions(profile_id="${id}", allowed_origins=[SITE])`, "pass", "opened");
+
+describe("a server that said a login was saved opens it after a restart", () => {
+  const cases: Array<{
+    name: string;
+    /** On a disk that can be taken away, or where the server keeps them by itself. */
+    place: "disk" | "home";
+    startsWithout?: true;
+    takeAway: (disk: string) => void;
+    whileGone: string;
+  }> = [
+    {
+      name: "though the disk was gone for a while",
+      place: "disk",
+      takeAway: (d) => renameSync(d, `${d}-gone`),
+      whileGone: "folder_missing",
+    },
+    {
+      name: "though the disk came after the server",
+      place: "disk",
+      startsWithout: true,
+      takeAway: (d) => renameSync(d, `${d}-gone`),
+      whileGone: "folder_missing",
+    },
+    {
+      name: "though the folder was deleted under it",
+      place: "home",
+      takeAway: (d) => rmSync(d, { recursive: true }),
+      whileGone: "saved",
+    },
+  ];
+  test.each(cases)(
+    "$name",
+    async ({ name, place, startsWithout, takeAway, whileGone }) => {
+      const base = mkdtempSync(join(root, "case-"));
+      const disk = join(base, place === "disk" ? "disk" : "profiles");
+      if (place === "disk") mkdirSync(join(disk, "logins"), { recursive: true });
+      const begin = () =>
+        start(place === "disk" ? ["--profile-dir", join(disk, "logins")] : [], { BELLJAR_HOME: base });
+      const claimed = new Set<string>();
+      const claim = async (url: string, id: string) => {
+        const said = await save(url, id);
+        if (said === "saved") claimed.add(id);
+        return said;
+      };
+      {
+        await using before = await begin();
+        expect(await claim(before.url, "first")).toBe("saved");
+        if (startsWithout) takeAway(disk);
+      }
+      {
+        await using server = await begin();
+        if (!startsWithout) {
+          expect(await open(server.url, "first")).toBe("opened");
+          takeAway(disk);
+          // Deleted for good, not away.
+          if (place === "home") claimed.delete("first");
+        }
+        expect([name, await claim(server.url, "while-gone")]).toEqual([name, whileGone]);
+        if (existsSync(`${disk}-gone`)) {
+          // What a mount does to anything written in its place meanwhile.
+          rmSync(disk, { recursive: true, force: true });
+          renameSync(`${disk}-gone`, disk);
+        }
+        expect(await claim(server.url, "after")).toBe("saved");
+      }
+      await using restarted = await begin();
+      for (const id of claimed) expect([id, await open(restarted.url, id)]).toEqual([id, "opened"]);
+    },
+    90_000,
+  );
+});
+
+test("one login that no longer opens is named to the caller and the operator, and the others still open", async () => {
+  const base = mkdtempSync(join(root, "one-"));
+  await using server = await start([], { BELLJAR_HOME: base });
+  expect(await save(server.url, "good")).toBe("saved");
+  const good = readdirSync(join(base, "profiles"));
+  expect(await save(server.url, "bad")).toBe("saved");
+  const bad = join(
+    base,
+    "profiles",
+    readdirSync(join(base, "profiles")).find((n) => !good.includes(n)) as string,
+  );
+  const record = JSON.parse(readFileSync(bad, "utf8"));
+  writeFileSync(bad, JSON.stringify({ ...record, authTag: Buffer.alloc(16).toString("base64") }));
+  expect(await open(server.url, "bad")).toBe("login_damaged");
+  expect(server.errors()).toContain(bad);
+  expect(await open(server.url, "good")).toBe("opened");
+}, 60_000);
+
 test("a key or a lock that is not right is named to the caller and the operator, and costs nothing saved", async () => {
   const dir = join(root, "trouble");
   const keyFile = join(root, "trouble-key");
+  mkdirSync(dir);
+  writeFileSync(keyFile, `${"5a".repeat(32)}\n`, { mode: 0o600 });
   await using server = await start(["--profile-dir", dir, "--profile-key-file", keyFile]);
   await run(["python3", "-c", example("python", "python", server.url)]);
   const login = join(dir, readdirSync(dir).find((name) => name.endsWith(".json")) as string);
   const saved = readFileSync(login);
   const key = readFileSync(keyFile);
-  const open = async (url: string) => {
-    const res = await fetch(`${url}/v1/leases`, {
-      method: "POST",
-      headers: {
-        authorization: "Bearer dev-secret",
-        "content-type": "application/json",
-        "idempotency-key": crypto.randomUUID(),
-      },
-      body: JSON.stringify({ ttlMs: 10_000, profileId: "acct" }),
-    });
-    return ((await res.json()) as { error?: { reason: string } }).error?.reason;
-  };
   for (const [damage, reason] of [
-    [() => rmSync(keyFile), "profile_key_missing"],
-    [() => writeFileSync(keyFile, ""), "profile_key_damaged"],
-    [() => writeFileSync(keyFile, "0".repeat(64)), "profile_key_wrong"],
+    [() => rmSync(keyFile), "key_missing"],
+    [() => writeFileSync(keyFile, ""), "key_damaged"],
+    [() => writeFileSync(keyFile, "0".repeat(64)), "key_wrong"],
   ] as const) {
     damage();
     await using restarted = await start(["--profile-dir", dir, "--profile-key-file", keyFile]);
-    expect(await open(restarted.url)).toBe(reason);
+    expect(await open(restarted.url, "acct")).toBe(reason);
     expect(restarted.errors()).toContain(keyFile);
     expect(readFileSync(login).equals(saved)).toBe(true);
   }

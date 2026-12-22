@@ -96,7 +96,7 @@ export function profileStorageKey(principalId: string, profileId: string): strin
 
 export interface EncryptedProfileStoreOptions {
   keyId?: string;
-  /** A function is called the first time the key is needed. */
+  /** A function is asked each time the key is needed. */
   masterKey?: Uint8Array | Buffer | (() => Uint8Array);
   keys?: Record<string, Uint8Array | Buffer>;
   activeKeyId?: string;
@@ -184,10 +184,7 @@ export class EncryptedProfileStore {
 
   private keyFor(keyId: string): Buffer | undefined {
     const key = this.keys.get(keyId);
-    if (typeof key !== "function") return key;
-    const bytes = toKeyBuffer(key(), keyId);
-    this.keys.set(keyId, bytes);
-    return bytes;
+    return typeof key === "function" ? toKeyBuffer(key(), keyId) : key;
   }
 
   private requireSyncStorage(): ProfileStorage {

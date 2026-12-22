@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { openProfileKey, resolveProfileDir } from "@belljar/daemon/profile-dir";
-import { EncryptedProfileStore, FileProfileStorage } from "@belljar/sdk";
+import { LoginFolder, resolveProfileDir } from "@belljar/daemon/profile-dir";
 import {
   type CliCommandSpec,
   emitError,
@@ -56,9 +55,12 @@ const PROFILE_IMPORT_SPEC: CliCommandSpec = {
     ),
     "store-dir": option(
       "<dir>",
-      "Encrypted profile store directory (default: $BELLJAR_PROFILE_DIR or ~/.belljar/profiles)",
+      "Encrypted profile store directory; must exist (default: $BELLJAR_PROFILE_DIR, or ~/.belljar/profiles, created if missing)",
     ),
-    "key-file": option("<path>", "32-byte profile master key file (created 0600 if missing)"),
+    "key-file": option(
+      "<path>",
+      "32-byte profile master key file; must exist (default: <store-dir>/master.key, created if missing)",
+    ),
     origin: {
       type: "string",
       multiple: true,
@@ -170,10 +172,8 @@ async function runProfileImport(argv: readonly string[]): Promise<number> {
   const useSystemKeychain = parsed.values["system-keychain"] === true;
 
   try {
-    const { key, created: keyCreated } = openProfileKey(profiles);
-    const storage = new FileProfileStorage(storeDir);
-    const store = new EncryptedProfileStore({ masterKey: key, storage });
-    const result = await store.importFromChrome({
+    const folder = new LoginFolder(profiles);
+    const result = await folder.store().importFromChrome({
       principalId,
       profileId,
       fromChromeDir,
@@ -193,7 +193,7 @@ async function runProfileImport(argv: readonly string[]): Promise<number> {
       updated: result.updated,
       storeDir,
       keyFile,
-      keyCreated,
+      keyCreated: folder.createdKey,
       domains: [...result.normalizedDomains],
       allowedOrigins: [...result.metadata.allowedOrigins],
       imported: result.importedCount,
