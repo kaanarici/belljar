@@ -26,6 +26,23 @@ class BelljarHttpError(Exception):
         self.request_id = request_id
 
 
+class SessionsLeftOpenError(Exception):
+    """The server did not confirm that these ended, so they may stay open until their time is up.
+
+    The client still holds them: ``close()`` tries again. ``lease_ids`` has ``None`` for one that was asked for
+    and never confirmed.
+    """
+
+    code = "sessions_left_open"
+    retryable = True
+
+    def __init__(self, lease_ids: list[str | None], errors: list[BelljarHttpError]) -> None:
+        names = ", ".join(lease_id or "one never confirmed" for lease_id in lease_ids)
+        super().__init__(f"{len(lease_ids)} session(s) may still be open on the server: {names}")
+        self.lease_ids = lease_ids
+        self.errors = errors
+
+
 class CatalogOpError(BelljarHttpError):
     def __init__(
         self,

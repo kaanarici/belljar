@@ -75,6 +75,7 @@ func readBoundedBody(r io.Reader, maxBytes int) ([]byte, error) {
 			Code:      "network_error",
 			Retryable: true,
 			Reason:    err.Error(),
+			Cause:     err,
 		}
 	}
 	if len(raw) > maxBytes {
@@ -224,6 +225,7 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 			Code:      "network_error",
 			Retryable: true,
 			Reason:    err.Error(),
+			Cause:     err,
 		}
 	}
 	defer resp.Body.Close()
@@ -252,7 +254,8 @@ func (c *HTTPClient) RequestJSON(ctx context.Context, method, path string, opts 
 	}
 	var decoded any
 	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return status, nil, headers, err
+		// Cut off on the way.
+		return 0, nil, headers, &HTTPError{Code: "network_error", Retryable: true, Reason: err.Error(), Cause: err}
 	}
 	return status, decoded, headers, nil
 }
@@ -627,6 +630,10 @@ func (t *HTTPSessionTransport) CallOpEnvelope(ctx context.Context, op string, ar
 	if err := t.ensureOpen(); err != nil {
 		return nil, nil, err
 	}
+	// Cancelled before it was sent, so it does not happen.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -649,6 +656,10 @@ func (t *HTTPSessionTransport) CallOpEnvelope(ctx context.Context, op string, ar
 		Body:    map[string]any{"op": op, "args": args},
 		Timeout: timeout,
 	})
+	// A look at the page can be repeated. Everything else that has a key may have happened.
+	if opts != nil && opts.IdempotencyKey != "" && op != "snapshot" && isUnanswered(err) {
+		return nil, nil, &HTTPError{Code: "action_unknown_after_dispatch", Reason: err.Error(), Cause: err}
+	}
 	if err != nil {
 		return nil, nil, err
 	}
