@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { type ForkSessionOptions, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
-import { type BrowserSession, MAX_FORK_COUNT } from "./session.ts";
+import { type ForkSessionOptions, ignored, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
+import type { BrowserSession } from "./session.ts";
 
 export interface BranchContext {
   readonly index: number;
@@ -58,100 +58,71 @@ export interface KeptRaceResult<T> extends RaceResult<T> {
 interface Lane<T> {
   readonly index: number;
   readonly session: BrowserSession;
-  readonly controller: AbortController;
+  readonly stop: AbortController;
   readonly fn: BranchFn<T>;
 }
 
-const blockedMutations = (session: BrowserSession): number =>
-  session.receipts().filter((r) => r.blockedReason === READ_ONLY_EGRESS_BLOCKED).length;
-
-function abortError(message: string, name = "AbortError"): DOMException {
-  return new DOMException(message, name);
-}
-
-async function closeSessions(sessions: readonly BrowserSession[]): Promise<void> {
-  const failures = (await Promise.allSettled(sessions.map((s) => s.close("completed"))))
-    .filter((r): r is PromiseRejectedResult => r.status === "rejected")
-    .map((r) => r.reason);
-  if (failures.length > 0) {
+/** Stops and closes copies. None may stay open without anybody knowing. */
+async function end(lanes: readonly Lane<unknown>[], why: string): Promise<void> {
+  for (const { stop } of lanes) stop.abort(new DOMException(why, "AbortError"));
+  const closed = await Promise.allSettled(lanes.map(({ session }) => session.close("completed")));
+  const failures = closed.flatMap((one) => (one.status === "rejected" ? [one.reason] : []));
+  if (failures.length)
     throw new AggregateError(failures, `failed to close ${failures.length} speculative branch session(s)`);
-  }
 }
 
-/** Forks once (read-only unless `allowMutations`) and wires per-branch abort; returns a disposer for timers/listeners. */
+/** One copy for each branch. `release` ends the time limit and lets go of the caller's signal. */
 async function forkLanes<T>(
   parent: BrowserSession,
   branches: readonly BranchFn<T>[],
-  options: BranchOptions,
+  { allowMutations, timeoutMs, signal, fork = {} }: BranchOptions,
 ): Promise<{ lanes: Lane<T>[]; release: () => void }> {
-  const count = branches.length;
-  if (!Number.isInteger(count) || count < 1 || count > MAX_FORK_COUNT) {
-    throw new RangeError(`branch count must be an integer in 1..${MAX_FORK_COUNT}`);
-  }
-  const { timeoutMs } = options;
-  if (timeoutMs !== undefined && !(Number.isFinite(timeoutMs) && timeoutMs > 0)) {
+  if (timeoutMs !== undefined && !(timeoutMs > 0 && Number.isFinite(timeoutMs)))
     throw new RangeError("timeoutMs must be a positive finite number");
-  }
-  options.signal?.throwIfAborted();
-
-  const fork = options.fork ?? {};
+  signal?.throwIfAborted();
+  const readOnly = { ...(fork.egressPolicy ?? parent.egressPolicy), readOnly: true };
   const clones = await parent.fork(
-    count,
-    options.allowMutations
-      ? fork
-      : { ...fork, egressPolicy: { ...(fork.egressPolicy ?? parent.egressPolicy), readOnly: true } },
+    branches.length,
+    allowMutations ? fork : { ...fork, egressPolicy: readOnly },
   );
-  const lanes: Lane<T>[] = [];
-  try {
-    for (const [index, fn] of branches.entries()) {
-      const session = clones[index];
-      if (!session) throw new Error(`fork returned ${clones.length} of ${count} sessions`);
-      lanes.push({ index, session, controller: new AbortController(), fn });
-    }
-    // An abort that landed while forking would otherwise never reach the lanes.
-    options.signal?.throwIfAborted();
-  } catch (error) {
-    await closeSessions(clones).catch(() => {});
-    throw error;
+  const lanes = clones.flatMap((session, index) => {
+    const fn = branches[index];
+    return fn ? [{ index, session, stop: new AbortController(), fn }] : [];
+  });
+  if (signal?.aborted) {
+    await end(lanes, "aborted").catch(ignored("branch: close"));
+    throw signal.reason;
   }
-
-  const abortAll = (reason: unknown) => {
-    for (const lane of lanes) lane.controller.abort(reason);
+  const stopAll = (reason: unknown) => {
+    for (const { stop } of lanes) stop.abort(reason);
   };
-  const onParentAbort = () => abortAll(options.signal?.reason);
-  options.signal?.addEventListener("abort", onParentAbort, { once: true });
-  const timer =
-    timeoutMs === undefined
-      ? undefined
-      : setTimeout(
-          () => abortAll(abortError(`branch timed out after ${timeoutMs}ms`, "TimeoutError")),
-          timeoutMs,
-        );
-  return {
-    lanes,
-    release: () => {
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onParentAbort);
-    },
+  const onAbort = () => stopAll(signal?.reason);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const isLate = () => stopAll(new DOMException(`branch timed out after ${timeoutMs}ms`, "TimeoutError"));
+  const timer = timeoutMs && setTimeout(isLate, timeoutMs);
+  const release = () => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   };
+  return { lanes, release };
 }
 
-/** Runs one lane to an outcome; never rejects, and settles as soon as the lane's signal aborts. */
-async function runLane<T>(lane: Lane<T>): Promise<BranchOutcome<T>> {
-  const { index, session, controller } = lane;
-  const { signal } = controller;
+/** Runs one branch to its outcome. It never fails, and is over as soon as its signal aborts. */
+async function runLane<T>({ index, session, stop: { signal }, fn }: Lane<T>): Promise<BranchOutcome<T>> {
   const startedAt = performance.now();
   const base = () => ({
     index,
     durationMs: performance.now() - startedAt,
-    blockedMutations: blockedMutations(session),
+    blockedMutations: session
+      .receipts()
+      .filter(({ blockedReason }) => blockedReason === READ_ONLY_EGRESS_BLOCKED).length,
   });
   try {
     signal.throwIfAborted();
     const aborted = new Promise<never>((_, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
-    const value = await Promise.race([lane.fn(session, { index, signal }), aborted]);
+    const value = await Promise.race([fn(session, { index, signal }), aborted]);
     return { status: "fulfilled", value, ...base() };
   } catch (reason) {
     return { status: "rejected", reason, ...base() };
@@ -172,8 +143,7 @@ export async function branchSession<T>(
     return await Promise.all(lanes.map(runLane));
   } finally {
     release();
-    for (const lane of lanes) lane.controller.abort(abortError("branch finished"));
-    await closeSessions(lanes.map((lane) => lane.session));
+    await end(lanes, "branch finished");
   }
 }
 
@@ -194,68 +164,32 @@ export function raceSession<T>(
 export async function raceSession<T>(
   parent: BrowserSession,
   branches: readonly BranchFn<T>[],
-  options: RaceOptions<T> = {},
+  { accept = () => true, keepWinner = false, ...options }: RaceOptions<T> = {},
 ): Promise<RaceResult<T> | KeptRaceResult<T>> {
   const { lanes, release } = await forkLanes(parent, branches, options);
-  const accept = options.accept ?? (() => true);
-  const failures: unknown[] = [];
-  let won: { lane: Lane<T>; value: T; durationMs: number; blockedMutations: number } | undefined;
-
+  const attempts = lanes.map(async (lane) => {
+    const outcome = await runLane(lane);
+    if (outcome.status === "rejected") throw outcome.reason;
+    if (!accept(outcome.value)) throw new Error(`branch ${lane.index} result rejected by accept`);
+    return { ...outcome, lane };
+  });
+  const won = await Promise.any(attempts).catch((error: AggregateError) => error);
+  release();
+  const winner = won instanceof AggregateError ? undefined : won.lane;
+  let isKept = false;
   try {
-    await new Promise<void>((resolve) => {
-      let pending = lanes.length;
-      for (const lane of lanes) {
-        void runLane(lane).then((outcome) => {
-          if (!won) {
-            if (outcome.status === "rejected") {
-              failures[lane.index] = outcome.reason;
-            } else {
-              try {
-                if (accept(outcome.value))
-                  won = {
-                    lane,
-                    value: outcome.value,
-                    durationMs: outcome.durationMs,
-                    blockedMutations: outcome.blockedMutations,
-                  };
-                else failures[lane.index] = new Error(`branch ${lane.index} result rejected by accept`);
-              } catch (error) {
-                failures[lane.index] = error;
-              }
-            }
-          }
-          pending -= 1;
-          if (won || pending === 0) resolve();
-        });
-      }
-    });
+    const losers = lanes.filter((lane) => lane !== winner);
+    await end(losers, "lost the race");
+    isKept = keepWinner;
   } finally {
-    release();
+    if (!isKept) await winner?.session.close("completed");
   }
-
-  const winner = won;
-  const losers = lanes.filter((lane) => lane !== winner?.lane);
-  for (const lane of losers) lane.controller.abort(abortError("lost the race"));
-  const keep = winner !== undefined && options.keepWinner === true;
-  try {
-    await closeSessions((keep ? losers : lanes).map((lane) => lane.session));
-  } catch (error) {
-    if (keep) await winner.lane.session.close("completed").catch(() => {});
-    throw error;
-  }
-
-  if (!winner) {
+  if (won instanceof AggregateError)
     throw new AggregateError(
-      failures,
+      won.errors,
       `all ${lanes.length} speculative branches failed or were not accepted`,
     );
-  }
-  const result: RaceResult<T> = {
-    winnerIndex: winner.lane.index,
-    value: winner.value,
-    branchCount: lanes.length,
-    durationMs: winner.durationMs,
-    blockedMutations: winner.blockedMutations,
-  };
-  return keep ? { ...result, winner: winner.lane.session } : result;
+  const { index: winnerIndex, value, durationMs, blockedMutations } = won;
+  const result = { winnerIndex, value, branchCount: lanes.length, durationMs, blockedMutations };
+  return isKept ? { ...result, winner: won.lane.session } : result;
 }

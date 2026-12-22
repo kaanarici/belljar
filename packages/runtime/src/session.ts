@@ -679,7 +679,7 @@ export class RuntimeSession {
     return SessionFiles.readDownload(this.#traffic.downloads, filename, destPath);
   }
   /** Where a downloaded file is on this machine. */
-  resolveDownload(filename: string): Contracts.ResolvedDownload {
+  resolveDownload(filename: string): SessionFiles.ResolvedDownload {
     return SessionFiles.resolveDownload(this.#traffic.downloads, filename);
   }
   /** Puts a file where `upload` steps may read it. */

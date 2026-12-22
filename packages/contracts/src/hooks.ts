@@ -56,21 +56,8 @@ export interface AfterActionHookContext extends HookContextBase {
   retry(step?: ActionStep): AfterActionHookDecision;
 }
 
-export type RefusalHookReason = Extract<
-  ActionRefusalReason,
-  | "target_not_found"
-  | "ambiguous_ref"
-  | "stale_snapshot"
-  | "target_occluded"
-  | "expect_unmet"
-  | "target_disabled"
-  | "target_invisible"
-  | "node_detached"
-  | "target_unstable"
->;
-
-/** Every reason `onRefusal` fires for; consumers should test membership here rather than keep a copy. */
-export const REFUSAL_HOOK_REASONS: readonly RefusalHookReason[] = [
+/** Every reason `onRefusal` fires for. */
+export const REFUSAL_HOOK_REASONS = [
   "target_not_found",
   "ambiguous_ref",
   "stale_snapshot",
@@ -80,7 +67,8 @@ export const REFUSAL_HOOK_REASONS: readonly RefusalHookReason[] = [
   "target_invisible",
   "node_detached",
   "target_unstable",
-];
+] as const satisfies readonly ActionRefusalReason[];
+export type RefusalHookReason = (typeof REFUSAL_HOOK_REASONS)[number];
 
 export interface RefusalHookContext extends HookContextBase {
   step: ActionStep;

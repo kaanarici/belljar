@@ -15,21 +15,60 @@ import {
   CatalogOpError,
   FileTooLargeError,
   isSafeBasename,
-  listDownloadFiles,
-  type ResolvedDownload,
-  resolveDownloadFile,
   saveAtomically,
+  sha256OfFile,
   WIRE_LIMITS,
   writePrivateFile,
 } from "@belljar/contracts";
 import type { Downloads } from "./downloads.ts";
 
-export function listDownloads(downloads: Downloads): Promise<Contracts.LeaseDownloadEntry[]> {
-  return downloads.dir ? listDownloadFiles([downloads.dir], downloads.receipts()) : Promise.resolve([]);
+/** How Chrome names a download until somebody asks for another name. */
+const GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** The files Chrome has finished, each with what it said about it. Two can have been given the same name. */
+function filesOf({ dir, receipts }: Downloads) {
+  if (!dir) return [];
+  const known = receipts();
+  return readdirSync(dir)
+    .sort()
+    .flatMap((filename) => {
+      const path = join(dir, filename);
+      const receipt = known.findLast(({ filePath, guid }) => filePath === path || guid === filename);
+      // The file is there, and empty, before anything of the download is.
+      const isWhole = GUID.test(filename)
+        ? receipt?.state === "completed"
+        : !filename.endsWith(".crdownload");
+      const about = lstatSync(path, { throwIfNoEntry: false });
+      return isWhole && about?.isFile() ? [{ filename, path, bytes: about.size, receipt }] : [];
+    });
 }
 
-export const resolveDownload = (downloads: Downloads, name: string): ResolvedDownload =>
-  resolveDownloadFile(downloads.dir ? [downloads.dir] : [], downloads.receipts(), name);
+export function listDownloads(downloads: Downloads): Promise<Contracts.LeaseDownloadEntry[]> {
+  const files = filesOf(downloads).map(async ({ filename, path, bytes, receipt }) => {
+    const isSame = receipt?.sha256 && receipt.receivedBytes === bytes;
+    const sha256 = isSame ? receipt.sha256 : await sha256OfFile(path);
+    return { filename, bytes, sha256, suggestedFilename: receipt?.suggestedFilename };
+  });
+  return Promise.all(files);
+}
+
+export type ResolvedDownload =
+  | { ok: true; path: string; bytes: number; filename: string }
+  | { ok: false; reason: "invalid_filename" | "download_not_found" | "download_ambiguous" };
+
+/** By the name on the disk, or else by the name the page gave it, if only one has that. */
+export function resolveDownload(downloads: Downloads, name: string): ResolvedDownload {
+  if (!isSafeBasename(name)) return { ok: false, reason: "invalid_filename" };
+  const files = filesOf(downloads);
+  const exact = files.filter(({ filename }) => filename === name);
+  const [found, other] = exact.length
+    ? exact
+    : files.filter(({ receipt }) => receipt?.suggestedFilename === name);
+  if (other) return { ok: false, reason: "download_ambiguous" };
+  if (!found) return { ok: false, reason: "download_not_found" };
+  const { path, bytes, filename } = found;
+  return { ok: true, path, bytes, filename };
+}
 
 /** Reads a download into memory (bounded by `MAX_UPLOAD_BYTES`) or streams it atomically to `destPath`. */
 export async function readDownload(

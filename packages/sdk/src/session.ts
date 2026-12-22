@@ -22,7 +22,7 @@ import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-files.
 import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
 const log = ignored("session");
-export const MAX_FORK_COUNT = 16;
+const MAX_FORK_COUNT = 16;
 
 export interface FillSecretOptions extends Contracts.ActOptions {
   readonly snapshotId?: number;

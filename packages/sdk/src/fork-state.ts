@@ -1,5 +1,4 @@
-import { debuglog } from "node:util";
-import type { PortableSessionState } from "@belljar/contracts";
+import { ignored, type PortableSessionState } from "@belljar/contracts";
 import type { BrowserSession } from "./session.ts";
 
 interface CapturedState {
@@ -7,48 +6,42 @@ interface CapturedState {
   tabUrls: string[];
 }
 
-const isNavigable = (url: string): boolean => /^https?:\/\//i.test(url);
+const isWeb = (url: string): boolean => /^https?:\/\//i.test(url);
+
 export async function capture(session: BrowserSession): Promise<CapturedState> {
   const [state, tabs] = await Promise.all([session.handoff().exportState(), session.tabs()]);
-  return { state, tabUrls: tabs.filter((t) => !t.active && isNavigable(t.url)).map((t) => t.url) };
+  return { state, tabUrls: tabs.flatMap(({ active, url }) => (!active && isWeb(url) ? url : [])) };
 }
 
-/** Replays captured cookies, storage, and tabs into a fresh session; closes it on failure. */
+/** Puts cookies, storage and tabs into a fresh session. Closes it if that fails. */
 export async function hydrate(
   session: BrowserSession,
   { state, tabUrls }: CapturedState,
 ): Promise<BrowserSession> {
   try {
     const handoff = session.handoff();
-    const hasStorage =
-      Object.keys(state.localStorage).length +
-        Object.keys(state.sessionStorage).length +
-        (state.indexedDb?.length ?? 0) >
-      0;
-    if (state.cookies.length > 0) {
+    const { url, cookies, localStorage, sessionStorage, indexedDb = [] } = state;
+    if (cookies.length)
       await handoff.importState({ ...state, localStorage: {}, sessionStorage: {}, indexedDb: [] });
-    }
-    if (isNavigable(state.url)) {
-      const documentUrl = state.url.split("#", 1)[0] ?? state.url;
-      await session.goto(documentUrl);
-      if (hasStorage) {
+    if (isWeb(url)) {
+      const page = url.replace(/#.*/s, "");
+      await session.goto(page);
+      if ([localStorage, sessionStorage, indexedDb].some((store) => Object.keys(store).length)) {
         await handoff.importState({ ...state, cookies: [] });
-        // Reload so page scripts observe the restored storage on first run.
-        await session.goto(documentUrl);
+        // Once more, so that the scripts of the page find it when they start.
+        await session.goto(page);
       }
-      // A fragment-only hop is same-document and never fires `load`.
-      if (documentUrl !== state.url) await session.goto(state.url, { waitUntil: "commit" });
+      // The same document with a fragment never fires `load`.
+      if (page !== url) await session.goto(url, { waitUntil: "commit" });
     }
-    if (tabUrls.length > 0) {
-      const home = (await session.tabs()).find((t) => t.active);
-      for (const url of tabUrls) await session.newTab(url);
+    if (tabUrls.length) {
+      const home = (await session.tabs()).find(({ active }) => active);
+      for (const tabUrl of tabUrls) await session.newTab(tabUrl);
       if (home) await session.switchTab(home.targetId);
     }
     return session;
   } catch (error) {
-    await session
-      .close("engine_crash")
-      .catch(() => debuglog("belljar")("fork-state: Failed to close partially restored fork"));
+    await session.close("engine_crash").catch(ignored("fork: close"));
     throw error;
   }
 }

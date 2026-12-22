@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // What the lease's tabs asked the network for. A request is one object from the moment Chrome announces it, and
 // becomes a receipt when it is over.
-import { createEmptyResourceByteMap, type NetworkReceipt, type ResourceType } from "@belljar/contracts";
+import {
+  createEmptyResourceByteMap,
+  type NetworkReceipt,
+  RESOURCE_TYPES,
+  type ResourceType,
+} from "@belljar/contracts";
 import type { QuietCdpClient } from "./cdp.ts";
 import {
   MAX_RECEIPTS_PER_LEASE,
@@ -61,10 +66,8 @@ export interface PageRequest extends SentRequest {
 }
 
 /** The kinds of resources that receipts tell apart. */
-export const resourceTypeOf = (type: unknown): ResourceType => {
-  const name = String(type).toLowerCase();
-  return Object.hasOwn(createEmptyResourceByteMap(), name) ? (name as ResourceType) : "other";
-};
+export const resourceTypeOf = (type: unknown): ResourceType =>
+  RESOURCE_TYPES.find((name) => name === String(type).toLowerCase()) ?? "other";
 
 export class RequestLog {
   /** Of Chrome and of its proxy, in the order they arrived. */

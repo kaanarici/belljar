@@ -38,9 +38,7 @@ export class Downloads {
     return this.#started.size > 0;
   }
 
-  receipts(): DownloadReceipt[] {
-    return [...this.#done];
-  }
+  readonly receipts = (): DownloadReceipt[] => [...this.#done];
 
   follow(control: QuietBrowserControl): void {
     for (const domain of ["Browser", "Page"]) {

@@ -235,9 +235,11 @@ export async function leftOf(
   limitMs = REAP_LIMIT_MS,
 ): Promise<ProcessGroupMember[]> {
   if (await until(() => !groups.some(isProcessGroupAlive), limitMs)) return [];
-  const left = groups.flatMap(inspectProcessGroup);
-  for (const group of groups) signalProcessGroup(group);
-  return left;
+  try {
+    return groups.flatMap(inspectProcessGroup);
+  } finally {
+    for (const group of groups) signalProcessGroup(group);
+  }
 }
 export function assertNoneLeft(left: readonly ProcessGroupMember[]): string {
   if (!left.length) return "0 leaked Chrome processes (whole process group reaped)";

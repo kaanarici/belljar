@@ -17,8 +17,7 @@ export type NetworkRequestPart = "summary" | "request_headers" | "response_heade
 
 export type NetworkRequestDetail =
   | { requestId: string; part: "summary"; data: NetworkRequestSummary }
-  | { requestId: string; part: "request_headers"; data: Record<string, string> }
-  | { requestId: string; part: "response_headers"; data: Record<string, string> }
+  | { requestId: string; part: "request_headers" | "response_headers"; data: Record<string, string> }
   | {
       requestId: string;
       part: "response_body";
@@ -37,147 +36,104 @@ export interface ListNetworkRequestsOptions {
   limit?: number;
 }
 
-interface IndexedNetworkRequest {
-  summary: NetworkRequestSummary;
-  receipt?: Contracts.NetworkReceipt;
-  exchange?: Contracts.CapturedApiExchange;
+interface Seen {
+  readonly summary: NetworkRequestSummary;
+  readonly receipt?: Contracts.NetworkReceipt;
+  readonly exchange?: Contracts.CapturedApiExchange;
 }
-
-const PROXY_RECEIPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const urlWithoutQuery = (url: string): string => url.split(/[?#]/, 1)[0] ?? url;
-
-function indexNetworkRequests(
-  receipts: readonly Contracts.NetworkReceipt[],
-  exchanges: readonly Contracts.CapturedApiExchange[],
-): Map<string, IndexedNetworkRequest> {
-  // The egress proxy re-records each browser request under a UUID; fold it into its CDP twin.
-  const cdpTwins = new Map<string, number>();
-  const twinKey = (r: Contracts.NetworkReceipt): string => `${r.method} ${r.url}`;
-  for (const r of receipts) {
-    if (!PROXY_RECEIPT_ID.test(r.requestId)) cdpTwins.set(twinKey(r), (cdpTwins.get(twinKey(r)) ?? 0) + 1);
-  }
-  const byId = new Map<string, Contracts.NetworkReceipt>();
-  for (const receipt of receipts) {
-    const twins = cdpTwins.get(twinKey(receipt)) ?? 0;
-    if (PROXY_RECEIPT_ID.test(receipt.requestId) && twins > 0) cdpTwins.set(twinKey(receipt), twins - 1);
-    else byId.set(receipt.requestId, receipt);
-  }
-  const exchangeFor = new Map<string, Contracts.CapturedApiExchange>();
-  const unmatched: Contracts.CapturedApiExchange[] = [];
-  for (const exchange of exchanges) {
-    const receipt =
-      byId.get(exchange.requestId) ??
-      [...byId.values()].find(
-        (r) =>
-          !exchangeFor.has(r.requestId) &&
-          r.method === exchange.method &&
-          urlWithoutQuery(r.url) === `${exchange.origin}${exchange.pathname}`,
-      );
-    if (receipt && !exchangeFor.has(receipt.requestId)) exchangeFor.set(receipt.requestId, exchange);
-    else unmatched.push(exchange);
-  }
-  const index = new Map<string, IndexedNetworkRequest>();
-  for (const receipt of byId.values()) {
-    const exchange = exchangeFor.get(receipt.requestId);
-    index.set(receipt.requestId, {
-      receipt,
-      ...(exchange ? { exchange } : {}),
-      summary: {
-        id: receipt.requestId,
-        method: receipt.method,
-        url: receipt.url,
-        resourceType: receipt.resourceType,
-        ...(receipt.status !== undefined ? { status: receipt.status } : {}),
-        allowed: receipt.allowed,
-        ...(receipt.blockedReason !== undefined ? { blockedReason: receipt.blockedReason } : {}),
-        durationMs: receipt.durationMs,
-        bytesReceived: receipt.bytesReceived,
-        hasResponseBody: exchange?.responseBody !== undefined,
-      },
-    });
-  }
-  for (const exchange of unmatched) {
-    if (index.has(exchange.requestId)) continue;
-    index.set(exchange.requestId, {
-      exchange,
-      summary: {
-        id: exchange.requestId,
-        method: exchange.method,
-        url: exchange.url,
-        resourceType: "other",
-        status: exchange.status,
-        allowed: true,
-        durationMs: exchange.durationMs,
-        bytesReceived: exchange.responseBytes,
-        hasResponseBody: exchange.responseBody !== undefined,
-      },
-    });
-  }
-  return index;
-}
-
-const isFailedRequest = (s: NetworkRequestSummary): boolean =>
-  !s.allowed || s.blockedReason !== undefined || (s.status ?? 0) >= 400;
 interface NetworkSource {
   receipts(): Contracts.NetworkReceipt[];
   apiExchanges(): Contracts.CapturedApiExchange[];
 }
 
+/** The egress proxy names what it sees by UUIDs, and Chrome by numbers. */
+const PROXY_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const pageOf = (url: string) => url.replace(/[?#].*/s, "");
+
+/** Every request once: what the browser and the proxy saw of it, and what was captured of its answer. */
+function requestsOf(session: NetworkSource): Seen[] {
+  const receipts = session.receipts();
+  const keyOf = ({ method, url }: Contracts.NetworkReceipt) => `${method} ${url}`;
+  // As often as the browser asked for something, the proxy has it a second time.
+  const twins = new Map<string, number>();
+  const isOfProxy = ({ requestId }: Contracts.NetworkReceipt) => PROXY_ID.test(requestId);
+  for (const one of receipts) if (!isOfProxy(one)) twins.set(keyOf(one), (twins.get(keyOf(one)) ?? 0) + 1);
+  const seen = new Map<string, { receipt?: Contracts.NetworkReceipt; exchange?: Seen["exchange"] }>();
+  for (const receipt of receipts) {
+    const left = twins.get(keyOf(receipt)) ?? 0;
+    if (isOfProxy(receipt) && left > 0) twins.set(keyOf(receipt), left - 1);
+    else seen.set(receipt.requestId, { receipt });
+  }
+  const others: Contracts.CapturedApiExchange[] = [];
+  for (const exchange of session.apiExchanges()) {
+    const { requestId, method, origin, pathname } = exchange;
+    const entry =
+      seen.get(requestId) ??
+      [...seen.values()].find(
+        ({ receipt, exchange }) =>
+          !exchange && receipt?.method === method && pageOf(receipt.url) === `${origin}${pathname}`,
+      );
+    if (entry && !entry.exchange) entry.exchange = exchange;
+    else others.push(exchange);
+  }
+  for (const exchange of others)
+    if (!seen.has(exchange.requestId)) seen.set(exchange.requestId, { exchange });
+
+  return [...seen.values()].map(({ receipt, exchange }) => {
+    const asked = (receipt ?? exchange) as Contracts.NetworkReceipt & Contracts.CapturedApiExchange;
+    const { requestId: id, method, url, status, durationMs } = asked;
+    const summary = {
+      id,
+      method,
+      url,
+      resourceType: receipt?.resourceType ?? "other",
+      status,
+      allowed: receipt?.allowed ?? true,
+      blockedReason: receipt?.blockedReason,
+      durationMs,
+      bytesReceived: receipt?.bytesReceived ?? exchange?.responseBytes ?? 0,
+      hasResponseBody: exchange?.responseBody !== undefined,
+    };
+    return { summary, receipt, exchange };
+  });
+}
+
 export function listNetworkRequests(
   session: NetworkSource,
-  options: ListNetworkRequestsOptions = {},
+  { urlPattern, resourceType, statusMin, statusMax, onlyFailed, limit = 50 }: ListNetworkRequestsOptions = {},
 ): NetworkRequestSummary[] {
-  const limit = Math.min(500, Math.max(0, Math.floor(options.limit ?? 50)));
-  const { urlPattern, resourceType, statusMin, statusMax, onlyFailed } = options;
-  const out: NetworkRequestSummary[] = [];
-  for (const { summary } of indexNetworkRequests(session.receipts(), session.apiExchanges()).values()) {
-    if (typeof urlPattern === "string" && !summary.url.toLowerCase().includes(urlPattern.toLowerCase()))
-      continue;
-    if (urlPattern instanceof RegExp && summary.url.search(urlPattern) === -1) continue;
-    if (resourceType !== undefined && summary.resourceType !== resourceType) continue;
-    if (statusMin !== undefined && (summary.status === undefined || summary.status < statusMin)) continue;
-    if (statusMax !== undefined && (summary.status === undefined || summary.status > statusMax)) continue;
-    if (onlyFailed && !isFailedRequest(summary)) continue;
-    out.push(summary);
-  }
-  return limit === 0 ? [] : out.slice(-limit);
+  const isWanted = ({ url, resourceType: type, status, allowed, blockedReason }: NetworkRequestSummary) =>
+    (typeof urlPattern === "string"
+      ? url.toLowerCase().includes(urlPattern.toLowerCase())
+      : !urlPattern || url.search(urlPattern) >= 0) &&
+    (resourceType === undefined || type === resourceType) &&
+    (statusMin === undefined || (status ?? Number.NaN) >= statusMin) &&
+    (statusMax === undefined || (status ?? Number.NaN) <= statusMax) &&
+    (!onlyFailed || !allowed || blockedReason !== undefined || (status ?? 0) >= 400);
+  const found = requestsOf(session).flatMap(({ summary }) => (isWanted(summary) ? summary : []));
+  const most = Math.min(500, Math.max(0, Math.floor(limit)));
+  return most ? found.slice(-most) : [];
 }
 
 export function inspectNetworkRequest(
   session: NetworkSource,
   requestId: string,
   part: NetworkRequestPart,
-  options: { maxBodyChars?: number } = {},
+  { maxBodyChars = 16_000 }: { maxBodyChars?: number } = {},
 ): NetworkRequestDetail | null {
-  const entry = indexNetworkRequests(session.receipts(), session.apiExchanges()).get(requestId);
-  if (!entry) return null;
-  const { receipt, exchange } = entry;
-  switch (part) {
-    case "summary":
-      return { requestId, part, data: entry.summary };
-    case "request_headers":
-      return { requestId, part, data: { ...(receipt?.requestHeaders ?? exchange?.requestHeaders) } };
-    case "response_headers":
-      return { requestId, part, data: { ...(receipt?.responseHeaders ?? exchange?.responseHeaders) } };
-    case "response_body": {
-      const body = exchange?.responseBody;
-      if (!exchange || body === undefined) {
-        return {
-          requestId,
-          part,
-          data: null,
-          note: "Response body not captured (non-API or binary resource).",
-        };
-      }
-      const text = typeof body === "string" ? body : JSON.stringify(body);
-      const maxChars = Math.max(0, Math.floor(options.maxBodyChars ?? 16_000));
-      return {
-        requestId,
-        part,
-        data: text.slice(0, maxChars),
-        contentType: exchange.contentType,
-        ...(text.length > maxChars ? { truncated: true } : {}),
-      };
-    }
+  const found = requestsOf(session).find(({ summary }) => summary.id === requestId);
+  if (!found) return null;
+  const { summary, receipt, exchange } = found;
+  if (part === "summary") return { requestId, part, data: summary };
+  if (part !== "response_body") {
+    const side = part === "request_headers" ? "requestHeaders" : "responseHeaders";
+    return { requestId, part, data: { ...(receipt?.[side] ?? exchange?.[side]) } };
   }
+  const body = exchange?.responseBody;
+  if (body === undefined)
+    return { requestId, part, data: null, note: "Response body not captured (non-API or binary resource)." };
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  const data = text.slice(0, Math.max(0, Math.floor(maxBodyChars)));
+  const truncated = data.length < text.length || undefined;
+  return { requestId, part, data, contentType: exchange?.contentType, truncated };
 }

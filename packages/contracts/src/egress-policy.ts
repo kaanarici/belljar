@@ -1,19 +1,20 @@
-import { debuglog } from "node:util";
 import { BelljarError } from "./errors.ts";
 
 export type StrippableResourceType = "image" | "media" | "font";
 
-export type ResourceType =
-  | "document"
-  | "xhr"
-  | "fetch"
-  | "script"
-  | "stylesheet"
-  | "image"
-  | "font"
-  | "media"
-  | "tunnel"
-  | "other";
+export const RESOURCE_TYPES = [
+  "document",
+  "xhr",
+  "fetch",
+  "script",
+  "stylesheet",
+  "image",
+  "font",
+  "media",
+  "tunnel",
+  "other",
+] as const;
+export type ResourceType = (typeof RESOURCE_TYPES)[number];
 
 export type EgressTier = "direct" | "isp" | "residential";
 
@@ -105,62 +106,42 @@ export const READ_ONLY_EGRESS_BLOCKED = "readonly_egress_blocked";
 /** Returns `requested` with the parent's restrictions kept; throws if it would allow anything the parent refuses. */
 export function narrowEgressPolicy(parent: EgressPolicy, requested?: EgressPolicy): EgressPolicy {
   if (!requested) return structuredClone(parent);
-  const within = (child: readonly string[] | undefined, base: readonly string[] | undefined) =>
-    (child ?? []).every((v) => base?.includes(v));
-  const widened = (
-    [
-      ["allowPublicInternet", !requested.allowPublicInternet || Boolean(parent.allowPublicInternet)],
-      ["allowPrivateIps", !requested.allowPrivateIps || Boolean(parent.allowPrivateIps)],
-      ["followOffsiteRedirects", !requested.followOffsiteRedirects || Boolean(parent.followOffsiteRedirects)],
-      ["readOnly", !parent.readOnly || requested.readOnly !== false],
-      [
-        "allowedOrigins",
-        Boolean(parent.allowPublicInternet) || within(requested.allowedOrigins, parent.allowedOrigins),
-      ],
-      [
-        "allowedHosts",
-        Boolean(parent.allowPublicInternet) || within(requested.allowedHosts, parent.allowedHosts),
-      ],
-      ["allowLoopbackOrigins", within(requested.allowLoopbackOrigins, parent.allowLoopbackOrigins)],
-      // Each pin makes Chrome skip certificate errors for that key, so a pin the parent lacks widens trust.
-      ["spkiPins", within(requested.spkiPins, parent.spkiPins)],
-    ] as const
-  ).filter(([, ok]) => !ok);
-  if (widened.length > 0) {
-    throw new Error(
-      `egressPolicy may only narrow the source policy (widens ${widened.map(([k]) => k).join(", ")})`,
-    );
-  }
-  const maxBytes =
-    parent.maxBytes === undefined
-      ? requested.maxBytes
-      : Math.min(parent.maxBytes, requested.maxBytes ?? parent.maxBytes);
-  const strip = new Set([...(parent.stripResourceTypes ?? []), ...(requested.stripResourceTypes ?? [])]);
-  const spkiPins = requested.spkiPins?.length ? requested.spkiPins : parent.spkiPins;
+  const isWider = (field: "allowPublicInternet" | "allowPrivateIps" | "followOffsiteRedirects") =>
+    requested[field] && !parent[field];
+  const hasMore = (field: "allowedOrigins" | "allowedHosts" | "allowLoopbackOrigins" | "spkiPins") =>
+    requested[field]?.some((one) => !parent[field]?.includes(one));
+  const isOpen = parent.allowPublicInternet;
+  const widened = Object.entries({
+    allowPublicInternet: isWider("allowPublicInternet"),
+    allowPrivateIps: isWider("allowPrivateIps"),
+    followOffsiteRedirects: isWider("followOffsiteRedirects"),
+    readOnly: parent.readOnly && requested.readOnly === false,
+    allowedOrigins: !isOpen && hasMore("allowedOrigins"),
+    allowedHosts: !isOpen && hasMore("allowedHosts"),
+    allowLoopbackOrigins: hasMore("allowLoopbackOrigins"),
+    // With a pin Chrome accepts any certificate that has its key, so another one means more trust.
+    spkiPins: hasMore("spkiPins"),
+  }).flatMap(([field, isWidened]) => (isWidened ? field : []));
+  if (widened.length)
+    throw new Error(`egressPolicy may only narrow the source policy (widens ${widened.join(", ")})`);
+  const { maxBytes = Number.POSITIVE_INFINITY, stripResourceTypes = [] } = parent;
+  const most = Math.min(maxBytes, requested.maxBytes ?? maxBytes);
+  const stripped = [...new Set([...stripResourceTypes, ...(requested.stripResourceTypes ?? [])])];
   return structuredClone({
     ...requested,
-    ...(parent.readOnly || requested.readOnly ? { readOnly: true } : {}),
-    ...(maxBytes !== undefined ? { maxBytes } : {}),
-    ...(strip.size > 0 ? { stripResourceTypes: [...strip] } : {}),
-    ...(spkiPins?.length ? { spkiPins } : {}),
+    readOnly: parent.readOnly || requested.readOnly || undefined,
+    maxBytes: Number.isFinite(most) ? most : undefined,
+    stripResourceTypes: stripped.length ? stripped : undefined,
+    spkiPins: requested.spkiPins?.length ? requested.spkiPins : parent.spkiPins,
   });
 }
 
 export function formatEgressRefusedMessage(url: string, reason: string): string {
-  let origin = url;
-  try {
-    origin = new URL(url).origin;
-  } catch {
-    // keep raw url when unparseable
-
-    debuglog("belljar")("egress-policy: Could not parse refused origin");
-  }
-  if (reason === "origin_not_allowed") {
+  const origin = URL.parse(url)?.origin ?? url;
+  if (reason === "origin_not_allowed")
     return `${origin} is not in this session's allow list (origin_not_allowed); pass open({ allow: ["${origin}"] }) or open({ allow: ["*"] }) for public internet`;
-  }
-  if (reason === "ssrf_private_ip_blocked" || reason === "ssrf_non_loopback_resolved") {
+  if (reason === "ssrf_private_ip_blocked" || reason === "ssrf_non_loopback_resolved")
     return `${url} was refused (${reason}): private, loopback, link-local, and cloud metadata IPs are blocked even with allow: ["*"]`;
-  }
   return `${url} was refused by egress policy (${reason})`;
 }
 
@@ -178,17 +159,5 @@ export class EgressRefusedError extends BelljarError {
   }
 }
 
-export function createEmptyResourceByteMap(): Record<ResourceType, number> {
-  return {
-    document: 0,
-    xhr: 0,
-    fetch: 0,
-    script: 0,
-    stylesheet: 0,
-    image: 0,
-    font: 0,
-    media: 0,
-    tunnel: 0,
-    other: 0,
-  };
-}
+export const createEmptyResourceByteMap = (): Record<ResourceType, number> =>
+  Object.fromEntries(RESOURCE_TYPES.map((type) => [type, 0])) as Record<ResourceType, number>;

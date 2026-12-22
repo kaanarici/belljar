@@ -65,7 +65,7 @@ test("a write that makes no progress fails and leaves no file", async () => {
 test("saveAtomically publishes the complete content despite short writes", async () => {
   shortWrites(2);
   const dest = join(dir, "nested", "file.txt");
-  await saveAtomically(dest, chunks("abc", "defg"), 1024, { exclusive: true });
+  await saveAtomically(dest, chunks("abc", "defg"), 1024);
   expect(readFileSync(dest, "utf8")).toBe("abcdefg");
   expect(readdirSync(join(dir, "nested"))).toEqual(["file.txt"]);
 });
