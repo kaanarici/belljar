@@ -80,7 +80,7 @@ export function createScriptHost(
     if (isStopping() || scriptAbortController.signal.aborted) {
       throw Object.assign(new Error("script_aborted: script execution cancelled"), { code: "runtime_error" });
     }
-    if (Date.now() > deadlineMs) {
+    if (Date.now() >= deadlineMs) {
       throw Object.assign(new Error(`script_timeout: Script execution timed out after ${timeoutMs}ms`), {
         code: "timeout",
       });
@@ -108,9 +108,11 @@ export function createScriptHost(
   };
   async function sleep(obj: Record<string, unknown>) {
     const rawMs = typeof obj.ms === "number" && Number.isFinite(obj.ms) ? obj.ms : 0;
-    const remaining = Math.max(0, deadlineMs - Date.now());
-    const sleepMs = Math.max(0, Math.min(rawMs, remaining));
-    if (sleepMs === 0) return null;
+    const sleepMs = Math.max(0, Math.min(rawMs, WIRE_LIMITS.SCRIPT_MAX_TIMEOUT_MS + 1_000));
+    if (sleepMs === 0) {
+      checkNotAborted();
+      return null;
+    }
     await new Promise<void>((resolve, reject) => {
       const onReject = (err: Error) => {
         clearTimeout(t);

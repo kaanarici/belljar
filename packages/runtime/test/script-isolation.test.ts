@@ -326,4 +326,15 @@ describe("Sandboxed /script worker isolation & op-lane custody", () => {
     expect(receipt.detail).toContain("action_aborted");
     expect(step2Executed).toBe(false);
   });
+
+  test("page.sleep exceeding script timeoutMs never resolves early before deadlineTimer fires", async () => {
+    const runtime = makeBaseRuntime();
+    for (let i = 0; i < 10; i++) {
+      const res = await executeSandboxedScript(runtime, `await page.sleep(2000); return "late";`, {
+        timeoutMs: 40,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.errorCode).toBe("timeout");
+    }
+  });
 });
