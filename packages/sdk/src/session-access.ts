@@ -38,6 +38,12 @@ export interface HandoffEndpoint extends HandoffServer {
   readonly viewerUrl?: string;
 }
 
+const notApproved = () =>
+  new ActionRefusalError(
+    "controller_busy",
+    "The last review ended without approval: review again, or resume with { reviewed: true }",
+  );
+
 /** `attach()` result plus what a Playwright/Puppeteer client needs to connect. */
 export interface AttachedCdpController extends Contracts.AttachedController {
   readonly compatibility: Contracts.CdpCompatibilityMode;
@@ -165,8 +171,18 @@ export class SessionAccess {
       exportState: () => control.exportState(),
       importState: (state) => control.importState(state),
       pause: (reason) => manual(() => control.pause(reason)),
-      resume: (state, options) => manual(() => control.resume(state, options)),
-      cancel: () => manual(() => control.cancel()),
+      resume: (state, options) =>
+        manual(async () => {
+          if (this.#undecidedReview && options?.reviewed !== true) throw notApproved();
+          const result = await control.resume(state, options);
+          this.#undecidedReview = false;
+          return result;
+        }),
+      cancel: () =>
+        manual(async () => {
+          if (this.#undecidedReview) throw notApproved();
+          return control.cancel();
+        }),
     };
   }
 

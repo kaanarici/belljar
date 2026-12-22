@@ -88,6 +88,13 @@ for (const where of ["local", "server"] as const) {
       expect(await agentTriesToSend(session)).toEqual(Array(4).fill("controller_busy"));
       expect(await session.withHumanControl(() => new Promise(() => {}), { ttlMs: 1_000 })).toBe("cancel");
       expect(await agentTriesToSend(session)).toEqual(Array(4).fill("controller_busy"));
+      // The lower-level calls are no way around the person either.
+      const busy = { reason: "controller_busy" };
+      await expect(session.handoff().cancel()).rejects.toMatchObject(busy);
+      await expect(session.handoff().resume()).rejects.toMatchObject(busy);
+      await expect(session.attach({ mode: "exclusive" })).rejects.toMatchObject(busy);
+      await expect(session.newTab(`${origin}/?tab`)).rejects.toThrow();
+      expect(await agentTriesToSend(session)).toEqual(Array(4).fill("controller_busy"));
       expect(submissions).toEqual([]);
 
       // The page is still where the agent left it, so approval continues the same work.
