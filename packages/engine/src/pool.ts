@@ -16,7 +16,6 @@ import { destroyIdleSlots } from "./slot-teardown.ts";
 
 export class LocalLeaseProvider implements Contracts.LeaseProvider {
   private readonly slots: BrowserSlots;
-  readonly engineSlotInfo: BrowserSlots["engineSlotInfo"];
   private readonly custody: LeaseCustody<ActiveLeaseRecord>;
 
   private readonly warmSlots: BrowserSlot[] = [];
@@ -28,7 +27,6 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
 
   constructor(options: LocalLeaseProviderOptions = {}) {
     this.slots = new BrowserSlots(options, this.warmSlots, this.inFlightWarmups, () => this.closing);
-    this.engineSlotInfo = this.slots.engineSlotInfo;
     this.custody = new LeaseCustody<ActiveLeaseRecord>(
       {
         fence: (record, leaseId, reason) => this.fenceSlot(record, leaseId, reason),
@@ -96,7 +94,6 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
       bootId,
       state,
       engineDigest: this.slots.binaryInfo.digest,
-      engine: this.slots.engineSlotInfo,
       isolation: "process_single_use",
       renderModes:
         this.slots.displayMode === "xvfb"

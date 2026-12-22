@@ -212,9 +212,6 @@ export class LeasePlacement {
     const lost: PlaceResult = { ok: false, status: 410, code: "lease_lost", reason: "owner_boot_lost" };
 
     if (this.draining) return refuse("host_draining", 1_000);
-    if (spec.engineLabel && !this.pool.hasFreshNodeForEngineLabel(spec.engineLabel)) {
-      return { ok: false, status: 400, code: "bad_request", reason: "engine_label_mismatch" };
-    }
     let nodeContacted = false;
     const markNodeContacted = () => {
       nodeContacted = true;
@@ -331,28 +328,6 @@ export class LeasePlacement {
       create();
     }
   }
-  private async trySpillOnEngineLabelMismatch(
-    spec: CreateLease,
-    key: PlacementRequest["key"],
-    intent: CreateIntentRecord,
-    activeAttempt: PlacementAttempt,
-    outcome: { status: number; body: unknown },
-  ): Promise<boolean> {
-    const reason = (outcome.body as { error?: { reason?: string } } | undefined)?.error?.reason;
-    if (outcome.status !== 400 || reason !== "engine_label_mismatch") return false;
-    const excluded = new Set([...intent.triedNodes, activeAttempt.nodeId]);
-    const next = excluded.size >= this.maxSpilloverHosts ? null : this.pool.selectCandidate(spec, excluded);
-    if (!next) return false;
-    await this.intentStore.advanceAttemptOnRefusal({
-      ...key,
-      incarnationId: intent.incarnationId,
-      refusedAttemptId: activeAttempt.attemptId,
-      refusedNodeId: activeAttempt.nodeId,
-      nextAttempt: { nodeId: next.nodeId, bootId: next.bootId, attemptId: newAttemptId() },
-    });
-    return true;
-  }
-
   private async drivePlacement(record: CreateIntentRecord, ctx: PlacementRequest): Promise<PlaceResult> {
     const { actor, spec, bearerToken, waitMs, key, readIntent, bindInitial, refuse, errored, lost } = ctx;
     const reservedIncarnationId = record.incarnationId;
@@ -480,7 +455,6 @@ export class LeasePlacement {
       }
 
       if (outcome.kind === "client_error") {
-        if (await this.trySpillOnEngineLabelMismatch(spec, key, intent, activeAttempt, outcome)) continue;
         return mapClientError(outcome.status, outcome.body);
       }
 

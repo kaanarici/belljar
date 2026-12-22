@@ -22,8 +22,6 @@ describe("Stealth persona resolution & Chrome arg coherence (unit)", () => {
 
     expect(a.id).toBe(b.id);
     expect(a.renderProfile).toEqual(b.renderProfile);
-    expect(a.coherence.hostOsMatched).toBe(true);
-    expect(a.coherence.workerPlatformCoherent).toBe(true);
     expect(a.geo).toBe("DE");
     expect(a.renderProfile.timeZone).toBe("Europe/Berlin");
     expect(a.renderProfile.locale).toBe("de-DE");
@@ -75,7 +73,7 @@ describe("Stealth persona resolution & Chrome arg coherence (unit)", () => {
     expect(JSON.stringify(persona)).not.toContain("topsecretpassword");
   });
 
-  test("cross-OS and mobile personas report coherence boundaries honestly", () => {
+  test("the mobile preset sets touch, model and locale", () => {
     const mobile = resolvePersona({ preset: "android-mobile", geo: "JP", seed: 42 });
     expect(mobile.renderProfile.mobile).toBe(true);
     expect(mobile.renderProfile.maxTouchPoints).toBe(5);
@@ -83,13 +81,6 @@ describe("Stealth persona resolution & Chrome arg coherence (unit)", () => {
     expect(mobile.renderProfile.platform?.model).toBeTruthy();
     expect(mobile.renderProfile.timeZone).toBe("Asia/Tokyo");
     expect(mobile.renderProfile.locale).toBe("ja-JP");
-    expect(mobile.coherence.expectedDeviceMemoryGb).toBeGreaterThan(0);
-
-    const otherOs = process.platform === "darwin" ? "windows-desktop" : "macos-desktop";
-    const crossOs = resolvePersona({ preset: otherOs, seed: 7 });
-    expect(crossOs.coherence.hostOsMatched).toBe(false);
-    expect(crossOs.coherence.workerPlatformCoherent).toBe(false);
-    expect(crossOs.coherence.warnings.some((n) => n.includes("WorkerNavigator.platform"))).toBe(true);
   });
 
   test("buildChromeScreenInfoArg scales logical dimensions to physical pixels when DPR != 1 and preserves default format", () => {

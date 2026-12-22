@@ -57,7 +57,6 @@ export {
   usdToMicroUsd,
 } from "./budget/index.ts";
 export { type RuntimeCatalogContext, runtimeCatalogHandlers } from "./catalog-handlers.ts";
-export { type ChallengeRunnerOps, runChallengeHandler } from "./challenge-runner.ts";
 export {
   ActionRefusalError,
   createPointerState,
@@ -214,6 +213,7 @@ export {
   type SemanticTranscriptEntry,
 } from "./semantic/session.ts";
 export { RuntimeSession, type RuntimeSessionOptions } from "./session.ts";
+export { resolveSessionRender, type SessionRender } from "./session-render.ts";
 export type { IssueReceiptOptions } from "./session-resources.ts";
 export type { FinishedTrace, SessionTraceHandle, SessionTraceOptions } from "./session-tracing.ts";
 export {

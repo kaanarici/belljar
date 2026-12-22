@@ -218,7 +218,10 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
 
   async acquire(
     spec: Contracts.SessionSpec &
-      Pick<Contracts.CreateLease, "labels" | "workspaceId" | "extensionIds" | "engineLabel">,
+      Pick<Contracts.CreateLease, "labels" | "workspaceId" | "extensionIds" | "enablePdfViewer"> & {
+        /** False when `renderProfile` is only the client default, so the server's own may apply. */
+        explicitRenderProfile?: boolean;
+      },
     requestId: string,
     deadlineMs: number,
   ): Promise<Contracts.AcquireResult> {
@@ -233,16 +236,14 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     if (ep.maxBytes !== undefined) egress.maxBytes = ep.maxBytes;
     if (ep.readOnly) egress.readOnly = true;
 
-    const hasStealthPersona = spec.persona !== undefined || spec.stealth !== undefined;
-    const includeRenderProfile = spec.explicitRenderProfile !== false || !hasStealthPersona;
     const payload: Contracts.CreateLease = {
       ttlMs,
       ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
       ...(spec.workspaceId !== undefined ? { workspaceId: spec.workspaceId } : {}),
       ...(spec.extensionIds?.length ? { extensionIds: [...spec.extensionIds] } : {}),
-      ...(spec.engineLabel !== undefined ? { engineLabel: spec.engineLabel } : {}),
       ...(spec.engineDigest && spec.engineDigest !== "external" ? { engineDigest: spec.engineDigest } : {}),
-      ...(includeRenderProfile ? { renderProfile: spec.renderProfile } : {}),
+      ...(spec.explicitRenderProfile ? { renderProfile: spec.renderProfile } : {}),
+      ...(spec.enablePdfViewer !== undefined ? { enablePdfViewer: spec.enablePdfViewer } : {}),
       ...(spec.persona !== undefined ? { persona: spec.persona } : {}),
       ...(spec.stealth !== undefined ? { stealth: spec.stealth } : {}),
       ...(spec.humanize !== undefined ? { humanize: spec.humanize } : {}),

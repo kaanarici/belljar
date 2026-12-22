@@ -90,18 +90,6 @@ function selfDaemonCommand(): string[] {
   return basename(main) === "cli.ts" ? [process.execPath, main, "daemon"] : [process.execPath, main];
 }
 
-/** Owner processes launch the exact same engine slot as the daemon that spawned them. */
-function engineSlotArgs(slot: ParsedDaemonCliConfig["engineSlot"]): string[] {
-  if (!slot) return [];
-  return [
-    ...(slot.executablePath ? ["--chrome-path", slot.executablePath] : []),
-    ...(slot.expectedDigest ? ["--chrome-digest", slot.expectedDigest] : []),
-    ...(slot.label ? ["--engine-label", slot.label] : []),
-    ...(slot.extraArgs ?? []).map((arg) => `--chrome-arg=${arg}`),
-    ...(slot.capabilities?.nativeCrossOsPersona ? ["--engine-native-cross-os"] : []),
-  ];
-}
-
 /** Flags an owner needs to serve its lease exactly as this daemon would. */
 function ownerArgs(cfg: ParsedDaemonCliConfig, nodeId: string): string[] {
   return [
@@ -116,7 +104,8 @@ function ownerArgs(cfg: ParsedDaemonCliConfig, nodeId: string): string[] {
     ...(cfg.allowAnyLoopback ? ["--allow-loopback-egress"] : []),
     ...(cfg.asyncReap ? ["--async-reap"] : []),
     ...(cfg.caBundlePath ? ["--ca-bundle", cfg.caBundlePath] : []),
-    ...engineSlotArgs(cfg.engineSlot),
+    ...(cfg.chromePath ? ["--chrome-path", cfg.chromePath] : []),
+    ...cfg.chromeArgs.map((arg) => `--chrome-arg=${arg}`),
     ...(cfg.apiKeyFile ? ["--api-key-file", cfg.apiKeyFile] : []),
     ...artifactStoreArgs(cfg.artifactStore),
     // Owners append to the same audit DB and SIEM; the agent front alone runs scheduled exports.
@@ -347,8 +336,9 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     localProviderOptions: {
       maxConcurrent: cfg.maxConcurrent,
       warmPoolSize: cfg.warmPoolSize,
+      ...(cfg.chromePath ? { executablePath: cfg.chromePath } : {}),
+      extraChromeArgs: cfg.chromeArgs,
     },
-    ...(cfg.engineSlot ? { engineSlot: cfg.engineSlot } : {}),
     ...(firecrackerProviderOptions ? { firecrackerProviderOptions } : {}),
     ...(cfg.asyncReap ? { asyncReap: true } : {}),
     ...(caBundlePem ? { caBundlePem } : {}),

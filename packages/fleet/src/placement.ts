@@ -208,17 +208,6 @@ export class NodePlacementPool {
     return false;
   }
 
-  /** Returns false only when fresh accepting nodes exist and none advertise `engine.label === label`. */
-  hasFreshNodeForEngineLabel(label: string, nowMs = Date.now()): boolean {
-    let sawFresh = false;
-    for (const node of this.nodes.values()) {
-      if (!this.isFreshAccepting(node, nowMs)) continue;
-      sawFresh = true;
-      if (node.capacity?.engine?.label === label) return true;
-    }
-    return !sawFresh;
-  }
-
   startPolling(): void {
     this.stopped = false;
     for (const node of this.nodes.values()) {
@@ -393,7 +382,6 @@ export class NodePlacementPool {
     for (const node of this.nodes.values()) {
       if (excludeNodeIds.has(node.nodeId) || !this.isFreshAccepting(node, nowMs) || !node.capacity) continue;
       if (spec.engineDigest && node.capacity.engineDigest !== spec.engineDigest) continue;
-      if (spec.engineLabel && node.capacity.engine?.label !== spec.engineLabel) continue;
       if (spec.extensionIds?.length && node.capacity.isolation === "microvm_single_use") continue;
       if (!node.capacity.renderModes.includes(requestedMode)) continue;
       if (this.isPlacementBreakerOpen(node.nodeId, nowMs)) continue;

@@ -66,13 +66,6 @@ export {
   UpstreamProxyPool,
 } from "./egress.ts";
 export {
-  buildEngineSlotInfo,
-  resolveEngineSlot,
-  reverifyEngineBinaryDigest,
-  validateEngineSlotConfig,
-  verifyEngineBinaryDigest,
-} from "./engine-slot.ts";
-export {
   EXTENSION_TEMP_FORMAT,
   loadConfinedExtensions,
   packExtensionDir,
@@ -98,14 +91,7 @@ export {
   normalizeGeoCode,
   type ProxyGeoHint,
   type ResolvePersonaContext,
-  resolveMergedPersona,
   resolvePersona,
 } from "./persona.ts";
 export { GEO_PROFILES, type GeoProfileSpec } from "./persona-catalog.ts";
 export { LocalLeaseProvider } from "./pool.ts";
-export {
-  clearProxyGeoProbeCache,
-  type ProbeUpstreamProxyGeoOptions,
-  probeUpstreamProxyGeo,
-  resolveUpstreamProxyWithGeo,
-} from "./proxy-geo.ts";

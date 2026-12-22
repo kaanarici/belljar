@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
 import { describeSessionCapabilities } from "@belljar/contracts";
-import type * as Stealth from "@belljar/contracts/stealth";
 import type * as Runtime from "@belljar/runtime";
 import { rotateSessionProxy } from "./browser-fetch.ts";
 import * as NetworkInspection from "./network-inspection.ts";
@@ -13,9 +12,7 @@ import {
   SessionAccess,
 } from "./session-access.ts";
 import { SessionActions, type SessionHookRegistration } from "./session-actions.ts";
-import { SessionChallengeHelper } from "./session-challenge.ts";
 import type * as Endpoints from "./session-endpoints.ts";
-import { attachStickyFingerprint } from "./session-open.ts";
 import type { SessionHandoff, SessionOpsFacade } from "./session-ops.ts";
 import { type SearchSnapshotOptions, type SnapshotSearchMatch, searchSnapshot } from "./session-search.ts";
 import {
@@ -49,7 +46,6 @@ export class BrowserSession {
   readonly renderProfile?: Contracts.RenderProfile;
   readonly #actions: SessionActions;
   readonly #access: SessionAccess;
-  readonly #challenge: SessionChallengeHelper;
   readonly #runtime: SessionOpsFacade;
   readonly #control: Contracts.BrowserControl;
   private readonly provider: Contracts.LeaseProvider;
@@ -68,8 +64,6 @@ export class BrowserSession {
     persona?: Contracts.ResolvedPersona;
     humanize?: boolean | Contracts.HumanizeOptions;
     renderProfile?: Contracts.RenderProfile;
-    challengeSolver?: Stealth.ChallengeSolver;
-    onChallengeEvent?: (event: Stealth.ChallengeEvent) => void;
     profileVersion?: number;
     lineage: SessionLineage;
     onClosed: () => void;
@@ -83,16 +77,6 @@ export class BrowserSession {
     this.#actions = new SessionActions(options.control, options.runtime, this.#access, this, () =>
       Boolean(this.retirement),
     );
-    this.#challenge = new SessionChallengeHelper({
-      leaseId: options.lease.leaseId,
-      solver: options.challengeSolver,
-      onEvent: options.onChallengeEvent,
-      detect: () => this.detectHandoff(),
-      snapshot: () => this.snapshot(),
-      screenshot: async () => ({ data: await this.screenshot(), mimeType: "image/png" }),
-      evalIsolated: <T = unknown>(expr: string) => this.#evalIsolatedChecked<T>(expr),
-      withHumanControl: (review, liveView) => this.withHumanControl(review, liveView),
-    });
     this.#runtime = options.runtime;
     this.#control = options.control;
     this.provider = options.provider;
@@ -346,24 +330,9 @@ export class BrowserSession {
     return this.#runtime.exportApiSpec();
   }
 
-  #evalIsolatedChecked<T>(expression: string): Promise<T> {
-    this.#access.assertOpen();
-    this.#access.assertAvailable();
-    return this.#control.evaluateIsolated<T>(expression);
-  }
-
   detectHandoff(): Promise<Contracts.HandoffDetection> {
     return this.#runtime.detectHandoff();
   }
-  async handleChallenge(options?: Stealth.HandleChallengeOptions): Promise<Stealth.HandleChallengeResult> {
-    this.#access.assertOpen();
-    this.#access.assertAvailable();
-    return this.#challenge.handle(options);
-  }
-  challengeEvents(): Stealth.ChallengeEvent[] {
-    return this.#challenge.events();
-  }
-
   handoff(): SessionHandoff {
     return this.#access.wrapHandoff();
   }
@@ -439,11 +408,10 @@ export class BrowserSession {
     options: SaveSessionProfileOptions,
   ): Promise<Contracts.EncryptedProfileMetadata> {
     const captured = await this.#runtime.captureProfileData(options.allowedOrigins);
-    const data = attachStickyFingerprint(captured.data, this, options.includeFingerprint);
     const meta = store.save({
       principalId: this.lease.principalId,
       profileId: options.profileId,
-      data,
+      data: captured.data,
       allowedOrigins: captured.allowedOrigins,
       ...(options.expectedVersion !== undefined ? { expectedVersion: options.expectedVersion } : {}),
       ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),

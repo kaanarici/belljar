@@ -89,7 +89,6 @@ function createTestLeaseHarness() {
     runtime,
     attachedSessionGrantId: sessionGrant.grantId,
     attachedCapability: "full",
-    renderProfile: { mode: "headless-new" },
     issuedByIdempotency: new Map(),
     cdpGateways: new Map(),
     cdpGatewayInFlight: new Map(),

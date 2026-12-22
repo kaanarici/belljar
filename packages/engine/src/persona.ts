@@ -124,8 +124,6 @@ export interface ResolvePersonaContext {
   hostTimeZone?: string;
   mode?: Contracts.RenderMode;
   upstreamProxy?: Contracts.UpstreamProxyConfig;
-  /** Custom/patched Chromium engine slot supplies native cross-OS WebGL/font/WorkerNavigator coherence. */
-  nativeCrossOsPersona?: boolean;
 }
 
 /**
@@ -189,25 +187,6 @@ export function resolvePersona(
       ? { ...base.windowPosition }
       : undefined;
 
-  const nativeCrossOs = context.nativeCrossOsPersona === true;
-  const warnings: string[] = [];
-  if (!hostOsMatched && !nativeCrossOs) {
-    warnings.push(
-      `Cross-OS persona (${platformSpec.os}) running on ${hostOs} host: WebGL renderer, OS font corpus, and WorkerNavigator.platform come from the underlying browser engine unless a C++-patched Chromium is supplied via BELLJAR_CHROME_PATH.`,
-    );
-  }
-  warnings.push(
-    "Stock Chromium exposes no native CDP override for navigator.deviceMemory; Belljar keeps navigator descriptors untouched rather than injecting main-world prototype overrides.",
-  );
-
-  const coherence: Contracts.PersonaCoherenceReport = {
-    hostOsMatched,
-    expectedGpuClass: base.expectedGpuClass,
-    expectedDeviceMemoryGb: base.expectedDeviceMemoryGb,
-    workerPlatformCoherent: hostOsMatched || nativeCrossOs,
-    warnings,
-  };
-
   const renderProfile: Contracts.RenderProfile = {
     mode: context.mode ?? "headless-new",
     viewport,
@@ -228,7 +207,6 @@ export function resolvePersona(
     preset: requestedPreset,
     geo: geoSpec.code,
     renderProfile,
-    coherence,
   };
 }
 
@@ -241,21 +219,4 @@ function buildAcceptLanguageForLocale(locale: string): string {
     return `${base},en-US;q=0.9,en;q=0.8`;
   }
   return `${locale},${base};q=0.9,en-US;q=0.8,en;q=0.7`;
-}
-
-/**
- * Resolves a persona and overlays any caller-supplied `RenderProfile` overrides on top,
- * keeping `resolvedPersona.renderProfile` and `renderProfile` in sync.
- */
-export function resolveMergedPersona(
-  input: Contracts.PersonaPresetName | Contracts.PersonaOptions,
-  explicitRenderProfile: Contracts.RenderProfile | undefined,
-  context: ResolvePersonaContext = {},
-): { persona: Contracts.ResolvedPersona; renderProfile: Contracts.RenderProfile } {
-  const resolved = resolvePersona(input, context);
-  const renderProfile = explicitRenderProfile
-    ? { ...resolved.renderProfile, ...explicitRenderProfile }
-    : resolved.renderProfile;
-  const persona = renderProfile === resolved.renderProfile ? resolved : { ...resolved, renderProfile };
-  return { persona, renderProfile };
 }

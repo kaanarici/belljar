@@ -69,8 +69,6 @@ export interface SessionSpec extends SessionStealthOptions {
   principalId: string;
   engineDigest: string;
   renderProfile: RenderProfile;
-  /** When false, `renderProfile` came from client defaults so remote daemons may resolve a persona freely. */
-  explicitRenderProfile?: boolean;
   egressPolicy: EgressPolicy;
   upstreamProxy?: UpstreamProxyConfig;
   deadlineMs: number;

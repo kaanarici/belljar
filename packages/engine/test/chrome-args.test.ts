@@ -9,7 +9,6 @@ import {
   ChromeArgRejectedError,
   seedChromeWebRtcPreferences,
 } from "../src/chrome.ts";
-import { resolveMergedPersona } from "../src/persona.ts";
 import { LocalLeaseProvider } from "../src/pool.ts";
 import { makeRenderKey } from "../src/slot-setup.ts";
 
@@ -161,9 +160,5 @@ describe("Chrome extraArgs guard", () => {
     expect(makeRenderKey({ mode: "headless-new", timeZone: "UTC", enablePdfViewer: false })).not.toBe(
       stockKey,
     );
-
-    const merged = resolveMergedPersona("desktop", { mode: "headless-new", enablePdfViewer: false });
-    expect(merged.renderProfile.enablePdfViewer).toBe(false);
-    expect(merged.persona.renderProfile.enablePdfViewer).toBe(false);
   });
 });

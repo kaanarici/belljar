@@ -3,13 +3,16 @@ import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { HostAdmissionController, UnconfirmedProcessExitError } from "@belljar/contracts";
-import type { EngineSlotConfig, EngineSlotInfo } from "@belljar/contracts/stealth";
 import { type CdpSendOptions, createPipeTransport, QuietCdpClient } from "./cdp.ts";
-import { type LaunchedChrome, launchChromeProcess, mergeSpkiPins } from "./chrome.ts";
+import {
+  assertSafeChromeExtraArgs,
+  type LaunchedChrome,
+  launchChromeProcess,
+  mergeSpkiPins,
+} from "./chrome.ts";
 import { type ChromeBinaryInfo, inspectChromeBinary } from "./chrome-binary.ts";
 import { buildPersonaUserAgent } from "./chrome-identity-args.ts";
 import { HostEgressBroker, type SecretVault } from "./egress.ts";
-import { resolveEngineSlot, reverifyEngineBinaryDigest } from "./engine-slot.ts";
 import { extractFullBrowserVersion } from "./identity.ts";
 import { singleFlightTeardown } from "./lease-capacity.ts";
 import { tracePipe } from "./pipe-trace.ts";
@@ -51,8 +54,6 @@ export interface LocalLeaseProviderOptions {
   displayMode?: Contracts.ChromeDisplayMode;
   /** Optional non-reserved Chrome switches (validated by `assertSafeChromeExtraArgs`), e.g. for patched binaries. */
   extraChromeArgs?: readonly string[];
-  /** Custom/patched Chromium slot: path, digest pin, routing label, extra switches, capabilities. */
-  engineSlot?: EngineSlotConfig;
   controlTokenTtlMs?: number;
   slotStartupTimeoutMs?: number;
   admission?: HostAdmissionController | Contracts.HostAdmissionOptions;
@@ -79,7 +80,6 @@ type StartWarmSlotResult =
 
 export class BrowserSlots {
   binaryInfo: ChromeBinaryInfo;
-  readonly engineSlotInfo: EngineSlotInfo;
   readonly warmPoolSize: number;
   readonly maxConcurrent: number;
   readonly defaultRenderProfile: Contracts.RenderProfile;
@@ -98,7 +98,6 @@ export class BrowserSlots {
   readonly principalReusableSlots = new Map<string, BrowserSlot>();
   readonly unreapedCleanups = new Set<OrphanedChromeCleanup>();
   readonly trackedPids = new Set<number>();
-  private readonly expectedDigest?: string;
   private readonly inFlightByKey = new Map<string, number>();
   private readonly inFlightTasksByKey = new Map<string, Set<Promise<void>>>();
 
@@ -109,11 +108,9 @@ export class BrowserSlots {
     readonly inFlightWarmups: Set<Promise<void>>,
     private readonly isClosing: () => boolean,
   ) {
-    const engine = resolveEngineSlot(options);
-    this.binaryInfo = engine.binaryInfo;
-    this.engineSlotInfo = engine.engineSlotInfo;
-    this.extraChromeArgs = engine.extraChromeArgs;
-    this.expectedDigest = options.engineSlot?.expectedDigest;
+    this.extraChromeArgs = [...(options.extraChromeArgs ?? [])];
+    assertSafeChromeExtraArgs(this.extraChromeArgs);
+    this.binaryInfo = inspectChromeBinary(options.executablePath);
     this.warmPoolSize = Math.max(0, options.warmPoolSize ?? 2);
     this.maxConcurrent = Math.max(1, options.maxConcurrent ?? 8);
     this.defaultRenderProfile = options.defaultRenderProfile ?? {
@@ -363,7 +360,6 @@ export class BrowserSlots {
     const spkiPins = options.spkiPins && options.spkiPins.length > 0 ? [...options.spkiPins] : undefined;
     let chrome: LaunchedChrome;
     try {
-      reverifyEngineBinaryDigest(this.binaryInfo.executablePath, this.expectedDigest);
       // Chrome updates itself under a running daemon; the user agent below must name the new version.
       this.binaryInfo = inspectChromeBinary(this.binaryInfo.executablePath);
       chrome = launchChromeProcess({

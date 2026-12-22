@@ -48,8 +48,6 @@ export interface HardwareVariant {
   readonly viewport: ViewportSpec;
   readonly windowPosition?: WindowPositionSpec;
   readonly hardwareConcurrency: number;
-  readonly expectedDeviceMemoryGb: number;
-  readonly expectedGpuClass: string;
   readonly maxTouchPoints: number;
   readonly platform: PersonaPlatformSpec;
 }
@@ -76,8 +74,6 @@ export const MACOS_VARIANTS: readonly HardwareVariant[] = [
     viewport: { width: 1360, height: 840, deviceScaleFactor: 2 },
     windowPosition: { x: 56, y: 48 },
     hardwareConcurrency: 10,
-    expectedDeviceMemoryGb: 8,
-    expectedGpuClass: "apple-metal",
     maxTouchPoints: 0,
     platform: macPlatform("15.3.0"),
   },
@@ -87,8 +83,6 @@ export const MACOS_VARIANTS: readonly HardwareVariant[] = [
     viewport: { width: 1280, height: 780, deviceScaleFactor: 2 },
     windowPosition: { x: 44, y: 42 },
     hardwareConcurrency: 8,
-    expectedDeviceMemoryGb: 8,
-    expectedGpuClass: "apple-metal",
     maxTouchPoints: 0,
     platform: macPlatform("15.2.0"),
   },
@@ -98,8 +92,6 @@ export const MACOS_VARIANTS: readonly HardwareVariant[] = [
     viewport: { width: 1440, height: 900, deviceScaleFactor: 2 },
     windowPosition: { x: 84, y: 58 },
     hardwareConcurrency: 12,
-    expectedDeviceMemoryGb: 8,
-    expectedGpuClass: "apple-metal",
     maxTouchPoints: 0,
     platform: macPlatform("15.4.0"),
   },
@@ -127,8 +119,6 @@ export const WINDOWS_VARIANTS: readonly HardwareVariant[] = [
     viewport: { width: 1440, height: 900, deviceScaleFactor: 1 },
     windowPosition: { x: 72, y: 44 },
     hardwareConcurrency: 8,
-    expectedDeviceMemoryGb: 8,
-    expectedGpuClass: "d3d11-angle",
     maxTouchPoints: 0,
     platform: windowsPlatform(),
   },
@@ -138,8 +128,6 @@ export const WINDOWS_VARIANTS: readonly HardwareVariant[] = [
     viewport: { width: 1366, height: 768, deviceScaleFactor: 1.25 },
     windowPosition: { x: 48, y: 28 },
     hardwareConcurrency: 12,
-    expectedDeviceMemoryGb: 8,
-    expectedGpuClass: "d3d11-angle",
     maxTouchPoints: 0,
     platform: windowsPlatform(),
   },
@@ -149,8 +137,6 @@ export const WINDOWS_VARIANTS: readonly HardwareVariant[] = [
     viewport: { width: 1600, height: 960, deviceScaleFactor: 1 },
     windowPosition: { x: 120, y: 64 },
     hardwareConcurrency: 16,
-    expectedDeviceMemoryGb: 8,
-    expectedGpuClass: "d3d11-angle",
     maxTouchPoints: 0,
     platform: windowsPlatform(),
   },
@@ -178,8 +164,6 @@ export const LINUX_VARIANTS: readonly HardwareVariant[] = [
     viewport: { width: 1440, height: 900, deviceScaleFactor: 1 },
     windowPosition: { x: 64, y: 48 },
     hardwareConcurrency: 8,
-    expectedDeviceMemoryGb: 8,
-    expectedGpuClass: "vulkan-gl-linux",
     maxTouchPoints: 0,
     platform: linuxPlatform(),
   },
@@ -189,8 +173,6 @@ export const LINUX_VARIANTS: readonly HardwareVariant[] = [
     viewport: { width: 1280, height: 760, deviceScaleFactor: 1 },
     windowPosition: { x: 40, y: 40 },
     hardwareConcurrency: 4,
-    expectedDeviceMemoryGb: 8,
-    expectedGpuClass: "vulkan-gl-linux",
     maxTouchPoints: 0,
     platform: linuxPlatform(),
   },
@@ -202,8 +184,6 @@ export const ANDROID_VARIANTS: readonly HardwareVariant[] = [
     screen: { width: 412, height: 915, workAreaTop: 0, workAreaBottom: 0, colorDepth: 24 },
     viewport: { width: 412, height: 915, deviceScaleFactor: 2.625 },
     hardwareConcurrency: 8,
-    expectedDeviceMemoryGb: 8,
-    expectedGpuClass: "android-gles-vulkan",
     maxTouchPoints: 5,
     platform: {
       os: "android",
@@ -223,8 +203,6 @@ export const ANDROID_VARIANTS: readonly HardwareVariant[] = [
     screen: { width: 360, height: 780, workAreaTop: 0, workAreaBottom: 0, colorDepth: 24 },
     viewport: { width: 360, height: 780, deviceScaleFactor: 3 },
     hardwareConcurrency: 8,
-    expectedDeviceMemoryGb: 8,
-    expectedGpuClass: "android-gles-vulkan",
     maxTouchPoints: 5,
     platform: {
       os: "android",

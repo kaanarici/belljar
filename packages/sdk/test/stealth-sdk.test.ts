@@ -68,8 +68,6 @@ describe("SDK stealth, persona, and humanize surface (real Chrome)", () => {
         expect(session.persona?.geo).toBe("GB");
         expect(session.persona?.renderProfile.locale).toBe("en-GB");
         expect(session.persona?.renderProfile.timeZone).toBe("Europe/London");
-        expect(session.persona?.coherence.hostOsMatched).toBe(true);
-        expect(session.persona?.coherence.workerPlatformCoherent).toBe(true);
         expect(session.humanize).toEqual({ speed: 2.5, seed: 55 });
 
         await session.goto(origin);

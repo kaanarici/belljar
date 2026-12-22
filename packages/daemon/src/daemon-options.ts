@@ -3,7 +3,6 @@ import { parseArgs } from "node:util";
 import { ArtifactCli, type ArtifactStoreSettings } from "@belljar/contracts";
 import { AuditCli, type AuditSettings } from "@belljar/contracts/audit";
 import { ControlStoreCli, type ControlStoreSettings } from "@belljar/contracts/control-store";
-import { type EngineSlotConfig, isValidEngineDigest, isValidEngineLabel } from "@belljar/contracts/stealth";
 import { assertSafeChromeExtraArgs } from "@belljar/engine";
 import type { FirecrackerEgressTransport } from "@belljar/sandbox";
 
@@ -40,8 +39,8 @@ export interface ParsedDaemonCliConfig {
   asyncReap: boolean;
   /** PEM file of extra trusted roots for local leases and `POST /v1/fetch`. */
   caBundlePath?: string;
-  /** Custom/patched Chromium engine slot (`--chrome-path`, `--chrome-digest`, `--engine-label`, ...). */
-  engineSlot?: EngineSlotConfig;
+  chromePath?: string;
+  chromeArgs: readonly string[];
   /** Run each local session in its own owner process under this private directory (survives agent restarts). */
   ownerDir?: string;
   /** Internal: run as the owner process for this slot. */
@@ -100,11 +99,7 @@ export function daemonUsage(): string {
     "  --async-reap                       Enable instant-revoke async background reap (env: BELLJAR_DAEMON_ASYNC_REAP=1)",
     "  --ca-bundle <path>                 PEM roots trusted by local leases and /v1/fetch (env: BELLJAR_CA_BUNDLE)",
     "  --chrome-path <path>               Chrome or patched Chromium executable (env: BELLJAR_CHROME_PATH)",
-    "  --chrome-digest <sha256:hex>       Refuse to start unless the binary matches (env: BELLJAR_CHROME_DIGEST)",
-    "  --engine-label <label>             Fleet routing label for this engine (env: BELLJAR_ENGINE_LABEL)",
     "  --chrome-arg=<flag>                Extra non-reserved Chrome switch; repeatable",
-    "  --engine-native-cross-os           Engine natively spoofs cross-OS personas",
-    "                                     (env: BELLJAR_ENGINE_NATIVE_CROSS_OS=1)",
     ...ARTIFACT_STORE_USAGE,
     ...AuditCli.USAGE,
     ...ControlStoreCli.USAGE,
@@ -163,10 +158,7 @@ const DAEMON_OPTIONS = {
   "async-reap": { type: "boolean" },
   "ca-bundle": { type: "string" },
   "chrome-path": { type: "string" },
-  "chrome-digest": { type: "string" },
-  "engine-label": { type: "string" },
   "chrome-arg": { type: "string", multiple: true },
-  "engine-native-cross-os": { type: "boolean" },
   "fc-kernel": { type: "string" },
   "fc-rootfs": { type: "string" },
   "fc-manifest": { type: "string" },
@@ -256,44 +248,6 @@ function parseFirecrackerArgs(
       prewarmPageCache: fcPrewarmCache,
       ...(fcEgressTransport ? { egressTransport: fcEgressTransport } : {}),
       ...(fcNetnsAllowIpOnlyDomainPolicy ? { netnsAllowIpOnlyDomainPolicy: true } : {}),
-    },
-  };
-}
-
-function parseEngineSlotArgs(
-  str: (key: string) => string | undefined,
-  chromeArgs: readonly string[],
-  nativeCrossOs: boolean,
-  env: Record<string, string | undefined>,
-): { ok: true; slot?: EngineSlotConfig } | { ok: false; error: string } {
-  const executablePath = str("chrome-path") ?? (env.BELLJAR_CHROME_PATH?.trim() || undefined);
-  const expectedDigest = str("chrome-digest") ?? (env.BELLJAR_CHROME_DIGEST?.trim() || undefined);
-  const label = str("engine-label") ?? (env.BELLJAR_ENGINE_LABEL?.trim() || undefined);
-  if (expectedDigest && !isValidEngineDigest(expectedDigest)) {
-    return { ok: false, error: `Invalid --chrome-digest: ${expectedDigest} (expected sha256:<64 hex>)` };
-  }
-  if (label !== undefined && !isValidEngineLabel(label)) {
-    return { ok: false, error: `Invalid --engine-label: ${label}` };
-  }
-  try {
-    assertSafeChromeExtraArgs(chromeArgs);
-  } catch (error) {
-    return {
-      ok: false,
-      error: `Invalid --chrome-arg: ${error instanceof Error ? error.message : String(error)}`,
-    };
-  }
-  if (!executablePath && !expectedDigest && !label && chromeArgs.length === 0 && !nativeCrossOs) {
-    return { ok: true };
-  }
-  return {
-    ok: true,
-    slot: {
-      ...(executablePath ? { executablePath } : {}),
-      ...(expectedDigest ? { expectedDigest } : {}),
-      ...(label ? { label } : {}),
-      ...(chromeArgs.length > 0 ? { extraArgs: [...chromeArgs] } : {}),
-      ...(nativeCrossOs ? { capabilities: { nativeCrossOsPersona: true } } : {}),
     },
   };
 }
@@ -391,15 +345,17 @@ export function parseDaemonCliArgs(
   const caBundlePath = str("ca-bundle") ?? (env.BELLJAR_CA_BUNDLE?.trim() || undefined);
 
   const chromeArgs = Array.isArray(values["chrome-arg"]) ? values["chrome-arg"] : [];
-  const nativeCrossOs = flag("engine-native-cross-os", "BELLJAR_ENGINE_NATIVE_CROSS_OS", false);
-  const engine = parseEngineSlotArgs(str, chromeArgs, nativeCrossOs, env);
-  if (!engine.ok) return engine;
-  if (engine.slot && backendRaw !== "local") {
+  try {
+    assertSafeChromeExtraArgs(chromeArgs);
+  } catch (error) {
     return {
       ok: false,
-      error:
-        "Engine slot flags (--chrome-path/--chrome-digest/--engine-label/--chrome-arg/--engine-native-cross-os) require --backend local",
+      error: `Invalid --chrome-arg: ${error instanceof Error ? error.message : String(error)}`,
     };
+  }
+  const chromePath = str("chrome-path");
+  if (backendRaw !== "local" && (chromePath || chromeArgs.length > 0)) {
+    return { ok: false, error: "--chrome-path and --chrome-arg require --backend local" };
   }
   const fc = parseFirecrackerArgs(str, flag, env, warmPoolSize);
   if (!fc.ok) return fc;
@@ -428,7 +384,8 @@ export function parseDaemonCliArgs(
       allowAnyLoopback,
       asyncReap,
       ...(caBundlePath ? { caBundlePath } : {}),
-      ...(engine.slot ? { engineSlot: engine.slot } : {}),
+      ...(chromePath ? { chromePath } : {}),
+      chromeArgs,
       artifactStore: readArtifactStoreSettings(values, env),
       audit: AuditCli.readSettings(values, env),
       controlStore: ControlStoreCli.readSettings(values, env),

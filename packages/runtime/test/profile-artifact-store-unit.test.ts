@@ -618,22 +618,6 @@ describe("EncryptedProfileStore sync/async compatibility and fail-loud guards", 
     expect(() => store.getEncryptedRecord("t", "p")).toThrow(expectedMsg);
     expect(() => store.revoke("t", "p")).toThrow(expectedMsg);
     expect(() => store.delete("t", "p")).toThrow(expectedMsg);
-    expect(() =>
-      store.importCookies({
-        principalId: "t",
-        profileId: "p",
-        cookies: [],
-        domains: ["app.example.test"],
-      }),
-    ).toThrow(expectedMsg);
-    await expect(
-      store.importFromChrome({
-        principalId: "t",
-        profileId: "p",
-        fromChromeDir: join(tmpRoot, "unused-chrome"),
-        domains: ["app.example.test"],
-      }),
-    ).rejects.toThrow(expectedMsg);
   });
 
   test("rejects conflicting storage option combinations", () => {

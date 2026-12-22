@@ -1,5 +1,3 @@
-import type { UpstreamProxyConfig } from "./egress-policy.ts";
-
 export type RenderMode = "headless-new" | "headed" | "xvfb";
 
 export type ChromeGraphicsMode = "default" | "lavapipe";
@@ -97,40 +95,6 @@ export function normalizeSessionStealth(input: SessionStealthOptions): {
   };
 }
 
-export interface PersonaContext {
-  mode?: RenderMode;
-  hostPlatform?: NodeJS.Platform;
-  hostArch?: string;
-  upstreamProxy?: UpstreamProxyConfig;
-  /** True when a custom/patched Chromium engine slot provides native cross-OS WebGL/font/Worker coherence. */
-  nativeCrossOsPersona?: boolean;
-}
-
-/** Engine persona resolvers, injected so contracts keeps zero workspace dependencies. */
-export interface PersonaResolvers {
-  resolveUpstreamProxyWithGeo(proxy?: UpstreamProxyConfig): Promise<UpstreamProxyConfig | undefined>;
-  resolveMergedPersona(
-    input: PersonaPresetName | PersonaOptions,
-    explicitRenderProfile: RenderProfile | undefined,
-    context: PersonaContext,
-  ): { persona: ResolvedPersona; renderProfile: RenderProfile };
-}
-
-/** Probes proxy geo (when opted in) and overlays an explicit render profile on the resolved persona. */
-export async function mergeSessionPersona(
-  input: PersonaPresetName | PersonaOptions | undefined,
-  explicitRenderProfile: RenderProfile | undefined,
-  { upstreamProxy, ...context }: PersonaContext,
-  resolvers: PersonaResolvers,
-): Promise<{ persona: ResolvedPersona; renderProfile: RenderProfile } | undefined> {
-  if (input === undefined) return undefined;
-  const proxy = await resolvers.resolveUpstreamProxyWithGeo(upstreamProxy);
-  return resolvers.resolveMergedPersona(input, explicitRenderProfile, {
-    ...context,
-    ...(proxy ? { upstreamProxy: proxy } : {}),
-  });
-}
-
 export interface PersonaPlatformSpec {
   os: PersonaPlatformId;
   navigatorPlatform: string;
@@ -161,25 +125,11 @@ export interface PersonaOptions {
   colorScheme?: "light" | "dark";
 }
 
-export interface PersonaCoherenceReport {
-  /** True when the persona OS matches the host OS running Chrome. */
-  readonly hostOsMatched: boolean;
-  /** Expected WebGL renderer family for this persona (advisory; native GPU comes from the host or patched engine). */
-  readonly expectedGpuClass: string;
-  /** Expected deviceMemory tier in GiB (advisory; stock Chromium exposes no native CDP deviceMemory override). */
-  readonly expectedDeviceMemoryGb: number;
-  /** True when stock Chromium WorkerNavigator.platform matches the persona OS. */
-  readonly workerPlatformCoherent: boolean;
-  /** Honest warnings when a cross-OS persona is requested on stock Chromium without C++ engine patches. */
-  readonly warnings: readonly string[];
-}
-
 export interface ResolvedPersona {
   readonly id: string;
   readonly preset: PersonaPresetName;
   readonly geo: string;
   readonly renderProfile: RenderProfile;
-  readonly coherence: PersonaCoherenceReport;
 }
 
 export interface RenderProfile {

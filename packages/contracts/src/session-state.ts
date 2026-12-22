@@ -1,4 +1,3 @@
-import type { StickyProfileFingerprint } from "./sticky-fingerprint.ts";
 import type { TerminalOutcome } from "./types.ts";
 
 export interface WebMcpJsonSchema {
@@ -385,8 +384,6 @@ export interface ProfileOriginStorage {
 export interface ProfileBundleData {
   cookies: SessionCookieState[];
   origins: ProfileOriginStorage[];
-  /** Coherent persona & hardware/render fingerprint encrypted inside the profile bundle. */
-  fingerprint?: StickyProfileFingerprint;
   savedAtMs: number;
 }
 

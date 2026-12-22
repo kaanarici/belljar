@@ -8,7 +8,6 @@ import { type EffectStore, resolveEffectsDir } from "./effect-store.ts";
 import * as LeaseFiles from "./lease-files.ts";
 import { type ControlParams, handleControl, ownedLease } from "./lease-grants.ts";
 import * as Lease from "./lease-model.ts";
-import { captureLeaseFingerprint } from "./lease-profile.ts";
 import { DaemonHttpError } from "./ops.ts";
 
 /**
@@ -399,7 +398,7 @@ export class LeaseAccess {
   async saveProfile(
     leaseId: string,
     rawToken: string | undefined,
-    request: Lease.LeaseProfileRequest & { expectedVersion?: number; includeFingerprint?: boolean },
+    request: Lease.LeaseProfileRequest & { expectedVersion?: number },
   ): Promise<Contracts.EncryptedProfileMetadata> {
     const { managed, runtime } = this.authorizeLeaseFiles(leaseId, rawToken, "full");
     const store = this.profileStore;
@@ -408,14 +407,10 @@ export class LeaseAccess {
     }
     try {
       const captured = await runtime.captureProfileData(request.allowedOrigins);
-      const data =
-        request.includeFingerprint === false
-          ? captured.data
-          : { ...captured.data, fingerprint: captureLeaseFingerprint(managed) };
       const saved = await store.saveAsync({
         principalId: managed.principalId,
         profileId: request.profileId,
-        data,
+        data: captured.data,
         allowedOrigins: captured.allowedOrigins,
         ...(request.expectedVersion !== undefined ? { expectedVersion: request.expectedVersion } : {}),
       });

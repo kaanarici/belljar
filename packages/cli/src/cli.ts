@@ -394,7 +394,6 @@ export async function runCli(argv: readonly string[], deps: RunCliDependencies =
   }
   if (command === "mcp") return runMcpCommand(rest);
   if (command === "fetch") return (await import("./fetch-command.ts")).runFetchCommand(rest);
-  if (command === "profile") return (await import("./profile-command.ts")).runProfileCommand(rest);
   if (command === "workspace") return (await import("./workspace-command.ts")).runWorkspaceCommand(rest);
   if (command === "extension") return (await import("./extension-command.ts")).runExtensionCommand(rest);
   if (command === "audit") return (await import("./audit-command.ts")).runAuditCommand(rest);

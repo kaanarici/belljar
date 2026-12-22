@@ -48,8 +48,6 @@ export interface ManagedLease {
   readonly capabilityCeiling: Contracts.ControlCapability;
   readonly acquired: Contracts.PendingLease;
   readonly persona?: Contracts.ResolvedPersona;
-  /** Resolved render profile the lease launched with (captured into sticky profile fingerprints). */
-  readonly renderProfile: Contracts.RenderProfile;
   readonly humanize?: boolean | Contracts.HumanizeOptions;
   readyLease?: Contracts.ReadyLease;
   readiness?: Contracts.ReadinessReceipt;

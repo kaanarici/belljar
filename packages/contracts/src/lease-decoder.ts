@@ -19,7 +19,6 @@ import {
   decodeRenderProfile,
   decodeStealthInput,
 } from "./render-profile-decoder.ts";
-import { isValidEngineLabel } from "./sticky-fingerprint.ts";
 
 export { decodeHumanizeInput, decodePersonaInput, decodeRenderProfile, decodeStealthInput };
 
@@ -42,7 +41,6 @@ const CREATE_LEASE_KEYS = new Set([
   "ttlMs",
   "labels",
   "engineDigest",
-  "engineLabel",
   "renderProfile",
   "enablePdfViewer",
   "egress",
@@ -144,10 +142,6 @@ export function decodeCreateLease(raw: unknown): DecodeResult<CreateLease> {
   if (raw.engineDigest !== undefined) {
     if (!isNonEmptyStr(raw.engineDigest, 256)) return fail("invalid_engineDigest");
     out.engineDigest = raw.engineDigest;
-  }
-  if (raw.engineLabel !== undefined) {
-    if (!isValidEngineLabel(raw.engineLabel)) return fail("invalid_engineLabel");
-    out.engineLabel = raw.engineLabel;
   }
   if (raw.renderProfile !== undefined) {
     const rp = decodeRenderProfile(raw.renderProfile);

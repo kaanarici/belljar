@@ -14,8 +14,6 @@ export interface SaveSessionProfileOptions {
   expectedVersion?: number;
   ttlMs?: number;
   expiresAtMs?: number;
-  /** Embed the session's coherent persona + render/humanize fingerprint inside the encrypted profile (default true). */
-  includeFingerprint?: boolean;
 }
 
 export interface OpenHandoffEndpointOptions {

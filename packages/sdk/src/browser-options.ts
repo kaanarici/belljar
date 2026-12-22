@@ -1,5 +1,4 @@
-import * as Contracts from "@belljar/contracts";
-import type { ChallengeEvent, ChallengeSolver, EngineSlotConfig } from "@belljar/contracts/stealth";
+import type * as Contracts from "@belljar/contracts";
 import { isLoopbackIp, type LocalLeaseProviderOptions, parseTargetUrl } from "@belljar/engine";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 
@@ -64,12 +63,6 @@ export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
   extensions?: readonly (string | Uint8Array)[];
   /** Uploaded extension ids (`browser.extensions.upload`) to load; remote, or local with `artifactStore`. */
   extensionIds?: readonly string[];
-  /** Optional custom engine slot label (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`) for FleetRouter/daemon affinity. */
-  engineLabel?: string;
-  /** Optional user-supplied challenge solver adapter overriding the browser default. */
-  challengeSolver?: ChallengeSolver;
-  /** Optional observer invoked for each typed challenge lifecycle event. */
-  onChallengeEvent?: (event: ChallengeEvent) => void;
 }
 
 export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
@@ -85,17 +78,10 @@ export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
   fetch?: typeof globalThis.fetch;
   /** Local only: where `browser.extensions` stores uploads that `open({ extensionIds })` loads. */
   artifactStore?: Contracts.ArtifactStore;
-  /** Local only: custom/patched Chromium engine slot configuration. */
-  engine?: EngineSlotConfig;
-  /** Optional default user-supplied challenge solver adapter for sessions opened by this browser. */
-  challengeSolver?: ChallengeSolver;
-  /** Optional default observer invoked for each typed challenge lifecycle event. */
-  onChallengeEvent?: (event: ChallengeEvent) => void;
 }
 
 const REMOTE_FORBIDDEN_LOCAL_KNOBS: ReadonlyArray<keyof CreateBrowserOptions> = [
   "executablePath",
-  "engine",
   "warmPoolSize",
   "maxConcurrent",
   "defaultSpkiPins",
@@ -127,20 +113,6 @@ export function remoteApiKey(options: CreateBrowserOptions): string {
     throw new Error("createBrowser({ endpoint }) requires apiKey");
   }
   return options.apiKey;
-}
-
-/**
- * The caller's render profile with `enablePdfViewer` applied. With a persona only `mode` sits under the flag,
- * so the persona keeps its own geometry and locale; a remote create needs `mode` to decode.
- */
-export function requestedRenderProfile(
-  options: OpenSessionOptions,
-  defaults: Contracts.RenderProfile,
-): Contracts.RenderProfile | undefined {
-  if (options.enablePdfViewer === undefined) return options.renderProfile;
-  const hasPersona = Contracts.normalizeSessionStealth(options).persona !== undefined;
-  const base = options.renderProfile ?? (hasPersona ? { mode: defaults.mode } : defaults);
-  return { ...base, enablePdfViewer: options.enablePdfViewer };
 }
 
 export function mergeEgressPolicy(

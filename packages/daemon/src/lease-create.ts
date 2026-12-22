@@ -4,7 +4,12 @@ import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { canonicalWireJson } from "@belljar/contracts";
 import { ExtensionValidationError } from "@belljar/contracts/extensions";
-import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
+import {
+  type EncryptedProfileStore,
+  type LoadedProfile,
+  RuntimeSession,
+  resolveSessionRender,
+} from "@belljar/runtime";
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-policy.ts";
 import { definiteCapacityRefusal, sanitizeAdmissionReason } from "./admission.ts";
 import type { JournalCreateRecord } from "./journal.ts";
@@ -12,7 +17,6 @@ import { artifactStoreUnavailable, hydrateWorkspace } from "./lease-artifacts.ts
 import { cleanupStagedExtensions, hydrateForNewLease, recordExtensionsLoaded } from "./lease-extensions.ts";
 import { removeLeaseFilesDir } from "./lease-files.ts";
 import * as Lease from "./lease-model.ts";
-import { resolveLeaseRender } from "./lease-profile.ts";
 import { DaemonHttpError, LeaseOpLane } from "./ops.ts";
 export type CreateResult = { status: 201 | 202; reply: Contracts.CreateReply };
 
@@ -173,22 +177,19 @@ export class LeaseCreator {
     if (body.engineDigest && body.engineDigest !== cap.engineDigest) {
       throw new DaemonHttpError(400, "bad_request", "engine_digest_mismatch");
     }
-    if (body.engineLabel && body.engineLabel !== cap.engine?.label) {
-      throw new DaemonHttpError(400, "bad_request", "engine_label_mismatch");
-    }
     if (body.extensionIds?.length && cap.isolation === "microvm_single_use") {
       throw new DaemonHttpError(400, "bad_request", "extensions_unsupported_on_firecracker");
     }
     const loadedProfile = profile ? await this.loadProfile(actor.principalId, profile) : undefined;
-    const { renderProfile, resolvedPersona, humanize } = await resolveLeaseRender({
-      body,
-      cap,
-      ...(loadedProfile ? { loadedProfile } : {}),
-      defaultRenderProfile: this.defaultRenderProfile,
-      ...(this.defaultUpstreamProxy ? { defaultUpstreamProxy: this.defaultUpstreamProxy } : {}),
+    const microvm = cap.isolation === "microvm_single_use";
+    const render = await resolveSessionRender(body, {
+      defaults: this.defaultRenderProfile,
+      modes: cap.renderModes,
+      ...(this.defaultUpstreamProxy ? { upstreamProxy: this.defaultUpstreamProxy } : {}),
+      ...(microvm ? { platform: "linux", arch: "x64" } : {}),
     });
     this.hostClosedCheck();
-    if (!cap.renderModes.includes(renderProfile.mode)) {
+    if (!cap.renderModes.includes(render.renderProfile.mode)) {
       throw new DaemonHttpError(400, "bad_request", "render_mode_unsupported");
     }
     const pending = {
@@ -196,7 +197,7 @@ export class LeaseCreator {
       ...(body.workspaceId ? { workspaceId: body.workspaceId } : {}),
       ...(body.extensionIds?.length ? { extensionIds: [...new Set(body.extensionIds)] } : {}),
     };
-    return { cap, egressChecked, renderProfile, resolvedPersona, humanize, pending };
+    return { cap, egressChecked, render, pending };
   }
 
   private async acquireManagedLease(
@@ -217,7 +218,7 @@ export class LeaseCreator {
     const spec: Contracts.SessionSpec = {
       principalId: actor.principalId,
       engineDigest: prepared.cap.engineDigest,
-      renderProfile: prepared.renderProfile,
+      renderProfile: prepared.render.renderProfile,
       egressPolicy: prepared.egressChecked.policy,
       deadlineMs,
       ...(stagedExtensionDirs?.length ? { stagedExtensionDirs: [...stagedExtensionDirs] } : {}),
@@ -259,9 +260,7 @@ export class LeaseCreator {
       creatorKeyVersion: actor.keyVersion,
       capabilityCeiling: actor.capabilityCeiling,
       acquired: acquireResult,
-      renderProfile: prepared.renderProfile,
-      ...(prepared.resolvedPersona ? { persona: prepared.resolvedPersona } : {}),
-      ...(prepared.humanize !== undefined ? { humanize: prepared.humanize } : {}),
+      ...prepared.render,
       issuedByIdempotency: new Map(),
       cdpGateways: new Map(),
       cdpGatewayInFlight: new Map(),

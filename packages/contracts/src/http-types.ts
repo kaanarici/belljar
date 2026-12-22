@@ -7,7 +7,6 @@ import { MAX_PDF_BYTES, type PdfOptions, type PdfResult } from "./pdf-types.ts";
 import type * as Render from "./render-profile.ts";
 import type * as Runtime from "./runtime.ts";
 import type * as SessionState from "./session-state.ts";
-import type { EngineSlotInfo } from "./sticky-fingerprint.ts";
 import type * as Types from "./types.ts";
 
 export const WIRE_LIMITS = {
@@ -152,8 +151,6 @@ export interface CreateLease extends Render.SessionStealthOptions {
   labels?: Record<string, string>;
   ttlMs: number;
   engineDigest?: string;
-  /** Optional custom engine slot label (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`) for FleetRouter/daemon affinity. */
-  engineLabel?: string;
   renderProfile?: Render.RenderProfile;
   /** Chrome's built-in PDF viewer (default true). False downloads direct PDF navigations while keeping the daemon's default render profile. */
   enablePdfViewer?: boolean;
@@ -439,8 +436,6 @@ export interface CapacityV1 {
   lifecycleState?: NodeLifecycleState;
   outstandingWork?: number;
   engineDigest: string;
-  /** Advertised engine slot descriptor (stock Chrome vs custom/patched Chromium). */
-  engine?: EngineSlotInfo;
   isolation: Types.IsolationClass;
   renderModes: readonly Render.RenderMode[];
   warmSlots: number;

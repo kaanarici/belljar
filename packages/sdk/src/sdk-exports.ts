@@ -94,7 +94,6 @@ export {
   type ObservedActionRequest,
   type PageSnapshot,
   PERSONA_PRESET_NAMES,
-  type PersonaCoherenceReport,
   type PersonaOptions,
   type PersonaPlatformId,
   type PersonaPlatformSpec,
@@ -194,21 +193,6 @@ export type {
   RotateProxyRequest,
 } from "@belljar/contracts/proxy";
 export {
-  type ChallengeEvent,
-  type ChallengeLifecycleStage,
-  type ChallengeLiveViewOptions,
-  type ChallengeSolveContext,
-  type ChallengeSolveResult,
-  type ChallengeSolver,
-  type EngineSlotConfig,
-  type EngineSlotInfo,
-  type HandleChallengeOptions,
-  type HandleChallengeOutcome,
-  type HandleChallengeResult,
-  redactChallengeUrl,
-  type StickyProfileFingerprint,
-} from "@belljar/contracts/stealth";
-export {
   type ChromeBinaryInfo,
   GEO_PROFILES,
   type GeoProfileSpec,
@@ -216,9 +200,7 @@ export {
   type LocalLeaseProviderOptions,
   normalizeGeoCode,
   type ProxyGeoHint,
-  probeUpstreamProxyGeo,
   type ResolvePersonaContext,
-  resolveMergedPersona,
   resolvePersona,
   SecretVault,
 } from "@belljar/engine";
