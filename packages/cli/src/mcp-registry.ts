@@ -6,6 +6,7 @@ import {
   decodePersonaInput,
   decodeStealthInput,
   describeSessionCapabilities,
+  type NavigateResult,
   normalizeSessionStealth,
   type SessionCapabilities,
   type SessionStealthOptions,
@@ -90,16 +91,27 @@ interface SessionEntry extends Tools.DynamicToolHost, YieldHost {
   readonly createdAtMs: number;
 }
 
-export function snapshotMeta(entry: SessionEntry, { url, title, snapshotId, nodes }: PageSnapshot) {
+export function snapshotMeta(
+  entry: SessionEntry,
+  { url, title, snapshotId, nodes, truncated }: PageSnapshot,
+) {
   return {
     url,
     title,
     snapshotId,
     refCount: Object.keys(nodes).length,
+    ...Tools.opt("truncated", truncated),
     expiresInMs: expiresInMs(entry),
     ...Tools.dynamicSummary(entry),
   };
 }
+
+/** How a navigation ended, with the reason when the page did not load. */
+export const navigationOutcome = ({ receipt, status }: NavigateResult) => ({
+  outcome: receipt.outcome,
+  ...Tools.opt("detail", receipt.detail),
+  ...Tools.opt("status", status),
+});
 
 /** Only features some MCP tool can invoke read as supported. */
 export const mcpCapabilities = (session: BrowserSession): SessionCapabilities =>
@@ -314,7 +326,7 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
         const { name, value, ...scope } = secret;
         await session.registerSecret(name, value, scope);
       }
-      const nav = await session.goto(url, { waitUntil: "load", timeoutMs: 30_000 });
+      const nav = await session.goto(url);
       const snap = await session.snapshot({ diff: false, interactive: args.bool("interactive") });
       if (closing) throw new Tools.ToolError("MCP server is shutting down", "shutting_down");
       let sessionId: string;
@@ -338,8 +350,9 @@ export function createSessionRegistry(options: McpHandlerOptions, toolsChanged: 
       return Tools.treeResult(
         {
           sessionId,
+          ok: nav.receipt.outcome === "ok",
+          ...navigationOutcome(nav),
           ...snapshotMeta(entry, snap),
-          ...Tools.opt("status", nav.status),
           ...(p ? { persona: { id: p.id, preset: p.preset, geo: p.geo } } : {}),
           capabilities: summarizeSessionCapabilities(mcpCapabilities(session)),
         },

@@ -1,6 +1,7 @@
 import type { ActionRefusalReason, BrowserControl } from "@belljar/contracts";
 import { ISOLATED_PRISTINE_DOM_HELPERS } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
+import type { TargetOptions } from "./action-dom.ts";
 import { callAction } from "./action-lib.ts";
 
 import * as Humanize from "./humanize.ts";
@@ -53,12 +54,13 @@ export async function guardInterference(
 export async function prepareGuardedTarget(
   input: InputContext,
   target: string,
-  { requireEnabled = true, requireHitTest = true } = {},
+  { requireEnabled = true, requireHitTest = true, press }: Partial<TargetOptions> = {},
 ) {
   const { control, timeoutMs, expectedSnapshotId } = input;
   const opts = {
     requireEnabled,
     requireHitTest,
+    ...(press ? { press } : {}),
     ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
   };
   const first = await prepareActionableTarget(control, target, { ...opts, timeoutMs });
@@ -70,6 +72,13 @@ export async function prepareGuardedTarget(
     info = again;
   });
   return { info, checkInterference };
+}
+
+/** Tells the page guard where a human-like press will land, since that point is only picked on the way. */
+function aimPress(control: BrowserControl) {
+  const offset = isFrameScoped(control) ? control.frameOffset : { x: 0, y: 0 };
+  return (x: number, y: number) =>
+    callAction<void>(control, "aimPress", { x: x - offset.x, y: y - offset.y });
 }
 
 async function typeHumanizedChars(
@@ -143,7 +152,7 @@ export interface ClickDispatchResult {
 
 export async function executeClick(input: InputContext, target: string): Promise<ClickDispatchResult> {
   const { control, bridge, expectedSnapshotId, ctx, humanize } = input;
-  const { info, checkInterference } = await prepareGuardedTarget(input, target);
+  const { info, checkInterference } = await prepareGuardedTarget(input, target, { press: "report" });
 
   if (bridge && info.width > 0 && info.height > 0) {
     const x = Math.max(1, Math.round(info.cx));
@@ -165,7 +174,14 @@ export async function executeClick(input: InputContext, target: string): Promise
         if (probe.frameId) targetFrameId = probe.frameId;
       }
       input.onBeforeInputDispatch?.();
-      await Humanize.humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
+      await Humanize.humanizedClick(
+        bridge,
+        pointerFor(ctx),
+        info,
+        humanize,
+        checkInterference,
+        aimPress(control),
+      );
     } else {
       await bridge.send("Input.dispatchMouseEvent", {
         type: "mouseMoved",
@@ -230,11 +246,22 @@ export async function executeFill(
   value: string,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
   const { control, bridge, expectedSnapshotId, ctx, humanize } = input;
-  const { info, checkInterference } = await prepareGuardedTarget(input, target);
+  const { info, checkInterference } = await prepareGuardedTarget(
+    input,
+    target,
+    humanize?.pointer ? { press: "quiet" } : {},
+  );
 
   if (bridge) {
     if (humanize?.pointer && info.width > 0 && info.height > 0) {
-      await Humanize.humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
+      await Humanize.humanizedClick(
+        bridge,
+        pointerFor(ctx),
+        info,
+        humanize,
+        checkInterference,
+        aimPress(control),
+      );
     }
     const prepared = await callAction<{ ok: boolean; isTextControl: boolean; hasValue: boolean }>(
       control,
@@ -298,10 +325,21 @@ export async function executeType(
   delayMs: number,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
   const { control, bridge, expectedSnapshotId, ctx, humanize } = input;
-  const { info, checkInterference } = await prepareGuardedTarget(input, target);
+  const { info, checkInterference } = await prepareGuardedTarget(
+    input,
+    target,
+    humanize?.pointer ? { press: "quiet" } : {},
+  );
 
   if (bridge && humanize?.pointer && info.width > 0 && info.height > 0) {
-    await Humanize.humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);
+    await Humanize.humanizedClick(
+      bridge,
+      pointerFor(ctx),
+      info,
+      humanize,
+      checkInterference,
+      aimPress(control),
+    );
   }
 
   await callAction(control, "focus", { target, snapshotId: expectedSnapshotId, caretToEnd: true });

@@ -2,9 +2,15 @@
 import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
-import { formatEgressRefusedMessage } from "@belljar/contracts";
+import { DEFAULT_NAVIGATION_TIMEOUT_MS, formatEgressRefusedMessage } from "@belljar/contracts";
 import type { ControlState, TabTicket } from "./control-state.ts";
-import { parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
+import {
+  leavesSite,
+  type ParsedTarget,
+  parseTargetUrl,
+  redactUrl,
+  resolveAndValidateTarget,
+} from "./egress.ts";
 
 export type NavigationState = Pick<
   ControlState,
@@ -18,6 +24,7 @@ export type NavigationState = Pick<
   | "leaseId"
   | "generation"
   | "lastMainDocumentStatus"
+  | "lastMainDocumentHeaders"
   | "ensureOpen"
   | "assertMutationAllowed"
   | "beginNavigation"
@@ -37,6 +44,7 @@ interface NavigationAttempt {
 }
 
 const aborted = () => Object.assign(new Error("navigation_aborted"), { code: "aborted" });
+const isTimeout = (error: unknown) => /timed out/i.test(message(error));
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 export async function navigate(
@@ -65,7 +73,12 @@ export async function navigate(
   if (!ctx.isCurrent(startTab))
     return recordNavFailure(ctx, attempt, "action_failed", "tab_switched_before_dispatch");
 
-  const timeoutMs = Math.min(options.timeoutMs ?? 15_000, Math.max(1, ctx.deadlineMs - Date.now()));
+  const timeoutMs = Math.min(
+    options.timeoutMs ?? DEFAULT_NAVIGATION_TIMEOUT_MS,
+    Math.max(1, ctx.deadlineMs - Date.now()),
+  );
+  // The site gets as long as the navigation does, so a late answer is never replaced by a gateway error.
+  if (options.timeoutMs !== undefined) ctx.broker.waitForSite(timeoutMs + 5_000);
   const waitUntil = options.waitUntil ?? "load";
   const eventName =
     waitUntil === "domcontentloaded"
@@ -96,6 +109,14 @@ export async function navigate(
       .catch(() => debuglog("belljar")("navigation: Could not stop loading"));
   };
 
+  const timedOut = (note = "") =>
+    recordNavFailure(
+      ctx,
+      attempt,
+      "action_unknown_after_dispatch",
+      `navigation timed out after ${Math.round(timeoutMs / 100) / 10} s${note}`,
+    );
+
   let nav: { frameId: string; errorText?: string };
   try {
     nav = await ctx.cdp.send<{ frameId: string; errorText?: string }>(
@@ -107,6 +128,7 @@ export async function navigate(
   } catch (error) {
     settle();
     if (options.signal?.aborted) await stopLoading();
+    else if (!ctx.cdp.isClosed && isTimeout(error)) return timedOut();
     const detail = options.signal?.aborted ? "navigation_aborted" : "control_broken_after_dispatch";
     return recordNavFailure(ctx, attempt, "action_unknown_after_dispatch", `${detail}: ${message(error)}`);
   }
@@ -133,11 +155,12 @@ export async function navigate(
       const detail = `control_broken_after_dispatch: ${message(error)}`;
       return recordNavFailure(ctx, attempt, "action_unknown_after_dispatch", detail);
     }
+    if (isTimeout(error)) return timedOut(" (the page opened but did not finish loading)");
     throw error;
   } finally {
     options.signal?.removeEventListener("abort", onExternalAbort);
   }
-  return finishNavigation(ctx, attempt, tab, parsed.origin);
+  return finishNavigation(ctx, attempt, tab, parsed);
 }
 
 function receiptOrigin(receipt: Contracts.NetworkReceipt): string | undefined {
@@ -220,6 +243,12 @@ function recordNavigationError(
   if (policyRefusal?.blockedReason) {
     return recordNavFailure(ctx, attempt, "egress_refused", policyRefusal.blockedReason);
   }
+  // Chrome goes straight to https for the sites on its https-only list, with no redirect to see.
+  const target = parseTargetUrl(attempt.url);
+  const ownHttps =
+    target?.protocol === "http:" && target.port === 80 ? `https://${target.hostname}` : undefined;
+  if (recentBrokerFailures.some((r) => r.origin === ownHttps && r.blockedReason === "origin_not_allowed"))
+    return recordNavFailure(ctx, attempt, "egress_refused", "redirect_origin_not_allowed");
   if (ctx.broker.hasUpstreamProxy && isTunnelError) {
     return recordNavFailure(ctx, attempt, "action_failed", `upstream_proxy_failed (${errorText})`);
   }
@@ -231,7 +260,7 @@ async function finishNavigation(
   ctx: NavigationState,
   attempt: NavigationAttempt,
   tab: TabTicket,
-  requestedOrigin: string,
+  requested: ParsedTarget,
 ): Promise<Contracts.NavigateResult> {
   const blocked = ctx.blockedRedirectFor(tab);
   if (blocked) return recordNavFailure(ctx, attempt, "egress_refused", blocked);
@@ -241,9 +270,13 @@ async function finishNavigation(
     return recordNavFailure(ctx, attempt, "action_unknown_after_dispatch", "tab_switched_during_navigation");
   }
   const finalParsed = parseTargetUrl(finalUrl);
-  if (!ctx.egressPolicy.followOffsiteRedirects && finalParsed && finalParsed.origin !== requestedOrigin) {
+  if (!ctx.egressPolicy.followOffsiteRedirects && finalParsed && leavesSite(requested, finalParsed)) {
     return recordNavFailure(ctx, attempt, "egress_refused", "offsite_redirect_blocked");
   }
+  // Over http the page may be Belljar's own refusal. The proxy strips this header from what sites send; https
+  // answers don't pass through it, so there the header proves nothing.
+  const refusal = finalParsed?.protocol === "http:" && ctx.lastMainDocumentHeaders?.["x-belljar-egress"];
+  if (refusal) return recordNavFailure(ctx, attempt, "egress_refused", refusal);
   const navMs = Math.round(performance.now() - attempt.startedPerf);
   const status = ctx.lastMainDocumentStatus;
   const receipt: Contracts.ActionReceipt = {

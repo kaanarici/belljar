@@ -82,12 +82,30 @@ type BrowserSession struct {
 	closed     atomic.Bool
 }
 
+// replyTimeout outlasts the server's own limit, so its answer arrives instead of a client timeout.
+func replyTimeout(options map[string]any) time.Duration {
+	ms, _ := strconv.ParseFloat(fmt.Sprint(options["timeoutMs"]), 64)
+	return max(35*time.Second, time.Duration(ms)*time.Millisecond+15*time.Second)
+}
+
+// Goto opens rawURL and waits up to 30 s for it; options["timeoutMs"] changes that. When the session may not
+// reach the site it returns an *EgressRefusedError along with the navigation result.
 func (s *BrowserSession) Goto(ctx context.Context, rawURL string, options map[string]any) (map[string]any, error) {
 	args := map[string]any{"url": rawURL}
 	if len(options) > 0 {
 		args["options"] = options
 	}
-	return s.Transport.CallOp(ctx, "goto", args, &CallOpOptions{IdempotencyKey: newUUID()})
+	nav, err := s.Transport.CallOp(ctx, "goto", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(options)})
+	if err != nil {
+		return nil, err
+	}
+	receipt, _ := nav["receipt"].(map[string]any)
+	if receipt["outcome"] == "egress_refused" {
+		reason, _ := receipt["refusalReason"].(string)
+		detail, _ := receipt["detail"].(string)
+		return nav, &EgressRefusedError{URL: rawURL, Reason: reason, Detail: detail}
+	}
+	return nav, nil
 }
 
 func (s *BrowserSession) Act(ctx context.Context, step, options map[string]any) (map[string]any, error) {
@@ -95,7 +113,7 @@ func (s *BrowserSession) Act(ctx context.Context, step, options map[string]any) 
 	if len(options) > 0 {
 		args["options"] = options
 	}
-	return s.Transport.CallOp(ctx, "act", args, &CallOpOptions{IdempotencyKey: newUUID()})
+	return s.Transport.CallOp(ctx, "act", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(step)})
 }
 
 func (s *BrowserSession) Snapshot(ctx context.Context, in SnapshotCatalogInput) (map[string]any, error) {
@@ -192,8 +210,9 @@ type Options struct {
 }
 
 type OpenOptions struct {
-	Allow        []string
-	Egress       map[string]any
+	Allow  []string
+	Egress map[string]any
+	// TTLMs is how long the session lasts: 5 minutes by default, at most 30.
 	TTLMs        int
 	Capability   string
 	ReadyTimeout time.Duration
@@ -304,7 +323,7 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 	}
 	ttlMs := opts.TTLMs
 	if ttlMs <= 0 {
-		ttlMs = 60_000
+		ttlMs = 5 * 60_000
 	}
 	capability := opts.Capability
 	if capability == "" {

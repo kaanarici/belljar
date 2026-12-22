@@ -37,14 +37,22 @@ const __belljarCollectInteractiveByBaseSig = (targetBaseSig) => {
   return matches;
 };
 
+/** From a frame element's box to its document: border and padding. */
+const __pFrameInset = (frameEl) => {
+  const style = __pStyle(frameEl);
+  const px = (name) => Number.parseFloat(style?.[name]) || 0;
+  return { x: px("borderLeftWidth") + px("paddingLeft"), y: px("borderTopWidth") + px("paddingTop") };
+};
+
 const __belljarViewportRect = (entry) => {
   const r = __pRect(entry.el);
   let ox = 0;
   let oy = 0;
   for (let i = 0; i < entry.frameChain.length; i++) {
     const fr = __pRect(entry.frameChain[i]);
-    ox += fr.left;
-    oy += fr.top;
+    const inner = __pFrameInset(entry.frameChain[i]);
+    ox += fr.left + inner.x;
+    oy += fr.top + inner.y;
   }
   return {
     x: Math.round(r.left + ox),

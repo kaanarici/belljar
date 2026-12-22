@@ -248,21 +248,27 @@ describe("LocalLeaseProvider", () => {
         shortDeadline,
       );
       expect(pendingOnly.ok).toBe(true);
-      await new Promise((resolve) => setTimeout(resolve, 350));
 
-      // Capacity must now be free for the next lease!
-      const deadline = Date.now() + 15_000;
-      const acquired = await provider.acquire(
-        {
-          principalId: "principal-hardened",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-hardened-1",
-        deadline,
-      );
+      // Nobody ends that lease. Its capacity must come back by itself once its Chrome has exited (10 s at most).
+      const deadline = Date.now() + 25_000;
+      const acquireNext = () =>
+        provider.acquire(
+          {
+            principalId: "principal-hardened",
+            engineDigest: provider.engineInfo.digest,
+            renderProfile,
+            egressPolicy: { allowLoopbackOrigins: [origin] },
+            deadlineMs: deadline,
+          },
+          "req-hardened-1",
+          deadline,
+        );
+      const freeBy = Date.now() + 11_000;
+      let acquired = await acquireNext();
+      while (!acquired.ok && Date.now() < freeBy) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        acquired = await acquireNext();
+      }
       expect(acquired.ok).toBe(true);
       if (!acquired.ok) return;
 
@@ -344,7 +350,7 @@ describe("LocalLeaseProvider", () => {
       await provider.close();
     }
     expect(provider.liveTrackedPids).toEqual([]);
-  });
+  }, 30_000);
 
   test("QuietCdpClient.send honors timeoutMs/AbortSignal and stalled Chrome startup is SIGKILLed and reaped on deadline or end()", async () => {
     // 1. Unit check: QuietCdpClient.send rejects on timeoutMs and AbortSignal cleanly.

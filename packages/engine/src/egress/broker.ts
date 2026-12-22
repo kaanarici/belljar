@@ -74,6 +74,7 @@ export class HostEgressBroker {
     if (upstreamProxyOverride)
       state.applyUpstreamProxy(parseUpstreamProxyConfig(upstreamProxyOverride), undefined, true);
     else state.applyUpstreamProxy(state.defaultUpstreamProxy, state.defaultProxyRoutes, true);
+    state.upstreamTimeoutMs = state.defaultUpstreamTimeoutMs;
     state.bindingEpoch += 1;
     state.binding = {
       leaseId,
@@ -132,6 +133,14 @@ export class HostEgressBroker {
       hasUpstreamProxy: state.upstreamProxy !== null,
       rotationCount: state.proxyRotations,
     };
+  }
+
+  /** Waits at least `ms` for a silent site, also on connections already open, until this lease ends. */
+  waitForSite(ms: number): void {
+    const state = this.#state;
+    if (ms <= state.upstreamTimeoutMs) return;
+    state.upstreamTimeoutMs = ms;
+    for (const socket of state.sockets) if (socket.timeout) socket.setTimeout(ms);
   }
 
   revoke(): void {

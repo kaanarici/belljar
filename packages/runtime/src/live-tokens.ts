@@ -39,8 +39,7 @@ export class LiveViewTokenStore {
     options: { mode?: LiveViewMode; nowMs?: number } = {},
   ): LiveViewToken {
     const nowMs = options.nowMs ?? Date.now();
-    const defaultTtlMs = Math.min(60_000, Math.max(1, lease.deadlineMs - nowMs));
-    const effectiveTtl = ttlMs !== undefined ? ttlMs : defaultTtlMs;
+    const effectiveTtl = ttlMs ?? 60_000;
     const expiresAtMs = Math.min(lease.deadlineMs, nowMs + effectiveTtl);
 
     const { token, tokenHash } = generateScopedTokenSecret("live_view");

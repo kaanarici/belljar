@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type ActionStep, type BrowserControl, SecretVaultError } from "@belljar/contracts";
+import { resolveKeyDescriptor } from "@belljar/engine";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import { parseFrameRef } from "../snapshot.ts";
 import { callAction } from "./action-lib.ts";
@@ -198,6 +199,7 @@ export async function dispatchInput(
       return { ...(await Ops.executeType(binding, at, text, step.delayMs ?? 0)), typedText: text };
     }
     case "press":
+      resolveKeyDescriptor(step.key);
       attempt.dispatched = true;
       return Ops.executePress(input, step.key, target);
     case "select": {

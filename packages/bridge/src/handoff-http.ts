@@ -1,7 +1,9 @@
 import type http from "node:http";
 import {
   attachSnapshotHelpers,
+  DEFAULT_SNAPSHOT_NODES,
   type PageSnapshot,
+  pageCutNotice,
   type SnapshotNode,
   type SnapshotOptions,
 } from "@belljar/contracts";
@@ -125,6 +127,7 @@ export function parseSnapshotQuery(
 export function sanitizeHandoffSnapshot(
   raw: RawSnapshotResult,
   meta: { handoffId: string; leaseId: string; snapshotId: number; snapshotMs: number; capturedAtMs: number },
+  maxNodes = DEFAULT_SNAPSHOT_NODES,
 ): HandoffPageSnapshot {
   const redactedUrl = redactUrl(raw.url);
   const hrefReplacements = new Map<string, string>();
@@ -148,6 +151,7 @@ export function sanitizeHandoffSnapshot(
       }
       return next;
     })
+    .concat(raw.truncated ? pageCutNotice(maxNodes) : [])
     .join("\n");
 
   return attachSnapshotHelpers({
@@ -167,5 +171,6 @@ export function sanitizeHandoffSnapshot(
     webMcpTools: [],
     snapshotMs: meta.snapshotMs,
     capturedAtMs: meta.capturedAtMs,
+    ...(raw.truncated ? { truncated: true } : {}),
   });
 }

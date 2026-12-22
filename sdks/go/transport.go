@@ -140,7 +140,15 @@ type RequestOptions struct {
 	Body     any
 	Timeout  time.Duration
 	MaxBytes int
+	// Stream is a raw request body used instead of Body; StreamSize is its length, or -1 when unknown.
+	Stream     io.Reader
+	StreamSize int64
+	// Out receives the reply body instead of the returned bytes, without a size limit.
+	Out io.Writer
 }
+
+// noTimeout leaves a transfer's duration to the caller's context.
+const noTimeout time.Duration = -1
 
 type HTTPClient struct {
 	Origin     string
@@ -177,17 +185,21 @@ func NewHTTPClient(endpoint string, allowInsecureLoopback bool) (*HTTPClient, er
 
 func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts RequestOptions) (int, []byte, http.Header, error) {
 	timeout := opts.Timeout
-	if timeout <= 0 {
+	if timeout == 0 {
 		timeout = 35 * time.Second
 	}
 	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = MaxResponseBytes
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	reqCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 
-	var bodyReader io.Reader
+	bodyReader := opts.Stream
 	if opts.Body != nil {
 		raw, err := json.Marshal(opts.Body)
 		if err != nil {
@@ -204,6 +216,13 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 	}
 	if opts.Body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if opts.Stream != nil {
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.ContentLength = opts.StreamSize
+		if opts.StreamSize == 0 {
+			req.Body = http.NoBody
+		}
 	}
 	for k, v := range opts.Headers {
 		req.Header.Set(k, v)
@@ -230,6 +249,10 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 			return 0, nil, resp.Header, readErr
 		}
 		return resp.StatusCode, nil, resp.Header, decodeHTTPError(resp.StatusCode, errRaw, resp.Header.Get("Retry-After"))
+	}
+	if opts.Out != nil {
+		_, err := io.Copy(opts.Out, resp.Body)
+		return resp.StatusCode, nil, resp.Header, err
 	}
 	raw, err := readBoundedBody(resp.Body, maxBytes)
 	if err != nil {
@@ -697,9 +720,6 @@ func (t *HTTPSessionTransport) RequestLeaseBytes(ctx context.Context, method, su
 	reqOpts := opts
 	if reqOpts.Bearer == "" {
 		reqOpts.Bearer = t.grantToken
-	}
-	if reqOpts.MaxBytes <= 0 {
-		reqOpts.MaxBytes = DefaultMaxDownloadBytes
 	}
 	return t.http.RequestBytes(ctx, method, t.leasePath(subPath), reqOpts)
 }

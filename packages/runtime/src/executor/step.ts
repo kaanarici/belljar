@@ -14,7 +14,7 @@ import {
 } from "./effects.ts";
 import type { ResolvedHumanizeConfig } from "./humanize.ts";
 import { executeExtract, executeHistory, executeWaitFor, refScopeFor, runReadOnlyProbe } from "./page-ops.ts";
-import { createCrossDocNavTracker, disconnectActionObserver } from "./settle.ts";
+import { createCrossDocNavTracker, disconnectActionObserver, PressKeptError } from "./settle.ts";
 import * as Target from "./target.ts";
 
 export function isTransportBreakError(error: unknown, bridge: CdpSessionBridge | null): boolean {
@@ -234,6 +234,7 @@ export async function executeStep(
     stepApiStart: capture.getExchangeCount(),
     stepDlStart: capture.downloads.receipts().length,
     stepNetMark: capture.markActionStart(),
+    ...(bridge ? { tab: bridge.sessionId } : {}),
     navTracker:
       step.op === "click" || step.op === "press" || step.op === "hover" || step.op === "upload"
         ? createCrossDocNavTracker(bridge, () => capture.mainFrameId)
@@ -278,7 +279,10 @@ export async function executeStep(
     const msg = error instanceof Error ? error.message : String(error);
     // Navigation may report uncertainty in a receipt even when the channel is still open.
     const transportLost = attempt.dispatched && isTransportBreakError(error, bridge);
-    const unknown = transportLost || progress.outcome === "action_unknown_after_dispatch";
+    const unknown =
+      transportLost ||
+      error instanceof PressKeptError ||
+      progress.outcome === "action_unknown_after_dispatch";
     return {
       ...base(),
       ok: false,

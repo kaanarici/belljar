@@ -3,7 +3,12 @@ import { randomUUID } from "node:crypto";
 import type http from "node:http";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
-import { generateScopedTokenSecret, hashScopedToken, safeTokenHashEqual } from "@belljar/contracts";
+import {
+  generateScopedTokenSecret,
+  hashScopedToken,
+  safeTokenHashEqual,
+  WIRE_LIMITS,
+} from "@belljar/contracts";
 import { redactUrl } from "@belljar/engine";
 import { getGuardedControlBridge, type SharedScreencast } from "@belljar/engine/internal";
 import handoffUiTemplate from "./handoff-ui.html" with { type: "text" };
@@ -11,8 +16,6 @@ import handoffUiTemplate from "./handoff-ui.html" with { type: "text" };
 export const HANDOFF_UI_TEMPLATE: string = String(handoffUiTemplate);
 export const handoffUiCsp = (nonce: string) =>
   `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`;
-
-const DEFAULT_HANDOFF_TTL_MS = 5 * 60_000;
 
 export interface HandoffAuditEvent {
   type:
@@ -119,7 +122,7 @@ export function prepareHandoff(options: HandoffServerOptions) {
   handle.assertControlMutation("handoff");
 
   const now = Date.now();
-  const expiresAtMs = Math.min(handle.deadlineMs, now + (options.ttlMs ?? DEFAULT_HANDOFF_TTL_MS));
+  const expiresAtMs = Math.min(handle.deadlineMs, now + (options.ttlMs ?? WIRE_LIMITS.DEFAULT_REVIEW_MS));
   if (expiresAtMs <= now) {
     throw new Error(`Lease ${options.leaseId} deadline has already elapsed`);
   }

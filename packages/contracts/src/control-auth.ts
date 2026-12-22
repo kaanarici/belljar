@@ -103,7 +103,7 @@ export interface StoredControlToken {
   readonly capability: ControlCapability;
   readonly tokenHash: string;
   readonly issuedAtMs: number;
-  readonly expiresAtMs: number;
+  expiresAtMs: number;
   revokedAtMs?: number;
 }
 
@@ -257,6 +257,12 @@ export class ControlTokenStore {
     if (nowMs > record.expiresAtMs) {
       throw new ControlAuthError("token_expired", record.leaseId, `token ${record.tokenId} expired`);
     }
+  }
+
+  /** Tokens that last as long as their lease follow it to its new deadline. */
+  extendLease(leaseId: string, fromMs: number, toMs: number): void {
+    for (const record of this.tokensByLease.get(leaseId) ?? [])
+      if (record.expiresAtMs === fromMs) record.expiresAtMs = toMs;
   }
 
   revokeToken(leaseId: string, tokenIdOrHash: string, nowMs = Date.now()): boolean {

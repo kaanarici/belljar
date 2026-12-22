@@ -118,7 +118,13 @@ export function makeErrorResponse(
   status: number,
   code: WireErrorCode,
   requestId: string,
-  options: { reason?: string; retryAfterMs?: number; retryable?: boolean; authenticated?: boolean } = {},
+  options: {
+    reason?: string;
+    message?: string;
+    retryAfterMs?: number;
+    retryable?: boolean;
+    authenticated?: boolean;
+  } = {},
 ): Response {
   const catalogMeta = (CATALOG_ERRORS as Readonly<Record<string, { retryable: boolean }>>)[code];
   const retryable = options.retryable ?? catalogMeta?.retryable;
@@ -126,6 +132,7 @@ export function makeErrorResponse(
     error: {
       code,
       ...(options.reason ? { reason: options.reason } : {}),
+      ...(options.message ? { message: options.message } : {}),
       ...(retryable !== undefined ? { retryable } : {}),
       ...(options.retryAfterMs !== undefined ? { retryAfterMs: options.retryAfterMs } : {}),
       requestId,

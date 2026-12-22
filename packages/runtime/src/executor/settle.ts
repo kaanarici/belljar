@@ -22,9 +22,26 @@ export interface PostActionReadback {
   urlChangedInInputTurn?: boolean;
   invalidEventFired?: boolean;
   submitEventFired?: boolean;
+  /** Wall-clock `[start, end]` of the page's own handling of each input event. */
+  inputWindows?: readonly (readonly [number, number])[];
   domDigest: string;
   observerPresent: boolean;
   settledMs: number;
+}
+
+interface PressVerdict {
+  /** Why the page guard held back our press, or its final click. */
+  pressKept?: string;
+}
+
+/**
+ * The page guard held back the click because its target was gone. Never reported as "refused": a listener on the
+ * window may have run first, and the press itself may have arrived, so nobody may take it for safe to repeat.
+ */
+export class PressKeptError extends Error {}
+
+function assertPressed({ pressKept }: PressVerdict): void {
+  if (pressKept) throw new PressKeptError(pressKept);
 }
 
 export interface CrossDocNavTracker {
@@ -44,6 +61,15 @@ export interface CrossDocNavTracker {
 
 export async function disconnectActionObserver(control: BrowserControl): Promise<void> {
   await callAction(control, "disconnectObserver").catch(() => {});
+}
+
+/** Ends an action's observation without reading the page. Throws like `readPostActionState`. */
+export async function endObservation(control: BrowserControl): Promise<void> {
+  // A page that navigated away took its observer along, so there is no verdict to read.
+  const verdict = await callAction<PressVerdict>(control, "disconnectObserver").catch(
+    (): PressVerdict => ({}),
+  );
+  assertPressed(verdict);
 }
 
 export async function startGlobalPreObserver(control: BrowserControl): Promise<PreActionState> {
@@ -334,8 +360,17 @@ export async function readPostNavigationState(
   };
 }
 
-/** Immediate post-action state readback (zero fixed quiet timers; optionally walks a fused snapshot). */
+/** Immediate post-action state readback. Throws when the page guard kept the press, or its click, from the page. */
 export async function readPostActionState(
+  ...args: Parameters<typeof readPageState>
+): Promise<PostActionReadback> {
+  const post = await readPageState(...args);
+  assertPressed(post);
+  return post;
+}
+
+/** Zero fixed quiet timers; optionally walks a fused snapshot. */
+async function readPageState(
   control: BrowserControl,
   options: {
     disconnect?: boolean;
@@ -345,7 +380,7 @@ export async function readPostActionState(
     snapshotExpression?: string;
     t0?: number;
   } = {},
-): Promise<PostActionReadback> {
+): Promise<PostActionReadback & PressVerdict> {
   const t0 = options.t0 ?? performance.now();
   const navTracker = options.navTracker;
   const deadline = options.deadline ?? Date.now() + 2_000;

@@ -36,6 +36,15 @@ export function isSafeBasename(name: string): boolean {
   );
 }
 
+/**
+ * What to call a saved download: the name the page gave it, or the on-disk id when that name is missing or
+ * could leave the folder it is saved in.
+ */
+export function downloadSaveName(downloads: readonly LeaseDownloadEntry[], filename: string): string {
+  const suggested = downloads.find((entry) => entry.filename === filename)?.suggestedFilename;
+  return suggested && isSafeBasename(suggested) ? suggested : filename;
+}
+
 /** A streamed body passed `limit` bytes; the partial file is already gone. */
 export class FileTooLargeError extends Error {
   readonly code = "payload_too_large" as const;
@@ -88,21 +97,34 @@ async function writeFully(file: FileHandle, chunk: Uint8Array): Promise<void> {
   }
 }
 
-/**
- * Streams `source` to a private `.partial` beside `destPath`, then moves it into place. With `exclusive`, the
- * move is `link` + `unlink`, which fails with `EEXIST` instead of replacing a file created in the meantime.
- */
+/** Moves a finished file to `destPath` on the same drive, failing with `EEXIST` instead of replacing one that is there. */
+export function placeWithoutReplacing(source: string, destPath: string): void {
+  try {
+    linkSync(source, destPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+    // exFAT and some network drives have no hard links. A file created between this check and the rename would
+    // be replaced; copying instead could leave half a file under the final name.
+    if (lstatSync(destPath, { throwIfNoEntry: false }))
+      throw Object.assign(new Error(`EEXIST: file already exists, '${destPath}'`), { code: "EEXIST" });
+    renameSync(source, destPath);
+  }
+}
+
+/** Streams `source` to a private `.partial` beside `destPath`, then moves it into place. */
 export async function saveAtomically(
   destPath: string,
   source: AsyncIterable<Uint8Array> | Uint8Array,
   maxBytes: number,
+  /** `exclusive` fails with `EEXIST` instead of replacing a file. */
   options: { exclusive?: boolean } = {},
 ): Promise<WrittenFile> {
   mkdirSync(dirname(destPath), { recursive: true });
-  const partial = `${destPath}.${randomUUID()}.partial`;
+  // Not named after the file: a long name plus a suffix is more than a filesystem takes.
+  const partial = join(dirname(destPath), `.${randomUUID()}.partial`);
   const written = await writePrivateFile(partial, source, maxBytes);
   try {
-    if (options.exclusive) linkSync(partial, destPath);
+    if (options.exclusive) placeWithoutReplacing(partial, destPath);
     else renameSync(partial, destPath);
   } finally {
     rmSync(partial, { force: true });

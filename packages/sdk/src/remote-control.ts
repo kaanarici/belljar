@@ -48,6 +48,7 @@ async function remoteHttpError(res: Response): Promise<RemoteHttpError> {
     status: res.status,
     code: error?.code ?? "internal_error",
     ...(error?.reason ? { reason: error.reason } : {}),
+    ...(error?.message ? { message: error.message } : {}),
     ...(error?.retryable !== undefined ? { retryable: error.retryable } : {}),
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(error?.requestId ? { requestId: error.requestId } : {}),

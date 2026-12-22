@@ -69,6 +69,21 @@ export const CATALOG_ERRORS = {
 
 export type CatalogErrorCode = keyof typeof CATALOG_ERRORS;
 
+/** Nodes one snapshot reads unless asked for more; `query` and `search` read up to the maximum. */
+export const DEFAULT_SNAPSHOT_NODES = 500;
+export const MAX_SNAPSHOT_NODES = 10_000;
+
+/** The longest answer to a `search` or `query`, unless the caller asked for less. */
+export const MAX_SEARCH_ANSWER_TOKENS = 25_000;
+
+/** Last line of a tree that stops before the end of the page. */
+export const pageCutNotice = (maxNodes: number): string =>
+  maxNodes < MAX_SNAPSHOT_NODES
+    ? `... (page cut at ${maxNodes} nodes; search it, or raise maxNodes up to ${MAX_SNAPSHOT_NODES})`
+    : `... (page cut at ${maxNodes} nodes, the most one snapshot reads)`;
+export const isPageCutNotice = (line: string | undefined): boolean =>
+  line?.startsWith("... (page cut at ") === true;
+
 /**
  * Single source of truth for generated operation types, validators, TS clients, CLI flags, and MCP tools.
  * Run `bun scripts/catalog-gen.ts` after changing this file; breaking frozen 1.0 changes fail `--check`.
@@ -94,7 +109,7 @@ export const OPERATION_CATALOG = {
           type: "integer",
           optional: true,
           min: 1,
-          max: 10_000,
+          max: MAX_SNAPSHOT_NODES,
           cli: "max-nodes",
           mcp: true,
           description: "Maximum DOM nodes to collect",
@@ -287,6 +302,8 @@ export interface SnapshotSearchMatchWire {
   readonly matchText: string;
   readonly totalLines: number;
   readonly matchedLines: number;
+  /** The page went on past the node limit, or not every match fits the answer; the last line says which. */
+  readonly truncated: boolean;
 }
 
 export interface SnapshotProvenanceSummary {
@@ -311,6 +328,7 @@ export interface SnapshotCatalogResult {
   snapshotMs: number;
   capturedAtMs: number;
   cursor?: number;
+  /** The page or token limit left part of the page out. */
   truncated?: boolean;
   searchMatch?: SnapshotSearchMatchWire;
   provenance?: SnapshotProvenanceSummary;

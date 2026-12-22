@@ -131,7 +131,8 @@ export async function handleLiveRoute(
       return makeJsonResponse(200, { ok: true, ...result }, requestId);
     } catch (error) {
       if (error instanceof ActionRefusalError) {
-        throw new DaemonHttpError(409, "bad_request", `action_refused:${error.reason}`);
+        const status = error.reason === "unknown_key" ? 400 : 409;
+        throw new DaemonHttpError(status, "bad_request", `action_refused:${error.reason}`);
       }
       throw error;
     }

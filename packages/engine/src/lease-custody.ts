@@ -8,6 +8,7 @@ import {
   readInternalReadyToken,
   StaleGenerationError,
   UnconfirmedProcessExitError,
+  WIRE_LIMITS,
 } from "@belljar/contracts";
 import { QuietBrowserControl } from "./control.ts";
 import * as LeaseCapacity from "./lease-capacity.ts";
@@ -97,14 +98,8 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
   track(leaseId: string, record: R): Contracts.AcquireResult {
     this.leases.set(leaseId, record);
     this.activeCount += 1;
+    this.armDeadline(leaseId, record);
     const snap = record.machine.snapshot();
-    record.deadlineTimer = setTimeout(
-      () => {
-        record.deadlineTimer = undefined;
-        void this.expire(leaseId, record);
-      },
-      Math.max(1, snap.deadlineMs - snap.createdAtMs),
-    );
     return {
       ok: true,
       leaseId,
@@ -115,6 +110,38 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
       acquiredAtMs: snap.createdAtMs,
       deadlineMs: snap.deadlineMs,
     };
+  }
+
+  private armDeadline(leaseId: string, record: R): void {
+    clearTimeout(record.deadlineTimer);
+    record.deadlineTimer = setTimeout(
+      () => {
+        record.deadlineTimer = undefined;
+        void this.expire(leaseId, record);
+      },
+      Math.max(1, record.machine.deadlineMs - Date.now()),
+    );
+  }
+
+  /** See `LeaseProvider.extendForReview`: moves the timer, the tokens and every attached control together. */
+  extendForReview(
+    leaseId: string,
+    generation: number,
+    untilMs: number,
+    maxTtlMs: number = WIRE_LIMITS.MAX_TTL_MS,
+  ): number {
+    const record = this.require(leaseId);
+    record.machine.assertGeneration(generation);
+    if (record.endingPromise || record.machine.state !== "leased")
+      throw new Error(`Lease ${leaseId} is in state ${record.machine.state}, cannot start a review`);
+    const before = record.machine.deadlineMs;
+    const deadlineMs = record.machine.extendForReview(untilMs, maxTtlMs);
+    if (deadlineMs === before) return deadlineMs;
+    record.spec.deadlineMs = deadlineMs;
+    this.tokens.extendLease(leaseId, before, deadlineMs);
+    for (const control of [record.ownerControl, ...record.observerControls]) control?.setDeadline(deadlineMs);
+    this.armDeadline(leaseId, record);
+    return deadlineMs;
   }
 
   /** Transitions to `ready` and issues the owner token bound to the rebound generation. */
