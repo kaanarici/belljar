@@ -34,7 +34,7 @@
     "packages/runtime/src/executor/humanize.ts": 1,
     "packages/runtime/src/executor/idempotency.ts": 1,
     "packages/runtime/src/executor/settle.ts": 2,
-    "packages/runtime/src/network-capture.ts": 4,
+    "packages/runtime/src/network-capture.ts": 3,
     "packages/runtime/src/script.ts": 1,
     "packages/runtime/src/session.ts": 2,
     "packages/runtime/src/snapshot.ts": 1,

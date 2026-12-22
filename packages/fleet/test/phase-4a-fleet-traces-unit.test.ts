@@ -95,14 +95,16 @@ describe("Phase 4A FleetRouter trace forwarding and post-close archive fallback 
           NODE_SERVICE_TOKEN,
           req.headers.get(ROUTER_PRINCIPAL_HEADER),
         );
-        daemonCalls.push({
-          method: req.method,
-          path,
-          ifMatch: req.headers.get("if-match"),
-          authorization: req.headers.get("authorization"),
-          principal: asserted?.principalId ?? null,
-          body,
-        });
+        // The router checks capacity whenever it likes; only lease calls are under test.
+        if (path.startsWith("/v1/leases/"))
+          daemonCalls.push({
+            method: req.method,
+            path,
+            ifMatch: req.headers.get("if-match"),
+            authorization: req.headers.get("authorization"),
+            principal: asserted?.principalId ?? null,
+            body,
+          });
 
         // Live lease owned by tenant-a (or authorized by GRANT_A).
         if (path.startsWith("/v1/leases/lease-live/traces")) {

@@ -232,7 +232,7 @@ export async function executeStep(
     last,
     openActionWindow,
     stepApiStart: capture.getExchangeCount(),
-    stepDlStart: capture.getDownloads().length,
+    stepDlStart: capture.downloads.receipts().length,
     stepNetMark: capture.markActionStart(),
     navTracker:
       step.op === "click" || step.op === "press" || step.op === "hover" || step.op === "upload"

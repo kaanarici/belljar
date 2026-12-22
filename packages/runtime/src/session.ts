@@ -70,10 +70,7 @@ export class RuntimeSession extends SessionResources {
         this.latestSnapshot?.snapshotId === this.snapshotTracker.latestSnapshotId
           ? this.latestSnapshot
           : undefined,
-      uploadRoots: [
-        ...this.uploadRoots,
-        ...(this.capture.downloadDirectory ? [this.capture.downloadDirectory] : []),
-      ],
+      uploadRoots: [...this.uploadRoots, ...(this.capture.downloads.dir ? [this.capture.downloads.dir] : [])],
       ...(this.secretVault ? { secretVault: this.secretVault } : {}),
       ...(this.principalId !== undefined ? { principalId: this.principalId } : {}),
       ...(this.humanize !== undefined ? { humanize: this.humanize } : {}),

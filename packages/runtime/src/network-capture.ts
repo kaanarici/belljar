@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { rmSync } from "node:fs";
-import type { CapturedApiExchange, DownloadReceipt } from "@belljar/contracts";
+import type { CapturedApiExchange } from "@belljar/contracts";
 import { createSessionDir } from "@belljar/engine/internal";
 import {
   CapturedTraffic,
@@ -12,7 +12,7 @@ import {
   shouldPromoteJsonResponse,
 } from "./captured-traffic.ts";
 import type { CdpSessionBridge } from "./cdp-bridge.ts";
-import { buildDownloadReceipt, type PendingDownload } from "./network-downloads.ts";
+import { DownloadTracker } from "./network-downloads.ts";
 import { redactRecordHeaders, sanitizeUrlAndQuery } from "./network-redaction.ts";
 
 export type {
@@ -40,15 +40,7 @@ export class NetworkCapture {
   private readonly bridge: CdpSessionBridge | null;
   private readonly pendingReads = new Set<Promise<void>>();
   private readonly unsubscribers: Array<() => void> = [];
-  private readonly pendingDownloads = new Map<string, PendingDownload>();
-  private readonly completedDownloads: DownloadReceipt[] = [];
-  private readonly downloadWaiters: Array<{
-    resolve: (receipt: DownloadReceipt) => void;
-    reject: (err: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
-  }> = [];
-
-  private downloadDir: string | null = null;
+  readonly downloads = new DownloadTracker();
   private downloadsEnabled = false;
   private readonly updateListeners = new Set<() => void>();
   private closed = false;
@@ -108,14 +100,7 @@ export class NetworkCapture {
   async disableNetworkIfIdle(): Promise<boolean> {
     if (!this.canToggleNetwork || !this.bridge || this.closed || !this.isNetworkDomainEnabled) return false;
     const hasBlockingInFlight = [...this.traffic.inFlight.values()].some((r) => !r.isSettleIgnored);
-    if (
-      hasBlockingInFlight ||
-      this.pendingReads.size > 0 ||
-      this.pendingDownloads.size > 0 ||
-      this.downloadWaiters.length > 0
-    ) {
-      return false;
-    }
+    if (hasBlockingInFlight || this.pendingReads.size > 0 || this.downloads.isBusy) return false;
     const sid = this.bridge.sessionId ?? "";
     try {
       await this.bridge.send("Network.disable");
@@ -222,10 +207,6 @@ export class NetworkCapture {
     return this.traffic.lastActivityMs;
   }
 
-  get downloadDirectory(): string | null {
-    return this.downloadDir;
-  }
-
   getRedactedFields(): string[] {
     return [...this.traffic.redactedFields].sort();
   }
@@ -243,42 +224,19 @@ export class NetworkCapture {
   getExchangeCount(): number {
     return this.traffic.totalCapturedCount;
   }
-  getDownloads(): DownloadReceipt[] {
-    return [...this.completedDownloads];
-  }
 
   async enableDownloads(): Promise<string | null> {
     if (this.closed || !this.bridge) return null;
-    if (this.downloadsEnabled && this.downloadDir) return this.downloadDir;
-
-    const dir = createSessionDir("downloads");
-    this.downloadDir = dir;
-    try {
-      await this.bridge.sendBrowser("Browser.setDownloadBehavior", {
-        behavior: "allowAndName",
-        downloadPath: dir,
-        eventsEnabled: true,
-      });
-    } catch {
-      await this.bridge
-        .send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: dir })
-        .catch(() => {});
-    }
+    this.downloads.dir ??= createSessionDir("downloads");
+    const { dir } = this.downloads;
+    if (this.downloadsEnabled) return dir;
+    await this.bridge.sendBrowser("Browser.setDownloadBehavior", {
+      behavior: "allowAndName",
+      downloadPath: dir,
+      eventsEnabled: true,
+    });
     this.downloadsEnabled = true;
     return dir;
-  }
-
-  async waitForDownload(timeoutMs = 10_000, sinceCount = 0): Promise<DownloadReceipt> {
-    const existing = this.completedDownloads[sinceCount];
-    if (existing) return existing;
-    return new Promise<DownloadReceipt>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = this.downloadWaiters.findIndex((w) => w.resolve === resolve);
-        if (idx !== -1) this.downloadWaiters.splice(idx, 1);
-        reject(new Error(`Timed out after ${timeoutMs}ms waiting for file download`));
-      }, timeoutMs);
-      this.downloadWaiters.push({ resolve, reject, timer });
-    });
   }
 
   getInFlightApiRequests(sinceSeq?: number): Array<{ method: string; url: string }> {
@@ -342,40 +300,6 @@ export class NetworkCapture {
     });
     if (idle) await this.flushPendingBodies(Math.min(300, Math.max(50, deadline - Date.now())));
     return idle;
-  }
-
-  private handleDownloadBegin(params: Record<string, unknown>): void {
-    const guid = typeof params.guid === "string" ? params.guid : "";
-    if (!guid) return;
-    this.pendingDownloads.set(guid, {
-      guid,
-      url: typeof params.url === "string" ? params.url : "",
-      suggestedFilename: typeof params.suggestedFilename === "string" ? params.suggestedFilename : guid,
-      startedAtMs: Date.now(),
-      totalBytes: 0,
-      receivedBytes: 0,
-    });
-  }
-
-  private handleDownloadProgress(params: Record<string, unknown>): void {
-    const guid = typeof params.guid === "string" ? params.guid : "";
-    const state = typeof params.state === "string" ? params.state : "";
-    const pending = this.pendingDownloads.get(guid);
-    if (!pending) return;
-
-    if (typeof params.totalBytes === "number") pending.totalBytes = params.totalBytes;
-    if (typeof params.receivedBytes === "number") pending.receivedBytes = params.receivedBytes;
-    if (state !== "completed" && state !== "canceled") return;
-
-    this.pendingDownloads.delete(guid);
-    const receipt = buildDownloadReceipt(pending, this.downloadDir, state);
-    this.completedDownloads.push(receipt);
-    for (;;) {
-      const waiter = this.downloadWaiters.shift();
-      if (!waiter) break;
-      clearTimeout(waiter.timer);
-      waiter.resolve(receipt);
-    }
   }
 
   private attachListeners(bridge: CdpSessionBridge): void {
@@ -442,8 +366,6 @@ export class NetworkCapture {
       this.notifyUpdate();
     });
 
-    const onDlBegin = (params: Record<string, unknown>) => this.handleDownloadBegin(params);
-    const onDlProg = (params: Record<string, unknown>) => this.handleDownloadProgress(params);
     const offFrameNav = bridge.onAny("Page.frameNavigated", (params, sid) => {
       const frame = params.frame as { id?: string; parentId?: string } | undefined;
       if (!frame || frame.parentId) return;
@@ -468,10 +390,10 @@ export class NetworkCapture {
       offRes,
       offDone,
       offFail,
-      bridge.onAny("Browser.downloadWillBegin", onDlBegin),
-      bridge.onAny("Browser.downloadProgress", onDlProg),
-      bridge.on("Page.downloadWillBegin", onDlBegin),
-      bridge.on("Page.downloadProgress", onDlProg),
+      bridge.onAny("Browser.downloadWillBegin", this.downloads.onBegin),
+      bridge.onAny("Browser.downloadProgress", this.downloads.onProgress),
+      bridge.on("Page.downloadWillBegin", this.downloads.onBegin),
+      bridge.on("Page.downloadProgress", this.downloads.onProgress),
       offFrameNav,
       offSameDocNav,
     );
@@ -482,15 +404,11 @@ export class NetworkCapture {
     this.closed = true;
     for (const off of this.unsubscribers) off();
     this.unsubscribers.length = 0;
-    for (const waiter of this.downloadWaiters) {
-      clearTimeout(waiter.timer);
-      waiter.reject(new Error("NetworkCapture closed while waiting for download"));
-    }
-    this.downloadWaiters.length = 0;
+    this.downloads.close();
     this.notifyUpdate();
-    if (this.downloadDir) {
+    if (this.downloads.dir) {
       try {
-        rmSync(this.downloadDir, { recursive: true, force: true });
+        rmSync(this.downloads.dir, { recursive: true, force: true });
       } catch {
         // ignore
       }

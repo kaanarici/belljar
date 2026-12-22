@@ -104,34 +104,31 @@ export function parseCommand(
 
   return { id, method, params, requestedSessionId };
 }
-export function commandParams(
+/**
+ * The command Chrome gets for an owner's download setup. A driver's own path (Playwright's
+ * /tmp/playwright-artifacts-*) becomes the lease's download directory. Every way to allow downloads becomes
+ * browser-wide `allowAndName` with events: `allow` and the page-level method save under the site's file name, so
+ * a second download of that name overwrites the first and a half-written file looks finished.
+ */
+export function effectiveCommand(
   role: ControlRole,
   allowedDownloadDir: string | undefined,
   method: string,
   params: IncomingCdpRequest["params"],
-) {
-  // Safely clamp client-provided downloadPath (e.g. Playwright's /tmp/playwright-artifacts-*)
-  // into the lease's isolated download directory while preserving strict host filesystem custody.
-  let effectiveParams = params;
-  if (
-    role === "owner" &&
-    allowedDownloadDir &&
-    (method === "Browser.setDownloadBehavior" || method === "Page.setDownloadBehavior") &&
-    params
-  ) {
-    const behavior = typeof params.behavior === "string" ? params.behavior : "";
-    if (behavior === "allow" || behavior === "allowAndName" || typeof params.downloadPath === "string") {
-      const browserScope = method === "Browser.setDownloadBehavior";
-      effectiveParams = {
+): { method: string; params: IncomingCdpRequest["params"] } {
+  const setsDownloads = method === "Browser.setDownloadBehavior" || method === "Page.setDownloadBehavior";
+  if (role !== "owner" || !allowedDownloadDir || !setsDownloads || !params) return { method, params };
+  if (params.behavior === "allow" || params.behavior === "allowAndName") {
+    return {
+      method: "Browser.setDownloadBehavior",
+      params: {
         ...params,
-        // Plain `allow` saves under the suggested name, so a second same-name download overwrites the first.
-        // Guid names never collide, and the lease's receipts need the progress events.
-        ...(browserScope && behavior === "allow" ? { behavior: "allowAndName" } : {}),
-        ...(browserScope ? { eventsEnabled: true } : {}),
+        behavior: "allowAndName",
+        eventsEnabled: true,
         downloadPath: allowedDownloadDir,
-      };
-    }
+      },
+    };
   }
-
-  return effectiveParams;
+  if (typeof params.downloadPath !== "string") return { method, params };
+  return { method, params: { ...params, downloadPath: allowedDownloadDir } };
 }

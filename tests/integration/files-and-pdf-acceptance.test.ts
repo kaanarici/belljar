@@ -218,43 +218,51 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
     }
   }, 120_000);
 
-  test("a driver's plain `allow` download behavior cannot make a second report.txt overwrite the first", async () => {
-    const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
-    try {
-      const session = await browser.open({ allow: [origin], enableDownloads: true });
-      const ep = await session.openCdpEndpoint({ compatibility: "playwright" });
-      const ws = new WebSocket(ep.wsEndpoint, { headers: { ...ep.headers } } as unknown as string[]);
-      await once(ws as unknown as EventTarget, "open");
-      const reply = new Promise<string>((r) => ws.addEventListener("message", (e) => r(String(e.data))));
-      // Puppeteer's default: save under the suggested name in its own path (clamped into the lease dir).
-      const params = { behavior: "allow", downloadPath: join(workDir, "driver"), eventsEnabled: true };
-      ws.send(JSON.stringify({ id: 1, method: "Browser.setDownloadBehavior", params }));
-      expect(JSON.parse(await reply)).not.toHaveProperty("error");
-      ws.close();
-      await ep.close();
-      // A driver write leaves automation fenced until a reviewed take-back; with none, there is nothing to resume.
-      await session
-        .handoff()
-        .resume(undefined, { reviewed: true })
-        .catch((e: { reason?: string }) => expect(e.reason).toBe("controller_busy"));
-      await session.goto(`${origin}/`);
-      await session.act({ op: "click", target: "#v1" });
-      await session.waitForDownload(10_000);
-      await session.act({ op: "click", target: "#v2" });
-      const listed = await until(
-        () => session.listDownloads(),
-        (d) => d.length === 2,
-        "two same-name files on disk",
-      );
-      expect(new Set(listed.map((d) => d.sha256))).toEqual(EXPECTED.get("report.txt") as Set<string>);
-      expect(new Set(session.downloads().map((r) => r.sha256))).toEqual(
-        EXPECTED.get("report.txt") as Set<string>,
-      );
-      await session.close();
-    } finally {
-      await browser.close();
-    }
-  }, 60_000);
+  test.each([
+    ["Browser", false],
+    ["Page", false],
+    ["Page", true],
+  ] as const)(
+    "a driver's plain `allow` via %s.setDownloadBehavior (own context: %p) cannot make a second report.txt overwrite the first",
+    async (domain, reusePrincipalSlot) => {
+      const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
+      try {
+        const session = await browser.open({ allow: [origin], enableDownloads: true, reusePrincipalSlot });
+        const ep = await session.openCdpEndpoint({ compatibility: "playwright" });
+        const ws = new WebSocket(ep.wsEndpoint, { headers: { ...ep.headers } } as unknown as string[]);
+        await once(ws as unknown as EventTarget, "open");
+        const reply = new Promise<string>((r) => ws.addEventListener("message", (e) => r(String(e.data))));
+        // Puppeteer's default: save under the suggested name in its own path (clamped into the lease dir).
+        const params = { behavior: "allow", downloadPath: join(workDir, "driver"), eventsEnabled: true };
+        ws.send(JSON.stringify({ id: 1, method: `${domain}.setDownloadBehavior`, params }));
+        expect(JSON.parse(await reply)).not.toHaveProperty("error");
+        ws.close();
+        await ep.close();
+        // A driver write leaves automation fenced until a reviewed take-back; with none, there is nothing to resume.
+        await session
+          .handoff()
+          .resume(undefined, { reviewed: true })
+          .catch((e: { reason?: string }) => expect(e.reason).toBe("controller_busy"));
+        await session.goto(`${origin}/`);
+        await session.act({ op: "click", target: "#v1" });
+        await session.waitForDownload(10_000);
+        await session.act({ op: "click", target: "#v2" });
+        const listed = await until(
+          () => session.listDownloads(),
+          (d) => d.length === 2,
+          "two same-name files on disk",
+        );
+        expect(new Set(listed.map((d) => d.sha256))).toEqual(EXPECTED.get("report.txt") as Set<string>);
+        expect(new Set(session.downloads().map((r) => r.sha256))).toEqual(
+          EXPECTED.get("report.txt") as Set<string>,
+        );
+        await session.close();
+      } finally {
+        await browser.close();
+      }
+    },
+    60_000,
+  );
 
   test("CLI browse downloads/download/upload/pdf from a separate process", async () => {
     const runtimeDir = mkdtempSync(join(workDir, "cli-"));

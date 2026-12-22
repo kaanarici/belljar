@@ -5,7 +5,7 @@ import { CdpProtocolError } from "@belljar/engine";
 import type { WriterTicket } from "@belljar/engine/internal";
 import { createChannel, type GatewayChannel, socketChannel, subscribe } from "./gateway-channel.ts";
 import type { CdpGateway, CdpGatewayOptions, CdpGatewaySocket, ConnectionState } from "./gateway-protocol.ts";
-import { commandParams, parseCommand } from "./gateway-protocol.ts";
+import { effectiveCommand, parseCommand } from "./gateway-protocol.ts";
 import { CDP_FORBIDDEN_ERROR_CODE, DRIVER_READS, evaluateCdpPolicy } from "./policy.ts";
 import {
   dispatchTargetReadCommand,
@@ -43,13 +43,18 @@ async function handleMessage<S extends CdpGatewaySocket>(
     channel.sendJsonRpcError(conn, id, code, message, sessionId),
   );
   if (!message) return;
-  const { id, method, params, requestedSessionId } = message;
+  const { id, params, requestedSessionId } = message;
   if (conn.inFlight >= channel.maxInFlight) {
     channel.sendJsonRpcError(conn, id, -32000, "Too many in-flight CDP commands", requestedSessionId);
     return;
   }
 
-  const effectiveParams = commandParams(conn.role, channel.options.allowedDownloadDir, method, params);
+  const { method, params: effectiveParams } = effectiveCommand(
+    conn.role,
+    channel.options.allowedDownloadDir,
+    message.method,
+    params,
+  );
   const decision = evaluateCdpPolicy(method, effectiveParams, {
     role: conn.role,
     allowRawRuntimeEnable: channel.allowRawRuntimeEnable,

@@ -130,8 +130,14 @@ async function cachedSha(path: string, size: number, mtimeMs: number): Promise<s
   return sha;
 }
 
-/** Chrome's in-progress download suffix; those files are not downloads yet. */
-const IN_PROGRESS_RE = /\.crdownload$/;
+/** Names Chrome gives `allowAndName` downloads. */
+const GUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** Chrome creates a download's file empty and fills it later: it is whole once its receipt says so. */
+function isWhole(filename: string, receipts: readonly DownloadReceipt[]): boolean {
+  if (GUID_RE.test(filename)) return receipts.some((r) => r.guid === filename && r.state === "completed");
+  return !filename.endsWith(".crdownload");
+}
 
 /**
  * Every completed file directly inside `dirs` (subdirectories such as `uploads/` are skipped), each with its
@@ -147,7 +153,7 @@ export async function listDownloadFiles(
   const out: LeaseDownloadEntry[] = [];
   for (const dir of new Set(dirs)) {
     for (const filename of readdirSync(dir).sort()) {
-      if (IN_PROGRESS_RE.test(filename)) continue;
+      if (!isWhole(filename, receipts)) continue;
       const path = join(dir, filename);
       const st = lstatSync(path, { throwIfNoEntry: false });
       if (!st?.isFile()) continue;
@@ -182,6 +188,7 @@ export function resolveDownloadFile(
 ): ResolvedDownload {
   if (!isSafeBasename(name)) return { ok: false, reason: "invalid_filename" };
   const inside = (dir: string, filename: string): ResolvedDownload | undefined => {
+    if (!isWhole(filename, receipts)) return undefined;
     const path = join(dir, filename);
     const st = lstatSync(path, { throwIfNoEntry: false });
     if (!st?.isFile() || !realpathSync(path).startsWith(realpathSync(dir) + sep)) return undefined;
