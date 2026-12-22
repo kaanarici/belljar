@@ -51,6 +51,7 @@ type GuardedState = Pick<
   | "secretGuardsPending"
   | "ensureOpen"
   | "assertMutationAllowed"
+  | "ensureTabContext"
   | "ensureNetworkEnabled"
   | "addUnsubscriber"
 >;
@@ -93,6 +94,12 @@ function sendGuardedCdp<T extends Record<string, unknown>>(
       !GUARDED_READ_ONLY_BROWSER_METHODS.has(method)
     ) {
       ctx.assertMutationAllowed(method);
+    }
+    // Without a context Chrome sets its default one; a lease that has its own would lose every download.
+    if (method === "Browser.setDownloadBehavior") {
+      return ctx
+        .ensureTabContext()
+        .then((browserContextId) => ctx.cdp.send<T>(method, { ...params, browserContextId }));
     }
     return ctx.cdp.send<T>(method, params);
   }

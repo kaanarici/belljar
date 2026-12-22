@@ -66,7 +66,7 @@ export async function evaluateScript(fn: string, window: ActionWindow): Promise<
       pre,
       post,
       networkActivity,
-      downloadTriggered: capture.getDownloads().length > stepDlStart,
+      downloadTriggered: capture.downloads.receipts().length > stepDlStart,
     }),
   };
 }
