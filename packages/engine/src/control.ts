@@ -250,8 +250,8 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     ]);
   }
 
-  dialogEvents(): Contracts.JavaScriptDialogEvent[] {
-    return dialogEvents(this.#state);
+  dialogEvents(tab?: string): Contracts.JavaScriptDialogEvent[] {
+    return dialogEvents(this.#state, tab);
   }
 
   setDialogPolicy(policy: Contracts.JavaScriptDialogPolicy): void {

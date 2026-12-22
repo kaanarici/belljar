@@ -1,4 +1,5 @@
 import { BelljarError } from "./errors.ts";
+import { WIRE_LIMITS } from "./http-types.ts";
 import type { LeaseState, RetirementReason, RetirementReceipt, TerminalOutcome } from "./types.ts";
 
 export class StaleGenerationError extends BelljarError {
@@ -118,7 +119,7 @@ export class LeaseStateMachine {
    */
   extendForReview(untilMs: number, maxTtlMs: number): number {
     this.assertNotExpired();
-    const latest = this.createdAtMs + maxTtlMs;
+    const latest = this.createdAtMs + maxTtlMs + WIRE_LIMITS.REVIEW_START_GRACE_MS;
     if (untilMs > this._deadlineMs) {
       if (untilMs > latest) throw new ReviewTooLongError(maxTtlMs, latest - Date.now());
       this._deadlineMs = untilMs;

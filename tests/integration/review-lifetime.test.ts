@@ -75,9 +75,9 @@ for (const where of ["local", "server"] as const) {
         shown = true;
         return "resume";
       },
-      { ttlMs: 31 * 60_000 },
+      { ttlMs: 32 * 60_000 },
     );
-    await expect(tooLong).rejects.toThrow(/review_exceeds_session_limit|30 minutes/);
+    await expect(tooLong).rejects.toThrow(/30 minutes and this one can go on for \d+ s more/);
     expect(shown).toBe(false);
     expect((await session.act({ op: "press", key: "Tab" })).evidence.reason).not.toBe("controller_busy");
 
@@ -90,13 +90,21 @@ for (const where of ["local", "server"] as const) {
   }, 60_000);
 }
 
+test("a review as long as a session may last fits a new session", async () => {
+  for (const where of ["local", "server"] as const) {
+    const session = await clients.sdk(where).open({ allow: [origin] });
+    await session.goto(origin);
+    expect(await session.withHumanControl(async () => "resume", { ttlMs: 30 * 60_000 })).toBe("resume");
+  }
+}, 60_000);
+
 test("MCP: the link browser_yield returns outlives the session's own time", async () => {
   submissions = [];
   const call = clients.mcp();
   const opened = await call("browser_open", { url: origin, allow: [origin], ttlMs: SESSION_MS });
   const { sessionId } = opened.data;
   await call("browser_act", { sessionId, steps: [{ op: "click", target: "input" }] });
-  const refused = await call("browser_yield", { sessionId, action: "start", ttlMs: 31 * 60_000 });
+  const refused = await call("browser_yield", { sessionId, action: "start", ttlMs: 32 * 60_000 });
   expect(refused.isError).toBe(true);
   expect(refused.text).toContain("30 minutes");
   const { viewerUrl } = (await call("browser_yield", { sessionId, action: "start", ttlMs: REVIEW_MS })).data;
@@ -119,8 +127,8 @@ with browser.open(allow=["${origin}"], ttl_ms=${SESSION_MS}) as session:
     time.sleep(${SESSION_MS / 1000 + 1})
     print(session.snapshot()["title"])
     try:
-        session.create_live_view_grant(mode="interactive", ttl_ms=${31 * 60_000})
+        session.create_live_view_grant(mode="interactive", ttl_ms=${32 * 60_000})
     except belljar.BelljarHttpError as error:
-        print(error.reason)`);
-  expect(ran).toMatchObject({ code: 0, out: "Apply\nreview_exceeds_session_limit\n" });
+        print(error.reason, "s more" in str(error))`);
+  expect(ran).toMatchObject({ code: 0, out: "Apply\nreview_exceeds_session_limit True\n" });
 }, 60_000);

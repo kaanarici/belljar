@@ -2,7 +2,9 @@
 // Every client gives the same, honest answer about the same page.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { type AddressInfo, createServer } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { startClients } from "./clients.ts";
 
@@ -35,6 +37,25 @@ const site = Bun.serve({
         return html("Huge", paragraphs(6_000));
       case "/exact":
         return html("Exact", "<p>row</p>".repeat(500));
+      case "/links":
+        // Long addresses make a whole-page answer larger than a reply may be.
+        return html(
+          "Links",
+          Array.from(
+            { length: 9_000 },
+            (_, i) => `<a href="/${"x".repeat(900)}/${i}">link number ${i} on a very long page</a> `,
+          ).join(""),
+        );
+      case "/s36":
+        await Bun.sleep(36_000);
+        return html("Slower", "<h1>Arrived late</h1>");
+      case "/noisy":
+        return html("Noisy", `<script>setInterval(() => alert("elsewhere"), 40)</script>`);
+      case "/busy":
+        return html(
+          "Busy",
+          `<button onclick="const t = Date.now(); while (Date.now() - t < 400);">Work</button>`,
+        );
       case "/s20":
         await Bun.sleep(20_000);
         return html("Slow", "<h1>Arrived</h1>");
@@ -166,7 +187,53 @@ with browser.open(allow=["${origin}"]) as session:
   }, 90_000);
 });
 
+describe("a search with many matches", () => {
+  test("keeps the caller's budget and says what it left out", async () => {
+    const ran = await clients.python(`
+with browser.open(allow=["${origin}"]) as session:
+    session.goto("${origin}/long")
+    small = session.snapshot(search="link", budget_tokens=500)
+    print(len(small["tree"]) <= 2000, small["truncated"], small["searchMatch"]["matchedLines"], small["tree"].splitlines()[-1])
+    rare = session.snapshot(search="link 2999", budget_tokens=500)
+    print("link 2999" in rare["tree"], rare.get("truncated"))
+    session.goto("${origin}/links")
+    for wanted in ({"search": "link"}, {"query": "link"}):
+        common = session.snapshot(**wanted)
+        print(len(common["tree"]) <= 100_000, common["truncated"])`);
+    expect(ran.err).toBe("");
+    const lines = ran.out.trim().split("\n");
+    expect(lines[0]).toMatch(/^True True 3000 \.\.\. \(answer cut at 500 tokens: \d+ of 3000 matching lines/);
+    expect(lines.slice(1)).toEqual(["True None", "True True", "True True"]);
+  }, 60_000);
+
+  test("fits a reply over MCP and the remote SDK", async () => {
+    const call = clients.mcp();
+    const { sessionId } = (await call("browser_open", { url: `${origin}/links`, allow: [origin] })).data;
+    const found = await call("browser_snapshot", { sessionId, search: "link number" });
+    expect(found.data).toMatchObject({ matchedLines: 9_000, truncated: true });
+    expect(found.page.length).toBeLessThanOrEqual(100_000);
+    expect(found.page).toContain("of 9000 matching lines");
+    const session = await clients.sdk("server").open({ allow: [origin] });
+    await session.goto(`${origin}/links`);
+    for (const pattern of ["link", /link number/]) {
+      const match = await session.searchSnapshot(pattern);
+      expect(match.matchedLines).toBeGreaterThan(0);
+      expect(match.truncated).toBe(true);
+      expect(match.matchText.length).toBeLessThanOrEqual(100_000);
+    }
+  }, 60_000);
+});
+
 describe("a slow page", () => {
+  test("a longer limit is kept: 40 seconds is enough for a 36 second page", async () => {
+    const ran = await clients.python(`
+with browser.open(allow=["${origin}"]) as session:
+    session.goto("${origin}/")
+    nav = session.goto("${origin}/s36", options={"timeoutMs": 40_000})
+    print(nav["receipt"]["outcome"], nav["status"], "Arrived late" in session.snapshot()["tree"])`);
+    expect(ran).toMatchObject({ code: 0, out: "ok 200 True\n" });
+  }, 60_000);
+
   test("20 seconds is enough on every client", async () => {
     const browse = clients.cli("slow");
     const url = `${origin}/s20`;
@@ -272,6 +339,31 @@ describe("dialogs", () => {
     }
   }, 60_000);
 });
+
+test("a dialog in another tab confirms nothing", async () => {
+  const session = await clients.sdk("local").open({ allow: [origin] });
+  await session.goto(`${origin}/busy`);
+  const [first] = await session.tabs();
+  await session.newTab(`${origin}/noisy`);
+  await session.switchTab(first?.targetId ?? "");
+  for (let i = 0; i < 6; i++) {
+    const receipt = await session.act({ op: "click", target: "button" });
+    expect(receipt.dialogs?.length).toBeGreaterThan(0);
+    expect(receipt.effect).not.toBe("confirmed");
+  }
+}, 60_000);
+
+test("keys real keyboards have are pressed", async () => {
+  keys = [];
+  const session = await clients.sdk("local").open({ allow: [origin] });
+  await session.goto(`${origin}/keys`);
+  for (const key of ["ContextMenu", "F13", "NumpadEnter", "Numpad5"])
+    expect((await session.act({ op: "press", key, target: "input" })).evidence.reason).not.toBe(
+      "unknown_key",
+    );
+  await until(() => keys.length === 4);
+  expect(keys.toSorted()).toEqual(["5", "ContextMenu", "Enter", "F13"]);
+}, 60_000);
 
 test("a key that does not exist is refused before anything is pressed", async () => {
   keys = [];
@@ -398,6 +490,25 @@ with browser.open(allow=[]) as session:
     );
     expect(go).toMatchObject({ code: 0, out: `c payload_too_large: ${reason} (HTTP 413)\n` });
   }, 60_000);
+
+  test("Python reports a connection lost mid-upload as a Belljar error", async () => {
+    const server = createServer((socket) => {
+      socket.on("error", () => {});
+      socket.once("data", () => setTimeout(() => socket.resetAndDestroy(), 50));
+    }).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+    const ran = await clients.python(`
+from belljar.transport import HttpClient
+import io
+size = 60 * 1024 * 1024
+try:
+    HttpClient("http://127.0.0.1:${port}").upload("/x", io.BytesIO(bytes(size)), size, bearer="t")
+except belljar.BelljarHttpError as error:
+    print(error.code, error.retryable)`);
+    server.close();
+    expect(ran).toMatchObject({ code: 0, out: "network_error True\n" });
+  }, 30_000);
 
   test("a download is saved under the name the page gave it, never over a file", async () => {
     const browse = clients.cli("files");

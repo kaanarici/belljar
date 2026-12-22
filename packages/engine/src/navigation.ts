@@ -70,6 +70,8 @@ export async function navigate(
     options.timeoutMs ?? DEFAULT_NAVIGATION_TIMEOUT_MS,
     Math.max(1, ctx.deadlineMs - Date.now()),
   );
+  // The site gets as long as the navigation does, so a late answer is never replaced by a gateway error.
+  if (options.timeoutMs !== undefined) ctx.broker.waitForSite(timeoutMs + 5_000);
   const waitUntil = options.waitUntil ?? "load";
   const eventName =
     waitUntil === "domcontentloaded"

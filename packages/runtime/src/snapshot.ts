@@ -4,6 +4,7 @@ import {
   type BrowserControl,
   DEFAULT_SNAPSHOT_NODES,
   isPageCutNotice,
+  MAX_SEARCH_ANSWER_TOKENS,
   MAX_SNAPSHOT_NODES,
   type PageSnapshot,
   pageCutNotice,
@@ -288,7 +289,15 @@ export async function captureSnapshot(
   /** An owner walk already run in another eval (stamped with this tracker's next id). */
   prefetched?: { raw: RawSnapshotResult; ms: number },
 ): Promise<PageSnapshot> {
-  const options = { ...requested, maxNodes: snapshotNodeLimit(requested) };
+  const { query, maxNodes, budgetTokens } = requested;
+  // A common word can match most of a long page, so its answer has a ceiling.
+  const ceiling = query?.trim() && maxNodes === undefined ? MAX_SEARCH_ANSWER_TOKENS : undefined;
+  const budget = budgetTokens ?? ceiling;
+  const options = {
+    ...requested,
+    maxNodes: snapshotNodeLimit(requested),
+    ...(budget !== undefined ? { budgetTokens: budget } : {}),
+  };
   if (options.budgetTokens !== undefined) SnapshotBudget.assertSnapshotBudget(options.budgetTokens);
   const startedPerf = performance.now();
   const capturedAtMs = Date.now();
@@ -326,6 +335,8 @@ export function formatSnapshotTree(snapshot: PageSnapshot, budgetTokens?: number
 
 export interface SnapshotSearchOptions {
   contextLines?: number;
+  /** Longest answer in tokens (default and most: 25,000). The whole text is searched either way. */
+  budgetTokens?: number;
 }
 
 export interface SnapshotSearchResult {
@@ -348,41 +359,65 @@ function snapshotLineMatcher(pattern: string | RegExp): (line: string) => boolea
   return (line) => line.toLowerCase().includes(needle);
 }
 
-/** Keeps matching lines, ±contextLines around them, and every indentation ancestor; `...` marks gaps. */
+/**
+ * Keeps matching lines, ±contextLines around them, and every indentation ancestor; `...` marks gaps. An
+ * answer that does not fit its budget keeps the first matches and says how many there are.
+ */
 export function scanSnapshot(
   snapshotText: string,
   pattern: string | RegExp,
   options: SnapshotSearchOptions = {},
 ): SnapshotSearchResult {
+  const budget = Math.min(options.budgetTokens ?? MAX_SEARCH_ANSWER_TOKENS, MAX_SEARCH_ANSWER_TOKENS);
+  SnapshotBudget.assertSnapshotBudget(budget);
   const matches = snapshotLineMatcher(pattern);
   const context = Math.min(20, Math.max(0, Math.floor(options.contextLines ?? 3)));
   const lines = snapshotText.split("\n");
   // The cut notice is not page text: it is never a match, and it ends every result of a cut page.
   const notice = isPageCutNotice(lines.at(-1)) ? lines.pop() : undefined;
-  const truncated = notice !== undefined;
   const { parentOf } = treeLayout(lines);
   const keep = new Set<number>();
-  let matchedLines = 0;
+  const matched = new Set<number>();
   for (const [i, line] of lines.entries()) {
     if (!matches(line)) continue;
-    matchedLines++;
+    matched.add(i);
     for (let j = Math.max(0, i - context); j <= Math.min(lines.length - 1, i + context); j++) {
       keepBranch(keep, parentOf, j);
     }
   }
+  const matchedLines = matched.size;
+  const totalLines = lines.length;
   if (matchedLines === 0)
-    return { matchText: notice ?? "", totalLines: lines.length, matchedLines, truncated };
+    return { matchText: notice ?? "", totalLines, matchedLines, truncated: notice !== undefined };
 
+  const cutNotice = (shown: number) =>
+    `... (answer cut at ${budget} tokens: ${shown} of ${matchedLines} matching lines; search for something rarer)`;
+  const order = [...keep].sort((a, b) => a - b);
+  const whole = order.reduce((sum, i) => sum + (lines[i]?.length ?? 0) + 5, notice?.length ?? 0);
+  const fits = whole <= budget * 4;
+  let left = fits ? whole : budget * 4 - cutNotice(matchedLines).length - (notice ? notice.length + 1 : 0);
+  let shown = 0;
   const out: string[] = [];
   let prev = -1;
-  for (const i of [...keep].sort((a, b) => a - b)) {
+  for (const i of order) {
+    const line = lines[i] ?? "";
+    // Room for a gap marker and the line breaks.
+    left -= line.length + 5;
+    if (left < 0) break;
     if (i > prev + 1) out.push("...");
-    out.push(lines[i] ?? "");
+    out.push(line);
+    if (matched.has(i)) shown++;
     prev = i;
   }
-  if (prev < lines.length - 1) out.push("...");
+  if (!fits) out.push(cutNotice(shown));
+  else if (prev < lines.length - 1) out.push("...");
   if (notice) out.push(notice);
-  return { matchText: out.join("\n"), totalLines: lines.length, matchedLines, truncated };
+  return {
+    matchText: out.join("\n"),
+    totalLines,
+    matchedLines,
+    truncated: !fits || notice !== undefined,
+  };
 }
 
 export function searchSnapshot(

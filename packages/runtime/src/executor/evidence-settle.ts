@@ -67,11 +67,13 @@ function knownNoopOutcome(ctx: UnannotatedCtx, post: Settle.PostActionReadback):
 }
 
 /**
- * A dialog raised by the input's own handlers; one the page was going to raise anyway falls outside them.
- * The handlers must still run after the answer was sent: a dialog that was due opens as they finish.
+ * A dialog raised by this action's own handlers. Only its tab counts: that tab runs one thing at a time, so
+ * while the handlers run nothing else in it can raise one (Chrome lets no cross-origin frame raise any). The
+ * handlers must still run after the answer was sent: a dialog that was due opens as they finish.
  */
 function raisedDialog({ window }: UnannotatedCtx, post: Settle.PostActionReadback): boolean {
-  const dialogs = window.control.dialogEvents?.() ?? [];
+  if (window.tab === undefined) return false;
+  const dialogs = window.control.dialogEvents?.(window.tab) ?? [];
   return (post.inputWindows ?? []).some(([start, end]) =>
     dialogs.some((d) => d.openedAtMs >= start && d.timestampMs < end),
   );

@@ -69,3 +69,32 @@ test("saveAtomically publishes the complete content despite short writes", async
   expect(readFileSync(dest, "utf8")).toBe("abcdefg");
   expect(readdirSync(join(dir, "nested"))).toEqual(["file.txt"]);
 });
+
+test("a name as long as a filesystem allows is saved", async () => {
+  const dest = join(dir, `${"n".repeat(236)}.csv`);
+  await saveAtomically(dest, chunks("abc"), 1024, { exclusive: true });
+  expect(readFileSync(dest, "utf8")).toBe("abc");
+});
+
+// exFAT, the usual format of a shared USB drive, has no hard links.
+test.if(process.platform === "darwin")(
+  "an exFAT drive gets the file, and keeps one that is there",
+  async () => {
+    const image = join(dir, "usb.dmg");
+    const mount = join(dir, "usb");
+    const hdiutil = (...args: string[]) => expect(Bun.spawnSync(["hdiutil", ...args]).exitCode).toBe(0);
+    hdiutil("create", "-size", "8m", "-fs", "ExFAT", "-volname", "BJTEST", image);
+    hdiutil("attach", image, "-nobrowse", "-mountpoint", mount);
+    try {
+      const dest = join(mount, "report.csv");
+      await saveAtomically(dest, chunks("mine"), 1024, { exclusive: true });
+      const again = saveAtomically(dest, chunks("other"), 1024, { exclusive: true });
+      await expect(again).rejects.toMatchObject({ code: "EEXIST" });
+      expect(readFileSync(dest, "utf8")).toBe("mine");
+      expect(readdirSync(mount).filter((name) => name.endsWith(".partial"))).toEqual([]);
+    } finally {
+      hdiutil("detach", mount, "-force");
+    }
+  },
+  60_000,
+);

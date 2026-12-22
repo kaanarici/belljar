@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import { linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { downloadSaveName, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
+import { downloadSaveName, placeWithoutReplacing, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
 import type { BrowserSession } from "@belljar/sdk";
 import { bool, readOnly, sessionSchema } from "./mcp-actions.ts";
 import type { SessionRegistry } from "./mcp-registry.ts";
@@ -75,7 +75,7 @@ async function saveDownload(session: BrowserSession, root: string, filename: str
   try {
     const file = await session.downloadFile(filename, join(stage, "file"));
     try {
-      linkSync(join(stage, "file"), path);
+      placeWithoutReplacing(join(stage, "file"), path);
     } catch (error) {
       rethrowExists(error);
     }

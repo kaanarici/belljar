@@ -73,6 +73,9 @@ export type CatalogErrorCode = keyof typeof CATALOG_ERRORS;
 export const DEFAULT_SNAPSHOT_NODES = 500;
 export const MAX_SNAPSHOT_NODES = 10_000;
 
+/** The longest answer to a `search` or `query`, unless the caller asked for less. */
+export const MAX_SEARCH_ANSWER_TOKENS = 25_000;
+
 /** Last line of a tree that stops before the end of the page. */
 export const pageCutNotice = (maxNodes: number): string =>
   maxNodes < MAX_SNAPSHOT_NODES
@@ -299,7 +302,7 @@ export interface SnapshotSearchMatchWire {
   readonly matchText: string;
   readonly totalLines: number;
   readonly matchedLines: number;
-  /** The page went on past the node limit, so a missing match may still be on it. */
+  /** The page went on past the node limit, or not every match fits the answer; the last line says which. */
   readonly truncated: boolean;
 }
 

@@ -57,7 +57,7 @@ function toSnapshotOptions(args: SnapshotCatalogInput, signal?: AbortSignal): Sn
     ...(diff !== undefined ? { diff } : {}),
     ...(args.query !== undefined ? { query: args.query } : {}),
     ...(args.resetDiff !== undefined ? { resetDiff: args.resetDiff } : {}),
-    // A search looks through the whole page; a budget would hide lines from it.
+    // A search looks through the whole page; its budget limits the answer instead.
     ...(args.budgetTokens !== undefined && !searching ? { budgetTokens: args.budgetTokens } : {}),
     ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
     ...(signal ? { signal } : {}),
@@ -78,6 +78,7 @@ export const runtimeCatalogHandlers = {
       args.search !== undefined
         ? scanSnapshot(snap.tree, args.search, {
             ...(args.contextLines !== undefined ? { contextLines: args.contextLines } : {}),
+            ...(args.budgetTokens !== undefined ? { budgetTokens: args.budgetTokens } : {}),
           })
         : undefined;
     const provenance = args.includeProvenance === true ? buildProvenance(snap) : undefined;
@@ -87,6 +88,7 @@ export const runtimeCatalogHandlers = {
       ...(searchMatch
         ? {
             searchMatch,
+            ...(searchMatch.truncated ? { truncated: true } : {}),
             tree: searchMatch.matchText,
             nodes: visibleNodes(searchMatch.matchText.split("\n"), snap.nodes),
           }

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
@@ -59,6 +60,12 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
             retryable=False,
             reason=f"redirect_to_{newurl}",
         )
+
+
+def _connection_lost(exc: Exception) -> BelljarHttpError:
+    return BelljarHttpError(
+        status=0, code="network_error", retryable=True, reason=f"connection lost: {exc or type(exc).__name__}"
+    )
 
 
 class _EarlyReply:
@@ -235,12 +242,20 @@ class HttpClient:
                 retryable=True,
                 reason=str(exc.reason),
             ) from None
+        except (ConnectionError, http.client.HTTPException) as exc:
+            raise _connection_lost(exc) from None
 
     def download(self, path: str, out: BinaryIO, *, bearer: str) -> None:
         with self._open("GET", path, None, {"authorization": f"Bearer {bearer}"}, 60.0) as res:
             expected = res.headers.get("content-length")
             received = 0
-            while chunk := res.read(1024 * 1024):
+            while True:
+                try:
+                    chunk = res.read(1024 * 1024)
+                except (ConnectionError, http.client.HTTPException) as exc:
+                    raise _connection_lost(exc) from None
+                if not chunk:
+                    break
                 out.write(chunk)
                 received += len(chunk)
             if expected is not None and received != int(expected):

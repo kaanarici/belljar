@@ -46,10 +46,40 @@ const NAMED_KEYS: Record<string, KeyDescriptor> = {
   MetaRight: { key: "Meta", code: "MetaRight", keyCode: 92, shift: false },
   CapsLock: { key: "CapsLock", code: "CapsLock", keyCode: 20, shift: false },
 };
-for (let n = 1; n <= 12; n++) {
+for (let n = 1; n <= 24; n++) {
   const key = `F${n}`;
   NAMED_KEYS[key] = { key, code: key, keyCode: 111 + n, shift: false };
 }
+
+for (const [name, keyCode] of [
+  ["Pause", 19],
+  ["PrintScreen", 44],
+  ["ContextMenu", 93],
+  ["NumLock", 144],
+  ["ScrollLock", 145],
+  ["BrowserBack", 166],
+  ["BrowserForward", 167],
+  ["AudioVolumeMute", 173],
+  ["AudioVolumeDown", 174],
+  ["AudioVolumeUp", 175],
+  ["MediaTrackNext", 176],
+  ["MediaTrackPrevious", 177],
+  ["MediaStop", 178],
+  ["MediaPlayPause", 179],
+] as const) {
+  NAMED_KEYS[name] = { key: name, code: name, keyCode, shift: false };
+}
+for (const [name, text, keyCode] of [
+  ...Array.from({ length: 10 }, (_, n) => [`Numpad${n}`, String(n), 96 + n] as const),
+  ["NumpadMultiply", "*", 106],
+  ["NumpadAdd", "+", 107],
+  ["NumpadSubtract", "-", 109],
+  ["NumpadDecimal", ".", 110],
+  ["NumpadDivide", "/", 111],
+] as const) {
+  NAMED_KEYS[name] = { key: text, code: name, keyCode, shift: false, text, unmodifiedText: text };
+}
+NAMED_KEYS.NumpadEnter = { ...(NAMED_KEYS.Enter as KeyDescriptor), code: "NumpadEnter" };
 
 const US_QWERTY_CHARS: Record<string, KeyDescriptor> = {};
 

@@ -90,7 +90,8 @@ function extendForReview(ctx: Lease.LeaseContext, managed: Lease.ManagedLease, u
       maxTtlMs,
     );
   } catch (error) {
-    if (error instanceof ReviewTooLongError) throw new DaemonHttpError(400, "bad_request", error.reason);
+    if (error instanceof ReviewTooLongError)
+      throw new DaemonHttpError(400, "bad_request", error.reason, undefined, undefined, error.message);
     throw error;
   }
   if (deadlineMs === undefined) return;

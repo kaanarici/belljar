@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, randomUUID } from "node:crypto";
 import {
+  constants,
+  copyFileSync,
   createReadStream,
   linkSync,
   lstatSync,
@@ -97,21 +99,31 @@ async function writeFully(file: FileHandle, chunk: Uint8Array): Promise<void> {
   }
 }
 
-/**
- * Streams `source` to a private `.partial` beside `destPath`, then moves it into place. With `exclusive`, the
- * move is `link` + `unlink`, which fails with `EEXIST` instead of replacing a file created in the meantime.
- */
+/** Puts a finished file at `destPath`, failing with `EEXIST` instead of replacing one that is there. */
+export function placeWithoutReplacing(source: string, destPath: string): void {
+  try {
+    linkSync(source, destPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+    // exFAT and some network drives have no hard links.
+    copyFileSync(source, destPath, constants.COPYFILE_EXCL);
+  }
+}
+
+/** Streams `source` to a private `.partial` beside `destPath`, then moves it into place. */
 export async function saveAtomically(
   destPath: string,
   source: AsyncIterable<Uint8Array> | Uint8Array,
   maxBytes: number,
+  /** `exclusive` fails with `EEXIST` instead of replacing a file. */
   options: { exclusive?: boolean } = {},
 ): Promise<WrittenFile> {
   mkdirSync(dirname(destPath), { recursive: true });
-  const partial = `${destPath}.${randomUUID()}.partial`;
+  // Not named after the file: a long name plus a suffix is more than a filesystem takes.
+  const partial = join(dirname(destPath), `.${randomUUID()}.partial`);
   const written = await writePrivateFile(partial, source, maxBytes);
   try {
-    if (options.exclusive) linkSync(partial, destPath);
+    if (options.exclusive) placeWithoutReplacing(partial, destPath);
     else renameSync(partial, destPath);
   } finally {
     rmSync(partial, { force: true });

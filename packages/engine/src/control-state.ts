@@ -130,7 +130,7 @@ export class ControlState {
   readonly networkEnabled = new Set<string>();
   readonly onExfilAttempt?: (event: Contracts.ExfilAttemptEvent) => void;
   dialogPolicy: Contracts.JavaScriptDialogPolicy;
-  readonly dialogEvents: Contracts.JavaScriptDialogEvent[] = [];
+  readonly dialogEvents: (Contracts.JavaScriptDialogEvent & { tab: string })[] = [];
   /** Cross-origin frames: OOPIFs keyed by CDP session id, in-process frames by `sessionId::frameId`. */
   readonly frames = new Map<string, FrameRecord>();
   nextFrameIndex = 1;

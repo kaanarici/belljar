@@ -96,6 +96,7 @@ function mapWireErrorToDomain(
     status,
     code,
     ...(reason ? { reason } : {}),
+    ...(body?.error?.message ? { message: body.error.message } : {}),
     ...(body?.error?.retryable !== undefined ? { retryable: body.error.retryable } : {}),
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(body?.error?.requestId ? { requestId: body.error.requestId } : {}),

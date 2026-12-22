@@ -251,8 +251,8 @@ export interface BrowserControl {
   getLastMainDocumentHeaders?(): Record<string, string> | undefined;
   flightTrace(): FlightTrace;
   close(): Promise<void>;
-  /** Native JS dialogs answered so far on any lease tab, oldest first (bounded). */
-  dialogEvents?(): JavaScriptDialogEvent[];
+  /** Native JS dialogs answered so far, oldest first (bounded): of every tab, or of one tab's CDP session. */
+  dialogEvents?(tab?: string): JavaScriptDialogEvent[];
   setDialogPolicy?(policy: JavaScriptDialogPolicy): void;
   /** Cross-origin (out-of-process) iframes attached under the lease's tabs. */
   listFrameTargets?(): Promise<FrameTargetInfo[]>;
