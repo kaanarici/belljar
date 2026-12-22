@@ -49,7 +49,8 @@ const HELP = [
   "      [--workspace ID]               Stage a persistent workspace's files where upload steps can read them",
   "      [--extension-id ID]...         Load an uploaded confined MV3 extension (repeatable, max 8; see belljar extension)",
   "  goto <url>                         Navigate the open session",
-  "  snapshot [--diff] [--query TEXT] [--interactive] [--max-nodes N] [--read-only]  Show bounded page tree",
+  "  snapshot [--diff] [--search TEXT] [--query TEXT] [--interactive] [--max-nodes N] [--max-text-length N] [--read-only]",
+  "                                     Show the page as text with @eN refs (--diff: only what changed)",
   "  watch [--after N] [--limit N] [--wait-ms MS] [--query TEXT] [--interactive]     Read changed events from cursor",
   "  click <target>                     Click an @eN ref or CSS selector",
   "  hover <target>                     Hover a target",
@@ -265,10 +266,14 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
       };
     },
   },
-  snapshot: reading("snapshot", snapshotInput, async (session, args) => {
-    const { value: snapshot } = await session.call("snapshot", args);
-    return { payload: { snapshot }, text: snapshot.searchMatch?.matchText ?? snapshot.tree };
-  }),
+  snapshot: reading(
+    "snapshot",
+    snapshotInput,
+    async (session, { diffOnly = false, diff = diffOnly, ...args }) => {
+      const { value: snapshot } = await session.call("snapshot", { ...args, diff });
+      return { payload: { snapshot }, text: snapshot.searchMatch?.matchText ?? snapshot.tree };
+    },
+  ),
   watch: reading("watch", watchInput, async (session, args) => {
     const { value: watch } = await session.call("watch", args);
     const { cursor, events, reset, resetReason = "cursor_reset" } = watch;

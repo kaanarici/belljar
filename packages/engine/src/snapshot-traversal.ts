@@ -1,20 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-export const ELEMENT_GEOMETRY_AND_TEXT = `  const directText = (el) => {
-    let out = "";
-    const children = __pChildNodes(el);
-    for (let i = 0; i < children.length; i++) {
-      const child = children[i];
-      const nt = __belljarP.nodeType ? __belljarP.nodeType.call(child) : child.nodeType;
-      if (nt === 3) {
-        const nv = __belljarP.nodeValue ? __belljarP.nodeValue.call(child) : child.nodeValue;
-        if (nv) out += " " + nv;
-      }
-    }
-    return __pClean(out, MAX_PROSE);
-  };
-
-  const computeRect = (el, offsetX, offsetY) => {
-    const r = __pRect(el);
+export const ELEMENT_GEOMETRY = `  const computeRect = (el, offsetX, offsetY, r = __pRect(el)) => {
     return {
       x: Math.round(r.left + offsetX),
       y: Math.round(r.top + offsetY),
@@ -135,46 +120,36 @@ export const FORM_TOOL_DISCOVERY = `  const extractFormWebMcpTool = (formEl) => 
   };`;
 
 export const FRAME_TRAVERSAL = `      if (tagUpper === "IFRAME" || tagUpper === "FRAME") {
-        visited++;
+        endLine();
+        if (!take()) return leaveOut(el);
         const frameLabel = __pClean(
           __pAttr(el, "title") || __pAttr(el, "name") || __pId(el) || __pAttr(el, "src") || "frame",
           MAX_TEXT,
         );
-        lines.push(indent + "iframe[" + frameLabel + "]");
+        lines.push({ depth, head: "iframe", name: frameLabel });
         const doc = __pIframeDoc(el);
         const body = doc ? (__belljarP.docBody ? __belljarP.docBody.call(doc) : doc.body) : null;
+        const fr = __pRect(el);
         if (body) {
-          const fr = __pRect(el);
-          const bodyHidden = __pHiddenFrom(body);
-          if (INCLUDE_TEXT && !bodyHidden && visited < MAX_NODES) {
-            const own = directText(body);
-            if (own) {
-              visited++;
-              lines.push("  ".repeat(Math.min(depth + 1, 10)) + 'text "' + own + '"');
-            }
-          }
           walk(
             body,
             depth + 1,
-            shadowDepth,
-            framePath.concat(frameLabel),
-            frameChain.concat(el),
-            offsetX + fr.left,
-            offsetY + fr.top,
-            bodyHidden,
+            { framePath: framePath.concat(frameLabel), frameChain: frameChain.concat(el), offsetX: offsetX + fr.left, offsetY: offsetY + fr.top },
+            __pHiddenFrom(body),
+            __pStyle(body),
           );
+          endLine();
         } else {
-          lines.push(indent + "  [cross-origin]");
-          const rect = computeRect(el, offsetX, offsetY);
-          const fr = __pRect(el);
           let cs = null;
           try { cs = __belljarP.getComputedStyle ? __belljarP.getComputedStyle.call(globalThis, el) : null; } catch {}
           const padLeft = cs ? Number.parseFloat(cs.paddingLeft) || 0 : 0;
           const padTop = cs ? Number.parseFloat(cs.paddingTop) || 0 : 0;
+          const at = { depth: depth + 1, head: "[cross-origin]" };
+          lines.push(at);
           crossOriginFrames.push({
-            line: lines.length - 1,
+            line: at,
             depth: depth + 1,
-            rect,
+            rect: computeRect(el, offsetX, offsetY),
             content: {
               x: fr.left + offsetX + (el.clientLeft || 0) + padLeft,
               y: fr.top + offsetY + (el.clientTop || 0) + padTop,
@@ -182,15 +157,17 @@ export const FRAME_TRAVERSAL = `      if (tagUpper === "IFRAME" || tagUpper === 
             framePath: framePath.concat(frameLabel),
           });
         }
-        continue;
+        return;
       }`;
 
-export const INTERACTIVE_REF = `      if (interactive) {
-        // Same verdict as __pStrictlyVisible(el): ancestors and self came down the walk, only the box is left.
-        if (hidden) continue;
-        const box = __pRect(el);
-        if (!(box.width > 0 && box.height > 0)) continue;
-        visited++;
+export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tagUpper);
+      // Same verdict as __pStrictlyVisible(el): ancestors and self came down the walk, only the box is left.
+      const box = interactive && !hidden ? __pRect(el) : null;
+      if (interactive && !(box?.width > 0 && box.height > 0)) {
+        // Nobody can use it, but what it says may still be there to read.
+        if (isField || isClear) return;
+      } else if (interactive) {
+        if (!take()) return leaveOut(el);
         const prevMeta = el[SLOT.refSymbol];
         let ref = "";
         if (
@@ -211,6 +188,9 @@ export const INTERACTIVE_REF = `      if (interactive) {
         usedRefs.add(ref);
         interactiveCount++;
         const name = __pLabelFor(el, MAX_TEXT);
+        const given = isField ? name : __pGivenName(el, MAX_TEXT);
+        const words = isField ? "" : wordsOn(el, tagUpper).replace(/\\s+/g, " ").trim();
+        const isWord = /[\\p{L}\\p{N}]/u.test(words);
         const baseSig = role + "::" + name;
         const nth = sigCounts.get(baseSig) || 0;
         sigCounts.set(baseSig, nth + 1);
@@ -227,7 +207,7 @@ export const INTERACTIVE_REF = `      if (interactive) {
           compatScopeCounts.set(compatScopeKey, (compatScopeCounts.get(compatScopeKey) || 0) + 1);
         }
 
-        const rect = computeRect(el, offsetX, offsetY);
+        const rect = computeRect(el, offsetX, offsetY, box);
         refs.set(ref, {
           el,
           frameChain,
@@ -259,7 +239,8 @@ export const INTERACTIVE_REF = `      if (interactive) {
           signature,
           rect,
         };
-        if (name) node.name = name;
+        node.name = given || (isWord && __pClean(words, MAX_TEXT)) || name || undefined;
+        const shadowDepth = __pShadowDepth(el);
         if (shadowDepth > 0) node.shadowDepth = shadowDepth;
         if (framePath.length > 0) node.framePath = framePath;
         if (tag === "input" || tag === "textarea" || tag === "select") {
@@ -287,26 +268,34 @@ export const INTERACTIVE_REF = `      if (interactive) {
         }
         nodes[ref] = node;
 
-        const attrs = [];
-        if (node.value) attrs.push('val="' + node.value + '"');
-        if (node.checked !== undefined) attrs.push("checked=" + node.checked);
-        if (node.disabled) attrs.push("disabled");
-        if (node.href) attrs.push("href=" + __pClean(node.href, MAX_TEXT));
-        const suffix = attrs.length > 0 ? " [" + attrs.join(" ") + "]" : "";
-        lines.push(indent + role + " " + ref + (name ? ' "' + name + '"' : "") + suffix);
-
-        const sr = __pShadow(el);
-        if (sr) {
-          lines.push(indent + "  shadow[" + tag + "]");
-          walk(sr, depth + 2, shadowDepth + 1, framePath, frameChain, offsetX, offsetY, hidden);
-        }
-        const isLeafInteractive =
+        const states = [];
+        if (node.checked !== undefined) states.push("checked=" + node.checked);
+        if (node.disabled) states.push("disabled");
+        const control = {
+          role,
+          ref,
+          words: isWord ? words : node.name || words,
+          label: isWord && given && given !== __pClean(words, MAX_TEXT) ? given : "",
+          ...(node.value ? { value: node.value } : {}),
+          states,
+          address: node.href ? addressOf(el) : "",
+        };
+        const isLeaf =
           __BELLJAR_INTERACTIVE_TAGS.has(tagUpper) ||
           (role !== "listbox" && role !== "combobox" && __BELLJAR_INTERACTIVE_ROLES.has(role));
-        if (!isLeafInteractive && __pChildren(el).length > 0) {
-          walk(el, depth + 1, shadowDepth, framePath, frameChain, offsetX, offsetY, hidden);
+        if (isLeaf) {
+          if (!isInLine && !solid) endLine();
+          add(control, depth);
+          if (!isInLine && !solid) endLine();
+        } else {
+          // What it says is below, with the controls in it.
+          const { words: said } = control;
+          if (INCLUDE_TEXT) control.words = given;
+          control.label = "";
+          const hasMore = around({ depth, control }, () => walk(el, depth + 1, place, hidden, style));
+          if (!hasMore) control.words = said;
         }
-        continue;
+        return;
       }`;
 
 export const MODEL_CONTEXT_TOOLS = `  // Passive WebMCP inspection of native document.modelContext / navigator.modelContext (zero writes/globals).

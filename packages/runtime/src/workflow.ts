@@ -10,6 +10,7 @@ import {
   type JsonSchemaSummary,
   type ObservedActionRequest,
   type PageSnapshot,
+  type SnapshotOptions,
 } from "@belljar/contracts";
 import { isQuery } from "./executor/place.ts";
 import { inferJsonSchema, jsonDifferences } from "./json-schema.ts";
@@ -148,7 +149,7 @@ export interface CompiledWorkflowSession {
     readonly value?: unknown;
     readonly error?: string;
   }>;
-  snapshot(): Promise<Pick<PageSnapshot, "snapshotId" | "findAll">>;
+  snapshot(options?: SnapshotOptions): Promise<Pick<PageSnapshot, "snapshotId" | "findAll">>;
   cookieHeader?(url: string): Promise<string | undefined>;
 }
 
@@ -449,6 +450,9 @@ async function replayHttp(
   return { kind: "http_replay", seq: step.seq, ...reply };
 }
 
+/** The caller does not get to see these pages, so no later one is told as a difference to them. */
+const UNSEEN = { diff: false, resetDiff: true };
+
 async function replayAction(
   { seq, step, targetDescriptor, expectedUrlAfter, expectedRequest: expected }: StepOf<"browser_action">,
   session: CompiledWorkflowSession,
@@ -458,14 +462,14 @@ async function replayAction(
   let action = step;
   const target = "target" in step ? step.target : undefined;
   if (targetDescriptor) {
-    const page = await session.snapshot();
+    const page = await session.snapshot(UNSEEN);
     const { role, name = "" } = targetDescriptor;
     // "Delete" must not find "Delete all".
     const [hit, ...others] = page.findAll({ role, name, exact: true, caseSensitive: true });
     const matches = hit ? 1 + others.length : 0;
     if (!hit || others.length) throw fail({ kind: "target_drift", descriptor: targetDescriptor, matches });
     action = { ...step, target: hit.ref, snapshotId: page.snapshotId } as ActionStep;
-  } else if (target && isQuery(target)) await session.snapshot();
+  } else if (target && isQuery(target)) await session.snapshot(UNSEEN);
   const receipt = await session.act(action, { signal }).catch((error: Error & { reason?: unknown }) => {
     if (typeof error.reason !== "string") throw error;
     throw fail({ kind: "action_refused", reason: error.reason, detail: error.message });

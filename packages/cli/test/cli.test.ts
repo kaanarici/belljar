@@ -213,8 +213,10 @@ describe("sessions on the CLI's own daemon", () => {
     expect(controls.tree).toContain(`button ${ref} "Press me"`);
     expect(controls.tree).not.toContain("idle");
     const { snapshot: found } = await v("snapshot", "--query", "Press me");
-    expect(Object.keys(found.nodes)).toEqual([ref]);
-    expect(found.tree).not.toContain("Query");
+    // With the control that is next to it on the same line.
+    expect(Object.keys(found.nodes)).toEqual([ref, "@e2"]);
+    expect(found.tree.split("\n")).toHaveLength(2);
+    expect(found.tree).not.toContain("idle");
 
     const piped = await browse(["fill", "#q", "--stdin", "--session", "v", "--json"], "TOP_SECRET\n");
     expect([piped.code, `${piped.stdout}${piped.stderr}`.includes("TOP_SECRET")]).toEqual([0, false]);
