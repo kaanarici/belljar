@@ -2,20 +2,23 @@
 // Measures an installed router and daemon from the outside: jobs that really submit, at rising concurrency,
 // then with the router and the browser host killed mid-work. The receiving site keeps the count, so a job
 // only passes when its submission arrived exactly once. Run on a host set up by deploy/install.sh:
-//   BELLJAR_API_KEY=... bun check.ts [--out report.json]
+//   BELLJAR_API_KEY=... bun check.ts --site-ip 1.2.3.4 [--out report.json]
+// Routed sessions never reach the host itself, so the site needs a public-looking address bound on it.
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { createBrowser } from "@belljar/sdk";
 
-const { values } = parseArgs({ options: { out: { type: "string" }, endpoint: { type: "string" } } });
+const { values } = parseArgs({
+  options: { out: { type: "string" }, endpoint: { type: "string" }, "site-ip": { type: "string" } },
+});
 const endpoint = values.endpoint ?? "http://127.0.0.1:8780";
 const apiKey = process.env.BELLJAR_API_KEY ?? "";
 const JOB_TIMEOUT_MS = 90_000;
 
 const received = new Map<string, number>();
 const site = Bun.serve({
-  hostname: "127.0.0.1",
+  hostname: values["site-ip"] ?? "127.0.0.1",
   port: 0,
   async fetch(req) {
     const url = new URL(req.url);
@@ -61,7 +64,6 @@ async function runJob(phase: string, onOpen?: () => void | Promise<void>): Promi
   const work = async () => {
     const session = await browser.open({
       allow: [origin],
-      egressPolicy: { allowLoopbackOrigins: [origin] },
       ttlMs: JOB_TIMEOUT_MS,
     });
     openMs = since();

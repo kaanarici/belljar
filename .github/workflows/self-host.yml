@@ -46,14 +46,12 @@ jobs:
 
       - name: Load and recovery
         run: |
-          # The check's receiving site is on this host; production installs leave loopback closed.
-          echo BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS=1 | sudo tee -a /etc/belljar/daemon.env >/dev/null
-          sudo systemctl restart belljar-daemon
-          timeout 30 sh -c "until curl -fsS http://127.0.0.1:8790/readyz; do sleep 0.2; done"
+          # Bound only on this throwaway host, so nothing leaves it.
+          sudo ip addr add 1.2.3.4/32 dev lo
           BELLJAR_API_KEY="$(sudo cut -d: -f3 /etc/belljar/fleet-api-keys.txt)"
           echo "::add-mask::$BELLJAR_API_KEY"
           export BELLJAR_API_KEY
-          cd ~/app && bun check.ts --out report.json
+          cd ~/app && bun check.ts --site-ip 1.2.3.4 --out report.json
           { echo '```json'; cat report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Service logs
