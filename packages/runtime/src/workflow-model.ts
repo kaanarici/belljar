@@ -194,14 +194,14 @@ export class TraceCompileError extends BelljarError {
   }
 }
 
-/** A recording that begins on an open page never says which one, so its first step finds nothing elsewhere. */
+/** A recording that begins on an open page never says which one, so its first step may be on the wrong one. */
 function noStartPage(drift: CompiledWorkflowDrift): string {
   const lost =
     drift.kind === "target_drift"
       ? drift.matches === 0
       : drift.kind === "action_refused" && drift.reason === "target_not_found";
   if (drift.stepIndex !== 0 || drift.step.kind !== "browser_action" || !lost) return "";
-  return ". The recording starts without a page load: open that page first, or start recording before the first goto";
+  return ". The recording has no page load before this step: if its page is not open, open it first, or start recording before the first goto";
 }
 
 export class CompiledWorkflowDriftError extends BelljarError {
