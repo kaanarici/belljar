@@ -123,8 +123,8 @@ test("real Chrome opens a public http site, and follows it to its own https addr
     caBundlePem: readFileSync(file("ca.pem"), "utf8"),
     upstreamProxy: { url: `http://127.0.0.1:${portOf(internet)}`, tier: "isp" },
   });
-  const visit = async (allow: string[], url: string) => {
-    const session = await browser.open({ allow });
+  const visit = async (allow: string[], url: string, followOffsiteRedirects?: boolean) => {
+    const session = await browser.open({ allow, egressPolicy: { followOffsiteRedirects } });
     seen.length = 0;
     try {
       return await session.goto(url).then(
@@ -170,7 +170,7 @@ test("real Chrome opens a public http site, and follows it to its own https addr
       [[SITE, SECURE], `${SECURE}/to-http`, "offsite_redirect_blocked", "https /to-http"],
     ];
     for (const [allow, url, reason, ...asked] of cases) {
-      const said = await visit(allow, url);
+      const said = await visit(allow, url, reason === "offsite_redirect_blocked" ? false : undefined);
       expect(said).toStartWith("EgressRefusedError: ");
       expect(said).toContain(reason);
       expect(seen).toEqual(asked);

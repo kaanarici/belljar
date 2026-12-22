@@ -184,7 +184,10 @@ export class BrowserSession {
     return this.#actions.hookRegistrations;
   }
 
-  /** Resolves once every `use({ onRequest })` is armed in the engine; rejects if one could not be. */
+  /**
+   * Resolves once every `use({ onRequest })` is armed in the engine; rejects if one could not be. A request already on
+   * its way by then, and the address it is redirected to, don't reach the hook: add hooks before opening the page.
+   */
   whenHooksReady(): Promise<void> {
     return this.#actions.whenHooksReady();
   }

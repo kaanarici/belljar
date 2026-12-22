@@ -183,8 +183,11 @@ test("a filter runs once for each request, those of dedicated workers included",
     const asked: string[] = [];
     // Not Chrome's own for the page's icon.
     session.use({
-      onRequest: ({ url }) => {
-        if (url.startsWith(other)) asked.push(new URL(url).pathname);
+      onRequest: (ctx) => {
+        if (!ctx.url.startsWith(other)) return undefined;
+        asked.push(new URL(ctx.url).pathname);
+        // Chrome sends it without the spaces around it.
+        return ctx.setHeaders({ "x-mark": " a  b " });
       },
     });
     await session.whenHooksReady();

@@ -8,6 +8,7 @@ function makeNavigationState(params: {
   receiptsAfterDispatch: Contracts.NetworkReceipt[];
   egressPolicy?: Contracts.EgressPolicy;
   hasUpstreamProxy?: boolean;
+  redirectedTo?: string[];
 }): NavigationState {
   const receipts: Contracts.NetworkReceipt[] = [];
   const tab = { targetId: "t-1", sessionId: "s-1", epoch: 1, navSeq: 1 };
@@ -41,6 +42,7 @@ function makeNavigationState(params: {
     beginNavigation: () => tab,
     setMainFrame: () => {},
     blockedRedirectFor: () => undefined,
+    redirectedTo: () => new Set(params.redirectedTo),
     isCurrent: () => true,
     evalInternalReadOnly: (async () => "about:blank") as NavigationState["evalInternalReadOnly"],
     recordTerminalOutcome: () => {},
@@ -190,7 +192,7 @@ describe("navigate() error attribution", () => {
     });
     expect((await navigate(locationTargetRefused, "http://127.0.0.1:4321/jump")).receipt).toMatchObject({
       outcome: "egress_refused",
-      refusalReason: "origin_not_allowed",
+      refusalReason: "redirect_origin_not_allowed",
     });
 
     const budget413 = makeNavigationState({
@@ -236,23 +238,33 @@ describe("navigate() error attribution", () => {
       refusalReason: "read_only_method_blocked",
     });
 
-    const tunnelFallback = makeNavigationState({
-      errorText: "net::ERR_TUNNEL_CONNECTION_FAILED",
-      egressPolicy: { allowLoopbackOrigins: ["https://127.0.0.1:8443"], followOffsiteRedirects: true },
-      receiptsAfterDispatch: [
-        receipt({ method: "CONNECT", url: "https://127.0.0.1:8443", allowed: true, status: 200 }),
-        receipt({
-          method: "CONNECT",
-          url: "https://offsite.invalid",
-          allowed: false,
-          status: 403,
-          blockedReason: "origin_not_allowed",
-        }),
-      ],
-    });
-    expect((await navigate(tunnelFallback, "https://127.0.0.1:8443/redirect")).receipt).toMatchObject({
+    const redirectedAway = (redirectedTo: string[]) =>
+      makeNavigationState({
+        redirectedTo,
+        errorText: "net::ERR_TUNNEL_CONNECTION_FAILED",
+        egressPolicy: { allowLoopbackOrigins: ["https://127.0.0.1:8443"] },
+        receiptsAfterDispatch: [
+          receipt({ method: "CONNECT", url: "https://127.0.0.1:8443", allowed: true, status: 200 }),
+          receipt({
+            method: "CONNECT",
+            url: "https://offsite.invalid",
+            allowed: false,
+            status: 403,
+            blockedReason: "origin_not_allowed",
+          }),
+        ],
+      });
+    expect(
+      (await navigate(redirectedAway(["https://offsite.invalid"]), "https://127.0.0.1:8443/redirect"))
+        .receipt,
+    ).toMatchObject({
       outcome: "egress_refused",
-      refusalReason: "origin_not_allowed",
+      refusalReason: "redirect_origin_not_allowed",
+    });
+    // With no redirect there, that refusal was Chrome's own traffic: the site itself failed.
+    expect((await navigate(redirectedAway([]), "https://127.0.0.1:8443/redirect")).receipt).toMatchObject({
+      outcome: "source_blocked",
+      detail: "net::ERR_TUNNEL_CONNECTION_FAILED",
     });
 
     const upstreamFail = makeNavigationState({

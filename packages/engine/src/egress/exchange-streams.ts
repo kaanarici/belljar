@@ -191,7 +191,7 @@ export async function forwardResponse(
       let blockReason: string | null = null;
       if (!redirectTarget) {
         blockReason = "offsite_redirect_invalid";
-      } else if (!binding.policy.followOffsiteRedirects && leavesSite(target, redirectTarget)) {
+      } else if (binding.policy.followOffsiteRedirects === false && leavesSite(target, redirectTarget)) {
         blockReason = "offsite_redirect_blocked";
       } else {
         const redirectCheck = await resolveAndValidateTarget(redirectTarget, binding.policy, false);

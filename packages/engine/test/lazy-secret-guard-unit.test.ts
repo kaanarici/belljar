@@ -16,7 +16,12 @@ const flush = async (rounds = 5) => {
 
 /** A real QuietBrowserControl over a scripted CDP transport (no Chrome); `hold` delays a method's replies. */
 async function fakeControl(
-  options: { vault?: SecretVault; readOnly?: boolean; stripResourceTypes?: Array<"image" | "font"> } = {},
+  options: {
+    vault?: SecretVault;
+    readOnly?: boolean;
+    stripResourceTypes?: Array<"image" | "font">;
+    followOffsiteRedirects?: boolean;
+  } = {},
 ) {
   const sent: Sent[] = [];
   const holding = new Set<string>();
@@ -101,7 +106,7 @@ async function fakeControl(
     broker: { getReceipts: () => [], hasUpstreamProxy: false } as unknown as AttachOptions["broker"],
     egressPolicy: {
       allowPublicInternet: true,
-      followOffsiteRedirects: true,
+      followOffsiteRedirects: options.followOffsiteRedirects ?? true,
       ...(options.readOnly ? { readOnly: true } : {}),
       ...(options.stripResourceTypes ? { stripResourceTypes: options.stripResourceTypes } : {}),
     },
@@ -629,6 +634,73 @@ describe("a tab that a page opens", () => {
     await paused("/marked", SID, "a", { Accept: "*/*" });
     await paused("/marked", undefined, "a", { accept: "*/*", "X-Mark": "1" });
     expect(asked).toEqual(["/marked"]);
+  });
+
+  describe("an answer to a request without an id", () => {
+    /** Counts what the filter is asked; `pause` is one request, on the tab when given its session. */
+    const filtered = async (options: Parameters<typeof fakeControl>[0], headers?: Record<string, string>) => {
+      const t = await fakeControl(options);
+      const asked: string[] = [];
+      await t.control.setRequestHook(async ({ resourceType }) => {
+        asked.push(resourceType);
+        return headers ? { kind: "setHeaders", headers } : { kind: "continue" };
+      });
+      let n = 0;
+      const pause = async (sessionId?: string, change: Record<string, unknown> = {}, sent = {}) => {
+        const request = { url: "https://1.1.1.1/", method: "POST", headers: sent, postData: "x" };
+        const params = { requestId: `r${n++}`, frameId: "main", resourceType: "XHR", request, ...change };
+        t.emit("Fetch.requestPaused", params, sessionId);
+        await flush();
+      };
+      return { t, asked, pause };
+    };
+
+    test("is not for one of another type or another frame", async () => {
+      const { asked, pause } = await filtered({});
+      await pause(SID);
+      await pause(undefined, { resourceType: "Ping" });
+      await pause(undefined, { frameId: "another" });
+      expect(asked).toHaveLength(3);
+      await pause();
+      expect(asked).toHaveLength(3);
+    });
+
+    test("goes when Chrome says that the request had ended", async () => {
+      const { t, asked, pause } = await filtered({});
+      t.fail("Fetch.continueRequest", SID);
+      await pause(SID);
+      await pause();
+      expect(asked).toHaveLength(2);
+    });
+
+    test("is not used up by a response", async () => {
+      const { t, asked, pause } = await filtered({ followOffsiteRedirects: false });
+      for (let i = 0; i < 3; i++) await pause(SID);
+      await pause();
+      await pause(undefined, { requestId: "response", responseStatusCode: 200 });
+      await pause();
+      await pause(undefined, { requestId: "failure", responseErrorReason: "Failed" });
+      await pause();
+      expect(asked).toHaveLength(3);
+      const answers = t.sent.filter((m) => m.params?.requestId === "response");
+      expect(answers.map((m) => m.method)).toEqual(["Fetch.continueResponse"]);
+    });
+
+    test("holds for headers the filter set with spaces around them, which Chrome leaves out", async () => {
+      const { t, asked, pause } = await filtered(
+        {},
+        { "x-mark": " a  b ", "x-tab": "\tc\t", "x-none": "  " },
+      );
+      await pause(SID);
+      const sent = t.of("Fetch.continueRequest").at(-1)?.params?.headers as Array<{
+        name: string;
+        value: string;
+      }>;
+      const seen = Object.fromEntries(sent.map(({ name, value }) => [name, value]));
+      expect(seen).toEqual({ "x-mark": "a  b", "x-tab": "c", "x-none": "" });
+      await pause(undefined, {}, seen);
+      expect(asked).toHaveLength(1);
+    });
   });
 
   test("what a closing tab had not been allowed to send is checked on the browser's own session", async () => {
