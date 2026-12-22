@@ -374,7 +374,7 @@ export class Egress {
     if (blockedReason === "asset_stripped")
       this.recordExternalStripped(resourceType as Contracts.StrippableResourceType);
     else if (blockedReason && status < 500) this.#usage.blockedRequests += 1;
-    const receipt: Contracts.NetworkReceipt = {
+    const receipt: Contracts.NetworkReceipt = defined({
       requestId,
       leaseId: binding.leaseId,
       generation: binding.generation,
@@ -391,8 +391,8 @@ export class Egress {
       bytesReceived: exchange.bytesReceived,
       responseHeaders: exchange.responseHeaders ?? {},
       ...outcome,
-    };
-    this.#receipts.push(defined(receipt));
+    });
+    this.#receipts.push(receipt);
     for (const listener of this.#listeners) listener(receipt);
   }
 
