@@ -28,15 +28,9 @@ FROM debian:bookworm-slim AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 ARG TARGETARCH
 
-# Install Google Chrome Stable (amd64) or Debian Chromium (arm64 fallback) at operator image-build time.
-# Belljar never bundles or redistributes Google Chrome in git. Operators who build this image
-# on amd64 install Google Chrome directly from Google's official APT repository under Google's Chrome
-# Terms of Service (https://www.google.com/chrome/terms/). Do not publish or redistribute built
-# images containing Google Chrome. On arm64, Google does not publish a Linux .deb so this image
-# falls back to Debian's BSD-licensed chromium package. The fallback is chosen only when the build
-# arch is arm64 (e.g. `docker build` on Apple Silicon or Graviton without `--platform linux/amd64`).
-# Basic browsing works on it, but strict 55-signal Google Chrome oracle parity needs Google Chrome
-# Stable, so build with `--platform linux/amd64` for production fingerprint fidelity. See THIRD_PARTY.md.
+# Installs Google Chrome Stable from Google's APT repository when the operator builds the image, on amd64 and
+# arm64. Belljar never bundles or redistributes Google Chrome: whoever builds this image accepts Google's
+# Chrome Terms of Service (https://www.google.com/chrome/terms/). Do not publish built images. See THIRD_PARTY.md.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -44,20 +38,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gnupg \
     xdg-utils \
     && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
-    && if [ "${ARCH}" = "amd64" ]; then \
-      install -d -m 0755 /usr/share/keyrings \
-      && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
-        | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
-      && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
-        > /etc/apt/sources.list.d/google-chrome.list \
-      && apt-get update \
-      && apt-get install -y --no-install-recommends google-chrome-stable; \
-    elif [ "${ARCH}" = "arm64" ]; then \
-      apt-get install -y --no-install-recommends chromium; \
-    else \
-      echo "Unsupported architecture for bundled browser install: ${ARCH}" >&2; \
-      exit 1; \
-    fi \
+    && install -d -m 0755 /usr/share/keyrings \
+    && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
+      | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
+    && echo "deb [arch=${ARCH} signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+      > /etc/apt/sources.list.d/google-chrome.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends google-chrome-stable \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the Bun runtime from the pinned oven/bun:1.4.4-slim stage

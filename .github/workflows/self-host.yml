@@ -1,0 +1,134 @@
+# A fresh Ubuntu server, set up only from the published instructions, then measured from the outside.
+# Not part of default CI: run it by hand, or change the files it covers.
+name: Self-host check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "deploy/**"
+      - "scripts/self-host/**"
+      - ".github/workflows/self-host.yml"
+
+# Pull requests can come from anyone: nothing here needs more than reading the code.
+permissions:
+  contents: read
+
+concurrency:
+  group: self-host-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-host:
+    name: Install, load and recovery on fresh server ${{ matrix.server }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Shared machines pause now and then; one run cannot tell their pauses from ours.
+        server: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install Bun where services can reach it
+        run: sudo install -m 0755 "$(command -v bun)" /usr/local/bin/bun
+
+      - name: Follow docs/DEPLOYMENT.md
+        run: |
+          google-chrome-stable --version
+          time sudo BELLJAR_BUN_BIN=/usr/local/bin/bun bash deploy/install.sh
+          for port in 8790 8780; do
+            timeout 30 sh -c "until curl -fsS http://127.0.0.1:$port/readyz; do sleep 0.2; done" || {
+              sudo journalctl -u belljar-daemon -u belljar-router -n 60 --no-pager; exit 1; }
+          done
+
+      - name: Install the packaged SDK in a separate project
+        run: |
+          bun install --frozen-lockfile
+          bun run pack:release
+          mkdir ~/app && cp scripts/self-host/check.ts dist-release/belljar-sdk-*.tgz ~/app/
+          cd ~/app && bun add ./belljar-sdk-*.tgz
+
+      - name: Load and recovery
+        run: |
+          # Bound only on this throwaway host, so nothing leaves it.
+          sudo ip addr add 1.2.3.4/32 dev lo
+          BELLJAR_API_KEY="$(sudo cut -d: -f3 /etc/belljar/fleet-api-keys.txt)"
+          echo "::add-mask::$BELLJAR_API_KEY"
+          export BELLJAR_API_KEY
+          cd ~/app && bun check.ts --site-ip 1.2.3.4 --out report.json
+          { echo '```json'; cat report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Service logs
+        if: always()
+        run: sudo journalctl -u belljar-daemon -u belljar-router -n 120 --no-pager -o cat
+
+  local-model:
+    name: Task with a local model (${{ matrix.model }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ["llama3.2:3b", "qwen2.5:7b"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install the packaged CLI in a separate project
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          mkdir ~/app && cp scripts/self-host/local-model.ts ~/app/
+          bun install --frozen-lockfile
+          bun run pack:release
+          cp dist-release/belljar-*.tgz ~/app/
+          cd ~/app && bun add ./belljar-sdk-*.tgz ./belljar-cli-*.tgz && bunx belljar doctor
+
+      - name: Install Ollama and the model
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          sudo systemctl start ollama
+          timeout 120 sh -c 'until curl -fsS http://127.0.0.1:11434/api/version; do sleep 1; done'
+          for try in 1 2 3; do ollama pull ${{ matrix.model }} && break; done
+          ollama show ${{ matrix.model }} >/dev/null
+
+      - name: Tasks
+        run: |
+          cd ~/app && bun local-model.ts --model ${{ matrix.model }} --out report.json
+          { echo '```json'; cat report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  container:
+    name: Container image on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ["ubuntu-24.04", "ubuntu-24.04-arm"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: docker build -q -f deploy/Dockerfile -t belljar .
+      - name: Run it as documented and open a page
+        run: |
+          docker run -d --name belljar --init --shm-size=1g --cap-add=SYS_ADMIN -p 8790:8790 \
+            -e BELLJAR_DAEMON_API_KEY=belljar_sk_container_check belljar
+          timeout 60 sh -c 'until curl -fsS http://127.0.0.1:8790/readyz; do sleep 0.5; done' || { docker logs belljar; exit 1; }
+          docker exec belljar google-chrome-stable --version
+          bun install --frozen-lockfile
+          cat > /tmp/open.ts <<'TS'
+          import { createBrowser } from "@belljar/sdk";
+          await using browser = createBrowser({ endpoint: "http://127.0.0.1:8790", apiKey: "belljar_sk_container_check" });
+          await using session = await browser.open({ allow: ["https://github.com"] });
+          await session.goto("https://github.com/kaanarici/belljar");
+          console.log((await session.snapshot()).title);
+          TS
+          cp /tmp/open.ts ./open.ts && bun open.ts | tee /tmp/title && grep -qi belljar /tmp/title || { docker logs belljar; exit 1; }

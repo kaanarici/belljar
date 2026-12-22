@@ -16,7 +16,8 @@
 
 Belljar aims to keep automated Chrome as close to ordinary Chrome as possible. Run the same agent locally or on your own infrastructure. A page loading is not proof that the agent completed its task.
 
-- **Local sessions support origin-scoped secrets.** Register a secret once and fill it by name. Remote sessions do not support secret handles.
+- **Secrets stay out of the agent's hands.** Register a secret once, locally or on a remote session, and fill it by name on the origins you allow.
+- **Bring any model.** Give a browser a task with a local or hosted model, or drive it yourself. Belljar never picks or calls a model you did not configure.
 - **Egress is denied by default.** The browser reaches only the hosts you allow. Private, loopback and cloud-metadata addresses stay blocked even with `allow: ["*"]`.
 - **Every action leaves a receipt.** Clicks, fills and network calls produce structured receipts you can sign with your own Ed25519 key.
 - **Recorded runs replay without an LLM.** A signed trace compiles to deterministic steps that fail closed when the page drifts.
@@ -29,7 +30,7 @@ It runs in-process, or behind a router on your own servers. Linux x86_64 with of
 
 ## Quickstart
 
-You need Bun 1.4.4+ and Google Chrome. On Linux, install [Google Chrome](https://www.google.com/chrome/) for your distribution. Run `bun run doctor` after installation to check detection. Set `BELLJAR_CHROME_PATH` if you installed the binary outside the usual locations.
+You need Bun 1.4.4+ and Google Chrome. On Linux, install [Google Chrome](https://www.google.com/chrome/) for your distribution. Run `bun run doctor` after installation: it launches Chrome, opens a page, and checks isolation, blocked sites and cleanup. Set `BELLJAR_CHROME_PATH` if you installed the binary outside the usual locations.
 
 ```bash
 git clone https://github.com/kaanarici/belljar.git && cd belljar
@@ -59,7 +60,7 @@ mkdir -p .agents/skills/belljar && bunx belljar skill > .agents/skills/belljar/S
 
 `@belljar/sdk` imports on Node 24+ and Bun 1.4.4+. The `belljar` CLI (`doctor`, `browse`, `mcp`, `skill`, `view`) needs Bun on `PATH`, including under `npx`.
 
-For MCP over stdio, run `bun run mcp` from the clone or use the [client configuration](#mcp). The MCP server opens its own sessions. A named `browse` session belongs to the CLI daemon. Use the local SDK for applications that register secret handles.
+For MCP over stdio, run `bun run mcp` from the clone or use the [client configuration](#mcp). The MCP server opens its own sessions. A named `browse` session belongs to the CLI daemon.
 
 For an agent, see the [skill](skills/belljar/SKILL.md). For the SDK, save this as `hn.ts` inside the clone and run `bun hn.ts`:
 
@@ -80,8 +81,49 @@ console.log(receipt.effect);
 - `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses.
 - `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which you can pass as an action `target`.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
-- To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+- To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
 - On Node 24+, install the SDK tarball, or run `bun run build` and import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
+
+### Give it a task
+
+Point it at any OpenAI-compatible server. This uses [Ollama](https://ollama.com) on your own machine, with no account or API key:
+
+```bash
+ollama pull qwen2.5:7b
+bun run belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
+bun run belljar browse task "Open the comments of the top story" --model-url http://localhost:11434/v1 --model qwen2.5:7b
+bun run belljar browse close
+```
+
+From the SDK, the same bounded loop takes any model. Each step is validated and run by Belljar, and the result says how it ended:
+
+```ts
+import { createBrowser, createOpenAICompatibleModel, runAgentTask } from "@belljar/sdk";
+
+const model = createOpenAICompatibleModel({ baseUrl: "http://localhost:11434/v1", model: "qwen2.5:7b" });
+await using browser = createBrowser();
+await using session = await browser.open({ allow: ["https://news.ycombinator.com"] });
+await session.goto("https://news.ycombinator.com");
+
+const result = await runAgentTask(session, model, "Open the comments of the top story", { maxSteps: 5 });
+console.log(result.status);
+```
+
+`qwen2.5:7b` finished every trial of a click and a three-step form on a 4-core server without a GPU, in 15 to 42 s each. A 3B model managed single clicks only. A finished run is the model's claim, not proof. Check the destination yourself when the outcome matters.
+
+### What each client can do
+
+| Workflow                           | TypeScript SDK | CLI        | MCP | Python and Go |
+| ---------------------------------- | -------------- | ---------- | --- | ------------- |
+| Open, read, act, tabs, screenshots | yes            | yes        | yes | yes           |
+| Upload and download files          | yes            | yes        | yes | yes           |
+| Pause for a person, live view      | yes            | pause only | yes | yes           |
+| Fill registered secrets            | yes            | no         | yes | no            |
+| Record a run and download it       | yes            | yes        | yes | no            |
+| Tasks with your model              | yes            | yes        | yes | no            |
+| Persistent workspaces              | yes            | yes        | no  | no            |
+
+`session.capabilities()` reports what the current session supports.
 
 ## Human review
 
@@ -141,6 +183,8 @@ await session.goto("https://app.example.com/login");
 await session.act({ op: "fill", target: "@e7", secret: "db_pw" }); // @e7: the password field from snapshot()
 ```
 
+On a daemon or router, register it on the session: `await session.registerSecret("db_pw", value, { allowedOrigins })`. The value is held in the daemon's memory until the lease ends.
+
 The value is redacted from receipts, snapshots and traces. Requests that carry it to another origin are blocked and reported, including URL-encoded and base64 copies. Other transformations (encryption, splitting, compression) are not detected, so keep the allow-list tight.
 
 ### Forks and speculative branches
@@ -186,6 +230,37 @@ Recording works the same on local, daemon, and routed sessions:
 - A session keeps up to 16 finished recordings, 64 MiB in total, and never drops one to make room. When it is full, the next recording is refused before it starts with `TraceRefusedError` (`reason: "trace_limit_exceeded"`). Reusing a `traceId` is refused too.
 - A recording stops growing at 16 MiB. `stop()` still returns it, signed, with `droppedEntries` set, and `compileTrace` refuses it as `incomplete_trace`.
 - `listTraces()` and `downloadTrace()` work until the session closes. After that, only a daemon with an artifact store still has the recordings, and the lease owner's API key reads them. Save local recordings before closing.
+
+### Files, and what outlives a session
+
+On a daemon or router, send the file first, then use the path it returns. Keep the session's id to read its recordings and downloads after the browser is gone:
+
+```ts
+import { createBrowser } from "@belljar/sdk";
+
+const apiKey = process.env.BELLJAR_API_KEY ?? "";
+await using browser = createBrowser({ endpoint: "https://belljar.example.com", apiKey });
+const session = await browser.open({ allow: ["https://jobs.example.com"], waitMs: 60_000 });
+const { leaseId } = session.lease;
+
+const resume = await session.uploadFile("resume.pdf", "./resume.pdf");
+const recording = session.startTraceRecording({ traceId: "application" });
+await session.goto("https://jobs.example.com/apply");
+await session.act(
+  { op: "upload", target: "input[type=file]", files: [resume.path] },
+  { throwOnRefusal: true },
+);
+await recording.stop();
+await session.close();
+
+await browser.downloadLeaseTrace(leaseId, "application", "./application.belljartrace");
+```
+
+`browser.listLeaseDownloads(leaseId)` and `downloadLeaseArtifact()` do the same for files the page downloaded; a closed session that downloaded nothing answers `lease_not_found`.
+
+Reading after close needs storage. Start every daemon and router with the same `--artifact-store-dir <dir>`, or `--artifact-store-s3-bucket <name>` for S3, R2 or MinIO. Without it, recordings and downloads end with the session.
+
+A recording holds what the agent did, not what a person did in a live view. For that, `session.startRecording()` captures the screen as video.
 
 ### Hooks, exclusive control, live view
 
@@ -256,7 +331,7 @@ Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](exam
 - **Firecracker needs Linux x86_64 with `/dev/kvm`.** macOS and plain Linux run the local Chrome backend, which is not a multi-tenant boundary. The microVM paths are experimental and have no automated CI on real KVM.
 - **Capabilities are per surface.** `session.capabilities()` reports what the SDK can do. `belljar browse capabilities` and MCP `browser_capabilities` report only features their commands or tools can invoke (dialogs, tabs, handoff, humanize); the rest read `not_exposed_on_surface`. On Node 24, local sessions report raw CDP and Playwright mode as `bun_runtime_required`.
 - **Not an anti-bot tool.** Belljar does not solve or bypass CAPTCHAs or challenges. The self-check shows Belljar looks like the same Chrome without automation; whether a site lets that Chrome in depends on the site and your network exit.
-- **Bring your own agent and your own Chrome.** Belljar ships no LLM loop and does not bundle or redistribute Chrome ([THIRD_PARTY.md](THIRD_PARTY.md)).
+- **Bring your own model and your own Chrome.** Belljar includes a bounded task loop but no model, and does not bundle or redistribute Chrome ([THIRD_PARTY.md](THIRD_PARTY.md)).
 
 ## Measured numbers
 

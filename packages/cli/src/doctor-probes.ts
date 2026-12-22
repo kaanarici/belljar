@@ -125,6 +125,14 @@ export function probeOwnerState(stateDir: string, options: ProbeOwnerStateOption
   return passCheck("owner_state", detail, t0);
 }
 
+/** Session owners are opt-in: this host uses them when asked to, or when it already has owner records. */
+export function usesSessionOwners(stateDir: string): boolean {
+  return (
+    process.env[LOCAL_DAEMON_SPEC.envSessionOwners] === "1" ||
+    existsSync(join(stateDir, LOCAL_DAEMON_SPEC.ownerDir))
+  );
+}
+
 export async function probeFdHandoff(): Promise<DoctorCheck> {
   const t0 = performance.now();
   try {
@@ -136,7 +144,7 @@ export async function probeFdHandoff(): Promise<DoctorCheck> {
       "fd_handoff",
       "fd_helper_unavailable",
       error instanceof Error ? error.message : String(error),
-      "Session owners cannot keep client sockets across an agent restart; reinstall the Belljar binary for this platform.",
+      "Session owners need a small native helper. Install a C compiler to build it (Debian/Ubuntu: apt install gcc libc6-dev; macOS: xcode-select --install)",
       t0,
     );
   }

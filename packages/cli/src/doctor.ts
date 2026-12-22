@@ -17,7 +17,7 @@ import {
   inspectChromeBinaryAsync,
   verifyEngineBinaryDigest,
 } from "@belljar/engine";
-import { type BrowserSession, createBrowser, EgressRefusedError } from "@belljar/sdk";
+import { type BelljarBrowser, type BrowserSession, createBrowser, EgressRefusedError } from "@belljar/sdk";
 import { resolveRuntimeDir } from "./browse-state.ts";
 import {
   classifyChromeBinaryFailure,
@@ -30,6 +30,7 @@ import {
   probeManagedNetnsHelper,
   probeOwnerState,
   probeStateDir,
+  usesSessionOwners,
   verifyProcessGroupReap,
 } from "./doctor-probes.ts";
 
@@ -58,6 +59,19 @@ export function ownerStateCheck(
   if (check.ok || check.reason !== "stale_owner_tombstones") return check;
   if (check.hint) warnings.push(`owner_state: ${check.hint}`);
   return { name: check.name, ok: true, detail: check.detail, ms: check.ms };
+}
+
+/** Without session owners nothing uses the helper, so a host that cannot build it is still healthy. */
+async function fdHandoffCheck(stateDir: string, warnings: string[]): Promise<DoctorCheck> {
+  const check = await probeFdHandoff();
+  if (check.ok || usesSessionOwners(stateDir)) return check;
+  if (check.hint) warnings.push(`Optional: ${check.hint}`);
+  return {
+    name: check.name,
+    ok: true,
+    detail: "unavailable, not needed (session owners are off)",
+    ms: check.ms,
+  };
 }
 
 export function extractUpstreamProxyError(tree: string): string | null {
@@ -166,6 +180,46 @@ async function probeDenyAllEgress(session: BrowserSession, timeoutMs: number): P
   }
 }
 
+/** The point of it all: an allowed page loads, runs its script, and can be read back. */
+async function probeAllowedPage(browser: BelljarBrowser, pids: Set<number>, timeoutMs: number) {
+  const t0 = performance.now();
+  const name = "allowed_page";
+  const page =
+    "<!doctype html><title>doctor</title><h1></h1><script>document.querySelector('h1').textContent='sum '+(40+2)</script>";
+  const server = http.createServer((_req, res) =>
+    res.writeHead(200, { "content-type": "text/html" }).end(page),
+  );
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+  const ms = () => Math.max(0, Math.round(performance.now() - t0));
+  try {
+    const session = await browser.open({
+      ttlMs: 15_000,
+      allow: [origin],
+      egressPolicy: { allowLoopbackOrigins: [origin] },
+    });
+    for (const pid of browser.liveTrackedPids) pids.add(pid);
+    await session.goto(`${origin}/`, { timeoutMs });
+    const { tree } = await session.snapshot();
+    await session.close("completed");
+    if (!tree.includes("sum 42")) throw new Error(`the page loaded but read back as ${JSON.stringify(tree)}`);
+    return { name, ok: true, detail: "Loaded an allowed page, ran its script and read it back", ms: ms() };
+  } catch (error) {
+    return {
+      name,
+      ok: false,
+      reason: "allowed_page_failed",
+      detail: `Could not open an allowed page: ${error instanceof Error ? error.message : String(error)}`,
+      hint: "Chrome starts but cannot browse. Check proxy settings (HTTP_PROXY, NO_PROXY) and local firewall rules",
+      ms: ms(),
+    };
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((done) => server.close(() => done()));
+  }
+}
+
 function readDoctorEngineSlot(checks: DoctorCheck[]): EngineSlotConfig | undefined {
   const executablePath = process.env.BELLJAR_CHROME_PATH?.trim() || undefined;
   const expectedDigest = process.env.BELLJAR_CHROME_DIGEST?.trim() || undefined;
@@ -270,7 +324,7 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
   const stateDir = resolveRuntimeDir();
   checks.push(probeStateDir(stateDir));
   checks.push(ownerStateCheck(stateDir, warnings));
-  checks.push(await probeFdHandoff());
+  checks.push(await fdHandoffCheck(stateDir, warnings));
 
   let managedBlocked = false;
   if (managed) {
@@ -313,7 +367,7 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
     const launchStart = performance.now();
     const browser = createBrowser({
       warmPoolSize: 0,
-      maxConcurrent: 1,
+      maxConcurrent: 2,
       slotStartupTimeoutMs: phaseTimeoutMs(DEFAULT_LAUNCH_TIMEOUT_MS, 500, true),
     });
     const spawnedPgids = new Set<number>();
@@ -346,7 +400,13 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
             },
       );
 
-      checks.push(await probeDenyAllEgress(session, phaseTimeoutMs(DEFAULT_EGRESS_TIMEOUT_MS, 200)));
+      const pageTimeoutMs = phaseTimeoutMs(DEFAULT_LAUNCH_TIMEOUT_MS, 500, true);
+      checks.push(
+        ...(await Promise.all([
+          probeDenyAllEgress(session, phaseTimeoutMs(DEFAULT_EGRESS_TIMEOUT_MS, 200)),
+          probeAllowedPage(browser, spawnedPgids, pageTimeoutMs),
+        ])),
+      );
 
       const retired = await session.close("completed");
       await browser.close();

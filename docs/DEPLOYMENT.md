@@ -93,7 +93,7 @@ Both `belljar-daemon` and `belljar-router` expose:
 
 `/livez`, `/readyz`, `/metrics` and `/v1/health` need no auth. Keep them on a private network or behind your load balancer's health-check path. On a Postgres-backed router, `/metrics` and the health endpoints query the intent store on every request.
 
-A router is not ready until one of its daemons has answered (`no_node_reached`), so the first session after `/readyz` turns `200` finds a browser host. A daemon that fails later does not make the router unready.
+A router is not ready until one of its daemons has answered (`no_node_reached`), so a router started before its daemons does not refuse sessions while saying it is ready. A daemon that fails later does not make the router unready.
 
 `/readyz` does not launch Chrome. Run `bun run doctor` on each host (or in each image) before sending traffic.
 
@@ -123,7 +123,7 @@ Both have zero npm dependencies, so `bun add ./belljar-*.tgz` or `npm install ./
 
 The deploy pack runs Bun 1.4.4 on the TypeScript sources. No compiled binaries are published.
 
-- `deploy/Dockerfile`: multi-stage `oven/bun:1.4.4-slim` build and `debian:bookworm-slim` runtime, non-root `belljar` user, `/readyz` healthcheck on `BELLJAR_DAEMON_PORT`. The builder stage compiles the `libfdpass` helper (named by a hash of `fdpass.c`, not verified against a digest) so the runtime image stays compiler-free. On amd64 it installs Google Chrome Stable from Google's APT repository **when you build the image**. On arm64 it falls back to Debian's Chromium, which works for browsing but doesn't meet the Google Chrome oracle parity bar. Don't publish images that contain Google Chrome ([THIRD_PARTY.md](../THIRD_PARTY.md)). Set `BELLJAR_DAEMON_API_KEY` (or `BELLJAR_DAEMON_API_KEY_FILE`) and run with `--init --shm-size=1g --cap-add=SYS_ADMIN` (or a Chrome seccomp profile) so Chromium's namespace sandbox runs without `--no-sandbox`.
+- `deploy/Dockerfile`: multi-stage `oven/bun:1.4.4-slim` build and `debian:bookworm-slim` runtime, non-root `belljar` user, `/readyz` healthcheck on `BELLJAR_DAEMON_PORT`. The builder stage compiles the `libfdpass` helper (named by a hash of `fdpass.c`, not verified against a digest) so the runtime image stays compiler-free. It installs Google Chrome Stable from Google's APT repository **when you build the image**, on amd64 and arm64. Don't publish images that contain Google Chrome ([THIRD_PARTY.md](../THIRD_PARTY.md)). Set `BELLJAR_DAEMON_API_KEY` (or `BELLJAR_DAEMON_API_KEY_FILE`) and run with `--init --shm-size=1g --cap-add=SYS_ADMIN` (or a Chrome seccomp profile) so Chromium's namespace sandbox runs without `--no-sandbox`.
 - **Crash-surviving session owners (opt-in, single-host only):** Pass `--owner-dir <dir>` (or `BELLJAR_SESSION_OWNERS=1` for `belljar browse`) to isolate each lease in its own owner process so active tabs and cookies survive a daemon front restart. Like Docker's `live-restore`, Browserbase's `keepAlive`, and Browserless's `processKeepAlive`, this is opt-in by default and is refused in fleet mode (`fleet_owners_unsupported`). The front answers `503` (`front_connections_full`) to new connections once 256 accepted connections are still waiting for a request head; set `BELLJAR_AGENT_MAX_PENDING_CONNECTIONS` to change that cap.
 - `deploy/systemd/belljar-daemon.service`: hardened systemd unit for `belljar-daemon` reading `0600` credential files from `/etc/belljar/`.
 - `deploy/systemd/belljar-router.service`: hardened systemd unit for `belljar-router` reading `0600` credential files and its SQLite intent file.
