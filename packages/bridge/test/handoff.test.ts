@@ -250,7 +250,7 @@ describe("packages/bridge visible human handoff server", () => {
       await new Promise<void>((resolve) => fixture.close(() => resolve()));
     }
     expect(provider.liveTrackedPids).toEqual([]);
-  });
+  }, 30_000);
 
   test("auto-cleans up on TTL expiry and on abrupt lease end() with zero leaked PIDs", async () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 2 });

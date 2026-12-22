@@ -93,6 +93,8 @@ Both `belljar-daemon` and `belljar-router` expose:
 
 `/livez`, `/readyz`, `/metrics` and `/v1/health` need no auth. Keep them on a private network or behind your load balancer's health-check path. On a Postgres-backed router, `/metrics` and the health endpoints query the intent store on every request.
 
+A router is not ready until one of its daemons has answered (`no_node_reached`), so the first session after `/readyz` turns `200` finds a browser host. A daemon that fails later does not make the router unready.
+
 `/readyz` does not launch Chrome. Run `bun run doctor` on each host (or in each image) before sending traffic.
 
 ## Release tarballs
