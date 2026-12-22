@@ -265,16 +265,13 @@ async function stopDaemon(h: Home) {
   await p.exited;
 }
 
+/** What `belljar browse` remembers of its session. */
 function readSession(h: Home, name: string) {
-  const sdir = join(h.runtimeDir, "sessions");
-  const cur = JSON.parse(readFileSync(join(sdir, `${name}.json`), "utf8")) as {
-    endpoint: string;
-    leaseId: string;
-    generation: number;
-    turn?: number;
+  const file = readFileSync(join(h.runtimeDir, "sessions", `${name}.json`), "utf8");
+  const { session } = JSON.parse(file) as {
+    session: { endpoint: string; leaseId: string; generation: number; token: string };
   };
-  const bearer = readFileSync(join(sdir, `${name}.bearer`), "utf8").trim();
-  return { ...cur, bearer };
+  return session;
 }
 
 interface ControlResponseBody {
@@ -289,7 +286,7 @@ async function postControl(h: Home, name: string, body: Record<string, unknown>)
   const res = await fetch(`${s.endpoint}/v1/leases/${encodeURIComponent(s.leaseId)}/control`, {
     method: "POST",
     headers: {
-      authorization: `Bearer ${s.bearer}`,
+      authorization: `Bearer ${s.token}`,
       "if-match": `"g${s.generation}"`,
       "content-type": "application/json",
     },
