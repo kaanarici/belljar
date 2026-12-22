@@ -156,6 +156,36 @@ describe.each(databases)("placing sessions (%s)", (intentsDb) => {
     await router.close();
   });
 
+  test("routers that hear of an end at the same moment tell of it once", async () => {
+    await using fleet = await Fleet.start(1, {
+      intentsDb,
+      allowLoopbackWebhooks: true,
+      apiKeys: [{ key: A, principalId: `ends-${randomUUID()}`, keyId: "a" }],
+    });
+    const other = intentsDb === ":memory:" ? fleet.router : fleet.replica();
+    await other.ready;
+    const got: string[] = [];
+    await using receiver = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        got.push(((await req.json()) as { leaseId: string }).leaseId);
+        return new Response();
+      },
+    });
+    const body = { url: receiver.url.href, events: ["lease.ended"] };
+    expect((await fleet.ask("/v1/webhooks", "POST", { body })).status).toBe(201);
+    const made = await Promise.all(
+      Array.from({ length: 6 }, () => fleet.create(undefined, { ttlMs: 1_000 })),
+    );
+    await until(() => fleet.daemons[0]?.browsers.active === 0);
+    await Promise.all([fleet.router, other, fleet.router, other].map(({ nodes }) => nodes.poll()));
+    await until(() => got.length >= made.length);
+    await Bun.sleep(100);
+    expect(got.sort()).toEqual(made.map(({ body }) => body.acquired.leaseId).sort());
+    if (other !== fleet.router) await other.close();
+  });
+
   test("a daemon that may have started a session is asked again, not another one", async () => {
     let isCut = true;
     const cut = (async (input: string, init?: RequestInit) => {

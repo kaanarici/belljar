@@ -7,10 +7,14 @@ import { askStore } from "./intents.ts";
 
 export const SESSION_TABLES = [
   `CREATE TABLE IF NOT EXISTS belljar_sessions (lease_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL,
-    node_id TEXT NOT NULL, boot_id TEXT NOT NULL, deadline_ms DOUBLE PRECISION NOT NULL, is_over INTEGER NOT NULL)`,
-  "CREATE INDEX IF NOT EXISTS belljar_sessions_running ON belljar_sessions (node_id, is_over, deadline_ms)",
+    node_id TEXT NOT NULL, boot_id TEXT NOT NULL, deadline_ms DOUBLE PRECISION NOT NULL,
+    ask_after_ms DOUBLE PRECISION NOT NULL)`,
+  "CREATE INDEX IF NOT EXISTS belljar_sessions_running ON belljar_sessions (node_id, ask_after_ms)",
   "CREATE INDEX IF NOT EXISTS belljar_sessions_deadline ON belljar_sessions (deadline_ms)",
 ];
+/** A router that died while it told of an end has not told of it: another one does after this long. */
+const CLAIM_MS = 30_000;
+const NEVER = Number.MAX_SAFE_INTEGER;
 
 interface Row {
   lease_id: string;
@@ -38,10 +42,9 @@ export class Sessions {
       node_id: nodeId,
       boot_id: bootId,
       deadline_ms: deadlineMs,
-      is_over: 0,
+      ask_after_ms: 0,
     };
     return askStore(this.db, async (db) => {
-      await db`DELETE FROM belljar_sessions WHERE deadline_ms < ${Date.now() - KEEP_MS}`;
       await db`INSERT INTO belljar_sessions ${db(row)} ON CONFLICT (lease_id) DO NOTHING`;
     });
   }
@@ -56,17 +59,30 @@ export class Sessions {
     return row && toRoute(row);
   }
 
-  /** Those a daemon has not said are over, the ones due first. */
+  /** Those a daemon has not said are over, the ones due first. Forgets those whose handles no longer work. */
   async running(nodeId: string, limit: number): Promise<Route[]> {
-    const rows: Row[] = await askStore(
-      this.db,
-      (db) => db`SELECT * FROM belljar_sessions WHERE node_id = ${nodeId} AND is_over = 0
-        ORDER BY deadline_ms LIMIT ${limit}`,
-    );
+    const now = Date.now();
+    const rows: Row[] = await askStore(this.db, async (db) => {
+      await db`DELETE FROM belljar_sessions WHERE deadline_ms < ${now - KEEP_MS}`;
+      return db`SELECT * FROM belljar_sessions WHERE node_id = ${nodeId} AND ask_after_ms <= ${now}
+        ORDER BY deadline_ms LIMIT ${limit}`;
+    });
     return rows.map(toRoute);
   }
 
-  async over(leaseId: string): Promise<void> {
-    await askStore(this.db, (db) => db`UPDATE belljar_sessions SET is_over = 1 WHERE lease_id = ${leaseId}`);
+  /** Has one router tell of a session's end, however many hear of it. Nobody asks again once `tell` is done. */
+  async over(leaseId: string, tell: () => Promise<unknown>): Promise<void> {
+    const now = Date.now();
+    const claimed = await askStore(
+      this.db,
+      (db) => db`UPDATE belljar_sessions SET ask_after_ms = ${now + CLAIM_MS}
+        WHERE lease_id = ${leaseId} AND ask_after_ms <= ${now} RETURNING lease_id`,
+    );
+    if (!claimed.length) return;
+    await tell();
+    await askStore(
+      this.db,
+      (db) => db`UPDATE belljar_sessions SET ask_after_ms = ${NEVER} WHERE lease_id = ${leaseId}`,
+    );
   }
 }

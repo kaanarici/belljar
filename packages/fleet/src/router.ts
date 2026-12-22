@@ -173,9 +173,6 @@ export function startRouter(options: RouterOptions): RouterServer {
   const reconciler = reconcileMs > 0 && setInterval(() => void intents.reconcile().catch(log), reconcileMs);
   if (reconciler) reconciler.unref();
   let isDraining = false;
-  /** Events already reported from here; the database keeps replicas from reporting one twice. */
-  const reported = new Map<string, Promise<unknown>>();
-
   /** Settles once it is written down. */
   function report(
     event: AuditEventType & WebhookEvent,
@@ -184,9 +181,6 @@ export function startRouter(options: RouterOptions): RouterServer {
   ): Promise<unknown> {
     // A session starts once and ends once, whoever notices.
     const id = `${event === "lease.created" ? "created" : "ended"}:${leaseId}`;
-    const known = reported.get(id);
-    if (known) return known;
-    if (reported.size > 100_000) reported.clear();
     audit.record({
       id,
       event,
@@ -195,17 +189,11 @@ export function startRouter(options: RouterOptions): RouterServer {
       outcome: event === "lease.lost" ? "error" : "ok",
       reason,
     });
-    const written = Promise.all([audit.flush(), webhooks.emit(principalId, event, leaseId, id)]);
-    reported.set(id, written);
-    return written;
+    return Promise.all([audit.flush(), webhooks.emit(principalId, event, leaseId, id)]);
   }
 
-  /** Tells of a session's end, and stops asking about it once that is written down. */
-  function end(route: Route, { event, reason }: Omit<LeaseEnd, "leaseId">): void {
-    void report(event, route, reason)
-      .then(() => sessions.over(route.leaseId))
-      .catch(log);
-  }
+  const end = (route: Route, { event, reason }: Omit<LeaseEnd, "leaseId">): void =>
+    void sessions.over(route.leaseId, () => report(event, route, reason)).catch(log);
 
   /** Asks a daemon which of its sessions are over. Nobody else can say, and it may not have been asked in time. */
   async function learnEnds(node: Node, about?: readonly Route[]): Promise<void> {
