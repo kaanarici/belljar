@@ -91,6 +91,11 @@ export function deleteLeaseSecret(
   return leaseVault(custody, leaseId, generation).delete(name);
 }
 
+/** Disables further fill/inject/register while keeping redaction active until teardown archival finishes. */
+export function sealLeaseSecrets(custody: Custody, leaseId: string): void {
+  custody.leases.get(leaseId)?.secretVault?.sealForTeardown();
+}
+
 /** Wipes every lease secret (and zeroes TOTP keys); safe on an ended or unknown lease. */
 export function clearLeaseSecrets(custody: Custody, leaseId: string): void {
   custody.leases.get(leaseId)?.secretVault?.clear();

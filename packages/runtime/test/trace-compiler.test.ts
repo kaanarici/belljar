@@ -312,7 +312,8 @@ describe("compileTrace", () => {
       if (!add) throw new Error(`unexpected page:\n${snapshot.tree}`);
       recordedRef = add.ref;
       expect((await session.act({ op: "click", target: add })).effect).not.toBe("refused");
-      await expect(session.run([{ op: "press", key: "Tab" }])).rejects.toThrow(/not recorded/);
+      expect((await session.run([{ op: "press", key: "Tab" }])).ok).toBe(true);
+      await expect(session.openTab()).rejects.toThrow(/not recorded/);
       return trace.stop(keys.privateKeyPem);
     });
     expect(chromeHits).toEqual(["/api/cart"]);
@@ -320,7 +321,7 @@ describe("compileTrace", () => {
       expect(signed.ndjson).not.toContain(leaked);
 
     const verified = parseAndVerifyTrace(signed.ndjson, keys.publicKeyPem);
-    expect(verified.entries.map((e) => e.kind)).toEqual(["navigate", "snapshot", "action", "http"]);
+    expect(verified.entries.map((e) => e.kind)).toEqual(["navigate", "snapshot", "action", "http", "action"]);
     const workflow = compileTrace(verified);
     expect(workflow.steps).toMatchObject([
       { kind: "navigate", url: `${origin}/shop`, expectedFinalUrl: `${origin}/shop` },
@@ -330,6 +331,7 @@ describe("compileTrace", () => {
         targetDescriptor: { role: "button", name: "Add to cart" },
       },
       { kind: "http_replay", url: `${origin}/api/cart` },
+      { kind: "browser_action", step: { op: "press", key: "Tab" } },
     ]);
 
     // A banner button inserted first takes the recorded positional ref; semantic replay still hits the target.
@@ -337,7 +339,7 @@ describe("compileTrace", () => {
     chromeHits.length = 0;
     await withSession(async (session) => {
       const result = await workflow.run({ session, egressPolicy });
-      expect(result).toMatchObject({ ok: true, browserStepCount: 2, httpReplayCount: 1 });
+      expect(result).toMatchObject({ ok: true, browserStepCount: 3, httpReplayCount: 1 });
       expect((await session.snapshot()).nodes[recordedRef]?.name).toBe("Accept cookies");
     });
     expect(chromeHits).toEqual(["/api/cart"]);

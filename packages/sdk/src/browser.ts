@@ -196,6 +196,13 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     this.#remote().artifacts.downloadLeaseArtifact(lease, filename, destPath);
   /** Files staged in a live lease's uploads dir (workspace mounts included) with the paths `upload` takes. */
   readonly listLeaseUploads = (lease: string) => this.#remote().artifacts.listLeaseUploads(lease);
+  readonly listLeaseTraces = (lease: string) => this.#remote().artifacts.listLeaseTraces(lease);
+  readonly downloadLeaseTrace = (
+    lease: string,
+    traceId: string,
+    destPath?: string,
+    options?: { readonly publicKeyPem?: string },
+  ) => this.#remote().artifacts.downloadLeaseTrace(lease, traceId, destPath, options);
   readonly #hooks = () => this.#remote().webhooks;
   readonly registerWebhook = (input: Contracts.CreateWebhook) => this.#hooks().registerWebhook(input);
   readonly listWebhooks = () => this.#hooks().listWebhooks();

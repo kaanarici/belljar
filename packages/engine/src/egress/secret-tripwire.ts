@@ -115,6 +115,7 @@ export class SecretVault implements Contracts.SecretResolver {
   readonly #secrets = new Map<string, StoredSecret>();
   readonly #registerListeners = new Set<() => void>();
   #redactionOrder: ReadonlyArray<{ readonly text: string; readonly replacement: string }> = [];
+  #sealed = false;
 
   register(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
     const tx = this.registerWithRestore(name, value, options);
@@ -128,6 +129,9 @@ export class SecretVault implements Contracts.SecretResolver {
     value: string,
     options: Contracts.SecretScopeOptions,
   ): SecretRegistrationTx {
+    if (this.#sealed) {
+      throw new SecretVaultError("invalid_secret", "secret vault sealed for lease teardown");
+    }
     if (!SECRET_NAME.test(name)) {
       throw new SecretVaultError("invalid_secret", "name must be 1-64 chars of [A-Za-z0-9_.-]");
     }
@@ -231,6 +235,9 @@ export class SecretVault implements Contracts.SecretResolver {
   }
 
   resolveForOrigin(name: string, currentOrigin: string, principalId?: string): string {
+    if (this.#sealed) {
+      throw new SecretVaultError("unknown_secret", "secret vault sealed for lease teardown");
+    }
     const secret = this.#secrets.get(name);
     if (!secret || !visibleTo(secret, principalId)) {
       throw new SecretVaultError("unknown_secret", `no secret named ${name}`);
@@ -259,6 +266,7 @@ export class SecretVault implements Contracts.SecretResolver {
 
   /** Blind injections whose origin, path, and method match `url`/`method`, for `principalId`'s session. */
   resolveBlindInjections(url: string, method: string, principalId?: string): BlindInjectionEntry[] {
+    if (this.#sealed) return [];
     const parsed = URL.parse(url);
     if (!parsed) return [];
     const out: BlindInjectionEntry[] = [];
@@ -381,7 +389,14 @@ export class SecretVault implements Contracts.SecretResolver {
     return deleted;
   }
 
+  /** Disables further fill/inject/register while keeping redaction and outbound tripwires active for teardown. */
+  sealForTeardown(): void {
+    this.#sealed = true;
+    for (const secret of this.#secrets.values()) secret.totpKey?.fill(0);
+  }
+
   clear(): void {
+    this.#sealed = true;
     for (const secret of this.#secrets.values()) secret.totpKey?.fill(0);
     this.#secrets.clear();
     this.#redactionOrder = [];

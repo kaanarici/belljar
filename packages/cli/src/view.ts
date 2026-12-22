@@ -407,14 +407,26 @@ ${rows}
 }
 
 /**
- * Reads `inputPath`, writes the HTML to `outPath` (or into a fresh private temp directory, so a shared
- * `/tmp` can't pre-plant the path), and returns the written path.
+ * Renders `text` (labeled `source`), writes the HTML to `outPath` (or into a fresh private temp directory),
+ * and returns the written path.
  */
-export function writeTimelineHtml(inputPath: string, outPath?: string): string {
-  const timeline = parseTimeline(readFileSync(inputPath, "utf8"), inputPath);
-  const name = `${basename(inputPath).replace(/[^\w.-]+/g, "_")}.html`;
+export function writeTimelineHtmlFromText(text: string, source: string, outPath?: string): string {
+  const timeline = parseTimeline(text, source);
+  const stem =
+    basename(source)
+      .replace(/[^\w.-]+/g, "_")
+      .slice(-120) || "trace";
+  const name = `${stem}.html`;
   const target = outPath ?? join(mkdtempSync(join(tmpdir(), "belljar-view-")), name);
   mkdirSync(dirname(target), { recursive: true });
   writeFileSync(target, renderTimelineHtml(timeline), { encoding: "utf8", mode: 0o600 });
   return target;
+}
+
+/**
+ * Reads `inputPath`, writes the HTML to `outPath` (or into a fresh private temp directory, so a shared
+ * `/tmp` can't pre-plant the path), and returns the written path.
+ */
+export function writeTimelineHtml(inputPath: string, outPath?: string): string {
+  return writeTimelineHtmlFromText(readFileSync(inputPath, "utf8"), inputPath, outPath);
 }

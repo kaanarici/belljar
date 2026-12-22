@@ -21,6 +21,7 @@ import { openSession } from "./browse-open.ts";
 import { runRecordingCommand } from "./browse-recording.ts";
 import { runSemanticCommand, SEMANTIC_SUBCOMMANDS } from "./browse-semantic.ts";
 import * as Browse from "./browse-state.ts";
+import { runBrowseTraceCommand } from "./browse-trace.ts";
 import { parseJson, requestOp, wireExit } from "./browse-wire.ts";
 import { parseHumanizeActionFlags } from "./stealth-flags.ts";
 
@@ -140,6 +141,7 @@ async function useSession(command: BrowseRequest) {
     );
   }
   if (sub === "recording") return runRecordingCommand(command, cursor, bearer, effectiveEndpoint);
+  if (sub === "trace") return runBrowseTraceCommand(command, cursor, bearer, effectiveEndpoint);
   const runOp = createRunner(command, cursor, bearer, effectiveEndpoint);
   if (SEMANTIC_SUBCOMMANDS.has(sub)) return runSemanticCommand(command, runOp, cursor);
   if (FILE_SUBCOMMANDS.has(sub)) return runFilesCommand(command, cursor, bearer, effectiveEndpoint, runOp);

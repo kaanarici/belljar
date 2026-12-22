@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
@@ -13,7 +13,7 @@ const outPathSchema = str(
   "New file inside the server's output dir (absolute or relative to it; never overwritten); default: a fresh subdir",
 );
 
-type OutputRoot = { configuredRoot: string; canonicalRoot: string };
+export type OutputRoot = { configuredRoot: string; canonicalRoot: string };
 
 /** The one directory MCP may write into: `--output-dir`, else a private temp dir made on first use. */
 export function outputRoot(configured: string | undefined): () => OutputRoot {
@@ -31,7 +31,7 @@ const inside = (root: string, path: string) => path === root || path.startsWith(
 const escapes = () => new ToolError("outPath must stay inside the MCP output dir", "out_path_outside_root");
 
 /** Resolves `raw` strictly inside `root`: no `..` segments, no symlinked parent, no existing file. */
-function outputPath(
+export function outputPath(
   { configuredRoot, canonicalRoot: root }: OutputRoot,
   raw: string | undefined,
   fallbackName: string,
@@ -55,11 +55,15 @@ function outputPath(
   if (!inside(root, realpathSync(ancestor))) throw escapes();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   if (!inside(root, realpathSync(dirname(path)))) throw escapes();
-  if (existsSync(path)) throw new ToolError("outPath already exists", "out_path_exists");
+  const existing = lstatSync(path, { throwIfNoEntry: false });
+  if (existing) {
+    if (existing.isSymbolicLink()) throw escapes();
+    throw new ToolError("outPath already exists", "out_path_exists");
+  }
   return path;
 }
 
-const rethrowExists = (error: unknown): never => {
+export const rethrowExists = (error: unknown): never => {
   if ((error as NodeJS.ErrnoException).code === "EEXIST")
     throw new ToolError("outPath already exists", "out_path_exists");
   throw error;

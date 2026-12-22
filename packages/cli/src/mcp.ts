@@ -17,6 +17,7 @@ import * as McpRegistry from "./mcp-registry.ts";
 import { secretTools } from "./mcp-secrets-tools.ts";
 import { type CancellableToolDef, semanticTools } from "./mcp-semantic.ts";
 import * as Tools from "./mcp-tools.ts";
+import { traceTools } from "./mcp-trace-tools.ts";
 import * as McpTransport from "./mcp-transport.ts";
 import { resolveSelfInvocation } from "./self-exec.ts";
 import { parseSessionStealthFlags, STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
@@ -53,12 +54,14 @@ export function createMcpHandler(options: McpServerOptions = {}): McpRegistry.Mc
     toolsRevision += 1;
     notify(McpRegistry.TOOLS_LIST_CHANGED);
   });
+  const outRoot = outputRoot(options.outputDir);
   const tools: Tools.ToolDef[] = [
     openTool(reg),
     ...pageTools(reg, options.allowEval === true),
     ...inspectAndHandoffTools(reg, options.allowDynamicMutations === true),
     ...sessionListTools(reg),
-    ...fileTools(reg, outputRoot(options.outputDir)),
+    ...fileTools(reg, outRoot),
+    ...traceTools(reg, outRoot),
     ...secretTools(reg),
     fetchTool(reg),
     ...semanticToolsFor(reg, options),
