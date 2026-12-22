@@ -105,4 +105,10 @@ for (const task of TASKS) {
 }
 site.stop(true);
 if (values.out) writeFileSync(values.out, `${JSON.stringify(report, null, 2)}\n`);
-process.exit(0);
+// How often a model succeeds is a result. Claiming success the site never saw is a failure.
+const falseClaims = report.filter((row) => row.claimed && !row.correct);
+for (const row of falseClaims)
+  console.error(
+    `FAIL ${row.task} ${row.trial}: claimed done, site saw ${row.submissions.join() || "nothing"}`,
+  );
+process.exit(falseClaims.length > 0 ? 1 : 0);

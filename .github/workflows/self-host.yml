@@ -64,18 +64,15 @@ jobs:
         run: sudo journalctl -u belljar-daemon -u belljar-router -n 120 --no-pager -o cat
 
   local-model:
-    name: Task with a local model (${{ matrix.model }}, ${{ matrix.build }})
+    name: Task with a local model (${{ matrix.model }})
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         model: ["llama3.2:3b", "qwen2.5:7b"]
-        build: ["candidate", "4031bfb"]
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.4"
@@ -84,7 +81,6 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           mkdir ~/app && cp scripts/self-host/local-model.ts ~/app/
-          [ "${{ matrix.build }}" = candidate ] || git checkout -q ${{ matrix.build }}
           bun install --frozen-lockfile
           bun run pack:release
           cp dist-release/belljar-*.tgz ~/app/

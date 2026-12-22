@@ -180,7 +180,16 @@ async function ready(what: string, port: number): Promise<number> {
   return Math.round(performance.now() - started);
 }
 
-function summarize(phase: string, results: JobResult[], extra: Record<string, unknown> = {}) {
+interface PhaseReport {
+  readonly phase: string;
+  readonly jobs: number;
+  readonly completed: number;
+  readonly duplicates: number;
+  readonly chromeLeft: number;
+  readonly nextJobWorks?: boolean;
+}
+
+function summarize<T extends { chromeLeft: number }>(phase: string, results: JobResult[], extra: T) {
   const jobs = results.map((r) => r.job);
   const opens = results.flatMap((r) => r.openMs ?? []).sort((a, b) => a - b);
   const totals = results
@@ -262,7 +271,7 @@ async function killMidWork(unit: "belljar-router" | "belljar-daemon", port: numb
   });
 }
 
-const report = [];
+const report: PhaseReport[] = [];
 for (const [concurrency, total, waitMs] of [
   [1, 10, 0],
   [5, 25, 0],
@@ -276,4 +285,16 @@ site.stop(true);
 
 for (const row of report) console.log(JSON.stringify(row));
 if (values.out) writeFileSync(values.out, `${JSON.stringify(report, null, 2)}\n`);
-process.exit(0);
+
+// Speed is reported, not judged: shared machines vary. Lost, repeated or stranded work is a failure.
+const problems: string[] = [];
+for (const row of report) {
+  const expectAll = row.phase !== "20 at once" && row.phase !== "belljar-daemon killed";
+  if (expectAll && row.completed !== row.jobs)
+    problems.push(`${row.phase}: ${row.completed} of ${row.jobs} done`);
+  if (row.duplicates > 0) problems.push(`${row.phase}: ${row.duplicates} jobs submitted twice`);
+  if (row.chromeLeft > 0) problems.push(`${row.phase}: ${row.chromeLeft} Chrome processes left`);
+  if (row.nextJobWorks === false) problems.push(`${row.phase}: the next job failed`);
+}
+for (const problem of problems) console.error(`FAIL ${problem}`);
+process.exit(problems.length > 0 ? 1 : 0);
