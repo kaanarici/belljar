@@ -8,7 +8,6 @@ import {
   object,
   type RegisterLeaseSecretRequest,
   record,
-  type SecretScopeOptions,
   SecretVaultError,
 } from "@belljar/contracts";
 

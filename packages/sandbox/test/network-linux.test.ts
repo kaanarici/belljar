@@ -2,18 +2,15 @@
 // The network card of a machine on a real kernel. A second namespace stands in for the machine, and a third for
 // the internet. Needs root: `sudo env "PATH=$PATH" bun test packages/sandbox/test/network-linux.test.ts`.
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import dgram from "node:dgram";
-import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Running, run, start } from "../src/host.ts";
 import { Slots, slotAt } from "../src/slots.ts";
 import { type NetnsTapConfig, TapNetwork } from "../src/tap-network.ts";
+import { inSite, SITE, sh, startInternet, TUNNEL_SERVER } from "./fake-internet.ts";
 
 const isRoot = process.platform === "linux" && process.getuid?.() === 0;
-const SITE = "1.2.3.4";
-const TUNNEL_SERVER = "1.2.3.5";
 const slot = slotAt(3);
 const slotsFrom3 = () => {
   const slots = new Slots();
@@ -21,68 +18,16 @@ const slotsFrom3 = () => {
   return slots;
 };
 let dir = "";
-let names: dgram.Socket;
-let upstreamDns = "";
-const running: Running[] = [];
-const sh = (line: string, input?: string) => run(["sh", "-ec", line], input);
-const inSite = (line: string) => sh(`ip netns exec bj-site sh -ec '${line}'`);
-
-/** A name server that knows a few names. */
-function answer(query: Buffer): Buffer {
-  let at = 12;
-  const labels: string[] = [];
-  for (let size = query[at++] ?? 0; size; size = query[at++] ?? 0) {
-    labels.push(query.toString("latin1", at, at + size));
-    at += size;
-  }
-  const known: Record<string, string> = { "site.test": SITE, "other.test": SITE, "inside.test": "10.0.0.1" };
-  const address = query.readUInt16BE(at) === 1 ? known[labels.join(".")] : undefined;
-  const head = Buffer.from(query.subarray(0, 12));
-  head.writeUInt16BE(address ? 0x8180 : 0x8183, 2);
-  head.writeUInt16BE(address ? 1 : 0, 6);
-  head.writeUInt32BE(0, 8);
-  const record = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, ...(address ?? "").split(".").map(Number)];
-  return Buffer.concat([head, query.subarray(12, at + 4), Buffer.from(address ? record : [])]);
-}
+let internet: Awaited<ReturnType<typeof startInternet>>;
 
 beforeAll(async () => {
   if (!isRoot) return;
   dir = mkdtempSync(join(tmpdir(), "belljar-net-"));
-  names = dgram.createSocket("udp4");
-  names.on("message", (query, { port, address }) => names.send(answer(query), port, address));
-  names.bind(0, "127.0.0.1");
-  await once(names, "listening");
-  upstreamDns = `127.0.0.1:${names.address().port}`;
-  await sh(`ip netns add bj-site
-    ip link add bjs0 type veth peer name bjs1 netns bj-site
-    ip addr add 1.2.3.1/24 dev bjs0
-    ip link set bjs0 up`);
-  await inSite(
-    `ip addr add ${SITE}/24 dev bjs1; ip addr add ${TUNNEL_SERVER}/24 dev bjs1; ip link set bjs1 up; ip link set lo up`,
-  );
-  writeFileSync(
-    join(dir, "site.ts"),
-    `for (const port of [80, 443, 8080]) Bun.serve({ port, hostname: "0.0.0.0", idleTimeout: 0,
-       fetch(req, server) {
-         const from = server.requestIP(req)?.address;
-         if (new URL(req.url).pathname !== "/slow") return new Response("site for " + from);
-         return new Response(async function* () { for (;;) { yield "x".repeat(1000); await Bun.sleep(20); } }());
-       } });
-     Bun.udpSocket({ port: 443, hostname: "0.0.0.0", socket: { data: (s, d, p, a) => void s.send("pong", p, a) } });
-     Bun.udpSocket({ port: 53, hostname: "0.0.0.0", socket: { data: (s, d, p, a) => void s.send(d, p, a) } });
-     console.log("up");`,
-  );
-  running.push(start(["ip", "netns", "exec", "bj-site", process.execPath, join(dir, "site.ts")]));
-  for (let i = 0; i < 100 && !(await inSite("ss -ltn").catch(() => "")).includes(":8080"); i++)
-    await Bun.sleep(50);
+  internet = await startInternet(dir);
 }, 30_000);
-
 afterAll(async () => {
-  if (!isRoot) return;
-  for (const one of running) await one.kill();
-  names.close();
-  await sh("ip netns del bj-site; ip link del bjs0 2>/dev/null || true");
-  rmSync(dir, { recursive: true, force: true });
+  await internet?.stop();
+  if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
 const cards: TapNetwork[] = [];
@@ -96,7 +41,12 @@ afterEach(async () => {
 /** The card, and a machine that uses it. */
 async function machine(config: NetnsTapConfig = {}) {
   const own = mkdtempSync(join(dir, "vm-"));
-  const card = new TapNetwork(slotsFrom3(), { upstreamDns, ...config }, { run, start }, own);
+  const card = new TapNetwork(
+    slotsFrom3(),
+    { upstreamDns: internet.upstreamDns, ...config },
+    { run, start },
+    own,
+  );
   await card.start();
   cards.push(card);
   mkdirSync("/etc/netns/bj-guest", { recursive: true });
