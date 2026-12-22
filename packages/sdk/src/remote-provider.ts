@@ -182,6 +182,7 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     path: string,
     init: { method: string; bearer: string; headers?: Record<string, string>; body?: unknown },
     leaseContext: { leaseId: string; generation: number },
+    signal?: AbortSignal,
   ): Promise<{ status: number; data: T; headers: Headers }> {
     const headers: Record<string, string> = {
       authorization: `Bearer ${init.bearer}`,
@@ -193,8 +194,8 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
       headers,
       redirect: "error",
       ...(init.body !== undefined ? { body: JSON.stringify(init.body, wireJsonReplacer) } : {}),
+      ...(signal ? { signal } : {}),
     });
-
     if (res.status === 204) return { status: 204, data: undefined as T, headers: res.headers };
     const rawText = await res.text();
     let parsed: unknown = null;
@@ -251,8 +252,9 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     try {
       const headers = { "idempotency-key": requestId };
       const create = { method: "POST", bearer: this.apiKey, headers, body: payload };
-      const { data } = await settleCreate(() =>
-        this.requestJson<Contracts.CreateReply>(`${HTTP_V1_ROUTES.leases}?waitMs=1000`, create, NO_LEASE),
+      const path = `${HTTP_V1_ROUTES.leases}?waitMs=1000`;
+      const { data } = await settleCreate((signal) =>
+        this.requestJson<Contracts.CreateReply>(path, create, NO_LEASE, signal),
       );
 
       this.tracked.set(data.acquired.leaseId, {
