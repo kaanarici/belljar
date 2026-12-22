@@ -1,7 +1,8 @@
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { CdpProtocolError } from "./cdp.ts";
-import type { ControlState, FrameRecord, HeldWorker } from "./control-state.ts";
+import { pushRefusal } from "./control-network.ts";
+import type { CdpTargetInfo, ControlState, FrameRecord, HeldWorker } from "./control-state.ts";
 import { redactUrl } from "./egress.ts";
 import { applyChildTargetIdentity } from "./identity.ts";
 import * as TargetPolicy from "./target-policy.ts";
@@ -27,6 +28,7 @@ type ChildState = Pick<
   | "workerSessions"
   | "heldWorkers"
   | "heldSessions"
+  | "earlyWorkers"
   | "runnableScripts"
   | "armWorkerFetch"
   | "browserFetch"
@@ -61,13 +63,71 @@ const resume = (ctx: ChildState, sid: string) =>
     .catch(() => debuglog("belljar")("control-frames: Child resume failed"));
 
 const HELD_WORKERS = TargetPolicy.BROWSER_WORKER_TARGET_TYPES;
+/** One of an extension. Those of the session's own begin with Fetch on, so any other is part of Chrome, not a page's. */
+const ofExtension = (url: unknown): boolean => String(url).startsWith("chrome-extension:");
 
-/** Notes a shared or service worker held at its start, whose requests then pause on the browser's own session. */
-function holdWorker(ctx: ChildState, sid: string, targetId: string, script?: string): HeldWorker {
+/** What to do with a target as it starts, decided when Chrome reports it: later the browser's Fetch may be on. */
+interface Start {
+  /** A shared or service worker whose requests pause on the browser's own session. */
+  readonly held?: HeldWorker;
+  /** One that began before that was on. It must not run while requests are guarded; `closeEarlierWorkers` closes it. */
+  readonly early?: boolean;
+}
+
+function startOf(ctx: ChildState, sid: string, info: TargetInfo, waiting: boolean): Start {
+  const { type, targetId } = info ?? {};
+  if (!HELD_WORKERS.has(String(type)) || typeof targetId !== "string") return {};
+  const extension = ofExtension(info?.url);
+  const script = type === "service_worker" && !extension ? String(info?.url) : undefined;
+  if (script && !ctx.interceptsEveryRequest) ctx.runnableScripts.add(script);
+  if (!waiting || !ctx.browserFetch) {
+    if (extension) return {};
+    ctx.earlyWorkers.set(targetId, [...(ctx.earlyWorkers.get(targetId) ?? []), sid]);
+    return { early: waiting };
+  }
   const held = ctx.heldWorkers.get(targetId) ?? { sessionId: sid, ...(script ? { script } : {}) };
   ctx.heldWorkers.set(targetId, held);
   ctx.heldSessions.add(sid);
-  return held;
+  return { held };
+}
+
+/**
+ * Closes every shared and service worker of this lease that began before Fetch was on for the browser. Chrome may
+ * never apply a pause to such a worker's own session, and does not say. Resolves once they are gone.
+ */
+export async function closeEarlierWorkers(ctx: ControlState): Promise<void> {
+  const earlier = async () => {
+    const { targetInfos } = await ctx.cdp.send<{ targetInfos?: CdpTargetInfo[] }>("Target.getTargets");
+    const found = (targetInfos ?? []).filter(
+      (t) => HELD_WORKERS.has(t.type) && !ofExtension(t.url) && !ctx.heldWorkers.has(t.targetId),
+    );
+    if (found.length === 0 || ctx.hasExtensions) return found;
+    const contextId = await ctx.ensureTabContext();
+    return found.filter((t) => t.browserContextId === contextId);
+  };
+  let left = await earlier();
+  for (const { targetId, type, url } of left) {
+    // Either fails for one that has just ended by itself. What counts is that Chrome no longer lists it, and it lists
+    // a closed worker for as long as anything is attached to it.
+    const quietly = (method: string, params: Record<string, unknown>) =>
+      ctx.cdp.send(method, params).catch(() => debuglog("belljar")(`control-frames: ${method} failed`));
+    await quietly("Target.closeTarget", { targetId });
+    for (const sessionId of ctx.earlyWorkers.get(targetId) ?? [])
+      await quietly("Target.detachFromTarget", { sessionId });
+    pushRefusal(ctx, {
+      requestId: targetId,
+      method: "GET",
+      url,
+      resourceType: "other",
+      blockedReason: `${type}_closed`,
+      requestHeaders: undefined,
+    });
+  }
+  for (let i = 0; left.length > 0; i++) {
+    if (i === 100) throw new Error(`${left.length} worker(s) from before the guard could not be closed`);
+    if (i > 0) await new Promise((resolve) => setTimeout(resolve, 20));
+    left = await earlier();
+  }
 }
 
 /**
@@ -81,8 +141,7 @@ function admitChild(
   ctx: ChildState,
   sid: string,
   type: string,
-  info: TargetInfo,
-  waiting: boolean,
+  { held, early }: Start,
   guard?: {
     patterns: readonly unknown[];
     strictFrames?: boolean;
@@ -91,13 +150,7 @@ function admitChild(
   },
 ): Promise<void> {
   ctx.childSessions.add(sid);
-  const holdable = waiting && HELD_WORKERS.has(type) && typeof info?.targetId === "string";
-  const url = String(info?.url);
-  const script = type === "service_worker" && !url.startsWith("chrome-extension:") ? url : undefined;
-  if (script && !ctx.interceptsEveryRequest) ctx.runnableScripts.add(script);
-  if (holdable && !ctx.browserFetch && ctx.guardsRequests) return Promise.resolve();
-  const held =
-    holdable && ctx.browserFetch ? holdWorker(ctx, sid, String(info?.targetId), script) : undefined;
+  if (early && ctx.guardsRequests) return Promise.resolve();
   if (type === "worker" || type === "shared_worker" || type === "service_worker") ctx.workerSessions.add(sid);
   if (ctx.identity && ctx.renderProfile) {
     applyChildTargetIdentity(ctx.cdp, sid, type, ctx.identity, ctx.renderProfile);
@@ -173,7 +226,7 @@ export function installChildTargets(ctx: ChildState): void {
             failClosed: ctx.interceptsEveryRequest,
           }
         : undefined;
-    admitChild(ctx, childSid, type, info, params.waitingForDebugger === true, guard);
+    admitChild(ctx, childSid, type, startOf(ctx, childSid, info, params.waitingForDebugger === true), guard);
   });
   ctx.addUnsubscriber(off);
 }
@@ -199,6 +252,7 @@ export function installBrowserWorkerGuard(
     if (!childSid || typeof type !== "string" || !allowedTypes.has(type)) return;
     if (seenSessions.has(childSid)) return;
     seenSessions.add(childSid);
+    const start = startOf(ctx, childSid, info, waitingForDebugger);
     const guard = ctx.readOnly
       ? {
           patterns: TargetPolicy.REQUEST_HOOK_PATTERNS,
@@ -230,11 +284,11 @@ export function installBrowserWorkerGuard(
               .then(() => undefined);
           }
           if (ctx.ownedSessions.has(childSid)) return;
-          return admitChild(ctx, childSid, type, info, waitingForDebugger, guard);
+          return admitChild(ctx, childSid, type, start, guard);
         }
         // Single-use extension Chrome processes host only one lease; spanning extension SWs live in the default context.
         if (ctx.hasExtensions || info?.browserContextId === contextId) {
-          return admitChild(ctx, childSid, type, info, waitingForDebugger, guard);
+          return admitChild(ctx, childSid, type, start, guard);
         }
       },
       // Identity-only sessions must not strand a worker paused; with a vault or hooks, stay paused (fail closed).

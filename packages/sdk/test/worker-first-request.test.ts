@@ -8,7 +8,7 @@ import https from "node:https";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createBrowser } from "../src/index.ts";
+import { createBrowser, type EgressPolicy } from "../src/index.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "belljar-worker-"));
 const [key, cert] = [join(dir, "key"), join(dir, "cert")];
@@ -29,6 +29,11 @@ const pages: Record<string, () => string> = {
     page(`new SharedWorker(URL.createObjectURL(new Blob([${JSON.stringify(worker())}], { type: "text/javascript" })))
       .port.onmessage = (event) => say(event.data);`),
   "/file": () => page(`new SharedWorker("/worker.js").port.onmessage = (event) => say(event.data);`),
+  "/busy": () => {
+    const send = `fetch("${other}/first", { method: "POST", body: "p=${encodeURIComponent(SECRET)}" }).catch(() => {})`;
+    const script = `URL.createObjectURL(new Blob([${JSON.stringify(`setInterval(() => ${send}, 50);`)}], { type: "text/javascript" }))`;
+    return page(`for (const name of ["a", "b", "c"]) new SharedWorker(${script}, name);`);
+  },
   "/service": () =>
     page(
       `navigator.serviceWorker.register("/worker.js").then(() => say("registered"), (error) => say(error.name));`,
@@ -108,6 +113,70 @@ describe.each([
     60_000,
   );
 });
+
+describe.each(["secret", "filter"] as const)("a late %s", (mode) => {
+  test("closes the workers that began before it, and nothing more arrives from them", async () => {
+    const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(cert, "utf8") });
+    try {
+      const session = await browser.open({ allow: [home, other] });
+      await session.goto(`${home}/busy`);
+      if (mode === "secret") {
+        browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
+        await session.act({ op: "eval", fn: "() => 1" });
+      } else {
+        session.use({ onRequest: (ctx) => (ctx.url.endsWith("/first") ? ctx.block("mine") : undefined) });
+        await session.whenHooksReady();
+      }
+      // One that was already on its way may still land.
+      await Bun.sleep(50);
+      arrived.length = 0;
+      await Bun.sleep(500);
+      expect(arrived).toEqual([]);
+      const closed = session.receipts().filter((r) => r.blockedReason === "shared_worker_closed");
+      expect(closed.length).toBeGreaterThan(0);
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+});
+
+test.each(["filter", "read-only"] as const)(
+  "a browser kept for the same principal hands nothing of a session with a %s to the next one",
+  async (mode) => {
+    const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(cert, "utf8") });
+    const open = (policy: EgressPolicy) =>
+      browser.open({
+        principalId: "same",
+        reusePrincipalSlot: true,
+        egressPolicy: { allowLoopbackOrigins: [home, other], ...policy },
+      });
+    try {
+      const first = await open(mode === "read-only" ? { readOnly: true } : {});
+      if (mode === "filter") {
+        // Never decides, so the worker's request is still paused when the session ends.
+        first.use({ onRequest: (ctx) => (ctx.url.endsWith("/first") ? new Promise(() => {}) : undefined) });
+        await first.whenHooksReady();
+      }
+      await first.goto(`${home}/file`);
+      await Bun.sleep(150);
+      await first.close();
+
+      // Without a rule of its own, this session answers no pause.
+      const second = await open({ followOffsiteRedirects: true });
+      expect(second.flightTrace().readiness?.bootMode).toBe("same_principal_reuse");
+      arrived.length = 0;
+      await second.goto(`${home}/file`, { timeoutMs: 5_000 });
+      const title = async () => (await second.act({ op: "eval", fn: "() => document.title" })).value;
+      for (let i = 0; i < 100 && (await title()) === "waiting"; i++) await Bun.sleep(50);
+      expect(await title()).toBe("runs");
+      expect(arrived).toContain("POST /first");
+      expect(second.receipts().filter((r) => !r.allowed && r.host === "127.0.0.1")).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  },
+  60_000,
+);
 
 test.each(["secret", "read-only"] as const)(
   "%s: a page hears that its service worker was refused",

@@ -53,3 +53,4 @@ export const EXTENSION_TARGET_TYPES: ReadonlySet<string> = new Set([
 ]);
 export const EXTENSION_AUTO_ATTACH = autoAttach(EXTENSION_TARGET_TYPES);
 export const WORKER_NESTED_AUTO_ATTACH = autoAttach(["worker"]);
+export const NO_AUTO_ATTACH = { autoAttach: false, waitForDebuggerOnStart: false, flatten: true } as const;

@@ -20,10 +20,21 @@ async function fakeControl(
 ) {
   const sent: Sent[] = [];
   const holding = new Set<string>();
+  const ignored = new Set<string | undefined>();
   const held: Array<() => void> = [];
   let deliver: ((raw: string) => void) | undefined;
+  /** Workers Chrome lists, by target id. */
+  const workers = new Map<string, string>();
   const reply = (msg: Sent): Record<string, unknown> => {
     switch (msg.method) {
+      case "Target.getTargets": {
+        const list = [...workers].map(([targetId, type]) => ({
+          targetId,
+          type,
+          url: `https://${targetId}.test/`,
+        }));
+        return { targetInfos: list.map((target) => ({ ...target, browserContextId: "context" })) };
+      }
       case "Target.getTargetInfo":
         return { targetInfo: { browserContextId: "context" } };
       case "Page.getFrameTree":
@@ -41,6 +52,7 @@ async function fakeControl(
       const msg = JSON.parse(raw) as Sent;
       sent.push(msg);
       const respond = () => deliver?.(JSON.stringify({ id: msg.id, result: reply(msg) }));
+      if (ignored.has(msg.sessionId)) return;
       if (holding.has(msg.method)) held.push(respond);
       else queueMicrotask(respond);
     },
@@ -77,8 +89,10 @@ async function fakeControl(
     control,
     bridge,
     sent,
+    workers,
     of,
     hold: (method: string) => holding.add(method),
+    ignore: (sessionId: string) => ignored.add(sessionId),
     release: async () => {
       holding.clear();
       for (const respond of held.splice(0)) respond();
@@ -263,17 +277,92 @@ describe("a shared or service worker's first request", () => {
     });
   }
 
-  test("a worker that began before Fetch was on for the browser does not run", async () => {
+  for (const late of ["secret", "request hook"])
+    test(`a late ${late} is confirmed only once every worker from before it is gone, and says so`, async () => {
+      const vault = new SecretVault();
+      const t = await fakeControl({ vault });
+      const guard = () => {
+        if (late === "request hook")
+          return t.control.setRequestHook(async () => ({ kind: "continue" as const }));
+        vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
+        return t.control.ensureSecretGuardsArmed();
+      };
+      t.workers.set("running", "shared_worker").set("service", "service_worker");
+      t.emit("Target.attachedToTarget", start("shared_worker", "running"), SID);
+      await flush();
+      expect(running(t)).toEqual(["running-session"]);
+
+      t.hold("Fetch.enable");
+      let confirmed = false;
+      const confirming = guard().then(() => {
+        confirmed = true;
+      });
+      // Chrome reports this one before it says that Fetch is on, so it may have begun first.
+      t.workers.set("starting", "shared_worker");
+      t.emit("Target.attachedToTarget", start("shared_worker", "starting"), SID);
+      await t.release();
+      await flush();
+      const closed = () => t.of("Target.closeTarget").map((m) => m.params?.targetId);
+      expect(closed()).toEqual(["running", "service", "starting"]);
+      expect(running(t)).toEqual(["running-session"]);
+      expect(confirmed).toBe(false);
+      t.workers.clear();
+      await confirming;
+      expect(t.control.networkReceipts().map((receipt) => [receipt.blockedReason, receipt.host])).toEqual([
+        ["shared_worker_closed", "running.test"],
+        ["service_worker_closed", "service.test"],
+        ["shared_worker_closed", "starting.test"],
+      ]);
+
+      // One that starts from now on is safe, and later guards leave it alone.
+      t.workers.set("later", "shared_worker");
+      t.emit("Target.attachedToTarget", start("shared_worker", "later"), SID);
+      await flush();
+      expect(running(t)).toEqual(["running-session", "later-session"]);
+      vault.register("SECOND", "correct-horse", SECRET_OPTIONS);
+      await t.control.ensureSecretGuardsArmed();
+      expect(closed()).toHaveLength(3);
+    });
+
+  test("a guard is not confirmed while a worker from before it will not close", async () => {
     const vault = new SecretVault();
     const t = await fakeControl({ vault });
-    t.hold("Fetch.enable");
+    t.workers.set("stubborn", "shared_worker");
     vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
-    t.emit("Target.attachedToTarget", start("shared_worker", "early"), SID);
-    await t.release();
-    expect(running(t)).toEqual([]);
-    t.emit("Target.attachedToTarget", start("shared_worker", "later"), SID);
+    await expect(t.control.ensureSecretGuardsArmed()).rejects.toThrow(/could not be closed/);
+  }, 10_000);
+
+  test("a frame or worker that ends before it answers does not hold the guard up", async () => {
+    const vault = new SecretVault();
+    const t = await fakeControl({ vault });
+    const frame = { type: "iframe", targetId: "brief", url: "" };
+    t.emit("Target.attachedToTarget", { sessionId: "brief-session", targetInfo: frame }, SID);
     await flush();
-    expect(running(t)).toEqual(["later-session"]);
+    // Chrome never answers what it was sent before it ended.
+    t.ignore("brief-session");
+    vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
+    const confirmed = t.control.ensureSecretGuardsArmed().then(() => "confirmed");
+    await flush();
+    t.emit("Target.detachedFromTarget", { sessionId: "brief-session" });
+    expect(await Promise.race([confirmed, Bun.sleep(1_000).then(() => "still waiting")])).toBe("confirmed");
+  });
+
+  test("closing the control ends the pause: workers are closed, what they had paused fails, and Fetch goes off", async () => {
+    const t = await fakeControl({});
+    await t.control.setRequestHook(() => new Promise(() => {}));
+    t.emit("Target.attachedToTarget", start("shared_worker", "worker"));
+    await flush();
+    t.emit("Fetch.requestPaused", request("undecided", "worker", "https://1.1.1.1/first"));
+    await flush();
+    const before = t.sent.length;
+    await t.control.close();
+    expect(
+      t.sent.slice(before).map((m) => [m.method, m.sessionId, m.params?.targetId ?? m.params?.requestId]),
+    ).toEqual([
+      ["Target.closeTarget", undefined, "worker"],
+      ["Fetch.failRequest", undefined, "undecided"],
+      ["Fetch.disable", undefined, undefined],
+    ]);
   });
 
   test("a new service worker's script is refused, so registering it fails; one that ran before may start again", async () => {

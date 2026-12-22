@@ -85,6 +85,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   /** Request-stage Fetch, socket rules and worker custody are on every session (from attach, or a late secret). */
   #secretGuardsArmed = false;
   #browserWorkerGuard = false;
+  #earlierWorkersClosed = false;
   #takePreAttachedExtensionTargets?: QuietBrowserControlOptions["takePreAttachedExtensionTargets"];
   readonly #state: ControlState;
   private get sessionId() {
@@ -146,15 +147,21 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     await Promise.all(enableCalls);
   }
 
-  /** Owner only, once: holds the context's browser-level workers (and extension targets) until armed. */
+  /**
+   * Owner only: holds the context's browser-level workers (and extension targets) until armed. While requests are
+   * guarded it resolves once no such worker is left that began before the browser's own Fetch was on.
+   */
   private async guardBrowserWorkers(): Promise<void> {
     if (this.role !== "owner") return;
-    const fetchReady = this.#state
-      .armWorkerFetch()
-      .catch(() => debuglog("belljar")("control: Browser Fetch unavailable"));
-    if (this.#browserWorkerGuard) return fetchReady;
+    await this.#state.armWorkerFetch();
+    if (!this.#browserWorkerGuard) await this.attachBrowserWorkers();
+    if (!this.#state.guardsRequests || this.#earlierWorkersClosed) return;
+    await ControlFrames.closeEarlierWorkers(this.#state);
+    this.#earlierWorkersClosed = true;
+  }
+
+  private async attachBrowserWorkers(): Promise<void> {
     this.#browserWorkerGuard = true;
-    await fetchReady;
     const preAttached = this.#takePreAttachedExtensionTargets?.() ?? [];
     this.#takePreAttachedExtensionTargets = undefined;
     ControlFrames.installBrowserWorkerGuard(this.#state, preAttached);
@@ -507,6 +514,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   async close(): Promise<void> {
     if (!this.#state.beginClose()) return;
     await this.#screencast?.close().catch(() => debuglog("belljar")("control: Screencast close failed"));
+    await this.#state.releaseWorkerFetch();
     this.#state.finishClose();
   }
 }

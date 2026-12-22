@@ -13,6 +13,7 @@ import { LeaseCustody } from "./lease-custody.ts";
 import * as LeaseSecrets from "./lease-secrets.ts";
 import { type ActiveLeaseRecord, bindSlot } from "./slot-binding.ts";
 import { destroyIdleSlots } from "./slot-teardown.ts";
+import * as TargetPolicy from "./target-policy.ts";
 
 export class LocalLeaseProvider implements Contracts.LeaseProvider {
   private readonly slots: BrowserSlots;
@@ -434,6 +435,9 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
             await slot.cdp.send("Target.disposeBrowserContext", {
               browserContextId: record.browserContextId,
             });
+            // What a session set on the browser itself must not reach the next one.
+            await slot.cdp.send("Fetch.disable");
+            await slot.cdp.send("Target.setAutoAttach", TargetPolicy.NO_AUTO_ATTACH);
             this.slots.principalReusableSlots.set(record.spec.principalId, slot);
             retainedAsWarm = true;
           } catch {

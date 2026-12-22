@@ -115,11 +115,15 @@ export class ControlState {
   readonly childSessions = new Set<string>();
   readonly workerSessions = new Set<string>();
   /** Whether Fetch is on for the browser's own session. See `armWorkerFetch`. */
-  browserFetch = false;
+  browserFetch: boolean;
+  /** Requests of `heldWorkers` paused there and not answered yet. */
+  readonly pausedOnBrowser = new Set<string>();
   /** Shared and service workers held at their start, by target id. Never forgotten: a request may outlive its worker. */
   readonly heldWorkers = new Map<string, HeldWorker>();
   /** Their sessions, whose requests pause on the browser's own session instead. */
   readonly heldSessions = new Set<string>();
+  /** Sessions of the workers that began before Fetch was on for the browser, by target id. */
+  readonly earlyWorkers = new Map<string, string[]>();
   /** Service workers of pages that were let run, so may start again without loading their script. */
   readonly runnableScripts = new Set<string>();
   readonly pendingChildArms = new Set<Promise<void>>();
@@ -195,6 +199,8 @@ export class ControlState {
     this.stripTypes = new Set(options.egressPolicy.stripResourceTypes ?? []);
     this.readOnly = options.egressPolicy.readOnly === true;
     this.hasExtensions = options.hasExtensions === true;
+    // `bindSlot` turns it on before any extension worker starts.
+    this.browserFetch = this.hasExtensions;
     this.readiness = options.readiness;
     this.userAgent = options.identity?.userAgent ?? options.userAgent ?? "";
     this.renderProfile = options.renderProfile;
@@ -419,7 +425,7 @@ export class ControlState {
    * Chrome reads the pause rules of a shared or service worker's own session when it sets the worker's connections up,
    * which may be before Belljar can send any: its first requests then go straight out. The rules of the browser's own
    * session hold for every connection made once it is on. So it is turned on before such a worker can start, for
-   * nothing at all, and for every pattern when there is one.
+   * nothing at all, and for every pattern when there is one. It ends with this control: see `releaseWorkerFetch`.
    */
   async armWorkerFetch(): Promise<void> {
     if (!this.browserFetch && !this.guardsRequests) return;
@@ -428,6 +434,25 @@ export class ControlState {
       patterns: patterns.length > 0 ? patterns : TargetPolicy.NO_REQUESTS,
     });
     this.browserFetch = true;
+  }
+
+  /** Closes the held workers and fails what they still have paused, so the pause outlives neither. */
+  async releaseWorkerFetch(): Promise<void> {
+    if (!this.browserFetch || this.role !== "owner") return;
+    const quietly = (method: string, params?: Record<string, unknown>) =>
+      this.cdp
+        .send(method, params, { timeoutMs: 2_000 })
+        .catch(() => debuglog("belljar")(`control-state: ${method} failed while closing`));
+    await Promise.all(
+      [...this.heldWorkers.keys()].map((targetId) => quietly("Target.closeTarget", { targetId })),
+    );
+    await Promise.all(
+      [...this.pausedOnBrowser].map((requestId) =>
+        quietly("Fetch.failRequest", { requestId, errorReason: "Aborted" }),
+      ),
+    );
+    await quietly("Fetch.disable");
+    this.browserFetch = false;
   }
 
   /** Socket rules for `sid` (Network enabled while active); sent only on change. */

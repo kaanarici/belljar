@@ -29,6 +29,7 @@ type FetchState = Pick<
   | "childSessions"
   | "heldWorkers"
   | "heldSessions"
+  | "pausedOnBrowser"
   | "interceptsEveryRequest"
   | "role"
   | "egressPolicy"
@@ -347,6 +348,7 @@ function resolvePaused(
   params: Record<string, unknown> = {},
 ): void {
   const session = sid === undefined || ctx.heldSessions.has(sid) ? undefined : sid;
+  ctx.pausedOnBrowser.delete(requestId);
   void ctx.cdp.send(method, { requestId, ...params }, session).catch((error: unknown) => {
     if (error instanceof CdpConnectionClosedError || method === "Fetch.failRequest") return;
     return ctx.cdp
@@ -438,6 +440,7 @@ export function installFetchInterceptor(ctx: FetchState): void {
       if (ctx.role === "owner") passOn(ctx, requestId, params);
       return;
     }
+    if (worker) ctx.pausedOnBrowser.add(requestId);
     const sid = session ?? (worker as HeldWorker).sessionId;
     if (!worker && !ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid)) return;
     const req = params.request as PausedRequest | undefined;
