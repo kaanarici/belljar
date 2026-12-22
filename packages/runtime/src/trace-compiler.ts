@@ -128,13 +128,16 @@ function compileHttp(entry: Trace.TraceHttpEntry): CompiledStep | undefined {
     Trace.scrubTraceUrl(entry.url) === entry.url &&
     !REDACTION_MARK.test(entry.url);
   if (!ok || entry.responseBody === undefined) return undefined;
+  const expectedSchema = inferJsonShape(entry.responseBody);
+  // A property name was redacted, so the live response can never match the recorded shape.
+  if (REDACTION_MARK.test(JSON.stringify(expectedSchema))) return undefined;
   return {
     kind: "http_replay",
     seq: entry.seq,
     method: "GET",
     url: entry.url,
     expectedStatus: entry.status,
-    expectedSchema: inferJsonShape(entry.responseBody),
+    expectedSchema,
     ...(entry.credentialed ? { credentialed: true as const } : {}),
   };
 }
