@@ -6,6 +6,7 @@ import type {
   EncryptedProfileMetadata,
   EncryptedProfileRecord,
   ProfileBundleData,
+  ProfileOriginStorage,
   SessionCookieState,
 } from "@belljar/contracts";
 import { validateStickyProfileFingerprint } from "@belljar/contracts/stealth";
@@ -37,6 +38,7 @@ import {
   type FileProfileStorage,
   MemoryProfileStorage,
   ProfileAuthError,
+  ProfileRefusedError,
   type ProfileStorage,
   ProfileStoreError,
   ProfileVersionConflictError,
@@ -144,6 +146,11 @@ function toKeyBuffer(raw: Uint8Array | Buffer, keyId: string): Buffer {
   return buf;
 }
 
+const holdsAnything = (origin: ProfileOriginStorage): boolean =>
+  [origin.localStorage, origin.sessionStorage, origin.indexedDb].some(
+    (kept) => kept && Object.keys(kept).length > 0,
+  );
+
 export class EncryptedProfileStore {
   private readonly keys = new Map<string, Buffer | (() => Uint8Array)>();
   private activeKeyId: string;
@@ -219,8 +226,8 @@ export class EncryptedProfileStore {
       if (existing.revokedAtMs !== undefined) {
         throw new ProfileAuthError("profile_revoked", params.profileId, "cannot overwrite a revoked profile");
       }
-      this.assertOpens(existing);
     }
+    const replaced = existing && this.openExisting(existing);
     const currentVersion = existing ? existing.version : 0;
     if (params.expectedVersion !== undefined && params.expectedVersion !== currentVersion) {
       throw new ProfileVersionConflictError(
@@ -230,6 +237,19 @@ export class EncryptedProfileStore {
         currentVersion,
       );
     }
+    const { cookies, origins } = params.data;
+    // There is no way to ask for either: nobody needs a login that signs nobody in, and an option for it would
+    // have to be explained in every client. To give one up, remove it or use another name.
+    if (cookies.length === 0 && replaced && replaced.cookies.length > 0)
+      throw new ProfileRefusedError(
+        "empty",
+        `Nothing was saved: the session has no cookies for these origins. The login saved as "${params.profileId}" has some and was kept.`,
+      );
+    if (cookies.length === 0 && !origins.some(holdsAnything))
+      throw new ProfileRefusedError(
+        "empty",
+        "Nothing was saved: there are no cookies and no storage for these origins. Sign in first, and check the origins.",
+      );
     const nextVersion = currentVersion + 1;
     const allowedOrigins = normalizeAllowedOrigins(params.allowedOrigins);
     const key = this.keyFor(this.activeKeyId);
@@ -266,9 +286,13 @@ export class EncryptedProfileStore {
   }
 
   /** Refuses to go on when `record` does not open with this store's keys: replacing it would lose it for good. */
-  private assertOpens(record: EncryptedProfileRecord): void {
+  private openExisting(record: EncryptedProfileRecord): ProfileBundleData {
     try {
-      this.decryptRecord(record, { principalId: record.principalId, profileId: record.profileId, nowMs: 0 });
+      return this.decryptRecord(record, {
+        principalId: record.principalId,
+        profileId: record.profileId,
+        nowMs: 0,
+      });
     } catch (error) {
       if (!(error instanceof ProfileAuthError)) throw error;
       throw new ProfileStoreError(
@@ -314,7 +338,7 @@ export class EncryptedProfileStore {
       context.principalId,
       context.profileId,
       record.version,
-      context.allowedOrigins ?? record.allowedOrigins,
+      context.allowedOrigins ? normalizeAllowedOrigins(context.allowedOrigins) : record.allowedOrigins,
     );
     let plaintext: string;
     try {

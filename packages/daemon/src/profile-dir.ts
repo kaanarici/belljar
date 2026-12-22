@@ -13,6 +13,7 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -41,6 +42,13 @@ export interface ProfileDir {
   readonly chosen: { readonly dir: boolean; readonly keyFile: boolean };
 }
 
+/** What decides which logins a server opens. */
+export interface LoginPlace {
+  readonly dir: string;
+  readonly keyFile: string;
+  readonly principalId: string;
+}
+
 /** Explicit values, else `BELLJAR_PROFILE_DIR` and `BELLJAR_PROFILE_KEY_FILE`, else `~/.belljar/profiles`. */
 export function resolveProfileDir(
   explicit: { dir?: string | undefined; keyFile?: string | undefined } = {},
@@ -65,6 +73,10 @@ function parseKey(raw: Buffer): Uint8Array | null {
   const b64 = Buffer.from(text, "base64");
   const isBase64 = b64.toString("base64").replace(/=+$/, "") === text.replace(/=+$/, "");
   return b64.byteLength === 32 && isBase64 ? new Uint8Array(b64) : null;
+}
+
+function samePath(a: string, b: string): boolean {
+  return a === b || (existsSync(a) && existsSync(b) && realpathSync(a) === realpathSync(b));
 }
 
 /** Where a disk has no links, a new key is there a moment before it is whole. */
@@ -139,11 +151,13 @@ export class LoginFolder {
   readonly #profiles: ProfileDir;
   readonly #files: FileProfileStorage;
   #createdKey = false;
+  #server: { readonly started: LoginPlace; readonly now: LoginPlace } | undefined;
 
   constructor(profiles: ProfileDir) {
     this.#profiles = profiles;
     this.#files = new FileProfileStorage(profiles.dir, {
       mustExist: profiles.chosen.dir,
+      ready: () => this.#assertServers(),
       confirm: (login, path) => this.#confirm(login, path),
     });
   }
@@ -164,6 +178,29 @@ export class LoginFolder {
       masterKey: () => this.#key(),
       asyncStorage: asyncFileStorage(this.#files),
     });
+  }
+
+  /**
+   * A session outlives the server that started it, and the next one may keep its logins elsewhere. From then on
+   * this folder, or this principal's part of it, is not where a login has to be to open again.
+   */
+  serverIs(started: LoginPlace, now: LoginPlace): void {
+    this.#server = { started, now };
+  }
+
+  #assertServers(): void {
+    if (!this.#server) return;
+    const { started, now } = this.#server;
+    const same =
+      started.principalId === now.principalId &&
+      samePath(started.dir, now.dir) &&
+      samePath(started.keyFile, now.keyFile);
+    if (same) return;
+    const say = (at: LoginPlace) => `${at.dir} with the key ${at.keyFile} for ${at.principalId}`;
+    throw new ProfileStoreError(
+      "other_server",
+      `this session was opened by a server that kept its logins in ${say(started)}; the server now uses ${say(now)}`,
+    );
   }
 
   /** The key as it is now, or a new one for a folder that holds nothing. */
@@ -209,6 +246,7 @@ export class LoginFolder {
 
   /** Throws unless a server started now would open `login`. */
   #confirm(login: EncryptedProfileRecord, path: string): void {
+    this.#assertServers();
     const { dir, keyFile } = this.#profiles;
     const key = readKey(keyFile);
     if (!key)

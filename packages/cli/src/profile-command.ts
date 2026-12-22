@@ -59,7 +59,7 @@ const PROFILE_IMPORT_SPEC: CliCommandSpec = {
     ),
     "key-file": option(
       "<path>",
-      "32-byte profile master key file; must exist (default: <store-dir>/master.key, created if missing)",
+      "32-byte profile master key file; must exist (default: <store-dir>/master.key, created for a folder that holds no logins yet)",
     ),
     origin: {
       type: "string",

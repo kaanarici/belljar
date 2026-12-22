@@ -51,7 +51,7 @@ SITE = "https://example.com"
 with create_browser(endpoint="http://127.0.0.1:8790", api_key="dev-secret") as browser:
     with browser.open(allow=[SITE]) as session:
         session.goto(SITE)
-        # Sign in here, then keep the login.
+        # Sign in here, then keep the login. A session with nothing to keep is refused.
         session.save_profile("acct", allowed_origins=[SITE])
 
     saved = ProfileOptions(profile_id="acct", allowed_origins=[SITE])

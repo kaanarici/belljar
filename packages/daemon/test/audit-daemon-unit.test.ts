@@ -205,7 +205,11 @@ describe("daemon audit log (no Chrome)", () => {
       principalId: "tenant-a",
       profileId: "login-a",
       allowedOrigins: ["https://app.example.test"],
-      data: { cookies: [], origins: [], savedAtMs: Date.now() },
+      data: {
+        cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
+        origins: [],
+        savedAtMs: Date.now(),
+      },
     });
     leaseA = await openLease(daemon.origin, KEY_A, {
       profileId: "login-a",

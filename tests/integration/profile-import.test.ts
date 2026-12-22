@@ -603,6 +603,17 @@ describe("profile import end-to-end into remote signed-in session", () => {
         domains: ["fixture.test"],
         conflicts: [],
       });
+      // An import that would sign nobody in: a partial address, and a site this Chrome holds no cookies for.
+      for (const [args, code] of [
+        [["--domain", "fixture.test", "--origin", "127.0.0.1:60088"], "invalid_origin"],
+        [["--domain", "elsewhere.test", "--profile", "new"], "empty"],
+      ] as const)
+        expect(
+          (await captureCliJson(["profile", "import", "--from-chrome", chromeDir, ...args, "--json"])).json,
+        ).toMatchObject({
+          ok: false,
+          code,
+        });
       expect(hashDirectoryTree(chromeDir)).toEqual(before);
     } finally {
       if (prevBelljarHome === undefined) delete process.env.BELLJAR_HOME;

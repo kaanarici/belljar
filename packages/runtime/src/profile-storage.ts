@@ -66,6 +66,7 @@ export class ProfileVersionConflictError extends BelljarError {
 }
 
 export type ProfileStoreErrorReason =
+  | "other_server"
   | "folder_missing"
   | "key_missing"
   | "key_damaged"
@@ -73,6 +74,18 @@ export type ProfileStoreErrorReason =
   | "login_damaged"
   | "storage_failed"
   | "busy";
+
+/** What was asked would not sign anyone in. The message is for whoever asked. */
+export class ProfileRefusedError extends BelljarError {
+  readonly code = "PROFILE_REFUSED";
+  readonly reason: "invalid_origin" | "no_page" | "empty";
+
+  constructor(reason: ProfileRefusedError["reason"], detail: string) {
+    super(detail);
+    this.name = "ProfileRefusedError";
+    this.reason = reason;
+  }
+}
 
 /** The host's folder of saved logins, or its key, cannot be used. The message is for whoever runs the host. */
 export class ProfileStoreError extends BelljarError {
@@ -192,6 +205,8 @@ export interface FileProfileStorageOptions {
   staleLockMs?: number;
   /** Refuse instead of creating the directory: someone chose it, so if it is not there, something is wrong. */
   mustExist?: boolean;
+  /** Throws when the directory is not to be used at all now. Asked before each read and each write. */
+  ready?: () => void;
   /**
    * Throws unless `login`, which is or will be in `path`, can be opened. Asked about every login read, and about
    * every one written once it is on disk but before it takes the place of an earlier one.
@@ -229,6 +244,7 @@ export class FileProfileStorage implements ProfileStorage {
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
   private readonly mustExist: boolean;
+  private readonly ready: FileProfileStorageOptions["ready"];
   private readonly confirm: FileProfileStorageOptions["confirm"];
 
   constructor(directory: string, options: FileProfileStorageOptions = {}) {
@@ -236,6 +252,7 @@ export class FileProfileStorage implements ProfileStorage {
     this.lockTimeoutMs = Math.max(20, options.lockTimeoutMs ?? 5_000);
     this.staleLockMs = Math.max(50, options.staleLockMs ?? 15_000);
     this.mustExist = options.mustExist === true;
+    this.ready = options.ready;
     this.confirm = options.confirm;
   }
 
@@ -352,8 +369,8 @@ export class FileProfileStorage implements ProfileStorage {
 
   /** Waits for `key`'s lock, yielding the pause before each new try. */
   private *acquire(key: string): Generator<number, () => void> {
-    if (this.mustExist) this.assertThere();
-    else mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    this.assertUsable();
+    if (!this.mustExist) mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const lockPath = `${this.filePathForKey(key)}.lock`;
     const lockToken = randomBytes(16).toString("hex");
     const deadline = Date.now() + this.lockTimeoutMs;
@@ -406,8 +423,9 @@ export class FileProfileStorage implements ProfileStorage {
     }
   }
 
-  private assertThere(): void {
-    if (!existsSync(this.directory))
+  private assertUsable(): void {
+    this.ready?.();
+    if (this.mustExist && !existsSync(this.directory))
       throw new ProfileStoreError(
         "folder_missing",
         `${this.directory} is not there. If it holds logins, its disk is not mounted. If it is new, create it first.`,
@@ -416,7 +434,7 @@ export class FileProfileStorage implements ProfileStorage {
 
   /** Null only when nothing is saved under `key`. One that cannot be read or opened must not pass for missing. */
   get(key: string): EncryptedProfileRecord | null {
-    if (this.mustExist) this.assertThere();
+    this.assertUsable();
     const path = this.filePathForKey(key);
     const record = readRecord(path);
     if (record === "damaged")
@@ -430,7 +448,7 @@ export class FileProfileStorage implements ProfileStorage {
 
   /** Every saved login, null for a damaged one. */
   *all(): Generator<EncryptedProfileRecord | null, void> {
-    if (this.mustExist) this.assertThere();
+    this.assertUsable();
     if (!existsSync(this.directory)) return;
     for (const name of onDisk(this.directory, () => readdirSync(this.directory))) {
       if (name.startsWith(".") || !name.endsWith(".json")) continue;

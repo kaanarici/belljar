@@ -1199,6 +1199,20 @@ describe("packages/runtime pure primitives", () => {
         }),
       ).toThrow(ProfileVersionConflictError);
 
+      // One that signs nobody in is refused, and does not take the place of one that does.
+      const app = "https://app.example.test";
+      for (const [profileId, localStorage, allowed, reason] of [
+        ["login-session", { a: "1" }, app, "empty"],
+        ["nothing", {}, app, "empty"],
+        ["partial", { a: "1" }, "app.example.test:443", "invalid_origin"],
+      ] as Array<[string, Record<string, string>, string, string]>) {
+        const data = { cookies: [], origins: [{ origin: app, localStorage }], savedAtMs: Date.now() };
+        expect(() =>
+          store2.save({ principalId: "tenant-disk", profileId, allowedOrigins: [allowed], data }),
+        ).toThrow(expect.objectContaining({ reason }));
+      }
+      expect(store2.load({ principalId: "tenant-disk", profileId: "nothing" })).toBeNull();
+
       // Another tenant's namespace is empty; a record copied into it fails closed (AAD)
       expect(store2.load({ principalId: "tenant-other", profileId: "login-session" })).toBeNull();
       const copied = new FileProfileStorage(dir);
@@ -1388,7 +1402,11 @@ describe("packages/runtime pure primitives", () => {
         profileId: "shared-key",
         allowedOrigins: ["https://app.example.test"],
         expectedVersion: 0,
-        data: { cookies: [], origins: [], savedAtMs: 1 },
+        data: {
+          cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
+          origins: [],
+          savedAtMs: 1,
+        },
       });
       expect(saved1.version).toBe(1);
 
@@ -1398,7 +1416,11 @@ describe("packages/runtime pure primitives", () => {
           profileId: "shared-key",
           allowedOrigins: ["https://app.example.test"],
           expectedVersion: 0,
-          data: { cookies: [], origins: [], savedAtMs: 2 },
+          data: {
+            cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
+            origins: [],
+            savedAtMs: 2,
+          },
         }),
       ).toThrow(ProfileVersionConflictError);
 
@@ -1409,7 +1431,11 @@ describe("packages/runtime pure primitives", () => {
           profileId: "shared-key",
           allowedOrigins: ["https://app.example.test"],
           expectedVersion: 0,
-          data: { cookies: [], origins: [], savedAtMs: 3 },
+          data: {
+            cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
+            origins: [],
+            savedAtMs: 3,
+          },
         }).version,
       ).toBe(1);
 
@@ -1471,7 +1497,11 @@ describe("packages/runtime pure primitives", () => {
         profileId: "shared-key",
         allowedOrigins: ["https://app.example.test"],
         expectedVersion: 1,
-        data: { cookies: [], origins: [], savedAtMs: 4 },
+        data: {
+          cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
+          origins: [],
+          savedAtMs: 4,
+        },
       });
       expect(saved2.version).toBe(2);
 
@@ -1485,7 +1515,11 @@ describe("packages/runtime pure primitives", () => {
           principalId: "tenant-fail",
           profileId: "fail-key",
           allowedOrigins: ["https://fail.example"],
-          data: { cookies: [], origins: [], savedAtMs: 1 },
+          data: {
+            cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
+            origins: [],
+            savedAtMs: 1,
+          },
         });
         const targetFile = join(failDir, readdirSync(failDir).find((f) => f.endsWith(".json"))!);
         rmSync(targetFile);

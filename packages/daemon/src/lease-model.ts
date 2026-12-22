@@ -7,6 +7,7 @@ import type { PinnedProxyHostMap, SecretRegistrationTx, SecretVaultLike } from "
 import {
   type LoadedProfile,
   ProfileAuthError,
+  ProfileRefusedError,
   ProfileStoreError,
   ProfileVersionConflictError,
   type RuntimeSession,
@@ -188,6 +189,16 @@ export function grantHttpError(
   return new DaemonHttpError(status, code, reason, undefined, { retryable: false, ...extra });
 }
 
+function profileRefusal(
+  status: number,
+  code: Contracts.WireErrorCode,
+  reason: string,
+  detail: string,
+): DaemonHttpError {
+  const name = `profile_${reason}`;
+  return new DaemonHttpError(status, code, name, undefined, undefined, `${code}: ${name}: ${detail}`);
+}
+
 export function profileHttpError(error: unknown): DaemonHttpError {
   if (error instanceof ProfileVersionConflictError) {
     return new DaemonHttpError(409, "stale_generation", "profile_version_conflict");
@@ -195,13 +206,21 @@ export function profileHttpError(error: unknown): DaemonHttpError {
   if (error instanceof ProfileAuthError) {
     return new DaemonHttpError(403, "forbidden", `profile_${error.reason}`);
   }
+  if (error instanceof ProfileRefusedError)
+    return profileRefusal(400, "bad_request", error.reason, error.message);
   if (error instanceof DaemonHttpError) return error;
   // The host's fault, not the caller's: tell the caller which, and whoever runs the host what to do about it.
   console.error(`belljar-daemon: ${error instanceof Error ? error.message : String(error)}`);
   if (!(error instanceof ProfileStoreError))
     return new DaemonHttpError(500, "internal_error", "profile_failed");
-  return error.reason === "busy"
-    ? new DaemonHttpError(503, "service_unavailable", "profile_busy", 1_000)
+  if (error.reason === "busy") return new DaemonHttpError(503, "service_unavailable", "profile_busy", 1_000);
+  return error.reason === "other_server"
+    ? profileRefusal(
+        500,
+        "internal_error",
+        error.reason,
+        "This session was opened by a server that kept its logins elsewhere. Open a new session.",
+      )
     : new DaemonHttpError(500, "internal_error", `profile_${error.reason}`);
 }
 

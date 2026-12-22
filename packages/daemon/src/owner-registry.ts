@@ -25,6 +25,7 @@ import {
   writeTombstone,
 } from "./owner-process.ts";
 import { type ControlClient, connectControl, type WireMsg } from "./owner-wire.ts";
+import type { LoginPlace } from "./profile-dir.ts";
 import type { DaemonWebhooks } from "./webhooks.ts";
 
 const OWNER_BOOT_MS = 15_000;
@@ -100,7 +101,11 @@ export class OwnerRegistry {
   constructor(
     private readonly dir: string,
     private readonly debug: Debug,
-    private readonly spawnArgs: { command: readonly string[]; env: Record<string, string | undefined> },
+    private readonly spawnArgs: {
+      command: readonly string[];
+      env: Record<string, string | undefined>;
+      logins?: LoginPlace | undefined;
+    },
     readonly maxOwners: number,
     private readonly probe: ProcessProbe = readProcessStart,
   ) {
@@ -336,7 +341,7 @@ export class OwnerRegistry {
         if (owner) this.forget(owner, !clean && !this.stopping);
       },
     );
-    client.bell.send({ t: "hello", ...(createKey ? { createKey } : {}) });
+    client.bell.send({ t: "hello", logins: this.spawnArgs.logins, ...(createKey ? { createKey } : {}) });
     const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), HELLO_MS).unref?.());
     const record = await Promise.race([helloP, timeout]);
     if (!record || clean || client.ch.closed) {

@@ -9,6 +9,7 @@ import fs, {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -130,7 +131,7 @@ describe("the key", () => {
     const script = `import { LoginFolder } from ${JSON.stringify(join(import.meta.dir, "../src/profile-dir.ts"))};
       await new LoginFolder(${JSON.stringify(profiles)}).serverStore().saveAsync({
         principalId: "me", profileId: "from-" + process.pid, allowedOrigins: [],
-        data: { cookies: [], origins: [], savedAtMs: 1 },
+        data: { cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }], origins: [], savedAtMs: 1 },
       });`;
     for (let round = 0; round < 3; round++) {
       rmSync(profiles.dir, { recursive: true, force: true });
@@ -181,11 +182,43 @@ describe("the key", () => {
   });
 });
 
+test("a session follows its login folder to a new path, and refuses once its server uses another", async () => {
+  await save("acct", "ada");
+  const folder = new LoginFolder(profiles);
+  const store = folder.serverStore();
+  const here = { dir: profiles.dir, keyFile: profiles.keyFile, principalId: "me" };
+  const again = async () => {
+    const login = await store.loadAsync({ principalId: "me", profileId: "acct" });
+    if (login) await store.saveAsync({ ...login.metadata, data: login.data });
+    return login?.data.cookies[0]?.value;
+  };
+  symlinkSync(profiles.dir, join(root, "same"));
+  folder.serverIs(here, { ...here, dir: join(root, "same") });
+  expect(await reasonOf(again())).toBe('worked: "ada"');
+  const before = contents();
+  for (const change of [
+    { dir: join(root, "other") },
+    { keyFile: join(root, "other.key") },
+    { principalId: "them" },
+  ]) {
+    folder.serverIs(here, { ...here, ...change });
+    expect(await reasonOf(again())).toBe("other_server");
+    expect(await reasonOf(store.loadAsync({ principalId: "me", profileId: "never-saved" }))).toBe(
+      "other_server",
+    );
+  }
+  expect(contents()).toEqual(before);
+});
+
 describe("while a server runs", () => {
   /** One server, which has saved a login already. */
   const running = async () => {
     const store = new LoginFolder(profiles).serverStore();
-    const data = { cookies: [], origins: [], savedAtMs: 1 };
+    const data = {
+      cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
+      origins: [],
+      savedAtMs: 1,
+    };
     const keep = (profileId: string) =>
       reasonOf(
         store.saveAsync({ principalId: "me", profileId, allowedOrigins: ORIGINS, data }).then(() => "saved"),

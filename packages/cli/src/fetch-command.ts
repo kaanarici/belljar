@@ -112,9 +112,6 @@ function loadCliProfileStore(profileIdRaw: string, profiles: ProfileDir): Encryp
   if (!PROFILE_ID_RE.test(profileIdRaw) || profileIdRaw === "." || profileIdRaw === "..") {
     throw new FetchPolicyError("fetch_failed", `Invalid --profile id "${profileIdRaw}"`);
   }
-  if (!existsSync(profiles.keyFile)) {
-    throw new FetchPolicyError("fetch_failed", `Profile master key file not found: ${profiles.keyFile}`);
-  }
   return new LoginFolder(profiles).store();
 }
 

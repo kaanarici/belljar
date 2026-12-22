@@ -157,11 +157,14 @@ sudo BELLJAR_INSTALL_ROLE=router bash deploy/install.sh
 - **One machine** needs no setup. The daemon keeps them in `~/.belljar/profiles`, with the key beside them in `master.key`. Both are created by the first save and readable only by your user; opening a login never creates either. Anyone who can read both can use the logins, so keep the key on another disk or in a mounted secret if that matters. `belljar profile import` and `belljar fetch --profile` use the same folder.
 - **A folder or key you choose** (`--profile-dir`, `--profile-key-file`) must be there already; Belljar doesn't create it. If it is missing, its disk is probably not mounted, and a login saved in its place would vanish once it is. Point `--profile-dir` at a folder on the disk, not at the mount point itself, which is still there when the disk isn't. For logins on such a disk use this flag and not `BELLJAR_HOME`, whose folders are created when missing. Make a key with `(umask 077; openssl rand -hex 32 > /path/to/key)`.
 - **Several nodes behind a router** must share one `--profile-dir` and one key file. Otherwise each node keeps its own: a session on another node answers `profile_not_found`, or opens an older login saved there.
+- **Tenants of a router** each have their own logins. The router won't start with a tenant named `local-user`, because that is the name a node saves its operator's own logins under. If you set `BELLJAR_DAEMON_PRINCIPAL` on a node, a tenant with that name shares them.
 - **In a container** put the folder and the key on a volume, or the logins go with the container.
 
-**What "saved" means.** Each save and each open uses the key and the folder as they are on disk at that moment, also in a server that has been running for weeks. A login is only reported as saved once it has been read back from the disk and opened with that key. So a server restarted with the same folder and key opens it.
+**What "saved" means.** Each save and each open uses the key and the folder as they are on disk at that moment, also in a server that has been running for weeks. A login is only reported as saved once it has been read back from the disk and opened with that key. So a server restarted with the same settings opens it. With `--owner-dir` a session can outlive its server; if the next one has another folder, key file or `BELLJAR_DAEMON_PRINCIPAL`, that session's saves are refused.
 
-**Keep a copy of the key.** Without it nobody can open the logins. A new key is made only for a folder that holds none, and a login that doesn't open is never replaced. When something is wrong, saving and opening give the same reason, and the daemon prints the file it is about (with `--owner-dir`, only the request gets the reason):
+**What is refused.** Belljar can't tell whether a site has signed you in, only whether there is anything to keep. A save with no cookies and no storage is refused, and so is one without cookies over a login that has some; to give a login up, remove its file or use another name. `allowed_origins` takes full addresses, such as `https://example.com` or `http://127.0.0.1:8080`, because cookies are looked up by them.
+
+**Keep a copy of the key.** Without it nobody can open the logins. A new key is made only for a folder that holds none, and a login that doesn't open is never replaced. When something is wrong with the folder, the key or a login, saving and opening give the same reason. A full or read-only disk only stops saving. The daemon prints the file it is about (with `--owner-dir`, only the request gets the reason):
 
 | Reason                        | What it means                                                                                     | What to do                                                           |
 | ----------------------------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
@@ -172,7 +175,12 @@ sudo BELLJAR_INSTALL_ROLE=router bash deploy/install.sh
 | `profile_login_damaged`       | This login's file can't be read, or doesn't open though others do                                 | Restore the file, or remove it and save the login again              |
 | `profile_aad_or_tag_mismatch` | The login opens, but not for the allowed origins in this request                                  | Ask for it with the same `allowed_origins` it was saved with         |
 | `profile_storage_failed`      | The disk is full, read-only or not accessible                                                     | Read the daemon's message                                            |
-| `profile_busy`                | Another process is saving the same login, or one on another host stopped halfway                  | Try again; a lock left on another host is ignored after 15 seconds   |
+| `profile_busy`                | Another process is saving the same login, or one stopped halfway                                  | Try again; a lock left behind is ignored after 15 seconds            |
+| `profile_version_conflict`    | The login changed since the version in `expected_version`, or while this save was under way       | Open it again, or save without `expected_version`                    |
+| `profile_other_server`        | The session was opened by a server with another folder, key file or principal                     | Open a new session                                                   |
+| `profile_empty`               | There are no cookies and no storage to keep, or no cookies while the login saved before has some  | Sign in first, and check `allowed_origins`                           |
+| `profile_no_page`             | The session isn't on a website yet                                                                | Open the site and sign in first                                      |
+| `profile_invalid_origin`      | An allowed origin isn't a full `http` or `https` address                                          | Write it as `https://example.com`                                    |
 
 ## CLI flags and environment variables
 

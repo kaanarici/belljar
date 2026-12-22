@@ -150,6 +150,7 @@ export {
   MemoryProfileStorage,
   onDisk,
   ProfileAuthError,
+  ProfileRefusedError,
   type ProfileStorage,
   ProfileStoreError,
   type ProfileStoreErrorReason,
@@ -163,6 +164,7 @@ export {
   generateProfileMasterKey,
   type LoadedProfile,
   type LoadProfileParams,
+  normalizeAllowedOrigins,
   type SaveProfileParams,
 } from "./profiles.ts";
 export {

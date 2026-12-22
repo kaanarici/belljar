@@ -87,7 +87,7 @@ if err != nil {
 if _, err := first.Goto(ctx, site[0], nil); err != nil {
 	log.Fatal(err)
 }
-// Sign in here, then keep the login.
+// Sign in here, then keep the login. A session with nothing to keep is refused.
 if _, err := first.SaveProfile(ctx, belljar.SaveProfileOptions{ProfileID: "acct", AllowedOrigins: site}); err != nil {
 	log.Fatal(err)
 }
