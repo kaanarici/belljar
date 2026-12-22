@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { loadOrCreateProfileKey, resolveProfileDir } from "@belljar/daemon/profile-dir";
+import { openProfileKey, resolveProfileDir } from "@belljar/daemon/profile-dir";
 import { EncryptedProfileStore, FileProfileStorage } from "@belljar/sdk";
 import {
   type CliCommandSpec,
@@ -159,17 +159,18 @@ async function runProfileImport(argv: readonly string[]): Promise<number> {
     return emitError(jsonOnly, "bad_request", ttlCheck.error, 1);
   }
 
-  const { dir: storeDir, keyFile } = resolveProfileDir({
+  const profiles = resolveProfileDir({
     dir: getTrimmedString(parsed.values["store-dir"]),
     keyFile: getTrimmedString(parsed.values["key-file"]),
   });
+  const { dir: storeDir, keyFile } = profiles;
   const chromeProfileName = getTrimmedString(parsed.values["chrome-profile"]) ?? "Default";
   const chromePath = getTrimmedString(parsed.values["chrome-path"]);
   const allowedOrigins = getStringList(parsed.values.origin);
   const useSystemKeychain = parsed.values["system-keychain"] === true;
 
   try {
-    const { key, created: keyCreated } = loadOrCreateProfileKey(keyFile);
+    const { key, created: keyCreated } = openProfileKey(profiles);
     const storage = new FileProfileStorage(storeDir);
     const store = new EncryptedProfileStore({ masterKey: key, storage });
     const result = await store.importFromChrome({

@@ -7,6 +7,7 @@ import type { PinnedProxyHostMap, SecretRegistrationTx, SecretVaultLike } from "
 import {
   type LoadedProfile,
   ProfileAuthError,
+  ProfileStoreError,
   ProfileVersionConflictError,
   type RuntimeSession,
 } from "@belljar/runtime";
@@ -192,9 +193,14 @@ export function profileHttpError(error: unknown): DaemonHttpError {
   if (error instanceof ProfileAuthError) {
     return new DaemonHttpError(403, "forbidden", `profile_${error.reason}`);
   }
-  return error instanceof DaemonHttpError
-    ? error
-    : new DaemonHttpError(500, "internal_error", "profile_failed");
+  if (error instanceof DaemonHttpError) return error;
+  // The host's fault, not the caller's: tell the caller which, and whoever runs the host what to do about it.
+  console.error(`belljar-daemon: ${error instanceof Error ? error.message : String(error)}`);
+  if (!(error instanceof ProfileStoreError))
+    return new DaemonHttpError(500, "internal_error", "profile_failed");
+  return error.reason === "busy"
+    ? new DaemonHttpError(503, "service_unavailable", "profile_busy", 1_000)
+    : new DaemonHttpError(500, "internal_error", `profile_${error.reason}`);
 }
 
 export function isLeaseEndedOrEnding(managed: ManagedLease): boolean {

@@ -7,8 +7,9 @@ import {
   type SessionCookieState,
 } from "@belljar/contracts";
 import type { StoredGraduatedPlanRecord } from "@belljar/contracts/control-store";
-import { type EncryptedProfileStore, GraduatedReadRegistry, ProfileAuthError } from "@belljar/runtime";
+import { type EncryptedProfileStore, GraduatedReadRegistry } from "@belljar/runtime";
 import type { DaemonAudit } from "./audit-wiring.ts";
+import { profileHttpError } from "./lease-model.ts";
 
 const log = debuglog("belljar");
 
@@ -79,14 +80,8 @@ export async function loadPlanCookies(
   try {
     loaded = await profileStore.loadAsync({ principalId, profileId: auth.profileId });
   } catch (error) {
-    if (error instanceof ProfileAuthError)
-      return { refusal: { status: 403, code: "forbidden", reason: `profile_${error.reason}` } };
-    log(
-      "graduated-reads: profile load failed for %s: %s",
-      auth.profileId,
-      error instanceof Error ? error.name : typeof error,
-    );
-    return { refusal: { status: 500, code: "internal_error", reason: "profile_load_failed" } };
+    const { status, code, reason = code } = profileHttpError(error);
+    return { refusal: { status, code, reason } };
   }
   if (!loaded) return { refusal: { status: 404, code: "not_found", reason: "profile_not_found" } };
   const allowed = new Set(loaded.metadata.allowedOrigins);

@@ -14,6 +14,7 @@ import {
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-policy.ts";
 import type { DaemonAuthStore } from "./auth.ts";
 import { assertAllowedRequestOrigin, badRequest, makeJsonResponse, readBoundedJson } from "./http-request.ts";
+import { profileHttpError } from "./lease-model.ts";
 import type { DaemonLeaseManager } from "./leases.ts";
 import { DaemonHttpError } from "./ops.ts";
 
@@ -114,8 +115,8 @@ async function checkProfile(
     loaded = await store.loadAsync({ principalId, profileId });
   } catch (error) {
     if (error instanceof ProfileAuthError) throw profileRefusal(error);
-    log("fetch: profile load failed: %s", error instanceof Error ? error.name : typeof error);
-    throw new FetchRefusal(500, "internal_error", "profile_load_failed");
+    const { status, code, reason = code } = profileHttpError(error);
+    throw new FetchRefusal(status, code, reason);
   }
   if (!loaded) throw new FetchRefusal(404, "not_found", "profile_not_found");
 }

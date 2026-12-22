@@ -34,9 +34,11 @@ import {
   saveProfileAsync,
 } from "./profile-artifact-storage.ts";
 import {
+  type FileProfileStorage,
   MemoryProfileStorage,
   ProfileAuthError,
   type ProfileStorage,
+  ProfileStoreError,
   ProfileVersionConflictError,
 } from "./profile-storage.ts";
 
@@ -74,6 +76,7 @@ export {
   ProfileAuthError,
   type ProfileAuthErrorReason,
   type ProfileStorage,
+  ProfileStoreError,
   ProfileVersionConflictError,
 } from "./profile-storage.ts";
 
@@ -219,6 +222,7 @@ export class EncryptedProfileStore {
       if (existing.revokedAtMs !== undefined) {
         throw new ProfileAuthError("profile_revoked", params.profileId, "cannot overwrite a revoked profile");
       }
+      this.assertOpens(existing);
     }
     const currentVersion = existing ? existing.version : 0;
     if (params.expectedVersion !== undefined && params.expectedVersion !== currentVersion) {
@@ -262,6 +266,20 @@ export class EncryptedProfileStore {
         ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
       },
     };
+  }
+
+  /** Refuses to go on when `record` does not open with this store's keys: replacing it would lose it for good. */
+  private assertOpens(record: EncryptedProfileRecord): void {
+    try {
+      this.decryptRecord(record, { principalId: record.principalId, profileId: record.profileId, nowMs: 0 });
+    } catch (error) {
+      if (!(error instanceof ProfileAuthError)) throw error;
+      throw new ProfileStoreError(
+        "login_damaged",
+        `the login saved as "${record.profileId}" does not open with this key, so it was not replaced`,
+        { cause: error },
+      );
+    }
   }
 
   rotateKey(keyId: string, masterKey: Uint8Array | Buffer): void {
@@ -507,4 +525,19 @@ export class EncryptedProfileStore {
       expiredCount: read.expiredCount,
     };
   }
+}
+
+/** `files` for a server: while another process holds a lock, this one goes on answering. */
+export function asyncFileStorage(files: FileProfileStorage): AsyncProfileStorage {
+  return {
+    async get(principalId, profileId) {
+      const record = files.get(profileStorageKey(principalId, profileId));
+      return record && { record };
+    },
+    async put(principalId, profileId, record, options) {
+      await files.putAsync(profileStorageKey(principalId, profileId), record, options?.expectedVersion);
+      return undefined;
+    },
+    delete: (principalId, profileId) => files.deleteAsync(profileStorageKey(principalId, profileId)),
+  };
 }

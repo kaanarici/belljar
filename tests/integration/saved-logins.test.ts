@@ -45,9 +45,13 @@ async function start(args: string[] = [], env: Record<string, string> = {}) {
     {
       env: { ...process.env, BELLJAR_DAEMON_API_KEY: "dev-secret", BELLJAR_HOME: home, ...env },
       stdout: "pipe",
-      stderr: "ignore",
+      stderr: "pipe",
     },
   );
+  let errors = "";
+  void (async () => {
+    for await (const chunk of daemon.stderr) errors += new TextDecoder().decode(chunk);
+  })();
   let out = "";
   for await (const chunk of daemon.stdout) {
     out += new TextDecoder().decode(chunk);
@@ -57,7 +61,7 @@ async function start(args: string[] = [], env: Record<string, string> = {}) {
     daemon.kill("SIGTERM");
     await daemon.exited;
   };
-  return { url: JSON.parse(out).url as string, [Symbol.asyncDispose]: stop };
+  return { url: JSON.parse(out).url as string, errors: () => errors, [Symbol.asyncDispose]: stop };
 }
 
 /** The first block in `language` of an SDK's README that talks to a server, aimed at this test's server and site. */
@@ -144,14 +148,58 @@ test("a server that also takes a router keeps logins, and nodes that share a fol
   expect(cookies.at(-1)).toBe("login=ada");
 }, 90_000);
 
-test("processes that race to create the key all get the same one", async () => {
-  const keyFile = join(root, "race/master.key");
-  const script = `import { loadOrCreateProfileKey } from ${JSON.stringify(join(repo, "packages/daemon/src/profile-dir.ts"))};
-    console.log(Buffer.from(loadOrCreateProfileKey(${JSON.stringify(keyFile)}).key).toString("hex"));`;
-  const keys = await Promise.all(
-    Array.from({ length: 8 }, () => new Response(Bun.spawn([process.execPath, "-e", script]).stdout).text()),
-  );
-  expect(new Set(keys).size).toBe(1);
-  expect(keys[0]).toMatch(/^[0-9a-f]{64}\n$/);
-  expect(readdirSync(join(root, "race"))).toEqual(["master.key"]);
-}, 30_000);
+test("a key or a lock that is not right is named to the caller and the operator, and costs nothing saved", async () => {
+  const dir = join(root, "trouble");
+  const keyFile = join(root, "trouble-key");
+  await using server = await start(["--profile-dir", dir, "--profile-key-file", keyFile]);
+  await run(["python3", "-c", example("python", "python", server.url)]);
+  const login = join(dir, readdirSync(dir).find((name) => name.endsWith(".json")) as string);
+  const saved = readFileSync(login);
+  const key = readFileSync(keyFile);
+  const open = async (url: string) => {
+    const res = await fetch(`${url}/v1/leases`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer dev-secret",
+        "content-type": "application/json",
+        "idempotency-key": crypto.randomUUID(),
+      },
+      body: JSON.stringify({ ttlMs: 10_000, profileId: "acct" }),
+    });
+    return ((await res.json()) as { error?: { reason: string } }).error?.reason;
+  };
+  for (const [damage, reason] of [
+    [() => rmSync(keyFile), "profile_key_missing"],
+    [() => writeFileSync(keyFile, ""), "profile_key_damaged"],
+    [() => writeFileSync(keyFile, "0".repeat(64)), "profile_key_wrong"],
+  ] as const) {
+    damage();
+    await using restarted = await start(["--profile-dir", dir, "--profile-key-file", keyFile]);
+    expect(await open(restarted.url)).toBe(reason);
+    expect(restarted.errors()).toContain(keyFile);
+    expect(readFileSync(login).equals(saved)).toBe(true);
+  }
+  writeFileSync(keyFile, key);
+
+  // While another process is at work on this login, the server still answers everyone else.
+  const holder = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60_000)"]);
+  await Bun.sleep(50);
+  writeFileSync(`${login}.lock`, JSON.stringify({ token: "held", pid: holder.pid, createdAtMs: Date.now() }));
+  try {
+    const saving = Bun.spawn(["python3", "-c", example("python", "python", server.url)], {
+      env: { ...process.env, PYTHONPATH: join(repo, "sdks/python/src") },
+      stderr: "pipe",
+    });
+    let slowest = 0;
+    while (saving.exitCode === null) {
+      const began = performance.now();
+      await fetch(`${server.url}/healthz`);
+      slowest = Math.max(slowest, performance.now() - began);
+      await Bun.sleep(20);
+    }
+    expect(await new Response(saving.stderr).text()).toContain("profile_busy");
+    expect(slowest).toBeLessThan(2_000);
+  } finally {
+    holder.kill();
+  }
+}, 90_000);

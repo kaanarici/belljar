@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parsePemCertificates, SUPPORTED_PROXY_PROTOCOLS } from "@belljar/contracts/proxy";
-import { readProfileKey, resolveProfileDir } from "@belljar/daemon/profile-dir";
+import { openProfileKey, type ProfileDir, resolveProfileDir } from "@belljar/daemon/profile-dir";
 import {
   createDefaultNavigationPolicyRegistry,
   EncryptedProfileStore,
@@ -109,16 +109,16 @@ function loadPoliciesFromFile(registry: NavigationPolicyRegistry, filePath: stri
   }
 }
 
-function loadCliProfileStore(profileIdRaw: string, storeDir: string, keyFile: string): EncryptedProfileStore {
+function loadCliProfileStore(profileIdRaw: string, profiles: ProfileDir): EncryptedProfileStore {
   if (!PROFILE_ID_RE.test(profileIdRaw) || profileIdRaw === "." || profileIdRaw === "..") {
     throw new FetchPolicyError("fetch_failed", `Invalid --profile id "${profileIdRaw}"`);
   }
-  if (!existsSync(keyFile)) {
-    throw new FetchPolicyError("fetch_failed", `Profile master key file not found: ${keyFile}`);
+  if (!existsSync(profiles.keyFile)) {
+    throw new FetchPolicyError("fetch_failed", `Profile master key file not found: ${profiles.keyFile}`);
   }
   return new EncryptedProfileStore({
-    masterKey: readProfileKey(keyFile),
-    storage: new FileProfileStorage(storeDir),
+    masterKey: openProfileKey(profiles).key,
+    storage: new FileProfileStorage(profiles.dir),
   });
 }
 
@@ -228,7 +228,7 @@ export async function runFetchCommand(argv: readonly string[], deps: FetchComman
     ];
     let profile: FetchPageOptions["profile"];
     if (profileId) {
-      const { dir: storeDir, keyFile } = resolveProfileDir({
+      const profiles = resolveProfileDir({
         dir: getTrimmedString(parsed.values["profile-dir"]),
         keyFile: getTrimmedString(parsed.values["profile-key-file"]),
       });
@@ -236,7 +236,7 @@ export async function runFetchCommand(argv: readonly string[], deps: FetchComman
         getTrimmedString(parsed.values.principal) ??
         process.env.BELLJAR_DAEMON_PRINCIPAL?.trim() ??
         "local-user";
-      profile = { store: loadCliProfileStore(profileId, storeDir, keyFile), profileId, principalId };
+      profile = { store: loadCliProfileStore(profileId, profiles), profileId, principalId };
     }
 
     const result = await fetchPage(targetUrl, {

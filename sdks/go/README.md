@@ -70,7 +70,7 @@ Start a server on your own machine, or point at a router:
 BELLJAR_DAEMON_API_KEY=dev-secret belljar daemon --port 8790
 ```
 
-Log in once and save it, then open later sessions already signed in. The server keeps saved logins encrypted in `~/.belljar/profiles` ([where, and behind a router](../../docs/DEPLOYMENT.md#saved-logins)):
+Log in once and save it, then open later sessions already signed in. The server keeps saved logins encrypted in `~/.belljar/profiles`, with their key beside them, so anyone who can read both files can use the logins. [Saved logins](../../docs/DEPLOYMENT.md#saved-logins) says how to keep the key elsewhere, and what to do behind a router.
 
 ```go
 browser := belljar.CreateBrowser(belljar.Options{

@@ -18,12 +18,16 @@ export type SessionDirKind = (typeof KINDS)[number];
 function processSpace(): string {
   return process.platform === "linux" ? readlinkSync("/proc/self/ns/pid") : "";
 }
-const HOST = createHash("sha256").update(`${hostname()}\0${processSpace()}`).digest("hex").slice(0, 8);
-const OWNED = new RegExp(`^belljar-(?:${KINDS.join("|")})-${HOST}-(\\d+)-[A-Za-z0-9]{6}$`);
+/** Names this host, and on Linux this container, among those that may share a directory. */
+export const HOST_ID = createHash("sha256")
+  .update(`${hostname()}\0${processSpace()}`)
+  .digest("hex")
+  .slice(0, 8);
+const OWNED = new RegExp(`^belljar-(?:${KINDS.join("|")})-${HOST_ID}-(\\d+)-[A-Za-z0-9]{6}$`);
 
 /** A new private (0700) directory owned by this process. */
 export function createSessionDir(kind: SessionDirKind, root = tmpdir()): string {
-  return mkdtempSync(join(root, `belljar-${kind}-${HOST}-${process.pid}-`));
+  return mkdtempSync(join(root, `belljar-${kind}-${HOST_ID}-${process.pid}-`));
 }
 
 /**

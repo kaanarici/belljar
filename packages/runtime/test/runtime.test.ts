@@ -1559,7 +1559,7 @@ describe("packages/runtime pure primitives", () => {
           JSON.stringify({
             token: "owner-a-live-token",
             pid: liveChild.pid,
-            createdAtMs: Date.now() - 10_000,
+            createdAtMs: Date.now(),
           }),
           { encoding: "utf8", mode: 0o600 },
         );
