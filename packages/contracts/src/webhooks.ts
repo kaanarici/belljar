@@ -240,7 +240,7 @@ export class Webhooks {
     return AbortSignal.any([signal, AbortSignal.timeout(this.options.timeoutMs ?? 5_000)]);
   }
 
-  #track(what: string, work: Promise<void>): void {
+  #track(what: string, work: Promise<void>): Promise<void> {
     const tracked = work
       .catch((error: unknown) => debuglog("belljar")(`webhooks: ${what} failed: ${error}`))
       .finally(() => {
@@ -248,12 +248,21 @@ export class Webhooks {
         this.#deliverWaiting();
       });
     this.#work.add(tracked);
+    return tracked;
   }
 
-  /** Queues `event` for every subscription. Replicas that see the same event pass the same `eventId`. */
-  emit(principalId: string, event: WebhookEvent, leaseId: string, eventId: string = randomUUID()): void {
+  /**
+   * Queues `event` for every subscription, and settles once it is in the queue. Replicas that see the same
+   * event pass the same `eventId`.
+   */
+  async emit(
+    principalId: string,
+    event: WebhookEvent,
+    leaseId: string,
+    eventId: string = randomUUID(),
+  ): Promise<void> {
     if (!this.#stop.signal.aborted)
-      this.#track(
+      await this.#track(
         "queueing",
         inTurn(`webhooks ${principalId}`, () => this.#queue(principalId, event, leaseId, eventId)),
       );

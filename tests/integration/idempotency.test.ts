@@ -3,9 +3,42 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
+import { startDaemon } from "@belljar/daemon";
+import { startRouter } from "@belljar/fleet";
 import { createBrowser } from "@belljar/sdk";
 
-describe("Idempotent act() and run() execution", () => {
+const apiKey = "belljar_sk_idempotency_0123456789";
+const token = "belljar_svc_idempotency_0123456789";
+const local = { warmPoolSize: 1, maxConcurrent: 2 };
+
+/** The same browser, driven from this process, through a daemon, or through a router in front of one. */
+async function start(where: string) {
+  if (where === "local") return { browser: createBrowser(local), stop: async () => {} };
+  const daemon = startDaemon({
+    nodeId: "n",
+    apiKeys: [{ keyId: "k", principalId: "p", key: apiKey, allowAnyLoopback: true }],
+    routerServiceTokens: [{ token, allowAnyLoopback: true }],
+    capacityReaderKeys: [token],
+    local,
+  });
+  const router = startRouter({
+    nodes: [{ nodeId: "n", origin: daemon.origin }],
+    apiKeys: [{ keyId: "k", principalId: "p", key: apiKey }],
+    routeSecret: "a route secret of more than 32 bytes",
+    intentsDb: ":memory:",
+    capacityKey: token,
+    nodeServiceToken: token,
+  });
+  await router.ready;
+  const endpoint = where === "daemon" ? daemon.origin : router.origin;
+  const stop = async () => {
+    await router.close();
+    await daemon.close();
+  };
+  return { browser: createBrowser({ endpoint, apiKey }), stop };
+}
+
+describe.each(["local", "daemon", "router"])("Idempotent act() and run() execution (%s)", (where) => {
   let server: http.Server;
   let origin: string;
 
@@ -41,10 +74,9 @@ describe("Idempotent act() and run() execution", () => {
   });
 
   test("act() and run() deduplicate identical replays, deduplicate concurrent in-flight retries, and refuse payload conflicts", async () => {
-    const browser = createBrowser({ warmPoolSize: 1, maxConcurrent: 2 });
+    const { browser, stop } = await start(where);
     try {
       const session = await browser.open({
-        principalId: "idem-test-principal",
         egressPolicy: { allowLoopbackOrigins: [origin] },
       });
       try {
@@ -142,6 +174,7 @@ describe("Idempotent act() and run() execution", () => {
       }
     } finally {
       await browser.close();
+      await stop();
     }
-  });
+  }, 60_000);
 });

@@ -26,6 +26,8 @@ export const WIRE_LIMITS = {
   STREAM_CHUNK_BYTES: 64 * 1024,
   MAX_BATCH_STEPS: 64,
   MAX_QUEUED_OPS_PER_LEASE: 8,
+  /** Sessions one `POST /v1/lease-ends` may ask about. */
+  MAX_LEASE_ENDS: 1_000,
   DEFAULT_CREATE_WAIT_MS: 250,
   MAX_CREATE_WAIT_MS: 1_000,
   MAX_GET_WAIT_MS: 2_000,
@@ -53,6 +55,9 @@ export const WS_CLOSE_CODES = {
   LEASE_ENDED: 4410,
 } as const;
 
+/** Names the run whose log an action is written to. */
+export const EFFECT_RUN_HEADER = "x-belljar-effect-run";
+
 export const HTTP_V1_ROUTES = {
   livez: "/livez",
   readyz: "/readyz",
@@ -62,6 +67,7 @@ export const HTTP_V1_ROUTES = {
   version: "/v1/version",
   health: "/v1/health",
   capacity: "/v1/capacity",
+  leaseEnds: "/v1/lease-ends",
   fetch: "/v1/fetch",
   leases: "/v1/leases",
   lease: (id: string) => `/v1/leases/${encodeURIComponent(id)}`,
@@ -422,6 +428,13 @@ export interface OpReply<K extends OpName = OpName> {
   value: OpMap[K]["result"];
   meta: SessionMetaDelta;
   evidence?: SessionEvidence;
+}
+
+/** What `POST /v1/lease-ends` says of a session that is over. */
+export interface LeaseEnd {
+  leaseId: string;
+  event: "lease.ended" | "lease.lost";
+  reason: string;
 }
 
 export type NodeLifecycleState = "healthy" | "not_ready" | "draining" | "shutting_down";

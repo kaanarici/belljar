@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // The daemons behind a router: which ones answer, and which has the most room as far as is known.
-import { type CapacityV1, HTTP_V1_ROUTES } from "@belljar/contracts";
+import { type CapacityV1, HTTP_V1_ROUTES, ignored, type LeaseEnd } from "@belljar/contracts";
+
+const log = ignored("nodes");
 
 export interface NodeConfig {
   readonly nodeId: string;
@@ -18,8 +20,12 @@ export class Node {
   /** What it last said, until it stops answering. */
   capacity?: CapacityV1;
   #seenAtMs = 0;
-  /** Creates sent since it last said how full it is. */
+  /** Creates sent to it, and how many of those it had been sent when it was asked how full it is. */
   sent = 0;
+  #counted = 0;
+  /** Looks at it may overlap: one that began before the last one that ended says nothing new. */
+  #looks = 0;
+  #lastLook = 0;
 
   constructor(
     { nodeId, origin }: NodeConfig,
@@ -29,30 +35,44 @@ export class Node {
     this.origin = new URL(origin).origin;
   }
 
+  /** Has answered lately. One missed answer is not an outage. */
+  get isReachable(): boolean {
+    return Date.now() - this.#seenAtMs < FRESH_MS;
+  }
   get isOpen(): boolean {
-    return this.capacity?.state === "accepting" && Date.now() - this.#seenAtMs < FRESH_MS;
+    return this.capacity?.state === "accepting" && this.isReachable;
   }
   get room(): number {
     const { maxActiveSlots = 0, activeSlots = 0 } = this.capacity ?? {};
-    return maxActiveSlots - activeSlots - this.sent;
+    return maxActiveSlots - activeSlots - (this.sent - this.#counted);
+  }
+
+  async #ask<T>(path: string, json?: object): Promise<T> {
+    const { capacityKey = "", fetch } = this.options;
+    const reply = await fetch(`${this.origin}${path}`, {
+      ...(json && { method: "POST", body: JSON.stringify(json) }),
+      headers: { authorization: `Bearer ${capacityKey}`, "content-type": "application/json" },
+      signal: AbortSignal.timeout(ANSWER_MS),
+    });
+    if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
+    return (await reply.json()) as T;
   }
 
   async poll(): Promise<void> {
-    const { capacityKey = "", fetch } = this.options;
-    const init = {
-      headers: { authorization: `Bearer ${capacityKey}` },
-      signal: AbortSignal.timeout(ANSWER_MS),
-    };
-    const sent = this.sent;
-    try {
-      const reply = await fetch(`${this.origin}${HTTP_V1_ROUTES.capacity}`, init);
-      if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
-      this.capacity = (await reply.json()) as CapacityV1;
-      this.#seenAtMs = Date.now();
-      this.sent -= sent;
-    } catch {
-      this.capacity = undefined;
-    }
+    this.#looks += 1;
+    const [look, sent] = [this.#looks, this.sent];
+    const capacity = await this.#ask<CapacityV1>(HTTP_V1_ROUTES.capacity).catch(log);
+    if (look < this.#lastLook) return;
+    this.#lastLook = look;
+    this.capacity = capacity;
+    if (!capacity) return;
+    this.#seenAtMs = Date.now();
+    this.#counted = sent;
+  }
+
+  /** Which of these sessions are over, in the words of the daemon that ran them. */
+  async ends(leaseIds: readonly string[]): Promise<LeaseEnd[]> {
+    return (await this.#ask<{ ends: LeaseEnd[] }>(HTTP_V1_ROUTES.leaseEnds, { leaseIds })).ends;
   }
 }
 
@@ -60,10 +80,14 @@ export class Nodes {
   readonly #nodes: ReadonlyMap<string, Node>;
   readonly #timer: ReturnType<typeof setInterval>;
   #turn = 0;
-  /** One has answered since this router started. A later outage does not undo that. */
-  hasAnswered = false;
-
-  constructor(configs: readonly NodeConfig[], options: { capacityKey?: string; fetch: typeof fetch }) {
+  constructor(
+    configs: readonly NodeConfig[],
+    private readonly options: {
+      capacityKey?: string;
+      fetch: typeof fetch;
+      onAnswer: (node: Node) => Promise<void>;
+    },
+  ) {
     this.#nodes = new Map(configs.map((config) => [config.nodeId, new Node(config, options)]));
     this.#timer = setInterval(() => void this.poll(), POLL_MS);
     this.#timer.unref();
@@ -75,8 +99,11 @@ export class Nodes {
   get = (nodeId: string): Node | undefined => this.#nodes.get(nodeId);
 
   async poll(): Promise<void> {
-    await Promise.all(this.all.map((node) => node.poll()));
-    this.hasAnswered ||= this.all.some((node) => node.capacity);
+    const look = async (node: Node) => {
+      await node.poll();
+      if (node.capacity) await this.options.onAnswer(node);
+    };
+    await Promise.all(this.all.map(look));
   }
 
   /**

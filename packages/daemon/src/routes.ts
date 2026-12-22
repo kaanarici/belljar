@@ -10,6 +10,7 @@ import {
   decodeRotateProxyRequest,
   decodeSegment,
   decodeStartLeaseTraceRequest,
+  EFFECT_RUN_HEADER,
   extractBearerToken,
   fileReply,
   HTTP_V1_ROUTES,
@@ -37,7 +38,7 @@ import type { Server } from "bun";
 import { auditEgress, auditSecrets } from "./audit.ts";
 import { type DaemonCredentials, forbidden, requireActor, unauthorized } from "./auth.ts";
 import { gatewayFor, handleControl } from "./control.ts";
-import { actOnce, EFFECT_RUN_HEADER } from "./effects.ts";
+import { actOnce } from "./effects.ts";
 import { archiveTrace, receiveUpload, traceSummary } from "./files.ts";
 import type { Lease } from "./lease.ts";
 import { type LeaseManager, staleGeneration } from "./leases.ts";

@@ -39,7 +39,7 @@ const OPTIONS = {
     env: "BELLJAR_DAEMON_CAPACITY_KEY",
     value: "key",
     isSecret: true,
-    help: "Key that reads /v1/capacity",
+    help: "Key that reads /v1/capacity and /v1/lease-ends",
   },
   "router-service-token": {
     env: "BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN",

@@ -206,8 +206,9 @@ export class LeaseManager {
     if (!renderModes.includes(render.renderProfile.mode)) throw badRequest("render_mode_unsupported");
     const extensions = artifacts ? await stageExtensions(artifacts, principalId, extensionIds) : [];
     try {
-      await journal.reserve(key, bodyHash);
-      const browser = await this.#borrow(key, {
+      if (!(await journal.reserve(key, bodyHash)))
+        throw this.#refused("idempotency_journal_quota_exceeded", 5_000);
+      const browser = await this.#borrow(key, bodyHash, {
         principalId,
         capability: actor.capability,
         renderProfile: render.renderProfile,
@@ -247,7 +248,7 @@ export class LeaseManager {
   }
 
   /** A browser, or why there is none. */
-  async #borrow(key: CreateKey, spec: LeaseSpec): Promise<BrowserLease> {
+  async #borrow(key: CreateKey, bodyHash: string, spec: LeaseSpec): Promise<BrowserLease> {
     const { backend, journal } = this.options;
     try {
       return backend.acquire(spec);
@@ -255,7 +256,7 @@ export class LeaseManager {
       if (error instanceof LeaseRefusedError) {
         const { reason, retryAfterMs = 0 } = error;
         const refused = { reason: refusalReason(reason), retryAfterMs: Math.max(1_000, retryAfterMs) };
-        await journal.settle(key, { refused });
+        await journal.refuse(key, bodyHash, refused);
         throw this.#refused(refused.reason, refused.retryAfterMs);
       }
       // Nothing was started, so the key may be used again.
@@ -484,27 +485,28 @@ export class LeaseManager {
 
   /** Its browser is gone, whoever ended it. */
   async #retire(lease: Lease, receipt: Contracts.RetirementReceipt): Promise<Contracts.RetirementReceipt> {
-    const { principalId, keyId, leaseId, failureCode, acquired } = lease;
+    const { principalId, keyId: credentialId, leaseId, failureCode, acquired } = lease;
     const { journal, audit, webhooks } = this.options;
     const retirement = { ...sanitizeRetirementReceipt(receipt), ok: true, reaping: false } as const;
     lease.retirement = retirement;
     for (const extension of lease.extensions) extension.cleanup();
-    const isLost = failureCode !== undefined || receipt.reason === "engine_crash";
-    const event = isLost ? "lease.lost" : "lease.ended";
-    const reason = failureCode ?? receipt.reason;
-    audit.record({
-      event,
-      principalId,
-      credentialId: keyId,
-      leaseId,
-      outcome: isLost ? "error" : "ok",
-      reason,
-    });
+    const { event, reason } = endOf(lease);
+    const outcome = event === "lease.lost" ? "error" : "ok";
+    audit.record({ event, principalId, credentialId, leaseId, outcome, reason });
     webhooks.emit(principalId, event, leaseId);
     setTimeout(() => this.leases.delete(leaseId), KEEP_ENDED_MS).unref();
     const key = this.#keys.get(lease);
     if (key) await journal.settle(key, { acquired, retirement, failureCode });
     return retirement;
+  }
+
+  /** Which of these sessions are over, and how each ended. One nobody here knows went with the boot that had it. */
+  async ends(leaseIds: readonly string[]): Promise<Contracts.LeaseEnd[]> {
+    const ends = leaseIds.map(async (leaseId) => {
+      const known = this.leases.get(leaseId) ?? (await this.options.journal.byLease(leaseId));
+      return known instanceof Lease && !known.retirement ? [] : [{ leaseId, ...endOf(known) }];
+    });
+    return (await Promise.all(ends)).flat();
   }
 
   /** The process that had the session is gone. Nobody else can say what became of it. */
@@ -559,6 +561,16 @@ export class LeaseManager {
     const timedOut = !(areCreatesDone && areEnded && isBackendClosed);
     return { ok: !timedOut && unreapedCount === 0, timedOut, unreapedCount };
   }
+}
+
+/** What the end of a session is called, wherever it is told. */
+function endOf(
+  over: Pick<JournalRecord, "retirement" | "failureCode"> = {},
+): Omit<Contracts.LeaseEnd, "leaseId"> {
+  const { retirement, failureCode } = over;
+  if (!retirement) return { event: "lease.lost", reason: "owner_boot_lost" };
+  const isLost = failureCode !== undefined || retirement.reason === "engine_crash";
+  return { event: isLost ? "lease.lost" : "lease.ended", reason: failureCode ?? retirement.reason };
 }
 
 const endedStatus = (

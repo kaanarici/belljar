@@ -67,7 +67,6 @@
         "@belljar/contracts": "workspace:*",
         "@belljar/engine": "workspace:*",
         "@belljar/oracle": "workspace:*",
-        "@belljar/sandbox": "workspace:*",
         "@belljar/sdk": "workspace:*",
       },
     },
