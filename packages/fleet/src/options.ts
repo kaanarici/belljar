@@ -60,7 +60,7 @@ const OPTIONS = {
     env: "BELLJAR_FLEET_CAPACITY_KEY",
     value: "key",
     isSecret: true,
-    help: "Key that reads the daemons' /v1/capacity",
+    help: "Key that reads the daemons' /v1/capacity and /v1/lease-ends",
   },
   "node-service-token": {
     env: "BELLJAR_FLEET_NODE_SERVICE_TOKEN",

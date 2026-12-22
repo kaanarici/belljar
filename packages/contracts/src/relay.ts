@@ -4,7 +4,7 @@ import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import { BoundedSocket } from "./bounded-socket.ts";
 import { UPLOAD_FILENAME_HEADER } from "./file-transfer.ts";
 import { badRequest, HttpError } from "./http-server.ts";
-import { HTTP_V1_ROUTES, WIRE_LIMITS, WS_CLOSE_CODES } from "./http-types.ts";
+import { EFFECT_RUN_HEADER, HTTP_V1_ROUTES, WIRE_LIMITS, WS_CLOSE_CODES } from "./http-types.ts";
 import { liveStreamBody } from "./http-v1.ts";
 import { isLoopbackHost } from "./ip.ts";
 
@@ -14,7 +14,7 @@ const PASSED_ON = [
   "accept",
   "if-match",
   "idempotency-key",
-  "x-belljar-effect-run",
+  EFFECT_RUN_HEADER,
   UPLOAD_FILENAME_HEADER,
 ];
 /** Say something about one connection, or between servers. */
@@ -73,7 +73,7 @@ export interface LeaseRelay {
   /** The server that has the session, and its id there. */
   readonly inside: string;
   readonly leaseId: string;
-  /** What callers see instead. */
+  /** Where callers find it instead. Its id is the same for them. */
   readonly outside: string;
   readonly handle: string;
   readonly headers?: Readonly<Record<string, string>>;
@@ -93,12 +93,13 @@ export async function relayLease(
     });
   const [, path = ""] = /^\/v1\/leases\/[^/]+(.*)$/.exec(url.pathname) ?? [];
   const at = `${inside}${HTTP_V1_ROUTES.lease(leaseId)}`;
-  // The other server may know itself under another address than the one it is reached at here.
-  const address = new RegExp(`\\b(http|ws)s?://[^/"]+(?=/v1/leases/${leaseId}\\b)`, "g");
+  // Strings that are an address of the session. The other server may know itself under another one than here.
+  const address = new RegExp(`(?<!\\\\)"(?:(http|ws)s?://[^/"]+)?/v1/leases/${leaseId}(?=[/?"])`, "g");
   const rewrite = (json: string) =>
-    json
-      .replace(address, (_, kind) => (kind === "ws" ? outside.replace(/^http/, "ws") : outside))
-      .replaceAll(leaseId, handle);
+    json.replace(address, (_, kind?: string) => {
+      const origin = kind ? outside.replace(/^http/, kind) : "";
+      return `"${origin}${HTTP_V1_ROUTES.lease(handle)}`;
+    });
   const ask = (path: string) =>
     relayRequest(req, `${at}${path}${url.search}`, {
       headers,
