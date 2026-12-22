@@ -11,6 +11,7 @@ import {
   parseDisableFeaturesSwitch,
 } from "./chrome-args-policy.ts";
 import * as ChromeBinary from "./chrome-binary.ts";
+import { buildPersonaUserAgent, buildScreenInfoArg } from "./chrome-identity-args.ts";
 
 export { assertSafeChromeExtraArgs, ChromeArgRejectedError };
 
@@ -130,12 +131,12 @@ export function buildChromeArgs(
 
   const args: string[] = [];
   if (displayModeOf(options) === "headless-new") {
-    args.push("--headless=new", ChromeBinary.buildScreenInfoArg(options.renderProfile));
+    args.push("--headless=new", buildScreenInfoArg(options.renderProfile));
   }
   const cleanUserAgent = options.userAgent
     ? options.userAgent.replace(/HeadlessChrome\//g, "Chrome/")
     : options.chromeMajorVersion !== undefined
-      ? ChromeBinary.buildPersonaUserAgent(options.chromeMajorVersion, options.renderProfile)
+      ? buildPersonaUserAgent(options.chromeMajorVersion, options.renderProfile)
       : undefined;
   if (cleanUserAgent) {
     args.push(`--user-agent=${cleanUserAgent}`);
@@ -277,7 +278,7 @@ function prepareChromeLaunch(
   });
   const resolvedUserAgent =
     options.userAgent ??
-    ChromeBinary.buildPersonaUserAgent(
+    buildPersonaUserAgent(
       options.chromeMajorVersion ?? ChromeBinary.inspectChromeBinary(executablePath).major,
       options.renderProfile,
     );

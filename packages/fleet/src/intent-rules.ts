@@ -140,6 +140,8 @@ export interface MarkTerminalLostParams extends FencedIntentWrite {
   attemptId: string;
 }
 
+export type PlacedLease = Pick<PlacementAttempt, "nodeId" | "bootId"> & { readonly leaseId: string };
+
 export interface CreateIntentStore {
   isHealthy(): Promise<boolean>;
   reserveOrGet(params: ReserveIntentParams): Promise<ReserveIntentResult>;
@@ -158,6 +160,8 @@ export interface CreateIntentStore {
   compact(nowMs?: number): Promise<number>;
   count(): Promise<number>;
   get(principalId: string, credentialId: string, idempotencyKey: string): Promise<CreateIntentRecord | null>;
+  /** Who created a lease, for a router that never saw it. Unindexed: only for a lease found lost. */
+  findLeaseOwner?(lease: PlacedLease): Promise<Pick<IntentKey, "principalId" | "credentialId"> | null>;
   close(): Promise<void>;
 }
 

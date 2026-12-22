@@ -6,7 +6,8 @@ import { HostAdmissionController, UnconfirmedProcessExitError } from "@belljar/c
 import type { EngineSlotConfig, EngineSlotInfo } from "@belljar/contracts/stealth";
 import { type CdpSendOptions, createPipeTransport, QuietCdpClient } from "./cdp.ts";
 import { type LaunchedChrome, launchChromeProcess, mergeSpkiPins } from "./chrome.ts";
-import { buildPersonaUserAgent, type ChromeBinaryInfo } from "./chrome-binary.ts";
+import { type ChromeBinaryInfo, inspectChromeBinary } from "./chrome-binary.ts";
+import { buildPersonaUserAgent } from "./chrome-identity-args.ts";
 import { HostEgressBroker, type SecretVault } from "./egress.ts";
 import { resolveEngineSlot, reverifyEngineBinaryDigest } from "./engine-slot.ts";
 import { extractFullBrowserVersion } from "./identity.ts";
@@ -77,7 +78,7 @@ type StartWarmSlotResult =
   | { readonly outcome: "ceiling" };
 
 export class BrowserSlots {
-  readonly binaryInfo: ChromeBinaryInfo;
+  binaryInfo: ChromeBinaryInfo;
   readonly engineSlotInfo: EngineSlotInfo;
   readonly warmPoolSize: number;
   readonly maxConcurrent: number;
@@ -363,6 +364,8 @@ export class BrowserSlots {
     let chrome: LaunchedChrome;
     try {
       reverifyEngineBinaryDigest(this.binaryInfo.executablePath, this.expectedDigest);
+      // Chrome updates itself under a running daemon; the user agent below must name the new version.
+      this.binaryInfo = inspectChromeBinary(this.binaryInfo.executablePath);
       chrome = launchChromeProcess({
         executablePath: this.binaryInfo.executablePath,
         renderProfile: profile,

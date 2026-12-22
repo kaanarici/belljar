@@ -271,7 +271,7 @@ describe("doctor probes and faults (<=3s)", () => {
 });
 
 describe("doctor CLI", () => {
-  test("CLI doctor diagnoses faults within 3s and passes healthy in both human and JSON modes", () => {
+  test("CLI doctor diagnoses faults within 3s and passes healthy in both human and JSON modes", async () => {
     const dir = mkdtempSync(join(tmpdir(), "belljar-doc-cli-"));
     const home = join(dir, "home");
     const roHome = join(dir, "ro-home");
@@ -307,9 +307,11 @@ describe("doctor CLI", () => {
       );
       expect(spawnSync("test", ["-e", marker]).status).not.toBe(0);
 
-      // Hanging --version must finish within 3s.
+      // A hanging --version ends with the caller's time budget. Without one, doctor waits as long as a
+      // launch would, so a slow Chrome is never reported as hung.
       const hangRes = runCliProc(["doctor", "--json"], {
         HOME: home,
+        BELLJAR_DOCTOR_TIMEOUT_MS: "1500",
         BELLJAR_RUNTIME_DIR: join(home, "run"),
         BELLJAR_CHROME_PATH: hang,
       });
@@ -321,6 +323,9 @@ describe("doctor CLI", () => {
       const hangChildPid = Number(readFileSync(hangChildPidFile, "utf8").trim());
       expect(hangChildPid).toBeGreaterThan(0);
       try {
+        // SIGKILL lands just after doctor exits; a child that escaped it would sleep for 30 s.
+        const goneBy = Date.now() + 1_000;
+        while (isProcessAlive(hangChildPid) && Date.now() < goneBy) await Bun.sleep(10);
         expect(isProcessAlive(hangChildPid)).toBe(false);
       } finally {
         if (isProcessAlive(hangChildPid)) process.kill(hangChildPid, "SIGKILL");

@@ -13,6 +13,7 @@ import {
 import {
   buildEngineSlotInfo,
   type ChromeBinaryInfo,
+  DEFAULT_CHROME_VERSION_TIMEOUT_MS,
   inspectChromeBinaryAsync,
   verifyEngineBinaryDigest,
 } from "@belljar/engine";
@@ -40,7 +41,6 @@ export interface DoctorOptions {
   timeoutMs?: number;
 }
 
-const DEFAULT_VERSION_TIMEOUT_MS = 1_500;
 const DEFAULT_LAUNCH_TIMEOUT_MS = 5_000;
 const DEFAULT_EGRESS_TIMEOUT_MS = 1_500;
 const DEFAULT_REAP_TIMEOUT_MS = 600;
@@ -284,7 +284,7 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
   if (!managedBlocked) {
     const binaryStart = performance.now();
     try {
-      const versionTimeoutMs = phaseTimeoutMs(DEFAULT_VERSION_TIMEOUT_MS, 200);
+      const versionTimeoutMs = phaseTimeoutMs(DEFAULT_CHROME_VERSION_TIMEOUT_MS, 200);
       chromeInfo = await inspectChromeBinaryAsync(engineSlot?.executablePath, { versionTimeoutMs });
       verifyEngineBinaryDigest(chromeInfo, engineSlot?.expectedDigest);
       const flavor = chromeFlavorWarning(chromeInfo.executablePath, engineSlot?.label);

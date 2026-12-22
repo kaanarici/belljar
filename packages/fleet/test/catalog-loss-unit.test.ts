@@ -3,9 +3,9 @@ import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import net from "node:net";
 import { HTTP_V1_ROUTES, type WireErrorBody } from "@belljar/contracts";
+import { isCatalogUnavailableError } from "../src/catalog-errors.ts";
 import type { CreateIntentStore } from "../src/intent-rules.ts";
 import { SqliteCreateIntentStore } from "../src/intents.ts";
-import { isCatalogUnavailableError } from "../src/proxy.ts";
 import { createRouteKeyring, signRouteHandle } from "../src/route-token.ts";
 import { createFleetRouterServer } from "../src/router.ts";
 import { type RouterCore, serveFleetRouter } from "../src/router-server.ts";
@@ -28,6 +28,13 @@ describe("isCatalogUnavailableError", () => {
       withCode("admin shutdown", "57P01"),
       withCode("cannot connect now", "57P03"),
       withCode("closed", "ERR_POSTGRES_CONNECTION_CLOSED"),
+      // Shapes observed from Bun against a stopped PostgreSQL 16.
+      withCode("Connection closed before the connection was established", "ERR_POSTGRES_CONNECTION_FAILED"),
+      withCode("Failed to connect", "ERR_POSTGRES_CONNECTION_REFUSED"),
+      withCode("Connection timeout after 3s", "ERR_POSTGRES_CONNECTION_TIMEOUT"),
+      Object.assign(withCode("the database system is starting up", "ERR_POSTGRES_SERVER_ERROR"), {
+        errno: "57P03",
+      }),
       new Error("PostgreSQL query client is closed"),
       new Error("database has closed"),
       new Error("outer wrapper", { cause: withCode("conn failure", "08006") }),
@@ -57,6 +64,7 @@ describe("isCatalogUnavailableError", () => {
       new TypeError("Cannot read properties of undefined"),
       new RangeError("Invalid array length"),
       withCode("unique violation", "23505"),
+      Object.assign(withCode("unique violation", "ERR_POSTGRES_SERVER_ERROR"), { errno: "23505" }),
       withCode("syntax error", "42601"),
       new Error("invalid_profileId"),
       null,
