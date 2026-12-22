@@ -36,9 +36,21 @@ interface QueuedModelReply {
   readonly usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
 }
 
+interface ModelRequest {
+  readonly messages: Array<{ role: string; content: string }>;
+  readonly response_format?: { readonly json_schema: { readonly schema: unknown } };
+}
+
+/** What a hold covers: the messages and the reply schema, which providers may count as prompt. */
+const heldPrompt = (request: ModelRequest | undefined) =>
+  estimatePromptTokens([
+    ...((request?.messages ?? []) as ModelMessage[]),
+    { role: "system", content: JSON.stringify(request?.response_format?.json_schema.schema) },
+  ]);
+
 interface FixtureModelServer {
   readonly baseUrl: string;
-  readonly requests: Array<{ messages: Array<{ role: string; content: string }> }>;
+  readonly requests: ModelRequest[];
   enqueue(...replies: QueuedModelReply[]): void;
   reset(): void;
   stop(): void;
@@ -46,13 +58,12 @@ interface FixtureModelServer {
 
 function startFixtureModelServer(): FixtureModelServer {
   const queue: QueuedModelReply[] = [];
-  const requests: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+  const requests: ModelRequest[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch: async (req) => {
-      const body = (await req.json()) as { messages: Array<{ role: string; content: string }> };
-      requests.push(body);
+      requests.push((await req.json()) as ModelRequest);
       const next = queue.shift();
       if (!next) return new Response("no queued fixture reply", { status: 500 });
       if (next.delayMs && next.delayMs > 0) {
@@ -404,7 +415,8 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
       JSON.stringify({ done: true, summary: "forgot output" }),
     ];
     for (const reply of invalidReplies) {
-      fixture.enqueue({ content: reply });
+      // Asked again twice, and still never coerced.
+      fixture.enqueue({ content: reply }, { content: reply }, { content: reply });
       const res = await runner.start("Extract items", { schema: ITEMS_SCHEMA }).result;
       expect(res.status).toBe("failed");
       expect(res.error?.code).toBe("model_output_invalid");
@@ -503,7 +515,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     expect(stoppedRes.error).toEqual({ code: "stopped", message: "caller_stopped" });
     expect(stoppedRes.steps).toHaveLength(1);
     expect(app.acted).toHaveLength(1); // Step 2 click never ran!
-    const abandoned = estimatePromptTokens(fixture.requests[1]?.messages as ModelMessage[]) + 150;
+    const abandoned = heldPrompt(fixture.requests[1]) + 150;
     expect(stoppedRes.metrics.calls).toBe(2);
     expect(stoppedRes.metrics.totalTokens).toBe(100 + abandoned);
     expect(ledger.snapshot()).toMatchObject({ reservedTokens: 0, totalTokens: 100 + abandoned });
@@ -1003,8 +1015,9 @@ describe("R6 P1-A agent spending cap probe (30,000 prompt + 500 completion, $2.5
     const failed = await createAgentRunner(driver, model(), {
       budget: { ledger: bad, pricing: PRICING },
     }).start("click").result;
-    expect(failed.status).toBe("failed");
-    expect(failed.error?.code).toBe("model_output_invalid");
+    // The refused reply was billed, which leaves too little to ask again.
+    expect(failed.status).toBe("budget_exceeded");
+    expect(failed.transcript[0]?.error?.code).toBe("model_output_invalid");
     expect(bad.snapshot().spentMicroUsd).toBe(BILLED);
     expect(failed.metrics.spentMicroUsd).toBe(BILLED);
   });

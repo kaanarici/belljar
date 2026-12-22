@@ -190,7 +190,8 @@ export function createAgentRunner(
       const ctx: TurnRunContext = {
         driver,
         model,
-        callModel: (m, msgs, sig) => meter.invoke(m, msgs, sig ?? stopBridge.signal, [runTotals]),
+        callModel: (m, msgs, sig, schema) =>
+          meter.invoke(m, msgs, sig ?? stopBridge.signal, [runTotals], schema),
         buildMessages: (g, p, i, sc, st) =>
           buildMessages(options?.systemInstructions, maxSteps, turns, g, p, i, sc, st),
         maxSteps,
