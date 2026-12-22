@@ -95,6 +95,17 @@ export function parseTargetUrl(rawUrl: string): ParsedTarget | null {
   }
 }
 
+/**
+ * Whether going from `from` to `to` leaves the site. A site sending visitors from http to its own https address
+ * does not, though the origin changes; that address must still be allowed like any other.
+ */
+export function leavesSite(from: ParsedTarget, to: ParsedTarget): boolean {
+  if (from.origin === to.origin) return false;
+  const toOwnHttps =
+    from.protocol === "http:" && from.port === 80 && to.protocol === "https:" && to.port === 443;
+  return !(toOwnHttps && from.hostname === to.hostname);
+}
+
 export function parseConnectAuthority(authority: string): ParsedTarget | null {
   const trimmed = authority.trim();
   let hostname: string;

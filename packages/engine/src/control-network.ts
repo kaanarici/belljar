@@ -1,7 +1,7 @@
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import type { ControlState } from "./control-state.ts";
-import { parseTargetUrl, redactHeaders, redactUrl } from "./egress.ts";
+import { leavesSite, parseTargetUrl, redactHeaders, redactUrl } from "./egress.ts";
 
 const MAX_INFLIGHT_REQUESTS = 1000;
 const RESOURCE_TYPES: ReadonlySet<string> = new Set<Contracts.ResourceType>([
@@ -109,7 +109,7 @@ function trackRequest(ctx: NetworkState, params: Record<string, unknown>, sid: s
   const redirectFrom = (params.redirectResponse as { url?: string } | undefined)?.url;
   if (!ctx.egressPolicy.followOffsiteRedirects && redirectFrom) {
     const fromParsed = parseTargetUrl(redirectFrom);
-    if (fromParsed && parsed && fromParsed.origin !== parsed.origin) {
+    if (fromParsed && parsed && leavesSite(fromParsed, parsed)) {
       if (resourceType === "document" && ctx.recordBlockedNavRedirect(sid, "offsite_redirect_blocked")) {
         void ctx.cdp
           .send("Page.stopLoading", undefined, sid)

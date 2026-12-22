@@ -4,7 +4,13 @@ import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { formatEgressRefusedMessage } from "@belljar/contracts";
 import type { ControlState, TabTicket } from "./control-state.ts";
-import { parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
+import {
+  leavesSite,
+  type ParsedTarget,
+  parseTargetUrl,
+  redactUrl,
+  resolveAndValidateTarget,
+} from "./egress.ts";
 
 export type NavigationState = Pick<
   ControlState,
@@ -18,6 +24,7 @@ export type NavigationState = Pick<
   | "leaseId"
   | "generation"
   | "lastMainDocumentStatus"
+  | "lastMainDocumentHeaders"
   | "ensureOpen"
   | "assertMutationAllowed"
   | "beginNavigation"
@@ -137,7 +144,7 @@ export async function navigate(
   } finally {
     options.signal?.removeEventListener("abort", onExternalAbort);
   }
-  return finishNavigation(ctx, attempt, tab, parsed.origin);
+  return finishNavigation(ctx, attempt, tab, parsed);
 }
 
 function receiptOrigin(receipt: Contracts.NetworkReceipt): string | undefined {
@@ -220,6 +227,12 @@ function recordNavigationError(
   if (policyRefusal?.blockedReason) {
     return recordNavFailure(ctx, attempt, "egress_refused", policyRefusal.blockedReason);
   }
+  // Chrome goes straight to https for the sites on its https-only list, with no redirect to see.
+  const target = parseTargetUrl(attempt.url);
+  const ownHttps =
+    target?.protocol === "http:" && target.port === 80 ? `https://${target.hostname}` : undefined;
+  if (recentBrokerFailures.some((r) => r.origin === ownHttps && r.blockedReason === "origin_not_allowed"))
+    return recordNavFailure(ctx, attempt, "egress_refused", "redirect_origin_not_allowed");
   if (ctx.broker.hasUpstreamProxy && isTunnelError) {
     return recordNavFailure(ctx, attempt, "action_failed", `upstream_proxy_failed (${errorText})`);
   }
@@ -231,7 +244,7 @@ async function finishNavigation(
   ctx: NavigationState,
   attempt: NavigationAttempt,
   tab: TabTicket,
-  requestedOrigin: string,
+  requested: ParsedTarget,
 ): Promise<Contracts.NavigateResult> {
   const blocked = ctx.blockedRedirectFor(tab);
   if (blocked) return recordNavFailure(ctx, attempt, "egress_refused", blocked);
@@ -241,9 +254,13 @@ async function finishNavigation(
     return recordNavFailure(ctx, attempt, "action_unknown_after_dispatch", "tab_switched_during_navigation");
   }
   const finalParsed = parseTargetUrl(finalUrl);
-  if (!ctx.egressPolicy.followOffsiteRedirects && finalParsed && finalParsed.origin !== requestedOrigin) {
+  if (!ctx.egressPolicy.followOffsiteRedirects && finalParsed && leavesSite(requested, finalParsed)) {
     return recordNavFailure(ctx, attempt, "egress_refused", "offsite_redirect_blocked");
   }
+  // Over http the page may be Belljar's own refusal. The proxy strips this header from what sites send; https
+  // answers don't pass through it, so there the header proves nothing.
+  const refusal = finalParsed?.protocol === "http:" && ctx.lastMainDocumentHeaders?.["x-belljar-egress"];
+  if (refusal) return recordNavFailure(ctx, attempt, "egress_refused", refusal);
   const navMs = Math.round(performance.now() - attempt.startedPerf);
   const status = ctx.lastMainDocumentStatus;
   const receipt: Contracts.ActionReceipt = {
