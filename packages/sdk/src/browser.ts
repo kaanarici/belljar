@@ -242,10 +242,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     if (options.uploadRoots && isRemote) throw new UnsupportedRemoteOperationError("open({ uploadRoots })");
     if (!this.#denyAllWarned && !options.allow && !options.egressPolicy && !options.quietDenyAllWarning) {
       this.#denyAllWarned = true;
-      console.warn(
-        '[belljar] open() has no allow-list; goto() will be refused. Pass allow: ["https://site"] or ["*"] ' +
-          "(or allow: [] to keep deny-all and silence this warning).",
-      );
+      SessionOpen.warnDenyAll();
     }
     const principalId = options.principalId?.trim() || `principal-${randomUUID().slice(0, 8)}`;
     const loadedProfile = options.profile
@@ -311,6 +308,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         {
           ...(options.enableDownloads ? { enableDownloads: true } : {}),
           ...(loadedProfile ? { loadedProfile } : {}),
+          wait: { waitMs: options.waitMs ?? 0, fixedDeadline: options.deadlineMs !== undefined },
         },
       );
     return staged ? staged.during(launch) : launch();
@@ -336,16 +334,19 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     spec: Contracts.SessionSpec,
     requestId: string,
     origin: SessionOrigin,
-    extras: { enableDownloads?: boolean; loadedProfile?: LoadedProfile } = {},
+    extras: SessionOpen.LaunchExtras = {},
   ): Promise<BrowserSession> {
     if (this.closed) throw browserClosed();
-    const acquired = await this.provider.acquire(spec, requestId, spec.deadlineMs);
+    const closed = () => this.closed;
+    const acquired = await SessionOpen.acquireWhenFree(this.provider, spec, requestId, extras.wait, closed);
     if (!acquired.ok) throw new LeaseRefusedError(acquired);
     let ready: Contracts.ReadyResult;
     try {
+      if (this.closed) throw browserClosed(); // Ends the lease below instead of handing it out.
       ready = await this.provider.ready(acquired);
     } catch (error) {
-      await this.provider.end(acquired.leaseId, acquired.generation, "engine_crash").catch(() => {});
+      const reason = this.closed ? "pool_shutdown" : "engine_crash";
+      await this.provider.end(acquired.leaseId, acquired.generation, reason).catch(() => {});
       throw error;
     }
     return this.#adopt(ready, spec, origin, extras);
