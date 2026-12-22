@@ -52,6 +52,7 @@ export {
   composeSecretVaults,
   generateTotp,
   HostEgressBroker,
+  isCredentialHeader,
   isLoopbackIp,
   isPrivateOrReservedIp,
   type OutboundRequest,
