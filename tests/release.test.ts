@@ -31,7 +31,7 @@ test("grade changes require a separate decision, including runner changes and te
     "packages/evals/src/torture.ts",
     "packages/engine/test/live.test.ts",
     "tests/release.test.ts",
-    "scripts/file-size-ratchet.json",
+    "scripts/empty-catch-ratchet.json",
     ".github/workflows/ci.yml",
     "packages/sdk/package.json",
     "docs/RELEASE.md",

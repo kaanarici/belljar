@@ -49,7 +49,7 @@ gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o /tmp/bell
 
 ## Size
 
-There is no line limit. Split a file when it does two jobs, not because it is long, and never move or reformat code to make a number look smaller. `check:boundaries` prints the total so a change that grows the code has to explain why.
+There is no line limit. Split a file when it does two jobs, not because it is long, and never move or reformat code to make a number look smaller. `check:boundaries` prints the total. If it is higher than on main, say why in the pull request.
 
 ## Release decisions
 

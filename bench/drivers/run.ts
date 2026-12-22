@@ -4,7 +4,8 @@
 // upstream clients (Playwright TS 1.66.0, Playwright Python 1.66.0, Puppeteer 26.2.0,
 // Browser Use 1.0.12, and Stagehand 4.5.0 typed refusal), plus invariants I06-I08.
 //
-// Usage:
+// Usage (needs Python 3.11+):
+//   bun run build:binary   # writes dist-bin/, use the one for this machine as <binary>
 //   (cd bench/drivers && bun install && python3 -m venv .venv && .venv/bin/pip install playwright==1.66.0 browser-use==1.0.12)
 //   NO_PROXY=127.0.0.1,localhost bun bench/drivers/run.ts <binary> <outDir> [scenario[,scenario...]]
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
