@@ -320,11 +320,13 @@ test("slots go round, and none is used twice at a time", () => {
 function fakeHost(failing = new Set<string>()) {
   const commands: string[] = [];
   const files: string[] = [];
+  const inputs: string[] = [];
   let filter = "";
   const host = {
     nameServer: { hostname: "127.0.0.1", port: 0 },
     tunnels: [] as string[],
-    async run(command: readonly string[]) {
+    async run(command: readonly string[], input?: string) {
+      if (input) inputs.push(input);
       const file = command.at(-1) ?? "";
       if (existsSync(file)) files.push(readFileSync(file, "utf8"));
       const line = command.join(" ").replaceAll(root, "");
@@ -340,7 +342,7 @@ function fakeHost(failing = new Set<string>()) {
       return { pid: 5, isAlive: () => true, kill: async () => !failing.has("tunnel") };
     },
   };
-  return { host, commands, files, failing, setFilter: (rules: string) => (filter = rules) };
+  return { host, commands, files, inputs, failing, setFilter: (rules: string) => (filter = rules) };
 }
 async function network(config: NetnsTapConfig = {}, fake = fakeHost()) {
   const dir = mkdtempSync(join(root, "vm-"));
@@ -494,14 +496,14 @@ describe("a tunnel", () => {
   const keys =
     "[Interface]\nPrivateKey = c2VjcmV0\n[Peer]\nEndpoint = 203.0.113.9:51820 # home\nAllowedIPs = 0.0.0.0/0\n";
 
-  test("of WireGuard gets its keys from a file that is gone at once, and all packets", async () => {
+  test("of WireGuard gets its keys through a pipe, and all packets", async () => {
     const configFilePath = join(root, "wg.conf");
     writeFileSync(configFilePath, keys);
     const upstreamExit = { mode: "wireguard", configFilePath, interfaceAddress: "10.9.0.2/32" } as const;
-    const { card, commands, files, dir } = await network({ upstreamExit });
-    expect(files).toContain(keys.replace(" # home", ""));
+    const { card, commands, files, inputs, dir } = await network({ upstreamExit });
+    expect(inputs).toEqual([keys.replace(" # home", "")]);
     expect(readdirSync(dir)).toEqual([]);
-    expect(commands.join("\n")).not.toContain("c2VjcmV0");
+    expect([...commands, ...files].join("\n")).not.toContain("c2VjcmV0");
     const inside = "ip netns exec belljar-vm-3 ip";
     expect(commands).toContain(`${inside} route replace 203.0.113.9/32 via 10.201.3.1 dev pvn3`);
     expect(commands).toContain(`${inside} addr add 10.9.0.2/32 dev tunnel0`);

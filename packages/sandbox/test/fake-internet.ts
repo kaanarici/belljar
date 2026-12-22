@@ -20,13 +20,15 @@ function answer(query: Buffer): Buffer {
     at += size;
   }
   const known: Record<string, string> = { "site.test": SITE, "other.test": SITE, "inside.test": "10.0.0.1" };
-  const address = query.readUInt16BE(at) === 1 ? known[labels.join(".")] : undefined;
+  const address = known[labels.join(".")];
+  // It has IPv4 addresses only. Chrome takes a "no such name" to an IPv6 question for the whole answer.
+  const hasRecord = address !== undefined && query.readUInt16BE(at) === 1;
   const head = Buffer.from(query.subarray(0, 12));
   head.writeUInt16BE(address ? 0x8180 : 0x8183, 2);
-  head.writeUInt16BE(address ? 1 : 0, 6);
+  head.writeUInt16BE(hasRecord ? 1 : 0, 6);
   head.writeUInt32BE(0, 8);
   const record = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, ...(address ?? "").split(".").map(Number)];
-  return Buffer.concat([head, query.subarray(12, at + 4), Buffer.from(address ? record : [])]);
+  return Buffer.concat([head, query.subarray(12, at + 4), Buffer.from(hasRecord ? record : [])]);
 }
 
 /** Until `stop` is called, `site.test` and `other.test` lead there, and `inside.test` to a private address. */

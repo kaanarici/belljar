@@ -120,7 +120,8 @@ jobs:
               s.deadlineMs,
             );
             if (!pending.ok) throw new Error(pending.reason);
-            const { lease, control, receipt } = await provider.ready(pending);
+            const { lease, receipt } = await provider.ready(pending);
+            const control = await provider.openControl(lease, "full");
             return {
               control,
               receipt,

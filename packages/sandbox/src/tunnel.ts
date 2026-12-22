@@ -32,7 +32,6 @@ export interface TunnelServer {
 
 export interface Tunnel {
   readonly server: TunnelServer;
-  readonly device: "wireguard" | "tun";
   readonly address: string;
   /** Carries the keys. */
   readonly config: string;
@@ -70,12 +69,12 @@ export async function planTunnel(
     const server = await serverAt(host, port, true);
     // Inside, no name can be looked up.
     const config = given.replace(ENDPOINT, `Endpoint = ${server.ip}:${server.port}`);
-    return { server, device: "wireguard", address: exit.interfaceAddress ?? "10.66.0.2/32", config };
+    return { server, address: exit.interfaceAddress ?? "10.66.0.2/32", config };
   }
   const { proxyHost, proxyPort, username, password, implementation = "hev-socks5-tunnel" } = exit;
   const server = await serverAt(proxyHost, proxyPort);
   const { binaryPath = implementation } = exit;
-  const common = { server, device: "tun", address: TUNNEL_ADDRESS } as const;
+  const common = { server, address: TUNNEL_ADDRESS };
   if (implementation === "tun2proxy") {
     const user =
       username === undefined

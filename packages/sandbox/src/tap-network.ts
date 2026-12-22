@@ -210,21 +210,20 @@ export class TapNetwork {
     rmSync(path);
   }
 
-  async #dig({ device, address, config, program }: Tunnel): Promise<void> {
-    writeFileSync(this.#keys, config, { mode: 0o600 });
-    const add =
-      device === "tun"
-        ? ["ip", "tuntap", "add", "dev", TUNNEL_DEVICE, "mode", "tun"]
-        : ["ip", "link", "add", "dev", TUNNEL_DEVICE, "type", "wireguard"];
-    await this.#inside(...add);
-    if (!program) {
-      await this.#inside("wg", "setconf", TUNNEL_DEVICE, this.#keys);
-      this.#forgetKeys();
+  async #dig({ address, config, program }: Tunnel): Promise<void> {
+    const inside = ["ip", "netns", "exec", this.slot.netns];
+    if (program) await this.#inside("ip", "tuntap", "add", "dev", TUNNEL_DEVICE, "mode", "tun");
+    else {
+      await this.#inside("ip", "link", "add", "dev", TUNNEL_DEVICE, "type", "wireguard");
+      // Ubuntu lets `wg` read no file outside `/etc/wireguard`, but it may read a pipe.
+      const setKeys = `cat | wg setconf ${TUNNEL_DEVICE} /dev/stdin`;
+      await this.host.run([...inside, "sh", "-c", setKeys], config);
     }
     await this.#inside("ip", "addr", "add", address, "dev", TUNNEL_DEVICE);
     await this.#inside("ip", "link", "set", "dev", TUNNEL_DEVICE, "mtu", `${MTU}`, "up");
-    if (program)
-      this.#tunnel = this.host.start(["ip", "netns", "exec", this.slot.netns, ...program, this.#keys]);
+    if (!program) return;
+    writeFileSync(this.#keys, config, { mode: 0o600 });
+    this.#tunnel = this.host.start([...inside, ...program, this.#keys]);
   }
 
   /** Lets a lease out, by its rules. */

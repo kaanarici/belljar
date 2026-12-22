@@ -191,14 +191,10 @@ test.if(isRoot)(
       return { own, pub: (await sh("wg pubkey", own)).trim() };
     };
     const [here, there] = [await key(), await key()];
-    const peer = join(dir, "peer.conf");
-    writeFileSync(
-      peer,
-      `[Interface]\nPrivateKey = ${there.own}\nListenPort = 51820\n[Peer]\nPublicKey = ${here.pub}\nAllowedIPs = 10.66.0.2/32\n`,
-    );
-    await inSite(
-      `ip link add wg0 type wireguard; wg setconf wg0 ${peer}; ip addr add 10.66.0.1/24 dev wg0; ip link set wg0 up`,
-    );
+    const peer = `[Interface]\nPrivateKey = ${there.own}\nListenPort = 51820\n[Peer]\nPublicKey = ${here.pub}\nAllowedIPs = 10.66.0.2/32\n`;
+    await inSite("ip link add wg0 type wireguard");
+    await sh("ip netns exec bj-site sh -c 'cat | wg setconf wg0 /dev/stdin'", peer);
+    await inSite("ip addr add 10.66.0.1/24 dev wg0; ip link set wg0 up");
     const configFilePath = join(dir, "exit.conf");
     writeFileSync(
       configFilePath,
