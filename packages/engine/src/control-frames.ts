@@ -1,7 +1,7 @@
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { CdpProtocolError } from "./cdp.ts";
-import type { ControlState, FrameRecord } from "./control-state.ts";
+import type { ControlState, FrameRecord, HeldWorker } from "./control-state.ts";
 import { redactUrl } from "./egress.ts";
 import { applyChildTargetIdentity } from "./identity.ts";
 import * as TargetPolicy from "./target-policy.ts";
@@ -25,6 +25,13 @@ type ChildState = Pick<
   | "ownedSessions"
   | "childSessions"
   | "workerSessions"
+  | "heldWorkers"
+  | "heldSessions"
+  | "runnableScripts"
+  | "armWorkerFetch"
+  | "browserFetch"
+  | "guardsRequests"
+  | "role"
   | "frames"
   | "nextFrameIndex"
   | "identity"
@@ -44,20 +51,38 @@ type ChildState = Pick<
   | "assertMutationAllowed"
 >;
 
+type TargetInfo =
+  | { type?: unknown; targetId?: unknown; browserContextId?: unknown; url?: unknown }
+  | undefined;
+
 const resume = (ctx: ChildState, sid: string) =>
   ctx.cdp
     .send("Runtime.runIfWaitingForDebugger", undefined, sid)
     .catch(() => debuglog("belljar")("control-frames: Child resume failed"));
 
+const HELD_WORKERS = TargetPolicy.BROWSER_WORKER_TARGET_TYPES;
+
+/** Notes a shared or service worker held at its start, whose requests then pause on the browser's own session. */
+function holdWorker(ctx: ChildState, sid: string, targetId: string, script?: string): HeldWorker {
+  const held = ctx.heldWorkers.get(targetId) ?? { sessionId: sid, ...(script ? { script } : {}) };
+  ctx.heldWorkers.set(targetId, held);
+  ctx.heldSessions.add(sid);
+  return held;
+}
+
 /**
  * Applies identity to a paused child, arms it, then resumes it. With `guard`, the child gets its own socket
  * rules and (except dedicated workers, whose requests pause on the page's Fetch) its own Fetch gate, and a
  * failed arm leaves it paused (fail closed). Read-only iframes must hold their own children too.
+ *
+ * While requests are guarded, a shared or service worker only runs if the browser's own Fetch was on before it began.
  */
 function admitChild(
   ctx: ChildState,
   sid: string,
   type: string,
+  info: TargetInfo,
+  waiting: boolean,
   guard?: {
     patterns: readonly unknown[];
     strictFrames?: boolean;
@@ -66,15 +91,25 @@ function admitChild(
   },
 ): Promise<void> {
   ctx.childSessions.add(sid);
+  const holdable = waiting && HELD_WORKERS.has(type) && typeof info?.targetId === "string";
+  const url = String(info?.url);
+  const script = type === "service_worker" && !url.startsWith("chrome-extension:") ? url : undefined;
+  if (script && !ctx.interceptsEveryRequest) ctx.runnableScripts.add(script);
+  if (holdable && !ctx.browserFetch && ctx.guardsRequests) return Promise.resolve();
+  const held =
+    holdable && ctx.browserFetch ? holdWorker(ctx, sid, String(info?.targetId), script) : undefined;
   if (type === "worker" || type === "shared_worker" || type === "service_worker") ctx.workerSessions.add(sid);
   if (ctx.identity && ctx.renderProfile) {
     applyChildTargetIdentity(ctx.cdp, sid, type, ctx.identity, ctx.renderProfile);
   }
   const arm: Array<Promise<unknown>> = [];
   if (guard) {
-    if (guard.socketGuard) arm.push(ctx.armSocketGuard(sid));
-    if (type !== "worker") arm.push(ctx.cdp.send("Fetch.enable", { patterns: guard.patterns }, sid));
+    // A new service worker answers only once its script has loaded, which it never does here: it is refused.
+    const refused = held?.script !== undefined && !ctx.runnableScripts.has(held.script);
+    if (guard.socketGuard && !refused) arm.push(ctx.armSocketGuard(sid));
+    if (type !== "worker" && !held) arm.push(ctx.cdp.send("Fetch.enable", { patterns: guard.patterns }, sid));
   }
+  if (held) arm.push(ctx.armWorkerFetch());
   if (type === "iframe" || type === "page" || type === "background_page") {
     arm.push(
       guard?.strictFrames
@@ -93,7 +128,7 @@ function admitChild(
       void resume(ctx, sid);
     },
     () => {
-      if (!guard?.failClosed) void resume(ctx, sid);
+      if (!guard?.failClosed && !held) void resume(ctx, sid);
     },
   );
   ctx.pendingChildArms.add(tracked);
@@ -109,10 +144,12 @@ export function installChildTargets(ctx: ChildState): void {
     if (parentSid === undefined || (!ctx.ownedSessions.has(parentSid) && !ctx.childSessions.has(parentSid))) {
       return;
     }
-    const info = params.targetInfo as { type?: unknown; targetId?: unknown; url?: unknown } | undefined;
+    const info = params.targetInfo as TargetInfo;
     const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
     const type = info?.type;
     if (!childSid || typeof type !== "string" || !TargetPolicy.CHILD_TARGET_TYPES.has(type)) return;
+    // Only the owner's control holds the browser's own session.
+    if (HELD_WORKERS.has(type) && ctx.role !== "owner") return;
     if (type === "iframe" && typeof info?.targetId === "string") {
       ctx.frames.set(childSid, {
         frameIndex: ctx.nextFrameIndex++,
@@ -136,7 +173,7 @@ export function installChildTargets(ctx: ChildState): void {
             failClosed: ctx.interceptsEveryRequest,
           }
         : undefined;
-    admitChild(ctx, childSid, type, guard);
+    admitChild(ctx, childSid, type, info, params.waitingForDebugger === true, guard);
   });
   ctx.addUnsubscriber(off);
 }
@@ -157,11 +194,7 @@ export function installBrowserWorkerGuard(
     ? TargetPolicy.EXTENSION_TARGET_TYPES
     : TargetPolicy.BROWSER_WORKER_TARGET_TYPES;
   const seenSessions = new Set<string>();
-  const handleTarget = (
-    childSid: string,
-    info: { type?: unknown; browserContextId?: unknown; url?: unknown } | undefined,
-    waitingForDebugger: boolean,
-  ): void => {
+  const handleTarget = (childSid: string, info: TargetInfo, waitingForDebugger: boolean): void => {
     const type = info?.type;
     if (!childSid || typeof type !== "string" || !allowedTypes.has(type)) return;
     if (seenSessions.has(childSid)) return;
@@ -197,11 +230,11 @@ export function installBrowserWorkerGuard(
               .then(() => undefined);
           }
           if (ctx.ownedSessions.has(childSid)) return;
-          return admitChild(ctx, childSid, type, guard);
+          return admitChild(ctx, childSid, type, info, waitingForDebugger, guard);
         }
         // Single-use extension Chrome processes host only one lease; spanning extension SWs live in the default context.
         if (ctx.hasExtensions || info?.browserContextId === contextId) {
-          return admitChild(ctx, childSid, type, guard);
+          return admitChild(ctx, childSid, type, info, waitingForDebugger, guard);
         }
       },
       // Identity-only sessions must not strand a worker paused; with a vault or hooks, stay paused (fail closed).
@@ -218,19 +251,11 @@ export function installBrowserWorkerGuard(
     if (parentSid !== undefined) return;
     const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
     if (!childSid) return;
-    handleTarget(
-      childSid,
-      params.targetInfo as { type?: unknown; browserContextId?: unknown; url?: unknown } | undefined,
-      params.waitingForDebugger === true,
-    );
+    handleTarget(childSid, params.targetInfo as TargetInfo, params.waitingForDebugger === true);
   });
   ctx.addUnsubscriber(off);
   for (const entry of preAttached) {
-    handleTarget(
-      entry.sessionId,
-      entry.targetInfo as { type?: unknown; browserContextId?: unknown; url?: unknown },
-      entry.waitingForDebugger === true,
-    );
+    handleTarget(entry.sessionId, entry.targetInfo as TargetInfo, entry.waitingForDebugger === true);
   }
 }
 

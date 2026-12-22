@@ -149,6 +149,8 @@ async function bindSlotInner(
       },
       dispose,
     };
+    // On before any extension worker starts; `ControlState.armWorkerFetch` says why.
+    await slot.cdp.send("Fetch.enable", { patterns: TargetPolicy.NO_REQUESTS }, sendOptions);
     await slot.cdp.send("Target.setAutoAttach", TargetPolicy.EXTENSION_AUTO_ATTACH, sendOptions);
     await loadConfinedExtensions(slot.cdp, extensionDirs, sendOptions);
   }

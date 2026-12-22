@@ -148,8 +148,13 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
 
   /** Owner only, once: holds the context's browser-level workers (and extension targets) until armed. */
   private async guardBrowserWorkers(): Promise<void> {
-    if (this.role !== "owner" || this.#browserWorkerGuard) return;
+    if (this.role !== "owner") return;
+    const fetchReady = this.#state
+      .armWorkerFetch()
+      .catch(() => debuglog("belljar")("control: Browser Fetch unavailable"));
+    if (this.#browserWorkerGuard) return fetchReady;
     this.#browserWorkerGuard = true;
+    await fetchReady;
     const preAttached = this.#takePreAttachedExtensionTargets?.() ?? [];
     this.#takePreAttachedExtensionTargets = undefined;
     ControlFrames.installBrowserWorkerGuard(this.#state, preAttached);
@@ -191,7 +196,9 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     const arm = (sid: string) =>
       Promise.all([
         state.ensureNetworkEnabled(sid).then(() => state.armSocketGuard(sid)),
-        firstArm ? state.cdp.send("Fetch.enable", { patterns }, sid) : undefined,
+        firstArm && !state.heldSessions.has(sid)
+          ? state.cdp.send("Fetch.enable", { patterns }, sid)
+          : undefined,
       ]);
     // A child (OOPIF or worker) can detach mid-arm or not speak Fetch; only tab sessions must arm.
     const child = (sid: string) =>
@@ -243,10 +250,12 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
         : state.cdp.send("Fetch.disable", undefined, sid);
     await Promise.all([
       ...[...state.ownedSessions].map(toggleFetch),
-      ...[...state.childSessions].map((sid) =>
-        toggleFetch(sid).catch(() => debuglog("belljar")("control: Child Fetch toggle failed")),
-      ),
-      patterns.length > 0 ? this.guardBrowserWorkers() : undefined,
+      ...[...state.childSessions]
+        .filter((sid) => !state.heldSessions.has(sid))
+        .map((sid) =>
+          toggleFetch(sid).catch(() => debuglog("belljar")("control: Child Fetch toggle failed")),
+        ),
+      patterns.length > 0 || this.#browserWorkerGuard ? this.guardBrowserWorkers() : undefined,
     ]);
   }
 

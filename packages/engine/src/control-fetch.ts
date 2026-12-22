@@ -3,7 +3,7 @@ import type * as Contracts from "@belljar/contracts";
 import { READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
 import { CdpConnectionClosedError } from "./cdp.ts";
 import { mapCdpResourceType, pushRefusal } from "./control-network.ts";
-import type { ControlState } from "./control-state.ts";
+import type { ControlState, HeldWorker } from "./control-state.ts";
 import {
   applyBlindInjectionsToFetchHeaders,
   type FetchHeader,
@@ -27,6 +27,10 @@ type FetchState = Pick<
   | "cdp"
   | "ownedSessions"
   | "childSessions"
+  | "heldWorkers"
+  | "heldSessions"
+  | "interceptsEveryRequest"
+  | "role"
   | "egressPolicy"
   | "secretVault"
   | "socketGuardActive"
@@ -75,6 +79,7 @@ async function handleRequestStage(
   frameId: string | undefined,
   frameOrigins: ReadonlyMap<string, string>,
   sent: SentHeaders,
+  worker: HeldWorker | undefined,
 ): Promise<void> {
   const rawUrl = req?.url ?? "";
   let requestHeaders = req?.headers;
@@ -90,8 +95,13 @@ async function handleRequestStage(
     });
     resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason });
   };
+  // Its script never loads, so the page is told that registering it failed and goes on without it.
+  if (worker?.script === rawUrl && ctx.interceptsEveryRequest) {
+    refuse("service_worker_refused");
+    return;
+  }
   // Secrets can be registered after a page loads: refresh this session's socket rules before it proceeds.
-  if (ctx.socketGuardActive) await ctx.armSocketGuard(sid);
+  if (ctx.socketGuardActive && (!worker || ctx.childSessions.has(sid))) await ctx.armSocketGuard(sid);
   const vault = ctx.secretVault;
   let exfil: Contracts.ExfilAttemptEvent | null = null;
   if (req && vault?.guards(rawUrl)) {
@@ -331,17 +341,31 @@ async function inspectPausedRequest(
 /** Resolves a paused request; if Chrome rejects the command, fail it rather than leave it hung. */
 function resolvePaused(
   ctx: FetchState,
-  sid: string,
+  sid: string | undefined,
   requestId: string,
   method: "Fetch.continueRequest" | "Fetch.continueResponse" | "Fetch.fulfillRequest" | "Fetch.failRequest",
   params: Record<string, unknown> = {},
 ): void {
-  void ctx.cdp.send(method, { requestId, ...params }, sid).catch((error: unknown) => {
+  const session = sid === undefined || ctx.heldSessions.has(sid) ? undefined : sid;
+  void ctx.cdp.send(method, { requestId, ...params }, session).catch((error: unknown) => {
     if (error instanceof CdpConnectionClosedError || method === "Fetch.failRequest") return;
     return ctx.cdp
-      .send("Fetch.failRequest", { requestId, errorReason: "Failed" }, sid)
+      .send("Fetch.failRequest", { requestId, errorReason: "Failed" }, session)
       .catch(() => debuglog("belljar")("control-fetch: Failed to resolve request"));
   });
+}
+
+/** Lets a request go on as it was when it paused on the browser's own session. */
+function passOn(ctx: FetchState, requestId: string, params: Record<string, unknown>): void {
+  const { responseErrorReason: errorReason, responseStatusCode } = params;
+  if (errorReason) resolvePaused(ctx, undefined, requestId, "Fetch.failRequest", { errorReason });
+  else
+    resolvePaused(
+      ctx,
+      undefined,
+      requestId,
+      responseStatusCode === undefined ? "Fetch.continueRequest" : "Fetch.continueResponse",
+    );
 }
 
 /** Why a paused https redirect response must not be followed, or null when it stays on its origin. */
@@ -405,10 +429,17 @@ export function installFetchInterceptor(ctx: FetchState): void {
     if (sid === undefined || typeof params.frameId !== "string") return;
     frameOrigins.delete(`${sid}::${params.frameId}`);
   });
-  const off = ctx.cdp.on("Fetch.requestPaused", (params, sid) => {
-    if (sid === undefined || (!ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid))) return;
+  const off = ctx.cdp.on("Fetch.requestPaused", (params, session) => {
     const requestId = typeof params.requestId === "string" ? params.requestId : "";
     if (!requestId) return;
+    // The browser's own session reports every request. Other than these workers', each pauses on its page's too.
+    const worker = session === undefined ? ctx.heldWorkers.get(String(params.frameId)) : undefined;
+    if (session === undefined && !worker) {
+      if (ctx.role === "owner") passOn(ctx, requestId, params);
+      return;
+    }
+    const sid = session ?? (worker as HeldWorker).sessionId;
+    if (!worker && !ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid)) return;
     const req = params.request as PausedRequest | undefined;
     const resourceType = mapCdpResourceType(params.resourceType);
     if (typeof params.responseErrorReason === "string") {
@@ -428,6 +459,7 @@ export function installFetchInterceptor(ctx: FetchState): void {
         frameId,
         frameOrigins,
         sent,
+        worker,
       ).catch(() => {
         resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
       });

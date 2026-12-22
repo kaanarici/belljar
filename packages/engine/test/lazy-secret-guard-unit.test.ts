@@ -24,6 +24,8 @@ async function fakeControl(
   let deliver: ((raw: string) => void) | undefined;
   const reply = (msg: Sent): Record<string, unknown> => {
     switch (msg.method) {
+      case "Target.getTargetInfo":
+        return { targetInfo: { browserContextId: "context" } };
       case "Page.getFrameTree":
         return { frameTree: { frame: { id: `frame-${msg.sessionId}` } } };
       case "Page.createIsolatedWorld":
@@ -199,8 +201,112 @@ describe("late vault.register() arms the live control", () => {
     await t.control.setRequestHook(async () => ({ kind: "continue" as const }));
     vault.register("A", "value-aaaaaa", SECRET_OPTIONS);
     await flush();
-    const patterns = t.of("Fetch.enable").at(-1)?.params?.patterns as Array<{ urlPattern?: string }>;
+    const onPage = t.of("Fetch.enable").filter((m) => m.sessionId === SID);
+    const patterns = onPage.at(-1)?.params?.patterns as Array<{ urlPattern?: string }>;
     expect(patterns.filter((p) => p.urlPattern === "https://*")).toHaveLength(1);
+  });
+});
+
+describe("a shared or service worker's first request", () => {
+  const start = (type: string, targetId: string, url = "blob:https://login.example.org/1") => ({
+    sessionId: `${targetId}-session`,
+    waitingForDebugger: true,
+    targetInfo: { type, targetId, url, browserContextId: "context" },
+  });
+  const request = (requestId: string, frameId: string, url: string) => ({
+    requestId,
+    frameId,
+    resourceType: "XHR",
+    request: { url, method: "POST", headers: {}, postData: "p=hunter2-secret" },
+  });
+  type Control = Awaited<ReturnType<typeof fakeControl>>;
+  const onBrowser = (t: Control) => t.of("Fetch.enable").filter((m) => m.sessionId === undefined);
+  const running = (t: Control) => t.of("Runtime.runIfWaitingForDebugger").map((m) => m.sessionId);
+  const answers = (t: Control, requestId: string) =>
+    t.sent.filter((m) => m.params?.requestId === requestId).map((m) => [m.method, m.sessionId]);
+
+  for (const mode of ["secret", "read-only", "request hook"]) {
+    test(`${mode}: Fetch is on for the whole browser before a worker can start, and holds every request before one runs`, async () => {
+      const t = await fakeControl(
+        mode === "secret" ? { vault: vaultWithSecret() } : mode === "read-only" ? { readOnly: true } : {},
+      );
+      if (mode === "request hook") await t.control.setRequestHook(async () => ({ kind: "block" as const }));
+      // On, but for nothing, so a page without such workers pays nothing for it.
+      expect(onBrowser(t).map((m) => JSON.stringify(m.params?.patterns))).toEqual([
+        JSON.stringify([{ urlPattern: "belljar-none:" }]),
+      ]);
+      const [enabled] = onBrowser(t);
+      const [attached] = t.browserWorkerAttach();
+      expect(t.sent.indexOf(enabled as Sent)).toBeLessThan(t.sent.indexOf(attached as Sent));
+
+      t.hold("Fetch.enable");
+      t.emit("Target.attachedToTarget", start("shared_worker", "worker"));
+      await flush();
+      expect(JSON.stringify(onBrowser(t).at(-1)?.params?.patterns)).toContain('"https://*"');
+      expect(running(t)).toEqual([]);
+      await t.release();
+      expect(running(t)).toEqual(["worker-session"]);
+      // Its own session is never relied on.
+      expect(t.of("Fetch.enable").some((m) => m.sessionId === "worker-session")).toBe(false);
+
+      t.emit("Fetch.requestPaused", request("first", "worker", "https://1.1.1.1/first"));
+      t.emit("Fetch.requestPaused", request("of-page", "frame-of-a-page", "https://1.1.1.1/page"));
+      await flush();
+      expect(answers(t, "first")).toEqual([["Fetch.failRequest", undefined]]);
+      // A page's request has already paused on the page's session.
+      expect(answers(t, "of-page")).toEqual([["Fetch.continueRequest", undefined]]);
+      // It may still be paused when its worker has ended.
+      t.emit("Target.detachedFromTarget", { sessionId: "worker-session" });
+      t.emit("Fetch.requestPaused", request("last", "worker", "https://1.1.1.1/last"));
+      await flush();
+      expect(answers(t, "last")).toEqual([["Fetch.failRequest", undefined]]);
+    });
+  }
+
+  test("a worker that began before Fetch was on for the browser does not run", async () => {
+    const vault = new SecretVault();
+    const t = await fakeControl({ vault });
+    t.hold("Fetch.enable");
+    vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
+    t.emit("Target.attachedToTarget", start("shared_worker", "early"), SID);
+    await t.release();
+    expect(running(t)).toEqual([]);
+    t.emit("Target.attachedToTarget", start("shared_worker", "later"), SID);
+    await flush();
+    expect(running(t)).toEqual(["later-session"]);
+  });
+
+  test("a new service worker's script is refused, so registering it fails; one that ran before may start again", async () => {
+    const vault = new SecretVault();
+    const t = await fakeControl({ vault });
+    const script = "https://login.example.org/sw.js";
+    t.emit("Target.attachedToTarget", start("service_worker", "old", script), SID);
+    await flush();
+    vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
+    await flush();
+    // A new one answers this only once its script has loaded, so it must not be waited for.
+    t.hold("Network.enable");
+    t.emit("Target.attachedToTarget", start("service_worker", "new", `${script}?2`), SID);
+    t.emit("Target.attachedToTarget", start("service_worker", "again", script), SID);
+    await flush();
+    expect(running(t)).toEqual(["old-session", "new-session"]);
+    t.emit("Fetch.requestPaused", request("script", "new", `${script}?2`));
+    await flush();
+    expect(answers(t, "script")).toEqual([["Fetch.failRequest", undefined]]);
+    expect(t.control.networkReceipts().map((r) => r.blockedReason)).toEqual(["service_worker_refused"]);
+    // The socket rules hold before one that needs no script runs.
+    await t.release();
+    expect(running(t)).toEqual(["old-session", "new-session", "again-session"]);
+    const rules = t.socketRules().findIndex((m) => m.sessionId === "again-session");
+    expect(rules).toBeGreaterThanOrEqual(0);
+  });
+
+  test("a session that guards no requests leaves the browser's own session alone", async () => {
+    const t = await fakeControl({ vault: new SecretVault(), stripResourceTypes: ["image"] });
+    t.emit("Target.attachedToTarget", start("shared_worker", "worker"), SID);
+    await flush();
+    expect(onBrowser(t)).toEqual([]);
+    expect(running(t)).toEqual(["worker-session"]);
   });
 });
 
