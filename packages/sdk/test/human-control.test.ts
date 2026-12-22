@@ -3,7 +3,7 @@ import { RemoteBrowserControl, RemoteLeaseProvider } from "../src/remote-provide
 import { BrowserSession } from "../src/session.ts";
 import { createRemoteSessionOps } from "../src/session-ops.ts";
 
-function reviewFixture(options: { ttlMs?: number; refuseClose?: boolean } = {}) {
+function reviewFixture(options: { ttlMs?: number; refuseClose?: boolean; refuseOpen?: boolean } = {}) {
   const calls: string[] = [];
   const meta = {
     seq: 0,
@@ -18,6 +18,7 @@ function reviewFixture(options: { ttlMs?: number; refuseClose?: boolean } = {}) 
     fetch: (async (_url: string, init: RequestInit) => {
       const { op, mode, scope } = JSON.parse(String(init.body));
       calls.push(op);
+      if (op === "issue" && options.refuseOpen) return new Response(null, { status: 503 });
       if (op === "issue")
         return Response.json({
           endpoint: { scope, mode, url: "http://127.0.0.1:1234/view", discoveryPath: "/cdp", wsPath: "/ws" },
@@ -91,7 +92,7 @@ test("remote review pauses before sharing and closes before resuming", async () 
   expect(handoff.state).toBe("active");
 });
 
-test("cancellation, timeout, and review errors cleanly cancel handoff; failed revocation stays paused", async () => {
+test("cancel, timeout and review errors keep the agent locked out until a person approves", async () => {
   for (const scenario of ["cancel", "timeout", "error", "revoke"]) {
     const { session, calls } = reviewFixture({
       ttlMs: scenario === "timeout" ? 15 : 5000,
@@ -104,12 +105,30 @@ test("cancellation, timeout, and review errors cleanly cancel handoff; failed re
     });
     if (scenario === "error" || scenario === "revoke") await expect(result).rejects.toThrow();
     else expect(await result).toBe("cancel");
+    expect(calls).toEqual(["handoffPause", "issue", "revoke"]);
+    expect(session.handoff().state).toBe("paused_for_human");
+    const again = session.withHumanControl(async () => "resume");
     if (scenario === "revoke") {
-      expect(calls).toEqual(["handoffPause", "issue", "revoke"]);
-      expect(session.handoff().state).toBe("paused_for_human");
-    } else {
-      expect(calls).toEqual(["handoffPause", "issue", "revoke", "handoffCancel"]);
-      expect(session.handoff().state).toBe("active");
+      // The first viewer may still be connected, so nobody else is let in.
+      await expect(again).rejects.toMatchObject({ reason: "controller_busy" });
+      continue;
     }
+    expect(await again).toBe("resume");
+    expect(session.handoff().state).toBe("active");
   }
+});
+
+test("a view that never opened gives control back, but not past an earlier undecided review", async () => {
+  const options: { refuseOpen?: boolean } = { refuseOpen: true };
+  const { session } = reviewFixture(options);
+  await expect(session.withHumanControl(async () => "resume")).rejects.toThrow();
+  expect(session.handoff().state).toBe("active");
+  options.refuseOpen = false;
+  expect(await session.withHumanControl(async () => "cancel")).toBe("cancel");
+  options.refuseOpen = true;
+  await expect(session.withHumanControl(async () => "resume")).rejects.toThrow();
+  expect(session.handoff().state).toBe("paused_for_human");
+  options.refuseOpen = false;
+  expect(await session.withHumanControl(async () => "resume")).toBe("resume");
+  expect(session.handoff().state).toBe("active");
 });
