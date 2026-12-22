@@ -92,6 +92,17 @@ if (how === "stretched" || how === "sliding") {
   document.body.insertAdjacentHTML("beforeend", "<div style='position:fixed;left:600px;top:0'><div class=card>" + (how === "stretched" ? "<h3><a href='#c'>Trip to Rome</a></h3>" : "<h3><b role=link tabindex=0>Trip to Rome</b></h3>") + "</div></div>");
   document.querySelector(".card").onclick = () => say("Rome");
 }
+if (how === "stacked" || how === "menu" || how === "tooltip" || how === "details") {
+  const inside = {
+    stacked: "<a href='#x' class=under>Trip to Rome</a><a href='#x' class=over>Photo two</a>",
+    menu: "<a href='#x' class=under>Trip to Rome</a><div class=over><a href='#x'>Trip</a><br><a href='#y'>Log out</a></div>",
+    tooltip: "<button class=under>Trip to Rome</button><div class=over role=button tabindex=0>Opens the trip</div>",
+    details: "<a href='#x' class=slides>Trip to Rome</a><ul class=lines><li>Two nights</li><li>Breakfast</li></ul>",
+  }[how];
+  document.head.insertAdjacentHTML("beforeend", "<style>#tile{position:fixed;left:600px;top:0;width:200px;height:60px}#tile .under,#tile .over{position:absolute;inset:0}#tile .over{display:none}#tile:hover .over{display:block}#tile .slides{position:absolute;top:0}#tile:hover .slides{top:120px}#tile .lines{margin:0;padding:0}</style>");
+  document.body.insertAdjacentHTML("beforeend", "<div id=tile>" + inside + "</div>");
+  tile.onclick = () => say("Rome");
+}
 if (how === "fields") {
   l.innerHTML = ["Ada", "Bob", "Cy", "Dee"].map((name, i) => "<li><input value=" + name + "> <time>" + ["New", "Running", "Queued", "Waiting"][i] + "</time> <button>Go</button></li>").join("");
   [...l.children].forEach((li, i) => (li.lastChild.onclick = () => say("go " + i)));
@@ -234,6 +245,10 @@ for (const humanize of [false, true]) {
       ["css-swap", /link (@e\d+) "Shoe \$40"/, "shoe"],
       ["stretched", /link (@e\d+) "Trip to Rome"/, "Rome"],
       ["sliding", /link (@e\d+) "Trip to Rome"/, "Rome"],
+      ["stacked", /link (@e\d+) "Trip to Rome"/, "Rome"],
+      ["menu", /link (@e\d+) "Trip to Rome"/, "Rome"],
+      ["tooltip", /button (@e\d+) "Trip to Rome"/, "Rome"],
+      ["details", /link (@e\d+) "Trip to Rome"/, "Rome"],
     ] as const) {
       test(`goes through on a card that changes on hover (${page})`, async () => {
         await open(page);
