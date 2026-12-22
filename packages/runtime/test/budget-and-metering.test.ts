@@ -326,7 +326,16 @@ describe("SemanticSession metering and pre-call budget gate over local HTTP fixt
       port: 0,
       fetch: async (req) => {
         requestCount += 1;
-        lastMessages = ((await req.json()) as { messages: ModelMessage[] }).messages;
+        const body = (await req.json()) as {
+          messages: ModelMessage[];
+          response_format?: { json_schema: { schema: unknown } };
+        };
+        // A hold covers the reply schema too: providers may count it as prompt.
+        const schema = body.response_format?.json_schema.schema;
+        lastMessages = [
+          ...body.messages,
+          ...(schema ? [{ role: "system" as const, content: JSON.stringify(schema) }] : []),
+        ];
         if (responseDelayMs > 0) await new Promise((r) => setTimeout(r, responseDelayMs));
         if (nextStatus !== 200) return new Response("upstream boom", { status: nextStatus });
         return Response.json({

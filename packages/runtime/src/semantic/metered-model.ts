@@ -7,7 +7,14 @@ import {
   type ModelPricing,
   type SpendingCapLedger,
 } from "../budget/index.ts";
-import { type ModelMessage, type ModelPort, type ModelUsage, SemanticError } from "./model.ts";
+import {
+  type ModelMessage,
+  type ModelPort,
+  type ModelUsage,
+  ReplySchemaRejectedError,
+  SemanticError,
+} from "./model.ts";
+import type { ReplySchema } from "./reply-schema.ts";
 
 export interface SemanticBudgetOptions {
   readonly ledger: SpendingCapLedger;
@@ -45,6 +52,7 @@ export interface ModelMeter {
     request: readonly ModelMessage[],
     signal?: AbortSignal,
     extraTotals?: readonly MeterTotals[],
+    replySchema?: ReplySchema,
   ): Promise<{ readonly reply: string; readonly usage?: ModelUsage; readonly costMicroUsd?: number }>;
   metrics(totals?: MeterTotals): SemanticMetrics;
 }
@@ -158,15 +166,22 @@ export function createModelMeter(
   };
 
   return {
-    async invoke(model, request, signal, extra = []) {
+    async invoke(model, request, signal, extra = [], replySchema) {
       let key: string | undefined;
       let held: Reservation = { microUsd: 0, tokens: 0 };
       if (budget) {
-        held = planReservation(budget, pricing, budget.ledger.snapshot(), request);
+        // Providers may count the schema as prompt tokens, so a worst-case hold has to include it.
+        const counted = replySchema
+          ? [...request, { role: "system" as const, content: JSON.stringify(replySchema) }]
+          : request;
+        held = planReservation(budget, pricing, budget.ledger.snapshot(), counted);
         key = `${prefix}:${++seq}`;
         budget.ledger.reserve({ key, maxMicroUsd: held.microUsd, maxTokens: held.tokens, calls: 1 });
       }
-      const callOptions = held.wireMaxTokens !== undefined ? { maxTokens: held.wireMaxTokens } : undefined;
+      const callOptions = {
+        ...(held.wireMaxTokens !== undefined ? { maxTokens: held.wireMaxTokens } : {}),
+        ...(replySchema ? { replySchema } : {}),
+      };
       let completion: { content: string; usage?: ModelUsage };
       try {
         completion = model.completeWithUsage
@@ -178,6 +193,7 @@ export function createModelMeter(
         if (!unbilled)
           record(key, held, error instanceof SemanticError ? error.billing?.usage : undefined, extra);
         else if (budget && key !== undefined) budget.ledger.cancel(key);
+        if (error instanceof ReplySchemaRejectedError) return this.invoke(model, request, signal, extra);
         throw error;
       }
       const costMicroUsd = record(key, held, completion.usage, extra);
