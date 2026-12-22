@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { type BigIntStats, closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
-import { join } from "node:path";
+import {
+  type BigIntStats,
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+} from "node:fs";
+import { basename, join } from "node:path";
 import type { RenderProfile } from "@belljar/contracts";
 import { runChromeVersionProbeSync } from "./chrome-version-sync.ts";
 import { signalProcessGroup } from "./process-group.ts";
@@ -17,7 +26,8 @@ const CHROME_CANDIDATES = [
   "/usr/bin/chromium-browser",
 ];
 
-export const DEFAULT_CHROME_VERSION_TIMEOUT_MS = 1_500;
+/** A cold Chrome on a busy host has taken 4 s to print its version; only a hung binary takes longer than this. */
+export const DEFAULT_CHROME_VERSION_TIMEOUT_MS = 15_000;
 
 export type ChromeBinaryProbeReason =
   | "chrome_missing"
@@ -136,6 +146,22 @@ export function computeFileSha256Streaming(filePath: string): {
   };
 }
 
+/**
+ * The `--version` line of a macOS app bundle, read from its `Info.plist` (0.1 ms) instead of by starting
+ * Chrome (20 ms warm, seconds cold). `undefined` for anything else, which has to be asked.
+ */
+function readBundleVersion(executablePath: string): string | undefined {
+  const contents = executablePath.match(/^(.+\.app\/Contents)\/MacOS\/[^/]+$/)?.[1];
+  const plistPath = contents && join(contents, "Info.plist");
+  if (!plistPath || !existsSync(plistPath)) return undefined;
+  const plist = readFileSync(plistPath, "utf8");
+  const value = (key: string) =>
+    plist.match(new RegExp(`<key>${key}</key>\\s*<string>([^<]+)</string>`))?.[1];
+  const version = value("CFBundleShortVersionString");
+  if (!version || value("CFBundleExecutable") !== basename(executablePath)) return undefined;
+  return `${value("CFBundleDisplayName") ?? value("CFBundleName") ?? ""} ${version}`;
+}
+
 function parseChromeVersionOutput(executablePath: string, raw: string, digestHex: string): ChromeBinaryInfo {
   const trimmed = raw.trim();
   const match = trimmed.match(/(\d+\.\d+\.\d+\.\d+)/);
@@ -234,7 +260,7 @@ export function inspectChromeBinary(
 
     let raw: string;
     try {
-      raw = runChromeVersionProbeSync(executablePath, timeoutMs);
+      raw = readBundleVersion(executablePath) ?? runChromeVersionProbeSync(executablePath, timeoutMs);
     } catch (error) {
       throw classifySyncProbeError(executablePath, timeoutMs, error);
     }
@@ -361,7 +387,8 @@ export async function inspectChromeBinaryAsync(
     if (hashed.beforeKey !== hashed.afterFdKey || hashed.beforeKey !== hashed.afterPathKey) {
       continue;
     }
-    const raw = await runChromeVersionProbeAsync(executablePath, timeoutMs);
+    const raw =
+      readBundleVersion(executablePath) ?? (await runChromeVersionProbeAsync(executablePath, timeoutMs));
     const postVersionKey = buildBinaryStatKey(executablePath, statSync(executablePath, { bigint: true }));
     if (postVersionKey !== hashed.beforeKey) {
       continue;
