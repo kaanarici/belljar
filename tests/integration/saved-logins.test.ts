@@ -328,8 +328,20 @@ describe("a session that outlives its server", () => {
       stdout: "pipe",
       stderr: "inherit",
     });
-    const lines = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
-    return { child, line: async () => ((await lines.read()).value ?? "").trim() };
+    const output = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
+    let unread = "";
+    const line = async (): Promise<string> => {
+      while (!unread.includes("\n")) {
+        const { value, done } = await output.read();
+        if (done) return unread;
+        unread += value;
+      }
+      const end = unread.indexOf("\n");
+      const text = unread.slice(0, end);
+      unread = unread.slice(end + 1);
+      return text;
+    };
+    return { child, line };
   };
   const holding = (url: string) => `
 from belljar import create_browser
