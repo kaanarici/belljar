@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { createProfileDir, sweepOrphanedProfiles } from "../src/profile-dirs.ts";
+import { createSessionDir, sweepOrphanedSessionDirs } from "../src/session-dirs.ts";
 
 let root = "";
 beforeEach(() => {
@@ -18,7 +18,7 @@ const deadPid = async () => {
 };
 
 test("removes only this host's profiles whose process is gone", async () => {
-  const live = createProfileDir(root);
+  const live = createSessionDir("profile", root);
   const pid = await deadPid();
   const as = (from: string, to: string) => join(root, basename(live).replace(from, to));
   const orphan = as(`-${process.pid}-`, `-${pid}-`);
@@ -33,10 +33,26 @@ test("removes only this host's profiles whose process is gone", async () => {
     mkdirSync(join(dir, "Default"), { recursive: true });
   symlinkSync(target, link);
 
-  expect(await sweepOrphanedProfiles(root)).toBe(1);
+  expect(await sweepOrphanedSessionDirs(root)).toBe(1);
   expect(existsSync(orphan)).toBe(false);
   for (const kept of [live, otherHost, unrelated, join(target, "Default"), link])
     expect(existsSync(kept)).toBe(true);
+});
+
+test("one directory that cannot be removed does not protect the others", async () => {
+  const pid = await deadPid();
+  const names = (["profile", "files", "downloads", "export"] as const).map((kind) =>
+    createSessionDir(kind, root).replace(`-${process.pid}-`, `-${pid}-`),
+  );
+  for (const dir of names) mkdirSync(join(dir, "inside"), { recursive: true });
+  const stuck = names[0] ?? "";
+  chmodSync(stuck, 0o500);
+  try {
+    expect(await sweepOrphanedSessionDirs(root)).toBe(4);
+    expect(names.map((dir) => existsSync(dir))).toEqual([true, false, false, false]);
+  } finally {
+    chmodSync(stuck, 0o700);
+  }
 });
 
 test("a process killed with a browser open leaves nothing once Belljar runs again", async () => {
@@ -70,10 +86,10 @@ ${hold ? "await Bun.sleep(60_000);" : "await Bun.sleep(500); await p.close();"}`
 test.skipIf(process.platform !== "linux")(
   "a separate process namespace never removes a live profile",
   async () => {
-    const live = createProfileDir(root);
-    const code = `const { sweepOrphanedProfiles } = await import(${JSON.stringify(join(import.meta.dir, "../src/profile-dirs.ts"))});
+    const live = createSessionDir("profile", root);
+    const code = `const { sweepOrphanedSessionDirs } = await import(${JSON.stringify(join(import.meta.dir, "../src/session-dirs.ts"))});
 let seen = true; try { process.kill(${process.pid}, 0); } catch { seen = false; }
-console.log(JSON.stringify({ seen, removed: await sweepOrphanedProfiles(${JSON.stringify(root)}) }));`;
+console.log(JSON.stringify({ seen, removed: await sweepOrphanedSessionDirs(${JSON.stringify(root)}) }));`;
     const other = Bun.spawn(
       [
         "unshare",

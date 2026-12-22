@@ -21,6 +21,7 @@ import {
   sweepStaleExtensionDirs,
   type UpstreamProxyPool,
 } from "@belljar/engine";
+import { sweepOrphanedSessionDirsOnce } from "@belljar/engine/internal";
 import { type EncryptedProfileStore, sweepStaleRecordingDirs } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
 import type { DaemonApiKeyConfig } from "./actor-policy.ts";
@@ -214,6 +215,7 @@ export function createFirecrackerHostBackend(
 
 export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
   sweepStaleRecordingDirs();
+  sweepOrphanedSessionDirsOnce();
   sweepStaleExtensionDirs();
   const nodeId = options.nodeId ?? `node-${randomUUID().slice(0, 8)}`;
   const bootId = options.bootId ?? `boot-${randomUUID().slice(0, 12)}`;

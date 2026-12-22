@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync } from "node:fs";
 import type { CapturedApiExchange, DownloadReceipt } from "@belljar/contracts";
+import { createSessionDir } from "@belljar/engine/internal";
 import {
   CapturedTraffic,
   type CapturedTrafficOptions,
@@ -252,7 +251,7 @@ export class NetworkCapture {
     if (this.closed || !this.bridge) return null;
     if (this.downloadsEnabled && this.downloadDir) return this.downloadDir;
 
-    const dir = mkdtempSync(join(tmpdir(), "belljar-dl-"));
+    const dir = createSessionDir("downloads");
     this.downloadDir = dir;
     try {
       await this.bridge.sendBrowser("Browser.setDownloadBehavior", {

@@ -140,8 +140,6 @@ Belljar pauses agent input before sharing the view and revokes it before resumin
 
 For a manual pause only, use `bun run belljar browse handoff`, then `bun run belljar browse resume`. Neither command creates a viewer. `resume` prints a fresh snapshot, needs `--reviewed` when a driver or person wrote without returning control, and `browse stop` halts every writer at once. SDK actions, raw CDP owners and interactive live input share one writer turn, so only one of them can act at a time.
 
-**Pre-release API change:** upgrade SDK, CLI and daemon together. `handoff().pause()` returns only the state, not cookies or storage. Call `handoff().exportState()` separately if needed. Handoff events no longer carry page URLs or storage counts.
-
 ## How it works
 
 ```mermaid
@@ -250,10 +248,11 @@ await session.act(
   { op: "upload", target: "input[type=file]", files: [resume.path] },
   { throwOnRefusal: true },
 );
-await recording.stop();
+const { publicKeyPem } = await recording.stop();
 await session.close();
 
-await browser.downloadLeaseTrace(leaseId, "application", "./application.belljartrace");
+await browser.downloadLeaseTrace(leaseId, "application", "./application.belljartrace", { publicKeyPem });
+await Bun.write("./application.pub.pem", publicKeyPem); // `belljar trace compile` and `replay` need it
 ```
 
 `browser.listLeaseDownloads(leaseId)` and `downloadLeaseArtifact()` do the same for files the page downloaded; a closed session that downloaded nothing answers `lease_not_found`.
@@ -295,17 +294,6 @@ The [self-check](#measured-numbers) covers default settings, not Playwright comp
 ### Dialogs, uploads, one-time codes
 
 Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. They are dismissed by default (`beforeunload` is accepted so navigation proceeds). A policy only applies to **future** dialogs, so arm it before the click that opens one: `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (answer only the next dialog, then dismiss), or a local handler. `belljar browse dialog accept` and MCP `browser_dialog` with `action: "accept"` are one-shot by default: they accept the next dialog and dismiss any later surprise, unless you pass `--persist` or `persist: true`. A one-shot accept disarms back to dismiss when the next action or batch ends, even if no dialog fired, and also when that action is denied before it runs: a refusal (`stale_snapshot`, `controller_busy`), a `beforeAction` hook deny or fault, or an MCP `browser_act` rejected on its arguments. Only that unspent one-shot accept is disarmed; a persistent accept or a newer policy stays. A policy change waits for in-flight actions, and `await session.dialogs()` lists what happened.
-
-Migrating from earlier builds: `dialogs()` and `setDialogPolicy()` are now async on every session.
-
-```ts
-// Before
-session.setDialogPolicy("accept");
-const events = session.dialogs();
-// After
-await session.setDialogPolicy("accept");
-const events = await session.dialogs();
-```
 
 `browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. Pass `enablePdfViewer: false` (or `belljar browse open --no-pdf-viewer`, or MCP `browser_open` with `enablePdfViewer: false`) to download direct `application/pdf` navigations instead of opening Chrome's built-in PDF viewer (Chrome aborts the page navigation with `net::ERR_ABORTED` as the download begins; retrieve the file via `waitForDownload()`, `listDownloads()`, or `downloadFile()`). `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
 

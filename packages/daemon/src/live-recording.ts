@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
+import { createSessionDir } from "@belljar/engine/internal";
 import { RecordingExportError, type RecordingExportErrorCode, type RuntimeSession } from "@belljar/runtime";
 import { extractBearerToken } from "./auth.ts";
 import { makeJsonResponse, readBoundedJson } from "./http-request.ts";
@@ -108,7 +108,7 @@ async function exportVideo(
   }
   const tabId = new URL(req.url).searchParams.get("tab");
   activeExports.add(leaseId);
-  const dir = mkdtempSync(join(tmpdir(), "belljar-rec-export-"));
+  const dir = createSessionDir("export");
   let video: Contracts.RecordingVideoExport;
   try {
     video = await runtime.exportRecordingVideo(join(dir, "recording.mp4"), {
