@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: ["llama3.2:3b", "qwen3:4b"]
+        model: ["llama3.2:3b", "qwen2.5:7b"]
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
