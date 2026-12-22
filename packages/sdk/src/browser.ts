@@ -242,10 +242,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     if (options.uploadRoots && isRemote) throw new UnsupportedRemoteOperationError("open({ uploadRoots })");
     if (!this.#denyAllWarned && !options.allow && !options.egressPolicy && !options.quietDenyAllWarning) {
       this.#denyAllWarned = true;
-      console.warn(
-        '[belljar] open() has no allow-list; goto() will be refused. Pass allow: ["https://site"] or ["*"] ' +
-          "(or allow: [] to keep deny-all and silence this warning).",
-      );
+      SessionOpen.warnDenyAll();
     }
     const principalId = options.principalId?.trim() || `principal-${randomUUID().slice(0, 8)}`;
     const loadedProfile = options.profile

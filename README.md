@@ -109,7 +109,7 @@ const result = await runAgentTask(session, model, "Open the comments of the top 
 console.log(result.status);
 ```
 
-A finished run is the model's claim, not proof. Check the destination yourself when the outcome matters.
+`qwen2.5:7b` finished every trial of a click and a three-step form on a 4-core server without a GPU, in 15 to 42 s each. A 3B model managed single clicks only. A finished run is the model's claim, not proof. Check the destination yourself when the outcome matters.
 
 ### What each client can do
 

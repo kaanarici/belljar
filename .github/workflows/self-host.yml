@@ -102,3 +102,33 @@ jobs:
         run: |
           cd ~/app && bun local-model.ts --model ${{ matrix.model }} --out report.json
           { echo '```json'; cat report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  container:
+    name: Container image on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ["ubuntu-24.04", "ubuntu-24.04-arm"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: docker build -q -f deploy/Dockerfile -t belljar .
+      - name: Run it as documented and open a page
+        run: |
+          docker run -d --name belljar --init --shm-size=1g --cap-add=SYS_ADMIN -p 8790:8790 \
+            -e BELLJAR_DAEMON_API_KEY=belljar_sk_container_check belljar
+          timeout 60 sh -c 'until curl -fsS http://127.0.0.1:8790/readyz; do sleep 0.5; done' || { docker logs belljar; exit 1; }
+          docker exec belljar google-chrome-stable --version
+          bun install --frozen-lockfile
+          cat > /tmp/open.ts <<'TS'
+          import { createBrowser } from "@belljar/sdk";
+          await using browser = createBrowser({ endpoint: "http://127.0.0.1:8790", apiKey: "belljar_sk_container_check" });
+          await using session = await browser.open({ allow: ["https://github.com"] });
+          await session.goto("https://github.com/kaanarici/belljar");
+          console.log((await session.snapshot()).title);
+          TS
+          cp /tmp/open.ts ./open.ts && bun open.ts | tee /tmp/title && grep -qi belljar /tmp/title || { docker logs belljar; exit 1; }

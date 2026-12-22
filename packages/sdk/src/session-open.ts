@@ -228,6 +228,12 @@ export async function resolveLocalOpenStealth(input: {
 
 const DEFAULT_RETRY_MS = 250;
 
+export const warnDenyAll = (): void =>
+  console.warn(
+    '[belljar] open() has no allow-list; goto() will be refused. Pass allow: ["https://site"] or ["*"] ' +
+      "(or allow: [] to keep deny-all and silence this warning).",
+  );
+
 export interface WaitForBrowser {
   readonly waitMs: number;
   /** The caller named an absolute deadline, so waiting uses up the session's own time. */
