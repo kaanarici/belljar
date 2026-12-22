@@ -60,7 +60,7 @@ describe("open", () => {
     expect(await browse.open()).toMatchObject({
       exit: 1,
       code: "navigation_failed",
-      error: "net::ERR_FAILED",
+      error: `${SITE} did not load: net::ERR_FAILED`,
     });
     expect(browse.kept()).toBe(false);
     expect(daemon.browsers.active).toBe(0);
