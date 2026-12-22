@@ -9,6 +9,7 @@ export {
   EgressRefusedError,
   ExtensionValidationError,
   LeaseExpiredError,
+  LeaseRefusedError,
   PERSONA_PRESET_NAMES,
   SESSION_FEATURES,
   SecretVaultError,
@@ -84,7 +85,7 @@ export type {
   OpenHandoffEndpointOptions,
   SaveSessionProfileOptions,
 } from "./custody.ts";
-export { LeaseRefusedError, SessionClosedError, type SessionClosedReason } from "./errors.ts";
+export { SessionClosedError, type SessionClosedReason } from "./errors.ts";
 export type { ExecuteGraduatedReadCallOptions } from "./graduated-reads.ts";
 export type * from "./network-inspection.ts";
 export type { CreateBrowserOptions, OpenSessionOptions, OpenSessionProfileOptions } from "./open-options.ts";

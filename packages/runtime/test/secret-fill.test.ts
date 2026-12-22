@@ -42,23 +42,16 @@ describe("secret fill/type", () => {
 
     provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     const deadline = Date.now() + 60_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "secret-fill",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [origin] },
-        deadlineMs: deadline,
-      },
-      "req-secret-fill",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    control = await provider.openControl(lease, "full", { token: controlToken.token });
+    const pending = provider.acquire({
+      principalId: "secret-fill",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy: { allowLoopbackOrigins: [origin] },
+      deadlineMs: deadline,
+    });
+    ({ control } = await pending.ready);
     end = async () => {
       await control.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     };
   });
 

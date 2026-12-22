@@ -218,7 +218,12 @@ function* identityCommands(
   yield [
     "Emulation.setDeviceMetricsOverride",
     {
-      ...{ width, height, deviceScaleFactor, mobile, screenWidth, screenHeight },
+      width,
+      height,
+      deviceScaleFactor,
+      mobile,
+      screenWidth,
+      screenHeight,
       screenOrientation: mobile
         ? { type: isPortrait ? "portraitPrimary" : "landscapePrimary", angle: 0 }
         : undefined,

@@ -49,6 +49,12 @@ export class FakeChrome {
     this.cdp = new QuietCdpClient(transport);
   }
 
+  /** For a test that carries the messages itself: hands on what Chrome says, and returns where to put what it is asked. */
+  over(deliver: (raw: string) => void): (raw: string) => void {
+    this.#deliver = deliver;
+    return (raw) => this.#onAsked(JSON.parse(raw));
+  }
+
   #default({ method, params, sessionId = "" }: Asked): object | Promise<object> {
     const targetId = params.targetId ?? sessionId.replace(/^sess-/, "");
     switch (method) {

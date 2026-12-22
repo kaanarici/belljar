@@ -4,28 +4,27 @@ import { randomUUID } from "node:crypto";
 import { CdpGateway, serveCdp } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
 import { CatalogOpError, ControlAuthError, SecretVaultError, WS_CLOSE_CODES } from "@belljar/contracts";
-import type { LocalLeaseProvider, QuietBrowserControl, SecretVault } from "@belljar/engine";
+import type { LocalLeaseProvider, SecretVault } from "@belljar/engine";
 import { LiveServer, RuntimeSession, type SessionRender } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
 import { type DownloadedLeaseTrace, type DownloadTraceOptions, openTraceFile } from "./remote-files.ts";
 
 const DEFAULT_VIEW_MS = 60_000;
 
+type LocalBrowser = ReturnType<LocalLeaseProvider["acquire"]>;
+
 export interface LocalSessionOptions {
-  readonly provider: LocalLeaseProvider;
+  readonly browser: LocalBrowser;
+  readonly ready: Awaited<LocalBrowser["ready"]>;
   /** Secrets registered for every session of the browser. */
   readonly browserVault: SecretVault;
-  readonly ready: Contracts.ReadyResult;
-  readonly control: QuietBrowserControl;
   readonly render: SessionRender;
   readonly uploadRoots?: readonly string[];
-  /** Removes what was unpacked for this session alone. */
-  readonly cleanup: () => void;
 }
 
 export class LocalSession extends RuntimeSession implements Backend.SessionBackend {
   readonly isRemote = false;
-  readonly lease: Contracts.ReadyWire;
+  readonly lease: Contracts.ReadyLease;
   readonly readiness: Contracts.ReadinessReceipt;
   readonly persona?: Contracts.ResolvedPersona;
   readonly renderProfile: Contracts.RenderProfile;
@@ -34,16 +33,16 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
   readonly #live = new LiveServer(this, "Resume");
 
   constructor(private readonly own: LocalSessionOptions) {
-    const { provider, ready, control, render, browserVault, uploadRoots } = own;
+    const { browser, ready, render, uploadRoots } = own;
+    const { control, lease, receipt } = ready;
     super(control, {
-      secretVault: provider.getLeaseSecretVault(ready.lease.leaseId) ?? browserVault,
-      principalId: ready.lease.principalId,
+      secretVault: browser.vault,
+      principalId: lease.principalId,
       uploadRoots,
       humanize: render.humanize,
     });
-    const { controlTokenHash: _, ...lease } = ready.lease;
     this.lease = lease;
-    this.readiness = ready.receipt;
+    this.readiness = receipt;
     this.persona = render.persona;
     this.renderProfile = render.renderProfile;
     this.capability = control.capability;
@@ -51,9 +50,13 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
   }
 
   #secrets(): Backend.SessionSecrets {
-    const { provider, browserVault, control } = this.own;
-    const { leaseId, principalId, generation } = this.lease;
-    const vault = () => provider.leaseVault(leaseId, generation);
+    const { browser, browserVault, ready } = this.own;
+    const { control } = ready;
+    const { leaseId, principalId } = this.lease;
+    const vault = () => {
+      browser.assertActive();
+      return browser.vault as SecretVault;
+    };
     const assertMayChange = () => {
       if (control.capability === "read")
         throw new ControlAuthError("capability_exceeded", leaseId, "read capability cannot change secrets");
@@ -102,8 +105,9 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
     proxy,
     closeActiveConnections,
   }: Contracts.RotateProxyRequest): Promise<Contracts.RotateProxyReply> {
-    const { leaseId, generation } = this.lease;
-    return this.own.provider.rotateLeaseProxy(leaseId, generation, proxy, { closeActiveConnections });
+    const { browser } = this.own;
+    browser.assertActive();
+    return browser.machine.rotateProxy(proxy, { closeActiveConnections });
   }
 
   async openCdpEndpoint({
@@ -176,16 +180,13 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
   }
 
   async end(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
-    const { provider, cleanup } = this.own;
-    const { leaseId, generation } = this.lease;
     this.tracer.releaseFinished();
     this.#live.close();
     let retirement: Contracts.RetirementReceipt;
     try {
       await this.close();
     } finally {
-      retirement = await provider.end(leaseId, generation, reason);
-      cleanup();
+      retirement = await this.own.browser.end(reason);
     }
     return retirement;
   }

@@ -56,7 +56,10 @@ export function paceOf(
   const { speed = 1, seed, pointer = true, keyboard = true, scroll = true } = call === true ? {} : call;
   return {
     speed: Number.isFinite(speed) ? clamp(speed, 0.25, 4) : 1,
-    ...{ pointer, keyboard, scroll, rng: seed === undefined ? Math.random : seeded(seed) },
+    pointer,
+    keyboard,
+    scroll,
+    rng: seed === undefined ? Math.random : seeded(seed),
   };
 }
 

@@ -76,33 +76,20 @@ describe("US QWERTY keyboard synthesis fidelity", () => {
   test("real Chrome emits real ShiftLeft keydown/keyup around shifted chars and accurate US QWERTY codes for unshifted & non-ASCII text", async () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 2 });
     const deadline = Date.now() + 30_000;
-    const acq = await provider.acquire(
-      {
-        principalId: "keyboard-fidelity",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: {
-          mode: "headless-new",
-          viewport: { width: 1280, height: 720, deviceScaleFactor: 1 },
-          locale: "en-US",
-          timeZone: "UTC",
-        },
-        egressPolicy: { allowLoopbackOrigins: [origin] },
-        deadlineMs: deadline,
+    const acq = provider.acquire({
+      principalId: "keyboard-fidelity",
+      renderProfile: {
+        mode: "headless-new",
+        viewport: { width: 1280, height: 720, deviceScaleFactor: 1 },
+        locale: "en-US",
+        timeZone: "UTC",
       },
-      "kbd-req-1",
-      deadline,
-    );
-    expect(acq.ok).toBe(true);
-    if (!acq.ok) return;
+      egressPolicy: { allowLoopbackOrigins: [origin] },
+      deadlineMs: deadline,
+    });
 
-    let leaseId = acq.leaseId;
-    let generation = acq.generation;
     try {
-      const { lease } = await provider.ready(acq);
-      leaseId = lease.leaseId;
-      generation = lease.generation;
-
-      const control = await provider.openControl(lease, "full");
+      const { control } = await acq.ready;
       const runtime = new RuntimeSession(control);
 
       await runtime.goto(`${origin}/`, { waitUntil: "load" });
@@ -198,7 +185,6 @@ describe("US QWERTY keyboard synthesis fidelity", () => {
       ).length;
       expect(greetingShiftCount).toBe(2); // Only 'H' and '!' are shifted in "Hello! café"
     } finally {
-      await provider.end(leaseId, generation, "completed").catch(() => {});
       await provider.close();
     }
   }, 30_000);

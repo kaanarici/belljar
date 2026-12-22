@@ -46,7 +46,7 @@ describe("buildChromeEnv strict allowlist (Chrome-free)", () => {
       LC_PROXY: "http://proxy.corp:8080",
     };
 
-    const env = buildChromeEnv(input, undefined, undefined, "darwin");
+    const env = buildChromeEnv(input, {}, {}, "darwin");
 
     expect(env).toEqual({
       PATH: "/usr/bin:/bin",
@@ -98,10 +98,10 @@ describe("buildChromeEnv strict allowlist (Chrome-free)", () => {
   test("applies render profile timeZone on all platforms and locale LANG override on Linux only", () => {
     const base = { PATH: "/usr/bin", LANG: "en_US.UTF-8", TZ: "UTC", OPENAI_API_KEY: "secret" };
 
-    const linuxEnv = buildChromeEnv(base, "Europe/Berlin", "de-DE", "linux");
+    const linuxEnv = buildChromeEnv(base, { timeZone: "Europe/Berlin", locale: "de-DE" }, {}, "linux");
     expect(linuxEnv).toEqual({ PATH: "/usr/bin", LANG: "de_DE.UTF-8", TZ: "Europe/Berlin" });
 
-    const darwinEnv = buildChromeEnv(base, "America/New_York", "de-DE", "darwin");
+    const darwinEnv = buildChromeEnv(base, { timeZone: "America/New_York", locale: "de-DE" }, {}, "darwin");
     expect(darwinEnv).toEqual({ PATH: "/usr/bin", LANG: "en_US.UTF-8", TZ: "America/New_York" });
   });
 });

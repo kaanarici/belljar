@@ -70,7 +70,14 @@ async function readCookies(
     urls,
   });
   return cookies.map(({ name, value, domain, path, expires, httpOnly, secure, sameSite }) => ({
-    ...{ name, value, domain, path, expires, httpOnly, secure, sameSite },
+    name,
+    value,
+    domain,
+    path,
+    expires,
+    httpOnly,
+    secure,
+    sameSite,
   }));
 }
 
@@ -81,7 +88,9 @@ async function writeCookies(
   if (!cookies.length) return;
   // Chrome gives a session cookie the expiry -1 and takes none back.
   const usable = cookies.map(({ path, expires = 0, ...cookie }) => ({
-    ...{ ...cookie, path: path || "/", expires: expires > 0 ? expires : undefined },
+    ...cookie,
+    path: path || "/",
+    expires: expires > 0 ? expires : undefined,
   }));
   await control.send("Network.setCookies", { cookies: usable });
 }

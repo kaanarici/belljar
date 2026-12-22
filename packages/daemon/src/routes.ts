@@ -39,6 +39,7 @@ import { type DaemonCredentials, forbidden, requireActor, unauthorized } from ".
 import { gatewayFor, handleControl } from "./control.ts";
 import { actOnce, EFFECT_RUN_HEADER } from "./effects.ts";
 import { archiveTrace, receiveUpload, traceSummary } from "./files.ts";
+import type { Lease } from "./lease.ts";
 import { type LeaseManager, staleGeneration } from "./leases.ts";
 import * as Live from "./live.ts";
 import { leaseOver } from "./ops.ts";
@@ -93,7 +94,7 @@ function ifMatch(req: Request): number {
 /** The session a full token opens, at the generation the caller believes it has. */
 function openToChange(call: LeaseCall) {
   const opened = Live.openFiles(call, true);
-  if (ifMatch(call.req) !== call.manager.generationOf(opened.managed)) throw staleGeneration();
+  if (ifMatch(call.req) !== opened.managed.browser.generation) throw staleGeneration();
   return opened;
 }
 
@@ -156,7 +157,7 @@ const ops: Route = async ({ manager, req, leaseId, token, requestId }) => {
   const recheck = () => {
     if (managed.isOver) throw leaseOver();
     manager.grants.verify(token, leaseId, ["session"]);
-    if (generation !== manager.generationOf(managed)) throw staleGeneration();
+    if (generation !== managed.browser.generation) throw staleGeneration();
   };
   const idempotencyKey = idempotencyKeyOf(req);
   const run = req.headers.get(EFFECT_RUN_HEADER)?.trim();
@@ -345,8 +346,7 @@ const traces: Record<"start" | "stop" | "read", Route> = {
   },
 };
 
-function vaultFor(manager: LeaseManager, managed: ReturnType<typeof Live.openFiles>["managed"]) {
-  const vault = manager.vaultOf(managed);
+function vaultFor({ browser: { vault } }: Lease) {
   if (!vault) throw badRequest("tripwire_unavailable");
   return vault;
 }
@@ -364,12 +364,7 @@ const secrets: Record<"register" | "list" | "remove", Route> = {
           retryable: true,
         });
       });
-    const handle = await vaultFor(call.manager, managed).registerArmed(
-      name,
-      value,
-      { ...scope, principalId },
-      arm,
-    );
+    const handle = await vaultFor(managed).registerArmed(name, value, { ...scope, principalId }, arm);
     const meta = { type: handle.type ?? "literal", origins: handle.allowedOrigins.length };
     call.manager.options.audit.record({
       event: "secret.registered",
@@ -383,16 +378,12 @@ const secrets: Record<"register" | "list" | "remove", Route> = {
     return jsonReply(201, handle, call.requestId);
   },
   list: (call) =>
-    jsonReply(
-      200,
-      { secrets: vaultFor(call.manager, Live.openFiles(call, false).managed).list() },
-      call.requestId,
-    ),
+    jsonReply(200, { secrets: vaultFor(Live.openFiles(call, false).managed).list() }, call.requestId),
   remove(call) {
     const { managed } = openToChange(call);
     const { name, manager, requestId } = call;
     if (!isValidSecretName(name)) throw badRequest("invalid_secret_name");
-    const deleted = vaultFor(manager, managed).delete(name);
+    const deleted = vaultFor(managed).delete(name);
     const { principalId, leaseId, keyId: credentialId } = managed;
     if (deleted)
       manager.options.audit.record({
@@ -409,18 +400,15 @@ const secrets: Record<"register" | "list" | "remove", Route> = {
 
 const rotateProxy: Route = async (call) => {
   const { manager, req, leaseId, requestId } = call;
-  const { backend, audit } = manager.options;
+  const { audit } = manager.options;
   openToChange(call);
   const { proxy, closeActiveConnections } = await readBody(req, decodeRotateProxyRequest);
   const allow = { loopback: call.allowLoopbackProxy, remoteDns: call.allowRemoteProxyDns };
   const pinnedProxyHosts = proxy ? await checkedProxyHosts(proxy, allow) : undefined;
   const { managed } = openToChange(call);
-  if (!backend.rotateLeaseProxy) throw new HttpError(501, "bad_request", "proxy_rotation_unsupported");
-  const generation = manager.generationOf(managed);
-  const reply = backend.rotateLeaseProxy(leaseId, generation, proxy, {
-    closeActiveConnections,
-    pinnedProxyHosts,
-  });
+  const { machine } = managed.browser;
+  if (!machine.rotateProxy) throw new HttpError(501, "bad_request", "proxy_rotation_unsupported");
+  const reply = machine.rotateProxy(proxy, { closeActiveConnections, pinnedProxyHosts });
   const { principalId, keyId: credentialId } = managed;
   const { tier, egressLabel, rotationCount } = reply;
   const meta = { tier, egressLabel, rotationCount };

@@ -111,24 +111,17 @@ describe("agent primitives on real Chrome", () => {
       onExfilAttempt: (e) => exfil.push(e),
     });
     const deadline = Date.now() + 120_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "agent-primitives",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [origin, other] },
-        deadlineMs: deadline,
-      },
-      "req-agent-primitives",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    const control = await provider.openControl(lease, "full", { token: controlToken.token });
+    const pending = provider.acquire({
+      principalId: "agent-primitives",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy: { allowLoopbackOrigins: [origin, other] },
+      deadlineMs: deadline,
+    });
+    const { control } = await pending.ready;
     session = new RuntimeSession(control, { secretVault: vault, uploadRoots: [uploadDir] });
     end = async () => {
       await session.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     };
   });
 

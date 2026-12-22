@@ -245,7 +245,7 @@ describe("a session behind a router", () => {
     expect(refusal(await fleet.ask(`/v1/leases/${flipped}`))).toEqual([404, "not_found", "invalid_handle"]);
     const { body } = await fleet.ask("/v1/audit?event=auth.denied", "GET", { token: B });
     expect(body.events).toHaveLength(2);
-    expect((await fleet.ask(at, "GET")).body).toMatchObject({ leaseId: handle, state: "ready" });
+    expect((await fleet.ask(at, "GET")).body).toMatchObject({ leaseId: handle, state: "leased" });
   });
 
   test("is listed with the others of its tenant, or the list says who is missing", async () => {
@@ -418,7 +418,9 @@ describe("the router itself", () => {
     const intentsDb = freshFile();
     await using fleet = await Fleet.start(1, { intentsDb, reconcileIntervalMs: 20 });
     const key = randomUUID();
-    fleet.daemons[0]!.browsers.before.acquire = () => Promise.reject(new Error("?"));
+    fleet.daemons[0]!.browsers.acquire = () => {
+      throw new Error("?");
+    };
     expect((await fleet.create(key)).status).toBe(503);
     const { openDb } = await import("@belljar/contracts");
     const db = await openDb(intentsDb, []);

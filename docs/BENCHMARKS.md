@@ -144,7 +144,7 @@ These ratios measure the host page cache itself. Any full read warms it. The hel
 
 ### Tenant-safe checkout from the `base_snapshot` pool
 
-Linux KVM host (15 GiB RAM, 8 vCPU), Firecracker v1.18, guest Chrome 159, `vsock_connect`, measured on the `belljar-guest-v1` image (2026-12-10) with stock `HostAdmissionController` defaults and no env overrides. Guests use `memSizeMib: 768`. The daemon's `--fc-mem-mib` defaults to `2048`, so a daemon on defaults uses more RAM per VM than these rows. The script that produced these rows has since been removed from the repo along with the experimental live-fork code it also measured, so there is no one-command rerun today.
+Linux KVM host (15 GiB RAM, 8 vCPU), Firecracker v1.18, guest Chrome 159, `vsock_connect`, measured on the `belljar-guest-v1` image (2026-12-10) with stock admission defaults and no env overrides. Guests use `memSizeMib: 768`. The daemon's `--fc-mem-mib` defaults to `2048`, so a daemon on defaults uses more RAM per VM than these rows. The script that produced these rows has since been removed from the repo along with the experimental live-fork code it also measured, so there is no one-command rerun today.
 
 | Metric                                      | Result                                                                                                                                                                             |
 | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

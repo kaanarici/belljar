@@ -13,7 +13,6 @@ import {
   badRequest,
   constantTimeEqualUtf8,
   decodeLiveViewInput,
-  generateScopedTokenSecret,
   HttpError,
   jsonReply,
   type LiveViewMode,
@@ -211,7 +210,7 @@ export class LiveServer {
   }> {
     this.#listening ??= this.#listen();
     const url = await this.#listening;
-    const { token } = generateScopedTokenSecret("live_view");
+    const token = `pblv_${randomBytes(32).toString("base64url")}`;
     const view: LocalView = { ...options, id: randomUUID(), token, isInteractive: mode === "interactive" };
     this.#views.add(view);
     const close = () => {

@@ -8,12 +8,11 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
-import { extractSpkiPinsFromPem, StaleGenerationError } from "@belljar/contracts";
-import { BrowserSlots } from "../src/browser-slots.ts";
-import { buildChromeArgs, buildChromeEnv, mergeSpkiPins, writeCaBundleFile } from "../src/chrome.ts";
+import { extractSpkiPinsFromPem } from "@belljar/contracts";
+import { buildChromeArgs, buildChromeEnv } from "../src/chrome.ts";
+import { mergeSpkiPins, writeCaBundleFile } from "../src/chrome-ca.ts";
 import { dial, EgressStop } from "../src/egress/dial.ts";
 import { HostEgressBroker, matchesProxyDomainPattern, parseProxy, proxiesFor } from "../src/egress.ts";
-import { LocalLeaseProvider } from "../src/pool.ts";
 
 // --- In-process RFC 1928 / RFC 1929 SOCKS5 server --------------------------------------------------
 
@@ -772,18 +771,6 @@ describe("mid-session proxy rotation", () => {
       await new Promise<void>((resolve) => spoofServer.close(() => resolve()));
     }
   });
-
-  test("rotateLeaseProxy refuses unknown leases with StaleGenerationError", () => {
-    const dir = mkdtempSync(join(tmpdir(), "belljar-fake-chrome-"));
-    const fakeChrome = join(dir, "chrome.sh");
-    writeFileSync(fakeChrome, '#!/bin/sh\necho "Google Chrome 130.0.0.0"\n', { mode: 0o755 });
-    const provider = new LocalLeaseProvider({ executablePath: fakeChrome, warmPoolSize: 0 });
-    try {
-      expect(() => provider.rotateLeaseProxy("missing-lease", 1, null)).toThrow(StaleGenerationError);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("corporate CA bundle", () => {
@@ -846,10 +833,11 @@ describe("corporate CA bundle", () => {
     expect(bundlePin).toMatch(/^[A-Za-z0-9+/]{43}=$/);
     const args = buildChromeArgs(
       {
-        renderProfile: { mode: "headless-new" },
+        executablePath: "chrome",
+        major: 159,
+        profile: { mode: "headless-new" },
         proxyPort: 4321,
-        spkiPins: ["explicitPin="],
-        caBundlePem: certs.caPem,
+        spkiPins: mergeSpkiPins(["explicitPin="], certs.caPem),
       },
       "/tmp/profile",
     );
@@ -870,27 +858,10 @@ describe("corporate CA bundle", () => {
       const path = writeCaBundleFile(dir, certs.caPem);
       expect(statSync(path).mode & 0o777).toBe(0o600);
       expect(readFileSync(path, "utf8")).toContain(certs.caPem.trim());
-      expect(
-        buildChromeEnv({ PATH: "/bin", HTTPS_PROXY: "http://evil" }, undefined, undefined, "linux", path),
-      ).toEqual({ PATH: "/bin", SSL_CERT_FILE: path });
+      const env = buildChromeEnv({ PATH: "/bin", HTTPS_PROXY: "http://evil" }, {}, { caBundlePath: path });
+      expect(env).toEqual({ PATH: "/bin", SSL_CERT_FILE: path });
     } finally {
       rmSync(dir, { recursive: true, force: true });
-    }
-
-    const fakeDir = mkdtempSync(join(tmpdir(), "belljar-fake-chrome-"));
-    const fakeChrome = join(fakeDir, "chrome.sh");
-    writeFileSync(fakeChrome, '#!/bin/sh\necho "Google Chrome 130.0.0.0"\n', { mode: 0o755 });
-    try {
-      const slots = new BrowserSlots(
-        { executablePath: fakeChrome, caBundlePem: certs.caPem, defaultSpkiPins: ["explicitPin="] },
-        [],
-        new Set(),
-        () => false,
-      );
-      expect([...slots.defaultSpkiPins]).toEqual([bundlePin, "explicitPin="].sort());
-      expect(slots.caBundlePem).toBe(certs.caPem);
-    } finally {
-      rmSync(fakeDir, { recursive: true, force: true });
     }
   });
 });

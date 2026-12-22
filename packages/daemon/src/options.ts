@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import { availableParallelism, totalmem } from "node:os";
 import { OptionError, type OptionValues, readOptions, STORAGE_OPTIONS, usage } from "@belljar/contracts";
 import { assertSafeChromeExtraArgs } from "@belljar/engine";
 
@@ -160,14 +159,12 @@ export function parseDaemonOptions(
   return config;
 }
 
-/** The machine as admission sees it: what the operator says it is, or else what it is. */
+/** What the operator says the machine has, where admission should not look for itself. */
 export function hostSize(env: Readonly<Record<string, string | undefined>> = process.env) {
-  const said = (name: string) => {
-    const value = Number(env[name]);
-    return Number.isFinite(value) && value > 0 ? value : undefined;
-  };
+  const said = (name: string, option: string) =>
+    Number.isFinite(Number(env[name])) && Number(env[name]) > 0 ? { [option]: Number(env[name]) } : {};
   return {
-    hostMemoryMiB: said("BELLJAR_DAEMON_HOST_MEMORY_MIB") ?? Math.floor(totalmem() / 2 ** 20),
-    hostPhysicalCores: said("BELLJAR_DAEMON_HOST_CORES") ?? Math.max(1, availableParallelism()),
+    ...said("BELLJAR_DAEMON_HOST_MEMORY_MIB", "hostMemoryMiB"),
+    ...said("BELLJAR_DAEMON_HOST_CORES", "hostPhysicalCores"),
   };
 }

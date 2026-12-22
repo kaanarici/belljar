@@ -1,101 +1,76 @@
 // SPDX-License-Identifier: Apache-2.0
-import { describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+// How the connections of a machine without a network card come through the host.
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { VsockEgressListener } from "../src/vsock-protocol.ts";
+import { EgressBridge } from "../src/guest.ts";
 
-describe("VsockEgressListener large-response drain and seal teardown", () => {
-  test("delivers a full 2 MiB Connection: close payload to a throttled guest socket without truncation", async () => {
-    const workDir = mkdtempSync(join(tmpdir(), "belljar-vsock-drain-"));
-    const payloadSize = 2 * 1024 * 1024;
-    const payload = Buffer.alloc(payloadSize);
-    for (let i = 0; i < payloadSize; i++) payload[i] = (i * 31 + 17) & 0xff;
-    const expectedSha = createHash("sha256").update(payload).digest("hex");
+let dir = "";
+let bridge: EgressBridge;
+let proxy: net.Server;
+/** What the proxy does with a connection. */
+let answer: (socket: net.Socket) => void;
 
-    // Fast local broker that immediately writes 2 MiB and closes (Connection: close).
-    const broker = net.createServer((sock) => {
-      sock.once("data", () => {
-        sock.end(payload);
-      });
-    });
-    broker.listen(0, "127.0.0.1");
-    await once(broker, "listening");
-    const port = (broker.address() as net.AddressInfo).port;
-    const basePath = join(workDir, "vsock");
-    const listener = await VsockEgressListener.start(basePath, port);
-    listener.allowEgress();
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), "belljar-bridge-"));
+  proxy = net.createServer((socket) => answer(socket));
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  bridge = await EgressBridge.start(join(dir, "v"), (proxy.address() as net.AddressInfo).port);
+});
+afterEach(async () => {
+  await bridge.close();
+  proxy.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+const connect = async () => {
+  const guest = net.connect(join(dir, "v_5002"));
+  guest.on("error", () => {});
+  await once(guest, "connect");
+  return guest;
+};
 
-    try {
-      const guest = net.connect(listener.udsPath);
-      await once(guest, "connect");
-      // Pause guest reads for 80ms so brokerSocket finishes and closes while guestSocket still has buffered bytes.
-      guest.pause();
-      guest.write("GET /bundle.js HTTP/1.1\r\nConnection: close\r\n\r\n");
-
-      const chunks: Buffer[] = [];
-      const done = new Promise<void>((resolve, reject) => {
-        guest.on("data", (chunk: Buffer) => {
-          chunks.push(chunk);
-          // Throttle reads in small intervals to force backpressure through the UDS pipe.
-          guest.pause();
-          setTimeout(() => guest.resume(), 1);
-        });
-        guest.once("end", () => resolve());
-        guest.once("error", reject);
-      });
-
-      await new Promise((resolve) => setTimeout(resolve, 80));
-      guest.resume();
-      await done;
-
-      const received = Buffer.concat(chunks);
-      expect(received.byteLength).toBe(payloadSize);
-      expect(createHash("sha256").update(received).digest("hex")).toBe(expectedSha);
-      expect(listener.stats.acceptedConnections).toBe(1);
-    } finally {
-      await listener.close();
-      await new Promise<void>((resolve) => broker.close(() => resolve()));
-      rmSync(workDir, { recursive: true, force: true });
-    }
+test("a large answer arrives whole, also when the proxy is long done and the guest reads slowly", async () => {
+  const payload = randomBytes(2 * 1024 * 1024);
+  answer = (socket) => socket.once("data", () => socket.end(payload));
+  bridge.open();
+  const guest = await connect();
+  guest.pause();
+  guest.write("GET /bundle.js HTTP/1.1\r\nConnection: close\r\n\r\n");
+  const chunks: Buffer[] = [];
+  guest.on("data", (chunk: Buffer) => {
+    chunks.push(chunk);
+    guest.pause();
+    setTimeout(() => guest.resume(), 1);
   });
+  await Bun.sleep(80);
+  guest.resume();
+  await once(guest, "end");
+  expect(Buffer.concat(chunks).equals(payload)).toBe(true);
+});
 
-  test("seal() still destroys active sockets immediately", async () => {
-    const workDir = mkdtempSync(join(tmpdir(), "belljar-vsock-seal-"));
-    let brokerClosed = false;
-    let resolveConnected: () => void = () => {};
-    const brokerConnected = new Promise<void>((resolve) => {
-      resolveConnected = resolve;
-    });
-    const broker = net.createServer((sock) => {
-      resolveConnected();
-      sock.once("close", () => {
-        brokerClosed = true;
-      });
-    });
-    broker.listen(0, "127.0.0.1");
-    await once(broker, "listening");
-    const port = (broker.address() as net.AddressInfo).port;
-    const basePath = join(workDir, "vsock");
-    const listener = await VsockEgressListener.start(basePath, port);
-    listener.allowEgress();
-
-    try {
-      const guest = net.connect(listener.udsPath);
-      await once(guest, "connect");
-      await brokerConnected;
-      const guestClosed = once(guest, "close");
-      listener.seal();
-      await guestClosed;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(brokerClosed).toBe(true);
-    } finally {
-      await listener.close();
-      await new Promise<void>((resolve) => broker.close(() => resolve()));
-      rmSync(workDir, { recursive: true, force: true });
-    }
-  });
+test("nothing passes before it is opened, and once shut everything is cut for good", async () => {
+  let connections = 0;
+  const closed: Promise<unknown>[] = [];
+  answer = (socket) => {
+    connections += 1;
+    closed.push(once(socket, "close"));
+    socket.on("data", () => socket.write("answer"));
+  };
+  await once(await connect(), "close");
+  expect(connections).toBe(0);
+  bridge.open();
+  const guest = await connect();
+  guest.write("ask");
+  expect(String((await once(guest, "data"))[0])).toBe("answer");
+  const cut = once(guest, "close");
+  bridge.shut();
+  await Promise.all([cut, ...closed]);
+  bridge.open();
+  await once(await connect(), "close");
+  expect(connections).toBe(1);
 });

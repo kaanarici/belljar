@@ -10,7 +10,6 @@ import {
   closeDb,
   type Db,
   GraduatedReads,
-  HostAdmissionController,
   type HostAdmissionOptions,
   openDb,
   parsePemCertificates,
@@ -67,28 +66,8 @@ export interface DaemonOptions
   readonly asyncReap?: boolean;
 }
 
-const asBackend = (
-  provider: LocalLeaseProvider | FirecrackerLeaseProvider,
-  nodeId: string,
-  bootId: string,
-): DaemonBackend => ({
-  provider,
-  status: (leaseId) => provider.getLeaseStatus(leaseId),
-  capacity: () => provider.getCapacity(nodeId, bootId),
-  admissionSnapshot: () => provider.getAdmissionSnapshot(),
-  stopRefill: () => provider.stopRefill(),
-  evictRetired: () => provider.evictRetiredLeases(),
-  close: () => provider.close(),
-  ...(provider instanceof LocalLeaseProvider
-    ? {
-        rotateLeaseProxy: provider.rotateLeaseProxy.bind(provider),
-        getLeaseSecretVault: provider.getLeaseSecretVault.bind(provider),
-      }
-    : {}),
-});
-
-const admissionFor = (...options: (HostAdmissionOptions | HostAdmissionController | undefined)[]) =>
-  options.find((given) => given instanceof HostAdmissionController) ?? Object.assign(hostSize(), ...options);
+const hostAdmission = (...options: (HostAdmissionOptions | undefined)[]) =>
+  Object.assign(hostSize(), ...options) as HostAdmissionOptions;
 
 /** Never falls back to plain processes: whoever asked for virtual machines counts on them. */
 function firecrackerProvider(options: FirecrackerLeaseProviderOptions, admission?: HostAdmissionOptions) {
@@ -99,16 +78,11 @@ function firecrackerProvider(options: FirecrackerLeaseProviderOptions, admission
       );
     accessSync("/dev/kvm", constants.R_OK | constants.W_OK);
   }
-  const warm = Math.max(0, options.warmVmPoolSize ?? (options.bootStrategy === "warm_vm_pool" ? 2 : 0));
   const provider = new FirecrackerLeaseProvider({
-    autoRefill: warm > 0,
     ...options,
-    admission: admissionFor(admission, options.admission),
+    admission: hostAdmission(admission, options.admission),
   });
-  provider.verifyCohort();
-  const ahead =
-    warm > 0 ? provider.warmup(warm) : options.prewarmPageCache && provider.ensurePageCachePrewarmed();
-  if (ahead) ahead.catch(log);
+  provider.warmup().catch(log);
   return provider;
 }
 
@@ -118,8 +92,7 @@ function localProvider({ local = {}, admission, caBundlePem }: DaemonOptions) {
   return new LocalLeaseProvider({
     caBundlePem,
     ...local,
-    admission: admissionFor(refills, admission, local.admission),
-    handleSignals: false,
+    admission: hostAdmission(refills, admission, local.admission),
   });
 }
 
@@ -137,11 +110,7 @@ export function startDaemon(options: DaemonOptions): DaemonServer & { readonly r
   if (options.caBundlePem) parsePemCertificates(options.caBundlePem);
   const backend =
     options.backend ??
-    asBackend(
-      firecracker ? firecrackerProvider(firecracker, options.admission) : localProvider(options),
-      nodeId,
-      bootId,
-    );
+    (firecracker ? firecrackerProvider(firecracker, options.admission) : localProvider(options));
 
   const databases: Promise<Db>[] = [];
   const open = (location = ":memory:", tables: readonly string[] = []) => {

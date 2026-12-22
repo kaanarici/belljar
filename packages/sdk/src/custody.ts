@@ -160,7 +160,15 @@ export class Custody {
       expiresAtMs,
     } = endpoint;
     return {
-      ...{ mode, role, compatibility: granted, httpUrl, wsUrl, wsEndpoint, headers, token, expiresAtMs },
+      mode,
+      role,
+      compatibility: granted,
+      httpUrl,
+      wsUrl,
+      wsEndpoint,
+      headers,
+      token,
+      expiresAtMs,
       get released() {
         return isReleased;
       },
@@ -317,7 +325,12 @@ export class Custody {
       reason,
       url,
       viewerUrl: includeViewerUrl ? view.url : undefined,
-      ...{ streamUrl, frameUrl, inputUrl, resumeUrl: `${url}/return`, token, expiresAtMs },
+      streamUrl,
+      frameUrl,
+      inputUrl,
+      resumeUrl: `${url}/return`,
+      token,
+      expiresAtMs,
       get status() {
         return status;
       },

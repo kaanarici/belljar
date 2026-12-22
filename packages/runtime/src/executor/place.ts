@@ -176,8 +176,11 @@ export async function makeReady(
 ): Promise<Ready> {
   const { control, offset, frameIndex } = place;
   const args = {
-    ...{ target, expectedSnapshotId: snapshotId ?? null, stabilityMs: STILL_MS },
-    ...{ requireEnabled: isEnabled, requireHitTest: isUncovered },
+    target,
+    expectedSnapshotId: snapshotId ?? null,
+    stabilityMs: STILL_MS,
+    requireEnabled: isEnabled,
+    requireHitTest: isUncovered,
   };
   const deadline = Date.now() + timeoutMs;
   for (let wasCovered = false; ; ) {

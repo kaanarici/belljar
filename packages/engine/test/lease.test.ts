@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: Apache-2.0
+// What holds for every browser that is lent out, whatever kind it is.
+import { describe, expect, test } from "bun:test";
+import {
+  IncompleteCloseError,
+  LeaseExpiredError,
+  LeaseRefusedError,
+  type RetirementReason,
+} from "@belljar/contracts";
+import type { LeaseSpec } from "../src/lease.ts";
+import { FakeBrowsers } from "./fake-browsers.ts";
+import { until } from "./fake-chrome.ts";
+
+const spec = (more: Partial<LeaseSpec> = {}): LeaseSpec => ({
+  principalId: "p",
+  renderProfile: { mode: "headless-new", locale: "en-US" },
+  egressPolicy: {},
+  deadlineMs: Date.now() + 60_000,
+  ...more,
+});
+const inLocale = (locale: string) => spec({ renderProfile: { mode: "headless-new", locale } });
+const stuck = () => Promise.reject(new Error("stuck"));
+const hold = () => Promise.withResolvers<void>();
+const used = (browsers: FakeBrowsers) => browsers.capacity().activeSlots;
+const waiting = (browsers: FakeBrowsers) => browsers.capacity().warmSlots;
+
+describe("a lease", () => {
+  test("starts by itself, is bound once, and says how it went", async () => {
+    await using browsers = new FakeBrowsers();
+    const lease = browsers.acquire(spec(), "request-1");
+    expect(lease.generation).toBe(1);
+    const { lease: ready, receipt, control } = await lease.ready;
+    expect(ready).toMatchObject({ requestId: "request-1", generation: 2, state: "leased" });
+    expect(receipt).toMatchObject({ bootMode: "cold_spawn", generation: 2, engineDigest: "digest" });
+    expect(control.capability).toBe("full");
+    expect((await lease.ready).control).toBe(control);
+  });
+
+  test("ends once, for the first reason given, however often it is asked for", async () => {
+    await using browsers = new FakeBrowsers();
+    const lease = browsers.acquire(spec());
+    const { control } = await lease.ready;
+    const reasons: RetirementReason[] = ["completed", "client_ended", "pool_shutdown"];
+    const receipts = await Promise.all(reasons.map((reason) => lease.end(reason)));
+    expect(receipts.map(({ reason, idempotentReplay }) => [reason, idempotentReplay])).toEqual([
+      ["completed", false],
+      ["completed", true],
+      ["completed", true],
+    ]);
+    expect(browsers.calls.end).toBe(1);
+    expect(await lease.gone).toMatchObject({ reason: "completed", outcome: "ok", generation: 2 });
+    expect(used(browsers)).toBe(0);
+    expect(() => lease.assertActive()).toThrow(LeaseExpiredError);
+    await expect(control.queryText("h1")).rejects.toThrow();
+  });
+
+  test("can be ended while its browser starts, and never becomes ready", async () => {
+    await using browsers = new FakeBrowsers();
+    const gate = hold();
+    browsers.before.ready = () => gate.promise;
+    const lease = browsers.acquire(spec());
+    const ending = lease.end("client_ended");
+    gate.resolve();
+    await expect(lease.ready).rejects.toThrow(LeaseExpiredError);
+    expect((await ending).reason).toBe("client_ended");
+    expect(used(browsers)).toBe(0);
+  });
+
+  test("is over when its time is up, whether its browser is ready or not", async () => {
+    await using browsers = new FakeBrowsers();
+    const ready = browsers.acquire(spec({ deadlineMs: Date.now() + 40 }));
+    await ready.ready;
+    browsers.before.ready = () => Bun.sleep(80);
+    const starting = browsers.acquire(spec({ deadlineMs: Date.now() + 40 }));
+    for (const lease of [ready, starting])
+      expect(await lease.gone).toMatchObject({ reason: "deadline_expired", outcome: "lease_expired" });
+    await expect(starting.ready).rejects.toThrow(LeaseExpiredError);
+    expect(used(browsers)).toBe(0);
+    expect(() => browsers.acquire(spec({ deadlineMs: Date.now() - 1 }))).toThrow("deadline_already_expired");
+  });
+
+  test("whose browser does not start gives its place back", async () => {
+    await using browsers = new FakeBrowsers();
+    browsers.before.ready = () => Promise.reject(new Error("no chrome"));
+    const lease = browsers.acquire(spec());
+    await expect(lease.ready).rejects.toThrow("no chrome");
+    expect((await lease.gone).reason).toBe("engine_crash");
+    expect([used(browsers), browsers.calls.end]).toEqual([0, 1]);
+  });
+
+  test("keeps its place until its browser is gone, and tries that again by itself", async () => {
+    await using browsers = new FakeBrowsers({ maxConcurrent: 1 });
+    const lease = browsers.acquire(spec());
+    await lease.ready;
+    browsers.before.end = stuck;
+    await expect(lease.end("completed")).rejects.toThrow("stuck");
+    expect(lease.retirement).toBeUndefined();
+    expect(() => browsers.acquire(spec())).toThrow(LeaseRefusedError);
+    browsers.before.end = async () => {};
+    // Nobody asks again.
+    expect((await lease.gone).reason).toBe("completed");
+    expect(browsers.calls.end).toBe(2);
+    expect(browsers.acquire(spec()).generation).toBe(1);
+  });
+
+  test("an end that failed can be asked for again at once", async () => {
+    await using browsers = new FakeBrowsers();
+    const lease = browsers.acquire(spec());
+    await lease.ready;
+    browsers.before.end = stuck;
+    await expect(lease.end("completed")).rejects.toThrow("stuck");
+    browsers.before.end = async () => {};
+    const askedAt = performance.now();
+    expect((await lease.end("client_ended")).reason).toBe("completed");
+    expect(performance.now() - askedAt).toBeLessThan(100);
+  });
+
+  test("that is cut off does nothing more, and still has to be ended", async () => {
+    await using browsers = new FakeBrowsers();
+    const lease = browsers.acquire(spec());
+    const { control } = await lease.ready;
+    await lease.cut();
+    await expect(control.queryText("h1")).rejects.toThrow(LeaseExpiredError);
+    expect(used(browsers)).toBe(1);
+    const { revokedAtMs, reapedAtMs } = await lease.end("completed");
+    expect(revokedAtMs).toBeLessThanOrEqual(reapedAtMs);
+  });
+
+  test("that nobody ends after it was cut off still ends when its time is up", async () => {
+    await using browsers = new FakeBrowsers();
+    const lease = browsers.acquire(spec({ deadlineMs: Date.now() + 40 }));
+    await lease.ready;
+    await lease.cut();
+    expect((await lease.gone).reason).toBe("deadline_expired");
+  });
+
+  test("an owner with more to do hears of the deadline instead", async () => {
+    await using browsers = new FakeBrowsers();
+    const lease = browsers.acquire(spec({ deadlineMs: Date.now() + 30 }));
+    const heard = hold();
+    lease.onExpire = async () => heard.resolve();
+    await heard.promise;
+    expect(lease.retirement).toBeUndefined();
+    expect((await lease.end("deadline_expired")).outcome).toBe("lease_expired");
+  });
+});
+
+describe("room on the host", () => {
+  test("is counted for browsers in use and those that wait", async () => {
+    const admission = {
+      hostMemoryMiB: 1_000,
+      ramReserveFraction: 0,
+      hostPhysicalCores: 100,
+      perLeaseActiveMemoryMiB: 400,
+      perLeaseWarmMemoryMiB: 300,
+      maxConcurrentRefills: 9,
+    };
+    await using browsers = new FakeBrowsers({ admission, warmPoolSize: 0 });
+    await browsers.warm(5);
+    // Not a failure: there is no more room.
+    expect(waiting(browsers)).toBe(3);
+    const refused = () => {
+      try {
+        browsers.acquire(inLocale("de-DE"));
+      } catch (error) {
+        return (error as LeaseRefusedError).reason;
+      }
+    };
+    expect(refused()).toBe("host_memory_ceiling");
+    // One that waits needs only what it is counted with more.
+    const lease = browsers.acquire(spec());
+    expect([used(browsers), waiting(browsers), browsers.capacity().freeMemoryMiB]).toEqual([1, 2, 0]);
+    await lease.end("completed");
+    expect(browsers.capacity().freeMemoryMiB).toBe(400);
+  });
+
+  test("a full provider says when to ask again", async () => {
+    await using browsers = new FakeBrowsers({ maxConcurrent: 1 });
+    browsers.acquire(spec());
+    expect(() => browsers.acquire(spec())).toThrow(
+      expect.objectContaining({ reason: "max_concurrent_reached (1)", retryAfterMs: expect.any(Number) }),
+    );
+  });
+});
+
+describe("browsers that wait", () => {
+  test("serve leases of their kind, and are replaced", async () => {
+    await using browsers = new FakeBrowsers({ warmPoolSize: 2 });
+    await browsers.warm();
+    expect([waiting(browsers), browsers.calls.start]).toEqual([2, 2]);
+    const other = browsers.acquire(inLocale("de-DE"));
+    expect((await other.ready).receipt.bootMode).toBe("cold_spawn");
+    const lease = browsers.acquire(spec());
+    expect((await lease.ready).receipt.bootMode).toBe("warm_pool");
+    await until(() => waiting(browsers) === 4, "two of each kind");
+    expect(browsers.calls.start).toBe(6);
+  });
+
+  test("start a few at a time, and never more than asked for", async () => {
+    const options = { hostMemoryMiB: 1e9, hostPhysicalCores: 1e6, maxConcurrentRefills: 2 };
+    await using browsers = new FakeBrowsers({ admission: options });
+    let starting = 0;
+    let most = 0;
+    browsers.before.ready = async () => {
+      most = Math.max(most, ++starting);
+      await Bun.sleep(5);
+      starting -= 1;
+    };
+    await Promise.all([browsers.warm(4), browsers.warm(3), browsers.warm(4)]);
+    expect([waiting(browsers), browsers.calls.start, most]).toEqual([4, 4, 2]);
+  });
+
+  test("are not lent out once they died", async () => {
+    await using browsers = new FakeBrowsers({ warmPoolSize: 1 });
+    await browsers.warm();
+    const [dead] = browsers.machines;
+    if (dead) dead.isAlive = false;
+    const lease = browsers.acquire(spec());
+    expect((await lease.ready).receipt.bootMode).toBe("cold_spawn");
+    expect(lease.machine).not.toBe(dead as never);
+    await until(() => dead?.isGone === true, "the dead one is taken down");
+  });
+
+  test("that do not start are taken down, and whoever waits for them is told", async () => {
+    await using browsers = new FakeBrowsers();
+    browsers.before.ready = () => Promise.reject(new Error("no chrome"));
+    await expect(browsers.warm(1)).rejects.toThrow("no chrome");
+    expect([waiting(browsers), browsers.machines.length]).toEqual([0, 0]);
+  });
+
+  test("are not replaced any more once told so", async () => {
+    await using browsers = new FakeBrowsers({ warmPoolSize: 1 });
+    await browsers.warm();
+    browsers.stopRefill();
+    expect(browsers.capacity().state).toBe("draining");
+    await browsers.acquire(spec()).ready;
+    await Bun.sleep(10);
+    expect([waiting(browsers), browsers.calls.start]).toEqual([0, 1]);
+  });
+});
+
+describe("closing", () => {
+  test("ends every lease and takes down what waits or starts", async () => {
+    const browsers = new FakeBrowsers({ warmPoolSize: 1 });
+    await browsers.warm();
+    const lease = browsers.acquire(spec());
+    await lease.ready;
+    browsers.before.ready = () => Bun.sleep(20);
+    const starting = browsers.acquire(inLocale("de-DE"));
+    starting.ready.catch(() => {});
+    await Promise.all([browsers.close(), browsers.close()]);
+    expect(browsers.machines).toEqual([]);
+    for (const { retirement } of [lease, starting]) expect(retirement?.reason).toBe("pool_shutdown");
+    expect(() => browsers.acquire(spec())).toThrow("provider_closed");
+  });
+
+  test("says when a browser would not go, and can be asked again", async () => {
+    const browsers = new FakeBrowsers();
+    await browsers.warm(1);
+    await browsers.acquire(inLocale("de-DE")).ready;
+    browsers.before.end = stuck;
+    await expect(browsers.close()).rejects.toThrow(IncompleteCloseError);
+    expect(browsers.machines).toHaveLength(2);
+    browsers.before.end = async () => {};
+    await browsers.close();
+    expect(browsers.machines).toEqual([]);
+    expect([used(browsers), waiting(browsers)]).toEqual([0, 0]);
+  });
+});

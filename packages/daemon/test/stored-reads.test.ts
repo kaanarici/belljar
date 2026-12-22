@@ -18,7 +18,7 @@ import {
   type WebhookPayload,
 } from "@belljar/contracts";
 import { EncryptedProfileStore, generateProfileMasterKey, RuntimeSession } from "@belljar/runtime";
-import { type DaemonBackend, type DaemonOptions, startDaemon } from "../src/index.ts";
+import { type DaemonOptions, startDaemon } from "../src/index.ts";
 import { artifactProfiles } from "../src/profiles.ts";
 import { FakeBrowsers } from "./harness.ts";
 
@@ -34,18 +34,12 @@ const dir = mkdtempSync(join(tmpdir(), "belljar-control-store-"));
 let dbCount = 0;
 const freshDb = () => join(dir, `control-${++dbCount}.db`);
 
-function backend(): DaemonBackend {
-  const browsers = new FakeBrowsers();
-  browsers.generation = 1;
-  return browsers.backend;
-}
-
 function boot(options: Partial<DaemonOptions> = {}) {
   return startDaemon({
     hostname: "127.0.0.1",
     port: 0,
     apiKeys: API_KEYS,
-    backend: backend(),
+    backend: new FakeBrowsers(),
     allowLoopbackWebhooks: true,
     allowLoopbackGraduatedReads: true,
     ...options,
@@ -62,7 +56,7 @@ async function call(origin: string, method: string, path: string, key: string, b
       authorization: `Bearer ${key}`,
       "content-type": "application/json",
       "idempotency-key": randomUUID(),
-      "if-match": formatGenerationEtag(1),
+      "if-match": formatGenerationEtag(2),
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });

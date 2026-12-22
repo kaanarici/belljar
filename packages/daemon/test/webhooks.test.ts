@@ -29,7 +29,6 @@ const events: WebhookEvent[] = [
 
 function browsers(failReady: boolean): FakeBrowsers {
   const made = new FakeBrowsers();
-  made.generation = 1;
   if (failReady) made.before.ready = () => Promise.reject(Error("fixture readiness failure"));
   return made;
 }
@@ -48,7 +47,7 @@ function call(
       authorization: `Bearer ${key}`,
       "content-type": "application/json",
       "idempotency-key": idem,
-      "if-match": formatGenerationEtag(1),
+      "if-match": formatGenerationEtag(2),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -77,7 +76,7 @@ function fixture(
       return respond?.(hit, hits.length, req) ?? new Response("ok");
     },
   });
-  const { backend: provider } = browsers(failReady);
+  const provider = browsers(failReady);
   const daemon = startDaemon({
     apiKeys,
     backend: provider,
@@ -241,7 +240,7 @@ test("500, 500, 200 retries the same signed bytes and delivery ID with the calle
 
 test("unsafe destinations, loopback by default, credentials and malformed requests fail closed", async () => {
   const restricted = { key: randomUUID(), principalId: "restricted", allowPublicInternet: false };
-  const daemon = startDaemon({ apiKeys: [...apiKeys, restricted], backend: browsers(false).backend });
+  const daemon = startDaemon({ apiKeys: [...apiKeys, restricted], backend: browsers(false) });
   try {
     expect(
       (await call(daemon.origin, "webhooks", "POST", { url: "https://8.8.8.8", events }, restricted.key))
@@ -370,21 +369,7 @@ test("autonomous provider retirement reports one loss, even across compactions a
   try {
     await f.register(["lease.lost", "lease.ended"]);
     const { handle: leaseId } = await f.create();
-    f.provider.status = () => ({
-      leaseId,
-      generation: 1,
-      state: "reaped",
-      deadlineMs: Date.now(),
-      retirement: {
-        leaseId,
-        generation: 1,
-        reason: "engine_crash",
-        outcome: "action_failed",
-        revokedAtMs: Date.now(),
-        reapedAtMs: Date.now(),
-        idempotentReplay: false,
-      },
-    });
+    await f.provider.leases.get(leaseId)?.end("engine_crash");
     await waitFor(() => f.hits.length > 0);
     await f.idle();
     expect(f.hits.map((h) => h.payload.event)).toEqual(["lease.lost"]);

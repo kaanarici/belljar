@@ -85,7 +85,11 @@ export class Downloads {
     const file = state === "completed" && existsSync(filePath) ? readFileSync(filePath) : undefined;
     const bytes = file?.byteLength ?? receivedBytes;
     const receipt: DownloadReceipt = {
-      ...{ guid, url, suggestedFilename, filePath, state },
+      guid,
+      url,
+      suggestedFilename,
+      filePath,
+      state,
       totalBytes: totalBytes || bytes,
       receivedBytes: bytes,
       sha256: file ? createHash("sha256").update(file).digest("hex") : "",

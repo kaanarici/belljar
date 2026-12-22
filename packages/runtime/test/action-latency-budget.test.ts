@@ -43,25 +43,18 @@ describe("act() CDP command budget", () => {
     origin = `http://127.0.0.1:${(srv.address() as net.AddressInfo).port}`;
     provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     const deadline = Date.now() + 120_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "act-budget",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [origin] },
-        deadlineMs: deadline,
-      },
-      "req-act-budget",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    const control = await provider.openControl(lease, "full", { token: controlToken.token });
+    const pending = provider.acquire({
+      principalId: "act-budget",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy: { allowLoopbackOrigins: [origin] },
+      deadlineMs: deadline,
+    });
+    const { control } = await pending.ready;
     session = new RuntimeSession(control);
     sessionId = (control as unknown as { sessionId: string }).sessionId;
     end = async () => {
       await session.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     };
     await session.goto(`${origin}/`, { waitUntil: "load" });
     await session.snapshot();

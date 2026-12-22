@@ -2,7 +2,6 @@
 
 export { ignored } from "./cdp.ts";
 export { buildAcceptLanguages } from "./chrome.ts";
-export { computeFileSha256Streaming } from "./chrome-binary.ts";
 export { buildScreenInfoArg } from "./chrome-identity-args.ts";
 export type {
   CrossOriginFramePlaceholder,
@@ -11,18 +10,16 @@ export type {
   RefScope,
 } from "./dom-snapshot.ts";
 export { Ring } from "./egress/ring.ts";
-export { hostMatchesPattern, resolveAndValidateTarget } from "./egress/target-policy.ts";
-export { sendHumanInput } from "./human-input.ts";
 export {
-  type AcquireWindow,
-  capacityFromAdmission,
-  type LeaseRecordBase,
-  type LeaseRetirement,
-  refuseAcquire,
-  type SlotControlBinding,
-  singleFlightTeardown,
-} from "./lease-capacity.ts";
-export { LeaseCustody } from "./lease-custody.ts";
+  evaluateTargetPolicy,
+  hostMatchesPattern,
+  parseTargetUrl,
+  resolveAndValidateTarget,
+} from "./egress/target-policy.ts";
+export { fileSha256 } from "./file-digest.ts";
+export { sendHumanInput } from "./human-input.ts";
+export type { Bound, Machine } from "./lease.ts";
+export { type Kind, LeaseProvider, type LeaseProviderOptions } from "./lease-provider.ts";
 export { PAGE_FACTS, PAGE_READS } from "./page-reads.ts";
 export type { PageRequest } from "./request-log.ts";
 export {

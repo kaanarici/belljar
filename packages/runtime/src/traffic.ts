@@ -238,7 +238,11 @@ export class Traffic {
     if (!json && !/json/i.test(contentType) && type !== "xhr" && type !== "fetch") return;
     const status = answer?.status ?? 0;
     this.#keep({
-      ...{ requestId, method, ...place, status, contentType },
+      requestId,
+      method,
+      ...place,
+      status,
+      contentType,
       requestHeaders: shownHeaders(headers, this.left),
       responseHeaders,
       requestBody: readBody(sent || undefined, MAX_TEXT_REQUEST, this.left).body,

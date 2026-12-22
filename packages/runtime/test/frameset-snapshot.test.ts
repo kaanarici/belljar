@@ -59,21 +59,13 @@ describe("frameset/frame traversal and bare body text in DOM snapshots", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 30_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "frameset-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1024, height: 768 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "frameset-req-1",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const control = await provider.openControl(lease, "full", { token: controlToken.token });
+      const pending = provider.acquire({
+        principalId: "frameset-test",
+        renderProfile: { mode: "headless-new", viewport: { width: 1024, height: 768 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
+      const { control } = await pending.ready;
       const session = new RuntimeSession(control);
       try {
         await session.goto(`${origin}/nested_frames`, { waitUntil: "load" });
@@ -97,7 +89,7 @@ describe("frameset/frame traversal and bare body text in DOM snapshots", () => {
         expect(after.tree).toContain("MIDDLE_CLICKED");
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();

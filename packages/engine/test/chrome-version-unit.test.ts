@@ -1,9 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { inspectChromeBinary, inspectChromeBinaryAsync } from "../src/chrome-binary.ts";
+import { inspectChromeBinary } from "../src/chrome-binary.ts";
 
 describe("Chrome version", () => {
   let dir = "";
@@ -30,10 +41,9 @@ describe("Chrome version", () => {
     return { executable, wasStarted: () => existsSync(started) };
   }
 
-  test("comes from the app bundle without starting Chrome", async () => {
+  test("comes from the app bundle without starting Chrome", () => {
     const { executable, wasStarted } = bundle("Fake Chrome");
     const expected = { version: "159.0.1.2", major: 159, productName: "Fake Chrome" };
-    expect(await inspectChromeBinaryAsync(executable)).toMatchObject(expected);
     expect(inspectChromeBinary(executable)).toMatchObject(expected);
     expect(wasStarted()).toBe(false);
   });
@@ -45,6 +55,21 @@ describe("Chrome version", () => {
       productName: "Asked Chrome",
     });
     expect(wasStarted()).toBe(true);
+  });
+
+  test("its digest is that of the file, also when another of the same size and time took its place", () => {
+    const sha256 = (data: string | Buffer) => `sha256:${createHash("sha256").update(data).digest("hex")}`;
+    const { digest, executablePath } = inspectChromeBinary();
+    expect(digest).toBe(sha256(readFileSync(executablePath)));
+    const script = (pad: string) => `#!/bin/sh\necho 'Google Chrome 130.0.0.1'\n# ${pad}\n`;
+    const [path, other] = [join(dir, "chrome"), join(dir, "other")];
+    writeFileSync(path, script("AAAA"), { mode: 0o755 });
+    const { atime, mtime } = statSync(path);
+    expect(inspectChromeBinary(path).digest).toBe(sha256(script("AAAA")));
+    writeFileSync(other, script("BBBB"), { mode: 0o755 });
+    utimesSync(other, atime, mtime);
+    renameSync(other, path);
+    expect(inspectChromeBinary(path).digest).toBe(sha256(script("BBBB")));
   });
 
   test("waits for a cold Chrome that needs seconds to answer", () => {

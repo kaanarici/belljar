@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { CdpGateway } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
-import type { QuietBrowserControl, StagedExtension } from "@belljar/engine";
+import type { BrowserLease, QuietBrowserControl, StagedExtension } from "@belljar/engine";
 import type { RuntimeSession, SessionRender } from "@belljar/runtime";
 import type { Actor } from "./auth.ts";
 import type { Grant } from "./grants.ts";
@@ -22,6 +22,8 @@ export interface Ending {
 }
 
 export class Lease {
+  /** As the create request was answered. */
+  readonly acquired: Contracts.PendingLease;
   readonly leaseId: string;
   readonly principalId: string;
   readonly keyId: string;
@@ -48,16 +50,31 @@ export class Lease {
   auditedReceipts = 0;
   /** Ready, failed or ended: nobody has to wait any longer. */
   readonly settled = Promise.withResolvers<void>();
+  /** Settles when it is ready or has failed. */
   starting?: Promise<void>;
+  /** Settles when its browser is gone and that is written down. */
+  retiring!: Promise<Contracts.RetirementReceipt>;
 
   constructor(
     actor: Actor,
-    readonly acquired: Contracts.PendingLease,
+    readonly browser: BrowserLease,
     readonly asked: Contracts.CreateLease,
     readonly render: SessionRender,
     readonly extensions: readonly StagedExtension[],
   ) {
-    this.leaseId = acquired.leaseId;
+    const { leaseId, requestId, generation, acquiredAtMs, spec } = browser;
+    const { principalId, deadlineMs } = spec;
+    this.acquired = {
+      ok: true,
+      leaseId,
+      requestId,
+      principalId,
+      generation,
+      state: "pending",
+      acquiredAtMs,
+      deadlineMs,
+    };
+    this.leaseId = leaseId;
     this.principalId = actor.principalId;
     this.keyId = actor.keyId;
     this.capability = actor.capability;

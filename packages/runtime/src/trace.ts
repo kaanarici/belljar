@@ -172,7 +172,11 @@ export const isKnownTrace = (trace: SignedTrace): boolean => KNOWN.has(trace);
 export function signedTrace(ndjson: string, summary: LeaseTraceSummary): SignedTrace {
   const { traceId, entryCount, sha256, publicKeyPem, droppedExchanges, droppedEntries } = summary;
   const trace: SignedTrace = {
-    ...{ ndjson, traceId, entryCount, sha256, publicKeyPem },
+    ndjson,
+    traceId,
+    entryCount,
+    sha256,
+    publicKeyPem,
     ...(droppedExchanges ? { droppedExchanges } : {}),
     ...(droppedEntries ? { droppedEntries } : {}),
   };
@@ -288,9 +292,16 @@ class Recording {
     return {
       file,
       summary: {
-        ...{ traceId, sha256: sha256(file), bytes: file.byteLength, entryCount: this.#lines.length },
-        ...{ publicKeyPem, droppedExchanges, droppedEntries },
-        ...{ startedAtMs, stoppedAtMs: Date.now(), archived: false },
+        traceId,
+        sha256: sha256(file),
+        bytes: file.byteLength,
+        entryCount: this.#lines.length,
+        publicKeyPem,
+        droppedExchanges,
+        droppedEntries,
+        startedAtMs,
+        stoppedAtMs: Date.now(),
+        archived: false,
       },
     };
   }
@@ -411,7 +422,11 @@ export class SessionTracer {
       isReplayable,
     ))
       running.add({
-        ...{ kind: "http", method, url: redactUrl(url), status, contentType },
+        kind: "http",
+        method,
+        url: redactUrl(url),
+        status,
+        contentType,
         requestHeaders: plainHeaders(exchange.requestHeaders),
         responseHeaders: plainHeaders(exchange.responseHeaders),
         ...boundBody(exchange.responseBody),

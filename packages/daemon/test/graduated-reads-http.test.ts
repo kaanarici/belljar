@@ -88,8 +88,8 @@ beforeAll(async () => {
   await once(fixture, "listening");
   upstream = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
   const common = { hostname: "127.0.0.1", port: 0, apiKeys: API_KEYS };
-  daemon = startDaemon({ ...common, backend: browsers.backend, allowLoopbackGraduatedReads: true });
-  strictDaemon = startDaemon({ ...common, backend: browsers.backend });
+  daemon = startDaemon({ ...common, backend: browsers, allowLoopbackGraduatedReads: true });
+  strictDaemon = startDaemon({ ...common, backend: browsers });
 });
 
 afterAll(async () => {

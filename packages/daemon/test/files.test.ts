@@ -5,7 +5,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:f
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { artifactKeys, localArtifacts, MAX_TRACES_PER_LEASE, sha256Hex, zip } from "@belljar/contracts";
-import { type Answer, Daemon, KEY, OTHER_KEY, refusal } from "./harness.ts";
+import { type Answer, Daemon, KEY, OTHER_KEY, refusal, until } from "./harness.ts";
 
 const root = mkdtempSync(join(tmpdir(), "belljar-files-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -174,16 +174,23 @@ describe("secrets", () => {
     expect((await session.ask("/secrets")).body.secrets).toEqual([]);
     daemon.browsers.before.guards = async () => {};
     await register(session);
-    const vault = daemon.browsers.vaults.get(session.leaseId);
+    const vault = daemon.browsers.leases.get(session.leaseId)?.vault;
     expect(vault?.redact(`it is ${value}`)).not.toContain(value);
-    await session.end();
+    const gate = Promise.withResolvers<void>();
+    daemon.browsers.before.end = () => gate.promise;
+    const ending = session.end();
+    await until(() => daemon.browsers.calls.end === 1);
+    // Whatever is still under way gets no secret any more.
+    expect(() => vault?.resolveForOrigin("pw", "https://x.example", "tenant-a")).toThrow();
+    gate.resolve();
+    await ending;
     expect(vault?.list()).toEqual([]);
   });
 
   test("a backend that cannot guard them takes none, and says so", async () => {
     await using daemon = new Daemon();
+    daemon.browsers.isGuarded = false;
     const session = await daemon.open();
-    daemon.browsers.vaults.clear();
     expect(refusal(await register(session))).toEqual([400, "bad_request", "tripwire_unavailable"]);
     const attached = await session.control({ op: "attach", capability: "full" }, {}, session.owner);
     expect(attached.body.secretsSupported).toBe(false);
@@ -223,6 +230,15 @@ describe("traces", () => {
       "not_found",
       "lease_not_found",
     ]);
+  });
+
+  test("of a session whose time runs out are kept too", async () => {
+    await using daemon = new Daemon({ artifacts: store() });
+    const session = await daemon.open({ ttlMs: 1_000 });
+    await session.ask("/traces/start", "POST", { body: { traceId: "t1" } });
+    await until(async () => (await session.status()).body.state === "reaped");
+    const { body } = await daemon.ask(`/v1/leases/${session.leaseId}/traces`);
+    expect(body.traces.map(({ traceId }: { traceId: string }) => traceId)).toEqual(["t1"]);
   });
 
   test("have a limit per session and need a full token", async () => {

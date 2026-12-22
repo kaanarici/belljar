@@ -28,20 +28,12 @@ if (!rawCfg) {
   const provider = new LocalLeaseProvider({
     warmPoolSize: cfg.warmPoolSize,
     maxConcurrent: cfg.maxConcurrent,
-    handleSignals: false,
   });
   const allowed = { allowPublicInternet: false, allowLoopbackOrigins: [...cfg.allowOrigins] };
   const daemon = startDaemon({
     nodeId: cfg.nodeId,
     port: cfg.port,
-    backend: {
-      provider,
-      status: (leaseId) => provider.getLeaseStatus(leaseId),
-      capacity: () => provider.getCapacity(cfg.nodeId, cfg.bootId),
-      admissionSnapshot: () => provider.getAdmissionSnapshot(),
-      stopRefill: () => provider.stopRefill(),
-      close: () => provider.close(),
-    },
+    backend: provider,
     apiKeys: [{ keyId: "suite-direct", key: cfg.apiKey, principalId: "suite-tenant", ...allowed }],
     routerServiceTokens: [{ token: cfg.routerServiceToken, ...allowed }],
     capacityReaderKeys: [cfg.capacityKey],

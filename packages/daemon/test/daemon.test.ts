@@ -5,14 +5,24 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  type ArtifactStore,
   formatGenerationEtag,
   ROUTER_PRINCIPAL_HEADER,
   signRouterPrincipalAssertion,
+  zip,
 } from "@belljar/contracts";
+import { NetnsPolicyIncompatibleError } from "@belljar/sandbox";
 import { parseDaemonOptions } from "../src/index.ts";
 import { Daemon, KEY, OTHER_KEY, refusal, until } from "./harness.ts";
 
 const hold = () => Promise.withResolvers<void>();
+
+/** A store that finds an extension under any id, once `gate` opens. */
+const artifactsAfter = (gate: Promise<void>) => {
+  const manifest = { manifest_version: 3, name: "Test", version: "1" };
+  const body = zip([{ path: "manifest.json", data: Buffer.from(JSON.stringify(manifest)) }]);
+  return { get: () => gate.then(() => ({ body })) } as unknown as ArtifactStore;
+};
 
 describe("creating", () => {
   test("a repeated key gets the same session and token back, however often it is sent at once", async () => {
@@ -22,7 +32,11 @@ describe("creating", () => {
     );
     expect(answers.map(({ status }) => status)).toEqual([201, 201, 201, 201]);
     const [first] = answers;
-    expect(first?.body.status).toMatchObject({ state: "ready", labels: { team: "x" }, ready: { lease: {} } });
+    expect(first?.body.status).toMatchObject({
+      state: "leased",
+      labels: { team: "x" },
+      ready: { lease: {} },
+    });
     expect(first?.body.status.owner.token).toStartWith("belljar_g1_");
     expect(new Set(answers.map(({ body }) => `${body.handle} ${body.status.owner.token}`)).size).toBe(1);
     expect(daemon.browsers.calls.acquire).toBe(1);
@@ -88,12 +102,16 @@ describe("creating", () => {
     expect((await daemon.create("later")).status).toBe(201);
   });
 
-  test("when it is not known whether a browser started, the key never starts a second one", async () => {
+  test("a browser that could not even be asked for leaves the key free", async () => {
     await using daemon = new Daemon();
-    daemon.browsers.before.acquire = () => Promise.reject(new Error("connection lost"));
-    expect(refusal(await daemon.create("x"))).toEqual([503, "service_unavailable", "acquire_uncertain"]);
-    expect(refusal(await daemon.create("x"))).toEqual([503, "service_unavailable", "acquire_uncertain"]);
-    expect(daemon.browsers.calls.acquire).toBe(1);
+    const { browsers } = daemon;
+    const acquire = browsers.acquire.bind(browsers);
+    browsers.acquire = () => {
+      throw new NetnsPolicyIncompatibleError("max_bytes_unsupported", "does not count bytes");
+    };
+    expect(refusal(await daemon.create("x"))).toEqual([400, "bad_request", "max_bytes_unsupported"]);
+    browsers.acquire = acquire;
+    expect((await daemon.create("x")).status).toBe(201);
   });
 
   test("a slow browser is waited for as long as asked, and a failed one is taken down", async () => {
@@ -105,7 +123,7 @@ describe("creating", () => {
     expect(early.body.status.ready).toBeUndefined();
     const waiting = daemon.ask(`/v1/leases/${early.body.handle}?waitMs=2000&include=owner`);
     gate.resolve();
-    expect((await waiting).body).toMatchObject({ state: "ready", owner: { scope: "owner_bootstrap" } });
+    expect((await waiting).body).toMatchObject({ state: "leased", owner: { scope: "owner_bootstrap" } });
     daemon.browsers.before.ready = () => Promise.reject(new Error("no chrome"));
     const failed = await daemon.create("broken");
     expect(failed.body.status).toMatchObject({ state: "reaped", failureCode: "readiness_failed" });
@@ -416,9 +434,18 @@ describe("ending", () => {
   test("with async reap the answer comes before the browser is gone, but its slot stays taken", async () => {
     await using daemon = new Daemon({ asyncReap: true });
     const session = await daemon.open();
-    const gate = hold();
+    const [cut, gate] = [hold(), hold()];
+    daemon.browsers.before.fence = () => cut.promise;
     daemon.browsers.before.end = () => gate.promise;
-    expect((await session.end()).body).toMatchObject({ ok: true, reaping: true });
+    let isAnswered = false;
+    const ending = session.end().finally(() => {
+      isAnswered = true;
+    });
+    // Not before it is cut off from the network, though.
+    await Bun.sleep(30);
+    expect(isAnswered).toBe(false);
+    cut.resolve();
+    expect((await ending).body).toMatchObject({ ok: true, reaping: true });
     expect((await session.op("tabList")).status).toBe(403);
     const capacity = () => daemon.ask("/v1/capacity", "GET", { token: "capacity-key" });
     expect((await capacity()).body).toMatchObject({ activeSlots: 1, reapingSlots: 1, outstandingWork: 1 });
@@ -438,11 +465,11 @@ describe("ending", () => {
     expect((await session.end()).status).toBe(200);
   });
 
-  test("a session whose time is up, or whose browser died, ends without being told", async () => {
+  test("a session whose time is up, or whose browser is gone, ends without being told", async () => {
     await using daemon = new Daemon();
     const brief = await daemon.open({ ttlMs: 1_000 });
     const crashed = await daemon.open();
-    daemon.browsers.finish(crashed.leaseId, "engine_crash");
+    void daemon.browsers.leases.get(crashed.leaseId)?.end("engine_crash");
     await until(() => daemon.browsers.active === 0, 4_000);
     await until(async () => (await brief.status()).body.retirement !== undefined);
     expect((await brief.status()).body.retirement.reason).toBe("deadline_expired");
@@ -518,12 +545,11 @@ describe("draining and restarting", () => {
   });
 
   test("a drain waits for a create under way, and wakes whoever waits for a slow browser", async () => {
-    const daemon = new Daemon();
     const gate = hold();
-    daemon.browsers.before.acquire = () => gate.promise;
-    const creating = daemon.create("x");
-    await until(() => daemon.browsers.calls.acquire === 1);
+    const daemon = new Daemon({ artifacts: artifactsAfter(gate.promise) });
     daemon.browsers.before.ready = () => new Promise(() => {});
+    const creating = daemon.create("x", { extensionIds: ["any"] });
+    await until(() => daemon.server.manager.outstanding === 1);
     const draining = daemon.server.drain(400);
     gate.resolve();
     expect((await creating).status).toBe(202);
@@ -532,18 +558,22 @@ describe("draining and restarting", () => {
   });
 
   test("nothing that hangs holds a drain past its time", async () => {
-    for (const stuck of ["acquire", "end", "close"] as const) {
-      const daemon = new Daemon();
-      if (stuck !== "acquire") await daemon.open();
-      daemon.browsers.before[stuck] = () => new Promise(() => {});
-      if (stuck === "acquire") {
-        daemon.create("x").catch(() => {});
-        await until(() => daemon.browsers.calls.acquire === 1);
+    const never = new Promise<void>(() => {});
+    for (const stuck of ["create", "end", "close"] as const) {
+      const gate = hold();
+      const daemon = new Daemon({ artifacts: artifactsAfter(gate.promise) });
+      if (stuck === "create") {
+        daemon.create("x", { extensionIds: ["any"] }).catch(() => {});
+        await until(() => daemon.server.manager.outstanding === 1);
+      } else {
+        await daemon.open();
+        daemon.browsers.before[stuck] = () => never;
       }
       const started = performance.now();
       const { ok, timedOut } = await daemon.server.drain(200);
       expect({ stuck, ok, timedOut }).toEqual({ stuck, ok: false, timedOut: true });
       expect(performance.now() - started).toBeLessThan(600);
+      gate.resolve();
     }
   });
 

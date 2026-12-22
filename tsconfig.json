@@ -20,7 +20,6 @@
       "@belljar/engine/internal": ["./packages/engine/src/internal.ts"],
       "@belljar/bridge": ["./packages/bridge/src/index.ts"],
       "@belljar/sandbox": ["./packages/sandbox/src/index.ts"],
-      "@belljar/sandbox/testing": ["./packages/sandbox/src/mock-vmm.ts"],
       "@belljar/runtime": ["./packages/runtime/src/index.ts"],
       "@belljar/daemon": ["./packages/daemon/src/index.ts"],
       "@belljar/fleet": ["./packages/fleet/src/index.ts"],

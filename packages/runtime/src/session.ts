@@ -410,7 +410,8 @@ export class RuntimeSession {
     if (known && known.asked !== asked)
       return {
         ...refuse("idempotency_conflict", `key "${key}" was already used with a different payload`),
-        ...{ idempotencyKey: key, idempotentReplay: false },
+        idempotencyKey: key,
+        idempotentReplay: false,
       };
     if (known) return { ...((await known.receipt) as R), idempotencyKey: key, idempotentReplay: true };
     const receipt = act();
@@ -465,8 +466,15 @@ export class RuntimeSession {
     const { dir } = this.#traffic.downloads;
     const { latestSnapshotId } = this.#snapshots;
     return {
-      ...{ control: this.control, traffic: this.#traffic, pointer: this.#pointer, vault: this.#vault },
-      ...{ principalId: this.#principalId, humanize: this.humanize, snapshot, latestSnapshotId, ...durable },
+      control: this.control,
+      traffic: this.#traffic,
+      pointer: this.#pointer,
+      vault: this.#vault,
+      principalId: this.#principalId,
+      humanize: this.humanize,
+      snapshot,
+      latestSnapshotId,
+      ...durable,
       uploadRoots: dir ? [...this.#uploadRoots, dir] : this.#uploadRoots,
       page: this.#last?.snapshotId === latestSnapshotId ? this.#last : undefined,
       humanInputs: () => this.#humanInputs,
@@ -590,8 +598,13 @@ export class RuntimeSession {
     const cut = open.flatMap(({ request, url }) =>
       request.answer
         ? {
-            ...{ method: request.method, url, resourceType: request.type, status: request.answer.status },
-            ...{ allowed: false, blockedReason: "response_incomplete", bytesReceived: 0 },
+            method: request.method,
+            url,
+            resourceType: request.type,
+            status: request.answer.status,
+            allowed: false,
+            blockedReason: "response_incomplete",
+            bytesReceived: 0,
           }
         : [],
     );
@@ -600,7 +613,10 @@ export class RuntimeSession {
       .map(({ request, url }) => ({ method: request.method, url }));
     const recording = includeRecording ? this.#recorder.manifest() : undefined;
     return prepareReceiptEvidence({
-      ...{ leaseId, generation, principalId, sourceUrl: await this.#sourceUrl() },
+      leaseId,
+      generation,
+      principalId,
+      sourceUrl: await this.#sourceUrl(),
       engineVersion: readiness.engineVersion,
       engineDigest: readiness.engineDigest ?? "unknown",
       documentStatus: this.control.documentStatus,

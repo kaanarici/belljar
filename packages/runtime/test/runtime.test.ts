@@ -7,6 +7,7 @@ import {
   type ActionStep,
   type CapturedApiExchange,
   ControlAuthError,
+  LeaseExpiredError,
   type NetworkReceipt,
 } from "@belljar/contracts";
 import {
@@ -380,29 +381,18 @@ describe("packages/runtime pure primitives", () => {
     }
   });
 
-  test("a session that may only look can neither change the page nor reach another tab, and ends with its token", async () => {
+  test("a session that may only look can neither change the page nor reach another tab, and ends with its lease", async () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 15_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "p1a-principal",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: {},
-          deadlineMs: deadline,
-        },
-        "req-p1a",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease } = await provider.ready(pending);
-      const token = provider.issueControlToken(lease.leaseId, lease.generation, {
-        role: "observer",
+      const pending = provider.acquire({
+        principalId: "p1a-principal",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: {},
+        deadlineMs: deadline,
         capability: "read",
       });
-      const control = await provider.openControl(lease, "read", { token: token.token });
+      const { control } = await pending.ready;
       const session = new RuntimeSession(control);
       const attempts = [
         () => control.evaluateIsolated("document.title = 'changed'"),
@@ -418,10 +408,10 @@ describe("packages/runtime pure primitives", () => {
         await expect((async () => attempt())()).rejects.toThrow(ControlAuthError);
       expect((await session.snapshot()).title).toBe("");
 
-      expect(provider.revokeControlToken(lease.leaseId, token.tokenId)).toBe(true);
-      await expect((async () => control.send("Browser.getVersion"))()).rejects.toThrow(ControlAuthError);
-      await expect(session.snapshot()).rejects.toThrow(ControlAuthError);
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.cut();
+      await expect((async () => control.send("Browser.getVersion"))()).rejects.toThrow(LeaseExpiredError);
+      await expect(session.snapshot()).rejects.toThrow(LeaseExpiredError);
+      await pending.end("completed");
     } finally {
       await provider.close();
     }
@@ -547,22 +537,15 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 15_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "pristine-proto-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-pristine",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
+      const pending = provider.acquire({
+        principalId: "pristine-proto-test",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
 
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const session = new RuntimeSession(ctrl);
       try {
         await session.goto(`${origin}/`, { waitUntil: "load" });
@@ -590,7 +573,7 @@ describe("packages/runtime pure primitives", () => {
         expect(mainWorldCheck.result?.value).toEqual({ symbols: 0, keys: [] });
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();
@@ -662,22 +645,15 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 25_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "runtime-handoff-nav-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-handoff-nav-1",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
+      const pending = provider.acquire({
+        principalId: "runtime-handoff-nav-test",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
 
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const session = new RuntimeSession(ctrl);
       try {
         // 1. DataDome empty-body frame detection
@@ -739,7 +715,7 @@ describe("packages/runtime pure primitives", () => {
         expect(bogusOpRes.evidence.reason).toBe("unsupported_op");
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();
@@ -804,21 +780,14 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "handoff-fp-check",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-handoff-fp",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const pending = provider.acquire({
+        principalId: "handoff-fp-check",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const session = new RuntimeSession(ctrl);
       try {
         // 1. Full editorial article with footer reCAPTCHA -> NOT a challenge gate!
@@ -839,7 +808,7 @@ describe("packages/runtime pure primitives", () => {
         expect(recaptchaDetect.reason).toBe("interactive_challenge");
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();
@@ -903,21 +872,14 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "runtime-regressions",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-runtime-regressions",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const pending = provider.acquire({
+        principalId: "runtime-regressions",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const session = new RuntimeSession(ctrl);
       try {
         // 1. Webpack/Next.js *0add.js / *5bdd.js chunk hashes MUST NOT trigger DataDome false positive
@@ -942,7 +904,7 @@ describe("packages/runtime pure primitives", () => {
         expect(batch.url).toContain("/result?q=HTTP2");
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();
@@ -1136,21 +1098,14 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 30_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "runtime-fixes",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-runtime-fixes",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const pending = provider.acquire({
+        principalId: "runtime-fixes",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const session = new RuntimeSession(ctrl);
       try {
         // 1. Stable per-node @eN refs preserve >= 70% token savings when 5 nodes insert near top
@@ -1285,7 +1240,7 @@ describe("packages/runtime pure primitives", () => {
         expect(afterHandoff.outcome).toBe("source_blocked");
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       for (const r of openStreamResponses) {
@@ -1350,22 +1305,14 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 20_000;
-      const acquired = await provider.acquire(
-        {
-          principalId: "handoff-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-handoff",
-        deadline,
-      );
-      expect(acquired.ok).toBe(true);
-      if (!acquired.ok) return;
+      const acquired = provider.acquire({
+        principalId: "handoff-test",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
 
-      const { lease, controlToken } = await provider.ready(acquired);
-      const control = await provider.openControl(lease, "full", { token: controlToken.token });
+      const { control } = await acquired.ready;
       const session = new RuntimeSession(control);
       try {
         // 1. Silent HTTP 200 Akamai sensor shell -> needed: true, signal: "akamai_sensor_shell", kind: "challenge"
@@ -1397,7 +1344,7 @@ describe("packages/runtime pure primitives", () => {
         expect(normalPage.needed).toBe(false);
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await acquired.end("completed");
       }
     } finally {
       await provider.close();
@@ -1420,22 +1367,15 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "ref-clobber",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-ref-clobber",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
+      const pending = provider.acquire({
+        principalId: "ref-clobber",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
 
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const owner = new RuntimeSession(ctrl);
       const refOf = (nodes: Record<string, { name?: string }>, name: string): string => {
         const ref = Object.entries(nodes).find(([, n]) => n.name === name)?.[0];
@@ -1463,19 +1403,7 @@ describe("packages/runtime pure primitives", () => {
         const handoffSnap = await owner.snapshot({ readOnly: true });
         expect(Object.keys(handoffSnap.nodes).length).toBe(4);
 
-        // Observer path: its own runtime session snapshot, then a ref extract in its own table.
-        const obsTok = provider.issueControlToken(lease.leaseId, lease.generation, {
-          role: "observer",
-          capability: "read",
-        });
-        const observer = new RuntimeSession(
-          await provider.openControl(lease, "read", { token: obsTok.token, role: "observer" }),
-        );
-        const obsCharlie = refOf((await observer.snapshot({ diff: false })).nodes, "Charlie");
-        expect((await observer.act({ op: "extract", selector: obsCharlie })).value).toBe("Charlie");
-        await observer.close();
-
-        // The owner's ref still reads Delta after both read-only snapshots, never another button.
+        // The owner's ref still reads Delta after the read-only snapshot, never another button.
         const after = await owner.act({ op: "extract", selector: deltaRef });
         expect(after.ok).toBe(true);
         expect(after.value).toBe("Delta");
@@ -1501,7 +1429,7 @@ describe("packages/runtime pure primitives", () => {
         }
       } finally {
         await owner.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();

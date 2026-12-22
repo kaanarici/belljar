@@ -18,18 +18,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExfilAttemptEvent, RenderProfile } from "@belljar/contracts";
 import { ExtensionValidationError, zip } from "@belljar/contracts";
-import {
-  assertSafeChromeExtraArgs,
-  buildChromeArgs,
-  ChromeArgRejectedError,
-  isProcessAlive,
-} from "../src/chrome.ts";
+import { buildChromeArgs, type ChromeOptions } from "../src/chrome.ts";
+import { assertSafeChromeExtraArgs, ChromeArgRejectedError } from "../src/chrome-args-policy.ts";
 import { SecretVault } from "../src/egress.ts";
 import { packExtensionDir, stageExtension } from "../src/extensions.ts";
-import { LocalLeaseProvider } from "../src/pool.ts";
+import { LocalLeaseProvider } from "../src/local-provider.ts";
+import { isProcessAlive } from "../src/process-group.ts";
 
 const FLAG = "--enable-unsafe-extension-debugging";
-const base = { renderProfile: { mode: "headless-new" as const }, proxyPort: 4321 };
+const base: ChromeOptions = {
+  executablePath: "chrome",
+  major: 159,
+  profile: { mode: "headless-new" },
+  proxyPort: 4321,
+};
 const enc = (s: string) => new TextEncoder().encode(s);
 
 function writeExtensionDir(files: Record<string, string>): string {
@@ -50,8 +52,8 @@ describe("confined MV3 extensions: launch flags and staging", () => {
       ChromeArgRejectedError,
     );
     expect(buildChromeArgs(base, "/tmp/profile")).not.toContain(FLAG);
-    expect(buildChromeArgs({ ...base, enableExtensions: false }, "/tmp/profile")).not.toContain(FLAG);
-    expect(buildChromeArgs({ ...base, enableExtensions: true }, "/tmp/profile")).toContain(FLAG);
+    expect(buildChromeArgs({ ...base, hasExtensions: false }, "/tmp/profile")).not.toContain(FLAG);
+    expect(buildChromeArgs({ ...base, hasExtensions: true }, "/tmp/profile")).toContain(FLAG);
   });
 
   test("a link out of the folder is refused", () => {
@@ -174,28 +176,20 @@ fetch(${JSON.stringify(`${blockedOrigin}/content-exfil`)}, { mode: "no-cors" }).
     let reapedPid: number | undefined;
     try {
       await provider.warmup(renderProfile, 1);
-      expect(provider.warmCount).toBe(1);
+      expect(provider.capacity().warmSlots).toBe(1);
       const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "principal-ext",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [allowedOrigin] },
-          deadlineMs: deadline,
-          reusePrincipalSlot: true,
-          stagedExtensionDirs: [staged.dir],
-        },
-        "req-ext-1",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, receipt } = await provider.ready(pending);
+      const pending = provider.acquire({
+        principalId: "principal-ext",
+        renderProfile,
+        egressPolicy: { allowLoopbackOrigins: [allowedOrigin] },
+        deadlineMs: deadline,
+        capability: "interact",
+        stagedExtensionDirs: [staged.dir],
+      });
+      const { receipt, control } = await pending.ready;
       expect(receipt.bootMode).toBe("cold_spawn");
-      expect(provider.warmCount).toBe(1);
+      expect(provider.capacity().warmSlots).toBe(1);
 
-      const control = await provider.openControl(lease, "interact");
       const nav = await control.navigate(`${allowedOrigin}/`, { waitUntil: "load" });
       expect(nav.receipt.outcome).toBe("ok");
       expect(await control.waitForSelector('[data-belljar-mv3="confined-ok"]', 5_000)).toBe(true);
@@ -218,7 +212,7 @@ fetch(${JSON.stringify(`${blockedOrigin}/content-exfil`)}, { mode: "no-cors" }).
       expect(refusedUrls().sort()).toEqual(["/content-exfil", "/sw-exfil"]);
       expect(blockedHits).toEqual([]);
 
-      const retired = await provider.end(lease.leaseId, lease.generation, "completed");
+      const retired = await pending.end("completed");
       reapedPid = retired.reapedPid;
       expect(reapedPid).toBeDefined();
     } finally {
@@ -329,22 +323,14 @@ fetch(${JSON.stringify(`${blockedOrigin}/content-exfil`)}, { mode: "no-cors" }).
     });
     try {
       const deadline = Date.now() + 25_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "principal-https-ext",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [httpsOrigin], readOnly: true },
-          deadlineMs: deadline,
-          stagedExtensionDirs: [staged.dir],
-        },
-        "req-ext-https",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease } = await provider.ready(pending);
-      const control = await provider.openControl(lease, "interact");
+      const pending = provider.acquire({
+        principalId: "principal-https-ext",
+        renderProfile,
+        egressPolicy: { allowLoopbackOrigins: [httpsOrigin], readOnly: true },
+        deadlineMs: deadline,
+        stagedExtensionDirs: [staged.dir],
+      });
+      const { control } = await pending.ready;
       // Opening a second tab on an extension lease must not deadlock!
       const secondTab = await control.openTab(`${httpsOrigin}/tab-check`);
       expect(secondTab.targetId).toBeTruthy();
@@ -366,7 +352,7 @@ fetch(${JSON.stringify(`${blockedOrigin}/content-exfil`)}, { mode: "no-cors" }).
       expect(httpsHits.some((h) => h.url === "/sw-post-write")).toBe(false);
       expect(httpsHits.some((h) => h.url.startsWith("/sw-leak"))).toBe(false);
       expect(exfilEvents.length).toBeGreaterThanOrEqual(1);
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     } finally {
       await provider.close();
       staged.cleanup();

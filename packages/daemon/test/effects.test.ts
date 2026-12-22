@@ -137,30 +137,24 @@ beforeAll(async () => {
 
   provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
   const deadline = Date.now() + 60_000;
-  const pending = await provider.acquire(
-    {
-      principalId: "effect-gate",
-      engineDigest: provider.engineInfo.digest,
-      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-      egressPolicy: { allowLoopbackOrigins: [app.origin, "http://127.0.0.1:9"] },
-      deadlineMs: deadline,
-    },
-    "req-effect-gate",
-    deadline,
-  );
-  if (!pending.ok) throw new Error("lease acquisition failed");
-  const { lease, controlToken } = await provider.ready(pending);
-  session = new RuntimeSession(await provider.openControl(lease, "full", { token: controlToken.token }));
+  const pending = provider.acquire({
+    principalId: "effect-gate",
+    renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+    egressPolicy: { allowLoopbackOrigins: [app.origin, "http://127.0.0.1:9"] },
+    deadlineMs: deadline,
+  });
+  const { control } = await pending.ready;
+  session = new RuntimeSession(control);
   end = async () => {
     await session.close();
-    await provider.end(lease.leaseId, lease.generation, "completed");
+    await pending.end("completed");
   };
   daemon = startDaemon({
     hostname: "127.0.0.1",
     port: 0,
     apiKeys: [{ keyId: "x", key: API_KEY, principalId: PRINCIPAL }],
     // Without a slot: this route needs no browser.
-    backend: Object.assign(new FakeBrowsers(), { slots: 0 }).backend,
+    backend: Object.assign(new FakeBrowsers(), { slots: 0 }),
   });
 });
 

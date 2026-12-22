@@ -10,7 +10,7 @@ import {
   inferGeoFromUpstreamProxy,
   inspectChromeBinary,
   LocalLeaseProvider,
-  QuietBrowserControl,
+  type QuietBrowserControl,
   resolvePersona,
 } from "../src/index.ts";
 
@@ -152,9 +152,10 @@ describe("Stealth persona resolution & Chrome arg coherence (unit)", () => {
     };
     const args = buildChromeArgs(
       {
-        renderProfile: profile,
+        executablePath: "chrome",
+        profile,
         proxyPort: 19999,
-        chromeMajorVersion: 158,
+        major: 158,
         extraArgs: ["--uxr-seed=12345"],
       },
       "/tmp/belljar-test-profile",
@@ -504,9 +505,7 @@ describe("Stealth persona real-Chrome coherence & zero prototype leaks", () => {
     crossServer?.stop(true);
   });
 
-  async function readProbeResult(
-    control: Awaited<ReturnType<LocalLeaseProvider["openControl"]>>,
-  ): Promise<StealthProbeResult> {
+  async function readProbeResult(control: QuietBrowserControl): Promise<StealthProbeResult> {
     const deadline = Date.now() + 6_000;
     while (Date.now() < deadline) {
       const text = await control.evaluateIsolated<string>(
@@ -533,22 +532,14 @@ describe("Stealth persona real-Chrome coherence & zero prototype leaks", () => {
     });
 
     try {
-      const acquired = await provider.acquire(
-        {
-          principalId: "stealth-desktop-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: persona.renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [mainOrigin, crossOrigin] },
-          deadlineMs: Date.now() + 30_000,
-        },
-        "stealth-desktop-req",
-        Date.now() + 30_000,
-      );
-      expect(acquired.ok).toBe(true);
-      if (!acquired.ok) return;
+      const acquired = provider.acquire({
+        principalId: "stealth-desktop-test",
+        renderProfile: persona.renderProfile,
+        egressPolicy: { allowLoopbackOrigins: [mainOrigin, crossOrigin] },
+        deadlineMs: Date.now() + 30_000,
+      });
 
-      const ready = await provider.ready(acquired);
-      const control = await provider.openControl(ready.lease, "full", { token: ready.controlToken.token });
+      const { control } = await acquired.ready;
       try {
         await control.navigate(`${mainOrigin}/probe`, { waitUntil: "load", timeoutMs: 10_000 });
         const probe = await readProbeResult(control);
@@ -629,19 +620,16 @@ describe("Stealth persona real-Chrome coherence & zero prototype leaks", () => {
         expect(probe.serviceWorker?.ua).not.toContain("HeadlessChrome");
 
         // New tab inherits full persona
-        expect(control instanceof QuietBrowserControl).toBe(true);
-        if (control instanceof QuietBrowserControl) {
-          await control.openTab(`${mainOrigin}/probe`);
-          const tabProbe = await readProbeResult(control);
-          expect(tabProbe.language).toBe("de-DE");
-          expect(tabProbe.timeZone).toBe("Europe/Berlin");
-          expect(tabProbe.hardwareConcurrency).toBe(8);
-          expect(tabProbe.outerHeight).toBeGreaterThan(tabProbe.innerHeight);
-          expect(tabProbe.navigatorOwnProps).toEqual([]);
-        }
+        await control.openTab(`${mainOrigin}/probe`);
+        const tabProbe = await readProbeResult(control);
+        expect(tabProbe.language).toBe("de-DE");
+        expect(tabProbe.timeZone).toBe("Europe/Berlin");
+        expect(tabProbe.hardwareConcurrency).toBe(8);
+        expect(tabProbe.outerHeight).toBeGreaterThan(tabProbe.innerHeight);
+        expect(tabProbe.navigatorOwnProps).toEqual([]);
       } finally {
         await control.close();
-        await provider.end(ready.lease.leaseId, ready.lease.generation, "completed");
+        await acquired.end("completed");
       }
     } finally {
       await provider.close();
@@ -658,22 +646,14 @@ describe("Stealth persona real-Chrome coherence & zero prototype leaks", () => {
     });
 
     try {
-      const acquired = await provider.acquire(
-        {
-          principalId: "stealth-mobile-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: persona.renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [mainOrigin, crossOrigin] },
-          deadlineMs: Date.now() + 30_000,
-        },
-        "stealth-mobile-req",
-        Date.now() + 30_000,
-      );
-      expect(acquired.ok).toBe(true);
-      if (!acquired.ok) return;
+      const acquired = provider.acquire({
+        principalId: "stealth-mobile-test",
+        renderProfile: persona.renderProfile,
+        egressPolicy: { allowLoopbackOrigins: [mainOrigin, crossOrigin] },
+        deadlineMs: Date.now() + 30_000,
+      });
 
-      const ready = await provider.ready(acquired);
-      const control = await provider.openControl(ready.lease, "full", { token: ready.controlToken.token });
+      const { control } = await acquired.ready;
       try {
         await control.navigate(`${mainOrigin}/probe`, { waitUntil: "load", timeoutMs: 10_000 });
         const probe = await readProbeResult(control);
@@ -696,7 +676,7 @@ describe("Stealth persona real-Chrome coherence & zero prototype leaks", () => {
         expect(probe.webdriverGetterNative).toBe(true);
       } finally {
         await control.close();
-        await provider.end(ready.lease.leaseId, ready.lease.generation, "completed");
+        await acquired.end("completed");
       }
     } finally {
       await provider.close();

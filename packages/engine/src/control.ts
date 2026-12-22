@@ -389,7 +389,11 @@ export class QuietBrowserControl {
   flightTrace(): Contracts.FlightTrace {
     const { leaseId, generation, principalId, readiness } = this.options;
     return {
-      ...{ leaseId, generation, principalId, readiness, startedAtMs: this.#startedAtMs },
+      leaseId,
+      generation,
+      principalId,
+      readiness,
+      startedAtMs: this.#startedAtMs,
       actions: [...this.#actions],
       network: this.networkReceipts(),
       bytesByResourceType: this.bytesByResourceType(),

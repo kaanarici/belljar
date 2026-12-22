@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { LocalLeaseProvider, QuietBrowserControl, resolvePersona } from "../src/index.ts";
+import { LocalLeaseProvider, type QuietBrowserControl, resolvePersona } from "../src/index.ts";
 
 const html = (body: string) =>
   new Response(`<!doctype html><html><body>${body}</body></html>`, {
@@ -78,26 +78,18 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
   async function withControl(run: (control: QuietBrowserControl) => Promise<void>): Promise<void> {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
-      const acquired = await provider.acquire(
-        {
-          principalId: "ref-frame-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: resolvePersona({ preset: "desktop", seed: 7 }).renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [mainOrigin, frameOrigin] },
-          deadlineMs: Date.now() + 30_000,
-        },
-        "ref-frame-req",
-        Date.now() + 30_000,
-      );
-      if (!acquired.ok) throw new Error("lease acquire failed");
-      const ready = await provider.ready(acquired);
-      const control = await provider.openControl(ready.lease, "full", { token: ready.controlToken.token });
+      const acquired = provider.acquire({
+        principalId: "ref-frame-test",
+        renderProfile: resolvePersona({ preset: "desktop", seed: 7 }).renderProfile,
+        egressPolicy: { allowLoopbackOrigins: [mainOrigin, frameOrigin] },
+        deadlineMs: Date.now() + 30_000,
+      });
+      const { control } = await acquired.ready;
       try {
-        if (!(control instanceof QuietBrowserControl)) throw new Error("expected a QuietBrowserControl");
         await run(control);
       } finally {
         await control.close();
-        await provider.end(ready.lease.leaseId, ready.lease.generation, "completed");
+        await acquired.end("completed");
       }
     } finally {
       await provider.close();

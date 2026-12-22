@@ -224,8 +224,15 @@ export class Egress {
     const shown = redactUrl(url);
     const requestHeaders = this.#headersShown(headers, vault);
     return {
-      ...{ binding, target, method, resourceType, requestId: randomUUID(), startedAtMs: Date.now() },
-      ...{ shown: { url: vault?.redact(shown) ?? shown, requestHeaders }, bytesSent: 0, bytesReceived: 0 },
+      binding,
+      target,
+      method,
+      resourceType,
+      requestId: randomUUID(),
+      startedAtMs: Date.now(),
+      shown: { url: vault?.redact(shown) ?? shown, requestHeaders },
+      bytesSent: 0,
+      bytesReceived: 0,
     };
   }
 
@@ -277,8 +284,11 @@ export class Egress {
     for (const [index, proxy] of proxies.entries()) {
       exchange.proxy = proxy;
       const outcome = await dial({
-        ...{ destination: { hostname, port, ip, family }, proxy, isTunnel },
-        ...{ timeoutMs: this.timeoutMs, ca: this.#ca },
+        destination: { hostname, port, ip, family },
+        proxy,
+        isTunnel,
+        timeoutMs: this.timeoutMs,
+        ca: this.#ca,
         onSocket: (opened) => this.track(opened),
         onBytes: (bytes, direction) => this.count(exchange, bytes, direction),
       }).catch((stop: EgressStop) => stop);
@@ -364,10 +374,20 @@ export class Egress {
       this.recordExternalStripped(resourceType as Contracts.StrippableResourceType);
     else if (blockedReason && status < 500) this.#usage.blockedRequests += 1;
     const receipt: Contracts.NetworkReceipt = {
-      ...{ requestId, leaseId: binding.leaseId, generation: binding.generation, method, resourceType },
-      ...{ origin: target.origin, host: target.hostname, ...shown },
-      ...{ startedAtMs, durationMs: Date.now() - startedAtMs, status, allowed: !blockedReason },
-      ...{ bytesSent: exchange.bytesSent, bytesReceived: exchange.bytesReceived },
+      requestId,
+      leaseId: binding.leaseId,
+      generation: binding.generation,
+      method,
+      resourceType,
+      origin: target.origin,
+      host: target.hostname,
+      ...shown,
+      startedAtMs,
+      durationMs: Date.now() - startedAtMs,
+      status,
+      allowed: !blockedReason,
+      bytesSent: exchange.bytesSent,
+      bytesReceived: exchange.bytesReceived,
       responseHeaders: exchange.responseHeaders ?? {},
       ...outcome,
     };
@@ -412,7 +432,10 @@ export class Egress {
       const length =
         sent.length || !READ_ONLY_EGRESS_METHODS.has(method) ? { "content-length": sent.length } : {};
       const reply = await this.send(exchange, {
-        ...{ address, socket, url, headers: { ...headers, ...length } },
+        address,
+        socket,
+        url,
+        headers: { ...headers, ...length },
         body: Readable.from(sent.length ? [sent] : []),
       });
       const tooLarge = () => new EgressStop("response_too_large", 413);

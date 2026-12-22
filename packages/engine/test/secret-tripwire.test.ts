@@ -5,7 +5,7 @@ import net from "node:net";
 import { type ExfilAttemptEvent, type ExfilEncoding, SecretVaultError } from "@belljar/contracts";
 import type { QuietBrowserControl } from "../src/control.ts";
 import { decodeBase32, generateTotp, HostEgressBroker, SecretVault } from "../src/egress.ts";
-import { LocalLeaseProvider } from "../src/pool.ts";
+import { LocalLeaseProvider } from "../src/local-provider.ts";
 import { FakeChrome, until } from "./fake-chrome.ts";
 
 // `&` and `>` make every URL encoding distinct; the base64 form contains `+`, so base64 != base64url.
@@ -595,21 +595,14 @@ describe("vault tripwire on real Chrome child targets", () => {
       onExfilAttempt: (e) => exfil.push(e),
     });
     const deadline = Date.now() + 120_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "tripwire-children",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [top, other] },
-        deadlineMs: deadline,
-      },
-      "req-tripwire-children",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    control = await provider.openControl(lease, "full", { token: controlToken.token });
-    end = () => provider.end(lease.leaseId, lease.generation, "completed").then(() => {});
+    const pending = provider.acquire({
+      principalId: "tripwire-children",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy: { allowLoopbackOrigins: [top, other] },
+      deadlineMs: deadline,
+    });
+    ({ control } = await pending.ready);
+    end = () => pending.end("completed").then(() => {});
   }, 120_000);
 
   afterAll(async () => {

@@ -291,7 +291,10 @@ function compileAction(entry: TraceActionEntry): CompiledStep {
     targetDescriptor,
     expectedUrlAfter: replayableUrl(entry.urlAfter, seq),
     expectedRequest: asked && {
-      ...{ method: matched.method, origin: asked.origin, pathname: asked.pathname, status: matched.status },
+      method: matched.method,
+      origin: asked.origin,
+      pathname: asked.pathname,
+      status: matched.status,
     },
   };
 }
@@ -437,7 +440,9 @@ async function replayHttp(
     {
       policy: egressPolicy,
       cookiesFor: (url) => (url.origin === origin ? cookie : undefined),
-      ...{ maxBytes: MAX_REPLAY_BYTES, timeoutMs: REPLAY_TIMEOUT_MS, signal },
+      maxBytes: MAX_REPLAY_BYTES,
+      timeoutMs: REPLAY_TIMEOUT_MS,
+      signal,
     },
     fail,
   );
@@ -529,7 +534,11 @@ export async function runCompiledWorkflow(
   }
   const httpReplayCount = results.filter(({ kind }) => kind === "http_replay").length;
   return {
-    ...{ ok: true, traceId, stepsExecuted: results.length, httpReplayCount, results },
+    ok: true,
+    traceId,
+    stepsExecuted: results.length,
+    httpReplayCount,
+    results,
     browserStepCount: results.length - httpReplayCount,
     durationMs: Math.max(1, Math.round(performance.now() - startedAtMs)),
   };

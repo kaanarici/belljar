@@ -149,7 +149,10 @@ async function runStep(
       policy: { allowedOrigins, allowLoopbackOrigins, readOnly: true },
       cookiesFor: (target) =>
         auth?.cookieOrigins.includes(target.origin) ? cookieHeaderFor(cookies, target) : undefined,
-      ...{ maxBytes: maxResponseBytes, maxRedirects, timeoutMs, signal },
+      maxBytes: maxResponseBytes,
+      maxRedirects,
+      timeoutMs,
+      signal,
     },
     (change) =>
       change.kind === "http_status_drift"

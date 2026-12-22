@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: Apache-2.0
+// A browser on loan, from the place found for it on the host to the confirmed end of its process.
+import { randomUUID } from "node:crypto";
+import type * as Contracts from "@belljar/contracts";
+import { LeaseExpiredError } from "@belljar/contracts";
+import { ignored } from "./cdp.ts";
+import { QuietBrowserControl } from "./control.ts";
+import type { HostEgressBroker, SecretVault } from "./egress.ts";
+import type { ControlOptions } from "./targets.ts";
+
+const RETRY_MIN_MS = 250;
+const RETRY_MAX_MS = 30_000;
+
+/** What somebody wants to borrow. */
+export interface LeaseSpec {
+  readonly principalId: string;
+  readonly renderProfile: Contracts.RenderProfile;
+  readonly egressPolicy: Contracts.EgressPolicy;
+  readonly upstreamProxy?: Contracts.UpstreamProxyConfig;
+  readonly deadlineMs: number;
+  /** What its session may do (default: everything). */
+  readonly capability?: Contracts.ControlCapability;
+  /** Folders of extensions that were checked and copied for this lease alone. */
+  readonly stagedExtensionDirs?: readonly string[];
+}
+
+/** A machine that belongs to a lease now, and how its session reaches it. */
+export interface Bound
+  extends Pick<
+    ControlOptions,
+    "cdp" | "sessionId" | "broker" | "identity" | "preEnabled" | "initialMainFrameId" | "takeEarlyTargets"
+  > {
+  readonly engineVersion: string;
+  readonly engineDigest: string;
+  /** The part of binding that was spent on the machine's own side. */
+  readonly rebindMs?: number;
+}
+
+/** A Chrome of its own: a process, or a virtual machine around one. It starts by itself. */
+export interface Machine {
+  readonly isolation: Contracts.IsolationClass;
+  /** It was started before anybody asked for it. */
+  readonly isWarm: boolean;
+  /** It is up. Rejects if it will not be, and then it still has to be destroyed. */
+  readonly up: Promise<unknown>;
+  /** False once it died on its own. */
+  readonly isAlive: boolean;
+  /** Gives it to a lease, with the lease's rules and secrets. Before that it reaches nothing. */
+  bind(lease: BrowserLease): Promise<Bound>;
+  /** Cuts it off, at once, from the network and from whoever drives it. */
+  cut(): void | Promise<void>;
+  /** Takes it down, also while it starts. Throws as long as nobody can tell that it is gone. Then ask again. */
+  destroy(): Promise<number | undefined>;
+  /** Sends what the session asks for through another proxy from now on. Not every machine can. */
+  readonly rotateProxy?: HostEgressBroker["rotateProxy"];
+}
+
+export interface ReadyBrowser {
+  readonly lease: Contracts.ReadyLease;
+  readonly receipt: Contracts.ReadinessReceipt;
+  readonly control: QuietBrowserControl;
+}
+
+export class BrowserLease<M extends Machine = Machine> {
+  readonly leaseId = randomUUID();
+  readonly acquiredAtMs = Date.now();
+  /** Goes up when the browser is bound to the lease, so that nobody acts on what it was before. */
+  generation = 1;
+  /** Settles once the browser can be used. If it never can, the lease ends. */
+  readonly ready: Promise<ReadyBrowser>;
+  /** Settles when its process is gone. */
+  readonly gone: Promise<Contracts.RetirementReceipt>;
+  retirement?: Contracts.RetirementReceipt;
+  /** What happens when its time is up, for owners who have more to do than to end it. */
+  onExpire: () => Promise<unknown> = () => this.end("deadline_expired");
+  readonly #gone = Promise.withResolvers<Contracts.RetirementReceipt>();
+  #control?: QuietBrowserControl;
+  #reason?: Contracts.RetirementReason;
+  #cutAtMs?: number;
+  #ending?: Promise<Contracts.RetirementReceipt>;
+  #failures = 0;
+  #timer: ReturnType<typeof setTimeout>;
+
+  constructor(
+    readonly spec: LeaseSpec,
+    readonly requestId: string,
+    readonly machine: M,
+    /** What its session can fill, and nobody else may see. Undefined where nothing would keep it from leaving. */
+    readonly vault?: SecretVault,
+    private readonly onExfilAttempt?: ControlOptions["onExfilAttempt"],
+  ) {
+    this.gone = this.#gone.promise;
+    const expire = () => void this.onExpire().catch(ignored("lease: deadline"));
+    this.#timer = setTimeout(expire, Math.max(1, spec.deadlineMs - Date.now()));
+    this.ready = this.#start();
+    this.ready.catch(ignored("lease: start"));
+  }
+
+  /** Throws once the lease is over. */
+  readonly assertActive = (): void => {
+    const { deadlineMs } = this.spec;
+    if (this.#cutAtMs !== undefined || Date.now() > deadlineMs)
+      throw new LeaseExpiredError(this.leaseId, deadlineMs);
+  };
+
+  async #start(): Promise<ReadyBrowser> {
+    const { leaseId, requestId, acquiredAtMs, spec, machine, vault, onExfilAttempt } = this;
+    const { principalId, deadlineMs, renderProfile, egressPolicy, capability = "full" } = spec;
+    try {
+      await machine.up;
+      this.assertActive();
+      const upAtMs = Date.now();
+      this.generation += 1;
+      const { generation } = this;
+      const { engineVersion, engineDigest, rebindMs = 0, ...bound } = await machine.bind(this);
+      this.assertActive();
+      const readyAtMs = Date.now();
+      const receipt: Contracts.ReadinessReceipt = {
+        leaseId,
+        generation,
+        engineVersion,
+        engineDigest,
+        reboundAtMs: readyAtMs,
+        bootMode: machine.isWarm ? "warm_pool" : "cold_spawn",
+        isolationClass: machine.isolation,
+        phases: {
+          queueMs: 0,
+          allocateMs: upAtMs - acquiredAtMs,
+          rebindMs,
+          contextMs: readyAtMs - upAtMs - rebindMs,
+          totalReadyMs: readyAtMs - acquiredAtMs,
+        },
+      };
+      const control = await QuietBrowserControl.attach({
+        ...bound,
+        leaseId,
+        principalId,
+        generation,
+        capability,
+        deadlineMs,
+        renderProfile,
+        egressPolicy,
+        readiness: receipt,
+        secretVault: vault,
+        onExfilAttempt,
+        assertActive: this.assertActive,
+        hasExtensions: Boolean(spec.stagedExtensionDirs?.length),
+      });
+      this.#control = control;
+      this.assertActive();
+      const times = { acquiredAtMs, readyAtMs, deadlineMs };
+      const lease = { leaseId, requestId, principalId, generation, state: "leased", ...times } as const;
+      return { lease, receipt, control };
+    } catch (error) {
+      // Whoever ended it meanwhile may have missed the control.
+      await this.#control?.close();
+      await this.end("engine_crash").catch(ignored("lease: failed start"));
+      throw error;
+    }
+  }
+
+  /** From here on nothing its session does reaches the browser or the network. */
+  async cut(): Promise<void> {
+    this.#cutAtMs ??= Date.now();
+    await this.machine.cut();
+  }
+
+  /**
+   * Ends it, once however often it is asked for. Throws if its process does not go away. Then it is tried again
+   * until it does, because whoever asked may never ask again.
+   */
+  async end(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
+    const isReplay = this.#reason !== undefined;
+    this.#reason ??= reason;
+    this.#ending ??= this.#takeDown(this.#reason).catch((error) => {
+      this.#ending = undefined;
+      const again = () => void this.end(reason).catch(ignored("lease: end"));
+      this.#timer = setTimeout(again, Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** this.#failures++));
+      this.#timer.unref();
+      throw error;
+    });
+    const receipt = await this.#ending;
+    return isReplay ? { ...receipt, idempotentReplay: true } : receipt;
+  }
+
+  async #takeDown(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
+    clearTimeout(this.#timer);
+    this.#cutAtMs ??= Date.now();
+    const trace = this.#control?.flightTrace();
+    await this.#control?.close();
+    const reapedPid = await this.machine.destroy();
+    this.vault?.clear();
+    const reapedAtMs = Date.now();
+    const terminalOutcome =
+      reason === "deadline_expired" ? "lease_expired" : (trace?.terminalOutcome ?? "ok");
+    this.retirement = {
+      leaseId: this.leaseId,
+      generation: this.generation,
+      reason,
+      outcome: terminalOutcome,
+      revokedAtMs: this.#cutAtMs,
+      reapedAtMs,
+      reapedPid,
+      idempotentReplay: false,
+      trace: trace && { ...trace, endedAtMs: reapedAtMs, terminalOutcome },
+    };
+    this.#gone.resolve(this.retirement);
+    return this.retirement;
+  }
+}

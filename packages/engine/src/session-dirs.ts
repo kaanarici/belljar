@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { debuglog } from "node:util";
 import { isProcessAlive } from "./process-group.ts";
 
-const KINDS = ["profile", "downloads", "export", "extension", "recording"] as const;
+const KINDS = ["profile", "downloads", "export", "extension", "recording", "vm"] as const;
 export type SessionDirKind = (typeof KINDS)[number];
 /**
  * A pid only means something where it was issued. Containers can share a temp directory and even a hostname

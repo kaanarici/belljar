@@ -120,6 +120,13 @@ jobs:
         if: matrix.shard == 2
         run: CONC=3 bun run jobs
 
+      - name: Networks of microVMs on the real kernel
+        if: matrix.shard == 3
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables wireguard-tools
+          sudo env "PATH=$PATH" bun test packages/sandbox/test/network-linux.test.ts
+
       - name: Test suite, shard ${{ matrix.shard }} of 4
         run: bun test packages/ tests/ --shard=${{ matrix.shard }}/4
 

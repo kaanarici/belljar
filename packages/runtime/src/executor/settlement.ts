@@ -598,7 +598,10 @@ export class Settlement {
     const rejected = request ? undefined : this.#look().rejected;
     if (rejected)
       return this.#result("partial", after, {
-        ...{ domMutated, requestMatched, serverRejected: observed(rejected), reason: "server_rejected" },
+        domMutated,
+        requestMatched,
+        serverRejected: observed(rejected),
+        reason: "server_rejected",
       });
     const reason = wasMet ? "expect_held_before_action" : undefined;
     return this.#result(wasMet ? "unverifiable" : "confirmed", after, { domMutated, requestMatched, reason });

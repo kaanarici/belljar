@@ -174,8 +174,6 @@ export interface CreateLease extends Render.SessionStealthOptions {
   extensionIds?: readonly string[];
 }
 
-export type ReadyWire = Omit<Types.ReadyLease, "controlTokenHash">;
-
 export type GrantScope = "owner_bootstrap" | "session" | "cdp_owner" | "cdp_observer" | "live_view";
 
 /** `watch` streams frames only; `interactive` also forwards pointer/keyboard input. */
@@ -234,7 +232,7 @@ export interface LeaseStatus {
   state: Types.LeaseState;
   deadlineMs: number;
   ready?: {
-    lease: ReadyWire;
+    lease: Types.ReadyLease;
     receipt: Types.ReadinessReceipt;
     persona?: Render.ResolvedPersona;
     humanize?: boolean | Render.HumanizeOptions;
@@ -445,7 +443,6 @@ export interface CapacityV1 {
   maxActiveSlots: number;
   freeMemoryMiB: number;
   freeCores: number;
-  coldCost: { memoryMiB: number; cores: number };
-  warmPromotionCost: { memoryMiB: number; cores: number };
-  egressCapabilities?: { readonly readOnly: boolean; readonly allowLoopbackOrigins?: boolean };
+  /** The machine itself, and how much of it browsers may use. */
+  host: { memoryMiB: number; physicalCores: number; usableMemoryMiB: number; usableCores: number };
 }

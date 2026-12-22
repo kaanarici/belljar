@@ -95,21 +95,19 @@ Rules:
 - `bun run check:boundaries` mechanically enforces: zero runtime npm dependencies (workspace `@belljar/*` only in `packages/*/package.json`, none in root `package.json`), Bun-only lockfile hygiene (no `package-lock.json` or `yarn.lock`), zero cross-package `/src/` deep imports (including from `tests/`), declared-dependency `@belljar/*` specifiers across `packages/<pkg>/{src,test}`, zero L2 cross-sibling edges (`bridge`, `oracle`, `runtime`, `sandbox`), zero package-level and file-level import cycles across `packages/*/src/**`, zero `*.test.ts`/`*.spec.ts` files inside `packages/*/src/`, a hand-picked SDK entry point (no `export *` in `packages/sdk/src/index.ts`), quiet CDP (`Runtime.enable` restricted to the explicit policy/gateway/torture allowlist), type/lint suppression bans in `packages/*/src/**` (`@ts-ignore`, `@ts-nocheck`, `@ts-expect-error`, `biome-ignore`, `eslint-disable`, explicit `any`, or `process.exit()` outside CLI/daemon/router/bench entrypoints), and no hardcoded local home-directory paths in tracked files.
 - Same-package unit tests live in `packages/<pkg>/test/` (importing only declared deps and `../src/`). Cross-package integration tests live in `tests/integration/` and import strictly through `@belljar/*` package entrypoints.
 - The DAG in this file and `CONTRIBUTING.md` must match every `package.json`, and all relative markdown links and heading anchors across tracked `.md` files must resolve. Checked by `bun run check:docs`. `bun run check` runs the static checks and unit tests; `bun run check:ci` adds the Chrome-based gates.
-- Shared scoped-token hashing and router principal assertions live in `@belljar/contracts` (L0). Shared internal engine primitives live in `@belljar/engine/internal` (L1).
+- Router principal assertions live in `@belljar/contracts` (L0). Shared internal engine primitives live in `@belljar/engine/internal` (L1).
 
 ## Lease lifecycle
 
-Source of truth: [packages/contracts/src/state-machine.ts](../packages/contracts/src/state-machine.ts).
+Source of truth: [packages/engine/src/lease.ts](../packages/engine/src/lease.ts).
 
-| State       | Entered by                                                   | Allowed next           | Fails closed when                                            |
-| ----------- | ------------------------------------------------------------ | ---------------------- | ------------------------------------------------------------ |
-| `pending`   | `acquire()`                                                  | `allocated`, `revoked` | capacity reached -> `capacity_refused` (with `retryAfterMs`) |
-| `allocated` | slot assigned (warm or cold)                                 | `rebinding`, `revoked` | deadline passes                                              |
-| `rebinding` | egress policy and identity bound to the slot (generation +1) | `ready`, `revoked`     | stale generation                                             |
-| `ready`     | readiness receipt issued, owner token minted                 | `leased`, `revoked`    | token TTL or deadline                                        |
-| `leased`    | `openControl()`                                              | `revoked`              | stale generation, revoked token, egress violation            |
-| `revoked`   | `end()`, deadline, crash, shutdown                           | `reaped`               | n/a. `end()` is idempotent on a matching generation.         |
-| `reaped`    | process/VM killed, temp dirs removed                         | terminal               | leaked PIDs fail tests, oracle, and bench                    |
+| State       | Entered by                                                               | Allowed next           | Fails closed when                                                                                     |
+| ----------- | ------------------------------------------------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------- |
+| `allocated` | `acquire()`: a browser that waited, or room on the host for a new one    | `rebinding`, `revoked` | no room -> `capacity_refused` (with `retryAfterMs`); the browser does not start; deadline passes      |
+| `rebinding` | egress policy, secrets and identity bound to the browser (generation +1) | `leased`, `revoked`    | the browser is not what it should be; deadline passes                                                 |
+| `leased`    | readiness receipt issued, session attached                               | `revoked`              | stale generation, revoked grant, deadline                                                             |
+| `revoked`   | `end()`, deadline, failed start, shutdown                                | `reaped`               | the process does not exit: the lease keeps its place on the host, and it is tried again until it does |
+| `reaped`    | process/VM confirmed gone, temp dirs removed                             | terminal               | n/a. `end()` is idempotent on a matching generation. Leaked PIDs fail tests, oracle, and bench.       |
 
 ## Daemon node lifecycle
 

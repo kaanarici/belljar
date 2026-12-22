@@ -292,23 +292,17 @@ describe("positive destination evidence settle (P19 Arm B2)", () => {
 
     provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     const deadline = Date.now() + 60_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "p19-test",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [origin, "http://127.0.0.1:9"] },
-        deadlineMs: deadline,
-      },
-      "req-p19-test",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    session = new RuntimeSession(await provider.openControl(lease, "full", { token: controlToken.token }));
+    const pending = provider.acquire({
+      principalId: "p19-test",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy: { allowLoopbackOrigins: [origin, "http://127.0.0.1:9"] },
+      deadlineMs: deadline,
+    });
+    const { control } = await pending.ready;
+    session = new RuntimeSession(control);
     end = async () => {
       await session.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     };
   }, 60_000);
 

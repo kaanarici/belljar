@@ -236,7 +236,9 @@ async function scroll(
     scrollChanged,
     rerenderSurvived,
   }: Reply): Sent => ({
-    ...{ before, rerenderSurvived, scrollChanged },
+    before,
+    rerenderSurvived,
+    scrollChanged,
     value: { scrollTop, scrollHeight, clientHeight },
   });
   on.begin();

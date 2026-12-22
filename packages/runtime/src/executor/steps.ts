@@ -145,7 +145,8 @@ async function goTo(
   const { outcome, detail = "" } = receipt;
   if (outcome === "ok")
     return {
-      ...{ value: { url: finalUrl, status, navMs }, effect: "confirmed" },
+      value: { url: finalUrl, status, navMs },
+      effect: "confirmed",
       evidence: { urlChanged: finalUrl !== before?.url },
     };
   const reason = `goto ${url} failed: ${outcome} (${detail})`;
@@ -243,7 +244,15 @@ async function perform(
     }
     const isInPage = place.frameIndex === undefined;
     const settlement = new Settlement({
-      ...{ control, traffic, departure, place, step, sent, run: options, wasMet, downloadsBefore },
+      control,
+      traffic,
+      departure,
+      place,
+      step,
+      sent,
+      run: options,
+      wasMet,
+      downloadsBefore,
       snapshot: isLast && isInPage && step.op !== "eval" ? run.snapshot : undefined,
     });
     const result = await settlement.settle();
@@ -287,15 +296,13 @@ async function runStep(
   }: StepResult) => ({
     page,
     receipt: {
-      ...{
-        index,
-        op,
-        target: step && describeTarget(step),
-        ...result,
-        outcome,
-        error,
-        url: page?.url || undefined,
-      },
+      index,
+      op,
+      target: step && describeTarget(step),
+      ...result,
+      outcome,
+      error,
+      url: page?.url || undefined,
       durationMs: Math.max(1, Math.round(performance.now() - start)),
       ok: outcome === "ok",
       rerenderSurvived: result.rerenderSurvived || undefined,
@@ -395,10 +402,25 @@ export async function runSteps(
   const totalMs = Math.max(1, Math.round(performance.now() - start));
   const { effect, evidence } = done.at(-1) ?? {};
   const receipt: Contracts.BatchActionReceipt = {
-    ...{ actionId: randomUUID(), leaseId: control.leaseId, generation: control.generation, verb: "batch" },
-    ...{ ok: outcome === "ok" && done.every(({ ok }) => ok), outcome, detail, effect, evidence },
-    ...{ startedAtMs, durationMs: totalMs, totalMs, url, title, httpStatus, handoff },
-    ...{ steps: done, networkReceipts, apiExchanges },
+    actionId: randomUUID(),
+    leaseId: control.leaseId,
+    generation: control.generation,
+    verb: "batch",
+    ok: outcome === "ok" && done.every(({ ok }) => ok),
+    outcome,
+    detail,
+    effect,
+    evidence,
+    startedAtMs,
+    durationMs: totalMs,
+    totalMs,
+    url,
+    title,
+    httpStatus,
+    handoff,
+    steps: done,
+    networkReceipts,
+    apiExchanges,
     evidenceGap:
       droppedNetworkReceipts || droppedApiExchanges
         ? { droppedNetworkReceipts, droppedApiExchanges }
@@ -419,8 +441,20 @@ export async function runAct(
   const done: Contracts.StepReceipt = batch.steps[0] ?? notRun;
   const { durationMs, settledMs, ok, rerenderSurvived, value, error } = done;
   return {
-    ...{ actionId, leaseId, generation, op: step.op, target: describeTarget(step), url, title, handoff },
-    ...{ durationMs, settledMs, ok, rerenderSurvived, value, error },
+    actionId,
+    leaseId,
+    generation,
+    op: step.op,
+    target: describeTarget(step),
+    url,
+    title,
+    handoff,
+    durationMs,
+    settledMs,
+    ok,
+    rerenderSurvived,
+    value,
+    error,
     snapshotId: ("snapshotId" in step ? step.snapshotId : undefined) ?? options.snapshotId,
     outcome: done.outcome ?? batch.outcome,
     effect: done.effect ?? "refused",
@@ -448,9 +482,19 @@ export function refusedActReceipt(
   error: string,
 ): Contracts.ActReceipt {
   return {
-    ...{ actionId: randomUUID(), leaseId, generation, op: step.op, target: describeTarget(step) },
-    ...{ durationMs: 0, ok: false, outcome: "action_failed", effect: "refused", evidence: { reason } },
-    ...{ url: "", title: "", error },
+    actionId: randomUUID(),
+    leaseId,
+    generation,
+    op: step.op,
+    target: describeTarget(step),
+    durationMs: 0,
+    ok: false,
+    outcome: "action_failed",
+    effect: "refused",
+    evidence: { reason },
+    url: "",
+    title: "",
+    error,
   };
 }
 
@@ -460,8 +504,22 @@ export function refusedBatchReceipt(
   detail: string,
 ): Contracts.BatchActionReceipt {
   return {
-    ...{ actionId: randomUUID(), leaseId, generation, verb: "batch", ok: false, startedAtMs: Date.now() },
-    ...{ durationMs: 0, totalMs: 0, outcome: "action_failed", effect: "refused", evidence: { reason } },
-    ...{ url: "", title: "", detail, steps: [], networkReceipts: [], apiExchanges: [] },
+    actionId: randomUUID(),
+    leaseId,
+    generation,
+    verb: "batch",
+    ok: false,
+    startedAtMs: Date.now(),
+    durationMs: 0,
+    totalMs: 0,
+    outcome: "action_failed",
+    effect: "refused",
+    evidence: { reason },
+    url: "",
+    title: "",
+    detail,
+    steps: [],
+    networkReceipts: [],
+    apiExchanges: [],
   };
 }

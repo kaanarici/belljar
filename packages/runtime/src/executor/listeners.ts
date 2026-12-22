@@ -4,15 +4,29 @@ import type { QuietBrowserControl } from "@belljar/engine";
 import { ignored } from "@belljar/engine/internal";
 import type { Point } from "./hand.ts";
 
-const POINTER =
-  "click dblclick auxclick mousedown mouseup pointerdown pointerup touchstart touchend change input focus focusin contextmenu";
+const POINTER = [
+  "click",
+  "dblclick",
+  "auxclick",
+  "mousedown",
+  "mouseup",
+  "pointerdown",
+  "pointerup",
+  "touchstart",
+  "touchend",
+  "change",
+  "input",
+  "focus",
+  "focusin",
+  "contextmenu",
+];
 const LISTENED = {
-  click: `${POINTER} submit`,
-  press: "keydown keyup keypress beforeinput input change submit click",
+  click: [...POINTER, "submit"],
+  press: ["keydown", "keyup", "keypress", "beforeinput", "input", "change", "submit", "click"],
   /** What still fires when the browser refuses to submit a form. */
-  blocked_submit: `${POINTER} invalid`,
+  blocked_submit: [...POINTER, "invalid"],
 };
-const ON_INVALID = "invalid focus focusin";
+const ON_INVALID = ["invalid", "focus", "focusin"];
 const MAX_INVALID = 20;
 
 /**
@@ -95,12 +109,12 @@ export async function isHeard(
 ): Promise<{ isHeard?: boolean; frameId?: string }> {
   const objectGroup = `belljar_listeners_${Math.random().toString(36).slice(2)}`;
   let frameId: string | undefined;
-  const isListening = async (objectId: string | undefined, types: string) => {
+  const isListening = async (objectId: string | undefined, types: readonly string[]) => {
     const { listeners } = await control.send<Listeners>("DOMDebugger.getEventListeners", {
       objectId,
       depth: 1,
     });
-    return listeners.some(({ type }) => types.split(" ").includes(type));
+    return listeners.some(({ type }) => types.includes(type));
   };
   /** A node as the page's own scripts have it: only there are their listeners. */
   const inPage = async (backendNodeId: number | undefined) => {
@@ -110,7 +124,7 @@ export async function isHeard(
     });
     return object.objectId;
   };
-  const anyListens = async (expression: string, types: string) => {
+  const anyListens = async (expression: string, types: readonly string[]) => {
     const nodes = await control.evaluateHandle(expression, objectGroup);
     if (nodes?.value === "inline") return true;
     const { result } = await control.send<{

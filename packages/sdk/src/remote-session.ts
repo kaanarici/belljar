@@ -65,7 +65,7 @@ export class RemoteSession implements Backend.SessionBackend {
   readonly isRemote = true;
   readonly downloadDirectory = null;
   readonly handle: string;
-  readonly lease: Contracts.ReadyWire;
+  readonly lease: Contracts.ReadyLease;
   readonly readiness: Contracts.ReadinessReceipt;
   readonly persona?: Contracts.ResolvedPersona;
   readonly humanize?: boolean | Contracts.HumanizeOptions;
@@ -442,8 +442,7 @@ export class RemoteSession implements Backend.SessionBackend {
 
   /** By the API key: a session's own grant may not end it. */
   end(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
-    const isOurs = reason === "deadline_expired" || reason === "egress_violation";
-    const query = `?reason=${isOurs ? "client_ended" : reason}`;
+    const query = `?reason=${reason === "deadline_expired" ? "client_ended" : reason}`;
     return this.#json(query, { method: "DELETE", token: undefined });
   }
 }

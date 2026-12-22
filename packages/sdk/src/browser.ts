@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
 import {
   ExtensionValidationError,
+  LeaseRefusedError,
   MAX_EXTENSIONS_PER_LEASE,
   narrowEgressPolicy,
   SecretVaultError,
@@ -17,7 +18,7 @@ import {
 } from "@belljar/engine";
 import { type FetchPageOptions, fetchPage, type LoadedProfile, resolveSessionRender } from "@belljar/runtime";
 import type { SessionBackend } from "./backend.ts";
-import { LeaseRefusedError, SessionClosedError } from "./errors.ts";
+import { SessionClosedError } from "./errors.ts";
 import { allOrNothing, capture, hydrate } from "./fork-state.ts";
 import {
   type ExecuteGraduatedReadCallOptions,
@@ -102,9 +103,6 @@ export class BelljarBrowser {
   }
   get liveTrackedPids(): number[] {
     return this.#local?.liveTrackedPids ?? [];
-  }
-  getAdmissionSnapshot(): Contracts.HostAdmissionSnapshot | null {
-    return this.#local?.getAdmissionSnapshot() ?? null;
   }
   /** Starts browsers ahead of time. */
   async warmup(count?: number, profile = this.#options.defaultRenderProfile ?? DEFAULT_RENDER) {
@@ -207,43 +205,40 @@ export class BelljarBrowser {
       spec.render ??
       (await resolveSessionRender(spec, {
         defaults: this.#options.defaultRenderProfile ?? DEFAULT_RENDER,
-        modes: provider.getCapacity("local", "local").renderModes,
+        modes: provider.about.renderModes,
         upstreamProxy: upstreamProxy ?? this.#options.upstreamProxy,
       }));
     const staged: StagedExtension[] = [];
     const cleanup = () => {
-      for (const extension of staged.splice(0)) extension.cleanup();
+      for (const extension of staged) extension.cleanup();
     };
-    let acquired: Contracts.AcquireResult | undefined;
+    let browser: ReturnType<LocalLeaseProvider["acquire"]> | undefined;
     try {
       for (const source of extensions) staged.push(stageExtension(source));
-      const lease: Contracts.SessionSpec = {
-        principalId,
-        egressPolicy,
-        deadlineMs,
-        upstreamProxy,
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: render.renderProfile,
-        stagedExtensionDirs: staged.map(({ dir }) => dir),
-      };
-      acquired = await provider.acquire(lease, requestId, deadlineMs);
-      if (!acquired.ok) throw new LeaseRefusedError(acquired.reason, acquired.retryAfterMs);
-      const ready = await provider.ready(acquired);
-      const { token } = ready.controlToken;
-      const control = await provider.openControl(ready.lease, spec.capability ?? "full", { token });
-      const { uploadRoots } = spec;
-      const session = new LocalSession({
-        ...{ provider, browserVault: this.#vault, ready, control, render, uploadRoots, cleanup },
-      });
+      const { capability, uploadRoots } = spec;
+      const stagedExtensionDirs = staged.map(({ dir }) => dir);
+      const { renderProfile } = render;
+      browser = provider.acquire(
+        {
+          principalId,
+          egressPolicy,
+          deadlineMs,
+          upstreamProxy,
+          capability,
+          renderProfile,
+          stagedExtensionDirs,
+        },
+        requestId,
+      );
+      void browser.gone.then(cleanup);
+      const ready = await browser.ready;
+      const session = new LocalSession({ browser, ready, browserVault: this.#vault, render, uploadRoots });
       if (spec.enableDownloads) await session.enableDownloads();
       if (profile) await session.restoreProfileData(profile.data, profile.metadata.allowedOrigins);
       return session;
     } catch (error) {
-      if (acquired?.ok) {
-        const reason = this.#closing ? "pool_shutdown" : "engine_crash";
-        await provider.end(acquired.leaseId, acquired.generation, reason).catch(() => {});
-      }
-      cleanup();
+      if (browser) await browser.end(this.#closing ? "pool_shutdown" : "engine_crash").catch(() => {});
+      else cleanup();
       throw error;
     }
   };

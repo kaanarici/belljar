@@ -139,9 +139,18 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}):
     const body = decompress(reply.body, headers["content-encoding"]?.trim().toLowerCase() ?? "", maxBytes);
     const text = body.toString();
     return {
-      ...{ url: rawUrl, finalUrl, status, contentType, format, ...read(text, contentType, format) },
-      ...{ bytes: body.length, truncated: false, redirectCount, headers: redactHeaders(headers) },
-      ...{ durationMs: Math.round(performance.now() - startedAtMs), egressMeteringStats },
+      url: rawUrl,
+      finalUrl,
+      status,
+      contentType,
+      format,
+      ...read(text, contentType, format),
+      bytes: body.length,
+      truncated: false,
+      redirectCount,
+      headers: redactHeaders(headers),
+      durationMs: Math.round(performance.now() - startedAtMs),
+      egressMeteringStats,
     };
   } catch (error) {
     throw asFetchError(rawUrl, error);

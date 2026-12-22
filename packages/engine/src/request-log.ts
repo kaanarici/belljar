@@ -169,7 +169,11 @@ export class RequestLog {
     const allowed = errorText === undefined;
     this.bytes[resourceTypeOf(request.type)] += bytes;
     this.#write(id, request, {
-      ...{ resourceType: request.type, allowed, blockedReason: errorText, bytesReceived: bytes, startedAtMs },
+      resourceType: request.type,
+      allowed,
+      blockedReason: errorText,
+      bytesReceived: bytes,
+      startedAtMs,
       status: allowed ? status : undefined,
       responseHeaders: headers,
       bodyMeta: allowed && contentType ? { contentType, contentLength: bytes } : undefined,
@@ -206,8 +210,17 @@ export class RequestLog {
     const shown = redactUrl(url);
     const { origin = "", hostname: host = "" } = parseTargetUrl(url) ?? {};
     this.receipts.push({
-      ...{ requestId, leaseId, generation, method, url: vault?.redact(shown) ?? shown, origin, host },
-      ...{ bytesSent: 0, bytesReceived: 0, durationMs: Math.max(0, Date.now() - more.startedAtMs), ...more },
+      requestId,
+      leaseId,
+      generation,
+      method,
+      url: vault?.redact(shown) ?? shown,
+      origin,
+      host,
+      bytesSent: 0,
+      bytesReceived: 0,
+      durationMs: Math.max(0, Date.now() - more.startedAtMs),
+      ...more,
       resourceType: resourceTypeOf(more.resourceType),
       requestHeaders: this.#clean(headers),
       responseHeaders: this.#clean(more.responseHeaders),

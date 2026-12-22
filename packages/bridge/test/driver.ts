@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A real browser, a gateway to it, and a client that talks CDP the way Playwright does.
 import type { ControlRole } from "@belljar/contracts";
-import { LocalLeaseProvider } from "@belljar/engine";
+import { LocalLeaseProvider, type QuietBrowserControl } from "@belljar/engine";
 import { CdpGateway, serveCdp } from "../src/index.ts";
 
 export interface Answer {
@@ -67,7 +67,7 @@ export async function connect(url: string, token: string) {
 
 export async function withLease<T>(
   use: (lease: {
-    readonly control: Awaited<ReturnType<LocalLeaseProvider["openControl"]>>;
+    readonly control: QuietBrowserControl;
     readonly endpoint: (
       role: ControlRole,
       options?: Partial<Parameters<typeof CdpGateway.open>[0]>,
@@ -80,21 +80,14 @@ export async function withLease<T>(
   const stops: (() => void)[] = [];
   try {
     const deadlineMs = Date.now() + 60_000;
-    const acquired = await provider.acquire(
-      {
-        principalId: "driver",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 800, height: 600 } },
-        egressPolicy: { allowLoopbackOrigins: [...origins] },
-        deadlineMs,
-      },
-      "driver",
+    const acquired = provider.acquire({
+      principalId: "driver",
+      renderProfile: { mode: "headless-new", viewport: { width: 800, height: 600 } },
+      egressPolicy: { allowLoopbackOrigins: [...origins] },
       deadlineMs,
-    );
-    if (!acquired.ok) throw new Error(`no browser: ${acquired.reason}`);
-    const { lease, controlToken } = await provider.ready(acquired);
-    const control = await provider.openControl(lease, "full", { token: controlToken.token });
-    const end = () => provider.end(lease.leaseId, lease.generation, "completed");
+    });
+    const { lease, control } = await acquired.ready;
+    const end = () => acquired.end("completed");
     return await use({
       control,
       end,

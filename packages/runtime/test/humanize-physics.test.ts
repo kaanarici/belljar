@@ -193,22 +193,14 @@ describe("Humanized input physics (real Chrome integration)", () => {
   test("humanized click, type, fill, and scroll emit real curved isTrusted event streams with natural timing", async () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
-      const acquired = await provider.acquire(
-        {
-          principalId: "humanize-real-chrome",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: Date.now() + 45_000,
-        },
-        "humanize-req-1",
-        Date.now() + 45_000,
-      );
-      expect(acquired.ok).toBe(true);
-      if (!acquired.ok) return;
+      const acquired = provider.acquire({
+        principalId: "humanize-real-chrome",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: Date.now() + 45_000,
+      });
 
-      const ready = await provider.ready(acquired);
-      const control = await provider.openControl(ready.lease, "full", { token: ready.controlToken.token });
+      const { control } = await acquired.ready;
       const runtime = new RuntimeSession(control, {
         humanize: { speed: 2.2, seed: 2026 },
       });
@@ -353,7 +345,7 @@ describe("Humanized input physics (real Chrome integration)", () => {
         expect(wheelSpan).toBeGreaterThan(20);
       } finally {
         await runtime.close();
-        await provider.end(ready.lease.leaseId, ready.lease.generation, "completed");
+        await acquired.end("completed");
       }
     } finally {
       await provider.close();

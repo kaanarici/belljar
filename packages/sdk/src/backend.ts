@@ -104,7 +104,7 @@ export interface SessionBackend
     | "watchPoll"
   > {
   readonly isRemote: boolean;
-  readonly lease: Contracts.ReadyWire;
+  readonly lease: Contracts.ReadyLease;
   readonly readiness: Contracts.ReadinessReceipt;
   readonly persona?: Contracts.ResolvedPersona;
   readonly humanize?: boolean | Contracts.HumanizeOptions;

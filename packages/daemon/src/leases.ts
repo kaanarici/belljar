@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // Every session this daemon runs, from the request that creates it to the confirmed end of its browser.
-import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
@@ -11,6 +10,8 @@ import {
   canonicalWireJson,
   HttpError,
   inTurn,
+  LeaseExpiredError,
+  LeaseRefusedError,
   sanitizeRetirementReceipt,
   settlesWithin,
   sha256Hex,
@@ -18,8 +19,10 @@ import {
   WIRE_LIMITS,
   WS_CLOSE_CODES,
 } from "@belljar/contracts";
-import type { LocalLeaseProvider, QuietBrowserControl, SecretVault } from "@belljar/engine";
+import type { BrowserLease, LeaseSpec } from "@belljar/engine";
+import type { Kind, LeaseProvider, Machine } from "@belljar/engine/internal";
 import { type EncryptedProfileStore, RuntimeSession, resolveSessionRender } from "@belljar/runtime";
+import { NetnsPolicyIncompatibleError } from "@belljar/sandbox";
 import { auditEgress } from "./audit.ts";
 import { type Actor, egressFor } from "./auth.ts";
 import { archiveLease, mountWorkspace, stageExtensions } from "./files.ts";
@@ -35,28 +38,10 @@ const KEEP_ENDED_MS = 15 * 60_000;
 const ARCHIVE_MS = 10_000;
 
 /** What runs the browsers: local Chrome or Firecracker. */
-export interface DaemonBackend {
-  readonly provider: Pick<LocalLeaseProvider, "acquire" | "ready" | "openControl" | "end"> & {
-    revokeLease(leaseId: string, generation: number): Promise<void> | void;
-  };
-  status(leaseId: string): Contracts.LeaseStatus | undefined;
-  capacity(): Contracts.CapacityV1;
-  stopRefill(): void;
-  evictRetired?(): number;
-  close(): Promise<void>;
-  admissionSnapshot?(): Contracts.HostAdmissionSnapshot;
-  rotateLeaseProxy?(
-    leaseId: string,
-    generation: number,
-    proxy: Contracts.UpstreamProxyConfig | null,
-    options?: {
-      closeActiveConnections?: boolean;
-      pinnedProxyHosts?: ReadonlyMap<string, { ip: string; family: 4 | 6 }>;
-    },
-  ): Contracts.RotateProxyReply;
-  /** The lease's secrets; only backends that can stop them from leaking have any. */
-  getLeaseSecretVault?(leaseId: string): SecretVault | undefined;
-}
+export type DaemonBackend = Pick<
+  LeaseProvider<Kind, Machine>,
+  "about" | "acquire" | "capacity" | "stopRefill" | "close"
+>;
 
 export interface LeaseManagerOptions {
   readonly nodeId: string;
@@ -84,13 +69,10 @@ const notFound = (principalId?: string) =>
 const lost = () => new HttpError(410, "lease_lost", "owner_boot_lost");
 export const staleGeneration = () => new HttpError(409, "stale_generation", "generation_mismatch");
 
-const isConfirmed = (receipt: Contracts.RetirementReceipt) =>
-  (receipt.ok as boolean) !== false && !receipt.reaping;
-
 /** A provider's words for "no", as one of the reasons callers know. */
-const refusalReason = (raw = "") =>
-  /host_memory_ceiling|host_cpu_ceiling|refill_cap_reached|warm_slot_not_found/.exec(raw)?.[0] ??
-  (/draining|provider_closed/.test(raw) ? "host_draining" : "max_active_slots_reached");
+const refusalReason = (raw: string) =>
+  /host_memory_ceiling|host_cpu_ceiling/.exec(raw)?.[0] ??
+  (raw === "provider_closed" ? "host_draining" : "max_active_slots_reached");
 
 export class LeaseManager {
   readonly leases = new Map<string, Lease>();
@@ -101,21 +83,16 @@ export class LeaseManager {
   readonly #keys = new WeakMap<Lease, CreateKey>();
   readonly #work = new Set<Promise<unknown>>();
   readonly #draining = Promise.withResolvers<void>();
-  readonly #sweeps: ReturnType<typeof setInterval>[];
+  readonly #sweep: ReturnType<typeof setInterval>;
   #drained?: Promise<DrainResult>;
   #isClosed = false;
   #endedEgressBytes = 0;
 
   constructor(readonly options: LeaseManagerOptions) {
-    this.#sweeps = [
-      setInterval(() => this.#endWhatIsGone(), 1_000),
-      setInterval(() => {
-        this.grants.sweep();
-        options.backend.evictRetired?.();
-        options.journal.sweep().catch((error: unknown) => log(`journal: sweep failed: ${error}`));
-      }, 60_000),
-    ];
-    for (const sweep of this.#sweeps) sweep.unref();
+    this.#sweep = setInterval(() => {
+      this.grants.sweep();
+      options.journal.sweep().catch((error: unknown) => log(`journal: sweep failed: ${error}`));
+    }, 60_000).unref();
   }
 
   get active(): Lease[] {
@@ -132,14 +109,6 @@ export class LeaseManager {
     );
   }
 
-  generationOf(lease: Lease): number {
-    const known = this.options.backend.status(lease.leaseId)?.generation;
-    return known ?? lease.running?.lease.generation ?? lease.acquired.generation;
-  }
-  vaultOf(lease: Lease): SecretVault | undefined {
-    return this.options.backend.getLeaseSecretVault?.(lease.leaseId);
-  }
-
   #track<T>(work: Promise<T>): Promise<T> {
     const done = () => void this.#work.delete(work);
     this.#work.add(work);
@@ -147,19 +116,12 @@ export class LeaseManager {
     return work;
   }
 
-  capacity(): Contracts.CapacityV1 & { host?: object } {
-    const { backend, nodeId, bootId } = this.options;
-    const capacity = backend.capacity();
-    const host = backend.admissionSnapshot?.().config;
+  capacity(): Contracts.CapacityV1 {
+    const { nodeId, bootId } = this.options;
+    const capacity = this.options.backend.capacity();
     const { nodeState, active } = this;
     return {
       ...capacity,
-      host: host && {
-        memoryMiB: host.hostMemoryMiB,
-        physicalCores: host.hostPhysicalCores,
-        usableMemoryMiB: Math.floor(host.usableMemoryMiB),
-        usableCores: Number(host.usableCores.toFixed(2)),
-      },
       nodeId,
       bootId,
       lifecycleState: nodeState,
@@ -228,7 +190,7 @@ export class LeaseManager {
     if (ttlMs > (actor.maxTtlMs ?? WIRE_LIMITS.MAX_TTL_MS)) throw badRequest("ttl_exceeds_policy_ceiling");
     if ((workspaceId || extensionIds.length) && !artifacts) throw badRequest("artifact_store_unavailable");
     const egressPolicy = egressFor(asked.egress ?? {}, actor);
-    const { engineDigest, renderModes, isolation } = backend.capacity();
+    const { engineDigest, renderModes, isolation } = backend.about;
     if (asked.engineDigest && asked.engineDigest !== engineDigest) throw badRequest("engine_digest_mismatch");
     const isMicrovm = isolation === "microvm_single_use";
     if (extensionIds.length && isMicrovm) throw badRequest("extensions_unsupported_on_firecracker");
@@ -243,71 +205,76 @@ export class LeaseManager {
     });
     if (!renderModes.includes(render.renderProfile.mode)) throw badRequest("render_mode_unsupported");
     const extensions = artifacts ? await stageExtensions(artifacts, principalId, extensionIds) : [];
-    const discard = () => {
-      for (const extension of extensions) extension.cleanup();
-    };
     try {
       await journal.reserve(key, bodyHash);
-      const deadlineMs = Date.now() + ttlMs;
-      const spec: Contracts.SessionSpec = {
+      const browser = await this.#borrow(key, {
         principalId,
-        engineDigest,
+        capability: actor.capability,
         renderProfile: render.renderProfile,
         egressPolicy,
-        deadlineMs,
+        deadlineMs: Date.now() + ttlMs,
         stagedExtensionDirs: extensions.map(({ dir }) => dir),
-      };
-      const acquired = await backend.provider
-        .acquire(spec, randomUUID(), deadlineMs)
-        .catch(async (error: unknown) => {
-          // A browser may have started: this is not a refusal, and the key must not start another.
-          log(`lease: acquire failed: ${error}`);
-          await journal.settle(key, { failureCode: "acquire_uncertain" });
-          this.creates.error += 1;
-          throw new HttpError(503, "service_unavailable", "acquire_uncertain");
-        });
-      if (!acquired.ok) {
-        const refused = {
-          reason: refusalReason(acquired.reason),
-          retryAfterMs: Math.max(1_000, acquired.retryAfterMs ?? 0),
-        };
-        await journal.settle(key, { refused });
-        throw this.#refused(refused.reason, refused.retryAfterMs);
-      }
-      if (this.#isClosed) {
-        await backend.provider.end(acquired.leaseId, acquired.generation, "pool_shutdown");
-        throw new HttpError(503, "service_unavailable", "host_closed");
-      }
-      await journal.settle(key, { acquired });
-      const lease = new Lease(actor, acquired, asked, render, extensions);
-      this.leases.set(lease.leaseId, lease);
+      });
+      const lease = new Lease(actor, browser, asked, render, extensions);
+      const { leaseId, keyId, acquired } = lease;
+      this.leases.set(leaseId, lease);
       this.#keys.set(lease, key);
+      browser.onExpire = () => this.end(lease, "deadline_expired");
+      lease.starting = this.#run(lease, profile);
+      lease.retiring = browser.gone.then(async (receipt) => {
+        await lease.starting;
+        return this.#retire(lease, receipt);
+      });
+      lease.retiring.catch((e: unknown) => log(`lease: the end of ${leaseId} was not written down: ${e}`));
+      void lease.starting.then(async () => {
+        if (lease.failureCode)
+          await this.end(lease, "engine_crash").catch((e: unknown) => log(`lease: cleanup failed: ${e}`));
+        lease.settled.resolve();
+      });
+      await journal.settle(key, { acquired }).catch(async (error: unknown) => {
+        // Nobody will ever hear of it.
+        await this.end(lease, "engine_crash");
+        throw error;
+      });
       this.creates.accepted += 1;
-      const { leaseId, keyId } = lease;
       audit.record({ event: "lease.created", principalId, credentialId: keyId, leaseId, outcome: "ok" });
       webhooks.emit(principalId, "lease.created", leaseId);
-      lease.starting = this.#run(lease, profile);
       return lease;
     } catch (error) {
-      discard();
+      for (const extension of extensions) extension.cleanup();
       throw error;
     }
   }
 
-  async #run(lease: Lease, profile: Awaited<ReturnType<typeof loadProfile>> | undefined): Promise<void> {
-    const { provider } = this.options.backend;
-    const { principalId, keyId, leaseId, asked, render } = lease;
-    let control: QuietBrowserControl | undefined;
-    let runtime: RuntimeSession | undefined;
-    const discard = async () => {
-      for (const opened of [runtime, control])
-        await opened?.close().catch((error: unknown) => log(`lease: close failed: ${error}`));
-    };
+  /** A browser, or why there is none. */
+  async #borrow(key: CreateKey, spec: LeaseSpec): Promise<BrowserLease> {
+    const { backend, journal } = this.options;
     try {
-      const ready = await provider.ready(lease.acquired);
+      return backend.acquire(spec);
+    } catch (error) {
+      if (error instanceof LeaseRefusedError) {
+        const { reason, retryAfterMs = 0 } = error;
+        const refused = { reason: refusalReason(reason), retryAfterMs: Math.max(1_000, retryAfterMs) };
+        await journal.settle(key, { refused });
+        throw this.#refused(refused.reason, refused.retryAfterMs);
+      }
+      // Nothing was started, so the key may be used again.
+      await journal.release(key);
+      this.creates.error += 1;
+      throw error instanceof NetnsPolicyIncompatibleError ? badRequest(error.reason) : error;
+    }
+  }
+
+  /** Has its session ready, or says in `failureCode` why there is none. */
+  async #run(lease: Lease, profile: Awaited<ReturnType<typeof loadProfile>> | undefined): Promise<void> {
+    const { principalId, keyId, leaseId, asked, render, browser } = lease;
+    const { audit, artifacts } = this.options;
+    let runtime: RuntimeSession | undefined;
+    try {
+      const ready = await browser.ready;
       if (lease.extensions.length) {
         const meta = { count: lease.extensions.length, extensionIds: asked.extensionIds?.join(",") };
-        this.options.audit.record({
+        audit.record({
           event: "extension.loaded",
           principalId,
           credentialId: keyId,
@@ -316,79 +283,54 @@ export class LeaseManager {
           meta,
         });
       }
-      control = await provider.openControl(ready.lease, lease.capability, {
-        token: ready.controlToken.token,
-        role: "owner",
-      });
-      runtime = new RuntimeSession(control, {
+      runtime = new RuntimeSession(ready.control, {
         humanize: render.humanize,
-        secretVault: this.vaultOf(lease),
+        secretVault: browser.vault,
         principalId,
       });
       await runtime
         .enableDownloads()
         .catch((error: unknown) => log(`lease: downloads not enabled: ${error}`));
       if (profile) await runtime.restoreProfileData(profile.data, profile.metadata.allowedOrigins);
-      if (asked.workspaceId && this.options.artifacts)
-        await mountWorkspace(this.options.artifacts, principalId, asked.workspaceId, runtime);
-      if (lease.isOver) {
-        await discard();
-        return;
-      }
+      if (asked.workspaceId && artifacts)
+        await mountWorkspace(artifacts, principalId, asked.workspaceId, runtime);
+      browser.assertActive();
       lease.owner = this.grants.issue({
         leaseId,
-        generation: ready.lease.generation,
+        generation: browser.generation,
         principalId,
         scope: "owner_bootstrap",
         capability: lease.capability,
-        expiresAtMs: lease.acquired.deadlineMs,
+        expiresAtMs: browser.spec.deadlineMs,
       });
-      lease.running = { lease: ready.lease, receipt: ready.receipt, control, runtime };
+      lease.running = { ...ready, runtime };
     } catch (error) {
       log(`lease: ${leaseId} did not start: ${error}`);
-      await discard();
-      if (lease.isOver) return;
-      lease.failureCode = /expired/i.test(String(error)) ? "lease_expired" : "readiness_failed";
-      lease.starting = undefined;
-      await this.end(lease, "engine_crash").catch((e: unknown) => log(`lease: cleanup failed: ${e}`));
-    } finally {
-      lease.settled.resolve();
+      await runtime?.close().catch((e: unknown) => log(`lease: close failed: ${e}`));
+      if (!lease.isOver)
+        lease.failureCode = error instanceof LeaseExpiredError ? "lease_expired" : "readiness_failed";
     }
   }
 
   // Looking
 
   status(lease: Lease, owner?: Actor): Contracts.LeaseStatus {
-    const { running, retirement, session } = lease;
-    const backend = this.options.backend.status(lease.leaseId)?.state;
-    const isUp = backend === "ready" || backend === "leased";
-    const state = retirement
-      ? "reaped"
-      : lease.isOver
-        ? "revoked"
-        : running
-          ? (backend ?? "ready")
-          : isUp
-            ? "rebinding"
-            : (backend ?? (lease.failureCode ? "reaped" : lease.acquired.state));
-    const { controlTokenHash: _hash, ...ready } = running?.lease ?? ({} as Contracts.ReadyLease);
-    const isOwner = owner?.keyId === lease.keyId && running && !lease.isOver;
+    const { running, retirement, session, browser } = lease;
+    const starting = browser.generation > 1 ? "rebinding" : "allocated";
+    const isOwner = owner?.keyId === lease.keyId && running;
     const grant = isOwner ? this.grants.live(lease.owner?.grantId) : undefined;
     return {
       labels: lease.asked.labels,
       leaseId: lease.leaseId,
-      generation: this.generationOf(lease),
-      state,
-      deadlineMs: lease.acquired.deadlineMs,
-      ready:
-        running && !lease.isOver
-          ? {
-              lease: { ...ready, state: state === "leased" ? "leased" : "ready" },
-              receipt: running.receipt,
-              persona: lease.render.persona,
-              humanize: lease.render.humanize,
-            }
-          : undefined,
+      generation: browser.generation,
+      state: retirement ? "reaped" : lease.isOver ? "revoked" : running ? "leased" : starting,
+      deadlineMs: browser.spec.deadlineMs,
+      ready: running && {
+        lease: running.lease,
+        receipt: running.receipt,
+        persona: lease.render.persona,
+        humanize: lease.render.humanize,
+      },
       owner: grant && this.grants.toWire(grant),
       attachedCapability: grant && session?.capability,
       retirement,
@@ -407,7 +349,7 @@ export class LeaseManager {
         createdAtMs: lease.acquired.acquiredAtMs,
         expiresAtMs: lease.acquired.deadlineMs,
         labels: { ...lease.asked.labels },
-        generation: this.generationOf(lease),
+        generation: lease.browser.generation,
       }));
   }
 
@@ -468,18 +410,6 @@ export class LeaseManager {
     lease?.gateways.delete(grantId);
   }
 
-  /** Leases whose time is up, or whose browser died on its own. */
-  #endWhatIsGone(): void {
-    for (const lease of this.leases.values()) {
-      if (lease.isOver) continue;
-      const known = this.options.backend.status(lease.leaseId);
-      const isExpired = Date.now() > lease.acquired.deadlineMs;
-      if (!isExpired && known?.state !== "reaped") continue;
-      const reason = known?.retirement?.reason ?? (isExpired ? "deadline_expired" : "engine_crash");
-      this.end(lease, reason).catch((error: unknown) => log(`lease: ${lease.leaseId} did not end: ${error}`));
-    }
-  }
-
   /** Ends a lease, once however often it is asked for. Without `isSync` it answers as soon as it is cut off. */
   async end(
     lease: Lease,
@@ -495,11 +425,11 @@ export class LeaseManager {
   }
 
   #startEnding(lease: Lease, reason: Contracts.RetirementReason): Ending {
-    const { provider } = this.options.backend;
-    const { leaseId, running } = lease;
-    const generation = this.generationOf(lease);
+    const { artifacts, audit } = this.options;
+    const { leaseId, running, browser } = lease;
+    const { generation, vault } = browser;
     lease.hasFailedToEnd = false;
-    auditEgress(this.options.audit, lease);
+    auditEgress(audit, lease);
     const isDraining = this.#drained !== undefined;
     const [code, why] = isDraining
       ? ([WS_CLOSE_CODES.SHUTDOWN, "host_draining"] as const)
@@ -512,12 +442,12 @@ export class LeaseManager {
     lease.gateways.clear();
     this.grants.revokeAll(leaseId);
     lease.ops.close();
-    const vault = this.vaultOf(lease);
     vault?.seal();
     const fence = async (): Promise<Contracts.RetirementReceipt> => {
-      await provider.revokeLease?.(leaseId, generation);
       this.#endedEgressBytes += egressBytes(running?.control);
       lease.running = undefined;
+      // What could not be cut off is taken down all the same.
+      await browser.cut().catch((error: unknown) => log(`lease: ${leaseId} was not cut off: ${error}`));
       const now = Date.now();
       return {
         ok: true,
@@ -525,23 +455,18 @@ export class LeaseManager {
         leaseId,
         generation,
         reason,
-        outcome: OUTCOMES[reason] ?? "ok",
+        outcome: reason === "deadline_expired" ? "lease_expired" : "ok",
         revokedAtMs: now,
         reapedAtMs: now,
         idempotentReplay: false,
       };
     };
     const takeDown = async (): Promise<Contracts.RetirementReceipt> => {
-      const { artifacts } = this.options;
       if (running && artifacts)
         await settlesWithin(archiveLease(artifacts, lease, running.runtime), ARCHIVE_MS);
-      vault?.clear();
-      for (const extension of lease.extensions) extension.cleanup();
       await running?.runtime.close().catch((error: unknown) => log(`lease: session close failed: ${error}`));
-      const receipt = await provider.end(leaseId, generation, reason);
-      if (!isConfirmed(receipt)) throw new Error("the browser did not confirm its end");
-      await lease.starting;
-      return this.#retire(lease, receipt);
+      await browser.end(reason);
+      return lease.retiring;
     };
     const fenced = fence();
     const confirmed = this.#track(
@@ -557,11 +482,13 @@ export class LeaseManager {
     return { fenced, confirmed };
   }
 
+  /** Its browser is gone, whoever ended it. */
   async #retire(lease: Lease, receipt: Contracts.RetirementReceipt): Promise<Contracts.RetirementReceipt> {
     const { principalId, keyId, leaseId, failureCode, acquired } = lease;
     const { journal, audit, webhooks } = this.options;
-    const retirement: Contracts.RetirementReceipt = { ...sanitizeRetirementReceipt(receipt), reaping: false };
+    const retirement = { ...sanitizeRetirementReceipt(receipt), ok: true, reaping: false } as const;
     lease.retirement = retirement;
+    for (const extension of lease.extensions) extension.cleanup();
     const isLost = failureCode !== undefined || receipt.reason === "engine_crash";
     const event = isLost ? "lease.lost" : "lease.ended";
     const reason = failureCode ?? receipt.reason;
@@ -598,7 +525,7 @@ export class LeaseManager {
   ): Promise<Contracts.RetirementReceipt> {
     const found = await this.#find(leaseId, actor.principalId);
     const known =
-      found.retirement?.generation ?? (found instanceof Lease ? this.generationOf(found) : undefined);
+      found.retirement?.generation ?? (found instanceof Lease ? found.browser.generation : undefined);
     if (known !== generation) throw staleGeneration();
     if (!(found instanceof Lease))
       return { ...(found.retirement as Contracts.RetirementReceipt), idempotentReplay: true };
@@ -626,18 +553,13 @@ export class LeaseManager {
     );
     const isBackendClosed = await inTime(this.options.backend.close());
     this.#isClosed = true;
-    for (const sweep of this.#sweeps) clearInterval(sweep);
+    clearInterval(this.#sweep);
     this.nodeState = "shutting_down";
     const unreapedCount = this.active.length;
     const timedOut = !(areCreatesDone && areEnded && isBackendClosed);
     return { ok: !timedOut && unreapedCount === 0, timedOut, unreapedCount };
   }
 }
-
-const OUTCOMES: Partial<Record<Contracts.RetirementReason, Contracts.TerminalOutcome>> = {
-  deadline_expired: "lease_expired",
-  egress_violation: "egress_refused",
-};
 
 const endedStatus = (
   leaseId: string,

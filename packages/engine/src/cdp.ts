@@ -55,7 +55,7 @@ const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 export function createPipeTransport(
   writePipe: Writable,
   readPipe: Readable,
-  { maxFrameBytes = MAX_FRAME_BYTES }: { maxFrameBytes?: number } = {},
+  { maxFrameBytes = MAX_FRAME_BYTES, end: ending = "\0" }: { maxFrameBytes?: number; end?: string } = {},
 ): CdpTransport {
   let isClosed = false;
   let onMessage: (payload: string) => void = () => {};
@@ -77,7 +77,7 @@ export function createPipeTransport(
   readPipe.on("data", (data: Buffer | string) => {
     const chunk = Buffer.from(data as Buffer);
     for (let from = 0; from < chunk.length && !isClosed; ) {
-      const end = chunk.indexOf(0, from);
+      const end = chunk.indexOf(ending, from);
       const part = chunk.subarray(from, end === -1 ? undefined : end);
       size += part.length;
       if (size > maxFrameBytes) return close(new Error(`Frame exceeded ${maxFrameBytes} bytes`));
@@ -94,7 +94,7 @@ export function createPipeTransport(
   return {
     send(payload) {
       if (isClosed) throw new CdpConnectionClosedError("pipe_closed", "CDP pipe transport is closed");
-      writePipe.write(`${payload}\0`);
+      writePipe.write(payload + ending);
     },
     onMessage(handler) {
       onMessage = handler;

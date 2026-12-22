@@ -1,10 +1,8 @@
-import type { EgressPolicy, ResourceType, UpstreamProxyConfig } from "./egress-policy.ts";
-import { BelljarError } from "./errors.ts";
-import type { RenderProfile, SessionStealthOptions } from "./render-profile.ts";
+import type { ResourceType } from "./egress-policy.ts";
 
 export { type EgressPolicy, narrowEgressPolicy } from "./egress-policy.ts";
 
-export type LeaseState = "pending" | "allocated" | "rebinding" | "ready" | "leased" | "revoked" | "reaped";
+export type LeaseState = "pending" | "allocated" | "rebinding" | "leased" | "revoked" | "reaped";
 
 export type TerminalOutcome =
   | "ok"
@@ -18,57 +16,20 @@ export type TerminalOutcome =
   | "source_partial"
   | "not_authorized";
 
-export type IsolationClass = "process_single_use" | "context_same_principal" | "microvm_single_use";
+export type IsolationClass = "process_single_use" | "microvm_single_use";
 
-export type BootMode = "warm_pool" | "cold_spawn" | "same_principal_reuse";
+export type BootMode = "warm_pool" | "cold_spawn";
 
 export type ControlCapability = "read" | "interact" | "full";
 
 export type ControlRole = "owner" | "observer";
 
-export interface ScopedControlToken {
-  readonly tokenId: string;
-  readonly leaseId: string;
-  readonly generation: number;
-  readonly principalId: string;
-  readonly role: ControlRole;
-  readonly capability: ControlCapability;
-  readonly token: string;
-  readonly tokenHash: string;
-  readonly issuedAtMs: number;
-  readonly expiresAtMs: number;
-}
-
-export interface ControlAttachOptions {
-  token?: string;
-  role?: ControlRole;
-}
-
-export interface IssueControlTokenOptions {
-  role: ControlRole;
-  capability?: ControlCapability;
-  ttlMs?: number;
-}
-
 export type RetirementReason =
   | "completed"
   | "client_ended"
   | "deadline_expired"
-  | "egress_violation"
   | "engine_crash"
   | "pool_shutdown";
-
-export interface SessionSpec extends SessionStealthOptions {
-  principalId: string;
-  engineDigest: string;
-  renderProfile: RenderProfile;
-  egressPolicy: EgressPolicy;
-  upstreamProxy?: UpstreamProxyConfig;
-  deadlineMs: number;
-  reusePrincipalSlot?: boolean;
-  /** Pre-validated immutable local directories of confined MV3 extensions staged for this lease (local/host-only). */
-  stagedExtensionDirs?: readonly string[];
-}
 
 export interface PendingLease {
   ok: true;
@@ -76,20 +37,10 @@ export interface PendingLease {
   requestId: string;
   principalId: string;
   generation: number;
-  state: "pending" | "allocated";
+  state: "pending";
   acquiredAtMs: number;
   deadlineMs: number;
 }
-
-export interface CapacityRefused {
-  ok: false;
-  outcome: "capacity_refused";
-  requestId: string;
-  reason: string;
-  retryAfterMs?: number;
-}
-
-export type AcquireResult = PendingLease | CapacityRefused;
 
 export interface ReadinessPhases {
   queueMs: number;
@@ -115,17 +66,10 @@ export interface ReadyLease {
   requestId: string;
   principalId: string;
   generation: number;
-  state: "ready" | "leased";
+  state: "leased";
   acquiredAtMs: number;
   readyAtMs: number;
   deadlineMs: number;
-  controlTokenHash: string;
-}
-
-export interface ReadyResult {
-  lease: ReadyLease;
-  receipt: ReadinessReceipt;
-  controlToken: ScopedControlToken;
 }
 
 export interface ActionReceipt {
@@ -225,35 +169,4 @@ export interface FrameTargetInfo {
   parentFrameIndex?: number;
   /** The `<iframe>` border box in its parent frame's viewport coordinates, when it could be measured. */
   ownerRect?: { x: number; y: number; width: number; height: number };
-}
-
-export class UnconfirmedProcessExitError extends BelljarError {
-  readonly code = "UNCONFIRMED_PROCESS_EXIT";
-  readonly pid: number;
-  readonly component: string;
-
-  constructor(component: string, pid: number, detail?: string) {
-    super(detail ?? `${component} process (pid=${pid}) did not confirm exit after SIGTERM/SIGKILL`);
-    this.name = "UnconfirmedProcessExitError";
-    this.pid = pid;
-    this.component = component;
-  }
-}
-
-export class IncompleteCloseError extends BelljarError {
-  readonly code = "INCOMPLETE_CLOSE";
-  readonly component: string;
-  readonly causes: readonly unknown[];
-
-  constructor(component: string, causes: readonly unknown[], detail?: string) {
-    super(
-      detail ??
-        `${component} close() failed to confirm teardown of ${causes.length} resource(s): ${causes
-          .map((c) => (c instanceof Error ? c.message : String(c)))
-          .join("; ")}`,
-    );
-    this.name = "IncompleteCloseError";
-    this.component = component;
-    this.causes = causes;
-  }
 }

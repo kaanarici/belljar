@@ -7,7 +7,7 @@ import { debuglog } from "node:util";
 import {
   type ChromeBinaryInfo,
   DEFAULT_CHROME_VERSION_TIMEOUT_MS,
-  inspectChromeBinaryAsync,
+  inspectChromeBinary,
 } from "@belljar/engine";
 import { type BelljarBrowser, type BrowserSession, createBrowser, EgressRefusedError } from "@belljar/sdk";
 import { resolveRuntimeDir } from "./browse-state.ts";
@@ -248,7 +248,7 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
     const binaryStart = performance.now();
     try {
       const versionTimeoutMs = phaseTimeoutMs(DEFAULT_CHROME_VERSION_TIMEOUT_MS, 200);
-      chromeInfo = await inspectChromeBinaryAsync(undefined, { versionTimeoutMs });
+      chromeInfo = inspectChromeBinary(undefined, { versionTimeoutMs });
       const flavor = chromeFlavorWarning(chromeInfo.executablePath);
       if (flavor) warnings.push(flavor);
       const isFullSha256 = /^sha256:[0-9a-f]{64}$/.test(chromeInfo.digest);

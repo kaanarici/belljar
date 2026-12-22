@@ -93,25 +93,17 @@ describe("a visitor's state", () => {
 
   async function open(): Promise<RuntimeSession> {
     const deadlineMs = Date.now() + 60_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "visitor",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new" },
-        egressPolicy: { allowLoopbackOrigins: [origin] },
-        deadlineMs,
-      },
-      `visitor-${ends.length}`,
+    const pending = provider.acquire({
+      principalId: "visitor",
+      renderProfile: { mode: "headless-new" },
+      egressPolicy: { allowLoopbackOrigins: [origin] },
       deadlineMs,
-    );
-    if (!pending.ok) throw new Error("no browser");
-    const { lease, controlToken } = await provider.ready(pending);
-    const session = new RuntimeSession(
-      await provider.openControl(lease, "full", { token: controlToken.token }),
-    );
+    });
+    const { control } = await pending.ready;
+    const session = new RuntimeSession(control);
     ends.push(async () => {
       await session.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     });
     return session;
   }

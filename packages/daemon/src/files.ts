@@ -69,12 +69,13 @@ export async function mountWorkspace(
 }
 
 /** Stored extensions, checked again and unpacked. One request at a time: an archive unpacks in memory. */
-export const stageExtensions = (
+export async function stageExtensions(
   store: ArtifactStore,
   principalId: string,
   extensionIds: readonly string[],
-): Promise<StagedExtension[]> =>
-  inTurn("stage extensions", async () => {
+): Promise<StagedExtension[]> {
+  if (!extensionIds.length) return [];
+  return inTurn("stage extensions", async () => {
     const staged: StagedExtension[] = [];
     try {
       for (const id of extensionIds) {
@@ -88,6 +89,7 @@ export const stageExtensions = (
       throw extensionRefusal(error);
     }
   });
+}
 
 export const traceSummary = (lease: Lease, { summary }: FinishedTrace): LeaseTraceSummary => ({
   ...summary,

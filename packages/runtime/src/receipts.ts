@@ -103,7 +103,13 @@ export function prepareReceiptEvidence(facts: ReceiptFacts): Contracts.PreparedR
   const { leaseId, generation, principalId, engineVersion, engineDigest, sourceUrl, recording } = facts;
   const networkReceipts = facts.networkReceipts.map(
     ({ method, url, resourceType, status, allowed, blockedReason, bytesReceived }) => ({
-      ...{ method, url: urlOf(url), resourceType, status, allowed, blockedReason, bytesReceived },
+      method,
+      url: urlOf(url),
+      resourceType,
+      status,
+      allowed,
+      blockedReason,
+      bytesReceived,
     }),
   );
   const isDocument = ({ resourceType, status }: Contracts.ReceiptNetworkEntry) =>
@@ -111,8 +117,15 @@ export function prepareReceiptEvidence(facts: ReceiptFacts): Contracts.PreparedR
   const documentStatus = facts.documentStatus ?? networkReceipts.findLast(isDocument)?.status;
   const { recordingId = "", frameCount = 0, totalBytes = 0, manifestSha256 = "" } = recording ?? {};
   return {
-    ...{ schemaVersion: "1.0", redactionVersion: "1.0" },
-    ...{ leaseId, generation, principalId, engineVersion, engineDigest, documentStatus, networkReceipts },
+    schemaVersion: "1.0",
+    redactionVersion: "1.0",
+    leaseId,
+    generation,
+    principalId,
+    engineVersion,
+    engineDigest,
+    documentStatus,
+    networkReceipts,
     ...judge({ ...facts, documentStatus, networkReceipts }),
     sourceUrl: urlOf(sourceUrl),
     finalOrigin: URL.parse(sourceUrl)?.origin ?? "",
@@ -145,7 +158,10 @@ export function signPreparedReceiptEvidence(
   });
   const payload: Contracts.EvidenceReceiptPayload = {
     ...prepared,
-    ...{ receiptId: randomUUID(), issuedAt: new Date().toISOString(), manifestDigest, records },
+    receiptId: randomUUID(),
+    issuedAt: new Date().toISOString(),
+    manifestDigest,
+    records,
     redactedFields: [...left].sort(),
     recordsManifestSha256: hashOf(records),
   };

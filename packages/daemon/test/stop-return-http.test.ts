@@ -31,14 +31,7 @@ test("after stop, /live/return is refused and only resume --reviewed continues",
     nodeId: "node-stop",
     hostname: "127.0.0.1",
     port: 0,
-    backend: {
-      provider,
-      status: (id: string) => provider.getLeaseStatus(id),
-      capacity: () => provider.getCapacity("node-stop", "boot-stop"),
-      stopRefill: () => provider.stopRefill(),
-      evictRetired: (older?: number, max?: number) => provider.evictRetiredLeases(older, max),
-      close: () => provider.close(),
-    },
+    backend: provider,
     apiKeys: [{ keyId: "k", key: apiKey, principalId: "p", allowLoopbackOrigins: [fixtureOrigin] }],
   });
   try {

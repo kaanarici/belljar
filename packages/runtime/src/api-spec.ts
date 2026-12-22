@@ -159,7 +159,10 @@ export async function replayApiEndpoint<T = unknown>(
     Object.entries(reply.headers).map(([name, value = ""]) => [name, [value].flat().join(", ")]),
   );
   return {
-    ...{ url, status, ok: status >= 200 && status < 300, headers },
+    url,
+    status,
+    ok: status >= 200 && status < 300,
+    headers,
     body: (headers["content-type"]?.includes("json") ? JSON.parse(text) : text) as T,
     durationMs: Math.round(performance.now() - startedAtMs),
   };

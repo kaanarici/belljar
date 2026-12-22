@@ -107,23 +107,17 @@ describe("network-proven actions", () => {
 
     provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     const deadline = Date.now() + 60_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "proven-actions",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [app.origin, tracker.origin] },
-        deadlineMs: deadline,
-      },
-      "req-proven-actions",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    session = new RuntimeSession(await provider.openControl(lease, "full", { token: controlToken.token }));
+    const pending = provider.acquire({
+      principalId: "proven-actions",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy: { allowLoopbackOrigins: [app.origin, tracker.origin] },
+      deadlineMs: deadline,
+    });
+    const { control } = await pending.ready;
+    session = new RuntimeSession(control);
     end = async () => {
       await session.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     };
   });
 

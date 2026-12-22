@@ -118,28 +118,19 @@ describe("compileTrace", () => {
 
   async function withSession<T>(run: (session: RuntimeSession) => Promise<T>): Promise<T> {
     const deadline = Date.now() + 30_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "trace-compiler",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy,
-        deadlineMs: deadline,
-      },
-      `req-${crypto.randomUUID()}`,
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    const session = new RuntimeSession(
-      await provider.openControl(lease, "full", { token: controlToken.token }),
-      { secretVault: vault, principalId: "trace-compiler" },
-    );
+    const pending = provider.acquire({
+      principalId: "trace-compiler",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy,
+      deadlineMs: deadline,
+    });
+    const { control } = await pending.ready;
+    const session = new RuntimeSession(control, { secretVault: vault, principalId: "trace-compiler" });
     try {
       return await run(session);
     } finally {
       await session.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     }
   }
 

@@ -50,7 +50,7 @@ function attach(
   const reply = {
     grant: manager.grants.toWire(lease.session),
     meta: lease.ops.meta(running.runtime),
-    secretsSupported: manager.vaultOf(lease) !== undefined,
+    secretsSupported: lease.browser.vault !== undefined,
   };
   return { status: 200, reply };
 }
@@ -151,7 +151,7 @@ export function handleControl(
 ): Reply {
   const { leaseId, principalId, grantId: credentialId } = by;
   const { managed: lease, runtime } = manager.running(leaseId, by);
-  if (generation !== manager.generationOf(lease)) throw staleGeneration();
+  if (generation !== lease.browser.generation) throw staleGeneration();
   const record = (event: "auth.grant_issued" | "auth.grant_revoked", grant: Partial<Grant>) => {
     const meta = { scope: grant.scope, capability: grant.capability };
     const { grantId: resourceId } = grant;

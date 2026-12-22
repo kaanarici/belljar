@@ -23,7 +23,11 @@ describe("BelljarError", () => {
       ],
       [new TabError("tab_not_found"), "TabError", "TAB_ERROR"],
       [new SecretVaultError("unknown_secret", "x"), "SecretVaultError", "unknown_secret"],
-      [new ControlAuthError("token_expired", "lease-1"), "ControlAuthError", "CONTROL_AUTH_FAILED"],
+      [
+        new ControlAuthError("capability_exceeded", "lease-1", "x"),
+        "ControlAuthError",
+        "CONTROL_AUTH_FAILED",
+      ],
       [
         new ActionUnknownAfterDispatchError("click", "a1", "pipe"),
         "ActionUnknownAfterDispatchError",
@@ -36,7 +40,7 @@ describe("BelljarError", () => {
         "UnconfirmedProcessExitError",
         "UNCONFIRMED_PROCESS_EXIT",
       ],
-      [new IncompleteCloseError("pool", []), "IncompleteCloseError", "INCOMPLETE_CLOSE"],
+      [new IncompleteCloseError([]), "IncompleteCloseError", "INCOMPLETE_CLOSE"],
     ];
     for (const [error, name, code] of cases) {
       expect(error).toBeInstanceOf(BelljarError);

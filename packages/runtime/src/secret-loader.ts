@@ -12,13 +12,6 @@ import {
   SecretVaultError,
 } from "@belljar/contracts";
 
-/** One secret of a manifest: its value, or the environment variable that holds it. */
-export type SecretManifestEntry = Omit<SecretScopeOptions, "principalId"> & {
-  readonly name: string;
-  readonly value?: string;
-  readonly env?: string;
-};
-
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const manifest = object<{ secrets: Record<string, unknown>[] }>(
   { secrets: list(record, MAX_SECRETS_PER_LEASE) },

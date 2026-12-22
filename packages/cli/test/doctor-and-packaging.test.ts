@@ -5,9 +5,8 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  ChromeBinaryProbeError,
+  type ChromeBinaryProbeError,
   inspectChromeBinary,
-  inspectChromeBinaryAsync,
   isProcessAlive,
   isProcessGroupAlive,
   signalProcessGroup,
@@ -85,78 +84,39 @@ describe("packaging self-exec and embedded assets", () => {
 });
 
 describe("engine version probe and whole-group process reap", () => {
-  test("inspectChromeBinaryAsync fails closed on missing, corrupt, crashing, and hanging binaries and reaps hang descendants", async () => {
+  test("a Chrome that is missing, broken, crashing or hanging is named, and leaves no process behind", () => {
     const dir = mkdtempSync(join(tmpdir(), "belljar-probe-"));
+    const inspect = (name: string, content?: string, mode = 0o755) => {
+      const path = join(dir, name);
+      if (content !== undefined) writeFileSync(path, content, { mode });
+      try {
+        return inspectChromeBinary(path, { versionTimeoutMs: 400 }).version;
+      } catch (error) {
+        const { reason, message } = error as ChromeBinaryProbeError;
+        return `${reason}: ${message}`;
+      }
+    };
     try {
-      await expect(inspectChromeBinaryAsync(join(dir, "missing-chrome"))).rejects.toMatchObject({
-        reason: "chrome_missing",
-      });
+      expect(inspect("missing")).toStartWith("chrome_missing");
+      expect(inspect("not-executable", "not a chrome binary\n", 0o644)).toStartWith("chrome_corrupt");
+      expect(inspect("no-program", "\0not-a-valid-mach-o-or-elf\n")).toStartWith("chrome_corrupt");
+      expect(inspect("no-version", "#!/bin/sh\necho 'not-a-version'\n")).toStartWith("chrome_corrupt");
+      const crash = inspect("crash", "#!/bin/sh\necho 'fatal: boom' >&2\nexit 1\n");
+      expect(crash).toStartWith("chrome_version_failed");
+      expect(crash).toContain("fatal: boom");
 
-      const corrupt = join(dir, "corrupt-chrome");
-      writeFileSync(corrupt, "not a chrome binary\n", { mode: 0o644 });
-      await expect(inspectChromeBinaryAsync(corrupt)).rejects.toMatchObject({
-        reason: "chrome_corrupt",
-      });
-
-      const corruptExec = join(dir, "corrupt-exec");
-      writeFileSync(corruptExec, "\0not-a-valid-mach-o-or-elf\n", { mode: 0o755 });
-      await expect(inspectChromeBinaryAsync(corruptExec)).rejects.toMatchObject({
-        reason: "chrome_corrupt",
-      });
-
-      const badVer = join(dir, "badver.sh");
-      writeFileSync(badVer, "#!/bin/sh\necho 'not-a-version'\n", { mode: 0o755 });
-      await expect(inspectChromeBinaryAsync(badVer)).rejects.toMatchObject({
-        reason: "chrome_corrupt",
-      });
-
-      const crash = join(dir, "crash.sh");
-      writeFileSync(crash, "#!/bin/sh\necho 'fatal: boom' >&2\nexit 1\n", { mode: 0o755 });
-      let crashErr: unknown;
-      try {
-        await inspectChromeBinaryAsync(crash);
-      } catch (e) {
-        crashErr = e;
-      }
-      expect(crashErr).toBeInstanceOf(ChromeBinaryProbeError);
-      expect((crashErr as ChromeBinaryProbeError).reason).toBe("chrome_version_failed");
-      expect((crashErr as Error).message).toContain("fatal: boom");
-
-      const asyncChildPidFile = join(dir, "async-child.pid");
-      const hang = join(dir, "hang.sh");
-      writeFileSync(hang, `#!/bin/sh\nsleep 30 &\necho $! > "${asyncChildPidFile}"\nwait\n`, {
-        mode: 0o755,
-      });
-      const t0 = performance.now();
-      await expect(inspectChromeBinaryAsync(hang, { versionTimeoutMs: 400 })).rejects.toMatchObject({
-        reason: "chrome_version_timeout",
-      });
-      expect(performance.now() - t0).toBeLessThan(1_800);
-      await new Promise((r) => setTimeout(r, 80));
-      const asyncChildPid = Number(readFileSync(asyncChildPidFile, "utf8").trim());
-      expect(asyncChildPid).toBeGreaterThan(0);
-      try {
-        expect(isProcessAlive(asyncChildPid)).toBe(false);
-      } finally {
-        if (isProcessAlive(asyncChildPid)) process.kill(asyncChildPid, "SIGKILL");
-      }
-
-      const syncChildPidFile = join(dir, "sync-child.pid");
-      const syncHang = join(dir, "sync-hang.sh");
-      writeFileSync(syncHang, `#!/bin/sh\nsleep 30 &\necho $! > "${syncChildPidFile}"\nwait\n`, {
-        mode: 0o755,
-      });
-      const t1 = performance.now();
-      expect(() => inspectChromeBinary(syncHang, { versionTimeoutMs: 400 })).toThrow(ChromeBinaryProbeError);
-      expect(performance.now() - t1).toBeLessThan(2_000);
-      await new Promise((r) => setTimeout(r, 80));
-      const syncChildPid = Number(readFileSync(syncChildPidFile, "utf8").trim());
-      expect(syncChildPid).toBeGreaterThan(0);
-      try {
-        expect(isProcessAlive(syncChildPid)).toBe(false);
-      } finally {
-        if (isProcessAlive(syncChildPid)) process.kill(syncChildPid, "SIGKILL");
-      }
+      const childPid = join(dir, "child.pid");
+      const startedAt = performance.now();
+      expect(inspect("hang", `#!/bin/sh\nsleep 30 &\necho $! > "${childPid}"\nwait\n`)).toStartWith(
+        "chrome_version_timeout",
+      );
+      expect(performance.now() - startedAt).toBeLessThan(1_800);
+      const pid = Number(readFileSync(childPid, "utf8"));
+      expect(pid).toBeGreaterThan(0);
+      Bun.sleepSync(80);
+      const isLeft = isProcessAlive(pid);
+      if (isLeft) process.kill(pid, "SIGKILL");
+      expect(isLeft).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

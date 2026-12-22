@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // One gateway on this machine's loopback, for a driver and a session in the same process.
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   constantTimeEqualUtf8,
-  generateScopedTokenSecret,
   HttpError,
   jsonReply,
   matchCdpDiscoveryPath,
@@ -26,7 +25,7 @@ export function serveCdp(gateway: CdpGateway, leaseId: string): CdpEndpoint {
       "openCdpEndpoint() needs the Bun runtime, whose server can speak WebSocket. From Node.js, start `belljar daemon` " +
         "and connect Playwright or Puppeteer to the session's remote /cdp endpoint with connectOverCDP.",
     );
-  const { token } = generateScopedTokenSecret("control");
+  const token = `pbct_${randomBytes(32).toString("base64url")}`;
   const path = `/cdp/${leaseId}`;
   const answer = async (req: Request, url: URL, upgrade: () => boolean, requestId: string) => {
     const bearer = /^Bearer (.+)$/i.exec(req.headers.get("authorization") ?? "")?.[1];

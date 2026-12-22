@@ -1,187 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // A daemon whose browsers are made up, and a caller for its HTTP API.
 import { randomUUID } from "node:crypto";
-import {
-  type ControlCapability,
-  formatGenerationEtag,
-  type LeaseStatus,
-  type RetirementReceipt,
-} from "@belljar/contracts";
-import { type QuietBrowserControl, SecretVault } from "@belljar/engine";
-import { FakeChrome } from "../../engine/test/fake-chrome.ts";
-import { type DaemonBackend, type DaemonOptions, type DaemonServer, startDaemon } from "../src/index.ts";
+import { formatGenerationEtag } from "@belljar/contracts";
+import { FakeBrowsers } from "../../engine/test/fake-browsers.ts";
+import { type DaemonOptions, type DaemonServer, startDaemon } from "../src/index.ts";
+
+export { FakeBrowsers };
 
 export const KEY = "belljar_sk_tenant_a_0123456789";
 export const OTHER_KEY = "belljar_sk_tenant_b_0123456789";
-
-interface FakeLease {
-  readonly principalId: string;
-  readonly deadlineMs: number;
-  state: LeaseStatus["state"];
-  retirement?: RetirementReceipt;
-}
-
-/** Browsers that do what a test tells them to. */
-export class FakeBrowsers {
-  readonly leases = new Map<string, FakeLease>();
-  slots = 8;
-  /** Of a lease whose browser is ready. */
-  generation = 2;
-  /** What a full host tells callers to wait. */
-  retryAfterMs = 2_000;
-  /** Awaited before each step, so a test can hold it up or make it fail. */
-  readonly before = {
-    acquire: async () => {},
-    ready: async () => {},
-    fence: async () => {},
-    end: async () => {},
-    close: async () => {},
-    evaluate: async (_expression: string): Promise<unknown> => null,
-    guards: async () => {},
-  };
-  readonly calls = { acquire: 0, end: 0 };
-  readonly vaults = new Map<string, SecretVault>();
-
-  get active(): number {
-    return [...this.leases.values()].filter(({ state }) => state !== "reaped").length;
-  }
-
-  readonly backend: DaemonBackend = {
-    provider: {
-      acquire: async (spec, requestId, deadlineMs) => {
-        this.calls.acquire += 1;
-        await this.before.acquire();
-        if (this.active >= this.slots)
-          return {
-            ok: false,
-            outcome: "capacity_refused",
-            requestId,
-            reason: "max_active_slots_reached",
-            retryAfterMs: this.retryAfterMs,
-          };
-        const leaseId = randomUUID();
-        const { principalId } = spec;
-        this.leases.set(leaseId, { principalId, deadlineMs, state: "pending" });
-        this.vaults.set(leaseId, new SecretVault());
-        const acquiredAtMs = Date.now();
-        return {
-          ok: true,
-          leaseId,
-          requestId,
-          principalId,
-          generation: 1,
-          state: "pending",
-          acquiredAtMs,
-          deadlineMs,
-        };
-      },
-      ready: async (pending) => {
-        await this.before.ready();
-        const { leaseId, principalId, deadlineMs } = pending;
-        this.#set(leaseId, "ready");
-        const now = Date.now();
-        const { generation } = this;
-        const shared = { leaseId, principalId, generation };
-        return {
-          lease: { ...pending, generation, state: "ready", readyAtMs: now, controlTokenHash: "hash" },
-          receipt: {
-            leaseId,
-            generation,
-            bootMode: "warm_pool",
-            isolationClass: "process_single_use",
-            engineVersion: "1",
-            engineDigest: "digest",
-            reboundAtMs: now,
-            phases: { queueMs: 0, allocateMs: 0, rebindMs: 0, contextMs: 0, totalReadyMs: 0 },
-          },
-          controlToken: {
-            ...shared,
-            tokenId: "t",
-            role: "owner",
-            capability: "full",
-            token: "t",
-            tokenHash: "hash",
-            issuedAtMs: now,
-            expiresAtMs: deadlineMs,
-          },
-        };
-      },
-      openControl: async (lease, capability) => this.#control(lease.leaseId, capability),
-      revokeLease: async (leaseId) => {
-        await this.before.fence();
-        this.#set(leaseId, "revoked");
-      },
-      end: async (leaseId, generation, reason) => {
-        this.calls.end += 1;
-        const known = this.leases.get(leaseId)?.retirement;
-        if (known) return { ...known, idempotentReplay: true };
-        await this.before.end();
-        return this.finish(leaseId, reason, generation);
-      },
-    },
-    status: (leaseId) => {
-      const lease = this.leases.get(leaseId);
-      return lease && { leaseId, generation: lease.state === "pending" ? 1 : this.generation, ...lease };
-    },
-    capacity: () => ({
-      nodeId: "fake",
-      bootId: "fake",
-      sampledAtMs: Date.now(),
-      state: "accepting",
-      engineDigest: "digest",
-      isolation: "process_single_use",
-      renderModes: ["headless-new"],
-      warmSlots: 0,
-      activeSlots: this.active,
-      maxActiveSlots: this.slots,
-      freeMemoryMiB: 1,
-      freeCores: 1,
-      coldCost: { memoryMiB: 1, cores: 1 },
-      warmPromotionCost: { memoryMiB: 1, cores: 1 },
-    }),
-    stopRefill: () => {},
-    getLeaseSecretVault: (leaseId) => this.vaults.get(leaseId),
-    close: () => this.before.close(),
-  };
-
-  #set(leaseId: string, state: LeaseStatus["state"]): void {
-    const lease = this.leases.get(leaseId);
-    if (lease && lease.state !== "reaped") lease.state = state;
-  }
-
-  /** The browser is gone, because it was told to or on its own. */
-  finish(
-    leaseId: string,
-    reason: RetirementReceipt["reason"],
-    generation = this.generation,
-  ): RetirementReceipt {
-    const lease = this.leases.get(leaseId);
-    if (!lease) throw new Error("no such lease");
-    const now = Date.now();
-    const times = { revokedAtMs: now, reapedAtMs: now, idempotentReplay: false };
-    lease.state = "reaped";
-    lease.retirement = { ok: true, leaseId, generation, reason, outcome: "ok", ...times };
-    return lease.retirement;
-  }
-
-  /** The real control of a Chrome that has one empty page. */
-  #control(leaseId: string, capability: ControlCapability): Promise<QuietBrowserControl> {
-    const { principalId = "", deadlineMs = 0 } = this.leases.get(leaseId) ?? {};
-    const guards = async () => {
-      await this.before.guards();
-      return {};
-    };
-    const chrome = new FakeChrome({ "Fetch.enable": guards });
-    chrome.page = (op, args) => {
-      if (op) return {};
-      const [, selector] = /^document\.querySelector\("(.+)"\)\?\.textContent/.exec(String(args)) ?? [];
-      return selector ? `text of ${selector}` : this.before.evaluate(String(args));
-    };
-    const secretVault = this.vaults.get(leaseId);
-    const { generation } = this;
-    return chrome.control({ leaseId, principalId, generation, capability, deadlineMs, secretVault });
-  }
-}
 
 export interface Answer {
   readonly status: number;
@@ -230,7 +57,7 @@ export class Daemon {
       ],
       capacityReaderKeys: ["capacity-key"],
       adminTokens: ["admin-token"],
-      backend: this.browsers.backend,
+      backend: this.browsers,
       ...options,
     });
   }

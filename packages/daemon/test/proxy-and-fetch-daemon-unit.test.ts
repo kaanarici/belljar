@@ -21,12 +21,11 @@ import {
   localArtifacts,
   type RemoteFetchReply,
   type RotateProxyReply,
-  StaleGenerationError,
   type UpstreamProxyConfig,
 } from "@belljar/contracts";
 import { HostEgressBroker } from "@belljar/engine";
 import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
-import { type DaemonBackend, parseDaemonOptions, runDaemonMain, startDaemon } from "../src/index.ts";
+import { parseDaemonOptions, runDaemonMain, startDaemon } from "../src/index.ts";
 import { artifactProfiles } from "../src/profiles.ts";
 import { checkedProxyHosts } from "../src/proxies.ts";
 import { FakeBrowsers } from "./harness.ts";
@@ -112,20 +111,13 @@ function startConnectProxy() {
 }
 
 /** Made-up browsers whose rotation drives a real HostEgressBroker. */
-function syntheticBackend(
-  broker: HostEgressBroker,
-  rotations: (UpstreamProxyConfig | null)[],
-): DaemonBackend {
+function syntheticBackend(broker: HostEgressBroker, rotations: (UpstreamProxyConfig | null)[]) {
   const browsers = new FakeBrowsers();
-  browsers.generation = 1;
-  return {
-    ...browsers.backend,
-    rotateLeaseProxy(leaseId, generation, next, options) {
-      if (generation !== 1) throw new StaleGenerationError(leaseId, generation, 1);
-      rotations.push(next);
-      return broker.rotateProxy(next, options);
-    },
+  browsers.rotateProxy = (next, options) => {
+    rotations.push(next);
+    return broker.rotateProxy(next, options);
   };
+  return browsers;
 }
 
 const call = (origin: string, path: string, token: string | undefined, init: RequestInit = {}) =>
@@ -235,7 +227,7 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const rotate = (origin: string, lease: { id: string }, token: string | undefined, body: unknown, gen = 1) =>
+  const rotate = (origin: string, lease: { id: string }, token: string | undefined, body: unknown, gen = 2) =>
     call(origin, HTTP_V1_ROUTES.leaseProxy(lease.id), token, {
       method: "POST",
       headers: { "content-type": "application/json", "if-match": formatGenerationEtag(gen) },

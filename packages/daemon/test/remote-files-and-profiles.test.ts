@@ -224,34 +224,20 @@ describe("remote lease files and encrypted profiles", () => {
   const profileArtifacts = localArtifacts(profileDir);
   afterAll(() => rmSync(profileDir, { recursive: true, force: true }));
   const startNode = (encryptionKey?: Uint8Array, onControl?: (control: QuietBrowserControl) => void) => {
-    const local = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 2 });
-    const provider = onControl
-      ? new Proxy(local, {
-          get(target, key) {
-            if (key === "openControl") {
-              return async (...args: Parameters<LocalLeaseProvider["openControl"]>) => {
-                const control = await target.openControl(...args);
-                onControl(control);
-                return control;
-              };
-            }
-            const value = Reflect.get(target, key, target);
-            return typeof value === "function" ? value.bind(target) : value;
-          },
-        })
-      : local;
+    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 2 });
+    if (onControl) {
+      const acquire = provider.acquire.bind(provider);
+      provider.acquire = (...args) => {
+        const lease = acquire(...args);
+        lease.ready.then(({ control }) => onControl(control));
+        return lease;
+      };
+    }
     return startDaemon({
       nodeId: "node-files",
       hostname: "127.0.0.1",
       port: 0,
-      backend: {
-        provider,
-        status: (id: string) => provider.getLeaseStatus(id),
-        capacity: () => provider.getCapacity("node-files", "boot-files"),
-        stopRefill: () => provider.stopRefill(),
-        evictRetired: (older?: number, max?: number) => provider.evictRetiredLeases(older, max),
-        close: () => provider.close(),
-      },
+      backend: provider,
       apiKeys: [
         {
           keyId: "key-a",
