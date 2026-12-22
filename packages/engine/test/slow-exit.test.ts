@@ -4,7 +4,8 @@ import { existsSync } from "node:fs";
 import { launchChromeProcess } from "../src/chrome.ts";
 
 test("a Chrome that takes two seconds to die is still confirmed gone", async () => {
-  const chrome = await launchChromeProcess({
+  const chrome = launchChromeProcess({
+    proxyPort: 9,
     renderProfile: { mode: "headless-new", viewport: { width: 800, height: 600 } },
   });
   const kill = process.kill.bind(process);
