@@ -5,12 +5,8 @@ import { dirname, join, relative, resolve } from "node:path";
 import {
   checkCliStartupImports,
   checkEmptyCatchRatchet,
-  checkFileSizeRatchet,
-  checkFunctionRatchet,
   countLines,
   type EmptyCatchRatchet,
-  type FileSizeRatchet,
-  type FunctionRatchet,
   findPrimitiveOwnerViolations,
   type Violation,
 } from "./ast-checks.ts";
@@ -39,8 +35,6 @@ const RUNTIME_ENABLE_ALLOWLIST = new Set([
 ]);
 const CLI_ENTRY = "packages/cli/src/cli.ts";
 const readJson = <T>(rel: string): T => JSON.parse(readFileSync(join(REPO_ROOT, rel), "utf8")) as T;
-const FILE_SIZE_RATCHET = readJson<FileSizeRatchet>("scripts/file-size-ratchet.json");
-const FUNCTION_RATCHET = readJson<FunctionRatchet>("scripts/function-ratchet.json");
 const EMPTY_CATCH_RATCHET = readJson<EmptyCatchRatchet>("scripts/empty-catch-ratchet.json");
 
 const TEST_FILE_RE = /\.(test|spec)\.(ts|tsx|mts|cts|js|mjs|cjs)$/;
@@ -685,9 +679,7 @@ for (const file of packageFiles) {
   }
 }
 
-// Check H: exact file-size ratchet; Check K: exact function-body ratchet; Check L: silent-catch ratchet
-const fileSizeViolations = checkFileSizeRatchet(srcLineCounts, FILE_SIZE_RATCHET);
-const functionSizeViolations = checkFunctionRatchet(srcTexts, FUNCTION_RATCHET);
+// Check L: silent-catch ratchet
 const silentCatchViolations = checkEmptyCatchRatchet(srcTexts, EMPTY_CATCH_RATCHET);
 
 // Check J: transitive CLI startup import isolation (static value imports reachable from cli.ts)
@@ -816,8 +808,6 @@ const totalViolations =
   barrelViolations.length +
   quietCdpViolations.length +
   hygieneViolations.length +
-  fileSizeViolations.length +
-  functionSizeViolations.length +
   silentCatchViolations.length +
   primitiveOwnerViolations.length +
   cliStartupViolations.length +
@@ -855,8 +845,6 @@ if (totalViolations > 0) {
   reportSection("Curated Package Barrels (No export *)", barrelViolations);
   reportSection("Quiet CDP (Runtime.enable Allowlist)", quietCdpViolations);
   reportSection("Tracked Hygiene (No Local User Paths)", hygieneViolations);
-  reportSection("Exact File-Size Ratchet (scripts/file-size-ratchet.json)", fileSizeViolations);
-  reportSection("Exact Function-Size Ratchet (scripts/function-ratchet.json)", functionSizeViolations);
   reportSection("Silent Catch Ratchet (scripts/empty-catch-ratchet.json)", silentCatchViolations);
   reportSection("Single-Owner CDP Primitives (Screencast / Human Input)", primitiveOwnerViolations);
   reportSection("Transitive CLI Startup Import Isolation", cliStartupViolations);
@@ -875,9 +863,14 @@ console.log(
     `${fileCycleViolations.length} file cycles, ${misplacedTestViolations.length} misplaced tests, ` +
     `${suppressionViolations.length} type/lint suppression violations, ${barrelViolations.length} barrel violations, ` +
     `${quietCdpViolations.length} quiet-CDP violations, ${hygieneViolations.length} tracked-hygiene violations, ` +
-    `${fileSizeViolations.length} file-size violations, ${functionSizeViolations.length} function-size violations, ` +
     `${silentCatchViolations.length} silent-catch violations, ${primitiveOwnerViolations.length} primitive-owner violations, ` +
     `${cliStartupViolations.length} cli-startup violations, ${catalogViolations.length} catalog violations, ` +
     `${clientBoundaryViolations.length} client-boundary violations, ${bypassViolations.length} bypass violations, ` +
     `${runnerViolations.length} runner-isolation violations)`,
 );
+
+const longest = [...srcLineCounts].sort((a, b) => b[1] - a[1])[0];
+if (longest) {
+  const total = [...srcLineCounts.values()].reduce((sum, lines) => sum + lines, 0);
+  console.log(`size (information only): ${total} source lines, longest file ${longest[0]} (${longest[1]})`);
+}

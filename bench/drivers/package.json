@@ -1,5 +1,5 @@
 {
-  "name": "p10-compat-probe",
+  "name": "belljar-driver-bench",
   "private": true,
   "type": "module",
   "dependencies": {

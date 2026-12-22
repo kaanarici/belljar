@@ -5,16 +5,15 @@
 // Browser Use 1.0.12, and Stagehand 4.5.0 typed refusal), plus invariants I06-I08.
 //
 // Usage:
-//   NO_PROXY=127.0.0.1,localhost NODE_PATH=probes/P10/node_modules \
-//     bun bench/drivers/run.ts <binary> <outDir> [scenario[,scenario...]]
+//   (cd bench/drivers && bun install && python3 -m venv .venv && .venv/bin/pip install playwright==1.66.0 browser-use==1.0.12)
+//   NO_PROXY=127.0.0.1,localhost bun bench/drivers/run.ts <binary> <outDir> [scenario[,scenario...]]
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { Server } from "bun";
 
-const P10_DIR = resolve(import.meta.dir, "../../probes/P10");
-const { chromium } = await import(Bun.resolveSync("playwright-core", P10_DIR));
-const puppeteer = (await import(Bun.resolveSync("puppeteer-core", P10_DIR))).default;
-const { localBrowser } = await import(Bun.resolveSync("@browserbasehq/stagehand", P10_DIR));
+const { chromium } = await import(Bun.resolveSync("playwright-core", import.meta.dir));
+const puppeteer = (await import(Bun.resolveSync("puppeteer-core", import.meta.dir))).default;
+const { localBrowser } = await import(Bun.resolveSync("@browserbasehq/stagehand", import.meta.dir));
 
 const [bin = "", outDir = "", scenarioArg = "pw-ts,pw-py,puppeteer,browser-use,stagehand,tickets"] =
   process.argv.slice(2);
@@ -25,7 +24,7 @@ if (!bin || !outDir) {
 const scenarios = new Set(scenarioArg.split(",").filter(Boolean));
 mkdirSync(outDir, { recursive: true });
 
-const PY_BIN = resolve(import.meta.dir, "../../probes/P10/.venv/bin/python");
+const PY_BIN = join(import.meta.dir, ".venv/bin/python");
 const PY_SCRIPT = join(import.meta.dir, "py_clients.py");
 
 // ---------------------------------------------------------------------------
