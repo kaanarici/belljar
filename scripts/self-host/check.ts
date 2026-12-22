@@ -185,8 +185,10 @@ interface PhaseReport {
   readonly jobs: number;
   readonly completed: number;
   readonly duplicates: number;
+  readonly submittedButFailed: number;
   readonly chromeLeft: number;
   readonly nextJobWorks?: boolean;
+  readonly errors?: Readonly<Record<string, number>>;
 }
 
 function summarize<T extends { chromeLeft: number }>(phase: string, results: JobResult[], extra: T) {
@@ -286,13 +288,23 @@ site.stop(true);
 for (const row of report) console.log(JSON.stringify(row));
 if (values.out) writeFileSync(values.out, `${JSON.stringify(report, null, 2)}\n`);
 
-// Speed is reported, not judged: shared machines vary. Lost, repeated or stranded work is a failure.
+// Speed is reported, not judged: shared machines vary. Lost, repeated or stranded work is a failure, and a
+// phase that is meant to turn work away must still do some, and give the one honest reason for the rest.
+const EXPECTED_REFUSAL: Readonly<Record<string, { readonly reason: RegExp; readonly atLeast: number }>> = {
+  "20 at once": { reason: /capacity_refused/, atLeast: 1 },
+  "belljar-daemon killed": { reason: /lease_lost/, atLeast: 0 },
+};
 const problems: string[] = [];
 for (const row of report) {
-  const expectAll = row.phase !== "20 at once" && row.phase !== "belljar-daemon killed";
-  if (expectAll && row.completed !== row.jobs)
-    problems.push(`${row.phase}: ${row.completed} of ${row.jobs} done`);
+  const expected = EXPECTED_REFUSAL[row.phase];
+  const explained = Object.entries(row.errors ?? {})
+    .filter(([message]) => expected?.reason.test(message))
+    .reduce((sum, [, count]) => sum + count, 0);
+  if (row.completed + explained !== row.jobs || row.completed < (expected?.atLeast ?? row.jobs))
+    problems.push(`${row.phase}: ${row.completed} of ${row.jobs} done, ${explained} turned away as expected`);
   if (row.duplicates > 0) problems.push(`${row.phase}: ${row.duplicates} jobs submitted twice`);
+  if (row.submittedButFailed > 0)
+    problems.push(`${row.phase}: ${row.submittedButFailed} sent but reported failed`);
   if (row.chromeLeft > 0) problems.push(`${row.phase}: ${row.chromeLeft} Chrome processes left`);
   if (row.nextJobWorks === false) problems.push(`${row.phase}: the next job failed`);
 }
