@@ -3,7 +3,13 @@
 import { randomUUID } from "node:crypto";
 import { CdpGateway, serveCdp } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
-import { CatalogOpError, ControlAuthError, SecretVaultError, WS_CLOSE_CODES } from "@belljar/contracts";
+import {
+  CatalogOpError,
+  ControlAuthError,
+  defined,
+  SecretVaultError,
+  WS_CLOSE_CODES,
+} from "@belljar/contracts";
 import type { LocalLeaseProvider, SecretVault } from "@belljar/engine";
 import { LiveServer, RuntimeSession, type SessionRender } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
@@ -86,10 +92,10 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
   }
 
   async listTraces(): Promise<Contracts.ListLeaseTracesReply> {
-    return {
+    return defined({
       active: this.tracer.active,
       traces: this.tracer.finished.map(({ summary }) => summary),
-    };
+    });
   }
   async downloadTrace(
     traceId: string,

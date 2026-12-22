@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // What a model may cost, in whole micro-USD so that nothing is lost to rounding. The most a call can cost is held
 // before it is made and settled after it, so that calls at the same time cannot spend more than the cap together.
+import { defined } from "@belljar/contracts";
 
 export class BudgetExceededError extends Error {
   override readonly name = "BudgetExceededError";
@@ -173,7 +174,7 @@ export class SpendingCapLedger {
 
   snapshot(): BudgetSnapshot {
     const { microUsd, tokens, calls } = this.#purses;
-    return {
+    return defined({
       capMicroUsd: microUsd.cap,
       reservedMicroUsd: microUsd.held,
       spentMicroUsd: microUsd.spent,
@@ -188,6 +189,6 @@ export class SpendingCapLedger {
       promptTokens: this.#promptTokens,
       completionTokens: this.#completionTokens,
       totalTokens: tokens.spent,
-    };
+    });
   }
 }

@@ -2,7 +2,7 @@
 // Finds out what an input really did, from what the server answered, where the tab went and what the page shows.
 // What the page does by itself counts for nothing, and when nobody can tell, the answer is that nobody can tell.
 import type * as Contracts from "@belljar/contracts";
-import { ignored, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
+import { defined, ignored, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import type { RawSnapshotResult, RefScope } from "@belljar/engine/internal";
 import type { Call, Traffic } from "../traffic.ts";
@@ -339,14 +339,14 @@ export class Settlement {
     const { before } = this.on.sent;
     const urlChanged = after.url !== "" && after.url !== before.url;
     const { targetValue: value, targetChecked = before.targetChecked } = after;
-    return {
+    return defined({
       valueReadback: value !== undefined && before.targetIsPassword ? "[REDACTED]" : value,
       checkedFlipped: before.targetIsCheckboxLike ? targetChecked !== before.targetChecked : undefined,
       urlChanged,
       domMutated: after.persistentDomChanged === true || (!after.observerPresent && urlChanged),
       focusChanged: after.activeElementDesc !== "" && after.activeElementDesc !== before.activeElementDesc,
       ...known,
-    };
+    });
   }
   #isValueChanged({ targetValue }: After): boolean {
     return targetValue !== undefined && targetValue !== this.on.sent.before.targetValue;

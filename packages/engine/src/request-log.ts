@@ -3,6 +3,7 @@
 // becomes a receipt when it is over.
 import {
   createEmptyResourceByteMap,
+  defined,
   type NetworkReceipt,
   RESOURCE_TYPES,
   type ResourceType,
@@ -212,7 +213,7 @@ export class RequestLog {
     const { leaseId, generation, secretVault: vault } = this.options;
     const shown = redactUrl(url);
     const { origin = "", hostname: host = "" } = parseTargetUrl(url) ?? {};
-    this.receipts.push({
+    const receipt = {
       requestId,
       leaseId,
       generation,
@@ -227,6 +228,7 @@ export class RequestLog {
       resourceType: resourceTypeOf(more.resourceType),
       requestHeaders: this.#clean(headers),
       responseHeaders: this.#clean(more.responseHeaders),
-    });
+    };
+    this.receipts.push(defined(receipt));
   }
 }

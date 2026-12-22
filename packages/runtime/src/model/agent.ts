@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // A task in a bounded number of steps. The model picks each step, Belljar takes it, and the result says how it ended:
 // done, stopped, out of steps or money, at something only a person can do, or not to be believed.
-import { type ActionStep, type ActReceipt, type HandoffDetection, messageOf } from "@belljar/contracts";
+import {
+  type ActionStep,
+  type ActReceipt,
+  defined,
+  type HandoffDetection,
+  messageOf,
+} from "@belljar/contracts";
 import { type ActionCache, type ActionCacheDriftPolicy, cacheKeyFromUrl } from "./action-cache.ts";
 import { BudgetExceededError, type ModelPricing } from "./budget.ts";
 import { checkExtractSchema, type ExtractSchema } from "./extract-schema.ts";
@@ -250,19 +256,13 @@ export function createAgentRunner(
       /** What the transcript will say of what is under way. */
       let entry: Omit<AgentTranscriptEntry, "turn" | "stepIndex" | "goal"> = { kind: "plan" };
       const log = (more: Partial<AgentTranscriptEntry>) =>
-        transcript.push({ turn, stepIndex, goal, ...entry, ...more });
+        transcript.push(defined({ turn, stepIndex, goal, ...entry, ...more }));
       const did = (step: ActionStep, receipt: ActReceipt, more: Pick<AgentStepRecord, "source" | "ref">) => {
         steps.push({ turn, stepIndex, step, receipt, ...more });
         log({ step, receipt: redactActReceipt(receipt) });
       };
-      const ended = (status: AgentRunStatus, more: Partial<Outcome>): AgentTurnResult => ({
-        turn,
-        goal,
-        status,
-        steps,
-        cacheHits,
-        ...more,
-      });
+      const ended = (status: AgentRunStatus, more: Partial<Outcome>): AgentTurnResult =>
+        defined({ turn, goal, status, steps, cacheHits, ...more });
 
       /** The page, if the task may go on. */
       const look = async (): Promise<SemanticPage> => {
@@ -385,7 +385,18 @@ export function createAgentRunner(
       const steps = turns.flatMap((turn) => turn.steps);
       const cacheHits = turns.reduce((sum, turn) => sum + turn.cacheHits, 0);
       const metrics = meter.metrics(totals);
-      return { status, output, summary, judge, steps, turns, transcript, metrics, cacheHits, error };
+      return defined({
+        status,
+        output,
+        summary,
+        judge,
+        steps,
+        turns,
+        transcript,
+        metrics,
+        cacheHits,
+        error,
+      });
     }
     return {
       result: run(),

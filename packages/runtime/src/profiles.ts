@@ -4,7 +4,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { linkSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { EncryptedProfileMetadata, EncryptedProfileRecord, ProfileBundleData } from "@belljar/contracts";
-import { BelljarError } from "@belljar/contracts";
+import { BelljarError, defined } from "@belljar/contracts";
 
 export type ProfileAuthErrorReason =
   | "invalid_key"
@@ -220,7 +220,7 @@ export class EncryptedProfileStore {
       throw new ProfileAuthError("profile_revoked", profileId, "cannot overwrite a revoked profile");
     const version = (existing?.version ?? 0) + 1;
     const keyId = this.#activeKeyId;
-    const metadata = {
+    const metadata = defined({
       principalId,
       profileId,
       version,
@@ -230,7 +230,7 @@ export class EncryptedProfileStore {
       createdAtMs: existing?.createdAtMs ?? nowMs,
       updatedAtMs: nowMs,
       expiresAtMs: params.expiresAtMs ?? (ttlMs === undefined ? undefined : nowMs + ttlMs),
-    } as const;
+    } as const);
     const iv = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", this.#keys.get(keyId) as Buffer, iv).setAAD(aadOf(metadata));
     const ciphertext = Buffer.concat([cipher.update(JSON.stringify(params.data)), cipher.final()]);

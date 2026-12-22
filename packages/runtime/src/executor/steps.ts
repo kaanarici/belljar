@@ -6,6 +6,7 @@ import {
   ActionRefusalError,
   ActionUnknownAfterDispatchError,
   ControlAuthError,
+  defined,
   ignored,
   LeaseExpiredError,
   messageOf,
@@ -297,7 +298,7 @@ async function runStep(
     ...result
   }: StepResult) => ({
     page,
-    receipt: {
+    receipt: defined({
       index,
       op,
       target: step && describeTarget(step),
@@ -308,7 +309,7 @@ async function runStep(
       durationMs: Math.max(1, Math.round(performance.now() - start)),
       ok: outcome === "ok",
       rerenderSurvived: result.rerenderSurvived || undefined,
-    },
+    }),
   });
   const inputs = run.humanInputs();
   const check = () => {
@@ -403,7 +404,7 @@ export async function runSteps(
   const { exchanges: apiExchanges, dropped: droppedApiExchanges } = traffic.exchangesSince(exchangesFrom);
   const totalMs = Math.max(1, Math.round(performance.now() - start));
   const { effect, evidence } = done.at(-1) ?? {};
-  const receipt: Contracts.BatchActionReceipt = {
+  const receipt: Contracts.BatchActionReceipt = defined({
     actionId: randomUUID(),
     leaseId: control.leaseId,
     generation: control.generation,
@@ -428,7 +429,7 @@ export async function runSteps(
         ? { droppedNetworkReceipts, droppedApiExchanges }
         : undefined,
     extracted: Object.keys(extracted).length ? extracted : undefined,
-  };
+  });
   return redactSecrets(receipt, run.vault);
 }
 
@@ -442,7 +443,7 @@ export async function runAct(
   const notRun = { index: 0, op: step.op, durationMs: batch.totalMs, ok: false, error: batch.detail };
   const done: Contracts.StepReceipt = batch.steps[0] ?? notRun;
   const { durationMs, settledMs, ok, rerenderSurvived, value, error } = done;
-  return {
+  return defined({
     actionId,
     leaseId,
     generation,
@@ -461,7 +462,7 @@ export async function runAct(
     outcome: done.outcome ?? batch.outcome,
     effect: done.effect ?? "refused",
     evidence: done.evidence ?? {},
-  };
+  });
 }
 
 /** The step as it runs: what the options expect counts where the step takes that and says nothing itself. */

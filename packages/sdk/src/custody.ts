@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Lending a session to someone else, a driver or a person, and getting it back.
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, ignored } from "@belljar/contracts";
+import { ActionRefusalError, defined, ignored } from "@belljar/contracts";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
 import { SessionClosedError, type SessionClosedReason } from "./errors.ts";
@@ -314,7 +314,7 @@ export class Custody {
         status = isApproved ? outcome : outcome === "resumed" ? "cancelled" : outcome;
       }
       const profileSaved = profileMetadata !== undefined;
-      return { status: outcome, reason, resolvedAtMs: Date.now(), profileSaved, profileMetadata };
+      return defined({ status: outcome, reason, resolvedAtMs: Date.now(), profileSaved, profileMetadata });
     };
     const resolution = resolve();
     resolution.catch(log);

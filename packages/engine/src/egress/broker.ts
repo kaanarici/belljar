@@ -6,7 +6,7 @@ import type net from "node:net";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { debuglog } from "node:util";
-import type { ResourceType, StrippableResourceType } from "@belljar/contracts";
+import { defined, type ResourceType, type StrippableResourceType } from "@belljar/contracts";
 import { EgressStop, endOfHead, take } from "./dial.ts";
 import { Egress, type EgressOptions, type Exchange } from "./lease-egress.ts";
 import { SECRET_SCAN_BODY_LIMIT } from "./secret-vault.ts";
@@ -156,7 +156,7 @@ export class HostEgressBroker extends Egress {
       contentLength += chunk.length;
     });
     reply.once("end", () => {
-      const bodyMeta = { contentType: headers["content-type"], contentLength };
+      const bodyMeta = defined({ contentType: headers["content-type"], contentLength });
       this.record(exchange, status, { bodyMeta });
     });
     // A site must not be able to speak in our name.

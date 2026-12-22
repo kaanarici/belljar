@@ -2,6 +2,7 @@
 // The caller's own code around each step. Hooks run in the order they were added, each for a limited time.
 import type * as Contracts from "@belljar/contracts";
 import {
+  defined,
   GATE_HOOK_DEFAULT_TIMEOUT_MS,
   GATE_HOOK_MAX_TIMEOUT_MS,
   HOOK_DEFAULT_TIMEOUT_MS,
@@ -130,13 +131,14 @@ export class HookBus {
           : [options.timeoutMs ?? HOOK_DEFAULT_TIMEOUT_MS, HOOK_MAX_TIMEOUT_MS];
       const timeoutMs = Math.max(1, Math.min(most, chosen));
       const answer = await this.#ask((signal) => call(hooks, signal), timeoutMs);
-      audit.push({
+      const entry = {
         hook: name,
         index,
         decision: answer?.kind ?? NEUTRAL[name],
         reason: answer?.reason,
         durationMs: Math.round(performance.now() - startedAtMs),
-      } as Contracts.HookAuditEntry);
+      } as Contracts.HookAuditEntry;
+      audit.push(defined(entry));
       if (answer && settles(answer)) return answer;
     }
     return undefined;

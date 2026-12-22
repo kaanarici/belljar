@@ -1,4 +1,5 @@
 import type * as Contracts from "@belljar/contracts";
+import { defined } from "@belljar/contracts";
 
 export interface NetworkRequestSummary {
   id: string;
@@ -94,7 +95,7 @@ function requestsOf(session: NetworkSource): Seen[] {
       bytesReceived: receipt?.bytesReceived ?? exchange?.responseBytes ?? 0,
       hasResponseBody: exchange?.responseBody !== undefined,
     };
-    return { summary, receipt, exchange };
+    return { summary: defined(summary), receipt, exchange };
   });
 }
 
@@ -135,5 +136,5 @@ export function inspectNetworkRequest(
   const text = typeof body === "string" ? body : JSON.stringify(body);
   const data = text.slice(0, Math.max(0, Math.floor(maxBodyChars)));
   const truncated = data.length < text.length || undefined;
-  return { requestId, part, data, contentType: exchange?.contentType, truncated };
+  return defined({ requestId, part, data, contentType: exchange?.contentType, truncated });
 }

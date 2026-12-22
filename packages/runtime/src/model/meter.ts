@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Asks a model within a budget, and counts what that cost.
+
 import { randomUUID } from "node:crypto";
+import { defined } from "@belljar/contracts";
 import {
   BudgetExceededError,
   type BudgetSnapshot,
@@ -154,7 +156,7 @@ export class ModelMeter {
     const { reservedMicroUsd = 0, capMicroUsd, remainingMicroUsd, capTokens, remainingTokens } = kept;
     const { capCalls, remainingCalls } = kept;
     const usd = { reservedMicroUsd, capMicroUsd, remainingMicroUsd };
-    return { ...totals, ...usd, capTokens, remainingTokens, capCalls, remainingCalls };
+    return defined({ ...totals, ...usd, capTokens, remainingTokens, capCalls, remainingCalls });
   }
 }
 export interface Meanwhile extends Pick<ModelCallOptions, "replySchema"> {

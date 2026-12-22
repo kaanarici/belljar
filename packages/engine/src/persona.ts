@@ -3,6 +3,7 @@
 // its language and its time zone.
 import { availableParallelism } from "node:os";
 import type * as Contracts from "@belljar/contracts";
+import { defined } from "@belljar/contracts";
 
 type System = Contracts.PersonaPlatformId;
 
@@ -333,5 +334,5 @@ export function resolvePersona(
     colorScheme,
   };
   const id = `${device.id}:${place.code.toLowerCase()}`;
-  return { id, preset, geo: place.code, renderProfile: structuredClone(renderProfile) };
+  return { id, preset, geo: place.code, renderProfile: defined(structuredClone(renderProfile)) };
 }

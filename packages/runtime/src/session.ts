@@ -6,6 +6,7 @@ import {
   attachSnapshotHelpers,
   CatalogOpError,
   canonicalWireJson,
+  defined,
   ignored,
   sha256Hex,
   streamWatch,
@@ -281,12 +282,14 @@ export class RuntimeSession {
     return this.#inTurn(async () => {
       const { search, contextLines, includeProvenance, diffOnly, diff = diffOnly, ...rest } = options;
       const page = await this.#look({ ...rest, diff: search === undefined && diff });
-      return attachSnapshotHelpers({
-        ...page,
-        cursor: this.watchCursor(),
-        searchMatch: search === undefined ? undefined : scanSnapshot(page.tree, search, { contextLines }),
-        provenance: includeProvenance ? describeSource(page) : undefined,
-      });
+      return attachSnapshotHelpers(
+        defined({
+          ...page,
+          cursor: this.watchCursor(),
+          searchMatch: search === undefined ? undefined : scanSnapshot(page.tree, search, { contextLines }),
+          provenance: includeProvenance ? describeSource(page) : undefined,
+        }),
+      );
     });
   }
 

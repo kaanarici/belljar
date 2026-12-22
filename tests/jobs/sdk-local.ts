@@ -53,6 +53,31 @@ job("quickstart: open, read, click a ref, read the diff", async ({ origin }) => 
   eq(snap.find({ role: "link", name: "Open form" })?.role, "link", "find link");
   ok(snap.findAll({ role: "link" }).length === 2, "two links");
 });
+job("what comes back shows no empty fields when printed", async ({ origin }) => {
+  await using x = await open(origin);
+  const s = x.session;
+  const print = (what: string, answer: unknown) =>
+    hasNot(Bun.inspect(answer, { depth: 9 }), ": undefined", what);
+  print("goto", await s.goto(`${origin}/form`));
+  const page = await s.snapshot();
+  print("snapshot", page);
+  print("fill", await s.act({ op: "fill", target: { name: "Name" }, value: "Ada" }));
+  print("refused", await s.act({ op: "click", target: "#gone", timeoutMs: 200 }));
+  print(
+    "run",
+    await s.run([
+      { op: "extract", selector: "h1" },
+      { op: "goto", url: `${origin}/` },
+    ]),
+  );
+  print("tabs", await s.tabs());
+  print("requests", [s.receipts(), s.listNetworkRequests(), s.apiExchanges(), s.exportApiSpec()]);
+  const recording = s.startTraceRecording({ traceId: "t" });
+  await s.goto(`${origin}/`);
+  print("trace", await recording.stop());
+  print("capabilities", s.capabilities());
+  print("close", await s.close());
+});
 job("deny by default, private and metadata addresses stay blocked under *", async ({ origin }) => {
   const b = createBrowser();
   try {

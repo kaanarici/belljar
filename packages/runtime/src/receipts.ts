@@ -2,7 +2,7 @@
 // Signed evidence of where data came from. It only calls a page clean if the page's own API calls went well too.
 import { generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { BelljarError, canonicalWireJson, isPlainObject, sha256Hex } from "@belljar/contracts";
+import { BelljarError, canonicalWireJson, defined, isPlainObject, sha256Hex } from "@belljar/contracts";
 import { shownUrl, withoutCredentials } from "./redaction.ts";
 
 export class ReceiptCleanCertificationError extends BelljarError {
@@ -102,15 +102,8 @@ export interface ReceiptFacts extends Observed {
 export function prepareReceiptEvidence(facts: ReceiptFacts): Contracts.PreparedReceiptEvidence {
   const { leaseId, generation, principalId, engineVersion, engineDigest, sourceUrl, recording } = facts;
   const networkReceipts = facts.networkReceipts.map(
-    ({ method, url, resourceType, status, allowed, blockedReason, bytesReceived }) => ({
-      method,
-      url: urlOf(url),
-      resourceType,
-      status,
-      allowed,
-      blockedReason,
-      bytesReceived,
-    }),
+    ({ method, url, resourceType, status, allowed, blockedReason, bytesReceived }) =>
+      defined({ method, url: urlOf(url), resourceType, status, allowed, blockedReason, bytesReceived }),
   );
   const isDocument = ({ resourceType, status }: Contracts.ReceiptNetworkEntry) =>
     resourceType === "document" && status !== undefined;
@@ -156,7 +149,7 @@ export function signPreparedReceiptEvidence(
     const recordId = isPlainObject(data) && "id" in data ? String(data.id) : `rec-${i + 1}`;
     return { recordId, sha256: hashOf(data), data };
   });
-  const payload: Contracts.EvidenceReceiptPayload = {
+  const payload: Contracts.EvidenceReceiptPayload = defined({
     ...prepared,
     receiptId: randomUUID(),
     issuedAt: new Date().toISOString(),
@@ -164,7 +157,7 @@ export function signPreparedReceiptEvidence(
     records,
     redactedFields: [...left].sort(),
     recordsManifestSha256: hashOf(records),
-  };
+  });
   const signature = sign(null, Buffer.from(canonicalWireJson(payload)), privateKeyPem).toString("base64");
   return { payload, payloadSha256: hashOf(payload), keyId, algorithm: "Ed25519", signature };
 }

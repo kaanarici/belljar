@@ -10,6 +10,7 @@ import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import {
   createEmptyResourceByteMap,
+  defined,
   formatAuthorityHost,
   parsePemCertificates,
   READ_ONLY_EGRESS_BLOCKED,
@@ -391,7 +392,7 @@ export class Egress {
       responseHeaders: exchange.responseHeaders ?? {},
       ...outcome,
     };
-    this.#receipts.push(receipt);
+    this.#receipts.push(defined(receipt));
     for (const listener of this.#listeners) listener(receipt);
   }
 

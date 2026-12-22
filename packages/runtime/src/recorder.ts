@@ -3,13 +3,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import type {
-  RecordingManifest,
-  RecordingTabTimeline,
-  RecordingVideoExport,
-  RecordingVideoOptions,
-  ScreencastFrameMetadata,
-  ScreencastRecordingOptions,
+import {
+  defined,
+  type RecordingManifest,
+  type RecordingTabTimeline,
+  type RecordingVideoExport,
+  type RecordingVideoOptions,
+  type ScreencastFrameMetadata,
+  type ScreencastRecordingOptions,
 } from "@belljar/contracts";
 import {
   createSessionDir,
@@ -182,7 +183,7 @@ export class Recorder {
       ]),
       tabs,
     };
-    return {
+    return defined({
       recordingId,
       leaseId,
       generation,
@@ -200,7 +201,7 @@ export class Recorder {
       manifestSha256: createHash("sha256").update(JSON.stringify(seen)).digest("hex"),
       frames: frames.map((frame) => ({ ...frame })),
       tabs,
-    };
+    });
   }
 
   /** An H.264 MP4 of one tab, or of the whole session, once the recording has stopped. */
@@ -230,7 +231,7 @@ export class Recorder {
         signal,
       });
       const startOffsetMs = (frames[0]?.capturedAtMs ?? startedAtMs) - startedAtMs;
-      return {
+      return defined({
         recordingId,
         tabId,
         path,
@@ -240,7 +241,7 @@ export class Recorder {
         endOffsetMs: startOffsetMs + durationMs,
         durationMs,
         frameCount: frames.length,
-      };
+      });
     } finally {
       recording.exports -= 1;
     }

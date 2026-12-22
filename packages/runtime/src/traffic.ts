@@ -3,7 +3,7 @@
 // caused, and the API answers worth keeping.
 
 import type { CapturedApiExchange, SecretResolver } from "@belljar/contracts";
-import { ignored } from "@belljar/contracts";
+import { defined, ignored } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import { type PageRequest, Ring } from "@belljar/engine/internal";
 import { Downloads } from "./downloads.ts";
@@ -239,7 +239,7 @@ export class Traffic {
     const { json, body: responseBody } = readBody(text, MAX_TEXT_RESPONSE, this.left);
     if (!json && !/json/i.test(contentType) && type !== "xhr" && type !== "fetch") return;
     const status = answer?.status ?? 0;
-    this.#keep({
+    const exchange = {
       requestId,
       method,
       ...place,
@@ -253,7 +253,8 @@ export class Traffic {
       durationMs: Math.max(0, Date.now() - startedAtMs),
       authRequired: status === 401 || status === 403 || Object.keys(headers).some((n) => CREDENTIALS.test(n)),
       capturedAtMs: Date.now(),
-    });
+    };
+    this.#keep(defined(exchange));
   }
 
   /** One exchange may be larger than all that fits. Then its bodies stay out. */

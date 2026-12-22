@@ -3,7 +3,7 @@
 // whichever tab comes to the front meanwhile.
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { formatEgressRefusedMessage, ignored, messageOf } from "@belljar/contracts";
+import { defined, formatEgressRefusedMessage, ignored, messageOf } from "@belljar/contracts";
 import type { QuietCdpClient } from "./cdp.ts";
 import { parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
 import type { RequestLog } from "./request-log.ts";
@@ -45,7 +45,7 @@ export async function navigate(
   const isRefused = outcome === "egress_refused" && detail !== undefined;
   const navMs = Math.round(performance.now() - start);
   const shown = redactUrl(finalUrl);
-  const receipt: Contracts.ActionReceipt = {
+  const receipt: Contracts.ActionReceipt = defined({
     actionId: randomUUID(),
     leaseId: browser.options.leaseId,
     generation: browser.options.generation,
@@ -57,8 +57,8 @@ export async function navigate(
     httpStatus,
     detail: isRefused ? formatEgressRefusedMessage(shown, detail) : detail,
     refusalReason: isRefused ? detail : undefined,
-  };
-  return { receipt, url: finalUrl, finalUrl, status: httpStatus, navMs };
+  });
+  return defined({ receipt, url: finalUrl, finalUrl, status: httpStatus, navMs });
 }
 
 async function go(

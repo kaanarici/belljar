@@ -25,6 +25,10 @@ export function decode<T>(check: Check<T>, raw: unknown, reason = "body_must_be_
 export const isPlainObject = (raw: unknown): raw is Record<string, unknown> =>
   typeof raw === "object" && raw !== null && !Array.isArray(raw);
 
+/** Without the fields that are undefined, so that they do not show when somebody prints an answer. */
+export const defined = <T extends object>(fields: T): T =>
+  Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)) as T;
+
 export const record: Check<Record<string, unknown>> = (raw) => (isPlainObject(raw) ? raw : undefined);
 export const bool: Check<boolean> = (raw) => (typeof raw === "boolean" ? raw : undefined);
 
