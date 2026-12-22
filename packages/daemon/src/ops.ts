@@ -250,7 +250,8 @@ export class LeaseOpLane {
         return await runtime.detectHandoff();
       }
       case "handoffPause": {
-        return await runtime.handoff().pause(request.args.reason, { review: request.args.review === true });
+        const { reason, review } = request.args;
+        return await runtime.handoff().pause(reason, review === undefined ? {} : { review });
       }
       case "handoffResume":
         return await runtime.takeBack(request.args);

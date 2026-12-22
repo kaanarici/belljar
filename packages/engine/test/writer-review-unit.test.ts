@@ -79,3 +79,32 @@ test("outside a review nothing changed: a held interval is not another person's 
   expect(() => stopped.returnControl(first.id)).toThrow(busy);
   expect(() => stopped.takeBack()).toThrow(busy);
 });
+
+test("a no outranks a return, and nobody writes or approves until the next review", () => {
+  const gate = underReview();
+  write(gate, first);
+  gate.returnControl(first.id);
+  gate.declineReview();
+  for (const attempt of [
+    () => gate.takeBack(),
+    () => gate.cancelPause(),
+    () => gate.enter(second),
+    () => gate.enter(driver),
+    () => gate.returnControl(second.id),
+  ])
+    expect(attempt).toThrow(busy);
+
+  gate.requireReview();
+  write(gate, second);
+  expect(gate.returnControl(second.id)).toEqual({ writer: "human", writes: 2, outcome: "returned" });
+  gate.takeBack();
+  write(gate, AUTOMATION);
+});
+
+test("declining without a review changes nothing", () => {
+  const gate = new WriterGate();
+  gate.pause();
+  gate.declineReview();
+  gate.takeBack();
+  write(gate, AUTOMATION);
+});

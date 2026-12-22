@@ -201,6 +201,7 @@ export class SessionAccess {
       const cancelled = Promise.withResolvers<"cancel">();
       const cancel = async () => cancelled.resolve("cancel");
       this.#controllers.add(cancel);
+      let approved = false;
       const timer = setTimeout(cancel, Math.max(0, view.expiresAtMs - Date.now()));
       try {
         if (this.closedReason || Date.now() >= view.expiresAtMs) return "cancel";
@@ -209,13 +210,19 @@ export class SessionAccess {
           cancelled.promise,
         ]);
         if (result !== "resume" || view.isClosed) return "cancel";
+        if (this.closedReason || Date.now() >= view.expiresAtMs) return "cancel";
+        approved = true;
       } finally {
         clearTimeout(timer);
         this.#controllers.delete(cancel);
-        await view.close();
-        this.#undecidedReview = true;
+        try {
+          if (!approved && !this.closedReason) await handoff.pause("manual", { review: false });
+        } finally {
+          // Only once the link is dead may another reviewer be let in.
+          await view.close();
+          this.#undecidedReview = true;
+        }
       }
-      if (this.closedReason || Date.now() >= view.expiresAtMs) return "cancel";
       // The reviewer's "resume" is the explicit outcome of the person's interval.
       await handoff.resume(undefined, { reviewed: true });
       this.#undecidedReview = false;

@@ -37,6 +37,7 @@ export interface WriterTicket extends Disposable {
 }
 
 const busy = (detail: string) => new ActionRefusalError("controller_busy", detail);
+const DECLINED = "declined: the last review did not approve; start another review";
 const boundTicket = new AsyncLocalStorage<() => boolean>();
 
 /** Throws before a frame reaches the pipe when the write it belongs to was fenced (stop, revoke, take-back). */
@@ -54,8 +55,11 @@ export class WriterGate {
   #turn = 0;
   #paused = false;
   #stopped = false;
-  /** `open`: a person was shown the page and has not approved. Only their return, or `reviewed`, ends it. */
-  #review: "none" | "open" | "approved" = "none";
+  /**
+   * `open`: a person was shown the page and has not approved. Only their return, or `reviewed`, ends it.
+   * `declined`: it ended in a no. Nobody writes until a new review starts or the session says `reviewed`.
+   */
+  #review: "none" | "open" | "approved" | "declined" = "none";
   #interval: WriteInterval | null = null;
   #op: { writer: Writer; depth: number } | null = null;
   readonly #fenced = new Set<string>();
@@ -99,6 +103,7 @@ export class WriterGate {
   enter(writer: Writer, expectedTurn?: number): WriterTicket {
     if (this.#stopped) throw busy("Session writers are stopped; return control to continue");
     if (this.#fenced.has(writer.id)) throw busy(`Writer ${writer.kind} was revoked`);
+    if (this.#review === "declined") throw busy(DECLINED);
     let iv = this.#interval;
     if (iv && (this.#reconnects(iv, writer) || this.#takesOver(iv, writer))) {
       // The same driver on a new socket, or the next reviewer after one who left. The old grant's tickets die, and
@@ -176,9 +181,17 @@ export class WriterGate {
     this.#emit();
   }
 
+  /** The review ended without approval. This outranks a return the person already gave. */
+  declineReview(): void {
+    if (this.#review === "none") return;
+    this.#review = "declined";
+    this.#emit();
+  }
+
   /** The person hands control back, whether or not they touched the page. */
   returnControl(writerId: string): IntervalSummary {
     if (this.#review === "none") return this.finish(writerId);
+    if (this.#review === "declined") throw busy(DECLINED);
     if (this.#stopped || this.#fenced.has(writerId)) return this.finish(writerId);
     const iv = this.#interval;
     const person: Writer = { kind: "human", id: writerId };
@@ -237,9 +250,7 @@ export class WriterGate {
         `interval_held: a ${iv.writer.kind} made ${iv.writes} write(s) and left without closing; review the page and return with reviewed`,
       );
     }
-    if (this.#review === "open" && !options.reviewed) {
-      throw busy("not_approved: the person reviewing this page has not returned control");
-    }
+    if (!options.reviewed) this.#assertApproved();
     if (this.#stopped && !options.reviewed) {
       throw busy("stopped: every writer was stopped; review the page and return with reviewed");
     }
@@ -262,8 +273,7 @@ export class WriterGate {
 
   /** Ends a pause nobody used; one with writes stays held (no automatic resume after a person acted). */
   cancelPause(): void {
-    if (this.#review === "open")
-      throw busy("not_approved: the person reviewing this page has not returned control");
+    this.#assertApproved();
     const iv = this.#interval;
     if (iv && iv.writes > 0 && iv.state !== "returned") {
       iv.state = "held";
@@ -333,6 +343,12 @@ export class WriterGate {
     );
   }
 
+  #assertApproved(): void {
+    if (this.#review === "declined") throw busy(DECLINED);
+    if (this.#review === "open")
+      throw busy("not_approved: the person reviewing this page has not returned control");
+  }
+
   /** During a review the next link continues where one that closed stopped; two links never drive at once. */
   #takesOver(iv: WriteInterval, writer: Writer): boolean {
     return (
@@ -340,7 +356,7 @@ export class WriterGate {
       writer.kind === "human" &&
       iv.writer.kind === "human" &&
       iv.writer.id !== writer.id &&
-      iv.state === "held" &&
+      iv.state !== "open" &&
       this.#op === null &&
       !this.#hasChannels(iv.writer.id)
     );

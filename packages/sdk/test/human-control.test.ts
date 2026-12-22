@@ -105,7 +105,9 @@ test("cancel, timeout and review errors keep the agent locked out until a person
     });
     if (scenario === "error" || scenario === "revoke") await expect(result).rejects.toThrow();
     else expect(await result).toBe("cancel");
-    expect(calls).toEqual(["handoffPause", "issue", "handoffPause", "revoke"]);
+    // The server hears the no before the link closes; in "revoke" the person approved.
+    const no = scenario === "revoke" ? [] : ["handoffPause"];
+    expect(calls).toEqual(["handoffPause", "issue", "handoffPause", ...no, "revoke"]);
     expect(session.handoff().state).toBe("paused_for_human");
     const again = session.withHumanControl(async () => "resume");
     if (scenario === "revoke") {
