@@ -136,33 +136,38 @@ const IN_PROGRESS_RE = /\.crdownload$/;
 /**
  * Every completed file directly inside `dirs` (subdirectories such as `uploads/` are skipped), each with its
  * size and SHA-256; `receipts` add the page's suggested filename. Same-name downloads stay separate entries.
+ * Files named by an `unfinished` guid are left out: Chrome creates them empty and fills them later.
  */
 export async function listDownloadFiles(
   dirs: readonly string[],
   receipts: readonly DownloadReceipt[],
+  unfinished: ReadonlySet<string>,
 ): Promise<LeaseDownloadEntry[]> {
   const byPath = new Map(receipts.filter((r) => r.filePath).map((r) => [r.filePath, r]));
   // Chrome names `allowAndName` files by guid; a driver-enabled download carries no runtime path.
   const byGuid = new Map(receipts.map((r) => [r.guid, r]));
+  // Read every directory before the first await: a download that starts later is not in `unfinished`.
+  const files = [...new Set(dirs)].flatMap((dir) =>
+    readdirSync(dir)
+      .sort()
+      .filter((filename) => !IN_PROGRESS_RE.test(filename) && !unfinished.has(filename))
+      .map((filename) => ({ filename, path: join(dir, filename) })),
+  );
   const out: LeaseDownloadEntry[] = [];
-  for (const dir of new Set(dirs)) {
-    for (const filename of readdirSync(dir).sort()) {
-      if (IN_PROGRESS_RE.test(filename)) continue;
-      const path = join(dir, filename);
-      const st = lstatSync(path, { throwIfNoEntry: false });
-      if (!st?.isFile()) continue;
-      const receipt = byPath.get(path) ?? byGuid.get(filename);
-      const sha256 =
-        receipt?.sha256 && receipt.receivedBytes === st.size
-          ? receipt.sha256
-          : await cachedSha(path, st.size, st.mtimeMs);
-      out.push({
-        filename,
-        bytes: st.size,
-        sha256,
-        ...(receipt?.suggestedFilename ? { suggestedFilename: receipt.suggestedFilename } : {}),
-      });
-    }
+  for (const { filename, path } of files) {
+    const st = lstatSync(path, { throwIfNoEntry: false });
+    if (!st?.isFile()) continue;
+    const receipt = byPath.get(path) ?? byGuid.get(filename);
+    const sha256 =
+      receipt?.sha256 && receipt.receivedBytes === st.size
+        ? receipt.sha256
+        : await cachedSha(path, st.size, st.mtimeMs);
+    out.push({
+      filename,
+      bytes: st.size,
+      sha256,
+      ...(receipt?.suggestedFilename ? { suggestedFilename: receipt.suggestedFilename } : {}),
+    });
   }
   return out;
 }
@@ -178,9 +183,11 @@ export type ResolvedDownload =
 export function resolveDownloadFile(
   dirs: readonly string[],
   receipts: readonly DownloadReceipt[],
+  unfinished: ReadonlySet<string>,
   name: string,
 ): ResolvedDownload {
   if (!isSafeBasename(name)) return { ok: false, reason: "invalid_filename" };
+  if (unfinished.has(name)) return { ok: false, reason: "download_not_found" };
   const inside = (dir: string, filename: string): ResolvedDownload | undefined => {
     const path = join(dir, filename);
     const st = lstatSync(path, { throwIfNoEntry: false });

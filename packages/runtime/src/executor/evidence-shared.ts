@@ -188,7 +188,7 @@ export function inspectNetwork(
     readonlyBlocked,
     rejected,
     okApi,
-    downloadTriggered: capture.getDownloads().length > stepDlStart,
+    downloadTriggered: capture.downloads.receipts().length > stepDlStart,
   };
 }
 

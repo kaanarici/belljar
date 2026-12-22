@@ -12,23 +12,22 @@ import {
   saveAtomically,
   WIRE_LIMITS,
 } from "@belljar/contracts";
+import type { DownloadTracker } from "./network-downloads.ts";
 
-export function listDownloads(
-  dir: string | null,
-  receipts: readonly Contracts.DownloadReceipt[],
-): Promise<Contracts.LeaseDownloadEntry[]> {
-  return dir ? listDownloadFiles([dir], receipts) : Promise.resolve([]);
+export function listDownloads(downloads: DownloadTracker): Promise<Contracts.LeaseDownloadEntry[]> {
+  return downloads.dir
+    ? listDownloadFiles([downloads.dir], downloads.receipts(), downloads.unfinished())
+    : Promise.resolve([]);
 }
 
 /** Reads a download into memory (bounded by `MAX_UPLOAD_BYTES`) or streams it atomically to `destPath`. */
 export async function readDownload(
-  dir: string | null,
-  receipts: readonly Contracts.DownloadReceipt[],
+  downloads: DownloadTracker,
   name: string,
   destPath?: string,
 ): Promise<Contracts.DownloadedFile> {
-  const found = dir
-    ? resolveDownloadFile([dir], receipts, name)
+  const found = downloads.dir
+    ? resolveDownloadFile([downloads.dir], downloads.receipts(), downloads.unfinished(), name)
     : ({ ok: false, reason: "download_not_found" } as const);
   if (!found.ok) {
     throw new CatalogOpError(

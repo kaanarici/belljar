@@ -89,7 +89,7 @@ export abstract class SessionResources {
   }
 
   get downloadDirectory(): string | null {
-    return this.capture.downloadDirectory;
+    return this.capture.downloads.dir;
   }
 
   get recordingDirectory(): string | null {
@@ -288,21 +288,26 @@ export abstract class SessionResources {
 
   async waitForDownload(timeoutMs = 10_000): Promise<Contracts.DownloadReceipt> {
     await this.enableDownloads();
-    return this.capture.waitForDownload(timeoutMs);
+    return this.capture.downloads.wait(timeoutMs);
   }
 
   downloads(): Contracts.DownloadReceipt[] {
-    return this.capture.getDownloads();
+    return this.capture.downloads.receipts();
+  }
+
+  /** Guids Chrome is still writing: their files are not downloads yet. */
+  unfinishedDownloads(): ReadonlySet<string> {
+    return this.capture.downloads.unfinished();
   }
 
   /** Files in the download directory, each with its SHA-256; same-name downloads stay separate entries. */
   listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
-    return SessionFiles.listDownloads(this.downloadDirectory, this.downloads());
+    return SessionFiles.listDownloads(this.capture.downloads);
   }
 
   /** A downloaded file's bytes, or (with `destPath`) the path it was atomically written to. */
   downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
-    return SessionFiles.readDownload(this.downloadDirectory, this.downloads(), filename, destPath);
+    return SessionFiles.readDownload(this.capture.downloads, filename, destPath);
   }
 
   /** Stages a file (bytes or a local path) where `upload` steps may read it, up to `MAX_UPLOAD_BYTES`. */
