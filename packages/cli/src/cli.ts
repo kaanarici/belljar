@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import type { runLiveWebDiagnostic } from "@belljar/evals";
-import type { GoldenMode } from "@belljar/oracle";
+import type { LiveCohort, runLive } from "@belljar/evals";
 import EMBEDDED_SKILL_TEXT from "../../../skills/belljar/SKILL.md" with { type: "text" };
 import {
   type CliCommandSpec,
@@ -78,14 +77,23 @@ export function readSkill(path?: string): { ok: true; text: string } | { ok: fal
   return { ok: true, text: readFileSync(path, "utf8") };
 }
 
-function writeJsonOut(outPath: string | undefined, payload: unknown): void {
-  if (!outPath) return;
-  mkdirSync(dirname(outPath), { recursive: true });
-  writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`);
+const REPORT_OPTIONS = {
+  json: flag("Emit JSON report"),
+  out: option("<path>", "Write JSON report to file"),
+};
+
+function printReport(parsed: ParsedCliArgs, report: unknown, markdown: string): void {
+  const json = JSON.stringify(report, null, 2);
+  const out = getTrimmedString(parsed.values.out);
+  if (out) {
+    mkdirSync(dirname(out), { recursive: true });
+    writeFileSync(out, `${json}\n`);
+  }
+  console.log(parsed.values.json === true ? json : markdown);
 }
 
 export interface RunCliDependencies {
-  runLiveWebDiagnostic?: typeof runLiveWebDiagnostic;
+  runLive?: typeof runLive;
 }
 
 interface RunnableCliCommand extends CliCommandSpec {
@@ -179,63 +187,23 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
     allowPositionals: false,
     options: {
       strict: flag("Exit non-zero on fidelity diffs or leaked PIDs"),
-      json: flag("Emit JSON report"),
-      "no-bench": flag("Skip the warm-pool latency microbenchmark"),
       "golden-mode": option("<headless-new|headed>", "Reference Chrome mode (default: headless-new)"),
-      out: option("<path>", "Write JSON report to file"),
+      ...REPORT_OPTIONS,
     },
     run: async (parsed) => {
-      const strict = parsed.values.strict === true;
-      const jsonOnly = parsed.values.json === true;
-      const includeBench = parsed.values["no-bench"] !== true;
-      const outPath = getTrimmedString(parsed.values.out);
-      const modeRaw =
-        typeof parsed.values["golden-mode"] === "string" ? parsed.values["golden-mode"].trim() : undefined;
-      if (modeRaw !== undefined && modeRaw !== "headless-new" && modeRaw !== "headed") {
-        console.error(`Invalid --golden-mode: "${modeRaw}" (expected headless-new|headed)`);
+      const mode = getTrimmedString(parsed.values["golden-mode"]) ?? "headless-new";
+      if (mode !== "headless-new" && mode !== "headed") {
+        console.error(`Invalid --golden-mode: "${mode}" (expected headless-new|headed)`);
         return 1;
       }
-      const goldenMode: GoldenMode = modeRaw === "headed" ? "headed" : "headless-new";
-      const [{ formatOracleMarkdown, hasStrictFailures, runOracleSuite }, { runPostRuntimeOracleCheck }] =
-        await Promise.all([import("@belljar/oracle"), import("@belljar/evals")]);
-
-      let report = await runOracleSuite({ goldenMode });
-      // Retry golden reference only when Chrome's own speculative preconnect caused TLS 1.3 PSK resumption (0x0029) on the reference capture.
-      for (let attempt = 0; attempt < 4; attempt++) {
-        if (!report.captures[0]?.documentRequest?.tlsClientHello?.extensions.includes("0029")) break;
-        report = await runOracleSuite({ goldenMode });
-      }
-      if (includeBench) {
-        const { runWarmPoolBenchmark } = await import("@belljar/engine/internal");
-        report.warmPoolBench = (await runWarmPoolBenchmark(5)) as unknown as Record<string, unknown>;
-      }
-      const postRuntime = await runPostRuntimeOracleCheck(report.captures[0]);
-      report.comparisons.push(postRuntime.comparison);
-      const fullPayload = { ...report, postRuntimeOracle: postRuntime.summary };
-      writeJsonOut(outPath, fullPayload);
-
-      if (jsonOnly) {
-        console.log(JSON.stringify(fullPayload, null, 2));
-      } else {
-        console.log(formatOracleMarkdown(report));
-        console.log(
-          `Post-runtime Oracle (after snapshot() + run()): ${postRuntime.summary.matches}/${postRuntime.summary.totalChecked} matched, ${postRuntime.summary.diffs} diffs (high=${postRuntime.summary.bySeverity.high}, med=${postRuntime.summary.bySeverity.medium}, low=${postRuntime.summary.bySeverity.low})`,
-        );
-        if (outPath) console.log(`Saved oracle report: ${outPath}`);
-      }
-
-      if (
-        strict &&
-        (hasStrictFailures(report) ||
-          !postRuntime.summary.strictPassed ||
-          !postRuntime.summary.batchRunExecuted ||
-          !postRuntime.summary.snapshotExecuted ||
-          postRuntime.leakedPids.length > 0)
-      ) {
-        console.error("STRICT ORACLE FAILURE: fidelity diffs or leaked PIDs detected.");
-        return 1;
-      }
-      return 0;
+      const { runOracle } = await import("@belljar/evals");
+      const { formatOracleMarkdown, hasStrictFailures } = await import("@belljar/oracle");
+      const report = await runOracle(mode);
+      printReport(parsed, report, formatOracleMarkdown(report));
+      if (parsed.values.strict !== true || (!hasStrictFailures(report) && report.leakedPids.length === 0))
+        return 0;
+      console.error("STRICT ORACLE FAILURE: fidelity diffs or leaked PIDs detected.");
+      return 1;
     },
   },
   eval: {
@@ -243,23 +211,11 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
     usageLine: "eval [options]",
     summary: "Run the Tier-1 determinism and browser torture evaluation suite.",
     allowPositionals: false,
-    options: {
-      json: flag("Emit JSON report"),
-      out: option("<path>", "Write JSON report to file"),
-    },
+    options: REPORT_OPTIONS,
     run: async (parsed) => {
-      const jsonOnly = parsed.values.json === true;
-      const outPath = getTrimmedString(parsed.values.out);
-      const { formatTortureMarkdown, runTier1TortureSuite } = await import("@belljar/evals");
-      const report = await runTier1TortureSuite();
-      writeJsonOut(outPath, report);
-
-      if (jsonOnly) {
-        console.log(JSON.stringify(report, null, 2));
-      } else {
-        console.log(formatTortureMarkdown(report));
-        if (outPath) console.log(`Saved eval report: ${outPath}`);
-      }
+      const { formatTortureMarkdown, runTorture } = await import("@belljar/evals");
+      const report = await runTorture();
+      printReport(parsed, report, formatTortureMarkdown(report));
       return report.allPassed ? 0 : 1;
     },
   },
@@ -270,36 +226,22 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
     allowPositionals: false,
     options: {
       iterations: option("<n>", "Benchmark iterations (default: 5)"),
-      baseline: option("<path>", "Compare against baseline benchmark JSON"),
-      out: option("<path>", "Write JSON report to file"),
-      json: flag("Emit JSON report"),
+      baseline: option("<path>", "Compare against an earlier --out report"),
+      ...REPORT_OPTIONS,
     },
     run: async (parsed) => {
-      const jsonOnly = parsed.values.json === true;
-      const outPath = getTrimmedString(parsed.values.out);
-      const baselinePath = getTrimmedString(parsed.values.baseline);
-      const iterCheck = parseIntFlag(parsed, "iterations");
-      if (!iterCheck.ok) {
-        console.error(iterCheck.error);
+      const iterations = parseIntFlag(parsed, "iterations");
+      if (!iterations.ok) {
+        console.error(iterations.error);
         return 1;
       }
-      const iterations = iterCheck.value ?? 5;
-      const { benchmarkPassed, formatBenchMarkdown, runBenchmark } = await import("@belljar/evals");
-
+      const { formatBenchMarkdown, runBenchmark } = await import("@belljar/evals");
       const report = await runBenchmark({
-        iterations,
-        ...(baselinePath ? { baselinePath } : {}),
-        ...(outPath ? { outPath } : {}),
+        iterations: iterations.value,
+        baselinePath: getTrimmedString(parsed.values.baseline),
       });
-
-      if (jsonOnly) {
-        console.log(JSON.stringify(report, null, 2));
-      } else {
-        console.log(formatBenchMarkdown(report));
-        if (outPath) console.log(`Saved benchmark report: ${outPath}`);
-      }
-
-      return benchmarkPassed(report) ? 0 : 1;
+      printReport(parsed, report, formatBenchMarkdown(report));
+      return report.passed ? 0 : 1;
     },
   },
   "bench-live": {
@@ -313,54 +255,33 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
       flows: flag("Include multi-step flow diagnostics"),
       "no-strip-compare": flag("Skip paired asset-strip comparison"),
       "timeout-ms": option("<ms>", "Per-site navigation timeout in ms"),
-      out: option("<path>", "Write JSON report to file"),
-      json: flag("Emit JSON report"),
+      ...REPORT_OPTIONS,
     },
     run: async (parsed, _usageText, deps) => {
-      const jsonOnly = parsed.values.json === true;
-      const outPath = getTrimmedString(parsed.values.out);
-      const cohortRaw = typeof parsed.values.cohort === "string" ? parsed.values.cohort.trim() : undefined;
-      if (
-        cohortRaw !== undefined &&
-        cohortRaw !== "direct" &&
-        cohortRaw !== "isp" &&
-        cohortRaw !== "residential"
-      ) {
-        console.error(`Invalid --cohort: "${cohortRaw}" (expected direct|isp|residential)`);
+      const cohort = getTrimmedString(parsed.values.cohort) ?? "direct";
+      const sites = parseIntFlag(parsed, "sites");
+      const timeout = parseIntFlag(parsed, "timeout-ms");
+      const error =
+        cohort !== "direct" && cohort !== "isp" && cohort !== "residential"
+          ? `Invalid --cohort: "${cohort}" (expected direct|isp|residential)`
+          : !sites.ok
+            ? sites.error
+            : !timeout.ok
+              ? timeout.error
+              : undefined;
+      if (error || !sites.ok || !timeout.ok) {
+        console.error(error);
         return 1;
       }
-      const cohort = cohortRaw === "isp" || cohortRaw === "residential" ? cohortRaw : "direct";
-      const sitesCheck = parseIntFlag(parsed, "sites");
-      if (!sitesCheck.ok) {
-        console.error(sitesCheck.error);
-        return 1;
-      }
-      const timeoutCheck = parseIntFlag(parsed, "timeout-ms");
-      if (!timeoutCheck.ok) {
-        console.error(timeoutCheck.error);
-        return 1;
-      }
-      const compareAssetStrip = parsed.values["no-strip-compare"] !== true;
-      const includeFlows = parsed.values.flows === true;
-
-      const evalsMod = await import("@belljar/evals");
-      const liveRunner = deps.runLiveWebDiagnostic ?? evalsMod.runLiveWebDiagnostic;
-      const report = await liveRunner({
-        cohort,
-        compareAssetStrip,
-        includeFlows,
-        ...(sitesCheck.value !== undefined ? { maxSites: sitesCheck.value } : {}),
-        ...(timeoutCheck.value !== undefined ? { timeoutMs: timeoutCheck.value } : {}),
-        ...(outPath ? { outPath } : {}),
+      const { formatLiveMarkdown, runLive } = await import("@belljar/evals");
+      const report = await (deps.runLive ?? runLive)({
+        cohort: cohort as LiveCohort,
+        maxSites: sites.value,
+        timeoutMs: timeout.value,
+        compareAssetStrip: parsed.values["no-strip-compare"] !== true,
+        includeFlows: parsed.values.flows === true,
       });
-
-      if (jsonOnly) {
-        console.log(JSON.stringify(report, null, 2));
-      } else {
-        console.log(evalsMod.formatLiveWebMarkdown(report));
-        if (outPath) console.log(`Saved live-web report: ${outPath}`);
-      }
-
+      printReport(parsed, report, formatLiveMarkdown(report));
       return report.leakedPids.length > 0 ? 1 : 0;
     },
   },

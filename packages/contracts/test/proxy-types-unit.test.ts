@@ -97,17 +97,9 @@ describe("@belljar/contracts/proxy decoders", () => {
     ).toBe(false);
   });
 
-  test("enforces RotateProxyRequest mutual exclusion and valid payloads", () => {
+  test("a rotate request names its next proxy, or null for direct", () => {
     expect(decodeRotateProxyRequest({ proxy: null })).toEqual({ ok: true, value: { proxy: null } });
-    expect(decodeRotateProxyRequest({ poolNext: true, domain: "example.com" })).toEqual({
-      ok: true,
-      value: { poolNext: true, domain: "example.com" },
-    });
-    expect(decodeRotateProxyRequest({})).toEqual({ ok: false, reason: "proxy_or_poolNext_required" });
-    expect(decodeRotateProxyRequest({ proxy: null, poolNext: true })).toEqual({
-      ok: false,
-      reason: "proxy_and_poolNext_mutually_exclusive",
-    });
+    expect(decodeRotateProxyRequest({})).toEqual({ ok: false, reason: "proxy_required" });
     expect(decodeRotateProxyRequest({ proxy: null, extra: 1 })).toEqual({
       ok: false,
       reason: "unknown_field:extra",

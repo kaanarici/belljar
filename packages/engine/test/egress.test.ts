@@ -19,11 +19,9 @@ import {
   parseConnectAuthority,
   parseIpv6Bytes,
   parseTargetUrl,
-  parseUpstreamProxyPool,
   redactHeaders,
   redactUrl,
   resolveAndValidateTarget,
-  UpstreamProxyPool,
 } from "../src/egress.ts";
 
 async function proxyHttpRequest(
@@ -1004,54 +1002,6 @@ describe("HostEgressBroker", () => {
     }
   });
 
-  test("UpstreamProxyPool parses multi-exit lists with redacted labels, rotates round-robin, and routes around cooled-down exits", () => {
-    const raw = JSON.stringify([
-      "http://u0:secret0@198.51.100.10:8000",
-      { url: "http://u1:secret1@198.51.100.11:8001" },
-      { url: "https://u2:secret2@198.51.100.12:8443" },
-      "http://u0:secret0@198.51.100.10:8000", // duplicate ignored
-      "ftp://invalid.example:21", // unsupported protocol ignored
-    ]);
-    const configs = parseUpstreamProxyPool(raw, "isp");
-    expect(configs).toHaveLength(3);
-    expect(configs.map((c) => c.label)).toEqual(["isp-exit-0", "isp-exit-1", "isp-exit-2"]);
-
-    let clock = 1_000;
-    const pool = new UpstreamProxyPool(configs, {
-      rateLimitCooldownMs: 60_000,
-      tunnelErrorCooldownMs: 30_000,
-      now: () => clock,
-    });
-    expect(pool.size).toBe(3);
-    expect(pool.labels).toEqual(["isp-exit-0", "isp-exit-1", "isp-exit-2"]);
-
-    // Round-robin picks 0, 1, 2, 0
-    expect(pool.pickNext()?.label).toBe("isp-exit-0");
-    expect(pool.pickNext()?.label).toBe("isp-exit-1");
-    expect(pool.pickNext()?.label).toBe("isp-exit-2");
-
-    // Rate-limiting exit 0 puts it in cooldown so next pick skips to exit 1
-    pool.recordFailure(0, "rate_limit");
-    expect(pool.pickNext()?.label).toBe("isp-exit-1");
-
-    // Tunnel error on exit 1 puts it in cooldown, excluding 0 & 1 yields exit 2
-    pool.recordFailure(1, "tunnel_error");
-    expect(pool.pickNext(new Set([0, 1]))?.label).toBe("isp-exit-2");
-
-    // When all exits are in cooldown, picks the soonest-to-recover exit (exit 1 has 30s cooldown vs 60s)
-    pool.recordFailure(2, "rate_limit");
-    expect(pool.pickNext()?.label).toBe("isp-exit-1");
-
-    // Health summary contains zero URLs/credentials/IPs
-    const summaryJson = JSON.stringify(pool.getHealthSummary());
-    expect(summaryJson).not.toContain("secret");
-    expect(summaryJson).not.toContain("198.51.100");
-
-    // Advancing clock clears cooldown
-    clock += 65_000;
-    expect(pool.getHealthSummary().every((h) => !h.inCooldown)).toBe(true);
-  });
-
   test("HostEgressBroker.bind switches upstream proxy per lease without leaking labels", async () => {
     const startMockProxy = async (tag: string) => {
       const server = http.createServer((req, res) => {
@@ -1334,16 +1284,7 @@ describe("HostEgressBroker", () => {
     }
   });
 
-  test("parseUpstreamProxyPool defaults allowUpstreamHostnameResolution to false (sending validated literal IP on CONNECT) and counts proxyFailovers even when all fallbacks fail", async () => {
-    const defaultConfigs = parseUpstreamProxyPool("http://u:p@127.0.0.1:9999", "isp");
-    expect(defaultConfigs).toHaveLength(1);
-    expect(defaultConfigs[0]!.allowUpstreamHostnameResolution).toBe(false);
-
-    const optInConfigs = parseUpstreamProxyPool("http://u:p@127.0.0.1:9999", "isp", {
-      allowUpstreamHostnameResolution: true,
-    });
-    expect(optInConfigs[0]!.allowUpstreamHostnameResolution).toBe(true);
-
+  test("CONNECT sends the validated literal IP unless the operator opts in, and counts proxyFailovers even when all fallbacks fail", async () => {
     // Verify CONNECT sends the validated literal IP (127.0.0.1) for localhost by default,
     // and only sends the hostname when allowUpstreamHostnameResolution: true is explicitly opted in!
     const receivedAuthorities: string[] = [];
@@ -1362,22 +1303,19 @@ describe("HostEgressBroker", () => {
     await once(refusingProxy, "listening");
     const proxyPort = (refusingProxy.address() as net.AddressInfo).port;
 
-    const poolDefaults = parseUpstreamProxyPool(
-      [`http://u1:s1@127.0.0.1:${proxyPort}`, `http://u2:s2@127.0.0.1:${proxyPort}`].join(","),
-      "isp",
-    );
-    expect(poolDefaults[0]!.allowUpstreamHostnameResolution).toBe(false);
-    expect(poolDefaults[1]!.allowUpstreamHostnameResolution).toBe(false);
-
+    const exits = ["u1:s1", "u2:s2"].map((user) => ({
+      url: `http://${user}@127.0.0.1:${proxyPort}`,
+      tier: "isp" as const,
+    }));
     const defaultBroker = await HostEgressBroker.start({
       upstreamProxy: {
-        ...poolDefaults[0]!,
-        fallbackProxies: [poolDefaults[1]!],
+        ...exits[0]!,
+        fallbackProxies: [exits[1]!],
       },
     });
     const optInBroker = await HostEgressBroker.start({
       upstreamProxy: {
-        ...poolDefaults[0]!,
+        ...exits[0]!,
         allowUpstreamHostnameResolution: true,
       },
     });
@@ -1427,156 +1365,6 @@ describe("HostEgressBroker", () => {
       await optInBroker.close();
       await new Promise<void>((r) => refusingProxy.close(() => r()));
     }
-  });
-
-  test("parseUpstreamProxyPool supports multi-vendor residential tags, distinct-host grouping, and strict secret redaction", () => {
-    const taggedRaw = [
-      "vendor=decodo http://dec_user:dec_secret_1@gate.decodo.invalid:10001",
-      "vendor=decodo|http://dec_user2:dec_secret_2@gate.decodo.invalid:10002",
-      "brightdata=http://bd_user:bd_secret_3@brd.superproxy.invalid:22225",
-      "http://oxy_user:oxy_secret_4@pr.oxylabs.invalid:7777#vendor=oxylabs",
-      "vendor=198.51.100.77 http://ip_user:ip_secret_5@198.51.100.77:9000", // IP vendor rejected -> redacted group
-    ].join("\n");
-
-    const tagged = parseUpstreamProxyPool(taggedRaw, "residential", {
-      labelPrefix: "residential-exit",
-      allowUpstreamHostnameResolution: true,
-    });
-    expect(tagged).toHaveLength(5);
-    expect(tagged.map((c) => c.vendor)).toEqual(["decodo", "decodo", "brightdata", "oxylabs", "vendor-0"]);
-    expect(tagged.map((c) => c.label)).toEqual([
-      "residential-exit-decodo-0",
-      "residential-exit-decodo-1",
-      "residential-exit-brightdata-2",
-      "residential-exit-oxylabs-3",
-      "residential-exit-4",
-    ]);
-    // Fragment `#vendor=oxylabs` must be stripped from the actual proxy URL
-    expect(tagged[3]?.url).toBe("http://oxy_user:oxy_secret_4@pr.oxylabs.invalid:7777");
-
-    // Distinct-host grouping without explicit vendor tags keeps backwards-compatible labels
-    const untaggedRaw = [
-      "http://u1:secret_a@provider-a.invalid:10001",
-      "http://u2:secret_b@provider-a.invalid:10002",
-      "http://u3:secret_c@provider-b.invalid:22225",
-    ].join(",");
-    const untagged = parseUpstreamProxyPool(untaggedRaw, "residential");
-    expect(untagged).toHaveLength(3);
-    expect(untagged.map((c) => c.label)).toEqual([
-      "residential-exit-0",
-      "residential-exit-1",
-      "residential-exit-2",
-    ]);
-    expect(untagged.map((c) => c.vendor)).toEqual(["vendor-0", "vendor-0", "vendor-1"]);
-
-    // JSON object format with optional vendor field
-    const jsonParsed = parseUpstreamProxyPool(
-      JSON.stringify([
-        { url: "http://u1:s1@a.invalid:10001", vendor: "Decodo" },
-        { url: "http://u2:s2@b.invalid:22225", vendor: "IPRoyal" },
-      ]),
-      "residential",
-    );
-    expect(jsonParsed.map((c) => c.vendor)).toEqual(["decodo", "iproyal"]);
-  });
-
-  test("UpstreamProxyPool enforces per-domain vendor cooldown, rotates to alternate vendors, recovers after TTL expiry, and leaks zero secrets", () => {
-    const entries = parseUpstreamProxyPool(
-      [
-        "vendor=decodo http://dec_u1:dec_pass_1@gate.decodo.invalid:10001",
-        "vendor=decodo http://dec_u2:dec_pass_2@gate.decodo.invalid:10002",
-        "vendor=brightdata http://bd_u:bd_pass_3@brd.superproxy.invalid:22225",
-        "vendor=oxylabs http://oxy_u:oxy_pass_4@pr.oxylabs.invalid:7777",
-      ].join(","),
-      "residential",
-    );
-
-    let clock = 10_000;
-    const pool = new UpstreamProxyPool(entries, {
-      domainBlockCooldownMs: 120_000,
-      now: () => clock,
-    });
-    expect(pool.vendors).toEqual(["decodo", "brightdata", "oxylabs"]);
-    expect(pool.vendorCount).toBe(3);
-
-    // First selection for kayak.com picks decodo exit 0
-    const first = pool.select({ domain: "https://www.kayak.com/flights" });
-    expect(first?.index).toBe(0);
-    expect(first?.vendor).toBe("decodo");
-
-    // Record ASN / silent challenge block against decodo on kayak.com (including dirty secret text in reason to verify sanitization)
-    pool.recordDomainBlock(
-      0,
-      "https://www.kayak.com/flights",
-      "akamai_sensor_shell via http://dec_u1:dec_pass_1@198.51.100.55:10001 Basic dGVzdDpzZWNyZXQ=",
-    );
-
-    // Both decodo exits (0 and 1) must be skipped for kayak.com; next select rotates directly to brightdata!
-    expect(pool.isDomainBlocked(0, "kayak.com")).toBe(true);
-    expect(pool.isDomainBlocked(1, "www.kayak.com")).toBe(true);
-    expect(pool.isDomainBlocked(2, "kayak.com")).toBe(false);
-
-    const second = pool.select({ domain: "kayak.com" });
-    expect(second?.vendor).toBe("brightdata");
-    expect(second?.index).toBe(2);
-
-    // Unrelated domain is NOT affected by kayak.com cooldown; decodo remains healthy for example.org!
-    expect(pool.isDomainBlocked(0, "example.org")).toBe(false);
-    const otherDomainPick = pool.select({ domain: "example.org" });
-    expect(otherDomainPick?.vendor).toBe("oxylabs");
-    const nextOtherDomainPick = pool.select({ domain: "example.org" });
-    expect(nextOtherDomainPick?.vendor).toBe("decodo");
-
-    // Block brightdata (by label) and oxylabs (by vendor name) on kayak.com with different TTLs
-    clock += 10_000;
-    pool.recordDomainBlock("residential-exit-brightdata-2", "kayak.com", "http_403_block", {
-      cooldownMs: 60_000,
-    });
-    pool.recordDomainBlock("oxylabs", "kayak.com", "kasada_challenge", { cooldownMs: 180_000 });
-
-    // With allowCooledFallback: false, all vendors blocked -> returns null (caller escalates tier or handoffs)
-    expect(pool.hasHealthyExit({ domain: "kayak.com" })).toBe(false);
-    expect(pool.select({ domain: "kayak.com", allowCooledFallback: false })).toBeNull();
-
-    // With default fallback, selects soonest-to-recover vendor (brightdata expires at 80_000 vs decodo 130_000 vs oxylabs 200_000)
-    expect(pool.select({ domain: "kayak.com" })?.vendor).toBe("brightdata");
-
-    // Snapshot health summary must NEVER leak credentials, proxy hostnames, Basic auth, or IPs
-    const summary = pool.getHealthSummary();
-    const summaryJson = JSON.stringify(summary);
-    expect(summaryJson).not.toContain("dec_u1");
-    expect(summaryJson).not.toContain("dec_pass");
-    expect(summaryJson).not.toContain("bd_pass");
-    expect(summaryJson).not.toContain("oxy_pass");
-    expect(summaryJson).not.toContain("gate.decodo.invalid");
-    expect(summaryJson).not.toContain("brd.superproxy.invalid");
-    expect(summaryJson).not.toContain("pr.oxylabs.invalid");
-    expect(summaryJson).not.toContain("198.51.100.55");
-    expect(summaryJson).not.toContain("dGVzdDpzZWNyZXQ=");
-    expect(summary[0]?.domainBlocks).toBe(1);
-    expect(summary[0]?.activeDomainCooldowns?.[0]?.domain).toBe("kayak.com");
-
-    // Advance clock past brightdata's 60s cooldown (to 81_000) -> brightdata recovers first!
-    clock = 81_000;
-    expect(pool.isDomainBlocked(2, "kayak.com")).toBe(false);
-    expect(pool.isDomainBlocked(0, "kayak.com")).toBe(true);
-    expect(pool.hasHealthyExit({ domain: "kayak.com" })).toBe(true);
-    expect(pool.select({ domain: "kayak.com", allowCooledFallback: false })?.vendor).toBe("brightdata");
-
-    // Advance clock past all cooldowns (to 205_000) -> decodo and oxylabs fully recover!
-    clock = 205_000;
-    expect(pool.isDomainBlocked(0, "kayak.com")).toBe(false);
-    expect(pool.isDomainBlocked(3, "kayak.com")).toBe(false);
-    expect(pool.getHealthSummary().every((h) => h.activeDomainCooldowns === undefined)).toBe(true);
-
-    // Exit-scoped block cools down only exit 0, leaving sibling decodo exit 1 available
-    pool.recordDomainBlock(0, "kayak.com", "single_exit_block", { scope: "exit", cooldownMs: 30_000 });
-    expect(pool.isDomainBlocked(0, "kayak.com")).toBe(true);
-    expect(pool.isDomainBlocked(1, "kayak.com")).toBe(false);
-
-    // recordSuccess with domain clears domain cooldown early
-    pool.recordSuccess(0, "kayak.com");
-    expect(pool.isDomainBlocked(0, "kayak.com")).toBe(false);
   });
 
   test("HostEgressBroker and QuietBrowserControl cap per-lease receipts at MAX_RECEIPTS_PER_LEASE with FIFO ring eviction", async () => {
@@ -1773,7 +1561,7 @@ describe("HostEgressBroker", () => {
     }
   });
 
-  test("parseConnectAuthority enforces strict 1..65535 port digits and UpstreamProxyPool captures now() once", () => {
+  test("parseConnectAuthority enforces strict 1..65535 port digits", () => {
     expect(parseConnectAuthority("example.com:443")).toEqual({
       protocol: "https:",
       hostname: "example.com",
@@ -1793,30 +1581,6 @@ describe("HostEgressBroker", () => {
     expect(parseConnectAuthority("example.com:0")).toBeNull();
     expect(parseConnectAuthority("example.com:0443")).toBeNull();
     expect(parseConnectAuthority("example.com:65536")).toBeNull();
-
-    let nowCalls = 0;
-    const pool = new UpstreamProxyPool(
-      parseUpstreamProxyPool("http://u:p@proxy-a.invalid:8080", "residential"),
-      {
-        now: () => {
-          nowCalls += 1;
-          return 100_000;
-        },
-      },
-    );
-    pool.recordDomainBlock(0, "example.com", "blocked", { cooldownMs: 10_000 });
-
-    nowCalls = 0;
-    expect(pool.isDomainBlocked(0, "example.com")).toBe(true);
-    expect(nowCalls).toBe(1);
-
-    nowCalls = 0;
-    expect(pool.select({ domain: "example.com" })).not.toBeNull();
-    expect(nowCalls).toBe(1);
-
-    nowCalls = 0;
-    expect(pool.getHealthSummary().length).toBe(1);
-    expect(nowCalls).toBe(1);
   });
 
   test("BoundedRing preserves FIFO order across wrap-around, counts dropped items, and clears cleanly", () => {

@@ -14,12 +14,7 @@ import {
 import type { AuditService } from "@belljar/contracts/audit";
 import type { ControlStore } from "@belljar/contracts/control-store";
 import { parsePemCertificates } from "@belljar/contracts/proxy";
-import {
-  LocalLeaseProvider,
-  type LocalLeaseProviderOptions,
-  sweepStaleExtensionDirs,
-  type UpstreamProxyPool,
-} from "@belljar/engine";
+import { LocalLeaseProvider, type LocalLeaseProviderOptions, sweepStaleExtensionDirs } from "@belljar/engine";
 import { sweepOrphanedSessionDirsOnce } from "@belljar/engine/internal";
 import { type EncryptedProfileStore, sweepStaleRecordingDirs } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
@@ -82,8 +77,6 @@ export interface CreateDaemonOptions extends WebhookOptions {
   allowLoopbackGraduatedReads?: boolean;
   /** Lets `POST /v1/fetch` name loopback origins. Default false (403 `loopback_origin_forbidden`). */
   allowLoopbackFetch?: boolean;
-  /** Exits for `POST /v1/leases/:id/proxy` with `poolNext: true`. */
-  proxyPool?: UpstreamProxyPool;
   /** Lets an explicit proxy rotation name a loopback proxy host. Default false (403 `proxy_host_forbidden`). */
   allowLoopbackProxy?: boolean;
   /** Lets explicit proxy rotations enable remote DNS (`socks5h:` / `allowUpstreamHostnameResolution`). Default false. */
@@ -300,7 +293,6 @@ export function startDaemon(options: CreateDaemonOptions): DaemonHttpServer {
     ...(options.artifactStore ? { artifactStore: options.artifactStore } : {}),
     ...(options.onLeaseAdmitted ? { onLeaseAdmitted: options.onLeaseAdmitted } : {}),
     ...(options.onMutation ? { onMutation: options.onMutation } : {}),
-    ...(options.proxyPool ? { proxyPool: options.proxyPool } : {}),
     ...(options.allowLoopbackProxy ? { allowLoopbackProxy: true } : {}),
     ...(options.allowRemoteProxyDns ? { allowRemoteProxyDns: true } : {}),
     ...(caBundlePem ? { caBundlePem } : {}),

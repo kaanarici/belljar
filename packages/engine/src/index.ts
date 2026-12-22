@@ -33,11 +33,9 @@ export {
   type ChromeScreenInfoOptions,
 } from "./chrome-identity-args.ts";
 export { QuietBrowserControl } from "./control.ts";
-export {
-  type ParsedUpstreamProxyEntry,
-  type PinnedProxyAddress,
-  type PinnedProxyHostMap,
-  parseUpstreamProxyPool,
+export type {
+  PinnedProxyAddress,
+  PinnedProxyHostMap,
 } from "./egress/proxy-config.ts";
 export { matchesProxyDomainPattern } from "./egress/proxy-routing.ts";
 export {
@@ -61,9 +59,6 @@ export {
   type SecretRegistrationTx,
   SecretVault,
   type SecretVaultLike,
-  type SelectedProxyExit,
-  type UpstreamProxyExitHealth,
-  UpstreamProxyPool,
 } from "./egress.ts";
 export {
   EXTENSION_TEMP_FORMAT,

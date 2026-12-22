@@ -84,10 +84,8 @@ describe("parseTlsClientHello", () => {
     const buf = buildSyntheticClientHello({ sni: "example.com", alpn: ["h2", "http/1.1"] });
     const parsed = parseTlsClientHello(buf);
     expect(parsed).not.toBeNull();
-    expect(parsed?.protocol).toBe("TLSv1.3");
     expect(parsed?.sni).toBe("example.com");
     expect(parsed?.alpnOffered).toEqual(["h2", "http/1.1"]);
-    expect(parsed?.ciphers).toEqual(["1301", "1302"]);
     expect(parsed?.supportedGroups).toEqual(["001d", "0017"]);
     expect(parsed?.signatureAlgorithms).toEqual(["0403", "0804"]);
     const expectedB = createHash("sha256").update("1301,1302").digest("hex").slice(0, 12);

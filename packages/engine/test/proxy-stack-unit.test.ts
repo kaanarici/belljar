@@ -12,14 +12,12 @@ import { StaleGenerationError } from "@belljar/contracts";
 import { extractSpkiPinsFromPem } from "@belljar/contracts/proxy";
 import { BrowserSlots } from "../src/browser-slots.ts";
 import { buildChromeArgs, buildChromeEnv, mergeSpkiPins, writeCaBundleFile } from "../src/chrome.ts";
-import { sanitizeBlockReason } from "../src/egress/proxy-config.ts";
 import { buildSocks5AuthRequest, buildSocks5ConnectRequest } from "../src/egress/socks5.ts";
 import {
   dialSocks5,
   HostEgressBroker,
   matchesProxyDomainPattern,
   parseUpstreamProxyConfig,
-  parseUpstreamProxyPool,
   resolveProxyChainForHost,
   Socks5Error,
 } from "../src/egress.ts";
@@ -454,15 +452,6 @@ describe("SOCKS5 wire encoding", () => {
     const remote = parseUpstreamProxyConfig({ url: "socks5h://10.0.0.9:9050", tier: "residential" });
     expect(remote.allowUpstreamHostnameResolution).toBe(true);
     expect(remote.port).toBe(9050);
-    const pool = parseUpstreamProxyPool(
-      "socks5h://u:p@10.0.0.1:1080, vendor=acme socks5://u:p@10.0.0.2",
-      "isp",
-    );
-    expect(pool.map((e) => e.allowUpstreamHostnameResolution)).toEqual([true, false]);
-    expect(pool[1]?.vendor).toBe("acme");
-    expect(sanitizeBlockReason(`bad socks5h://${SECRET_USER}:${SECRET_PASS}@10.0.0.9:1080`)).not.toContain(
-      SECRET_PASS,
-    );
   });
 });
 

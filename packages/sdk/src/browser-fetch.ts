@@ -19,9 +19,6 @@ export async function rotateSessionProxy(
     rotateProxy?: (r: Contracts.RotateProxyRequest) => Promise<Contracts.RotateProxyReply>;
   };
   if (typeof remote.rotateProxy === "function") return await remote.rotateProxy(req);
-  if (req.proxy !== undefined && req.poolNext) throw new Error("proxy and poolNext are mutually exclusive");
-  if (req.poolNext) throw new Error("poolNext requires a remote endpoint with a configured proxy pool");
-  if (req.proxy === undefined) throw new Error("rotateProxy requires proxy or poolNext");
   const local = provider as {
     rotateLeaseProxy?: (
       id: string,
@@ -33,9 +30,8 @@ export async function rotateSessionProxy(
   if (typeof local.rotateLeaseProxy !== "function") {
     throw new Error("This lease provider does not support rotateProxy");
   }
-  const opts =
-    req.closeActiveConnections !== undefined ? { closeActiveConnections: req.closeActiveConnections } : {};
-  return local.rotateLeaseProxy(lease.leaseId, lease.generation, req.proxy, opts);
+  const { closeActiveConnections } = req;
+  return local.rotateLeaseProxy(lease.leaseId, lease.generation, req.proxy, { closeActiveConnections });
 }
 
 const REMOTE_FETCH_KEYS = [

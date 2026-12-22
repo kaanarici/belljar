@@ -8,97 +8,30 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseDaemonCliArgs } from "@belljar/daemon";
 import { isProcessAlive } from "@belljar/engine";
-import type { LiveWebDiagnosticReport, RunLiveWebDiagnosticOptions } from "@belljar/evals";
+import type { LiveOptions, LiveReport } from "@belljar/evals";
 import { runRouterMain } from "@belljar/fleet";
 import { runCli } from "../src/cli.ts";
 
-function makeStubLiveReport(includeFlows: boolean): LiveWebDiagnosticReport {
-  const emptyCounts = {
-    usable_content: 0,
-    challenge_gated: 0,
-    http_429_rate_limit: 0,
-    http_403_block: 0,
-    http_error: 0,
-    empty_hydration: 0,
-    error: 0,
-  };
-  return {
-    generatedAt: "2026-12-09T00:00:00.000Z",
-    fixtureScope: "public-live-web",
-    cohort: "direct",
-    egressLabel: "direct",
-    hostPlatform: process.platform,
-    hostOsRelease: "0.0.0",
-    hostArch: process.arch,
-    engineVersion: "test",
-    engineDigest: "sha256:0",
-    tlsReality: { ok: true },
-    sitesTested: 0,
-    classificationCounts: {
-      unstripped: { ...emptyCounts },
-      stripped: { ...emptyCounts },
-    },
-    assetStripSavings: {
-      pairedSites: 0,
-      usablePairs: 0,
-      firstAttempt: {
-        unstripped: { usable: 0, visits: 0, missing: 0, attempts: 0 },
-        stripped: { usable: 0, visits: 0, missing: 0, attempts: 0 },
+test("bench-live passes its flags to the live run", async () => {
+  const received: LiveOptions[] = [];
+  const run = (...flags: string[]) =>
+    runCli(["bench-live", "--json", ...flags], {
+      runLive: async (options = {}) => {
+        received.push(options);
+        return { attempts: [], usableRate: {}, flows: [], leakedPids: [] } as unknown as LiveReport;
       },
-      unpairedSites: 0,
-      usableUnstripped: 0,
-      usableStripped: 0,
-      observedUsableRate: { unstripped: 0, stripped: 0 },
-      medianBilledBytesUnstripped: 0,
-      medianBilledBytesStripped: 0,
-      meanBilledBytesUnstripped: 0,
-      meanBilledBytesStripped: 0,
-      savedBytesPerTaskMean: 0,
-      byteSavingsPct: null,
-    },
-    attempts: [],
-    ...(includeFlows
-      ? {
-          flows: {
-            total: 1,
-            passed: 1,
-            challengeGated: 0,
-            rateLimited: 0,
-            httpBlocked: 0,
-            failed: 0,
-            flows: [],
-          },
-        }
-      : {}),
-    leakedPids: [],
-  };
-}
-
-describe("CLI bench-live flag wiring", () => {
-  test("forwards --flows, --sites, --cohort, and --no-strip-compare accurately to runLiveWebDiagnostic", async () => {
-    const received: RunLiveWebDiagnosticOptions[] = [];
-    const stubRunner = async (opts: RunLiveWebDiagnosticOptions = {}): Promise<LiveWebDiagnosticReport> => {
-      received.push(opts);
-      return makeStubLiveReport(Boolean(opts.includeFlows));
-    };
-
-    const codeWithFlows = await runCli(
-      ["bench-live", "--cohort", "direct", "--sites", "2", "--flows", "--no-strip-compare", "--json"],
-      { runLiveWebDiagnostic: stubRunner },
-    );
-    expect(codeWithFlows).toBe(0);
-    expect(received[0]?.cohort).toBe("direct");
-    expect(received[0]?.maxSites).toBe(2);
-    expect(received[0]?.includeFlows).toBe(true);
-    expect(received[0]?.compareAssetStrip).toBe(false);
-
-    const codeDefault = await runCli(["bench-live", "--cohort", "direct", "--json"], {
-      runLiveWebDiagnostic: stubRunner,
     });
-    expect(codeDefault).toBe(0);
-    expect(received[1]?.includeFlows).toBe(false);
-    expect(received[1]?.compareAssetStrip).toBe(true);
+  expect(await run("--cohort", "isp", "--sites", "2", "--flows", "--no-strip-compare")).toBe(0);
+  expect(received[0]).toMatchObject({
+    cohort: "isp",
+    maxSites: 2,
+    includeFlows: true,
+    compareAssetStrip: false,
   });
+  expect(await run()).toBe(0);
+  expect(received[1]).toMatchObject({ cohort: "direct", includeFlows: false, compareAssetStrip: true });
+  expect(await run("--cohort", "mobile")).toBe(1);
+  expect(received).toHaveLength(2);
 });
 
 describe("Stateful CLI browse lifecycle", () => {

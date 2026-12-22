@@ -247,14 +247,10 @@ describe("SDK remote proxy & fetch helpers (zero-Chrome)", () => {
     expect(seen[0]?.headers.get("content-type")).toBe("application/json");
     expect(seen[0]?.body).toEqual(explicitReq);
 
-    const poolReq: RotateProxyRequest = { poolNext: true, domain: "example.com" };
-    await session.rotateProxy(poolReq);
-    expect(seen[1]?.body).toEqual(poolReq);
-
     // 409 stale_generation -> StaleGenerationError
     nextStatus = 409;
     nextPayload = { error: { code: "stale_generation", reason: "generation_mismatch" } };
-    await expect(session.rotateProxy({ poolNext: true })).rejects.toBeInstanceOf(StaleGenerationError);
+    await expect(session.rotateProxy({ proxy: null })).rejects.toBeInstanceOf(StaleGenerationError);
 
     // 410 lease_expired -> LeaseExpiredError
     nextStatus = 410;
@@ -267,14 +263,14 @@ describe("SDK remote proxy & fetch helpers (zero-Chrome)", () => {
         leaseId: "lease-99",
         generation: 7,
         bearerToken: "grant-tok-xyz",
-        request: { poolNext: true },
+        request: { proxy: null },
       }),
     ).rejects.toBeInstanceOf(LeaseExpiredError);
 
     // 503 -> RemoteHttpError
     nextStatus = 503;
     nextPayload = { error: { code: "service_unavailable", reason: "no_healthy_proxy", retryable: true } };
-    await expect(session.rotateProxy({ poolNext: true })).rejects.toBeInstanceOf(RemoteHttpError);
+    await expect(session.rotateProxy({ proxy: null })).rejects.toBeInstanceOf(RemoteHttpError);
 
     // Closed control must return a rejected promise (not a synchronous throw).
     await control.close();
@@ -285,7 +281,7 @@ describe("SDK remote proxy & fetch helpers (zero-Chrome)", () => {
     expect(caughtClosed).toBeInstanceOf(Error);
   });
 
-  test("local session.rotateProxy calls provider.rotateLeaseProxy with exact args and rejects poolNext", async () => {
+  test("local session.rotateProxy calls provider.rotateLeaseProxy with exact args", async () => {
     const calls: Array<{
       leaseId: string;
       generation: number;
@@ -349,10 +345,6 @@ describe("SDK remote proxy & fetch helpers (zero-Chrome)", () => {
     const r2 = await session.rotateProxy({ proxy: null });
     expect(r2).toMatchObject({ ok: true, tier: "direct", hasUpstreamProxy: false, rotationCount: 2 });
     expect(calls[1]).toEqual({ leaseId: "l-local", generation: 5, nextProxy: null, opts: {} });
-
-    await expect(session.rotateProxy({ poolNext: true })).rejects.toThrow("poolNext");
-    await expect(session.rotateProxy({ proxy: nextProxy, poolNext: true })).rejects.toThrow("mutually");
-    await expect(session.rotateProxy({})).rejects.toThrow("proxy or poolNext");
   });
 
   test("remote browser.fetch sends POST /v1/fetch with apiKey and returns RemoteFetchReply including egressMeteringStats", async () => {

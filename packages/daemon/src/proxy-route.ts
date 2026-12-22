@@ -86,32 +86,6 @@ export async function assertPublicProxyHosts(
   return pins;
 }
 
-/** Picks the next exit: an explicit config (checked + pinned), `null` for direct, or the pool's next healthy exit. */
-async function nextProxy(
-  manager: DaemonLeaseManager,
-  request: ReturnType<typeof decodeRotateProxyRequest> & { ok: true },
-  resolve: ProxyHostLookup | undefined,
-): Promise<{ proxy: UpstreamProxyConfig | null; pinnedProxyHosts?: PinnedProxyHostMap }> {
-  const { value } = request;
-  if (value.poolNext) {
-    const pool = manager.proxyPool;
-    if (!pool) throw badRequest("proxy_pool_unavailable");
-    const exit = pool.select({
-      ...(value.domain ? { domain: value.domain } : {}),
-      allowCooledFallback: false,
-    });
-    if (!exit) throw new DaemonHttpError(503, "service_unavailable", "no_healthy_proxy_exit");
-    return { proxy: exit.config };
-  }
-  const proxy = value.proxy ?? null;
-  if (!proxy) return { proxy: null };
-  const pinnedProxyHosts = await assertPublicProxyHosts(proxy, manager.allowLoopbackProxy, resolve);
-  if (usesRemoteProxyDns(proxy) && !manager.allowRemoteProxyDns) {
-    throw new DaemonHttpError(403, "forbidden", "remote_proxy_dns_forbidden");
-  }
-  return { proxy, pinnedProxyHosts };
-}
-
 /** Full session grant plus If-Match on the live generation; never logs the proxy URL, host or credentials. */
 export async function handleLeaseProxyRotate(
   req: Request,
@@ -128,7 +102,13 @@ export async function handleLeaseProxyRotate(
   }
   const decoded = decodeRotateProxyRequest(await readBoundedJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
   if (!decoded.ok) throw badRequest(decoded.reason);
-  const { proxy: next, pinnedProxyHosts } = await nextProxy(manager, decoded, resolve);
+  const { proxy, closeActiveConnections } = decoded.value;
+  const pinnedProxyHosts = proxy
+    ? await assertPublicProxyHosts(proxy, manager.allowLoopbackProxy, resolve)
+    : undefined;
+  if (proxy && usesRemoteProxyDns(proxy) && !manager.allowRemoteProxyDns) {
+    throw new DaemonHttpError(403, "forbidden", "remote_proxy_dns_forbidden");
+  }
   // Re-verify the grant and generation after async body read & DNS lookup so a revoked grant cannot rotate.
   const rechecked = manager.access.authorizeLeaseFiles(leaseId, bearer, "full");
   if (generation !== manager.generationOf(rechecked.managed)) {
@@ -140,10 +120,9 @@ export async function handleLeaseProxyRotate(
   }
   let reply: RotateProxyReply;
   try {
-    const { closeActiveConnections } = decoded.value;
-    reply = backend.rotateLeaseProxy(leaseId, generation, next, {
-      ...(closeActiveConnections !== undefined ? { closeActiveConnections } : {}),
-      ...(pinnedProxyHosts ? { pinnedProxyHosts } : {}),
+    reply = backend.rotateLeaseProxy(leaseId, generation, proxy, {
+      closeActiveConnections,
+      pinnedProxyHosts,
     });
   } catch (error) {
     if (error instanceof StaleGenerationError) {

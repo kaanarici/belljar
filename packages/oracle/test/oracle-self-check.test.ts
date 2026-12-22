@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { generateChromeBrandList } from "@belljar/engine";
 import { diffOracleCaptures, hasStrictFailures, type OracleReport } from "../src/diff.ts";
 import type { OracleCapture } from "../src/server.ts";
+import type { TlsClientHelloInfo } from "../src/tls.ts";
 
 const CHROME_159_FULL = "159.0.7501.42";
 const CHROME_159_BRANDS = generateChromeBrandList(159);
@@ -11,7 +12,7 @@ function formatBrandsHeader(brands: ReadonlyArray<{ brand: string; version: stri
   return brands.map((b) => `"${b.brand}";v="${b.version}"`).join(", ");
 }
 
-function makeChrome159Capture(overrides: Partial<OracleCapture> = {}): OracleCapture {
+function makeChrome159Capture() {
   const secChUa = formatBrandsHeader(CHROME_159_BRANDS);
   const secChUaFull = formatBrandsHeader(CHROME_159_FULL_LIST);
 
@@ -22,26 +23,18 @@ function makeChrome159Capture(overrides: Partial<OracleCapture> = {}): OracleCap
     browserVersion: CHROME_159_FULL,
     durationMs: 115,
     documentRequest: {
-      path: "/",
-      httpVersion: "2.0",
       alpnProtocol: "h2",
-      tlsProtocol: "TLSv1.3",
-      tlsCipher: "TLS_AES_128_GCM_SHA256",
       h2Settings: { initialWindowSize: 6291456 },
       tlsClientHello: {
-        protocol: "TLSv1.3",
         ja4: "t13i1516h2_8daaf6152771_cb7bf5808d99",
         sni: null,
         alpnOffered: ["h2", "http/1.1"],
-        cipherCount: 15,
-        extensionCount: 16,
-        ciphers: ["1301", "1302", "1303"],
         extensions: ["0010", "002b"],
         supportedGroups: ["11ec", "001d", "0017"],
         signatureAlgorithms: ["0403", "0804"],
-      },
+      } as TlsClientHelloInfo | null,
       headerOrder: [":method", "user-agent", "sec-ch-ua"],
-      headers: {
+      headers: <Record<string, string>>{
         "sec-ch-ua": secChUa,
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": '"Linux"',
@@ -49,15 +42,11 @@ function makeChrome159Capture(overrides: Partial<OracleCapture> = {}): OracleCap
       },
     },
     fetchRequest: {
-      path: "/echo",
-      httpVersion: "2.0",
       alpnProtocol: "h2",
-      tlsProtocol: "TLSv1.3",
-      tlsCipher: "TLS_AES_128_GCM_SHA256",
       h2Settings: { initialWindowSize: 6291456 },
       tlsClientHello: null,
       headerOrder: [":method", "sec-ch-ua"],
-      headers: {
+      headers: <Record<string, string>>{
         "sec-ch-ua": secChUa,
         "sec-ch-ua-platform": '"Linux"',
         "sec-ch-ua-platform-version": '""',
@@ -116,10 +105,10 @@ function makeChrome159Capture(overrides: Partial<OracleCapture> = {}): OracleCap
         webgl2Present: true,
         webglVendor: "WebKit",
         webglRenderer: "WebKit WebGL",
-        webglUnmaskedVendor: "Google Inc. (Google)",
-        webglUnmaskedRenderer: "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))",
+        webglUnmaskedVendor: "Google Inc. (Google)" as string | null,
+        webglUnmaskedRenderer: "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))" as string | null,
         webglRendererClass: "angle-swiftshader",
-        webglMaxTextureSize: 8192,
+        webglMaxTextureSize: 8192 as number | null,
         webgpuPresent: true,
         canvasSupported: true,
         canvasSha256: "canvas-sha-159",
@@ -176,15 +165,16 @@ function makeChrome159Capture(overrides: Partial<OracleCapture> = {}): OracleCap
       cdpProbes: {
         errorStackGetterTriggered: false,
         consoleObjectGetterTriggered: false,
-        leakedGlobals: [],
+        leakedGlobals: [] as string[],
       },
       timing: { domContentLoadedMs: 18, loadMs: 24 },
     },
-    ...overrides,
   };
 }
 
-function makeMatchingCandidate(reference: OracleCapture): OracleCapture {
+type TestCapture = ReturnType<typeof makeChrome159Capture>;
+
+function makeMatchingCandidate(reference: TestCapture): TestCapture {
   const cloned = structuredClone(reference);
   cloned.profile = "belljar-engine";
   cloned.engine = "belljar-engine-quiet-cdp";
@@ -474,15 +464,7 @@ describe("oracle self-check (seeded negative controls across all 55 signals & ev
     expect(cmp.summary.unavailable).toBe(5);
     expect(cmp.summary.totalChecked).toBe(50);
     expect(cmp.summary.matches).toBe(50);
-    expect(cmp.validity).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          observation: "webgl",
-          referenceStatus: "unavailable",
-          candidateStatus: "unavailable",
-        }),
-      ]),
-    );
+    expect(cmp.validityFailures).toEqual([]);
     expect(cmp.skippedSignals).toEqual(
       expect.arrayContaining([
         "graphics.webgl1Present",
@@ -492,5 +474,14 @@ describe("oracle self-check (seeded negative controls across all 55 signals & ev
         "graphics.webglMaxTextureSize",
       ]),
     );
+  });
+
+  test("(m) a candidate that reloads is a difference: only the reference is taken again", () => {
+    const reference = makeChrome159Capture();
+    const candidate = makeMatchingCandidate(reference);
+    candidate.documentRequest.headerOrder.unshift("cache-control");
+    candidate.documentRequest.headers["cache-control"] = "max-age=0";
+    const { diffs } = diffOracleCaptures(reference, candidate);
+    expect(diffs.map((diff) => diff.signal)).toEqual(["http.document.headerOrder"]);
   });
 });

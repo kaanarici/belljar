@@ -1,5 +1,4 @@
 import type * as Contracts from "@belljar/contracts";
-import type { UpstreamProxyPool } from "@belljar/engine";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 import type { AuthenticatedApiKey } from "./actor-policy.ts";
 import type { DaemonAudit } from "./audit-wiring.ts";
@@ -82,7 +81,6 @@ export interface DaemonLeaseManagerOptions extends Contracts.WebhookOptions {
   defaultFallbackUpstreamProxies?: readonly Contracts.UpstreamProxyConfig[];
   onLeaseAdmitted?: (leaseId: string) => void;
   audit?: DaemonAudit;
-  proxyPool?: UpstreamProxyPool;
   allowLoopbackProxy?: boolean;
   /** Lets explicit proxy rotations enable remote DNS (`socks5h:` / `allowUpstreamHostnameResolution`). Default false. */
   allowRemoteProxyDns?: boolean;
@@ -97,7 +95,6 @@ export class DaemonLeaseManager {
   readonly creator: LeaseCreator;
   readonly access: LeaseAccess;
   private readonly reaper: LeaseReaper;
-  readonly proxyPool?: UpstreamProxyPool;
   readonly allowLoopbackProxy: boolean;
   readonly allowRemoteProxyDns: boolean;
   readonly caBundlePem?: string | readonly string[];
@@ -139,7 +136,6 @@ export class DaemonLeaseManager {
       maxConcurrentReaps: Math.max(1, Math.floor(options.maxConcurrentReaps ?? 4)),
       maxReapQueueDepth: Math.max(1, Math.floor(options.maxReapQueueDepth ?? 256)),
     });
-    this.proxyPool = options.proxyPool;
     this.allowLoopbackProxy = options.allowLoopbackProxy === true;
     this.allowRemoteProxyDns = options.allowRemoteProxyDns === true;
     this.caBundlePem = options.caBundlePem;

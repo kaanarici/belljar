@@ -81,7 +81,7 @@ const PROXY_KEYS = new Set([
   "routes",
 ]);
 const ROUTE_KEYS = new Set(["domainPattern", "proxy"]);
-const ROTATE_KEYS = new Set(["proxy", "poolNext", "domain", "closeActiveConnections"]);
+const ROTATE_KEYS = new Set(["proxy", "closeActiveConnections"]);
 const FETCH_KEYS = new Set([
   "url",
   "method",
@@ -102,12 +102,8 @@ const FETCH_KEYS = new Set([
 ]);
 
 export interface RotateProxyRequest {
-  /** Explicit new proxy config, or `null` to reset to direct egress. Mutually exclusive with `poolNext`. */
-  readonly proxy?: UpstreamProxyConfig | null;
-  /** Rotate to the next healthy exit from the daemon's configured `UpstreamProxyPool`. */
-  readonly poolNext?: boolean;
-  /** Optional target domain hint for pool exit selection (skips exits cooled down for this domain). */
-  readonly domain?: string;
+  /** The next exit, or `null` for direct egress. */
+  readonly proxy: UpstreamProxyConfig | null;
   /** Tear down active idle/in-flight upstream sockets so the next request exits via the new IP (default true). */
   readonly closeActiveConnections?: boolean;
 }
@@ -263,35 +259,14 @@ export function decodeRotateProxyRequest(raw: unknown): DecodeResult<RotateProxy
   if (Object.keys(raw).some((k) => POLLUTING_KEYS.has(k))) return fail("forbidden_key");
   const unknown = checkAllowedKeys(raw, ROTATE_KEYS);
   if (unknown) return fail(unknown);
-  const hasProxy = "proxy" in raw && raw.proxy !== undefined;
-  const poolNext = raw.poolNext === true;
-  if (raw.poolNext !== undefined && typeof raw.poolNext !== "boolean") return fail("invalid_poolNext");
-  if (hasProxy && poolNext) return fail("proxy_and_poolNext_mutually_exclusive");
-  if (!hasProxy && !poolNext) return fail("proxy_or_poolNext_required");
-  let proxy: UpstreamProxyConfig | null | undefined;
-  if (hasProxy) {
-    if (raw.proxy === null) proxy = null;
-    else {
-      const dec = decodeUpstreamProxyConfig(raw.proxy, true);
-      if (!dec.ok) return dec;
-      proxy = dec.value;
-    }
-  }
-  if (raw.domain !== undefined && !isNonEmptyStr(raw.domain, 253)) return fail("invalid_domain");
-  if (raw.closeActiveConnections !== undefined && typeof raw.closeActiveConnections !== "boolean") {
+  const { closeActiveConnections } = raw;
+  if (closeActiveConnections !== undefined && typeof closeActiveConnections !== "boolean") {
     return fail("invalid_closeActiveConnections");
   }
-  return {
-    ok: true,
-    value: {
-      ...(hasProxy ? { proxy } : {}),
-      ...(poolNext ? { poolNext: true } : {}),
-      ...(typeof raw.domain === "string" ? { domain: raw.domain } : {}),
-      ...(typeof raw.closeActiveConnections === "boolean"
-        ? { closeActiveConnections: raw.closeActiveConnections }
-        : {}),
-    },
-  };
+  if (raw.proxy === undefined) return fail("proxy_required");
+  if (raw.proxy === null) return { ok: true, value: { proxy: null, closeActiveConnections } };
+  const proxy = decodeUpstreamProxyConfig(raw.proxy, true);
+  return proxy.ok ? { ok: true, value: { proxy: proxy.value, closeActiveConnections } } : proxy;
 }
 
 /** Strict decoder for `POST /v1/fetch`. */

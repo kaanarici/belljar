@@ -14,17 +14,7 @@ export {
   type PinnedProxyHostMap,
   parseProxyRoutes,
   parseUpstreamProxyConfig,
-  parseUpstreamProxyPool,
 } from "./egress/proxy-config.ts";
-export {
-  type DomainBlockSummary,
-  type RecordDomainBlockOptions,
-  type SelectedProxyExit,
-  type SelectProxyExitOptions,
-  type UpstreamProxyExitHealth,
-  UpstreamProxyPool,
-  type UpstreamProxyPoolOptions,
-} from "./egress/proxy-pool.ts";
 export { matchesProxyDomainPattern, resolveProxyChainForHost } from "./egress/proxy-routing.ts";
 export { BoundedRing } from "./egress/ring.ts";
 export {

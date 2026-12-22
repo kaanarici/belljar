@@ -25,13 +25,12 @@ const PROCESS_EXIT_ALLOWLIST = new Set([
   "packages/daemon/src/main.ts",
   "packages/daemon/src/factory.ts",
   "packages/fleet/src/main.ts",
-  "packages/engine/src/bench.ts",
 ]);
 const RUNTIME_ENABLE_ALLOWLIST = new Set([
   "packages/engine/src/cdp.ts",
   "packages/bridge/src/policy.ts",
   "packages/bridge/src/cdp-gateway.ts",
-  "packages/evals/src/torture/scenarios/11-cdp-bridge.ts",
+  "packages/evals/src/scenarios.ts",
 ]);
 const CLI_ENTRY = "packages/cli/src/cli.ts";
 const readJson = <T>(rel: string): T => JSON.parse(readFileSync(join(REPO_ROOT, rel), "utf8")) as T;
@@ -48,7 +47,7 @@ const ANY_BAN_RE = /\bas\s+any\b|:\s*any\b/g;
 const PROCESS_EXIT_RE = /\bprocess\.exit\s*\(/g;
 const EXPORT_STAR_RE = /\bexport\s+\*/g;
 const RUNTIME_ENABLE_RE = /["'`]Runtime\.enable["'`]/g;
-const BARREL_TEST_SYMBOL_RE = /\b(createMock[A-Za-z0-9_]*|Mock[A-Za-z0-9_]*|runWarmPoolBenchmark)\b/g;
+const BARREL_TEST_SYMBOL_RE = /\b(createMock[A-Za-z0-9_]*|Mock[A-Za-z0-9_]*)\b/g;
 const FORBIDDEN_HYGIENE_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
   { label: "hardcoded local macOS user path", re: /\/Users\/[A-Za-z0-9._-]+\//g },
   { label: "hardcoded local Linux user path", re: /\/home\/[A-Za-z0-9._-]+\//g },
