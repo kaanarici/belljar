@@ -115,8 +115,9 @@ const HIT_TEST = `
       for (let fi = entry.frameChain.length - 1; fi >= 0; fi--) {
         const frameEl = entry.frameChain[fi];
         const fr = __pRect(frameEl);
-        px += fr.left;
-        py += fr.top;
+        const inner = __pFrameInset(frameEl);
+        px += fr.left + inner.x;
+        py += fr.top + inner.y;
         const frameDoc = __pOwnerDoc(frameEl) || document;
         const frameHit = drillHit(frameDoc, px, py);
         if (frameHit && !isSameOrDescendant(frameEl, frameHit)) {
@@ -184,6 +185,8 @@ export interface TargetOptions {
   requireHitTest: boolean;
   expectedSnapshotId?: number;
   stabilityMs?: number;
+  /** A mouse press on the target follows; keep it from the page if the target is gone by then. "quiet" does not report it. */
+  press?: "report" | "quiet";
 }
 
 export function targetArgs(target: string, options: TargetOptions) {
@@ -193,6 +196,7 @@ export function targetArgs(target: string, options: TargetOptions) {
     requireEnabled: options.requireEnabled,
     requireHitTest: options.requireHitTest,
     stabilityMs: options.stabilityMs ?? 32,
+    press: options.press ?? null,
   };
 }
 
@@ -282,7 +286,7 @@ export const TARGET_OP = `async (a) => {
 
     const ambientResourcePaths = collectAmbientResources(layout);
     const ambientNavSeen = layout.ambientNavCount > 0;
-    const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId);
+    const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId, a.press ? { entry, rect: r2, report: a.press === "report" } : null);
     const targetRole = __pInferRole(el);
     const targetType = tag === "input" ? (__pAttr(el, "type") || "text").toLowerCase() : "";
     const targetIsCheckboxLike =
@@ -421,6 +425,7 @@ export const SETTLE_OP = `async (a) => {
       urlChangedInInputTurn,
       invalidEventFired,
       submitEventFired,
+      ...obsState?.press?.verdict(),
       inputWindows,
       domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
       observerPresent: Boolean(obsState),
@@ -467,7 +472,11 @@ export const POST_NAV_OP = `() => ({
     domDigest: __belljarDomDigest(null),
   })`;
 
+/** Tells the guard where the press will land, in top-level viewport coordinates. */
+export const AIM_PRESS_OP = `(a) => { globalThis.__belljarActionObs?.press?.aim(a.x, a.y); }`;
+
 export const DISCONNECT_OBSERVER_OP = `() => {
+    const verdict = globalThis.__belljarActionObs?.press?.verdict() ?? {};
     try {
       cleanupActionObs(globalThis.__belljarActionObs);
       globalThis.__belljarActionObs = null;
@@ -475,4 +484,5 @@ export const DISCONNECT_OBSERVER_OP = `() => {
       layout.actionActive = false;
       layout.idleSinceTime = typeof performance !== "undefined" ? performance.now() : 0;
     } catch {}
+    return verdict;
   }`;

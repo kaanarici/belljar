@@ -189,7 +189,7 @@ async function finalizeMatchedPageExpect(
   while (!expectation.request && Date.now() < deadline) {
     const netNow = inspectNetwork(window, preOrigin, causalScope);
     if (netNow.failed.length > 0 && !navTracker?.detected) {
-      await Settle.disconnectActionObserver(ctl);
+      await Settle.endObservation(ctl);
       return uncertainOutcome(
         "lost_reply",
         formatLostDetail(netNow.failed),
@@ -205,7 +205,7 @@ async function finalizeMatchedPageExpect(
   }
   const netAfter = inspectNetwork(window, preOrigin, causalScope);
   if (!expectation.request && netAfter.failed.length > 0 && !navTracker?.detected) {
-    await Settle.disconnectActionObserver(ctl);
+    await Settle.endObservation(ctl);
     return uncertainOutcome(
       "lost_reply",
       formatLostDetail(netAfter.failed),
@@ -217,7 +217,7 @@ async function finalizeMatchedPageExpect(
     );
   }
   if (!expectation.request && netAfter.sameOriginInFlight.length > 0) {
-    await Settle.disconnectActionObserver(ctl);
+    await Settle.endObservation(ctl);
     return uncertainOutcome(
       "in_flight_timeout",
       `${netAfter.sameOriginInFlight.length} destination request(s) still in flight after ${settleMaxMs}ms`,
@@ -292,7 +292,7 @@ async function finalizeExpiredExpect(
       )
     : finalNet.failed;
   if (relevantFailed.length > 0 && !navTracker?.detected) {
-    await Settle.disconnectActionObserver(ctl);
+    await Settle.endObservation(ctl);
     return uncertainOutcome(
       "lost_reply",
       formatLostDetail(relevantFailed),
@@ -309,7 +309,7 @@ async function finalizeExpiredExpect(
       )
     : finalNet.inFlight;
   if (relevantInFlight.length > 0) {
-    await Settle.disconnectActionObserver(ctl);
+    await Settle.endObservation(ctl);
     return uncertainOutcome(
       "in_flight_timeout",
       `${relevantInFlight.length} destination request(s) still in flight after ${settleMaxMs}ms`,
@@ -359,7 +359,7 @@ export async function settleWithExpectation(
         (r) => r.failed === true && !r.canceled && Expectations.requestShapeMatches(reqExp, r),
       );
       if (failedMatch) {
-        await Settle.disconnectActionObserver(ctl);
+        await Settle.endObservation(ctl);
         return uncertainOutcome(
           "lost_reply",
           formatLostDetail([failedMatch]),
@@ -391,7 +391,7 @@ export async function settleWithExpectation(
         continue;
       }
     } else if (net.failed.length > 0 && !navTracker?.detected) {
-      await Settle.disconnectActionObserver(ctl);
+      await Settle.endObservation(ctl);
       return uncertainOutcome(
         "lost_reply",
         formatLostDetail(net.failed),
@@ -424,7 +424,7 @@ export async function settleWithExpectation(
     const pageRes = await waitPageClause(ctl, expectation, window, preOrigin, causalScope, deadline, t0);
     if (pageRes.kind === "nav") continue;
     if (pageRes.kind === "lost") {
-      await Settle.disconnectActionObserver(ctl);
+      await Settle.endObservation(ctl);
       return uncertainOutcome(
         "lost_reply",
         formatLostDetail([pageRes.req]),

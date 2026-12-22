@@ -123,15 +123,105 @@ export const RESET_PAGE_AMBIENT_EXPRESSION = `(() => {
   }
 })()`;
 
+/**
+ * Judges our own mouse press inside the page, at the moment the page receives it: a list can move between the
+ * target check and the press, and the press would land on whatever sits there now.
+ *
+ * Only our press is judged, by where it lands. It is kept from the page on proof alone: the target's row has a new
+ * place in its list and the press lands on a control of another entry that does not lead to the same address, or a
+ * list redrawn in place now shows this row's own text in another row. Anything less passes.
+ */
+const PRESS_GUARD = `
+  const guardPress = (entry, rect, target, report) => {
+    const NEAR = 10;
+    /** The rows around one row, each as the set of its texts, field values and image addresses. */
+    const readRows = (row) => {
+      const rows = [row];
+      for (let n = row.previousElementSibling, i = 0; n && i < NEAR; i++, n = n.previousElementSibling) rows.unshift(n);
+      const at = rows.length - 1;
+      for (let n = row.nextElementSibling, i = 0; n && i < NEAR; i++, n = n.nextElementSibling) rows.push(n);
+      const texts = rows.map((one) => {
+        const found = __pRowTextNodes(one, []).map((node) => __pNodeValue(node).trim());
+        for (const img of one.querySelectorAll("img")) found.push(__pAttr(img, "src") || "");
+        for (const field of one.querySelectorAll("input:not([type=password]),textarea")) found.push(__pVal(field));
+        return new Set(found.filter(Boolean));
+      });
+      return { own: texts[at], others: texts.filter((_, i) => i !== at) };
+    };
+    const row = __pRowContainer(entry.el);
+    const before = row ? readRows(row) : null;
+    const unique = before ? [...before.own].filter((t) => !before.others.some((other) => other.has(t))) : [];
+    /** Nothing that was only in this row is left in it, and some of it, not a bare number or time, is in another. */
+    const showsAnotherRow = () => {
+      if (unique.length === 0 || !__pConnected(row)) return false;
+      const now = readRows(row);
+      return (
+        !unique.some((t) => now.own.has(t)) &&
+        unique.some((t) => /\\p{L}{2}/u.test(t) && now.others.some((other) => other.has(t)))
+      );
+    };
+
+    let point = { x: rect.cx, y: rect.cy };
+    const isOurs = (ev) => {
+      let { clientX: x, clientY: y } = ev;
+      if (ev.currentTarget !== window) {
+        // Inside a frame, which may itself have moved since.
+        const box = __belljarViewportRect(entry);
+        x += box.cx - box.localCx;
+        y += box.cy - box.localCy;
+      }
+      return Math.abs(x - point.x) < 2 && Math.abs(y - point.y) < 2;
+    };
+    const placeOf = (el) => Array.prototype.indexOf.call(el.parentNode.children, el);
+    const list = row?.parentNode;
+    const place = list ? placeOf(row) : -1;
+    const landsInAnotherRow = (ev) => {
+      if (!list || row.parentNode !== list || placeOf(row) === place) return false;
+      const path = ev.composedPath();
+      const entryAt = path.findIndex((n) => n.parentNode === list);
+      if (entryAt < 0 || path[entryAt] === row) return false;
+      const control = path.slice(0, entryAt + 1).find((n) => n.nodeType === 1 && __pIsInteractive(n, __pInferRole(n)));
+      const address = entry.el.closest("a[href]")?.href;
+      return Boolean(control) && (!address || control.closest("a[href]")?.href !== address);
+    };
+
+    let state = "armed";
+    let kept = null;
+    return {
+      events: ["pointerdown", "mousedown", "pointerup", "mouseup", "click"],
+      aim: (x, y) => { point = { x, y }; },
+      handle: (ev) => {
+        if (!ev.isTrusted || !isOurs(ev)) return;
+        if (ev.type === "pointerdown") {
+          if (state !== "armed") return;
+          state = "down";
+          if (landsInAnotherRow(ev)) kept = "another row is in its place";
+        } else if (state !== "down") {
+          return;
+        } else if (ev.type === "click") {
+          state = "done";
+        }
+        if (!kept && (ev.type === "pointerdown" || ev.type === "click") && showsAnotherRow()) {
+          kept = "its place now shows another row";
+        }
+        if (!kept) return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      },
+      verdict: () => (report && kept ? { pressKept: "Click on " + target + " was held back: " + kept } : {}),
+    };
+  };
+`;
+
 // Capture causal non-ambient mutations from before dispatch until post-state readback.
-export const INSTALL_OBSERVER = `
+export const INSTALL_OBSERVER = `${PRESS_GUARD}
   const cleanupActionObs = (obsState) => {
     if (!obsState) return;
     try { if (obsState.observer) obsState.observer.disconnect(); } catch {}
     try { if (obsState.cleanupTurn) obsState.cleanupTurn(); } catch {}
   };
 
-  const observeAction = (el, target, expectedSnapshotId) => {
+  const observeAction = (el, target, expectedSnapshotId, pressed) => {
     const layout = ensureLayoutState();
     cleanupActionObs(globalThis.__belljarActionObs);
 
@@ -155,6 +245,7 @@ export const INSTALL_OBSERVER = `
       urlChangedInInputTurn: false,
       invalidEventFired: false,
       submitEventFired: false,
+      press: pressed ? guardPress(pressed.entry, pressed.rect, target, pressed.report) : null,
       inputWindows: [],
     };
 
@@ -294,7 +385,12 @@ export const INSTALL_OBSERVER = `
         try { et.addEventListener(TURN_EVENTS[j], onInputEvent, true); } catch {}
       }
     }
+    // On the window, ahead of every listener the page has further in.
+    const { press } = obsState;
+    const pressViews = press ? eventTargets.map((doc) => doc.defaultView).filter(Boolean) : [];
+    for (const view of pressViews) for (const type of press.events) view.addEventListener(type, press.handle, true);
     obsState.cleanupTurn = () => {
+      for (const view of pressViews) for (const type of press.events) view.removeEventListener(type, press.handle, true);
       for (const [node, type, mark] of endMarks.splice(0)) node.removeEventListener(type, mark);
       if (obsState.turnTimer !== null) {
         try { clearTimeout(obsState.turnTimer); } catch {}
