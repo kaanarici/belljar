@@ -2,13 +2,13 @@
 // A daemon whose browsers are made up, and a caller for its HTTP API.
 import { randomUUID } from "node:crypto";
 import {
-  type BrowserControl,
-  createEmptyResourceByteMap,
+  type ControlCapability,
   formatGenerationEtag,
   type LeaseStatus,
   type RetirementReceipt,
 } from "@belljar/contracts";
-import { SecretVault } from "@belljar/engine";
+import { type QuietBrowserControl, SecretVault } from "@belljar/engine";
+import { FakeChrome } from "../../engine/test/fake-chrome.ts";
 import { type DaemonBackend, type DaemonOptions, type DaemonServer, startDaemon } from "../src/index.ts";
 
 export const KEY = "belljar_sk_tenant_a_0123456789";
@@ -25,6 +25,8 @@ interface FakeLease {
 export class FakeBrowsers {
   readonly leases = new Map<string, FakeLease>();
   slots = 8;
+  /** Of a lease whose browser is ready. */
+  generation = 2;
   /** What a full host tells callers to wait. */
   retryAfterMs = 2_000;
   /** Awaited before each step, so a test can hold it up or make it fail. */
@@ -78,12 +80,13 @@ export class FakeBrowsers {
         const { leaseId, principalId, deadlineMs } = pending;
         this.#set(leaseId, "ready");
         const now = Date.now();
-        const shared = { leaseId, principalId, generation: 2 };
+        const { generation } = this;
+        const shared = { leaseId, principalId, generation };
         return {
-          lease: { ...pending, generation: 2, state: "ready", readyAtMs: now, controlTokenHash: "hash" },
+          lease: { ...pending, generation, state: "ready", readyAtMs: now, controlTokenHash: "hash" },
           receipt: {
             leaseId,
-            generation: 2,
+            generation,
             bootMode: "warm_pool",
             isolationClass: "process_single_use",
             engineVersion: "1",
@@ -118,7 +121,7 @@ export class FakeBrowsers {
     },
     status: (leaseId) => {
       const lease = this.leases.get(leaseId);
-      return lease && { leaseId, generation: lease.state === "pending" ? 1 : 2, ...lease };
+      return lease && { leaseId, generation: lease.state === "pending" ? 1 : this.generation, ...lease };
     },
     capacity: () => ({
       nodeId: "fake",
@@ -147,7 +150,11 @@ export class FakeBrowsers {
   }
 
   /** The browser is gone, because it was told to or on its own. */
-  finish(leaseId: string, reason: RetirementReceipt["reason"], generation = 2): RetirementReceipt {
+  finish(
+    leaseId: string,
+    reason: RetirementReceipt["reason"],
+    generation = this.generation,
+  ): RetirementReceipt {
     const lease = this.leases.get(leaseId);
     if (!lease) throw new Error("no such lease");
     const now = Date.now();
@@ -157,33 +164,22 @@ export class FakeBrowsers {
     return lease.retirement;
   }
 
-  #control(leaseId: string, capability: BrowserControl["capability"]): BrowserControl {
-    const bytesByResourceType = createEmptyResourceByteMap;
-    const { principalId = "" } = this.leases.get(leaseId) ?? {};
-    const shared = { leaseId, generation: 2, principalId };
-    const guards = { ensureSecretGuardsArmed: () => this.before.guards() };
-    return {
-      ...guards,
-      ...shared,
-      capability,
-      role: "owner",
-      navigate: () => Promise.reject(new Error("no pages here")),
-      evaluateIsolated: async <T>(expression: string) => (await this.before.evaluate(expression)) as T,
-      waitForSelector: async () => true,
-      queryText: async (selector) => `text of ${selector}`,
-      screenshot: async () => new Uint8Array([1]),
-      networkReceipts: () => [],
-      bytesByResourceType,
-      flightTrace: () => ({
-        ...shared,
-        startedAtMs: 0,
-        actions: [],
-        network: [],
-        bytesByResourceType: bytesByResourceType(),
-        terminalOutcome: "ok",
-      }),
-      close: async () => {},
+  /** The real control of a Chrome that has one empty page. */
+  #control(leaseId: string, capability: ControlCapability): Promise<QuietBrowserControl> {
+    const { principalId = "", deadlineMs = 0 } = this.leases.get(leaseId) ?? {};
+    const guards = async () => {
+      await this.before.guards();
+      return {};
     };
+    const chrome = new FakeChrome({ "Fetch.enable": guards });
+    chrome.page = (op, args) => {
+      if (op) return {};
+      const [, selector] = /^document\.querySelector\("(.+)"\)\?\.textContent/.exec(String(args)) ?? [];
+      return selector ? `text of ${selector}` : this.before.evaluate(String(args));
+    };
+    const secretVault = this.vaults.get(leaseId);
+    const { generation } = this;
+    return chrome.control({ leaseId, principalId, generation, capability, deadlineMs, secretVault });
   }
 }
 

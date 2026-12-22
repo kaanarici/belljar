@@ -5,11 +5,11 @@ import type { Lease } from "./lease.ts";
 
 /** Records requests refused since the last look. A failed connection is not a refusal. */
 export function auditEgress(audit: AuditLog, lease: Lease): void {
-  const seen = lease.running?.control.sliceNetworkReceipts?.(lease.auditedReceipts);
+  const seen = lease.running?.control.log.receipts.since(lease.auditedReceipts);
   if (!seen) return;
   lease.auditedReceipts = seen.nextCursor;
   const { principalId, leaseId } = lease;
-  for (const { allowed, blockedReason: reason = "", origin, method, resourceType } of seen.receipts) {
+  for (const { allowed, blockedReason: reason = "", origin, method, resourceType } of seen.items) {
     if (allowed || !reason || reason === "network_error" || reason.startsWith("net::")) continue;
     const event = reason.startsWith("exfiltration") ? "secret.exfil_blocked" : "egress.blocked";
     const meta = { method, resourceType };

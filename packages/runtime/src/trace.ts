@@ -29,9 +29,9 @@ import {
   TraceRefusedError,
 } from "@belljar/contracts";
 import { isCredentialHeader, redactUrl } from "@belljar/engine";
-import { mapStrings } from "./executor/batch.ts";
-import { isPointTarget, isQueryTarget, normalizeTarget, resolveQueryTarget } from "./executor/target.ts";
-import type { NetworkCapture } from "./network-capture.ts";
+import { findByName, isQuery, refOf } from "./executor/place.ts";
+import { mapStrings } from "./redaction.ts";
+import type { Traffic } from "./traffic.ts";
 
 const TRACE_FORMAT = "belljar-trace/v2";
 const MAX_BODY_CHARS = 64 * 1024;
@@ -226,11 +226,10 @@ function boundBody(body: unknown) {
 
 /** The element a step acted on, from the page as it was last seen. */
 function targetNode(target: ActionTarget | undefined, page?: PageSnapshot): SnapshotNode | undefined {
-  if (target === undefined || isPointTarget(target)) return undefined;
-  if (typeof target === "string") return page?.nodes?.[target];
-  if (!isQueryTarget(target)) return target as SnapshotNode;
+  if (typeof target === "object" && "tag" in target) return target;
   try {
-    return page?.nodes?.[resolveQueryTarget(target, page).ref];
+    const ref = target && (isQuery(target) ? findByName(target, page).ref : refOf(target));
+    return page?.nodes?.[ref ?? ""];
   } catch {
     return undefined;
   }
@@ -319,7 +318,7 @@ export class SessionTracer {
   #running?: Recording;
   #finished: FinishedTrace[] = [];
 
-  constructor(private readonly capture: NetworkCapture) {}
+  constructor(private readonly traffic: Pick<Traffic, "cursor" | "exchangesSince" | "settleCalls">) {}
 
   get active(): ActiveLeaseTraceSummary | undefined {
     if (!this.#running) return undefined;
@@ -350,7 +349,7 @@ export class SessionTracer {
     if (this.#finished.length >= MAX_TRACES_PER_LEASE || heldBytes + MAX_TRACE_BYTES > MAX_LEASE_TRACE_BYTES)
       throw new TraceRefusedError("trace_limit_exceeded");
     const redact = (text: string) => vault?.redact(text) ?? text;
-    const cursor = this.capture.getExchangeCount();
+    const cursor = this.traffic.cursor;
     this.#running = new Recording(traceId, recordCredentialedGets, cursor, redact, header, page);
     return this.#running;
   }
@@ -358,7 +357,7 @@ export class SessionTracer {
   async stop(privateKeyPem?: string, traceId = this.#running?.traceId): Promise<FinishedTrace> {
     if (!this.#running || this.#running.traceId !== traceId)
       throw new Error("Trace recording already stopped");
-    await this.capture.waitForInFlightApiRequests(2_000);
+    await this.traffic.settleCalls();
     this.flush();
     const finished = this.#running.finish(privateKeyPem);
     this.#running = undefined;
@@ -382,7 +381,7 @@ export class SessionTracer {
     const target = "target" in step ? step.target : undefined;
     const node = targetNode(target, this.#running.page);
     const asJson = (key: string, value: unknown) => {
-      if (key === "target") return normalizeTarget(value as ActionTarget) ?? value;
+      if (key === "target") return refOf(value as ActionTarget) ?? value;
       return value instanceof RegExp ? String(value) : value;
     };
     this.#running.add({
@@ -401,7 +400,7 @@ export class SessionTracer {
   flush(): void {
     const running = this.#running;
     if (!running) return;
-    const { exchanges, nextCursor, dropped } = this.capture.getApiExchangesSince(running.cursor);
+    const { exchanges, nextCursor, dropped } = this.traffic.exchangesSince(running.cursor);
     running.cursor = nextCursor;
     running.droppedExchanges += dropped;
     if (dropped) running.add({ kind: "gap", reason: "http_ring_overrun", dropped });

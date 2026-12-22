@@ -17,7 +17,7 @@ import {
 } from "@belljar/contracts";
 import { dial, EgressStop, lossReason, provenBy, proxyAuthorization, until } from "./dial.ts";
 import { type PinnedProxyHostMap, parseProxy, proxiesFor, type UpstreamProxy } from "./proxy.ts";
-import { BoundedRing } from "./ring.ts";
+import { Ring } from "./ring.ts";
 import { type SecretVault, scrubHeaderValues } from "./secret-vault.ts";
 import {
   type CheckedAddress,
@@ -130,7 +130,7 @@ export class Egress {
   readonly #ca?: string[];
   /** How long a connection may take, or stay silent. */
   protected readonly timeoutMs: number;
-  readonly #receipts = new BoundedRing<Contracts.NetworkReceipt>(MAX_RECEIPTS_PER_LEASE);
+  #receipts = new Ring<Contracts.NetworkReceipt>(MAX_RECEIPTS_PER_LEASE);
   readonly #listeners = new Set<(receipt: Contracts.NetworkReceipt) => void>();
   readonly #sockets = new Set<net.Socket>();
   #proxy?: UpstreamProxy;
@@ -165,7 +165,7 @@ export class Egress {
     }
     this.#proxy = upstreamProxy ? parseProxy(upstreamProxy) : this.#defaultProxy;
     this.#binding = { leaseId, generation, policy, vault };
-    this.#receipts.clear();
+    this.#receipts = new Ring(MAX_RECEIPTS_PER_LEASE);
     this.#usage = newUsage();
   }
 

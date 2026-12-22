@@ -4,15 +4,14 @@
 import { debuglog } from "node:util";
 import {
   ActionRefusalError,
-  type BrowserControl,
   type ControlRole,
   record,
   TabError,
   WIRE_LIMITS,
   WS_CLOSE_CODES,
 } from "@belljar/contracts";
-import { CdpProtocolError } from "@belljar/engine";
-import { getGuardedControlBridge, type Writer } from "@belljar/engine/internal";
+import { CdpProtocolError, type QuietBrowserControl } from "@belljar/engine";
+import type { Writer } from "@belljar/engine/internal";
 import { CommandRefused, isObserverEvent, type Params, READS, vetCommand } from "./policy.ts";
 
 const log = (error: unknown) => debuglog("belljar")("cdp gateway: %s", String(error));
@@ -30,7 +29,7 @@ interface Refusal {
 }
 
 export interface CdpGatewayOptions {
-  readonly control: BrowserControl;
+  readonly control: QuietBrowserControl;
   readonly role: ControlRole;
   /** Whose writes these are. Every socket of one grant shares its turn, and ends with it. */
   readonly writerId: string;
@@ -63,7 +62,7 @@ interface Page {
 }
 
 export class CdpGateway {
-  readonly #handle: NonNullable<ReturnType<typeof getGuardedControlBridge>>;
+  readonly #control: QuietBrowserControl;
   readonly #writer: Writer;
   readonly #clients = new Map<GatewaySocket, Client>();
   readonly #pages = new Map<string, Page>();
@@ -76,17 +75,14 @@ export class CdpGateway {
   #isClosed = false;
 
   private constructor(private readonly options: CdpGatewayOptions) {
-    const handle = getGuardedControlBridge(options.control);
-    if (!handle) throw new Error("this session's browser has no CDP connection");
-    handle.assertControlActive();
-    this.#handle = handle;
+    const { control } = options;
+    control.assertOpen();
+    this.#control = control;
     this.#writer = { kind: "driver", id: options.writerId, issuer: options.writerIssuer };
     const end = () => this.close(WS_CLOSE_CODES.LEASE_ENDED, "lease_ended");
     this.#cleanups = [
-      handle.subscribeGuardedEvents((method, params, sessionId) => this.#onEvent(method, params, sessionId), {
-        onInactive: end,
-      }),
-      handle.onClose(end),
+      control.onEvent((method, params, sessionId) => this.#onEvent(method, params, sessionId), end),
+      control.onClose(end),
     ];
   }
 
@@ -112,12 +108,11 @@ export class CdpGateway {
   // Talking to the browser
 
   async #askBrowser<T extends Record<string, unknown>>(method: string, params?: Params): Promise<T> {
-    return this.#handle.dispatchGuardedCdp<T>(method, params && { ...params }, { scope: "browser" });
+    return this.#control.send<T>(method, params, { isForBrowser: true });
   }
   async #askPage<T extends Record<string, unknown>>(sessionId: string, method: string, params?: Params) {
     const { allowRawRuntimeEnable } = this.options;
-    const options = { scope: "session", sessionId, allowRawRuntimeEnable } as const;
-    return this.#handle.dispatchGuardedCdp<T>(method, params && { ...params }, options);
+    return this.#control.send<T>(method, params, { sessionId, allowRawRuntimeEnable });
   }
 
   #adopt(info: TargetInfo, sessionId?: string): Page {
@@ -132,7 +127,7 @@ export class CdpGateway {
   }
 
   async #adoptActivePage(): Promise<Page> {
-    const { sessionId } = this.#handle;
+    const { sessionId } = this.#control;
     const { targetInfo } = await this.#askPage<{ targetInfo: TargetInfo }>(sessionId, "Target.getTargetInfo");
     this.#contextId ??= targetInfo.browserContextId;
     return this.#adopt(targetInfo, sessionId);
@@ -144,7 +139,7 @@ export class CdpGateway {
 
   /** The lease's pages as the browser has them now. */
   async #listPages(): Promise<TargetInfo[]> {
-    if (!this.#sessions.has(this.#handle.sessionId)) await this.#adoptActivePage();
+    if (!this.#sessions.has(this.#control.sessionId)) await this.#adoptActivePage();
     const { targetInfos } = await this.#askBrowser<{ targetInfos: TargetInfo[] }>("Target.getTargets");
     const ours = targetInfos.filter((info) => this.#isOurs(info));
     for (const info of ours) this.#adopt(info);
@@ -189,7 +184,7 @@ export class CdpGateway {
   }
 
   #isOwnSession(sessionId: string): boolean {
-    return sessionId === this.#handle.sessionId || this.#sessions.has(sessionId);
+    return sessionId === this.#control.sessionId || this.#sessions.has(sessionId);
   }
 
   // Talking to drivers
@@ -197,7 +192,7 @@ export class CdpGateway {
   #refusal(): Refusal | undefined {
     if (this.#isClosed) return { code: WS_CLOSE_CODES.LEASE_ENDED, reason: "lease_ended" };
     try {
-      this.#handle.assertControlActive();
+      this.#control.assertOpen();
     } catch {
       return { code: WS_CLOSE_CODES.LEASE_ENDED, reason: "lease_ended" };
     }
@@ -251,7 +246,7 @@ export class CdpGateway {
     if (!sessionId || !this.#isOwnSession(sessionId) || method.startsWith("Fetch.")) return;
     if (this.options.role === "observer" && !isObserverEvent(method)) return;
     for (const client of this.#clients.values()) {
-      const isNamed = client.attaches || sessionId !== this.#handle.sessionId;
+      const isNamed = client.attaches || sessionId !== this.#control.sessionId;
       this.#send(client, { method, params, sessionId: isNamed ? sessionId : undefined });
     }
   }
@@ -347,14 +342,14 @@ export class CdpGateway {
     const { method, params } = vetCommand(sent, given, this.options);
     const run = () => this.#dispatch(client, method, params, sessionId);
     if (this.options.role !== "owner" || READS.has(method)) return run();
-    using ticket = this.#handle.writers.enter(this.#writer, client.turn);
+    using ticket = this.#control.writers.enter(this.#writer, client.turn);
     ticket.wrote();
     // However many round trips it takes, nothing of it reaches the browser once someone else has control.
     return await ticket.run(run);
   }
 
   async #dispatch(client: Client, method: string, params: Params, sessionId?: string): Promise<unknown> {
-    const session = sessionId ?? this.#handle.sessionId;
+    const session = sessionId ?? this.#control.sessionId;
     if (!this.#isOwnSession(session)) throw new CommandRefused("Session is not owned by this lease");
     switch (method) {
       case "Browser.getVersion":
@@ -395,18 +390,18 @@ export class CdpGateway {
         return this.#createTarget(params);
       case "Target.closeTarget": {
         const { info } = await this.#page(params.targetId);
-        await this.#handle.closeTab(info.targetId);
+        await this.#control.closeTab(info.targetId);
         this.#onTargetEvent("Target.targetDestroyed", { targetId: info.targetId });
         return { success: true };
       }
       case "Target.activateTarget":
-        await this.#handle.switchTab((await this.#page(params.targetId)).info.targetId);
+        await this.#control.switchTab((await this.#page(params.targetId)).info.targetId);
         return {};
     }
     const result = await this.#askPage(session, method, params);
     const targetId = this.#sessions.get(session);
-    if (method === "Page.bringToFront" && targetId && session !== this.#handle.sessionId)
-      await this.#handle.switchTab(targetId).catch(log);
+    if (method === "Page.bringToFront" && targetId && session !== this.#control.sessionId)
+      await this.#control.switchTab(targetId).catch(log);
     return result;
   }
 
@@ -418,8 +413,8 @@ export class CdpGateway {
         browserContextId: this.#contextId,
       });
       const page = this.#adopt({ targetId, type: "page", browserContextId: this.#contextId });
-      if (background !== true) await this.#handle.switchTab(targetId);
-      const sessionId = background === true ? await this.#attach(page) : this.#handle.sessionId;
+      if (background !== true) await this.#control.switchTab(targetId);
+      const sessionId = background === true ? await this.#attach(page) : this.#control.sessionId;
       const { targetInfo } = await this.#askPage<{ targetInfo: TargetInfo }>(
         sessionId,
         "Target.getTargetInfo",
@@ -441,7 +436,7 @@ export class CdpGateway {
   attach(socket: GatewaySocket): Refusal | undefined {
     const refusal = this.#refusal();
     if (refusal) return refusal;
-    const { writers } = this.#handle;
+    const { writers } = this.#control;
     const client: Client = {
       socket,
       turn: writers.turn,

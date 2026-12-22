@@ -62,16 +62,11 @@ export async function initializePage(cdp: QuietCdpClient, nextSendOptions: () =>
   );
 
   // Warm the renderer process off the caller's critical path (still NEVER calling Runtime.enable!).
-  const warmOpts = nextSendOptions();
+  const warmOpts = { ...nextSendOptions(), sessionId: attached.sessionId };
   const [, , frameTree] = await Promise.all([
-    cdp.send("Page.enable", undefined, attached.sessionId, warmOpts),
-    cdp.send("Network.enable", { maxPostDataSize: 0 }, attached.sessionId, warmOpts),
-    cdp.send<{ frameTree: { frame: { id: string } } }>(
-      "Page.getFrameTree",
-      undefined,
-      attached.sessionId,
-      warmOpts,
-    ),
+    cdp.send("Page.enable", undefined, warmOpts),
+    cdp.send("Network.enable", { maxPostDataSize: 0 }, warmOpts),
+    cdp.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree", undefined, warmOpts),
   ]);
 
   return { version, attached, pageTarget, frameTree };

@@ -24,7 +24,6 @@ import {
   ChromeArgRejectedError,
   isProcessAlive,
 } from "../src/chrome.ts";
-import { getGuardedControlBridge } from "../src/control.ts";
 import { SecretVault } from "../src/egress.ts";
 import { packExtensionDir, stageExtension } from "../src/extensions.ts";
 import { LocalLeaseProvider } from "../src/pool.ts";
@@ -347,10 +346,8 @@ fetch(${JSON.stringify(`${blockedOrigin}/content-exfil`)}, { mode: "no-cors" }).
       const { lease } = await provider.ready(pending);
       const control = await provider.openControl(lease, "interact");
       // Opening a second tab on an extension lease must not deadlock!
-      const bridge = getGuardedControlBridge(control);
-      expect(bridge).not.toBeNull();
-      const secondTab = await bridge?.openTab(`${httpsOrigin}/tab-check`);
-      expect(secondTab?.targetId).toBeTruthy();
+      const secondTab = await control.openTab(`${httpsOrigin}/tab-check`);
+      expect(secondTab.targetId).toBeTruthy();
 
       const until = Date.now() + 10_000;
       while (Date.now() < until && !httpsHits.some((h) => h.url.startsWith("/sw-report?"))) {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
 import type { QuietBrowserControl } from "./control.ts";
-import type { QuietBrowserControlOptions } from "./control-state.ts";
+import type { ControlOptions } from "./targets.ts";
 
 /** Lease bookkeeping shared by every provider; slot custody fields live on the provider's extension. */
 export interface LeaseRecordBase {
@@ -12,25 +12,22 @@ export interface LeaseRecordBase {
   ownerControl?: QuietBrowserControl;
   ownerAttaching: boolean;
   observerControls: Set<QuietBrowserControl>;
-  workerAutoAttachOff?: () => void;
   deadlineTimer?: ReturnType<typeof setTimeout>;
   endingPromise?: Promise<Contracts.RetirementReceipt>;
   reapedReceipt?: Contracts.RetirementReceipt;
 }
 
 /** Slot-specific CDP wiring a provider hands to `QuietBrowserControl.attach`. */
-export type SlotControlBinding = Pick<
-  QuietBrowserControlOptions,
-  | "cdp"
-  | "sessionId"
-  | "broker"
-  | "preEnabled"
-  | "initialMainFrameId"
-  | "userAgent"
-  | "renderProfile"
-  | "identity"
-  | "secretVault"
-  | "onExfilAttempt"
+export type SlotControlBinding = Omit<
+  ControlOptions,
+  | "leaseId"
+  | "principalId"
+  | "generation"
+  | "capability"
+  | "deadlineMs"
+  | "egressPolicy"
+  | "readiness"
+  | "assertActive"
 >;
 
 export interface LeaseRetirement<R extends LeaseRecordBase> {

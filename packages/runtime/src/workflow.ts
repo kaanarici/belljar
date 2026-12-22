@@ -11,7 +11,7 @@ import {
   type ObservedActionRequest,
   type PageSnapshot,
 } from "@belljar/contracts";
-import { isQueryTarget } from "./executor/target.ts";
+import { isQuery } from "./executor/place.ts";
 import { inferJsonSchema, jsonDifferences } from "./json-schema.ts";
 import { asRefusal, type RequestOptions, request } from "./request.ts";
 import {
@@ -460,7 +460,7 @@ async function replayAction(
     const matches = hit ? 1 + others.length : 0;
     if (!hit || others.length) throw fail({ kind: "target_drift", descriptor: targetDescriptor, matches });
     action = { ...step, target: hit.ref, snapshotId: page.snapshotId } as ActionStep;
-  } else if (isQueryTarget(target)) await session.snapshot();
+  } else if (target && isQuery(target)) await session.snapshot();
   const receipt = await session.act(action, { signal }).catch((error: Error & { reason?: unknown }) => {
     if (typeof error.reason !== "string") throw error;
     throw fail({ kind: "action_refused", reason: error.reason, detail: error.message });

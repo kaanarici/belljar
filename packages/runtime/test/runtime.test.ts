@@ -5,13 +5,10 @@ import type net from "node:net";
 import { PassThrough } from "node:stream";
 import {
   type ActionStep,
-  ActionUnknownAfterDispatchError,
   type CapturedApiExchange,
   ControlAuthError,
-  LeaseExpiredError,
   type NetworkReceipt,
 } from "@belljar/contracts";
-import * as engineExports from "@belljar/engine";
 import {
   CdpConnectionClosedError,
   type CdpTransport,
@@ -19,23 +16,15 @@ import {
   LocalLeaseProvider,
   QuietCdpClient,
 } from "@belljar/engine";
-import { getGuardedControlBridge } from "@belljar/engine/internal";
 import { exportApiSpec, templatizePathname } from "../src/api-spec.ts";
-import { extractCdpBridge } from "../src/cdp-bridge.ts";
-import { isTransportBreakError } from "../src/executor.ts";
-import * as runtimeExports from "../src/index.ts";
 import {
   generateReceiptSigningKeyPair,
   ReceiptCleanCertificationError,
   replayApiEndpoint,
   verifyReceipt,
 } from "../src/index.ts";
-import { redactRecordHeaders, sanitizeJsonValue } from "../src/network-capture.ts";
-import {
-  canonicalJsonStringify,
-  prepareReceiptEvidence,
-  signPreparedReceiptEvidence,
-} from "../src/receipts.ts";
+import { prepareReceiptEvidence, signPreparedReceiptEvidence } from "../src/receipts.ts";
+import { shownHeaders, withoutCredentials } from "../src/redaction.ts";
 import { RuntimeSession } from "../src/session.ts";
 import {
   computeMyersLineDiff,
@@ -50,30 +39,25 @@ const signEvidenceReceipt = (input: Evidence & Signing) =>
   signPreparedReceiptEvidence(prepareReceiptEvidence(input), input);
 
 describe("packages/runtime pure primitives", () => {
-  test("redactRecordHeaders and sanitizeJsonValue strip credentials and mark auth", () => {
-    const { headers, redacted, hasAuthHeader } = redactRecordHeaders({
-      Authorization: "Bearer secret-jwt",
-      Cookie: "sid=abc123",
-      "X-Api-Key": "sk_live_123",
-      Accept: "application/json",
+  test("headers and bodies are shown without credentials, and it is known which were left out", () => {
+    const left = new Set<string>();
+    const sent = { Authorization: "Bearer secret-jwt", Cookie: "sid=abc123", "X-Api-Key": "sk_live_123" };
+    const headers = shownHeaders({ ...sent, Accept: "application/json" }, left);
+    const hidden = "[REDACTED]";
+    expect(headers).toEqual({
+      authorization: hidden,
+      cookie: hidden,
+      "x-api-key": hidden,
+      accept: "application/json",
     });
-    expect(hasAuthHeader).toBe(true);
-    expect(headers.authorization).toBe("[REDACTED]");
-    expect(headers.cookie).toBe("[REDACTED]");
-    expect(headers["x-api-key"]).toBe("[REDACTED]");
-    expect(headers.accept).toBe("application/json");
-    expect(redacted.length).toBe(3);
+    expect([...left].sort()).toEqual(["header:authorization", "header:cookie", "header:x-api-key"]);
 
-    const fields = new Set<string>();
-    const cleaned = sanitizeJsonValue(
-      { user: "ada", password: "pw", nested: { access_token: "tok", count: 3 } },
-      fields,
-    ) as Record<string, unknown>;
-    expect(cleaned.password).toBe("[REDACTED]");
-    expect((cleaned.nested as Record<string, unknown>).access_token).toBe("[REDACTED]");
-    expect((cleaned.nested as Record<string, unknown>).count).toBe(3);
-    expect(fields.has("body:password")).toBe(true);
-    expect(fields.has("body:access_token")).toBe(true);
+    left.clear();
+    const body = { user: "ada", password: "pw", nested: [{ access_token: "tok", count: 3 }] };
+    expect(withoutCredentials(body, left)).toEqual({
+      ...{ user: "ada", password: hidden, nested: [{ access_token: hidden, count: 3 }] },
+    });
+    expect([...left].sort()).toEqual(["body:access_token", "body:password"]);
   });
 
   test("templatizePathname, inferJsonSchema, and exportApiSpec merge endpoints cleanly", () => {
@@ -325,7 +309,6 @@ describe("packages/runtime pure primitives", () => {
     ).toThrow(ReceiptCleanCertificationError);
 
     // Records with undefined array elements must normalize to null and survive JSON round-trip!
-    expect(canonicalJsonStringify([1, undefined, 3])).toBe("[1,null,3]");
     const sparseReceipt = signEvidenceReceipt({
       leaseId: "lease-1",
       generation: 2,
@@ -397,13 +380,7 @@ describe("packages/runtime pure primitives", () => {
     }
   });
 
-  test("observer/read-only control removes public internal bridge symbols, hides raw CDP, rejects mutations & arbitrary JS, and fences post-revocation calls", async () => {
-    // 1. Neither extractCdpBridge nor internal engine bridge/eval symbols are publicly exported.
-    expect("extractCdpBridge" in runtimeExports).toBe(false);
-    expect("INTERNAL_CONTROL_BRIDGE" in engineExports).toBe(false);
-    expect("INTERNAL_EVALUATE_READ_ONLY" in engineExports).toBe(false);
-    expect("getGuardedControlBridge" in engineExports).toBe(false);
-
+  test("a session that may only look can neither change the page nor reach another tab, and ends with its token", async () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 15_000;
@@ -420,65 +397,30 @@ describe("packages/runtime pure primitives", () => {
       );
       expect(pending.ok).toBe(true);
       if (!pending.ok) return;
-
       const { lease } = await provider.ready(pending);
-      const obsTok = provider.issueControlToken(lease.leaseId, lease.generation, {
+      const token = provider.issueControlToken(lease.leaseId, lease.generation, {
         role: "observer",
         capability: "read",
       });
-      const obsCtrl = await provider.openControl(lease, "read", { token: obsTok.token });
+      const control = await provider.openControl(lease, "read", { token: token.token });
+      const session = new RuntimeSession(control);
+      const attempts = [
+        () => control.evaluateIsolated("document.title = 'changed'"),
+        () => control.navigate("about:blank"),
+        () => control.openTab(),
+        () => control.send("Page.navigate", { url: "about:blank" }),
+        () => control.send("Input.dispatchMouseEvent", { type: "mousePressed" }),
+        () => control.send("Runtime.evaluate", { expression: "document.title = 'changed'" }),
+        () => session.act({ op: "eval", fn: "document.title = 'changed'" }),
+        () => session.act({ op: "press", key: "a" }),
+      ];
+      for (const attempt of attempts)
+        await expect((async () => attempt())()).rejects.toThrow(ControlAuthError);
+      expect((await session.snapshot()).title).toBe("");
 
-      // 2. QuietBrowserControl must not expose raw cdp, public read-only eval, or ANY symbol backdoors.
-      const ctrlObj = obsCtrl as unknown as Record<string, unknown>;
-      expect(ctrlObj.cdp).toBeUndefined();
-      expect(ctrlObj.evaluateReadOnlyInternal).toBeUndefined();
-      expect(ctrlObj.evaluateReadOnly).toBeUndefined();
-      expect(Object.getOwnPropertySymbols(obsCtrl)).toEqual([]);
-      expect(Object.getOwnPropertySymbols(Object.getPrototypeOf(obsCtrl))).toEqual([]);
-      await expect(obsCtrl.evaluateIsolated("document.title = 'mutated'")).rejects.toThrow(ControlAuthError);
-
-      // 3. Even internal guarded bridge NEVER returns raw cdp or arbitrary evaluateReadOnly.
-      const rawGuarded = getGuardedControlBridge(obsCtrl);
-      expect(rawGuarded).not.toBeNull();
-      const rawGuardedObj = rawGuarded as unknown as Record<string, unknown>;
-      expect("cdp" in rawGuardedObj).toBe(false);
-      expect("evaluateReadOnly" in rawGuardedObj).toBe(false);
-
-      const bridge = extractCdpBridge(obsCtrl);
-      expect(bridge).not.toBeNull();
-      const bridgeObj = bridge as unknown as Record<string, unknown>;
-      expect("cdp" in bridgeObj).toBe(false);
-      expect("evaluateReadOnly" in bridgeObj).toBe(false);
-
-      // Observer cannot invoke mutating CDP methods or target foreign sessions through the guarded bridge.
-      expect(() => bridge!.send("Page.navigate", { url: "about:blank" })).toThrow(ControlAuthError);
-      expect(() => bridge!.send("Input.dispatchMouseEvent", { type: "mousePressed" })).toThrow(
-        ControlAuthError,
-      );
-      expect(() => bridge!.send("Runtime.evaluate", { expression: "document.title='x'" })).toThrow(
-        ControlAuthError,
-      );
-      expect(() =>
-        rawGuarded!.dispatchGuardedCdp("DOM.getDocument", undefined, {
-          scope: "session",
-          sessionId: "foreign-session-id",
-        }),
-      ).toThrow(ControlAuthError);
-
-      // Fixed read-only snapshot probe still works for active observer.
-      const runtimeSession = new RuntimeSession(obsCtrl);
-      const snap = await runtimeSession.snapshot();
-      expect(typeof snap.url).toBe("string");
-
-      // 4. After token revocation, retained bridge cannot send read-only CDP, run probes, or attach listeners.
-      expect(provider.revokeControlToken(lease.leaseId, obsTok.tokenId)).toBe(true);
-      expect(() => bridge!.send("Browser.getVersion")).toThrow();
-      expect(() => bridge!.sendBrowser("Browser.getVersion")).toThrow();
-      expect(() => bridge!.runReadOnlyProbe({ kind: "page_location" })).toThrow();
-      expect(() => bridge!.on("Network.requestWillBeSent", () => {})).toThrow();
-      expect(() => bridge!.onAny("Browser.downloadWillBegin", () => {})).toThrow();
-
-      await runtimeSession.close();
+      expect(provider.revokeControlToken(lease.leaseId, token.tokenId)).toBe(true);
+      await expect((async () => control.send("Browser.getVersion"))()).rejects.toThrow(ControlAuthError);
+      await expect(session.snapshot()).rejects.toThrow(ControlAuthError);
       await provider.end(lease.leaseId, lease.generation, "completed");
     } finally {
       await provider.close();
@@ -633,8 +575,7 @@ describe("packages/runtime pure primitives", () => {
         expect(btn!.rect!.height).toBeGreaterThan(0);
 
         // Verify zero Symbol/property leaks into main world via a main-world script check
-        const bridge = extractCdpBridge(ctrl)!;
-        const mainWorldCheck = await bridge.send<{
+        const mainWorldCheck = await ctrl.send<{
           result?: { value?: { symbols: number; keys: string[] } };
         }>("Runtime.evaluate", {
           expression: `(() => {
@@ -1519,9 +1460,7 @@ describe("packages/runtime pure primitives", () => {
         expect((await owner.act({ op: "extract", selector: deltaRef })).value).toBe("Delta");
 
         // Handoff UI path: the read-only snapshot probe on the same CDP session.
-        const handoffSnap = await getGuardedControlBridge(ctrl)!.runReadOnlyProbe<{
-          nodes: Record<string, { name?: string }>;
-        }>({ kind: "snapshot" });
+        const handoffSnap = await owner.snapshot({ readOnly: true });
         expect(Object.keys(handoffSnap.nodes).length).toBe(4);
 
         // Observer path: its own runtime session snapshot, then a ref extract in its own table.
@@ -1601,7 +1540,7 @@ describe("packages/runtime pure primitives", () => {
     };
     const client = new QuietCdpClient(mockTransport);
     const pendingSend = client.send("Page.navigate", { url: "https://example.test" });
-    const pendingWait = client.waitForEvent("Page.loadEventFired", () => true, 5_000);
+    const pendingWait = client.waitForEvent("Page.loadEventFired", "s", { timeoutMs: 5_000 });
     client.close();
 
     let inFlightSendErr: unknown;
@@ -1636,7 +1575,7 @@ describe("packages/runtime pure primitives", () => {
 
     let afterCloseWaitErr: unknown;
     try {
-      await client.waitForEvent("Page.loadEventFired", () => true, 100);
+      await client.waitForEvent("Page.loadEventFired", "s", { timeoutMs: 100 });
     } catch (err) {
       afterCloseWaitErr = err;
     }
@@ -1644,21 +1583,5 @@ describe("packages/runtime pure primitives", () => {
     if (afterCloseWaitErr instanceof CdpConnectionClosedError) {
       expect(afterCloseWaitErr.reason).toBe("wait_closed");
     }
-
-    // Strict instanceof classification: typed transport/lease-ending errors return true.
-    expect(isTransportBreakError(inFlightSendErr, null)).toBe(true);
-    expect(isTransportBreakError(afterCloseSendErr, null)).toBe(true);
-    expect(isTransportBreakError(new LeaseExpiredError("lease-1", Date.now()), null)).toBe(true);
-    expect(isTransportBreakError(new ActionUnknownAfterDispatchError("click", "a1", "closed"), null)).toBe(
-      true,
-    );
-    expect(isTransportBreakError(new ControlAuthError("token_revoked", "lease-1"), null)).toBe(true);
-    expect(isTransportBreakError(new ControlAuthError("token_expired", "lease-1"), null)).toBe(true);
-
-    // Unrelated page/element errors mentioning "closed" or "not active" MUST NOT be misclassified.
-    expect(isTransportBreakError(new Error("Modal dialog is closed"), null)).toBe(false);
-    expect(isTransportBreakError(new Error("CDP connection closed by user script"), null)).toBe(false);
-    expect(isTransportBreakError(new Error("Target closed inside page message"), null)).toBe(false);
-    expect(isTransportBreakError(new ControlAuthError("capability_exceeded", "lease-1"), null)).toBe(false);
   });
 });

@@ -2,13 +2,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { LocalLeaseProvider } from "@belljar/engine";
 import {
-  planKeystrokeTiming,
+  landingIn,
+  type Pace,
+  paceOf,
+  planKeystroke,
   planMousePath,
   planScrollTicks,
-  RuntimeSession,
-  resolveHumanizeConfig,
-  sampleTargetPoint,
-} from "../src/index.ts";
+} from "../src/executor/hand.ts";
+import { RuntimeSession } from "../src/index.ts";
 
 function maxPerpendicularDeviation(points: ReadonlyArray<{ x: number; y: number }>): number {
   if (points.length < 3) return 0;
@@ -30,96 +31,66 @@ function maxPerpendicularDeviation(points: ReadonlyArray<{ x: number; y: number 
   return maxDev;
 }
 
-describe("Human input physics planners (unit)", () => {
-  test("resolveHumanizeConfig merges session and call options cleanly", () => {
-    expect(resolveHumanizeConfig(undefined, undefined)).toBeNull();
-    expect(resolveHumanizeConfig(true, false)).toBeNull();
-    expect(resolveHumanizeConfig(false, true)).not.toBeNull();
-    const cfg = resolveHumanizeConfig({ speed: 1.5, seed: 11 }, { speed: 2.5, keyboard: false });
-    expect(cfg).not.toBeNull();
-    expect(cfg?.speed).toBe(2.5);
-    expect(cfg?.keyboard).toBe(false);
-    expect(cfg?.pointer).toBe(true);
-  });
+const pace = (seed: number, speed = 1): Pace => {
+  const pace = paceOf({ seed, speed });
+  if (!pace) throw new Error("no pace");
+  return pace;
+};
+const TARGET = { x: 600, y: 360, width: 160, height: 48 };
 
-  test("planMousePath generates deterministic curved paths with bell-shaped velocity and inner-box landing", () => {
-    const cfgA = resolveHumanizeConfig({ seed: 42, speed: 1 }, undefined);
-    const cfgB = resolveHumanizeConfig({ seed: 42, speed: 1 }, undefined);
-    expect(cfgA).not.toBeNull();
-    expect(cfgB).not.toBeNull();
-    if (!cfgA || !cfgB) return;
-
-    const target = { cx: 600, cy: 360, width: 160, height: 48 };
-    const pathA = planMousePath({ x: 80, y: 90 }, target, cfgA);
-    const pathB = planMousePath({ x: 80, y: 90 }, target, cfgB);
-
-    expect(pathA).toEqual(pathB);
-    expect(pathA.points.length).toBeGreaterThanOrEqual(8);
-    expect(maxPerpendicularDeviation(pathA.points)).toBeGreaterThan(2);
-
-    // Landing point stays inside target rect
-    expect(pathA.landing.x).toBeGreaterThanOrEqual(target.cx - target.width / 2);
-    expect(pathA.landing.x).toBeLessThanOrEqual(target.cx + target.width / 2);
-    expect(pathA.landing.y).toBeGreaterThanOrEqual(target.cy - target.height / 2);
-    expect(pathA.landing.y).toBeLessThanOrEqual(target.cy + target.height / 2);
-
-    // Minimum-jerk velocity profile: midpoint step covers more distance than initial/final step
-    const pts = pathA.points;
-    const first = pts[0];
-    const second = pts[1];
-    const midIdx = Math.floor(pts.length / 2);
-    const midPrev = pts[midIdx - 1];
-    const midCurr = pts[midIdx];
-    const prevLast = pts[pts.length - 2];
-    const last = pts[pts.length - 1];
-    if (first && second && midPrev && midCurr && prevLast && last) {
-      const startStep = Math.hypot(second.x - first.x, second.y - first.y);
-      const midStep = Math.hypot(midCurr.x - midPrev.x, midCurr.y - midPrev.y);
-      const endStep = Math.hypot(last.x - prevLast.x, last.y - prevLast.y);
-      expect(midStep).toBeGreaterThan(startStep);
-      expect(midStep).toBeGreaterThan(endStep);
-    }
-
-    // Multiple samples avoid landing on exact dead center every time
-    const offsets = Array.from({ length: 12 }, (_, idx) => {
-      const c = resolveHumanizeConfig({ seed: 100 + idx }, undefined);
-      return c ? sampleTargetPoint(target, c.rng) : { x: target.cx, y: target.cy };
+describe("how a person moves and types", () => {
+  test("a call says how to move, and otherwise the session does", () => {
+    expect(paceOf(undefined, undefined)).toBeNull();
+    expect(paceOf(true, false)).toBeNull();
+    expect(paceOf(true, undefined)).toMatchObject({ speed: 1, pointer: true, keyboard: true, scroll: true });
+    expect(paceOf(false, { speed: 2.5, keyboard: false })).toMatchObject({
+      ...{ speed: 2.5, pointer: true, keyboard: false },
     });
-    const nonCenter = offsets.filter((p) => Math.hypot(p.x - target.cx, p.y - target.cy) > 1);
-    expect(nonCenter.length).toBeGreaterThanOrEqual(10);
+    // The documented limits.
+    expect([paceOf({ speed: 99 })?.speed, paceOf({ speed: 0 })?.speed]).toEqual([4, 0.25]);
   });
 
-  test("planScrollTicks sums exactly to requested deltaY for positive and negative scrolls", () => {
-    const cfg = resolveHumanizeConfig({ seed: 77, speed: 1.5 }, undefined);
-    expect(cfg).not.toBeNull();
-    if (!cfg) return;
-
-    const down = planScrollTicks(640, cfg);
-    expect(down.length).toBeGreaterThanOrEqual(3);
-    expect(down.reduce((acc, t) => acc + t.deltaY, 0)).toBe(640);
-    expect(down.every((t) => t.deltaY > 0 && t.delayMs > 0)).toBe(true);
-
-    const up = planScrollTicks(-420, cfg);
-    expect(up.length).toBeGreaterThanOrEqual(3);
-    expect(up.reduce((acc, t) => acc + t.deltaY, 0)).toBe(-420);
-    expect(up.every((t) => t.deltaY < 0 && t.delayMs > 0)).toBe(true);
+  test("the mouse bends, starts and ends slowly, and lands inside. The same seed moves the same way", () => {
+    const path = planMousePath({ x: 80, y: 90 }, TARGET, pace(42));
+    expect(planMousePath({ x: 80, y: 90 }, TARGET, pace(42))).toEqual(path);
+    expect(planMousePath({ x: 80, y: 90 }, TARGET, pace(43))).not.toEqual(path);
+    expect(path.length).toBeGreaterThanOrEqual(8);
+    expect(maxPerpendicularDeviation(path)).toBeGreaterThan(2);
+    const end = path.at(-1) ?? { x: 0, y: 0 };
+    expect(Math.abs(end.x - TARGET.x)).toBeLessThanOrEqual(TARGET.width / 2);
+    expect(Math.abs(end.y - TARGET.y)).toBeLessThanOrEqual(TARGET.height / 2);
+    const steps = path
+      .slice(1)
+      .map((at, i) => Math.hypot(at.x - (path[i]?.x ?? 0), at.y - (path[i]?.y ?? 0)));
+    const middle = steps[Math.floor(steps.length / 2)] ?? 0;
+    expect(middle).toBeGreaterThan(steps[0] ?? 0);
+    expect(middle).toBeGreaterThan(steps.at(-1) ?? 0);
   });
 
-  test("planKeystrokeTiming yields variable hold/flight cadence and Shift lead/trail overlap", () => {
-    const cfg = resolveHumanizeConfig({ seed: 99, speed: 1 }, undefined);
-    expect(cfg).not.toBeNull();
-    if (!cfg) return;
+  test("it seldom hits the exact middle", () => {
+    const landings = Array.from({ length: 12 }, (_, i) => landingIn(TARGET, pace(100 + i).rng));
+    const off = landings.filter(({ x, y }) => Math.hypot(x - TARGET.x, y - TARGET.y) > 1);
+    expect(off.length).toBeGreaterThanOrEqual(10);
+  });
 
-    const timings = ["a", "a", "B", "!", " ", "7", "x"].map((ch, idx, arr) =>
-      planKeystrokeTiming(ch, idx > 0 ? arr[idx - 1] : undefined, cfg),
-    );
-    expect(timings.every((t) => t.holdMs >= 14)).toBe(true);
-    expect(timings.every((t) => t.flightMs >= 12)).toBe(true);
-    expect(timings[2]?.shiftLeadMs).toBeGreaterThan(0);
-    expect(timings[2]?.shiftTrailMs).toBeGreaterThan(0);
-    // Distinct hold durations show natural timing jitter rather than a fixed constant
-    const uniqueHolds = new Set(timings.map((t) => t.holdMs));
-    expect(uniqueHolds.size).toBeGreaterThanOrEqual(4);
+  test("the ticks of the wheel add up to exactly what was asked for", () => {
+    for (const deltaY of [640, -420, 30]) {
+      const ticks = planScrollTicks(deltaY, pace(77, 1.5));
+      expect(ticks.length).toBeGreaterThanOrEqual(3);
+      expect(ticks.reduce((sum, tick) => sum + tick.deltaY, 0)).toBe(deltaY);
+      expect(ticks.every((tick) => Math.sign(tick.deltaY) === Math.sign(deltaY) && tick.delayMs > 0)).toBe(
+        true,
+      );
+    }
+  });
+
+  test("no two keys are held equally long, and Shift is down before and after its key", () => {
+    const calm = pace(99);
+    const keys = [..."aaB! 7x"].map((char, i, all) => planKeystroke(char, all[i - 1], calm));
+    expect(keys.every(({ holdMs, flightMs }) => holdMs >= 14 && flightMs >= 12)).toBe(true);
+    expect(keys[2]?.shiftLeadMs).toBeGreaterThan(0);
+    expect(keys[2]?.shiftTrailMs).toBeGreaterThan(0);
+    expect(new Set(keys.map(({ holdMs }) => holdMs)).size).toBeGreaterThanOrEqual(4);
   });
 });
 

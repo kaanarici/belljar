@@ -6,16 +6,10 @@ import { SecretVault } from "./egress.ts";
 import { loadConfinedExtensions } from "./extensions.ts";
 import * as Identity from "./identity.ts";
 import type { LeaseRecordBase } from "./lease-capacity.ts";
-import * as TargetPolicy from "./target-policy.ts";
-
-export interface PreAttachedExtensionTarget {
-  readonly sessionId: string;
-  readonly targetInfo: Record<string, unknown>;
-  readonly waitingForDebugger?: boolean;
-}
+import { type Attached, HOLD_EXTENSIONS } from "./targets.ts";
 
 export interface ExtensionTargetBootstrap {
-  takeCustody: () => PreAttachedExtensionTarget[];
+  takeCustody: () => Attached[];
   dispose: () => void;
 }
 
@@ -125,18 +119,9 @@ async function bindSlotInner(
 
   if (extensionDirs.length > 0) {
     // Hold every extension service worker and non-lease page paused until QuietBrowserControl arms Fetch + socket guards.
-    const preAttached: PreAttachedExtensionTarget[] = [];
-    const off = slot.cdp.on("Target.attachedToTarget", (params, parentSid) => {
-      if (parentSid !== undefined) return;
-      const sid = typeof params.sessionId === "string" ? params.sessionId : undefined;
-      const info = params.targetInfo as Record<string, unknown> | undefined;
-      if (sid && info) {
-        preAttached.push({
-          sessionId: sid,
-          targetInfo: info,
-          waitingForDebugger: params.waitingForDebugger === true,
-        });
-      }
+    const preAttached: Attached[] = [];
+    const off = slot.cdp.on("Target.attachedToTarget", (params, parentId) => {
+      if (parentId === undefined) preAttached.push(params as unknown as Attached);
     });
     let disposed = false;
     const dispose = () => {
@@ -151,7 +136,7 @@ async function bindSlotInner(
       },
       dispose,
     };
-    await slot.cdp.send("Target.setAutoAttach", TargetPolicy.EXTENSION_AUTO_ATTACH, sendOptions);
+    await slot.cdp.send("Target.setAutoAttach", HOLD_EXTENSIONS, sendOptions);
     await loadConfinedExtensions(slot.cdp, extensionDirs, sendOptions);
   }
 
@@ -160,11 +145,7 @@ async function bindSlotInner(
     slot.rawUserAgent,
     record.spec.renderProfile,
   );
-  const [, workerAutoAttachOff] = await Promise.all([
-    Identity.applyCoherentIdentity(slot.cdp, sessionId, identity, record.spec.renderProfile),
-    Identity.installWorkerIdentityAutoAttach(slot.cdp, sessionId, identity, record.spec.renderProfile),
-  ]);
-  record.workerAutoAttachOff = workerAutoAttachOff;
+  await Identity.applyIdentity(slot.cdp, { sessionId, type: "page" }, identity, record.spec.renderProfile);
   const contextMs = Math.round(performance.now() - contextStart);
 
   record.sessionId = sessionId;

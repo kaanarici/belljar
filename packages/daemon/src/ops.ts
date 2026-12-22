@@ -3,6 +3,7 @@
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import {
+  ActionRefusalError,
   ActionUnknownAfterDispatchError,
   CatalogOpError,
   ControlAuthError,
@@ -19,7 +20,7 @@ import {
 } from "@belljar/contracts";
 import { CdpConnectionClosedError } from "@belljar/engine";
 import { AUTOMATION } from "@belljar/engine/internal";
-import { ActionRefusalError, type RuntimeSession } from "@belljar/runtime";
+import type { RuntimeSession } from "@belljar/runtime";
 import { exceeds } from "./auth.ts";
 import { evidenceSince } from "./evidence.ts";
 import type { Grant } from "./grants.ts";
@@ -193,7 +194,6 @@ export class OpLane {
       handoffState: handoff.state,
       turn: writers.turn,
       writer: writers.interval?.writer.kind,
-      networkEnabled: runtime.isNetworkDomainEnabled,
       recentHandoffEvents: events.length ? events.slice(-16) : undefined,
     };
   }

@@ -1,347 +1,306 @@
 // SPDX-License-Identifier: Apache-2.0
-import { describe, expect, mock, test } from "bun:test";
-import {
-  ActionUnknownAfterDispatchError,
-  type BrowserControl,
-  type NavigateResult,
-} from "@belljar/contracts";
-import * as engineInternal from "@belljar/engine/internal";
+// One session is one browser: what is asked of it runs one at a time, in order, and nothing runs twice.
+import { afterEach, describe, expect, test } from "bun:test";
+import { ActionUnknownAfterDispatchError, LeaseExpiredError, type NavigateResult } from "@belljar/contracts";
+import { CdpConnectionClosedError } from "@belljar/engine";
+import { FakeChrome, until } from "../../engine/test/fake-chrome.ts";
+import { HandoffController } from "../src/handoff.ts";
+import { RuntimeSession, type RuntimeSessionOptions } from "../src/session.ts";
 
-type GuardedHandle = NonNullable<ReturnType<typeof engineInternal.getGuardedControlBridge>>;
-const fakeHandles = new WeakMap<BrowserControl, GuardedHandle>();
-const realEngine = { ...engineInternal };
-mock.module("@belljar/engine/internal", () => ({
-  ...realEngine,
-  getGuardedControlBridge: (control: BrowserControl) =>
-    fakeHandles.get(control) ?? realEngine.getGuardedControlBridge(control),
-}));
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
+});
 
-const { extractCdpBridge } = await import("../src/cdp-bridge.ts");
-const { HandoffController } = await import("../src/handoff.ts");
-const { WriterGate } = engineInternal;
-const { RuntimeSession } = await import("../src/session.ts");
-
-function fakeControl(navigate: (url: string) => Promise<void> = async () => {}): BrowserControl {
-  const control: Partial<BrowserControl> = {
-    leaseId: "lease-1",
-    generation: 1,
-    capability: "full",
-    role: "owner",
-    navigate: async (url) => {
-      await navigate(url);
-      return { finalUrl: url, status: 200, navMs: 1, receipt: { outcome: "ok" } } as NavigateResult;
-    },
-    evaluateIsolated: async <T>() => ({ url: "https://page.test/", title: "" }) as T,
-    networkReceipts: () => [],
-    flightTrace: () => ({ principalId: "p1" }) as ReturnType<BrowserControl["flightTrace"]>,
-    close: async () => {},
+/** A session whose pages load as `load` says. On its pages no element is ever found. */
+async function open(load: (url: string) => unknown = () => {}, options: RuntimeSessionOptions = {}) {
+  const chrome = new FakeChrome();
+  let url = "https://page.test/";
+  chrome.page = (op) => {
+    if (op === "target") return { ok: false, reason: "target_not_found", detail: "nothing there" };
+    return { url, title: "" };
   };
-  return control as BrowserControl;
+  const control = await chrome.control();
+  const visits: string[] = [];
+  control.navigate = async (to) => {
+    visits.push(to);
+    const other = await load(to);
+    url = to;
+    const receipt = { outcome: "ok" } as NavigateResult["receipt"];
+    return { url: to, finalUrl: to, status: 200, navMs: 1, receipt, ...Object(other) };
+  };
+  const session = new RuntimeSession(control, options);
+  cleanups.push(() => session.close());
+  return { chrome, control, session, visits };
 }
+const recorded = ({ ndjson }: { ndjson: string }, kind: string) =>
+  ndjson
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((entry) => entry.kind === kind);
 
-describe("batch continuation", () => {
-  const steps = [
-    { op: "goto", url: "https://a.test/" },
-    { op: "goto", url: "https://b.test/" },
-  ] as const;
-  test("a recoverable failure allows the next action only when requested, retaining the failure", async () => {
+const [A, B] = ["https://a.test/", "https://b.test/"] as const;
+const STEPS = [
+  { op: "goto", url: A },
+  { op: "goto", url: B },
+] as const;
+
+describe("a batch", () => {
+  test("goes on after a failure only when asked to, and still reports the failure", async () => {
     for (const stopOnError of [true, false]) {
-      const visits: string[] = [];
-      const session = new RuntimeSession(
-        fakeControl(async (url) => {
-          visits.push(url);
-          if (url === steps[0].url) throw new Error("navigation failed");
-        }),
-      );
-      try {
-        const receipt = await session.run(steps, { stopOnError });
-        expect(receipt.ok).toBe(false);
-        expect(receipt.outcome).toBe("action_failed");
-        expect(receipt.detail).toBe("navigation failed");
-        expect(receipt.steps.map((step) => step.ok)).toEqual(stopOnError ? [false] : [false, true]);
-        expect(visits).toEqual(stopOnError ? [steps[0].url] : steps.map((step) => step.url));
-      } finally {
-        await session.close();
-      }
+      const { session, visits } = await open(async (url) => {
+        if (url === A) throw new Error("navigation failed");
+      });
+      const receipt = await session.run(STEPS, { stopOnError });
+      expect(receipt).toMatchObject({ ok: false, outcome: "action_failed", detail: "navigation failed" });
+      expect(receipt.steps.map((step) => step.ok)).toEqual(stopOnError ? [false] : [false, true]);
+      expect(visits).toEqual(stopOnError ? [A] : [A, B]);
     }
   });
 
-  test("a returned unknown navigation outcome stops just like a thrown transport failure", async () => {
-    const visits: string[] = [];
-    const control = fakeControl();
-    control.navigate = async (url) => {
-      visits.push(url);
-      return {
-        finalUrl: url,
-        url,
-        navMs: 1,
-        receipt: { outcome: "action_unknown_after_dispatch", detail: "navigation_aborted" },
-      } as NavigateResult;
-    };
-    const session = new RuntimeSession(control);
-    try {
-      const result = await session.run(steps, { stopOnError: false });
-      expect(visits).toEqual([steps[0].url]);
-      expect(result.outcome).toBe("action_unknown_after_dispatch");
-      expect(result.steps[0]?.effect).toBe("unverifiable");
-      expect(result.detail).toContain("navigation_aborted");
-    } finally {
-      await session.close();
-    }
-  });
-
-  test("an uncertain write always stops the batch and replay cannot dispatch it again", async () => {
-    const visits: string[] = [];
-    const session = new RuntimeSession(
-      fakeControl(async (url) => {
-        visits.push(url);
-        throw new ActionUnknownAfterDispatchError("goto", "first", "connection closed");
-      }),
-    );
-    try {
+  test("never goes on after a step that may or may not have happened, nor repeats it", async () => {
+    const returned = { receipt: { outcome: "action_unknown_after_dispatch", detail: "navigation_aborted" } };
+    const thrown = [
+      new ActionUnknownAfterDispatchError("goto", "first", "connection closed"),
+      new CdpConnectionClosedError(),
+      new LeaseExpiredError("lease-1", Date.now()),
+    ];
+    const loads = [
+      async () => returned as NavigateResult,
+      ...thrown.map((error) => () => Promise.reject(error)),
+    ];
+    for (const load of loads) {
+      const { session, visits } = await open(load);
       const options = { stopOnError: false, idempotencyKey: "once" };
-      const receipt = await session.run(steps, options);
+      const receipt = await session.run(STEPS, options);
       expect(receipt.outcome).toBe("action_unknown_after_dispatch");
       expect(receipt.steps).toHaveLength(1);
-      expect(receipt.steps[0]).toMatchObject({
-        index: 0,
-        ok: false,
-        effect: "unverifiable",
-        evidence: { reason: "transport_closed_after_dispatch" },
-      });
-      const replay = await session.run(steps, options);
-      expect(replay.ok).toBe(false);
-      expect(visits).toEqual([steps[0].url]);
-    } finally {
-      await session.close();
+      expect(receipt.steps[0]).toMatchObject({ ok: false, effect: "unverifiable" });
+      expect((await session.run(STEPS, options)).ok).toBe(false);
+      expect(visits).toEqual([A]);
     }
+  });
+
+  test("does not take a page's own words for a lost browser", async () => {
+    const { session, visits } = await open(async (url) => {
+      if (url === A) throw new Error("CDP connection closed by user script");
+    });
+    const receipt = await session.run(STEPS, { stopOnError: false });
+    expect(receipt).toMatchObject({ outcome: "action_failed", steps: [{ effect: "refused" }, { ok: true }] });
+    expect(visits).toEqual([A, B]);
+  });
+
+  test("ends between two steps when its caller gives up", async () => {
+    const caller = new AbortController();
+    const { session, visits } = await open(async () => caller.abort());
+    const receipt = await session.run(STEPS, { signal: caller.signal });
+    expect(receipt).toMatchObject({ ok: false, outcome: "action_failed", detail: "action_aborted" });
+    expect(receipt.steps).toHaveLength(1);
+    expect(visits).toEqual([A]);
   });
 });
 
-describe("RuntimeSession serial op queue", () => {
-  test("concurrent goto calls run strictly one at a time in FIFO order", async () => {
+describe("an action with a key", () => {
+  test("happens once, also when both ask at the same time or name its fields in another order", async () => {
+    const { session, visits } = await open(() => Bun.sleep(5));
+    const options = { idempotencyKey: "order-1" };
+    const [first, second] = await Promise.all([
+      session.act({ op: "goto", url: A }, options),
+      session.act({ url: A, op: "goto" }, options),
+    ]);
+    expect(visits).toEqual([A]);
+    expect([first.idempotentReplay, second.idempotentReplay]).toEqual([false, true]);
+    expect(second.actionId).toBe(first.actionId);
+    const other = await session.act({ op: "goto", url: B }, options);
+    expect(other).toMatchObject({ ok: false, evidence: { reason: "idempotency_conflict" } });
+    expect(visits).toEqual([A]);
+  });
+
+  test("is remembered among the last 512, and always while it still runs", async () => {
+    const release = Promise.withResolvers<void>();
+    const { session, visits } = await open((url) =>
+      url.endsWith("/0") ? release.promise : Promise.resolve(),
+    );
+    const go = (i: number) =>
+      session.act({ op: "goto", url: `https://a.test/${i}` }, { idempotencyKey: `k${i}` });
+    const all = Array.from({ length: 514 }, (_, i) => go(i));
+    const again = go(0);
+    release.resolve();
+    await Promise.all(all);
+    expect((await again).idempotentReplay).toBe(true);
+    expect(visits).toHaveLength(514);
+    // Two have been forgotten by now.
+    expect((await go(2)).idempotentReplay).toBe(true);
+    expect((await go(1)).idempotentReplay).toBe(false);
+    expect(visits).toHaveLength(515);
+  });
+});
+
+describe("turns", () => {
+  test("what is asked at once runs one after another, in order", async () => {
     const log: string[] = [];
     const delays: Record<string, number> = {
       "https://a.test/": 30,
       "https://b.test/": 5,
       "https://c.test/": 0,
     };
-    const session = new RuntimeSession(
-      fakeControl(async (url) => {
-        log.push(`start ${url}`);
-        await Bun.sleep(delays[url] ?? 0);
-        log.push(`end ${url}`);
-      }),
-    );
-    await Promise.all(Object.keys(delays).map((url) => session.goto(url)));
-    expect(log).toEqual([
-      "start https://a.test/",
-      "end https://a.test/",
-      "start https://b.test/",
-      "end https://b.test/",
-      "start https://c.test/",
-      "end https://c.test/",
-    ]);
-  });
-
-  test("a failed op releases its turn for the next queued op", async () => {
-    const session = new RuntimeSession(fakeControl());
-    const aborted = AbortSignal.abort();
-    const results = await Promise.allSettled([
-      session.goto("https://a.test/", { signal: aborted }),
-      session.goto("https://b.test/"),
-    ]);
-    expect(results[0]?.status).toBe("rejected");
-    expect(results[1]).toMatchObject({ status: "fulfilled", value: { finalUrl: "https://b.test/" } });
-  });
-
-  test("queued goto rejects cleanly after session.close() without invoking control.navigate", async () => {
-    const navigated: string[] = [];
-    const releaseFirst = Promise.withResolvers<void>();
-    const session = new RuntimeSession(
-      fakeControl(async (url) => {
-        navigated.push(url);
-        if (url === "https://first.test/") await releaseFirst.promise;
-      }),
-    );
-
-    const first = session.goto("https://first.test/");
-    const second = session.goto("https://second.test/");
-    const closing = session.close();
-    releaseFirst.resolve();
-
-    const [firstRes, secondRes] = await Promise.allSettled([first, second]);
-    await closing;
-    expect(firstRes.status).toBe("fulfilled");
-    expect(secondRes.status).toBe("rejected");
-    expect((secondRes as PromiseRejectedResult).reason).toMatchObject({
-      code: "lease_expired",
+    const { session } = await open(async (url) => {
+      log.push(`start ${url}`);
+      await Bun.sleep(delays[url] ?? 0);
+      log.push(`end ${url}`);
     });
-    expect(navigated).toEqual(["https://first.test/"]);
-    await expect(session.goto("https://third.test/")).rejects.toThrow("lease_ended");
-    expect(navigated).toEqual(["https://first.test/"]);
+    await Promise.all(Object.keys(delays).map((url) => session.goto(url)));
+    expect(log).toEqual(Object.keys(delays).flatMap((url) => [`start ${url}`, `end ${url}`]));
+  });
+
+  test("one that fails lets the next one run", async () => {
+    const { session } = await open();
+    const results = await Promise.allSettled([
+      session.goto(A, { signal: AbortSignal.abort() }),
+      session.goto(B),
+    ]);
+    expect(results.map(({ status }) => status)).toEqual(["rejected", "fulfilled"]);
+  });
+
+  test("one that still waits when the session closes never runs", async () => {
+    const release = Promise.withResolvers<void>();
+    const { session, visits } = await open((url) => (url === A ? release.promise : Promise.resolve()));
+    const [first, second] = [session.goto(A), session.goto(B)];
+    const closing = session.close();
+    release.resolve();
+    const [, refused] = await Promise.allSettled([first, second]);
+    await closing;
+    expect(refused).toMatchObject({ status: "rejected", reason: { code: "lease_expired" } });
+    await expect(session.goto("https://c.test/")).rejects.toThrow("lease_ended");
+    expect(visits).toEqual([A]);
   });
 });
 
-describe("HandoffController cancel / expiry", () => {
-  for (const label of ["cancelled", "expired"]) {
-    test(`a ${label} handoff exits paused_for_human so later input is not controller_busy`, async () => {
-      const session = new RuntimeSession(fakeControl());
-      const handoff = session.handoff();
-      await handoff.pause("manual");
-      expect(handoff.state).toBe("paused_for_human");
-      await expect(session.goto("https://during.test/")).rejects.toThrow("Session is paused for handoff");
+describe("a pause for a person", () => {
+  test("holds the agent back until it is over, and a canceled one leaves nothing behind", async () => {
+    const { session } = await open();
+    const handoff = session.handoff();
+    await handoff.pause("manual");
+    expect(handoff.state).toBe("paused_for_human");
+    await expect(session.goto(A)).rejects.toThrow("Session is paused for handoff");
+    expect(await handoff.cancel()).toEqual({ state: "active" });
+    expect(handoff.events().map((e) => e.state)).toEqual(["paused_for_human", "active"]);
+    await expect(session.goto(B)).resolves.toMatchObject({ finalUrl: B });
+    expect(await handoff.pause("manual")).toEqual({ state: "paused_for_human" });
+    await expect(handoff.resume()).resolves.toMatchObject({ state: "resumed" });
+  });
 
-      expect(await handoff.cancel()).toEqual({ state: "active" });
-      expect(handoff.state).toBe("active");
-      expect(handoff.events().map((e) => e.state)).toEqual(["paused_for_human", "active"]);
-      await expect(session.goto("https://after.test/")).resolves.toMatchObject({
-        finalUrl: "https://after.test/",
-      });
-      expect(await handoff.pause("manual")).toEqual({ state: "paused_for_human" });
-      await expect(handoff.resume()).resolves.toMatchObject({ state: "resumed" });
-    });
-  }
+  test("an agent that has not seen what the person did yields before it sends anything", async () => {
+    const { chrome, session } = await open();
+    const { humanInteractionSeq: seen } = await session.dispatchHumanInput(
+      { type: "type", text: "x" },
+      { id: "ada" },
+    );
+    await session.takeBack({ reviewed: true });
+    chrome.asked.length = 0;
+    const press = { op: "press", key: "Enter" } as const;
+    const late = await session.act(press, { expectedHumanInteractionSeq: seen - 1 });
+    expect(late).toMatchObject({ effect: "refused", evidence: { reason: "human_activity_yield" } });
+    expect(chrome.of("Input.dispatchKeyEvent")).toEqual([]);
+    await session.act(press, { expectedHumanInteractionSeq: seen, settle: false });
+    expect(chrome.of("Input.dispatchKeyEvent")).toHaveLength(2);
+  });
 
-  test("cancel is a no-op when not paused", async () => {
-    const handoff = new HandoffController(fakeControl(), null, new WriterGate());
+  test("a stop lets a key that is down come up again, and nothing after it", async () => {
+    const { chrome, session } = await open();
+    const field = { ok: true, rerenderSurvived: false, cx: 5, cy: 5, width: 9, height: 9, pre: {} };
+    chrome.page = (op) => (op === "target" ? field : { url: A, title: "" });
+    chrome.hold("Input.dispatchKeyEvent");
+    const typing = session.act({ op: "type", target: "#name", text: "ab" }, { settle: false });
+    await chrome.heldBack("Input.dispatchKeyEvent");
+    session.writers.stop();
+    await chrome.releaseAll("Input.dispatchKeyEvent");
+    expect(await typing).toMatchObject({ ok: false, evidence: { reason: "controller_busy" } });
+    const sent = chrome.of("Input.dispatchKeyEvent").map(({ params }) => [params.type, params.key]);
+    expect(sent).toEqual([
+      ["keyDown", "a"],
+      ["keyUp", "a"],
+    ]);
+  });
+
+  test("a stop ends a mouse on its way, before it clicks", async () => {
+    const { chrome, session } = await open(undefined, { humanize: { speed: 4, seed: 7 } });
+    const button = { ok: true, rerenderSurvived: false, cx: 900, cy: 600, width: 90, height: 30, pre: {} };
+    chrome.page = (op) => (op === "target" ? button : { url: A, title: "" });
+    const clicking = session.act({ op: "click", target: "#buy" }, { settle: false });
+    await until(() => chrome.of("Input.dispatchMouseEvent").length > 2, "the mouse to move");
+    session.writers.stop();
+    const sent = chrome.of("Input.dispatchMouseEvent").length;
+    expect(await clicking).toMatchObject({ ok: false, evidence: { reason: "controller_busy" } });
+    const all = chrome.of("Input.dispatchMouseEvent");
+    expect(all.length).toBeLessThanOrEqual(sent + 1);
+    expect(all.every(({ params }) => params.type === "mouseMoved")).toBe(true);
+  });
+
+  test("canceling none changes nothing", async () => {
+    const handoff = new HandoffController((await open()).control);
     expect(await handoff.cancel()).toEqual({ state: "active" });
     expect(handoff.events()).toEqual([]);
   });
 });
 
-describe("extractCdpBridge", () => {
-  test("sessionId follows the active tab instead of the construction-time value", () => {
-    const control = fakeControl();
-    const handle = { sessionId: "tab-1" } as GuardedHandle;
-    fakeHandles.set(control, handle);
-    const bridge = extractCdpBridge(control);
-    expect(bridge?.sessionId).toBe("tab-1");
-    (handle as { sessionId: string }).sessionId = "tab-2";
-    expect(bridge?.sessionId).toBe("tab-2");
-  });
-});
-
-describe("trace recording", () => {
-  test("act() records the options-level expect that actually ran", async () => {
-    const session = new RuntimeSession(fakeControl(), { principalId: "p1" });
+describe("a recording", () => {
+  test("has what a step really expected, wherever that was said", async () => {
+    const { session } = await open();
     const trace = session.startTraceRecording();
-    const expectation = { urlContains: "/done" };
-    await session.act({ op: "click", target: "#go", timeoutMs: 1 }, { expect: expectation, settle: false });
-    await session.act(
-      { op: "click", target: "#own", timeoutMs: 1, expect: { urlContains: "/own" } },
-      { expect: expectation, settle: false },
-    );
-    const signed = await trace.stop();
-    const steps = signed.ndjson
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line))
-      .filter((entry) => entry.kind === "action")
-      .map((entry) => entry.step);
-    expect(steps).toEqual([
-      { op: "click", target: "#go", timeoutMs: 1, expect: { urlContains: "/done" } },
-      { op: "click", target: "#own", timeoutMs: 1, expect: { urlContains: "/own" } },
-    ]);
+    const options = { expect: { urlContains: "/done" }, settle: false };
+    const go = { op: "click", target: "#go", timeoutMs: 1 } as const;
+    const own = { op: "click", target: "#own", timeoutMs: 1, expect: { urlContains: "/own" } } as const;
+    await session.act(go, options);
+    await session.act(own, options);
+    const steps = recorded(await trace.stop(), "action").map((entry) => entry.step);
+    expect(steps).toEqual([{ ...go, expect: options.expect }, own]);
   });
 
-  test("trace.stop() waits for an in-flight navigation before finalizing", async () => {
-    const releaseNav = Promise.withResolvers<void>();
-    const session = new RuntimeSession(
-      fakeControl(async () => {
-        await releaseNav.promise;
-      }),
-      { principalId: "p1" },
-    );
+  test("ends after the navigation that is still under way", async () => {
+    const release = Promise.withResolvers<void>();
+    const { session } = await open(() => release.promise);
     const trace = session.startTraceRecording();
-    const navPromise = session.goto("https://in-flight.test/");
-    const stopPromise = trace.stop();
-    let stoppedEarly = false;
-    void stopPromise.then(() => {
-      stoppedEarly = true;
+    const going = session.goto(A);
+    let isStopped = false;
+    const stopping = trace.stop().finally(() => {
+      isStopped = true;
     });
     await Bun.sleep(10);
-    expect(stoppedEarly).toBe(false);
-
-    releaseNav.resolve();
-    const [, signed] = await Promise.all([navPromise, stopPromise]);
-    const navEvents = signed.ndjson
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line))
-      .filter((entry) => entry.kind === "navigate");
-    expect(navEvents).toHaveLength(1);
-    expect(navEvents[0]?.finalUrl).toBe("https://in-flight.test/");
+    expect(isStopped).toBe(false);
+    release.resolve();
+    const [, signed] = await Promise.all([going, stopping]);
+    expect(recorded(signed, "navigate").map((entry) => entry.finalUrl)).toEqual([A]);
   });
 
-  test("run() records per-step URLs for multi-step batches so compiled replay preserves intermediate URLs", async () => {
-    let currentUrl = "https://shop.test/start";
-    const control = fakeControl();
-    control.navigate = async (url: string) => {
-      currentUrl = url;
-      return {
-        url,
-        finalUrl: url,
-        status: 200,
-        navMs: 1,
-        receipt: { ok: true, outcome: "ok", startedAtMs: 0, finishedAtMs: 1 },
-      } as never;
-    };
-    const origEval = control.evaluateIsolated;
-    control.evaluateIsolated = async <T>(expr: string): Promise<T> => {
-      if (expr.includes("location.href")) return { url: currentUrl, title: "Test" } as T;
-      return origEval.call(control, expr) as Promise<T>;
-    };
-    const session = new RuntimeSession(control, { principalId: "p1" });
+  test("has the address after each step of a batch", async () => {
+    const { session } = await open();
     const trace = session.startTraceRecording();
-    const batch = await session.run(
-      [
-        { op: "goto", url: "https://shop.test/step-a" },
-        { op: "goto", url: "https://shop.test/step-b" },
-      ],
-      { settle: false },
-    );
-    expect(batch.ok).toBe(true);
-    expect(batch.steps.map((s) => s.url)).toEqual(["https://shop.test/step-a", "https://shop.test/step-b"]);
-    const signed = await trace.stop();
-    const actions = signed.ndjson
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line))
-      .filter((entry) => entry.kind === "action");
-    expect(actions.map((a) => a.urlAfter)).toEqual(["https://shop.test/step-a", "https://shop.test/step-b"]);
-    expect(actions.map((a) => a.step)).toEqual([
-      { op: "goto", url: "https://shop.test/step-a" },
-      { op: "goto", url: "https://shop.test/step-b" },
-    ]);
+    const batch = await session.run(STEPS, { settle: false });
+    expect(batch.steps.map((step) => step.url)).toEqual([A, B]);
+    const actions = recorded(await trace.stop(), "action");
+    expect(actions.map((entry) => entry.urlAfter)).toEqual([A, B]);
+    expect(actions.map((entry) => entry.step)).toEqual([...STEPS]);
   });
 });
 
-describe("one-shot dialog expiry", () => {
-  function dialogSession() {
-    const policies: unknown[] = [];
-    const gate = Promise.withResolvers<void>();
-    const control = fakeControl(() => gate.promise);
-    control.setDialogPolicy = (policy) => policies.push(policy);
-    return { session: new RuntimeSession(control), policies, release: () => gate.resolve() };
-  }
+test("dropping an unused one-time dialog answer leaves a lasting one, and one that was set since", async () => {
+  const release = Promise.withResolvers<void>();
+  const { session, control } = await open(() => release.promise);
+  const accepts = () => JSON.stringify(control.dialogs.policy);
+  const dismissing = accepts();
+  await session.setDialogPolicy({ accept: true });
+  const accepting = accepts();
+  expect(accepting).not.toBe(dismissing);
+  await session.dropOneShotDialog();
+  expect(accepts()).toBe(accepting);
 
-  test("forgets an unused one, never a lasting policy or one that was set since", async () => {
-    const { session, policies, release } = dialogSession();
-    try {
-      await session.setDialogPolicy({ accept: true });
-      await session.dropOneShotDialog();
-      expect(policies).not.toContain("dismiss");
-
-      const slow = session.goto("https://slow.test/");
-      const once = session.setDialogPolicy({ accept: true, once: true });
-      release();
-      await Promise.all([slow, once]);
-      expect(policies).not.toContain("dismiss");
-      await session.dropOneShotDialog();
-      expect(policies.at(-1)).toBe("dismiss");
-    } finally {
-      await session.close();
-    }
-  });
+  const slow = session.goto(A);
+  const once = session.setDialogPolicy({ accept: true, once: true });
+  release.resolve();
+  await Promise.all([slow, once]);
+  expect(accepts()).not.toBe(dismissing);
+  await session.dropOneShotDialog();
+  expect(accepts()).toBe(dismissing);
 });

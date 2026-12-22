@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import type { CapturedApiExchange } from "@belljar/contracts";
 import { exportApiSpec } from "../src/api-spec.ts";
-import { redactRecordHeaders } from "../src/network-redaction.ts";
+import { shownHeaders } from "../src/redaction.ts";
 
 test("a header whose name says it authenticates is redacted at capture, however plain its value", () => {
   const names = [
@@ -17,12 +17,14 @@ test("a header whose name says it authenticates is redacted at capture, however 
     "x-signature",
     "x-authentication-id",
   ];
-  const { headers } = redactRecordHeaders(Object.fromEntries(names.map((n) => [n, "secretword"])));
+  const left = new Set<string>();
+  const headers = shownHeaders(Object.fromEntries(names.map((n) => [n, "secretword"])), left);
   expect(JSON.stringify(headers)).not.toContain("secretword");
   const [endpoint] = exportApiSpec([call(headers)], "https://shop.test/").endpoints;
   expect(endpoint?.omittedHeaders).toEqual(names.map((n) => n.toLowerCase()).sort());
+  expect([...left].sort()).toEqual(names.map((n) => `header:${n.toLowerCase()}`).sort());
   const plain = { "x-author": "Ada", "x-authors": "Ada, Bo", "x-author-id": "7", "x-storefront": "web" };
-  expect(redactRecordHeaders(plain).headers).toEqual(plain);
+  expect(shownHeaders(plain, left)).toEqual(plain);
 });
 
 const call = (requestHeaders: Record<string, string>): CapturedApiExchange => ({

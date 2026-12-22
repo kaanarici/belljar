@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAX_SECRETS_PER_LEASE, SecretVaultError } from "@belljar/contracts";
 import { SecretVault } from "@belljar/engine";
-import { CapturedTraffic } from "../src/captured-traffic.ts";
+import { FakeChrome } from "../../engine/test/fake-chrome.ts";
 import { loadSecretManifest } from "../src/index.ts";
+import { Traffic } from "../src/traffic.ts";
 
 const FAKE_SECRET = "s3cr3t-v4lu3-NEVER-LEAK-987654";
 
@@ -109,34 +110,24 @@ describe("loadSecretManifest", () => {
     }
   });
 
-  test("CapturedTraffic scrubs vault secrets from stored exchanges and custom headers", () => {
-    const api = "https://api.example.test";
+  test("what the page sends and gets is kept without the secrets of the vault", async () => {
     const vault = new SecretVault();
-    const secretVal = "custom-hdr-secret-778899";
-    vault.register("CUSTOM", secretVal, { allowedOrigins: [api] });
-    const traffic = new CapturedTraffic({ secretVault: vault });
-    traffic.pushExchange(
+    const value = "custom-hdr-secret-778899";
+    vault.register("CUSTOM", value, { allowedOrigins: ["https://api.example.test"] });
+    const body = JSON.stringify({ echoed: value });
+    const chrome = new FakeChrome({ "Network.getResponseBody": { body, base64Encoded: false } });
+    const traffic = new Traffic(await chrome.control(), vault);
+    await traffic.watch();
+    const headers = { "content-type": "application/json", "x-echo-back": value };
+    chrome.request("r1", `https://api.example.test/echo?v=${value}`, { headers }).all();
+    await traffic.settleReads();
+    const { exchanges } = traffic.exchangesSince();
+    expect(exchanges).toMatchObject([
       {
-        requestId: "r1",
-        method: "GET",
-        url: `${api}/echo?v=${secretVal}`,
-        origin: api,
-        pathname: "/echo",
-        queryParams: { v: secretVal },
-        status: 200,
-        contentType: "application/json",
-        requestHeaders: { "x-custom-auth": `Token ${secretVal}` },
-        responseHeaders: { "x-echo-back": secretVal },
-        responseBody: { echoed: secretVal },
-        responseBytes: 32,
-        durationMs: 5,
-        authRequired: false,
-        capturedAtMs: Date.now(),
+        responseBody: { echoed: "[REDACTED:CUSTOM]" },
+        responseHeaders: { "x-echo-back": "[REDACTED:CUSTOM]" },
       },
-      { seq: 1, resourceType: "fetch", startedAtMs: Date.now() },
-    );
-    const dumped = JSON.stringify(traffic.sliceExchanges(0));
-    expect(dumped).not.toContain(secretVal);
-    expect(dumped).toContain("[REDACTED:CUSTOM]");
+    ]);
+    expect(JSON.stringify(exchanges)).not.toContain(value);
   });
 });

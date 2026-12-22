@@ -39,9 +39,9 @@ export function handmade({
   const exchanges: CapturedApiExchange[] = [];
   let dropped = 0;
   const tracer = new SessionTracer({
-    getExchangeCount: () => 0,
-    waitForInFlightApiRequests: async () => {},
-    getApiExchangesSince: (cursor: number) => {
+    cursor: 0,
+    settleCalls: async () => {},
+    exchangesSince: (cursor: number) => {
       const since = { exchanges: exchanges.slice(cursor), nextCursor: exchanges.length, dropped };
       dropped = 0;
       return since;

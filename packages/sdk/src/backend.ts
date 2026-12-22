@@ -77,7 +77,6 @@ export interface SessionBackend
     | "downloadDirectory"
     | "downloadFile"
     | "downloads"
-    | "egressMeteringStats"
     | "enableDownloads"
     | "exportApiSpec"
     | "exportRecording"
@@ -117,6 +116,7 @@ export interface SessionBackend
   /** Forgets an "accept the next dialog" that the next action did not use up. */
   dropOneShotDialog(): Promise<void>;
   handoff(): SessionHandoff;
+  egressMeteringStats(): Contracts.EgressMeteringStats | null;
   listTraces(): Promise<Contracts.ListLeaseTracesReply>;
   downloadTrace(
     traceId: string,

@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
   attachSnapshotHelpers,
-  type BrowserControl,
   type PageSnapshot,
   type SnapshotNode,
   type SnapshotOptions,
   type SnapshotProvenanceSummary,
 } from "@belljar/contracts";
+import type { QuietBrowserControl } from "@belljar/engine";
 import {
-  buildSnapshotExpression,
   type CrossOriginFramePlaceholder,
+  ignored,
   type RawSnapshotResult,
   type RefScope,
 } from "@belljar/engine/internal";
-import { type CdpSessionBridge, extractCdpBridge, isolatedModuleCaller } from "./cdp-bridge.ts";
 import * as SnapshotBudget from "./snapshot-budget.ts";
 import { computeMyersLineDiff } from "./snapshot-diff.ts";
 import { interactiveTree, keepBranch, projectSnapshotQuery, REF_SLOT, treeLayout } from "./snapshot-tree.ts";
@@ -38,16 +37,14 @@ const FRAME_MATCH_TOLERANCE_PX = 4;
  * its placeholder, so this never fails a snapshot.
  */
 async function mergeCrossOriginFrames(
-  control: BrowserControl,
+  control: QuietBrowserControl,
   raw: RawSnapshotResult,
   options: SnapshotOptions,
   scope: RefScope,
 ): Promise<RawSnapshotResult> {
-  if (!raw.crossOriginFrames?.length || !control.listFrameTargets || !control.evaluateIsolatedInFrame)
-    return raw;
-  const frames = await control.listFrameTargets().catch(() => []);
+  if (!raw.crossOriginFrames?.length) return raw;
+  const frames = (await control.targets.listFrames().catch(ignored("snapshot: frames"))) ?? [];
   if (frames.length === 0) return raw;
-  const evalFrame = control.evaluateIsolatedInFrame.bind(control);
   const expand = async (
     doc: RawSnapshotResult,
     parent: number | undefined,
@@ -85,11 +82,12 @@ async function mergeCrossOriginFrames(
     if (matched.size === 0) return doc;
 
     const budget = Math.max(50, (options.maxNodes ?? 500) - doc.nodeCount);
-    const expression = buildSnapshotExpression({ ...options, maxNodes: budget }, scope);
     const inner = new Map<CrossOriginFramePlaceholder, RawSnapshotResult>();
     await Promise.all(
       [...matched].map(async ([p, frameIndex]) => {
-        const frameRaw = await evalFrame<RawSnapshotResult>(frameIndex, expression).catch(() => null);
+        const frameRaw = await control
+          .walk({ ...options, maxNodes: budget }, scope, frameIndex)
+          .catch(ignored("snapshot: frame"));
         if (frameRaw?.lines)
           inner.set(p, await expand(rewriteFrameRefs(frameRaw, frameIndex), frameIndex, level + 1));
       }),
@@ -249,40 +247,30 @@ export class SnapshotTracker {
   }
 }
 
+/** Walks the page and its frames. `isReadOnly` leaves the refs that actions resolve against alone. */
 export async function captureSnapshot(
-  control: BrowserControl,
-  options: SnapshotBudget.BudgetedSnapshotOptions = {},
-  bridge?: CdpSessionBridge | null,
-  tracker?: SnapshotTracker,
-  /** Write the read-only ref table (a watcher), never the owner table pinned acts resolve against. */
-  scope: { readOnlyRefs?: boolean } = {},
-  /** An owner walk already run in another eval (stamped with this tracker's next id). */
-  prefetched?: { raw: RawSnapshotResult; ms: number },
+  control: QuietBrowserControl,
+  options: SnapshotBudget.BudgetedSnapshotOptions,
+  tracker: SnapshotTracker,
+  {
+    isReadOnly = control.capability === "read",
+    taken,
+  }: {
+    isReadOnly?: boolean;
+    /** A walk that came along with something else, stamped with the tracker's next id. */
+    taken?: { readonly raw: RawSnapshotResult; readonly ms: number };
+  } = {},
 ): Promise<PageSnapshot> {
   if (options.budgetTokens !== undefined) SnapshotBudget.assertSnapshotBudget(options.budgetTokens);
-  const startedPerf = performance.now();
+  const start = performance.now();
   const capturedAtMs = Date.now();
-  const activeTracker = tracker ?? new SnapshotTracker();
-  const snapshotId = activeTracker.nextSnapshotId();
-  const activeBridge = bridge === undefined ? extractCdpBridge(control) : bridge;
-  const isReadOnly =
-    scope.readOnlyRefs === true || control.role === "observer" || control.capability === "read";
-
-  const refScope: RefScope = isReadOnly ? { refs: "read_only" } : { refs: "owner", snapshotId };
-  // The engine's installed `dom` module walks the page without resending the walker source.
-  const callModule = isolatedModuleCaller(control);
-  const topRaw = prefetched
-    ? prefetched.raw
-    : isReadOnly && activeBridge
-      ? await activeBridge.runReadOnlyProbe<RawSnapshotResult>({ kind: "snapshot", options })
-      : callModule
-        ? await callModule<RawSnapshotResult>("dom", "", "snapshot", { options, scope: refScope })
-        : await control.evaluateIsolated<RawSnapshotResult>(buildSnapshotExpression(options, refScope));
-  const raw = await mergeCrossOriginFrames(control, topRaw, options, refScope);
-
-  const snapshotMs = Math.max(1, Math.round(prefetched ? prefetched.ms : performance.now() - startedPerf));
-  const targetId = activeBridge?.sessionId ?? control.leaseId;
-  return activeTracker.finalize(raw, targetId, options, snapshotId, snapshotMs, capturedAtMs);
+  const snapshotId = tracker.nextSnapshotId();
+  const scope: RefScope = isReadOnly ? { refs: "read_only" } : { refs: "owner", snapshotId };
+  const { signal: _, ...wanted } = options;
+  const top = taken?.raw ?? (await control.walk(wanted, scope));
+  const raw = await mergeCrossOriginFrames(control, top, wanted, scope);
+  const ms = Math.max(1, Math.round(taken?.ms ?? performance.now() - start));
+  return tracker.finalize(raw, control.sessionId, options, snapshotId, ms, capturedAtMs);
 }
 
 export interface SnapshotSearchOptions {

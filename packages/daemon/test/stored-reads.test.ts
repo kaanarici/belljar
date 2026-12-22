@@ -6,10 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type CreateReply,
-  createEmptyResourceByteMap,
   formatGenerationEtag,
   type GraduatedReadPlan,
-  type HostBackend,
   HTTP_V1_ROUTES,
   localArtifacts,
   type RecordingManifest,
@@ -20,8 +18,9 @@ import {
   type WebhookPayload,
 } from "@belljar/contracts";
 import { EncryptedProfileStore, generateProfileMasterKey, RuntimeSession } from "@belljar/runtime";
-import { type DaemonOptions, startDaemon } from "../src/index.ts";
+import { type DaemonBackend, type DaemonOptions, startDaemon } from "../src/index.ts";
 import { artifactProfiles } from "../src/profiles.ts";
+import { FakeBrowsers } from "./harness.ts";
 
 const KEY_A = `belljar_sk_ctrl_a_${randomUUID()}`;
 const KEY_B = `belljar_sk_ctrl_b_${randomUUID()}`;
@@ -35,88 +34,10 @@ const dir = mkdtempSync(join(tmpdir(), "belljar-control-store-"));
 let dbCount = 0;
 const freshDb = () => join(dir, `control-${++dbCount}.db`);
 
-/** Leases without a browser: every op the tests do not use throws. */
-function backend(): HostBackend {
-  const unexpected = (): never => {
-    throw Error("unexpected browser operation");
-  };
-  return {
-    provider: {
-      async acquire(spec, requestId, deadlineMs) {
-        const base = { requestId, principalId: spec.principalId, generation: 1, deadlineMs };
-        return { ok: true, ...base, leaseId: randomUUID(), state: "pending", acquiredAtMs: Date.now() };
-      },
-      async ready(pending) {
-        const { leaseId, generation, principalId, deadlineMs } = pending;
-        return {
-          lease: { ...pending, state: "ready", readyAtMs: Date.now(), controlTokenHash: "hash" },
-          receipt: {
-            leaseId,
-            generation,
-            bootMode: "warm_pool",
-            isolationClass: "microvm_single_use",
-            engineVersion: "test",
-            engineDigest: "test",
-            reboundAtMs: Date.now(),
-            phases: { queueMs: 0, allocateMs: 0, rebindMs: 0, contextMs: 0, totalReadyMs: 0 },
-          },
-          controlToken: {
-            tokenId: "fixture",
-            tokenHash: "hash",
-            issuedAtMs: Date.now(),
-            leaseId,
-            generation,
-            principalId,
-            role: "owner",
-            capability: "full",
-            token: randomUUID(),
-            expiresAtMs: deadlineMs,
-          },
-        };
-      },
-      async openControl({ leaseId, generation }, capability) {
-        return {
-          leaseId,
-          generation,
-          capability,
-          role: "owner",
-          navigate: unexpected,
-          evaluateIsolated: unexpected,
-          waitForSelector: unexpected,
-          queryText: unexpected,
-          screenshot: unexpected,
-          networkReceipts: () => [],
-          bytesByResourceType: createEmptyResourceByteMap,
-          flightTrace: unexpected,
-          async close() {},
-        };
-      },
-      async end(leaseId, generation, reason) {
-        const at = Date.now();
-        const receipt = { leaseId, generation, reason, revokedAtMs: at, reapedAtMs: at };
-        return { ...receipt, outcome: "ok", idempotentReplay: false };
-      },
-    },
-    capacity: () => ({
-      nodeId: "fixture",
-      bootId: "boot",
-      sampledAtMs: Date.now(),
-      state: "accepting",
-      engineDigest: "test",
-      isolation: "process_single_use",
-      renderModes: ["headless-new"],
-      warmSlots: 0,
-      activeSlots: 0,
-      maxActiveSlots: 8,
-      freeMemoryMiB: 8000,
-      freeCores: 4,
-      coldCost: { memoryMiB: 500, cores: 1 },
-      warmPromotionCost: { memoryMiB: 500, cores: 1 },
-    }),
-    status: () => undefined,
-    stopRefill() {},
-    async close() {},
-  };
+function backend(): DaemonBackend {
+  const browsers = new FakeBrowsers();
+  browsers.generation = 1;
+  return browsers.backend;
 }
 
 function boot(options: Partial<DaemonOptions> = {}) {

@@ -7,9 +7,9 @@ import {
   type ReadinessReceipt,
   type SessionSpec,
 } from "@belljar/contracts";
-import { type CdpTransport, QuietCdpClient } from "../src/cdp.ts";
 import type { SlotControlBinding } from "../src/lease-capacity.ts";
 import { LeaseCustody, type LeaseRecordBase } from "../src/lease-custody.ts";
+import { FakeChrome, fakeBroker } from "./fake-chrome.ts";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -90,33 +90,11 @@ describe("LeaseCustody deadline enforcement", () => {
   });
 });
 
-function scriptedBinding(): SlotControlBinding {
-  let deliver: ((raw: string) => void) | undefined;
-  const transport: CdpTransport = {
-    send(raw: string) {
-      const msg = JSON.parse(raw) as { id: number; method: string; sessionId?: string };
-      const result: Record<string, unknown> =
-        msg.method === "Page.getFrameTree"
-          ? { frameTree: { frame: { id: `frame-${msg.sessionId ?? "main"}` } } }
-          : msg.method === "Page.createIsolatedWorld"
-            ? { executionContextId: 7 }
-            : msg.method === "Runtime.evaluate"
-              ? { result: { value: "ok" } }
-              : {};
-      queueMicrotask(() => deliver?.(JSON.stringify({ id: msg.id, result })));
-    },
-    onMessage(handler) {
-      deliver = handler;
-    },
-    onClose() {},
-    close() {},
-  };
-  return {
-    cdp: new QuietCdpClient(transport),
-    sessionId: "sess-1",
-    broker: { getReceipts: () => [], hasUpstreamProxy: false } as unknown as SlotControlBinding["broker"],
-  };
-}
+const scriptedBinding = (): SlotControlBinding => ({
+  cdp: new FakeChrome().cdp,
+  sessionId: "sess-A",
+  broker: fakeBroker(),
+});
 
 async function openAttachedOwner(custody: LeaseCustody<LeaseRecordBase>, leaseId: string, ttlMs: number) {
   const now = Date.now();
@@ -152,13 +130,13 @@ describe("LeaseCustody owner control token lifetime", () => {
     const { custody } = harness(0);
     try {
       const { control } = await openAttachedOwner(custody, "l-long", 5 * 60_000);
-      expect(await control.evaluateIsolated("1")).toBe("ok");
+      expect(await control.evaluateIsolated("1")).toEqual({});
 
       setSystemTime(t0 + 62_000);
-      expect(await control.evaluateIsolated("2")).toBe("ok");
+      expect(await control.evaluateIsolated("2")).toEqual({});
 
       setSystemTime(t0 + 299_000);
-      expect(await control.evaluateIsolated("3")).toBe("ok");
+      expect(await control.evaluateIsolated("3")).toEqual({});
     } finally {
       await Promise.all(custody.endAll("pool_shutdown", []));
     }
@@ -171,7 +149,7 @@ describe("LeaseCustody owner control token lifetime", () => {
     try {
       const revoked = await openAttachedOwner(custody, "l-revoke", 5 * 60_000);
       setSystemTime(t0 + 62_000);
-      expect(await revoked.control.evaluateIsolated("0")).toBe("ok");
+      expect(await revoked.control.evaluateIsolated("0")).toEqual({});
       custody.revoke("l-revoke", revoked.ready.lease.generation);
       let revokeErr: unknown;
       try {

@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type {
-  ActionRefusalReason,
-  SnapshotNode,
-  SnapshotOptions,
-  WebMcpToolDescriptor,
-} from "@belljar/contracts";
+import type { ActionRefusalReason, SnapshotNode, WebMcpToolDescriptor } from "@belljar/contracts";
 import { DOM_PRIMITIVES } from "./dom-primitives.ts";
 import { DOM_TARGETS } from "./dom-targets.ts";
 import * as SnapshotTraversal from "./snapshot-traversal.ts";
@@ -248,11 +243,3 @@ ${SnapshotTraversal.MODEL_CONTEXT_TOOLS}
   };
 };
 `;
-
-export function buildSnapshotExpression(options: SnapshotOptions, scope: RefScope): string {
-  return `(() => {
-  ${ISOLATED_PRISTINE_DOM_HELPERS}
-  ${SNAPSHOT_SOURCE}
-  return __belljarSnapshot(${JSON.stringify({ options, scope })});
-})()`;
-}

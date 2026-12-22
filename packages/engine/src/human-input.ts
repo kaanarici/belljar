@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // What a person does in a live view, sent to the page as their writes.
 import { type HandoffInputEvent, inTurn } from "@belljar/contracts";
-import type { GuardedControlBridge } from "./control.ts";
+import type { QuietBrowserControl } from "./control.ts";
 import { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "./keyboard.ts";
 
 type Step = readonly [method: string, params: Record<string, unknown>];
@@ -13,7 +13,7 @@ const BUTTONS = { left: 1, right: 2, middle: 4 } as const;
 
 async function stepsOf(
   event: HandoffInputEvent,
-  { size }: GuardedControlBridge["screencast"],
+  { size }: QuietBrowserControl["screencast"],
   ask: Ask,
 ): Promise<Step[]> {
   switch (event.type) {
@@ -65,18 +65,18 @@ async function stepsOf(
 
 /** One gesture at a time. It stops where someone else takes control. */
 export function sendHumanInput(
-  handle: GuardedControlBridge,
+  control: QuietBrowserControl,
   event: HandoffInputEvent,
   person: { readonly id: string; readonly turn?: number },
 ): Promise<{ turn: number }> {
   // The tab they were looking at.
-  const target = { scope: "session", sessionId: handle.sessionId } as const;
-  const ask: Ask = (method, params) => handle.dispatchGuardedCdp(method, params, target);
-  return inTurn(handle, async () => {
-    handle.assertControlMutation("liveInput");
-    using ticket = handle.writers.enter({ kind: "human", id: person.id }, person.turn);
+  const { sessionId } = control;
+  const ask: Ask = (method, params) => control.send(method, params, { sessionId });
+  return inTurn(control, async () => {
+    control.assertOpen("liveInput");
+    using ticket = control.writers.enter({ kind: "human", id: person.id }, person.turn);
     await ticket.run(async () => {
-      for (const step of await stepsOf(event, handle.screencast, ask)) {
+      for (const step of await stepsOf(event, control.screencast, ask)) {
         ticket.wrote();
         await ask(...step);
       }

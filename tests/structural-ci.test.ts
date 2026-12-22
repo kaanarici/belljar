@@ -34,7 +34,7 @@ describe("single-owner CDP primitives", () => {
   test("human input inside owners passes", () => {
     const src = `bridge.send("Input.dispatchKeyEvent", {});`;
     expect(findPrimitiveOwnerViolations("packages/engine/src/human-input.ts", src)).toEqual([]);
-    expect(findPrimitiveOwnerViolations("packages/runtime/src/executor/ops.ts", src)).toEqual([]);
+    expect(findPrimitiveOwnerViolations("packages/runtime/src/executor/hand.ts", src)).toEqual([]);
   });
 });
 

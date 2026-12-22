@@ -22,18 +22,18 @@ import {
   WIRE_LIMITS,
   writePrivateFile,
 } from "@belljar/contracts";
-import type { DownloadTracker } from "./network-downloads.ts";
+import type { Downloads } from "./downloads.ts";
 
-export function listDownloads(downloads: DownloadTracker): Promise<Contracts.LeaseDownloadEntry[]> {
+export function listDownloads(downloads: Downloads): Promise<Contracts.LeaseDownloadEntry[]> {
   return downloads.dir ? listDownloadFiles([downloads.dir], downloads.receipts()) : Promise.resolve([]);
 }
 
-export const resolveDownload = (downloads: DownloadTracker, name: string): ResolvedDownload =>
+export const resolveDownload = (downloads: Downloads, name: string): ResolvedDownload =>
   resolveDownloadFile(downloads.dir ? [downloads.dir] : [], downloads.receipts(), name);
 
 /** Reads a download into memory (bounded by `MAX_UPLOAD_BYTES`) or streams it atomically to `destPath`. */
 export async function readDownload(
-  downloads: DownloadTracker,
+  downloads: Downloads,
   name: string,
   destPath?: string,
 ): Promise<Contracts.DownloadedFile> {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { CdpGateway } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
-import type { StagedExtension } from "@belljar/engine";
+import type { QuietBrowserControl, StagedExtension } from "@belljar/engine";
 import type { RuntimeSession, SessionRender } from "@belljar/runtime";
 import type { Actor } from "./auth.ts";
 import type { Grant } from "./grants.ts";
@@ -11,7 +11,7 @@ import { OpLane } from "./ops.ts";
 export interface RunningLease {
   readonly lease: Contracts.ReadyLease;
   readonly receipt: Contracts.ReadinessReceipt;
-  readonly control: Contracts.BrowserControl;
+  readonly control: QuietBrowserControl;
   readonly runtime: RuntimeSession;
 }
 
@@ -68,6 +68,6 @@ export class Lease {
   }
 }
 
-export function egressBytes(control: Contracts.BrowserControl | undefined): number {
+export function egressBytes(control: QuietBrowserControl | undefined): number {
   return Object.values(control?.bytesByResourceType() ?? {}).reduce((total, bytes) => total + bytes, 0);
 }

@@ -18,7 +18,7 @@ import {
   WIRE_LIMITS,
   WS_CLOSE_CODES,
 } from "@belljar/contracts";
-import type { SecretVault } from "@belljar/engine";
+import type { LocalLeaseProvider, QuietBrowserControl, SecretVault } from "@belljar/engine";
 import { type EncryptedProfileStore, RuntimeSession, resolveSessionRender } from "@belljar/runtime";
 import { auditEgress } from "./audit.ts";
 import { type Actor, egressFor } from "./auth.ts";
@@ -35,7 +35,15 @@ const KEEP_ENDED_MS = 15 * 60_000;
 const ARCHIVE_MS = 10_000;
 
 /** What runs the browsers: local Chrome or Firecracker. */
-export interface DaemonBackend extends Contracts.HostBackend {
+export interface DaemonBackend {
+  readonly provider: Pick<LocalLeaseProvider, "acquire" | "ready" | "openControl" | "end"> & {
+    revokeLease(leaseId: string, generation: number): Promise<void> | void;
+  };
+  status(leaseId: string): Contracts.LeaseStatus | undefined;
+  capacity(): Contracts.CapacityV1;
+  stopRefill(): void;
+  evictRetired?(): number;
+  close(): Promise<void>;
   admissionSnapshot?(): Contracts.HostAdmissionSnapshot;
   rotateLeaseProxy?(
     leaseId: string,
@@ -289,7 +297,7 @@ export class LeaseManager {
   async #run(lease: Lease, profile: Awaited<ReturnType<typeof loadProfile>> | undefined): Promise<void> {
     const { provider } = this.options.backend;
     const { principalId, keyId, leaseId, asked, render } = lease;
-    let control: Contracts.BrowserControl | undefined;
+    let control: QuietBrowserControl | undefined;
     let runtime: RuntimeSession | undefined;
     const discard = async () => {
       for (const opened of [runtime, control])

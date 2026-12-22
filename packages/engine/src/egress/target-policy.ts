@@ -6,12 +6,14 @@ import { ipBytes, isLoopbackIp, isPrivateOrReservedIp } from "@belljar/contracts
 
 const CREDENTIAL_HEADER =
   /^(?:cookie|set-cookie)$|(?:token|secret|key|session|password|passwd|credential|auth(?!ors?(?![a-z]))|csrf|xsrf|jwt|bearer|signature)/i;
-const CREDENTIAL_PARAM =
-  /(?:token|secret|api[-_]?key|password|passwd|session|credential)|^(?:key|auth|sig|signature|cookie|code|state|id_token|access_token|refresh_token|client_secret)$/i;
+const CREDENTIAL_FIELD =
+  /(?:token|secret|api[-_]?key|password|passwd|authorization|cookie|credential|session|credit[-_]?card)|(?:^|[-_])ssn(?:$|[-_])|^(?:key|auth|sig|signature|code|state)$/i;
 const URL_HEADER = /^(?:location|referer|referrer)$/;
 
 /** The one rule for which header values never leave Belljar: receipts, captured requests, exports, recordings. */
 export const isCredentialHeader = (name: string): boolean => CREDENTIAL_HEADER.test(name);
+/** The same for the parameters of a URL and the fields of a body. */
+export const isCredentialField = (name: string): boolean => CREDENTIAL_FIELD.test(name);
 
 export function redactHeaders(
   headers: Readonly<Record<string, string | readonly string[] | undefined>>,
@@ -33,7 +35,7 @@ export function redactUrl(raw: string): string {
   if (!url) return raw;
   const query = new URLSearchParams();
   for (const [name, value] of url.searchParams)
-    query.append(name, CREDENTIAL_PARAM.test(name) ? "[REDACTED]" : value);
+    query.append(name, isCredentialField(name) ? "[REDACTED]" : value);
   const path = `${absolute ? url.origin : ""}${url.pathname}`;
   return `${path}${query.size ? `?${query}` : ""}${url.hash.length > 1 ? "#REDACTED" : ""}`;
 }

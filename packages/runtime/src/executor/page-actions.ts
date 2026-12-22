@@ -1,0 +1,1035 @@
+// SPDX-License-Identifier: Apache-2.0
+// What actions run inside the page: finding a target, watching what an input does, and the input that is not sent
+// as mouse or keys.
+import { DOM, type PageModule } from "@belljar/engine/internal";
+
+const ACTIVE_ELEMENT = `
+const __belljarActiveDesc = () => {
+  try {
+    let active = __belljarP.docActiveElement ? __belljarP.docActiveElement.call(document) : document.activeElement;
+    let depth = 0;
+    while (active && depth < 10) {
+      depth++;
+      const sr = __pShadow(active);
+      if (sr) {
+        const inner = __belljarP.shadowActiveElement ? __belljarP.shadowActiveElement.call(sr) : sr.activeElement;
+        if (inner && inner !== active) { active = inner; continue; }
+      }
+      if (__pTag(active) === "IFRAME" || __pTag(active) === "FRAME") {
+        const doc = __pIframeDoc(active);
+        const inner = doc ? (__belljarP.docActiveElement ? __belljarP.docActiveElement.call(doc) : doc.activeElement) : null;
+        if (inner && inner !== active) { active = inner; continue; }
+      }
+      break;
+    }
+    if (!active) return "";
+    const tag = __pTag(active);
+    const id = __pId(active);
+    const name = __pAttr(active, "name") || "";
+    const sym = active[__belljarP.refSymbol]?.ref || "";
+    return tag + "#" + id + "@" + name + ":" + sym;
+  } catch {
+    return "";
+  }
+};
+
+const __belljarDomDigest = (extraRoot) => {
+  try {
+    const body = __belljarP.docBody ? __belljarP.docBody.call(document) : document.body;
+    const baseText = body ? __pText(body) : "";
+    const baseCount = document.querySelectorAll ? document.querySelectorAll("*").length : 0;
+    let extra = "";
+    if (extraRoot && extraRoot !== document) {
+      const eText = extraRoot.body ? __pText(extraRoot.body) : __pText(extraRoot);
+      const eCount = extraRoot.querySelectorAll ? extraRoot.querySelectorAll("*").length : 0;
+      extra = "|" + eCount + ":" + eText.length + ":" + eText.slice(0, 120) + ":" + eText.slice(-120);
+    }
+    return baseCount + ":" + baseText.length + ":" + baseText.slice(0, 120) + ":" + baseText.slice(-120) + extra;
+  } catch {
+    return "";
+  }
+};
+`;
+
+// What the page does while nobody acts on it. None of that may count as the doing of a later step.
+const LAYOUT_STATE = `
+const ensureLayoutState = () => {
+  const K = Symbol.for("belljar.isolated.layout");
+  let s = globalThis[K];
+  if (!s) {
+    s = {
+      rects: new WeakMap(),
+      layoutMut: new WeakMap(),
+      ambientMut: new WeakMap(),
+      ambientResourcePaths: new Set(),
+      ambientNavCount: 0,
+      idleSinceTime: 0,
+      actionActive: false,
+      obs: null,
+      navObs: false,
+    };
+    globalThis[K] = s;
+  }
+  if (!s.ambientResourcePaths) s.ambientResourcePaths = new Set();
+  if (typeof s.ambientNavCount !== "number") s.ambientNavCount = 0;
+  if (typeof s.idleSinceTime !== "number") s.idleSinceTime = 0;
+  if (!s.navObs && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    const onAmbientNav = () => {
+      if (!s.actionActive) s.ambientNavCount += 1;
+    };
+    try {
+      window.addEventListener("hashchange", onAmbientNav, true);
+      window.addEventListener("popstate", onAmbientNav, true);
+      s.navObs = true;
+    } catch {}
+  }
+  if (!s.obs && typeof MutationObserver !== "undefined") {
+    const root = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
+    if (root) {
+      const obs = new MutationObserver((records) => {
+        const now = typeof performance !== "undefined" ? performance.now() : 0;
+        for (let i = 0; i < records.length; i++) {
+          const rec = records[i];
+          const t = rec.target;
+          if (rec.type === "attributes" && (rec.attributeName === "style" || rec.attributeName === "class")) {
+            s.layoutMut.set(t, now);
+          } else if (rec.type === "childList") {
+            s.layoutMut.set(t, now);
+            for (let j = 0; j < rec.addedNodes.length; j++) {
+              if (rec.addedNodes[j].nodeType === 1) s.layoutMut.set(rec.addedNodes[j], now);
+            }
+          }
+          if (!s.actionActive && t) {
+            const elNode = t.nodeType === 3 ? t.parentNode : t;
+            if (elNode) s.ambientMut.set(elNode, (s.ambientMut.get(elNode) || 0) + 1);
+          }
+        }
+      });
+      try {
+        obs.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
+        s.obs = obs;
+      } catch {}
+    }
+  }
+  return s;
+};
+
+const collectAmbientResources = (layout) => {
+  if (typeof performance === "undefined" || typeof performance.getEntriesByType !== "function") {
+    return [...layout.ambientResourcePaths];
+  }
+  try {
+    const navEntries = performance.getEntriesByType("navigation");
+    const navEnd =
+      navEntries && navEntries[0]
+        ? Math.max(navEntries[0].loadEventEnd || 0, navEntries[0].domContentLoadedEventEnd || 0)
+        : 0;
+    const since = layout.idleSinceTime > 0 ? layout.idleSinceTime : 0;
+    const entries = performance.getEntriesByType("resource");
+    const seenCounts = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (!e || (e.initiatorType !== "fetch" && e.initiatorType !== "xmlhttprequest")) continue;
+      if (since > 0 && e.startTime < since) continue;
+      let key = "";
+      try {
+        const u = new URL(e.name, location.href);
+        key = u.origin.toLowerCase() + u.pathname;
+      } catch {
+        continue;
+      }
+      const nextCount = (seenCounts.get(key) || 0) + 1;
+      seenCounts.set(key, nextCount);
+      if (since > 0 || nextCount >= 2 || (navEnd > 0 && e.startTime >= navEnd + 5)) {
+        if (layout.ambientResourcePaths.size < 128) layout.ambientResourcePaths.add(key);
+      }
+    }
+  } catch {}
+  return [...layout.ambientResourcePaths];
+};
+`;
+
+// Mutations from before the input until the state is read, apart from those the page makes by itself.
+const OBSERVER = `
+  const cleanupActionObs = (obsState) => {
+    if (!obsState) return;
+    try { if (obsState.observer) obsState.observer.disconnect(); } catch {}
+    try { if (obsState.cleanupTurn) obsState.cleanupTurn(); } catch {}
+  };
+
+  const observeAction = (el, target, expectedSnapshotId) => {
+    const layout = ensureLayoutState();
+    cleanupActionObs(globalThis.__belljarActionObs);
+
+    const targetRoot = el ? __pRootNode(el) : document;
+    const targetDoc = el ? __pOwnerDoc(el) || document : document;
+    const obsState = {
+      observer: null,
+      cleanupTurn: null,
+      turnTimer: null,
+      totalMutations: 0,
+      causalMutations: 0,
+      mutTrack: new Map(),
+      targetEl: el,
+      target,
+      expectedSnapshotId,
+      targetRoot,
+      targetDoc,
+      inInputTurn: false,
+      turnSeq: 0,
+      urlBeforeInput: typeof location !== "undefined" ? location.href : "",
+      urlChangedInInputTurn: false,
+      invalidEventFired: false,
+      submitEventFired: false,
+    };
+
+    const processRecords = (records, forceInputTurn) => {
+      if (!records || records.length === 0) return;
+      const now = typeof performance !== "undefined" ? performance.now() : 0;
+      const fromTurn = Boolean(forceInputTurn || obsState.inInputTurn);
+      obsState.totalMutations += records.length || 1;
+      for (let i = 0; i < records.length; i++) {
+        const rec = records[i];
+        const rawTarget = rec.target;
+        const node = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentNode : rawTarget;
+        if (!node || layout.ambientMut.has(node)) continue;
+        obsState.causalMutations += 1;
+        let tr = obsState.mutTrack.get(node);
+        if (!tr) {
+          tr = {
+            firstAt: now,
+            lastAt: now,
+            distinctTicks: 1,
+            fromInputTurn: fromTurn,
+            touchedChildList: false,
+            beforeText: null,
+            beforeChildCount: 0,
+            addedNodes: new Set(),
+            removedNodes: new Set(),
+            attrOld: new Map(),
+            charOld: new Map(),
+          };
+          obsState.mutTrack.set(node, tr);
+        } else {
+          if (now - tr.lastAt >= 8) tr.distinctTicks += 1;
+          tr.lastAt = now;
+          if (fromTurn) tr.fromInputTurn = true;
+        }
+        if (rec.type === "attributes" && rec.attributeName && !tr.attrOld.has(rec.attributeName)) {
+          tr.attrOld.set(rec.attributeName, rec.oldValue);
+        } else if (rec.type === "characterData" && !tr.charOld.has(rawTarget)) {
+          tr.charOld.set(rawTarget, rec.oldValue);
+        } else if (rec.type === "childList") {
+          const addedLen = rec.addedNodes ? rec.addedNodes.length : 0;
+          const removedLen = rec.removedNodes ? rec.removedNodes.length : 0;
+          if (!tr.touchedChildList) {
+            tr.touchedChildList = true;
+            const curCount = node.childNodes ? node.childNodes.length : 0;
+            tr.beforeChildCount = Math.max(0, curCount - addedLen + removedLen);
+            if (curCount === addedLen) {
+              let removedText = "";
+              for (let j = 0; j < removedLen; j++) removedText += rec.removedNodes[j].textContent || "";
+              tr.beforeText = removedText;
+            }
+          }
+          for (let j = 0; j < addedLen; j++) {
+            const n = rec.addedNodes[j];
+            if (!tr.removedNodes.delete(n)) tr.addedNodes.add(n);
+          }
+          for (let j = 0; j < removedLen; j++) {
+            const n = rec.removedNodes[j];
+            if (!tr.addedNodes.delete(n)) tr.removedNodes.add(n);
+          }
+        }
+      }
+    };
+
+    const TURN_EVENTS = [
+      "pointerdown",
+      "mousedown",
+      "pointerup",
+      "mouseup",
+      "click",
+      "keydown",
+      "keyup",
+      "input",
+      "change",
+      "submit",
+      "invalid",
+    ];
+    const onInputEvent = (ev) => {
+      if (!ev) return;
+      if (ev.type === "submit") obsState.submitEventFired = true;
+      if (!ev.isTrusted) return;
+      if (ev.type === "invalid") obsState.invalidEventFired = true;
+      if (!obsState.inInputTurn) {
+        obsState.urlBeforeInput = typeof location !== "undefined" ? location.href : obsState.urlBeforeInput;
+      }
+      obsState.inInputTurn = true;
+      const seq = ++obsState.turnSeq;
+      if (obsState.turnTimer !== null) {
+        try { clearTimeout(obsState.turnTimer); } catch {}
+        obsState.turnTimer = null;
+      }
+      const closeTurn = () => {
+        obsState.turnTimer = null;
+        if (obsState.turnSeq !== seq) return;
+        try {
+          if (obsState.observer && typeof obsState.observer.takeRecords === "function") {
+            const pending = obsState.observer.takeRecords();
+            if (pending.length > 0) processRecords(pending, true);
+          }
+        } catch {}
+        if (typeof location !== "undefined" && location.href !== obsState.urlBeforeInput) {
+          obsState.urlChangedInInputTurn = true;
+        }
+        obsState.inInputTurn = false;
+      };
+      if (typeof setTimeout === "function") {
+        obsState.turnTimer = setTimeout(closeTurn, 0);
+      } else {
+        Promise.resolve().then(closeTurn);
+      }
+    };
+    const eventTargets = [];
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      eventTargets.push(document);
+    }
+    if (targetDoc && targetDoc !== document && typeof targetDoc.addEventListener === "function") {
+      eventTargets.push(targetDoc);
+    }
+    for (let i = 0; i < eventTargets.length; i++) {
+      const et = eventTargets[i];
+      for (let j = 0; j < TURN_EVENTS.length; j++) {
+        try { et.addEventListener(TURN_EVENTS[j], onInputEvent, true); } catch {}
+      }
+    }
+    obsState.cleanupTurn = () => {
+      if (obsState.turnTimer !== null) {
+        try { clearTimeout(obsState.turnTimer); } catch {}
+        obsState.turnTimer = null;
+      }
+      for (let i = 0; i < eventTargets.length; i++) {
+        const et = eventTargets[i];
+        for (let j = 0; j < TURN_EVENTS.length; j++) {
+          try { et.removeEventListener(TURN_EVENTS[j], onInputEvent, true); } catch {}
+        }
+      }
+    };
+
+    layout.actionActive = true;
+    if (typeof MutationObserver !== "undefined") {
+      const obs = new MutationObserver((records) => processRecords(records, false));
+      const cfg = {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeOldValue: true,
+        characterData: true,
+        characterDataOldValue: true,
+      };
+      try {
+        const topRoot = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
+        if (topRoot) obs.observe(topRoot, cfg);
+      } catch {}
+      if (targetRoot && targetRoot !== document) {
+        try { obs.observe(targetRoot, cfg); } catch {}
+      }
+      if (targetDoc && targetDoc !== document) {
+        try {
+          const tdRoot = __belljarP.docElement ? __belljarP.docElement.call(targetDoc) : targetDoc.documentElement;
+          if (tdRoot) obs.observe(tdRoot, cfg);
+        } catch {}
+      }
+      obsState.observer = obs;
+    }
+    globalThis.__belljarActionObs = obsState;
+    return obsState;
+  };
+
+  const hasPersistentCausalDomChange = (obsState) => {
+    if (!obsState || !obsState.mutTrack || obsState.mutTrack.size === 0) return false;
+    const layout = ensureLayoutState();
+    for (const [node, tr] of obsState.mutTrack) {
+      if (layout.ambientMut.has(node)) continue;
+      if (tr.fromInputTurn === false) continue;
+      if (tr.distinctTicks >= 3 && tr.lastAt - tr.firstAt >= 30) {
+        layout.ambientMut.set(node, (layout.ambientMut.get(node) || 0) + tr.distinctTicks);
+        continue;
+      }
+      if (!__pConnected(node)) return true;
+      for (const [attr, oldVal] of tr.attrOld) {
+        if (__pAttr(node, attr) !== oldVal) return true;
+      }
+      for (const [charNode, oldVal] of tr.charOld) {
+        if (__pConnected(charNode) && charNode.nodeValue !== oldVal) return true;
+      }
+      if (tr.touchedChildList) {
+        const curCount = node.childNodes ? node.childNodes.length : 0;
+        if (tr.beforeText !== null) {
+          if (__pText(node) !== tr.beforeText || curCount !== tr.beforeChildCount) return true;
+        } else {
+          if (curCount !== tr.beforeChildCount) return true;
+          for (const n of tr.addedNodes) if (__pConnected(n)) return true;
+          for (const n of tr.removedNodes) if (!__pConnected(n)) return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const inspectTargetActivation = (el) => {
+    const INLINE_ATTRS = [
+      "onclick", "ondblclick", "onauxclick", "onmousedown", "onmouseup",
+      "onpointerdown", "onpointerup", "ontouchstart", "ontouchend",
+      "onsubmit", "onchange", "oninput", "onfocus", "onfocusin", "onkeydown", "onkeyup",
+    ];
+    const NATIVE_INPUT_TYPES = new Set([
+      "reset", "checkbox", "radio", "file", "range", "color",
+      "date", "datetime-local", "month", "time", "week",
+    ]);
+    const parentOf = (n) => {
+      const p = __belljarP.parentNode ? __belljarP.parentNode.call(n) : n.parentNode;
+      if (p) return p;
+      if (typeof ShadowRoot !== "undefined" && n instanceof ShadowRoot) {
+        return __belljarP.shadowHost ? __belljarP.shadowHost.call(n) : n.host;
+      }
+      return null;
+    };
+    const hasFormAncestor = (n) => {
+      for (let f = n, d = 0; f && d < 32; d++, f = parentOf(f)) {
+        if (__pTag(f) === "FORM") return true;
+      }
+      return false;
+    };
+    let targetHasInlineHandler = false;
+    let targetHasNativeAction = false;
+    let targetIsAnchorLink = false;
+    let targetIsFormSubmit = false;
+    for (let cur = el, depth = 0; cur && depth < 32; depth++, cur = parentOf(cur)) {
+      if (cur.nodeType !== 1) continue;
+      if (!targetHasInlineHandler) {
+        for (let i = 0; i < INLINE_ATTRS.length; i++) {
+          if (__pAttr(cur, INLINE_ATTRS[i]) !== null) { targetHasInlineHandler = true; break; }
+        }
+      }
+      const ctag = __pTag(cur);
+      if ((ctag === "A" || ctag === "AREA") && __pAttr(cur, "href") !== null) {
+        targetIsAnchorLink = true;
+        targetHasNativeAction = true;
+      } else if (ctag === "BUTTON") {
+        const btype = (__pAttr(cur, "type") || "submit").toLowerCase();
+        if ((btype === "submit" || btype === "reset") && (__pAttr(cur, "form") !== null || hasFormAncestor(cur))) {
+          targetHasNativeAction = true;
+          if (btype === "submit") targetIsFormSubmit = true;
+        }
+      } else if (ctag === "INPUT") {
+        const itype = (__pAttr(cur, "type") || "text").toLowerCase();
+        if (itype === "submit" || itype === "image") { targetHasNativeAction = true; targetIsFormSubmit = true; }
+        else if (NATIVE_INPUT_TYPES.has(itype)) targetHasNativeAction = true;
+      } else if (
+        ctag === "LABEL" || ctag === "SUMMARY" || ctag === "SELECT" || ctag === "OPTION" ||
+        __pAttr(cur, "contenteditable") === "true"
+      ) {
+        targetHasNativeAction = true;
+      }
+    }
+    return { targetHasInlineHandler, targetHasNativeAction, targetIsAnchorLink, targetIsFormSubmit };
+  };
+`;
+
+// Checks the hit in the element's own document and in every frame around it.
+const HIT_TEST = `
+    const checkHit = (entry, r2) => {
+      const el = entry.el;
+      const describeEl = (node) => {
+        if (!node) return "none";
+        const t = __pTag(node).toLowerCase() || "node";
+        const id = __pId(node);
+        const cls = __pAttr(node, "class") || "";
+        return t + (id ? "#" + id : "") + (cls ? "." + cls.trim().split(/\\s+/).slice(0, 2).join(".") : "");
+      };
+
+      const isSameOrDescendant = (ancestor, node) => {
+        let cur = node;
+        let guard = 0;
+        while (cur && guard < 64) {
+          guard++;
+          if (cur === ancestor) return true;
+          const parent = __belljarP.parentNode ? __belljarP.parentNode.call(cur) : cur.parentNode;
+          if (parent) {
+            cur = parent;
+          } else if (typeof ShadowRoot !== "undefined" && cur instanceof ShadowRoot) {
+            cur = __belljarP.shadowHost ? __belljarP.shadowHost.call(cur) : cur.host;
+          } else {
+            break;
+          }
+        }
+        return false;
+      };
+
+      const drillHit = (doc, x, y) => {
+        if (!doc) return null;
+        let hit = null;
+        try {
+          hit = __belljarP.docElementFromPoint ? __belljarP.docElementFromPoint.call(doc, x, y) : doc.elementFromPoint(x, y);
+        } catch {
+          return null;
+        }
+        let depth = 0;
+        while (hit && depth < 12) {
+          depth++;
+          const sr = __pShadow(hit);
+          if (!sr) break;
+          let inner = null;
+          try {
+            inner = __belljarP.shadowElementFromPoint
+              ? __belljarP.shadowElementFromPoint.call(sr, x, y)
+              : (typeof sr.elementFromPoint === "function" ? sr.elementFromPoint(x, y) : null);
+          } catch {
+            break;
+          }
+          if (!inner || inner === hit) break;
+          hit = inner;
+        }
+        return hit;
+      };
+
+      let px = r2.localCx;
+      let py = r2.localCy;
+      for (let fi = entry.frameChain.length - 1; fi >= 0; fi--) {
+        const frameEl = entry.frameChain[fi];
+        const fr = __pRect(frameEl);
+        px += fr.left;
+        py += fr.top;
+        const frameDoc = __pOwnerDoc(frameEl) || document;
+        const frameHit = drillHit(frameDoc, px, py);
+        if (frameHit && !isSameOrDescendant(frameEl, frameHit)) {
+          return { ok: false, reason: "target_occluded", detail: "Target iframe occluded by " + describeEl(frameHit) };
+        }
+      }
+
+      const ownerDoc = __pOwnerDoc(el) || document;
+      const hit = drillHit(ownerDoc, r2.localCx, r2.localCy);
+      const hitLabelForTarget = hit && __pTag(hit) === "LABEL" && hit.control === el;
+      if (!hit || (!isSameOrDescendant(el, hit) && !hitLabelForTarget)) {
+        return { ok: false, reason: "target_occluded", detail: "Target occluded by " + describeEl(hit) };
+      }
+    };
+
+    const hasRunningAnimation = (el) => {
+      let cur = el;
+      let depth = 0;
+      while (cur && depth < 12) {
+        depth++;
+        if (typeof cur.getAnimations === "function") {
+          try {
+            const anims = cur.getAnimations();
+            for (let i = 0; i < anims.length; i++) {
+              if (anims[i] && anims[i].playState === "running") return true;
+            }
+          } catch {}
+        }
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+
+    const recentlyMutated = (layout, el, windowMs) => {
+      const now = performance.now();
+      let cur = el;
+      let depth = 0;
+      while (cur && depth < 12) {
+        depth++;
+        const t = layout.layoutMut.get(cur);
+        if (t !== undefined && now - t <= windowMs) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+`;
+
+export const ACTIONS: PageModule = {
+  name: "action",
+  needs: [DOM],
+  source: `(() => {
+  const {
+    __belljarP, __pTag, __pId, __pAttr, __pConnected, __pText, __pShadow, __pOwnerDoc, __pRootNode, __pRect,
+    __pIframeDoc, __pVal, __pChecked, __pDisabled, __pStrictlyVisible, __pInferRole, __belljarViewportRect,
+    __belljarResolvePinned, snapshot,
+  } = globalThis[Symbol.for("belljar.isolated.dom")];
+  ${ACTIVE_ELEMENT}${LAYOUT_STATE}${OBSERVER}${HIT_TEST}
+  return Object.freeze({
+  // Finds the target, waits until it holds still and can be hit, and starts watching what the input does.
+  target: async (a) => {
+    const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs } = a;
+    const layout = ensureLayoutState();
+    const resolved = __belljarResolvePinned(target, expectedSnapshotId);
+    if (!resolved.ok) {
+      const immediateRefusal =
+        resolved.reason === "stale_snapshot" ||
+        resolved.reason === "ambiguous_ref" ||
+        resolved.reason === "node_detached";
+      return { ok: false, reason: resolved.reason, detail: resolved.detail, immediateRefusal };
+    }
+
+    const entry = resolved.entry;
+    const el = entry.el;
+    const tag = __pTag(el).toLowerCase();
+
+    if (!__pConnected(el)) {
+      return { ok: false, reason: "node_detached", detail: "Target node is detached: " + target, immediateRefusal: target.startsWith("@e") };
+    }
+    if (requireEnabled && __pDisabled(el)) {
+      return { ok: false, reason: "target_disabled", detail: "Target is disabled: " + target };
+    }
+    if (!__pStrictlyVisible(el)) {
+      return { ok: false, reason: "target_invisible", detail: "Target is not visible: " + target };
+    }
+
+    try {
+      if (__belljarP.scrollIntoView) {
+        __belljarP.scrollIntoView.call(el, { behavior: "instant", block: "center", inline: "center" });
+      } else {
+        el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+      }
+    } catch {}
+
+    const r1 = __belljarViewportRect(entry);
+    if (r1.width <= 0 || r1.height <= 0) {
+      return { ok: false, reason: "target_invisible", detail: "Target has zero bounding box: " + target };
+    }
+
+    // Evidence-gated stability (P19 Arm B2): skip the 32 ms two-sample wait when the node matches
+    // its verified stationary rect within 1 px, has no running animations, was not recently mutated,
+    // and was not just rebound across a rerender.
+    const prevRect = layout.rects.get(el) || entry.pinnedRect || null;
+    const rectMatchesPrev =
+      prevRect !== null &&
+      Math.abs(r1.x - prevRect.x) <= 1 &&
+      Math.abs(r1.y - prevRect.y) <= 1 &&
+      Math.abs(r1.width - prevRect.width) <= 1 &&
+      Math.abs(r1.height - prevRect.height) <= 1;
+    const needStabilityWait =
+      stabilityMs > 0 &&
+      !(rectMatchesPrev && !hasRunningAnimation(el) && !recentlyMutated(layout, el, 50) && !resolved.rerenderSurvived);
+
+    let r2 = r1;
+    if (needStabilityWait) {
+      await new Promise((r) => setTimeout(r, stabilityMs));
+      if (!__pConnected(el)) {
+        return { ok: false, reason: "node_detached", detail: "Target detached during stability check: " + target };
+      }
+      if (requireEnabled && __pDisabled(el)) {
+        return { ok: false, reason: "target_disabled", detail: "Target became disabled: " + target };
+      }
+      if (!__pStrictlyVisible(el)) {
+        return { ok: false, reason: "target_invisible", detail: "Target became invisible: " + target };
+      }
+      r2 = __belljarViewportRect(entry);
+      const stable =
+        r2.width > 0 &&
+        r2.height > 0 &&
+        Math.abs(r1.x - r2.x) <= 1 &&
+        Math.abs(r1.y - r2.y) <= 1 &&
+        Math.abs(r1.width - r2.width) <= 1 &&
+        Math.abs(r1.height - r2.height) <= 1;
+      if (!stable) {
+        return { ok: false, reason: "target_unstable", detail: "Target bounding rect moved across 32ms sample: " + target };
+      }
+    }
+    if (requireHitTest) {
+      const refusal = checkHit(entry, r2);
+      if (refusal) return refusal;
+    }
+
+    layout.rects.set(el, { x: r2.x, y: r2.y, width: r2.width, height: r2.height });
+
+    const ambientResourcePaths = collectAmbientResources(layout);
+    const ambientNavSeen = layout.ambientNavCount > 0;
+    const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId);
+    const targetRole = __pInferRole(el);
+    const targetType = tag === "input" ? (__pAttr(el, "type") || "text").toLowerCase() : "";
+    const targetIsCheckboxLike =
+      targetRole === "checkbox" ||
+      targetRole === "radio" ||
+      targetRole === "switch" ||
+      (tag === "input" && (targetType === "checkbox" || targetType === "radio"));
+    const targetEditable =
+      tag === "textarea" ||
+      tag === "select" ||
+      __pAttr(el, "contenteditable") === "true" ||
+      (tag === "input" &&
+        targetType !== "button" &&
+        targetType !== "submit" &&
+        targetType !== "reset" &&
+        targetType !== "checkbox" &&
+        targetType !== "radio");
+
+    const { targetHasInlineHandler, targetHasNativeAction, targetIsAnchorLink, targetIsFormSubmit } =
+      inspectTargetActivation(el);
+
+    const pre = {
+      url: location.href,
+      activeElementDesc: __belljarActiveDesc(),
+      targetTag: tag,
+      targetType,
+      targetRole,
+      targetValue: __pVal(el),
+      targetChecked: __pChecked(el),
+      targetEditable,
+      targetIsCheckboxLike,
+      targetIsPassword: tag === "input" && targetType === "password",
+      targetHasInlineHandler,
+      targetHasNativeAction,
+      targetIsAnchorLink,
+      targetIsFormSubmit,
+      targetInSubframe: Boolean(targetDoc && targetDoc !== document),
+      ambientResourcePaths,
+      ambientNavSeen,
+      domDigest: __belljarDomDigest(targetRoot !== document ? targetRoot : targetDoc),
+    };
+    return {
+      ok: true,
+      rerenderSurvived: Boolean(resolved.rerenderSurvived),
+      cx: r2.cx,
+      cy: r2.cy,
+      width: r2.width,
+      height: r2.height,
+      tag,
+      pre,
+    };
+  },
+  // Starts watching for a step that names no target.
+  observe: () => {
+    const layout = ensureLayoutState();
+    const ambientResourcePaths = collectAmbientResources(layout);
+    const ambientNavSeen = layout.ambientNavCount > 0;
+    observeAction(null);
+    return {
+      url: location.href,
+      activeElementDesc: __belljarActiveDesc(),
+      targetTag: "",
+      targetType: "",
+      targetRole: "",
+      targetValue: "",
+      targetChecked: false,
+      targetEditable: false,
+      targetIsCheckboxLike: false,
+      targetIsPassword: false,
+      ambientResourcePaths,
+      ambientNavSeen,
+      domDigest: __belljarDomDigest(null),
+    };
+  },
+  // What the page looks like now. Ends the watch, unless asked to keep it while the target has not changed.
+  settle: async ({ keep, before, focusCounts, snapshot: wanted }) => {
+    const obsState = globalThis.__belljarActionObs || null;
+    let disconnect = !keep;
+    let totalMutations = 0;
+    let causalMutations = 0;
+    let persistentDomChanged = false;
+    let urlChangedInInputTurn = false;
+    let invalidEventFired = false;
+    let submitEventFired = false;
+    let targetConnected = false;
+    let targetValue;
+    let targetChecked;
+    let extraRoot = null;
+    const activeElementDesc = __belljarActiveDesc();
+    if (obsState) {
+      totalMutations = obsState.totalMutations || 0;
+      causalMutations = obsState.causalMutations || 0;
+      persistentDomChanged = hasPersistentCausalDomChange(obsState);
+      urlChangedInInputTurn = Boolean(obsState.urlChangedInInputTurn);
+      invalidEventFired = Boolean(obsState.invalidEventFired);
+      submitEventFired = Boolean(obsState.submitEventFired);
+      let el = obsState.targetEl;
+      if (el && !__pConnected(el) && obsState.target) {
+        const postResolved = __belljarResolvePinned(obsState.target, obsState.expectedSnapshotId ?? null);
+        if (postResolved.ok && postResolved.entry?.el) el = postResolved.entry.el;
+      }
+      if (el) {
+        targetConnected = __pConnected(el);
+        if (targetConnected) {
+          const tag = __pTag(el).toLowerCase();
+          if (tag === "input" || tag === "textarea" || tag === "select") targetValue = __pVal(el);
+          const role = __pInferRole(el);
+          if (role === "checkbox" || role === "radio" || role === "switch") targetChecked = __pChecked(el);
+        }
+      }
+      extraRoot = obsState.targetRoot && obsState.targetRoot !== document ? obsState.targetRoot : obsState.targetDoc;
+      if (!disconnect && before) {
+        const cFlip =
+          before.targetIsCheckboxLike && targetChecked !== undefined && targetChecked !== before.targetChecked;
+        const vFlip = targetValue !== undefined && targetValue !== before.targetValue;
+        const fFlip = focusCounts && Boolean(activeElementDesc && activeElementDesc !== before.activeElementDesc);
+        if (cFlip || vFlip || fFlip) disconnect = true;
+      }
+      if (disconnect) {
+        cleanupActionObs(obsState);
+        globalThis.__belljarActionObs = null;
+        const layout = ensureLayoutState();
+        layout.actionActive = false;
+        layout.idleSinceTime = typeof performance !== "undefined" ? performance.now() : 0;
+      }
+    } else if (disconnect) {
+      const layout = ensureLayoutState();
+      layout.actionActive = false;
+      layout.idleSinceTime = typeof performance !== "undefined" ? performance.now() : 0;
+    }
+
+    const started = performance.now();
+    return {
+      ...(wanted ? { snapshot: { raw: snapshot(wanted), ms: performance.now() - started } } : {}),
+      url: location.href,
+      title: document.title || "",
+      activeElementDesc,
+      targetConnected,
+      ...(targetValue !== undefined ? { targetValue } : {}),
+      ...(targetChecked !== undefined ? { targetChecked } : {}),
+      totalMutations,
+      causalMutations,
+      persistentDomChanged,
+      urlChangedInInputTurn,
+      invalidEventFired,
+      submitEventFired,
+      domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
+      observerPresent: Boolean(obsState),
+    };
+  },
+  disconnect: () => {
+    try {
+      cleanupActionObs(globalThis.__belljarActionObs);
+      globalThis.__belljarActionObs = null;
+      const layout = ensureLayoutState();
+      layout.actionActive = false;
+      layout.idleSinceTime = typeof performance !== "undefined" ? performance.now() : 0;
+    } catch {}
+  },
+  // Resolves when the URL and the text are there, without polling.
+  waitPredicate: (a) => {
+    const urlContains = typeof a?.urlContains === "string" ? a.urlContains : "";
+    const textContains = typeof a?.textContains === "string" ? a.textContains : "";
+    const timeoutMs = Math.max(1, Number(a?.timeoutMs ?? 200));
+    const check = () => {
+      const url = location.href;
+      if (urlContains && !url.includes(urlContains)) return false;
+      if (textContains) {
+        const has = (win) => {
+          try {
+            const doc = win.document;
+            const body = doc ? (__belljarP.docBody ? __belljarP.docBody.call(doc) : doc.body) : null;
+            if (body && (body.innerText || "").includes(textContains)) return true;
+            for (let i = 0; i < win.frames.length; i++) {
+              if (has(win.frames[i])) return true;
+            }
+          } catch {}
+          return false;
+        };
+        if (!has(window)) return false;
+      }
+      return true;
+    };
+    if (check()) return Promise.resolve({ matched: true, url: location.href });
+    return new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      let obs = null;
+      const onRoute = () => { if (check()) finish(true); };
+      const finish = (matched) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (obs) obs.disconnect();
+        try {
+          window.removeEventListener("hashchange", onRoute);
+          window.removeEventListener("popstate", onRoute);
+        } catch {}
+        resolve({ matched, url: location.href });
+      };
+      try {
+        window.addEventListener("hashchange", onRoute);
+        window.addEventListener("popstate", onRoute);
+      } catch {}
+      if (typeof MutationObserver !== "undefined") {
+        const root = __belljarP.docElement ? __belljarP.docElement.call(document) : document.documentElement;
+        if (root) {
+          obs = new MutationObserver(() => { if (check()) finish(true); });
+          obs.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+        }
+      }
+      timer = setTimeout(() => finish(check()), timeoutMs);
+    });
+  },
+  isFocused: (a) => {
+    const res = __belljarResolvePinned(a.target, a.snapshotId ?? null);
+    if (!res.ok) return false;
+    let active = document.activeElement;
+    for (;;) {
+      const inner = active?.shadowRoot?.activeElement ?? (active?.contentDocument?.activeElement || null);
+      if (!inner || inner === active) break;
+      active = inner;
+    }
+    return active === res.entry.el;
+  },
+  focus: (a) => {
+    const res = __belljarResolvePinned(a.target, a.snapshotId ?? null);
+    if (!res.ok) return false;
+    const el = res.entry.el;
+    el.focus();
+    if (a.caretToEnd && typeof el.setSelectionRange === "function" && typeof __pVal(el) === "string") {
+      try { const n = __pVal(el).length; el.setSelectionRange(n, n); } catch {}
+    }
+    return true;
+  },
+  // prepare: focuses and selects. sync: confirms what the keyboard wrote. set: writes through the setter.
+  fill: (a) => {
+    const res = __belljarResolvePinned(a.target, a.snapshotId ?? null);
+    if (a.phase === "prepare") {
+      if (!res.ok) return { ok: false, isTextControl: false, hasValue: false };
+      const el = res.entry.el;
+      el.focus();
+      const tag = __pTag(el);
+      const isTextControl = tag === "INPUT" || tag === "TEXTAREA";
+      const hasValue = (__pVal(el) || "").length > 0;
+      if (isTextControl && typeof el.select === "function") {
+        try { el.select(); } catch {}
+      }
+      return { ok: true, isTextControl, hasValue };
+    }
+    if (a.phase === "sync") {
+      if (!res.ok) return { ok: false, rerenderSurvived: false };
+      const el = res.entry.el;
+      if (globalThis.__belljarActionObs) globalThis.__belljarActionObs.targetEl = el;
+      if (__pVal(el) === a.value) {
+        el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        return { ok: true, rerenderSurvived: Boolean(res.rerenderSurvived) };
+      }
+      return { ok: false, rerenderSurvived: Boolean(res.rerenderSurvived) };
+    }
+    if (!res.ok) return { ok: false, rerenderSurvived: false, reason: res.reason, detail: res.detail };
+    const el = res.entry.el;
+    el.focus();
+    const text = (a.append ? __pVal(el) || "" : "") + a.value;
+    const proto = __pTag(el) === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    if (setter) {
+      setter.call(el, text);
+    } else {
+      el.value = text;
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    let finalEl = el;
+    let survived = Boolean(res.rerenderSurvived);
+    if (!__pConnected(finalEl)) {
+      const postRes = __belljarResolvePinned(a.target, a.snapshotId ?? null);
+      if (postRes.ok) {
+        finalEl = postRes.entry.el;
+        survived = survived || Boolean(postRes.rerenderSurvived);
+      } else {
+        return { ok: false, rerenderSurvived: survived, reason: postRes.reason, detail: postRes.detail };
+      }
+    }
+    if (globalThis.__belljarActionObs) globalThis.__belljarActionObs.targetEl = finalEl;
+    return { ok: true, rerenderSurvived: survived };
+  },
+  select: (a) => {
+    const resolved = __belljarResolvePinned(a.target, a.snapshotId ?? null);
+    if (!resolved.ok) return { ok: false, error: "target disappeared" };
+    const el = resolved.entry.el;
+    if (__pTag(el) !== "SELECT") return { ok: false, error: "target is not a <select>" };
+    const wanted = a.value;
+    const options = __belljarP.selectOptions ? __belljarP.selectOptions.call(el) : el.options;
+    let matched = null;
+    for (let i = 0; i < options.length; i++) {
+      const opt = options[i];
+      if (opt.value === wanted || (__pText(opt) || "").trim() === wanted) {
+        matched = opt;
+        break;
+      }
+    }
+    if (!matched) return { ok: false, error: "option not found: " + wanted };
+    el.value = matched.value;
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    return { ok: true, selected: matched.value };
+  },
+  // Reads and writes through the same element. Only the mode apply changes anything.
+  scroll: (a) => {
+    const { target, y, deltaY, mode } = a;
+    const resolved = target ? __belljarResolvePinned(target, a.snapshotId ?? null) : null;
+    if (resolved && !resolved.ok) return { ok: false, reason: resolved.reason, detail: resolved.detail };
+    const el = resolved ? resolved.entry.el : document.scrollingElement || document.documentElement;
+    const before = Math.round(el.scrollTop);
+    if (mode === "apply") {
+      if (target) {
+        if (y !== null || deltaY !== null) {
+          if (y !== null) el.scrollTop = y;
+          else el.scrollTop += deltaY;
+          el.dispatchEvent(new Event("scroll", { bubbles: false }));
+        } else el.scrollIntoView({ behavior: "instant", block: "center" });
+      } else if (y !== null) window.scrollTo(0, y);
+      else if (deltaY !== null) window.scrollBy(0, deltaY);
+    }
+    const after = Math.round(el.scrollTop);
+    return {
+      ok: true,
+      scrollTop: after,
+      scrollHeight: Math.round(el.scrollHeight),
+      clientHeight: Math.round(el.clientHeight),
+      rerenderSurvived: Boolean(resolved?.rerenderSurvived),
+      scrollChanged: after !== before || Boolean(target && y === 0),
+      ...(mode === "locate" && resolved ? { rect: __belljarViewportRect(resolved.entry) } : {}),
+    };
+  },
+  // A file input is often hidden behind a styled label, so only what it is gets checked.
+  uploadCheck: (a) => {
+    const res = __belljarResolvePinned(a.target, a.snapshotId ?? null);
+    if (!res.ok) return { ok: false, reason: res.reason, detail: res.detail, retry: res.reason === "target_not_found" };
+    const el = res.entry.el;
+    if (__pTag(el) !== "INPUT" || (__pAttr(el, "type") || "").toLowerCase() !== "file") {
+      return { ok: false, reason: "target_not_found", detail: "upload target is not an <input type=file>: " + a.target };
+    }
+    if (__pDisabled(el)) return { ok: false, reason: "target_disabled", detail: "upload target is disabled", retry: true };
+    return { ok: true };
+  },
+  // The point must land on a frame, through frames of the same origin, and not on something above it.
+  frameHit: (a) => {
+    let doc = document;
+    let px = a.x;
+    let py = a.y;
+    for (let depth = 0; depth < 8 && doc; depth++) {
+      const hit = __belljarP.docElementFromPoint ? __belljarP.docElementFromPoint.call(doc, px, py) : doc.elementFromPoint(px, py);
+      const hitTag = hit ? __pTag(hit) : "";
+      if (!hit || (hitTag !== "IFRAME" && hitTag !== "FRAME")) return false;
+      const inner = __pIframeDoc(hit);
+      if (!inner) return true;
+      const r = __pRect(hit);
+      px -= r.left;
+      py -= r.top;
+      doc = inner;
+    }
+    return false;
+  },
+  // The file input itself, for whoever puts files into it.
+  fileInput: (a) => {
+    const res = __belljarResolvePinned(a.target, a.snapshotId ?? null);
+    if (!res.ok) return null;
+    const el = res.entry.el;
+    if (__pTag(el) !== "INPUT" || (__pAttr(el, "type") || "").toLowerCase() !== "file") return null;
+    if (globalThis.__belljarActionObs) globalThis.__belljarActionObs.targetEl = el;
+    return el;
+  },
+  // What somebody else did meanwhile is no habit of the page.
+  forgetHabits: () => {
+    const layout = ensureLayoutState();
+    layout.ambientMut = new WeakMap();
+    layout.ambientResourcePaths = new Set();
+    layout.ambientNavCount = 0;
+    layout.idleSinceTime = performance.now();
+  },
+  });
+})()`,
+};

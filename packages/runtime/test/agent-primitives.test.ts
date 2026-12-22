@@ -396,7 +396,7 @@ describe("agent primitives on real Chrome", () => {
       expect(Number.isInteger(frameIndex)).toBe(true);
       const decoy = () => session.control.evaluateIsolated<string>("document.getElementById('decoy').value");
       const field = () =>
-        session.control.evaluateIsolatedInFrame?.<string>(frameIndex, "document.getElementById('pw').value");
+        session.control.evaluateIsolated<string>("document.getElementById('pw').value", frameIndex);
 
       for (let run = 0; run < 3; run++) {
         const fill = await session.act({ op: "fill", target: pw, secret: "frame_pw" });
@@ -405,7 +405,7 @@ describe("agent primitives on real Chrome", () => {
         expect(await field()).toBe(FRAME_SECRET);
       }
 
-      await session.control.evaluateIsolatedInFrame?.(frameIndex, "document.getElementById('pw').value = ''");
+      await session.control.evaluateIsolated("document.getElementById('pw').value = ''", frameIndex);
       const typed = await session.act({ op: "type", target: pw, secret: "frame_pw" });
       expect(typed.ok).toBe(true);
       expect(await decoy()).toBe("");

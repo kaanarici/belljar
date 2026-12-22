@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from "bun:test";
 import { SecretVault } from "@belljar/engine";
-import { redactSecrets } from "../src/executor/batch.ts";
+import { redactSecrets } from "../src/redaction.ts";
 import { compileTrace } from "../src/workflow.ts";
 import { handmade } from "./trace-fixture.ts";
 
 const SECRET = "synthetic-session-key-4417";
 
-test("a secret used as a JSON property name reaches neither the caller neither the caller nor a recording", async () => {
+test("a secret used as a JSON property name reaches neither the caller nor a recording", async () => {
   const vault = new SecretVault();
   vault.register("SESSION", SECRET, { allowedOrigins: ["https://site.test"] });
   const responseBody = { sessions: { [SECRET]: { active: true } }, total: 1 };

@@ -28,11 +28,10 @@ import { type CdpTransport, QuietCdpClient, QuietCdpViolationError } from "../sr
 import { buildChromeArgs, createRetryableProcessReaper, isProcessAlive } from "../src/chrome.ts";
 import { inspectChromeBinary } from "../src/chrome-binary.ts";
 import { buildCleanChromeUserAgent } from "../src/chrome-identity-args.ts";
-import { QuietBrowserControl } from "../src/control.ts";
-import { HostEgressBroker } from "../src/egress.ts";
 import { generateChromeBrandList } from "../src/identity.ts";
+import { PAGE_FACTS } from "../src/page-reads.ts";
 import { LocalLeaseProvider } from "../src/pool.ts";
-import { buildDetectHandoffExpression } from "../src/read-only-probes.ts";
+import { FakeChrome } from "./fake-chrome.ts";
 
 describe("Quiet CDP & Identity invariants", () => {
   test("QuietCdpClient structurally refuses Runtime.enable", async () => {
@@ -692,7 +691,10 @@ exec sleep 60
       return origRemove(type, listener, options);
     }) as typeof controller.signal.removeEventListener;
 
-    const waitPromise = client.waitForEvent("Page.loadEventFired", () => true, 10_000, controller.signal);
+    const waitPromise = client.waitForEvent("Page.loadEventFired", "sess-A", {
+      timeoutMs: 10_000,
+      signal: controller.signal,
+    });
     expect(activeAbortListeners).toBe(1);
 
     const started = performance.now();
@@ -704,127 +706,21 @@ exec sleep 60
     expect(activeAbortListeners).toBe(0);
   });
 
-  test("QuietBrowserControl filters lastMainDocumentStatus strictly to main frame across post-click navigations", async () => {
-    let messageHandler: ((payload: string) => void) | null = null;
-    const closeHandlers = new Set<() => void>();
-    const transport: CdpTransport = {
-      send(raw) {
-        const msg = JSON.parse(raw) as { id: number; method: string };
-        if (msg.method === "Page.getFrameTree") {
-          messageHandler?.(
-            JSON.stringify({ id: msg.id, result: { frameTree: { frame: { id: "frame-main" } } } }),
-          );
-          return;
-        }
-        messageHandler?.(JSON.stringify({ id: msg.id, result: {} }));
-      },
-      onMessage(handler) {
-        messageHandler = handler;
-      },
-      onClose(handler) {
-        closeHandlers.add(handler);
-      },
-      close() {
-        for (const h of closeHandlers) h();
-      },
-    };
-    const cdp = new QuietCdpClient(transport);
-    const broker = await HostEgressBroker.start();
-    broker.bind("lease-main-doc", 1, { allowPublicInternet: true });
-
-    try {
-      const control = await QuietBrowserControl.attach({
-        leaseId: "lease-main-doc",
-        principalId: "test-main-doc",
-        generation: 1,
-        capability: "full",
-        deadlineMs: Date.now() + 10_000,
-        cdp,
-        sessionId: "sess-1",
-        broker,
-        egressPolicy: { allowPublicInternet: true },
-        readiness: {
-          leaseId: "lease-main-doc",
-          generation: 1,
-          bootMode: "cold_spawn",
-          isolationClass: "process_single_use",
-          engineVersion: "158.0.0.0",
-          engineDigest: "sha256:test",
-          reboundAtMs: Date.now(),
-          phases: { queueMs: 0, allocateMs: 0, rebindMs: 0, contextMs: 0, totalReadyMs: 0 },
-        },
-        assertActive: () => {},
-      });
-
-      const emit = (method: string, params: Record<string, unknown>) => {
-        messageHandler?.(JSON.stringify({ method, params, sessionId: "sess-1" }));
-      };
-
-      // Initial main-frame document 200
-      emit("Network.requestWillBeSent", {
-        requestId: "r1",
-        frameId: "frame-main",
-        type: "Document",
-        request: { url: "https://example.test/", method: "GET", headers: {} },
-      });
-      emit("Network.responseReceived", {
-        requestId: "r1",
-        frameId: "frame-main",
-        type: "Document",
-        response: { status: 200, headers: {}, mimeType: "text/html" },
-      });
-      expect(control.getLastMainDocumentStatus()).toBe(200);
-
-      // Subframe iframe document 404 MUST NOT overwrite main-frame status!
-      emit("Network.requestWillBeSent", {
-        requestId: "r2",
-        frameId: "frame-child-ad",
-        type: "Document",
-        request: { url: "https://ads.example.test/frame", method: "GET", headers: {} },
-      });
-      emit("Network.responseReceived", {
-        requestId: "r2",
-        frameId: "frame-child-ad",
-        type: "Document",
-        response: { status: 404, headers: {}, mimeType: "text/html" },
-      });
-      expect(control.getLastMainDocumentStatus()).toBe(200);
-
-      // Post-click top-level navigation to HTTP 403 MUST update main-frame status!
-      emit("Network.requestWillBeSent", {
-        requestId: "r3",
-        frameId: "frame-main",
-        type: "Document",
-        request: { url: "https://example.test/sch/i.html", method: "GET", headers: {} },
-      });
-      emit("Network.responseReceived", {
-        requestId: "r3",
-        frameId: "frame-main",
-        type: "Document",
-        response: { status: 403, headers: {}, mimeType: "text/html" },
-      });
-      expect(control.getLastMainDocumentStatus()).toBe(403);
-
-      // Another iframe 200 after the 403 MUST NOT mask the main-frame 403!
-      emit("Network.requestWillBeSent", {
-        requestId: "r4",
-        frameId: "frame-child-2",
-        type: "Document",
-        request: { url: "https://tracker.example.test/pixel", method: "GET", headers: {} },
-      });
-      emit("Network.responseReceived", {
-        requestId: "r4",
-        frameId: "frame-child-2",
-        type: "Document",
-        response: { status: 200, headers: {}, mimeType: "text/html" },
-      });
-      expect(control.getLastMainDocumentStatus()).toBe(403);
-
-      await control.close();
-    } finally {
-      cdp.close();
-      await broker.close();
-    }
+  test("the status of the page is that of its main frame, whatever its frames load", async () => {
+    const chrome = new FakeChrome();
+    const control = await chrome.control();
+    let id = 0;
+    const load = (url: string, frameId: string, status: number) =>
+      chrome.request(`r${++id}`, url, { type: "Document", frameId, status }).all();
+    load("https://example.test/", "frame-sess-A", 200);
+    expect(control.documentStatus).toBe(200);
+    load("https://ads.example.test/frame", "frame-child-ad", 404);
+    expect(control.documentStatus).toBe(200);
+    // A click that leads to a block page, and an advert on it that loads well.
+    load("https://example.test/sch/i.html", "frame-sess-A", 403);
+    load("https://tracker.example.test/pixel", "frame-child-2", 200);
+    expect(control.documentStatus).toBe(403);
+    await control.close();
   });
 
   test("Akamai block detector catches 403 / short-body interstitials without false-positiving on editorial articles", async () => {
@@ -879,27 +775,23 @@ exec sleep 60
       if (!pending.ok) return;
       const { lease, controlToken } = await provider.ready(pending);
       const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const blockOn = (status: number | null = null) =>
+        ctrl.call<{ blockSignal: string | null }>(PAGE_FACTS, "handoffSignals", status);
 
       const ebayNav = await ctrl.navigate(`${akamaiOrigin}/akamai-ebay-403`);
       expect(ebayNav.status).toBe(403);
-      expect(ctrl.getLastMainDocumentStatus?.()).toBe(403);
-      const ebaySig = await ctrl.evaluateIsolated<{ blockSignal: string | null }>(
-        buildDetectHandoffExpression(ctrl.getLastMainDocumentStatus?.()),
-      );
+      expect(ctrl.documentStatus).toBe(403);
+      const ebaySig = await blockOn(ctrl.documentStatus);
       expect(ebaySig.blockSignal).toBe("akamai_block");
 
       const deniedNav = await ctrl.navigate(`${akamaiOrigin}/akamai-access-denied`);
       expect(deniedNav.status).toBe(403);
-      const deniedSig = await ctrl.evaluateIsolated<{ blockSignal: string | null }>(
-        buildDetectHandoffExpression(),
-      );
+      const deniedSig = await blockOn(null);
       expect(deniedSig.blockSignal).toBe("akamai_block");
 
       const editorialNav = await ctrl.navigate(`${akamaiOrigin}/editorial-akamai-200`);
       expect(editorialNav.status).toBe(200);
-      const editorialSig = await ctrl.evaluateIsolated<{ blockSignal: string | null }>(
-        buildDetectHandoffExpression(ctrl.getLastMainDocumentStatus?.()),
-      );
+      const editorialSig = await blockOn(ctrl.documentStatus);
       expect(editorialSig.blockSignal).toBeNull();
 
       await provider.end(lease.leaseId, lease.generation, "completed");

@@ -9,6 +9,7 @@ import {
   type HostAdmissionController,
   IncompleteCloseError,
 } from "@belljar/contracts";
+import type { QuietBrowserControl } from "@belljar/engine";
 import {
   capacityFromAdmission,
   LeaseCustody,
@@ -51,7 +52,7 @@ export interface OrphanReconcileReport extends HostReclaimReport {
   readonly dirs: string[];
 }
 
-export class FirecrackerLeaseProvider implements Contracts.LeaseProvider {
+export class FirecrackerLeaseProvider {
   private readonly manifest: SignedCohortManifest;
   private readonly manifestPublicKeyPem: string;
   private readonly verifyManifestFilesOnDisk: boolean;
@@ -393,7 +394,7 @@ export class FirecrackerLeaseProvider implements Contracts.LeaseProvider {
     lease: Contracts.ReadyLease,
     capability: Contracts.ControlCapability,
     options: Contracts.ControlAttachOptions = {},
-  ): Promise<Contracts.BrowserControl> {
+  ): Promise<QuietBrowserControl> {
     return this.custody.attachControl(lease, capability, options, (record) => {
       if (!record.slot?.cdp || !record.slot.sessionId) {
         throw new Error(`Lease ${lease.leaseId} has no bound microVM control session`);

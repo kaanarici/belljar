@@ -3,8 +3,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { AUTOMATION } from "@belljar/engine/internal";
+import { FakeChrome, until } from "../../engine/test/fake-chrome.ts";
 import { LiveServer } from "../src/live-view.ts";
-import { fakeSession, until } from "./fake-page.ts";
+import { RuntimeSession } from "../src/session.ts";
 
 /** What a still page looks like. */
 const STILL = Buffer.from("still").toString("base64");
@@ -12,6 +13,25 @@ const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
+
+/** A session on a browser that shows only the pictures a test gives it. */
+async function fakeSession(answers?: Record<string, object>) {
+  const chrome = new FakeChrome({ "Page.captureScreenshot": { data: STILL }, ...answers });
+  return {
+    session: new RuntimeSession(await chrome.control()),
+    show(picture: Uint8Array | string, deviceWidth = 800, deviceHeight = 600) {
+      const data = Buffer.from(picture).toString("base64");
+      chrome.say(
+        "Page.screencastFrame",
+        { sessionId: 1, data, metadata: { deviceWidth, deviceHeight } },
+        "sess-A",
+      );
+      return data;
+    },
+    count: (method: string) => chrome.of(method).length,
+    asked: (method: string) => chrome.of(method).map(({ params }) => params),
+  };
+}
 
 async function setup(replies?: Record<string, object>) {
   const page = await fakeSession(replies);
@@ -215,7 +235,7 @@ describe("a local live view", () => {
     const first = show(picture);
     await until(() => viewer.pictures.some(({ data }) => data === first), "the first frame");
     const { frames, tempDir } = await session.stopRecording();
-    expect(frames.at(-1)).toMatchObject({ deviceWidth: 800, deviceHeight: 600, tabId: "tab-1" });
+    expect(frames.at(-1)).toMatchObject({ deviceWidth: 800, deviceHeight: 600, tabId: "A" });
     expect(readFileSync(frames.at(-1)?.filePath ?? "")).toEqual(picture);
     expect(count("Page.stopScreencast")).toBe(0);
     const second = show("second");

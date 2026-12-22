@@ -9,20 +9,17 @@ export function evidenceSince(
   maxBytes = Number.POSITIVE_INFINITY,
 ): SessionEvidence {
   const { control } = runtime;
-  const { actions, network, terminalOutcome } = control.flightTrace();
-  const { receipts, nextCursor } = control.sliceNetworkReceipts?.(since.network) ?? {
-    receipts: network.slice(since.network),
-    nextCursor: network.length,
-  };
+  const { actions, terminalOutcome } = control.flightTrace();
+  const { items: network, nextCursor } = control.log.receipts.since(since.network);
   const seen = runtime.apiExchangesSince(since.exchanges);
   const evidence: SessionEvidence = {
     next: { actions: actions.length, network: nextCursor, exchanges: seen.nextCursor },
     actions: actions.slice(since.actions),
-    network: receipts,
+    network,
     exchanges: seen.exchanges,
     bytesByResourceType: control.bytesByResourceType(),
-    egressMeteringStats: control.egressMeteringStats?.(),
-    lastMainDocumentStatus: control.getLastMainDocumentStatus?.(),
+    egressMeteringStats: control.egressMeteringStats(),
+    lastMainDocumentStatus: control.documentStatus,
     terminalOutcome,
   };
   const lists: unknown[][] = [evidence.actions, evidence.network, evidence.exchanges];

@@ -10,7 +10,6 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import {
-  type BrowserControl,
   type ControlAttachReply,
   type ControlIssueReply,
   type CreateReply,
@@ -20,8 +19,7 @@ import {
   localArtifacts,
   type OpReply,
 } from "@belljar/contracts";
-import { LocalLeaseProvider } from "@belljar/engine";
-import { getGuardedControlBridge } from "@belljar/engine/internal";
+import { LocalLeaseProvider, type QuietBrowserControl } from "@belljar/engine";
 import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
 import { startDaemon } from "../src/index.ts";
 import { artifactProfiles } from "../src/profiles.ts";
@@ -225,7 +223,7 @@ describe("remote lease files and encrypted profiles", () => {
   const profileDir = mkdtempSync(join(tmpdir(), "belljar-profiles-"));
   const profileArtifacts = localArtifacts(profileDir);
   afterAll(() => rmSync(profileDir, { recursive: true, force: true }));
-  const startNode = (encryptionKey?: Uint8Array, onControl?: (control: BrowserControl) => void) => {
+  const startNode = (encryptionKey?: Uint8Array, onControl?: (control: QuietBrowserControl) => void) => {
     const local = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 2 });
     const provider = onControl
       ? new Proxy(local, {
@@ -491,12 +489,10 @@ describe("remote lease files and encrypted profiles", () => {
     let closesAtTeardown = -1;
     let deletion: Promise<number> | undefined;
     const daemon = startNode(masterKey, (control) => {
-      const bridge = getGuardedControlBridge(control);
-      if (!bridge) throw new Error("no guarded bridge");
-      const dispatch = bridge.dispatchGuardedCdp.bind(bridge);
+      const send = control.send.bind(control);
       // Let the restore's CDP call succeed, then start a DELETE before restore returns.
-      bridge.dispatchGuardedCdp = (async (method, params, options) => {
-        const out = await dispatch(method, params, options);
+      control.send = (async (method: string, params?: object, to?: Parameters<typeof send>[2]) => {
+        const out = await send(method, params, to);
         if (method === "Network.setCookies") {
           const { handle } = await leaseKnown;
           const statusOf = async () =>
@@ -517,7 +513,7 @@ describe("remote lease files and encrypted profiles", () => {
           closesAtTeardown = closes;
         }
         return out;
-      }) as typeof bridge.dispatchGuardedCdp;
+      }) as typeof control.send;
       const close = control.close.bind(control);
       control.close = async () => {
         closes += 1;

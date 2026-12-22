@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: Apache-2.0
+// Looks at requests before they leave the browser: for secrets on their way to the wrong place, writes from a
+// read-only session, things nobody wants loaded, and whatever the session's own hook decides.
+import type * as Contracts from "@belljar/contracts";
+import { READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
+import { ignored, type QuietCdpClient } from "./cdp.ts";
+import { parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
+import { type RequestLog, resourceTypeOf, type SentRequest } from "./request-log.ts";
+import type { ControlOptions, Rules, Target, Targets } from "./targets.ts";
+
+export const EVERY_REQUEST = ["http://*", "https://*"].map((urlPattern) => ({
+  urlPattern,
+  requestStage: "Request",
+}));
+/**
+ * Fetch never pauses a WebSocket, and Chrome (158) ignores `Network.setBlockedURLs` and an added CSP for them.
+ * Being offline for their address does keep them from connecting.
+ */
+const SOCKET = { latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
+const NO_SOCKETS = ["ws://*:*/*", "wss://*:*/*"].map((urlPattern) => ({
+  ...SOCKET,
+  urlPattern,
+  offline: true,
+}));
+/** Routing, framing and proxy credentials are not a hook's to set. */
+const FORBIDDEN_HEADER =
+  /^(?::.*|host|connection|content-length|transfer-encoding|keep-alive|upgrade|te|trailer|proxy-.*)$/i;
+
+interface HeaderEntry {
+  readonly name: string;
+  readonly value: string;
+}
+interface Paused {
+  readonly requestId: string;
+  readonly networkId?: string;
+  readonly frameId?: string;
+  readonly resourceType: string;
+  readonly request: SentRequest & { readonly postDataEntries?: readonly { readonly bytes?: string }[] };
+  /** These come once the answer is there. */
+  readonly responseStatusCode?: number;
+  readonly responseHeaders?: readonly HeaderEntry[];
+  readonly responseErrorReason?: string;
+}
+/** How to go on: the CDP command that ends the pause. */
+type Verdict = readonly [method: string, params?: object];
+
+const GO: Verdict = ["Fetch.continueRequest"];
+const allowed = (headers: Record<string, string> = {}): HeaderEntry[] =>
+  Object.entries(headers)
+    .filter(([name]) => !FORBIDDEN_HEADER.test(name))
+    .map(([name, value]) => ({ name, value: String(value) }));
+
+export class RequestGate {
+  hook: Contracts.RequestHookHandler | null = null;
+
+  constructor(
+    private readonly cdp: QuietCdpClient,
+    private readonly targets: Targets,
+    private readonly log: RequestLog,
+    private readonly options: ControlOptions,
+  ) {}
+
+  /** Nothing may leave unseen: the session only reads, or has secrets. */
+  get #isGuarding(): boolean {
+    return Boolean(this.options.egressPolicy.readOnly || this.options.secretVault?.size);
+  }
+
+  /** What every tab, frame and worker has to pause for us. */
+  rules(): Rules {
+    const { egressPolicy, secretVault } = this.options;
+    const { readOnly, stripResourceTypes = [], followOffsiteRedirects } = egressPolicy;
+    const areVital = this.#isGuarding || this.hook !== null;
+    // Sockets cannot be looked into, so they only go where every secret may go.
+    const open = readOnly ? [] : (secretVault?.sharedOrigins() ?? []);
+    return {
+      areVital,
+      fetch: [
+        ...stripResourceTypes.map((type) => ({
+          resourceType: type.charAt(0).toUpperCase() + type.slice(1),
+          requestStage: "Request",
+        })),
+        ...(followOffsiteRedirects ? [] : [{ urlPattern: "https://*", requestStage: "Response" }]),
+        ...(areVital ? EVERY_REQUEST : []),
+      ],
+      sockets: this.#isGuarding
+        ? [
+            ...open.map((origin) => ({ ...SOCKET, urlPattern: `${origin.replace("http", "ws")}/*` })),
+            ...NO_SOCKETS,
+          ]
+        : [],
+    };
+  }
+
+  follow(): () => void {
+    return this.cdp.on("Fetch.requestPaused", (params, sessionId) => {
+      const target = this.targets.get(sessionId);
+      if (target) this.#handle(params as unknown as Paused, target).catch(ignored("gate"));
+    });
+  }
+
+  async #handle(paused: Paused, target: Target): Promise<void> {
+    const { requestId } = paused;
+    const send = (method: string, params?: object) =>
+      this.cdp.send(method, { requestId, ...params }, target.sessionId);
+    try {
+      const [method, params] = await this.#judge(paused, target);
+      await send(method, params);
+    } catch (error) {
+      ignored("gate")(error);
+      // Whatever went wrong, it does not leave, and it does not hang either.
+      await send("Fetch.failRequest", { errorReason: "BlockedByClient" });
+    }
+  }
+
+  async #judge(paused: Paused, target: Target): Promise<Verdict> {
+    const { request, resourceType, responseStatusCode: status, responseErrorReason: errorReason } = paused;
+    if (errorReason) return ["Fetch.failRequest", { errorReason }];
+    if (status !== undefined) return this.#judgeRedirect(paused, status, target);
+    const refuse = (reason: string, how = "BlockedByClient"): Verdict => {
+      this.log.refuse(paused, reason, { resourceType });
+      return ["Fetch.failRequest", { errorReason: how }];
+    };
+    const exfil = await this.#findSecret(paused, target);
+    if (exfil) {
+      const isUnread = exfil.encoding === "unscannable";
+      const refused = refuse(
+        isUnread ? "exfiltration_unscannable_body" : "exfiltration_blocked",
+        "AccessDenied",
+      );
+      this.options.onExfilAttempt?.(exfil);
+      return refused;
+    }
+    const { egressPolicy, broker } = this.options;
+    if (egressPolicy.readOnly && !READ_ONLY_EGRESS_METHODS.has(request.method.toUpperCase()))
+      return refuse(READ_ONLY_EGRESS_BLOCKED, "AccessDenied");
+    const type = resourceTypeOf(resourceType);
+    if ((egressPolicy.stripResourceTypes as readonly string[] | undefined)?.includes(type)) {
+      if (type === "image" || type === "media" || type === "font") broker.recordExternalStripped(type);
+      return refuse("asset_stripped");
+    }
+    const parsed = parseTargetUrl(request.url);
+    if (!parsed || !this.hook) return GO;
+    // The hook never sees, and so can never let through, what the policy refuses.
+    const checked = await resolveAndValidateTarget(parsed, egressPolicy, parsed.protocol === "https:");
+    if (!checked.allowed) return refuse(checked.reason);
+    return this.#askHook(this.hook, request, type, refuse);
+  }
+
+  async #askHook(
+    hook: Contracts.RequestHookHandler,
+    { url, method, headers }: SentRequest,
+    resourceType: Contracts.ResourceType,
+    refuse: (reason: string) => Verdict,
+  ): Promise<Verdict> {
+    const asked = async () => hook({ url, method, resourceType, headers: { ...headers } });
+    const decision = await asked().catch(() => ({ kind: "block", reason: "hook_error" }) as const);
+    switch (decision.kind) {
+      case "continue":
+        return GO;
+      case "setHeaders": {
+        const added = allowed(decision.headers);
+        const isReplaced = (name: string) =>
+          added.some((one) => one.name.toLowerCase() === name.toLowerCase());
+        const kept = Object.entries(headers ?? {}).flatMap(([name, value]) =>
+          isReplaced(name) ? [] : [{ name, value }],
+        );
+        return ["Fetch.continueRequest", { headers: [...kept, ...added] }];
+      }
+      case "block":
+        return refuse(decision.reason ? `hook_blocked: ${decision.reason}` : "hook_blocked");
+      case "fulfill": {
+        const { status: responseCode, headers: responseHeaders, body = "" } = decision;
+        if (!Number.isInteger(responseCode) || responseCode < 100 || responseCode > 599)
+          return refuse("hook_invalid_fulfill_status");
+        const answer = Buffer.from(body as Uint8Array).toString("base64");
+        return [
+          "Fetch.fulfillRequest",
+          { responseCode, responseHeaders: allowed(responseHeaders), body: answer },
+        ];
+      }
+      default:
+        return refuse("hook_invalid_decision");
+    }
+  }
+
+  /** The secret a request would carry to a place it is not for. A body that cannot be read in full counts as one. */
+  async #findSecret(
+    { request, networkId }: Paused,
+    target: Target,
+  ): Promise<Contracts.ExfilAttemptEvent | null> {
+    const { secretVault: vault } = this.options;
+    if (!vault?.size) return null;
+    const { url, headers, postDataEntries: entries = [], postData, hasPostData } = request;
+    // An entry without its bytes is a file or a blob.
+    const isUnread = entries.some(({ bytes }) => typeof bytes !== "string");
+    let body: string | Uint8Array | undefined = entries.length
+      ? Buffer.concat(entries.map(({ bytes = "" }) => Buffer.from(bytes, "base64")))
+      : postData;
+    if (body === undefined && hasPostData) {
+      const read = await this.cdp
+        .send<{ postData?: string; base64Encoded?: boolean }>(
+          "Network.getRequestPostData",
+          { requestId: networkId },
+          target.sessionId,
+        )
+        .catch(ignored("gate: request body"));
+      const text = read?.postData;
+      body = text !== undefined && read?.base64Encoded ? Buffer.from(text, "base64") : text;
+    }
+    const found = vault.inspectOutbound({ url, headers, body: isUnread ? undefined : body });
+    const hasUnreadBody = isUnread || (hasPostData && body === undefined);
+    return found ?? (hasUnreadBody ? vault.unscannableBody(url) : null);
+  }
+
+  /** Keeps a page on its origin when the policy says so. Plain HTTP goes through the proxy, which does the same. */
+  #judgeRedirect(paused: Paused, status: number, target: Target): Verdict {
+    const { request, resourceType, frameId, responseHeaders: entries = [] } = paused;
+    const headers = Object.fromEntries(entries.map(({ name, value }) => [name.toLowerCase(), value]));
+    const { location } = headers;
+    const isRedirect = status >= 300 && status < 400 && location !== undefined;
+    if (this.options.egressPolicy.followOffsiteRedirects || !isRedirect) return ["Fetch.continueResponse"];
+    const next = parseTargetUrl(URL.parse(location, request.url)?.href ?? "");
+    if (next && next.origin === parseTargetUrl(request.url)?.origin) return ["Fetch.continueResponse"];
+    const reason = next ? "offsite_redirect_blocked" : "offsite_redirect_invalid";
+    if (resourceType === "Document" && frameId === target.mainFrameId) target.refusedRedirect = reason;
+    this.log.refuse(paused, reason, { resourceType, status: 403, responseHeaders: headers });
+    return ["Fetch.failRequest", { errorReason: "BlockedByClient" }];
+  }
+}

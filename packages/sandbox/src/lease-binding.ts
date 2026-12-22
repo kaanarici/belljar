@@ -2,11 +2,10 @@
 import type * as Contracts from "@belljar/contracts";
 import { StaleGenerationError } from "@belljar/contracts";
 import {
-  applyCoherentIdentity,
+  applyIdentity,
   buildCoherentIdentity,
   buildPersonaUserAgent,
   type CoherentIdentity,
-  installWorkerIdentityAutoAttach,
   QuietCdpClient,
 } from "@belljar/engine";
 import {
@@ -192,44 +191,26 @@ export class LeaseBinder {
       record.spec.renderProfile,
       { platform: "Linux", platformVersion: "", architecture: "x86" },
     );
-    const applyIdentity = async (sessionId: string) => {
-      const [, autoAttachOff] = await Promise.all([
-        applyCoherentIdentity(cdp, sessionId, guestIdentity, record.spec.renderProfile),
-        installWorkerIdentityAutoAttach(cdp, sessionId, guestIdentity, record.spec.renderProfile),
-      ]);
-      return autoAttachOff;
-    };
+    const introduce = (sessionId: string) =>
+      applyIdentity(cdp, { sessionId, type: "page" }, guestIdentity, record.spec.renderProfile);
 
-    let activeSessionId: string | undefined;
-    let workerAutoAttachOff: (() => void) | undefined;
-    let preattachedTargetReused = false;
-
-    const reusableSessionId =
-      bound.chromePrewarmed && bound.preattachedSessionId ? bound.preattachedSessionId : undefined;
-    if (reusableSessionId) {
-      try {
-        workerAutoAttachOff = await applyIdentity(reusableSessionId);
-        activeSessionId = reusableSessionId;
-        preattachedTargetReused = true;
-      } catch {
-        // Strict fail-closed fallback: pre-attached target was not healthy; create a clean blank target.
-        workerAutoAttachOff = undefined;
-      }
-    }
-
-    if (!activeSessionId || !workerAutoAttachOff) {
+    let sessionId = bound.chromePrewarmed ? bound.preattachedSessionId : undefined;
+    // The tab the guest prepared may be broken. Then the lease gets a new one.
+    const preattachedTargetReused =
+      sessionId !== undefined &&
+      (await introduce(sessionId).then(
+        () => true,
+        () => false,
+      ));
+    if (!sessionId || !preattachedTargetReused) {
       const target = await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
-      const attached = await cdp.send<{ sessionId: string }>("Target.attachToTarget", {
-        targetId: target.targetId,
-        flatten: true,
-      });
-      activeSessionId = attached.sessionId;
-      workerAutoAttachOff = await applyIdentity(activeSessionId);
+      const attach = { targetId: target.targetId, flatten: true };
+      ({ sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", attach));
+      await introduce(sessionId);
     }
 
-    slot.sessionId = activeSessionId;
+    slot.sessionId = sessionId;
     record.identity = guestIdentity;
-    record.workerAutoAttachOff = workerAutoAttachOff;
     const contextMs = Math.round(performance.now() - contextStart);
 
     if (record.endingPromise || record.machine.state !== "rebinding" || this.deps.isClosing()) {

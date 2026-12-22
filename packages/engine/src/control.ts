@@ -1,482 +1,408 @@
-import { debuglog } from "node:util";
+// SPDX-License-Identifier: Apache-2.0
+// The browser of one lease, as its session holds it. Every command goes through here: refused if the session may
+// only look, and held back while pages still have to be told about a new secret.
 import type * as Contracts from "@belljar/contracts";
-import { dialogEvents, installDialogHandler, setDialogPolicy } from "./control-dialogs.ts";
-import { installFetchInterceptor } from "./control-fetch.ts";
-import * as ControlFrames from "./control-frames.ts";
-import { installNetworkListeners } from "./control-network.ts";
-import { printPdf } from "./control-pdf.ts";
-import { ControlState, type QuietBrowserControlOptions } from "./control-state.ts";
-import { closeTab, listTabs, openTab, switchTab } from "./control-tabs.ts";
-import { dispatchGuardedCdp, type GuardedCdpSendOptions, subscribeGuardedEvents } from "./guarded-cdp.ts";
-import { callIsolatedModule } from "./isolated-lib.ts";
+import { ControlAuthError, EgressRefusedError } from "@belljar/contracts";
+import { ignored, type Params, type QuietCdpClient } from "./cdp.ts";
+import { Dialogs } from "./dialogs.ts";
+import type { RawSnapshotResult, RefScope } from "./dom-snapshot.ts";
 import { navigate } from "./navigation.ts";
-import type { ReadOnlyDomProbe } from "./read-only-probes.ts";
-import { type ActiveTab, Screencast } from "./screencast.ts";
-import { BROWSER_WORKER_AUTO_ATTACH, EXTENSION_AUTO_ATTACH } from "./target-policy.ts";
+import { printPdf } from "./pdf.ts";
+import { RequestGate } from "./request-gate.ts";
+import { type PageRequest, RequestLog } from "./request-log.ts";
+import { Screencast } from "./screencast.ts";
+import { type CdpAddress, type ControlOptions, Targets } from "./targets.ts";
+import { DOM, type PageModule, Worlds } from "./worlds.ts";
 import { WriterGate } from "./writer-gate.ts";
 
-export interface GuardedControlBridge extends ActiveTab {
-  /** CDP session of the lease's active tab; follows `switchTab`/`openTab`. */
-  readonly sessionId: string;
-  readonly deadlineMs: number;
-  readonly browserVersion: string;
-  readonly userAgent: string;
-  readonly isClosed: boolean;
-  assertControlActive: () => void;
-  assertControlMutation: (verb: string) => void;
-  onClose: (listener: () => void) => () => void;
-  /** Fires after the active tab (and therefore `sessionId`) changes. */
-  listTabs: () => Promise<Contracts.TabInfo[]>;
-  openTab: (url?: string) => Promise<Contracts.TabInfo>;
-  switchTab: (targetId: string) => Promise<Contracts.TabInfo>;
-  closeTab: (targetId: string) => Promise<void>;
-  /** `Page.printToPDF` of the active tab, bounded by `MAX_PDF_BYTES`; a read, so any role may print. */
-  printPdf: (options?: Contracts.PdfOptions) => Promise<Contracts.PdfResult>;
-  runReadOnlyProbe: <T = unknown>(probe: ReadOnlyDomProbe) => Promise<T>;
-  /**
-   * Calls `op(args)` on a module installed once per isolated world (`frameId` defaults to the main frame).
-   * Read-only controls may only run `"dom"` read-only probes and read-only-scope snapshots.
-   */
-  callIsolatedModule: <T = unknown>(
-    moduleKey: string,
-    moduleSource: string,
-    op: string,
-    args?: unknown,
-    frameId?: string,
-  ) => Promise<T>;
-  getLastMainDocumentStatus: () => number | undefined;
-  getLastMainDocumentHeaders: () => Record<string, string> | undefined;
-  readonly screencast: Screencast;
-  /** The lease's single write authority, shared by SDK automation, raw drivers and live human input. */
-  readonly writers: WriterGate;
-}
+const SELECTOR_POLL_MS = 25;
 
-const guardedBridgeRegistry = new WeakMap<Contracts.BrowserControl, GuardedControlBridge>();
+/** Commands that change nothing. A session that may only look can send these and no others. */
+const READS: ReadonlySet<string> = new Set([
+  "Browser.getVersion",
+  "Target.getTargets",
+  "Target.getTargetInfo",
+  "Target.getBrowserContexts",
+  "Target.setDiscoverTargets",
+  "Page.getFrameTree",
+  "Page.getLayoutMetrics",
+  "Page.getNavigationHistory",
+  "Page.captureScreenshot",
+  "Page.startScreencast",
+  "Page.stopScreencast",
+  "Page.screencastFrameAck",
+  "DOM.getDocument",
+  "DOM.describeNode",
+  "DOM.getOuterHTML",
+  "DOM.getAttributes",
+  "DOM.getBoxModel",
+  "DOM.querySelector",
+  "DOM.querySelectorAll",
+  "Accessibility.getFullAXTree",
+  "Accessibility.getPartialAXTree",
+  "CSS.getComputedStyleForNode",
+  "CSS.getMatchedStylesForNode",
+  "Network.getResponseBody",
+  "Network.getRequestPostData",
+  "Network.getCookies",
+]);
 
-export function getGuardedControlBridge(control: Contracts.BrowserControl): GuardedControlBridge | null {
-  return guardedBridgeRegistry.get(control) ?? null;
-}
-
-export class QuietBrowserControl implements Contracts.BrowserControl {
+export class QuietBrowserControl {
   readonly leaseId: string;
   readonly generation: number;
   readonly capability: Contracts.ControlCapability;
-  readonly role: Contracts.ControlRole;
-  readonly tokenId?: string;
-  readonly tokenHash?: string;
+  readonly cdp: QuietCdpClient;
+  readonly targets: Targets;
+  readonly worlds: Worlds;
+  readonly log: RequestLog;
+  /** Who may write: the session, a driver or a person, one at a time. */
+  readonly writers = new WriterGate();
+  readonly #gate: RequestGate;
+  readonly dialogs: Dialogs;
+  readonly #startedAtMs = Date.now();
+  readonly #actions: Contracts.ActionReceipt[] = [];
+  readonly #cleanups = new Set<() => void>();
   #screencast?: Screencast;
-  readonly #writers = new WriterGate();
-  /** Broker receipts evicted before this control attached; they never reached `cdpReceipts`. */
-  #brokerDroppedBeforeAttach = 0;
-  /** Request-stage Fetch, socket rules and worker custody are on every session (from attach, or a late secret). */
-  #secretGuardsArmed = false;
-  #browserWorkerGuard = false;
-  #takePreAttachedExtensionTargets?: QuietBrowserControlOptions["takePreAttachedExtensionTargets"];
-  readonly #state: ControlState;
-  private get sessionId() {
-    return this.#state.sessionId;
-  }
-  private constructor(options: QuietBrowserControlOptions) {
-    this.#state = new ControlState(options);
-    this.#takePreAttachedExtensionTargets = options.takePreAttachedExtensionTargets;
-    this.leaseId = this.#state.leaseId;
-    this.generation = this.#state.generation;
-    this.capability = this.#state.capability;
-    this.role = this.#state.role;
-    this.tokenId = this.#state.tokenId;
-    this.tokenHash = this.#state.tokenHash;
-    guardedBridgeRegistry.set(this, this.createGuardedBridge());
+  #isClosed = false;
+  /** Rules the pages should know, and those they do. */
+  #wanted = 0;
+  #told = 0;
+  #telling?: Promise<void>;
+
+  private constructor(readonly options: ControlOptions) {
+    const { cdp } = options;
+    this.leaseId = options.leaseId;
+    this.generation = options.generation;
+    this.capability = options.capability;
+    this.cdp = cdp;
+    this.worlds = new Worlds(cdp);
+    this.targets = new Targets(
+      cdp,
+      options,
+      () => this.#gate.rules(),
+      () => this.assertOpen(),
+    );
+    this.log = new RequestLog(cdp, this.targets, options);
+    this.#gate = new RequestGate(cdp, this.targets, this.log, options);
+    this.dialogs = new Dialogs(cdp, this.targets);
   }
 
-  static async attach(options: QuietBrowserControlOptions): Promise<QuietBrowserControl> {
+  static async attach(options: ControlOptions): Promise<QuietBrowserControl> {
     const control = new QuietBrowserControl(options);
-    await control.initialize();
+    const { targets, log } = control;
+    const cleanups = [...targets.follow(), ...log.follow(), control.#gate.follow()];
+    if (options.capability !== "read") cleanups.push(control.dialogs.follow());
+    const offVault = options.secretVault?.onRegister(() => {
+      control.#wanted += 1;
+      control.guarded().catch(ignored("control: rules for a new secret"));
+    });
+    for (const off of [...cleanups, offVault]) if (off) control.#cleanups.add(off);
+    await Promise.all([
+      targets.prepareTab(targets.active),
+      targets.holdShared(),
+      control.worlds.mainFrame(targets.active).catch(ignored("control: main frame")),
+    ]);
     return control;
   }
 
-  private async initialize(): Promise<void> {
-    const state = this.#state;
-    const sid = state.sessionId;
-    this.#brokerDroppedBeforeAttach = state.broker.droppedReceipts ?? 0;
-    this.#secretGuardsArmed = state.interceptsEveryRequest;
-    const vault = state.secretVault;
-    if (vault) {
-      state.addUnsubscriber(
-        vault.onRegister(() => {
-          this.armSecretGuards().catch(() => debuglog("belljar")("control: Secret guards failed to arm"));
-        }),
-      );
-    }
-    installNetworkListeners(state);
-    ControlFrames.installChildTargets(state);
-    if (this.role === "owner" && this.capability !== "read") installDialogHandler(state);
-    // Enable ONLY Page and Network; NEVER Runtime.enable!
-    if (state.preEnabled) state.networkEnabled.add(sid);
-    const enableCalls: Promise<unknown>[] = state.preEnabled
-      ? []
-      : [state.cdp.send("Page.enable", undefined, sid), state.ensureNetworkEnabled(sid)];
-    if (state.fetchPatterns.length > 0) {
-      installFetchInterceptor(state);
-      enableCalls.push(state.cdp.send("Fetch.enable", { patterns: state.fetchPatterns }, sid));
-    }
-    if (state.fetchPatterns.length > 0 || (state.identity && state.renderProfile) || state.hasExtensions) {
-      enableCalls.push(this.guardBrowserWorkers());
-    }
-    if (state.readOnly) {
-      enableCalls.push(state.armReadOnlyPage(sid));
-    } else {
-      if (state.socketGuardActive) enableCalls.push(state.armSocketGuard(sid));
-      if (this.role === "owner") enableCalls.push(state.armFrameAutoAttach(sid));
-    }
-    enableCalls.push(state.mainFrame().catch(() => debuglog("belljar")("control: Main frame unavailable")));
-    await Promise.all(enableCalls);
-  }
+  // What it is
 
-  /** Owner only, once: holds the context's browser-level workers (and extension targets) until armed. */
-  private async guardBrowserWorkers(): Promise<void> {
-    if (this.role !== "owner" || this.#browserWorkerGuard) return;
-    this.#browserWorkerGuard = true;
-    const preAttached = this.#takePreAttachedExtensionTargets?.() ?? [];
-    this.#takePreAttachedExtensionTargets = undefined;
-    ControlFrames.installBrowserWorkerGuard(this.#state, preAttached);
-    const params = this.#state.hasExtensions ? EXTENSION_AUTO_ATTACH : BROWSER_WORKER_AUTO_ATTACH;
-    await this.#state.cdp
-      .send("Target.setAutoAttach", params)
-      .catch(() => debuglog("belljar")("control: Browser worker auto-attach unavailable"));
-    if (this.#state.hasExtensions && this.#state.pendingChildArms.size > 0) {
-      await Promise.all([...this.#state.pendingChildArms]);
-    }
+  /** The CDP session of the tab in front. */
+  get sessionId(): string {
+    return this.targets.active.sessionId;
   }
-
-  /**
-   * A secret registered after attach: patterns switch at once (so tabs and children attached from now on
-   * pause every request), then every live session is armed. Runs are serialized, and CDP-sending ops await
-   * `secretGuardsPending`, so none runs before the guards hold. A failed run is retried by the next op.
-   */
-  private armSecretGuards(): Promise<void> {
-    const state = this.#state;
-    if (state.closed || state.closing || !state.interceptsEveryRequest) return Promise.resolve();
-    state.refreshFetchPatterns();
-    installFetchInterceptor(state);
-    const arm = () => this.armSecretSessions();
-    const pending: Promise<void> = (state.secretGuardsPending ?? Promise.resolve())
-      .then(arm, arm)
-      .finally(() => {
-        if (state.secretGuardsPending === pending) state.secretGuardsPending = null;
-      });
-    state.secretGuardsPending = pending;
-    return pending;
+  get userAgent(): string {
+    return this.options.identity?.userAgent ?? "";
   }
-
-  /** First run: Fetch on every session plus worker auto-attach. Every run refreshes Network and socket rules. */
-  private async armSecretSessions(): Promise<void> {
-    const state = this.#state;
-    if (state.closed) return;
-    const firstArm = !this.#secretGuardsArmed;
-    const patterns = state.fetchPatterns;
-    const arm = (sid: string) =>
-      Promise.all([
-        state.ensureNetworkEnabled(sid).then(() => state.armSocketGuard(sid)),
-        firstArm ? state.cdp.send("Fetch.enable", { patterns }, sid) : undefined,
-      ]);
-    // A child (OOPIF or worker) can detach mid-arm or not speak Fetch; only tab sessions must arm.
-    const child = (sid: string) =>
-      arm(sid).catch(() => debuglog("belljar")("control: Child secret guard failed"));
-    await Promise.all([
-      ...[...state.ownedSessions].map(arm),
-      ...[...state.childSessions].map(child),
-      firstArm ? this.guardBrowserWorkers() : undefined,
-    ]);
-    if (state.pendingChildArms.size > 0) await Promise.all([...state.pendingChildArms]);
-    this.#secretGuardsArmed = true;
-  }
-
-  /** Guards a late secret still needs before a CDP-sending op; null (no await) when they already hold. */
-  private secretGuardsReady(): Promise<void> | null {
-    const state = this.#state;
-    if (state.secretGuardsPending) return state.secretGuardsPending;
-    return !this.#secretGuardsArmed && state.interceptsEveryRequest ? this.armSecretGuards() : null;
-  }
-
-  /** Resolves once Fetch and socket guards hold for every secret registered so far. */
-  ensureSecretGuardsArmed(): Promise<void> {
-    return this.secretGuardsReady() ?? Promise.resolve();
-  }
-
-  private afterSecretGuards<T>(run: () => Promise<T>): Promise<T> {
-    const ready = this.secretGuardsReady();
-    return ready ? ready.then(run) : run();
-  }
-
-  /**
-   * Routes every http(s) request of every lease tab through `fn` (Belljar stays the only `Fetch` owner).
-   * Egress policy and SSRF checks run first: a hook never sees, and so can never continue,
-   * re-header, or fulfill, a request the policy refuses.
-   */
-  async setRequestHook(fn: Contracts.RequestHookHandler | null): Promise<void> {
-    const state = this.#state;
-    state.ensureOpen();
-    state.assertMutationAllowed("Fetch.enable");
-    const ready = this.secretGuardsReady();
-    if (ready) await ready;
-    state.ensureOpen();
-    state.setRequestHook(fn);
-    installFetchInterceptor(state);
-    const patterns = state.fetchPatterns;
-    const toggleFetch = (sid: string) =>
-      patterns.length > 0
-        ? state.cdp.send("Fetch.enable", { patterns }, sid)
-        : state.cdp.send("Fetch.disable", undefined, sid);
-    await Promise.all([
-      ...[...state.ownedSessions].map(toggleFetch),
-      ...[...state.childSessions].map((sid) =>
-        toggleFetch(sid).catch(() => debuglog("belljar")("control: Child Fetch toggle failed")),
-      ),
-      patterns.length > 0 ? this.guardBrowserWorkers() : undefined,
-    ]);
-  }
-
-  dialogEvents(): Contracts.JavaScriptDialogEvent[] {
-    return dialogEvents(this.#state);
-  }
-
-  setDialogPolicy(policy: Contracts.JavaScriptDialogPolicy): void {
-    setDialogPolicy(this.#state, policy);
-  }
-
-  /** Cross-origin frames under the active tab. */
-  listFrameTargets(): Promise<Contracts.FrameTargetInfo[]> {
-    return this.afterSecretGuards(() => ControlFrames.listFrameTargets(this.#state));
-  }
-
-  evaluateIsolatedInFrame<T = unknown>(frameIndex: number, expression: string): Promise<T> {
-    return this.afterSecretGuards(() =>
-      ControlFrames.evaluateIsolatedInFrame<T>(this.#state, frameIndex, expression),
-    );
-  }
-
-  frameViewportOrigin(frameIndex: number): Promise<{ x: number; y: number }> {
-    return this.afterSecretGuards(() => ControlFrames.frameViewportOrigin(this.#state, frameIndex));
-  }
-
-  setFileInputFiles(
-    elementExpression: string,
-    files: readonly string[],
-    frameIndex?: number,
-  ): Promise<boolean> {
-    return this.afterSecretGuards(() =>
-      ControlFrames.setFileInputFiles(this.#state, elementExpression, files, frameIndex),
-    );
-  }
-
-  getLastMainDocumentStatus(): number | undefined {
-    return this.#state.lastMainDocumentStatus;
-  }
-
-  getLastMainDocumentHeaders(): Record<string, string> | undefined {
-    const headers = this.#state.lastMainDocumentHeaders;
-    return headers ? { ...headers } : undefined;
-  }
-
   get isClosed(): boolean {
-    return this.#state.closed || this.#state.closing;
+    return this.#isClosed || this.cdp.isClosed;
+  }
+  /** Throws once the lease is over, and when `verb` would change something in a session that may only look. */
+  assertOpen(verb?: string): void {
+    if (this.#isClosed) throw new Error(`BrowserControl for lease ${this.leaseId} is closed`);
+    this.options.assertActive();
+    if (this.capability !== "read" || verb === undefined) return;
+    const detail = `read-only capability cannot execute mutating verb "${verb}"`;
+    throw new ControlAuthError("capability_exceeded", this.leaseId, detail);
   }
 
-  onClose(listener: () => void): () => void {
-    return this.#state.onClose(listener);
+  /**
+   * Resolves once every page watches for every secret registered so far; nothing is sent to one before. A run
+   * that failed is made up for by whoever asks next.
+   */
+  async guarded(): Promise<void> {
+    while (this.#told < this.#wanted && !this.#isClosed) {
+      const wanted = this.#wanted;
+      this.#telling ??= this.targets
+        .tellAll()
+        .then(() => {
+          this.#told = wanted;
+        })
+        .finally(() => {
+          this.#telling = undefined;
+        });
+      await this.#telling;
+    }
+    this.assertOpen();
   }
 
-  assertControlActive(): void {
-    this.#state.ensureOpen();
+  /** Sends every request of every tab through `hook`, after the policy had its say. */
+  async setRequestHook(hook: Contracts.RequestHookHandler | null): Promise<void> {
+    this.assertOpen("Fetch.enable");
+    this.#gate.hook = hook;
+    this.#wanted += 1;
+    await this.guarded();
   }
 
-  assertControlMutation(verb: string): void {
-    this.#state.ensureOpen();
-    this.#state.assertMutationAllowed(verb);
+  // Raw CDP
+
+  async send<T extends object = Params>(method: string, params?: object, to: CdpAddress = {}): Promise<T> {
+    this.assertOpen(READS.has(method) ? undefined : method);
+    if (this.#told < this.#wanted) await this.guarded();
+    const { isForBrowser, sessionId = this.sessionId, allowRawRuntimeEnable } = to;
+    if (isForBrowser) {
+      // Without its context Chrome changes its default one, and the lease never sees a download.
+      const isOfContext = method === "Browser.setDownloadBehavior";
+      const own = isOfContext ? { browserContextId: await this.targets.context() } : undefined;
+      return this.cdp.send<T>(method, params && { ...params, ...own });
+    }
+    const target = this.targets.get(sessionId);
+    if (target && method === "Network.disable") {
+      await this.targets.unwatch(target);
+      if (!target.network) this.log.forget(target);
+      return {} as T;
+    }
+    const reply = await this.cdp.send<T>(method, params, { sessionId, allowRawRuntimeEnable });
+    if (target && method === "Network.enable") target.network ??= Promise.resolve();
+    return reply;
   }
 
-  private runReadOnlyProbe<T = unknown>(probe: ReadOnlyDomProbe): Promise<T> {
-    this.#state.ensureOpen();
-    return this.callIsolatedModule<T>("dom", "", "readOnlyProbe", probe);
+  /** Keeps `off` until the control closes, or until the function this returns is called. */
+  onClose(off: () => void): () => void {
+    if (this.#isClosed) off();
+    else this.#cleanups.add(off);
+    return () => this.#cleanups.delete(off);
   }
 
-  private callIsolatedModule<T>(key: string, source: string, op: string, args?: unknown, frameId?: string) {
-    const state = this.#state;
-    const scope = (args as { scope?: { refs?: unknown } } | undefined)?.scope;
-    const readOnly = op === "readOnlyProbe" || (op === "snapshot" && scope?.refs === "read_only");
-    if (key === "dom" && readOnly) this.assertControlActive();
-    else this.assertControlMutation("evaluateIsolated");
-    const call = (sid: string, fid?: string) =>
-      callIsolatedModule<T>(state.cdp, sid, key, source, op, args, fid);
-    return this.afterSecretGuards(() =>
-      frameId === undefined ? state.inMainFrame(call) : call(state.sessionId, frameId),
-    );
+  /** Every event of every session, as long as the lease lasts. */
+  onEvent(
+    listener: (method: string, params: Params, sessionId?: string) => void,
+    onEnd?: () => void,
+  ): () => void {
+    const stop = this.cdp.onAnyEvent((method, params, sessionId) => {
+      try {
+        this.assertOpen();
+      } catch {
+        off();
+        onEnd?.();
+        return;
+      }
+      listener(method, params, sessionId);
+    });
+    const forget = this.onClose(stop);
+    const off = () => {
+      stop();
+      forget();
+    };
+    return off;
   }
 
-  private createGuardedBridge(): GuardedControlBridge {
-    const state = this.#state;
-    const self = this;
-    return {
-      get sessionId(): string {
-        return self.sessionId;
-      },
-      deadlineMs: state.deadlineMs,
-      browserVersion: state.readiness.engineVersion,
-      userAgent: state.userAgent,
-      get isClosed(): boolean {
-        return self.isClosed || self.#state.cdp.isClosed;
-      },
-      assertControlActive: () => this.assertControlActive(),
-      assertControlMutation: (verb: string) => this.assertControlMutation(verb),
-      onClose: (listener: () => void) => this.onClose(listener),
-      onActiveTabChange: (listener) => {
-        state.activeTabListeners.add(listener);
-        return () => state.activeTabListeners.delete(listener);
-      },
-      listTabs: () => this.listTabs(),
-      openTab: (url) => this.openTab(url),
-      switchTab: (targetId) => this.switchTab(targetId),
-      closeTab: (targetId) => this.closeTab(targetId),
-      printPdf: (options) => printPdf(state, options),
-      dispatchGuardedCdp: <T extends Record<string, unknown> = Record<string, unknown>>(
-        method: string,
-        params?: Record<string, unknown>,
-        options?: GuardedCdpSendOptions,
-      ) => this.afterSecretGuards(() => dispatchGuardedCdp<T>(state, method, params, options)),
-      subscribeGuardedEvents: (handler, options) => subscribeGuardedEvents(state, handler, options),
-      runReadOnlyProbe: <T = unknown>(probe: ReadOnlyDomProbe) => this.runReadOnlyProbe<T>(probe),
-      callIsolatedModule: <T = unknown>(
-        moduleKey: string,
-        moduleSource: string,
-        op: string,
-        args?: unknown,
-        frameId?: string,
-      ) => this.callIsolatedModule<T>(moduleKey, moduleSource, op, args, frameId),
-      getLastMainDocumentStatus: () => this.getLastMainDocumentStatus(),
-      getLastMainDocumentHeaders: () => this.getLastMainDocumentHeaders(),
-      get screencast(): Screencast {
-        self.#screencast ??= new Screencast(this);
-        return self.#screencast;
-      },
-      writers: this.#writers,
+  /** Events of the tab in front. */
+  on(method: string, listener: (params: Params) => void): () => void {
+    const stop = this.cdp.on(method, (params, sessionId) => {
+      if (sessionId === this.sessionId && !this.#isClosed) listener(params);
+    });
+    const forget = this.onClose(stop);
+    return () => {
+      stop();
+      forget();
     };
   }
 
-  navigate(url: string, options: Contracts.NavigateOptions = {}): Promise<Contracts.NavigateResult> {
-    return this.afterSecretGuards(() => navigate(this.#state, url, options));
+  // Code in the page
+
+  /** Runs `run` with the session and frame it is for: the tab in front, or one of its frames. */
+  async #inPage<T>(
+    frameIndex: number | undefined,
+    run: (target: Targets["active"], frameId?: string) => Promise<T>,
+  ): Promise<T> {
+    if (this.#told < this.#wanted) await this.guarded();
+    if (frameIndex === undefined) return run(this.targets.active);
+    const { target, id } = this.targets.frame(frameIndex);
+    return run(target, id);
   }
 
-  async evaluateIsolated<T = unknown>(expression: string): Promise<T> {
-    this.#state.ensureOpen();
-    this.#state.assertMutationAllowed("evaluateIsolated");
-    const state = this.#state;
-    return this.afterSecretGuards(() =>
-      state.inMainFrame((sid, frameId) => state.cdp.evaluateIsolated<T>(sid, expression, frameId)),
+  /** Runs an expression where the page cannot see it. */
+  async evaluateIsolated<T = unknown>(expression: string, frameIndex?: number): Promise<T> {
+    this.assertOpen("evaluateIsolated");
+    return this.#inPage(frameIndex, (target, frameId) =>
+      this.worlds.evaluate<T>(target, expression, frameId),
+    );
+  }
+
+  /** Calls a function of Belljar's page code. */
+  async call<T>(module: PageModule, op: string, args?: unknown, frameIndex?: number): Promise<T> {
+    this.assertOpen(module.isReadOnly ? undefined : op);
+    return this.#inPage(frameIndex, (target, frameId) =>
+      this.worlds.call<T>(target, module, op, args, frameId),
+    );
+  }
+
+  /** Walks the page. A read-only walk numbers its own refs and leaves those of the session alone. */
+  async walk(
+    options: Contracts.SnapshotOptions,
+    scope: RefScope,
+    frameIndex?: number,
+  ): Promise<RawSnapshotResult> {
+    this.assertOpen(scope.refs === "owner" ? "snapshot" : undefined);
+    return this.#inPage(frameIndex, (target, frameId) =>
+      this.worlds.call(target, DOM, "snapshot", { options, scope }, frameId),
+    );
+  }
+
+  /** What an expression stands for in the page, as an object id of `objectGroup`. Its value comes along if it is plain. */
+  async evaluateHandle(expression: string, objectGroup: string, frameIndex?: number) {
+    this.assertOpen();
+    return this.#inPage(frameIndex, (target, frameId) =>
+      this.worlds.evaluateHandle(target, expression, objectGroup, frameId),
+    );
+  }
+
+  async location(): Promise<{ url: string; title: string }> {
+    this.assertOpen();
+    return this.#inPage(undefined, (tab) =>
+      this.worlds.evaluate(tab, `({ url: location.href, title: document.title || "" })`),
     );
   }
 
   async waitForSelector(selector: string, timeoutMs = 10_000): Promise<boolean> {
-    this.#state.ensureOpen();
-    const deadline = Math.min(Date.now() + timeoutMs, this.#state.deadlineMs);
-    const expr = `Boolean(document.querySelector(${JSON.stringify(selector)}))`;
+    const deadline = Math.min(Date.now() + timeoutMs, this.options.deadlineMs);
+    const isThere = `Boolean(document.querySelector(${JSON.stringify(selector)}))`;
     while (Date.now() <= deadline) {
-      const found = await this.#state.evalInternalReadOnly<boolean>(expr);
-      if (found) return true;
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      this.assertOpen();
+      if (await this.worlds.evaluate<boolean>(this.targets.active, isThere)) return true;
+      await new Promise((resolve) => setTimeout(resolve, SELECTOR_POLL_MS));
     }
     return false;
   }
 
   async queryText(selector: string): Promise<string | null> {
-    this.#state.ensureOpen();
-    const expr = `(() => { const el = document.querySelector(${JSON.stringify(selector)}); return el ? el.textContent : null; })()`;
-    return this.#state.evalInternalReadOnly<string | null>(expr);
+    this.assertOpen();
+    const text = `document.querySelector(${JSON.stringify(selector)})?.textContent ?? null`;
+    return this.worlds.evaluate(this.targets.active, text);
   }
 
-  /** Page targets in this lease's browser context; the attached one is `active`. */
-  listTabs(): Promise<Contracts.TabInfo[]> {
-    return listTabs(this.#state);
+  // Where it is
+
+  async navigate(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {
+    this.assertOpen("navigate");
+    if (this.#told < this.#wanted) await this.guarded();
+    const went = await navigate(this, url, options);
+    this.#actions.push(went.receipt);
+    return went;
   }
 
-  /** Opens a tab in the lease context with full custody; `url` goes through egress-enforced `navigate`. */
-  openTab(url?: string): Promise<Contracts.TabInfo> {
-    return openTab(this.#state, url);
+  async listTabs(): Promise<Contracts.TabInfo[]> {
+    this.assertOpen();
+    return this.targets.list();
   }
 
-  /** Makes an owned tab active; unknown or foreign targets fail closed with `TabError`. */
-  switchTab(targetId: string): Promise<Contracts.TabInfo> {
-    return switchTab(this.#state, targetId);
+  /** Opens a tab in front of the others. If the policy refuses its page, the tab is closed again. */
+  async openTab(url?: string): Promise<Contracts.TabInfo> {
+    this.assertOpen("openTab");
+    const before = this.targets.active.id;
+    const tab = await this.targets.open();
+    if (url === undefined) return tab;
+    const { receipt } = await this.navigate(url);
+    if (receipt.outcome === "egress_refused") {
+      await this.targets.close(tab.targetId, before);
+      throw new EgressRefusedError(url, receipt.refusalReason ?? "origin_not_allowed", receipt.detail);
+    }
+    return this.targets.info(tab.targetId);
   }
 
-  /** Closes an owned tab; refuses the last one. Closing the active tab activates another. */
-  closeTab(targetId: string): Promise<void> {
-    return closeTab(this.#state, targetId);
+  async switchTab(targetId: string): Promise<Contracts.TabInfo> {
+    this.assertOpen("switchTab");
+    return this.targets.switchTo(targetId);
   }
+
+  async closeTab(targetId: string): Promise<void> {
+    this.assertOpen("closeTab");
+    await this.targets.close(targetId);
+  }
+
+  /** Puts files into the `<input type=file>` an expression stands for. */
+  async setFiles(input: string, files: readonly string[], frameIndex?: number): Promise<boolean> {
+    this.assertOpen("DOM.setFileInputFiles");
+    const objectGroup = "belljar_files";
+    const element = await this.evaluateHandle(input, objectGroup, frameIndex);
+    if (!element?.objectId) return false;
+    const { sessionId } =
+      frameIndex === undefined ? this.targets.active : this.targets.frame(frameIndex).target;
+    await this.cdp.send("DOM.setFileInputFiles", { files, objectId: element.objectId }, sessionId);
+    this.cdp
+      .send("Runtime.releaseObjectGroup", { objectGroup }, sessionId)
+      .catch(ignored("control: release"));
+    return true;
+  }
+
+  // What it looks like
 
   async screenshot(): Promise<Uint8Array> {
-    this.#state.ensureOpen();
-    const result = await this.#state.cdp.send<{ data: string }>(
-      "Page.captureScreenshot",
-      { format: "png" },
-      this.sessionId,
-    );
-    return new Uint8Array(Buffer.from(result.data, "base64"));
+    const { data } = await this.send<{ data: string }>("Page.captureScreenshot", { format: "png" });
+    return Buffer.from(data, "base64");
+  }
+  async printPdf(options?: Contracts.PdfOptions): Promise<Contracts.PdfResult> {
+    this.assertOpen();
+    return printPdf(this.cdp, this.sessionId, options);
+  }
+  get screencast(): Screencast {
+    this.#screencast ??= new Screencast(this);
+    return this.#screencast;
   }
 
-  get droppedReceipts(): number {
-    return this.#state.cdpReceipts.dropped + this.#state.inFlightOverflow + this.#brokerDroppedBeforeAttach;
-  }
+  // What it did
 
-  /** CDP and broker receipts in arrival order; append-only, so held indexes keep their objects. */
+  /** Calls back when a request of a tab starts, gets its answer, or is over. */
+  onRequest(listener: (request: PageRequest) => void): () => void {
+    return this.log.onRequest(listener);
+  }
   networkReceipts(): Contracts.NetworkReceipt[] {
-    return this.#state.cdpReceipts.toArray();
+    return this.log.receipts.toArray();
   }
-
-  networkReceiptCursor(): number {
-    return this.#state.cdpReceipts.total;
-  }
-
-  sliceNetworkReceipts(since: number): {
-    receipts: Contracts.NetworkReceipt[];
-    nextCursor: number;
-    dropped: number;
-  } {
-    const { items, nextCursor, dropped } = this.#state.cdpReceipts.sliceSince(since);
-    return { receipts: items, nextCursor, dropped };
-  }
-
   bytesByResourceType(): Record<Contracts.ResourceType, number> {
-    if (this.#state.broker.getTotalBytes() > 0) {
-      return this.#state.broker.getBytesByResourceType();
-    }
-    return { ...this.#state.cdpBytes };
+    const { broker } = this.options;
+    return broker.getTotalBytes() > 0 ? broker.getBytesByResourceType() : { ...this.log.bytes };
   }
-
   egressMeteringStats(): Contracts.EgressMeteringStats {
-    return {
-      ...this.#state.broker.getMeteringStats(),
-      droppedReceipts: this.droppedReceipts,
-    };
+    return { ...this.options.broker.getMeteringStats(), droppedReceipts: this.log.dropped };
+  }
+  /** The status of the last document of the tab in front. */
+  get documentStatus(): number | undefined {
+    return this.targets.active.status;
+  }
+  setDialogPolicy(policy: Contracts.JavaScriptDialogPolicy): void {
+    this.assertOpen("setDialogPolicy");
+    this.dialogs.policy = policy;
   }
 
   flightTrace(): Contracts.FlightTrace {
-    const state = this.#state;
+    const { leaseId, generation, principalId, readiness } = this.options;
     return {
-      leaseId: this.leaseId,
-      generation: this.generation,
-      principalId: state.principalId,
-      startedAtMs: state.startedAtMs,
-      readiness: state.readiness,
-      actions: [...state.actions],
+      ...{ leaseId, generation, principalId, readiness, startedAtMs: this.#startedAtMs },
+      actions: [...this.#actions],
       network: this.networkReceipts(),
       bytesByResourceType: this.bytesByResourceType(),
-      terminalOutcome: state.lastTerminalOutcome,
+      terminalOutcome: this.#actions.at(-1)?.outcome ?? "ok",
     };
   }
 
   async close(): Promise<void> {
-    if (!this.#state.beginClose()) return;
+    if (this.#isClosed) return;
     this.#screencast?.close();
-    this.#state.finishClose();
+    this.#isClosed = true;
+    this.#gate.hook = null;
+    for (const off of this.#cleanups) off();
+    this.#cleanups.clear();
   }
 }

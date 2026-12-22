@@ -17,7 +17,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   ControlAuthError,
-  type LeaseProvider,
   type RenderProfile,
   type SessionSpec,
   StaleGenerationError,
@@ -217,7 +216,6 @@ describe("packages/sandbox FirecrackerLeaseProvider", () => {
 
       // Valid owner token opens control and navigates
       const ownerCtrl = await provider.openControl(clonedLease, "full", { token: controlToken.token });
-      expect(ownerCtrl.role).toBe("owner");
       const nav = await ownerCtrl.navigate(`${targetOrigin}/`, { waitUntil: "load" });
       expect(nav.receipt.outcome).toBe("ok");
 
@@ -236,7 +234,6 @@ describe("packages/sandbox FirecrackerLeaseProvider", () => {
       );
 
       const observerCtrl = await provider.openControl(clonedLease, "read", { token: observerToken.token });
-      expect(observerCtrl.role).toBe("observer");
       expect(await observerCtrl.queryText("#ok")).toBe("mock-microvm-dom-ok");
       await expect(observerCtrl.navigate(`${targetOrigin}/`)).rejects.toThrow(ControlAuthError);
 
@@ -1035,7 +1032,10 @@ int main(void) {
     }
   });
 
-  async function readyLease(provider: LeaseProvider, spec: Omit<SessionSpec, "deadlineMs">) {
+  async function readyLease(
+    provider: LocalLeaseProvider | FirecrackerLeaseProvider,
+    spec: Omit<SessionSpec, "deadlineMs">,
+  ) {
     const deadline = Date.now() + 15_000;
     const pending = await provider.acquire(
       { ...spec, deadlineMs: deadline },

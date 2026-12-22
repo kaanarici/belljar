@@ -16,7 +16,7 @@ export interface LocalSessionOptions {
   /** Secrets registered for every session of the browser. */
   readonly browserVault: SecretVault;
   readonly ready: Contracts.ReadyResult;
-  readonly control: Contracts.BrowserControl;
+  readonly control: QuietBrowserControl;
   readonly render: SessionRender;
   readonly uploadRoots?: readonly string[];
   /** Removes what was unpacked for this session alone. */
@@ -62,8 +62,7 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
       async register(name, value, options) {
         assertMayChange();
         // Nothing may use it before every page is watched for it.
-        const armed = () => (control as QuietBrowserControl).ensureSecretGuardsArmed();
-        return vault().registerArmed(name, value, { ...options, principalId }, armed);
+        return vault().registerArmed(name, value, { ...options, principalId }, () => control.guarded());
       },
       list: async () =>
         vault()
@@ -80,7 +79,7 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
   }
 
   setRequestHook(handler: Contracts.RequestHookHandler | null): Promise<void> {
-    return (this.control as QuietBrowserControl).setRequestHook(handler);
+    return this.control.setRequestHook(handler);
   }
 
   async listTraces(): Promise<Contracts.ListLeaseTracesReply> {

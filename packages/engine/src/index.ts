@@ -40,6 +40,7 @@ export {
   EgressStop,
   generateTotp,
   HostEgressBroker,
+  isCredentialField,
   isCredentialHeader,
   type OutboundRequest,
   type PinnedProxyHostMap,
@@ -55,12 +56,11 @@ export {
   stageExtension,
 } from "./extensions.ts";
 export {
-  applyCoherentIdentity,
+  applyIdentity,
   buildCoherentIdentity,
   type CoherentIdentity,
   extractFullBrowserVersion,
   generateChromeBrandList,
-  installWorkerIdentityAutoAttach,
 } from "./identity.ts";
 export { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "./keyboard.ts";
 export {

@@ -1,11 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
-import type { JavaScriptDialogEvent, JavaScriptDialogPolicy } from "./dialogs.ts";
-import type {
-  EgressMeteringStats,
-  EgressPolicy,
-  ResourceType,
-  UpstreamProxyConfig,
-} from "./egress-policy.ts";
+import type { EgressPolicy, ResourceType, UpstreamProxyConfig } from "./egress-policy.ts";
 import { BelljarError } from "./errors.ts";
 import type { RenderProfile, SessionStealthOptions } from "./render-profile.ts";
 
@@ -224,50 +217,6 @@ export interface NavigateResult {
   navMs: number;
 }
 
-export interface BrowserControl {
-  readonly leaseId: string;
-  readonly generation: number;
-  readonly capability: ControlCapability;
-  readonly role: ControlRole;
-  navigate(url: string, options?: NavigateOptions): Promise<NavigateResult>;
-  evaluateIsolated<T = unknown>(expression: string): Promise<T>;
-  waitForSelector(selector: string, timeoutMs?: number): Promise<boolean>;
-  queryText(selector: string): Promise<string | null>;
-  screenshot(): Promise<Uint8Array>;
-  networkReceipts(): NetworkReceipt[];
-  /** Monotonic cursor for `networkReceipts()` so callers detect ring evictions instead of slicing a full ring. */
-  networkReceiptCursor?(): number;
-  /** Slices receipts recorded at or after `since`, reporting how many were evicted before the oldest retained item. */
-  sliceNetworkReceipts?(since: number): { receipts: NetworkReceipt[]; nextCursor: number; dropped: number };
-  bytesByResourceType(): Record<ResourceType, number>;
-  egressMeteringStats?(): EgressMeteringStats;
-  getLastMainDocumentStatus?(): number | undefined;
-  getLastMainDocumentHeaders?(): Record<string, string> | undefined;
-  flightTrace(): FlightTrace;
-  close(): Promise<void>;
-  /** Native JS dialogs answered so far on any lease tab, oldest first (bounded). */
-  dialogEvents?(): JavaScriptDialogEvent[];
-  setDialogPolicy?(policy: JavaScriptDialogPolicy): void;
-  /** Cross-origin (out-of-process) iframes attached under the lease's tabs. */
-  listFrameTargets?(): Promise<FrameTargetInfo[]>;
-  /** Isolated-world eval inside a cross-origin iframe; never touches its main world. */
-  evaluateIsolatedInFrame?<T = unknown>(frameIndex: number, expression: string): Promise<T>;
-  /**
-   * Scrolls the iframe (and its cross-origin ancestors) into view and returns its content-box origin in
-   * top-level viewport coordinates, where input for that frame must be dispatched.
-   */
-  frameViewportOrigin?(frameIndex: number): Promise<{ x: number; y: number }>;
-  /**
-   * Sets the files of the `<input type=file>` the isolated `elementExpression` evaluates to (in the main
-   * frame, or in `frameIndex`). Paths must already be confined by the caller.
-   */
-  setFileInputFiles?(
-    elementExpression: string,
-    files: readonly string[],
-    frameIndex?: number,
-  ): Promise<boolean>;
-}
-
 /** An out-of-process iframe target; `frameIndex` is stable for the control's lifetime and names `@f<index>e<n>` refs. */
 export interface FrameTargetInfo {
   frameIndex: number;
@@ -276,30 +225,6 @@ export interface FrameTargetInfo {
   parentFrameIndex?: number;
   /** The `<iframe>` border box in its parent frame's viewport coordinates, when it could be measured. */
   ownerRect?: { x: number; y: number; width: number; height: number };
-}
-
-export interface LeaseProvider {
-  acquire(spec: SessionSpec, requestId: string, deadlineMs: number): Promise<AcquireResult>;
-  ready(lease: PendingLease): Promise<ReadyResult>;
-  openControl(
-    lease: ReadyLease,
-    capability: ControlCapability,
-    options?: ControlAttachOptions,
-  ): Promise<BrowserControl>;
-  issueControlToken?(
-    leaseId: string,
-    generation: number,
-    options: IssueControlTokenOptions,
-  ): ScopedControlToken;
-  revokeControlToken?(leaseId: string, tokenIdOrHash: string): boolean;
-  /**
-   * Revokes lease tokens, control handles, and egress broker/kernel gate binding
-   * without releasing the admission slot or waiting for VM/process reap.
-   * May return a Promise when kernel-level egress sealing must be confirmed before
-   * acknowledging an async delete receipt.
-   */
-  revokeLease?(leaseId: string, generation: number): Promise<void> | void;
-  end(leaseId: string, generation: number, reason: RetirementReason): Promise<RetirementReceipt>;
 }
 
 export class UnconfirmedProcessExitError extends BelljarError {

@@ -86,7 +86,7 @@ export async function recording(call: SessionCall, action: "status" | "start" | 
   const options = action === "start" ? decode(recordingOptions, await readJson(req, 4 * 1024)) : undefined;
   if (options && !options.ok) throw badRequest(options.reason);
   const work = {
-    status: async () => runtime.recordingManifest(),
+    status: () => runtime.recordingStatus(),
     start: () => runtime.startRecording(options?.ok ? options.value : {}),
     stop: () => runtime.stopRecording(),
   };

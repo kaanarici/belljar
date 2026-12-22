@@ -181,7 +181,7 @@ export class Custody {
         return handoff.state;
       },
       events: () => handoff.events(),
-      detect: (status) => handoff.detect(status),
+      detect: () => handoff.detect(),
       exportState: () => handoff.exportState(),
       importState: (state) => handoff.importState(state),
       pause: async (reason, options) => {

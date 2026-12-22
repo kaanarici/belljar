@@ -2,7 +2,7 @@
 // Pictures of the tab a session is on. All its live views and recordings share one CDP screencast, which runs
 // only while somebody watches.
 import { debuglog } from "node:util";
-import type { GuardedCdpSendOptions } from "./guarded-cdp.ts";
+import type { CdpAddress, Targets } from "./targets.ts";
 
 const PICTURE = { format: "jpeg", quality: 65 } as const;
 const FILM = { ...PICTURE, maxWidth: 1280, maxHeight: 720, everyNthFrame: 1 } as const;
@@ -30,30 +30,18 @@ export interface ScreencastWatcher {
   readonly onEnd?: () => void;
 }
 
+interface Browser {
+  readonly sessionId: string;
+  readonly targets: Targets;
+  on(method: string, listener: (params: Readonly<Record<string, unknown>>) => void): void;
+  send<T extends object>(method: string, params: object, to: CdpAddress): Promise<T>;
+}
+
 export class TooManyWatchersError extends Error {
   constructor() {
     super(`a session has room for ${MAX_WATCHERS} viewers and recordings`);
     this.name = "TooManyWatchersError";
   }
-}
-
-/** The tab a session is on, for whoever may send it commands. */
-export interface ActiveTab {
-  readonly sessionId: string;
-  onActiveTabChange: (listener: (previousSessionId: string) => void) => () => void;
-  dispatchGuardedCdp: <T extends Record<string, unknown> = Record<string, unknown>>(
-    method: string,
-    params?: Record<string, unknown>,
-    options?: GuardedCdpSendOptions,
-  ) => Promise<T>;
-  subscribeGuardedEvents: (
-    handler: (method: string, params: Record<string, unknown>, sessionId?: string) => void,
-    options?: {
-      method?: string;
-      sessionOnly?: boolean;
-      onInactive?: () => void;
-    },
-  ) => () => void;
 }
 
 export class Screencast {
@@ -67,13 +55,9 @@ export class Screencast {
   #settled?: ReturnType<typeof setTimeout>;
   #isClosed = false;
 
-  constructor(private readonly handle: ActiveTab) {
-    handle.subscribeGuardedEvents((_method, params) => this.#onFilm(params), {
-      method: "Page.screencastFrame",
-      sessionOnly: true,
-      onInactive: () => this.close(),
-    });
-    handle.onActiveTabChange(() => {
+  constructor(private readonly browser: Browser) {
+    browser.on("Page.screencastFrame", (params) => this.#onFilm(params));
+    browser.targets.onSwitch(() => {
       const isFilming = this.#watchers.size > 0;
       if (isFilming)
         this.#follow()
@@ -87,12 +71,12 @@ export class Screencast {
     return this.#size;
   }
 
-  async #send<T extends Record<string, unknown>>(method: string, params: object, sessionId: string) {
-    return this.handle.dispatchGuardedCdp<T>(method, { ...params }, { scope: "session", sessionId });
+  #send<T extends object>(method: string, params: object, sessionId: string): Promise<T> {
+    return this.browser.send<T>(method, params, { sessionId });
   }
 
   #onFilm({ sessionId, data, metadata }: Readonly<Record<string, unknown>>): void {
-    this.#send("Page.screencastFrameAck", { sessionId }, this.handle.sessionId).catch(ignore);
+    this.#send("Page.screencastFrameAck", { sessionId }, this.browser.sessionId).catch(ignore);
     if (typeof data !== "string" || !this.#watchers.size) return;
     const { deviceWidth, deviceHeight } = metadata as { deviceWidth: number; deviceHeight: number };
     this.#size = { width: Math.round(deviceWidth), height: Math.round(deviceHeight) };
@@ -117,30 +101,27 @@ export class Screencast {
   }
 
   async #capture(): Promise<ScreencastFrame> {
-    const { sessionId } = this.handle;
+    const { sessionId } = this.browser;
     const before = this.#latest;
     const { data } = await this.#send<{ data: string }>("Page.captureScreenshot", PICTURE, sessionId);
     // A newer frame, or another tab, came first.
     if (before !== this.#latest && this.#latest) return this.#latest;
-    return sessionId === this.handle.sessionId ? this.#deliver(data) : this.#capture();
+    return sessionId === this.browser.sessionId ? this.#deliver(data) : this.#capture();
   }
 
   /** Films the tab the session is on while somebody watches. A stop is over before the next start. */
   #follow(): Promise<void> {
     const follow = async () => {
-      const sessionId = this.#watchers.size ? this.handle.sessionId : undefined;
+      const sessionId = this.#watchers.size ? this.browser.sessionId : undefined;
       const before = this.#film?.sessionId;
       if (sessionId === before) return;
       this.#film = undefined;
       this.#latest = undefined;
       if (before) await this.#send("Page.stopScreencast", {}, before).catch(ignore);
       if (!sessionId) return;
-      const { targetInfo } = await this.#send<{ targetInfo: { targetId: string } }>(
-        "Target.getTargetInfo",
-        {},
-        sessionId,
-      );
-      this.#film = { sessionId, tabId: targetInfo.targetId };
+      const { targets } = this.browser;
+      await targets.context();
+      this.#film = { sessionId, tabId: targets.get(sessionId)?.id };
       await this.#send("Page.startScreencast", FILM, sessionId);
     };
     this.#tail = this.#tail.then(follow, follow);

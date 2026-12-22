@@ -34,7 +34,7 @@ function fakeLease(startRefusal?: RecordingExportErrorCode) {
       return { frames: [] };
     },
     stopRecording: async () => ({ frames: [] }),
-    recordingManifest: () => ({ frames: [] }),
+    recordingStatus: async () => ({ frames: [] }),
     exportRecordingVideo: (path: string, options: { signal?: AbortSignal }) =>
       new Promise((resolve) => {
         pending.push({

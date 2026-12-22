@@ -2,7 +2,6 @@
 // A real browser, a gateway to it, and a client that talks CDP the way Playwright does.
 import type { ControlRole } from "@belljar/contracts";
 import { LocalLeaseProvider } from "@belljar/engine";
-import { getGuardedControlBridge } from "@belljar/engine/internal";
 import { CdpGateway, serveCdp } from "../src/index.ts";
 
 export interface Answer {
@@ -69,7 +68,6 @@ export async function connect(url: string, token: string) {
 export async function withLease<T>(
   use: (lease: {
     readonly control: Awaited<ReturnType<LocalLeaseProvider["openControl"]>>;
-    readonly handle: NonNullable<ReturnType<typeof getGuardedControlBridge>>;
     readonly endpoint: (
       role: ControlRole,
       options?: Partial<Parameters<typeof CdpGateway.open>[0]>,
@@ -96,12 +94,9 @@ export async function withLease<T>(
     if (!acquired.ok) throw new Error(`no browser: ${acquired.reason}`);
     const { lease, controlToken } = await provider.ready(acquired);
     const control = await provider.openControl(lease, "full", { token: controlToken.token });
-    const handle = getGuardedControlBridge(control);
-    if (!handle) throw new Error("no CDP connection");
     const end = () => provider.end(lease.leaseId, lease.generation, "completed");
     return await use({
       control,
-      handle,
       end,
       async endpoint(role, options) {
         const gateway = await CdpGateway.open({

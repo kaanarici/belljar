@@ -98,7 +98,8 @@ describe("local sessions (real Chrome)", () => {
     expect(existsSync(tempDir)).toBe(true);
     for (const pid of browser.liveTrackedPids) process.kill(pid, "SIGKILL");
     const { receipt } = await session.goto(`${origin}/`);
-    expect(receipt).toMatchObject({ outcome: "action_unknown_after_dispatch" });
+    // Unknown, unless its end was noticed before anything was sent.
+    expect(["action_unknown_after_dispatch", "action_failed"]).toContain(receipt.outcome);
     await session.close();
     expect(existsSync(tempDir)).toBe(false);
   });

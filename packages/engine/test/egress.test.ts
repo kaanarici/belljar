@@ -8,15 +8,13 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ipBytes, isLoopbackIp, isPrivateOrReservedIp } from "@belljar/contracts";
-import type { QuietCdpClient } from "../src/cdp.ts";
-import { QuietBrowserControl } from "../src/control.ts";
 import {
-  BoundedRing,
   evaluateTargetPolicy,
   HostEgressBroker,
   MAX_RECEIPTS_PER_LEASE,
   parseConnectAuthority,
   parseTargetUrl,
+  Ring,
   redactHeaders,
   redactUrl,
   resolveAndValidateTarget,
@@ -1366,7 +1364,7 @@ describe("HostEgressBroker", () => {
     }
   });
 
-  test("HostEgressBroker and QuietBrowserControl cap per-lease receipts at MAX_RECEIPTS_PER_LEASE with FIFO ring eviction", async () => {
+  test("HostEgressBroker caps per-lease receipts at MAX_RECEIPTS_PER_LEASE and counts what it dropped", async () => {
     const broker = await HostEgressBroker.start();
     try {
       broker.bind("lease-cap", 1, {
@@ -1393,116 +1391,6 @@ describe("HostEgressBroker", () => {
       expect(broker.droppedReceipts).toBe(totalRequests - MAX_RECEIPTS_PER_LEASE);
       expect(broker.getMeteringStats().blockedRequests).toBe(totalRequests);
       expect(broker.getMeteringStats().droppedReceipts).toBe(totalRequests - MAX_RECEIPTS_PER_LEASE);
-
-      // Verify QuietBrowserControl also bounds its cdpReceipts array with FIFO ring eviction
-      const handlers = new Map<string, Set<(params: Record<string, unknown>, sessionId?: string) => void>>();
-      const mockCdp = {
-        isClosed: false,
-        browserVersion: "test",
-        on(method: string, handler: (params: Record<string, unknown>, sessionId?: string) => void) {
-          let set = handlers.get(method);
-          if (!set) {
-            set = new Set();
-            handlers.set(method, set);
-          }
-          set.add(handler);
-          return () => set?.delete(handler);
-        },
-        async send() {
-          return {};
-        },
-        async getMainFrameId() {
-          return "frame-main";
-        },
-      } as unknown as QuietCdpClient;
-
-      const emit = (method: string, params: Record<string, unknown>) => {
-        for (const fn of handlers.get(method) ?? []) {
-          fn(params, "sess-cap");
-        }
-      };
-
-      const control = await QuietBrowserControl.attach({
-        leaseId: "lease-cap",
-        principalId: "tenant-cap",
-        generation: 1,
-        capability: "read",
-        deadlineMs: Date.now() + 60_000,
-        cdp: mockCdp,
-        sessionId: "sess-cap",
-        preEnabled: true,
-        initialMainFrameId: "frame-main",
-        broker,
-        egressPolicy: { followOffsiteRedirects: true },
-        readiness: {
-          leaseId: "lease-cap",
-          generation: 1,
-          bootMode: "warm_pool",
-          isolationClass: "process_single_use",
-          engineVersion: "test",
-          engineDigest: "test",
-          reboundAtMs: Date.now(),
-          phases: {
-            queueMs: 0,
-            allocateMs: 0,
-            rebindMs: 0,
-            contextMs: 1,
-            totalReadyMs: 1,
-          },
-        },
-        assertActive: () => {},
-      });
-
-      try {
-        for (let i = 0; i < totalRequests; i++) {
-          const reqId = `cdp-req-${i}`;
-          emit("Network.requestWillBeSent", {
-            requestId: reqId,
-            type: "Fetch",
-            request: { url: `https://example.invalid/item-${i}`, method: "GET", headers: {} },
-          });
-          emit("Network.loadingFinished", {
-            requestId: reqId,
-            encodedDataLength: 10,
-          });
-        }
-
-        // Control's unified receipt ring is bounded to 2 * MAX_RECEIPTS_PER_LEASE (FIFO: newest 2000 kept)
-        const combined = control.networkReceipts();
-        const cdpOnly = combined.filter((r) => r.requestId.startsWith("cdp-req-"));
-        expect(combined.length).toBe(MAX_RECEIPTS_PER_LEASE * 2);
-        expect(cdpOnly.length).toBe(MAX_RECEIPTS_PER_LEASE * 2);
-        expect(cdpOnly[0]?.requestId).toBe("cdp-req-0");
-        expect(cdpOnly[cdpOnly.length - 1]?.requestId).toBe(`cdp-req-${totalRequests - 1}`);
-        expect(control.droppedReceipts).toBe(totalRequests - MAX_RECEIPTS_PER_LEASE + broker.droppedReceipts);
-        expect(control.egressMeteringStats().droppedReceipts).toBe(control.droppedReceipts);
-
-        // Long-lived in-flight request started before >MAX_RECEIPTS_PER_LEASE concurrent requests
-        // must NOT be evicted from inFlight tracking before it finishes (B7).
-        emit("Network.requestWillBeSent", {
-          requestId: "cdp-long-lived",
-          type: "Fetch",
-          request: { url: "https://example.invalid/stream", method: "GET", headers: {} },
-        });
-        for (let i = 0; i < MAX_RECEIPTS_PER_LEASE + 50; i++) {
-          emit("Network.requestWillBeSent", {
-            requestId: `cdp-concurrent-${i}`,
-            type: "Fetch",
-            request: { url: `https://example.invalid/concurrent-${i}`, method: "GET", headers: {} },
-          });
-        }
-        const bytesBefore = control.bytesByResourceType().fetch;
-        emit("Network.loadingFinished", {
-          requestId: "cdp-long-lived",
-          encodedDataLength: 4_321,
-        });
-        expect(control.bytesByResourceType().fetch).toBe(bytesBefore + 4_321);
-        const latestCdp = control.networkReceipts().filter((r) => r.requestId === "cdp-long-lived");
-        expect(latestCdp.length).toBe(1);
-        expect(latestCdp[0]?.bytesReceived).toBe(4_321);
-      } finally {
-        await control.close();
-      }
     } finally {
       await broker.close();
     }
@@ -1580,30 +1468,27 @@ describe("HostEgressBroker", () => {
     expect(parseConnectAuthority("example.com:65536")).toBeNull();
   });
 
-  test("BoundedRing preserves FIFO order across wrap-around, counts dropped items, and clears cleanly", () => {
-    expect(() => new BoundedRing<number>(0)).toThrow(RangeError);
-    const ring = new BoundedRing<number>(3);
-    expect(ring.capacity).toBe(3);
-    expect(ring.size).toBe(0);
-    expect(ring.dropped).toBe(0);
-    expect(ring.toArray()).toEqual([]);
+  test("a ring keeps the newest items and tells a reader how many it missed", () => {
+    const ring = new Ring<number>(3);
+    expect(ring.since(0)).toEqual({ items: [], nextCursor: 0, dropped: 0 });
+    for (const item of [1, 2]) ring.push(item);
+    const { nextCursor } = ring.since(0);
+    expect(ring.since(nextCursor).items).toEqual([]);
+    for (const item of [3, 4, 5, 6]) ring.push(item);
+    expect(ring.toArray()).toEqual([4, 5, 6]);
+    expect([ring.dropped, ring.total]).toEqual([3, 6]);
+    expect(ring.since(4)).toEqual({ items: [5, 6], nextCursor: 6, dropped: 0 });
+    expect(ring.since(nextCursor)).toEqual({ items: [4, 5, 6], nextCursor: 6, dropped: 1 });
+    // A cursor from another session: everything there is, and never "nothing new".
+    expect(ring.since(99).items).toEqual([4, 5, 6]);
+  });
 
-    ring.push(1);
-    ring.push(2);
-    expect(ring.toArray()).toEqual([1, 2]);
-    expect(ring.dropped).toBe(0);
-
-    ring.push(3);
-    ring.push(4);
-    ring.push(5);
-    expect(ring.size).toBe(3);
-    expect(ring.dropped).toBe(2);
-    expect(ring.toArray()).toEqual([3, 4, 5]);
-
-    ring.clear();
-    expect(ring.size).toBe(0);
-    expect(ring.dropped).toBe(0);
-    expect(ring.toArray()).toEqual([]);
+  test("a ring with a size limit keeps the newest item even when that alone is too big", () => {
+    const ring = new Ring<string>(10, 5);
+    for (const item of ["aa", "bb", "cc"]) ring.push(item, item.length);
+    expect(ring.toArray()).toEqual(["bb", "cc"]);
+    ring.push("far too big", 11);
+    expect(ring.toArray()).toEqual(["far too big"]);
   });
 });
 

@@ -26,9 +26,10 @@ import {
 } from "@belljar/contracts";
 import { HostEgressBroker } from "@belljar/engine";
 import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
-import { parseDaemonOptions, runDaemonMain, startDaemon } from "../src/index.ts";
+import { type DaemonBackend, parseDaemonOptions, runDaemonMain, startDaemon } from "../src/index.ts";
 import { artifactProfiles } from "../src/profiles.ts";
 import { checkedProxyHosts } from "../src/proxies.ts";
+import { FakeBrowsers } from "./harness.ts";
 
 const KEY_A = "belljar_sk_proxyfetch_tenant_a_0123456789";
 const KEY_B = "belljar_sk_proxyfetch_tenant_b_0123456789";
@@ -110,71 +111,19 @@ function startConnectProxy() {
   return { server, stats };
 }
 
-/** Synthetic provider whose rotation drives a real HostEgressBroker. */
-function syntheticBackend(broker: HostEgressBroker, rotations: (UpstreamProxyConfig | null)[]) {
-  const nowMs = () => Date.now();
+/** Made-up browsers whose rotation drives a real HostEgressBroker. */
+function syntheticBackend(
+  broker: HostEgressBroker,
+  rotations: (UpstreamProxyConfig | null)[],
+): DaemonBackend {
+  const browsers = new FakeBrowsers();
+  browsers.generation = 1;
   return {
-    capacity: () => ({
-      nodeId: "node-pf",
-      bootId: "boot-pf",
-      sampledAtMs: nowMs(),
-      state: "accepting",
-      engineDigest: "fixture",
-      isolation: "process_single_use",
-      renderModes: ["headless-new"],
-      warmSlots: 0,
-      activeSlots: 0,
-      maxActiveSlots: 8,
-      freeMemoryMiB: 8192,
-      freeCores: 8,
-      coldCost: { memoryMiB: 1, cores: 0.01 },
-      warmPromotionCost: { memoryMiB: 1, cores: 0.01 },
-    }),
-    status: () => undefined,
-    stopRefill() {},
-    async close() {},
-    rotateLeaseProxy(
-      leaseId: string,
-      generation: number,
-      next: UpstreamProxyConfig | null,
-      options?: { closeActiveConnections?: boolean },
-    ): RotateProxyReply {
+    ...browsers.backend,
+    rotateLeaseProxy(leaseId, generation, next, options) {
       if (generation !== 1) throw new StaleGenerationError(leaseId, generation, 1);
       rotations.push(next);
       return broker.rotateProxy(next, options);
-    },
-    provider: {
-      async acquire(spec: { principalId: string }, requestId: string, deadlineMs: number) {
-        const lease = {
-          leaseId: randomUUID(),
-          requestId,
-          principalId: spec.principalId,
-          acquiredAtMs: nowMs(),
-        };
-        return { ok: true, ...lease, deadlineMs, generation: 1, state: "pending" };
-      },
-      async ready(pending: Record<string, unknown>) {
-        return {
-          lease: { ...pending, readyAtMs: nowMs() },
-          receipt: {},
-          controlToken: { token: randomUUID() },
-        };
-      },
-      async openControl() {
-        return { bytesByResourceType: () => ({}), networkReceipts: () => [], async close() {} };
-      },
-      async end(leaseId: string, generation: number, reason: string) {
-        const t = nowMs();
-        return {
-          leaseId,
-          generation,
-          reason,
-          outcome: "ok",
-          revokedAtMs: t,
-          reapedAtMs: t,
-          idempotentReplay: false,
-        };
-      },
     },
   };
 }
@@ -259,7 +208,7 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
     proxyUrl = `http://${PROXY_USER}:${PROXY_PASS}@127.0.0.1:${(proxy.server.address() as AddressInfo).port}`;
     broker = await HostEgressBroker.start();
     const base = { hostname: "127.0.0.1", port: 0, apiKeys: API_KEYS };
-    const backend = () => syntheticBackend(broker, rotations) as never;
+    const backend = () => syntheticBackend(broker, rotations);
     strict = startDaemon({ ...base, backend: backend() });
     open = startDaemon({ ...base, backend: backend(), allowLoopbackProxy: true });
     fetcher = startDaemon({

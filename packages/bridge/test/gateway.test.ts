@@ -32,7 +32,7 @@ const evaluate = async (driver: Awaited<ReturnType<typeof connect>>, expression:
 describe("raw CDP", () => {
   test("needs its token, drives the page, and an observer only watches", async () => {
     await withLease(
-      async ({ control, endpoint, end }) => {
+      async ({ endpoint, end }) => {
         const owner = await endpoint("owner", { allowedDownloadDir: downloads });
         const version = `${owner.httpUrl}/json/version`;
         const as = (token: string) => ({ headers: { authorization: `Bearer ${token}` } });
@@ -80,7 +80,6 @@ describe("raw CDP", () => {
         expect(await observer.closed).toBe(4403);
         await end();
         expect(await driver.closed).toBe(4410);
-        expect(control.role).toBe("owner");
       },
       [origin()],
     );
@@ -141,7 +140,7 @@ describe("raw CDP", () => {
 
   test("shows only this lease's pages and never closes the last one", async () => {
     await withLease(
-      async ({ handle, endpoint }) => {
+      async ({ control, endpoint }) => {
         const owner = await endpoint("owner", { allowRawRuntimeEnable: true });
         const driver = await connect(owner.wsUrl, owner.token);
         await driver.ask("Target.setDiscoverTargets", { discover: true });
@@ -152,7 +151,7 @@ describe("raw CDP", () => {
           (params?.targetInfo as { targetId?: string } | undefined)?.targetId === targetId;
         await driver.event("Target.targetCreated", isIt);
         const attached = await driver.event("Target.attachedToTarget", isIt);
-        expect((await handle.listTabs()).find(({ active }) => active)?.targetId).toBe(targetId);
+        expect((await control.listTabs()).find(({ active }) => active)?.targetId).toBe(targetId);
         const second = String(attached.params?.sessionId);
         const title = { expression: "document.title", returnByValue: true };
         const shown = async () => {
@@ -167,7 +166,7 @@ describe("raw CDP", () => {
         const [first] = (await listed()).filter((target) => target.targetId !== targetId);
         if (!first) throw new Error("the first page is missing");
         await driver.ask("Target.activateTarget", { targetId: first.targetId });
-        expect((await handle.listTabs()).find(({ active }) => active)?.targetId).toBe(first.targetId);
+        expect((await control.listTabs()).find(({ active }) => active)?.targetId).toBe(first.targetId);
         expect((await driver.ask("Target.closeTarget", { targetId })).result).toEqual({ success: true });
         await driver.event("Target.targetDestroyed", ({ params }) => params?.targetId === targetId);
         expect(await listed()).toHaveLength(1);

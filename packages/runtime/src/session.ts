@@ -1,18 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0
+// A session: one browser, driven one action at a time, and everything it saw and saved.
 import type * as Contracts from "@belljar/contracts";
-import { attachSnapshotHelpers, CatalogOpError, streamWatch, toDialogPolicy } from "@belljar/contracts";
-import { AUTOMATION, buildSnapshotExpression, type WriterTicket } from "@belljar/engine/internal";
+import {
+  ActionRefusalError,
+  attachSnapshotHelpers,
+  CatalogOpError,
+  canonicalWireJson,
+  sha256Hex,
+  streamWatch,
+  toDialogPolicy,
+} from "@belljar/contracts";
+import type { QuietBrowserControl } from "@belljar/engine";
+import {
+  AUTOMATION,
+  ignored,
+  type Screencast,
+  sendHumanInput,
+  type WriterGate,
+  type WriterTicket,
+} from "@belljar/engine/internal";
 import { exportApiSpec } from "./api-spec.ts";
-import type { ExchangeSlice } from "./captured-traffic-utils.ts";
-import { redactSecrets, withExpect } from "./executor/batch.ts";
-import type { FusedSnapshotSlot } from "./executor/target.ts";
-import * as Executor from "./executor.ts";
-import { claimAutomation, trackExternalWriterAmbientReset, trackOpenedTabs } from "./handback.ts";
-import { refusedActReceipt, refusedBatchReceipt } from "./refusals.ts";
+import type { Pointer } from "./executor/hand.ts";
+import { ACTIONS } from "./executor/page-actions.ts";
+import type { SnapshotSlot } from "./executor/settlement.ts";
+import {
+  type RunContext,
+  refusedActReceipt,
+  refusedBatchReceipt,
+  runAct,
+  runSteps,
+  withExpect,
+} from "./executor/steps.ts";
+import { Absence, HandoffController } from "./handoff.ts";
+import { captureProfile, restoreProfile } from "./page-state.ts";
+import { prepareReceiptEvidence, type ReceiptSigning, signPreparedReceiptEvidence } from "./receipts.ts";
+import { Recorder, type RecordingVideoExportOptions } from "./recorder.ts";
+import { redactSecrets } from "./redaction.ts";
 import { executeSandboxedScript } from "./script.ts";
-import { SessionResources } from "./session-resources.ts";
+import * as SessionFiles from "./session-files.ts";
 import { captureSnapshot, describeSource, SnapshotTracker, scanSnapshot } from "./snapshot.ts";
-import { assertSnapshotBudget } from "./snapshot-budget.ts";
 import {
   type FinishedTrace,
   type SessionTraceHandle,
@@ -20,91 +46,475 @@ import {
   SessionTracer,
   signedTrace,
 } from "./trace.ts";
+import { Traffic } from "./traffic.ts";
 import { SessionWatchJournal } from "./watch-journal.ts";
 
-type Durable = Pick<Executor.ExecutorContext, "beforeEffect">;
+const MAX_KEYS = 512;
 
-function throwIfAborted(signal: AbortSignal | undefined, message: string): void {
+type Durable = Pick<RunContext, "beforeEffect">;
+type RunOptions = Contracts.ActOptions | Contracts.BatchRunOptions;
+type Receipt = Contracts.ActReceipt | Contracts.BatchActionReceipt;
+
+function assertWanted(signal: AbortSignal | undefined, message: string): void {
   if (signal?.aborted) throw Object.assign(new Error(message), { code: "aborted" });
 }
-
-const returnSnapshotOptions = ({
-  returnSnapshotOptions: options,
+const wantsSnapshot = ({ returnSnapshot }: RunOptions) =>
+  returnSnapshot === "diff" || returnSnapshot === "full";
+const snapshotOptions = ({
+  returnSnapshotOptions,
   returnSnapshot,
-}: Contracts.ActOptions | Contracts.BatchRunOptions): Contracts.SnapshotOptions => ({
-  ...options,
+}: RunOptions): Contracts.SnapshotOptions => ({
+  ...returnSnapshotOptions,
   diff: returnSnapshot === "diff",
 });
 
 export interface RuntimeSessionOptions {
-  secretVault?: Contracts.SecretResolver;
-  principalId?: string;
-  uploadRoots?: readonly string[];
-  humanize?: boolean | Contracts.HumanizeOptions;
+  readonly secretVault?: Contracts.SecretResolver;
+  readonly principalId?: string;
+  readonly uploadRoots?: readonly string[];
+  readonly humanize?: boolean | Contracts.HumanizeOptions;
 }
 
-export class RuntimeSession extends SessionResources {
-  private readonly snapshotTracker = new SnapshotTracker();
-  private readonly watchJournal = new SessionWatchJournal({
-    captureReadOnlySnapshot: (tracker, options) => this.captureReadOnlyWatchSnapshot(tracker, options),
-    isClosed: () => this.closed,
-  });
-  private readonly idempotencyLedger = new Executor.IdempotencyLedger();
-  private readonly principalId?: string;
-  private readonly uploadRoots: readonly string[];
-  readonly humanize?: boolean | Contracts.HumanizeOptions;
-  private readonly pointerState = Executor.createPointerState();
-  private latestSnapshot?: Contracts.PageSnapshot;
-  readonly tracer = new SessionTracer(this.capture);
-  private turnTail: Promise<void> = Promise.resolve();
-  private turnActive = false;
-  #hasOneShotDialog = false;
+export interface IssueReceiptOptions extends ReceiptSigning {
+  readonly includeRecording?: boolean;
+  readonly settleTimeoutMs?: number;
+}
 
-  constructor(control: Contracts.BrowserControl, options: RuntimeSessionOptions = {}) {
-    super(control, options.secretVault);
-    this.principalId = options.principalId;
-    this.uploadRoots = [...(options.uploadRoots ?? [])];
-    this.humanize = options.humanize;
+export class RuntimeSession {
+  readonly humanize?: boolean | Contracts.HumanizeOptions;
+  readonly tracer: SessionTracer;
+  readonly #vault?: Contracts.SecretResolver;
+  readonly #principalId?: string;
+  readonly #uploadRoots: readonly string[];
+  readonly #traffic: Traffic;
+  readonly #recorder: Recorder;
+  readonly #handoff: HandoffController;
+  readonly #absence: Absence;
+  /** For each tab, the absence whose traces its page has forgotten. */
+  readonly #forgotten = new WeakMap<object, number>();
+  readonly #snapshots = new SnapshotTracker();
+  readonly #watches: SessionWatchJournal;
+  readonly #pointer: Pointer = {};
+  readonly #keyed = new Map<string, { readonly asked: string; readonly receipt: Promise<Receipt> }>();
+  #last?: Contracts.PageSnapshot;
+  #url = "";
+  #humanInputs = 0;
+  #turn?: Promise<unknown>;
+  #hasOneShotDialog = false;
+  #isClosed = false;
+
+  constructor(
+    readonly control: QuietBrowserControl,
+    { secretVault, principalId, uploadRoots = [], humanize }: RuntimeSessionOptions = {},
+  ) {
+    this.humanize = humanize;
+    this.#vault = secretVault;
+    this.#principalId = principalId;
+    this.#uploadRoots = uploadRoots;
+    this.#traffic = new Traffic(control, secretVault);
+    this.tracer = new SessionTracer(this.#traffic);
+    this.#recorder = new Recorder(() => control.screencast, control);
+    this.#handoff = new HandoffController(control);
+    this.#absence = new Absence(control);
+    this.#watches = new SessionWatchJournal({
+      captureReadOnlySnapshot: (tracker, options) => this.#watch(options, tracker),
+      isClosed: () => this.#isClosed,
+    });
+    control.onClose(() => {
+      this.#isClosed = true;
+      this.#recorder.close();
+      this.#traffic.close();
+    });
   }
+
+  async close(): Promise<void> {
+    await this.control.close();
+  }
+
+  // Turns
+
+  /** Who may write: this session, a driver or a person. */
+  get writers(): WriterGate {
+    return this.control.writers;
+  }
+  handoff(): HandoffController {
+    return this.#handoff;
+  }
+  detectHandoff(): Promise<Contracts.HandoffDetection> {
+    return this.#handoff.detect();
+  }
+  /** How often a person in a live view did something. */
+  get humanInteractionSeq(): number {
+    return this.#humanInputs;
+  }
+
+  /** One thing at a time, in the order they were asked for. The first starts at once, so nobody gets in between. */
+  #inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const run = async () => {
+      if (this.#isClosed) throw new CatalogOpError("lease_expired", "lease_ended");
+      return work();
+    };
+    const turn = this.#turn ? this.#turn.then(run, run) : run();
+    const isOver = () => {
+      if (this.#turn === turn) this.#turn = undefined;
+    };
+    this.#turn = turn;
+    turn.then(isOver, isOver);
+    return turn;
+  }
+
+  /**
+   * Takes control back from a pause, a driver or a person, and looks at the page they left: refs and turns from
+   * before can never act on it.
+   */
+  takeBack({
+    updatedState,
+    reviewed,
+    snapshot,
+  }: {
+    updatedState?: Contracts.PortableSessionState;
+    reviewed?: boolean;
+    snapshot?: Contracts.SnapshotOptions;
+  } = {}): Promise<Contracts.HandoffResumeResult> {
+    return this.#inTurn(async () => {
+      const resumed = await this.#handoff.resume(updatedState, { reviewed });
+      try {
+        const tabs = await this.control.listTabs();
+        const opened = await this.#absence.openedTab(tabs);
+        const tab = opened
+          ? await this.control.switchTab(opened.targetId)
+          : tabs.find(({ active }) => active);
+        if (tab) this.#onTab(tab);
+        await this.#forgetOthers();
+        const page = await this.#look(snapshot);
+        return { ...resumed, snapshot: { ...page, cursor: this.watchCursor() } };
+      } catch (error) {
+        ignored("session: page after a handoff")(error);
+        // Control is back either way, and no ref from before may be good.
+        this.#snapshots.nextSnapshotId();
+        this.#snapshots.resetBaselines();
+        return resumed;
+      }
+    });
+  }
+
+  /** What somebody else did to a page while they had it is no habit of that page. */
+  async #forgetOthers(): Promise<void> {
+    const { count } = this.#absence;
+    const tab = this.control.targets.active;
+    if ((this.#forgotten.get(tab) ?? 0) === count) return;
+    await this.control.call(ACTIONS, "forgetHabits").catch(ignored("session: habits"));
+    this.#forgotten.set(tab, count);
+  }
+
+  /** What `person`, a live view, does on the page: it takes a turn as theirs, or is refused. */
+  async dispatchHumanInput(
+    event: Contracts.HandoffInputEvent,
+    person: { id: string; turn?: number },
+  ): Promise<{ humanInteractionSeq: number; turn: number }> {
+    const { turn } = await sendHumanInput(this.control, event, person);
+    this.#humanInputs += 1;
+    return { humanInteractionSeq: this.#humanInputs, turn };
+  }
+
+  // Pages
+
+  goto(url: string, options: Contracts.NavigateOptions = {}): Promise<Contracts.NavigateResult> {
+    return this.#inTurn(async () => {
+      using _turn = this.writers.enter(AUTOMATION);
+      this.tracer.flush();
+      assertWanted(options.signal, "navigation_aborted");
+      await this.#traffic.watch();
+      const went = await this.control.navigate(url, options);
+      this.#url = went.finalUrl;
+      this.#snapshots.resetBaselines();
+      if (!options.signal?.aborted) await this.#traffic.settleReads(200);
+      this.tracer.navigated(url, went.finalUrl, went.status);
+      return went;
+    });
+  }
+
+  tabs(): Promise<Contracts.TabInfo[]> {
+    return this.control.listTabs();
+  }
+  #onTab(tab: Contracts.TabInfo): Contracts.TabInfo {
+    this.#snapshots.resetBaselines();
+    this.#url = tab.url;
+    return tab;
+  }
+  /** A recording follows one tab. */
+  #changeTabs<T>(what: string, change: () => Promise<T>): Promise<T> {
+    return this.#inTurn(async () => {
+      using _turn = this.writers.enter(AUTOMATION);
+      this.tracer.assertOff(what);
+      return change();
+    });
+  }
+  openTab(url?: string): Promise<Contracts.TabInfo> {
+    return this.#changeTabs("openTab", async () => this.#onTab(await this.control.openTab(url)));
+  }
+  switchTab(targetId: string): Promise<Contracts.TabInfo> {
+    return this.#changeTabs("switchTab", async () => {
+      const tab = this.#onTab(await this.control.switchTab(targetId));
+      await this.#forgetOthers();
+      return tab;
+    });
+  }
+  closeTab(targetId: string): Promise<void> {
+    return this.#changeTabs("closeTab", async () => {
+      await this.control.closeTab(targetId);
+      this.#recorder.noteTabClosed(targetId);
+      this.#snapshots.resetBaselines();
+      this.#url = "";
+    });
+  }
+
+  // Looking
 
   get latestSnapshotId(): number {
-    return this.snapshotTracker.latestSnapshotId;
+    return this.#snapshots.latestSnapshotId;
   }
 
-  /** The last snapshot, while its refs still hold. */
-  private get currentSnapshot(): Contracts.PageSnapshot | undefined {
-    const isCurrent = this.latestSnapshot?.snapshotId === this.snapshotTracker.latestSnapshotId;
-    return isCurrent ? this.latestSnapshot : undefined;
+  snapshot(
+    options: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput = {},
+  ): Promise<Contracts.PageSnapshot> {
+    return this.#inTurn(async () => {
+      const { search, contextLines, includeProvenance, diffOnly, diff = diffOnly, ...rest } = options;
+      const page = await this.#look({ ...rest, diff: search === undefined && diff });
+      return attachSnapshotHelpers({
+        ...page,
+        cursor: this.watchCursor(),
+        searchMatch: search === undefined ? undefined : scanSnapshot(page.tree, search, { contextLines }),
+        provenance: includeProvenance ? describeSource(page) : undefined,
+      });
+    });
   }
 
-  private createExecutorContext(fusedSnapshot?: FusedSnapshotSlot, durable?: Durable, ticket?: WriterTicket) {
+  /** Field values that came from a secret must not reach the caller either. */
+  #redacted({ find: _, findAll: __, ...page }: Contracts.PageSnapshot): Contracts.PageSnapshot {
+    return attachSnapshotHelpers(redactSecrets(page, this.#vault));
+  }
+  /** A look that leaves the refs of the session alone. */
+  async #watch(
+    options: Contracts.SnapshotOptions,
+    tracker = new SnapshotTracker(),
+  ): Promise<Contracts.PageSnapshot> {
+    return this.#redacted(await captureSnapshot(this.control, options, tracker, { isReadOnly: true }));
+  }
+  async #look(
+    options: Contracts.SnapshotOptions = {},
+    taken?: SnapshotSlot["taken"],
+  ): Promise<Contracts.PageSnapshot> {
+    assertWanted(options.signal, "snapshot_aborted");
+    if (options.readOnly) return this.#watch(options);
+    if (!taken) this.tracer.flush();
+    const page = this.#redacted(await captureSnapshot(this.control, options, this.#snapshots, { taken }));
+    this.#url = page.url;
+    this.#last = page;
+    this.tracer.saw(page);
+    return page;
+  }
+
+  /** Where a watch with this filter stands. 0 before its first look. */
+  watchCursor(args?: Contracts.WatchCatalogInput): number {
+    return this.#watches.currentCursor(args);
+  }
+  /** What changed on the page since a cursor. */
+  watchPoll(args?: Contracts.WatchCatalogInput): Promise<Contracts.WatchCatalogResult> {
+    return this.#watches.poll(args);
+  }
+  watch(options?: Contracts.WatchOptions): AsyncGenerator<Contracts.WatchEvent, void, void> {
+    return streamWatch((args) => this.watchPoll(args), options);
+  }
+
+  // Dialogs
+
+  /** The dialogs that were answered, oldest first. */
+  dialogs(): Contracts.JavaScriptDialogEvent[] {
+    return redactSecrets(this.control.dialogs.answered.toArray(), this.#vault);
+  }
+  /** How later dialogs are answered. One that counts `once` is forgotten after the next action. */
+  setDialogPolicy(
+    policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
+  ): Promise<void> {
+    return this.#inTurn(async () => {
+      this.control.setDialogPolicy(toDialogPolicy(policy));
+      this.#hasOneShotDialog = typeof policy === "object" && policy.accept && policy.once === true;
+    });
+  }
+  /** Forgets an "accept the next dialog" that no action has used up. */
+  async dropOneShotDialog(): Promise<void> {
+    if (this.#hasOneShotDialog) await this.#inTurn(async () => this.#forgetOneShotDialog());
+  }
+  #forgetOneShotDialog(): void {
+    if (this.#hasOneShotDialog) this.control.setDialogPolicy("dismiss");
+    this.#hasOneShotDialog = false;
+  }
+
+  // Acting
+
+  /** `durable.beforeEffect` runs right before the step's first input. */
+  act(
+    step: Contracts.ActionStep,
+    options: Contracts.ActOptions = {},
+    durable?: Durable,
+  ): Promise<Contracts.ActReceipt> {
+    const refuse = (reason: Contracts.ActionRefusalReason, detail: string) =>
+      refusedActReceipt(this.control, step, reason, detail);
+    return this.#once(options, { step, snapshotId: options.snapshotId }, refuse, () =>
+      this.#perform(options, refuse, durable, async (context) => {
+        const receipt = await runAct(step, options, context);
+        this.#url = receipt.url || this.#url;
+        this.tracer.acted(withExpect(step, options.expect), receipt);
+        return receipt;
+      }),
+    );
+  }
+
+  run(
+    steps: readonly Contracts.ActionStep[],
+    options: Contracts.BatchRunOptions = {},
+  ): Promise<Contracts.BatchActionReceipt> {
+    const { snapshotId, stopOnError = true } = options;
+    const refuse = (reason: Contracts.ActionRefusalReason, detail: string) =>
+      refusedBatchReceipt(this.control, reason, detail);
+    const onStep = (step: Contracts.ActionStep, done: Contracts.StepReceipt) => {
+      this.#url = done.url || this.#url;
+      const { effect = done.ok ? "confirmed" : "refused", evidence = {} } = done;
+      this.tracer.acted(step, { effect, evidence, url: this.#url });
+      this.tracer.flush();
+    };
+    return this.#once(options, { steps, snapshotId, stopOnError }, refuse, () =>
+      this.#perform(options, refuse, undefined, async (context) => {
+        const isRecorded = this.tracer.active !== undefined;
+        const receipt = await runSteps(steps, options, {
+          ...context,
+          onStep: isRecorded ? onStep : undefined,
+        });
+        this.#url = receipt.url || this.#url;
+        return receipt;
+      }),
+    );
+  }
+
+  /** Runs an action with a key only once: whoever comes with the key again gets the same receipt. */
+  async #once<R extends Receipt>(
+    { idempotencyKey: key }: RunOptions,
+    payload: object,
+    refuse: (reason: Contracts.ActionRefusalReason, detail: string) => R,
+    act: () => Promise<R>,
+  ): Promise<R> {
+    if (!key?.trim()) return act();
+    const asked = sha256Hex(canonicalWireJson(payload));
+    const known = this.#keyed.get(key);
+    if (known && known.asked !== asked)
+      return {
+        ...refuse("idempotency_conflict", `key "${key}" was already used with a different payload`),
+        ...{ idempotencyKey: key, idempotentReplay: false },
+      };
+    if (known) return { ...((await known.receipt) as R), idempotencyKey: key, idempotentReplay: true };
+    const receipt = act();
+    this.#keyed.set(key, { asked, receipt });
+    try {
+      return { ...(await receipt), idempotencyKey: key, idempotentReplay: false };
+    } catch (error) {
+      // There is no receipt to give out.
+      this.#keyed.delete(key);
+      throw error;
+    } finally {
+      // Actions end in the order they came, so the oldest one is over.
+      const [oldest = ""] = this.#keyed.keys();
+      if (this.#keyed.size > MAX_KEYS) this.#keyed.delete(oldest);
+    }
+  }
+
+  #perform<R extends Receipt>(
+    options: RunOptions,
+    refuse: (reason: Contracts.ActionRefusalReason, detail: string) => R,
+    durable: Durable | undefined,
+    act: (context: RunContext) => Promise<R>,
+  ): Promise<R> {
+    return this.#inTurn(async () => {
+      try {
+        let claimed: WriterTicket;
+        try {
+          claimed = this.writers.enter(AUTOMATION, options.expectedTurn);
+        } catch (error) {
+          if (options.throwOnRefusal || !(error instanceof ActionRefusalError)) throw error;
+          return refuse(error.reason, error.message);
+        }
+        using turn = claimed;
+        assertWanted(options.signal, "action_aborted");
+        await this.#forgetOthers();
+        this.tracer.flush();
+        const slot = this.#snapshotSlot(options);
+        const dialogsFrom = this.control.dialogs.answered.total;
+        const receipt = await act(this.#context(turn, slot, durable));
+        const page = await this.#lookAfter(options, receipt.outcome, slot);
+        if (page) receipt.snapshot = page;
+        const { items } = this.control.dialogs.answered.since(dialogsFrom);
+        if (items.length) receipt.dialogs = redactSecrets(items, this.#vault);
+        return receipt;
+      } finally {
+        this.#forgetOneShotDialog();
+      }
+    });
+  }
+
+  #context(turn: WriterTicket, snapshot?: SnapshotSlot, durable?: Durable): RunContext {
+    const { dir } = this.#traffic.downloads;
+    const { latestSnapshotId } = this.#snapshots;
     return {
-      ...durable,
-      ...(ticket ? { writerLive: () => ticket.live() } : {}),
-      ...(fusedSnapshot ? { fusedSnapshot } : {}),
-      getLatestSnapshotId: () => this.snapshotTracker.latestSnapshotId,
-      getHumanInteractionSeq: () => this._humanInteractionSeq,
-      onNavigation: () => {
-        this.snapshotTracker.resetBaselines();
-      },
-      idempotencyLedger: this.idempotencyLedger,
-      getLatestSnapshot: () => this.currentSnapshot,
-      uploadRoots: [...this.uploadRoots, ...(this.capture.downloads.dir ? [this.capture.downloads.dir] : [])],
-      ...(this.secretVault ? { secretVault: this.secretVault } : {}),
-      ...(this.principalId !== undefined ? { principalId: this.principalId } : {}),
-      ...(this.humanize !== undefined ? { humanize: this.humanize } : {}),
-      pointerState: this.pointerState,
+      ...{ control: this.control, traffic: this.#traffic, pointer: this.#pointer, vault: this.#vault },
+      ...{ principalId: this.#principalId, humanize: this.humanize, snapshot, latestSnapshotId, ...durable },
+      uploadRoots: dir ? [...this.#uploadRoots, dir] : this.#uploadRoots,
+      page: this.#last?.snapshotId === latestSnapshotId ? this.#last : undefined,
+      humanInputs: () => this.#humanInputs,
+      isLive: () => turn.live(),
+      onNavigation: () => this.#snapshots.resetBaselines(),
     };
   }
 
+  /** Room for the snapshot a caller wants back, so that the last look at the page can bring it along. */
+  #snapshotSlot(options: RunOptions): SnapshotSlot | undefined {
+    if (!wantsSnapshot(options) || this.control.capability === "read") return undefined;
+    const snapshotId = this.#snapshots.latestSnapshotId + 1;
+    const scope = { refs: "owner", snapshotId } as const;
+    return { snapshotId, wanted: { options: snapshotOptions(options), scope } };
+  }
+
+  async #lookAfter(
+    options: RunOptions,
+    outcome: Contracts.TerminalOutcome,
+    slot: SnapshotSlot | undefined,
+  ): Promise<Contracts.PageSnapshot | undefined> {
+    if (!wantsSnapshot(options)) return undefined;
+    const isNext = slot?.isAsked && slot.snapshotId === this.#snapshots.latestSnapshotId + 1;
+    if (this.#isClosed || options.signal?.aborted || outcome === "action_unknown_after_dispatch") {
+      // The page may have used the id already, so nobody else gets it.
+      if (isNext) this.#snapshots.nextSnapshotId();
+      return undefined;
+    }
+    const wanted = { ...snapshotOptions(options), signal: options.signal };
+    const taken = isNext ? slot.taken : undefined;
+    const page = taken && (await this.#look(wanted, taken).catch(ignored("session: snapshot")));
+    return page ?? (await this.#look(wanted).catch(ignored("session: snapshot")));
+  }
+
+  script<T = unknown>(code: string, options?: Contracts.ScriptOptions): Promise<Contracts.ScriptResult<T>> {
+    return executeSandboxedScript<T>(this, code, { ...options, capability: this.control.capability });
+  }
+
+  // Recording what happens
+
   /** Records goto, snapshot, act, and anonymous JSON GETs into a signed `.belljartrace`. */
   startTraceRecording(options: SessionTraceOptions = {}): SessionTraceHandle {
-    if (this.closed) throw new Error("Runtime session is closed");
+    if (this.#isClosed) throw new Error("Runtime session is closed");
     const { traceId, startedAtMs } = this.tracer.start(options, {
-      principalId: this.principalId ?? this.control.flightTrace().principalId,
-      startUrl: this.lastUrl || "about:blank",
-      vault: this.secretVault,
-      page: this.currentSnapshot,
+      principalId: this.#principalId ?? this.control.options.principalId,
+      startUrl: this.#url || "about:blank",
+      vault: this.#vault,
+      page: this.#last?.snapshotId === this.latestSnapshotId ? this.#last : undefined,
     });
     return {
       traceId,
@@ -115,414 +525,161 @@ export class RuntimeSession extends SessionResources {
       },
     };
   }
-
   /** After the actions that were asked for before it. */
   stopTraceRecording(privateKeyPem?: string, traceId?: string): Promise<FinishedTrace> {
-    return this.withTurn(() => this.tracer.stop(privateKeyPem, traceId));
+    return this.#inTurn(() => this.tracer.stop(privateKeyPem, traceId));
   }
 
-  /** FIFO turn: starts synchronously when idle so the writer claim runs before any microtask yields. */
-  private withTurn<T>(fn: () => Promise<T>): Promise<T> {
-    const ended = () => Promise.reject(new CatalogOpError("lease_expired", "lease_ended"));
-    if (this.closed) return ended();
-    const done = Promise.withResolvers<void>();
-    const prev = this.turnTail;
-    this.turnTail = done.promise;
-    const release = () => {
-      if (this.turnTail === done.promise) this.turnActive = false;
-      done.resolve();
-    };
-    const run = (): Promise<T> => {
-      if (this.closed) {
-        release();
-        return ended();
-      }
-      try {
-        return fn().finally(release);
-      } catch (error) {
-        release();
-        return Promise.reject(error);
-      }
-    };
-    if (!this.turnActive) {
-      this.turnActive = true;
-      return run();
-    }
-    return prev.then(run);
+  /** The pictures every live view and recording of this session shares. */
+  get screencast(): Screencast {
+    return this.control.screencast;
+  }
+  startRecording(options?: Contracts.ScreencastRecordingOptions): Promise<Contracts.RecordingManifest> {
+    return this.#recorder.start(options);
+  }
+  async stopRecording(): Promise<Contracts.RecordingManifest> {
+    return this.#recorder.stop();
+  }
+  async recordingStatus(): Promise<Contracts.RecordingManifest> {
+    return this.#recorder.manifest();
+  }
+  exportRecording(destDir: string): Contracts.RecordingManifest {
+    return this.#recorder.exportTo(destDir);
+  }
+  /** An H.264 MP4 of one tab or of the whole session, once the recording has stopped. */
+  exportRecordingVideo(
+    destPath: string,
+    options?: RecordingVideoExportOptions,
+  ): Promise<Contracts.RecordingVideoExport> {
+    return this.#recorder.exportVideo(destPath, options);
   }
 
-  /** A one-shot dialog accept never outlives the next action, even one that was refused or threw. */
-  private withActionTurn<T>(fn: () => Promise<T>): Promise<T> {
-    return this.withTurn(async () => {
-      try {
-        return await fn();
-      } finally {
-        this.#forgetOneShotDialog();
-      }
-    });
-  }
+  // What it saw
 
-  /**
-   * Takes control back from a pause, a driver or a person and returns a fresh owner snapshot of the page they
-   * left, so refs and turns from before the handoff can never act on it.
-   */
-  takeBack(
-    options: {
-      updatedState?: Contracts.PortableSessionState;
-      reviewed?: boolean;
-      snapshot?: Contracts.SnapshotOptions;
-    } = {},
-  ): Promise<Contracts.HandoffResumeResult> {
-    return this.withTurn(async () => {
-      const resumed = await this.handoffCtrl.resume(options.updatedState, {
-        ...(options.reviewed ? { reviewed: true } : {}),
-      });
-      try {
-        await this.followActiveTab();
-        await this.syncTabAmbientState();
-        const snapshot = await this.takeSnapshot(options.snapshot);
-        return { ...resumed, snapshot: { ...snapshot, cursor: this.watchCursor() } };
-      } catch {
-        // Control is back either way; burning an id still makes every pre-handoff ref stale.
-        this.snapshotTracker.nextSnapshotId();
-        this.snapshotTracker.resetBaselines();
-        return resumed;
-      }
-    });
+  /** The API answers since a cursor, and where the next look starts. */
+  apiExchangesSince(cursor: number): ReturnType<Traffic["exchangesSince"]> {
+    return this.#traffic.exchangesSince(cursor);
   }
-
-  /** After someone else drove the browser, automation continues on the newest tab they opened, else the active one. */
-  private readonly openedSinceHandoff = trackOpenedTabs(this.writers, () => this.tabBridge().listTabs());
-  private readonly syncTabAmbientState = trackExternalWriterAmbientReset(
-    this.writers,
-    () => this.bridge?.sessionId,
-    this.control,
-  );
-  private async followActiveTab(): Promise<void> {
-    if (!this.bridge) return;
-    const tabs = await this.tabBridge().listTabs();
-    const opened = await this.openedSinceHandoff(tabs);
-    const next = opened ? await this.tabBridge().switchTab(opened.targetId) : tabs.find((t) => t.active);
-    if (next) this.onActiveTab(next);
-  }
-
-  goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {
-    return this.withTurn(async () => {
-      using _w = this.writers.enter(AUTOMATION);
-      this.tracer.flush();
-      throwIfAborted(options?.signal, "navigation_aborted");
-      await this.capture.ensureNetworkEnabled();
-      throwIfAborted(options?.signal, "navigation_aborted");
-      const res = await this.control.navigate(url, options);
-      this.lastUrl = res.finalUrl;
-      this.lastStatus = res.status;
-      this.snapshotTracker.resetBaselines();
-      if (!options?.signal?.aborted) await this.capture.flushPendingBodies(200);
-      this.tracer.navigated(url, res.finalUrl, res.status);
-      return res;
-    });
-  }
-
-  tabs(): Promise<Contracts.TabInfo[]> {
-    return this.tabBridge().listTabs();
-  }
-
-  openTab(url?: string): Promise<Contracts.TabInfo> {
-    return this.withTurn(async () => {
-      using _w = this.writers.enter(AUTOMATION);
-      this.tracer.assertOff("openTab");
-      return this.onActiveTab(await this.tabBridge().openTab(url));
-    });
-  }
-
-  switchTab(targetId: string): Promise<Contracts.TabInfo> {
-    return this.withTurn(async () => {
-      using _w = this.writers.enter(AUTOMATION);
-      this.tracer.assertOff("switchTab");
-      const tab = this.onActiveTab(await this.tabBridge().switchTab(targetId));
-      await this.syncTabAmbientState();
-      return tab;
-    });
-  }
-
-  closeTab(targetId: string): Promise<void> {
-    return this.withTurn(async () => {
-      using _w = this.writers.enter(AUTOMATION);
-      this.tracer.assertOff("closeTab");
-      await this.tabBridge().closeTab(targetId);
-      this.noteTabClosed(targetId);
-      this.snapshotTracker.resetBaselines();
-      this.lastUrl = "";
-    });
-  }
-
-  private onActiveTab(tab: Contracts.TabInfo): Contracts.TabInfo {
-    this.snapshotTracker.resetBaselines();
-    this.lastUrl = tab.url;
-    this.lastStatus = this.control.getLastMainDocumentStatus?.();
-    return tab;
-  }
-
-  snapshot(
-    options: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput = {},
-  ): Promise<Contracts.PageSnapshot> {
-    return this.withTurn(async () => {
-      const { search, contextLines, includeProvenance, diffOnly, diff = diffOnly, ...rest } = options;
-      const snap = await this.takeSnapshot({ ...rest, diff: search === undefined && diff });
-      return attachSnapshotHelpers({
-        ...snap,
-        cursor: this.watchCursor(),
-        searchMatch: search === undefined ? undefined : scanSnapshot(snap.tree, search, { contextLines }),
-        provenance: includeProvenance ? describeSource(snap) : undefined,
-      });
-    });
-  }
-
-  private async takeSnapshot(options?: Contracts.SnapshotOptions): Promise<Contracts.PageSnapshot> {
-    throwIfAborted(options?.signal, "snapshot_aborted");
-    if (options?.readOnly) {
-      return this.redactSnapshot(
-        await captureSnapshot(this.control, options, this.bridge, new SnapshotTracker(), {
-          readOnlyRefs: true,
-        }),
-      );
-    }
-    this.tracer.flush();
-    const snap = await captureSnapshot(this.control, options, this.bridge, this.snapshotTracker);
-    this.lastUrl = snap.url;
-    return this.recordedSnapshot(snap);
-  }
-
-  /** Native JS dialogs the control auto-answered (alert/confirm/prompt/beforeunload), oldest first. */
-  dialogs(): Contracts.JavaScriptDialogEvent[] {
-    return redactSecrets(this.control.dialogEvents?.() ?? [], this.secretVault);
-  }
-
-  /** Sets how later JS dialogs are answered (`dismiss` default; one-shot `once` reverts after the next action). */
-  setDialogPolicy(
-    policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
-  ): Promise<void> {
-    return this.withTurn(async () => {
-      if (!this.control.setDialogPolicy) throw new Error("Dialog policy needs a CDP-backed browser control");
-      this.control.setDialogPolicy(toDialogPolicy(policy));
-      this.#hasOneShotDialog = typeof policy === "object" && policy.accept && policy.once === true;
-    });
-  }
-
-  /** Forgets an "accept the next dialog" that no action has used up. */
-  async dropOneShotDialog(): Promise<void> {
-    if (this.#hasOneShotDialog) await this.withTurn(async () => this.#forgetOneShotDialog());
-  }
-
-  #forgetOneShotDialog(): void {
-    if (this.#hasOneShotDialog) this.control.setDialogPolicy?.("dismiss");
-    this.#hasOneShotDialog = false;
-  }
-
-  /** Attaches dialogs answered after `before` so an action never swallows or misattributes one. */
-  private withDialogs<R extends { dialogs?: Contracts.JavaScriptDialogEvent[] }>(
-    receipt: R,
-    before: readonly Contracts.JavaScriptDialogEvent[],
-  ): R {
-    const after = this.dialogs();
-    const same = (a: Contracts.JavaScriptDialogEvent, b: Contracts.JavaScriptDialogEvent | undefined) =>
-      b !== undefined &&
-      a.timestampMs === b.timestampMs &&
-      a.type === b.type &&
-      a.message === b.message &&
-      a.handledAction === b.handledAction;
-    let overlap = Math.min(before.length, after.length);
-    while (overlap > 0 && !before.slice(before.length - overlap).every((e, i) => same(e, after[i]))) {
-      overlap -= 1;
-    }
-    const fired = after.slice(overlap);
-    if (fired.length > 0) receipt.dialogs = fired;
-    return receipt;
-  }
-
-  private recordedSnapshot(snap: Contracts.PageSnapshot): Contracts.PageSnapshot {
-    const redacted = this.redactSnapshot(snap);
-    this.latestSnapshot = redacted;
-    this.tracer.saw(redacted);
-    return redacted;
-  }
-
-  /** Field values filled from a secret (any input type) must never reach the caller in plaintext. */
-  private redactSnapshot(snap: Contracts.PageSnapshot): Contracts.PageSnapshot {
-    if (!this.secretVault || this.secretVault.size === 0) return snap;
-    const { find: _find, findAll: _findAll, ...data } = snap;
-    return attachSnapshotHelpers(redactSecrets(data, this.secretVault));
-  }
-
-  private async captureReadOnlyWatchSnapshot(
-    tracker: SnapshotTracker,
-    options: Contracts.SnapshotOptions,
-  ): Promise<Contracts.PageSnapshot> {
-    return this.redactSnapshot(
-      await captureSnapshot(this.control, options, this.bridge, tracker, { readOnlyRefs: true }),
-    );
-  }
-
-  /** Latest watch cursor for the given watch filter (0 before the first observation). */
-  watchCursor(args?: Contracts.WatchCatalogInput): number {
-    return this.watchJournal.currentCursor(args);
-  }
-
-  /** Page changes since a cursor. */
-  watchPoll(args?: Contracts.WatchCatalogInput): Promise<Contracts.WatchCatalogResult> {
-    return this.watchJournal.poll(args);
-  }
-
-  /** Streams compact line diffs via the read-only watch journal without mutating owner snapshot state. */
-  watch(options?: Contracts.WatchOptions): AsyncGenerator<Contracts.WatchEvent, void, void> {
-    return streamWatch((args) => this.watchPoll(args), options);
-  }
-
-  /** `durable.beforeEffect` runs right before the step's first mutating input (see `ExecutorContext`). */
-  act(step: Contracts.ActionStep, options?: Contracts.ActOptions, durable?: Durable) {
-    return this.withActionTurn(async () => {
-      const claim = claimAutomation(this.writers, options?.expectedTurn);
-      if ("refusal" in claim) {
-        if (options?.throwOnRefusal) throw claim.refusal;
-        return refusedActReceipt(this.control, step, claim.refusal.reason, claim.refusal.message);
-      }
-      using ticket = claim.ticket;
-      throwIfAborted(options?.signal, "action_aborted");
-      await this.syncTabAmbientState();
-      this.tracer.flush();
-      const fused = this.fusedSnapshotSlot(options);
-      const dialogsBefore = this.dialogs();
-      const receipt = await Executor.executeAction(
-        this.control,
-        this.bridge,
-        this.capture,
-        step,
-        options,
-        this.createExecutorContext(fused, durable, ticket),
-      );
-      if (receipt.url) this.lastUrl = receipt.url;
-      const liveStatus = this.control.getLastMainDocumentStatus?.();
-      if (liveStatus !== undefined) this.lastStatus = liveStatus;
-      this.tracer.acted(withExpect(step, options?.expect), receipt);
-      const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
-      if (snap) receipt.snapshot = snap;
-      return this.withDialogs(receipt, dialogsBefore);
-    });
-  }
-
-  run(
-    steps: readonly Contracts.ActionStep[],
-    options?: Contracts.BatchRunOptions,
-  ): Promise<Contracts.BatchActionReceipt> {
-    return this.withActionTurn(async () => {
-      const claim = claimAutomation(this.writers, options?.expectedTurn);
-      if ("refusal" in claim) {
-        if (options?.throwOnRefusal) throw claim.refusal;
-        return refusedBatchReceipt(this.control, claim.refusal.reason, claim.refusal.message);
-      }
-      using ticket = claim.ticket;
-      throwIfAborted(options?.signal, "batch_aborted");
-      await this.syncTabAmbientState();
-      this.tracer.flush();
-      const fused = this.fusedSnapshotSlot(options);
-      const dialogsBefore = this.dialogs();
-      const onBatchStep = (step: Contracts.ActionStep, done: Contracts.StepReceipt) => {
-        this.lastUrl = done.url || this.lastUrl;
-        const { effect = done.ok ? "confirmed" : "refused", evidence = {} } = done;
-        this.tracer.acted(step, { effect, evidence, url: this.lastUrl });
-        this.tracer.flush();
-      };
-      const receipt = await Executor.executeBatch(this.control, this.bridge, this.capture, steps, options, {
-        ...this.createExecutorContext(fused, undefined, ticket),
-        onBatchStep: this.tracer.active && onBatchStep,
-      });
-      if (receipt.url) this.lastUrl = receipt.url;
-      const liveStatus = this.control.getLastMainDocumentStatus?.();
-      if (liveStatus !== undefined) this.lastStatus = liveStatus;
-      else if (receipt.httpStatus !== undefined) this.lastStatus = receipt.httpStatus;
-      const snap = await this.returnedSnapshot(options, receipt.outcome, fused);
-      if (snap) receipt.snapshot = snap;
-      return this.withDialogs(receipt, dialogsBefore);
-    });
-  }
-
-  /** Lets the last step's settle eval walk the owner snapshot `returnSnapshot` asks for. */
-  private fusedSnapshotSlot(
-    options: Contracts.ActOptions | Contracts.BatchRunOptions | undefined,
-  ): FusedSnapshotSlot | undefined {
-    if (options?.returnSnapshot !== "diff" && options?.returnSnapshot !== "full") return undefined;
-    if (this.control.role === "observer" || this.control.capability === "read") return undefined;
-    const snapOptions = returnSnapshotOptions(options);
-    if (snapOptions.budgetTokens !== undefined) {
-      try {
-        assertSnapshotBudget(snapOptions.budgetTokens);
-      } catch {
-        return undefined;
-      }
-    }
-    const snapshotId = this.snapshotTracker.latestSnapshotId + 1;
-    return { snapshotId, expression: buildSnapshotExpression(snapOptions, { refs: "owner", snapshotId }) };
-  }
-
-  private async returnedSnapshot(
-    options: Contracts.ActOptions | Contracts.BatchRunOptions | undefined,
-    outcome: Contracts.TerminalOutcome,
-    fused: FusedSnapshotSlot | undefined,
-  ): Promise<Contracts.PageSnapshot | undefined> {
-    if (options?.returnSnapshot !== "diff" && options?.returnSnapshot !== "full") return undefined;
-    const inSync = fused?.attempted && fused.snapshotId === this.snapshotTracker.latestSnapshotId + 1;
-    if (this.closed || options.signal?.aborted || outcome === "action_unknown_after_dispatch") {
-      // The page's ref table may already carry the fused id; keep the tracker from reusing it.
-      if (inSync) this.snapshotTracker.nextSnapshotId();
-      return undefined;
-    }
-    const snapOptions = {
-      ...returnSnapshotOptions(options),
-      ...(options.signal ? { signal: options.signal } : {}),
-    };
-    if (inSync && fused.result) {
-      const snap = await captureSnapshot(
-        this.control,
-        snapOptions,
-        this.bridge,
-        this.snapshotTracker,
-        {},
-        fused.result,
-      ).catch(() => undefined);
-      if (snap) {
-        this.lastUrl = snap.url;
-        return this.recordedSnapshot(snap);
-      }
-    }
-    // A retake reuses the fused id (the tracker never advanced), so ids stay gap-free.
-    return this.takeSnapshot(snapOptions).catch(() => undefined);
-  }
-
-  async script<T = unknown>(
-    code: string,
-    options?: Contracts.ScriptOptions,
-  ): Promise<Contracts.ScriptResult<T>> {
-    return executeSandboxedScript<T>(this, code, {
-      ...options,
-      capability: this.control.capability,
-    });
-  }
-
-  /** API exchanges after a cursor, and where the next look starts. */
-  apiExchangesSince(cursor: number): ExchangeSlice {
-    return this.capture.getApiExchangesSince(cursor);
-  }
-
   apiExchanges(): Contracts.CapturedApiExchange[] {
-    return redactSecrets(this.capture.getApiExchanges(), this.secretVault);
+    return this.#traffic.exchangesSince().exchanges;
+  }
+  receipts(): Contracts.NetworkReceipt[] {
+    return this.control.networkReceipts();
+  }
+  egressMeteringStats(): Contracts.EgressMeteringStats {
+    return this.control.egressMeteringStats();
+  }
+  async #sourceUrl(): Promise<string> {
+    return this.#url || ((await this.control.location().catch(ignored("session: url")))?.url ?? "");
+  }
+  async exportApiSpec(): Promise<Contracts.ExportedApiSpec> {
+    await this.#traffic.settleReads(400);
+    const spec = exportApiSpec(this.apiExchanges(), await this.#sourceUrl(), [...this.#traffic.left]);
+    return redactSecrets(spec, this.#vault);
   }
 
-  async exportApiSpec(): Promise<Contracts.ExportedApiSpec> {
-    await this.capture.flushPendingBodies(400);
-    const sourceUrl = await this.sourceUrl();
-    return redactSecrets(
-      exportApiSpec(this.capture.getApiExchanges(), sourceUrl, this.capture.getRedactedFields()),
-      this.secretVault,
+  async prepareReceiptEvidence({
+    settleTimeoutMs = 2_000,
+    includeRecording,
+  }: Contracts.ReceiptPrepareOptions = {}): Promise<Contracts.PreparedReceiptEvidence> {
+    await this.#traffic.settleCalls(settleTimeoutMs);
+    const { leaseId, generation, principalId, readiness } = this.control.options;
+    const trace = this.control.flightTrace();
+    const open = this.#traffic.openCalls();
+    // An answer that never came to an end proves nothing either.
+    const cut = open.flatMap(({ request, url }) =>
+      request.answer
+        ? {
+            ...{ method: request.method, url, resourceType: request.type, status: request.answer.status },
+            ...{ allowed: false, blockedReason: "response_incomplete", bytesReceived: 0 },
+          }
+        : [],
     );
+    const pendingApiRequests = open
+      .filter(({ request }) => !request.answer)
+      .map(({ request, url }) => ({ method: request.method, url }));
+    const recording = includeRecording ? this.#recorder.manifest() : undefined;
+    return prepareReceiptEvidence({
+      ...{ leaseId, generation, principalId, sourceUrl: await this.#sourceUrl() },
+      engineVersion: readiness.engineVersion,
+      engineDigest: readiness.engineDigest ?? "unknown",
+      documentStatus: this.control.documentStatus,
+      traceOutcome: trace.terminalOutcome,
+      networkReceipts: redactSecrets([...trace.network, ...cut], this.#vault),
+      apiExchanges: this.apiExchanges(),
+      pendingApiRequests: redactSecrets(pendingApiRequests, this.#vault),
+      redactedFields: [...this.#traffic.left],
+      recording: recording?.recordingId ? recording : undefined,
+    });
+  }
+
+  async issueSignedReceipt(options: IssueReceiptOptions): Promise<Contracts.SignedEvidenceReceipt> {
+    return signPreparedReceiptEvidence(await this.prepareReceiptEvidence(options), options);
+  }
+
+  async screenshot(): Promise<Uint8Array> {
+    return this.control.screenshot();
+  }
+  pdf(options?: Contracts.PdfOptions): Promise<Contracts.PdfResult> {
+    return this.control.printPdf(options);
+  }
+
+  // What it keeps
+
+  /** The `Cookie` header the browser would send to `url`. */
+  async cookieHeader(url: string): Promise<string | undefined> {
+    const { cookies } = await this.control.send<{ cookies: Contracts.SessionCookieState[] }>(
+      "Network.getCookies",
+      { urls: [url] },
+    );
+    return cookies.map(({ name, value }) => `${name}=${value}`).join("; ") || undefined;
+  }
+  captureProfileData(allowedOrigins?: readonly string[]): ReturnType<typeof captureProfile> {
+    return captureProfile(this.control, allowedOrigins);
+  }
+  async restoreProfileData(
+    data: Contracts.ProfileBundleData,
+    allowedOrigins?: readonly string[],
+  ): Promise<void> {
+    using _turn = this.writers.enter(AUTOMATION);
+    await restoreProfile(this.control, data, allowedOrigins);
+  }
+
+  get downloadDirectory(): string | null {
+    return this.#traffic.downloads.dir;
+  }
+  enableDownloads(): Promise<string | null> {
+    return this.#traffic.downloads.enable(this.control);
+  }
+  async waitForDownload(timeoutMs = 10_000): Promise<Contracts.DownloadReceipt> {
+    await this.enableDownloads();
+    return this.#traffic.downloads.wait(timeoutMs);
+  }
+  downloads(): Contracts.DownloadReceipt[] {
+    return this.#traffic.downloads.receipts();
+  }
+  /** Every file in the download folder, with its SHA-256. Downloads of the same name stay apart. */
+  listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
+    return SessionFiles.listDownloads(this.#traffic.downloads);
+  }
+  /** A download's bytes or, with `destPath`, where they were written to. */
+  downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
+    return SessionFiles.readDownload(this.#traffic.downloads, filename, destPath);
+  }
+  /** Where a downloaded file is on this machine. */
+  resolveDownload(filename: string): Contracts.ResolvedDownload {
+    return SessionFiles.resolveDownload(this.#traffic.downloads, filename);
+  }
+  /** Puts a file where `upload` steps may read it. */
+  async uploadFile(
+    filename: string,
+    source: SessionFiles.UploadSource,
+    maxBytes?: number,
+  ): Promise<Contracts.LeaseUploadReceipt> {
+    this.control.assertOpen("uploadFile");
+    return SessionFiles.stageUpload((await this.enableDownloads()) ?? "", filename, source, maxBytes);
+  }
+  listUploads(): ReturnType<typeof SessionFiles.listUploads> {
+    return SessionFiles.listUploads(this.downloadDirectory);
   }
 }

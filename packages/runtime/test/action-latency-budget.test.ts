@@ -19,10 +19,10 @@ const PAGE = `<!doctype html><html><head><title>Budget</title></head><body>
 
 const realSend = QuietCdpClient.prototype.send;
 let recording: { sessionId: string; methods: string[] } | null = null;
-QuietCdpClient.prototype.send = function (this: QuietCdpClient, method, params, sessionIdOrOptions, options) {
-  const sid = typeof sessionIdOrOptions === "string" ? sessionIdOrOptions : sessionIdOrOptions?.sessionId;
-  if (recording && sid === recording.sessionId) recording.methods.push(method);
-  return realSend.call(this, method, params, sessionIdOrOptions, options);
+QuietCdpClient.prototype.send = function (this: QuietCdpClient, method: string, params, to) {
+  const sessionId = typeof to === "string" ? to : to?.sessionId;
+  if (recording && sessionId === recording.sessionId) recording.methods.push(method);
+  return realSend.call(this, method, params, to);
 } as typeof realSend;
 
 describe("act() CDP command budget", () => {

@@ -198,22 +198,8 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
   }
 
   revokeControlToken(leaseId: string, tokenIdOrHash: string): boolean {
-    const revoked = this.tokens.revokeToken(leaseId, tokenIdOrHash);
-    const record = this.leases.get(leaseId);
-    if (!revoked || !record) return revoked;
-    const matches = (control: QuietBrowserControl) =>
-      control.tokenId === tokenIdOrHash || control.tokenHash === tokenIdOrHash;
-    if (record.ownerControl && matches(record.ownerControl)) {
-      void record.ownerControl.close();
-      record.ownerControl = undefined;
-    }
-    for (const observer of record.observerControls) {
-      if (matches(observer)) {
-        void observer.close();
-        record.observerControls.delete(observer);
-      }
-    }
-    return revoked;
+    // A control whose token is gone refuses everything from now on.
+    return this.tokens.revokeToken(leaseId, tokenIdOrHash);
   }
 
   /**
@@ -268,10 +254,7 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
         leaseId: lease.leaseId,
         principalId: lease.principalId,
         generation: lease.generation,
-        capability,
-        role: verified.role,
-        tokenId: verified.tokenId,
-        tokenHash: verified.tokenHash,
+        capability: isOwner ? capability : "read",
         deadlineMs: record.spec.deadlineMs,
         egressPolicy: record.spec.egressPolicy,
         readiness,
@@ -426,8 +409,6 @@ export class LeaseCustody<R extends LeaseCapacity.LeaseRecordBase> {
   }
 
   private fenceAuthority(leaseId: string, record: R, generation: number): void {
-    record.workerAutoAttachOff?.();
-    record.workerAutoAttachOff = undefined;
     this.tokens.revokeLease(leaseId);
     record.machine.revoke(generation);
     record.ownerAttaching = false;

@@ -42,25 +42,25 @@ const framesSince = (mark: number) =>
     .slice(mark)
     .filter((l) => !CUSTODY.test(l));
 
-type Handle = Parameters<Parameters<typeof withLease>[0]>[0]["handle"];
+type Control = Parameters<Parameters<typeof withLease>[0]>[0]["control"];
 type Fence = "stop" | "revoke";
 
 async function withDriver(
   run: (ctx: {
-    handle: Handle;
+    control: Control;
     send: Awaited<ReturnType<typeof connect>>["ask"];
     closed: Promise<number>;
   }) => Promise<void>,
 ): Promise<void> {
   writeFileSync(tracePath, "");
   await withLease(
-    async ({ handle, endpoint }) => {
+    async ({ control, endpoint }) => {
       // Finds the lease's browser context first, so that looking it up is not taken for the first frame of a
       // fenced command.
-      await handle.listTabs();
+      await control.listTabs();
       const { wsUrl, token } = await endpoint("owner");
       const driver = await connect(wsUrl, token);
-      await run({ handle, send: driver.ask, closed: driver.closed });
+      await run({ control, send: driver.ask, closed: driver.closed });
       driver.close();
     },
     [origin],
@@ -68,42 +68,40 @@ async function withDriver(
 }
 
 /** Fences the driver at its current interval; returns the trace length at the moment the fence returned. */
-function fenceNow(handle: Handle, how: Fence): number {
-  const writerId = handle.writers.interval?.writer.id;
+function fenceNow(control: Control, how: Fence): number {
+  const writerId = control.writers.interval?.writer.id;
   if (!writerId) throw new Error("driver holds no interval");
-  if (how === "stop") handle.writers.stop();
-  else handle.writers.revoke(writerId);
+  if (how === "stop") control.writers.stop();
+  else control.writers.revoke(writerId);
   return traceLines().length;
 }
 
-const pageTargets = async (handle: Handle) => {
-  const { targetInfos } = await handle.dispatchGuardedCdp<{ targetInfos: Array<Record<string, unknown>> }>(
+const pageTargets = async (control: Control) => {
+  const all = await control.send<{ targetInfos: { type: string; targetId: string }[] }>(
     "Target.getTargets",
     undefined,
-    { scope: "browser" },
+    {
+      isForBrowser: true,
+    },
   );
-  return targetInfos.filter((t) => t.type === "page").map((t) => String(t.targetId));
+  return all.targetInfos.filter(({ type }) => type === "page").map(({ targetId }) => targetId);
 };
 
 for (const how of ["stop", "revoke"] as const) {
   test(`createTarget(url): ${how} between its inner round trips sends nothing more to Chrome`, async () => {
     buys = 0;
-    await withDriver(async ({ handle, send, closed }) => {
-      const orig = handle.dispatchGuardedCdp.bind(handle);
+    await withDriver(async ({ control, send, closed }) => {
+      const { cdp } = control;
+      const orig = cdp.send.bind(cdp);
       const refused: string[] = [];
-      let mark = -1;
-      (handle as { dispatchGuardedCdp: Handle["dispatchGuardedCdp"] }).dispatchGuardedCdp = ((
-        method: string,
-        params?: Record<string, unknown>,
-        options?: Parameters<Handle["dispatchGuardedCdp"]>[2],
-      ) => {
-        if (method === "Target.getTargetInfo" && mark < 0 && handle.writers.interval) {
-          mark = fenceNow(handle, how);
-        }
-        const sent = orig(method, params, options);
+      let [isCreated, mark] = [false, -1];
+      cdp.send = ((method: string, params?: object, to?: string) => {
+        if (isCreated && mark < 0) mark = fenceNow(control, how);
+        isCreated ||= method === "Target.createTarget";
+        const sent = orig(method, params, to);
         if (mark >= 0) sent.catch((e: { reason?: string }) => refused.push(`${method}:${e.reason}`));
         return sent;
-      }) as Handle["dispatchGuardedCdp"];
+      }) as typeof cdp.send;
       void send("Target.createTarget", { url: `${origin}/buy?qty=1` });
       expect(await closed).toBe(4403);
       await Bun.sleep(1500);
@@ -117,17 +115,17 @@ for (const how of ["stop", "revoke"] as const) {
 }
 
 test("closeTarget: stop after the gate check and before the close keeps the tab open", async () => {
-  await withDriver(async ({ handle, send, closed }) => {
+  await withDriver(async ({ control, send, closed }) => {
     const created = (await send("Target.createTarget", { url: "about:blank" })).result as {
       targetId: string;
     };
-    const before = await pageTargets(handle);
+    const before = await pageTargets(control);
     expect(before).toContain(created.targetId);
-    const orig = handle.closeTab.bind(handle);
+    const orig = control.closeTab.bind(control);
     let mark = -1;
     let refusal = "";
-    handle.closeTab = (targetId: string) => {
-      mark = fenceNow(handle, "stop");
+    control.closeTab = (targetId: string) => {
+      mark = fenceNow(control, "stop");
       const sent = orig(targetId);
       sent.catch((e: { reason?: string }) => {
         refusal = String(e.reason);
@@ -140,22 +138,22 @@ test("closeTarget: stop after the gate check and before the close keeps the tab 
     expect(mark).toBeGreaterThanOrEqual(0);
     expect(framesSince(mark)).toEqual([]);
     expect(refusal).toBe("controller_busy");
-    expect(await pageTargets(handle)).toEqual(before);
+    expect(await pageTargets(control)).toEqual(before);
   });
 }, 90_000);
 
 test("activateTarget: stop after the gate check and before the switch leaves the active tab unchanged", async () => {
-  await withDriver(async ({ handle, send, closed }) => {
-    const first = handle.sessionId;
+  await withDriver(async ({ control, send, closed }) => {
+    const first = control.sessionId;
     const created = (await send("Target.createTarget", { url: "about:blank", background: true })).result as {
       targetId: string;
     };
-    expect(handle.sessionId).toBe(first);
-    const orig = handle.switchTab.bind(handle);
+    expect(control.sessionId).toBe(first);
+    const orig = control.switchTab.bind(control);
     let mark = -1;
     let refusal = "";
-    handle.switchTab = (targetId: string) => {
-      mark = fenceNow(handle, "stop");
+    control.switchTab = (targetId: string) => {
+      mark = fenceNow(control, "stop");
       const sent = orig(targetId);
       sent.catch((e: { reason?: string }) => {
         refusal = String(e.reason);
@@ -168,6 +166,6 @@ test("activateTarget: stop after the gate check and before the switch leaves the
     expect(mark).toBeGreaterThanOrEqual(0);
     expect(framesSince(mark)).toEqual([]);
     expect(refusal).toBe("controller_busy");
-    expect(handle.sessionId).toBe(first);
+    expect(control.sessionId).toBe(first);
   });
 }, 90_000);

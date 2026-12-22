@@ -3,14 +3,10 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
-import {
-  type GraduatedReadPlan,
-  type HostBackend,
-  HTTP_V1_ROUTES,
-  sealGraduatedReadPlan,
-} from "@belljar/contracts";
+import { type GraduatedReadPlan, HTTP_V1_ROUTES, sealGraduatedReadPlan } from "@belljar/contracts";
 import { executeGraduatedRead } from "@belljar/runtime";
 import { type DaemonServer, startDaemon } from "../src/index.ts";
+import { FakeBrowsers } from "./harness.ts";
 
 const KEY_A = "belljar_sk_graduated_tenant_a_0123456789";
 const KEY_B = "belljar_sk_graduated_tenant_b_0123456789";
@@ -32,39 +28,9 @@ let mode: "ok" | "drift" = "ok";
 let upstreamRequests = 0;
 let fixture: http.Server;
 let upstream = "";
-let acquireCalls = 0;
+const browsers = new FakeBrowsers();
 let daemon: DaemonServer;
 let strictDaemon: DaemonServer;
-
-/** A backend that refuses to open a browser: any lease attempt is a test failure. */
-function noBrowserBackend(nodeId: string): HostBackend {
-  const refuse = async (): Promise<never> => {
-    acquireCalls++;
-    throw new Error("graduated reads must not open a browser lease");
-  };
-  return {
-    provider: { acquire: refuse, ready: refuse, openControl: refuse, end: refuse },
-    status: () => undefined,
-    capacity: () => ({
-      nodeId,
-      bootId: `boot-${nodeId}`,
-      sampledAtMs: Date.now(),
-      state: "accepting",
-      engineDigest: "sha256:test",
-      isolation: "process_single_use",
-      renderModes: ["headless-new"],
-      warmSlots: 0,
-      activeSlots: 0,
-      maxActiveSlots: 2,
-      freeMemoryMiB: 4096,
-      freeCores: 4,
-      coldCost: { memoryMiB: 256, cores: 0.5 },
-      warmPromotionCost: { memoryMiB: 64, cores: 0.25 },
-    }),
-    stopRefill: () => undefined,
-    close: async () => undefined,
-  };
-}
 
 function planFor(origin: string, planId = "f1_search"): GraduatedReadPlan {
   return sealGraduatedReadPlan({
@@ -122,8 +88,8 @@ beforeAll(async () => {
   await once(fixture, "listening");
   upstream = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
   const common = { hostname: "127.0.0.1", port: 0, apiKeys: API_KEYS };
-  daemon = startDaemon({ ...common, backend: noBrowserBackend("gr-1"), allowLoopbackGraduatedReads: true });
-  strictDaemon = startDaemon({ ...common, backend: noBrowserBackend("gr-strict") });
+  daemon = startDaemon({ ...common, backend: browsers.backend, allowLoopbackGraduatedReads: true });
+  strictDaemon = startDaemon({ ...common, backend: browsers.backend });
 });
 
 afterAll(async () => {
@@ -151,7 +117,7 @@ describe("daemon pre-lease graduated reads over HTTP v1", () => {
 
     expect(daemon.manager.active.length).toBe(0);
     expect(daemon.manager.capacity().activeSlots).toBe(0);
-    expect(acquireCalls).toBe(0);
+    expect(browsers.calls.acquire).toBe(0);
 
     const list = await call(daemon.origin, "GET", HTTP_V1_ROUTES.graduatedReads, KEY_A);
     expect(list.status).toBe(200);

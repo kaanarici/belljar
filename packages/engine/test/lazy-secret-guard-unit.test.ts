@@ -1,276 +1,196 @@
 // SPDX-License-Identifier: Apache-2.0
+// Pages are watched for secrets only once there is one, and then nothing reaches a page before it is.
 import { describe, expect, test } from "bun:test";
-import { type CdpTransport, QuietCdpClient } from "../src/cdp.ts";
-import { getGuardedControlBridge, QuietBrowserControl } from "../src/control.ts";
 import { SecretVault } from "../src/egress.ts";
-import { BROWSER_WORKER_AUTO_ATTACH, REQUEST_HOOK_PATTERNS } from "../src/target-policy.ts";
+import { FakeChrome, tick } from "./fake-chrome.ts";
 
-type Sent = { id: number; method: string; params?: Record<string, unknown>; sessionId?: string };
-type AttachOptions = Parameters<typeof QuietBrowserControl.attach>[0];
+const SCOPE = { allowedOrigins: ["https://login.example.org"] };
+const register = (vault: SecretVault, name = "PASSWORD", value = "hunter2-secret") =>
+  vault.register(name, value, SCOPE);
 
-const SID = "sess-A";
-const SECRET_OPTIONS = { allowedOrigins: ["https://login.example.org"] };
-const flush = async (rounds = 5) => {
-  for (let i = 0; i < rounds; i++) await new Promise((resolve) => setTimeout(resolve, 0));
-};
-
-/** A real QuietBrowserControl over a scripted CDP transport (no Chrome); `hold` delays a method's replies. */
-async function fakeControl(
-  options: { vault?: SecretVault; readOnly?: boolean; stripResourceTypes?: Array<"image" | "font"> } = {},
-) {
-  const sent: Sent[] = [];
-  const holding = new Set<string>();
-  const held: Array<() => void> = [];
-  let deliver: ((raw: string) => void) | undefined;
-  const reply = (msg: Sent): Record<string, unknown> => {
-    switch (msg.method) {
-      case "Page.getFrameTree":
-        return { frameTree: { frame: { id: `frame-${msg.sessionId}` } } };
-      case "Page.createIsolatedWorld":
-        return { executionContextId: 7 };
-      case "Runtime.evaluate":
-        return { result: { value: 42 } };
-      default:
-        return {};
-    }
-  };
-  const transport: CdpTransport = {
-    send(raw: string) {
-      const msg = JSON.parse(raw) as Sent;
-      sent.push(msg);
-      const respond = () => deliver?.(JSON.stringify({ id: msg.id, result: reply(msg) }));
-      if (holding.has(msg.method)) held.push(respond);
-      else queueMicrotask(respond);
-    },
-    onMessage(handler) {
-      deliver = handler;
-    },
-    onClose() {},
-    close() {},
-  };
-  const control = await QuietBrowserControl.attach({
-    leaseId: "lease-lazy-secret",
-    principalId: "p",
-    generation: 1,
-    capability: "full",
-    role: "owner",
-    deadlineMs: Date.now() + 60_000,
-    cdp: new QuietCdpClient(transport),
-    sessionId: SID,
-    broker: { getReceipts: () => [], hasUpstreamProxy: false } as unknown as AttachOptions["broker"],
-    egressPolicy: {
-      allowPublicInternet: true,
-      followOffsiteRedirects: true,
-      ...(options.readOnly ? { readOnly: true } : {}),
-      ...(options.stripResourceTypes ? { stripResourceTypes: options.stripResourceTypes } : {}),
-    },
-    readiness: { engineVersion: "test" } as AttachOptions["readiness"],
-    assertActive: () => {},
-    ...(options.vault ? { secretVault: options.vault } : {}),
+async function lease({
+  vault = new SecretVault(),
+  answers = {},
+  ...policy
+}: {
+  vault?: SecretVault;
+  answers?: object;
+  readOnly?: boolean;
+  stripResourceTypes?: ["image"];
+} = {}) {
+  const chrome = new FakeChrome({ ...answers });
+  chrome.page = () => 42;
+  const control = await chrome.control({
+    secretVault: vault,
+    egressPolicy: { allowPublicInternet: true, followOffsiteRedirects: true, ...policy },
   });
-  const bridge = getGuardedControlBridge(control);
-  if (!bridge) throw new Error("no bridge");
-  const of = (method: string) => sent.filter((m) => m.method === method);
+  await tick();
   return {
-    control,
-    bridge,
-    sent,
-    of,
-    hold: (method: string) => holding.add(method),
-    release: async () => {
-      holding.clear();
-      for (const respond of held.splice(0)) respond();
-      await flush();
+    ...{ chrome, control, vault },
+    /** Sessions told to pause every request, once for each time they were told. */
+    paused: () =>
+      chrome
+        .of("Fetch.enable")
+        .filter(({ params }) => JSON.stringify(params).includes('"http://*"'))
+        .map(({ sessionId }) => sessionId),
+    withoutSockets: () =>
+      chrome.of("Network.emulateNetworkConditionsByRule").map(({ sessionId }) => sessionId),
+    /** The browser itself holds the workers no tab holds. */
+    holdsWorkers: () =>
+      chrome
+        .of("Target.setAutoAttach")
+        .some(({ params, sessionId }) => !sessionId && JSON.stringify(params).includes("shared_worker")),
+    async frame(sessionId: string, targetId: string) {
+      const targetInfo = { type: "iframe", targetId, url: "" };
+      chrome.say("Target.attachedToTarget", { sessionId, targetInfo }, "sess-A");
+      await tick();
+      await tick();
     },
-    emit: (method: string, params: Record<string, unknown>, sessionId?: string) =>
-      deliver?.(JSON.stringify({ method, params, sessionId })),
-    requestStageEnables: () =>
-      of("Fetch.enable").filter((m) =>
-        REQUEST_HOOK_PATTERNS.every((p) => JSON.stringify(m.params?.patterns).includes(p.urlPattern)),
-      ),
-    socketRules: () => of("Network.emulateNetworkConditionsByRule"),
-    browserWorkerAttach: () =>
-      of("Target.setAutoAttach").filter(
-        (m) =>
-          m.sessionId === undefined &&
-          JSON.stringify(m.params) === JSON.stringify(BROWSER_WORKER_AUTO_ATTACH),
-      ),
   };
 }
 
-const vaultWithSecret = () => {
+describe("a session without secrets", () => {
+  test("pauses nothing, and may stop Chrome's reports", async () => {
+    const { chrome, control, paused, withoutSockets, holdsWorkers } = await lease();
+    expect([paused(), withoutSockets(), holdsWorkers()]).toEqual([[], [], false]);
+    await control.send("Network.disable");
+    expect(chrome.of("Network.disable").map(({ sessionId }) => sessionId)).toEqual(["sess-A"]);
+  });
+
+  test("still leaves out the resource types nobody wants, in frames too", async () => {
+    const { chrome, withoutSockets, frame } = await lease({ stripResourceTypes: ["image"] });
+    await frame("child-1", "frame-1");
+    expect(chrome.of("Fetch.enable").map(({ sessionId }) => sessionId)).toEqual(["sess-A", "child-1"]);
+    expect(withoutSockets()).toEqual([]);
+  });
+});
+
+for (const [name, options] of [
+  ["a secret from the start", () => ({ vault: withSecret() })],
+  ["read-only access and no secret", () => ({ readOnly: true })],
+] as const)
+  test(`${name}: every request pauses, no socket opens, workers are held, and the reports stay on`, async () => {
+    const { chrome, control, paused, withoutSockets, holdsWorkers } = await lease(options());
+    expect(paused()).toEqual(["sess-A"]);
+    expect(withoutSockets()).toEqual(["sess-A"]);
+    expect(holdsWorkers()).toBe(true);
+    await control.send("Network.disable");
+    expect(chrome.of("Network.disable")).toEqual([]);
+  });
+function withSecret() {
   const vault = new SecretVault();
-  vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
+  register(vault);
   return vault;
-};
+}
 
-describe("SecretVault.onRegister", () => {
-  test("fires after each register and unsubscribes idempotently", () => {
-    const vault = new SecretVault();
-    const seen: number[] = [];
-    const off = vault.onRegister(() => seen.push(vault.size));
-    vault.register("A", "value-aaaaaa", SECRET_OPTIONS);
-    expect(seen).toEqual([1]);
-    off();
-    off();
-    vault.register("B", "value-bbbbbb", SECRET_OPTIONS);
-    expect(seen).toEqual([1]);
-    expect(vault.size).toBe(2);
-  });
-});
+describe("a secret that comes later", () => {
+  test("no command and no code reaches a page before every page and frame is watched", async () => {
+    const { chrome, control, vault, paused, withoutSockets, holdsWorkers, frame } = await lease();
+    await frame("child-1", "frame-1");
+    await control.send("Network.disable");
+    chrome.hold("Fetch.enable");
 
-describe("empty vault stays off the request path", () => {
-  test("attach arms no request-stage Fetch, socket rules, or browser worker auto-attach", async () => {
-    const t = await fakeControl({ vault: new SecretVault() });
-    expect(t.of("Fetch.enable")).toHaveLength(0);
-    expect(t.socketRules()).toHaveLength(0);
-    expect(t.browserWorkerAttach()).toHaveLength(0);
-    await t.bridge.dispatchGuardedCdp("Network.disable");
-    expect(t.of("Network.disable").map((m) => m.sessionId)).toEqual([SID]);
-  });
-});
+    register(vault);
+    const reloading = control.send("Page.reload");
+    const evaluating = control.evaluateIsolated<number>("40 + 2");
+    const inFrame = control.evaluateIsolated<number>("40 + 2", 1);
+    for (let i = 0; i < 5; i++) await tick();
+    expect(paused()).toEqual(["sess-A", "child-1"]);
+    expect(chrome.of("Page.reload")).toEqual([]);
+    expect(chrome.of("Runtime.evaluate")).toEqual([]);
 
-describe("pre-populated vault arms at attach", () => {
-  test("request-stage Fetch, socket rules, and worker auto-attach; Network.disable is held back", async () => {
-    const t = await fakeControl({ vault: vaultWithSecret() });
-    expect(t.requestStageEnables().map((m) => m.sessionId)).toEqual([SID]);
-    expect(t.socketRules().map((m) => m.sessionId)).toEqual([SID]);
-    expect(t.browserWorkerAttach()).toHaveLength(1);
-    await t.bridge.dispatchGuardedCdp("Network.disable");
-    expect(t.of("Network.disable")).toHaveLength(0);
-  });
-});
-
-describe("late vault.register() arms the live control", () => {
-  test("arms every session and holds guarded CDP and evaluateIsolated until Fetch.enable resolves", async () => {
-    const vault = new SecretVault();
-    const t = await fakeControl({ vault });
-    t.emit(
-      "Target.attachedToTarget",
-      { sessionId: "child-1", targetInfo: { type: "iframe", targetId: "frame-1", url: "" } },
-      SID,
-    );
-    await flush();
-    await t.bridge.dispatchGuardedCdp("Network.disable");
-    const enablesBefore = t.of("Network.enable").length;
-    t.hold("Fetch.enable");
-
-    vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
-    const reload = t.bridge.dispatchGuardedCdp("Page.reload");
-    const evaluated = t.control.evaluateIsolated<number>("40 + 2");
-    await flush();
-    expect(t.requestStageEnables().map((m) => m.sessionId)).toEqual([SID, "child-1"]);
-    expect(t.of("Page.reload")).toHaveLength(0);
-    expect(t.of("Runtime.evaluate")).toHaveLength(0);
-
-    await t.release();
-    await reload;
-    expect(await evaluated).toBe(42);
-    const index = (method: string) => t.sent.findIndex((m) => m.method === method);
-    const lastFetchEnable = t.sent.findLastIndex((m) => m.method === "Fetch.enable");
-    expect(index("Page.reload")).toBeGreaterThan(lastFetchEnable);
-    expect(index("Runtime.evaluate")).toBeGreaterThan(lastFetchEnable);
-    expect(t.of("Network.enable").length).toBeGreaterThan(enablesBefore);
-    expect(t.socketRules().map((m) => m.sessionId)).toEqual([SID, "child-1"]);
-    expect(t.browserWorkerAttach()).toHaveLength(1);
-
-    await t.bridge.dispatchGuardedCdp("Network.disable");
-    expect(t.of("Network.disable")).toHaveLength(1);
-  });
-
-  test("a second secret refreshes socket rules without re-enabling Fetch", async () => {
-    const vault = new SecretVault();
-    const t = await fakeControl({ vault });
-    vault.register("A", "value-aaaaaa", SECRET_OPTIONS);
-    await flush();
-    vault.register("B", "value-bbbbbb", { allowedOrigins: ["https://other.example.org"] });
-    await flush();
-    expect(t.requestStageEnables()).toHaveLength(1);
-    expect(t.browserWorkerAttach()).toHaveLength(1);
-    expect(t.socketRules()).toHaveLength(2);
-  });
-
-  test("a request hook set first keeps one copy of the request-stage patterns", async () => {
-    const vault = new SecretVault();
-    const t = await fakeControl({ vault });
-    await t.control.setRequestHook(async () => ({ kind: "continue" as const }));
-    vault.register("A", "value-aaaaaa", SECRET_OPTIONS);
-    await flush();
-    const patterns = t.of("Fetch.enable").at(-1)?.params?.patterns as Array<{ urlPattern?: string }>;
-    expect(patterns.filter((p) => p.urlPattern === "https://*")).toHaveLength(1);
-  });
-});
-
-describe("close() unsubscribes from the vault", () => {
-  test("a register after close sends nothing and does not throw", async () => {
-    const vault = new SecretVault();
-    const t = await fakeControl({ vault });
-    await t.control.close();
-    const before = t.sent.length;
-    expect(() => vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS)).not.toThrow();
-    await flush();
-    expect(t.sent.length).toBe(before);
-  });
-});
-
-describe("readOnly with an empty vault", () => {
-  test("still arms request-stage Fetch, socket rules, and worker auto-attach", async () => {
-    const t = await fakeControl({ vault: new SecretVault(), readOnly: true });
-    expect(t.requestStageEnables().map((m) => m.sessionId)).toEqual([SID]);
-    expect(t.socketRules().map((m) => m.sessionId)).toEqual([SID]);
-    expect(t.browserWorkerAttach()).toHaveLength(1);
-    await t.bridge.dispatchGuardedCdp("Network.disable");
-    expect(t.of("Network.disable")).toHaveLength(0);
-  });
-});
-
-describe("hostile review regressions (P1/P2)", () => {
-  test("evaluateIsolatedInFrame waits for late secret guard arming before evaluating", async () => {
-    const vault = new SecretVault();
-    const t = await fakeControl({ vault });
-    t.emit(
-      "Target.attachedToTarget",
-      { sessionId: "child-1", targetInfo: { type: "iframe", targetId: "frame-1", url: "" } },
-      SID,
-    );
-    await flush();
-    t.hold("Fetch.enable");
-    vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
-    const inFrame = t.control.evaluateIsolatedInFrame<number>(1, "40 + 2");
-    await flush();
-    expect(t.of("Runtime.evaluate")).toHaveLength(0);
-    await t.release();
+    await chrome.releaseAll("Fetch.enable");
+    await reloading;
+    expect(await evaluating).toBe(42);
     expect(await inFrame).toBe(42);
-    const evalIdx = t.sent.findIndex((m) => m.method === "Runtime.evaluate");
-    const lastFetch = t.sent.findLastIndex((m) => m.method === "Fetch.enable");
-    expect(evalIdx).toBeGreaterThan(lastFetch);
+    // Chrome reports requests again, and sockets are refused.
+    expect(chrome.of("Network.enable").length).toBeGreaterThan(1);
+    expect(withoutSockets()).toEqual(["sess-A", "child-1"]);
+    expect(holdsWorkers()).toBe(true);
   });
 
-  test("empty vault still forwards stripResourceTypes Fetch patterns to child iframes", async () => {
-    const vault = new SecretVault();
-    const t = await fakeControl({ vault, stripResourceTypes: ["image"] });
-    t.emit(
-      "Target.attachedToTarget",
-      { sessionId: "child-strip", targetInfo: { type: "iframe", targetId: "frame-strip", url: "" } },
-      SID,
-    );
-    await flush();
-    const childEnables = t.of("Fetch.enable").filter((m) => m.sessionId === "child-strip");
-    expect(childEnables).toHaveLength(1);
-    expect(t.socketRules()).toHaveLength(0);
+  test("a page that could not be told is told again before the next command, and until then gets none", async () => {
+    let isBroken = true;
+    const answers = {
+      "Fetch.enable": () => {
+        if (isBroken) throw new Error("not now");
+        return {};
+      },
+    };
+    const { chrome, control, vault } = await lease({ answers });
+    register(vault);
+    await expect(control.send("Page.reload")).rejects.toThrow("not now");
+    expect(chrome.of("Page.reload")).toEqual([]);
+    isBroken = false;
+    await control.send("Page.reload");
+    expect(chrome.of("Page.reload")).toHaveLength(1);
   });
 
-  test("Network.disable clears cached socketRules so re-registered secret re-sends rules", async () => {
-    const vault = new SecretVault();
-    const t = await fakeControl({ vault });
-    vault.register("S", "secret-123456", SECRET_OPTIONS);
-    await flush();
-    expect(t.socketRules()).toHaveLength(1);
-    vault.delete("S");
-    await t.bridge.dispatchGuardedCdp("Network.disable");
-    expect(t.of("Network.disable")).toHaveLength(1);
-    vault.register("S", "secret-123456", SECRET_OPTIONS);
-    await flush();
-    expect(t.socketRules()).toHaveLength(2);
+  test("another secret changes which sockets may open, and nothing else is sent twice", async () => {
+    const { vault, paused, withoutSockets } = await lease();
+    register(vault, "A", "value-aaaaaa");
+    await tick();
+    vault.register("B", "value-bbbbbb", { allowedOrigins: ["https://other.example.org"] });
+    await tick();
+    expect(paused()).toHaveLength(1);
+    expect(withoutSockets()).toHaveLength(2);
   });
+
+  test("a hook and a secret together pause each request once", async () => {
+    const { chrome, control, vault } = await lease();
+    await control.setRequestHook(async () => ({ kind: "continue" }));
+    register(vault);
+    await tick();
+    const { patterns } = chrome.of("Fetch.enable").at(-1)?.params ?? {};
+    expect(JSON.stringify(patterns).match(/"https:\/\/\*"/g)).toHaveLength(1);
+  });
+
+  test("sockets are refused again after the reports were off in between", async () => {
+    const { chrome, control, vault, withoutSockets } = await lease();
+    register(vault);
+    await control.guarded();
+    vault.delete("PASSWORD");
+    await control.targets.tell(control.targets.active);
+    await control.send("Network.disable");
+    expect(chrome.of("Network.disable")).toHaveLength(1);
+    register(vault);
+    await control.guarded();
+    expect(withoutSockets().length).toBeGreaterThan(1);
+    const rules = chrome.of("Network.emulateNetworkConditionsByRule").at(-1)?.params.matchedNetworkConditions;
+    expect(rules.length).toBeGreaterThan(0);
+  });
+
+  test("a frame that cannot be told stays paused", async () => {
+    const answers = {
+      "Fetch.enable": ({ sessionId }: { sessionId?: string }) => {
+        if (sessionId === "child-1") throw new Error("no");
+        return {};
+      },
+    };
+    const { chrome, frame } = await lease({ vault: withSecret(), answers });
+    await frame("child-1", "frame-1");
+    await frame("child-2", "frame-2");
+    const resumed = chrome.of("Runtime.runIfWaitingForDebugger").map(({ sessionId }) => sessionId);
+    expect(resumed).toEqual(["child-2"]);
+  });
+
+  test("a closed session sends nothing more", async () => {
+    const { chrome, control, vault } = await lease();
+    await control.close();
+    const before = chrome.asked.length;
+    register(vault);
+    await tick();
+    expect(chrome.asked.length).toBe(before);
+  });
+});
+
+test("whoever listens to a vault hears of every secret until they stop", () => {
+  const vault = new SecretVault();
+  const seen: number[] = [];
+  const off = vault.onRegister(() => seen.push(vault.size));
+  register(vault, "A", "value-aaaaaa");
+  off();
+  off();
+  register(vault, "B", "value-bbbbbb");
+  expect(seen).toEqual([1]);
 });

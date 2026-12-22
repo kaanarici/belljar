@@ -46,13 +46,8 @@ export const SINGLE_OWNER_PRIMITIVES: ReadonlyArray<{
   {
     label: "human input",
     methods: new Set(["Input.dispatchMouseEvent", "Input.dispatchKeyEvent"]),
-    owners: new Set([
-      "packages/engine/src/human-input.ts",
-      "packages/runtime/src/executor/ops.ts",
-      "packages/runtime/src/executor/humanize.ts",
-    ]),
-    repair:
-      "Dispatch input through @belljar/engine human-input (handoff) or the runtime executor ops/humanize owners.",
+    owners: new Set(["packages/engine/src/human-input.ts", "packages/runtime/src/executor/hand.ts"]),
+    repair: "Dispatch input through @belljar/engine human-input (handoff) or the runtime executor's Hand.",
   },
 ];
 

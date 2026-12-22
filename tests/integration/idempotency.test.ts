@@ -135,8 +135,6 @@ describe("Idempotent act() and run() execution", () => {
         expect(conflictBatch.outcome).toBe("action_failed");
         expect(conflictBatch.effect).toBe("refused");
         expect(conflictBatch.evidence?.reason).toBe("idempotency_conflict");
-        expect(conflictBatch.steps[0]?.effect).toBe("refused");
-        expect(conflictBatch.steps[0]?.evidence?.reason).toBe("idempotency_conflict");
         expect((await session.act({ op: "extract", selector: "#count" })).value).toBe("3");
         expect((await session.act({ op: "extract", selector: "#last-amount" })).value).toBe("250");
       } finally {

@@ -358,9 +358,8 @@ const secrets: Record<"register" | "list" | "remove", Route> = {
     const { managed, control: browser } = openToChange(call);
     const { principalId, leaseId, keyId: credentialId } = managed;
     // Nothing may be filled before the guards that stop a secret from leaving are in place.
-    const guards = browser as { ensureSecretGuardsArmed?: () => Promise<void> };
     const arm = () =>
-      guards.ensureSecretGuardsArmed?.().catch(() => {
+      browser.guarded().catch(() => {
         throw new HttpError(503, "service_unavailable", "secret_guards_unavailable", 250, {
           retryable: true,
         });

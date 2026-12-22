@@ -10,6 +10,7 @@ import {
 } from "@belljar/contracts";
 import { type BrowserSlot, BrowserSlots, type LocalLeaseProviderOptions } from "./browser-slots.ts";
 import type { ChromeBinaryInfo } from "./chrome-binary.ts";
+import type { QuietBrowserControl } from "./control.ts";
 import type { PinnedProxyHostMap } from "./egress/proxy.ts";
 import type { SecretVault } from "./egress.ts";
 import { capacityFromAdmission, refuseAcquire, singleFlightTeardown } from "./lease-capacity.ts";
@@ -17,7 +18,7 @@ import { LeaseCustody } from "./lease-custody.ts";
 import { type ActiveLeaseRecord, bindSlot } from "./slot-binding.ts";
 import { destroyIdleSlots } from "./slot-teardown.ts";
 
-export class LocalLeaseProvider implements Contracts.LeaseProvider {
+export class LocalLeaseProvider {
   private readonly slots: BrowserSlots;
   private readonly custody: LeaseCustody<ActiveLeaseRecord>;
 
@@ -301,7 +302,7 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
     lease: Contracts.ReadyLease,
     capability: Contracts.ControlCapability,
     options: Contracts.ControlAttachOptions = {},
-  ): Promise<Contracts.BrowserControl> {
+  ): Promise<QuietBrowserControl> {
     return this.custody.attachControl(lease, capability, options, (record) => {
       if (!record.slot || !record.sessionId) {
         throw new Error(`Lease ${lease.leaseId} has no attached browser slot`);
@@ -312,13 +313,10 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
         preEnabled: record.preEnabled,
         initialMainFrameId: record.initialMainFrameId,
         broker: record.slot.broker,
-        userAgent: record.identity?.userAgent ?? record.slot.rawUserAgent,
         renderProfile: record.spec.renderProfile,
         ...(record.identity ? { identity: record.identity } : {}),
         ...(record.spec.stagedExtensionDirs?.length ? { hasExtensions: true } : {}),
-        ...((options.role ?? "owner") === "owner" && record.extensionBootstrap
-          ? { takePreAttachedExtensionTargets: record.extensionBootstrap.takeCustody }
-          : {}),
+        takeEarlyTargets: record.extensionBootstrap?.takeCustody,
         secretVault: record.secretVault,
         onExfilAttempt: this.slots.onExfilAttempt,
       };

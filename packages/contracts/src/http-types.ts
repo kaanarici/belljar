@@ -328,7 +328,6 @@ export interface SessionMetaDelta {
   turn?: number;
   /** Who holds the current interval, when a driver or person has control. */
   writer?: SessionState.WriterKind;
-  networkEnabled: boolean;
   recentHandoffEvents?: readonly SessionState.HandoffEvent[];
 }
 
@@ -449,13 +448,4 @@ export interface CapacityV1 {
   coldCost: { memoryMiB: number; cores: number };
   warmPromotionCost: { memoryMiB: number; cores: number };
   egressCapabilities?: { readonly readOnly: boolean; readonly allowLoopbackOrigins?: boolean };
-}
-
-export interface HostBackend {
-  provider: Types.LeaseProvider;
-  status(leaseId: string): LeaseStatus | undefined;
-  capacity(): CapacityV1;
-  stopRefill(): void;
-  evictRetired?(olderThanMs?: number, maxRetained?: number): number;
-  close(): Promise<void>;
 }

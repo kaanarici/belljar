@@ -10,11 +10,12 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { type HostBackend, HttpError } from "@belljar/contracts";
+import { HttpError } from "@belljar/contracts";
 import { LocalLeaseProvider } from "@belljar/engine";
 import { RuntimeSession } from "@belljar/runtime";
 import { actOnce, serveEffects } from "../src/effects.ts";
 import { type DaemonServer, startDaemon } from "../src/index.ts";
+import { FakeBrowsers } from "./harness.ts";
 
 const API_KEY = "belljar_sk_effects_route_tenant_0123456789";
 const PRINCIPAL = "tenant-x";
@@ -127,35 +128,6 @@ const outcome = async (p: Promise<unknown>): Promise<string> => {
   }
 };
 
-/** A backend that never opens a browser; the effects route needs no lease. */
-function noBrowserBackend(nodeId: string): HostBackend {
-  const refuse = async (): Promise<never> => {
-    throw new Error("the effects route must not open a browser lease");
-  };
-  return {
-    provider: { acquire: refuse, ready: refuse, openControl: refuse, end: refuse },
-    status: () => undefined,
-    capacity: () => ({
-      nodeId,
-      bootId: `boot-${nodeId}`,
-      sampledAtMs: Date.now(),
-      state: "accepting",
-      engineDigest: "sha256:test",
-      isolation: "process_single_use",
-      renderModes: ["headless-new"],
-      warmSlots: 0,
-      activeSlots: 0,
-      maxActiveSlots: 1,
-      freeMemoryMiB: 4096,
-      freeCores: 4,
-      coldCost: { memoryMiB: 256, cores: 0.5 },
-      warmPromotionCost: { memoryMiB: 64, cores: 0.25 },
-    }),
-    stopRefill: () => undefined,
-    close: async () => undefined,
-  };
-}
-
 beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), "bj-effect-gate-"));
   const srv = http.createServer(shop);
@@ -187,7 +159,8 @@ beforeAll(async () => {
     hostname: "127.0.0.1",
     port: 0,
     apiKeys: [{ keyId: "x", key: API_KEY, principalId: PRINCIPAL }],
-    backend: noBrowserBackend("effects"),
+    // Without a slot: this route needs no browser.
+    backend: Object.assign(new FakeBrowsers(), { slots: 0 }).backend,
   });
 });
 

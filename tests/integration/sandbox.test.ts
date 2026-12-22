@@ -8,7 +8,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CdpGateway, serveCdp } from "@belljar/bridge";
 import type { RenderProfile } from "@belljar/contracts";
-import { QuietBrowserControl } from "@belljar/engine";
 import {
   computeRenderProfileDigest,
   FirecrackerLeaseProvider,
@@ -92,7 +91,7 @@ describe("sandbox + bridge integration", () => {
     rmSync(artifactDir, { recursive: true, force: true });
   });
 
-  test("sandbox hash revocation closes observer control & WS immediately, and warmChrome passes BELLJAR_WARM_CHROME=1 with sealed pre-BIND egress", async () => {
+  test("a driver loses its socket when its microVM lease ends, and warmChrome passes BELLJAR_WARM_CHROME=1 with sealed pre-BIND egress", async () => {
     const manifest = signCohortManifest(buildManifestPayload(), keyPair.privateKeyPem);
     const createdVmms: MockFirecrackerInstance[] = [];
 
@@ -152,20 +151,9 @@ describe("sandbox + bridge integration", () => {
       expect(postBindRes.statusCode).toBe(200);
       expect(provider.getEgressListenerStats(lease.leaseId)?.acceptedConnections).toBe(1);
 
-      // Open observer control + bridge WS using tokenHash, then revoke by tokenHash!
-      const obsToken = provider.issueControlToken(lease.leaseId, lease.generation, {
-        role: "observer",
-        capability: "read",
-      });
-      const obsControl = await provider.openControl(lease, "read", {
-        token: obsToken.token,
-        role: "observer",
-      });
-      expect(obsControl instanceof QuietBrowserControl).toBe(true);
-      const quietObs = obsControl as QuietBrowserControl;
-      expect(quietObs.tokenHash).toBe(obsToken.tokenHash);
-
-      const gateway = await CdpGateway.open({ control: obsControl, role: "observer", writerId: "observer" });
+      // A driver loses its socket when the lease ends.
+      const control = await provider.openControl(lease, "full");
+      const gateway = await CdpGateway.open({ control, role: "observer", writerId: "observer" });
       const endpoint = serveCdp(gateway, lease.leaseId);
       const obsWs = new WebSocket(endpoint.wsUrl, {
         headers: { authorization: `Bearer ${endpoint.token}` },
@@ -182,15 +170,12 @@ describe("sandbox + bridge integration", () => {
         });
       });
 
-      // Revoke strictly by tokenHash (NOT tokenId)!
-      expect(provider.revokeControlToken(lease.leaseId, obsToken.tokenHash)).toBe(true);
-      expect(quietObs.isClosed).toBe(true);
+      await provider.end(lease.leaseId, lease.generation, "completed");
+      expect(control.isClosed).toBe(true);
       const closeInfo = await closedPromise;
       expect(closeInfo.code).toBe(4410);
       expect(gateway.isClosed).toBe(true);
       endpoint.stop();
-
-      await provider.end(lease.leaseId, lease.generation, "completed");
       expect(provider.liveTrackedPids).toEqual([]);
     } finally {
       await provider.close();

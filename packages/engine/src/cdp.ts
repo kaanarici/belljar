@@ -1,7 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// The Chrome DevTools Protocol, spoken quietly: nothing a page could notice is ever switched on.
 import type { Readable, Writable } from "node:stream";
+import { debuglog } from "node:util";
 import { BelljarError } from "@belljar/contracts";
-import * as IsolatedLib from "./isolated-lib.ts";
 import { assertBoundWriterLive } from "./writer-gate.ts";
+
+export type CdpConnectionClosedReason = "pipe_closed" | "transport_closed" | "client_closed" | "wait_closed";
+export type Params = Record<string, unknown>;
 
 export class QuietCdpViolationError extends BelljarError {
   readonly code = "QUIET_CDP_VIOLATION";
@@ -12,8 +17,6 @@ export class QuietCdpViolationError extends BelljarError {
     this.name = "QuietCdpViolationError";
   }
 }
-
-export type CdpConnectionClosedReason = "pipe_closed" | "transport_closed" | "client_closed" | "wait_closed";
 
 export class CdpConnectionClosedError extends BelljarError {
   readonly code = "CDP_CONNECTION_CLOSED" as const;
@@ -39,15 +42,6 @@ export class CdpProtocolError extends BelljarError {
   }
 }
 
-export interface CdpMessage {
-  id?: number;
-  method?: string;
-  params?: Record<string, unknown>;
-  sessionId?: string;
-  result?: Record<string, unknown>;
-  error?: { code: number; message: string; data?: string };
-}
-
 export interface CdpTransport {
   send(payload: string): void;
   onMessage(handler: (payload: string) => void): void;
@@ -55,154 +49,58 @@ export interface CdpTransport {
   close(): void;
 }
 
-export const DEFAULT_MAX_CDP_PIPE_FRAME_BYTES = 64 * 1024 * 1024;
+const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 
-export interface DelimitedFrameDecoderOptions {
-  delimiter: number;
-  maxFrameBytes: number;
-  maxBufferedBytes?: number;
-  stripCr?: boolean;
-  onFrame: (frame: string, byteLength: number) => void;
-  onError: (error: Error) => void;
-}
-
-export class DelimitedFrameDecoder {
-  private readonly chunks: Buffer[] = [];
-  private bufferedBytes = 0;
-  private failed = false;
-  private readonly maxBufferedBytes: number;
-
-  constructor(private readonly opts: DelimitedFrameDecoderOptions) {
-    this.maxBufferedBytes = opts.maxBufferedBytes ?? opts.maxFrameBytes * 4;
-  }
-
-  push(input: Buffer | string): void {
-    if (this.failed) return;
-    const chunk = Buffer.isBuffer(input) ? input : Buffer.from(input);
-    if (chunk.length === 0) return;
-    if (this.bufferedBytes + chunk.length > this.maxBufferedBytes) {
-      this.fail(`Frame buffer exceeded ${this.maxBufferedBytes} bytes`);
-      return;
-    }
-    const { delimiter, maxFrameBytes, stripCr } = this.opts;
-    let offset = 0;
-    while (offset < chunk.length && !this.failed) {
-      const idx = chunk.indexOf(delimiter, offset);
-      if (idx === -1) {
-        const tailLen = chunk.length - offset;
-        if (this.bufferedBytes + tailLen > maxFrameBytes) {
-          this.fail(`Frame exceeded ${maxFrameBytes} bytes`);
-          return;
-        }
-        const slice = offset === 0 ? chunk : chunk.subarray(offset);
-        this.chunks.push(offset > 0 && tailLen < chunk.length / 2 ? Buffer.from(slice) : slice);
-        this.bufferedBytes += tailLen;
-        return;
-      }
-      const pieceLen = idx - offset;
-      const frameLen = this.bufferedBytes + pieceLen;
-      if (frameLen > maxFrameBytes) {
-        this.fail(`Frame exceeded ${maxFrameBytes} bytes`);
-        return;
-      }
-      let frame: string;
-      if (this.chunks.length === 0) {
-        const end = stripCr && idx > offset && chunk[idx - 1] === 0x0d ? idx - 1 : idx;
-        frame = chunk.toString("utf8", offset, end);
-      } else {
-        if (pieceLen > 0) this.chunks.push(chunk.subarray(offset, idx));
-        const first = this.chunks[0];
-        const joined = this.chunks.length === 1 && first ? first : Buffer.concat(this.chunks, frameLen);
-        this.reset();
-        const end = stripCr && frameLen > 0 && joined[frameLen - 1] === 0x0d ? frameLen - 1 : frameLen;
-        frame = joined.toString("utf8", 0, end);
-      }
-      offset = idx + 1;
-      this.opts.onFrame(frame, frameLen);
-    }
-  }
-
-  close(): void {
-    this.failed = true;
-    this.reset();
-  }
-
-  reset(): void {
-    this.chunks.length = 0;
-    this.bufferedBytes = 0;
-  }
-
-  private fail(message: string): void {
-    this.close();
-    this.opts.onError(new Error(message));
-  }
-}
-
-export interface PipeTransportOptions {
-  maxFrameBytes?: number;
-  maxBufferedBytes?: number;
-}
-
+/** Chrome's debugging pipe: JSON messages, each ended by a NUL. */
 export function createPipeTransport(
   writePipe: Writable,
   readPipe: Readable,
-  options?: PipeTransportOptions,
+  { maxFrameBytes = MAX_FRAME_BYTES }: { maxFrameBytes?: number } = {},
 ): CdpTransport {
-  let closed = false;
-  let messageHandler: ((payload: string) => void) | null = null;
+  let isClosed = false;
+  let onMessage: (payload: string) => void = () => {};
   const closeHandlers = new Set<() => void>();
-  const emitClose = () => {
-    if (closed) return;
-    closed = true;
-    decoder.close();
+  const parts: Buffer[] = [];
+  let size = 0;
+  const closed = () => {
+    if (isClosed) return;
+    isClosed = true;
+    parts.length = 0;
     for (const handler of closeHandlers) handler();
     closeHandlers.clear();
   };
-  const destroyPipes = (error?: Error) => {
-    try {
-      writePipe.destroy();
-      readPipe.destroy(error);
-    } catch {
-      // ignore
-    }
+  const close = (error?: Error) => {
+    closed();
+    writePipe.destroy();
+    readPipe.destroy(error);
   };
-  const decoder = new DelimitedFrameDecoder({
-    delimiter: 0,
-    maxFrameBytes: options?.maxFrameBytes ?? DEFAULT_MAX_CDP_PIPE_FRAME_BYTES,
-    ...(options?.maxBufferedBytes !== undefined ? { maxBufferedBytes: options.maxBufferedBytes } : {}),
-    onFrame: (payload) => {
-      if (!closed && payload.length > 0) messageHandler?.(payload);
-    },
-    onError: (error) => {
-      emitClose();
-      destroyPipes(error);
-    },
+  readPipe.on("data", (data: Buffer | string) => {
+    const chunk = Buffer.from(data as Buffer);
+    for (let from = 0; from < chunk.length && !isClosed; ) {
+      const end = chunk.indexOf(0, from);
+      const part = chunk.subarray(from, end === -1 ? undefined : end);
+      size += part.length;
+      if (size > maxFrameBytes) return close(new Error(`Frame exceeded ${maxFrameBytes} bytes`));
+      parts.push(part);
+      if (end === -1) return;
+      const frame = parts.length === 1 ? part : Buffer.concat(parts);
+      parts.length = size = 0;
+      from = end + 1;
+      if (frame.length) onMessage(frame.toString("utf8"));
+    }
   });
-  readPipe.on("data", (chunk: Buffer | string) => decoder.push(chunk));
-  readPipe.on("close", emitClose);
-  readPipe.on("end", emitClose);
-  readPipe.on("error", emitClose);
-  writePipe.on("error", emitClose);
+  for (const event of ["close", "end", "error"]) readPipe.on(event, closed);
+  writePipe.on("error", closed);
   return {
-    send(payload: string) {
-      if (closed) throw new CdpConnectionClosedError("pipe_closed", "CDP pipe transport is closed");
-      try {
-        writePipe.write(`${payload}\0`);
-      } catch (error) {
-        emitClose();
-        throw new CdpConnectionClosedError("pipe_closed", "CDP pipe transport write failed", {
-          cause: error,
-        });
-      }
+    send(payload) {
+      if (isClosed) throw new CdpConnectionClosedError("pipe_closed", "CDP pipe transport is closed");
+      writePipe.write(`${payload}\0`);
     },
-    onMessage: (handler) => {
-      messageHandler = handler;
+    onMessage(handler) {
+      onMessage = handler;
     },
-    onClose: (handler) => (closed ? handler() : void closeHandlers.add(handler)),
-    close: () => {
-      emitClose();
-      destroyPipes();
-    },
+    onClose: (handler) => (isClosed ? handler() : void closeHandlers.add(handler)),
+    close,
   };
 }
 
@@ -212,288 +110,164 @@ export interface CdpSendOptions {
   signal?: AbortSignal;
   allowRawRuntimeEnable?: boolean;
 }
-
-type EventHandler = (params: Record<string, unknown>, sessionId?: string) => void;
-type AnyEventHandler = (method: string, params: Record<string, unknown>, sessionId?: string) => void;
-
-interface PendingCall {
-  method: string;
-  resolve: (result: Record<string, unknown>) => void;
-  reject: (error: Error) => void;
-  cleanup: () => void;
+interface Message {
+  readonly id?: number;
+  readonly method?: string;
+  readonly params?: Params;
+  readonly sessionId?: string;
+  readonly result?: Params;
+  readonly error?: { readonly code: number; readonly message: string };
 }
-
-interface PendingEventWaiter {
-  reject: (error: Error) => void;
-  cleanup: () => void;
+const parseMessage = (raw: string): Message => {
+  try {
+    return Object(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+};
+type EventHandler = (params: Params, sessionId?: string) => void;
+type AnyEventHandler = (method: string, params: Params, sessionId?: string) => void;
+interface Pending {
+  readonly method: string;
+  resolve(value: Params): void;
+  reject(error: Error): void;
 }
 
 export class QuietCdpClient {
-  private nextId = 1;
-  private closed = false;
-  private readonly pending = new Map<number, PendingCall>();
-  private readonly eventWaiters = new Set<PendingEventWaiter>();
-  private readonly listeners = new Map<string, Set<EventHandler>>();
-  private readonly anyListeners = new Set<AnyEventHandler>();
-  private readonly isolatedWorlds = new Map<string, Promise<number>>();
+  #nextId = 1;
+  #isClosed = false;
+  readonly #calls = new Map<number, Pending>();
+  readonly #waits = new Set<Pending>();
+  readonly #listeners = new Map<string, Set<EventHandler>>();
+  readonly #anyListeners = new Set<AnyEventHandler>();
 
   constructor(private readonly transport: CdpTransport) {
-    this.transport.onMessage((raw) => this.handleMessage(raw));
-    this.transport.onClose(() => this.handleClose());
+    transport.onMessage((raw) => this.#onMessage(raw));
+    transport.onClose(() => this.#onClosed());
   }
 
   get isClosed(): boolean {
-    return this.closed;
+    return this.#isClosed;
   }
 
-  private handleMessage(raw: string): void {
-    let msg: CdpMessage;
-    try {
-      msg = JSON.parse(raw) as CdpMessage;
-    } catch {
-      return;
-    }
-    if (typeof msg.id === "number") {
-      const call = this.pending.get(msg.id);
-      if (!call) return;
-      this.pending.delete(msg.id);
-      call.cleanup();
-      if (msg.error) call.reject(new CdpProtocolError(call.method, msg.error.code, msg.error.message));
-      else call.resolve(msg.result ?? {});
-      return;
-    }
-    if (!msg.method) return;
-    if (msg.method === "Page.frameNavigated" && msg.sessionId) {
-      const frame = msg.params?.frame as { id?: string; parentId?: string } | undefined;
-      if (frame?.id && !frame.parentId) this.clearIsolatedWorlds(msg.sessionId, frame.id);
-    }
-    const params = msg.params ?? {};
-    for (const handler of this.listeners.get(msg.method) ?? []) handler(params, msg.sessionId);
-    for (const handler of this.anyListeners) handler(msg.method, params, msg.sessionId);
+  /** Whatever is not a message is dropped: behind this connection may be a browser that is not on our side. */
+  #onMessage(raw: string): void {
+    const { id, method, params = {}, sessionId, result = {}, error } = parseMessage(raw);
+    const call = this.#calls.get(id ?? 0);
+    if (call && error) call.reject(new CdpProtocolError(call.method, error.code, error.message));
+    else call?.resolve(result);
+    if (typeof method !== "string") return;
+    for (const handler of this.#listeners.get(method) ?? []) handler(params, sessionId);
+    for (const handler of this.#anyListeners) handler(method, params, sessionId);
   }
 
-  private handleClose(): void {
-    if (this.closed) return;
-    this.closed = true;
-    const err = new CdpConnectionClosedError("transport_closed", "CDP connection closed");
-    const pendingCalls = [...this.pending.values()];
-    const waiters = [...this.eventWaiters];
-    this.pending.clear();
-    this.eventWaiters.clear();
-    for (const item of [...pendingCalls, ...waiters]) {
-      item.cleanup();
-      item.reject(err);
-    }
-    this.listeners.clear();
-    this.anyListeners.clear();
-    this.isolatedWorlds.clear();
-    IsolatedLib.clearAllIsolatedModules(this);
+  #onClosed(): void {
+    if (this.#isClosed) return;
+    this.#isClosed = true;
+    const error = new CdpConnectionClosedError("transport_closed", "CDP connection closed");
+    for (const { reject } of [...this.#calls.values(), ...this.#waits]) reject(error);
+    this.#listeners.clear();
+    this.#anyListeners.clear();
   }
 
-  send<T extends Record<string, unknown> = Record<string, unknown>>(
+  /** A promise somebody else settles, unless time runs out or it is called off first. `forget` runs when it is over. */
+  #pending<T>(
     method: string,
-    params?: Record<string, unknown>,
-    sessionIdOrOptions?: string | CdpSendOptions,
-    options?: CdpSendOptions,
+    what: string,
+    { timeoutMs, signal }: CdpSendOptions,
+    start: (pending: Pending) => () => void,
   ): Promise<T> {
-    const resolvedOptions: CdpSendOptions =
-      typeof sessionIdOrOptions === "string"
-        ? { ...options, sessionId: sessionIdOrOptions }
-        : { ...sessionIdOrOptions, ...options };
-    if (method === "Runtime.enable" && !resolvedOptions.allowRawRuntimeEnable) {
+    if (signal?.aborted)
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error(`${what} aborted`));
+    if (timeoutMs !== undefined && timeoutMs <= 0)
+      return Promise.reject(new Error(`${what} timed out after ${timeoutMs}ms`));
+    const { promise, resolve, reject } = Promise.withResolvers<Params>();
+    const abort = () =>
+      over.reject(signal?.reason instanceof Error ? signal.reason : new Error(`${what} aborted`));
+    const late = () => over.reject(new Error(`${what} timed out after ${timeoutMs}ms`));
+    const timer = timeoutMs === undefined ? undefined : setTimeout(late, timeoutMs);
+    const settle =
+      <A>(done: (value: A) => void) =>
+      (value: A) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        forget();
+        done(value);
+      };
+    const over: Pending = { method, resolve: settle(resolve), reject: settle(reject) };
+    signal?.addEventListener("abort", abort, { once: true });
+    const forget = start(over);
+    return promise as Promise<T>;
+  }
+
+  send<T extends object = Params>(
+    method: string,
+    params?: object,
+    to: string | CdpSendOptions = {},
+  ): Promise<T> {
+    const options = typeof to === "string" ? { sessionId: to } : to;
+    if (method === "Runtime.enable" && !options.allowRawRuntimeEnable)
       return Promise.reject(new QuietCdpViolationError(method));
-    }
-    if (this.closed) {
+    if (this.#isClosed)
       return Promise.reject(
         new CdpConnectionClosedError("client_closed", `CDP client is closed (cannot send ${method})`),
       );
-    }
-
-    const { sessionId, timeoutMs, signal } = resolvedOptions;
-    if (signal?.aborted) {
-      return Promise.reject(
-        signal.reason instanceof Error ? signal.reason : new Error(`CDP ${method} aborted`),
-      );
-    }
-    if (timeoutMs !== undefined && timeoutMs <= 0) {
-      return Promise.reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
-    }
-
-    const id = this.nextId++;
-    const payload: Record<string, unknown> = { id, method };
-    if (params) payload.params = params;
-    if (sessionId) payload.sessionId = sessionId;
-
-    return new Promise<T>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort: (() => void) | undefined;
-
-      const cleanup = () => {
-        if (timer !== undefined) clearTimeout(timer);
-        timer = undefined;
-        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-        onAbort = undefined;
-      };
-
-      if (timeoutMs !== undefined) {
-        timer = setTimeout(() => {
-          if (!this.pending.delete(id)) return;
-          cleanup();
-          reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-      }
-      if (signal) {
-        onAbort = () => {
-          if (!this.pending.delete(id)) return;
-          cleanup();
-          reject(signal.reason instanceof Error ? signal.reason : new Error(`CDP ${method} aborted`));
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-      this.pending.set(id, {
-        method,
-        resolve: resolve as (result: Record<string, unknown>) => void,
-        reject,
-        cleanup,
-      });
-      try {
-        // A fenced writer's frame (stop, revoke, take-back) is refused here, before the pipe.
-        assertBoundWriterLive(method);
-        this.transport.send(JSON.stringify(payload));
-      } catch (error) {
-        this.pending.delete(id);
-        cleanup();
-        if (error instanceof CdpConnectionClosedError) return reject(error);
-        if (this.closed) {
-          return reject(
-            new CdpConnectionClosedError("transport_closed", `CDP transport closed while sending ${method}`, {
-              cause: error,
-            }),
-          );
-        }
-        reject(error instanceof Error ? error : new Error(String(error)));
-      }
+    const id = this.#nextId++;
+    const sent = this.#pending<T>(method, `CDP ${method}`, options, (call) => {
+      this.#calls.set(id, call);
+      return () => this.#calls.delete(id);
     });
+    const call = this.#calls.get(id);
+    if (!call) return sent;
+    try {
+      // A fenced writer's frame (stop, revoke, take-back) is refused here, before the pipe.
+      assertBoundWriterLive(method);
+      this.transport.send(JSON.stringify({ id, method, params, sessionId: options.sessionId }));
+    } catch (error) {
+      call.reject(error as Error);
+    }
+    return sent;
   }
 
   on(method: string, handler: EventHandler): () => void {
-    const set = this.listeners.get(method) ?? new Set<EventHandler>();
-    this.listeners.set(method, set);
-    set.add(handler);
-    return () => {
-      set.delete(handler);
-      if (set.size === 0) this.listeners.delete(method);
-    };
+    const handlers = this.#listeners.get(method) ?? new Set();
+    this.#listeners.set(method, handlers.add(handler));
+    return () => handlers.delete(handler);
   }
 
   onAnyEvent(handler: AnyEventHandler): () => void {
-    this.anyListeners.add(handler);
-    return () => this.anyListeners.delete(handler);
+    this.#anyListeners.add(handler);
+    return () => this.#anyListeners.delete(handler);
   }
 
+  /** The next `method` event of a session. */
   waitForEvent(
     method: string,
-    predicate: (params: Record<string, unknown>, sessionId?: string) => boolean,
-    timeoutMs: number,
-    signal?: AbortSignal,
-  ): Promise<Record<string, unknown>> {
-    if (this.closed) {
+    sessionId: string,
+    { timeoutMs, signal }: Pick<CdpSendOptions, "timeoutMs" | "signal">,
+  ): Promise<Params> {
+    if (this.#isClosed)
       return Promise.reject(
         new CdpConnectionClosedError("wait_closed", `CDP connection closed (cannot wait for ${method})`),
       );
-    }
-    return new Promise<Record<string, unknown>>((resolve, reject) => {
-      if (signal?.aborted) return reject(new Error(`Aborted waiting for CDP event ${method}`));
-      let settled = false;
-      const cleanup = () => {
-        if (settled) return;
-        settled = true;
-        this.eventWaiters.delete(waiter);
-        clearTimeout(timer);
+    return this.#pending(method, `Waiting for ${method}`, { timeoutMs, signal }, (wait) => {
+      this.#waits.add(wait);
+      const off = this.on(method, (params, from) => from === sessionId && wait.resolve(params));
+      return () => {
+        this.#waits.delete(wait);
         off();
-        signal?.removeEventListener("abort", onAbort);
       };
-      const onAbort = () => {
-        cleanup();
-        reject(new Error(`Aborted waiting for CDP event ${method}`));
-      };
-      const timer = setTimeout(() => {
-        cleanup();
-        reject(new Error(`Timed out after ${timeoutMs}ms waiting for CDP event ${method}`));
-      }, timeoutMs);
-      timer.unref?.();
-      const off = this.on(method, (params, sessionId) => {
-        if (!predicate(params, sessionId)) return;
-        cleanup();
-        resolve(params);
-      });
-      const waiter: PendingEventWaiter = { reject, cleanup };
-      this.eventWaiters.add(waiter);
-      signal?.addEventListener("abort", onAbort, { once: true });
     });
-  }
-
-  async getMainFrameId(sessionId: string): Promise<string> {
-    type Tree = { frameTree: { frame: { id: string } } };
-    return (await this.send<Tree>("Page.getFrameTree", undefined, sessionId)).frameTree.frame.id;
-  }
-
-  async getOrCreateIsolatedWorld(sessionId: string, frameId?: string): Promise<number> {
-    const resolvedFrameId = frameId ?? (await this.getMainFrameId(sessionId));
-    const key = `${sessionId}:${resolvedFrameId}`;
-    const cached = this.isolatedWorlds.get(key);
-    if (cached !== undefined) return cached;
-    // Concurrent first callers share one world; a failed creation is forgotten so the next call retries.
-    const created = this.send<{ executionContextId: number }>(
-      "Page.createIsolatedWorld",
-      { frameId: resolvedFrameId, worldName: "belljar_isolated", grantUniveralAccess: false },
-      sessionId,
-    ).then((world) => world.executionContextId);
-    this.isolatedWorlds.set(key, created);
-    created.catch(() => this.isolatedWorlds.get(key) === created && this.isolatedWorlds.delete(key));
-    return created;
-  }
-
-  /** Drops cached isolated worlds (and the modules installed in them) of one frame, or of the whole session. */
-  clearIsolatedWorlds(sessionId: string, frameId?: string): void {
-    const prefix = `${sessionId}:${frameId ?? ""}`;
-    for (const key of this.isolatedWorlds.keys()) {
-      if (frameId === undefined ? key.startsWith(prefix) : key === prefix) this.isolatedWorlds.delete(key);
-    }
-    if (frameId === undefined) IsolatedLib.clearIsolatedModulesForSession(this, sessionId);
-    else IsolatedLib.clearIsolatedModulesForFrame(this, sessionId, frameId);
-  }
-
-  async evaluateIsolated<T = unknown>(sessionId: string, expression: string, frameId?: string): Promise<T> {
-    const attempt = async (freshWorld: boolean): Promise<T> => {
-      const resolvedFrameId = frameId ?? (await this.getMainFrameId(sessionId));
-      if (freshWorld) this.clearIsolatedWorlds(sessionId, resolvedFrameId);
-      const contextId = await this.getOrCreateIsolatedWorld(sessionId, resolvedFrameId);
-      const response = await this.send<{
-        result?: { value?: T; type?: string; description?: string };
-        exceptionDetails?: { text?: string; exception?: { description?: string } };
-      }>("Runtime.evaluate", { expression, contextId, returnByValue: true, awaitPromise: true }, sessionId);
-      if (response.exceptionDetails) {
-        throw new Error(
-          response.exceptionDetails.exception?.description ??
-            response.exceptionDetails.text ??
-            "Isolated evaluation failed",
-        );
-      }
-      return response.result?.value as T;
-    };
-    try {
-      return await attempt(false);
-    } catch (error) {
-      if (error instanceof CdpProtocolError && error.message.includes("Cannot find context")) {
-        return attempt(true);
-      }
-      throw error;
-    }
   }
 
   close(): void {
     this.transport.close();
-    this.handleClose();
+    this.#onClosed();
   }
 }
+
+/** For something whose failure changes nothing: it is written to the debug log. */
+export const ignored =
+  (what: string) =>
+  (error: unknown): undefined =>
+    void debuglog("belljar")("%s: %s", what, String(error));
