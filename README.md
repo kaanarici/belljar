@@ -231,6 +231,37 @@ Recording works the same on local, daemon, and routed sessions:
 - A recording stops growing at 16 MiB. `stop()` still returns it, signed, with `droppedEntries` set, and `compileTrace` refuses it as `incomplete_trace`.
 - `listTraces()` and `downloadTrace()` work until the session closes. After that, only a daemon with an artifact store still has the recordings, and the lease owner's API key reads them. Save local recordings before closing.
 
+### Files, and what outlives a session
+
+On a daemon or router, send the file first, then use the path it returns. Keep the session's id to read its recordings and downloads after the browser is gone:
+
+```ts
+import { createBrowser } from "@belljar/sdk";
+
+const apiKey = process.env.BELLJAR_API_KEY ?? "";
+await using browser = createBrowser({ endpoint: "https://belljar.example.com", apiKey });
+const session = await browser.open({ allow: ["https://jobs.example.com"], waitMs: 60_000 });
+const { leaseId } = session.lease;
+
+const resume = await session.uploadFile("resume.pdf", "./resume.pdf");
+const recording = session.startTraceRecording({ traceId: "application" });
+await session.goto("https://jobs.example.com/apply");
+await session.act(
+  { op: "upload", target: "input[type=file]", files: [resume.path] },
+  { throwOnRefusal: true },
+);
+await recording.stop();
+await session.close();
+
+await browser.downloadLeaseTrace(leaseId, "application", "./application.belljartrace");
+```
+
+`browser.listLeaseDownloads(leaseId)` and `downloadLeaseArtifact()` do the same for files the page downloaded; a closed session that downloaded nothing answers `lease_not_found`.
+
+Reading after close needs storage. Start every daemon and router with the same `--artifact-store-dir <dir>`, or `--artifact-store-s3-bucket <name>` for S3, R2 or MinIO. Without it, recordings and downloads end with the session.
+
+A recording holds what the agent did, not what a person did in a live view. For that, `session.startRecording()` captures the screen as video.
+
 ### Hooks, exclusive control, live view
 
 ```ts
