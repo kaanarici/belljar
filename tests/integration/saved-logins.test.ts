@@ -134,25 +134,15 @@ test("the Go README example saves and reopens a login", async () => {
   expect(cookies).toEqual(["", "login=ada"]);
 }, 90_000);
 
-test("behind a router, saved logins stay off until a folder is chosen", async () => {
-  const reasonOn = async (args: string[]) => {
-    await using server = await start(args, {
-      BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN: "router-token-0123456789",
-    });
-    const res = await fetch(`${server.url}/v1/leases`, {
-      method: "POST",
-      headers: {
-        authorization: "Bearer dev-secret",
-        "content-type": "application/json",
-        "idempotency-key": "k",
-      },
-      body: JSON.stringify({ ttlMs: 10_000, profileId: "never-saved" }),
-    });
-    return ((await res.json()) as { error: { reason: string } }).error.reason;
-  };
-  expect(await reasonOn([])).toBe("profile_store_unavailable");
-  expect(await reasonOn(["--profile-dir", join(root, "shared")])).toBe("profile_not_found");
-}, 60_000);
+test("a server that also takes a router keeps logins, and nodes that share a folder share them", async () => {
+  const shared = ["--profile-dir", join(root, "shared")];
+  const router = { BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN: "router-token-0123456789" };
+  await using one = await start(shared, router);
+  await run(["python3", "-c", example("python", "python", one.url)]);
+  await using two = await start(shared, router);
+  await run(["python3", "-c", reopen(two.url)]);
+  expect(cookies.at(-1)).toBe("login=ada");
+}, 90_000);
 
 test("processes that race to create the key all get the same one", async () => {
   const keyFile = join(root, "race/master.key");

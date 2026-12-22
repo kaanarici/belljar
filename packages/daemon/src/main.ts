@@ -384,8 +384,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     ...(adminToken ? { adminTokens: [adminToken] } : {}),
     ...(cfg.journalDbPath ? { journalDbPath: cfg.journalDbPath } : {}),
     ...(artifactStore ? { artifactStore } : {}),
-    // Behind a router the next session may land on another node, so a folder only this node sees must be a choice.
-    ...(cfg.profiles.chosen || !routerServiceToken ? { profileStore: openProfileStore(cfg.profiles) } : {}),
+    profileStore: openProfileStore(cfg.profiles),
     ...(controlStore ? { controlStore } : {}),
     ...(cfg.idleShutdownMs !== undefined
       ? {

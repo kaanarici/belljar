@@ -10,8 +10,6 @@ import { EncryptedProfileStore, FileProfileStorage, generateProfileMasterKey } f
 export interface ProfileDir {
   readonly dir: string;
   readonly keyFile: string;
-  /** False when nobody chose the directory and it is this user's default. */
-  readonly chosen: boolean;
 }
 
 /** Explicit values, else `BELLJAR_PROFILE_DIR` and `BELLJAR_PROFILE_KEY_FILE`, else `~/.belljar/profiles`. */
@@ -19,11 +17,11 @@ export function resolveProfileDir(
   explicit: { dir?: string | undefined; keyFile?: string | undefined } = {},
   env: Record<string, string | undefined> = process.env,
 ): ProfileDir {
-  const chosen = explicit.dir ?? (env.BELLJAR_PROFILE_DIR?.trim() || undefined);
+  const chosen = explicit.dir ?? env.BELLJAR_PROFILE_DIR?.trim();
   const home = env.BELLJAR_HOME?.trim() || join(homedir(), ".belljar");
-  const dir = resolve(chosen ?? join(home, "profiles"));
-  const keyFile = explicit.keyFile ?? (env.BELLJAR_PROFILE_KEY_FILE?.trim() || undefined);
-  return { dir, keyFile: keyFile ? resolve(keyFile) : join(dir, "master.key"), chosen: chosen !== undefined };
+  const dir = resolve(chosen || join(home, "profiles"));
+  const keyFile = explicit.keyFile ?? env.BELLJAR_PROFILE_KEY_FILE?.trim();
+  return { dir, keyFile: keyFile ? resolve(keyFile) : join(dir, "master.key") };
 }
 
 /** Reads a key file holding 32 raw bytes, 64 hex characters, or 32 bytes of base64. */
