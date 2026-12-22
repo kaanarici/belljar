@@ -617,7 +617,7 @@ exec sleep 60
     expect(defaultArgs).toContain("--disable-breakpad");
     const defaultDisableFeatures = defaultArgs.filter((arg) => arg.startsWith("--disable-features="));
     expect(defaultDisableFeatures).toEqual([
-      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider",
+      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,HttpsUpgrades,HttpsFirstBalancedMode",
     ]);
     expect(defaultArgs).toContain(
       "--screen-info={1440x900 workAreaLeft=0 workAreaTop=25 workAreaRight=0 workAreaBottom=0}",
@@ -637,7 +637,7 @@ exec sleep 60
     );
     const mergedDisableFeatures = mergedExtraArgs.filter((arg) => arg.startsWith("--disable-features="));
     expect(mergedDisableFeatures).toEqual([
-      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,CustomFeature",
+      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,HttpsUpgrades,HttpsFirstBalancedMode,CustomFeature",
     ]);
     expect(mergedExtraArgs).toContain("--foo-flag");
 
