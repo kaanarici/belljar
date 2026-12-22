@@ -59,3 +59,36 @@ jobs:
       - name: Service logs
         if: always()
         run: sudo journalctl -u belljar-daemon -u belljar-router -n 120 --no-pager -o cat
+
+  local-model:
+    name: Task with a local model (${{ matrix.model }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ["llama3.2:3b", "qwen3:4b"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install the packaged CLI in a separate project
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bun install --frozen-lockfile
+          bun run pack:release
+          mkdir ~/app && cp scripts/self-host/local-model.ts dist-release/belljar-*.tgz ~/app/
+          cd ~/app && bun add ./belljar-sdk-*.tgz ./belljar-cli-*.tgz && bunx belljar doctor
+
+      - name: Install Ollama and the model
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          timeout 60 sh -c 'until curl -fsS http://127.0.0.1:11434/api/version; do sleep 1; done'
+          ollama pull ${{ matrix.model }}
+
+      - name: Tasks
+        run: |
+          cd ~/app && bun local-model.ts --model ${{ matrix.model }} --out report.json
+          { echo '```json'; cat report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
