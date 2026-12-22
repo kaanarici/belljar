@@ -12,7 +12,6 @@ import {
   PAGE1_HREFS,
   PAGE2_HREFS,
   runBin,
-  startCaptureProxy,
   startFixtureModel,
   startMcp,
   startSite,
@@ -145,33 +144,33 @@ describe("N5 natural-language act, observe, extract via the compiled CLI", () =>
     expect((await browse("goto", `${site.origin}/load`)).status).toBe(0);
     const none = await browse("do", "click the Load button");
     expect(none.json.code).toBe("model_not_configured");
-    const deadOrigin = model.origin;
     await model.close();
     const direct = await browse("do", "click the Load button", ...modelFlags);
     expect(direct.json.code).toBe("model_unavailable");
-    const proxy = await startCaptureProxy();
-    const saveEnv = env;
-    env = {
-      ...env,
-      HTTP_PROXY: proxy.origin,
-      HTTPS_PROXY: proxy.origin,
-      ALL_PROXY: proxy.origin,
+    // A model on another machine: the proxy of the shell sees every request that leaves this one.
+    const asked: string[] = [];
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        asked.push(req.headers.get("host") ?? "");
+        return new Response("upstream refused", { status: 502 });
+      },
+    });
+    const { origin } = proxy.url;
+    const proxied = {
+      HTTP_PROXY: origin,
+      HTTPS_PROXY: origin,
+      ALL_PROXY: origin,
       NO_PROXY: "",
       no_proxy: "",
     };
-    try {
-      const viaProxy = await browse("do", "click the Load button", ...modelFlags);
-      expect(viaProxy.json.code).toBe("model_unavailable");
-    } finally {
-      env = saveEnv;
-      await proxy.close();
-    }
-    const modelHost = new URL(deadOrigin).host;
-    const daemonHost = new URL((await browse("status")).json.endpoint as string).host;
-    expect(proxy.hosts).toContain(modelHost);
-    expect(proxy.hosts.filter((h) => h !== modelHost && h !== daemonHost)).toEqual([]);
-    if (process.env.N5_EVIDENCE)
-      writeFileSync(process.env.N5_EVIDENCE, JSON.stringify({ modelHost, daemonHost, hosts: proxy.hosts }));
+    const flags = ["--model-url", "http://127.0.0.2:9/v1", "--model", "fixture"];
+    const args = ["browse", "do", "click the Load button", ...flags, ...session];
+    const viaProxy = await runBin(bin, { ...env, ...proxied }, args);
+    await proxy.stop(true);
+    expect(viaProxy.json.code).toBe("model_unavailable");
+    expect(asked).toEqual(["127.0.0.2:9"]);
     // Replay still works with the model gone: no model is needed to rerun recorded steps.
     const replay = await browse("replay", join(work, "t.jsonl"));
     expect(replay.status).toBe(0);

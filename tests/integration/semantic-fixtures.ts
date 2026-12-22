@@ -147,38 +147,6 @@ export async function startFixtureModel(): Promise<FixtureModel> {
   return { ...(await listen(server)), requests };
 }
 
-/**
- * Forward proxy that logs the target host of every request a process makes through HTTP(S)_PROXY.
- * Plain http is forwarded; CONNECT tunnels are logged and refused so nothing leaves the machine.
- */
-export async function startCaptureProxy(): Promise<Listening & { hosts: string[] }> {
-  const hosts: string[] = [];
-  const server = http.createServer((req, res) => {
-    const target = new URL(req.url ?? "/");
-    hosts.push(target.host);
-    const upstream = http.request(
-      {
-        host: target.hostname,
-        port: target.port,
-        path: `${target.pathname}${target.search}`,
-        method: req.method,
-        headers: req.headers,
-      },
-      (up) => {
-        res.writeHead(up.statusCode ?? 502, up.headers);
-        up.pipe(res);
-      },
-    );
-    upstream.on("error", () => res.writeHead(502).end("upstream refused"));
-    req.pipe(upstream);
-  });
-  server.on("connect", (req, socket: net.Socket) => {
-    hosts.push(req.url ?? "?");
-    socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
-  });
-  return { ...(await listen(server)), hosts };
-}
-
 export function cleanEnv(extra: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
