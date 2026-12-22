@@ -34,6 +34,7 @@ describe("Phase 4A CLI `browse trace` unit", () => {
   let active = false;
   let tamperDownload = false;
   const fixture = makeTrace("bt-1");
+  let swapped: ReturnType<typeof makeTrace> | undefined;
 
   const cursor: BrowseSessionCursor = {
     sessionName: "default",
@@ -122,14 +123,15 @@ describe("Phase 4A CLI `browse trace` unit", () => {
         return;
       }
       if (req.method === "GET" && req.url === "/v1/leases/handle-bt/traces/bt-1") {
+        const served = swapped ?? fixture;
         const body = tamperDownload
-          ? fixture.signed.ndjson.replace("browse.test", "evil.test")
-          : fixture.signed.ndjson;
+          ? served.signed.ndjson.replace("browse.test", "evil.test")
+          : served.signed.ndjson;
         res
           .writeHead(200, {
             "content-type": TRACE_CONTENT_TYPE,
-            [TRACE_SHA256_HEADER]: fixture.fileSha,
-            [TRACE_PUBKEY_HEADER]: encodeTracePubKeyHeader(fixture.signed.publicKeyPem),
+            [TRACE_SHA256_HEADER]: served.fileSha,
+            [TRACE_PUBKEY_HEADER]: encodeTracePubKeyHeader(served.signed.publicKeyPem),
           })
           .end(body);
         return;
@@ -217,6 +219,16 @@ describe("Phase 4A CLI `browse trace` unit", () => {
     expect(badDl.code).toBe(1);
     expect(badDl.outcome.code).toBe("hash_mismatch");
     expect(existsSync(badOut)).toBe(false);
+
+    // Another recording, validly signed with its own key and matching headers, is not the one just stopped.
+    tamperDownload = false;
+    swapped = makeTrace("bt-1");
+    const swappedOut = join(workDir, "swapped.belljartrace");
+    const swappedStop = await run(["stop"], { out: swappedOut });
+    swapped = undefined;
+    expect([swappedStop.code, swappedStop.outcome.code]).toEqual([1, "hash_mismatch"]);
+    expect(existsSync(swappedOut)).toBe(false);
+    tamperDownload = true;
 
     // Reserved trace IDs and bad args are rejected locally.
     const badId = await run(["start"], { id: "stop" });
