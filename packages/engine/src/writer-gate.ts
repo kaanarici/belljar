@@ -333,7 +333,7 @@ export class WriterGate {
     );
   }
 
-  /** During a review the next person continues where one who left stopped; two never drive at once. */
+  /** During a review the next link continues where one that closed stopped; two links never drive at once. */
   #takesOver(iv: WriteInterval, writer: Writer): boolean {
     return (
       this.#review !== "none" &&

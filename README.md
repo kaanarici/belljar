@@ -138,7 +138,7 @@ if (decision === "resume") await session.snapshot();
 
 Belljar pauses agent input before sharing the view and revokes it before resuming. Only continue on an explicit `"resume"`. On cancellation, expiry or a review error the session stays paused on the server: every action is refused with `controller_busy`. Call `withHumanControl()` again to continue, with whatever the person had typed still on the page, or close the session.
 
-This holds a model to the person's answer. It does not hold your own code: your callback speaks for the person, `handoff().resume(undefined, { reviewed: true })` overrides them, and code with the session's credentials can copy its login into a new session. Give a model actions or MCP tools, not the session itself.
+Give each reviewer their own link: people who share one share its control. This holds a model to the person's answer. It does not hold your own code: your callback speaks for the person, `handoff().resume(undefined, { reviewed: true })` overrides them, and code with the session's credentials can copy its login into a new session. Give a model actions or MCP tools, not the session itself.
 
 Over MCP there is no app in between, so the person decides on the page: `browser_yield` returns a link, and `resume` works only after they press **Return control** (**Resume** on a local session). A raw `openLiveView()` does not pause the agent.
 
