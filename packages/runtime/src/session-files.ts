@@ -16,7 +16,7 @@ import type { DownloadTracker } from "./network-downloads.ts";
 
 export function listDownloads(downloads: DownloadTracker): Promise<Contracts.LeaseDownloadEntry[]> {
   return downloads.dir
-    ? listDownloadFiles([downloads.dir], downloads.receipts(), downloads.unfinished())
+    ? listDownloadFiles([downloads.dir], downloads.receipts(), downloads.unfinishedNames())
     : Promise.resolve([]);
 }
 
@@ -27,7 +27,7 @@ export async function readDownload(
   destPath?: string,
 ): Promise<Contracts.DownloadedFile> {
   const found = downloads.dir
-    ? resolveDownloadFile([downloads.dir], downloads.receipts(), downloads.unfinished(), name)
+    ? resolveDownloadFile([downloads.dir], downloads.receipts(), downloads.unfinishedNames(), name)
     : ({ ok: false, reason: "download_not_found" } as const);
   if (!found.ok) {
     throw new CatalogOpError(

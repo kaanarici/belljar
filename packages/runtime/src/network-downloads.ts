@@ -65,17 +65,14 @@ export class DownloadTracker {
     return [...this.#receipts];
   }
 
-  /**
-   * Guids Chrome has not announced as finished. It reserves an empty file under the final name first, so
-   * such a file may be on disk without its bytes.
-   */
-  unfinished(): ReadonlySet<string> {
-    return new Set(this.#pending.keys());
+  /** Names under which Chrome may still be writing. */
+  unfinishedNames(): ReadonlySet<string> {
+    return new Set([...this.#pending.values()].map((p) => p.suggestedFilename));
   }
 
   readonly onBegin = (params: Record<string, unknown>): void => {
     const guid = typeof params.guid === "string" ? params.guid : "";
-    if (!guid) return;
+    if (!guid || this.#receipts.some((r) => r.guid === guid)) return;
     this.#pending.set(guid, {
       guid,
       url: typeof params.url === "string" ? params.url : "",

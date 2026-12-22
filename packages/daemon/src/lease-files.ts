@@ -59,7 +59,11 @@ export function listLeaseDownloads(
   holder: LeaseFilesHolder,
   runtime: RuntimeSession,
 ): Promise<LeaseDownloadEntry[]> {
-  return listDownloadFiles(downloadDirs(holder, runtime), runtime.downloads(), runtime.unfinishedDownloads());
+  return listDownloadFiles(
+    downloadDirs(holder, runtime),
+    runtime.downloads(),
+    runtime.unfinishedDownloadNames(),
+  );
 }
 
 /** Resolves a downloaded file (by on-disk or unique suggested filename) strictly inside the lease's directories. */
@@ -71,7 +75,7 @@ export function resolveLeaseDownload(
   const found = resolveDownloadFile(
     downloadDirs(holder, runtime),
     runtime.downloads(),
-    runtime.unfinishedDownloads(),
+    runtime.unfinishedDownloadNames(),
     filename,
   );
   if (found.ok) return found;

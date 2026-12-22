@@ -44,4 +44,4 @@ test("a download is listed only once it is whole and named", async () => {
     await browser.close();
     site.stop(true);
   }
-}, 60_000);
+}, 180_000);

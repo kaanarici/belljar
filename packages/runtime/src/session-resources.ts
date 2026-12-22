@@ -295,9 +295,9 @@ export abstract class SessionResources {
     return this.capture.downloads.receipts();
   }
 
-  /** Guids Chrome is still writing: their files are not downloads yet. */
-  unfinishedDownloads(): ReadonlySet<string> {
-    return this.capture.downloads.unfinished();
+  /** Suggested names of downloads Chrome is still writing. */
+  unfinishedDownloadNames(): ReadonlySet<string> {
+    return this.capture.downloads.unfinishedNames();
   }
 
   /** Files in the download directory, each with its SHA-256; same-name downloads stay separate entries. */

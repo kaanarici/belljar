@@ -36,6 +36,32 @@ test("the finished download is listed with its name and served by either name", 
     expect(Buffer.from((await readDownload(tracker, name)).data ?? []).toString()).toBe("whole");
 });
 
+test("a guid file is not listed before its start is announced, nor after it is canceled", async () => {
+  const early = guid.replace(/1$/, "2");
+  writeFileSync(join(dir, early), "");
+  expect(await listDownloads(tracker)).toEqual([]);
+  tracker.onBegin({ guid: early, suggestedFilename: "other.pdf" });
+  tracker.onProgress({ guid: early, state: "canceled" });
+  expect(await listDownloads(tracker)).toEqual([]);
+});
+
+test("a file saved under its suggested name is listed only after it finishes", async () => {
+  writeFileSync(join(dir, "report.pdf"), "half");
+  expect(await listDownloads(tracker)).toEqual([]);
+  await expect(readDownload(tracker, "report.pdf")).rejects.toThrow("download_not_found");
+  writeFileSync(join(dir, "report.pdf"), "whole");
+  tracker.onProgress({ guid, state: "completed" });
+  expect(await listDownloads(tracker)).toMatchObject([{ filename: "report.pdf", bytes: 5 }]);
+});
+
+test("a repeated start does not hide a finished download", async () => {
+  writeFileSync(join(dir, "report.pdf"), "whole");
+  tracker.onProgress({ guid, state: "completed" });
+  tracker.onBegin({ guid, suggestedFilename: "report.pdf" });
+  expect(await listDownloads(tracker)).toHaveLength(1);
+  expect(tracker.isBusy).toBe(false);
+});
+
 test("a file Chrome never announced is still listed", async () => {
   writeFileSync(join(dir, "from-a-driver.csv"), "a,b");
   expect(await listDownloads(tracker)).toMatchObject([{ filename: "from-a-driver.csv", bytes: 3 }]);

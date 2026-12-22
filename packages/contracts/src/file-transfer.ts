@@ -130,27 +130,39 @@ async function cachedSha(path: string, size: number, mtimeMs: number): Promise<s
   return sha;
 }
 
-/** Chrome's in-progress download suffix; those files are not downloads yet. */
-const IN_PROGRESS_RE = /\.crdownload$/;
+/** Names Chrome gives `allowAndName` downloads. */
+const GUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/**
+ * Chrome creates a download's file empty and fills it later. A guid-named file is whole once its receipt says
+ * so; any other name is whole unless a download of that name is still being written.
+ */
+function isWhole(
+  filename: string,
+  receipts: readonly DownloadReceipt[],
+  unfinishedNames: ReadonlySet<string>,
+): boolean {
+  if (GUID_RE.test(filename)) return receipts.some((r) => r.guid === filename && r.state === "completed");
+  return !filename.endsWith(".crdownload") && !unfinishedNames.has(filename);
+}
 
 /**
  * Every completed file directly inside `dirs` (subdirectories such as `uploads/` are skipped), each with its
  * size and SHA-256; `receipts` add the page's suggested filename. Same-name downloads stay separate entries.
- * Files named by an `unfinished` guid are left out: Chrome creates them empty and fills them later.
  */
 export async function listDownloadFiles(
   dirs: readonly string[],
   receipts: readonly DownloadReceipt[],
-  unfinished: ReadonlySet<string>,
+  unfinishedNames: ReadonlySet<string>,
 ): Promise<LeaseDownloadEntry[]> {
   const byPath = new Map(receipts.filter((r) => r.filePath).map((r) => [r.filePath, r]));
   // Chrome names `allowAndName` files by guid; a driver-enabled download carries no runtime path.
   const byGuid = new Map(receipts.map((r) => [r.guid, r]));
-  // Read every directory before the first await: a download that starts later is not in `unfinished`.
+  // Read every directory before the first await: a download that starts later is not in `unfinishedNames`.
   const files = [...new Set(dirs)].flatMap((dir) =>
     readdirSync(dir)
       .sort()
-      .filter((filename) => !IN_PROGRESS_RE.test(filename) && !unfinished.has(filename))
+      .filter((filename) => isWhole(filename, receipts, unfinishedNames))
       .map((filename) => ({ filename, path: join(dir, filename) })),
   );
   const out: LeaseDownloadEntry[] = [];
@@ -183,12 +195,12 @@ export type ResolvedDownload =
 export function resolveDownloadFile(
   dirs: readonly string[],
   receipts: readonly DownloadReceipt[],
-  unfinished: ReadonlySet<string>,
+  unfinishedNames: ReadonlySet<string>,
   name: string,
 ): ResolvedDownload {
   if (!isSafeBasename(name)) return { ok: false, reason: "invalid_filename" };
-  if (unfinished.has(name)) return { ok: false, reason: "download_not_found" };
   const inside = (dir: string, filename: string): ResolvedDownload | undefined => {
+    if (!isWhole(filename, receipts, unfinishedNames)) return undefined;
     const path = join(dir, filename);
     const st = lstatSync(path, { throwIfNoEntry: false });
     if (!st?.isFile() || !realpathSync(path).startsWith(realpathSync(dir) + sep)) return undefined;
