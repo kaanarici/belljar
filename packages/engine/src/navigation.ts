@@ -30,6 +30,7 @@ export type NavigationState = Pick<
   | "beginNavigation"
   | "setMainFrame"
   | "blockedRedirectFor"
+  | "redirectedTo"
   | "isCurrent"
   | "evalInternalReadOnly"
   | "recordTerminalOutcome"
@@ -182,9 +183,10 @@ function redirectLocationOrigin(receipt: Contracts.NetworkReceipt): string | und
 function navigationOrigins(
   recentReceipts: readonly Contracts.NetworkReceipt[],
   attemptOrigin: string | undefined,
+  redirectedTo: ReadonlySet<string>,
 ): Set<string> | null {
   if (!attemptOrigin) return null;
-  const origins = new Set<string>([attemptOrigin]);
+  const origins = new Set<string>([attemptOrigin, ...redirectedTo]);
   for (const r of recentReceipts) {
     if (!r.allowed || r.status === undefined || r.status < 300 || r.status >= 400) continue;
     const from = receiptOrigin(r);
@@ -201,6 +203,13 @@ function matchesNavigationOrigins(receipt: Contracts.NetworkReceipt, origins: Se
   return candidate !== undefined && origins.has(candidate);
 }
 
+/** Why an address was refused, said of the redirect when it is not the address that was asked for. */
+function refusalOf(reason: string, at: string | undefined, asked: string | undefined): string {
+  return at !== asked && /^(?:origin_not_allowed|ssrf_|dns_resolution_)/.test(reason)
+    ? `redirect_${reason}`
+    : reason;
+}
+
 function recordNavigationError(
   ctx: NavigationState,
   attempt: NavigationAttempt,
@@ -211,7 +220,11 @@ function recordNavigationError(
   if (blockedReason) return recordNavFailure(ctx, attempt, "egress_refused", blockedReason);
   const attemptOrigin = parseTargetUrl(attempt.url)?.origin;
   const recentReceipts = ctx.broker.getReceipts().slice(brokerReceiptOffset);
-  const allowedOrigins = navigationOrigins(recentReceipts, attemptOrigin);
+  const allowedOrigins = navigationOrigins(
+    recentReceipts,
+    attemptOrigin,
+    attempt.tab ? ctx.redirectedTo(attempt.tab) : new Set(),
+  );
   const isTunnelError =
     errorText.includes("TUNNEL_CONNECTION_FAILED") || errorText.includes("ERR_PROXY_CONNECTION_FAILED");
   const recentBrokerFailures = recentReceipts.filter((r) => !r.allowed && r.blockedReason).reverse();
@@ -224,24 +237,20 @@ function recordNavigationError(
       : undefined);
   // Ignore unrelated 403s from Chrome's own background pings (e.g. accounts.google.com) when an allowed
   // document navigation aborts (such as a PDF download with enablePdfViewer: false).
-  const directPolicyRefusal = recentBrokerFailures.find((r) => {
+  const policyRefusal = recentBrokerFailures.find((r) => {
     if (r.status !== 403 && r.status !== 413) return false;
     if (r.status === 413) return true;
     if (r.blockedReason === "offsite_redirect_blocked" || r.blockedReason === "offsite_redirect_invalid")
       return true;
     return matchesNavigationOrigins(r, allowedOrigins);
   });
-  const policyRefusal =
-    directPolicyRefusal ??
-    (ctx.egressPolicy.followOffsiteRedirects === true && isTunnelError
-      ? recentBrokerFailures.find((r) => r.status === 403)
-      : undefined);
   if (upstreamProxyFailure?.blockedReason) {
     const detail = `upstream_proxy_failed: ${upstreamProxyFailure.blockedReason} (${errorText})`;
     return recordNavFailure(ctx, attempt, "action_failed", detail);
   }
   if (policyRefusal?.blockedReason) {
-    return recordNavFailure(ctx, attempt, "egress_refused", policyRefusal.blockedReason);
+    const reason = refusalOf(policyRefusal.blockedReason, receiptOrigin(policyRefusal), attemptOrigin);
+    return recordNavFailure(ctx, attempt, "egress_refused", reason);
   }
   // Chrome goes straight to https for the sites on its https-only list, with no redirect to see.
   const target = parseTargetUrl(attempt.url);
@@ -270,13 +279,20 @@ async function finishNavigation(
     return recordNavFailure(ctx, attempt, "action_unknown_after_dispatch", "tab_switched_during_navigation");
   }
   const finalParsed = parseTargetUrl(finalUrl);
-  if (!ctx.egressPolicy.followOffsiteRedirects && finalParsed && leavesSite(requested, finalParsed)) {
+  if (
+    ctx.egressPolicy.followOffsiteRedirects === false &&
+    finalParsed &&
+    leavesSite(requested, finalParsed)
+  ) {
     return recordNavFailure(ctx, attempt, "egress_refused", "offsite_redirect_blocked");
   }
   // Over http the page may be Belljar's own refusal. The proxy strips this header from what sites send; https
   // answers don't pass through it, so there the header proves nothing.
   const refusal = finalParsed?.protocol === "http:" && ctx.lastMainDocumentHeaders?.["x-belljar-egress"];
-  if (refusal) return recordNavFailure(ctx, attempt, "egress_refused", refusal);
+  if (refusal) {
+    const reason = refusalOf(refusal, finalParsed?.origin, requested.origin);
+    return recordNavFailure(ctx, attempt, "egress_refused", reason);
+  }
   const navMs = Math.round(performance.now() - attempt.startedPerf);
   const status = ctx.lastMainDocumentStatus;
   const receipt: Contracts.ActionReceipt = {

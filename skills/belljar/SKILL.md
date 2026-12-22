@@ -27,7 +27,7 @@ From the clone, use `bun run belljar` wherever this guide says `belljar`. `bun r
 
 ## Core loop: observe, act, read the diff
 
-1. Open with an explicit allow-list. Nothing else is reachable.
+1. Open with an explicit allow-list. Nothing else is reachable, by redirect either: list `https://www.example.com` too if `https://example.com` sends you there.
 2. Snapshot. Every interactive node gets a ref: `@e7` in the page, `@f1e3` inside cross-origin iframe 1.
 3. Act on a ref, ask for `returnSnapshot: "diff"`, and read only what changed.
 4. Re-snapshot after navigation or when an action is refused with `stale_snapshot` or `target_not_found`.

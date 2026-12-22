@@ -24,6 +24,8 @@ import {
   resolveNavigationPolicy,
 } from "./policies.ts";
 import {
+  BODY_HEADERS,
+  crossesOrigins,
   decodeAndFormatBody,
   type FetchOutputFormat,
   FetchPolicyError,
@@ -91,9 +93,6 @@ export interface FetchPageResult {
 }
 
 const VALID_FORMATS = new Set<string>(["markdown", "text", "html", "json"]);
-/** The only caller headers that follow a redirect to another origin; any other may carry a credential. */
-const CROSS_ORIGIN_SAFE = new Set(["accept", "accept-language", "accept-encoding", "user-agent"]);
-const BODY_HEADERS = new Set(["content-type", "content-length"]);
 
 const firstHdr = (v: string | string[] | undefined): string => (Array.isArray(v) ? (v[0] ?? "") : (v ?? ""));
 const dropHdrs = (h: Record<string, string>, fn: (lower: string) => boolean): void => {
@@ -431,8 +430,7 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions = {}):
           dropHdrs(baseHeaders, (k) => BODY_HEADERS.has(k));
         }
         if (canonicalOrigin(next) !== hopOrigin) {
-          const kept = (k: string) => CROSS_ORIGIN_SAFE.has(k) || (body !== undefined && BODY_HEADERS.has(k));
-          dropHdrs(baseHeaders, (k) => !kept(k));
+          dropHdrs(baseHeaders, (k) => !crossesOrigins(k, body !== undefined));
         }
         currentUrlStr = next.toString();
         redirectCount += 1;

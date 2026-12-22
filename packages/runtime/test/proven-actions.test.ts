@@ -329,7 +329,7 @@ describe("replayApiEndpoint egress", () => {
     }
   });
 
-  test("strips mixed-case Authorization and Cookie on a cross-origin redirect only", async () => {
+  test("strips every caller header that may hold a credential on a cross-origin redirect only", async () => {
     const seen: http.IncomingHttpHeaders[] = [];
     const other = await listen((req, res) => {
       seen.push(req.headers);
@@ -349,9 +349,18 @@ describe("replayApiEndpoint egress", () => {
     });
     try {
       const egressPolicy = { allowLoopbackOrigins: [origin, other.origin] };
-      const headers = { Authorization: "Bearer secret", Cookie: "sid=abc", "Proxy-Authorization": "Basic x" };
+      const headers = {
+        Authorization: "Bearer secret",
+        Cookie: "sid=abc",
+        "Proxy-Authorization": "Basic x",
+        "X-Api-Key": "key",
+      };
       await replayApiEndpoint(endpoint(`${origin}/same`), { egressPolicy, headers });
-      expect(seen.at(-1)).toMatchObject({ authorization: "Bearer secret", cookie: "sid=abc" });
+      expect(seen.at(-1)).toMatchObject({
+        authorization: "Bearer secret",
+        cookie: "sid=abc",
+        "x-api-key": "key",
+      });
       const crossed = await replayApiEndpoint<{ other: boolean }>(endpoint(`${origin}/cross`), {
         egressPolicy,
         headers,
@@ -361,6 +370,16 @@ describe("replayApiEndpoint egress", () => {
       expect(last.authorization).toBeUndefined();
       expect(last.cookie).toBeUndefined();
       expect(last["proxy-authorization"]).toBeUndefined();
+      expect(last["x-api-key"]).toBeUndefined();
+      expect(last.accept).toBe("application/json");
+
+      const hits = seen.length;
+      const strict = { ...egressPolicy, followOffsiteRedirects: false };
+      const refused = await replayApiEndpoint(endpoint(`${origin}/cross`), { egressPolicy: strict }).catch(
+        (e: unknown) => e,
+      );
+      expect((refused as EgressRefusedError).reason).toBe("offsite_redirect_blocked");
+      expect(seen).toHaveLength(hits);
     } finally {
       for (const s of [srv, other.srv]) await new Promise<void>((r) => s.close(() => r()));
     }

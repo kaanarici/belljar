@@ -13,7 +13,7 @@ export {
   type RefScope,
 } from "./dom-snapshot.ts";
 export { parseIpv4Octets, parseIpv6Bytes } from "./egress/ip.ts";
-export { hostMatchesPattern, resolveAndValidateTarget } from "./egress/target-policy.ts";
+export { hostMatchesPattern, leavesSite, resolveAndValidateTarget } from "./egress/target-policy.ts";
 export {
   dispatchHumanInput,
   type HumanInputDispatchOptions,

@@ -393,7 +393,7 @@ function offsiteRedirect(
 export function installFetchInterceptor(ctx: FetchState): void {
   if (ctx.fetchInterceptorInstalled) return;
   ctx.fetchInterceptorInstalled = true;
-  const blockOffsiteHttpsRedirects = !ctx.egressPolicy.followOffsiteRedirects;
+  const blockOffsiteHttpsRedirects = ctx.egressPolicy.followOffsiteRedirects === false;
   const frameOrigins = new Map<string, string>();
   const sent = new SentHeaders();
   if (ctx.secretVault)
