@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { isProcessAlive } from "../src/process-group.ts";
 import { createSessionDir, sweepOrphanedSessionDirs } from "../src/session-dirs.ts";
 
 let root = "";
@@ -81,6 +82,28 @@ ${hold ? "await Bun.sleep(60_000);" : "await Bun.sleep(500); await p.close();"}`
   await run(false).exited;
   expect(profiles()).toEqual([]);
 }, 60_000);
+
+test("a process of another user counts as alive", () => {
+  expect(isProcessAlive(1)).toBe(true);
+});
+
+test("a directory that comes back after a sweep that found nothing is still removed", async () => {
+  const orphan = createSessionDir("profile", root).replace(`-${process.pid}-`, `-${await deadPid()}-`);
+  const code = `const { sweepOrphanedSessionDirsOnce } = await import(${JSON.stringify(join(import.meta.dir, "../src/session-dirs.ts"))});
+const { existsSync, mkdirSync } = await import("node:fs");
+sweepOrphanedSessionDirsOnce();
+await Bun.sleep(300);
+mkdirSync(${JSON.stringify(orphan)});
+const deadline = Date.now() + 10_000;
+while (existsSync(${JSON.stringify(orphan)}) && Date.now() < deadline) await Bun.sleep(50);
+console.log(existsSync(${JSON.stringify(orphan)}));`;
+  const child = Bun.spawn([process.execPath, "-e", code], {
+    env: { ...process.env, TMPDIR: root },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  expect((await new Response(child.stdout).text()).trim()).toBe("false");
+}, 30_000);
 
 // Like two containers with one hostname and a shared temp directory: the other side cannot see our pid.
 test.skipIf(process.platform !== "linux")(

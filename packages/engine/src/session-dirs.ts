@@ -49,7 +49,7 @@ export async function sweepOrphanedSessionDirs(root = tmpdir()): Promise<number>
   return found;
 }
 
-/** A killed process's Chrome can keep writing for a moment and bring its profile back. */
+/** A killed process's Chrome can keep writing and bring its profile back, even after a sweep that found nothing. */
 const RECHECK_MS = [1_000, 5_000, 30_000];
 let swept = false;
 
@@ -58,13 +58,12 @@ export function sweepOrphanedSessionDirsOnce(): void {
   if (swept) return;
   swept = true;
   void (async () => {
-    let found = await sweepOrphanedSessionDirs();
+    await sweepOrphanedSessionDirs();
     for (const delayMs of RECHECK_MS) {
-      if (found === 0) return;
       await new Promise<void>((resolve) => {
         setTimeout(resolve, delayMs).unref();
       });
-      found = await sweepOrphanedSessionDirs();
+      await sweepOrphanedSessionDirs();
     }
   })();
 }

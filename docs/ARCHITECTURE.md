@@ -122,7 +122,7 @@ Source of truth: [packages/daemon/src/leases.ts](../packages/daemon/src/leases.t
 
 ## Data lifetime
 
-After a crash, session directories stay until the next Belljar process starts on that host. It removes the ones whose process is gone.
+After a crash, session directories stay until the next Belljar process starts on that host. It removes the ones whose process is gone. The container image empties its own temporary directory each time it starts, so never share `/var/tmp/belljar` between containers.
 
 | Data                                            | Where it lives                                                                                | Who can read it                                                                        | Lifetime                      | Destroyed by                                | Proving test                                                                                                                                                                      |
 | ----------------------------------------------- | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------- | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

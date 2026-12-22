@@ -132,3 +132,19 @@ jobs:
           console.log((await session.snapshot()).title);
           TS
           cp /tmp/open.ts ./open.ts && bun open.ts | tee /tmp/title && grep -qi belljar /tmp/title || { docker logs belljar; exit 1; }
+      - name: A crash leaves no session files once the container restarts
+        run: |
+          cat > ./crash.ts <<'TS'
+          import { createBrowser } from "@belljar/sdk";
+          const browser = createBrowser({ endpoint: "http://127.0.0.1:8790", apiKey: "belljar_sk_container_check" });
+          const session = await browser.open({ allow: ["https://github.com"], enableDownloads: true });
+          await session.uploadFile("resume.pdf", new TextEncoder().encode("a person's file"));
+          process.exit(0);
+          TS
+          bun crash.ts
+          left() { docker exec belljar find /var/tmp/belljar -name resume.pdf | wc -l; }
+          [ "$(left)" -eq 1 ] || { echo "the upload is not where this check looks"; exit 1; }
+          docker kill -s KILL belljar && docker start belljar
+          timeout 60 sh -c 'until curl -fsS http://127.0.0.1:8790/readyz; do sleep 0.5; done' || { docker logs belljar; exit 1; }
+          [ "$(left)" -eq 0 ] || { echo "the upload survived the restart"; docker exec belljar ls -la /var/tmp/belljar; exit 1; }
+          bun open.ts | grep -i belljar
